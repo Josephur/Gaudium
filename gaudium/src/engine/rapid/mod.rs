@@ -1,0 +1,748 @@
+//! The private Rapid binary uses the engine's normal Direct worker per rank.
+mod group;
+mod rank;
+use super::super::placement::{arena_budget, check_chain_scratch, plan_direct, CardStagePlan};
+use crate::engine::nemochonk::cards::prefill_cache::PrefillOptions;
+use crate::engine::nemochonk::runtime::engine::{arena_tile_rows, resolve_prefill_tile_policy};
+use crate::engine::nemochonk::runtime::scheduler::SchedulerConfig;
+use crate::engine::nemochonk::spec::StatePlanOpts;
+pub(super) use rank::{install, opened, picked, scored, worker};
+mod plan;
+mod program;
+mod replay;
+
+use super::*;
+use plan::{Trial, MAX_ROWS, STEP_ROWS};
+pub(crate) use program::issue;
+pub(super) use program::{bound_kernel, pinned_kernel};
+use program::{hex, Pool};
+use std::cell::RefCell;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn read_limit(path: &Path, max: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(max as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if bytes.is_empty() || bytes.len() > max {
+        return Err(format!("{} must contain 1..{max} bytes", path.display()));
+    }
+    Ok(bytes)
+}
+
+fn text(path: &Path, max: usize) -> Result<String, String> {
+    String::from_utf8(read_limit(path, max)?).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+const MAX_BASELINE: usize = 4096;
+
+/// Extra scratch to try, in MiB, until programs with chained experts fit.
+const CHAIN_MIB: [u64; 5] = [512, 1024, 1536, 2048, 3072];
+
+/// A file a round may leave out. Anything but its absence must read well.
+fn optional(path: &Path, max: usize) -> Result<Option<String>, String> {
+    match path.symlink_metadata() {
+        Ok(_) => text(path, max).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("read {}: {e}", path.display())),
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// How the engine cuts prompts into tiles on this load, from its own resolvers.
+fn tile_rule(spec: &NemoChonkSpec, cards: usize, context: u64) -> Result<SchedulerConfig, String> {
+    let policy = resolve_prefill_tile_policy()?;
+    let options = PrefillOptions::from_env()?;
+    let rows = arena_tile_rows(policy, spec, cards, context, options)?;
+    Ok(SchedulerConfig::for_cluster(1, context, rows, cards)
+        .with_adaptive_tile(policy.is_auto())
+        .with_tiles(options.tiles))
+}
+
+/// Whether programs with chained experts fit a stage. The engine plans for them only when its own
+/// setting chains.
+// TODO(rusty-bends-overhaul): no program with chained experts runs in a stage without the scratch the engine requires for it.
+fn chain_room(spec: &NemoChonkSpec, a: &StageArenaPlan) -> Result<(), String> {
+    if prefill_chain_from_env(a.formats.v2_experts)? {
+        return Ok(());
+    }
+    check_v2_overlap(false).map_err(|_| "overlapped expert chunks exclude chaining")?;
+    check_chain_scratch(spec, a)
+}
+
+/// One round as read from its slot: what it measures and against which control.
+struct Batch {
+    control: Trial,
+    trials: Vec<Trial>,
+    samples: usize,
+    plan: String,
+    baseline: Option<String>,
+    /// The engine settings its captured orders were made with.
+    capture: Option<String>,
+}
+
+struct Session {
+    root: PathBuf,
+    cards: usize,
+    rounds: usize,
+    samples: usize,
+    wait: u64,
+    reserve: Option<u64>,
+    context: u64,
+    kv: KvCacheFormat,
+    deadline: u64,
+    tokens: Vec<i32>,
+    pool: Pool,
+    references: group::References,
+    queue: PathBuf,
+    tiles: SchedulerConfig,
+    /// Why this load cannot chain experts, once its arenas are planned.
+    chain: Result<(), String>,
+    /// The settings line of the loaded engine, empty before.
+    settings: String,
+}
+
+impl Session {
+    fn read(dir: &Path, prompt: &Path, model: &Path, spec: &NemoChonkSpec) -> Result<Self, String> {
+        let args = text(&dir.join("session"), 256)?;
+        let fields: Vec<_> = args.split_whitespace().collect();
+        let ["rapid2", rounds, samples, wait, reserve, context, kv, cards] = fields.as_slice()
+        else {
+            return Err("invalid session. Regenerate with tools/rapid plan".into());
+        };
+        let parse = |s: &str| {
+            s.parse::<u64>()
+                .map_err(|_| format!("invalid setting {s:?}"))
+        };
+        let kv = match *kv {
+            "bf16" => KvCacheFormat::Bf16,
+            "fp8" => KvCacheFormat::Fp8Group128F32Scale,
+            _ => return Err("KV format must be bf16 or fp8".into()),
+        };
+        let cards = parse(cards)? as usize;
+        let rounds = parse(rounds)? as usize;
+        let samples = parse(samples)? as usize;
+        let wait = parse(wait)?;
+        let context = parse(context)?;
+        let reserve = if *reserve == "auto" {
+            None
+        } else {
+            Some(parse(reserve)?)
+        };
+        if !(1..=group::MAX_CARDS).contains(&cards)
+            || !(1..=group::MAX_ROUNDS).contains(&rounds)
+            || !(2..=20).contains(&samples)
+            || wait > 120
+            || !(1024..=262144).contains(&context)
+            || !context.is_multiple_of(1024)
+        {
+            return Err("invalid session bounds".into());
+        }
+        let tokenizer =
+            crate::tokenizer::Tokenizer::from_model_dir(model).map_err(|e| e.to_string())?;
+        let tokens = tokenizer.encode(&text(prompt, 2 << 20)?, false);
+        if tokens.is_empty()
+            || tokens
+                .iter()
+                .any(|&i| i < 0 || i as u64 >= spec.vocab_size as u64)
+        {
+            return Err("empty prompt or out-of-vocabulary token".into());
+        }
+        let bytes: Vec<_> = tokens.iter().flat_map(|i| i.to_le_bytes()).collect();
+        println!(
+            "RAPID\tinput\t{}\t{}\t{samples}\t{rounds}\t{context}",
+            tokens.len(),
+            hex(&g2cf_proto::crypto::sha384(&bytes))
+        );
+        Ok(Self {
+            root: dir.into(),
+            cards,
+            rounds,
+            samples,
+            wait,
+            reserve,
+            context,
+            kv,
+            deadline: u64::MAX,
+            tokens,
+            pool: Pool::default(),
+            references: group::References::default(),
+            queue: PathBuf::new(),
+            tiles: tile_rule(spec, cards, context)?,
+            chain: Ok(()),
+            settings: String::new(),
+        })
+    }
+
+    // TODO(rusty-bends-overhaul): every selected token and replacement object belongs to the checked batch and fits the loaded context.
+    fn read_batch(&mut self, i: usize) -> Result<Batch, String> {
+        let dir = group::slot(&self.root, i);
+        let pin = |raw: &str| hex(&g2cf_proto::crypto::sha384(raw.as_bytes()));
+        let own = |e| format!("round {i} {e}");
+        let raw = text(&dir.join("plan"), 262144)?;
+        let base = optional(&dir.join("baseline"), MAX_BASELINE)?;
+        let program = base.as_deref().map(group::baseline).transpose();
+        let (control, trials) = group::batch(&raw, program.map_err(own)?, self.cards)?;
+        let samples = match optional(&dir.join("samples"), 16)? {
+            Some(raw) => plan::samples(&raw).map_err(own)?,
+            None => self.samples,
+        };
+        control
+            .check_input(self.tokens.len(), self.context)
+            .map_err(own)?;
+        for t in &trials {
+            t.depth(self.cards)?;
+            if let Some(hash) = &t.orders {
+                self.pool.load_orders(&dir, hash)?;
+            }
+            for k in &t.kernels {
+                self.pool.check(&dir, k)?;
+            }
+        }
+        if base.is_none() && control.inherit.is_some() {
+            let end = control.prefix + control.rows;
+            let engine = self.tiles.rows_per_tile(end, control.prefix) as usize;
+            group::check_width(&control, engine).map_err(own)?;
+        }
+        let batch = Batch {
+            control,
+            trials,
+            samples,
+            plan: pin(&raw),
+            baseline: base.as_deref().map(pin),
+            capture: optional(&dir.join("capture"), MAX_BASELINE)?,
+        };
+        self.admits(i, &batch)?;
+        Ok(batch)
+    }
+
+    /// Whether the load can run a batch, as far as it is known by now.
+    fn admits(&self, i: usize, batch: &Batch) -> Result<(), String> {
+        let mut programs = std::iter::once(&batch.control).chain(&batch.trials);
+        if let (Some(t), Err(e)) = (programs.find(|t| t.chain), &self.chain) {
+            return Err(format!(
+                "round {i} {} chains experts, which this load has no room for: {e}. Raise --reserve-mib or leave chain out",
+                t.id
+            ));
+        }
+        match &batch.capture {
+            Some(old) if !self.settings.is_empty() => {
+                group::check_capture(old, &self.settings).map_err(|e| format!("round {i} has {e}"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    // TODO(rusty-bends-overhaul): a refused or expired queue grant cannot start another experiment.
+    fn gate(&self, event: &str) -> Result<(), String> {
+        let status = std::process::Command::new(&self.queue)
+            .arg(event)
+            .status()
+            .map_err(|e| format!("queue {event}: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("queue {event} returned {status}. Draining"))
+        }
+    }
+
+    fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        self.available()?;
+        self.gate("begin")?;
+        let result = f(self);
+        let end = self.gate("end");
+        match (result, end) {
+            (Err(first), Err(last)) => Err(format!("{first}. {last}")),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+            (Ok(value), Ok(())) => Ok(value),
+        }
+    }
+
+    fn available(&self) -> Result<(), String> {
+        if crate::signals::term_requested()
+            || now() >= self.deadline
+            || self.root.join("STOP").exists()
+        {
+            return Err("stop requested or session budget exhausted. Draining the card".into());
+        }
+        Ok(())
+    }
+
+    /// End the session on an error, with no slot left that a later batch could take.
+    fn refuse(&self, e: String) -> String {
+        match group::close_free(&self.root, 1) {
+            Ok(()) => e,
+            Err(last) => format!("{e}. {last}"),
+        }
+    }
+}
+
+struct Replay<'a> {
+    s: &'a mut Session,
+    b: &'a mut replay::Cluster,
+}
+
+impl group::Rounds for Replay<'_> {
+    type Batch = Batch;
+
+    fn read(&mut self, n: usize) -> Result<Batch, String> {
+        self.s.read_batch(n)
+    }
+
+    fn run(&mut self, n: usize, batch: &Batch) -> Result<bool, String> {
+        replay::round(self.s, self.b, n, batch)
+    }
+
+    fn idle(&mut self, n: usize) -> Result<Option<&'static str>, String> {
+        let s = &*self.s;
+        if s.wait == 0 {
+            return Ok(Some("done"));
+        }
+        s.available()?;
+        self.b.barrier("wait")?;
+        println!("RAPID\twaiting\t{n}\t{}", s.wait);
+        let start = Instant::now();
+        while !group::slot(&s.root, n).is_dir() {
+            if s.root.join("DONE").exists() {
+                return Ok(Some("finish"));
+            }
+            if start.elapsed().as_secs() >= s.wait {
+                return Ok(Some("idle"));
+            }
+            s.available()?;
+            s.gate("check")?;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Ok(None)
+    }
+}
+
+thread_local! {
+    static HANDED: RefCell<Option<(String, u64)>> = const { RefCell::new(None) };
+}
+
+/// What the start of a worker group passes to every worker: the bundle and the session reserve.
+// TODO(rusty-bends-overhaul): no worker of this binary is spawned without the bundle and reserve of one coordinator call.
+pub(super) fn handed() -> Result<(String, u64), String> {
+    HANDED
+        .take()
+        .ok_or_else(|| "use the Rapid coordinator to start this binary's workers".into())
+}
+
+/// Best effort: a closed log must not keep the cards from draining.
+fn event(line: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "RAPID\t{line}").and_then(|()| out.flush());
+}
+
+/// The transport banks a stage opens beside its arena, counted as the worker counts them.
+fn border_banks(a: &StageArenaPlan) -> Result<u64, String> {
+    let wanted = std::env::var_os(ASYNC_BORDERS_ENV);
+    let buffers = border_buffers_wanted(wanted.as_ref().map(|v| v.to_string_lossy()).as_deref())?;
+    Ok(BorderBanksLayout::plan(a, buffers)?.map_or(0, |x| x.total_bytes))
+}
+
+// TODO(rusty-bends-overhaul): extra scratch belongs to the original per-card arena, after fixed state, border banks and the session reserve.
+pub(super) fn stage_arena(
+    spec: &NemoChonkSpec,
+    placement: &PlacementPlan,
+    original: &CardStagePlan,
+    state: StatePlanOpts,
+    reserve: Option<u64>,
+    formats: &StageFormats,
+) -> Result<(StageArenaPlan, [u64; 9]), String> {
+    let stage = original;
+    let plan = |stage: &CardStagePlan| {
+        StageArenaPlan::plan_with_formats(
+            spec,
+            placement,
+            stage,
+            state,
+            MAX_ROWS as u32,
+            2,
+            STEP_ROWS,
+            formats,
+        )
+    };
+    let base = plan(stage)?;
+    if !base.formats.v2_experts || base.step_mem.is_some() || base.mtp.is_some() {
+        return Err(
+            "requires V2 experts on one lane with shared step scratch and no drafter".into(),
+        );
+    }
+    let banks = border_banks(&base)?;
+    let overhead = stage
+        .session_reserve_bytes
+        .checked_add(banks)
+        .ok_or("border bank overflow")?;
+    let used = base
+        .total_hbm_bytes
+        .checked_add(overhead)
+        .ok_or("arena overflow")?;
+    let spare = stage
+        .usable_hbm_bytes
+        .checked_sub(used)
+        .ok_or_else(|| format!("rank {} arena exceeds usable HBM", stage.rank))?;
+    let roomy = |extra: u64| {
+        let mut stage = stage.clone();
+        stage.scratch_bytes = base
+            .scratch_bytes
+            .checked_add(extra)
+            .ok_or("scratch overflow")?;
+        plan(&stage)
+    };
+    let own = |e| format!("rank {}: {e}", stage.rank);
+    let mut extra = plan::extra_scratch(spare, reserve).map_err(own)?;
+    let mut a = roomy(extra)?;
+    if reserve.is_none() && chain_room(spec, &a).is_err() {
+        // An engine that does not chain plans no scratch for it. Make chaining a candidate anyway.
+        for mib in CHAIN_MIB {
+            let Ok(more) = plan::extra_scratch(spare, Some(mib)) else {
+                break;
+            };
+            let wider = roomy(more)?;
+            if chain_room(spec, &wider).is_ok() {
+                (extra, a) = (more, wider);
+                break;
+            }
+        }
+    }
+    for g in &a.lane_state.gdp_blocks {
+        plan::check_ring(g.slots, g.conv_total_bytes, g.conv_slot_bytes)?;
+    }
+    if a.total_hbm_bytes != base.total_hbm_bytes + extra
+        || a.scratch_bytes != base.scratch_bytes + extra
+        || a.formats != base.formats
+        || a.state_bytes != base.state_bytes
+        || a.weight_bytes != base.weight_bytes
+        || border_banks(&a)? != banks
+    {
+        return Err("cannot reserve the requested scratch without changing the workload".into());
+    }
+    let sizes = [
+        stage.usable_hbm_bytes,
+        used,
+        extra,
+        spare - extra,
+        a.weight_bytes,
+        a.state_bytes,
+        a.scratch_bytes,
+        overhead,
+        a.total_hbm_bytes,
+    ];
+    Ok((a, sizes))
+}
+
+// TODO(rusty-bends-overhaul): every rank agrees on the same complete block partition and meets its own budget before the first open.
+fn preflight(
+    spec: &NemoChonkSpec,
+    formats: &StageFormats,
+    run: &Session,
+    budgets: Vec<CardBudget>,
+) -> Result<(Vec<u64>, Result<(), String>), String> {
+    let state = spec
+        .default_state_opts(run.context, 1)
+        .with_cache_formats(Some(run.kv), None);
+    let placement = plan_direct(
+        spec,
+        SpecPlacementOpts {
+            state,
+            max_step_rows: STEP_ROWS,
+            tile_rows: MAX_ROWS as u32,
+            prefix_slots: 0,
+            include_vision: false,
+            include_mtp: false,
+            kernel_code_bytes_per_card: 16 << 20,
+            border_buffers: 2,
+        },
+        budgets,
+        None,
+        0,
+        formats,
+        PrefillOptions::from_env()?.tiles,
+    )?;
+    let ranges: Vec<_> = placement
+        .stages
+        .iter()
+        .map(|a| (a.block_start, a.block_end))
+        .collect();
+    group::coverage(run.cards, spec.blocks.len(), &ranges)?;
+    println!("RAPID\tgroup\t{}\t{}", run.cards, spec.blocks.len());
+    let mut expected = Vec::new();
+    let mut chain = Ok(());
+    for stage in &placement.stages {
+        let (a, sizes) = stage_arena(
+            spec,
+            &placement,
+            &arena_budget(stage, 0)?,
+            state,
+            run.reserve,
+            formats,
+        )?;
+        println!(
+            "RAPID\tbudget\t{}\t{}",
+            stage.rank,
+            sizes.map(|x| x.to_string()).join("\t")
+        );
+        expected.push(
+            a.total_hbm_bytes
+                .checked_add(border_banks(&a)?)
+                .ok_or("border overflow")?,
+        );
+        chain = chain.and_then(|()| chain_room(spec, &a));
+        eprintln!(
+            "Rapid rank {} blocks {}..{} formats {:?}, KV {:?}, one lane, K=0",
+            a.rank, a.block_start, a.block_end, a.formats, state.kv_format
+        );
+    }
+    Ok((expected, chain))
+}
+
+// TODO(rusty-bends-overhaul): one card process receives precisely its assigned PCI device, block slice, step layout and border shape.
+pub(super) fn check_worker(open: &WorkerOpenSpec, a: &StageArenaPlan) -> Result<(), String> {
+    let pci = std::env::var("GAUDI_CARD_PCI").map_err(|_| "no worker PCI")?;
+    if !(1..=group::MAX_CARDS).contains(&open.world_size)
+        || open.rank >= open.world_size
+        || open.pci.canonical() != pci
+        || open.rank != a.rank
+        || open.world_size != a.world_size
+        || open.block_start != a.block_start
+        || open.block_end != a.block_end
+        || open.lanes != 1
+        || open.max_ctx != a.max_ctx
+        || open.tile_rows != a.border_rows
+        || open.max_step_rows != STEP_ROWS
+        || open.has_drafter
+        || open.has_vision
+        || open.border_token_bytes != a.border_token_bytes
+        || open.has_embedding != (open.rank == 0)
+        || open.has_final_head != (open.rank + 1 == open.world_size)
+    {
+        return Err(format!(
+            "worker stage {} differs from the coordinator placement",
+            open.rank
+        ));
+    }
+    Ok(())
+}
+
+fn check_kernels(dir: &Path) -> Result<(), String> {
+    for (file, pin) in program::pins() {
+        let raw = read_limit(&dir.join(file), 2 << 20)?;
+        let image = Object::elf(&raw, ".text").map_err(|e| e.to_string())?;
+        if g2cf_proto::crypto::sha384(image.text()) != pin {
+            return Err(format!(
+                "control pin mismatch for {file}. Rebuild the selected engine's kernel bundle"
+            ));
+        }
+    }
+    for def in &DEFS {
+        let raw = read_limit(&dir.join(def.file), 2 << 20)?;
+        let image = Object::elf(&raw, ".text").map_err(|e| e.to_string())?;
+        KernelSpec {
+            text_sha384: def.pin,
+            operands: def.operands,
+            scalar_words: def.scalars,
+            validate: def.validate,
+        }
+        .authenticate(image)
+        .map_err(|e| format!("control {}: {e}", def.file))?;
+    }
+    Ok(())
+}
+
+fn command(args: &[String]) -> Result<(), String> {
+    if args == ["kernels"] {
+        for (file, pin) in program::pins() {
+            println!("{}\t{}", file, hex(&pin));
+        }
+        return Ok(());
+    }
+    let [mode, root, model, kernels, prompt, rest @ ..] = args else {
+        return Err("use tools/rapid. The private runner expects check DIR MODEL KERNELS PROMPT or run DIR MODEL KERNELS PROMPT PCI DEADLINE QUEUE_HOOK H6".into());
+    };
+    let (model, kernels) = (Path::new(model), Path::new(kernels));
+    let spec = NemoChonkSpec::from_dir(model).map_err(|e| e.to_string())?;
+    // The formats of this load as the engine's own launcher resolves them, with what it chooses
+    // by itself for the layout. An off-card check plans for the report firmware every Rapid job loads.
+    // TODO(rusty-bends-overhaul): coordinator and workers resolve one set of formats, the one the engine's launcher gives this layout.
+    let cards = text(&Path::new(root).join("session"), 256)?
+        .split_whitespace()
+        .nth(7)
+        .and_then(|c| c.parse::<usize>().ok())
+        .ok_or("invalid session. Regenerate with tools/rapid plan")?;
+    let reports = mode == "check" || g2cf_exec::runtime::dag_report_preflight().is_ok();
+    let join = std::env::var_os(crate::engine::nemochonk::cards::stage_loader::BF16_JOIN_ENV)
+        .is_some_and(|v| v == "1");
+    let (formats, settings) = StageFormats::for_layout(
+        &spec,
+        crate::engine::fp8_graph::WeightPrecision::Auto,
+        FormatSettings::from_env(),
+        cards,
+        1,
+        reports,
+        join,
+    )?;
+    let spec = spec.with_scan(&formats, true)?;
+    check_kernels(kernels)?;
+    let mut run = Session::read(Path::new(root), Path::new(prompt), model, &spec)?;
+    let admitted =
+        |run: &Session, rounds: &[Batch]| (1..).zip(rounds).try_for_each(|(i, b)| run.admits(i, b));
+    let rounds: Vec<_> = (1..=run.rounds)
+        .map(|i| run.read_batch(i))
+        .collect::<Result<_, _>>()?;
+    if mode == "check" && rest.is_empty() {
+        let budgets = (0..run.cards)
+            .map(|i| {
+                CardBudget::test_hl225(super::super::pci::PciAddr {
+                    domain: 0,
+                    bus: i as u8,
+                    device: 0,
+                    function: 0,
+                })
+            })
+            .collect();
+        (_, run.chain) = preflight(&spec, &formats, &run, budgets)?;
+        admitted(&run, &rounds)?;
+        println!(
+            "RAPID\tchecked\t{}",
+            rounds.iter().map(|r| r.trials.len()).sum::<usize>()
+        );
+        return Ok(());
+    }
+    let [pci, end, hook, coefficients] = rest else {
+        return Err("missing grant or deadline".into());
+    };
+    if mode != "run"
+        || std::env::var("GAUDI_CARD_OWNER")
+            .unwrap_or_default()
+            .is_empty()
+    {
+        return Err("no queued grant. Use tools/rapid run".into());
+    }
+    run.deadline = end.parse().map_err(|_| "invalid grant deadline")?;
+    run.queue = PathBuf::from(hook);
+    run.available()?;
+    run.gate("check")?;
+    let pcis = parse_pci_list(pci)?;
+    group::check_cards(
+        run.cards,
+        &pcis.iter().map(|p| p.canonical()).collect::<Vec<_>>(),
+    )?;
+    let resolved = resolve_pci_cards(&pcis)?;
+    let actual = resolved
+        .iter()
+        .map(|p| p.pci.canonical())
+        .collect::<Vec<_>>();
+    group::check_cards(run.cards, &actual)?;
+    let mut dram = u64::MAX;
+    for info in &resolved {
+        dram = info
+            .probe_hw()
+            .map(|p| p.dram_size_bytes)
+            .filter(|&x| x > 0)
+            .ok_or("HBM probe failed")?
+            .min(dram);
+    }
+    // The engine cuts the stages for the smallest card of the group, so the preflight does too.
+    // TODO(rusty-bends-overhaul): coordinator and workers plan from one capacity, so their stage boundaries agree.
+    let budgets = resolved
+        .iter()
+        .map(|info| CardBudget::from_dram_bytes(info.pci.clone(), dram, false))
+        .collect();
+    let (expected, room) = preflight(&spec, &formats, &run, budgets)?;
+    run.chain = room;
+    admitted(&run, &rounds)?;
+    let launch = LiveClusterLaunch {
+        model_dir: model.into(),
+        kernels_dir: kernels.into(),
+        h6_bytes: read_limit(Path::new(coefficients), 16 << 20)?,
+        raw_pcis: pci.clone(),
+        max_ctx: run.context,
+        lanes: 1,
+        max_step_rows: STEP_ROWS,
+        tile_rows: MAX_ROWS as u32,
+        include_mtp: false,
+        verify_transport: false,
+        transport_kind: if run.cards == 1 {
+            TransportKind::SingleCard
+        } else {
+            TransportKind::HostMemory
+        },
+        allow_network_firmware: false,
+        tap_cfg: None,
+        live_tag_prefix: std::env::var("GAUDI_LIVE_TAG").map_err(|_| "no group grant tag")?,
+        kv_format: Some(run.kv),
+        indexer_format: None,
+        vision_max_patches: 0,
+        settings,
+    };
+    let clock = Instant::now();
+    let root = run.root.canonicalize().map_err(|e| e.to_string())?;
+    let opened = run.attempt(|s| {
+        let root = root.to_str().ok_or("non-UTF8 bundle path")?.to_owned();
+        HANDED.set(Some((root, s.reserve.unwrap_or(u64::MAX))));
+        live_worker::spawn_with_readers(&launch, &spec, None, None, None)
+    });
+    let (cluster, _, sockdir) = opened.map_err(|e| run.refuse(e))?;
+    let mut b = replay::Cluster::new(cluster, spec.vocab_size as usize);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run.settings = b.verify(&actual, &expected, clock)?;
+        admitted(&run, &rounds)?;
+        let (s, b) = (&mut run, &mut b);
+        let root = s.root.clone();
+        group::session(&mut Replay { s, b }, &root, rounds)
+    }))
+    .unwrap_or_else(|_| Err("panic during replay".into()))
+    .map_err(|e| run.refuse(e));
+    let why = match &result {
+        Ok(why) => why,
+        Err(_) if run.available().is_err() => "stop",
+        Err(_) => "error",
+    };
+    event(&format!("closing\t{why}"));
+    if result.is_err() {
+        b.cards.abort_rings();
+    }
+    let close = b.cards.close_all();
+    let _ = std::fs::remove_dir_all(sockdir);
+    match (result, close) {
+        (Ok(_), Ok(())) => {
+            println!("RAPID\tclosed");
+            Ok(())
+        }
+        (Err(e), Ok(())) => {
+            event("drained");
+            Err(e)
+        }
+        (Err(e), Err(close)) => Err(format!("{e}. Drain also failed: {close}")),
+        (Ok(_), Err(e)) => Err(format!("drain failed: {e}")),
+    }
+}
+
+pub fn run() -> Result<(), String> {
+    // As serving does, ahead of the first thread. Every worker inherits it.
+    crate::host_clock::ask();
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some(CARD_WORKER_FLAG) => {
+            if std::env::var("GAUDI_CARD_OWNER")
+                .unwrap_or_default()
+                .is_empty()
+            {
+                return Err("no grant for a card worker".into());
+            }
+            // The coordinator tells a worker that failed from one that still closes by this.
+            crate::signals::run_direct_command(|| serve_live_card_worker(&args[1..]))
+                .inspect_err(|_| crate::engine::direct_left::tell_fault())
+        }
+        Some("run") => crate::signals::run_direct_command(|| command(&args)),
+        _ => command(&args),
+    }
+}

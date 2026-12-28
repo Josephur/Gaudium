@@ -5,12 +5,14 @@ default-members = [".", "both", "snapshot", "files", "text", "base", "pictures",
 
 [package]
 name = "gaudium"
+default-run = "gaudium"
 version = "0.0.3"
 edition = "2021"
 description = "Intel Gaudi 2 inference engine built with RustyBends v1 (Verified Core, Rust Shell)"
 license = "MIT"
 
 [features]
+rapid-family = []
 # RustyBends (Bend 2 + Lean 4 + law-lock build gate) is temporarily paused by default to
 # accelerate performance R&D. Re-enable anytime with `--features rusty-bends` (or restore
 # `default = ["rusty-bends"]` during the verification overhaul).
@@ -53,3 +55,8 @@ gaudium-card = { path = "card", features = ["test-support"] }
 [[example]]
 name = "files_rust_and_rattle"
 required-features = ["rattle"]
+
+[[bin]]
+name = "rapid-family"
+path = "src/bin/rapid-family.rs"
+required-features = ["rapid-family"]

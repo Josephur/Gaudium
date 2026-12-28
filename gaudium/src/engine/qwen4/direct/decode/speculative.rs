@@ -136,7 +136,7 @@ impl<'a> Planner<'a> {
     }
 }
 
-fn verifier_config(options: super::super::Options, cfg: &EngineConfig) -> Reply<Config> {
+pub(super) fn verifier_config(options: super::super::Options, cfg: &EngineConfig) -> Reply<Config> {
     let plan = validate(cfg, options.diagnostic(cfg, false, false, false))?.ok_or("a diagnostic run has no block verifier")?;
     if plan.root().is_some() && plan.pinned.is_some() {
         return Err("Direct serving chooses DFlash2 width per request".into());
@@ -218,6 +218,7 @@ pub(super) fn run(
     cfg: Config,
     ready: SyncSender<(Ledger, ProfileHandle)>,
     requests: Receiver<Request>,
+    #[cfg(feature = "rapid-family")] rapid: Option<&crate::engine::rapid_family::Config>,
 ) -> Result<()> {
     let root = &load.model;
     let group = Group::of_environment()?;
@@ -255,7 +256,18 @@ pub(super) fn run(
     if let Some(r) = remote {
         r.inherit_queue_membership();
     }
+    #[cfg(not(feature = "rapid-family"))]
     let live = crate::live_report::LiveReporter::for_active_device(root);
+    #[cfg(feature = "rapid-family")]
+    let local_live;
+    #[cfg(feature = "rapid-family")]
+    let live = match rapid {
+        Some(c) => &c.live,
+        None => {
+            local_live = crate::live_report::LiveReporter::for_active_device(root);
+            &local_live
+        }
+    };
     live.set_phase("loading", "opening Direct-SCAL block verifier");
     let verified = VerifiedArcs::default();
     let mut session = match load.nic.as_deref() {
@@ -306,6 +318,10 @@ pub(super) fn run(
         lease.before_program()?;
         live.set_phase("idle", "Direct block verifier ready");
         serving = true;
+        #[cfg(feature = "rapid-family")]
+        if let Some(c) = rapid {
+            return super::super::multi::live::rapid::screen(c, &mut owner, &mut on);
+        }
         ready
             .send((setup.report.totals(), live.profile_handle()))
             .map_err(|_| "Direct load cancelled")?;
@@ -381,11 +397,18 @@ pub(super) fn run(
         }
         left.verified(|| owner.verify())
     })();
+    #[cfg(feature = "rapid-family")]
+    if let Some(c) = rapid {
+        if outcome.is_err() { c.closing("error"); }
+    }
     ple.log_direct_stats("total");
     live.set_phase("closing", "releasing Direct-SCAL block verifier");
     let looked = reports::last_look(&mut session);
     let outcome = outcome.map_err(|e| if serving { e } else { crate::engine::direct_refusal::settled_or_noted(e.to_string(), &mut session, &load.teardown).into() });
-    let outcome = match taps.map(Taps::close).transpose() {
+    let retired = taps.map(Taps::close).transpose();
+    #[cfg(feature = "rapid-family")]
+    let drained_error = rapid.is_some() && outcome.is_err() && retired.is_ok();
+    let outcome = match retired {
         Ok(_) => outcome,
         Err(e) => Err(direct_close::keep_closed(&load.teardown, format!("Direct NIC close: {e}")).into()),
     };
@@ -396,6 +419,8 @@ pub(super) fn run(
         };
         return Err(direct_close::keep_closed(&load.teardown, message).into());
     }
+    #[cfg(feature = "rapid-family")]
+    crate::engine::rapid_family::drained(drained_error, true);
     outcome
 }
 

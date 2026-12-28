@@ -721,6 +721,7 @@ fn prepare(
     names: &BTreeMap<String, Span>,
     scratch: Span,
     what: &str,
+    #[cfg(feature = "rapid-family")] is_step: bool,
 ) -> Result<Step> {
     let spans = bind::spans(l, names, scratch)?;
     let edges = bind::edges(l, &spans)?;
@@ -747,6 +748,12 @@ fn prepare(
         // a program where one is missing.
         let built = session.prepare_tiled_mixed_pipeline(|b| {
             let nodes = program::nodes(l, &spans, &edges, &p, words, &mut launcher(kernels, b))?;
+            #[cfg(feature = "rapid-family")]
+            let nodes = if is_step == (crate::engine::rapid_family::rows() == 1) {
+                crate::engine::rapid_family::issue(nodes)?
+            } else {
+                nodes
+            };
             Ok(direct_trace::thin(nodes, direct_trace::skip()?))
         });
         let dag = match built {
@@ -802,6 +809,8 @@ pub(crate) struct Engine {
     pub(super) lane: Option<Place>,
     /// The prepared steps of every lane, and the count of the steps run.
     steps: BTreeMap<StepUse, Step>,
+    #[cfg(feature = "rapid-family")]
+    rapid_zero: Option<ResidentBuffer>,
     /// Command pages of the steps prepared so far, by their shape.
     sizes: BTreeMap<StepKey, usize>,
     ran: u64,
@@ -954,6 +963,8 @@ impl Engine {
             dtypes: Vec::new(),
             lane: None,
             steps: BTreeMap::new(),
+            #[cfg(feature = "rapid-family")]
+            rapid_zero: None,
             sizes: BTreeMap::new(),
             ran: 0,
             prompt: BTreeMap::new(),
@@ -1208,6 +1219,13 @@ impl Engine {
         self.session.as_mut().expect("an open engine has a session")
     }
 
+    fn zero_targets(&self) -> Vec<Span> {
+        reset_names(&self.model.d, &self.model.plan)
+            .map(|n| self.bufs[n])
+            .chain(self.rows.all())
+            .collect()
+    }
+
     // TODO(rusty-bends-overhaul): no weight file stays mapped once its load has ended.
     fn load(&mut self, o: &Options, files: WeightFiles, t0: Instant, taps: Option<(DirectPlan, &VerifiedArcs)>) -> Result<()> {
         let p = &self.model.plan;
@@ -1270,7 +1288,7 @@ impl Engine {
                 link.pool(|pool| places.into_iter().zip(data).try_for_each(|((name, dst), data)| pool.copy(name, dst, data)))
             });
             sent.map_err(s)?;
-            let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, scratch, "expert banks")?;
+            let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, scratch, "expert banks", #[cfg(feature = "rapid-family")] false)?;
             let ran = run(session, &made.programs.iter().collect::<Vec<_>>(), "expert banks");
             ran.and(made.release(session, &mut self.routes).map_err(Into::into))?;
         }
@@ -1281,7 +1299,7 @@ impl Engine {
                 for (name, width) in [("W_head", 2 * g.c.hid), ("mtw_fold", 2 * g.c.rank)] {
                     names.insert(name.into(), bufs[name].subspan(rows.start * width, (rows.end - rows.start) * width).map_err(s)?);
                 }
-                let made = prepare(session, &self.kernels, routes, &l, &names, scratch, "drafter fold")?;
+                let made = prepare(session, &self.kernels, routes, &l, &names, scratch, "drafter fold", #[cfg(feature = "rapid-family")] false)?;
                 owner.lease.before_program().map_err(s)?;
                 let ran = run(session, &made.programs.iter().collect::<Vec<_>>(), "drafter fold");
                 Ok(ran.and(made.release(session, routes).map_err(Into::into))?)
@@ -1312,18 +1330,13 @@ impl Engine {
         // Every other buffer starts at zero: K/V caches, rings, histories and the step's tensors.
         self.owner.live.set_phase("loading", "zeroing Inkling 2 state");
         let t_zero = Instant::now();
-        let r = &self.rows;
-        let zero: Vec<Span> = self.model.plan
-            .buffers
-            .keys()
-            .filter(|n| plan::class(&self.model.d, n) != plan::Class::Weight)
-            .map(|n| self.bufs[n])
-            .chain(r.all())
-            .collect();
+        let zero = self.zero_targets();
         let zeroed: u64 = zero.iter().map(|z| z.bytes()).sum::<u64>() + self.scratch.bytes();
         let scratch = self.scratch;
         self.owner.lease.before_program().map_err(s)?;
         let sram = self.session().alloc_sram_aligned(ZERO_BYTES, CACHE_LINE).map_err(s)?;
+        #[cfg(feature = "rapid-family")]
+        { self.rapid_zero = Some(sram); }
         zero_spans(self.session(), sram, zero.into_iter().chain([scratch])).map_err(|e| format!("zero state: {e}"))?;
         if self.verbose {
             eprintln!(
@@ -1450,9 +1463,13 @@ impl Engine {
             }
             let step = loop {
                 let session = self.session.as_mut().expect("an open engine has a session");
-                match prepare(session, &self.kernels, &mut self.routes, &l, &names, self.scratch, &format!("Inkling 2 {what}")) {
+                #[cfg(feature = "rapid-family")]
+                let mark = crate::engine::rapid_family::checkpoint();
+                match prepare(session, &self.kernels, &mut self.routes, &l, &names, self.scratch, &format!("Inkling 2 {what}"), #[cfg(feature = "rapid-family")] true) {
                     Ok(step) => break step,
                     Err(e) if no_room(&e) => {
+                        #[cfg(feature = "rapid-family")]
+                        crate::engine::rapid_family::rollback(mark);
                         if !self.make_room(uses, need)? {
                             return Err(e);
                         }
@@ -1541,7 +1558,11 @@ impl Engine {
         let (l, what) = prompt_graph(d, g, self.model.plan.max_ctx, key)?;
         let names = prompt_names(&self.rows, &self.bufs, d, g, self.model.plan.steer_app, key, &l)?;
         let what = format!("Inkling 2 prompt {what}");
-        let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, self.scratch, &what);
+        #[cfg(feature = "rapid-family")]
+        let mark = crate::engine::rapid_family::checkpoint();
+        let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, self.scratch, &what, #[cfg(feature = "rapid-family")] false);
+        #[cfg(feature = "rapid-family")]
+        if made.is_err() { crate::engine::rapid_family::rollback(mark); }
         self.programs.spent += t.elapsed();
         match made {
             Ok(step) => {
@@ -2296,6 +2317,11 @@ impl Engine {
     }
 }
 
+// TODO(rusty-bends-overhaul): both initial load and replay clear every mutable buffer and no weight.
+fn reset_names<'a>(d: &'a IkDims, p: &'a Plan) -> impl Iterator<Item = &'a String> {
+    p.buffers.keys().filter(|n| plan::class(d, n) != plan::Class::Weight)
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         if let Err(e) = self.close(Left::Whole) {
@@ -2371,6 +2397,19 @@ mod tests {
         assert_eq!(picture_runs(&shown, 256), [(3, vec![3, 3, 4, 4]), (7, vec![7, 7, 8, 8, 9, 9])]);
         assert_eq!(picture_runs(&shown, 8), [(3, vec![3, 3, 4, 4]), (7, vec![7, 7])]);
         assert!(picture_runs(&[], 256).is_empty());
+    }
+
+    #[test]
+    fn rapid_reset_excludes_all_weight_bytes() {
+        use crate::engine::inkling2::{packer::IkExpertFmt, tests::mini};
+        let d = IkDims::from_spec(&mini(), plan::MAX_TILE).unwrap()
+            .with_routed(true, vec![IkExpertFmt::W4; 24]).with_pieces();
+        let p = plan::build(&d, IK_CHUNK, plan::MAX_TILE).unwrap();
+        let names: BTreeSet<_> = reset_names(&d, &p).map(String::as_str).collect();
+        assert!(names.contains("ids") && !names.contains("W_head"));
+        let saved: u64 = p.buffers.iter().filter(|(n, _)| !names.contains(n.as_str()))
+            .map(|(_, &bytes)| bind::up(bytes).unwrap()).sum();
+        assert_eq!(saved, p.weights);
     }
 
     /// Standard Inkling 2 Mini host memory accounting across W4/W8 experts, BF16 vs FP8 banks,
@@ -2523,3 +2562,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(feature = "rapid-family")]
+pub(crate) mod rapid;

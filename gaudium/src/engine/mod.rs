@@ -1862,3 +1862,6 @@ mod serial_tests;
 
 #[cfg(test)]
 mod test_dir;
+
+#[cfg(feature = "rapid-family")]
+pub mod rapid_family;

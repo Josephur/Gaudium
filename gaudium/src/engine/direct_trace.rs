@@ -824,6 +824,9 @@ pub(crate) fn edges(b: &DagBinder<'_>, nodes: Vec<Node>, reuse: &[Span], marks: 
 pub(crate) fn edges_by(infer: impl Fn(Vec<Node>) -> Result<Vec<Node>, String>, nodes: Vec<Node>, marks: &[(usize, String)], what: &str) -> Result<Vec<Node>, Error> {
     let kept = nodes.clone();
     let error = match infer(nodes) {
+        #[cfg(feature = "rapid-family")]
+        Ok(nodes) => return Ok(super::rapid_family::trace_edges(nodes, what)?),
+        #[cfg(not(feature = "rapid-family"))]
         Ok(nodes) => return Ok(nodes),
         Err(e) => e,
     };

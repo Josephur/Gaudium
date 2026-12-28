@@ -37,7 +37,7 @@ mod tests {
     use g2cf_exec::{arena::Arena, packets::dag::Operation, tpc::Operand};
     use std::collections::BTreeMap;
 
-    fn routed(rows: u64) -> IkDims {
+    pub(super) fn routed(rows: u64) -> IkDims {
         let fmts = (0..24).map(|l| if l % 6 == 5 { IkExpertFmt::W8 } else { IkExpertFmt::W4 }).collect();
         IkDims::from_spec(&mini(), rows).unwrap().with_routed(true, fmts).with_pieces()
     }

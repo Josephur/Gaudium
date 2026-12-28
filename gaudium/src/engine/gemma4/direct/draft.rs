@@ -215,6 +215,8 @@ pub(super) fn step_programs<M: Prepare>(e: &Emit<'_>, nch: u32, drafts: Option<(
     let layers = groups(d);
     let kind = if block.is_some() { "block " } else { "" };
     set(m, spare, layers.len(), |i| format!("{n}-row {kind}step layers {:?} over {nch} chunks", layers[i]), |i, p, b| {
+        #[cfg(feature = "rapid-family")]
+        { p.rapid_step = true; }
         let g = &layers[i];
         if g.start == 0 {
             match (drafted, block) {

@@ -230,6 +230,8 @@ fn interleave(b: &DagBinder<'_>, parts: [&Section; 2], lib: &Ready<'_>) -> Resul
     {
         return Err("stagger changed dataflow".into());
     }
+    #[cfg(feature = "rapid-family")]
+    let checked = crate::engine::rapid_family::record(checked, || crate::engine::rapid_family::Mode::Reusing(vec![]));
     Ok(checked)
 }
 impl Stage {
@@ -256,6 +258,8 @@ impl Stage {
             return a.build(s, lib);
         };
         let p = s.prepare_tiled_windows(|binder| interleave(binder, [&a, &b], lib))?;
+        #[cfg(feature = "rapid-family")]
+        crate::engine::rapid_family::remember(&p);
         s.verify_program(&p)?;
         Ok(Compiled {
             program: p,

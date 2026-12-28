@@ -120,7 +120,7 @@ mod tests {
             "Checkpoint::open(", "HostPle::open(", "setup.files(",
         ];
         const GRANT: [&str; 3] = ["direct_owner::acquire(", "Owner::open(", "Lease::acquire"];
-        const KNOWN: [(&str, &str); 54] = [
+        const KNOWN: [(&str, &str); 56] = [
             ("gemma4/direct/calibrate.rs", "calibrate"), ("gemma4/direct/check.rs", "check"), ("gemma4/direct/engine.rs", "admit"),
             ("gemma4/direct/engine.rs", "files"),
             ("inkling2/direct/cli.rs", "run"), ("inkling2/direct/draft.rs", "file"), ("inkling2/direct/runtime.rs", "describe_tiled"),
@@ -147,6 +147,8 @@ mod tests {
             ("qwen4/direct/multi/drafter/batch.rs", "create"),
             // the encoder on the host, loaded by `Early`
             ("muse_glimmer/vision.rs", "load_on"),
+            // the loads of the Rapid family runner (feature `rapid-family`), which open their files before they take a card
+            ("muse_glimmer/direct/rapid.rs", "run"), ("qwen4/direct/decode/step/rapid.rs", "load"),
         ];
         let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine");
         // (the worker of the two Qwen families is above them)

@@ -19,6 +19,8 @@ use crate::verified::{align_up, HbmCat};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod direct;
+#[cfg(all(feature = "rapid-family", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use direct::rapid;
 pub mod vision;
 
 /// Global KV page/chunk granularity for Muse Glimmer Direct-SCAL planning.

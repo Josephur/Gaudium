@@ -4,6 +4,8 @@ use super::super::resident::{GROUPS, LAYERS, STOCK_WDS, TOKEN_WDS, WIDTH};
 use super::super::v5::head;
 use super::*;
 use crate::engine::qwen4::pick::Picker;
+#[cfg(feature = "rapid-family")]
+pub(crate) mod rapid;
 use crate::{core::budget::SequenceBudget, engine::qwen4_ple::PleContext, live_profile::{part, Phase}};
 use g2cf_exec::runtime::dag::RunReport;
 

@@ -207,6 +207,8 @@ mod engine;
 mod geometry;
 mod halves;
 mod rotate;
+#[cfg(feature = "rapid-family")]
+pub(crate) use runtime::rapid;
 mod runtime;
 mod sides;
 pub(crate) use engine::serving_lanes;

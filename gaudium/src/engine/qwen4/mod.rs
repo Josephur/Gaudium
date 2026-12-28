@@ -64,6 +64,8 @@ pub mod insight;
 pub mod lanes;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod direct;
+#[cfg(all(feature = "rapid-family", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use direct::rapid;
 pub(crate) mod ple_storage;
 pub mod mtp;
 pub mod packer;

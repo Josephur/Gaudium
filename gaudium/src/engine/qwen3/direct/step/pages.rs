@@ -714,6 +714,8 @@ impl Job {
                         })
                         .collect())
                 })?;
+                #[cfg(feature = "rapid-family")]
+                crate::engine::rapid_family::untracked(&program);
                 s.verify_program(&program)?;
                 Ok(Compiled {
                     program,

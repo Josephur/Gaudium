@@ -12,6 +12,8 @@ use super::{
     stream::{Checkpoints, Weights},
     Result,
 };
+#[cfg(feature = "rapid-family")]
+pub(crate) mod rapid;
 use super::{Ask, Event, Load, Prepared, Request};
 use crate::engine::direct_batch_pick::NO_PICK;
 use crate::engine::direct_batch_worker::Serve;
@@ -786,6 +788,9 @@ impl Runner<'_> {
                 .or_else(|| middle.as_ref().filter(|_| within_middle))
                 .unwrap_or(full);
             self.lease.before_program()?;
+            #[cfg(feature = "rapid-family")]
+            let r = crate::engine::rapid_family::submit(self.s, &p.program)?;
+            #[cfg(not(feature = "rapid-family"))]
             let r = self.s.run(&p.program)?;
             tally(&mut self.reports, &r, index >= target);
             p.check(&r)?;
@@ -883,6 +888,9 @@ impl Runner<'_> {
             let draft = spine && index + 2 >= steps.len();
             let mut submit = |cmd: &Compiled| -> Result<()> {
                 lease.before_program()?;
+                #[cfg(feature = "rapid-family")]
+                let r = crate::engine::rapid_family::submit(s, &cmd.program)?;
+                #[cfg(not(feature = "rapid-family"))]
                 let r = s.run(&cmd.program)?;
                 tally(reports, &r, draft);
                 cmd.check(&r)
@@ -1056,6 +1064,9 @@ impl Runner<'_> {
                 if let Some(m) = &mut marked {
                     return m.run_ops(self.s, &cmd.name, &cmd.names, &cmd.program).map(drop);
                 }
+                #[cfg(feature = "rapid-family")]
+                let r = crate::engine::rapid_family::submit(self.s, &cmd.program)?;
+                #[cfg(not(feature = "rapid-family"))]
                 let r = self.s.run(&cmd.program)?;
                 tally(&mut self.reports, &r, draft);
                 cmd.check(&r)
@@ -1624,6 +1635,8 @@ pub(super) fn memory(
 
 /// What a load is for.
 pub(super) enum Work<'a> {
+    #[cfg(feature = "rapid-family")]
+    Rapid(&'a crate::engine::rapid_family::Config),
     /// One request after another.
     Requests { started: SyncSender<Prepared>, requests: Receiver<Ask> },
     /// Several lanes (`cfg.lanes`), served by `serve`. `parent`: the process that holds the card's
@@ -1787,6 +1800,8 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     let images = if routed { Some(crate::engine::direct_experts::routes::Images::checked(load.nic.clone())?) } else { None };
     let mut kept = KeptImages::default();
     let (_guard, lease) = match &purpose {
+        #[cfg(feature = "rapid-family")]
+        Work::Rapid(_) => Lease::acquire_for(None)?,
         Work::Lanes { parent, .. } => crate::engine::direct_owner::acquire(*parent)?,
         Work::Requests { .. } => Lease::acquire_for(load.remote.as_ref().and_then(|r| r.queue_member))?,
     };
@@ -1795,7 +1810,17 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     }
     // SCAL can hold the device for several seconds before open returns.
     // This worker owns the grant. The HTTP parent keeps its UI profile.
-    let live = crate::live_report::LiveReporter::for_active_device(&cfg.model_dir);
+    let local_live;
+    #[cfg(feature = "rapid-family")]
+    let rapid_config = match &purpose { Work::Rapid(c) => Some(*c), _ => None };
+    let live = match &purpose {
+        #[cfg(feature = "rapid-family")]
+        Work::Rapid(c) => &c.live,
+        _ => {
+            local_live = crate::live_report::LiveReporter::for_active_device(&cfg.model_dir);
+            &local_live
+        }
+    };
     live.set_phase("loading", format!("opening Direct {source}"));
     let wide = lanes.as_ref().map_or(0, |l| l.wide);
     config.hbm_bytes += crate::engine::direct_trace::notes_room();
@@ -2457,6 +2482,13 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 drop(server);
                 return left.verified(|| runner.verify()).map(|()| left);
             }
+            #[cfg(feature = "rapid-family")]
+            (Work::Rapid(c), None) => {
+                serving = true;
+                rapid::screen(c, &mut runner)?;
+                runner.verify()?;
+                return Ok(Left::Whole);
+            }
             (Work::Requests { started, requests }, None) => (started, requests),
             _ => return Err("a load of several lanes needs a server of them".into()),
         };
@@ -2545,6 +2577,10 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         }
         left.verified(|| runner.verify()).map(|()| left)
     })();
+    #[cfg(feature = "rapid-family")]
+    if let Some(c) = rapid_config {
+        if work.is_err() { c.closing("error"); }
+    }
     let looked = reports::last_look(&mut s);
     let work = work.map_err(|e| if serving { e } else { settled_or_noted(e.to_string(), &mut s, &load.teardown).into() });
     // No command or readout may outlive any of its tensor bindings.
@@ -2554,7 +2590,12 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     if let Some(encoder) = encoder.filter(|_| !matches!(work, Ok(Left::Refused))) {
         encoder.release(&mut s);
     }
-    ended(source, retired, reports::end(s, looked), work, &load.teardown)
+    let close = reports::end(s, looked);
+    #[cfg(feature = "rapid-family")]
+    if rapid_config.is_some() {
+        crate::engine::rapid_family::drained(work.is_err(), retired.is_ok() && close.is_ok());
+    }
+    ended(source, retired, close, work, &load.teardown)
 }
 
 /// How an owner ends: where its readers or its session did not close, the card stays closed, whatever

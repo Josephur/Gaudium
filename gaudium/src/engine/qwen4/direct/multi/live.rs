@@ -10,6 +10,8 @@ pub(in crate::engine::qwen4::direct) mod lanes;
 mod order;
 pub(in crate::engine::qwen4::direct) use kept::Parked;
 mod request;
+#[cfg(feature = "rapid-family")]
+pub(in crate::engine::qwen4::direct) mod rapid;
 pub(super) mod reset;
 mod rotate;
 pub(super) mod settle;
@@ -734,6 +736,8 @@ fn prepare_part(s: &mut DagSession, set: &Active<'_>, section: &Section<'_>, til
         |s, part| {
             let free = s.free_command_pages();
             let program = prepare(s, set, part).map_err(|e| format!("prepare {name} ({} nodes, {free} pages available): {e}", part.ops.len()))?;
+            #[cfg(feature = "rapid-family")]
+            crate::engine::rapid_family::remember(&program);
             Ok(Part { program, planned: Planned::of(t, part), names: if direct_trace::step_prof() { part.labels.to_vec() } else { vec![] } })
         },
         |s, parts| super::cleanup::release_all(parts.into_iter().map(|part| part.program), |p| s.release(p)),
@@ -747,16 +751,30 @@ fn prepare(s: &mut DagSession, set: &Active<'_>, section: &Section<'_>) -> Resul
         let ops = section.ops.iter().zip(mandatory).enumerate();
         ops.map(|(i, (op, after))| Ok(Node { op: op.bind(binder, set).map_err(|e| format!("node {i}: {e}"))?, after })).collect::<Result<Vec<_>>>()
     };
+    #[cfg(feature = "rapid-family")]
+    use crate::engine::rapid_family::{record, Mode};
     let companions = section.pairs.clone();
     if !section.reuse.is_empty() {
         let reuse = &section.reuse;
-        return s.prepare_tiled_windows_reusing(reuse, |binder| Ok(binder.with_tiled_reuse(nodes(binder)?, reuse).map_err(|e| format!("dependencies: {e}"))?));
+        return s.prepare_tiled_windows_reusing(reuse, |binder| {
+            let nodes = binder.with_tiled_reuse(nodes(binder)?, reuse).map_err(|e| format!("dependencies: {e}"))?;
+            #[cfg(feature = "rapid-family")]
+            let nodes = record(nodes, || Mode::Reusing(reuse.to_vec()));
+            Ok(nodes)
+        });
     }
     if companions.is_empty() {
-        return s.prepare_tiled_mixed_pipeline(|binder| Ok(binder.with_tiled_dependencies(nodes(binder)?).map_err(|e| format!("dependencies: {e}"))?));
+        return s.prepare_tiled_mixed_pipeline(|binder| {
+            let nodes = binder.with_tiled_dependencies(nodes(binder)?).map_err(|e| format!("dependencies: {e}"))?;
+            #[cfg(feature = "rapid-family")]
+            let nodes = record(nodes, || Mode::Tiled);
+            Ok(nodes)
+        });
     }
     s.prepare_parallel_gemms(|binder| {
         let nodes = binder.with_parallel_dependencies(nodes(binder)?, &companions).map_err(|e| format!("dependencies: {e}"))?;
+        #[cfg(feature = "rapid-family")]
+        let nodes = record(nodes, || Mode::Parallel(companions.clone()));
         Ok((nodes, companions))
     })
 }
@@ -1016,6 +1034,9 @@ fn launch(
 ) -> Result<()> {
     let r = match marked {
         Some(marked) => marked.run_ops(s, "verify step", &part.names, &part.program)?,
+        #[cfg(feature = "rapid-family")]
+        None => crate::engine::rapid_family::submit(s, &part.program)?,
+        #[cfg(not(feature = "rapid-family"))]
         None => s.run(&part.program)?,
     };
     part.planned.check(used, &r)?;

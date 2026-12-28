@@ -40,6 +40,8 @@ const GENERAL_ENV: &[&str] = &[
 ];
 /// Flags of other programs that the engine passes on. A flag of this binary never goes here.
 const FOREIGN_FLAGS: &[&str] = &[
+    // Private child mode of the separate rapid-family executable, never a gaudium option.
+    "--rapid-direct-worker",
     // the card queue tool's (`server/card_queue.rs` runs it)
     "--owner",
     "--lease",

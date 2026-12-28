@@ -18,6 +18,10 @@ use super::{
     TAP_LAYERS, VOCAB, VOCAB_PAD,
 };
 use crate::engine::direct_windows::Stager;
+#[cfg(not(feature = "rapid-family"))]
+use crate::engine::direct_list::merge_pair as mg_merge_pair;
+#[cfg(feature = "rapid-family")]
+use super::rapid::merge_pair as mg_merge_pair;
 use crate::engine::direct_pages::{
     grid::PageGrid,
     row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
@@ -2777,7 +2781,7 @@ impl PrefillPairDags {
     }
 }
 
-fn pf_pair_enabled() -> bool {
+pub(super) fn pf_pair_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("GAUDIUM_MG_PF_PAIR").map_or(true, |v| v.trim() != "0"))
 }
@@ -3959,7 +3963,7 @@ fn prepare_prefill_pair_dags(
                     Stream::Between(Some(l), next) => build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, views[tile], l, next),
                     Stream::Between(None, next) => build_pf_pre_only_stream(b, bound, slots, texts, layout, views[tile], next.ok_or("no layer")?),
                 };
-                let merged = crate::engine::direct_list::merge_pair(b, [build(0)?, build(1)?], &reuse, score_fn)?;
+                let merged = mg_merge_pair(b, [build(0)?, build(1)?], &reuse, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
             });
             programs.push(dag.map_err(|e| format!("pf_pair s{i}[{g}] prep: {e}"))?);
@@ -4091,7 +4095,7 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
 
 /// Zero all K/V cache spans once at startup using an 8 MiB zero tile in SRAM via stock eDMA
 /// so masked future positions in any page never hold stale NaN/Inf patterns (`0.0 * NaN`).
-fn zero_kv_cache(session: &mut DagSession, sram: ResidentBuffer, layout: &ModelLayout) -> Result<()> {
+pub(super) fn zero_kv_cache(session: &mut DagSession, sram: ResidentBuffer, layout: &ModelLayout) -> Result<()> {
     zero_spans(session, sram, layout.layers.iter().flat_map(|ls| [ls.k_cache, ls.v_cache]))
 }
 
@@ -4333,6 +4337,8 @@ impl ResidentModel {
             0,
             live,
             &ended,
+            #[cfg(feature = "rapid-family")]
+            None,
         )
         .map_err(|e| ended.told(e.to_string()).into())
     }
@@ -4384,12 +4390,14 @@ impl ResidentModel {
             beside,
             live,
             &ended,
+            #[cfg(feature = "rapid-family")]
+            None,
         )
         .map_err(|e| ended.told(e.to_string()).into())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_and_load_inner(
+    pub(super) fn open_and_load_inner(
         model_dir: &Path,
         files: &WeightFiles,
         kernels_dir: &Path,
@@ -4409,6 +4417,7 @@ impl ResidentModel {
         beside: u64,
         live: &crate::live_report::LiveReporter,
         ended: &Ended,
+        #[cfg(feature = "rapid-family")] rapid: Option<&crate::engine::rapid_family::Config>,
     ) -> Result<Self> {
         let with_draft = drafter.present();
         if with_draft && !with_block {
@@ -4744,6 +4753,46 @@ impl ResidentModel {
         if timing_only {
             model.close()?;
             return Err("GAUDIUM_DIRECT_SKIP timing run finished: no weights were loaded".into());
+        }
+        #[cfg(feature = "rapid-family")]
+        if let Some(c) = rapid {
+            // The binder borrows its authenticated texts. Keep them in this load frame while Rapid runs.
+            let lease = tapping.lease.expect("Rapid supplied the active owner lease");
+            use crate::engine::rapid_family;
+            let pairs = model.prefill_pair_dags.is_some();
+            // TODO(rusty-bends-overhaul): a generation reset invalidates every program, so replace all handles before replay.
+            if model.block_plan.is_some() || model.calib_dags.is_some() || model.draft_dags.is_some()
+                || model.steer.is_some() || model.taps.is_some() || model.pending_taps.is_some() {
+                c.closing("error");
+                let close = model.close().map_err(|e| e.to_string());
+                return Err(rapid_family::finish(Err("Rapid requires an isolated Muse text load".into()), close).unwrap_err().into());
+            }
+            model = super::rapid::screen(c, model, lease, sram, |m, decode| {
+                // Rebuild from the same authenticated kernels and tensor addresses. A partial
+                // attempt is reclaimed by the next generation reset before the closing control.
+                let logits = [m.layout.scratch.logits_out];
+                m.readout_dag = m.session.prepare_tiled_windows_reusing(&logits, |b| {
+                    Ok(direct_trace::edges(b, build_readout_nodes(b, &bound, slots, &texts, &m.layout)?, &logits, &[], "readout")?)
+                })?;
+                let mut step = || prepare_decode_plan(
+                    &mut m.session, &bound, &row_kernels, slots, &texts, &m.layout, None, false,
+                );
+                m.t1_plan = if decode { step()? } else { rapid_family::native(step)? };
+                let mut prompt = || prepare_prefill_dags_with(
+                    &mut m.session, &bound, &row_kernels, slots, &texts, &m.layout, None, None,
+                );
+                m.prefill_dags = if decode { rapid_family::native(prompt)? } else { prompt()? };
+                if pairs {
+                    let mut pair = || prepare_prefill_pair_dags(
+                        &mut m.session, &bound, &row_kernels, slots, &texts, &m.layout,
+                        None, sram.span(), pf_a_hbm, fp8_a_hbm,
+                    );
+                    m.prefill_pair_dags = Some(if !decode && rapid_family::rows() > PREFILL_ROWS as usize {
+                        pair()?
+                    } else { rapid_family::native(pair)? });
+                }
+                Ok(())
+            })?;
         }
         Ok(model)
     }
@@ -5400,6 +5449,47 @@ impl ResidentModel {
 mod exact_tests {
     use super::*;
     use super::super::MAX_CHUNKS;
+
+    #[cfg(feature = "rapid-family")]
+    #[test]
+    fn rapid_control_binds_serving_prompt_and_decode_pages() -> Result<()> {
+        use crate::engine::rapid_family;
+        use super::super::layout::WeightMode;
+        let mut texts = Texts::new();
+        texts.unread = true;
+        let slots = Slots::load_all(&mut texts, Path::new(""), false)?;
+        let l = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, 96 << 30, Drafter::Absent, WeightMode::Bf16, None, 8192)?;
+        for (rows, prefix) in [(512, 0), (1, 4096)] {
+            let pages = MG_GRID.group_pages((rows + prefix) as u32, 0);
+            let (t, input, out, name, reuse) = if rows > 1 {
+                let v = PfTileView::single(slots, &l, 0);
+                (PREFILL_ROWS, v.pf.nrm_a, v.pf.q_buf, "pf_group_pre[0]", pf_scratch_reuse(&l))
+            } else {
+                let step = StepViews::one(false, slots, &l);
+                let v = &step.all.0;
+                assert_eq!(v.s_rmsnorm, slots.rmsnorm_layer);
+                (v.t, v.nrm_a, v.q_buf, "decode_group(t=1,g=0)", step.reuse())
+            };
+            assert!(!reuse.is_empty());
+            let native = Dense::proj(false, t, HIDDEN, Q_DIM).products([input, l.layers[0].q_proj, out])?;
+            let nodes: Vec<_> = native.into_iter().map(|op| Node { op, after: vec![] }).collect();
+            assert!(!nodes.is_empty());
+            let ptr = nodes.as_ptr();
+            rapid_family::control(rows, prefix, || -> Result<()> {
+                let visible = super::super::rapid::visible;
+                let nodes = rapid_family::issue_if(nodes, |r, p| visible(name, r, p))?;
+                assert_eq!(rapid_family::checkpoint(), 1);
+                assert_eq!(ptr, nodes.as_ptr());
+                assert!(if rows > 1 {
+                    visible(&format!("pf_pages(l=3,c=0,p={pages},first=true)"), rows, prefix)
+                } else {
+                    visible(&format!("decode_chunk(t=1,l=3,c=0,pages={pages},first=true)"), rows, prefix)
+                });
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn page_programs_cover_every_key_of_a_tile_once() {

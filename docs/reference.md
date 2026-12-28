@@ -18,6 +18,29 @@ To add a flag or a variable: write its line in `print_usage` (`gaudium/src/main.
 `GAUDIUM_UPDATE_REFERENCE=1 cargo test --test reference_docs` to refresh the copy below, and
 commit both.
 
+## Rapid experiment commands
+
+See [Rapid](rapid.md) for examples, safety checks and results. Use `tools/rapid COMMAND --help` for details. `plan` is offline. Only `run` without `--prepare-only` requests a grant.
+
+| Command | Arguments and options |
+|---|---|
+| `plan`, `run` | Choose `prefill`, `decode` or `both`. Set `--model nano\|flash`, `--cards 1..8`, `--kv bf16\|fp8`, `--context 1024..262144` by 1,024, `--samples 2..20`, `--repeat 1..8`, `--wait 0..120` seconds and `--reserve-mib auto\|N`. Defaults are Nano on one card or Flash on four, BF16 KV, 8,192 context, three samples per arm in prefill and seven in decode, one pass, no idle wait and automatic scratch. |
+| Additional Direct models | `plan`, `init` and `run` accept `--model muse\|gemma4\|gemma4-e4b\|gemma4-12b\|gemma4-31b\|inkling2\|qwen3\|qwen3.6\|qwen3.8\|qwen4`. Use single-card BF16, priority or graph orders, zero extra reserve, prefill from zero or one decode row after a positive prefix. See [model limits](rapid.md#pick-the-model-first) for context and default rows. |
+| Candidate lists | `--count 1..64` defaults to 20 per phase. Instead supply `--variants FILE` for one phase or `--prefill FILE --decode FILE` for `both`. Repeat file options to combine lists. Only single phases accept `--prefix 0..8192` by 32 and `--rows N`. Prefill uses 32..1,024 by 32, then 2,048..8,192 by 1,024. Decode accepts 1..16. |
+| Control | `plan`, `init` and `run` accept `--baseline JSON\|FILE\|none` on Nano and Flash: an explicit override of the control, per phase, for example `{"prefill":{"chain":false}}`. Prefill takes `tile`, `pipeline`, `chain` and `time`, decode takes `time`. Without the option, or with `none`, the control is the program the engine resolves by itself, and the report prints its settings. Candidates inherit what they do not set. |
+| `plan` | `--out DIR` saves the checked bundle in a new directory. |
+| `init` | `prefill` or `decode` with optional `--model`, `--count`, `--rows` and `--cards`. Writes editable JSON to stdout. |
+| `run` | `--engine COMMIT`, `--prompt a\|b\|ab`, `--minutes 12..25` and `--prepare-only`. Use `--out DIR` only with preparation. `--allow-unbound` queues kernel replacements whose target the latest matching control never bound. A site adapter may add the run to the owner's queued or running session with the same settings. `--new-session` always loads the model again. |
+| `status`, `finish` | Pass the session ID. `status --until-ready` waits for another input window or shutdown. `finish` closes after submitted work. |
+| `attach`, `collect`, `cancel` | Pass the session ID. `attach` follows a session again after its terminal is gone. `collect` fetches and checks what the queue host has for a session nothing follows any more. `cancel` leaves the queue, or stops a running session after its current measurement. These need a site adapter that detaches sessions. |
+| `next` | `ID prefill\|decode` with `--count` or `--variants`, optional `--rows`, `--prefix`, `--samples` and `--allow-unbound`. Uses the session's model, prompt, placement, formats, context, scratch and control. Can be sent at any time after the session joined the queue and runs when the rounds before it are done. A batch that arrives after the runner stopped reading rounds is refused and named as not run. |
+| `doctor`, `build`, `kernels` | `--engine COMMIT` selects the committed engine. Defaults to the site pin or HEAD. `build` and `kernels` also accept `--cache DIR`. |
+| `kernel`, `changes` | Both accept `--engine COMMIT` and require `--out DIR`. `kernel TARGET.o SOURCE.c ...` accepts `--sweep NAME=1,2,4` for a single file. `changes COMMIT` accepts `--active kernels-NNN.tsv` to select actual control binds. |
+| `order` | `GRAPHS PLANNER.py ... --out DIR` runs trusted local scheduling scripts and saves checked orders. |
+| `report` | `ID\|DIRECTORY\|LOG [--plan DIR] [--json]` verifies the log and adjacent evidence when present. A session that stopped early shows the rounds that ended with an exact control and exits 1. |
+
+The separate `rapid-family` binary uses `--rapid-direct-worker` internally to identify the child process to the queue monitor. Start sessions with `tools/rapid run`.
+
 ## Continuing past end tokens
 
 Set `"ignore_eos": true` in a Chat Completions, Completions, native

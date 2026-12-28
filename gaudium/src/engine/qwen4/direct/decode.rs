@@ -1,5 +1,7 @@
 //! One Direct-SCAL context per engine. The worker owns every SCAL handle
 //! from open through drain and close, including when a caller disconnects.
+#[cfg(feature = "rapid-family")]
+pub(crate) use step::rapid;
 mod cache;
 mod profile;
 mod speculative;
@@ -475,7 +477,10 @@ pub(in crate::engine) fn load_with_transport(
         .name("q4-direct".to_owned())
         .spawn(move || {
             match draft {
-                Some(df) => speculative::run(config, load, df, tx, rx),
+                Some(df) => speculative::run(config, load, df, tx, rx,
+                    #[cfg(feature = "rapid-family")]
+                    None,
+                ),
                 None => run(config, load, tx, rx),
             }
             .map_err(|e| e.to_string())
