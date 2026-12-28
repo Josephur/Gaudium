@@ -139,9 +139,12 @@ pub(super) fn print_tail() {
          \x20                       lowered in. critical: between two routed expert products, which keep\n\
          \x20                       their places, the ready operation with the longest way to the end of\n\
          \x20                       the step goes first, and matrix products and kernels take turns.\n\
-         \x20                       Default: critical with BF16 weights and K/V, one lane, a loaded\n\
-         \x20                       context of up to 528,384 positions and no display or steering, listed\n\
-         \x20                       otherwise. Only the launch order changes (token-identical). It holds\n\
+         \x20                       Default: critical on one card without a display or steering, up to\n\
+         \x20                       these loaded contexts per lane: BF16 weights and K/V with 1 lane\n\
+         \x20                       528,384 positions, with 2 lanes 135,168 and with 4 lanes 69,632; FP8\n\
+         \x20                       experts (BF16 otherwise) with 1 lane 262,144. With --context-radar\n\
+         \x20                       alone, on its default layer: BF16, 1 lane, 262,144. All other loads:\n\
+         \x20                       listed. Only the launch order changes (token-identical). It holds\n\
          \x20                       for one-row steps, drafter blocks, the rows that check drafts and the\n\
          \x20                       steps several lanes share, not for prompt programs.\n\
          \x20 GAUDIUM_DIRECT_STEP_PROF  first,count = print the device and host time of Muse\n\

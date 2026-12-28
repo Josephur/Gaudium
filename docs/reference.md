@@ -1450,9 +1450,12 @@ Engine environment variables:
                         lowered in. critical: between two routed expert products, which keep
                         their places, the ready operation with the longest way to the end of
                         the step goes first, and matrix products and kernels take turns.
-                        Default: critical with BF16 weights and K/V, one lane, a loaded
-                        context of up to 528,384 positions and no display or steering, listed
-                        otherwise. Only the launch order changes (token-identical). It holds
+                        Default: critical on one card without a display or steering, up to
+                        these loaded contexts per lane: BF16 weights and K/V with 1 lane
+                        528,384 positions, with 2 lanes 135,168 and with 4 lanes 69,632; FP8
+                        experts (BF16 otherwise) with 1 lane 262,144. With --context-radar
+                        alone, on its default layer: BF16, 1 lane, 262,144. All other loads:
+                        listed. Only the launch order changes (token-identical). It holds
                         for one-row steps, drafter blocks, the rows that check drafts and the
                         steps several lanes share, not for prompt programs.
   GAUDIUM_DIRECT_STEP_PROF  first,count = print the device and host time of Muse
