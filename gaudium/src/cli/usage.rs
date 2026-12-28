@@ -106,6 +106,8 @@ pub(super) fn print_usage() {
          \x20                       keeping its aspect ratio on a 32-pixel grid. The reference\n\
          \x20                       area stays within 65,536 to 1,048,576 pixels per input.\n\
          \x20                       --kernels <dir> runs flow on card. Omit for host reference.\n\
+         \x20                       Single-lane BF16 uses matrix attention on compatible grids.\n\
+         \x20                       GAUDIUM_IMAGE_F32_ATTENTION=1 keeps F32 attention instead.\n\
          \x20                       --image-latents <new.f32> saves final HWC (64 channels),\n\
          \x20                       little-endian, before VAE scaling. Single renders only.\n\
          \x20                       --rapid-image flow|vae|both screens a candidate against the\n\

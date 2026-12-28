@@ -313,12 +313,20 @@ impl Model {
         let v = &self.config.vision;
         qwen_vl::tower(v, super::REFERENCE_PIXELS / (v.patch * v.patch))
     }
-    fn texts(kernels: &Path) -> Result<Option<crate::engine::direct_abi::TableTexts>> {
+    fn texts(
+        &self,
+        kernels: &Path,
+    ) -> Result<Option<(crate::engine::direct_abi::TableTexts, bool)>> {
+        let matrix = direct_flow::matrix_enabled(
+            self.weights.precision,
+            self.lanes,
+            std::env::var_os("GAUDIUM_IMAGE_F32_ATTENTION").as_deref(),
+        )?;
         if kernels.as_os_str().is_empty() {
             return Ok(None);
         }
-        crate::engine::direct_abi::TableTexts::load(&direct_flow::TABLE, kernels)
-            .map(Some)
+        crate::engine::direct_abi::TableTexts::load(direct_flow::table(matrix), kernels)
+            .map(|texts| Some((texts, matrix)))
             .map_err(err)
     }
     pub(crate) fn with_lanes(
@@ -335,7 +343,7 @@ impl Model {
 
     pub(crate) fn validate_files(&self, kernels: &Path, edits: bool) -> Result<()> {
         let tower = edits.then(|| self.tower()).transpose()?;
-        let texts = Self::texts(kernels)?;
+        let texts = self.texts(kernels)?;
         self.report(tower.as_ref(), texts.is_some())?;
         if let Some(t) = tower {
             Self::edit_files(&t, kernels)?;
@@ -396,7 +404,7 @@ impl Model {
         serve: impl FnOnce(&mut ResidentSession<'_>) -> Result<T>,
     ) -> Result<T> {
         let tower = edits.then(|| self.tower()).transpose()?;
-        let texts = Self::texts(kernels)?;
+        let texts = self.texts(kernels)?;
         let (report, arena) = self.report(tower.as_ref(), texts.is_some())?;
         let h6 = tower
             .as_ref()
@@ -490,7 +498,7 @@ impl Model {
             drop(upload);
             let flow = texts
                 .as_ref()
-                .map(|t| direct_flow::Flow::load(&mut session, self, t, check))
+                .map(|(t, matrix)| direct_flow::Flow::load(&mut session, self, t, *matrix, check))
                 .transpose()?;
             let vision = if let Some(tower) = tower {
                 check()?;

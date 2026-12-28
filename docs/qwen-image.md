@@ -5,15 +5,16 @@ This experimental Linux x86-64 backend uses stock Direct-SCAL. With
 flow-transformer attention, head normalization and rotary embedding,
 modulated LayerNorm, gated residuals, flow MLPs, Euler updates and the
 optional vision tower. Seven pinned TPC programs support both projection
-precisions.
+precisions. Single-lane BF16 also loads two head layout kernels and the
+two range softmax kernels shared with the vision encoders.
 Generation without a kernel directory uses the host flow reference with
 Direct projections. A supplied directory must pass kernel validation.
 
 The host prepares the text and image conditioning inputs, position angles,
 time features and initial noise. Direct flow keeps the hidden rows, Q/K/V,
 MLP intermediates and two alternating latent buffers in HBM. The final
-latent returns to the host for VAE decoding and PNG formatting. Device
-fidelity, sustained serving and performance await card qualification.
+latent returns to the host for VAE decoding and PNG formatting. The single-lane Turbo measurements below cover generation and editing.
+Sustained serving and multi-lane performance remain unqualified.
 
 For a single CLI render, `--image-latents <new.f32>` saves the final latent
 before VAE rescaling as raw little-endian F32 rows of shape
@@ -73,12 +74,23 @@ and without the optional vision tower. Inspection opens no device.
   otherwise. Embeddings, learned normalization weights, vision and VAE
   weights stay BF16. Flow prefix keys and values use F32.
 
-For a 512×512 RGB Turbo image at seed 42 and eight steps, converting to
+For a 512×512 RGB Turbo image at seed 42 and eight steps with F32 attention, converting to
 FP8 reduced the one-lane generation plan from 35.20 to 22.11 GiB. It took
 84.74 seconds to render compared with 76.62 seconds in BF16. Against the
 same CPU reference the images scored 38.48 and 52.50 dB PSNR respectively.
 Use FP8 to save memory. BF16 was faster and closer to the reference in
 this test.
+
+At the same seed, output size and step count, the single-lane BF16
+attention screen measured the following render times on stock Direct.
+The edit changed a red square to blue on white. PSNR compares each RGB
+output to the independent CPU image, using the same resized input for
+the edit. These are individual runs on separate cards.
+
+| Turbo 512×512 | F32 attention | Matrix attention | F32 PSNR | Matrix PSNR |
+| --- | ---: | ---: | ---: | ---: |
+| Generation | 76.62 s | 42.33 s | 52.50 dB | 52.27 dB |
+| Edit | 130.48 s | 56.20 s | 52.96 dB | 52.98 dB |
 
 ## Memory and conditioning
 
@@ -86,8 +98,17 @@ Before opening a device the owner budgets the packed text, transformer and
 VAE matrices, projection panels, optional reference encoder and workspace,
 alignment and stock runtime reserve. Direct flow adds 6,579,544,064 bytes
 of workspace, 32,768 bytes of head norms and a 2 GiB conditioning bank for
-32 blocks. FP8 also uses 5,898,496 bytes of resident flow channel scales. The largest attention panel holds 98,304 keys. Queries run in tiles
-of up to 128 rows with a running softmax, without a square score buffer.
+32 blocks. FP8 also uses 5,898,496 bytes of resident flow channel scales. The largest attention panel holds 98,304 keys.
+
+For single-lane BF16 generation and editing the matrix engines compute
+target attention when the rows tile evenly. Each head uses BF16 queries,
+keys, values and probabilities, with F32 scores and output. The range
+softmax excludes padding. Up to 4,096 padded keys use rotating slots
+in 36 MiB of reserved SRAM. Longer rows through 16,384 keys reuse the
+inactive tail of the query buffer in HBM. Conditioning, larger key
+counts, incompatible grids, FP8 and multiple lanes keep the F32 running
+softmax in tiles of up to 128 query rows. Set
+`GAUDIUM_IMAGE_F32_ATTENTION=1` to use that path throughout.
 
 One server worker keeps the matrix weights and enabled vision tower resident
 across requests for the same alias. It retains one complete conditioning

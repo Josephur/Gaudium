@@ -32,6 +32,8 @@ pub(crate) enum Bind<'a, 'b> {
     /// Checks every launch against its contract and writes it down, without a card.
     #[cfg(test)]
     Host(&'a tests::Launches),
+    #[cfg(test)]
+    Checked(&'a tests::Check<'a>),
 }
 
 impl Bind<'_, '_> {
@@ -40,6 +42,8 @@ impl Bind<'_, '_> {
             Self::Card(b, k) => Ok(Operation::Tpc(k.launch(b, kernel, views, scalars, space)?)),
             #[cfg(test)]
             Self::Host(all) => all.launch(kernel, views, scalars, space),
+            #[cfg(test)]
+            Self::Checked(bind) => bind(kernel, views, scalars, space),
         }
     }
 }
@@ -185,6 +189,31 @@ pub(crate) mod tests {
     use g2cf_exec::arena::Arena;
     use std::cell::RefCell;
 
+    pub(super) type Check<'a> = dyn Fn(usize, &[(Span, &[u32])], &[u32], IndexSpace) -> Result<Operation> + 'a;
+
+    /// Run the real tiled dependency and signalling checks, including the TPC reads
+    /// and writes which a transcript's placeholder copies cannot represent.
+    pub(crate) fn check_tiled(
+        table: &'static [TableKernel], buffers: &[Span], reuse: &[Span],
+        build: impl FnOnce(&Bind<'_, '_>, &mut Graph) -> Result<()>,
+    ) -> Result<()> {
+        use crate::engine::direct_abi::host_table;
+        use g2cf_exec::{packets::dag::Dag, tpc::{Cache, KERNEL_BYTES}};
+        let code = host_table(table, None)?;
+        let window = Arena::hbm(0x1001_6010_0000_0000, KERNEL_BYTES)?.backing();
+        let mut owned = buffers.to_vec();
+        owned.push(window);
+        let launch = |i: usize, views: &[(Span, &[u32])], scalars: &[u32], space: IndexSpace| {
+            let args = views.iter().map(|&(s, d)| Tensor::dense(s, d)).collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(Operation::Tpc(code[i].launch(&owned, window, &args, scalars, space, Cache::Prefetch)?))
+        };
+        let mut graph = Graph::default();
+        build(&Bind::Checked(&launch), &mut graph)?;
+        let nodes = Dag::with_tiled_reuse(graph.nodes, &owned, reuse)?;
+        assert!(Dag::tiled_window_pages(&nodes, reuse, 128)? > 0);
+        Ok(())
+    }
+
     /// The kernel launches of programs built without a card.
     pub(crate) struct Launches {
         pub(crate) table: &'static [TableKernel],
@@ -241,6 +270,13 @@ pub(crate) mod tests {
     }
 
     fn line_beside(line: Span) -> Span {
+        // The host stand-in for a score kernel may read SRAM. Flip the
+        // bottom line bit inside the same aligned pair, as HBM VAs do
+        // not describe this address space.
+        let sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES).unwrap().backing();
+        if sram.contains(line) {
+            return sram.subspan((line.address() - sram.address()) ^ 128, 128).unwrap();
+        }
         Arena::hbm(line.address() ^ (1 << 38), 4096).unwrap().backing().subspan(0, 128).unwrap()
     }
 }

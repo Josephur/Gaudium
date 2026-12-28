@@ -436,8 +436,9 @@ fn every_tower_has_a_layout_and_admissible_products() {
         let (n, block) = (t.slots, t.score_rows());
         let q = rows_of(l.heads[0], PAIR_LANES, 2, 0, block).unwrap();
         let [keys, values] = [(l.heads[1], PAIR_LANES), (l.heads[2], LANES)].map(|(s, lanes)| rows_of(s, lanes, 2, 0, n).unwrap());
-        score(&mut g, &t, block, q, keys, rows_of(l.scores[0], n, 4, 0, block).unwrap()).unwrap();
-        weigh(&mut g, &t, block, l.weights[0], values, rows_of(l.mixed, LANES, 4, 0, block).unwrap()).unwrap();
+        let tiles = tower_tiles(&t, &l);
+        tiles.score(&mut g, block, q, keys, rows_of(l.scores[0], n, 4, 0, block).unwrap()).unwrap();
+        tiles.weigh(&mut g, block, l.weights[0], values, rows_of(l.mixed, LANES, 4, 0, block).unwrap()).unwrap();
         // a step of a program holds fewer than 128 tiles
         for node in &g.nodes {
             let Operation::Fp32(op) = &node.op else { panic!("a rounded product") };

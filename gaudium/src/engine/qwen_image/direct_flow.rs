@@ -2,6 +2,7 @@
 //! A resident KV bank holds short conditioning sequences. Longer sequences
 //! use the same attention program with host-backed KV and a shared panel.
 use super::*;
+mod matrix;
 mod paired;
 use crate::engine::{
     direct_abi::{pin, TableKernel, TableKernels, TableTexts},
@@ -37,7 +38,39 @@ const W: u32 = D as u32;
 const H: u32 = DH as u32;
 const HEADS: u32 = W / H;
 
-pub(super) static TABLE: [TableKernel; 7] = [
+// Select the same authenticated kernel set at admission and startup.
+pub(super) fn matrix_enabled(
+    precision: WeightPrecision,
+    lanes: usize,
+    f32: Option<&std::ffi::OsStr>,
+) -> Result<bool> {
+    match f32.map(std::ffi::OsStr::to_str) {
+        None | Some(Some("0")) => Ok(precision == WeightPrecision::Bf16 && lanes == 1),
+        Some(Some("1")) => Ok(false),
+        _ => Err("GAUDIUM_IMAGE_F32_ATTENTION must be 0 or 1".into()),
+    }
+}
+
+#[test]
+fn matrix_selection() {
+    use WeightPrecision::{Bf16, Fp8};
+    assert!(matrix_enabled(Bf16, 1, None).unwrap());
+    assert!(matrix_enabled(Bf16, 1, Some("0".as_ref())).unwrap());
+    assert!(!matrix_enabled(Bf16, 1, Some("1".as_ref())).unwrap());
+    assert!(!matrix_enabled(Bf16, 2, None).unwrap());
+    assert!(!matrix_enabled(Fp8, 1, None).unwrap());
+    assert!(matrix_enabled(Bf16, 1, Some("yes".as_ref())).is_err());
+}
+
+pub(super) fn table(matrix: bool) -> &'static [TableKernel] {
+    if matrix {
+        &TABLE
+    } else {
+        &TABLE[..matrix::SPLIT]
+    }
+}
+
+pub(super) static TABLE: [TableKernel; 11] = [
     TableKernel {
         file: "image_stream_gaudi2.o",
         pin: pin(
@@ -153,6 +186,10 @@ pub(super) static TABLE: [TableKernel; 7] = [
             exact(t, &[(F32, dim); 3], 1, [n, 1], sp)
         },
     },
+    matrix::PACK,
+    matrix::MERGE,
+    crate::engine::direct_vit::head::SOFTMAX_KERNEL,
+    crate::engine::direct_vit::head::WIDE_SOFTMAX_KERNEL,
 ];
 
 // TODO(rusty-bends-overhaul): every launch covers only complete rows and fits the allocated panel.
@@ -252,6 +289,7 @@ struct Lane {
 pub(super) struct Flow<'k> {
     kernels: TableKernels<'k>,
     work: Workspace,
+    attention: Option<Span>,
     lanes: Vec<Lane>,
     mods: ResidentBuffer,
     final_gain: ResidentBuffer,
@@ -272,6 +310,7 @@ impl<'k> Flow<'k> {
         session: &mut DagSession,
         model: &Model,
         texts: &'k TableTexts,
+        matrix: bool,
         check: impl Fn() -> Result<()>,
     ) -> Result<Self> {
         check()?;
@@ -305,7 +344,18 @@ impl<'k> Flow<'k> {
         session
             .upload_range(work.unit, 0, &row_bytes(&vec![1.; 4 * D]))
             .map_err(err)?;
+        let attention = if matrix {
+            Some(
+                session
+                    .alloc_sram_aligned(matrix::SRAM, 256)
+                    .map_err(err)?
+                    .span(),
+            )
+        } else {
+            None
+        };
         Ok(Self {
+            attention,
             kernels,
             work,
             lanes,
@@ -669,25 +719,40 @@ impl Device<'_> {
         let base = 4 * self.mod_row.unwrap_or(0);
         let gain = |j| span(f.mods, base + j, 1);
         let mlp = format!("transformer_blocks.{i}.img_mlp");
+        let mixed = if side.is_none() && key_base == 0 {
+            f.attention
+                .zip(matrix::Plan::new(n, total))
+                .map(|(sram, p)| p.run(self, sram))
+                .transpose()?
+        } else {
+            None
+        };
         for (at, len) in tiles(n) {
             let dim = [W, len as u32];
             let x = span(w.x, stripe(at, side), len)?;
             let a = span(w.a, 0, len)?;
             let b = span(w.b, 0, len)?;
             let c = span(w.c, 0, len)?;
-            self.launch(
-                2,
-                &[
-                    (span(w.queries, stripe(at, side), len)?, &dim),
-                    (span(w.k, key_base, total)?, &keys),
-                    (span(w.v, key_base, total)?, &keys),
-                    (panel(target.ends, at, len, 4)?, &[len as u32]),
-                    (a, &dim),
-                ],
-                &[],
-                len as u32 * HEADS,
-            )?;
-            self.project(&out_key, len, a, b)?;
+            let input = if let Some(output) = mixed {
+                output
+                    .subspan(at as u64 * ROW, len as u64 * ROW)
+                    .map_err(err)?
+            } else {
+                self.launch(
+                    2,
+                    &[
+                        (span(w.queries, stripe(at, side), len)?, &dim),
+                        (span(w.k, key_base, total)?, &keys),
+                        (span(w.v, key_base, total)?, &keys),
+                        (panel(target.ends, at, len, 4)?, &[len as u32]),
+                        (a, &dim),
+                    ],
+                    &[],
+                    len as u32 * HEADS,
+                )?;
+                a
+            };
+            self.project(&out_key, len, input, b)?;
             if side.is_some() && self.model.pair_mlp {
                 // Q is dead after this attention tile. Keep its residual
                 // there and place normalized MLP inputs in adjacent stripes.
@@ -790,6 +855,14 @@ impl Device<'_> {
         let ends = mask(r.tokens(), past, None)?;
         let angles = Angles::image(&dit::grid(p.frame, r.width / SCALE, r.height / SCALE));
         self.geometry(&angles, &ends)?;
+        if f.attention.is_some() && matrix::Plan::new(r.tokens(), past + r.tokens()).is_some() {
+            let ranges = [0u32.to_le_bytes(), ends[0].to_le_bytes()]
+                .concat()
+                .repeat(r.tokens());
+            self.session
+                .upload_range(f.lanes[self.lane].target.ends, (4 * TARGET) as u64, &ranges)
+                .map_err(err)?;
+        }
         if f.lanes.len() == 1 {
             let times = time_rows(&sigmas[..sigmas.len() - 1], 200)?;
             self.put_rows(w.time, 0, &times)?;

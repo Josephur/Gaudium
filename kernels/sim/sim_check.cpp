@@ -4137,6 +4137,36 @@ static std::string case_block_softmax(Glue& g) {
 // An independent partial sort checks both the retained candidates and the
 // maximum omitted value. Work in integer keys to preserve both signs of zero.
 // The same natural F32 rows on either side of BF16 and FP8 projections.
+// Check both halves of a key group, the next group and zero padding.
+// Distinct head and token coordinates catch incorrect strides at either boundary.
+static std::string case_image_layout(Glue& g) {
+    constexpr unsigned H=32, D=128, Q=128, K=135, P=256;
+    Buf q(DATA_F32,{D*H,Q}), k(DATA_F32,{D*H,K}), v=k;
+    Buf a(DATA_BF16,{D,H*Q}), b(DATA_BF16,{D,H*P}), c=b;
+    Buf y(DATA_F32,{D,H*Q}), z=q;
+    for (unsigned i=0;i<D*H*K;++i) {
+        k.f32()[i]=std::sin(i*.005f);
+        v.f32()[i]=std::cos(i*.007f);
+        if (i<D*H*Q) q.f32()[i]=std::sin(i*.009f);
+    }
+    auto err=simulate(g,"image_split",{&q,&k,&v},{&a,&b,&c},{},nullptr,false,P*H);
+    if (!err.empty()) return err;
+    for (unsigned h=0;h<H;++h) for (unsigned r=0;r<P;++r) for (unsigned d=0;d<D;++d) {
+        unsigned src=(r*H+h)*D+d, dst=(h*P+r)*D+d;
+        unsigned value=(h*P+r/128*128+2*(r%64)+(r%128)/64)*D+d;
+        if (b.bf16()[dst]!=f32_to_bf16(r<K?k.f32()[src]:0.f)) return "key or padding";
+        if (c.bf16()[value]!=f32_to_bf16(r<K?v.f32()[src]:0.f)) return "value lane or padding";
+        if (r<Q) {
+            unsigned j=(h*Q+r)*D+d;
+            if (a.bf16()[j]!=f32_to_bf16(q.f32()[src]*0.08838834764831845f)) return "query scale or order";
+            y.f32()[j]=q.f32()[src];
+        }
+    }
+    err=simulate(g,"image_join",{&y},{&z},{},nullptr,false,Q*H);
+    if (!err.empty()) return err;
+    return z.bytes==q.bytes ? "" : "head join";
+}
+
 static std::string case_image_flow(Glue& g) {
     constexpr int D = 4096, N = 3;
     Buf x(DATA_F32,{D,N}), y(DATA_F32,x.sizes), mod(DATA_F32,{D}), out(DATA_F32,x.sizes);
@@ -8660,6 +8690,7 @@ static const Case CASES[] = {
     {"vit_sandwich", case_vit_sandwich},
     {"vit_clip", case_vit_clip},
     {"ga_audio", case_ga_audio},
+    {"image_layout", case_image_layout},
     {"image_flow", case_image_flow},
     {"image_resident", case_image_resident},
     {"direct_shortlist", case_direct_shortlist},

@@ -1613,7 +1613,7 @@ $(patsubst %,$(KDIR)/%_gaudi2.o,attn_softmax_pack ga_softmax_ring ga_softmax_rin
 $(filter $(KDIR)/gdn_%,$(KERNEL_OBJS)): $(TPC_SRC)/gdn_ops.h
 
 # Single-stream image flow transformer
-IMAGE_OBJS := $(patsubst %,$(KDIR)/image_%_gaudi2.o,stream heads attention pack restore mix)
+IMAGE_OBJS := $(patsubst %,$(KDIR)/image_%_gaudi2.o,stream heads attention pack restore mix split join)
 $(IMAGE_OBJS): $(KDIR)/%.o: $(TPC_SRC)/%.c $(TPC_SRC)/image_common.h $(TPC_SRC)/vit_common.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/image_pack8_gaudi2.o: $(TPC_SRC)/image_pack_gaudi2.c $(TPC_SRC)/image_common.h $(TPC_SRC)/vit_common.h | $(KDIR)
