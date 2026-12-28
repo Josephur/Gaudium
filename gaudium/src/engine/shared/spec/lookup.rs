@@ -233,6 +233,12 @@ impl SuffixIndex {
         let period = self.seq.len() - 1 - m.end;
         self.seq[m.end + 1 + i % period]
     }
+
+    /// Both adaptive and fixed blocks stop at a picture or a corpus separator.
+    // TODO(rusty-bends-overhaul): a continuation offered for verification is a vocabulary token.
+    pub fn text_continuation(&self, m: SuffixMatch, i: usize, vocab: i32) -> Option<i32> {
+        Some(self.continuation(m, i)).filter(|&t| (0..vocab).contains(&t))
+    }
 }
 
 /// The request's tokens: does the sequence end in tokens that occurred before? (The gate signal
@@ -325,7 +331,7 @@ impl SuffixLookup {
             return None;
         }
         (0..max_draft)
-            .map(|j| Some(self.index.continuation(m, j)).filter(|&t| (0..vocab).contains(&t)))
+            .map(|j| self.index.text_continuation(m, j, vocab))
             .collect()
     }
 }

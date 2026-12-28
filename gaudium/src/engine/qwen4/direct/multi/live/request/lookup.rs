@@ -1,4 +1,4 @@
-//! Bounded, adaptive host-side suffix lookup for 4K single-lane Direct DFlash2.
+//! Bounded, adaptive host-side suffix lookup for single-lane Direct DFlash2.
 //!
 //! Only target-verified, committed tokens enter the history (never padded prompt
 //! tails and never rejected or in-flight speculative drafts). Every proposed
@@ -7,11 +7,10 @@
 //! (`v.context`), updating all five drafter ring K/V caches identically while
 //! skipping the ~1.0 ms block pass and `blk_scores` readout.
 
-use super::{width, Result, KV_CHUNK, VOCAB};
+use super::{width_for_ctx, Result, VOCAB};
+use crate::engine::shared::prefix_cache::ImageId;
 use crate::engine::shared::spec::lookup::{SuffixIndex, SuffixMatch};
 
-/// Maximum committed token history indexed for one 4K Direct DFlash2 request.
-pub(super) const MAX_HISTORY: usize = KV_CHUNK as usize;
 /// Exact n-gram anchor length for the hash chain (the shared index's).
 pub(super) const GRAM: usize = crate::engine::shared::spec::lookup::GRAM;
 /// Maximum backward suffix extension measured per candidate occurrence.
@@ -67,8 +66,10 @@ pub(super) enum StepOrigin {
 pub(super) struct SuffixLookup {
     /// Committed tokens and their 4-gram chain (the index every family's lookup shares).
     index: SuffixIndex,
-    /// Auxiliary code and its separator are outside the request's position space.
+    /// The optional corpus is outside the lane's position space.
     offset: usize,
+    limit: usize,
+    minimum: usize,
     closed: bool,
     sampled: bool,
     regime: Regime,
@@ -105,10 +106,31 @@ fn budget_width(need: u64) -> usize {
 }
 
 impl SuffixLookup {
+    #[cfg(test)]
     pub(super) fn new(sampled: bool) -> Self {
-        Self {
-            index: SuffixIndex::new(&[]),
-            offset: 0,
+        Self::from_prompt(sampled, 4096, GRAM, &[], &[], &[]).unwrap()
+    }
+
+    // TODO(rusty-bends-overhaul): only live positions consume the lane limit, and image
+    // rows and corpus boundaries cannot be matched or proposed as text.
+    pub(super) fn from_prompt(
+        sampled: bool, limit: usize, minimum: usize, prompt: &[i32], images: &[ImageId], corpus: &[i32],
+    ) -> Result<Self> {
+        if prompt.len() > limit {
+            return Err("lookup prompt exceeds the loaded lane".into());
+        }
+        let mut history = std::borrow::Cow::Borrowed(prompt);
+        for image in images {
+            let start = usize::try_from(image.start)?;
+            let end = start.checked_add(usize::try_from(image.len)?).ok_or("lookup image overflow")?;
+            history.to_mut().get_mut(start..end).ok_or("lookup image outside prompt")?.fill(-1);
+        }
+        let index = SuffixIndex::new_with_corpus(corpus, &history);
+        Ok(Self {
+            offset: index.tokens().len() - prompt.len(),
+            limit,
+            minimum,
+            index,
             closed: false,
             sampled,
             regime: Regime::Cold,
@@ -118,18 +140,7 @@ impl SuffixLookup {
             good_streak: 0,
             #[cfg(test)]
             stats: Stats::default(),
-        }
-    }
-
-    /// Indexes an auxiliary line-stripped lookup corpus before live committed history (separated
-    /// by `-1` sentinels so matches never bridge across block boundaries).
-    // TODO(rusty-bends-overhaul): auxiliary tokens precede live history and consume no lane positions.
-    pub(super) fn push_corpus(&mut self, corpus: &[i32]) {
-        if corpus.is_empty() || !self.index.tokens().is_empty() {
-            return;
-        }
-        self.index.push_corpus(&corpus[..corpus.len().min(MAX_HISTORY)]);
-        self.offset = self.index.tokens().len();
+        })
     }
 
     fn committed(&self) -> &[i32] {
@@ -140,15 +151,15 @@ impl SuffixLookup {
     ///
     /// Never pass padded prompt suffixes or speculative draft tokens here.
     // TODO(rusty-bends-overhaul): only validated committed tokens in 0..VOCAB
-    // enter history, and committed().len() never exceeds MAX_HISTORY.
+    // enter history, and committed().len() never exceeds the loaded limit.
     pub(super) fn push_committed(&mut self, tokens: &[i32]) -> Result<()> {
         for &tok in tokens {
             if !valid_token(tok) {
                 return Err("invalid committed lookup token".into());
             }
-            if self.closed || self.committed().len() >= MAX_HISTORY {
-                // Terminal token at/past KV_CHUNK cannot start a speculative
-                // step anyway; close cleanly without overflowing MAX_HISTORY.
+            if self.closed || self.committed().len() >= self.limit {
+                // Terminal token at the lane limit cannot start a speculative
+                // step anyway; close cleanly without overflowing the index.
                 self.closed = true;
                 continue;
             }
@@ -175,10 +186,6 @@ impl SuffixLookup {
         m
     }
 
-    fn continuation_token(&self, m: SuffixMatch, offset: usize) -> i32 {
-        self.index.continuation(m, offset)
-    }
-
     fn cold_min_match(&self) -> usize {
         let base = if self.sampled {
             COLD_MIN_MATCH_SAMPLED
@@ -192,11 +199,11 @@ impl SuffixLookup {
     /// Proposes a bounded, validated speculative block anchored at `anchor`
     /// when committed history has a sufficiently confident suffix match.
     ///
-    /// Returns `Ok(None)` when `k == 0`, near the 4096 context ceiling, in
+    /// Returns `Ok(None)` when `k == 0`, near the end of the lane, in
     /// cooldown without an override match, or when no strong suffix match exists.
     // TODO(rusty-bends-overhaul): every returned LookupHit satisfies
     // tokens[0] == anchor, tokens.len() in {2, 4, 8}, tokens.len() <= max_width,
-    // (!adaptive => tokens.len() == max_width), next_pos + tokens.len() <= KV_CHUNK,
+    // (!adaptive => tokens.len() == max_width), next_pos + tokens.len() <= limit,
     // and every token in 0..VOCAB.
     pub(super) fn propose_block(
         &mut self,
@@ -210,11 +217,11 @@ impl SuffixLookup {
         if !valid_token(anchor) {
             return Err("invalid lookup anchor token".into());
         }
-        let max_width = width(k, next_pos);
+        let max_width = width_for_ctx(k, next_pos, self.limit);
         if k == 0 || max_width <= 1 || remaining == 0 || self.closed {
             return Ok(None);
         }
-        if !matches!(max_width, 2 | 4 | 8) || next_pos + max_width > MAX_HISTORY {
+        if !matches!(max_width, 2 | 4 | 8) || next_pos + max_width > self.limit {
             return Err("invalid lookup schedule width".into());
         }
         let history = self.committed();
@@ -225,6 +232,9 @@ impl SuffixLookup {
             return Ok(None);
         };
 
+        if matched.len < self.minimum {
+            return Ok(None);
+        }
         let cold_min = self.cold_min_match();
         let cold_wide_min = (cold_min + 2).min(MAX_MATCH);
         let raw_want = match self.regime {
@@ -281,11 +291,9 @@ impl SuffixLookup {
         let mut drafts = Vec::with_capacity(probe_drafts);
         let mut eos_cap = None;
         for j in 0..probe_drafts {
-            let tok = self.continuation_token(matched, j);
-            if !valid_token(tok) {
-                // A continuation can reach the end of an auxiliary code fragment.
+            let Some(tok) = self.index.text_continuation(matched, j, VOCAB as i32) else {
                 return Ok(None);
-            }
+            };
             // If row j predicts EOS (`tok`), r.verify stops at n = j + 1.
             if eos_cap.is_none() && is_eos(tok) {
                 eos_cap = Some((j + 1) as u64);
@@ -302,7 +310,7 @@ impl SuffixLookup {
         if !matches!(chosen_width, 2 | 4 | 8)
             || chosen_width > max_width
             || (!adaptive && chosen_width != max_width)
-            || next_pos + chosen_width > MAX_HISTORY
+            || next_pos + chosen_width > self.limit
         {
             return Err("invalid lookup width selection".into());
         }
@@ -462,22 +470,6 @@ impl SuffixLookup {
 mod tests {
     use super::*;
 
-    #[test]
-    fn auxiliary_code_does_not_advance_the_request_cursor() -> Result<()> {
-        let corpus: Vec<_> = (1..=20).collect();
-        let mut lookup = SuffixLookup::new(false);
-        lookup.push_corpus(&corpus);
-        lookup.push_committed(&corpus[..8])?;
-        let hit = lookup.propose_block(8, 7, 7, true, 8, |_| false)?.unwrap();
-        assert_eq!(hit.tokens, &corpus[7..15]);
-        // A candidate that would include the separator falls back to DFlash2.
-        let mut short = SuffixLookup::new(false);
-        short.push_corpus(&corpus[..11]);
-        short.push_committed(&corpus[..8])?;
-        assert!(short.propose_block(8, 7, 7, true, 8, |_| false)?.is_none());
-        Ok(())
-    }
-
     /// The Qwen4 search as it was before it shared `SuffixIndex` (a `u16` hash chain over the
     /// committed tokens), kept as the oracle the shared index must agree with.
     struct OldChain {
@@ -557,7 +549,7 @@ mod tests {
                     let last = old.history.len() - 1;
                     for j in 0..9 {
                         let period = last - m.end;
-                        assert_eq!(lu.continuation_token(m, j), old.history[m.end + 1 + j % period]);
+                        assert_eq!(lu.index.continuation(m, j), old.history[m.end + 1 + j % period]);
                     }
                 }
             }
@@ -856,7 +848,7 @@ mod tests {
             .propose_block(fill[4088], 4088, 7, true, 64, |_| false)?
             .expect("pos 4088 + 8 == 4096 fits");
         assert_eq!(hit_4088.tokens.len(), 8);
-        assert_eq!(4088 + hit_4088.tokens.len(), MAX_HISTORY);
+        assert_eq!(4088 + hit_4088.tokens.len(), near.limit);
 
         near.push_committed(&[fill[4089 % 64]])?;
         assert_eq!(near.history().len(), 4090);
@@ -865,10 +857,10 @@ mod tests {
             None
         );
 
-        // Terminal token pushing past MAX_HISTORY closes cleanly without overflow/error.
+        // Terminal token pushing past the lane limit closes cleanly without overflow/error.
         let tail = vec![7; 10];
         near.push_committed(&tail)?;
-        assert_eq!(near.history().len(), MAX_HISTORY);
+        assert_eq!(near.history().len(), near.limit);
         assert!(near.is_closed());
         assert_eq!(near.propose_block(7, 4088, 7, true, 64, |_| false)?, None);
         Ok(())

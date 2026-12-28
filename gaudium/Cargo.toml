@@ -22,8 +22,7 @@ rusty-bends = ["dep:rusty-bends-build", "gaudium-text/rusty-bends", "gaudium-bas
 # compiler and builds through `tools/rattle/cargo`. `rattle-trial` adds the panics that the tests raise.
 rattle = ["dep:gaudium-rattle", "gaudium-text/rattle", "gaudium-base/rattle", "gaudium-pictures/rattle", "gaudium-video/rattle", "gaudium-card/rattle"]
 rattle-trial = ["rattle", "gaudium-text/rattle-trial", "gaudium-base/rattle-trial", "gaudium-pictures/rattle-trial", "gaudium-video/rattle-trial", "gaudium-card/rattle-trial"]
-# Temporary disabled-by-default experiment: bounded adaptive host-side suffix
-# lookup for 4K single-lane Direct DFlash2 (workstream 5).
+# Compatibility flag. Direct DFlash2 now uses the shared prompt lookup setting.
 q4-direct-lookup = []
 # Adaptive single-stream Direct DFlash2. The batched executor is unchanged.
 q4-direct-single = ["q4-direct-lookup"]
