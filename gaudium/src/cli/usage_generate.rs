@@ -672,14 +672,15 @@ pub(super) fn print_tail() {
          \x20                       GAUDIUM_NEMO_FP8=0|1 for V2 FP8-143 SRAM-B experts and the\n\
          \x20                       full FP8 draft head. Per-part settings take precedence.\n\
          \x20                       With --precision auto and no weight settings, one lane on\n\
-         \x20                       one card uses V2 routed experts when their geometry and\n\
+         \x20                       one or four cards uses V2 routed experts when geometry and\n\
          \x20                       reports firmware allow it. Dense and shared weights, mixers\n\
-         \x20                       and the target head stay BF16. With one card and MTP, hybrid\n\
+         \x20                       and the target head stay BF16. With MTP, these hybrid\n\
          \x20                       loads use a full FP8 draft head if it fits at the requested\n\
          \x20                       context, otherwise the shared BF16 head. Set GAUDIUM_DRAFT_SHORTLIST=0\n\
          \x20                       to keep the shared head. The loaded formats\n\
          \x20                       line reports experts=fp8-v2 or experts=file. V2 can change\n\
-         \x20                       target tokens. Set GAUDIUM_NEMO_MOE_V2=0 for file experts.\n\
+         \x20                       target tokens. Use --precision bf16 or\n\
+         \x20                       GAUDIUM_NEMO_MOE_V2=0 for file experts.\n\
          \x20                       GAUDIUM_NEMO_LBF16_TRUNK=0|1|speed (default off) streams\n\
          \x20                       lossless BF16 trunk weights. Mode 1 keeps expanding FFNs\n\
          \x20                       raw. Experimental speed also keeps matrices raw when\n\

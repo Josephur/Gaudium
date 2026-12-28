@@ -1003,7 +1003,7 @@ pub(crate) fn plan_direct(
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let auto_chain = formats.precision() == Some(crate::engine::fp8_graph::WeightPrecision::HybridMoeFp8)
-        && StageFormats::schedule_layout(spec, cards.len(), opts.state.lanes)
+        && StageFormats::native_layout(spec, cards.len(), opts.state.lanes)
         && opts.state.kv_format == crate::engine::nemochonk::spec::KvCacheFormat::Bf16
         && (64..=1024).contains(&opts.tile_rows)
         && std::env::var_os(super::dag_sched::ENV).is_none()
@@ -1522,9 +1522,9 @@ mod tests {
         let opts = flash_opts(262_144, 1, 4, 1024, 4, true);
         let cards: Vec<_> = parse_pci_list("01:00.0,02:00.0,03:00.0,04:00.0").unwrap()
             .into_iter().map(CardBudget::test_hl225).collect();
-        assert!(StageFormats::schedule_layout(&spec, cards.len(), opts.state.lanes));
-        assert!(!StageFormats::schedule_layout(&spec, 4, 2));
-        assert!(!StageFormats::schedule_layout(&spec, 2, 1));
+        assert!(StageFormats::native_layout(&spec, cards.len(), opts.state.lanes));
+        assert!(!StageFormats::native_layout(&spec, 4, 2));
+        assert!(!StageFormats::native_layout(&spec, 2, 1));
         for precision in [WeightPrecision::Bf16, WeightPrecision::HybridMoeFp8] {
             let (formats, wire) = StageFormats::for_layout(
                 &spec, precision, FormatSettings::default(), cards.len(), 1, true, false,
@@ -1538,7 +1538,7 @@ mod tests {
                     &spec, &plan, stage, opts.state, opts.tile_rows, 2, opts.max_step_rows, &formats,
                 ).unwrap();
                 assert_eq!(arena.formats, formats);
-                let eligible = StageFormats::schedule_layout(&spec, arena.world_size, arena.lanes as u64);
+                let eligible = StageFormats::native_layout(&spec, arena.world_size, arena.lanes as u64);
                 let auto = Schedule::automatic(&spec, &arena, eligible, true);
                 assert_eq!(Schedule::automatic(&spec, &arena, false, true), Schedule::Default);
                 if precision == WeightPrecision::Bf16 {
@@ -1549,6 +1549,48 @@ mod tests {
                     assert_eq!(Schedule::automatic(&spec, &arena, eligible, true), Schedule::PolishBurst);
                 }
             }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn four_card_auto_places_the_hybrid_drafter_only_for_an_enabled_mtp_load() {
+        use super::super::stage_loader::FormatSettings;
+        use crate::engine::fp8_graph::WeightPrecision;
+        let spec = flash_spec_for_tests();
+        let opts = flash_opts(262_144, 1, 4, 1024, 4, true);
+        let cards: Vec<_> = parse_pci_list("01:00.0,02:00.0,03:00.0,04:00.0").unwrap()
+            .into_iter().map(CardBudget::test_hl225).collect();
+        let layout = Some((cards.len(), opts.state.lanes));
+        let fit = |f: &StageFormats| {
+            plan_direct(&spec, opts, cards.clone(), None, 0, f, TileOptions::default())
+        };
+        let resolve = |precision, settings| StageFormats::for_layout(
+            &spec, precision, settings, cards.len(), opts.state.lanes, true, false,
+        ).unwrap();
+        let (auto, settings) = resolve(WeightPrecision::Auto, FormatSettings::default());
+        assert_eq!(auto, StageFormats { v2_experts: true, ..StageFormats::BF16 });
+        let (plan, chosen, wire) = auto.place_with_draft(&spec, settings.clone(), layout, false, fit).unwrap();
+        assert_eq!(plan.stages.len(), 4);
+        assert!(chosen.draft_head.has_full_fp8(spec.vocab_size as usize));
+        assert_eq!(StageFormats::resolve(&spec, wire.vars()).unwrap(), chosen);
+        for other in [None, Some((4, 2)), Some((2, 1))] {
+            let (_, kept, _) = auto.place_with_draft(&spec, settings.clone(), other, false, |_| Ok(())).unwrap();
+            assert_eq!(kept, auto);
+        }
+        let tight = |f: &StageFormats| if *f == auto { Ok(()) } else { Err("head exceeds budget".to_string()) };
+        let (_, fallback, sent) = auto.place_with_draft(&spec, settings, layout, false, tight).unwrap();
+        assert_eq!(fallback, auto);
+        assert_eq!(StageFormats::resolve(&spec, sent.vars()).unwrap(), fallback);
+        assert!(chosen.place_with_draft(&spec, wire, layout, false, tight).is_err());
+        for (precision, settings) in [
+            (WeightPrecision::Bf16, FormatSettings::default()),
+            (WeightPrecision::Auto, FormatSettings { moe_v2: Some("0".into()), ..Default::default() }),
+        ] {
+            let (file, settings) = resolve(precision, settings);
+            let (_, kept, sent) = file.place_with_draft(&spec, settings, layout, false, fit).unwrap();
+            assert_eq!(kept, StageFormats::BF16);
+            assert_eq!(StageFormats::resolve(&spec, sent.vars()).unwrap(), kept);
         }
     }
 
@@ -1571,7 +1613,7 @@ mod tests {
         let fit = |cards: &[CardBudget], formats: &StageFormats| {
             plan_direct(&spec, opts, cards.to_vec(), None, 0, formats, TileOptions::default())
         };
-        let (plan, chosen, sent) = f.place_with_draft(&spec, s.clone(), single, false, |f| fit(&cards, f)).unwrap();
+        let (plan, chosen, sent) = f.place_with_draft(&spec, s.clone(), Some((cards.len(), 1)), false, |f| fit(&cards, f)).unwrap();
         assert_eq!(chosen.draft_head.has_full_fp8(spec.vocab_size as usize), single);
         assert_eq!(StageFormats::resolve(&spec, sent.vars()).unwrap(), chosen);
         for stage in &plan.stages {
@@ -1585,11 +1627,11 @@ mod tests {
         let base = fit(&cards, &StageFormats::BF16).unwrap();
         let mut tight = cards.clone();
         tight[0].usable_hbm_bytes = base.stages[0].total_hbm_bytes;
-        let (kept, fallback, wire) = f.place_with_draft(&spec, s, true, false, |f| fit(&tight, f)).unwrap();
+        let (kept, fallback, wire) = f.place_with_draft(&spec, s, Some((cards.len(), 1)), false, |f| fit(&tight, f)).unwrap();
         assert_eq!(fallback, f);
         assert_eq!(StageFormats::resolve(&spec, wire.vars()).unwrap(), f);
         assert!(kept.stages[0].total_hbm_bytes <= tight[0].usable_hbm_bytes);
-        assert!(chosen.place_with_draft(&spec, sent, true, false, |f| fit(&tight, f)).is_err());
+        assert!(chosen.place_with_draft(&spec, sent, Some((cards.len(), 1)), false, |f| fit(&tight, f)).is_err());
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

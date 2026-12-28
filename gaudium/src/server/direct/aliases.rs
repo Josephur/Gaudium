@@ -1479,10 +1479,10 @@ pub(in crate::server) fn routes_of(
                 let slot_h = crate::engine::nemochonk::experts::wide::resolve_prefill_slot_h()?;
                 let tile_rows =
                     nc_engine::resolve_arena_tile_rows_for_spec(policy, &nc_spec, cards, qcfg.max_ctx, slot_h)?;
-                let single_mtp = cards == 1 && qcfg.lanes == 1
-                    && matches!(drafter, crate::engine::nemochonk::runtime::drafter::DrafterKind::BuiltInMtp { .. });
+                let mtp_layout = matches!(drafter, crate::engine::nemochonk::runtime::drafter::DrafterKind::BuiltInMtp { .. })
+                    .then_some((cards, qcfg.lanes));
                 let (p, formats, _) = formats.place_with_draft(
-                    &nc_spec, settings, single_mtp, false, |formats| nc_engine::plan_with_readers(
+                    &nc_spec, settings, mtp_layout, false, |formats| nc_engine::plan_with_readers(
                         &nc_spec.clone().with_scan(formats, true)?,
                         &pci_list,
                         qcfg.max_ctx,

@@ -535,14 +535,8 @@ impl StageFormats {
         (matches!(self.dense, DensePrecision::Fp8), self.v2_experts)
     }
 
-    /// The measured layouts use native routed experts. The same geometry check as the
-    /// drafter keeps other dimensions on their original path.
+    // TODO(rusty-bends-overhaul): the same card, lane and geometry check gates hybrid defaults at admission and startup.
     pub(crate) fn native_layout(spec: &NemoChonkSpec, cards: usize, lanes: u64) -> bool {
-        cards == 1 && Self::schedule_layout(spec, cards, lanes)
-    }
-
-    // TODO(rusty-bends-overhaul): schedule eligibility must never select a different precision.
-    pub(crate) fn schedule_layout(spec: &NemoChonkSpec, cards: usize, lanes: u64) -> bool {
         matches!(cards, 1 | 4) && lanes == 1
             && spec.blocks.iter().any(|b| matches!(b.ffn, Some(FfnSpec::ShortcutMoe(_))))
             && Self::check_v2_geometry(spec).is_ok()
@@ -593,18 +587,19 @@ impl StageFormats {
         Self::of_load(spec, precision, settings)
     }
 
-    /// A single stage shares the target's BF16 head unless a second readout fits. Place the
+    /// The drafter shares the target's BF16 head unless a second readout fits. Place the
     /// entire load, including any tower and side readers, before sending a head to the workers.
     // TODO(rusty-bends-overhaul): a requested head is never substituted and an automatic head never reduces context.
     pub(crate) fn place_with_draft<T>(
         self,
         spec: &NemoChonkSpec,
         settings: FormatSettings,
-        single_mtp: bool,
+        mtp_layout: Option<(usize, u64)>,
         log_fallback: bool,
         mut place: impl FnMut(&Self) -> Result<T, String>,
     ) -> Result<(T, Self, FormatSettings), String> {
-        let implicit = single_mtp && self.precision() == Some(WeightPrecision::HybridMoeFp8)
+        let implicit = mtp_layout.is_some_and(|(cards, lanes)| Self::native_layout(spec, cards, lanes))
+            && self.precision() == Some(WeightPrecision::HybridMoeFp8)
             && self.draft_head == DraftShortlistConfig::disabled()
             && settings.draft_head.is_none() && settings.draft_full_fp8.is_none();
         if implicit {
@@ -814,7 +809,9 @@ mod tests {
     fn automatic_reports_experts_are_resolved_before_placement_and_sent_to_workers() {
         use WeightPrecision::{Auto, Bf16};
         let flash = flash_spec_for_tests();
-        assert_eq!(StageFormats::for_layout(&flash, Auto, FormatSettings::default(), 4, 1, true, false).unwrap().0, StageFormats::BF16);
+        let file = StageFormats::for_layout(&flash, Bf16, FormatSettings::default(), 4, 1, true, false).unwrap().0;
+        assert_eq!(file, StageFormats::BF16);
+        assert_eq!(StageFormats::for_layout(&flash, Auto, FormatSettings::default(), 4, 2, true, false).unwrap().0, file);
         let spec = nano_spec_for_tests();
         let cards = 1;
         let load = |p, settings, cards, lanes, reports, join| {
