@@ -1,7 +1,7 @@
 // Unit tests of the NIC-core readouts' state (no DOM): node --test ui/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { insightOffered, insightWanted, anyInsight, optionsOff, observatoryUnavailable, decodeHeat, applyInsight, chunkRange, minimapGrid, chunkAt, radarSnapshot, TRAIL_KEEP, heatAlpha,
+import { insightTabs, shownTab, insightOffered, insightWanted, anyInsight, optionsOff, observatoryUnavailable, decodeHeat, applyInsight, chunkRange, minimapGrid, chunkAt, radarSnapshot, TRAIL_KEEP, heatAlpha,
   probeValue, probeShare, yesStrength, mindSnapshot, mindView, tokenLabel, MIND_KEEP } from '../js/lib/insight.js';
 import { buildBody } from '../js/lib/api.js';
 import { newSegment, applyChunk } from '../js/lib/stream.js';
@@ -235,4 +235,18 @@ test('a saved long reply keeps the strip\'s tokens and each probe\'s share of th
   assert.equal(snap.tokens[0], `t${n - MIND_KEEP}`);
   assert.equal(probeShare(snap, 0, 'token'), 0.25);                 // the whole reply's, not the kept tail's (0)
   assert.equal(probeShare(seg.insight.mind, 0, 'token'), 0.25);
+});
+
+test('the panel has a tab for each part the model has, and a choice outlasts a model without that part', () => {
+  const none = { radar: false, mind: null, steer: null, unavailable: [] };
+  const ids = (offered, more = {}) => insightTabs({ offered, ...more }).map((t) => t.id);
+  assert.deepEqual(ids({ radar: true, mind: {}, steer: {}, unavailable: [{ feature: 'Observatory', why: 'x' }] }, { weights: {} }), ['radar', 'mind', 'steer', 'weights', 'off']);
+  assert.deepEqual(ids({ ...none, radar: true, mind: {} }), ['radar', 'mind']);
+  assert.deepEqual(ids(none, { mindInfo: {}, steerInfo: {} }), ['mind', 'steer']);   // a saved reply read by an earlier model
+  assert.deepEqual(ids(none), []);
+  const tabs = insightTabs({ offered: { ...none, radar: true, mind: {} } });
+  assert.equal(shownTab(tabs, 'mind'), 'mind');
+  assert.equal(shownTab(tabs, 'steer'), 'radar');
+  assert.equal(shownTab(tabs, null), 'radar');
+  assert.equal(shownTab([], 'mind'), null);
 });
