@@ -15,6 +15,40 @@ pub(super) struct Plans {
     tmp: u64,
     taps: u64,
 }
+/// Only the last 64 rows of a final block cross the one-row target readout.
+pub(super) struct DraftTail {
+    taps: Vec<(Span, Vec<u8>)>,
+    cursor: Span,
+}
+
+// TODO(rusty-bends-overhaul): the last slice of a part holds whole rows of exactly
+// the same size as the drafter's residuals.
+fn draft_suffix(src: Span, dst: Span, rows: u64) -> Result<Span> {
+    if rows < SLICE || !rows.is_multiple_of(SLICE) || dst.bytes().checked_mul(rows / SLICE) != Some(src.bytes()) {
+        return Err("wrong width of draft slice".into());
+    }
+    Ok(src.subspan(src.bytes() - dst.bytes(), dst.bytes())?)
+}
+
+impl DraftTail {
+    // TODO(rusty-bends-overhaul): the draft step ends exactly at the prompt boundary,
+    // and its last token is the chosen anchor even when the target picked it greedily.
+    pub(super) fn restore(self, s: &mut Session<'_, '_>, lane: &Lane, r: &mut Reply) -> Result<Lane> {
+        let mut last = lane.clone();
+        let offset = r.tokens.len().checked_sub(SLICE as usize).ok_or("no draft slice")?;
+        last.pos = lane.pos.checked_add(offset).ok_or("draft cursor overflow")?;
+        s.lease.verify()?;
+        s.soil();
+        for (dst, bytes) in self.taps {
+            s.buf.put(s.s, dst, &bytes)?;
+        }
+        s.buf.put(s.s, self.cursor, &placed::cursor(last.pos, 0)?)?;
+        r.tokens.drain(..offset);
+        r.repicked = true;
+        Ok(last)
+    }
+}
+
 struct Width {
     rows: usize,
     /// The whole drafter (`None` on the staging of several lanes, which reads prompts only, and on a
@@ -728,7 +762,7 @@ impl Device {
     /// block of such tiles one after another.
     // TODO(rusty-bends-overhaul): slice i reads tile rows 64i..64(i+1) at cursor pos + 64i, and
     // the slices of all tiles cover the rows once, in order.
-    fn read_wide(&self, s: &mut Session<'_, '_>, l: &Lane, r: &Reply) -> Result<()> {
+    fn read_wide(&self, s: &mut Session<'_, '_>, l: &Lane, r: &Reply, leave_last: bool) -> Result<()> {
         let rows = r.tokens.len();
         let tile = s.block.as_ref().filter(|b| b.rows == rows).map_or(rows, |b| b.part);
         let (_, slices) = self.wide.iter().find(|(t, _)| *t == tile).ok_or("missing wide draft context")?;
@@ -740,13 +774,32 @@ impl Device {
             if let Some(block) = s.block.as_ref().filter(|b| b.rows == rows) {
                 block.show(s.s, part, &r.running)?;
             }
-            for (i, c) in slices.iter().enumerate() {
+            let stop = leave_last && part + 1 == rows / tile;
+            for (i, c) in slices.iter().take(slices.len() - usize::from(stop)).enumerate() {
                 s.buf.put(s.s, cursor, &control(l.pos + part * tile + i * SLICE as usize)?)?;
                 self.run(s, c)?;
             }
         }
         Ok(())
     }
+    /// Read all but the last slice, saving that slice before the target reuses its workspace.
+    // TODO(rusty-bends-overhaul): the final block's five residuals come from its final part
+    // after show(), and each saved suffix is exactly one drafter width.
+    pub(super) fn before_readout(&self, s: &mut Session<'_, '_>, l: &Lane, r: &Reply) -> Result<DraftTail> {
+        self.read_wide(s, l, r, true)?;
+        let block = s.block.as_ref().filter(|b| b.rows == r.tokens.len()).ok_or("no final block")?;
+        let pair = |t| s.pairs.iter().find(|p| p.plan.rows == t).ok_or("missing draft width");
+        let from = &pair(block.part as u64)?.bindings;
+        let to = &pair(SLICE)?.bindings;
+        let mut taps = Vec::new();
+        for name in crate::engine::qwen4::graphs::Q4_DRAFT_TAPS {
+            let src = from.tensor(name, false)?;
+            let dst = to.tensor(name, false)?;
+            taps.push((dst, s.buf.read(s.s, draft_suffix(src, dst, block.part as u64)?)?));
+        }
+        Ok(DraftTail { taps, cursor: to.cursor("cursor", false)? })
+    }
+
     fn get(&self, s: &mut Session<'_, '_>, x: Span) -> Result<Vec<u8>> {
         for &b in &self.areas {
             if b.span().contains(x) {
@@ -845,7 +898,7 @@ impl Device {
             if n != t || !prime || !context_only {
                 return Err("a wide prompt tile is context only".into());
             }
-            self.read_wide(s, l, r)?;
+            self.read_wide(s, l, r, false)?;
             return Ok(Vec::new());
         }
         let v = self.width(t)?;
@@ -941,6 +994,21 @@ pub(super) fn propose_all(s: &mut Session<'_, '_>, joint: Option<&[Joint]>, lane
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_saved_draft_slice_starts_at_the_last_context_cursor() -> Result<()> {
+        let mut a = Arena::hbm(0x1001_6000_0000_0000, 1 << 30)?;
+        let dst = a.persistent(SLICE * 16384, CACHE_LINE)?;
+        for rows in [128, 256, 512] {
+            let src = a.persistent(rows * 16384, CACHE_LINE)?;
+            let last = draft_suffix(src, dst, rows)?;
+            assert_eq!(last.address(), src.address() + (rows - SLICE) * 16384);
+            assert_eq!(last.bytes(), dst.bytes());
+            assert!(draft_suffix(src, dst, rows - 1).is_err());
+            assert!(draft_suffix(src, dst, rows / 2).is_err());
+        }
+        Ok(())
+    }
 
     /// Any row that goes on from the last one waits behind it, and after a pass of the drafter the first
     /// place is free again.

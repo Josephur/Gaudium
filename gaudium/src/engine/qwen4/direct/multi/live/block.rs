@@ -11,6 +11,31 @@ use g2cf_exec::{packets::dag::EdmaTransfer, tpc::Element};
 
 /// Rows of a prompt block: unset = [`ROWS`], 0 = none.
 pub(crate) const ENV: &str = "GAUDIUM_Q4_DIRECT_PROMPT_BLOCK";
+/// Finish a complete block with one row of the final layer, or retain narrow final tiles.
+pub(super) const READOUT: &str = "GAUDIUM_Q4_DIRECT_BLOCK_READOUT";
+
+// TODO(rusty-bends-overhaul): only the measured converted FP8-all load with BF16 KV
+// can change the final tile and its scratch lifetimes.
+pub(super) fn readout_enabled(spec: &ModelSpec, flag: std::result::Result<String, std::env::VarError>) -> Result<bool> {
+    let enabled = match flag {
+        Err(std::env::VarError::NotPresent) => true,
+        Ok(v) if v.trim() == "1" => true,
+        Ok(v) if v.trim() == "0" => false,
+        _ => return Err(format!("{READOUT} expects 0 or 1").into()),
+    };
+    Ok(enabled && spec.fp8_weights && spec.fp8_moe_experts && spec.bf16_sites.is_empty() && !spec.fp8_values && !spec.fp8_quantized)
+}
+
+// TODO(rusty-bends-overhaul): only a route arena capacity error permits narrow tiles.
+// Session health and private reservation checks must still fail the load.
+fn optional_routes<T>(allocation: Result<T>) -> Result<Option<T>> {
+    match allocation {
+        Ok(words) => Ok(Some(words)),
+        Err(e) if e.downcast_ref() == Some(&g2cf_exec::arena::Error::Capacity) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The most rows one expert pass takes: from there on the experts are the smaller part of a tile.
 const ROWS: u64 = 2048;
 
@@ -32,6 +57,7 @@ pub(super) struct Objects {
     /// Rows of the tile it is made of.
     tile: u64,
     parts: usize,
+    pub(super) readout: bool,
     library: Library,
     /// Bytes of its route words.
     routes: u64,
@@ -42,13 +68,14 @@ pub(super) struct Objects {
 impl Objects {
     /// The block of a load with target `plans`: `None` when it asks for none, or reads its prompts
     /// in no wide tile that a block has several of.
-    pub(super) fn plan(plans: &[RowsPlan], pins: &Path, steer_layer: Option<usize>) -> Result<Option<Self>> {
+    pub(super) fn plan(plans: &[RowsPlan], pins: &Path, steer_layer: Option<usize>, readout: bool) -> Result<Option<Self>> {
         let rows = asked()?;
         let Some(tile) = plans.iter().find(|p| p.prompt_only).filter(|p| rows >= 2 * p.rows && rows.is_multiple_of(p.rows)) else {
             return Ok(None);
         };
         let parts = usize::try_from(rows / tile.rows)?;
-        let plan = Plan::new(tile, parts)?;
+        let readout = readout && rows == ROWS && tile.rows == 512;
+        let plan = Plan::with_readout(tile, parts, readout)?;
         let mut a = Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?;
         let mut span = |bytes| a.persistent(bytes, CACHE_LINE);
         let [model, scratch, words, room] = [span(tile.layout.bytes())?, span(plan.bytes)?, span(route_bytes(tile)?)?, span(ROUTE_ARENA)?];
@@ -74,13 +101,13 @@ impl Objects {
             eprintln!("[gaudium] Qwen4 Direct prompt block of {rows} rows: no room for its route words, left out");
             return Ok(None);
         }
-        Ok(Some(Self { tile: tile.rows, parts, library, routes, scratch: plan.bytes }))
+        Ok(Some(Self { tile: tile.rows, parts, readout, library, routes, scratch: plan.bytes }))
     }
 
     /// `parts` tiles of `tile` rows without programs.
     #[cfg(test)]
     pub(super) fn of(tile: u64, parts: usize) -> Self {
-        Self { tile, parts, library: Library(BTreeMap::new()), routes: 0, scratch: 0 }
+        Self { tile, parts, readout: false, library: Library(BTreeMap::new()), routes: 0, scratch: 0 }
     }
 
     /// Rows of the block.
@@ -107,6 +134,7 @@ pub(super) struct Block {
     pub(super) part: usize,
     pub(super) rows: usize,
     runs: Vec<Run>,
+    readout: Option<Readout>,
     /// By part: where the host writes its cursor, its embedding rows and its token lines.
     inputs: Vec<[Span; 3]>,
     /// By part, the copies that put its residual taps where the drafter reads the tile's.
@@ -116,11 +144,15 @@ pub(super) struct Block {
 }
 
 impl Block {
+    pub(super) fn has_readout(&self) -> bool {
+        self.readout.is_some()
+    }
+
     /// Prepares the block of the tile `plan` on the session's buffers. `drafted`: a drafter on the
     /// card reads the prompts too.
     // TODO(rusty-bends-overhaul): a block is loaded whole or leaves no program behind.
     pub(super) fn prepare(s: &mut Session<'_, '_>, plan: &RowsPlan, own: &Objects, drafted: bool) -> Result<Self> {
-        let block = Plan::new(plan, own.parts)?;
+        let block = Plan::with_readout(plan, own.parts, own.readout)?;
         let scratch = s.buf.scratch.span();
         if block.bytes > scratch.bytes() || s.settle.is_none() {
             return Err("a prompt block without its workspace or its state copies".into());
@@ -188,7 +220,7 @@ impl Block {
                 Ok([block.tensor(scratch, part, CURSOR_LINE)?, block.tensor(scratch, part, EMBEDDING)?, lines])
             })
             .collect::<Result<Vec<_>>>();
-        let this = |inputs, uses| Self { part: plan.rows as usize, rows: rows as usize, runs, inputs, taps, uses };
+        let this = |inputs, uses| Self { part: plan.rows as usize, rows: rows as usize, runs, inputs, taps, uses, readout: None };
         let uses = made.and_then(|()| rotate::uses(model, &plan.layout, steps.iter().zip(launches.windows(2).map(|w| w[1] - w[0]))));
         match (uses, inputs) {
             (Ok(uses), Ok(inputs)) => {
@@ -207,7 +239,7 @@ impl Block {
             Run::Program(part) => Some(part.program),
             Run::Core { .. } => None,
         });
-        super::super::cleanup::release_all(programs.chain(self.taps.into_iter().flatten()), |p| s.release(p))
+        super::super::cleanup::release_all(programs.chain(self.taps.into_iter().flatten()).chain(self.readout.map(|r| r.part.program)), |p| s.release(p))
     }
 
     pub(super) fn verify(&self, s: &mut DagSession) -> Result<()> {
@@ -216,7 +248,7 @@ impl Block {
                 s.verify_program(&part.program)?;
             }
         }
-        for p in self.taps.iter().flatten() {
+        for p in self.taps.iter().flatten().chain(self.readout.as_ref().map(|r| &r.part.program)) {
             s.verify_program(p)?;
         }
         Ok(())
@@ -234,8 +266,8 @@ impl Session<'_, '_> {
     /// programs. Then, and when a program fails, the lane still stands in front of the block: a
     /// block writes side 1 of the state pairs, which only [`settle::Settle::tile`] makes the lane's,
     /// its own workspace, and rows of the caches behind the lane's cursor.
-    // TODO(rusty-bends-overhaul): the lane is settled, every row of the block is a prompt row and
-    // not the prompt's last, and nothing the lane reads changes before the block is done.
+    // TODO(rusty-bends-overhaul): the lane is settled, every row of the block is a prompt row,
+    // a final block has a separate readout, and nothing the lane reads changes before the block is done.
     pub(super) fn read_block(&mut self, l: &Lane, input: &[i32], next: Option<Vec<i32>>, cancelled: &impl Fn() -> bool) -> Result<Option<Reply>> {
         self.read_block_in(l, input, next.map(|tokens| (&[][..], tokens)), cancelled, None)
     }
@@ -321,7 +353,208 @@ impl Session<'_, '_> {
             stats.prepare += prepared - start;
             stats.upload += uploaded - prepared;
         }
-        // (no caller uses the tokens of a tile without the prompt's last row)
+        // A final block gets its token from finish_block while the reply still holds the scratch.
         Ok(Some(Reply { tokens: vec![0; input.len()], count: 1, repicked: false, running }))
+    }
+}
+
+/// The last attention layer and vocabulary product of the ordinary one-row step. It writes
+/// the same K/V row again. The three preceding raw keys of its four-row index entry are in
+/// the cache. No convolution or recurrent state is advanced by this program.
+struct Readout {
+    part: Part,
+    inputs: [(Span, Span); 2],
+}
+
+// TODO(rusty-bends-overhaul): the suffix contains exactly the final layer and readout, one
+// complete routed pass and no acceptance, recurrent or earlier-layer work.
+fn last_layer(seq: &Sequence) -> Result<Section<'_>> {
+    let last = |label: &String| split_layer(label).is_some_and(|(l, _)| l == LAYERS - 1);
+    let start = seq.labels.iter().position(last).ok_or("missing final layer")?;
+    let end = seq.labels.iter().position(|l| l == "argmax").ok_or("missing final pick")? + 1;
+    let labels = seq.labels.get(start..end).ok_or("pick before the last layer")?;
+    let ops = &seq.ops[start..end];
+    if labels.iter().any(|l| split_layer(l).is_some() && !last(l))
+        || !labels.iter().any(|l| l.ends_with("_qsa_prep"))
+        || labels.iter().any(|l| l.contains("_gdn"))
+        || ops.iter().filter(|op| matches!(op, Work::Routed(..))).count() as u64 != 2 * route_batches(1)
+    {
+        return Err("unexpected last layer of the one-row step".into());
+    }
+    Ok(Section {
+        ops, labels, pairs: pairs::within(&seq.pairs, start..end), layers: 1,
+        beside: seq.beside, core: false, reuse: vec![],
+    })
+}
+
+// TODO(rusty-bends-overhaul): gather both final rows before writing either into shared scratch.
+fn last_inputs(block: &Plan<'_>, scratch: Span, one: &RowsBindings<'_>) -> Result<[(Span, Span); 2]> {
+    let row = |name: &str| -> Result<_> {
+        let from = block.tensor(scratch, block.shape.parts - 1, name)?;
+        let to = one.tensor(name, false)?;
+        if to.bytes().checked_mul(block.shape.part) != Some(from.bytes()) {
+            return Err(format!("unexpected width of {name}").into());
+        }
+        Ok((from.subspan(from.bytes() - to.bytes(), to.bytes())?, to))
+    };
+    let [a, b] = super::super::block::LAST_INPUTS.map(row);
+    Ok([a?, b?])
+}
+
+impl Session<'_, '_> {
+    /// Lowest load priority. Without room, leave the existing narrow final tiles in place.
+    pub(super) fn add_readout(&mut self, setup: &Setup) -> Result<()> {
+        let block = self.block.as_mut().ok_or("readout without a prompt block")?;
+        let tile = self.pairs.iter().find(|p| p.plan.rows == block.part as u64).ok_or("missing block tile")?;
+        let one = self.pairs.iter().find(|p| p.plan.rows == 1).ok_or("missing reply step")?;
+        let plan = Plan::with_readout(tile.plan, block.rows / block.part, true)?;
+        let inputs = last_inputs(&plan, self.buf.scratch.span(), &one.bindings)?;
+        let at = setup.plans.iter().position(|p| p.rows == 1).ok_or("missing reply kernels")?;
+        let auth = setup.libraries[at].authenticate(one.widths)?;
+        let p = one.plan;
+        // Keep the same offsets as the whole step. Its main program can omit grouped
+        // attention before a front, so use separate words when the two schedules differ.
+        let storage = if one.from == 0 {
+            one.storage
+        } else {
+            let Some(words) = optional_routes(self.s.alloc_compact_routes(route_bytes(p)?))? else { return Ok(()) };
+            let zeros = vec![0; words.bytes() as usize];
+            self.s.upload(words, &zeros)?;
+            if self.s.download(words)? != zeros {
+                return Err("readout route init drift".into());
+            }
+            words
+        };
+        let seq = Bound {
+            p, b: one.bindings, odd: false, id_lines: self.buf.ids.span().subspan(0, line_bytes(1))?,
+            prefill_commit: false,
+        }.lower_paired_steered(storage.span(), Reach::whole(p), None)?;
+        let section = last_layer(&seq)?;
+        let layout = window::pack(&seq.ops, &auth)?;
+        let entries = window::entries(&layout, &auth)?;
+        let mut set = Active::new();
+        let used = |name: &str| section.ops.iter().any(|op| matches!(op, Work::Kernel(k, ..) if k.file == name));
+        let before = self.s.free_command_pages();
+        let mut make = || -> Result<_> {
+            stage_into(&mut set, self.s, &mut self.code, self.lease, auth.iter().filter(|(name, _)| used(name)), &entries)?;
+            self.lease.before_program()?;
+            prepare(self.s, &set, &section)
+        };
+        let program = match make() {
+            Ok(program) => program,
+            Err(e) if short_of_pages(&e.to_string()) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = check_plan(&program, true).and_then(|_| Ok(self.s.verify_program(&program)?)) {
+            return super::super::cleanup::finish(Err(e), "release block readout", self.s.release(program).map_err(Into::into));
+        }
+        let part = Part { program, planned: Planned::of(1, &section), names: vec![] };
+        block.readout = Some(Readout { part, inputs });
+        let free = self.s.free_command_pages();
+        eprintln!("[gaudium] Qwen4 Direct prompt block has a one-row readout, {} command pages, {free} free", before.saturating_sub(free));
+        Ok(())
+    }
+
+    /// Called before the block's scratch is released or the lane advanced.
+    // TODO(rusty-bends-overhaul): only the last prompt row of a full committed text block
+    // supplies the cursor and residuals, and only its own finite logits can supply a token.
+    pub(super) fn finish_block(&mut self, lane: &Lane, reply: &mut Reply) -> Result<()> {
+        let block = self.block.as_ref().filter(|b| b.rows == reply.tokens.len()).ok_or("bad final block")?;
+        let readout = block.readout.as_ref().ok_or("no final block readout")?;
+        let one = self.pairs.iter().find(|p| p.plan.rows == 1).ok_or("no reply width")?;
+        let end = lane.pos.checked_add(block.rows).filter(|&end| end <= lane.limit).ok_or("final block exceeds context")?;
+        if !lane.settled() || lane.pictures.is_some() {
+            return Err("invalid lane for a final text block".into());
+        }
+        self.lease.verify()?;
+        let [a, b] = readout.inputs.map(|(from, _)| self.buf.read(self.s, from));
+        let rows = [a?, b?];
+        if let Some(values) = &mut self.values {
+            values.before(self.s, one.plan, self.room.loans())?;
+        }
+        for ((_, to), row) in readout.inputs.into_iter().zip(rows) {
+            self.buf.put(self.s, to, &row)?;
+        }
+        self.buf.put(self.s, one.bindings.cursor("cursor", false)?, &placed::cursor(end - 1, 0)?)?;
+        launch(self.s, self.lease, &mut self.counters, &readout.part, 1, &mut None)?;
+        let tokens = words(&self.buf.read(self.s, one.bindings.tensor("tokens", false)?)?)?;
+        if tokens.len() != 1 || !(0..VOCAB as i32).contains(&tokens[0]) {
+            return Err("invalid block readout".into());
+        }
+        self.not_finite = self.not_finite(&tokens, one.bindings.tensor("logits", false)?, |_| true, |_| true)?;
+        self.old_rows.read(self.not_finite.is_empty());
+        *reply.tokens.last_mut().ok_or("empty final block")? = tokens[0];
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_capacity_can_omit_the_readout_routes() -> Result<()> {
+        use g2cf_exec::arena::Error;
+        assert_eq!(optional_routes(Ok(17))?, Some(17));
+        assert_eq!(optional_routes::<()>(Err(Error::Capacity.into()))?, None);
+        assert!(optional_routes::<()>(Err(Error::Alignment.into())).is_err());
+        assert!(optional_routes::<()>(Err("unhealthy session".into())).is_err());
+        assert!(optional_routes::<()>(Err("route allocation overlapped private reservation".into())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn readout_requires_converted_fp8_all_and_can_be_disabled() -> Result<()> {
+        use crate::engine::qwen4::{direct::decode::resolved_fp8_spec, tests::spec_35b};
+        let mut spec = resolved_fp8_spec(true);
+        let enabled = |s: &ModelSpec| readout_enabled(s, Err(std::env::VarError::NotPresent));
+        assert!(enabled(&spec)?);
+        assert!(!readout_enabled(&spec, Ok("0".into()))?);
+        assert!(readout_enabled(&spec, Ok("2".into())).is_err());
+        assert!(!enabled(&spec_35b())?);
+        assert!(!enabled(&resolved_fp8_spec(false))?);
+        spec.fp8_values = true;
+        assert!(!enabled(&spec)?);
+        spec.fp8_values = false;
+        spec.fp8_quantized = true;
+        assert!(!enabled(&spec)?);
+        spec.fp8_quantized = false;
+        spec.bf16_sites.insert("L0_me".to_owned());
+        assert!(!enabled(&spec)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_final_block_supplies_all_inputs_of_the_last_layer() -> Result<()> {
+        use crate::engine::qwen4::{direct::decode::resolved_fp8_spec, tests::spec_35b};
+        for spec in [spec_35b(), resolved_fp8_spec(false), resolved_fp8_spec(true)] {
+            let p = RowsPlan::build_replay_ctx(&spec, 1, 262144)?;
+            let tile = RowsPlan::build_wide_prompt_packed(&spec, 512, p.max_ctx)?;
+            let plan = Plan::with_readout(&tile, 4, true)?;
+            let ([model, scratch, id_lines, words], _) = step_spans(&p, ROUTE_ARENA, false)?;
+            let b = p.bind(model, scratch)?;
+            let mut a = Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?;
+            let wide = a.persistent(plan.bytes, CACHE_LINE)?;
+            let [(x, xt), (y, yt)] = last_inputs(&plan, wide, &b)?;
+            assert!(!x.overlaps(y) && !xt.overlaps(yt));
+            let seq = Bound { p: &p, b, odd: false, id_lines, prefill_commit: false }
+                .lower_paired_steered(words, Reach::whole(&p), None)?;
+            let section = last_layer(&seq)?;
+            assert_eq!(section.labels.last().unwrap(), "argmax");
+            let mut written = BTreeSet::new();
+            let mut external = BTreeSet::new();
+            let nodes = p.graph.node_io_views();
+            for node in nodes.iter().skip_while(|n| !n.name.starts_with("L39_")) {
+                for t in &node.inputs {
+                    if !t.persistent && !written.contains(t.name) {
+                        external.insert(t.name);
+                    }
+                }
+                written.extend(node.outputs.iter().map(|t| t.name));
+                if node.name == "argmax" { break; }
+            }
+            assert_eq!(external, super::super::super::block::LAST_INPUTS.into_iter().collect());
+        }
+        Ok(())
     }
 }

@@ -3200,8 +3200,7 @@ pub(crate) const Q4_DRAFT_TAPS: [&str; 5] = ["L19_R_out", "L23_R_out", "L27_R_ou
 /// committed `gaudium_gdn_prep` (`flags = 0`) and `gaudium_ple_conv` (`flags = 0`)
 /// writing directly to slot 0 of the opposite parity, fused `gaudium_hc_comb_norm`,
 /// exact gathered Top-512 QSA, and grouped routed MoE (`C = 32`: `5` lists / `S = 320`).
-/// It has no vocabulary product: the prompt's last row, the only one whose next token is asked
-/// for, is always in a narrower tile.
+/// It has no vocabulary product. A final block needs a separate one-row readout.
 /// Never alters replay/decode/speculative/Synapse graphs. Any other width or expert layout is
 /// an error, returned before a graph is built.
 pub(crate) fn build_q4_direct_prompt_step_graph(
