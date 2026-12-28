@@ -603,9 +603,9 @@ pub fn plan_from_spec_with_formats_and_slot_h(
     explicit_budgets: Option<Vec<CardBudget>>,
 ) -> Result<NemoChonkLaunchPlan, String> {
     let (formats, settings) = formats_for_cards(spec, WeightPrecision::Auto, Some(pci_list), lanes as u64)?;
-    let single_mtp = lanes == 1 && matches!(drafter, DrafterKind::BuiltInMtp { .. })
-        && parse_pci_list(pci_list)?.len() == 1;
-    let (plan, _, _) = formats.place_with_draft(spec, settings, single_mtp, false, |formats| {
+    let mtp_layout = matches!(drafter, DrafterKind::BuiltInMtp { .. })
+        .then_some((parse_pci_list(pci_list)?.len(), lanes as u64));
+    let (plan, _, _) = formats.place_with_draft(spec, settings, mtp_layout, false, |formats| {
         plan_load(
             spec, pci_list, max_ctx, lanes, tile_rows, prefill_slot_h, include_vision, drafter,
             kv_format, indexer_format, transport_cfg, explicit_budgets.clone(), formats,
@@ -1181,7 +1181,7 @@ pub(crate) fn open_live_for_alias(
     let tile_rows =
         resolve_arena_tile_rows_for_spec(tile_policy, &nc_spec, cards.len(), cfg.max_ctx, slot_h)?;
     let (precheck, formats, settings) = formats.place_with_draft(
-        &nc_spec, settings, include_mtp && cards.len() == 1 && lanes == 1, true, |formats| plan_with_readers(
+        &nc_spec, settings, use_builtin_mtp.then_some((cards.len(), cfg.lanes)), true, |formats| plan_with_readers(
             &nc_spec,
             &pci_list,
             cfg.max_ctx,
