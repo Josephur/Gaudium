@@ -92,25 +92,29 @@ impl Lease {
     }
 
     pub(crate) fn acquire_for(parent: Option<u32>) -> Result<(Exclusive, Self)> {
+        let owner = std::env::var("GAUDI_CARD_OWNER").map_err(error)?;
+        let dir = PathBuf::from(std::env::var_os("GAUDI_CARDLOCK_DIR")
+            .ok_or("Direct SCAL requires GAUDI_CARDLOCK_DIR")?);
+        Self::acquire_at(parent, owner, &dir)
+    }
+
+    // TODO(rusty-bends-overhaul): an in-process server worker checks the same owner, holder and PID as its queue.
+    pub(crate) fn acquire_at(parent: Option<u32>, owner: String, dir: &std::path::Path) -> Result<(Exclusive, Self)> {
         if crate::signals::term_requested() {
             return Err(STOPPED_BEFORE_OPEN.into());
         }
         OPEN.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| "Direct SCAL already active")?;
         let exclusive = Exclusive;
-        let lease = Lease {
-            parent,
-            owner: std::env::var("GAUDI_CARD_OWNER").map_err(error)?,
-            holder: PathBuf::from(
-                std::env::var_os("GAUDI_CARDLOCK_DIR")
-                    .ok_or("Direct SCAL requires GAUDI_CARDLOCK_DIR")?,
-            )
-            .join("holder"),
-            last: std::sync::Mutex::new(None),
-        };
-        if let Some(reason) = crate::live_report::card_lock_refusal() {
+        if let Some(reason) = crate::live_report::lock_refusal_in(dir, Some(&owner)) {
             return Err(reason);
         }
+        let lease = Lease {
+            parent,
+            owner,
+            holder: dir.join("holder"),
+            last: std::sync::Mutex::new(None),
+        };
         lease.verify()?;
         gaudium_base::before_a_card()?;
         GRANTED.store(true, Ordering::Release);
@@ -173,6 +177,23 @@ mod tests {
         let out = child.args(["--exact", NAME, "--nocapture"]).env_clear().env(DIR, &dir).env("GAUDI_CARD_OWNER", "made-up").output().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn image_worker_refuses_another_ticket_and_releases_the_guard() {
+        let dir = crate::engine::test_dir::TestDir::new("image_ticket");
+        let holder = dir.join("holder");
+        let pid = std::process::id();
+        let until = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 600;
+        for (name, ticket, extra) in [
+            ("another", pid, ""),
+            ("image", pid + 1, ""),
+            ("image", pid, "stuck=1"),
+        ] {
+            std::fs::write(&holder, format!("owner={name}\npid={ticket}\nlease_until={until}\n{extra}")).unwrap();
+            assert!(Lease::acquire_at(Some(pid), "image".into(), &dir).is_err());
+            assert!(!OPEN.load(Ordering::Acquire));
+        }
     }
 
     #[test]

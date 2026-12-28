@@ -4136,6 +4136,77 @@ static std::string case_block_softmax(Glue& g) {
 
 // An independent partial sort checks both the retained candidates and the
 // maximum omitted value. Work in integer keys to preserve both signs of zero.
+// The same natural F32 rows on either side of BF16 and FP8 projections.
+static std::string case_image_flow(Glue& g) {
+    constexpr int D = 4096, N = 3;
+    Buf x(DATA_F32,{D,N}), y(DATA_F32,x.sizes), mod(DATA_F32,{D}), out(DATA_F32,x.sizes);
+    Buf w(DATA_F32,{128});
+    for (int j=0; j<D*N; ++j) {
+        x.f32()[j] = std::sin(j*.03f);
+        y.f32()[j] = std::cos(j*.07f);
+        mod.f32()[j%D] = std::sin(j*.1f);
+        w.f32()[j%128] = .5f + (j%128)*.01f;
+    }
+    for (unsigned mode : {0u,1u}) {
+        auto e = simulate(g,"image_stream",{&x,&y,&mod},{&out},{mode},nullptr,false,N);
+        if (!e.empty()) return e;
+        for (int i=0; i<N; ++i) {
+            float* row = x.f32()+i*D;
+            double mean = std::accumulate(row,row+D,0.)/D, var=0;
+            for (int j=0; j<D; ++j) var += (row[j]-mean)*(row[j]-mean)/D;
+            for (int j=0; j<D; ++j) {
+                float t = mode ? row[j]+y.f32()[i*D+j]*std::tanh(mod.f32()[j])
+                               : (row[j]-mean)*(1+mod.f32()[j])/std::sqrt(var+1e-6);
+                if (!(std::abs(out.f32()[i*D+j]-t)<2e-5)) return "stream mode "+std::to_string(mode);
+            }
+        }
+    }
+    // The two lanes have unrelated angle tables, local visibility ends
+    // and different prompt lengths. No prefix offset enters a local mask.
+    for (int side : {0,1}) {
+        const int n=side ? N-1 : N, past=side ? 4 : 1, keys=n+past;
+        const float sine=side ? -.6f : .6f;
+        Buf raw(DATA_F32,{D,unsigned(n)}), cs(DATA_F32,{256,unsigned(n)}), q=raw, result=raw;
+        Buf k(DATA_F32,{D,unsigned(keys)}), v=k, ends(DATA_I32,{unsigned(n)});
+        for (int j=0;j<n*D;++j) raw.f32()[j]=side ? y.f32()[j] : x.f32()[j];
+        for (int j=0;j<keys*D;++j) {
+            k.f32()[j]=std::cos(j*.07f+side);
+            v.f32()[j]=std::sin(j*.04f-side);
+        }
+        for (int i=0;i<n;++i) {
+            reinterpret_cast<int*>(ends.bytes.data())[i]=i ? keys : past+1;
+            for (int j=0;j<128;++j) {
+                cs.f32()[256*i+j]=.8f;
+                cs.f32()[256*i+j+128]=j%2 ? sine : -sine;
+            }
+        }
+        auto e = simulate(g,"image_heads",{&raw,&w,&cs},{&q},{},nullptr,false,n*32);
+        if (!e.empty()) return e;
+        for (int i=0; i<n*D; i+=128) {
+            float* h = raw.f32()+i;
+            double rms = std::sqrt(std::inner_product(h,h+128,h,0.)/128+1e-6);
+            for (int j=0; j<128; ++j) {
+                float t = (.8f*h[j]*w.f32()[j]+(j%2?sine:-sine)*h[j^1]*w.f32()[j^1])/rms;
+                if (!(std::abs(q.f32()[i+j]-t)<2e-5)) return "rotated head";
+            }
+        }
+        e=simulate(g,"image_attention",{&q,&k,&v,&ends},{&result},{},nullptr,false,n*32);
+        if (!e.empty()) return e;
+        for (int i=0;i<n*D;i+=128) {
+            double sum=0, weighted[128]={};
+            for (int row=0;row<(i<D?past+1:keys);++row) {
+                int offset=row*D+i%D;
+                double p=std::exp(std::inner_product(q.f32()+i,q.f32()+i+128,k.f32()+offset,0.)/std::sqrt(128.));
+                sum+=p;
+                for (int j=0;j<128;++j) weighted[j]+=p*v.f32()[offset+j];
+            }
+            for (int j=0;j<128;++j)
+                if (!(std::abs(result.f32()[i+j]-weighted[j]/sum)<2e-5)) return "masked attention";
+        }
+    }
+    return "";
+}
+
 static std::string case_direct_shortlist(Glue& g) {
     constexpr unsigned V=248320, CH=24, K=64, T=4;
     Buf x(DATA_BF16,{V,T}), pk(DATA_I32,{K,CH,T}), pi(DATA_I32,{K,CH,T}), pm(DATA_I32,{K,CH,T}), y(DATA_I32,{K,3,T});
@@ -5735,6 +5806,107 @@ static uint8_t f32_to_f8(float x) {
     if (!(a < 240.f)) return sign | 0x77;
     const int e = std::max(a > 0.f ? std::ilogb(a) : -6, -6);
     return sign | static_cast<uint8_t>(((e + 6) << 3) + static_cast<int>(std::nearbyint(std::ldexp(a, 3 - e))));
+}
+
+// Compare both parts of an image transformer tile with independent
+// executions. Different row magnitudes exercise private FP8 scales.
+static std::string image_pair_rows(Glue& g, unsigned width, unsigned rows, unsigned right) {
+    Buf x(DATA_F32, {width, rows+right}), y=x, channel(DATA_F32,{width});
+    for (unsigned j=0; j<width; ++j) channel.f32()[j] = (1+j%7)*.125f;
+    for (size_t i=0; i<x.count(); ++i) {
+        x.f32()[i] = std::cos(.13f*i)*(i<width*rows ? .25f : 220.f);
+        y.f32()[i] = std::sin(.19f*i);
+    }
+    auto run = [&](unsigned start, unsigned n, std::vector<Buf>& out) -> std::string {
+        Buf a(DATA_F32,{width,n}), b=a;
+        size_t size=a.bytes.size(), offset=start*width*4;
+        std::memcpy(a.bytes.data(), x.bytes.data()+offset, size);
+        std::memcpy(b.bytes.data(), y.bytes.data()+offset, size);
+        Buf bf(DATA_BF16,a.sizes), fp(DATA_F8_143,a.sizes), scale(DATA_F32,{64,n}), restored=a, mixed=a;
+        auto e=simulate(g,"image_pack",{&a},{&bf,&scale},{},nullptr,false,n);
+        if (!e.empty()) return e;
+        out.push_back(scale);
+        e=simulate(g,"image_restore",{&bf,&scale,&channel},{&restored},{},nullptr,false,n);
+        if (!e.empty()) return e;
+        out.push_back(restored);
+        e=simulate(g,"image_pack8",{&a},{&fp,&scale},{},nullptr,false,n);
+        if (!e.empty()) return e;
+        e=simulate(g,"image_restore",{&bf,&scale,&channel},{&restored},{},nullptr,false,n);
+        if (!e.empty()) return e;
+        if (width==12288) {
+            e=simulate(g,"image_mix",{&a,&b},{&mixed},{1,0},nullptr,false,n);
+            if (!e.empty()) return e;
+            out.push_back(std::move(mixed));
+        }
+        for (Buf* result : {&bf,&fp,&scale,&restored}) out.push_back(std::move(*result));
+        return "";
+    };
+    std::vector<Buf> pair;
+    auto e=run(0,rows+right,pair);
+    if (!e.empty()) return e;
+    for (unsigned side : {0u,1u}) {
+        std::vector<Buf> single;
+        e=run(side*rows,side ? right : rows,single);
+        if (!e.empty()) return e;
+        for (size_t i=0;i<single.size();++i) {
+            const auto& bytes=single[i].bytes;
+            const auto offset = side*rows*pair[i].sizes[0]*pair[i].esize();
+            if (!std::equal(bytes.begin(),bytes.end(),pair[i].bytes.begin()+offset))
+                return "paired image rows differ at output "+std::to_string(i);
+        }
+    }
+    return "";
+}
+
+// Padded latent rows, timestep and wide MLP rows share the same MME boundary.
+static std::string case_image_resident(Glue& g) {
+    for (unsigned w : {64u, 256u, 4096u, 12288u}) {
+        unsigned pitch = std::max(128u,w);
+        Buf x(DATA_F32,{w,3}), y=x, out=x, bf(DATA_BF16,{pitch,3}), fp(DATA_F8_143,bf.sizes);
+        Buf scale(DATA_F32,{64,3}), channel(DATA_F32,{w});
+        for (unsigned j=0; j<w; ++j) {
+            channel.f32()[j] = (j%5+1)*.25f;
+            for (unsigned r=0; r<3; ++r) {
+                x.f32()[r*w+j] = r==0 ? 0.f : (r==1 ? 1.f : 241.f)*std::cos(j*.73f);
+                y.f32()[r*w+j] = std::sin(j*.1f);
+            }
+        }
+        auto e = simulate(g,"image_pack",{&x},{&bf,&scale},{},nullptr,false,3);
+        if (!e.empty()) return e;
+        for (unsigned i=0; i<bf.count(); ++i)
+            if (bf.bf16()[i]!=f32_to_bf16(i%pitch<w ? x.f32()[i/pitch*w+i%pitch] : 0.f)) return "BF16 pack";
+        e = simulate(g,"image_pack8",{&x},{&fp,&scale},{},nullptr,false,3);
+        if (!e.empty()) return e;
+        for (unsigned i=0; i<fp.count(); ++i) {
+            unsigned r=i/pitch;
+            float s = r==0 ? 1.f : r==1 ? 1.f/128 : 2.f;
+            if (scale.f32()[64*r+i%64]!=s || fp.bytes[i]!=f32_to_f8(bf16_to_f32(bf.bf16()[i])/s))
+                return "FP8 pack "+std::to_string(w)+" at "+std::to_string(i);
+        }
+        e = simulate(g,"image_restore",{&bf,&scale,&channel},{&out},{},nullptr,false,3);
+        if (!e.empty()) return e;
+        for (unsigned i=0; i<x.count(); ++i)
+            if (out.f32()[i]!=round_bf16(x.f32()[i])*scale.f32()[64*(i/w)]*channel.f32()[i%w]) return "restore";
+        unsigned mode = w==64 ? 2 : w==12288 ? 1 : 0;
+        e = simulate(g,"image_mix",{&x,&y},{&out},{mode,0xbe800000u},nullptr,false,3);
+        if (!e.empty()) return e;
+        for (unsigned i=0; i<x.count(); ++i) {
+            float a=x.f32()[i], b=y.f32()[i];
+            float want=mode==2 ? a-.25f*b : a/(1+std::exp(-a))*(mode==1?b:1.f);
+            if (!(std::abs(out.f32()[i]-want)<4e-5f)) return "image mix";
+        }
+    }
+    for (unsigned width : {4096u,12288u}) {
+        for (unsigned right : {1u,73u,127u}) {
+            auto e=image_pair_rows(g,width,128,right);
+            if (!e.empty()) return e;
+        }
+        for (unsigned rows : {3u,128u}) {
+            auto e=image_pair_rows(g,width,rows,rows);
+            if (!e.empty()) return e;
+        }
+    }
+    return "";
 }
 
 // attn_out stores the bits of the kernels it stands for, so that blocks of every size, which use one or the other, agree: the combine
@@ -8488,6 +8660,8 @@ static const Case CASES[] = {
     {"vit_sandwich", case_vit_sandwich},
     {"vit_clip", case_vit_clip},
     {"ga_audio", case_ga_audio},
+    {"image_flow", case_image_flow},
+    {"image_resident", case_image_resident},
     {"direct_shortlist", case_direct_shortlist},
     {"direct_gdn_sides_r2", [](Glue& g) { return case_direct_gdn_sides(g, 2); }},
     {"direct_gdn_sides_r3", [](Glue& g) { return case_direct_gdn_sides(g, 3); }},

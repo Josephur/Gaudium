@@ -1012,6 +1012,8 @@ mod cases {
             switch_hold: Duration::ZERO,
         };
         let state = Arc::new(AppState {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            images: None,
             refused: Refusals::new(),
             dfusion: None,
             comparison: None,
@@ -1151,6 +1153,8 @@ mod cases {
             switch_hold: Duration::ZERO,
         };
         let state = Arc::new(AppState {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            images: None,
             refused: Refusals::new(),
             dfusion: None,
             comparison: None,

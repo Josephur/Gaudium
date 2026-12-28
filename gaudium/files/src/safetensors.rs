@@ -377,16 +377,28 @@ pub fn header_in_rust(json: &[u8], avail: u64) -> Result<Vec<Entry>, Safetensors
 impl SafetensorsStore {
     #[cfg_attr(feature = "rattle", track_caller)]
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, SafetensorsError> {
-        let dir = dir.as_ref().to_path_buf();
+        Self::open_stems(dir.as_ref(), &["model", "consolidated"])
+    }
+
+    /// A pipeline component uses the same index and shard format with its own stem.
+    pub fn open_component(dir: &Path, stem: &str) -> Result<Self, SafetensorsError> {
+        // TODO(rusty-bends-overhaul): a component stem names a file in this directory only.
+        if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return Err(SafetensorsError::Io("invalid component stem".into()));
+        }
+        Self::open_stems(dir, &[stem])
+    }
+
+    fn open_stems(dir: &Path, stems: &[&str]) -> Result<Self, SafetensorsError> {
+        let dir = dir.to_path_buf();
         let mut store = Self {
             dir: dir.clone(),
             shards: Vec::new(),
             tensors: BTreeMap::new(),
             others: Vec::new(),
         };
-        let index_path = ["model.safetensors.index.json", "consolidated.safetensors.index.json"]
-            .into_iter()
-            .map(|n| dir.join(n))
+        let index_path = stems.iter()
+            .map(|stem| dir.join(format!("{stem}.safetensors.index.json")))
             .find(|p| p.is_file());
         if let Some(index_path) = index_path {
             store.others.push(Pin::of(&index_path)?);
@@ -395,12 +407,11 @@ impl SafetensorsStore {
             for s in shard_names {
                 store.load_shard(&s)?;
             }
-        } else if dir.join("model.safetensors").is_file() {
-            store.load_shard("model.safetensors")?;
-        } else if dir.join("consolidated.safetensors").is_file() {
-            store.load_shard("consolidated.safetensors")?;
         } else {
-            store.load_shard("model.safetensors")?;
+            let name = stems.iter().map(|stem| format!("{stem}.safetensors"))
+                .find(|name| dir.join(name).is_file())
+                .unwrap_or_else(|| format!("{}.safetensors", stems[0]));
+            store.load_shard(&name)?;
         }
         Ok(store)
     }

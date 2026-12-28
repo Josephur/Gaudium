@@ -209,6 +209,11 @@ pub(crate) struct DirectVit {
 }
 
 impl DirectVit {
+    /// Authenticate an optional image tower before acquiring a device.
+    pub(crate) fn preflight(tower: &Tower, kernels: &Path) -> Result<()> {
+        TableTexts::load(kernels::table(tower), kernels).map(drop)
+    }
+
     /// The HBM this encoder takes from the session's data arena.
     pub(crate) fn hbm_bytes(tower: &Tower) -> Result<u64> {
         Ok(Layout::bytes(tower)?.1)

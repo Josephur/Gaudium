@@ -564,6 +564,10 @@ pub(super) fn handle_embeddings(state: &Arc<AppState>, req: &HttpRequest, stream
         return;
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if state.is_image_request(&val) {
+        return write_error(stream, 400, "invalid_request_error", "use the image endpoint for this model");
+    }
     let requested_model = match val.get("model") {
         None | Some(JsonValue::Null) => None,
         Some(JsonValue::Str(s)) => Some(s.as_str()),

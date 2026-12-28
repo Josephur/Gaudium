@@ -16,6 +16,7 @@ pub mod inflate;
 mod jpeg;
 mod png;
 pub mod video_file;
+pub use png::png_of;
 mod vp8;
 mod vp8l;
 mod webp;
@@ -447,23 +448,38 @@ pub fn probe(bytes: &[u8]) -> Result<Probe, String> {
     })
 }
 
-fn still_to_image(s: Still, rule: AlphaRule) -> Result<RgbImage, String> {
+fn oriented(s: Still) -> Result<(RgbImage, Option<Vec<u8>>), String> {
     let orientation = s.exif.as_deref().map_or(1, exif_orientation);
     let (w, h) = (s.width, s.height);
-    let mut img = apply_orientation(RgbImage::from_raw(w, h, s.rgb)?, orientation);
-    match (rule, s.alpha) {
-        (AlphaRule::Checkerboard | AlphaRule::White, Some(alpha)) => {
-            let alpha = if (2..=8).contains(&orientation) {
-                turned::<1>(&alpha, w, h, orientation).0
-            } else {
-                alpha
-            };
-            match rule {
-                AlphaRule::Checkerboard => checkerboard(&mut img, &alpha)?,
-                AlphaRule::White => composite_white(&mut img, &alpha)?,
-                AlphaRule::Drop => {}
-            }
+    let img = apply_orientation(RgbImage::from_raw(w, h, s.rgb)?, orientation);
+    let alpha = s.alpha.map(|alpha| {
+        if (2..=8).contains(&orientation) {
+            turned::<1>(&alpha, w, h, orientation).0
+        } else {
+            alpha
         }
+    });
+    Ok((img, alpha))
+}
+
+/// Preserve unassociated alpha for the edit encoder.
+pub fn edit_image(bytes: &[u8], limits: &DecodeLimits) -> Result<(RgbImage, Option<Vec<u8>>), String> {
+    match sniff(bytes)? {
+        ImageFormat::Png => oriented(png::decode(bytes, limits)?),
+        ImageFormat::Jpeg => oriented(jpeg::decode(bytes, limits)?),
+        ImageFormat::Webp => oriented(webp::decode(bytes, limits)?),
+        _ => Err("use PNG, JPEG or WebP for image edits".into()),
+    }
+}
+
+fn still_to_image(mut s: Still, rule: AlphaRule) -> Result<RgbImage, String> {
+    if let AlphaRule::Drop = rule {
+        s.alpha = None;
+    }
+    let (mut img, alpha) = oriented(s)?;
+    match (rule, alpha) {
+        (AlphaRule::Checkerboard, Some(alpha)) => checkerboard(&mut img, &alpha)?,
+        (AlphaRule::White, Some(alpha)) => composite_white(&mut img, &alpha)?,
         _ => {}
     }
     Ok(img)

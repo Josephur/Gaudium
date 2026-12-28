@@ -224,6 +224,8 @@ pub(super) fn build_embed_harness(
 
     let n = reg.len();
     let state = Arc::new(AppState {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        images: None,
         refused: Refusals::new(),
         dfusion: None,
         comparison: None,

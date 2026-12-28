@@ -112,11 +112,19 @@ impl ModelsPage {
     }
 }
 
+fn listed_ids(state: &AppState) -> Vec<&str> {
+    let ids = state.models.iter().map(|m| m.id.as_str());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let ids = ids.chain(state.images.iter().flat_map(|i| i.ids()));
+    ids.collect()
+}
+
 /// The page the query of a `GET /v1/models` request asks for: `limit` (at least 1; none: the
 /// whole list), `after_id` and `before_id` (ids of served models). `Err`: the reason the query
 /// is refused.
 pub(super) fn models_page_of(state: &AppState, req: &HttpRequest) -> Result<ModelsPage, String> {
-    let mut page = ModelsPage::all(state.models.len());
+    let ids = listed_ids(state);
+    let mut page = ModelsPage::all(ids.len());
     if let Some(v) = req.query.get("limit") {
         page.limit = match v.trim().parse::<u64>() {
             Ok(n) if n >= 1 => n,
@@ -126,7 +134,8 @@ pub(super) fn models_page_of(state: &AppState, req: &HttpRequest) -> Result<Mode
     let cursor = |key: &str| -> Result<Option<u64>, String> {
         match req.query.get(key) {
             None => Ok(None),
-            Some(id) => match state.model_named(id) {
+            Some(id) => match ids.iter().position(|&listed| listed == id)
+                .or_else(|| ids.iter().position(|listed| listed.eq_ignore_ascii_case(id))) {
                 Some(i) => Ok(Some(i as u64)),
                 None => Err(format!("{key} {id:?} is not the id of a served model")),
             },
@@ -147,15 +156,22 @@ pub(super) fn models_page_of(state: &AppState, req: &HttpRequest) -> Result<Mode
 /// A page of the served models as `GET /v1/models` lists them: the OpenAI list (`object`,
 /// `data`) and the Messages list (`data`, `has_more`, `first_id`, `last_id`) in one object.
 pub(super) fn models_page_json(state: &AppState, page: &ModelsPage) -> String {
-    let n = state.models.len() as u64;
-    let on_page: Vec<usize> = (0..state.models.len())
+    let ids = listed_ids(state);
+    let n = ids.len() as u64;
+    let on_page: Vec<usize> = (0..ids.len())
         .filter(|&i| {
             crate::verified::ml_on_page(i as u64, n, page.lo, page.hi, page.limit, page.back)
         })
         .collect();
     let more = crate::verified::ml_more(n, page.lo, page.hi, page.limit);
-    let id_of = |i: Option<&usize>| i.map_or("null".to_string(), |&i| jq(&state.models[i].id));
-    let entries: Vec<String> = on_page.iter().map(|&i| state.model_entry_json(i)).collect();
+    let id_of = |i: Option<&usize>| i.map_or("null".to_string(), |&i| jq(ids[i]));
+    let entries: Vec<String> = on_page.iter().map(|&i| {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if i >= state.models.len() {
+            return state.images.as_ref().unwrap().entry(ids[i]).unwrap();
+        }
+        state.model_entry_json(i)
+    }).collect();
     format!(
         "{{\"object\":\"list\",\"data\":[{}],\"has_more\":{more},\"first_id\":{},\"last_id\":{}}}",
         entries.join(","),
@@ -166,7 +182,7 @@ pub(super) fn models_page_json(state: &AppState, page: &ModelsPage) -> String {
 
 /// The served models as `GET /v1/models` lists them without a query (the whole list).
 pub(super) fn models_list_json(state: &AppState) -> String {
-    models_page_json(state, &ModelsPage::all(state.models.len()))
+    models_page_json(state, &ModelsPage::all(listed_ids(state).len()))
 }
 
 /// `GET /models/sse`: the model list of `GET /v1/models` as server-sent events, for a model
@@ -248,7 +264,11 @@ pub(super) fn resolve_static_rel(url_path: &str) -> &str {
 }
 
 pub(super) fn handle_static_ui(state: &AppState, url_path: &str, stream: &mut Conn, send_body: bool) {
-    let Some(ui_root) = state.cfg.ui_dir.as_deref() else {
+    serve_asset(&state.cfg, url_path, stream, send_body)
+}
+
+pub(super) fn serve_asset(cfg: &ServerConfig, url_path: &str, stream: &mut Conn, send_body: bool) {
+    let Some(ui_root) = cfg.ui_dir.as_deref() else {
         write_error(
             stream,
             404,

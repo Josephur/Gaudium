@@ -159,6 +159,28 @@ Usage:
                                             Print the prompt a chat request renders to with
                                             the model's own chat template (host only; a GGUF
                                             model: its tokenizer.chat_template)
+  gaudium --generate-image --model <pipeline> --prompt <text> --output <new.png>
+                        Experimental Qwen-Image 2.1 / Turbo on stock Direct-SCAL.
+                        --precision auto|bf16|fp8, --size WIDTHxHEIGHT (1024x1024),
+                        --steps N (base 40, Turbo 8), --seed N (0), --rgba for alpha.
+                        FP8 saves memory. In a 512x512 Turbo test it was slower
+                        than BF16 and less faithful to the reference image.
+                        Repeat --image <file> to edit PNG, JPEG or WebP references.
+                        CLI and HTTP edits scale each input to the output area,
+                        keeping its aspect ratio on a 32-pixel grid. The reference
+                        area stays within 65,536 to 1,048,576 pixels per input.
+                        --kernels <dir> runs flow on card. Omit for host reference.
+                        --image-latents <new.f32> saves final HWC (64 channels),
+                        little-endian, before VAE scaling. Single renders only.
+                        --rapid-image flow|vae|both screens a candidate against the
+                        control on one load with fresh conditioning. Requires --kernels.
+                        Edits require --kernels <dir> and GAUDIUM_H6 (coefficients).
+                        --serve --model <id>=<pipeline> --precision <id>=bf16|fp8
+                        serves image aliases with --parallel 1 to 16 (kernels above 1).
+                        GAUDIUM_IMAGE_PAIR_QKV=1 batches query, key and value
+                        projections across two image lanes (default off).
+                        GAUDIUM_IMAGE_PAIR_MLP=1 pairs compatible transformer
+                        MLPs on multiple lanes (default off). See docs/qwen-image.md.
   gaudium --generate [options]              Run live Gaudi 2 LLM generation
   gaudium --build-cache [generate options]  Compile every recipe of that configuration into
                                             the recipe cache and print its exact HBM plan,
@@ -2920,12 +2942,11 @@ or reads it to rewrite a file.
 | `GAUDIUM_MG_STAGE_PREFIX` | `engine::muse_glimmer::vision::tests::encoder_stages_match_hf` (`--ignored`) | Path prefix of stage-by-stage `.npy` reference dumps for the Muse Glimmer vision tower check. |
 | `GAUDIUM_MG_TEST_IMAGE` | `engine::muse_glimmer::vision::tests::{encoder_matches_hf_reference,encoder_stages_match_hf}` (`--ignored`) | Input test image path fed to the Muse Glimmer vision encoder reference tests. |
 | `GAUDIUM_MG_VISION_REF` | `engine::muse_glimmer::vision::tests::encoder_matches_hf_reference` (`--ignored`) | Path to the `.f32` reference output tensor from Hugging Face for the Muse Glimmer vision encoder. |
-| `GAUDIUM_VIT_MODEL` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision`, `card_tower_matches_a_reference` of `engine::gemma4::direct::image::tests` and `engine::inkling2::direct::image::tests`, `engine::direct_vit::card_tests::card_times_of_the_parts_of_a_layer` (`--ignored`) | A checkpoint directory with a Qwen-VL or the Muse Glimmer vision tower, whose encoder on the card must match the one on the host, or of the Gemma 4 31B or Inkling 2, whose soft tokens must match the reference rows of `GAUDIUM_VIT_REFS`. Needs the card, the kernels directory and `GAUDIUM_H6`. |
+| `GAUDIUM_VIT_MODEL` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision`, `card_tower_matches_a_reference` of `engine::gemma4::direct::image::tests` and `engine::inkling2::direct::image::tests`, `engine::direct_vit::card_tests::card_times_of_the_parts_of_a_layer` (`--ignored`) | A checkpoint directory with a Qwen-VL or the Muse Glimmer vision tower, whose encoder on the card must match the one on the host, or of the Gemma 4 31B or Inkling 2, whose soft tokens must match the reference rows of `GAUDIUM_VIT_REFS`. Needs the card, the kernels directory and the H6 coefficient file. |
 | `GAUDIUM_VIT_OUT` | `engine::direct_vit::qwen_vl::tests::card_encoder_matches_the_reference` (`--ignored`) | A directory that gets the card's rows of every picture, as `f32`; optional |
 | `GAUDIUM_VIT_PATCHES` | `engine::direct_vit::qwen_vl::tests::card_times_of_a_picture` (`--ignored`) | The largest picture, in patches, the timed encoder has programs for; 8,192 without it |
 | `GAUDIUM_VIT_REFS` | `card_tower_matches_a_reference` of `engine::gemma4::direct::image::tests` and `engine::inkling2::direct::image::tests` (`--ignored`) | Gemma 4: the output directory of `tests/data/vision/gemma4/make_gemma4_refs.py` for that checkpoint. The test leaves its own soft tokens beside them (`<stem>.got.bf16`, for `cmp_soft.py`). Inkling 2: a directory of pictures `<stem>.png`, each with `<stem>.tower.f32`, the rows a 32-bit run of the original vision tower makes of it. |
 | `GAUDIUM_VIT_IMAGE` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision` (`--ignored`) | The PPM image those checks shrink to two sizes and encode. |
-| `GAUDIUM_H6` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision`, `card_tower_matches_a_reference` of `engine::gemma4::direct::image::tests` and `engine::inkling2::direct::image::tests`, `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference`, `engine::direct_vit::card_tests::card_times_of_the_parts_of_a_layer`, `engine::nemochonk::{recurrent,sparse}::card_tests` (`--ignored`) | The H6 coefficient file those checks install in their session. |
 | `GAUDIUM_NEMOCHONK_DIR` | `engine::nemochonk::spec::tests::checkpoint_dir_from_env_validates_every_tensor_and_byte` (`--ignored`) | A NemoChonk checkpoint directory (`params.json` and `consolidated.safetensors.index.json`) verified against the tensor and byte catalog of `spec.rs`. |
 | `GAUDIUM_NEMO_REF` | `engine::nemochonk::sparse::card_tests::card_dsa_real_nano_block3_against_n1_ref` (`--ignored`, needs the card) | Directory containing per-block 32-bit reference `.npy` dumps for a prompt (`prefill_block_*`, `decode_00_block_*`) compared against real on-card Sparse MQA execution. |
 | `GAUDIUM_PCI` | `engine::nemochonk::cards::prefill_cache::tests` (`--ignored`, needs the card) | Target card PCI address (`domain:bus:device.function`) for ignored cached-prefill single-card tests. |

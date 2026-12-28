@@ -132,6 +132,8 @@ pub mod muse_glimmer;
 pub mod nemochonk;
 pub mod packer;
 pub mod qwen3;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod qwen_image;
 pub mod qwen3_traffic;
 pub mod qwen4;
 pub mod qwen4_ple;

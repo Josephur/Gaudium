@@ -374,6 +374,12 @@ impl Marked {
         self.call % 2 == 1 && traced()
     }
 
+    /// One drained submission with the ordinary completion checks, timed by queue markers.
+    pub(crate) fn run_checked(&mut self, s: &mut DagSession, name: &str, dag: &PreparedDag) -> Result<(), Error> {
+        let report = self.run_ops(s, name, &[], dag)?;
+        Ok(Whole::of(dag).check(0, &report)?)
+    }
+
     /// Runs `dag`, which leaves the same results as an ordinary run, and adds its times.
     pub(crate) fn run(&mut self, s: &mut DagSession, name: &str, dag: &PreparedDag) -> Result<(), Error> {
         self.run_ops(s, name, &[], dag).map(drop)

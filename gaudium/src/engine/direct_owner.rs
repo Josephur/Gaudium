@@ -545,7 +545,15 @@ impl Owner {
         report: &MemReport,
         parent: Option<u32>,
     ) -> Result<Self, String> {
-        let (exclusive, lease) = acquire(parent)?;
+        Self::with_lease(model, lanes, report, acquire(parent)?)
+    }
+
+    pub(super) fn with_lease(
+        model: &Path,
+        lanes: u32,
+        report: &MemReport,
+        (exclusive, lease): (Exclusive, Lease),
+    ) -> Result<Self, String> {
         let live = LiveReporter::for_active_device(model);
         live.set_phase("loading", "opening Direct batch");
         report.publish_live(&live);

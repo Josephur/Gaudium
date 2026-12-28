@@ -1699,6 +1699,24 @@ pub(crate) fn tiled_attention(
     threads: usize,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) {
+    attention_rows(q_h, k_h, v_h, out, n, nh, dh, nh, n, None, threads, is_cancelled)
+}
+
+/// Head-major queries and grouped keys/values. Each query sees a nonempty prefix
+/// of the keys, or all keys when no mask is supplied.
+// TODO(rusty-bends-overhaul): the visible interval of every row is contained in the supplied KV rows.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_rows(
+    q_h: &[f32], k_h: &[f32], v_h: &[f32], out: &mut [f32], n: usize, nh: usize, dh: usize,
+    kv_heads: usize, keys: usize, visible: Option<&[usize]>, threads: usize,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) {
+    assert!(kv_heads > 0 && nh.is_multiple_of(kv_heads));
+    assert_eq!(q_h.len(), n * nh * dh);
+    assert_eq!(out.len(), q_h.len());
+    assert_eq!(k_h.len(), keys * kv_heads * dh);
+    assert_eq!(v_h.len(), k_h.len());
+    assert!(visible.is_none_or(|v| v.len() == n && v.iter().all(|i| (1..=keys).contains(i))));
     if is_cancelled() {
         return;
     }
@@ -1744,8 +1762,10 @@ pub(crate) fn tiled_attention(
                     let qb = bq.div_ceil(MR);
 
                     let q_head = &q_h[head * n * dh..(head + 1) * n * dh];
-                    let k_head = &k_h[head * n * dh..(head + 1) * n * dh];
-                    let v_head = &v_h[head * n * dh..(head + 1) * n * dh];
+                    let kv = head / (nh / kv_heads);
+                    let k_head = &k_h[kv * keys * dh..(kv + 1) * keys * dh];
+                    let v_head = &v_h[kv * keys * dh..(kv + 1) * keys * dh];
+                    let end = visible.map_or(keys, |v| *v[q0..q0+bq].iter().max().unwrap());
 
                     // Pack Q_tile[q0..q0+bq, 0..dh] once for the entire sweep over K/V.
                     for mb in 0..qb {
@@ -1766,11 +1786,11 @@ pub(crate) fn tiled_attention(
                     acc[..bq * dh_pad].fill(0.0);
 
                     let mut k0 = 0usize;
-                    while k0 < n {
+                    while k0 < end {
                         if is_cancelled() {
                             break;
                         }
-                        let bk = ATTN_BK.min(n - k0);
+                        let bk = ATTN_BK.min(end - k0);
                         let kp_cnt = bk.div_ceil(NR);
                         let bk_pad = kp_cnt * NR;
 
@@ -1826,6 +1846,9 @@ pub(crate) fn tiled_attention(
                         // 2. Online softmax over `scores[bq, bk]` -> `P` in place, rescaling `acc`.
                         for i in 0..bq {
                             let sr = &mut scores[i * bk_pad..i * bk_pad + bk];
+                            if let Some(v) = visible {
+                                sr[v[q0 + i].saturating_sub(k0).min(bk)..].fill(f32::NEG_INFINITY);
+                            }
                             let mut m_tile = f32::NEG_INFINITY;
                             for &v in sr.iter() {
                                 if v > m_tile {

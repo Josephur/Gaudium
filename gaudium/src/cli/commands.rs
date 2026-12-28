@@ -85,6 +85,12 @@ pub(super) fn compare_weights(a: &Path, b: &Path, parts: &[String]) -> Result<bo
 }
 
 pub(super) fn inspect_model(dir: &Path) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if dir.join("model_index.json").is_file() {
+        let image = gaudium::engine::qwen_image::Model::open(dir, WeightPrecision::Auto)?;
+        println!("Qwen-Image 2.1, {} steps, {}, generation HBM {} bytes", image.steps(), image.precision(), image.generation_hbm()?);
+        return Ok(());
+    }
     if gaudium::gguf::looks_like_gguf(dir) {
         println!("{}", gaudium::gguf::inspect::inspect(dir).map_err(|e| e.to_string())?);
         return Ok(());

@@ -491,6 +491,8 @@ pub(super) mod cases {
         assert_eq!(ask("GET /missing.css", None).0, 404);
 
         for head in [
+            "POST /v1/images/generations",
+            "POST /v1/images/edits",
             "POST /v1/chat/completions",
             "POST /chat/completions",
             "POST /v1/messages",

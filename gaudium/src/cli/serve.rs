@@ -996,10 +996,13 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
     if mg_h6.is_none() && !mg_models.is_empty() {
         return Err("--mg-direct-model requires --mg-direct".into());
     }
-    // the mock engine (`--mock-engine`) runs no kernel
+    // With no kernel directory the image-only listener uses the host flow reference.
+    let image_service = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && models.iter().any(|m| m.dir.join("model_index.json").is_file());
+    let image_only = image_service && models.iter().all(|m| m.dir.join("model_index.json").is_file());
     let kernels_dir = match kernels_dir {
         Some(d) => d,
-        None if mock_engine => PathBuf::new(),
+        None if mock_engine || image_only => PathBuf::new(),
         None => return Err("missing --kernels <dir> (or GAUDIUM_KERNELS)".into()),
     };
     if ui_dir.is_none() {
@@ -1200,19 +1203,41 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         exit_on_card_fault,
     };
     let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some(), ik2_h6.is_some(), nc_h6.is_some()])?;
-    gaudium::observatory::validate_targets(&[
-        (direct_h6.is_some(), direct_nic.is_some()),
-        (q3_h6.is_some(), q3_nic.is_some()),
-        (mg_h6.is_some(), mg_nic.is_some()),
-        (g4_h6.is_some(), g4_nic.is_some()),
-        (ik2_h6.is_some(), ik2_nic.is_some()),
-    ])?;
+    // The image pipeline samples host residuals. It sends no observer commands.
+    if image_service {
+        if gaudium::nic::options::get().any() || gaudium::prompt_store::config().is_some() {
+            return Err("image aliases do not support decoder taps or a prompt store".into());
+        }
+    } else {
+        gaudium::observatory::validate_targets(&[
+            (direct_h6.is_some(), direct_nic.is_some()),
+            (q3_h6.is_some(), q3_nic.is_some()),
+            (mg_h6.is_some(), mg_nic.is_some()),
+            (g4_h6.is_some(), g4_nic.is_some()),
+            (ik2_h6.is_some(), ik2_nic.is_some()),
+        ])?;
+    }
     match (card_telemetry, card_telemetry_device) {
         (Some(v), dev) => gaudium::server::telemetry::configure(
             gaudium::server::telemetry::SourceSpec::parse(&v, dev.unwrap_or(0))?,
         ),
         (None, Some(_)) => return Err("--card-telemetry-device needs --card-telemetry".into()),
         (None, None) => {}
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if image_service {
+        if !direct_front || cfg.dfusion.is_some() {
+            return Err("image serving requires stock Direct-SCAL without global runtime overrides".into());
+        }
+        if mock_engine.is_some() || build_cache || step_prefill {
+            return Err("image serving requires a real Direct owner without recipe or step modes".into());
+        }
+        if image_only {
+            return gaudium::server::images::serve(cfg, &serve_flags);
+        }
+        if q3_h6.is_some() && q3_models.is_empty() || direct_h6.is_some() && direct_models.is_empty() {
+            return Err("name the Direct chat aliases on a mixed image listener".into());
+        }
     }
     // The standalone DFusion spelling selects the same isolated owner and
     // request protocol as an explicitly routed alias, even without NIC taps. So does standalone

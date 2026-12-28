@@ -95,6 +95,28 @@ pub(super) fn print_usage() {
          \x20                                           Print the prompt a chat request renders to with\n\
          \x20                                           the model's own chat template (host only; a GGUF\n\
          \x20                                           model: its tokenizer.chat_template)\n\
+         \x20 gaudium --generate-image --model <pipeline> --prompt <text> --output <new.png>\n\
+         \x20                       Experimental Qwen-Image 2.1 / Turbo on stock Direct-SCAL.\n\
+         \x20                       --precision auto|bf16|fp8, --size WIDTHxHEIGHT (1024x1024),\n\
+         \x20                       --steps N (base 40, Turbo 8), --seed N (0), --rgba for alpha.\n\
+         \x20                       FP8 saves memory. In a 512x512 Turbo test it was slower\n\
+         \x20                       than BF16 and less faithful to the reference image.\n\
+         \x20                       Repeat --image <file> to edit PNG, JPEG or WebP references.\n\
+         \x20                       CLI and HTTP edits scale each input to the output area,\n\
+         \x20                       keeping its aspect ratio on a 32-pixel grid. The reference\n\
+         \x20                       area stays within 65,536 to 1,048,576 pixels per input.\n\
+         \x20                       --kernels <dir> runs flow on card. Omit for host reference.\n\
+         \x20                       --image-latents <new.f32> saves final HWC (64 channels),\n\
+         \x20                       little-endian, before VAE scaling. Single renders only.\n\
+         \x20                       --rapid-image flow|vae|both screens a candidate against the\n\
+         \x20                       control on one load with fresh conditioning. Requires --kernels.\n\
+         \x20                       Edits require --kernels <dir> and GAUDIUM_H6 (coefficients).\n\
+         \x20                       --serve --model <id>=<pipeline> --precision <id>=bf16|fp8\n\
+         \x20                       serves image aliases with --parallel 1 to 16 (kernels above 1).\n\
+         \x20                       GAUDIUM_IMAGE_PAIR_QKV=1 batches query, key and value\n\
+         \x20                       projections across two image lanes (default off).\n\
+         \x20                       GAUDIUM_IMAGE_PAIR_MLP=1 pairs compatible transformer\n\
+         \x20                       MLPs on multiple lanes (default off). See docs/qwen-image.md.\n\
          \x20 gaudium --generate [options]              Run live Gaudi 2 LLM generation\n\
          \x20 gaudium --build-cache [generate options]  Compile every recipe of that configuration into\n\
          \x20                                           the recipe cache and print its exact HBM plan,\n\
