@@ -1,7 +1,9 @@
 //! One stock Direct-SCAL owner per load. Projection and flow panels, KV
 //! banks and the optional reference tower are all charged before open.
 use super::super::{
-    direct_dense, direct_hbm, direct_load,
+    direct_dense,
+    direct_graph::Take,
+    direct_hbm, direct_load,
     direct_owner::{self, Owner},
     direct_trace,
     direct_vit::{
@@ -37,12 +39,13 @@ pub(super) const PANEL: u64 = (TILE * 4 * D * 2) as u64;
 
 pub(super) struct Resident {
     pub buf: ResidentBuffer,
-    pub channel: Option<ResidentBuffer>,
+    pub channel: Option<Span>,
     scale: Vec<f32>,
 }
 
 pub(super) struct Device<'a> {
-    marked: Option<direct_trace::Marked>,
+    pub(super) marked: Option<direct_trace::Marked>,
+    pub(super) programs: direct_flow::Programs,
     pub lane: usize,
     pub mod_row: Option<usize>,
     pub variant: rapid::Variant,
@@ -107,12 +110,26 @@ pub(super) fn prepare_projection(
     session: &mut DagSession,
     rows: usize,
     mut matrices: impl Iterator<Item = Matrix>,
+    pages: Option<&direct_flow::Pages>,
     build: impl FnOnce(&DagBinder<'_>) -> crate::engine::direct_graph::Result<Vec<Node>>,
 ) -> Result<PreparedDag> {
-    if matrices.any(|m| tiled(rows, m)) {
-        session.prepare_tiled_windows(|b| b.with_tiled_dependencies(build(b)?))
+    let wide = matrices.any(|m| tiled(rows, m));
+    let bind = |b: &DagBinder<'_>| {
+        let nodes = build(b)?;
+        let nodes = if wide {
+            b.with_tiled_dependencies(nodes)?
+        } else {
+            b.with_data_dependencies(nodes)?
+        };
+        if let Some(pages) = pages {
+            pages.check(&nodes)?;
+        }
+        Ok(nodes)
+    };
+    if wide {
+        session.prepare_tiled_windows(bind)
     } else {
-        session.prepare(|b| b.with_data_dependencies(build(b)?))
+        session.prepare(bind)
     }
     .map_err(err)
 }
@@ -215,9 +232,10 @@ impl Device<'_> {
                 [self.input.span(), w.buf.span(), self.output.span()],
             )?;
             let context = |e: String| format!("image projection {key} at {first}+{count}: {e}");
-            let program =
-                prepare_projection(self.session, count, std::iter::once(m), |_| Ok(vec![node]))
-                    .map_err(context)?;
+            let program = prepare_projection(self.session, count, std::iter::once(m), None, |_| {
+                Ok(vec![node])
+            })
+            .map_err(context)?;
             self.run("host projection", program).map_err(context)?;
             let raw = self
                 .session
@@ -234,6 +252,51 @@ impl Device<'_> {
             }
         }
         Ok(y)
+    }
+}
+
+// TODO(rusty-bends-overhaul): the DiT channel vectors fill one buffer exactly, with every start aligned for both upload and tensor use.
+fn channel_total(matrices: &BTreeMap<String, Matrix>) -> Result<u64> {
+    matrices.iter().try_fold(0u64, |total, (key, &m)| {
+        let bytes = direct_flow::channel_bytes(key, m)?;
+        total
+            .checked_add(bytes)
+            .ok_or_else(|| "image scale size overflow".into())
+    })
+}
+
+#[test]
+fn channel_vectors_partition_one_buffer() {
+    use g2cf_exec::arena::Arena;
+    let projection = |n| Matrix { n, k: D, fp8: true };
+    let mut matrices = BTreeMap::from([
+        ("model.text.weight".into(), projection(D)),
+        ("proj_out.weight".into(), projection(Z)),
+        ("img_in.weight".into(), projection(D)),
+        (
+            "transformer_blocks.0.x.weight".into(),
+            Matrix {
+                n: FF,
+                k: D,
+                fp8: false,
+            },
+        ),
+    ]);
+    let total = channel_total(&matrices).unwrap();
+    assert_eq!(total, 4 * (D + Z) as u64);
+    let mut a = Arena::hbm(0x1001_6000_8000_0000, 1 << 20).unwrap();
+    let mut cursor = Take {
+        from: a.persistent(total, 256).unwrap(),
+        used: 0,
+    };
+    let a = cursor.take(D as u32, 1, 4).unwrap();
+    let b = cursor.take(Z as u32, 1, 4).unwrap();
+    assert!(!a.overlaps(b) && b.address().is_multiple_of(256));
+    assert_eq!(cursor.used, total);
+    assert!(cursor.take(1, 1, 4).is_err());
+    for invalid in [1, usize::MAX] {
+        matrices.insert("proj_out.weight".into(), projection(invalid));
+        assert!(channel_total(&matrices).is_err());
     }
 }
 
@@ -263,10 +326,7 @@ fn plan(
         );
     }
     if flow_layers > 0 {
-        let channels = matrices
-            .iter()
-            .map(|(key, m)| direct_flow::channel_bytes(key, *m))
-            .sum();
+        let channels = channel_total(matrices)?;
         report.add(HbmCat::CatWeights, "flow", "FP8 channel scales", channels);
     }
     report.add(HbmCat::CatScratch, "projection", "panels", 2 * PANEL);
@@ -313,20 +373,27 @@ impl Model {
         let v = &self.config.vision;
         qwen_vl::tower(v, super::REFERENCE_PIXELS / (v.patch * v.patch))
     }
-    fn texts(
-        &self,
-        kernels: &Path,
-    ) -> Result<Option<(crate::engine::direct_abi::TableTexts, bool)>> {
+    fn texts(&self, kernels: &Path) -> Result<Option<direct_flow::Files>> {
         let matrix = direct_flow::matrix_enabled(
             self.weights.precision,
             self.lanes,
             std::env::var_os("GAUDIUM_IMAGE_F32_ATTENTION").as_deref(),
         )?;
+        let replay = direct_flow::replay_enabled(
+            self.lanes,
+            std::env::var_os("GAUDIUM_IMAGE_REPLAY").as_deref(),
+        )?;
         if kernels.as_os_str().is_empty() {
             return Ok(None);
         }
         crate::engine::direct_abi::TableTexts::load(direct_flow::table(matrix), kernels)
-            .map(|texts| Some((texts, matrix)))
+            .map(|texts| {
+                Some(direct_flow::Files {
+                    texts,
+                    matrix,
+                    replay,
+                })
+            })
             .map_err(err)
     }
     pub(crate) fn with_lanes(
@@ -455,6 +522,19 @@ impl Model {
             };
             let mut upload = live.weight_upload();
             let mut weights = BTreeMap::new();
+            let total = if texts.as_ref().is_some_and(|t| t.replay) {
+                channel_total(&self.weights.matrices)?
+            } else {
+                0
+            };
+            let channels = (total != 0)
+                .then(|| session.alloc_hbm_aligned(total, 256))
+                .transpose()
+                .map_err(err)?;
+            let mut cursor = channels.map(|b| Take {
+                from: b.span(),
+                used: 0,
+            });
             for (idx, (key, &m)) in self.weights.matrices.iter().enumerate() {
                 check()?;
                 live.set_notes(format!(
@@ -471,16 +551,26 @@ impl Model {
                         .map_err(err)?;
                     upload.completed(part.len());
                 }
-                let bytes = direct_flow::channel_bytes(key, m);
+                let bytes = direct_flow::channel_bytes(key, m)?;
                 let channel = if texts.is_some() && bytes != 0 {
-                    let dst = session.alloc_hbm_aligned(bytes, 256).map_err(err)?;
+                    let (dst, offset, view) =
+                        if let (Some(dst), Some(c)) = (channels, cursor.as_mut()) {
+                            let offset = c.used;
+                            let view = c
+                                .take(u32::try_from(m.n).map_err(err)?, 1, 4)
+                                .map_err(err)?;
+                            (dst, offset, view)
+                        } else {
+                            let dst = session.alloc_hbm_aligned(bytes, 256).map_err(err)?;
+                            (dst, 0, dst.span())
+                        };
                     let data = crate::engine::rope::row_bytes(&scale);
                     if data.len() as u64 != bytes {
                         return Err("wrong DiT scale count".into());
                     }
-                    session.upload_range(dst, 0, &data).map_err(err)?;
+                    session.upload_range(dst, offset, &data).map_err(err)?;
                     upload.completed(data.len());
-                    Some(dst)
+                    Some(view)
                 } else {
                     None
                 };
@@ -493,12 +583,15 @@ impl Model {
                     },
                 );
             }
+            if cursor.is_some_and(|c| c.used != total) {
+                return Err("incomplete image scale upload".into());
+            }
             let input = session.alloc_hbm_aligned(PANEL, 256).map_err(err)?;
             let output = session.alloc_hbm_aligned(PANEL, 256).map_err(err)?;
             drop(upload);
             let flow = texts
                 .as_ref()
-                .map(|(t, matrix)| direct_flow::Flow::load(&mut session, self, t, *matrix, check))
+                .map(|files| direct_flow::Flow::load(&mut session, self, files, check))
                 .transpose()?;
             let vision = if let Some(tower) = tower {
                 check()?;
@@ -602,6 +695,7 @@ impl ResidentSession<'_> {
     ) {
         let dev = Device {
             marked: None,
+            programs: direct_flow::Programs::default(),
             lane,
             mod_row: None,
             counts: rapid::Counts::default(),
@@ -678,6 +772,10 @@ impl ResidentSession<'_> {
                 let observation = dev.observation(sample);
                 progress(step + 1, sigmas.len() - 1, observation)?;
             }
+            if screen.is_some() {
+                dev.programs.report();
+            }
+            dev.release_programs()?;
             live.set_phase("decode", "decoding RGBA");
             dev.check()?;
             if dev.flow.is_some() {
@@ -693,6 +791,7 @@ impl ResidentSession<'_> {
             dev.check()?;
             Ok(png)
         })();
+        let result = dev.release_programs().and(result);
         live.end_request_with(if result.is_ok() {
             "complete"
         } else if cancel() {

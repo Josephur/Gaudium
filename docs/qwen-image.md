@@ -112,6 +112,17 @@ counts, incompatible grids and multiple lanes keep the F32 running
 softmax in tiles of up to 128 query rows. Set
 `GAUDIUM_IMAGE_F32_ATTENTION=1` to use that path throughout.
 
+For single-lane Direct flow, the loader places the FP8 channel scales in
+one buffer. With resident conditioning, unmarked denoising steps reuse
+programs within the render when the kernel, scalars, weights, layouts
+and operand spans match. The time projection, latent input and Euler
+update remain separate. The engine checks the lease and cancellation
+before each program, releases the cache before decoding and returns
+to one-off preparation if there are too few command pages. Set
+`GAUDIUM_IMAGE_REPLAY=0` to disable both program reuse and the shared
+scale allocation. Multiple lanes always use individual preparations
+and scale allocations.
+
 One server worker keeps the matrix weights and enabled vision tower resident
 across requests for the same alias. It retains one complete conditioning
 prefix. Up to 2,048 rows of keys and values per block stay in HBM with
