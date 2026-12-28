@@ -128,6 +128,46 @@ fn go_on(now: Duration, left: Option<u64>, lately: u64, read: Duration) -> bool 
     now < moment || left == Some(0) || !read.is_zero() && left.is_some_and(|left| lately > 0 && left as f64 * moment.as_secs_f64() <= lately as f64 * read.as_secs_f64())
 }
 
+/// The time the waits for a drive are measured in: the machine's, or that of a test.
+#[derive(Clone)]
+struct Clock {
+    #[cfg(test)]
+    test: Option<Arc<crate::prompt_store::TestTime>>,
+}
+
+impl Clock {
+    fn of(_stores: &[Store]) -> Self {
+        Self {
+            #[cfg(test)]
+            test: _stores.first().and_then(|s| s.time.clone()),
+        }
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(test) = &self.test {
+            return test.now();
+        }
+        Instant::now()
+    }
+
+    fn sleep(&self, nap: Duration) {
+        #[cfg(test)]
+        if let Some(test) = &self.test {
+            return test.sleep(nap);
+        }
+        std::thread::sleep(nap);
+    }
+
+    fn recv<T>(&self, from: &Receiver<T>, nap: Duration) -> std::result::Result<T, RecvTimeoutError> {
+        #[cfg(test)]
+        if let Some(test) = &self.test {
+            return test.recv(from, nap);
+        }
+        from.recv_timeout(nap)
+    }
+}
+
 /// The files of a load, how fast it reads prompts, and the threads that hang in the drive.
 #[derive(Clone)]
 pub(super) struct Drive {
@@ -138,6 +178,7 @@ pub(super) struct Drive {
     owed: Arc<AtomicBool>,
     /// A thread does something beside the requests ([`Self::aside`]).
     aside: Arc<AtomicBool>,
+    clock: Clock,
 }
 
 /// One end of the pair of a thread that reads a file and the one who waits for it: the second to go finds
@@ -210,12 +251,13 @@ struct Incoming {
     /// The blocks of the last moment: what was spent by then, and their bytes.
     came: VecDeque<(Duration, u64)>,
     left: Option<u64>,
+    clock: Clock,
     _end: End,
 }
 
 impl Incoming {
-    fn new(parts: Receiver<Part>, answers: Sender<Answer>, end: End) -> Self {
-        Self { parts, answers, spent: Duration::ZERO, came: VecDeque::new(), left: None, _end: end }
+    fn new(parts: Receiver<Part>, answers: Sender<Answer>, clock: Clock, end: End) -> Self {
+        Self { parts, answers, spent: Duration::ZERO, came: VecDeque::new(), left: None, clock, _end: end }
     }
 
     /// Whether to go on waiting ([`go_on`]) after `waited` for the block that is outstanding; if not, why.
@@ -242,9 +284,9 @@ impl Incoming {
     /// What comes next, as long as that is worth waiting for: reading the prompt takes `read`.
     // TODO(rusty-bends-overhaul): it waits no longer than a moment for a part.
     fn next(&mut self, read: Duration, gone: &dyn Fn() -> bool) -> std::result::Result<Part, Fault> {
-        let (began, nap) = (Instant::now(), (read / MOMENT / 4).clamp(Duration::from_micros(200), Duration::from_millis(20)));
+        let (began, nap) = (self.clock.now(), (read / MOMENT / 4).clamp(Duration::from_micros(200), Duration::from_millis(20)));
         loop {
-            let part = self.parts.recv_timeout(nap);
+            let part = self.clock.recv(&self.parts, nap);
             if gone() {
                 return Err(Fault::Card("its request was cancelled".into()));
             }
@@ -259,7 +301,7 @@ impl Incoming {
                 Ok(Part::Broken(why)) => return Err(Fault::File(why)),
                 Ok(part) => return Ok(part),
                 Err(RecvTimeoutError::Disconnected) => return Err(Fault::File("its thread ended".into())),
-                Err(RecvTimeoutError::Timeout) => self.worth(began.elapsed(), read)?,
+                Err(RecvTimeoutError::Timeout) => self.worth(self.clock.now() - began, read)?,
             }
         }
     }
@@ -329,18 +371,18 @@ impl Drive {
     /// caller has the card open. After `most` it goes on without them; they count from when they come.
     // TODO(rusty-bends-overhaul): it returns after `most`, whatever the drive does.
     fn within(stores: Vec<Store>, most: Duration) -> Self {
-        let own = Self { stores: Arc::new(stores), speed: Arc::default(), hanging: Arc::default(), owed: Arc::default(), aside: Arc::default() };
+        let own = Self { clock: Clock::of(&stores), stores: Arc::new(stores), speed: Arc::default(), hanging: Arc::default(), owed: Arc::default(), aside: Arc::default() };
         own.aside(|own| {
             own.stores.iter().for_each(|s| drop(s.list()));
             own.speed.recall(&own.stores.first().map(Store::speeds).unwrap_or_default());
         });
-        let began = Instant::now();
+        let began = own.clock.now();
         while own.aside.load(Relaxed) {
-            if began.elapsed() >= most {
+            if own.clock.now() - began >= most {
                 eprintln!("[gaudium] saved prompts: the drive has not answered for {:.0} s; the load goes on, and no file is used before it does", most.as_secs_f64());
                 break;
             }
-            std::thread::sleep(Duration::from_micros(200));
+            own.clock.sleep(Duration::from_micros(200));
         }
         own
     }
@@ -395,16 +437,16 @@ impl Drive {
     /// moment for that; the ones behind it do not wait at all until it has.
     // TODO(rusty-bends-overhaul): between two times without such a thread one request waits, for a moment.
     fn answers(&self, moment: Duration, gone: &dyn Fn() -> bool) -> bool {
-        let began = Instant::now();
+        let began = self.clock.now();
         while self.hanging.load(Relaxed) > 0 {
             if self.owed.load(Relaxed) || gone() {
                 return false;
             }
-            if began.elapsed() > moment {
+            if self.clock.now() - began > moment {
                 self.owed.store(true, Relaxed);
                 return false;
             }
-            std::thread::sleep(Duration::from_micros(200));
+            self.clock.sleep(Duration::from_micros(200));
         }
         self.owed.store(false, Relaxed);
         true
@@ -426,7 +468,7 @@ impl Drive {
         let (answers, rx) = channel();
         let [waits, reads] = End::pair(&self.hanging);
         let (stores, ids) = (Arc::clone(&self.stores), prompt.to_vec());
-        let mut incoming = Incoming::new(parts, answers, waits);
+        let mut incoming = Incoming::new(parts, answers, self.clock.clone(), waits);
         let started = std::thread::Builder::new().name("prompt-read".into()).spawn(move || {
             let _reads = reads;
             let _ = read_file(&stores[form], &ids, above, tile, &tx, &rx);
@@ -507,7 +549,7 @@ mod tests {
     }
 
     /// Host memory of a test: what came so far, and how long it pauses at a length.
-    struct Got(Vec<u8>, Option<(usize, Duration)>);
+    struct Got(Vec<u8>, Option<(usize, Duration)>, Clock);
 
     impl Card for Got {
         fn read(&mut self, _: usize) -> std::result::Result<Vec<u8>, String> {
@@ -515,7 +557,7 @@ mod tests {
         }
         fn write(&mut self, data: &[u8]) -> std::result::Result<(), String> {
             if let Some((_, pause)) = self.1.filter(|p| p.0 == self.0.len()) {
-                std::thread::sleep(pause);
+                self.2.test.as_ref().unwrap().pass(pause);
             }
             self.0.extend_from_slice(data);
             Ok(())
@@ -535,17 +577,22 @@ mod tests {
 
     const BLOCKS: u64 = 40;
 
+    /// Its waits do not depend on how busy the machine is.
+    fn store_of(dir: &std::path::Path, save: Option<SaveAt>) -> Store {
+        of_test(dir, save).1.in_test_time()
+    }
+
     fn on_disk(name: &str) -> (PathBuf, Drive, Vec<i32>, Vec<u8>) {
         let dir = std::env::temp_dir().join(format!("gaudium-restore-or-read-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (_, store) = of_test(&dir, Some(SaveAt::Last));
+        let store = store_of(&dir, Some(SaveAt::Last));
         let (ids, state): (Vec<i32>, Vec<u8>) = ((0..1000).collect(), (0..BLOCKS as usize * BLOCK).map(|i| (i * 7 + i / BLOCK) as u8).collect());
         store.write(&ids[..513], [state.len() as u64, 0], &mut Give(state.clone())).unwrap();
         (dir, Drive::new(vec![store]), ids, state)
     }
 
     fn all(drive: &Drive, ids: &[i32], pause: Option<(usize, Duration)>) -> (Vec<u8>, Option<std::result::Result<(), Fault>>) {
-        let mut got = Got(Vec::new(), pause);
+        let mut got = Got(Vec::new(), pause, drive.clock.clone());
         let Some(file) = drive.look(0, ids, 0, 512, &|| false) else { return (got.0, None) };
         let offer = drive.offer(file, [BLOCKS * BLOCK as u64, 0], &|| false);
         let end = offer.map(|o| o.copy(&mut got, &|| false).map(|_| ()));
@@ -572,7 +619,6 @@ mod tests {
     /// a true part of the file.
     #[test]
     fn a_drive_that_hangs_costs_a_moment_and_comes_back() {
-        let mut slow = 0;
         for from in [0, 1, FIRST as u64 + 3, BLOCKS / 2, BLOCKS - 1] {
             let (dir, drive, ids, state) = on_disk(&format!("hangs-{from}"));
             // nothing is known yet: the prompt is read
@@ -581,19 +627,15 @@ mod tests {
             reads_in(&drive, read);
             let stall = |from, each| *drive.stores[0].stall.lock().unwrap() = Stall { from, each };
             stall(from, Stall::HANGS);
-            let began = Instant::now();
+            let began = drive.clock.now();
             let (got, end) = all(&drive, &ids, None);
-            // (the file has 512 of the 1,000 rows)
-            assert!(began.elapsed() >= read / MOMENT / 2, "block {from}");
+            // (a moment, and at most one look more; the file has 512 of the 1,000 rows)
+            let (waited, least) = (drive.clock.now() - began, if from == 0 { read } else { read * 512 / 1000 } / MOMENT);
+            assert!(waited >= least && waited <= least + MS(20), "block {from}: {waited:?}");
             assert_eq!(got, state[..got.len()], "block {from}");
             match from {
                 0 | 1 => assert!(end.is_none() && got.is_empty(), "block {from}"),
-                // (a busy machine may not have brought the first blocks within the moment either)
-                _ if end.is_none() => assert!(got.is_empty(), "block {from}: {}", got.len()),
-                _ => {
-                    assert!(matches!(end, Some(Err(Fault::Slow(_)))) && got.len() <= from as usize * BLOCK, "block {from}: {end:?}, {}", got.len());
-                    slow += 1;
-                }
+                _ => assert!(matches!(end, Some(Err(Fault::Slow(_)))) && got.len() == from as usize * BLOCK, "block {from}: {end:?}, {}", got.len()),
             }
             // (it hangs until the test says otherwise: one thread, and no second one)
             let other: Vec<i32> = ids.iter().map(|i| i + 1).collect();
@@ -611,7 +653,6 @@ mod tests {
             assert!(!drive.owed.load(Relaxed));
             let _ = std::fs::remove_dir_all(&dir);
         }
-        assert!(slow > 0, "no copy began before the drive hung");
     }
 
     /// A drive that hangs at the load holds it up for a moment. The files and speeds it names later serve
@@ -621,7 +662,7 @@ mod tests {
         let (dir, first, ids, state) = on_disk("load");
         reads_in(&first, MS(60_000));
         first.keep_speeds();
-        let store = of_test(&dir, None).1;
+        let store = store_of(&dir, None);
         let stall = Arc::clone(&store.stall_rest);
         *stall.lock().unwrap() = Stall { from: 0, each: Stall::HANGS };
         let next = crate::prompt_store::at_once(move || Drive::within(vec![store], MS(50)));
@@ -656,7 +697,7 @@ mod tests {
         *drive.stores[0].stall.lock().unwrap() = Stall { from: 0, each: MS(20) };
         reads_in(&drive, MS(200));
         assert!(all(&drive, &ids, None).1.is_none());
-        let slow = Drive::new(vec![of_test(&dir, None).1]);
+        let slow = Drive::new(vec![store_of(&dir, None)]);
         *slow.stores[0].stall.lock().unwrap() = Stall { from: 0, each: MS(20) };
         reads_in(&slow, MS(60_000));
         let (got, end) = all(&slow, &ids, None);
@@ -668,7 +709,7 @@ mod tests {
     #[test]
     fn what_a_load_measured_serves_the_first_request_of_the_next() {
         let (dir, first, ids, state) = on_disk("speeds");
-        let load = || Drive::new(vec![of_test(&dir, None).1]);
+        let load = || Drive::new(vec![store_of(&dir, None)]);
         let there = || std::fs::read_dir(&dir).unwrap().flatten().any(|f| f.file_name().to_string_lossy().starts_with(".speed"));
         first.keep_speeds_aside();
         first.keep_speeds();
