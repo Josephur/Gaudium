@@ -819,8 +819,8 @@ python3 tools/bench/direct_prefill.py --server "$BASE" --model ds-fp8 \
 ```
 
 The check uses fresh prompts with three codes placed near the start,
-middle and end. It tests 8,192, 32,768, 131,072 and 261,984 input
-tokens, leaving 32 for the reply and 128 for verification. With a
+middle and end. It tests 8,181, 8,192, 32,768, 131,072 and 261,984
+input tokens, leaving 32 for the reply and 128 for verification. With a
 reference, it compares elapsed prefill times at matching input positions.
 After 8,192 tokens a regression over 8% that persists for 2,048 more
 tokens closes the response and stops the series. A completed miss or

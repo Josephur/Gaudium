@@ -42,6 +42,7 @@ pub(super) fn check(
             let mut steps = Vec::new();
             for ctx_bucket in lengths {
                 let key = PrefillProgramKey {
+                    full_only: false,
                     lane,
                     sub_rows: 1024,
                     border_row_offset: 0,

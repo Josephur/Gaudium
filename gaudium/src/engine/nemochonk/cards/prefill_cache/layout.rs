@@ -29,6 +29,7 @@ pub(crate) const PREFILL_MAX_SPLIT_CHUNKS: usize = super::tile_options::MAX_PIEC
 /// `cur_pos % 16 == 0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct PrefillProgramKey {
+    pub full_only: bool,
     pub lane: usize,
     pub sub_rows: u32,
     pub border_row_offset: u32,
@@ -249,6 +250,7 @@ pub(crate) struct PlannedSplitLoop {
 /// explicit span-disjointness proves zero overlap with `arena.state` / `bound_lane.lane_span`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct PrefillCrossLaneKey {
+    pub full_only: bool,
     pub sub_rows: u32,
     pub border_row_offset: u32,
     pub want_all_hidden: bool,
@@ -261,6 +263,7 @@ pub(crate) struct PrefillCrossLaneKey {
 /// across a tier transition).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct PrefillBaseKey {
+    pub full_only: bool,
     pub lane: usize,
     pub sub_rows: u32,
     pub border_row_offset: u32,
@@ -278,6 +281,7 @@ pub(crate) struct PrefillBaseKey {
 /// indexer-scan DAGs (zero byte change, zero extra command pages).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct PrefillFixedKey {
+    pub full_only: bool,
     pub lane: usize,
     pub sub_rows: u32,
     pub border_row_offset: u32,
@@ -295,6 +299,7 @@ impl PrefillFixedKey {
         zero_edma_tiers: DirectOffsets,
     ) -> Self {
         Self {
+            full_only: key.full_only,
             lane: key.lane,
             sub_rows: key.sub_rows,
             border_row_offset: key.border_row_offset,
@@ -309,6 +314,7 @@ impl PrefillFixedKey {
 
     pub(crate) const fn base(self) -> PrefillBaseKey {
         PrefillBaseKey {
+            full_only: self.full_only,
             lane: self.lane,
             sub_rows: self.sub_rows,
             border_row_offset: self.border_row_offset,
@@ -322,6 +328,7 @@ impl PrefillFixedKey {
 
     pub(crate) const fn cross_lane(self) -> PrefillCrossLaneKey {
         PrefillCrossLaneKey {
+            full_only: self.full_only,
             sub_rows: self.sub_rows,
             border_row_offset: self.border_row_offset,
             want_all_hidden: self.want_all_hidden,

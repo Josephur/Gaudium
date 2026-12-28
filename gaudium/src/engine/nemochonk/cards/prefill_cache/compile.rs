@@ -464,10 +464,14 @@ impl Builder<'_> {
         Ok((cached, template))
     }
 
-    fn release(self) {
+    fn release(self) -> Result<(), String> {
+        let mut result = Ok(());
         for dag in self.dags.into_iter().filter_map(Arc::into_inner).chain(self.ctx_dags) {
-            let _ = self.session.release(dag);
+            if let Err(e) = self.session.release(dag) {
+                result = Err(format!("release partial prefill program: {e}"));
+            }
         }
+        result
     }
 
     fn log_orders(&self, rank: usize, key: PrefillProgramKey) {
@@ -510,6 +514,45 @@ fn spliced(fixed: &CachedPrefillFixed, scans: &[std::ops::Range<usize>]) -> Vec<
     steps
 }
 
+impl PrefillProgramKey {
+    pub(super) fn mask_slab(self, options: PrefillOptions) -> bool {
+        options.mask_tail
+            && self.expert_class == crate::engine::nemochonk::cards::decode_cache::ExpertClass::Reading
+            && self.sub_rows.is_power_of_two()
+            && self.sub_rows <= PREFILL_MIXER_CHUNK_ROWS
+    }
+
+    // TODO(rusty-bends-overhaul): only a failed plan or a fully released build before dispatch
+    // can fall back. The caller runs the real rows once, without any padded input.
+    fn unbuilt<T>(self, options: PrefillOptions, checked: bool, error: String) -> Result<Option<T>, String> {
+        if checked || !self.mask_slab(options) {
+            return Err(error);
+        }
+        write_stage_stderr_line(&format!(
+            "[nemochonk] skipping optional prompt T={} ctx={} lane={} (using plain rows): {error}\n",
+            self.sub_rows, self.ctx_bucket, self.lane,
+        ));
+        Ok(None)
+    }
+}
+
+#[test]
+fn masked_prefill_build_failure_returns_to_plain_rows() {
+    use crate::engine::nemochonk::cards::decode_cache::ExpertClass;
+    let key = PrefillProgramKey {
+        full_only: false, lane: 0, sub_rows: 1024, ctx_bucket: 65_536, state_parity: 0,
+        conv_slot_in: 0, border_row_offset: 0, want_all_hidden: true, want_last_row_head: true,
+        expert_class: ExpertClass::Reading,
+    };
+    let opts = PrefillOptions { mask_tail: true, ..Default::default() };
+    let fail = |k: PrefillProgramKey, opts, checked| k.unbuilt::<()>(opts, checked, "failed bind".into());
+    assert_eq!(fail(key, opts, false), Ok(None));
+    assert!(fail(key, PrefillOptions::default(), false).is_err());
+    assert!(fail(key, opts, true).is_err());
+    assert!(fail(PrefillProgramKey { expert_class: ExpertClass::Writing, ..key }, opts, false).is_err());
+    assert!(fail(PrefillProgramKey { sub_rows: 2048, ..key }, opts, false).is_err());
+}
+
 /// Compiles a [`CachedPrefillProgram`] on a live [`DagSession`]: one planning pass finds the
 /// kernels, launches and reuse spans, then each program is prepared once or taken from `donor`.
 ///
@@ -535,7 +578,8 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
     use_wide_moe: bool,
     options: PrefillOptions,
     donor: Option<&PrefillDonor>,
-) -> Result<CachedPrefillProgram, String> {
+) -> Result<Option<CachedPrefillProgram>, String> {
+    let checked = arena.formats.checked_tiles(arena.border_rows);
     let mut to_stage = BTreeMap::new();
     let mut pin = |p: &Pinned| {
         to_stage.insert(p.file, p.spec);
@@ -557,11 +601,17 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
         }
         dags
     } else {
-        let mut planned = plan_cached_stage_prefill(
+        let planned = plan_cached_stage_prefill(
             &rec, spec, arena, arena_base, sram_arena, bound_lane, gdp_geom, dsa_geom, dense_cfgs, moe_cfgs,
             gdp_index_of_block, sparse_index_of_block, key, use_wide_moe, options, &mut pin,
-        )?;
-        options.dag_order.group(&mut planned.dags)?;
+        ).and_then(|mut p| {
+            options.dag_order.group(&mut p.dags)?;
+            Ok(p)
+        });
+        let mut planned = match planned {
+            Ok(p) => p,
+            Err(e) => return key.unbuilt(options, checked, e),
+        };
         let dags = std::mem::take(&mut planned.dags);
         plan = Some(planned);
         dags
@@ -623,8 +673,8 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
         n => Err(format!("internal: {n} recorded launches belong to no prompt program")),
     });
     if let Err(e) = placed {
-        b.release();
-        return Err(e);
+        b.release()?;
+        return key.unbuilt(options, checked, e);
     }
     b.log_orders(arena.rank, key);
     let Builder { dags, dag_keys, lane_invariant, ctx_dags, scan_sites, fixed_nodes, reach, .. } = b;
@@ -650,7 +700,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
         }),
         (None, None) => return Err("internal: a prompt program without a plan".into()),
     };
-    Ok(CachedPrefillProgram {
+    Ok(Some(CachedPrefillProgram {
         ctrl: fixed.ctrl.clone(),
         ctx_dags,
         steps,
@@ -661,7 +711,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
         total_nodes: if splice.is_some() { fixed.fixed_nodes + nodes } else { nodes },
         reach,
         fixed,
-    })
+    }))
 }
 
 /// Validates whether a stage segment can run on the cached wide-prefill path.

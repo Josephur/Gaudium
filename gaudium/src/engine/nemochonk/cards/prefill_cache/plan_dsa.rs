@@ -438,7 +438,10 @@ pub(super) fn emit_sparse_mqa_mixer_chunk(
                     let mut nodes = Vec::new();
                     append_dsa_steps(launcher, on_pinned, &part.steps, &[], &mut nodes)?;
                     dags.push(PlannedPrefillDag {
-                        first_sram_panel: part.first_panel,
+                        // The masked path just committed the index and scales as opaque words.
+                        // TODO(rusty-bends-overhaul): keep that copy separate from the typed SRAM
+                        // scan. Only an adjacent index prep may join its first panel.
+                        first_sram_panel: part.first_panel && idx_commit.is_empty(),
                         reach: part.reach,
                         ..PlannedPrefillDag::compute(nodes, part.reuse)
                     });

@@ -33,6 +33,7 @@ fn expert_tile(
     let streams = [sc.alloc(4096).unwrap(), sc.alloc(4096).unwrap(), sc.alloc(4096).unwrap()];
     let work_base = sc.remaining_span().unwrap();
     let tile = PrefillProgramKey {
+        full_only: false,
         lane: 0, sub_rows: rows, border_row_offset: 0, ctx_bucket: 2048, state_parity: 0,
         conv_slot_in: 0, want_all_hidden: true, want_last_row_head: true,
         expert_class: ExpertClass::Reading,

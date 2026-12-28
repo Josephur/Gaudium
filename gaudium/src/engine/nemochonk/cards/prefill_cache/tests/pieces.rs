@@ -433,6 +433,7 @@ pub(super) fn compare(
                 ..Default::default()
             };
             let key = PrefillProgramKey {
+                full_only: false,
                 lane: 0,
                 sub_rows: rows,
                 border_row_offset: 0,

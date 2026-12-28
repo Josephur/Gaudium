@@ -319,7 +319,7 @@ impl DirectStageBackend {
                 } else {
                     &[]
                 };
-                self.exec_cached_prefill_segment(
+                if self.exec_cached_prefill_segment(
                     lane,
                     cur_pos,
                     width,
@@ -334,12 +334,14 @@ impl DirectStageBackend {
                     expert_class,
                     &mut out,
                     between,
-                )?;
-                done += sub_rows;
-                if !is_final_seg {
-                    self.let_steps_in(between)?;
+                )? {
+                    done += sub_rows;
+                    if !is_final_seg {
+                        self.let_steps_in(between)?;
+                    }
+                    continue;
                 }
-                continue;
+                // A declined masked tile runs through the ordinary path below at its logical width.
             }
 
             if self.checked_tiles() && sub_rows > 1024 {

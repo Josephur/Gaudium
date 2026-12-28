@@ -17,7 +17,7 @@ from pathlib import Path
 from needle import DAY, digest, post, read_json
 
 
-SIZES = (8192, 32768, 131072, 262144)
+SIZES = (8181, 8192, 32768, 131072, 262144)
 REPLY = 32
 KEYS = {"Falcon": "594238", "Sunrise": "731964", "Fern": "286157"}
 

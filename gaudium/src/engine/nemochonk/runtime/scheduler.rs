@@ -208,8 +208,8 @@ pub(crate) const MASK_TAIL_ENV: &str = "GAUDIUM_NEMO_PREFILL_MASK_TAIL";
 // TODO(rusty-bends-overhaul): reject every present value other than the literal 0 or 1 before admission.
 pub(crate) fn parse_mask_tail(raw: Option<&str>) -> Result<bool, String> {
     match raw {
-        None | Some("0") => Ok(false),
-        Some("1") => Ok(true),
+        None | Some("1") => Ok(true),
+        Some("0") => Ok(false),
         Some(other) => Err(format!("{MASK_TAIL_ENV} expects 0 or 1, got {other:?}")),
     }
 }
@@ -7110,8 +7110,25 @@ mod tests {
     }
 
     #[test]
+    fn masked_prefill_default_covers_odd_prompts_without_advancing_past_the_end() {
+        let mask = parse_mask_tail(None).unwrap();
+        for (len, tail) in [(1_009, 1_009), (8_181, 1_013), (8_192, 1_024), (32_506, 762)] {
+            let mut pos = 0;
+            while pos < len {
+                let (take, save) = plan_prompt_tile(pos, len, 1_024, false, true, mask);
+                assert_eq!(take, if len - pos > 1_024 { 1_024 } else { tail });
+                assert!(!save);
+                pos += take;
+            }
+            assert_eq!(pos, len);
+        }
+        // Explicitly disabling masking still permits the legacy tail buckets.
+        assert_eq!(plan_prompt_tile(0, 1_009, 1_024, false, true, parse_mask_tail(Some("0")).unwrap()), (512, false));
+    }
+
+    #[test]
     fn masked_prefill_scheduler_and_strict_admission() {
-        assert_eq!(parse_mask_tail(None), Ok(false));
+        assert_eq!(parse_mask_tail(None), Ok(true));
         assert_eq!(parse_mask_tail(Some("0")), Ok(false));
         assert_eq!(parse_mask_tail(Some("1")), Ok(true));
         for bad in ["", " 0", "true", "false", "2", "-1"] {

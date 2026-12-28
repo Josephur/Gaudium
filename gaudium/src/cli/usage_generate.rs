@@ -819,7 +819,7 @@ pub(super) fn print_tail() {
          \x20                       raw banks in turn, QKV/indexer overlap, one pass over 64K keys for\n\
          \x20                       prompt pieces; the score rounding stays the same), default 0,\n\
          \x20                       GAUDIUM_NEMO_PREFILL_MASK_TAIL=0|1 to run a partial prompt in one\n\
-         \x20                       padded wide tile with masked state and cache writes (default 0,\n\
+         \x20                       padded wide tile with masked state and cache writes (default 1,\n\
          \x20                       overrides PREFILL_BUCKETS, uses reading steps for up to 16 rows),\n\
          \x20                       GAUDIUM_NEMO_PREFILL_BUCKETS=0|1 to split non-1,024 prompt tails into\n\
          \x20                       canonical cached tile widths (512..=1) and prewarm them under\n\

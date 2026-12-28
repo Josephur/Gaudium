@@ -1139,6 +1139,7 @@ fn mtp_prime_from_hbm_and_prime_batch_dags_pass_stock_window_checks_for_nano_and
         // 1. Plan canonical T=1,024 cached prefill and verify `all_hidden` and `block_work`
         //    are strictly disjoint so zero-copy `PrimeFromHbm(1024)` works directly in HBM!
         let prefill_key = PrefillProgramKey {
+            full_only: false,
             lane: 0,
             sub_rows: 1_024,
             border_row_offset: 0,

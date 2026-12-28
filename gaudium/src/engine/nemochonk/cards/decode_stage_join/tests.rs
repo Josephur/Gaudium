@@ -1614,6 +1614,7 @@ fn fused_fp8_wres_wiring_eliminates_unfused_boundaries_on_nano_and_flash() {
                 launcher.reset();
                 let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
                 let pkey = PrefillProgramKey {
+                    full_only: false,
                     lane: 0,
                     sub_rows: 1024,
                     border_row_offset: 0,
