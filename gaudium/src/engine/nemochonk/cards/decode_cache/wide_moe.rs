@@ -5,7 +5,7 @@ use crate::engine::nemochonk::cards::direct_stage::{BankLauncher, KernelBank};
 use crate::engine::nemochonk::experts::moe::MoeBlockConfig;
 use crate::engine::nemochonk::experts::weights::{MoeWeightSpans, V2Fp8WeightSpans};
 use crate::engine::nemochonk::experts::wide::{
-    resolve_prefill_slot_h, BankStorage, WideMoeBackend, WideMoeOptions, WideMoeSchedule,
+    BankStorage, WideMoeBackend, WideMoeOptions, WideMoeSchedule,
 };
 use g2cf_exec::arena::Span;
 use g2cf_exec::runtime::dag::{DagSession, PreparedDag};
@@ -53,7 +53,7 @@ pub(in crate::engine::nemochonk::cards) fn open_wide_moe_schedule(
     let opts = WideMoeOptions { storage, scales_normal };
     let schedule = match class {
         ExpertClass::Reading => {
-            let slot_h = resolve_prefill_slot_h()?;
+            let slot_h = crate::engine::nemochonk::cards::prefill_cache::PrefillOptions::from_env()?.tiles.slot_rows(rows);
             WideMoeSchedule::for_reading_with_slot_h(cfg, scratch, routes, rows, opts, backend, slot_h)?.chain_reading()
         }
         ExpertClass::Writing => {

@@ -309,6 +309,122 @@ fn a_load_takes_the_wide_command_area_only_where_its_plan_with_it_fits() {
     assert_eq!(std::thread::spawn(CommandArea::chosen).join().unwrap(), None);
 }
 
+/// The switch of the wide command area of a NemoChonk load: `0` keeps the engine from choosing
+/// it. Unset, the engine chooses ([`nemo_area`]).
+pub(crate) const NEMO_WIDE: &str = "GAUDIUM_NEMO_WIDE_COMMANDS";
+
+/// What the parent of a NemoChonk load knows about the command area of its stage workers before
+/// it plans.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NemoArea {
+    /// The workers inherit this process's profile, so its own names say it all.
+    Inherited,
+    /// The workers start on a profile with the common area, whatever this process itself runs on.
+    Common,
+    /// The workers can start on a copy of this profile with the wide area
+    /// ([`super::qwen4::direct::nic_profile::Wide::of_reports`]), if the plan with it fits
+    /// ([`CommandArea::choose`]).
+    Offered(PathBuf),
+}
+
+/// [`NemoArea`] of a load of `lanes` lanes on `cards` cards, with (`reader`) or without a reader
+/// on the routed NIC images, in weight and K/V formats the wide tiles were measured with
+/// (`measured`) or others. No file is touched.
+///
+/// The engine offers the wide area where the switch is unset, the load is one lane on one card
+/// in the measured formats (the only place the wide area is measured to win; several cards or
+/// lanes and other formats keep what they had),
+/// no reader runs, and the workers start on a staged profile: the one named for them, else this process's own with the
+/// Reports image. A process on a wide patch of its own keeps it for its workers as before.
+// TODO(rusty-bends-overhaul): a worker that is started on a named profile is never planned with
+// the pages of another one; the wide area is offered only with the profile its copy is made of.
+pub(crate) fn nemo_area(reader: bool, cards: usize, lanes: usize, measured: bool) -> Result<NemoArea, String> {
+    let [config, images] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"].map(|name| std::env::var_os(name).map(PathBuf::from));
+    nemo_area_of(
+        std::env::var_os(NEMO_WIDE).as_deref(),
+        std::env::var_os(ROUTED_PROFILE).map(PathBuf::from),
+        wide_commands_of(config.as_deref(), images.as_deref()) > 0,
+        || staged_profile().filter(|_| g2cf_exec::runtime::dag_report_preflight().is_ok()),
+        reader,
+        cards,
+        lanes,
+        measured,
+    )
+}
+
+/// [`nemo_area`] by the switch, the profile named for the workers, whether this process is on a
+/// wide patch of its own (`own`), the Reports profile it was started on (`staged`), the reader,
+/// the cards, the lanes and the formats.
+// TODO(rusty-bends-overhaul): unset, the switch offers the wide area to no load with a reader,
+// more than one card or lane, or formats it was not measured with.
+#[allow(clippy::too_many_arguments)]
+fn nemo_area_of(
+    switch: Option<&std::ffi::OsStr>,
+    named: Option<PathBuf>,
+    own: bool,
+    staged: impl FnOnce() -> Option<PathBuf>,
+    reader: bool,
+    cards: usize,
+    lanes: usize,
+    measured: bool,
+) -> Result<NemoArea, String> {
+    let offers = match switch {
+        None => cards == 1 && lanes == 1 && !reader && measured,
+        Some(word) if word == "0" => false,
+        Some(word) => return Err(format!("{NEMO_WIDE} is 0 or unset, not {word:?}: the engine chooses the wide command area itself")),
+    };
+    Ok(match (named, own) {
+        // (a named profile is what the workers start on: its common patch, see `spawn_with_grant`)
+        (Some(root), _) if offers => NemoArea::Offered(root),
+        (Some(_), _) => NemoArea::Common,
+        (None, true) => NemoArea::Inherited,
+        (None, false) => match staged().filter(|_| offers) {
+            Some(root) => NemoArea::Offered(root),
+            None => NemoArea::Inherited,
+        },
+    })
+}
+
+#[test]
+fn the_engine_offers_the_wide_area_only_to_one_lane_on_one_card_without_a_reader_on_a_staged_profile() {
+    use std::ffi::OsStr;
+    let (p, q) = (PathBuf::from("/p"), PathBuf::from("/q"));
+    let on = |switch: Option<&str>, named: Option<&PathBuf>, own, staged: Option<&PathBuf>, reader, cards, lanes| {
+        nemo_area_of(switch.map(OsStr::new), named.cloned(), own, || staged.cloned(), reader, cards, lanes, true)
+    };
+    let of = |switch, named, own, staged, reader, cards| on(switch, named, own, staged, reader, cards, 1);
+    // The process's own Reports profile: offered to one lane on one card without a reader, else as before.
+    assert_eq!(of(None, None, false, Some(&p), false, 1), Ok(NemoArea::Offered(p.clone())));
+    for (reader, cards) in [(true, 1), (false, 2), (false, 4), (true, 4)] {
+        assert_eq!(of(None, None, false, Some(&p), reader, cards), Ok(NemoArea::Inherited), "{reader} {cards}");
+    }
+    // More lanes than one keep what they had: with a profile of the process's own and with a named one.
+    for lanes in [2, 4, 16] {
+        assert_eq!(on(None, None, false, Some(&p), false, 1, lanes), Ok(NemoArea::Inherited), "{lanes}");
+        assert_eq!(on(None, Some(&q), false, Some(&p), false, 1, lanes), Ok(NemoArea::Common), "{lanes}");
+    }
+    // Formats the wide tiles were not measured with keep what they had, like more lanes.
+    let other = |named: Option<&PathBuf>| nemo_area_of(None, named.cloned(), false, || Some(p.clone()), false, 1, 1, false);
+    assert_eq!((other(None), other(Some(&q))), (Ok(NemoArea::Inherited), Ok(NemoArea::Common)));
+    // Stock images, or a wide patch of the process's own: the workers inherit, nothing is chosen.
+    assert_eq!(of(None, None, false, None, false, 1), Ok(NemoArea::Inherited));
+    assert_eq!(of(None, None, true, Some(&p), false, 1), Ok(NemoArea::Inherited));
+    // A profile named for the workers is what they start on, also where the process itself is on
+    // a wide patch: planned with a copy of the named profile, or with its common area.
+    for own in [false, true] {
+        assert_eq!(of(None, Some(&q), own, Some(&p), false, 1), Ok(NemoArea::Offered(q.clone())));
+        for (switch, reader, cards) in [(None, true, 1), (None, false, 4), (Some("0"), false, 1)] {
+            assert_eq!(of(switch, Some(&q), own, Some(&p), reader, cards), Ok(NemoArea::Common), "{own} {switch:?} {reader} {cards}");
+        }
+    }
+    // The switch: 0 keeps the engine from choosing, and nothing else is a setting.
+    assert_eq!(of(Some("0"), None, false, Some(&p), false, 1), Ok(NemoArea::Inherited));
+    assert_eq!(of(Some("0"), None, true, Some(&p), false, 1), Ok(NemoArea::Inherited));
+    for word in ["1", "auto", ""] {
+        assert!(of(Some(word), None, false, Some(&p), false, 1).unwrap_err().contains(NEMO_WIDE), "{word}");
+    }
+}
+
 fn own_wide(config: &Path, images: &Path) -> bool {
     config.parent().is_some_and(|root| root.is_absolute() && config == root.join(WIDE_PATCH) && images == root.join("images"))
 }

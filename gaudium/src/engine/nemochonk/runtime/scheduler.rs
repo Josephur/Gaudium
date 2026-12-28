@@ -226,24 +226,31 @@ pub(crate) const MASKED_MAX_ROWS: usize = 1_024;
 /// Keep wire lengths logical. A resumed partial GDP chunk takes one short reading
 /// program, then all wide tiles start on a chunk boundary.
 // TODO(rusty-bends-overhaul): every checkpoint follows real rows and strictly precedes the end.
+// TODO(rusty-bends-overhaul): with `rest`, a masked prompt runs tiles of `width`, of `rest` and one
+// padded tile of at most 1,024 rows, and no other width above 16 rows.
 pub(crate) fn plan_prompt_tile(
-    start: usize, len: usize, width: usize, save: bool, buckets: bool, mask: bool,
+    start: usize, len: usize, width: usize, save: bool, buckets: bool, mask: bool, rest: Option<usize>,
 ) -> (usize, bool) {
     if !mask {
         return plan_next_prompt_tile_with_buckets(start, len, width, save, buckets);
     }
     let left = len.saturating_sub(start);
     let align = (16 - start % 16) % 16;
-    // One padded tile has at most 1,024 rows. Below a wider tile the prompt first takes the largest
-    // power of two of its rows, which is a whole program of its own.
-    let whole = if left < width && left > MASKED_MAX_ROWS { 1 << left.ilog2() } else { left };
+    // One padded tile has at most 1,024 rows. Below a wider tile the prompt first takes tiles of
+    // the resident narrower width (`rest`), or without one the largest power of two of its rows,
+    // which is a whole program of its own.
+    let whole = if left < width && left > MASKED_MAX_ROWS { rest.unwrap_or(1 << left.ilog2()) } else { left };
     let take = whole.min(width).min(if align == 0 || left <= 16 { left } else { align });
     // Keep a pre-end checkpoint on a one-tile partial prompt when requested. The
     // last token then uses the reading decode program, never a second wide pass.
     if save && start == 0 && take == left && left > PRE_END_TAIL_THRESHOLD && left < width {
         return (left - 1, true);
     }
-    (take, save && take > 0 && left > take && left - take <= width && len > PRE_END_TAIL_THRESHOLD)
+    // The checkpoint goes before the tile that ends the prompt. With a resident narrower width
+    // that tile is a full one or the padded one, not any rest below a full tile.
+    let after = left - take;
+    let ends_next = if rest.is_some() { after == width || after <= MASKED_MAX_ROWS } else { after <= width };
+    (take, save && take > 0 && left > take && ends_next && len > PRE_END_TAIL_THRESHOLD)
 }
 
 /// Canonical reusable partial-tail tile widths (descending) for `GAUDIUM_NEMO_PREFILL_BUCKETS=1`.
@@ -1159,12 +1166,13 @@ impl SchedulerConfig {
         if self.tiles.short_tile.is_some() {
             self.tiles.prompt_width(left, self.tile_rows, self.world_size)
         } else if self.adaptive_tile {
-            super::engine::adaptive_prompt_tile_rows_with_pool_pin(
+            let rows = super::engine::adaptive_prompt_tile_rows_with_pool_pin(
                 left,
                 self.tile_rows,
                 self.world_size,
                 self.tiles.pool_pin,
-            )
+            );
+            self.tiles.resident_width(rows, self.tile_rows)
         } else {
             prompt_width(self.world_size, length, self.tile_rows as usize) as u32
         }
@@ -1251,6 +1259,56 @@ impl std::fmt::Display for PickStats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self { listed_steps, listed_rows, undecided_steps, read_rows, whole_rows } = self;
         write!(f, "lists: {listed_steps} steps / {listed_rows} rows, undecided: {undecided_steps} steps / {read_rows} rows read, whole: {whole_rows} rows")
+    }
+}
+
+/// Where the scheduler's thread waited for the cards, for `GAUDIUM_NEMO_PROFILE=1`: the time it
+/// was blocked on a reply while a step, a draft or anything else (a tile) was out, since the last
+/// request ended. Against the stages' own step and draft times this splits the time between steps
+/// into the scheduler's work and the way to the worker and back. Off, it reads no clock.
+struct WaitSplit {
+    on: bool,
+    /// Blocked with a step out, with a draft out, with anything else out, and waits that ended
+    /// with no reply (a drafted step held back for its turn).
+    blocked: [std::time::Duration; 4],
+    count: [u32; 4],
+}
+
+impl WaitSplit {
+    fn from_env() -> Self {
+        let on = std::env::var("GAUDIUM_NEMO_PROFILE").is_ok_and(|v| v == "1");
+        Self { on, blocked: Default::default(), count: [0; 4] }
+    }
+
+    fn start(&self) -> Option<Instant> {
+        self.on.then(Instant::now)
+    }
+
+    fn end(&mut self, started: Option<Instant>, phase: Phase) {
+        self.add(started, match phase {
+            Phase::Verify => 0,
+            Phase::Draft => 1,
+            _ => 2,
+        });
+    }
+
+    fn add(&mut self, started: Option<Instant>, part: usize) {
+        if let Some(started) = started {
+            self.blocked[part] += started.elapsed();
+            self.count[part] += 1;
+        }
+    }
+
+    fn report(&mut self, lane: usize, total_ms: f64, ttft_ms: f64) {
+        if !self.on {
+            return;
+        }
+        let [step, draft, other, held] = [0, 1, 2, 3].map(|i| (self.count[i], self.blocked[i].as_secs_f64() * 1e3));
+        eprintln!(
+            "[PROFILE wait] lane={lane} total={total_ms:.2}ms first_token={ttft_ms:.2}ms | blocked on steps={:.2}ms ({}) drafts={:.2}ms ({}) other={:.2}ms ({}) held={:.2}ms ({})",
+            step.1, step.0, draft.1, draft.0, other.1, other.0, held.1, held.0,
+        );
+        (self.blocked, self.count) = (Default::default(), [0; 4]);
     }
 }
 
@@ -1494,6 +1552,7 @@ pub(crate) fn serve_lane_feed_with_vision(
         size => i32::try_from(size).unwrap_or(i32::MAX),
     };
     let mut stats = ScheduleStats::default();
+    let mut waits = WaitSplit::from_env();
     let counters = prefix.host.as_ref().map(|h| &h.persistence).or(prefix.monitor.as_ref()).cloned();
     let mut published = (0, 0, 0, 0, 0, 0);
     let mut lanes: Vec<Option<ActiveLane>> = (0..cfg.max_lanes).map(|_| None).collect();
@@ -2376,6 +2435,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                     let ttft_ms = done
                         .first_token_at
                         .map_or(total_ms, |t| t.duration_since(done.started_at).as_secs_f64() * 1000.0);
+                    waits.report(lane_idx, total_ms, ttft_ms);
                     let decode_ms = (total_ms - ttft_ms).max(0.0);
                     let prompt_len = done.prompt_len();
                     let decode_toks = done.emitted_tokens.len().saturating_sub(1);
@@ -2669,6 +2729,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                             save_pre_end,
                             cfg.prefill_buckets,
                             cfg.mask_tail,
+                            cfg.tiles.rest_rows(eff_tile_rows),
                         ),
                     };
                     let tokens = active.job.prompt[start..start + take].to_vec();
@@ -2938,13 +2999,15 @@ pub(crate) fn serve_lane_feed_with_vision(
             // 6. Wait for the next stage completion (non-blocking drain of all ready completions).
             let steps = pending_compute.values().any(|c| matches!(c.item, Microbatch::Decode { .. }))
                 || lanes.iter().flatten().any(|a| a.unread.is_some());
-            live_profile::part(if steps {
+            let waiting_for = if steps {
                 Phase::Verify
             } else if lanes.iter().flatten().any(|a| a.draft_in_flight) {
                 Phase::Draft
             } else {
                 Phase::Other
-            });
+            };
+            live_profile::part(waiting_for);
+            let wait_started = waits.start();
             // Use the selection's own deadline. Sampling again here can lose
             // the last held step when no card has a reply outstanding.
             stats.paced_waits += u64::from(wake.is_some());
@@ -2953,6 +3016,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                 Some(us) => match done_rx.recv_timeout(std::time::Duration::from_micros(us)) {
                     Ok(msg) => Ok(msg),
                     Err(mpsc::RecvTimeoutError::Timeout) => {
+                        waits.add(wait_started, 3);
                         live_profile::part(Phase::Other);
                         continue 'main;
                     }
@@ -2966,6 +3030,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                     break 'main;
                 }
             };
+            waits.end(wait_started, waiting_for);
             live_profile::part(Phase::Other);
             let mut batch = VecDeque::from([first]);
             while let Ok(more) = done_rx.try_recv() {
@@ -7116,7 +7181,7 @@ mod tests {
         for (len, tail) in [(1_009, 1_009), (8_181, 1_013), (8_192, 1_024), (32_506, 762)] {
             let mut pos = 0;
             while pos < len {
-                let (take, save) = plan_prompt_tile(pos, len, 1_024, false, true, mask);
+                let (take, save) = plan_prompt_tile(pos, len, 1_024, false, true, mask, None);
                 assert_eq!(take, if len - pos > 1_024 { 1_024 } else { tail });
                 assert!(!save);
                 pos += take;
@@ -7124,7 +7189,46 @@ mod tests {
             assert_eq!(pos, len);
         }
         // Explicitly disabling masking still permits the legacy tail buckets.
-        assert_eq!(plan_prompt_tile(0, 1_009, 1_024, false, true, parse_mask_tail(Some("0"), true).unwrap()), (512, false));
+        assert_eq!(plan_prompt_tile(0, 1_009, 1_024, false, true, parse_mask_tail(Some("0"), true).unwrap(), None), (512, false));
+    }
+
+    #[test]
+    fn a_masked_prompt_beside_a_resident_narrow_width_runs_no_third_width() {
+        let tiles = |len: usize, rest: Option<usize>, save: bool| {
+            let (mut pos, mut saved, mut taken) = (0, None, Vec::new());
+            while pos < len {
+                let (take, save_after) = plan_prompt_tile(pos, len, 4_096, save && saved.is_none(), true, true, rest);
+                assert!(take > 0 && take <= len - pos);
+                pos += take;
+                taken.push(take);
+                if save_after {
+                    assert!(saved.replace(pos).is_none() && pos < len);
+                }
+            }
+            (taken, saved)
+        };
+        for (len, want) in [
+            (4_097, vec![4_096, 1]),
+            (5_121, vec![4_096, 1_024, 1]),
+            (6_144, vec![4_096, 1_024, 1_024]),
+            (8_181, vec![4_096, 1_024, 1_024, 1_024, 1_013]),
+            (8_192, vec![4_096, 4_096]),
+            (12_000, vec![4_096, 4_096, 1_024, 1_024, 1_024, 736]),
+        ] {
+            // Without a checkpoint and with one: the same tiles, and the checkpoint before the last.
+            assert_eq!(tiles(len, Some(1_024), false), (want.clone(), None), "{len}");
+            assert_eq!(tiles(len, Some(1_024), true), (want.clone(), Some(len - want[want.len() - 1])), "{len}");
+        }
+        // Every length: full tiles, then resident narrow ones, then at most one padded tile.
+        for len in (4_097..=12_288).step_by(61).chain([250_000, 262_144]) {
+            let (taken, _) = tiles(len, Some(1_024), false);
+            let narrow = taken.iter().position(|&t| t != 4_096).unwrap_or(taken.len());
+            let rest = &taken[narrow..];
+            assert_eq!(taken.iter().sum::<usize>(), len);
+            assert!(rest.len() <= 4 && rest.iter().rev().skip(1).all(|&t| t == 1_024) && rest.last().is_none_or(|&t| t <= 1_024), "{len}: {taken:?}");
+        }
+        // Without a resident narrow width the rest still takes its largest power of two.
+        assert_eq!(tiles(8_181, None, false).0, vec![4_096, 2_048, 1_024, 1_013]);
     }
 
     #[test]
@@ -7142,7 +7246,7 @@ mod tests {
                 let mut pos = resume;
                 let mut wide_tails = 0;
                 while pos < len {
-                    let (take, save) = plan_prompt_tile(pos, len, 1024, false, true, true);
+                    let (take, save) = plan_prompt_tile(pos, len, 1024, false, true, true, None);
                     assert!(!save && take > 0 && take <= 1024);
                     if take > 16 {
                         assert_eq!(pos % 16, 0);

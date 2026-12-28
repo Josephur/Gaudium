@@ -309,6 +309,9 @@ pub struct LiveClusterLaunch {
     pub settings: FormatSettings,
     /// Maximum patches for the on-card Pixtral vision tower (`0` = text-only, no vision tower).
     pub vision_max_patches: u64,
+    /// The profile with the wide command area every stage worker starts on, where the parent chose
+    /// that area for the load ([`crate::engine::direct_owner::nemo_area`]); the plan counted on it.
+    pub wide_profile: Option<PathBuf>,
 }
 
 /// Validates requested multi-card transport BEFORE opening any card or spawning workers
@@ -570,6 +573,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             &launch.live_tag_prefix,
             grant,
             [],
+            launch.wide_profile.as_deref(),
         )?;
         crate::engine::direct_left::started(child.id(), std::os::fd::AsFd::as_fd(&listener));
         listeners.push(listener);

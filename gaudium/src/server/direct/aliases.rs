@@ -1475,14 +1475,18 @@ pub(in crate::server) fn routes_of(
                     qcfg.probes_file.as_deref(), profile.as_deref(),
                 )?;
                 let (formats, settings) = nc_engine::admitted_formats(&qcfg, &nc_spec)?;
-                let policy = nc_engine::resolve_prefill_tile_policy()?;
-                let slot_h = crate::engine::nemochonk::experts::wide::resolve_prefill_slot_h()?;
-                let tile_rows =
-                    nc_engine::resolve_arena_tile_rows_for_spec(policy, &nc_spec, cards, qcfg.max_ctx, slot_h)?;
                 let mtp_layout = matches!(drafter, crate::engine::nemochonk::runtime::drafter::DrafterKind::BuiltInMtp { .. })
                     .then_some((cards, qcfg.lanes));
-                let (p, formats, _) = formats.place_with_draft(
-                    &nc_spec, settings, mtp_layout, false, |formats| nc_engine::plan_with_readers(
+                // (as the launch plans it: in the command area the parent would choose, and with the
+                // width it would run, where a wide one the engine chose gives way to 1,024 rows)
+                let plan_load = || -> Result<_, String> {
+                let policy = nc_engine::resolve_prefill_tile_policy()?;
+                let slot_h = nc_engine::prefill_slot_h()?;
+                let tile_rows = nc_engine::resolve_arena_tile_rows_for_spec(
+                    policy, &nc_spec, cards, qcfg.max_ctx, qcfg.lanes as usize, slot_h,
+                )?;
+                let ((_, p), formats, _) = formats.place_with_draft(
+                    &nc_spec, settings.clone(), mtp_layout, false, |formats| nc_engine::with_admitted_tiles(policy, tile_rows, false, |tile_rows| nc_engine::plan_with_readers(
                         &nc_spec.clone().with_scan(formats, true)?,
                         &pci_list,
                         qcfg.max_ctx,
@@ -1500,7 +1504,16 @@ pub(in crate::server) fn routes_of(
                         indexer_format,
                         &qcfg.nemochonk_transport,
                         explicit_budgets.clone(), readers, formats,
-                    ))?;
+                    )))?;
+                Ok((p, formats))
+                };
+                use crate::engine::direct_owner::{nemo_area, CommandArea, NemoArea};
+                let measured = nc_engine::wide_tiles_measured(&qcfg, &formats, kv_format)?;
+                let (p, formats) = match nemo_area(readers.is_some(), cards, qcfg.lanes as usize, measured)? {
+                    NemoArea::Inherited => plan_load()?,
+                    NemoArea::Common => CommandArea::choose(false, plan_load)?.1,
+                    NemoArea::Offered(_) => CommandArea::choose(true, plan_load)?.1,
+                };
                 Ok((p, decision, formats))
             })();
             routes.insert(

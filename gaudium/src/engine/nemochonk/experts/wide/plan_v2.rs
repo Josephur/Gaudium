@@ -60,17 +60,6 @@ pub fn parse_prefill_slot_h(raw: Option<&str>) -> Result<u32, String> {
     }
 }
 
-/// Resolves [`PREFILL_SLOT_H_ENV`] from the current environment (defaults to `32`).
-pub fn resolve_prefill_slot_h() -> Result<u32, String> {
-    match std::env::var(PREFILL_SLOT_H_ENV) {
-        Ok(v) => parse_prefill_slot_h(Some(&v)),
-        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_PREFILL_SLOT_H),
-        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
-            "{PREFILL_SLOT_H_ENV} contains invalid UTF-8; expected 32 or 64"
-        )),
-    }
-}
-
 /// Static wave, slot, chunk, and bank geometry for one V2 Pass 4b FP8-143 living-row MoE pass
 /// (`T = 1..=4,096`), driven by compact 4-word `slot_meta` (zero `w1_jobs`/`w2_jobs`/`row_meta`).
 ///

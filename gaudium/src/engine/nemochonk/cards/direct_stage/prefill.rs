@@ -560,11 +560,19 @@ impl DirectStageBackend {
         let (mut compiled_count, wide_moe_warmed, _) =
             self.prewarm_wide_prefill_width(sub_rows, &buckets, false)?;
         let (mut short, mut short_moe) = (0, false);
+        let mut narrow = None;
         if two_widths {
             let rows = SHORT_TILE_ROWS;
             let bucket = ctx_bucket_for(u64::from(max_len.clamp(rows, 8_192)), max_len)?;
             (short, short_moe, _) = self.prewarm_wide_prefill_width(rows, &[bucket], true)?;
             compiled_count += short;
+        } else if self.narrow_prepared()? {
+            // (short prompts and the rest of long ones; a further context length takes few pages)
+            let rows = crate::engine::nemochonk::runtime::engine::NEMOCHONK_TILE_ROWS;
+            let lengths = prepared_lengths(rows, max_len, false, false)?;
+            (short, short_moe, _) = self.prewarm_wide_prefill_width(rows, &lengths, true)?;
+            compiled_count += short;
+            narrow = Some((rows, lengths));
         }
 
         let mut tail_short = 0usize;
@@ -604,6 +612,13 @@ impl DirectStageBackend {
             && !two_widths && !self.prefill_pool_pin && !self.checked_tiles()
         {
             compiled_count += self.prewarm_prompt_width(sub_rows, &buckets, false, true)?.0;
+        }
+        // Beside a wider full tile the resident narrow width reads short prompts and the rest of
+        // long ones. Its whole tiles get the same optional program, where the pool can spare it.
+        // TODO(rusty-bends-overhaul): the optional program of the narrow width is built only
+        // beside its resident masked one and never displaces a program.
+        if let Some((rows, lengths)) = narrow.filter(|_| self.prefill_options.mask_tail && !self.checked_tiles()) {
+            compiled_count += self.prewarm_prompt_width(rows, &lengths, true, true)?.0;
         }
         if self.profile_enabled && compiled_count > 0 {
             write_stage_stderr_line(&format!(
@@ -918,6 +933,7 @@ impl DirectStageBackend {
                 &mut self.prefill_cache,
                 &live.sram_guard,
                 &[],
+                |k| k.full_only,
                 &mut live.session,
                 |s| s.free_command_pages(),
                 beside,
@@ -1086,6 +1102,7 @@ impl DirectStageBackend {
                         &mut self.prefill_cache,
                         &live.sram_guard,
                         &[],
+                        |k| k.full_only,
                         &mut live.session,
                         |s| s.free_command_pages(),
                         target_free,
