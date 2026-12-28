@@ -1,5 +1,6 @@
 //! Drop the two lazy program caches while keeping the native load and its staged kernels.
 use super::{check_host, describe, s, zero_spans, Engine, Left, Options, Result};
+use crate::engine::direct_schedule::{StepOrder, STEP_ORDER_ENV};
 use crate::engine::rapid_family::{self, Budget, Config};
 
 fn options(c: &Config) -> Result<Options> {
@@ -57,6 +58,26 @@ pub(crate) fn run(c: &Config) -> Result<()> {
     rapid_family::finish(result, adapter.e.close(Left::Whole))
 }
 
+/// The setting can give the control another launch order than the load serves by default.
+fn control_is(order: StepOrder, default: StepOrder) -> String {
+    if order == default {
+        return "serving".into();
+    }
+    format!("its decode steps launch in the {} order, set by {STEP_ORDER_ENV}, and serving defaults to {}", order.name(), default.name())
+}
+
+#[test]
+fn a_control_in_another_order_is_not_called_the_served_program() {
+    let (listed, critical) = (StepOrder::Listed, StepOrder::Critical);
+    for order in [listed, critical] {
+        assert_eq!(control_is(order, order), "serving");
+    }
+    for (order, default) in [(listed, critical), (critical, listed)] {
+        let note = control_is(order, default);
+        assert!(note.contains(&format!("the {} order", order.name())) && note.ends_with(default.name()) && !note.contains('\t'), "{note}");
+    }
+}
+
 struct Adapter {
     e: Engine,
     free: Option<usize>,
@@ -65,6 +86,9 @@ struct Adapter {
 impl rapid_family::Resident for Adapter {
     fn control_pages(&self) -> Option<usize> {
         Some(self.e.session.as_ref()?.free_command_pages())
+    }
+    fn control_is(&self) -> String {
+        control_is(self.e.model.step_order, self.e.model.step_default)
     }
     fn rebind(&mut self, _: usize, _: usize) -> Result<()> {
         Ok(())
@@ -179,4 +203,56 @@ fn rapid_control_uses_the_serving_mini_prompt_and_step_lowering() {
     for (rows, prefix) in [(256, 0), (1, 256)] {
         assert_eq!(rapid_family::control(rows, prefix, || build(256)), serving);
     }
+}
+
+/// The control launches a step as serving does, a candidate starts from there, and the listed order
+/// of `GAUDIUM_DIRECT_STEP_ORDER` is a control too, from which the serving order is a candidate.
+#[test]
+fn rapid_orders_a_step_from_the_order_serving_launches() {
+    use super::issued;
+    use crate::engine::direct_schedule::priority::{Weights, CRITICAL};
+    use g2cf_exec::{
+        arena::Arena,
+        packets::dag::{Node, Operation},
+    };
+    use g2cf_mme_desc::{Bf16Matrix, Gemm};
+    let mut hbm = Arena::hbm(0x1001_6000_0000_0000, 1 << 27).unwrap();
+    let mut nodes = vec![];
+    for i in 0..60 {
+        let mut m = |rows: u64, row: u32| {
+            let s = hbm.persistent(rows * u64::from(row) * 2, 128).unwrap();
+            Bf16Matrix::new(s.address(), s.bytes(), row)
+        };
+        let (a, b, c) = (m(64, 128), m(128, 64), m(64, 64));
+        nodes.push(Node {
+            op: Operation::Gemm(Gemm::bf16(64, 128, 64, a, b, c).unwrap()),
+            after: (0..i).filter(|p| (p * 19 + i * 17) % 37 == 0).collect(),
+        });
+    }
+    let make = |order| {
+        let made = issued(nodes.clone(), order).unwrap();
+        let at = |n: &Node| match &n.op {
+            Operation::Gemm(g) => (g.matrix_spans()[2].0, n.after.clone()),
+            _ => unreachable!(),
+        };
+        made.iter().map(at).collect::<Vec<_>>()
+    };
+    let (listed, serving) = (Some(StepOrder::Listed), Some(StepOrder::Critical));
+    let (was, new) = (make(listed), make(serving));
+    assert_ne!(was, new);
+    assert_eq!(make(None), was);
+    // (a decode round: one row behind a prefix)
+    for (order, own) in [(serving, &new), (listed, &was), (None, &was)] {
+        assert_eq!(rapid_family::control(1, 256, || make(order)), *own);
+    }
+    let candidate = |weights, order| rapid_family::candidate(1, 256, weights, || make(order));
+    assert_eq!(candidate(CRITICAL, serving), (new.clone(), 0));
+    let (same, moved) = candidate(CRITICAL, listed);
+    assert!(same == new && moved > 0);
+    let (other, moved) = candidate(Weights([0, 0, 0, 0, 1, 0]), serving);
+    assert!(other != new && moved > 0);
+    // A prompt round leaves the steps, and a decode round the prompt, as they are.
+    let prompt = rapid_family::candidate(256, 0, Weights([0, 0, 0, 0, 1, 0]), || make(serving));
+    assert_eq!(prompt, (new, 0));
+    assert_eq!(candidate(CRITICAL, None), (was, 0));
 }

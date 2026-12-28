@@ -4,6 +4,7 @@
 mod group;
 #[path = "rapid/plan.rs"]
 mod plan;
+use super::direct_schedule::{self, priority};
 use g2cf_exec::packets::dag::Node;
 use std::path::PathBuf;
 pub(crate) struct Config {
@@ -43,6 +44,10 @@ pub(crate) trait Resident {
     }
     fn control_pages(&self) -> Option<usize> {
         None
+    }
+    // "serving", or what the control runs instead of the program a load serves by default.
+    fn control_is(&self) -> String {
+        "serving".into()
     }
     // Reset request to position zero and rebuild prefix on every repetition.
     fn reset(&mut self, prefix: &[i32]) -> Result<(), String>;
@@ -133,16 +138,28 @@ impl Binding {
 thread_local! {static ACTIVE:RefCell<Option<Binding>>=const{RefCell::new(None)};}
 #[cfg(test)]
 pub(crate) fn control<T>(rows: usize, prefix: usize, build: impl FnOnce() -> T) -> T {
+    let (out, moved) = candidate(rows, prefix, Default::default(), build);
+    assert_eq!(moved, 0);
+    out
+}
+/// What `build` makes under a candidate of these priorities, and how many operations that moved.
+#[cfg(test)]
+pub(crate) fn candidate<T>(
+    rows: usize,
+    prefix: usize,
+    weights: priority::Weights,
+    build: impl FnOnce() -> T,
+) -> (T, usize) {
     assert!(ACTIVE.take().is_none());
     ACTIVE.set(Some(Binding {
         rows,
         prefix,
+        weights,
         ..Default::default()
     }));
     let out = build();
     let mut b = ACTIVE.take().unwrap();
-    assert_eq!(b.evidence().moved, 0);
-    out
+    (out, b.evidence().moved)
 }
 
 pub(crate) fn rows() -> usize {
@@ -234,35 +251,7 @@ pub(crate) fn issue_with_fixed(
 ) -> Result<Vec<Node>, String> {
     ACTIVE.with_borrow_mut(|active| {
         let Some(b) = active else { return Ok(nodes) };
-        let mut work = Vec::new();
-        let mut barrier = None;
-        for (i, node) in nodes.iter().enumerate() {
-            let mut after = node.after.clone();
-            if let Some(last) = barrier {
-                if !after.contains(&last) {
-                    after.push(last)
-                }
-            }
-            let (matrix, bytes, movable) = match &node.op {
-                Operation::Gemm(g) => (true, g.matrix_spans()[1].1, true),
-                Operation::Fp32(g) => (true, g.matrix_spans()[1].1, true),
-                Operation::DenseF32(g) => (true, g.matrix_spans()[1].1, true),
-                Operation::Tpc(_) => (false, 0, true),
-                _ => (true, 0, false),
-            };
-            if !movable || fixed.contains(&i) {
-                // Constrain the planner without adding device waits.
-                after.extend(barrier.map_or(0, |v| v + 1)..i);
-                after.sort_unstable();
-                after.dedup();
-                barrier = Some(i);
-            }
-            work.push(plan::Work {
-                matrix,
-                bytes,
-                after,
-            });
-        }
+        let work = direct_schedule::seen(&nodes, fixed);
         if work.is_empty() {
             return Ok(nodes);
         }
@@ -275,24 +264,13 @@ pub(crate) fn issue_with_fixed(
         } else {
             plan::issue(&work, b.weights)?
         };
-        let mapping = plan::mapping(&order, &work)?;
+        plan::mapping(&order, &work)?;
         // TODO(rusty-bends-overhaul): an identity schedule preserves the serving builder's exact nodes, edges and layout.
         if order.len() == nodes.len() && order.iter().copied().eq(0..nodes.len()) {
             b.issued.push(Graph { key, shape, order });
             return Ok(nodes);
         }
-        let mut slots: Vec<_> = nodes.into_iter().map(Some).collect();
-        let ordered = order
-            .iter()
-            .copied()
-            .map(|j| {
-                let mut node = slots[j].take().ok_or("duplicate operation")?;
-                for edge in &mut node.after {
-                    *edge = mapping[*edge];
-                }
-                Ok(node)
-            })
-            .collect::<Result<_, String>>()?;
+        let ordered = direct_schedule::reissue(nodes, &order)?;
         b.issued.push(Graph { key, shape, order });
         Ok(ordered)
     })
@@ -889,7 +867,7 @@ fn rounds(c: &Config, a: &mut impl Resident) -> Result<&'static str, String> {
         c.start.elapsed().as_micros()
     );
     a.ready(c)?;
-    event("note\tcontrol\tserving");
+    event(&format!("note\tcontrol\t{}", a.control_is()));
     event("note\ttimer\tserving-step");
     if c.family == "qwen4" {
         event("note\tqwen4-table\tram");

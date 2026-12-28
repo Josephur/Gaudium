@@ -103,6 +103,8 @@ fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str
         crate::engine::direct_trace::ENGINES,
         // The matrix engines' counters are read by the host itself (0).
         crate::engine::direct_experts::reports::ENV,
+        // The launch order of Inkling 2 Direct decode steps (listed or critical; unset: the default of the load).
+        crate::engine::direct_schedule::STEP_ORDER_ENV,
         // Opt-out of the Qwen3 Direct 512-row prompt row split.
         "GAUDIUM_DIRECT_ROW_SPLIT",
         // Opt-out of Qwen3 Direct 512-row prompt tiles in the first 4K.
