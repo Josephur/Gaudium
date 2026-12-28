@@ -278,6 +278,9 @@ pub struct Store {
     /// The same for what is not read from a file: the names and the note of speeds (block 0), and writes.
     #[cfg(test)]
     pub(crate) stall_rest: std::sync::Arc<Mutex<Stall>>,
+    /// The time of a test that does not go by the machine's.
+    #[cfg(test)]
+    pub(crate) time: Option<std::sync::Arc<TestTime>>,
 }
 
 /// What the files of a directory are named by, as this program knows it without asking the drive.
@@ -309,6 +312,8 @@ pub struct Saved {
     pub other_build: bool,
     #[cfg(test)]
     stall: std::sync::Arc<Mutex<Stall>>,
+    #[cfg(test)]
+    time: Option<std::sync::Arc<TestTime>>,
 }
 
 /// A drive of a test: blocks from number `from` on take `each` (block 0: finding the file does too), or
@@ -324,17 +329,92 @@ pub(crate) struct Stall {
 impl Stall {
     pub const HANGS: Duration = Duration::MAX;
 
-    fn at(stall: &Mutex<Self>, block: u64) {
+    /// Takes its time at `block`; how long that was, where the test has a time of its own.
+    fn at(stall: &Mutex<Self>, block: u64, time: Option<&TestTime>) -> Option<Duration> {
+        let (began, mut hangs) = (time.map(TestTime::now), None);
         loop {
             let Self { from, each } = *stall.lock().unwrap();
-            if block < from {
-                return;
+            if block >= from && each == Self::HANGS {
+                hangs = hangs.or_else(|| time.map(TestTime::hang));
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
             }
-            if each != Self::HANGS {
-                return std::thread::sleep(each);
+            let each = if block < from { Duration::ZERO } else { each };
+            let Some((time, began)) = time.zip(began) else {
+                std::thread::sleep(each);
+                return None;
+            };
+            if hangs.is_some() {
+                return Some(time.now() - began);
             }
-            std::thread::sleep(Duration::from_millis(1));
+            time.pass(each);
+            return Some(each);
         }
+    }
+}
+
+/// The time of a test, which a busy machine does not move: it passes while the drive of the test takes some
+/// ([`Stall`]), and for whoever waits, by the length of each look, while a thread hangs in that drive.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct TestTime {
+    start: Instant,
+    passed: Mutex<Duration>,
+    hanging: std::sync::atomic::AtomicUsize,
+}
+
+/// A thread hangs in the drive of a test until this is dropped.
+#[cfg(test)]
+struct Hangs<'a>(&'a TestTime);
+
+#[cfg(test)]
+impl Drop for Hangs<'_> {
+    fn drop(&mut self) {
+        self.0.hanging.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+impl TestTime {
+    pub fn now(&self) -> Instant {
+        self.start + *self.passed.lock().unwrap()
+    }
+
+    pub fn pass(&self, time: Duration) {
+        *self.passed.lock().unwrap() += time;
+    }
+
+    fn hang(&self) -> Hangs<'_> {
+        self.hanging.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Hangs(self)
+    }
+
+    fn hangs(&self) -> bool {
+        self.hanging.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// One look of `nap` at something that may change.
+    pub fn sleep(&self, nap: Duration) {
+        std::thread::sleep(Duration::from_micros(50));
+        if self.hangs() {
+            self.pass(nap);
+        }
+    }
+
+    /// The same at what comes from a thread that reads. (All it sent before it hung is here by then.)
+    pub fn recv<T>(&self, from: &std::sync::mpsc::Receiver<T>, nap: Duration) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+        let got = from.recv_timeout(Duration::from_millis(1));
+        if !matches!(got, Err(RecvTimeoutError::Timeout)) || !self.hangs() {
+            return got;
+        }
+        from.try_recv().map_err(|e| match e {
+            TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+            TryRecvError::Empty => {
+                self.pass(nap);
+                RecvTimeoutError::Timeout
+            }
+        })
     }
 }
 
@@ -395,7 +475,7 @@ impl Store {
     }
 
     pub fn new(cfg: &Config, key: Key) -> Self {
-        Self { lookahead: 1, dir: cfg.dir.clone(), save: cfg.save, limit: cfg.limit, reserve: RESERVE, pace: (!cfg.ends).then_some(PACE), build: build_id().into(), any_build: cfg.any_build, key, drafter: String::new(), names: Default::default(), #[cfg(test)] stall: Default::default(), #[cfg(test)] stall_rest: Default::default() }
+        Self { lookahead: 1, dir: cfg.dir.clone(), save: cfg.save, limit: cfg.limit, reserve: RESERVE, pace: (!cfg.ends).then_some(PACE), build: build_id().into(), any_build: cfg.any_build, key, drafter: String::new(), names: Default::default(), #[cfg(test)] stall: Default::default(), #[cfg(test)] stall_rest: Default::default(), #[cfg(test)] time: None }
     }
 
     fn speed_path(&self) -> PathBuf {
@@ -406,7 +486,7 @@ impl Store {
     // TODO(rusty-bends-overhaul): at most [`MAX_NOTE`] bytes are read, of a file of this user.
     pub fn speeds(&self) -> String {
         #[cfg(test)]
-        Stall::at(&self.stall_rest, 0);
+        Stall::at(&self.stall_rest, 0, self.time.as_deref());
         let mut text = String::new();
         let read = own_file(&self.speed_path()).ok().filter(|(_, meta)| meta.len() <= MAX_NOTE);
         match read.map(|(f, _)| f.take(MAX_NOTE).read_to_string(&mut text)) {
@@ -454,7 +534,7 @@ impl Store {
     pub fn list(&self) -> Vec<((u64, String), PathBuf)> {
         let lock = || self.names.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(test)]
-        Stall::at(&self.stall_rest, 0);
+        Stall::at(&self.stall_rest, 0, self.time.as_deref());
         loop {
             let written = lock().written;
             let files: Vec<_> = fs::read_dir(&self.dir).into_iter().flatten().flatten().filter_map(|f| Some((named(&f.path())?, f.path()))).collect();
@@ -486,7 +566,7 @@ impl Store {
     // prefix of the prompt with at least one row of the prompt left to read.
     pub fn find(&self, prompt: &[i32], above: u64, tile: u64) -> Option<Saved> {
         #[cfg(test)]
-        Stall::at(&self.stall, 0);
+        Stall::at(&self.stall, 0, self.time.as_deref());
         let warm = self.names.lock().unwrap_or_else(|e| e.into_inner()).warm.clone();
         let offers = warm.filter(|(stamp, _)| fs::metadata(&self.dir).and_then(|m| m.modified()).ok() == Some(*stamp))
             .map_or_else(|| self.list(), |(_, offers)| offers);
@@ -510,7 +590,7 @@ impl Store {
                 Ok((_, _, build)) if !self.takes(&build) => {
                     eprintln!("[gaudium] saved prompt {} not used: another build of this program wrote it ({build}, this is {}); {FLAG_ANY} takes it", path.display(), self.build)
                 }
-                Ok((file, body, build)) => return Some(Saved { path, file, body, rows, other_build: build != self.build, #[cfg(test)] stall: std::sync::Arc::clone(&self.stall) }),
+                Ok((file, body, build)) => return Some(Saved { path, file, body, rows, other_build: build != self.build, #[cfg(test)] stall: std::sync::Arc::clone(&self.stall), #[cfg(test)] time: self.time.clone() }),
                 Err(why) => eprintln!("[gaudium] saved prompt {} not used: {why}", path.display()),
             }
         }
@@ -722,7 +802,7 @@ impl Store {
             // (the drive's own time: the card may send its parts slowly)
             let began = Instant::now();
             #[cfg(test)]
-            Stall::at(&self.stall_rest, (total(body) - left) / BLOCK as u64);
+            Stall::at(&self.stall_rest, (total(body) - left) / BLOCK as u64, self.time.as_deref());
             f.write_all(&data).and_then(|()| f.write_all(&sum.to_le_bytes())).map_err(&fault)?;
             left -= n as u64;
             dirty += n as u64;
@@ -785,7 +865,7 @@ impl Saved {
     fn read_block(&self, index: u64, buf: &mut [u8], body_read: &mut u64) -> Result<Duration, Fault> {
         let (mut sum, mut file, began) = ([0; 4], &self.file, Instant::now());
         #[cfg(test)]
-        Stall::at(&self.stall, index);
+        let stalled = Stall::at(&self.stall, index, self.time.as_deref());
         // Count actual body bytes, including partial reads and blocks that fail CRC.
         // File framing and checksum words are outside the snapshot body.
         let mut block = (&mut file).take(buf.len() as u64);
@@ -793,6 +873,8 @@ impl Saved {
         *body_read += buf.len() as u64 - block.limit();
         read.and_then(|()| file.read_exact(&mut sum)).map_err(file_fault("read", &self.path))?;
         let took = began.elapsed();
+        #[cfg(test)]
+        let took = stalled.unwrap_or(took);
         if crc32c(0, buf) != u32::from_le_bytes(sum) {
             let _ = fs::remove_file(&self.path);
             return Err(Fault::File(format!("{} is damaged: the checksum of block {index} does not match; it is deleted", self.path.display())));
@@ -1121,6 +1203,12 @@ impl Store {
     /// For a test, whose disk may be nearly full.
     pub(crate) fn in_any_room(self) -> Self {
         Self { reserve: 0, ..self }
+    }
+
+    /// For a test of waits, which must not depend on how busy the machine is.
+    pub(crate) fn in_test_time(self) -> Self {
+        let time = TestTime { start: Instant::now(), passed: Mutex::default(), hanging: Default::default() };
+        Self { time: Some(time.into()), ..self }
     }
 }
 
