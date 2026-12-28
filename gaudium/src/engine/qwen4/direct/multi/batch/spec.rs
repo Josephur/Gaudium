@@ -1,10 +1,13 @@
 //! Paired JSONL admission. The live lanes own both the target and the drafter.
 use super::{Batch, VOCAB};
-use super::super::two_slot::{LANES, MAX_CTX};
 use crate::engine::shared::spec::{SpecConfig, SpecMethod};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+
+/// Lanes of a paired batch, and the positions each has.
+const LANES: usize = 2;
+const MAX_CTX: u64 = crate::engine::qwen4::KV_CHUNK;
 
 mod cli;
 use cli::{parse_spec_jsonl_line, validate_cli, validate_requests};

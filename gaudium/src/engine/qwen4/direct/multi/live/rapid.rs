@@ -494,7 +494,7 @@ fn rapid_control_lowers_serving_prompt_and_step_with_the_same_companions() -> Re
     assert_eq!(n, 31);
     for (t, index) in [(input.len(), n - 1), (1, 0)] {
         let p = RowsPlan::build_replay_ctx(&spec, t as u64, 4096)?;
-        let ([model, scratch, id_lines, storage], _) = step_spans(&p, ROUTE_ARENA, false)?;
+        let [model, scratch, id_lines, storage] = step_spans(&p, ROUTE_ARENA)?;
         for odd in [false, true] {
             let b = Bound {
                 p: &p,

@@ -274,7 +274,7 @@ pub(super) const fn positions(max_ctx: u64) -> u64 {
 
 /// Whether the workspace of the prompt tile `p` holds the first `positions` in place.
 pub(super) fn holds(p: &RowsPlan, positions: u64) -> Result<bool> {
-    let ([model, scratch, id_lines, _], _) = step_spans(p, ROUTE_ARENA, false)?;
+    let [model, scratch, id_lines, _] = step_spans(p, ROUTE_ARENA)?;
     let (heads, space) = Bound { p, b: p.bind(model, scratch)?, odd: false, id_lines, prefill_commit: false }.in_place_room()?;
     Ok(positions / KV_CHUNK <= heads.chunks(space))
 }
@@ -284,7 +284,7 @@ pub(super) fn holds(p: &RowsPlan, positions: u64) -> Result<bool> {
 // TODO(rusty-bends-overhaul): the library holds every kernel of every program the load prepares.
 pub(super) fn add_kernels(lib: &mut Library, p: &RowsPlan, positions: u64, dir: &Path) -> Result<()> {
     let forms = if p.rows > 8 { reaches(p, positions) } else { super::live::step_forms(p, positions)? };
-    let ([model, scratch, id_lines, storage], _) = step_spans(p, ROUTE_ARENA, false)?;
+    let [model, scratch, id_lines, storage] = step_spans(p, ROUTE_ARENA)?;
     let bound = Bound { p, b: p.bind(model, scratch)?, odd: false, id_lines, prefill_commit: false };
     for reach in forms {
         let step = bound.lower_reach(storage, reach)?;
@@ -330,7 +330,7 @@ pub(super) const fn front_bytes(rows: u64) -> u64 {
 // TODO(rusty-bends-overhaul): the front is whole chunks inside `positions`, and its scores,
 // probabilities and values fit the workspace of the groups it leaves unused.
 pub(super) fn front_of(p: &RowsPlan, positions: u64) -> Result<Reach> {
-    let ([model, scratch, id_lines, _], _) = step_spans(p, ROUTE_ARENA, false)?;
+    let [model, scratch, id_lines, _] = step_spans(p, ROUTE_ARENA)?;
     let (heads, space) = Bound { p, b: p.bind(model, scratch)?, odd: false, id_lines, prefill_commit: false }.in_place_room()?;
     let chunks = heads.chunks(space).min(positions / KV_CHUNK).min(front_chunks(p.rows));
     if chunks == 0 {
@@ -589,7 +589,7 @@ mod tests {
     }
 
     fn step(p: &RowsPlan, reach: Reach) -> Sequence {
-        let ([model, scratch, id_lines, storage], _) = step_spans(p, ROUTE_ARENA, false).unwrap();
+        let [model, scratch, id_lines, storage] = step_spans(p, ROUTE_ARENA).unwrap();
         Bound { p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: !p.prompt_only }.lower_reach(storage, reach).unwrap()
     }
 
@@ -640,7 +640,7 @@ mod tests {
             let rest = |seq: &Sequence| -> Vec<String> {
                 seq.split(&p, true).unwrap().iter().filter(|s| !s.core).flat_map(|s| s.labels.to_vec()).collect()
             };
-            let ([model, scratch, ..], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
+            let [model, scratch, ..] = step_spans(&p, ROUTE_ARENA).unwrap();
             let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines: scratch, prefill_commit: false };
             for n in [1, 2, 8] {
                 let seq = step(&p, Reach { until: n * KV_CHUNK, in_place: true, behind: false });
@@ -709,7 +709,7 @@ mod tests {
     fn a_sum_runs_over_all_positions_in_one_product() {
         for (t, n) in [(512, 8), (512, 1), (64, 8), (32, 8)] {
             let p = plan(t, CTX);
-            let ([model, scratch, id_lines, _], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
+            let [model, scratch, id_lines, _] = step_spans(&p, ROUTE_ARENA).unwrap();
             let own = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: t <= 64 }.in_place("L3", n).unwrap();
             let [scores, probs, values, sums, ..] = own.parts().unwrap();
             let gemms = |works: Vec<Work>| -> Vec<_> {

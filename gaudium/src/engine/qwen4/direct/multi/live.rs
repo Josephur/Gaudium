@@ -2834,7 +2834,7 @@ mod setup_tests {
         for spec in &specs {
             for (rows, ctx) in [(1, 1 << 20), (8, 1 << 20), (1, 1 << 18), (1, (1 << 18) + KV_CHUNK)] {
                 let p = RowsPlan::build_replay_ctx(spec, rows, ctx).unwrap();
-                let ([model, scratch, id_lines, storage], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
+                let [model, scratch, id_lines, storage] = step_spans(&p, ROUTE_ARENA).unwrap();
                 let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: false };
                 let mut staged = files(&bound.lower(storage).unwrap().ops);
                 let forms = step_forms(&p, 0).unwrap();
@@ -2935,7 +2935,7 @@ mod setup_tests {
         for t in [32, 64, 512] {
             let p = if t > 64 { RowsPlan::build_wide_prompt_ctx(&spec, t, CTX) } else { RowsPlan::build_replay_ctx(&spec, t, CTX) }.unwrap();
             let gathers = |cores: Cores| {
-                let ([model, scratch, id_lines, storage], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
+                let [model, scratch, id_lines, storage] = step_spans(&p, ROUTE_ARENA).unwrap();
                 let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: !p.prompt_only };
                 bound.lower_paired(storage, cores.reach(&p)).unwrap().labels.iter().filter(|l| l.contains("_qsa_gather")).count()
             };
