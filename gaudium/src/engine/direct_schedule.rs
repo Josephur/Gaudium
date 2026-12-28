@@ -119,21 +119,12 @@ pub(crate) enum StepFormat {
     Other,
 }
 
-/// What reads or changes the tensors of a load's steps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StepTaps {
-    None,
-    /// The context radar alone, on the model's default layer.
-    Radar,
-    /// Another display or layer, several of them, steering or a dump.
-    Other,
-}
-
 /// What a load is, as far as it decides the order of its decode steps.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StepLoad {
     pub format: StepFormat,
-    pub taps: StepTaps,
+    /// The steps hold the model and nothing else: no readers of a display, no steering, no dump.
+    pub plain: bool,
     pub cards: usize,
     pub lanes: usize,
     /// Positions of the loaded context of each lane.
@@ -153,20 +144,19 @@ impl StepOrder {
     }
 
     /// Critical where card measurements showed it faster, listed everywhere else.
-    // TODO(rusty-bends-overhaul): Critical iff the load has one card and a line in this table, and no lane is
-    // longer than that line says.
+    // TODO(rusty-bends-overhaul): Critical iff the load is plain, on one card and has a line in this table, and
+    // no lane is longer than that line says.
     fn default_of(load: StepLoad) -> Self {
-        let StepLoad { format, taps, cards, lanes, positions } = load;
+        let StepLoad { format, plain, cards, lanes, positions } = load;
         // The longest context of a lane that was measured.
-        let measured = match (format, taps, lanes) {
-            (StepFormat::Bf16, StepTaps::None, 1) => 528_384,
-            (StepFormat::Bf16, StepTaps::None, 2) => 135_168,
-            (StepFormat::Bf16, StepTaps::None, 4) => 69_632,
-            (StepFormat::Bf16, StepTaps::Radar, 1) => 262_144,
-            (StepFormat::Fp8Experts, StepTaps::None, 1) => 262_144,
+        let measured = match (format, lanes) {
+            (StepFormat::Bf16, 1) => 528_384,
+            (StepFormat::Bf16, 2) => 135_168,
+            (StepFormat::Bf16, 4) => 69_632,
+            (StepFormat::Fp8Experts, 1) => 262_144,
             _ => return Self::Listed,
         };
-        if cards == 1 && positions <= measured { Self::Critical } else { Self::Listed }
+        if plain && cards == 1 && positions <= measured { Self::Critical } else { Self::Listed }
     }
 
     /// `None`: the default of the load.
@@ -443,17 +433,16 @@ mod tests {
     /// Every combination of what decides, beside the loads that were measured.
     #[test]
     fn a_step_is_critical_by_default_only_as_it_was_measured() {
-        use {StepFormat::*, StepTaps::Radar};
-        let plain = StepTaps::None;
-        let measured = [(Bf16, plain, 1, 528_384), (Bf16, plain, 2, 135_168), (Bf16, plain, 4, 69_632), (Bf16, Radar, 1, 262_144), (Fp8Experts, plain, 1, 262_144)];
-        for format in [Bf16, Fp8Experts, StepFormat::Other] {
-            for taps in [plain, Radar, StepTaps::Other] {
+        use StepFormat::*;
+        let measured = [(Bf16, 1, 528_384), (Bf16, 2, 135_168), (Bf16, 4, 69_632), (Fp8Experts, 1, 262_144)];
+        for format in [Bf16, Fp8Experts, Other] {
+            for plain in [true, false] {
                 for lanes in [1, 2, 3, 4, 5, 8] {
-                    let most = measured.iter().find(|m| (m.0, m.1, m.2) == (format, taps, lanes)).map_or(0, |m| m.3);
+                    let most = measured.iter().find(|m| (m.0, m.1) == (format, lanes)).map_or(0, |m| m.2);
                     for cards in [1, 2] {
                         for positions in [4_096, 69_632, 73_728, 135_168, 139_264, 262_144, 266_240, 528_384, 532_480] {
-                            let load = StepLoad { format, taps, cards, lanes, positions };
-                            let want = if cards == 1 && positions <= most { StepOrder::Critical } else { StepOrder::Listed };
+                            let load = StepLoad { format, plain, cards, lanes, positions };
+                            let want = if plain && cards == 1 && positions <= most { StepOrder::Critical } else { StepOrder::Listed };
                             assert_eq!(StepOrder::default_of(load), want, "{load:?}");
                         }
                     }

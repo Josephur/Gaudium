@@ -25,7 +25,7 @@ use crate::engine::direct_load::{
 };
 use crate::engine::direct_steer::{self, AutoVerdict, SteerKernel, SteerPlan, SteerText, DOSE_CELL_BYTES};
 use crate::engine::direct_row_list::{self, LIST_BYTES};
-use crate::engine::direct_schedule::{StepFormat, StepLoad, StepOrder, StepTaps};
+use crate::engine::direct_schedule::{StepFormat, StepLoad, StepOrder};
 use crate::engine::direct_trace;
 use crate::engine::direct_vit::{room::Room, DirectVit, Hold, Workspace};
 use crate::engine::lane_media::Fault;
@@ -192,24 +192,13 @@ pub(super) fn describe_tiled(o: &Options, widest: bool) -> Result<Model> {
             (false, true) => StepFormat::Fp8Experts,
             _ => StepFormat::Other,
         },
-        taps: if o.steer.is_some() { StepTaps::Other } else { step_taps(&readers, taps::default_radar(&d)) },
+        plain: taps.is_none() && o.steer.is_none() && !o.dump,
         // (this engine opens one card)
         cards: 1,
         lanes: o.lanes,
         positions: plan.max_ctx,
     })?;
     Ok(Model { spec, d, plan, drafter, eos, taps, step_order, step_default, files: Some(files) })
-}
-
-/// What `rows`, the rows a load's steps keep, says of their readers. `radar`: the application the radar
-/// reads by default.
-// TODO(rusty-bends-overhaul): Radar iff the radar reads that application and nothing else is read.
-fn step_taps(rows: &plan::TapRows, radar: Option<usize>) -> StepTaps {
-    match *rows {
-        plan::TapRows { radar: None, probed: None, all: false, every: false, .. } => StepTaps::None,
-        plan::TapRows { radar: Some(app), probed: None, all: false, every: false, .. } if radar == Some(app) => StepTaps::Radar,
-        _ => StepTaps::Other,
-    }
 }
 
 /// What [`weights`] went through.
@@ -2457,22 +2446,6 @@ mod tests {
         assert_eq!(order(Options { precision: WeightPrecision::Auto, ..load.clone() }), StepOrder::Critical);
         assert_eq!(order(Options { dump: true, ..load.clone() }), StepOrder::Listed);
         std::fs::remove_dir_all(&load.model_dir).unwrap();
-    }
-
-    /// Only the radar on its default application counts as the radar: no other display beside it, and no dump.
-    #[test]
-    fn the_readers_of_a_step_are_told_apart() {
-        let none = plan::TapRows::default();
-        let radar = plan::TapRows { radar: Some(35), bytes: 4096, ..none };
-        assert_eq!(step_taps(&none, Some(35)), StepTaps::None);
-        assert_eq!(step_taps(&radar, Some(35)), StepTaps::Radar);
-        assert_eq!(step_taps(&radar, Some(41)), StepTaps::Other);
-        assert_eq!(step_taps(&radar, None), StepTaps::Other);
-        for with in [none, radar] {
-            for other in [plan::TapRows { probed: Some(35), ..with }, plan::TapRows { all: true, ..with }, plan::TapRows { every: true, ..with }] {
-                assert_eq!(step_taps(&other, Some(35)), StepTaps::Other, "{other:?}");
-            }
-        }
     }
 
     /// Rows of pictures that follow each other go up as one, and those behind the tile not at all.

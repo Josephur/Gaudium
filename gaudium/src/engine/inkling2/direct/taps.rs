@@ -25,11 +25,6 @@ fn model(d: &IkDims) -> TapModel {
     TapModel { kv_chunk: d.chunk, ..tap_model(d) }
 }
 
-/// The application the context radar reads where none is named.
-pub(super) fn default_radar(d: &IkDims) -> Option<usize> {
-    model(d).default_radar_unit.and_then(|unit| unit.try_into().ok())
-}
-
 /// The most rows a lane has in a step of a load of `d`: the drafter's block, or one.
 fn block(d: &IkDims) -> u64 {
     d.drafter.as_ref().map_or(1, |c| c.block)
