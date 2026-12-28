@@ -27,6 +27,10 @@ const ATTN_POST_FP8_G2Q8_PIN: [u8; 48] = pin("7c22b739c0d5bbe52d206467f2f8931bd8
 /// two and with three value heads each: the conv prep of a step of up to 64 rows, the convolution of a
 /// wider tile, the recurrence of up to 16 rows and of up to 64, and the norm of q and k behind that
 /// convolution, for the matrix engines (`direct_gdn`).
+// kernel mode: direct_prompt_prepa_gaudi2.c: no_out = flags & 16
+// kernel mode: direct_prompt_prepa_gaudi2.c: has_bias = flags & 1
+// kernel mode: gdn_prep_dec_gaudi2.c: no_out = flags & 16
+// kernel mode: gdn_prep_dec_gaudi2.c: has_bias = flags & 1
 const GDN_BUILDS: [[(&str, [u8; 48]); 5]; 2] = [
     [
         ("gdn_prepg_k16r2_gaudi2.o", pin("a8cfdcaafcb5eeaa7152eb3389a6419b36934aec77b0f5e001ac3496c3453b2b8145777b4ed482e1ceebcdbb469bbcf5")),

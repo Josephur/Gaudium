@@ -190,6 +190,7 @@ pub(crate) static KERNELS: [TableKernel; 45] = [
         validate: soft_ring,
     },
     TableKernel {
+        // kernel mode: attn_softmax_chunk_gaudi2.c: nvalid = (mode == 0 ? cur + t + 1 : cur) - base
         file: "attn_softmax_chunkx_gaudi2.o",
         pin: pin("b6ba598921e917a7cff9da93f7aa86927833eada1935a775d27f1080256d5099236345119537f7517f2bedf77d450bfb"),
         operands: &[Input(F32), Input(I32), Output(Bf16), Output(F32)],

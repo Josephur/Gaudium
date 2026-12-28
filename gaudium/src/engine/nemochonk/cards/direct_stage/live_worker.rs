@@ -421,7 +421,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
         dram_min = dram_min.min(total);
     }
     // TODO(rusty-bends-overhaul): plan with the same minimum capacity sent to every worker so their stage boundaries agree.
-    let budgets = resolved.iter()
+    let budgets: Vec<CardBudget> = resolved.iter()
         .map(|info| CardBudget::from_dram_bytes(info.pci.clone(), dram_min, false))
         .collect();
 
@@ -451,7 +451,8 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let vision_max_patches = launch.vision_max_patches;
     let formats = StageFormats::resolve(spec, launch.settings.vars())?;
     let raw_join = std::env::var_os(BF16_JOIN_ENV);
-    let joined = formats.bf16_join(raw_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), false, launch.include_mtp)?;
+    let joined = formats.bf16_join(raw_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), false,
+        launch.include_mtp.then_some((budgets.len(), launch.lanes as usize)))?;
     let raw_order = std::env::var_os(STAGE_ORDER_ENV);
     StageOrder::resolve(raw_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), joined, &formats)?;
     crate::engine::nemochonk::cards::lossless::authenticate(&formats, &launch.kernels_dir)?;

@@ -176,6 +176,7 @@ pub(super) fn validate_idx_score_bf16(t: &[Tensor], s: &[u32], sp: &IndexSpace) 
 }
 
 pub(super) fn validate_idx_select(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
+    // kernel mode: dsa_idx_select_gaudi2.c: } else if (mode == 1) {
     let [topk, _coff, _choff, _chlen, mode] = *s else {
         return Err(PacketError::Job);
     };
@@ -323,6 +324,8 @@ pub(super) fn validate_idx_stream_score(t: &[Tensor], s: &[u32], sp: &IndexSpace
 }
 
 pub(super) fn validate_idx_stream_sel(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
+    // kernel mode: dsa_idx_stream_gaudi2.c: is_first = flags & 1
+    // kernel mode: dsa_idx_stream_gaudi2.c: is_last = (flags >> 1) & 1
     let [topk, _k_base, _coff, flags] = *s else {
         return Err(PacketError::Job);
     };

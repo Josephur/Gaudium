@@ -735,7 +735,8 @@ fn emit_batched_bf16_sram_mtp_moe_inline(
                     let mut mme_after = vec![n_deq];
                     mme_after.extend_from_slice(&n_down);
                     let nid = nodes.len();
-                    nodes.push(Node { op: Operation::Gemm(g), after: dedup_after(mme_after) });
+                    // TODO(rusty-bends-overhaul): the unpack is later than every down product, and stays first for the burst order.
+                    nodes.push(Node { op: Operation::Gemm(g), after: mme_after });
                     readers.push(nid);
                     w1_mme.push(nid);
                 }

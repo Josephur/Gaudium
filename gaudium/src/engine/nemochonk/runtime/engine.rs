@@ -659,7 +659,8 @@ pub(crate) fn plan_with_readers(
     formats: &StageFormats,
 ) -> Result<NemoChonkLaunchPlan, String> {
     let raw_join = std::env::var_os(crate::engine::nemochonk::cards::stage_loader::BF16_JOIN_ENV);
-    formats.bf16_join(raw_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), false, drafter != DrafterKind::None)?;
+    let drafting = if drafter == DrafterKind::None { None } else { Some((parse_pci_list(pci_list)?.len(), lanes)) };
+    formats.bf16_join(raw_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), false, drafting)?;
     if !SUPPORTED_PREFILL_SLOT_H.contains(&prefill_slot_h) {
         return Err(format!(
             "{PREFILL_SLOT_H_ENV}={prefill_slot_h} is unsupported; expected 32 or 64"

@@ -92,6 +92,16 @@ impl StageOrder {
         Ok(order)
     }
 
+    /// The order of a load that names none: joined pure BF16 experts issue ready products together.
+    // TODO(rusty-bends-overhaul): only a load whose experts all join and whose weights are plain BF16 leaves its order here.
+    pub(in crate::engine::nemochonk::cards) fn or_automatic(self, joined: bool, automatic: bool, formats: &StageFormats) -> Self {
+        if self == Self::Listed && joined && automatic && formats.exact_weights() && !formats.lbf16_trunk {
+            Self::Bf16Burst
+        } else {
+            self
+        }
+    }
+
     /// What a load's log calls this order.
     fn name(self) -> &'static str {
         match self {
@@ -131,11 +141,13 @@ impl StageOrder {
         if class == ExpertClass::Writing && experts_inside { self } else { Self::Listed }
     }
 
-    /// MTP used the listed order before polished scheduling. Keep every existing preset unchanged.
+    /// The drafter's programs follow the burst orders. The older orders were qualified with listed drafts.
+    // TODO(rusty-bends-overhaul): a burst order changes only places in the wired prime and draft programs, no step or edge.
     pub(in crate::engine::nemochonk::cards) fn for_mtp(self) -> Self {
         match self {
             Self::PolishBurst | Self::PolishShortCover | Self::PolishV2Gentle
-            | Self::PolishV2TicketLocal | Self::PolishV2Burst | Self::PolishV2Siblings => self,
+            | Self::PolishV2TicketLocal | Self::PolishV2Burst | Self::PolishV2Siblings
+            | Self::Bf16Burst => self,
             _ => Self::Listed,
         }
     }

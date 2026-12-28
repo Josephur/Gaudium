@@ -14,6 +14,7 @@ pub(super) fn check_wave_plan_scalars(
     let h_slot = (pack_wh >> 16) & 0xFF;
     let p_w1 = pack_p & 0xFF;
     let p_w2 = (pack_p >> 8) & 0xFF;
+    // kernel mode: nc_wave_plan_gaudi2.c: layout_mode == 0 ? w * P_w1 : w * ptot
     let mode = (pack_p >> 16) & 0xFF;
     let ptot = p_w1.checked_add(p_w2).ok_or(PacketError::Job)?;
     let need = n_waves

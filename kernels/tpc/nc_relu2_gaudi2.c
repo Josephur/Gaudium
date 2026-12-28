@@ -5,6 +5,8 @@
 // Default (`nc_relu2_gaudi2.o`):
 //   in0  x bf16 {N, T}   (N multiple of 128)
 //   out0 y bf16 {N, T}
+//   With x {2*N, T} the kernel copies bit for bit and does not activate: rows t with (t & 4) == 0
+//   take the first N columns of x, the others the last N (see below).
 // -DPIECES2 (`nc_relu2_p2_gaudi2.o`): joins 2 contiguous output-column halves into dense y:
 //   in0  x0 bf16 {N/2, T}
 //   in1  x1 bf16 {N/2, T}
@@ -41,6 +43,21 @@ void main(tensor x, tensor y, int clamp_bits)
     const int end = off[0] + sz[0];
 #ifdef PIECES2
     const int half_b = get_dim_size(x0, 0) / 128;
+#else
+    // A two-slot MME product contains both experts' columns for every
+    // row. In this mode copy the matching half bit for bit. The regular
+    // activation, when needed, runs separately on the dense result.
+    const int width = get_dim_size(y, 0);
+    if (get_dim_size(x, 0) == 2 * width) {
+        for (int t = off[1]; t < off[1] + sz[1]; ++t) {
+            const int start = (t & 4) ? width : 0;
+            for (int b = off[0]; b < end; ++b) {
+                const int5 src = {start + 128 * b, t, 0, 0, 0};
+                v_bf16_st_tnsr((int5){128 * b, t, 0, 0, 0}, y, v_bf16_ld_tnsr_b(src, x));
+            }
+        }
+        return;
+    }
 #endif
     for (int t = off[1]; t < off[1] + sz[1]; ++t) {
 #ifdef PIECES2

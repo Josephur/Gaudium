@@ -209,6 +209,60 @@ fn direct_pins_were_checked_against_these_kernel_sources() {
     );
 }
 
+/// The code of a kernel without its comments, blanks and line continuations.
+fn bare_code(text: &str) -> String {
+    let mut code = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("//").into_iter().chain(rest.find("/*")).min() {
+        code.push_str(&rest[..at]);
+        let end = if rest[at..].starts_with("//") { "\n" } else { "*/" };
+        rest = rest[at + 2..].split_once(end).map_or("", |(_, r)| r);
+        code.push('\n');
+    }
+    code.push_str(rest);
+    code.retain(|c| !c.is_whitespace() && c != '\\');
+    code
+}
+
+/// The marks `// kernel mode: <source>: <code>` below `dir`.
+fn mode_marks(dir: &Path, marks: &mut Vec<(String, String, String)>) {
+    for path in fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+        if path.is_dir() {
+            mode_marks(&path, marks);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            let text = fs::read_to_string(&path).unwrap();
+            for mark in text.lines().filter_map(|l| l.trim_start().strip_prefix("// kernel mode: ")) {
+                let (source, code) = mark.split_once(": ").unwrap_or_else(|| panic!("{}: {mark}", path.display()));
+                marks.push((path.display().to_string(), source.to_string(), code.to_string()));
+            }
+        }
+    }
+}
+
+/// A launch that selects a way of working by a shape or a flag is accepted by the Rust contract and
+/// has a pinned text even when the kernel no longer knows that way: the pins then belong to the other
+/// kernel. So the contract names the line of the kernel that knows it.
+// TODO(rusty-bends-overhaul): every way of working a contract admits is one its pinned kernel has.
+#[test]
+fn every_mode_a_contract_admits_is_in_its_kernel_source() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut marks = vec![];
+    mode_marks(&root.join("src/engine"), &mut marks);
+    let lost: Vec<String> = marks
+        .iter()
+        .filter(|(_, source, code)| {
+            let text = fs::read_to_string(root.join("../kernels/tpc").join(source)).unwrap_or_default();
+            !bare_code(&text).contains(&bare_code(code))
+        })
+        .map(|(file, source, code)| format!("{file}: {source} has no `{code}`"))
+        .collect();
+    assert!(lost.is_empty(), "modes without a kernel:\n{}", lost.join("\n"));
+    for source in ["mxfp4_deq_gaudi2.c", "nc_relu2_gaudi2.c"] {
+        assert!(marks.iter().any(|m| m.1 == source), "{source}: the marks of its modes are gone");
+    }
+    assert_eq!(bare_code("a = /* b */ c; // d\n#define E \\\n  f"), "a=c;#defineEf");
+}
+
 #[test]
 fn lbf16_c_and_assembly_kernels_are_covered_by_direct_sources() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

@@ -99,7 +99,7 @@ pub(super) fn check_joined_stage(
 
 #[test]
 fn explicit_join_refuses_unknown_values_and_v2_experts() {
-    let parse_bf16_join = |value, v2_experts| StageFormats { v2_experts, ..StageFormats::BF16 }.bf16_join(value, false, false);
+    let parse_bf16_join = |value, v2_experts| StageFormats { v2_experts, ..StageFormats::BF16 }.bf16_join(value, false, None);
     for v2 in [false, true] {
         assert_eq!(parse_bf16_join(None, v2), Ok(false));
         assert_eq!(parse_bf16_join(Some("0"), v2), Ok(false));

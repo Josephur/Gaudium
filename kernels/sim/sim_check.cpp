@@ -6669,6 +6669,29 @@ static std::string case_mxfp4_deq(Glue& g) {
                 if (got != want) return "mxfp4_deq_sel mismatch at slot " + std::to_string(u);
             }
     }
+    // Two slots side by side in one double-wide row, for the three decode paths of the source.
+    for (uint32_t mode : {0u, 1u << 30, 3u << 30}) {
+        Buf who_p(DATA_I32, {2}), out_p(DATA_BF16, {2 * N, K, 1, 1}), out_r(DATA_BF16, {N, K, 2, 1});
+        reinterpret_cast<int32_t*>(who_p.bytes.data())[0] = 2;
+        reinterpret_cast<int32_t*>(who_p.bytes.data())[1] = 0;
+        Buf scales_p = scales;
+        if (mode != 0)
+            for (auto& b : scales_p.bytes) b = uint8_t(2 + b % 251);
+        // Bits 16..: piece 0 alone, as the engine asks for a pair.
+        const uint32_t p_pair = mode | (1u << 16) | 1u;
+        err = simulate(g, "mxfp4_deq_sel", {&codes_lo, &codes_hi, &scales_p, &who_p}, {&out_r}, {p_pair}, nullptr, false, tiles, 2, rs);
+        if (!err.empty()) return "mxfp4_deq_sel pair reference: " + err;
+        err = simulate(g, "mxfp4_deq_sel", {&codes_lo, &codes_hi, &scales_p, &who_p}, {&out_p}, {p_pair}, nullptr, false, tiles, 2, rs);
+        if (!err.empty()) return "mxfp4_deq_sel pair: " + err;
+        for (uint64_t u = 0; u < 2; ++u)
+            for (uint64_t col = 0; col < K; ++col)
+                for (uint64_t r = 0; r < N; ++r) {
+                    const uint16_t got = out_p.bf16()[col * 2 * N + u * N + r], want = out_r.bf16()[(u * K + col) * N + r];
+                    if (got != want)
+                        return "mxfp4_deq_sel pair mode=" + std::to_string(mode >> 30) + " u=" + std::to_string(u) + " r=" + std::to_string(r) +
+                               " col=" + std::to_string(col) + " got=" + std::to_string(got) + " want=" + std::to_string(want);
+                }
+    }
     // Steady-state throughput check (K = 256, 8 scale blocks, 1 tile, 1 expert) for both fast-exact and mme-zero.
     const uint64_t Ks = 256, rbs = Ks / 2, rss = Ks / 32;
     std::vector<uint8_t> rc_s(256 * rbs), rs_s(256 * rss);
@@ -7173,7 +7196,22 @@ static std::string case_nc_relu2(Glue& g) {
                 return "nc_relu2_p2 != nc_relu2 at " + std::to_string(i);
         }
     }
-    g_note = "clamped squared ReLU + nc_relu2_p2 exact + NaN preserved";
+    // A double-wide input: the diagonal half of each four-row slot, copied and not activated.
+    {
+        const uint64_t W = 384, R = 16;
+        Buf wide(DATA_BF16, {2 * W, R}), half(DATA_BF16, {W, R});
+        for (uint64_t i = 0; i < 2 * W * R; ++i) wide.bf16()[i] = uint16_t(rng());
+        err = simulate(g, "nc_relu2", {&wide}, {&half}, {4u}, nullptr, false, W / 128, R);
+        if (!err.empty()) return "nc_relu2 pair copy: " + err;
+        for (uint64_t t = 0; t < R; ++t)
+            for (uint64_t c = 0; c < W; ++c) {
+                const uint16_t want = wide.bf16()[t * 2 * W + ((t / 4) % 2) * W + c], got = half.bf16()[t * W + c];
+                if (got != want)
+                    return "nc_relu2 pair copy at row " + std::to_string(t) + " col " + std::to_string(c) +
+                           " got=" + std::to_string(got) + " want=" + std::to_string(want);
+            }
+    }
+    g_note = "clamped squared ReLU + nc_relu2_p2 exact + NaN preserved + pair copy";
     return "";
 }
 

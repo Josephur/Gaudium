@@ -100,6 +100,9 @@ pub(super) fn validate_deq<const INPUTS: usize, const P_IDX: usize>(
     let tiles = scales.size[2];
     let p_packed = scalars[P_IDX];
     let p = p_packed & 0xFFFF;
+    // kernel mode: mxfp4_deq_gaudi2.c: q_sel = (int)((u_packed >> 16) & 0x3FFFu) - 1
+    // kernel mode: mxfp4_deq_gaudi2.c: fast_normal = (int)((u_packed >> 30) & 1u)
+    // kernel mode: mxfp4_deq_gaudi2.c: mme_zero = (int)((u_packed >> 31) & 1u)
     let q_sel = ((p_packed >> 16) & 0x3FFF) as i32 - 1;
     require((p_packed & MXFP4_MME_ZERO_FLAG) == 0 || (p_packed & MXFP4_FAST_NORMAL_FLAG) != 0)?;
     require(p > 0 && tiles > 0 && tiles % p == 0 && nblk > 0 && q_sel < p as i32)?;
@@ -108,6 +111,8 @@ pub(super) fn validate_deq<const INPUTS: usize, const P_IDX: usize>(
     let expect_p_out = if q_sel >= 0 { 1 } else { p };
     // TODO(rusty-bends-overhaul): two indexed slots may occupy adjacent N-column ranges of one SRAM row.
     require(tp <= i32::MAX as u32 / 512 && nblk <= i32::MAX as u32 / 32)?;
+    // kernel mode: mxfp4_deq_gaudi2.c: paired = get_dim_size(out, 0) == 512 * tp
+    // kernel mode: mxfp4_deq_gaudi2.c: 256 * (tt % tp + (paired ? u * tp : 0))
     let paired = INPUTS == 4 && out.size[0] == tp * 512;
     if paired {
         require(p == 1 && q_sel == 0 && out.size[2..] == [1, 1, 1]
@@ -155,6 +160,9 @@ pub(super) fn validate_deq_w1_live(
     let total_tiles = scales.size[2];
     let p_packed = scalars[0];
     let p = p_packed & 0xFFFF;
+    // kernel mode: mxfp4_deq_live_gaudi2.c: q_sel = (int)((u_packed >> 16) & 0x3FFFu) - 1
+    // kernel mode: mxfp4_deq_live_gaudi2.c: fast_normal = (int)((u_packed >> 30) & 1u)
+    // kernel mode: mxfp4_deq_live_gaudi2.c: mme_zero = (int)((u_packed >> 31) & 1u)
     let q_sel = ((p_packed >> 16) & 0x3FFF) as i32 - 1;
     require((p_packed & MXFP4_MME_ZERO_FLAG) == 0 || (p_packed & MXFP4_FAST_NORMAL_FLAG) != 0)?;
     require(p > 0 && nblk > 0 && total_tiles > 0 && q_sel < p as i32)?;
@@ -229,6 +237,7 @@ pub(super) fn validate_mv_w1(t: &[Tensor], scalars: &[u32], space: &IndexSpace) 
     structural::<5>(t, scalars, space)?;
     let nt = scalars[0];
     let m = scalars[1];
+    // kernel mode: mxfp4_mv_gaudi2.c: fast_normal = (KT_packed >> 30) & 1
     let kt = scalars[2] & 0x3FFF_FFFF;
     let grid0 = nt.checked_mul(m).ok_or(PacketError::Job)?;
     require(
@@ -268,6 +277,7 @@ pub(super) fn validate_mv_w2(t: &[Tensor], scalars: &[u32], space: &IndexSpace) 
 /// `nc_route`: walks 1D `{T}`.
 pub(super) fn validate_nc_route(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     structural::<2>(t, scalars, space)?;
+    // kernel mode: nc_route_gaudi2.c: bias_on_logits = flags & 1
     let k = scalars[0];
     let e = t[0].size[0];
     let rows = t[0].size[1];
@@ -315,6 +325,7 @@ pub(super) fn validate_nc_relu2(t: &[Tensor], scalars: &[u32], space: &IndexSpac
     let n = t[0].size[0];
     let rows = t[0].size[1];
     // TODO(rusty-bends-overhaul): copy only the diagonal of complete pairs of four-row slots.
+    // kernel mode: nc_relu2_gaudi2.c: if (get_dim_size(x, 0) == 2 * width)
     if t[0].size != t[1].size {
         let width = t[1].size[0];
         return require(scalars == [4] && width > 0 && width.is_multiple_of(128)
