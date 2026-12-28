@@ -680,6 +680,19 @@ pub(super) fn describe_prefill(
             0u64
         };
 
+        let v2_moe_host_scratch = match &blk.ffn {
+            Some(crate::engine::nemochonk::spec::FfnSpec::ShortcutMoe(m)) => {
+                crate::engine::nemochonk::experts::weights::v2_stream_host_scratch_bytes(
+                    m.experts.expert_hidden_dim,
+                    m.experts.latent_dim,
+                    m.experts.num_experts,
+                    0,
+                    crate::engine::direct_load::packing::load_threads(),
+                )?
+            }
+            _ => 0,
+        };
+
         blocks.push(BlockDesc {
             block_index: idx,
             kind_label,
@@ -692,7 +705,7 @@ pub(super) fn describe_prefill(
                 tile_scratch: mix_tile.max(ffn_tile),
                 command_bytes: cmd_bytes,
                 route_bytes,
-                host_upload_scratch: (weights / 8).clamp(64 << 20, 512 << 20),
+                host_upload_scratch: (weights / 8).clamp(64 << 20, 512 << 20).max(v2_moe_host_scratch),
                 shared_resident: 0,
             },
             compute_cost: match &reads {

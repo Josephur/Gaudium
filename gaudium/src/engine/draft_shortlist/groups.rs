@@ -8,7 +8,8 @@
 //! token and never changes the text.
 
 use super::*;
-use crate::engine::{direct_dense, direct_vit::rows::par_rows};
+use crate::engine::{direct_dense, direct_vit::rows::par_rows_with_threads};
+use crate::vision::host_vit::host_vision_threads;
 use crate::wide::wide;
 
 /// Rows of a tile.
@@ -158,13 +159,13 @@ fn normalize(row: &mut [f32]) {
 }
 
 /// The `N` nearest centres (by angle) of every row of `rows`, the nearest first; the lower number wins a tie.
-fn nearest<const N: usize>(rows: &[f32], centres: &[f32]) -> Vec<[u32; N]> {
+fn nearest<const N: usize>(rows: &[f32], centres: &[f32], threads: usize) -> Vec<[u32; N]> {
     let blocks: Vec<Vec<[f32; LANES]>> = centres
         .chunks(SKETCH * LANES)
         .map(|part| (0..SKETCH).map(|p| std::array::from_fn(|lane| part.get(lane * SKETCH + p).copied().unwrap_or(0.0))).collect())
         .collect();
     let mut out = vec![[0u32; N]; rows.len() / SKETCH];
-    par_rows(&mut out, 1, |i, to| {
+    par_rows_with_threads(&mut out, 1, threads, |i, to| {
         let mut best = [(f32::NEG_INFINITY, 0); N];
         for (b, block) in blocks.iter().enumerate() {
             for (lane, &s) in score_block(&rows[i * SKETCH..][..SKETCH], block).iter().enumerate() {
@@ -213,11 +214,11 @@ fn bf16_row(raw: &[u8], dim: usize, row: usize) -> impl Iterator<Item = f32> + '
 }
 
 /// The mean of the rows of a BF16 matrix, the same for any number of threads.
-fn mean_row(raw: &[u8], dim: usize) -> Vec<f32> {
+fn mean_row(raw: &[u8], dim: usize, threads: usize) -> Vec<f32> {
     let vocab = raw.len() / (dim * 2);
     let part = 1024;
     let mut sums = vec![0.0f64; vocab.div_ceil(part) * dim];
-    par_rows(&mut sums, dim, |i, to| {
+    par_rows_with_threads(&mut sums, dim, threads, |i, to| {
         for row in i * part..vocab.min((i + 1) * part) {
             bf16_row(raw, dim, row).zip(to.iter_mut()).for_each(|(x, to)| *to += f64::from(x));
         }
@@ -229,11 +230,23 @@ fn mean_row(raw: &[u8], dim: usize) -> Vec<f32> {
 /// the same groups on every host.
 // TODO(rusty-bends-overhaul): every row gets one group below `groups`; the result depends on `raw` and `groups` alone.
 pub fn group_rows(raw: &[u8], dim: usize, mean: &[f32], groups: usize) -> Vec<u32> {
+    group_rows_with_threads(raw, dim, mean, groups, host_vision_threads().min(16))
+}
+
+/// Like [`group_rows`], bounded to at most `threads.clamp(1, 16)` simultaneous worker threads
+/// (`threads == 1` executes strictly inline on the caller thread).
+pub fn group_rows_with_threads(
+    raw: &[u8],
+    dim: usize,
+    mean: &[f32],
+    groups: usize,
+    threads: usize,
+) -> Vec<u32> {
     let vocab = raw.len() / (dim * 2);
     let sign: Vec<f32> = (0..dim as u32).map(|c| if crate::sampler::row_key(0x6772, 0x6f75, c) & 1 == 0 { 1.0 } else { -1.0 }).collect();
     let whole = |row: usize| -> Vec<f32> { bf16_row(raw, dim, row).zip(mean).map(|(x, mean)| x - mean).collect() };
     let mut rows = vec![0.0f32; vocab * SKETCH];
-    par_rows(&mut rows, SKETCH, |row, to| sketch(&whole(row), &sign, to));
+    par_rows_with_threads(&mut rows, SKETCH, threads, |row, to| sketch(&whole(row), &sign, to));
     let learn: Vec<f32> = if vocab / LEARN_FROM >= 8 * groups {
         rows.chunks(SKETCH).step_by(LEARN_FROM).flatten().copied().collect()
     } else {
@@ -242,8 +255,8 @@ pub fn group_rows(raw: &[u8], dim: usize, mean: &[f32], groups: usize) -> Vec<u3
     let count = learn.len() / SKETCH;
     let mut centres: Vec<f32> = (0..groups).flat_map(|g| learn[g * count / groups * SKETCH..][..SKETCH].iter().copied()).collect();
     for _ in 0..ROUNDS {
-        let of = members(nearest::<1>(&learn, &centres).as_flattened(), groups);
-        par_rows(&mut centres, SKETCH, |g, to| {
+        let of = members(nearest::<1>(&learn, &centres, threads).as_flattened(), groups);
+        par_rows_with_threads(&mut centres, SKETCH, threads, |g, to| {
             if !of[g].is_empty() {
                 to.fill(0.0);
                 for &row in &of[g] {
@@ -253,13 +266,13 @@ pub fn group_rows(raw: &[u8], dim: usize, mean: &[f32], groups: usize) -> Vec<u3
             }
         });
     }
-    let mut of = nearest::<1>(&rows, &centres).into_flattened();
+    let mut of = nearest::<1>(&rows, &centres, threads).into_flattened();
     let mut real = vec![0.0f32; groups * dim];
     let mut near = Vec::new();
     for _ in 0..EXACT_ROUNDS {
         // (a group that lost its last row keeps its centre)
         let inside = members(&of, groups);
-        par_rows(&mut real, dim, |g, to| {
+        par_rows_with_threads(&mut real, dim, threads, |g, to| {
             if !inside[g].is_empty() {
                 to.fill(0.0);
                 for &row in &inside[g] {
@@ -269,10 +282,10 @@ pub fn group_rows(raw: &[u8], dim: usize, mean: &[f32], groups: usize) -> Vec<u3
             }
         });
         if near.is_empty() {
-            par_rows(&mut centres, SKETCH, |g, to| sketch(&real[g * dim..][..dim], &sign, to));
-            near = nearest::<NEAR>(&rows, &centres);
+            par_rows_with_threads(&mut centres, SKETCH, threads, |g, to| sketch(&real[g * dim..][..dim], &sign, to));
+            near = nearest::<NEAR>(&rows, &centres, threads);
         }
-        par_rows(&mut of, 1, |row, to| {
+        par_rows_with_threads(&mut of, 1, threads, |row, to| {
             let x = whole(row);
             let mut best = f32::NEG_INFINITY;
             for &g in &near[row] {
@@ -350,11 +363,59 @@ const fn entry(g: usize) -> usize {
     64 * (2 * (g / 128) + (g & 1)) + (g % 128) / 2
 }
 
+/// Conservative checked upper bound on host RAM required while running [`pack_with_threads`]
+/// (covering sketch/exact grouping scratch and final [`PackedGroups`] output buffers).
+// TODO(rusty-bends-overhaul): never below peak anonymous host allocations inside `groups::pack_with_threads`.
+pub fn pack_host_scratch_bytes(vocab: usize, plan: &GroupsPlan) -> Result<u64, String> {
+    let v = vocab as u64;
+    let d = u64::from(plan.dim);
+    let g = plan.shape.groups as u64;
+    let sketch = v
+        .checked_mul(SKETCH as u64)
+        .and_then(|x| x.checked_mul(4))
+        .ok_or("grouped draft head scratch overflow (sketch)")?;
+    let near = v
+        .checked_mul(NEAR as u64)
+        .and_then(|x| x.checked_mul(4))
+        .ok_or("grouped draft head scratch overflow (near)")?;
+    let real = g
+        .checked_mul(d)
+        .and_then(|x| x.checked_mul(4))
+        .ok_or("grouped draft head scratch overflow (real)")?;
+    let grouping_peak = sketch
+        .checked_mul(2)
+        .and_then(|x| x.checked_add(near))
+        .and_then(|x| x.checked_add(real))
+        .ok_or("grouped draft head scratch overflow (grouping)")?;
+    let out_bytes = plan
+        .total_bytes
+        .checked_add(
+            u64::from(plan.tiles)
+                .checked_mul(TILE as u64)
+                .and_then(|x| x.checked_mul(8))
+                .ok_or("grouped draft head scratch overflow (scales)")?,
+        )
+        .and_then(|x| x.checked_add(v.checked_mul(8)?))
+        .ok_or("grouped draft head scratch overflow (output)")?;
+    Ok(grouping_peak.max(out_bytes))
+}
+
 /// Sorts and packs the rows of a BF16 output matrix `[vocab][dim]`. `order` names every token once, the most common first;
 /// its first rows are the fixed ones.
 // TODO(rusty-bends-overhaul): every token of `order` is stored in exactly one row, and that row's tile lies in the fixed part
 // or in the table entry of its group.
 pub fn pack(raw: &[u8], plan: &GroupsPlan, order: &[i32]) -> Result<PackedGroups, String> {
+    pack_with_threads(raw, plan, order, host_vision_threads().min(16))
+}
+
+/// Like [`pack`], strictly bounded to at most `threads.clamp(1, 16)` simultaneous worker threads
+/// (`threads == 1` executes inline with zero spawned OS threads).
+pub fn pack_with_threads(
+    raw: &[u8],
+    plan: &GroupsPlan,
+    order: &[i32],
+    threads: usize,
+) -> Result<PackedGroups, String> {
     let (dim, vocab, shape) = (plan.dim as usize, order.len(), plan.shape);
     let mut seen = vec![false; vocab];
     for &id in order {
@@ -366,8 +427,8 @@ pub fn pack(raw: &[u8], plan: &GroupsPlan, order: &[i32]) -> Result<PackedGroups
     if raw.len() != vocab * dim * 2 || shape.max_tiles(vocab)? != plan.tiles as usize {
         return Err(format!("grouped draft head: {} bytes for {vocab} rows of {dim}", raw.len()));
     }
-    let mean = mean_row(raw, dim);
-    let of = group_rows(raw, dim, &mean, shape.groups);
+    let mean = mean_row(raw, dim, threads);
+    let of = group_rows_with_threads(raw, dim, &mean, shape.groups, threads);
     let mut groups = vec![Vec::new(); shape.groups];
     order[shape.fixed..].iter().for_each(|&id| groups[of[id as usize] as usize].push(id));
 
@@ -396,13 +457,13 @@ pub fn pack(raw: &[u8], plan: &GroupsPlan, order: &[i32]) -> Result<PackedGroups
     let table_of = code_table();
     let coded = |rows: usize, row_of: &(dyn Fn(usize, &mut [f32]) + Sync), exact: bool| -> (Vec<u8>, Vec<f32>) {
         let mut scale = vec![0.0f32; rows];
-        par_rows(&mut scale, 1, |i, to| {
+        par_rows_with_threads(&mut scale, 1, threads, |i, to| {
             let mut row = vec![0.0f32; dim];
             row_of(i, &mut row);
             to[0] = row_scale(&row);
         });
         let mut out = vec![0u8; rows * dim];
-        par_rows(&mut out, dim, |i, to| {
+        par_rows_with_threads(&mut out, dim, threads, |i, to| {
             let mut row = vec![0.0f32; dim];
             row_of(i, &mut row);
             let share = 1.0 / scale[i];
@@ -426,7 +487,7 @@ pub fn pack(raw: &[u8], plan: &GroupsPlan, order: &[i32]) -> Result<PackedGroups
         }
     }, true);
     let mut meta = vec![0u8; used_tiles * 512];
-    par_rows(&mut meta, 512, |t, to| {
+    par_rows_with_threads(&mut meta, 512, threads, |t, to| {
         for row in 0..TILE {
             for at in lane(row)..lane(row) + 4 {
                 to[4 * at..][..4].copy_from_slice(&ids[t * TILE + row].to_le_bytes());
@@ -657,7 +718,7 @@ mod tests {
         }
         assert_eq!(next, packed.used_tiles);
         // tokens of one direction share groups: far fewer groups per direction than with random groups
-        let of = group_rows(&raw, dim, &mean_row(&raw, dim), shape.groups);
+        let of = group_rows(&raw, dim, &mean_row(&raw, dim, host_vision_threads().min(16)), shape.groups);
         let mut pairs: Vec<_> = of.iter().enumerate().map(|(r, &g)| (r % 97, g)).collect();
         pairs.sort_unstable();
         pairs.dedup();
@@ -682,7 +743,7 @@ mod tests {
         let raw: Vec<u8> = (0..vocab * dim).flat_map(|i| f32_to_bf16_rne(((i as u32).wrapping_mul(2_654_435_761) >> 20) as f32 / 4096.0 - 0.5).to_le_bytes()).collect();
         let plan = GroupsPlan::new(GroupShape::DEFAULT, dim as u64, vocab).unwrap();
         let start = std::time::Instant::now();
-        let mean = mean_row(&raw, dim);
+        let mean = mean_row(&raw, dim, host_vision_threads().min(16));
         eprintln!("mean {:.2} s", start.elapsed().as_secs_f32());
         group_rows(&raw, dim, &mean, plan.shape.groups);
         eprintln!("mean and groups {:.2} s", start.elapsed().as_secs_f32());
@@ -726,5 +787,28 @@ mod tests {
         assert!(GroupsPlan::new(ok, 5632, 20_000).is_err());
         assert!(GroupsPlan::new(ok, 5600, 262_144).is_err());
         assert!((0..4096).map(entry).collect::<std::collections::BTreeSet<_>>().into_iter().eq(0..4096));
+    }
+
+    #[test]
+    fn pack_with_threads_matches_across_budgets_and_bounds_scratch() {
+        let shape = GroupShape { groups: 256, fixed: 1024, recent: 1024, listed: 1024 };
+        let vocab = 6144usize;
+        let dim = 256usize;
+        let plan = GroupsPlan::new(shape, dim as u64, vocab).unwrap();
+        let raw: Vec<u8> = (0..vocab * dim)
+            .flat_map(|i| {
+                let v = (((i as u32).wrapping_mul(2_654_435_761) >> 20) as f32 / 4096.0) - 0.5;
+                f32_to_bf16_rne(v).to_le_bytes()
+            })
+            .collect();
+        let order: Vec<i32> = (0..vocab as i32).collect();
+        let p1 = pack_with_threads(&raw, &plan, &order, 1).unwrap();
+        let p2 = pack_with_threads(&raw, &plan, &order, 2).unwrap();
+        let p10 = pack_with_threads(&raw, &plan, &order, 10).unwrap();
+        assert_eq!(p1, p2);
+        assert_eq!(p1, p10);
+        let scratch = pack_host_scratch_bytes(vocab, &plan).unwrap();
+        let out_total: u64 = p1.parts.iter().map(|v| v.len() as u64).sum();
+        assert!(scratch >= out_total, "scratch {scratch} < packed output {out_total}");
     }
 }

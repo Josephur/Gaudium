@@ -8,7 +8,8 @@ use std::{
     path::Path,
 };
 
-const VERSION: &[u8; 8] = b"NCV2ROW1";
+// Version 2 counts overflow entries for live rows with low UE8M0 scales.
+const VERSION: &[u8; 8] = b"NCV2ROW2";
 const HEADER: usize = 8 + 32;
 const DIGEST: usize = 32;
 /// The formats of the shared experts and of the latent projections beside the packed rows.
@@ -424,6 +425,11 @@ mod tests {
         assert_eq!(mask, data[HEADER..data.len() - DIGEST]);
         assert!(Census::parse(plans, [6; 32], &data).is_err());
         assert!(Census::parse(plans, key, &data[1..]).is_err());
+        // A valid digest cannot make counts from before the low-scale fix current.
+        let mut old = data[..data.len() - DIGEST].to_vec();
+        old[..8].copy_from_slice(b"NCV2ROW1");
+        old.extend(digest(&old));
+        assert!(Census::parse(plans, key, &old).is_err());
         let path = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
         for i in [0, HEADER, data.len() - 1] {
             let mut bad = data.clone();

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::engine::direct_load;
 use crate::engine::direct_owner;
 use crate::engine::draft_shortlist::{
-    expand_shortlist_to_full_order, groups, pack_shortlist_head_fp8, select_draft_shortlist_ids,
+    expand_shortlist_to_full_order, groups, pack_shortlist_head_fp8_with_threads, select_draft_shortlist_ids,
 };
 use crate::engine::nemochonk::cards::live_bench::{
     spawn_scoped_card_process, DirectCardMemoryIo,
@@ -24,9 +24,9 @@ use crate::engine::nemochonk::cards::worker::fd_pass;
 use crate::engine::nemochonk::experts::weights::{
     enqueue_dense_ffn_weights, enqueue_f32_vector, enqueue_head_weights, enqueue_linear_bf16,
     enqueue_linear_fp8, enqueue_moe_block_weights, enqueue_mtp_moe_weights, enqueue_tensor_raw,
-    pack_bf16_rows_fp8_into, pack_bf16_to_fp8_with_qscale, scan_moe_live_weights,
-    scan_mtp_moe_live_weights, upload_f32_vector, upload_linear_bf16, upload_linear_fp8,
-    upload_moe_block_weights_v2, upload_mtp_moe_weights_v2, upload_tensor_raw,
+    pack_bf16_rows_fp8_into, pack_bf16_to_fp8_with_qscale, scan_moe_live_weights_with_pool,
+    scan_mtp_with_threads, upload_f32_vector, upload_linear_bf16, upload_linear_fp8,
+    enqueue_moe_block_weights_v2_with_pool, V2BatchLimiter, V2Matrices, upload_mtp_v2_with_threads, upload_tensor_raw,
     widen_bf16_to_f32_bytes, DensePrecision, HeadWeightsPlan, SpanSlice, V2Fp8MtpWeightsPlan,
     V2Fp8WeightsPlan,
 };
@@ -34,7 +34,7 @@ use crate::engine::nemochonk::spec::{
     BlockSpec, FfnSpec, GdpBlockTensors, IndexerTensors, LinearWeightSpec, MixerSpec, MoeBlockTensors,
     MtpWeightsSpec, NemoChonkSpec, ResidualConsumer, SparseMqaBlockTensors, TensorSpec,
 };
-use crate::engine::w4::{pack_mxfp4_expert_into, NibbleOrder, W4TiledExtents};
+use crate::engine::w4::{pack_mxfp4_expert_into, pack_mxfp4_v2_fp8_expert, scan_mxfp4_live_expert, NibbleOrder, W4TiledExtents};
 use crate::fp8::bf16_to_f32;
 use crate::live_report::LiveReporter;
 use crate::safetensors::SafetensorsStore;
@@ -418,4 +418,43 @@ fn check_lossless_kernels(f: &StageFormats) -> Result<(), String> {
         crate::engine::nemochonk::cards::lossless::authenticate(f, Path::new(&dir))?;
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn format_stage_load_summary(
+    rank: usize,
+    world_size: usize,
+    resident_before: f64,
+    threads: usize,
+    streamed_bytes: u64,
+    planned_bytes: u64,
+    stream_secs: f64,
+    pack_wait_secs: f64,
+    use_v2_fp8: bool,
+    v2_scan_secs: f64,
+    v2_pack_secs: f64,
+    v2_assemble_secs: f64,
+    mtp_extras_secs: f64,
+    verify_secs: f64,
+    spot_checks: usize,
+) -> String {
+    let streamed_gib = streamed_bytes as f64 / (1u64 << 30) as f64;
+    let planned_gib = planned_bytes as f64 / (1u64 << 30) as f64;
+    let gbps = (streamed_bytes as f64 / 1e9) / stream_secs.max(1e-6);
+    let mtp_ms = mtp_extras_secs * 1e3;
+    let verify_ms = verify_secs * 1e3;
+    if use_v2_fp8 {
+        // Note: `v2_pack_chunk_max` sums each batch's slowest chunk execution duration (excluding
+        // pool queue wait behind piece fills, and overlapping DMA/metadata assembly); `v2_asm_meta`
+        // measures producer-side scale/metadata/overflow assembly (excluding worker piece fills).
+        format!(
+            "[nemo-load] stage {rank}/{world_size}: resident_before={:.1}% threads={threads} streamed={streamed_gib:.2} GiB (planned={planned_gib:.2} GiB) in {stream_secs:.2} s ({gbps:.2} GB/s, pack_wait={pack_wait_secs:.2} s; v2_scan={v2_scan_secs:.2} s, v2_pack_chunk_max={v2_pack_secs:.2} s, v2_asm_meta={v2_assemble_secs:.2} s) + mtp_extras={mtp_ms:.1} ms + verify={verify_ms:.1} ms ({spot_checks} tensor-kind samples OK)",
+            resident_before * 100.0
+        )
+    } else {
+        format!(
+            "[nemo-load] stage {rank}/{world_size}: resident_before={:.1}% threads={threads} streamed={streamed_gib:.2} GiB (planned={planned_gib:.2} GiB) in {stream_secs:.2} s ({gbps:.2} GB/s, pack_wait={pack_wait_secs:.2} s) + mtp_extras={mtp_ms:.1} ms + verify={verify_ms:.1} ms ({spot_checks} tensor-kind samples OK)",
+            resident_before * 100.0
+        )
+    }
 }

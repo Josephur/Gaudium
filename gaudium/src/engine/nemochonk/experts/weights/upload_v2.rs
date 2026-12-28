@@ -4,6 +4,13 @@ use super::upload::{find_ffn_write, find_read};
 use super::v2_plan::EXPANDED_BATCH;
 use super::*;
 
+mod stream;
+use stream::{block_meta, emit_v2_pool, validate_v2_block_and_exp_meta};
+pub(crate) use stream::{
+    check_v2_post_scan_host_budget, enqueue_moe_block_weights_v2_with_pool,
+    v2_post_scan_host_scratch_bytes, v2_stream_host_scratch_bytes, V2BatchLimiter,
+};
+
 struct V2PoolUploadDesc {
     num_experts: u32,
     expert_hidden_dim: u32,
@@ -35,329 +42,39 @@ fn upload_v2_expert_pool(
     scan: &MoeLiveScan,
     moe: &MoeBlockTensors,
     store: &SafetensorsStore,
+    threads: usize,
 ) -> Result<V2UploadStats, String> {
-    let expanded = matches!(desc.matrices, V2Matrices::Expanded { .. });
-    let e_cnt = desc.num_experts as usize;
-    let e_half = e_cnt / 2;
-    let d_exp = desc.expert_hidden_dim as usize;
-    let d_lat = desc.latent_dim as usize;
-    let nt2 = d_lat / 256;
-    let n_c128 = d_lat / 128;
-    let rb1 = d_lat / 2;
-    let rs1 = d_lat / 32;
-    let rs2 = d_exp / 32;
-    let n_chunks = 1usize << v2_w2_chunks_shift(desc.expert_hidden_dim);
-    let bm_stride = rs2 / 4 + n_chunks;
-    let w1_tile_c_bytes = 256 * rb1;
-    let w1_tile_s_bytes = 256 * rs1;
-    let w1_tiles_lo = desc.w1_tiles_lo as usize;
-    let w2_pairs_lo = desc.w2_pairs_lo as usize;
-    let w2_pairs_hi = desc.w2_pairs_hi as usize;
+    let meta = block_meta(scan);
+    let (stats, _) = emit_v2_pool(desc, scan, moe, store, meta, threads, |_, offset, bytes| {
+        direct_load::upload(session, buf, base_offset + offset, &bytes).map_err(|e| e.to_string())
+    })?;
+    Ok(stats)
+}
 
-    // Precompute deterministic per-expert offsets & upload `exp_meta [4, E]`:
-    //   [w1_tile_base, tiles_w1, (p_base_w2 << 1) | w2_use_hi, l_live4]
-    let mut w1_tbase = Vec::with_capacity(e_cnt);
-    let mut w2_pbase = Vec::with_capacity(e_cnt);
-    let mut exp_meta_i32 = Vec::with_capacity(e_cnt * 4);
-    let mut cur_t = 0u32;
-    let mut cur_p_lo = 0u32;
-    let mut cur_p_hi = 0u32;
-    for (ei, ex) in scan.experts.iter().enumerate() {
-        let nl4 = ex.l_live4;
-        let tw = nl4.next_multiple_of(256).max(256) / 256;
-        let np = (nl4 / 2).max(2);
-        let use_hi = if ei >= e_half { 1u32 } else { 0u32 };
-        w1_tbase.push(cur_t as usize);
-        let pb = if use_hi == 0 {
-            let p = cur_p_lo;
-            cur_p_lo += np;
-            p
-        } else {
-            let p = cur_p_hi;
-            cur_p_hi += np;
-            p
-        };
-        w2_pbase.push(pb as usize);
-        exp_meta_i32.push(cur_t as i32);
-        exp_meta_i32.push(tw as i32);
-        exp_meta_i32.push(((pb << 1) | use_hi) as i32);
-        exp_meta_i32.push(nl4 as i32);
-        cur_t += tw;
-    }
-    let exp_meta_bytes: Vec<u8> = exp_meta_i32.iter().flat_map(|v| v.to_le_bytes()).collect();
-    direct_load::upload(session, buf, base_offset + desc.exp_meta.offset, &exp_meta_bytes)
-        .map_err(|e| e.to_string())?;
-
-    let mut ovf_idx = vec![0i32; 2 * n_c128 * e_cnt];
-    let mut ovf_meta: Vec<i32> = Vec::new();
-    let mut ovf_w: Vec<f32> = Vec::new();
-    let mut w2_ovf_blks = 0usize;
-    let threads = std::thread::available_parallelism()
-        .map_or(8, |n| n.get())
-        .clamp(1, 32);
-
-    let batch = if expanded { EXPANDED_BATCH } else { e_half };
-    for e_start in (0..e_cnt).step_by(batch) {
-        direct_load::check_stop()?;
-        let e_end = (e_start + batch).min(e_cnt);
-        let n = e_end - e_start;
-        let mut raw_slices: Vec<(&[u8], &[u8], &[u8], &[u8], &[u16])> = Vec::with_capacity(n);
-        for e in e_start..e_end {
-            let eu = e as u64;
-            let get_u8 = |name: &str| -> Result<&[u8], String> {
-                store
-                    .tensor_bytes(name)
-                    .map_err(|err| format!("read '{name}': {err}"))?
-                    .ok_or_else(|| format!("'{name}' has no mapped bytes"))
-            };
-            raw_slices.push((
-                get_u8(&moe.experts.w1_weight_name(eu))?,
-                get_u8(&moe.experts.w1_scale_name(eu))?,
-                get_u8(&moe.experts.w2_weight_name(eu))?,
-                get_u8(&moe.experts.w2_scale_name(eu))?,
-                &scan.experts[e].live_j,
-            ));
-        }
-
-        let mut packed: Vec<Option<V2Fp8ExpertPacked>> = (0..n).map(|_| None).collect();
-        let per = n.div_ceil(threads).max(1);
-        std::thread::scope(|sc| -> Result<(), String> {
-            let mut handles = Vec::new();
-            for (ci, out_chunk) in packed.chunks_mut(per).enumerate() {
-                let s0 = ci * per;
-                let src = &raw_slices[s0..s0 + out_chunk.len()];
-                handles.push(sc.spawn(move || -> Result<(), String> {
-                    for (slot, &(w1c, w1s, w2c, w2s, lj)) in out_chunk.iter_mut().zip(src) {
-                        *slot = Some(pack_mxfp4_v2_fp8_expert(
-                            w1c,
-                            w1s,
-                            w2c,
-                            w2s,
-                            d_exp,
-                            d_lat,
-                            lj,
-                            NibbleOrder::Interleaved,
-                        )?);
-                    }
-                    Ok(())
-                }));
-            }
-            for h in handles {
-                h.join().map_err(|_| "V2 FP8 pack thread panicked".to_string())??;
-            }
-            Ok(())
-        })?;
-        let packed: Vec<V2Fp8ExpertPacked> = packed.into_iter().map(|o| o.unwrap()).collect();
-
-        let half_w1_tiles: usize = packed.iter().map(|p| p.tiles_w1 as usize).sum();
-        let mut c_w1_r1 = Vec::with_capacity(half_w1_tiles * 256 * 2);
-        let mut c_w2_r2 = Vec::with_capacity(n * d_lat * 2);
-        for (local, pe) in packed.iter().enumerate() {
-            let e = e_start + local;
-            w2_ovf_blks += pe.w2_ovf_blks;
-            for c128 in 0..n_c128 {
-                let entries = &pe.w2_ovf_by_c128[c128];
-                if entries.is_empty() {
-                    continue;
-                }
-                let start = (ovf_meta.len() / 4) as i32;
-                let count = entries.len() as i32;
-                let idx_off = (e * n_c128 + c128) * 2;
-                ovf_idx[idx_off] = start;
-                ovf_idx[idx_off + 1] = count;
-                for ent in entries {
-                    ovf_meta.extend_from_slice(&[ent.local_n, ent.ti, ent.q, 0]);
-                    ovf_w.extend_from_slice(&ent.w64);
-                }
-            }
-
-            if pe.l_live4 != scan.experts[e].l_live4 {
-                return Err(format!("V2 expert {e} live count changed after scan"));
-            }
-            for &r in &pe.w1_r1_scale {
-                c_w1_r1.extend_from_slice(&r.to_le_bytes());
-            }
-            for &r in &pe.w2_r2_scale {
-                c_w2_r2.extend_from_slice(&r.to_le_bytes());
-            }
-        }
-        let t0 = w1_tbase[e_start] as u64;
-        direct_load::upload(session, buf, base_offset + desc.w1_r1_scale.offset + t0 * 512, &c_w1_r1)
-            .map_err(|e| e.to_string())?;
-        direct_load::upload(
-            session,
-            buf,
-            base_offset + desc.w2_r2_scale.offset + (e_start * d_lat * 2) as u64,
-            &c_w2_r2,
-        )
-        .map_err(|e| e.to_string())?;
-
-        if let V2Matrices::Expanded { w1, w2 } = desc.matrices {
-            let bytes = half_w1_tiles * 256 * d_lat;
-            let mut left = Vec::with_capacity(bytes);
-            let mut right = Vec::with_capacity(bytes);
-            direct_load::in_order(&packed, V2Fp8ExpertPacked::expand_kn, |_, (a, b)| {
-                left.extend_from_slice(&a);
-                right.extend_from_slice(&b);
-                Ok(())
-            })?;
-            let offset = t0 * 256 * d_lat as u64;
-            for (slice, data) in [(w1, left), (w2, right)] {
-                if data.len() != bytes || offset + bytes as u64 > slice.bytes {
-                    return Err("expanded V2 upload outside matrix".into());
-                }
-                direct_load::upload(session, buf, base_offset + slice.offset + offset, &data)
-                    .map_err(|e| e.to_string())?;
-            }
-            continue;
-        }
-
-        let V2Matrices::Packed {
-            w1_codes_lo,
-            w1_codes_hi,
-            w1_dshifts,
-            w2_codes_lo,
-            w2_codes_hi,
-            w2_dshifts,
-            w2_blk_meta,
-        } = desc.matrices
-        else {
-            return Err("expected packed V2 matrix layout".into());
-        };
-        let half_idx = usize::from(e_start != 0);
-        let mut c_w1_ds = Vec::with_capacity(half_w1_tiles * w1_tile_s_bytes);
-        let mut c_w2_ds = Vec::with_capacity(n * nt2 * 256 * rs2);
-        let mut c_w2_bm = Vec::with_capacity(n * bm_stride * 4);
-
-        let mut w1_lo_buf = Vec::new();
-        let mut w1_lo_start: Option<usize> = None;
-        let mut w1_hi_buf = Vec::new();
-        let mut w1_hi_start: Option<usize> = None;
-
-        let half_pairs = if half_idx == 0 { w2_pairs_lo } else { w2_pairs_hi };
-        let mut w2_half_buf = vec![0u8; nt2 * half_pairs * 256];
-
-        for (local, pe) in packed.iter().enumerate() {
-            let e = e_start + local;
-            let tb = w1_tbase[e];
-            let tw = pe.tiles_w1 as usize;
-            for ti in 0..tw {
-                let gt = tb + ti;
-                let tile_slice = &pe.w1_codes_fp8[ti * w1_tile_c_bytes..(ti + 1) * w1_tile_c_bytes];
-                if gt < w1_tiles_lo {
-                    w1_lo_start.get_or_insert(gt);
-                    w1_lo_buf.extend_from_slice(tile_slice);
-                } else {
-                    w1_hi_start.get_or_insert(gt - w1_tiles_lo);
-                    w1_hi_buf.extend_from_slice(tile_slice);
-                }
-            }
-            c_w1_ds.extend_from_slice(&pe.w1_dshifts);
-
-            let pb = w2_pbase[e];
-            let np = pe.w2_pairs as usize;
-            for tq in 0..nt2 {
-                let dst_off = (tq * half_pairs + pb) * 256;
-                w2_half_buf[dst_off..dst_off + np * 256]
-                    .copy_from_slice(&pe.w2_codes_live[tq * np * 256..(tq + 1) * np * 256]);
-            }
-            c_w2_ds.extend_from_slice(&pe.w2_dshifts);
-            for &w_bm in &pe.w2_blk_meta {
-                c_w2_bm.extend_from_slice(&w_bm.to_le_bytes());
-            }
-        }
-
-        if let Some(gt0) = w1_lo_start {
-            direct_load::upload(
-                session,
-                buf,
-                base_offset + w1_codes_lo.offset + (gt0 * w1_tile_c_bytes) as u64,
-                &w1_lo_buf,
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        if let Some(gt0) = w1_hi_start {
-            direct_load::upload(
-                session,
-                buf,
-                base_offset + w1_codes_hi.offset + (gt0 * w1_tile_c_bytes) as u64,
-                &w1_hi_buf,
-            )
-            .map_err(|e| e.to_string())?;
-        }
-
-        direct_load::upload(
-            session,
-            buf,
-            base_offset + w1_dshifts.offset + t0 * (w1_tile_s_bytes as u64),
-            &c_w1_ds,
-        )
-        .map_err(|e| e.to_string())?;
-
-        let w2_slice_off = if half_idx == 0 {
-            w2_codes_lo.offset
-        } else {
-            w2_codes_hi.offset
-        };
-        direct_load::upload(session, buf, base_offset + w2_slice_off, &w2_half_buf)
-            .map_err(|e| e.to_string())?;
-        direct_load::upload(
-            session,
-            buf,
-            base_offset + w2_dshifts.offset + (e_start * nt2 * 256 * rs2) as u64,
-            &c_w2_ds,
-        )
-        .map_err(|e| e.to_string())?;
-
-        direct_load::upload(
-            session,
-            buf,
-            base_offset + w2_blk_meta.offset + (e_start * bm_stride * 4) as u64,
-            &c_w2_bm,
-        )
-        .map_err(|e| e.to_string())?;
-        for &(w1c, _, w2c, _, _) in &raw_slices {
-            if w1c.len() >= (1 << 20) {
-                crate::safetensors::advise_dontneed(w1c);
-            }
-            if w2c.len() >= (1 << 20) {
-                crate::safetensors::advise_dontneed(w2c);
-            }
+impl From<&V2Fp8WeightsPlan> for V2PoolUploadDesc {
+    fn from(v2_plan: &V2Fp8WeightsPlan) -> Self {
+        let plan = &v2_plan.base;
+        Self {
+            num_experts: plan.num_experts,
+            expert_hidden_dim: plan.expert_hidden_dim,
+            latent_dim: plan.latent_dim,
+            d_exp_live: v2_plan.d_exp_live,
+            w1_total_tiles: v2_plan.w1_total_tiles,
+            w1_tiles_lo: v2_plan.w1_tiles_lo,
+            w2_pairs_lo: v2_plan.w2_pairs_lo,
+            w2_pairs_hi: v2_plan.w2_pairs_hi,
+            w2_ovf_entries: v2_plan.w2_ovf_entries,
+            has_ovf: v2_plan.has_ovf,
+            matrices: v2_plan.matrices,
+            w1_r1_scale: v2_plan.w1_r1_scale,
+            w2_r2_scale: v2_plan.w2_r2_scale,
+            w2_ovf_idx: v2_plan.w2_ovf_idx,
+            w2_ovf_meta: v2_plan.w2_ovf_meta,
+            w2_ovf_w: v2_plan.w2_ovf_w,
+            exp_meta: v2_plan.exp_meta,
+            saved_bytes: v2_plan.saved_bytes,
         }
     }
-
-    if ovf_meta.is_empty() {
-        ovf_meta.extend_from_slice(&[0, 0, 0, 0]);
-        ovf_w.extend_from_slice(&[0.0f32; 64]);
-    }
-    let packed_ovf_entries = (ovf_meta.len() / 4) as u32;
-    if packed_ovf_entries != desc.w2_ovf_entries {
-        return Err(format!(
-            "upload_v2_expert_pool: packed w2_ovf_entries {packed_ovf_entries} != planned {}",
-            desc.w2_ovf_entries
-        ));
-    }
-    let ovf_idx_b: Vec<u8> = ovf_idx.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let ovf_meta_b: Vec<u8> = ovf_meta.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let ovf_w_b: Vec<u8> = ovf_w.iter().flat_map(|v| v.to_le_bytes()).collect();
-    direct_load::upload(session, buf, base_offset + desc.w2_ovf_idx.offset, &ovf_idx_b)
-        .map_err(|e| e.to_string())?;
-    direct_load::upload(session, buf, base_offset + desc.w2_ovf_meta.offset, &ovf_meta_b)
-        .map_err(|e| e.to_string())?;
-    direct_load::upload(session, buf, base_offset + desc.w2_ovf_w.offset, &ovf_w_b)
-        .map_err(|e| e.to_string())?;
-
-    Ok(V2UploadStats {
-        d_exp_live: desc.d_exp_live,
-        w1_total_tiles: desc.w1_total_tiles,
-        w2_pairs_total: desc.w2_pairs_lo + desc.w2_pairs_hi,
-        w1_flushed_blks: 0,
-        w2_flushed_blks: 0,
-        max_flushed_abs: 0.0,
-        w2_ovf_blks,
-        w2_ovf_entries: if desc.has_ovf { packed_ovf_entries } else { 0 },
-        saved_bytes: desc.saved_bytes,
-    })
 }
 
 /// Uploads all dense + V2 FP8-143 living-row compacted weights of a Shortcut Latent MoE block
@@ -372,27 +89,9 @@ pub fn upload_moe_block_weights_v2(
     block: &BlockSpec,
     store: &SafetensorsStore,
 ) -> Result<V2UploadStats, String> {
-    let Some(FfnSpec::ShortcutMoe(moe)) = &block.ffn else {
-        return Err(format!("block {} is not a ShortcutMoe block", block.block_idx));
-    };
+    let bytes = buf.span().bytes().checked_sub(base_offset).ok_or("V2 upload offset")?;
+    let (moe, _) = validate_v2_block_and_exp_meta(v2_plan, scan, block, bytes)?;
     let plan = &v2_plan.base;
-    let expanded = matches!(v2_plan.matrices, V2Matrices::Expanded { .. });
-    // TODO(rusty-bends-overhaul): the scan, selected layout and upload extent agree before any DMA.
-    if block.block_idx != plan.block_idx || scan.block_idx != plan.block_idx
-        || scan.experts.len() != plan.num_experts as usize
-        || base_offset.checked_add(v2_plan.total_bytes).is_none_or(|end| end > buf.span().bytes())
-    {
-        return Err("V2 upload block, scan or extent mismatch".into());
-    }
-    if expanded {
-        let packed = V2Fp8WeightsPlan::from_scan(plan, scan)?;
-        let derived = packed.expanded()?;
-        if derived.matrices != v2_plan.matrices || derived.total_bytes != v2_plan.total_bytes
-            || derived.w2_ovf_entries != v2_plan.w2_ovf_entries || derived.d_exp_live != v2_plan.d_exp_live
-        {
-            return Err("V2 expanded scan changed after admission".into());
-        }
-    }
     let sc_read = find_read(&block.residual, ResidualConsumer::ShortcutRoutedMoe)?;
     let sh_read = find_read(&block.residual, ResidualConsumer::SharedExpert)?;
     let wr = find_ffn_write(&block.residual)?;
@@ -434,27 +133,8 @@ pub fn upload_moe_block_weights_v2(
         }
     }
 
-    let desc = V2PoolUploadDesc {
-        num_experts: plan.num_experts,
-        expert_hidden_dim: plan.expert_hidden_dim,
-        latent_dim: plan.latent_dim,
-        d_exp_live: v2_plan.d_exp_live,
-        w1_total_tiles: v2_plan.w1_total_tiles,
-        w1_tiles_lo: v2_plan.w1_tiles_lo,
-        w2_pairs_lo: v2_plan.w2_pairs_lo,
-        w2_pairs_hi: v2_plan.w2_pairs_hi,
-        w2_ovf_entries: v2_plan.w2_ovf_entries,
-        has_ovf: v2_plan.has_ovf,
-        matrices: v2_plan.matrices,
-        w1_r1_scale: v2_plan.w1_r1_scale,
-        w2_r2_scale: v2_plan.w2_r2_scale,
-        w2_ovf_idx: v2_plan.w2_ovf_idx,
-        w2_ovf_meta: v2_plan.w2_ovf_meta,
-        w2_ovf_w: v2_plan.w2_ovf_w,
-        exp_meta: v2_plan.exp_meta,
-        saved_bytes: v2_plan.saved_bytes,
-    };
-    upload_v2_expert_pool(session, buf, base_offset, &desc, scan, moe, store)
+    let desc = V2PoolUploadDesc::from(v2_plan);
+    upload_v2_expert_pool(session, buf, base_offset, &desc, scan, moe, store, direct_load::packing::load_threads())
 }
 
 /// Uploads all dense/FP8 projections + V2 FP8-143 living-row compacted experts of one single-stream
@@ -467,6 +147,19 @@ pub fn upload_mtp_moe_weights_v2(
     scan: &MoeLiveScan,
     layer: &MtpLayerTensors,
     store: &SafetensorsStore,
+) -> Result<V2UploadStats, String> {
+    upload_mtp_v2_with_threads(session, buf, base_offset, v2_plan, scan, layer, store, direct_load::packing::load_threads())
+}
+
+pub(crate) fn upload_mtp_v2_with_threads(
+    session: &mut DagSession,
+    buf: ResidentBuffer,
+    base_offset: u64,
+    v2_plan: &V2Fp8MtpWeightsPlan,
+    scan: &MoeLiveScan,
+    layer: &MtpLayerTensors,
+    store: &SafetensorsStore,
+    threads: usize,
 ) -> Result<V2UploadStats, String> {
     let plan = &v2_plan.base;
     // TODO(rusty-bends-overhaul): MTP layer index, scan count, and upload extent agree before any DMA.
@@ -562,7 +255,7 @@ pub fn upload_mtp_moe_weights_v2(
         exp_meta: v2_plan.exp_meta,
         saved_bytes: v2_plan.saved_bytes,
     };
-    upload_v2_expert_pool(session, buf, base_offset, &desc, scan, &layer.moe, store)
+    upload_v2_expert_pool(session, buf, base_offset, &desc, scan, &layer.moe, store, threads)
 }
 
 /// Streams and packs all MoE weights of one single-stream MTP layer (`mtp_layers.{i}`).
@@ -871,4 +564,3 @@ pub(crate) fn upload_mxfp4_pool(
     }
     Ok(all_normal)
 }
-

@@ -23,8 +23,9 @@ use std::{
     borrow::Cow,
     collections::VecDeque,
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{channel, Receiver, Sender, TryRecvError},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -282,12 +283,142 @@ pub(crate) fn read(src: &[u8], out: &mut [u8]) {
 }
 
 type Fill<'env> = Box<dyn FnOnce(&mut [u8]) -> std::result::Result<(), String> + Send + 'env>;
+type Task<'env> = Box<dyn FnOnce() + Send + 'env>;
 
 struct Job<'env> {
     fill: Fill<'env>,
     bytes: usize,
     buffer: Buffer,
     done: Sender<Filled>,
+}
+
+struct WorkQueue<'env> {
+    pieces: VecDeque<Job<'env>>,
+    tasks: VecDeque<Task<'env>>,
+    closed: bool,
+}
+
+enum WorkItem<'env> {
+    Piece(Job<'env>),
+    Task(Task<'env>),
+}
+
+struct SharedQueue<'env> {
+    state: Mutex<WorkQueue<'env>>,
+    cv: Condvar,
+    aborted: AtomicBool,
+}
+
+impl<'env> SharedQueue<'env> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WorkQueue {
+                pieces: VecDeque::new(),
+                tasks: VecDeque::new(),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+            aborted: AtomicBool::new(false),
+        }
+    }
+
+    fn push_piece(&self, job: Job<'env>) -> std::result::Result<(), &'static str> {
+        let mut q = self.state.lock().map_err(|_| GONE)?;
+        if q.closed || self.aborted.load(Ordering::Acquire) {
+            return Err(GONE);
+        }
+        q.pieces.push_back(job);
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn push_task(&self, task: Task<'env>) -> std::result::Result<(), &'static str> {
+        let mut q = self.state.lock().map_err(|_| GONE)?;
+        if q.closed || self.aborted.load(Ordering::Acquire) {
+            return Err(GONE);
+        }
+        q.tasks.push_back(task);
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn close(&self, drop_queued_tasks: bool, abort_and_drop_pieces: bool) {
+        if abort_and_drop_pieces {
+            self.aborted.store(true, Ordering::Release);
+        }
+        let (dropped_tasks, dropped_pieces) = {
+            let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            q.closed = true;
+            let tasks = if drop_queued_tasks {
+                std::mem::take(&mut q.tasks)
+            } else {
+                VecDeque::new()
+            };
+            let pieces = if abort_and_drop_pieces {
+                std::mem::take(&mut q.pieces)
+            } else {
+                VecDeque::new()
+            };
+            self.cv.notify_all();
+            (tasks, pieces)
+        };
+        drop((dropped_tasks, dropped_pieces));
+    }
+}
+
+/// RAII unwind-safe shutdown guard installed inside [`thread::scope`] BEFORE the first worker
+/// thread is spawned. Guarantees parked workers are always woken and queued closures dropped
+/// even if a subsequent worker spawn fails or the producer panics inside `f(&pool)`.
+struct PoolCloseGuard<'a, 'env> {
+    queue: &'a SharedQueue<'env>,
+    /// `Some(drop_queued_tasks)` on normal return of `f(&pool)`; `None` on unwind or spawn error.
+    normal_drop_tasks: Option<bool>,
+}
+
+impl Drop for PoolCloseGuard<'_, '_> {
+    fn drop(&mut self) {
+        match self.normal_drop_tasks {
+            Some(drop_tasks) => self.queue.close(drop_tasks, false),
+            None => self.queue.close(true, true),
+        }
+    }
+}
+
+/// Handle to a batch of host compute tasks submitted onto a [`Pool`]'s shared worker set.
+/// Dropping the handle before [`Self::join`] cancels any unstarted queued tasks immediately.
+pub(crate) struct TaskGroup<T> {
+    receivers: Vec<Receiver<std::result::Result<T, String>>>,
+    cancelled: Arc<AtomicBool>,
+    done: bool,
+}
+
+impl<T> TaskGroup<T> {
+    pub(crate) fn join(mut self) -> std::result::Result<Vec<T>, String> {
+        let mut out = Vec::with_capacity(self.receivers.len());
+        for rx in &self.receivers {
+            match rx.recv() {
+                Ok(Ok(val)) => out.push(val),
+                Ok(Err(e)) => {
+                    self.cancelled.store(true, Ordering::Release);
+                    return Err(e);
+                }
+                Err(_) => {
+                    self.cancelled.store(true, Ordering::Release);
+                    return Err("a worker task ended before returning its result".into());
+                }
+            }
+        }
+        self.done = true;
+        Ok(out)
+    }
+}
+
+impl<T> Drop for TaskGroup<T> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.cancelled.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// A piece of the weight `name`: the bytes at `part` of its place `whole`.
@@ -312,40 +443,206 @@ const GONE: &str = "the weight upload ended early";
 impl Link {
     /// Runs `f` with the threads that make the weights it names. What the weights are made from
     /// has to outlive the call.
+    // TODO(rusty-bends-overhaul): at most `self.threads` worker threads execute fill and compute
+    // tasks simultaneously, every queued job/task closure drops before `pool` returns, and an
+    // unwind or partial worker spawn failure always closes the queue before `thread::scope` joins.
     pub(crate) fn pool<'env, R>(&self, f: impl FnOnce(&Pool<'_, 'env>) -> Result<R>) -> Result<R> {
-        let (jobs, queue) = channel::<Job<'env>>();
-        let queue = Mutex::new(queue);
+        self.pool_with_spawner(
+            |_idx, scope, task| {
+                thread::Builder::new()
+                    .spawn_scoped(scope, task)
+                    .map(|_| ())
+                    .map_err(|e| format!("failed to start weight packing worker: {e}").into())
+            },
+            f,
+        )
+    }
+
+    fn pool_with_spawner<'env, R>(
+        &self,
+        mut spawn_worker: impl for<'scope, 'q> FnMut(
+            usize,
+            &'scope thread::Scope<'scope, 'q>,
+            Box<dyn FnOnce() + Send + 'q>,
+        ) -> Result<()>,
+        f: impl FnOnce(&Pool<'_, 'env>) -> Result<R>,
+    ) -> Result<R> {
+        let queue = SharedQueue::<'env>::new();
         thread::scope(|s| {
-            for _ in 0..self.threads {
-                s.spawn(|| work(&queue));
+            // Install the RAII close guard BEFORE spawning the first worker so that a failure
+            // or panic during worker spawn or inside `f(&pool)` wakes already-started workers
+            // before `thread::scope` joins them.
+            let mut close_guard = PoolCloseGuard {
+                queue: &queue,
+                normal_drop_tasks: None,
+            };
+            for idx in 0..self.threads {
+                let q = &queue;
+                spawn_worker(idx, s, Box::new(move || work(q)))?;
             }
-            // (the threads end when the pool, their only sender, is gone)
-            let pool = Pool { link: self, jobs };
-            f(&pool)
+            let pool = Pool { link: self, queue: &queue };
+            let res = f(&pool);
+            close_guard.normal_drop_tasks = Some(res.is_err());
+            res
         })
     }
 }
 
-fn work(queue: &Mutex<Receiver<Job<'_>>>) {
+fn work(shared: &SharedQueue<'_>) {
     loop {
-        let Ok(Ok(job)) = queue.lock().map(|q| q.recv()) else { return };
-        let Job { fill, bytes, mut buffer, done } = job;
-        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fill(&mut buffer.bytes_mut()[..bytes])));
-        let made = made.unwrap_or_else(|_| Err("a thread that makes weights panicked".into()));
-        // (nobody waits for it once the upload has ended)
-        let _ = done.send(made.map(|()| buffer));
+        let item = {
+            let mut q = match shared.state.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            loop {
+                // Piece fills always run ahead of background compute tasks so PCIe DMA never
+                // starves behind CPU lookahead work.
+                if let Some(job) = q.pieces.pop_front() {
+                    break WorkItem::Piece(job);
+                }
+                if let Some(task) = q.tasks.pop_front() {
+                    break WorkItem::Task(task);
+                }
+                if q.closed {
+                    return;
+                }
+                q = match shared.cv.wait(q) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+        };
+        match item {
+            WorkItem::Piece(Job { fill, bytes, mut buffer, done }) => {
+                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    fill(&mut buffer.bytes_mut()[..bytes])
+                }));
+                let made = made.unwrap_or_else(|_| Err("a thread that makes weights panicked".into()));
+                if made.is_err() {
+                    shared.aborted.store(true, Ordering::Release);
+                }
+                if done.send(made.map(|()| buffer)).is_err() {
+                    shared.aborted.store(true, Ordering::Release);
+                }
+            }
+            WorkItem::Task(task) => {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+            }
+        }
     }
 }
 
 /// Names the weights of a load, in the order in which the card gets them.
 pub(crate) struct Pool<'p, 'env> {
     link: &'p Link,
-    jobs: Sender<Job<'env>>,
+    queue: &'p SharedQueue<'env>,
 }
 
 impl<'env> Pool<'_, 'env> {
-    fn piece(&self, name: &Arc<str>, whole: Span, at: u64, bytes: usize) -> Result<(Buffer, Sender<Filled>)> {
+    /// Worker thread budget (`--load-threads` / fair share) owned by this pool (`>= 1`).
+    pub(crate) fn threads(&self) -> usize {
+        self.link.threads.max(1)
+    }
+
+    /// Returns an error if the load was aborted (worker fill failure or owner disconnected) or
+    /// a stop signal was requested.
+    pub(crate) fn check_alive(&self) -> std::result::Result<(), String> {
         check_stop()?;
+        if self.queue.aborted.load(Ordering::Acquire) {
+            return Err(GONE.into());
+        }
+        Ok(())
+    }
+
+    /// Submits independent host compute tasks onto this pool's existing `self.threads` workers
+    /// (zero extra OS threads). Tasks run behind ready piece fills and stop promptly on cancel,
+    /// stop signal, or pool abort.
+    pub(crate) fn submit_tasks<T: Send + 'static>(
+        &self,
+        tasks: Vec<Box<dyn FnOnce() -> std::result::Result<T, String> + Send + 'env>>,
+    ) -> std::result::Result<TaskGroup<T>, String> {
+        self.check_alive()?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut receivers = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            let (tx, rx) = channel();
+            let cancelled_c = Arc::clone(&cancelled);
+            let run: Task<'env> = Box::new(move || {
+                if cancelled_c.load(Ordering::Acquire) {
+                    let _ = tx.send(Err(GONE.into()));
+                    return;
+                }
+                if let Err(e) = check_stop() {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
+                    .unwrap_or_else(|_| Err("a worker task panicked".into()));
+                if res.is_err() {
+                    cancelled_c.store(true, Ordering::Release);
+                }
+                let _ = tx.send(res);
+            });
+            if let Err(e) = self.queue.push_task(run) {
+                cancelled.store(true, Ordering::Release);
+                return Err(e.into());
+            }
+            receivers.push(rx);
+        }
+        Ok(TaskGroup {
+            receivers,
+            cancelled,
+            done: false,
+        })
+    }
+
+    /// Maps `items` across this pool's existing `self.threads` workers (bounded to at most
+    /// `self.threads` chunks; zero extra OS threads) and returns results in exact item order.
+    pub(crate) fn par_try_map<I, O>(
+        &self,
+        items: Vec<I>,
+        f: impl Fn(I) -> std::result::Result<O, String> + Send + Sync + 'env,
+    ) -> std::result::Result<Vec<O>, String>
+    where
+        I: Send + 'env,
+        O: Send + 'static,
+    {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let n = items.len();
+        let chunks = self.threads().min(n).max(1);
+        let per = n.div_ceil(chunks);
+        let f = Arc::new(f);
+        let mut iter = items.into_iter();
+        let mut tasks: Vec<Box<dyn FnOnce() -> std::result::Result<Vec<O>, String> + Send + 'env>> =
+            Vec::with_capacity(chunks);
+        for _ in 0..chunks {
+            let batch: Vec<I> = iter.by_ref().take(per).collect();
+            if batch.is_empty() {
+                break;
+            }
+            let f_c = Arc::clone(&f);
+            tasks.push(Box::new(move || {
+                let mut out = Vec::with_capacity(batch.len());
+                for item in batch {
+                    check_stop()?;
+                    out.push(f_c(item)?);
+                }
+                Ok(out)
+            }));
+        }
+        let parts = self.submit_tasks(tasks)?.join()?;
+        let mut out = Vec::with_capacity(n);
+        for part in parts {
+            out.extend(part);
+        }
+        Ok(out)
+    }
+
+    fn piece(&self, name: &Arc<str>, whole: Span, at: u64, bytes: usize) -> Result<(Buffer, Sender<Filled>)> {
+        self.check_alive()?;
         let mut buffer = self.link.free.recv().map_err(|_| GONE)?;
         if bytes > buffer.bytes().len() {
             buffer = Buffer::Long(vec![0; bytes], Box::new(buffer));
@@ -377,7 +674,7 @@ impl<'env> Pool<'_, 'env> {
             let (buffer, done) = self.piece(&name, dst, at as u64, bytes)?;
             let (name, fill) = (name.clone(), fill.clone());
             let fill = Box::new(move |out: &mut [u8]| fill(at, out).map_err(|e| format!("{name}: {e}")));
-            self.jobs.send(Job { fill, bytes, buffer, done }).map_err(|_| GONE)?;
+            self.queue.push_piece(Job { fill, bytes, buffer, done })?;
         }
         Ok(())
     }
@@ -447,6 +744,19 @@ pub(crate) fn run<R: Send>(
     produce: impl FnOnce(&Link) -> Result<R> + Send,
     send: impl FnMut(&Piece, &[u8]) -> Result<()>,
 ) -> Result<(R, Times)> {
+    run_with_chunk(threads, UPLOAD_CHUNK, produce, send)
+}
+
+/// Like [`run`] with an explicit buffer length `chunk` (e.g. `2 << 20` matching pinned buffers)
+/// and bounded buffer count (`threads + SPARE`) so tests exercise multi-piece offsets and
+/// backpressure identically to real pinned card uploads.
+#[cfg(test)]
+pub(crate) fn run_with_chunk<R: Send>(
+    threads: usize,
+    chunk: usize,
+    produce: impl FnOnce(&Link) -> Result<R> + Send,
+    send: impl FnMut(&Piece, &[u8]) -> Result<()>,
+) -> Result<(R, Times)> {
     struct Each<F>(F, Option<Buffer>);
     impl<F: FnMut(&Piece, &[u8]) -> Result<()>> Sink for Each<F> {
         fn send(&mut self, piece: Piece, buffer: Buffer) -> Result<()> {
@@ -458,7 +768,10 @@ pub(crate) fn run<R: Send>(
             Ok(self.1.take())
         }
     }
-    run_with(threads, heap(threads), produce, &mut Each(send, None))
+    let bufs = (0..threads + SPARE)
+        .map(|_| Buffer::Heap(vec![0u8; chunk]))
+        .collect();
+    run_with(threads, bufs, produce, &mut Each(send, None))
 }
 
 /// Buffers for `threads` threads that the session copies from.
@@ -906,5 +1219,349 @@ mod tests {
         // Per-card cgroup/cpuset (20 of 160 host CPUs per worker): do not divide twice by 4.
         assert_eq!(fair_thread_budget_with_host(20, 160, 4), 12);
         assert_eq!(fair_thread_budget_with_host(12, 160, 4), 9);
+    }
+
+    #[test]
+    fn pool_enforces_thread_cap_across_pieces_and_tasks() {
+        use std::time::Duration;
+        let chunk = 64 << 10;
+        for threads in [1usize, 2, 10] {
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let bump = |a: &AtomicUsize, p: &AtomicUsize| {
+                let now = a.fetch_add(1, Ordering::AcqRel) + 1;
+                p.fetch_max(now, Ordering::AcqRel);
+                thread::sleep(Duration::from_millis(1));
+                a.fetch_sub(1, Ordering::AcqRel);
+            };
+            let dst = place((8 * chunk) as u64);
+            let a_ref = Arc::clone(&active);
+            let p_ref = Arc::clone(&peak);
+            let mut got = vec![0u8; 8 * chunk];
+            let (sum, times) = run_with_chunk(
+                threads,
+                chunk,
+                move |link| {
+                    link.pool(|pool| {
+                        assert_eq!(pool.threads(), threads);
+                        let a1 = Arc::clone(&a_ref);
+                        let p1 = Arc::clone(&p_ref);
+                        let mapped = pool.par_try_map((0..24usize).collect(), move |i| {
+                            bump(&a1, &p1);
+                            Ok(i * 2)
+                        })?;
+                        let a2 = Arc::clone(&a_ref);
+                        let p2 = Arc::clone(&p_ref);
+                        let tasks: Vec<Box<dyn FnOnce() -> std::result::Result<usize, String> + Send>> =
+                            (0..16usize)
+                                .map(|i| {
+                                    let a = Arc::clone(&a2);
+                                    let p = Arc::clone(&p2);
+                                    Box::new(move || {
+                                        bump(&a, &p);
+                                        Ok(i)
+                                    }) as _
+                                })
+                                .collect();
+                        let bg = pool.submit_tasks(tasks)?;
+                        let a3 = Arc::clone(&a_ref);
+                        let p3 = Arc::clone(&p_ref);
+                        pool.pack("p", dst, 256, move |at, out| {
+                            bump(&a3, &p3);
+                            out.fill((at / chunk) as u8);
+                            Ok(())
+                        })?;
+                        let bg_vals = bg.join()?;
+                        Ok(mapped.iter().sum::<usize>() + bg_vals.iter().sum::<usize>())
+                    })
+                },
+                |piece, bytes| {
+                    let off = (piece.part.address() - dst.address()) as usize;
+                    got[off..off + bytes.len()].copy_from_slice(bytes);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(sum, (0..24).map(|i| i * 2).sum::<usize>() + (0..16).sum::<usize>());
+            assert_eq!(times.bytes, (8 * chunk) as u64);
+            assert_eq!(active.load(Ordering::Acquire), 0);
+            assert!(
+                peak.load(Ordering::Acquire) <= threads,
+                "threads={threads}: peak active workers {} exceeded cap",
+                peak.load(Ordering::Acquire)
+            );
+            if threads == 1 {
+                assert_eq!(peak.load(Ordering::Acquire), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_sink_backpressure_and_drain_preserve_reason_and_release_closures() {
+        struct DelayedFailSink {
+            in_flight: VecDeque<Buffer>,
+            fail_send_at: usize,
+            sent: usize,
+            max_in_flight: usize,
+        }
+        impl Sink for DelayedFailSink {
+            fn send(&mut self, _: Piece, buffer: Buffer) -> Result<()> {
+                self.sent += 1;
+                if self.sent == self.fail_send_at {
+                    return Err("upload refused".into());
+                }
+                self.in_flight.push_back(buffer);
+                Ok(())
+            }
+            fn back(&mut self, wait: bool) -> Result<Option<Buffer>> {
+                if wait || self.in_flight.len() >= self.max_in_flight {
+                    return Ok(self.in_flight.pop_front());
+                }
+                Ok(None)
+            }
+        }
+
+        let chunk = 64 << 10;
+        let dst = place((32 * chunk) as u64);
+        // Case 1: fill error under backpressure + drain failure appends secondary error.
+        let retained = Arc::new(AtomicUsize::new(0));
+        let mut sink = DelayedFailSink {
+            in_flight: VecDeque::new(),
+            fail_send_at: 999,
+            sent: 0,
+            max_in_flight: 3,
+        };
+        let bufs = (0..6).map(|_| Buffer::Heap(vec![0u8; chunk])).collect();
+        let ret_c = Arc::clone(&retained);
+        let done = run_with(
+            2,
+            bufs,
+            move |link| {
+                link.pool(|pool| {
+                    struct Guard(Arc<AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    ret_c.fetch_add(1, Ordering::AcqRel);
+                    let g = Arc::new(Guard(Arc::clone(&ret_c)));
+                    pool.pack("w", dst, 256, move |at, out| {
+                        let _keep = &g;
+                        if at == 4 * chunk {
+                            return Err("fill failed".into());
+                        }
+                        out.fill(1);
+                        Ok(())
+                    })
+                })
+            },
+            &mut sink,
+        );
+        let err = drained(done, || Err("dma hang".into())).unwrap_err().to_string();
+        assert!(err.starts_with("w: fill failed"), "{err}");
+        assert!(err.contains("its uploads did not drain: dma hang"), "{err}");
+        assert_eq!(retained.load(Ordering::Acquire), 0);
+
+        // Case 2: sink upload refusal with buffers outstanding releases all closures cleanly.
+        let retained2 = Arc::new(AtomicUsize::new(0));
+        let mut sink2 = DelayedFailSink {
+            in_flight: VecDeque::new(),
+            fail_send_at: 3,
+            sent: 0,
+            max_in_flight: 2,
+        };
+        let bufs2 = (0..6).map(|_| Buffer::Heap(vec![0u8; chunk])).collect();
+        let ret2_c = Arc::clone(&retained2);
+        let done2 = run_with(
+            2,
+            bufs2,
+            move |link| {
+                link.pool(|pool| {
+                    struct Guard(Arc<AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    ret2_c.fetch_add(1, Ordering::AcqRel);
+                    let g = Arc::new(Guard(Arc::clone(&ret2_c)));
+                    pool.pack("w", dst, 256, move |_, out| {
+                        let _keep = &g;
+                        out.fill(2);
+                        Ok(())
+                    })
+                })
+            },
+            &mut sink2,
+        );
+        let err2 = drained(done2, || Ok(())).unwrap_err().to_string();
+        assert_eq!(err2, "upload refused");
+        assert_eq!(retained2.load(Ordering::Acquire), 0);
+    }
+
+    /// Runs `f` on a helper thread with a hard deadline so a deadlocked Condvar/scope wait fails
+    /// deterministically instead of hanging the test runner.
+    fn run_with_deadline<T: Send + 'static>(
+        what: &str,
+        deadline: Duration,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = channel();
+        let h = thread::spawn(move || {
+            let out = f();
+            let _ = tx.send(out);
+        });
+        match rx.recv_timeout(deadline) {
+            Ok(val) => {
+                h.join().expect("deadline helper thread panicked");
+                val
+            }
+            Err(_) => panic!("{what}: timed out after {deadline:?} (deadlocked worker shutdown)"),
+        }
+    }
+
+    #[test]
+    fn producer_panic_after_submitted_piece_and_task_terminates_and_drains() {
+        let deadline = Duration::from_secs(5);
+        // 1. Non-Nemo consumer pattern (`pool.copy` + `pool.pack`) that panics after naming pieces.
+        let (err_msg, drain_ran, live_after) = run_with_deadline("non-nemo producer panic", deadline, || {
+            let chunk = 64 << 10;
+            let dst = place((6 * chunk) as u64);
+            let raw = vec![0x5Au8; 2 * chunk];
+            let retained = Arc::new(AtomicUsize::new(0));
+            let ret_c = Arc::clone(&retained);
+            let drained_flag = Arc::new(AtomicBool::new(false));
+            let df = Arc::clone(&drained_flag);
+            let done = run_with_chunk::<()>(
+                3,
+                chunk,
+                move |link| {
+                    link.pool(|pool| {
+                        struct Guard(Arc<AtomicUsize>);
+                        impl Drop for Guard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        ret_c.fetch_add(1, Ordering::AcqRel);
+                        let g = Arc::new(Guard(Arc::clone(&ret_c)));
+                        // Standard non-Nemo calls: copy + pack, then panic mid-load.
+                        pool.copy("emb", dst.subspan(0, (2 * chunk) as u64).unwrap(), raw)?;
+                        pool.pack(
+                            "proj",
+                            dst.subspan((2 * chunk) as u64, (4 * chunk) as u64).unwrap(),
+                            256,
+                            move |_, out| {
+                                let _keep = &g;
+                                out.fill(0x33);
+                                Ok(())
+                            },
+                        )?;
+                        let bg_g = Arc::new(Guard({
+                            ret_c.fetch_add(1, Ordering::AcqRel);
+                            Arc::clone(&ret_c)
+                        }));
+                        let _bg = pool.submit_tasks(vec![Box::new(move || {
+                            let _keep = &bg_g;
+                            thread::sleep(Duration::from_millis(5));
+                            Ok(())
+                        })])?;
+                        panic!("simulated producer panic after submitted pieces");
+                    })
+                },
+                |_, _| Ok(()),
+            );
+            let out = drained(done, || {
+                df.store(true, Ordering::Release);
+                Ok(())
+            });
+            (
+                out.unwrap_err().to_string(),
+                drained_flag.load(Ordering::Acquire),
+                retained.load(Ordering::Acquire),
+            )
+        });
+        assert_eq!(err_msg, "the thread that reads the weights panicked");
+        assert!(drain_ran, "owner never reached finish_uploads drain after producer panic");
+        assert_eq!(live_after, 0, "queued closures/Arcs leaked after producer panic");
+    }
+
+    #[test]
+    fn partial_worker_spawn_failure_wakes_started_workers_before_deadline() {
+        let deadline = Duration::from_secs(5);
+        for panic_on_spawn in [false, true] {
+            let label = if panic_on_spawn {
+                "partial worker spawn panic"
+            } else {
+                "partial worker spawn error"
+            };
+            let (err_msg, worker0_started, worker0_exited, drain_ran) =
+                run_with_deadline(label, deadline, move || {
+                    let chunk = 64 << 10;
+                    let w0_started = Arc::new(AtomicBool::new(false));
+                    let w0_exited = Arc::new(AtomicBool::new(false));
+                    let s_flag = Arc::clone(&w0_started);
+                    let e_flag = Arc::clone(&w0_exited);
+                    let drain_flag = Arc::new(AtomicBool::new(false));
+                    let d_flag = Arc::clone(&drain_flag);
+                    let done = run_with_chunk::<()>(
+                        3,
+                        chunk,
+                        move |link| {
+                            let (ready_tx, ready_rx) = channel::<()>();
+                            link.pool_with_spawner(
+                                |idx, scope, task| {
+                                    if idx == 0 {
+                                        let sf = Arc::clone(&s_flag);
+                                        let ef = Arc::clone(&e_flag);
+                                        let tx = ready_tx.clone();
+                                        thread::Builder::new()
+                                            .spawn_scoped(scope, move || {
+                                                sf.store(true, Ordering::Release);
+                                                let _ = tx.send(());
+                                                task();
+                                                ef.store(true, Ordering::Release);
+                                            })
+                                            .map(|_| ())
+                                            .map_err(|e| e.into())
+                                    } else {
+                                        // Ensure worker 0 is already running and parked on Condvar.
+                                        ready_rx
+                                            .recv_timeout(Duration::from_secs(2))
+                                            .expect("worker 0 did not start");
+                                        thread::sleep(Duration::from_millis(10));
+                                        if panic_on_spawn {
+                                            panic!("simulated thread spawn panic on worker {idx}");
+                                        } else {
+                                            Err(format!("EAGAIN spawning worker {idx}").into())
+                                        }
+                                    }
+                                },
+                                |_pool| Ok(()),
+                            )
+                        },
+                        |_, _| Ok(()),
+                    );
+                    let out = drained(done, || {
+                        d_flag.store(true, Ordering::Release);
+                        Ok(())
+                    });
+                    (
+                        out.unwrap_err().to_string(),
+                        w0_started.load(Ordering::Acquire),
+                        w0_exited.load(Ordering::Acquire),
+                        drain_flag.load(Ordering::Acquire),
+                    )
+                });
+            assert!(worker0_started, "{label}: worker 0 never started");
+            assert!(worker0_exited, "{label}: worker 0 never woke and exited");
+            assert!(drain_ran, "{label}: owner never reached finish_uploads drain");
+            if panic_on_spawn {
+                assert_eq!(err_msg, "the thread that reads the weights panicked");
+            } else {
+                assert_eq!(err_msg, "EAGAIN spawning worker 1");
+            }
+        }
     }
 }

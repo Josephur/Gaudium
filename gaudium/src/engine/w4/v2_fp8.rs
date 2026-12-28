@@ -1,5 +1,6 @@
 use super::live::{v2_w2_chunks_shift, V2_MAX_RELU2_DIM};
 use super::{extract_mxfp4_nibble, mxfp4_value_f32, NibbleOrder};
+use super::live::{build_interleaved_blk_masks, interleaved_blk_has_nz, v2_row_base_exp, INTERLEAVED_FULL_NZ_MASK};
 
 /// One 64-element exact FP32 overflow residual entry for `v2_comb_2row_gaudi2.o` (carries
 /// >10-octave `w2` blocks losslessly so 0 original weights are altered across all layers).
@@ -191,10 +192,13 @@ pub fn pack_mxfp4_v2_fp8_expert(
     let w2_pairs = (l_live4 / 2).max(2);
 
     // 1. Pack 4-aligned living w1 rows [256, rb1, tiles_w1], dist_shift [256, rs1, tiles_w1], R1 [256, tiles_w1].
+    //    Write directly into tiled `w1_codes_fp8` (zero transient `l_pad * d_lat` allocation);
+    //    blocks with `!blk_nz[b]` are skipped so all-zero blocks (including `-0.0` nibbles) stay 0.
+    // TODO(rusty-bends-overhaul): direct w1 packing writes the exact bit layout of tiled pairs `(2*i, 2*i+1)`
+    // with zero-block nibbles cleared to 0, identical to two-pass packing via `row_codes`.
     let mut w1_codes_fp8 = vec![0u8; 256 * rb1 * tiles_w1];
     let mut w1_dshifts = vec![0xFFu8; 256 * rs1 * tiles_w1];
     let mut w1_r1_scale = vec![0x3F80u16; 256 * tiles_w1];
-    let mut row_codes = vec![0u8; l_pad * d_lat];
     let mut blk_nz = vec![false; rs1];
 
     for (r_new, &col_opt) in aligned_cols.iter().enumerate() {
@@ -204,34 +208,26 @@ pub fn pack_mxfp4_v2_fp8_expert(
         let srow = &w1_s[r_orig * rs1..(r_orig + 1) * rs1];
         let wrow = &w1_c[r_orig * rb1..(r_orig + 1) * rb1];
         let mut max_s = 0u8;
+        let mut row_has_nz = false;
         for b in 0..rs1 {
-            let mut has_nz = false;
-            match order {
+            let has_nz = match order {
                 NibbleOrder::Interleaved => {
-                    for jj in 0..16 {
-                        if (wrow[b * 16 + jj] & 0x77) != 0 {
-                            has_nz = true;
-                            break;
-                        }
-                    }
+                    interleaved_blk_has_nz(&wrow[b * 16..(b + 1) * 16], INTERLEAVED_FULL_NZ_MASK)
                 }
-                NibbleOrder::SplitHalf => {
-                    for jj in 0..32 {
-                        if (extract_mxfp4_nibble(wrow, 32 * b + jj, order) & 7) != 0 {
-                            has_nz = true;
-                            break;
-                        }
-                    }
-                }
-            }
+                NibbleOrder::SplitHalf => (0..32)
+                    .any(|jj| (extract_mxfp4_nibble(wrow, 32 * b + jj, order) & 7) != 0),
+            };
             blk_nz[b] = has_nz;
             if has_nz {
+                row_has_nz = true;
                 max_s = max_s.max(srow[b]);
             }
         }
-        let e_base = if max_s == 0 { 127 } else { max_s.saturating_sub(5) };
+        let e_base = v2_row_base_exp(row_has_nz, max_s);
         let ti = r_new / 256;
         let rl = r_new % 256;
+        let pair_i = rl >> 1;
+        let nib_shift = (rl & 1) << 2;
         w1_r1_scale[ti * 256 + rl] = u16::from(e_base) << 7;
         for b in 0..rs1 {
             if !blk_nz[b] {
@@ -245,25 +241,27 @@ pub fn pack_mxfp4_v2_fp8_expert(
                 ));
             }
             w1_dshifts[(ti * rs1 + b) * 256 + rl] = ((5 - d) << 3) as u8;
-            for jj in 0..32 {
-                let k = 32 * b + jj;
-                row_codes[r_new * d_lat + k] = extract_mxfp4_nibble(wrow, k, order);
-            }
-        }
-    }
-    for ti in 0..tiles_w1 {
-        let r0 = ti * 256;
-        for kp in 0..rb1 {
-            let k0 = 2 * kp;
-            let k1 = k0 + 1;
-            let base = (ti * rb1 + kp) * 256;
-            for i in 0..128 {
-                let lo0 = row_codes[(r0 + 2 * i) * d_lat + k0];
-                let hi0 = row_codes[(r0 + 2 * i + 1) * d_lat + k0];
-                w1_codes_fp8[base + i] = lo0 | (hi0 << 4);
-                let lo1 = row_codes[(r0 + 2 * i) * d_lat + k1];
-                let hi1 = row_codes[(r0 + 2 * i + 1) * d_lat + k1];
-                w1_codes_fp8[base + 128 + i] = lo1 | (hi1 << 4);
+            let kp0 = b * 16;
+            match order {
+                NibbleOrder::Interleaved => {
+                    for jj in 0..16 {
+                        let kp = kp0 + jj;
+                        let byte = wrow[kp];
+                        let base = (ti * rb1 + kp) * 256;
+                        w1_codes_fp8[base + pair_i] |= (byte & 0x0F) << nib_shift;
+                        w1_codes_fp8[base + 128 + pair_i] |= (byte >> 4) << nib_shift;
+                    }
+                }
+                NibbleOrder::SplitHalf => {
+                    for jj in 0..16 {
+                        let kp = kp0 + jj;
+                        let n0 = extract_mxfp4_nibble(wrow, 2 * kp, order);
+                        let n1 = extract_mxfp4_nibble(wrow, 2 * kp + 1, order);
+                        let base = (ti * rb1 + kp) * 256;
+                        w1_codes_fp8[base + pair_i] |= n0 << nib_shift;
+                        w1_codes_fp8[base + 128 + pair_i] |= n1 << nib_shift;
+                    }
+                }
             }
         }
     }
@@ -277,30 +275,41 @@ pub fn pack_mxfp4_v2_fp8_expert(
     let mut w2_ovf_blks = 0usize;
     let mut is_ovf = vec![false; d_lat * rs2];
     let mut row_blk_nz = vec![false; rs2];
+    let blk_masks = if order == NibbleOrder::Interleaved {
+        build_interleaved_blk_masks(&blk_cols)
+    } else {
+        Vec::new()
+    };
 
     for n in 0..d_lat {
         let srow = &w2_s[n * rs2..(n + 1) * rs2];
         let wrow = &w2_c[n * rb2..(n + 1) * rb2];
         let mut max_s = 0u8;
+        let mut row_has_nz = false;
         for b in 0..rs2 {
-            let cols = &blk_cols[b];
-            if cols.is_empty() {
-                row_blk_nz[b] = false;
-                continue;
-            }
-            let mut has_nz = false;
-            for &orig_j in cols {
-                if (extract_mxfp4_nibble(wrow, orig_j, order) & 7) != 0 {
-                    has_nz = true;
-                    break;
+            let has_nz = if order == NibbleOrder::Interleaved {
+                let m = blk_masks[b];
+                if (m[0] | m[1]) == 0 {
+                    false
+                } else {
+                    interleaved_blk_has_nz(&wrow[b * 16..(b + 1) * 16], m)
                 }
-            }
+            } else {
+                let cols = &blk_cols[b];
+                if cols.is_empty() {
+                    false
+                } else {
+                    cols.iter()
+                        .any(|&orig_j| (extract_mxfp4_nibble(wrow, orig_j, order) & 7) != 0)
+                }
+            };
             row_blk_nz[b] = has_nz;
             if has_nz {
+                row_has_nz = true;
                 max_s = max_s.max(srow[b]);
             }
         }
-        let e_base = if max_s == 0 { 127 } else { max_s.saturating_sub(5) };
+        let e_base = v2_row_base_exp(row_has_nz, max_s);
         w2_r2_scale[n] = u16::from(e_base) << 7;
         let tq = n / 256;
         let rl = n % 256;
@@ -352,42 +361,73 @@ pub fn pack_mxfp4_v2_fp8_expert(
             }
         }
     }
-    for kp in 0..(l_live4 / 2) {
-        let col0 = aligned_cols[2 * kp];
-        let col1 = aligned_cols[2 * kp + 1];
-        for tq in 0..tiles2 {
-            let n0 = tq * 256;
-            let dst_base = (tq * w2_pairs + kp) * 256;
+    // L1-tiled row-major transpose into `w2_codes_live`: keeps both source rows (`row_even`/`row_odd`)
+    // and destination 64-pair tile (`64 * 256 = 16 KiB`) hot in L1 cache while preserving exact
+    // byte-for-byte layout and overflow zeroing.
+    // TODO(rusty-bends-overhaul): tiled row-major w2 pack writes every (tq, kp, i) entry identically
+    // to column-major nibble extraction, zeroing any block marked in `is_ovf`.
+    const KP_TILE: usize = 64;
+    let n_kp = l_live4 / 2;
+    let has_any_ovf = w2_ovf_blks > 0;
+    for tq in 0..tiles2 {
+        let n0 = tq * 256;
+        let tq_dst_base = tq * w2_pairs * 256;
+        for kp0 in (0..n_kp).step_by(KP_TILE) {
+            let kp1 = (kp0 + KP_TILE).min(n_kp);
             for i in 0..128 {
                 let r_even = n0 + 2 * i;
                 let r_odd = r_even + 1;
-                if let Some(j0) = col0 {
-                    let b0 = j0 / 32;
-                    let c_lo = if !is_ovf[r_even * rs2 + b0] {
-                        extract_mxfp4_nibble(&w2_c[r_even * rb2..(r_even + 1) * rb2], j0, order)
-                    } else {
-                        0
-                    };
-                    let c_hi = if !is_ovf[r_odd * rs2 + b0] {
-                        extract_mxfp4_nibble(&w2_c[r_odd * rb2..(r_odd + 1) * rb2], j0, order)
-                    } else {
-                        0
-                    };
-                    w2_codes_live[dst_base + i] = c_lo | (c_hi << 4);
-                }
-                if let Some(j1) = col1 {
-                    let b1 = j1 / 32;
-                    let c_lo = if !is_ovf[r_even * rs2 + b1] {
-                        extract_mxfp4_nibble(&w2_c[r_even * rb2..(r_even + 1) * rb2], j1, order)
-                    } else {
-                        0
-                    };
-                    let c_hi = if !is_ovf[r_odd * rs2 + b1] {
-                        extract_mxfp4_nibble(&w2_c[r_odd * rb2..(r_odd + 1) * rb2], j1, order)
-                    } else {
-                        0
-                    };
-                    w2_codes_live[dst_base + 128 + i] = c_lo | (c_hi << 4);
+                let row_even = &w2_c[r_even * rb2..(r_even + 1) * rb2];
+                let row_odd = &w2_c[r_odd * rb2..(r_odd + 1) * rb2];
+                let ovf_even = &is_ovf[r_even * rs2..(r_even + 1) * rs2];
+                let ovf_odd = &is_ovf[r_odd * rs2..(r_odd + 1) * rs2];
+                for kp in kp0..kp1 {
+                    let col0 = aligned_cols[2 * kp];
+                    let col1 = aligned_cols[2 * kp + 1];
+                    let dst_base = tq_dst_base + kp * 256;
+                    if order == NibbleOrder::Interleaved {
+                        if let (Some(j0), Some(j1)) = (col0, col1) {
+                            if (j0 & 1) == 0 && j1 == j0 + 1 {
+                                let b = j0 >> 5;
+                                if !has_any_ovf || (!ovf_even[b] && !ovf_odd[b]) {
+                                    let m = j0 >> 1;
+                                    let ev = row_even[m];
+                                    let od = row_odd[m];
+                                    w2_codes_live[dst_base + i] = (ev & 0x0F) | ((od & 0x0F) << 4);
+                                    w2_codes_live[dst_base + 128 + i] = (ev >> 4) | (od & 0xF0);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(j0) = col0 {
+                        let b0 = j0 / 32;
+                        let c_lo = if !has_any_ovf || !ovf_even[b0] {
+                            extract_mxfp4_nibble(row_even, j0, order)
+                        } else {
+                            0
+                        };
+                        let c_hi = if !has_any_ovf || !ovf_odd[b0] {
+                            extract_mxfp4_nibble(row_odd, j0, order)
+                        } else {
+                            0
+                        };
+                        w2_codes_live[dst_base + i] = c_lo | (c_hi << 4);
+                    }
+                    if let Some(j1) = col1 {
+                        let b1 = j1 / 32;
+                        let c_lo = if !has_any_ovf || !ovf_even[b1] {
+                            extract_mxfp4_nibble(row_even, j1, order)
+                        } else {
+                            0
+                        };
+                        let c_hi = if !has_any_ovf || !ovf_odd[b1] {
+                            extract_mxfp4_nibble(row_odd, j1, order)
+                        } else {
+                            0
+                        };
+                        w2_codes_live[dst_base + 128 + i] = c_lo | (c_hi << 4);
+                    }
                 }
             }
         }

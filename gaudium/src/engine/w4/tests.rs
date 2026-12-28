@@ -1,3 +1,4 @@
+use super::live::v2_row_base_exp;
 use super::*;
 use crate::gguf::{dequant::decode_blocks, types::GgmlType};
 
@@ -609,4 +610,476 @@ fn mxfp4_v2_fp8_pack_reconstructs_weights_exactly() {
     assert!(pack_mxfp4_v2_fp8_expert(
         &[], &[], &[], &[], 8448, 256, &[], NibbleOrder::Interleaved,
     ).is_err());
+}
+
+#[test]
+fn mxfp4_v2_fp8_fast_pack_matches_naive_reference_all_edge_cases() {
+    // Exercises full-live blocks, partial blocks (1, 3, 4, 7, 17, 31 live cols), dead blocks,
+    // `-0.0` (0x8) nibbles in all-zero blocks with stale high scales, multi-block w2 overflows
+    // crossing 64-col `q` boundaries, and both Interleaved and SplitHalf nibble orders.
+    let (d_exp, d_lat) = (512usize, 512usize);
+    let (rb1, rs1) = (d_lat / 2, d_lat / 32);
+    let (rb2, rs2) = (d_exp / 2, d_exp / 32);
+
+    let pack_nib = |buf: &mut [u8], row: usize, cols: usize, j: usize, nib: u8, order: NibbleOrder| {
+        let rb = cols / 2;
+        match order {
+            NibbleOrder::Interleaved => {
+                let b = &mut buf[row * rb + (j >> 1)];
+                if (j & 1) == 0 {
+                    *b = (*b & 0xF0) | (nib & 0x0F);
+                } else {
+                    *b = (*b & 0x0F) | ((nib & 0x0F) << 4);
+                }
+            }
+            NibbleOrder::SplitHalf => {
+                let b_idx = j / 32;
+                let off = j % 32;
+                let b = &mut buf[row * rb + b_idx * 16 + (off % 16)];
+                if off < 16 {
+                    *b = (*b & 0xF0) | (nib & 0x0F);
+                } else {
+                    *b = (*b & 0x0F) | ((nib & 0x0F) << 4);
+                }
+            }
+        }
+    };
+
+    for order in [NibbleOrder::Interleaved, NibbleOrder::SplitHalf] {
+        let mut w1_c = vec![0u8; d_exp * rb1];
+        let mut w1_s = vec![120u8; d_exp * rs1];
+        let mut w2_c = vec![0u8; d_lat * rb2];
+        let mut w2_s = vec![120u8; d_lat * rs2];
+
+        // Sparse live pattern per 32-block: [32, 1, 0, 3, 4, 7, 17, 31, 0, 16, ...]
+        let counts = [32usize, 1, 0, 3, 4, 7, 17, 31, 0, 16, 2, 32, 0, 5, 0, 9];
+        let mut expected_live = Vec::new();
+        for (b, &cnt) in counts.iter().enumerate() {
+            for off in 0..cnt {
+                // Spread odd/even indices inside partial blocks.
+                let j = b * 32 + if cnt == 32 { off } else { (off * 3 + 1) % 32 };
+                if !expected_live.contains(&(j as u16)) {
+                    expected_live.push(j as u16);
+                }
+            }
+        }
+        expected_live.sort_unstable();
+
+        // Put `-0.0` (0x8) nibbles in dead rows & zero blocks with stale high scales (140).
+        for j in 0..d_exp {
+            for k in 0..d_lat {
+                pack_nib(&mut w1_c, j, d_lat, k, 0x8, order);
+            }
+            for b in 0..rs1 {
+                w1_s[j * rs1 + b] = 140;
+            }
+        }
+        for n in 0..d_lat {
+            for j in 0..d_exp {
+                pack_nib(&mut w2_c, n, d_exp, j, 0x8, order);
+            }
+            for b in 0..rs2 {
+                w2_s[n * rs2 + b] = 140;
+            }
+        }
+
+        // Populate real non-zero weights on expected_live channels.
+        for (idx, &j_u16) in expected_live.iter().enumerate() {
+            let j = j_u16 as usize;
+            for b in 0..rs1 {
+                w1_s[j * rs1 + b] = if b == (idx % rs1) {
+                    140 // stale scale on an all-(-0.0) block!
+                } else {
+                    114 + ((j + b) % 10) as u8
+                };
+                if b == (idx % rs1) {
+                    continue;
+                }
+                for in_b in 0..32 {
+                    let k = b * 32 + in_b;
+                    let nib = (((j * 3 + k * 5) % 15) + 1) as u8;
+                    pack_nib(&mut w1_c, j, d_lat, k, nib, order);
+                }
+            }
+            for n in 0..d_lat {
+                let nib = (((n * 7 + j * 11) % 15) + 1) as u8;
+                pack_nib(&mut w2_c, n, d_exp, j, nib, order);
+            }
+        }
+        for n in 0..d_lat {
+            for b in 0..rs2 {
+                // Create several >10-octave w2 overflow blocks including consecutive rows & blocks.
+                w2_s[n * rs2 + b] = if (n == 4 || n == 5 || n == 257) && (b == 0 || b == 6 || b == 7) {
+                    105
+                } else {
+                    116 + ((n + b) % 9) as u8
+                };
+            }
+        }
+
+        let scan = scan_mxfp4_live_expert(&w1_c, &w1_s, &w2_c, &w2_s, d_exp, d_lat, order).unwrap();
+        assert_eq!(scan.live_j, expected_live, "live_j mismatch for {order:?}");
+        let packed = pack_mxfp4_v2_fp8_expert(
+            &w1_c, &w1_s, &w2_c, &w2_s, d_exp, d_lat, &scan.live_j, order,
+        )
+        .unwrap();
+        assert_eq!(packed.l_live4, scan.l_live4);
+        let packed_ovf: u32 = packed.w2_ovf_by_c128.iter().map(|v| v.len() as u32).sum();
+        assert_eq!(packed_ovf, scan.w2_ovf_entries);
+        assert!(packed_ovf >= 6, "expected multiple overflow entries, got {packed_ovf}");
+
+        // Independent byte-for-byte check of `w1_codes_fp8` zero-block clearing (`-0.0 -> 0`)
+        // and exact reconstruction of every live w1 and w2 weight.
+        let (exp_w1, exp_w2) = packed.expand_kn().unwrap();
+        let l_pad = packed.l_pad as usize;
+        let mut aligned_cols: Vec<Option<usize>> = Vec::new();
+        for b in 0..rs2 {
+            let cols: Vec<usize> = scan.live_j.iter().map(|&x| x as usize).filter(|&j| j / 32 == b).collect();
+            if !cols.is_empty() {
+                let aligned = cols.len().div_ceil(4) * 4;
+                for &j in &cols {
+                    aligned_cols.push(Some(j));
+                }
+                for _ in cols.len()..aligned {
+                    aligned_cols.push(None);
+                }
+            }
+        }
+        assert_eq!(aligned_cols.len(), packed.l_live4 as usize);
+        for (r_new, col_opt) in aligned_cols.iter().enumerate() {
+            let ti = r_new / 256;
+            let rl = r_new % 256;
+            let r1 = f32::from_bits(u32::from(packed.w1_r1_scale[ti * 256 + rl]) << 16);
+            for k in 0..d_lat {
+                let got_w1 = crate::fp8::e4m3_to_f32(exp_w1[k * l_pad + r_new]) * r1;
+                let r2 = f32::from_bits(u32::from(packed.w2_r2_scale[k]) << 16);
+                let res: f32 = packed.w2_ovf_by_c128[k / 128]
+                    .iter()
+                    .filter(|v| v.local_n == (k % 128) as i32 && v.ti * 4 + v.q == (r_new / 64) as i32)
+                    .map(|v| v.w64[r_new % 64])
+                    .sum();
+                let got_w2 = crate::fp8::e4m3_to_f32(exp_w2[r_new * d_lat + k]) * r2 + res;
+                match *col_opt {
+                    None => {
+                        assert_eq!(got_w1, 0.0, "{order:?} pad row w1 non-zero");
+                        assert_eq!(got_w2, 0.0, "{order:?} pad col w2 non-zero");
+                    }
+                    Some(r_orig) => {
+                        let c1 = extract_mxfp4_nibble(&w1_c[r_orig * rb1..(r_orig + 1) * rb1], k, order);
+                        let want_w1 = mxfp4_value_f32(c1, w1_s[r_orig * rs1 + k / 32]);
+                        assert_eq!(got_w1, want_w1, "{order:?} w1 r_new={r_new} k={k}");
+                        // Verify zero-blocks have raw code nibble 0 (not `-0.0` = 8).
+                        if packed.w1_dshifts[(ti * rs1 + k / 32) * 256 + rl] == 0xFF {
+                            let raw_b = packed.w1_codes_fp8[(ti * rb1 + (k >> 1)) * 256 + 128 * (k & 1) + (rl >> 1)];
+                            let raw_n = (raw_b >> (4 * (rl & 1))) & 15;
+                            assert_eq!(raw_n, 0, "{order:?} stale -0.0 nibble not cleared");
+                        }
+                        let c2 = extract_mxfp4_nibble(&w2_c[k * rb2..(k + 1) * rb2], r_orig, order);
+                        let want_w2 = mxfp4_value_f32(c2, w2_s[k * rs2 + r_orig / 32]);
+                        assert_eq!(got_w2, want_w2, "{order:?} w2 r_new={r_new} k={k}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Independent host reference proof for V2 FP8-143 low UE8M0 scales (`0..=6`), both nibble
+/// orders, both `w1` and `w2`, normal-scale invariance (`max_s >= 6`), empty-row `e_base=127`,
+/// `d = -5` vs `d = -6` boundary overflow, and scale `255` refusal.
+#[test]
+fn v2_low_scales_zero_through_six_reconstruct_bit_exact_both_orders() {
+    // 1. Exact normal-scale invariance: max_s >= 6 is bit-identical to max_s.saturating_sub(5),
+    //    while max_s in 0..=5 pins e_base = 1 (R = 0x0080 = 2^-126, never 0x0000).
+    assert_eq!(v2_row_base_exp(false, 0), 127);
+    assert_eq!(v2_row_base_exp(false, 254), 127);
+    for s in 0..=5u8 {
+        assert_eq!(v2_row_base_exp(true, s), 1, "live row max_s={s} must use e_base=1");
+    }
+    for s in 6..=254u8 {
+        assert_eq!(v2_row_base_exp(true, s), s - 5, "normal scale invariance broken at {s}");
+    }
+
+    let (d_exp, d_lat) = (256usize, 256usize);
+    let (rb1, rs1) = (d_lat / 2, d_lat / 32);
+    let (rb2, rs2) = (d_exp / 2, d_exp / 32);
+
+    let pack_nib = |buf: &mut [u8], row: usize, cols: usize, j: usize, nib: u8, order: NibbleOrder| {
+        let rb = cols / 2;
+        match order {
+            NibbleOrder::Interleaved => {
+                let b = &mut buf[row * rb + (j >> 1)];
+                if (j & 1) == 0 {
+                    *b = (*b & 0xF0) | (nib & 0x0F);
+                } else {
+                    *b = (*b & 0x0F) | ((nib & 0x0F) << 4);
+                }
+            }
+            NibbleOrder::SplitHalf => {
+                let b_idx = j / 32;
+                let off = j % 32;
+                let b = &mut buf[row * rb + b_idx * 16 + (off % 16)];
+                if off < 16 {
+                    *b = (*b & 0xF0) | (nib & 0x0F);
+                } else {
+                    *b = (*b & 0x0F) | ((nib & 0x0F) << 4);
+                }
+            }
+        }
+    };
+
+    for order in [NibbleOrder::Interleaved, NibbleOrder::SplitHalf] {
+        // Case A: live rows spanning max_s in 0..=6 across all 16 E2M1 codes, including:
+        //   - single-nonzero w1 row at scale=0 (code=1 -> 0.5 * 2^-127 = 2^-128)
+        //   - single-nonzero w2 row at scale=0 (must NOT be misclassified as empty / overflow)
+        //   - normal-flagged low scales 2..=5 (code=2 * scale=2 = 2^-125 must NOT become 0!)
+        //   - truly empty rows with -0.0 (0x8) nibbles and stale scales 0, 2, 127, 254
+        //   - exact boundary d = -5 (max_s=10, min_s=0 -> 0 overflow)
+        let mut w1_c = vec![0u8; d_exp * rb1];
+        let mut w1_s = vec![2u8; d_exp * rs1];
+        let mut w2_c = vec![0u8; d_lat * rb2];
+        let mut w2_s = vec![2u8; d_lat * rs2];
+
+        // Live channels: 0..64 (2 full 32-blocks) + 64..96 (3rd 32-block -> crosses q=0/1 at col 64!).
+        let live_cols: Vec<usize> = (0..96).collect();
+
+        // Put -0.0 nibbles with stale scales in empty rows of w2 (rows 20..24) to verify
+        // empty-row detection ignores -0.0 and retains e_base=127 (using <=252 so finite scan
+        // keeps exact live_cols; scale 254 is tested directly via v2_row_base_exp above).
+        let stale_scales = [0u8, 2, 127, 252];
+        for (i, &st) in stale_scales.iter().enumerate() {
+            let n = 20 + i;
+            for j in 0..d_exp {
+                pack_nib(&mut w2_c, n, d_exp, j, 0x8, order);
+            }
+            for b in 0..rs2 {
+                w2_s[n * rs2 + b] = st;
+            }
+        }
+
+        // Populate live w1 rows:
+        //   j=0..=6: all 16 codes with max_s = j as u8 (block 0..=j has scales 0..=j)
+        //   j=7: single nonzero (code=1, scale=0) with remaining blocks all -0.0 and stale scale 127
+        //   j=8: exact boundary d=-5 (block 0 scale=0, block 1 scale=10 -> e_base=5, 0 err!)
+        //   j=9..96: normal-flagged low scale=2, code=2 (1.0 * 2^-125 = 2^-125)
+        for &j in &live_cols {
+            match j {
+                0..=6 => {
+                    let max_s = j as u8;
+                    for b in 0..rs1 {
+                        w1_s[j * rs1 + b] = (b as u8).min(max_s);
+                    }
+                    for k in 0..d_lat {
+                        let code = (k & 15) as u8;
+                        pack_nib(&mut w1_c, j, d_lat, k, code, order);
+                    }
+                }
+                7 => {
+                    for b in 0..rs1 {
+                        w1_s[j * rs1 + b] = if b == 0 { 0 } else { 127 };
+                    }
+                    for k in 0..d_lat {
+                        pack_nib(&mut w1_c, j, d_lat, k, 0x8, order);
+                    }
+                    pack_nib(&mut w1_c, j, d_lat, 3, 1, order); // 0.5 * 2^-127 = 2^-128
+                }
+                8 => {
+                    for b in 0..rs1 {
+                        w1_s[j * rs1 + b] = if b == 0 { 0 } else { 10 };
+                    }
+                    pack_nib(&mut w1_c, j, d_lat, 0, 5, order); // -? +3.0 * 2^-127
+                    pack_nib(&mut w1_c, j, d_lat, 32, 2, order); // 1.0 * 2^-117
+                }
+                _ => {
+                    for b in 0..rs1 {
+                        w1_s[j * rs1 + b] = 2;
+                    }
+                    pack_nib(&mut w1_c, j, d_lat, 0, 2, order); // 1.0 * 2^-125
+                }
+            }
+        }
+
+        // Populate live w2 rows:
+        //   n=0..=6: all 16 codes across live_cols with max_s = n as u8
+        //   n=7: single nonzero at (n=7, j=0) with code=1, scale=0; all other blocks -0.0 stale 127
+        //   n=8: exact boundary d=-5 (block 0 scale=0, block 1 scale=10 -> 0 overflow)
+        //   n=9: normal-flagged scale=2, code=2 on every live col -> 2^-125
+        for n in 0..=6 {
+            let max_s = n as u8;
+            for b in 0..rs2 {
+                w2_s[n * rs2 + b] = (b as u8).min(max_s);
+            }
+            for &j in &live_cols {
+                pack_nib(&mut w2_c, n, d_exp, j, (j & 15) as u8, order);
+            }
+        }
+        for b in 0..rs2 {
+            w2_s[7 * rs2 + b] = if b == 0 { 0 } else { 127 };
+        }
+        for j in 0..d_exp {
+            pack_nib(&mut w2_c, 7, d_exp, j, 0x8, order);
+        }
+        pack_nib(&mut w2_c, 7, d_exp, 0, 1, order); // single nonzero at scale=0!
+
+        for b in 0..rs2 {
+            w2_s[8 * rs2 + b] = if b == 0 { 0 } else { 10 };
+        }
+        pack_nib(&mut w2_c, 8, d_exp, 0, 7, order); // 6.0 * 2^-127
+        pack_nib(&mut w2_c, 8, d_exp, 32, 3, order); // 1.5 * 2^-117
+
+        for b in 0..rs2 {
+            w2_s[9 * rs2 + b] = 2;
+        }
+        for &j in &live_cols {
+            pack_nib(&mut w2_c, 9, d_exp, j, 2, order); // code=2 * scale=2 = 2^-125
+        }
+
+        let scan = scan_mxfp4_live_expert(&w1_c, &w1_s, &w2_c, &w2_s, d_exp, d_lat, order).unwrap();
+        assert_eq!(scan.live_j.len(), live_cols.len(), "{order:?} live_j len");
+        assert_eq!(scan.w2_ovf_entries, 0, "{order:?} Case A must have 0 scan overflow");
+
+        let packed = pack_mxfp4_v2_fp8_expert(
+            &w1_c, &w1_s, &w2_c, &w2_s, d_exp, d_lat, &scan.live_j, order,
+        )
+        .unwrap();
+        assert_eq!(packed.w2_ovf_blks, 0, "{order:?} Case A must have 0 packed overflow blocks");
+        let packed_ovf: u32 = packed.w2_ovf_by_c128.iter().map(|v| v.len() as u32).sum();
+        assert_eq!(packed_ovf, 0, "{order:?} Case A must have 0 packed overflow entries");
+
+        // Check R1 and R2 BF16 scales directly:
+        for r in 0..=7usize {
+            assert_eq!(packed.w1_r1_scale[r], 0x0080, "{order:?} w1 row {r} R1 must be 2^-126");
+            assert_eq!(packed.w2_r2_scale[r], 0x0080, "{order:?} w2 row {r} R2 must be 2^-126");
+        }
+        assert_eq!(packed.w1_r1_scale[8], 5u16 << 7, "{order:?} w1 d=-5 boundary R1");
+        assert_eq!(packed.w2_r2_scale[8], 5u16 << 7, "{order:?} w2 d=-5 boundary R2");
+        assert_eq!(packed.w1_r1_scale[9], 0x0080, "{order:?} w1 scale=2 R1 must be 2^-126");
+        assert_eq!(packed.w2_r2_scale[9], 0x0080, "{order:?} w2 scale=2 R2 must be 2^-126");
+        for n in 20..24 {
+            assert_eq!(packed.w2_r2_scale[n], 0x3F80, "{order:?} empty w2 row {n} must keep R2=1.0");
+        }
+
+        // Bit-exact reconstruction of every live w1 and w2 weight via expand_kn()!
+        let (exp_w1, exp_w2) = packed.expand_kn().unwrap();
+        let l_pad = packed.l_pad as usize;
+        for (r_new, &j_u16) in scan.live_j.iter().enumerate() {
+            let r_orig = j_u16 as usize;
+            let r1 = f32::from_bits(u32::from(packed.w1_r1_scale[r_new]) << 16);
+            for k in 0..d_lat {
+                let got_w1 = crate::fp8::e4m3_to_f32(exp_w1[k * l_pad + r_new]) * r1;
+                let c1 = extract_mxfp4_nibble(&w1_c[r_orig * rb1..(r_orig + 1) * rb1], k, order);
+                let want_w1 = mxfp4_value_f32(c1, w1_s[r_orig * rs1 + k / 32]);
+                // Normalize -0.0 to +0.0 since V2 maps both zero codes to +0.0.
+                let want_w1_nz = if want_w1 == 0.0 { 0.0f32 } else { want_w1 };
+                assert_eq!(
+                    got_w1.to_bits(),
+                    want_w1_nz.to_bits(),
+                    "{order:?} w1 r={r_orig} k={k}: got {got_w1:e} want {want_w1_nz:e}"
+                );
+
+                let r2 = f32::from_bits(u32::from(packed.w2_r2_scale[k]) << 16);
+                let got_w2 = crate::fp8::e4m3_to_f32(exp_w2[r_new * d_lat + k]) * r2;
+                let c2 = extract_mxfp4_nibble(&w2_c[k * rb2..(k + 1) * rb2], r_orig, order);
+                let want_w2 = mxfp4_value_f32(c2, w2_s[k * rs2 + r_orig / 32]);
+                let want_w2_nz = if want_w2 == 0.0 { 0.0f32 } else { want_w2 };
+                assert_eq!(
+                    got_w2.to_bits(),
+                    want_w2_nz.to_bits(),
+                    "{order:?} w2 n={k} j={r_orig}: got {got_w2:e} want {want_w2_nz:e}"
+                );
+            }
+        }
+        // Spot-check the exact headline values explicitly:
+        let r2_n9 = f32::from_bits(u32::from(packed.w2_r2_scale[9]) << 16);
+        assert_eq!(
+            (crate::fp8::e4m3_to_f32(exp_w2[9]) * r2_n9).to_bits(),
+            2f32.powi(-125).to_bits(),
+            "{order:?} code=2 * scale=2 must equal 2^-125"
+        );
+        let r2_n7 = f32::from_bits(u32::from(packed.w2_r2_scale[7]) << 16);
+        // Exact IEEE-754 f32 subnormal 2^-128 = 0x0020_0000 (note: 2f32.powi(-128) overflows 2^128 to +Inf -> 0).
+        assert_eq!(
+            (crate::fp8::e4m3_to_f32(exp_w2[7]) * r2_n7).to_bits(),
+            0x0020_0000u32,
+            "{order:?} single-nonzero scale=0 must equal 2^-128 (0x0020_0000)"
+        );
+
+        // Case B: normal-flagged low-scale expert where ALL scales are in 2..=5 (so
+        // w1_scales_normal && w2_scales_normal are TRUE even though old max_s.saturating_sub(5)
+        // produced R = 0x0000!).
+        let w1_s_norm2 = vec![2u8; d_exp * rs1];
+        let w2_s_norm2 = vec![2u8; d_lat * rs2];
+        let norm_scan = scan_mxfp4_live_expert(
+            &w1_c, &w1_s_norm2, &w2_c, &w2_s_norm2, d_exp, d_lat, order,
+        )
+        .unwrap();
+        assert!(norm_scan.w1_scales_normal && norm_scan.w2_scales_normal);
+        assert_eq!(norm_scan.w2_ovf_entries, 0);
+        let norm_packed = pack_mxfp4_v2_fp8_expert(
+            &w1_c, &w1_s_norm2, &w2_c, &w2_s_norm2, d_exp, d_lat, &norm_scan.live_j, order,
+        )
+        .unwrap();
+        assert_eq!(norm_packed.w2_r2_scale[9], 0x0080);
+        let (_, norm_w2) = norm_packed.expand_kn().unwrap();
+        assert_eq!(
+            (crate::fp8::e4m3_to_f32(norm_w2[9]) * f32::from_bits(0x0080u32 << 16)).to_bits(),
+            2f32.powi(-125).to_bits(),
+            "{order:?} normal-flagged scale=2 lost weight!"
+        );
+
+        // Case C: exact overflow boundary d = -6 (max_s=11, min_s=0) crossing a 64-col q boundary:
+        //   - w2 row 10 has block 1 (cols 32..64, q=0) and block 2 (cols 64..96, q=1) at scale=0,
+        //     and block 0 (cols 0..32) at scale=11 -> e_base=6, d=-6 on blocks 1 & 2 -> 2 exact
+        //     overflow entries (ti=0,q=0 and ti=0,q=1).
+        w2_s[10 * rs2] = 11;
+        w2_s[10 * rs2 + 1] = 0;
+        w2_s[10 * rs2 + 2] = 0;
+        pack_nib(&mut w2_c, 10, d_exp, 0, 2, order); // 1.0 * 2^-116
+        pack_nib(&mut w2_c, 10, d_exp, 63, 4, order); // 2.0 * 2^-127 (q=0, last lane 63)
+        pack_nib(&mut w2_c, 10, d_exp, 64, 6, order); // 4.0 * 2^-127 (q=1, first lane 0)
+        let (scan_l4, scan_ovf) = compute_v2_l_live4_and_ovf_count(
+            &w2_c, &w2_s, d_exp, d_lat, &scan.live_j, order,
+        );
+        assert_eq!(scan_ovf, 2, "{order:?} d=-6 crossing q=0/1 must produce 2 overflow entries");
+        let ovf_packed = pack_mxfp4_v2_fp8_expert(
+            &w1_c, &w1_s, &w2_c, &w2_s, d_exp, d_lat, &scan.live_j, order,
+        )
+        .unwrap();
+        assert_eq!(ovf_packed.l_live4, scan_l4);
+        let ovf_entries: u32 = ovf_packed.w2_ovf_by_c128.iter().map(|v| v.len() as u32).sum();
+        assert_eq!(ovf_entries, scan_ovf);
+        assert_eq!(ovf_packed.w2_r2_scale[10], 6u16 << 7);
+        let (_, ovf_w2) = ovf_packed.expand_kn().unwrap();
+        let r2_10 = f32::from_bits(u32::from(ovf_packed.w2_r2_scale[10]) << 16);
+        for &j in &[0usize, 63, 64] {
+            let res: f32 = ovf_packed.w2_ovf_by_c128[0]
+                .iter()
+                .filter(|v| v.local_n == 10 && v.ti == 0 && v.q == (j / 64) as i32)
+                .map(|v| v.w64[j % 64])
+                .sum();
+            let got = crate::fp8::e4m3_to_f32(ovf_w2[j * d_lat + 10]) * r2_10 + res;
+            let c2 = extract_mxfp4_nibble(&w2_c[10 * rb2..11 * rb2], j, order);
+            let want = mxfp4_value_f32(c2, w2_s[10 * rs2 + j / 32]);
+            assert_eq!(got.to_bits(), want.to_bits(), "{order:?} d=-6 ovf j={j}");
+        }
+
+        // Case D: w1 d = -6 (max_s=11, min_s=0) must be refused cleanly, and scale 255 refused.
+        let mut w1_s_bad = w1_s.clone();
+        w1_s_bad[8 * rs1 + 1] = 11; // block 0 is scale=0, block 1 is scale=11 -> d=-6
+        assert!(
+            pack_mxfp4_v2_fp8_expert(
+                &w1_c, &w1_s_bad, &w2_c, &w2_s, d_exp, d_lat, &scan.live_j, order,
+            )
+            .is_err(),
+            "{order:?} w1 d=-6 must be refused"
+        );
+        w1_s_bad[0] = 255;
+        assert!(
+            pack_mxfp4_v2_fp8_expert(
+                &w1_c, &w1_s_bad, &w2_c, &w2_s, d_exp, d_lat, &scan.live_j, order,
+            )
+            .is_err(),
+            "{order:?} scale 255 must be refused"
+        );
+    }
 }

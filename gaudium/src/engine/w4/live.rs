@@ -109,21 +109,28 @@ pub fn scan_mxfp4_live_expert(
         let mut w2_nz = vec![false; d_exp];
         match order {
             NibbleOrder::Interleaved => {
-                // Fast word-level OR across all d_lat rows of w2_codes!
-                let mut or_bytes = vec![0u8; rb2];
+                // Fast word-level OR across all d_lat rows of w2_codes (sign bits 0x88 do not
+                // affect final magnitude checks `& 0x07` / `& 0x70`).
+                let mut or_u64 = vec![0u64; rb2 / 8];
                 for r in 0..d_lat {
                     let row = &w2_codes[r * rb2..(r + 1) * rb2];
-                    for cp in 0..rb2 {
-                        or_bytes[cp] |= row[cp] & 0x77;
+                    for (acc, chunk) in or_u64.iter_mut().zip(row.chunks_exact(8)) {
+                        *acc |= u64::from_ne_bytes(chunk.try_into().unwrap());
                     }
                 }
-                for cp in 0..rb2 {
-                    let m = or_bytes[cp];
-                    if (m & 0x07) != 0 {
-                        w2_nz[2 * cp] = true;
+                for (wi, &word) in or_u64.iter().enumerate() {
+                    if (word & 0x7777_7777_7777_7777) == 0 {
+                        continue;
                     }
-                    if (m & 0x70) != 0 {
-                        w2_nz[2 * cp + 1] = true;
+                    let bytes = word.to_ne_bytes();
+                    for (bi, &m) in bytes.iter().enumerate() {
+                        let cp = wi * 8 + bi;
+                        if (m & 0x07) != 0 {
+                            w2_nz[2 * cp] = true;
+                        }
+                        if (m & 0x70) != 0 {
+                            w2_nz[2 * cp + 1] = true;
+                        }
                     }
                 }
             }
@@ -147,7 +154,9 @@ pub fn scan_mxfp4_live_expert(
                     continue;
                 }
                 let w1_row = &w1_codes[j * rb1..(j + 1) * rb1];
-                let w1_has_nz = w1_row.iter().any(|&byte| (byte & 0x77) != 0);
+                let w1_has_nz = w1_row
+                    .chunks_exact(8)
+                    .any(|c| (u64::from_ne_bytes(c.try_into().unwrap()) & 0x7777_7777_7777_7777) != 0);
                 if w1_has_nz {
                     live_j.push(j as u16);
                 }
@@ -193,6 +202,60 @@ pub const fn v2_w2_chunks_shift(d_exp: u32) -> u32 {
     }
 }
 
+/// Precomputes a 16-byte magnitude bitmask (`[u64; 2]`) per 32-element MXFP4 block for
+/// `NibbleOrder::Interleaved`, setting `0x07` for even live lanes and `0x70` for odd live lanes.
+// TODO(rusty-bends-overhaul): `interleaved_blk_has_nz(&row[b*16..b*16+16], masks[b])` is true iff
+// some `oj in blk_cols[b]` has `(extract_mxfp4_nibble(row, oj, Interleaved) & 7) != 0`.
+#[inline]
+pub(super) fn build_interleaved_blk_masks(blk_cols: &[Vec<usize>]) -> Vec<[u64; 2]> {
+    blk_cols
+        .iter()
+        .map(|cols| {
+            let mut m = [0u8; 16];
+            for &oj in cols {
+                let k = oj & 31;
+                m[k >> 1] |= if (k & 1) == 0 { 0x07 } else { 0x70 };
+            }
+            [
+                u64::from_ne_bytes(m[0..8].try_into().unwrap()),
+                u64::from_ne_bytes(m[8..16].try_into().unwrap()),
+            ]
+        })
+        .collect()
+}
+
+#[inline]
+pub(super) fn interleaved_blk_has_nz(blk_16: &[u8], mask: [u64; 2]) -> bool {
+    let lo = u64::from_ne_bytes(blk_16[0..8].try_into().unwrap());
+    let hi = u64::from_ne_bytes(blk_16[8..16].try_into().unwrap());
+    ((lo & mask[0]) | (hi & mask[1])) != 0
+}
+
+pub(super) const INTERLEAVED_FULL_NZ_MASK: [u64; 2] = [0x7777_7777_7777_7777; 2];
+
+/// Shared V2 per-row power-of-two base exponent `e_base` (`R = bf16(e_base << 7) = 2^(e_base - 127)`).
+///
+/// Truly empty rows (`!row_has_nz`) use `127` (`R = 1.0`). Every live row (`row_has_nz`,
+/// `max_s <= 254`) uses `max_s.saturating_sub(5).max(1)`:
+/// - For `max_s >= 6`: equals `max_s - 5` (bit-identical to normal-scale behavior; `d = s - e_base`
+///   covers the 11-octave window `[max_s - 10 ..= max_s]`).
+/// - For `max_s in 0..=5`: pins `e_base = 1` (`R = 0x0080 = 2^-126`, smallest normal BF16,
+///   avoiding `e_base = 0` which encodes `BF16 +0.0` and silently zeroes the row). Every scale
+///   `s <= max_s <= 5` then has `d = s - 1 in [-1, +4]`, keeping every unpacked FP8-143 weight
+///   strictly normal with zero overflow and exact `e4m3_to_f32(fp8) * 2^-126 == mxfp4_value_f32(c, s)`.
+// TODO(rusty-bends-overhaul): for every row_has_nz == true and max_s in 0..=254,
+// v2_row_base_exp(true, max_s) lies in 1..=249 (nonzero normal BF16 multiplier), equals max_s - 5
+// for max_s >= 6, and yields d = s - e_base in -5..=5 whenever s <= max_s && max_s - s <= 10.
+#[inline]
+pub(super) const fn v2_row_base_exp(row_has_nz: bool, max_s: u8) -> u8 {
+    if !row_has_nz {
+        127
+    } else {
+        let shifted = max_s.saturating_sub(5);
+        if shifted == 0 { 1 } else { shifted }
+    }
+}
+
 /// Computes exact 4-aligned living-column count `l_live4` and exact FP32 `w2` overflow entry
 /// count `w2_ovf_entries` matching [`pack_mxfp4_v2_fp8_expert`] so [`V2Fp8WeightsPlan`] sizes
 /// `w2_ovf_meta` / `w2_ovf_w` to the exact byte before uploading.
@@ -210,6 +273,11 @@ pub(super) fn compute_v2_l_live4_and_ovf_count(
     for &j in live_j {
         blk_cols[(j as usize) / 32].push(j as usize);
     }
+    let blk_masks = if order == NibbleOrder::Interleaved {
+        build_interleaved_blk_masks(&blk_cols)
+    } else {
+        Vec::new()
+    };
     let mut blk_c0 = vec![0usize; rs2];
     let mut l_live4 = 0usize;
     for b in 0..rs2 {
@@ -226,30 +294,36 @@ pub(super) fn compute_v2_l_live4_and_ovf_count(
         let wrow = &w2_c[n * rb2..(n + 1) * rb2];
         let mut max_s = 0u8;
         let mut min_s = 255u8;
+        let mut row_has_nz = false;
         for b in 0..rs2 {
-            let cols = &blk_cols[b];
-            if cols.is_empty() {
-                row_nz[b] = false;
-                continue;
-            }
-            let mut has_nz = false;
-            for &oj in cols {
-                if (extract_mxfp4_nibble(wrow, oj, order) & 7) != 0 {
-                    has_nz = true;
-                    break;
+            let has_nz = if order == NibbleOrder::Interleaved {
+                let m = blk_masks[b];
+                if (m[0] | m[1]) == 0 {
+                    false
+                } else {
+                    interleaved_blk_has_nz(&wrow[b * 16..(b + 1) * 16], m)
                 }
-            }
+            } else {
+                let cols = &blk_cols[b];
+                if cols.is_empty() {
+                    false
+                } else {
+                    cols.iter()
+                        .any(|&oj| (extract_mxfp4_nibble(wrow, oj, order) & 7) != 0)
+                }
+            };
             row_nz[b] = has_nz;
             if has_nz {
                 let sc = srow[b];
+                row_has_nz = true;
                 max_s = max_s.max(sc);
                 min_s = min_s.min(sc);
             }
         }
-        if max_s == 0 || max_s.saturating_sub(min_s) <= 10 {
+        if !row_has_nz || max_s.saturating_sub(min_s) <= 10 {
             continue;
         }
-        let e_base = max_s.saturating_sub(5);
+        let e_base = v2_row_base_exp(row_has_nz, max_s);
         for b in 0..rs2 {
             if !row_nz[b] {
                 continue;

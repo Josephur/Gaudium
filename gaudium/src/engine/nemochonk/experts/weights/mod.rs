@@ -74,3 +74,10 @@ pub(crate) use enqueue::{
     enqueue_dense_ffn_weights, enqueue_f32_vector, enqueue_head_weights, enqueue_linear_bf16,
     enqueue_moe_block_weights, enqueue_mtp_moe_weights, enqueue_tensor_raw,
 };
+
+pub(crate) use upload::{scan_moe_live_weights_with_pool, scan_mtp_with_threads};
+pub(crate) use upload_v2::upload_mtp_v2_with_threads;
+pub(crate) use upload_v2::{
+    check_v2_post_scan_host_budget, enqueue_moe_block_weights_v2_with_pool,
+    v2_post_scan_host_scratch_bytes, v2_stream_host_scratch_bytes, V2BatchLimiter,
+};

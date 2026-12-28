@@ -271,25 +271,74 @@ pub fn upload_stage_weights_with_v2(
     );
 
     let use_mtp_v2_fp8 = arena.formats.mtp_v2_experts;
+    struct StagePoolOutcome {
+        uploaded: u64,
+        moe_norm_flags: BTreeMap<usize, [Arc<std::sync::atomic::AtomicBool>; 2]>,
+        mtp_norm_flags: Vec<[Arc<std::sync::atomic::AtomicBool>; 2]>,
+        moe_v2_plans: BTreeMap<usize, V2Fp8WeightsPlan>,
+        moe_v2_scales_normal: BTreeMap<usize, [bool; 2]>,
+        moe_v2_saved_bytes: u64,
+        v2_scan_secs: f64,
+        v2_pack_secs: f64,
+        v2_assemble_secs: f64,
+    }
+
     let root = buf.span();
+    // Enforce `--load-threads` / `fair_threads` across ALL background worker pools
+    // (note: dense FP8 linear packing in `enqueue_linear_fp8` runs on the producer thread
+    // independently of active `Pool` workers):
+    // - When `fair_threads == 1` (or no grouped draft head is configured), do not spawn a
+    //   concurrent `pack_draft_groups` thread alongside the upload pool.
+    // - When `fair_threads >= 2` and a grouped draft head exists, reserve 1 worker thread for
+    //   it and pass explicit `threads = 1` into `pack_draft_groups` (bounding nested `par_rows`
+    //   strictly inline) so `pool_threads + 1 == fair_threads`.
+    let draft_groups_plan = arena
+        .mtp
+        .as_ref()
+        .and_then(|(_, mp)| mp.draft_groups.as_ref().map(|(_, gp)| *gp));
+    let has_draft_groups = draft_groups_plan.is_some();
+    let concurrent_draft_groups = has_draft_groups && fair_threads >= 2;
+    let pool_threads = if concurrent_draft_groups {
+        fair_threads - 1
+    } else {
+        fair_threads
+    };
+    let concurrent_draft_scratch = match (concurrent_draft_groups, draft_groups_plan) {
+        (true, Some(gp)) => groups::pack_host_scratch_bytes(spec.vocab_size as usize, &gp)?,
+        _ => 0,
+    };
+
     let (loaded, packed_groups) = std::thread::scope(|scope| {
-        // (the groups take the host seconds: they are sorted while the weights go up)
-        let packing = arena.mtp.as_ref().map(|(_, mp)| scope.spawn(|| pack_draft_groups(mp, spec, model_dir, &store)));
+        let packing = if concurrent_draft_groups {
+            arena.mtp.as_ref().map(|(_, mp)| {
+                scope.spawn(|| pack_draft_groups(mp, spec, model_dir, &store, 1))
+            })
+        } else {
+            None
+        };
         let loaded = direct_load::Card {
             session,
             buffers: &[buf],
             lease: None,
             live,
         }
-        .load_with_threads(fair_threads, |link| {
+        .load_with_threads(pool_threads, |link| {
             link.pool(|pool| {
-                let mut uploaded = 0u64;
-                let mut moe_norm_flags: BTreeMap<usize, [Arc<std::sync::atomic::AtomicBool>; 2]> =
-                    BTreeMap::new();
-                let mut mtp_norm_flags: Vec<[Arc<std::sync::atomic::AtomicBool>; 2]> = Vec::new();
+                let v2_limiter = V2BatchLimiter::for_threads(pool.threads());
+                let mut out = StagePoolOutcome {
+                    uploaded: 0,
+                    moe_norm_flags: BTreeMap::new(),
+                    mtp_norm_flags: Vec::new(),
+                    moe_v2_plans: BTreeMap::new(),
+                    moe_v2_scales_normal: BTreeMap::new(),
+                    moe_v2_saved_bytes: 0,
+                    v2_scan_secs: 0.0,
+                    v2_pack_secs: 0.0,
+                    v2_assemble_secs: 0.0,
+                };
                 if let Some(emb) = arena.tok_embeddings {
                     enqueue_tensor_raw(pool, root, emb, &store, &spec.tok_embeddings)?;
-                    uploaded += emb.bytes;
+                    out.uploaded += emb.bytes;
                 }
                 // TODO(rusty-bends-overhaul): raw manifest entries have disjoint physical slices and exactly one uploader, including padded and fused sources.
                 for e in arena.trunk.iter().filter(|e| e.raw) {
@@ -312,7 +361,7 @@ pub fn upload_stage_weights_with_v2(
                     match (&blk_plan.mixer, &blk.mixer) {
                         (MixerWeightsPlan::Gdp(gp), MixerSpec::Gdp(gt)) => {
                             enqueue_gdp_weights(pool, mixer_base, gp, blk, gt, &store, packed)?;
-                            uploaded += gp.total_bytes;
+                            out.uploaded += gp.total_bytes;
                         }
                         (MixerWeightsPlan::SparseMqa(sp), MixerSpec::SparseMqa(st)) => {
                             enqueue_sparse_mqa_weights(
@@ -324,7 +373,7 @@ pub fn upload_stage_weights_with_v2(
                                 st,
                                 &store, packed,
                             )?;
-                            uploaded += sp.total_bytes;
+                            out.uploaded += sp.total_bytes;
                         }
                         _ => {
                             return Err(format!("block {} mixer plan/spec mismatch", blk.block_idx).into())
@@ -335,7 +384,7 @@ pub fn upload_stage_weights_with_v2(
                         (None, FfnWeightsPlan::None) => {}
                         (Some(fsl), FfnWeightsPlan::Dense(dp)) => {
                             enqueue_dense_ffn_weights(pool, fsl.bind(root)?, dp, blk, &store, packed, raw)?;
-                            uploaded += dp.total_bytes;
+                            out.uploaded += dp.total_bytes;
                         }
                         (Some(fsl), FfnWeightsPlan::ShortcutMoe(mp)) => {
                             if !use_v2_fp8 {
@@ -346,8 +395,52 @@ pub fn upload_stage_weights_with_v2(
                                     blk,
                                     &store, packed, raw,
                                 )?;
-                                moe_norm_flags.insert(blk.block_idx, norms);
-                                uploaded += mp.total_bytes;
+                                out.moe_norm_flags.insert(blk.block_idx, norms);
+                                out.uploaded += mp.total_bytes;
+                            } else {
+                                let t_scan = Instant::now();
+                                let (scan, v2_plan) = if let Some(cache) = &spec.v2_census {
+                                    cache.for_upload(spec, blk, mp, fsl.bytes)?
+                                } else {
+                                    let scan = scan_moe_live_weights_with_pool(mp, blk, &store, pool)?;
+                                    let plan = V2Fp8WeightsPlan::from_scan(mp, &scan)?;
+                                    (scan, plan)
+                                };
+                                out.v2_scan_secs += t_scan.elapsed().as_secs_f64();
+                                if v2_plan.total_bytes > fsl.bytes {
+                                    return Err(format!(
+                                        "block {} V2Fp8WeightsPlan ({} B) exceeds planned HBM slice ({} B)",
+                                        blk.block_idx, v2_plan.total_bytes, fsl.bytes
+                                    )
+                                    .into());
+                                }
+                                // Validate checked post-scan host scratch (actual overflow
+                                // tables + serialization + in-batch capacity + concurrent
+                                // draft scratch + parallel ranks) BEFORE allocating.
+                                crate::engine::nemochonk::experts::weights::check_v2_post_scan_host_budget(
+                                    &crate::hostmem::HostMemory::read(),
+                                    &v2_plan,
+                                    &scan,
+                                    pool.threads(),
+                                    arena.world_size,
+                                    concurrent_draft_scratch,
+                                )?;
+                                let (v2_stats, v2_times) = enqueue_moe_block_weights_v2_with_pool(
+                                    pool,
+                                    fsl.bind(root)?,
+                                    &v2_plan,
+                                    &scan,
+                                    blk,
+                                    &store,
+                                    &v2_limiter, packed, raw,
+                                )?;
+                                out.v2_pack_secs += v2_times.pack_secs;
+                                out.v2_assemble_secs += v2_times.assemble_secs;
+                                out.moe_v2_scales_normal.insert(blk.block_idx, scan.scales_normal);
+                                out.moe_v2_saved_bytes =
+                                    out.moe_v2_saved_bytes.saturating_add(v2_stats.saved_bytes);
+                                out.uploaded += v2_plan.total_bytes;
+                                out.moe_v2_plans.insert(blk.block_idx, v2_plan);
                             }
                         }
                         _ => {
@@ -357,10 +450,10 @@ pub fn upload_stage_weights_with_v2(
                 }
                 if let Some((hsl, hp)) = &arena.head {
                     enqueue_head_weights(pool, hsl.bind(root)?, hp, spec, &store, arena.formats.lbf16_head)?;
-                    uploaded += hp.total_bytes;
+                    out.uploaded += hp.total_bytes;
                 }
                 if let (Some((msl, mp)), Some(mtp_w)) = (&arena.mtp, &spec.mtp_weights) {
-                    mtp_norm_flags = enqueue_mtp_weights(
+                    out.mtp_norm_flags = enqueue_mtp_weights(
                         pool,
                         msl.bind(root)?,
                         mp,
@@ -371,33 +464,33 @@ pub fn upload_stage_weights_with_v2(
                     )?;
                     if use_mtp_v2_fp8 {
                         let skipped_moe: u64 = mp.layers.iter().map(|(_, lp)| lp.moe_slice.bytes).sum();
-                        uploaded += mp.total_bytes.saturating_sub(skipped_moe);
+                        out.uploaded += mp.total_bytes.saturating_sub(skipped_moe);
                     } else {
-                        uploaded += mp.total_bytes;
+                        out.uploaded += mp.total_bytes;
                     }
                 }
-                Ok((uploaded, moe_norm_flags, mtp_norm_flags))
+                Ok(out)
             })
         })
         .map_err(|e| e.to_string());
         let packed = packing.map_or(Ok(None), |p| p.join().unwrap_or_else(|_| Err("packing the draft head panicked".into())));
         (loaded, packed)
     });
-    let ((mut uploaded, moe_norm_flags, mtp_norm_flags), times) = loaded?;
-    let packed_groups = packed_groups?;
+    let (pool_out, times) = loaded?;
+    let mut uploaded = pool_out.uploaded;
+    let moe_v2_plans = pool_out.moe_v2_plans;
+    let mut moe_v2_saved_bytes = pool_out.moe_v2_saved_bytes;
+    let v2_scan_secs = pool_out.v2_scan_secs;
+    let v2_pack_secs = pool_out.v2_pack_secs;
+    let v2_assemble_secs = pool_out.v2_assemble_secs;
     if let Some(p) = &arena.packed {
         uploaded = uploaded
             .checked_sub(p.reserved())
             .and_then(|n| n.checked_add(p.resident()))
             .ok_or("LBF16 upload accounting")?;
     }
-
-    // Post-upload HBM readback verification: sample EVERY tensor kind present on this stage
-    // and verify bit-exact equality against independent single-threaded reference bytes.
-    let t_verify = Instant::now();
-    let mut spot_checks = 0usize;
-    let mut digest = 0xcbf2_9ce4_8422_2325u64;
-    let mut moe_scales_normal: BTreeMap<usize, [bool; 2]> = moe_norm_flags
+    let mut moe_scales_normal: BTreeMap<usize, [bool; 2]> = pool_out
+        .moe_norm_flags
         .into_iter()
         .map(|(k, [a, b])| {
             (
@@ -409,7 +502,9 @@ pub fn upload_stage_weights_with_v2(
             )
         })
         .collect();
-    let mut mtp_scales_normal: Vec<[bool; 2]> = mtp_norm_flags
+    moe_scales_normal.extend(pool_out.moe_v2_scales_normal);
+    let mut mtp_scales_normal: Vec<[bool; 2]> = pool_out
+        .mtp_norm_flags
         .into_iter()
         .map(|[a, b]| {
             [
@@ -418,46 +513,27 @@ pub fn upload_stage_weights_with_v2(
             ]
         })
         .collect();
-    let mut moe_v2_plans: BTreeMap<usize, V2Fp8WeightsPlan> = BTreeMap::new();
-    let mut mtp_v2_plans: Vec<V2Fp8MtpWeightsPlan> = Vec::new();
-    let mut moe_v2_saved_bytes = 0u64;
 
-    if use_v2_fp8 {
-        for blk_plan in &arena.blocks {
-            let blk = &spec.blocks[blk_plan.block_idx];
-            if let (Some(fsl), FfnWeightsPlan::ShortcutMoe(mp)) =
-                (&blk_plan.ffn_slice, &blk_plan.ffn)
-            {
-                let (scan, v2_plan) = if let Some(cache) = &spec.v2_census {
-                    cache.for_upload(spec, blk, mp, fsl.bytes)?
-                } else {
-                    let scan = scan_moe_live_weights(mp, blk, &store)?;
-                    let packed = V2Fp8WeightsPlan::from_scan(mp, &scan)?;
-                    (scan, packed)
-                };
-                if v2_plan.total_bytes > fsl.bytes {
-                    return Err(format!(
-                        "block {} V2Fp8WeightsPlan ({} B) exceeds planned HBM slice ({} B)",
-                        blk.block_idx, v2_plan.total_bytes, fsl.bytes
-                    ));
-                }
-                let v2_stats = upload_moe_block_weights_v2(
-                    session, buf, fsl.offset, &v2_plan, &scan, blk, &store,
-                )?;
-                moe_scales_normal.insert(blk.block_idx, scan.scales_normal);
-                moe_v2_saved_bytes = moe_v2_saved_bytes.saturating_add(v2_stats.saved_bytes);
-                uploaded += v2_plan.total_bytes;
-                moe_v2_plans.insert(blk.block_idx, v2_plan);
-            }
+    // Include sequential draft grouping (when `fair_threads == 1`) inside `mtp_extras_secs`
+    // so no host work falls outside both `stream_secs` and `mtp_extras_secs`.
+    let t_mtp_extras = Instant::now();
+    let packed_groups = if concurrent_draft_groups {
+        packed_groups?
+    } else if has_draft_groups {
+        match &arena.mtp {
+            Some((_, mp)) => pack_draft_groups(mp, spec, model_dir, &store, fair_threads)?,
+            None => None,
         }
-    }
-
+    } else {
+        None
+    };
+    let mut mtp_v2_plans: Vec<V2Fp8MtpWeightsPlan> = Vec::new();
     if use_mtp_v2_fp8 {
         if let (Some((msl, mp)), Some(mtp_w)) = (&arena.mtp, &spec.mtp_weights) {
             mtp_scales_normal.clear();
             mtp_v2_plans.reserve(mp.layers.len());
             for ((l_slice, l_plan), l_spec) in mp.layers.iter().zip(&mtp_w.layers) {
-                let scan = scan_mtp_moe_live_weights(&l_plan.moe, l_spec, &store)?;
+                let scan = scan_mtp_with_threads(&l_plan.moe, l_spec, &store, fair_threads)?;
                 let v2_plan = V2Fp8MtpWeightsPlan::from_scan(&l_plan.moe, &scan)?;
                 // TODO(rusty-bends-overhaul): every uploaded V2 MTP layer fits strictly inside its
                 // pre-budgeted `MtpLayerWeightsPlan::moe_slice` with zero extra HBM allocation.
@@ -468,8 +544,8 @@ pub fn upload_stage_weights_with_v2(
                     ));
                 }
                 let moe_base = msl.offset + l_slice.offset + l_plan.moe_slice.offset;
-                let v2_stats = upload_mtp_moe_weights_v2(
-                    session, buf, moe_base, &v2_plan, &scan, l_spec, &store,
+                let v2_stats = upload_mtp_v2_with_threads(
+                    session, buf, moe_base, &v2_plan, &scan, l_spec, &store, fair_threads,
                 )?;
                 mtp_scales_normal.push(scan.scales_normal);
                 moe_v2_saved_bytes = moe_v2_saved_bytes.saturating_add(v2_stats.saved_bytes);
@@ -484,13 +560,21 @@ pub fn upload_stage_weights_with_v2(
     let mut draft_group_tiles = Vec::new();
     if let (Some((msl, mp)), Some(_)) = (&arena.mtp, &spec.mtp_weights) {
         let extras = upload_mtp_extras(
-            session, buf, msl.offset, mp, spec, model_dir, &store, packed_groups, mtp_scales_normal,
+            session, buf, msl.offset, mp, spec, model_dir, &store, packed_groups, mtp_scales_normal, fair_threads,
         )?;
         mtp_scales_normal = extras.mtp_scales_normal;
         draft_shortlist_ids = extras.draft_shortlist_ids;
         draft_shortlist_is_identity = extras.draft_shortlist_is_identity;
         draft_group_tiles = extras.draft_group_tiles;
     }
+
+    let mtp_extras_secs = t_mtp_extras.elapsed().as_secs_f64();
+
+    // Post-upload HBM readback verification: sample EVERY tensor kind present on this stage
+    // and verify bit-exact equality against independent single-threaded reference bytes.
+    let t_verify = Instant::now();
+    let mut spot_checks = 0usize;
+    let mut digest = 0xcbf2_9ce4_8422_2325u64;
 
     let check_raw_prefix = |session: &mut DagSession,
                             offset: u64,
@@ -731,6 +815,17 @@ pub fn upload_stage_weights_with_v2(
                         &mut spot_checks,
                     )?;
                 }
+            } else if let Some(v2_plan) = moe_v2_plans.get(&blk.block_idx) {
+                verify_v2_moe_expert0_sample(
+                    session,
+                    buf,
+                    fsl.offset,
+                    v2_plan,
+                    mt,
+                    &store,
+                    &mut digest,
+                    &mut spot_checks,
+                )?;
             }
         }
         if first_moe == last_moe {
@@ -874,23 +969,42 @@ pub fn upload_stage_weights_with_v2(
         }
     }
 
-    let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
+    let verify_secs = t_verify.elapsed().as_secs_f64();
+    let stream_secs = times.all.as_secs_f64();
+    let pack_wait_secs = times.waited.as_secs_f64();
+    let streamed_bytes = times.bytes;
     let elapsed_secs = t0.elapsed().as_secs_f64();
     eprintln!(
-        "[nemo-load] stage {}/{}: resident_before={:.1}% threads={} uploaded={:.2} GiB in {:.2} s ({:.2} GB/s, pack_wait={:.2} s) + verify={:.1} ms ({spot_checks} tensor-kind samples OK)",
-        arena.rank,
-        arena.world_size,
-        resident_before * 100.0,
-        times.threads,
-        uploaded as f64 / (1u64 << 30) as f64,
-        times.all.as_secs_f64(),
-        (uploaded as f64 / 1e9) / times.all.as_secs_f64().max(1e-6),
-        times.waited.as_secs_f64(),
-        verify_ms,
+        "{}",
+        format_stage_load_summary(
+            arena.rank,
+            arena.world_size,
+            resident_before,
+            fair_threads,
+            streamed_bytes,
+            uploaded,
+            stream_secs,
+            pack_wait_secs,
+            use_v2_fp8,
+            v2_scan_secs,
+            v2_pack_secs,
+            v2_assemble_secs,
+            mtp_extras_secs,
+            verify_secs,
+            spot_checks,
+        )
     );
     Ok(StageUploadReport {
         uploaded_bytes: uploaded,
+        streamed_bytes,
         elapsed_secs,
+        stream_secs,
+        pack_wait_secs,
+        v2_scan_secs,
+        v2_pack_secs,
+        v2_assemble_secs,
+        mtp_extras_secs,
+        verify_secs,
         spot_checks_verified: spot_checks,
         digest,
         moe_scales_normal,
@@ -902,4 +1016,167 @@ pub fn upload_stage_weights_with_v2(
         draft_shortlist_is_identity,
         draft_group_tiles,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_v2_moe_expert0_sample(
+    session: &mut DagSession,
+    buf: ResidentBuffer,
+    base_offset: u64,
+    v2_plan: &V2Fp8WeightsPlan,
+    moe: &MoeBlockTensors,
+    store: &SafetensorsStore,
+    digest: &mut u64,
+    spot_checks: &mut usize,
+) -> Result<(), String> {
+    let plan = &v2_plan.base;
+    let d_exp = plan.expert_hidden_dim as usize;
+    let d_lat = plan.latent_dim as usize;
+    let get_u8 = |name: &str| -> Result<&[u8], String> {
+        store
+            .tensor_bytes(name)
+            .map_err(|e| format!("verify V2 read '{name}': {e}"))?
+            .ok_or_else(|| format!("verify V2 '{name}' missing"))
+    };
+    let w1c = get_u8(&moe.experts.w1_weight_name(0))?;
+    let w1s = get_u8(&moe.experts.w1_scale_name(0))?;
+    let w2c = get_u8(&moe.experts.w2_weight_name(0))?;
+    let w2s = get_u8(&moe.experts.w2_scale_name(0))?;
+
+    let ex0 = scan_mxfp4_live_expert(w1c, w1s, w2c, w2s, d_exp, d_lat, NibbleOrder::Interleaved)?;
+    let pe0 = pack_mxfp4_v2_fp8_expert(
+        w1c,
+        w1s,
+        w2c,
+        w2s,
+        d_exp,
+        d_lat,
+        &ex0.live_j,
+        NibbleOrder::Interleaved,
+    )?;
+
+    let mut want_meta = Vec::with_capacity(16);
+    let tw = pe0.tiles_w1 as i32;
+    let use_hi = i32::from(plan.num_experts / 2 == 0);
+    for v in [0i32, tw, use_hi, pe0.l_live4 as i32] {
+        want_meta.extend_from_slice(&v.to_le_bytes());
+    }
+    verify_hbm_prefix(
+        session,
+        buf,
+        base_offset + v2_plan.exp_meta.offset,
+        &want_meta,
+        &format!("block.{}.v2.exp_meta[0]", plan.block_idx),
+    )?;
+    *digest ^= fnv1a_64(&want_meta);
+    *spot_checks += 1;
+
+    let r1_bytes: Vec<u8> = pe0.w1_r1_scale.iter().flat_map(|r| r.to_le_bytes()).collect();
+    let r2_bytes: Vec<u8> = pe0.w2_r2_scale.iter().flat_map(|r| r.to_le_bytes()).collect();
+    let n_r1 = r1_bytes.len().min(4096);
+    let n_r2 = r2_bytes.len().min(4096);
+    verify_hbm_prefix(
+        session,
+        buf,
+        base_offset + v2_plan.w1_r1_scale.offset,
+        &r1_bytes[..n_r1],
+        &format!("block.{}.v2.w1_r1_scale[0]", plan.block_idx),
+    )?;
+    verify_hbm_prefix(
+        session,
+        buf,
+        base_offset + v2_plan.w2_r2_scale.offset,
+        &r2_bytes[..n_r2],
+        &format!("block.{}.v2.w2_r2_scale[0]", plan.block_idx),
+    )?;
+    *digest ^= fnv1a_64(&r1_bytes[..n_r1]) ^ fnv1a_64(&r2_bytes[..n_r2]);
+    *spot_checks += 2;
+
+    match v2_plan.matrices {
+        V2Matrices::Packed {
+            w1_codes_lo,
+            w1_dshifts,
+            w2_codes_lo,
+            w2_dshifts,
+            w2_blk_meta,
+            ..
+        } => {
+            if v2_plan.w1_tiles_lo >= pe0.tiles_w1 {
+                let n_w1c = pe0.w1_codes_fp8.len().min(4096);
+                verify_hbm_prefix(
+                    session,
+                    buf,
+                    base_offset + w1_codes_lo.offset,
+                    &pe0.w1_codes_fp8[..n_w1c],
+                    &format!("block.{}.v2.w1_codes_lo[0]", plan.block_idx),
+                )?;
+                *digest ^= fnv1a_64(&pe0.w1_codes_fp8[..n_w1c]);
+                *spot_checks += 1;
+            }
+            let n_w1d = pe0.w1_dshifts.len().min(4096);
+            verify_hbm_prefix(
+                session,
+                buf,
+                base_offset + w1_dshifts.offset,
+                &pe0.w1_dshifts[..n_w1d],
+                &format!("block.{}.v2.w1_dshifts[0]", plan.block_idx),
+            )?;
+            *digest ^= fnv1a_64(&pe0.w1_dshifts[..n_w1d]);
+            *spot_checks += 1;
+
+            if v2_plan.w2_pairs_lo >= pe0.w2_pairs {
+                let n_w2c = ((pe0.w2_pairs as usize) * 256).min(4096);
+                verify_hbm_prefix(
+                    session,
+                    buf,
+                    base_offset + w2_codes_lo.offset,
+                    &pe0.w2_codes_live[..n_w2c],
+                    &format!("block.{}.v2.w2_codes_lo[0]", plan.block_idx),
+                )?;
+                *digest ^= fnv1a_64(&pe0.w2_codes_live[..n_w2c]);
+                *spot_checks += 1;
+            }
+            let n_w2d = pe0.w2_dshifts.len().min(4096);
+            verify_hbm_prefix(
+                session,
+                buf,
+                base_offset + w2_dshifts.offset,
+                &pe0.w2_dshifts[..n_w2d],
+                &format!("block.{}.v2.w2_dshifts[0]", plan.block_idx),
+            )?;
+            let bm_bytes: Vec<u8> = pe0.w2_blk_meta.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let n_bm = bm_bytes.len().min(4096);
+            verify_hbm_prefix(
+                session,
+                buf,
+                base_offset + w2_blk_meta.offset,
+                &bm_bytes[..n_bm],
+                &format!("block.{}.v2.w2_blk_meta[0]", plan.block_idx),
+            )?;
+            *digest ^= fnv1a_64(&pe0.w2_dshifts[..n_w2d]) ^ fnv1a_64(&bm_bytes[..n_bm]);
+            *spot_checks += 2;
+        }
+        V2Matrices::Expanded { w1, w2 } => {
+            let (exp_w1, exp_w2) = pe0.expand_kn()?;
+            let n1 = exp_w1.len().min(4096);
+            let n2 = exp_w2.len().min(4096);
+            verify_hbm_prefix(
+                session,
+                buf,
+                base_offset + w1.offset,
+                &exp_w1[..n1],
+                &format!("block.{}.v2.w1_exp[0]", plan.block_idx),
+            )?;
+            verify_hbm_prefix(
+                session,
+                buf,
+                base_offset + w2.offset,
+                &exp_w2[..n2],
+                &format!("block.{}.v2.w2_exp[0]", plan.block_idx),
+            )?;
+            *digest ^= fnv1a_64(&exp_w1[..n1]) ^ fnv1a_64(&exp_w2[..n2]);
+            *spot_checks += 2;
+        }
+    }
+    Ok(())
 }

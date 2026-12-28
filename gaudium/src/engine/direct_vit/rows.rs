@@ -10,9 +10,35 @@ const THREADS: usize = 16;
 /// Calls `job(i, row i)` for every `per` elements of `out`.
 // TODO(rusty-bends-overhaul): every row of `out` goes to one call, with its own index.
 pub(crate) fn par_rows<T: Send>(out: &mut [T], per: usize, job: impl Fn(usize, &mut [T]) + Sync) {
+    par_rows_with_threads(out, per, host_vision_threads().min(THREADS), job);
+}
+
+/// Calls `job(i, row i)` for every `per` elements of `out`, strictly bounded to at most
+/// `threads.clamp(1, THREADS)` simultaneous threads (`threads == 1` executes inline with zero
+/// spawned OS threads).
+// TODO(rusty-bends-overhaul): every row of `out` goes to one call with its own index, using at
+// most `threads.clamp(1, THREADS)` concurrent workers and zero spawned threads when `threads <= 1`.
+pub(crate) fn par_rows_with_threads<T: Send>(
+    out: &mut [T],
+    per: usize,
+    threads: usize,
+    job: impl Fn(usize, &mut [T]) + Sync,
+) {
+    if out.is_empty() || per == 0 {
+        return;
+    }
     let rows = out.len().div_ceil(per);
-    let part = rows.div_ceil(host_vision_threads().min(THREADS)).max(1);
-    let run = |first: usize, part: &mut [T]| part.chunks_mut(per).enumerate().for_each(|(i, row)| job(first + i, row));
+    let workers = threads.clamp(1, THREADS);
+    let run = |first: usize, part: &mut [T]| {
+        part.chunks_mut(per)
+            .enumerate()
+            .for_each(|(i, row)| job(first + i, row))
+    };
+    if workers == 1 || rows <= 1 {
+        run(0, out);
+        return;
+    }
+    let part = rows.div_ceil(workers).max(1);
     let mut parts = out.chunks_mut(part * per).enumerate();
     let mine = parts.next();
     std::thread::scope(|s| {
@@ -128,5 +154,36 @@ mod tests {
         let mut short = Picked::new(&parts);
         short.take(&raw[..1998], u16::from_le_bytes);
         assert!(short.finish().is_none());
+    }
+
+    #[test]
+    fn par_rows_with_threads_enforces_thread_cap_including_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let caller = std::thread::current().id();
+        for threads in [1usize, 2, 10] {
+            let active = AtomicUsize::new(0);
+            let peak = AtomicUsize::new(0);
+            let mut out = vec![0usize; 64];
+            par_rows_with_threads(&mut out, 1, threads, |i, row| {
+                let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                peak.fetch_max(now, Ordering::AcqRel);
+                if threads == 1 {
+                    assert_eq!(std::thread::current().id(), caller);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                row[0] = i + 1;
+                active.fetch_sub(1, Ordering::AcqRel);
+            });
+            assert!(out.iter().enumerate().all(|(i, &v)| v == i + 1));
+            assert_eq!(active.load(Ordering::Acquire), 0);
+            assert!(
+                peak.load(Ordering::Acquire) <= threads,
+                "threads={threads}: peak {} exceeded cap",
+                peak.load(Ordering::Acquire)
+            );
+            if threads == 1 {
+                assert_eq!(peak.load(Ordering::Acquire), 1);
+            }
+        }
     }
 }
