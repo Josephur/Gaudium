@@ -54,8 +54,16 @@ impl PrefillOptions {
 
     fn from_env_with_default(automatic: bool) -> Result<Self, String> {
         // (a parent that chose the command area of the load it is starting plans with its choice)
+        let lanes = crate::engine::direct_owner::CommandArea::wide_for_lanes();
         Self::parse_in(
-            |name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()),
+            |name| {
+                if lanes {
+                    if let Some((_, word)) = super::LANE_TILES.iter().find(|(key, _)| *key == name) {
+                        return Some((*word).into());
+                    }
+                }
+                std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+            },
             automatic,
             crate::engine::direct_owner::CommandArea::chosen(),
         )

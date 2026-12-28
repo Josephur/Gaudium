@@ -812,8 +812,8 @@ impl Refusal {
 pub(in crate::server) struct Plan {
     pub bytes: u64,
     pub engine: Qwen3Config,
-    /// The automatic draft head can only be settled after accounting for the full context.
-    pub planned_draft_fp8: Option<bool>,
+    /// Only placement can settle the automatic expert and draft formats.
+    pub planned_nemo: Option<(crate::engine::load_formats::Weights, bool)>,
 }
 
 /// Whether the Direct owner of `id` takes `cfg`, by the checks of a server start; `None` when no
@@ -866,11 +866,14 @@ pub(in crate::server) fn plan(cfg: &mut ServerConfig, id: &str, capacity: Option
         let dir = cfg.models.iter().find(|m| m.id == id).ok_or_else(|| Refusal::Other("Unknown model".into()))?.dir.clone();
         let (mut engine, _) = engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir));
         route.configure(&mut engine);
-        let planned_draft_fp8 = match route {
-            Route::NemoChonk { formats, .. } => Some(formats.draft_head.has_fp8_head()),
+        let planned_nemo = match route {
+            Route::NemoChonk { formats, .. } => Some((
+                crate::engine::load_formats::nemochonk_weights(formats),
+                formats.draft_head.has_fp8_head(),
+            )),
             _ => None,
         };
-        Ok(Plan { bytes, engine, planned_draft_fp8 })
+        Ok(Plan { bytes, engine, planned_nemo })
     }))
 }
 
@@ -1479,41 +1482,37 @@ pub(in crate::server) fn routes_of(
                     .then_some((cards, qcfg.lanes));
                 // (as the launch plans it: in the command area the parent would choose, and with the
                 // width it would run, where a wide one the engine chose gives way to 1,024 rows)
-                let plan_load = || -> Result<_, String> {
-                let policy = nc_engine::resolve_prefill_tile_policy()?;
-                let slot_h = nc_engine::prefill_slot_h()?;
-                let tile_rows = nc_engine::resolve_arena_tile_rows_for_spec(
-                    policy, &nc_spec, cards, qcfg.max_ctx, qcfg.lanes as usize, slot_h,
-                )?;
-                let ((_, p), formats, _) = formats.place_with_draft(
-                    &nc_spec, settings.clone(), mtp_layout, false, |formats| nc_engine::with_admitted_tiles(policy, tile_rows, false, |tile_rows| nc_engine::plan_with_readers(
-                        &nc_spec.clone().with_scan(formats, true)?,
-                        &pci_list,
-                        qcfg.max_ctx,
-                        qcfg.lanes as usize,
-                        tile_rows,
-                        slot_h,
-                        (qcfg.vision_max_patches > 0).then_some(qcfg.vision_max_patches),
-                        // Even K=0 on multiple ranks stages the checkpoint's MTP weights.
-                        if cards > 1 && nc_spec.mtp.is_some() {
-                            crate::engine::nemochonk::runtime::drafter::DrafterKind::BuiltInMtp {
-                                depth: crate::engine::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH,
-                            }
-                        } else { drafter },
-                        Some(kv_format),
-                        indexer_format,
-                        &qcfg.nemochonk_transport,
-                        explicit_budgets.clone(), readers, formats,
-                    )))?;
-                Ok((p, formats))
-                };
-                use crate::engine::direct_owner::{nemo_area, CommandArea, NemoArea};
-                let measured = nc_engine::wide_tiles_measured(&qcfg, &formats, kv_format)?;
-                let (p, formats) = match nemo_area(readers.is_some(), cards, qcfg.lanes as usize, measured)? {
-                    NemoArea::Inherited => plan_load()?,
-                    NemoArea::Common => CommandArea::choose(false, plan_load)?.1,
-                    NemoArea::Offered(_) => CommandArea::choose(true, plan_load)?.1,
-                };
+                let (p, formats) = nc_engine::plan_commands(
+                    &qcfg, &nc_spec, cards, readers.is_some(), mtp_layout.is_some(), kv_format,
+                    (formats, settings), false, |formats, settings| {
+                        let policy = nc_engine::resolve_prefill_tile_policy()?;
+                        let slot_h = nc_engine::prefill_slot_h()?;
+                        let tile_rows = nc_engine::resolve_arena_tile_rows_for_spec(
+                            policy, &nc_spec, cards, qcfg.max_ctx, qcfg.lanes as usize, slot_h,
+                        )?;
+                        let ((_, p), formats, _) = formats.place_with_draft(
+                            &nc_spec, settings, mtp_layout, false, |formats| nc_engine::with_admitted_tiles(policy, tile_rows, false, |tile_rows| nc_engine::plan_with_readers(
+                                &nc_spec.clone().with_scan(formats, true)?,
+                                &pci_list,
+                                qcfg.max_ctx,
+                                qcfg.lanes as usize,
+                                tile_rows,
+                                slot_h,
+                                (qcfg.vision_max_patches > 0).then_some(qcfg.vision_max_patches),
+                                // Even K=0 on multiple ranks stages the checkpoint's MTP weights.
+                                if cards > 1 && nc_spec.mtp.is_some() {
+                                    crate::engine::nemochonk::runtime::drafter::DrafterKind::BuiltInMtp {
+                                        depth: crate::engine::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH,
+                                    }
+                                } else { drafter },
+                                Some(kv_format),
+                                indexer_format,
+                                &qcfg.nemochonk_transport,
+                                explicit_budgets.clone(), readers, formats,
+                            )))?;
+                        Ok((p, formats))
+                    },
+                )?.plan;
                 Ok((p, decision, formats))
             })();
             routes.insert(

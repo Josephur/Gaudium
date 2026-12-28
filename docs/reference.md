@@ -2001,6 +2001,9 @@ Generate options:
                         loads try grouped FP8 on one card only. On four cards, or
                         if groups do not fit, they try full FP8. Both fall back
                         to shared BF16 to preserve the requested context.
+                        With two to four lanes on one card, Nano with MTP tries
+                        V2 experts and the full FP8 draft head together when the
+                        wide command area fits. Explicit formats take precedence.
                         GAUDIUM_DRAFT_SHORTLIST=full-fp8 selects the full FP8 head,
                         and 0 keeps the shared head. Grouped tables are cached in
                         <checkpoint>-gaudium-pc/draft-groups. The loaded formats
@@ -2191,7 +2194,10 @@ Generate options:
                         no prompt store or GAUDIUM_NEMO_PREFIX_CHECKPOINTS=1, starts its stage workers
                         on a private copy of their staged Reports profile with the SDK's wide patch if
                         the plan with 96 MiB more on the card fits, and in the common area with a line
-                        in the log if not; any other load keeps the common area,
+                        in the log if not. On the same conditions, Nano with MTP and an FP8 index
+                        can also use the wide area for two to four lanes with 1,024-row tiles, no
+                        mixer split, slot height 32 and pool pinning off. Conflicting overrides
+                        keep the common area. Set GAUDIUM_NEMO_WIDE_COMMANDS=0 to opt out,
                         GAUDIUM_NEMO_PREFILL_SLOT_H=32|64 for opt-in 64-token stacked-row V2 FP8
                         prefill slots (default 32; 64 uses 2x64 bit-exact MME tiles with fewer
                         expert unpacks while writing/decode steps always stay <=32),

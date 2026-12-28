@@ -572,7 +572,8 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             n,
             &launch.live_tag_prefix,
             grant,
-            [],
+            crate::engine::nemochonk::cards::prefill_cache::LANE_TILES.into_iter()
+                .filter(|_| launch.lanes > 1 && launch.wide_profile.is_some()),
             launch.wide_profile.as_deref(),
         )?;
         crate::engine::direct_left::started(child.id(), std::os::fd::AsFd::as_fd(&listener));

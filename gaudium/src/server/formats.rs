@@ -150,6 +150,12 @@ fn same_files(cfg: &ServerConfig, a: &str, b: &str) -> bool {
 pub(super) fn judged(cfg: &ServerConfig, id: &str) -> Result<(Choice, Option<Kind>), String> {
     let mut cfg = cfg.clone();
     let engine = direct::settings(&mut cfg, id).ok_or("This model runs on the old engine.")??;
+    // The target as well as the head can change when the larger command area fits.
+    if (2..=4).contains(&engine.lanes) && engine.precision == crate::engine::fp8_graph::WeightPrecision::Auto
+        && direct::family_of(id) == Some(crate::model_spec::ModelFamily::NemoChonk)
+    {
+        return loaded_as(&cfg, id, None).map(|a| (a.choice, a.kind)).map_err(Refusal::text);
+    }
     let l = loaded(&engine)?;
     Ok((choice_of(&cfg, id, &l), l.drafter))
 }
@@ -277,7 +283,8 @@ fn loaded_as(cfg: &ServerConfig, id: &str, capacity: Option<u64>) -> Result<Admi
     let mut cfg = cfg.clone();
     let plan = direct::plan(&mut cfg, id, capacity).ok_or_else(|| Refusal::Other("This model runs on the old engine.".into()))??;
     let mut l = loaded(&plan.engine).map_err(Refusal::Other)?;
-    if let Some(fp8) = plan.planned_draft_fp8 {
+    if let Some((weights, fp8)) = plan.planned_nemo {
+        l.weights = weights;
         l.draft_fp8 = l.drafter.map(|_| fp8);
     }
     Ok(Admitted {

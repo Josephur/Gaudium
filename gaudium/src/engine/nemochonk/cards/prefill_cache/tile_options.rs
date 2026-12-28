@@ -12,6 +12,15 @@ use crate::engine::nemochonk::runtime::engine::{
 use super::page_budget::{pool_pages, POOL_PAGES};
 use std::path::PathBuf;
 
+/// A larger pool for several lanes keeps the measured programs. The one-lane
+/// wide defaults would also change the mixers, slot height and tile selection.
+pub(crate) const LANE_TILES: [(&str, &str); 4] = [
+    (PREFILL_TILE_ENV, "1024"),
+    (PREFILL_SLOT_H_ENV, "32"),
+    (PREFILL_POOL_PIN_ENV, "0"),
+    (SPLIT_ENV, "0"),
+];
+
 const SPLIT_ENV: &str = "GAUDIUM_NEMO_PREFILL_SPLIT_MIXER";
 const HOIST_ENV: &str = "GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS";
 const ZERO_EDMA_ENV: &str = "GAUDIUM_NEMO_PREFILL_ZERO_EDMA";
