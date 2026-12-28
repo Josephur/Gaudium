@@ -115,6 +115,8 @@ pub(super) struct Seen {
     pub(super) downloads: Mutex<Vec<(usize, u64, usize)>>,
     /// Fail or cancel immediately before this rank acknowledges a prefix frame.
     pub(super) prefix_fault: Mutex<Option<PrefixFault>>,
+    pub(super) cancel_tile: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    pub(super) checkpoints: Mutex<Vec<(usize, u64)>>,
     /// Shorten the parent after the writer requests compact frames.
     pub(super) truncate_parent: Mutex<Option<std::path::PathBuf>>,
     pub(super) packed: Mutex<[usize; 4]>,
@@ -427,6 +429,9 @@ impl CardStageBackend for Stage {
         std::thread::sleep(self.step_time);
         if self.rank == 0 {
             self.seen.order.lock().unwrap().push((tile.lane, true));
+            if let Some(stop) = self.seen.cancel_tile.lock().unwrap().take() {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
         let behind = self.take_rows(0, tile.lane, tile.start_pos, tile.active_rows as usize, tokens)?;
         Ok(behind.last().copied().filter(|_| self.rank + 1 == self.world))
@@ -505,6 +510,10 @@ impl CardStageBackend for Stage {
     fn rollback_lane(&mut self, lane: usize, accepted_pos: u64) -> Result<(), String> {
         self.seen.rollbacks.lock().unwrap()[self.rank] += 1;
         self.cut(lane, accepted_pos, "rollback")
+    }
+    fn save_lane_checkpoint(&mut self, lane: usize, pos: u64) -> Result<(), String> {
+        self.seen.checkpoints.lock().unwrap().push((lane, pos));
+        Ok(())
     }
     fn restore_lane_checkpoint(&mut self, lane: usize, pos: u64) -> Result<(), String> {
         self.lanes[lane].soft.clear();

@@ -968,6 +968,12 @@ struct ActiveLane {
 }
 
 impl ActiveLane {
+    // TODO(rusty-bends-overhaul): cancellation is sticky until all submitted work for this lane drains.
+    fn cancelled(&mut self) -> bool {
+        self.cancelling = self.cancelling || self.job.cancel.load(Ordering::Relaxed);
+        self.cancelling
+    }
+
     fn finish_draft(&mut self, tokens: Vec<i32>) {
         self.draft_in_flight = false;
         self.mtp_primed_until = self.history.len().saturating_sub(1);
@@ -2268,9 +2274,7 @@ pub(crate) fn serve_lane_feed_with_vision(
             // 2. Check cancellations and retire any cancelled/finished lanes whose in_flight == 0.
             for lane_idx in 0..cfg.max_lanes {
                 if let Some(active) = lanes[lane_idx].as_mut() {
-                    if !active.cancelling && active.job.cancel.load(Ordering::Relaxed) {
-                        active.cancelling = true;
-                    }
+                    active.cancelled();
                 }
                 let retire = lanes[lane_idx]
                     .as_ref()
@@ -3141,12 +3145,14 @@ pub(crate) fn serve_lane_feed_with_vision(
                                             .mtp_primed_until
                                             .max(start_pos as usize + online_mtp_primed_rows);
                                     }
-                                    if !active.cancelling && !active.finished {
+                                    if !active.cancelled() && !active.finished {
                                         (active.job.out)(LaneOut::PromptRead {
                                             rows: active.prompt_committed as u64,
                                             cached: active.reused_tokens as u64,
                                         });
-                                        if is_last_prompt_tile {
+                                        // The progress callback itself can cancel. Drain already submitted
+                                        // tiles without publishing a checkpoint or the first token.
+                                        if !active.cancelled() && is_last_prompt_tile {
                                             if cfg.enable_prefix_reuse
                                                 && active.job.params.cache_prompt
                                                 && active.prompt_len() > 0

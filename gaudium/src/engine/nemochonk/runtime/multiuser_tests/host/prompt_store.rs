@@ -804,6 +804,51 @@ fn snapshot_job(cancel: Arc<AtomicBool>) -> LaneJob {
 }
 
 #[test]
+fn cancelling_the_last_tile_publishes_neither_checkpoint_nor_token() {
+    for ranks in [1, 4] {
+        let (mut cluster, seen) = cards::cards(prefix_setup(1, false), ranks);
+        let mut prefix = PrefixTracker::new(1, 1024);
+        for (in_tile, on_progress) in [(true, false), (false, true), (false, false)] {
+            let stop = Arc::new(AtomicBool::new(false));
+            if in_tile {
+                *seen.cancel_tile.lock().unwrap() = Some(stop.clone());
+            }
+            let mut job = snapshot_job(stop.clone());
+            job.prompt.truncate(1024);
+            job.params.max_new = 1;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (mut progress, mut tokens) = (0, Vec::new());
+            job.out = Box::new(move |ev| match ev {
+                LaneOut::PromptRead { rows, .. } => {
+                    progress = rows;
+                    if on_progress {
+                        stop.store(true, Ordering::Release);
+                    }
+                }
+                LaneOut::Token(t) => tokens.push(t),
+                LaneOut::Done(done) => tx.send((progress, std::mem::take(&mut tokens), done.report.unwrap())).unwrap(),
+                _ => {}
+            });
+            let cfg = SchedulerConfig::for_cluster(1, MAX_CTX, 1024, ranks);
+            serve_single_with_prefix(&mut cluster, &mut NullDrafter, cfg, job, &mut prefix).unwrap();
+            let (progress, tokens, report) = rx.try_recv().unwrap();
+            let saved = std::mem::take(&mut *seen.checkpoints.lock().unwrap());
+            assert_eq!(tokens, report.generated_tokens);
+            if in_tile || on_progress {
+                assert!(saved.is_empty() && tokens.is_empty(), "saved {saved:?}, sent {tokens:?}");
+                assert!(report.stopped_by_cancel);
+                assert_eq!(progress, if in_tile { 0 } else { 1024 });
+            } else {
+                assert_eq!(saved, vec![(0, 1024); ranks]);
+                assert_eq!(tokens, reply_alone(&[7; 1024], 1));
+                assert_eq!(report.reused_tokens, 0);
+            }
+        }
+        cluster.close_all().unwrap();
+    }
+}
+
+#[test]
 fn four_rank_failure_or_late_cancel_never_commits_a_partial_prefix() {
     for (upload, cancel) in [(false, false), (false, true), (true, false), (true, true)] {
         let files = Directory::new(&format!("atomic-{upload}-{cancel}"), SaveAt::Last);
