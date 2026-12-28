@@ -740,6 +740,7 @@ pub(super) fn run_chat(
     rounds: Option<&mut tool_loop::Rounds>,
 ) {
     let t_arrival = Instant::now();
+    let mut waited = WaitStages::new(t_arrival);
     let begun = rounds.as_deref().and_then(|r| r.sink.clone());
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if state.is_image_request(val) {
@@ -769,6 +770,7 @@ pub(super) fn run_chat(
             return;
         }
     };
+    waited.ends(Stage::Template);
     ignored.extend(prompt.ignored.iter().cloned());
     // CPU media can be prepared before admission. A hardware decoder must
     // borrow the resident context, so only probe sizes in that case. Never
@@ -791,6 +793,7 @@ pub(super) fn run_chat(
             return;
         }
     };
+    waited.ends(Stage::Tokenizing);
     // a part that is left out has a note to the model in its place (`MediaPart::unusable`)
     for l in media.iter().flat_map(RequestMedia::left_out).chain(audio.left_out()) {
         eprintln!("[server] {l}");
@@ -808,6 +811,7 @@ pub(super) fn run_chat(
         api,
         PreparedPrompt {
             t_arrival,
+            waited,
             fusion_admission,
             idx,
             prompt,

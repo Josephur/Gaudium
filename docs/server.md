@@ -409,6 +409,10 @@ the end),
 `tool_calls`, `ignored` (section 1) and `sampling` (`greedy`, `temperature`, `top_k`, `top_p`, `min_p`,
 `seed`; `seed` is `null` for a greedy request). Further sections appear when they apply: 7.5 to 7.9.
 
+A request that waits 500 ms or more before the engine takes it leaves a line in the server's log with the
+time of each stage: template, tokenizing, fields, queue turn, model load, parameters, card lock or lane, engine.
+For a model with several lanes, "card lock or lane" also holds the wait for the turn and the model load.
+
 `cut` appears where the reply is not whole: `"stop"` if a stop of the server ended it, `"cancel"` if it was
 cancelled by its id. With several choices at least one is not whole, and each one's `finish_reason` says which.
 

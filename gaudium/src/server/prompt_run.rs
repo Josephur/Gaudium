@@ -6,6 +6,8 @@ use super::*;
 pub(super) struct PreparedPrompt {
     /// When the request arrived (its queue time starts here).
     pub(super) t_arrival: Instant,
+    /// What it waited for since then.
+    pub(super) waited: WaitStages,
     /// Original DFusion controls, including for a subsequent tool round.
     pub(super) fusion_admission: Option<u64>,
     /// The model it runs on.
@@ -36,6 +38,7 @@ pub(super) fn run_prompt(
 ) {
     let PreparedPrompt {
         t_arrival,
+        mut waited,
         fusion_admission,
         idx,
         prompt,
@@ -650,6 +653,7 @@ pub(super) fn run_prompt(
     // A lane session owns the turn during inference. If the media is
     // still to be decoded, take a short turn first and return it before joining lanes.
     let needs_turn = early.is_ok() && (!lane_mode || device_media);
+    waited.ends(Stage::Fields);
     let mut turn = needs_turn
         .then(|| {
             state.turns.acquire_unless(
@@ -660,6 +664,7 @@ pub(super) fn run_prompt(
             )
         })
         .flatten();
+    waited.ends(Stage::QueueTurn);
 
     // Cancelled while it waited (a cancel, a DELETE of its response, the client gone, or the server
     // stops): the request ends here, without the engine.
@@ -798,6 +803,7 @@ pub(super) fn run_prompt(
         return;
     }
 
+    waited.ends(Stage::ModelLoad);
     let lookup_extra_tokens = if !spec_off && !m.is_embedding {
         crate::engine::qwen3::spec::lookup::line_stripped_lookup_tokens(&prompt.text, |block| {
             m.tokenizer.encode(block, false)
@@ -891,6 +897,7 @@ pub(super) fn run_prompt(
         .and_then(|runtime| runtime.lane_capture(&prompt_ids, fusion_request));
     let mut lane_feed: Option<LaneEvents> = None;
     let mut _op = None;
+    waited.ends(Stage::Parameters);
     let (mut engine, hbm_bytes) = if lane_mode {
         let jobs: Vec<LaneJob> = (0..runs)
             .map(|r| LaneJob {
@@ -917,6 +924,7 @@ pub(super) fn run_prompt(
             }
             Err((String::new(), true))
         });
+        waited.ends(Stage::CardLock);
         let (feed, err) = match started {
             Ok(feed) => (Some(feed), None),
             Err(e) => (None, Some(e)),
@@ -960,6 +968,7 @@ pub(super) fn run_prompt(
     } else {
         // Acquire card op lock for exclusive Gaudi 2 execution.
         _op = Some(state.card_op.lock().unwrap());
+        waited.ends(Stage::CardLock);
         if !entry.begins() {
             release_cancel();
             rguard.cancel();
@@ -1008,6 +1017,10 @@ pub(super) fn run_prompt(
     // From here the engine has the request: everything before was the wait for the card (the
     // model load, or another request).
     let queued_ms = t_arrival.elapsed().as_secs_f64() * 1e3;
+    waited.ends(Stage::Engine);
+    if let Some(line) = waited.line() {
+        eprintln!("[server] request {req_num} ({req_id}): {line}");
+    }
     state.publish_request(req_num, format!("{{{}}}", req_base("prefill", queued_ms)));
 
     // Each generation's text -> reasoning, content and tool calls (and the request's stop

@@ -395,6 +395,8 @@ pub(in crate::server) fn handle_completions(state: &Arc<AppState>, req: &HttpReq
             return;
         }
     };
+    let mut waited = WaitStages::new(t_arrival);
+    waited.ends(Stage::Tokenizing);
     // no template: no reasoning opening, no tools, no images
     let prompt = ChatPrompt {
         text,
@@ -416,6 +418,7 @@ pub(in crate::server) fn handle_completions(state: &Arc<AppState>, req: &HttpReq
         api,
         PreparedPrompt {
             t_arrival,
+            waited,
             fusion_admission,
             idx,
             prompt,
