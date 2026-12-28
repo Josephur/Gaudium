@@ -51,3 +51,8 @@ export function effectiveDark() {
 const DOCK_KEY = 'gaudium-ui.dock.collapsed';
 export function loadDockCollapsed() { try { return localStorage.getItem(DOCK_KEY) === '1'; } catch { return false; } }
 export function saveDockCollapsed(v) { try { localStorage.setItem(DOCK_KEY, v ? '1' : '0'); } catch { /* storage blocked: lasts for this tab */ } }
+
+// the part of the model insights shown (a tab of js/ui/insight.js), kept the same way
+const TAB_KEY = 'gaudium-ui.insight.tab';
+export function loadInsightTab() { try { return localStorage.getItem(TAB_KEY); } catch { return null; } }
+export function saveInsightTab(id) { try { localStorage.setItem(TAB_KEY, id); } catch { /* storage blocked: lasts for this tab */ } }

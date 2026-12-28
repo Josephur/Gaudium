@@ -30,7 +30,7 @@ import { visionLimits } from './lib/media.js';
 import { newSegment } from './lib/stream.js';
 import { ghostWanted, ghostSnapshot } from './lib/ghost.js';
 import { blocksOfPath, syncRuntime, wrapMessage, errorMessage, adoptCalls, callIsA2ui, RENDER_TOOL } from './lib/a2ui.js';
-import { loadSettings, saveSettings, applyTheme, effectiveDark, loadDockCollapsed, saveDockCollapsed } from './lib/settings.js';
+import { loadSettings, saveSettings, applyTheme, effectiveDark, loadDockCollapsed, saveDockCollapsed, loadInsightTab, saveInsightTab } from './lib/settings.js';
 
 const settings0 = loadSettings();
 applyTheme(settings0.theme);
@@ -42,7 +42,7 @@ export const store = createStore({
   convs: [], conv: fresh.conv, messages: fresh.messages, saved: false,
   streaming: null, tick: 0,
   hello: null, engine: null, engineAt: 0, downSince: 0, job: null, telemetry: null, live: null, waterfall: null, events: 'connecting',
-  query: '', railOpen: window.innerWidth > 900, insightOpen: window.innerWidth > 900, dialog: null, confirm: null, toast: null, mcp: {},
+  query: '', railOpen: window.innerWidth > 900, insightOpen: window.innerWidth > 900, insightTab: loadInsightTab(), dialog: null, confirm: null, toast: null, mcp: {},
   searchKey: 0, focusKey: 0, renaming: null, now: Date.now(), themeKey: effectiveDark() ? 'd' : 'l', dockCollapsed: loadDockCollapsed(),
   ctxBase: null,     // {convId, key, used, exact}: what the open chat's next turn occupies before the draft (the ring; docs/ui.md 10)
   expandCut: null,   // the compaction node whose earlier messages are shown
@@ -979,7 +979,7 @@ export function App() {
           onClick=${() => set({ insightOpen: !s.insightOpen })}>
           <${Icon} name=${s.insightOpen ? 'right' : 'left'} />${s.insightOpen ? 'Hide model insights' : 'Show model insights'}
         </button>
-        ${s.insightOpen ? html`<${InsightPanel} offered=${offered} radar=${radarNow} mind=${mindShown.mind} mindInfo=${mindShown.info} live=${!!(st && st.seg && st.seg.insight)} running=${!!st} none=${st && st.seg && st.seg.insight && st.seg.insight.none} passage=${s.passage && s.passage.convId === s.conv.id ? s.passage : null}
+        ${s.insightOpen ? html`<${InsightPanel} tab=${s.insightTab} onTab=${(id) => { saveInsightTab(id); set({ insightTab: id }); }} offered=${offered} radar=${radarNow} mind=${mindShown.mind} mindInfo=${mindShown.info} live=${!!(st && st.seg && st.seg.insight)} running=${!!st} none=${st && st.seg && st.seg.insight && st.seg.insight.none} passage=${s.passage && s.passage.convId === s.conv.id ? s.passage : null}
           onPick=${pickChunk} probe=${s.mindProbe} onProbe=${(name) => set({ mindProbe: name })} themeKey=${s.themeKey}
           weights=${weights} weightKey=${s.props && s.props.model_alias} weightsBusy=${busy || !!s.weightsBusy} weightsError=${s.weightsError} onWeights=${setWeights} onRefresh=${loadProps}
           steer=${steerShown.st} steerInfo=${steerShown.info} onSteer=${setSteer} chatSteer=${s.conv.steer} onChatSteer=${(change) => setChatSteer(s.conv.id, change)} steerBusy=${!!s.steerBusy} steerError=${s.steerError} steerMap=${s.steerMap} onSteerMap=${(v) => set({ steerMap: v })} />` : null}

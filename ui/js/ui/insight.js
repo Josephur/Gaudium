@@ -2,7 +2,7 @@
 // feature (/props `insight`). The state comes from lib/insight.js.
 import { html, cx } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { minimapGrid, chunkAt, chunkRange, heatAlpha, probeValue, probeShare, yesStrength, tokenLabel } from '../lib/insight.js';
+import { minimapGrid, chunkAt, chunkRange, heatAlpha, probeValue, probeShare, yesStrength, tokenLabel, insightTabs, shownTab } from '../lib/insight.js';
 import { fmtInt } from '../lib/stats.js';
 import { SteerCards, WeightCard } from './steer.js';
 
@@ -111,14 +111,31 @@ export function UnavailableCard({ feature, why, lead = 'Not available for this m
   </section>`;
 }
 
-// The column beside the chat that holds the panels.
-export function InsightPanel({ weights, weightKey, weightsBusy, weightsError, onWeights, onRefresh, offered, radar, mind, mindInfo, live, running, none, passage, onPick, probe, onProbe, themeKey, steer, steerInfo, onSteer, chatSteer, onChatSteer, steerBusy, steerError, steerMap, onSteerMap }) {
+// The column beside the chat that holds the panels, one tab for each. Only the chosen part is drawn. The weight patch
+// stays in the page while another is shown: its draft is its own until it is applied.
+export function InsightPanel({ tab, onTab, weights, weightKey, weightsBusy, weightsError, onWeights, onRefresh, offered, radar, mind, mindInfo, live, running, none, passage, onPick, probe, onProbe, themeKey, steer, steerInfo, onSteer, chatSteer, onChatSteer, steerBusy, steerError, steerMap, onSteerMap }) {
+  const tabs = insightTabs({ offered, mindInfo, weights, steerInfo });
+  const cur = shownTab(tabs, tab);
+  const at = tabs.findIndex((t) => t.id === cur);
+  const body = useRef(null);
+  useEffect(() => { if (body.current) body.current.scrollTop = 0; }, [cur]);
+  const onKeyDown = (e) => {
+    const to = { ArrowRight: (at + 1) % tabs.length, ArrowLeft: (at + tabs.length - 1) % tabs.length, Home: 0, End: tabs.length - 1 }[e.key];
+    if (to === undefined) return;
+    e.preventDefault(); onTab(tabs[to].id);
+    const b = e.currentTarget.children[to]; if (b) b.focus();
+  };
   return html`<aside class=${cx('insight', live && 'is-live')} aria-label="Model insights">
+    ${tabs.length > 1 ? html`<div class="tabs insight-tabs" role="tablist" aria-label="Parts of the model insights" onKeyDown=${onKeyDown}>
+      ${tabs.map((t) => html`<button key=${t.id} type="button" role="tab" id=${`insight-tab-${t.id}`} aria-controls="insight-body" aria-selected=${t.id === cur} tabIndex=${t.id === cur ? 0 : -1}
+        class=${cx('tab', t.id === cur && 'on')} onClick=${() => onTab(t.id)}>${t.title}</button>`)}</div>` : null}
+    <div class="insight-body" id="insight-body" ref=${body} role=${tabs.length > 1 ? 'tabpanel' : undefined} aria-labelledby=${tabs.length > 1 ? `insight-tab-${cur}` : undefined}>
     ${none ? html`<${UnavailableCard} feature="This reply" lead="Some steps gave no readout" why=${none} />` : null}
-    ${offered.radar ? html`<${RadarPanel} radar=${radar} live=${live} passage=${passage} onPick=${onPick} themeKey=${themeKey} />` : null}
-    ${offered.mind || mindInfo ? html`<${MindPanel} mind=${mind} info=${mindInfo || offered.mind} live=${live} picked=${probe} onProbe=${onProbe} />` : null}
-    ${weights ? html`<${WeightCard} key=${weightKey} info=${weights} busy=${weightsBusy} error=${weightsError} onSet=${onWeights} onRefresh=${onRefresh} />` : null}
-    ${offered.steer || steerInfo ? html`<${SteerCards} offered=${offered.steer} info=${steerInfo || offered.steer} st=${steer} live=${live} running=${running} onSet=${onSteer} chatSteer=${chatSteer} onChatSteer=${onChatSteer} busy=${steerBusy} error=${steerError} view=${steerMap} onView=${onSteerMap} themeKey=${themeKey} />` : null}
-    ${(offered.unavailable || []).map((u) => html`<${UnavailableCard} key=${u.feature} feature=${u.feature} why=${u.why} />`)}
+    ${cur === 'radar' ? html`<${RadarPanel} radar=${radar} live=${live} passage=${passage} onPick=${onPick} themeKey=${themeKey} />` : null}
+    ${cur === 'mind' ? html`<${MindPanel} mind=${mind} info=${mindInfo || offered.mind} live=${live} picked=${probe} onProbe=${onProbe} />` : null}
+    ${cur === 'steer' ? html`<${SteerCards} offered=${offered.steer} info=${steerInfo || offered.steer} st=${steer} live=${live} running=${running} onSet=${onSteer} chatSteer=${chatSteer} onChatSteer=${onChatSteer} busy=${steerBusy} error=${steerError} view=${steerMap} onView=${onSteerMap} themeKey=${themeKey} />` : null}
+    ${weights ? html`<div key="weights" hidden=${cur !== 'weights'}><${WeightCard} key=${weightKey} info=${weights} busy=${weightsBusy} error=${weightsError} onSet=${onWeights} onRefresh=${onRefresh} /></div>` : null}
+    ${cur === 'off' ? offered.unavailable.map((u) => html`<${UnavailableCard} key=${u.feature} feature=${u.feature} why=${u.why} />`) : null}
+    </div>
   </aside>`;
 }
