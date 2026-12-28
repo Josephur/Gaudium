@@ -179,7 +179,7 @@ impl<M: Prepare> Prepare for Pinned<'_, M> {
         };
         *at += 1;
         match how {
-            Spare::Made => Ok(Some(self.on.make(what, f).map_err(|e| format!("no room for a spare program of the control's build: {e}"))?)),
+            Spare::Made => Ok(Some(self.on.make(what, f).map_err(|e| format!("spare program of the control's build: {e}"))?)),
             Spare::Short => {
                 rapid_family::pass();
                 Ok(None)
@@ -553,7 +553,8 @@ mod tests {
         free: usize,
         unit: usize,
         keep: usize,
-        made: Vec<(String, usize)>,
+        /// Name, number and pages of each program on the card.
+        made: Vec<(String, usize, usize)>,
     }
 
     impl Pages {
@@ -562,10 +563,13 @@ mod tests {
         }
         fn emit(&mut self, what: &str) -> Option<usize> {
             rapid_family::pass();
-            let cost = self.unit * (1 + what.matches('+').count());
-            self.free = self.free.checked_sub(cost)?;
-            self.made.push((what.into(), rapid_family::emitted()));
-            Some(cost)
+            let pages = self.unit * (1 + what.matches('+').count());
+            self.free = self.free.checked_sub(pages)?;
+            self.made.push((what.into(), rapid_family::emitted(), pages));
+            Some(rapid_family::emitted())
+        }
+        fn programs(&self) -> Vec<(String, usize)> {
+            self.made.iter().map(|(name, n, _)| (name.clone(), *n)).collect()
         }
     }
 
@@ -578,16 +582,21 @@ mod tests {
             Ok(if self.free <= self.keep { None } else { self.emit(what) })
         }
         fn release(&mut self, v: Vec<usize>) -> super::super::Result<()> {
-            self.free += v.iter().sum::<usize>();
+            for n in v {
+                let at = self.made.iter().position(|m| m.1 == n).ok_or("a program released twice")?;
+                self.free += self.made.remove(at).2;
+            }
             Ok(())
         }
     }
 
-    /// Two programs a load needs and the spare ones named, as [`super::super::build_programs`] asks for them.
+    /// Two programs a load needs, a spare set of three and the spare ones named, as
+    /// [`super::super::build_programs`] asks for them.
     fn build<M: Prepare>(m: &mut M, spare: &[&str]) -> super::super::Result<()> {
         for what in ["a", "b"] {
             m.make(what, &mut |_, _| Ok(()))?;
         }
+        super::super::set(m, true, 3, |i| ["t0", "t-wide+++++++", "t2"][i].to_string(), |_, _, _| Ok(()))?;
         for what in spare {
             m.spare(what, &mut |_, _| Ok(()))?;
         }
@@ -603,33 +612,38 @@ mod tests {
             rapid_family::candidate(1024, 0, Default::default(), || {
                 let mut m = Pinned { on: Pages::new(unit), spares, follow: follow.then_some(0) };
                 let done = build(&mut m, names).map_err(|e| e.to_string());
-                (done, m.on.made, m.on.free, m.follow)
+                (done, m.on.programs(), m.on.free, m.follow)
             })
             .0
         };
         let mut spares = Vec::new();
         let (done, control, free, _) = run(10, &mut spares, false, &SPARE);
         assert!(done.is_ok() && free == 20);
-        // the wide one was emitted and found no room, and the last was not tried
+        // The set was released again when its second program found no room, and its third was not asked for.
+        // Of the others the wide one was emitted and found no room, and the last was not tried.
         let how: Vec<Spare> = spares.iter().map(|s| s.1).collect();
-        assert_eq!(how, [[Spare::Made; 5].as_slice(), &[Spare::Short, Spare::Made, Spare::Kept]].concat());
-        assert_eq!(control.last().unwrap(), &("s6".to_string(), 9));
+        let (made, short) = (Spare::Made, Spare::Short);
+        assert_eq!(how, [made, short, made, made, made, made, made, short, made, Spare::Kept]);
+        let names: Vec<&str> = control.iter().map(|p| p.0.as_str()).collect();
+        assert_eq!(names, ["a", "b", "s1", "s2", "s3", "s4", "s5", "s6"]);
+        // (numbers 3 and 4 went to the set, 10 to the wide one)
+        assert_eq!((control[2].1, control[7].1), (5, 11));
         // by itself a build of shorter programs has room for one more spare program
         let own = run(9, &mut Vec::new(), false, &SPARE).1;
         assert_eq!(own.len(), control.len() + 1);
         // following the control's it makes the same programs under the same numbers, with pages left
         for unit in [9, 10, 12] {
             let (done, made, free, came) = run(unit, &mut spares, true, &SPARE);
-            assert!(done.is_ok() && made == control && came == Some(SPARE.len()), "{unit}: {done:?} {made:?}");
+            assert!(done.is_ok() && made == control && came == Some(spares.len()), "{unit}: {done:?} {made:?}");
             assert_eq!(free, 100 - 8 * unit);
         }
         // programs too long for the pages of the load: refused, with nothing run under other programs
         let (done, ..) = run(14, &mut spares, true, &SPARE);
-        assert!(done.unwrap_err().contains("no room for a spare program of the control's build"));
+        assert!(done.unwrap_err().contains("spare program of the control's build: no command pages"));
         // another list of spare programs than the control's is no build of this load
         let (done, ..) = run(10, &mut spares, true, &["s1", "s3"]);
-        assert!(done.unwrap_err().contains("s3 is not spare program 1 of the control's build"));
-        assert_eq!(spares.len(), SPARE.len());
+        assert!(done.unwrap_err().contains("s3 is not spare program 3 of the control's build"));
+        assert_eq!(spares.len(), 2 + SPARE.len());
     }
 
     #[test]
