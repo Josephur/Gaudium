@@ -603,19 +603,25 @@ impl StageFormats {
             && self.draft_head == DraftShortlistConfig::disabled()
             && settings.draft_head.is_none() && settings.draft_full_fp8.is_none();
         if implicit {
-            let mut faster = settings.clone();
-            faster.draft_head = Some("full-fp8".into());
-            let attempt = Self::resolve(spec, faster.vars()).and_then(|formats| {
-                place(&formats).map(|plan| (plan, formats, faster))
-            });
-            match attempt {
-                Ok(planned) => return Ok(planned),
-                Err(reason) => {
-                    let plan = place(&self)?;
-                    if log_fallback {
-                        eprintln!("[nemochonk] keeping the shared BF16 draft head to preserve context ({reason})");
+            // The grouped table can require more HBM than a full FP8 head.
+            // Place each complete layout before committing the worker settings.
+            // TODO(rusty-bends-overhaul): only a one-card, one-lane load may choose groups implicitly.
+            let heads: &[&str] = if mtp_layout == Some((1, 1)) {
+                &["groups", "full-fp8"]
+            } else {
+                &["full-fp8"]
+            };
+            for &head in heads {
+                let mut candidate = settings.clone();
+                candidate.draft_head = Some(head.into());
+                match Self::resolve(spec, candidate.vars()).and_then(|formats| {
+                    place(&formats).map(|plan| (plan, formats, candidate))
+                }) {
+                    Ok(planned) => return Ok(planned),
+                    Err(reason) if log_fallback => {
+                        eprintln!("[nemochonk] skipping automatic draft head {head} to preserve context ({reason})");
                     }
-                    return Ok((plan, self, settings));
+                    Err(_) => {}
                 }
             }
         }

@@ -12,6 +12,8 @@ use crate::engine::{direct_dense, direct_vit::rows::par_rows_with_threads};
 use crate::vision::host_vit::host_vision_threads;
 use crate::wide::wide;
 
+pub(crate) mod cache;
+
 /// Rows of a tile.
 pub const TILE: usize = 16;
 /// Columns of the sketch of a row that the grouping works on.
@@ -165,19 +167,27 @@ fn nearest<const N: usize>(rows: &[f32], centres: &[f32], threads: usize) -> Vec
         .map(|part| (0..SKETCH).map(|p| std::array::from_fn(|lane| part.get(lane * SKETCH + p).copied().unwrap_or(0.0))).collect())
         .collect();
     let mut out = vec![[0u32; N]; rows.len() / SKETCH];
-    par_rows_with_threads(&mut out, 1, threads, |i, to| {
-        let mut best = [(f32::NEG_INFINITY, 0); N];
+    // A block of 64 centres is 64 KiB. Reuse it for several rows
+    // before moving on, without changing accumulation or tie order.
+    const BATCH: usize = 16;
+    par_rows_with_threads(&mut out, BATCH, threads, |i, to| {
+        let mut best = [[(f32::NEG_INFINITY, 0); N]; BATCH];
+        let batch = &rows[i * BATCH * SKETCH..][..to.len() * SKETCH];
         for (b, block) in blocks.iter().enumerate() {
-            for (lane, &s) in score_block(&rows[i * SKETCH..][..SKETCH], block).iter().enumerate() {
-                let c = b * LANES + lane;
-                if s > best[N - 1].0 && c * SKETCH < centres.len() {
-                    let at = best.partition_point(|b| b.0 >= s);
-                    best.copy_within(at..N - 1, at + 1);
-                    best[at] = (s, c as u32);
+            for (row, best) in batch.chunks_exact(SKETCH).zip(&mut best) {
+                for (lane, &s) in score_block(row, block).iter().enumerate() {
+                    let c = b * LANES + lane;
+                    if s > best[N - 1].0 && c * SKETCH < centres.len() {
+                        let at = best.partition_point(|b| b.0 >= s);
+                        best.copy_within(at..N - 1, at + 1);
+                        best[at] = (s, c as u32);
+                    }
                 }
             }
         }
-        to[0] = best.map(|b| b.1);
+        for (dst, scores) in to.iter_mut().zip(best) {
+            *dst = scores.map(|b| b.1);
+        }
     });
     out
 }
@@ -416,6 +426,16 @@ pub fn pack_with_threads(
     order: &[i32],
     threads: usize,
 ) -> Result<PackedGroups, String> {
+    pack_measured(raw, plan, order, threads, || {})
+}
+
+fn pack_measured(
+    raw: &[u8],
+    plan: &GroupsPlan,
+    order: &[i32],
+    threads: usize,
+    grouped: impl FnOnce(),
+) -> Result<PackedGroups, String> {
     let (dim, vocab, shape) = (plan.dim as usize, order.len(), plan.shape);
     let mut seen = vec![false; vocab];
     for &id in order {
@@ -429,6 +449,7 @@ pub fn pack_with_threads(
     }
     let mean = mean_row(raw, dim, threads);
     let of = group_rows_with_threads(raw, dim, &mean, shape.groups, threads);
+    grouped();
     let mut groups = vec![Vec::new(); shape.groups];
     order[shape.fixed..].iter().for_each(|&id| groups[of[id as usize] as usize].push(id));
 
@@ -787,6 +808,25 @@ mod tests {
         assert!(GroupsPlan::new(ok, 5632, 20_000).is_err());
         assert!(GroupsPlan::new(ok, 5600, 262_144).is_err());
         assert!((0..4096).map(entry).collect::<std::collections::BTreeSet<_>>().into_iter().eq(0..4096));
+    }
+
+    #[test]
+    fn batched_nearest_preserves_scores_ties_and_partial_blocks() {
+        let input = |n| (0..n * SKETCH).map(|i| ((i * 17 % 37) as f32 - 18.0) / 31.0).collect::<Vec<_>>();
+        let mut rows = input(35);
+        rows[..SKETCH].fill(0.0);
+        let centres = input(135);
+        let mut expected = Vec::new();
+        for row in rows.chunks_exact(SKETCH) {
+            let mut scores: Vec<_> = centres.chunks_exact(SKETCH).enumerate().map(|(i, centre)| {
+                let dot = row.iter().zip(centre).fold(0.0f32, |s, (x, c)| s + x * c);
+                (dot, i as u32)
+            }).collect();
+            scores.sort_by(|a,b| b.0.partial_cmp(&a.0).unwrap());
+            expected.push(std::array::from_fn(|i| scores[i].1));
+        }
+        assert_eq!(nearest::<NEAR>(&rows, &centres, 3), expected);
+        assert_eq!(nearest::<1>(&rows, &centres, 1), expected.iter().map(|r| [r[0]]).collect::<Vec<_>>());
     }
 
     #[test]
