@@ -1,4 +1,6 @@
 //! Portable, card-free decisions shared by the experiment runner and host tests.
+// The engine's own scheduler: a candidate differs from what serving runs only in its weights.
+pub use super::priority::{issue, mapping, Weights, Work};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -282,7 +284,7 @@ impl Trial {
                 ))
             }
         };
-        let weights = Weights::parse(scores)?;
+        let weights = weights(scores)?;
         let (extra, pipeline) = match extra {
             [_entry, depth] if phase == Phase::Prefill => {
                 let n = number(depth)?;
@@ -382,28 +384,15 @@ pub fn trials(s: &str) -> Result<Vec<Trial>, String> {
     Ok(trials)
 }
 
-/// Priorities of ready operations. Zero keeps the engine's original order.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Weights(pub [i32; 6]);
-
-impl Weights {
-    fn parse(s: &str) -> Result<Self, String> {
-        let v: Vec<_> = s
-            .split(',')
-            .map(|x| x.parse::<i32>().map_err(|_| "invalid priority"))
-            .collect::<Result<_, _>>()?;
-        if v.len() != 6 || v.iter().any(|&w| !(-1024..=1024).contains(&w)) {
-            return Err("need six integer priorities between -1024 and 1024".into());
-        }
-        Ok(Self(v.try_into().map_err(|_| "priority length")?))
+fn weights(s: &str) -> Result<Weights, String> {
+    let v: Vec<_> = s
+        .split(',')
+        .map(|x| x.parse::<i32>().map_err(|_| "invalid priority"))
+        .collect::<Result<_, _>>()?;
+    if v.len() != 6 || v.iter().any(|&w| !(-1024..=1024).contains(&w)) {
+        return Err("need six integer priorities between -1024 and 1024".into());
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct Work {
-    pub matrix: bool,
-    pub bytes: u64,
-    pub after: Vec<usize>,
+    Ok(Weights(v.try_into().map_err(|_| "priority length")?))
 }
 
 fn is_pin(s: &str) -> bool {
@@ -451,86 +440,6 @@ pub fn orders(data: &str) -> Result<Orders, String> {
         return Err("empty graph script".into());
     }
     Ok(orders)
-}
-
-/// Topological sort, prioritising matrix work, downstream depth, fanout,
-/// matrix size, issue position and staying on the same engine respectively.
-// TODO(rusty-bends-overhaul): each original index is issued once after every predecessor, regardless of score.
-pub fn issue(work: &[Work], weights: Weights) -> Result<Vec<usize>, String> {
-    let n = work.len();
-    let mut children = vec![Vec::new(); n];
-    let mut left = Vec::with_capacity(n);
-    let mut depth = vec![0i64; n];
-    let mut ready = BTreeSet::new();
-    for (i, node) in work.iter().enumerate().rev() {
-        let mut parents = BTreeSet::new();
-        for &p in &node.after {
-            if p >= i || !parents.insert(p) {
-                return Err(format!("invalid edge {p} -> {i}"));
-            }
-            children[p].push(i);
-            depth[p] = depth[p].max(depth[i] + 1);
-        }
-        if node.after.is_empty() {
-            ready.insert(i);
-        }
-    }
-    left.extend(work.iter().map(|w| w.after.len()));
-    let [matrix, critical, fan, size, position, locality] = weights.0.map(i64::from);
-    let priority: Vec<_> = work
-        .iter()
-        .enumerate()
-        .map(|(i, w)| {
-            matrix * i64::from(w.matrix)
-                + critical * depth[i]
-                + fan * children[i].len() as i64
-                + size * i64::from(w.bytes.max(1).ilog2())
-                + position * i as i64
-        })
-        .collect();
-    let mut out = Vec::with_capacity(n);
-    let mut last = None;
-    while let Some(&i) = ready.iter().max_by_key(|&&j| {
-        (
-            priority[j] + locality * i64::from(last == Some(work[j].matrix)),
-            std::cmp::Reverse(j),
-        )
-    }) {
-        ready.remove(&i);
-        last = Some(work[i].matrix);
-        out.push(i);
-        for &c in &children[i] {
-            left[c] -= 1;
-            if left[c] == 0 {
-                ready.insert(c);
-            }
-        }
-    }
-    if out.len() != n {
-        return Err("incomplete schedule".into());
-    }
-    Ok(out)
-}
-
-// TODO(rusty-bends-overhaul): changing issue order preserves the complete edge set and refuses omissions or duplications.
-pub fn mapping(order: &[usize], work: &[Work]) -> Result<Vec<usize>, String> {
-    let mut at = vec![usize::MAX; work.len()];
-    if order.len() != work.len() {
-        return Err("wrong schedule length".into());
-    }
-    for (new, &old) in order.iter().enumerate() {
-        if old >= at.len()
-            || at[old] != usize::MAX
-            || work[old]
-                .after
-                .iter()
-                .any(|&p| at.get(p).is_none_or(|&x| x >= new))
-        {
-            return Err(format!("invalid issue at {new}, source {old}"));
-        }
-        at[old] = new;
-    }
-    Ok(at)
 }
 
 #[cfg(test)]
@@ -677,31 +586,5 @@ mod tests {
         assert!(batch(&format!("{GOOD}\t-\t3")).is_err());
         assert!(batch(&format!("{full}\t-\t0")).is_err());
         assert!(batch(&full.replace("1024", "2048")).is_err());
-    }
-    #[test]
-    fn preserve_every_edge_and_refuse_bad_input() {
-        let mut w: Vec<_> = (0..160)
-            .map(|i| Work {
-                matrix: i % 2 == 1,
-                bytes: 100 * i as u64,
-                after: (0..i).filter(|p| (p * 19 + i * 17) % 37 == 0).collect(),
-            })
-            .collect();
-        for v in -10..=10 {
-            let order = issue(&w, Weights([v, 3, -v, 6, 1, v])).unwrap();
-            assert!(mapping(&order, &w).is_ok());
-        }
-        assert_eq!(
-            issue(&w, Weights::default()).unwrap(),
-            (0..w.len()).collect::<Vec<_>>()
-        );
-        assert!(mapping(&[0], &w).is_err());
-        assert!(mapping(&vec![0; w.len()], &w).is_err());
-        assert!(mapping(&(0..w.len()).rev().collect::<Vec<_>>(), &w).is_err());
-        w[0].after = vec![3];
-        assert!(issue(&w, Weights::default()).is_err());
-        w[0].after.clear();
-        w[3].after = vec![2, 2];
-        assert!(issue(&w, Weights::default()).is_err());
     }
 }

@@ -10,6 +10,7 @@ pub(super) use rank::{install, opened, picked, scored, worker};
 mod plan;
 mod program;
 mod replay;
+use crate::engine::direct_schedule::priority;
 
 use super::*;
 use plan::{Trial, MAX_ROWS, STEP_ROWS};

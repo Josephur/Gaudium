@@ -25,6 +25,7 @@ use crate::engine::direct_load::{
 };
 use crate::engine::direct_steer::{self, AutoVerdict, SteerKernel, SteerPlan, SteerText, DOSE_CELL_BYTES};
 use crate::engine::direct_row_list::{self, LIST_BYTES};
+use crate::engine::direct_schedule::{StepLoad, StepOrder};
 use crate::engine::direct_trace;
 use crate::engine::direct_vit::{room::Room, DirectVit, Hold, Workspace};
 use crate::engine::lane_media::Fault;
@@ -50,7 +51,7 @@ use crate::verified::mtp_ctx_seen;
 use crate::vision::PreparedImage;
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
-    packets::dag::Operation,
+    packets::dag::{Node, Operation},
     runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer},
     tpc::{Coefficients, H6_VERSION},
 };
@@ -118,6 +119,11 @@ pub(crate) struct Model {
     pub eos: Vec<i32>,
     /// What the step taps read, where a display was asked for ([`super::taps`]).
     pub taps: Option<DirectPlan>,
+    /// How the programs of the decode steps are launched: one row, a drafter's block and the rows that
+    /// check it, and the steps lanes share.
+    pub step_order: StepOrder,
+    /// What that is for this load without the setting.
+    pub step_default: StepOrder,
     /// The checkpoint and, where the load drafts, its drafter. The plan was made from these very mappings. The load
     /// takes them, copies from them and closes them (`None` from then on).
     pub files: Option<WeightFiles>,
@@ -180,7 +186,15 @@ pub(super) fn describe_tiled(o: &Options, widest: bool) -> Result<Model> {
     let plan = plan::fit_lanes_steered(&d, o.max_ctx, o.hbm_budget, o.lanes, o.keep, readers, vision, least, steer_app)?;
     d.attend = plan.attend;
     let drafter = draft::geom(&d, o.max_ctx, plan.tile)?;
-    Ok(Model { spec, d, plan, drafter, eos, taps, files: Some(files) })
+    let (step_order, step_default) = StepOrder::of_load(StepLoad {
+        bf16: !(d.fp8_banks || d.fp8 || d.kv_fp8),
+        plain: taps.is_none() && o.steer.is_none() && !o.dump,
+        // (this engine opens one card)
+        cards: 1,
+        lanes: o.lanes,
+        positions: plan.max_ctx,
+    })?;
+    Ok(Model { spec, d, plan, drafter, eos, taps, step_order, step_default, files: Some(files) })
 }
 
 /// What [`weights`] went through.
@@ -710,6 +724,17 @@ struct SteerState {
     verified_steps: u64,
 }
 
+/// The nodes of a program in the order they are launched in: those of a step (`step_order`) in the
+/// load's order, any other as listed. A Rapid candidate starts from there.
+fn issued(nodes: Vec<Node>, step_order: Option<StepOrder>) -> Result<Vec<Node>> {
+    let nodes = step_order.unwrap_or(StepOrder::Listed).issue(nodes)?;
+    #[cfg(feature = "rapid-family")]
+    if step_order.is_some() == (crate::engine::rapid_family::rows() == 1) {
+        return crate::engine::rapid_family::issue(nodes);
+    }
+    Ok(nodes)
+}
+
 /// Prepares and verifies the programs of `l`, its persistent tensors bound by name in `names` and
 /// its intermediates in `scratch`. On failure none stays prepared.
 #[allow(clippy::too_many_arguments)]
@@ -721,7 +746,7 @@ fn prepare(
     names: &BTreeMap<String, Span>,
     scratch: Span,
     what: &str,
-    #[cfg(feature = "rapid-family")] is_step: bool,
+    step_order: Option<StepOrder>,
 ) -> Result<Step> {
     let spans = bind::spans(l, names, scratch)?;
     let edges = bind::edges(l, &spans)?;
@@ -747,13 +772,7 @@ fn prepare(
         // (inferring them again costs more than the rest of the preparation), and the constructor refuses
         // a program where one is missing.
         let built = session.prepare_tiled_mixed_pipeline(|b| {
-            let nodes = program::nodes(l, &spans, &edges, &p, words, &mut launcher(kernels, b))?;
-            #[cfg(feature = "rapid-family")]
-            let nodes = if is_step == (crate::engine::rapid_family::rows() == 1) {
-                crate::engine::rapid_family::issue(nodes)?
-            } else {
-                nodes
-            };
+            let nodes = issued(program::nodes(l, &spans, &edges, &p, words, &mut launcher(kernels, b))?, step_order)?;
             Ok(direct_trace::thin(nodes, direct_trace::skip()?))
         });
         let dag = match built {
@@ -1048,8 +1067,8 @@ impl Engine {
 
     /// Runs the programs of the step at position `pos`, of a drafting step there and of the last prompt
     /// tile once each with queue markers and writes every dispatch (program, engine, start and end in
-    /// microseconds, nodes, operations) to `dir/step.tsv`, `dir/draft.tsv` and `dir/prompt.tsv`, and [`Self::chain`] to `dir/chain.tsv`. The caches keep what the runs
-    /// write: for the end of a measurement.
+    /// microseconds, nodes, operations) to `dir/step.tsv`, `dir/draft.tsv` and `dir/prompt.tsv`, and [`Self::chain`] to `dir/chain.tsv`. All of them
+    /// launch as listed, whatever the load's [`StepOrder`]. The caches keep what the runs write: for the end of a measurement.
     pub(crate) fn profile(&mut self, pos: u64, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         let bucket = self.bucket(pos);
@@ -1288,7 +1307,7 @@ impl Engine {
                 link.pool(|pool| places.into_iter().zip(data).try_for_each(|((name, dst), data)| pool.copy(name, dst, data)))
             });
             sent.map_err(s)?;
-            let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, scratch, "expert banks", #[cfg(feature = "rapid-family")] false)?;
+            let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, scratch, "expert banks", None)?;
             let ran = run(session, &made.programs.iter().collect::<Vec<_>>(), "expert banks");
             ran.and(made.release(session, &mut self.routes).map_err(Into::into))?;
         }
@@ -1299,7 +1318,7 @@ impl Engine {
                 for (name, width) in [("W_head", 2 * g.c.hid), ("mtw_fold", 2 * g.c.rank)] {
                     names.insert(name.into(), bufs[name].subspan(rows.start * width, (rows.end - rows.start) * width).map_err(s)?);
                 }
-                let made = prepare(session, &self.kernels, routes, &l, &names, scratch, "drafter fold", #[cfg(feature = "rapid-family")] false)?;
+                let made = prepare(session, &self.kernels, routes, &l, &names, scratch, "drafter fold", None)?;
                 owner.lease.before_program().map_err(s)?;
                 let ran = run(session, &made.programs.iter().collect::<Vec<_>>(), "drafter fold");
                 Ok(ran.and(made.release(session, routes).map_err(Into::into))?)
@@ -1326,6 +1345,10 @@ impl Engine {
                 t_up.elapsed().as_secs_f64(),
                 w.transposed
             );
+        }
+        let order = self.model.step_order;
+        if self.verbose || order != self.model.step_default {
+            eprintln!("[ik2-direct] decode steps launch in {} order", order.name());
         }
         // Every other buffer starts at zero: K/V caches, rings, histories and the step's tensors.
         self.owner.live.set_phase("loading", "zeroing Inkling 2 state");
@@ -1465,7 +1488,7 @@ impl Engine {
                 let session = self.session.as_mut().expect("an open engine has a session");
                 #[cfg(feature = "rapid-family")]
                 let mark = crate::engine::rapid_family::checkpoint();
-                match prepare(session, &self.kernels, &mut self.routes, &l, &names, self.scratch, &format!("Inkling 2 {what}"), #[cfg(feature = "rapid-family")] true) {
+                match prepare(session, &self.kernels, &mut self.routes, &l, &names, self.scratch, &format!("Inkling 2 {what}"), Some(self.model.step_order)) {
                     Ok(step) => break step,
                     Err(e) if no_room(&e) => {
                         #[cfg(feature = "rapid-family")]
@@ -1560,7 +1583,7 @@ impl Engine {
         let what = format!("Inkling 2 prompt {what}");
         #[cfg(feature = "rapid-family")]
         let mark = crate::engine::rapid_family::checkpoint();
-        let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, self.scratch, &what, #[cfg(feature = "rapid-family")] false);
+        let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, self.scratch, &what, None);
         #[cfg(feature = "rapid-family")]
         if made.is_err() { crate::engine::rapid_family::rollback(mark); }
         self.programs.spent += t.elapsed();
@@ -2334,27 +2357,25 @@ impl Drop for Engine {
 mod tests {
     use super::*;
 
-    /// The plan opens every weight file, so a damaged header is refused with no card in sight, and a file that
-    /// changed while the load waited for its card is refused behind the grant.
-    #[test]
-    fn a_damaged_or_changed_file_is_refused() {
+    /// A folder with the mini checkpoint's description, the headers of its two weight files, and a load of it.
+    fn mini_checkpoint(name: &str) -> (Options, String, String) {
         use crate::model_spec::INKLING2_PREFIX;
-        use crate::engine::{direct_load::up_to_the_grant::file, inkling2::{mtp::{tests::MTP_JSON, MTP_FILE}, tests::mini_config}};
-        let dir = std::env::temp_dir().join(format!("gaudium-ik2-files-{}", std::process::id()));
+        use crate::engine::inkling2::{mtp::tests::MTP_JSON, tests::mini_config};
+        let dir = std::env::temp_dir().join(format!("gaudium-ik2-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let config = mini_config().replacen('{', &format!("{},", MTP_JSON.strip_suffix('}').unwrap()), 1);
         std::fs::write(dir.join("config.json"), config).unwrap();
         let drafter = r#"{"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#.to_string();
         let experts = (0..24).flat_map(|l| ["w13", "w2"].map(|w| format!(r#""{INKLING2_PREFIX}layers.{l}.mlp.experts.{w}_weight":{{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#)));
         let model = format!("{{{}}}", experts.collect::<Vec<_>>().join(","));
-        let options = |draft| Options {
-            model_dir: dir.clone(),
+        let options = Options {
+            model_dir: dir,
             kernels_dir: "kernels".into(),
             h6: "h6".into(),
             precision: WeightPrecision::Bf16,
             max_ctx: 2 * IK_CHUNK,
             hbm_budget: 96 << 30,
-            draft,
+            draft: false,
             lanes: 1,
             keep: LaneKeep::default(),
             probes: None,
@@ -2365,6 +2386,17 @@ mod tests {
             parent: None,
             steer: None,
         };
+        (options, model, drafter)
+    }
+
+    /// The plan opens every weight file, so a damaged header is refused with no card in sight, and a file that
+    /// changed while the load waited for its card is refused behind the grant.
+    #[test]
+    fn a_damaged_or_changed_file_is_refused() {
+        use crate::engine::{direct_load::up_to_the_grant::file, inkling2::mtp::MTP_FILE};
+        let (load, model, drafter) = mini_checkpoint("files");
+        let dir = load.model_dir.clone();
+        let options = |draft| Options { draft, ..load.clone() };
         let parts = [("model.safetensors", "open the checkpoint", &model), (MTP_FILE, "open the drafter", &drafter)];
         let sound = || parts.iter().for_each(|(name, _, header)| std::fs::write(dir.join(name), file(header, 4)).unwrap());
         for (name, part, header) in parts {
@@ -2386,6 +2418,26 @@ mod tests {
         sound();
         assert!(describe(&options(false)).unwrap().files.unwrap().drafters.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The default order of the decode steps comes from the load as it was resolved.
+    #[test]
+    fn a_load_unlike_the_measured_one_launches_its_steps_as_listed() {
+        use crate::engine::{direct_load::up_to_the_grant::file, inkling2::mtp::MTP_FILE};
+        let (load, model, drafter) = mini_checkpoint("order");
+        std::fs::write(load.model_dir.join("model.safetensors"), file(&model, 4)).unwrap();
+        std::fs::write(load.model_dir.join(MTP_FILE), file(&drafter, 4)).unwrap();
+        let order = |o: Options| describe(&o).unwrap().step_order;
+        for draft in [false, true] {
+            for (max_ctx, want) in [(2 * IK_CHUNK, StepOrder::Critical), (528_384, StepOrder::Critical), (528_384 + IK_CHUNK, StepOrder::Listed)] {
+                assert_eq!(order(Options { draft, max_ctx, ..load.clone() }), want, "{max_ctx} {draft}");
+            }
+            assert_eq!(order(Options { draft, precision: WeightPrecision::HybridMoeFp8, ..load.clone() }), StepOrder::Listed);
+            assert_eq!(order(Options { draft, lanes: 2, ..load.clone() }), StepOrder::Listed);
+        }
+        assert_eq!(order(Options { precision: WeightPrecision::Auto, ..load.clone() }), StepOrder::Critical);
+        assert_eq!(order(Options { dump: true, ..load.clone() }), StepOrder::Listed);
+        std::fs::remove_dir_all(&load.model_dir).unwrap();
     }
 
     /// Rows of pictures that follow each other go up as one, and those behind the tile not at all.

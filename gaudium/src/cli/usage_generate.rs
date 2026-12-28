@@ -134,6 +134,16 @@ pub(super) fn print_tail() {
          \x20 GAUDIUM_DIRECT_PROMPT_ROWS  <rows>[@<position>] = test run: at most this many prompt\n\
          \x20                       rows in one program of Muse Glimmer Direct from the position\n\
          \x20                       on (1, 16, 512, 1024). The reply must not depend on it.\n\
+         \x20 GAUDIUM_DIRECT_STEP_ORDER  listed or critical = the launch order of the operations of\n\
+         \x20                       Inkling 2 Direct decode steps. listed keeps the order the step was\n\
+         \x20                       lowered in. critical: between two routed expert products, which keep\n\
+         \x20                       their places, the ready operation with the longest way to the end of\n\
+         \x20                       the step goes first, and matrix products and kernels take turns.\n\
+         \x20                       Default: critical with BF16 weights and K/V, one lane, a loaded\n\
+         \x20                       context of up to 528,384 positions and no display or steering, listed\n\
+         \x20                       otherwise. Only the launch order changes (token-identical). It holds\n\
+         \x20                       for one-row steps, drafter blocks, the rows that check drafts and the\n\
+         \x20                       steps several lanes share, not for prompt programs.\n\
          \x20 GAUDIUM_DIRECT_STEP_PROF  first,count = print the device and host time of Muse\n\
          \x20                       Glimmer Direct decode submissions first..first+count (one-row\n\
          \x20                       steps, block passes and drafter programs, counted together)\n\

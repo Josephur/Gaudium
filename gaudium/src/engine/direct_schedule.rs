@@ -9,6 +9,11 @@
 //! same edges: whichever kind is free takes, of the operations whose inputs are done, the one with
 //! the longest way to the end of the program. The times are estimates from byte counts. They decide
 //! the order and nothing else: the operations, their bytes and their edges stay as they were.
+//!
+//! [`StepOrder`] is the order of a decode step whose programs also hold routed expert products. Those
+//! keep their places, and between them [`priority`] says which ready operation goes next.
+
+pub(crate) mod priority;
 
 use std::{cmp::Reverse, collections::BinaryHeap};
 
@@ -87,15 +92,158 @@ pub(crate) fn time_order(work: &[Work], after: &[Vec<usize>]) -> Result<Vec<usiz
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) use nodes::in_time_order;
+pub(crate) use nodes::{in_time_order, reissue};
+#[cfg(all(feature = "rapid-family", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use nodes::seen;
+
+/// The setting of [`StepOrder`].
+pub(crate) const STEP_ORDER_ENV: &str = "GAUDIUM_DIRECT_STEP_ORDER";
+
+/// The order in which the operations of a decode step are launched. It decides when the engines
+/// start on an operation and nothing of what they compute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepOrder {
+    /// As the step was lowered, part after part.
+    Listed,
+    /// By [`priority::CRITICAL`].
+    Critical,
+}
+
+/// What a load is, as far as it decides the order of its decode steps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StepLoad {
+    /// Every weight and the K/V caches are BF16.
+    pub bf16: bool,
+    /// The steps hold the model and nothing else: no readers of a display, no steering, no dump.
+    pub plain: bool,
+    pub cards: usize,
+    pub lanes: usize,
+    /// Positions of the loaded context.
+    pub positions: u64,
+}
+
+/// The longest loaded context [`StepOrder::Critical`] was measured at.
+const MEASURED_POSITIONS: u64 = 528_384;
+
+impl StepOrder {
+    /// The order the setting names, or else the default of `load`, and that default.
+    pub(crate) fn of_load(load: StepLoad) -> Result<(Self, Self), String> {
+        let asked = match std::env::var(STEP_ORDER_ENV) {
+            Ok(v) => Self::parse(&v)?,
+            Err(std::env::VarError::NotPresent) => None,
+            Err(e) => return Err(format!("{STEP_ORDER_ENV}: {e}")),
+        };
+        let default = Self::default_of(load);
+        Ok((asked.unwrap_or(default), default))
+    }
+
+    /// Critical where card measurements showed it faster, listed everywhere else.
+    // TODO(rusty-bends-overhaul): Critical iff the load is BF16, plain, on one card with one lane and at most
+    // MEASURED_POSITIONS long.
+    fn default_of(load: StepLoad) -> Self {
+        let StepLoad { bf16, plain, cards, lanes, positions } = load;
+        if bf16 && plain && cards == 1 && lanes == 1 && positions <= MEASURED_POSITIONS { Self::Critical } else { Self::Listed }
+    }
+
+    /// `None`: the default of the load.
+    fn parse(value: &str) -> Result<Option<Self>, String> {
+        match value.trim() {
+            "" => Ok(None),
+            "listed" => Ok(Some(Self::Listed)),
+            "critical" => Ok(Some(Self::Critical)),
+            other => Err(format!("{STEP_ORDER_ENV} is listed or critical, not {other:?}")),
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Listed => "listed",
+            Self::Critical => "critical",
+        }
+    }
+}
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod nodes {
-    use super::{behind, time_order, Queue, Work};
+    use super::{behind, priority, time_order, Queue, StepOrder, Work};
     use g2cf_exec::{
         arena::{Arena, SRAM_BYTES},
         packets::dag::{Node, Operation},
     };
+    use std::collections::BTreeSet;
+
+    impl StepOrder {
+        /// The nodes of one program of a step in this order. Every edge must be written out.
+        // TODO(rusty-bends-overhaul): the result holds each node once, behind the same predecessors, and
+        // every routed product at its old place behind the same nodes.
+        pub(crate) fn issue(self, nodes: Vec<Node>) -> Result<Vec<Node>, String> {
+            match self {
+                Self::Listed => Ok(nodes),
+                Self::Critical => {
+                    let work = seen(&nodes, &BTreeSet::new());
+                    let order = priority::issue(&work, priority::CRITICAL)?;
+                    priority::mapping(&order, &work)?;
+                    reissue(nodes, &order)
+                }
+            }
+        }
+    }
+
+    /// What [`priority`] sees of `nodes`. Only plain products and kernels move. Any other operation, and
+    /// the places `fixed`, stay behind all that stood before them and ahead of all that stood after:
+    /// the firmware counts the matrix descriptors in front of a routed product to find its words. That
+    /// binds the scheduler alone, the nodes get no waits from it.
+    // TODO(rusty-bends-overhaul): an order that keeps these edges leaves every such operation at its place.
+    pub(crate) fn seen(nodes: &[Node], fixed: &BTreeSet<usize>) -> Vec<priority::Work> {
+        let mut barrier = None;
+        let mut work = Vec::with_capacity(nodes.len());
+        for (i, node) in nodes.iter().enumerate() {
+            let mut after = node.after.clone();
+            if let Some(last) = barrier {
+                if !after.contains(&last) {
+                    after.push(last)
+                }
+            }
+            let (matrix, bytes, movable) = match &node.op {
+                Operation::Gemm(g) => (true, g.matrix_spans()[1].1, true),
+                Operation::Fp32(g) => (true, g.matrix_spans()[1].1, true),
+                Operation::DenseF32(g) => (true, g.matrix_spans()[1].1, true),
+                Operation::Tpc(_) => (false, 0, true),
+                _ => (true, 0, false),
+            };
+            if !movable || fixed.contains(&i) {
+                after.extend(barrier.map_or(0, |v| v + 1)..i);
+                after.sort_unstable();
+                after.dedup();
+                barrier = Some(i);
+            }
+            work.push(priority::Work { matrix, bytes, after });
+        }
+        work
+    }
+
+    /// `nodes` in the order `order` of their places, each waiting for the same nodes as before.
+    // TODO(rusty-bends-overhaul): Ok => order is a permutation that puts every node behind its predecessors.
+    pub(crate) fn reissue(nodes: Vec<Node>, order: &[usize]) -> Result<Vec<Node>, String> {
+        if order.len() != nodes.len() || order.iter().any(|&i| i >= nodes.len()) {
+            return Err("an order of other operations than the program's".into());
+        }
+        let mut place = vec![0; nodes.len()];
+        order.iter().enumerate().for_each(|(to, &from)| place[from] = to);
+        let mut old: Vec<Option<Node>> = nodes.into_iter().map(Some).collect();
+        let mut out = Vec::with_capacity(old.len());
+        for &from in order {
+            let mut node = old[from].take().ok_or("a node was issued twice")?;
+            for p in &mut node.after {
+                *p = *place.get(*p).ok_or("a node waits for one outside the program")?;
+                if *p >= out.len() {
+                    return Err("a node was issued before one it waits for".into());
+                }
+            }
+            out.push(node);
+        }
+        Ok(out)
+    }
 
     /// Bytes a nanosecond the matrix engines take of one operand in HBM, and a kernel puts into SRAM.
     const HBM_RATE: u64 = 2_200;
@@ -147,18 +295,7 @@ mod nodes {
             w.ns = w.ns.saturating_add(bytes / FILL_RATE);
         }
         let after: Vec<Vec<usize>> = nodes.iter().map(|n| n.after.clone()).collect();
-        let order = time_order(&work, &after)?;
-        let mut place = vec![0; nodes.len()];
-        order.iter().enumerate().for_each(|(to, &from)| place[from] = to);
-        let mut old: Vec<Option<Node>> = nodes.into_iter().map(Some).collect();
-        order
-            .iter()
-            .map(|&from| {
-                let mut node = old[from].take().ok_or("a node was issued twice")?;
-                node.after.iter_mut().for_each(|p| *p = place[*p]);
-                Ok(node)
-            })
-            .collect()
+        reissue(nodes, &time_order(&work, &after)?)
     }
 }
 
@@ -266,5 +403,109 @@ mod tests {
         assert_eq!(time_order(&list, &[vec![], vec![0], vec![1]]).unwrap(), [0, 1, 2]);
         assert!(time_order(&list, &[vec![1], vec![], vec![]]).is_err());
         assert!(time_order(&list, &[vec![], vec![]]).is_err());
+    }
+
+    #[test]
+    fn the_step_order_is_one_of_two_names() {
+        assert_eq!(["", " critical ", "listed"].map(|v| StepOrder::parse(v).unwrap()), [None, Some(StepOrder::Critical), Some(StepOrder::Listed)]);
+        for v in ["1", "0", "Listed", "time"] {
+            assert!(StepOrder::parse(v).unwrap_err().contains(STEP_ORDER_ENV), "{v}");
+        }
+        for order in [StepOrder::Listed, StepOrder::Critical] {
+            assert_eq!(StepOrder::parse(order.name()), Ok(Some(order)));
+        }
+    }
+
+    #[test]
+    fn a_step_is_critical_by_default_only_as_it_was_measured() {
+        let measured = StepLoad { bf16: true, plain: true, cards: 1, lanes: 1, positions: 528_384 };
+        for positions in [4_096, 262_144, 528_384] {
+            assert_eq!(StepOrder::default_of(StepLoad { positions, ..measured }), StepOrder::Critical, "{positions}");
+        }
+        for other in [
+            StepLoad { bf16: false, ..measured },
+            StepLoad { plain: false, ..measured },
+            StepLoad { cards: 2, ..measured },
+            StepLoad { lanes: 2, ..measured },
+            StepLoad { positions: 528_384 + 4_096, ..measured },
+        ] {
+            assert_eq!(StepOrder::default_of(other), StepOrder::Listed, "{other:?}");
+        }
+    }
+
+    /// The runner's candidate of the serving order has its priorities.
+    #[test]
+    fn rapid_offers_the_serving_priorities() {
+        let line = format!("(\"critical-alternate\", ({})),", priority::CRITICAL.0.map(|w| w.to_string()).join(", "));
+        assert!(include_str!("../../../tools/rapid_lib/plans.py").contains(&line), "{line}");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn a_step_keeps_its_nodes_their_edges_and_the_places_that_are_fixed() {
+        use g2cf_exec::{
+            arena::Arena,
+            packets::dag::{EdmaTransfer, Node, Operation},
+            tpc::Element,
+        };
+        use g2cf_mme_desc::{Bf16Matrix, Gemm};
+        const NODES: usize = 90;
+        let mut hbm = Arena::hbm(0x1001_6000_0000_0000, 1 << 27).unwrap();
+        // Products, told apart by where they write, and a copy at each of `copies`.
+        let mut op = |copy: bool| {
+            let spans = [(); 3].map(|()| hbm.persistent(64 * 128 * 2, 128).unwrap());
+            if copy {
+                return Operation::Edma(EdmaTransfer::linear(spans[0], spans[1], 256, Element::I32).unwrap());
+            }
+            let [a, b, c] = [(0, 128), (1, 64), (2, 64)].map(|(i, row)| Bf16Matrix::new(spans[i].address(), 64 * u64::from(row) * 2 * if i == 1 { 2 } else { 1 }, row));
+            Operation::Gemm(Gemm::bf16(64, 128, 64, a, b, c).unwrap())
+        };
+        let copies = [30, 31, 61];
+        let list: Vec<Node> = (0..NODES)
+            .map(|i| Node { op: op(copies.contains(&i)), after: (0..i).filter(|p| (p * 19 + i * 17) % 37 == 0).collect() })
+            .collect();
+        let id = |n: &Node| match &n.op {
+            Operation::Gemm(g) => g.matrix_spans()[2].0,
+            Operation::Edma(_) => 0,
+            _ => unreachable!(),
+        };
+        let at = |list: &[Node]| list.iter().map(id).collect::<Vec<_>>();
+        // What each product waits for, by the products' own names.
+        let waits = |list: &[Node]| {
+            let own = at(list);
+            let mut all: Vec<_> = list
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    assert!(n.after.iter().all(|&p| p < i));
+                    let mut after: Vec<_> = n.after.iter().map(|&p| own[p]).collect();
+                    after.sort_unstable();
+                    (own[i], after)
+                })
+                .collect();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!(at(&StepOrder::Listed.issue(list.clone()).unwrap()), at(&list));
+        let new = StepOrder::Critical.issue(list.clone()).unwrap();
+        assert_ne!(at(&new), at(&list));
+        assert_eq!(waits(&new), waits(&list));
+        assert_eq!(at(&new), at(&StepOrder::Critical.issue(list.clone()).unwrap()));
+        for (i, (a, b)) in new.iter().zip(&list).enumerate() {
+            assert_eq!(matches!(a.op, Operation::Edma(_)), matches!(b.op, Operation::Edma(_)), "{i}");
+        }
+        for part in [0..30, 32..61, 62..NODES] {
+            let own = |list: &[Node]| at(&list[part.clone()]).into_iter().collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(own(&new), own(&list));
+        }
+        // A place that has to stay for another reason.
+        let held = nodes::seen(&list, &[10].into());
+        assert_eq!(priority::issue(&held, priority::CRITICAL).unwrap()[10], 10);
+        for order in [vec![0; NODES], (0..NODES).rev().collect(), (0..NODES - 1).collect(), (1..=NODES).collect()] {
+            assert!(reissue(list.clone(), &order).is_err());
+        }
+        let mut bad = list;
+        bad[5].after = vec![7];
+        assert!(StepOrder::Critical.issue(bad).is_err());
     }
 }

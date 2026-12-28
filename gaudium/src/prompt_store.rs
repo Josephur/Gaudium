@@ -966,9 +966,11 @@ pub fn kernels_id(dir: &Path) -> Result<String, String> {
     Ok(digest(all.as_bytes()))
 }
 
-/// Variables of a Direct engine that change no byte of a saved state: what only measures, and the
-/// host memory a server gives its worker, which differs from one start to the next.
-const UNRELATED: [&str; 5] = ["GAUDIUM_NEMO_PREFIX_CHECKPOINTS", "GAUDIUM_DIRECT_STEP_PROF", crate::engine::direct_trace::ENGINES, "GAUDIUM_DIRECT_SOB_AUDIT", crate::engine::direct_host::BUDGET];
+/// Variables of a Direct engine that change no byte of a saved state: what only measures, the order
+/// a decode step launches in, and the host memory a server gives its worker, which differs from one
+/// start to the next.
+// TODO(rusty-bends-overhaul): a variable is named here only if no saved byte depends on its value.
+const UNRELATED: [&str; 6] = ["GAUDIUM_NEMO_PREFIX_CHECKPOINTS", "GAUDIUM_DIRECT_STEP_PROF", crate::engine::direct_schedule::STEP_ORDER_ENV, crate::engine::direct_trace::ENGINES, "GAUDIUM_DIRECT_SOB_AUDIT", crate::engine::direct_host::BUDGET];
 
 /// The switches of a Direct engine that are set: the environment variables that start with one of
 /// `prefixes`, which may change the rounding of a prompt pass (not paths and what only measures).
@@ -1313,8 +1315,8 @@ mod tests {
     }
 
     #[test]
-    fn the_host_memory_of_a_worker_is_no_part_of_a_key() {
-        let vars = [("GAUDIUM_DIRECT_DIAGONAL", "1"), (crate::engine::direct_host::BUDGET, "12345"), ("GAUDIUM_DIRECT_STEP_PROF", "/x"), ("HOME", "2")];
+    fn the_host_memory_of_a_worker_and_the_step_order_are_no_part_of_a_key() {
+        let vars = [("GAUDIUM_DIRECT_DIAGONAL", "1"), (crate::engine::direct_host::BUDGET, "12345"), ("GAUDIUM_DIRECT_STEP_PROF", "/x"), (crate::engine::direct_schedule::STEP_ORDER_ENV, "listed"), ("HOME", "2")];
         let set = switches_of(vars.into_iter().map(|(k, v)| (k.into(), v.into())), &["GAUDIUM_DIRECT_"]);
         assert_eq!(set, "DIRECT_DIAGONAL=1");
     }

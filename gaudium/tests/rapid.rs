@@ -1,4 +1,7 @@
 //! Card-free contracts of the optional resident runner.
+#[path = "../src/engine/direct_schedule/priority.rs"]
+mod priority;
+
 #[path = "../src/engine/rapid/plan.rs"]
 mod plan;
 

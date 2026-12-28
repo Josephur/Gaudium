@@ -29,6 +29,7 @@ mod tests {
     use super::runtime::{self, PromptKey};
     use super::{bind, kernels, lower, plan, program};
     use crate::engine::direct_experts::{pieces, routes::{Routes, ROUTE_ARENA}, Step};
+    use crate::engine::direct_schedule::StepOrder;
     use crate::engine::inkling2::{
         build_embed_graph, build_final_graph, build_head_graph, packer::IkExpertFmt, tests::mini,
         try_build_app_graph, try_build_step_graph, IkDims, IK_CHUNK,
@@ -450,6 +451,22 @@ mod tests {
                 }
             }
         };
+        // A decode step is checked in the listed order and in the one it is served in, which holds the same
+        // operations behind the same ones, the routed products at their places.
+        let mut moved = 0;
+        let mut step_completes = |nodes: Vec<Node>, buffers: &[Span], what: &str, records: Option<u32>| {
+            completes(&nodes, buffers, what, records);
+            let kinds = |nodes: &[Node]| nodes.iter().map(|n| matches!(n.op, Operation::CompactMme(_))).collect::<Vec<_>>();
+            let issued = StepOrder::Critical.issue(nodes.clone()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(kinds(&issued), kinds(&nodes), "{what}");
+            in_place(&issued);
+            completes(&issued, buffers, &format!("{what}, critical order"), records);
+            // (issuing it again moves nothing: what a Rapid candidate of the same priorities finds)
+            let edges = |nodes: &[Node]| nodes.iter().map(|n| n.after.clone()).collect::<Vec<_>>();
+            let again = StepOrder::Critical.issue(issued.clone()).unwrap();
+            assert_eq!(edges(&again), edges(&issued), "{what}");
+            moved += usize::from(edges(&issued) != edges(&nodes));
+        };
         for (max_ctx, fp8) in [(1, false), (4, false), (16, false), (256, false), (4, true)].map(|(n, fp8)| (n * IK_CHUNK, fp8)) {
             let d = routed(1).with_fp8_banks(fp8);
             let nch = plan::chunks(&d, max_ctx);
@@ -470,7 +487,7 @@ mod tests {
                 let nodes = program::nodes(&l, &spans, &edges, p, at, &mut |op, launch| host(&[buffers[0], words, code], op, launch)).unwrap();
                 assert_eq!(nodes.len(), p.nodes);
                 in_place(&nodes);
-                completes(&nodes, &buffers, "step", program::records(&l, &spans, p).unwrap());
+                step_completes(nodes, &buffers, "step", program::records(&l, &spans, p).unwrap());
             }
             eprintln!(
                 "step nch={nch}: {} programs, nodes {:?}, {} bytes of route words",
@@ -500,6 +517,7 @@ mod tests {
             for rows in draft::COUNTS.map(|n| n + 1) {
                 runs.push((plan::lane_lower(&d, &p, nch, rows).unwrap(), bufs.clone()));
             }
+            let steps = runs.len();
             let key = PromptKey::Context(p.tile);
             let (l, _) = runtime::prompt_graph(&d, Some(&g), max_ctx, key).unwrap();
             let names = runtime::prompt_names(&rows, &bufs, &d, Some(&g), None, key, &l).unwrap();
@@ -517,7 +535,9 @@ mod tests {
                     let (_, at) = program::place(l, &spans, &prog, &mut routes).unwrap();
                     let nodes = program::nodes(l, &spans, &edges, &prog, at, &mut |op, launch| host(&[buffers[0], words, code], op, launch)).unwrap();
                     in_place(&nodes);
-                    completes(&nodes, &buffers, &format!("drafter graph {i}"), program::records(l, &spans, &prog).unwrap());
+                    let (what, records) = (format!("drafter graph {i}"), program::records(l, &spans, &prog).unwrap());
+                    // (the last ones are the prompt's context and the load's folds)
+                    if i < steps { step_completes(nodes, &buffers, &what, records) } else { completes(&nodes, &buffers, &what, records) }
                 }
             }
         }
@@ -547,11 +567,12 @@ mod tests {
                         let (_, at) = program::place(&l, &spans, &prog, &mut routes).unwrap();
                         let nodes = program::nodes(&l, &spans, &edges, &prog, at, &mut |op, launch| host(&[buffers[0], words, code], op, launch)).unwrap();
                         in_place(&nodes);
-                        completes(&nodes, &buffers, &format!("{n} lanes of {t} rows"), program::records(&l, &spans, &prog).unwrap());
+                        step_completes(nodes, &buffers, &format!("{n} lanes of {t} rows"), program::records(&l, &spans, &prog).unwrap());
                     }
                 }
             }
         }
+        assert!(moved > 0);
         // Every prompt graph use, bound as the runtime binds it: the plan's named buffers and the
         // tile's rows.
         for (max_ctx, fp8) in [(4 * IK_CHUNK, false), (256 * IK_CHUNK, false), (4 * IK_CHUNK, true)] {

@@ -57,6 +57,8 @@ HOOKS = (
 # own device selection, transfers, failure propagation and full teardown.
 WORKER = Path("gaudium/src/engine/multi_card/worker")
 LIVE = STAGE / "live_worker.rs"
+# The engine's scheduler, which the runner uses too.
+SCHEDULER = Path("gaudium/src/engine/direct_schedule/priority.rs")
 # The command and the reply number of a Rapid operation on the worker socket.
 TAGS = (60, 160)
 HOOKS += (
@@ -172,7 +174,16 @@ def check_tags(source):
         raise ValueError(f"the engine now uses worker message number {taken[0]}. Choose a free one in TAGS")
 
 
+def check_scheduler(tree, rev):
+    try:
+        git(tree, "cat-file", "-e", f"{rev}:{SCHEDULER}")
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"{rev[:12]} is older than this runner: it has no {SCHEDULER}. "
+                         "Select a newer engine with --engine COMMIT, or use the runner of that commit") from exc
+
+
 def edits(tree, rev):
+    check_scheduler(tree, rev)
     check_tags("".join(git(tree, "show", f"{rev}:{WORKER / name}").decode() for name in ("wire_io.rs", "wire_cmd.rs")))
     files = {}
     for path, before, after in HOOKS:

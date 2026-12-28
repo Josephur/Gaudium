@@ -30,6 +30,8 @@ For those adapters, use built-in candidates, `priority` in JSON, or `order` with
 
 Each adapter replays the programs serving selects for one lane, K=0 and BF16, from the same builders: the native prompt tiles and the native step. Qwen3 keeps its paired and whole-step programs. Qwen4 uses the block verifier that serves greedy text without a drafter. The report then reads `The control is the program serving runs`. A report that reads `THE CONTROL IS NOT THE SERVED PROGRAM` names the difference. Rank schedules with such a screen. It does not predict serving speed. The Qwen adapters keep the native programs bound and prepare only changed programs in spare command pages, so a tight load can refuse more candidates.
 
+Up to a context of 528,384 positions, a BF16 load of Inkling 2 with one lane already serves its decode steps in the order `priority` finds with the weights `[0,2,1,0,0,-32]` (`critical` of `GAUDIUM_DIRECT_STEP_ORDER`). The candidate with these weights then moves nothing and equals the control. To measure the steps in their listed order, or to compare both in one load, set `GAUDIUM_DIRECT_STEP_ORDER=listed` in the environment of the engine that Rapid starts. That candidate is then the program serving runs, and the report says that the control is not.
+
 A candidate the engine cannot prepare appears as `refused` with the engine's reason. One whose scores are not finite appears as `nonfinite`. Rapid verifies the control again and continues with the next candidate. A failed drain, release or control still ends the session.
 
 ## First NemoChonk run

@@ -56,7 +56,7 @@ pub mod direct_load;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_order;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod direct_schedule;
+pub(crate) mod direct_schedule;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_close;
 #[doc(hidden)]

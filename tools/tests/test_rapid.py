@@ -142,6 +142,20 @@ class RapidTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"cannot read"):
             adapter.check_tags("enum Tag { Close = 6 }")
 
+    # The runner shares the engine's scheduler, so an engine from before it is refused, not compiled.
+    def test_an_engine_without_the_shared_scheduler_is_refused(self):
+        tree=self.temp/"engine"; tree.mkdir()
+        def commit(name):
+            (tree/name).parent.mkdir(parents=True,exist_ok=True); (tree/name).write_text("\n")
+            adapter.git(tree,"add","-A")
+            adapter.git(tree,"-c","user.name=t","-c","user.email=t@localhost","-c","commit.gpgsign=false","commit","-qm","t")
+            return adapter.revision(tree,"HEAD")
+        adapter.git(tree,"init","-q")
+        old,new=commit("README"),commit(adapter.SCHEDULER)
+        for check in (adapter.check_scheduler,adapter.edits):
+            with self.assertRaisesRegex(ValueError,"older than this runner"): check(tree,old)
+        adapter.check_scheduler(tree,new)
+
     def test_a_removed_engine_switch_is_not_offered(self):
         with self.assertRaisesRegex(ValueError,"unknown field 'merge'"):
             self.compile([dict(id="old",merge=True)])

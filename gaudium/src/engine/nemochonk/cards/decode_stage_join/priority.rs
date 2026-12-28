@@ -1,5 +1,6 @@
 //! Issue ready matrix feeders first, breaking ties by the size of the product.
 //! Edges, including every SRAM write-after-read wait, must already be explicit.
+use crate::engine::direct_schedule::reissue;
 use g2cf_exec::packets::dag::{Node, Operation};
 use std::{cmp::Reverse, collections::BinaryHeap};
 
@@ -106,31 +107,7 @@ pub(super) fn bank_pipe(nodes: Vec<Node>) -> Result<Vec<Node>, String> {
     let order = bank_order(&fills, &sizes, |i| &nodes[i].after, |i| {
         nodes[i].after.iter().all(|&p| bank(p) == fills[i])
     });
-    issue(nodes, order)
-}
-
-// TODO(rusty-bends-overhaul): each original node issues exactly once after all its original predecessors.
-pub(super) fn issue(nodes: Vec<Node>, order: Vec<usize>) -> Result<Vec<Node>, String> {
-    if order.len() != nodes.len() || order.iter().any(|&i| i >= nodes.len()) {
-        return Err("invalid compute issue positions".into());
-    }
-    let mut placed = vec![0; nodes.len()];
-    for (rank, &i) in order.iter().enumerate() {
-        placed[i] = rank;
-    }
-    let mut original: Vec<_> = nodes.into_iter().map(Some).collect();
-    let mut issued = Vec::with_capacity(order.len());
-    for i in order {
-        let mut n = original[i].take().ok_or("duplicate compute issue")?;
-        for dep in &mut n.after {
-            *dep = placed[*dep];
-            if *dep >= issued.len() {
-                return Err("compute issue crossed a dependency".into());
-            }
-        }
-        issued.push(n);
-    }
-    Ok(issued)
+    reissue(nodes, &order)
 }
 
 // TODO(rusty-bends-overhaul): a fill advances by at most one opposite-bank interval, never before its last reader. All other nodes retain listed order.

@@ -1443,6 +1443,16 @@ Engine environment variables:
   GAUDIUM_DIRECT_PROMPT_ROWS  <rows>[@<position>] = test run: at most this many prompt
                         rows in one program of Muse Glimmer Direct from the position
                         on (1, 16, 512, 1024). The reply must not depend on it.
+  GAUDIUM_DIRECT_STEP_ORDER  listed or critical = the launch order of the operations of
+                        Inkling 2 Direct decode steps. listed keeps the order the step was
+                        lowered in. critical: between two routed expert products, which keep
+                        their places, the ready operation with the longest way to the end of
+                        the step goes first, and matrix products and kernels take turns.
+                        Default: critical with BF16 weights and K/V, one lane, a loaded
+                        context of up to 528,384 positions and no display or steering, listed
+                        otherwise. Only the launch order changes (token-identical). It holds
+                        for one-row steps, drafter blocks, the rows that check drafts and the
+                        steps several lanes share, not for prompt programs.
   GAUDIUM_DIRECT_STEP_PROF  first,count = print the device and host time of Muse
                         Glimmer Direct decode submissions first..first+count (one-row
                         steps, block passes and drafter programs, counted together)

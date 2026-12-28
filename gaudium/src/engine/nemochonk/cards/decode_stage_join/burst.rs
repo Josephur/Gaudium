@@ -1,6 +1,6 @@
 //! Score ready operations on the two Direct queues. Only the timing model
 //! sees a group of matrix siblings or an extra edge between bank writers.
-use crate::engine::direct_schedule::{time_order, Queue, Work};
+use crate::engine::direct_schedule::{reissue, time_order, Queue, Work};
 use g2cf_exec::packets::dag::{Node, Operation};
 use g2cf_proto::mem_map::SRAM_BASE_ADDR;
 
@@ -35,7 +35,7 @@ pub(super) fn schedule(nodes: Vec<Node>) -> Result<Vec<Node>, String> {
         products.push(Some(bytes));
     }
     let order = burst_order(&products, &fills, |i| &nodes[i].after)?;
-    super::priority::issue(nodes, order)
+    reissue(nodes, &order)
 }
 
 // TODO(rusty-bends-overhaul): adjacent products with identical parents are independent. Expanding them in order preserves every reader wait and every fill's position relative to other fills.
@@ -118,7 +118,7 @@ fn bf16_burst_refuses_a_forward_edge_or_incomplete_permutation() {
         after,
     };
     assert!(schedule(vec![make(vec![1]), make(vec![])]).is_err());
-    assert!(super::priority::issue(vec![make(vec![])], vec![]).is_err());
-    assert!(super::priority::issue(vec![make(vec![]), make(vec![])], vec![0, 0]).is_err());
-    assert!(super::priority::issue(vec![make(vec![]), make(vec![0])], vec![1, 0]).is_err());
+    assert!(reissue(vec![make(vec![])], &[]).is_err());
+    assert!(reissue(vec![make(vec![]), make(vec![])], &[0, 0]).is_err());
+    assert!(reissue(vec![make(vec![]), make(vec![0])], &[1, 0]).is_err());
 }
