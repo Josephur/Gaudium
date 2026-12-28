@@ -16,6 +16,8 @@ pub(super) enum ReclaimMode {
     /// All of those and, if there is one, even in use, the decode programs outside the common writing
     /// widths.
     TailsAll,
+    /// All idle prompt programs for complete tiles alone. A masked program does their work.
+    Optional,
     /// Idle prompt tiles and their experts, oldest first, until `usize` command pages are free.
     Reading(usize),
     /// All idle prompt tiles and experts.
@@ -150,14 +152,14 @@ pub(super) fn try_single<S, T>(
 
 /// Tries a single-window (or atomic multi-chunk) prepare without evicting resident caches first;
 /// on a code-window or bound owner command refusal, frees idle programs in tiers and tries again
-/// after each one that freed pages. Programs of one prompt length go first, then all that read
-/// prompts, then uncommon decode programs, then the oldest of all, and only at the end everything
+/// after each one that freed pages. Programs of one prompt length go first, then those
+/// another one replaces, then all that read prompts, then uncommon decode programs, then the oldest of all, and only at the end everything
 /// that is idle.
 ///
 /// Any binder/validation error (`PrepareError::Failed`) or split-plan discovery refusal
 /// (`PrepareError::Multi`) returns immediately without touching any cache.
 // TODO(rusty-bends-overhaul): only a pre-upload code refusal or recoverable command-space or pre-upload code collision escalates from
-// tier to tier, with at most eight binds, an idle guard and a strict free-page increase before every
+// tier to tier, with at most nine binds, an idle guard and a strict free-page increase before every
 // retry. No tier before the last two frees a common writing program or a draft program.
 pub(super) fn try_single_or_flush<S, T>(
     session: &mut S,
@@ -173,17 +175,18 @@ pub(super) fn try_single_or_flush<S, T>(
         Err(PrepareError::Failed(e)) => return Err(e),
         Err(PrepareError::Full(e)) => e,
     };
-    for tier in 0..7 {
+    for tier in 0..8 {
         ensure_idle_for_eviction(guard(session))?;
         let before = free(session);
         let goal = target(before)?;
         let _ = reclaim(session, match tier {
             0 => ReclaimMode::Tails(goal),
             1 => ReclaimMode::TailsAll,
-            2 => ReclaimMode::Reading(goal),
-            3 => ReclaimMode::ReadingAll,
-            4 => ReclaimMode::Cold,
-            5 => ReclaimMode::Incremental(goal),
+            2 => ReclaimMode::Optional,
+            3 => ReclaimMode::Reading(goal),
+            4 => ReclaimMode::ReadingAll,
+            5 => ReclaimMode::Cold,
+            6 => ReclaimMode::Incremental(goal),
             _ => ReclaimMode::Full,
         })?;
         if free(session) <= before {
@@ -273,7 +276,7 @@ mod tests {
             assert_eq!(pool.binds, 3);
             let goal = target(27).unwrap();
             assert_eq!(modes, [
-                ReclaimMode::Tails(goal), ReclaimMode::TailsAll,
+                ReclaimMode::Tails(goal), ReclaimMode::TailsAll, ReclaimMode::Optional,
                 ReclaimMode::Reading(goal), ReclaimMode::ReadingAll, ReclaimMode::Cold,
                 ReclaimMode::Incremental(goal), ReclaimMode::Full,
             ]);
@@ -557,7 +560,7 @@ mod tests {
         );
         assert_eq!(res, Ok(Some(1200)));
         assert_eq!(modes, [
-            ReclaimMode::Tails(4801), ReclaimMode::TailsAll,
+            ReclaimMode::Tails(4801), ReclaimMode::TailsAll, ReclaimMode::Optional,
             ReclaimMode::Reading(4801), ReclaimMode::ReadingAll, ReclaimMode::Cold,
             ReclaimMode::Incremental(4801), ReclaimMode::Full,
         ]);

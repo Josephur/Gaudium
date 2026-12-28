@@ -21,7 +21,7 @@ fn step(ctx_bucket: u32, sub_rows: u32, expert_class: ExpertClass) -> DecodeProg
 
 fn tile(ctx_bucket: u32, sub_rows: u32) -> PrefillProgramKey {
     PrefillProgramKey {
-        lane: 0, sub_rows, border_row_offset: 0, ctx_bucket, state_parity: 0, conv_slot_in: 0,
+        full_only: false, lane: 0, sub_rows, border_row_offset: 0, ctx_bucket, state_parity: 0, conv_slot_in: 0,
         want_all_hidden: true, want_last_row_head: true, expert_class: ExpertClass::Reading,
     }
 }
@@ -131,7 +131,7 @@ impl Pool {
 }
 
 const STEP_PAGES: [usize; 5] = [306, 560, 514, 648, 740];
-const ALL_TIERS: [usize; 7] = [0, 1, 2, 3, 4, 5, 6];
+const ALL_TIERS: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 
 /// The programs a load prepares, then two rounds of 8K, 31,744 and 31,743 tokens, each answered with
 /// drafts and without. Returns the hot programs lost on the way.
@@ -175,7 +175,7 @@ fn serve(tiers: &[usize]) -> usize {
 fn long_prompts_never_cost_the_writing_and_draft_programs() {
     assert_eq!(serve(&ALL_TIERS), 0);
     // (the order before: the oldest until a goal is met, then everything at once)
-    assert!(serve(&[5, 6]) > 0);
+    assert!(serve(&[6, 7]) > 0);
 }
 
 /// What one card logged for Nano with FP8 experts and tiles of 1,024 rows: 250,000 tokens end in a
@@ -220,9 +220,57 @@ fn the_rest_of_a_long_prompt_leaves_the_programs_of_full_tiles() {
     assert_eq!(eight_k_after_a_long_prompt(&ALL_TIERS, true), 0);
     assert_eq!(eight_k_after_a_long_prompt(&ALL_TIERS, false), 0);
     // (without the tiers for tails, and with the oldest and then everything)
-    assert!(eight_k_after_a_long_prompt(&[2, 3, 4, 5, 6], true) >= 28);
-    assert!(eight_k_after_a_long_prompt(&[5, 6], true) >= 28);
-    assert!(eight_k_after_a_long_prompt(&[5, 6], false) > 0);
+    assert!(eight_k_after_a_long_prompt(&[2, 3, 4, 5, 6, 7], true) >= 28);
+    assert!(eight_k_after_a_long_prompt(&[6, 7], true) >= 28);
+    assert!(eight_k_after_a_long_prompt(&[6, 7], false) > 0);
+}
+
+/// The same sequence where the rest is masked: 144 rows run in a tile of 256. The load prepares each
+/// full tile twice, masked and for complete tiles alone. The pages up to a context of 65,536 are
+/// logged ones, those of the rest are the logged ones of an unmasked tile of 144 rows.
+fn eight_k_after_a_masked_rest(tiers: &[usize]) -> (usize, usize) {
+    let mut pool = Pool { wide: PreparedProgramCache::new(192), prompt: PreparedProgramCache::new(24), ..Pool::new() };
+    for bucket in [512, 2_048, 8_192, 32_768] {
+        for (rows, pages) in [(4, 525), (3, 457), (1, 338), (2, 414), (5, 600)] {
+            pool.run_step(step(bucket, rows, ExpertClass::Writing), pages, tiers);
+        }
+    }
+    let plain = |bucket| PrefillProgramKey { full_only: true, ..tile(bucket, 1_024) };
+    // (the pages that all context lengths share leave with the last program that holds them)
+    for (key, pages) in [
+        (tile(2_048, 1_024), 128), (tile(8_192, 1_024), 128), (tile(32_768, 1_024), 4_119),
+        (plain(2_048), 56), (plain(8_192), 56), (plain(32_768), 3_726),
+    ] {
+        pool.run_tile(key, pages, 162, tiers);
+    }
+    let common = pool.hot();
+    let full = |pool: &mut Pool, bucket, pages| {
+        let key = super::super::prefill::select_prompt(tile(bucket, 1_024), 1_024, |k| pool.prompt.contains(k));
+        pool.run_tile(key, pages, 162, tiers);
+    };
+    for (bucket, pages) in [
+        (2_048, 128), (8_192, 128),
+        (2_048, 128), (8_192, 128), (32_768, 4_119), (65_536, 560), (131_072, 1_104), (262_144, 2_100),
+    ] {
+        full(&mut pool, bucket, pages);
+    }
+    assert!((4_000..6_000).contains(&pool.free()), "{}", pool.free());
+    pool.run_tile(tile(262_144, 256), 6_994, 120, tiers);
+    assert!(!tiers.contains(&2) || common.0.iter().all(|k| pool.decode.contains(k)));
+    let misses = |p: &Pool| (p.prompt.stats().misses + p.wide.stats().misses) as usize;
+    let before = misses(&pool);
+    for bucket in [2_048, 8_192] {
+        full(&mut pool, bucket, 128);
+    }
+    (misses(&pool) - before, pool.prompt.iter().filter(|(k, _)| k.full_only).count())
+}
+
+#[test]
+fn a_masked_rest_costs_the_programs_that_others_replace() {
+    // (nothing is built again; the masked programs do the work of the ones that left)
+    assert_eq!(eight_k_after_a_masked_rest(&ALL_TIERS), (0, 0));
+    // (without that tier)
+    assert!(eight_k_after_a_masked_rest(&[0, 1, 3, 4, 5, 6, 7]).0 > 0);
 }
 
 /// Two full widths are resident in a larger command area. The rest of a prompt goes before either.
@@ -279,17 +327,24 @@ fn a_hot_program_goes_only_when_nothing_else_can() {
                 }};
             }
             match draw(4) {
-                0 if pool.prompt.stats().entries < 8 => put!(prompt, tile(bucket, [992, 1_024, 2_048][draw(3)])),
+                0 if pool.prompt.stats().entries < 8 => {
+                    let (rows, twin) = [(992, false), (1_024, false), (1_024, true), (2_048, false)][draw(4)];
+                    put!(prompt, PrefillProgramKey { full_only: twin, ..tile(bucket, rows) })
+                }
                 1 => put!(mtp, draft(bucket)),
                 2 => put!(wide, expert(draw(28), 2_048)),
                 _ => put!(decode, step(bucket, 1 + draw(8) as u32, class)),
             }
         }
         let before = pool.hot();
+        let masked = |p: &Pool| p.prompt.iter().filter(|(k, _)| !k.full_only && k.sub_rows != 992).count();
+        let had = masked(&pool);
         let running = pool.wide.pinned_count() + pool.prompt.pinned_count();
         let pages = 1 + draw(PAGES);
         let fits = pool.bind(pages, draw(2) == 0, &ALL_TIERS);
         pool.check();
+        // The program that a complete tile falls back to stays while the optional one could go.
+        assert!(masked(&pool) == had || pool.prompt.iter().all(|(k, _)| !k.full_only || pool.prompt.is_pinned(k)));
         let now = pool.hot();
         if now == before {
             kept += 1;
