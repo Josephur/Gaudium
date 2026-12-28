@@ -202,7 +202,7 @@ kept prompts were computed with the old weights.
 one host snapshot per affected tensor, up to 2 GiB of original BF16 data per load.
 Allow additional space for the replacement images and packing scratch.
 
-Use **Model insights → Weight patch** to select a patch, set its strength and apply
+Use **Model insights → Weights** to select a patch, set its strength and apply
 it between requests. **Undo** restores the base. **Refresh** reads the current state
 after another client makes a change. The controls affect all clients of this model.
 
@@ -502,7 +502,7 @@ model without a patch or on a read-only engine the switch is shown disabled with
 `gaudium_steer` is omitted (including after a mid-chat model switch); on a server without `--steer` the
 switch is hidden.
 
-The Dimmer and readout cards are in the insights column (Settings: "Enable model insights"), from `ui/js/lib/steer.js`.
+The Dimmer and readout cards are in the **Steering** tab of the insights column (Settings: "Enable model insights"), from `ui/js/lib/steer.js`.
 
 | Shown | Made from |
 |---|---|

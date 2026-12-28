@@ -334,7 +334,8 @@ Nothing changes for a client that does not ask, also on a server with the radar 
 
 The Web UI asks for the readouts when `/props` offers them (Settings: "Enable model insights") and shows the panel
 beside the chat in a full-height, scrollable sidebar. Use **Hide model insights** at the top of the sidebar to tuck it away. **Show model insights** stays on the right edge on desktop
-and below the chat on narrow screens. Long passages and probe text scroll with the sidebar.
+and below the chat on narrow screens. The sidebar has one tab for each part the model has (context radar, mind reader,
+steering, weights); the browser remembers the chosen one. Long passages and probe text scroll below the tabs.
 On narrow screens the sidebar starts closed and opens below the toolbar.
 
 ## What it costs

@@ -577,7 +577,11 @@ a { color: var(--link); }
 @media (min-width: 901px) {
   .workspace:not(.insight-open) .readouts-handle { writing-mode: vertical-rl; height: auto; padding: 10px 5px; margin: 8px 4px; }
 }
-.insight { flex: 1; min-height: 0; overflow-y: auto; overflow-wrap: anywhere; background: var(--panel); padding: 14px 14px 20px; display: flex; flex-direction: column; gap: 14px; }
+.insight { flex: 1; min-height: 0; background: var(--panel); display: flex; flex-direction: column; }
+.insight-body { flex: 1; min-height: 0; overflow-y: auto; overflow-wrap: anywhere; padding: 14px 14px 20px; display: flex; flex-direction: column; gap: 14px; }
+.insight-body > [hidden] { display: none; }
+.insight-tabs { flex-wrap: wrap; padding: 0 8px; }
+.insight-tabs .tab { padding: 8px 7px; }
 .insight-card h3 { margin: 0 0 4px; font-size: var(--t-s); font-weight: 600; display: flex; align-items: center; gap: 8px; }
 .insight-card .live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ds); animation: insight-pulse 1.2s ease-in-out infinite; }
 @keyframes insight-pulse { 50% { opacity: .25; } }

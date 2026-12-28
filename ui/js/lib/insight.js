@@ -48,6 +48,22 @@ export function insightOffered(props) {
     unavailable,
   };
 }
+// The tabs of the panel, in their order: one for each part there is something to show of (the model has it, or the reply
+// shown was read with it), and a last one for the features this model was loaded without.
+export function insightTabs({ offered, mindInfo, weights, steerInfo }) {
+  return [
+    offered.radar && { id: 'radar', title: 'Context radar' },
+    (offered.mind || mindInfo) && { id: 'mind', title: 'Mind reader' },
+    (offered.steer || steerInfo) && { id: 'steer', title: 'Steering' },
+    weights && { id: 'weights', title: 'Weights' },
+    offered.unavailable.length > 0 && { id: 'off', title: 'Not available' },
+  ].filter(Boolean);
+}
+// The tab to show: the chosen one while the model has it, the first otherwise. The choice itself stays, so it is back
+// with the next model that has the part.
+export function shownTab(tabs, chosen) {
+  return (tabs.find((t) => t.id === chosen) || tabs[0] || { id: null }).id;
+}
 export const anyInsight = (o) => !!(o && (o.radar || o.mind || o.steer));
 
 // Whether a request asks for the readouts: the server offers one and the reader has not turned the panels off.
