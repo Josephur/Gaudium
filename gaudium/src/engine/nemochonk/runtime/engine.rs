@@ -1369,7 +1369,7 @@ pub(crate) fn open_live_for_alias(
         let tiles = prefill.tiles;
         let reason = if wide_copy.is_some() { "keep the prompt programs of all lanes" }
             else if tiles.wide_commands() > 0 { "inherited profile" }
-            else { "no eligible wide profile or plan" };
+            else { commands::common_reason(cfg) };
         eprintln!("[nemochonk] {lanes} lanes, {} MiB command area ({reason}), tile={tile_rows} split={:?} slot_h={} pool_pin={}, {}",
             128 + (tiles.wide_commands() >> 20), tiles.split, tiles.slot_h, tiles.pool_pin, formats.describe(nc_spec.vocab_size));
     }

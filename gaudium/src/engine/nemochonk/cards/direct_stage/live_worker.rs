@@ -361,6 +361,32 @@ pub fn spawn_live_cluster(
     spawn_with_readers(launch, &spec.with_scan(&formats, true)?, None, None, None)
 }
 
+fn worker_tiles(lanes: usize, wide: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
+    crate::engine::nemochonk::cards::prefill_cache::LANE_TILES.into_iter().filter(move |_| lanes > 1 && wide)
+}
+
+#[test]
+fn lane_command_worker_receives_only_the_wide_multi_lane_settings() {
+    for lanes in 1..=4 {
+        for wide in [false, true] {
+            let mut cmd = std::process::Command::new("worker");
+            cmd.envs(worker_tiles(lanes, wide));
+            let env: std::collections::BTreeMap<_, _> = cmd.get_envs()
+                .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap())).collect();
+            if lanes > 1 && wide {
+                assert_eq!(env, [
+                    ("GAUDIUM_NEMO_PREFILL_TILE", "1024"),
+                    ("GAUDIUM_NEMO_PREFILL_SPLIT_MIXER", "0"),
+                    ("GAUDIUM_NEMO_PREFILL_SLOT_H", "32"),
+                    ("GAUDIUM_NEMO_PREFILL_POOL_PIN", "0"),
+                ].into());
+            } else {
+                assert!(env.is_empty());
+            }
+        }
+    }
+}
+
 /// [`spawn_live_cluster`] of an admitted model, with the readers its admission chose. Keeps the
 /// admitted sizing index alive across the coordinator's placement and cache checks; each worker
 /// still validates its own mapped checkpoint.
@@ -572,8 +598,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             n,
             &launch.live_tag_prefix,
             grant,
-            crate::engine::nemochonk::cards::prefill_cache::LANE_TILES.into_iter()
-                .filter(|_| launch.lanes > 1 && launch.wide_profile.is_some()),
+            worker_tiles(launch.lanes, launch.wide_profile.is_some()),
             launch.wide_profile.as_deref(),
         )?;
         crate::engine::direct_left::started(child.id(), std::os::fd::AsFd::as_fd(&listener));

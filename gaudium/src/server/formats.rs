@@ -144,8 +144,8 @@ fn same_files(cfg: &ServerConfig, a: &str, b: &str) -> bool {
     direct::family_of(a).is_some() && direct::family_of(b).is_some() && of(a).is_some_and(|x| Some(x) == of(b))
 }
 
-/// The formats model `id` has with the options of `cfg`, by the family's own check of them alone: no memory is
-/// planned, so a choice that is taken here may still not fit. An error is the refusal of that check.
+/// The formats of this alias. When placement can change the target weights, ask the load planner.
+/// Other choices use the family's format check alone and can still fail placement.
 // TODO(rusty-bends-overhaul): a plan can only change a format the engine settles by available memory.
 pub(super) fn judged(cfg: &ServerConfig, id: &str) -> Result<(Choice, Option<Kind>), String> {
     let mut cfg = cfg.clone();

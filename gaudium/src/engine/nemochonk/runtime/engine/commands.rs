@@ -2,7 +2,7 @@
 use super::*;
 use crate::engine::direct_owner::{nemo_area, CommandArea, NemoArea};
 use crate::engine::nemochonk::cards::prefill_cache::LANE_TILES;
-use crate::engine::nemochonk::cards::stage_loader::BF16_JOIN_ENV;
+use crate::engine::nemochonk::cards::stage_loader::{BF16_JOIN_ENV, WIDE_TILES_MEASURED_CTX};
 use crate::engine::nemochonk::spec::KvCacheFormat;
 use crate::engine::shared::nic_profile::Wide;
 
@@ -15,19 +15,41 @@ pub(crate) struct Commands<T> {
     pub plan: T,
 }
 
+// The engine sees the context per lane after the server has divided the total.
+// TODO(rusty-bends-overhaul): neither overflow nor a total above the measured limit may enable a multi-lane plan.
+fn measured_total(cfg: &Qwen3Config) -> bool {
+    cfg.max_ctx.checked_mul(cfg.lanes).is_some_and(|total| total <= WIDE_TILES_MEASURED_CTX)
+}
+
+fn conflicting_tiles(get: impl Fn(&str) -> Option<String>) -> bool {
+    LANE_TILES.iter().copied().chain([(PREFILL_ROWS_ENV, "1024")]).any(|(key, word)| {
+        get(key).is_some_and(|s| !s.trim().is_empty() && s.trim() != word)
+    })
+}
+
+pub(super) fn common_reason(cfg: &Qwen3Config) -> &'static str {
+    if std::env::var_os(crate::engine::direct_owner::NEMO_WIDE).is_some() {
+        "disabled by GAUDIUM_NEMO_WIDE_COMMANDS=0"
+    } else if !measured_total(cfg) {
+        "total context across lanes exceeds 262144"
+    } else if conflicting_tiles(|key| std::env::var(key).ok()) {
+        "explicit tile settings"
+    } else {
+        "load, profile or placement outside the wide plan"
+    }
+}
+
 // TODO(rusty-bends-overhaul): an automatic target and full draft head travel together and never override an explicit format.
 fn lane_formats(
     cfg: &Qwen3Config, spec: &NemoChonkSpec, original: &Formats, mtp: bool,
     get: impl Fn(&str) -> Option<String>,
 ) -> Option<Formats> {
     use crate::verified::KvDtype;
-    if !(2..=4).contains(&cfg.lanes) || !mtp || spec.mtp.is_none()
+    if !(2..=4).contains(&cfg.lanes) || !measured_total(cfg) || !mtp || spec.mtp.is_none()
         || (spec.dim, spec.num_blocks, spec.num_moe_blocks()) != (3072, 40, 28)
         || cfg.indexer_kv_dtype == Some(KvDtype::KvBf16)
         || get(BF16_JOIN_ENV).as_deref() == Some("1")
-        || LANE_TILES.iter().copied().chain([(PREFILL_ROWS_ENV, "1024")]).any(|(key, word)| {
-            get(key).is_some_and(|s| !s.trim().is_empty() && s.trim() != word)
-        })
+        || conflicting_tiles(get)
     {
         return None;
     }
@@ -41,7 +63,10 @@ fn lane_formats(
         Some((candidate, settings))
     } else {
         // An explicit load of the measured pair may use the larger pool unchanged.
-        (original.0 == candidate).then(|| original.clone())
+        // fp8_mode records the preset used to request these parts. Keep it on
+        // the original worker settings but compare the resolved parts alone.
+        let parts = StageFormats { fp8_mode: candidate.fp8_mode, ..original.0 };
+        (parts == candidate).then(|| original.clone())
     }
 }
 
@@ -104,7 +129,7 @@ mod tests {
         let mut cfg = Qwen3Config::new("model".into(), "kernels".into());
         cfg.precision = WeightPrecision::Auto;
         cfg.lanes = lanes;
-        cfg.max_ctx = 262_144;
+        cfg.max_ctx = WIDE_TILES_MEASURED_CTX / lanes;
         cfg
     }
 
@@ -147,6 +172,31 @@ mod tests {
         cfg.indexer_kv_dtype = None;
         cfg.precision = WeightPrecision::Bf16;
         assert!(lane_formats(&cfg, &nano, &file, true, |_| None).is_none());
+    }
+
+    #[test]
+    fn lane_command_limit_counts_every_lane_and_preserves_explicit_presets() {
+        let nano = nano_spec_for_tests();
+        for lanes in 1..=5 {
+            for (precision, settings) in [
+                (WeightPrecision::Auto, FormatSettings::default()),
+                (WeightPrecision::HybridMoeFp8, FormatSettings::default()),
+                (WeightPrecision::Auto, FormatSettings { fp8: Some("1".into()), ..Default::default() }),
+            ] {
+                let explicit = StageFormats::of_load(&nano, precision, settings).unwrap();
+                let mut cfg = config(lanes);
+                cfg.precision = precision;
+                let chosen = lane_formats(&cfg, &nano, &explicit, true, |_| None);
+                assert_eq!(chosen.is_some(), (2..=4).contains(&lanes));
+                if explicit.0.fp8_mode && chosen.is_some() {
+                    assert_eq!(chosen.as_ref(), Some(&explicit));
+                }
+                cfg.max_ctx += 1;
+                assert!(lane_formats(&cfg, &nano, &explicit, true, |_| None).is_none());
+                cfg.max_ctx = u64::MAX;
+                assert!(!measured_total(&cfg));
+            }
+        }
     }
 
     #[test]
