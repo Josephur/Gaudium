@@ -434,10 +434,9 @@ pub(crate) struct Saved {
 }
 
 impl Saved {
-    /// `None`: not a file of this version, or none that can be read.
-    pub(crate) fn read(path: &std::path::Path, options: &Options) -> Option<Self> {
-        let state = super::checkpoint::read_file(path, options.ram / 2).ok()??;
-        Some(Self { state })
+    /// `None`: there is no such file.
+    pub(crate) fn read(path: &std::path::Path, options: &Options) -> Result<Option<Self>, String> {
+        Ok(super::checkpoint::read_file(path, options.ram / 2)?.map(|state| Self { state }))
     }
 
     pub(crate) fn needs(&self) -> Option<&Needs> {

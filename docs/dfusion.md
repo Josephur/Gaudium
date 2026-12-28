@@ -311,9 +311,15 @@ other formats. When the draft and the selected formats do not go together, it sa
 selected and what the draft was made for, and offers to load the matching settings or to
 keep the settings with DFusion off.
 
-A draft kept from other formats never stops a start whose formats were chosen on the
-screen. It is left out, and the screen gives the reason. A command line whose own
-`--dfusion-file` and formats do not go together is refused, as `gaudium generate` does.
+On such a server a kept draft never stops a start. One that does not fit the formats, the
+drafter or the cards its model has now, or that cannot be read, is left out, and the
+screen gives the reason. Without a registry the command line names the file and the
+formats, and a server refuses them when they do not go together, as `gaudium generate`
+does.
+
+Files of earlier versions are read, and rewritten with their requirements when they are
+opened. Earlier versions cannot read the new files. A file made with LBF16 weights before
+this change fits no load any more: make a new one.
 
 ## Decide when to learn
 

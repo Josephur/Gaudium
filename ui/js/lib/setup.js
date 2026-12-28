@@ -112,5 +112,6 @@ export function contextLine(nCtx, budget) {
 }
 
 // What the screen asks when a saved draft was made for other formats than those selected.
-export const draftClash = h => h?.fits === false && h.formats ?
-  `You have ${h.have} selected, but this DFusion draft was made for ${h.needs}. Load the matching settings for this draft?` : null;
+export const draftClash = h => h?.fits !== false ? null :
+  (h.needs && h.have ? `You have ${h.have} selected, but this DFusion draft was made for ${h.needs}.` : `This DFusion draft does not go with these settings: ${h.why}.`) +
+  (h.formats ? ' Load the matching settings for this draft?' : '');

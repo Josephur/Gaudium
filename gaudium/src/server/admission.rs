@@ -107,7 +107,9 @@ pub(super) fn planned_drafter_of(
 /// Check the entire serving configuration even when an offline build
 /// selects only a subset of models. MTP and block drafters own their widths.
 pub(super) fn check_draft_k_target(cfg: &ServerConfig) -> Result<(), String> {
+    // (a DFusion seed left out of this load may be what the widths are for)
     if cfg.draft_k.is_empty()
+        || cfg.dfusion.as_ref().is_some_and(|o| o.off.is_some())
         || cfg
             .models
             .iter()

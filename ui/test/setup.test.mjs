@@ -148,6 +148,8 @@ const planB = { target:'B', label:'B', disabled:0, instance:1, edits:{} };
 test('a draft of other formats is said in words, and nothing loads until one of the two gives way', () => {
   const draft = { name:'coding.bf16.dflash2.dfusion', fits:false, needs:'BF16 weights', have:'FP8 weights', entry:'A', formats:{ weights:'bf16' } };
   assert.equal(draftClash(draft), 'You have FP8 weights selected, but this DFusion draft was made for BF16 weights. Load the matching settings for this draft?');
+  // what no change of the formats helps is told with its reason
+  assert.equal(draftClash({ fits:false, needs:'', have:'', why:'DFusion needs one lane', formats:null }), 'This DFusion draft does not go with these settings: DFusion needs one lane.');
   // (a server of an earlier version says nothing about it)
   for (const fits of [{ ...draft, fits:true }, { name:'old.dfusion' }, undefined]) assert.equal(draftClash(fits), null);
   const screen = readFileSync(new URL('../js/ui/setup.js', import.meta.url), 'utf8');

@@ -30,6 +30,11 @@ fn root() -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
 }
 
+/// Whether the model screen of this server can change how its models are loaded.
+pub(super) fn managed() -> bool {
+    root().is_some()
+}
+
 // Only opt-in sites can manage from the LAN. Never use forwarded client
 // addresses or treat a browser header as proof of a trusted network.
 fn trusted_peer(peer: std::net::Ipv4Addr, rules: &str) -> bool {
@@ -275,8 +280,8 @@ pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, 
         let mut next = cfg.clone();
         match apply(&mut next, base, line) {
             Ok(()) => {
-                if let Some(o) = next.dfusion.as_mut().filter(|_| line.starts_with(HEAD)) {
-                    o.origin = if old(line) { Origin::Kept } else { Origin::New };
+                if let Some(o) = next.dfusion.as_mut().filter(|_| line.starts_with(HEAD) && old(line)) {
+                    o.origin = Origin::Kept;
                 }
                 *cfg = next;
             }
@@ -387,7 +392,7 @@ fn apply(cfg: &mut ServerConfig, base: &Path, line: &str) -> Result<(), String> 
     o.model = Some(id);
     o.file = o.file.with_file_name(name);
     o.modes = crate::dfusion::Modes::parse("paused")?;
-    o.off = None;
+    (o.origin, o.off) = (Origin::New, None);
     Ok(())
 }
 
@@ -424,9 +429,9 @@ impl Heads {
             let needs = h.file.needs();
             let words = |of: Option<&Needs>, beside| jq(&of.map_or(String::new(), |n| n.beside(beside)));
             format!(
-                r#"{{"name":{},"current":{},"steps":{},"active":{},"readonly":{},"fits":{},"needs":{},"have":{},"entry":{},"formats":{}}}"#,
+                r#"{{"name":{},"current":{},"steps":{},"active":{},"readonly":{},"fits":{},"needs":{},"have":{},"why":{},"entry":{},"formats":{}}}"#,
                 jq(&h.name), h.current, h.file.steps(), h.file.active(), h.file.readonly(), h.misfit.is_none(),
-                words(needs, set), words(set, needs), h.other.as_ref().map_or("null".into(), |(entry, _)| jq(entry)),
+                words(needs, set), words(set, needs), h.misfit.as_deref().map_or("null".into(), jq), h.other.as_ref().map_or("null".into(), |(entry, _)| jq(entry)),
                 h.other.as_ref().map_or("null".into(), |(_, c)| formats::json_of(c))
             )
         });
@@ -434,34 +439,50 @@ impl Heads {
     }
 }
 
-/// The saved files of model `id`, for the formats `asked` or those it is set to. A file of other formats is
-/// listed with the formats it needs, when this server can load them. One of another model is left out.
-// TODO(rusty-bends-overhaul): a listed file fits either the formats asked about or the ones listed with it.
+/// The saved files of model `id`, for the formats `asked` or those it is set to.
 pub(super) fn heads(state: &AppState, id: &str, asked: Option<&formats::Choice>, roots: &[PathBuf]) -> Result<Heads, String> {
     let idx = state.model_named(id).ok_or("Unknown model")?;
     let m = &state.models[idx];
     let id = m.id.as_str();
-    let by_formats = direct::family_of(id).is_some();
-    let mut cfg = if by_formats { served(state).clone() } else { state.cfg.clone() };
+    let attached = fusion::selected(&state.cfg, id);
+    if direct::family_of(id).is_some() {
+        return heads_of(served(state), id, asked, roots, attached, None);
+    }
+    let mut cfg = state.cfg.clone();
+    if let Some(o) = &mut cfg.dfusion {
+        (o.model, o.off) = (Some(id.to_string()), None);
+    }
+    let (mut target, _) = engine_config_of(&cfg, id, &m.dir, m.max_ctx);
+    if let Some(direct::Comparison::Aliases(routes)) = &state.comparison {
+        if let Some(r) = routes.get(id) {
+            r.configure(&mut target);
+        }
+    }
+    heads_of(&cfg, id, None, roots, attached, Some((&target, state.is_direct(idx))))
+}
+
+/// [`heads`] with the options of `cfg`. A file of other formats is listed with the formats it needs, when this
+/// server can load them. One of another model is left out, except the one that is `attached`. `fixed`: the
+/// load of a model whose formats the screen cannot change.
+// TODO(rusty-bends-overhaul): a listed file fits either the formats asked about or the ones listed with it, or
+// it is the attached one and says why it does not.
+pub(super) fn heads_of(
+    cfg: &ServerConfig, id: &str, asked: Option<&formats::Choice>, roots: &[PathBuf], attached: bool,
+    fixed: Option<(&crate::engine::EngineConfig, bool)>,
+) -> Result<Heads, String> {
+    let mut cfg = cfg.clone();
     let options = cfg.dfusion.as_mut().ok_or("No DFusion storage configured")?;
     (options.model, options.off) = (Some(id.to_string()), None);
     let options = options.clone();
     let dir = options.file.parent().ok_or("No checkpoint folder")?.to_owned();
     let fit_of = |id: &str, choice: Option<&formats::Choice>| -> Result<Fit, String> {
-        if by_formats {
-            let mut set = choice.map_or_else(|| Ok(cfg.clone()), |c| formats::with(&cfg, id, c))?;
-            // (a seed is planned for the model that the file is attached to)
-            set.dfusion = Some(Options { model: Some(id.into()), ..options.clone() });
-            let engine = direct::settings_as_run(&set, id).ok_or("Unknown model")??;
-            return Runtime::fit(options.clone(), &engine, true);
+        if let Some((target, direct)) = fixed {
+            return Runtime::fit(options.clone(), target, direct);
         }
-        let (mut target, _) = engine_config_of(&cfg, id, &m.dir, m.max_ctx);
-        if let Some(direct::Comparison::Aliases(routes)) = &state.comparison {
-            if let Some(r) = routes.get(id) {
-                r.configure(&mut target);
-            }
-        }
-        Runtime::fit(options.clone(), &target, state.is_direct(idx))
+        let mut set = choice.map_or_else(|| Ok(cfg.clone()), |c| formats::with(&cfg, id, c))?;
+        // (a seed is planned for the model that the file is attached to)
+        set.dfusion = Some(Options { model: Some(id.into()), ..options.clone() });
+        Runtime::fit(options.clone(), &direct::settings_as_run(&set, id).ok_or("Unknown model")??, true)
     };
     let fit = fit_of(id, asked);
     let mut paths = fs::read_dir(&dir)
@@ -476,23 +497,23 @@ pub(super) fn heads(state: &AppState, id: &str, asked: Option<&formats::Choice>,
     let mut rows = Vec::new();
     for path in paths {
         let Some(name) = path.file_name().and_then(|s| s.to_str()).filter(|n| label(n).is_ok()) else { continue };
-        let Some(file) = Saved::read(&path, &options) else { continue };
+        let Ok(Some(file)) = Saved::read(&path, &options) else { continue };
+        let current = attached && path == options.file;
         let misfit = fit.as_ref().map_or_else(|e| Some(e.clone()), |f| f.check(&file).err());
         let mut other = None;
         if misfit.is_some() {
-            let Some(needs) = file.needs().filter(|_| by_formats) else { continue };
+            other = file.needs().filter(|_| fixed.is_none()).and_then(|needs| {
             let i = others.iter().position(|(n, _)| n == needs).unwrap_or_else(|| {
                 let choice = formats::matching(&cfg, id, asked, needs, roots);
                 others.push((needs.clone(), choice.and_then(|c| fit_of(&c.0, Some(&c.1)).ok().map(|f| (c, f)))));
                 others.len() - 1
             });
-            let Some((choice, fit)) = &others[i].1 else { continue };
-            if fit.check(&file).is_err() {
+            others[i].1.as_ref().filter(|(_, fit)| fit.check(&file).is_ok()).map(|(choice, _)| choice.clone())
+            });
+            if other.is_none() && !current {
                 continue;
             }
-            other = Some(choice.clone());
         }
-        let current = path == options.file && fusion::selected(&state.cfg, id);
         rows.push(Head { name: name.into(), file, current, misfit, other });
     }
     match &fit {
@@ -669,9 +690,9 @@ pub(super) fn handle(
                 next = chosen;
                 kept.extend(line);
             }
+            // (what the next start does with a file kept from other formats is checked and said now)
+            fusion::settle(&mut next, true)?;
             notice = context::check(&next, id)?;
-            // (what the next start does with a file kept from other formats is said now)
-            fusion::settle(&mut next)?;
             if let Some(why) = fusion::off(&next, id) {
                 notice = Some(notice.take().into_iter().chain([format!("DFusion stays off. {why}.")]).collect::<Vec<_>>().join(" "));
             }

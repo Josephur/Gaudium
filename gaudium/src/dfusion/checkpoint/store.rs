@@ -125,8 +125,11 @@ impl Store {
         let state = match read_file(path, limit)? {
             Some(mut s) => {
                 s.check(&binding, o)?;
-                // (a file of the first versions gets the words with its next save)
-                s.binding.needs = binding.needs;
+                // (a file of the first versions gets the words at once: other formats are told from them)
+                if s.binding.needs.is_none() && !s.readonly && binding.needs.is_some() {
+                    s.binding.needs = binding.needs;
+                    persist(path, &s.encode(false)?, false)?;
+                }
                 if s.readonly {
                     return Err("DFusion file changed while opening".into());
                 }

@@ -1581,7 +1581,8 @@ pub fn run_routed_server(
         cfg.models.iter().map(|m| m.id.as_str()),
         owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids)),
     )?;
-    super::super::fusion::settle(&mut cfg)?;
+    let managed = super::super::registry::managed();
+    super::super::fusion::settle(&mut cfg, managed)?;
     prepare(&mut cfg, owners.each_ref().map(Option::as_ref))?;
     if cfg
         .card_queue
@@ -1637,6 +1638,7 @@ pub fn run_routed_server(
                 crate::engine::first_scales::ensure(&own, &family.h6, cfg.card_queue.is_some()).map_err(|e| format!("Direct alias {id}: {e}"))?;
             }
         }
+        super::super::fusion::settle(&mut cfg, managed)?;
         super::super::formats::note_served(&cfg);
         // (the mock engine plans as a card would and runs nothing, so it asks for no firmware)
         let (mock, capacity) = (cfg.mock_engine.is_some(), super::super::context::capacity(&cfg));

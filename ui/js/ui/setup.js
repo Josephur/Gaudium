@@ -349,7 +349,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
         <label>Saved drafts for ${label}<select value=${head} disabled=${!enabled || !list?.heads?.length || !!pending}
           onChange=${e => update({head:e.target.value,mode:'paused'})}>
           ${!head && html`<option value="" disabled>${list?.heads?.length ? 'Choose a saved draft' : 'No saved drafts'}</option>`}
-          ${list?.heads?.map(h => html`<option value=${h.name}>${draftLabel(h)}${h.current ? ' · Current' : ''}${h.fits === false ? ' · for ' + h.needs : ''}</option>`)}
+          ${list?.heads?.map(h => html`<option value=${h.name}>${draftLabel(h)}${h.current ? ' · Current' : ''}${h.fits === false && h.needs ? ' · for ' + h.needs : ''}</option>`)}
           ${create && html`<option value="+">New draft</option>`}
         </select></label>
         <button class="btn" disabled=${!list?.heads || !!busy} onClick=${() => update({enabled:true,head:'+',mode:'passive'})}>+ Create new</button>
@@ -372,7 +372,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
     ${changeContext && !changeFormats && row.formatsLost && html`<small>The formats chosen earlier are dropped with this change. To keep them, choose them again.</small>`}
     ${changeHead && html`<small>Switching drafts saves the previous one and restarts the server. Only one DFusion draft can be active at a time.</small>`}
     ${clash && html`<div class="setup-clash" role="alert"><p>${clash}</p>
-      <button class="btn primary" disabled=${!!pending || list?.checking} onClick=${matchFormats}>Load matching settings</button>
+      ${selected.formats && html`<button class="btn primary" disabled=${!!pending || list?.checking} onClick=${matchFormats}>Load matching settings</button>`}
       <button class="btn" disabled=${!!pending} onClick=${() => toggle(false)}>Keep my settings, DFusion off</button></div>`}
     <div class="setup-load">${(error || job?.error || pending || waiting) && html`<div class="setup-say">${notices}</div>`}<div aria-live="polite" title=${row.id}><strong>${running ? label + ' is running with these settings' : row.resident ? label : 'Switch to ' + label}</strong>
       <small>${enabled ? (create ? draft.name || 'New draft' : displayDraft(head) || 'DFusion') + ' · Learning ' + (learn ? 'on' : 'off') :

@@ -410,7 +410,7 @@ fn an_accepted_line_that_no_longer_loads_does_not_end_a_trial() {
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
-    use crate::dfusion::{Arguments, Origin, Runtime, Saved};
+    use crate::dfusion::{Arguments, Origin, Runtime};
     use crate::server::fusion;
     let site = site();
     let id = "formats-glimmer-1";
@@ -453,17 +453,23 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
     assert_eq!(fit(&stored).file_name("coding"), "coding.bf16.dflash2.dfusion", "the same numbers");
     assert_eq!(fit(&fp8).file_name("coding"), "coding.fp8.dflash2.dfusion");
 
-    let settled = |cfg: &ServerConfig, origin| {
+    let settled_on = |cfg: &ServerConfig, origin, managed| {
         let mut cfg = cfg.clone();
         cfg.dfusion.as_mut().unwrap().origin = origin;
-        fusion::settle(&mut cfg).map(|()| (fusion::selected(&cfg, id), fusion::off(&cfg, id).map(str::to_string)))
+        fusion::settle(&mut cfg, managed).map(|()| (fusion::selected(&cfg, id), fusion::off(&cfg, id).map(str::to_string)))
+    };
+    let settled = |cfg: &ServerConfig, origin| settled_on(cfg, origin, true);
+    const ON: Result<(bool, Option<String>), String> = Ok((true, None));
+    let saved = |cfg: &ServerConfig, asked: Option<&Choice>| {
+        let text = crate::server::registry::heads_of(cfg, id, asked, &[], true, None).map(|h| h.json()).unwrap();
+        json::parse_json(&text).unwrap().get("heads").unwrap().as_array().unwrap().to_vec()
     };
     // without a file every load may start one
-    assert_eq!(settled(&fp8, Origin::Start), Ok((true, None)));
+    assert_eq!(settled(&fp8, Origin::Start), ON);
     fit(&cfg).save_new(&file);
     for same in [&cfg, &stored] {
         for origin in [Origin::Start, Origin::Kept, Origin::New] {
-            assert_eq!(settled(same, origin), Ok((true, None)));
+            assert_eq!(settled(same, origin), ON);
         }
     }
     let why = "This DFusion draft was made for BF16 weights, and the model is set to FP8 weights";
@@ -471,19 +477,36 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
         assert_eq!(settled(&fp8, origin), Ok((false, Some(why.into()))), "{origin:?}");
     }
     assert_eq!(settled(&fp8, Origin::New), Err(why.into()), "one chosen for this start is loaded as chosen or not at all");
+    // widths meant for a seed that is left out end no start
+    let mut widths = fp8.clone();
+    (widths.draft_k, widths.dfusion.as_mut().unwrap().model) = (vec![15], Some(id.into()));
+    assert!(check_draft_k_target(&widths).is_err());
+    fusion::settle(&mut widths, true).unwrap();
+    assert_eq!(check_draft_k_target(&widths), Ok(()));
 
-    // the formats to load instead are found from the file, and it fits them
-    let saved = Saved::read(&file, &options).unwrap();
+    // the screen lists it with the formats to load instead, and it fits them
     let now = Choice { weights: Weights::Fp8, ..bf16.clone() };
-    let (entry, back) = formats::matching(&cfg, id, Some(&now), saved.needs().unwrap(), &[]).unwrap();
-    assert_eq!((entry.as_str(), &back), (id, &bf16));
-    assert_eq!(fit(&formats::with(&cfg, id, &back).unwrap()).check(&saved), Ok(()));
+    let rows = saved(&cfg, Some(&now));
+    assert_eq!(rows.len(), 1);
+    let said = |key: &str| rows[0].get(key).and_then(JsonValue::as_str).unwrap_or("");
+    assert_eq!((said("name"), said("needs"), said("have"), said("entry"), said("why")), ("kept.dfusion", "BF16 weights", "FP8 weights", id, why));
+    assert_eq!(rows[0].get("fits").and_then(JsonValue::as_bool), Some(false));
+    let back = formats::parse(rows[0].get("formats").unwrap()).unwrap();
+    assert_eq!(back, bf16);
+    let rows = saved(&cfg, Some(&back));
+    assert_eq!(rows[0].get("fits").and_then(JsonValue::as_bool), Some(true));
+    assert!(matches!(rows[0].get("formats"), Some(JsonValue::Null)));
 
-    // a command line that names a file and formats that do not go together is refused as before
+    // a file made in formats of the screen does not keep the start's own from coming back; without a screen
+    // the command line that names both is refused where the file is opened
     fs::remove_file(&file).unwrap();
     fit(&fp8).save_new(&file);
-    assert!(settled(&cfg, Origin::Start).unwrap_err().contains("made for FP8 weights"));
-    assert_eq!(settled(&cfg, Origin::Kept).map(|(on, _)| on), Ok(false));
+    assert!(settled(&cfg, Origin::Start).unwrap().1.unwrap().contains("made for FP8 weights"));
+    assert_eq!(settled_on(&cfg, Origin::Start, false), ON);
+    // a damaged file is left out too
+    fs::write(&file, "damaged").unwrap();
+    assert!(!settled(&cfg, Origin::Kept).unwrap().0);
+    assert!(saved(&cfg, None).is_empty());
     fs::remove_dir_all(&base).unwrap();
 }
 

@@ -23,26 +23,59 @@ pub(super) fn off<'a>(cfg: &'a ServerConfig, id: &str) -> Option<&'a str> {
     cfg.dfusion.as_ref().filter(|o| names(cfg, o, id))?.off.as_deref()
 }
 
-/// Leaves out a kept file that does not fit the load its model is set to, and notes why. A file and formats
-/// that the command line names together must fit, and so must a file chosen for this very start.
-// TODO(rusty-bends-overhaul): formats chosen on the model screen never end a start because of a file kept
-// from other formats, and a file is attached only to a load it fits.
-pub(super) fn settle(cfg: &mut ServerConfig) -> Result<(), String> {
-    let Some(o) = cfg.dfusion.as_ref().filter(|_| cfg.mock_engine.is_none()) else { return Ok(()) };
+/// Leaves out a file that does not fit the load its model is set to, and notes why. Only on a server whose
+/// model screen can change the formats (`managed`): elsewhere the command line names both, and [`open`]
+/// refuses what does not go together. A file chosen for this very start is taken or ends the trial.
+// TODO(rusty-bends-overhaul): on a managed server no kept file ends a start, whatever it holds and whatever
+// formats, drafter or cards its model has now; and a file is attached only to a load it fits.
+pub(super) fn settle(cfg: &mut ServerConfig, managed: bool) -> Result<(), String> {
+    let Some(o) = cfg.dfusion.as_ref().filter(|o| cfg.mock_engine.is_none() && o.off.is_none()) else { return Ok(()) };
     let Some(id) = cfg.models.iter().map(|m| m.id.clone()).find(|id| names(cfg, o, id)) else { return Ok(()) };
-    // (settings that no load can have are refused with their own reason further on)
-    let Some(Ok(engine)) = super::direct::settings_as_run(cfg, &id) else { return Ok(()) };
-    let fits = Runtime::fit(o.clone(), &engine, true).and_then(|fit| Saved::read(&o.file, o).map_or(Ok(()), |file| fit.check(&file)));
+    if !managed && o.origin != Origin::New {
+        return Ok(());
+    }
+    let engine = match super::direct::settings_as_run(cfg, &id) {
+        None => return Ok(()),
+        Some(Ok(engine)) => Ok(engine),
+        Some(Err(why)) => {
+            let mut without = cfg.clone();
+            leave_out(&mut without, &why);
+            // (settings that no load can have are refused with their own reason further on)
+            if !matches!(super::direct::settings_as_run(&without, &id), Some(Ok(_))) {
+                return Ok(());
+            }
+            Err(why)
+        }
+    };
+    let cards = super::cards_of(cfg, &id).unwrap_or(1);
+    let fits = engine.and_then(|engine| {
+        let file = Saved::read(&o.file, o)?;
+        if cards > 1 {
+            return Err(ONE_CARD.into());
+        }
+        let fit = match Runtime::fit(o.clone(), &engine, true) {
+            // (a load that has to measure its scales first is asked again after that)
+            Err(_) if crate::engine::first_scales::needed(&engine) => return Ok(()),
+            fit => fit?,
+        };
+        file.map_or(Ok(()), |file| fit.check(&file))
+    });
     let Err(why) = fits else { return Ok(()) };
-    if o.origin == Origin::New || o.origin == Origin::Start && !super::formats::changed(cfg, &id) {
+    if o.origin == Origin::New {
         return Err(why);
     }
     eprintln!("[server] DFusion is off for '{id}': {why}");
-    if let Some(o) = &mut cfg.dfusion {
-        o.off = Some(why);
-    }
+    leave_out(cfg, &why);
     Ok(())
 }
+
+fn leave_out(cfg: &mut ServerConfig, why: &str) {
+    if let Some(o) = &mut cfg.dfusion {
+        o.off = Some(why.trim_end_matches('.').into());
+    }
+}
+
+const ONE_CARD: &str = "DFusion trains on one card, not on several (--cards)";
 
 // Background generation cannot wake a parked model. Report the applicable
 // no-waiter deadline, without weakening the shared card's yield rules.
@@ -87,7 +120,7 @@ pub(super) fn open(
         return Err("DFusion cannot use this Direct profile".into());
     }
     if m.cards > 1 {
-        return Err("DFusion trains on one card, not on several (--cards)".into());
+        return Err(ONE_CARD.into());
     }
     if m.lanes > 1 {
         if !direct || target.spec.is_some() || target.lanes != m.lanes as u64 {
