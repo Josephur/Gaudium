@@ -76,6 +76,7 @@ use crate::engine::direct_load::{check_stop, packing::in_memory, Card, Pool, Sou
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Shared paging grid for Muse Glimmer full-attention layers (4,096 keys/page, 4 pages/chunk, 1M max).
 pub(super) const MG_GRID: PageGrid = PageGrid {
@@ -4298,7 +4299,7 @@ pub(super) struct ResidentModel {
     /// observatory gather DAGs never take command pages away from required load stages.
     pending_taps: Option<(DirectPlan, VerifiedArcs, bool)>,
     /// The kernels of the programs in place that [`Self::fill_in_place`] prepares, until it has.
-    later: Option<(RowPageTexts, Vec<StagedKernel>, Slots)>,
+    later: Option<(Arc<RowPageTexts>, Vec<StagedKernel>, Slots)>,
     /// Optional activation steering runtime (`--steer`).
     steer: Option<SteerRuntime>,
     /// The other cards that read this load's prompts with it.
@@ -4478,7 +4479,7 @@ impl ResidentModel {
 
         let mut texts = Texts::new();
         let mut slots = Slots::load_all(&mut texts, kernels_dir, formats.values8)?;
-        let row_texts = RowPageTexts::load(kernels_dir)?;
+        let row_texts = Arc::new(RowPageTexts::load(kernels_dir)?);
         let select_texts = if with_draft {
             Some(SelectTexts::load(kernels_dir)?)
         } else {
@@ -4782,7 +4783,7 @@ impl ResidentModel {
             draft_dags,
             taps: None,
             pending_taps,
-            later: Some((row_texts, handles, slots)),
+            later: Some((row_texts.clone(), handles, slots)),
             steer: steer_rt,
             relay: None,
             picked: [0; 2],
