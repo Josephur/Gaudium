@@ -3,7 +3,6 @@
 use crate::tree::TreeCost;
 use crate::tree::TreeShape;
 use crate::tree::TreeStats;
-use crate::tree::choose_shape;
 use crate::tree::make_shape;
 
 /// Verify-width policy of a chain drafter: the candidate widths as chain shapes of the shared
@@ -13,7 +12,7 @@ use crate::tree::make_shape;
 /// The cost side is a card measurement: every width is launched [`WidthPolicy::MIN_TIMED`] times
 /// first (widest first), after which its own measured launch time is used. The measured times
 /// outlive a request ([`WidthPolicy::with_cost`] / [`WidthPolicy::into_cost`]): a loaded engine
-/// times its widths once, in its first request, and later requests choose from their first
+/// times its widths in its first request and periodically revisits unused widths. Later requests choose from their first
 /// launch on (a width costs the same whatever the prompt; what a request has to learn is its
 /// own acceptance).
 #[derive(Debug, Clone)]
@@ -147,18 +146,9 @@ impl WidthPolicy {
         // a width not launched for long is timed once more: the context it was timed at is gone
         if let Some(&i) = to_time
             .iter()
-            .find(|&&i| self.cost.stale(&self.keys[i]) && in_flight(i) == 0)
+            .find(|&&i| self.cost.width_due(&self.keys[i]) && in_flight(i) == 0)
         {
             return self.shapes[i].spine() as u64;
-        }
-        let cands: Vec<TreeShape> = fits.iter().map(|&i| self.shapes[i].clone()).collect();
-        let keys: Vec<&str> = fits.iter().map(|&i| self.keys[i].as_str()).collect();
-        // expired per-position estimates count as untested (the pooled rate stands in)
-        let mut stats = stats.clone();
-        for (j, &age) in age.iter().enumerate().skip(2) {
-            if age > Self::MAX_AGE && j < stats.cn.len() {
-                stats.cn[j] = 0;
-            }
         }
         let extrapolated;
         let cost = if lazy {
@@ -167,7 +157,35 @@ impl WidthPolicy {
         } else {
             &self.cost
         };
-        choose_shape(&stats, &cands, cost, None, &keys).map_or(0, |c| cands[c].spine() as u64)
+        let mut best = 0;
+        let mut rate = -1.0;
+        for i in fits {
+            let shape = &self.shapes[i];
+            let k = shape.spine();
+            let ms = cost.estimate_ms(shape, k, &self.keys[i]);
+            let gain = Self::expected(stats, age, k) / ms;
+            if gain > rate + 1e-12 {
+                best = k as u64;
+                rate = gain;
+            }
+        }
+        best
+    }
+
+    // The target always gives one token. Each further token requires every draft up to it.
+    // Expired positions use the pooled rate without cloning a whole tree for each step.
+    fn expected(stats: &TreeStats, age: &[usize], k: usize) -> f64 {
+        let (mut tokens, mut reach) = (1., 1.);
+        for j in 1..=k {
+            let j = j.min(stats.dmax + 1);
+            reach *= if j > 1 && age.get(j).is_some_and(|&a| a > Self::MAX_AGE) {
+                stats.pool_c
+            } else {
+                stats.ce(j)
+            };
+            tokens += reach;
+        }
+        tokens
     }
 
     /// [lanes] Expected tokens of a step that verifies `k` drafts (its accepted drafts and the
@@ -178,47 +196,158 @@ impl WidthPolicy {
         let Some(i) = self.shapes.iter().position(|s| s.spine() as u64 == k) else {
             return 0.0;
         };
-        let mut stats = self.stats.clone();
-        for (j, &age) in self.age.iter().enumerate().skip(2) {
-            if age > Self::MAX_AGE && j < stats.cn.len() {
-                stats.cn[j] = 0;
-            }
-        }
-        stats.expected_tokens(&self.shapes[i])
+        Self::expected(&self.stats, &self.age, self.shapes[i].spine())
     }
 
     /// Records acceptance for `k` drafts without touching the latency model (used when a
     /// multi-lane launch time cannot be attributed to a single lane's width).
     pub fn observe_acceptance(&mut self, k: u64, accepted: usize) {
+        self.step(k, accepted, None);
+    }
+
+    /// A step verified `k` drafts, the first `accepted` were right, and it took `ms`.
+    pub fn observe(&mut self, k: u64, accepted: usize, ms: f64) {
+        self.step(k, accepted, Some(ms));
+    }
+
+    fn step(&mut self, k: u64, accepted: usize, ms: Option<f64>) {
         if let Some(i) = self.shapes.iter().position(|s| s.spine() as u64 == k) {
-            self.stats.observe(&self.shapes[i], accepted, accepted);
-            let tested = (k as usize).min(accepted + 1);
-            for (j, age) in self.age.iter_mut().enumerate().skip(1) {
-                *age = if j <= tested { 0 } else { *age + 1 };
+            if let Some(ms) = ms {
+                self.cost.observe_width(&self.keys[i], ms);
             }
+            Self::record(&self.shapes[i], &mut self.stats, &mut self.age, accepted);
         }
     }
 
-    /// A step verified `k` drafts, the first `accepted` of them were right, and it took `ms`.
-    pub fn observe(&mut self, k: u64, accepted: usize, ms: f64) {
-        if let Some(i) = self.shapes.iter().position(|s| s.spine() as u64 == k) {
-            self.stats.observe(&self.shapes[i], accepted, accepted);
-            self.cost.observe(&self.keys[i], ms);
-            let tested = (k as usize).min(accepted + 1);
-            for (j, age) in self.age.iter_mut().enumerate().skip(1) {
-                *age = if j <= tested { 0 } else { *age + 1 };
-            }
+    fn record(shape: &TreeShape, stats: &mut TreeStats, age: &mut [usize], accepted: usize) {
+        stats.observe(shape, accepted, accepted);
+        let tested = shape.spine().min(accepted + 1);
+        for (j, age) in age.iter_mut().enumerate().skip(1) {
+            *age = if j <= tested { 0 } else { *age + 1 };
         }
     }
 
     /// The acceptance side of [`Self::observe`] on another record (a signal class's).
     pub(in crate::engine) fn observe_into(&self, stats: &mut TreeStats, age: &mut [usize], k: u64, accepted: usize) {
         if let Some(i) = self.shapes.iter().position(|s| s.spine() as u64 == k) {
-            stats.observe(&self.shapes[i], accepted, accepted);
-            let tested = (k as usize).min(accepted + 1);
-            for (j, age) in age.iter_mut().enumerate().skip(1) {
-                *age = if j <= tested { 0 } else { *age + 1 };
+            Self::record(&self.shapes[i], stats, age, accepted);
+        }
+    }
+}
+
+/// A chain with no pending launches or room filter. The caller can shorten the
+/// chosen width at a context boundary or report acceptance without a solo time.
+#[derive(Clone, Debug)]
+pub struct DraftWidths(WidthPolicy);
+
+impl DraftWidths {
+    pub const MIN_TIMED: usize = WidthPolicy::MIN_TIMED;
+
+    pub fn new(ks: &[u64]) -> Self {
+        Self(WidthPolicy::new(ks))
+    }
+
+    /// A nearby request keeps timings but learns its own acceptance.
+    pub fn again(&self) -> Self {
+        let mut next = self.anew();
+        next.0.cost = self.0.cost.clone();
+        next
+    }
+
+    pub fn anew(&self) -> Self {
+        Self::new(&self.0.widths().collect::<Vec<_>>())
+    }
+
+    pub fn time(&self, k: u64) -> Option<f64> {
+        let i = self.0.widths().position(|w| w == k)?;
+        self.0.cost.measured.get(&self.0.keys[i]).filter(|m| m.1 >= Self::MIN_TIMED).map(|m| m.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn timed(&self, i: usize) -> usize {
+        self.0.timed(i)
+    }
+
+    pub fn widest(&self) -> u64 {
+        self.0.shapes[0].spine() as u64
+    }
+
+    pub fn choose(&self) -> u64 {
+        if self.0.shapes.len() == 1 { self.widest() } else { self.0.choose(u64::MAX) }
+    }
+
+    pub fn observe(&mut self, k: u64, accepted: usize, ms: Option<f64>) {
+        if k == 0 {
+            return;
+        }
+        if !self.0.widths().any(|w| w == k) {
+            // A clipped step still tests this prefix. Never charge its time to another width.
+            let n = k.min(self.widest()) as usize;
+            WidthPolicy::record(&make_shape(n, &[], "chain"), &mut self.0.stats, &mut self.0.age, accepted.min(n));
+        } else {
+            self.0.step(k, accepted, ms);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_single_bad_time_cannot_pick_the_width() {
+        for noise in [0.01, 45.0] {
+            for bad in 0..6 {
+                let mut p = DraftWidths::new(&[6, 3]);
+                for i in 0..6 {
+                    let k = p.choose();
+                    let ms = if k == 6 { 4.58 } else { 3.77 };
+                    p.observe(k, 0, Some(if i == bad { noise } else { ms }));
+                }
+                assert_eq!((p.time(3), p.time(6)), (Some(3.77), Some(4.58)));
+                // A separate, isolated spike after calibration.
+                p.observe(3, 0, Some(3.77));
+                p.observe(3, 0, Some(3.77));
+                p.observe(3, 0, Some(noise));
+                assert_eq!(p.time(3), Some(3.77));
+                for ms in [0., -1., f64::NAN, f64::INFINITY] {
+                    p.observe(6, 0, Some(ms));
+                }
+                assert_eq!(p.time(6), Some(4.58));
             }
+        }
+    }
+
+    #[test]
+    fn measured_tokens_per_millisecond_recover_after_a_slow_start() {
+        // 400-token prose: 159 accepted in 240 launches at 3.77 ms, or
+        // 162 in 237 at 4.58 ms. Spread the recorded totals across launches.
+        for reverse in [false, true] {
+            let mut p = DraftWidths::new(&[6, 3]);
+            for _ in 0..3 {
+                for k in if reverse { [3, 6] } else { [6, 3] } {
+                    p.observe(k, 0, Some(if k == 3 { 9.0 } else { 4.58 }));
+                }
+            }
+            let mut p = p.again();
+            let mut steps = [0; 2];
+            let mut narrow = 0;
+            for i in 0..240 {
+                let k = p.choose();
+                let (n, accepted, ms) = if k == 3 { (240, 159, 3.77) } else { (237, 162, 4.58) };
+                let j = &mut steps[usize::from(k == 3)];
+                let a = (*j + 1) * accepted / n - *j * accepted / n;
+                *j += 1;
+                p.observe(k, a, Some(if i % 31 == 0 { 27.0 } else { ms }));
+                narrow += usize::from(i >= 108 && k == 3);
+            }
+            assert!(narrow >= 128, "{narrow} of the last 132 steps were narrow");
+            // An easy continuation justifies the wider launch again.
+            for _ in 0..80 {
+                let k = p.choose();
+                p.observe(k, k as usize, Some(if k == 3 { 3.77 } else { 4.58 }));
+            }
+            assert_eq!(p.choose(), 6);
         }
     }
 }
