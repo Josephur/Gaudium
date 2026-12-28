@@ -671,14 +671,21 @@ impl TableTexts {
 
     /// Upload the kernels to the card.
     pub(crate) fn stage(&self, session: &mut DagSession) -> Result<TableKernels<'_>> {
-        let mut code = Vec::with_capacity(self.defs.len());
-        let mut handles = Vec::with_capacity(self.defs.len());
-        for (def, file) in self.defs.iter().zip(&self.files) {
-            let k = def.authenticate(file)?;
-            handles.push(session.stage_kernel(&k)?);
-            code.push(k);
+        let handles = self.code()?.iter().map(|k| Ok(session.stage_kernel(k)?)).collect::<Result<_>>()?;
+        self.staged(handles)
+    }
+
+    fn code(&self) -> Result<Vec<Authenticated<'_>>> {
+        self.defs.iter().zip(&self.files).map(|(def, file)| def.authenticate(file)).collect()
+    }
+
+    /// The kernels that an earlier [`Self::stage`] of these files put on the card, as `handles`.
+    // TODO(rusty-bends-overhaul): every handle is of the kernel in its place of the table, or a launch refuses it.
+    pub(crate) fn staged(&self, handles: Vec<StagedKernel>) -> Result<TableKernels<'_>> {
+        if handles.len() != self.defs.len() {
+            return Err("staged kernels of another table".into());
         }
-        Ok(TableKernels { defs: self.defs, code, handles })
+        Ok(TableKernels { defs: self.defs, code: self.code()?, handles })
     }
 }
 
@@ -704,6 +711,11 @@ pub(crate) struct TableKernels<'k> {
 }
 
 impl TableKernels<'_> {
+    /// Where the kernels are on the card, for [`TableTexts::staged`].
+    pub(crate) fn handles(&self) -> Vec<StagedKernel> {
+        self.handles.clone()
+    }
+
     /// Bind one launch. `views` are the kernel's tensors in order, each a span with its
     /// dense dimensions.
     pub(crate) fn launch(

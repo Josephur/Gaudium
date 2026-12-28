@@ -19,7 +19,7 @@ use g2cf_exec::{
         dag::{EdmaTransfer, Node, Operation},
         PacketError,
     },
-    runtime::dag::{DagBinder, DagSession},
+    runtime::dag::{DagBinder, DagSession, StagedKernel},
     tpc::{
         Element,
         Element::{Bf16, Fp8_143, F32, I32},
@@ -406,6 +406,10 @@ impl RowPageTexts {
     pub(crate) fn stage(&self, session: &mut DagSession) -> Result<RowPageKernels<'_>, Error> {
         Ok(RowPageKernels { table: self.0.stage(session)?, fp8: false })
     }
+    /// The kernels an earlier [`Self::stage`] put on the card ([`RowPageKernels::handles`]).
+    pub(crate) fn staged(&self, handles: Vec<StagedKernel>) -> Result<RowPageKernels<'_>, Error> {
+        Ok(RowPageKernels { table: self.0.staged(handles)?, fp8: false })
+    }
 }
 
 pub(crate) struct RowPageKernels<'k> {
@@ -414,6 +418,9 @@ pub(crate) struct RowPageKernels<'k> {
 }
 
 impl RowPageKernels<'_> {
+    pub(crate) fn handles(&self) -> Vec<StagedKernel> {
+        self.table.handles()
+    }
     /// Multiply FP8 weights by values stored as FP8 in the row order of the weights
     /// (`mg_attn_prep_v8_gaudi2.o`), in every pipeline and merge of this load: prompt tiles, single
     /// rows, drafted blocks and lanes then compute a row the same way. The weights are `128 P`; the

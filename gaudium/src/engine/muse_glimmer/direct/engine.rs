@@ -1425,6 +1425,10 @@ fn owner_loop(
         }
     }
 
+    if let Err(e) = resident.fill_in_place(|| lease.before_program()) {
+        return Err(load_failed(direct_refusal::settled(format!("Muse Glimmer long decode steps: {e}"), &mut resident.session), resident.close()));
+    }
+
     // Publish the same totals that the proxy admitted before opening.
     let mem_report = layout_report(&resident.layout, load.prefix, load.park.as_ref(), tap_bytes, vit_split);
     if !mem_report.matches_plan(planned_total) || mem_report.totals() != planned.totals() {

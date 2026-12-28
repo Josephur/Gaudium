@@ -26,7 +26,7 @@ use crate::engine::direct_pages::{
     grid::PageGrid,
     row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
 };
-use crate::engine::direct_prefix::each;
+use crate::engine::direct_prefix::{each, short_of_pages};
 use crate::engine::direct_refusal::{Ended, Held};
 use crate::engine::direct_row_list;
 use crate::engine::direct_select::SelectTexts;
@@ -74,6 +74,7 @@ use g2cf_exec::{
 pub(super) use crate::engine::direct_load::{load_h6, zero_spans, ZERO_TILE};
 use crate::engine::direct_load::{check_stop, packing::in_memory, Card, Pool, Source, WeightFiles};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Shared paging grid for Muse Glimmer full-attention layers (4,096 keys/page, 4 pages/chunk, 1M max).
@@ -83,8 +84,10 @@ pub(super) const MG_GRID: PageGrid = PageGrid {
     max_context: MAX_CTX as u64,
 };
 
-/// Maximum chunks (up to 327,680 tokens) compiled as direct in-place per-layer DAGs (zero eDMA staging).
-/// Contexts beyond this (up to 1,048,576) stream chunks >= INPLACE_CHUNKS via 3-node eDMA stage + shared DAGs.
+/// The chunks (up to 327,680 tokens) every load reads in place, each by programs of its own. A later chunk of a
+/// longer context has programs that copy it first (3-node eDMA stage and shared DAGs), which cost a step about
+/// 0.7 ms a chunk more, and a decode step reads it in place too where the finished load has command pages left
+/// (`ResidentModel::fill_in_place`). (A prompt tile takes 9 ms a chunk, beside which the copy does not show.)
 pub(super) const INPLACE_CHUNKS: usize = 20;
 
 pub(super) fn f32_to_bf16_bits(v: f32) -> u16 {
@@ -1258,7 +1261,7 @@ const DECODE_QUAD_CHUNKS: usize = 4;
 
 /// Fused decode plan for one tile height (`T = 1` or `T = 16`), using shared
 /// `direct_pages::row_pipe` queries-as-rows attention (paired-V `PV256`, SRAM ping-pong,
-/// zero dead query padding, zero K/V re-staging up to `INPLACE_CHUNKS` = 327K tokens).
+/// zero dead query padding, no K/V re-staging of the chunks that have programs of their own).
 pub(super) struct DecodePlan {
     pub(super) embed: PreparedDag,
     /// 13 groups (each 1 fused DAG for BF16/FP8, or per-half monotonic DAGs for LBF16;
@@ -1272,10 +1275,46 @@ pub(super) struct DecodePlan {
     /// Direct in-place 4-chunk pipelined DAGs per full layer (`quad_chunks[g][q]`, chunks `4q..4q+4`,
     /// with `first = true` on `c = 0` when `q == 0`).
     pub(super) quad_chunks: Vec<Vec<PreparedDag>>,
-    /// Direct in-place single-chunk (4-page) DAGs per full layer (`single_chunks[g][c - 1]`, `c in 1..inplace`).
-    pub(super) single_chunks: Vec<Vec<PreparedDag>>,
+    /// Direct in-place single-chunk (4-page) DAGs per full layer, by chunk: those that no quad stands for ([`alone`]).
+    pub(super) single_chunks: Vec<BTreeMap<usize, PreparedDag>>,
     /// Shared eDMA-staged page DAGs (`pages = 1..=4`, `first = false`), prepared only for >327K contexts.
     pub(super) staged_pages: Option<[PreparedDag; PF_PAGES]>,
+}
+
+/// The programs of a full layer's attention over some chunks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkRun {
+    /// So many pages of chunk 0.
+    First(usize),
+    /// Four chunks from four times this one.
+    Quad(usize),
+    Single(usize),
+    /// A copy of the chunk, then so many pages of it.
+    Staged(usize, usize),
+}
+
+/// Whether chunk `c` has steps that read it by itself where the first `quads` quads exist: once the last chunk of
+/// a quad holds a key the quad reads it.
+const fn alone(c: usize, quads: usize) -> bool {
+    c % DECODE_QUAD_CHUNKS != DECODE_QUAD_CHUNKS - 1 || c / DECODE_QUAD_CHUNKS >= quads
+}
+
+/// The programs that read the keys up to `end`, of a layer with the first `quads` quads and the single chunks `single`.
+// TODO(rusty-bends-overhaul): every page of keys below `end` is read by one program, and the chunks ascend.
+fn chunk_runs(end: u32, quads: usize, single: impl Fn(usize) -> bool, mut run: impl FnMut(ChunkRun)) {
+    let mut c = 0;
+    while c / DECODE_QUAD_CHUNKS < quads && MG_GRID.group_pages(end, c + DECODE_QUAD_CHUNKS - 1) > 0 {
+        run(ChunkRun::Quad(c / DECODE_QUAD_CHUNKS));
+        c += DECODE_QUAD_CHUNKS;
+    }
+    loop {
+        let pages = MG_GRID.group_pages(end, c);
+        if pages == 0 {
+            break;
+        }
+        run(if c == 0 { ChunkRun::First(pages) } else if single(c) { ChunkRun::Single(c) } else { ChunkRun::Staged(c, pages) });
+        c += 1;
+    }
 }
 
 impl DecodePlan {
@@ -1286,38 +1325,36 @@ impl DecodePlan {
         edma_stage: &'a [Vec<PreparedDag>],
         seq: &mut Vec<&'a PreparedDag>,
     ) {
-        let inplace = 1 + self.single_chunks[g].len();
-        let mut c = 0usize;
-        while c + DECODE_QUAD_CHUNKS <= inplace
-            && MG_GRID.group_pages(end, c + DECODE_QUAD_CHUNKS - 1) > 0
-        {
-            let q = c / DECODE_QUAD_CHUNKS;
-            seq.push(&self.quad_chunks[g][q]);
-            c += DECODE_QUAD_CHUNKS;
-        }
-        if c == 0 {
-            let p0 = MG_GRID.group_pages(end, 0);
-            seq.push(&self.chunk0[g][p0 - 1]);
-            c = 1;
-        }
-        while c < inplace {
-            if MG_GRID.group_pages(end, c) == 0 {
-                break;
-            }
-            seq.push(&self.single_chunks[g][c - 1]);
-            c += 1;
-        }
-        if let Some(staged) = &self.staged_pages {
-            while c <= edma_stage[g].len() {
-                let pc = MG_GRID.group_pages(end, c);
-                if pc == 0 {
-                    break;
-                }
+        let (quads, single) = (&self.quad_chunks[g], &self.single_chunks[g]);
+        // (a load without staged programs has every chunk of its context in place)
+        chunk_runs(end, quads.len(), |c| self.staged_pages.is_none() || single.contains_key(&c), |run| match run {
+            ChunkRun::First(pages) => seq.push(&self.chunk0[g][pages - 1]),
+            ChunkRun::Quad(q) => seq.push(&quads[q]),
+            ChunkRun::Single(c) => seq.push(&single[&c]),
+            ChunkRun::Staged(c, pages) => {
                 seq.push(&edma_stage[g][c - 1]);
-                seq.push(&staged[pc - 1]);
-                c += 1;
+                seq.extend(self.staged_pages.as_ref().map(|staged| &staged[pages - 1]));
+            }
+        });
+    }
+
+    /// Prepares the programs of every full layer that read quad `q`, or chunk `c`, in place: all or none.
+    fn add_in_place(&mut self, session: &mut DagSession, rk: &RowPageKernels<'_>, views: &StepViews<'_>, run: ChunkRun) -> Result<()> {
+        let made = each(session, 0..self.groups.len(), |session, g| {
+            let layer = 4 * g + PF_SWA_FUSED;
+            match run {
+                ChunkRun::Quad(q) => prepare_decode_quad_dag(session, rk, &views.all.0, views.all.1, layer, q * DECODE_QUAD_CHUNKS),
+                ChunkRun::Single(c) => prepare_decode_chunk_dag(session, rk, views, Some((layer, c)), PF_PAGES, false),
+                _ => Err("not a program in place".into()),
+            }
+        }, |session, dag| Ok(session.release(dag)?))?;
+        for (g, dag) in made.into_iter().enumerate() {
+            match run {
+                ChunkRun::Single(c) => drop(self.single_chunks[g].insert(c, dag)),
+                _ => self.quad_chunks[g].push(dag),
             }
         }
+        Ok(())
     }
 
     pub(super) fn append<'a>(
@@ -1364,7 +1401,7 @@ impl DecodePlan {
             }
         }
         for layer_singles in self.single_chunks {
-            for d in layer_singles {
+            for d in layer_singles.into_values() {
                 let _ = session.release(d);
             }
         }
@@ -1410,7 +1447,6 @@ impl CalibDags {
 /// dispatches of the first program of each kind.
 fn profile_programs(session: &mut DagSession, at: &str, programs: &[(&str, &PreparedDag)]) {
     use direct_trace::{capture, Split};
-    use std::collections::BTreeMap;
     // Device start and end of every program and the gaps between them (50 MHz ticks), with the host's own time around each:
     // [count, span, gap to the one before, host].
     let mut host: BTreeMap<&str, (u32, f64, f64, f64)> = BTreeMap::new();
@@ -2575,6 +2611,7 @@ fn prepare_decode_plan_with(
         before.into_iter().chain((4 * g..full(g)).flat_map(|l| [Part::Pre(l), Part::Post(l)])).chain([Part::Pre(full(g))]).collect()
     };
     let n_quads = inplace / DECODE_QUAD_CHUNKS;
+    let singles: Vec<usize> = (1..inplace).filter(|&c| alone(c, n_quads)).collect();
     let staged = layout.kv_chunks as usize > INPLACE_CHUNKS;
     let mut parts = vec![Part::Embed];
     parts.extend((0..n_groups).flat_map(group));
@@ -2582,7 +2619,7 @@ fn prepare_decode_plan_with(
     for g in 0..n_groups {
         parts.extend((1..=PF_PAGES).map(|pages| Part::First(g, pages)));
         parts.extend((0..n_quads).map(|q| Part::Quad(g, q)));
-        parts.extend((1..inplace).map(|c| Part::Single(g, c)));
+        parts.extend(singles.iter().map(|&c| Part::Single(g, c)));
     }
     if staged {
         parts.extend((1..=PF_PAGES).map(Part::Staged));
@@ -2664,7 +2701,7 @@ fn prepare_decode_plan_with(
     for _ in 0..n_groups {
         chunk0.push(pages_of(&mut made)?);
         quad_chunks.push(made.by_ref().take(n_quads).collect());
-        single_chunks.push(made.by_ref().take(inplace.saturating_sub(1)).collect());
+        single_chunks.push(singles.iter().copied().zip(made.by_ref()).collect());
     }
     let staged_pages = if staged { Some(pages_of(&mut made)?) } else { None };
 
@@ -4260,6 +4297,8 @@ pub(super) struct ResidentModel {
     /// Deferred tap binding executed after vision tower, drafter and prefix programs so optional
     /// observatory gather DAGs never take command pages away from required load stages.
     pending_taps: Option<(DirectPlan, VerifiedArcs, bool)>,
+    /// The kernels of the programs in place that [`Self::fill_in_place`] prepares, until it has.
+    later: Option<(RowPageTexts, Vec<StagedKernel>, Slots)>,
     /// Optional activation steering runtime (`--steer`).
     steer: Option<SteerRuntime>,
     /// The other cards that read this load's prompts with it.
@@ -4727,6 +4766,7 @@ impl ResidentModel {
             session.free_command_pages()
         );
 
+        let handles = row_kernels.handles();
         let prompt_plan = PromptPlan::new(PREFILL_ROWS as usize, layout.max_kv_tokens() as usize, prefill_pair_dags.is_some(), Tail::Smaller);
         let mut model = Self {
             prompt_plan,
@@ -4742,6 +4782,7 @@ impl ResidentModel {
             draft_dags,
             taps: None,
             pending_taps,
+            later: Some((row_texts, handles, slots)),
             steer: steer_rt,
             relay: None,
             picked: [0; 2],
@@ -4813,6 +4854,55 @@ impl ResidentModel {
                 model_dir,
             )?);
         }
+        Ok(())
+    }
+
+    /// Prepares programs that read the chunks past [`INPLACE_CHUNKS`] in place for the decode steps, as many as the
+    /// command pages everything else of the load has left hold: first the quads, from the shortest context up, since
+    /// one saves every longer step its four copies; then the chunks that a step reads behind its last quad.
+    // TODO(rusty-bends-overhaul): called behind everything else a load prepares, so it takes no page anything needs,
+    // and a want of pages never fails a load.
+    pub(super) fn fill_in_place(&mut self, before: impl Fn() -> std::result::Result<(), String>) -> Result<()> {
+        let Some((texts, handles, slots)) = self.later.take() else { return Ok(()) };
+        let chunks = self.layout.kv_chunks as usize;
+        if chunks <= INPLACE_CHUNKS {
+            return Ok(());
+        }
+        let rk = texts.staged(handles)?.with_fp8_values(self.layout.values8);
+        let (session, layout) = (&mut self.session, &self.layout);
+        let mut plans: Vec<_> = self.block_plan.iter_mut().map(|p| (true, p)).chain([(false, &mut self.t1_plan)]).collect();
+        let (from, spare) = (session.free_command_pages(), direct_trace::mark_pages());
+        let first = INPLACE_CHUNKS / DECODE_QUAD_CHUNKS;
+        let quads = (first..chunks / DECODE_QUAD_CHUNKS).map(ChunkRun::Quad);
+        let mut had = [0; 2];
+        for (kind, runs) in [quads.collect::<Vec<_>>(), (INPLACE_CHUNKS..chunks).map(ChunkRun::Single).collect()].into_iter().enumerate() {
+            // (what the last ones of the kind took, which spares a try that cannot end well)
+            let mut took = 0;
+            'kind: for run in runs {
+                for (block, plan) in &mut plans {
+                    if matches!(run, ChunkRun::Single(c) if !alone(c, plan.quad_chunks.first().map_or(0, Vec::len))) {
+                        continue;
+                    }
+                    check_stop()?;
+                    before()?;
+                    let free = session.free_command_pages();
+                    if free < took + spare {
+                        break 'kind;
+                    }
+                    match plan.add_in_place(session, &rk, &StepViews::one(*block, slots, layout), run) {
+                        Ok(()) => took = free - session.free_command_pages(),
+                        Err(e) if short_of_pages(&format!("({free} pages available): {e}")) => break 'kind,
+                        Err(e) => return Err(e),
+                    }
+                }
+                had[kind] += 1;
+            }
+        }
+        let free = session.free_command_pages();
+        eprintln!(
+            "[mg-direct] decode reads {} of {chunks} chunks in place by fours and {} more by themselves ({} command pages, {free} free)",
+            DECODE_QUAD_CHUNKS * (first + had[0]), had[1], from.saturating_sub(free)
+        );
         Ok(())
     }
 
@@ -5489,6 +5579,52 @@ mod exact_tests {
             })?;
         }
         Ok(())
+    }
+
+    // Whatever a load had pages for, a step reads every page of keys it has once and in order, and no chunk it could
+    // read in place is copied.
+    #[test]
+    fn a_step_reads_every_chunk_once_whichever_are_in_place() {
+        let chunks = MAX_CHUNKS as usize;
+        let keys = PF_PAGE * PF_PAGES as u32;
+        for quads in [0, 1, 5, 6, 11, chunks / DECODE_QUAD_CHUNKS] {
+            for singles in [0, 4 * quads, INPLACE_CHUNKS, 4 * quads + 3, chunks] {
+                let have = |c: usize| c < singles && alone(c, quads);
+                for end in (1..=chunks as u32 * 4).flat_map(|p| [p * PF_PAGE - PF_PAGE + 1, p * PF_PAGE]) {
+                    let mut next = 0;
+                    chunk_runs(end, quads, have, |run| {
+                        let (c, n) = match run {
+                            ChunkRun::First(pages) => {
+                                assert_eq!(pages, MG_GRID.group_pages(end, 0));
+                                (0, 1)
+                            }
+                            ChunkRun::Quad(q) => (4 * q, 4),
+                            ChunkRun::Single(c) => (c, 1),
+                            ChunkRun::Staged(c, pages) => {
+                                assert!(!have(c) && pages == MG_GRID.group_pages(end, c));
+                                (c, 1)
+                            }
+                        };
+                        assert_eq!(c, next, "{end} keys, {quads} quads, {singles} singles");
+                        next += n;
+                    });
+                    assert_eq!(next, end.div_ceil(keys) as usize, "{end} keys, {quads} quads, {singles} singles");
+                }
+            }
+        }
+    }
+
+    // A context that is all in place has a single program for every chunk that a step reads by itself.
+    #[test]
+    fn a_context_in_place_lacks_no_program() {
+        for chunks in 1..=INPLACE_CHUNKS {
+            let quads = chunks / DECODE_QUAD_CHUNKS;
+            for end in 1..=chunks as u32 * 4 {
+                chunk_runs(end * PF_PAGE, quads, |_| true, |run| if let ChunkRun::Single(c) = run {
+                    assert!((1..chunks).contains(&c) && alone(c, quads), "chunk {c} of {chunks}");
+                });
+            }
+        }
     }
 
     #[test]
