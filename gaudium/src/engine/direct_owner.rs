@@ -440,14 +440,14 @@ impl LaneViews {
     }
 
     pub fn admit(&mut self, live: &LiveReporter, lane: usize, prompt: usize) {
-        let alone = !self.lanes.iter().any(|l| l.busy);
-        live.begin_lane(lane, prompt as u64, "Direct batch", alone);
         self.lanes[lane] = LaneView {
             busy: true,
             state: "prefill",
             prompt_tokens: prompt as u64,
             ..LaneView::default()
         };
+        let running = self.lanes.iter().filter(|l| l.busy).count();
+        live.begin_lane(lane, prompt as u64, "Direct batch", running);
         self.active = true;
     }
 
@@ -484,17 +484,24 @@ impl LaneViews {
         }
     }
 
-    pub fn retire(&mut self, lane: usize) {
+    /// Cancellation and admission can both precede the next step.
+    // TODO(rusty-bends-overhaul): retirement drops only this lane and its prefill cursor.
+    pub fn retire(&mut self, live: &LiveReporter, lane: usize) {
         self.lanes[lane] = LaneView::default();
+        live.lane_view(&self.lanes);
     }
 
-    pub fn completed(&mut self, live: &LiveReporter) {
+    fn report_step(&mut self, live: &LiveReporter) {
         let [made, drafted, taken] = std::mem::take(&mut self.pending);
         if made > 0 {
             live.step(made, drafted, taken);
         } else {
             live.no_step();
         }
+    }
+
+    pub fn completed(&mut self, live: &LiveReporter) {
+        self.report_step(live);
         live.lane_view(&self.lanes);
         if self.active && !self.lanes.iter().any(|l| l.busy) {
             live.end_request();
@@ -514,6 +521,8 @@ impl LaneViews {
     // TODO(rusty-bends-overhaul): a request ends once, with the first outcome reported.
     pub fn ended(&mut self, live: &LiveReporter, status: &str) {
         if std::mem::take(&mut self.active) {
+            // A later clear must not report a pending step and reopen a closed session.
+            self.report_step(live);
             live.end_request_with(status);
         }
     }
@@ -566,7 +575,7 @@ impl Owner {
     }
 
     pub fn retire(&mut self, lane: usize) {
-        self.lanes.retire(lane);
+        self.lanes.retire(&self.live, lane);
     }
 
     pub fn completed(&mut self) {
@@ -580,6 +589,16 @@ impl Owner {
     pub fn ended(&mut self, status: &str) {
         self.lanes.ended(&self.live, status);
     }
+}
+
+#[cfg(test)]
+pub(super) fn check_worker_phase(live: &LiveReporter, phase: &str) {
+    live.set_phase(phase, "");
+    let text = std::fs::read_to_string(live.path().unwrap()).unwrap();
+    let record = crate::json::parse_json(&text).unwrap();
+    assert_eq!(record.get("source").unwrap().as_str(), Some("engine"));
+    assert_eq!(record.get("phase").unwrap().as_str(), Some(phase));
+    assert_eq!(record.get("requests_running").unwrap().as_u64(), Some(0), "{text}");
 }
 
 #[cfg(test)]
@@ -721,6 +740,63 @@ mod tests {
             overrides[OsStr::new("GAUDI_CARDLOCK_DIR")],
             Some(OsStr::new("/queue"))
         );
+    }
+
+    #[test]
+    fn emitted_record_tracks_admissions_retirements_and_session_clear() {
+        let root = std::env::temp_dir().join(format!("gaudium_direct_lanes_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let live = LiveReporter::in_dir(&root, "engine", "test", "engine", false);
+        check_worker_phase(&live, "loading");
+        check_worker_phase(&live, "ready");
+        let mut views = LaneViews::new(8);
+        let check = |running: u64, outcome: Option<&str>| {
+            let text = std::fs::read_to_string(live.path().unwrap()).unwrap();
+            let record = crate::json::parse_json(&text).unwrap();
+            assert_eq!(record.get("requests_running").unwrap().as_u64(), Some(running), "{text}");
+            assert_eq!(record.get("phase").unwrap().as_str() == Some("idle"), running == 0);
+            assert_eq!(record.get("outcome").and_then(|x| x.as_str()), outcome);
+        };
+        // Multiple admissions before the first step, then a cancellation before the next step.
+        for lane in 0..8 {
+            views.admit(&live, lane, 4);
+            check(lane as u64 + 1, None);
+        }
+        views.advanced(&live, 0, 4, Duration::from_millis(1));
+        views.completed(&live);
+        check(8, None);
+        views.retire(&live, 3);
+        views.retire(&live, 3);
+        check(7, None);
+        views.admit(&live, 3, 8);
+        check(8, None);
+        for lane in 1..8 {
+            views.retire(&live, lane);
+            check(8 - lane as u64, None);
+        }
+        views.advanced(&live, 0, 5, Duration::from_millis(2));
+        views.retire(&live, 0);
+        views.completed(&live);
+        check(0, Some("done"));
+        assert_eq!(live.profile_handle().request_summary().unwrap().gen_tokens, 2);
+
+        for outcome in ["cancelled", "error"] {
+            views.admit(&live, 7, 1);
+            check(1, None);
+            views.advanced(&live, 7, 1, Duration::from_millis(1));
+            views.advanced(&live, 7, 2, Duration::from_millis(2));
+            if outcome == "error" {
+                views.ended(&live, outcome);
+            }
+            views.clear(&live);
+            check(0, Some(outcome));
+            assert_eq!(live.profile_handle().request_summary().unwrap().gen_tokens, 2);
+        }
+        check_worker_phase(&live, "closing");
+        let path = live.path().unwrap().to_owned();
+        drop(live);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

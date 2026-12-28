@@ -15,9 +15,9 @@ use g2cf_exec::tpc::{
 };
 use std::path::Path;
 
-pub(super) const MG_EMBED_PIN: [u8; 48] = pin("e4708abc0ffcf1410207f57e1d92391dc0313e3158a8d466760cc95b06885b32656db361f98870d23e35cafdc4ce8de9");
-pub(super) const MG_RMSNORM_PIN: [u8; 48] = pin("dcf42a0410333f4ca5a5f33c66c17c7b9ae80f86c08c36ea92ff4ec5198d43a0b01c58775f1e13eafc1c679d54b8fdd9");
-pub(super) const MG_POST_NORM_ADD_PIN: [u8; 48] = pin("776e18cceff80e0c26717095765f8e4b75221ad7d75f3ce253945eed5218c0e0ff61e315b9176508cac4b8a0df55a0be");
+pub(super) const MG_EMBED_PIN: [u8; 48] = pin("b5f2d29b87367da6f30e9c681e60883cb5ef4264a91ec7fd0eb9704e8e9597a039fa849054c1af9b34b409ea951f0486");
+pub(super) const MG_RMSNORM_PIN: [u8; 48] = pin("0ebd9736f418151878b23c58d3db8ac22add9c7c382b29f2f18dcd2a29e69a26387309ada1d0cc41bcfa522dc607f5e5");
+pub(super) const MG_POST_NORM_ADD_PIN: [u8; 48] = pin("48bbc0cb93c795f0836528cec74786c9ac4c392bde5ba09651f1d9a64ac1578d6f2c95107b78a051d41fa7c4a68cefbb");
 const MG_ATTN_PREP_PIN: [u8; 48] = pin("750f659e1e290325aa4061ea50858f6f4f694e5511c26ff4975edd421bc54a7582442ce9d8975af6d979df0592a3712f");
 /// Paired-KV variant (`-DVPAIR`): natural `k_cache`, sequential paired `v_cache [256, 4096, pages]`
 /// (full) or `[256, SWA_RING]` (SWA) with zero `vp` interleaving.
@@ -27,16 +27,16 @@ const MG_ATTN_PREP_V8_PIN: [u8; 48] = pin("7cd39af6b3ab98432f57041ebef3158f712e7
 /// ... and the two for the rows of a drafted block (`-DTREE`).
 const MG_ATTN_PREP_VP_TREE_PIN: [u8; 48] = pin("343463a3ef33b2d073ecd3c293107e0625d20cc4f2b8e7359dfd44e177acd56012c648e99704ba879ddf82476f197922");
 const MG_ATTN_PREP_V8_TREE_PIN: [u8; 48] = pin("18e5ae8351c98ca6de8c0a0b56962e3b23d7147f3e6e557cb03b2706613e6cdaeed764614905e0536aa9116f9d598ec0");
-const MG_SOFTMAX_PIN: [u8; 48] = pin("e7d3252acec6e50918e69cc6a860da88434968359e5f4373a2e8d5b141b114c9173565241fa4e56d9693bee675c47c61");
+const MG_SOFTMAX_PIN: [u8; 48] = pin("c0017a7120650ddb33178a1d249a598031e375366f8866010dbba3b19b1b83b3a0eb310dafa273fe400a56d0f09cc525");
 /// Rows a core takes of a 512-row attention kernel (a block's 256 rows for each KV head): the
 /// rows are independent, so the split only decides how many cores work, and 24 boxes use
 /// every core where 16 boxes of 32 rows left eight idle.
 // TODO(rusty-bends-overhaul): 512.div_ceil(ROW_BOX) == CORES, and every kernel launched with
 // this split loops over the rows of its box without state from another row.
 const ROW_BOX: u32 = 512u32.div_ceil(24);
-const MG_ONLINE_SOFTMAX_PIN: [u8; 48] = pin("fe56d7ad27968319da121f78495a077c3995a7fd3253caaa02fa59374a2f4dc1fde5c9dcb39192240a895676d667994e");
-const MG_ONLINE_ACCUM_PIN: [u8; 48] = pin("2ee89534a041ef14c2923ce5aef3d3ed7d56c086023d9a87a85178d3e83c8fb8357d10eaa5ec95a873b39bd0be0ac42f");
-const MG_KV_STAGE_PIN: [u8; 48] = pin("c31dfb30586e4663d36ff8529f09e04e79aa7afd1fa2dc8b7dc9b5ddeb277bf3b89f6a166f5338871339389e2d91cd7a");
+const MG_ONLINE_SOFTMAX_PIN: [u8; 48] = pin("fc7b522b7ba6b8647fdaf71da7e7526e64d24d0c92aedb3ce77ec483b153b047ef594dc9c07cfd2ed8465ae8d184f2eb");
+const MG_ONLINE_ACCUM_PIN: [u8; 48] = pin("c718cde9982415f7c19b5aabe1af8e3d7b3125d2ac3acf704d0bd9ebabedc8ab226d34328bb9f258ede984fbffd04758");
+const MG_KV_STAGE_PIN: [u8; 48] = pin("3522b31cc22a213bcb08cbfbc0f0e20275c197c51151e5f0916c691f2eea90647d1eb9f8bce66a0e2344e899c9b887b1");
 const MG_SWA_STAGE_PIN: [u8; 48] = pin("265db31902113f90e77c89f6833437abddd19be99b87039ff1e284962ac3e345dcff2352c17535deab6adbaf0184f3d7");
 const MG_ATTN_GATE_PIN: [u8; 48] = pin("e8749eae33d99ba048a79b720cd608de79bca1eec683881b8b8966f49c5f79bea61074df22241f67a2be235f986f4368");
 const MG_ATTN_GATE_F32_PIN: [u8; 48] = pin("0a6d11bf346c4d99037040a5b5c60d90912d3e216730f277ad04c747d17e2c6b572e607fd254d1beba78c28cb2b00cb2");
@@ -46,24 +46,24 @@ const MG_ATTN_OUT_FP8_PIN: [u8; 48] = pin("122092aefae36bd2a660e486a9f4da11fd28b
 const MG_RESNORM_PIN: [u8; 48] = pin("92faf48cb94ab0fd6f5fd9abf129d75521da577d2306be1818f64fada96ea9e9dc859cd104028f9c7c6a455aebaaee12");
 const MG_RESNORM_FP8_PIN: [u8; 48] = pin("22b81ab8433fc968db94fcce1833374632c91c3daabf607c1de41dfea1e576a014ebfb07aefd4252e52360a944e50573");
 pub(super) const MG_LOGIT_SOFTCAP_PIN: [u8; 48] = pin("42f7a20fe813cf3a9b342e6f1b86b8db29dab8844241e343fc30d9cd947247e3f7fdfc7f7a58f933b166894fa47b4f35");
-const MG_COPY_PIN: [u8; 48] = pin("c89d29a6aff9331b8cf212c82d618f77f9e5fc96c54e01ca4e4bc72631d23721640572bcdd456980b587699f35bdffdb");
-const DG_EMBED_PIN: [u8; 48] = pin("1e409221e8733036deb5be173367fc6fb948f678596b0282fe2b5b0fb0b228375427aaf66d811cec6b0c2fbf9ab223a2");
-const DG_ATTN_PREP_PIN: [u8; 48] = pin("ab7e6d357a17d4ac3afdb08673fdbe88e6882f5938e7de13623e58a39e39a032c617618e8b530dbbad00536c514bbcac");
-const DG_CTX_PREP_PIN: [u8; 48] = pin("5e0da60908fbe9877bed9da83c56695018cf50aff7334b0eaea67a09fa6530c1af074dde3a03c15a3a2ec18aafc101d2");
-const DG_UNGROUP_PIN: [u8; 48] = pin("0ddbfa772cd81fe965390dddce18cc50a7cb0ca48c39cf9b819006826eb3a920ce50e087eb72fee2b5f3ac91830ec3e9");
-const DG_ADD_PIN: [u8; 48] = pin("26840b4ede15629a6a4d4e06644fc142c0550167a5c3f99d6ab96b2c186eb290f2e1566f6bae0793e037a8a0e912eecc");
-const DF_CONV_PIN: [u8; 48] = pin("ba586edf02547e9146d3e0b22e87361be18a1dda88ee61a8d8d974f9da98039ff6208e42ac7e7e96b1a5e383cf06930b");
-const DF_CAST_PIN: [u8; 48] = pin("5540fba62054fd1f16cd7fb8cc03d27d6f343749d32861dbf925220a96903fa8b2a03fdb884beb786b6f47c099735e6f");
+const MG_COPY_PIN: [u8; 48] = pin("c8a5181f4b1175d80a24d8c0e236b801413540bb722b35cfe9f0c954cf83ada1c7affd71b16cc4872785675a35d59b98");
+const DG_EMBED_PIN: [u8; 48] = pin("d80d0df117e845b1b936e2294a5b1cd99e080ddf48b41ba369a0b46c262c2972f48b41e1090c0c63b69a73772b48ff53");
+const DG_ATTN_PREP_PIN: [u8; 48] = pin("2c4c30d3b400f4dd058871bcfd3be0d15f38a52456c3a73af2e30e8acac0461b8f8192460eab00fff12c1cd3b1059700");
+const DG_CTX_PREP_PIN: [u8; 48] = pin("7c3109040394d7ed3ab3a9794d553418aabd8ef9537fbb94acf9d7530ed9230967073a57b97933512d3b0495800fab6b");
+const DG_UNGROUP_PIN: [u8; 48] = pin("4ee2d372c62b89006afb61271b60f31b4da142f5b6a1c39d09fdf451f60b49f07bf375680241bd2a3623d3007dae7e1b");
+const DG_ADD_PIN: [u8; 48] = pin("3f5109954b7855e0b5a9c0d59bdae1e9c5bbd7bbe2ec3f7a92ad9580d1f662dbc387557dd77479f8b6b3af70b125bb9d");
+const DF_CONV_PIN: [u8; 48] = pin("ad1efb12bcdccd91aec26c3e52803586ed1d44d8fbe96b5db8f541830657914aa31b15c769aab36183c84d44b2893187");
+const DF_CAST_PIN: [u8; 48] = pin("bfd1f2116e8e7d590637b1cddd1be6ff2905247b831f69aa0173bb1937e582cf2f69d7fd50039e4a2794dc8ac7bde079");
 
-pub(super) const MG_RMSNORM_FP8_PIN: [u8; 48] = pin("c29c9bd5698fb6b03e32e5acaf0c6a4abdb3467efd958aee12950ebf7cb99d56076d2f16e0aedf610ad622411f72375c");
-const MG_RMSNORM_BOTH_PIN: [u8; 48] = pin("0b0c482ef48bb029ae58307b500e2733786358bb42869c7fc8b428d7196f0b95975f0bb511eb12b9cf3abcacf5d2e6ec");
-const DF_CONV_FP8_PIN: [u8; 48] = pin("5faa3a9d2e7a8f694dd1d5bc0333c1fea84152f59000ec52b4aca3acc76d907cc11b499cdd4f3b16a978c57b83004662");
-const DG_UNGROUP_FP8_PIN: [u8; 48] = pin("bdd0d3c0df37a0825777e41767cbb9242a95df0282e06d786c928214a644a8bc367dfe394358a850f3770fbdbc1aa3fd");
+pub(super) const MG_RMSNORM_FP8_PIN: [u8; 48] = pin("6cf49034f5f6c2be04a536f737c195a5ceef73ea202060623e858e89eeaaaf4d61b4634d4925268f6239c4d9bf188b2a");
+const MG_RMSNORM_BOTH_PIN: [u8; 48] = pin("1cf97e1b562179aa3ae67bd34de0c68fe9a7fa864e117b8cb868aca1f7257114bb797b9b47d345276c536eb275e43b9f");
+const DF_CONV_FP8_PIN: [u8; 48] = pin("d2a38c03d96f91d259780df2d4bf8e1353d54e63e301b08b3310b9edf40b6cf7fbcd6fc062aaa1f30291b0c3d110aee4");
+const DG_UNGROUP_FP8_PIN: [u8; 48] = pin("49504e03eac4c31441d3a6142f67c9a01d3a79f6373c074b2438121f8ae4fa8ea1ea0581be43eddae90c88b6a2a063ee");
 const MG_ATTN_GATE_FP8_PIN: [u8; 48] = pin("b4adbe309cbadf53c78251f72a9d32f2018132c200bc36fd6f0c52c031a4c1eb6861cd695baab1ac2d3585fe4aeab3e3");
 const MG_ATTN_GATE_F32_FP8_PIN: [u8; 48] = pin("38d02c2f7e4c395ac14830de77e3e1a0409975ba01675fb2dd07b2156f1c42dcda2e4135634205c9a0957914bf62115e");
 pub(super) const MG_SWIGLU_FP8_PIN: [u8; 48] = pin("871a9c57efe4f1075b2a4a08ac3d4d3c8117394f61f29734266938224c13605ee871b8de6a11b2fd8ed37a6932d1b763");
-pub(super) const MG_ATTN_PREP_BATCH_PIN: [u8; 48] = pin("134458925aec34089a3dd1ed0d5df704c8a70654683f6590b51b2dfe72923c77b896886fb7b65807448aa21d9cac2fd6");
-pub(super) const MG_SOFTMAX_BATCH_PIN: [u8; 48] = pin("54566043de35b9d99cedfea340da6c133026f3089155960842cf2f4769dc6f030d8db4cc4f6a2e7b13d67e9e9468631e");
+pub(super) const MG_ATTN_PREP_BATCH_PIN: [u8; 48] = pin("b2dc7fa14c9ab3a9bc44fbec9fa7b8f1d4fc61a86564d7d723078bd03819bfce47df77e909beea8d11a25dd7944e548f");
+pub(super) const MG_SOFTMAX_BATCH_PIN: [u8; 48] = pin("bd5eedfed6bcc12066068374c018efcb12f408f44251d7e426d6707566020852544b9e670b44c8e4e5e82fa973ee4e6f");
 pub(super) const MG_ATTN_GATE_BATCH_PIN: [u8; 48] = pin("9709f7bc33218a15d3d5e650782cbd44b749b412160683af7e84ab60c7e1d2c3a61264d8ecf7f574d862cf097ff3ff6e");
 pub(super) const MG_ATTN_GATE_BATCH_FP8_PIN: [u8; 48] = pin("ab75ffac74f139bfa630986b3d8b78846b740be7ae2682671075b10c229dd8bdb96114af01ae2a433bd6e36919c313d9");
 

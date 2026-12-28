@@ -31,6 +31,7 @@ use std::sync::Arc;
 
 use super::adapter::{register, Registered, ViewSpec};
 use super::{err, GgmlType, Gguf, GgufError, TensorInfo};
+use crate::model_spec::checked_layers;
 use crate::safetensors::SafetensorsStore;
 use crate::verified as v;
 use crate::verified::{MmpPick, QgHead};
@@ -66,7 +67,7 @@ pub fn dims(g: &Gguf) -> Result<Qwen35Dims, GgufError> {
         ));
     }
     let u = |k: &str| g.arch_kv(k).and_then(|x| x.as_u64()).unwrap_or(0);
-    let blocks = u("block_count");
+    let blocks = checked_layers("block_count", u("block_count")).map_err(|e| err(&src, e))?;
     let mtp = u("nextn_predict_layers");
     let (hk, hv, dk, inner) = (
         u("ssm.group_count"),

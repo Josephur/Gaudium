@@ -241,16 +241,16 @@ pub fn stock_profiles(
     shared: Option<std::path::PathBuf>,
     q3_only: Option<std::path::PathBuf>,
     q3: bool,
-    rest: [bool; 3],
-) -> Result<(Option<std::path::PathBuf>, [Option<std::path::PathBuf>; 3]), String> {
+    rest: [bool; 4],
+) -> Result<(Option<std::path::PathBuf>, [Option<std::path::PathBuf>; 4]), String> {
     if shared.is_some() && q3_only.is_some() {
         return Err("give the Direct NIC profile once: --direct-nic or --q3-direct-nic".into());
     }
     if q3_only.is_some() && !q3 {
         return Err("--q3-direct-nic requires --q3-direct".into());
     }
-    if shared.is_some() && !q3 && rest == [false; 3] {
-        return Err("--direct-nic requires --q3-direct, --mg-direct, --g4-direct or --ik2-direct".into());
+    if shared.is_some() && !q3 && rest == [false; 4] {
+        return Err("--direct-nic requires --q3-direct, --mg-direct, --g4-direct, --ik2-direct or --nemochonk-direct".into());
     }
     Ok((
         q3_only.or_else(|| shared.clone().filter(|_| q3)),

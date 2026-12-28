@@ -42,7 +42,8 @@ pub use worker::{load, serve_worker};
 
 /// Standalone text batches use the same one-lane and multi-lane owners as the worker.
 pub fn run_cli(args: &[String]) -> Result<(), String> {
-    use crate::engine::{direct_owner::command::batch::Batch, qwen3::spec::{SpecConfig, SpecMethod}};
+    use crate::engine::direct_owner::command::batch::Batch;
+    use crate::engine::shared::spec::{SpecConfig, SpecMethod};
     crate::signals::run_direct_command(|| {
         let (mut assistant, mut widths) = (None, None);
         let batch = Batch::new("g4", 1, 64).parse(args, |b, flag, value| {

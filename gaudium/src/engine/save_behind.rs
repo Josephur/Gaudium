@@ -45,6 +45,9 @@ pub(super) struct Behind {
     parts: [Option<Part>; 2],
     pub(super) bytes: u64,
     ms: f64,
+    /// The rows that are read again if none of it comes, and the seconds requests have waited for it.
+    again: u64,
+    waited_s: f64,
     /// Its copies as one: they tell the rate of the next ones.
     pub(super) moved: crate::synapse::xfer::XferStats,
 }
@@ -140,6 +143,9 @@ impl HostTier {
                 *iv = (hc_clean_lo(iv.0, iv.1, target.have_tiles, u64::MAX), hc_clean_hi(iv.0, iv.1, target.have_tiles, u64::MAX));
             }
             let due = crate::cache_ram::states_due(&store.states_of(entry), &tiles_kept, upto, cap);
+            // (without what is to come, its next turn goes on from the position below it that is there)
+            let from = due.iter().min().and_then(|&first| store.states_of(entry).into_iter().filter(|&k| k < first).max());
+            let again = pc_boundary(upto, tile) - pc_boundary(from.unwrap_or(0), tile);
             let must = due.iter().copied().filter(|&k| !store.is_extra(entry, k, upto)).collect();
             store.fill(entry);
             self.behind = Some(Behind {
@@ -153,6 +159,8 @@ impl HostTier {
                 parts: [None, None],
                 bytes: 0,
                 ms: 0.0,
+                again,
+                waited_s: 0.0,
                 moved: Default::default(),
             });
             self.end_behind(&mut store, false);
@@ -186,20 +194,32 @@ impl HostTier {
     }
 
     /// The same with the store at hand.
+    /// Requests wait for it no longer than reading its rows again takes: then the prompt is given up.
     // TODO(rusty-bends-overhaul): behind a call for tiles or a slot, host memory holds those rows and that
     // state, or the prompt is given up: nothing is copied from the card after it was written over.
+    // TODO(rusty-bends-overhaul): no copy of a prompt begins once requests have waited `again` rows' reading for it.
     pub(super) fn copy_behind(&mut self, store: &mut HostCache, copier: &mut dyn Copier, goal: Goal, stop: &mut dyn FnMut() -> bool) -> Result<(), String> {
         let (t0, mut copied) = (Instant::now(), 0);
         let forced = matches!(goal, Goal::Tiles(_) | Goal::Slot(_));
+        let waits = forced || matches!(goal, Goal::From(..) | Goal::Must(u64::MAX));
+        let most_s = self.behind.as_ref().filter(|_| waits).and_then(|b| Some(self.reading_s(b.again)? - b.waited_s));
+        let (clock, began) = (self.clock, (self.clock)());
+        let late = || most_s.is_some_and(|most| clock() - began >= most);
         let ran = loop {
             let Some(what) = self.behind.as_ref().and_then(|b| b.next(goal)) else { break Ok(()) };
+            if late() {
+                store.stats_mut().late_saves += 1;
+                self.give_up(store, "reading it again is as fast as waiting for it longer");
+                break Ok(());
+            }
             let room = match goal {
                 Goal::Rest(most) | Goal::Must(most) if copied >= most || stop() => break Ok(()),
                 Goal::Rest(most) | Goal::Must(most) => (most - copied, copied == 0),
                 _ => (u64::MAX, true),
             };
-            let mut never = || false;
-            let stop: &mut dyn FnMut() -> bool = if forced { &mut never } else { &mut *stop };
+            let mut never = || late();
+            let mut either = || late() || stop();
+            let stop: &mut dyn FnMut() -> bool = if forced { &mut never } else { &mut either };
             // (whole tiles in one copy, where more than one may be copied)
             let (tile_bytes, upto) = (self.rows.tile_bytes().max(1), self.behind.as_ref().map_or(0, |b| b.upto));
             let last = match goal {
@@ -211,6 +231,7 @@ impl HostTier {
             let copied_now = if !what.0 && tiles > 1 && !begun { self.copy_tiles(store, copier, tiles, stop) } else { self.copy_part(store, copier, what, room, stop) };
             match copied_now {
                 Ok(Some(bytes)) => copied += bytes,
+                Ok(None) if late() => {}
                 Ok(None) => break Ok(()),
                 Err(e) => break Err(e),
             }
@@ -222,6 +243,7 @@ impl HostTier {
         }
         if let Some(b) = &mut self.behind {
             (b.bytes, b.ms) = (b.bytes + copied, b.ms + ms);
+            b.waited_s += if waits { clock() - began } else { 0.0 };
         }
         self.end_behind(store, ran.is_err());
         ran

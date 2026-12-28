@@ -106,19 +106,33 @@ void main(tensor qkvz, tensor conv_w, tensor cs_in, tensor conv_b, tensor q, ten
                     YBUF[2 * i] = silu(ya); YBUF[2 * i + 1] = silu(yb);
                     x3a = x2a; x3b = x2b; x2a = x1a; x2b = x1b; x1a = xf.v1; x1b = xf.v2;
                 }
-#pragma unroll 4
-                for (int i = 0; i < n; ++i) {   // phase B: l2norm (rsqrt table), GQA repeat x3
-                    const int t = tb + i;
-                    float64 ya = YBUF[2 * i], yb = YBUF[2 * i + 1];
-                    float64 ss = REDUCE64(ya * ya + yb * yb, P8, P4, P2, P1);
-                    float64 r = v_rsqrt_f32(ss + eps);
-                    if (kind == 0) r = r * qscale;
-                    ya = ya * r; yb = yb * r;
-                    int5 oc = {0, t % CH, GDN_REP * head, t / CH, 0};
-                    for (int rep = 0; rep < GDN_REP; ++rep) {
-                        oc[2] = GDN_REP * head + rep;
-                        if (kind == 0) { oc[0] = 0; v_f32_st_tnsr(oc, q, ya); oc[0] = 64; v_f32_st_tnsr(oc, q, yb); }
-                        else           { oc[0] = 0; v_f32_st_tnsr(oc, k, ya); oc[0] = 64; v_f32_st_tnsr(oc, k, yb); }
+                // Broadcast sums allow four rows to share a reciprocal square root.
+                const int64 slot = (int64)read_lane_id_4b_b() & 3;
+                for (int base = 0; base < n; base += 4) {
+                    float64 packed = 0.f;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int i = base + j < n ? base + j : n - 1;
+                        float64 ya = YBUF[2 * i], yb = YBUF[2 * i + 1];
+                        const float64 ss = REDUCE64(ya * ya + yb * yb, P8, P4, P2, P1);
+                        packed = v_f32_sel_eq_i32_b(slot, j, ss, packed);
+                    }
+                    float64 inv = v_rsqrt_f32(packed + eps);
+                    if (kind == 0) inv = inv * qscale;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int i = base + j;
+                        const int row = i < n ? i : n - 1;
+                        const int t = tb + i;
+                        float64 ya = YBUF[2 * row], yb = YBUF[2 * row + 1];
+                        float64 r = v_f32_shuffle_b(inv, (uchar256)(0x80 | j), 0, inv);
+                        ya = ya * r; yb = yb * r;
+                        int5 oc = {0, t % CH, GDN_REP * head, t / CH, 0};
+                        for (int rep = 0; rep < GDN_REP; ++rep) {
+                            oc[2] = GDN_REP * head + rep;
+                            if (kind == 0) { oc[0] = 0; v_f32_st_tnsr(oc, q, ya, 0, i < n); oc[0] = 64; v_f32_st_tnsr(oc, q, yb, 0, i < n); }
+                            else           { oc[0] = 0; v_f32_st_tnsr(oc, k, ya, 0, i < n); oc[0] = 64; v_f32_st_tnsr(oc, k, yb, 0, i < n); }
+                        }
                     }
                 }
             }

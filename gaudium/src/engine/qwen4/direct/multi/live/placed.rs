@@ -10,7 +10,7 @@
 //! whichever lanes it holds.
 use super::super::super::planner::{PLACED_ROWS, PLACED_SLOTS, ROPE_ROW, TOKEN_ROW};
 use super::*;
-use crate::engine::qwen3::direct::image::Images;
+use crate::engine::shared::image_rows::Images;
 use crate::vision::mrope::mrope_rows;
 use std::borrow::Cow;
 

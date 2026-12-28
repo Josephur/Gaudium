@@ -25,7 +25,7 @@ pub const LBF16_4E_KERNEL_FILE: &str = "lbf16_4e_asm_pf_gaudi2.o";
 
 /// SHA-384 digest of the authenticated `.text` section of `lbf16_4e_asm_pf_gaudi2.o`.
 pub const LBF16_4E_TEXT_SHA384_HEX: &str =
-    "f92e7a332bb8b87c60e4b50a3d89d2f3c54f7c3137100b565c9dc585809a272ab5fc56c88b81be868157a1df4a6a2f8b";
+    "0c09c5cfb548d74cee676dcf69a848e6766b91cc7c803bc6b414375ace0674a7f6feb041b63eb7a07de209fe1ec48b71";
 
 /// Binary SHA-384 pin of `lbf16_4e_asm_pf_gaudi2.o` `.text`.
 pub const LBF16_4E_TEXT_SHA384: [u8; 48] = pin(LBF16_4E_TEXT_SHA384_HEX);
@@ -77,7 +77,7 @@ pub const LBF16_TILE_JOIN_KERNEL_FILE: &str = "lbf16_tile_join_gaudi2.o";
 
 /// SHA-384 digest of the authenticated `.text` section of `lbf16_tile_join_gaudi2.o`.
 pub const LBF16_TILE_JOIN_TEXT_SHA384_HEX: &str =
-    "c5d71a2898e85ef2631a08e11468345b704a53ddf435bd835eaca7975e47c2e9f97f92216dab5121e3944d817c859a86";
+    "19e20a20890dfe6ddb1b60f60892eb2cc5d9f594d02932ec5483991913cd7d276181ab4592e447c5db94f4795ece8acf";
 
 /// Binary SHA-384 pin of `lbf16_tile_join_gaudi2.o` `.text`.
 pub const LBF16_TILE_JOIN_TEXT_SHA384: [u8; 48] = pin(LBF16_TILE_JOIN_TEXT_SHA384_HEX);

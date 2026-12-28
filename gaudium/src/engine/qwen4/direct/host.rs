@@ -18,7 +18,7 @@ use crate::engine::direct_load::host::{
 };
 use crate::engine::direct_vit::qwen_vl::Site;
 use crate::engine::fp8_graph::FP8_MATRIX_SUFFIXES;
-use crate::engine::qwen3::spec::dflash2::DV_HEAD;
+use crate::engine::shared::drafts::dflash2::DV_HEAD;
 use crate::engine::qwen4::{split_layer, KV_CHUNK};
 use crate::hostmem::Stage;
 use crate::model_spec::ModelSpec;

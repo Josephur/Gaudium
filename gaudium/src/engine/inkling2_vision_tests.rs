@@ -87,6 +87,13 @@ fn u64_of(v: &JsonValue, k: &str) -> u64 {
 }
 
 #[test]
+fn the_count_of_layers_is_bounded() {
+    crate::model_spec::assert_layers_bounded(CONFIG, r#""num_hidden_layers":23"#, |t| {
+        IkvDims::from_config_json(t).map(|d| d.layers)
+    });
+}
+
+#[test]
 fn spec_of_the_checkpoint() {
     assert!(is_inkling2_vision(CONFIG));
     assert!(!is_inkling2_vision(

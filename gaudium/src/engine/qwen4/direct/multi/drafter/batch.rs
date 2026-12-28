@@ -38,7 +38,7 @@ use super::{
 const LMAX: u64 = DIRECT_LMAX;
 use super::super::*;
 use crate::engine::{direct_close::Failed, qwen4::direct::device::STOPPED_BETWEEN_PROGRAMS};
-use crate::engine::qwen3::spec::dflash2;
+use crate::engine::shared::drafts::dflash2;
 use crate::engine::ModelSpec;
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::{

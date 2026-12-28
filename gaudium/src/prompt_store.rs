@@ -218,6 +218,8 @@ impl Key {
 
 /// The other side of a save or restore: the card, or a copy of its rows in host memory.
 pub trait Card {
+    /// Recheck cancellation after the last flush, before atomic publication.
+    fn before_publish(&self) -> Result<(), String> { Ok(()) }
     /// The next `bytes` of the state, in the order of the file.
     fn read(&mut self, bytes: usize) -> Result<Vec<u8>, String>;
     fn write(&mut self, data: &[u8]) -> Result<(), String>;
@@ -254,6 +256,8 @@ static WRITING: Mutex<()> = Mutex::new(());
 /// The directory of saved prompts, for the loads one key describes.
 #[derive(Debug)]
 pub struct Store {
+    /// Most engines resume from rows plus a shifted token. Some re-prime that token on import.
+    lookahead: usize,
     dir: PathBuf,
     save: Option<SaveAt>,
     limit: u64,
@@ -279,6 +283,8 @@ pub struct Store {
 /// What the files of a directory are named by, as this program knows it without asking the drive.
 #[derive(Debug, Default)]
 struct Names {
+    /// Complete checked index of a newly opened exact-row store, until its directory changes.
+    warm: Option<(SystemTime, Vec<((u64, String), PathBuf)>)>,
     /// The rows and the digest of the ids of each.
     files: HashSet<(u64, String)>,
     /// Files this program wrote: a listing that ran beside one may lack it.
@@ -297,7 +303,7 @@ pub struct Saved {
     path: PathBuf,
     file: File,
     body: Body,
-    /// Rows of the prompt its state covers; it holds one token id more (see [`Store::find`]).
+    /// Rows of the prompt its state covers; it may hold one shifted ID as well.
     pub rows: u64,
     /// Another build of this program wrote it.
     pub other_build: bool,
@@ -362,10 +368,16 @@ impl Store {
         let mut unfinished = 0;
         for item in fs::read_dir(dir).map_err(fail)? {
             let item = item.map_err(fail)?;
-            if !item.file_name().to_string_lossy().starts_with(".saving-") {
+            // Only our private unfinished regular files are eligible. In particular,
+            // never follow a symlink or remove another format's similarly named file.
+            let name = item.file_name();
+            let Some((pid, suffix)) = name.to_str().and_then(|s| s.strip_prefix(".saving-")).and_then(|s| s.split_once('-')) else { continue };
+            if pid.parse::<u32>().is_err() || !(matches!(suffix, "speed" | "check") || suffix.parse::<u64>().is_ok()) {
                 continue;
             }
-            let age = item.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            let Ok(meta) = item.metadata() else { continue };
+            if !meta.is_file() || meta.nlink() != 1 || meta.uid() != fs::metadata("/proc/self").map_err(fail)?.uid() { continue; }
+            let age = meta.modified().ok().and_then(|t| t.elapsed().ok());
             if age.is_none_or(|a| a < ABANDONED) || fs::remove_file(item.path()).is_err() {
                 unfinished += 1;
             }
@@ -383,7 +395,7 @@ impl Store {
     }
 
     pub fn new(cfg: &Config, key: Key) -> Self {
-        Self { dir: cfg.dir.clone(), save: cfg.save, limit: cfg.limit, reserve: RESERVE, pace: (!cfg.ends).then_some(PACE), build: build_id().into(), any_build: cfg.any_build, key, drafter: String::new(), names: Default::default(), #[cfg(test)] stall: Default::default(), #[cfg(test)] stall_rest: Default::default() }
+        Self { lookahead: 1, dir: cfg.dir.clone(), save: cfg.save, limit: cfg.limit, reserve: RESERVE, pace: (!cfg.ends).then_some(PACE), build: build_id().into(), any_build: cfg.any_build, key, drafter: String::new(), names: Default::default(), #[cfg(test)] stall: Default::default(), #[cfg(test)] stall_rest: Default::default() }
     }
 
     fn speed_path(&self) -> PathBuf {
@@ -421,13 +433,19 @@ impl Store {
         !self.drafter.is_empty()
     }
 
+    /// Use only for images whose shifted state excludes the token following the prefix.
+    // TODO(rusty-bends-overhaul): zero lookahead still requires an unread row and checks every stored ID.
+    pub(crate) fn exact_rows(self) -> Self {
+        Self { lookahead: 0, ..self }
+    }
+
     pub fn save_at(&self) -> Option<SaveAt> {
         self.save
     }
 
     fn path(&self, ids: &[i32]) -> PathBuf {
         let id = if self.drafter.is_empty() { self.key.id() } else { digest(format!("{}drafter: {}\n", self.key.text(), self.drafter).as_bytes()) };
-        self.dir.join(format!("{}-{}-{id}.{EXTENSION}", ids.len().saturating_sub(1), ids_digest(ids)))
+        self.dir.join(format!("{}-{}-{id}.{EXTENSION}", ids.len().saturating_sub(self.lookahead), ids_digest(ids)))
     }
 
     /// The files there are, with their rows and the digests of their ids. It asks the drive.
@@ -454,11 +472,13 @@ impl Store {
     // TODO(rusty-bends-overhaul): it waits for no thread that asks the drive.
     pub fn may_have(&self, prompt: &[i32], above: u64) -> bool {
         let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
-        digests(prompt, above, names.files.iter().map(|n| n.0)).iter().any(|d| names.files.contains(d))
+        (self.lookahead..=1).any(|extra| {
+            digests(prompt, above, names.files.iter().map(|n| n.0), extra).iter().any(|d| names.files.contains(d))
+        })
     }
 
     /// The longest saved state of a prompt that `prompt` starts like, past `above` rows and at a
-    /// multiple of `tile` rows. A file covers `rows` rows and names the `rows + 1` token ids it
+    /// multiple of `tile` rows. A file covers `rows` rows and names the prefix and any required shifted ID it
     /// was read with, as the prefix table asks of a position it resumes from. A file with those
     /// ids that another load wrote is refused with a message that says what differs.
     // TODO(rusty-bends-overhaul): a returned file states this load's key and, unless any build is
@@ -467,17 +487,26 @@ impl Store {
     pub fn find(&self, prompt: &[i32], above: u64, tile: u64) -> Option<Saved> {
         #[cfg(test)]
         Stall::at(&self.stall, 0);
-        let mut offers = self.list();
-        let digests = digests(prompt, above, offers.iter().map(|o| o.0.0));
-        offers.retain(|o| digests.contains(&o.0));
-        let mut offers: Vec<(u64, PathBuf)> = offers.into_iter().map(|((rows, _), path)| (rows, path)).collect();
+        let warm = self.names.lock().unwrap_or_else(|e| e.into_inner()).warm.clone();
+        let offers = warm.filter(|(stamp, _)| fs::metadata(&self.dir).and_then(|m| m.modified()).ok() == Some(*stamp))
+            .map_or_else(|| self.list(), |(_, offers)| offers);
+        let rows = || offers.iter().map(|o| o.0.0);
+        let matches = digests(prompt, above, rows(), self.lookahead);
+        // Legacy files of a zero-lookahead load still require the extra ID in their header.
+        let legacy = (self.lookahead == 0).then(|| digests(prompt, above, rows(), 1));
+        let mut offers: Vec<_> = offers.into_iter().filter_map(|(key, path)| {
+            let extra = if matches.contains(&key) { self.lookahead }
+                else if legacy.as_ref().is_some_and(|set| set.contains(&key)) { 1 }
+                else { return None };
+            Some((key.0, path, extra))
+        }).collect();
         offers.sort_by(|a, b| b.cmp(a));
-        for (rows, path) in offers {
+        for (rows, path, extra) in offers {
             if !rows.is_multiple_of(tile.max(1)) {
                 eprintln!("[gaudium] saved prompt {} not used: it ends at row {rows}, and this load resumes at multiples of {tile} rows", path.display());
                 continue;
             }
-            match self.open(&path, &prompt[..rows as usize + 1]) {
+            match self.open(&path, &prompt[..rows as usize + extra]) {
                 Ok((_, _, build)) if !self.takes(&build) => {
                     eprintln!("[gaudium] saved prompt {} not used: another build of this program wrote it ({build}, this is {}); {FLAG_ANY} takes it", path.display(), self.build)
                 }
@@ -488,6 +517,55 @@ impl Store {
         None
     }
 
+    /// Read only the checked store header and application directory. Payload CRCs
+    /// still run on import. A partial scan always falls back to normal discovery.
+    // TODO(rusty-bends-overhaul): only a stable, complete scan can exclude candidates.
+    pub(crate) fn warm_index(self: &std::sync::Arc<Self>, directory_bytes: usize,
+        accepts: impl Fn(&[u8], usize, [u8; 32], Body) -> bool + Send + 'static) -> (u64, u64, u64) {
+        let store = self.clone();
+        let result = within(Duration::from_secs(2), move || {
+            let stamp = || fs::metadata(&store.dir).and_then(|m| m.modified()).ok();
+            let began = stamp();
+            let mut budget = 64u64 << 20;
+            let mut checked = Vec::new();
+            let mut entries = 0;
+            let mut bytes = 0u64;
+            let mut complete = true;
+            let Ok(files) = fs::read_dir(&store.dir) else { return (0, 0, 0, None) };
+            for (i, item) in files.enumerate() {
+                if i >= 4096 || budget < MAX_HEADER { complete = false; break; }
+                let Ok(item) = item else { complete = false; continue };
+                let path = item.path();
+                let Some((rows, tag)) = named(&path) else { continue };
+                let Ok(meta) = item.metadata() else { complete = false; continue };
+                if !meta.is_file() { continue; }
+                entries += 1;
+                bytes = bytes.saturating_add(meta.len());
+                let mut hash = Sha256::new();
+                let Ok((mut file, body, build)) = store.open_checked(&path, &mut budget, |tokens| {
+                    hash.update(tokens);
+                    rows != 0 && rows.checked_mul(4) == Some(tokens.len() as u64)
+                        && hash.clone().finalize_hex()[..16] == tag
+                }) else { continue };
+                if !store.takes(&build) || body[0] <= directory_bytes as u64 || body[1] != 0 { continue; }
+                let mut buf = vec![0; directory_bytes];
+                if file.read_exact(&mut buf).is_ok() && accepts(&buf, rows as usize, hash.finalize(), body) {
+                    checked.push(((rows, tag), path));
+                }
+            }
+            let count = checked.len() as u64;
+            let index = began.filter(|_| complete && began == stamp()).map(|time| (time, checked));
+            (entries, bytes, count, index)
+        });
+        let Some((entries, bytes, count, index)) = result else { return (0, 0, 0) };
+        let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((stamp, files)) = index.filter(|_| names.written == 0) {
+            names.files = files.iter().map(|f| f.0.clone()).collect();
+            names.warm = Some((stamp, files));
+        }
+        (entries, bytes, count)
+    }
+
     /// Whether a file `build` wrote may be used.
     fn takes(&self, build: &str) -> bool {
         self.any_build || build == self.build
@@ -495,6 +573,11 @@ impl Store {
 
     /// Opens a file and checks all of it but its blocks. Returns the build that wrote it too.
     fn open(&self, path: &Path, ids: &[i32]) -> Result<(File, Body, String), String> {
+        let mut budget = MAX_HEADER;
+        self.open_checked(path, &mut budget, |tokens| tokens == id_bytes(ids))
+    }
+
+    fn open_checked(&self, path: &Path, budget: &mut u64, accepts: impl FnOnce(&[u8]) -> bool) -> Result<(File, Body, String), String> {
         let why = |e: std::io::Error| e.to_string();
         let (mut f, meta) = own_file(path)?;
         let mut lead = [0; 24];
@@ -506,6 +589,7 @@ impl Store {
         if word(16) > MAX_HEADER {
             return Err("its header is damaged".into());
         }
+        *budget = budget.checked_sub(word(16)).ok_or("catalog header budget exhausted")?;
         let mut head = vec![0; word(16) as usize];
         f.read_exact(&mut head).map_err(why)?;
         let mut sum = [0; 4];
@@ -529,14 +613,16 @@ impl Store {
         if key != self.key.text() {
             return Err(format!("another kind of load wrote it ({})", self.key.differences(&key)));
         }
-        if !self.drafter.is_empty() && drafter != self.drafter {
+        if (self.lookahead == 0 || !self.drafter.is_empty()) && drafter != self.drafter {
             let theirs = if drafter.is_empty() { "no drafter's state" } else { &drafter };
             return Err(format!("this load's drafter needs its own state ({}), and the file holds {theirs}", self.drafter));
         }
-        if tokens != id_bytes(ids) {
+        if !accepts(tokens) {
             return Err("it holds another prompt".into());
         }
-        let size = 24 + head.len() as u64 + 4 + with_sums(total(body));
+        // TODO(rusty-bends-overhaul): a checksummed but impossible payload length cannot wrap the file extent.
+        let size = (28 + head.len() as u64).checked_add(with_sums(total(body)))
+            .ok_or("its payload length overflows")?;
         if meta.len() != size {
             return Err(format!("it has {} bytes and needs {size}", meta.len()));
         }
@@ -548,7 +634,7 @@ impl Store {
     /// the other files.
     pub fn room(&self, ids: &[i32], body: Body) -> Result<bool, String> {
         // (a load without a drafter may use the file of one that has one)
-        let start = format!("{}-{}-", ids.len().saturating_sub(1), ids_digest(ids));
+        let start = format!("{}-{}-", ids.len().saturating_sub(self.lookahead), ids_digest(ids));
         let ours = |path: &PathBuf| path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&start) && is_name(path));
         let mut there = fs::read_dir(&self.dir).into_iter().flatten().flatten().map(|f| f.path()).filter(ours);
         if there.any(|path| self.open(&path, ids).is_ok_and(|(_, _, build)| self.takes(&build))) {
@@ -594,12 +680,13 @@ impl Store {
         Ok(out)
     }
 
-    /// Writes the state of `body` bytes behind the prompt `ids` (one id past the rows it covers).
+    /// Writes the state of `body` bytes behind the prompt `ids` (including any required shifted ID).
     /// The oldest files are deleted first where they leave no room. The file appears under its name
     /// only when it is whole and on the disk.
     // TODO(rusty-bends-overhaul): a file has its final name only when all of it is on the disk.
     pub fn write(&self, ids: &[i32], body: Body, card: &mut dyn Card) -> Result<PathBuf, Fault> {
         let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        card.before_publish().map_err(Fault::Card)?;
         let path = self.path(ids);
         for old in self.to_drop(ids, body).map_err(Fault::File)? {
             fs::remove_file(&old).map_err(file_fault("delete", &old))?;
@@ -657,8 +744,11 @@ impl Store {
                 }
             }
         }
+        // TODO(rusty-bends-overhaul): cancellation observed before publication leaves only an unfinished file, removed on drop.
+        card.before_publish().map_err(Fault::Card)?;
         fs::rename(&temp.0, &path).map_err(&fault)?;
         let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        names.warm = None;
         names.files.extend(named(&path));
         names.written += 1;
         drop(names);
@@ -668,12 +758,46 @@ impl Store {
 }
 
 impl Saved {
+    /// Exact declared extents for loads that require all parts of the file.
+    pub(crate) fn body(&self) -> Body {
+        self.body
+    }
+
     /// Copies the state to the card, each block after its checksum. After an error the card holds
     /// a part of it.
     /// `body`: the bytes this load expects, of a drafter only where it has one.
     #[cfg(test)]
     pub fn read(self, body: Body, card: &mut dyn Card) -> Result<PathBuf, Fault> {
         self.blocks(body, &mut |block, _| card.write(&block).map(|()| block).map_err(Fault::Card))
+    }
+
+    /// A single target image. The caller must have matched every declared byte.
+    // TODO(rusty-bends-overhaul): a streamed image never includes unrequested drafter bytes.
+    pub(crate) fn reader(self, bytes: u64) -> Result<VerifiedReader, Fault> {
+        if self.body != [bytes, 0] {
+            return Err(Fault::File("incompatible streamed prompt extent".into()));
+        }
+        advise(&self.file, 0, 0, FileAdvice::Sequential);
+        Ok(VerifiedReader { saved: self, left: bytes, body_read: 0, failed: false, buf: Vec::new(), at: 0 })
+    }
+
+    // TODO(rusty-bends-overhaul): neither the callback nor the streaming reader receives bytes from an unchecked block.
+    fn read_block(&self, index: u64, buf: &mut [u8], body_read: &mut u64) -> Result<Duration, Fault> {
+        let (mut sum, mut file, began) = ([0; 4], &self.file, Instant::now());
+        #[cfg(test)]
+        Stall::at(&self.stall, index);
+        // Count actual body bytes, including partial reads and blocks that fail CRC.
+        // File framing and checksum words are outside the snapshot body.
+        let mut block = (&mut file).take(buf.len() as u64);
+        let read = block.read_exact(buf);
+        *body_read += buf.len() as u64 - block.limit();
+        read.and_then(|()| file.read_exact(&mut sum)).map_err(file_fault("read", &self.path))?;
+        let took = began.elapsed();
+        if crc32c(0, buf) != u32::from_le_bytes(sum) {
+            let _ = fs::remove_file(&self.path);
+            return Err(Fault::File(format!("{} is damaged: the checksum of block {index} does not match; it is deleted", self.path.display())));
+        }
+        Ok(took)
     }
 
     /// Hands the state on in blocks, each after its checksum and with the time the drive took for it;
@@ -689,7 +813,6 @@ impl Saved {
                 advise(self.0, 0, 0, FileAdvice::DontNeed);
             }
         }
-        let fault = file_fault("read", &self.path);
         if body[0] != self.body[0] || body[1] > 0 && body[1] != self.body[1] {
             return Err(Fault::File(format!("{} holds a state of another size", self.path.display())));
         }
@@ -698,20 +821,12 @@ impl Saved {
         advise(&self.file, 0, 0, FileAdvice::Sequential);
         let all = total(self.body);
         let mut buf = Vec::new();
+        let mut body_read = 0;
         let (mut left, mut seen, mut wanted) = (all, 0, total(body));
         while left > 0 && wanted > 0 {
             let n = left.min(BLOCK as u64) as usize;
             buf.resize(n, 0);
-            let (mut sum, mut file, began) = ([0; 4], &self.file, Instant::now());
-            #[cfg(test)]
-            Stall::at(&self.stall, (all - left) / BLOCK as u64);
-            file.read_exact(&mut buf).and_then(|()| file.read_exact(&mut sum)).map_err(&fault)?;
-            let took = began.elapsed();
-            if crc32c(0, &buf) != u32::from_le_bytes(sum) {
-                // (so that the next save of this prompt writes it again)
-                let _ = fs::remove_file(&self.path);
-                return Err(Fault::File(format!("{} is damaged: the checksum of block {} does not match; it is deleted", self.path.display(), (all - left) / BLOCK as u64)));
-            }
+            let took = self.read_block((all - left) / BLOCK as u64, &mut buf, &mut body_read)?;
             let own = wanted.min(n as u64);
             buf.truncate(own as usize);
             buf = each(buf, took)?;
@@ -725,6 +840,55 @@ impl Saved {
         }
         drop(forget);
         Ok(self.path)
+    }
+}
+
+/// At most one checksummed block bridges file and upload frame boundaries.
+pub(crate) struct VerifiedReader {
+    saved: Saved,
+    left: u64,
+    body_read: u64,
+    failed: bool,
+    buf: Vec<u8>,
+    at: usize,
+}
+
+impl VerifiedReader {
+    pub(crate) fn body_read(&self) -> u64 { self.body_read }
+    pub(crate) fn failed(&self) -> bool { self.failed }
+}
+
+impl Read for VerifiedReader {
+    // TODO(rusty-bends-overhaul): the readable suffix always belongs to a complete, verified block.
+    fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        if dst.is_empty() { return Ok(0); }
+        if self.at == self.buf.len() {
+            if self.left == 0 { return Ok(0); }
+            let done = self.saved.body[0] - self.left;
+            if done > 0 && done.is_multiple_of(FLUSH) {
+                advise(&self.saved.file, 0, 0, FileAdvice::DontNeed);
+            }
+            let n = self.left.min(BLOCK as u64) as usize;
+            self.buf.resize(n, 0);
+            self.at = n;
+            if let Err(e) = self.saved.read_block(done / BLOCK as u64, &mut self.buf, &mut self.body_read) {
+                self.failed = true;
+                self.left = 0;
+                return Err(std::io::Error::other(format!("{e:?}")));
+            }
+            self.left -= n as u64;
+            self.at = 0;
+        }
+        let n = dst.len().min(self.buf.len() - self.at);
+        dst[..n].copy_from_slice(&self.buf[self.at..self.at+n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+impl Drop for VerifiedReader {
+    fn drop(&mut self) {
+        advise(&self.saved.file, 0, 0, FileAdvice::DontNeed);
     }
 }
 
@@ -804,7 +968,7 @@ pub fn kernels_id(dir: &Path) -> Result<String, String> {
 
 /// Variables of a Direct engine that change no byte of a saved state: what only measures, and the
 /// host memory a server gives its worker, which differs from one start to the next.
-const UNRELATED: [&str; 4] = ["GAUDIUM_DIRECT_STEP_PROF", crate::engine::direct_trace::ENGINES, "GAUDIUM_DIRECT_SOB_AUDIT", crate::engine::direct_host::BUDGET];
+const UNRELATED: [&str; 5] = ["GAUDIUM_NEMO_PREFIX_CHECKPOINTS", "GAUDIUM_DIRECT_STEP_PROF", crate::engine::direct_trace::ENGINES, "GAUDIUM_DIRECT_SOB_AUDIT", crate::engine::direct_host::BUDGET];
 
 /// The switches of a Direct engine that are set: the environment variables that start with one of
 /// `prefixes`, which may change the rounding of a prompt pass (not paths and what only measures).
@@ -852,11 +1016,11 @@ fn id_bytes(ids: &[i32]) -> Vec<u8> {
 /// What files of `rows` rows would be named by if they began like `prompt`, for every one past `above` rows
 /// that leaves a row of the prompt to read.
 // TODO(rusty-bends-overhaul): each is `(rows, ids_digest(&prompt[..rows + 1]))`, and the prompt is hashed once.
-fn digests(prompt: &[i32], above: u64, rows: impl Iterator<Item = u64>) -> HashSet<(u64, String)> {
+fn digests(prompt: &[i32], above: u64, rows: impl Iterator<Item = u64>, lookahead: usize) -> HashSet<(u64, String)> {
     let rows: BTreeSet<u64> = rows.filter(|r| *r > above && *r < prompt.len() as u64).collect();
     let (mut hash, mut at) = (Sha256::new(), 0);
     let mut upto = |rows: u64| {
-        let end = rows as usize + 1;
+        let end = rows as usize + lookahead;
         hash.update(&id_bytes(&prompt[std::mem::replace(&mut at, end)..end]));
         (rows, hash.clone().finalize_hex()[..16].into())
     };
@@ -900,7 +1064,7 @@ pub(crate) fn free_bytes(dir: &Path) -> Result<u64, String> {
 }
 
 /// CRC-32C (Castagnoli) of `data`, going on from `crc`.
-fn crc32c(crc: u32, data: &[u8]) -> u32 {
+pub(crate) fn crc32c(crc: u32, data: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("sse4.2") {
         // SAFETY: the processor has the instruction.
@@ -996,6 +1160,29 @@ mod tests {
         let mut card = Fake { state: vec![], at: 0 };
         s.find(prompt, 0, 4).ok_or(Fault::File("none".into()))?.read(body, &mut card)?;
         Ok(card.state)
+    }
+
+    #[test]
+    fn exact_rows_reprime_only_the_new_suffix_and_validate_legacy_lookahead() {
+        let d = dir("exact-rows");
+        let legacy = store(&d, "FP8");
+        let exact = store(&d, "FP8").exact_rows();
+        let save = |s: &Store, ids: &[i32]| s.write(ids, [8, 0], &mut Fake { state: vec![1; 8], at: 0 }).unwrap();
+        let ids = [1, 2, 3, 4, 5];
+        save(&legacy, &ids);
+        assert_eq!(exact.find(&ids, 0, 4).unwrap().rows, 4);
+        assert!(exact.may_have(&ids, 0));
+        let branch = [1, 2, 3, 4, 6];
+        assert!(exact.find(&branch, 0, 4).is_none());
+        save(&exact, &ids[..4]);
+        assert!(legacy.find(&branch, 0, 4).is_none());
+        assert_eq!(exact.find(&branch, 0, 4).unwrap().rows, 4);
+        assert!(exact.find(&branch[..4], 0, 4).is_none());
+        assert!(exact.find(&branch, 4, 4).is_none());
+        assert!(exact.find(&[1, 2, 3, 7, 6], 0, 4).is_none());
+        assert!(store(&d, "BF16").exact_rows().find(&ids, 0, 4).is_none());
+        assert!(store(&d, "FP8").exact_rows().with_drafter("other".into()).find(&ids, 0, 4).is_none());
+        fs::remove_dir_all(d).unwrap();
     }
 
     /// A server gives a file up that the drive would take too long for, and leaves nothing of it. A program
@@ -1242,7 +1429,7 @@ mod tests {
         let prompt: Vec<i32> = (0..400).collect();
         let save = |s: &Store, n: usize| s.write(&prompt[..n], [4096, 0], &mut Fake { state: vec![5; 4096], at: 0 }).unwrap();
         let all: HashSet<_> = [9, 20, 33, 399].map(|n| (n, ids_digest(&prompt[..n as usize + 1]))).into();
-        assert_eq!(digests(&prompt, 8, [400, 33, 9, 8, 399, 20, 33].into_iter()), all);
+        assert_eq!(digests(&prompt, 8, [400, 33, 9, 8, 399, 20, 33].into_iter(), 1), all);
         assert!(!s.may_have(&prompt, 0));
         save(&s, 33);
         assert!(s.may_have(&prompt, 0) && s.may_have(&prompt[..33], 31));
@@ -1256,6 +1443,63 @@ mod tests {
         assert!(s.may_have(&prompt, 32) && s.find(&prompt, 32, 4).is_none() && !s.may_have(&prompt, 32));
         assert!(s.may_have(&prompt, 0));
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn streamed_blocks_stop_at_truncation_after_the_header_was_accepted() {
+        let d = dir("stream-short");
+        let store = store(&d, "FP8");
+        let ids = [2, 3, 4];
+        let n = BLOCK * 2 + 1;
+        let path = store.write(&ids, [n as u64, 0], &mut Fake { state: vec![17; n], at: 0 }).unwrap();
+        let mut reader = store.find(&ids, 0, 1).unwrap().reader(n as u64).unwrap();
+        let mut buf = vec![0; BLOCK];
+        reader.read_exact(&mut buf).unwrap();
+        assert!(buf.iter().all(|&x| x == 17));
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(file.metadata().unwrap().len() - BLOCK as u64).unwrap();
+        buf.fill(42);
+        assert!(reader.read(&mut buf).is_err());
+        assert!(buf.iter().all(|&x| x == 42));
+        assert_eq!(reader.read(&mut buf).unwrap(), 0);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn cancelled_last_block_cannot_publish_a_file() {
+        struct Stop(bool);
+        impl Card for Stop {
+            fn read(&mut self, n: usize) -> Result<Vec<u8>, String> {
+                self.0 = true;
+                Ok(vec![0; n])
+            }
+            fn before_publish(&self) -> Result<(), String> {
+                if self.0 { Err("cancelled".into()) } else { Ok(()) }
+            }
+            fn write(&mut self, _: &[u8]) -> Result<(), String> { unreachable!() }
+        }
+        let d = dir("cancel-publish");
+        let s = store(&d, "BF16");
+        let result = s.write(&[2, 3], [32, 0], &mut Stop(false));
+        assert_eq!(result, Err(Fault::Card("cancelled".into())));
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_checksummed_overflowing_extent_is_a_miss() {
+        let d = dir("overflow");
+        let s = store(&d, "FP8");
+        let ids = [2, 3, 4];
+        let path = s.write(&ids, [8, 0], &mut Fake { state: vec![0; 8], at: 0 }).unwrap();
+        let mut file = fs::read(&path).unwrap();
+        let end = 24 + u64::from_le_bytes(file[16..24].try_into().unwrap()) as usize;
+        file[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
+        let sum = crc32c(0, &file[..end]);
+        file[end..end + 4].copy_from_slice(&sum.to_le_bytes());
+        fs::write(&path, file).unwrap();
+        assert!(s.find(&ids, 0, 1).is_none());
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

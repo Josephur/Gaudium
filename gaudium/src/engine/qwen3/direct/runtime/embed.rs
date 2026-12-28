@@ -167,7 +167,7 @@ impl Runner<'_> {
         // a text with images is read alone, like one past a packed tile
         let alone: Vec<bool> = lengths.iter().zip(&images).map(|(&n, own)| n > cap || !own.is_empty()).collect();
         let short: Vec<usize> = (0..lengths.len()).filter(|&i| !alone[i]).collect();
-        let bins = pack::plan_packed_batches(&short.iter().map(|&i| lengths[i]).collect::<Vec<_>>(), cap);
+        let bins = pack::plan_packed_batches(&short.iter().map(|&i| pack::slot(lengths[i], cap)).collect::<Vec<_>>(), cap);
         let bins: Vec<Vec<usize>> = bins.into_iter().map(|bin| bin.into_iter().map(|k| short[k]).collect()).collect();
         if !bins.is_empty() {
             self.positions(load, cap as u64)?;
@@ -178,7 +178,7 @@ impl Runner<'_> {
             }
             let clock = Instant::now();
             let texts: Vec<&[i32]> = bin.iter().map(|&i| &job.texts[i][..]).collect();
-            let spans = self.packed_tile(&texts)?;
+            let spans = self.packed_tile(&texts, cap)?;
             let clock = host_part("tile", clock);
             batches += 1;
             let mut pools: Vec<Pool> = spans.iter().map(|&(a, b)| Pool::new(kind, b - a, hidden)).collect();
@@ -247,7 +247,7 @@ impl Runner<'_> {
                     let mut tile = vec![0; w];
                     tile[..n].copy_from_slice(own);
                     self.deep_rows(pos as u32, w)?;
-                    self.tile(&tile, pos as u32, odd, n, pos + n == ids.len(), false)?;
+                    self.tile(&tile, pos as u32, odd, n, pos + n == ids.len(), false, None)?;
                     odd = !odd;
                 }
                 let parts = if pair { vec![("h_final", 0..ROWS), ("#late.h_final", ROWS..n)] } else { vec![("h_final", 0..n)] };
@@ -334,19 +334,20 @@ impl Runner<'_> {
         self.s.download_range(self.slab, at, rows.len() as u64 * one)
     }
 
-    /// Runs one tile of whole texts and returns the rows of each. A text with images never comes here.
+    /// Runs one tile of whole texts, each on its [`pack::slot`], and returns the rows of each. A text with images never comes here.
     // TODO(rusty-bends-overhaul): the texts lie one behind the other within the tile, and a row
     // reads the rows of its own text up to itself; a padding row reads the first row alone.
-    fn packed_tile(&mut self, texts: &[&[i32]]) -> Result<Vec<(usize, usize)>> {
+    fn packed_tile(&mut self, texts: &[&[i32]], cap: usize) -> Result<Vec<(usize, usize)>> {
         let clock = Instant::now();
-        let used: usize = texts.iter().map(|t| t.len()).sum();
+        // (the last text needs no more rows than it has)
+        let used = texts.split_last().map_or(0, |(last, before)| before.iter().map(|t| pack::slot(t.len(), cap)).sum::<usize>() + last.len());
         if texts.iter().any(|t| t.is_empty()) || !(1..=PACK_ROWS as usize).contains(&used) {
             return Err("packed texts do not fit a tile".into());
         }
         let w = pack_width(used);
         let t = w as usize;
         let (mut ids, mut pos, mut bounds) = (vec![0; t * 4], vec![0; t * 4], vec![0; t * 8]);
-        let spans = pack::fill_packed_metadata(texts, t, &mut ids, &mut pos, &mut bounds);
+        let spans = pack::fill_packed_metadata(texts, |n| pack::slot(n, cap), t, &mut ids, &mut pos, &mut bounds);
         for (field, data) in [("ids", &ids), (PACK_POS, &pos), (PACK_BOUNDS, &bounds)] {
             let at = self.checked(field, data.len() as u64)?;
             self.lease.before_program()?;

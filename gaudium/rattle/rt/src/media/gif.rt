@@ -1,0 +1,273 @@
+//! The blocks of a GIF file up to the pixels of each image, as `gaudium_pictures::image::decode::gif` walks them in Rust.
+#![dialect(Rust)]
+
+const GIF_NOT: u8 = 1;
+const GIF_HEADER: u8 = 2;
+const GIF_TABLE: u8 = 3;
+
+/// The logical screen. `colours` 1: the global colour table `b[table..table + table_len]` gives colours. 0: there is
+/// none, or it is the plain grey ramp.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GifScreen {
+    code: u8,
+    background: u8,
+    colours: u8,
+    width: u16,
+    height: u16,
+    table: usize,
+    table_len: usize,
+    /// Where the first block begins.
+    blocks: usize,
+}
+
+#[inline(always)]
+fn screen_bad(code: u8) -> GifScreen
+    ensures same { result.code ≡ code }
+{
+    GifScreen { code, background: 0, colours: 0, width: 0, height: 0, table: 0, table_len: 0, blocks: 0 }
+}
+
+/// Whether the colour table of `entries` colours at `at` is the grey ramp: entry `i` is `i` three times.
+fn is_grey(b: &[u8], at: usize, entries: usize) -> bool {
+    let (mut i, mut p) = (0usize, at);
+    while i < entries && p <= b.len() && b.len() - p >= 3 {
+        if b[p] as usize != i || b[p + 1] as usize != i || b[p + 2] as usize != i {
+            return false;
+        }
+        i += 1;
+        p += 3;
+    }
+    true
+}
+
+/// The bytes of a colour table from the three bits of its flags that give its size.
+#[inline(always)]
+fn table_len(flags: u8) -> usize
+    ensures small { (6 ≤ result) × (result ≤ 768) }
+{
+    match flags & 7 {
+        0 => 6,
+        1 => 12,
+        2 => 24,
+        3 => 48,
+        4 => 96,
+        5 => 192,
+        6 => 384,
+        _ => 768,
+    }
+}
+
+/// The header of 13 bytes and the global colour table behind it.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_gif_screen(b: &[u8]) -> GifScreen
+    ensures inside { result.code ≡ 0 → (result.table + result.table_len ≤ result.blocks) × (result.blocks ≤ length b.now) }
+{
+    if !b.starts_with(b"GIF87a") && !b.starts_with(b"GIF89a") {
+        return screen_bad(GIF_NOT);
+    }
+    if b.len() < 13 {
+        return screen_bad(GIF_HEADER);
+    }
+    let flags = b[10];
+    let (width, height) = (u16::from_le_bytes([b[6], b[7]]), u16::from_le_bytes([b[8], b[9]]));
+    if flags & 0x80 == 0 {
+        return GifScreen { code: 0, background: 0, colours: 0, width, height, table: 13, table_len: 0, blocks: 13 };
+    }
+    let len = table_len(flags);
+    if b.len() - 13 < len {
+        return screen_bad(GIF_TABLE);
+    }
+    let colours = if is_grey(b, 13, len / 3) { 0 } else { 1 };
+    GifScreen { code: 0, background: b[11], colours, width, height, table: 13, table_len: len, blocks: 13 + len }
+}
+
+/// One sub-block at `pos`: whether it holds bytes, and where they lie. It is cut short where the file ends inside
+/// it. None: the terminator or the end of the file, and both places are the one behind it.
+#[inline(always)]
+fn sub_block(b: &[u8], pos: usize) -> (bool, usize, usize)
+    ensures inside { (result.1 ≤ result.2) × (result.2 ≤ length b.now) }
+{
+    if pos >= b.len() {
+        return (false, b.len(), b.len());
+    }
+    let (n, start) = (b[pos] as usize, pos + 1);
+    if n == 0 {
+        return (false, start, start);
+    }
+    let left = b.len() - start;
+    (true, start, start + if n < left { n } else { left })
+}
+
+/// Where the sub-blocks from `pos` on end, behind their terminator or at the end of the file.
+fn skip_blocks(b: &[u8], from: usize) -> usize
+    ensures inside { result ≤ length b.now }
+{
+    let mut pos = from;
+    loop {
+        let (some, start, end) = sub_block(b, pos);
+        if !some || end == start {
+            return end;
+        }
+        pos = end;
+    }
+}
+
+const ABSENT: u8 = 0;
+/// A local colour table that is the plain grey ramp.
+const GREY: u8 = 1;
+const COLOURS: u8 = 2;
+
+/// An image of the file with what the extensions in front of it set. `found` 0: there is no further image.
+/// `disposal` 0: no control extension names a method.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GifFrame {
+    found: u8,
+    interlaced: bool,
+    local: u8,
+    has_transparent: bool,
+    transparent: u8,
+    disposal: u8,
+    code_bits: u8,
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    delay_ms: u32,
+    /// The local colour table.
+    table: usize,
+    table_len: usize,
+    /// The first sub-block of the pixels.
+    data: usize,
+}
+
+const NO_FRAME: GifFrame = GifFrame {
+    found: 0, interlaced: false, local: ABSENT, has_transparent: false, transparent: 0, disposal: 0, code_bits: 0, x: 0, y: 0, width: 0,
+    height: 0, delay_ms: 0, table: 0, table_len: 0, data: 0,
+};
+
+/// The next image descriptor from `pos` on. `behind`: `pos` is where the pixels of the image before begin, which are
+/// stepped over, and this is not the first image. No image: the trailer, the end of the file, or a block that the
+/// file ends in.
+///
+/// Before the first image a looping extension without data is read on as if more sub-blocks followed, and so is at
+/// any place an extension other than a comment whose first sub-block is the terminator. Bytes that begin no block
+/// are stepped over.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_gif_frame(b: &[u8], from: usize, behind: bool) -> GifFrame
+    ensures inside { (result.table + result.table_len ≤ length b.now) × (result.data ≤ length b.now) }
+{
+    frame(b, from, behind)
+}
+
+/// How long each image behind the one whose pixels begin at `from` is shown, in milliseconds: `count` of them are
+/// written, and the pixels of the last begin at `data`. `more`: there was no room for the next, read on from `data`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GifDelays {
+    more: bool,
+    count: usize,
+    data: usize,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_gif_delays(b: &[u8], from: usize, delays: &mut [u32]) -> GifDelays
+    ensures counted { result.count ≤ length delays.old }
+{
+    let (mut count, mut data) = (0usize, from);
+    while count < delays.len() {
+        let next = frame(b, data, true);
+        if next.found == 0 {
+            return GifDelays { more: false, count, data };
+        }
+        delays[count] = next.delay_ms;
+        count += 1;
+        data = next.data;
+    }
+    GifDelays { more: true, count, data }
+}
+
+fn frame(b: &[u8], from: usize, behind: bool) -> GifFrame
+    ensures inside { (result.table + result.table_len ≤ length b.now) × (result.data ≤ length b.now) }
+{
+    let mut pos = if behind { skip_blocks(b, from) } else { from };
+    let (mut has_transparent, mut transparent, mut delay_ms, mut disposal) = (false, 0u8, 0u32, 0u8);
+    loop {
+        if pos >= b.len() {
+            return NO_FRAME;
+        }
+        let lead = b[pos];
+        pos += 1;
+        if lead == b';' {
+            return NO_FRAME;
+        }
+        if lead == b'!' {
+            if pos >= b.len() {
+                return NO_FRAME;
+            }
+            let label = b[pos];
+            let (some, start, end) = sub_block(b, pos + 1);
+            pos = end;
+            if label == 0xF9 && some {
+                // a control extension: flags, the delay in hundredths of a second, the transparent index
+                let len = end - start;
+                if len == 0 {
+                    return NO_FRAME;
+                }
+                let flags = b[start];
+                if flags & 1 != 0 {
+                    if len < 4 {
+                        return NO_FRAME;
+                    }
+                    has_transparent = true;
+                    transparent = b[start + 3];
+                }
+                if len < 3 {
+                    return NO_FRAME;
+                }
+                delay_ms = u16::from_le_bytes([b[start + 1], b[start + 2]]) as u32 * 10;
+                let method = (flags >> 2) & 7;
+                if method != 0 {
+                    disposal = method;
+                }
+                pos = skip_blocks(b, pos);
+            } else if label == 0xFE {
+                if some && end > start {
+                    pos = skip_blocks(b, pos);
+                }
+            } else if label == 0xFF && some && !behind {
+                if b[start..end].starts_with(b"NETSCAPE2.0") {
+                    pos = sub_block(b, pos).2;
+                }
+                pos = skip_blocks(b, pos);
+            } else {
+                pos = skip_blocks(b, pos);
+            }
+        } else if lead == b',' {
+            if b.len() - pos < 9 {
+                return NO_FRAME;
+            }
+            let (x, y) = (u16::from_le_bytes([b[pos], b[pos + 1]]), u16::from_le_bytes([b[pos + 2], b[pos + 3]]));
+            let (width, height) = (u16::from_le_bytes([b[pos + 4], b[pos + 5]]), u16::from_le_bytes([b[pos + 6], b[pos + 7]]));
+            let flags = b[pos + 8];
+            pos += 9;
+            let (mut local, table, mut len) = (ABSENT, pos, 0usize);
+            if flags & 0x80 != 0 {
+                len = table_len(flags);
+                if b.len() - pos < len {
+                    return NO_FRAME;
+                }
+                local = if is_grey(b, pos, len / 3) { GREY } else { COLOURS };
+                pos += len;
+            }
+            if pos >= b.len() {
+                return NO_FRAME;
+            }
+            return GifFrame {
+                found: 1, interlaced: flags & 0x40 != 0, local, has_transparent, transparent, disposal, code_bits: b[pos], x, y, width, height,
+                delay_ms, table, table_len: len, data: pos + 1,
+            };
+        }
+    }
+}

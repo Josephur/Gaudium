@@ -225,7 +225,7 @@ class TestDataPrep(unittest.TestCase):
 
 class TestFp8Export(unittest.TestCase):
     def test_gaudi2_e4m3_vectors_match_fp8_rs(self) -> None:
-        # Exact test vectors from `gaudium/src/fp8.rs`
+        # Exact test vectors from `gaudium/base/src/fp8.rs`
         self.assertEqual(f32_to_e4m3_scalar(240.0), 0x77)
         self.assertEqual(e4m3_to_f32_scalar(0x77), 240.0)
         self.assertEqual(f32_to_e4m3_scalar(-240.0), 0xF7)

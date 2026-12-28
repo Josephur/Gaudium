@@ -1140,12 +1140,13 @@ impl LaneLayout {
         bytes.kv_ring = own.iter().map(|c| c.rings.bytes()).sum();
         bytes.kv_global = own.iter().map(|c| c.global).sum();
         let of = super::reuse::rows(one);
-        let chunk = |c: &Span| c.bytes() / of.chunks * kept.rows.div_ceil(of.chunk_rows);
-        let shelves = (0..kept.shelves).map(|_| of.caches.iter().map(|c| a.take(chunk(c))).collect()).collect::<Result<Vec<Vec<_>>, _>>()?;
-        let own_kept = (n * kept.slots) as usize;
-        let kept = (0..kept.places(n)).map(|_| a.take(one.rings.bytes())).collect::<Result<Vec<_>, _>>()?;
-        bytes.kept = kept[..own_kept].iter().map(|s| s.bytes()).sum();
-        bytes.park = shelves.iter().flatten().chain(&kept[own_kept..]).map(|s| s.bytes()).sum();
+        let plan = kept.retention(n, one.rings.bytes(), of.chunk_rows)?;
+        let mut cache = |c: &Span| a.take(plan.cache_bytes(c.bytes() / of.chunks)?);
+        let shelves = (0..kept.shelves).map(|_| of.caches.iter().map(&mut cache).collect()).collect::<Result<Vec<Vec<_>>, _>>()?;
+        let kept = plan.states(|bytes| a.take(bytes))?;
+        let (positions, parked) = kept.split_at(plan.lane_places);
+        bytes.kept = positions.iter().map(|s| s.bytes()).sum();
+        bytes.park = shelves.iter().flatten().chain(parked).map(|s| s.bytes()).sum();
         // (the host writes the tokens and the cursors at once, and the cursors with what follows them)
         let ids = a.take(n * 4)?;
         let cursors = a.take(n * LINE)?;

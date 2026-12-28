@@ -47,7 +47,7 @@ fn matrices(w: &Work) -> Option<[Bytes; 3]> {
 }
 
 fn publisher(w: &Work) -> bool {
-    matches!(w, Work::Kernel(p, ..) if rows::publishes(p.file))
+    matches!(w, Work::Kernel(p, ..) if rows::publishes(p.file) || p.file == rows::COPY)
 }
 
 /// [`operands`] of an operation a product may move across. `None` for the others: a route

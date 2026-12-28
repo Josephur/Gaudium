@@ -20,15 +20,45 @@ pub(crate) struct Access {
     pub writes: Vec<Range<u64>>,
 }
 
+#[inline]
 fn overlap(a: &[Range<u64>], b: &[Range<u64>]) -> bool {
-    a.iter()
-        .any(|x| b.iter().any(|y| x.start < y.end && y.start < x.end && x.start < x.end && y.start < y.end))
+    for x in a {
+        if x.start >= x.end {
+            continue;
+        }
+        for y in b {
+            if y.start < y.end && x.start < y.end && y.start < x.end {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-fn hull(r: &[Range<u64>]) -> Range<u64> {
-    let lo = r.iter().map(|x| x.start).min().unwrap_or(0);
-    let hi = r.iter().map(|x| x.end).max().unwrap_or(0);
-    lo..hi
+/// Computes `(all_hull, write_hull)` for `o` without allocating a temporary `Vec`.
+#[inline]
+fn hulls_of(o: &Access) -> (Range<u64>, Range<u64>) {
+    let mut r_lo = u64::MAX;
+    let mut r_hi = 0u64;
+    for x in &o.reads {
+        if x.start < x.end {
+            r_lo = r_lo.min(x.start);
+            r_hi = r_hi.max(x.end);
+        }
+    }
+    let mut w_lo = u64::MAX;
+    let mut w_hi = 0u64;
+    for x in &o.writes {
+        if x.start < x.end {
+            w_lo = w_lo.min(x.start);
+            w_hi = w_hi.max(x.end);
+        }
+    }
+    let writes = if w_lo < w_hi { w_lo..w_hi } else { 0..0 };
+    let a_lo = r_lo.min(w_lo);
+    let a_hi = r_hi.max(w_hi);
+    let all = if a_lo < a_hi { a_lo..a_hi } else { 0..0 };
+    (all, writes)
 }
 
 /// The predecessors one operation of a program can name (the bound of its packet).
@@ -56,44 +86,57 @@ pub(crate) fn predecessors(ops: &[Access], control: &[(usize, usize)]) -> Result
         extra[b].push(a);
     }
     let words = n.div_ceil(64);
-    let hulls: Vec<(Range<u64>, Range<u64>)> = ops
-        .iter()
-        .map(|o| {
-            let all: Vec<_> = o.reads.iter().chain(&o.writes).cloned().collect();
-            (hull(&all), hull(&o.writes))
-        })
-        .collect();
-    // reach[j]: every operation j waits for, directly or not, and j itself.
-    let mut reach: Vec<Vec<u64>> = Vec::with_capacity(n);
+    let hulls: Vec<(Range<u64>, Range<u64>)> = ops.iter().map(hulls_of).collect();
+    // Flat reachability bitset: row `j` lives at `reach[j * words .. (j + 1) * words]`.
+    // Eliminates `n` separate heap allocations and lets the reverse scan skip every
+    // transitively-covered node `i` with a single bit test BEFORE checking byte-range overlap.
+    let mut reach = vec![0u64; n * words];
     let mut out = Vec::with_capacity(n);
-    for (j, o) in ops.iter().enumerate() {
+    for j in 0..n {
+        let o = &ops[j];
         let (all_j, writes_j) = &hulls[j];
-        let mut conflicts: Vec<usize> = (0..j)
-            .filter(|&i| {
-                let (all_i, writes_i) = &hulls[i];
-                let near = |a: &Range<u64>, b: &Range<u64>| a.start < b.end && b.start < a.end;
-                (near(writes_j, all_i) || near(all_j, writes_i))
-                    && (overlap(&o.writes, &ops[i].reads)
-                        || overlap(&o.writes, &ops[i].writes)
-                        || overlap(&o.reads, &ops[i].writes))
-            })
-            .chain(extra[j].iter().copied())
-            .collect();
-        conflicts.sort_unstable_by(|a, b| b.cmp(a));
-        conflicts.dedup();
-        let mut covered = vec![0u64; words];
+        let extra_j = &mut extra[j];
+        if extra_j.len() > 1 {
+            extra_j.sort_unstable_by(|a, b| b.cmp(a));
+            extra_j.dedup();
+        }
+        let mut ek = 0usize;
+        let (prev_reach, cur_tail) = reach.split_at_mut(j * words);
+        let covered = &mut cur_tail[..words];
         let mut kept = Vec::new();
-        for i in conflicts {
-            if covered[i / 64] >> (i % 64) & 1 == 0 {
-                kept.push(i);
-                for (c, r) in covered.iter_mut().zip(&reach[i]) {
-                    *c |= r;
+        for i in (0..j).rev() {
+            let is_extra = if ek < extra_j.len() && extra_j[ek] == i {
+                ek += 1;
+                true
+            } else {
+                false
+            };
+            // Transitively implied by an already-kept newer predecessor -> skip overlap checks!
+            if (covered[i / 64] >> (i % 64)) & 1 != 0 {
+                continue;
+            }
+            if !is_extra {
+                let (all_i, writes_i) = &hulls[i];
+                let near_wa = writes_j.start < all_i.end && all_i.start < writes_j.end;
+                let near_aw = all_j.start < writes_i.end && writes_i.start < all_j.end;
+                if (!near_wa && !near_aw)
+                    || (!overlap(&o.writes, &ops[i].reads)
+                        && !overlap(&o.writes, &ops[i].writes)
+                        && !overlap(&o.reads, &ops[i].writes))
+                {
+                    continue;
                 }
             }
+            kept.push(i);
+            // `reach[i]` only has bits set in `0..=i`, so words above `i / 64` are guaranteed zero.
+            let active_words = i / 64 + 1;
+            let row_i = &prev_reach[i * words..i * words + active_words];
+            for (c, &r) in covered[..active_words].iter_mut().zip(row_i) {
+                *c |= r;
+            }
         }
-        covered[j / 64] |= 1 << (j % 64);
-        reach.push(covered);
-        kept.sort_unstable();
+        covered[j / 64] |= 1u64 << (j % 64);
+        kept.reverse();
         out.push(kept);
     }
     Ok(out)
@@ -145,5 +188,96 @@ mod tests {
     fn empty_ranges_never_conflict() {
         let ops = [acc(&[], &[4..4]), acc(&[4..4], &[4..4])];
         assert_eq!(predecessors(&ops, &[]).unwrap(), vec![Vec::<usize>::new(), vec![]]);
+    }
+
+    /// Naive O(N^2) reference matching the original transitive-reduction specification bit-for-bit.
+    fn predecessors_reference(ops: &[Access], after: &[(usize, usize)]) -> Result<Vec<Vec<usize>>, String> {
+        let n = ops.len();
+        let mut extra = vec![Vec::new(); n];
+        for &(a, b) in after {
+            if a >= b || b >= n {
+                return Err(format!("invalid ordering edge {a} -> {b} for {n} ops"));
+            }
+            extra[b].push(a);
+        }
+        let words = n.div_ceil(64);
+        let mut reach = vec![vec![0u64; words]; n];
+        let mut out = Vec::with_capacity(n);
+        for (j, op) in ops.iter().enumerate() {
+            let mut direct: Vec<usize> = (0..j)
+                .filter(|&i| {
+                    overlap(&ops[i].writes, &op.reads)
+                        || overlap(&ops[i].writes, &op.writes)
+                        || overlap(&ops[i].reads, &op.writes)
+                        || extra[j].contains(&i)
+                })
+                .collect();
+            direct.sort_unstable();
+            direct.dedup();
+
+            let mut covered = vec![0u64; words];
+            let mut kept = Vec::new();
+            for &i in direct.iter().rev() {
+                if (covered[i / 64] >> (i % 64)) & 1 != 0 {
+                    continue;
+                }
+                kept.push(i);
+                covered[i / 64] |= 1u64 << (i % 64);
+                for (c, &r) in covered.iter_mut().zip(&reach[i]) {
+                    *c |= r;
+                }
+            }
+            kept.reverse();
+            reach[j] = covered;
+            out.push(kept);
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn optimized_predecessors_matches_reference_across_random_and_wide_dags() {
+        let mut seed = 0x5EED_C0DE_1234_5678u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed >> 16
+        };
+        for case in 0..250usize {
+            let n = if case < 200 {
+                1 + (next() as usize % 80)
+            } else {
+                65 + (next() as usize % 180)
+            };
+            let n_bufs = 4 + (next() as usize % 16);
+            let mut ops = Vec::with_capacity(n);
+            for _ in 0..n {
+                let nr = next() as usize % 5;
+                let nw = next() as usize % 4;
+                let mut reads = Vec::with_capacity(nr);
+                let mut writes = Vec::with_capacity(nw);
+                for _ in 0..nr {
+                    let base = (next() as usize % n_bufs) as u64 * 1024 + (next() % 128);
+                    let len = if next() % 11 == 0 { 0 } else { 1 + (next() % 256) };
+                    reads.push(base..base + len);
+                }
+                for _ in 0..nw {
+                    let base = (next() as usize % n_bufs) as u64 * 1024 + (next() % 128);
+                    let len = if next() % 11 == 0 { 0 } else { 1 + (next() % 256) };
+                    writes.push(base..base + len);
+                }
+                ops.push(Access { reads, writes });
+            }
+            let n_edges = next() as usize % (n + 1);
+            let mut edges = Vec::with_capacity(n_edges);
+            for _ in 0..n_edges {
+                if n >= 2 {
+                    let a = next() as usize % (n - 1);
+                    let b = a + 1 + (next() as usize % (n - 1 - a));
+                    edges.push((a, b));
+                }
+            }
+            let got = predecessors(&ops, &edges).unwrap();
+            let want = predecessors_reference(&ops, &edges).unwrap();
+            assert_eq!(got, want, "mismatch on random DAG case {case} (n={n})");
+        }
     }
 }

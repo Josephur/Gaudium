@@ -5,9 +5,24 @@ void main(tensor tok, tensor idx, tensor out)
     int5 c = {0, 0, 0, 0, 0}, ct = {0, 0, 0, 0, 0};
     const int M = get_dim_size(out, 0);
     const int base = s_i32_ld_g(gen_addr(c, idx));
-    for (int j = 0; j < M; ++j) {
+    if (M == 1) {
+        ct[1] = base;
+        s_i32_st_g(gen_addr(c, out), s_i32_ld_g(gen_addr(ct, tok)));
+        return;
+    }
+    __global__ int* dst = (__global__ int*)gen_addr(c, out);
+    int j = 0;
+    for (; j + 4 <= M; j += 4) {
+        int ids[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            ids[i] = s_i32_ld_g(gen_addr((int5){0, base + j + i, 0, 0, 0}, tok));
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            s_i32_st_g_inc(&dst, ids[i]);
+    }
+    for (; j < M; ++j) {
         ct[1] = base + j;
-        const int v = s_i32_ld_g(gen_addr(ct, tok));
-        c[0] = j; s_i32_st_g(gen_addr(c, out), v);
+        s_i32_st_g_inc(&dst, s_i32_ld_g(gen_addr(ct, tok)));
     }
 }

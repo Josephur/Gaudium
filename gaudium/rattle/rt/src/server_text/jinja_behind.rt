@@ -1,0 +1,128 @@
+//! What stands behind a value in an expression of a chat template: attributes, subscripts, calls, filters and tests.
+#![dialect(Rust)]
+use super::jinja_expr::*;
+use super::jinja_items::*;
+use super::jinja_lex::*;
+
+impl<'a> Parser<'a> {
+    /// Attributes, subscripts and calls behind a value.
+    pub(crate) fn postfix(&mut self, open: Open) -> Result<Next, Wrong> {
+        loop {
+            if self.eat_op(DOT) {
+                let t = self.peek();
+                match t.kind {
+                    NAME => self.named(V_ATTR, 0, 0, 0, t),
+                    INT => {
+                        self.named(V_INT, 0, 0, 0, t);
+                        self.value(V_INDEX);
+                    }
+                    _ => return Err(self.wrong_here(ATTRIBUTE)),
+                }
+                self.step();
+            } else if self.eat_op(BRACKET) {
+                self.open.push(open);
+                return Ok(Next::Sub(Open { kind: SUB, what: 0, n: 0, m: 0, name: NOTHING }));
+            } else if self.eat_op(PAREN) {
+                self.open.push(open);
+                self.wait(OF_CALL, 0, 0, 0);
+                return Ok(Next::Args(0, 0));
+            } else {
+                break;
+            }
+        }
+        if open.what != 0 { self.filters() } else { Ok(Next::Value) }
+    }
+
+    pub(crate) fn subscript(&mut self, open: Open) -> Result<Next, Wrong> {
+        let mut open = open;
+        while self.eat_op(COLON) {
+            open.what = 1;
+            open.n = open.n.saturating_add(1);
+            if open.n > 2 {
+                return Err(self.wrong_here(COLONS));
+            }
+        }
+        if !self.eat_op(BRACKET_END) {
+            self.open.push(open);
+            return Ok(Next::Whole);
+        }
+        if open.what != 0 {
+            self.put(Item { kind: V_SLICE, what: open.m as u8, ..ITEM });
+        } else if open.m & 1 != 0 {
+            self.value(V_INDEX);
+        } else {
+            return Err(self.wrong_here(SUBSCRIPT));
+        }
+        Ok(Next::Value)
+    }
+
+    pub(crate) fn argument(&mut self, n: u32, m: u32) -> Result<Next, Wrong> {
+        if self.is_op(PAREN_END) {
+            return Ok(Next::ArgsEnd(n, m));
+        }
+        let name = self.peek();
+        let after = self.token_at(self.i.saturating_add(1));
+        if name.kind == NAME && after.kind == OP && after.what == ASSIGN {
+            self.i = self.i.saturating_add(2);
+            self.open.push(Open { kind: ARG_NAMED, what: 0, n, m, name });
+        } else {
+            self.wait(ARG, 0, n, m);
+        }
+        Ok(Next::Whole)
+    }
+
+    pub(crate) fn args_end(&mut self, n: u32, m: u32) -> Result<Next, Wrong> {
+        self.expect(PAREN_END)?;
+        let Some(of) = self.open.pop() else { return Err(self.wrong_here(UNEXPECTED)) };
+        let kind = match of.kind {
+            OF_FILTER => V_FILTER,
+            OF_TEST => V_TEST,
+            _ => V_CALL,
+        };
+        self.named(kind, of.what, n, m, of.name);
+        Ok(Next::Value)
+    }
+
+    /// Filters and tests behind a value.
+    pub(crate) fn filters(&mut self) -> Result<Next, Wrong> {
+        loop {
+            if self.eat_op(PIPE) {
+                let name = self.name()?;
+                if self.eat_op(PAREN) {
+                    self.wait(FILTERS, 0, 0, 0);
+                    self.open.push(Open { kind: OF_FILTER, what: 0, n: 0, m: 0, name });
+                    return Ok(Next::Args(0, 0));
+                }
+                self.named(V_FILTER, 0, 0, 0, name);
+            } else if self.eat_word(IS) {
+                let negated = self.eat_word(NOT) as u8;
+                let name = self.name()?;
+                if self.eat_op(PAREN) {
+                    self.wait(FILTERS, 0, 0, 0);
+                    self.open.push(Open { kind: OF_TEST, what: negated, n: 0, m: 0, name });
+                    return Ok(Next::Args(0, 0));
+                }
+                let t = self.peek();
+                let argument = match (t.kind, t.what) {
+                    (NAME, IF | ELSE | OR | AND | NOT | IN | IS | RECURSIVE) => false,
+                    (NAME | STR | INT | FLOAT, _) => true,
+                    (OP, BRACKET | BRACE) => true,
+                    _ => false,
+                };
+                if argument {
+                    self.wait(FILTERS, 0, 0, 0);
+                    self.open.push(Open { kind: TEST_ARG, what: negated, n: 0, m: 0, name });
+                    self.wait(POSTFIX, 0, 0, 0);
+                    return Ok(Next::First);
+                }
+                self.named(V_TEST, negated, 0, 0, name);
+            } else if self.eat_op(PAREN) {
+                self.wait(FILTERS, 0, 0, 0);
+                self.wait(OF_CALL, 0, 0, 0);
+                return Ok(Next::Args(0, 0));
+            } else {
+                return Ok(Next::Value);
+            }
+        }
+    }
+}

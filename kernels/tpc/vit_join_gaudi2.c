@@ -15,6 +15,7 @@ void main(tensor a, tensor o)
     PAIR_PATTERNS
     CLIP_BOUNDS(a, at)
     for (int n = idx[0]; n < idx[0] + isz[0]; ++n)
+#pragma unroll 4
     for (int h = 0; h < H; ++h) {
         float128 w = LD_PAIR(((int5){0, n, h, 0, 0}), a);
         w.v1 = CLIP_TO(a, w.v1); w.v2 = CLIP_TO(a, w.v2);

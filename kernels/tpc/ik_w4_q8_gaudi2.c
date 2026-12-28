@@ -8,8 +8,14 @@ void main(tensor x, tensor xq, tensor xs)
     const int5 off = get_index_space_offset(), sz = get_index_space_size();
     const uchar256 P8 = xor_pat16(8), P4 = xor_pat16(4), P2 = xor_pat16(2), P1 = xor_pat16(1);
     (void)P8;
-    for (int t = off[1]; t < off[1] + sz[1]; ++t)
-    for (int g2 = off[0]; g2 < off[0] + sz[0]; ++g2) {
+    // Interleave independent blocks along the longer side of this core's tile.
+    const bool rows = sz[1] > sz[0];
+    const int inner = rows ? sz[1] : sz[0], outer = rows ? sz[0] : sz[1];
+    for (int i = 0; i < outer; ++i)
+#pragma unroll 4
+    for (int j = 0; j < inner; ++j) {
+        const int t = off[1] + (rows ? j : i);
+        const int g2 = off[0] + (rows ? i : j);
         int5 c = {128 * g2, t, 0, 0, 0};
         const float128 f = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
         float64 e1 = f.v1, o1 = f.v2;

@@ -64,8 +64,10 @@ use super::super::finite;
 use super::batch::{BatchGeometry, BatchedDraftPlan};
 use super::{DraftPlan, Element, Geometry, Result, WIDTHS};
 use crate::engine::direct_load::in_order;
-use crate::engine::qwen3::spec::dflash2::{self, DFlash2, DFlash2Cfg};
-use crate::engine::qwen3::spec::{dspine, mtp};
+use crate::engine::shared::drafts::dflash2;
+use crate::engine::shared::drafts::dflash2::{DFlash2, DFlash2Cfg};
+use crate::engine::shared::drafts::draft_vocab as mtp;
+use crate::engine::shared::drafts::dspine;
 use crate::engine::qwen4::KV_CHUNK;
 use crate::engine::step_opts::StepOpts;
 use crate::model_spec::ModelSpec;
@@ -183,6 +185,13 @@ impl Checkpoint {
         &self.drafter.cfg
     }
 
+    /// Its files, which one load owns and closes. What is left are the settings, all that a plan and a
+    /// serving engine ask for.
+    // TODO(rusty-bends-overhaul): nothing but the weights of a load is read from the files.
+    pub fn take_files(&mut self) -> Result<SafetensorsStore> {
+        self.drafter.take_store()
+    }
+
     /// Context positions the plans of this checkpoint cover.
     pub fn lmax(&self) -> u64 {
         self.lmax
@@ -225,7 +234,7 @@ impl Checkpoint {
             tensors: 0,
             bytes: 0,
         };
-        let from = self.sources()?;
+        let from = self.sources(self.drafter.store()?);
         let weights: Vec<_> = plan.weights.regions().collect();
         in_order(
             &weights,
@@ -271,22 +280,22 @@ impl Checkpoint {
         Ok(bytes)
     }
 
-    fn sources(&self) -> Result<Sources<'_>> {
-        Ok(Sources { weights: self.drafter.weights()?, lmax: self.lmax })
+    fn sources<'a>(&'a self, files: &'a SafetensorsStore) -> Sources<'a> {
+        Sources { weights: dflash2::Weights::of(&self.drafter.cfg, files), lmax: self.lmax }
     }
 
     /// Device bytes of the weight `name` of `plan`'s slab. `readout` as in [`Checkpoint::stream`].
     pub fn weight<'a>(&'a self, plan: &DraftPlan, spec: &ModelSpec, name: &str, readout: Option<&[u8]>) -> Result<Cow<'a, [u8]>> {
-        self.sources()?.weight(plan, spec, name, readout)
+        self.sources(self.drafter.store()?).weight(plan, spec, name, readout)
     }
 
     /// Device bytes of one shared weight in a [`BatchedDraftPlan`].
     #[allow(dead_code)]
     pub fn weight_shared<'a>(&'a self, plan: &BatchedDraftPlan, spec: &ModelSpec, name: &str, readout: Option<&[u8]>) -> Result<Cow<'a, [u8]>> {
-        self.sources()?.weight_shared(plan, spec, name, readout)
+        self.sources(self.drafter.store()?).weight_shared(plan, spec, name, readout)
     }
 
-    /// Hands `write` every weight of `plan`'s slab once, in address order (other threads make the next ones meanwhile):
+    /// Hands `write` every weight of `plan`'s slab once, made from `files` ([`Self::take_files`]), in address order (other threads make the next ones meanwhile):
     /// its name, its place in `slab` and its device bytes. `slab` is the
     /// buffer the plan is bound to, or the part of it for the weights. `readout` is the
     /// target's readout matrix ([`readout`]), needed only with a draft
@@ -294,6 +303,7 @@ impl Checkpoint {
     /// ([`DraftPlan::cleared`]).
     pub fn stream(
         &self,
+        files: &SafetensorsStore,
         plan: &DraftPlan,
         spec: &ModelSpec,
         readout: Option<&[u8]>,
@@ -307,7 +317,7 @@ impl Checkpoint {
             tensors: 0,
             bytes: 0,
         };
-        let from = self.sources()?;
+        let from = self.sources(files);
         let weights: Vec<_> = plan.weights().collect();
         in_order(
             &weights,

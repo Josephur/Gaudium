@@ -11,8 +11,9 @@ use super::graphs::{
 };
 use super::mtp::{build_q4_mtp_ctx_graph, build_q4_spec_mtp_step_graph_with};
 use super::{classify, BufKind};
-use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
-use crate::engine::qwen3::KV_CHUNK;
+use crate::engine::shared::drafts::dflash2;
+use crate::engine::shared::drafts::dflash2::DFlash2Cfg;
+use crate::engine::shared::kv::KV_CHUNK;
 use crate::live_profile::{Kind, Traffic, TrafficRules};
 use crate::model_spec::ModelSpec;
 use crate::synapse::graph::GraphBuilder;

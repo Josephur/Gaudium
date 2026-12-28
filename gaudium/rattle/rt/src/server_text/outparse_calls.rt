@@ -1,0 +1,325 @@
+//! The next step of a reader of tool calls: what the text of a block says from here on, as `server/outparse/steps.rs`.
+//! The caller keeps the state and writes the JSON.
+#![dialect(Rust)]
+use super::outparse_stop::{scan, Few, NONE};
+use super::{before, blanks, cut, find, from, is_ws, place};
+
+const FN_OPEN: &[u8] = b"<function=";
+const FN_CLOSE: &[u8] = b"</function>";
+const P_OPEN: &[u8] = b"<parameter=";
+const P_CLOSE: &[u8] = b"</parameter>";
+
+/// Longer than any name of a tool.
+const LONG_NAME: usize = 256;
+
+/// What to do, with `n` bytes from `at` on, before the first `cut` bytes go.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Step {
+    act: u8,
+    at: usize,
+    n: usize,
+    cut: usize,
+}
+
+// as `Act` of the Rust side
+const WAIT: u8 = 0;
+const ABANDON: u8 = 1;
+const SKIP: u8 = 2;
+const NAME: u8 = 3;
+const KEY: u8 = 4;
+const PART: u8 = 5;
+const END: u8 = 6;
+const CLOSE: u8 = 7;
+const OBJECT: u8 = 8;
+const FUNCTION: u8 = 9;
+const PARAMETER: u8 = 10;
+const ARGS_END: u8 = 11;
+const POP: u8 = 12;
+const STRING: u8 = 13;
+const OPEN: u8 = 14;
+const NULL: u8 = 15;
+const SCALAR: u8 = 16;
+const COMMA: u8 = 17;
+const NO_ARGS: u8 = 18;
+
+fn step(act: u8, cut: usize) -> Step {
+    Step { act, at: 0, n: 0, cut }
+}
+
+/// The text before `n`, and then the first `cut` bytes go.
+fn text(act: u8, n: usize, cut: usize) -> Step {
+    Step { act, at: 0, n, cut }
+}
+
+/// Up to the closing tag nothing counts.
+fn to_close(tb: &[u8], close: &[u8]) -> Step {
+    let f = scan(tb, &Few(close, close, close));
+    if f.which == NONE { step(WAIT, f.at) } else { step(CLOSE, f.at.saturating_add(close.len())) }
+}
+
+/// `<function=NAME><parameter=P>VALUE</parameter>...</function>`, or a JSON object, up to `close`. `state` is `Ts`.
+// TODO(rusty-bends-overhaul): `at + n` and `cut` lie in the text, between two characters.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reply_params(tb: &[u8], state: u8, last: bool, close: &[u8], out: &mut Step) {
+    *out = match state {
+        // the block begins
+        0 => {
+            let k = blanks(tb);
+            let rest = from(tb, k);
+            if rest.is_empty() {
+                step(WAIT, k)
+            } else if rest.starts_with(b"{") {
+                step(OBJECT, k)
+            } else if rest.starts_with(FN_OPEN) {
+                step(FUNCTION, k.saturating_add(FN_OPEN.len()))
+            } else if FN_OPEN.starts_with(rest) {
+                step(WAIT, k)
+            } else {
+                step(ABANDON, k)
+            }
+        }
+        // the name of the function
+        1 => match place(tb, b'>') {
+            None => step(WAIT, 0),
+            Some(p) => {
+                let mut n = p;
+                while n > 0 && is_ws(before(tb, n)) {
+                    n -= 1;
+                }
+                if n == 0 { step(ABANDON, 0) } else { text(NAME, n, p.saturating_add(1)) }
+            }
+        },
+        // between the parameters
+        2 => {
+            let f = scan(tb, &Few(P_OPEN, FN_CLOSE, close));
+            match f.which {
+                0 => step(PARAMETER, f.at.saturating_add(P_OPEN.len())),
+                1 => step(ARGS_END, f.at.saturating_add(FN_CLOSE.len())),
+                // a closing tool tag without `</function>` is left for what follows the function
+                2 => step(ARGS_END, f.at),
+                _ => step(WAIT, f.at),
+            }
+        }
+        // the name of a parameter
+        3 => match place(tb, b'>') {
+            None => step(WAIT, 0),
+            Some(p) => text(KEY, p, p.saturating_add(1)),
+        },
+        // its value, which ends at `</parameter>`, or missing that at `</function>` or the closing tool tag
+        4 => {
+            let f = scan(tb, &Few(P_CLOSE, FN_CLOSE, close));
+            match f.which {
+                0 => text(END, f.at, f.at.saturating_add(P_CLOSE.len())),
+                NONE => text(PART, f.at, f.at),
+                _ => text(END, f.at, f.at),
+            }
+        }
+        // behind `</function>`: another function, or up to the closing tag nothing
+        5 => {
+            let f = scan(tb, &Few(close, FN_OPEN, FN_OPEN));
+            match f.which {
+                0 => step(CLOSE, f.at.saturating_add(close.len())),
+                NONE => step(WAIT, f.at),
+                _ => step(FUNCTION, f.at.saturating_add(FN_OPEN.len())),
+            }
+        }
+        // the JSON object, read when its closing tag or the end of the reply is there
+        _ => match find(tb, close) {
+            Some(p) => text(OBJECT, p, p.saturating_add(close.len())),
+            None if last => text(OBJECT, tb.len(), tb.len()),
+            None => step(WAIT, 0),
+        },
+    };
+}
+
+/// How long the character is that begins with this byte.
+fn width(c: u8) -> usize {
+    match c {
+        0..=0xBF => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        _ => 4,
+    }
+}
+
+/// `NAME{key:value,...}` up to `close`, with strings between `open_str` and `close_str`. `state` is `Cs`, and
+/// `in_array` says what the innermost open container is.
+// TODO(rusty-bends-overhaul): `at + n` and `cut` lie in the text, between two characters.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reply_call(tb: &[u8], state: u8, in_array: bool, last: bool, open_str: &[u8], close_str: &[u8], close: &[u8], out: &mut Step) {
+    let k = blanks(tb);
+    let rest = from(tb, k);
+    let c = rest.first().copied();
+    // the text may still become the beginning of a string
+    let maybe_string = !last && rest.len() < open_str.len() && open_str.starts_with(rest);
+    *out = match state {
+        // the name of the function
+        0 => {
+            let mut n = 0;
+            while n < tb.len() && (tb[n].is_ascii_alphanumeric() || tb[n] == b'_') {
+                n += 1;
+            }
+            if n >= tb.len() {
+                step(if last || n > LONG_NAME { ABANDON } else { WAIT }, 0)
+            } else if n == 0 || tb[n] != b'{' {
+                step(ABANDON, 0)
+            } else {
+                text(NAME, n, n + 1)
+            }
+        }
+        // a key, bare or as a string, or the end of the object
+        1 => match c {
+            None => step(WAIT, k),
+            Some(b'}') => step(POP, k.saturating_add(1)),
+            Some(b',') => step(SKIP, k.saturating_add(1)),
+            _ if rest.starts_with(open_str) => string_key(tb, k, open_str, close_str),
+            _ if maybe_string => step(WAIT, k),
+            _ => bare_key(rest, k),
+        },
+        // a value: a string, an object, an array or a bare scalar
+        2 => match c {
+            None => step(WAIT, k),
+            Some(b']') if in_array => step(POP, k.saturating_add(1)),
+            Some(b',') if in_array => step(SKIP, k.saturating_add(1)),
+            _ if maybe_string => step(WAIT, k),
+            _ if rest.starts_with(open_str) => step(STRING, k.saturating_add(open_str.len())),
+            Some(b'{' | b'[') => Step { act: OPEN, at: k, n: 1, cut: k.saturating_add(1) },
+            // a key without a value
+            Some(b'}') => step(NULL, k),
+            _ => step(SCALAR, k),
+        },
+        // in a string
+        3 => {
+            let f = scan(tb, &Few(close_str, close_str, close_str));
+            if f.which == NONE { text(PART, f.at, f.at) } else { text(END, f.at, f.at.saturating_add(close_str.len())) }
+        }
+        // in a scalar
+        4 => {
+            let mut n = 0;
+            while n < tb.len() && !matches!(tb[n], b',' | b'}' | b']') {
+                n += 1;
+            }
+            text(if n < tb.len() { END } else { PART }, n, n)
+        }
+        // behind a value: a comma or the end of the container; anything else is dropped
+        5 => match c {
+            None => step(WAIT, k),
+            Some(b',') => step(COMMA, k.saturating_add(1)),
+            Some(b'}' | b']') => step(POP, k.saturating_add(1)),
+            Some(c) => step(SKIP, k.saturating_add(width(c)).min(tb.len())),
+        },
+        _ => to_close(tb, close),
+    };
+}
+
+/// A key between the marks of a string, behind `k` bytes of white space. Without a colon behind it, it is none.
+fn string_key(tb: &[u8], k: usize, open_str: &[u8], close_str: &[u8]) -> Step {
+    let at = k.saturating_add(open_str.len());
+    let n = match find(from(tb, at), close_str) {
+        Some(n) => n,
+        None if close_str.is_empty() => 0,
+        None => return step(WAIT, k),
+    };
+    let after = at.saturating_add(n).saturating_add(close_str.len());
+    let colon = after.saturating_add(blanks(from(tb, after)));
+    match tb.get(colon) {
+        None => step(WAIT, k),
+        Some(b':') => Step { act: KEY, at, n, cut: colon.saturating_add(1) },
+        _ => step(SKIP, after),
+    }
+}
+
+/// A key up to its colon, in the text behind `k` bytes of white space. Text without one before the end is dropped.
+fn bare_key(rest: &[u8], k: usize) -> Step {
+    let mut p = 0;
+    while p < rest.len() && rest[p] != b':' && rest[p] != b'}' {
+        p += 1;
+    }
+    if p >= rest.len() {
+        return step(WAIT, k);
+    }
+    if rest[p] == b'}' {
+        return step(SKIP, k.saturating_add(p));
+    }
+    let mut n = p;
+    while n > 0 && is_ws(before(rest, n)) {
+        n -= 1;
+    }
+    Step { act: KEY, at: k, n, cut: k.saturating_add(p).saturating_add(1) }
+}
+
+/// Where the reader is in a JSON object: how deep, in a string, and behind a backslash there.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Balance {
+    depth: usize,
+    in_str: bool,
+    esc: bool,
+}
+
+/// `NAME[ARGS]{...}`: the name up to `sep`, and then (`json`) the object up to the brace that closes it.
+// TODO(rusty-bends-overhaul): END is the brace that closes the first one, with none in a string counted.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reply_args(tb: &[u8], json: bool, last: bool, sep: &[u8], b: &mut Balance, out: &mut Step) {
+    if !json {
+        *out = args_name(tb, last, sep);
+        return;
+    }
+    let k = if b.depth == 0 { blanks(tb) } else { 0 };
+    let rest = from(tb, k);
+    *out = match rest.first() {
+        None => step(WAIT, k),
+        // the header is out: a call without arguments, and what is left is text
+        Some(&c) if b.depth == 0 && c != b'{' => step(NO_ARGS, k),
+        _ => {
+            let (n, closed) = b.walk(rest);
+            Step { act: if closed { END } else { PART }, at: k, n, cut: k.saturating_add(n) }
+        }
+    };
+}
+
+impl Balance {
+    /// Reads up to the closing brace or the end, and gives how far and whether the brace was there.
+    fn walk(&mut self, text: &[u8]) -> (usize, bool) {
+        let (mut depth, mut in_str, mut esc) = (self.depth, self.in_str, self.esc);
+        let (mut n, mut closed) = (0, false);
+        while n < text.len() && !closed {
+            let c = text[n];
+            n += 1;
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if c == b'\\' {
+                    esc = true;
+                } else if c == b'"' {
+                    in_str = false;
+                }
+            } else if c == b'"' {
+                in_str = true;
+            } else if c == b'{' {
+                depth = depth.saturating_add(1);
+            } else if c == b'}' {
+                depth = depth.saturating_sub(1);
+                closed = depth == 0;
+            }
+        }
+        *self = Balance { depth, in_str, esc };
+        (n, closed)
+    }
+}
+
+fn args_name(tb: &[u8], last: bool, sep: &[u8]) -> Step {
+    let line_end = |t: &[u8]| t.iter().any(|&c| c == b'\n' || c == b'\r');
+    let Some(p) = find(tb, sep) else {
+        return step(if last || tb.len() > LONG_NAME || line_end(tb) { ABANDON } else { WAIT }, 0);
+    };
+    let Ok(name) = std::str::from_utf8(cut(tb, 0, p)) else { return step(ABANDON, 0) };
+    let after = name.trim_start();
+    let at = name.len().saturating_sub(after.len());
+    let name = after.trim_end();
+    if name.is_empty() || line_end(name.as_bytes()) {
+        return step(ABANDON, 0);
+    }
+    Step { act: NAME, at, n: name.len(), cut: p.saturating_add(sep.len()) }
+}

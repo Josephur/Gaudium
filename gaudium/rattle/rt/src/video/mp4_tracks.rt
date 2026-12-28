@@ -1,0 +1,672 @@
+//! MP4 / ISOBMFF primary video track and sample-table (`stsz`, `stts`, `ctts`, `stss`,
+//! `stco`/`co64`, `stsc`) demuxer in `#![never_panics]` Rattle. Zero intermediate allocations:
+//! validates every table in place and streams directly into caller-owned `params_out` and
+//! `samples_out`.
+#![dialect(Rust)]
+
+use super::mp4_boxes::{
+    find_first_box_validated, next_box, parse_mdhd, parse_orientation, parse_stsd_video,
+    trunc_box, validate_container,
+};
+use super::{
+    empty_info, err_info, read_u32_be, read_u64_be, ParamSpan, Span, VideoSample, VideoTrackInfo,
+    ERR_MP4_CHUNKS_SHORT, ERR_MP4_CO64_TABLE_TRUNC, ERR_MP4_CO64_TRUNC, ERR_MP4_CTTS_OVERFLOW,
+    ERR_MP4_CTTS_TABLE_TRUNC, ERR_MP4_CTTS_TRUNC, ERR_MP4_DTS_OVERFLOW, ERR_MP4_HDLR_SHORT,
+    ERR_MP4_MISSING_HDLR, ERR_MP4_MISSING_MDHD, ERR_MP4_MISSING_MINF, ERR_MP4_MISSING_MOOV,
+    ERR_MP4_MISSING_STBL, ERR_MP4_MISSING_STCO, ERR_MP4_MISSING_STSC, ERR_MP4_MISSING_STSD,
+    ERR_MP4_MISSING_STSZ, ERR_MP4_MISSING_STTS, ERR_MP4_SAMPLES_EXCEED_FILE,
+    ERR_MP4_STCO_TABLE_TRUNC, ERR_MP4_STCO_TRUNC, ERR_MP4_STSC_BAD_COUNT,
+    ERR_MP4_STSC_TABLE_TRUNC, ERR_MP4_STSC_TRUNC, ERR_MP4_STSC_ZERO_CHUNK,
+    ERR_MP4_STSS_TABLE_TRUNC, ERR_MP4_STSS_TRUNC, ERR_MP4_STSZ_TABLE_TRUNC, ERR_MP4_STSZ_TRUNC,
+    ERR_MP4_STTS_FEWER, ERR_MP4_STTS_OVERFLOW, ERR_MP4_STTS_TABLE_TRUNC, ERR_MP4_STTS_TRUNC,
+    ERR_MP4_TOO_MANY_PARAMS, ERR_NO_VIDEO_TRACK, ERR_SAMPLE_LIMIT_EXCEEDED,
+    ERR_SAMPLE_OUT_OF_BOUNDS, ERR_UNSUPPORTED_CODEC, MAX_PARAMETER_SETS, MAX_SAMPLE_COUNT,
+    STATUS_NEED_ROOM, STATUS_OK,
+};
+
+#[inline(always)]
+fn sample_limit_err(count: usize) -> VideoTrackInfo {
+    let mut info = err_info(ERR_SAMPLE_LIMIT_EXCEEDED);
+    info.err_index = count;
+    info
+}
+
+#[inline(always)]
+fn sample_oob_err(index: usize, offset: usize, size: usize) -> VideoTrackInfo {
+    let mut info = err_info(ERR_SAMPLE_OUT_OF_BOUNDS);
+    info.err_index = index;
+    info.err_offset = offset;
+    info.err_size = size as u64;
+    info
+}
+
+/// Validates `stsz` and verifies that sum(size.max(1)) <= file.len().
+/// Returns `(sample_size, sample_count)`.
+fn validate_stsz(file: &[u8], stsz: Span) -> Result<(usize, usize), VideoTrackInfo> {
+    if stsz.offset > file.len() || stsz.len > file.len() - stsz.offset || stsz.len < 12 {
+        return Err(err_info(ERR_MP4_STSZ_TRUNC));
+    }
+    let sample_size = read_u32_be(file, stsz.offset + 4).unwrap_or(0) as usize;
+    let sample_count = read_u32_be(file, stsz.offset + 8).unwrap_or(0) as usize;
+    if sample_count > MAX_SAMPLE_COUNT {
+        return Err(sample_limit_err(sample_count));
+    }
+    if sample_size == 0 {
+        let table_bytes = sample_count.saturating_mul(4);
+        if stsz.len - 12 < table_bytes {
+            return Err(err_info(ERR_MP4_STSZ_TABLE_TRUNC));
+        }
+    }
+    // Verify total named bytes <= file.len() (empty sample counts as 1 byte).
+    let named = if sample_size != 0 {
+        sample_count.saturating_mul(sample_size)
+    } else {
+        let mut sum = 0usize;
+        let table_start = stsz.offset + 12;
+        let table_end = table_start + sample_count * 4;
+        let mut p = table_start;
+        while p <= table_end && table_end - p >= 4 && table_end <= file.len() {
+            let sz = u32::from_be_bytes([file[p], file[p + 1], file[p + 2], file[p + 3]]) as usize;
+            sum = sum.saturating_add(if sz == 0 { 1usize } else { sz });
+            p += 4;
+        }
+        sum
+    };
+    if named > file.len() {
+        return Err(err_info(ERR_MP4_SAMPLES_EXCEED_FILE));
+    }
+    Ok((sample_size, sample_count))
+}
+
+#[inline(always)]
+fn stsz_size(file: &[u8], stsz: Span, const_size: usize, index: usize) -> usize {
+    if const_size != 0 {
+        const_size
+    } else {
+        let off = stsz.offset.saturating_add(12).saturating_add(index.saturating_mul(4));
+        read_u32_be(file, off).unwrap_or(0) as usize
+    }
+}
+
+/// Validates `stts` table bounds, overflow, `MAX_SAMPLE_COUNT`, and total >= `expected_samples`.
+/// Returns `entry_count`.
+fn validate_stts(file: &[u8], stts: Span, expected_samples: usize) -> Result<usize, VideoTrackInfo> {
+    if stts.offset > file.len() || stts.len > file.len() - stts.offset || stts.len < 8 {
+        return Err(err_info(ERR_MP4_STTS_TRUNC));
+    }
+    let entry_count = read_u32_be(file, stts.offset + 4).unwrap_or(0) as usize;
+    if entry_count > (usize::MAX - 8) / 8 {
+        return Err(err_info(ERR_MP4_STTS_OVERFLOW));
+    }
+    if stts.len - 8 < entry_count * 8 {
+        return Err(err_info(ERR_MP4_STTS_TABLE_TRUNC));
+    }
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i < entry_count {
+        let count = read_u32_be(file, stts.offset + 8 + i * 8).unwrap_or(0) as usize;
+        let next = total.saturating_add(count);
+        if next > MAX_SAMPLE_COUNT {
+            return Err(sample_limit_err(next));
+        }
+        total = next;
+        i += 1;
+    }
+    if total < expected_samples {
+        return Err(err_info(ERR_MP4_STTS_FEWER));
+    }
+    Ok(entry_count)
+}
+
+/// Validates `ctts` table bounds, overflow, and `MAX_SAMPLE_COUNT`. Returns `(version, entry_count)`.
+fn validate_ctts(file: &[u8], ctts: Span) -> Result<(u8, usize), VideoTrackInfo> {
+    if ctts.offset > file.len() || ctts.len > file.len() - ctts.offset || ctts.len < 8 {
+        return Err(err_info(ERR_MP4_CTTS_TRUNC));
+    }
+    let version = file[ctts.offset];
+    let entry_count = read_u32_be(file, ctts.offset + 4).unwrap_or(0) as usize;
+    if entry_count > (usize::MAX - 8) / 8 {
+        return Err(err_info(ERR_MP4_CTTS_OVERFLOW));
+    }
+    if ctts.len - 8 < entry_count * 8 {
+        return Err(err_info(ERR_MP4_CTTS_TABLE_TRUNC));
+    }
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i < entry_count {
+        let count = read_u32_be(file, ctts.offset + 8 + i * 8).unwrap_or(0) as usize;
+        let next = total.saturating_add(count);
+        if next > MAX_SAMPLE_COUNT {
+            return Err(sample_limit_err(next));
+        }
+        total = next;
+        i += 1;
+    }
+    Ok((version, entry_count))
+}
+
+/// Validates `stss` and returns `(entry_count, is_sorted)`.
+fn validate_stss(file: &[u8], stss: Span) -> Result<(usize, bool), VideoTrackInfo> {
+    if stss.offset > file.len() || stss.len > file.len() - stss.offset || stss.len < 8 {
+        return Err(err_info(ERR_MP4_STSS_TRUNC));
+    }
+    let entry_count = read_u32_be(file, stss.offset + 4).unwrap_or(0) as usize;
+    if entry_count > MAX_SAMPLE_COUNT {
+        return Err(sample_limit_err(entry_count));
+    }
+    if stss.len - 8 < entry_count * 4 {
+        return Err(err_info(ERR_MP4_STSS_TABLE_TRUNC));
+    }
+    let table_start = stss.offset + 8;
+    let table_end = table_start + entry_count * 4;
+    let mut sorted = true;
+    let mut prev = 0u32;
+    let mut p = table_start;
+    while p <= table_end && table_end - p >= 4 && table_end <= file.len() {
+        let cur = u32::from_be_bytes([file[p], file[p + 1], file[p + 2], file[p + 3]]);
+        if cur < prev {
+            sorted = false;
+            break;
+        }
+        prev = cur;
+        p += 4;
+    }
+    Ok((entry_count, sorted))
+}
+
+/// Exact Rust `slice::binary_search` over big-endian `u32` sync-sample numbers in `stss`.
+fn stss_contains(file: &[u8], stss: Span, count: usize, needle: u32) -> bool {
+    if count == 0 {
+        return false;
+    }
+    let base_off = stss.offset.saturating_add(8);
+    let mut size = count;
+    let mut base = 0usize;
+    while size > 1 {
+        let half = size / 2;
+        let mid = base.saturating_add(half);
+        let v = read_u32_be(file, base_off.saturating_add(mid.saturating_mul(4))).unwrap_or(0);
+        if v <= needle {
+            base = mid;
+        }
+        size -= half;
+    }
+    let v = read_u32_be(file, base_off.saturating_add(base.saturating_mul(4))).unwrap_or(0);
+    v == needle
+}
+
+/// Validates `stco` (`is_co64 == false`) or `co64` (`is_co64 == true`), returning `chunk_count`.
+fn validate_chunk_offsets(file: &[u8], span: Span, is_co64: bool) -> Result<usize, VideoTrackInfo> {
+    if span.offset > file.len() || span.len > file.len() - span.offset || span.len < 8 {
+        return Err(err_info(if is_co64 { ERR_MP4_CO64_TRUNC } else { ERR_MP4_STCO_TRUNC }));
+    }
+    let count = read_u32_be(file, span.offset + 4).unwrap_or(0) as usize;
+    if count > MAX_SAMPLE_COUNT {
+        return Err(sample_limit_err(count));
+    }
+    let each = if is_co64 { 8usize } else { 4usize };
+    if span.len - 8 < count * each {
+        return Err(err_info(if is_co64 { ERR_MP4_CO64_TABLE_TRUNC } else { ERR_MP4_STCO_TABLE_TRUNC }));
+    }
+    Ok(count)
+}
+
+/// Validates `stsc` and returns `entry_count`.
+fn validate_stsc(file: &[u8], stsc: Span) -> Result<usize, VideoTrackInfo> {
+    if stsc.offset > file.len() || stsc.len > file.len() - stsc.offset || stsc.len < 8 {
+        return Err(err_info(ERR_MP4_STSC_TRUNC));
+    }
+    let count = read_u32_be(file, stsc.offset + 4).unwrap_or(0) as usize;
+    if count == 0 || count > MAX_SAMPLE_COUNT {
+        return Err(err_info(ERR_MP4_STSC_BAD_COUNT));
+    }
+    if stsc.len - 8 < count * 12 {
+        return Err(err_info(ERR_MP4_STSC_TABLE_TRUNC));
+    }
+    let mut i = 0usize;
+    while i < count {
+        let first_chunk = read_u32_be(file, stsc.offset + 8 + i * 12).unwrap_or(0);
+        if first_chunk == 0 {
+            return Err(err_info(ERR_MP4_STSC_ZERO_CHUNK));
+        }
+        i += 1;
+    }
+    Ok(count)
+}
+
+#[inline(always)]
+fn stts_next(file: &[u8], stts: Span, entry_count: usize, idx: &mut usize, rem: &mut usize, cur: &mut u32) -> u32 {
+    while *rem == 0 && *idx < entry_count {
+        let base = stts.offset.saturating_add(8).saturating_add((*idx).saturating_mul(8));
+        *rem = read_u32_be(file, base).unwrap_or(0) as usize;
+        *cur = read_u32_be(file, base.saturating_add(4)).unwrap_or(0);
+        *idx += 1;
+    }
+    if *rem > 0 {
+        *rem -= 1;
+        *cur
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+fn ctts_next(
+    file: &[u8],
+    ctts: Span,
+    version: u8,
+    entry_count: usize,
+    idx: &mut usize,
+    rem: &mut usize,
+    cur: &mut i64,
+) -> i64 {
+    while *rem == 0 && *idx < entry_count {
+        let base = ctts.offset.saturating_add(8).saturating_add((*idx).saturating_mul(8));
+        *rem = read_u32_be(file, base).unwrap_or(0) as usize;
+        let raw = read_u32_be(file, base.saturating_add(4)).unwrap_or(0);
+        *cur = if version == 0 { raw as i64 } else { (raw as i32) as i64 };
+        *idx += 1;
+    }
+    if *rem > 0 {
+        *rem -= 1;
+        *cur
+    } else {
+        0
+    }
+}
+
+struct StblBoxes {
+    stsd: Option<Span>,
+    stsz: Option<Span>,
+    stts: Option<Span>,
+    ctts: Option<Span>,
+    stss: Option<Span>,
+    stco: Option<Span>,
+    co64: Option<Span>,
+    stsc: Option<Span>,
+}
+
+fn scan_stbl(file: &[u8], start: usize, end: usize) -> Result<StblBoxes, VideoTrackInfo> {
+    let mut out = StblBoxes {
+        stsd: None,
+        stsz: None,
+        stts: None,
+        ctts: None,
+        stss: None,
+        stco: None,
+        co64: None,
+        stsc: None,
+    };
+    let mut pos = start;
+    while pos < end {
+        let bx = next_box(file, start, end, pos)?;
+        let sp = Span { offset: bx.payload_start, len: bx.payload_end.saturating_sub(bx.payload_start) };
+        if bx.kind == *b"stsd" && out.stsd.is_none() {
+            out.stsd = Some(sp);
+        } else if bx.kind == *b"stsz" && out.stsz.is_none() {
+            out.stsz = Some(sp);
+        } else if bx.kind == *b"stts" && out.stts.is_none() {
+            out.stts = Some(sp);
+        } else if bx.kind == *b"ctts" && out.ctts.is_none() {
+            out.ctts = Some(sp);
+        } else if bx.kind == *b"stss" && out.stss.is_none() {
+            out.stss = Some(sp);
+        } else if bx.kind == *b"stco" && out.stco.is_none() {
+            out.stco = Some(sp);
+        } else if bx.kind == *b"co64" && out.co64.is_none() {
+            out.co64 = Some(sp);
+        } else if bx.kind == *b"stsc" && out.stsc.is_none() {
+            out.stsc = Some(sp);
+        }
+        if bx.box_end <= pos {
+            return Err(trunc_box(bx.kind, pos.saturating_sub(start)));
+        }
+        pos = bx.box_end;
+    }
+    Ok(out)
+}
+
+fn parse_trak(
+    file: &[u8],
+    trak_start: usize,
+    trak_end: usize,
+    params_out: &mut [ParamSpan],
+    samples_out: &mut [VideoSample],
+) -> Result<Option<VideoTrackInfo>, VideoTrackInfo> {
+    let mut mdia: Option<Span> = None;
+    let mut tkhd: Option<Span> = None;
+    let mut pos = trak_start;
+    while pos < trak_end {
+        let bx = next_box(file, trak_start, trak_end, pos)?;
+        let sp = Span { offset: bx.payload_start, len: bx.payload_end.saturating_sub(bx.payload_start) };
+        if bx.kind == *b"mdia" && mdia.is_none() {
+            mdia = Some(sp);
+        } else if bx.kind == *b"tkhd" && tkhd.is_none() {
+            tkhd = Some(sp);
+        }
+        if bx.box_end <= pos {
+            return Err(trunc_box(bx.kind, pos.saturating_sub(trak_start)));
+        }
+        pos = bx.box_end;
+    }
+    let Some(mdia) = mdia else { return Ok(None) };
+    if mdia.offset > file.len() || mdia.len > file.len() - mdia.offset {
+        return Ok(None);
+    }
+
+    let mut hdlr: Option<Span> = None;
+    let mut mdhd: Option<Span> = None;
+    let mut minf: Option<Span> = None;
+    let mdia_end = mdia.offset + mdia.len;
+    let mut mpos = mdia.offset;
+    while mpos < mdia_end {
+        let bx = next_box(file, mdia.offset, mdia_end, mpos)?;
+        let sp = Span { offset: bx.payload_start, len: bx.payload_end.saturating_sub(bx.payload_start) };
+        if bx.kind == *b"hdlr" && hdlr.is_none() {
+            hdlr = Some(sp);
+        } else if bx.kind == *b"mdhd" && mdhd.is_none() {
+            mdhd = Some(sp);
+        } else if bx.kind == *b"minf" && minf.is_none() {
+            minf = Some(sp);
+        }
+        if bx.box_end <= mpos {
+            return Err(trunc_box(bx.kind, mpos.saturating_sub(mdia.offset)));
+        }
+        mpos = bx.box_end;
+    }
+    let Some(hdlr) = hdlr else { return Err(err_info(ERR_MP4_MISSING_HDLR)) };
+    if hdlr.len < 12 || hdlr.offset > file.len() || file.len() - hdlr.offset < 12 {
+        return Err(err_info(ERR_MP4_HDLR_SHORT));
+    }
+    if file[hdlr.offset + 8] != b'v'
+        || file[hdlr.offset + 9] != b'i'
+        || file[hdlr.offset + 10] != b'd'
+        || file[hdlr.offset + 11] != b'e'
+    {
+        return Ok(None);
+    }
+
+    let Some(mdhd) = mdhd else { return Err(err_info(ERR_MP4_MISSING_MDHD)) };
+    let (timescale, mdhd_dur) = parse_mdhd(file, mdhd.offset, mdhd.len)?;
+
+    let Some(minf) = minf else { return Err(err_info(ERR_MP4_MISSING_MINF)) };
+    if minf.offset > file.len() || minf.len > file.len() - minf.offset {
+        return Err(err_info(ERR_MP4_MISSING_STBL));
+    }
+    let Some(stbl) = find_first_box_validated(file, minf.offset, minf.offset + minf.len, *b"stbl")? else {
+        return Err(err_info(ERR_MP4_MISSING_STBL));
+    };
+    if stbl.offset > file.len() || stbl.len > file.len() - stbl.offset {
+        return Err(err_info(ERR_MP4_MISSING_STSD));
+    }
+    let boxes = scan_stbl(file, stbl.offset, stbl.offset + stbl.len)?;
+
+    let Some(stsd) = boxes.stsd else { return Err(err_info(ERR_MP4_MISSING_STSD)) };
+    let stsd_info = parse_stsd_video(file, stsd.offset, stsd.len, params_out)?;
+
+    let Some(stsz) = boxes.stsz else { return Err(err_info(ERR_MP4_MISSING_STSZ)) };
+    let (const_size, sample_count) = validate_stsz(file, stsz)?;
+    if stsd_info.total_param_bytes > MAX_PARAMETER_SETS {
+        return Err(err_info(ERR_MP4_TOO_MANY_PARAMS));
+    }
+
+    let Some(stts) = boxes.stts else { return Err(err_info(ERR_MP4_MISSING_STTS)) };
+    let stts_count = validate_stts(file, stts, sample_count)?;
+
+    let (has_ctts, ctts_span, ctts_ver, ctts_count) = match boxes.ctts {
+        Some(sp) => {
+            let (v, c) = validate_ctts(file, sp)?;
+            (true, sp, v, c)
+        }
+        None => (false, Span { offset: 0, len: 0 }, 0, 0),
+    };
+
+    let (has_stss, stss_span, stss_count, stss_sorted) = match boxes.stss {
+        Some(sp) => {
+            let (c, sorted) = validate_stss(file, sp)?;
+            (true, sp, c, sorted)
+        }
+        None => (false, Span { offset: 0, len: 0 }, 0, true),
+    };
+
+    let (is_co64, chunk_span) = match boxes.stco {
+        Some(sp) => (false, sp),
+        None => match boxes.co64 {
+            Some(sp) => (true, sp),
+            None => return Err(err_info(ERR_MP4_MISSING_STCO)),
+        },
+    };
+    let chunk_count = validate_chunk_offsets(file, chunk_span, is_co64)?;
+
+    let Some(stsc) = boxes.stsc else { return Err(err_info(ERR_MP4_MISSING_STSC)) };
+    let stsc_count = validate_stsc(file, stsc)?;
+    if stsc_count == 0 {
+        return Err(err_info(ERR_MP4_STSC_BAD_COUNT));
+    }
+    let stsc_last = stsc_count - 1;
+
+    // Fused chunk-to-sample offset walk + DTS/PTS/keyframe emission.
+    // Defer `ERR_MP4_DTS_OVERFLOW` until all sample offsets and chunk counts are validated so
+    // error precedence matches Rust's `compute_sample_offsets` followed by the DTS loop.
+    let mut sample_idx = 0usize;
+    let mut stsc_idx = 0usize;
+    let mut stts_i = 0usize;
+    let mut stts_rem = 0usize;
+    let mut stts_cur = 0u32;
+    let mut ctts_i = 0usize;
+    let mut ctts_rem = 0usize;
+    let mut ctts_cur = 0i64;
+    let mut stss_cursor = 0usize;
+    let mut stss_next_val = if has_stss && stss_sorted && stss_count > 0 {
+        read_u32_be(file, stss_span.offset.saturating_add(8)).unwrap_or(0)
+    } else {
+        0
+    };
+    let mut stsz_pos = stsz.offset.saturating_add(12);
+    let stsz_end = if const_size == 0 {
+        stsz_pos.saturating_add(sample_count.saturating_mul(4))
+    } else {
+        stsz_pos
+    };
+    let mut dts = 0u64;
+    let mut dts_overflow = false;
+
+    let mut chunk_zero = 0usize;
+    while chunk_zero < chunk_count && sample_idx < sample_count {
+        let chunk_one = (chunk_zero as u32).saturating_add(1);
+        while stsc_idx < stsc_last {
+            let next_fc = read_u32_be(file, stsc.offset.saturating_add(8).saturating_add((stsc_idx + 1).saturating_mul(12))).unwrap_or(u32::MAX);
+            if chunk_one >= next_fc {
+                stsc_idx += 1;
+            } else {
+                break;
+            }
+        }
+        let spc = read_u32_be(file, stsc.offset.saturating_add(12).saturating_add(stsc_idx.saturating_mul(12))).unwrap_or(0) as usize;
+        let chunk_off_u64 = if is_co64 {
+            read_u64_be(file, chunk_span.offset.saturating_add(8).saturating_add(chunk_zero.saturating_mul(8))).unwrap_or(0)
+        } else {
+            read_u32_be(file, chunk_span.offset.saturating_add(8).saturating_add(chunk_zero.saturating_mul(4))).unwrap_or(0) as u64
+        };
+        if chunk_off_u64 > usize::MAX as u64 {
+            let sz = stsz_size(file, stsz, const_size, sample_idx);
+            return Err(sample_oob_err(sample_idx, usize::MAX, sz));
+        }
+        let mut cursor = chunk_off_u64 as usize;
+        let mut s = 0usize;
+        while s < spc && sample_idx < sample_count {
+            let sz = if const_size != 0 {
+                const_size
+            } else if stsz_pos <= file.len() && file.len() - stsz_pos >= 4 && stsz_pos < stsz_end {
+                let v = u32::from_be_bytes([file[stsz_pos], file[stsz_pos + 1], file[stsz_pos + 2], file[stsz_pos + 3]]) as usize;
+                stsz_pos += 4;
+                v
+            } else {
+                0
+            };
+            if cursor > file.len() || sz > file.len() - cursor {
+                return Err(sample_oob_err(sample_idx, cursor, sz));
+            }
+            let end = cursor + sz;
+            let dur = if stts_rem > 0 {
+                stts_rem -= 1;
+                stts_cur
+            } else {
+                stts_next(file, stts, stts_count, &mut stts_i, &mut stts_rem, &mut stts_cur)
+            };
+            let cts_off = if !has_ctts {
+                0
+            } else if ctts_rem > 0 {
+                ctts_rem -= 1;
+                ctts_cur
+            } else {
+                ctts_next(file, ctts_span, ctts_ver, ctts_count, &mut ctts_i, &mut ctts_rem, &mut ctts_cur)
+            };
+            let pts = if dts > i64::MAX as u64 {
+                dts_overflow = true;
+                i64::MAX
+            } else {
+                (dts as i64).saturating_add(cts_off)
+            };
+            let is_key = if !has_stss {
+                1u8
+            } else if stss_sorted {
+                let needle = (sample_idx as u32).saturating_add(1);
+                while stss_cursor < stss_count && stss_next_val < needle {
+                    stss_cursor += 1;
+                    if stss_cursor < stss_count {
+                        stss_next_val = read_u32_be(file, stss_span.offset.saturating_add(8).saturating_add(stss_cursor.saturating_mul(4))).unwrap_or(0);
+                    }
+                }
+                if stss_cursor < stss_count && stss_next_val == needle { 1u8 } else { 0u8 }
+            } else if stss_contains(file, stss_span, stss_count, (sample_idx as u32).saturating_add(1)) {
+                1u8
+            } else {
+                0u8
+            };
+            if sample_idx < samples_out.len() {
+                samples_out[sample_idx] = VideoSample {
+                    offset: cursor,
+                    size: sz,
+                    dts_ticks: dts,
+                    pts_ticks: pts,
+                    duration_ticks: dur,
+                    is_keyframe: is_key,
+                };
+            }
+            dts = dts.saturating_add(dur as u64);
+            cursor = end;
+            sample_idx += 1;
+            s += 1;
+        }
+        chunk_zero += 1;
+    }
+
+    if sample_idx < sample_count {
+        return Err(err_info(ERR_MP4_CHUNKS_SHORT));
+    }
+    if dts_overflow {
+        return Err(err_info(ERR_MP4_DTS_OVERFLOW));
+    }
+
+    let orientation = match tkhd {
+        Some(sp) => parse_orientation(file, sp.offset, sp.len),
+        None => 1,
+    };
+
+    let mut info = empty_info();
+    info.status = if stsd_info.n_params > params_out.len() || sample_count > samples_out.len() {
+        STATUS_NEED_ROOM
+    } else {
+        STATUS_OK
+    };
+    info.codec = stsd_info.codec;
+    info.fourcc = stsd_info.fourcc;
+    info.width = stsd_info.width;
+    info.height = stsd_info.height;
+    info.timescale = timescale;
+    info.duration_ticks = if mdhd_dur > 0 { mdhd_dur } else { dts };
+    info.nal_length_size = stsd_info.nal_length_size;
+    info.orientation = orientation;
+    info.n_params = stsd_info.n_params;
+    info.n_samples = sample_count;
+    Ok(Some(info))
+}
+
+/// Demuxes the primary video track of an MP4/ISOBMFF buffer into `params_out`, `samples_out`, and `out`.
+/// On `STATUS_NEED_ROOM`, `out.n_params` and `out.n_samples` report the exact counts required.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_mp4_demux(
+    file: &[u8],
+    params_out: &mut [ParamSpan],
+    samples_out: &mut [VideoSample],
+    out: &mut VideoTrackInfo,
+) {
+    let moov = match find_first_box_validated(file, 0, file.len(), *b"moov") {
+        Ok(Some(sp)) => sp,
+        Ok(None) => {
+            *out = err_info(ERR_MP4_MISSING_MOOV);
+            return;
+        }
+        Err(e) => {
+            *out = e;
+            return;
+        }
+    };
+    if moov.offset > file.len() || moov.len > file.len() - moov.offset {
+        *out = err_info(ERR_MP4_MISSING_MOOV);
+        return;
+    }
+    let moov_start = moov.offset;
+    let moov_end = moov_start + moov.len;
+    if let Err(e) = validate_container(file, moov_start, moov_end) {
+        *out = e;
+        return;
+    }
+
+    let mut has_unsupported = false;
+    let mut unsupported_cc = [0u8; 4];
+    let mut pos = moov_start;
+    while pos < moov_end {
+        let bx = match next_box(file, moov_start, moov_end, pos) {
+            Ok(b) => b,
+            Err(e) => {
+                *out = e;
+                return;
+            }
+        };
+        if bx.kind == *b"trak" {
+            match parse_trak(file, bx.payload_start, bx.payload_end, params_out, samples_out) {
+                Ok(Some(info)) => {
+                    *out = info;
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if e.err_code == ERR_UNSUPPORTED_CODEC {
+                        if !has_unsupported {
+                            has_unsupported = true;
+                            unsupported_cc = e.err_kind;
+                        }
+                    } else {
+                        *out = e;
+                        return;
+                    }
+                }
+            }
+        }
+        if bx.box_end <= pos {
+            *out = trunc_box(bx.kind, pos.saturating_sub(moov_start));
+            return;
+        }
+        pos = bx.box_end;
+    }
+
+    if has_unsupported {
+        let mut info = err_info(ERR_UNSUPPORTED_CODEC);
+        info.err_kind = unsupported_cc;
+        *out = info;
+    } else {
+        *out = err_info(ERR_NO_VIDEO_TRACK);
+    }
+}

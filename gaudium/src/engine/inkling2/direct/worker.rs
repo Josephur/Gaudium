@@ -31,8 +31,8 @@ use crate::engine::direct_steer::{self, SteerPlan, SteerStart};
 use crate::engine::insight::direct::link::Ask;
 use crate::engine::lane_media::{Fault, LaneImages};
 use crate::engine::mem_report::MemReport;
-use crate::engine::qwen3::prefix_cache::{ImageId, PrefixStats, Reuse};
-use crate::engine::qwen3::spec::{readout::SpecInfo, SpecConfig, SpecMethod, WidthPolicy};
+use crate::engine::shared::prefix_cache::{ImageId, PrefixStats, Reuse};
+use crate::engine::shared::spec::{SpecInfo, SpecConfig, SpecMethod, WidthPolicy};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::synapse::ffi::SynDataType;
 use crate::vision::{PreparedImage, VisionReport, VisionSpec};
@@ -223,7 +223,7 @@ pub fn serving_bytes(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
 
 /// Whether this process, a worker, was started on images that hold the readers of the step taps.
 pub(super) fn holds_readers() -> bool {
-    direct_owner::staged_profile().is_some_and(|root| crate::engine::qwen4::direct::nic_profile::holds_nic(&root))
+    direct_owner::staged_profile().is_some_and(|root| crate::engine::shared::nic_profile::holds_nic(&root))
 }
 
 /// One loaded model and its one lane.
@@ -285,7 +285,7 @@ fn served(a: &BatchLaneAdmit, max_ctx: u64, vocab: u64, counts: &[u64]) -> Reply
     if let Some(why) = crate::engine::direct_lanes::outside(&a.prompt, vocab as usize) {
         return Err(why);
     }
-    crate::engine::qwen4::direct::validate_sampler(&a.params)?;
+    crate::engine::shared::sampling::validate_sampler(&a.params)?;
     direct_batch_worker::request_widths(counts, &a.params)
 }
 

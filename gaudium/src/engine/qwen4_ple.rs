@@ -56,8 +56,9 @@ pub(crate) fn advise(_f: &File, _offset: u64, _len: u64, _advice: FileAdvice) {}
 
 use super::file_awake::FileAwake;
 use super::qwen4::ple_storage;
+use super::host_table::{self, Kept, Seen};
 use super::qwen4_ple_ram::{
-    PleActivity, PleIoPool, ResidentBacking, ResidentTable, TableKey, DEFAULT_CHUNK_BYTES,
+    GroupTable, InRam, PleActivity, PleIoPool, ResidentBacking, ResidentTable, TableKey, DEFAULT_CHUNK_BYTES,
 };
 pub use super::qwen4_ple_ram::PleLookupStats;
 use super::qwen4_ple_tier::{DirectRamPlan, PleTier};
@@ -306,12 +307,25 @@ pub(crate) fn tell_worker_ple<'a>(
     cfg: &'a crate::engine::EngineConfig,
     is_qwen4: bool,
 ) -> std::borrow::Cow<'a, crate::engine::EngineConfig> {
+    // (the cards of a group have their tables from the server, which shared the memory out)
+    if let (true, Some(share)) = (is_qwen4, cfg.card_at.as_ref().map(|seat| &seat.host)) {
+        crate::engine::direct_host::tell(cmd, cfg.host_cache.as_ref(), 0, cfg.beside());
+        if let Some(all) = share.prompts {
+            crate::engine::direct_host::give(cmd, all / cfg.beside());
+        }
+        crate::engine::host_table::tell(cmd, share);
+        if share.places.is_empty() {
+            let ple_tier = "nvme".parse().ok();
+            return std::borrow::Cow::Owned(crate::engine::EngineConfig { ple_tier, ..cfg.clone() });
+        }
+        return std::borrow::Cow::Borrowed(cfg);
+    }
     let ple_bytes = if is_qwen4 {
         direct_ple_requested_bytes(&cfg.model_dir, cfg.ple_tier)
     } else {
         0
     };
-    let ple_fits = crate::engine::direct_host::tell(cmd, cfg.host_cache.as_ref(), ple_bytes);
+    let ple_fits = crate::engine::direct_host::tell(cmd, cfg.host_cache.as_ref(), ple_bytes, cfg.beside());
     if is_qwen4 && ple_bytes > 0 && !ple_fits && cfg.ple_tier.unwrap_or_default().is_auto() {
         let mut owned = cfg.clone();
         owned.ple_tier = "nvme".parse().ok();
@@ -319,6 +333,14 @@ pub(crate) fn tell_worker_ple<'a>(
     } else {
         std::borrow::Cow::Borrowed(cfg)
     }
+}
+
+/// [`plan_direct_ple_dir`] for the load `cfg`, unless the server keeps the table for it and has planned it.
+pub(crate) fn plan_direct_ple(cfg: &crate::engine::EngineConfig) -> Result<(), String> {
+    if cfg.card_at.is_some() || !crate::engine::host_table::told().is_empty() {
+        return Ok(());
+    }
+    plan_direct_ple_dir(&cfg.model_dir, cfg.ple_tier, ple_storage::direct_prefix_reserve(cfg)).map(|_| ())
 }
 
 /// Validates `--ple-tier` for a Direct Qwen4 model directory before opening the card.
@@ -484,7 +506,7 @@ pub struct Qwen4Ple {
     awake: FileAwake,
     resident: Option<AnonMap>,
     /// Background-loaded chunked host-RAM table (Direct Qwen4), shared per checkpoint.
-    chunked: OnceLock<Arc<ResidentTable>>,
+    chunked: OnceLock<InRam>,
     /// Persistent parallel I/O thread pool for disk misses, created lazily on first miss.
     io_pool: OnceLock<PleIoPool>,
     activity: Arc<PleActivity>,
@@ -706,6 +728,7 @@ impl Qwen4Ple {
             ple_layer_index,
             total_rows: shard_rows * split_parts,
             row_width: head_dim * dtype.kept() as usize,
+            group: false,
         };
         Ok(Self {
             cfg: cfg.clone(),
@@ -867,6 +890,101 @@ impl Qwen4Ple {
         AnonMap::base_mapped_len(self.rows().checked_mul(self.kept_width() as u64)?)
     }
 
+    fn backing(&self, layer_label: usize, kept: Option<Arc<Kept>>) -> ResidentBacking {
+        ResidentBacking {
+            layer_label,
+            dtype: self.dtype,
+            head_dim: self.head_dim,
+            split_parts: self.split_parts,
+            shard_rows: self.shard_rows,
+            shards: self.shards.clone(),
+            files: Arc::clone(&self.files),
+            kept,
+        }
+    }
+
+    fn group_key(&self) -> TableKey {
+        TableKey { group: true, ..self.table_key.clone() }
+    }
+
+    /// Rows of a chunk of the table for several cards.
+    fn group_rows(&self) -> u64 {
+        // (tests have tables of a few rows)
+        let bytes = if cfg!(test) { 4096 } else { DEFAULT_CHUNK_BYTES };
+        (bytes / self.kept_width() as u64).max(1)
+    }
+
+    /// What this table holds, as every process that opens the checkpoint finds it.
+    // TODO(rusty-bends-overhaul): two checkpoints, formats or layouts have different marks.
+    fn mark(&self) -> Result<u64, String> {
+        use std::os::unix::fs::MetadataExt;
+        let values = if let RowDtype::Fp8(v) = &self.dtype { v.as_slice() } else { &[] };
+        let mut words = vec![self.ple_layer_index, self.dtype.size(), self.head_dim as u64, self.split_parts, self.shard_rows];
+        words.extend(values.iter().map(|&v| u64::from(v)));
+        words.extend(self.shards.iter().flat_map(|s| [s.file as u64, s.offset]));
+        for f in self.files.iter() {
+            let m = f.metadata().map_err(|e| format!("a file of the PLE table: {e}"))?;
+            words.extend([m.dev(), m.ino(), m.len(), m.mtime() as u64, m.mtime_nsec() as u64]);
+        }
+        let words: Vec<u8> = words.into_iter().flat_map(u64::to_le_bytes).collect();
+        Ok(host_table::mark([self.table_key.prefix.as_bytes(), words.as_slice()]))
+    }
+
+    /// The table of this checkpoint that this process keeps for several cards already.
+    pub(super) fn kept_for_cards(&self) -> Option<Arc<ResidentTable>> {
+        ResidentTable::live(&self.group_key())
+    }
+
+    /// Makes the one table that the processes of several cards read. It loads when it is told to
+    /// ([`ResidentTable::begin`]). `None`: there is no room for a part of it.
+    pub(super) fn keep_for_cards(
+        &self,
+        layer_label: usize,
+        tier: PleTier,
+        prefix_reserve: Option<u64>,
+        mem: HostMemory,
+    ) -> Result<Option<Arc<ResidentTable>>, String> {
+        let total = self.kept_bytes().ok_or("PLE resident table size overflow")?;
+        let free = ple_storage::direct_ram_available(&mem, prefix_reserve);
+        let reserve = ple_storage::direct_reserved_bytes(&mem, prefix_reserve);
+        let plan = tier.direct_plan(total, free, reserve, &mem.describe())?;
+        let rows = self.group_rows();
+        let chunks = ResidentTable::chunks_for_budget(self.rows(), self.kept_width(), rows, plan.target_bytes);
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        super::mem_report::say(format_args!(
+            "[gaudium] PLE L{layer_label}: {} of {:.2} GiB in memory once for all cards ({:.2} GiB available for it, {:.2} GiB reserved; {})",
+            if chunks == 0 { "nothing".into() } else { format!("{:.2}", gib(plan.target_bytes.min(total))) },
+            gib(total),
+            gib(free),
+            gib(reserve),
+            mem.describe(),
+        ));
+        if chunks == 0 {
+            return if plan.strict { Err("--ple-tier needs at least one part of the table in memory".into()) } else { Ok(None) };
+        }
+        let width = self.kept_width() as u64;
+        let kept = Arc::new(Kept::make(self.mark()?, self.rows() * width, rows * width)?);
+        let host = cfg!(test).then_some(mem);
+        Ok(Some(ResidentTable::open_or_start_inner(
+            self.group_key(),
+            self.backing(layer_label, Some(kept)),
+            // (its own: this one looks up no rows, and holds nothing longer than the table lives)
+            Arc::new(PleActivity::new()),
+            plan.target_bytes,
+            prefix_reserve,
+            rows,
+            host,
+        )))
+    }
+
+    /// Reads this table's rows from the one the server keeps at one of `places`.
+    pub(super) fn join_group(&self, places: &[String]) -> Result<(), String> {
+        let (rows, width) = (self.group_rows(), self.kept_width() as u64);
+        let seen = Seen::find(places, self.mark()?, self.rows() * width, rows * width)?;
+        let table = GroupTable::new(seen, self.dtype, rows, width as usize, &self.activity);
+        self.chunked.set(InRam::Group(table)).map_err(|_| "this PLE table is in memory already".to_string())
+    }
+
     /// Starts background host-RAM loading for Direct Qwen4 according to `tier` and live host/cgroup
     /// memory (reserving `prefix_reserve` for prompt cache plus OS headroom). Never blocks "ready".
     pub(crate) fn start_background_ram(
@@ -885,6 +1003,10 @@ impl Qwen4Ple {
         prefix_reserve: Option<u64>,
         host_override: Option<HostMemory>,
     ) -> Result<(), String> {
+        if let Some(InRam::Group(_)) = self.chunked.get() {
+            super::mem_report::say(format_args!("[gaudium] PLE L{layer_label}: rows come from the one table the server keeps for all cards"));
+            return Ok(());
+        }
         let total_bytes = self
             .kept_bytes()
             .ok_or("PLE resident table size overflow")?;
@@ -928,15 +1050,7 @@ impl Qwen4Ple {
             ));
             return Ok(());
         }
-        let backing = ResidentBacking {
-            layer_label,
-            dtype: self.dtype,
-            head_dim: self.head_dim,
-            split_parts: self.split_parts,
-            shard_rows: self.shard_rows,
-            shards: self.shards.clone(),
-            files: Arc::clone(&self.files),
-        };
+        let backing = self.backing(layer_label, None);
         #[cfg(test)]
         let table = match host_override {
             Some(host) => ResidentTable::open_or_start_with_host(
@@ -970,7 +1084,7 @@ impl Qwen4Ple {
             )
         };
         let total_chunks = table.total_chunks();
-        let _ = self.chunked.set(table);
+        let _ = self.chunked.set(InRam::Own(table));
         if (target_chunks as u64) < total_chunks {
             super::mem_report::say(format_args!(
                 "[gaudium] PLE L{layer_label}: host RAM partial load started in background ({:.2}/{:.2} GiB, {}/{} chunks; available for PLE {:.2} GiB, reserved {:.2} GiB; {})",
@@ -1001,12 +1115,7 @@ impl Qwen4Ple {
         let total_bytes = self.rows().saturating_mul(width as u64);
         let (loaded_chunks, total_chunks, loaded_bytes, corrupt_chunks) =
             if let Some(ram) = self.chunked.get() {
-                (
-                    ram.loaded_chunks(),
-                    ram.total_chunks(),
-                    ram.loaded_bytes(),
-                    ram.corrupt_chunks(),
-                )
+                ram.counts()
             } else if self.resident.is_some() {
                 (1, 1, total_bytes, 0)
             } else {
@@ -1082,7 +1191,8 @@ impl Qwen4Ple {
             return;
         }
         if let Some(ram) = self.chunked.get() {
-            if ram.loaded_chunks() == ram.total_chunks() && ram.corrupt_chunks() == 0 {
+            let (there, all, _, damaged) = ram.counts();
+            if there == all && damaged == 0 {
                 return;
             }
         }
@@ -1850,6 +1960,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A server closes the weight files behind its load and goes on reading rows from the drive.
+    #[test]
+    fn rows_come_from_the_drive_when_the_weight_files_are_closed() {
+        for dtype in dtypes() {
+            let cfg = tiny_cfg();
+            let dir = temp_dir(&format!("closed-{}", dtype.size()));
+            let store = write_checkpoint(&dir, &cfg, true, dtype);
+            let ple = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+            let seq = stream(40, 7);
+            let read = || {
+                let mut out = vec![0u16; seq.len() * 8];
+                ple.lookup_bf16(&PleContext::new(&cfg), &seq, &mut out).unwrap();
+                out
+            };
+            let mapped = || std::fs::read_to_string("/proc/self/maps").unwrap().matches(dir.to_str().unwrap()).count();
+            assert_eq!(mapped(), 2);
+            let before = read();
+            drop(store);
+            assert_eq!((mapped(), ple.open_files()), (0, 2));
+            assert!(read() == before);
+            // its handles are its own: the names may go too
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(read() == before);
+        }
+    }
+
     #[test]
     fn cached_spans_stay_in_the_shard_and_need_an_open_file() {
         let mut cfg = tiny_cfg();
@@ -2223,6 +2359,7 @@ mod tests {
                 shard_rows: part_table.shard_rows,
                 shards: part_table.shards.clone(),
                 files: Arc::clone(&part_table.files),
+                kept: None,
             };
             let ram = Arc::new(ResidentTable::start_with_host(
                 backing,
@@ -2236,7 +2373,7 @@ mod tests {
             assert!(ram.wait_until_loaded(Duration::from_secs(10)));
             assert_eq!(ram.loaded_chunks(), 2);
             assert_eq!(ram.total_chunks(), 4);
-            let _ = part_table.chunked.set(Arc::clone(&ram));
+            let _ = part_table.chunked.set(InRam::Own(Arc::clone(&ram)));
 
             let mut got_part = vec![0u8; bytes_one];
             part_table.lookup_bf16_bytes(&ctx0, &seq, &mut got_part).unwrap();
@@ -2254,6 +2391,7 @@ mod tests {
                 shard_rows: full_table.shard_rows,
                 shards: full_table.shards.clone(),
                 files: Arc::clone(&full_table.files),
+                kept: None,
             };
             let ram_full = Arc::new(ResidentTable::start_with_host(
                 backing_full,
@@ -2266,7 +2404,7 @@ mod tests {
             ));
             assert!(ram_full.wait_until_loaded(Duration::from_secs(10)));
             assert_eq!(ram_full.loaded_chunks(), 4);
-            let _ = full_table.chunked.set(Arc::clone(&ram_full));
+            let _ = full_table.chunked.set(InRam::Own(Arc::clone(&ram_full)));
 
             let mut got_full = vec![0u8; bytes_one];
             full_table.lookup_bf16_bytes(&ctx0, &seq, &mut got_full).unwrap();
@@ -2308,8 +2446,7 @@ mod tests {
             .unwrap();
         t2.start_background_ram_with_host(1, "ram".parse().unwrap(), Some(0), Some(synthetic))
             .unwrap();
-        let r1 = t1.chunked.get().unwrap();
-        let r2 = t2.chunked.get().unwrap();
+        let (Some(InRam::Own(r1)), Some(InRam::Own(r2))) = (t1.chunked.get(), t2.chunked.get()) else { panic!() };
         assert!(Arc::ptr_eq(r1, r2));
         assert!(r1.wait_until_loaded(Duration::from_secs(10)));
         let weak = Arc::downgrade(r1);
@@ -2317,6 +2454,142 @@ mod tests {
         assert!(weak.upgrade().is_some(), "second entry must keep shared copy alive");
         drop(t2);
         assert!(weak.upgrade().is_none(), "unloading last entry must release all host memory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the process of a card does in [`a_table_kept_once_serves_two_processes_and_outlives_a_dead_one`].
+    #[test]
+    #[ignore = "started by the test of the table that several processes read"]
+    fn a_card_that_reads_the_one_table() {
+        use std::time::Duration;
+        let Some(dir) = std::env::var_os("GAUDIUM_TEST_TABLE_DIR").map(PathBuf::from) else { return };
+        let cfg = tiny_cfg();
+        let store = SafetensorsStore::open(&dir).unwrap();
+        let [own, table] = [0, 1].map(|_| Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap());
+        table.join_group(&host_table::told()).unwrap();
+        let (ctx, seq) = (PleContext::new(&cfg), stream(48, 19));
+        let mut want = vec![0u8; seq.len() * cfg.ple_embed_dim as usize * 2];
+        own.lookup_bf16_bytes(&ctx, &seq, &mut want).unwrap();
+        let read = || {
+            let mut got = vec![0u8; want.len()];
+            table.lookup_bf16_bytes(&ctx, &seq, &mut got).unwrap();
+            assert_eq!(got, want);
+        };
+        // (before the table is there, in part and whole: always the same rows)
+        println!("CARD reads");
+        while table.stats().loaded_chunks < table.stats().total_chunks {
+            read();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let before = table.stats();
+        read();
+        let now = table.stats().delta_since(before);
+        assert_eq!((now.ram_rows, now.disk_rows), (seq.len() as u64 * 4, 0));
+        assert_eq!(now.loaded_bytes, now.total_bytes);
+        println!("CARD whole");
+        // (until its server closes the pipe, or for good)
+        std::io::Read::read(&mut std::io::stdin(), &mut [0]).unwrap();
+        read();
+        println!("CARD ends");
+    }
+
+    #[test]
+    fn a_table_kept_once_serves_two_processes_and_outlives_a_dead_one() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, ChildStdout, Command, Stdio};
+        let cfg = tiny_cfg();
+        for dtype in dtypes() {
+            let dir = temp_dir(&format!("one-table-{}", dtype.size()));
+            let store = write_checkpoint(&dir, &cfg, true, dtype);
+            let table = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+            let host = || HostMemory::of_host(64 << 30);
+            assert!(table.kept_for_cards().is_none());
+            let kept = table.keep_for_cards(1, "ram".parse().unwrap(), Some(0), host()).unwrap().unwrap();
+            assert!(Arc::ptr_eq(&kept, &table.kept_for_cards().unwrap()));
+            let place = kept.place().unwrap();
+            let share = host_table::Share { places: vec![place.clone()], prompts: None };
+            // Through a program that closes what it inherits, or through one that shuts it off from other processes.
+            let closes = r#"for f in /proc/self/fd/*; do f=${f##*/}; [ "$f" -gt 2 ] && eval "exec $f>&-"; done; exec "$@""#;
+            let card = |sandbox: bool| {
+                let mut c = Command::new("bash");
+                c.args(["-c", if sandbox { r#"exec "$@""# } else { closes }, "launch"]).arg(std::env::current_exe().unwrap());
+                if sandbox {
+                    crate::shared_mem::sandboxed(&mut c);
+                }
+                c.args(["--ignored", "--exact", "--nocapture", "engine::qwen4_ple::tests::a_card_that_reads_the_one_table"]);
+                host_table::tell(&mut c, &share);
+                let mut c = c.env("GAUDIUM_TEST_TABLE_DIR", &dir).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+                let out = BufReader::new(c.stdout.take().unwrap());
+                (c, out)
+            };
+            let until = |out: &mut BufReader<ChildStdout>, what: &str| {
+                let found = out.lines().map(Result::unwrap).any(|l| l.contains(what));
+                assert!(found, "a card ended before {what:?}");
+            };
+            let mut cards: Vec<(Child, _)> = [false, true].map(card).into();
+            cards.iter_mut().for_each(|(_, out)| until(out, "CARD reads"));
+            assert_eq!(kept.loaded_chunks(), 0, "nothing loads before the cards have their weights");
+            kept.begin();
+            cards.iter_mut().for_each(|(_, out)| until(out, "CARD whole"));
+            assert!(kept.loaded_chunks() > 1);
+            // One dies at once. The table stays, for the other and for one that starts later.
+            let (mut dead, _) = cards.remove(0);
+            dead.kill().unwrap();
+            dead.wait().unwrap();
+            let (mut late, mut late_out) = card(false);
+            until(&mut late_out, "CARD whole");
+            for i in 0..kept.total_chunks() as usize {
+                assert!(kept.verify_chunk(i));
+            }
+            // The server lets go first: who reads keeps reading, and nobody new finds it.
+            drop(kept);
+            assert!(table.kept_for_cards().is_none() && table.join_group(&[place]).is_err());
+            let (mut other, mut other_out) = cards.remove(0);
+            for (card, out) in [(&mut late, &mut late_out), (&mut other, &mut other_out)] {
+                drop(card.stdin.take());
+                until(out, "CARD ends");
+                assert!(card.wait().unwrap().success());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Another file, format or size of table is not read, and a damaged part comes from the file.
+    #[test]
+    fn a_card_reads_only_its_own_table_and_never_a_damaged_part() {
+        use std::time::Duration;
+        let cfg = tiny_cfg();
+        let dir = temp_dir("group-own");
+        let store = write_checkpoint(&dir, &cfg, true, RowDtype::Bf16);
+        let [server, card, other] = [0, 1, 2].map(|_| Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap());
+        let kept = server.keep_for_cards(1, "auto".parse().unwrap(), Some(0), HostMemory::of_host(64 << 30)).unwrap().unwrap();
+        let places = [kept.place().unwrap()];
+        card.join_group(&places).unwrap();
+        kept.begin();
+        assert!(kept.wait_until_loaded(Duration::from_secs(10)));
+        let (ctx, seq) = (PleContext::new(&cfg), stream(48, 19));
+        let look = |t: &Qwen4Ple| {
+            let mut out = vec![0u8; seq.len() * cfg.ple_embed_dim as usize * 2];
+            t.lookup_bf16_bytes(&ctx, &seq, &mut out).unwrap();
+            out
+        };
+        let want = look(&other);
+        assert_eq!(look(&card), want);
+        assert_eq!(card.stats().disk_rows, 0);
+        for i in 0..kept.total_chunks() as usize {
+            assert!(kept.corrupt_byte_for_test(i, 1) && !kept.verify_chunk(i));
+        }
+        assert_eq!(look(&card), want);
+        assert!(card.stats().disk_rows > 0 && card.stats().corrupt_chunks == kept.total_chunks());
+        // The same rows written again are another file.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = write_checkpoint(&dir, &cfg, true, RowDtype::Bf16);
+        let changed = Qwen4Ple::open(&dir, &store, PREFIX, &cfg, 0).unwrap();
+        assert!(changed.join_group(&places).unwrap_err().contains("checkpoint"));
+        // No room: the rows stay in the files, or a load that asked for memory is refused.
+        assert!(changed.keep_for_cards(1, "auto".parse().unwrap(), Some(0), HostMemory::of_host(16 << 30)).unwrap().is_none());
+        assert!(changed.keep_for_cards(1, "ram".parse().unwrap(), Some(0), HostMemory::of_host(16 << 30)).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

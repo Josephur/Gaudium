@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Gaudi 2 `fp8_143` (E4M3, bias 7, max finite 240.0) quantization and Gaudium DSpine FP8 export.
 
-Matches `gaudium/src/fp8.rs` and `gaudium/src/engine/dspine.rs` byte-for-byte:
+Matches `gaudium/base/src/fp8.rs` and `gaudium/src/engine/shared/drafts/dspine.rs` byte-for-byte:
   - Gaudi 2 `fp8_143`: sign(1) | exp(4, bias 7) | mant(3), max finite = 240.0 (0x77 / 0xF7),
     exp=15 mant=7 = NaN (0x7F / 0xFF), round-to-nearest-even, saturation >= 248.0 -> 240.0.
   - Per-output-channel symmetric power-of-two weight scales: `scale[r] = 2^ceil(log2(amax / 240))`.
@@ -173,7 +173,7 @@ def dspine_fp8_cache_key(name: str, src_bytes: bytes, n: int, k: int) -> str:
     """Compute the exact cache key of `DSpine::fp8_quantise` in `dspine.rs`.
 
     Matches `Sha256::update_str` (u64 LE len + UTF-8 bytes) and `update_u64` (u64 LE)
-    from `gaudium/src/synapse/recipe_cache.rs`.
+    from `gaudium/card/src/synapse/recipe_cache.rs`.
     """
     h = hashlib.sha256()
     tag = b"gaudium-dspine-fp8-v1"

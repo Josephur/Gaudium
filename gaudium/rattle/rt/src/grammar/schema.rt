@@ -1,0 +1,304 @@
+//! What a schema becomes: the tries of keys and literals within the budget, and
+//! the walk over alternatives, as `grammar/tries.rs`.
+#![dialect(Rust)]
+use super::{at, put, NONE};
+
+const BAD_CALL: u8 = 29;
+
+/// What a grammar may still take of the bytes that a request may use.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Budget {
+    used: u64,
+    cap: u64,
+    /// What a node of a trie takes, and the entry of a key for each of its bytes and one more.
+    node: u64,
+    entry: u64,
+}
+
+impl Budget {
+    /// `false`: it does not fit, and then nothing fits any more.
+    // TODO(rusty-bends-overhaul): what was charged never passes the cap, and a refused charge refuses all that follow.
+    fn charge(&mut self, bytes: u64) -> bool
+        ensures fits { result ≡ true → self.new.used ≤ self.new.cap }
+        ensures same { self.new.cap ≡ self.old.cap }
+    {
+        let ok = self.used <= self.cap && bytes <= self.cap - self.used;
+        self.used = if ok { self.used + bytes } else { self.cap.saturating_add(1) };
+        ok
+    }
+}
+
+/// A key or a literal in the text, and what its end means.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Word {
+    at: usize,
+    n: usize,
+    leaf: u32,
+}
+
+/// A node of a trie: `n` children from `first` on, and what a word that ends here means (`NONE`: none does).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Branch {
+    first: u32,
+    n: u32,
+    leaf: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Child {
+    byte: u8,
+    to: u32,
+}
+
+/// Of a node's words, which are in the order of their numbers, the first and the one behind the last.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Part {
+    from: u32,
+    to: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Grown {
+    code: u8,
+    nodes: usize,
+    children: usize,
+    entries: usize,
+    used: u64,
+}
+
+/// It does not fit in the budget.
+const OVER: u8 = 1;
+
+/// A node while the trie grows: its first child and its next sibling, both in the order of their bytes.
+#[derive(Clone, Copy)]
+struct Twig {
+    byte: u8,
+    child: u32,
+    sibling: u32,
+    leaf: u32,
+    n: u32,
+}
+
+const TWIG: Twig = Twig { byte: 0, child: NONE, sibling: NONE, leaf: NONE, n: 0 };
+
+struct Trie {
+    twigs: Vec<Twig>,
+    budget: Budget,
+}
+
+impl Trie {
+    #[inline(always)]
+    fn twig(&self, i: u32) -> Twig {
+        let i = i as usize;
+        if i < self.twigs.len() { self.twigs[i] } else { TWIG }
+    }
+
+    /// The child of `now` for a byte, made when it is missing. `None`: the budget is used up.
+    fn child(&mut self, now: u32, byte: u8) -> Option<u32> {
+        let mut before = NONE;
+        let mut next = self.twig(now).child;
+        while next != NONE {
+            let t = self.twig(next);
+            if t.byte >= byte {
+                if t.byte == byte {
+                    return Some(next);
+                }
+                break;
+            }
+            (before, next) = (next, t.sibling);
+        }
+        if !self.budget.charge(self.budget.node) {
+            return None;
+        }
+        let id = self.twigs.len() as u32;
+        self.twigs.push(Twig { byte, sibling: next, ..TWIG });
+        if before == NONE {
+            if let Some(t) = self.twigs.get_mut(now as usize) {
+                t.child = id;
+            }
+        } else if let Some(t) = self.twigs.get_mut(before as usize) {
+            t.sibling = id;
+        }
+        Some(id)
+    }
+
+    /// Adds a word, and to `path` the nodes that it passes. The first of two equal words keeps its leaf.
+    fn add(&mut self, word: &[u8], leaf: u32, path: &mut Vec<u32>, listed: bool) -> Option<()> {
+        if listed {
+            if !self.budget.charge(self.budget.entry.saturating_mul((word.len() as u64).saturating_add(1))) {
+                return None;
+            }
+            path.push(0);
+        }
+        let mut now = 0;
+        for &b in word {
+            now = self.child(now, b)?;
+            if listed {
+                path.push(now);
+            }
+        }
+        if let Some(t) = self.twigs.get_mut(now as usize) {
+            if t.leaf == NONE {
+                t.leaf = leaf;
+            }
+        }
+        Some(())
+    }
+}
+
+/// The trie over `words`, its nodes numbered from `base` on in the order in which they were made. With `listed` each
+/// word is charged to the budget too, and `parts` and `entries` get the numbers of the words below each node.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_grammar_trie(
+    text: &[u8], words: &[Word], base: u32, budget: &Budget, listed: bool, nodes: &mut [Branch], children: &mut [Child], parts: &mut [Part],
+    entries: &mut [u32], out: &mut Grown,
+) {
+    let mut trie = Trie { twigs: Vec::with_capacity(nodes.len().min(4096)), budget: *budget };
+    let mut path = Vec::new();
+    *out = Grown { code: OVER, nodes: 0, children: 0, entries: 0, used: 0 };
+    if grow(text, words, &mut trie, listed, &mut path).is_some() {
+        *out = written(&trie, words, base, listed, &path, nodes, children, parts, entries);
+    }
+    out.used = trie.budget.used;
+}
+
+fn grow(text: &[u8], words: &[Word], trie: &mut Trie, listed: bool, path: &mut Vec<u32>) -> Option<()> {
+    if !trie.budget.charge(trie.budget.node) {
+        return None;
+    }
+    trie.twigs.push(TWIG);
+    for w in words {
+        let word = text.get(w.at..).unwrap_or(&[]).get(..w.n).unwrap_or(&[]);
+        trie.add(word, w.leaf, path, listed)?;
+    }
+    Some(())
+}
+
+fn written(
+    trie: &Trie, words: &[Word], base: u32, listed: bool, path: &[u32], nodes: &mut [Branch], children: &mut [Child], parts: &mut [Part],
+    entries: &mut [u32],
+) -> Grown {
+    let bad = Grown { code: BAD_CALL, nodes: 0, children: 0, entries: 0, used: 0 };
+    let mut n_children = 0usize;
+    for (i, t) in trie.twigs.iter().enumerate() {
+        let first = n_children;
+        let mut next = t.child;
+        while next != NONE {
+            let c = trie.twig(next);
+            let Some(to) = children.get_mut(n_children) else { return bad };
+            *to = Child { byte: c.byte, to: base.wrapping_add(next) };
+            n_children = n_children.saturating_add(1);
+            next = c.sibling;
+        }
+        let Some(to) = nodes.get_mut(i) else { return bad };
+        *to = Branch { first: first as u32, n: n_children.saturating_sub(first) as u32, leaf: t.leaf };
+    }
+    let n = trie.twigs.len();
+    let mut n_entries = 0usize;
+    if listed {
+        if parts.len() < n || entries.len() < path.len() {
+            return bad;
+        }
+        // how many words pass each node, where its list begins, and then the lists
+        let mut counts = vec![0u32; n];
+        for &t in path {
+            let c = at(&counts, t as usize);
+            put(&mut counts, t as usize, c.saturating_add(1));
+        }
+        let mut from = 0u32;
+        for (part, &c) in parts.iter_mut().zip(&counts) {
+            *part = Part { from, to: from };
+            from = from.saturating_add(c);
+        }
+        let mut steps = path.iter();
+        for (i, w) in words.iter().enumerate() {
+            for _ in 0..w.n.saturating_add(1) {
+                let Some(&t) = steps.next() else { return bad };
+                let Some(part) = parts.get_mut(t as usize) else { return bad };
+                put(entries, part.to as usize, i as u32);
+                part.to = part.to.saturating_add(1);
+            }
+        }
+        n_entries = path.len();
+    }
+    Grown { code: 0, nodes: n, children: n_children, entries: n_entries, used: 0 }
+}
+
+/// The branches of a node: `n` of them from `first` on. `NONE` for `n`: it offers no alternatives.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Offer {
+    first: u32,
+    n: u32,
+}
+
+/// Follows alternatives that lead to alternatives. 0: each offers at most `cap` at once; 1: one leads back to itself;
+/// 2: one offers more.
+// TODO(rusty-bends-overhaul): 0 means that no chain of alternatives comes back to where it began, so each ends.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_grammar_alternatives(offers: &[Offer], branches: &[u32], cap: u64) -> u8 {
+    // of each node: not seen, on the path, or else one more than what it offers
+    const NEW: u64 = 0;
+    const OPEN: u64 = u64::MAX;
+    let mut marks = vec![NEW; offers.len()];
+    let mut path: Vec<(u32, u32)> = Vec::new();
+    for (start, o) in offers.iter().enumerate() {
+        if o.n == NONE || !matches!(marks.get(start), Some(&NEW)) {
+            continue;
+        }
+        // most lead nowhere, and need no path
+        let mut now: Option<(u32, u32)> = Some((start as u32, 0));
+        while let Some((id, from)) = now {
+            now = None;
+            let Some(o) = offers.get(id as usize) else { return 1 };
+            let to = (o.first as usize).saturating_add(o.n as usize);
+            let all = branches.get(o.first as usize..to).unwrap_or(&[]);
+            // up to the first branch that offers more and is not counted yet
+            let mut below = NONE;
+            let mut k = from;
+            for &b in all.get(from as usize..).unwrap_or(&[]) {
+                k = k.saturating_add(1);
+                if matches!(offers.get(b as usize), Some(o) if o.n != NONE) {
+                    match marks.get(b as usize) {
+                        Some(&NEW) => {
+                            below = b;
+                            break;
+                        }
+                        Some(&OPEN) => return 1,
+                        _ => {}
+                    }
+                }
+            }
+            if below != NONE {
+                if below == id {
+                    return 1;
+                }
+                if let Some(m) = marks.get_mut(id as usize) {
+                    *m = OPEN;
+                }
+                path.push((id, k));
+                now = Some((below, 0));
+                continue;
+            }
+            let mut sum = 0u64;
+            for &b in all {
+                let wide = matches!(offers.get(b as usize), Some(o) if o.n != NONE);
+                sum = sum.saturating_add(if wide { marks.get(b as usize).copied().unwrap_or(1).saturating_sub(1) } else { 1 });
+            }
+            if sum > cap {
+                return 2;
+            }
+            if let Some(m) = marks.get_mut(id as usize) {
+                *m = sum.saturating_add(1).min(OPEN - 1);
+            }
+            now = path.pop();
+        }
+    }
+    0
+}

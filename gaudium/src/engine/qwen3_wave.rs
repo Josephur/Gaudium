@@ -126,7 +126,7 @@ fn bind_first(
             .get(&l)
             .ok_or_else(|| format!("prefill wavefront: layer {l} has no recurrent state"))?;
         let p = (gdn_parity + tile) % 2;
-        let io = prefix_cache::state_io(
+        let io = prefix_slots::state_io(
             st,
             &eng.prefix_slots,
             &eng.prefix_plan,
@@ -318,7 +318,7 @@ pub(super) fn run(
     // every state binding of these tiles, checked before the first launch
     for tile in 0..n_wave {
         for (&l, st) in &eng.gdn_state {
-            prefix_cache::state_io(
+            prefix_slots::state_io(
                 st,
                 &eng.prefix_slots,
                 &eng.prefix_plan,

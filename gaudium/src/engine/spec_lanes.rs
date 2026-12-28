@@ -683,7 +683,7 @@ mod tests {
         let draft = LaneDraft::DFlash2(dc.clone());
         let g = build_batched_spec_step_graph(&spec, 262_144, 1, &[8, 8, 8], 8, &draft, &[], false);
         assert_eq!(g.recipe_name(), "g_spec_df2_B3_T8_C1");
-        let solo = dflash2::build_step_graph(&spec, &dc, 262_144, 1, 8, 8, &[]);
+        let solo = dflash2_step::build_step_graph(&spec, &dc, 262_144, 1, 8, 8, &[]);
         let views = g.node_io_views();
         let solo_views = solo.node_io_views();
         let count = |v: &[crate::synapse::graph::NodeIoView<'_>], guid: &str| {
@@ -920,7 +920,7 @@ mod tests {
                         mtp::build_chain_step_graph(&spec, 8192, 2, kd + 1, 8, *nvd, &[])
                     }
                     LaneDraft::DFlash2(c) => {
-                        dflash2::build_step_graph(&spec, c, 8192, 2, ts[0], 8, &[])
+                        dflash2_step::build_step_graph(&spec, c, 8192, 2, ts[0], 8, &[])
                     }
                     LaneDraft::DSpine(_) => unreachable!(),
                 };

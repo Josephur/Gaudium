@@ -11,9 +11,10 @@ void main(tensor x, tensor w, tensor y)
     for (int b = idx[0]; b < idx[0] + isz[0]; ++b)
     for (int t = idx[1]; t < idx[1] + isz[1]; ++t) {
         float64 a1 = 0.f, a2 = 0.f;
-        for (int i = 0; i < KW; ++i) {
+        const int first = KW - 1 > t ? KW - 1 - t : 0;
+        #pragma unroll 4
+        for (int i = first; i < KW; ++i) {
             const int j = t - (KW - 1) + i;
-            if (j < 0) continue;
             int5 c = {b * 128, j, 0, 0, 0}, wc = {b * 128, i, 0, 0, 0};
             const float128 xv = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
             const float128 wv = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, w));

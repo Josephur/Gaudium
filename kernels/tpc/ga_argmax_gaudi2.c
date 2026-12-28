@@ -24,6 +24,16 @@
     _a = v_i32_max_b(_a, v_i32_shuffle_b(_a, P2, 0, _a)); _a = v_i32_max_b(_a, v_i32_shuffle_b(_a, P1, 0, _a)); _a; })
 static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsigned char)s; return ((src & 7) | ((src >> 3) << 5)) | 0x80; }
 
+// A strictly greater value replaces the winner. Mask padding only on the last partial block.
+#define UPDATE_BEST(a, j) { \
+    const int64 e1 = v_i32_and_b(*(const int64*)&a.v1, EXP_MASK); \
+    const int64 e2 = v_i32_and_b(*(const int64*)&a.v2, EXP_MASK); \
+    exp_max = v_i32_max_b(exp_max, v_i32_max_b(e1, e2)); \
+    const float64 jf = (float)j; \
+    j1 = v_f32_sel_grt_f32_b(a.v1, b1, jf, j1); b1 = v_f32_sel_grt_f32_b(a.v1, b1, a.v1, b1); \
+    j2 = v_f32_sel_grt_f32_b(a.v2, b2, jf, j2); b2 = v_f32_sel_grt_f32_b(a.v2, b2, a.v2, b2); \
+}
+
 void main(tensor x, tensor idx)
 {
     const int5 ix = get_index_space_offset();
@@ -33,22 +43,25 @@ void main(tensor x, tensor idx)
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
     const int64 lane = (int64)read_lane_id_4b_b();
     const float64 lane2 = v_convert_i32_to_f32_b(lane, SW_RHNE) * 2.0f;   // the channel of a lane inside a converted block: 2 lane (first half), 2 lane + 1 (second)
-    const int V = get_dim_size(x, 0), NB = (V + 127) / 128, rem = V - (NB - 1) * 128;
+    const int V = get_dim_size(x, 0), blocks = V / 128, rem = V % 128;
     const float64 NEG = -3.4e38f, BIG = 1.0e9f;   // below every finite bf16 value; above every index
     const int64 EXP_MASK = 0x7F800000;            // IEEE-754 exponent bits: == EXP_MASK iff NaN or +/-Inf
     for (int t = ix[0]; t < ix[0] + isz[0]; ++t) {
         float64 b1 = NEG, b2 = NEG, j1 = 0.f, j2 = 0.f;
         int64 exp_max = 0;
-        for (int j = 0; j < NB; ++j) {
+        #pragma unroll 4
+        for (int j = 0; j < blocks; ++j) {
             int5 c = {j * 128, t, 0, 0, 0};
             float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
-            if (j == NB - 1 && rem < 128) { a.v1 = v_f32_sel_less_i32_b(lane, (rem + 1) / 2, a.v1, NEG); a.v2 = v_f32_sel_less_i32_b(lane, rem / 2, a.v2, NEG); }   // the lanes beyond V
-            const int64 e1 = v_i32_and_b(*(const int64*)&a.v1, EXP_MASK);
-            const int64 e2 = v_i32_and_b(*(const int64*)&a.v2, EXP_MASK);
-            exp_max = v_i32_max_b(exp_max, v_i32_max_b(e1, e2));
-            const float64 jf = (float)j;
-            j1 = v_f32_sel_grt_f32_b(a.v1, b1, jf, j1); b1 = v_f32_sel_grt_f32_b(a.v1, b1, a.v1, b1);
-            j2 = v_f32_sel_grt_f32_b(a.v2, b2, jf, j2); b2 = v_f32_sel_grt_f32_b(a.v2, b2, a.v2, b2);
+            UPDATE_BEST(a, j)
+        }
+        if (rem != 0) {
+            const int j = blocks;
+            int5 c = {128 * j, t, 0, 0, 0};
+            float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
+            a.v1 = v_f32_sel_less_i32_b(lane, (rem + 1) / 2, a.v1, NEG);
+            a.v2 = v_f32_sel_less_i32_b(lane, rem / 2, a.v2, NEG);
+            UPDATE_BEST(a, j)
         }
         const float64 m = REDUCE_MAX64(v_f32_max_b(b1, b2), P8, P4, P2, P1);
         const float64 i1 = v_f32_sel_eq_f32_b(b1, m, j1 * 128.0f + lane2, BIG);

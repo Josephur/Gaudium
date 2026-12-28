@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "g2cf-exec"
 version = "0.1.0"
-source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=9846555b6e6e15b0673374f02e1f9a2dfbae5db1#9846555b6e6e15b0673374f02e1f9a2dfbae5db1"
+source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=52f10b8844c71f9adf9b94407d96aac0e4b5371b#52f10b8844c71f9adf9b94407d96aac0e4b5371b"
 dependencies = [
  "g2cf-mme-desc",
  "g2cf-proto",
@@ -14,7 +14,7 @@ dependencies = [
 [[package]]
 name = "g2cf-mme-desc"
 version = "0.1.0"
-source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=9846555b6e6e15b0673374f02e1f9a2dfbae5db1#9846555b6e6e15b0673374f02e1f9a2dfbae5db1"
+source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=52f10b8844c71f9adf9b94407d96aac0e4b5371b#52f10b8844c71f9adf9b94407d96aac0e4b5371b"
 dependencies = [
  "g2cf-proto",
 ]
@@ -22,7 +22,7 @@ dependencies = [
 [[package]]
 name = "g2cf-proto"
 version = "0.1.0"
-source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=9846555b6e6e15b0673374f02e1f9a2dfbae5db1#9846555b6e6e15b0673374f02e1f9a2dfbae5db1"
+source = "git+https://github.com/Josephur/G2CFirm-SDK?rev=52f10b8844c71f9adf9b94407d96aac0e4b5371b#52f10b8844c71f9adf9b94407d96aac0e4b5371b"
 
 [[package]]
 name = "gaudium"
@@ -31,7 +31,93 @@ dependencies = [
  "g2cf-exec",
  "g2cf-mme-desc",
  "g2cf-proto",
+ "gaudium-base",
+ "gaudium-card",
+ "gaudium-pictures",
+ "gaudium-rattle",
+ "gaudium-text",
+ "gaudium-video",
  "rusty-bends-build",
+]
+
+[[package]]
+name = "gaudium-base"
+version = "0.0.3"
+dependencies = [
+ "g2cf-exec",
+ "g2cf-mme-desc",
+ "g2cf-proto",
+ "gaudium-both",
+ "gaudium-files",
+ "gaudium-rattle",
+ "gaudium-snapshot",
+]
+
+[[package]]
+name = "gaudium-both"
+version = "0.0.3"
+dependencies = [
+ "gaudium-rattle",
+]
+
+[[package]]
+name = "gaudium-card"
+version = "0.0.3"
+dependencies = [
+ "g2cf-exec",
+ "g2cf-mme-desc",
+ "g2cf-proto",
+ "gaudium-base",
+]
+
+[[package]]
+name = "gaudium-files"
+version = "0.0.3"
+dependencies = [
+ "gaudium-both",
+ "gaudium-rattle",
+]
+
+[[package]]
+name = "gaudium-pictures"
+version = "0.0.3"
+dependencies = [
+ "gaudium-base",
+ "gaudium-both",
+ "gaudium-rattle",
+]
+
+[[package]]
+name = "gaudium-rattle"
+version = "0.0.3"
+
+[[package]]
+name = "gaudium-snapshot"
+version = "0.0.3"
+dependencies = [
+ "gaudium-both",
+ "gaudium-rattle",
+ "rusty-bends-build",
+]
+
+[[package]]
+name = "gaudium-text"
+version = "0.0.3"
+dependencies = [
+ "gaudium-both",
+ "gaudium-files",
+ "gaudium-rattle",
+ "gaudium-snapshot",
+]
+
+[[package]]
+name = "gaudium-video"
+version = "0.0.3"
+dependencies = [
+ "gaudium-base",
+ "gaudium-both",
+ "gaudium-pictures",
+ "gaudium-rattle",
 ]
 
 [[package]]

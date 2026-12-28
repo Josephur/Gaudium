@@ -123,7 +123,7 @@ macro_rules! cursors {
         }
     };
 }
-const STAGE_PIN: [u8; 48]=pin("254d488801e9ff6a015a1fd222580654411e92b97e6de0244532e735129dd644320f22457cede4c4ea3447f548897b6a");
+const STAGE_PIN: [u8; 48]=pin("ab21d84b137f9b8790021945f60e5db4690a051c24ad7abac52337b9bd0a056a44d5193673968d76c69447b2bbe16040");
 // A paired 512-row tile's diagonal page, staged for the layer-independent
 // diagonal programs when the tile starts fewer than `limit` keys into it:
 // the keys and FP8 values some row sees, and the page cursor.
@@ -139,7 +139,7 @@ macro_rules! stage {
         }
     };
 }
-const STAGEK8_PIN: [u8; 48]=pin("d93809afabb3bda8a195f768cfc8ea7076db66b87107bb33353b3de736e33543fe30f373ec0ff1f6648e4192a6276b52");
+const STAGEK8_PIN: [u8; 48]=pin("d48a26e8087bd7b1c93486de06683729ccabc37b5112c9614245278194400c78dbb61aaa3b991148786f2e23f20a76cd");
 // The same from an FP8 key cache.
 macro_rules! stage8 {
     ($limit:literal) => {

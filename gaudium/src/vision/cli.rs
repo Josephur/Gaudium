@@ -43,13 +43,22 @@ pub fn prepare_cli_images(
         }
         spec.max_pixels = spec.max_pixels.min(cap);
     }
+    let limits = crate::core::vision::MediaLimits::default();
+    let pixtral = matches!(spec.processor, crate::vision::ImageProcessor::Pixtral { .. });
+    if pixtral {
+        limits.check_count(args.len())?;
+    }
     let mut images = Vec::with_capacity(args.len());
     for (raw, arg) in args {
         let rgb = if *raw {
-            RgbImage::load_raw_rgb(arg)?
+            let rgb = RgbImage::load_raw_rgb(arg)?;
+            if pixtral {
+                limits.check_bytes(rgb.data.len())?;
+                crate::core::vision::check_canvas(rgb.width, rgb.height, limits.max_pixels)?;
+            }
+            rgb
         } else {
             let bytes = std::fs::read(arg).map_err(|e| format!("read {arg}: {e}"))?;
-            let limits = crate::core::vision::MediaLimits::default();
             limits
                 .check_bytes(bytes.len())
                 .map_err(|e| format!("{arg}: {e}"))?;
@@ -90,6 +99,25 @@ impl CliImages {
 
     /// Expands every image-pad placeholder of the tokenised prompt to its image's tokens.
     pub fn expand_prompt(&self, ids: &[i32]) -> Result<Vec<i32>, String> {
+        if let crate::vision::ImageProcessor::Pixtral {
+            image_break_id,
+            image_end_id,
+            ..
+        } = self.spec.processor
+        {
+            let grids: Vec<(usize, usize)> = self
+                .images
+                .iter()
+                .map(|im| (im.grid_h / im.merge, im.grid_w / im.merge))
+                .collect();
+            return crate::engine::nemochonk::vision::expand_pixtral_ids(
+                ids,
+                &grids,
+                self.spec.image_token_id,
+                image_break_id,
+                image_end_id,
+            );
+        }
         let tokens: Vec<usize> = self.images.iter().map(PreparedImage::n_tokens).collect();
         expand_image_pads(ids, &tokens, self.spec.image_token_id)
     }

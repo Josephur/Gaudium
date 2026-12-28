@@ -270,7 +270,7 @@ fn kind_of(name: &str) -> String {
 /// of its operations in node order, where the engine gives them:
 /// - `engines`: `units` has the spells of work of each vector core, 1 to 24.
 /// - `queues`: `steps` has engine class, start, end and operations of each dispatch.
-pub(crate) const ENGINES: &str = "GAUDIUM_DIRECT_ENGINE_TRACE";
+pub(crate) const ENGINES: &str = crate::live_report::DIRECT_ENGINE_TRACE_ENV;
 
 /// The units whose work is noted, numbered from 1: the vector cores of a kernel, quarter by quarter.
 /// (The matrix engines have such signals too, but give none for the products of our programs.)

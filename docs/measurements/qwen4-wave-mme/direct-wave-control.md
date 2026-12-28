@@ -133,7 +133,7 @@ the first target for another comparison.
 We read the single-step BF16 Wave recipe from the same cache used by
 both builds. The two exact control runs reported a hit for that step.
 The serialized file matched its SHA-256 sidecar. Gaudium's
-[recipe reader](../../../gaudium/src/mme/recipe_map.rs) and an
+[recipe reader](../../../gaudium/card/src/mme/recipe_map.rs) and an
 independent offline command walk agreed on **1,459 MME and 691 TPC
 activations**. This is recipe structure (Tier C), measured separately
 from device utilization.

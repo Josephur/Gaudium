@@ -16,7 +16,7 @@ use crate::engine::direct_load::Pool;
 use crate::engine::direct_spare::{ByWidth, LeftOut};
 use crate::engine::gemma4::spec::{pack_assist_weight, G4Assist, G4Drafter, G4SpecCfg};
 use crate::engine::gemma4::G4Dims;
-use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::shared::lease::Lease;
 use crate::live_report::LiveReporter;
 use crate::safetensors::SafetensorsStore;
 #[cfg(test)]

@@ -2338,7 +2338,8 @@ fn begin_lane(eng: &mut Inkling2Engine, lane: usize, job: LaneJob) -> Result<Opt
     }
 
     let method_label = eng.live_method_label(&params);
-    eng.live.begin_lane(lane, prompt.len() as u64, &method_label, live_alone(eng));
+    let running = eng.lanes.as_ref().map_or(1, |rt| rt.table.busy() as usize);
+    eng.live.begin_lane(lane, prompt.len() as u64, &method_label, running);
 
     let t_start = Instant::now();
     // `--circuit-breaker`: the request's watcher; step taps: the lane's prompt, before its
@@ -4064,7 +4065,7 @@ mod tests {
 
     #[test]
     fn batched_prepare_keys_covers_all_reachable_shapes() {
-        let buckets = crate::engine::gemma4::recipes::step_buckets(4);
+        let buckets = crate::engine::graph_shared::step_buckets(4);
         let keys = batched_prepare_keys(3, &buckets, true, true, 4, true);
         for b in 1..=3 {
             let ts_k0 = vec![1u64; b];

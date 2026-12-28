@@ -104,7 +104,7 @@ mod tests {
     use super::*;
     use crate::engine::direct_prefix;
     use crate::engine::direct_state::tile_end;
-    use crate::engine::qwen3::prefix_cache::{PrefixCache, Reuse};
+    use crate::engine::shared::prefix_cache::{PrefixCache, Reuse};
     use crate::engine::inkling2::{packer::IkExpertFmt, tests::mini, IK_CHUNK};
 
     fn load(max_ctx: u64, tile: u64) -> (IkDims, Plan, PromptState) {

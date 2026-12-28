@@ -9,12 +9,12 @@ use g2cf_exec::{
 use crate::engine::{direct_abi::{Sig, HALVES, ONE}, direct_gdn::graph::{GDN_ONE, GDN_ONE_FP8, GDN_ONE_SIDES, GDN_ONE_SIDES_FP8, GDN_ONE_SILU, GDN_ONE_SILU_SIDES}, qwen3::direct::Result};
 use std::{collections::BTreeMap, sync::RwLock};
 
-pub(in super::super) const ADD_NORMP_PIN: [u8; 48] = pin("a976bc2f96fcb6fedb03efb6c4efcd1b14974fc30bc57122f7a11926ef9a8819ca26525936d7663250fae7075bb83499");
+pub(in super::super) const ADD_NORMP_PIN: [u8; 48] = pin("89158c53068d0e64c3b2ec2f065f568f09faa6d62fcea7f0bf18e2b9ac598de4252d9a2fca4b0a9795617b3a8d11c31d");
 pub(in super::super) const ATTN128_COMBINEX_PIN: [u8; 48] = pin("2afab3b07e5db186860e532ca7ade7f8dd9de6c325036ca82985468af2aed80378cab4f1265753517f85570e8722c2f5");
 // the same fold two rows at a time (-DROW_PAIR)
 const ATTN128_COMBINE_PAIR_PIN: [u8; 48] = pin("b6855ab02ae7b7d164b44b58cbb39f7baacc91bd7810725cc81c89f589308876fdd0c07bad31af9b74d1b4efcfebe089");
 pub(in super::super) const ATTN128_PREP_PIN: [u8; 48] = pin("3ea8f0a72841f8def8bb02c3e44487383b841cd18a98ce4266e691c790701d8af255580bdc9b8a551003a8125619364a");
-pub(in super::super) const ATTN128_POST_PIN: [u8; 48] = pin("7e9b97205c2da4a4ac897c4bc8d13e37b5a3642a4056ba42178869dd5002e338ffbe0355b5a8fcf35d607375324a5f2d");
+pub(in super::super) const ATTN128_POST_PIN: [u8; 48] = pin("16c5810f3372f8d5337a267c87d367feb1e4e0f4254d701b1b277a87ef5995111179d504d480d8a6b93df66a10b581c3");
 // the taps kernel built for residual streams of 4,096 channels
 const DIRECT_DS_TAPS4096_PIN: [u8; 48] = pin("ab6bd2f5596f97636f15350069c7fd8613abf1c9621f9d2c131c717a556651ac177708b94d2d7ea23c36f1e319369d36");
 // the same of eight streams of 2,048
@@ -33,14 +33,14 @@ const GDN_BUILDS: [[(&str, [u8; 48]); 5]; 2] = [
         ("direct_prompt_prepa_gaudi2.o", pin("22b642824d491a7a08c03ee5b0dd2899e589ea829d831108db7a6ea06fdbb9c29e95d4168fa02b618bf671f8befac2f9")),
         ("gdn_grid_k16r2_gaudi2.o", pin("a13fa9aac542d18a5e6e0989cf6054104176b252a00fe7661927fd097e35124c43d81d4e2ca2d4dd8c8f6a45612a9aa3")),
         ("gdn_grid_tile_k16r2_gaudi2.o", pin("2e6c9f0b9c7965338b6f7796eaa5a49a7e76151c9d72c564e8e7d839ded2452f55f87c06451225759cbd94c0098907ca")),
-        ("gdn_unitj_k16r2_gaudi2.o", pin("fd002abde545a944b31838ce7df4d87e0144eb943385e4825102f105f1170307a3adfd47f21c7a5d355384cb028786e1")),
+        ("gdn_unitj_k16r2_gaudi2.o", pin("73b4b481724978f2f38f538c634cbac55bf76ade3ea10142d4b1efb48fd2d435c0b9cdd98bd93808ee259a6c440e5874")),
     ],
     [
         ("gdn_prepg_gaudi2.o", pin("4ac1fff6421a5b11056512d072f37fe963a45ed2ec61ee0bdbd2ddde97be1d841c586961774773a9fb6608367269975a")),
         ("direct_prompt_prepa_gaudi2.o", pin("22b642824d491a7a08c03ee5b0dd2899e589ea829d831108db7a6ea06fdbb9c29e95d4168fa02b618bf671f8befac2f9")),
         ("gdn_grid_gaudi2.o", pin("8b4407ff93374a534e2d474f78454f5e85845545ee2bef08735a9947e95894dbf9ffa5794f8469e0c44cacb9476f5513")),
         ("gdn_grid_tile_gaudi2.o", pin("db7132192b71a06cc5cad6e0f4697225446889755f4c499f5e8ce16709f56438ac00061ab78e8434fff74d7b25733ed7")),
-        ("gdn_unitj_gaudi2.o", pin("0640bc1e27b1447045de4a2318f9392ff7f8fff4703037e155e97d1266d0cad8f9312877a2dd98496508cb037f41a755")),
+        ("gdn_unitj_gaudi2.o", pin("1eb96783c888ef815cf9cbc7194d43e264b3f2d487e3a7481d295073332916d77b92c0d18079166ac0cd5feaf16be5ed")),
     ],
 ];
 

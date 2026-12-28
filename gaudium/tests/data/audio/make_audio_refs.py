@@ -3,7 +3,7 @@
 sizes (`Gemma4AudioFeatureExtractor`, `Gemma4Processor`) make of fixed clips: the real frames'
 log-mel values, the frame count and the soft-token count of three generated clips, and the token
 counts of silent clips of many lengths. The clips are integer PCM values from a fixed generator,
-so the Rust test (`gaudium/src/audio/mod.rs`) makes the same samples without a file.
+so the Rust test (`gaudium/pictures/src/audio/mod.rs`) makes the same samples without a file.
 
 Usage (in a venv with `transformers` and `numpy`; no model download):
   python3 make_audio_refs.py <processor_config.json of an E-size checkpoint> <output .json>

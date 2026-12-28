@@ -16,7 +16,11 @@
     _a = _a + v_f32_shuffle_b(_a, P8, 0, _a); _a = _a + v_f32_shuffle_b(_a, P4, 0, _a); \
     _a = _a + v_f32_shuffle_b(_a, P2, 0, _a); _a = _a + v_f32_shuffle_b(_a, P1, 0, _a); _a; })
 static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsigned char)s; return ((src & 7) | ((src >> 3) << 5)) | 0x80; }
-#define RBF(a, b) ({ float128 _p; _p.v1 = (a); _p.v2 = (b); v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(_p)); })
+static inline float128 rounded_product(float128 x, float64 even, float64 odd)
+{
+    const float128 prod = v_f32_mul_x2_b(x, even, odd);
+    return v_convert_bf16_to_f32_all_b(v_convert_f32_to_bf16_all_b(prod));
+}
 
 void main(
     tensor q, tensor kv, tensor cursors, tensor rope_c, tensor rope_s,
@@ -47,35 +51,67 @@ void main(
             sf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(((int5){0, pos, 0, 0, 0}), rope_s));
         }
 
-        for (int h = 0; h < 32; ++h) {
-            const float128 qf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(((int5){h * 128, b, 0, 0, 0}), q));
-            const float64 s = v_rsqrt_f32(REDUCE64(qf.v1 * qf.v1 + qf.v2 * qf.v2, P8, P4, P2, P1) * inv128 + eps);
-            const float128 qn = RBF(qf.v1 * s, qf.v2 * s);
-            float128 qs = RBF(qn.v1 * qk_scale, qn.v2 * qk_scale);
-            if (use_rope) {
-                const float64 r1 = MOVDG_ALL(qs.v1, 2, 3, 0, 1, qs.v1) * rsign;
-                const float64 r2 = MOVDG_ALL(qs.v2, 2, 3, 0, 1, qs.v2) * rsign;
-                const float128 a = RBF(qs.v1 * cf.v1, qs.v2 * cf.v2);
-                const float128 bb = RBF(r1 * sf.v1, r2 * sf.v2);
-                qs.v1 = a.v1 + bb.v1;
-                qs.v2 = a.v2 + bb.v2;
+        // The XOR fold duplicates the sum within each 16-lane dual group.
+        // Pack one lane per head in each group, then broadcast its scale locally.
+        const int64 slot8 = lane & 7;
+        for (int base = 0; base < 32; base += 8) {
+            float128 qv[8];
+            float64 norm[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int5 at = {(base + j) * 128, b, 0, 0, 0};
+                const float128 f = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(at, q));
+                qv[j] = f;
+                norm[j] = REDUCE64(f.v1 * f.v1 + f.v2 * f.v2, P8, P4, P2, P1);
             }
-            const int g = h >> 4;
-            const int hl = h & 15;
-            v_bf16_st_tnsr(((int5){0, hl, g, b, 0}), q_out, v_convert_f32_to_bf16_all_b(qs));
+            // For the second quartet broadcast from the same lane that a
+            // four-head group would use, including exceptional inputs.
+#pragma unroll
+            for (int j = 4; j < 8; ++j)
+                norm[j] = v_f32_shuffle_b(norm[j], (uchar256)(0x80 | (j - 4)), 0, norm[j]);
+            float64 sums = norm[0];
+#pragma unroll
+            for (int j = 1; j < 8; ++j)
+                sums = v_f32_sel_eq_i32_b(slot8, j, norm[j], sums);
+            const float64 scales = v_rsqrt_f32(sums * inv128 + eps);
+            bfloat128 output[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float128 qf = qv[j];
+                const float64 s = v_f32_shuffle_b(scales, (uchar256)(0x80 | j), 0, scales);
+                const float128 qn = rounded_product(qf, s, s);
+                float128 qs = rounded_product(qn, qk_scale, qk_scale);
+                if (use_rope) {
+                    const float64 r1 = MOVDG_ALL(qs.v1, 2, 3, 0, 1, qs.v1) * rsign;
+                    const float64 r2 = MOVDG_ALL(qs.v2, 2, 3, 0, 1, qs.v2) * rsign;
+                    const float128 a = rounded_product(qs, cf.v1, cf.v2);
+                    float128 rot; rot.v1 = r1; rot.v2 = r2;
+                    const float128 bb = rounded_product(rot, sf.v1, sf.v2);
+                    qs = v_f32_add_x2_b(a, bb.v1, bb.v2);
+                }
+                output[j] = v_convert_f32_to_bf16_all_b(qs);
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int h = base + j;
+                const int g = h >> 4;
+                const int hl = h & 15;
+                v_bf16_st_tnsr(((int5){0, hl, g, b, 0}), q_out, output[j]);
+            }
         }
-
+        // Keep one reciprocal square-root lookup site for both key heads.
+#pragma nounroll
         for (int g = 0; g < 2; ++g) {
             const float128 kf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(((int5){g * 128, b, 0, 0, 0}), kv));
             const float64 s = v_rsqrt_f32(REDUCE64(kf.v1 * kf.v1 + kf.v2 * kf.v2, P8, P4, P2, P1) * inv128 + eps);
-            float128 kn = RBF(kf.v1 * s, kf.v2 * s);
+            float128 kn = rounded_product(kf, s, s);
             if (use_rope) {
                 const float64 r1 = MOVDG_ALL(kn.v1, 2, 3, 0, 1, kn.v1) * rsign;
                 const float64 r2 = MOVDG_ALL(kn.v2, 2, 3, 0, 1, kn.v2) * rsign;
-                const float128 a = RBF(kn.v1 * cf.v1, kn.v2 * cf.v2);
-                const float128 bb = RBF(r1 * sf.v1, r2 * sf.v2);
-                kn.v1 = a.v1 + bb.v1;
-                kn.v2 = a.v2 + bb.v2;
+                const float128 a = rounded_product(kn, cf.v1, cf.v2);
+                float128 rot; rot.v1 = r1; rot.v2 = r2;
+                const float128 bb = rounded_product(rot, sf.v1, sf.v2);
+                kn = v_f32_add_x2_b(a, bb.v1, bb.v2);
             }
             v_bf16_st_tnsr(((int5){0, slot, g, b, 0}), k_cache, v_convert_f32_to_bf16_all_b(kn));
 

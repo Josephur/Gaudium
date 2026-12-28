@@ -100,14 +100,14 @@ const CLOSE: usize = 10;
 static KERNELS: [TableKernel; 11] = [
     TableKernel {
         file: "ga_rmsnorm_clip_gaudi2.o",
-        pin: pin("2df8e566a04c8e6c77225b2ccfec02bc9087213dd1f366edd3ec961881b0d19b57eb03834a1349e5d8a7a3cb1d8dbb66"),
+        pin: pin("d6c3577614f1764ae89bbc677d046b501c0fd236782fbd0a0c1b0251a0dc86eaa333114e1f8aa97a99f983805694b7f2"),
         operands: &[Input(Bf16), Input(Bf16), Input(F32), Output(Bf16)],
         scalars: 2,
         validate: norm,
     },
     TableKernel {
         file: "ga_rmsnorm_gaudi2.o",
-        pin: pin("e7cdcda1e4e4f4e10512235a939cd204a83e28a9dbcd7a79ac88aa8305476d0ac884fbb3af7c0db25e74b8e9477c1161"),
+        pin: pin("d46f22fb752ee0366b906115ac661428eb1306a3096ff7f5a2a827c35793b9a598f3f53663fcd2c3f7b9ec4d7ad79a43"),
         operands: &[Input(Bf16), Input(Bf16), Output(Bf16)],
         scalars: 1,
         validate: plain_norm,
@@ -135,14 +135,14 @@ static KERNELS: [TableKernel; 11] = [
     },
     TableKernel {
         file: "ga_relattn_clip_gaudi2.o",
-        pin: pin("47516dcb634e3a73c03e9889841ca12b66429cd2f2c8dac7308afb048d6683e8dc85622da4482e792048728bd0c36b45"),
+        pin: pin("3c6354396da4a8a217f1e64f18cdb7e32abdb90cba275cd72a4697cfca70477b0a3ee61a79b889e227adcce5c5f3f9da"),
         operands: &[Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(F32), Input(F32), Output(Bf16)],
         scalars: 3,
         validate: attention,
     },
     TableKernel {
         file: "ga_dwconv_gaudi2.o",
-        pin: pin("da0cdfce289398ef4c43ddf4738b78e41c5529097ac9510ffba6bccd505cb90f8493245c2ae452c6f3126340d3788b6e"),
+        pin: pin("857d4c1b03018bfc07a604967b1d0dd6c73264764766733e2c5b87f1cbc451420e91ca7ec556421983d959cc0d206e75"),
         operands: &[Input(Bf16), Input(Bf16), Output(Bf16)],
         scalars: 0,
         validate: convolution,
@@ -163,14 +163,14 @@ static KERNELS: [TableKernel; 11] = [
     },
     TableKernel {
         file: "ga_lnrelu_pad_gaudi2.o",
-        pin: pin("cd9d779e06bfbb93e2f5ea36b011f0df0a0c04bccd796754bb9df27b9f679535dcb434dbd18ed9ae94f2445a45a31583"),
+        pin: pin("ff896a2c92165893c2729ea6b869169a7417112de75fcd9ee863a60518aadc89aa4389102eabd71e89b6f3e223c9da49"),
         operands: &[Input(Bf16), Input(F32), Output(Bf16)],
         scalars: 1,
         validate: close_stage,
     },
     TableKernel {
         file: "ga_biasnorm_gaudi2.o",
-        pin: pin("13de651c0d5d6d4768928497cbb90b19c5a0d98a03aed8563e176196bdf95e34b61fac1e6f21a40be64715c0d17d60d1"),
+        pin: pin("617b682ccb8f2c42a815b8cef616c216db7300a1c484f0e68e7d37563c53297545b2146671d7fe63a837c764de9f81ba"),
         operands: &[Input(F32), Input(F32), Output(Bf16)],
         scalars: 1,
         validate: close,

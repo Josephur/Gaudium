@@ -866,6 +866,18 @@ fn say_to(out: &mut impl std::io::Write, line: std::fmt::Arguments<'_>) {
     let _ = out.write_all(format!("{line}\n").as_bytes());
 }
 
+/// Records any HBM share of `plan` inside [`MemReport`] under `(HbmCat::CatOther, "vdec")`.
+pub fn record_vdec_in_mem_report(
+    report: &mut MemReport,
+    cfg: &crate::media::config::VdecConfig,
+    plan: crate::core::vdec::VdecPoolPlanResult,
+) {
+    if plan.hbm_bytes > 0 {
+        report.set_source("vdec", format!("vdec split {} bps", cfg.hbm_bps));
+        report.add(HbmCat::CatOther, "vdec", "vdec_hbm_pool", plan.hbm_bytes);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -885,6 +897,12 @@ mod tests {
         let mut out = Pieces(Vec::new());
         say_to(&mut out, format_args!("[gaudium] L{}: {:.2} GiB, {} chunks", 1, 38.0, 7));
         assert_eq!(out.0, [b"[gaudium] L1: 38.00 GiB, 7 chunks\n".to_vec()]);
+        let vcfg = crate::media::config::VdecConfig { hbm_bps: 10_000, pool_bytes: 2 << 30, ..Default::default() };
+        let vplan = crate::core::vdec::VdecPoolPlanResult { hbm_bytes: 512 << 20, host_bytes: 1536 << 20, total_bytes: 2 << 30 };
+        let mut vrep = MemReport::new();
+        record_vdec_in_mem_report(&mut vrep, &vcfg, vplan);
+        assert_eq!(vrep.total_bytes(), vplan.hbm_bytes);
+        assert_eq!(vrep.part_bytes("vdec"), vplan.hbm_bytes);
     }
 
     fn sample() -> MemReport {

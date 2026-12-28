@@ -26,7 +26,7 @@ SynapseAI's private global configuration flag `GCFG_INIT_HCCL_ON_ACQUIRE` defaul
   ENABLE_EXPERIMENTAL_FLAGS=true
   INIT_HCCL_ON_ACQUIRE=false
   ```
-  *before* importing `habana_frameworks.torch` (mirroring Gaudium's own `--no-comm-layer` flag in `gaudium/src/synapse/comm_layer.rs`). This skips `hcclInitDevice(0)` on acquire so single-card HPU distillation runs without requiring `/dev/infiniband/uverbs*` and frees ~297 MiB of HBM (measured on Gaudi 2, SynapseAI 1.24.2: `94.90 / 94.91 GiB` available).
+  *before* importing `habana_frameworks.torch` (mirroring Gaudium's own `--no-comm-layer` flag in `gaudium/card/src/synapse/comm_layer.rs`). This skips `hcclInitDevice(0)` on acquire so single-card HPU distillation runs without requiring `/dev/infiniband/uverbs*` and frees ~297 MiB of HBM (measured on Gaudi 2, SynapseAI 1.24.2: `94.90 / 94.91 GiB` available).
 - **Non-login container shells:** PyTorch HPU graph compilation requires `GC_KERNEL_PATH=/usr/lib/habanalabs/libtpc_kernels.so` (normally exported by `/etc/profile.d/habanalabs.sh`). `distill.py` automatically sets `GC_KERNEL_PATH`, `HABANA_SCAL_BIN_PATH`, and `HABANA_PLUGINS_LIB_PATH` via `setdefault` when those standard SDK paths exist.
 - **One card, one process (`AGENTS.md` §8):** Never run `distill.py` on the HPU while another process holds `/dev/accel/accel0`. Always wrap card runs in the host's card queue / lock. For CPU-only tests, set `TORCH_DEVICE_BACKEND_AUTOLOAD=0 HABANA_VISIBLE_DEVICES=` (handled automatically by `--device cpu`).
 

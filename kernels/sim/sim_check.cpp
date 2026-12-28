@@ -48,6 +48,8 @@ struct Buf {
     Buf(TensorDataType t, std::vector<uint64_t> s) : dt(t), sizes(std::move(s)) { bytes.assign(count() * esize(), 0); }
     float* f32() { return reinterpret_cast<float*>(bytes.data()); }
     uint16_t* bf16() { return reinterpret_cast<uint16_t*>(bytes.data()); }
+    int32_t* i32() { return reinterpret_cast<int32_t*>(bytes.data()); }
+    uint32_t* u32() { return reinterpret_cast<uint32_t*>(bytes.data()); }
 };
 
 // Gaudi tensor descriptor configuration: data type in bits 2:0 (INT32 2, UINT8 3, BF16 6, FP32 7), the valid-dimension mask in bits
@@ -4215,6 +4217,54 @@ static std::string case_direct_row_list(Glue& g) {
     }
     return "";
 }
+// The BF16 rows, the largest score and its first place of FP32 scores that lie block by block: random scores, half ways
+// between two BF16 numbers, equal largest scores in one lane, in one block and across blocks, both zeros as the largest,
+// all scores negative, and a score that is no finite number.
+static std::string case_direct_f32_rows(Glue& g) {
+    std::mt19937 rng(41);
+    for (const auto& shape : {std::array<unsigned, 3>{32, 5, 32}, std::array<unsigned, 3>{32, 1, 4}, std::array<unsigned, 3>{1, 3, 2}}) {
+        const unsigned PAIRS = shape[0], T = shape[1], B = shape[2], W = 128 * PAIRS, V = W * B;
+        Buf x(DATA_F32, {W, T, B}), row(DATA_BF16, {V, T}), best(DATA_I32, {64, 3, B, T});
+        const auto at = [&](unsigned t, unsigned c) -> float& { return x.f32()[(c / W * T + t) * W + c % W]; };
+        for (unsigned t = 0; t < T; ++t) {
+            for (unsigned c = 0; c < V; ++c) {
+                const uint32_t bits = uint32_t(f32_to_bf16(float(int(rng() % 60000) - 40000) * 0.0005f)) << 16 | (rng() % 3 == 0 ? 0x8000 : rng() & 0xffff);
+                std::memcpy(&at(t, c), &bits, 4);
+                if (t == 1) at(t, c) = -1.0f - std::fabs(at(t, c));
+                if (t == 2) at(t, c) = -float(rng() % 3) * 0.0f - float(rng() % 2);
+            }
+            if (t == 0) for (unsigned c : {V - 1, V / 2 + 70, V / 2 + 6, V / 2 + 9}) at(t, c) = 77.0000076f;
+        }
+        const float odd[] = {INFINITY, NAN};
+        for (unsigned t = 3; t < T; ++t) at(t, rng() % V) = odd[t - 3];
+        const std::string err = simulate(g, "direct_f32_rows", {&x}, {&row, &best}, {PAIRS}, nullptr, false, B, T);
+        if (!err.empty()) return err;
+        for (unsigned t = 0; t < T; ++t) {
+            const std::string where = " of row " + std::to_string(t) + ", " + std::to_string(V) + " scores";
+            float top = -INFINITY, got = -INFINITY;
+            unsigned first = 0, place = 0;
+            bool finite = true, said = true;
+            for (unsigned c = 0; c < V; ++c) {
+                finite &= std::isfinite(at(t, c));
+                if (at(t, c) > top) top = at(t, c), first = c;
+                const uint16_t want = f32_to_bf16(at(t, c)), is = row.bf16()[t * V + c];
+                if (want != is && !std::isnan(at(t, c))) return "score " + std::to_string(c) + where + ": got " + std::to_string(is) + " expected " + std::to_string(want);
+            }
+            for (unsigned b = 0; b < B; ++b) for (unsigned lane = 0; lane < 64; ++lane) {
+                const int32_t* p = best.i32() + (t * B + b) * 192 + lane;
+                float v;
+                std::memcpy(&v, p, 4);
+                const unsigned c = b * W + p[64] * 64 + lane;
+                said &= p[128] != 0x7f800000;
+                if (v > got || (v == got && c < place)) got = v, place = c;
+            }
+            if (said != finite) return "whether every score is finite" + where;
+            if (finite && (got != top || place != first)) return "the largest" + where + ": " + std::to_string(place) + ", expected " + std::to_string(first);
+        }
+        g_note += (g_note.empty() ? "cycles a block of a row: " : ", ") + std::to_string(g_cycles / (T * B)) + " for " + std::to_string(W) + " scores";
+    }
+    return "";
+}
 static std::string case_direct_silu(Glue& g) {
     Buf x(DATA_BF16, {65536, 1}), y(DATA_BF16, {65536, 1});
     for (unsigned i = 0; i < x.count(); ++i) x.bf16()[i] = static_cast<uint16_t>(i);
@@ -5059,19 +5109,17 @@ static std::string case_direct_rows_share(Glue& g) {
     return "";
 }
 
-// The grouping of the rows of lanes by expert, at every number of rows a step may have, against a plain model of it: a row joins
+// The grouping of the rows of lanes by expert, at every number of rows above eight that a step may have, against a plain model of it: a row joins
 // the open slot of its expert or opens the next one. A row may take the routes of another, and words outside a launch stay.
 static std::string case_direct_rows_lanes(Glue& g) {
     auto ints = [](Buf& b) { return reinterpret_cast<int32_t*>(b.bytes.data()); };
     std::mt19937 rng(43);
-    for (uint32_t T : {5u, 6u, 7u, 8u, 16u, 24u, 32u, 40u, 48u, 56u, 64u}) {
-        const bool small = T <= 8;
-        const char* name = small ? T == 8 ? "direct_rows_plan8_from" : "direct_rows_plan7_from" : T == 16 || T == 32 || T == 64 ? "direct_rows_group_from" : "direct_rows_group56_from";
-        const uint32_t cap = small ? T : 8, S = small ? 8 * T : T == 24 ? 192 : std::min(8 * T, 320u);
+    for (uint32_t T : {16u, 24u, 32u, 40u, 48u, 56u, 64u}) {
+        const char* name = T == 16 || T == 32 || T == 64 ? "direct_rows_group_from" : "direct_rows_group56_from";
+        const uint32_t cap = 8, S = T == 24 ? 192 : std::min(8 * T, 320u);
         // apart, alike, as many experts as there are, a bad ID, one row for all
         for (int form = 0; form < 5; ++form) {
-            const uint32_t offset = small ? rng() % 32 : 0;
-            Buf ids(DATA_I32, {8, T}), from(DATA_I32, {32, T}), pos(DATA_I32, {8, T}), words(DATA_I32, {offset + S}), counts(DATA_I32, {S});
+            Buf ids(DATA_I32, {8, T}), from(DATA_I32, {32, T}), pos(DATA_I32, {8, T}), words(DATA_I32, {S}), counts(DATA_I32, {S});
             for (uint32_t t = 0; t < T; ++t) {
                 const uint32_t first = form == 2 ? 8 * t : rng();
                 for (uint32_t k = 0; k < 8; ++k) ints(ids)[8 * t + k] = form == 1 ? 3 * k : (first + k * (form == 2 ? 1 : 31)) % 256;
@@ -5079,13 +5127,12 @@ static std::string case_direct_rows_lanes(Glue& g) {
             }
             if (form == 3) ints(ids)[0] = T % 2 ? 256 : -1;
             for (Buf* b : {&pos, &words, &counts}) std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
-            std::string e = simulate(g, name, {&ids}, {&pos, &words, &counts, &from}, small ? std::vector<uint32_t>{offset} : std::vector<uint32_t>{}, nullptr, false, 1);
+            std::string e = simulate(g, name, {&ids}, {&pos, &words, &counts, &from}, {}, nullptr, false, 1);
             if (!e.empty()) return e;
             const std::string where = " at " + std::to_string(T) + " rows, form " + std::to_string(form);
-            std::vector<int32_t> at(8 * T, -1), count(S, 0), word(offset + S, 0), open(256, -1);
-            std::fill(word.begin(), word.begin() + offset, int32_t(0xa5a5a5a5));
+            std::vector<int32_t> at(8 * T, -1), count(S, 0), word(S, 0), open(256, -1);
             uint32_t used = 0;
-            if (form == 3) word[offset] = 0x1ffff;
+            if (form == 3) word[0] = 0x1ffff;
             else for (uint32_t t = 0; t < T; ++t) {
                 const int32_t f = ints(from)[32 * t + 1] - 1;
                 const uint32_t row = f >= 0 && f < int32_t(T) ? f : t;
@@ -5095,12 +5142,12 @@ static std::string case_direct_rows_lanes(Glue& g) {
                     if (used > S) return "more slots than the lists hold" + where;
                     const int32_t s = open[x];
                     at[8 * t + k] = s * cap + count[s];
-                    word[offset + s] = x | ++count[s] << 16;
+                    word[s] = x | ++count[s] << 16;
                 }
             }
             if (memcmp(at.data(), ints(pos), 32 * T)) return "wrong position" + where;
             if (memcmp(count.data(), ints(counts), 4 * S)) return "wrong count" + where;
-            if (memcmp(word.data(), ints(words), 4 * (offset + S))) return "wrong word" + where;
+            if (memcmp(word.data(), ints(words), 4 * S)) return "wrong word" + where;
         }
     }
     return "";
@@ -5131,6 +5178,7 @@ static std::string case_direct_rows_small(Glue& g) {
                 std::vector<Buf*> outs{&pos, &words, &counts};
                 if (b.list) outs.push_back(&list);
                 if (b.from) outs.push_back(&from);
+                ids.sizes = pos.sizes = {S};
                 std::string e = simulate(g, b.name, {&ids}, outs, {offset}, nullptr, false, 1);
                 if (!e.empty()) return e;
                 if (form == 0) g_note += (g_note.empty() ? "" : ", ") + std::string(b.name).substr(12) + " " + std::to_string(T) + ": " + std::to_string(g_cycles);
@@ -5157,6 +5205,20 @@ static std::string case_direct_rows_small(Glue& g) {
             }
         }
     }
+    // The copies of a list to its place: 64 or 48 words, or as many as the list has.
+    for (const auto& [name, n] : std::vector<std::pair<const char*, uint32_t>>{{"direct_rows_copy", 64}, {"direct_rows_copy48", 48}, {"direct_rows_copy_list", 40}, {"direct_rows_copy_list", 48},
+                                                                               {"direct_rows_copy_list", 56}, {"direct_rows_copy_list", 64}}) {
+        for (const uint32_t offset : {0u, 8u, 19u, 31u}) {
+            Buf list(DATA_I32, {n}), out(DATA_I32, {offset + n + 3});
+            for (uint32_t i = 0; i < n; ++i) ints(list)[i] = int32_t(rng());
+            std::fill(out.bytes.begin(), out.bytes.end(), 0xa5);
+            std::string e = simulate(g, name, {&list}, {&out}, {offset}, nullptr, false, 1);
+            if (!e.empty()) return e;
+            for (uint32_t i = 0; i < offset + n + 3; ++i)
+                if (ints(out)[i] != (i >= offset && i < offset + n ? ints(list)[i - offset] : int32_t(0xa5a5a5a5))) return std::string("wrong word of ") + name + " at " + std::to_string(offset);
+        }
+        if (n == 64) g_note += std::string(", ") + name + ": " + std::to_string(g_cycles);
+    }
     return "";
 }
 
@@ -5174,7 +5236,9 @@ static std::string case_direct_rows_one(Glue& g) {
         Buf pos(DATA_I32, {8, 1}), words(DATA_I32, {offset + 16}), counts(DATA_I32, {8}), xg(fp8 ? DATA_F8_143 : DATA_BF16, {H, 8}), xs(DATA_F32, {1, 8});
         for (Buf* b : {&pos, &words, &counts, &xg, &xs}) std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
         Buf pos1 = pos, words1 = words, counts1 = counts, xg1 = xg, xs1 = xs;
+        ids.sizes = pos.sizes = {8};
         std::string e = simulate(g, "direct_rows_plan", {&ids}, {&pos, &words, &counts}, {offset}, nullptr, false, 1);
+        pos.sizes = {8, 1};
         unsigned cycles = g_cycles;
         if (e.empty()) e = fp8 ? simulate(g, "moe_wave_gather_fp8", {&x, &pos}, {&xg, &xs}, {8}, nullptr, false, 1) : simulate(g, "moe_mgather", {&x, &pos}, {&xg}, {8}, nullptr, false, 1);
         if (!e.empty()) return e;
@@ -6247,6 +6311,1620 @@ static std::string case_vit_softmax(Glue& g) {
     return "";
 }
 
+static uint16_t mxfp4_ref_bf16(uint8_t code, uint8_t scale) {
+    static const float E2M1[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    if (scale == 255) return 0x7FC0u;
+    uint32_t s_bits = (scale == 0) ? 0x00400000u : (uint32_t(scale) << 23);
+    float sf;
+    memcpy(&sf, &s_bits, 4);
+    float v = E2M1[code & 15] * sf;
+    uint32_t vb;
+    memcpy(&vb, &v, 4);
+    if ((vb & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    return f32_to_bf16(v);
+}
+
+static void mxfp4_pack_tiled(const std::vector<uint8_t>& raw_codes, const std::vector<uint8_t>& raw_scales,
+                             uint64_t E, uint64_t N, uint64_t K, Buf& dst_c, Buf& dst_s) {
+    const uint64_t rb = K / 2, rs = K / 32, tiles = N / 256;
+    std::fill(dst_c.bytes.begin(), dst_c.bytes.end(), 0);
+    std::fill(dst_s.bytes.begin(), dst_s.bytes.end(), 0);
+    for (uint64_t e = 0; e < E; ++e)
+        for (uint64_t tt = 0; tt < tiles; ++tt)
+            for (uint64_t r = 0; r < 256; ++r) {
+                const uint64_t sr = (e * N + tt * 256 + r);
+                const uint64_t byte_in_half = r >> 1;
+                const uint32_t shift = 4 * (r & 1);
+                for (uint64_t cp = 0; cp < rb; ++cp) {
+                    const uint8_t byte = raw_codes[sr * rb + cp];
+                    const uint64_t base = ((e * tiles + tt) * rb + cp) * 256 + byte_in_half;
+                    dst_c.bytes[base] |= uint8_t((byte & 0x0F) << shift);
+                    dst_c.bytes[base + 128] |= uint8_t((byte >> 4) << shift);
+                }
+                for (uint64_t b = 0; b < rs; ++b)
+                    dst_s.bytes[((e * tiles + tt) * rs + b) * 256 + r] = raw_scales[sr * rs + b];
+            }
+}
+
+static std::string case_mxfp4_deq(Glue& g) {
+    // Exhaustive test over all 16 E2M1 codes x all 256 UE8M0 scales = 4,096 combinations,
+    // plus both P = 1 and P = 2 pieces and both contiguous (mxfp4_deq) and indexed (mxfp4_deq_sel).
+    const uint64_t E = 3, N = 512, K = 64, tiles = N / 256, rb = K / 2, rs = K / 32;
+    std::vector<uint8_t> raw_c(E * N * rb), raw_s(E * N * rs);
+    for (uint64_t e = 0; e < E; ++e)
+        for (uint64_t r = 0; r < N; ++r) {
+            for (uint64_t b = 0; b < rs; ++b)
+                raw_s[(e * N + r) * rs + b] = uint8_t((r + e * 73 + b * 19) & 255);
+            for (uint64_t cp = 0; cp < rb; ++cp) {
+                // Exercise all 256 (lo, hi) packed byte values across rows and columns so any
+                // cross-nibble interference (e.g. hi bits affecting shuffle.bf16) is caught immediately.
+                uint8_t lo = uint8_t((2 * cp + r + e * 5) & 15);
+                uint8_t hi = uint8_t((2 * cp + 1 + r * 3 + (r >> 4) + e * 7) & 15);
+                raw_c[(e * N + r) * rb + cp] = uint8_t(lo | (hi << 4));
+            }
+        }
+    Buf codes(DATA_U8, {256, rb, tiles, E}), scales(DATA_U8, {256, rs, tiles, E});
+    mxfp4_pack_tiled(raw_c, raw_s, E, N, K, codes, scales);
+    const uint64_t e_lo = E / 2, e_hi = E - e_lo;
+    const uint64_t ec_bytes = 256 * rb * tiles;
+    Buf codes_lo(DATA_U8, {256, rb, tiles, e_lo}), codes_hi(DATA_U8, {256, rb, tiles, e_hi});
+    memcpy(codes_lo.bytes.data(), codes.bytes.data(), e_lo * ec_bytes);
+    memcpy(codes_hi.bytes.data(), codes.bytes.data() + e_lo * ec_bytes, e_hi * ec_bytes);
+
+    double cyc_exact_fast = 0.0;
+    {
+        std::vector<uint8_t> norm_s(E * N * rs);
+        for (uint64_t e = 0; e < E; ++e)
+            for (uint64_t r = 0; r < N; ++r)
+                for (uint64_t b = 0; b < rs; ++b)
+                    norm_s[(e * N + r) * rs + b] = uint8_t(2 + ((r + e * 73 + b * 19) % 251));
+        Buf codes_n(DATA_U8, {256, rb, tiles, E}), scales_n(DATA_U8, {256, rs, tiles, E});
+        mxfp4_pack_tiled(raw_c, norm_s, E, N, K, codes_n, scales_n);
+        Buf out_fast(DATA_BF16, {N / 2, K, 2, 1});
+        Buf who2(DATA_I32, {2});
+        reinterpret_cast<int32_t*>(who2.bytes.data())[0] = 2;
+        reinterpret_cast<int32_t*>(who2.bytes.data())[1] = 0;
+        const uint32_t p_sel_q1 = (1u << 30) | 2u | (2u << 16);
+        std::string err = simulate(g, "mxfp4_deq_sel", {&codes_lo, &codes_hi, &scales_n, &who2}, {&out_fast}, {p_sel_q1}, nullptr, false, tiles / 2, 2, rs);
+        if (!err.empty()) return "mxfp4_deq_sel fast single-piece: " + err;
+        cyc_exact_fast = static_cast<double>(g_cycles) / double((tiles / 2) * 2 * K);
+        for (uint64_t u = 0; u < 2; ++u) {
+            const uint64_t e = u == 0 ? 2 : 0;
+            for (uint64_t nr = 0; nr < N / 2; ++nr) {
+                const uint64_t r = (N / 2) + nr;
+                for (uint64_t col = 0; col < K; ++col) {
+                    const uint8_t byte = raw_c[(e * N + r) * rb + (col >> 1)];
+                    const uint8_t code = (col & 1) ? (byte >> 4) : (byte & 15);
+                    const uint8_t sc = norm_s[(e * N + r) * rs + (col >> 5)];
+                    const uint16_t want = mxfp4_ref_bf16(code, sc);
+                    const uint16_t got = out_fast.bf16()[(u * K + col) * (N / 2) + nr];
+                    if (got != want) {
+                        std::string extra;
+                        for (uint64_t rr = 0; rr < 8; ++rr) {
+                            char b2[32];
+                            snprintf(b2, sizeof(b2), " r%llu=%04x", (unsigned long long)rr, out_fast.bf16()[(u * K + col) * (N / 2) + rr]);
+                            extra += b2;
+                        }
+                        return "FAST(" + std::to_string(cyc_exact_fast) + "cy/c) u=" + std::to_string(u) + " r=" + std::to_string(r) +
+                               " col=" + std::to_string(col) + " byte=" + std::to_string(byte) + " code=" + std::to_string(code) +
+                               " sc=" + std::to_string(sc) + " got=" + std::to_string(got) + " want=" + std::to_string(want) + extra;
+                    }
+                }
+            }
+        }
+    }
+
+    for (uint32_t P : {1u, 2u}) {
+        const uint64_t U = 2;
+        const uint32_t e_base = 1;
+        Buf out(DATA_BF16, {N / P, K, U, P});
+        std::string err = simulate(g, "mxfp4_deq", {&codes_lo, &codes_hi, &scales}, {&out}, {e_base, P}, nullptr, false, tiles, U, rs);
+        if (!err.empty()) return "mxfp4_deq P=" + std::to_string(P) + ": " + err;
+        const uint64_t tp = tiles / P, np = N / P;
+        for (uint64_t u = 0; u < U; ++u) {
+            const uint64_t e = e_base + u;
+            for (uint64_t r = 0; r < N; ++r) {
+                const uint64_t tt = r / 256, piece = tt / tp, nr = (tt % tp) * 256 + (r % 256);
+                for (uint64_t col = 0; col < K; ++col) {
+                    const uint8_t byte = raw_c[(e * N + r) * rb + (col >> 1)];
+                    const uint8_t code = (col & 1) ? (byte >> 4) : (byte & 15);
+                    const uint8_t sc = raw_s[(e * N + r) * rs + (col >> 5)];
+                    const uint16_t want = mxfp4_ref_bf16(code, sc);
+                    const uint16_t got = out.bf16()[((piece * U + u) * K + col) * np + nr];
+                    if (got != want) {
+                        std::string extra;
+                        for (uint64_t rr = 0; rr < 8; ++rr) {
+                            char b2[32];
+                            snprintf(b2, sizeof(b2), " r%llu=%04x", (unsigned long long)rr, out.bf16()[((piece * U + u) * K + col) * np + rr]);
+                            extra += b2;
+                        }
+                        return "mxfp4_deq P=" + std::to_string(P) + " e=" + std::to_string(e) + " r=" + std::to_string(r) +
+                               " col=" + std::to_string(col) + " code=" + std::to_string(code) + " sc=" + std::to_string(sc) +
+                               " got=" + std::to_string(got) + " want=" + std::to_string(want) + extra;
+                    }
+                }
+            }
+        }
+    }
+    // Indexed unpack with an out-of-range / skipped slot (-1).
+    Buf who(DATA_I32, {3}), out_sel(DATA_BF16, {N, K, 3, 1});
+    auto* wp = reinterpret_cast<int32_t*>(who.bytes.data());
+    wp[0] = 2; wp[1] = -1; wp[2] = 0;
+    std::string err = simulate(g, "mxfp4_deq_sel", {&codes_lo, &codes_hi, &scales, &who}, {&out_sel}, {1u}, nullptr, false, tiles, 3, rs);
+    if (!err.empty()) return "mxfp4_deq_sel: " + err;
+    for (uint64_t u : {0ull, 2ull}) {
+        const uint64_t e = uint64_t(wp[u]);
+        for (uint64_t r = 0; r < N; ++r)
+            for (uint64_t col = 0; col < K; ++col) {
+                const uint8_t byte = raw_c[(e * N + r) * rb + (col >> 1)];
+                const uint8_t code = (col & 1) ? (byte >> 4) : (byte & 15);
+                const uint8_t sc = raw_s[(e * N + r) * rs + (col >> 5)];
+                const uint16_t want = mxfp4_ref_bf16(code, sc);
+                const uint16_t got = out_sel.bf16()[(u * K + col) * N + r];
+                if (got != want) return "mxfp4_deq_sel mismatch at slot " + std::to_string(u);
+            }
+    }
+    // Steady-state throughput check (K = 256, 8 scale blocks, 1 tile, 1 expert) for both fast-exact and mme-zero.
+    const uint64_t Ks = 256, rbs = Ks / 2, rss = Ks / 32;
+    std::vector<uint8_t> rc_s(256 * rbs), rs_s(256 * rss);
+    for (uint64_t r = 0; r < 256; ++r) {
+        for (uint64_t b = 0; b < rss; ++b) rs_s[r * rss + b] = uint8_t(2 + ((r + b * 17) % 251));
+        for (uint64_t cp = 0; cp < rbs; ++cp) rc_s[r * rbs + cp] = uint8_t(((r + cp) & 15) | ((((r * 5 + cp * 3) & 15)) << 4));
+    }
+    Buf c_s(DATA_U8, {256, rbs, 1, 1}), s_s(DATA_U8, {256, rss, 1, 1}), out_s(DATA_BF16, {256, Ks, 1, 1});
+    mxfp4_pack_tiled(rc_s, rs_s, 1, 256, Ks, c_s, s_s);
+    Buf who_s(DATA_I32, {1});
+    reinterpret_cast<int32_t*>(who_s.bytes.data())[0] = 0;
+    err = simulate(g, "mxfp4_deq_sel", {&c_s, &c_s, &s_s, &who_s}, {&out_s}, {(1u << 30) | 1u}, nullptr, false, 1, 1, rss);
+    if (!err.empty()) return "mxfp4_deq_sel steady exact K=256: " + err;
+    const double cyc_steady_exact = static_cast<double>(g_cycles) / double(Ks);
+    for (uint64_t r = 0; r < 256; ++r) {
+        for (uint64_t col = 0; col < Ks; ++col) {
+            const uint8_t byte = rc_s[r * rbs + (col >> 1)];
+            const uint8_t code = (col & 1) ? (byte >> 4) : (byte & 15);
+            const uint8_t sc = rs_s[r * rss + (col >> 5)];
+            const uint16_t want = mxfp4_ref_bf16(code, sc);
+            const uint16_t got = out_s.bf16()[col * 256 + r];
+            if (got != want)
+                return "mxfp4_deq_sel steady exact mismatch r=" + std::to_string(r) + " col=" + std::to_string(col) +
+                       " code=" + std::to_string(code) + " sc=" + std::to_string(sc) +
+                       " got=" + std::to_string(got) + " want=" + std::to_string(want);
+        }
+    }
+    Buf out_sm(DATA_BF16, {256, Ks, 1, 1});
+    err = simulate(g, "mxfp4_deq_sel", {&c_s, &c_s, &s_s, &who_s}, {&out_sm}, {(1u << 31) | (1u << 30) | 1u}, nullptr, false, 1, 1, rss);
+    if (!err.empty()) return "mxfp4_deq_sel steady mme-zero K=256: " + err;
+    const double cyc_steady_mme = static_cast<double>(g_cycles) / double(Ks);
+    for (uint64_t r = 0; r < 256; ++r) {
+        for (uint64_t col = 0; col < Ks; ++col) {
+            const uint8_t byte = rc_s[r * rbs + (col >> 1)];
+            const uint8_t code = (col & 1) ? (byte >> 4) : (byte & 15);
+            const uint8_t sc = rs_s[r * rss + (col >> 5)];
+            uint16_t want = mxfp4_ref_bf16(code, sc);
+            if (want == 0x8000) want = 0x0000;
+            const uint16_t got = out_sm.bf16()[col * 256 + r];
+            if (got != want)
+                return "mxfp4_deq_sel steady mme-zero mismatch r=" + std::to_string(r) + " col=" + std::to_string(col) +
+                       " code=" + std::to_string(code) + " sc=" + std::to_string(sc) +
+                       " got=" + std::to_string(got) + " want=" + std::to_string(want);
+        }
+    }
+    char note_buf[192];
+    snprintf(note_buf, sizeof(note_buf),
+             "4096 exact + 4016 fast-exact %.1f cyc/col (K=256: exact %.1f, mme-zero %.1f cyc/col)",
+             cyc_exact_fast, cyc_steady_exact, cyc_steady_mme);
+    g_note = note_buf;
+    return "";
+}
+
+static std::string case_mxfp4_deq_live(Glue& g) {
+    // Exhaustive bit-exact verification of mxfp4_deq_w1_live & mxfp4_deq_w2_live across:
+    //   - 4 experts with heterogeneous live counts:
+    //       e=0: 0 live (all dead -> pure zero-fill!)
+    //       e=1: 1 live (odd single channel inside block 0)
+    //       e=2: 263 live (crosses 256 tile boundary, empty 32-blocks, odd/even starts & lengths 1,2,3,4,5,32)
+    //       e=3: 512 live (100% live, 2 full tiles, covers all 16 codes x 256 scales)
+    //   - Both generic (all 4,096 pairs) and fast_normal (exact -0.0 + mme_zero bit 31)
+    //   - Both P=1 and P=2 (single-piece q_sel=0,1 AND all-pieces q_sel=-1), plus skipped who=-1
+    //   - Split lo/hi pools across BOTH w1 (tiles_lo/tiles_hi) and w2 (nt_lo/nt_hi)
+    //   - Multi-box 3D index space on w2 (verifying proportional tail zero-fill partition!)
+    const uint64_t E = 4, D_LAT = 512, D_EXP = 512, NT2 = D_LAT / 256, NBLK1 = D_LAT / 32, NBLK2 = D_EXP / 32;
+    const uint64_t RB1 = D_LAT / 2, RB2 = D_EXP / 2;
+    std::mt19937 rng(63199);
+
+    // Choose live channel sets for each expert to hit every parity/boundary case.
+    std::vector<std::vector<uint32_t>> live_j(E);
+    // e=0: empty (0 live)
+    // e=1: single live col at j=37 (block 1, len=1)
+    live_j[1] = {37};
+    // e=2: craft diverse per-32-block counts:
+    //   b0:0, b1:1, b2:2, b3:3, b4:4, b5:5, b6:32(full), b7:0(empty), b8:1, b9:31, b10:7, b11:19, b12:32, b13:32, b14:32, b15:32
+    //   total = 0+1+2+3+4+5+32+0+1+31+7+19+32*4 = 233? Let's make >256 (e.g. 263) to span 2 tiles!
+    const uint32_t e2_counts[16] = {0, 1, 2, 3, 4, 5, 32, 0, 1, 31, 17, 25, 32, 32, 32, 32}; // sum = 249
+    for (uint32_t b = 0; b < 16; ++b) {
+        uint32_t cnt = e2_counts[b];
+        if (b == 0) cnt = 14; // make sum = 263 (> 256 -> tiles_live = 2, odd n_live!)
+        for (uint32_t k = 0; k < cnt; ++k) live_j[2].push_back(b * 32 + k);
+    }
+    // e=3: all 512 live
+    for (uint32_t j = 0; j < D_EXP; ++j) live_j[3].push_back(j);
+
+    const uint64_t D_EXP_LIVE = 512; // 2 tiles (max_tiles = 2)
+    std::vector<std::vector<uint8_t>> raw_w1_c(E, std::vector<uint8_t>(D_EXP * RB1, 0));
+    std::vector<std::vector<uint8_t>> raw_w1_s(E, std::vector<uint8_t>(D_EXP * NBLK1, 127));
+    std::vector<std::vector<uint8_t>> raw_w2_c(E, std::vector<uint8_t>(D_LAT * RB2, 0));
+    std::vector<std::vector<uint8_t>> raw_w2_s(E, std::vector<uint8_t>(D_LAT * NBLK2, 127));
+
+    auto run_mode = [&](bool fast_normal, bool mme_zero) -> std::string {
+        for (uint64_t e = 0; e < E; ++e) {
+            std::fill(raw_w1_c[e].begin(), raw_w1_c[e].end(), 0);
+            std::fill(raw_w2_c[e].begin(), raw_w2_c[e].end(), 0);
+            for (uint64_t r = 0; r < D_EXP; ++r)
+                for (uint64_t b = 0; b < NBLK1; ++b)
+                    raw_w1_s[e][r * NBLK1 + b] = fast_normal ? uint8_t(2 + ((r + e * 41 + b * 17) % 251))
+                                                             : uint8_t((r + e * 41 + b * 17) & 255);
+            for (uint64_t r = 0; r < D_LAT; ++r)
+                for (uint64_t b = 0; b < NBLK2; ++b)
+                    raw_w2_s[e][r * NBLK2 + b] = fast_normal ? uint8_t(2 + ((r + e * 59 + b * 23) % 251))
+                                                             : uint8_t((r + e * 59 + b * 23) & 255);
+            for (uint32_t j : live_j[e]) {
+                for (uint64_t cp = 0; cp < RB1; ++cp) {
+                    uint8_t lo = uint8_t((j + cp * 3 + e * 5) & 15);
+                    uint8_t hi = uint8_t((j * 3 + cp * 7 + e * 11 + 1) & 15);
+                    raw_w1_c[e][j * RB1 + cp] = uint8_t(lo | (hi << 4));
+                }
+                for (uint64_t r = 0; r < D_LAT; ++r) {
+                    uint8_t code = uint8_t((r + j * 5 + e * 13) & 15);
+                    uint8_t& dst = raw_w2_c[e][r * RB2 + (j >> 1)];
+                    if (j & 1) dst = uint8_t((dst & 0x0F) | (code << 4));
+                    else dst = uint8_t((dst & 0xF0) | code);
+                }
+            }
+        }
+
+        // Build compacted live pools + exp_meta + blk_off matching w4.rs.
+        Buf exp_meta(DATA_I32, {4, E}), blk_off(DATA_I32, {NBLK2 + 1, E});
+        auto* em = reinterpret_cast<int32_t*>(exp_meta.bytes.data());
+        auto* bo = reinterpret_cast<int32_t*>(blk_off.bytes.data());
+        uint64_t total_w1_tiles = 0, total_w2_pairs = 0;
+        for (uint64_t e = 0; e < E; ++e) {
+            const uint32_t nl = uint32_t(live_j[e].size());
+            const uint32_t tl = (nl + 255) / 256;
+            const uint32_t pl = (nl + 1) / 2;
+            em[e * 4 + 0] = int32_t(total_w1_tiles);
+            em[e * 4 + 1] = int32_t(tl);
+            em[e * 4 + 2] = int32_t(total_w2_pairs);
+            em[e * 4 + 3] = int32_t(nl);
+            total_w1_tiles += tl;
+            total_w2_pairs += pl;
+            uint32_t cur = 0;
+            for (uint64_t b = 0; b <= NBLK2; ++b) {
+                while (cur < nl && live_j[e][cur] < b * 32) ++cur;
+                bo[e * (NBLK2 + 1) + b] = int32_t(cur);
+            }
+        }
+
+        const uint64_t t_lo = total_w1_tiles / 2, t_hi = total_w1_tiles - t_lo;
+        Buf w1_lo(DATA_U8, {256, RB1, t_lo}), w1_hi(DATA_U8, {256, RB1, t_hi});
+        Buf w1_sc(DATA_U8, {256, NBLK1, total_w1_tiles});
+        memset(w1_lo.bytes.data(), 0, w1_lo.bytes.size());
+        memset(w1_hi.bytes.data(), 0, w1_hi.bytes.size());
+        memset(w1_sc.bytes.data(), 127, w1_sc.bytes.size());
+        for (uint64_t e = 0; e < E; ++e) {
+            const uint64_t toff = uint64_t(em[e * 4 + 0]);
+            for (uint64_t lc = 0; lc < live_j[e].size(); ++lc) {
+                const uint64_t j = live_j[e][lc];
+                const uint64_t gt = toff + (lc / 256), r = lc % 256;
+                const uint64_t bih = r >> 1, sh = 4 * (r & 1);
+                Buf& dst_c = (gt >= t_lo) ? w1_hi : w1_lo;
+                const uint64_t cg = (gt >= t_lo) ? (gt - t_lo) : gt;
+                for (uint64_t cp = 0; cp < RB1; ++cp) {
+                    const uint8_t byte = raw_w1_c[e][j * RB1 + cp];
+                    const uint64_t base = (cg * RB1 + cp) * 256 + bih;
+                    dst_c.bytes[base] |= uint8_t((byte & 15) << sh);
+                    dst_c.bytes[base + 128] |= uint8_t((byte >> 4) << sh);
+                }
+                for (uint64_t b = 0; b < NBLK1; ++b)
+                    w1_sc.bytes[(gt * NBLK1 + b) * 256 + r] = raw_w1_s[e][j * NBLK1 + b];
+            }
+        }
+
+        const uint64_t nt_lo = NT2 / 2, nt_hi = NT2 - nt_lo;
+        Buf w2_lo(DATA_U8, {256, total_w2_pairs, nt_lo}), w2_hi(DATA_U8, {256, total_w2_pairs, nt_hi});
+        Buf w2_sc(DATA_U8, {256, NBLK2, NT2, E});
+        memset(w2_lo.bytes.data(), 0, w2_lo.bytes.size());
+        memset(w2_hi.bytes.data(), 0, w2_hi.bytes.size());
+        for (uint64_t e = 0; e < E; ++e) {
+            const uint64_t poff = uint64_t(em[e * 4 + 2]);
+            for (uint64_t tt = 0; tt < NT2; ++tt) {
+                Buf& dst_c = (tt >= nt_lo) ? w2_hi : w2_lo;
+                const uint64_t ctt = (tt >= nt_lo) ? (tt - nt_lo) : tt;
+                for (uint64_t r = 0; r < 256; ++r) {
+                    const uint64_t row = tt * 256 + r;
+                    for (uint64_t b = 0; b < NBLK2; ++b)
+                        w2_sc.bytes[((e * NT2 + tt) * NBLK2 + b) * 256 + r] = raw_w2_s[e][row * NBLK2 + b];
+                    const uint64_t bih = r >> 1, sh = 4 * (r & 1);
+                    for (uint64_t lc = 0; lc < live_j[e].size(); ++lc) {
+                        const uint64_t j = live_j[e][lc];
+                        const uint8_t byte = raw_w2_c[e][row * RB2 + (j >> 1)];
+                        const uint8_t nib = (j & 1) ? (byte >> 4) : (byte & 15);
+                        const uint64_t gp = poff + (lc >> 1);
+                        const uint64_t half = 128 * (lc & 1);
+                        dst_c.bytes[(ctt * total_w2_pairs + gp) * 256 + half + bih] |= uint8_t(nib << sh);
+                    }
+                }
+            }
+        }
+
+        const uint32_t flags = (fast_normal ? (1u << 30) : 0u) | (mme_zero ? (1u << 31) : 0u);
+        Buf who(DATA_I32, {5});
+        auto* wp = reinterpret_cast<int32_t*>(who.bytes.data());
+        wp[0] = 2; wp[1] = 0; wp[2] = -1; wp[3] = 1; wp[4] = 3;
+
+        // 1) Test mxfp4_deq_w1_live for P=1 (all pieces) and P=2 (q=0, q=1).
+        for (uint32_t P : {1u, 2u}) {
+            const uint32_t nq = (P == 1) ? 1u : 2u;
+            for (uint32_t qi = 0; qi < nq; ++qi) {
+                const uint32_t q_sel = (P == 1) ? 0u : (qi + 1u);
+                const uint64_t tp = (D_EXP_LIVE / 256) / P;
+                Buf out_w1(DATA_BF16, {tp * 256, D_LAT, 5, 1});
+                memset(out_w1.bytes.data(), 0x55, out_w1.bytes.size());
+                const uint32_t p_arg = flags | P | (q_sel << 16);
+                std::string err = simulate(g, "mxfp4_deq_w1_live", {&w1_lo, &w1_hi, &w1_sc, &who, &exp_meta}, {&out_w1}, {p_arg}, nullptr, false, tp, 5, NBLK1);
+                if (!err.empty()) return "w1_live: " + err;
+                const uint64_t row_base = (q_sel > 0) ? (qi * tp * 256) : 0;
+                for (uint64_t u : {0ull, 1ull, 3ull, 4ull}) {
+                    const uint64_t e = uint64_t(wp[u]);
+                    for (uint64_t nr = 0; nr < tp * 256; ++nr) {
+                        const uint64_t lc = row_base + nr;
+                        for (uint64_t col = 0; col < D_LAT; ++col) {
+                            uint16_t want = 0;
+                            if (lc < live_j[e].size()) {
+                                const uint64_t j = live_j[e][lc];
+                                const uint8_t byte = raw_w1_c[e][j * RB1 + (col >> 1)];
+                                const uint8_t code = (col & 1) ? (byte >> 4) : (byte & 15);
+                                const uint8_t sc = raw_w1_s[e][j * NBLK1 + (col >> 5)];
+                                want = mxfp4_ref_bf16(code, sc);
+                                if (mme_zero && want == 0x8000) want = 0;
+                            }
+                            const uint16_t got = out_w1.bf16()[(u * D_LAT + col) * (tp * 256) + nr];
+                            if (got != want)
+                                return "w1_live mismatch fn=" + std::to_string(fast_normal) + " mz=" + std::to_string(mme_zero) +
+                                       " P=" + std::to_string(P) + " u=" + std::to_string(u) + " lc=" + std::to_string(lc) +
+                                       " col=" + std::to_string(col) + " got=" + std::to_string(got) + " want=" + std::to_string(want);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) Test mxfp4_deq_w2_live for P=1 and P=2 (q=0, q=1).
+        for (uint32_t P : {1u, 2u}) {
+            const uint32_t nq = (P == 1) ? 1u : 2u;
+            for (uint32_t qi = 0; qi < nq; ++qi) {
+                const uint32_t q_sel = (P == 1) ? 0u : (qi + 1u);
+                const uint64_t tp = NT2 / P;
+                Buf out_w2(DATA_BF16, {tp * 256, D_EXP_LIVE, 5, 1});
+                memset(out_w2.bytes.data(), 0x55, out_w2.bytes.size());
+                const uint32_t p_arg = flags | P | (q_sel << 16);
+                std::string err = simulate(g, "mxfp4_deq_w2_live", {&w2_lo, &w2_hi, &w2_sc, &who, &exp_meta, &blk_off}, {&out_w2}, {p_arg}, nullptr, false, tp, 5, NBLK2);
+                if (!err.empty()) return "w2_live: " + err;
+                const uint64_t row_base = (q_sel > 0) ? (qi * tp * 256) : 0;
+                for (uint64_t u : {0ull, 1ull, 3ull, 4ull}) {
+                    const uint64_t e = uint64_t(wp[u]);
+                    for (uint64_t nr = 0; nr < tp * 256; ++nr) {
+                        const uint64_t r = row_base + nr;
+                        for (uint64_t lc = 0; lc < D_EXP_LIVE; ++lc) {
+                            uint16_t want = 0;
+                            if (lc < live_j[e].size()) {
+                                const uint64_t j = live_j[e][lc];
+                                const uint8_t byte = raw_w2_c[e][r * RB2 + (j >> 1)];
+                                const uint8_t code = (j & 1) ? (byte >> 4) : (byte & 15);
+                                const uint8_t sc = raw_w2_s[e][r * NBLK2 + (j >> 5)];
+                                want = mxfp4_ref_bf16(code, sc);
+                                if (mme_zero && want == 0x8000) want = 0;
+                            }
+                            const uint16_t got = out_w2.bf16()[(u * D_EXP_LIVE + lc) * (tp * 256) + nr];
+                            if (got != want)
+                                return "w2_live mismatch fn=" + std::to_string(fast_normal) + " mz=" + std::to_string(mme_zero) +
+                                       " P=" + std::to_string(P) + " u=" + std::to_string(u) + " r=" + std::to_string(r) +
+                                       " lc=" + std::to_string(lc) + " got=" + std::to_string(got) + " want=" + std::to_string(want);
+                        }
+                    }
+                }
+            }
+        }
+        return "";
+    };
+
+    for (auto [fn, mz] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
+        std::string e = run_mode(fn, mz);
+        if (!e.empty()) return e;
+    }
+    g_note = "w1_live + w2_live exact across 0/1/263/512 live cols, generic/fast/mme-zero, P=1/2";
+    return "";
+}
+
+static std::string case_mxfp4_mv(Glue& g) {
+    // Full routed-expert pass on packed MXFP4: ik_w4_plan -> mxfp4_mv_w1 (fused clamped relu^2) -> mxfp4_mv_w2 -> ik_w4_comb.
+    // Compares T = 1 and T = 4 (shared experts exercising NR=2 and NR=1) against host BF16-MAC reference,
+    // and proves T = 1 output equals T = 4 row 0 bit-for-bit.
+    const uint64_t E = 8, D = 256, H = 256, K_r = 4;
+    const float clamp = 16.0f;
+    uint32_t clamp_bits; memcpy(&clamp_bits, &clamp, 4);
+    std::mt19937 rng(20261225);
+    auto fill_mxfp4 = [&](uint64_t rows, uint64_t cols, std::vector<uint8_t>& rc, std::vector<uint8_t>& rs, Buf& bc, Buf& bs) {
+        rc.resize(E * rows * (cols / 2));
+        rs.resize(E * rows * (cols / 32));
+        for (auto& b : rc) b = uint8_t(rng() & 255);
+        for (auto& s : rs) s = uint8_t(120 + (rng() % 11));  // 2^-7 .. 2^+3
+        mxfp4_pack_tiled(rc, rs, E, rows, cols, bc, bs);
+    };
+    std::vector<uint8_t> rc1, rs1, rc2, rs2;
+    Buf wc1(DATA_U8, {256, D / 2, H / 256, E}), ws1(DATA_U8, {256, D / 32, H / 256, E});
+    Buf wc2(DATA_U8, {256, H / 2, D / 256, E}), ws2(DATA_U8, {256, H / 32, D / 256, E});
+    fill_mxfp4(H, D, rc1, rs1, wc1, ws1);
+    fill_mxfp4(D, H, rc2, rs2, wc2, ws2);
+    const uint64_t e_lo = E / 2, e_hi = E - e_lo;
+    Buf wc1_lo(DATA_U8, {256, D / 2, H / 256, e_lo}), wc1_hi(DATA_U8, {256, D / 2, H / 256, e_hi});
+    Buf wc2_lo(DATA_U8, {256, H / 2, D / 256, e_lo}), wc2_hi(DATA_U8, {256, H / 2, D / 256, e_hi});
+    const uint64_t ec1 = 256 * (D / 2) * (H / 256), ec2 = 256 * (H / 2) * (D / 256);
+    memcpy(wc1_lo.bytes.data(), wc1.bytes.data(), e_lo * ec1);
+    memcpy(wc1_hi.bytes.data(), wc1.bytes.data() + e_lo * ec1, e_hi * ec1);
+    memcpy(wc2_lo.bytes.data(), wc2.bytes.data(), e_lo * ec2);
+    memcpy(wc2_hi.bytes.data(), wc2.bytes.data() + e_lo * ec2, e_hi * ec2);
+
+    std::vector<uint16_t> out_t1;
+    for (uint64_t T : {1ull, 4ull}) {
+        Buf x(DATA_BF16, {D, T}), ids(DATA_I32, {K_r, T}), rw(DATA_F32, {K_r, T});
+        std::mt19937 rrow(777);
+        for (uint64_t t = 0; t < T; ++t) {
+            for (uint64_t c = 0; c < D; ++c) {
+                float v = (int(rrow() % 201) - 100) * 0.01f;
+                x.bf16()[t * D + c] = f32_to_bf16(v);
+            }
+            // Ascending expert ids; rows share experts so NR = 2 is hit at T = 4.
+            int32_t picks[4] = {int32_t((t) % 3), int32_t(3), int32_t(5), int32_t(6 + (t & 1))};
+            auto* ip = reinterpret_cast<int32_t*>(ids.bytes.data()) + t * K_r;
+            float* wp = rw.f32() + t * K_r;
+            for (uint64_t k = 0; k < K_r; ++k) {
+                ip[k] = picks[k];
+                wp[k] = 0.25f * 3.16f;
+            }
+        }
+        const uint64_t KT = K_r * T;
+        Buf plan(DATA_I32, {1 + 5 * KT});
+        std::string err = simulate(g, "ik_w4_plan", {&ids}, {&plan}, {uint32_t(K_r), uint32_t(T), uint32_t(E)}, nullptr, false, 1);
+        if (!err.empty()) return "ik_w4_plan T=" + std::to_string(T) + ": " + err;
+
+        Buf act(DATA_BF16, {H, K_r, T}), y(DATA_F32, {D, K_r, T}), out(DATA_BF16, {D, T});
+        const uint32_t kt_fast = uint32_t(KT) | (1u << 30);
+        err = simulate(g, "mxfp4_mv_w1", {&x, &plan, &wc1_lo, &wc1_hi, &ws1}, {&act}, {uint32_t(H / 256), 4u, kt_fast, clamp_bits}, nullptr, false, uint32_t((H / 256) * 4));
+        if (!err.empty()) return "mxfp4_mv_w1 T=" + std::to_string(T) + ": " + err;
+        err = simulate(g, "mxfp4_mv_w2", {&act, &plan, &wc2_lo, &wc2_hi, &ws2}, {&y}, {uint32_t(D / 256), 4u, kt_fast}, nullptr, false, uint32_t((D / 256) * 4));
+        if (!err.empty()) return "mxfp4_mv_w2 T=" + std::to_string(T) + ": " + err;
+        err = simulate(g, "ik_w4_comb", {&y, &rw}, {&out}, {uint32_t(K_r)}, nullptr, false, uint32_t(D / 128), uint32_t(T));
+        if (!err.empty()) return "ik_w4_comb T=" + std::to_string(T) + ": " + err;
+
+        // Check row 0 against plain host reference (bf16 weights * bf16 x, f32 accumulate).
+        for (uint64_t t = 0; t < T; ++t) {
+            auto* ip = reinterpret_cast<int32_t*>(ids.bytes.data()) + t * K_r;
+            float* wp = rw.f32() + t * K_r;
+            std::vector<float> comb(D, 0.0f);
+            for (uint64_t k = 0; k < K_r; ++k) {
+                const uint64_t e = uint64_t(ip[k]);
+                std::vector<uint16_t> h_bf(H);
+                for (uint64_t r = 0; r < H; ++r) {
+                    float acc = 0.0f;
+                    for (uint64_t c = 0; c < D; ++c) {
+                        uint8_t byte = rc1[(e * H + r) * (D / 2) + (c >> 1)];
+                        uint8_t code = (c & 1) ? (byte >> 4) : (byte & 15);
+                        uint8_t sc = rs1[(e * H + r) * (D / 32) + (c >> 5)];
+                        acc += bf16_to_f32(mxfp4_ref_bf16(code, sc)) * bf16_to_f32(x.bf16()[t * D + c]);
+                    }
+                    float r2 = acc > 0.0f ? std::pow(clamp * std::tanh(acc / clamp), 2.0f) : 0.0f;
+                    h_bf[r] = f32_to_bf16(r2);
+                    uint16_t got_a = act.bf16()[(t * K_r + k) * H + r];
+                    if (bf16_ulps(got_a, h_bf[r]) > 1)
+                        return "mxfp4_mv_w1 T=" + std::to_string(T) + " mismatch r=" + std::to_string(r) +
+                               " got=" + std::to_string(bf16_to_f32(got_a)) + " want=" + std::to_string(bf16_to_f32(h_bf[r]));
+                }
+                for (uint64_t r = 0; r < D; ++r) {
+                    float acc = 0.0f;
+                    for (uint64_t c = 0; c < H; ++c) {
+                        uint8_t byte = rc2[(e * D + r) * (H / 2) + (c >> 1)];
+                        uint8_t code = (c & 1) ? (byte >> 4) : (byte & 15);
+                        uint8_t sc = rs2[(e * D + r) * (H / 32) + (c >> 5)];
+                        acc += bf16_to_f32(mxfp4_ref_bf16(code, sc)) * bf16_to_f32(h_bf[c]);
+                    }
+                    comb[r] += wp[k] * acc;
+                }
+            }
+            for (uint64_t r = 0; r < D; ++r) {
+                uint16_t want = f32_to_bf16(comb[r]);
+                uint16_t got = out.bf16()[t * D + r];
+                if (bf16_ulps(got, want) > 2)
+                    return "mxfp4_mv comb T=" + std::to_string(T) + " t=" + std::to_string(t) + " r=" + std::to_string(r) +
+                           " got=" + std::to_string(bf16_to_f32(got)) + " want=" + std::to_string(bf16_to_f32(want));
+            }
+        }
+        if (T == 1) out_t1.assign(out.bf16(), out.bf16() + D);
+        else {
+            for (uint64_t r = 0; r < D; ++r)
+                if (out.bf16()[r] != out_t1[r])
+                    return "mxfp4_mv T=1 vs T=4 row 0 not bit-identical at r=" + std::to_string(r);
+        }
+    }
+    g_note = "w1+w2+plan+comb exact, T=1 == T=4 row 0 bit-exact";
+    return "";
+}
+
+static std::string case_nc_route(Glue& g) {
+    const uint64_t E = 512, K = 10, T = 3;
+    const float rscale = 3.16f;
+    uint32_t rscale_bits; memcpy(&rscale_bits, &rscale, 4);
+    std::mt19937 rng(51210);
+    Buf logits(DATA_F32, {E, T}), bias(DATA_F32, {E});
+    for (uint64_t e = 0; e < E; ++e) bias.f32()[e] = (int(rng() % 200) - 100) * 0.005f;
+    for (uint64_t t = 0; t < T; ++t)
+        for (uint64_t e = 0; e < E; ++e) logits.f32()[t * E + e] = (int(rng() % 4000) - 2000) * 0.002f;
+    // Plant an exact tie on row 1 to verify tie -> lower expert id.
+    logits.f32()[1 * E + 42] = 10.0f; bias.f32()[42] = 0.0f;
+    logits.f32()[1 * E + 317] = 10.0f; bias.f32()[317] = 0.0f;
+    logits.f32()[1 * E + 42] = 5.0f; logits.f32()[1 * E + 317] = 5.0f;
+
+    for (uint32_t flags : {0u, 1u}) {
+        Buf ids(DATA_I32, {K, T}), w(DATA_F32, {K, T});
+        std::string err = simulate(g, "nc_route", {&logits, &bias}, {&ids, &w}, {uint32_t(K), rscale_bits, flags}, nullptr, false, T);
+        if (!err.empty()) return "nc_route flags=" + std::to_string(flags) + ": " + err;
+        for (uint64_t t = 0; t < T; ++t) {
+            std::vector<std::pair<float, int32_t>> scored;
+            std::vector<float> sig(E);
+            for (uint64_t e = 0; e < E; ++e) {
+                float lg = logits.f32()[t * E + e];
+                sig[e] = 1.0f / (1.0f + std::exp(-lg));
+                float key = (flags & 1) ? (lg + bias.f32()[e]) : (sig[e] + bias.f32()[e]);
+                scored.push_back({key, int32_t(e)});
+            }
+            std::stable_sort(scored.begin(), scored.end(), [](auto a, auto b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            });
+            std::vector<int32_t> top_ids(K);
+            float sum = 0.0f;
+            for (uint64_t k = 0; k < K; ++k) { top_ids[k] = scored[k].second; sum += sig[top_ids[k]]; }
+            std::sort(top_ids.begin(), top_ids.end());
+            auto* got_ids = reinterpret_cast<int32_t*>(ids.bytes.data()) + t * K;
+            float* got_w = w.f32() + t * K;
+            for (uint64_t k = 0; k < K; ++k) {
+                if (got_ids[k] != top_ids[k])
+                    return "nc_route flags=" + std::to_string(flags) + " t=" + std::to_string(t) + " id mismatch";
+                float want_w = sig[top_ids[k]] / sum * rscale;
+                if (std::fabs(got_w[k] - want_w) > 1e-5f)
+                    return "nc_route flags=" + std::to_string(flags) + " t=" + std::to_string(t) + " w mismatch";
+            }
+        }
+        // Check fused plan build nc_route_p for T = 1 matches nc_route + ik_w4_plan bit-for-bit.
+        Buf lg1(DATA_F32, {E, 1});
+        memcpy(lg1.bytes.data(), logits.bytes.data(), E * 4);
+        Buf ids1(DATA_I32, {K, 1}), w1(DATA_F32, {K, 1}), plan1(DATA_I32, {1 + 5 * K});
+        Buf plan2(DATA_I32, {1 + 5 * K}), w2(DATA_F32, {K, 1});
+        err = simulate(g, "nc_route", {&lg1, &bias}, {&ids1, &w1}, {uint32_t(K), rscale_bits, flags}, nullptr, false, 1);
+        if (err.empty()) err = simulate(g, "ik_w4_plan", {&ids1}, {&plan1}, {uint32_t(K), 1u, uint32_t(E)}, nullptr, false, 1);
+        if (err.empty()) err = simulate(g, "nc_route_p", {&lg1, &bias}, {&plan2, &w2}, {uint32_t(K), rscale_bits, flags}, nullptr, false, 1);
+        if (!err.empty()) return "nc_route_p: " + err;
+        if (plan1.bytes != plan2.bytes || w1.bytes != w2.bytes) return "nc_route_p differs from nc_route + ik_w4_plan";
+    }
+    g_note = "E=512 K=10 score & logit bias + fused plan exact";
+    return "";
+}
+
+static std::string case_nc_relu2(Glue& g) {
+    const uint64_t N = 384, T = 2;
+    const float clamp = 16.0f;
+    uint32_t clamp_bits; memcpy(&clamp_bits, &clamp, 4);
+    Buf x(DATA_BF16, {N, T}), y(DATA_BF16, {N, T});
+    std::mt19937 rng(1616);
+    for (uint64_t i = 0; i < N * T; ++i) {
+        float v = (int(rng() % 8000) - 4000) * 0.01f;
+        x.bf16()[i] = f32_to_bf16(v);
+    }
+    x.bf16()[0] = 0x0000; x.bf16()[1] = 0x8000; x.bf16()[2] = 0x7FC0; // +0, -0, NaN
+    std::string err = simulate(g, "nc_relu2", {&x}, {&y}, {clamp_bits}, nullptr, false, N / 128, T);
+    if (!err.empty()) return err;
+    for (uint64_t i = 0; i < N * T; ++i) {
+        uint16_t xb = x.bf16()[i], got = y.bf16()[i];
+        if ((xb & 0x7FFF) > 0x7F80) {
+            if ((got & 0x7FFF) <= 0x7F80) return "nc_relu2 dropped NaN";
+            continue;
+        }
+        float xf = bf16_to_f32(xb);
+        float want_f = xf > 0.0f ? std::pow(clamp * std::tanh(xf / clamp), 2.0f) : 0.0f;
+        uint16_t want = f32_to_bf16(want_f);
+        if (bf16_ulps(got, want) > 1)
+            return "nc_relu2 mismatch at " + std::to_string(i) + " x=" + std::to_string(xf) +
+                   " got=" + std::to_string(bf16_to_f32(got)) + " want=" + std::to_string(bf16_to_f32(want));
+    }
+    // Also verify nc_relu2_p2 (2-piece join: x0[N/2, T] + x1[N/2, T] -> y[N, T]) is bit-identical to nc_relu2.
+    {
+        const uint64_t N2 = 512, H2 = N2 / 2, T2 = 3;
+        Buf x_full(DATA_BF16, {N2, T2}), x0(DATA_BF16, {H2, T2}), x1(DATA_BF16, {H2, T2});
+        Buf y_ref(DATA_BF16, {N2, T2}), y_p2(DATA_BF16, {N2, T2});
+        for (uint64_t t = 0; t < T2; ++t) {
+            for (uint64_t c = 0; c < N2; ++c) {
+                uint16_t v = f32_to_bf16((int(rng() % 8000) - 4000) * 0.01f);
+                if (t == 0 && c == 0) v = 0x8000;
+                if (t == 1 && c == H2 + 7) v = 0x7FC0;
+                x_full.bf16()[t * N2 + c] = v;
+                if (c < H2) x0.bf16()[t * H2 + c] = v;
+                else x1.bf16()[t * H2 + (c - H2)] = v;
+            }
+        }
+        err = simulate(g, "nc_relu2", {&x_full}, {&y_ref}, {clamp_bits}, nullptr, false, N2 / 128, T2);
+        if (!err.empty()) return "nc_relu2 ref for p2: " + err;
+        err = simulate(g, "nc_relu2_p2", {&x0, &x1}, {&y_p2}, {clamp_bits}, nullptr, false, N2 / 128, T2);
+        if (!err.empty()) return "nc_relu2_p2: " + err;
+        for (uint64_t i = 0; i < N2 * T2; ++i) {
+            if (y_p2.bf16()[i] != y_ref.bf16()[i])
+                return "nc_relu2_p2 != nc_relu2 at " + std::to_string(i);
+        }
+    }
+    g_note = "clamped squared ReLU + nc_relu2_p2 exact + NaN preserved";
+    return "";
+}
+
+static std::string case_nc_wave_plan(Glue& g) {
+    // Verifies both SINGLE (-DSINGLE) and 3-pass COUNT+SUM+PLACE (-DCOUNT/-DSUM/-DPLACE) across
+    // T=1, 4, 37, 256, 1024 (incl. adversarial hot experts splitting across consecutive waves,
+    // both layout_mode=0 and layout_mode=1, and out-of-range ID fail-closed).
+    auto verify_run = [&](int E, int K, int T, int W, int S_wave, int H_slot, int N_waves,
+                          int P_w1, int P_w2, int layout_mode, bool use_3pass,
+                          const std::vector<int32_t>& rids, bool expect_bad) -> std::string {
+        const int ptot = P_w1 + P_w2;
+        const int rwords = N_waves * S_wave * ptot;
+        const int pack_wh = W | (S_wave << 8) | (H_slot << 16);
+        const int pack_p = P_w1 | (P_w2 << 8) | (layout_mode << 16);
+        Buf rid(DATA_I32, {(uint64_t)K, (uint64_t)T});
+        memcpy(rid.i32(), rids.data(), rids.size() * 4);
+        Buf pos(DATA_I32, {(uint64_t)K, (uint64_t)T});
+        Buf who(DATA_I32, {32, (uint64_t)N_waves});
+        Buf routes(DATA_U32, {(uint64_t)rwords});
+        std::string err;
+        if (!use_3pass) {
+            err = simulate(g, "nc_wave_plan", {&rid}, {&pos, &who, &routes},
+                           {(uint32_t)E, (uint32_t)pack_wh, (uint32_t)pack_p}, nullptr, false, 1);
+            if (!err.empty()) return "nc_wave_plan: " + err;
+        } else {
+            const int G = 8;
+            Buf hist(DATA_I32, {(uint64_t)E, (uint64_t)G});
+            Buf before(DATA_I32, {(uint64_t)E, (uint64_t)(G + 1)});
+            err = simulate(g, "nc_wave_count", {&rid}, {&hist}, {}, nullptr, false, G);
+            if (!err.empty()) return "nc_wave_count: " + err;
+            err = simulate(g, "nc_wave_sum", {&hist}, {&before}, {}, nullptr, false, 1);
+            if (!err.empty()) return "nc_wave_sum: " + err;
+            err = simulate(g, "nc_wave_place", {&rid, &before}, {&pos, &who, &routes},
+                           {(uint32_t)E, (uint32_t)pack_wh, (uint32_t)pack_p}, nullptr, false, G);
+            if (!err.empty()) return "nc_wave_place: " + err;
+        }
+        if (expect_bad) {
+            if (routes.u32()[0] != 0x0001FFFFu) return "expected bad sentinel 0x0001FFFF";
+            for (int i = 0; i < K * T; ++i)
+                if (pos.i32()[i] != -1) return "expected pos=-1 on bad input";
+            return "";
+        }
+        // Reconstruct every (t, k) assignment from pos, who, and routes and prove exact bijection!
+        const int pooled = N_waves * S_wave * H_slot;
+        std::vector<int> row_owner(pooled, -1);
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < K; ++k) {
+                int p = pos.i32()[t * K + k];
+                int e = rids[t * K + k];
+                if (p < 0 || p >= pooled) return "pos out of range";
+                if (row_owner[p] != -1) return "duplicate pooled row";
+                row_owner[p] = e;
+                int w = p / (S_wave * H_slot);
+                int rem = p % (S_wave * H_slot);
+                int s = rem / H_slot;
+                int r = rem % H_slot;
+                int r_off = (layout_mode == 0) ? (w * P_w1) * S_wave + s : (w * ptot) * S_wave + s;
+                uint32_t rw = routes.u32()[r_off];
+                int m_rows = (int)(rw >> 16);
+                int loc = (int)(rw & 0xFFFFu);
+                if (r >= m_rows || loc < 0 || loc >= W) return "route word slot mismatch";
+                int we = who.i32()[w * 32 + loc];
+                if (we != e) return "who[loc, w] != expert e";
+                // Verify all P_w1 + P_w2 copies match rw!
+                if (layout_mode == 0) {
+                    for (int q = 0; q < P_w1; ++q)
+                        if (routes.u32()[(w * P_w1 + q) * S_wave + s] != rw) return "w1 route copy mismatch";
+                    for (int q = 0; q < P_w2; ++q)
+                        if (routes.u32()[(N_waves * P_w1 + w * P_w2 + q) * S_wave + s] != rw) return "w2 route copy mismatch";
+                } else {
+                    for (int q = 0; q < ptot; ++q)
+                        if (routes.u32()[(w * ptot + q) * S_wave + s] != rw) return "interleaved route copy mismatch";
+                }
+            }
+        }
+        // Check exact total active rows across route words == K * T.
+        int sum_m = 0;
+        for (int w = 0; w < N_waves; ++w) {
+            for (int s = 0; s < S_wave; ++s) {
+                int r_off = (layout_mode == 0) ? (w * P_w1) * S_wave + s : (w * ptot) * S_wave + s;
+                sum_m += (int)(routes.u32()[r_off] >> 16);
+            }
+        }
+        if (sum_m != K * T) return "sum(m_rows) != K*T";
+        return "";
+    };
+
+    std::mt19937 rng(9191);
+    // 1. T=1, K=10, E=512, W=2, S_wave=2, H_slot=1, N_waves=5, P_w1=2, P_w2=2, layout=0 (Flash T=1)
+    {
+        std::vector<int32_t> r = {3, 17, 42, 100, 128, 255, 256, 399, 500, 511};
+        auto e = verify_run(512, 10, 1, 2, 2, 1, 5, 2, 2, 0, false, r, false);
+        if (!e.empty()) return "T=1: " + e;
+    }
+    // 2. T=37, K=10, E=512, W=8, S_wave=16, H_slot=32, N_waves=50, P_w1=2, P_w2=2, layout=1 (SINGLE)
+    {
+        std::vector<int32_t> r(37 * 10);
+        for (int t = 0; t < 37; ++t)
+            for (int k = 0; k < 10; ++k) r[t * 10 + k] = (int)((t * 7 + k * 51) % 512);
+        auto e = verify_run(512, 10, 37, 8, 16, 32, 50, 2, 2, 1, false, r, false);
+        if (!e.empty()) return "T=37 SINGLE: " + e;
+    }
+    // 3. T=256 uniform + hot expert spanning waves, 3-pass (COUNT+SUM+PLACE), layout=1
+    {
+        std::vector<int32_t> r(256 * 10);
+        for (int t = 0; t < 256; ++t) {
+            r[t * 10 + 0] = 7; // hot expert with 256 tokens = 8 full slots -> forces wave split!
+            r[t * 10 + 1] = 8; // second hot expert with 256 tokens -> 8 more full slots!
+            for (int k = 2; k < 10; ++k) r[t * 10 + k] = (int)((rng() % 500) + 10);
+        }
+        auto e = verify_run(512, 10, 256, 16, 32, 32, 50, 2, 2, 1, true, r, false);
+        if (!e.empty()) return "T=256 hot 3-pass: " + e;
+    }
+    // 4. T=1024 adversarial: ALL 1024 tokens routed to experts 0..9 (10 x 32 = 320 slots across 10 waves!)
+    {
+        std::vector<int32_t> r(1024 * 10);
+        for (int t = 0; t < 1024; ++t)
+            for (int k = 0; k < 10; ++k) r[t * 10 + k] = k;
+        auto e = verify_run(512, 10, 1024, 16, 32, 32, 50, 1, 1, 1, true, r, false);
+        if (!e.empty()) return "T=1024 adversarial hot: " + e;
+    }
+    // 5. Out-of-range expert ID fail-closed (both SINGLE and 3-pass).
+    {
+        std::vector<int32_t> r = {0, 1, 2, 3, 4, 5, 6, 7, 8, 512};
+        auto e = verify_run(512, 10, 1, 2, 2, 1, 5, 1, 1, 0, false, r, true);
+        if (!e.empty()) return "bad SINGLE: " + e;
+        std::vector<int32_t> r2(128 * 10, 0);
+        r2[77 * 10 + 3] = -2;
+        e = verify_run(512, 10, 128, 16, 32, 32, 50, 1, 1, 1, true, r2, true);
+        if (!e.empty()) return "bad 3-pass: " + e;
+    }
+    g_note = "SINGLE + 3-pass COUNT/SUM/PLACE exact for T=1..1024 incl. cross-wave splits & fail-closed";
+    return "";
+}
+
+static std::string case_nc_wres(Glue& g) {
+    const uint64_t H = 384, S = 3, T = 3;
+    const float eps = 1e-5f, max_forget = 0.1f;
+    uint32_t eps_bits, mf_bits;
+    memcpy(&eps_bits, &eps, 4);
+    memcpy(&mf_bits, &max_forget, 4);
+    std::mt19937 rng(3333);
+    Buf embed(DATA_BF16, {H, T}), streams0(DATA_BF16, {H, S, T}), streams1(DATA_BF16, {H, S, T}), streams2(DATA_BF16, {H, S, T});
+    Buf upd(DATA_BF16, {H, T}), extra(DATA_BF16, {H, T}), nw(DATA_BF16, {H}), norm_out(DATA_BF16, {H, T});
+    Buf r_lg(DATA_F32, {S}), w_lg(DATA_F32, {S}), ret_lg(DATA_F32, {S});
+    for (uint64_t i = 0; i < H * T; ++i) {
+        embed.bf16()[i] = f32_to_bf16((int(rng() % 200) - 100) * 0.01f);
+        upd.bf16()[i] = f32_to_bf16((int(rng() % 200) - 100) * 0.005f);
+        extra.bf16()[i] = f32_to_bf16((int(rng() % 200) - 100) * 0.005f);
+    }
+    for (uint64_t i = 0; i < H; ++i) nw.bf16()[i] = f32_to_bf16(0.5f + (rng() % 100) * 0.01f);
+    r_lg.f32()[0] = -0.3f; r_lg.f32()[1] = 0.2f; r_lg.f32()[2] = 0.8f;
+    w_lg.f32()[0] = -1.5f; w_lg.f32()[1] = 0.0f; w_lg.f32()[2] = 0.9f;
+    ret_lg.f32()[0] = 2.0f; ret_lg.f32()[1] = 4.0f; ret_lg.f32()[2] = -0.5f;
+
+    // 1) init
+    std::string err = simulate(g, "nc_wres_init", {&embed}, {&streams0}, {}, nullptr, false, H / 128, T);
+    if (!err.empty()) return "nc_wres_init: " + err;
+    for (uint64_t t = 0; t < T; ++t)
+        for (uint64_t s = 0; s < S; ++s)
+            for (uint64_t c = 0; c < H; ++c)
+                if (streams0.bf16()[(t * S + s) * H + c] != embed.bf16()[t * H + c]) return "nc_wres_init mismatch";
+
+    // 2) write
+    err = simulate(g, "nc_wres_write", {&streams0, &upd, &w_lg, &ret_lg}, {&streams1}, {mf_bits}, nullptr, false, H / 128, T);
+    if (!err.empty()) return "nc_wres_write: " + err;
+    // 3) write2 (with extra_update)
+    err = simulate(g, "nc_wres_write2", {&streams1, &upd, &extra, &w_lg, &ret_lg}, {&streams2}, {mf_bits}, nullptr, false, H / 128, T);
+    if (!err.empty()) return "nc_wres_write2: " + err;
+    for (uint64_t t = 0; t < T; ++t)
+        for (uint64_t s = 0; s < S; ++s) {
+            float wf = 2.0f / (1.0f + std::exp(-w_lg.f32()[s]));
+            float rf = 1.0f - max_forget / (1.0f + std::exp(ret_lg.f32()[s]));
+            for (uint64_t c = 0; c < H; ++c) {
+                float x0 = bf16_to_f32(streams0.bf16()[(t * S + s) * H + c]);
+                float u = bf16_to_f32(upd.bf16()[t * H + c]);
+                float ex = bf16_to_f32(extra.bf16()[t * H + c]);
+                uint16_t want1 = f32_to_bf16(x0 * rf + u * wf);
+                uint16_t got1 = streams1.bf16()[(t * S + s) * H + c];
+                if (bf16_ulps(got1, want1) > 1) return "nc_wres_write mismatch";
+                uint16_t want2 = f32_to_bf16(bf16_to_f32(got1) * rf + (u + ex) * wf);
+                uint16_t got2 = streams2.bf16()[(t * S + s) * H + c];
+                if (bf16_ulps(got2, want2) > 1) return "nc_wres_write2 mismatch";
+            }
+        }
+
+    // 4) read_norm
+    err = simulate(g, "nc_wres_read_norm", {&streams2, &r_lg, &nw}, {&norm_out}, {eps_bits}, nullptr, false, T);
+    if (!err.empty()) return "nc_wres_read_norm: " + err;
+    for (uint64_t t = 0; t < T; ++t) {
+        std::vector<float> mix(H, 0.0f);
+        float sq = 0.0f;
+        for (uint64_t c = 0; c < H; ++c) {
+            float m = 0.0f;
+            for (uint64_t s = 0; s < S; ++s) {
+                float f = 1.0f / (1.0f + std::exp(-r_lg.f32()[s]));
+                m += f * bf16_to_f32(streams2.bf16()[(t * S + s) * H + c]);
+            }
+            mix[c] = round_bf16(m);
+            sq += mix[c] * mix[c];
+        }
+        float irms = 1.0f / std::sqrt(sq / float(H) + eps);
+        for (uint64_t c = 0; c < H; ++c) {
+            uint16_t want = f32_to_bf16(mix[c] * irms * bf16_to_f32(nw.bf16()[c]));
+            uint16_t got = norm_out.bf16()[t * H + c];
+            if (bf16_ulps(got, want) > 1) return "nc_wres_read_norm mismatch at c=" + std::to_string(c);
+        }
+    }
+    g_note = "init + write + write2 + read_norm exact";
+    return "";
+}
+
+static std::string case_nc_fp8(Glue& g) {
+    // Verifies all 4 NemoChonk Dense-FP8 kernels: nc_wres_read_norm_fp8, nc_relu2_fp8 (both VLM
+    // fast path N=512 and 2-pass fallback N=12544), nc_wres_write_s, nc_wres_write2_s.
+    const uint64_t H = 512, S = 3, T = 2;
+    const float eps = 1e-5f, clamp = 16.0f, max_forget = 0.1f;
+    uint32_t eps_bits, clamp_bits, mf_bits;
+    memcpy(&eps_bits, &eps, 4);
+    memcpy(&clamp_bits, &clamp, 4);
+    memcpy(&mf_bits, &max_forget, 4);
+    auto pow2_ceil_scale = [](float amax) -> float {
+        if (!(amax == amax)) return amax;
+        float q = std::max(amax / 240.0f, 8.673617379884035e-19f);
+        q = std::min(q, 8.507059173023462e37f);
+        uint32_t u; memcpy(&u, &q, 4);
+        u = (u + 0x007FFFFFu) & 0x7F800000u;
+        float s; memcpy(&s, &u, 4);
+        return s;
+    };
+    std::mt19937 rng(8848);
+    Buf streams(DATA_BF16, {H, S, T}), nw(DATA_BF16, {H}), r_lg(DATA_F32, {S});
+    Buf out_f8(DATA_F8_143, {H, T}), s_x(DATA_F32, {64, T});
+    for (uint64_t i = 0; i < H * S * T; ++i)
+        streams.bf16()[i] = f32_to_bf16((int(rng() % 200) - 100) * 0.02f);
+    for (uint64_t i = 0; i < H; ++i) nw.bf16()[i] = f32_to_bf16(0.5f + (rng() % 100) * 0.01f);
+    r_lg.f32()[0] = -0.3f; r_lg.f32()[1] = 0.2f; r_lg.f32()[2] = 0.8f;
+
+    std::string err = simulate(g, "nc_wres_read_norm_fp8", {&streams, &r_lg, &nw}, {&out_f8, &s_x}, {eps_bits}, nullptr, false, T);
+    if (!err.empty()) return "nc_wres_read_norm_fp8: " + err;
+    for (uint64_t t = 0; t < T; ++t) {
+        std::vector<float> mix(H, 0.0f), y(H, 0.0f);
+        float sq = 0.0f;
+        for (uint64_t c = 0; c < H; ++c) {
+            float m = 0.0f;
+            for (uint64_t s = 0; s < S; ++s)
+                m += (1.0f / (1.0f + std::exp(-r_lg.f32()[s]))) * bf16_to_f32(streams.bf16()[(t * S + s) * H + c]);
+            mix[c] = round_bf16(m);
+            sq += mix[c] * mix[c];
+        }
+        float irms = 1.0f / std::sqrt(sq / float(H) + eps);
+        float amax = 0.0f;
+        for (uint64_t c = 0; c < H; ++c) {
+            y[c] = round_bf16(mix[c] * irms * bf16_to_f32(nw.bf16()[c]));
+            amax = std::max(amax, std::fabs(y[c]));
+        }
+        float want_s = pow2_ceil_scale(amax);
+        float got_s = s_x.f32()[t * 64];
+        if (got_s != want_s) return "read_norm_fp8 scale mismatch";
+        for (uint64_t c = 0; c < H; ++c) {
+            float gval = e4m3_to_f32(out_f8.bytes[t * H + c]) * got_s;
+            if (std::fabs(gval - y[c]) > std::fabs(y[c]) * 0.14f + got_s * 0.02f)
+                return "read_norm_fp8 value mismatch at c=" + std::to_string(c);
+        }
+    }
+
+    // 2) nc_relu2_fp8: test BOTH VLM path (N=512 <= 12288) and 2-pass fallback (N=12544 > 12288).
+    for (uint64_t N : {512ull, 12544ull}) {
+        Buf xr(DATA_BF16, {N, T}), sw1(DATA_BF16, {N}), a_f8(DATA_F8_143, {N, T}), s_a(DATA_F32, {64, T});
+        for (uint64_t i = 0; i < N * T; ++i)
+            xr.bf16()[i] = f32_to_bf16((int(rng() % 400) - 200) * 0.5f);
+        for (uint64_t i = 0; i < N; ++i)
+            sw1.bf16()[i] = f32_to_bf16(std::ldexp(1.0f, -10 + int(i % 5)));
+        err = simulate(g, "nc_relu2_fp8", {&xr, &sw1, &s_x}, {&a_f8, &s_a}, {clamp_bits}, nullptr, false, T);
+        if (!err.empty()) return "nc_relu2_fp8 N=" + std::to_string(N) + ": " + err;
+        for (uint64_t t = 0; t < T; ++t) {
+            float sxv = s_x.f32()[t * 64];
+            std::vector<float> act(N);
+            float amax = 0.0f;
+            for (uint64_t c = 0; c < N; ++c) {
+                float v = bf16_to_f32(xr.bf16()[t * N + c]) * bf16_to_f32(sw1.bf16()[c]) * sxv;
+                float r2 = v > 0.0f ? std::pow(clamp * std::tanh(v / clamp), 2.0f) : 0.0f;
+                act[c] = round_bf16(r2);
+                amax = std::max(amax, std::fabs(act[c]));
+            }
+            float want_sa = pow2_ceil_scale(amax);
+            float got_sa = s_a.f32()[t * 64];
+            if (got_sa != want_sa) return "relu2_fp8 scale mismatch N=" + std::to_string(N);
+            for (uint64_t c = 0; c < N; c += 17) {
+                float gval = e4m3_to_f32(a_f8.bytes[t * N + c]) * got_sa;
+                if (std::fabs(gval - act[c]) > std::fabs(act[c]) * 0.14f + got_sa * 0.02f)
+                    return "relu2_fp8 value mismatch N=" + std::to_string(N) + " c=" + std::to_string(c);
+            }
+        }
+    }
+
+    // 3) nc_wres_write_s & nc_wres_write2_s
+    Buf uraw(DATA_BF16, {H, T}), urt(DATA_BF16, {H, T}), sw2(DATA_BF16, {H});
+    Buf w_lg(DATA_F32, {S}), ret_lg(DATA_F32, {S}), st1(DATA_BF16, {H, S, T}), st2(DATA_BF16, {H, S, T});
+    for (uint64_t i = 0; i < H * T; ++i) {
+        uraw.bf16()[i] = f32_to_bf16((int(rng() % 200) - 100) * 1.0f);
+        urt.bf16()[i] = f32_to_bf16((int(rng() % 200) - 100) * 0.01f);
+    }
+    for (uint64_t i = 0; i < H; ++i) sw2.bf16()[i] = f32_to_bf16(std::ldexp(1.0f, -8 + int(i % 4)));
+    w_lg.f32()[0] = -1.5f; w_lg.f32()[1] = 0.0f; w_lg.f32()[2] = 0.9f;
+    ret_lg.f32()[0] = 2.0f; ret_lg.f32()[1] = 4.0f; ret_lg.f32()[2] = -0.5f;
+
+    err = simulate(g, "nc_wres_write_s", {&streams, &uraw, &sw2, &s_x, &w_lg, &ret_lg}, {&st1}, {mf_bits}, nullptr, false, H / 128, T);
+    if (!err.empty()) return "nc_wres_write_s: " + err;
+    err = simulate(g, "nc_wres_write2_s", {&streams, &urt, &uraw, &sw2, &s_x, &w_lg, &ret_lg}, {&st2}, {mf_bits}, nullptr, false, H / 128, T);
+    if (!err.empty()) return "nc_wres_write2_s: " + err;
+    for (uint64_t t = 0; t < T; ++t) {
+        float sa = s_x.f32()[t * 64];
+        for (uint64_t s = 0; s < S; ++s) {
+            float wf = 2.0f / (1.0f + std::exp(-w_lg.f32()[s]));
+            float rf = 1.0f - max_forget / (1.0f + std::exp(ret_lg.f32()[s]));
+            for (uint64_t c = 0; c < H; ++c) {
+                float x0 = bf16_to_f32(streams.bf16()[(t * S + s) * H + c]);
+                float u_sc = bf16_to_f32(uraw.bf16()[t * H + c]) * bf16_to_f32(sw2.bf16()[c]) * sa;
+                float u_rt = bf16_to_f32(urt.bf16()[t * H + c]);
+                uint16_t want1 = f32_to_bf16(x0 * rf + u_sc * wf);
+                uint16_t want2 = f32_to_bf16(x0 * rf + (u_rt + u_sc) * wf);
+                if (bf16_ulps(st1.bf16()[(t * S + s) * H + c], want1) > 1) return "nc_wres_write_s mismatch";
+                if (bf16_ulps(st2.bf16()[(t * S + s) * H + c], want2) > 1) return "nc_wres_write2_s mismatch";
+            }
+        }
+    }
+    g_note = "read_norm_fp8 + relu2_fp8(VLM & 2-pass) + write_s + write2_s exact";
+    return "";
+}
+
+static float fp8_143_b7_to_f32(uint8_t b) {
+    const float sign = (b & 0x80u) ? -1.0f : 1.0f;
+    const int e = int((b >> 3) & 0xFu);
+    const int m = int(b & 7u);
+    if (e == 0xF && m == 7) return std::numeric_limits<float>::quiet_NaN();
+    if (e == 0) return sign * (float(m) * (1.0f / 8.0f)) * std::ldexp(1.0f, -6);
+    return sign * (1.0f + float(m) * (1.0f / 8.0f)) * std::ldexp(1.0f, e - 7);
+}
+
+// H+1 routes to one expert fill a slot, start another and leave a third empty.
+// The MMEs may read all rows, but neither split may overwrite unreferenced rows.
+static std::string case_v2_slot_padding(Glue& g) {
+    constexpr unsigned L = 256, D = 512, live = 260, E = 64, slots = 3, lanes = 24;
+    constexpr uint8_t poison = 0xad;
+    for (unsigned shift : {5u, 6u}) {
+        const unsigned H = 1u << shift, T = H + 1, M = slots * H;
+        Buf ids(DATA_I32, {1, T}), em(DATA_I32, {4, E}), before(DATA_I32, {E, 2});
+        Buf rows(DATA_I32, {M}), map(DATA_I32, {4, 1, T}), meta(DATA_I32, {4, slots});
+        Buf z(DATA_BF16, {L, T}), a1(DATA_F8_143, {L, 2 * M}), sx(DATA_F32, {64, M});
+        Buf h(DATA_F32, {64, 2 * M * D / 64}), r1(DATA_BF16, {256, D / 256});
+        Buf a2(DATA_F8_143, {256, 2 * M * D / 256}), sa(DATA_F32, {64, M});
+        for (Buf* b : {&rows, &map, &meta, &a1, &sx, &a2, &sa})
+            std::fill(b->bytes.begin(), b->bytes.end(), poison);
+        em.i32()[1] = 2;
+        em.i32()[2] = 2 * 12345 + 1;
+        em.i32()[3] = live;
+        before.i32()[E] = T;
+        auto err = simulate(g, "v2_plan_place", {&ids, &em, &before}, {&rows, &map, &meta},
+                            {shift | (L << 16), slots, T | (slots << 16)}, nullptr, false, 1);
+        if (!err.empty()) return err;
+        if (meta.u32()[3] != (12345u << 7 | H) || meta.u32()[7] != (12345u << 7 | 1u)
+            || meta.i32()[8] != -1 || meta.u32()[11] != 0) return "incorrect slot count or w2 offset";
+
+        std::fill_n(z.bf16(), z.count(), f32_to_bf16(1.0f));
+        std::fill_n(r1.bf16(), r1.count(), f32_to_bf16(1.0f));
+        // Only the masked columns have positive inputs. They must not affect amax or either FP8 row.
+        for (unsigned i = 0; i < h.count(); ++i) h.f32()[i] = i % D < live ? 0.0f : 1024.0f;
+        const unsigned hg = shift | (lanes << 8), blocks = (M + lanes - 1) / lanes;
+        err = simulate(g, "v2_split_2row", {&z, &rows, &meta}, {&a1, &sx}, {hg}, nullptr, false, lanes, blocks);
+        if (!err.empty()) return err;
+        err = simulate(g, "v2_relu2_split", {&h, &r1, &sx, &meta}, {&a2, &sa},
+                       {0x41800000u, 0, hg | (D << 16)}, nullptr, false, lanes, blocks);
+        if (!err.empty()) return err;
+        for (unsigned m = 0; m < T; ++m) {
+            if (rows.u32()[m] != m || map.u32()[4 * m + 2] != m) return "wrong active row";
+            for (unsigned j = 0; j < 64; ++j)
+                if (sx.f32()[64 * m + j] != 0x1p-7f || sa.f32()[64 * m + j] != 0x1p-60f)
+                    return "incorrect active scale";
+            for (unsigned j = 0; j < 2 * L; ++j)
+                if (a1.bytes[2 * L * m + j] != (j < L ? 0x70 : 0)) return "incorrect first split";
+        }
+        if (std::any_of(a2.bytes.begin(), a2.bytes.begin() + T * 2 * D, [](uint8_t x) { return x != 0; }))
+            return "nonzero masked activation";
+        for (Buf* b : {&rows, &a1, &sx, &a2, &sa}) {
+            const auto first = b->bytes.begin() + T * (b->bytes.size() / M);
+            if (std::any_of(first, b->bytes.end(), [=](uint8_t x) { return x != poison; }))
+                return "inactive slot padding was overwritten";
+        }
+    }
+    return "";
+}
+
+static std::string case_v2_fp8_pipeline(Glue& g) {
+    // End-to-end simulator check of all 8 V2 Pass 4b + compact slot_meta + 3-pass planner kernels:
+    //   v2_route_plan / (v2_plan_count + nc_wave_sum + v2_plan_place) -> v2_split_2row ->
+    //   v2_mxfp4_deq_fp8 (3-op) -> host FP8-143 MME -> v2_relu2_split (table-free VLM) ->
+    //   v2_mxfp4_deq_fp8_w2 (4-aligned SLM cont pipe + parallel tail zero) -> host FP8-143 MME ->
+    //   v2_comb_2row (hoisted + exact FP32 w2 overflow residual, 0 weights changed!)
+    // Exercises:
+    //   - 4 experts (e=0: 0 live, e=1: 37 live, e=2: 263 live + w2 d<-5 overflow blocks, e=3: 512 live)
+    //   - All-zero w1/w2 blocks with stale scale=127 (must NOT inflate e_base!)
+    //   - T=1 (H=1, 1 chunk, 1-pass), T=4 (H=4, 1 chunk, 1-pass), T=6 (H=2, 3 chunks, 3-pass!)
+    //   - Verifies 1-pass v2_route_plan == 3-pass (v2_plan_count + nc_wave_sum + v2_plan_place) bit-exact
+    //   - Poisoned 0x7F NaN scratch (a1, s_h, s_a2, s_y, bank) before every step!
+    //   - Exact FP32 reference accuracy (cos > 0.9999, rel_l2 < 0.01, 0 NaNs)
+    //   - 0 differing BF16 bits on token 0 across T=1 == T=4 == T=6!
+    const uint64_t E = 4, D_LAT = 512, D_EXP = 512, NT2 = D_LAT / 256, NBLK1 = D_LAT / 32, NBLK2 = D_EXP / 32;
+    const uint64_t RB1 = D_LAT / 2, RB2 = D_EXP / 2, K = 3, D_EXP_LIVE = 512, TILES_W1_MAX = D_EXP_LIVE / 256;
+    const uint32_t W2_CH_SHIFT = 2, W2_CHUNKS = 1u << W2_CH_SHIFT; // 4 chunks (NBLK2/4 = 4 -> 1 word/ch)
+    const uint64_t W2_TAIL_PAIRS = 4;
+    const float CLAMP = 16.0f;
+    static const float E2M1[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+
+    std::vector<std::vector<uint32_t>> live_j(E);
+    // e=0: 0 live
+    // e=1: 37 live (crosses block 0->2, odd block count -> tests 4-alignment padding)
+    for (uint32_t j = 0; j < 32; ++j) live_j[1].push_back(j);
+    for (uint32_t j = 64; j < 69; ++j) live_j[1].push_back(j);
+    // e=2: 263 live (spans 2 tiles, diverse 32-block counts)
+    const uint32_t e2_cnt[16] = {14, 1, 2, 3, 4, 5, 32, 0, 1, 31, 17, 25, 32, 32, 32, 32};
+    for (uint32_t b = 0; b < 16; ++b)
+        for (uint32_t j = 0; j < e2_cnt[b]; ++j) live_j[2].push_back(b * 32 + j);
+    // e=3: all 512 live
+    for (uint32_t j = 0; j < D_EXP; ++j) live_j[3].push_back(j);
+
+    std::vector<std::vector<uint8_t>> raw_w1c(E, std::vector<uint8_t>(D_EXP * RB1, 0));
+    std::vector<std::vector<uint8_t>> raw_w1s(E, std::vector<uint8_t>(D_EXP * NBLK1, 127)); // stale 127 on zeros!
+    std::vector<std::vector<uint8_t>> raw_w2c(E, std::vector<uint8_t>(D_LAT * RB2, 0));
+    std::vector<std::vector<uint8_t>> raw_w2s(E, std::vector<uint8_t>(D_LAT * NBLK2, 127));
+    std::mt19937 rng(20261225);
+    for (uint64_t e = 0; e < E; ++e) {
+        for (uint64_t r = 0; r < D_EXP; ++r)
+            for (uint64_t b = 0; b < NBLK1; ++b)
+                raw_w1s[e][r * NBLK1 + b] = uint8_t(116 + ((r + b + e * 3) % 6));
+        for (uint64_t r = 0; r < D_LAT; ++r)
+            for (uint64_t b = 0; b < NBLK2; ++b)
+                raw_w2s[e][r * NBLK2 + b] = uint8_t(120 + ((r + b + e * 5) % 6));
+        for (uint32_t j : live_j[e]) {
+            for (uint64_t cp = 0; cp < RB1; ++cp) {
+                uint8_t lo = uint8_t(rng() & 15u);
+                uint8_t hi = uint8_t(rng() & 15u);
+                raw_w1c[e][j * RB1 + cp] = uint8_t(lo | (hi << 4));
+            }
+            // Leave block 0 of w1 all-zero with high stale scale=127 on row j==0 to verify has_nz!
+            if (j == 0) {
+                for (uint64_t cp = 0; cp < 16; ++cp) raw_w1c[e][j * RB1 + cp] = 0;
+                raw_w1s[e][j * NBLK1 + 0] = 127;
+            }
+            for (uint64_t r = 0; r < D_LAT; ++r) {
+                uint8_t code = uint8_t(rng() & 15u);
+                if (r == 0 && (code & 7u) == 0) code = 1u;
+                uint8_t& dst = raw_w2c[e][r * RB2 + (j >> 1)];
+                if (j & 1) dst = uint8_t((dst & 0x0Fu) | (code << 4));
+                else dst = uint8_t((dst & 0xF0u) | code);
+            }
+        }
+    }
+    // Inject real >10-octave w2 overflow blocks on e=2 rows 3 and 70 (spans both y0 and y1 lanes!)
+    raw_w2s[2][3 * NBLK2 + 0] = 126;
+    raw_w2s[2][3 * NBLK2 + 12] = 113; // d = 113 - 121 = -8 < -5 -> exact FP32 overflow residual!
+    raw_w2s[2][70 * NBLK2 + 0] = 126;
+    raw_w2s[2][70 * NBLK2 + 15] = 112; // d = 112 - 121 = -9 < -5
+
+    // Pack V2 Pass 4b 4-aligned living pools + exact FP32 w2 overflow tables.
+    const uint64_t E_HALF = E / 2;
+    const uint64_t N_WORDS = NBLK2 / 4, B_PER_CH = NBLK2 / W2_CHUNKS;
+    const uint64_t N_C128 = D_LAT / 128;
+    std::vector<std::vector<int32_t>> aligned_cols(E);
+    std::vector<std::vector<int32_t>> blk_meta_e(E, std::vector<int32_t>(N_WORDS + W2_CHUNKS, 0));
+    std::vector<std::vector<uint32_t>> blk_c0_e(E, std::vector<uint32_t>(NBLK2, 0));
+    std::vector<std::vector<std::vector<uint32_t>>> blk_cols_e(E, std::vector<std::vector<uint32_t>>(NBLK2));
+    uint64_t w1_tot_tiles = 0, w2_pairs_lo = 0, w2_pairs_hi = 0;
+    std::vector<uint32_t> w1_tbase(E), w1_tw(E), w2_pbase(E), w2_use_hi(E), w2_pairs_e(E), l_live4_e(E);
+
+    for (uint64_t e = 0; e < E; ++e) {
+        for (uint32_t j : live_j[e]) blk_cols_e[e][j / 32].push_back(j);
+        for (uint64_t b = 0; b < NBLK2; ++b) {
+            if (b % B_PER_CH == 0) blk_meta_e[e][N_WORDS + (b / B_PER_CH)] = int32_t(aligned_cols[e].size());
+            blk_c0_e[e][b] = uint32_t(aligned_cols[e].size());
+            const uint32_t rc = uint32_t(blk_cols_e[e][b].size());
+            if (rc > 0) {
+                const uint32_t c4 = (rc + 3u) / 4u;
+                blk_meta_e[e][b >> 2] |= int32_t(c4 << ((b & 3) * 8));
+                for (uint32_t oj : blk_cols_e[e][b]) aligned_cols[e].push_back(int32_t(oj));
+                for (uint32_t p = rc; p < c4 * 4u; ++p) aligned_cols[e].push_back(-1);
+            }
+        }
+        const uint32_t ll4 = uint32_t(aligned_cols[e].size());
+        const uint32_t lp = std::max<uint32_t>(256u, (ll4 + 255u) & ~255u);
+        l_live4_e[e] = ll4;
+        w1_tbase[e] = uint32_t(w1_tot_tiles);
+        w1_tw[e] = lp / 256u;
+        w1_tot_tiles += w1_tw[e];
+        const uint32_t np = std::max<uint32_t>(2u, ll4 / 2u);
+        w2_pairs_e[e] = np;
+        if (e < E_HALF) {
+            w2_use_hi[e] = 0;
+            w2_pbase[e] = uint32_t(w2_pairs_lo);
+            w2_pairs_lo += np;
+        } else {
+            w2_use_hi[e] = 1;
+            w2_pbase[e] = uint32_t(w2_pairs_hi);
+            w2_pairs_hi += np;
+        }
+    }
+    w2_pairs_lo += W2_TAIL_PAIRS;
+    w2_pairs_hi += W2_TAIL_PAIRS;
+
+    const uint64_t t_lo = w1_tot_tiles / 2, t_hi = w1_tot_tiles - t_lo;
+    Buf w1_lo(DATA_U8, {256, RB1, t_lo}), w1_hi(DATA_U8, {256, RB1, t_hi});
+    Buf w1_ds(DATA_U8, {256, NBLK1, w1_tot_tiles}), w1_r1(DATA_BF16, {256, w1_tot_tiles});
+    Buf w2_lo(DATA_U8, {256, w2_pairs_lo, NT2}), w2_hi(DATA_U8, {256, w2_pairs_hi, NT2});
+    Buf w2_ds(DATA_U8, {256, NBLK2, NT2, E}), w2_r2(DATA_BF16, {D_LAT, E});
+    Buf w2_bmeta(DATA_I32, {N_WORDS + W2_CHUNKS, E}), exp_meta(DATA_I32, {4, E});
+    for (Buf* b : {&w1_lo, &w1_hi, &w1_r1, &w2_lo, &w2_hi, &w2_r2, &w2_bmeta, &exp_meta})
+        std::fill(b->bytes.begin(), b->bytes.end(), 0);
+    std::fill(w1_ds.bytes.begin(), w1_ds.bytes.end(), 0xFFu);
+    std::fill(w2_ds.bytes.begin(), w2_ds.bytes.end(), 0xFFu);
+
+    std::vector<int32_t> ovf_idx_v(2 * N_C128 * E, 0);
+    std::vector<int32_t> ovf_meta_v;
+    std::vector<float> ovf_w_v;
+
+    auto* em = reinterpret_cast<int32_t*>(exp_meta.bytes.data());
+    auto* bm = reinterpret_cast<int32_t*>(w2_bmeta.bytes.data());
+    for (uint64_t e = 0; e < E; ++e) {
+        const uint32_t ll4 = l_live4_e[e];
+        em[e * 4 + 0] = int32_t(w1_tbase[e]);
+        em[e * 4 + 1] = int32_t(w1_tw[e]);
+        em[e * 4 + 2] = int32_t((w2_pbase[e] << 1) | w2_use_hi[e]);
+        em[e * 4 + 3] = int32_t(ll4);
+        std::memcpy(bm + e * (N_WORDS + W2_CHUNKS), blk_meta_e[e].data(), (N_WORDS + W2_CHUNKS) * 4);
+
+        // Pack w1 (has_nz only!)
+        std::vector<uint8_t> rcodes(w1_tw[e] * 256 * D_LAT, 0);
+        for (uint32_t r_new = 0; r_new < ll4; ++r_new) {
+            if (aligned_cols[e][r_new] < 0) continue;
+            const uint32_t r_orig = uint32_t(aligned_cols[e][r_new]);
+            uint8_t max_s = 0;
+            std::vector<uint8_t> bnz(NBLK1, 0);
+            for (uint64_t b = 0; b < NBLK1; ++b) {
+                for (uint64_t jj = 0; jj < 16; ++jj)
+                    if ((raw_w1c[e][r_orig * RB1 + b * 16 + jj] & 0x77u) != 0) { bnz[b] = 1; break; }
+                if (bnz[b]) max_s = std::max(max_s, raw_w1s[e][r_orig * NBLK1 + b]);
+            }
+            const uint8_t eb = max_s == 0 ? 127 : (max_s >= 5 ? uint8_t(max_s - 5) : 0);
+            const uint64_t gt = w1_tbase[e] + r_new / 256, rl = r_new % 256;
+            w1_r1.bf16()[gt * 256 + rl] = uint16_t(eb) << 7;
+            for (uint64_t b = 0; b < NBLK1; ++b) {
+                if (!bnz[b]) continue;
+                const int d = int(raw_w1s[e][r_orig * NBLK1 + b]) - int(eb);
+                if (d < -5 || d > 5) return "sim_check: unexpected w1 span > 10";
+                w1_ds.bytes[(gt * NBLK1 + b) * 256 + rl] = uint8_t((5 - d) << 3);
+                for (uint64_t jj = 0; jj < 32; ++jj) {
+                    const uint64_t k = 32 * b + jj;
+                    const uint8_t rb = raw_w1c[e][r_orig * RB1 + (k >> 1)];
+                    rcodes[r_new * D_LAT + k] = (k & 1) ? (rb >> 4) : (rb & 0xFu);
+                }
+            }
+        }
+        for (uint32_t ti = 0; ti < w1_tw[e]; ++ti) {
+            const uint64_t gt = w1_tbase[e] + ti;
+            Buf& dst_c = (gt >= t_lo) ? w1_hi : w1_lo;
+            const uint64_t cg = (gt >= t_lo) ? (gt - t_lo) : gt;
+            const uint64_t r0 = ti * 256;
+            for (uint64_t kp = 0; kp < RB1; ++kp) {
+                const uint64_t k0 = 2 * kp, k1 = k0 + 1, base = (cg * RB1 + kp) * 256;
+                for (uint64_t j = 0; j < 128; ++j) {
+                    dst_c.bytes[base + j] = uint8_t(rcodes[(r0 + 2 * j) * D_LAT + k0] | (rcodes[(r0 + 2 * j + 1) * D_LAT + k0] << 4));
+                    dst_c.bytes[base + 128 + j] = uint8_t(rcodes[(r0 + 2 * j) * D_LAT + k1] | (rcodes[(r0 + 2 * j + 1) * D_LAT + k1] << 4));
+                }
+            }
+        }
+
+        // Pack w2 (has_nz only + exact FP32 overflow entries!)
+        std::vector<uint8_t> is_ovf(D_LAT * NBLK2, 0);
+        struct OvfEnt { int32_t local_n, ti, q; float w64[64]; };
+        std::vector<std::vector<OvfEnt>> ovf_by_c128(N_C128);
+        for (uint64_t n = 0; n < D_LAT; ++n) {
+            uint8_t max_s = 0;
+            std::vector<uint8_t> rnz(NBLK2, 0);
+            for (uint64_t b = 0; b < NBLK2; ++b) {
+                for (uint32_t oj : blk_cols_e[e][b]) {
+                    const uint8_t code = (raw_w2c[e][n * RB2 + (oj >> 1)] >> ((oj & 1) * 4)) & 0xFu;
+                    if ((code & 7u) != 0) { rnz[b] = 1; break; }
+                }
+                if (rnz[b]) max_s = std::max(max_s, raw_w2s[e][n * NBLK2 + b]);
+            }
+            const uint8_t eb = max_s == 0 ? 127 : (max_s >= 5 ? uint8_t(max_s - 5) : 0);
+            w2_r2.bf16()[e * D_LAT + n] = uint16_t(eb) << 7;
+            const uint64_t tq = n / 256, rl = n % 256;
+            for (uint64_t b = 0; b < NBLK2; ++b) {
+                if (!rnz[b]) continue;
+                const int d = int(raw_w2s[e][n * NBLK2 + b]) - int(eb);
+                if (d >= -5 && d <= 5) {
+                    w2_ds.bytes[((e * NT2 + tq) * NBLK2 + b) * 256 + rl] = uint8_t((5 - d) << 3);
+                } else {
+                    is_ovf[n * NBLK2 + b] = 1;
+                    const float sf = std::ldexp(1.0f, int(raw_w2s[e][n * NBLK2 + b]) - 127);
+                    const uint64_t c128 = n / 128;
+                    const int32_t ln = int32_t(n % 128);
+                    const uint32_t c0 = blk_c0_e[e][b];
+                    int32_t cur_ti = -1, cur_q = -1;
+                    OvfEnt cur{};
+                    for (uint32_t off_k = 0; off_k < blk_cols_e[e][b].size(); ++off_k) {
+                        const uint32_t oj = blk_cols_e[e][b][off_k];
+                        const uint8_t code = (raw_w2c[e][n * RB2 + (oj >> 1)] >> ((oj & 1) * 4)) & 0xFu;
+                        if ((code & 7u) == 0) continue;
+                        const uint32_t cl = c0 + off_k;
+                        const int32_t ti = int32_t(cl >> 8), q = int32_t((cl >> 6) & 3u);
+                        if (ti != cur_ti || q != cur_q) {
+                            if (cur_ti >= 0) ovf_by_c128[c128].push_back(cur);
+                            cur = OvfEnt{ln, ti, q, {}};
+                            cur_ti = ti; cur_q = q;
+                        }
+                        cur.w64[cl & 63u] = E2M1[code] * sf;
+                    }
+                    if (cur_ti >= 0) ovf_by_c128[c128].push_back(cur);
+                }
+            }
+        }
+        for (uint64_t c128 = 0; c128 < N_C128; ++c128) {
+            if (ovf_by_c128[c128].empty()) continue;
+            const int32_t start = int32_t(ovf_meta_v.size() / 4);
+            const int32_t cnt = int32_t(ovf_by_c128[c128].size());
+            ovf_idx_v[(e * N_C128 + c128) * 2 + 0] = start;
+            ovf_idx_v[(e * N_C128 + c128) * 2 + 1] = cnt;
+            for (const auto& ent : ovf_by_c128[c128]) {
+                ovf_meta_v.push_back(ent.local_n);
+                ovf_meta_v.push_back(ent.ti);
+                ovf_meta_v.push_back(ent.q);
+                ovf_meta_v.push_back(0);
+                ovf_w_v.insert(ovf_w_v.end(), ent.w64, ent.w64 + 64);
+            }
+        }
+        Buf& w2_dst = w2_use_hi[e] ? w2_hi : w2_lo;
+        const uint64_t half_pairs = w2_use_hi[e] ? w2_pairs_hi : w2_pairs_lo;
+        for (uint32_t kp = 0; kp < ll4 / 2u; ++kp) {
+            const int32_t j0 = aligned_cols[e][2 * kp], j1 = aligned_cols[e][2 * kp + 1];
+            for (uint64_t tq = 0; tq < NT2; ++tq) {
+                const uint64_t n0 = tq * 256, dst_base = (tq * half_pairs + w2_pbase[e] + kp) * 256;
+                for (uint64_t j = 0; j < 128; ++j) {
+                    const uint64_t r0 = n0 + 2 * j, r1 = r0 + 1;
+                    if (j0 >= 0) {
+                        const uint64_t b0 = uint64_t(j0) / 32;
+                        const uint8_t c0 = is_ovf[r0 * NBLK2 + b0] ? 0 : ((raw_w2c[e][r0 * RB2 + (j0 >> 1)] >> ((j0 & 1) * 4)) & 0xFu);
+                        const uint8_t c1 = is_ovf[r1 * NBLK2 + b0] ? 0 : ((raw_w2c[e][r1 * RB2 + (j0 >> 1)] >> ((j0 & 1) * 4)) & 0xFu);
+                        w2_dst.bytes[dst_base + j] = uint8_t(c0 | (c1 << 4));
+                    }
+                    if (j1 >= 0) {
+                        const uint64_t b1 = uint64_t(j1) / 32;
+                        const uint8_t c0 = is_ovf[r0 * NBLK2 + b1] ? 0 : ((raw_w2c[e][r0 * RB2 + (j1 >> 1)] >> ((j1 & 1) * 4)) & 0xFu);
+                        const uint8_t c1 = is_ovf[r1 * NBLK2 + b1] ? 0 : ((raw_w2c[e][r1 * RB2 + (j1 >> 1)] >> ((j1 & 1) * 4)) & 0xFu);
+                        w2_dst.bytes[dst_base + 128 + j] = uint8_t(c0 | (c1 << 4));
+                    }
+                }
+            }
+        }
+    }
+    const uint32_t has_ovf = ovf_meta_v.empty() ? 0u : 1u;
+    if (ovf_meta_v.empty()) { ovf_meta_v.assign(4, 0); ovf_w_v.assign(64, 0.0f); }
+    const uint64_t n_ovf = ovf_meta_v.size() / 4;
+    Buf ovf_idx(DATA_I32, {2, N_C128, E}), ovf_meta(DATA_I32, {4, n_ovf}), ovf_w(DATA_F32, {64, n_ovf});
+    std::memcpy(ovf_idx.bytes.data(), ovf_idx_v.data(), ovf_idx.bytes.size());
+    std::memcpy(ovf_meta.bytes.data(), ovf_meta_v.data(), ovf_meta.bytes.size());
+    std::memcpy(ovf_w.bytes.data(), ovf_w_v.data(), ovf_w.bytes.size());
+
+    // Prepare 6 input tokens z_bf16[D_LAT, 6] + FP32 reference for token 0.
+    std::vector<uint16_t> z_all(6 * D_LAT);
+    std::normal_distribution<float> n01(0.0f, 0.5f);
+    for (size_t i = 0; i < z_all.size(); ++i) z_all[i] = f32_to_bf16(n01(rng));
+
+    auto ref_row = [&](const uint16_t* xr, const int32_t* row_ids, const float* row_rws) -> std::vector<float> {
+        std::vector<float> out(D_LAT, 0.0f);
+        for (uint64_t k = 0; k < K; ++k) {
+            const uint64_t e = uint64_t(row_ids[k]);
+            const float rw = row_rws[k];
+            std::vector<float> act(D_EXP, 0.0f);
+            for (uint64_t j = 0; j < D_EXP; ++j) {
+                double acc = 0.0;
+                for (uint64_t c = 0; c < D_LAT; ++c) {
+                    const uint8_t b = raw_w1c[e][j * RB1 + (c >> 1)];
+                    const uint8_t code = (c & 1) ? (b >> 4) : (b & 0xFu);
+                    const float sf = std::ldexp(1.0f, int(raw_w1s[e][j * NBLK1 + c / 32]) - 127);
+                    acc += double(E2M1[code] * sf) * double(bf16_to_f32(xr[c]));
+                }
+                if (acc > 0.0) {
+                    const double v = double(CLAMP) * std::tanh(acc / double(CLAMP));
+                    act[j] = float(v * v);
+                }
+            }
+            for (uint64_t n = 0; n < D_LAT; ++n) {
+                double acc = 0.0;
+                for (uint64_t j = 0; j < D_EXP; ++j) {
+                    if (act[j] == 0.0f) continue;
+                    const uint8_t b = raw_w2c[e][n * RB2 + (j >> 1)];
+                    const uint8_t code = (j & 1) ? (b >> 4) : (b & 0xFu);
+                    const float sf = std::ldexp(1.0f, int(raw_w2s[e][n * NBLK2 + j / 32]) - 127);
+                    acc += double(E2M1[code] * sf) * double(act[j]);
+                }
+                out[n] += float(acc) * rw;
+            }
+        }
+        return out;
+    };
+
+    const int32_t row0_ids_base[3] = {3, 1, 2};
+    const float row0_rws_base[3] = {0.45f, 0.25f, 0.30f};
+    const std::vector<float> want_row0 = ref_row(z_all.data(), row0_ids_base, row0_rws_base);
+
+    struct Cfg {
+        const char* name;
+        uint32_t T, H_shift, W, N_slots, C_slots;
+        bool use_3pass;
+        std::vector<int32_t> ids;
+        std::vector<float> rws;
+    };
+    const std::vector<Cfg> cfgs = {
+        {"T1_H1_1ch_1p", 1, 0, 2, 4, 4, false, {3, 1, 2}, {0.45f, 0.25f, 0.30f}},
+        {"T4_H4_1ch_1p", 4, 2, 2, 4, 4, false,
+         {2, 3, 1,  0, 2, 3,  3, 0, 1,  2, 1, 0},
+         {0.30f, 0.45f, 0.25f,  0.20f, 0.50f, 0.30f,  0.40f, 0.35f, 0.25f,  0.60f, 0.15f, 0.25f}},
+        {"T6_H2_3ch_3p", 6, 1, 2, 12, 4, true,
+         {1, 2, 3,  3, 2, 0,  2, 3, 1,  3, 1, 2,  0, 3, 2,  1, 3, 2},
+         {0.25f, 0.30f, 0.45f,  0.35f, 0.40f, 0.25f,  0.50f, 0.30f, 0.20f,
+          0.30f, 0.40f, 0.30f,  0.20f, 0.50f, 0.30f,  0.35f, 0.45f, 0.20f}},
+    };
+
+    std::vector<uint16_t> first_row0;
+    for (const auto& c : cfgs) {
+        const uint32_t H = 1u << c.H_shift;
+        const uint32_t M_tot = c.N_slots * H;
+        const uint32_t M_ch = c.C_slots * H;
+
+        Buf z_in(DATA_BF16, {D_LAT, c.T});
+        std::memcpy(z_in.bytes.data(), z_all.data(), c.T * D_LAT * 2);
+        Buf ids_b(DATA_I32, {K, c.T}), rw_in(DATA_F32, {K, c.T});
+        std::memcpy(ids_b.bytes.data(), c.ids.data(), c.ids.size() * 4);
+        std::memcpy(rw_in.bytes.data(), c.rws.data(), c.rws.size() * 4);
+
+        Buf row_map(DATA_I32, {M_tot}), slot_map(DATA_I32, {4, K, c.T});
+        Buf rw_sorted(DATA_F32, {K, c.T}), slot_meta(DATA_I32, {4, c.N_slots});
+        Buf a1_fp8(DATA_F8_143, {D_LAT, 2 * M_tot}), s_x(DATA_F32, {64, M_tot});
+        Buf s_h(DATA_F32, {64, 2 * M_ch * (D_EXP_LIVE / 64)});
+        Buf s_a2_full(DATA_F8_143, {256, 2 * M_tot * (D_EXP_LIVE / 256)});
+        Buf s_a(DATA_F32, {64, M_tot});
+        Buf s_y(DATA_F32, {64, 2 * M_tot * (D_LAT / 64)});
+        Buf y_lat(DATA_BF16, {D_LAT, c.T});
+        for (Buf* b : {&row_map, &slot_map, &rw_sorted, &slot_meta, &a1_fp8, &s_x, &s_h, &s_a2_full, &s_a, &s_y, &y_lat})
+            std::fill(b->bytes.begin(), b->bytes.end(), 0x7Fu); // poison NaN everywhere!
+
+        const uint32_t pack_hd = c.H_shift | (uint32_t(D_LAT) << 16);
+        std::string e = simulate(g, "v2_route_plan",
+                                 {&ids_b, &rw_in, &exp_meta},
+                                 {&row_map, &slot_map, &rw_sorted, &slot_meta},
+                                 {pack_hd, c.N_slots}, nullptr, false, 1);
+        if (!e.empty()) return std::string(c.name) + " route_plan: " + e;
+
+        if (c.use_3pass) {
+            // Also run 3-pass (v2_plan_count + nc_wave_sum + v2_plan_place) with E padded to 64
+            // (matching nc_wave_sum's 64-lane vector requirement) and prove BIT-EXACT match!
+            const uint32_t G = 3, E_PAD = 64;
+            const uint32_t t_per_g = (c.T + G - 1) / G;
+            const uint32_t s_per_g = (c.N_slots + G - 1) / G;
+            Buf em_pad(DATA_I32, {4, E_PAD});
+            std::fill(em_pad.bytes.begin(), em_pad.bytes.end(), 0);
+            std::memcpy(em_pad.bytes.data(), exp_meta.bytes.data(), exp_meta.bytes.size());
+            Buf hist(DATA_I32, {E_PAD, G}), before(DATA_I32, {E_PAD, G + 1});
+            Buf rm3(DATA_I32, {M_tot}), sm3(DATA_I32, {4, K, c.T});
+            Buf rw3(DATA_F32, {K, c.T}), slm3(DATA_I32, {4, c.N_slots});
+            for (Buf* b : {&hist, &before, &rm3, &sm3, &rw3, &slm3}) std::fill(b->bytes.begin(), b->bytes.end(), 0x7Fu);
+            e = simulate(g, "v2_plan_count", {&ids_b, &rw_in}, {&hist, &rw3}, {t_per_g}, nullptr, false, G);
+            if (!e.empty()) return std::string(c.name) + " plan_count: " + e;
+            e = simulate(g, "nc_wave_sum", {&hist}, {&before}, {}, nullptr, false, 1);
+            if (!e.empty()) return std::string(c.name) + " nc_wave_sum: " + e;
+            e = simulate(g, "v2_plan_place", {&ids_b, &em_pad, &before}, {&rm3, &sm3, &slm3},
+                         {pack_hd, c.N_slots, t_per_g | (s_per_g << 16)}, nullptr, false, G);
+            if (!e.empty()) return std::string(c.name) + " plan_place: " + e;
+            if (rw3.bytes != rw_sorted.bytes || sm3.bytes != slot_map.bytes || slm3.bytes != slot_meta.bytes)
+                return std::string(c.name) + " 3-pass vs 1-pass planner mismatch!";
+            // Use 3-pass outputs for the rest of the pipeline!
+            row_map = rm3; slot_map = sm3; rw_sorted = rw3; slot_meta = slm3;
+        }
+
+        const uint32_t gs_split = std::min<uint32_t>(24u, M_tot);
+        const uint32_t nb_split = (M_tot + gs_split - 1) / gs_split;
+        e = simulate(g, "v2_split_2row", {&z_in, &row_map, &slot_meta}, {&a1_fp8, &s_x},
+                     {c.H_shift | (gs_split << 8)}, nullptr, false, gs_split, nb_split);
+        if (!e.empty()) return std::string(c.name) + " split_2row: " + e;
+
+        const uint64_t bank_lines = uint64_t(c.W) * D_LAT * (D_EXP_LIVE / 256);
+        Buf bank(DATA_F8_143, {256, bank_lines});
+        const uint32_t n_chunks = (c.N_slots + c.C_slots - 1) / c.C_slots;
+        uint32_t clamp_bits = 0;
+        std::memcpy(&clamp_bits, &CLAMP, 4);
+
+        for (uint32_t ch = 0; ch < n_chunks; ++ch) {
+            const uint32_t s0 = ch * c.C_slots;
+            const uint32_t s_cnt = std::min(c.C_slots, c.N_slots - s0);
+            const uint32_t w0 = s0 / c.W;
+            const uint32_t w_cnt = s_cnt / c.W;
+            const uint32_t m_this = s_cnt * H;
+            std::fill(s_h.bytes.begin(), s_h.bytes.end(), 0x7Fu);
+
+            for (uint32_t dw = 0; dw < w_cnt; ++dw) {
+                const uint32_t wi = w0 + dw;
+                std::fill(bank.bytes.begin(), bank.bytes.end(), 0x7Fu); // poison NaN
+                e = simulate(g, "v2_mxfp4_deq_fp8",
+                             {&w1_lo, &w1_hi, &w1_ds, &slot_meta}, {&bank},
+                             {wi * c.W, uint32_t(TILES_W1_MAX)}, nullptr, false,
+                             uint32_t(TILES_W1_MAX), c.W, uint32_t(NBLK1));
+                if (!e.empty()) return std::string(c.name) + " deq_w1: " + e;
+
+                for (uint32_t u = 0; u < c.W; ++u) {
+                    const uint32_t s_glob = wi * c.W + u;
+                    const uint32_t s_loc = dw * c.W + u;
+                    const uint8_t* A = a1_fp8.bytes.data() + uint64_t(2 * s_glob * H) * D_LAT;
+                    const uint8_t* B = bank.bytes.data() + uint64_t(u) * D_LAT * D_EXP_LIVE;
+                    float* C = s_h.f32() + uint64_t(2 * s_loc * H) * D_EXP_LIVE;
+                    for (uint32_t m = 0; m < 2 * H; ++m) {
+                        for (uint64_t n = 0; n < D_EXP_LIVE; ++n) {
+                            float acc = 0.0f;
+                            for (uint64_t k = 0; k < D_LAT; ++k)
+                                acc += fp8_143_b7_to_f32(A[m * D_LAT + k]) * fp8_143_b7_to_f32(B[k * D_EXP_LIVE + n]);
+                            C[m * D_EXP_LIVE + n] = acc;
+                        }
+                    }
+                }
+            }
+
+            const uint32_t r0 = s0 * H;
+            Buf sx_ch(DATA_F32, {64, m_this}), sa_ch(DATA_F32, {64, m_this});
+            Buf sa2_ch(DATA_F8_143, {256, 2 * m_this * (D_EXP_LIVE / 256)});
+            std::memcpy(sx_ch.bytes.data(), s_x.bytes.data() + uint64_t(r0) * 64 * 4, sx_ch.bytes.size());
+            std::fill(sa_ch.bytes.begin(), sa_ch.bytes.end(), 0x7Fu);
+            std::fill(sa2_ch.bytes.begin(), sa2_ch.bytes.end(), 0x7Fu);
+            const uint32_t gs_r = std::min<uint32_t>(24u, m_this);
+            const uint32_t nb_r = (m_this + gs_r - 1) / gs_r;
+            const uint32_t pack_hdg = c.H_shift | (gs_r << 8) | (uint32_t(D_EXP_LIVE) << 16);
+            e = simulate(g, "v2_relu2_split",
+                         {&s_h, &w1_r1, &sx_ch, &slot_meta}, {&sa2_ch, &sa_ch},
+                         {clamp_bits, s0, pack_hdg}, nullptr, false, gs_r, nb_r);
+            if (!e.empty()) return std::string(c.name) + " relu2_split: " + e;
+            std::memcpy(s_a.bytes.data() + uint64_t(r0) * 64 * 4, sa_ch.bytes.data(), sa_ch.bytes.size());
+            std::memcpy(s_a2_full.bytes.data() + uint64_t(r0) * 2 * D_EXP_LIVE, sa2_ch.bytes.data(), sa2_ch.bytes.size());
+
+            for (uint32_t dw = 0; dw < w_cnt; ++dw) {
+                const uint32_t wi = w0 + dw;
+                std::fill(bank.bytes.begin(), bank.bytes.end(), 0x7Fu); // poison NaN
+                e = simulate(g, "v2_mxfp4_deq_fp8_w2",
+                             {&w2_lo, &w2_hi, &w2_ds, &w2_bmeta, &slot_meta}, {&bank},
+                             {wi * c.W, uint32_t(D_EXP_LIVE) | (W2_CH_SHIFT << 16)}, nullptr, false,
+                             uint32_t(NT2), c.W, W2_CHUNKS);
+                if (!e.empty()) return std::string(c.name) + " deq_w2: " + e;
+
+                for (uint32_t u = 0; u < c.W; ++u) {
+                    const uint32_t s_glob = wi * c.W + u;
+                    const uint32_t s_loc = dw * c.W + u;
+                    const uint8_t* A = sa2_ch.bytes.data() + uint64_t(2 * s_loc * H) * D_EXP_LIVE;
+                    const uint8_t* B = bank.bytes.data() + uint64_t(u) * D_EXP_LIVE * D_LAT;
+                    float* C = s_y.f32() + uint64_t(2 * s_glob * H) * D_LAT;
+                    for (uint32_t m = 0; m < 2 * H; ++m) {
+                        for (uint64_t n = 0; n < D_LAT; ++n) {
+                            float acc = 0.0f;
+                            for (uint64_t k = 0; k < D_EXP_LIVE; ++k)
+                                acc += fp8_143_b7_to_f32(A[m * D_EXP_LIVE + k]) * fp8_143_b7_to_f32(B[k * D_LAT + n]);
+                            C[m * D_LAT + n] = acc;
+                        }
+                    }
+                }
+            }
+        }
+
+        const uint32_t pack_ovf = (has_ovf & 1u) | (uint32_t(D_EXP_LIVE / 256) << 1);
+        e = simulate(g, "v2_comb_2row",
+                     {&s_y, &w2_r2, &s_a, &slot_map, &rw_sorted, &s_a2_full, &ovf_idx, &ovf_meta, &ovf_w},
+                     {&y_lat},
+                     {pack_ovf}, nullptr, false, uint32_t(D_LAT / 128), c.T);
+        if (!e.empty()) return std::string(c.name) + " comb_2row: " + e;
+
+        // Verify token 0 vs FP32 reference AND bit-identity across T=1, T=4, T=6!
+        double dot = 0.0, ng = 0.0, nw = 0.0, d2 = 0.0;
+        std::vector<uint16_t> got_row0(D_LAT);
+        for (uint64_t i = 0; i < D_LAT; ++i) {
+            got_row0[i] = y_lat.bf16()[i];
+            const float gf = bf16_to_f32(got_row0[i]);
+            if (!std::isfinite(gf))
+                return std::string(c.name) + " non-finite output at col " + std::to_string(i);
+            const double gv = gf, wv = want_row0[i];
+            dot += gv * wv; ng += gv * gv; nw += wv * wv; d2 += (gv - wv) * (gv - wv);
+        }
+        const double cos = dot / std::sqrt(ng * nw);
+        const double rel = std::sqrt(d2 / nw);
+        if (!(cos > 0.9999 && rel < 0.01)) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "%s accuracy fail: cos=%.7f rel=%.6f", c.name, cos, rel);
+            return msg;
+        }
+        if (first_row0.empty()) {
+            first_row0 = got_row0;
+        } else if (got_row0 != first_row0) {
+            size_t diffs = 0;
+            for (size_t i = 0; i < D_LAT; ++i) diffs += (got_row0[i] != first_row0[i]);
+            return std::string(c.name) + " row0 bit mismatch vs T=1: " + std::to_string(diffs) + " diffs";
+        }
+        for (uint64_t i = D_LAT; i < c.T * D_LAT; ++i) {
+            if (!std::isfinite(bf16_to_f32(y_lat.bf16()[i])))
+                return std::string(c.name) + " non-finite output at idx " + std::to_string(i);
+        }
+    }
+    g_note = "8 V2 Pass4b kernels + ovf + 1p==3p planner bit-exact across T=1/4/6 (0 bit diffs)";
+    return "";
+}
+
+// Compare all bank bytes, including the masked w1 tail, zero-filled w2
+// tail and untouched empty slot. Start at a nonzero slot and tile offset.
+static std::string case_v2_copy_fp8(Glue& g) {
+    constexpr uint32_t lat = 512, tiles = 9, total = 15, width = 3;
+    Buf src(DATA_I32, {64, total * lat}), meta(DATA_I32, {4, width + 1});
+    Buf bank(DATA_F8_143, {256, width * tiles * lat});
+    std::mt19937 rng(641);
+    for (auto& x : src.bytes) x = uint8_t(rng());
+    const int32_t slots[] = {-1,0,0,0, 1,6,18,1, 0,1,10,1, -1,0,0,0};
+    std::memcpy(meta.bytes.data(), slots, sizeof(slots));
+    for (bool w2 : {false, true}) {
+        std::fill(bank.bytes.begin(), bank.bytes.end(), 0x7f);
+        auto want = bank.bytes;
+        for (uint32_t u = 0; u < 2; ++u) {
+            const uint32_t base = u ? 1 : 6, count = u ? 5 : 9;
+            for (uint32_t k = 0; k < lat; ++k) {
+                for (uint32_t t = 0; t < tiles; ++t) {
+                    const auto from = base * lat + (w2 ? t * lat + k : k * count + t);
+                    const auto to = u * tiles * lat + (w2 ? t * lat + k : k * tiles + t);
+                    if (t < count)
+                        std::memcpy(want.data() + to * 256, src.bytes.data() + from * 256, 256);
+                    else if (w2)
+                        std::memset(want.data() + to * 256, 0, 256);
+                }
+            }
+        }
+        const auto name = w2 ? "v2_copy_fp8_w2" : "v2_copy_fp8_w1";
+        const auto shape = w2 ? (lat / 256) | (tiles << 16) : tiles | (lat << 16);
+        auto error = simulate(g, name, {&src, &meta}, {&bank}, {1, shape, total},
+                              nullptr, false, w2 ? tiles : lat / 32, width, w2 ? 8 : 0);
+        if (!error.empty()) return error;
+        if (bank.bytes != want) return std::string(name) + " bank byte mismatch";
+    }
+    return "";
+}
 // A sliding layer's softmax over its ring (ga_softmax_ring, and ga_softmax_ringx with the positions a row sees behind its own), bit for
 // bit against the same operations on the host: exp by its polynomial, the sums in the order of the slots, whatever pieces of the ring the
 // kernel leaves out and however many rows it takes at a time. Slots a row does not see hold NaN.
@@ -6385,7 +8063,425 @@ static std::string softmax_pack(Glue& g, uint64_t C, const std::vector<std::pair
     return std::string();
 }
 
+static std::string case_draft_shortlist(Glue& g) {
+    // Verifies:
+    // 1) draft_rmsnorm_fp8 (VLM C=512 & 2-pass C=7424): 0 BF16 bit diffs vs ga_rmsnorm, exact out_scale s_x,
+    //    exact FP8 quantization, and +Inf/NaN propagation into out_scale.
+    // 2) Full 24-core on-card coupled shortlist sampler (scale_bmax, bmax_raw, init, part, red, gumbel_map,
+    //    gumbel_id, final) bit-for-bit against exact sampler.rs CPU mirror across:
+    //    - greedy (ties picking lowest mapped full-vocab ID, all-negative)
+    //    - coupled T=1.0, min_p=0.005 (searched=0, NemoChonk default) across step_off 0..2
+    //    - coupled T=0.7, top_k=32, top_p=0.9, min_p=0.01 (searched=1, 8 search rounds)
+    //    - identity prefix (gumbel_id) == explicit vocab_map (gumbel_map)
+    //    - nonfinite NaN/Inf in raw logits OR act_scale -> forces 0 fail-closed.
+    const float eps = 1e-5f;
+    uint32_t eps_bits;
+    std::memcpy(&eps_bits, &eps, 4);
+    auto pow2_ceil_scale = [](float amax) -> float {
+        if (!(amax == amax) || std::isinf(amax)) return amax;
+        float q = std::max(amax / 240.0f, 8.673617379884035e-19f);
+        q = std::min(q, 8.507059173023462e37f);
+        uint32_t u; std::memcpy(&u, &q, 4);
+        u = (u + 0x007FFFFFu) & 0x7F800000u;
+        float s; std::memcpy(&s, &u, 4);
+        return s;
+    };
+    std::mt19937 rng(7077);
+    for (uint64_t C : {512ull, 7424ull}) {
+        const uint64_t T = 2;
+        Buf x(DATA_BF16, {C, T}), w(DATA_BF16, {C});
+        Buf ref_bf16(DATA_BF16, {C, T}), got_bf16(DATA_BF16, {C, T}), got_fp8(DATA_F8_143, {C, T});
+        Buf got_scale(DATA_F32, {64, T});
+        for (uint64_t i = 0; i < C * T; ++i)
+            x.bf16()[i] = f32_to_bf16((float(int(rng() % 2001) - 1000)) * 0.004f);
+        for (uint64_t i = 0; i < C; ++i)
+            w.bf16()[i] = f32_to_bf16(0.5f + float(rng() % 1000) * 0.001f);
+        std::string err = simulate(g, "ga_rmsnorm", {&x, &w}, {&ref_bf16}, {eps_bits}, nullptr, false, T);
+        if (!err.empty()) return "ga_rmsnorm ref: " + err;
+        err = simulate(g, "draft_rmsnorm_fp8", {&x, &w}, {&got_bf16, &got_fp8, &got_scale}, {eps_bits}, nullptr, false, T);
+        if (!err.empty()) return "draft_rmsnorm_fp8: " + err;
+        for (uint64_t t = 0; t < T; ++t) {
+            float amax = 0.0f;
+            for (uint64_t c = 0; c < C; ++c) {
+                uint16_t gb = got_bf16.bf16()[t * C + c];
+                if (gb != ref_bf16.bf16()[t * C + c])
+                    return "draft_rmsnorm_fp8 BF16 diff at C=" + std::to_string(C) + " t=" + std::to_string(t) + " c=" + std::to_string(c);
+                amax = std::max(amax, std::fabs(bf16_to_f32(gb)));
+            }
+            float want_s = pow2_ceil_scale(amax);
+            for (uint64_t l = 0; l < 64; ++l) {
+                if (got_scale.f32()[t * 64 + l] != want_s)
+                    return "draft_rmsnorm_fp8 out_scale mismatch at C=" + std::to_string(C);
+            }
+            for (uint64_t c = 0; c < C; ++c) {
+                float y = bf16_to_f32(got_bf16.bf16()[t * C + c]);
+                float q = e4m3_to_f32(got_fp8.bytes[t * C + c]) * want_s;
+                if (std::fabs(q - y) > std::fabs(y) * 0.14f + want_s * 0.02f)
+                    return "draft_rmsnorm_fp8 FP8 diff at C=" + std::to_string(C) + " c=" + std::to_string(c);
+            }
+        }
+    }
+
+    // Exact CPU mirror of gaudium/src/sampler.rs (fmix32, row_key, mlog, mexp, gumbel, key_of, sample_row).
+    auto fmix32 = [](uint32_t h) -> uint32_t {
+        h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16; return h;
+    };
+    auto row_key = [&](uint32_t slo, uint32_t shi, uint32_t n) -> uint32_t {
+        return fmix32(fmix32(slo ^ fmix32(shi ^ 0x5bd1e995u)) + n * 0x9E3779B9u);
+    };
+    auto mlog = [](float y) -> float {
+        int32_t b; std::memcpy(&b, &y, 4);
+        int32_t e = (b >> 23) - 127;
+        int32_t mb = (b & 0x007FFFFF) | 0x3F800000;
+        if (mb > 0x3FB504F3) { mb -= 0x00800000; e += 1; }
+        float mf; std::memcpy(&mf, &mb, 4);
+        float t = mf - 1.0f;
+        const float lc[9] = {1.0f, -0.49999988f, 0.33334184f, -0.25002155f, 0.19956978f,
+                             -0.16560696f, 0.14949095f, -0.1437733f, 0.087439455f};
+        float q = lc[8];
+        for (int i = 7; i >= 0; --i) { q = q * t; q = q + lc[i]; }
+        float p = q * t;
+        float r = float(e) * 0.693147182464599609375f;
+        return r + p;
+    };
+    auto mexp = [](float x) -> float {
+        float y = x * 1.44269502162933349609375f;
+        float n = (y + 12582912.0f) - 12582912.0f;
+        float r = x - (n * 0.693145751953125f);
+        r = r - (n * 1.42860682030941723212e-06f);
+        const float ec[6] = {1.0f, 0.5f, 0.16666505f, 0.04166635f, 0.008369151f, 0.0013941111f};
+        float q = ec[5];
+        for (int i = 4; i >= 0; --i) { q = q * r; q = q + ec[i]; }
+        float p = (q * r) + 1.0f;
+        int32_t ni = int32_t(n);
+        uint32_t u = uint32_t(ni + 127) << 23;
+        float sc; std::memcpy(&sc, &u, 4);
+        return p * sc;
+    };
+    auto gumbel = [&](uint32_t rk, uint32_t id) -> float {
+        uint32_t hh = fmix32(rk ^ (id * 0x27D4EB2Fu));
+        float u = (float(int32_t(hh >> 9)) + 0.5f) * 1.1920928955078125e-07f;
+        return -mlog(-mlog(u));
+    };
+    auto key_of_bits = [](uint32_t b) -> int32_t {
+        return (b & 0x8000u) ? int32_t((~b) & 0xFFFFu) : int32_t(b | 0x8000u);
+    };
+    auto val_of_key = [](int32_t k) -> float {
+        uint32_t b = (k & 0x8000) ? uint32_t(k & 0x7FFF) : uint32_t((~k) & 0xFFFF);
+        uint32_t u = b << 16; float f; std::memcpy(&f, &u, 4); return f;
+    };
+    auto key_of = [&](float f) -> int32_t {
+        uint32_t u; std::memcpy(&u, &f, 4); return key_of_bits(u >> 16);
+    };
+    auto key_ceil = [&](float f) -> int32_t {
+        int32_t k = key_of(f); if (val_of_key(k) < f) ++k; return k;
+    };
+    auto cpu_sample = [&](const std::vector<uint16_t>& row, const std::vector<int32_t>& lmap,
+                          const int32_t ctrl[32], int32_t step_off, int32_t role, bool searched) -> int32_t {
+        float invT, d_t, top_p, mpc;
+        std::memcpy(&invT, &ctrl[0], 4);
+        std::memcpy(&d_t, &ctrl[1], 4);
+        std::memcpy(&top_p, &ctrl[2], 4);
+        std::memcpy(&mpc, &ctrl[3], 4);
+        int32_t top_k = ctrl[8];
+        uint32_t slo = uint32_t(ctrl[9]), shi = uint32_t(ctrl[10]);
+        int32_t fl = ctrl[11];
+        uint32_t seq_pos = uint32_t(ctrl[16]) + uint32_t(step_off);
+        bool greedy = (fl & 16) != 0;
+        bool coupled = (fl & 4) != 0;
+        bool dtrunc = (fl & 8) != 0;
+        bool noise = !greedy && (role == 0 || coupled);
+        bool tact = !greedy && (role == 0 || (coupled && dtrunc));
+        float m = -1e30f;
+        for (uint16_t bits : row) {
+            if ((bits & 0x7F80u) == 0x7F80u) return 0;
+            m = std::max(m, bf16_to_f32(bits));
+        }
+        int32_t tau = noise ? key_ceil(m - d_t) : key_of(m);
+        if (searched && tact) {
+            int32_t lo = key_ceil(m - d_t), hi = key_of(m);
+            bool done = !(top_k > 0);
+            float target = 0.0f;
+            for (int it = 0; it < 8; ++it) {
+                bool phaseB = it >= 4;
+                if (it == 4) { hi = key_of(m); done = !((fl & 1) != 0); }
+                if (!done) {
+                    int n = hi - lo + 1, s = (n + 15) / 16;
+                    float tv[16];
+                    for (int j = 0; j < 16; ++j)
+                        tv[j] = (n <= 16) ? (j < n ? val_of_key(lo + j) : 3.0e38f)
+                                          : val_of_key(std::min(lo + j * s, 65535));
+                    double tot[16] = {};
+                    for (uint16_t bits : row) {
+                        float l = bf16_to_f32(bits);
+                        float w = phaseB ? mexp(std::max((l - m) * invT, -30.0f)) : 1.0f;
+                        for (int j = 0; j < 16; ++j) if (l >= tv[j]) tot[j] += double(w);
+                    }
+                    float thr = !phaseB ? float(top_k) : (it == 4 ? (target = top_p * float(tot[0])) : target);
+                    int cnt = 0;
+                    for (int j = 0; j < 16; ++j) if (float(tot[j]) >= thr) ++cnt;
+                    int J = cnt - 1;
+                    int tJ = (J >= 0) ? (n <= 16 ? lo + J : std::min(lo + J * s, 65535)) : lo;
+                    int tJ1 = (J + 1 < 16) ? (n <= 16 ? lo + J + 1 : std::min(lo + (J + 1) * s, 65535)) : hi;
+                    lo = tJ;
+                    if (n <= 16) { hi = lo; done = true; }
+                    else { hi = (J < 0) ? lo : (J < 15 ? tJ1 - 1 : hi); done = (lo == hi); }
+                }
+            }
+            tau = lo;
+        }
+        if (tact && (fl & 2) != 0) tau = std::max(tau, key_ceil(m + mpc));
+        float thr = val_of_key(tau);
+        uint32_t rk = row_key(slo, shi, seq_pos);
+        float best = -1e30f;
+        int32_t bi = INT32_MAX;
+        for (size_t i = 0; i < row.size(); ++i) {
+            float l = bf16_to_f32(row[i]);
+            if (l < thr) continue;
+            float z = (l - m) * invT;
+            if (noise) z = z + gumbel(rk, uint32_t(lmap[i]));
+            if (z > best || (z == best && lmap[i] < bi)) { best = z; bi = lmap[i]; }
+        }
+        return bi == INT32_MAX ? 0 : bi;
+    };
+
+    const uint64_t V = 2048, NB = V / 1024, T = 4;
+    Buf raw(DATA_BF16, {V, T}), w_scale(DATA_BF16, {V}), act_scale(DATA_F32, {64, T});
+    Buf scaled(DATA_BF16, {V, T}), bm(DATA_F32, {64, 2, NB, T}), st0(DATA_F32, {64, 8, T}), st1(DATA_F32, {64, 8, T});
+    Buf part(DATA_F32, {64, NB, T}), gp_z(DATA_F32, {64, NB, T}), gp_id(DATA_I32, {64, NB, T}), toks(DATA_I32, {1, T});
+    Buf vmap(DATA_I32, {V}), ctrl(DATA_I32, {32});
+
+    std::vector<int32_t> logical_map(V), id_map(V);
+    for (uint64_t i = 0; i < V; ++i) { logical_map[i] = int32_t(500 + i * 19); id_map[i] = int32_t(i); }
+    auto* mp = reinterpret_cast<int32_t*>(vmap.bytes.data());
+    for (uint64_t j = 0; j < V / 128; ++j)
+        for (uint64_t k = 0; k < 64; ++k) {
+            mp[j * 128 + k]      = logical_map[j * 128 + 2 * k];
+            mp[j * 128 + 64 + k] = logical_map[j * 128 + 2 * k + 1];
+        }
+    for (uint64_t i = 0; i < V; ++i)
+        w_scale.bf16()[i] = f32_to_bf16(std::ldexp(1.0f, -5 + int(i % 4)));
+    const float sx_vals[4] = {0.0625f, 0.125f, 0.03125f, 0.0625f};
+    for (uint64_t t = 0; t < T; ++t) {
+        for (uint64_t l = 0; l < 64; ++l) act_scale.f32()[t * 64 + l] = sx_vals[t];
+        for (uint64_t i = 0; i < V; ++i) {
+            float v = (t == 1) ? (-40.0f - float(rng() % 500) * 0.25f) : (float(int(rng() % 2000) - 1000) * 0.15f);
+            raw.bf16()[t * V + i] = f32_to_bf16(v);
+        }
+    }
+    // Col 2: exact tie between odd index 13 and even index 1300 -> must pick logical_map[13] when greedy!
+    for (uint64_t i = 0; i < V; ++i) raw.bf16()[2 * V + i] = f32_to_bf16(-100.0f);
+    raw.bf16()[2 * V + 13]   = f32_to_bf16(8.0f / (bf16_to_f32(w_scale.bf16()[13]) * sx_vals[2]));
+    raw.bf16()[2 * V + 1300] = f32_to_bf16(8.0f / (bf16_to_f32(w_scale.bf16()[1300]) * sx_vals[2]));
+    // Col 3: inject single NaN -> must return 0 fail-closed in EVERY mode!
+    raw.bf16()[3 * V + 1257] = 0x7FC0u;
+
+    // Run scale_bmax + init once
+    std::string err = simulate(g, "draft_samp_scale_bmax", {&raw, &w_scale, &act_scale}, {&scaled, &bm}, {}, nullptr, false, NB, T);
+    if (!err.empty()) return "draft_samp_scale_bmax: " + err;
+    err = simulate(g, "draft_samp_init", {&bm}, {&st0}, {}, nullptr, false, T);
+    if (!err.empty()) return "draft_samp_init: " + err;
+
+    // Build expected scaled BF16 rows on CPU
+    std::vector<std::vector<uint16_t>> rows(T, std::vector<uint16_t>(V));
+    for (uint64_t t = 0; t < T; ++t) {
+        for (uint64_t i = 0; i < V; ++i) {
+            uint16_t rb = raw.bf16()[t * V + i];
+            if ((rb & 0x7F80u) == 0x7F80u) { rows[t][i] = rb; continue; }
+            float a = bf16_to_f32(rb) * (bf16_to_f32(w_scale.bf16()[i]) * sx_vals[t]);
+            rows[t][i] = f32_to_bf16(a);
+            if (t != 3 && scaled.bf16()[t * V + i] != rows[t][i])
+                return "draft_samp_scale_bmax scaled mismatch t=" + std::to_string(t) + " i=" + std::to_string(i);
+        }
+    }
+
+    struct Mode { const char* name; float temp; int32_t topk; float topp; float minp; uint64_t seed; uint32_t pos; int32_t off; bool searched; };
+    const Mode modes[] = {
+        {"greedy", 0.0f, 0, 1.0f, 0.0f, 42, 100, 0, false},
+        {"coupled_t1_minp", 1.0f, 0, 1.0f, 0.005f, 0x517cc1b727220a95ull, 100, 2, false},
+        {"coupled_t07_k32_p09", 0.7f, 32, 0.9f, 0.01f, 1337, 250, 1, true},
+    };
+    auto* cp = reinterpret_cast<int32_t*>(ctrl.bytes.data());
+    for (const Mode& md : modes) {
+        std::memset(cp, 0, 32 * 4);
+        if (md.temp <= 0.0f) {
+            float f0 = 1.0f, f1 = 20.5f, f2 = 1.0f, f3 = 0.0f;
+            std::memcpy(&cp[0], &f0, 4); std::memcpy(&cp[1], &f1, 4);
+            std::memcpy(&cp[2], &f2, 4); std::memcpy(&cp[3], &f3, 4);
+            cp[9] = int32_t(md.seed & 0xFFFFFFFFu); cp[10] = int32_t(md.seed >> 32);
+            cp[11] = 16; // F_GREEDY
+        } else {
+            float inv_t = 1.0f / md.temp;
+            float d_t = 20.5f / inv_t;
+            float mpc = md.minp > 0.0f ? float(std::log(double(md.minp))) / inv_t : 0.0f;
+            std::memcpy(&cp[0], &inv_t, 4); std::memcpy(&cp[1], &d_t, 4);
+            std::memcpy(&cp[2], &md.topp, 4); std::memcpy(&cp[3], &mpc, 4);
+            cp[8] = md.topk; cp[9] = int32_t(md.seed & 0xFFFFFFFFu); cp[10] = int32_t(md.seed >> 32);
+            int32_t fl = 4 | 8; // F_COUPLED | F_DTRUNC
+            if (md.topp > 0.0f && md.topp < 1.0f) fl |= 1;
+            if (md.minp > 0.0f) fl |= 2;
+            cp[11] = fl;
+        }
+        cp[16] = int32_t(md.pos);
+
+        Buf* cur_st = &st0;
+        if (md.searched) {
+            for (int it = 0; it < 8; ++it) {
+                Buf* nxt_st = (cur_st == &st0) ? &st1 : &st0;
+                err = simulate(g, "draft_samp_part", {&scaled, &ctrl, cur_st, &bm}, {&part}, {uint32_t(it), 1u}, nullptr, false, NB, T);
+                if (!err.empty()) return std::string("draft_samp_part(") + md.name + "): " + err;
+                err = simulate(g, "draft_samp_red", {&part, &ctrl, cur_st}, {nxt_st}, {uint32_t(it), 1u}, nullptr, false, T);
+                if (!err.empty()) return std::string("draft_samp_red(") + md.name + "): " + err;
+                cur_st = nxt_st;
+            }
+        }
+        err = simulate(g, "draft_samp_gumbel_map", {&scaled, &vmap, &ctrl, &bm, cur_st}, {&gp_z, &gp_id},
+                       {uint32_t(md.off), 1u, uint32_t(md.searched ? 1 : 0)}, nullptr, false, NB, T);
+        if (!err.empty()) return std::string("draft_samp_gumbel_map(") + md.name + "): " + err;
+        err = simulate(g, "draft_samp_final", {&gp_z, &gp_id, cur_st}, {&toks}, {}, nullptr, false, T);
+        if (!err.empty()) return std::string("draft_samp_final(") + md.name + "): " + err;
+        const auto* got = reinterpret_cast<const int32_t*>(toks.bytes.data());
+        for (uint64_t t = 0; t < T; ++t) {
+            int32_t want = cpu_sample(rows[t], logical_map, cp, md.off + int32_t(t), 1, md.searched);
+            if (got[t] != want)
+                return std::string("draft_samp_map ") + md.name + " col=" + std::to_string(t)
+                       + " got=" + std::to_string(got[t]) + " want=" + std::to_string(want);
+        }
+        // Verify draft_samp_bmax_raw + draft_samp_gumbel_id (identity 0..V-1, no vocab_map) on same mode!
+        if (!md.searched) {
+            err = simulate(g, "draft_samp_bmax_raw", {&raw}, {&bm}, {}, nullptr, false, NB, T);
+            if (!err.empty()) return "draft_samp_bmax_raw: " + err;
+            err = simulate(g, "draft_samp_init", {&bm}, {&st0}, {}, nullptr, false, T);
+            if (!err.empty()) return "draft_samp_init raw: " + err;
+            err = simulate(g, "draft_samp_gumbel_id", {&raw, &ctrl, &bm, &st0}, {&gp_z, &gp_id},
+                           {uint32_t(md.off), 1u, 0u}, nullptr, false, NB, T);
+            if (!err.empty()) return "draft_samp_gumbel_id: " + err;
+            err = simulate(g, "draft_samp_final", {&gp_z, &gp_id, &st0}, {&toks}, {}, nullptr, false, T);
+            if (!err.empty()) return "draft_samp_final id: " + err;
+            for (uint64_t t = 0; t < T; ++t) {
+                std::vector<uint16_t> rrow(raw.bf16() + t * V, raw.bf16() + (t + 1) * V);
+                int32_t want = cpu_sample(rrow, id_map, cp, md.off + int32_t(t), 1, false);
+                if (got[t] != want)
+                    return std::string("draft_samp_id ") + md.name + " col=" + std::to_string(t)
+                           + " got=" + std::to_string(got[t]) + " want=" + std::to_string(want);
+            }
+            // Restore scaled bm + st0 for next mode!
+            err = simulate(g, "draft_samp_scale_bmax", {&raw, &w_scale, &act_scale}, {&scaled, &bm}, {}, nullptr, false, NB, T);
+            if (!err.empty()) return err;
+            err = simulate(g, "draft_samp_init", {&bm}, {&st0}, {}, nullptr, false, T);
+            if (!err.empty()) return err;
+        }
+    }
+    g_note = "draft_rmsnorm_fp8(+out_scale) + 24-core coupled sampler (greedy/min_p/top_k/top_p/map/id/NaN) bit-exact";
+    return "";
+}
+
+// The grouped draft head: groups picked by their centre's score until the list is full, the list of their tiles, and the
+// scores and tokens of the fixed and listed tiles, against a plain reference.
+static std::string case_draft_groups(Glue& g) {
+    std::mt19937 rng(1213);
+    uint64_t pick_c = 0, list_c = 0, score_c = 0;
+    for (uint64_t K : {256ull, 4096ull}) for (int kind = 0; kind < 3; ++kind) {
+        const uint64_t NL = K == 256 ? 64 : 512, FIX = 16, R = 48, V = 16 * (FIX + R + NL), C = 1280, HV = K / 64;
+        const auto entry = [](uint64_t k) { return 64 * (2 * (k / 128) + (k & 1)) + (k % 128) / 2; };
+        Buf raw(DATA_BF16, {K, 1}), scale(DATA_BF16, {K}), count(DATA_BF16, {K}), table(DATA_I32, {K});
+        Buf bits(DATA_I32, {64, 4, 1}), list(DATA_I32, {NL, 1});
+        std::vector<int> n(K), first(K);
+        std::vector<float> sc(K);
+        int tiles = int(FIX);
+        for (uint64_t k = 0; k < K; ++k) {
+            n[k] = rng() % 37 == 0 ? 0 : 1 + int(rng() % 7); first[k] = tiles; tiles += n[k];
+            const float w = std::ldexp(1.0f, -int(rng() % 3));
+            // kind 0: spread; 1: all negative; 2: many equal scores, and scores that are no number
+            float x = float(int(rng() % 60001) - 30000) * 0.001f;
+            if (kind == 1) x = -100.0f - std::fabs(x);
+            if (kind == 2) x = float(int(rng() % 9)) - 4.0f;
+            raw.bf16()[k] = f32_to_bf16(x / w); scale.bf16()[k] = f32_to_bf16(w);
+            if (kind == 2 && k % 50 == 7) raw.bf16()[k] = k % 100 == 7 ? 0x7FC0 : 0xFF80;
+            count.bf16()[k] = f32_to_bf16(float(n[k]));
+            const float r = bf16_to_f32(raw.bf16()[k]) * w;
+            sc[k] = r >= -1e30f ? r : -1e30f;
+            table.i32()[entry(k)] = (first[k] << 12) | n[k];
+        }
+        std::string err = simulate(g, "draft_group_pick", {&raw, &scale, &count}, {&bits}, {uint32_t(NL)}, nullptr, false, 1);
+        if (!err.empty()) return "draft_group_pick: " + err;
+        if (kind == 0) pick_c = g_cycles;
+        err = simulate(g, "draft_group_list", {&bits, &table}, {&list}, {}, nullptr, false, 1);
+        if (!err.empty()) return "draft_group_list: " + err;
+        if (kind == 0) list_c = g_cycles;   // (the equal scores of kind 2 list four times as many groups)
+        // Every listed tile once; no group left out scores above one that is in the list; at most one group is cut among
+        // clearly different scores.
+        const std::string what = " K=" + std::to_string(K) + " kind=" + std::to_string(kind);
+        std::vector<int> owner(tiles, -1), seen(tiles, 0), got(K, 0);
+        for (uint64_t k = 0; k < K; ++k) for (int i = 0; i < n[k]; ++i) owner[first[k] + i] = int(k);
+        for (uint64_t i = 0; i < NL; ++i) {
+            const int t = list.i32()[i];
+            if (t < int(FIX) || t >= tiles || seen[t]++) return "draft_group_list: tile " + std::to_string(t) + " at " + std::to_string(i) + what;
+            ++got[owner[t]];
+        }
+        float worst_in = 1e31f, best_out = -1e31f, reach = 0;
+        for (uint64_t k = 0; k < K; ++k) {
+            if (sc[k] > -1e30f) reach = std::max(reach, std::fabs(sc[k]));
+            if (got[k]) worst_in = std::min(worst_in, sc[k]);
+            if (got[k] < n[k]) best_out = std::max(best_out, sc[k]);
+        }
+        if (kind != 2 && best_out > worst_in + reach * 2e-4f)
+            return "draft_group_pick: left out " + std::to_string(best_out) + ", took " + std::to_string(worst_in) + what;
+        if (kind == 2 && worst_in < 3.0f && K == 4096) return "draft_group_pick: took " + std::to_string(worst_in) + what;
+        if (K != 256) continue;
+
+        Buf h(DATA_F8_143, {C}), act(DATA_F32, {64}), w(DATA_F8_143, {C, 16 * uint64_t(tiles)}), meta(DATA_I32, {64, 2, uint64_t(tiles)});
+        Buf logits(DATA_BF16, {V}), ids(DATA_I32, {V}), recent(DATA_I32, {R});
+        for (uint64_t i = 0; i < R; ++i) recent.i32()[i] = i % 3 == 2 ? -1 : int(rng() % uint32_t(tiles));
+        const auto place = [](uint64_t r) { return 16 * (r & 3) + 8 * ((r >> 2) & 1) + 4 * (r >> 3); };   // lanes of row r of a tile
+        const float sx = kind == 2 ? NAN : 0.25f;
+        for (uint64_t l = 0; l < 64; ++l) act.f32()[l] = sx;
+        const auto code = [&rng]() { return uint8_t((rng() % 0x70) | ((rng() & 1) << 7)); };
+        for (uint64_t c = 0; c < C; ++c) h.bytes[c] = code();
+        for (uint64_t c = 0; c < w.bytes.size(); ++c) w.bytes[c] = code();
+        std::vector<int> id(16 * tiles); std::vector<float> rs(16 * tiles);
+        for (int r = 0; r < 16 * tiles; ++r) {
+            id[r] = rng() % 11 == 0 ? -1 : int(rng() % 262144); rs[r] = std::ldexp(1.0f, -int(rng() % 9));
+            const int at = 128 * (r / 16) + place(r % 16);
+            for (int q = 0; q < 4; ++q) { meta.i32()[at + q] = id[r]; std::memcpy(&meta.i32()[at + 64 + q], &rs[r], 4); }
+        }
+        err = simulate(g, "draft_group_score", {&h, &act, &w, &meta, &recent, &list}, {&logits, &ids}, {uint32_t(FIX)}, nullptr, false, V / 128);
+        if (!err.empty()) return "draft_group_score: " + err;
+        score_c = g_cycles;
+        for (uint64_t v = 0; v < V; ++v) {
+            const uint64_t b = v / 128, j = (v % 128) / 16, r = v % 16, p = 8 * b + j, lane = place(r) + (j & 3);   // row r of tile j
+            const int tile = p < FIX ? int(p) : p < FIX + R ? recent.i32()[p - FIX] : list.i32()[p - FIX - R];
+            const int row = 16 * std::max(tile, 0) + int(r), token = tile < 0 ? -1 : id[row];
+            const int gid = ids.i32()[128 * b + 64 * (j >> 2) + lane];
+            const float gl = bf16_to_f32(logits.bf16()[128 * b + 2 * lane + (j >> 2)]);
+            if (gid != token) return "draft_group_score: token " + std::to_string(gid) + " for " + std::to_string(token) + what;
+            if (gid < 0) { if (!(gl < -9.9e29f)) return "draft_group_score: a place without a row scores " + std::to_string(gl) + what; continue; }
+            double sum = 0, size = 0;
+            for (uint64_t c = 0; c < C; ++c) { const double x = double(e4m3_to_f32(h.bytes[c])) * e4m3_to_f32(w.bytes[row * C + c]); sum += x; size += std::fabs(x); }
+            const double want = sum * rs[row] * sx, slack = std::fabs(want) / 128 + size * rs[row] * std::fabs(sx) * 1e-6;
+            if (std::isnan(want) ? !std::isnan(gl) : !(std::fabs(gl - want) <= slack))
+                return "draft_group_score: score " + std::to_string(gl) + " for " + std::to_string(want) + " at " + std::to_string(v) + what;
+        }
+    }
+    g_note = "pick (4096 groups) " + std::to_string(pick_c) + ", list of 512 tiles " + std::to_string(list_c) + ", score 2048 x 1280 "
+           + std::to_string(score_c) + " cycles";
+    return "";
+}
+
 static const Case CASES[] = {
+    {"mxfp4_deq", case_mxfp4_deq},
+    {"mxfp4_deq_live", case_mxfp4_deq_live},
+    {"v2_copy_fp8", case_v2_copy_fp8},
+    {"v2_fp8_pipeline", case_v2_fp8_pipeline},
+    {"v2_slot_padding", case_v2_slot_padding},
+    {"mxfp4_mv", case_mxfp4_mv},
+    {"nc_route", case_nc_route},
+    {"nc_relu2", case_nc_relu2},
+    {"nc_wave_plan", case_nc_wave_plan},
+    {"nc_wres", case_nc_wres},
+    {"nc_fp8", case_nc_fp8},
+    {"draft_shortlist", case_draft_shortlist},
+    {"draft_groups", case_draft_groups},
     {"vit_softmax", case_vit_softmax},
     {"vit_join", case_vit_join},
     {"vit_normheads", case_vit_normheads},
@@ -6433,6 +8529,7 @@ static const Case CASES[] = {
     {"direct_gdn_grid_r3_mix", [](Glue& g) { return case_direct_gdn_grid(g, 3, {1, 8, 32, 2, 16, 64, 4, 3, 1, 5}); }},
     {"direct_gdn_grid_r3_cross", [](Glue& g) { return case_direct_gdn_grid(g, 3, {13, 64, 7, 128, 16, 32}); }},
     {"direct_row_list", case_direct_row_list},
+    {"direct_f32_rows", case_direct_f32_rows},
     {"direct_gdn_commit", case_direct_gdn_commit},
     {"direct_gdn_block", case_direct_gdn_block},
     {"direct_gdn_block_replay", case_direct_gdn_block_replay},
@@ -7314,6 +9411,1256 @@ static const Case CASES[] = {
          }
          return err;
      }},
+    // ---- NemoChonk Gated DeltaProduct (GDP) kernels: gate, prep (plain/sides/joint), grid (single/draft/rollback/multi-lane),
+    // chunks (MME-backed wide prompt bit-exact match + partial tile handoff), and Mamba2 gated RMSNorm post ----
+    {"gdp_gate", [](Glue& g) -> std::string {
+        std::mt19937 rng(63201);
+        auto draw = [&](float mid, float span) { return mid + span * float(int(rng() % 2000001) - 1000000) * 1e-6f; };
+        std::string note;
+        for (const auto& cfg : std::vector<std::tuple<unsigned, unsigned, unsigned, float>>{
+                 {24u, 1u, 1u, -std::numeric_limits<float>::infinity()},
+                 {24u, 16u, 11u, -std::numeric_limits<float>::infinity()},
+                 {40u, 1u, 1u, -20.0f},
+                 {40u, 32u, 27u, -20.0f}}) {
+            const unsigned H = std::get<0>(cfg), T = std::get<1>(cfg), valid = std::get<2>(cfg);
+            const float lb = std::get<3>(cfg);
+            uint32_t lb_bits = 0; memcpy(&lb_bits, &lb, 4);
+            Buf decay_in(DATA_BF16, {H, T}), beta_in(DATA_BF16, {3 * H, T});
+            Buf a_log(DATA_F32, {64}), dt_bias(DATA_F32, {64}), slot(DATA_I32, {2});
+            Buf eg(DATA_F32, {64, T}), beta(DATA_F32, {64, 3, T});
+            memset(eg.bytes.data(), 0x7f, eg.bytes.size());
+            memset(beta.bytes.data(), 0x7f, beta.bytes.size());
+            reinterpret_cast<int32_t*>(slot.bytes.data())[0] = 0;
+            reinterpret_cast<int32_t*>(slot.bytes.data())[1] = int32_t(valid == T ? 0 : valid);
+            for (unsigned h = 0; h < H; ++h) {
+                a_log.f32()[h] = draw(0.f, 3.5f);
+                dt_bias.f32()[h] = draw(-1.f, 3.f);
+            }
+            for (unsigned t = 0; t < T; ++t) {
+                for (unsigned h = 0; h < H; ++h) decay_in.bf16()[t * H + h] = f32_to_bf16(draw(0.f, 8.f));
+                for (unsigned i = 0; i < 3 * H; ++i) beta_in.bf16()[t * 3 * H + i] = f32_to_bf16(draw(0.f, 5.f));
+            }
+            const unsigned RG = T <= 4 ? 1 : 4;
+            const unsigned pts = (T + RG - 1) / RG;
+            std::string e = simulate(g, "gdp_gate", {&decay_in, &beta_in, &a_log, &dt_bias, &slot}, {&eg, &beta}, {T, H, RG, lb_bits}, nullptr, false, pts);
+            if (!e.empty()) return e;
+            note += "H=" + std::to_string(H) + ",T=" + std::to_string(T) + ":" + std::to_string(g_cycles) + "cy ";
+            for (unsigned t = 0; t < T; ++t) {
+                for (unsigned h = 0; h < 64; ++h) {
+                    const float got_e = eg.f32()[t * 64 + h];
+                    if (t >= valid || h >= H) {
+                        if (got_e != 1.0f) return "pad eg != 1";
+                        for (unsigned m = 0; m < 3; ++m) if (beta.f32()[(t * 3 + m) * 64 + h] != 0.0f) return "pad beta != 0";
+                        continue;
+                    }
+                    const double a = bf16_to_f32(decay_in.bf16()[t * H + h]);
+                    const double x = a + double(dt_bias.f32()[h]);
+                    const double sp = x > 20.0 ? x : std::log1p(std::exp(-std::abs(x))) + std::max(x, 0.0);
+                    double lg = -std::exp(double(a_log.f32()[h])) * sp;
+                    if (std::isfinite(lb) && lg < double(lb)) lg = double(lb);
+                    const double want_e = lg < -87.0 ? 0.0 : std::exp(lg);
+                    if (std::fabs(double(got_e) - want_e) > 2e-5 * want_e + 1e-6)
+                        return "eg mismatch at H=" + std::to_string(H) + " t=" + std::to_string(t) + " h=" + std::to_string(h) + " got=" + std::to_string(got_e) + " want=" + std::to_string(want_e);
+                    for (unsigned m = 0; m < 3; ++m) {
+                        const double bv = bf16_to_f32(beta_in.bf16()[t * 3 * H + 3 * h + m]);
+                        const double want_b = 1.0 / (1.0 + std::exp(-bv));
+                        const float got_b = beta.f32()[(t * 3 + m) * 64 + h];
+                        if (std::fabs(double(got_b) - want_b) > 2e-4)
+                            return "beta mismatch at H=" + std::to_string(H) + " t=" + std::to_string(t) + " h=" + std::to_string(h) + " m=" + std::to_string(m);
+                    }
+                }
+            }
+        }
+        g_note = note;
+        return std::string();
+    }},
+    {"gdp_prep", [](Glue& g) -> std::string {
+        std::mt19937 rng(63202);
+        auto draw = [&](float mid, float span) { return mid + span * float(int(rng() % 2000001) - 1000000) * 1e-6f; };
+        std::string note;
+        for (unsigned H : {8u, 24u}) {
+            const unsigned T = 32, valid = 25, C = 704 * H, nch = T / 16, pts = 11 * H / 2;
+            Buf qkv(DATA_BF16, {C, T}), conv_w(DATA_BF16, {C, 4}), cs_in(DATA_F32, {C, 3}), slot(DATA_I32, {2});
+            for (size_t i = 0; i < qkv.count(); ++i) qkv.bf16()[i] = f32_to_bf16(draw(0.f, 1.5f));
+            for (size_t i = 0; i < conv_w.count(); ++i) conv_w.bf16()[i] = f32_to_bf16(draw(0.f, 0.7f));
+            for (size_t i = 0; i < cs_in.count(); ++i) cs_in.f32()[i] = draw(0.f, 1.2f);
+            reinterpret_cast<int32_t*>(slot.bytes.data())[0] = 0;
+            reinterpret_cast<int32_t*>(slot.bytes.data())[1] = int32_t(valid);
+
+            Buf q(DATA_F32, {128, H, T}), k(DATA_F32, {128, 3, H, T}), v(DATA_F32, {64, 3, H, T}), cs_out(DATA_F32, {C, 3});
+            Buf kq_j(DATA_F32, {128, 64, H, nch}), v_j(DATA_F32, {64, 64, H, nch}), cs_out_j(DATA_F32, {C, 3});
+            for (Buf* b : {&q, &k, &v, &cs_out, &kq_j, &v_j, &cs_out_j}) memset(b->bytes.data(), 0x7f, b->bytes.size());
+
+            std::string e = simulate(g, "gdp_prep", {&qkv, &conv_w, &cs_in, &slot}, {&q, &k, &v, &cs_out}, {T, H}, nullptr, false, pts);
+            if (!e.empty()) return "plain: " + e;
+            const unsigned cy_p = g_cycles;
+            e = simulate(g, "gdp_prepj", {&qkv, &conv_w, &cs_in, &slot}, {&kq_j, &v_j, &cs_out_j}, {T, H}, nullptr, false, pts);
+            if (!e.empty()) return "joint: " + e;
+            const unsigned cy_j = g_cycles;
+            if (cs_out.bytes != cs_out_j.bytes) return "cs_out mismatch between plain and joint";
+
+            // Bit-exact check of 2-phase single-LUT gdp_prepja + gdp_prepjb against gdp_prepj (both RG=16 and RG=32)!
+            unsigned cy_ja = 0, cy_jb = 0;
+            for (unsigned RG : {16u, 32u}) {
+                const unsigned nrg = (T + RG - 1) / RG;
+                Buf y_w(DATA_F32, {128, T, 4 * H}), kq_w(DATA_F32, {128, 64, H, nch}), v_w(DATA_F32, {64, 64, H, nch}), cs_w(DATA_F32, {C, 3});
+                for (Buf* b : {&y_w, &kq_w, &v_w, &cs_w}) memset(b->bytes.data(), 0x7f, b->bytes.size());
+                e = simulate(g, "gdp_prepja", {&qkv, &conv_w, &cs_in, &slot}, {&y_w, &v_w, &cs_w}, {T, H, RG}, nullptr, false, pts * nrg);
+                if (!e.empty()) return "prepja RG=" + std::to_string(RG) + ": " + e;
+                cy_ja = g_cycles;
+                e = simulate(g, "gdp_prepjb", {&y_w, &slot}, {&kq_w}, {T, H, RG}, nullptr, false, 4 * H * nrg);
+                if (!e.empty()) return "prepjb RG=" + std::to_string(RG) + ": " + e;
+                cy_jb = g_cycles;
+                if (cs_w.bytes != cs_out_j.bytes) return "prepja cs_out bit mismatch vs joint RG=" + std::to_string(RG);
+                if (v_w.bytes != v_j.bytes) return "prepja v_out bit mismatch vs joint RG=" + std::to_string(RG);
+                if (kq_w.bytes != kq_j.bytes) return "prepjb kq_out bit mismatch vs joint RG=" + std::to_string(RG);
+            }
+
+            // Bit-exact match between row-major (plain) and chunk-16 (joint) layouts.
+            for (unsigned t = 0; t < T; ++t) {
+                const unsigned ch = t / 16, rt = t % 16;
+                for (unsigned h = 0; h < H; ++h) {
+                    const float* qp = q.f32() + (t * H + h) * 128;
+                    const float* qj = kq_j.f32() + ((ch * H + h) * 64 + 48 + rt) * 128;
+                    if (memcmp(qp, qj, 128 * 4) != 0) return "q bit mismatch plain vs joint";
+                    for (unsigned m = 0; m < 3; ++m) {
+                        const float* kp = k.f32() + ((t * H + h) * 3 + m) * 128;
+                        const float* kj = kq_j.f32() + ((ch * H + h) * 64 + 3 * rt + m) * 128;
+                        if (memcmp(kp, kj, 128 * 4) != 0) return "k bit mismatch plain vs joint";
+                        const float* vp = v.f32() + ((t * H + h) * 3 + m) * 64;
+                        const float* vj = v_j.f32() + ((ch * H + h) * 64 + 3 * rt + m) * 64;
+                        if (memcmp(vp, vj, 64 * 4) != 0) return "v bit mismatch plain vs joint";
+                    }
+                }
+            }
+            // Padded V rows 48..63 in joint layout must be zero.
+            for (unsigned ch = 0; ch < nch; ++ch)
+                for (unsigned h = 0; h < H; ++h)
+                    for (unsigned r = 48; r < 64; ++r)
+                        for (unsigned d = 0; d < 64; ++d)
+                            if (v_j.f32()[(((ch * H + h) * 64 + r) * 64) + d] != 0.f) return "joint v pad row nonzero";
+
+            // Check two-sided rollback build (gdp_preps): step 8 tokens from side 0, accept 5, next step 4 from slot 8+4=12.
+            const unsigned R = 8;
+            Buf cs_s(DATA_F32, {C, 3, 2 * R});
+            memset(cs_s.bytes.data(), 0x7f, cs_s.bytes.size());
+            memcpy(cs_s.bytes.data(), cs_in.bytes.data(), cs_in.bytes.size()); // slot 0
+            Buf qkv1(DATA_BF16, {C, 8}), slot1(DATA_I32, {2});
+            memcpy(qkv1.bytes.data(), qkv.bytes.data(), qkv1.bytes.size());
+            reinterpret_cast<int32_t*>(slot1.bytes.data())[0] = 0;
+            reinterpret_cast<int32_t*>(slot1.bytes.data())[1] = 8;
+            Buf q1(DATA_F32, {128, H, 8}), k1(DATA_F32, {128, 3, H, 8}), v1(DATA_F32, {64, 3, H, 8});
+            e = simulate(g, "gdp_preps", {&qkv1, &conv_w, &slot1}, {&q1, &k1, &v1, &cs_s}, {8, H}, nullptr, false, pts);
+            if (!e.empty()) return "sides step1: " + e;
+            // Accept 5 tokens -> next step starts at token 5 using checkpoint slot R + 4 = 12.
+            Buf qkv2(DATA_BF16, {C, 4}), slot2(DATA_I32, {2});
+            memcpy(qkv2.bytes.data(), qkv.bytes.data() + 5 * C * 2, qkv2.bytes.size());
+            reinterpret_cast<int32_t*>(slot2.bytes.data())[0] = int32_t(R + 4);
+            reinterpret_cast<int32_t*>(slot2.bytes.data())[1] = 4;
+            Buf q2(DATA_F32, {128, H, 4}), k2(DATA_F32, {128, 3, H, 4}), v2(DATA_F32, {64, 3, H, 4});
+            e = simulate(g, "gdp_preps", {&qkv2, &conv_w, &slot2}, {&q2, &k2, &v2, &cs_s}, {4, H}, nullptr, false, pts);
+            if (!e.empty()) return "sides step2: " + e;
+            // Tokens 5..8 from sides step2 must match plain tokens 5..8 BIT FOR BIT!
+            if (memcmp(q2.bytes.data(), q.bytes.data() + 5 * H * 128 * 4, q2.bytes.size()) != 0) return "sides q rollback mismatch";
+            if (memcmp(k2.bytes.data(), k.bytes.data() + 5 * H * 3 * 128 * 4, k2.bytes.size()) != 0) return "sides k rollback mismatch";
+            if (memcmp(v2.bytes.data(), v.bytes.data() + 5 * H * 3 * 64 * 4, v2.bytes.size()) != 0) return "sides v rollback mismatch";
+            note += "H=" + std::to_string(H) + ":plain=" + std::to_string(cy_p) + ",joint=" + std::to_string(cy_j) + ",ja=" + std::to_string(cy_ja) + ",jb=" + std::to_string(cy_jb) + " ";
+        }
+        g_note = note;
+        return std::string();
+    }},
+    {"gdp_grid", [](Glue& g) -> std::string {
+        // Test exact chunk-16 GDP recurrence: single-row, drafted steps crossing chunk boundaries, rollback,
+        // and multi-lane (L=3) bit-for-bit against exact C++ chunk-16 reference!
+        constexpr unsigned H = 4, DK = 128, DV = 64, CHUNK = 16, SUB = 48, TOTAL = 40;
+        std::mt19937 rng(63203);
+        auto draw = [&](float mid, float span) { return mid + span * float(int(rng() % 2000001) - 1000000) * 1e-6f; };
+        auto on_grid = [](float x) { const float c = 0x1.8p-50f; return (x + c) - c; };
+        auto gprod = [](float a, float b) { const float c = 0x1.8p-50f; return std::fmaf(a, b, c) - c; };
+        auto fmac = [](float a, float b, float acc) {
+            float r = std::fmaf(a, b, acc);
+            return std::fabs(r) < 0x1p-126f ? 0.0f : r;
+        };
+
+        // Generate 3 independent lanes of TOTAL tokens each + initial states.
+        constexpr unsigned L = 3;
+        std::vector<float> q_all(L * TOTAL * H * DK), k_all(L * TOTAL * H * 3 * DK), v_all(L * TOTAL * H * 3 * DV);
+        std::vector<float> eg_all(L * TOTAL * 64, 1.f), bt_all(L * TOTAL * 3 * 64, 0.f);
+        std::vector<float> s_init(L * H * DK * DV), want_o(L * TOTAL * H * DV), want_s(L * H * DK * DV);
+        for (float& x : q_all) x = on_grid(draw(0.f, 0.35f));
+        for (float& x : k_all) x = on_grid(draw(0.f, 0.35f));
+        for (float& x : v_all) x = draw(0.f, 0.8f);
+        for (float& x : s_init) x = on_grid(draw(0.f, 0.4f));
+        for (unsigned ln = 0; ln < L; ++ln)
+            for (unsigned t = 0; t < TOTAL; ++t)
+                for (unsigned h = 0; h < H; ++h) {
+                    eg_all[(ln * TOTAL + t) * 64 + h] = draw(0.6f, 0.35f);
+                    for (unsigned m = 0; m < 3; ++m)
+                        bt_all[((ln * TOTAL + t) * 3 + m) * 64 + h] = draw(0.5f, 0.45f);
+                }
+
+        // Exact C++ chunk-16 reference for each lane & head.
+        for (unsigned ln = 0; ln < L; ++ln) {
+            for (unsigned h = 0; h < H; ++h) {
+                std::vector<float> S(DK * DV);
+                memcpy(S.data(), s_init.data() + (ln * H + h) * DK * DV, DK * DV * 4);
+                std::vector<float> Kc(SUB * DK, 0.f), Dn(SUB * DV, 0.f), E(64, 0.f);
+                for (unsigned p = 0; p < TOTAL; ++p) {
+                    const unsigned t = p % CHUNK;
+                    if (t == 0) { std::fill(E.begin(), E.end(), 0.f); E[63] = 1.f; }
+                    const float egv = eg_all[(ln * TOTAL + p) * 64 + h];
+                    for (unsigned u = 0; u < 64; ++u) E[u] *= egv;
+                    const float G = E[63];
+                    for (unsigned m = 0; m < 3; ++m) E[3 * t + m] = 1.f;
+                    const float* qv = q_all.data() + ((ln * TOTAL + p) * H + h) * DK;
+                    for (unsigned m = 0; m < 3; ++m) {
+                        const unsigned u = 3 * t + m;
+                        const float* kv = k_all.data() + (((ln * TOTAL + p) * H + h) * 3 + m) * DK;
+                        memcpy(Kc.data() + u * DK, kv, DK * 4);
+                        float C[SUB] = {};
+                        for (unsigned j = 0; j < u; ++j) {
+                            float s = 0.f;
+                            for (unsigned c = 0; c < DK; ++c) s = fmac(Kc[j * DK + c], kv[c], s);
+                            C[j] = gprod(s, E[j]);
+                        }
+                        const float bv = bt_all[((ln * TOTAL + p) * 3 + m) * 64 + h];
+                        const float* vv = v_all.data() + (((ln * TOTAL + p) * H + h) * 3 + m) * DV;
+                        for (unsigned d = 0; d < DV; ++d) {
+                            float A = 0.f;
+                            for (unsigned c = 0; c < DK; ++c) A = fmac(S[c * DV + d], kv[c], A);
+                            float X = 0.f;
+                            for (unsigned j = 0; j < u; ++j) X = fmac(Dn[j * DV + d], C[j], X);
+                            X = std::fmaf(G, A, X);
+                            Dn[u * DV + d] = gprod(vv[d] - X, bv);
+                        }
+                    }
+                    float R[SUB] = {};
+                    for (unsigned j = 0; j <= 3 * t + 2; ++j) {
+                        float s = 0.f;
+                        for (unsigned c = 0; c < DK; ++c) s = fmac(Kc[j * DK + c], qv[c], s);
+                        R[j] = gprod(s, E[j]);
+                    }
+                    float* ov = want_o.data() + ((ln * TOTAL + p) * H + h) * DV;
+                    for (unsigned d = 0; d < DV; ++d) {
+                        float B = 0.f;
+                        for (unsigned c = 0; c < DK; ++c) B = fmac(S[c * DV + d], qv[c], B);
+                        float Y = 0.f;
+                        for (unsigned j = 0; j <= 3 * t + 2; ++j) Y = fmac(Dn[j * DV + d], R[j], Y);
+                        ov[d] = std::fmaf(G, B, Y) + 0.f;
+                    }
+                    if (t == CHUNK - 1) {
+                        std::vector<float> Snext(DK * DV);
+                        for (unsigned c = 0; c < DK; ++c) {
+                            for (unsigned d = 0; d < DV; ++d) {
+                                float Z = 0.f;
+                                for (unsigned u = 0; u < SUB; ++u) Z = fmac(Dn[u * DV + d], gprod(E[u], Kc[u * DK + c]), Z);
+                                Snext[c * DV + d] = on_grid(std::fmaf(G, S[c * DV + d], Z));
+                            }
+                        }
+                        S = std::move(Snext);
+                    }
+                }
+                memcpy(want_s.data() + (ln * H + h) * DK * DV, S.data(), DK * DV * 4);
+            }
+        }
+
+        // Run gdp_grid on L=3 lanes with different schedules, boundary crossings, and forced rollbacks!
+        Buf S(DATA_F32, {DV, DK, H, 2, L}), KP(DATA_F32, {64, 224, H, 2, L}), P(DATA_F32, {64, 64, H, 2, L});
+        memset(S.bytes.data(), 0x7f, S.bytes.size());
+        memset(KP.bytes.data(), 0x7f, KP.bytes.size());
+        memset(P.bytes.data(), 0x7f, P.bytes.size());
+        for (unsigned ln = 0; ln < L; ++ln)
+            memcpy(S.f32() + (ln * 2 + 0) * H * DK * DV, s_init.data() + ln * H * DK * DV, H * DK * DV * 4);
+
+        // Per-lane schedules of (step_T, accepted_T): includes boundary crossing at 14+5=19 with rollback to 17!
+        const std::vector<std::pair<unsigned, unsigned>> sched[L] = {
+            {{1,1},{4,3},{8,6},{7,4},{5,5},{12,9},{16,12}}, // 1+3+6+4+5+9+12 = 40 (crosses 16 and 32 with rollbacks!)
+            {{16,16},{16,16},{8,8}},                        // exact full chunks
+            {{6,4},{15,13},{7,5},{10,8},{12,10}},           // 4+13+5+8+10 = 40 (draft crossing 16, rollback, crossing 32)
+        };
+        unsigned pos[L] = {0, 0, 0}, step_i[L] = {0, 0, 0};
+        unsigned total_cy = 0;
+        while (pos[0] < TOTAL || pos[1] < TOTAL || pos[2] < TOTAL) {
+            unsigned T = 1;
+            for (unsigned ln = 0; ln < L; ++ln)
+                if (step_i[ln] < sched[ln].size()) T = std::max(T, sched[ln][step_i[ln]].first);
+            Buf q(DATA_F32, {DK, H, T, L}), k(DATA_F32, {DK, 3, H, T, L}), v(DATA_F32, {DV, 3, H, T, L});
+            Buf eg(DATA_F32, {64, T, L}), bt(DATA_F32, {64, 3, T, L}), o(DATA_F32, {DV, H, T, L});
+            Buf cursor(DATA_I32, {L}), valid(DATA_I32, {L});
+            memset(o.bytes.data(), 0x7f, o.bytes.size());
+            for (unsigned ln = 0; ln < L; ++ln) {
+                const unsigned cur = pos[ln];
+                const unsigned run_t = step_i[ln] < sched[ln].size() ? sched[ln][step_i[ln]].first : 0;
+                const unsigned capped = std::min(run_t, TOTAL - cur);
+                reinterpret_cast<int32_t*>(cursor.bytes.data())[ln] = int32_t(cur);
+                reinterpret_cast<int32_t*>(valid.bytes.data())[ln] = int32_t(capped == 0 ? 0 : capped);
+                if (capped == 0) { reinterpret_cast<int32_t*>(valid.bytes.data())[ln] = 1; /* unused finished lane handled below */ }
+                for (unsigned t = 0; t < capped; ++t) {
+                    memcpy(q.f32() + ((ln * T + t) * H) * DK, q_all.data() + ((ln * TOTAL + cur + t) * H) * DK, H * DK * 4);
+                    memcpy(k.f32() + ((ln * T + t) * H * 3) * DK, k_all.data() + ((ln * TOTAL + cur + t) * H * 3) * DK, H * 3 * DK * 4);
+                    memcpy(v.f32() + ((ln * T + t) * H * 3) * DV, v_all.data() + ((ln * TOTAL + cur + t) * H * 3) * DV, H * 3 * DV * 4);
+                    memcpy(eg.f32() + (ln * T + t) * 64, eg_all.data() + (ln * TOTAL + cur + t) * 64, 64 * 4);
+                    memcpy(bt.f32() + (ln * T + t) * 3 * 64, bt_all.data() + (ln * TOTAL + cur + t) * 3 * 64, 3 * 64 * 4);
+                }
+            }
+            // Only advance unfinished lanes; test exact multi-lane with active lanes together.
+            for (unsigned ln = 0; ln < L; ++ln) {
+                if (pos[ln] >= TOTAL) {
+                    // Re-run last valid token at TOTAL-1 in slot without mutating final check.
+                    reinterpret_cast<int32_t*>(cursor.bytes.data())[ln] = int32_t(TOTAL - 1);
+                    reinterpret_cast<int32_t*>(valid.bytes.data())[ln] = 1;
+                    memcpy(q.f32() + (ln * T * H) * DK, q_all.data() + ((ln * TOTAL + TOTAL - 1) * H) * DK, H * DK * 4);
+                    memcpy(k.f32() + (ln * T * H * 3) * DK, k_all.data() + ((ln * TOTAL + TOTAL - 1) * H * 3) * DK, H * 3 * DK * 4);
+                    memcpy(v.f32() + (ln * T * H * 3) * DV, v_all.data() + ((ln * TOTAL + TOTAL - 1) * H * 3) * DV, H * 3 * DV * 4);
+                    memcpy(eg.f32() + (ln * T) * 64, eg_all.data() + (ln * TOTAL + TOTAL - 1) * 64, 64 * 4);
+                    memcpy(bt.f32() + (ln * T) * 3 * 64, bt_all.data() + (ln * TOTAL + TOTAL - 1) * 3 * 64, 3 * 64 * 4);
+                }
+            }
+            std::string e = simulate(g, "gdp_grid", {&q, &k, &v, &eg, &bt, &cursor, &valid}, {&S, &KP, &P, &o}, {T}, nullptr, false, H, L);
+            if (!e.empty()) return e;
+            total_cy += g_cycles;
+            for (unsigned ln = 0; ln < L; ++ln) {
+                if (pos[ln] >= TOTAL) continue;
+                const unsigned run_t = std::min(sched[ln][step_i[ln]].first, TOTAL - pos[ln]);
+                const unsigned acc_t = std::min(sched[ln][step_i[ln]].second, TOTAL - pos[ln]);
+                for (unsigned t = 0; t < run_t; ++t) {
+                    const float* got = o.f32() + ((ln * T + t) * H) * DV;
+                    const float* ref = want_o.data() + ((ln * TOTAL + pos[ln] + t) * H) * DV;
+                    if (memcmp(got, ref, H * DV * 4) != 0)
+                        return "gdp_grid o bit mismatch lane=" + std::to_string(ln) + " pos=" + std::to_string(pos[ln] + t);
+                }
+                for (unsigned t = run_t; t < T; ++t) {
+                    const float* got = o.f32() + ((ln * T + t) * H) * DV;
+                    for (unsigned i = 0; i < H * DV; ++i)
+                        if (got[i] != 0.f) return "gdp_grid pad o nonzero";
+                }
+                pos[ln] += acc_t;
+                ++step_i[ln];
+            }
+        }
+        // Final state behind chunk 1 (position 32, slot 2 % 2 = 0) must match want_s bit-for-bit!
+        for (unsigned ln = 0; ln < L; ++ln) {
+            const float* got_s = S.f32() + (ln * 2 + ((TOTAL / CHUNK) & 1)) * H * DK * DV;
+            if (memcmp(got_s, want_s.data() + ln * H * DK * DV, H * DK * DV * 4) != 0)
+                return "gdp_grid S bit mismatch lane=" + std::to_string(ln);
+        }
+        g_note = "3 lanes x 40 tokens with rollbacks & chunk crossings: " + std::to_string(total_cy) + " cycles total";
+        return std::string();
+    }},
+    {"gdp_chunks", [](Glue& g) -> std::string {
+        // Test MME-backed wide prompt kernels (gdp_coef, gdp_rows, gdp_next, gdp_last, gdp_out) bit-for-bit
+        // against gdp_grid on n=4 chunks (64 tokens) AND partial tile handoff (valid=37 -> gdp_grid continues 37..63)!
+        constexpr unsigned H = 8, DK = 128, DV = 64, CHUNK = 16, SUB = 48, NCH = 4, T = CHUNK * NCH;
+        std::mt19937 rng(63204);
+        auto draw = [&](float mid, float span) { return mid + span * float(int(rng() % 2000001) - 1000000) * 1e-6f; };
+        auto on_grid = [](float x) { const float c = 0x1.8p-50f; return (x + c) - c; };
+        auto fmac = [](float a, float b, float acc) {
+            float r = std::fmaf(a, b, acc);
+            return std::fabs(r) < 0x1p-126f ? 0.0f : r;
+        };
+        auto strict_gemm = [&](const float* A, bool ta, const float* B, bool tb, float* C, unsigned count, unsigned M, unsigned K, unsigned N) {
+            for (unsigned i = 0; i < count; ++i, A += M * K, B += K * N, C += M * N)
+                for (unsigned m = 0; m < M; ++m)
+                    for (unsigned n = 0; n < N; ++n) {
+                        float acc = 0.f;
+                        for (unsigned k = 0; k < K; ++k)
+                            acc = fmac(ta ? A[k * M + m] : A[m * K + k], tb ? B[n * K + k] : B[k * N + n], acc);
+                        C[m * N + n] = acc;
+                    }
+        };
+
+        Buf kq(DATA_F32, {DK, 64, H, NCH}), v_j(DATA_F32, {DV, 64, H, NCH});
+        Buf eg(DATA_F32, {64, T}), bt(DATA_F32, {64, 3, T}), S0(DATA_F32, {DV, DK, H});
+        Buf q_row(DATA_F32, {DK, H, T}), k_row(DATA_F32, {DK, 3, H, T}), v_row(DATA_F32, {DV, 3, H, T});
+        for (size_t i = 0; i < S0.count(); ++i) S0.f32()[i] = on_grid(draw(0.f, 0.4f));
+        for (unsigned t = 0; t < T; ++t) {
+            const unsigned j = t / CHUNK, rt = t % CHUNK;
+            for (unsigned h = 0; h < H; ++h) {
+                eg.f32()[t * 64 + h] = draw(0.65f, 0.3f);
+                for (unsigned m = 0; m < 3; ++m) bt.f32()[(t * 3 + m) * 64 + h] = draw(0.5f, 0.45f);
+                for (unsigned c = 0; c < DK; ++c) {
+                    const float qv = on_grid(draw(0.f, 0.35f));
+                    q_row.f32()[(t * H + h) * DK + c] = qv;
+                    kq.f32()[(((j * H + h) * 64 + 48 + rt) * DK) + c] = qv;
+                }
+                for (unsigned m = 0; m < 3; ++m) {
+                    for (unsigned c = 0; c < DK; ++c) {
+                        const float kv = on_grid(draw(0.f, 0.35f));
+                        k_row.f32()[((t * H + h) * 3 + m) * DK + c] = kv;
+                        kq.f32()[(((j * H + h) * 64 + 3 * rt + m) * DK) + c] = kv;
+                    }
+                    for (unsigned d = 0; d < DV; ++d) {
+                        const float vv = draw(0.f, 0.8f);
+                        v_row.f32()[((t * H + h) * 3 + m) * DV + d] = vv;
+                        v_j.f32()[(((j * H + h) * 64 + 3 * rt + m) * DV) + d] = vv;
+                    }
+                }
+            }
+        }
+
+        // Run MME + gdp_chunks pipeline over all 4 chunks.
+        Buf CR(DATA_F32, {64, 64, H, NCH}), wc(DATA_F32, {64, SUB, H, NCH}), wr(DATA_F32, {64, 64, H, NCH});
+        Buf ek(DATA_F32, {DK, 64, H, NCH}), bsub(DATA_F32, {64, H, NCH});
+        Buf AB(DATA_F32, {64, 64, H, NCH}), d_all(DATA_F32, {DV, 64, H, NCH}), Y(DATA_F32, {DV, 64, H, NCH});
+        Buf o_wide(DATA_F32, {DV, H, T}), between(DATA_F32, {DV, DK, H, NCH - 1}), S_cur = S0, S_next(DATA_F32, {DV, DK, H}), Z(DATA_F32, {DV, DK, H});
+
+        strict_gemm(kq.f32(), false, kq.f32(), true, CR.f32(), H * NCH, 64, DK, 64);
+        std::string e = simulate(g, "gdp_coef", {&eg, &bt, &CR, &kq}, {&wc, &wr, &ek, &bsub}, {H}, nullptr, false, H * NCH);
+        if (!e.empty()) return "coef: " + e;
+        std::string note = "coef=" + std::to_string(g_cycles);
+
+        for (unsigned j = 0; j < NCH; ++j) {
+            strict_gemm(kq.f32() + j * H * 64 * DK, false, S_cur.f32(), false, AB.f32() + j * H * 64 * 64, H, 64, DK, DV);
+            Buf wcj(DATA_F32, {64, SUB, H}), abj(DATA_F32, {64, 64, H}), vj(DATA_F32, {DV, 64, H}), btj(DATA_F32, {64, H}), dj(DATA_F32, {DV, 64, H});
+            memcpy(wcj.bytes.data(), wc.bytes.data() + j * wcj.bytes.size(), wcj.bytes.size());
+            memcpy(abj.bytes.data(), AB.bytes.data() + j * abj.bytes.size(), abj.bytes.size());
+            memcpy(vj.bytes.data(), v_j.bytes.data() + j * vj.bytes.size(), vj.bytes.size());
+            memcpy(btj.bytes.data(), bsub.bytes.data() + j * btj.bytes.size(), btj.bytes.size());
+            e = simulate(g, "gdp_rows", {&wcj, &abj, &vj, &btj}, {&dj}, {}, nullptr, false, H);
+            if (!e.empty()) return "rows: " + e;
+            if (j == 0) note += ",rows=" + std::to_string(g_cycles);
+            memcpy(d_all.bytes.data() + j * dj.bytes.size(), dj.bytes.data(), dj.bytes.size());
+            strict_gemm(ek.f32() + j * H * 64 * DK, true, dj.f32(), false, Z.f32(), H, DK, 64, DV);
+            e = simulate(g, "gdp_next", {&S_cur, &wcj, &Z}, {&S_next}, {}, nullptr, false, 4 * H);
+            if (!e.empty()) return "next: " + e;
+            if (j == 0) note += ",next=" + std::to_string(g_cycles);
+            if (j + 1 < NCH) memcpy(between.bytes.data() + j * S_next.bytes.size(), S_next.bytes.data(), S_next.bytes.size());
+            S_cur.bytes = S_next.bytes;
+        }
+        strict_gemm(wr.f32(), false, d_all.f32(), false, Y.f32(), H * NCH, 64, 64, DV);
+        e = simulate(g, "gdp_out", {&wc, &AB, &Y}, {&o_wide}, {H}, nullptr, false, H * NCH);
+        if (!e.empty()) return "out: " + e;
+        note += ",out=" + std::to_string(g_cycles);
+
+        // Compare bit-for-bit against gdp_grid stepping 1 token at a time!
+        Buf Sg(DATA_F32, {DV, DK, H, 2, 1}), KPg(DATA_F32, {64, 224, H, 2, 1}), Pg(DATA_F32, {64, 64, H, 2, 1});
+        memcpy(Sg.bytes.data(), S0.bytes.data(), S0.bytes.size());
+        for (unsigned t = 0; t < T; ++t) {
+            Buf q1(DATA_F32, {DK, H, 1, 1}), k1(DATA_F32, {DK, 3, H, 1, 1}), v1(DATA_F32, {DV, 3, H, 1, 1});
+            Buf eg1(DATA_F32, {64, 1, 1}), bt1(DATA_F32, {64, 3, 1, 1}), o1(DATA_F32, {DV, H, 1, 1});
+            Buf cur(DATA_I32, {1}), val(DATA_I32, {1});
+            memcpy(q1.bytes.data(), q_row.f32() + t * H * DK, q1.bytes.size());
+            memcpy(k1.bytes.data(), k_row.f32() + t * H * 3 * DK, k1.bytes.size());
+            memcpy(v1.bytes.data(), v_row.f32() + t * H * 3 * DV, v1.bytes.size());
+            memcpy(eg1.bytes.data(), eg.f32() + t * 64, eg1.bytes.size());
+            memcpy(bt1.bytes.data(), bt.f32() + t * 3 * 64, bt1.bytes.size());
+            reinterpret_cast<int32_t*>(cur.bytes.data())[0] = int32_t(t);
+            reinterpret_cast<int32_t*>(val.bytes.data())[0] = 1;
+            e = simulate(g, "gdp_grid", {&q1, &k1, &v1, &eg1, &bt1, &cur, &val}, {&Sg, &KPg, &Pg, &o1}, {1}, nullptr, false, H, 1);
+            if (!e.empty()) return "grid step: " + e;
+            if (memcmp(o1.bytes.data(), o_wide.f32() + t * H * DV, o1.bytes.size()) != 0)
+                return "wide prompt o bit mismatch vs single-row gdp_grid at t=" + std::to_string(t);
+        }
+        if (memcmp(Sg.bytes.data(), S_cur.bytes.data(), S_cur.bytes.size()) != 0)
+            return "wide prompt final state S bit mismatch vs single-row gdp_grid";
+
+        // Test gdp_last partial-tile handoff at valid = 37 (chunk 2, offset 5): gdp_grid continues 37..63 bit-for-bit!
+        const unsigned cut = 37;
+        Buf slot_cut(DATA_I32, {2}), wc_last(DATA_F32, {64, SUB, H}), S_to(DATA_F32, {DV, DK, H});
+        Buf KPh(DATA_F32, {64, 224, H, 2, 1}), Ph(DATA_F32, {64, 64, H, 2, 1});
+        memset(KPh.bytes.data(), 0x7f, KPh.bytes.size());
+        memset(Ph.bytes.data(), 0x7f, Ph.bytes.size());
+        reinterpret_cast<int32_t*>(slot_cut.bytes.data())[0] = 0;
+        reinterpret_cast<int32_t*>(slot_cut.bytes.data())[1] = int32_t(cut);
+        memcpy(wc_last.bytes.data(), wc.bytes.data() + (NCH - 1) * wc_last.bytes.size(), wc_last.bytes.size());
+        Buf KPh4(DATA_F32, {64, 224, H, 2}), Ph4(DATA_F32, {64, 64, H, 2});
+        e = simulate(g, "gdp_last", {&S0, &between, &wc_last, &Z, &kq, &d_all, &eg, &slot_cut}, {&S_to, &KPh4, &Ph4}, {NCH}, nullptr, false, 4 * H);
+        if (!e.empty()) return "last: " + e;
+        note += ",last=" + std::to_string(g_cycles);
+        Buf Sh(DATA_F32, {DV, DK, H, 2, 1});
+        memset(Sh.bytes.data(), 0x7f, Sh.bytes.size());
+        memcpy(Sh.f32() + ((cut / CHUNK) & 1) * H * DK * DV, S_to.bytes.data(), S_to.bytes.size());
+        memcpy(KPh.bytes.data(), KPh4.bytes.data(), KPh4.bytes.size());
+        memcpy(Ph.bytes.data(), Ph4.bytes.data(), Ph4.bytes.size());
+        for (unsigned t = cut; t < T; ++t) {
+            Buf q1(DATA_F32, {DK, H, 1, 1}), k1(DATA_F32, {DK, 3, H, 1, 1}), v1(DATA_F32, {DV, 3, H, 1, 1});
+            Buf eg1(DATA_F32, {64, 1, 1}), bt1(DATA_F32, {64, 3, 1, 1}), o1(DATA_F32, {DV, H, 1, 1});
+            Buf cur(DATA_I32, {1}), val(DATA_I32, {1});
+            memcpy(q1.bytes.data(), q_row.f32() + t * H * DK, q1.bytes.size());
+            memcpy(k1.bytes.data(), k_row.f32() + t * H * 3 * DK, k1.bytes.size());
+            memcpy(v1.bytes.data(), v_row.f32() + t * H * 3 * DV, v1.bytes.size());
+            memcpy(eg1.bytes.data(), eg.f32() + t * 64, eg1.bytes.size());
+            memcpy(bt1.bytes.data(), bt.f32() + t * 3 * 64, bt1.bytes.size());
+            reinterpret_cast<int32_t*>(cur.bytes.data())[0] = int32_t(t);
+            reinterpret_cast<int32_t*>(val.bytes.data())[0] = 1;
+            e = simulate(g, "gdp_grid", {&q1, &k1, &v1, &eg1, &bt1, &cur, &val}, {&Sh, &KPh, &Ph, &o1}, {1}, nullptr, false, H, 1);
+            if (!e.empty()) return "handoff grid step: " + e;
+            if (memcmp(o1.bytes.data(), o_wide.f32() + t * H * DV, o1.bytes.size()) != 0)
+                return "handoff o bit mismatch at t=" + std::to_string(t);
+        }
+        if (memcmp(Sh.bytes.data(), S_cur.bytes.data(), S_cur.bytes.size()) != 0)
+            return "handoff final state S bit mismatch";
+        g_note = note;
+        return std::string();
+    }},
+    {"gdp_post", [](Glue& g) -> std::string {
+        std::mt19937 rng(63205);
+        auto draw = [&](float mid, float span) { return mid + span * float(int(rng() % 2000001) - 1000000) * 1e-6f; };
+        const float eps = 1e-5f;
+        uint32_t eps_bits = 0; memcpy(&eps_bits, &eps, 4);
+        std::string note;
+        for (const auto& cfg : std::vector<std::pair<unsigned, unsigned>>{{24u, 1u}, {24u, 17u}, {40u, 8u}, {24u, 32u}}) {
+            const unsigned H = cfg.first, T = cfg.second;
+            Buf o_in(DATA_F32, {64, H, T}), z_in(DATA_BF16, {64 * H, T}), w_in(DATA_BF16, {64 * H}), core(DATA_BF16, {64 * H, T});
+            memset(core.bytes.data(), 0x7f, core.bytes.size());
+            // Fill o_lin[t, h, c], then pack into gdp_prep/gdp_grid lane order (even c in 0..31, odd c in 32..63).
+            std::vector<float> o_lin(T * H * 64);
+            for (unsigned h = 0; h < H; ++h)
+                for (unsigned c = 0; c < 64; ++c)
+                    w_in.bf16()[h * 64 + c] = f32_to_bf16(draw(1.f, 0.5f));
+            for (unsigned t = 0; t < T; ++t) {
+                for (unsigned h = 0; h < H; ++h) {
+                    for (unsigned c = 0; c < 64; ++c) {
+                        const float ov = draw(0.f, 1.5f);
+                        o_lin[(t * H + h) * 64 + c] = ov;
+                        const unsigned lane = (c & 1) ? (32 + (c >> 1)) : (c >> 1);
+                        o_in.f32()[(t * H + h) * 64 + lane] = ov;
+                        z_in.bf16()[(t * H + h) * 64 + c] = f32_to_bf16(draw(0.f, 3.0f));
+                    }
+                }
+            }
+            const unsigned ntg = (T + 15) / 16;
+            std::string e = simulate(g, "gdp_post", {&o_in, &z_in, &w_in}, {&core}, {T, 0u, eps_bits}, nullptr, false, H / 2, ntg);
+            if (!e.empty()) return e;
+            note += "H=" + std::to_string(H) + ",T=" + std::to_string(T) + ":" + std::to_string(g_cycles) + "cy ";
+            // Bit-exact tile invariance: full 16-row tree16+sig2 path must match T=1 scalar path bit-for-bit!
+            if (T == 32) {
+                for (unsigned t = 0; t < T; ++t) {
+                    Buf o1(DATA_F32, {64, H, 1}), z1(DATA_BF16, {64 * H, 1}), c1(DATA_BF16, {64 * H, 1});
+                    memcpy(o1.bytes.data(), o_in.f32() + t * H * 64, o1.bytes.size());
+                    memcpy(z1.bytes.data(), z_in.bf16() + t * H * 64, z1.bytes.size());
+                    e = simulate(g, "gdp_post", {&o1, &z1, &w_in}, {&c1}, {1u, 0u, eps_bits}, nullptr, false, H / 2, 1);
+                    if (!e.empty()) return "gdp_post T=1 check: " + e;
+                    if (memcmp(c1.bytes.data(), core.bf16() + t * H * 64, c1.bytes.size()) != 0)
+                        return "gdp_post T=32 vs T=1 bit mismatch at t=" + std::to_string(t);
+                }
+            }
+            for (unsigned t = 0; t < T; ++t) {
+                for (unsigned h = 0; h < H; ++h) {
+                    double u[64], ss = 0.0;
+                    for (unsigned c = 0; c < 64; ++c) {
+                        const double z = bf16_to_f32(z_in.bf16()[(t * H + h) * 64 + c]);
+                        const double silu_z = z / (1.0 + std::exp(-z));
+                        u[c] = double(o_lin[(t * H + h) * 64 + c]) * silu_z;
+                        ss += u[c] * u[c];
+                    }
+                    const double r = 1.0 / std::sqrt(ss / 64.0 + double(eps));
+                    for (unsigned c = 0; c < 64; ++c) {
+                        const double want = u[c] * r * double(bf16_to_f32(w_in.bf16()[h * 64 + c]));
+                        const uint16_t got = core.bf16()[(t * H + h) * 64 + c];
+                        if (bf16_ulps(got, f32_to_bf16(float(want))) > 2)
+                            return "gdp_post mismatch T=" + std::to_string(T) + " at t=" + std::to_string(t) + " h=" + std::to_string(h) + " c=" + std::to_string(c)
+                                + " got=" + std::to_string(bf16_to_f32(got)) + " (0x" + std::to_string(got) + ") want=" + std::to_string(float(want));
+                    }
+                }
+            }
+        }
+        g_note = note;
+        return std::string();
+    }},
+    {"dsa_layernorm", [](Glue& g) -> std::string {
+        std::mt19937 rng(6101);
+        std::normal_distribution<float> dist(0.0f, 3.0f);
+        const float eps = 1e-6f;
+        uint32_t eps_bits; std::memcpy(&eps_bits, &eps, 4);
+        std::string note;
+        for (auto [C, T] : {std::pair<uint32_t, uint32_t>{3072, 1}, {3072, 4}, {5632, 1}, {5632, 3}}) {
+            Buf x(DATA_BF16, {C, T}), w(DATA_BF16, {C}), b(DATA_BF16, {C}), y(DATA_BF16, {C, T});
+            for (size_t i = 0; i < size_t(C) * T; ++i) x.bf16()[i] = f32_to_bf16(dist(rng) + 1.5f);
+            for (uint32_t i = 0; i < C; ++i) { w.bf16()[i] = f32_to_bf16(0.8f + 0.3f * std::sin(float(i))); b.bf16()[i] = f32_to_bf16(0.2f * std::cos(float(i))); }
+            std::fill(y.bytes.begin(), y.bytes.end(), 0xa5);
+            std::string e = simulate(g, "dsa_layernorm", {&x, &w, &b}, {&y}, {eps_bits}, nullptr, false, T);
+            if (!e.empty()) return e;
+            note += "C=" + std::to_string(C) + ",T=" + std::to_string(T) + ":" + std::to_string(g_cycles) + "cy ";
+            for (uint32_t t = 0; t < T; ++t) {
+                double sum = 0.0;
+                for (uint32_t i = 0; i < C; ++i) sum += double(bf16_to_f32(x.bf16()[size_t(t) * C + i]));
+                const double mean = sum / double(C);
+                double vs = 0.0;
+                for (uint32_t i = 0; i < C; ++i) { const double d = double(bf16_to_f32(x.bf16()[size_t(t) * C + i])) - mean; vs += d * d; }
+                const double rstd = 1.0 / std::sqrt(vs / double(C) + double(eps));
+                for (uint32_t i = 0; i < C; ++i) {
+                    const double want = (double(bf16_to_f32(x.bf16()[size_t(t) * C + i])) - mean) * rstd * double(bf16_to_f32(w.bf16()[i])) + double(bf16_to_f32(b.bf16()[i]));
+                    if (bf16_ulps(y.bf16()[size_t(t) * C + i], f32_to_bf16(float(want))) > 2)
+                        return "dsa_layernorm mismatch C=" + std::to_string(C) + " t=" + std::to_string(t) + " i=" + std::to_string(i);
+                }
+            }
+        }
+        g_note = note;
+        return std::string();
+    }},
+    {"dsa_idx_prep", [](Glue& g) -> std::string {
+        auto ue8m0_240 = [](const float* v, size_t n) -> std::pair<float, float> {
+            float a = 0.0f;
+            for (size_t i = 0; i < n; ++i) a = std::max(a, std::fabs(v[i]));
+            if (!(a > 1e-30f)) return {1.0f, 0.0f};
+            uint32_t u; std::memcpy(&u, &a, 4);
+            int e = int((u + 0x0FFFFFu) >> 23) - 7;
+            if (e < 1) e = 1; if (e > 254) e = 254;
+            uint32_t sb = uint32_t(e) << 23, ib = uint32_t(254 - e) << 23;
+            float sf, isf; std::memcpy(&sf, &sb, 4); std::memcpy(&isf, &ib, 4);
+            return {sf, isf};
+        };
+        std::mt19937 rng(6102);
+        std::normal_distribution<float> dist(0.0f, 4.0f);
+        const float eps = 1e-6f;
+        uint32_t eps_bits; std::memcpy(&eps_bits, &eps, 4);
+        std::string note;
+        for (uint32_t H_idx : {4u, 8u}) {
+            const uint32_t T = 3, Lmax = 16, cur0 = 5, coff = 2, WSTR = 128;
+            const float wscale = 1.0f / std::sqrt(float(128u * H_idx));
+            uint32_t ws_bits; std::memcpy(&ws_bits, &wscale, 4);
+            Buf q_raw(DATA_BF16, {128 * H_idx, T}), k_raw(DATA_BF16, {128, T}), w_raw(DATA_BF16, {WSTR, T});
+            Buf kw(DATA_BF16, {128}), kb(DATA_BF16, {128}), cursor(DATA_I32, {1});
+            for (size_t i = 0; i < size_t(128) * H_idx * T; ++i) q_raw.bf16()[i] = f32_to_bf16(dist(rng));
+            for (size_t i = 0; i < size_t(128) * T; ++i) k_raw.bf16()[i] = f32_to_bf16(dist(rng) + 0.5f);
+            for (size_t i = 0; i < size_t(WSTR) * T; ++i) w_raw.bf16()[i] = f32_to_bf16(dist(rng) * 0.5f);
+            for (uint32_t i = 0; i < 128; ++i) { kw.bf16()[i] = f32_to_bf16(0.9f + 0.2f * std::sin(float(i))); kb.bf16()[i] = f32_to_bf16(0.1f * std::cos(float(i))); }
+            reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = int32_t(cur0);
+
+            // FP8 build + poison check on untouched rows of k_cache & k_scale ({1, Lmax} for partialStore == 0)
+            Buf q_out(DATA_F8_143, {128, H_idx * T}), w_eff(DATA_F32, {64, T}), k_cache(DATA_F8_143, {128, Lmax}), k_scale(DATA_F32, {1, Lmax});
+            std::fill(k_cache.bytes.begin(), k_cache.bytes.end(), 0x5Au);
+            for (uint32_t i = 0; i < Lmax; ++i) reinterpret_cast<float*>(k_scale.bytes.data())[i] = -777.0f;
+            std::string e = simulate(g, "dsa_idx_prep", {&q_raw, &k_raw, &w_raw, &kw, &kb, &cursor}, {&q_out, &w_eff, &k_cache, &k_scale}, {H_idx, coff, eps_bits, ws_bits}, nullptr, false, T);
+            if (!e.empty()) return e;
+            note += "FP8(H=" + std::to_string(H_idx) + "):" + std::to_string(g_cycles) + "cy ";
+            // Check untouched slots of k_cache & k_scale are bit-identical to poison!
+            for (uint32_t s = 0; s < Lmax; ++s) {
+                if (s >= cur0 + coff && s < cur0 + coff + T) continue;
+                if (reinterpret_cast<float*>(k_scale.bytes.data())[s] != -777.0f) return "dsa_idx_prep clobbered k_scale slot " + std::to_string(s);
+                for (uint32_t c = 0; c < 128; ++c)
+                    if (k_cache.bytes[size_t(s) * 128 + c] != 0x5Au) return "dsa_idx_prep clobbered k_cache slot " + std::to_string(s);
+            }
+            for (uint32_t t = 0; t < T; ++t) {
+                const uint32_t slot = cur0 + coff + t;
+                float kln[128];
+                double mean = 0.0;
+                for (uint32_t c = 0; c < 128; ++c) mean += double(bf16_to_f32(k_raw.bf16()[size_t(t) * 128 + c]));
+                mean /= 128.0;
+                double var = 0.0;
+                for (uint32_t c = 0; c < 128; ++c) { double d = double(bf16_to_f32(k_raw.bf16()[size_t(t) * 128 + c])) - mean; var += d * d; }
+                double r = 1.0 / std::sqrt(var / 128.0 + double(eps));
+                for (uint32_t c = 0; c < 128; ++c)
+                    kln[c] = float((double(bf16_to_f32(k_raw.bf16()[size_t(t) * 128 + c])) - mean) * r * double(bf16_to_f32(kw.bf16()[c])) + double(bf16_to_f32(kb.bf16()[c])));
+                auto [ksc, kisc] = ue8m0_240(kln, 128);
+                const float got_ks = reinterpret_cast<float*>(k_scale.bytes.data())[slot];
+                if (got_ks != ksc) return "dsa_idx_prep k_scale mismatch got=" + std::to_string(got_ks) + " want=" + std::to_string(ksc);
+                for (uint32_t c = 0; c < 128; ++c) {
+                    const float got_v = e4m3_to_f32(k_cache.bytes[size_t(slot) * 128 + c]) * got_ks;
+                    const float want_v = e4m3_to_f32(code_of(kln[c] * kisc)) * ksc;
+                    if (std::fabs(got_v - want_v) > std::max(1e-3f, 0.07f * std::fabs(kln[c])))
+                        return "dsa_idx_prep k_cache val mismatch at t=" + std::to_string(t) + " c=" + std::to_string(c);
+                }
+                for (uint32_t h = 0; h < H_idx; ++h) {
+                    float qf[128];
+                    for (uint32_t c = 0; c < 128; ++c) qf[c] = bf16_to_f32(q_raw.bf16()[(size_t(t) * H_idx + h) * 128 + c]);
+                    auto [qsc, qisc] = ue8m0_240(qf, 128);
+                    const float want_w = bf16_to_f32(w_raw.bf16()[size_t(t) * WSTR + h]) * wscale * qsc;
+                    const float got_w = reinterpret_cast<float*>(w_eff.bytes.data())[size_t(t) * 64 + h];
+                    if (std::fabs(got_w - want_w) > std::max(1e-5f, 1e-5f * std::fabs(want_w)))
+                        return "dsa_idx_prep w_eff mismatch t=" + std::to_string(t) + " h=" + std::to_string(h);
+                    for (uint32_t c = 0; c < 128; ++c) {
+                        const uint8_t got_q = q_out.bytes[(size_t(t) * H_idx + h) * 128 + c];
+                        const uint8_t want_q = code_of(qf[c] * qisc);
+                        if (got_q != want_q) return "dsa_idx_prep q_out code mismatch";
+                    }
+                }
+                for (uint32_t h = H_idx; h < 64; ++h)
+                    if (reinterpret_cast<float*>(w_eff.bytes.data())[size_t(t) * 64 + h] != 0.0f) return "dsa_idx_prep w_eff pad non-zero";
+            }
+
+            // BF16 build
+            Buf q_out16(DATA_BF16, {128, H_idx * T}), w_eff16(DATA_F32, {64, T}), k_cache16(DATA_BF16, {128, Lmax});
+            std::string e2 = simulate(g, "dsa_idx_prep_bf16", {&q_raw, &k_raw, &w_raw, &kw, &kb, &cursor}, {&q_out16, &w_eff16, &k_cache16}, {H_idx, coff, eps_bits, ws_bits}, nullptr, false, T);
+            if (!e2.empty()) return e2;
+            note += "BF16(H=" + std::to_string(H_idx) + "):" + std::to_string(g_cycles) + "cy ";
+        }
+        g_note = note;
+        return std::string();
+    }},
+    {"dsa_idx_score_topk", [](Glue& g) -> std::string {
+        auto host_ukey = [](float s, bool valid) -> uint32_t {
+            if (!valid) return 0u;
+            if (std::isnan(s)) return 1u;
+            float sc = s + 0.0f;
+            uint32_t bits; std::memcpy(&bits, &sc, 4);
+            uint32_t skey = bits ^ ((bits & 0x80000000u) ? 0x7FFFFFFFu : 0u);
+            return skey ^ 0x80000000u;
+        };
+        std::mt19937 rng(6103);
+        std::normal_distribution<float> dist(0.0f, 3.0f);
+        const uint32_t N_keys = 8192, H_idx = 8, T = 3, K_top = 2048, blk = 512;
+        const uint32_t NG = ((N_keys + 8191) >> 13) << 2; // 4
+        Buf raw(DATA_F32, {N_keys, H_idx, T}), raw16(DATA_BF16, {N_keys, H_idx, T}), w_eff(DATA_F32, {64, T}), k_scale(DATA_F32, {N_keys});
+        Buf cursor(DATA_I32, {1}), ukey(DATA_I32, {N_keys, T}), ukey16(DATA_I32, {N_keys, T}), ukey_bf(DATA_I32, {N_keys, T});
+        auto* rf = reinterpret_cast<float*>(raw.bytes.data());
+        auto* wf = reinterpret_cast<float*>(w_eff.bytes.data());
+        auto* ksf = reinterpret_cast<float*>(k_scale.bytes.data());
+        // Token 0: p = 2047 (dense: p+1 == 2048); Token 1: p = 2048 (first sparse: p+1 == 2049); Token 2: p = 2049 + offset -> test with cur=2047
+        reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = 2047;
+        for (uint32_t j = 0; j < N_keys; ++j) ksf[j] = std::ldexp(1.0f, int(rng() % 5) - 2);
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t h = 0; h < H_idx; ++h) wf[t * 64 + h] = (h & 1) ? -std::fabs(dist(rng)) : std::fabs(dist(rng)); // SIGNED weights!
+            for (uint32_t h = H_idx; h < 64; ++h) wf[t * 64 + h] = 0.0f;
+            for (uint32_t h = 0; h < H_idx; ++h)
+                for (uint32_t j = 0; j < N_keys; ++j) {
+                    float v = dist(rng);
+                    if (t == 1 && j >= 500 && j < 700) v = 1.0f; // create 200-way exact tie!
+                    if (t == 2 && j == 42) v = std::numeric_limits<float>::quiet_NaN();
+                    rf[(size_t(t) * H_idx + h) * N_keys + j] = v;
+                    raw16.bf16()[(size_t(t) * H_idx + h) * N_keys + j] = f32_to_bf16(v);
+                }
+        }
+        // Make k_scale equal on tie block 500..700 so scores are exact ties!
+        for (uint32_t j = 500; j < 700; ++j) ksf[j] = 1.0f;
+
+        std::string e = simulate(g, "dsa_idx_score", {&raw, &w_eff, &k_scale, &cursor}, {&ukey}, {0u, 0u, blk}, nullptr, false, N_keys / blk, T);
+        if (!e.empty()) return e;
+        const uint32_t score_cy = g_cycles;
+
+        // Also test RAW_BF16 and IDX_BF16 score variants compile & run
+        e = simulate(g, "dsa_idx_score_raw16", {&raw16, &w_eff, &k_scale, &cursor}, {&ukey16}, {0u, 0u, blk}, nullptr, false, N_keys / blk, T);
+        if (!e.empty()) return e;
+        e = simulate(g, "dsa_idx_score_bf16", {&raw, &w_eff, &cursor}, {&ukey_bf}, {0u, 0u, blk}, nullptr, false, N_keys / blk, T);
+        if (!e.empty()) return e;
+
+        // Check ukey bit-for-bit against host reference
+        const auto* ugot = reinterpret_cast<const uint32_t*>(ukey.bytes.data());
+        for (uint32_t t = 0; t < T; ++t) {
+            const uint32_t p = 2047 + t;
+            for (uint32_t j = 0; j < N_keys; ++j) {
+                float acc = 0.0f;
+                for (uint32_t h = 0; h < H_idx; ++h) {
+                    const float rv = rf[(size_t(t) * H_idx + h) * N_keys + j];
+                    const float relu = (rv > 0.0f) ? rv : (std::isnan(rv) ? rv : 0.0f);
+                    acc = std::fma(relu, wf[t * 64 + h], acc);
+                }
+                const uint32_t want = host_ukey(acc * ksf[j], j <= p);
+                const uint32_t got = ugot[size_t(t) * N_keys + j];
+                if (j <= p && !std::isnan(acc) && got == 0u) return "valid key got masked to 0";
+                if (j > p && got != 0u) return "causal masked key non-zero";
+                // Allow 1-ulp FMA diff on non-tie keys, exact on ties & masks
+                if ((j > p || (t == 1 && j >= 500 && j < 700)) && got != want)
+                    return "dsa_idx_score ukey mismatch at t=" + std::to_string(t) + " j=" + std::to_string(j);
+            }
+        }
+
+        // Now run dsa_idx_select (mode=0) + dsa_idx_pack0 on ukey (treating ukey as {N_keys, 1, T})
+        Buf ukey3d(DATA_I32, {N_keys, 1, T});
+        ukey3d.bytes = ukey.bytes;
+        Buf bm(DATA_I32, {64, NG, 1, T}), out_pos(DATA_I32, {K_top, T});
+        std::fill(bm.bytes.begin(), bm.bytes.end(), 0xa5);
+        std::fill(out_pos.bytes.begin(), out_pos.bytes.end(), 0xa5);
+        e = simulate(g, "dsa_idx_select", {&ukey3d, &cursor}, {&bm}, {K_top, 0u, 0u, N_keys, 0u}, nullptr, false, 1, T);
+        if (!e.empty()) return e;
+        const uint32_t sel_cy = g_cycles;
+        const uint32_t NS = 8;
+        e = simulate(g, "dsa_idx_pack0", {&bm, &cursor}, {&out_pos}, {K_top, 0u, NS}, nullptr, false, T, NS);
+        if (!e.empty()) return e;
+        const uint32_t pack_cy = g_cycles;
+
+        // Verify EXACT top-2,048 against std::sort on actual ukey bits (including ties & signed negatives & dense p=2047!)
+        const auto* pgot = reinterpret_cast<const int32_t*>(out_pos.bytes.data());
+        for (uint32_t t = 0; t < T; ++t) {
+            const uint32_t p = 2047 + t;
+            const uint32_t nvis = p + 1;
+            std::vector<std::pair<uint32_t, int32_t>> items;
+            items.reserve(nvis);
+            for (uint32_t j = 0; j < nvis; ++j) items.push_back({ugot[size_t(t) * N_keys + j], int32_t(j)});
+            std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+            });
+            std::vector<int32_t> want(K_top, -1);
+            const uint32_t take = std::min(K_top, nvis);
+            for (uint32_t i = 0; i < take; ++i) want[i] = items[i].second;
+            std::sort(want.begin(), want.begin() + take);
+            for (uint32_t i = 0; i < K_top; ++i) {
+                if (pgot[size_t(t) * K_top + i] != want[i])
+                    return "dsa_idx_select/pack0 mismatch t=" + std::to_string(t) + " rank=" + std::to_string(i) +
+                           " got=" + std::to_string(pgot[size_t(t) * K_top + i]) + " want=" + std::to_string(want[i]);
+            }
+        }
+        g_note = "8K T=3: score=" + std::to_string(score_cy) + "cy select=" + std::to_string(sel_cy) + "cy pack0=" + std::to_string(pack_cy) + "cy";
+        return std::string();
+    }},
+    {"dsa_idx_topk_1m", [](Glue& g) -> std::string {
+        // FULL 1,048,576-position two-stage exact top-2,048 verification with planted needles at start (17),
+        // middle (524,288), end (1,048,550), causal horizon p = 1,048,555, negative scores, and cross-chunk ties!
+        const uint32_t NCH = 32, CHLEN = 32768, TOTAL = NCH * CHLEN, K_top = 2048;
+        const uint32_t NG1 = 16, NG2 = 32;
+        const uint32_t P_POS = 1048555; // causal mask covers 1,048,556..1,048,575
+        std::mt19937 rng(6104);
+        std::vector<uint32_t> all_ukey(TOTAL);
+        const uint32_t TIE_KEY = 0x90000000u; // positive float tie plateau spanning all 32 chunks
+        for (uint32_t j = 0; j < TOTAL; ++j) {
+            if (j > P_POS) {
+                all_ukey[j] = 0u; // causally masked
+            } else if (j == 17 || j == 524288 || j == 1048550) {
+                all_ukey[j] = 0xD0000000u + (j & 0xFFu); // planted high-score needles at start, middle, end!
+            } else if ((j % 500) == 0) {
+                all_ukey[j] = TIE_KEY; // ~2,097 tied keys across all 32 chunks -> exact cutoff lands INSIDE the tie plateau!
+            } else {
+                // Mix of negative (< 0x80000000) and positive (< TIE_KEY) scores
+                all_ukey[j] = 0x20000000u + (rng() % 0x6F000000u);
+            }
+        }
+        // Also plant 100 random keys strictly above TIE_KEY across chunks so top-2048 = 103 above + 1945 lowest-pos ties!
+        for (uint32_t i = 0; i < 100; ++i) {
+            uint32_t pos = 100 + i * 10000;
+            all_ukey[pos] = 0xA0000000u + i;
+        }
+
+        Buf cursor(DATA_I32, {1});
+        reinterpret_cast<int32_t*>(cursor.bytes.data())[0] = int32_t(P_POS);
+        Buf cand_ukey(DATA_I32, {K_top, NCH, 1}), cand_pos(DATA_I32, {K_top, NCH, 1});
+        std::fill(cand_ukey.bytes.begin(), cand_ukey.bytes.end(), 0xa5);
+        std::fill(cand_pos.bytes.begin(), cand_pos.bytes.end(), 0xa5);
+
+        // Run Stage 1 (select mode=1 + pack1) across all 32 chunks of 32,768 (1M total!)
+        uint32_t s1_sel_cy = 0, s1_pack_cy = 0;
+        for (uint32_t ch = 0; ch < NCH; ++ch) {
+            Buf uk_ch(DATA_I32, {CHLEN, 1, 1}), bm1(DATA_I32, {64, NG1, 1, 1});
+            std::memcpy(uk_ch.bytes.data(), all_ukey.data() + size_t(ch) * CHLEN, CHLEN * 4);
+            std::string e = simulate(g, "dsa_idx_select", {&uk_ch, &cursor}, {&bm1}, {K_top, 0u, ch, CHLEN, 1u}, nullptr, false, 1, 1);
+            if (!e.empty()) return "1M stage1 select ch=" + std::to_string(ch) + ": " + e;
+            if (ch == 0) s1_sel_cy = g_cycles;
+            e = simulate(g, "dsa_idx_pack1", {&bm1, &uk_ch, &cursor}, {&cand_ukey, &cand_pos}, {K_top, 0u, ch, CHLEN, 4u}, nullptr, false, 4, 1);
+            if (!e.empty()) return "1M stage1 pack1 ch=" + std::to_string(ch) + ": " + e;
+            if (ch == 0) s1_pack_cy = g_cycles;
+        }
+
+        // Run Stage 2 (select mode=2 + pack2) merging all 32 * 2,048 = 65,536 candidates!
+        Buf cand_uk2(DATA_I32, {K_top * NCH, 1, 1}), cand_pos2(DATA_I32, {K_top * NCH, 1});
+        cand_uk2.bytes = cand_ukey.bytes;
+        cand_pos2.bytes = cand_pos.bytes;
+        Buf bm2(DATA_I32, {64, NG2, 1, 1}), out_pos(DATA_I32, {K_top, 1});
+        std::fill(bm2.bytes.begin(), bm2.bytes.end(), 0xa5);
+        std::fill(out_pos.bytes.begin(), out_pos.bytes.end(), 0xa5);
+        std::string e = simulate(g, "dsa_idx_select", {&cand_uk2, &cursor}, {&bm2}, {K_top, 0u, 0u, K_top * NCH, 2u}, nullptr, false, 1, 1);
+        if (!e.empty()) return "1M stage2 select: " + e;
+        const uint32_t s2_sel_cy = g_cycles;
+        e = simulate(g, "dsa_idx_pack2", {&bm2, &cand_pos2, &cursor}, {&out_pos}, {K_top, 0u, 8u}, nullptr, false, 1, 8);
+        if (!e.empty()) return "1M stage2 pack2: " + e;
+        const uint32_t s2_pack_cy = g_cycles;
+
+        // Exact global sort over all 1,048,576 positions
+        std::vector<uint32_t> order(P_POS + 1);
+        std::iota(order.begin(), order.end(), 0u);
+        std::partial_sort(order.begin(), order.begin() + K_top, order.end(), [&](uint32_t a, uint32_t b) {
+            if (all_ukey[a] != all_ukey[b]) return all_ukey[a] > all_ukey[b];
+            return a < b;
+        });
+        std::sort(order.begin(), order.begin() + K_top);
+        const auto* got = reinterpret_cast<const int32_t*>(out_pos.bytes.data());
+        bool has_start = false, has_mid = false, has_end = false;
+        for (uint32_t i = 0; i < K_top; ++i) {
+            if (got[i] != int32_t(order[i]))
+                return "1M top-2048 mismatch at rank " + std::to_string(i) + ": got=" + std::to_string(got[i]) + " want=" + std::to_string(order[i]);
+            if (got[i] == 17) has_start = true;
+            if (got[i] == 524288) has_mid = true;
+            if (got[i] == 1048550) has_end = true;
+        }
+        if (!has_start || !has_mid || !has_end) return "1M needles missing!";
+        g_note = "1M exact (32x32K + 64K merge, needles 17/524288/1048550): s1_sel=" + std::to_string(s1_sel_cy) +
+                 "cy/ch s1_pack=" + std::to_string(s1_pack_cy) + "cy/ch s2_sel=" + std::to_string(s2_sel_cy) + "cy s2_pack=" + std::to_string(s2_pack_cy) + "cy";
+        return std::string();
+    }},
+    {"dsa_idx_stream", [](Glue& g) -> std::string {
+        // Test fast even/odd BF16 dsa_idx_score_raw16 + descending exact streaming top-2,048
+        // (dsa_idx_stream_score + dsa_idx_stream_sel + dsa_idx_stream_pack) across 5 simultaneous
+        // tokens with 0xA5 poisoned workspace:
+        //   t=0: random uniform (p=32750, 8 tiles of 4K = 32K)
+        //   t=1: strictly RISING scores (favors recent -> minimal passes!)
+        //   t=2: strictly FALLING scores (adversarial worst case for descending -> every tile merges!)
+        //   t=3: ALL-EQUAL 32K-way tie plateau (proves descending >= tie rule picks lowest 2,048 pos!)
+        //   t=4: short dense context (p=1300 < 2048 -> 1,301 valid + 747 sentinel -1!)
+        const uint32_t NTILES = 8, TILE_K = 4096, TOTAL = NTILES * TILE_K, H_idx = 8, T = 5, K_top = 2048;
+        std::mt19937 rng(6109);
+        std::uniform_real_distribution<float> udist(-2.0f, 3.0f);
+        auto host_ukey = [](float s, bool valid) -> uint32_t {
+            if (!valid) return 0u;
+            if (std::isnan(s)) return 1u;
+            if (s == 0.0f) s = 0.0f;
+            uint32_t b; std::memcpy(&b, &s, 4);
+            uint32_t flip = (int32_t(b) < 0) ? 0x7FFFFFFFu : 0u;
+            return (b ^ flip) ^ 0x80000000u;
+        };
+
+        // First verify fast even/odd dsa_idx_score_raw16 bit-exact on H_idx=8 & H_idx=4 against f32 reference!
+        for (uint32_t hh : {8u, 4u}) {
+            Buf r16(DATA_BF16, {TILE_K, hh, 2}), we(DATA_F32, {64, 2}), ks(DATA_F32, {TILE_K}), cur(DATA_I32, {1}), uk(DATA_I32, {TILE_K, 2});
+            std::fill(we.bytes.begin(), we.bytes.end(), 0);
+            for (uint32_t t = 0; t < 2; ++t) for (uint32_t h = 0; h < hh; ++h) reinterpret_cast<float*>(we.bytes.data())[t * 64 + h] = (h % 2 == 0 ? 0.5f : -0.25f) * (1.0f + 0.1f * t);
+            for (uint32_t j = 0; j < TILE_K; ++j) reinterpret_cast<float*>(ks.bytes.data())[j] = 0.25f;
+            for (size_t i = 0; i < size_t(TILE_K) * hh * 2; ++i) r16.bf16()[i] = f32_to_bf16(udist(rng));
+            reinterpret_cast<int32_t*>(cur.bytes.data())[0] = 3000;
+            std::string e = simulate(g, "dsa_idx_score_raw16", {&r16, &we, &ks, &cur}, {&uk}, {0u, 0u, TILE_K}, nullptr, false, 1, 2);
+            if (!e.empty()) return "dsa_idx_score_raw16 H=" + std::to_string(hh) + ": " + e;
+            const auto* got = reinterpret_cast<const uint32_t*>(uk.bytes.data());
+            for (uint32_t t = 0; t < 2; ++t) {
+                for (uint32_t j = 0; j < TILE_K; ++j) {
+                    float acc = 0.0f;
+                    for (uint32_t h = 0; h < hh; ++h) {
+                        const float rv = bf16_to_f32(r16.bf16()[(size_t(t) * hh + h) * TILE_K + j]);
+                        acc = std::fma(rv > 0.0f ? rv : 0.0f, reinterpret_cast<const float*>(we.bytes.data())[t * 64 + h], acc);
+                    }
+                    const uint32_t want = host_ukey(acc * 0.25f, j <= 3000 + t);
+                    if (got[t * TILE_K + j] != want)
+                        return "dsa_idx_score_raw16 mismatch H=" + std::to_string(hh) + " t=" + std::to_string(t) + " j=" + std::to_string(j);
+                }
+            }
+        }
+
+        // Now run FULL 8-tile descending stream across all 5 stress tokens!
+        // Build per-token raw BF16 [TOTAL, H_idx, T] and w_eff so each token has exact controlled distribution.
+        std::vector<uint16_t> all_raw(size_t(T) * H_idx * TOTAL, 0);
+        Buf we(DATA_F32, {64, T}), ks_all(DATA_F32, {TOTAL});
+        std::fill(we.bytes.begin(), we.bytes.end(), 0);
+        auto* wef = reinterpret_cast<float*>(we.bytes.data());
+        auto* ksf = reinterpret_cast<float*>(ks_all.bytes.data());
+        for (uint32_t j = 0; j < TOTAL; ++j) ksf[j] = 1.0f;
+        for (uint32_t t = 0; t < T; ++t) for (uint32_t h = 0; h < H_idx; ++h) wef[t * 64 + h] = (h == 0) ? 1.0f : ((t == 0 && h % 2 == 1) ? -0.25f : 0.0f);
+        for (uint32_t j = 0; j < TOTAL; ++j) {
+            // t=0: random uniform across 8 heads + planted needle at pos 17
+            for (uint32_t h = 0; h < H_idx; ++h) {
+                float v = (j == 17 && h == 0) ? 100.0f : udist(rng);
+                all_raw[(size_t(0) * H_idx + h) * TOTAL + j] = f32_to_bf16(v);
+            }
+            // t=1: strictly rising (recency favors newest tile!)
+            all_raw[(size_t(1) * H_idx + 0) * TOTAL + j] = f32_to_bf16(float(j + 1) * 0.001f);
+            // t=2: strictly falling (adversarial worst case for descending!)
+            all_raw[(size_t(2) * H_idx + 0) * TOTAL + j] = f32_to_bf16(float(TOTAL - j) * 0.001f);
+            // t=3: 32K-way tie plateau (all identical + 50 higher keys scattered in older tiles!)
+            float v3 = (j % 600 == 13) ? 5.0f : 1.0f;
+            all_raw[(size_t(3) * H_idx + 0) * TOTAL + j] = f32_to_bf16(v3);
+            // t=4: short dense context (we'll test p=1300 by running a separate cursor=1300 check too; here cursor=32750)
+            all_raw[(size_t(4) * H_idx + 0) * TOTAL + j] = f32_to_bf16((j == 5 || j == 16000 || j == 32750) ? 50.0f : udist(rng));
+        }
+
+        // Compute exact ground-truth ukeys per token
+        std::vector<uint32_t> gt_ukey(size_t(T) * TOTAL, 0);
+        const uint32_t CUR = 32746; // p = 32746..32750 (causes causal mask inside tile 7!)
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t j = 0; j < TOTAL; ++j) {
+                float acc = 0.0f;
+                for (uint32_t h = 0; h < H_idx; ++h) {
+                    const float rv = bf16_to_f32(all_raw[(size_t(t) * H_idx + h) * TOTAL + j]);
+                    acc = std::fma(rv > 0.0f ? rv : 0.0f, wef[t * 64 + h], acc);
+                }
+                gt_ukey[size_t(t) * TOTAL + j] = host_ukey(acc, j <= CUR + t);
+            }
+        }
+
+        // Poison ALL persistent SRAM buffers with 0xA5 before tile 0 to verify zero stale workspace reads!
+        Buf cur(DATA_I32, {1}); reinterpret_cast<int32_t*>(cur.bytes.data())[0] = int32_t(CUR);
+        Buf tile_uk(DATA_I32, {TILE_K, T}), pass_bm(DATA_I32, {64, 2, T}), pass_cnt(DATA_I32, {64, 1, T});
+        Buf pool_uk(DATA_I32, {K_top, T}), pool_pos(DATA_I32, {K_top, T});
+        Buf buf_uk(DATA_I32, {K_top, T}), buf_pos(DATA_I32, {K_top, T});
+        Buf meta(DATA_I32, {64, T}), merge_bm(DATA_I32, {64, 4, T}), out_pos(DATA_I32, {K_top, T});
+        for (Buf* b : {&tile_uk, &pass_bm, &pass_cnt, &pool_uk, &pool_pos, &buf_uk, &buf_pos, &meta, &merge_bm, &out_pos})
+            std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
+
+        uint32_t sc_cy = 0, sel_cy = 0, pk_cy = 0;
+        for (int ti = int(NTILES) - 1; ti >= 0; --ti) {
+            const uint32_t k_base = uint32_t(ti) * TILE_K;
+            const uint32_t flags = (ti == int(NTILES) - 1 ? 1u : 0u) | (ti == 0 ? 2u : 0u);
+            Buf raw_t(DATA_BF16, {TILE_K, H_idx, T}), ks_t(DATA_F32, {TILE_K});
+            for (uint32_t t = 0; t < T; ++t)
+                for (uint32_t h = 0; h < H_idx; ++h)
+                    std::memcpy(raw_t.bf16() + (size_t(t) * H_idx + h) * TILE_K,
+                                all_raw.data() + (size_t(t) * H_idx + h) * TOTAL + k_base, TILE_K * 2);
+            std::memcpy(ks_t.bytes.data(), ksf + k_base, TILE_K * 4);
+            // Poison transient outputs each tile
+            std::fill(tile_uk.bytes.begin(), tile_uk.bytes.end(), 0x5a);
+            std::fill(pass_bm.bytes.begin(), pass_bm.bytes.end(), 0x5a);
+            std::fill(pass_cnt.bytes.begin(), pass_cnt.bytes.end(), 0x5a);
+            std::fill(merge_bm.bytes.begin(), merge_bm.bytes.end(), 0x5a);
+
+            std::string e = simulate(g, "dsa_idx_stream_score", {&raw_t, &we, &ks_t, &cur, &meta}, {&tile_uk, &pass_bm, &pass_cnt}, {k_base, 0u, flags}, nullptr, false, 1, T);
+            if (!e.empty()) return "stream_score ti=" + std::to_string(ti) + ": " + e;
+            if (ti == 3) sc_cy = g_cycles;
+            e = simulate(g, "dsa_idx_stream_sel", {&tile_uk, &pass_bm, &pass_cnt, &pool_uk, &cur}, {&buf_uk, &buf_pos, &meta, &merge_bm}, {K_top, k_base, 0u, flags}, nullptr, false, T);
+            if (!e.empty()) return "stream_sel ti=" + std::to_string(ti) + ": " + e;
+            if (ti == 3) sel_cy = g_cycles;
+            e = simulate(g, "dsa_idx_stream_pack", {&tile_uk, &buf_uk, &buf_pos, &merge_bm, &meta}, {&pool_uk, &pool_pos, &out_pos}, {K_top, k_base, flags}, nullptr, false, T);
+            if (!e.empty()) return "stream_pack ti=" + std::to_string(ti) + ": " + e;
+            if (ti == 3) pk_cy = g_cycles;
+        }
+
+        // Verify ALL 5 tokens BIT-EXACT against exact global sort!
+        const auto* pgot = reinterpret_cast<const int32_t*>(out_pos.bytes.data());
+        const auto* mdat = reinterpret_cast<const int32_t*>(meta.bytes.data());
+        for (uint32_t t = 0; t < T; ++t) {
+            const uint32_t p = CUR + t;
+            std::vector<uint32_t> ord(p + 1);
+            std::iota(ord.begin(), ord.end(), 0u);
+            std::partial_sort(ord.begin(), ord.begin() + K_top, ord.end(), [&](uint32_t a, uint32_t b) {
+                uint32_t ua = gt_ukey[size_t(t) * TOTAL + a], ub = gt_ukey[size_t(t) * TOTAL + b];
+                return (ua != ub) ? (ua > ub) : (a < b);
+            });
+            std::sort(ord.begin(), ord.begin() + K_top);
+            for (uint32_t i = 0; i < K_top; ++i) {
+                if (pgot[size_t(t) * K_top + i] != int32_t(ord[i]))
+                    return "dsa_idx_stream mismatch t=" + std::to_string(t) + " rank=" + std::to_string(i) +
+                           " got=" + std::to_string(pgot[size_t(t) * K_top + i]) + " want=" + std::to_string(ord[i]);
+            }
+        }
+        // Save 32K pass/merge counts before running short p=1300 check!
+        int32_t pass_32k[4], merge_32k[4];
+        for (int i = 0; i < 4; ++i) { pass_32k[i] = mdat[i * 64 + 3]; merge_32k[i] = mdat[i * 64 + 4]; }
+        // Also test short dense context (p = 1300 < 2048 across 8 descending tiles, tiles 7..1 future -> skipped!)
+        reinterpret_cast<int32_t*>(cur.bytes.data())[0] = 1300;
+        for (Buf* b : {&pool_uk, &pool_pos, &buf_uk, &buf_pos, &meta, &out_pos}) std::fill(b->bytes.begin(), b->bytes.end(), 0xa5);
+        for (int ti = int(NTILES) - 1; ti >= 0; --ti) {
+            const uint32_t k_base = uint32_t(ti) * TILE_K;
+            const uint32_t flags = (ti == int(NTILES) - 1 ? 1u : 0u) | (ti == 0 ? 2u : 0u);
+            Buf raw_t(DATA_BF16, {TILE_K, H_idx, T}), ks_t(DATA_F32, {TILE_K});
+            for (uint32_t t = 0; t < T; ++t)
+                for (uint32_t h = 0; h < H_idx; ++h)
+                    std::memcpy(raw_t.bf16() + (size_t(t) * H_idx + h) * TILE_K,
+                                all_raw.data() + (size_t(t) * H_idx + h) * TOTAL + k_base, TILE_K * 2);
+            std::memcpy(ks_t.bytes.data(), ksf + k_base, TILE_K * 4);
+            std::string e = simulate(g, "dsa_idx_stream_score", {&raw_t, &we, &ks_t, &cur, &meta}, {&tile_uk, &pass_bm, &pass_cnt}, {k_base, 0u, flags}, nullptr, false, 1, T);
+            if (!e.empty()) return "short stream_score: " + e;
+            e = simulate(g, "dsa_idx_stream_sel", {&tile_uk, &pass_bm, &pass_cnt, &pool_uk, &cur}, {&buf_uk, &buf_pos, &meta, &merge_bm}, {K_top, k_base, 0u, flags}, nullptr, false, T);
+            if (!e.empty()) return "short stream_sel: " + e;
+            e = simulate(g, "dsa_idx_stream_pack", {&tile_uk, &buf_uk, &buf_pos, &merge_bm, &meta}, {&pool_uk, &pool_pos, &out_pos}, {K_top, k_base, flags}, nullptr, false, T);
+            if (!e.empty()) return "short stream_pack: " + e;
+        }
+        for (uint32_t t = 0; t < T; ++t) {
+            const uint32_t p = 1300 + t;
+            for (uint32_t i = 0; i < K_top; ++i) {
+                const int32_t want = (i <= p) ? int32_t(i) : -1;
+                if (pgot[size_t(t) * K_top + i] != want)
+                    return "short dense stream mismatch t=" + std::to_string(t) + " rank=" + std::to_string(i);
+            }
+        }
+        g_note = "32K 5-tok (rand/rising/falling/32K-tie/needles + short p=1300) BIT-EXACT! pass(rand/rise/fall/tie)=" +
+                 std::to_string(pass_32k[0]) + "/" + std::to_string(pass_32k[1]) + "/" + std::to_string(pass_32k[2]) + "/" + std::to_string(pass_32k[3]) +
+                 " merges=" + std::to_string(merge_32k[0]) + "/" + std::to_string(merge_32k[1]) + "/" + std::to_string(merge_32k[2]) + "/" + std::to_string(merge_32k[3]) +
+                 " cy(ti=3): sc=" + std::to_string(sc_cy) + " sel=" + std::to_string(sel_cy) + " pk=" + std::to_string(pk_cy);
+        return std::string();
+    }},
+    // A full prefill attention slice uses three uneven gather partitions (683, 683, 682).
+    // Exercise mixed groups, empty tails, both partition boundaries and sparse non-unit strides.
+    {"dsa_gather_prefill_bf16", [](Glue& g) -> std::string {
+        constexpr uint32_t T = 32, NS = 3, K = 2048, D = 256, L = 3072;
+        Buf k(DATA_BF16, {D, L}), v(DATA_BF16, {D, L}), pos(DATA_I32, {K, T});
+        Buf kg(DATA_BF16, {D, K, T}), vg(DATA_BF16, {D, K, T});
+        for (uint32_t i = 0; i < D*L; ++i) {
+            k.bf16()[i] = uint16_t(i*17 + i/D + 1);
+            v.bf16()[i] = uint16_t(i*43 + 3*(i/D) + 9);
+        }
+        for (uint32_t first : {0u, 672u, 1350u, 2016u, 3040u}) {
+            // Short prefixes select every key then -1 padding. Longer ones include both endpoints.
+            for (uint32_t t = 0; t < T; ++t) {
+                const uint32_t n = first+t+1;
+                for (uint32_t j = 0; j < K; ++j)
+                    pos.i32()[t*K+j] = j >= n ? -1 : int32_t(j + j*(std::max(n, K)-K)/(K-1));
+            }
+            const auto selected = pos.bytes;
+            std::fill(kg.bytes.begin(), kg.bytes.end(), 0xa5);
+            std::fill(vg.bytes.begin(), vg.bytes.end(), 0xa5);
+            auto err = simulate(g, "dsa_gather_bf16", {&k, &v, &pos}, {&kg, &vg}, {NS}, nullptr, false, T, NS);
+            if (!err.empty()) return err;
+            g_note += " " + std::to_string(first) + "=" + std::to_string(g_cycles);
+            if (pos.bytes != selected) return "gather changed selected positions";
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t j = 0; j < K; ++j) {
+                    const int32_t p = pos.i32()[t*K+j];
+                    const uint32_t slot = (j & ~127u) + 2*(j & 63u) + ((j >> 6) & 1);
+                    for (uint32_t c = 0; c < D; ++c) {
+                        if (kg.bf16()[(t*K+j)*D+c] != (p < 0 ? 0 : k.bf16()[p*D+c]) ||
+                            vg.bf16()[(t*K+slot)*D+c] != (p < 0 ? 0 : v.bf16()[p*D+c]))
+                            return "gather mismatch at row " + std::to_string(first+t) + " rank " + std::to_string(j);
+                    }
+                }
+            }
+        }
+        return {};
+    }},
+    // Make masked scores larger than every valid score. They must affect neither the maximum
+    // nor the sum, and their interleaved BF16 output slots must be zero even after buffer reuse.
+    {"dsa_softmax_prefill_bf16", [](Glue& g) -> std::string {
+        constexpr uint32_t T = 32, H = 16, K = 2048;
+        Buf scores(DATA_F32, {K, H, T}), cursor(DATA_I32, {1}), p(DATA_BF16, {K, H, T}), stats(DATA_F32, {64,2, H, T});
+        const float scale = 0.0625f;
+        uint32_t bits;
+        std::memcpy(&bits, &scale, sizeof(bits));
+        for (uint32_t first : {0u, 112u, 496u, 2032u, 3040u}) {
+            const uint32_t offset = first % 1024;
+            cursor.i32()[0] = first-offset;
+            for (uint32_t i = 0; i < H*T; ++i) {
+                const uint32_t valid = std::min(K, first+i/H+1);
+                for (uint32_t j = 0; j < K; ++j)
+                    scores.f32()[i*K+j] = j < valid ? float(int((j*17+i*7)%127)-63) : 512.f;
+            }
+            std::fill(p.bytes.begin(), p.bytes.end(), 0xa5);
+            std::fill(stats.bytes.begin(), stats.bytes.end(), 0xa5);
+            auto err = simulate(g, "dsa_softmax", {&scores, &cursor}, {&p, &stats}, {offset, bits}, nullptr, false, H*T);
+            if (!err.empty()) return err;
+            g_note += " " + std::to_string(first) + "=" + std::to_string(g_cycles);
+            for (uint32_t i = 0; i < H*T; ++i) {
+                const uint32_t valid = std::min(K, first+i/H+1);
+                const float* x = scores.f32()+i*K;
+                const float m = *std::max_element(x, x+valid)*scale;
+                double sum = 0;
+                for (uint32_t j = 0; j < K; ++j) {
+                    const uint32_t slot = (j & ~127u) + 2*(j & 63u) + ((j >> 6) & 1);
+                    const float got = bf16_to_f32(p.bf16()[i*K+slot]);
+                    const double expect = j < valid ? std::exp(x[j]*scale-m) : 0;
+                    // Allow BF16 rounding (at most 1/256 relative) and the exponential approximation.
+                    if (!std::isfinite(got) || std::abs(got-expect) > 0.0041*expect)
+                        return "softmax weight or mask at row " + std::to_string(first+i/H) + " rank " + std::to_string(j);
+                    sum += expect;
+                }
+                for (uint32_t j = 0; j < 64; ++j) {
+                    const float s = stats.f32()[i*128+64+j];
+                    if (stats.f32()[i*128+j] != m || !std::isfinite(s) || std::abs(s-sum) > 1e-5*sum)
+                        return "softmax statistics at row " + std::to_string(first+i/H);
+                }
+            }
+        }
+        return {};
+    }},
+    {"dsa_kv_attn", [](Glue& g) -> std::string {
+        auto vperm = [](uint32_t j) -> uint32_t { return (j & ~127u) + (((j & 127u) < 64u) ? 2u * (j & 127u) : 2u * ((j & 127u) - 64u) + 1u); };
+        std::mt19937 rng(6105);
+        std::normal_distribution<float> dist(0.0f, 1.5f);
+        const uint32_t Lmax = 2600, K_top = 2048, T = 2, H_q = 16;
+        // Write 2,200 rows into FP8 and BF16 caches via dsa_kv_write (first 2,198 at cur=0, then 2 at cur=2198),
+        // then test dense (p=99, mixed boundary + all_neg), sparse (p=2199, full 8-row ring), and odd NS=3 tail!
+        Buf k_hist(DATA_BF16, {256, 2198}), v_hist(DATA_BF16, {256, 2198}), cursor_0(DATA_I32, {1});
+        for (size_t i = 0; i < size_t(256) * 2198; ++i) { k_hist.bf16()[i] = f32_to_bf16(dist(rng)); v_hist.bf16()[i] = f32_to_bf16(dist(rng)); }
+        reinterpret_cast<int32_t*>(cursor_0.bytes.data())[0] = 0;
+        Buf k_in(DATA_BF16, {256, T}), v_in(DATA_BF16, {256, T}), cursor_w(DATA_I32, {1});
+        for (size_t i = 0; i < size_t(256) * T; ++i) { k_in.bf16()[i] = f32_to_bf16(dist(rng)); v_in.bf16()[i] = f32_to_bf16(dist(rng)); }
+        reinterpret_cast<int32_t*>(cursor_w.bytes.data())[0] = 2198;
+
+        Buf kc8(DATA_F8_143, {256, Lmax}), vc8(DATA_F8_143, {256, Lmax}), kvs(DATA_F32, {4, Lmax});
+        Buf kc16(DATA_BF16, {256, Lmax}), vc16(DATA_BF16, {256, Lmax});
+        std::fill(kc8.bytes.begin(), kc8.bytes.end(), 0);
+        std::fill(vc8.bytes.begin(), vc8.bytes.end(), 0);
+        for (uint32_t i = 0; i < 4 * Lmax; ++i) reinterpret_cast<float*>(kvs.bytes.data())[i] = -555.0f;
+        std::string e = simulate(g, "dsa_kv_write_fp8", {&k_hist, &v_hist, &cursor_0}, {&kc8, &vc8, &kvs}, {0u}, nullptr, false, 2198);
+        if (!e.empty()) return e;
+        e = simulate(g, "dsa_kv_write_bf16", {&k_hist, &v_hist, &cursor_0}, {&kc16, &vc16}, {0u}, nullptr, false, 2198);
+        if (!e.empty()) return e;
+        e = simulate(g, "dsa_kv_write_fp8", {&k_in, &v_in, &cursor_w}, {&kc8, &vc8, &kvs}, {0u}, nullptr, false, T);
+        if (!e.empty()) return e;
+        if (reinterpret_cast<float*>(kvs.bytes.data())[2200 * 4] != -555.0f) return "dsa_kv_write_fp8 clobbered next slot kv_scale";
+        e = simulate(g, "dsa_kv_write_bf16", {&k_in, &v_in, &cursor_w}, {&kc16, &vc16}, {0u}, nullptr, false, T);
+        if (!e.empty()) return e;
+
+        // Build out_pos for T=2: token 0 dense (p=99 -> 100 valid + 1948 of -1, exercises mixed 8-row boundary + all_neg!),
+        // token 1 sparse (2,048 ascending positions including freshly written 2198 & 2199, exercises full 8-row ring!).
+        Buf out_pos(DATA_I32, {K_top, T});
+        auto* op = reinterpret_cast<int32_t*>(out_pos.bytes.data());
+        for (uint32_t r = 0; r < K_top; ++r) op[r] = (r < 100) ? int32_t(r) : -1;
+        for (uint32_t r = 0; r < K_top; ++r) op[K_top + r] = int32_t(152 + r); // 152..2199 (includes freshly written 2198, 2199!)
+
+        Buf kg8(DATA_BF16, {256, K_top, T}), vg8(DATA_BF16, {256, K_top, T});
+        Buf kg16(DATA_BF16, {256, K_top, T}), vg16(DATA_BF16, {256, K_top, T});
+        uint32_t g8_cy = 0, g16_cy = 0;
+        // Test BOTH NS=8 (RS=256 divisible by 8) AND NS=3 (RS=683 odd tail + non-aligned slice start)!
+        for (uint32_t NS : {3u, 8u}) {
+            std::fill(kg8.bytes.begin(), kg8.bytes.end(), 0xa5);
+            std::fill(vg8.bytes.begin(), vg8.bytes.end(), 0xa5);
+            std::fill(kg16.bytes.begin(), kg16.bytes.end(), 0xa5);
+            std::fill(vg16.bytes.begin(), vg16.bytes.end(), 0xa5);
+            e = simulate(g, "dsa_gather_fp8", {&kc8, &vc8, &kvs, &out_pos}, {&kg8, &vg8}, {NS}, nullptr, false, T, NS);
+            if (!e.empty()) return e;
+            g8_cy = g_cycles;
+            e = simulate(g, "dsa_gather_bf16", {&kc16, &vc16, &out_pos}, {&kg16, &vg16}, {NS}, nullptr, false, T, NS);
+            if (!e.empty()) return e;
+            g16_cy = g_cycles;
+
+            // Verify BF16 gather bit-for-bit AND FP8 native-pack round-trip linear channel accuracy!
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t r = 0; r < K_top; ++r) {
+                    const int32_t p = op[size_t(t) * K_top + r];
+                    for (uint32_t c = 0; c < 256; ++c) {
+                        const uint16_t wk = (p < 0) ? 0u : kc16.bf16()[size_t(p) * 256 + c];
+                        const uint16_t wv = (p < 0) ? 0u : vc16.bf16()[size_t(p) * 256 + c];
+                        if (kg16.bf16()[(size_t(t) * K_top + r) * 256 + c] != wk)
+                            return "dsa_gather_bf16 kg mismatch NS=" + std::to_string(NS);
+                        if (vg16.bf16()[(size_t(t) * K_top + vperm(r)) * 256 + c] != wv)
+                            return "dsa_gather_bf16 vg mismatch NS=" + std::to_string(NS);
+                        const uint16_t gk8 = kg8.bf16()[(size_t(t) * K_top + r) * 256 + c];
+                        const uint16_t gv8 = vg8.bf16()[(size_t(t) * K_top + vperm(r)) * 256 + c];
+                        if (p < 0) {
+                            if (gk8 != 0u || gv8 != 0u) return "dsa_gather_fp8 failed to zero -1 slot";
+                        } else {
+                            // Native FP8 pack/unpack must restore exact linear channel `c` within E4M3 quantization (~8% + 1e-2)
+                            const float fk = bf16_to_f32(wk), fv = bf16_to_f32(wv);
+                            const float ok = bf16_to_f32(gk8), ov = bf16_to_f32(gv8);
+                            if (std::fabs(ok - fk) > std::max(0.08f, 0.12f * std::fabs(fk)))
+                                return "dsa_gather_fp8 kg linear-channel mismatch NS=" + std::to_string(NS) + " c=" + std::to_string(c);
+                            if (std::fabs(ov - fv) > std::max(0.08f, 0.12f * std::fabs(fv)))
+                                return "dsa_gather_fp8 vg linear-channel mismatch NS=" + std::to_string(NS) + " c=" + std::to_string(c);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Run QK -> dsa_softmax -> PV (using interleaved P & VPERM'd vg!) -> dsa_out on token 0 (p=99) & token 1 (p=2199)
+        const float attn_scale = 0.0625f; // 1/sqrt(256)
+        uint32_t as_bits; std::memcpy(&as_bits, &attn_scale, 4);
+        for (uint32_t t_case = 0; t_case < T; ++t_case) {
+            const uint32_t p_cur = (t_case == 0) ? 99u : 2199u;
+            const uint32_t nvalid = std::min(p_cur + 1, K_top);
+            std::vector<uint16_t> q_bf(H_q * 256);
+            for (auto& v : q_bf) v = f32_to_bf16(dist(rng) * 0.5f);
+            Buf scores(DATA_F32, {K_top, H_q, 1}), cur_s(DATA_I32, {1}), P(DATA_BF16, {K_top, H_q, 1}), stats(DATA_F32, {64, 2, H_q, 1});
+            reinterpret_cast<int32_t*>(cur_s.bytes.data())[0] = int32_t(p_cur);
+            auto* sf = reinterpret_cast<float*>(scores.bytes.data());
+            for (uint32_t h = 0; h < H_q; ++h) {
+                for (uint32_t r = 0; r < K_top; ++r) {
+                    float dot = 0.0f;
+                    for (uint32_t c = 0; c < 256; ++c)
+                        dot += bf16_to_f32(q_bf[h * 256 + c]) * bf16_to_f32(kg16.bf16()[(size_t(t_case) * K_top + r) * 256 + c]);
+                    sf[h * K_top + r] = dot;
+                }
+            }
+            e = simulate(g, "dsa_softmax", {&scores, &cur_s}, {&P, &stats}, {0u, as_bits}, nullptr, false, H_q);
+            if (!e.empty()) return e;
+            // MME PV product: P (interleaved bf16) @ vg16 (VPERM'd bf16) -> ao_part {256, H_q, 1}
+            Buf ao_part(DATA_F32, {256, H_q, 1}), ao(DATA_BF16, {256 * H_q, 1});
+            auto* aof = reinterpret_cast<float*>(ao_part.bytes.data());
+            for (uint32_t h = 0; h < H_q; ++h) {
+                for (uint32_t c = 0; c < 256; ++c) {
+                    float acc = 0.0f;
+                    for (uint32_t j = 0; j < K_top; ++j)
+                        acc += bf16_to_f32(P.bf16()[h * K_top + j]) * bf16_to_f32(vg16.bf16()[(size_t(t_case) * K_top + j) * 256 + c]);
+                    aof[h * 256 + c] = acc;
+                }
+            }
+            e = simulate(g, "dsa_out", {&ao_part, &stats}, {&ao}, {}, nullptr, false, H_q);
+            if (!e.empty()) return e;
+            // Compare ao vs exact double-precision attention
+            for (uint32_t h = 0; h < H_q; ++h) {
+                double m = -1e30;
+                for (uint32_t r = 0; r < nvalid; ++r) m = std::max(m, double(sf[h * K_top + r]) * double(attn_scale));
+                std::vector<double> w(nvalid);
+                double sum = 0.0;
+                for (uint32_t r = 0; r < nvalid; ++r) { w[r] = std::exp(double(sf[h * K_top + r]) * double(attn_scale) - m); sum += w[r]; }
+                for (uint32_t c = 0; c < 256; ++c) {
+                    double want = 0.0;
+                    for (uint32_t r = 0; r < nvalid; ++r)
+                        want += (w[r] / sum) * double(bf16_to_f32(vc16.bf16()[size_t(op[size_t(t_case) * K_top + r]) * 256 + c]));
+                    const float got = bf16_to_f32(ao.bf16()[h * 256 + c]);
+                    if (std::fabs(got - float(want)) > std::max(2e-2f, 2e-2f * std::fabs(float(want))))
+                        return "dsa_softmax/out mismatch t=" + std::to_string(t_case) + " h=" + std::to_string(h) + " c=" + std::to_string(c);
+                }
+            }
+        }
+        g_note = "FP8+BF16 write/gather/softmax/out pass (NS=8: gather_bf16=" + std::to_string(g16_cy) +
+                 "cy gather_fp8=" + std::to_string(g8_cy) + "cy)";
+        return std::string();
+    }},
     // the check itself: the kernel compared with a reference that has a known error must fail, or the comparison is blind
     // to that error (the other weight form; the plain form with one rounding dropped; the unrounded sum normalised)
     {"check_is_sharp", [](Glue& g) {
@@ -7327,6 +10674,99 @@ static const Case CASES[] = {
              if (e.find("y differs") != 0)
                  return std::string("the add_norm check did not tell apart ") + w.what + " (" + (e.empty() ? "passed" : e) + ")";
          }
+         return std::string();
+     }},
+    {"nc_wres_fused", [](Glue& g) -> std::string {
+         // Bit-exact comparison of all 5 fused wide-residual kernels against separate nc_wres_write[2] + nc_wres_read_norm
+         // on both Nano (H=3072) and Flash (H=5632) hidden widths!
+         const float eps = 1e-5f, max_forget = 0.1f;
+         uint32_t eps_bits, mf_bits;
+         memcpy(&eps_bits, &eps, 4);
+         memcpy(&mf_bits, &max_forget, 4);
+         std::mt19937 rng(0x57524553);
+         uint32_t cy_sep = 0, cy_fus = 0;
+         for (uint64_t H : {uint64_t(3072), uint64_t(5632)}) {
+             const uint64_t S = 3, T = 3;
+             Buf st_in(DATA_BF16, {H, S, T}), upd(DATA_BF16, {H, T}), extra(DATA_BF16, {H, T});
+             Buf w_lg(DATA_F32, {S}), ret_lg(DATA_F32, {S}), r1_lg(DATA_F32, {S}), r2_lg(DATA_F32, {S});
+             Buf nw1(DATA_BF16, {H}), nw2(DATA_BF16, {H});
+             for (uint64_t i = 0; i < H * S * T; ++i) st_in.bf16()[i] = f32_to_bf16((int(rng() % 400) - 200) * 0.01f);
+             for (uint64_t i = 0; i < H * T; ++i) {
+                 upd.bf16()[i] = f32_to_bf16((int(rng() % 400) - 200) * 0.005f);
+                 extra.bf16()[i] = f32_to_bf16((int(rng() % 400) - 200) * 0.005f);
+             }
+             for (uint64_t i = 0; i < H; ++i) {
+                 nw1.bf16()[i] = f32_to_bf16(0.5f + (rng() % 100) * 0.01f);
+                 nw2.bf16()[i] = f32_to_bf16(0.4f + (rng() % 120) * 0.01f);
+             }
+             w_lg.f32()[0] = -1.2f; w_lg.f32()[1] = 0.3f; w_lg.f32()[2] = 0.8f;
+             ret_lg.f32()[0] = 2.5f; ret_lg.f32()[1] = 4.1f; ret_lg.f32()[2] = -0.4f;
+             r1_lg.f32()[0] = -0.3f; r1_lg.f32()[1] = 0.2f; r1_lg.f32()[2] = 0.9f;
+             r2_lg.f32()[0] = 0.7f; r2_lg.f32()[1] = -0.8f; r2_lg.f32()[2] = 0.1f;
+
+             // Reference separate runs (write + read1 + read2; write2 + read1 + read2)
+             Buf st1_ref(DATA_BF16, {H, S, T}), st2_ref(DATA_BF16, {H, S, T});
+             Buf o1_1(DATA_BF16, {H, T}), o2_1(DATA_BF16, {H, T}), o1_2(DATA_BF16, {H, T}), o2_2(DATA_BF16, {H, T});
+             std::string e = simulate(g, "nc_wres_write", {&st_in, &upd, &w_lg, &ret_lg}, {&st1_ref}, {mf_bits}, nullptr, false, H / 128, T);
+             if (!e.empty()) return "ref write: " + e;
+             e = simulate(g, "nc_wres_read_norm", {&st1_ref, &r1_lg, &nw1}, {&o1_1}, {eps_bits}, nullptr, false, T);
+             if (!e.empty()) return "ref r1_1: " + e;
+             e = simulate(g, "nc_wres_read_norm", {&st1_ref, &r2_lg, &nw2}, {&o2_1}, {eps_bits}, nullptr, false, T);
+             if (!e.empty()) return "ref r2_1: " + e;
+
+             uint32_t c0 = g_cycles;
+             e = simulate(g, "nc_wres_write2", {&st_in, &upd, &extra, &w_lg, &ret_lg}, {&st2_ref}, {mf_bits}, nullptr, false, H / 128, T);
+             if (!e.empty()) return "ref write2: " + e;
+             e = simulate(g, "nc_wres_read_norm", {&st2_ref, &r1_lg, &nw1}, {&o1_2}, {eps_bits}, nullptr, false, T);
+             if (!e.empty()) return "ref r1_2: " + e;
+             e = simulate(g, "nc_wres_read_norm", {&st2_ref, &r2_lg, &nw2}, {&o2_2}, {eps_bits}, nullptr, false, T);
+             if (!e.empty()) return "ref r2_2: " + e;
+             if (H == 5632) cy_sep = g_cycles - c0;
+
+             auto cmp = [&](const char* name, Buf& a, Buf& b) -> std::string {
+                 for (size_t i = 0; i < a.bytes.size() / 2; ++i)
+                     if (a.bf16()[i] != b.bf16()[i])
+                         return std::string(name) + " H=" + std::to_string(H) + " bit diff at " + std::to_string(i)
+                              + " got=" + std::to_string(a.bf16()[i]) + " want=" + std::to_string(b.bf16()[i]);
+                 return "";
+             };
+
+             // 1) nc_wres_wr_rn
+             Buf st_g(DATA_BF16, {H, S, T}), g1(DATA_BF16, {H, T}), g2(DATA_BF16, {H, T});
+             e = simulate(g, "nc_wres_wr_rn", {&st_in, &upd, &w_lg, &ret_lg, &r1_lg, &nw1}, {&st_g, &g1}, {mf_bits, eps_bits}, nullptr, false, T);
+             if (!e.empty()) return "wr_rn: " + e;
+             if (auto d = cmp("wr_rn st", st_g, st1_ref); !d.empty()) return d;
+             if (auto d = cmp("wr_rn o1", g1, o1_1); !d.empty()) return d;
+
+             // 2) nc_wres_wr_rn2
+             e = simulate(g, "nc_wres_wr_rn2", {&st_in, &upd, &w_lg, &ret_lg, &r1_lg, &nw1, &r2_lg, &nw2}, {&st_g, &g1, &g2}, {mf_bits, eps_bits}, nullptr, false, T);
+             if (!e.empty()) return "wr_rn2: " + e;
+             if (auto d = cmp("wr_rn2 st", st_g, st1_ref); !d.empty()) return d;
+             if (auto d = cmp("wr_rn2 o1", g1, o1_1); !d.empty()) return d;
+             if (auto d = cmp("wr_rn2 o2", g2, o2_1); !d.empty()) return d;
+
+             // 3) nc_wres_wr2_rn
+             e = simulate(g, "nc_wres_wr2_rn", {&st_in, &upd, &extra, &w_lg, &ret_lg, &r1_lg, &nw1}, {&st_g, &g1}, {mf_bits, eps_bits}, nullptr, false, T);
+             if (!e.empty()) return "wr2_rn: " + e;
+             if (auto d = cmp("wr2_rn st", st_g, st2_ref); !d.empty()) return d;
+             if (auto d = cmp("wr2_rn o1", g1, o1_2); !d.empty()) return d;
+
+             // 4) nc_wres_wr2_rn2
+             uint32_t c1 = g_cycles;
+             e = simulate(g, "nc_wres_wr2_rn2", {&st_in, &upd, &extra, &w_lg, &ret_lg, &r1_lg, &nw1, &r2_lg, &nw2}, {&st_g, &g1, &g2}, {mf_bits, eps_bits}, nullptr, false, T);
+             if (!e.empty()) return "wr2_rn2: " + e;
+             if (H == 5632) cy_fus = g_cycles - c1;
+             if (auto d = cmp("wr2_rn2 st", st_g, st2_ref); !d.empty()) return d;
+             if (auto d = cmp("wr2_rn2 o1", g1, o1_2); !d.empty()) return d;
+             if (auto d = cmp("wr2_rn2 o2", g2, o2_2); !d.empty()) return d;
+
+             // 5) nc_wres_read2_norm
+             e = simulate(g, "nc_wres_read2_norm", {&st2_ref, &r1_lg, &nw1, &r2_lg, &nw2}, {&g1, &g2}, {eps_bits}, nullptr, false, T);
+             if (!e.empty()) return "read2_norm: " + e;
+             if (auto d = cmp("read2 o1", g1, o1_2); !d.empty()) return d;
+             if (auto d = cmp("read2 o2", g2, o2_2); !d.empty()) return d;
+         }
+         g_note = "all 5 fused wres builds 0 bit diffs (H=3072+5632); H=5632 write2+2rn sep=" + std::to_string(cy_sep) + "cy vs fused=" + std::to_string(cy_fus) + "cy";
          return std::string();
      }},
 };

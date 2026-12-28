@@ -1,0 +1,201 @@
+//! The automaton of one pattern: Thompson's construction.
+#![dialect(Rust)]
+use super::parse::{bit, Class, Re, Tree, ALT, CAT, CHAR, SET};
+use super::*;
+use crate::grammar::{at, put, NONE};
+
+/// The bytes `lo ..= hi` lead to `to`. The classes of bytes are known once every pattern is read.
+#[derive(Clone, Copy)]
+pub(crate) struct Edge {
+    pub(crate) lo: u8,
+    pub(crate) hi: u8,
+    pub(crate) from_class: u8,
+    pub(crate) to_class: u8,
+    pub(crate) to: u32,
+    pub(crate) next: u32,
+}
+
+/// A step without a byte.
+#[derive(Clone, Copy)]
+pub(crate) struct Free {
+    pub(crate) to: u32,
+    pub(crate) next: u32,
+}
+
+/// The automata of all patterns of a string, their states numbered one after the other. Of each state the first of
+/// its edges and the first of its free steps, from where `next` leads on.
+pub(crate) struct Nfa {
+    pub(crate) edge: Vec<u32>,
+    pub(crate) free: Vec<u32>,
+    pub(crate) edges: Vec<Edge>,
+    pub(crate) frees: Vec<Free>,
+    /// The first state of the pattern that is built now.
+    pub(crate) base: usize,
+}
+
+/// A part that is built between two states, and how far it is: the next kid or turn and where that begins.
+#[derive(Clone, Copy)]
+struct Task {
+    re: Re,
+    to: u32,
+    k: u32,
+    now: u32,
+}
+
+/// The rest of the bytes of a character.
+const REST: (u8, u8) = (0x80, 0xBF);
+
+impl Nfa {
+    // TODO(rusty-bends-overhaul): no pattern has more than MAX_NFA_STATES states, and no edge leads out of them.
+    pub(crate) fn state(&mut self) -> Result<u32, Refused> {
+        let id = self.edge.len();
+        if id.saturating_sub(self.base) >= MAX_NFA_STATES {
+            return Err(refused(STATES));
+        }
+        self.edge.push(NONE);
+        self.free.push(NONE);
+        Ok(id as u32)
+    }
+
+    fn step(&mut self, from: u32, lo: u8, hi: u8, to: u32) {
+        let id = self.edges.len() as u32;
+        self.edges.push(Edge { lo, hi, from_class: 0, to_class: 0, to, next: at(&self.edge, from as usize) });
+        put(&mut self.edge, from as usize, id);
+    }
+
+    fn free(&mut self, from: u32, to: u32) {
+        let id = self.frees.len() as u32;
+        self.frees.push(Free { to, next: at(&self.free, from as usize) });
+        put(&mut self.free, from as usize, id);
+    }
+
+    fn row(&mut self, from: u32, to: u32, seq: &[(u8, u8)]) -> Result<(), Refused> {
+        let mut now = from;
+        let mut left = seq.len();
+        for &(lo, hi) in seq {
+            left = left.saturating_sub(1);
+            let next = if left == 0 { to } else { self.state()? };
+            self.step(now, lo, hi, next);
+            now = next;
+        }
+        Ok(())
+    }
+
+    fn char(&mut self, from: u32, to: u32, c: u32) -> Result<(), Refused> {
+        if c < 128 {
+            self.step(from, c as u8, c as u8, to);
+            return Ok(());
+        }
+        let Some(c) = char::from_u32(c) else { return Err(refused(BAD_CALL)) };
+        let mut room = [0u8; 4];
+        let mut seq = [(0u8, 0u8); 4];
+        let bytes = c.encode_utf8(&mut room).as_bytes();
+        for (to, &b) in seq.iter_mut().zip(bytes) {
+            *to = (b, b);
+        }
+        self.row(from, to, seq.get(..bytes.len()).unwrap_or(&[]))
+    }
+
+    fn set(&mut self, from: u32, to: u32, c: Class, chars: &[u32]) -> Result<(), Refused> {
+        let mut b = 0u32;
+        while b < 128 {
+            if c.ascii & bit(b) != 0 {
+                let lo = b;
+                while c.ascii & bit(b.saturating_add(1)) != 0 {
+                    b = b.saturating_add(1);
+                }
+                self.step(from, lo as u8, b as u8, to);
+            }
+            b = b.saturating_add(1);
+        }
+        if !c.non_ascii {
+            for &ch in chars.get(c.first..).unwrap_or(&[]).get(..c.n).unwrap_or(&[]) {
+                self.char(from, to, ch)?;
+            }
+            return Ok(());
+        }
+        // every sequence of UTF-8 above ASCII
+        self.row(from, to, &[(0xC2, 0xDF), REST])?;
+        self.row(from, to, &[(0xE0, 0xE0), (0xA0, 0xBF), REST])?;
+        self.row(from, to, &[(0xE1, 0xEC), REST, REST])?;
+        self.row(from, to, &[(0xED, 0xED), (0x80, 0x9F), REST])?;
+        self.row(from, to, &[(0xEE, 0xEF), REST, REST])?;
+        self.row(from, to, &[(0xF0, 0xF0), (0x90, 0xBF), REST, REST])?;
+        self.row(from, to, &[(0xF1, 0xF3), REST, REST, REST])?;
+        self.row(from, to, &[(0xF4, 0xF4), (0x80, 0x8F), REST, REST])
+    }
+
+    /// Thompson's construction of `root` between two states. The parts that are begun lie on a list, which is no
+    /// longer than groups nest.
+    pub(crate) fn build(&mut self, t: &Tree, root: u32, from: u32, to: u32) -> Result<(), Refused> {
+        let mut tasks: Vec<Task> = Vec::new();
+        tasks.push(Task { re: t.part(root), to, k: 0, now: from });
+        while let Some(mut task) = tasks.pop() {
+            let Re { kind, a, b, c } = task.re;
+            let k = task.k;
+            task.k = k.saturating_add(1);
+            // the part that comes next, and what it lies between
+            let (part, from, to) = match kind {
+                CHAR => {
+                    self.char(task.now, task.to, a)?;
+                    continue;
+                }
+                SET => {
+                    let i = a as usize;
+                    if i < t.sets.len() {
+                        self.set(task.now, task.to, t.sets[i], &t.chars)?;
+                    }
+                    continue;
+                }
+                CAT => {
+                    if b == 0 {
+                        self.free(task.now, task.to);
+                    }
+                    if k >= b {
+                        continue;
+                    }
+                    let from = task.now;
+                    task.now = if task.k == b { task.to } else { self.state()? };
+                    (at(&t.kids, (a as usize).saturating_add(k as usize)), from, task.now)
+                }
+                ALT => {
+                    if k >= b {
+                        continue;
+                    }
+                    let (s, e) = (self.state()?, self.state()?);
+                    self.free(task.now, s);
+                    self.free(e, task.to);
+                    (at(&t.kids, (a as usize).saturating_add(k as usize)), s, e)
+                }
+                _ if k < b => {
+                    let from = task.now;
+                    task.now = self.state()?;
+                    (a, from, task.now)
+                }
+                _ if c == NONE => {
+                    if k > b {
+                        continue;
+                    }
+                    let (s, e) = (self.state()?, self.state()?);
+                    self.free(task.now, s);
+                    self.free(task.now, task.to);
+                    self.free(e, s);
+                    self.free(e, task.to);
+                    (a, s, e)
+                }
+                _ => {
+                    self.free(task.now, task.to);
+                    if k >= c {
+                        continue;
+                    }
+                    let from = task.now;
+                    task.now = self.state()?;
+                    (a, from, task.now)
+                }
+            };
+            tasks.push(task);
+            tasks.push(Task { re: t.part(part), to, k: 0, now: from });
+        }
+        Ok(())
+    }
+}

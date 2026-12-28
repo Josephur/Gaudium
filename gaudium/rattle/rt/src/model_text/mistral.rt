@@ -1,0 +1,650 @@
+//! Mistral v15 / Tekken chat, thinking, tool-call, and tool-result segment formatter in Rattle.
+#![dialect(Rust)]
+
+use super::{
+    chat_err, chat_err_str, dump_json, get_str_node, parse_inner_json, span_of, ChatErr, ChatOut,
+    PieceOut, SegOut, Writer, CE_OK, NULL, ROLE_ASSISTANT, ROLE_SYSTEM, ROLE_TOOL, ROLE_USER,
+};
+use crate::json::{Node, Tree, ARRAY, END, NOWHERE, STR, TEXT};
+use std::vec::Vec;
+
+const ST_MS_BOS: u64 = 1;
+const ST_MS_EOS: u64 = 2;
+const ST_MS_INST_OPEN: u64 = 3;
+const ST_MS_INST_CLOSE: u64 = 4;
+const ST_MS_SYS_OPEN: u64 = 5;
+const ST_MS_SYS_CLOSE: u64 = 6;
+const ST_MS_TOOLS_OPEN: u64 = 7;
+const ST_MS_TOOLS_CLOSE: u64 = 8;
+const ST_MS_SET_OPEN: u64 = 9;
+const ST_MS_SET_CLOSE: u64 = 10;
+const ST_MS_TOOL_CALLS: u64 = 11;
+const ST_MS_ARGS: u64 = 12;
+const ST_MS_TR_OPEN: u64 = 13;
+const ST_MS_TR_CLOSE: u64 = 14;
+const ST_MS_THINK_OPEN: u64 = 15;
+const ST_MS_THINK_CLOSE: u64 = 16;
+const ST_MS_IMG: u64 = 17;
+const ST_MS_EMPTY_OBJ: u64 = 18;
+
+const TAG_MS_BOS: u8 = 1;
+const TAG_MS_SYS_OPEN: u8 = 2;
+const TAG_MS_SYS_TEXT: u8 = 3;
+const TAG_MS_SYS_CLOSE: u8 = 4;
+const TAG_MS_TOOLS_OPEN: u8 = 5;
+const TAG_MS_TOOLS_JSON: u8 = 6;
+const TAG_MS_TOOLS_CLOSE: u8 = 7;
+const TAG_MS_SET_OPEN: u8 = 8;
+const TAG_MS_SET_JSON: u8 = 9;
+const TAG_MS_SET_CLOSE: u8 = 10;
+const TAG_MS_USER_OPEN: u8 = 11;
+const TAG_MS_USER_TEXT: u8 = 12;
+const TAG_MS_USER_IMG: u8 = 13;
+const TAG_MS_USER_CLOSE: u8 = 14;
+const TAG_MS_THINK_OPEN: u8 = 15;
+const TAG_MS_THINK: u8 = 16;
+const TAG_MS_THINK_CLOSE: u8 = 17;
+const TAG_MS_ASST_TEXT: u8 = 18;
+const TAG_MS_TC_OPEN: u8 = 19;
+const TAG_MS_TC_NAME: u8 = 20;
+const TAG_MS_TC_SEP: u8 = 21;
+const TAG_MS_TC_ARGS: u8 = 22;
+const TAG_MS_EOS: u8 = 23;
+const TAG_MS_TOOL_OPEN: u8 = 24;
+const TAG_MS_TOOL_TEXT: u8 = 25;
+const TAG_MS_TOOL_IMG: u8 = 26;
+const TAG_MS_TOOL_CLOSE: u8 = 27;
+
+const CE_MS_EMPTY_MSGS: u8 = 1;
+const CE_MS_NO_ROLE: u8 = 2;
+const CE_MS_BAD_ROLE: u8 = 3;
+const CE_MS_THINK_ROLE: u8 = 4;
+const CE_MS_IMAGE_ROLE: u8 = 5;
+const CE_MS_BAD_CHUNK: u8 = 6;
+const CE_MS_CONTENT_TYPE: u8 = 7;
+const CE_MS_BOTH_THINK: u8 = 8;
+const CE_MS_REASONING_ROLE: u8 = 9;
+const CE_MS_TC_NO_FN: u8 = 10;
+const CE_MS_TC_NO_NAME: u8 = 11;
+const CE_MS_EMPTY_ASST: u8 = 12;
+const CE_MS_BAD_EFFORT: u8 = 13;
+const CE_MS_TOOL_NO_FN: u8 = 14;
+const CE_MS_TOOL_NO_NAME: u8 = 15;
+
+const MS_CHUNK_TEXT: u8 = 0;
+const MS_CHUNK_THINK: u8 = 1;
+const MS_CHUNK_IMAGE: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct MsChunk {
+    kind: u8,
+    off: usize,
+    len: usize,
+    from_coal: bool,
+}
+
+#[derive(Clone, Copy)]
+struct MsToolCall {
+    has_id: bool,
+    id_off: usize,
+    id_len: usize,
+    name_off: usize,
+    name_len: usize,
+    args_idx: usize,
+}
+
+#[derive(Clone, Copy)]
+struct MsNormMsg {
+    role: u8,
+    chunk_first: usize,
+    chunk_len: usize,
+    tc_first: usize,
+    tc_len: usize,
+}
+
+fn ms_extract_chunks(t: &Tree, msg: usize, role: u8, out: &mut Vec<MsChunk>, w: &mut Writer) -> Result<(), ChatErr> {
+    let reasoning = match get_str_node(t, msg, b"reasoning_content") {
+        Some(n) => Some(n),
+        None => get_str_node(t, msg, b"reasoning"),
+    };
+    let reasoning_nonempty = match reasoning {
+        Some(n) if (n.what >> 8) > 0 => Some(n),
+        _ => None,
+    };
+
+    let mut has_content_think = false;
+    let mut body: Vec<MsChunk> = Vec::new();
+    let content = t.get(msg, b"content");
+    if content != NOWHERE && t.kind(content) != NULL {
+        let ck = t.kind(content);
+        if ck == STR || ck == TEXT {
+            let (off, len) = span_of(t.node(content));
+            if len > 0 {
+                body.push(MsChunk { kind: MS_CHUNK_TEXT, off, len, from_coal: false });
+            }
+        } else if ck == ARRAY {
+            let mut item = content.saturating_add(1);
+            while t.kind(item) != END {
+                let kind_bytes = match get_str_node(t, item, b"type") {
+                    Some(kn) => t.bytes(kn),
+                    None => b"text",
+                };
+                if kind_bytes == b"text" {
+                    if let Some(tn) = get_str_node(t, item, b"text") {
+                        let (off, len) = span_of(tn);
+                        if len > 0 {
+                            body.push(MsChunk { kind: MS_CHUNK_TEXT, off, len, from_coal: false });
+                        }
+                    }
+                } else if kind_bytes == b"thinking" {
+                    if role != ROLE_ASSISTANT { return Err(chat_err(CE_MS_THINK_ROLE, role)); }
+                    has_content_think = true;
+                    let (off, len) = match get_str_node(t, item, b"thinking") {
+                        Some(tn) => span_of(tn),
+                        None => (0, 0),
+                    };
+                    body.push(MsChunk { kind: MS_CHUNK_THINK, off, len, from_coal: false });
+                } else if kind_bytes == b"image" || kind_bytes == b"image_url" {
+                    if role != ROLE_USER && role != ROLE_TOOL { return Err(chat_err(CE_MS_IMAGE_ROLE, role)); }
+                    body.push(MsChunk { kind: MS_CHUNK_IMAGE, off: 0, len: 0, from_coal: false });
+                } else {
+                    let (off, len) = match get_str_node(t, item, b"type") {
+                        Some(kn) => span_of(kn),
+                        None => (0, 0),
+                    };
+                    return Err(chat_err_str(CE_MS_BAD_CHUNK, role, off, len, w));
+                }
+                item = t.behind(item);
+            }
+        } else {
+            return Err(chat_err(CE_MS_CONTENT_TYPE, role));
+        }
+    }
+
+    if let Some(rn) = reasoning_nonempty {
+        if has_content_think { return Err(chat_err(CE_MS_BOTH_THINK, role)); }
+        if role != ROLE_ASSISTANT { return Err(chat_err(CE_MS_REASONING_ROLE, role)); }
+        let (off, len) = span_of(rn);
+        out.push(MsChunk { kind: MS_CHUNK_THINK, off, len, from_coal: false });
+    }
+    for ch in body.as_slice() {
+        out.push(*ch);
+    }
+    Ok(())
+}
+
+fn ms_coalesce(
+    in_text: &[u8], raw_chunks: &[MsChunk], msg_bounds: &[(usize, usize)],
+    out_chunks: &mut Vec<MsChunk>, coal_buf: &mut Vec<u8>,
+) -> (usize, usize) {
+    let chunk_first = out_chunks.len();
+    let mut cur_start = coal_buf.len();
+    let mut single_valid = false;
+    let mut single_off = 0usize;
+    let mut single_len = 0usize;
+    let mut cur_nonempty = false;
+
+    for &(m_first, m_len) in msg_bounds {
+        let mut need_sep = cur_nonempty;
+        for ci in 0..m_len {
+            let Some(&ch) = raw_chunks.get(m_first.saturating_add(ci)) else { continue };
+            if ch.kind == MS_CHUNK_TEXT {
+                if ch.len == 0 { continue; }
+                if !cur_nonempty && !need_sep {
+                    single_valid = true; single_off = ch.off; single_len = ch.len; cur_nonempty = true;
+                } else {
+                    if single_valid {
+                        cur_start = coal_buf.len();
+                        if let Some(prev) = in_text.get(single_off..single_off.saturating_add(single_len)) {
+                            for &b in prev { coal_buf.push(b); }
+                        }
+                        single_valid = false;
+                    }
+                    if need_sep {
+                        coal_buf.push(b'\n'); coal_buf.push(b'\n');
+                        need_sep = false;
+                    }
+                    if let Some(bytes) = in_text.get(ch.off..ch.off.saturating_add(ch.len)) {
+                        for &b in bytes { coal_buf.push(b); }
+                    }
+                    cur_nonempty = true;
+                }
+            } else {
+                if cur_nonempty {
+                    if single_valid {
+                        out_chunks.push(MsChunk { kind: MS_CHUNK_TEXT, off: single_off, len: single_len, from_coal: false });
+                    } else {
+                        let len = coal_buf.len().saturating_sub(cur_start);
+                        out_chunks.push(MsChunk { kind: MS_CHUNK_TEXT, off: cur_start, len, from_coal: true });
+                    }
+                    cur_nonempty = false; single_valid = false;
+                }
+                out_chunks.push(ch);
+                need_sep = false;
+            }
+        }
+    }
+    if cur_nonempty {
+        if single_valid {
+            out_chunks.push(MsChunk { kind: MS_CHUNK_TEXT, off: single_off, len: single_len, from_coal: false });
+        } else {
+            let len = coal_buf.len().saturating_sub(cur_start);
+            out_chunks.push(MsChunk { kind: MS_CHUNK_TEXT, off: cur_start, len, from_coal: true });
+        }
+    }
+    (chunk_first, out_chunks.len().saturating_sub(chunk_first))
+}
+
+fn ms_maybe_put_image_first(chunks: &mut [MsChunk]) {
+    let n = chunks.len();
+    if n < 2 || chunks[n - 1].kind != MS_CHUNK_IMAGE { return; }
+    for i in 0..(n - 1) {
+        if chunks[i].kind != MS_CHUNK_TEXT { return; }
+    }
+    let img = chunks[n - 1];
+    let mut j = n - 1;
+    while j > 0 && j < chunks.len() {
+        chunks[j] = chunks[j - 1];
+        j -= 1;
+    }
+    chunks[0] = img;
+}
+
+fn ms_emit_tool_args(t: &Tree, args_idx: usize, w: &mut Writer) {
+    if args_idx == NOWHERE || t.kind(args_idx) == NULL {
+        w.put_static(ST_MS_EMPTY_OBJ);
+        return;
+    }
+    let k = t.kind(args_idx);
+    if k == STR || k == TEXT {
+        let n = t.node(args_idx);
+        let (off, len) = span_of(n);
+        if len == 0 { w.put_static(ST_MS_EMPTY_OBJ); return; }
+        let s_bytes = t.bytes(n);
+        if let Some((sub_nodes, sub_text)) = parse_inner_json(s_bytes) {
+            let sub = Tree { input: s_bytes, text: sub_text.as_slice(), nodes: sub_nodes.as_slice() };
+            dump_json(&sub, 0, false, false, w);
+        } else {
+            w.put_input(off, len);
+        }
+    } else {
+        dump_json(t, args_idx, false, false, w);
+    }
+}
+
+fn ms_emit_chunk_text(chunk: MsChunk, coal_buf: &[u8], strip_spaces: bool, in_text: &[u8], w: &mut Writer) {
+    let src = if chunk.from_coal {
+        match coal_buf.get(chunk.off..chunk.off.saturating_add(chunk.len)) { Some(s) => s, None => &[] }
+    } else {
+        match in_text.get(chunk.off..chunk.off.saturating_add(chunk.len)) { Some(s) => s, None => &[] }
+    };
+    let mut len = src.len();
+    if strip_spaces {
+        while len > 0 && len <= src.len() && src[len - 1] == b' ' { len -= 1; }
+    }
+    if len == 0 { return; }
+    if chunk.from_coal {
+        if let Some(slice) = src.get(..len) { w.put_bytes(slice); }
+    } else {
+        w.put_input(chunk.off, len);
+    }
+}
+
+fn ms_emit_tools(t: &Tree, tool_nodes: &[usize], w: &mut Writer) {
+    w.emit_static_seg(ST_MS_TOOLS_OPEN, true, false, TAG_MS_TOOLS_OPEN);
+    let first = w.begin_seg();
+    w.put_byte(b'[');
+    for (ti, &tn) in tool_nodes.iter().enumerate() {
+        if ti > 0 { w.put_bytes(b", "); }
+        let fn_at = t.get(tn, b"function");
+        let ttype = match get_str_node(t, tn, b"type") { Some(n) => t.bytes(n), None => b"function" };
+        let name = match get_str_node(t, fn_at, b"name") { Some(n) => t.bytes(n), None => b"" };
+        let desc = match get_str_node(t, fn_at, b"description") { Some(n) => t.bytes(n), None => b"" };
+        let params = t.get(fn_at, b"parameters");
+        w.put_bytes(b"{\"type\": \""); w.write_escaped_json(ttype);
+        w.put_bytes(b"\", \"function\": {\"name\": \""); w.write_escaped_json(name);
+        w.put_bytes(b"\", \"description\": \""); w.write_escaped_json(desc);
+        w.put_bytes(b"\", \"parameters\": ");
+        if params == NOWHERE || t.kind(params) == NULL { w.put_bytes(b"{}"); } else { dump_json(t, params, false, false, w); }
+        w.put_bytes(b"}}");
+    }
+    w.put_byte(b']');
+    w.end_seg(first, false, false, TAG_MS_TOOLS_JSON, false);
+    w.emit_static_seg(ST_MS_TOOLS_CLOSE, true, false, TAG_MS_TOOLS_CLOSE);
+}
+
+/// Formats Mistral v15 / Tekken messages, tools, and settings into segment pieces.
+// TODO(rusty-bends-overhaul): prove `gr_mistral_format` never panics on any message, tool, think, or JSON input.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_mistral_format(
+    nodes: &[Node],
+    in_text: &[u8],
+    msgs_idx: usize,
+    tools_idx: usize,
+    schema_idx: usize,
+    allowed_idx: usize,
+    req_effort_idx: usize,
+    def_effort_idx: usize,
+    continue_final: bool,
+    out_segs: &mut [SegOut],
+    out_pieces: &mut [PieceOut],
+    out_text: &mut [u8],
+    res: &mut ChatOut,
+) {
+    let t = Tree { input: in_text, text: &[], nodes };
+    let mut w = Writer::new(out_segs, out_pieces, out_text);
+
+    let mut msg_nodes: Vec<usize> = Vec::new();
+    if t.kind(msgs_idx) == ARRAY {
+        let mut p = msgs_idx.saturating_add(1);
+        while t.kind(p) != END {
+            msg_nodes.push(p);
+            p = t.behind(p);
+        }
+    }
+    if msg_nodes.is_empty() {
+        res.err = chat_err(CE_MS_EMPTY_MSGS, 0);
+        res.n_segs = 0; res.n_pieces = 0; res.n_text = 0;
+        return;
+    }
+
+    let mut norm: Vec<MsNormMsg> = Vec::new();
+    let mut norm_chunks: Vec<MsChunk> = Vec::new();
+    let mut norm_tcs: Vec<MsToolCall> = Vec::new();
+    let mut coal_buf: Vec<u8> = Vec::new();
+    let mut latest_call_ids: Vec<(usize, usize)> = Vec::new();
+
+    let mut i = 0usize;
+    while i < msg_nodes.len() {
+        let mi = msg_nodes[i];
+        let Some(role_node) = get_str_node(&t, mi, b"role") else {
+            res.err = chat_err(CE_MS_NO_ROLE, 0); res.n_segs = 0; res.n_pieces = w.n_pieces; res.n_text = w.n_text; return;
+        };
+        let rb = t.bytes(role_node);
+        let role = if rb == b"system" || rb == b"developer" { ROLE_SYSTEM }
+            else if rb == b"user" { ROLE_USER }
+            else if rb == b"assistant" { ROLE_ASSISTANT }
+            else if rb == b"tool" { ROLE_TOOL }
+            else {
+                let (off, len) = span_of(role_node);
+                res.err = chat_err_str(CE_MS_BAD_ROLE, 0, off, len, &mut w);
+                res.n_segs = 0; res.n_pieces = w.n_pieces; res.n_text = w.n_text; return;
+            };
+
+        if role == ROLE_SYSTEM {
+            let mut raw: Vec<MsChunk> = Vec::new();
+            if let Err(e) = ms_extract_chunks(&t, mi, ROLE_SYSTEM, &mut raw, &mut w) {
+                res.err = e; res.n_segs = 0; res.n_pieces = w.n_pieces; res.n_text = w.n_text; return;
+            }
+            let bounds = [(0usize, raw.len())];
+            let (cf, cl) = ms_coalesce(in_text, raw.as_slice(), &bounds, &mut norm_chunks, &mut coal_buf);
+            norm.push(MsNormMsg { role: ROLE_SYSTEM, chunk_first: cf, chunk_len: cl, tc_first: 0, tc_len: 0 });
+            i = i.saturating_add(1);
+            continue;
+        }
+
+        let mut j = i.saturating_add(1);
+        while j < msg_nodes.len() {
+            let nrb = match get_str_node(&t, msg_nodes[j], b"role") { Some(rn) => t.bytes(rn), None => b"" };
+            let mapped = if nrb == b"developer" || nrb == b"system" { ROLE_SYSTEM }
+                else if nrb == b"user" { ROLE_USER }
+                else if nrb == b"assistant" { ROLE_ASSISTANT }
+                else if nrb == b"tool" { ROLE_TOOL }
+                else { 0 };
+            if mapped != role { break; }
+            j = j.saturating_add(1);
+        }
+
+        if role == ROLE_TOOL {
+            let mut group: Vec<(usize, usize, MsNormMsg)> = Vec::new();
+            let mut rel = 0usize;
+            let mut k = i;
+            while k < j && k < msg_nodes.len() {
+                let mk = msg_nodes[k];
+                let mut raw: Vec<MsChunk> = Vec::new();
+                if let Err(e) = ms_extract_chunks(&t, mk, ROLE_TOOL, &mut raw, &mut w) {
+                    res.err = e; res.n_segs = 0; res.n_pieces = w.n_pieces; res.n_text = w.n_text; return;
+                }
+                let bounds = [(0usize, raw.len())];
+                let (cf, cl) = ms_coalesce(in_text, raw.as_slice(), &bounds, &mut norm_chunks, &mut coal_buf);
+                let cid_node = match get_str_node(&t, mk, b"tool_call_id") {
+                    Some(n) => Some(n),
+                    None => get_str_node(&t, mk, b"call_id"),
+                };
+                let mut call_pos = usize::MAX;
+                if let Some(cn) = cid_node {
+                    let cb = t.bytes(cn);
+                    for (pos, &(co, clen)) in latest_call_ids.as_slice().iter().enumerate() {
+                        let cand = match in_text.get(co..co.saturating_add(clen)) { Some(b) => b, None => &[] };
+                        if cand == cb { call_pos = pos; break; }
+                    }
+                }
+                group.push((call_pos, rel, MsNormMsg { role: ROLE_TOOL, chunk_first: cf, chunk_len: cl, tc_first: 0, tc_len: 0 }));
+                rel = rel.saturating_add(1);
+                k = k.saturating_add(1);
+            }
+            group.as_mut_slice().sort_unstable_by_key(|x| (x.0, x.1));
+            for item in group.as_slice() { norm.push(item.2); }
+            latest_call_ids.clear();
+            i = j;
+            continue;
+        }
+
+        let mut raw: Vec<MsChunk> = Vec::new();
+        let mut bounds: Vec<(usize, usize)> = Vec::new();
+        let tc_first = norm_tcs.len();
+        let mut k = i;
+        while k < j && k < msg_nodes.len() {
+            let mk = msg_nodes[k];
+            let start = raw.len();
+            if let Err(e) = ms_extract_chunks(&t, mk, role, &mut raw, &mut w) {
+                res.err = e; res.n_segs = 0; res.n_pieces = w.n_pieces; res.n_text = w.n_text; return;
+            }
+            bounds.push((start, raw.len().saturating_sub(start)));
+            if role == ROLE_ASSISTANT {
+                let tcs_at = t.get(mk, b"tool_calls");
+                if t.kind(tcs_at) == ARRAY {
+                    let mut tc = tcs_at.saturating_add(1);
+                    while t.kind(tc) != END {
+                        let fn_at = t.get(tc, b"function");
+                        if fn_at == NOWHERE {
+                            res.err = chat_err(CE_MS_TC_NO_FN, ROLE_ASSISTANT);
+                            res.n_segs = 0; res.n_pieces = w.n_pieces; res.n_text = w.n_text; return;
+                        }
+                        let Some(name_node) = get_str_node(&t, fn_at, b"name") else {
+                            res.err = chat_err(CE_MS_TC_NO_NAME, ROLE_ASSISTANT);
+                            res.n_segs = 0; res.n_pieces = w.n_pieces; res.n_text = w.n_text; return;
+                        };
+                        let (name_off, name_len) = span_of(name_node);
+                        let args_idx = t.get(fn_at, b"arguments");
+                        let (has_id, id_off, id_len) = match get_str_node(&t, tc, b"id") {
+                            Some(idn) => {
+                                let ib = t.bytes(idn);
+                                if !ib.is_empty() && ib != b"null" { let (o, l) = span_of(idn); (true, o, l) } else { (false, 0, 0) }
+                            }
+                            None => (false, 0, 0),
+                        };
+                        norm_tcs.push(MsToolCall { has_id, id_off, id_len, name_off, name_len, args_idx });
+                        tc = t.behind(tc);
+                    }
+                }
+            }
+            k = k.saturating_add(1);
+        }
+        let tc_len = norm_tcs.len().saturating_sub(tc_first);
+        let (cf, cl) = ms_coalesce(in_text, raw.as_slice(), bounds.as_slice(), &mut norm_chunks, &mut coal_buf);
+        if role == ROLE_ASSISTANT {
+            if cl == 0 && tc_len == 0 {
+                res.err = chat_err(CE_MS_EMPTY_ASST, ROLE_ASSISTANT);
+                res.n_segs = 0; res.n_pieces = w.n_pieces; res.n_text = w.n_text; return;
+            }
+            latest_call_ids.clear();
+            for ti in 0..tc_len {
+                if let Some(&tc) = norm_tcs.as_slice().get(tc_first.saturating_add(ti)) {
+                    if tc.has_id { latest_call_ids.push((tc.id_off, tc.id_len)); }
+                }
+            }
+        }
+        norm.push(MsNormMsg { role, chunk_first: cf, chunk_len: cl, tc_first, tc_len });
+        i = j;
+    }
+
+    // Resolve effort.
+    let mut allowed: Vec<&[u8]> = Vec::new();
+    if t.kind(allowed_idx) == ARRAY {
+        let mut p = allowed_idx.saturating_add(1);
+        while t.kind(p) != END {
+            if matches!(t.kind(p), STR | TEXT) { allowed.push(t.bytes(t.node(p))); }
+            p = t.behind(p);
+        }
+    }
+    let eff_bytes: &[u8] = if req_effort_idx != NOWHERE && matches!(t.kind(req_effort_idx), STR | TEXT) {
+        t.bytes(t.node(req_effort_idx))
+    } else if def_effort_idx != NOWHERE && matches!(t.kind(def_effort_idx), STR | TEXT) {
+        t.bytes(t.node(def_effort_idx))
+    } else {
+        b"high"
+    };
+    let eff_ok = if allowed.is_empty() {
+        eff_bytes == b"low" || eff_bytes == b"high" || eff_bytes == b"max"
+    } else {
+        let mut ok = false;
+        for &a in allowed.as_slice() { if a == eff_bytes { ok = true; break; } }
+        ok
+    };
+    if !eff_ok {
+        w.flush_run();
+        let first = w.n_pieces;
+        w.put_bytes(eff_bytes);
+        w.flush_run();
+        res.err = ChatErr { code: CE_MS_BAD_EFFORT, role: 0, aux_a: 0, aux_b: 0, piece_first: first, piece_len: w.n_pieces.saturating_sub(first) };
+        res.n_segs = 0; res.n_pieces = w.n_pieces; res.n_text = w.n_text;
+        return;
+    }
+
+    let mut tool_nodes: Vec<usize> = Vec::new();
+    if t.kind(tools_idx) == ARRAY {
+        let mut p = tools_idx.saturating_add(1);
+        while t.kind(p) != END {
+            let fn_at = t.get(p, b"function");
+            if fn_at == NOWHERE {
+                res.err = chat_err(CE_MS_TOOL_NO_FN, 0); res.n_segs = 0; res.n_pieces = w.n_pieces; res.n_text = w.n_text; return;
+            }
+            if get_str_node(&t, fn_at, b"name").is_none() {
+                res.err = chat_err(CE_MS_TOOL_NO_NAME, 0); res.n_segs = 0; res.n_pieces = w.n_pieces; res.n_text = w.n_text; return;
+            }
+            tool_nodes.push(p);
+            p = t.behind(p);
+        }
+    }
+
+    w.emit_static_seg(ST_MS_BOS, true, false, TAG_MS_BOS);
+    let mut emitted_tools_settings = false;
+    let last_idx = norm.len().saturating_sub(1);
+
+    for (idx, &msg) in norm.as_slice().iter().enumerate() {
+        let is_last = idx == last_idx;
+        if msg.role == ROLE_SYSTEM {
+            w.emit_static_seg(ST_MS_SYS_OPEN, true, false, TAG_MS_SYS_OPEN);
+            for ci in 0..msg.chunk_len {
+                if let Some(&ch) = norm_chunks.as_slice().get(msg.chunk_first.saturating_add(ci)) {
+                    if ch.kind == MS_CHUNK_TEXT {
+                        let first = w.begin_seg();
+                        ms_emit_chunk_text(ch, coal_buf.as_slice(), false, in_text, &mut w);
+                        w.end_seg(first, false, false, TAG_MS_SYS_TEXT, false);
+                    }
+                }
+            }
+            w.emit_static_seg(ST_MS_SYS_CLOSE, true, false, TAG_MS_SYS_CLOSE);
+        } else if msg.role == ROLE_USER {
+            if !emitted_tools_settings {
+                if !tool_nodes.is_empty() { ms_emit_tools(&t, tool_nodes.as_slice(), &mut w); }
+                w.emit_static_seg(ST_MS_SET_OPEN, true, false, TAG_MS_SET_OPEN);
+                let first = w.begin_seg();
+                w.put_byte(b'{');
+                if schema_idx != NOWHERE {
+                    w.put_bytes(b"\"json_schema\": ");
+                    dump_json(&t, schema_idx, false, false, &mut w);
+                    w.put_bytes(b", ");
+                }
+                w.put_bytes(b"\"reasoning_effort\": \"");
+                w.write_escaped_json(eff_bytes);
+                w.put_bytes(b"\"}");
+                w.end_seg(first, false, false, TAG_MS_SET_JSON, false);
+                w.emit_static_seg(ST_MS_SET_CLOSE, true, false, TAG_MS_SET_CLOSE);
+                emitted_tools_settings = true;
+            }
+            w.emit_static_seg(ST_MS_INST_OPEN, true, false, TAG_MS_USER_OPEN);
+            if let Some(slice) = norm_chunks.as_mut_slice().get_mut(msg.chunk_first..msg.chunk_first.saturating_add(msg.chunk_len)) {
+                ms_maybe_put_image_first(slice);
+            }
+            for ci in 0..msg.chunk_len {
+                if let Some(&ch) = norm_chunks.as_slice().get(msg.chunk_first.saturating_add(ci)) {
+                    if ch.kind == MS_CHUNK_TEXT {
+                        let first = w.begin_seg();
+                        ms_emit_chunk_text(ch, coal_buf.as_slice(), false, in_text, &mut w);
+                        w.end_seg(first, false, false, TAG_MS_USER_TEXT, false);
+                    } else if ch.kind == MS_CHUNK_IMAGE {
+                        w.emit_static_seg(ST_MS_IMG, true, false, TAG_MS_USER_IMG);
+                    }
+                }
+            }
+            w.emit_static_seg(ST_MS_INST_CLOSE, true, false, TAG_MS_USER_CLOSE);
+        } else if msg.role == ROLE_ASSISTANT {
+            let is_prefix = is_last && continue_final;
+            let last_ci = msg.chunk_len.saturating_sub(1);
+            for ci in 0..msg.chunk_len {
+                if let Some(&ch) = norm_chunks.as_slice().get(msg.chunk_first.saturating_add(ci)) {
+                    if ch.kind == MS_CHUNK_THINK {
+                        w.emit_static_seg(ST_MS_THINK_OPEN, true, true, TAG_MS_THINK_OPEN);
+                        let first = w.begin_seg();
+                        ms_emit_chunk_text(ch, coal_buf.as_slice(), false, in_text, &mut w);
+                        w.end_seg(first, false, true, TAG_MS_THINK, false);
+                        w.emit_static_seg(ST_MS_THINK_CLOSE, true, true, TAG_MS_THINK_CLOSE);
+                    } else if ch.kind == MS_CHUNK_TEXT {
+                        let strip = is_prefix && ci == last_ci && msg.tc_len == 0;
+                        let first = w.begin_seg();
+                        ms_emit_chunk_text(ch, coal_buf.as_slice(), strip, in_text, &mut w);
+                        w.end_seg(first, false, true, TAG_MS_ASST_TEXT, false);
+                    }
+                }
+            }
+            for ti in 0..msg.tc_len {
+                if let Some(&tc) = norm_tcs.as_slice().get(msg.tc_first.saturating_add(ti)) {
+                    w.emit_static_seg(ST_MS_TOOL_CALLS, true, true, TAG_MS_TC_OPEN);
+                    if tc.name_len > 0 {
+                        let first = w.begin_seg();
+                        w.put_input(tc.name_off, tc.name_len);
+                        w.end_seg(first, false, true, TAG_MS_TC_NAME, false);
+                    }
+                    w.emit_static_seg(ST_MS_ARGS, true, true, TAG_MS_TC_SEP);
+                    let first = w.begin_seg();
+                    ms_emit_tool_args(&t, tc.args_idx, &mut w);
+                    w.end_seg(first, false, true, TAG_MS_TC_ARGS, false);
+                }
+            }
+            if !is_prefix { w.emit_static_seg(ST_MS_EOS, true, true, TAG_MS_EOS); }
+        } else {
+            w.emit_static_seg(ST_MS_TR_OPEN, true, false, TAG_MS_TOOL_OPEN);
+            if let Some(slice) = norm_chunks.as_mut_slice().get_mut(msg.chunk_first..msg.chunk_first.saturating_add(msg.chunk_len)) {
+                ms_maybe_put_image_first(slice);
+            }
+            for ci in 0..msg.chunk_len {
+                if let Some(&ch) = norm_chunks.as_slice().get(msg.chunk_first.saturating_add(ci)) {
+                    if ch.kind == MS_CHUNK_TEXT {
+                        let first = w.begin_seg();
+                        ms_emit_chunk_text(ch, coal_buf.as_slice(), false, in_text, &mut w);
+                        w.end_seg(first, false, false, TAG_MS_TOOL_TEXT, false);
+                    } else if ch.kind == MS_CHUNK_IMAGE {
+                        w.emit_static_seg(ST_MS_IMG, true, false, TAG_MS_TOOL_IMG);
+                    }
+                }
+            }
+            w.emit_static_seg(ST_MS_TR_CLOSE, true, false, TAG_MS_TOOL_CLOSE);
+        }
+    }
+
+    w.flush_run();
+    res.n_segs = w.n_segs; res.n_pieces = w.n_pieces; res.n_text = w.n_text;
+    res.err = chat_err(CE_OK, 0);
+}

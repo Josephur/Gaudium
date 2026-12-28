@@ -30,16 +30,21 @@ const LIMIT: f64 = 3.0;
 const MEASURED: [(u64, u64, f64, &str); 4] = [
     (35, 1536, 0.1, "plain text"),
     (42, 2560, 1.1, "plain text"),
-    (48, 3840, 9.9, "plain text; 0.5 % on replies in the chat template"),
+    (48, 3840, 9.9, "plain text"),
     (60, 5376, 1.2, "prose in its chat template behind 30,000 tokens (plain text not measured)"),
 ];
 
+/// What was measured in chat use on the size that is above [`LIMIT`] on plain text
+/// (`docs/measurements/gemma4-direct-fp8`, `docs/measurements/fp8-tasks`).
+const CHAT_12B: &str = "On replies in the chat template it is 0.5 % above, and on 1,910 chat tasks FP8 scored 99.72 % of BF16's score (95 % range 99.01 to 100.44 %)";
+
 /// What a load with FP8 matrices says about their measured quality.
-// TODO(rusty-bends-overhaul): an FP8 load above LIMIT, or never measured, always recommends BF16.
+// TODO(rusty-bends-overhaul): an FP8 load above LIMIT always warns and recommends BF16 for the text it is
+// above it on, and one never measured recommends BF16 for everything.
 pub(super) fn quality_note(spec: &ModelSpec) -> Option<String> {
     spec.fp8_weights.then(|| match MEASURED.iter().find(|m| (m.0, m.1) == (spec.n_layers, spec.hidden)) {
         Some((_, _, above, text)) if *above > LIMIT => format!(
-            "WARNING: FP8 weights are below our accuracy limit on this model, BF16 is recommended: perplexity is {above} % above BF16's on {text} (limit {LIMIT} %)"
+            "WARNING: FP8 weights miss our accuracy limit on {text} with this model, BF16 is recommended for it: perplexity there is {above} % above BF16's (limit {LIMIT} %). {CHAT_12B}"
         ),
         Some((_, _, above, text)) => format!("FP8 weights: perplexity is {above} % above BF16's on {text}, within our limit of {LIMIT} %"),
         None => "FP8 weights: accuracy not measured on this model, BF16 is recommended".into(),
@@ -138,14 +143,18 @@ mod tests {
     use crate::engine::gemma4::tests::{b12, b31, e2b, e4b};
 
     #[test]
-    fn an_fp8_load_below_the_limit_recommends_bf16() {
+    fn an_fp8_load_that_misses_the_limit_recommends_bf16_for_that_text() {
         let note = |mut spec: ModelSpec| {
             assert_eq!(quality_note(&spec), None, "BF16 says nothing");
             spec.fp8_weights = true;
             quality_note(&spec).unwrap()
         };
         let text = note(b12());
-        assert!(text.contains("below our accuracy limit") && text.contains("BF16 is recommended") && text.contains("9.9 %"), "{text}");
+        assert_eq!(text, "WARNING: FP8 weights miss our accuracy limit on plain text with this model, BF16 is recommended for it: \
+            perplexity there is 9.9 % above BF16's (limit 3 %). On replies in the chat template it is 0.5 % above, and on 1,910 chat tasks \
+            FP8 scored 99.72 % of BF16's score (95 % range 99.01 to 100.44 %)");
+        // (the sentence on chat use is that of the only size above the limit)
+        assert_eq!(MEASURED.iter().filter(|m| m.2 > LIMIT).map(|m| (m.0, m.1)).collect::<Vec<_>>(), [(b12().n_layers, b12().hidden)]);
         for spec in [e2b(), e4b(), b31()] {
             let text = note(spec);
             assert!(text.contains("within our limit") && !text.contains("recommended"), "{text}");

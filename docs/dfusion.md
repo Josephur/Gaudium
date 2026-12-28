@@ -632,7 +632,7 @@ verifier. It does not need its own training loop.
    its own bounds checks and adapter to the shared examples.
 3. Pin one head for the request. Preserve the verified anchor and hand off
    any replacement proposals before their verifier launch. Keep the ordinary
-   pipeline when only observing. See the [Direct worker](../gaudium/src/engine/qwen4/direct/worker/fusion.rs)
+   pipeline when only observing. See the [Direct worker](../gaudium/src/engine/direct_worker/fusion.rs)
    and [Muse Glimmer verifier](../gaudium/src/engine/muse_glimmer/direct/fusion.rs).
 4. Report the committed prefix and the first teacher correction once. Discard
    guesses after a wrong predecessor. Check short replies, cancellation, a

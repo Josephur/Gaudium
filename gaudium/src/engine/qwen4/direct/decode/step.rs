@@ -17,7 +17,7 @@ pub(in crate::engine::qwen4::direct) fn admit(prompt: &[i32], p: &GenParams) -> 
     admit_at(prompt, p, KV_CHUNK)
 }
 
-pub(in crate::engine::qwen4::direct) fn admit_at(prompt: &[i32], p: &GenParams, limit: u64) -> Reply<SequenceBudget> {
+pub(in crate::engine) fn admit_at(prompt: &[i32], p: &GenParams, limit: u64) -> Reply<SequenceBudget> {
     if prompt.is_empty()
         || !prompt
             .iter()

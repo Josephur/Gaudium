@@ -36,7 +36,7 @@ pub(super) fn parse(val: &JsonValue, own: &SamplerDefaults) -> Result<Sampling, 
         temperature: number("temperature", "0 (greedy) or between 3e-39 and 3.4e38", temperature_taken)?.unwrap_or(own.temperature),
         top_k: whole("top_k")?.unwrap_or(own.top_k),
         top_p: share("top_p")?.unwrap_or(own.top_p),
-        min_p: share("min_p")?.unwrap_or(0.0),
+        min_p: share("min_p")?.unwrap_or(own.min_p),
         seed: whole("seed")?,
     })
 }
@@ -47,7 +47,7 @@ mod tests {
     use crate::engine::{qwen4::direct::validate_sampler, GenParams};
     use crate::json::parse_json;
 
-    const OWN: SamplerDefaults = SamplerDefaults { temperature: 0.7, top_k: 20, top_p: 0.8 };
+    const OWN: SamplerDefaults = SamplerDefaults { temperature: 0.7, top_k: 20, top_p: 0.8, min_p: 0.0 };
 
     fn of(body: &str) -> Result<Sampling, String> {
         parse(&parse_json(body).unwrap(), &OWN)
@@ -88,6 +88,20 @@ mod tests {
         assert_eq!(of("{}"), Ok(Sampling { temperature: 0.7, top_k: 20, top_p: 0.8, min_p: 0.0, seed: None }));
         let all = of(r#"{"temperature":2,"top_k":0,"top_p":1,"min_p":0,"seed":3.0}"#);
         assert_eq!(all, Ok(Sampling { temperature: 2.0, top_k: 0, top_p: 1.0, min_p: 0.0, seed: Some(3) }));
+        // Non-zero family min_p (e.g. NemoChonk) applies when omitted and is overridden by explicit 0.0 or custom value.
+        let nc = SamplerDefaults { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.005 };
+        assert_eq!(
+            parse(&parse_json("{}").unwrap(), &nc),
+            Ok(Sampling { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.005, seed: None })
+        );
+        assert_eq!(
+            parse(&parse_json(r#"{"min_p":0.0,"temperature":0}"#).unwrap(), &nc),
+            Ok(Sampling { temperature: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, seed: None })
+        );
+        assert_eq!(
+            parse(&parse_json(r#"{"min_p":0.05,"top_k":40}"#).unwrap(), &nc),
+            Ok(Sampling { temperature: 1.0, top_k: 40, top_p: 1.0, min_p: 0.05, seed: None })
+        );
     }
 
     /// Refused is what the engines' own check refuses, and a number that is none.

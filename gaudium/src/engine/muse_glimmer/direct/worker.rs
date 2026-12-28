@@ -111,24 +111,20 @@ use crate::engine::direct_feed::{Feed, Launch};
 use crate::engine::direct_image::ImageLimits;
 use crate::{
     engine::insight::direct::link as taps,
-    engine::qwen3::{
-        prefix_cache::PrefixStats,
-        spec::{SpecConfig, SpecMethod},
-    },
-    engine::{
-        EngineConfig, GenEngine, GenParams, GenReport,
-    },
+    engine::{EngineConfig, GenEngine, GenParams, GenReport},
     model_spec::ModelSpec,
     nic::insight::InsightTap,
     verified::VisDevice,
     vision::{preprocess::PreparedImage, VisionReport, VisionSpec},
 };
+use crate::engine::shared::prefix_cache::PrefixStats;
+use crate::engine::shared::spec::{SpecConfig, SpecMethod};
 use std::{
     fs::File,
     io::{self, BufRead, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -188,12 +184,13 @@ const VERIFYING: u8 = 30;
 const STEER_DOSE: u8 = 31;
 const STEER_AUTO: u8 = 32;
 const STEER_VERDICT: u8 = 33;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERI");
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERJ");
 /// Longest error text a DFusion refusal may carry.
 const MAX_FAIL_TEXT: usize = 1024;
 const H6_PATH: &str = "/proc/self/fd/1";
 
 use crate::engine::direct_wire::{bad, Link};
+use crate::engine::multi_card::{relay, seat, Together};
 
 impl Link {
     /// The next frame's tag, or `None` when none arrived within `timeout` (behind the look of a
@@ -372,6 +369,9 @@ impl Link {
         self.tag(p.reuse().word())?;
         self.send_width(p.spec_k)?;
         self.send_width(p.force_draft_k)?;
+        for word in Together::words(p.together) {
+            self.send_u64(word)?;
+        }
         match pace {
             Some(pace) => {
                 self.tag(1)?;
@@ -393,6 +393,8 @@ impl Link {
         p.set_reuse(self.code()?)?;
         p.spec_k = self.recv_width()?;
         p.force_draft_k = self.recv_width()?;
+        let who = [self.recv_u64()?, self.recv_u64()?];
+        p.together = Together::of_words(who).map_err(bad)?;
         if !flag(self.code()?)? {
             return Ok(None);
         }
@@ -450,6 +452,8 @@ struct Proxy {
     teardown: Teardown,
     broken: bool,
     repeats: Repeats,
+    /// It meets the workers of the alias's other cards to read prompts.
+    together: bool,
 }
 
 /// How this engine names itself in the live numbers.
@@ -513,7 +517,7 @@ pub(crate) fn start_with_grant(
     let h6_file = File::open(h6).map_err(|e| format!("open Direct H6: {e}"))?;
     let (parent, socket) = UnixStream::pair().map_err(|e| e.to_string())?;
     let link = Link::new(parent).map_err(|e| e.to_string())?;
-    let mut cmd = Command::new("/proc/self/exe");
+    let mut cmd = seat::program(cfg)?;
     // A worker that is given the staged NIC profile opens through it, taps
     // or none, and verifies it against its own environment before the card
     // is opened.
@@ -521,8 +525,12 @@ pub(crate) fn start_with_grant(
         Some(profile) => direct_owner::profile_environment(&mut cmd, profile),
         None => direct_owner::stock_environment(&mut cmd)?,
     }
+    let together = cfg.card_at.is_some() && plan.is_none() && steer.is_none() && !matches!(mode, Mode::Seed);
+    if together {
+        seat::meet(&mut cmd, cfg);
+    }
     let open = direct_owner::configure(&mut cmd, grant)?;
-    crate::engine::direct_host::tell(&mut cmd, cfg.host_cache.as_ref(), 0);
+    crate::engine::direct_host::tell(&mut cmd, cfg.host_cache.as_ref(), 0, cfg.beside());
     if cfg.load_stop.asked() {
         return Err(crate::engine::direct_load::STOPPED.into());
     }
@@ -532,7 +540,7 @@ pub(crate) fn start_with_grant(
         .stdout(Stdio::from(h6_file))
         .spawn()
         .map_err(|e| format!("spawn Muse Glimmer Direct worker: {e}"))?;
-    crate::engine::direct_left::started(child.id());
+    crate::engine::direct_left::started(child.id(), std::os::fd::AsFd::as_fd(link.read.get_ref()));
     drop(cmd);
     let teardown: Teardown = cfg.teardown_err.clone().unwrap_or_default();
     let vision_spec = super::engine::image_spec(cfg, &spec);
@@ -555,6 +563,7 @@ pub(crate) fn start_with_grant(
         teardown,
         broken: false,
         repeats: Repeats::of_server(),
+        together,
     };
     let init = (|| -> io::Result<Reply<()>> {
         proxy.link.tag(open)?;
@@ -1040,7 +1049,7 @@ impl GenEngine for Proxy {
     fn spec(&self) -> &ModelSpec {
         &self.spec
     }
-    fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
+    fn spec_info(&self) -> Option<crate::engine::shared::spec::SpecInfo> {
         self.mode.info(self.drafter)
     }
     fn vision_spec(&self) -> Option<&VisionSpec> {
@@ -1063,6 +1072,9 @@ impl GenEngine for Proxy {
     }
     fn last_vision_report(&self) -> Option<VisionReport> {
         self.vision.clone()
+    }
+    fn reads_together(&self) -> Option<usize> {
+        self.together.then_some(relay::LEAST)
     }
     fn is_poisoned(&self) -> bool {
         self.broken
@@ -1762,6 +1774,7 @@ mod tests {
         let p = GenParams {
             non_speculative: true,
             spec_k: Some(15),
+            together: Some(Together { home: 3, goes_on: true, number: 7 }),
             ..Default::default()
         };
         let pace = Pace {
@@ -1776,9 +1789,11 @@ mod tests {
         assert_eq!(b.recv_controls(&mut got).unwrap(), Some(pace));
         assert!(got.non_speculative);
         assert_eq!((got.spec_k, got.force_draft_k), (Some(15), None));
+        assert_eq!(got.together, p.together);
         let mut got = GenParams::default();
         assert_eq!(b.recv_controls(&mut got).unwrap(), None);
-        assert!(!got.non_speculative && got.spec_k.is_none());
+        assert!(!got.non_speculative && got.spec_k.is_none() && got.together.is_none());
+        assert!(Together::of_words([20, 0]).is_err());
 
         let ids: [i32; BLOCK] = std::array::from_fn(|i| 100 + i as i32);
         let calls = [

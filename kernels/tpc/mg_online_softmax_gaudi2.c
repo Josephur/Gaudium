@@ -56,6 +56,7 @@ void main(
         const int hi = p0 + t + 1;
 
         if (cs >= hi) {
+            #pragma unroll 8
             for (int k = 0; k < half_nvec; k += 2) {
                 v_bf16_st_tnsr(((int5){k << 6, row, g, 0, 0}), probs0, zb);
                 v_bf16_st_tnsr(((int5){k << 6, row, g, 0, 0}), probs1, zb);
@@ -69,6 +70,7 @@ void main(
         if (local_hi >= L) {
             // Pass 1: max
             float64 m = -1e30f;
+            #pragma unroll 4
             for (int k = 0; k < nvec; ++k) {
                 const float64 x = v_f32_ld_tnsr_b(((int5){k << 6, row, g, 0, 0}), scores) * scale;
                 m = v_f32_max_b(m, x);
@@ -77,6 +79,7 @@ void main(
 
             // Pass 2: single EXPD pass — accumulate sum AND store unnormalized probs0/probs1
             float64 sum = 0.0f;
+            #pragma unroll 4
             for (int k = 0; k < half_nvec; k += 2) {
                 float128 pr;
                 const float64 x1 = v_f32_ld_tnsr_b(((int5){k << 6, row, g, 0, 0}), scores) * scale;
@@ -86,6 +89,7 @@ void main(
                 sum = sum + pr.v1 + pr.v2;
                 v_bf16_st_tnsr(((int5){k << 6, row, g, 0, 0}), probs0, v_convert_f32_to_bf16_all_b(pr));
             }
+            #pragma unroll 4
             for (int k = 0; k < half_nvec; k += 2) {
                 float128 pr;
                 const int kk = k + half_nvec;
@@ -106,6 +110,7 @@ void main(
 
             // Pass 1: max over active vectors only
             float64 m = -1e30f;
+            #pragma unroll 8
             for (int k = 0; k < active_nvec; ++k) {
                 const int j0 = k << 6;
                 const int64 jv = lane + j0;
@@ -117,29 +122,30 @@ void main(
 
             // Pass 2: single EXPD pass over active vectors + zero-fill masked tail
             float64 sum = 0.0f;
+            #pragma unroll 4
             for (int k = 0; k < p0_end; k += 2) {
                 float128 pr;
                 {
                     const int j0 = k << 6;
                     const int64 jv = lane + j0;
                     const float64 x = v_f32_ld_tnsr_b(((int5){j0, row, g, 0, 0}), scores) * scale;
-                    const float64 v = v_f32_sel_less_i32_b(jv, local_hi, x, -1e30f);
-                    pr.v1 = v_f32_sel_less_i32_b(jv, local_hi, EXPD(v - m), 0.0f);
+                    pr.v1 = v_f32_sel_less_i32_b(jv, local_hi, EXPD(x - m), 0.0f);
                 }
                 {
                     const int j0 = (k + 1) << 6;
                     const int64 jv = lane + j0;
                     const float64 x = v_f32_ld_tnsr_b(((int5){j0, row, g, 0, 0}), scores) * scale;
-                    const float64 v = v_f32_sel_less_i32_b(jv, local_hi, x, -1e30f);
-                    pr.v2 = v_f32_sel_less_i32_b(jv, local_hi, EXPD(v - m), 0.0f);
+                    pr.v2 = v_f32_sel_less_i32_b(jv, local_hi, EXPD(x - m), 0.0f);
                 }
                 sum = sum + pr.v1 + pr.v2;
                 v_bf16_st_tnsr(((int5){k << 6, row, g, 0, 0}), probs0, v_convert_f32_to_bf16_all_b(pr));
             }
+            #pragma unroll 4
             for (int k = p0_end; k < half_nvec; k += 2) {
                 v_bf16_st_tnsr(((int5){k << 6, row, g, 0, 0}), probs0, zb);
             }
             const int p1_end = (active_even > half_nvec) ? (active_even - half_nvec) : 0;
+            #pragma unroll 4
             for (int k = 0; k < p1_end; k += 2) {
                 float128 pr;
                 const int kk = k + half_nvec;
@@ -147,19 +153,18 @@ void main(
                     const int j0 = kk << 6;
                     const int64 jv = lane + j0;
                     const float64 x = v_f32_ld_tnsr_b(((int5){j0, row, g, 0, 0}), scores) * scale;
-                    const float64 v = v_f32_sel_less_i32_b(jv, local_hi, x, -1e30f);
-                    pr.v1 = v_f32_sel_less_i32_b(jv, local_hi, EXPD(v - m), 0.0f);
+                    pr.v1 = v_f32_sel_less_i32_b(jv, local_hi, EXPD(x - m), 0.0f);
                 }
                 {
                     const int j0 = (kk + 1) << 6;
                     const int64 jv = lane + j0;
                     const float64 x = v_f32_ld_tnsr_b(((int5){j0, row, g, 0, 0}), scores) * scale;
-                    const float64 v = v_f32_sel_less_i32_b(jv, local_hi, x, -1e30f);
-                    pr.v2 = v_f32_sel_less_i32_b(jv, local_hi, EXPD(v - m), 0.0f);
+                    pr.v2 = v_f32_sel_less_i32_b(jv, local_hi, EXPD(x - m), 0.0f);
                 }
                 sum = sum + pr.v1 + pr.v2;
                 v_bf16_st_tnsr(((int5){k << 6, row, g, 0, 0}), probs1, v_convert_f32_to_bf16_all_b(pr));
             }
+            #pragma unroll 4
             for (int k = p1_end; k < half_nvec; k += 2) {
                 v_bf16_st_tnsr(((int5){k << 6, row, g, 0, 0}), probs1, zb);
             }

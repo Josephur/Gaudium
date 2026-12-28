@@ -1,0 +1,125 @@
+//! The parts of the server (`gaudium/src/server`) that work through text it did not write: a model's chat template and
+//! the reply of a model. Each gives places in the text and what they are; the Rust side builds its own types and
+//! messages from them. Nothing recurses: what nests in a text lies on a list of its own, with a bound.
+#![dialect(Rust)]
+
+mod jinja_behind;
+mod jinja_expr;
+mod jinja_items;
+mod jinja_lex;
+mod jinja_parse;
+mod outparse_calls;
+mod outparse_stop;
+mod outparse_tags;
+
+/// A place in a text.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub(crate) at: usize,
+    pub(crate) n: usize,
+}
+
+/// What lies there, as far as the text has it.
+#[inline(always)]
+pub(crate) fn cut(text: &[u8], at: usize, n: usize) -> &[u8] {
+    text.get(at..).unwrap_or(&[]).get(..n).unwrap_or(&[])
+}
+
+/// What is left behind `at`.
+#[inline(always)]
+pub(crate) fn from(text: &[u8], at: usize) -> &[u8] {
+    text.get(at..).unwrap_or(&[])
+}
+
+#[inline(always)]
+pub(crate) fn is_ws(c: u8) -> bool {
+    matches!(c, b' ' | b'\n' | b'\r' | b'\t')
+}
+
+/// The byte before `end`, or 0.
+#[inline(always)]
+pub(crate) fn before(text: &[u8], end: usize) -> u8 {
+    if end > 0 && end <= text.len() { text[end - 1] } else { 0 }
+}
+
+/// How many bytes of white space a text begins with.
+#[inline(always)]
+pub(crate) fn blanks(text: &[u8]) -> usize {
+    let mut n = 0;
+    while n < text.len() && is_ws(text[n]) {
+        n += 1;
+    }
+    n
+}
+
+/// Bytes that are looked at together where a text is long.
+pub(crate) const BLOCK: usize = 8;
+const ONES: u64 = 0x0101_0101_0101_0101;
+const TOPS: u64 = 0x8080_8080_8080_8080;
+
+/// Not 0 if one of these eight bytes is `c`, which `same` has eight times.
+#[inline(always)]
+fn hit(b: &[u8; 8], same: u64) -> u64 {
+    let x = u64::from_le_bytes(*b) ^ same;
+    x.wrapping_sub(ONES) & !x & TOPS
+}
+
+/// Goes on from `i` over blocks without the byte `c`. What is left begins with a block that has it, or is short.
+// TODO(rusty-bends-overhaul): no byte that is passed is `c`.
+#[inline(always)]
+pub(crate) fn pass(text: &[u8], i: usize, c: u8) -> usize {
+    let same = (c as u64).wrapping_mul(ONES);
+    let mut passed = 0usize;
+    let mut rest = from(text, i);
+    while let Some((four, more)) = rest.split_first_chunk::<32>() {
+        let (a, b) = four.split_at(16);
+        let (Some((a, b)), Some((c, d))) = (halves(a), halves(b)) else { break };
+        if hit(a, same) | hit(b, same) | hit(c, same) | hit(d, same) != 0 {
+            break;
+        }
+        passed = passed.saturating_add(32);
+        rest = more;
+    }
+    while let Some((block, more)) = rest.split_first_chunk::<BLOCK>() {
+        if hit(block, same) != 0 {
+            break;
+        }
+        passed = passed.saturating_add(BLOCK);
+        rest = more;
+    }
+    i.saturating_add(passed)
+}
+
+#[inline(always)]
+fn halves(b: &[u8]) -> Option<(&[u8; 8], &[u8; 8])> {
+    let (a, rest) = b.split_first_chunk::<8>()?;
+    Some((a, rest.split_first_chunk::<8>()?.0))
+}
+
+/// Where a byte is first.
+#[inline(always)]
+pub(crate) fn place(text: &[u8], c: u8) -> Option<usize> {
+    let mut i = if text.len() >= BLOCK { pass(text, 0, c) } else { 0 };
+    while i < text.len() {
+        if text[i] == c {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Where a word is first, which is not empty.
+#[inline(always)]
+pub(crate) fn find(text: &[u8], word: &[u8]) -> Option<usize> {
+    let &first = word.first()?;
+    let mut i = 0usize;
+    loop {
+        i = i.saturating_add(place(from(text, i), first)?);
+        if from(text, i).starts_with(word) {
+            return Some(i);
+        }
+        i = i.saturating_add(1);
+    }
+}

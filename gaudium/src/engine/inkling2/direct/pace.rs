@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::{engine::qwen3::spec::WidthPolicy, tree::TreeCost};
+use crate::tree::TreeCost;
+use crate::engine::shared::spec::WidthPolicy;
 
 /// What the steps of a load took, by their shape: `n` lanes, the context chunks and the rows of each;
 /// and how many there were, with their milliseconds.

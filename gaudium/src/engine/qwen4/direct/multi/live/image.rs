@@ -2,14 +2,8 @@
 //! from behind the token table ([`placed`]). PLE still sees the pad IDs.
 use super::*;
 use crate::engine::qwen4::direct::decode::PickRejected;
-use crate::engine::{
-    direct_vit::{
-        qwen_vl::{lane_inputs, Early, Encoder, Fault, QwenVision},
-        Hold, Workspace,
-    },
-    qwen3::direct::image::{Images, Pictures},
-    EngineConfig,
-};
+use crate::engine::{direct_vit::{qwen_vl::{lane_inputs, Early, Encoder, Fault, QwenVision}, Hold, Workspace}, EngineConfig};
+use crate::engine::shared::image_rows::{Images, Pictures};
 use crate::vision::{
     kept::KeptImages,
     mrope::layout_prompt,
@@ -87,12 +81,12 @@ impl Tower {
 
     /// The image runs of a request as the prefix table compares them (where each image sits in
     /// the prompt, its grid and its pixels), before anything is encoded.
-    pub(super) fn image_ids(&self, prompt: &[i32], images: &[PreparedImage]) -> Result<Vec<crate::engine::qwen3::prefix_cache::ImageId>> {
+    pub(super) fn image_ids(&self, prompt: &[i32], images: &[PreparedImage]) -> Result<Vec<crate::engine::shared::prefix_cache::ImageId>> {
         if images.is_empty() {
             return Ok(Vec::new());
         }
         let grids: Vec<_> = images.iter().map(|img| (img.grid_h, img.grid_w)).collect();
         let layout = layout_prompt(prompt, &grids, &self.spec).map_err(PickRejected)?;
-        Ok(crate::engine::qwen3::prefix_cache::image_ids(images, &layout))
+        Ok(crate::engine::shared::prefix_cache::image_ids(images, &layout))
     }
 }

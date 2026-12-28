@@ -17,27 +17,27 @@ pub(crate) type Object = (&'static str, [u8; 48]);
 
 pub(crate) const CONV: Object = (
     "df_conv_gaudi2.o",
-    pin("ba586edf02547e9146d3e0b22e87361be18a1dda88ee61a8d8d974f9da98039ff6208e42ac7e7e96b1a5e383cf06930b"),
+    pin("ad1efb12bcdccd91aec26c3e52803586ed1d44d8fbe96b5db8f541830657914aa31b15c769aab36183c84d44b2893187"),
 );
 /// `-DBLOCKS`: the second tap of the convolution is absent at every block's first row, so the
 /// blocks of several lanes stacked in one launch never leak into each other.
 pub(crate) const CONVB: Object = (
     "df_convb_gaudi2.o",
-    pin("746c00f1c3202337049aab6d414c8b8bbdb8b256dd43a2e45da340de2a1c200f9229210580237683d3ceba4ae8dcfcc5"),
+    pin("63b5d20d5ec83eeee22fb03c43d3e07bd70da7bbea2d0688170197b7daf7cd59db2963ba3d36d3bc748261ca993405f0"),
 );
 /// 32 query heads over 8 of keys and values.
 pub(crate) const ATTN_PREP: Object = (
     "df_attn_prep_gaudi2.o",
-    pin("99ed7852bf1900f10836d191d37f854fb8d948df4ebb89bbc15b2b67370ef8d431ba54881bb53199a0bc0e8be22e39e0"),
+    pin("5a3167d1559769f45ebcd3bfaa6b0a004883476e675d18ebe4f394b3b8d52ba08b2e60e99347cd9ba3e61b67f8af0874"),
 );
 /// 16 query heads over 2.
 pub(crate) const ATTN_PREP_G2Q8: Object = (
     "df_attn_prep_g2q8_gaudi2.o",
-    pin("beb4f4342fcd2b48fdbfdd3297d73fbaed5dc06c1df66bee1ad28a24f874032ae7afa9fdfe02dd29e7ccb359659fb2b1"),
+    pin("b27a04314c73e611df10d0b7249d8e2a75ac552341cccea064b76da66322b45fc7952666cd2246887be6ea067c16cd65"),
 );
 pub(crate) const CTX: Object = (
     "df_ctx_gaudi2.o",
-    pin("2c544ef32307d00f474bfa1955571d6f0949beb60ca81d2e1b5e978746bd50a3b6b1b67a0d54d7e8f581cf4c8253faf2"),
+    pin("47732aaf3d9c81d8cb0c51122b88f22e629f279cba33cc00161e02e7180056ad99a3262fd6efcddf3d715508c9de6c32"),
 );
 pub(crate) const CTX_RING: Object = (
     "ds_ctxr_gaudi2.o",
@@ -64,12 +64,12 @@ pub(crate) const SOFTMAX_BOTH_RING: Object = (
 /// 32 query heads over 8 of keys and values.
 pub(crate) const POST: Object = (
     "df_post_gaudi2.o",
-    pin("6bbd2afc23d057ba31f99c2373fbfa6f5c6fa35dcbb81b90d140be17a2b565ee716c196d0ebfc96d0440ccb7b611d5e5"),
+    pin("9f9689246e94bf31d6f7b34a52ef088490dc0e28b54d933477d1e6e9d0d4f62b78d47069e657aec1f8c2295226c69257"),
 );
 /// 16 query heads over 2.
 pub(crate) const POST_G2Q8: Object = (
     "df_post_g2q8_gaudi2.o",
-    pin("2f1b8cc6c4b1b6fce03b9ddf9e0124f2c5d76dca04f9957982ecdff03e2349c8fa6daa900720b039b71f36d3bc129172"),
+    pin("5af682114ef4c58c3a402a48d16c123a8e3e53dd7ae5918b6d1cba82c37673fb7fbd505042ca0339b8099f8b0801d3b2"),
 );
 pub(crate) const TOPK1: Object = ("df_topk1_gaudi2.o", super::direct_select::TOPK1_PIN);
 pub(crate) const TOPK2: Object = ("df_topk2_gaudi2.o", super::direct_select::TOPK2_PIN);
@@ -80,16 +80,16 @@ pub(crate) const WALK: Object = (
 );
 pub(crate) const IDS: Object = (
     "df_ids_gaudi2.o",
-    pin("943dbaafa851ec38a2a43bedd089f8da37c950cb40222cd5be5976bb573588d827cafcccb3a66a2a5970f809313340f3"),
+    pin("1b78892893d5d673c0503831960f6225dec899fe646afe9789887df824180935f8e87021de1d2091e889199dcea7e8c4"),
 );
 pub(crate) const NEXT: Object = (
     "df_next_gaudi2.o",
-    pin("c5156e9ee59fe3375671b27c9a3c5da76dd976403a54d3b3680bd3803ae5ea34e4dc4e91e9112cd7dd487748ec906391"),
+    pin("f7c367fb03cf41b80e27a4a4c310ca4cd682f6fb84c772549d4ba79d042a4d3828001a972822437d6370050aaebb11e0"),
 );
 /// The coefficients of a convolution as FP32 (a plain cast, flat).
 pub(crate) const CAST: Object = (
     "direct_df_cast_gaudi2.o",
-    pin("5540fba62054fd1f16cd7fb8cc03d27d6f343749d32861dbf925220a96903fa8b2a03fdb884beb786b6f47c099735e6f"),
+    pin("bfd1f2116e8e7d590637b1cddd1be6ff2905247b831f69aa0173bb1937e582cf2f69d7fd50039e4a2794dc8ac7bde079"),
 );
 
 /// How one of the drafter's kernels runs on its node.

@@ -31,6 +31,7 @@ const MARGIN: f64 = 0.005;
 pub(super) enum PromptFormat {
     Default,
     Qwen4,
+    Mistral(Option<crate::tokenizer::tekken::TekkenMeta>),
     Template {
         template: Box<crate::server::OneTurnTemplate>,
         exam_tokens: u64,
@@ -43,10 +44,13 @@ impl PromptFormat {
         family: crate::model_spec::ModelFamily,
     ) -> Result<Self, String> {
         use crate::model_spec::ModelFamily;
+        let text = crate::model_text::ModelText::open(dir)?;
+        if text.uses_tekken_protocol() {
+            return Ok(Self::Mistral(text.tekken_meta().transpose()?));
+        }
         if !matches!(family, ModelFamily::Qwen4Moe | ModelFamily::MuseGlimmer) {
             return Ok(Self::Default);
         }
-        let text = crate::model_text::ModelText::open(dir)?;
         if text.uses_qwen4_protocol() {
             return Ok(Self::Qwen4);
         }
@@ -63,6 +67,9 @@ impl PromptFormat {
     pub(super) fn encode(&self, tok: &Tokenizer, text: &str) -> Result<Vec<i32>, String> {
         match self {
             Self::Qwen4 => crate::model_text::encode_qwen4_one_turn(tok, text, None, false),
+            Self::Mistral(meta) => {
+                crate::model_text::encode_mistral_one_turn(tok, text, None, Some("low"), meta.as_ref())
+            }
             Self::Template { template, .. } => {
                 let prompt = template.render_effort(text, None, Some(template.brief_effort()))?;
                 Ok(tok.encode(&prompt, true))

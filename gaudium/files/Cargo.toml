@@ -1,0 +1,15 @@
+[package]
+name = "gaudium-files"
+version = "0.0.3"
+edition = "2021"
+license = "MIT"
+description = "JSON, base64 and the safetensors header"
+
+[features]
+default = []
+rattle = ["dep:gaudium-rattle", "gaudium-both/rattle"]
+rattle-trial = ["rattle", "gaudium-both/rattle-trial"]
+
+[dependencies]
+gaudium-both = { path = "../both" }
+gaudium-rattle = { path = "../rattle", optional = true }

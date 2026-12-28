@@ -39,9 +39,9 @@ pub(crate) const RANK: u32 = 256;
 /// Default vocabulary chunk count for `df_topk1` / `df_topk2` (<= 32 keeps `df_topk2` in registers).
 pub(crate) const DEFAULT_CHUNKS: u32 = 32;
 
-pub(crate) const TOPK1_PIN: [u8; 48] = pin("1ab33abc82b2424e0702c39621a2b144ddd035a585a9cda2a0b210b53b92cae8f074de096468dca87bb6d0071a8aaab8");
+pub(crate) const TOPK1_PIN: [u8; 48] = pin("07ad32c9c88f3ba6258938158ac08f1fed130738475ef0fade98792d5a64ac3d1879f9d7ff7b82802e7a1a1afc815888");
 pub(crate) const TOPK2_PIN: [u8; 48] = pin("90f44fd35632e484f7dd21726d99d60445e0f754c1ac80ca64346124a58bc2e040ed2aa63c15180c7e3a31c3f4ee9ca7");
-pub(crate) const SCORE_PIN: [u8; 48] = pin("e42ffc994401261e43c96efd57139a310d705a221f539c91d06477be6a430c66364a3db0ba4d9e9e159e0d4b31d653da");
+pub(crate) const SCORE_PIN: [u8; 48] = pin("58db525cb51d13d7343842afe631b9ce859f20e452ec557f801d6dfe1b4a26e939eedad7c49fecac314362982e98a1e7");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SelectKernel {

@@ -1109,7 +1109,12 @@ impl<P> LaneObserver<P> {
         mut copy: impl FnMut(&mut Option<&mut DagSession>, &P) -> Result<(), String>,
     ) -> Result<(), String> {
         match event {
-            LaneEvent::Begins { lane, prompt, reused, .. } => self.records.begins(lane, prompt, reused),
+            LaneEvent::Begins { lane, prompt, reused, tap, .. } => {
+                self.records.begins(lane, prompt, reused);
+                if let Some(record) = self.records.lanes.get_mut(lane) {
+                    record.run.job = tap.and_then(|t| t.job());
+                }
+            }
             LaneEvent::Runs => {
                 self.generation = self.generation.wrapping_add(1);
                 if let Some(g) = &mut self.gather {

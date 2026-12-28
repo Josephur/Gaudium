@@ -975,21 +975,21 @@ pub(super) fn run_super(
 
 /// The state buffers of recurrent layer `l` (of tiles of `tile` rows) for tile `t` of a super
 /// tile, which starts after `tile_idx - t` whole tiles with the ping-pong parity `parity0`
-/// before it: the tile loop's binding of that tile (`prefix_cache::state_io` at its own index,
+/// before it: the tile loop's binding of that tile (`prefix_slots::state_io` at its own index,
 /// with the parity the tile loop has after `t` tiles), so every tile reads what the one before
 /// it wrote, a kept position's slot included, and the state after the super tile is where the
 /// next tile or decode reads it.
 // TODO(rusty-bends-overhaul): a super tile's state chain is the tile loop's, tile by tile.
 fn super_tile_state(
     st: &GdnLayerState,
-    slots: &[prefix_cache::SlotAddrs],
+    slots: &[prefix_slots::SlotAddrs],
     plan: &prefix_cache::Plan,
     (tile, l): (u64, usize),
     tile_idx: u64,
     t: u64,
     parity0: usize,
-) -> Result<prefix_cache::StateIo, String> {
-    prefix_cache::state_io(st, slots, plan, tile, l, tile_idx, (parity0 + t as usize) % 2)
+) -> Result<prefix_slots::StateIo, String> {
+    prefix_slots::state_io(st, slots, plan, tile, l, tile_idx, (parity0 + t as usize) % 2)
 }
 
 #[cfg(test)]
@@ -999,7 +999,7 @@ mod tests {
     #[test]
     fn the_state_chain_runs_through_a_super_tile_and_its_kept_positions() {
         let st = GdnLayerState { s: [100, 200], s_bytes: 1, cs: [300, 400], cs_bytes: 1 };
-        let slots: Vec<prefix_cache::SlotAddrs> =
+        let slots: Vec<prefix_slots::SlotAddrs> =
             (0..3u64).map(|i| BTreeMap::from([(0usize, (1000 + i, 2000 + i))])).collect();
         const T: u64 = 512;
         // a resumed prefill: its first tile reads slot 1; kept positions after 5 and 6 tiles
@@ -1017,7 +1017,7 @@ mod tests {
                 let mut parity = parity0;
                 let mut lp = Vec::new();
                 for idx in first..first + 7 {
-                    lp.push(prefix_cache::state_io(&st, &slots, plan, T, 0, idx, parity).unwrap());
+                    lp.push(prefix_slots::state_io(&st, &slots, plan, T, 0, idx, parity).unwrap());
                     parity ^= 1;
                 }
                 // a super tile of 4 tiles, then one of 3 (the loop's parity after the first)

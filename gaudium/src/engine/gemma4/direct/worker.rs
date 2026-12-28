@@ -23,13 +23,13 @@ use crate::engine::lane_media::LaneImages;
 use crate::engine::direct_owner::{self, Owner};
 use crate::engine::direct_refusal::settled;
 use crate::engine::direct_prefix::{position_at, stop_row, Snapshots};
-use crate::engine::qwen4::direct::device::Lease;
-use crate::engine::qwen3::prefix_cache::{ImageId, Plan, PrefixStats};
+use crate::engine::shared::lease::Lease;
+use crate::engine::shared::prefix_cache::{ImageId, Plan, PrefixStats};
 use crate::engine::gemma4::audio::{paired_runs, MediaKind, MediaRun};
 use crate::engine::gemma4::spec::G4SpecCfg;
 use crate::engine::direct_handover::Handover;
 use crate::engine::insight::direct::link::Ask;
-use crate::engine::qwen3::spec::SpecStats;
+use crate::engine::shared::spec::SpecStats;
 use crate::engine::{EngineConfig, GenEngine, GenParams, GenReport};
 use crate::live_profile::{part, Phase};
 use crate::vision::{kept::{Kept, KeptImages}, PreparedImage, VisionReport, VisionSpec};
@@ -37,7 +37,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-const PROFILE: WorkerProfile = WorkerProfile {
+pub(crate) const PROFILE: WorkerProfile = WorkerProfile {
     version: u64::from_le_bytes(*b"G4DRAW04"),
     worker_arg: "--g4-direct-worker",
     long_name: "Gemma 4 Direct",
@@ -687,13 +687,14 @@ pub(super) fn open_resident(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) 
     let pictures = lanes.map(|(geo, _)| LaneImages::stage(cfg, &geo.spec));
     let clips = adm.audio.as_ref().zip(lanes).map(|(a, (geo, _))| a.room(geo.spec.token_row()).stage());
     adm.check_host(pictures.into_iter().chain(clips))?;
+    let files = adm.files(cfg)?;
     let owner = Owner::open(&cfg.model_dir, cfg.lanes.max(1) as u32, &adm.report, parent)?;
     let plan = adm.taps.take();
     let tapping = profile.as_deref().map(|profile| Tapping { profile, plan });
     let images = adm.images.as_ref().map(|(geo, z)| (geo.d, *z));
     let draft = adm.draft.iter().map(|(own, sizes)| (own, sizes.clone())).collect();
     let beside = Beside { bytes: adm.beside_bytes(), tapping, images, tower: adm.tower.clone(), hearing: adm.hearing.clone(), draft, fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone(), steer: adm.steer.take(), lanes: adm.kept.lanes.map(|l| (l.0, l.1)) };
-    let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease);
+    let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &files, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease);
     let resident = opened.map_err(|e| {
         owner.live.set_phase("idle", "Gemma 4 Direct load failed");
         format!("Gemma 4 Direct load: {e}")
@@ -766,13 +767,25 @@ pub(super) fn check_prompt(prompt: &[i32], ctx: usize, vocab: usize) -> Reply<Ve
 
 /// [`check_prompt`], and that every draw of the request has settings a sampler takes.
 fn check_request(prompt: &[i32], params: &GenParams, ctx: usize, vocab: usize) -> Reply<Vec<u32>> {
-    crate::engine::qwen4::direct::validate_sampler(params)?;
+    crate::engine::shared::sampling::validate_sampler(params)?;
     check_prompt(prompt, ctx, vocab)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+
+    #[test]
+    fn a_load_reads_every_header_ahead_of_the_grant() {
+        let config = crate::engine::gemma4::tests::b31_config().replacen(r#""hidden_size""#, r#""max_position_embeddings": 262144, "hidden_size""#, 1);
+        crate::engine::direct_load::up_to_the_grant::damaged_headers_end_it(concat!(module_path!(), "::a_load_reads_every_header_ahead_of_the_grant"), &config, |dir| {
+            let mut cfg = EngineConfig::new(dir.into(), "kernels".into());
+            cfg.max_ctx = 8192;
+            super::open_resident(&cfg, Path::new("h6"), None).err().unwrap()
+        });
+    }
 
     #[test]
     fn a_request_no_sampler_draws_for_is_refused_before_the_card() {

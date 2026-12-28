@@ -9,64 +9,86 @@
 #[global_allocator]
 static ALLOCATOR: heap_meter::Meter = heap_meter::Meter;
 
-pub mod verified {
-    #![allow(dead_code, clippy::all)]
-    include!(concat!(env!("OUT_DIR"), "/verified.rs"));
+pub use gaudium_base::{
+    base64, circuit_breaker, fp8, heap_meter, host_clock, hostmem, json, prefix_park, safetensors,
+    signals, tls, tls_cert, verified,
+};
+pub use gaudium_pictures::{audio, image, pdf};
+#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+pub use gaudium_base::panic_guard;
+#[allow(unused_imports)]
+pub(crate) use gaudium_base::{card_meter, logit_row, wide};
+pub use gaudium_card::{live_profile, live_report, mme, synapse};
+
+pub mod media {
+    pub use gaudium_video::*;
+    pub use crate::engine::mem_report::record_vdec_in_mem_report;
 }
 
-pub mod audio;
-pub mod base64;
+/// When a unit test of `gaudium` runs CPU video decoding, `gaudium_video::soft::process`
+/// re-execs `/proc/self/exe --video-decoder`; in a test binary `main` is libtest, so intercept
+/// that flag before `main` and serve the sandboxed decoder loop directly.
+#[cfg(all(test, target_os = "linux"))]
+mod video_decoder_test_entry {
+    #[allow(unsafe_code)]
+    extern "C" fn maybe_serve() {
+        let Ok(cmdline) = std::fs::read("/proc/self/cmdline") else {
+            return;
+        };
+        if cmdline.split(|&b| b == 0).any(|a| a == crate::media::soft::process::ARGUMENT.as_bytes()) {
+            crate::media::soft::process::serve();
+        }
+        #[cfg(all(feature = "rattle-trial", target_arch = "x86_64"))]
+        if let Some(arg) = cmdline.split(|&b| b == 0).nth(1).and_then(|a| std::str::from_utf8(a).ok()) {
+            crate::server::panic_peer(arg);
+        }
+    }
+
+    #[used]
+    #[link_section = ".init_array"]
+    static INIT: extern "C" fn() = maybe_serve;
+}
+
 pub mod cache_ram;
-mod card_meter;
 pub(crate) mod checkpoint_id;
-pub mod circuit_breaker;
 pub mod core;
 pub mod dfusion;
 pub mod engine;
-pub mod fp8;
 pub mod ghost;
 pub mod gguf;
 pub mod grammar;
-pub mod heap_meter;
-pub mod host_clock;
-pub mod hostmem;
-pub mod json;
+pub mod shared_mem;
 pub mod kernels;
-pub mod live_profile;
-pub mod live_report;
-mod logit_row;
 pub mod logprobs;
-pub mod media;
-pub mod mme;
 pub mod model_spec;
 pub mod model_text;
 pub mod moe_cache;
 pub mod nic;
 pub mod observatory;
-pub mod pdf;
-pub mod prefix_park;
 pub mod prompt_store;
 pub mod proto;
-pub mod safetensors;
 pub mod sampler;
 pub mod sampler_penalty;
 pub mod server;
-pub mod signals;
 pub mod steer;
 pub mod weight_patch;
-pub mod synapse;
-pub mod tls;
-pub mod tls_cert;
 pub mod tokenizer;
 pub mod weight_compare;
 pub mod tree;
 pub mod vision;
-mod wide;
+
+static BUILD_COMMIT: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+
+/// Records the commit id baked into the binary (`GAUDIUM_BUILD_COMMIT`). Called once at the
+/// start of `main()` so a new commit or dirty tree does not rebuild the library crate.
+pub fn set_build_commit(commit: Option<&'static str>) {
+    let _ = BUILD_COMMIT.set(commit);
+}
 
 /// The crate version, then the commit the build was given in `GAUDIUM_BUILD_COMMIT`, if any: what
 /// `gaudium --version` prints and the web page shows.
 pub fn version() -> String {
-    version_of(option_env!("GAUDIUM_BUILD_COMMIT"))
+    version_of(BUILD_COMMIT.get().copied().flatten())
 }
 
 fn version_of(commit: Option<&str>) -> String {

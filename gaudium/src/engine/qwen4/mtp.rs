@@ -42,9 +42,10 @@ use crate::core::qwen4::{
 use crate::engine::fp8_pack::ExtPacker;
 use crate::engine::moe::{append_moe_sublayer, MOE_GROUP_ROWS};
 use crate::engine::packer::WeightPacker;
-use crate::engine::qwen3::spec::dspine::{cat_slot_cols, packed_rows, split_slot_cols};
-use crate::engine::qwen3::spec::mtp::draft_vocab_ids;
-use crate::engine::qwen3::{add_linear_bf16_interm, KV_CHUNK};
+use crate::engine::shared::drafts::dspine::{cat_slot_cols, packed_rows, split_slot_cols};
+use crate::engine::shared::drafts::draft_vocab::draft_vocab_ids;
+use crate::engine::shared::wave_graph::add_linear_bf16_interm;
+use crate::engine::shared::kv::KV_CHUNK;
 use crate::fp8::f32_to_bf16_rne;
 use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;

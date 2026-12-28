@@ -443,6 +443,7 @@ fn typed_markers_on_real_checkpoints() {
         let m = &mut Arc::get_mut(&mut h.state).unwrap().models[0];
         m.tokenizer = Arc::new(Tokenizer::from_model_dir(dir).unwrap());
         m.qwen4_protocol = text.uses_qwen4_protocol();
+        m.tekken_meta = text.tekken_meta().transpose().unwrap();
         m.chat = ChatTemplate::load_model(&text).unwrap().map(|(t, _)| t);
         m.format = m.chat.as_ref().unwrap().format.clone();
         let patches = 4096 / spec.patches_per_token() * spec.patches_per_token();

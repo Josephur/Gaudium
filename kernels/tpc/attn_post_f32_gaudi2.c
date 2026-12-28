@@ -24,7 +24,29 @@ void main(tensor ao, tensor qg, tensor core, int T)
     const bfloat128 cs_v = v_convert_f32_to_bf16_all_b(cs_pair);
 #endif
 #if ATT_DH == 128
-    for (int h = idx[0]; h < idx[0] + isz[0]; ++h) {
+    const int end = idx[0] + isz[0];
+    // A two-head box is the common case. Issue the independent loads together.
+    int h = idx[0];
+    for (; h + 2 <= end; h += 2) {
+        for (int t = 0; t < T; ++t) {
+            float128 v[2];
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int head = h + j;
+                int5 c = {0, (head % ATT_GQ) * T + t, head / ATT_GQ, 0, 0};
+                v[j].v1 = v_f32_ld_tnsr_b(c, ao);
+                c[0] = 64;
+                v[j].v2 = v_f32_ld_tnsr_b(c, ao);
+            }
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int5 c = {128 * (h + j), t, 0, 0, 0};
+                v_bf16_st_tnsr(c, core, v_convert_f32_to_bf16_all_b(v[j]));
+            }
+        }
+    }
+    if (h < end) {
+        #pragma unroll 4
         for (int t = 0; t < T; ++t) {
             int5 ac = {0, (h % ATT_GQ) * T + t, h / ATT_GQ, 0, 0};
             float128 o1; o1.v1 = v_f32_ld_tnsr_b(ac, ao); ac[0] = 64; o1.v2 = v_f32_ld_tnsr_b(ac, ao);

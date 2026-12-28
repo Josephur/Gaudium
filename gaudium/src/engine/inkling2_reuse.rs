@@ -19,7 +19,7 @@ use std::hash::{Hash, Hasher};
 
 use super::Inkling2Engine;
 use crate::core::lanes::Offer;
-use crate::engine::qwen3::prefix_cache::PrefixStats;
+use crate::engine::shared::prefix_cache::PrefixStats;
 use crate::verified::{
     ikl_pick_resume, ikr_cap, ikr_slack, ikr_slack_with, ikr_start, ln_route_loss, IkResume,
 };

@@ -48,20 +48,40 @@ void main(tensor S, tensor nv, tensor ev, tensor coef, tensor La, tensor nA, ten
         tau[m] = __builtin_astype(pu, float);                  // scalar broadcast into every lane
         int5 cc = {0, 0, m, 0, 0}; c1[m] = v_f32_ld_tnsr_b(cc, coef); cc[1] = 1; c2[m] = v_f32_ld_tnsr_b(cc, coef);
     }
-    for (int g = idx[0]; g < idx[0] + isz[0]; ++g) for (int v = g; v < NV; v += NM) {
-        int5 jc = {64 * v, 0, 0, 0, 0};
-        float64 n = v_f32_ld_tnsr_b(jc, nv), e = v_f32_ld_tnsr_b(jc, ev);
-        float64 best = -3.0e38f;
-        for (int m = 0; m < M; ++m) {
-            int5 sc = {64 * v, m, 0, 0, 0}; float64 hi = v_f32_ld_tnsr_b(sc, S); sc[1] = M + m; float64 lo = v_f32_ld_tnsr_b(sc, S);
-            float64 a = hi + lo * 0.0625f;
-            float64 U = a + (c1[m] * n + c2[m] * e) * 1.001953125f + v_f32_abs_b(a) * 9.5367431640625e-07f;
-            float64 d = U - tau[m];
-            d = v_f32_sel_less_f32_b(d, 0.0f, d, 1.0f);       // candidate (or NaN) -> +1
-            best = v_f32_max_b(best, d);
+    // Group independent vectors of the same member. Each lane still scans
+    // the rows in order, with one set of coefficient loads per group.
+    for (int g = idx[0]; g < idx[0] + isz[0]; ++g) {
+        for (int base = g; base < NV; base += 4 * NM) {
+            float64 n[4], e[4], best[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int v = base + i * NM;
+                const int5 jc = {64 * v, 0, 0, 0, 0};
+                n[i] = v_f32_ld_tnsr_b(jc, nv, 0, 0, v < NV);
+                e[i] = v_f32_ld_tnsr_b(jc, ev, 0, 0, v < NV);
+                best[i] = -3.0e38f;
+            }
+            for (int m = 0; m < M; ++m) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int v = base + i * NM;
+                    int5 sc = {64 * v, m, 0, 0, 0};
+                    const float64 hi = v_f32_ld_tnsr_b(sc, S, 0, 0, v < NV);
+                    sc[1] = M + m;
+                    const float64 lo = v_f32_ld_tnsr_b(sc, S, 0, 0, v < NV);
+                    const float64 a = hi + lo * 0.0625f;
+                    const float64 U = a + (c1[m] * n[i] + c2[m] * e[i]) * 1.001953125f + v_f32_abs_b(a) * 9.5367431640625e-07f;
+                    const float64 d = U - tau[m];
+                    best[i] = v_f32_max_b(best[i], v_f32_sel_less_f32_b(d, 0.0f, d, 1.0f));
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int v = base + i * NM;
+                const int5 jc = {64 * v, 0, 0, 0, 0}, vc = {0, v, 0, 0, 0};
+                v_f32_st_tnsr(jc, f, best[i], 0, v < NV);
+                v_f32_st_tnsr(vc, vf, REDUCE_MAX64(best[i], P8, P4, P2, P1), 0, v < NV);
+            }
         }
-        v_f32_st_tnsr(jc, f, best);
-        int5 vc = {0, v, 0, 0, 0};
-        v_f32_st_tnsr(vc, vf, REDUCE_MAX64(best, P8, P4, P2, P1));
     }
 }

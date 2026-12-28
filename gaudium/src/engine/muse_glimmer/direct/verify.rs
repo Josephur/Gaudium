@@ -8,7 +8,7 @@ use super::{
     Result, HEAD_DIM, HIDDEN, INTER, KV_CHUNK, KV_DIM, MAX_CTX, N_KV_HEADS, OUT_MULT, PV_CHUNK,
     Q_DIM, SOFTCAP, VOCAB, VOCAB_PAD,
 };
-use crate::engine::direct_load;
+use crate::engine::direct_load::{self, WeightFiles};
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::{
     arena::{Arena, CACHE_LINE},
@@ -149,6 +149,8 @@ fn run_step3_unit_checks(
     let slots = Slots::load_all(&mut texts, kernels_dir, false)?;
     let store = SafetensorsStore::open(model_dir)?;
 
+    // (this check opens the card by hand, without a `Lease`)
+    gaudium_base::before_a_card()?;
     let hbm_cap = 6u64 << 30;
     let mut session = DagSession::open_stock_sram(DagConfig {
         hbm_bytes: hbm_cap + (64 << 20),
@@ -520,7 +522,7 @@ fn run_step4_full_model_check(
 ) -> Result<()> {
     println!("=== Step 4: Layer 0, Layer 3, and all 52 layers Direct-SCAL verification ===");
     let t0 = Instant::now();
-    let mut model = ResidentModel::open_and_load(model_dir, kernels_dir, h6_path, spec, live)?;
+    let mut model = ResidentModel::open_and_load(model_dir, &WeightFiles::open(model_dir, [])?, kernels_dir, h6_path, spec, live)?;
     live.set_phase("verify", "running Step 4 52-layer check");
     println!("Loaded full 52-layer BF16 model to HBM in {:.2}s", t0.elapsed().as_secs_f64());
 

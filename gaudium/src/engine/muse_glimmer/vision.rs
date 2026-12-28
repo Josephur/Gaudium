@@ -764,30 +764,30 @@ pub(super) mod card {
         pub(in super::super) fn load(
             session: &mut DagSession,
             kernels_dir: &Path,
-            model_dir: &Path,
+            store: &SafetensorsStore,
             tower: Tower,
         ) -> Result<Self, Error> {
-            let store = SafetensorsStore::open(model_dir).map_err(|e| e.to_string())?;
             let vit = DirectVit::open(session, kernels_dir, tower)?;
             let layer = |i: usize| -> Result<LayerWeights, String> {
                 let p = format!("{TOWER}.layers.{i}");
-                let dense = |name: &str| projection(&store, &format!("{p}.{name}"), true);
+                let dense = |name: &str| projection(store, &format!("{p}.{name}"), true);
                 Ok(LayerWeights {
-                    norm1: card_norm(&store, &format!("{p}.norm1"))?,
+                    norm1: card_norm(store, &format!("{p}.norm1"))?,
                     qkv: [dense("attn.q_proj")?, dense("attn.k_proj")?, dense("attn.v_proj")?],
                     out: dense("attn.proj")?,
-                    norm2: card_norm(&store, &format!("{p}.norm2"))?,
+                    norm2: card_norm(store, &format!("{p}.norm2"))?,
                     up: dense("mlp.fc1")?,
                     down: dense("mlp.fc2")?,
+                    gate: None,
                     sandwich: None,
                 })
             };
             let adapter = ADAPTER
                 .iter()
-                .map(|name| Ok(AdapterWeights { projection: projection(&store, name, false)? }))
+                .map(|name| Ok(AdapterWeights { projection: projection(store, name, false)? }))
                 .collect::<Result<Vec<_>, String>>()?;
-            vit.load(session, layer, Some(&card_norm(&store, &format!("{TOWER}.ln_post"))?), &adapter)?;
-            Ok(Self { front: Front::load(&store)?, vit })
+            vit.load(session, layer, Some(&card_norm(store, &format!("{TOWER}.ln_post"))?), &adapter)?;
+            Ok(Self { front: Front::load(store)?, vit })
         }
 
         /// The rows in front of the first layer, in window order.
@@ -929,6 +929,7 @@ mod tests {
         let images = card_images(&[600, 1024]);
         let run = [&images[0], &images[1], &images[0]];
         let mut host = GlimmerVision::load(&model).unwrap();
+        let store = SafetensorsStore::open(&model).unwrap();
         let towers = [1, V_LAYERS].map(|n| {
             let mut t = card::tower(4096).unwrap();
             t.whole.truncate(n);
@@ -941,7 +942,7 @@ mod tests {
             live.set_phase("prefill", "encoding images");
             for t in &towers {
                 let n = t.whole.len();
-                let vit = card::CardVision::load(session, &kernels, &model, t.clone()).unwrap();
+                let vit = card::CardVision::load(session, &kernels, &store, t.clone()).unwrap();
                 let got = vit.encode(session, &run, &|| false).unwrap().unwrap();
                 vit.release(session);
                 while host.layers.len() < n {

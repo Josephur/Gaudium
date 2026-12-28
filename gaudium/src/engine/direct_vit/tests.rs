@@ -508,6 +508,66 @@ fn rows_in_front_of_the_patches_take_slots() {
     assert!(runs(&led.rows_of(&[1024]).unwrap(), &[1024], 4096).is_err());
 }
 
+/// Every program, kernel contract, tile count, and dataflow invariant of `Form::PreRmsSwiGlu`
+/// (NemoChonk Nano `dim = 3072` and Flash `dim = 5632`) across all slot buckets up to 12,288
+/// slots (1,540 x 1,540 px = 12,100 patches).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn nemochonk_pre_rms_swiglu_towers_bind_and_pass_dataflow_up_to_1540px() {
+    use crate::engine::nemochonk::spec::tests::{FLASH_PARAMS, NANO_PARAMS};
+    use crate::engine::nemochonk::spec::NemoChonkSpec;
+    use crate::engine::nemochonk::vision::card::tower;
+
+    for (label, json) in [("nano", NANO_PARAMS), ("flash", FLASH_PARAMS)] {
+        let spec = NemoChonkSpec::from_params_json(json).unwrap();
+        let t = tower(&spec, 0).unwrap();
+        assert_eq!(t.slots, 12_288);
+        let bucket_slots: Vec<u32> = t.sizes().iter().map(|s| s.slots).collect();
+        assert_eq!(bucket_slots, vec![1024, 2048, 4096, 6144, 8192, 10_240, 12_288], "{label}");
+
+        // Check every slot bucket: kernel launches, declared rewrites, non-overlapping spans,
+        // and MME tile admissibility (including K = 12,288 in attention).
+        for (sz, l) in sizes(&t) {
+            let txt = programs_of(&sz, &l);
+            let blocks = (sz.slots / sz.score_rows() * sz.heads) as usize;
+            assert_eq!(txt.matches("vit_heads_gaudi2.o").count(), 3, "{label} {}", sz.slots);
+            assert_eq!(txt.matches("vit_softmax_wide_gaudi2.o").count(), blocks, "{label} {}", sz.slots);
+            assert_eq!(txt.matches("vit_join_gaudi2.o").count(), 1, "{label} {}", sz.slots);
+            assert_eq!(txt.matches("vit_rms_residual_gaudi2.o").count(), 3, "{label} {}", sz.slots);
+            assert_eq!(txt.matches("vit_gated_silu_gaudi2.o").count(), 1, "{label} {}", sz.slots);
+            assert_eq!(txt.matches("vit_adapter_act_gaudi2.o").count(), 2, "{label} {}", sz.slots);
+
+            let all = Launches { table: kernels::table(&sz), all: RefCell::default() };
+            let parts: [(_, fn(&Bind<'_, '_>, &mut Graph, &Tower, &Layout) -> Result<()>); 4] = [
+                (vec![], first_rows),
+                (vec![], project_rows),
+                (l.slots(), attention),
+                (vec![l.stream], finish_rows),
+            ];
+            for (i, (again, part)) in parts.into_iter().enumerate() {
+                let mut g = Graph::default();
+                part(&Bind::Host(&all), &mut g, &sz, &l).unwrap();
+                for (at, &(node, to, _)) in g.seen.iter().enumerate().filter(|(_, s)| s.2) {
+                    for &(_, before, _) in g.seen[..at].iter().filter(|s| s.0 != node && s.1.overlaps(to)) {
+                        assert!(
+                            to.contains(before) && again.iter().any(|a| a.contains(to)),
+                            "{label} {} slots, program {i}, node {node}",
+                            sz.slots
+                        );
+                    }
+                }
+            }
+        }
+
+        // Check Hold::Lent borrowed-workspace discipline as well.
+        let [weights, inputs, work] = DirectVit::hbm_parts(&t, Hold::Lent).unwrap();
+        let own = Arena::hbm(0x1001_6000_8000_0000, weights + inputs).unwrap().backing();
+        let room = Arena::hbm(0x1001_6008_0000_0000, work).unwrap().backing();
+        let lent = Layout::build(own, Some(room), &t, Hold::Lent).unwrap();
+        assert_eq!(lent.len(), 7);
+    }
+}
+
 /// The rows of the next run are made while one is at work, and every run gets its own.
 #[test]
 fn every_run_gets_the_rows_made_for_it() {

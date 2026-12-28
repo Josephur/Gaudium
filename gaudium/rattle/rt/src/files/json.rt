@@ -1,0 +1,566 @@
+//! The strict JSON parser of `gaudium_base::json`. It writes a flat list of nodes in the order of the text, from
+//! which the Rust side builds its tree. It does not recurse: nesting costs no stack, and more than `MAX_DEPTH`
+//! levels are refused. It keeps nothing and has no memory of its own.
+#![dialect(Rust)]
+
+const MAX_DEPTH: usize = 128;
+
+const NULL: u8 = 0;
+pub(crate) const FALSE: u8 = 1;
+pub(crate) const TRUE: u8 = 2;
+/// `at` is the number.
+pub(crate) const INT: u8 = 3;
+/// `at` has the bits of the number.
+pub(crate) const FLOAT: u8 = 4;
+/// `at` is where it begins in the input: a string without escapes.
+pub(crate) const STR: u8 = 5;
+/// `at` is where it begins in the caller's `text`.
+pub(crate) const TEXT: u8 = 6;
+/// Its values follow, for an object each behind its key, and then `END`.
+pub(crate) const ARRAY: u8 = 7;
+pub(crate) const OBJECT: u8 = 8;
+pub(crate) const END: u8 = 9;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Node {
+    /// The kind in the low byte, the length of a string above it.
+    pub(crate) what: u64,
+    pub(crate) at: u64,
+}
+
+/// What is wrong, and where. `a` and `b` are the characters that the message names.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Wrong {
+    pub(crate) code: u8,
+    a: u8,
+    b: u8,
+    offset: usize,
+}
+
+const TRAILING: u8 = 1;
+const END_OF_INPUT: u8 = 2;
+const EXPECTED: u8 = 3;
+const TRUNCATED_U: u8 = 4;
+const HEX: u8 = 5;
+const STRING_UTF8: u8 = 6;
+const UNTERMINATED_ESCAPE: u8 = 7;
+const NO_LOW: u8 = 8;
+const BAD_LOW: u8 = 9;
+const SCALAR: u8 = 10;
+const ESCAPE: u8 = 11;
+const UNTERMINATED: u8 = 12;
+const DIGIT: u8 = 13;
+const FRACTION: u8 = 14;
+const EXPONENT: u8 = 15;
+const NUMBER_UTF8: u8 = 16;
+const BAD_FLOAT: u8 = 17;
+const DEPTH: u8 = 18;
+const IN_OBJECT: u8 = 19;
+const IN_ARRAY: u8 = 20;
+const CHARACTER: u8 = 21;
+
+/// Where a text goes on that is read in parts: at the beginning of a value.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Rest {
+    pos: usize,
+    n_text: usize,
+    depth: usize,
+    /// Which of the open containers are objects, the innermost in the lowest bit.
+    objects: [u64; 2],
+    /// Not 0: nothing is left.
+    done: usize,
+}
+
+/// Fewer free nodes than this end a part: a value pushes two at most, and what ends with it one for each level and
+/// a key.
+const SPARE: usize = MAX_DEPTH + 8;
+
+struct Parser<'a> {
+    b: &'a [u8],
+    pos: usize,
+    /// What is written, and how much there would be with enough room.
+    nodes: &'a mut [Node],
+    n_nodes: usize,
+    text: &'a mut [u8],
+    n_text: usize,
+    /// All of `b` is UTF-8, so what lies between two ASCII characters of it is too.
+    utf8: bool,
+    ghost inside: { pos ≤ length b.now },
+}
+
+impl<'a> Parser<'a> {
+    fn wrong(&self, code: u8) -> Wrong {
+        Wrong { code, a: 0, b: 0, offset: self.pos }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, kind: u8, len: usize, at: u64) {
+        if self.n_nodes < self.nodes.len() {
+            self.nodes[self.n_nodes] = Node { what: (len as u64) << 8 | kind as u64, at };
+        }
+        self.n_nodes = self.n_nodes.saturating_add(1);
+    }
+
+    #[inline(always)]
+    fn put(&mut self, c: u8) {
+        if self.n_text < self.text.len() {
+            self.text[self.n_text] = c;
+        }
+        self.n_text = self.n_text.saturating_add(1);
+    }
+
+    #[inline(always)]
+    fn put_all(&mut self, run: &[u8])
+        ensures same { self.new.b ≡ self.old.b }
+    {
+        if let Some(room) = self.text.get_mut(self.n_text..) {
+            for (to, from) in room.iter_mut().zip(run) {
+                *to = *from;
+            }
+        }
+        self.n_text = self.n_text.saturating_add(run.len());
+    }
+
+    #[inline(always)]
+    fn skip_ws(&mut self) {
+        while self.pos < self.b.len() {
+            match self.b[self.pos] {
+                b' ' | b'\n' | b'\r' | b'\t' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn peek(&mut self) -> Result<u8, Wrong>
+        ensures more { (c : ℕ) → result ≡ Ok c → self.new.pos < length self.new.b.now }
+    {
+        self.skip_ws();
+        if self.pos < self.b.len() { Ok(self.b[self.pos]) } else { Err(self.wrong(END_OF_INPUT)) }
+    }
+
+    #[inline(always)]
+    fn expect(&mut self, expected: u8) -> Result<(), Wrong> {
+        let c = self.peek()?;
+        if c != expected {
+            return Err(Wrong { code: EXPECTED, a: expected, b: c, offset: self.pos });
+        }
+        self.pos += 1;
+        Ok(())
+    }
+
+    fn eat_literal(&mut self, lit: &[u8]) -> bool {
+        if lit.len() <= self.b.len() - self.pos && self.b[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u16, Wrong> {
+        if self.b.len() - self.pos < 4 {
+            return Err(self.wrong(TRUNCATED_U));
+        }
+        let mut val = 0u16;
+        for _ in 0..4 {
+            let c = self.b[self.pos];
+            self.pos += 1;
+            val <<= 4;
+            val |= match c {
+                b'0'..=b'9' => (c - b'0') as u16,
+                b'a'..=b'f' => (c - b'a' + 10) as u16,
+                b'A'..=b'F' => (c - b'A' + 10) as u16,
+                _ => return Err(self.wrong(HEX)),
+            };
+        }
+        Ok(val)
+    }
+
+    /// The next quote or backslash at or behind `pos`, or the end.
+    #[inline(always)]
+    fn run_end(&self) -> usize
+        ensures inside { (self.now.pos ≤ result) × (result ≤ length self.now.b.now) }
+    {
+        let mut at = self.pos;
+        while at < self.b.len() && self.b[at] != b'"' && self.b[at] != b'\\' {
+            at += 1;
+        }
+        at
+    }
+
+    /// Whether these bytes of a string are text.
+    #[inline(always)]
+    fn is_text(&self, run: &[u8]) -> bool {
+        self.utf8 || std::str::from_utf8(run).is_ok()
+    }
+
+    fn string(&mut self) -> Result<(), Wrong> {
+        self.expect(b'"')?;
+        let start = self.pos;
+        let end = self.run_end();
+        if end < self.b.len() && self.b[end] == b'"' {
+            // most strings have no escape and stay where they are
+            if !self.is_text(&self.b[start..end]) {
+                return Err(self.wrong(STRING_UTF8));
+            }
+            self.pos = end + 1;
+            self.push(STR, end - start, start as u64);
+            return Ok(());
+        }
+        let first = self.n_text;
+        loop {
+            // everything up to the next quote or escape in one piece
+            let (from, end) = (self.pos, self.run_end());
+            if end >= self.b.len() {
+                self.pos = self.b.len();
+                return Err(self.wrong(UNTERMINATED));
+            }
+            let run = &self.b[from..end];
+            if !self.is_text(run) {
+                return Err(self.wrong(STRING_UTF8));
+            }
+            self.put_all(run);
+            self.pos = end + 1;
+            if self.b[end] == b'"' {
+                let len = self.n_text.saturating_sub(first);
+                self.push(TEXT, len, first as u64);
+                return Ok(());
+            }
+            if self.pos >= self.b.len() {
+                return Err(self.wrong(UNTERMINATED_ESCAPE));
+            }
+            let esc = self.b[self.pos];
+            self.pos += 1;
+            match esc {
+                b'"' => self.put(b'"'),
+                b'\\' => self.put(b'\\'),
+                b'/' => self.put(b'/'),
+                b'b' => self.put(8),
+                b'f' => self.put(12),
+                b'n' => self.put(b'\n'),
+                b'r' => self.put(b'\r'),
+                b't' => self.put(b'\t'),
+                b'u' => self.unicode()?,
+                _ => return Err(Wrong { code: ESCAPE, a: esc, b: 0, offset: self.pos }),
+            }
+        }
+    }
+
+    fn unicode(&mut self) -> Result<(), Wrong> {
+        let c1 = self.hex4()?;
+        let cp = if c1 >= 0xD800 && c1 <= 0xDBFF {
+            if !self.eat_literal(b"\\u") {
+                return Err(self.wrong(NO_LOW));
+            }
+            let c2 = self.hex4()?;
+            if c2 < 0xDC00 || c2 > 0xDFFF {
+                return Err(self.wrong(BAD_LOW));
+            }
+            0x10000 + (((c1 as u32) - 0xD800) << 10) + ((c2 as u32) - 0xDC00)
+        } else {
+            c1 as u32
+        };
+        let Some(ch) = char::from_u32(cp) else { return Err(self.wrong(SCALAR)) };
+        let mut room = [0u8; 4];
+        self.put_all(ch.encode_utf8(&mut room).as_bytes());
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn digits(&mut self) -> bool
+        ensures on { self.old.pos ≤ self.new.pos }
+    {
+        let start = self.pos;
+        while self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        self.pos != start
+    }
+
+    /// The digits from here on, as a number if there are at most 18.
+    #[inline(always)]
+    fn whole_number(&mut self) -> u64
+        ensures on { self.old.pos ≤ self.new.pos }
+    {
+        let mut n = 0u64;
+        while self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
+            n = n.wrapping_mul(10).wrapping_add((self.b[self.pos] & 15) as u64);
+            self.pos += 1;
+        }
+        n
+    }
+
+    fn number(&mut self) -> Result<(), Wrong> {
+        let start = self.pos;
+        if self.pos < self.b.len() && self.b[self.pos] == b'-' {
+            self.pos += 1;
+        }
+        let first = self.pos;
+        let n = self.whole_number();
+        let digits = self.pos.saturating_sub(first);
+        if digits == 0 {
+            return Err(self.wrong(DIGIT));
+        }
+        // up to 18 digits always fit
+        if digits <= 18 && !(self.pos < self.b.len() && matches!(self.b[self.pos], b'.' | b'e' | b'E')) {
+            self.push(INT, 0, if first != start { n.wrapping_neg() } else { n });
+            return Ok(());
+        }
+        let mut is_float = false;
+        if self.pos < self.b.len() && self.b[self.pos] == b'.' {
+            is_float = true;
+            self.pos += 1;
+            if !self.digits() {
+                return Err(self.wrong(FRACTION));
+            }
+        }
+        if self.pos < self.b.len() && matches!(self.b[self.pos], b'e' | b'E') {
+            is_float = true;
+            self.pos += 1;
+            if self.pos < self.b.len() && matches!(self.b[self.pos], b'+' | b'-') {
+                self.pos += 1;
+            }
+            if !self.digits() {
+                return Err(self.wrong(EXPONENT));
+            }
+        }
+        let Ok(s) = std::str::from_utf8(&self.b[start..self.pos]) else { return Err(self.wrong(NUMBER_UTF8)) };
+        if !is_float {
+            if let Ok(i) = s.parse::<i64>() {
+                self.push(INT, 0, i as u64);
+                return Ok(());
+            }
+        }
+        let Ok(f) = s.parse::<f64>() else { return Err(self.wrong(BAD_FLOAT)) };
+        self.push(FLOAT, 0, f.to_bits());
+        Ok(())
+    }
+
+    fn key(&mut self) -> Result<(), Wrong> {
+        self.string()?;
+        self.expect(b':')
+    }
+
+    /// From `rest` on. In `parts` only while there is room for more nodes; `rest` then says where it goes on.
+    fn document(&mut self, rest: &mut Rest, parts: bool) -> Result<(), Wrong> {
+        // which of the open containers are objects, as in `Rest`. There are never more than `MAX_DEPTH` of them
+        // where one ends
+        let mut objects = (rest.objects[1] as u128) << 64 | rest.objects[0] as u128;
+        let mut depth = if rest.depth <= MAX_DEPTH { rest.depth } else { MAX_DEPTH + 1 };
+        loop {
+            // a value begins
+            if depth > MAX_DEPTH {
+                return Err(self.wrong(DEPTH));
+            }
+            if parts && self.nodes.len().saturating_sub(self.n_nodes) < SPARE {
+                *rest = Rest { pos: self.pos, n_text: self.n_text, depth, objects: [objects as u64, (objects >> 64) as u64], done: 0 };
+                return Ok(());
+            }
+            let c = self.peek()?;
+            match c {
+                b'{' | b'[' => {
+                    let object = c == b'{';
+                    self.pos += 1;
+                    self.push(if object { OBJECT } else { ARRAY }, 0, 0);
+                    if self.peek()? != (if object { b'}' } else { b']' }) {
+                        objects = objects << 1 | object as u128;
+                        depth += 1;
+                        if object {
+                            self.key()?;
+                        }
+                        continue;
+                    }
+                    self.pos += 1;
+                    self.push(END, 0, 0);
+                }
+                b'"' => self.string()?,
+                b't' if self.eat_literal(b"true") => self.push(TRUE, 0, 0),
+                b'f' if self.eat_literal(b"false") => self.push(FALSE, 0, 0),
+                b'n' if self.eat_literal(b"null") => self.push(NULL, 0, 0),
+                b'-' | b'0'..=b'9' => self.number()?,
+                c => return Err(Wrong { code: CHARACTER, a: c, b: 0, offset: self.pos }),
+            }
+            // a value ended, and maybe the containers it was the last of
+            loop {
+                if depth == 0 {
+                    rest.done = 1;
+                    return Ok(());
+                }
+                let object = objects & 1 == 1;
+                let c = self.peek()?;
+                if c == b',' {
+                    self.pos += 1;
+                    if object {
+                        self.key()?;
+                    }
+                    break;
+                }
+                if c != (if object { b'}' } else { b']' }) {
+                    return Err(self.wrong(if object { IN_OBJECT } else { IN_ARRAY }));
+                }
+                self.pos += 1;
+                self.push(END, 0, 0);
+                objects >>= 1;
+                depth -= 1;
+            }
+        }
+    }
+}
+
+/// The answer: what is wrong, if anything, and how many nodes and bytes of text there are. More than there was room
+/// for: the text has to be parsed again with that much room.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Parsed {
+    pub n_nodes: usize,
+    pub n_text: usize,
+    pub wrong: Wrong,
+}
+
+/// The next part of a text, `utf8`: all of `b` is UTF-8. `rest` is all zero before the first part. A part has at
+/// least one value if there is room for `SPARE` nodes. `n_text` counts from the first part on, and with room for as
+/// many bytes as `b` has it all fits. The answer goes to `parsed`: returned, it would be copied once more.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_json_part(b: &[u8], utf8: bool, nodes: &mut [Node], text: &mut [u8], rest: &mut Rest, parsed: &mut Parsed) {
+    *parsed = read(b, utf8, nodes, text, rest, true);
+}
+
+pub(crate) fn parse(b: &[u8], utf8: bool, nodes: &mut [Node], text: &mut [u8]) -> Parsed {
+    read(b, utf8, nodes, text, &mut Rest { pos: 0, n_text: 0, depth: 0, objects: [0; 2], done: 0 }, false)
+}
+
+fn read(b: &[u8], utf8: bool, nodes: &mut [Node], text: &mut [u8], rest: &mut Rest, parts: bool) -> Parsed {
+    let pos = if rest.pos <= b.len() { rest.pos } else { b.len() };
+    let mut p = Parser { b, pos, nodes, n_nodes: 0, text, n_text: rest.n_text, utf8 };
+    let mut wrong = Wrong { code: 0, a: 0, b: 0, offset: 0 };
+    if let Err(e) = p.document(rest, parts) {
+        wrong = e;
+    } else if rest.done != 0 {
+        p.skip_ws();
+        if p.pos != p.b.len() {
+            wrong = p.wrong(TRAILING);
+        }
+    }
+    Parsed { n_nodes: p.n_nodes, n_text: p.n_text, wrong }
+}
+
+/// The end of a container behind the last node.
+pub(crate) const NONE: Node = Node { what: END as u64, at: 0 };
+/// Where nothing is.
+pub(crate) const NOWHERE: usize = usize::MAX;
+
+/// The nodes of a text that was parsed, looked up by their numbers.
+pub(crate) struct Tree<'a> {
+    pub(crate) input: &'a [u8],
+    pub(crate) text: &'a [u8],
+    pub(crate) nodes: &'a [Node],
+}
+
+impl<'a> Tree<'a> {
+    #[inline(always)]
+    pub(crate) fn node(&self, i: usize) -> Node {
+        if i < self.nodes.len() { self.nodes[i] } else { NONE }
+    }
+
+    #[inline(always)]
+    pub(crate) fn kind(&self, i: usize) -> u8 {
+        self.node(i).what as u8
+    }
+
+    /// Where the value that begins at `i` has ended.
+    #[inline(always)]
+    pub(crate) fn behind(&self, i: usize) -> usize {
+        let (mut at, mut depth) = (i, 0usize);
+        while at < self.nodes.len() {
+            match self.nodes[at].what as u8 {
+                ARRAY | OBJECT => depth = depth.saturating_add(1),
+                END => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            at += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        at
+    }
+
+    /// The bytes of a string.
+    #[inline(always)]
+    pub(crate) fn bytes(&self, s: Node) -> &'a [u8] {
+        let from = if s.what as u8 == TEXT { self.text } else { self.input };
+        match from.get(s.at as usize..) {
+            Some(rest) => match rest.get(..(s.what >> 8) as usize) {
+                Some(bytes) => bytes,
+                None => &[],
+            },
+            None => &[],
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is(&self, key: Node, name: &[u8]) -> bool {
+        (key.what >> 8) as usize == name.len() && self.bytes(key) == name
+    }
+
+    /// Where the value of the first `key` of the object at `i` is.
+    pub(crate) fn get(&self, i: usize, key: &[u8]) -> usize {
+        if self.kind(i) != OBJECT {
+            return NOWHERE;
+        }
+        let mut k = i.saturating_add(1);
+        while self.kind(k) != END {
+            let value = k.saturating_add(1);
+            if self.is(self.node(k), key) {
+                return value;
+            }
+            k = self.behind(value);
+        }
+        NOWHERE
+    }
+
+    /// A whole number, also one that is written as a float.
+    #[inline(always)]
+    pub(crate) fn whole(&self, i: usize) -> Option<i64> {
+        let n = self.node(i);
+        match n.what as u8 {
+            INT => Some(n.at as i64),
+            FLOAT => {
+                let f = f64::from_bits(n.at);
+                // from 2^52 on every number is whole
+                let whole = f.abs() < f64::INFINITY && (f.abs() >= 4503599627370496.0 || (f as i64) as f64 == f);
+                if whole { Some(f as i64) } else { None }
+            }
+            _ => None,
+        }
+    }
+
+    /// One that is not negative.
+    #[inline(always)]
+    pub(crate) fn number(&self, i: usize) -> Option<u64> {
+        match self.whole(i) {
+            Some(v) if v >= 0 => Some(v as u64),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn float(&self, i: usize) -> Option<f64> {
+        let n = self.node(i);
+        match n.what as u8 {
+            INT => Some(n.at as i64 as f64),
+            FLOAT => Some(f64::from_bits(n.at)),
+            _ => None,
+        }
+    }
+
+    /// The string at `i`, or an empty one.
+    #[inline(always)]
+    pub(crate) fn string(&self, i: usize) -> Node {
+        if matches!(self.kind(i), STR | TEXT) { self.node(i) } else { Node { what: STR as u64, at: 0 } }
+    }
+}

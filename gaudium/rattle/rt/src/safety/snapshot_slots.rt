@@ -1,0 +1,172 @@
+//! The slot decisions of `gaudium_base::verified`: how many prefix slots a plan is granted, the life of a slot
+//! that is filled, read and retired, and the pool of decoder slots.
+#![dialect(Rust)]
+use super::{num, product, sum, Num};
+
+/// `hbm_grant_prefix_slots`: how many of the slots asked for fit beside what is planned. The plan comes first:
+/// none where it does not fit itself.
+pub(crate) fn grant(asked: u64, slot_bytes: u64, planned: u64, usable: u64) -> u64
+    ensures no_more { result ≤ asked }
+    ensures beside { 0 < result → planned + result * slot_bytes ≤ usable }
+    ensures all_that_fit { result < asked → planned ≤ usable → 0 < slot_bytes → usable < planned + (result + 1) * slot_bytes }
+{
+    if planned > usable || slot_bytes == 0 {
+        return 0;
+    }
+    let room = usable - planned;
+    let fit = room / slot_bytes;
+    if asked < fit { asked } else { fit }
+}
+
+/// `pc_grant_checked`: all of the slots if they fit beside what is planned, else none of them.
+pub(crate) fn grant_checked(slots: u64, slot_bytes: u64, planned: u64, usable: u64) -> Option<u64>
+    ensures all_or_none { (r : ℕ) → result ≡ Some r → (r ≡ slots) ⊎ (r ≡ 0) }
+    ensures beside { (r : ℕ) → result ≡ Some r → 0 < r → planned + r * slot_bytes ≤ usable }
+{
+    let Some(bytes) = product(slots, slot_bytes) else { return None };
+    let Some(total) = sum(planned, bytes) else { return None };
+    Some(if total <= usable { slots } else { 0 })
+}
+
+pub(crate) const FREE: u8 = 0;
+pub(crate) const FILLING: u8 = 1;
+pub(crate) const LOADED: u8 = 2;
+pub(crate) const READY: u8 = 3;
+pub(crate) const RETIRING: u8 = 4;
+/// Retiring, until the launches up to `epoch` have completed.
+pub(crate) const RETIRING_EPOCH: u8 = 5;
+/// No state: what was asked about is none.
+pub(crate) const UNKNOWN: u8 = 255;
+
+pub(crate) const BEGIN_FILL: u8 = 0;
+pub(crate) const MARK_LOADED: u8 = 1;
+pub(crate) const PUBLISH: u8 = 2;
+pub(crate) const BEGIN_RETIRE: u8 = 3;
+pub(crate) const ROLLBACK_RETIRE: u8 = 4;
+/// `arg` is the epoch.
+pub(crate) const SET_RETIRE_EPOCH: u8 = 5;
+/// `arg` is the last launch that has completed.
+pub(crate) const QUIESCE: u8 = 6;
+/// `arg`: bit 0 says that the slot is needed as it is, bit 1 that nothing reads it.
+pub(crate) const TAKE: u8 = 7;
+
+/// A slot of expert weights: its state, and the epoch of one that retires.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Slot {
+    state: u8,
+    epoch: u64,
+}
+
+/// `slot_begin_fill` to `slot_take`, by `op`: the next state of a slot.
+pub(crate) fn slot_step(state: u8, epoch: u64, op: u8, arg: u64) -> Slot
+    ensures known { state ≤ 5 → op ≤ 7 → result.state ≤ 5 }
+    ensures fills { state ≤ 5 → op ≤ 7 → result.state ≡ 1 → (state ≡ 1) ⊎ ((state ≡ 0) × ((op ≡ 0) ⊎ (op ≡ 7))) ⊎ ((state ≡ 3) × (op ≡ 7)) }
+    ensures frees { state ≤ 5 → op ≤ 7 → result.state ≡ 0 → (state ≡ 0) ⊎ ((state ≡ 5) × (op ≡ 6) × (epoch ≤ arg)) }
+    ensures ready { state ≤ 5 → op ≤ 7 → result.state ≡ 3 → (state ≡ 3) ⊎ ((state ≡ 2) × (op ≡ 2)) ⊎ ((state ≡ 4) × (op ≡ 4)) }
+    ensures waits { state ≡ 5 → op ≤ 7 → arg < epoch → (result.state ≡ 5) × (result.epoch ≡ epoch) }
+{
+    if state > RETIRING_EPOCH || op > TAKE {
+        return Slot { state: UNKNOWN, epoch: 0 };
+    }
+    let same = Slot { state, epoch };
+    match op {
+        BEGIN_FILL => if state == FREE { Slot { state: FILLING, epoch: 0 } } else { same },
+        MARK_LOADED => if state == FILLING { Slot { state: LOADED, epoch: 0 } } else { same },
+        PUBLISH => if state == LOADED { Slot { state: READY, epoch: 0 } } else { same },
+        BEGIN_RETIRE => if state == READY { Slot { state: RETIRING, epoch: 0 } } else { same },
+        ROLLBACK_RETIRE => if state == RETIRING { Slot { state: READY, epoch: 0 } } else { same },
+        SET_RETIRE_EPOCH => if state == RETIRING { Slot { state: RETIRING_EPOCH, epoch: arg } } else { same },
+        QUIESCE => if state == RETIRING_EPOCH && epoch <= arg { Slot { state: FREE, epoch: 0 } } else { same },
+        _ => {
+            let (needed, quiet) = (arg & 1 != 0, arg & 2 != 0);
+            if state == FREE || (state == READY && !needed && quiet) { Slot { state: FILLING, epoch: 0 } } else { same }
+        }
+    }
+}
+
+pub(crate) const NO_ACCESS: u8 = 0;
+pub(crate) const READ: u8 = 1;
+pub(crate) const WRITE: u8 = 2;
+
+/// `slot_is_readable` and `slot_is_writable` in one: a state never allows both.
+pub(crate) fn slot_access(state: u8) -> u8
+    ensures reads { result ≡ 1 → (state ≡ 3) ⊎ (state ≡ 4) ⊎ (state ≡ 5) }
+    ensures writes { result ≡ 2 → state ≡ 1 }
+    ensures one { result ≤ 2 }
+{
+    match state {
+        READY | RETIRING | RETIRING_EPOCH => READ,
+        FILLING => WRITE,
+        _ => NO_ACCESS,
+    }
+}
+
+/// A pool of decoder slots, or that its counts do not fit 64 bits.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Pool {
+    ok: bool,
+    allocated: u64,
+    free: u64,
+}
+
+/// `vdec_slot_acquire`: `req` slots taken from the free ones, or the pool as it was if it has fewer.
+pub(crate) fn pool_acquire(allocated: u64, free: u64, req: u64) -> Pool
+    ensures kept { result.ok ≡ true → result.allocated + result.free ≡ allocated + free }
+    ensures taken { result.ok ≡ true → req ≤ free → (result.allocated ≡ allocated + req) × (result.free + req ≡ free) }
+    ensures refused { result.ok ≡ true → free < req → (result.allocated ≡ allocated) × (result.free ≡ free) }
+{
+    if req > free {
+        return Pool { ok: true, allocated, free };
+    }
+    match sum(allocated, req) {
+        Some(allocated) => Pool { ok: true, allocated, free: free - req },
+        None => Pool { ok: false, allocated: 0, free: 0 },
+    }
+}
+
+/// `vdec_slot_release`: `rel` slots given back, or the pool as it was if fewer are taken.
+pub(crate) fn pool_release(allocated: u64, free: u64, rel: u64) -> Pool
+    ensures kept { result.ok ≡ true → result.allocated + result.free ≡ allocated + free }
+    ensures given { result.ok ≡ true → rel ≤ allocated → (result.allocated + rel ≡ allocated) × (result.free ≡ free + rel) }
+    ensures refused { result.ok ≡ true → allocated < rel → (result.allocated ≡ allocated) × (result.free ≡ free) }
+{
+    if rel > allocated {
+        return Pool { ok: true, allocated, free };
+    }
+    match sum(free, rel) {
+        Some(free) => Pool { ok: true, allocated: allocated - rel, free },
+        None => Pool { ok: false, allocated: 0, free: 0 },
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_grant(asked: u64, slot_bytes: u64, planned: u64, usable: u64) -> u64 {
+    grant(asked, slot_bytes, planned, usable)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_grant_checked(slots: u64, slot_bytes: u64, planned: u64, usable: u64) -> Num {
+    num(grant_checked(slots, slot_bytes, planned, usable))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_slot_step(state: u8, epoch: u64, op: u8, arg: u64) -> Slot {
+    slot_step(state, epoch, op, arg)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_slot_access(state: u8) -> u8 {
+    slot_access(state)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_pool_acquire(allocated: u64, free: u64, req: u64) -> Pool {
+    pool_acquire(allocated, free, req)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_pool_release(allocated: u64, free: u64, rel: u64) -> Pool {
+    pool_release(allocated, free, rel)
+}

@@ -242,7 +242,6 @@ impl Program {
 /// Bind host-only launches against the real operands, scalar count, word slices and validator.
 /// Only a session installs the H6 tables. Where those are needed or no objects were supplied,
 /// use one empty instruction bundle. This cannot check instructions or code size.
-#[cfg(test)]
 pub(crate) fn host_kernel<'a>(
     spec: KernelSpec<'a>,
     words: Option<U32Slice>,
@@ -684,7 +683,6 @@ impl TableTexts {
 }
 
 /// When objects were requested, check every pin before substituting any H6 text.
-#[cfg(test)]
 pub(crate) fn host_table<'a>(
     defs: &'static [TableKernel],
     read: Option<&'a TableTexts>,

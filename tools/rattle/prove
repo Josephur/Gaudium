@@ -1,0 +1,20 @@
+#!/bin/bash
+# Checks the proofs of gaudium/rattle/rt: that no function of it panics and that its unsafe code is sound.
+# usage: tools/rattle/prove [LOG]   RATTLE_HOME: a built Rattle checkout. RATTLE_PROOFS: a folder for Bazel's files
+set -uo pipefail
+cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../gaudium/rattle/rt" || exit 2
+: "${RATTLE_HOME:?a built Rattle checkout}" "${RATTLE_PROOFS:?a folder for the files of Bazel}"
+log=${1:-$RATTLE_PROOFS/last.log}; mkdir -p "$RATTLE_PROOFS/tmp"; export TMPDIR=$RATTLE_PROOFS/tmp; s=$(date +%s%N)
+nice -n 10 "${BAZEL:-bazel}" --output_user_root="$RATTLE_PROOFS" --host_jvm_args=-Xmx3g --max_idle_secs=900 build \
+  --override_module=rattle="$RATTLE_HOME" --jobs="${JOBS:-8}" --local_resources=cpu="${JOBS:-8}" --local_resources=memory=20000 \
+  --symlink_prefix=/ --lockfile_mode=off //:gaudium_rt > "$log" 2>&1; r=$?
+echo "exit $r in $((($(date +%s%N) - s) / 1000000)) ms, log $log"
+python3 - "$log" <<'PY'
+import re, sys
+goals = 0
+for line in open(sys.argv[1]):
+    if m := re.match(r'error: (.*)', line): print(m[1][:200])
+    if re.match(r'\s+goal ', line): goals += 1; print('   ', line.strip()[:420])
+print(goals, 'open goals')
+PY
+exit $r

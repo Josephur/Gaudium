@@ -1,0 +1,183 @@
+//! The memory decisions of `gaudium_base::verified` that a load makes before it allocates: what of the card's memory
+//! is usable, whether a plan fits in it, how many lanes do, the budget of host memory, alignment, and the bytes of
+//! K/V rows.
+#![dialect(Rust)]
+use super::{num, product, sum, Num};
+
+/// `hbm_usable`: what the driver and the spare leave of the card's memory.
+pub(crate) fn usable(total: u64, driver_base: u64, spare: u64) -> Option<u64>
+    ensures within { (r : ℕ) → result ≡ Some r → r ≤ total }
+    ensures exact { (r : ℕ) → result ≡ Some r → driver_base + spare ≤ total → r + (driver_base + spare) ≡ total }
+    ensures nothing { (r : ℕ) → result ≡ Some r → total ≤ driver_base + spare → r ≡ 0 }
+{
+    let Some(taken) = sum(driver_base, spare) else { return None };
+    Some(if taken <= total { total - taken } else { 0 })
+}
+
+/// Whether a plan fits, and by how much it does or does not.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Fit {
+    fits: bool,
+    amount: u64,
+}
+
+/// `hbm_check_fit`: the margin of a plan that fits, the shortfall of one that does not.
+pub(crate) fn fit(planned: u64, usable: u64) -> Fit
+    ensures margin { result.fits ≡ true → planned + result.amount ≡ usable }
+    ensures short { result.fits ≡ false → (usable + result.amount ≡ planned) × (0 < result.amount) }
+{
+    if planned <= usable { Fit { fits: true, amount: usable - planned } } else { Fit { fits: false, amount: planned - usable } }
+}
+
+/// `ln_plan_bytes`: `n` lanes beside what they share.
+pub(crate) fn plan_bytes(n: u64, lane_bytes: u64, shared: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ shared + n * lane_bytes }
+{
+    let Some(lanes) = product(n, lane_bytes) else { return None };
+    sum(shared, lanes)
+}
+
+pub(crate) const SHORT: u8 = 0;
+pub(crate) const FITS: u8 = 1;
+/// The plan does not fit 64 bits.
+pub(crate) const NO_NUMBER: u8 = 2;
+
+/// `ln_plan_fits`.
+pub(crate) fn plan_fits(n: u64, lane_bytes: u64, shared: u64, usable: u64) -> u8
+    ensures fits { result ≡ 1 → shared + n * lane_bytes ≤ usable }
+    ensures short { result ≡ 0 → usable < shared + n * lane_bytes }
+    ensures flag { result ≤ 2 }
+{
+    match plan_bytes(n, lane_bytes, shared) {
+        Some(bytes) => if bytes <= usable { FITS } else { SHORT },
+        None => NO_NUMBER,
+    }
+}
+
+/// `ln_lanes_fit`: the lanes that fit beside what they share.
+pub(crate) fn lanes_fit(lane_bytes: u64, shared: u64, usable: u64) -> u64
+    ensures beside { 0 < result → shared + result * lane_bytes ≤ usable }
+    ensures all_that_fit { 0 < lane_bytes → shared ≤ usable → usable < shared + (result + 1) * lane_bytes }
+{
+    if lane_bytes == 0 || shared > usable {
+        return 0;
+    }
+    let room = usable - shared;
+    room / lane_bytes
+}
+
+/// `hc_budget_fits`: a budget of host memory beside what is pinned.
+pub(crate) fn host_budget_fits(budget: u64, pinned: u64, available: u64) -> bool
+    ensures fits { result ≡ true → budget + pinned ≤ available }
+    ensures short { result ≡ false → available < budget + pinned }
+{
+    pinned <= available && budget <= available - pinned
+}
+
+/// `hbm_ledger_total`: the five kinds of bytes of the ledger together.
+pub(crate) fn ledger_total(weights: u64, kv: u64, checkpoints: u64, scratch: u64, other: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ weights + kv + checkpoints + scratch + other }
+{
+    let Some(a) = sum(scratch, other) else { return None };
+    let Some(b) = sum(checkpoints, a) else { return None };
+    let Some(c) = sum(kv, b) else { return None };
+    sum(weights, c)
+}
+
+/// `align_up`: the next multiple of `align` from `x` on; `x` itself for no alignment.
+pub(crate) fn align_up(x: u64, align: u64) -> Option<u64>
+    ensures above { (r : ℕ) → result ≡ Some r → x ≤ r }
+    ensures near { (r : ℕ) → result ≡ Some r → 0 < align → r < x + align }
+    ensures whole { (r : ℕ) → result ≡ Some r → 0 < align → r % align ≡ 0 }
+    ensures plain { (r : ℕ) → result ≡ Some r → align ≡ 0 → r ≡ x }
+{
+    if align == 0 {
+        return Some(x);
+    }
+    let over = x % align;
+    if over == 0 {
+        return Some(x);
+    }
+    sum(x, align - over)
+}
+
+/// `kv_row_bytes`: a row of `heads` heads of `width` elements of `elem` bytes.
+pub(crate) fn kv_row_bytes(heads: u64, width: u64, elem: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ heads * width * elem }
+{
+    let Some(elements) = product(heads, width) else { return None };
+    product(elements, elem)
+}
+
+/// `kv_range_inside`: `len` bytes from `off` on lie in `bytes`.
+pub(crate) fn range_inside(off: u64, len: u64, bytes: u64) -> bool
+    ensures inside { result ≡ true → off + len ≤ bytes }
+    ensures outside { result ≡ false → bytes < off + len }
+{
+    off <= bytes && len <= bytes - off
+}
+
+/// `kv_piece_len`: the next piece of `len` bytes of which `done` are copied.
+pub(crate) fn piece_len(done: u64, len: u64, piece: u64) -> u64
+    ensures no_more { result ≤ piece }
+    ensures inside { done ≤ len → done + result ≤ len }
+{
+    let left = if done <= len { len - done } else { 0 };
+    if piece < left { piece } else { left }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_usable(total: u64, driver_base: u64, spare: u64) -> Num {
+    num(usable(total, driver_base, spare))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_fit(planned: u64, usable: u64) -> Fit {
+    fit(planned, usable)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_plan_bytes(n: u64, lane_bytes: u64, shared: u64) -> Num {
+    num(plan_bytes(n, lane_bytes, shared))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_plan_fits(n: u64, lane_bytes: u64, shared: u64, usable: u64) -> u8 {
+    plan_fits(n, lane_bytes, shared, usable)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_lanes_fit(lane_bytes: u64, shared: u64, usable: u64) -> u64 {
+    lanes_fit(lane_bytes, shared, usable)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_host_budget_fits(budget: u64, pinned: u64, available: u64) -> bool {
+    host_budget_fits(budget, pinned, available)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_ledger_total(weights: u64, kv: u64, checkpoints: u64, scratch: u64, other: u64) -> Num {
+    num(ledger_total(weights, kv, checkpoints, scratch, other))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_align_up(x: u64, align: u64) -> Num {
+    num(align_up(x, align))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_kv_row_bytes(heads: u64, width: u64, elem: u64) -> Num {
+    num(kv_row_bytes(heads, width, elem))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_range_inside(off: u64, len: u64, bytes: u64) -> bool {
+    range_inside(off, len, bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_piece_len(done: u64, len: u64, piece: u64) -> u64 {
+    piece_len(done, len, piece)
+}

@@ -1,0 +1,356 @@
+//! Number ranges: `minimum`, `maximum`, their exclusive forms and `multipleOf`, as `grammar/range.rs`.
+#![dialect(Rust)]
+
+/// 10^18: a bound is a whole number of the last of 18 fraction digits.
+const SCALE: i128 = 1_000_000_000_000_000_000;
+/// The largest number with 18 digits on each side of the point.
+const LIMIT: i128 = 999_999_999_999_999_999_999_999_999_999_999_999;
+/// Fraction digits that a number may have.
+const PLACES: usize = 18;
+/// The remainder of a `multipleOf` step fits 16 bits.
+const MAX_MODULUS: i128 = 65535;
+
+const POWERS: [u64; 19] = [
+    1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000,
+    1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000, 10_000_000_000_000_000,
+    100_000_000_000_000_000, 1_000_000_000_000_000_000,
+];
+
+fn power(n: usize) -> i128 {
+    if n <= PLACES { POWERS[n] as i128 } else { 0 }
+}
+
+const ABSENT: u64 = 0;
+const INT: u64 = 1;
+const FLOAT: u64 = 2;
+const FALSE: u64 = 3;
+const TRUE: u64 = 4;
+
+/// The value of a keyword: a kind, and the number or the bits of the float. Any other kind is no number.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Value {
+    kind: u64,
+    at: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Limits {
+    min: Value,
+    above: Value,
+    max: Value,
+    below: Value,
+    step: Value,
+    integer: bool,
+}
+
+/// A 128-bit number as its two halves, the lower one first.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Wide {
+    low: u64,
+    high: u64,
+}
+
+impl Wide {
+    fn of(v: i128) -> Self {
+        Self { low: v as u64, high: ((v as u128) >> 64) as u64 }
+    }
+
+    fn value(self) -> i128 {
+        ((self.high as u128) << 64 | self.low as u128) as i128
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Range {
+    min: Wide,
+    max: Wide,
+    modulus: u64,
+    places: u32,
+    integer: bool,
+}
+
+/// What is wrong with a range, if anything, the keyword it is about, and the number that the message names.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Ranged {
+    code: u8,
+    key: u8,
+    n: Wide,
+    range: Range,
+}
+
+const KEY_MIN: u8 = 0;
+const KEY_ABOVE: u8 = 1;
+const KEY_MAX: u8 = 2;
+const KEY_BELOW: u8 = 3;
+const KEY_STEP: u8 = 4;
+
+const PRECISION: u8 = 1;
+const WITHOUT: u8 = 2;
+const EMPTY: u8 = 3;
+const STEP_NUMBER: u8 = 4;
+const STEP_PLACES: u8 = 5;
+const STEP_MODULUS: u8 = 6;
+const STEP_NONE: u8 = 7;
+
+struct RangeWrong {
+    code: u8,
+    key: u8,
+    n: i128,
+}
+
+struct Bounds {
+    min: i128,
+    max: i128,
+    modulus: i128,
+    places: usize,
+}
+
+/// The number that ASCII digits write. No caller has more than 36 of them, so nothing wraps.
+fn number_of(digits: &[u8]) -> i128 {
+    let mut n = 0i128;
+    for &d in digits {
+        n = n.wrapping_mul(10).wrapping_add((d & 15) as i128);
+    }
+    n
+}
+
+/// Where the point is, or the end.
+fn point(text: &[u8]) -> usize {
+    let mut i = 0;
+    while i < text.len() && text[i] != b'.' {
+        i += 1;
+    }
+    i
+}
+
+/// A number times 10^18, exactly. `None`: it has more fraction digits. Past the digits a number may have only its
+/// side matters.
+fn scaled(v: Value) -> Option<i128> {
+    if v.kind == INT {
+        return Some((v.at as i64 as i128).wrapping_mul(SCALE));
+    }
+    let f = f64::from_bits(v.at);
+    if v.kind != FLOAT || !f.is_finite() {
+        return None;
+    }
+    if f.abs() >= 1e18 {
+        return Some(if f < 0.0 { -LIMIT - SCALE } else { LIMIT + SCALE });
+    }
+    let text = f.abs().to_string();
+    let text = text.as_bytes();
+    let dot = point(text);
+    let whole = text.get(..dot).unwrap_or(&[]);
+    let fraction = text.get(dot.saturating_add(1)..).unwrap_or(&[]);
+    if fraction.len() > PLACES {
+        return None;
+    }
+    let tail = number_of(fraction).wrapping_mul(power(PLACES - fraction.len()));
+    let n = number_of(whole).wrapping_mul(SCALE).wrapping_add(tail);
+    Some(if f.is_sign_negative() { n.wrapping_neg() } else { n })
+}
+
+/// A `multipleOf` as its digits and how many of them are behind the point.
+fn step_digits(v: Value) -> Option<(i128, usize)> {
+    if v.kind == INT {
+        let n = v.at as i64;
+        return if n > 0 { Some((n as i128, 0)) } else { None };
+    }
+    let f = f64::from_bits(v.at);
+    if v.kind != FLOAT || !f.is_finite() || !(f > 0.0) {
+        return None;
+    }
+    let text = f.to_string();
+    let text = text.as_bytes();
+    let dot = point(text);
+    let whole = text.get(..dot).unwrap_or(&[]);
+    let mut fraction = text.get(dot.saturating_add(1)..).unwrap_or(&[]);
+    while let [more @ .., b'0'] = fraction {
+        fraction = more;
+    }
+    if whole.len().saturating_add(fraction.len()) > 36 {
+        return None;
+    }
+    let mut n = number_of(whole);
+    for &d in fraction {
+        n = n.wrapping_mul(10).wrapping_add((d & 15) as i128);
+    }
+    Some((n, fraction.len()))
+}
+
+/// The largest multiple of `SCALE` up to `a`, in units of it.
+fn floor(a: i128) -> i128 {
+    let q = a / SCALE;
+    if a % SCALE < 0 { q.wrapping_sub(1) } else { q }
+}
+
+/// Some multiple of `m` lies in `a ..= b`.
+fn multiple_in(a: i128, b: i128, m: i128) -> bool {
+    if a > b || m <= 0 {
+        return false;
+    }
+    let rest = a % m;
+    let up = if rest > 0 { m.wrapping_sub(rest) } else { rest.wrapping_neg() };
+    a.wrapping_add(up) <= b
+}
+
+fn gcd(mut a: i128, mut b: i128) -> i128 {
+    while b > 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// An exclusive bound: its number, or whether it is draft 4's `true`, which makes the inclusive one exclusive.
+fn open_bound(v: Value, inclusive: Value, key: u8) -> Result<(Option<i128>, bool), RangeWrong> {
+    match v.kind {
+        ABSENT | FALSE => Ok((None, false)),
+        TRUE if inclusive.kind != ABSENT => Ok((None, true)),
+        TRUE => Err(RangeWrong { code: WITHOUT, key, n: 0 }),
+        _ => match scaled(v) {
+            Some(n) => Ok((Some(n), false)),
+            None => Err(RangeWrong { code: PRECISION, key, n: 0 }),
+        },
+    }
+}
+
+fn bound(v: Value, key: u8) -> Result<Option<i128>, RangeWrong> {
+    if v.kind == ABSENT {
+        return Ok(None);
+    }
+    match scaled(v) {
+        Some(n) => Ok(Some(n)),
+        None => Err(RangeWrong { code: PRECISION, key, n: 0 }),
+    }
+}
+
+// TODO(rusty-bends-overhaul): a range that is accepted holds a value, a multiple of its step if it has one, and its
+// ends, its step's remainder and its places stay inside what the automaton follows.
+fn bounds(l: &Limits) -> Result<Bounds, RangeWrong>
+    ensures inside {
+        (r : types.grammar-range-Bounds) → result ≡ Ok r → (r.min ≤ℤ r.max) × (r.modulus ≤ℤ pos 65535) × (r.places ≤ 18)
+    }
+{
+    let (above, min_open) = open_bound(l.above, l.min, KEY_ABOVE)?;
+    let (below, max_open) = open_bound(l.below, l.max, KEY_BELOW)?;
+    let (mut min, mut max) = (-LIMIT, LIMIT);
+    if let Some(m) = bound(l.min, KEY_MIN)? {
+        min = min.max(m.saturating_add(min_open as i128));
+    }
+    if let Some(m) = above {
+        min = min.max(m.saturating_add(1));
+    }
+    if let Some(m) = bound(l.max, KEY_MAX)? {
+        max = max.min(m.saturating_sub(max_open as i128));
+    }
+    if let Some(m) = below {
+        max = max.min(m.saturating_sub(1));
+    }
+    if min <= max && l.integer {
+        min = floor(min.wrapping_neg()).wrapping_neg().wrapping_mul(SCALE);
+        max = floor(max).wrapping_mul(SCALE);
+    }
+    if min > max {
+        let key = if l.min.kind != ABSENT {
+            KEY_MIN
+        } else if l.above.kind != ABSENT {
+            KEY_ABOVE
+        } else if l.max.kind != ABSENT {
+            KEY_MAX
+        } else if l.below.kind != ABSENT {
+            KEY_BELOW
+        } else {
+            KEY_MIN
+        };
+        return Err(RangeWrong { code: EMPTY, key, n: 0 });
+    }
+    if l.step.kind == ABSENT {
+        return Ok(Bounds { min, max, modulus: 0, places: 0 });
+    }
+    let Some((mut modulus, mut places)) = step_digits(l.step) else {
+        return Err(RangeWrong { code: STEP_NUMBER, key: KEY_STEP, n: 0 });
+    };
+    if places > PLACES {
+        return Err(RangeWrong { code: STEP_PLACES, key: KEY_STEP, n: places as i128 });
+    }
+    if l.integer {
+        // an integer is a multiple of D / 10^n iff it is one of D / gcd(D, 10^n)
+        let common = gcd(modulus, power(places));
+        if common > 0 {
+            modulus /= common;
+        }
+        places = 0;
+    }
+    if modulus > MAX_MODULUS {
+        return Err(RangeWrong { code: STEP_MODULUS, key: KEY_STEP, n: modulus });
+    }
+    if !multiple_in(min, max, modulus.wrapping_mul(power(PLACES - places))) {
+        return Err(RangeWrong { code: STEP_NONE, key: KEY_STEP, n: 0 });
+    }
+    if modulus == 1 && places == 0 && l.integer {
+        modulus = 0;
+    }
+    Ok(Bounds { min, max, modulus, places })
+}
+
+/// As `Range::new`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_grammar_range(limits: &Limits, out: &mut Ranged) {
+    let nothing = Range { min: Wide::of(0), max: Wide::of(0), modulus: 0, places: 0, integer: limits.integer };
+    *out = match bounds(limits) {
+        Ok(b) => Ranged {
+            code: 0,
+            key: 0,
+            n: Wide::of(0),
+            range: Range { min: Wide::of(b.min), max: Wide::of(b.max), modulus: b.modulus as u64, places: b.places as u32, integer: limits.integer },
+        },
+        Err(e) => Ranged { code: e.code, key: e.key, n: Wide::of(e.n), range: nothing },
+    };
+}
+
+/// As `Range::holds`: the number lies in the range and on its step. `false` for a range that `gr_grammar_range`
+/// never gives.
+// TODO(rusty-bends-overhaul): true only for a number between the ends that is a multiple of the step.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_grammar_holds(range: &Range, v: &Value) -> bool {
+    let Some(x) = scaled(*v) else { return false };
+    if x < range.min.value() || x > range.max.value() || range.integer && x % SCALE != 0 {
+        return false;
+    }
+    if range.modulus == 0 {
+        return true;
+    }
+    if range.modulus > 65535 || range.places > 18 {
+        return false;
+    }
+    let step = (range.modulus as i128).wrapping_mul(power(PLACES - range.places as usize));
+    step > 0 && x % step == 0
+}
+
+/// As `scaled`: `false` for no number of the supported precision.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_grammar_scaled(v: &Value, out: &mut Wide) -> bool {
+    match scaled(*v) {
+        Some(n) => {
+            *out = Wide::of(n);
+            true
+        }
+        None => false,
+    }
+}
+
+/// As `step_digits`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_grammar_step(v: &Value, digits: &mut Wide, places: &mut u32) -> bool {
+    match step_digits(*v) {
+        Some((n, p)) => {
+            (*digits, *places) = (Wide::of(n), p as u32);
+            true
+        }
+        None => false,
+    }
+}

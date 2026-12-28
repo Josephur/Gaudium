@@ -26,7 +26,7 @@ No built image is in the repository. Build it, run both checks, then hand the `.
 
 | file | what |
 |---|---|
-| `fw/nicfw.h` | the layout the image and the engine share (control block, mailbox, request words, limits); `gaudium/src/nic/layout.rs` holds the same numbers and a test compares them |
+| `fw/nicfw.h` | the layout the image and the engine share (control block, mailbox, request words, limits); `gaudium/card/src/nic/layout.rs` holds the same numbers and a test compares them |
 | `fw/main.c` | boot, the start handshake, the two address windows, the mailbox and the workers |
 | `fw/crt0.S` | vector table, reset code, fault handler, data-cache flush |
 | `fw/link.ld`, `fw/pack.py` | memory layout; the container the runtime loads (header, data-memory image, code image) |
@@ -81,7 +81,7 @@ or mismatched projections, BF16 magnitudes, both single-row banks and every refu
 configuration, each argument out of range, an address outside the process's device memory, an odd address, a
 buffer across a window's end). The expected values come from
 `check/gen_scenario.py`'s own integer model, so a scenario also checks the firmware's arithmetic bit for bit.
-The engine's model (`gaudium/src/nic/twin.rs`) is tested against the same files, and `gaudium --nic-selftest`
+The engine's model (`gaudium/card/src/nic/twin.rs`) is tested against the same files, and `gaudium --nic-selftest`
 compares a card's answers with that model at real shapes.
 
 Regenerate the scenarios after a layout change: `python3 check/gen_scenario.py radar > check/scenario_radar.txt`

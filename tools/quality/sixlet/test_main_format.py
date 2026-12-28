@@ -28,7 +28,7 @@ def compile_writer(executable):
     source = f"""
         use std::io::Write;
         #[allow(dead_code)]
-        #[path={json.dumps(str(SRC / "json.rs"))}] mod json;
+        #[path={json.dumps(str(SRC.parent / "files/src/json.rs"))}] mod json;
         use json::quote_json;
         #[path={json.dumps(str(COMMAND.with_suffix("") / "batch/records.rs"))}] mod records;
         {writer}

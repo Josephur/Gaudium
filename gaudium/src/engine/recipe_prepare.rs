@@ -32,13 +32,7 @@ pub enum DecodeRecipe {
     InklingDraftContext(u64),
 }
 
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PreparedDecodeRecipe {
-    Cached,
-    Built,
-    Contended,
-}
+pub use crate::synapse::graph::PreparedDecodeRecipe;
 
 /// Describe the graph before touching vendor state. A panic in a deferred builder is
 /// reported as a preparation failure and cannot unwind across the server's operation lock.

@@ -359,9 +359,22 @@ pub(crate) fn capped(list: &[u8], scored: usize, cap: f32) -> Result<Option<Vec<
     Ok(Some(out.iter().flatten().flat_map(|w| w.to_le_bytes()).collect()))
 }
 
-/// The score below which the sampler weighs nothing, behind the largest key of its row.
+/// The score below which the sampler draws nothing, behind the largest key of its row.
 pub(crate) fn window(largest: i16, dev: &DevSampleParams) -> f32 {
-    val_of_key(key_ceil(score(largest) - dev.f[1]))
+    val_of_key(floor_key(score(largest), dev))
+}
+
+/// The sampler's key below which no token of a row can be drawn, by the row's largest score `m` alone: the end
+/// of the window or, without top-p, the min-p floor. Top-p weighs all of the window before min-p cuts it, so
+/// with it the scores between the two still move the threshold.
+// TODO(rusty-bends-overhaul): never above the key of the threshold `row_support` ends at.
+fn floor_key(m: f32, dev: &DevSampleParams) -> i32 {
+    let window = key_ceil(m - dev.f[1]);
+    if dev.i[3] & (F_MINP | F_TOPP) == F_MINP {
+        window.max(key_ceil(m + dev.f[3]))
+    } else {
+        window
+    }
 }
 
 /// The draw at `seq_pos` from `near`, every token whose key is above `bound`, where these decide it.
@@ -429,7 +442,8 @@ pub enum FallbackReason {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ShortlistOutcome {
     /// Mathematically proven bit-for-bit identical to
-    /// `crate::sampler::sample_row(full_row, dev, 0, seq_pos, true)`.
+    /// `crate::sampler::sample_row(full_row, dev, 0, seq_pos, true)`, but for the search's `state` where a
+    /// min-p floor above the part's end decides in place of a top-k.
     Exact(SampleResult),
     /// At least one BF16 element in `0..vocab` was NaN or ±Inf (`(bits & 0x7F80) == 0x7F80`).
     NonFinite,
@@ -452,7 +466,7 @@ pub(crate) fn supported(dev: &DevSampleParams) -> bool {
 
 /// The draw of [`crate::sampler::sample_row`] from a part of the row: `ids` / `bits` hold every
 /// token whose score may be above `tail_max` (`tail_bits` its BF16), and at least top-k of them
-/// reach it, unless the sampler's window ends above it.
+/// reach it, unless the sampler's window or its min-p floor ([`floor_key`]) ends above it.
 // TODO(rusty-bends-overhaul): Never emit a token unless thr_A > tail_max strictly and every entry at or above thr_A is listed.
 pub(crate) fn sample_entries(
     ids: &[i32],
@@ -498,7 +512,8 @@ pub(crate) fn sample_entries(
     for round in 0..NIT {
         st = search_step(round, st, dev, true, |tv, phase_b| totals(vocab, &listed, m, inv_t, tv, phase_b));
     }
-    let k_a = st.lo;
+    // (a top-k the part cannot count ends at or below `tail_max`: the floor then is the threshold)
+    let k_a = st.lo.max(floor_key(m, dev));
     let thr_a = val_of_key(k_a);
     // Strict IEEE-754 `>`: rejects ties at the cutoff (including `+0.0` vs `-0.0`).
     if !thr_a.is_finite() || thr_a <= tail_max || thr_a > m {
@@ -645,9 +660,10 @@ mod tests {
         got.inspect(|&t| assert_eq!(t as usize, sample_row(row, dev, 0, pos, true).token, "position {pos}, {dev:?}")).is_some()
     }
 
-    const SETTINGS: [(f32, u64, f32, f32); 8] = [
+    const SETTINGS: [(f32, u64, f32, f32); 10] = [
         (1.0, 64, 0.95, 0.0), (1.0, 20, 0.95, 0.0), (0.7, 20, 0.8, 0.0), (0.6, 128, 1.0, 0.05),
         (1.3, 1, 1.0, 0.0), (2.0, 40, 0.5, 0.1), (0.05, 0, 0.9, 0.0), (1.0, 100, 1.0, 0.0),
+        (1.0, 0, 1.0, 0.005), (0.7, 128, 1.0, 0.005),
     ];
 
     fn settings(seed: u64, vocab: usize) -> Vec<DevSampleParams> {
@@ -668,6 +684,40 @@ mod tests {
             }
         }
         assert!(decided * 10 >= tried * 9, "{decided} of {tried} rows decided");
+    }
+
+    /// Without a top-k the min-p floor ends the support: the list decides wherever its bound is below that
+    /// floor, also where the floor is a score many tokens share, and nowhere else.
+    #[test]
+    fn a_min_p_floor_above_the_bound_decides_the_draw() {
+        let of = |temperature, top_k, top_p, min_p, seed| SampleParams { temperature, top_k, top_p, min_p, seed, ..Default::default() }.to_dev(131_072);
+        let (mut told, mut asked) = (0, 0);
+        for seed in 0..12 {
+            let row = row(seed, 131_072, 30.0);
+            for (t, k, p) in [(1.0, 0, 0.005), (0.7, 0, 0.005), (1.0, 0, 1.0), (1.0, 64, 0.05), (1.0, 128, 0.005)] {
+                asked += 1;
+                told += u32::from(check(&row, &of(t, k, 1.0, p, seed), seed as u32));
+            }
+            // the same rows without the floor, or with a top-p that weighs what lies below it
+            for dev in [of(1.0, 0, 1.0, 0.0, seed), of(1.0, 0, 0.95, 0.005, seed)] {
+                assert!(!check(&row, &dev, seed as u32));
+            }
+        }
+        assert!(told * 10 >= asked * 9, "{told} of {asked}");
+        // the tokens at the floor itself: `at` of them in lane 9, which keeps six, behind the largest score
+        let best = 8.0f32;
+        for (min_p, step) in [(0.5f32, 0.0f32), (0.005, 0.0), (0.005, 0.03125), (0.005, -0.03125)] {
+            let dev = of(1.0, 0, 1.0, min_p, 3);
+            let floor = val_of_key(key_ceil(best + dev.f[3]));
+            for at in [1, KEPT - 1, KEPT, KEPT + 1, 40] {
+                let mut row = vec![f32_to_bf16_rne(-20.0); 131_072];
+                row[77] = f32_to_bf16_rne(best);
+                (0..at).for_each(|v| row[9 + LANES * (v + 2)] = f32_to_bf16_rne(floor + step));
+                let reaches = bf16_to_f32(row[9 + LANES * 2]) >= floor;
+                let got = (0..64).filter(|&pos| check(&row, &dev, pos)).count();
+                assert_eq!(got, if at > KEPT && reaches { 0 } else { 64 }, "{at} tokens {step} from the floor of {min_p}");
+            }
+        }
     }
 
     #[test]

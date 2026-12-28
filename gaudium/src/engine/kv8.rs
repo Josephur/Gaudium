@@ -965,7 +965,7 @@ mod tests {
         let dc = spec::dflash2::DFlash2Cfg::from_json(spec::dflash2::tests::CFG_27B).unwrap();
         let k4 = spec_27b(KvDtype::KvK8v4);
         let gb =
-            spec::dflash2::build_step_graph_as(&k4, &dc, 8192, 2, dc.block, dc.block, &[], false);
+            spec::dflash2_step::build_step_graph_as(&k4, &dc, 8192, 2, dc.block, dc.block, &[], false);
         assert_eq!(tensor(&gb, "L3_kcache").unwrap().0, SynDataType::Fp8_143);
         assert_eq!(tensor(&gb, "L3_vcache").unwrap().0, SynDataType::Uint8);
         assert_eq!(tensor(&gb, "L3_vscale").unwrap().0, SynDataType::Bf16);

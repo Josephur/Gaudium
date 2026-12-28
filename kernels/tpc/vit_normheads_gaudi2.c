@@ -26,15 +26,39 @@ void main(tensor y, tensor w, tensor cs, tensor o, int inv_bits, int eps_bits, i
     for (int n = idx[0]; n < idx[0] + isz[0]; ++n) {
         const float64 c = v_f32_ld_tnsr_b(((int5){0, n, 0, 0, 0}), cs);
         const float64 s = v_f32_ld_tnsr_b(((int5){64, n, 0, 0, 0}), cs);
-        for (int h = 0; h < H; ++h) {
-            float128 a = LD_SUM(((int5){128 * h, n, 0, 0, 0}), y, N);
-            a.v1 = CLIP_TO(y, a.v1); a.v2 = CLIP_TO(y, a.v2);
-            const float64 g = RSQRT(REDUCE_ADD(a.v1 * a.v1 + a.v2 * a.v2) * inv + eps);
-            const float64 p = a.v1 * g * w0, q = a.v2 * g * w1;
-            float128 r;
-            r.v1 = p * c - q * s;
-            r.v2 = q * c + p * s;
-            ST_HEAD(n, h, o, part, r)
+        // The reduction broadcasts its result within each dual group.
+        // Pack four heads into those lanes for a single reciprocal root.
+        const int64 lane = (int64)read_lane_id_4b_b() & 3;
+        for (int base = 0; base < H; base += 4) {
+            float128 values[4];
+            float64 packed = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int h = s_i32_min(base + i, H - 1);
+                const int5 lo = {128 * h, n, 0, 0, 0}, hi = {128 * h + 64, n, 0, 0, 0};
+                const int5 rest = {0, N, 0, 0, 0};
+                const float64 first = v_f32_ld_tnsr_b(lo, y) + v_f32_ld_tnsr_b(lo + rest, y);
+                const float64 second = v_f32_ld_tnsr_b(hi, y) + v_f32_ld_tnsr_b(hi + rest, y);
+                float128 a;
+                WH_DEINTERLEAVE_PAIR(first, second, a.v1, a.v2, PAIR_G, PAIR_4, PAIR_8, PAIR_ODD);
+                a.v1 = CLIP_TO(y, a.v1); a.v2 = CLIP_TO(y, a.v2);
+                values[i] = a;
+                const float64 sum = REDUCE_ADD(a.v1 * a.v1 + a.v2 * a.v2);
+                packed = v_f32_sel_eq_i32_b(lane, i, sum, packed);
+            }
+            const float64 scales = RSQRT(packed * inv + eps);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int h = base + i;
+                if (h < H) {
+                    const float64 g = v_f32_shuffle_b(scales, (uchar256)(128 + i), 0, scales);
+                    const float64 p = values[i].v1 * g * w0, q = values[i].v2 * g * w1;
+                    float128 r;
+                    r.v1 = p * c - q * s;
+                    r.v2 = q * c + p * s;
+                    ST_HEAD(n, h, o, part, r)
+                }
+            }
         }
     }
 }

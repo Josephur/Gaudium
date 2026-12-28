@@ -10,6 +10,12 @@
     const float128 o##i_ = v_f32_add_x2_b(v_convert_bf16_to_f32_all_b(rb##i_), nb##i_.v1, nb##i_.v2);
 #define ADD_ST(i_) v_bf16_st_tnsr(c##i_, y, v_convert_f32_to_bf16_all_b(o##i_));
 
+// Four groups cover a hidden row. Load each group before its residual chain.
+#define ADD_GROUP(op_) op_(0) op_(1) op_(2) op_(3) op_(4) op_(5) op_(6) op_(7) op_(8) op_(9) op_(10) op_(11) op_(12)
+#define ADD_INPUT(i_) MG_NORM_LD(i_, x, w)
+#define ADD_NORM(i_) MG_NORM_N(i_, s, 1.0f)
+#define GROUP_WIDTH (13 * 128)
+
 void main(tensor x, tensor w, tensor res, tensor y, int eps_bits)
 {
     const int5 idx = get_index_space_offset();
@@ -20,15 +26,16 @@ void main(tensor x, tensor w, tensor res, tensor y, int eps_bits)
 
     for (int p = idx[0]; p < idx[0] + isz[0]; ++p) {
         MG_NORM_SCALE(s, x, p, C, eps, invc)
-        int k = 0;
-        for (; k + 512 <= C; k += 512) {
-            MG_NORM_LD(0, x, w) MG_NORM_LD(1, x, w) MG_NORM_LD(2, x, w) MG_NORM_LD(3, x, w)
-            ADD_LD(0) ADD_LD(1) ADD_LD(2) ADD_LD(3)
-            MG_NORM_N(0, s, 1.0f) MG_NORM_N(1, s, 1.0f) MG_NORM_N(2, s, 1.0f) MG_NORM_N(3, s, 1.0f)
-            ADD_ACT(0) ADD_ACT(1) ADD_ACT(2) ADD_ACT(3)
-            ADD_ST(0) ADD_ST(1) ADD_ST(2) ADD_ST(3)
+        const int groups = C / GROUP_WIDTH;
+        for (int j = 0; j < groups; ++j) {
+            const int k = j * GROUP_WIDTH;
+            ADD_GROUP(ADD_INPUT)
+            ADD_GROUP(ADD_LD)
+            ADD_GROUP(ADD_NORM)
+            ADD_GROUP(ADD_ACT)
+            ADD_GROUP(ADD_ST)
         }
-        for (; k < C; k += 128) {
+        for (int k = groups * GROUP_WIDTH; k < C; k += 128) {
             MG_NORM_LD(0, x, w)
             ADD_LD(0)
             MG_NORM_N(0, s, 1.0f)

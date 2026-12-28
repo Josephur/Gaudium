@@ -1,0 +1,201 @@
+//! The header of a BMP file, as `gaudium_pictures::image::decode::bmp` reads it in Rust.
+#![dialect(Rust)]
+use super::{le16, le32};
+
+const BMP_NOT: u8 = 1;
+const BMP_CUT: u8 = 2;
+/// `a`: the size of the header.
+const BMP_HEADER: u8 = 3;
+const BMP_ZERO: u8 = 4;
+/// `a`: the bits of a pixel.
+const BMP_BITS: u8 = 5;
+/// Run-length data on more than 8 bits. `a`: the bits.
+const BMP_RUNS: u8 = 6;
+const BMP_MASKS: u8 = 7;
+const BMP_EMBEDDED: u8 = 8;
+/// `a`: the compression.
+const BMP_COMPRESSION: u8 = 9;
+/// `a`: the colours.
+const BMP_PALETTE: u8 = 10;
+
+const INDEXED: u8 = 0;
+const RGB555: u8 = 1;
+const RGB565: u8 = 2;
+/// `size` bytes for a pixel, with its red, green, blue and alpha at `red`, `green`, `blue` and `alpha`.
+const BYTES: u8 = 3;
+/// For `alpha`: there is none.
+const NO_ALPHA: u8 = 255;
+
+/// What the header of a BMP file says.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BmpHead {
+    code: u8,
+    top_down: bool,
+    /// 0: none, 1: runs of bytes, 2: runs of half bytes.
+    compression: u8,
+    samples: u8,
+    size: u8,
+    red: u8,
+    green: u8,
+    blue: u8,
+    alpha: u8,
+    /// 3 behind a core header, else 4.
+    entry_size: u8,
+    a: u32,
+    width: u32,
+    height: u32,
+    bits: u32,
+    colours: u32,
+    data_offset: u32,
+    /// Where the header ends, and the masks behind a header of 40 bytes.
+    end: usize,
+    after_masks: usize,
+}
+
+#[inline(always)]
+fn bmp_bad(code: u8, a: u32) -> BmpHead
+    ensures same { result.code ≡ code }
+{
+    BmpHead {
+        code, top_down: false, compression: 0, samples: 0, size: 0, red: 0, green: 0, blue: 0, alpha: 0, entry_size: 0,
+        a, width: 0, height: 0, bits: 0, colours: 0, data_offset: 0, end: 0, after_masks: 0,
+    }
+}
+
+/// How the bytes of a pixel are laid out: `samples`, `size`, and where the red, green, blue and alpha are.
+#[derive(Clone, Copy)]
+struct Layout {
+    samples: u8,
+    size: u8,
+    red: u8,
+    green: u8,
+    blue: u8,
+    alpha: u8,
+}
+
+const fn bytes(size: u8, red: u8, green: u8, blue: u8, alpha: u8) -> Layout {
+    Layout { samples: BYTES, size, red, green, blue, alpha }
+}
+
+const PLAIN: Layout = Layout { samples: INDEXED, size: 0, red: 0, green: 0, blue: 0, alpha: NO_ALPHA };
+
+/// The layout of a depth without masks.
+#[inline(always)]
+fn for_depth(bits: u32) -> Layout {
+    match bits {
+        16 => Layout { samples: RGB555, ..PLAIN },
+        24 => bytes(3, 2, 1, 0, NO_ALPHA),
+        32 => bytes(4, 2, 1, 0, NO_ALPHA),
+        _ => PLAIN,
+    }
+}
+
+/// The layout that the masks of red, green, blue and alpha ask for, if it is one that is read. With 32 bits each
+/// colour is one whole byte.
+fn for_masks(bits: u32, m: [u32; 4]) -> Option<Layout> {
+    const B0: u32 = 0xff;
+    const B1: u32 = 0xff00;
+    const B2: u32 = 0x00ff_0000;
+    const B3: u32 = 0xff00_0000;
+    match bits {
+        16 => match (m[0], m[1], m[2]) {
+            (0xf800, 0x07e0, 0x001f) => Some(Layout { samples: RGB565, ..PLAIN }),
+            (0x7c00, 0x03e0, 0x001f) => Some(Layout { samples: RGB555, ..PLAIN }),
+            _ => None,
+        },
+        24 => if m[0] == B2 && m[1] == B1 && m[2] == B0 { Some(for_depth(24)) } else { None },
+        32 => match (m[0], m[1], m[2], m[3]) {
+            (0, 0, 0, 0) => Some(bytes(4, 2, 1, 0, 3)),
+            (B2, B1, B0, 0) => Some(bytes(4, 2, 1, 0, NO_ALPHA)),
+            (B3, B2, B1, 0) => Some(bytes(4, 3, 2, 1, NO_ALPHA)),
+            (B3, B1, B0, 0) => Some(bytes(4, 3, 1, 0, NO_ALPHA)),
+            (B3, B2, B1, B0) => Some(bytes(4, 3, 2, 1, 0)),
+            (B0, B1, B2, B3) => Some(bytes(4, 0, 1, 2, 3)),
+            (B2, B1, B0, B3) => Some(bytes(4, 2, 1, 0, 3)),
+            (B3, B1, B0, B2) => Some(bytes(4, 3, 1, 0, 2)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The header of a BMP file: the file header of 14 bytes and the core or info header behind it.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_bmp_head(b: &[u8]) -> BmpHead
+    ensures inside {
+        result.code ≡ 0 → (0 < result.width) × (0 < result.height) × (result.end ≤ result.after_masks) × (result.after_masks ≤ length b.now)
+          × (0 < result.bits) × (result.bits ≤ 32)
+    }
+{
+    if !b.starts_with(b"BM") {
+        return bmp_bad(BMP_NOT, 0);
+    }
+    let (Some(data_offset), Some(header_size)) = (le32(b, 10), le32(b, 14)) else { return bmp_bad(BMP_CUT, 0) };
+    if !matches!(header_size, 12 | 40 | 52 | 56 | 64 | 108 | 124) {
+        return bmp_bad(BMP_HEADER, header_size);
+    }
+    let end = 14 + header_size as usize;
+    if b.len() < end {
+        return bmp_bad(BMP_CUT, 0);
+    }
+    let (width, height, top_down, bits, code, colours) = if header_size == 12 {
+        let (Some(w), Some(h), Some(depth)) = (le16(b, 18), le16(b, 20), le16(b, 24)) else { return bmp_bad(BMP_CUT, 0) };
+        (w, h, false, depth, 0u32, 0u32)
+    } else {
+        let (Some(w), Some(rows), Some(depth), Some(c), Some(n)) = (le32(b, 18), le32(b, 22), le16(b, 28), le32(b, 30), le32(b, 46)) else {
+            return bmp_bad(BMP_CUT, 0);
+        };
+        // a height whose top byte is 0xFF counts the rows of an image that begins at its top
+        let top_down = rows >> 24 == 0xff;
+        (w, if top_down { rows.wrapping_neg() } else { rows }, top_down, depth, c, n)
+    };
+    if width == 0 || height == 0 {
+        return bmp_bad(BMP_ZERO, 0);
+    }
+    if !matches!(bits, 1 | 4 | 8 | 16 | 24 | 32) {
+        return bmp_bad(BMP_BITS, bits);
+    }
+    let mut after_masks = end;
+    let (compression, layout) = match code {
+        0 => (0u8, for_depth(bits)),
+        1 | 2 => {
+            if bits > 8 {
+                return bmp_bad(BMP_RUNS, bits);
+            }
+            (code as u8, PLAIN)
+        }
+        3 => {
+            // headers of 52 bytes and more hold the masks, and that of alpha from 56 on. Behind one of 40 bytes
+            // the three of the colours follow
+            let (at, with_alpha) = match header_size {
+                40 => (end, false),
+                52 => (54, false),
+                _ => (54, true),
+            };
+            let (Some(red), Some(green), Some(blue)) = (le32(b, at), le32(b, at + 4), le32(b, at + 8)) else { return bmp_bad(BMP_CUT, 0) };
+            let mut alpha = 0;
+            if with_alpha {
+                let Some(mask) = le32(b, at + 12) else { return bmp_bad(BMP_CUT, 0) };
+                alpha = mask;
+            }
+            if header_size == 40 {
+                after_masks = end + 12;
+            }
+            match for_masks(bits, [red, green, blue, alpha]) {
+                Some(layout) => (0u8, layout),
+                None => return bmp_bad(BMP_MASKS, 0),
+            }
+        }
+        4 | 5 => return bmp_bad(BMP_EMBEDDED, 0),
+        other => return bmp_bad(BMP_COMPRESSION, other),
+    };
+    let colours = if colours == 0 && bits <= 8 { 1u32 << bits } else { colours };
+    if bits <= 8 && colours > 65536 {
+        return bmp_bad(BMP_PALETTE, colours);
+    }
+    BmpHead {
+        code: 0, top_down, compression, samples: layout.samples, size: layout.size, red: layout.red, green: layout.green, blue: layout.blue,
+        alpha: layout.alpha, entry_size: if header_size == 12 { 3 } else { 4 }, a: 0, width, height, bits, colours, data_offset, end, after_masks,
+    }
+}

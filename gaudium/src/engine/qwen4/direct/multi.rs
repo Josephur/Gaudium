@@ -2114,7 +2114,7 @@ mod tests {
                                 let words = p.spec.operands.iter().position(|o| matches!(o, Output(U32)));
                                 for (n, (a, o)) in args.iter().zip(p.spec.operands).enumerate() {
                                     // A publisher writes only from its word coordinate on (a list of the words behind it whole).
-                                    let sliced = rows::publishes(p.file) || p.file == group::COPY;
+                                    let sliced = rows::publishes(p.file) || matches!(p.file, group::COPY | rows::COPY);
                                     let skip = match (o, scalars.as_slice()) {
                                         (Output(U32), [v]) if sliced && Some(n) == words => 4 * u64::from(*v),
                                         _ => 0,
@@ -2404,7 +2404,7 @@ mod tests {
     /// same tensors. A route publisher alone writes to another place, that of its words in the table.
     fn same_but_for_the_route_place<S: PartialEq + std::fmt::Debug>(label: &str, a: (&Program, &[Tensor], S), b: (&Program, &[Tensor], S)) {
         let place = match a.0.file {
-            group::COPY => Some(1),
+            group::COPY | rows::COPY => Some(1),
             f if rows::publishes(f) => Some(2),
             _ => None,
         };

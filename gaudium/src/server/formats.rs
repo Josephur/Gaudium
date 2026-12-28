@@ -370,6 +370,12 @@ fn drafters(cfg: &ServerConfig, id: &str, folders: &[PathBuf]) -> Vec<Drafter> {
     let Ok((spec, shape)) = shape_of(cfg, id) else { return Vec::new() };
     let mut found = vec![Drafter::None];
     let mut add = |d: Drafter| if !found.contains(&d) { found.push(d) };
+    if let Some(nc) = &spec.nemochonk {
+        if nc.mtp.is_some() {
+            add(Drafter::Own);
+        }
+        return found;
+    }
     if shape.family == ModelFamily::Inkling2 {
         add(Drafter::Own);
     }
@@ -391,9 +397,20 @@ fn config_of(dir: &Path) -> Option<JsonValue> {
 
 /// Whether the checkpoint at `dir` says it brings an MTP head.
 fn has_mtp_head(dir: &Path) -> bool {
-    let Some(v) = config_of(dir) else { return false };
-    let layers = |v: &JsonValue| ["num_mtp_layers", "mtp_num_hidden_layers", "num_nextn_predict_layers"].iter().any(|k| v.get(k).and_then(JsonValue::as_u64).is_some_and(|n| n > 0));
-    layers(&v) || v.get("text_config").is_some_and(layers)
+    if let Some(v) = config_of(dir) {
+        let layers = |v: &JsonValue| {
+            ["num_mtp_layers", "mtp_num_hidden_layers", "num_nextn_predict_layers"]
+                .iter()
+                .any(|k| v.get(k).and_then(JsonValue::as_u64).is_some_and(|n| n > 0))
+        };
+        if layers(&v) || v.get("text_config").is_some_and(layers) {
+            return true;
+        }
+    }
+    std::fs::read_to_string(dir.join("params.json"))
+        .ok()
+        .and_then(|s| json::parse_json(&s).ok())
+        .is_some_and(|v| v.get("mtp").and_then(JsonValue::as_object).is_some())
 }
 
 /// Whether the checkpoint at `dir` says it drafts for a model of these sizes. (The checks of a load have the
@@ -707,12 +724,15 @@ pub(super) fn describe(base: &ServerConfig, id: &str, v: &JsonValue, capacity: O
     if direct::family_of(id).is_none() {
         return Err("This entry runs on the old engine. Its formats are fixed when the server starts.".into());
     }
-    let (_, shape) = shape_of(base, id)?;
+    let (spec, shape) = shape_of(base, id)?;
     let set = crate::engine::quietly(|| loaded_as(base, id, None)).map_err(Refusal::text)?;
     let drafters = drafters(base, id, &folders(base, id, roots));
     let asked = v.get("formats").filter(|f| !matches!(f, JsonValue::Null)).map(|f| offered(parse(f)?, &drafters)).transpose()?;
     let screen = Screen {
-        base, id, shape, own_mtp: shape.family == ModelFamily::Inkling2 || has_mtp_head(&dir_of(base, id)?),
+        base, id, shape, own_mtp: match &spec.nemochonk {
+            Some(nc) => nc.mtp.is_some(),
+            None => shape.family == ModelFamily::Inkling2 || has_mtp_head(&dir_of(base, id)?),
+        },
         choice: asked.unwrap_or_else(|| set.choice.clone()),
         ctx: v.get("context").and_then(JsonValue::as_u64), capacity, drafters, names: names(base, id), asked: Default::default(),
     };

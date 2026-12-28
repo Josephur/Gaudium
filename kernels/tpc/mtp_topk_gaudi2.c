@@ -49,6 +49,7 @@ void main(tensor pv, tensor pi, tensor ps, tensor ids, tensor vals, tensor probs
         float64 MX = NEG;
         for (int c = 0; c < CH; ++c) {
             int5 c0 = {0, 0, c, t, 0}; MX = v_f32_max_b(MX, v_f32_ld_tnsr_b(c0, pv));
+#pragma unroll
             for (int i = 0; i < K; ++i) {
                 int5 cc = {0, i, c, t, 0};
                 float64 x = v_f32_ld_tnsr_b(cc, pv); int64 xi = v_i32_ld_tnsr_b(cc, pi);
@@ -57,6 +58,7 @@ void main(tensor pv, tensor pi, tensor ps, tensor ids, tensor vals, tensor probs
         }
         const float64 M = REDUCE_MAX_F(MX, P8, P4, P2, P1);   // row max (all lanes)
         float64 SS = 0.f;
+#pragma unroll 4
         for (int c = 0; c < CH; ++c) { int5 c0 = {0, 0, c, t, 0}; int5 s0 = {0, c, t, 0, 0};
             float64 lm = v_f32_ld_tnsr_b(c0, pv), ls = v_f32_ld_tnsr_b(s0, ps);
             SS = SS + v_f32_sel_grt_f32_b(lm, NEG, ls * v_exp_f32(lm - M), 0.f); }
@@ -86,6 +88,7 @@ void main(tensor logits, tensor pv, tensor pi, tensor ps, int CH, int VB)
         const int c = p % CH, t = p / CH;
         int v1 = (c + 1) * nv; if (v1 > VB) v1 = VB;
         for (int i = 0; i < K; ++i) { L[i] = NEG; I[i] = -1; }
+#pragma unroll 4
         for (int vi = c * nv; vi < v1; ++vi) {
             int5 xc = {128 * vi, t, 0, 0, 0};
             float128 x = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(xc, logits));
@@ -96,6 +99,7 @@ void main(tensor logits, tensor pv, tensor pi, tensor ps, int CH, int VB)
         for (int i = 0; i < K; ++i) { int5 oc = {0, i, c, t, 0}; v_f32_st_tnsr(oc, pv, L[i]); v_i32_st_tnsr(oc, pi, I[i]); }
         // per-lane sum of exp(x - lane max) over the chunk (second sweep over the chunk's vectors; empty lanes keep 0)
         float64 sacc = 0.f; const float64 lmax = L[0];
+#pragma unroll 4
         for (int vi = c * nv; vi < v1; ++vi) {
             int5 xc = {128 * vi, t, 0, 0, 0};
             float128 x = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(xc, logits));

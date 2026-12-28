@@ -36,14 +36,15 @@ use std::time::Instant;
 use crate::core::budget::SequenceBudget;
 use crate::core::hbm::HbmLedgerGuard;
 use crate::engine::fp8_graph::{ActCalibrator, WeightPrecision};
-use crate::engine::qwen3::spec::dflash2::{self, DFlash2};
+use crate::engine::shared::drafts::dflash2;
+use crate::engine::shared::drafts::dflash2::DFlash2;
 use crate::engine::fp8_pack::{
     act_path_of, cache_dir_of, load_act_table_kept, load_hybrid_moe_act_table, require_expert_sites, ExtPacker,
 };
 use crate::engine::packer::WeightPacker;
-use crate::engine::qwen3::KV_CHUNK;
+use crate::engine::shared::kv::KV_CHUNK;
 use crate::engine::qwen4_ple::{find_ple_embedding_prefixes, PleConfig, PleContext, Qwen4Ple};
-use crate::engine::qwen3::spec::{SpecMethod, WidthPolicy};
+use crate::engine::shared::spec::{SpecMethod, WidthPolicy};
 use crate::engine::{EngineConfig, GenEngine, GenParams, GenReport};
 use crate::json::parse_json;
 use crate::kernels::KernelEnv;
@@ -85,7 +86,7 @@ use graphs::{
 #[cfg(test)]
 use graphs::build_q4_decode_step_graph_with;
 use crate::engine::mme_moe;
-use crate::engine::qwen3::spec::replay as spec_replay;
+use crate::engine::shared::wave_names as spec_replay;
 use crate::engine::step_opts::GdnVerify;
 use packer::{is_q4_weight_or_table, Qwen4Packer};
 
@@ -192,9 +193,9 @@ fn ladder_tile(requested: u64) -> u64 {
 /// `GAUDIUM_PREFILL`, else `Q4_MAX_PREFILL_TILE` unless `cfg.prefill_tile` was explicitly narrowed).
 fn resolve_q4_prefill_tile(cfg: &EngineConfig) -> Result<u64, String> {
     let opt_tile = match &cfg.prefill {
-        Some(s) => crate::engine::qwen3::prefill::PrefillOpts::parse(s)?.tile,
+        Some(s) => crate::engine::shared::prefill_opts::PrefillOpts::parse(s)?.tile,
         None => match std::env::var("GAUDIUM_PREFILL") {
-            Ok(s) => crate::engine::qwen3::prefill::PrefillOpts::parse(&s)
+            Ok(s) => crate::engine::shared::prefill_opts::PrefillOpts::parse(&s)
                 .map_err(|e| format!("GAUDIUM_PREFILL: {e}"))?
                 .tile,
             Err(_) => 0,
@@ -208,7 +209,7 @@ fn resolve_q4_prefill_tile(cfg: &EngineConfig) -> Result<u64, String> {
         }
         return Ok(tile);
     }
-    if cfg.prefill_tile == 0 || cfg.prefill_tile == crate::engine::qwen3::MAX_PREFILL_TILE {
+    if cfg.prefill_tile == 0 || cfg.prefill_tile == crate::engine::shared::kv::TILE_MAX {
         Ok(Q4_MAX_PREFILL_TILE)
     } else {
         Ok(ladder_tile(cfg.prefill_tile))
@@ -237,7 +238,7 @@ fn split_layer(name: &str) -> Option<(usize, &str)> {
 }
 
 fn sample_settings(vocab: u64, params: &GenParams) -> crate::sampler::DevSampleParams {
-    super::qwen3::samp_rt::dev_params(params, vocab)
+    crate::engine::shared::sampling::dev_params(params, vocab)
 }
 
 /// A decode step is a token-producing launch after the prefill readout. The HTTP
@@ -274,13 +275,13 @@ fn sample_check_top(row: &[u16]) -> Result<(Vec<f32>, Vec<usize>), String> {
 
 /// Both BF16 backends record teacher-forced forks and log probabilities
 /// from the same vocabulary row before handing the token to the caller.
-fn record_pick(
+pub(in crate::engine) fn record_pick(
     params: &GenParams,
     vocab: u64,
     gen_pos: usize,
     engine_tok: i32,
     row: Option<&[u16]>,
-    forks: &mut Vec<crate::engine::qwen3::ForkRecord>,
+    forks: &mut Vec<crate::engine::shared::fork_record::ForkRecord>,
     trace: bool,
 ) -> i32 {
     let forced = params
@@ -317,7 +318,7 @@ fn record_pick(
                     .filter(|_| t >= 0)
                     .map_or(f32::NAN, |&b| crate::fp8::bf16_to_f32(b))
             };
-            forks.push(crate::engine::qwen3::ForkRecord {
+            forks.push(crate::engine::shared::fork_record::ForkRecord {
                 pos: gen_pos,
                 engine_token: engine_tok,
                 forced_token: f,
@@ -1772,6 +1773,13 @@ impl HostPle {
                 .ok_or_else(|| format!("no n-gram table for PLE layer {l} in the checkpoint"))?;
             tables.push((l, Qwen4Ple::open(dir, store, prefix, &cfg, idx)?));
         }
+        // (refused here, before a card is opened)
+        let places = crate::engine::host_table::told();
+        if !places.is_empty() {
+            for (l, table) in &tables {
+                table.join_group(&places).map_err(|e| format!("PLE L{l}: {e}"))?;
+            }
+        }
         let dim = cfg.ple_embed_dim as usize;
         Ok(Some(Self {
             cfg,
@@ -1780,6 +1788,21 @@ impl HostPle {
             tiers: Vec::new(),
             verbose: false,
         }))
+    }
+
+    /// The tables that this process keeps for several cards already, if it has them all.
+    pub(super) fn kept_for_cards(&self) -> Option<Vec<std::sync::Arc<crate::engine::qwen4_ple_ram::ResidentTable>>> {
+        self.tables.iter().map(|(_, t)| t.kept_for_cards()).collect()
+    }
+
+    /// Makes one copy of each table for several cards.
+    pub(super) fn keep_for_cards(
+        &self,
+        tier: crate::engine::qwen4_ple_tier::PleTier,
+        reserve: Option<u64>,
+    ) -> Result<Vec<std::sync::Arc<crate::engine::qwen4_ple_ram::ResidentTable>>, String> {
+        let kept = self.tables.iter().map(|(l, t)| t.keep_for_cards(*l, tier, reserve, crate::hostmem::HostMemory::read()));
+        Ok(kept.collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect())
     }
 
     /// Starts background host-RAM loading for each Direct PLE table (called right after "ready").
@@ -2916,7 +2939,7 @@ impl Qwen4Engine {
                         *draft_vocab
                     } else {
                         cfg.step
-                            .draft_rows(spec.vocab, crate::engine::qwen3::spec::mtp::DV_TAIL)?
+                            .draft_rows(spec.vocab, crate::engine::shared::drafts::draft_vocab::DV_TAIL)?
                     };
                     Some(mtp::Q4MtpCfg::validate(&spec, &sc.draft_k, nvd)?)
                 }
@@ -2972,7 +2995,7 @@ impl Qwen4Engine {
         if let Some(d) = df2.as_mut() {
             d.cfg.nvd = cfg
                 .step
-                .draft_rows(spec.vocab, crate::engine::qwen3::spec::mtp::DV_TAIL)?;
+                .draft_rows(spec.vocab, crate::engine::shared::drafts::draft_vocab::DV_TAIL)?;
             if cfg.verbose && d.cfg.nvd > 0 {
                 eprintln!(
                     "[gaudium] qwen4 dflash2: draft vocabulary {} of {} rows",
@@ -4849,7 +4872,7 @@ impl Qwen4Engine {
         params: &GenParams,
         gen_pos: usize,
         picked: (i32, Option<Vec<u16>>),
-        forks: &mut Vec<crate::engine::qwen3::ForkRecord>,
+        forks: &mut Vec<crate::engine::shared::fork_record::ForkRecord>,
     ) -> Result<i32, String> {
         let (engine_tok, mut row) = picked;
         let forced = params
@@ -6375,9 +6398,9 @@ impl GenEngine for Qwen4Engine {
     fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
         Some(self.live.profile_handle())
     }
-    fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
+    fn spec_info(&self) -> Option<crate::engine::shared::spec::SpecInfo> {
         let s = self.spec_rt.as_ref()?;
-        Some(crate::engine::qwen3::spec::readout::SpecInfo {
+        Some(crate::engine::shared::spec::SpecInfo {
             method: s.method_name(),
             draft_k: s.ks(),
             // sampled requests decode at K = 0 (`verified::q4_spec_path`)
@@ -6420,7 +6443,7 @@ impl GenEngine for Qwen4Engine {
 unsafe impl Send for Qwen4Engine {}
 
 #[cfg(test)]
-mod tests {
+pub(in crate::engine) mod tests {
     #[test]
     fn next_parity_alternates() {
         assert!(super::next_parity(false));
@@ -6524,7 +6547,7 @@ mod tests {
         }"#;
 
     /// The released 35B-A3B text geometry.
-    pub(super) fn spec_35b() -> ModelSpec {
+    pub(in crate::engine) fn spec_35b() -> ModelSpec {
         let cfg = SPEC_35B_JSON;
         let mut s = ModelSpec::from_config_json(cfg).unwrap();
         s.moe_routed = true;
@@ -7645,7 +7668,7 @@ mod tests {
     fn mtp_options_refuse_tree_and_allow_chain() {
         let base = EngineConfig::new("model".into(), "kernels".into());
         let mut chain = base.clone();
-        chain.spec = Some(crate::engine::qwen3::spec::SpecConfig {
+        chain.spec = Some(crate::engine::shared::spec::SpecConfig {
             method: SpecMethod::Mtp {
                 reference: Vec::new(),
                 tree: None,
@@ -7656,7 +7679,7 @@ mod tests {
         assert!(check_options(&chain).is_ok());
 
         let mut tree = base.clone();
-        tree.spec = Some(crate::engine::qwen3::spec::SpecConfig {
+        tree.spec = Some(crate::engine::shared::spec::SpecConfig {
             method: SpecMethod::Mtp {
                 reference: Vec::new(),
                 tree: Some(crate::tree::parse_tree_spec("4:1-2@2").unwrap()),
@@ -7672,7 +7695,7 @@ mod tests {
 
         let mut gate_df = base;
         gate_df.step.mtp_gate = true;
-        gate_df.spec = Some(crate::engine::qwen3::spec::SpecConfig {
+        gate_df.spec = Some(crate::engine::shared::spec::SpecConfig {
             method: SpecMethod::DFlash2 {
                 draft_model: "df".into(),
             },

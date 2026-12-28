@@ -25,3 +25,21 @@ fn version_flag_prints_the_crate_version() {
         assert_eq!(line.lines().count(), 1, "one line only: {line:?}");
     }
 }
+
+#[test]
+fn every_version_surface_reflects_build_commit() {
+    let plain = env!("CARGO_PKG_VERSION");
+    let expected_bin = match option_env!("GAUDIUM_BUILD_COMMIT").map(str::trim).filter(|c| !c.is_empty()) {
+        Some(c) => format!("gaudium {plain} ({c})"),
+        None => format!("gaudium {plain}"),
+    };
+    for flag in ["--version", "-V"] {
+        assert_eq!(version_output(flag).trim_end(), expected_bin);
+    }
+    // Setting the commit once at startup populates `gaudium::version()` used by `--version`,
+    // `/props`, `/gaudium/engine`, and `/ui/version.json`; later calls do not overwrite it.
+    gaudium::set_build_commit(Some(" deadbeef1234\n"));
+    assert_eq!(gaudium::version(), format!("{plain} (deadbeef1234)"));
+    gaudium::set_build_commit(Some("other"));
+    assert_eq!(gaudium::version(), format!("{plain} (deadbeef1234)"));
+}

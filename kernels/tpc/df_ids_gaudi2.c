@@ -5,5 +5,10 @@ void main(tensor tokens, tensor a_in, tensor out, int mask)
     const int T = get_dim_size(out, 0);
     ct[1] = s_i32_ld_g(gen_addr(c, a_in));
     const int bonus = s_i32_ld_g(gen_addr(ct, tokens));
-    for (int j = 0; j < T; ++j) { c[0] = j; s_i32_st_g(gen_addr(c, out), j == 0 ? bonus : mask); }
+    // Lane zero is the bonus. Tensor bounds clip the final vector.
+    const int64 lane = (int64)read_lane_id_4b_b();
+    for (int j = 0; j < T; j += 64) {
+        c[0] = j;
+        v_i32_st_tnsr(c, out, v_i32_sel_eq_i32_b(lane + j, 0, (int64)bonus, (int64)mask));
+    }
 }

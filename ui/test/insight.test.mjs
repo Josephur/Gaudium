@@ -1,7 +1,7 @@
 // Unit tests of the NIC-core readouts' state (no DOM): node --test ui/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { insightOffered, insightWanted, anyInsight, decodeHeat, applyInsight, chunkRange, minimapGrid, chunkAt, radarSnapshot, TRAIL_KEEP, heatAlpha,
+import { insightOffered, insightWanted, anyInsight, optionsOff, observatoryUnavailable, decodeHeat, applyInsight, chunkRange, minimapGrid, chunkAt, radarSnapshot, TRAIL_KEEP, heatAlpha,
   probeValue, probeShare, yesStrength, mindSnapshot, mindView, tokenLabel, MIND_KEEP } from '../js/lib/insight.js';
 import { buildBody } from '../js/lib/api.js';
 import { newSegment, applyChunk } from '../js/lib/stream.js';
@@ -33,6 +33,23 @@ test('a model loaded without a feature the server runs for others says why, and 
   assert.equal(both.radar, true);
   assert.equal(both.mind, null);
   assert.deepEqual(both.unavailable, [{ feature: 'Mind reader', why: '--mind-reader: the probes are for another model' }]);
+  // multi-card Rule 8 options_off surfaces Observatory and other disabled NIC-core flags with their reason
+  const multi = {
+    insight: {
+      request_field: 'gaudium_insight',
+      decided: true,
+      radar: { enabled: false, unavailable: '--context-radar uses the NIC readout core' },
+      mind_reader: { enabled: false, unavailable: '--mind-reader uses the NIC readout core' },
+      steer: { enabled: false, unavailable: '--steer uses the NIC steering core (ARC 48)' },
+    },
+    options_off: [
+      { flag: '--observatory', why: '--observatory uses ARC 49, reserved for inter-card exchanges on 4-card models' },
+      { flag: '--circuit-breaker-nic', why: '--circuit-breaker-nic uses ARC 68, reserved for inter-card exchanges on 4-card models' },
+    ],
+  };
+  assert.equal(observatoryUnavailable(multi), '--observatory uses ARC 49, reserved for inter-card exchanges on 4-card models');
+  assert.equal(optionsOff(multi).length, 2);
+  assert.deepEqual(insightOffered(multi).unavailable.map((u) => u.feature), ['Context radar', 'Mind reader', 'Steering', 'Observatory']);
 });
 
 test('a request asks for the readouts only on a server that offers them, and not when the reader turned them off', () => {

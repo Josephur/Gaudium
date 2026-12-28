@@ -1,3 +1,8 @@
+[workspace]
+resolver = "2"
+members = [".", "both", "snapshot", "files", "text", "base", "pictures", "video", "card", "rattle"]
+default-members = [".", "both", "snapshot", "files", "text", "base", "pictures", "video", "card"]
+
 [package]
 name = "gaudium"
 version = "0.0.3"
@@ -10,7 +15,11 @@ license = "MIT"
 # accelerate performance R&D. Re-enable anytime with `--features rusty-bends` (or restore
 # `default = ["rusty-bends"]` during the verification overhaul).
 default = []
-rusty-bends = ["dep:rusty-bends-build"]
+rusty-bends = ["dep:rusty-bends-build", "gaudium-text/rusty-bends", "gaudium-base/rusty-bends", "gaudium-card/rusty-bends"]
+# Parts of the engine written in Rattle, joined to the program after the link. Off by default; needs a Rattle
+# compiler and builds through `tools/rattle/cargo`. `rattle-trial` adds the panics that the tests raise.
+rattle = ["dep:gaudium-rattle", "gaudium-text/rattle", "gaudium-base/rattle", "gaudium-pictures/rattle", "gaudium-video/rattle", "gaudium-card/rattle"]
+rattle-trial = ["rattle", "gaudium-text/rattle-trial", "gaudium-base/rattle-trial", "gaudium-pictures/rattle-trial", "gaudium-video/rattle-trial", "gaudium-card/rattle-trial"]
 # Temporary disabled-by-default experiment: bounded adaptive host-side suffix
 # lookup for 4K single-lane Direct DFlash2 (workstream 5).
 q4-direct-lookup = []
@@ -21,10 +30,26 @@ q4-direct-single = ["q4-direct-lookup"]
 q4-direct-t64-trim = []
 
 [dependencies]
+gaudium-text = { path = "text" }
+gaudium-base = { path = "base" }
+gaudium-pictures = { path = "pictures" }
+gaudium-video = { path = "video" }
+gaudium-card = { path = "card" }
+gaudium-rattle = { path = "rattle", optional = true }
 # Pure Rust runtime dependencies only — NEVER add Bend 2 or rusty-bends-build here!
-g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "9846555b6e6e15b0673374f02e1f9a2dfbae5db1" }
-g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "9846555b6e6e15b0673374f02e1f9a2dfbae5db1" }
-g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "9846555b6e6e15b0673374f02e1f9a2dfbae5db1" }
+g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "52f10b8844c71f9adf9b94407d96aac0e4b5371b" }
+g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "52f10b8844c71f9adf9b94407d96aac0e4b5371b" }
+g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "52f10b8844c71f9adf9b94407d96aac0e4b5371b" }
 
 [build-dependencies]
 rusty-bends-build = { path = "../rusty-bends-build", optional = true }
+
+[dev-dependencies]
+gaudium-text = { path = "text", features = ["test-support"] }
+gaudium-base = { path = "base", features = ["test-support"] }
+gaudium-video = { path = "video", features = ["test-support"] }
+gaudium-card = { path = "card", features = ["test-support"] }
+
+[[example]]
+name = "files_rust_and_rattle"
+required-features = ["rattle"]

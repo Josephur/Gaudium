@@ -1,8 +1,10 @@
 //! The block verifier of the BF16 Reports token schedule: with DFlash2, with a host seed, or on
 //! its own at K=0.
 use super::super::multi::live::{Parked, Setup, Taps};
+use crate::engine::multi_card::relay::Group;
 use super::*;
-use crate::{core::budget::SequenceBudget, engine::qwen3::spec::SpecMethod};
+use crate::core::budget::SequenceBudget;
+use crate::engine::shared::spec::SpecMethod;
 
 #[derive(Debug)]
 enum Source {
@@ -25,13 +27,13 @@ pub(super) struct Config {
 
 impl Config {
     /// `None` for a verifier without a drafter: the engine offers no speculation.
-    pub(super) fn info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
+    pub(super) fn info(&self) -> Option<crate::engine::shared::spec::SpecInfo> {
         let method = match self.source {
             Source::DFlash2(_) => "dflash2",
             Source::Seed => "dfusion",
             Source::Alone => return None,
         };
-        Some(crate::engine::qwen3::spec::readout::SpecInfo {
+        Some(crate::engine::shared::spec::SpecInfo {
             method,
             draft_k: self.pinned.map_or_else(|| vec![7, 3, 1], |k| vec![k as u64]),
             samples: true, tree: None,
@@ -218,12 +220,16 @@ pub(super) fn run(
     requests: Receiver<Request>,
 ) -> Result<()> {
     let root = &load.model;
-    let setup = Setup::build(&spec, &load.kernels, cfg.root(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site), cfg.slots, cfg.parked, load.steer.as_ref(), load.batch)?;
-    let store = SafetensorsStore::open(root)?;
+    let group = Group::of_environment()?;
+    if let Some(group) = &group {
+        group.check(&[(matches!(cfg.source, Source::Seed), "a DFusion seed"), (load.taps.is_some(), "readouts"), (load.steer.is_some(), "steering")])?;
+    }
+    let mut setup = Setup::build(&spec, &load.kernels, cfg.root(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site), cfg.slots, cfg.parked, load.steer.as_ref(), load.batch)?;
+    let files = setup.files(root)?;
     let json = crate::json::parse_json(&std::fs::read_to_string(root.join("config.json"))?)?;
     let ple = HostPle::open(
         root,
-        &store,
+        &files.model,
         json.get("text_config").unwrap_or(&json),
         &[1],
         spec.n_layers,
@@ -244,7 +250,7 @@ pub(super) fn run(
         load.vision.as_ref().map(|(vs, site)| (vs, site)),
         None,
     )?;
-    let vision = early_vision(load.vision, &store)?;
+    let vision = early_vision(load.vision, &files.model)?;
     let (_exclusive, lease) = Lease::acquire_for(remote.and_then(|r| r.queue_member))?;
     if let Some(r) = remote {
         r.inherit_queue_membership();
@@ -275,7 +281,10 @@ pub(super) fn run(
         }
         setup.report.publish_live(&live);
         session.install_h6(&coefficients).map_err(|e| format!("Direct H6 install: {e}"))?;
-        let mut owner = setup.load(&mut session, &lease, &live, &ple, &store, &spec, &load.fp8, vision, &load.kernels, load.steer.as_ref())?;
+        files.unchanged()?;
+        let mut owner = setup.load(&mut session, &lease, &live, &ple, &files, &spec, &load.fp8, vision, &load.kernels, load.steer.as_ref())?;
+        // (every weight is on the card, and the lookup table has file handles of its own)
+        drop(files);
         owner.verify()?;
         taps = load
             .taps
@@ -289,6 +298,9 @@ pub(super) fn run(
         }
         if let Some((store, weights)) = &load.store {
             owner.keep_on_disk(store, weights, &load.kernels, &load.model, cfg.root())?;
+        }
+        if let Some(group) = &group {
+            owner.join(group)?;
         }
         owner.verify()?;
         lease.before_program()?;

@@ -8,6 +8,7 @@
 //! Nor may anybody else, and a service manager does: some as soon as the server itself has ended, others
 //! after a time of their own. So a server that is asked to stop outlives its worker ([`outlive`]), for
 //! at most [`STOP`] or `--stop-limit`, which has to be shorter than the manager's time.
+use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -25,6 +26,9 @@ const LEAVES: Duration = Duration::from_secs(30);
 /// How long a stop of the server waits for its worker, all in all (`--stop-limit`). Longer than [`CLOSES`].
 // TODO(rusty-bends-overhaul): the packaged service gives a stop at least 30 s more than this.
 pub const STOP: Duration = Duration::from_secs(320);
+/// How much longer than the stop itself the guard of a panic in Rattle waits for the way out behind it.
+#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) const BEHIND_STOP: Duration = Duration::from_secs(30);
 /// The seconds `--stop-limit` takes.
 pub const STOP_RANGE: std::ops::RangeInclusive<u64> = 5..=86_400;
 
@@ -40,7 +44,10 @@ static LIMIT: OnceLock<Duration> = OnceLock::new();
 static STOPS_BY: OnceLock<(Instant, usize)> = OnceLock::new();
 
 /// `--stop-limit`, before the server starts.
+// TODO(rusty-bends-overhaul): the guard of a panic never ends a server before the server's own stop is over.
 pub fn set_stop_limit(longest: Duration) {
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    crate::panic_guard::set_limit(longest + BEHIND_STOP);
     let _ = LIMIT.set(longest);
 }
 
@@ -80,10 +87,20 @@ fn workers() -> MutexGuard<'static, Vec<(u32, bool)>> {
     all
 }
 
-/// A worker that may open the card has started.
+/// A worker that may open the card has started. It closes the card and ends once `connection` does.
 // TODO(rusty-bends-overhaul): every process that may open the card is in this list until it has left.
-pub(crate) fn started(pid: u32) {
+pub(crate) fn started(pid: u32, connection: BorrowedFd<'_>) {
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    crate::panic_guard::started_a_worker(pid, connection);
+    let _ = connection;
     workers().push((pid, false));
+}
+
+/// The worker `pid` that was [`started`] with the listener it finds this process by has connected.
+pub(crate) fn connected(pid: u32, connection: BorrowedFd<'_>) {
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    crate::panic_guard::connected(pid, connection);
+    let _ = (pid, connection);
 }
 
 /// Whether a worker that failed is still there. The server must not leave before it: the next one would
@@ -168,7 +185,14 @@ fn is_ours(pid: u32) -> bool {
 // the server waits for that exit for a limited time.
 pub(super) fn wait(child: &mut Child, asked: Instant) -> Result<(), String> {
     let _closing = closes_now();
-    wait_within(child, asked, closes, LEAVES)
+    let left = wait_within(child, asked, closes, LEAVES);
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    crate::panic_guard::ended(child.id());
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    if left.is_err() {
+        crate::panic_guard::close_failed();
+    }
+    left
 }
 
 fn wait_within(child: &mut Child, asked: Instant, closes: impl Fn(Instant) -> Duration, leaves: Duration) -> Result<(), String> {
@@ -278,6 +302,7 @@ fn outlive_until(mut here: impl FnMut() -> Vec<u32>, end: Instant, again: Durati
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsFd;
     use std::process::Command;
 
     const SHORT: Duration = Duration::from_millis(100);
@@ -354,11 +379,12 @@ mod tests {
     fn a_worker_is_listed_from_its_start_until_it_has_left() {
         let mut w = worker("sleep 60; :");
         let id = w.id();
-        started(id);
+        let (line, _far) = std::os::unix::net::UnixStream::pair().unwrap();
+        started(id, line.as_fd());
         assert!(here().contains(&id) && who_is_here().unwrap().contains(&format!("worker {id} (state ")));
         assert!(!workers().contains(&(id, true)), "it has not failed");
         // (a process of somebody else is none of this server's, whatever its number was before)
-        started(1);
+        started(1, line.as_fd());
         assert!(!here().contains(&1));
         w.kill().unwrap();
         assert_eq!(wait_within(&mut w, Instant::now(), |_| LONG, SHORT).map_err(|e| e.contains("exit=")), Err(true));

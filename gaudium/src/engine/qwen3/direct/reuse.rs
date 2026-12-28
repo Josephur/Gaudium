@@ -34,13 +34,10 @@ use crate::engine::{
     direct_files::{self, Contents, Disk},
     direct_prefix::{self, park_from, Compact, LiveState, Rows, Snapshots},
     insight::direct::InPlace,
-    qwen3::{
-        park_tier::{ParkPlan, ParkReport},
-        prefix_cache::{image_limit, ImageId, Plan, PrefixCache, PrefixStats, Reuse as Kind},
-    },
-    qwen4::direct::device::Lease,
+    qwen3::{park_tier::{ParkPlan, ParkReport}, prefix_cache::{image_limit, ImageId, Plan, PrefixCache, PrefixStats, Reuse as Kind}},
     rope::{positions_id, Positions},
 };
+use crate::engine::shared::lease::Lease;
 use g2cf_exec::{
     arena::{Arena, Span},
     runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
@@ -158,7 +155,7 @@ const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
 // TODO(rusty-bends-overhaul): every attention cache of the target and of the drafter (none of
 // a seed) is either pinned in place inside `pinned_kv` at the full context or copied, and each
 // copied field lies inside the state, whole 128-byte lines, at the height of its ring.
-fn copied_kv(l: &Layout) -> Result<Vec<(usize, u64, u64)>> {
+pub(super) fn copied_kv(l: &Layout) -> Result<Vec<(usize, u64, u64)>> {
     let mut out = Vec::new();
     let mut caches = 0;
     for (name, f) in &l.fields {
@@ -226,7 +223,7 @@ pub(super) fn size(l: &Layout) -> Result<u64> {
 /// The recurrent state of one bank: every Gated DeltaNet layer's state, then its convolution
 /// rows, each by layer number or in address order (the model arena places layers in tensor-name order, which may
 /// differ from numeric order; evenly spaced layers move as one pitched transfer).
-fn frame(l: &Layout, slab: Span, odd: bool, by_address: bool) -> Result<Vec<Span>> {
+pub(super) fn frame(l: &Layout, slab: Span, odd: bool, by_address: bool) -> Result<Vec<Span>> {
     let view = l.bind(slab, stagger::ROWS as u32, odd)?;
     let mut spans = Vec::new();
     for (label, n) in recurrent_fields(l) {
@@ -310,7 +307,7 @@ fn pinned(l: &Layout, slab: Span, kind: &str) -> Result<Vec<Span>> {
 /// The same rows for host memory: a row of either cache holds every head of a position, and the
 /// values of FP8 lie permuted within 256 rows, those of BF16 within 128.
 // TODO(rusty-bends-overhaul): the lanes of a load name the same rows in the same order; `block` is a multiple of the rows the prep kernel permutes.
-fn saved_rows(l: &Layout, slab: Span) -> Result<Option<Vec<SavedRows>>> {
+pub(super) fn saved_rows(l: &Layout, slab: Span) -> Result<Option<Vec<SavedRows>>> {
     if !l.long() {
         return Ok(None);
     }
@@ -572,7 +569,8 @@ impl Book {
             self.end_asked();
         }
         let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
-        let end = self.end_rows(table, prompt, spine, marks);
+        // TODO(rusty-bends-overhaul): a request that goes on from nothing does not from an end either.
+        let end = self.end_rows(table, prompt, spine, marks).map(|(rows, common, odd)| (if kind.wanted() { rows } else { 0 }, common, odd));
         if spine && !self.held_full {
             // kept without the drafter's context: start over, and keep this request's
             table.clear();
@@ -906,7 +904,7 @@ impl Reuse {
             self.book.end_asked();
         }
         let restored = self.kept.unpark(s, &ids, images, kind, may_park, &guard(lease)).and_then(|parked| {
-            if kind == Kind::Not {
+            if !kind.wanted() {
                 return Ok(parked);
             }
             // what the card can start this prompt from now
@@ -921,7 +919,7 @@ impl Reuse {
             // (a prompt that is read ahead goes on from what is on the card)
             let saved = match kind {
                 Kind::Keep | Kind::Asked => self.kept.restore_saved(s, &ids, images, own, &guard(lease))?,
-                Kind::Ahead | Kind::Not => None,
+                Kind::Ahead | Kind::Not | Kind::Afresh => None,
             };
             if saved.is_some() || self.kept.table_mut().held().0.is_empty() {
                 // (the rows below the exact end may be another prompt's now)
@@ -1072,6 +1070,28 @@ mod tests {
             assert_eq!((start.rows, start.odd, start.common), (ROWS, false, ROWS + 1));
             assert!(book.may_park());
             book.close(&mut table, true);
+        }
+    }
+
+    /// The same prompt again goes on from its end, and a longer one from a kept position: from neither afresh.
+    #[test]
+    fn a_request_that_starts_afresh_does_not_go_on_from_the_end() {
+        let prompt = |n: u32| (0..n).collect::<Vec<u32>>();
+        let marks = native();
+        for (first, next, kind, rows, end) in [(6200, 6200, Kind::Keep, 6200, true), (6200, 6200, Kind::Afresh, 0, false), (6144, 12_000, Kind::Keep, 5120, false), (6144, 12_000, Kind::Afresh, 0, false)] {
+            let (first, next) = (prompt(first), prompt(next));
+            let mut book = Book::new(true, true, true);
+            let mut table = PrefixCache::new(kept_rows(true) as u64, slots(true), 1, true, 0);
+            book.begin(&mut table, &first, true, true, false, &marks).unwrap();
+            for end in (1..=first.len() / kept_rows(true)).map(|k| k * kept_rows(true)).chain([first.len()]) {
+                if book.part_done(&mut table, end, true, true).is_some() {
+                    book.captured(&mut table, end);
+                }
+            }
+            book.end_saved(&first, true);
+            book.close(&mut table, true);
+            let start = book.begin(&mut table, &next, kind, true, false, &marks).unwrap();
+            assert_eq!((start.rows, matches!(start.from, From::End(_))), (rows, end), "{} {kind:?}: {start:?}", next.len());
         }
     }
 

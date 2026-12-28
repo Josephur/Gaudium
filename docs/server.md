@@ -132,6 +132,20 @@ a worker that needs longer is then killed. If the log says that the worker still
 end, look at that process before you start the server again: until it has left, a new one cannot open the
 card.
 
+**A build with Rattle** (feature `rattle`, off by default) has two more exit codes. When a part written in
+Rattle panics, its thread stays parked and the server stops as above. Requests under way are cut.
+
+| Code | Meaning | May it be started again by itself? |
+|---|---|---|
+| 70 | the stop went well and the card is closed; this start is counted | yes |
+| 71 | the stop did not go well, or starts are not counted, or there were too many | no: look at the log first |
+
+Starts behind a panic are counted together with the card faults, in the directory of `--exit-on-card-fault`: at most 2
+within 30 minutes. Without that option nothing counts them, and the code is 71. The packaged unit has
+`RestartPreventExitStatus=71`; other service managers need the same rule. In both cases the process ends only once no
+worker is left, however long that takes, and it never ends a worker. When it cannot ask a worker to close the card any
+more, it ends the connection, and the worker drains and closes the card by itself. Do not kill either of them.
+
 ## 3. Chat completions
 
 `POST /v1/chat/completions` takes the usual body (`messages`, `model`, `stream`, `temperature`,
@@ -798,5 +812,14 @@ panel, the X-ray view) is drawn from these events (`ui.md`).
 ```
 
 Short texts of one or several requests are read together. A text past 512 tokens, or one with images, is
-read alone. The other texts in a batch never change a vector, but the batch's size can change its last digits
-(cosine similarity 0.9999 or better), more with FP8 weights than with BF16.
+read alone. A text has the same vector, bit for bit, whichever texts it is read with, in whatever order. For
+that a text takes the next power of two of rows in the shared tile, or beyond 128 tokens a multiple of 128, so
+texts just past 32, 64 or 128 tokens fill a tile less well.
+[`tools/quality/check_embeddings.py`](../tools/quality/check_embeddings.py) checks a running server:
+
+```bash
+python3 tools/quality/check_embeddings.py --url http://127.0.0.1:8080 --model my-embedder
+```
+
+Clients that send one text after the other share tiles too: behind an answer the card waits up to 3 ms for the
+clients just answered. A client alone never waits.

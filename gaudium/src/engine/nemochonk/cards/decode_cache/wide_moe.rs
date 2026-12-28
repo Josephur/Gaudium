@@ -1,0 +1,109 @@
+//! Opens and prepares the expert programs of a stage.
+
+use crate::engine::direct_experts::routes::Routes;
+use crate::engine::nemochonk::cards::direct_stage::{BankLauncher, KernelBank};
+use crate::engine::nemochonk::experts::moe::MoeBlockConfig;
+use crate::engine::nemochonk::experts::weights::{MoeWeightSpans, V2Fp8WeightSpans};
+use crate::engine::nemochonk::experts::wide::{
+    resolve_prefill_slot_h, BankStorage, WideMoeBackend, WideMoeOptions, WideMoeSchedule,
+};
+use g2cf_exec::arena::Span;
+use g2cf_exec::runtime::dag::{DagSession, PreparedDag};
+
+/// Arithmetic class for routed MoE blocks (Main's two-arithmetic rule in `EXPERT-RACE.md`):
+/// - `Reading`: EVERY prompt token (`exec_tile`, `T = 1..=1,024`, including a 1-row prompt tail).
+/// - `Writing`: EVERY generated or drafted token (`exec_step` / `mtp_draft`, `T = 1..=64`).
+///
+/// Kept distinct in [`DecodeProgramKey`] and routed exclusively through [`open_wide_moe_schedule`]
+/// so prompt reading and token writing never share a cached program or silently cross classes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ExpertClass {
+    Reading,
+    Writing,
+}
+
+/// Single entrance to N2's `experts/wide.rs` routed-MoE schedule for both [`ExpertClass::Reading`]
+/// and [`ExpertClass::Writing`]. Keeps `experts/wide.rs` as the sole interface seam while passing
+/// the stage's transient `sram_arena` (`0 B` persistent across phases — GDP and Sparse MQA keep
+/// nothing in SRAM across experts).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::engine::nemochonk::cards) fn open_wide_moe_schedule(
+    class: ExpertClass,
+    cfg: &MoeBlockConfig,
+    scratch: Span,
+    routes: Option<&mut Routes>,
+    rows: u32,
+    sram_arena: Option<Span>,
+    scales_normal: [bool; 2],
+    v2_spans: Option<V2Fp8WeightSpans>,
+    moe_sram: bool,
+) -> Result<WideMoeSchedule, String> {
+    let (storage, backend) = match v2_spans {
+        Some(v2) => {
+            let arena = sram_arena.ok_or_else(|| {
+                "V2Fp8 WideMoeSchedule requires transient SRAM arena".to_string()
+            })?;
+            (
+                BankStorage::SramBDoubleBuffer { sram_arena: arena },
+                WideMoeBackend::V2Fp8(v2),
+            )
+        }
+        None => (BankStorage::HbmDoubleBuffer, WideMoeBackend::Bf16Fallback(None)),
+    };
+    let opts = WideMoeOptions { storage, scales_normal };
+    let schedule = match class {
+        ExpertClass::Reading => {
+            let slot_h = resolve_prefill_slot_h()?;
+            WideMoeSchedule::for_reading_with_slot_h(cfg, scratch, routes, rows, opts, backend, slot_h)?.chain_reading()
+        }
+        ExpertClass::Writing => {
+            WideMoeSchedule::for_writing(cfg, scratch, routes, rows, opts, backend)
+        }
+    }?;
+    if moe_sram && schedule.v2_posts_alone() {
+        // That program follows all bank readers, including after a yield.
+        schedule.with_shared_activation(crate::engine::nemochonk::experts::activation::arena(true, sram_arena)?)
+    } else {
+        Ok(schedule)
+    }
+}
+
+/// Compiles one [`WideMoeSchedule`] sub-program using [`BankLauncher`], selecting
+/// windowed compute for plain prompt phases and V2, and the mixed compiler
+/// with the declared bank readers for BF16 Compact trains.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::engine::nemochonk::cards) fn prepare_wide_moe_program(
+    session: &mut DagSession,
+    bank: &KernelBank,
+    sched: &WideMoeSchedule,
+    prog_idx: usize,
+    order: super::super::decode_stage_join::StageOrder,
+    cfg: &MoeBlockConfig,
+    mw: &MoeWeightSpans,
+    r_block_in: Span,
+    r_post_mixer: Span,
+    r_out: Span,
+) -> Result<PreparedDag, String> {
+    let reuse = sched.reuse_spans(prog_idx);
+    if sched.is_v2() || sched.plain_prompt(prog_idx) {
+        session
+            .prepare_tiled_windows_reusing(reuse, |b| {
+                let launcher = BankLauncher { binder: b, bank };
+                let nodes = sched
+                    .emit_program(prog_idx, &launcher, cfg, mw, r_block_in, r_post_mixer, r_out)
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                let wired = b.with_tiled_reuse(nodes, reuse)?;
+                if sched.is_v2() { Ok(wired) } else { order.issue(wired).map_err(Into::into) }
+            })
+            .map_err(|e| format!("prepare plain WideMoe sub-program {prog_idx}: {e}"))
+    } else {
+        session
+            .prepare_tiled_mixed_pipeline_reusing(reuse, |b| {
+                let launcher = BankLauncher { binder: b, bank };
+                sched
+                    .emit_program(prog_idx, &launcher, cfg, mw, r_block_in, r_post_mixer, r_out)
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
+            })
+            .map_err(|e| format!("prepare BF16 WideMoe sub-program {prog_idx}: {e}"))
+    }
+}

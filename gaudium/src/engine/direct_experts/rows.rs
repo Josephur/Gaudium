@@ -2,7 +2,8 @@
 //! as high as the step has rows.
 //!
 //! One layer with T rows and eight routes per row:
-//!   publisher  rid {8, T} -> pos {8, T}, count {8T}, 2 x 8T route words
+//!   publisher  rid {8, T} -> pos {8, T}, count {8T}, 2 x 8T route words (above four rows
+//!              those of one train, and a copy of them for the other)
 //!   gather     x {H, T}, pos -> xg {H, 8T * T}      (one row: in the publisher)
 //!   W12 train  rows = T, slots = 8T, one firmware word per slot
 //!   SwiGLU     one point per slot, rows below count[slot]
@@ -31,7 +32,7 @@ const BANK: u32 = 256;
 const H: u32 = 2048;
 const EF: u32 = 512;
 /// Each publisher writes at most 64 words. More than four rows use a separate
-/// point per projection.
+/// launch per projection, of which the second copies the words of the first ([`COPY`]).
 pub(super) const MAX_ROWS: u32 = 8;
 /// One row of an expert outside every bank. The firmware latches its table
 /// fault and completes the slot as a null descriptor.
@@ -39,27 +40,23 @@ pub(super) const MAX_ROWS: u32 = 8;
 pub(super) const REFUSED: u32 = 0x0001_ffff;
 pub(crate) const PLAN8: &str = "direct_rows_plan8_gaudi2.o";
 pub(crate) const PLAN: &str = "direct_rows_plan_gaudi2.o";
-/// [`PLAN8`] and [`PLAN`] for steps in which a row may take the routes of another
-/// ([`super::routes_from`]).
-pub(crate) const PLAN8_FROM: &str = "direct_rows_plan8_from_gaudi2.o";
+/// [`PLAN`] for steps in which a row may take the routes of another ([`super::routes_from`]).
 pub(crate) const PLAN_FROM: &str = "direct_rows_plan_from_gaudi2.o";
-/// [`PLAN8_FROM`] for steps of five to seven rows.
-pub(crate) const PLAN7_FROM: &str = "direct_rows_plan7_from_gaudi2.o";
-const PLAN7_FROM_TEXT: &str = "d3e818f14bdc56cc6a09f93430ee40df867df8c8f80f7fe0702f109a0793c3d2ae860aced7ef38505a7f02d9bbd5ec5f";
-const PLAN8_FROM_TEXT: &str = "a575ac1f7e386245b44d24c05b59607a47e64f70e212d7b7bf424eda81821c1e84e4f4fedf0fb9b2711aa6819d3dac22";
-const PLAN_FROM_TEXT: &str = "fc288998acddf5791e0c932c8c8b3fcea8f3e1fad1d48f10410468ce3344c5c420d6e31564a95749c522f3bd6bd7b3da";
-const PLAN8_TEXT: &str = "f8a706e75e7da5d778250f6097b4a306a39bcc1f9c7406164adf3dc94bb70f2bbacf0105040393fc124040a9e73d5ffb";
-const PLAN_TEXT: &str = "a64217f06479be7f8fcabde80e6aca52fb7fc9890a64809805dcc3c0133c46806a901f7b9cd8d2420c794b3f1079efde";
+const PLAN_FROM_TEXT: &str = "915fb0dd61ca5585e839d83bad13d18a87110c1dd30c0040aa42863397b5cc1c4eace21530c95f38a749a8137bf18d03";
+const PLAN8_TEXT: &str = "fbe68155421b77b82f00a3dc90b61373f27e10799197ec90ca7ee28e48be4de5500038970325c3b5069987385bd1364b";
+const PLAN_TEXT: &str = "9ce231c463ee8232487a6d124accad94d0e96ade719bd40c1dc2e0b119f017c7d26a37ebf26b0fefd866788cdc12601d";
 /// [`PLAN`] and [`PLAN_FROM`] that give the words once more, for the FP8 activation, and the same of eight rows (five to eight
 /// where a row may take the routes of another).
 pub(crate) const PLAN_LISTED: &str = "direct_rows_plan_listed_gaudi2.o";
 pub(crate) const PLAN_LISTED_FROM: &str = "direct_rows_plan_listed_from_gaudi2.o";
 pub(crate) const PLAN8_LISTED: &str = "direct_rows_plan8_listed_gaudi2.o";
 pub(crate) const PLAN8_LISTED_FROM: &str = "direct_rows_plan8_listed_from_gaudi2.o";
-const PLAN_LISTED_TEXT: &str = "ce6de221cacb33b6b16f9b3a6833a629e6e32d018747c15d8c7ef9f3db26eeaaf8743df96a57527f7e605925718cd0d2";
-const PLAN_LISTED_FROM_TEXT: &str = "5a3dde3ea6f2fed333f821d00e822524fe0cae34b1201e5a635c3e13926233c0f8e5add8f01223d0944b68eedc260e40";
-const PLAN8_LISTED_TEXT: &str = "5996e91bb5256ad98114bd0b4c6a48925bbb6a0a43640aa8c46c27880967d1837c8ce5934d046847e074a6ced11a9c68";
-const PLAN8_LISTED_FROM_TEXT: &str = "b0eefda199f8a611207ce874f86afca09e5e3b7d34dc33380ac6609d4a095596a010139630254ffe536052c8cc33dddb";
+const PLAN_LISTED_TEXT: &str = "18d5337f0d622a211b09193381fc8a4e72fd083d9ee9e7be36b673f439f06af5b45cab3f494387315f61dacd1c87d8a1";
+const PLAN_LISTED_FROM_TEXT: &str = "7935b428b2c63490833c02dd6d601066b2b1a5e0b5e9b38102e0e9ddb05c8192aa41054f4f216b81100b71c62299cef1";
+const PLAN8_LISTED_TEXT: &str = "45362a5e76d45a084eb97621b33ef1d69ecf47667a10a9cf64daf00bcb7c48da6812eae498e23ef92733d8dc78e8f0c7";
+const PLAN8_LISTED_FROM_TEXT: &str = "9f942eddeb01bde5ac749cd7be47d29b9c961dd37a51b017b30db329431a2525efe3e0b16fad4af8d0edc814d5b581a7";
+/// Publishes a list of 40 to 64 words.
+pub(crate) const COPY: &str = "direct_rows_copy_list_gaudi2.o";
 /// The publisher of one row, whose routes each have a slot to themselves, with the gather of its slots, for BF16 and FP8 banks.
 pub(crate) const ONE_ROW: &str = "direct_rows_one_gaudi2.o";
 pub(crate) const ONE_ROW_FP8: &str = "direct_rows_one_fp8_gaudi2.o";
@@ -70,7 +67,7 @@ pub(crate) const COMBINE_COLUMNS: &str = "direct_mcomb_columns_gaudi2.o";
 const COMBINE_COLUMNS_TEXT: &str = "c2b844ec592335d6e149c351a2cca1355e301eef1a48a476c29b148ecf90f00e966deb9ffb9f87546aa63183f9609ef6";
 // The objects of a one-row step, whose loops take every extent from their tensors and index space.
 pub(crate) const GATHER: &str = "moe_mgather_gaudi2.o";
-pub(crate) const GATHER_TEXT: &str = "f895ad1cad77fb941a6c286c30519f5096d8e808caa7a57f134403d49b4a393ac10c44e1be6d7b23144b941920684d45";
+pub(crate) const GATHER_TEXT: &str = "a0c91a1998161fbc465e471ce3240810d99c0d8323c8d8cfcb5b336070c2b51f301bf49947bfe072c5cfccf04e76c6de";
 pub(crate) const SWIGLU: &str = "moe_wave_swiglu_gaudi2.o";
 pub(crate) const SWIGLU_TEXT: &str = "f490163041f267ea3cd9bb6826a28a72ca685c5a0f9c2d1a2a2cfff47f06a1a12ca0bbb0857efbd8c36b23b710ee0486";
 pub(crate) const COMBINE: &str = "moe_mcomb_gaudi2.o";
@@ -300,6 +297,14 @@ fn row_space(space: &IndexSpace) -> Result<Rows, PacketError> {
     Ok(rows)
 }
 
+/// The rows of a publisher's route ids, which it takes as one dimension.
+fn planned(rid: &Tensor) -> Result<Rows, PacketError> {
+    if !rid.size[0].is_multiple_of(TOP) {
+        return Err(PacketError::Job);
+    }
+    Rows::new(rid.size[0] / TOP).map_err(|_| PacketError::Job)
+}
+
 // TODO(rusty-bends-overhaul): One point stores exactly its slice behind the
 // read-only prefix of its aligned view, and complete pos and count tensors.
 pub(super) fn validate_plan(
@@ -310,12 +315,12 @@ pub(super) fn validate_plan(
     let ([rid, pos, words, count], [offset]) = (args, scalars) else {
         return Err(PacketError::Job);
     };
-    let rows = Rows::new(rid.size[1]).map_err(|_| PacketError::Job)?;
+    let rows = planned(rid)?;
     if *offset >= 32 || *space != ONE {
         return Err(PacketError::Job);
     }
-    dense(rid, &[TOP, rows.get()], 4)?;
-    dense(pos, &[TOP, rows.get()], 4)?;
+    dense(rid, &[rows.slots()], 4)?;
+    dense(pos, &[rows.slots()], 4)?;
     dense(words, &[offset + rows.slice().words], 4)?;
     dense(count, &[rows.slots()], 4)
 }
@@ -327,7 +332,7 @@ fn validate_plan_listed(args: &[Tensor], scalars: &[u32], space: &IndexSpace) ->
         return Err(PacketError::Job);
     };
     validate_plan(args, scalars, space)?;
-    dense(list, &[Rows::new(args[0].size[1]).map_err(|_| PacketError::Job)?.slice().words], 4)
+    dense(list, &[planned(&args[0])?.slice().words], 4)
 }
 
 /// `plan` with the step's token lines behind its operands.
@@ -336,7 +341,7 @@ fn with_lines(args: &[Tensor], scalars: &[u32], space: &IndexSpace, plan: Valida
         return Err(PacketError::Job);
     };
     plan(args, scalars, space)?;
-    dense(from, &[super::ROW_LINE, args[0].size[1]], 4)
+    dense(from, &[super::ROW_LINE, planned(&args[0])?.get()], 4)
 }
 type Validate = fn(&[Tensor], &[u32], &IndexSpace) -> Result<(), PacketError>;
 
@@ -350,7 +355,7 @@ fn validate_one_row(args: &[Tensor], scalars: &[u32], space: &IndexSpace, fp8: b
     // (BF16 has no scales: its operands end with the copies)
     let (plan, x, xg, xs) = if fp8 { (plan, x, xg, Some(xs)) } else { (&args[..args.len() - 2], xg, xs, None) };
     validate_plan(plan, scalars, space)?;
-    if plan[0].size[1] != 1 {
+    if planned(&plan[0])?.get() != 1 {
         return Err(PacketError::Job);
     }
     dense(x, &[H, 1], 2)?;
@@ -443,8 +448,8 @@ pub(super) fn publishes_for(file: &str, rows: Rows) -> bool {
     match rows.0 {
         1 => matches!(file, ONE_ROW | ONE_ROW_FP8),
         2..=4 => matches!(file, PLAN | PLAN_FROM | PLAN_LISTED | PLAN_LISTED_FROM),
-        5..=7 => matches!(file, PLAN7_FROM | PLAN8_LISTED_FROM),
-        _ => matches!(file, PLAN8 | PLAN8_FROM | PLAN8_LISTED | PLAN8_LISTED_FROM),
+        5..=7 => file == PLAN8_LISTED_FROM,
+        _ => matches!(file, PLAN8 | PLAN8_LISTED | PLAN8_LISTED_FROM),
     }
 }
 
@@ -453,10 +458,8 @@ pub(super) fn publishes_for(file: &str, rows: Rows) -> bool {
 /// Five to seven rows are always lanes of a batch, which may take the routes of one another.
 fn publisher(rows: Rows, listed: bool, from: bool) -> Result<Program, PacketError> {
     let (file, text) = match (rows.get(), listed, from) {
-        (1, ..) | (5..=7, _, false) => return Err(PacketError::Job),
-        (5..=7, false, true) => (PLAN7_FROM, PLAN7_FROM_TEXT),
+        (1, ..) | (5..=7, _, false) | (5..=MAX_ROWS, false, true) => return Err(PacketError::Job),
         (MAX_ROWS, false, false) => (PLAN8, PLAN8_TEXT),
-        (MAX_ROWS, false, true) => (PLAN8_FROM, PLAN8_FROM_TEXT),
         (MAX_ROWS, true, false) => (PLAN8_LISTED, PLAN8_LISTED_TEXT),
         (5..=MAX_ROWS, true, true) => (PLAN8_LISTED_FROM, PLAN8_LISTED_FROM_TEXT),
         (_, false, false) => (PLAN, PLAN_TEXT),
@@ -489,7 +492,29 @@ fn one_row(fp8: bool) -> Program {
     Program { file, spec: KernelSpec { text_sha384: pin(text), operands, scalar_words: 1, validate }, scalars: &[0], space: ONE }
 }
 
-/// The planner of eight rows and the words it writes.
+/// The copy of the words of `rows` for the second train.
+fn copier() -> Program {
+    let spec = KernelSpec { text_sha384: pin("f5d4de462390230653d8c6dcc810a0161675088e9eb39b09c973c9666b2e51414d72a506e2985ffa0a285c9b0afa44cb"), operands: &[In(U32), Out(U32)], scalar_words: 1, validate: validate_copy };
+    Program { file: COPY, spec, scalars: &[0], space: ONE }
+}
+
+/// The words that [`COPY`] writes in a step of `rows`.
+pub(super) fn copied(rows: Rows) -> Option<U32Slice> {
+    rows.twice().then_some(U32Slice { output: 1, ..rows.slice() })
+}
+
+// TODO(rusty-bends-overhaul): the copy writes as many words as the list has, from its word coordinate on.
+fn validate_copy(args: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
+    let ([list, words], [offset]) = (args, scalars) else { return Err(PacketError::Job) };
+    let n = list.size[0];
+    if *offset >= 32 || *space != ONE || !matches!(n, 40 | 48 | 56 | 64) {
+        return Err(PacketError::Job);
+    }
+    dense(list, &[n], 4)?;
+    dense(words, &[offset + n], 4)
+}
+
+/// The planner of eight rows and the words it writes, without the list of them.
 pub(super) fn plan8() -> Program {
     publisher(Rows(MAX_ROWS), false, false).expect("eight rows have one")
 }
@@ -707,14 +732,12 @@ struct Fp8 {
     pub scale: Span,
     pub s12: Span,
     pub s3: Span,
-    /// Private copy of the slot words, [`WORDS_BYTES`] long, for two or more rows.
+    /// The list of the slot words, [`WORDS_BYTES`] long, for two to four rows.
     pub words: Option<Span>,
 }
 
-/// Positions and slot counts of the second publisher, 256 B each: [`Pass::line_bytes`].
-pub(super) const MIRROR_BYTES: u64 = 2 * 256;
-
-/// The list of the words that the publisher of an FP8 pass gives once more.
+/// The list of the words that a publisher gives once more, for the FP8 activation and, above four rows
+/// ([`Pass::line_bytes`]), for the copy that the second train reads.
 pub(super) const WORDS_BYTES: u64 = 256;
 
 /// Caller-owned storage of one layer. No two layers of a program share
@@ -761,19 +784,19 @@ fn lower(
     storage: Span,
     cursor: u64,
 ) -> Result<Vec<Step>, PacketError> {
-    lower_with_mirror(rows, l, storage, cursor, None)
+    lower_with_lines(rows, l, storage, cursor, None)
 }
 
-// TODO(rusty-bends-overhaul): the two publishers have identical inputs, disjoint
-// writes and the exact physical starts of the two Compact trains.
-fn lower_with_mirror(
+// TODO(rusty-bends-overhaul): the publisher and the copy of its words write to the exact physical starts of the
+// two Compact trains and nowhere else in the storage.
+fn lower_with_lines(
     rows: Rows,
     l: &Layer,
     storage: Span,
     cursor: u64,
-    mirror: Option<Span>,
+    lines: Option<Span>,
 ) -> Result<Vec<Step>, PacketError> {
-    if rows.twice() != mirror.is_some() {
+    if rows.twice() != lines.is_some() {
         return Err(PacketError::Job);
     }
     let (t, slots, half) = (rows.get(), rows.slots(), rows.route_bytes() / 2);
@@ -799,8 +822,8 @@ fn lower_with_mirror(
         Ok::<_, PacketError>(Step::Publish(p, args, offset))
     };
     let mut plan = vec![
-        view(l.rid, &routed)?,
-        view(l.pos, &routed)?,
+        view(l.rid, &[slots])?,
+        view(l.pos, &[slots])?,
         words,
         view(l.count, &[slots])?,
     ];
@@ -834,7 +857,8 @@ fn lower_with_mirror(
     let input_scales = |f: Fp8| view(f.xs, &[1, rows.positions()]);
     // The published interval starts anywhere in a cache line, and a read may not mix words of this
     // section with older ones. The FP8 SwiGLU reads the experts from a second, aligned copy of the
-    // words that the publisher gives, and those of one row from the route ids.
+    // words that the publisher gives, and those of one row from the route ids. The copy for the second
+    // train reads the same list.
     // TODO(rusty-bends-overhaul): the expert that the SwiGLU reads for a slot is the one of its word in the W12 train.
     let mut experts = view(l.rid, &[TOP * t])?;
     let mut steps = if t == 1 {
@@ -848,37 +872,30 @@ fn lower_with_mirror(
         }
         vec![Step::Publish(p, plan, offset)]
     } else {
-        let list = match l.fp8 {
-            None => None,
-            Some(f) => {
-                let span = f.words.ok_or(PacketError::Job)?;
-                if span.bytes() != WORDS_BYTES || !span.address().is_multiple_of(CACHE_LINE) || !apart(span) || mirror.is_some_and(|m| m.overlaps(span)) {
-                    return Err(PacketError::Address);
-                }
+        let span = match (lines, l.fp8.and_then(|f| f.words)) {
+            (Some(span), None) | (None, Some(span)) => Some(span),
+            (None, None) if l.fp8.is_none() => None,
+            _ => return Err(PacketError::Job),
+        };
+        let list = match span {
+            Some(s) if s.bytes() != WORDS_BYTES || !s.address().is_multiple_of(CACHE_LINE) || !apart(s) => return Err(PacketError::Address),
+            Some(s) => {
                 let words = rows.slice().words;
-                experts = view(span.subspan(0, 4 * u64::from(words)).map_err(address)?, &[words])?;
+                experts = view(s.subspan(0, 4 * u64::from(words)).map_err(address)?, &[words])?;
                 Some(experts)
             }
+            None => None,
         };
         let mut steps = vec![publish(plan, list, offset)?];
-        if let Some(m) = mirror {
-            if m.bytes() != MIRROR_BYTES || !m.address().is_multiple_of(CACHE_LINE) || !apart(m) {
-                return Err(PacketError::Address);
-            }
-            let (w2, off2) = rows
-                .slice()
-                .descriptor(storage, routes.subspan(half, half).map_err(address)?)?;
-            let p2 = vec![
-                view(l.rid, &routed)?,
-                view(m.subspan(0, half).map_err(address)?, &routed)?,
-                w2,
-                view(m.subspan(MIRROR_BYTES / 2, half).map_err(address)?, &[slots])?,
-            ];
-            steps.push(publish(p2, None, off2)?);
-        }
         let mut args = vec![view(l.x, &hidden)?, view(l.pos, &routed)?, copies];
         args.extend(l.fp8.map(input_scales).transpose()?);
         steps.push(tpc(gather, args)?);
+        if let (Some(slice), Some(list)) = (copied(rows), list) {
+            let (words, offset) = slice.descriptor(storage, routes.subspan(half, half).map_err(address)?)?;
+            let (p, args) = (copier(), vec![list, words]);
+            (p.spec.validate)(&args, &[offset], &p.space)?;
+            steps.push(Step::Publish(p, args, offset));
+        }
         steps
     };
 
@@ -927,13 +944,13 @@ pub(super) fn steps(pass: Pass, l: &super::Layer, storage: Span, offset: u64) ->
                 scale: own(Part::ActivationScales)?,
                 s12,
                 s3,
-                words: if rows.0 > 1 { Some(own(Part::Words)?) } else { None },
+                words: if matches!(rows.0, 2..=4) { Some(own(Part::Words)?) } else { None },
             }),
             None => None,
         },
         from: l.rows_from,
     };
-    let steps = lower_with_mirror(rows, &layer, storage, offset, l.lines)?;
+    let steps = lower_with_lines(rows, &layer, storage, offset, l.lines)?;
     let step = |step| match step {
         Step::Publish(p, args, word) | Step::Words(p, args, word) => super::Step::kernel(p, args, Some(word)),
         Step::Tpc(p, args) => super::Step::kernel(p, args, None),

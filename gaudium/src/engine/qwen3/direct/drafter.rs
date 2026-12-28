@@ -122,7 +122,7 @@ impl Drafter {
     pub fn step(&self, s: &ModelSpec, ctx: u64, rows: u64, slots: u64, kernels: &[(String, String)]) -> GraphBuilder {
         match self {
             Self::DSpine(d) => spec::build_spec_step_graph(s, ctx, 1, rows, slots, Some(d), kernels),
-            Self::DFlash2(d) => spec::dflash2::build_step_graph(s, d, ctx, 1, rows, slots, kernels),
+            Self::DFlash2(d) => spec::dflash2_step::build_step_graph(s, d, ctx, 1, rows, slots, kernels),
         }
     }
 

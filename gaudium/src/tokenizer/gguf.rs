@@ -1,208 +1,26 @@
-//! The tokenizer of a GGUF file's metadata: the same tables `tokenizer.json` gives, read straight
-//! from the file's mapping (each token text is copied once into each table that keeps it; no
-//! intermediate list or JSON text is made).
-//!
-//! Format facts (GGUF specification, read for facts only):
-//! - `tokenizer.ggml.model`: the tokenizer model; `gpt2` is byte-level BPE (tokens are written in
-//!   the byte-to-character alphabet, merges as `"left right"` strings in rank order);
-//! - `tokenizer.ggml.pre`: the name of the pre-tokenizer the converter recognized from the
-//!   original tokenizer: `inkling2` (the letter-case pattern, with whole-word vocabulary lookups
-//!   before merging), `qwen2` (the Qwen2 pattern) and `qwen35` (the Qwen3.5 pattern, letters with
-//!   their marks);
-//! - `tokenizer.ggml.token_type`, one per token: 1 normal, 2 unknown, 3 control, 4 user defined,
-//!   5 unused, 6 byte. Control tokens are the original's special added tokens, user-defined ones
-//!   its other added tokens; their text is stored as written, not in the byte alphabet.
-//!
-//! A model or pre-tokenizer name not listed here, or a token type a byte-level vocabulary does
-//! not use, is refused: the split of a text would otherwise be a guess.
+//! The metadata of a GGUF file, as `gaudium_text::tokenizer::gguf` reads a tokenizer from it.
 
-use super::*;
-use crate::gguf::Gguf;
-use crate::verified as v;
-use crate::verified::MtTokKind;
+use crate::gguf::{Gguf, ValueType};
+pub use gaudium_text::tokenizer::gguf::*;
 
-/// Largest vocabulary accepted from a file (ids are 32-bit; real vocabularies are far smaller).
-pub const MAX_GGUF_VOCAB: u64 = 1 << 24;
-
-/// The pre-tokenizer and whole-word lookup of a `tokenizer.ggml.pre` name.
-fn pretok_of(pre: &str) -> Option<(Pretok, bool)> {
-    match pre {
-        "inkling2" => Some((Pretok::LetterCase, true)),
-        "qwen2" => Some((
-            Pretok::Qwen {
-                include_marks: false,
-            },
-            false,
-        )),
-        "qwen35" => Some((
-            Pretok::Qwen {
-                include_marks: true,
-            },
-            false,
-        )),
-        _ => None,
+impl GgufMeta for Gguf {
+    fn text(&self, key: &str) -> Option<&str> {
+        self.get_str(key)
     }
-}
 
-/// The kind of a GGUF token type (`None`: a type a byte-level vocabulary does not use).
-fn kind_of(token_type: i64) -> Option<MtTokKind> {
-    match token_type {
-        1 => Some(MtTokKind::MtTokNormal),
-        3 => Some(MtTokKind::MtTokControl),
-        4 => Some(MtTokKind::MtTokUser),
-        5 => Some(MtTokKind::MtTokUnused),
-        _ => None,
+    fn byte_strings(&self, key: &str) -> Option<(u64, impl Iterator<Item = &[u8]>)> {
+        let list = self.kv(key)?.as_array().filter(|a| a.elem_type() == ValueType::Str)?;
+        Some((list.len(), list.byte_strings()))
     }
-}
 
-fn fmt_err(msg: impl Into<String>) -> TokenizerError {
-    TokenizerError::Format(msg.into())
-}
+    fn numbers(&self, key: &str) -> Option<(u64, impl Fn(u64) -> Option<i64>)> {
+        let list = self.kv(key)?.as_array()?;
+        Some((list.len(), move |k| list.get(k)?.as_i64()))
+    }
 
-impl Tokenizer {
-    /// Builds the tokenizer a GGUF file's `tokenizer.ggml.*` metadata describes.
-    pub fn from_gguf(g: &Gguf) -> Result<Self, TokenizerError> {
-        let model = g
-            .get_str("tokenizer.ggml.model")
-            .ok_or_else(|| fmt_err("missing tokenizer.ggml.model"))?;
-        if model != "gpt2" {
-            return Err(fmt_err(format!(
-                "unsupported tokenizer.ggml.model '{model}' (only byte-level BPE, 'gpt2', is read)"
-            )));
-        }
-        let pre = g.get_str("tokenizer.ggml.pre").unwrap_or("");
-        let (pretok, ignore_merges) = pretok_of(pre).ok_or_else(|| {
-            fmt_err(format!(
-                "unsupported tokenizer.ggml.pre '{pre}' (known: inkling2, qwen2, qwen35)"
-            ))
-        })?;
-        let tokens = g
-            .kv("tokenizer.ggml.tokens")
-            .and_then(|x| x.as_array())
-            .filter(|a| a.elem_type() == crate::gguf::ValueType::Str)
-            .ok_or_else(|| fmt_err("missing tokenizer.ggml.tokens (a list of strings)"))?;
-        let types = g
-            .kv("tokenizer.ggml.token_type")
-            .and_then(|x| x.as_array())
-            .ok_or_else(|| fmt_err("missing tokenizer.ggml.token_type"))?;
-        if !v::mt_vocab_ok(tokens.len(), types.len(), MAX_GGUF_VOCAB) {
-            return Err(fmt_err(format!(
-                "{} tokens with {} token types (one per token, 1 to {MAX_GGUF_VOCAB} tokens)",
-                tokens.len(),
-                types.len()
-            )));
-        }
-        let merges = g
-            .kv("tokenizer.ggml.merges")
-            .and_then(|x| x.as_array())
-            .ok_or_else(|| fmt_err("missing tokenizer.ggml.merges"))?;
-
-        let n_ids = tokens.len() as usize;
-        let mut vocab: HashMap<String, i32> = HashMap::with_capacity(n_ids);
-        let mut id_bytes = vec![Vec::new(); n_ids];
-        let mut id_piece = vec![String::new(); n_ids];
-        let mut id_flags = vec![0u8; n_ids];
-        let mut byte_id = [-1i32; 256];
-        let mut added = Vec::new();
-        let mut added_first_byte = [false; 256];
-        let (b2cp, cp2b) = byte_level_tables();
-
-        for (k, raw) in tokens.byte_strings().enumerate() {
-            let id = k as i32;
-            let ty = types.get(k as u64).and_then(|x| x.as_i64()).unwrap_or(-1);
-            let kind = kind_of(ty).ok_or_else(|| {
-                fmt_err(format!(
-                    "token {k} has type {ty}, which a byte-level vocabulary does not use"
-                ))
-            })?;
-            let piece =
-                std::str::from_utf8(raw).map_err(|_| fmt_err(format!("token {k} is not UTF-8")))?;
-            if v::mt_tok_added(kind) {
-                id_bytes[k] = raw.to_vec();
-                id_flags[k] |= FLAG_ADDED;
-                let special = v::mt_tok_special(kind);
-                if special {
-                    id_flags[k] |= FLAG_SPECIAL;
-                }
-                if let Some(&first) = raw.first() {
-                    added_first_byte[first as usize] = true;
-                }
-                added.push(AddedToken {
-                    id,
-                    content: piece.to_string(),
-                    special,
-                });
-            } else {
-                let mut bytes = Vec::with_capacity(piece.len());
-                for ch in piece.chars() {
-                    match cp2b.get(&(ch as u32)) {
-                        Some(&b) => bytes.push(b),
-                        None => {
-                            let mut buf = [0u8; 4];
-                            bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                        }
-                    }
-                }
-                if v::mt_tok_encodable(kind) && bytes.len() == 1 && piece.chars().count() == 1 {
-                    byte_id[bytes[0] as usize] = id;
-                }
-                id_bytes[k] = bytes;
-            }
-            if v::mt_tok_encodable(kind) {
-                vocab.insert(piece.to_string(), id);
-            }
-            id_piece[k] = piece.to_string();
-        }
-        // longest first, so the leftmost-longest added token wins
-        added.sort_by_key(|a| std::cmp::Reverse(a.content.len()));
-
-        let mut merge_map = HashMap::with_capacity(merges.len() as usize);
-        let mut joined = String::new();
-        for (rank, entry) in merges.strings().enumerate() {
-            let Some(s) = entry else { continue };
-            let Some(sp) = s.find(' ') else { continue };
-            let (left, right) = (&s[..sp], &s[sp + 1..]);
-            let (Some(&a), Some(&b)) = (vocab.get(left), vocab.get(right)) else {
-                continue;
-            };
-            joined.clear();
-            joined.push_str(left);
-            joined.push_str(right);
-            if let Some(&ab) = vocab.get(&joined) {
-                merge_map.insert(pair_key(a, b), (rank as i32, ab));
-            }
-        }
-
-        for (b, &id) in byte_id.iter().enumerate() {
-            if id < 0 {
-                return Err(fmt_err(format!(
-                    "byte-level vocabulary has no single-byte token for 0x{b:02X}"
-                )));
-            }
-        }
-        let mut byte_char = ['\0'; 256];
-        for (slot, &cp) in byte_char.iter_mut().zip(b2cp.iter()) {
-            *slot = char::from_u32(cp).unwrap_or('\0');
-        }
-        Ok(Self {
-            byte_fallback: false,
-            // the Qwen families' tokenizer.json names an NFC normalizer, which a GGUF file does not
-            // carry; the letter-case family has none
-            nfc: matches!(pretok, Pretok::Qwen { .. }),
-            pretok,
-            ignore_merges,
-            byte_char,
-            vocab,
-            id_bytes,
-            id_piece,
-            id_flags,
-            merges: merge_map,
-            byte_id,
-            added,
-            added_first_byte,
-            piece_cache: Mutex::new(HashMap::new()),
-            tiktoken: None,
-        })
+    fn strings(&self, key: &str) -> Option<(u64, impl Iterator<Item = Option<&str>>)> {
+        let list = self.kv(key)?.as_array()?;
+        Some((list.len(), list.strings()))
     }
 }
 
@@ -269,7 +87,7 @@ pub(crate) mod test_gguf {
     /// The 256 byte tokens (ids 0..=255, in the byte alphabet), then `extra` normal tokens, then
     /// the `control` tokens: the `tokens` and `token_type` arrays.
     pub fn tiny_vocab(extra: &[&str], control: &[&str]) -> (Vec<String>, Vec<i32>) {
-        let (b2cp, _) = super::byte_level_tables();
+        let b2cp = super::byte_alphabet_for_tests();
         let mut toks: Vec<String> = b2cp
             .iter()
             .map(|&cp| char::from_u32(cp).unwrap().to_string())
@@ -286,6 +104,8 @@ pub(crate) mod test_gguf {
 mod tests {
     use super::test_gguf::{tiny_vocab, write_gguf, Kv};
     use super::*;
+    use crate::tokenizer::{Tokenizer, LETTER_CASE_PATTERN};
+    use crate::verified::{self as v, MtTokKind};
     use std::path::PathBuf;
 
     fn file(tag: &str, kvs: &[(String, Kv)]) -> (PathBuf, Gguf) {
@@ -356,7 +176,8 @@ mod tests {
             let (p, g) = file(pre, &vocab_kvs(pre, &extra, &merges, None));
             let tg = Tokenizer::from_gguf(&g).unwrap();
             let tj = json_of(&extra, &merges, pattern, ignore);
-            assert_eq!((tg.pretok, tg.ignore_merges), (tj.pretok, tj.ignore_merges), "{pre}");
+            let (g_tables, j_tables) = (tg.tables_for_tests(), tj.tables_for_tests());
+            assert_eq!((g_tables.0, g_tables.1), (j_tables.0, j_tables.1), "{pre}");
             assert_eq!(tg.vocab_size(), tj.vocab_size());
             for t in texts {
                 assert_eq!(tg.encode(t, true), tj.encode(t, true), "{pre} {t:?}");
@@ -451,11 +272,12 @@ mod tests {
             t2 - t1,
             t3 - t2
         );
-        assert!(tg.ignore_merges && tg.pretok == Pretok::LetterCase);
+        let (g_tables, j_tables) = (tg.tables_for_tests(), tj.tables_for_tests());
+        assert!(g_tables.1 && g_tables.0 == "LetterCase");
         assert_eq!(tg.vocab_size(), tj.vocab_size());
-        assert_eq!(tg.merges.len(), tj.merges.len());
-        assert_eq!(tg.merges, tj.merges);
-        assert_eq!(tg.byte_id, tj.byte_id);
+        assert_eq!(g_tables.2.len(), j_tables.2.len());
+        assert_eq!(g_tables.2, j_tables.2);
+        assert_eq!(g_tables.3, j_tables.3);
         for id in 0..tg.vocab_size() as i32 {
             assert_eq!(tg.token_bytes(id), tj.token_bytes(id), "{id}");
             assert_eq!(tg.token_piece(id), tj.token_piece(id), "{id}");
@@ -463,7 +285,7 @@ mod tests {
             assert_eq!(tg.is_added(id), tj.is_added(id), "{id}");
         }
         let cases = parse_json(include_str!(
-            "../../tests/data/tokenizer/inkling2_cases.json"
+            "../../text/tests/data/tokenizer/inkling2_cases.json"
         ))
         .unwrap();
         let ids_of = |v: &JsonValue| -> Vec<i32> {

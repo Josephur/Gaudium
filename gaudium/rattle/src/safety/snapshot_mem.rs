@@ -1,0 +1,95 @@
+//! The memory decisions of `gaudium_base::verified`, as `rt/src/safety/snapshot_mem.rt` makes them.
+use super::Num;
+
+#[repr(C)]
+struct Fit {
+    fits: bool,
+    amount: u64,
+}
+
+extern "C" {
+    fn gr_safety_usable(total: u64, driver_base: u64, spare: u64) -> Num;
+    fn gr_safety_fit(planned: u64, usable: u64) -> Fit;
+    fn gr_safety_plan_bytes(n: u64, lane_bytes: u64, shared: u64) -> Num;
+    fn gr_safety_plan_fits(n: u64, lane_bytes: u64, shared: u64, usable: u64) -> u8;
+    fn gr_safety_lanes_fit(lane_bytes: u64, shared: u64, usable: u64) -> u64;
+    fn gr_safety_host_budget_fits(budget: u64, pinned: u64, available: u64) -> bool;
+    fn gr_safety_ledger_total(weights: u64, kv: u64, checkpoints: u64, scratch: u64, other: u64) -> Num;
+    fn gr_safety_align_up(x: u64, align: u64) -> Num;
+    fn gr_safety_kv_row_bytes(heads: u64, width: u64, elem: u64) -> Num;
+    fn gr_safety_range_inside(off: u64, len: u64, bytes: u64) -> bool;
+    fn gr_safety_piece_len(done: u64, len: u64, piece: u64) -> u64;
+}
+
+// SAFETY, for every call of this file: the library takes plain numbers, keeps nothing and never panics.
+
+/// As `hbm_usable`.
+#[inline]
+pub fn usable(total: u64, driver_base: u64, spare: u64) -> Option<u64> {
+    unsafe { gr_safety_usable(total, driver_base, spare) }.get()
+}
+
+/// As `hbm_check_fit`: the margin of a plan that fits, or what it is short of.
+#[inline]
+pub fn fit(planned: u64, usable: u64) -> Result<u64, u64> {
+    let fit = unsafe { gr_safety_fit(planned, usable) };
+    if fit.fits { Ok(fit.amount) } else { Err(fit.amount) }
+}
+
+/// As `ln_plan_bytes`.
+#[inline]
+pub fn plan_bytes(n: u64, lane_bytes: u64, shared: u64) -> Option<u64> {
+    unsafe { gr_safety_plan_bytes(n, lane_bytes, shared) }.get()
+}
+
+/// As `ln_plan_fits`.
+#[inline]
+pub fn plan_fits(n: u64, lane_bytes: u64, shared: u64, usable: u64) -> Option<bool> {
+    match unsafe { gr_safety_plan_fits(n, lane_bytes, shared, usable) } {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// As `ln_lanes_fit`.
+#[inline]
+pub fn lanes_fit(lane_bytes: u64, shared: u64, usable: u64) -> u64 {
+    unsafe { gr_safety_lanes_fit(lane_bytes, shared, usable) }
+}
+
+/// As `hc_budget_fits`.
+#[inline]
+pub fn host_budget_fits(budget: u64, pinned: u64, available: u64) -> bool {
+    unsafe { gr_safety_host_budget_fits(budget, pinned, available) }
+}
+
+/// As `hbm_ledger_total`, of the five kinds of bytes.
+#[inline]
+pub fn ledger_total(weights: u64, kv: u64, checkpoints: u64, scratch: u64, other: u64) -> Option<u64> {
+    unsafe { gr_safety_ledger_total(weights, kv, checkpoints, scratch, other) }.get()
+}
+
+/// As `align_up`.
+#[inline]
+pub fn align_up(x: u64, align: u64) -> Option<u64> {
+    unsafe { gr_safety_align_up(x, align) }.get()
+}
+
+/// As `kv_row_bytes`, with the bytes of an element in place of its format.
+#[inline]
+pub fn kv_row_bytes(heads: u64, width: u64, elem: u64) -> Option<u64> {
+    unsafe { gr_safety_kv_row_bytes(heads, width, elem) }.get()
+}
+
+/// As `kv_range_inside`.
+#[inline]
+pub fn range_inside(off: u64, len: u64, bytes: u64) -> bool {
+    unsafe { gr_safety_range_inside(off, len, bytes) }
+}
+
+/// As `kv_piece_len`.
+#[inline]
+pub fn piece_len(done: u64, len: u64, piece: u64) -> u64 {
+    unsafe { gr_safety_piece_len(done, len, piece) }
+}

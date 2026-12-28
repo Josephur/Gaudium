@@ -1,0 +1,25 @@
+//! The parts of Gaudium written in Rattle. The Rust side of the border is `gaudium/rattle/src/lib.rs`.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+#![never_panics]
+use std::alloc::Heap;
+
+#[global_allocator]
+static HEAP: Heap = Heap;
+
+mod bounds;
+mod files;
+mod gguf;
+mod grammar;
+mod media;
+mod model_spec;
+mod model_text;
+mod nemochonk_spec;
+mod safety;
+mod server_text;
+mod tokenizer;
+mod trial;
+mod video;
+
+// the parser of JSON, for every other module
+use files::json;

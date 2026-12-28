@@ -3823,7 +3823,7 @@ impl LaneEngine for Engine<'_, '_> {
     }
 
     fn lane_retired(&mut self, lane: usize) {
-        self.views.retire(lane);
+        self.views.retire(self.runner.live, lane);
         if let Some((rt, st)) = &mut self.steer {
             let s = &mut *self.runner.s;
             st.retire_lane(lane, || rt.retire_lane(s, lane));
@@ -4339,22 +4339,13 @@ mod tests {
         DirectPlan::planned_lanes(super::super::nic::described(spec), ctx.into(), Of { count: n, rows: n }, true, true, false).unwrap()
     }
 
-    /// The address and bytes of the buffers a call reads, and of the ones it writes.
+    /// The address and bytes of the buffers a call reads, and of the ones it writes. (A pass of routed
+    /// experts the SDK looks at with the rest of its program.)
     fn ends(texts: &Texts, call: &Call) -> [Vec<(u64, u64)>; 2] {
-        let of = |s: &Span| (s.address(), s.bytes());
-        match call {
-            Call::Project(Operation::Gemm(g)) => { let [a, b, c] = g.matrix_spans(); [vec![a, b], vec![c]] }
-            Call::Project(Operation::Fp32(g)) => { let [a, b, c] = g.matrix_spans(); [vec![a, b], vec![c]] }
-            Call::Kernel(slot, args) => {
-                let views = texts.programs[*slot].sig.ops.iter().zip(args);
-                let (w, r): (Vec<_>, Vec<_>) = views.partition(|(op, _)| matches!(op, Output(_)));
-                [r, w].map(|v| v.iter().map(|x| of(&x.1.buffer)).collect())
-            }
-            Call::Cast(_, _, [x, table, y]) => [vec![of(&x.buffer), of(&table.buffer)], vec![of(&y.buffer)]],
-            // (of a pass of routed experts, which the SDK looks at with the rest of its program)
-            Call::Expert(..) | Call::Routed(..) => [vec![], vec![]],
-            _ => panic!("no call of a step"),
+        if matches!(call, Call::Expert(..)) {
+            return Default::default();
         }
+        super::super::step::ends(texts, call).unwrap().map(|v| v.into_iter().map(|r| (r.start, r.end - r.start)).collect())
     }
 
     /// Whether two buffers share a byte.

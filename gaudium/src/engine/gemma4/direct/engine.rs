@@ -10,7 +10,7 @@ use super::runtime::{host_steps, plan_for, report, EncoderBytes};
 use super::taps;
 use crate::engine::direct_audio::AudioInput;
 use crate::engine::direct_lanes::{lanes_config, LaneKeep};
-use crate::engine::direct_load::packing::load_threads;
+use crate::engine::direct_load::{packing::load_threads, WeightFiles};
 use crate::engine::direct_prefix::MAX_SLOTS;
 use crate::engine::direct_vit::{DirectVit, Tower};
 use crate::engine::fp8_onescale::Fp8Files;
@@ -56,6 +56,13 @@ pub(crate) struct Admitted {
     pub(crate) layout: Layout,
     pub(crate) report: MemReport,
     pub(crate) total: u64,
+}
+
+impl Admitted {
+    /// The files that [`super::runtime::Resident::open`] loads from. Call before the card is asked for.
+    pub(crate) fn files(&self, cfg: &EngineConfig) -> Reply<WeightFiles> {
+        WeightFiles::open(&cfg.model_dir, self.draft.iter().map(|(own, _)| own.draft_dir()))
+    }
 }
 
 // TODO(rusty-bends-overhaul): an admitted load is one or several lanes of BF16 or FP8 K/V and readout and BF16 or FP8 matrices, no

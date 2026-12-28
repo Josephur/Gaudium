@@ -297,14 +297,14 @@ const ROWS: Kernel = Kernel {
 };
 const NEXT: Kernel = Kernel {
     file: "gdn_next_gaudi2.o",
-    pin: pin("dc989c2d874456ef6758779009f594c8158454693956b34419c88dea7c646c47ee920f0ff276f1c84f0e82510af16745"),
+    pin: pin("5a3c491955370f8be880b9ca7117055f93ba44cc5bf601d65c23b5443d98181e3b93c0c2d466519d6dc217d3e0819e91"),
     operands: &[Input(F32), Input(F32), Input(F32), Output(F32)],
     validate: next,
 };
 /// [`NEXT`] of a tile's last chunk where the prompt may end in any of them.
 const LAST: Kernel = Kernel {
     file: "gdn_last_gaudi2.o",
-    pin: pin("cd344722167f0fafb8ea9a3e72e68af6b2c3124d42082b39d1bb0b2da5c72cf38a07343a87e6a54bc39862256853fa27"),
+    pin: pin("5fd1d28a107aa4bff592017026df2dfccd0dc6e4b61c8003b799f8246e3d1699197516b66fccf7831768968711373065"),
     operands: &[
         Input(F32), Input(F32), Input(F32), Input(F32), Input(F32), Input(F32), Input(F32), Input(I32), Output(F32), Output(F32), Output(F32),
     ],
@@ -312,7 +312,7 @@ const LAST: Kernel = Kernel {
 };
 const OUT: Kernel = Kernel {
     file: "gdn_out_gaudi2.o",
-    pin: pin("adda3bb251e4734c58d65abc14de83902fef42680ce14d992c1f472864a6fa179142b66179c7f48ed31920ea450b3cb8"),
+    pin: pin("b04ab7d63ae5466100e66d8292425864e698c0d3f8aabe78b58047dc192b2d593385b73aa3063795cf8ae6a6f7f3e4e9"),
     operands: &[Input(F32), Input(F32), Input(F32), Output(F32)],
     validate: out,
 };

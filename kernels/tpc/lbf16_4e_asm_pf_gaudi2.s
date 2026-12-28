@@ -5,7 +5,7 @@
 // No other worker writes either row of a group. Prefix offsets use 100 B
 // of private scalar local memory and are ready before the vector loop.
 // Prefetch up to nine 128-byte lines, then advance within the worker's
-// range in .L_esc4. The vector loop issues 18 bundles per two rows.
+// range in the pair loops. The vector loop issues 18 bundles per two rows.
 	.text
 	.globl	main
 	.p2align	1
@@ -122,7 +122,7 @@ main:
 	nop; nop; or.i16 V31, V1, 0x8100; nop
 	// Initial two rows. Scalar addresses for the next pair advance by 48 rows.
 	ld_tnsr V2, 0x0, I5; add.i32 S2, S2, 0x30; nop; nop
-	ld_tnsr UNPCK_8_TO_16 unpack V4, 0x1, I5; nop; nop; nop
+	ld_tnsr UNPCK_8_TO_16 unpack V4, 0x1, I5; cmp_less.i32 SP2, S16, 0x18; nop; nop
 	ld_tnsr UNPCK_8_TO_16 unpack V5, 0x1, I6; nop; nop; nop
 	nop; nop; nop; nop
 	ld_tnsr UNPCK_8_TO_16 unpack V6, 0x1, I7; nop; shr.u8 V3, V2, 0x4; nop
@@ -176,10 +176,104 @@ main:
 	nop; nop; shuffle.u8 V18, V21, V30; nop
 	nop; nop; shuffle.u8 V19, V21, V31; st_tnsr 0x4, I13, V18
 	nop; nop; nop; st_tnsr 0x4, I14, V19
+	// At least 24 pairs. Prime eight, then retire sixteen per 41 bundles.
+	// Each five-bundle group loads two pairs, splits the preceding two,
+	// writes the older even pair and finishes an odd pair two groups later.
+	// Locations rotate every two groups, values and late rows every four.
+	// Patches are disjoint by construction. The short loop takes the tail.
 	nop; cmp_leq.i32 SP1, S16, 0x0; nop; nop
 	nop; nop; nop; nop
+	nop; jmpr .L_short, SP2; nop; nop
+	nop; nop; nop; nop
+	set_indx I2, b11111, 0x0; sub.i32 S26, S16, 0x8; nop; set_indx I3, b11111, 0x0
+	set_indx I4, b11111, 0x0; nop; nop; set_indx I5, b11111, 0x0
 	nop; nop; nop; nop
 	nop; nop; nop; nop
+	nop; shr.i32 S19, S26, 0x4; nop; nop
+	nop; and.i32 S16, S26, 0xf; nop; nop
+	ld_g inc_4 S2, AD0; nop; nop; nop
+	ld_g inc_4 S21, AD0; nop; nop; nop
+	ld_g inc_4 S3, AD0; nop; nop; nop
+	ld_g inc_4 S22, AD0; nop; nop; nop
+	nop; nop; nop; nop
+	ld_g inc_4 S4, AD0; and.i32 S6, S2, 0xfff; nop; nop
+	ld_g inc_4 S23, AD0; shr.i32 S10, S2, 0xc; nop; nop
+	ld_g inc_4 S5, AD0; and.i32 S7, S3, 0xfff; nop; nop
+	ld_g inc_4 S24, AD0; shr.i32 S11, S3, 0xc; nop; nop
+	nop; nop; nop; nop
+	ld_g inc_4 S2, AD0; and.i32 S8, S4, 0xfff; nop; nop
+	ld_g inc_4 S25, AD0; shr.i32 S12, S4, 0xc; nop; set_indx I2, b00001, S6
+	ld_g inc_4 S3, AD0; and.i32 S9, S5, 0xfff; nop; set_indx I2, b00010, S10
+	ld_g inc_4 S26, AD0; shr.i32 S13, S5, 0xc; nop; st_tnsr_s 0x4, I2, S21
+	nop; nop; nop; set_indx I3, b00001, S7
+	ld_g inc_4 S4, AD0; and.i32 S6, S2, 0xfff; nop; nop
+	ld_g inc_4 S27, AD0; shr.i32 S10, S2, 0xc; nop; set_indx I4, b00001, S8
+	ld_g inc_4 S5, AD0; and.i32 S7, S3, 0xfff; nop; set_indx I4, b00010, S12
+	ld_g inc_4 S28, AD0; shr.i32 S29, S3, 0xc; nop; st_tnsr_s 0x4, I4, S23
+	set_indx I3, b00010, S11; nop; nop; set_indx I5, b00001, S9
+	loop S19, 0, -1, >, .L_drain
+	nop; nop; nop; nop
+	ld_g inc_4 S2, AD0; and.i32 S8, S4, 0xfff; nop; st_tnsr_s 0x4, I3, S22
+	ld_g inc_4 S21, AD0; shr.i32 S12, S4, 0xc; nop; set_indx I2, b00001, S6
+	ld_g inc_4 S3, AD0; and.i32 S9, S5, 0xfff; nop; set_indx I2, b00010, S10
+	ld_g inc_4 S22, AD0; shr.i32 S30, S5, 0xc; nop; st_tnsr_s 0x4, I2, S25
+	set_indx I5, b00010, S13; min.i32 S20, S17, S18; nop; set_indx I3, b00001, S7
+	ld_g inc_4 S4, AD0; and.i32 S6, S2, 0xfff; nop; st_tnsr_s 0x4, I5, S24
+	ld_g inc_4 S23, AD0; shr.i32 S10, S2, 0xc; nop; set_indx I4, b00001, S8
+	ld_g inc_4 S5, AD0; and.i32 S7, S3, 0xfff; nop; set_indx I4, b00010, S12
+	ld_g inc_4 S24, AD0; shr.i32 S11, S3, 0xc; nop; st_tnsr_s 0x4, I4, S27
+	set_indx I3, b00010, S29; add.i32 S17, S17, 0x10; nop; set_indx I5, b00001, S9
+	// Reuse the last valid prefetch address on entry, then advance one line.
+	prefetch AD3; nop; nop; set_indx I15, b00010, S20
+	ld_g inc_4 S2, AD0; and.i32 S8, S4, 0xfff; nop; st_tnsr_s 0x4, I3, S26
+	ld_g inc_4 S25, AD0; shr.i32 S12, S4, 0xc; nop; set_indx I2, b00001, S6
+	ld_g inc_4 S3, AD0; and.i32 S9, S5, 0xfff; nop; set_indx I2, b00010, S10
+	ld_g inc_4 S26, AD0; shr.i32 S13, S5, 0xc; nop; st_tnsr_s 0x4, I2, S21
+	set_indx I5, b00010, S30; nop; nop; set_indx I3, b00001, S7
+	ld_g inc_4 S4, AD0; and.i32 S6, S2, 0xfff; nop; st_tnsr_s 0x4, I5, S28
+	ld_g inc_4 S27, AD0; shr.i32 S10, S2, 0xc; nop; set_indx I4, b00001, S8
+	ld_g inc_4 S5, AD0; and.i32 S7, S3, 0xfff; nop; set_indx I4, b00010, S12
+	ld_g inc_4 S28, AD0; shr.i32 S29, S3, 0xc; nop; st_tnsr_s 0x4, I4, S23
+	set_indx I3, b00010, S11; set_indx I5, b00001, S9; nop; gen_addr dt=int8 AD3, 0x3, I15
+	ld_g inc_4 S2, AD0; and.i32 S8, S4, 0xfff; nop; st_tnsr_s 0x4, I3, S22
+	ld_g inc_4 S21, AD0; shr.i32 S12, S4, 0xc; nop; set_indx I2, b00001, S6
+	ld_g inc_4 S3, AD0; and.i32 S9, S5, 0xfff; nop; set_indx I2, b00010, S10
+	ld_g inc_4 S22, AD0; shr.i32 S30, S5, 0xc; nop; st_tnsr_s 0x4, I2, S25
+	set_indx I5, b00010, S13; nop; nop; set_indx I3, b00001, S7
+	ld_g inc_4 S4, AD0; and.i32 S6, S2, 0xfff; nop; st_tnsr_s 0x4, I5, S24
+	ld_g inc_4 S23, AD0; shr.i32 S10, S2, 0xc; nop; set_indx I4, b00001, S8
+	ld_g inc_4 S5, AD0; and.i32 S7, S3, 0xfff; nop; set_indx I4, b00010, S12
+	ld_g inc_4 S24, AD0; shr.i32 S11, S3, 0xc; nop; st_tnsr_s 0x4, I4, S27
+	set_indx I3, b00010, S29; nop; nop; set_indx I5, b00001, S9
+	ld_g inc_4 S2, AD0; and.i32 S8, S4, 0xfff; nop; st_tnsr_s 0x4, I3, S26
+	ld_g inc_4 S25, AD0; shr.i32 S12, S4, 0xc; nop; set_indx I2, b00001, S6
+	ld_g inc_4 S3, AD0; and.i32 S9, S5, 0xfff; nop; set_indx I2, b00010, S10
+	ld_g inc_4 S26, AD0; shr.i32 S13, S5, 0xc; nop; st_tnsr_s 0x4, I2, S21
+	set_indx I5, b00010, S30; nop; nop; set_indx I3, b00001, S7
+	ld_g inc_4 S4, AD0; and.i32 S6, S2, 0xfff; nop; st_tnsr_s 0x4, I5, S28
+	ld_g inc_4 S27, AD0; shr.i32 S10, S2, 0xc; nop; set_indx I4, b00001, S8
+	ld_g inc_4 S5, AD0; and.i32 S7, S3, 0xfff; nop; set_indx I4, b00010, S12
+	ld_g inc_4 S28, AD0; shr.i32 S29, S3, 0xc; nop; st_tnsr_s 0x4, I4, S23
+	set_indx I3, b00010, S11; nop; nop; set_indx I5, b00001, S9
+.L_drain:
+	// No more data loads. Complete the pending patches before the remainder.
+	nop; and.i32 S8, S4, 0xfff; nop; st_tnsr_s 0x4, I3, S22
+	nop; shr.i32 S12, S4, 0xc; nop; set_indx I2, b00001, S6
+	nop; and.i32 S9, S5, 0xfff; nop; set_indx I2, b00010, S10
+	nop; shr.i32 S30, S5, 0xc; nop; st_tnsr_s 0x4, I2, S25
+	set_indx I5, b00010, S13; nop; nop; set_indx I3, b00001, S7
+	nop; cmp_leq.i32 SP1, S16, 0x0; nop; st_tnsr_s 0x4, I5, S24
+	nop; nop; nop; set_indx I4, b00001, S8
+	nop; nop; nop; set_indx I4, b00010, S12
+	nop; nop; nop; st_tnsr_s 0x4, I4, S27
+	set_indx I3, b00010, S29; nop; nop; set_indx I5, b00001, S9
+	nop; nop; nop; st_tnsr_s 0x4, I3, S26
+	nop; nop; nop; nop
+	nop; nop; nop; nop
+	nop; nop; nop; nop
+	set_indx I5, b00010, S30; nop; nop; nop
+	nop; nop; nop; st_tnsr_s 0x4, I5, S28
+.L_short:
 	// Patch aligned pairs after this worker has issued all vector stores.
 	// S16 = p1 - p0. For nonempty ranges AD0 points to t_esc_data[p0].
 	nop; jmpr .L_done, SP1; nop; nop

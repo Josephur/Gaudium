@@ -4,7 +4,7 @@
 #define IK_FPAT(src) ((((src) & 7) | (((src) >> 3) << 5)) | 0x80)
 #define IK_COMB_ROW(r_, y_, wr_, c_, t_, K_) float128 r_; { \
     float64 ae = 0.0f, ao = 0.0f; \
-    for (int k = 0; k < (K_); ++k) { \
+    _Pragma("unroll 4") for (int k = 0; k < (K_); ++k) { \
         const uchar256 pk = (unsigned char)(IK_FPAT(k)); \
         const float64 wk = v_f32_shuffle_b(wr_, pk, 0, wr_); \
         int5 yc = {128 * (c_), k, (t_), 0, 0}; \

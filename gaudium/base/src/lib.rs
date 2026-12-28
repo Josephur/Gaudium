@@ -1,0 +1,37 @@
+//! Gaudium base crate: the engine's states and plans, host memory, clocks and counters, TLS.
+#![allow(dead_code)]
+
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: heap_meter::Meter = heap_meter::Meter;
+
+pub mod card_meter;
+pub mod card_node;
+pub mod circuit_breaker;
+pub mod core;
+pub mod digest;
+pub mod fp8;
+pub mod heap_meter;
+pub mod host_clock;
+pub mod hostmem;
+pub mod hw_block;
+pub mod logit_row;
+pub mod prefix_park;
+pub mod rattle_bounds;
+pub mod signals;
+pub mod tls;
+pub mod tls_cert;
+pub mod wide;
+
+// what lies in the crates below, under the names it always had here
+pub use gaudium_both::before_a_card;
+#[cfg(feature = "rattle")]
+pub use gaudium_both::both;
+#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+pub use gaudium_both::panic_guard;
+#[cfg(feature = "rattle-trial")]
+pub use gaudium_both::trial_panic;
+pub use gaudium_files::{base64, json, safetensors};
+#[cfg(not(feature = "rusty-bends"))]
+pub use gaudium_snapshot::snapshot_hooks;
+pub use gaudium_snapshot::verified;

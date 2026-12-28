@@ -1,0 +1,239 @@
+//! Reads the statements of a chat template, as `TemplateParser` of `server/jinja.rs`: `open` has the blocks that are
+//! begun.
+#![dialect(Rust)]
+use super::cut;
+use super::jinja_expr::Parser;
+use super::jinja_items::*;
+use super::jinja_lex::*;
+
+// The blocks that may be open, each the number of the word that ends it in `Wrong::what`:
+const B_IF: u8 = 0;
+const B_IF_ELSE: u8 = 1;
+const B_FOR: u8 = 2;
+const B_FOR_ELSE: u8 = 3;
+const B_SET: u8 = 4;
+const B_MACRO: u8 = 5;
+const B_GENERATION: u8 = 6;
+
+struct Blocks {
+    open: Vec<u8>,
+}
+
+impl Blocks {
+    fn begin(&mut self, block: u8) -> Result<(), Wrong> {
+        self.open.push(block);
+        if self.open.len() > MAX_NEST { Err(wrong(DEPTH, 0, 0)) } else { Ok(()) }
+    }
+
+    /// Whether this word goes on with the innermost block or ends it.
+    fn tag(&mut self, p: &mut Parser, word: &[u8]) -> Result<bool, Wrong> {
+        let Some(&block) = self.open.last() else { return Ok(false) };
+        match (block, word) {
+            (B_IF, b"elif") => {
+                p.expr()?;
+                p.done()?;
+                p.put(Item { kind: S_ELIF, ..ITEM });
+                return Ok(true);
+            }
+            (B_IF | B_FOR, b"else") => {
+                self.open.pop();
+                self.open.push(if block == B_IF { B_IF_ELSE } else { B_FOR_ELSE });
+                p.put(Item { kind: S_ELSE, ..ITEM });
+                return Ok(true);
+            }
+            (B_IF | B_IF_ELSE, b"endif") => {}
+            (B_FOR | B_FOR_ELSE, b"endfor") => {}
+            (B_SET, b"endset") => {}
+            (B_MACRO, b"endmacro") => {}
+            (B_GENERATION, b"endgeneration") => {}
+            _ => return Ok(false),
+        }
+        self.open.pop();
+        p.put(Item { kind: S_END, ..ITEM });
+        Ok(true)
+    }
+
+    fn statement(&mut self, p: &mut Parser, word: &[u8], name: Token) -> Result<(), Wrong> {
+        match word {
+            b"if" => {
+                p.expr()?;
+                p.done()?;
+                p.put(Item { kind: S_IF, ..ITEM });
+                self.begin(B_IF)
+            }
+            b"for" => {
+                let n = targets(p, 0)?;
+                if !p.eat_word(IN) {
+                    return Err(p.wrong_here(NO_IN));
+                }
+                p.no_cond()?;
+                let cond = p.eat_word(IF);
+                if cond {
+                    p.expr()?;
+                }
+                p.eat_word(RECURSIVE);
+                p.done()?;
+                p.put(Item { kind: S_FOR, what: cond as u8, n, ..ITEM });
+                self.begin(B_FOR)
+            }
+            b"set" => {
+                target(p)?;
+                if p.eat_op(DOT) {
+                    target(p)?;
+                    p.expect(ASSIGN)?;
+                    p.expr()?;
+                    p.done()?;
+                    p.put(Item { kind: S_SET_ATTR, ..ITEM });
+                    return Ok(());
+                }
+                let mut n = 1u32;
+                if p.eat_op(COMMA) {
+                    n = targets(p, 1)?;
+                }
+                if p.eat_op(ASSIGN) {
+                    p.expr()?;
+                    let mut values = 1u32;
+                    while p.eat_op(COMMA) {
+                        p.expr()?;
+                        values = values.saturating_add(1);
+                    }
+                    if values > 1 {
+                        p.put(Item { kind: V_LIST, n: values, ..ITEM });
+                    }
+                    p.done()?;
+                    p.put(Item { kind: S_SET, n, ..ITEM });
+                    return Ok(());
+                }
+                p.done()?;
+                if n != 1 {
+                    return Err(p.wrong_here(ONE_NAME));
+                }
+                p.put(Item { kind: S_SET_BLOCK, ..ITEM });
+                self.begin(B_SET)
+            }
+            b"macro" => {
+                let name = p.name()?;
+                p.expect(PAREN)?;
+                let mut n = 0u32;
+                while !p.is_op(PAREN_END) {
+                    let parameter = p.name()?;
+                    let default = p.eat_op(ASSIGN);
+                    if default {
+                        p.expr()?;
+                    }
+                    p.named(S_PARAMETER, default as u8, 0, 0, parameter);
+                    n = n.saturating_add(1);
+                    if !p.eat_op(COMMA) {
+                        break;
+                    }
+                }
+                p.expect(PAREN_END)?;
+                p.done()?;
+                p.named(S_MACRO, 0, n, 0, name);
+                self.begin(B_MACRO)
+            }
+            b"do" => {
+                p.expr()?;
+                p.done()?;
+                p.put(Item { kind: S_DO, ..ITEM });
+                Ok(())
+            }
+            b"generation" => {
+                p.done()?;
+                p.put(Item { kind: S_GENERATION, ..ITEM });
+                self.begin(B_GENERATION)
+            }
+            b"break" | b"continue" => {
+                p.put(Item { kind: if word == b"break" { S_BREAK } else { S_CONTINUE }, ..ITEM });
+                Ok(())
+            }
+            _ => Err(Wrong { code: UNKNOWN, what: 0, token: name }),
+        }
+    }
+}
+
+fn target(p: &mut Parser) -> Result<(), Wrong> {
+    let name = p.name()?;
+    p.named(S_TARGET, 0, 0, 0, name);
+    Ok(())
+}
+
+/// Names with commas between them, behind `n` others.
+fn targets(p: &mut Parser, n: u32) -> Result<u32, Wrong> {
+    let mut n = n;
+    loop {
+        target(p)?;
+        n = n.saturating_add(1);
+        if !p.eat_op(COMMA) {
+            return Ok(n);
+        }
+    }
+}
+
+fn template(src: &[u8], pieces: &[Piece], p: &mut Parser) -> Result<(), Wrong> {
+    let mut blocks = Blocks { open: Vec::new() };
+    for piece in pieces {
+        let piece = *piece;
+        if piece.kind == TEXT {
+            p.put(Item { kind: S_TEXT, at: piece.at as u64, len: piece.n as u64, ..ITEM });
+            continue;
+        }
+        p.i = piece.at;
+        p.end = piece.at.saturating_add(piece.n);
+        if piece.kind == VAR {
+            p.expr()?;
+            p.done()?;
+            p.put(Item { kind: S_OUTPUT, ..ITEM });
+            continue;
+        }
+        let name = p.peek();
+        if name.kind != NAME {
+            return Err(wrong(STATEMENT, 0, 0));
+        }
+        p.step();
+        let word = cut(src, name.at as usize, name.n as usize);
+        if !blocks.tag(p, word)? {
+            blocks.statement(p, word, name)?;
+        }
+    }
+    match blocks.open.last() {
+        None => Ok(()),
+        Some(&block) => Err(Wrong { what: block, ..wrong(MISSING, 0, 0) }),
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Parsed {
+    n_items: usize,
+    n_text: usize,
+    wrong: Wrong,
+}
+
+/// Reads a template. `items` gets its parts and `text` its strings: two items for each byte of the template are room
+/// enough, and as many bytes of text as it has.
+// TODO(rusty-bends-overhaul): each item finds the values, targets and blocks before it that it is made of, and every
+// place lies in the template or in `text`, between two characters.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_jinja_parse(src: &[u8], items: &mut [Item], text: &mut [u8], out: &mut Parsed) {
+    let (room, text_room) = (items.len(), text.len());
+    let mut lexer = Lexer { src, tokens: Vec::new(), pieces: Vec::new(), text, n_text: 0 };
+    if let Err(wrong) = lexer.template() {
+        *out = Parsed { n_items: 0, n_text: 0, wrong };
+        return;
+    }
+    let n_text = lexer.n_text;
+    let (tokens, pieces) = (lexer.tokens, lexer.pieces);
+    let mut p = Parser::new(&tokens, items);
+    let result = template(src, &pieces, &mut p);
+    let n_items = p.n_items;
+    *out = Parsed {
+        n_items,
+        n_text,
+        wrong: match result {
+            Err(wrong) => wrong,
+            Ok(()) if n_items > room || n_text > text_room => wrong(ROOM, n_items, n_text),
+            Ok(()) => wrong(0, 0, 0),
+        },
+    };
+}

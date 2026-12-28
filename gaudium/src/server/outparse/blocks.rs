@@ -8,12 +8,14 @@
 //! its block ends: its header and arguments go out together, so a partial call never streams.
 //! A marker cut across two pieces of text is held back until it is complete.
 
-use super::{partial_suffix, CallStyle, Delta, OutputFormat, OutputParser};
-use crate::core::tool_calls::{release_len, CallEvent};
+use super::scan::Words;
+use super::{CallStyle, Delta, OutputFormat, OutputParser};
+use crate::core::tool_calls::CallEvent;
 use crate::json::{parse_json, JsonValue};
 use crate::verified::{
     mb_act, mb_call_event, mb_fresh, mb_next, mb_start, MbAct, MbEvent, MbFresh, MbState,
 };
+use std::sync::LazyLock;
 
 /// A model block's header.
 pub(super) const HEADER: &str = "<|message_model|>";
@@ -57,6 +59,8 @@ const MARKERS: [(&str, Marker); 13] = [
     ("<|message_system|>", Marker::Event(MbEvent::MeStop)),
     ("<|message_tool|>", Marker::Event(MbEvent::MeStop)),
 ];
+
+static WORDS: LazyLock<Words> = LazyLock::new(|| Words::new(MARKERS.map(|m| m.0.to_string()).to_vec()));
 
 /// The tokens that end a reply of this form: its end-of-sequence token and the headers of the
 /// other roles (the model starting a turn that is not its own).
@@ -110,21 +114,9 @@ impl OutputParser {
                 self.buf.clear();
                 return;
             }
-            let hit = MARKERS
-                .iter()
-                .filter_map(|(m, k)| self.buf.find(m).map(|p| (p, m.len(), *k)))
-                .min_by_key(|(p, _, _)| *p);
-            let Some((p, len, marker)) = hit else {
-                let hold = if last {
-                    0
-                } else {
-                    MARKERS
-                        .iter()
-                        .map(|(m, _)| partial_suffix(&self.buf, m))
-                        .max()
-                        .unwrap_or(0)
-                };
-                let cut = release_len(self.buf.len(), hold);
+            let hit = WORDS.scan(&self.buf);
+            let Some(which) = hit.which else {
+                let cut = if last { self.buf.len() } else { hit.at };
                 if cut > 0 {
                     let words: String = self.buf.drain(..cut).collect();
                     self.block_event(MbEvent::MeWords, &words, d);
@@ -134,6 +126,8 @@ impl OutputParser {
                 }
                 return;
             };
+            let (p, (word, marker)) = (hit.at, MARKERS[which]);
+            let len = word.len();
             if p > 0 {
                 let words: String = self.buf.drain(..p).collect();
                 self.block_event(MbEvent::MeWords, &words, d);

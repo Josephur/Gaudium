@@ -58,12 +58,12 @@ pub(crate) fn supported(p: &crate::engine::GenParams) -> bool {
         && p.force_tokens.is_none()
         && p.logprobs.is_none()
 }
-const BMAX_PIN:[u8;48]=pin("a68784693a720c2fc0337492918e8a03ae712259faf8bde18fe50ecfb674926f412acfeb52f91e656667e4df0aea9a8f");
-const INIT_PIN:[u8;48]=pin("ba70b333236de062561dceecdd0400389898a9ab4549fd501e655aaf2ff3a60b307d7c66bd01d29d7c3cd0c13a69e4bd");
-const PART_PIN:[u8;48]=pin("d1f90ac8c7c1ee0e323997a729e34e683a7c20d7959ea268fc2750f180259f11347b68b442e51d2be9570d1e4ac8a0ac");
-const RED_PIN:[u8;48]=pin("76d69edf1e17f250ea86bdf0bd616895aa8ca58175f4c55e704df10d6a6b1ea9807445b6d5477847523f002c3c1d3fdd");
-const GUMBEL_PIN:[u8;48]=pin("0ae2981ba94aa18aca871e316f4ff40f2de1401ba1b19bcc138de6d85d8138e738b2d7fa1542e9f33d2eabc9afc33a13");
-const FINAL_PIN:[u8;48]=pin("24ba087e0206579bc68d3713e34e5b05cdfff071e187997d03c0e736d451407157b85c1449939f24433cf1fb59b09e21");
+const BMAX_PIN:[u8;48]=pin("e8550e6cc52e78788c0af854b4c7988b713b4f5932d0a641593d73204f6e507d0a5ddcc89485a03fa0a8a7aea7d5e3ca");
+const INIT_PIN:[u8;48]=pin("b341c7577a0dfd51a40754f7caa219bd06e166f8dff4d455de847577cc21765f3e818d49e688b4bf68e112b153f85086");
+const PART_PIN:[u8;48]=pin("bcb4ed95450bb6772dbed978e3f648d737480d4e57fabfaac5de1bd627a03313866cb68fc16fec906d1e4ea9ae74c201");
+const RED_PIN:[u8;48]=pin("54788281cca0dcfe45ef40bb2867bbf6b9a345431fc103330aa77bb876801eb1ba8f324f6d276417fa8fbcaefc262675");
+const GUMBEL_PIN:[u8;48]=pin("624c01bc04395e28f5de2e991eae6695b7790da751c0d334f70213696424b49effc9dfe4377b093e5f65a5a302b883c7");
+const FINAL_PIN:[u8;48]=pin("646f0ad682aa83ef705bc2493a3fd9644c3d5e459142977c6c0185e9299a35ae807d9e7115ce83d0942a8cd9cafdcf1f");
 
 // Eight radix passes, each reading the preceding prefix state. The
 // launch geometry is fixed for each concrete verify width.

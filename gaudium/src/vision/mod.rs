@@ -24,9 +24,10 @@
 use std::path::Path;
 
 use crate::json::{parse_json, JsonValue};
+use crate::model_spec::checked_layers;
 
 pub mod cli;
-pub mod decode;
+pub use gaudium_pictures::image::decode;
 pub mod host_vit;
 pub(crate) mod kept;
 pub mod media;
@@ -60,14 +61,24 @@ pub enum ImageProcessor {
     /// patch rows in raster order laid out temporal, channel, y, x, normalised with the
     /// checkpoint's own mean/std (the Muse Glimmer family, `engine::muse_glimmer::vision`).
     Glimmer,
+    /// Pixtral / Mistral v15 processor (the NemoChonk family, `engine::nemochonk::vision`):
+    /// longest side capped at `max_image_size` (1,540 px), sides rounded up to whole
+    /// `patch * merge` tiles, area-interpolated resize, CLIP normalisation, raster patch rows
+    /// `(channel, y, x)`, and prompt grid expansion using `[IMG]` / `[IMG_BREAK]` / `[IMG_END]`.
+    Pixtral {
+        max_image_size: u64,
+        image_break_id: i32,
+        image_end_id: i32,
+    },
 }
 
 impl ImageProcessor {
-    /// What the processor does with an image's transparency: the Inkling 2 processor lays a
-    /// transparent image on a grey checkerboard; the others take the stored colours.
+    /// What the processor does with an image's transparency: Inkling 2 lays a transparent image
+    /// on a grey checkerboard, Pixtral composites onto white, and the others take stored colours.
     pub fn alpha_rule(self) -> decode::AlphaRule {
         match self {
             ImageProcessor::Tiles => decode::AlphaRule::Checkerboard,
+            ImageProcessor::Pixtral { .. } => decode::AlphaRule::White,
             ImageProcessor::Resize | ImageProcessor::Gemma4 { .. } | ImageProcessor::Glimmer => {
                 decode::AlphaRule::Drop
             }
@@ -232,7 +243,14 @@ pub fn model_with_tower(path: &Path) -> Option<crate::model_spec::ModelSpec> {
         }
         return crate::engine::inkling2::vision::gguf_tower::model_spec_with_tower(path);
     }
-    crate::model_spec::ModelSpec::from_config_file(path.join("config.json"))
+    let cfg_path = if path.join("config.json").is_file() {
+        path.join("config.json")
+    } else if path.join("params.json").is_file() {
+        path.join("params.json")
+    } else {
+        return None;
+    };
+    crate::model_spec::ModelSpec::from_config_file(cfg_path)
         .ok()
         .filter(|s| s.has_vision)
 }
@@ -264,6 +282,10 @@ impl VisionSpec {
                 return s;
             }
             return crate::engine::inkling2::vision::gguf_tower::model_vision_spec(dir);
+        }
+        // NemoChonk checkpoints describe their vision encoder in params.json + tekken.json
+        if !dir.join("config.json").is_file() && dir.join("params.json").is_file() {
+            return crate::engine::nemochonk::vision::vision_spec_from_dir(dir);
         }
         let cfg = std::fs::read_to_string(dir.join("config.json"))
             .map_err(|e| format!("read config.json: {e}"))?;
@@ -415,6 +437,7 @@ impl VisionSpec {
 
     /// Shape rules the graphs, the merge order and the M-RoPE layout rely on.
     pub fn validate(&self) -> Result<(), String> {
+        checked_layers("vision_config: depth", self.depth)?;
         if let ImageProcessor::Gemma4 { merged } = self.processor {
             // the family's own reader checked the tower's sizes; what the host pipeline relies on
             // is the verified `g4v_processor_ok`, and an input row whose size the verified
@@ -463,6 +486,25 @@ impl VisionSpec {
             // decoder need neither the pixel budget nor the frequency sections
             if self.temporal != 1 {
                 return Err("a tiled image processor takes one frame per patch".into());
+            }
+            return Ok(());
+        }
+        if let ImageProcessor::Pixtral { max_image_size, .. } = self.processor {
+            // 2-D interleaved RoPE (no learned position table) and no decoder M-RoPE
+            if self.temporal != 1 {
+                return Err("Pixtral image processor takes one frame per patch".into());
+            }
+            if max_image_size < self.resize_factor() {
+                return Err(format!(
+                    "Pixtral max_image_size {max_image_size} is smaller than patch * merge ({})",
+                    self.resize_factor()
+                ));
+            }
+            if self.image_std.contains(&0.0) {
+                return Err("image_std holds a zero".into());
+            }
+            if self.max_pixels < self.min_pixels {
+                return Err("vision max_pixels is below min_pixels".into());
             }
             return Ok(());
         }
@@ -652,6 +694,13 @@ pub(crate) mod test_util {
 mod tests {
     use super::test_util::*;
     use super::*;
+
+    #[test]
+    fn the_count_of_layers_is_bounded() {
+        crate::model_spec::assert_layers_bounded(QWEN38_27B_CONFIG, r#""depth": 27"#, |t| {
+            VisionSpec::from_json(t, None).map(|s| s.depth)
+        });
+    }
 
     #[test]
     fn qwen38_vision_spec_parses_and_validates() {

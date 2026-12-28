@@ -23,6 +23,32 @@ fn a_standalone_direct_owner_takes_a_prompt_store_and_no_other_runtime_option() 
     assert!(run(&store[2..4]).contains("--prompt-save needs --prompt-store"));
 }
 
+/// Every Direct family takes `--weight-patch` before `--generate`, as the help says.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_direct_generation_takes_edited_weights() {
+    let file = std::env::temp_dir().join(format!("gaudium-edit-{}.json", std::process::id()));
+    std::fs::write(&file, r#"{"format":"gaudium-patch-1","name":"x","weights":[{"tensor":"norm.weight","op":"scale","value":1.02}]}"#).unwrap();
+    let edit = ["--weight-patch", file.to_str().unwrap()];
+    for direct in ["--g4-direct", "--ik2-direct", "--mg-direct", "--q3-direct", "--q4-direct"] {
+        let run = |front: &[&str]| {
+            let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+                .args(front)
+                .args(["--generate", "--model", "/missing", "--kernels", "/missing", "--prompt", "x", direct, "/missing"])
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        let plain = run(&[]);
+        assert!(plain.contains("/missing"), "{direct}: {plain}");
+        assert_eq!(run(&edit), plain, "{direct}");
+        // (a live edit needs a server)
+        assert_ne!(run(&["--allow-runtime-patch", edit[1]]), plain, "{direct}");
+    }
+    std::fs::remove_file(file).unwrap();
+}
+
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn comparison_servers_reject_incompatible_options_before_model_or_card_access() {

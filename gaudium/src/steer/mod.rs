@@ -18,7 +18,6 @@
 //! can be shown against them. `docs/steering.md` describes the file and every number shown.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -671,19 +670,7 @@ impl Steering {
     }
 }
 
-/// Whose patch: the file, and the served model it steers (`None`: a model loaded without a server
-/// id). Two models that name one file each have a control of their own.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Source {
-    pub path: PathBuf,
-    pub model: Option<String>,
-}
-
-impl Source {
-    pub fn new(path: &Path, model: Option<&str>) -> Self {
-        Self { path: path.to_path_buf(), model: model.map(str::to_string) }
-    }
-}
+pub use crate::nic::options::Source;
 
 static LOADED: OnceLock<Mutex<HashMap<Source, Arc<Steering>>>> = OnceLock::new();
 
@@ -749,7 +736,7 @@ pub fn apply_status_for(family: ModelFamily, direct: bool) -> ApplyStatus {
         (ModelFamily::Inkling2, true) => ApplyStatus { wired: true, why: "" },
         (ModelFamily::Inkling2, false) => ApplyStatus { wired: false, why: DIRECT_ONLY },
         // Not wired on either backend yet.
-        (ModelFamily::Gemma4Assistant | ModelFamily::Qwen3Moe, _) => ApplyStatus { wired: false, why: KERNEL },
+        (ModelFamily::Gemma4Assistant | ModelFamily::Qwen3Moe | ModelFamily::NemoChonk, _) => ApplyStatus { wired: false, why: KERNEL },
     }
 }
 

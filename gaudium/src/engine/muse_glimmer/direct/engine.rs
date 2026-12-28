@@ -12,7 +12,7 @@ use super::super::vision::{
 use super::layout::{Drafter, Formats, WeightMode};
 use crate::engine::direct_close::{end_owner, keep_closed, owner_ended, Failed, Teardown};
 use crate::engine::direct_feed::Launch;
-use crate::engine::direct_load::packing::load_threads;
+use crate::engine::direct_load::{packing::load_threads, WeightFiles};
 use super::runtime::EmbedRows;
 use super::{
     kernels_dir,
@@ -24,25 +24,7 @@ use super::{
     HIDDEN, INTER, MAX_CTX, N_LAYERS, VOCAB,
 };
 use crate::{
-    engine::{
-        direct_calibrate::Calibration,
-        direct_image::{image_ids, image_runs, ImageLimits},
-        direct_files,
-        direct_prefix::Snapshots,
-        direct_steer::{self, SteerPlan},
-        direct_vit::{DirectVit, Tower},
-        direct_wait::Wait,
-        fp8_graph::{ActCalibrator, WeightPrecision},
-        insight::direct::DirectPlan,
-        lm_head::LmHeadPrecision,
-        qwen3::{
-            park_tier::ParkPlan,
-            prefix_cache::{ImageId, PrefixStats, Reuse},
-            samp_rt::dev_params, spec::SpecMethod, ForkRecord,
-        },
-        qwen4::direct::device::Lease,
-        EngineConfig, GenEngine, GenParams, GenReport,
-    },
+    engine::{direct_calibrate::Calibration, direct_image::{image_ids, image_runs, ImageLimits}, direct_files, direct_prefix::Snapshots, direct_steer::{self, SteerPlan}, direct_vit::{DirectVit, Tower}, direct_wait::Wait, fp8_graph::{ActCalibrator, WeightPrecision}, insight::direct::DirectPlan, multi_card::{relay::Group, Together}, lm_head::LmHeadPrecision, EngineConfig, GenEngine, GenParams, GenReport},
     live_profile::{part, Phase},
     model_spec::{ModelFamily, ModelSpec},
     nic::insight::InsightTap,
@@ -50,6 +32,13 @@ use crate::{
     verified::{KvDtype, VisDevice},
     vision::{kept::KeptImages, preprocess::PreparedImage, VisionReport, VisionSpec},
 };
+use crate::engine::shared::sampling::dev_params;
+use crate::engine::shared::park::ParkPlan;
+use crate::engine::shared::prefix_cache::{ImageId, PrefixStats, Reuse};
+use crate::engine::shared::lease::Lease;
+use crate::engine::shared::spec::SpecMethod;
+use crate::engine::shared::fork_record::ForkRecord;
+use crate::safetensors::SafetensorsStore;
 use g2cf_exec::runtime::dag::DagSession;
 use std::{
     path::{Path, PathBuf},
@@ -397,6 +386,8 @@ struct Load {
     calib: Option<Calibration>,
     /// Optional activation steering plan (`--steer`).
     steer: Option<SteerPlan>,
+    /// The cards that read prompts together, if this is one of them.
+    group: Option<Group>,
 }
 
 // None answers a seed request with a one-row step. A failed or
@@ -432,6 +423,7 @@ struct Request {
     reuse: Reuse,
     stop_on_eos: bool,
     extra_eos_ids: Vec<i32>,
+    lookup_extra_tokens: Vec<i32>,
     force_tokens: Option<Vec<i32>>,
     route: Route,
     pick: super::sample::Choice,
@@ -449,6 +441,8 @@ struct Request {
     steer_mark: Option<ImageId>,
     /// Optional Phase-1 `Mode::Auto` probe `(reading, verdict_row)`.
     steer_auto: Option<(Option<usize>, usize)>,
+    /// Other cards read its prompt too, and one goes on.
+    together: Option<Together>,
     stop: Arc<AtomicBool>,
     /// When the owner took it: the time to its first token starts with its images.
     started: Instant,
@@ -551,6 +545,7 @@ impl Request {
                 stop: &self.stop,
                 pick: &self.pick,
                 blocks,
+                together: None,
             };
             let (ran, verdict) = prompt::run_auto_probe(
                 resident,
@@ -593,6 +588,7 @@ impl Request {
                             stop: &self.stop,
                             pick: &self.pick,
                             blocks,
+                            together: None,
                         };
                         return prompt::run(resident, kept, &steered_prompt, self.reuse, live, &|| lease.verify())
                             .map_err(|e| format!("Muse Glimmer steered prefill: {e}"));
@@ -609,6 +605,7 @@ impl Request {
                             stop: &self.stop,
                             pick: &self.pick,
                             blocks,
+                            together: None,
                         };
                         return prompt::run_tainted(resident, kept, &override_prompt, live, &|| lease.verify())
                             .map_err(|e| format!("Muse Glimmer live override prefill: {e}"));
@@ -627,6 +624,7 @@ impl Request {
             stop: &self.stop,
             pick: &self.pick,
             blocks,
+            together: self.together,
         };
         prompt::run(resident, kept, &prompt, self.reuse, live, &|| lease.verify())
             .map_err(|e| format!("Muse Glimmer prefill: {e}"))
@@ -887,7 +885,7 @@ impl Vision {
     pub(super) fn load(
         session: &mut DagSession,
         kernels_dir: &Path,
-        model_dir: &Path,
+        model: &SafetensorsStore,
         early: Early,
         live: &crate::live_report::LiveReporter,
     ) -> Reply<Self> {
@@ -895,7 +893,7 @@ impl Vision {
             Early::Host(host) => Ok(Vision::Host(host)),
             Early::Card(tower) => {
                 live.set_phase("loading", "loading Muse Glimmer vision tower");
-                CardVision::load(session, kernels_dir, model_dir, tower).map(Vision::Card).map_err(|e| format!("Muse Glimmer vision load: {e}"))
+                CardVision::load(session, kernels_dir, model, tower).map(Vision::Card).map_err(|e| format!("Muse Glimmer vision load: {e}"))
             }
         }
     }
@@ -1039,7 +1037,7 @@ fn serve_k0(
     resident.picked = [0; 2];
     let ran = req.run_prompt(resident, kept, embeds, false, live, lease)?;
     let prefill_ms = req.started.elapsed().as_secs_f64() * 1e3;
-    if !check_prefill_complete(ran.rows, prompt_len, req.stop.load(Ordering::Relaxed))? {
+    if !check_prefill_complete(ran.rows, prompt_len, ran.elsewhere || req.stop.load(Ordering::Relaxed))? {
         let mut report = prefill_report(req, &ran, prefill_ms, "Direct-SCAL BF16 greedy");
         report.stopped_by_cancel = true;
         return Ok(report);
@@ -1206,7 +1204,7 @@ fn serve_block(
     let ran = req
         .run_prompt(resident, kept, embeds, blocks, live, lease)
         .map_err(Fail::Device)?;
-    let prefill_ok = check_prefill_complete(ran.rows, prompt_len, req.stop.load(Ordering::Relaxed))
+    let prefill_ok = check_prefill_complete(ran.rows, prompt_len, ran.elsewhere || req.stop.load(Ordering::Relaxed))
         .map_err(Fail::Device)?;
     let first = match ran.first {
         _ if !prefill_ok || req.stop.load(Ordering::Relaxed) || req.max_new == 0 => None,
@@ -1222,7 +1220,7 @@ fn serve_block(
 
     let mut report = prefill_report(req, &ran, prefill_ms, method);
     let Some(first) = first else {
-        report.stopped_by_cancel = req.stop.load(Ordering::Relaxed);
+        report.stopped_by_cancel = ran.elsewhere || req.stop.load(Ordering::Relaxed);
         return Ok(report);
     };
 
@@ -1232,9 +1230,17 @@ fn serve_block(
             req.stop.store(true, Ordering::Relaxed);
         }
     };
-    let mut prompt_history: Vec<i32> = req.prompt.iter().map(|&t| t as i32).collect();
+    let mut prompt_history: Vec<i32> = Vec::with_capacity(
+        req.lookup_extra_tokens.len() + usize::from(!req.lookup_extra_tokens.is_empty()) + req.prompt.len(),
+    );
+    if !req.lookup_extra_tokens.is_empty() {
+        prompt_history.extend_from_slice(&req.lookup_extra_tokens);
+        prompt_history.push(-1);
+    }
+    let prompt_offset = prompt_history.len();
+    prompt_history.extend(req.prompt.iter().map(|&t| t as i32));
     for &p in &embeds.positions {
-        if let Some(slot) = prompt_history.get_mut(p as usize) {
+        if let Some(slot) = prompt_history.get_mut(prompt_offset + p as usize) {
             *slot = -1;
         }
     }
@@ -1313,6 +1319,11 @@ fn owner_loop(
     // (an encoder on the host is loaded by then and no longer in what the host has left)
     let coded = crate::engine::model_spec(&load.model_dir)?.fp8_quantized;
     crate::engine::direct_load::host::check(&super::runtime::host_steps(load.fp8.as_ref(), coded, load.drafter, load_threads()), [])?;
+    // TODO(rusty-bends-overhaul): every header and configuration this load reads is parsed ahead of the grant.
+    let drafter = load.draft_dir.as_deref().filter(|_| load.mode.has_drafter());
+    let files = WeightFiles::open(&load.model_dir, drafter)?;
+    let draft_scale = drafter.map(super::spec::read_draft_logit_scale).transpose();
+    let draft_scale = draft_scale.map_err(|e| format!("Muse Glimmer DFlash2 load: {e}"))?;
     let (_exclusive, lease) = crate::engine::direct_owner::acquire(load.parent)?;
     let live = crate::live_report::LiveReporter::for_active_device(&load.model_dir);
     live.set_phase("loading", "opening Muse Glimmer Direct");
@@ -1333,10 +1344,8 @@ fn owner_loop(
     )?;
     let prefix_bytes = planned.part_bytes(PREFIX_PART);
     let vit_split = load.vit.as_ref().map(DirectVit::hbm_split).transpose().map_err(|e| e.to_string())?;
-    let draft_scale = match (&load.draft_dir, load.mode.has_drafter()) {
-        (Some(dir), true) => {
-            let s = super::spec::read_draft_logit_scale(dir)
-                .map_err(|e| format!("Muse Glimmer DFlash2 load: {e}"))?;
+    let draft_scale = match draft_scale {
+        Some(s) => {
             if s.capped {
                 eprintln!("[mg-direct] drafter logit scaling: output_multiplier={} final_logit_softcapping={}", s.mult, s.cap);
             } else {
@@ -1348,6 +1357,7 @@ fn owner_loop(
     };
     let mut resident = ResidentModel::open_and_load_mode(
         &load.model_dir,
+        &files,
         &load.kernels_dir,
         &load.h6,
         &load.spec,
@@ -1369,15 +1379,15 @@ fn owner_loop(
         &live,
     )
     .map_err(|e| format!("Muse Glimmer Direct load: {e}"))?;
-    let vision = vision.map(|early| Vision::load(&mut resident.session, &load.kernels_dir, &load.model_dir, early, &live));
+    let vision = vision.map(|early| Vision::load(&mut resident.session, &load.kernels_dir, &files.model, early, &live));
     let vision = match vision.transpose() {
         Ok(vision) => vision,
         Err(e) => return Err(load_failed(direct_refusal::settled(e, &mut resident.session), resident.close())),
     };
-    let draft_host = match (&load.draft_dir, load.mode.has_drafter()) {
-        (Some(dir), true) => {
+    let draft_host = match (files.drafters.first(), load.mode.has_drafter()) {
+        (Some(store), true) => {
             live.set_phase("loading", "uploading DFlash2 drafter weights");
-            match super::spec::upload_draft_weights(&mut resident.session, resident.hbm, &resident.layout, dir) {
+            match super::spec::upload_draft_weights(&mut resident.session, resident.hbm, &resident.layout, store) {
                 Ok(host) => Some(host),
                 Err(e) => return Err(load_failed(direct_refusal::settled(format!("Muse Glimmer DFlash2 load: {e}"), &mut resident.session), resident.close())),
             }
@@ -1388,6 +1398,8 @@ fn owner_loop(
         }
         _ => None,
     };
+    // (all of it is on the card or copied: a server would keep the whole checkpoint mapped as long as it serves)
+    drop(files);
 
     let (state, areas) = (prompt::state(&resident.layout), [resident.hbm]);
     let made = match &load.store {
@@ -1405,6 +1417,12 @@ fn owner_loop(
     };
     if let Err(e) = resident.bind_taps(&load.model_dir, Some(&lease)) {
         return Err(load_failed(direct_refusal::settled(format!("Muse Glimmer Direct taps: {e}"), &mut resident.session), resident.close()));
+    }
+
+    if let Some(group) = &load.group {
+        if let Err(e) = super::rotate::join(&mut resident, group) {
+            return Err(load_failed(direct_refusal::settled(format!("Muse Glimmer cards: {e}"), &mut resident.session), resident.close()));
+        }
     }
 
     // Publish the same totals that the proxy admitted before opening.
@@ -1522,6 +1540,9 @@ fn owner_loop(
         live.profile_handle().set_launch_sink(Some(Box::new(move |ev| {
             let _ = told.send(Ok(Event::Launch(Launch::of(ev))));
         })));
+        if let Some(relay) = resident.relay.as_ref().filter(|_| req.together.is_some()) {
+            relay.asked();
+        }
         let served = match (req.route, load.mode, &draft_host) {
             (Route::K0, _, _) => {
                 serve_k0(&mut resident, &mut kept, &req, &embeds, &stops, &live, &lease).map_err(Fail::Device)
@@ -1554,6 +1575,9 @@ fn owner_loop(
                 "this Muse Glimmer Direct engine did not load that block verifier".into(),
             )),
         };
+        if let Some(relay) = resident.relay.as_ref().filter(|_| req.together.is_some()) {
+            relay.over();
+        }
         live.profile_handle().set_launch_sink(None);
         publish(&kept);
         // The request's last records are handed over before it is answered.
@@ -1708,7 +1732,7 @@ pub fn load_spec(
     let mut cfg = cfg.clone();
     match mode_of(&cfg)? {
         (Mode::Plain, _) => {
-            cfg.spec = Some(crate::engine::qwen3::spec::SpecConfig {
+            cfg.spec = Some(crate::engine::shared::spec::SpecConfig {
                 method: SpecMethod::DFlash2 {
                     draft_model: draft_dir.to_path_buf(),
                 },
@@ -1740,7 +1764,7 @@ pub(super) fn load_owner(
     }
     let cfg = &kept_config(cfg, nic.is_some())?;
     // Refuse a tap this load cannot run before a thread or the card is taken.
-    tap_plan(cfg, nic.is_some())?;
+    let tapped = tap_plan(cfg, nic.is_some())?.is_some();
     let (mode, draft_dir) = mode_of(cfg)?;
     let drafter = drafter_of(cfg, mode, spec.fp8_weights);
     let kernels_dir = kernels_dir(&cfg.kernels_dir);
@@ -1749,6 +1773,11 @@ pub(super) fn load_owner(
     let fp8 = super::runtime::load_fp8_files(cfg, &spec)?;
     let calib = Calibration::of(cfg, spec.fp8_weights)?;
     let steer = steer_plan_of(cfg)?;
+    let group = Group::of_environment().map_err(|e| e.to_string())?;
+    if let Some(group) = &group {
+        let not_yet = [(matches!(mode, Mode::Seed), "a DFusion seed"), (tapped, "readouts"), (steer.is_some(), "steering"), (calib.is_some(), "a calibration")];
+        group.check(&not_yet).map_err(|e| e.to_string())?;
+    }
     let steer_ctrl = steer.as_ref().map(|s| Arc::clone(&s.steering));
     let steer_meta = steer.clone();
     let (prefix_stats, vision_report) = (Told::default(), Told::default());
@@ -1785,6 +1814,7 @@ pub(super) fn load_owner(
         no_cache: cfg.no_cache,
         calib: calib.clone(),
         steer,
+        group,
     };
     crate::signals::register_direct()?;
     let (tx, rx) = mpsc::sync_channel(0);
@@ -2095,6 +2125,7 @@ impl Engine {
             reuse: p.reuse(),
             stop_on_eos: p.stop_on_eos,
             extra_eos_ids: p.extra_eos_ids.clone(),
+            lookup_extra_tokens: p.lookup_extra_tokens.clone(),
             force_tokens: p.force_tokens.clone(),
             route,
             pick: super::sample::Choice::new(p, rows.then(|| Picker { pick: row_pick(&reply), lists }))?,
@@ -2104,6 +2135,7 @@ impl Engine {
             init_steer_dose: steer_snap.dose,
             steer_mark: steer_snap.mark,
             steer_auto,
+            together: p.together,
             stop: stop.clone(),
             started: Instant::now(),
             reply,
@@ -2137,7 +2169,7 @@ impl GenEngine for Engine {
     fn fp8_calibration(&self) -> Option<ActCalibrator> {
         self.calib.as_ref().map(Calibration::measured)
     }
-    fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
+    fn spec_info(&self) -> Option<crate::engine::shared::spec::SpecInfo> {
         self.mode.info(self.drafter)
     }
     fn max_ctx(&self) -> u64 {
@@ -2256,7 +2288,7 @@ mod tests {
 
     use super::super::DRAFT_K;
     use super::*;
-    use crate::engine::qwen3::spec::SpecConfig;
+    use crate::engine::shared::spec::SpecConfig;
     use fusion::Fusion;
 
     #[test]
@@ -2320,6 +2352,21 @@ mod tests {
             method,
             draft_k: draft_k.to_vec(),
         })
+    }
+
+    /// Of one lane and of several.
+    #[test]
+    fn a_load_reads_every_header_ahead_of_the_grant() {
+        let test = concat!(module_path!(), "::a_load_reads_every_header_ahead_of_the_grant");
+        crate::engine::direct_load::up_to_the_grant::damaged_headers_end_it(test, &crate::engine::muse_glimmer::tests::glimmer_15_config(), |dir| {
+            let mut cfg = EngineConfig { model_dir: dir.into(), max_ctx: 65_536, prefix_slots: 0, ..cfg(1, None) };
+            cfg.precision = WeightPrecision::Bf16;
+            let one = load_owner(&cfg, Path::new("h6"), None, None).err().unwrap();
+            // (several lanes ask for their tables in between, and this host has none)
+            let two = super::super::batch::BatchLaneServer::load(&EngineConfig { lanes: 2, ..cfg }, Path::new("h6"), 2).err().unwrap();
+            assert!(two == one || one.contains("environment variable") && two.contains("read H6"), "{one} / {two}");
+            one
+        });
     }
 
     #[test]

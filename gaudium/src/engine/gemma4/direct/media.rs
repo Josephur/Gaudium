@@ -13,8 +13,8 @@ use crate::engine::direct_image::{image_ids, ImageLimits};
 use crate::engine::direct_lanes::Refused;
 use crate::engine::gemma4::audio::{paired_runs, MediaKind, MediaRun};
 use crate::engine::lane_media::{admit, Fault, Input, LaneEncoder, LaneImages, LaneInputs, LaneMedia, Rows, Waiting};
-use crate::engine::qwen3::prefix_cache::ImageId;
-use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::shared::prefix_cache::ImageId;
+use crate::engine::shared::lease::Lease;
 use crate::engine::EngineConfig;
 use crate::vision::VisionSpec;
 use std::{ops::Range, sync::Arc};
@@ -151,7 +151,7 @@ enum Next<'a> {
 }
 
 /// The rows of a prompt that a submission from row `from` on may read, in a load of `ctx` positions: two
-/// tiles, and the last one of a full context starts early ([`super::image::cut`]).
+/// tiles, and the last one of a full context starts early ([`crate::engine::direct_prompt::Tail::Shift`]).
 fn tiles_at(from: usize, ctx: usize) -> Range<usize> {
     let tile = TILE as usize;
     from.min(ctx.saturating_sub(tile))..from + 2 * tile

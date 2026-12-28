@@ -49,19 +49,7 @@ pub(super) struct SampRt {
     pub walk_bad: u64,
 }
 
-/// Device form of a request's sampler settings.
-pub(crate) fn dev_params(params: &Qwen3GenParams, vocab: u64) -> DevSampleParams {
-    SampleParams {
-        temperature: params.temperature,
-        top_k: params.top_k,
-        top_p: params.top_p,
-        min_p: params.min_p,
-        seed: params.seed,
-        coupled: params.coupled,
-        draft_trunc: params.draft_trunc,
-    }
-    .to_dev(vocab)
-}
+pub(crate) use crate::engine::shared::sampling::dev_params;
 
 impl SampRt {
     /// Before the device plan: compiles the sampled readout and the sampled steps whose

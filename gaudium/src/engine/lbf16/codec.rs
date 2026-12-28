@@ -640,6 +640,18 @@ pub fn check_tile_escape_budget_slices(
     slices: &[&[u8]],
     max_esc_pairs: u64,
 ) -> Result<(), String> {
+    if let Some(n_esc) = tile_excess(name, tile_idx, slices, max_esc_pairs)? {
+        return Err(format!(
+            "{name} tile {tile_idx} requires {n_esc} escape pairs ({} B), exceeding LBF16 reserve of {max_esc_pairs} pairs ({} B)",
+            n_esc.saturating_mul(8),
+            max_esc_pairs.saturating_mul(8)
+        ));
+    }
+    Ok(())
+}
+
+/// Only a valid tile over its declared reserve may be classified as a raw exception.
+pub(crate) fn tile_excess(name:&str, tile_idx:usize, slices:&[&[u8]], max_esc_pairs:u64) -> Result<Option<u64>,String> {
     let mut total_bytes: usize = 0;
     for s in slices {
         if !s.len().is_multiple_of(4) {
@@ -681,7 +693,7 @@ pub fn check_tile_escape_budget_slices(
     let non_top16 = (total_elems as u64).saturating_sub(top16);
     let upper = non_top16.saturating_add(u64::from(counts[hi15 as usize]));
     if upper <= max_esc_pairs {
-        return Ok(());
+        return Ok(None);
     }
 
     let mut in_lut = [false; 256];
@@ -698,14 +710,7 @@ pub fn check_tile_escape_budget_slices(
             }
         }
     }
-    if n_esc > max_esc_pairs {
-        return Err(format!(
-            "{name} tile {tile_idx} requires {n_esc} escape pairs ({} B), exceeding LBF16 reserve of {max_esc_pairs} pairs ({} B)",
-            n_esc.saturating_mul(8),
-            max_esc_pairs.saturating_mul(8)
-        ));
-    }
-    Ok(())
+    Ok((n_esc > max_esc_pairs).then_some(n_esc))
 }
 
 /// Verify that every `[cur_n, k]` tile of a row-major little-endian BF16 `[n, k]` matrix

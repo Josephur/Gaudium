@@ -23,11 +23,12 @@ use crate::core::lanes::{
 };
 use crate::engine::lane_slices::{any_prefilling, Slice, SliceDriver, SlicedLanes, Turn};
 use crate::engine::graph_shared::{self, select_exact_bindings};
-use crate::engine::qwen3::lanes_rt::slot_pfx;
-use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
-use crate::engine::qwen3::spec::dspine::DSpineLane;
-use crate::engine::qwen3::spec::WidthPolicy;
-use crate::engine::qwen3::KV_CHUNK;
+use crate::engine::shared::wave_names::slot_pfx;
+use crate::engine::shared::drafts::dflash2;
+use crate::engine::shared::drafts::dflash2::DFlash2Cfg;
+use crate::engine::shared::drafts::dspine::DSpineLane;
+use crate::engine::shared::spec::WidthPolicy;
+use crate::engine::shared::kv::KV_CHUNK;
 use crate::engine::insight::{Handing, SlotOut, SlotStep};
 use crate::engine::qwen4_ple::PleContext;
 use crate::engine::{FeedHead, GenParams, GenReport, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
@@ -899,7 +900,7 @@ pub(super) struct Q4LaneRt {
 
 // The name prefixes of the batched steps' own tensors: none (a one-slot speculative step, and
 // the rows every slot shares) and each slot's (the Qwen3 lanes' names, which these steps use).
-pub(super) use crate::engine::qwen3::lanes_rt::tap_prefixes;
+pub(super) use crate::engine::shared::wave_names::tap_prefixes;
 
 impl Q4LaneRt {
     /// Lane `lane`'s own caches, while it is not the active lane.
@@ -982,7 +983,7 @@ pub(super) fn allocate_and_init(
     mut lp: Q4LanePlan,
     addrs: &super::Addrs,
     plan: &super::Q4Plan,
-    dflash2: Option<&crate::engine::qwen3::spec::dflash2::DFlash2>,
+    dflash2: Option<&crate::engine::shared::drafts::dflash2::DFlash2>,
     kv_arena: &mut HbmArena,
     state_arena: &mut HbmArena,
     other_arena: &mut HbmArena,
@@ -1849,7 +1850,8 @@ fn begin_lane(
     let label = eng.method_label(use_spec, &params);
     // the live record follows the lane session: the request that enters an idle engine begins
     // it, and reports its own first token even when another lane was admitted meanwhile
-    eng.live.begin_lane(lane, prompt.len() as u64, &label, live_alone(eng));
+    let running = eng.lanes.as_ref().map_or(1, |rt| rt.table.busy() as usize);
+    eng.live.begin_lane(lane, prompt.len() as u64, &label, running);
 
     if let Err(e) = eng.reset_state() {
         return fail_device_start(eng, lane, breaker.as_ref(), exclusive, &mut out, e);
@@ -3880,7 +3882,7 @@ mod tests {
     };
     use super::*;
     use crate::core::hbm::HbmLedgerGuard;
-    use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+    use crate::engine::shared::spec::{SpecConfig, SpecMethod};
     use crate::engine::qwen4::ref_twin::{
         test_ckpt::{Dims, Synth},
         Qwen4RefTwin, RefOptions,
@@ -4437,7 +4439,7 @@ mod tests {
 
         // ELFs include GDNR, SAMPLER_ELFS, DFLASH2_LANE_ELFS
         let elfs = qwen4_required_elfs_for(&spec, Some(&dc), true, true, true);
-        assert!(elfs.contains(&crate::engine::qwen3::spec::replay::GDNR_ELF));
+        assert!(elfs.contains(&crate::engine::shared::wave_names::GDNR_ELF));
         assert!(SAMPLER_ELFS.iter().all(|e| elfs.contains(e)));
         assert!(dflash2::DFLASH2_LANE_ELFS.iter().all(|e| elfs.contains(e)));
     }
@@ -4923,15 +4925,15 @@ mod tests {
         let cfg = drafter_cfg();
         let mut df = dflash2::DFlash2::for_test_pool(cfg, make_pool(0x1000), 17);
         let mut bufs = vec![
-            crate::engine::qwen3::spec::dspine::DSpineLane {
+            crate::engine::shared::drafts::dspine::DSpineLane {
                 pool: BTreeMap::new(),
                 ctx_floor: -1,
             },
-            crate::engine::qwen3::spec::dspine::DSpineLane {
+            crate::engine::shared::drafts::dspine::DSpineLane {
                 pool: make_pool(0x2000),
                 ctx_floor: -1,
             },
-            crate::engine::qwen3::spec::dspine::DSpineLane {
+            crate::engine::shared::drafts::dspine::DSpineLane {
                 pool: make_pool(0x3000),
                 ctx_floor: -1,
             },
@@ -4940,7 +4942,7 @@ mod tests {
         let expected_nofix = [0x1030u64, 0x2030, 0x3030];
         let expected_kv = [0x1010u64, 0x2010, 0x3010];
         let lookup = |df: &dflash2::DFlash2,
-                      bufs: &[crate::engine::qwen3::spec::dspine::DSpineLane],
+                      bufs: &[crate::engine::shared::drafts::dspine::DSpineLane],
                       active: usize,
                       slot: usize,
                       key: &str| {

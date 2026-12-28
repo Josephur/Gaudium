@@ -1,0 +1,451 @@
+//! The chunks of a WebP file, as `gaudium_pictures::image::decode::webp` reads them in Rust: the canvas, the frames and
+//! where the alpha, the image and the EXIF data of each lie. The caller owns the list of frames.
+#![dialect(Rust)]
+
+/// The largest payload of a chunk.
+const MAX_CHUNK: u64 = 0xffff_fff6;
+/// The canvas and each frame have fewer pixels than this.
+const MAX_AREA: u64 = 1 << 32;
+
+const FLAG_ANIMATION: u8 = 0x02;
+const FLAG_EXIF: u8 = 0x08;
+const FLAG_ALPHA: u8 = 0x10;
+/// The bits of the flags of `VP8X` that have a meaning.
+const KNOWN_FLAGS: u8 = 0x3e;
+
+const NOT_WEBP: u8 = 1;
+const TRUNCATED: u8 = 2;
+const BAD_CHUNK: u8 = 3;
+const LOSSLESS_WITH_ALPHA: u8 = 4;
+const IMAGE_HEADER: u8 = 5;
+const TWO_IMAGES: u8 = 6;
+const FRAME_AREA: u8 = 7;
+const PAST_ITS_CHUNK: u8 = 8;
+const NO_FRAME_IMAGE: u8 = 9;
+const CANVAS_AREA: u8 = 10;
+const TWO_HEADERS: u8 = 11;
+const OUTSIDE_FRAMES: u8 = 12;
+const BEFORE_ANIMATION: u8 = 13;
+const NO_IMAGE: u8 = 14;
+const FLAGS: u8 = 15;
+const ALPHA_BEHIND: u8 = 16;
+const NO_FIT: u8 = 17;
+
+/// A frame of the file. A still image is one frame over the whole canvas.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WebpFrame {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    duration: u32,
+    dispose_to_background: bool,
+    blend: bool,
+    /// What the file says of transparency: an `ALPH` chunk, or the alpha bit of a lossless image.
+    has_alpha: bool,
+    /// There is an `ALPH` chunk: its header is at `alpha_at`, its payload is `alpha_len` bytes at `alpha_start`.
+    alpha_chunk: bool,
+    /// There is an image chunk: its header is at `image_at`, its payload with the padding is `image_start..image_end`.
+    image: bool,
+    lossless: bool,
+    /// It holds an alpha or an image chunk.
+    present: bool,
+    alpha_at: usize,
+    alpha_start: usize,
+    alpha_len: usize,
+    image_at: usize,
+    image_start: usize,
+    image_end: usize,
+}
+
+const EMPTY_FRAME: WebpFrame = WebpFrame {
+    x: 0, y: 0, width: 0, height: 0, duration: 0, dispose_to_background: false, blend: false, has_alpha: false, alpha_chunk: false, image: false,
+    lossless: false, present: false, alpha_at: 0, alpha_start: 0, alpha_len: 0, image_at: 0, image_start: 0, image_end: 0,
+};
+
+/// What the container says. More frames than there was room for: read it again with that much room. The file ends
+/// for the decoder behind `data_len` bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WebpLayout {
+    code: u8,
+    /// The `VP8X` header announces alpha.
+    alpha_flag: bool,
+    animated: bool,
+    exif: bool,
+    width: u32,
+    height: u32,
+    n_frames: usize,
+    data_len: usize,
+    /// The payload of the `EXIF` chunk.
+    exif_start: usize,
+    exif_len: usize,
+}
+
+#[inline(always)]
+fn layout_bad(code: u8) -> WebpLayout
+    ensures same { result.code ≡ code }
+{
+    WebpLayout { code, alpha_flag: false, animated: false, exif: false, width: 0, height: 0, n_frames: 0, data_len: 0, exif_start: 0, exif_len: 0 }
+}
+
+/// The header of a chunk: where its payload begins, its size and that with the padding byte.
+#[derive(Clone, Copy)]
+struct Chunk {
+    code: u8,
+    tag: [u8; 4],
+    start: usize,
+    size: usize,
+    padded: usize,
+}
+
+#[inline(always)]
+fn chunk_bad(code: u8) -> Chunk
+    ensures same { result.code ≡ code }
+{
+    Chunk { code, tag: [0; 4], start: 0, size: 0, padded: 0 }
+}
+
+/// 24 bits at `at`, which lie in `d`.
+#[inline(always)]
+fn le24(d: &[u8], at: usize) -> u32
+    requires inside { at + 3 ≤ length d.now }
+    ensures small { result < 16777216 }
+{
+    d[at] as u32 + d[at + 1] as u32 * 256 + d[at + 2] as u32 * 65536
+}
+
+/// The size of a lossy image from the 10 bytes of its frame header, if the frame is one that is decoded: `size` is
+/// what the chunk header gives, and the first partition lies inside it.
+fn lossy_size(d: &[u8], start: usize, padded: usize, size: usize) -> Option<(u32, u32)>
+    requires inside { start + padded ≤ length d.now }
+{
+    if padded < 10 || d[start + 3] != 0x9d || d[start + 4] != 0x01 || d[start + 5] != 0x2a {
+        return None;
+    }
+    let tag = le24(d, start);
+    let (key_frame, profile, shown, first_partition) = (tag & 1 == 0, (tag >> 1) & 7, (tag >> 4) & 1 == 1, (tag >> 5) as usize);
+    let width = u16::from_le_bytes([d[start + 6], d[start + 7]]) as u32 & 0x3fff;
+    let height = u16::from_le_bytes([d[start + 8], d[start + 9]]) as u32 & 0x3fff;
+    if !key_frame || profile > 3 || !shown || first_partition >= size || width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+/// The size of a lossless image and its alpha bit from the 5 bytes of its header.
+fn lossless_size(d: &[u8], start: usize, padded: usize) -> Option<(u32, u32, bool)>
+    requires inside { start + padded ≤ length d.now }
+{
+    if padded < 5 || d[start] != 0x2f || d[start + 4] >> 5 != 0 {
+        return None;
+    }
+    let bits = u32::from_le_bytes([d[start + 1], d[start + 2], d[start + 3], d[start + 4]]);
+    Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1, (bits >> 28) & 1 == 1))
+}
+
+struct Parser<'a> {
+    d: &'a [u8],
+    pos: usize,
+    extended: bool,
+    animated: bool,
+    flags: u8,
+    width: u32,
+    height: u32,
+    /// The frames that there is room for, and how many there are.
+    frames: &'a mut [WebpFrame],
+    n_frames: usize,
+    /// Whether the last frame has an image.
+    last_has_image: bool,
+    /// What is wrong with the first frame that does not fit, which is said once the whole file is read.
+    unfit: u8,
+    exif: bool,
+    exif_start: usize,
+    exif_len: usize,
+    ghost inside: { pos ≤ length d.now },
+}
+
+impl<'a> Parser<'a> {
+    #[inline(always)]
+    fn left(&self) -> usize
+        ensures exact { result + self.now.pos ≡ length self.now.d.now }
+    {
+        self.d.len() - self.pos
+    }
+
+    /// The chunk at the cursor, whose payload lies in the file with its padding.
+    fn chunk(&self) -> Chunk
+        ensures inside { result.code ≡ 0 → (result.start ≡ self.now.pos + 8) × (result.size ≤ result.padded) × (result.start + result.padded ≤ length self.now.d.now) }
+    {
+        let (d, at) = (self.d, self.pos);
+        if d.len() - at < 8 {
+            return chunk_bad(TRUNCATED);
+        }
+        let size = u32::from_le_bytes([d[at + 4], d[at + 5], d[at + 6], d[at + 7]]) as u64;
+        if size > MAX_CHUNK {
+            return chunk_bad(BAD_CHUNK);
+        }
+        let padded = size + (size & 1);
+        if padded > (d.len() - at - 8) as u64 {
+            return chunk_bad(TRUNCATED);
+        }
+        Chunk { code: 0, tag: [d[at], d[at + 1], d[at + 2], d[at + 3]], start: at + 8, size: size as usize, padded: padded as usize }
+    }
+
+    /// The chunks of one frame at the cursor: one `ALPH` and one image chunk at most. It stops in front of the first
+    /// chunk that is not the frame's.
+    fn frame_chunks(&mut self, f: &mut WebpFrame) -> u8 {
+        if self.left() < 8 {
+            return TRUNCATED;
+        }
+        loop {
+            let at = self.pos;
+            let c = self.chunk();
+            if c.code != 0 {
+                return c.code;
+            }
+            let lossless = c.tag == *b"VP8L";
+            if c.tag == *b"ALPH" && !f.alpha_chunk {
+                f.alpha_chunk = true;
+                f.has_alpha = true;
+                (f.alpha_at, f.alpha_start, f.alpha_len) = (at, c.start, c.size);
+            } else if lossless && f.alpha_chunk {
+                return LOSSLESS_WITH_ALPHA;
+            } else if (lossless || c.tag == *b"VP8 ") && !f.image {
+                let size = if lossless {
+                    lossless_size(self.d, c.start, c.padded)
+                } else {
+                    match lossy_size(self.d, c.start, c.padded, c.size) {
+                        Some((width, height)) => Some((width, height, false)),
+                        None => None,
+                    }
+                };
+                let Some((width, height, alpha)) = size else { return IMAGE_HEADER };
+                f.image = true;
+                f.lossless = lossless;
+                (f.image_at, f.image_start, f.image_end) = (at, c.start, c.start + c.padded);
+                (f.width, f.height) = (width, height);
+                f.has_alpha = f.has_alpha || alpha;
+            } else {
+                return 0;
+            }
+            f.present = true;
+            self.pos = c.start + c.padded;
+            if self.left() == 0 {
+                return 0;
+            }
+            if self.left() < 8 {
+                return TRUNCATED;
+            }
+        }
+    }
+
+    /// Counts a frame, writes it if there is room, and keeps what is wrong with it if it is the first such.
+    fn push(&mut self, f: WebpFrame) {
+        if self.unfit == 0 {
+            let (w, h) = (self.width as u64, self.height as u64);
+            let inside = if self.animated {
+                f.x as u64 + f.width as u64 <= w && f.y as u64 + f.height as u64 <= h
+            } else {
+                f.x == 0 && f.y == 0 && f.width == self.width && f.height == self.height
+            };
+            if !f.image {
+                self.unfit = NO_FRAME_IMAGE;
+            } else if f.alpha_chunk && f.alpha_at > f.image_at {
+                self.unfit = ALPHA_BEHIND;
+            } else if !inside {
+                self.unfit = NO_FIT;
+            }
+        }
+        if self.n_frames < self.frames.len() {
+            self.frames[self.n_frames] = f;
+        }
+        self.n_frames = self.n_frames.saturating_add(1);
+        self.last_has_image = f.image;
+    }
+
+    /// A still image at the cursor.
+    fn still(&mut self) -> u8 {
+        if self.n_frames != 0 {
+            return TWO_IMAGES;
+        }
+        let mut f = WebpFrame { blend: true, ..EMPTY_FRAME };
+        let code = self.frame_chunks(&mut f);
+        if code != 0 {
+            return code;
+        }
+        // the alpha of a still image counts only if the header of the file announces alpha
+        if self.flags & FLAG_ALPHA == 0 && f.alpha_chunk {
+            f.alpha_chunk = false;
+            f.has_alpha = false;
+            (f.alpha_at, f.alpha_start, f.alpha_len) = (0, 0, 0);
+        }
+        if !self.extended {
+            (self.width, self.height) = (f.width, f.height);
+        }
+        self.push(f);
+        0
+    }
+
+    /// An `ANMF` chunk, whose payload of `padded` bytes begins at `start`.
+    fn animation_frame(&mut self, start: usize, padded: usize) -> u8
+        requires inside { start + padded ≤ length self.old.d.now }
+    {
+        if padded < 16 {
+            return BAD_CHUNK;
+        }
+        let d = self.d;
+        let bits = d[start + 15];
+        let mut f = WebpFrame {
+            x: 2 * le24(d, start), y: 2 * le24(d, start + 3), width: 1 + le24(d, start + 6), height: 1 + le24(d, start + 9), duration: le24(d, start + 12),
+            dispose_to_background: bits & 1 != 0, blend: bits & 2 == 0, ..EMPTY_FRAME
+        };
+        if f.width as u64 * f.height as u64 >= MAX_AREA {
+            return FRAME_AREA;
+        }
+        self.pos = start + 16;
+        let code = self.frame_chunks(&mut f);
+        if code != 0 {
+            return code;
+        }
+        if self.pos > start + padded {
+            return PAST_ITS_CHUNK;
+        }
+        // a frame that holds neither alpha nor an image is left out
+        if self.animated && f.present {
+            if self.n_frames != 0 && !self.last_has_image {
+                return NO_FRAME_IMAGE;
+            }
+            self.push(f);
+        }
+        0
+    }
+
+    /// The chunks of an extended file, from the `VP8X` chunk at the cursor on.
+    fn extended_file(&mut self) -> u8 {
+        self.extended = true;
+        let d = self.d;
+        if self.left() < 8 {
+            return TRUNCATED;
+        }
+        // the header holds its 10 bytes and no more: the flags, 3 reserved bytes and the size of the canvas
+        if u32::from_le_bytes([d[self.pos + 4], d[self.pos + 5], d[self.pos + 6], d[self.pos + 7]]) != 10 {
+            return BAD_CHUNK;
+        }
+        self.pos += 8;
+        if self.left() < 10 {
+            return TRUNCATED;
+        }
+        self.flags = d[self.pos];
+        (self.width, self.height) = (1 + le24(d, self.pos + 4), 1 + le24(d, self.pos + 7));
+        if self.width as u64 * self.height as u64 >= MAX_AREA {
+            return CANVAS_AREA;
+        }
+        self.pos += 10;
+        if self.left() < 8 {
+            return TRUNCATED;
+        }
+        self.animated = self.flags & FLAG_ANIMATION != 0;
+        let mut in_animation = false;
+        loop {
+            let c = self.chunk();
+            if c.code != 0 {
+                return c.code;
+            }
+            let mut code = 0;
+            if c.tag == *b"VP8X" {
+                return TWO_HEADERS;
+            } else if c.tag == *b"ALPH" || c.tag == *b"VP8 " || c.tag == *b"VP8L" {
+                if in_animation || self.animated {
+                    return OUTSIDE_FRAMES;
+                }
+                code = self.still();
+            } else if c.tag == *b"ANIM" {
+                if c.padded < 6 {
+                    return BAD_CHUNK;
+                }
+                in_animation = true;
+                self.pos = c.start + c.padded;
+            } else if c.tag == *b"ANMF" {
+                if !in_animation {
+                    return BEFORE_ANIMATION;
+                }
+                code = self.animation_frame(c.start, c.padded);
+            } else {
+                if c.tag == *b"EXIF" && self.flags & FLAG_EXIF != 0 && !self.exif {
+                    (self.exif, self.exif_start, self.exif_len) = (true, c.start, c.size);
+                }
+                self.pos = c.start + c.padded;
+            }
+            if code != 0 {
+                return code;
+            }
+            if self.left() == 0 {
+                return 0;
+            }
+            if self.left() < 8 {
+                return TRUNCATED;
+            }
+        }
+    }
+}
+
+/// The container of a WebP file: the canvas, the frames and the EXIF chunk. No pixel is looked at.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_webp(b: &[u8], frames: &mut [WebpFrame]) -> WebpLayout
+    ensures inside {
+        result.code ≡ 0 → (result.data_len ≤ length b.now) × (result.exif_start + result.exif_len ≤ result.data_len) × (0 < result.n_frames)
+          × (result.width * result.height < 4294967296)
+    }
+{
+    if b.len() < 20 || !b.starts_with(b"RIFF") || !b[8..].starts_with(b"WEBP") {
+        return layout_bad(NOT_WEBP);
+    }
+    let riff = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as u64;
+    if riff < 8 || riff > MAX_CHUNK {
+        return layout_bad(BAD_CHUNK);
+    }
+    if (b.len() as u64) < riff + 8 {
+        return layout_bad(TRUNCATED);
+    }
+    let d = &b[..riff as usize + 8];
+    if d.len() < 20 {
+        // not one chunk header behind that of the file
+        return layout_bad(TRUNCATED);
+    }
+    let mut p = Parser {
+        d, pos: 12, extended: false, animated: false, flags: 0, width: 0, height: 0, frames, n_frames: 0, last_has_image: false, unfit: 0, exif: false,
+        exif_start: 0, exif_len: 0,
+    };
+    let code = if d[12..].starts_with(b"VP8 ") || d[12..].starts_with(b"VP8L") {
+        p.still()
+    } else if d[12..].starts_with(b"VP8X") {
+        p.extended_file()
+    } else {
+        NOT_WEBP
+    };
+    if code != 0 {
+        return layout_bad(code);
+    }
+    if p.n_frames == 0 {
+        return layout_bad(NO_IMAGE);
+    }
+    if p.flags & !KNOWN_FLAGS != 0 {
+        return layout_bad(FLAGS);
+    }
+    if p.unfit != 0 {
+        return layout_bad(p.unfit);
+    }
+    // what the walk has checked already, said once more where the answer is made
+    if p.width as u64 * p.height as u64 >= MAX_AREA {
+        return layout_bad(CANVAS_AREA);
+    }
+    if p.exif_start > d.len() || p.exif_len > d.len() - p.exif_start {
+        return layout_bad(TRUNCATED);
+    }
+    WebpLayout {
+        code: 0, alpha_flag: p.flags & FLAG_ALPHA != 0, animated: p.animated, exif: p.exif, width: p.width, height: p.height, n_frames: p.n_frames,
+        data_len: d.len(), exif_start: p.exif_start, exif_len: p.exif_len,
+    }
+}

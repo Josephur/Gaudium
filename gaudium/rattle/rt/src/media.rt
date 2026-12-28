@@ -1,0 +1,137 @@
+//! The heads of the media files that a request carries, as `gaudium_base` reads them in Rust: what a WAV, PNG, BMP,
+//! GIF, WebP or JPEG file says of its size and of where its parts lie, and the words of a PDF file. Each place that
+//! an answer gives lies inside the input, and no size is computed that a number cannot hold. Nothing here keeps
+//! anything or has memory of its own: the pixels and the samples are decoded in Rust.
+#![dialect(Rust)]
+
+mod bmp;
+mod gif;
+mod jpeg;
+mod pdf_lex;
+mod png;
+mod wav;
+mod webp;
+
+/// Bytes of the input. `found` 0: there are none, and the rest is 0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub(super) found: usize,
+    pub(super) at: usize,
+    pub(super) len: usize,
+}
+
+pub(super) const NO_SPAN: Span = Span { found: 0, at: 0, len: 0 };
+
+#[inline(always)]
+pub(super) fn le16(b: &[u8], at: usize) -> Option<u32> {
+    if at > b.len() || b.len() - at < 2 {
+        return None;
+    }
+    Some(u16::from_le_bytes([b[at], b[at + 1]]) as u32)
+}
+
+#[inline(always)]
+pub(super) fn le32(b: &[u8], at: usize) -> Option<u32>
+    ensures inside { (v : ℕ) → result ≡ Some v → at + 4 ≤ length b.now }
+{
+    if at > b.len() || b.len() - at < 4 {
+        return None;
+    }
+    Some(u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]))
+}
+
+
+// ---- Which image
+
+const JPEG: u8 = 1;
+const PNG: u8 = 2;
+const GIF: u8 = 3;
+const WEBP: u8 = 4;
+const BMP: u8 = 5;
+const PPM: u8 = 6;
+
+/// Whether `sig` lies at `at`.
+#[inline(always)]
+pub(super) fn is_at(b: &[u8], at: usize, sig: &[u8]) -> bool {
+    at <= b.len() && b[at..].starts_with(sig)
+}
+
+/// The format of an image file by its first bytes, 0 for none that is decoded.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_image_sniff(b: &[u8]) -> u8
+    ensures known { result ≤ 6 }
+{
+    if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        JPEG
+    } else if b.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        PNG
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        GIF
+    } else if b.starts_with(b"RIFF") && is_at(b, 8, b"WEBP") {
+        WEBP
+    } else if b.starts_with(b"BM") {
+        BMP
+    } else if b.starts_with(b"P6") {
+        PPM
+    } else {
+        0
+    }
+}
+
+// ---- EXIF
+
+#[inline(always)]
+fn tiff16(t: &[u8], le: bool, at: usize) -> Option<u32> {
+    if at > t.len() || t.len() - at < 2 {
+        return None;
+    }
+    let pair = [t[at], t[at + 1]];
+    Some(if le { u16::from_le_bytes(pair) } else { u16::from_be_bytes(pair) } as u32)
+}
+
+#[inline(always)]
+fn tiff32(t: &[u8], le: bool, at: usize) -> Option<u32> {
+    if at > t.len() || t.len() - at < 4 {
+        return None;
+    }
+    let four = [t[at], t[at + 1], t[at + 2], t[at + 3]];
+    Some(if le { u32::from_le_bytes(four) } else { u32::from_be_bytes(four) })
+}
+
+/// The orientation (1 to 8) that an EXIF block gives, a TIFF structure. 1 if it gives none or cannot be read.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_exif_orientation(t: &[u8]) -> u8
+    ensures turn { (1 ≤ result) × (result ≤ 8) }
+{
+    let le = if t.starts_with(b"II*\0") {
+        true
+    } else if t.starts_with(b"MM\0*") {
+        false
+    } else {
+        return 1;
+    };
+    let Some(ifd) = tiff32(t, le, 4) else { return 1 };
+    let ifd = ifd as usize;
+    let Some(n) = tiff16(t, le, ifd) else { return 1 };
+    let (mut k, mut e) = (0u32, ifd.saturating_add(2));
+    while k < n {
+        let Some(tag) = tiff16(t, le, e) else { return 1 };
+        if tag == 0x0112 {
+            // a SHORT or a LONG, one value, which lies in the entry itself
+            let (Some(kind), Some(count)) = (tiff16(t, le, e.saturating_add(2)), tiff32(t, le, e.saturating_add(4))) else { return 1 };
+            let v = match (kind, count) {
+                (3, 1) => tiff16(t, le, e.saturating_add(8)),
+                (4, 1) => tiff32(t, le, e.saturating_add(8)),
+                _ => None,
+            };
+            return match v {
+                Some(v) if 1 <= v && v <= 8 => v as u8,
+                _ => 1,
+            };
+        }
+        k += 1;
+        e = e.saturating_add(12);
+    }
+    1
+}

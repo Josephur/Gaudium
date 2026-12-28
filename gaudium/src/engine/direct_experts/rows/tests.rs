@@ -601,44 +601,45 @@ fn every_slice_of_more_than_four_rows_ends_where_the_next_consumer_begins() -> R
         let half = rows.slots();
         let site = site(rows, 1)?;
         let mut more = Arena::hbm(0x1001_6015_0000_0000, 8192)?;
-        let mirror = more.persistent(MIRROR_BYTES, CACHE_LINE)?;
+        let lines = more.persistent(WORDS_BYTES, CACHE_LINE)?;
         let from = more.persistent(CACHE_LINE * u64::from(t), CACHE_LINE)?;
         let layer = &Layer { from: Some(from), ..site.layers[0] };
         for off in 0u32..32 {
             let start = 4 * u64::from(off);
-            let steps = lower_with_mirror(rows, layer, site.storage, start, Some(mirror))?;
-            let [Step::Publish(_, a, x), Step::Publish(_, b, y), Step::Tpc(_, _), Step::Compact(first), Step::Tpc(_, _), Step::Compact(last), Step::Tpc(_, _)] =
+            let steps = lower_with_lines(rows, layer, site.storage, start, Some(lines))?;
+            let [Step::Publish(p, a, x), Step::Tpc(_, _), Step::Publish(q, b, y), Step::Compact(first), Step::Tpc(_, _), Step::Compact(last), Step::Tpc(_, _)] =
                 steps.as_slice()
             else {
                 panic!("wrong paired publication count")
             };
+            assert!(publishes_for(p.file, rows) && !publishes(q.file) && q.file == COPY);
             // (the second one starts behind the words of the first, which eight rows alone end on a whole cache line)
             assert_eq!((*x, *y), (off, (off + half) % 32));
-            assert_eq!(a[0], b[0]);
-            for (p, c, off) in [(a, first, *x), (b, last, *y)] {
-                assert_eq!((c.slots(), c.rows()), (half, t));
+            // it copies the list that the first one writes
+            assert_eq!((a[4], b[0].size[0]), (b[0], half));
+            assert!(lines.contains(b[0].buffer));
+            for (words, c, off, slice) in [(a[2], first, *x, rows.slice()), (b[1], last, *y, copied(rows).unwrap())] {
+                assert_eq!((c.slots(), c.rows(), slice.words), (half, t, half));
                 assert_eq!(c.routes().bytes(), 4 * u64::from(half));
-                assert_eq!(p[2].size[0], half + off);
-                assert_eq!(p[2].buffer.address() + 4 * u64::from(off), c.routes().address());
-                assert_eq!(p[2].buffer.bytes(), 4 * u64::from(off + half));
+                assert_eq!(words.size[0], half + off);
+                assert_eq!(words.buffer.address() + 4 * u64::from(off), c.routes().address());
+                assert_eq!(words.buffer.bytes(), 4 * u64::from(off + half));
             }
             assert_eq!(last.routes().address(), first.routes().address() + 4 * u64::from(half));
-            assert!(!a[1].buffer.overlaps(b[1].buffer) && !a[3].buffer.overlaps(b[3].buffer));
-            assert!(mirror.contains(b[1].buffer) && mirror.contains(b[3].buffer));
-            assert!(!b[1].buffer.overlaps(b[3].buffer));
             assert!(lower(rows, layer, site.storage, start).is_err());
             // five to seven rows are lanes, which may take the routes of one another
             let apart = Layer { from: None, ..*layer };
-            assert_eq!(lower_with_mirror(rows, &apart, site.storage, start, Some(mirror)).is_ok(), t == 8);
+            assert_eq!(lower_with_lines(rows, &apart, site.storage, start, Some(lines)).is_ok(), t == 8);
             for bad in [
-                mirror.subspan(0, 256)?,
-                layer.x.subspan(0, 512)?,
-                site.storage.subspan(0, 512)?,
+                lines.subspan(0, 128)?,
+                layer.x.subspan(0, 256)?,
+                site.storage.subspan(0, 256)?,
             ] {
-                assert!(lower_with_mirror(rows, layer, site.storage, start, Some(bad)).is_err());
+                assert!(lower_with_lines(rows, layer, site.storage, start, Some(bad)).is_err());
             }
         }
     }
+    assert!((1..=4).all(|t| copied(Rows::new(t).unwrap()).is_none()));
     Ok(())
 }
 
@@ -657,7 +658,7 @@ fn fp8_layers_bind_codes_scales_and_route_words() -> Result<()> {
             scale: take(4 * all)?,
             s12: take(4 * 1024 * 256)?,
             s3: take(4 * 2048 * 256)?,
-            words: (t > 1).then(|| take(WORDS_BYTES).unwrap()),
+            words: matches!(t, 2..=4).then(|| take(WORDS_BYTES).unwrap()),
         };
         let base = site.layers[0];
         let layer = Layer {
@@ -669,13 +670,13 @@ fn fp8_layers_bind_codes_scales_and_route_words() -> Result<()> {
             from: if matches!(t, 5..=7) { Some(take(CACHE_LINE * u64::from(t))?) } else { None },
             ..base
         };
-        let mirror = (t > 4).then(|| take(MIRROR_BYTES).unwrap());
-        let steps = lower_with_mirror(rows, &layer, site.storage, 4 * 19, mirror)?;
+        let lines = (t > 4).then(|| take(WORDS_BYTES).unwrap());
+        let steps = lower_with_lines(rows, &layer, site.storage, 4 * 19, lines)?;
         let (Step::Publish(p, plan, _), rest) = steps.split_first().unwrap() else { panic!("no publisher") };
         assert!(publishes_for(p.file, rows));
-        // five to eight rows have the second publisher, two and more a gather
-        let rest = if t > 4 { assert!(matches!(rest[0], Step::Publish(..))); &rest[1..] } else { rest };
+        // two and more rows have a gather, five to eight the copy of the words
         let rest = if t > 1 { assert!(matches!(rest[0], Step::Tpc(g, _) if g.file == GATHER_FP8)); &rest[1..] } else { rest };
+        let rest = if t > 4 { assert!(matches!(&rest[0], Step::Publish(c, ..) if c.file == COPY)); &rest[1..] } else { rest };
         let [Step::Compact(first), Step::Words(sw, args, 0), Step::Compact(_), Step::Tpc(c, _)] = rest else {
             panic!("FP8 step order at T{t}");
         };
@@ -698,14 +699,14 @@ fn fp8_layers_bind_codes_scales_and_route_words() -> Result<()> {
         let experts = if t == 1 { plan[0].buffer } else { plan[4].buffer };
         assert_eq!((args[4].buffer, args[4].size[0]), (experts, if t == 1 { TOP } else { rows.slice().words }));
         assert!(!experts.overlaps(site.storage) && (first.a() == layer.xg));
-        // no list for one row, one for all others, and not over another tensor
-        for words in [if t > 1 { None } else { Some(layer.pos) }, Some(layer.gu.subspan(0, WORDS_BYTES)?), Some(f.scale)] {
+        // no list here for one row and above four, whose list is in the lines, one for all others, and not over another tensor
+        for words in [if matches!(t, 2..=4) { None } else { Some(layer.pos) }, Some(layer.gu.subspan(0, WORDS_BYTES)?), Some(f.scale)] {
             let bad = Layer { fp8: Some(Fp8 { words, ..f }), ..layer };
-            assert!(lower_with_mirror(rows, &bad, site.storage, 4 * 19, mirror).is_err(), "T{t}");
+            assert!(lower_with_lines(rows, &bad, site.storage, 4 * 19, lines).is_err(), "T{t}");
         }
         // A BF16-sized activation no longer fits the FP8 contract.
         let wide = Layer { act: base.act, ..layer };
-        assert!(lower_with_mirror(rows, &wide, site.storage, 4 * 19, mirror).is_err());
+        assert!(lower_with_lines(rows, &wide, site.storage, 4 * 19, lines).is_err());
     }
     Ok(())
 }

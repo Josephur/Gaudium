@@ -8,9 +8,17 @@ void main(tensor tokens, tensor a_in, tensor drafts, tensor alts, tensor alts2, 
     ct[1] = s_i32_ld_g(gen_addr(c, a_in));
     const int t0 = s_i32_ld_g(gen_addr(ct, tokens));
     c[0] = 0; s_i32_st_g(gen_addr(c, next_ids), t0);
-    for (int j = 0; j < S && 1 + j < N; ++j) { c[0] = j; const int v = s_i32_ld_g(gen_addr(c, drafts)); c[0] = 1 + j; s_i32_st_g(gen_addr(c, next_ids), v); }
-    for (int j = 0; 1 + S + j < N; ++j) {
-        c[0] = j % S; const int v = (j < S) ? s_i32_ld_g(gen_addr(c, alts)) : s_i32_ld_g(gen_addr(c, alts2));
-        c[0] = 1 + S + j; s_i32_st_g(gen_addr(c, next_ids), v);
+    // The chain may end inside a vector. Keep each run inside its own
+    // destination range, including the optional second set of tree leaves.
+    for (int base = 1; base < N && S > 0; base += S) {
+        const int count = N - base < S ? N - base : S;
+        for (int j = 0; j < count; j += 64) {
+            c[0] = j;
+            const int64 ids = base == 1 ? v_i32_ld_tnsr_b(c, drafts)
+                : base == S + 1 ? v_i32_ld_tnsr_b(c, alts) : v_i32_ld_tnsr_b(c, alts2);
+            c[0] = base + j;
+            const int n = count - j < 64 ? count - j : 64;
+            v_i32_st_tnsr_partial(c, next_ids, ids, n - 1, 0);
+        }
     }
 }

@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Json ⦃this_target : ThisTarget⦄ where
+from Rattle.gaudium_rt.crate.given use
+    files-json-impl-Parser-a-skip_ws-given, files-json-impl-Parser-a-hex4-given, files-json-impl-Parser-a-run_end-given, files-json-impl-Parser-a-string-given, files-json-impl-Parser-a-digits-given, files-json-impl-Parser-a-whole_number-given, files-json-impl-Parser-a-document-given
+from RattleGenerated.Prelude use length, pos, ◌+ℤ◌, ◌≡◌, ◌≤◌, ◌≤ℤ◌
+
+abbrev pub files-json-impl-Parser-a-skip_ws {𝓁} : files-json-impl-Parser-a-skip_ws-given {𝓁, _}
+files-json-impl-Parser-a-skip_ws = record {
+  loop-self = λ now. now.self.old.pos ≤ length now.self.old.b.now;
+}
+
+abbrev pub files-json-impl-Parser-a-hex4 {𝓁} : files-json-impl-Parser-a-hex4-given {𝓁, _}
+files-json-impl-Parser-a-hex4 = record {
+  loop-self = λ now. (now.for-counter ≤ℤ now.for-end) × (now.for-end ≡ pos 4) × (now.self.old.b ≡ now.args.self.old.b) × (pos now.self.old.pos ≡ pos now.args.self.old.pos +ℤ now.for-counter);
+}
+
+abbrev pub files-json-impl-Parser-a-run_end {𝓁} : files-json-impl-Parser-a-run_end-given {𝓁, _}
+files-json-impl-Parser-a-run_end = record {
+  loop-at = λ now. (now.args.self.now.pos ≤ now.at) × (now.at ≤ length now.args.self.now.b.now);
+}
+
+abbrev pub files-json-impl-Parser-a-string {𝓁} : files-json-impl-Parser-a-string-given {𝓁, _}
+files-json-impl-Parser-a-string = record {
+  loop-end = λ now. now.self.old.pos ≤ length now.self.old.b.now;
+}
+
+abbrev pub files-json-impl-Parser-a-digits {𝓁} : files-json-impl-Parser-a-digits-given {𝓁, _}
+files-json-impl-Parser-a-digits = record {
+  loop-self = λ now. (now.args.self.old.pos ≤ now.self.old.pos) × (now.self.old.pos ≤ length now.self.old.b.now);
+}
+
+abbrev pub files-json-impl-Parser-a-whole_number {𝓁} : files-json-impl-Parser-a-whole_number-given {𝓁, _}
+files-json-impl-Parser-a-whole_number = record {
+  loop-self = λ now. (now.args.self.old.pos ≤ now.self.old.pos) × (now.self.old.pos ≤ length now.self.old.b.now);
+}
+
+abbrev pub files-json-impl-Parser-a-document {𝓁} : files-json-impl-Parser-a-document-given {𝓁, _}
+files-json-impl-Parser-a-document = record {
+  loop-depth = λ now. (now.depth ≤ 129) × (now.self.old.pos ≤ length now.self.old.b.now);
+  loop-depth-2 = λ now. (now.depth ≤ 129) × (now.self.old.pos ≤ length now.self.old.b.now);
+}

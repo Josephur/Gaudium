@@ -1,5 +1,6 @@
 //! Direct-SCAL session lifecycle, weight upload, DAG compilation, and single-token / block execution
 //! for Muse Glimmer 1.5 30B (up to 1,048,576 context via 16,384-key online-softmax chunks).
+use crate::engine::direct_prompt::{Plan as PromptPlan, Tail};
 use super::{
     abi::{Bound, Slot, Texts},
     catalog::{Ends, Fp8Slots, Rows, Slots},
@@ -26,8 +27,9 @@ use crate::engine::direct_refusal::{Ended, Held};
 use crate::engine::direct_row_list;
 use crate::engine::direct_select::SelectTexts;
 use crate::engine::direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText};
+use crate::engine::multi_card::relay::{Card as Hands, Relay, Turn};
 use crate::engine::insight::direct::{stock, DirectPlan, Step, Taps, VerifiedArcs};
-use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::shared::lease::Lease;
 use crate::model_spec::ModelSpec;
 use crate::nic::insight::InsightTap;
 use crate::safetensors::{advise_dontneed, advise_sequential, SafetensorsStore};
@@ -66,7 +68,7 @@ use g2cf_exec::{
     tpc::{Authenticated, Cache, Coefficients, Tensor, H6_VERSION},
 };
 pub(super) use crate::engine::direct_load::{load_h6, zero_spans, ZERO_TILE};
-use crate::engine::direct_load::{check_stop, packing::in_memory, Card, Pool, Source};
+use crate::engine::direct_load::{check_stop, packing::in_memory, Card, Pool, Source, WeightFiles};
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -2718,20 +2720,45 @@ fn prepare_calib_dags(
 /// reusing `PrefillDags`'s full-attention page programs while pairing one tile's MME-heavy dense
 /// post+pre (`SRAM [0..16.25 MiB)`) with the other tile's TPC-heavy SWA attention (`SRAM [16.25..36.25 MiB)`)
 /// via shared `engine::direct_list::merge_pair`.
+/// What one tile does in a program of a pair of prompt tiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stream {
+    /// A window layer: its rows go into the ring, its attention reads the ring.
+    Window(usize),
+    /// All between the attention of a layer (`None`: the embedding) and that of the next one, whose rows it
+    /// puts into the caches if that one sees the whole prompt.
+    Between(Option<usize>, Option<usize>),
+}
+
+impl Stream {
+    /// The layers whose K/V rows it reads, and those whose it writes.
+    // TODO(rusty-bends-overhaul): no program of a prompt pair but the pages of a full-attention layer
+    // touches any other layer's rows.
+    pub(super) fn rows(self) -> [Option<usize>; 2] {
+        match self {
+            Self::Window(l) => [Some(l); 2],
+            Self::Between(_, next) => [None, next.filter(|&l| is_full_layer(l))],
+        }
+    }
+}
+
+/// The programs of group `g` of a prompt pair: what tile A does in each, and tile B, which runs half a layer
+/// behind it.
+pub(super) fn pair_group(g: usize) -> [[Stream; 2]; 7] {
+    use Stream::{Between, Window};
+    let [l0, l1, l2, l3] = [0, 1, 2, 3].map(|i| 4 * g + i);
+    let first = Between(l0.checked_sub(1), Some(l0));
+    let next = Some(l3 + 1).filter(|&l| l < N_LAYERS);
+    let [b01, b12, b23] = [(l0, l1), (l1, l2), (l2, l3)].map(|(a, b)| Between(Some(a), Some(b)));
+    [[Window(l0), first], [b01, Window(l0)], [Window(l1), b01], [b12, Window(l1)], [Window(l2), b12], [b23, Window(l2)], [Between(Some(l3), next), b23]]
+}
+
 pub(super) struct PrefillPairDags {
     pub(super) embed_pair: PreparedDag,
     /// Leading solo `PRE(0)` of Tile A.
     pub(super) lead_a: PreparedDag,
-    /// Seven paired programs per group `g in 0..13`:
-    /// - `[0]`: `SWA_ATTN(4g)(A) || (PRE(0) or FULL_POST(4g-1)+PRE(4g))(B)`
-    /// - `[1]`: `(POST(4g)+PRE(4g+1))(A) || SWA_ATTN(4g)(B)`
-    /// - `[2]`: `SWA_ATTN(4g+1)(A) || (POST(4g)+PRE(4g+1))(B)`
-    /// - `[3]`: `(POST(4g+1)+PRE(4g+2))(A) || SWA_ATTN(4g+1)(B)`
-    /// - `[4]`: `SWA_ATTN(4g+2)(A) || (POST(4g+1)+PRE(4g+2))(B)`
-    /// - `[5]`: `(POST(4g+2)+PRE(4g+3)+FULL_PREP(4g+3)+cursors)(A) || SWA_ATTN(4g+2)(B)`
-    ///   (followed by solo `PAGES(4g+3)(A)`)
-    /// - `[6]`: `(FULL_POST(4g+3)[+PRE(4g+4)])(A) || (POST(4g+2)+PRE(4g+3)+FULL_PREP(4g+3)+cursors)(B)`
-    ///   (followed by solo `PAGES(4g+3)(B)`)
+    /// The seven programs of each group ([`pair_group`]). The pages of its full-attention layer follow the
+    /// sixth one for tile A and the last one for tile B.
     pub(super) groups: Vec<[PreparedDag; 7]>,
     /// Trailing solo `FULL_POST(51)` of Tile B.
     pub(super) tail_b: PreparedDag,
@@ -3875,23 +3902,9 @@ fn prepare_prefill_pair_dags(
     };
     // (a window stream touches none of the dense inputs)
     let [tv_a_d0, tv_b_d0, tv_b_d1] = [view(0, 0)?, view(1, 0)?, view(1, 1)?];
-    let [tv_a_swa, tv_b_swa] = [tv_a_d0, tv_b_d0];
 
-    let join_reuse = |a: &[Span], b: &[Span]| -> Vec<Span> {
-        let mut r = Vec::with_capacity(a.len() + b.len());
-        r.extend_from_slice(a);
-        r.extend_from_slice(b);
-        r
-    };
     let r_a_d0 = tv_a_d0.dense_reuse();
     let r_b_d0 = tv_b_d0.dense_reuse();
-    let r_b_d1 = tv_b_d1.dense_reuse();
-    let r_a_swa = tv_a_swa.swa_reuse();
-    let r_b_swa = tv_b_swa.swa_reuse();
-    let r_aswa_bd0 = join_reuse(&r_a_swa, &r_b_d0);
-    let r_ad0_bswa = join_reuse(&r_a_d0, &r_b_swa);
-    let r_ad0_bd1 = join_reuse(&r_a_d0, &r_b_d1);
-
     // (the streams of one tile's window layer and of the other's MLP and projections, for the timing run)
     let streams = [("pages", 3), ("window", 0), ("post and pre", 0), ("page finish", 3)];
     let slab = g2cf_exec::arena::Arena::hbm(layout.base, layout.total_bytes)?.backing();
@@ -3905,7 +3918,7 @@ fn prepare_prefill_pair_dags(
                     nodes.drain(27..nodes.len() - 1);
                     (nodes, vec![])
                 }
-                ("window", l) => build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_a_swa, l)?,
+                ("window", l) => build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_a_d0, l)?,
                 (_, l) => build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, l, Some(l + 1))?,
             };
             Ok(seen.0[..1].to_vec())
@@ -3930,86 +3943,28 @@ fn prepare_prefill_pair_dags(
         Ok(direct_trace::thin(nodes, skip))
     })?;
 
-    let n_groups = N_LAYERS / 4;
-    let mut groups = Vec::with_capacity(n_groups);
+    let mut groups = Vec::with_capacity(N_LAYERS / 4);
     let score_fn: Option<&dyn Fn(&Operation, u32) -> u32> = Some(&pf_pair_score);
-
-    for g in 0..n_groups {
+    for g in 0..N_LAYERS / 4 {
         check_stop()?;
-        let l0 = 4 * g;
-        let l1 = l0 + 1;
-        let l2 = l0 + 2;
-        let l3 = l0 + 3;
-
-        let s0 = session
-            .prepare_tiled_windows_reusing(&r_aswa_bd0, |b| {
-                let sa = build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_a_swa, l0)?;
-                let sb = if g == 0 {
-                    build_pf_pre_only_stream(b, bound, slots, texts, layout, &tv_b_d0, 0)?
-                } else {
-                    build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, l0 - 1, Some(l0))?
+        let mut programs = Vec::with_capacity(7);
+        for (i, streams) in pair_group(g).into_iter().enumerate() {
+            // (behind the other tile's dense inputs in the pool, where it has any)
+            let both = streams.iter().all(|s| matches!(s, Stream::Between(..)));
+            let views = [&tv_a_d0, if both { &tv_b_d1 } else { &tv_b_d0 }];
+            let reuse: Vec<Span> = views.iter().zip(&streams).flat_map(|(tv, s)| if let Stream::Window(_) = s { tv.swa_reuse() } else { tv.dense_reuse() }).collect();
+            let dag = session.prepare_tiled_windows_reusing(&reuse, |b| {
+                let build = |tile: usize| match streams[tile] {
+                    Stream::Window(l) => build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, views[tile], l),
+                    Stream::Between(Some(l), next) => build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, views[tile], l, next),
+                    Stream::Between(None, next) => build_pf_pre_only_stream(b, bound, slots, texts, layout, views[tile], next.ok_or("no layer")?),
                 };
-                let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_aswa_bd0, score_fn)?;
+                let merged = crate::engine::direct_list::merge_pair(b, [build(0)?, build(1)?], &reuse, score_fn)?;
                 Ok(direct_trace::thin(merged, skip))
-            })
-            .map_err(|e| format!("pf_pair s0[{g}] prep: {e}"))?;
-
-        let s1 = session
-            .prepare_tiled_windows_reusing(&r_ad0_bswa, |b| {
-                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_a_d0, l0, Some(l1))?;
-                let sb = build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_b_swa, l0)?;
-                let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_ad0_bswa, score_fn)?;
-                Ok(direct_trace::thin(merged, skip))
-            })
-            .map_err(|e| format!("pf_pair s1[{g}] prep: {e}"))?;
-
-        let s2 = session
-            .prepare_tiled_windows_reusing(&r_aswa_bd0, |b| {
-                let sa = build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_a_swa, l1)?;
-                let sb = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, l0, Some(l1))?;
-                let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_aswa_bd0, score_fn)?;
-                Ok(direct_trace::thin(merged, skip))
-            })
-            .map_err(|e| format!("pf_pair s2[{g}] prep: {e}"))?;
-
-        let s3 = session
-            .prepare_tiled_windows_reusing(&r_ad0_bswa, |b| {
-                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_a_d0, l1, Some(l2))?;
-                let sb = build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_b_swa, l1)?;
-                let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_ad0_bswa, score_fn)?;
-                Ok(direct_trace::thin(merged, skip))
-            })
-            .map_err(|e| format!("pf_pair s3[{g}] prep: {e}"))?;
-
-        let s4 = session
-            .prepare_tiled_windows_reusing(&r_aswa_bd0, |b| {
-                let sa = build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_a_swa, l2)?;
-                let sb = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d0, l1, Some(l2))?;
-                let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_aswa_bd0, score_fn)?;
-                Ok(direct_trace::thin(merged, skip))
-            })
-            .map_err(|e| format!("pf_pair s4[{g}] prep: {e}"))?;
-
-        let s5 = session
-            .prepare_tiled_windows_reusing(&r_ad0_bswa, |b| {
-                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_a_d0, l2, Some(l3))?;
-                let sb = build_pf_swa_attn_stream(b, bound, rk, slots, texts, layout, &tv_b_swa, l2)?;
-                let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_ad0_bswa, score_fn)?;
-                Ok(direct_trace::thin(merged, skip))
-            })
-            .map_err(|e| format!("pf_pair s5[{g}] prep: {e}"))?;
-
-        let next_g_l0 = (g + 1 < n_groups).then_some(l3 + 1);
-        let s6 = session
-            .prepare_tiled_windows_reusing(&r_ad0_bd1, |b| {
-                let sa = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_a_d0, l3, next_g_l0)?;
-                let sb = build_pf_post_next_pre_stream(b, bound, rk, slots, texts, layout, steer, &tv_b_d1, l2, Some(l3))?;
-                let merged = crate::engine::direct_list::merge_pair(b, [sa, sb], &r_ad0_bd1, score_fn)?;
-                Ok(direct_trace::thin(merged, skip))
-            })
-            .map_err(|e| format!("pf_pair s6[{g}] prep: {e}"))?;
-
-        groups.push([s0, s1, s2, s3, s4, s5, s6]);
+            });
+            programs.push(dag.map_err(|e| format!("pf_pair s{i}[{g}] prep: {e}"))?);
+        }
+        groups.push(programs.try_into().map_err(|_| "a group of a prompt pair has seven programs")?);
     }
 
     let tail_b = session.prepare_tiled_windows_reusing(&r_b_d0, |b| {
@@ -4178,30 +4133,45 @@ fn pf_programs<'a>(pfd: &'a PrefillDags, base: u32) -> Vec<(&'static str, &'a Pr
     v
 }
 
-/// The programs of two consecutive 512-row prefill tiles (`base` and `base + 512`).
+/// The stages of a prompt pair, whose number, unlike that of its programs, does not depend on the position:
+/// the embedding, tile A up to its first attention, of each group six programs, the pages of tile A, the
+/// last program and the pages of tile B, and the end of tile B.
+pub(super) const PAIR_STAGES: usize = 3 + 9 * (N_LAYERS / 4);
+
+/// The programs of two consecutive 512-row prefill tiles (`base` and `base + 512`), and how many there are
+/// up to the end of each stage ([`PAIR_STAGES`]).
 fn pf_pair_programs<'a>(
     pfd: &'a PrefillDags,
     pair: &'a PrefillPairDags,
     base: u32,
-) -> Vec<(&'static str, &'a PreparedDag)> {
+) -> (Vec<(&'static str, &'a PreparedDag)>, [usize; PAIR_STAGES]) {
     let end_a = base + PREFILL_ROWS;
     let end_b = base + 2 * PREFILL_ROWS;
     let mut v = Vec::with_capacity(140);
+    let (mut ends, mut stage) = ([0; PAIR_STAGES], 0);
+    let mut end = |v: &Vec<_>| {
+        ends[stage] = v.len();
+        stage += 1;
+    };
     v.push(("embed", &pair.embed_pair));
+    end(&v);
     v.push(("lead", &pair.lead_a));
+    end(&v);
     for (g, grp) in pair.groups.iter().enumerate() {
-        v.push(("swa_dense", &grp[0]));
-        v.push(("swa_dense", &grp[1]));
-        v.push(("swa_dense", &grp[2]));
-        v.push(("swa_dense", &grp[3]));
-        v.push(("swa_dense", &grp[4]));
-        v.push(("swa_dense", &grp[5]));
+        for dag in &grp[..6] {
+            v.push(("swa_dense", dag));
+            end(&v);
+        }
         append_pf_page_programs(pfd, g, end_a, &mut v);
+        end(&v);
         v.push(("dense_dense", &grp[6]));
+        end(&v);
         append_pf_page_programs(pfd, g, end_b, &mut v);
+        end(&v);
     }
     v.push(("tail", &pair.tail_b));
-    v
+    end(&v);
+    (v, ends)
 }
 
 /// Puts `embeds` in the place of rows of the tile at `at`, which has `most`: `(row, values)`, in order.
@@ -4277,6 +4247,7 @@ pub(super) struct ResidentModel {
     pub(super) readout_dag: PreparedDag,
     pub(super) block_plan: Option<DecodePlan>,
     pub(super) calib_dags: Option<CalibDags>,
+    pub(super) prompt_plan: PromptPlan,
     pub(super) prefill_dags: PrefillDags,
     pub(super) prefill_pair_dags: Option<PrefillPairDags>,
     pub(super) draft_dags: Option<DraftDags>,
@@ -4287,6 +4258,8 @@ pub(super) struct ResidentModel {
     pending_taps: Option<(DirectPlan, VerifiedArcs, bool)>,
     /// Optional activation steering runtime (`--steer`).
     steer: Option<SteerRuntime>,
+    /// The other cards that read this load's prompts with it.
+    pub(super) relay: Option<Relay>,
     /// Tokens of this request taken from the list of their row's best scores, and from the whole row.
     pub(super) picked: [u64; 2],
 }
@@ -4314,7 +4287,7 @@ pub(super) struct EmbedRows {
     pub(super) positions: Vec<u32>,
     pub(super) rows: Vec<u16>,
     /// Which image each run of rows shows.
-    pub(super) images: Vec<crate::engine::qwen3::prefix_cache::ImageId>,
+    pub(super) images: Vec<crate::engine::shared::prefix_cache::ImageId>,
 }
 
 impl EmbedRows {
@@ -4333,6 +4306,7 @@ impl EmbedRows {
 impl ResidentModel {
     pub(super) fn open_and_load(
         model_dir: &Path,
+        files: &WeightFiles,
         kernels_dir: &Path,
         h6_path: &Path,
         spec: &ModelSpec,
@@ -4341,6 +4315,7 @@ impl ResidentModel {
         let ended = Ended::default();
         Self::open_and_load_inner(
             model_dir,
+            files,
             kernels_dir,
             h6_path,
             spec,
@@ -4371,6 +4346,7 @@ impl ResidentModel {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_and_load_mode(
         model_dir: &Path,
+        files: &WeightFiles,
         kernels_dir: &Path,
         h6_path: &Path,
         spec: &ModelSpec,
@@ -4390,6 +4366,7 @@ impl ResidentModel {
         let ended = Ended::default();
         Self::open_and_load_inner(
             model_dir,
+            files,
             kernels_dir,
             h6_path,
             spec,
@@ -4414,6 +4391,7 @@ impl ResidentModel {
     #[allow(clippy::too_many_arguments)]
     fn open_and_load_inner(
         model_dir: &Path,
+        files: &WeightFiles,
         kernels_dir: &Path,
         h6_path: &Path,
         spec: &ModelSpec,
@@ -4477,14 +4455,10 @@ impl ResidentModel {
         } else {
             None
         };
-        let lbf16_store = if lbf16 {
-            let store = SafetensorsStore::open(model_dir)?;
+        if lbf16 {
             live.set_phase("loading", "checking Muse Glimmer LBF16 weights");
-            preflight_lbf16_weights(&store, model_dir, spec, no_cache)?;
-            Some(store)
-        } else {
-            None
-        };
+            preflight_lbf16_weights(&files.model, model_dir, spec, no_cache)?;
+        }
 
         // TODO(rusty-bends-overhaul): the arena is the tapped layout plus the
         // readers' workspace, and the layout is allocated first, in one piece.
@@ -4506,6 +4480,7 @@ impl ResidentModel {
             (None, _) => crate::engine::direct_hbm::on_its_card(DagSession::open_stock_sram(config)?)?,
         };
         let mut session = Held::new(session, ended);
+        files.unchanged()?;
         if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
             let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
         }
@@ -4568,13 +4543,10 @@ impl ResidentModel {
 
                 eprintln!("[mg-direct] encoding and uploading LBF16-4E weights...");
                 live.set_phase("loading", "uploading Muse Glimmer LBF16 weights");
-                let store = lbf16_store
-                    .as_ref()
-                    .ok_or("LBF16 safetensors store not opened before card acquire")?;
                 let (lbf16_layers, draft_lm_kb) = upload_lbf16_weights(
                     Card { session: &mut session, buffers: &[hbm], lease: tapping.lease, live },
                     &layout,
-                    &store,
+                    &files.model,
                     model_dir,
                     spec,
                     no_cache,
@@ -4702,10 +4674,9 @@ impl ResidentModel {
                 eprintln!("[mg-direct] uploading weights...");
                 live.set_phase("loading", "uploading Muse Glimmer weights");
 
-                let store = SafetensorsStore::open(model_dir)?;
                 let t_up = std::time::Instant::now();
                 let draft_lm_kb = if !timing_only {
-                    upload_all_weights(Card { session: &mut session, buffers: &[hbm], lease: tapping.lease, live }, &layout, &store, spec, fp8_files)?
+                    upload_all_weights(Card { session: &mut session, buffers: &[hbm], lease: tapping.lease, live }, &layout, &files.model, spec, fp8_files)?
                 } else if drafter.fp8() {
                     Some(6)
                 } else {
@@ -4747,7 +4718,9 @@ impl ResidentModel {
             session.free_command_pages()
         );
 
+        let prompt_plan = PromptPlan::new(PREFILL_ROWS as usize, layout.max_kv_tokens() as usize, prefill_pair_dags.is_some(), Tail::Smaller);
         let mut model = Self {
+            prompt_plan,
             session: session.hand_over(),
             hbm,
             layout,
@@ -4761,6 +4734,7 @@ impl ResidentModel {
             taps: None,
             pending_taps,
             steer: steer_rt,
+            relay: None,
             picked: [0; 2],
         };
         if let Some(v) = std::env::var_os("GAUDIUM_MG_PF_PROF") {
@@ -4869,7 +4843,7 @@ impl ResidentModel {
         reading: Option<usize>,
         src: u8,
         row_in_src: usize,
-    ) -> Result<(direct_steer::AutoVerdict, Option<crate::engine::qwen3::prefix_cache::ImageId>)> {
+    ) -> Result<(direct_steer::AutoVerdict, Option<crate::engine::shared::prefix_cache::ImageId>)> {
         let st = self.layout.steer.ok_or("Muse Glimmer steering layout missing")?;
         let row_bytes = u64::from(HIDDEN) * 2;
         let base_span = match src {
@@ -5048,11 +5022,11 @@ impl ResidentModel {
             None => None,
         };
         let Some(read) = reader else {
-            return self.prefill_pair_tiles(tokens_a, tokens_b, base);
+            return self.prefill_pair_tiles(tokens_a, tokens_b, base, None);
         };
         std::thread::scope(|scope| {
             let read = scope.spawn(read);
-            let ran = self.prefill_pair_tiles(tokens_a, tokens_b, base);
+            let ran = self.prefill_pair_tiles(tokens_a, tokens_b, base, None);
             let read = read
                 .join()
                 .unwrap_or_else(|_| Err("the tap key reader panicked".into()));
@@ -5060,11 +5034,13 @@ impl ResidentModel {
         })
     }
 
-    fn prefill_pair_tiles(
+    /// `turn`: around its stages, for a pair that several cards read in turn.
+    pub(super) fn prefill_pair_tiles(
         &mut self,
         tokens_a: &[u32; PREFILL_ROWS as usize],
         tokens_b: &[u32; PREFILL_ROWS as usize],
         base: u32,
+        turn: Option<&mut Turn<'_>>,
     ) -> Result<()> {
         let pair = self
             .prefill_pair_dags
@@ -5092,11 +5068,18 @@ impl ResidentModel {
             self.layout.offset(pf_b.cursors[0]),
             &((base + PREFILL_ROWS) as i32).to_le_bytes(),
         )?;
-        let dags: Vec<&PreparedDag> = pf_pair_programs(&self.prefill_dags, pair, base)
-            .into_iter()
-            .map(|(_, dag)| dag)
-            .collect();
-        direct_trace::run_tile(&mut self.session, &dags)?;
+        let (programs, ends) = pf_pair_programs(&self.prefill_dags, pair, base);
+        let dags: Vec<&PreparedDag> = programs.into_iter().map(|(_, dag)| dag).collect();
+        let Some(turn) = turn else {
+            return direct_trace::run_tile(&mut self.session, &dags);
+        };
+        let areas = [self.hbm];
+        for stages in turn.runs() {
+            turn.before_run(&mut Hands { session: &mut self.session, areas: &areas }, &stages)?;
+            let from = stages.start.checked_sub(1).map_or(0, |last| ends[last]);
+            direct_trace::run_tile(&mut self.session, &dags[from..ends[stages.end - 1]])?;
+            turn.behind_run(&mut Hands { session: &mut self.session, areas: &areas }, &stages)?;
+        }
         Ok(())
     }
 
@@ -5182,7 +5165,7 @@ impl ResidentModel {
                 }
                 pair_wall.sort_by(f64::total_cmp);
                 let pair = self.prefill_pair_dags.as_ref().unwrap();
-                let programs = pf_pair_programs(&self.prefill_dags, pair, base);
+                let (programs, _) = pf_pair_programs(&self.prefill_dags, pair, base);
                 eprintln!(
                     "[mg-pf-prof] pair base={base} programs={} pair_ms median={:.2} (per_tile={:.2}, min_per_tile={:.2})",
                     programs.len(),

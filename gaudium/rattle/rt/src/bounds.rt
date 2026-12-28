@@ -1,0 +1,164 @@
+//! Proved Gaudi 2 HBM, DMA window, alignment, and step-position bounds.
+//!
+//! No `requires` clauses on FFI-exposed functions: Rust callers are not verified by Rattle,
+//! so every function validates all inputs itself and never panics (`#![never_panics]` at crate root).
+#![dialect(Rust)]
+
+const HBM_BASE: u64 = 0x1001_6000_0000_0000;
+const LOW: u64 = HBM_BASE + (128u64 << 20);
+const HIGH: u64 = HBM_BASE + (128u64 << 30);
+
+/// Returns true iff `[addr, addr + bytes)` is non-empty, neither `addr + bytes` nor
+/// `offset + bytes` overflows `u64`, and `[addr, addr + bytes]` stays inside the safe
+/// Gaudi 2 HBM window `[HBM_BASE + 128 MiB, HBM_BASE + 128 GiB]`.
+pub fn checked_hbm(addr: u64, offset: u64, bytes: u64) -> bool
+    ensures {
+        result ≡ true → (0 < bytes) × (offset + bytes < 2 ^ 64) ×
+        (types.bounds-LOW ≤ addr) × (addr + bytes ≤ types.bounds-HIGH) × (addr + bytes < 2 ^ 64)
+    }
+{
+    if bytes == 0 {
+        return false;
+    }
+    let end = match addr.checked_add(bytes) {
+        Some(n) => n,
+        None => return false,
+    };
+    if offset.checked_add(bytes).is_none() {
+        return false;
+    }
+    if addr < LOW || end > HIGH {
+        return false;
+    }
+    true
+}
+
+/// Validates a tile transfer slice inside `[base, base + arena)` and `[offset, offset + capacity)`.
+/// Returns `Some(bytes)` with `bytes = row_bytes * max(1, rows)`.
+pub fn tile_tx_bytes(
+    base: u64,
+    arena: u64,
+    offset: u64,
+    capacity: u64,
+    row_bytes: u64,
+    rows: u32,
+) -> Option<u64>
+    ensures {
+        (n : ℕ) → result ≡ Some n → (0 < n) × (n ≤ capacity) ×
+        (rows ≡ 0 → n ≡ row_bytes) × (0 < rows → n ≡ row_bytes * rows) ×
+        (offset + n ≤ arena) × (offset + n < 2 ^ 64) ×
+        (types.bounds-LOW ≤ base + offset) × (base + offset + n ≤ types.bounds-HIGH) ×
+        (base + offset + n < 2 ^ 64)
+    }
+{
+    if offset > arena {
+        return None;
+    }
+    if capacity > arena - offset {
+        return None;
+    }
+    if base.checked_add(arena).is_none() {
+        return None;
+    }
+    let count = if rows == 0 { 1u64 } else { rows as u64 };
+    let bytes = match row_bytes.checked_mul(count) {
+        Some(n) => n,
+        None => return None,
+    };
+    if bytes > capacity {
+        return None;
+    }
+    let addr = match base.checked_add(offset) {
+        Some(a) => a,
+        None => return None,
+    };
+    if !checked_hbm(addr, offset, bytes) {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Validates a non-empty `align`-aligned byte range `[offset, offset + bytes) ⊆ [0, limit]`.
+/// Returns `Some(offset + bytes)` on success.
+pub fn checked_aligned_window(offset: u64, bytes: u64, align: u64, limit: u64) -> Option<u64>
+    ensures {
+        (end : ℕ) → result ≡ Some end → (0 < bytes) × (0 < align) ×
+        (offset % align ≡ 0) × (bytes % align ≡ 0) ×
+        (offset + bytes ≡ end) × (end ≤ limit) × (end < 2 ^ 64)
+    }
+{
+    if bytes == 0 || align == 0 {
+        return None;
+    }
+    if offset % align != 0 || bytes % align != 0 {
+        return None;
+    }
+    if offset > limit || bytes > limit - offset {
+        return None;
+    }
+    Some(offset + bytes)
+}
+
+/// Validates a decode/verify/prime step `[cur_pos, cur_pos + rows) ⊆ [0, ctx_bucket] ⊆ [0, max_ctx]`.
+pub fn checked_step_bounds(cur_pos: u64, rows: u64, ctx_bucket: u64, max_ctx: u64) -> bool
+    ensures {
+        result ≡ true → (0 < rows) × (ctx_bucket ≤ max_ctx) ×
+        (cur_pos + rows ≤ ctx_bucket) × (cur_pos + rows ≤ max_ctx) × (cur_pos + rows < 2 ^ 64)
+    }
+{
+    if rows == 0 || ctx_bucket > max_ctx || cur_pos > ctx_bucket || rows > ctx_bucket - cur_pos {
+        return false;
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_checked_hbm(addr: u64, offset: u64, bytes: u64) -> bool {
+    checked_hbm(addr, offset, bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_tile_tx_bytes(
+    base: u64,
+    arena: u64,
+    offset: u64,
+    capacity: u64,
+    row_bytes: u64,
+    rows: u32,
+    out: &mut u64,
+) -> bool {
+    match tile_tx_bytes(base, arena, offset, capacity, row_bytes, rows) {
+        Some(n) => {
+            *out = n;
+            true
+        }
+        None => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_checked_aligned_window(
+    offset: u64,
+    bytes: u64,
+    align: u64,
+    limit: u64,
+    out: &mut u64,
+) -> bool {
+    match checked_aligned_window(offset, bytes, align, limit) {
+        Some(end) => {
+            *out = end;
+            true
+        }
+        None => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_checked_step_bounds(
+    cur_pos: u64,
+    rows: u64,
+    ctx_bucket: u64,
+    max_ctx: u64,
+) -> bool {
+    checked_step_bounds(cur_pos, rows, ctx_bucket, max_ctx)
+}

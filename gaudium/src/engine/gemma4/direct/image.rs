@@ -23,7 +23,7 @@ use crate::engine::direct_vit::rows::{par_rows, wide};
 use crate::engine::direct_vit::{Bounds, DirectVit, Form, LayerWeights, Norm, Patches, Projection, SandwichWeights, Tower};
 use crate::engine::gemma4::vision::run::{bf16_of, bf16_vals, layer_bound, layer_tensor, G4vGeo};
 use crate::engine::gemma4::vision::{graphs::LN_EPS, merged_positions, tower_pairs, tower_positions, tower_table_holds, G4vDims, G4vKind};
-use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::shared::lease::Lease;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::hostmem::Stage;
 use crate::safetensors::SafetensorsStore;
@@ -137,6 +137,7 @@ pub(super) fn load_tower(vit: &DirectVit, session: &mut DagSession, store: &Safe
             norm2: norm("pfin_w")?,
             up: dense("up_W", h)?,
             down: dense("down_W", d.inter)?,
+            gate: None,
             sandwich: Some(SandwichWeights { query: gain("qn_w")?, key: gain("kn_w")?, attended: gain("pa_w")?, down: gain("pf_w")?, gate: dense("gate_W", h)?, bounds }),
         })
     };
@@ -359,31 +360,30 @@ pub(super) struct Placed {
     pub(super) blocks: Vec<(usize, usize)>,
 }
 
-/// One prompt tile: it runs the rows `start .. start + TILE`, computes the prompt's rows up to
-/// `end`, and the ones before `at` a second time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Cut {
-    pub(super) start: usize,
-    pub(super) end: usize,
+pub(super) use crate::engine::direct_prompt::Tile as Cut;
+
+/// End a tile before an image it cannot hold whole, or at the next kept position.
+/// A block that straddles that position must still be read in one piece.
+// TODO(rusty-bends-overhaul): at < result <= end and no admitted image crosses the cut.
+pub(super) fn cut_end(at: usize, end: usize, blocks: &[(usize, usize)]) -> usize {
+    if blocks.is_empty() {
+        return end;
+    }
+    let grid = INTERVAL as usize;
+    let stop = end.min((at / grid + 1) * grid);
+    match blocks.iter().find(|&&(first, n)| first < stop && stop < first + n) {
+        Some(&(first, n)) if first <= at => (first + n).min(end),
+        Some(&(first, _)) => first,
+        None => stop,
+    }
 }
 
-/// The tile of a `len`-row prompt that continues at row `at`. Without images it is the next
-/// [`TILE`] rows. With images it ends before one it could not hold whole, and at the next position
-/// prompt reuse may keep. A tile must lie inside the `ctx` positions, so one near their end starts
-/// early.
-// TODO(rusty-bends-overhaul): from at < len, the cut ends past `at`, holds at most TILE rows, lies
-// inside the context, contains row `at`, and no block of at most TILE rows that starts at or
-// after `at` crosses its end.
+#[cfg(test)]
 pub(super) fn cut(at: usize, len: usize, ctx: usize, blocks: &[(usize, usize)]) -> Cut {
-    let (tile, grid) = (TILE as usize, INTERVAL as usize);
-    let mut end = (at + tile).min(len);
-    if !blocks.is_empty() {
-        end = end.min((at / grid + 1) * grid);
-        if let Some(&(first, n)) = blocks.iter().find(|&&(first, n)| first < end && end < first + n) {
-            end = if first > at { first } else { (first + n).min(at + tile).min(len) };
-        }
-    }
-    Cut { start: at.min(ctx.saturating_sub(tile)), end }
+    use crate::engine::direct_prompt::{Plan, Tail};
+    Plan::new(TILE as usize, ctx, false, Tail::Shift)
+        .next(at, len, usize::MAX, |pos, end| cut_end(pos, end, blocks), |_, _| false)
+        .unwrap().first
 }
 
 impl Cut {

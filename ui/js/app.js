@@ -7,7 +7,7 @@ import { Composer } from './ui/composer.js';
 import { UserMessage, AssistantMessage, LiveDock } from './ui/message.js';
 import { useFollow } from './ui/follow.js';
 import { InsightPanel } from './ui/insight.js';
-import { insightOffered, insightWanted, anyInsight, radarSnapshot, mindSnapshot, mindView, chunkRange } from './lib/insight.js';
+import { insightOffered, insightWanted, anyInsight, observatoryUnavailable, radarSnapshot, mindSnapshot, mindView, chunkRange } from './lib/insight.js';
 import { weightBody, steerSnapshot, steerView, controlBody, activeSteerProps, steerOffered, updateChatSteer, steerChipState, steerRequest } from './lib/steer.js';
 import { SettingsDialog, CardDialog, ShortcutsDialog, ConfirmDialog, KeyDialog } from './ui/dialogs.js';
 import { onLibsReady } from './lib/markdown.js';
@@ -941,7 +941,7 @@ export function App() {
       : html`<${AssistantMessage} key=${m.id} m=${m} sib=${sib} act=${act} busy=${busy} live=${st && st.msgId === m.id ? { ...st } : null} view=${st && st.msgId === m.id ? liveView : view} />`;
   };
   return html`<div class=${cx('shell', s.railOpen ? 'rail-open' : 'rail-closed')}>
-    <${Sidebar} convs=${s.convs} curId=${s.saved ? s.conv.id : null} query=${s.query} setQuery=${(q) => set({ query: q })} act=${{ ...railAct, renaming: s.renaming }} searchKey=${s.searchKey} />
+    <${Sidebar} convs=${s.convs} curId=${s.saved ? s.conv.id : null} query=${s.query} setQuery=${(q) => set({ query: q })} act=${{ ...railAct, renaming: s.renaming }} searchKey=${s.searchKey} observatoryOff=${observatoryUnavailable(s.props)} />
     <div class="scrim" onClick=${() => set({ railOpen: false })}></div>
     <div class=${cx('workspace', insightShown && s.insightOpen && 'insight-open')}>
     <main class="main">

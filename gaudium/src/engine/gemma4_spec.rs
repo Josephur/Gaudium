@@ -38,7 +38,7 @@
 //! stream of the same seed.
 
 use super::*;
-use crate::engine::qwen3::spec::{SpecConfig, SpecMethod, SpecStats, SPEC_MAX_ROWS};
+use crate::engine::shared::spec::{SpecConfig, SpecMethod, SpecStats, SPEC_MAX_ROWS};
 use crate::synapse::ops::GatherParams;
 use crate::tree::{choose_shape, make_shape, TreeCost, TreeShape, TreeStats};
 use std::path::{Path, PathBuf};
@@ -385,7 +385,7 @@ impl G4SpecCfg {
     }
 
     /// [`G4SpecCfg::info`] of a load with these drafters: the first one's name and every width.
-    pub fn info_of<'a>(all: impl IntoIterator<Item = &'a Self>) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
+    pub fn info_of<'a>(all: impl IntoIterator<Item = &'a Self>) -> Option<crate::engine::shared::spec::SpecInfo> {
         all.into_iter().map(Self::info).reduce(|mut a, b| {
             a.draft_k.extend(b.draft_k);
             a.draft_k.sort_unstable_by(|a, b| b.cmp(a));
@@ -453,10 +453,10 @@ impl G4SpecCfg {
 
     /// What a load reports of its drafter. The size's own drafter drafts one token per pass, as an
     /// MTP head does (`mtp`); a block drafter is reported under the block drafters' name.
-    pub fn info(&self) -> crate::engine::qwen3::spec::readout::SpecInfo {
+    pub fn info(&self) -> crate::engine::shared::spec::SpecInfo {
         let mut draft_k = self.ks.clone();
         draft_k.sort_unstable_by(|a, b| b.cmp(a));
-        crate::engine::qwen3::spec::readout::SpecInfo {
+        crate::engine::shared::spec::SpecInfo {
             method: match self.drafter {
                 G4Drafter::Assist(_) => "mtp",
                 G4Drafter::DFlash(_) => "dflash2",
@@ -2685,7 +2685,7 @@ pub(super) fn decode_sampled(
 
         // host-sampled accept: rows are read and sampled only up to the first mismatch
         let ids = read_i32s(eng, ids0, t as usize)?;
-        let toks = crate::engine::qwen3::spec::chain_emit(&ids[..t as usize], |i| {
+        let toks = crate::engine::shared::spec::chain_emit(&ids[..t as usize], |i| {
             eng.sample_from_logits(logits + i as u64 * row_bytes, params, (cursor + i as u64) as u32)
         })?;
         let n_emit = toks.len();

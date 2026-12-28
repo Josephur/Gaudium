@@ -12,7 +12,7 @@ use g2cf_exec::{
 };
 
 const FILE: &str = "direct_f32_sum_gaudi2.o";
-const TEXT: [u8; 48] = abi::pin("e8355bfa7fc7a27446098693fdeba6a7d143f48a3154c5664ebd89d0913b95f32d3406e196c7f0bd70130452b7d947d1");
+const TEXT: [u8; 48] = abi::pin("cee016afb3c9116ae9fc463a1730bfa1a0dfd017314deb6ccc10e6bf4ad3e1c39ff7eb7b5c617218310d1baa849d16d4");
 const OPS: &[Operand] = &[Input(F32), Output(Bf16)];
 const HALVES: &str = "direct_columns_halves_gaudi2.o";
 const HALVES_TEXT: [u8; 48] = abi::pin("a1bfaa71d5c65d6dad63f2f3a8171eeec10606fd3f3a3cb6184a7558902f69e3f2495001b7694a8f0be3cc6e5cb56926");

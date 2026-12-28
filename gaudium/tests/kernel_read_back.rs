@@ -15,6 +15,7 @@ use std::{
 };
 
 const LOOKED_AT: &[(&str, &str)] = &[
+    ("attn_cols_exp", "loads each score before it stores the weight there (through COLS_OUT), and the eight scores of the next group, or of the last group again, before it stores this group"),
     ("attn_cols_fold", "loads a sum, then stores it, once each"),
     ("attn_merge", "stores the sums of a row behind every load of them"),
     ("attn_prep", "moves accepted rows forward to back: a source lies behind every earlier target"),
@@ -22,16 +23,27 @@ const LOOKED_AT: &[(&str, &str)] = &[
     ("df_select", "one build stores, another loads"),
     ("df_topk", "one build stores, another loads"),
     ("direct_shortlist", "one build stores, another loads"),
+    ("draft_groups", "one build stores, another loads"),
+    ("draft_shortlist_head", "one build stores, another loads"),
     ("ds_bridge", "one build stores, another loads"),
     ("ds_tail", "one build stores, another loads"),
+    ("dsa_idx_pack", "one build stores, another loads"),
+    ("dsa_idx_stream", "stream_sel loads boundary buf vector and meta before storing; stream_pack loads all 32 pool vectors into VLM before any store"),
     ("gdn_chunks", "one build stores, another loads"),
     ("gdn_grid", "keeps what it stores in local memory; only the wide build, a comparator of the card test, loads its state back"),
     ("gdn_one", "loads each part of a state before it stores there, once each; another point may store the keys it loads, but of those only this row's lane changes, and it takes that lane from its own k; with GDN_SIDES it loads the row of one side of the conv state and stores to the other"),
+    ("gdp_chunks", "one build stores, another loads"),
+    ("gdp_grid", "loads committed slot and stores into the opposite slot; keeps intra-chunk rows in local memory"),
+    ("gdp_prep", "with GDP_SIDES loads one conv side (as CS_IN) and stores into the opposite side alone"),
+    ("gdp_prep_wide", "one build stores, another loads"),
     ("ik_conv", "takes the rows of its pass from their source, older ones from the ring"),
     ("moe_mme_gc", "one build stores, another loads"),
     ("moe_wave", "one build stores, another loads"),
+    ("nc_wave_plan", "one build stores, another loads"),
+    ("nc_wave_plan", "COUNT writes hist and the separate SUM launch reads it into a distinct prefix buffer"),
     ("qsa_prep", "takes the keys of its pass from their source, older ones from the cache"),
     ("samp", "one build stores, another loads"),
+    ("v2_act_ops", "one build stores, another loads"),
 ];
 
 type Names = BTreeSet<String>;
@@ -159,7 +171,23 @@ fn both(s: &str) -> Names {
         // (a macro of a build may stand in front)
         .filter_map(|p| Some(p.rsplit_once("tensor ")?.1.trim().to_string()))
         .collect();
-    let [loads, stores] = uses(s, &helpers);
+    // (a build may name an operand through a plain macro, `#define CS_IN cs`: a use of the name is a
+    // use of every operand some build gives it)
+    let word = |t: &str| !t.is_empty() && t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+    let alias: Vec<(&str, &str)> = s
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("#define "))
+        .filter_map(|l| {
+            let mut parts = l.split_whitespace();
+            let (name, to) = (parts.next()?, parts.next()?);
+            (parts.next().is_none() && word(name) && word(to)).then_some((name, to))
+        })
+        .collect();
+    let named = |used: Names| -> Names {
+        let through = used.iter().flat_map(|u| alias.iter().filter(move |(name, _)| name == u).map(|(_, to)| to.to_string()));
+        through.chain(used.iter().cloned()).collect()
+    };
+    let [loads, stores] = uses(s, &helpers).map(named);
     loads.into_iter().filter(|x| stores.contains(x) && operands.contains(x)).collect()
 }
 
@@ -190,4 +218,9 @@ fn the_scan_sees_through_macros_and_helpers() {
     assert_eq!(s("v_f32_st_tnsr(c, b, x); LD(b);"), only("b"));
     assert_eq!(s("put(a, 1); s_f32_ld_g(gen_addr(((int5){0, 1}), a));"), only("a"));
     assert_eq!(s("v_f32_st_l_v(4, x); put(b, 0); LD(a);"), Names::new());
+    // An operand under another name: a plain macro that one build points at the operand it stores.
+    let named = |body: &str| both(&format!("#ifdef SIDES\n#define IN b\n#else\n#define IN a\n#endif\n{HELPERS}void main(tensor a, tensor b, int n) {{ {body} }}"));
+    assert_eq!(named("v_f32_ld_tnsr_b(c, IN); v_f32_st_tnsr(c, b, x);"), only("b"));
+    assert_eq!(named("LD(IN); put(b, 0);"), only("b"));
+    assert_eq!(named("LD(IN); v_f32_st_l_v(4, x);"), Names::new());
 }

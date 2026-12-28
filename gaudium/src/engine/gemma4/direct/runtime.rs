@@ -4,7 +4,7 @@
 //! The session belongs to the thread that opened it. Every exit path drains it through
 //! [`Resident::close`].
 use super::kernels::{Bind, Kernels, KERNELS};
-use super::image::{cut, encode_clip, Cut, Encoder, Placed};
+use super::image::{cut_end, encode_clip, Cut, Encoder, Placed};
 use super::codes;
 use super::draft::{Drafter, Steps, Widths};
 use super::batch::{self, LanePrograms};
@@ -19,20 +19,20 @@ use crate::engine::direct_spare::{ByWidth, LeftOut};
 use crate::engine::direct_vit::{DirectVit, Tower};
 use crate::engine::direct_lanes::{LaneKeep, LaneStage};
 use crate::engine::direct_prefix::position_at;
-use crate::engine::direct_load::{check_stop, load_h6, packing::in_memory, zero_spans, Card, Pool, Source, ZERO_TILE};
+use crate::engine::direct_prompt::{Plan as PromptPlan, Submission, Tail};
+use crate::engine::direct_load::{check_stop, load_h6, packing::in_memory, zero_spans, Card, Pool, Source, WeightFiles, ZERO_TILE};
 use crate::engine::gemma4::spec::{G4Drafter, G4SpecCfg};
 use crate::engine::gemma4::{vision::G4vDims, G4Dims};
 use crate::engine::fp8_onescale::{cached, Fp8Files};
 use crate::engine::gemma4_packer::Gemma4Packer;
 use crate::engine::mem_report::MemReport;
-use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::shared::lease::Lease;
 use crate::engine::insight::direct::lanes::LaneTaps;
 use crate::engine::insight::direct::{stock, DirectPlan, Step, Taps, VerifiedArcs};
 use crate::hostmem::Stage;
 use crate::live_report::LiveReporter;
 use crate::model_spec::ModelSpec;
 use crate::nic::insight::InsightTap;
-use crate::safetensors::SafetensorsStore;
 use g2cf_exec::{
     arena::Span,
     packets::PacketError,
@@ -127,6 +127,8 @@ pub(crate) fn plan_for(d: &G4Dims, ctx: u32, extra: &Extra, card: Option<u64>) -
 /// Every program of a load (`P`: a prepared program, or what the host check made of one).
 pub(super) struct Programs<P = PreparedDag> {
     pub(super) steps: Steps<P>,
+    schedule: PromptPlan,
+    units: Vec<Unit>,
     /// A prompt tile alone, by unit, on the first tile's buffers.
     tile: Vec<P>,
     /// Two tiles: `pairs[i]` runs unit `i + 1` of the first beside unit `i` of the second. The
@@ -261,9 +263,9 @@ impl<P> Programs<P> {
 
     /// The programs of the tile `short` over the first `nch` chunks, whose embedding rows are already
     /// there where `placed`.
-    fn short_prompt<'p>(&self, units: &[Unit], short: &'p Short<P>, nch: usize, placed: bool) -> Result<Vec<&'p P>> {
+    fn short_prompt<'p>(&self, short: &'p Short<P>, nch: usize, placed: bool) -> Result<Vec<&'p P>> {
         let mut seq = Vec::new();
-        for (i, (u, p)) in units.iter().zip(&short.units).enumerate() {
+        for (i, (u, p)) in self.units.iter().zip(&short.units).enumerate() {
             seq.push(if placed && i == 0 { short.placed.as_ref().ok_or("this load takes no images")? } else { p });
             if let Unit::Front { global, .. } = *u {
                 seq.extend(short.between.seq(global, nch)?);
@@ -274,12 +276,12 @@ impl<P> Programs<P> {
 
     /// The programs of one tile, or of two consecutive ones, over the first `nch` chunks each.
     /// The embedding rows of the tiles in `placed` are already there.
-    fn prompt(&self, units: &[Unit], nch: &[usize], placed: [bool; 2]) -> Result<Vec<&P>> {
+    fn prompt(&self, nch: &[usize], placed: [bool; 2]) -> Result<Vec<&P>> {
         let first = if placed[0] { Some(&self.images()?.first) } else { self.tile.first() };
         let first = first.ok_or("a load without layers")?;
         // The programs after unit `i` of tile `slot`, before its next unit.
         let after = |slot: usize, i: usize| -> Result<Vec<&P>> {
-            match units[i] {
+            match self.units[i] {
                 Unit::Front { global, .. } => self.between[slot].seq(global, nch[slot]),
                 _ => Ok(vec![]),
             }
@@ -606,7 +608,8 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &Widths, lanes: Option<&LaneLayo
     }
     let short = quarter.into_iter().chain(half).collect();
     let tail = groups(d).iter().take_while(|g| g.start < plan::prompt_layers(d)).count();
-    Ok(Programs { steps, tile, pairs, last, between, readout, short, tail, images, lanes: batched, left })
+    let schedule = PromptPlan::new(t as usize, l.ctx as usize, true, Tail::Shift);
+    Ok(Programs { steps, schedule, units, tile, pairs, last, between, readout, short, tail, images, lanes: batched, left })
 }
 
 /// The matrix `[n][k]` in `raw`, in the format of `m`, at its padded place, zero beyond the source.
@@ -879,15 +882,27 @@ pub(crate) struct Prefill {
     pub(crate) ms: f64,
 }
 
+/// A position whose state may be kept ends a submission. A shorter second tile
+/// also runs alone, so it can use its own programs instead of a padded pair.
+fn submission(
+    plan: PromptPlan, at: usize, len: usize, paired: bool, blocks: &[(usize, usize)],
+    shorter: impl Fn(&Cut) -> bool,
+) -> Option<Submission> {
+    let limit = if paired { usize::MAX } else { TILE as usize };
+    plan.next(at, len, limit, |pos, end| cut_end(pos, end, blocks), |a, b| {
+        !position_at(a.end, blocks, INTERVAL as usize).is_multiple_of(INTERVAL as usize) && !shorter(&b)
+    })
+}
+
 impl Resident {
     /// Opens the session, uploads the weights and prepares every program. `live` reports the
-    /// load; the caller already holds the card's grant.
+    /// load; the caller already holds the card's grant. `files`: opened before it, with the drafters of `beside`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open(spec: &ModelSpec, d: &G4Dims, model_dir: &Path, kernels_dir: &Path, h6: &Path, ctx: u32, beside: Beside<'_>, live: &LiveReporter, lease: &Lease) -> Result<Self> {
+    pub(crate) fn open(spec: &ModelSpec, d: &G4Dims, model_dir: &Path, files: &WeightFiles, kernels_dir: &Path, h6: &Path, ctx: u32, beside: Beside<'_>, live: &LiveReporter, lease: &Lease) -> Result<Self> {
         let h6_bytes = load_h6(h6)?;
         let coeffs = Coefficients::verify(H6_VERSION, &h6_bytes)?;
         let texts = TableTexts::load(&KERNELS, kernels_dir)?;
-        let store = SafetensorsStore::open(model_dir).map_err(|e| format!("open checkpoint: {e}"))?;
+        let store = &files.model;
         let Beside { bytes: beside, tapping, images, tower, hearing, draft, fp8, suppress, steer, lanes } = beside;
         let steer_text = steer
             .as_ref()
@@ -901,7 +916,7 @@ impl Resident {
         let (draft, block) = Drafter::parts(sizes);
         let watched = tapping.as_ref().and_then(|t| t.plan.as_ref()).is_some_and(DirectPlan::observes_lanes);
         let extra = Extra { soft: images.map(|(_, z)| z), draft, block, suppress, steer: steer.clone(), watched };
-        let encoder = images.map(|(v, _)| Encoder::load(&store, v)).transpose()?;
+        let encoder = images.map(|(v, _)| Encoder::load(store, v)).transpose()?;
         let planned = Layout::plan(d, ctx, &extra)?;
         let arena = planned.total().next_multiple_of(4096);
         let config = crate::engine::direct_owner::stock_config(arena.checked_add(beside).ok_or("HBM size overflow")?)?;
@@ -996,16 +1011,18 @@ impl Resident {
                 }
                 None => (None, None),
             };
-            let pk = Gemma4Packer::new(&store, spec, d);
+            let pk = Gemma4Packer::new(store, spec, d);
             let t0 = Instant::now();
-            let opened = |c: &&G4SpecCfg| SafetensorsStore::open(c.draft_dir()).map_err(|e| format!("open the drafter: {e}"));
-            let stores = drafters.iter().map(opened).collect::<std::result::Result<Vec<_>, _>>()?;
+            if drafters.len() != files.drafters.len() {
+                return Err("the drafters' files are not those of the load".into());
+            }
+            files.unchanged()?;
             let kn = d.src_g.filter(|_| d.kv8 && layout.draft.is_some()).map(|l| pk.pack_weight(&format!("L{l}_kn_w"))).transpose()?;
             fp8.inspect(|files| files.label());
             Card { session: &mut session, buffers: &[hbm], lease: Some(lease), live }.load(|link| {
                 link.pool(|pool| {
                     load_weights(pool, &layout, &pk, fp8, live)?;
-                    drafters.iter().zip(&stores).try_for_each(|(own, store)| match &own.drafter {
+                    drafters.iter().zip(&files.drafters).try_for_each(|(own, store)| match &own.drafter {
                         G4Drafter::Assist(a) => super::draft::load(pool, &layout, a, store, kn.as_deref(), live),
                         G4Drafter::DFlash(_) => super::block::load(pool, &layout, store, live),
                     })
@@ -1014,12 +1031,12 @@ impl Resident {
             if let (Some(vit), Some((v, _))) = (&vit, &images) {
                 live.set_phase("loading", "uploading the Gemma 4 Direct vision tower");
                 lease.before_program()?;
-                super::image::load_tower(vit, &mut session, &store, v)?;
+                super::image::load_tower(vit, &mut session, store, v)?;
             }
             if let Some(encoder) = &hearing {
                 live.set_phase("loading", "uploading the Gemma 4 Direct audio encoder");
                 lease.before_program()?;
-                encoder.load(&mut session, &store)?;
+                encoder.load(&mut session, store)?;
             }
             live.set_phase("loading", "clearing Gemma 4 Direct caches");
             let sram = session.alloc_sram_aligned(ZERO_TILE, 128)?;
@@ -1054,7 +1071,7 @@ impl Resident {
     }
 
     /// Begins steering for a new request on lane 0 and returns its optional prefix-cache mark.
-    pub(super) fn steer_begin(&mut self, dose: f32, has_media: bool) -> std::result::Result<Option<crate::engine::qwen3::prefix_cache::ImageId>, String> {
+    pub(super) fn steer_begin(&mut self, dose: f32, has_media: bool) -> std::result::Result<Option<crate::engine::shared::prefix_cache::ImageId>, String> {
         let Some(rt) = self.steer.as_mut() else {
             return Ok(None);
         };
@@ -1081,7 +1098,7 @@ impl Resident {
 
     /// Writes `lane`'s quantized steering dose to both the plain-round cell and (when drafting)
     /// all `each` drafted-round cells, returning the canonical dose and optional prefix mark.
-    pub(super) fn steer_set_lane(&mut self, lane: usize, dose: f32) -> std::result::Result<(f32, Option<crate::engine::qwen3::prefix_cache::ImageId>), String> {
+    pub(super) fn steer_set_lane(&mut self, lane: usize, dose: f32) -> std::result::Result<(f32, Option<crate::engine::shared::prefix_cache::ImageId>), String> {
         let Some(rt) = &self.steer else {
             return Ok((0.0, None));
         };
@@ -1187,7 +1204,7 @@ impl Resident {
         &mut self,
         reading: Option<usize>,
         vrow: usize,
-    ) -> std::result::Result<(crate::engine::direct_steer::AutoVerdict, Option<crate::engine::qwen3::prefix_cache::ImageId>), String> {
+    ) -> std::result::Result<(crate::engine::direct_steer::AutoVerdict, Option<crate::engine::shared::prefix_cache::ImageId>), String> {
         let row = self.steer_read_prompt_row(vrow)?;
         let rt = self.steer.as_mut().ok_or("Gemma 4 steering runtime missing")?;
         rt.eval_auto_verdict(&mut self.session, 0, reading, &row)
@@ -1201,7 +1218,7 @@ impl Resident {
         lane: usize,
         reading: Option<usize>,
         vrow: usize,
-    ) -> std::result::Result<(crate::engine::direct_steer::AutoVerdict, f32, Option<crate::engine::qwen3::prefix_cache::ImageId>), String> {
+    ) -> std::result::Result<(crate::engine::direct_steer::AutoVerdict, f32, Option<crate::engine::shared::prefix_cache::ImageId>), String> {
         let row = self.steer_read_prompt_row(vrow)?;
         let verdict = {
             let rt = self.steer.as_ref().ok_or("Gemma 4 steering runtime missing")?;
@@ -1365,23 +1382,16 @@ impl Resident {
         if at >= n || n > ctx {
             return Err(format!("row {at} of a {n}-token prompt in a {ctx}-position load").into());
         }
-        let mut nch = Vec::with_capacity(2);
+        let plan = self.progs.as_ref().ok_or("Gemma 4 Direct programs were released")?.schedule;
+        let tiles = submission(plan, at, n, paired, &media.blocks, |c| self.shorter(c, media).is_some())
+            .ok_or("no Gemma 4 prompt tile for an admitted row")?;
+        let done = tiles.last().end;
+        let readout = tiles.readout(n);
+        let short = if tiles.second.is_none() { self.shorter(&tiles.first, media) } else { None };
+        let mut chunks = [0; 2];
         let mut rows = [vec![], vec![]];
         let mut tile_ranges = [(0usize, 0usize); 2];
-        let (mut done, mut row, mut short) = (at, 0, None);
-        while done < n && nch.len() < 2 {
-            // The state at a position prompt reuse may keep is the card's only before a later tile.
-            if !nch.is_empty() && (!paired || position_at(done, &media.blocks, INTERVAL as usize).is_multiple_of(INTERVAL as usize)) {
-                break;
-            }
-            let slot = nch.len();
-            let c = cut(done, n, ctx, &media.blocks);
-            // A shorter tile runs alone: behind a whole one it still ends sooner than two at a time.
-            let fits = self.shorter(&c, media);
-            if slot == 1 && fits.is_some() {
-                break;
-            }
-            short = fits;
+        for (slot, c) in std::iter::once(tiles.first).chain(tiles.second).enumerate() {
             tile_ranges[slot] = (c.start, c.end);
             let flow = self.layout.tile[slot].flow;
             self.put_words(flow.ids, &c.words(ids, &media.spans, self.layout.d.pad))?;
@@ -1392,13 +1402,13 @@ impl Resident {
                 self.put_words(ext, &c.ext(&media.blocks))?;
                 self.ext_set[slot] = both_ways;
             }
-            nch.push((c.end - 1) / CHUNK as usize + 1);
-            row = (c.end - c.start) as u32 - 1;
-            self.put_words(self.layout.sel, &[row])?;
-            done = c.end;
+            chunks[slot] = (c.end - 1) / CHUNK as usize + 1;
+            self.put_words(self.layout.sel, &[c.last_row() as u32])?;
         }
+        let nch = &chunks[..1 + usize::from(tiles.second.is_some())];
         let last = done - 1;
-        if let Some(tail) = self.layout.tail.filter(|_| done == n) {
+        if let (Some(tail), Some((_, row))) = (self.layout.tail, readout) {
+            let row = row as u32;
             // The last row's step reads its own cursor, and its per-layer inputs out of the tile's.
             let sel: Vec<u32> = (0..self.layout.d.n_layers as u32).map(|l| l * short.unwrap_or(TILE) + row).collect();
             self.put_words(tail.sel, &sel)?;
@@ -1410,16 +1420,15 @@ impl Resident {
         let placed = [!rows[0].is_empty(), !rows[1].is_empty()];
         self.place_media(media, &rows, lease)?;
         lease.before_program()?;
-        let units = units(&self.layout.d);
         let Self { session, progs, .. } = &mut *self;
         let pr = progs.as_ref().ok_or("Gemma 4 Direct programs were released")?;
-        let short = short.and_then(|_| pr.short(row + 1, nch[0]));
+        let short = short.and_then(|_| pr.short(tiles.first.last_row() as u32 + 1, nch[0]));
         let mut seq = match short {
-            Some(s) => pr.short_prompt(&units, s, nch[0], placed[0])?,
-            None => pr.prompt(&units, &nch, placed)?,
+            Some(s) => pr.short_prompt(s, nch[0], placed[0])?,
+            None => pr.prompt(nch, placed)?,
         };
-        if done == n {
-            seq.extend(pr.finish(nch.len() - 1, short, last as u32)?);
+        if let Some((slot, _)) = readout {
+            seq.extend(pr.finish(slot, short, last as u32)?);
         }
         crate::engine::direct_trace::run_marked(session, &seq, true, "Gemma 4 prompt")?;
         self.last_prompt_tiles = (tile_ranges, n);
@@ -1784,9 +1793,8 @@ pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, lanes: Option<(u3
         return Err(format!("room for {spare} spare programs, and {}", progs.left).into());
     }
     // whatever spare programs there are, every tile and every step has its programs
-    let units = units(d);
     for nch in 1..=layout.chunks() {
-        progs.prompt(&units, &[nch as usize, nch as usize], [false; 2])?;
+        progs.prompt(&[nch as usize, nch as usize], [false; 2])?;
         let pos = nch * CHUNK - 1;
         progs.finish(1, None, pos)?;
         for s in &progs.short {
@@ -1795,9 +1803,9 @@ pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, lanes: Option<(u3
                 return Err(format!("the tile of {} rows at {nch} chunks", s.rows).into());
             }
             if reaches {
-                progs.short_prompt(&units, s, nch as usize, false)?;
+                progs.short_prompt(s, nch as usize, false)?;
                 if layout.soft.is_some() {
-                    progs.short_prompt(&units, s, nch as usize, true)?;
+                    progs.short_prompt(s, nch as usize, true)?;
                 }
                 progs.finish(0, Some(s), pos)?;
             }
@@ -1893,6 +1901,60 @@ mod tests {
     use super::*;
     use crate::engine::gemma4::spec::dflash::tests::{CFG_12B, CFG_31B};
     use crate::engine::gemma4::tests::{b12, b31, e2b, e4b};
+
+    #[test]
+    fn prompt_plan_matches_the_previous_tile_loop_and_readout() {
+        let (tile, grid, ctx) = (TILE as usize, INTERVAL as usize, 2 * CHUNK as usize);
+        let plan = PromptPlan::new(tile, ctx, true, Tail::Shift);
+        let images = [(400, 280), (1000, 256), (1256, 280), (ctx - 556, 300)];
+        for blocks in [&[][..], &images[..]] {
+            for len in [1, 128, 129, 256, 257, 511, 512, 513, 640, 768, 769, 1023, 1024, 1025,
+                        1536, 4095, 4096, 4097, 4224, 4864, ctx - 1, ctx] {
+                if blocks.iter().any(|&(a, n)| a < len && len < a + n) {
+                    continue;
+                }
+                let blocks = &blocks[..blocks.partition_point(|&(a, _)| a < len)];
+                for paired in [false, true] {
+                    for reach in [0, 1, 2] {
+                        let shorter = |c: &Cut| {
+                            c.end - c.start <= TILE as usize / 2 && c.end <= reach * CHUNK as usize
+                                && c.parts(blocks).is_empty()
+                        };
+                        let mut at = 0;
+                        while at < len {
+                            // Reference the pre-migration stopping rules independently of the plan.
+                            let mut old = Vec::new();
+                            let mut done = at;
+                            while done < len && old.len() < 2 {
+                                if !old.is_empty() && (!paired || position_at(done, blocks, grid).is_multiple_of(grid)) {
+                                    break;
+                                }
+                                let mut end = (done + tile).min(len);
+                                if !blocks.is_empty() {
+                                    end = end.min((done / grid + 1) * grid);
+                                    if let Some(&(a, n)) = blocks.iter().find(|&&(a, n)| a < end && end < a + n) {
+                                        end = if a > done { a } else { (a + n).min(done + tile).min(len) };
+                                    }
+                                }
+                                let c = Cut { start: done.min(ctx - tile), end };
+                                if !old.is_empty() && shorter(&c) {
+                                    break;
+                                }
+                                old.push(c);
+                                done = end;
+                            }
+                            let now = submission(plan, at, len, paired, blocks, shorter).unwrap();
+                            assert_eq!(now.first, old[0]);
+                            assert_eq!(now.second, old.get(1).copied());
+                            let expected = (done == len).then(|| (old.len() - 1, done - old.last().unwrap().start - 1));
+                            assert_eq!(now.readout(len), expected);
+                            at = now.last().end;
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// What a load makes in host memory is asked for before the card is opened: matrices it converts, those it
     /// puts in the order of the lanes, position tables and the drafter.

@@ -68,12 +68,12 @@ const LANES: u64 = 128;
 /// 1e-6 as FP32 bits: the epsilon of every drafter norm.
 const EPSILON: u32 = 0x3586_37bd;
 
-const FOLD_SUM_PIN: [u8; 48] = pin("d1799d9f281433d26f4f3ca1d7ffd7da0f91032c911f2b9246e6165d467d77e7d62e4b8d827ed98b1fab5d6eda828520");
-const NORM_PIN: [u8; 48] = pin("e7cdcda1e4e4f4e10512235a939cd204a83e28a9dbcd7a79ac88aa8305476d0ac884fbb3af7c0db25e74b8e9477c1161");
-const EMBED_PIN: [u8; 48] = pin("f5e4497ecdbf9f854aba49249b7def6875f543492c9fe7e78d2572926c99baae5e7eb730140df400e3a7dccfb1ff794f");
-const DVMAP_PIN: [u8; 48] = pin("8ce60d4fda3cacc86c493f3d6b2db3b58d94dcc0a49296387f9cda7f2e29ca36179bec1f69c4f4ae9f98b77fa4195313");
-const ADD_PIN: [u8; 48] = pin("16d49ab0209ccb98965f7732fd15980c4c6d3b50bc68238f47372f47f5327671f83681b64b889e0bd1d24d9a91d90d3d");
-const MUL_PIN: [u8; 48] = pin("b6aabfe3c9ecaf8ebfa32402c4961d420252ca4c74b1f4ec4b34f5447bd631eb98f8421e606a32b1717f4992d1663cb9");
+const FOLD_SUM_PIN: [u8; 48] = pin("43f10adb1dbcd689ab0b018653a2d2c975a87dc5b838b7732e2f6a32813893b1f9c4e32fe25a30145ea7c68570d8e710");
+const NORM_PIN: [u8; 48] = pin("d46f22fb752ee0366b906115ac661428eb1306a3096ff7f5a2a827c35793b9a598f3f53663fcd2c3f7b9ec4d7ad79a43");
+const EMBED_PIN: [u8; 48] = pin("a01a3b7ab2d3750be3969d2798165eb7f9936c9f76be01bea2cf099f43c3e21c0f72737b40f4da3fd37036fde21e5b8c");
+const DVMAP_PIN: [u8; 48] = pin("a79ccd50df2cdb03e64b310490bd510203be4c3e215b81804da2456bb1ee3d3ac9fbba18a9f5469b2ea1313af6883fff");
+const ADD_PIN: [u8; 48] = pin("4d7d2a3aba6453fc43f828b9bd6ab4fb75de25f9ac725b25d45a888ecdda5459ad2f14c5b25531499be395383ac00b0e");
+const MUL_PIN: [u8; 48] = pin("371c8a069ed7a6388c6950c56e2b59b6272edd948d00ab13c8d6fcf008df6630c14376debb8b3467b78f9107511d6ce8");
 const SILU_PIN: [u8; 48] = pin("22a0fb90dda7325eac362797a87549a84d97bf114720cea60118adac832b741ed73527abc9c6512e73d955ba8887e8e5");
 
 // The SDK takes a plain function pointer. A local constant gives each

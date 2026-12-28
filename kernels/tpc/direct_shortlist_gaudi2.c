@@ -89,62 +89,30 @@ void main(tensor pk, tensor pi, tensor pm, tensor out, int CH)
         int64 chunk_rest = REDUCE_MAX_I(v_i32_sel_eq_i32_b(lane, v_zero, meta_max, v_neg_key), P8, P4, P2, P1);
         int64 nf = REDUCE_MAX_I(v_i32_sel_eq_i32_b(lane, v_one, meta_max, v_zero), P8, P4, P2, P1);
 
-        // Extract global top-64: largest positive order key, lowest global ID on exact key ties.
+        // IDs in an earlier chunk precede every ID in a later one.
+        // A strict comparison in chunk order therefore also picks the
+        // lowest ID on a tie. Retire the last winner during the next scan.
         int64 out_k = v_neg_key;
         int64 out_i = v_neg1;
-        for (int k = 0; k < K_SHORT; ++k) {
-            int64 mv0 = v_neg_key, mv1 = v_neg_key, mv2 = v_neg_key, mv3 = v_neg_key;
-            int c = 0;
-            for (; c + 4 <= ch; c += 4) {
-                mv0 = v_i32_max_b(mv0, PK[c]);
-                mv1 = v_i32_max_b(mv1, PK[c + 1]);
-                mv2 = v_i32_max_b(mv2, PK[c + 2]);
-                mv3 = v_i32_max_b(mv3, PK[c + 3]);
+        int64 previous = v_neg1;
+        int64 tail_k = chunk_rest;
+        for (int k = 0; k <= K_SHORT; ++k) {
+            int64 key = v_neg_key, id = v_max_id;
+#pragma unroll 8
+            for (int c = 0; c < ch; ++c) {
+                const int64 candidate = v_i32_sel_eq_i32_b(PI[c], previous, v_neg_key, PK[c]);
+                PK[c] = candidate;
+                id = v_i32_sel_grt_i32_b(candidate, key, PI[c], id);
+                key = v_i32_max_b(key, candidate);
             }
-            for (; c < ch; ++c) {
-                mv0 = v_i32_max_b(mv0, PK[c]);
-            }
-            int64 mv = v_i32_max_b(v_i32_max_b(mv0, mv1), v_i32_max_b(mv2, mv3));
-            int64 m = REDUCE_MAX_I(mv, P8, P4, P2, P1);
-
-            int64 cm0 = v_max_id, cm1 = v_max_id, cm2 = v_max_id, cm3 = v_max_id;
-            c = 0;
-            for (; c + 4 <= ch; c += 4) {
-                cm0 = v_i32_min_b(cm0, v_i32_sel_eq_i32_b(PK[c], m, PI[c], v_max_id));
-                cm1 = v_i32_min_b(cm1, v_i32_sel_eq_i32_b(PK[c + 1], m, PI[c + 1], v_max_id));
-                cm2 = v_i32_min_b(cm2, v_i32_sel_eq_i32_b(PK[c + 2], m, PI[c + 2], v_max_id));
-                cm3 = v_i32_min_b(cm3, v_i32_sel_eq_i32_b(PK[c + 3], m, PI[c + 3], v_max_id));
-            }
-            for (; c < ch; ++c) {
-                cm0 = v_i32_min_b(cm0, v_i32_sel_eq_i32_b(PK[c], m, PI[c], v_max_id));
-            }
-            int64 cm = v_i32_min_b(v_i32_min_b(cm0, cm1), v_i32_min_b(cm2, cm3));
-            int64 w = REDUCE_MIN_I(cm, P8, P4, P2, P1);
-
-            int64 wk = v_i32_sel_eq_i32_b(m, v_neg_key, v_neg_key, m);
-            int64 wi = v_i32_sel_eq_i32_b(m, v_neg_key, v_neg1, w);
-            int64 vk = (int64)k;
-            out_k = v_i32_sel_eq_i32_b(lane, vk, wk, out_k);
-            out_i = v_i32_sel_eq_i32_b(lane, vk, wi, out_i);
-            for (int u = 0; u < ch; ++u) {
-                PK[u] = v_i32_sel_eq_i32_b(PI[u], wi, v_neg_key, PK[u]);
-            }
+            const int64 m = REDUCE_MAX_I(key, P8, P4, P2, P1);
+            const int64 cm = v_i32_sel_eq_i32_b(key, m, id, v_max_id);
+            const int64 w = REDUCE_MIN_I(cm, P8, P4, P2, P1);
+            previous = v_i32_sel_eq_i32_b(m, v_neg_key, v_neg1, w);
+            out_k = v_i32_sel_eq_i32_b(lane, k, m, out_k);
+            out_i = v_i32_sel_eq_i32_b(lane, k, previous, out_i);
+            tail_k = v_i32_max_b(m, chunk_rest);
         }
-
-        // Exact maximum key among ALL V - 64 unselected elements across all chunks.
-        int64 rem0 = v_neg_key, rem1 = v_neg_key, rem2 = v_neg_key, rem3 = v_neg_key;
-        int c = 0;
-        for (; c + 4 <= ch; c += 4) {
-            rem0 = v_i32_max_b(rem0, PK[c]);
-            rem1 = v_i32_max_b(rem1, PK[c + 1]);
-            rem2 = v_i32_max_b(rem2, PK[c + 2]);
-            rem3 = v_i32_max_b(rem3, PK[c + 3]);
-        }
-        for (; c < ch; ++c) {
-            rem0 = v_i32_max_b(rem0, PK[c]);
-        }
-        int64 rem_v = v_i32_max_b(v_i32_max_b(rem0, rem1), v_i32_max_b(rem2, rem3));
-        int64 tail_k = v_i32_max_b(REDUCE_MAX_I(rem_v, P8, P4, P2, P1), chunk_rest);
 
         // Bijective inverse of sampler::key_of_bits:
         //   if (k & 0x8000) != 0 -> k & 0x7FFF, else (k ^ 0xFFFF) & 0xFFFF.
@@ -217,6 +185,7 @@ void main(tensor logits, tensor pk, tensor pi, tensor pm, int CH, int VB)
         // pack with inverted local index into strictly unique signed int32 sort keys in VLM.
         short128 nf_acc = s_zero;
         int64 m0 = v_neg_code, m1 = v_neg_code;
+#pragma unroll 4
         for (int r = 0; r < ncnt; ++r) {
             int5 xc = {128 * (v0 + r), t, 0, 0, 0};
             bfloat128 xb = v_bf16_ld_tnsr_b(xc, logits);
@@ -245,6 +214,7 @@ void main(tensor logits, tensor pk, tensor pi, tensor pm, int CH, int VB)
             out_w = v_i32_sel_eq_i32_b(lane, (int64)k, w, out_w);
             int64 b0 = v_neg_code, b1 = v_neg_code, b2 = v_neg_code, b3 = v_neg_code;
             int j = 0;
+#pragma unroll 4
             for (; j + 4 <= nvec; j += 4) {
                 int64 c0 = CODE[j], c1 = CODE[j + 1], c2 = CODE[j + 2], c3 = CODE[j + 3];
                 b0 = v_i32_max_b(b0, v_i32_sel_less_i32_b(c0, w, c0, v_neg_code));

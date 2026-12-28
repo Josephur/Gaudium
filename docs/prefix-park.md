@@ -196,6 +196,14 @@ conversations: about three times as many on a model whose state is large beside 
 A position that would itself be the first to leave is only saved when no conversation has to go for it.
 `/props` counts both (`cache_ram.dropped_positions`, `cache_ram.evictions`).
 
+A request waits for a copy no longer than reading the rows again would take, by the reading speed this load
+has measured. Past that the copy is given up, for example on a machine whose processors are all busy. A
+prompt that was on its way to host memory is then read again when it comes back. A prompt that was on its
+way back to the card is read by its request from the first row, and host memory keeps it. The replies are
+the same. No transfer still runs when the request goes on. Copies that no request waits for may take as long
+as they take. `/props` counts the two cases (`cache_ram.saves_given_up`, `cache_ram.restores_given_up`).
+(The Synapse engines stop only copies to host memory.)
+
 The lanes of a load share one store (`engine/lane_reuse.rs`): a prompt that one lane saved comes back
 into the caches of whichever lane its next turn runs in, unless a lane still holds as much of it. They
 save while no lane has work, or when a request takes a lane whose conversation is worth it; the other

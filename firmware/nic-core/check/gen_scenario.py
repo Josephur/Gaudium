@@ -9,7 +9,7 @@ description (nicfw.h and docs), not from its C source: a difference between the 
 
 The scenarios use small shapes (a few heads, short rows) so that every word can be listed; the
 firmware takes its shapes from the request, so the code that runs is the code a card runs.
-`gaudium/src/nic/twin.rs` (the engine's own model of the firmware) is tested against these files.
+`gaudium/card/src/nic/twin.rs` (the engine's own model of the firmware) is tested against these files.
 """
 import random
 import struct

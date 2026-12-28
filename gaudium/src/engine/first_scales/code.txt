@@ -1,0 +1,322 @@
+//! Gaudi 2 FP8 (`fp8_143` = E4M3, bias 7, max finite 240.0, exp 15 = NaN/Inf) & BF16 numerics.
+//!
+//! Per-output-channel symmetric power-of-two weight quantization,
+//! static activation scale tables, and atomic disk cache persistence.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+
+/// Gaudi 2 `fp8_143` maximum finite representable magnitude (`S.1110.111` = 240.0).
+pub const FP8_MAX: f32 = 240.0;
+
+/// Headroom of a calibrated activation scale over the largest magnitude seen.
+pub const ACT_MARGIN: f32 = 2.0;
+
+#[inline]
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// Round-to-nearest-even `f32 -> bf16`.
+#[inline]
+pub fn f32_to_bf16_rne(f: f32) -> u16 {
+    let u = f.to_bits();
+    if (u & 0x7FFF_FFFF) > 0x7F80_0000 {
+        return ((u >> 16) | 0x0040) as u16; // preserve quiet NaN
+    }
+    let rounded = u.wrapping_add(0x7FFF + ((u >> 16) & 1));
+    (rounded >> 16) as u16
+}
+
+/// Round-to-nearest-even `f32 -> Gaudi 2 fp8_143` (E4M3, bias 7, max finite 240.0 = `0x77`).
+/// Magnitudes >= 248.0 saturate to `0x77 | sign`; NaN encodes as `0x7F | sign`.
+#[inline]
+pub fn f32_to_e4m3(f: f32) -> u8 {
+    let sign: u8 = if f.is_sign_negative() { 0x80 } else { 0x00 };
+    let a = f.abs();
+    if a.is_nan() {
+        return 0x7F | sign;
+    }
+    if a >= 248.0 {
+        return 0x77 | sign;
+    }
+    let min_normal = f32::from_bits((127 - 6) << 23); // 2^-6
+    if a < min_normal {
+        let m = (a * 512.0).round_ties_even() as i32;
+        if m >= 8 {
+            return sign | (1 << 3);
+        }
+        return sign | (m as u8);
+    }
+    let bits = a.to_bits();
+    let mut e = ((bits >> 23) as i32) - 127;
+    let frac_bits = bits & 0x007F_FFFF;
+    let frac = (frac_bits as f32) / 8_388_608.0; // in [0, 1)
+    let mut mant = (frac * 8.0).round_ties_even() as i32;
+    if mant == 8 {
+        mant = 0;
+        e += 1;
+    }
+    let be = e + 7;
+    if be > 15 || (be == 15 && mant > 6) {
+        return 0x77 | sign;
+    }
+    sign | ((be as u8) << 3) | (mant as u8)
+}
+
+/// Exact decode of Gaudi 2 `fp8_143` to `f32`.
+#[inline]
+pub fn e4m3_to_f32(v: u8) -> f32 {
+    let s = if (v & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let be = ((v >> 3) & 0x0F) as i32;
+    let mant = (v & 0x07) as f32;
+    if be == 0 {
+        return s * mant * (1.0f32 / 512.0f32); // mant * 2^-9
+    }
+    if be == 15 && (v & 0x07) == 7 {
+        return f32::NAN;
+    }
+    let exp_scale = f32::from_bits(((be - 7 + 127) as u32) << 23);
+    s * (1.0 + mant / 8.0) * exp_scale
+}
+
+#[inline]
+pub fn pow2_ceil(s: f32) -> f32 {
+    2.0f32.powi(s.log2().ceil() as i32)
+}
+
+#[inline]
+pub fn pow2_floor(s: f32) -> f32 {
+    2.0f32.powi(s.log2().floor() as i32)
+}
+
+/// The smallest scale a row (or a matrix) of weights gets, 2^-60: its reciprocal, and its product
+/// with activation scales down to 2^-66, are normal numbers.
+pub const MIN_WEIGHT_SCALE: f32 = f32::from_bits((127 - 60) << 23);
+
+/// `amax / 240`, from which the scale of weights with the largest magnitude `amax` is made; `None`
+/// when they are all zero or too small to count (below 240 * 2^-60, 2e-16). Those keep scale 1,
+/// and their codes are zeros.
+// TODO(rusty-bends-overhaul): every scale of a conversion is a normal number >= MIN_WEIGHT_SCALE.
+#[inline]
+pub fn weight_scale_quotient(amax: f32) -> Option<f32> {
+    let q = amax / FP8_MAX;
+    (q >= MIN_WEIGHT_SCALE && q.is_finite()).then_some(q)
+}
+
+/// Whether `scale` can be what a conversion saved: a file of an earlier version may hold rows with
+/// scale 0, infinity or a tiny number, which no load can use.
+// TODO(rusty-bends-overhaul): an entry with one unusable scale counts as absent for every reader.
+fn usable_scales(scale: &[f32]) -> bool {
+    scale.iter().all(|s| s.is_finite() && *s >= MIN_WEIGHT_SCALE)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RowStats {
+    pub amax_min: f32,
+    pub amax_max: f32,
+    pub log2_mean: f64,
+    pub n_subnormal: usize,
+}
+
+/// Per-output-channel symmetric power-of-two quantization of a BF16 `[n, k]` weight matrix.
+/// Returns `(w8 [n*k], scale [n], stats)` where `scale[row]` is the power-of-two dequant multiplier.
+/// A weight that is infinite or not a number is an error naming its row.
+// TODO(rusty-bends-overhaul): no code of a returned matrix stands for a NaN or an infinity.
+pub fn quantize_rows_bf16(
+    weights_bf16: &[u16],
+    n: usize,
+    k: usize,
+    nthreads: usize,
+) -> Result<(Vec<u8>, Vec<f32>, RowStats), String> {
+    assert_eq!(weights_bf16.len(), n * k);
+    let mut w8 = vec![0u8; n * k];
+    let mut scale = vec![1.0f32; n];
+    if n == 0 || k == 0 {
+        return Ok((w8, scale, RowStats::default()));
+    }
+    let threads = nthreads.clamp(1, n);
+    let mut amaxv = vec![0.0f32; n];
+    let mut sub_counts = vec![0usize; threads];
+
+    let rows_per = n.div_ceil(threads);
+    thread::scope(|s| {
+        let mut w8_rem = w8.as_mut_slice();
+        let mut sc_rem = scale.as_mut_slice();
+        let mut am_rem = amaxv.as_mut_slice();
+        let mut row_start = 0usize;
+        for sub_out in &mut sub_counts {
+            if row_start >= n {
+                break;
+            }
+            let chunk_rows = rows_per.min(n - row_start);
+            let (w8_chunk, w8_rest) = w8_rem.split_at_mut(chunk_rows * k);
+            let (sc_chunk, sc_rest) = sc_rem.split_at_mut(chunk_rows);
+            let (am_chunk, am_rest) = am_rem.split_at_mut(chunk_rows);
+            w8_rem = w8_rest;
+            sc_rem = sc_rest;
+            am_rem = am_rest;
+            let src_chunk = &weights_bf16[row_start * k..(row_start + chunk_rows) * k];
+            row_start += chunk_rows;
+
+            s.spawn(move || {
+                let mut nsub = 0usize;
+                for r in 0..chunk_rows {
+                    let row = &src_chunk[r * k..(r + 1) * k];
+                    // (by the bits: magnitudes order like their bits, infinity and NaN on top)
+                    let amax = bf16_to_f32(row.iter().fold(0, |m, &b| m.max(b & 0x7FFF)));
+                    let sc = weight_scale_quotient(amax).map_or(1.0, pow2_ceil);
+                    sc_chunk[r] = sc;
+                    am_chunk[r] = amax;
+                    let inv = 1.0 / sc;
+                    let dst = &mut w8_chunk[r * k..(r + 1) * k];
+                    for c in 0..k {
+                        let q = f32_to_e4m3(bf16_to_f32(row[c]) * inv);
+                        dst[c] = q;
+                        if (q & 0x78) == 0 && (q & 0x07) != 0 {
+                            nsub += 1;
+                        }
+                    }
+                }
+                *sub_out = nsub;
+            });
+        }
+    });
+
+    if let Some(row) = amaxv.iter().position(|a| !a.is_finite()) {
+        return Err(format!("row {row} of {n} holds an infinite or NaN weight"));
+    }
+
+    let mut amax_min = f32::INFINITY;
+    let mut amax_max = 0.0f32;
+    let mut log2_sum = 0.0f64;
+    for &a in &amaxv {
+        amax_min = amax_min.min(a);
+        amax_max = amax_max.max(a);
+        if a > 0.0 {
+            log2_sum += (a as f64).log2();
+        }
+    }
+    let stats = RowStats {
+        amax_min,
+        amax_max,
+        log2_mean: log2_sum / (n as f64),
+        n_subnormal: sub_counts.into_iter().sum(),
+    };
+    Ok((w8, scale, stats))
+}
+
+/// The scales [`quantize_rows_bf16`] gives a BF16 `[n, k]` matrix of these bytes, without its codes.
+// TODO(rusty-bends-overhaul): row_scales_bf16(w, k) is the second part of quantize_rows_bf16(w, n, k).
+pub fn row_scales_bf16(weights: &[u8], k: usize) -> Vec<f32> {
+    let amax = |row: &[u8]| bf16_to_f32(row.as_chunks::<2>().0.iter().fold(0, |m, &b| m.max(u16::from_le_bytes(b) & 0x7FFF)));
+    weights.chunks_exact(2 * k).map(|row| weight_scale_quotient(amax(row)).map_or(1.0, pow2_ceil)).collect()
+}
+
+/// Static per-site activation scale entry (`<site> <k> <amax> <rms>`, `cs = 2^k`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ActScale {
+    pub k: i32,
+    pub amax: f32,
+    pub rms: f32,
+}
+
+impl ActScale {
+    pub fn cs(self) -> f32 {
+        2.0f32.powi(self.k)
+    }
+
+    pub fn sa(self) -> f32 {
+        2.0f32.powi(-self.k)
+    }
+
+    pub fn compute_k(amax: f32, margin: f32) -> i32 {
+        if amax.is_nan() || amax <= 0.0 {
+            return 0;
+        }
+        (FP8_MAX / (amax * margin)).log2().floor() as i32
+    }
+}
+
+/// The line of a calibration table that says how its texts were framed. Readers that do not know
+/// it skip it.
+const TEXTS: &str = "# texts: ";
+
+/// The mark of a table measured on requests a server took.
+pub const LIVE_REQUESTS: &str = "live requests";
+
+/// What the table says about its texts.
+pub fn texts_of(table: &str) -> Option<&str> {
+    table.lines().find_map(|l| l.strip_prefix(TEXTS)).map(str::trim)
+}
+
+/// The line that says how a table's texts were framed, without its line end.
+pub fn texts_line(framing: &str) -> String {
+    format!("{TEXTS}{framing}")
+}
+
+/// Says once per table that it does not state how its texts were framed. Such a table may come
+/// from texts without the begin token and the turn markers, which carry a model's largest
+/// activations, so its scales can clip on them. It is used all the same.
+pub fn note_unmarked_table(path: &Path, table: &str) {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    if texts_of(table).is_none() && SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned()) {
+        eprintln!(
+            "[calibration] {}: the table does not say how its texts were framed; if they had no begin token or turn markers, its scales can clip on them (calibrate again to be sure)",
+            path.display()
+        );
+    }
+}
+
+/// Stands in the place of the scale of a site whose matrices stay in BF16: the calibration writes
+/// it for a feed-forward block whose usual values FP8 cannot hold beside its largest one, and
+/// [`keep_sites_in_bf16`] for any other. A reader that does not know the word skips the line and
+/// then misses the site.
+const KEPT: &str = "bf16";
+
+/// The scales of a calibration table. A table that keeps a site in BF16 is an error: only
+/// [`load_act_sites`] says which.
+// TODO(rusty-bends-overhaul): no engine runs a site in FP8 that its table keeps in BF16.
+pub fn load_act_scales(path: &Path) -> io::Result<BTreeMap<String, ActScale>> {
+    let (scales, kept) = load_act_sites(path)?;
+    match kept.first() {
+        None => Ok(scales),
+        Some(site) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the table keeps the matrices of {} sites in BF16 ({site} first), which this engine cannot do", kept.len()),
+        )),
+    }
+}
+
+/// The scales of a calibration table and the sites it keeps in BF16.
+pub fn load_act_sites(path: &Path) -> io::Result<(BTreeMap<String, ActScale>, BTreeSet<String>)> {
+    let text = fs::read_to_string(path)?;
+    note_unmarked_table(path, &text);
+    let (mut map, mut kept) = (BTreeMap::new(), BTreeSet::new());
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(site), Some(k), Some(amax), Some(rms)) =
+            (it.next(), it.next(), it.next(), it.next())
+        else {
+            continue;
+        };
+        let (Ok(amax), Ok(rms)) = (amax.parse::<f32>(), rms.parse::<f32>()) else {
+            continue;
+        };
+        if k == KEPT {
+            kept.insert(site.to_owned());
+            map.insert(site.to_owned(), ActScale { k: ActScale::compute_k(amax, ACT_MARGIN), amax, rms });
+        } else if let Ok(k) = k.parse::<i32>() {
+            map.insert(site.to_owned(), ActScale { k, amax, rms });
+        }
+    }
+    Ok((map, kept))
+}
+
+/// Writes a table; `framing` says how the texts it was measured on were framed, `kept` which sites
+/// stay in BF16.
+pub fn store_act_scales(path: &Path, scales: &BTreeMap<String, ActSca

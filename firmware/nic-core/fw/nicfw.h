@@ -15,7 +15,7 @@
  * fills before a request, and a result area the core fills before it acknowledges.
  * DCCM word 0 is the runtime's canary (never written by the image); word 1 mirrors the heartbeat.
  *
- * `gaudium/src/nic/layout.rs` holds the same numbers; a test there reads this file and fails on
+ * `gaudium/card/src/nic/layout.rs` holds the same numbers; a test there reads this file and fails on
  * any difference.
  */
 #ifndef GAUDIUM_NICFW_H

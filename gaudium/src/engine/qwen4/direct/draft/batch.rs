@@ -18,8 +18,9 @@ use super::{
     Matrix, Operand, Product, Region, Result, FOLD_SUM, TPC_TENSORS, WIDTHS,
 };
 use crate::engine::lm_head::{self, LmHeadPrecision};
-use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
-use crate::engine::qwen3::spec::dspine::StepSlot;
+use crate::engine::shared::drafts::dflash2;
+use crate::engine::shared::drafts::dflash2::DFlash2Cfg;
+use crate::engine::shared::drafts::dspine::StepSlot;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, NodeId, TensorId, TensorView};

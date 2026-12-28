@@ -1,0 +1,290 @@
+//! NemoChonk (Mistral 5) `params.json` parser and validator with proven layer bounds.
+//!
+//! All entrypoints are `extern "C"` with no `requires`: every argument and buffer bound is checked
+//! inside Rattle. Geometry and format validation stay isolated from chat/text modules.
+#![dialect(Rust)]
+
+mod fields;
+mod pattern;
+mod sections;
+
+use crate::json::{parse, Node, Parsed, Tree};
+use fields::{CTX_PARAMS, NC_ERR_MAX_LAYERS, NC_ERR_NEED_ROOM, NC_ERR_POS_U64, NC_OK};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NcBlock {
+    pub block_idx: usize,
+    pub mixer_sublayer_idx: usize,
+    pub ffn_sublayer_idx: usize,
+    pub has_ffn_sublayer: bool,
+    pub mixer: u8,
+    pub ffn: u8,
+    pub dsa_sharing: u8,
+    pub indexer_source_block: usize,
+    pub has_indexer_source: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NcGdp {
+    pub n_qk_heads: u64,
+    pub n_v_heads: u64,
+    pub qk_head_dim: u64,
+    pub v_head_dim: u64,
+    pub conv_kernel_size: u64,
+    pub num_householder: u64,
+    pub has_decay_lower_bound: bool,
+    pub decay_lower_bound: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NcDsa {
+    pub topk: u64,
+    pub n_heads: u64,
+    pub head_dim: u64,
+    pub norm_eps: f64,
+    pub fp8_indexer: bool,
+    pub fp8_kv_cache: bool,
+    pub has_sharing: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NcMoe {
+    pub num_experts: u64,
+    pub num_experts_per_tok: u64,
+    pub num_shared_experts: u64,
+    pub expert_hidden_dim: u64,
+    pub expert_latent_dim: u64,
+    pub routed_scale: f64,
+    pub router_bias_space: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NcWideResidual {
+    pub num_residuals: u64,
+    pub write_init_scale: f64,
+    pub retention_init: f64,
+    pub max_forget: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NcQuant {
+    pub quantize_attn_projections: bool,
+    pub quantize_indexer_q_projection: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NcVision {
+    pub image_token_id: u32,
+    pub image_break_token_id: u32,
+    pub image_end_token_id: u32,
+    pub hidden_size: u64,
+    pub intermediate_size: u64,
+    pub num_hidden_layers: u64,
+    pub num_attention_heads: u64,
+    pub image_size: u64,
+    pub max_image_size: u64,
+    pub patch_size: u64,
+    pub spatial_merge_size: u64,
+    pub rope_theta: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NcMtp {
+    pub n_layers: u64,
+    pub depth: u64,
+    pub shortcut_moe: bool,
+    pub dsa: NcDsa,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NcErr {
+    pub code: u8,
+    pub ctx: u8,
+    pub key: u8,
+    pub sym: u8,
+    pub node: Node,
+    pub node_idx: usize,
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub f: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NcParams {
+    pub parsed: Parsed,
+    pub err: NcErr,
+    pub dim: u64,
+    pub n_layers: u64,
+    pub n_blocks: usize,
+    pub n_sharing: usize,
+    pub head_dim: u64,
+    pub hidden_dim: u64,
+    pub n_heads: u64,
+    pub n_kv_heads: u64,
+    pub rope_theta: f64,
+    pub norm_eps: f64,
+    pub vocab_size: u64,
+    pub max_position_embeddings: u64,
+    pub squared_relu_tanh_clamp_scale: f64,
+    pub unemb_logits_in_fp32: bool,
+    pub hybrid_layer_pattern: Node,
+    pub gdp: NcGdp,
+    pub dsa: NcDsa,
+    pub moe: NcMoe,
+    pub wide_residual: NcWideResidual,
+    pub has_quantization: bool,
+    pub quantization: NcQuant,
+    pub has_vision: bool,
+    pub vision: NcVision,
+    pub has_mtp: bool,
+    pub mtp: NcMtp,
+}
+
+/// Validates a layer count is at least 1 and at most `max_layers`.
+// TODO(rusty-bends-overhaul): prove every accepted trunk, vision, and MTP layer count satisfies 1 <= n <= max_layers.
+#[inline(always)]
+pub(super) fn check_layers(n: u64, max_layers: u64) -> Result<u64, u8>
+    ensures bounded { (v : ℕ) → result ≡ Ok v → (1 ≤ v) × (v ≤ max_layers) }
+{
+    if n == 0 {
+        return Err(NC_ERR_POS_U64);
+    }
+    if n > max_layers {
+        return Err(NC_ERR_MAX_LAYERS);
+    }
+    Ok(n)
+}
+
+#[inline(always)]
+fn set_err(out: &mut NcParams, e: NcErr)
+    ensures nonzero { out.new.err.code ≢ 0 }
+{
+    out.err = e;
+    if out.err.code == 0 {
+        out.err.code = 1;
+    }
+}
+
+fn read_nemochonk(
+    t: &Tree,
+    max_layers: u64,
+    sharing_out: &mut [u8],
+    blocks_out: &mut [NcBlock],
+    out: &mut NcParams,
+)
+    ensures layers_bounded {
+        out.new.err.code ≡ 0 →
+            (1 ≤ out.new.n_layers)
+          × (out.new.n_layers ≤ max_layers)
+          × (out.new.n_blocks ≤ max_layers)
+          × (out.new.has_vision ≡ true → (1 ≤ out.new.vision.num_hidden_layers) × (out.new.vision.num_hidden_layers ≤ max_layers))
+          × (out.new.has_mtp ≡ true → (1 ≤ out.new.mtp.n_layers) × (out.new.mtp.n_layers ≤ max_layers))
+    }
+{
+    use crate::json::NOWHERE;
+    use fields::*;
+    use pattern::*;
+    out.has_quantization = false;
+    out.has_vision = false;
+    out.has_mtp = false;
+    let mut s = [NOWHERE; 37];
+    if let Err(e) = scan_object(t, 0, CTX_PARAMS, PARAMS_KEYS, &mut s) { set_err(out, e); return; }
+    let dim = match nc_req_pos_u64(t, &s, 0, CTX_PARAMS) { Ok(v) => v, Err(e) => { set_err(out, e); return; } };
+    let mut n_layers = 0u64;
+    let mut e = nc_err(NC_ERR_NEED_ROOM, CTX_PARAMS, 0);
+    if !nc_req_layers_into(t, &s, 1, CTX_PARAMS, max_layers, &mut n_layers, &mut e) { set_err(out, e); return; }
+    let sc = match parse_nc_scalars_after_layers(t, &s) { Ok(v) => v, Err(e) => { set_err(out, e); return; } };
+    let mut n_sharing = 0usize;
+    let body = match parse_nc_body_sections(t, &s, n_layers, sharing_out, &mut n_sharing) {
+        Ok(v) => v,
+        Err(e) => { set_err(out, e); return; }
+    };
+    let mut has_vision = false;
+    let mut vision = out.vision;
+    if !parse_nc_opt_vision_into(t, s[26], max_layers, &mut has_vision, &mut vision, &mut e) { set_err(out, e); return; }
+    let mut has_mtp = false;
+    let mut mtp = out.mtp;
+    if !parse_nc_opt_mtp_into(t, s[27], max_layers, &mut has_mtp, &mut mtp, &mut e) { set_err(out, e); return; }
+    out.n_sharing = n_sharing;
+    let mut n_blocks = 0usize;
+    if !parse_nc_hybrid_pattern_into(
+        t.bytes(sc.hybrid_layer_pattern), n_layers, body.dsa.has_sharing, sharing_out, blocks_out, &mut n_blocks, &mut e,
+    ) {
+        set_err(out, e);
+        return;
+    }
+    out.n_blocks = n_blocks;
+    if let Err(e) = check_nc_room(body.dsa.has_sharing, n_sharing, sharing_out.len(), n_blocks, blocks_out.len()) {
+        set_err(out, e);
+        return;
+    }
+
+    out.has_quantization = body.has_quantization;
+    out.quantization = body.quantization;
+    out.has_vision = has_vision;
+    out.vision = vision;
+    out.has_mtp = has_mtp;
+    out.mtp = mtp;
+    out.dim = dim;
+    out.n_layers = n_layers;
+    out.head_dim = sc.head_dim;
+    out.hidden_dim = sc.hidden_dim;
+    out.n_heads = sc.n_heads;
+    out.n_kv_heads = sc.n_kv_heads;
+    out.rope_theta = sc.rope_theta;
+    out.norm_eps = sc.norm_eps;
+    out.vocab_size = sc.vocab_size;
+    out.max_position_embeddings = sc.max_position_embeddings;
+    out.squared_relu_tanh_clamp_scale = sc.squared_relu_tanh_clamp_scale;
+    out.unemb_logits_in_fp32 = sc.unemb_logits_in_fp32;
+    out.hybrid_layer_pattern = sc.hybrid_layer_pattern;
+    out.gdp = body.gdp;
+    out.dsa = body.dsa;
+    out.moe = body.moe;
+    out.wide_residual = body.wide_residual;
+    out.err.code = NC_OK;
+}
+
+/// Parses and validates NemoChonk `params.json` with proven layer bounds against `max_layers`.
+// TODO(rusty-bends-overhaul): prove `gr_nemochonk_params` never panics and bounds trunk, vision, and MTP layers by `max_layers`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_nemochonk_params(
+    b: &[u8],
+    utf8: bool,
+    max_layers: u64,
+    nodes: &mut [Node],
+    text: &mut [u8],
+    sharing_out: &mut [u8],
+    blocks_out: &mut [NcBlock],
+    out: &mut NcParams,
+)
+    ensures layers_bounded {
+        (out.new.parsed.wrong.code ≡ 0) × (out.new.err.code ≡ 0) →
+            (1 ≤ out.new.n_layers)
+          × (out.new.n_layers ≤ max_layers)
+          × (out.new.n_blocks ≤ max_layers)
+          × (out.new.has_vision ≡ true → (1 ≤ out.new.vision.num_hidden_layers) × (out.new.vision.num_hidden_layers ≤ max_layers))
+          × (out.new.has_mtp ≡ true → (1 ≤ out.new.mtp.n_layers) × (out.new.mtp.n_layers ≤ max_layers))
+    }
+{
+    out.err = fields::nc_err(NC_ERR_NEED_ROOM, CTX_PARAMS, 0);
+    out.parsed = parse(b, utf8, &mut *nodes, &mut *text);
+    if out.parsed.wrong.code != 0 {
+        return;
+    }
+    let (Some(nodes), Some(text)) = (nodes.get(..out.parsed.n_nodes), text.get(..out.parsed.n_text)) else {
+        return;
+    };
+    read_nemochonk(&Tree { input: b, text, nodes }, max_layers, sharing_out, blocks_out, out);
+}

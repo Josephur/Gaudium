@@ -186,7 +186,7 @@ impl Proposals {
 }
 
 pub(super) struct Load {
-    pub remote: Option<Arc<crate::engine::qwen4::direct::worker::Remote>>,
+    pub remote: Option<Arc<crate::engine::shared::worker_remote::Remote>>,
     pub cfg: EngineConfig,
     pub proposals: Proposals,
     pub model: ModelSpec,
@@ -201,6 +201,8 @@ pub(super) struct Load {
     pub calib: Option<Calibration>,
     /// Loaded steering plan (when `--steer` is configured).
     pub steer: Option<crate::engine::direct_steer::SteerPlan>,
+    /// The cards that read prompts together, if this is one of them.
+    pub group: Option<crate::engine::multi_card::relay::Group>,
 }
 
 pub(super) struct Prepared {
@@ -930,7 +932,7 @@ pub(crate) fn load_with_transport(
     h6: &Path,
     nic: Option<&Path>,
     images: bool,
-    remote: Option<Arc<crate::engine::qwen4::direct::worker::Remote>>,
+    remote: Option<Arc<crate::engine::shared::worker_remote::Remote>>,
 ) -> Reply<Box<dyn GenEngine>> {
     if cfg.lanes != 1 {
         return Err("this Direct Qwen3 owner runs one lane".into());
@@ -959,10 +961,16 @@ pub(crate) fn load_with_transport(
     if cfg.verbose && !model.bf16_sites.is_empty() {
         eprintln!("[gaudium] Direct Qwen3: the feed-forward blocks of {:?} stay in BF16, as the activation table says", model.bf16_sites);
     }
+    let group = crate::engine::multi_card::relay::Group::of_environment().map_err(|e| e.to_string())?;
+    if let Some(group) = &group {
+        let not_yet = [(seed, "a DFusion seed"), (nic.is_some(), "readouts"), (steer.is_some(), "steering"), (calib.is_some(), "a calibration"), (model.is_embedding, "embeddings")];
+        group.check(&not_yet).map_err(|e| e.to_string())?;
+    }
     let load = Load {
         remote,
         calib: calib.clone(),
         steer: steer_plan.clone(),
+        group,
         cfg: cfg.clone(),
         proposals: source,
         model: model.clone(),
@@ -1033,6 +1041,7 @@ pub(super) fn serve_lanes(
         remote: None,
         calib: None,
         steer,
+        group: None,
         proposals,
         model,
         vision: vision(&cfg)?,
@@ -1289,7 +1298,7 @@ impl GenEngine for Engine {
                 None => (None, crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None }, None),
             }
         };
-        crate::engine::qwen4::direct::validate_sampler(p)?;
+        crate::engine::shared::sampling::validate_sampler(p)?;
         // a request that fits the model's own context keeps its own positions, also on a longer
         // load; its reply and verify windows stay inside the context of the form it takes
         let (positions, ctx) = self.rope.choose(prompt.len() as u64, p.max_new, self.max_ctx);

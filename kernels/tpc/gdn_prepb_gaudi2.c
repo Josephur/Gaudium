@@ -7,33 +7,15 @@
 //  with -DPREPB_JOINT: the operands of gdn_chunks_gaudi2.c, k and q on the grid of gdn_grid.h. out0 kq f32 {128, 2 C, 48, NCH}, the k rows of
 //  a chunk, then its q rows; out1 kqh {128, 2 C, 16, NCH}, the same per key head; out2 kh {128, C, 16, NCH}, its k rows alone.
 //  with -DPREPB_KH: out0 q f32 {128, C, 16, NCH} (once per key head), out1 k16 f32 {128, C, 16, NCH}, out2 k f32 {128, C, 48, NCH}.
-// Schedule: the rows of one block in a box form one segment, worked PB_G rows at a time with all loads first and all stores last, so
-// the PB_G reduction / rsqrt chains overlap. A segment that does not end on a group boundary ends with one group that overlaps the
-// previous one (it recomputes and rewrites the same bytes for its first rows), so only segments shorter than PB_G run row by row.
+// Each full group of 16 consecutive rows shares one reciprocal square root.
+// The last short group uses the original single-row reduction.
 #ifdef PREPB_JOINT
 #include "gdn_grid.h"
 #define UNIT(y, r) grid_product(y, r)
 #else
 #define UNIT(y, r) ((y) * (r))
 #endif
-#ifndef PB_G
-#define PB_G 6
-#endif
-#define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
-#define MOVDG_ALL(a, s0, s1, s2, s3, inc) v_f32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (inc))
-#define REDUCE64(a, P8, P4, P2, P1) ({ float64 _a = (a); float64 _r; \
-    _r = MOVDG_ALL(_a, 1, 2, 3, 0, _a); _a = _a + _r; _r = MOVDG_ALL(_a, 2, 3, 0, 1, _a); _a = _a + _r; \
-    _a = _a + v_f32_shuffle_b(_a, P8, 0, _a); _a = _a + v_f32_shuffle_b(_a, P4, 0, _a); \
-    _a = _a + v_f32_shuffle_b(_a, P2, 0, _a); _a = _a + v_f32_shuffle_b(_a, P1, 0, _a); _a; })
-// Same reduction with the income of each lane move taken from a value that is dead at that point (every lane is written, so the
-// income never reaches the result): no register copy per move.
-#define REDUCE64B(a, P8, P4, P2, P1, inc0) ({ float64 _a = (a); float64 _r, _s; \
-    _r = MOVDG_ALL(_a, 1, 2, 3, 0, (inc0)); _a = _a + _r; _r = MOVDG_ALL(_a, 2, 3, 0, 1, _r); _a = _a + _r; \
-    _s = v_f32_shuffle_b(_a, P8, 0, _r); _a = _a + _s; _s = v_f32_shuffle_b(_a, P4, 0, _s); _a = _a + _s; \
-    _s = v_f32_shuffle_b(_a, P2, 0, _s); _a = _a + _s; _s = v_f32_shuffle_b(_a, P1, 0, _s); _a = _a + _s; _a; })
-static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsigned char)s; return ((src & 7) | ((src >> 3) << 5)) | 0x80; }
-
-#define REDUCE_ROW(A, B, SS) const float64 sqb_ = (B) * (B); const float64 SS = REDUCE64B((A) * (A) + sqb_, P8, P4, P2, P1, sqb_);
+#include "gdn_norm_rows.h"
 
 // One normalized row (halves VA, VB) of key head `head` at chunk row tr of chunk tc. The plain build stores it into every
 // value head of the key head (GDN_REP copies). The per-key-head build (-DPREPB_KH) stores q once into q {128, C, GDN_HK, NCH},
@@ -67,37 +49,27 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
             }
 #endif
 
-// PB_G rows t..t+PB_G-1 of block j into TENS (q or k), with the q scale when QS; rows go to chunk row tr of chunk tc onward
-#define GROUP(TENS, QS)                                                                                                             \
-    {                                                                                                                               \
-        float64 ya[PB_G], yb[PB_G];                                                                                                 \
-        _Pragma("unroll") for (int r = 0; r < PB_G; ++r) {                                                                          \
-            int5 yc = {0, t + r, j, 0, 0};                                                                                          \
-            ya[r] = v_f32_ld_tnsr_b(yc, y); yc[0] = 64; yb[r] = v_f32_ld_tnsr_b(yc, y);                                             \
-        }                                                                                                                           \
-        _Pragma("unroll") for (int r = 0; r < PB_G; ++r) {                                                                          \
-            REDUCE_ROW(ya[r], yb[r], ss)                                                                                            \
-            float64 rs = v_rsqrt_f32(ss + eps);                                                                                     \
-            if (QS) rs = rs * qscale;                                                                                               \
-            ya[r] = UNIT(ya[r], rs); yb[r] = UNIT(yb[r], rs);                                                                   \
-        }                                                                                                                           \
-        _Pragma("unroll") for (int r = 0; r < PB_G; ++r) {                                                                          \
-            STORE_ROW(TENS, QS, ya[r], yb[r])                                                                                       \
-            ++tr; if (tr == CH) { tr = 0; ++tc; }                                                                                   \
-        }                                                                                                                           \
-    }
-
-// rows [t0, t1) of block j: whole groups, then (segments of at least PB_G rows) one more group ending at t1 that recomputes and
-// rewrites the same values for its first rows, else (short segments) one row at a time
+// The reduction tree stores row r in its bit-reversed lane. Load the inputs
+// again when writing the output to keep both halves out of the reduction's live set.
 #define SEGMENT(TENS, QS)                                                                                                           \
     {                                                                                                                               \
         int tr = t0 % CH, tc = t0 / CH;                                                                                             \
         int t = t0;                                                                                                                 \
-        _Pragma("unroll 1") for (; t + PB_G <= t1; t += PB_G) GROUP(TENS, QS)                                                       \
-        if (t < t1 && t1 - t0 >= PB_G) {                                                                                            \
-            t = t1 - PB_G; tr = t % CH; tc = t / CH;                                                                                \
-            GROUP(TENS, QS)                                                                                                         \
-            t = t1;                                                                                                                 \
+        const uint64 lane = read_lane_id_4b_b();                                                                                    \
+        _Pragma("unroll 1") for (; t + 16 <= t1; t += 16) {                                                                         \
+            const float64 ss = tree16(y, t, j, 0, lane & 8, lane & 4, lane & 2, lane & 1, P8, P4, P2, P1);                          \
+            float64 inv = v_rsqrt_f32(ss + eps);                                                                                    \
+            if (QS) inv = inv * qscale;                                                                                             \
+            _Pragma("unroll 16") for (int r = 0; r < 16; ++r) {                                                                     \
+                const int src = ((r & 1) << 3) | ((r & 2) << 1) | ((r & 4) >> 1) | ((r & 8) >> 3);                                  \
+                const float64 rs = v_f32_shuffle_b(inv, bcast_pat(src), 0, inv);                                                    \
+                int5 yc = {0, t + r, j, 0, 0};                                                                                      \
+                const float64 ya = UNIT(v_f32_ld_tnsr_b(yc, y), rs);                                                                \
+                yc[0] = 64;                                                                                                         \
+                const float64 yb = UNIT(v_f32_ld_tnsr_b(yc, y), rs);                                                                \
+                STORE_ROW(TENS, QS, ya, yb)                                                                                         \
+                ++tr; if (tr == CH) { tr = 0; ++tc; }                                                                               \
+            }                                                                                                                       \
         }                                                                                                                           \
         _Pragma("unroll 1") for (; t < t1; ++t) {                                                                                   \
             int5 yc = {0, t, j, 0, 0};                                                                                              \

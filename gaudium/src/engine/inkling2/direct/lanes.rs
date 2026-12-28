@@ -35,8 +35,8 @@ use crate::engine::inkling2::IkDims;
 use crate::engine::insight::direct::lanes::{LaneEvent, StepPlanes};
 use crate::engine::lane_media::{Fault, LaneImages};
 use crate::engine::lane_reuse::{Kept, Shelves};
-use crate::engine::qwen3::prefix_cache::{ImageId, PrefixStats};
-use crate::engine::qwen3::spec::WidthPolicy;
+use crate::engine::shared::prefix_cache::{ImageId, PrefixStats};
+use crate::engine::shared::spec::WidthPolicy;
 use crate::engine::{EngineConfig, GenParams};
 use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 use g2cf_exec::arena::Span;
@@ -824,14 +824,28 @@ mod tests {
     /// whole, each byte once, between places that share none.
     #[test]
     fn the_staging_moves_every_buffer_of_a_lane_once() {
-        let keep = LaneKeep { slots: 2, shelves: 1, rows: 2 * IK_CHUNK };
+        // Two shelves after ten slots exercise numeric position order across kept9 and kept10.
+        let keep = LaneKeep { slots: 5, shelves: 2, rows: IK_CHUNK + 1 };
         let (d, p, at, within) = laid(2, keep);
         let held = |place: Option<Place>, of: &[Class]| -> u64 { p.buffers.iter().filter(|(n, _)| plan::of(n).0 == place && of.contains(&plan::class(&d, n))).map(|(_, &b)| b).sum() };
+        let state = held(None, &[Class::Ring]);
+        assert_eq!(p.kept, 12 * state);
+        // Each shelf holds two of four chunks of every cache.
+        assert_eq!(p.park, held(None, &[Class::Cache]));
         let mut seen: Vec<Span> = vec![];
-        for (place, chunks) in [(Place::Lane(0), 4), (Place::Lane(1), 4), (Place::Shelf(0), 2)] {
+        for (place, chunks) in [(Place::Lane(0), 4), (Place::Lane(1), 4), (Place::Shelf(0), 2), (Place::Shelf(1), 2)] {
             let s = stage_pairs(&d, &p, &at, within, place).unwrap();
             assert_eq!((s.chunks.len(), s.save == s.load), (chunks, true));
             assert!(s.save.iter().chain(&s.chunks).flatten().all(|(a, b)| a.bytes() == b.bytes()));
+            for name in p.buffers.keys().filter(|n| plan::of(n).0.is_none() && plan::class(&d, n) == Class::Cache) {
+                let (src, dst) = (at[name], at[&place.name(name)]);
+                let bytes = src.bytes() / 4;
+                assert_eq!(dst.bytes(), chunks as u64 * bytes);
+                for (i, pairs) in s.chunks.iter().enumerate() {
+                    let chunk = |span: Span| span.subspan(i as u64 * bytes, bytes).unwrap();
+                    assert!(pairs.contains(&(chunk(src), chunk(dst))), "{place:?} {name} chunk {i}");
+                }
+            }
             let to: Vec<Span> = s.save.iter().chain(&s.chunks).flatten().map(|p| p.1).collect();
             let carry = p.buffers.get(&place.name(CARRY)).copied().unwrap_or(0);
             assert_eq!(to.iter().map(|s| s.bytes()).sum::<u64>(), held(Some(place), &[Class::Cache, Class::Ring, Class::Park]) + carry);
@@ -840,20 +854,33 @@ mod tests {
             assert!(s.pages().unwrap() < 160);
         }
         let kept = kept_pairs(&d, &p, &at, within).unwrap();
-        assert_eq!(kept.len(), 5);
+        assert_eq!(kept.len(), 12);
         // Host memory takes a lane's rows and positions, the drafter's among them, and a file takes them from there.
         for lane in 0..2u64 {
             let s = reuse::state(&d, &p, &at, Some(Place::Lane(lane as usize)), within).unwrap();
-            let rows = || s.lane_rows(&[0, 1].map(|i| at[&kept_name(lane * keep.slots + i)])).unwrap();
-            assert_eq!(rows().slots[0].iter().map(|s| s.bytes()).sum::<u64>(), held(None, &[Class::Ring]));
+            let slots: Vec<_> = (0..keep.slots).map(|i| at[&kept_name(lane * keep.slots + i)]).collect();
+            let rows = || s.lane_rows(&slots).unwrap();
+            assert!(rows().slots.iter().all(|slot| slot.iter().map(|s| s.bytes()).sum::<u64>() == state));
             s.contents_of(rows()).unwrap().check_lane(&rows(), s.every, s.every).unwrap();
         }
-        for k in &kept {
-            assert_eq!(k.iter().map(|x| x.0.bytes()).sum::<u64>(), held(None, &[Class::Ring]));
+        for (i, k) in kept.iter().enumerate() {
+            let dst = at[&kept_name(i as u64)];
+            assert_eq!(dst.bytes(), state);
+            assert_eq!(k.iter().map(|x| x.0.bytes()).sum::<u64>(), state);
+            assert!(k.iter().all(|(_, s)| dst.address() <= s.address() && s.address() + s.bytes() <= dst.address() + dst.bytes()));
             seen.extend(k.iter().map(|x| x.1));
         }
         seen.sort_by_key(|s| s.address());
         assert!(seen.windows(2).all(|w| w[0].address() + w[0].bytes() <= w[1].address()));
+    }
+
+    #[test]
+    fn invalid_retention_sizes_fail_before_reserving_positions() {
+        let d = drafting(true);
+        for keep in [LaneKeep { slots: u64::MAX, ..Default::default() }, LaneKeep { slots: 1, shelves: 1, rows: u64::MAX }] {
+            let err = plan::build_lanes(&d, 4 * IK_CHUNK, MAX_TILE, 2, keep).unwrap_err();
+            assert!(err.contains("prefix retention"), "{err}");
+        }
     }
 
     /// Steered shared steps find `steer_in`, `steer_dir`, `steer_dose`, and `A{sl}_out` in the

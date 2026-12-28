@@ -92,6 +92,17 @@ fn pick_bucket(buckets: &[u64], total_tokens: usize) -> Result<u64, String> {
         .ok_or_else(|| format!("packed batch size {total_tokens} exceeds max bucket"))
 }
 
+/// The rows a text of `len` tokens takes in a shared tile of `cap` rows, so that its vector has the bits it has
+/// alone: the next power of two, or beyond 128 whole pieces of 128. In a tile the longest texts come first, so
+/// every text starts at a multiple of its own size (or of 128). The sums over its keys are grouped by key: 64
+/// lanes that a reduction adds in pairs of 1, 2, 4, 8, 16 and 32 apart, two such vectors interleaved for the
+/// matrix engines, and pieces of 128. From such a start each group holds the keys it holds in a text alone.
+// TODO(rusty-bends-overhaul): slots of falling size lie at multiples of their size, none is shorter than its text.
+pub(crate) fn slot(len: usize, cap: usize) -> usize {
+    let whole = if len <= 128 { len.next_power_of_two().max(8) } else { len.next_multiple_of(128) };
+    whole.min(cap.max(len))
+}
+
 /// First-Fit Decreasing (FFD) bin packing of sequence indices `[0..lengths.len()]` with `len <= cap`.
 ///
 /// Sequences exceeding `cap` are skipped here (handled by long-sequence chunked prefill).
@@ -471,8 +482,11 @@ pub(crate) fn check_inputs(inputs: &[Vec<i32>], opts: &EmbedOpts, vocab: u64, hi
 /// What a request that was stopped before its last launch answers.
 pub(crate) const CANCELLED: &str = "embedding request cancelled";
 
+/// The inputs of a tile of `b` rows with these texts, one behind the other, each on `rows(its length)` rows.
+/// Returns the rows of every text.
 pub(crate) fn fill_packed_metadata(
     seqs: &[&[i32]],
+    rows: impl Fn(usize) -> usize,
     b: usize,
     ids_out: &mut [u8],
     pos_out: &mut [u8],
@@ -481,6 +495,11 @@ pub(crate) fn fill_packed_metadata(
     ids_out.fill(0);
     pos_out.fill(0);
     bounds_out.fill(0);
+    // Padding rows must still have a non-empty valid span [0, 1) so attn128_combine's
+    // unguarded v_reciprocal_f32(sums[r]) never emits inf/NaN into subsequent layers.
+    for t in 0..b {
+        bounds_out[t * 8 + 4..t * 8 + 8].copy_from_slice(&1i32.to_le_bytes());
+    }
     let mut spans = Vec::with_capacity(seqs.len());
     let mut offset = 0usize;
     for seq in seqs {
@@ -494,15 +513,8 @@ pub(crate) fn fill_packed_metadata(
             bounds_out[b_off..b_off + 4].copy_from_slice(&(start as i32).to_le_bytes());
             bounds_out[b_off + 4..b_off + 8].copy_from_slice(&((t + 1) as i32).to_le_bytes());
         }
-        offset += seq.len();
-        spans.push((start, offset));
-    }
-    // Padding rows must still have a non-empty valid span [0, 1) so attn128_combine's
-    // unguarded v_reciprocal_f32(sums[r]) never emits inf/NaN into subsequent layers.
-    for t in offset..b {
-        let b_off = t * 8;
-        bounds_out[b_off..b_off + 4].copy_from_slice(&0i32.to_le_bytes());
-        bounds_out[b_off + 4..b_off + 8].copy_from_slice(&1i32.to_le_bytes());
+        offset += rows(seq.len());
+        spans.push((start, start + seq.len()));
     }
     spans
 }
@@ -1078,7 +1090,7 @@ impl Qwen3EmbedEngine {
         let mut ids_tmp = vec![0u8; ids_bytes];
         let mut pos_tmp = vec![0u8; ids_bytes];
         let mut bounds_tmp = vec![0u8; bounds_bytes];
-        let spans = fill_packed_metadata(seqs, b, &mut ids_tmp, &mut pos_tmp, &mut bounds_tmp);
+        let spans = fill_packed_metadata(seqs, |n| n, b, &mut ids_tmp, &mut pos_tmp, &mut bounds_tmp);
 
         let buf = self.stage_io.as_mut_slice();
         buf[0..ids_bytes].copy_from_slice(&ids_tmp);
@@ -1582,13 +1594,45 @@ mod tests {
     }
 
     #[test]
+    fn texts_that_share_a_tile_start_where_their_sums_are_grouped_as_alone() {
+        assert_eq!([1, 8, 9, 20, 55, 64, 65, 128, 129, 300, 512].map(|n| slot(n, 512)), [8, 8, 16, 32, 64, 64, 128, 128, 256, 384, 512]);
+        assert_eq!([300, 200, 192].map(|n| slot(n, 320)), [320, 256, 256]);
+        for cap in [64, 192, 320, 512] {
+            for seed in 1..200usize {
+                let lens: Vec<usize> = (0..12).map(|i| 1 + (seed * 7919 + i * i * 131 + i * 31) % cap).collect();
+                let slots: Vec<usize> = lens.iter().map(|&n| slot(n, cap)).collect();
+                let bins = plan_packed_batches(&slots, cap);
+                assert_eq!(bins.iter().map(Vec::len).sum::<usize>(), lens.len());
+                for bin in bins {
+                    let texts: Vec<Vec<i32>> = bin.iter().map(|&i| vec![7; lens[i]]).collect();
+                    let texts: Vec<&[i32]> = texts.iter().map(|t| &t[..]).collect();
+                    let (mut ids, mut pos, mut bounds) = (vec![0; cap * 4], vec![0; cap * 4], vec![0; cap * 8]);
+                    let spans = fill_packed_metadata(&texts, |n| slot(n, cap), cap, &mut ids, &mut pos, &mut bounds);
+                    let mut free = 0;
+                    for (&(a, b), &i) in spans.iter().zip(&bin) {
+                        assert!(a >= free && b - a == lens[i] && b <= cap, "{lens:?}");
+                        assert_eq!(a % slots[i].min(128).next_power_of_two(), 0, "{lens:?}: {} at {a}", lens[i]);
+                        free = b;
+                    }
+                    // a row between two texts is padding: it reads the first key alone
+                    let word = |t: usize| i32::from_le_bytes(bounds[t * 4..t * 4 + 4].try_into().unwrap());
+                    for t in 0..cap {
+                        let own = spans.iter().find(|s| (s.0..s.1).contains(&t));
+                        assert_eq!([word(2 * t), word(2 * t + 1)], own.map_or([0, 1], |s| [s.0 as i32, t as i32 + 1]));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn packed_metadata_resets_positions_and_isolates_sequences() {
         let s0 = [10, 20, 30];
         let s1 = [40, 50];
         let mut ids = vec![0u8; 8 * 4];
         let mut pos = vec![0u8; 8 * 4];
         let mut bnd = vec![0u8; 8 * 8];
-        let spans = fill_packed_metadata(&[&s0, &s1], 8, &mut ids, &mut pos, &mut bnd);
+        let spans = fill_packed_metadata(&[&s0, &s1], |n| n, 8, &mut ids, &mut pos, &mut bnd);
         assert_eq!(spans, vec![(0, 3), (3, 5)]);
         let pos_i32: Vec<i32> = pos
             .chunks_exact(4)

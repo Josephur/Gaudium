@@ -10,6 +10,7 @@
 //  index space {NH + NKV}: the query heads, then the key / value heads.   scalars: T, GQ, eps (f32 bits)
 #include "ik_common.h"
 #include "ik_mtp.h"
+#include "draft_rms4.h"
 
 void main(tensor q, tensor kv, tensor qn_w, tensor kn_w, tensor rope_hi, tensor rope_lo, tensor cursor,
           tensor qb, tensor qbb, tensor kb, tensor vb, int T, int GQ, int eps_bits)
@@ -22,34 +23,49 @@ void main(tensor q, tensor kv, tensor qn_w, tensor kn_w, tensor rope_hi, tensor 
     const int NKV = get_dim_size(kb, 2), NH = NKV * GQ, NCH = get_dim_size(qb, 2) / NKV;
     int5 zc = {0, 0, 0, 0, 0};
     const int cur = s_i32_ld_g(gen_addr(zc, cursor));
-    float128 z; z.v1 = 0.f; z.v2 = 0.f;
     for (int i = idx[0]; i < idx[0] + isz[0]; ++i) {
-        if (i < NH) {
-            const int g = i / GQ, hl = i - g * GQ;
-            for (int t = 0; t < T; ++t) {
-                const float128 x = IK_HEADNORM(IK_LDH(q, 128 * i, t, 0), qn_w, eps);
-                const float128 r = IK_ROPE(x, rope_hi, rope_lo, cur + t, lane);
-                const bfloat128 rb = v_convert_f32_to_bf16_all_b(r);
-                const int row = hl * T + t;
-                int5 oc = {0, row, g, 0, 0};
-                v_bf16_st_tnsr(oc, qbb, rb);
-                for (int ch = 0; ch < NCH; ++ch) { oc[2] = ch * NKV + g; v_bf16_st_tnsr(oc, qb, rb); }
-            }
-        } else {
-            const int g = i - NH;
-            for (int r = 0; r < 128; ++r) {
-                // key rows in order; value row r holds key VPERM^-1(r) = r even ? r / 2 : 64 + (r - 1) / 2
-                const int kv_t = (r & 1) ? 64 + (r >> 1) : (r >> 1);
-                if (r < T) {
-                    const float128 x = IK_HEADNORM(IK_LDH(kv, 128 * g, r, 0), kn_w, eps);
-                    const float128 rr = IK_ROPE(x, rope_hi, rope_lo, cur + r, lane);
-                    IK_STH(kb, 0, r, g, rr)
+        const int query = i < NH;
+        const int g = query ? i / GQ : i - NH;
+        const int hl = i - g * GQ;
+        const float128 weight = query ? IK_LDH(qn_w, 0, 0, 0) : IK_LDH(kn_w, 0, 0, 0);
+        for (int start = 0; start < T; start += 4) {
+            float128 rows[4];
+            float64 scales;
+#define LOAD_ROW(t_) (query ? IK_LDH(q, 128 * i, t_, 0) : IK_LDH(kv, 128 * g, t_, 0))
+            DRAFT_RMS4(rows, scales, start, T, LOAD_ROW);
+#undef LOAD_ROW
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int t = start + j;
+                if (t >= T) continue;
+                const float64 r = DRAFT_SCALE(scales, j);
+                const float128 x = RBF(rows[j].v1 * r * weight.v1, rows[j].v2 * r * weight.v2);
+                const float128 rot = IK_ROPE(x, rope_hi, rope_lo, cur + t, lane);
+                const bfloat128 rb = v_convert_f32_to_bf16_all_b(rot);
+                if (query) {
+                    int5 oc = {0, hl * T + t, g, 0, 0};
+                    v_bf16_st_tnsr(oc, qbb, rb);
+                    for (int ch = 0; ch < NCH; ++ch) {
+                        oc[2] = ch * NKV + g;
+                        v_bf16_st_tnsr(oc, qb, rb);
+                    }
                 } else {
-                    IK_STH(kb, 0, r, g, z)
+                    int5 oc = {0, t, g, 0, 0};
+                    v_bf16_st_tnsr(oc, kb, rb);
+                    oc[1] = VPERM(t);
+                    const int5 vc = {128 * (NKV + g), t, 0, 0, 0};
+                    v_bf16_st_tnsr(oc, vb, v_bf16_ld_tnsr_b(vc, kv));
                 }
-                int5 oc = {0, r, g, 0, 0};
-                if (kv_t < T) { int5 vc = {128 * (NKV + g), kv_t, 0, 0, 0}; v_bf16_st_tnsr(oc, vb, v_bf16_ld_tnsr_b(vc, kv)); }
-                else v_bf16_st_tnsr(oc, vb, v_convert_f32_to_bf16_all_b(z));
+            }
+        }
+        if (!query) {
+            // Complete the two 128-row blocks in their respective layouts.
+            #pragma unroll 8
+            for (int t = T; t < 128; ++t) {
+                int5 oc = {0, t, g, 0, 0};
+                v_bf16_st_tnsr(oc, kb, (bfloat128)0);
+                oc[1] = VPERM(t);
+                v_bf16_st_tnsr(oc, vb, (bfloat128)0);
             }
         }
     }

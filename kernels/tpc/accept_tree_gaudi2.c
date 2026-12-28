@@ -35,6 +35,7 @@ void main(tensor ids, tensor tokens, tensor cursor, tensor parent, tensor depth,
     const int F = get_dim_size(fix, 0) / 2;
     const int Tc = get_dim_size(c_ids, 0);
     const int cur = s_i32_ld_g(gen_addr(c, cursor));
+#pragma unroll 4
     for (int t = 0; t < N; ++t) {
         c[0] = t; ct[1] = t;
         LI[t] = s_i32_ld_g(gen_addr(c, ids));
@@ -45,22 +46,33 @@ void main(tensor ids, tensor tokens, tensor cursor, tensor parent, tensor depth,
     for (int step = 0; step < N; ++step) {
         const int want = LK[u];
         int found = -1;
-        for (int t = u + 1; t < N; ++t) { if (found < 0 && LP[t] == u && LI[t] == want) found = t; }
+        for (int t = u + 1; t < N; ++t) { if (LP[t] == u && LI[t] == want) { found = t; break; } }
         if (found < 0) break;
         u = found; ++d; PATH[d] = u;
     }
-    for (int i = 0; i < EM; ++i) {
-        int v = -1;
-        if (i < d) v = LI[PATH[i + 1]];
-        else if (i == d) v = LK[u];
-        if (i == EM - 2) v = d;
-        if (i == EM - 1) v = u;
+    // At every accepted edge the target at its parent equals the
+    // child's token. The last target is the bonus.
+    __global__ int *out = (__global__ int *)gen_addr((int5){0}, emitted);
 #ifdef RANK
-        if (i == EM - 3) { int5 rc = {u, 0, 0, 0, 0}; v = s_i32_ld_g(gen_addr(rc, rank)); }
-        if (i == EM - 4) { int S = 0; for (int t = 1; t < N; ++t) { int5 rc = {t, 0, 0, 0, 0}; if (S == t - 1 && LP[t] == t - 1 && s_i32_ld_g(gen_addr(rc, rank)) == 0) S = t; } v = S; }
+    const int limit = EM - 4;
+#else
+    const int limit = EM - 2;
 #endif
-        c[0] = i; s_i32_st_g(gen_addr(c, emitted), v);
+    const int end = s_i32_min(d + 1, s_i32_max(limit, 0));
+    for (int i = 0; i < end; ++i) s_i32_st_g_inc(&out, LK[PATH[i]]);
+#pragma unroll 4
+    for (int i = end; i < limit; ++i) s_i32_st_g_inc(&out, -1);
+#ifdef RANK
+    int spine = 0;
+    for (int t = 1; t < N; ++t) {
+        if (LP[t] != t - 1 || s_i32_ld_g(gen_addr((int5){t, 0, 0, 0, 0}, rank)) != 0) break;
+        spine = t;
     }
+    if (EM >= 4) s_i32_st_g_inc(&out, spine);
+    if (EM >= 3) s_i32_st_g_inc(&out, s_i32_ld_g(gen_addr((int5){u, 0, 0, 0, 0}, rank)));
+#endif
+    if (EM >= 2) s_i32_st_g_inc(&out, d);
+    if (EM >= 1) s_i32_st_g_inc(&out, u);
     int nf = 0;
     for (int i = 1; i <= d; ++i) {
         if (PATH[i] != i && nf < F) {
@@ -69,7 +81,9 @@ void main(tensor ids, tensor tokens, tensor cursor, tensor parent, tensor depth,
             ++nf;
         }
     }
+#pragma unroll 4
     for (int f = nf; f < F; ++f) { c[0] = 2 * f; s_i32_st_g(gen_addr(c, fix), -1); c[0] = 2 * f + 1; s_i32_st_g(gen_addr(c, fix), -1); }
+#pragma unroll 4
     for (int i = 0; i < Tc; ++i) {
         int r = (i <= d) ? PATH[i] : i;
         if (r > N - 1) r = N - 1;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::qwen3::spec::dflash2::DFlash2;
+use crate::engine::shared::drafts::dflash2::DFlash2;
 use crate::engine::qwen4::tests::{drafter_cfg, spec_35b};
 use crate::safetensors::SafetensorsStore;
 

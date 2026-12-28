@@ -1,0 +1,10 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Safety ⦃this_target : ThisTarget⦄ where
+from Rattle.gaudium_rt.crate.given use
+    safety-prefix_park-victim-given
+from RattleGenerated.Prelude use length, ◌<◌, ◌≡◌, ◌≢◌, ◌⊎◌
+
+abbrev pub safety-prefix_park-victim {𝓁} : safety-prefix_park-victim-given {𝓁, _}
+safety-prefix_park-victim = record {
+  loop-i = λ now. (now.best ≡ 18446744073709551615) ⊎ ((now.best < length now.args.first.now) × (now.best ≢ now.args.keep));
+}

@@ -1,0 +1,75 @@
+//! The calls in a message to a tool, `<atem:invoke name="...">` with their `<atem:parameter name="...">`:
+//! `parse_atem_invokes` of `server/outparse/muse_glimmer.rs`.
+#![dialect(Rust)]
+use super::{cut, find, from, place, Span};
+
+/// A call, or behind it a parameter of it with its value.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Tag {
+    parameter: bool,
+    name: Span,
+    value: Span,
+}
+
+/// What `name=` gives between quotes, with its place in the text that `attrs` lies in at `base`.
+fn name_of(attrs: &[u8], base: usize) -> Option<Span> {
+    let at = find(attrs, b"name=")?.saturating_add(5);
+    let &quote = attrs.get(at)?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let at = at.saturating_add(1);
+    let n = place(from(attrs, at), quote)?;
+    if n == 0 { None } else { Some(Span { at: base.saturating_add(at), n }) }
+}
+
+/// An opening tag and what stands up to its closing tag, or up to the end without one.
+struct Element {
+    name: Option<Span>,
+    body: Span,
+    /// Behind the closing tag.
+    next: usize,
+}
+
+/// The next element behind `at` in a text that lies in the whole at `base`.
+fn element(text: &[u8], base: usize, at: usize, open: &[u8], close: &[u8]) -> Option<Element> {
+    let start = at.saturating_add(find(from(text, at), open)?).saturating_add(open.len());
+    let n_attrs = place(from(text, start), b'>')?;
+    let body = start.saturating_add(n_attrs).saturating_add(1);
+    let rest = from(text, body);
+    let n = find(rest, close).unwrap_or(rest.len());
+    Some(Element {
+        name: name_of(cut(text, start, n_attrs), base.saturating_add(start)),
+        body: Span { at: body, n },
+        next: body.saturating_add(n).saturating_add(close.len()),
+    })
+}
+
+/// Writes the calls of `raw` in their order, and gives how many there are with their parameters.
+// TODO(rusty-bends-overhaul): each place lies in `raw` and begins and ends between two characters.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reply_invokes(raw: &[u8], out: &mut [Tag]) -> usize {
+    let mut n = 0usize;
+    let mut put = |tag: Tag| {
+        if n < out.len() {
+            out[n] = tag;
+        }
+        n = n.saturating_add(1);
+    };
+    let mut at = 0usize;
+    while let Some(call) = element(raw, 0, at, b"<atem:invoke", b"</atem:invoke>") {
+        at = call.next;
+        let Some(name) = call.name else { continue };
+        put(Tag { parameter: false, name, value: call.body });
+        let body = cut(raw, call.body.at, call.body.n);
+        let mut inner = 0usize;
+        while let Some(p) = element(body, call.body.at, inner, b"<atem:parameter", b"</atem:parameter>") {
+            inner = p.next;
+            if let Some(name) = p.name {
+                put(Tag { parameter: true, name, value: Span { at: call.body.at.saturating_add(p.body.at), n: p.body.n } });
+            }
+        }
+    }
+    n
+}

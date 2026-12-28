@@ -1,0 +1,412 @@
+//! Proved `#![never_panics]` BPE merge loops: tiktoken/Tekken rank-table BPE (`gr_tiktoken_merge`)
+//! and Hugging Face pair-table BPE (`gr_bpe_merge_all`) using flat open-addressing lookup tables
+//! and a bounded binary min-heap over caller-owned scratch memory.
+#![dialect(Rust)]
+
+const BPE_OK: u8 = 0;
+const BPE_NEED_ROOM: u8 = 1;
+const BPE_ERR: u8 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RankSlot {
+    pub hash: u64,
+    pub offset: u32,
+    pub len: u32,
+    pub rank: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MergeSlot {
+    pub key: u64,
+    pub rank: i32,
+    pub merged: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HeapCand {
+    pub rank: i32,
+    pub pos: usize,
+    pub a: usize,
+    pub b: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BpeResult {
+    pub status: u8,
+    pub n_out: usize,
+}
+
+#[inline(always)]
+fn hash_bytes(b: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut i = 0usize;
+    while i < b.len() {
+        h ^= b[i] as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    h ^ (h >> 33)
+}
+
+#[inline(always)]
+fn hash_pair(key: u64) -> u64 {
+    let x = key.wrapping_mul(0x9e3779b97f4a7c15);
+    x ^ (x >> 32)
+}
+
+#[inline(always)]
+fn pair_key(a: i32, b: i32) -> u64 {
+    ((a as u32 as u64) << 32) | (b as u32 as u64)
+}
+
+#[inline(always)]
+fn cand_lt(x: HeapCand, y: HeapCand) -> bool {
+    x.rank < y.rank || (x.rank == y.rank && x.pos < y.pos)
+}
+
+#[inline(always)]
+fn heap_push(heap: &mut [HeapCand], heap_len: &mut usize, cand: HeapCand) {
+    let mut idx = *heap_len;
+    if idx >= heap.len() {
+        return;
+    }
+    heap[idx] = cand;
+    *heap_len = idx + 1;
+    while idx > 0 && idx < heap.len() {
+        let parent = (idx - 1) / 2;
+        if cand_lt(heap[idx], heap[parent]) {
+            let tmp = heap[parent];
+            heap[parent] = heap[idx];
+            heap[idx] = tmp;
+            idx = parent;
+        } else {
+            break;
+        }
+    }
+}
+
+#[inline(always)]
+fn heap_pop(heap: &mut [HeapCand], heap_len: &mut usize) -> Option<HeapCand> {
+    let len = *heap_len;
+    if len == 0 || heap.is_empty() || len > heap.len() {
+        return None;
+    }
+    let top = heap[0];
+    let new_len = len - 1;
+    *heap_len = new_len;
+    if new_len > 0 {
+        heap[0] = heap[new_len];
+        let mut idx = 0usize;
+        while idx < new_len && idx < heap.len() {
+            let left = idx.saturating_mul(2).saturating_add(1);
+            if left >= new_len || left >= heap.len() {
+                break;
+            }
+            let right = left.saturating_add(1);
+            let smallest = if right < new_len && right < heap.len() && cand_lt(heap[right], heap[left]) {
+                right
+            } else {
+                left
+            };
+            if cand_lt(heap[smallest], heap[idx]) {
+                let tmp = heap[idx];
+                heap[idx] = heap[smallest];
+                heap[smallest] = tmp;
+                idx = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+    Some(top)
+}
+
+#[inline(always)]
+fn lookup_rank_slot(slots: &[RankSlot], arena: &[u8], key: &[u8]) -> i32 {
+    let cap = slots.len();
+    if cap == 0 {
+        return -1;
+    }
+    let h = hash_bytes(key);
+    let mut idx = if (cap & (cap - 1)) == 0 { (h as usize) & (cap - 1) } else { (h as usize) % cap };
+    let mut probes = 0usize;
+    while probes < cap && idx < slots.len() {
+        let slot = slots[idx];
+        if slot.rank < 0 {
+            return -1;
+        }
+        if slot.hash == h && slot.len as usize == key.len() {
+            if let Some(rest) = arena.get(slot.offset as usize..) {
+                if let Some(bytes) = rest.get(..slot.len as usize) {
+                    if bytes == key {
+                        return slot.rank;
+                    }
+                }
+            }
+        }
+        idx = if idx + 1 < cap { idx + 1 } else { 0 };
+        probes += 1;
+    }
+    -1
+}
+
+#[inline(always)]
+fn lookup_merge_slot(slots: &[MergeSlot], a: i32, b: i32) -> (i32, i32) {
+    let cap = slots.len();
+    if cap == 0 {
+        return (-1, 0);
+    }
+    let key = pair_key(a, b);
+    let h = hash_pair(key);
+    let mut idx = if (cap & (cap - 1)) == 0 { (h as usize) & (cap - 1) } else { (h as usize) % cap };
+    let mut probes = 0usize;
+    while probes < cap && idx < slots.len() {
+        let slot = slots[idx];
+        if slot.rank < 0 {
+            return (-1, 0);
+        }
+        if slot.key == key {
+            return (slot.rank, slot.merged);
+        }
+        idx = if idx + 1 < cap { idx + 1 } else { 0 };
+        probes += 1;
+    }
+    (-1, 0)
+}
+
+/// Rank-table BPE merge loop (`tiktoken.rs::tiktoken_merge`).
+/// Scratch requirements: `end/prev/alive/out.len() >= raw.len()`, `heap.len() >= 3 * raw.len()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_tiktoken_merge(
+    slots: &[RankSlot],
+    arena: &[u8],
+    raw: &[u8],
+    end: &mut [usize],
+    prev: &mut [usize],
+    alive: &mut [u8],
+    heap: &mut [HeapCand],
+    out: &mut [i32],
+    res: &mut BpeResult,
+) {
+    let n = raw.len();
+    if n == 0 {
+        *res = BpeResult { status: BPE_OK, n_out: 0 };
+        return;
+    }
+    let need_heap = n.saturating_mul(3);
+    if end.len() < n || prev.len() < n || alive.len() < n || heap.len() < need_heap || out.len() < n {
+        *res = BpeResult { status: BPE_NEED_ROOM, n_out: n };
+        return;
+    }
+    let none_idx = usize::MAX;
+    let mut k = 0usize;
+    while k < n && k < end.len() && k < prev.len() && k < alive.len() {
+        end[k] = k + 1;
+        prev[k] = if k == 0 { none_idx } else { k - 1 };
+        alive[k] = 1;
+        k += 1;
+    }
+
+    let mut heap_len = 0usize;
+    let limit = n - 1;
+    let mut s = 0usize;
+    while s < limit {
+        if let Some(sub) = raw.get(s..s + 2) {
+            let r = lookup_rank_slot(slots, arena, sub);
+            if r >= 0 {
+                heap_push(heap, &mut heap_len, HeapCand { rank: r, pos: s, a: s + 1, b: s + 2 });
+            }
+        }
+        s += 1;
+    }
+
+    let max_iter = n.saturating_mul(4);
+    let mut iter = 0usize;
+    while heap_len > 0 && iter < max_iter {
+        iter += 1;
+        let Some(c) = heap_pop(heap, &mut heap_len) else { break };
+        let (cs, ce, cf) = (c.pos, c.a, c.b);
+        if cs >= n || ce >= n || cf > n || cs >= end.len() || ce >= end.len() || cs >= alive.len() || ce >= alive.len() {
+            continue;
+        }
+        if alive[cs] == 0 || end[cs] != ce || alive[ce] == 0 || end[ce] != cf {
+            continue;
+        }
+        end[cs] = cf;
+        alive[ce] = 0;
+        if cf < n && cf < prev.len() {
+            prev[cf] = cs;
+        }
+        if cs < prev.len() && prev[cs] < n {
+            let p = prev[cs];
+            if p < cf && cf <= raw.len() {
+                if let Some(sub) = raw.get(p..cf) {
+                    let r = lookup_rank_slot(slots, arena, sub);
+                    if r >= 0 {
+                        heap_push(heap, &mut heap_len, HeapCand { rank: r, pos: p, a: cs, b: cf });
+                    }
+                }
+            }
+        }
+        if cf < n && cf < end.len() {
+            let nf = end[cf];
+            if cs < nf && nf <= raw.len() {
+                if let Some(sub) = raw.get(cs..nf) {
+                    let r = lookup_rank_slot(slots, arena, sub);
+                    if r >= 0 {
+                        heap_push(heap, &mut heap_len, HeapCand { rank: r, pos: cs, a: cf, b: nf });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out_len = 0usize;
+    let mut cur = 0usize;
+    let mut steps = 0usize;
+    while cur < n && cur < end.len() && steps < n {
+        let e = end[cur];
+        if e <= cur || e > n {
+            *res = BpeResult { status: BPE_ERR, n_out: out_len };
+            return;
+        }
+        let Some(sub) = raw.get(cur..e) else {
+            *res = BpeResult { status: BPE_ERR, n_out: out_len };
+            return;
+        };
+        let rank = lookup_rank_slot(slots, arena, sub);
+        if rank < 0 {
+            *res = BpeResult { status: BPE_ERR, n_out: out_len };
+            return;
+        }
+        if out_len < out.len() {
+            out[out_len] = rank;
+        }
+        out_len = out_len.saturating_add(1);
+        cur = e;
+        steps += 1;
+    }
+    *res = BpeResult { status: BPE_OK, n_out: out_len };
+}
+
+/// Pair-table BPE merge loop (`tokenizer.rs::merge_all`).
+/// Scratch requirements: `prev/next/alive/out.len() >= ids.len()`, `heap.len() >= 3 * ids.len()`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_bpe_merge_all(
+    merges: &[MergeSlot],
+    ids: &mut [i32],
+    prev: &mut [usize],
+    next: &mut [usize],
+    alive: &mut [u8],
+    heap: &mut [HeapCand],
+    out: &mut [i32],
+    res: &mut BpeResult,
+) {
+    let n = ids.len();
+    if n == 0 {
+        *res = BpeResult { status: BPE_OK, n_out: 0 };
+        return;
+    }
+    if n == 1 {
+        if out.is_empty() {
+            *res = BpeResult { status: BPE_NEED_ROOM, n_out: 1 };
+            return;
+        }
+        out[0] = ids[0];
+        *res = BpeResult { status: BPE_OK, n_out: 1 };
+        return;
+    }
+    let need_heap = n.saturating_mul(3);
+    if prev.len() < n || next.len() < n || alive.len() < n || heap.len() < need_heap || out.len() < n {
+        *res = BpeResult { status: BPE_NEED_ROOM, n_out: n };
+        return;
+    }
+    let none_idx = usize::MAX;
+    let mut k = 0usize;
+    while k < n && k < prev.len() && k < next.len() && k < alive.len() {
+        prev[k] = if k == 0 { none_idx } else { k - 1 };
+        next[k] = if k + 1 < n { k + 1 } else { none_idx };
+        alive[k] = 1;
+        k += 1;
+    }
+
+    let mut heap_len = 0usize;
+    let limit = n - 1;
+    let mut k = 0usize;
+    while k < limit && k + 1 < ids.len() {
+        let a = ids[k];
+        let b = ids[k + 1];
+        let (rank, _) = lookup_merge_slot(merges, a, b);
+        if rank >= 0 {
+            heap_push(heap, &mut heap_len, HeapCand { rank, pos: k, a: a as u32 as usize, b: b as u32 as usize });
+        }
+        k += 1;
+    }
+
+    let max_iter = n.saturating_mul(4);
+    let mut iter = 0usize;
+    while heap_len > 0 && iter < max_iter {
+        iter += 1;
+        let Some(c) = heap_pop(heap, &mut heap_len) else { break };
+        let pos = c.pos;
+        if pos >= n || pos >= alive.len() || pos >= next.len() || pos >= ids.len() || alive[pos] == 0 {
+            continue;
+        }
+        let qu = next[pos];
+        if qu >= n || qu >= ids.len() || qu >= alive.len() || qu >= next.len() {
+            continue;
+        }
+        let ca = c.a as u32 as i32;
+        let cb = c.b as u32 as i32;
+        if ids[pos] != ca || ids[qu] != cb {
+            continue;
+        }
+        let (chk_rank, merged) = lookup_merge_slot(merges, ca, cb);
+        if chk_rank < 0 {
+            continue;
+        }
+        ids[pos] = merged;
+        alive[qu] = 0;
+        let nq = next[qu];
+        next[pos] = nq;
+        if nq < n && nq < prev.len() {
+            prev[nq] = pos;
+        }
+        if pos < prev.len() && prev[pos] < n {
+            let pu = prev[pos];
+            if pu < ids.len() {
+                let a = ids[pu];
+                let b = ids[pos];
+                let (rank, _) = lookup_merge_slot(merges, a, b);
+                if rank >= 0 {
+                    heap_push(heap, &mut heap_len, HeapCand { rank, pos: pu, a: a as u32 as usize, b: b as u32 as usize });
+                }
+            }
+        }
+        if nq < n && nq < ids.len() {
+            let a = ids[pos];
+            let b = ids[nq];
+            let (rank, _) = lookup_merge_slot(merges, a, b);
+            if rank >= 0 {
+                heap_push(heap, &mut heap_len, HeapCand { rank, pos, a: a as u32 as usize, b: b as u32 as usize });
+            }
+        }
+    }
+
+    let mut out_len = 0usize;
+    let mut cur = 0usize;
+    let mut steps = 0usize;
+    while cur < n && cur < ids.len() && cur < next.len() && steps < n {
+        if out_len < out.len() {
+            out[out_len] = ids[cur];
+        }
+        out_len = out_len.saturating_add(1);
+        cur = next[cur];
+        steps += 1;
+    }
+    *res = BpeResult { status: BPE_OK, n_out: out_len };
+}

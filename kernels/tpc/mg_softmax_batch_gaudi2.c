@@ -51,6 +51,7 @@ void main(tensor scores, tensor cursors, tensor probs, int window, int scale_bit
         const int pos = s_i32_ld_g((__global__ int*)gen_addr(((int5){b, 0, 0, 0, 0}), cursors));
 
         if (pos < 0) {
+            #pragma unroll 2
             for (int k = 0; k < nvec; k += 2) {
                 v_bf16_st_tnsr(((int5){k << 6, hl, g, b, 0}), probs, zb);
             }
@@ -61,7 +62,8 @@ void main(tensor scores, tensor cursors, tensor probs, int window, int scale_bit
         const int hi = pos + 1;
         const int base_epoch = (ring > 0) ? ((hi / ring) * ring) : 0;
         const int rem = (ring > 0) ? (hi - base_epoch) : 0;
-        const int prev_base = base_epoch - ring;
+        // Both offsets vanish for linear keys. Use the same vector select in either layout.
+        const int prev_base = ring > 0 ? base_epoch - ring : 0;
         const int pre_wrap = (ring == 0) || (hi < ring);
         const int active = (pre_wrap && hi < L) ? ((hi + 63) >> 6) : nvec;
         const int active_even = (active + 1) & ~1;
@@ -69,12 +71,11 @@ void main(tensor scores, tensor cursors, tensor probs, int window, int scale_bit
 
         if (active <= 64) {
             float64 m = -1e30f;
+            #pragma unroll 2
             for (int k = 0; k < active; ++k) {
                 const int j0 = k << 6;
                 const int64 jv = lane + j0;
-                const int64 jpos = (ring > 0)
-                    ? v_i32_sel_less_i32_b(jv, rem, jv + base_epoch, jv + prev_base)
-                    : jv;
+                const int64 jpos = v_i32_sel_less_i32_b(jv, rem, jv + base_epoch, jv + prev_base);
                 const float64 x = v_f32_ld_tnsr_b(((int5){j0, hl, g, b, 0}), scores) * scale;
                 const float64 v1 = v_f32_sel_less_i32_b(jpos, hi, x, -1e30f);
                 const float64 v2 = v_f32_sel_geq_i32_b(jpos, lo, v1, -1e30f);
@@ -84,12 +85,11 @@ void main(tensor scores, tensor cursors, tensor probs, int window, int scale_bit
             m = REDUCE_MAX64(m, P8, P4, P2, P1);
 
             float64 sum = 0.0f;
+            #pragma unroll 2
             for (int k = 0; k < active; ++k) {
                 const int j0 = k << 6;
                 const int64 jv = lane + j0;
-                const int64 jpos = (ring > 0)
-                    ? v_i32_sel_less_i32_b(jv, rem, jv + base_epoch, jv + prev_base)
-                    : jv;
+                const int64 jpos = v_i32_sel_less_i32_b(jv, rem, jv + base_epoch, jv + prev_base);
                 const float64 e0 = EXPD(XV[k] - m);
                 const float64 e1 = v_f32_sel_less_i32_b(jpos, hi, e0, 0.0f);
                 const float64 e2 = v_f32_sel_geq_i32_b(jpos, lo, e1, 0.0f);
@@ -102,18 +102,21 @@ void main(tensor scores, tensor cursors, tensor probs, int window, int scale_bit
             sum = REDUCE64(sum, P8, P4, P2, P1);
             const float64 inv = RECIP(sum);
 
+            #pragma unroll 2
             for (int k = 0; k < end_k; k += 2) {
                 float128 pr;
                 pr.v1 = XV[k] * inv;
                 pr.v2 = XV[k + 1] * inv;
                 v_bf16_st_tnsr(((int5){k << 6, hl, g, b, 0}), probs, v_convert_f32_to_bf16_all_b(pr));
             }
+            #pragma unroll 2
             for (int k = end_k; k < nvec; k += 2) {
                 v_bf16_st_tnsr(((int5){k << 6, hl, g, b, 0}), probs, zb);
             }
         } else {
             // Streaming path for active > 4096 (e.g. 4097..8192 keys in 8K global context).
             float64 m = -1e30f;
+            #pragma unroll 2
             for (int k = 0; k < active; ++k) {
                 const int j0 = k << 6;
                 const int64 jv = lane + j0;
@@ -124,6 +127,7 @@ void main(tensor scores, tensor cursors, tensor probs, int window, int scale_bit
             m = REDUCE_MAX64(m, P8, P4, P2, P1);
 
             float64 sum = 0.0f;
+            #pragma unroll 2
             for (int k = 0; k < active; ++k) {
                 const int j0 = k << 6;
                 const int64 jv = lane + j0;
@@ -135,6 +139,7 @@ void main(tensor scores, tensor cursors, tensor probs, int window, int scale_bit
             sum = REDUCE64(sum, P8, P4, P2, P1);
             const float64 inv = RECIP(sum);
 
+            #pragma unroll 2
             for (int k = 0; k < end_k; k += 2) {
                 float128 pr;
                 {
@@ -155,6 +160,7 @@ void main(tensor scores, tensor cursors, tensor probs, int window, int scale_bit
                 }
                 v_bf16_st_tnsr(((int5){k << 6, hl, g, b, 0}), probs, v_convert_f32_to_bf16_all_b(pr));
             }
+            #pragma unroll 2
             for (int k = end_k; k < nvec; k += 2) {
                 v_bf16_st_tnsr(((int5){k << 6, hl, g, b, 0}), probs, zb);
             }

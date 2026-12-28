@@ -741,6 +741,16 @@ impl Lbf16MatrixSpans {
         offset: u64,
         mapped: MappedLbf16Tiled,
     ) -> std::result::Result<(ValidatedLbf16Matrix, u64), String> {
+        let (spans, cur) = Self::mapped_layout(base, offset, &mapped)?;
+        Ok((ValidatedLbf16Matrix { spans, payload: ValidatedLbf16Payload::Mapped(mapped) }, cur))
+    }
+
+    /// Descriptor-only view for the offline page check. No device buffer or launch is returned.
+    pub(crate) fn mapped_for_page_check(base: Span, mapped: &MappedLbf16Tiled) -> std::result::Result<Lbf16UploadedMatrix, String> {
+        Self::mapped_layout(base, 0, mapped).map(|(spans, _)| Lbf16UploadedMatrix(spans))
+    }
+
+    fn mapped_layout(base: Span, offset: u64, mapped: &MappedLbf16Tiled) -> std::result::Result<(Self, u64), String> {
         let start = checked_align_up(offset, LBF16_CACHE_LINE)?;
         let mut cur = start;
         let mut tiles = Vec::with_capacity(mapped.tiles.len());
@@ -756,13 +766,7 @@ impl Lbf16MatrixSpans {
             tiles,
             hbm_bytes: cur - start,
         };
-        Ok((
-            ValidatedLbf16Matrix {
-                spans,
-                payload: ValidatedLbf16Payload::Mapped(mapped),
-            },
-            cur,
-        ))
+        Ok((spans, cur))
     }
 
     /// Validate `tiled` canonically and queue all compressed tile buffers onto Gaudium's
@@ -944,6 +948,14 @@ impl Lbf16BankTracker {
 
 /// Binds validated `lbf16_4e_asm_pf` TPC launches either on a live `DagBinder` or offline.
 pub enum Lbf16Binder<'a, 'b> {
+    /// A model's authenticated kernel bank, also used for its offline discovery pass.
+    Pinned(
+        &'a dyn Fn(
+            &[Tensor],
+            &[u32],
+            g2cf_exec::tpc::IndexSpace,
+        ) -> std::result::Result<g2cf_exec::tpc::Launch, String>,
+    ),
     Card {
         binder: &'a DagBinder<'b>,
         staged: StagedKernel,
@@ -991,6 +1003,7 @@ impl<'a, 'b> Lbf16Binder<'a, 'b> {
             let space = lbf16_index_space(tile.lbf16_rows)?;
             let cache = tile_cache(covered, space.grid[1]);
             let launch = match *self {
+                Self::Pinned(bind) => bind(&tensors, tile.scalars(), space)?,
                 Self::Card {
                     binder,
                     staged,
@@ -2331,5 +2344,46 @@ mod tests {
         assert_eq!(owned_v.spans, mapped_v.spans);
         assert_eq!(owned_v.esc_pairs(), mapped_v.esc_pairs());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+impl Lbf16UploadedMatrix {
+    /// Descriptor-only fixture for binding full checkpoint shapes without allocating gigabytes.
+    pub(crate) fn zero_escape_fixture(base: Span, rows: u32, cols: u32, width: u32) -> Self {
+        let mut pos = 0;
+        let mut take = |bytes| {
+            let s = base.subspan(pos, bytes).unwrap();
+            pos += bytes.next_multiple_of(LBF16_CACHE_LINE);
+            s
+        };
+        let tiles = (0..rows)
+            .step_by(width as usize)
+            .map(|tile_offset| {
+                let width = width.min(rows - tile_offset);
+                let count = u64::from(width) * u64::from(cols);
+                let lbf16_rows = u32::try_from(count / ROW_ELEMS as u64).unwrap();
+                Lbf16TileSpans {
+                    tile_offset,
+                    tile_rows: width,
+                    tile_cols: cols,
+                    lbf16_rows,
+                    n_esc: 0,
+                    esc_slots: 1,
+                    e4: take(count / 2),
+                    low: take(count),
+                    lut: take(256),
+                    scalars: launch_scalars(lbf16_rows / 2, &[0; 25]),
+                    esc_data: take(8),
+                }
+            })
+            .collect();
+        Self(Lbf16MatrixSpans {
+            rows,
+            cols,
+            layout: TileLayout::Nk,
+            tiles,
+            hbm_bytes: pos,
+        })
     }
 }

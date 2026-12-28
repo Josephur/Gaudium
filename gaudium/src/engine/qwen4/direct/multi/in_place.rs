@@ -283,11 +283,10 @@ pub(super) fn holds(p: &RowsPlan, positions: u64) -> Result<bool> {
 /// the step of `p`.
 // TODO(rusty-bends-overhaul): the library holds every kernel of every program the load prepares.
 pub(super) fn add_kernels(lib: &mut Library, p: &RowsPlan, positions: u64, dir: &Path) -> Result<()> {
+    let forms = if p.rows > 8 { reaches(p, positions) } else { super::live::step_forms(p, positions)? };
     let ([model, scratch, id_lines, storage], _) = step_spans(p, ROUTE_ARENA, false)?;
     let bound = Bound { p, b: p.bind(model, scratch)?, odd: false, id_lines, prefill_commit: false };
-    // (the steps behind the groups copy as a load without groups does)
-    let narrow = || -> Result<Vec<Reach>> { Ok(std::iter::once(front_of(p, positions)?).chain(super::live::behind(p)).collect()) };
-    for reach in if p.rows > 8 { reaches(p, positions) } else { narrow()? } {
+    for reach in forms {
         let step = bound.lower_reach(storage, reach)?;
         for core in step.split(p, true)?.iter().filter(|part| part.core) {
             lib.add(core.ops, dir)?;

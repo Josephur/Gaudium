@@ -177,21 +177,36 @@ void main(tensor logits, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb,
     int64 PK[MAXV]; float64 WV[MAXK]; int64 WI[MAXK];
 #endif
     for (int t = idx[0]; t < idx[0] + isz[0]; ++t) {
+#ifndef SG
+#pragma unroll 2
+#endif
         for (int v = 0; v < 2 * NB; ++v) PK[v] = KEY(v_f32_ld_tnsr_b(((int5){64 * v, t, 0, 0, 0}), logits));
         // the K largest, in descending order; ties to the lower id
         float64 M0 = 0.f, m_vec = 0.f;
+#ifndef SG
+        int64 winners_by_score = 0;
+#endif
         for (int k = 0; k < K; ++k) {
             int64 mx = PK[0];
             for (int v = 1; v < 2 * NB; ++v) mx = v_i32_max_b(mx, PK[v]);
             const int64 win = REDUCE_MAX_I(mx, P8, P4, P2, P1);
             int64 at = BIG;         // the lowest expert that has this key
+#ifndef SG
+#pragma unroll 2
+#endif
             for (int v = 0; v < 2 * NB; ++v) at = v_i32_min_b(at, v_i32_sel_eq_i32_b(PK[v], win, lane + 64 * v, BIG));
             const int64 wi = REDUCE_MIN_I(at, P8, P4, P2, P1);
+#ifndef SG
+#pragma unroll 2
+#endif
             for (int v = 0; v < 2 * NB; ++v) PK[v] = v_i32_sel_eq_i32_b(lane + 64 * v, wi, NEG_KEY, PK[v]);
             const float64 m = VALUE(win);
             if (k == 0) M0 = m;
             m_vec = v_f32_sel_eq_i32_b(lane, k, m, m_vec);
             WI[k] = wi;
+#ifndef SG
+            winners_by_score = v_i32_sel_eq_i32_b(lane, k, wi, winners_by_score);
+#endif
         }
         // One vectorized exp + bf16 round for all K winners (summed in descending order 0..K-1).
         const float64 p_vec = SHARE(m_vec - M0);
@@ -233,6 +248,7 @@ void main(tensor logits, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb,
         // the K (id, weight) pairs in ascending id, packed into one vector store per output tensor
         int64 id_out = 0;
         float64 w_out = 0.f;
+#ifdef SG
         for (int j = 0; j < K; ++j) {
             int64 cur = WI[0];
             for (int k = 1; k < K; ++k) cur = v_i32_min_b(cur, WI[k]);
@@ -242,6 +258,20 @@ void main(tensor logits, tensor ids, tensor w, tensor wd, tensor wd2, tensor wb,
             id_out = v_i32_sel_eq_i32_b(lane, j, cur, id_out);
             w_out = v_f32_sel_eq_i32_b(lane, j, ws, w_out);
         }
+#else
+        // The K IDs are distinct. Count smaller IDs in parallel to get each
+        // winner's output lane, keeping weights in score order until this scatter.
+        int64 rank = 0;
+        for (int k = 0; k < K; ++k)
+            rank += v_i32_sel_less_i32_b(WI[k], winners_by_score, 1, 0);
+        const int64 ranks = MOVDG_I(rank, 0, 0, 0, 0, rank);
+        for (int k = 0; k < K; ++k) {
+            const uchar256 pk = (unsigned char)(((k & 7) | ((k >> 3) << 5)) | 0x80);
+            const int64 j = v_i32_shuffle_b(ranks, pk, 0, ranks);
+            id_out = v_i32_sel_eq_i32_b(lane, j, WI[k], id_out);
+            w_out = v_f32_sel_eq_i32_b(lane, j, WV[k], w_out);
+        }
+#endif
         int5 oc = {0, t, 0, 0, 0};
         v_i32_st_tnsr(oc, ids, id_out);
         v_f32_st_tnsr(oc, w, w_out);

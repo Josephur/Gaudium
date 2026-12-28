@@ -59,6 +59,9 @@ void main(tensor scores, tensor cand, tensor drafts, tensor alts, tensor alts2)
     }
 }
 #else
+// Every predecessor scores the same 16 successors. Convert their two
+// channel blocks once per step, before entering the predecessor loop.
+__local__ float64 successor[64];
 void main(tensor cand, tensor unary, tensor hproj, tensor pred, tensor succ, tensor ids_blk, tensor scores)
 {
     const int5 idx = get_index_space_offset();
@@ -76,6 +79,17 @@ void main(tensor cand, tensor unary, tensor hproj, tensor pred, tensor succ, ten
         float128 hb = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(hc, hproj));
         int5 uc = {0, row, 0, 0, 0};
         float64 un = v_f32_ld_tnsr_b(uc, unary);
+        #pragma unroll 4
+        for (int c = 0; c < 16; ++c) {
+            const int5 cc = {c, row, 0, 0, 0};
+            const int cid = s_i32_ld_g(gen_addr(cc, cand));
+            int5 sc = {0, cid, 0, 0, 0};
+            const float128 sa = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(sc, succ));
+            sc[0] = 128;
+            const float128 sb = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(sc, succ));
+            successor[4 * c] = sa.v1; successor[4 * c + 1] = sa.v2;
+            successor[4 * c + 2] = sb.v1; successor[4 * c + 3] = sb.v2;
+        }
         for (int p = 0; p < 16; ++p) {
             int prev = anchor;
             if (s > 0) { int5 pc = {p, s, 0, 0, 0}; prev = s_i32_ld_g(gen_addr(pc, cand)); }
@@ -84,12 +98,11 @@ void main(tensor cand, tensor unary, tensor hproj, tensor pred, tensor succ, ten
             float128 pb = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(rc, pred));
             float64 w1 = round_bf16(pa.v1 * ha.v1), w2 = round_bf16(pa.v2 * ha.v2), w3 = round_bf16(pb.v1 * hb.v1), w4 = round_bf16(pb.v2 * hb.v2);
             float64 acc = 0.f;
+            #pragma unroll 4
             for (int c = 0; c < 16; ++c) {
-                int5 cc = {c, row, 0, 0, 0};
-                const int cid = s_i32_ld_g(gen_addr(cc, cand));
-                int5 sc = {0, cid, 0, 0, 0};
-                float128 sa = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(sc, succ)); sc[0] = 128;
-                float128 sb = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(sc, succ));
+                float128 sa, sb;
+                sa.v1 = successor[4 * c]; sa.v2 = successor[4 * c + 1];
+                sb.v1 = successor[4 * c + 2]; sb.v2 = successor[4 * c + 3];
                 float64 e = w1 * sa.v1; e = v_f32_mac_b(w2, sa.v2, e); e = v_f32_mac_b(w3, sb.v1, e); e = v_f32_mac_b(w4, sb.v2, e);
                 e = round_bf16(REDUCE_F(e, P8, P4, P2, P1));
                 acc = v_f32_sel_eq_i32_b(lane, c, e, acc);

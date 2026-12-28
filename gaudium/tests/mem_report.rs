@@ -365,6 +365,7 @@ const ALL_FAMILIES: &[ModelFamily] = &[
     ModelFamily::Gemma4Assistant,
     ModelFamily::Inkling2,
     ModelFamily::MuseGlimmer,
+    ModelFamily::NemoChonk,
 ];
 
 #[test]
@@ -667,6 +668,23 @@ fn every_model_family_has_an_itemised_mem_report() {
                 assert!(report.part_bytes("kv-target") > 0);
                 assert!(report.part_bytes("prefill-scratch") > 0);
             }
+            ModelFamily::NemoChonk => {
+                let spec = ModelSpec::from_config_json(
+                    r#"{"dim":256,"n_layers":7,"head_dim":256,"hidden_dim":512,"n_heads":4,"n_kv_heads":1,"rope_theta":10000.0,"norm_eps":1e-05,"vocab_size":1024,"tied_embeddings":false,"max_position_embeddings":4096,"ragged_attention":null,"nope":"nope","softmax_tanh_gating":null,"llama_4_scaling":null,"q_lora_rank":null,"qk_rope_head_dim":null,"qk_nope_head_dim":null,"kv_lora_rank":null,"v_head_dim":null,"ssmax_scaling":false,"lerope":false,"dsa":{"topk":64,"n_heads":4,"head_dim":128,"rope_head_dim":0,"match_nope":true,"ssmax_scaling":false,"norm_eps":1e-06,"sharing":"off,off,off,full,off,off,off","fp8_indexer":true,"fp8_kv_cache":true},"yarn":null,"kv_sharing":null,"moe":{"expert_parallel":1,"expert_model_parallel":1,"route_every_n":1,"first_k_dense_replace":0,"num_experts":4,"num_experts_per_tok":2,"num_expert_groups":1,"num_expert_groups_per_tok":1,"routed_scale":3.16,"expert_hidden_dim":128,"num_shared_experts":1,"expert_latent_dim":64,"expert_latent_rms_norm":true,"shortcut_moe_pos1":true,"experts_fake_quant":"mxfp4","renorm_strategy":"NORMALIZED_SIGMOID","use_load_balancing_bias":true,"router_bias_space":"score"},"hybrid_layer_pattern":"M-M*EME","layer_naming_convention":"megatron","ffn_type":"squared_relu","squared_relu_tanh_clamp_scale":16.0,"unemb_logits_in_fp32":true,"gdp":{"n_qk_heads":4,"n_v_heads":4,"qk_head_dim":64,"v_head_dim":32,"conv_kernel_size":4,"output_gate":"mamba2","decay":{"activation":"softplus","lower_bound":null},"num_householder":3},"residual":{"residual_discount":null,"wide_residual":{"num_residuals":3,"wide_embedding":false,"write_init_scale":0.01,"retention":{"init":0.999,"max_forget":0.1}}},"converted":{"PackMxfp4RoutedExperts":true}}"#,
+                )
+                .unwrap();
+                assert_eq!(spec.family, family);
+                let (report, total) =
+                    gaudium::engine::nemochonk::hbm_plan_report(&spec, 4096, 1).unwrap();
+                assert_complete_report("NemoChonk", &report, total);
+                assert!(report.part_bytes("target-embed") > 0);
+                assert!(report.part_bytes("target-lm-head") > 0);
+                assert!(report.part_bytes("target-attn") > 0);
+                assert!(report.part_bytes("target-mlp") > 0);
+                assert!(report.part_bytes("kv-target") > 0);
+                assert!(report.part_bytes("gdp-state") > 0);
+                assert!(report.part_bytes("prefill-scratch") > 0);
+            }
         }
     }
 }
@@ -683,7 +701,7 @@ fn every_live_engine_wires_mem_report_into_load() {
         "expected at least 4 live engines (qwen3, gemma4, inkling2, qwen4), found {live_engines:?}"
     );
 
-    for module in &live_engines {
+    for module in live_engines.iter().filter(|m| !engines::over_cards(&engine_dir, m)) {
         let candidate_file = engine_dir.join(format!("{module}.rs"));
         let candidate_dir = engine_dir.join(module).join("mod.rs");
         let src_path = if candidate_file.is_file() {
@@ -714,9 +732,11 @@ fn every_live_engine_wires_mem_report_into_load() {
         // its plan. Only the device opener may publish that plan. Check
         // both ends so the service cannot mask a missing child report.
         let publisher = match module.as_str() {
-            "direct_batch_worker" => {
+            // (the parent's side of the worker: the worker's side opens, in the root of the folder)
+            "direct_batch_worker/client" => {
                 assert!(src.contains("proxy.ledger == mem_report.totals()"));
-                assert!(src.contains("S::open_with_parent("));
+                let root = fs::read_to_string(engine_dir.join("direct_batch_worker/mod.rs")).unwrap();
+                assert!(root.contains("S::open_with_parent("));
                 // The lanes of both live in a one-lane load, which opens the card for them.
                 for (family, opener, open, reports) in [
                     ("qwen3", "runtime.rs", "engine::serve_lanes(", ["LiveReporter::for_active_device(", "engine::publish(&report, &live)"]),

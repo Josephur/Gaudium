@@ -18,10 +18,10 @@ use std::path::Path;
 
 use gaudium::core::kv_cache::KvDtype;
 use gaudium::engine::insight::{self, Unit, PENDING};
-use gaudium::engine::{gemma4, inkling2, muse_glimmer, qwen3, qwen4};
+use gaudium::engine::{gemma4, inkling2, muse_glimmer, nemochonk, qwen3, qwen4};
 use gaudium::model_spec::{ModelFamily, ModelSpec};
 
-const ALL: [ModelFamily; 9] = [
+const ALL: [ModelFamily; 10] = [
     ModelFamily::Qwen3,
     ModelFamily::Qwen3Moe,
     ModelFamily::Qwen35Dense,
@@ -31,6 +31,7 @@ const ALL: [ModelFamily; 9] = [
     ModelFamily::Gemma4Assistant,
     ModelFamily::Inkling2,
     ModelFamily::MuseGlimmer,
+    ModelFamily::NemoChonk,
 ];
 
 fn spec(json: &str) -> ModelSpec {
@@ -262,6 +263,13 @@ fn every_model_family_describes_its_step_taps_or_is_pending() {
                 let tm = muse_glimmer::tap_model(&s).expect("Muse Glimmer tap model");
                 assert_models("MuseGlimmer", family, &s, &[tm]);
             }
+            ModelFamily::NemoChonk => {
+                let s = spec(
+                    r#"{"dim":256,"n_layers":7,"head_dim":256,"hidden_dim":512,"n_heads":4,"n_kv_heads":1,"rope_theta":10000.0,"norm_eps":1e-05,"vocab_size":1024,"tied_embeddings":false,"max_position_embeddings":4096,"ragged_attention":null,"nope":"nope","softmax_tanh_gating":null,"llama_4_scaling":null,"q_lora_rank":null,"qk_rope_head_dim":null,"qk_nope_head_dim":null,"kv_lora_rank":null,"v_head_dim":null,"ssmax_scaling":false,"lerope":false,"dsa":{"topk":64,"n_heads":4,"head_dim":128,"rope_head_dim":0,"match_nope":true,"ssmax_scaling":false,"norm_eps":1e-06,"sharing":"off,off,off,full,off,off,off","fp8_indexer":true,"fp8_kv_cache":true},"yarn":null,"kv_sharing":null,"moe":{"expert_parallel":1,"expert_model_parallel":1,"route_every_n":1,"first_k_dense_replace":0,"num_experts":4,"num_experts_per_tok":2,"num_expert_groups":1,"num_expert_groups_per_tok":1,"routed_scale":3.16,"expert_hidden_dim":128,"num_shared_experts":1,"expert_latent_dim":64,"expert_latent_rms_norm":true,"shortcut_moe_pos1":true,"experts_fake_quant":"mxfp4","renorm_strategy":"NORMALIZED_SIGMOID","use_load_balancing_bias":true,"router_bias_space":"score"},"hybrid_layer_pattern":"M-M*EME","layer_naming_convention":"megatron","ffn_type":"squared_relu","squared_relu_tanh_clamp_scale":16.0,"unemb_logits_in_fp32":true,"gdp":{"n_qk_heads":4,"n_v_heads":4,"qk_head_dim":64,"v_head_dim":32,"conv_kernel_size":4,"output_gate":"mamba2","decay":{"activation":"softplus","lower_bound":null},"num_householder":3},"residual":{"residual_discount":null,"wide_residual":{"num_residuals":3,"wide_embedding":false,"write_init_scale":0.01,"retention":{"init":0.999,"max_forget":0.1}}},"converted":{"PackMxfp4RoutedExperts":true}}"#,
+                );
+                let tm = nemochonk::tap_model(&s).expect("NemoChonk tap model");
+                assert_models("NemoChonk", family, &s, &[tm]);
+            }
         }
     }
     // the pending list names each family once and nothing that is described
@@ -279,6 +287,7 @@ fn pending_module(family: ModelFamily) -> &'static str {
         ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant => "gemma4",
         ModelFamily::Inkling2 => "inkling2",
         ModelFamily::MuseGlimmer => "muse_glimmer",
+        ModelFamily::NemoChonk => "nemochonk",
         ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
             "qwen3"
         }
@@ -337,7 +346,7 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
     let pending: BTreeSet<&str> = PENDING.iter().map(|(f, _, _)| pending_module(*f)).collect();
     let loader = fs::read_to_string(engine_dir.join("mod.rs")).expect("read engine/mod.rs");
 
-    for module in &live {
+    for module in live.iter().filter(|m| !engines::over_cards(&engine_dir, m)) {
         let file = engine_dir.join(format!("{module}.rs"));
         let dir = engine_dir.join(module).join("mod.rs");
         let src_path = if file.is_file() { file } else { dir };
@@ -358,7 +367,7 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             let dir = engine_dir.join("qwen3/direct");
             let nic = fs::read_to_string(dir.join("nic.rs")).expect("Direct DSpine binding");
             let owner = fs::read_to_string(dir.join("runtime.rs")).expect("Direct DSpine owner");
-            let link = fs::read_to_string(engine_dir.join("qwen4/direct/worker/dspine.rs"))
+            let link = fs::read_to_string(engine_dir.join("direct_worker/dspine.rs"))
                 .expect("Direct DSpine transport");
             assert!(src.contains("runtime::run(") && src.contains("self.ready.tapped"));
             assert!(owner.contains("nic::Hooks::bind(") && owner.contains("nic::Hooks::close"));
@@ -372,7 +381,7 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             assert!(owner.contains("c.block(") && link.contains("tap.push(frame)"));
             continue;
         }
-        if module == "qwen4/direct/worker" {
+        if module == "direct_worker" {
             let owner = fs::read_to_string(engine_dir.join(module).join("owner.rs")).expect("Direct worker");
             let blocks = fs::read_to_string(engine_dir.join(module).join("dspine.rs")).expect("Direct block protocol");
             assert!(src.contains("DirectPlan::new(") && blocks.contains("tap.push(frame)"));
@@ -410,6 +419,28 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             );
             continue;
         }
+        if module == "nemochonk/runtime/engine" {
+            // The transport determines whether the reader can bind. The owning
+            // rank assembles verified hidden planes before publishing frames.
+            let taps = fs::read_to_string(engine_dir.join("nemochonk/cards/direct_stage/insight.rs"))
+                .expect("NemoChonk committed readers");
+            let (before, _) = src.split_once("direct_stage::spawn_with_readers(").expect("worker launch");
+            assert!(before.contains("nic_policy::check_and_note_process_nic_policy("));
+            assert!(before.contains("insight::select(") && before.contains("insight::capture("));
+            assert!(src.contains("sched.committed_observations = observe"));
+            assert!(before.contains("nic_policy.nic_cores_available_for_tools"));
+            assert!(taps.contains("if available") && taps.contains("DirectPlan::select("));
+            assert!(taps.contains("stock::preflight(") && taps.contains("check_routed_images()"));
+            assert!(taps.contains("s.exchange(") && src.contains("sched.reader_rank"));
+            assert!(taps.contains("impl TapSource for ") && taps.contains("OneLane::new(Taps::bind("));
+            assert!(taps.contains("LaneTaps::bind(") && taps.contains("t.begin(") && taps.contains("t.step("));
+            assert!(taps.contains("t.told(") && taps.contains("LaneEvent::Wrote(") && taps.contains("t.close()"));
+            assert!(taps.contains("Observation::Commit") && taps.contains("nic.commit("));
+            for own in ["begin_with_keys(", "completed_keys(", "DirectStep {", "nic::radar::", "nic::probes::Probes"] {
+                assert!(!taps.contains(own), "NemoChonk bypasses the shared tap interface (`{own}`)");
+            }
+            continue;
+        }
         if matches!(module.as_str(), "muse_glimmer/direct/engine" | "muse_glimmer/direct/worker") {
             // One owner behind the engine of this process and the one behind a worker, for one lane
             // and for several.
@@ -423,7 +454,7 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             assert!(resident.contains("taps.prefilled(") && resident.contains("taps.end()"));
             continue;
         }
-        if module == "direct_batch_worker" {
+        if module == "direct_batch_worker/client" {
             // A family that binds no taps refuses them here. These bind them, also for several lanes.
             assert!(src.contains("nic::options::untapped_reason("));
             for (family, binding, owners) in [

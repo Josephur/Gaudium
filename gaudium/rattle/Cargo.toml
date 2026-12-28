@@ -1,0 +1,9 @@
+[package]
+name = "gaudium-rattle"
+version = "0.0.3"
+edition = "2021"
+license = "MIT"
+description = "The Rust side of the parts of Gaudium written in Rattle"
+
+[features]
+trial = []

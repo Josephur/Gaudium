@@ -31,17 +31,34 @@ void main(tensor x, tensor g, tensor y, int eps_bits)
     const float64 g1 = v_f32_ld_tnsr_b(z, g); z[0] = 64;
     const float64 g2 = v_f32_ld_tnsr_b(z, g);
     const float64 zero = 0.f;
-    for (int p = idx[0]; p < idx[0] + isz[0]; ++p) {
-        int5 c = {0, p, 0, 0, 0};
-        const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
-        const float64 x1 = v_f32_sel_less_i32_b(lane, HC, a.v1, zero), x2 = v_f32_sel_less_i32_b(lane, HC, a.v2, zero);
-        const float64 mean = REDUCE64(x1 + x2, P8, P4, P2, P1) * invc;
-        const float64 d1 = v_f32_sel_less_i32_b(lane, HC, x1 - mean, zero), d2 = v_f32_sel_less_i32_b(lane, HC, x2 - mean, zero);
-        const float64 var = REDUCE64(d1 * d1 + d2 * d2, P8, P4, P2, P1) * invc;
-        const float64 s = v_rsqrt_f32(var + eps);
-        const float64 bias = mean * s * -1.0f;
-        float128 oo;
-        oo.v1 = v_f32_max_b((x1 * s + bias) * g1, zero); oo.v2 = v_f32_max_b((x2 * s + bias) * g2, zero);
-        v_bf16_st_tnsr(c, y, v_convert_f32_to_bf16_all_b(oo));
+    const int end = idx[0] + isz[0];
+    const int64 slot = lane & 1;
+    // A reduced variance is constant within each group of 16 lanes.
+    // Two positions can therefore share one reciprocal square root.
+    for (int base = idx[0]; base < end; base += 2) {
+        float64 means[2], lo[2], hi[2], packed = zero;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int p = base + j < end ? base + j : end - 1;
+            int5 c = {0, p, 0, 0, 0};
+            const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
+            const float64 x1 = v_f32_sel_less_i32_b(lane, HC, a.v1, zero), x2 = v_f32_sel_less_i32_b(lane, HC, a.v2, zero);
+            const float64 mean = REDUCE64(x1 + x2, P8, P4, P2, P1) * invc;
+            const float64 d1 = v_f32_sel_less_i32_b(lane, HC, x1 - mean, zero), d2 = v_f32_sel_less_i32_b(lane, HC, x2 - mean, zero);
+            const float64 var = REDUCE64(d1 * d1 + d2 * d2, P8, P4, P2, P1) * invc;
+            means[j] = mean; lo[j] = x1; hi[j] = x2;
+            packed = v_f32_sel_eq_i32_b(slot, j, var, packed);
+        }
+        const float64 scales = v_rsqrt_f32(packed + eps);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int5 c = {0, base + j, 0, 0, 0};
+            const float64 s = v_f32_shuffle_b(scales, (uchar256)(0x80 | j), 0, scales);
+            const float64 mean = means[j], x1 = lo[j], x2 = hi[j];
+            const float64 bias = mean * s * -1.0f;
+            float128 oo;
+            oo.v1 = v_f32_max_b((x1 * s + bias) * g1, zero); oo.v2 = v_f32_max_b((x2 * s + bias) * g2, zero);
+            v_bf16_st_tnsr(c, y, v_convert_f32_to_bf16_all_b(oo), 0, base + j < end);
+        }
     }
 }

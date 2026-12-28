@@ -163,14 +163,6 @@ fn end_jobs(jobs: Vec<LaneJob>, err: &str) {
     }
 }
 
-impl LaneView {
-    fn free() -> Self {
-        Self {
-            state: "free",
-            ..Self::default()
-        }
-    }
-}
 
 /// What a lane session reads its requests from.
 pub(super) struct HubFeed<'a> {

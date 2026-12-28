@@ -12,6 +12,7 @@ mod joint;
 mod layout;
 mod product;
 mod prompt;
+mod rotate;
 mod runtime;
 mod sample;
 mod spec;

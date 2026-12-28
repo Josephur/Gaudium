@@ -11,13 +11,16 @@ void main(tensor x, tensor y, tensor yb, tensor g, tensor b, tensor xo, tensor h
     const int5 isz = get_index_space_size();
     const int N = get_dim_size(x, 1), C = get_dim_size(x, 0);
     const float eps = *(float*)&eps_bits, invc = 1.0f / (float)C;
+    if (N <= 0) return;
     LANE_PATTERNS
     PAIR_PATTERNS
     for (int n = idx[0]; n < idx[0] + isz[0]; ++n) {
         float64 a0 = 0.f, a1 = 0.f;
-        for (int k = 0; k < C; k += 128) {
+#pragma unroll 4
+        for (int block = 0; block < C / 128; ++block) {
+            const int k = block * 128;
             const int5 c0 = {k, n, 0, 0, 0}, c1 = {k + 64, n, 0, 0, 0};
-            const float128 d = LD_SUM(((int5){k, rows ? n : 0, 0, 0, 0}), y, rows);
+            float128 d = LD_RESIDUAL(k, n, y, rows);
             const float64 u = v_f32_ld_tnsr_b(c0, x) + (d.v1 + v_f32_ld_tnsr_b(((int5){k, 0, 0, 0, 0}), yb));
             const float64 w = v_f32_ld_tnsr_b(c1, x) + (d.v2 + v_f32_ld_tnsr_b(((int5){k + 64, 0, 0, 0, 0}), yb));
             v_f32_st_tnsr(c0, xo, u);
@@ -27,7 +30,9 @@ void main(tensor x, tensor y, tensor yb, tensor g, tensor b, tensor xo, tensor h
         }
         const float64 mean = REDUCE_ADD(a0 + a1) * invc;
         a0 = 0.f; a1 = 0.f;
-        for (int k = 0; k < (C >> 6); k += 2) {
+#pragma unroll 4
+        for (int block = 0; block < C / 128; ++block) {
+            const int k = block * 2;
             const float64 u = X[k] - mean, w = X[k + 1] - mean;
             X[k] = u; X[k + 1] = w;
             a0 = a0 + u * u; a1 = a1 + w * w;
@@ -36,7 +41,9 @@ void main(tensor x, tensor y, tensor yb, tensor g, tensor b, tensor xo, tensor h
         // one Newton step on the table's reciprocal root
         const float64 q = v_rsqrt_f32(var);
         const float64 s = q * (1.5f - 0.5f * var * q * q);
-        for (int k = 0; k < C; k += 128) {
+#pragma unroll 4
+        for (int block = 0; block < C / 128; ++block) {
+            const int k = block * 128;
             const int5 w0 = {k, 0, 0, 0, 0}, w1 = {k + 64, 0, 0, 0, 0};
             float128 o;
             o.v1 = X[k >> 6] * s * v_f32_ld_tnsr_b(w0, g) + v_f32_ld_tnsr_b(w0, b);

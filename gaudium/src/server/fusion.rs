@@ -59,6 +59,9 @@ pub(super) fn open(
     if !direct && comparison.is_some_and(|c| c.selects(&m.id)) {
         return Err("DFusion cannot use this Direct profile".into());
     }
+    if m.cards > 1 {
+        return Err("DFusion trains on one card, not on several (--cards)".into());
+    }
     if m.lanes > 1 {
         if !direct || target.spec.is_some() || target.lanes != m.lanes as u64 {
             return Err(

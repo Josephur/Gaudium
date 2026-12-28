@@ -74,7 +74,12 @@ pub(super) struct RunFacts {
     pub kv_dtype: crate::verified::KvDtype,
     /// The keys are BF16 and the values FP8 (Direct Qwen3 and Muse Glimmer with FP8 weights).
     pub fp8_values: bool,
+    /// Sparse-attention indexer key cache format (`--indexer-cache`; `None`: not applicable).
+    pub indexer_kv_dtype: Option<crate::verified::KvDtype>,
     pub drafter: Option<DrafterFacts>,
+    /// Every part of the weights with the format the load runs it in, for a family whose load
+    /// decides more parts than the two flags above say (empty: the flags say all).
+    pub parts: Vec<(&'static str, String)>,
     /// The engine was loaded with image input.
     pub vision: bool,
     /// Exact device-memory ledger `[weights, kv, state, scratch, workspace]` of the loaded engine.
@@ -82,6 +87,21 @@ pub(super) struct RunFacts {
 }
 
 impl RunFacts {
+    /// The format of part `name`, when the load says its parts.
+    pub(super) fn part(&self, name: &str) -> Option<&str> {
+        self.parts.iter().find(|(part, _)| *part == name).map(|(_, word)| word.as_str())
+    }
+
+    /// `,"formats":{..}`: every part of the weights in the words of the load's own record
+    /// (nothing for a load that says no parts).
+    pub(super) fn parts_member(&self) -> String {
+        if self.parts.is_empty() {
+            return String::new();
+        }
+        let items: Vec<String> = self.parts.iter().map(|(part, word)| format!("{}:{}", jq(part), jq(word))).collect();
+        format!(",\"formats\":{{{}}}", items.join(","))
+    }
+
     /// The K/V format in the words of `--kv-cache`, and `bf16-fp8` for BF16 keys and FP8 values.
     pub(super) fn kv_name(&self) -> &'static str {
         if self.fp8_values { "bf16-fp8" } else { crate::core::kv_cache::kv_dtype_name(self.kv_dtype) }
@@ -303,6 +323,46 @@ fn jopt(v: Option<f64>, prec: usize) -> String {
 
 /// The `precision` object of a model description.
 fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -> String {
+    if let Some(nc) = spec.nemochonk.as_deref() {
+        let dense = if facts.fp8_weights { "FP8" } else { "BF16" };
+        let experts = if facts.fp8_moe_experts { "FP8" } else { "MXFP4" };
+        let kv = if crate::verified::kv_is_fp8(facts.kv_dtype) { "FP8" } else { "BF16" };
+        let indexer_keys = match facts.indexer_kv_dtype {
+            Some(d) => if crate::verified::kv_is_fp8(d) { "FP8" } else { "BF16" },
+            None => if nc.dsa.fp8_indexer { "FP8" } else { "BF16" },
+        };
+        let state = "FP32";
+        let mut weights = format!("{dense} dense + {experts} experts");
+        let fp8 = |part: &str| facts.part(part).is_some_and(|w| w.starts_with("fp8"));
+        for (part, words) in [("recurrent", "recurrent mixers"), ("attention", "attention"), ("latent", "expert projections"), ("target-head", "head")] {
+            if fp8(part) {
+                weights.push_str(&format!(" + FP8 {words}"));
+            }
+        }
+        let mut out = format!(
+            "{{\"weights\":{},\"dense\":{},\"experts\":{},\"kv\":{},\"indexer_keys\":{},\"state\":{}",
+            jq(&weights),
+            jq(dense),
+            jq(experts),
+            jq(kv),
+            jq(indexer_keys),
+            jq(state),
+        );
+        if facts.drafter.is_some() {
+            let mut drafter = format!(
+                "{} dense + {} experts",
+                if fp8("drafter-layers") { "FP8" } else { "BF16" },
+                if fp8("drafter-experts") { "FP8" } else { "MXFP4" },
+            );
+            if let Some(head) = facts.part("draft-head").filter(|w| w.starts_with("fp8")) {
+                drafter.push_str(&format!(" + {head} head"));
+            }
+            out.push_str(&format!(",\"drafter\":{}", jq(&drafter)));
+        }
+        out.push_str(&facts.parts_member());
+        out.push('}');
+        return out;
+    }
     let matrix = dt.and_then(|d| d.matrix).map(|d| {
         if facts.lbf16_weights && d == SynDataType::Bf16 {
             "LBF16"
@@ -633,8 +693,12 @@ pub(super) fn waterfall_json(w: &crate::synapse::waterfall::Snapshot, event: Opt
 /// `text_prefill_ms` is the prefill without them.
 /// The `prefix_cache` object of `/props`: what the engine keeps to resume a prefill from, and
 /// what its requests took over so far.
-pub fn prefix_json(p: &crate::engine::qwen3::prefix_cache::PrefixStats) -> String {
-    format!(
+pub(super) fn prefix_json(
+    p: &crate::engine::qwen3::prefix_cache::PrefixStats,
+    monitor: Option<crate::engine::nemochonk::runtime::engine::PersistenceStats>,
+    ram: Option<crate::cache_ram::CacheStats>,
+) -> String {
+    let mut out = format!(
         "{{\"positions\":{},\"position_bytes\":{},\"held_positions\":{},\"held_tokens\":{},\
          \"requests\":{},\"hits\":{},\"reused_tokens\":{},\
          \"last\":{{\"hit\":{},\"prompt_tokens\":{},\"reused_tokens\":{},\"common_tokens\":{}}}{}}}",
@@ -649,8 +713,32 @@ pub fn prefix_json(p: &crate::engine::qwen3::prefix_cache::PrefixStats) -> Strin
         p.last_prompt_rows,
         p.last_reused_rows,
         p.last_lcp,
-        p.files.map_or(String::new(), |f| format!(",\"files\":{{\"saved\":{},\"saved_bytes\":{},\"skipped\":{}}}", f.saved, f.saved_bytes, f.skipped)),
-    )
+        p.files.map(|f| monitor.map_or(f, |m| m.files)).map_or(String::new(), |f| format!(",\"files\":{{\"saved\":{},\"saved_bytes\":{},\"skipped\":{}}}", f.saved, f.saved_bytes, f.skipped)),
+    );
+    if let Some(m) = monitor {
+        let entries = ram.map_or(m.disk_entries, |r| r.entries);
+        let r = ram.unwrap_or_default();
+        out.pop();
+        out.push_str(&format!(
+            r#","lookup_attempts":{},"lookup_hits":{},"lookup_hit_rate":{:.6},"lookup_accepted_tokens":{},"mixed_depth_draft_batches":{},"peak_wave_depth":{},"peak_decode_lanes":{}"#,
+            m.lookup_attempts, m.lookup_hits, m.lookup_hits as f64 / m.lookup_attempts.max(1) as f64,
+            m.lookup_accepted_tokens, m.mixed_depth_draft_batches, m.peak_wave_depth, m.peak_decode_lanes,
+        ));
+        out.push_str(&format!(
+            ",\"ram_bytes\":{},\"disk_bytes\":{},\"hits_local\":{},\"hits_ram\":{},\"hits_disk\":{},\
+             \"restore_ms\":{:.3},\"evictions\":{},\"prefix_tree_entries\":{},\"disk_entries\":{},\
+             \"rollbacks\":{},\"queue_depth\":{},\"dropped_writes\":{},\"coalesced_waiters\":{},\
+             \"capture_total_rows\":{},\"capture_delta_rows\":{},\"capture_reused_base_rows\":{},\
+             \"parent_read_bytes\":{},\"parent_read_passes\":{},\"capture_d2h_ms\":{:.6},\"capture_d2h_gbps\":{:.6},\"restore_h2d_ms\":{:.6},\
+             \"restore_h2d_gbps\":{:.6},\"prewarm_compiled_entries\":{},\"catalog_entries\":{}}}",
+            r.held_bytes, m.disk_bytes, m.hits_local, m.hits_ram, m.hits_disk, m.restore_ms,
+            r.evictions, entries, m.disk_entries, m.rollbacks, m.queue_depth, m.dropped_writes,
+            m.coalesced_waiters, m.capture_total_rows, m.capture_delta_rows, m.capture_reused_base_rows,
+            m.parent_read_bytes, m.parent_read_passes, m.capture_d2h_ms, m.capture_d2h_gbps, m.restore_h2d_ms, m.restore_h2d_gbps,
+            m.prewarm_compiled_entries, m.catalog_entries,
+        ));
+    }
+    out
 }
 
 /// The `cache_ram` object of `/props`: the store's budget and what it holds, its counters, and
@@ -659,11 +747,12 @@ pub fn prefix_json(p: &crate::engine::qwen3::prefix_cache::PrefixStats) -> Strin
 pub fn cache_ram_json(
     st: &crate::cache_ram::CacheStats,
     facts: Option<&crate::engine::qwen3::host_tier::TierFacts>,
+    snapshots: Option<crate::cache_ram::SnapshotStats>,
 ) -> String {
     let mut out = format!(
         "{{\"budget_bytes\":{},\"held_bytes\":{},\"entries\":{},\"held_tokens\":{},\"held_positions\":{},\
          \"saves\":{},\"save_bytes\":{},\"save_ms\":{:.1},\"restores\":{},\"restore_bytes\":{},\"restore_ms\":{:.1},\
-         \"evictions\":{},\"dropped_positions\":{},\"refused\":{},\"yielded\":{}",
+         \"evictions\":{},\"dropped_positions\":{},\"refused\":{},\"yielded\":{},\"saves_given_up\":{},\"restores_given_up\":{}",
         st.budget_bytes,
         st.held_bytes,
         st.entries,
@@ -679,7 +768,16 @@ pub fn cache_ram_json(
         st.dropped_states,
         st.refused,
         st.yielded,
+        st.late_saves,
+        st.late_restores,
     );
+    if let Some(s) = snapshots {
+        out.push_str(&format!(
+            ",\"snapshots\":{{\"hits\":{},\"prefetched_hits\":{},\"misses\":{},\"restored_tokens\":{},\
+             \"restore_bytes\":{},\"restore_ms\":{:.3},\"restore_gbps\":{:.6}}}",
+            s.hits, s.prefetched_hits, s.misses, s.restored_tokens, s.restore_bytes, s.restore_ms, s.restore_gbps(),
+        ));
+    }
     if let Some(f) = facts {
         out.push_str(&format!(
             ",\"engine\":{{\"bytes_per_token\":{},\"bytes_per_position\":{},\"drafter_ring_bytes\":{},\
@@ -777,6 +875,30 @@ pub fn vision_section_json(
 mod tests {
     use super::*;
     use crate::json;
+
+    #[test]
+    fn cache_ram_snapshot_stats_are_additive_and_weighted_by_elapsed_time() {
+        let cache = crate::cache_ram::SharedCache::new(4 << 20, 0, false, false);
+        assert_eq!(cache.snapshot_stats().restore_gbps(), 0.0);
+        cache.record_snapshot_miss();
+        cache.record_snapshot_hit(32, 4_000_000, 1.0, true);
+        cache.record_snapshot_hit(64, 6_000_000, 3.0, false);
+        let props = |snap| json::parse_json(&cache_ram_json(&cache.stats(), None, snap)).unwrap();
+        let plain = props(None);
+        assert!(plain.get("snapshots").is_none());
+        let full = props(Some(cache.snapshot_stats()));
+        for key in ["budget_bytes", "held_bytes", "restores", "restore_bytes", "restore_ms"] {
+            assert_eq!(plain.get(key).unwrap().as_f64(), full.get(key).unwrap().as_f64());
+        }
+        let s = full.get("snapshots").unwrap();
+        assert_eq!(s.get("hits").unwrap().as_u64(), Some(2));
+        assert_eq!(s.get("prefetched_hits").unwrap().as_u64(), Some(1));
+        assert_eq!(s.get("misses").unwrap().as_u64(), Some(1));
+        assert_eq!(s.get("restored_tokens").unwrap().as_u64(), Some(96));
+        assert_eq!(s.get("restore_bytes").unwrap().as_u64(), Some(10_000_000));
+        assert_eq!(s.get("restore_ms").unwrap().as_f64(), Some(4.0));
+        assert_eq!(s.get("restore_gbps").unwrap().as_f64(), Some(2.5));
+    }
 
     fn dspine(ks: &[u64]) -> DrafterFacts {
         DrafterFacts {
@@ -930,7 +1052,9 @@ mod tests {
             moe_slots: MoeSlots::default(),
             kv_dtype: crate::verified::KvDtype::KvBf16,
             fp8_values: false,
+            indexer_kv_dtype: None,
             drafter: Some(dspine(&[15, 7])),
+            parts: Vec::new(),
             vision: false,
             hbm_bytes: Some([
                 40_000_000_000,
@@ -987,7 +1111,9 @@ mod tests {
             moe_slots: MoeSlots::default(),
             kv_dtype: crate::verified::KvDtype::KvBf16,
             fp8_values: false,
+            indexer_kv_dtype: None,
             drafter: None,
+            parts: Vec::new(),
             vision: false,
             hbm_bytes: None,
         };
@@ -1059,7 +1185,9 @@ mod tests {
             moe_slots: MoeSlots::default(),
             kv_dtype: crate::verified::KvDtype::KvBf16,
             fp8_values: false,
+            indexer_kv_dtype: None,
             drafter: None,
+            parts: Vec::new(),
             vision: false,
             hbm_bytes: None,
         };
@@ -1083,7 +1211,9 @@ mod tests {
             moe_slots: MoeSlots::default(),
             kv_dtype: crate::verified::KvDtype::KvBf16,
             fp8_values: false,
+            indexer_kv_dtype: None,
             drafter: None,
+            parts: Vec::new(),
             vision: false,
             hbm_bytes: None,
         };

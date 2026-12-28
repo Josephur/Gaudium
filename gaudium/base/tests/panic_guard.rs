@@ -1,0 +1,296 @@
+//! Every way in which Rattle code ends its thread leaves the process a way out in order, and the process never ends
+//! while it may have a card. Each case runs in a process of its own: this test program again, with the case in its
+//! environment.
+// (not `required-features`: a runner that asks for every test program by name would then fail without the feature)
+#![cfg(feature = "rattle-trial")]
+use gaudium_base::{panic_guard, signals};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const CASE: &str = "GAUDIUM_TEST_PANIC_CASE";
+/// The limit of the way out in the cases that use it up.
+const SHORT: Duration = Duration::from_millis(500);
+
+extern "C" fn foreign(_: i32) {}
+
+/// What the loader of the card's runtime does to the handlers.
+#[allow(unsafe_code)]
+fn take_the_handlers() {
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    for sig in [4, 5, 6, 15] {
+        // SAFETY: the handler does nothing.
+        unsafe { signal(sig, foreign as extern "C" fn(i32) as usize) };
+    }
+}
+
+/// `file` mapped and closed, as the runtime leaves a device whose memory is still in use.
+#[allow(unsafe_code)]
+fn map(file: &Path) -> impl FnOnce() {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn mmap(at: *mut std::ffi::c_void, n: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut std::ffi::c_void;
+        fn munmap(at: *mut std::ffi::c_void, n: usize) -> i32;
+    }
+    let f = std::fs::File::open(file).unwrap();
+    // SAFETY: a private read-only mapping of a file of one page.
+    let at = unsafe { mmap(std::ptr::null_mut(), 4096, 1, 2, f.as_raw_fd(), 0) };
+    let at = at as usize;
+    assert_ne!(at, usize::MAX);
+    // SAFETY: the mapping made above, which nobody else has.
+    move || assert_eq!(unsafe { munmap(at as *mut _, 4096) }, 0)
+}
+
+fn this_thread() -> u32 {
+    std::fs::read_link("/proc/thread-self").unwrap().file_name().unwrap().to_str().unwrap().parse().unwrap()
+}
+
+fn until(file: &Path) {
+    while !file.exists() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Not a test of its own: does nothing without a case. The case is what is wrong, the kind of the panic, and a folder.
+#[test]
+fn child() {
+    static QUEUED: AtomicU32 = AtomicU32::new(0);
+    static PANICS: AtomicU32 = AtomicU32::new(0);
+    static HELD: Mutex<()> = Mutex::new(());
+    let Ok(case) = std::env::var(CASE) else { return };
+    let [how, kind, dir] = case.splitn(3, ' ').collect::<Vec<_>>()[..] else { panic!("{case}") };
+    let (kind, dir, hangs): (u32, _, _) = (kind.parse().unwrap(), PathBuf::from(dir), how.starts_with("hangs"));
+    signals::install();
+    panic_guard::install().unwrap();
+    take_the_handlers();
+    signals::reassert();
+    // (in the case `race` the kind is the limit)
+    let limit = if hangs || how.starts_with("sent") { SHORT } else { Duration::from_secs(20) };
+    let (kind, limit) = if how == "race" { (0, Duration::from_micros(200 * kind as u64)) } else { (kind, limit) };
+    panic_guard::set_limit(limit);
+    // (a server is not alone: there a stop from outside may come too)
+    if !how.contains("server") {
+        panic_guard::only_the_guard_may_stop();
+    }
+    let card = panic_guard::opening().unwrap();
+    let start = Instant::now();
+    // the cases where somebody else sends a signal
+    let how_waits = how.starts_with("sent");
+    if how_waits {
+        std::fs::write(dir.join("ready"), "").unwrap();
+    }
+    std::thread::spawn(move || {
+        let _held = hangs.then(|| HELD.lock().unwrap());
+        PANICS.store(this_thread(), SeqCst);
+        while QUEUED.load(SeqCst) == 0 || how_waits {
+            std::thread::yield_now();
+        }
+        gaudium_rattle::trial_panic(kind);
+        println!("no panic");
+        std::process::abort();
+    });
+    // the owner of a card: work queued all the time, until a stop is asked
+    while !signals::term_requested() {
+        QUEUED.store(5, SeqCst);
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(start.elapsed() < Duration::from_secs(20), "no stop was asked");
+    }
+    let hit = panic_guard::first_hit();
+    println!("hit: {}", hit.map_or("none".into(), |h| format!("{} own {} there {}", h.signal, h.own, h.thread == PANICS.load(SeqCst) as i32)));
+    println!("stops: guard {} outside {}", panic_guard::asked_to_stop(), signals::stops_from_outside());
+    assert_eq!(panic_guard::opening().map(|c| c.closed(true)).is_err(), hit.is_some(), "a card was opened behind a panic");
+    let (device, freed) = (dir.join("accel/accel0"), dir.join("freed"));
+    // what still has the card when the owner is through, or hangs, and gives it back once the test says so
+    let mut card = Some(card);
+    match how.trim_start_matches("hangs") {
+        "+open" | "open" => {
+            let card = card.take().unwrap();
+            std::thread::spawn(move || (until(&freed), card.closed(true)));
+        }
+        // the owner looked at the stops and closes its card now. A stop from outside comes before that is through
+        "late-term" | "late-term-server" => {
+            assert_eq!(signals::stops_from_outside(), 0);
+            std::fs::write(dir.join("ready"), "").unwrap();
+            while signals::stops_from_outside() == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        "dropped" => drop(card.take()),
+        "+device" | "device" => {
+            let f = std::fs::File::open(&device).unwrap();
+            std::thread::spawn(move || (until(&freed), drop(f)));
+        }
+        "+mapped" | "mapped" => {
+            let free = map(&device);
+            std::thread::spawn(move || (until(&freed), free()));
+        }
+        "+child" | "child" => {
+            let mut worker = Command::new("sh").args(["-c", "until [ -e \"$0\" ]; do sleep 0.01; done"]).arg(&freed).spawn().unwrap();
+            std::thread::spawn(move || worker.wait());
+        }
+        _ => {}
+    }
+    if let Some(card) = card {
+        card.closed(how != "failed");
+    }
+    let _wait = HELD.lock().unwrap();
+    while QUEUED.load(SeqCst) > 0 {
+        std::thread::sleep(Duration::from_millis(1));
+        QUEUED.fetch_sub(1, SeqCst);
+    }
+    println!("the owner is through");
+    assert_ne!(how, "error", "the program ends with an error");
+}
+
+/// A case under way, and the files that what it writes goes to.
+struct Case {
+    child: Child,
+    dir: PathBuf,
+    start: Instant,
+}
+
+impl Case {
+    fn new(how: &str, kind: usize) -> Self {
+        let dir = std::env::temp_dir().join(format!("gaudium-panic-guard-{}-{how}-{kind}", std::process::id()));
+        std::fs::create_dir_all(dir.join("accel")).unwrap();
+        std::fs::write(dir.join("accel/accel0"), [0; 4096]).unwrap();
+        let file = |name| Stdio::from(std::fs::File::create(dir.join(name)).unwrap());
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "child", "--nocapture", "--test-threads=1"])
+            .env(CASE, format!("{how} {kind} {}", dir.display()))
+            .stdout(file("out"))
+            .stderr(file("err"))
+            .spawn()
+            .unwrap();
+        Self { child, dir, start: Instant::now() }
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.dir.join(name)).unwrap()
+    }
+
+    /// Its exit code, standard error and output, and how long it took.
+    fn end(mut self) -> (Option<i32>, String, String, Duration) {
+        while self.child.try_wait().unwrap().is_none() {
+            if self.start.elapsed() > Duration::from_secs(30) {
+                self.child.kill().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let took = self.start.elapsed();
+        let all = (self.child.wait().unwrap().code(), self.read("err"), self.read("out"), took);
+        std::fs::remove_dir_all(&self.dir).unwrap();
+        all
+    }
+}
+
+#[test]
+fn every_kind_of_panic_ends_in_order() {
+    let runs: Vec<_> = (0..gaudium_rattle::TRIAL_PANICS.len()).map(|k| Case::new("ordered", k)).collect();
+    let signal = ["SIGILL", "SIGILL", "SIGTRAP", "SIGILL", "SIGILL", "SIGABRT"];
+    for (k, r) in runs.into_iter().enumerate() {
+        let (code, err, out, took) = r.end();
+        let name = gaudium_rattle::TRIAL_PANICS[k];
+        println!("{name}: {code:?} after {took:?}: {}", err.lines().find(|l| l.contains("gaudium: a panic")).unwrap_or("-"));
+        assert_eq!(code, Some(panic_guard::EXIT_CODE), "{name}: {err}{out}");
+        assert!(out.contains("the owner is through") && !out.contains("no panic"), "{name}: {out}");
+        let number = [4, 4, 5, 4, 4, 6][k];
+        assert!(out.contains(&format!("hit: {number} own true there true")) && out.contains("stops: guard true outside 0"), "{name}: {out}");
+        assert!(err.contains(&format!("gaudium: a panic ({}", signal[k])) && err.contains("went well") && !err.contains("NOT IN ORDER"), "{name}: {err}");
+        assert!(took < Duration::from_secs(10), "{name}: {took:?}");
+    }
+}
+
+/// Neither the limit nor the end of the program ends the process while something in it may have a card.
+#[test]
+fn the_process_stays_while_it_may_have_a_card() {
+    let whys = [("open", "is not confirmed"), ("device", "device of a card open"), ("mapped", "memory of a card mapped"), ("child", "a child process is still there")];
+    let cases = whys.iter().flat_map(|&(how, why)| [(how.to_string(), why, false), (format!("hangs+{how}"), why, true)]);
+    let mut runs: Vec<_> = cases.map(|(how, why, hangs)| (Case::new(&how, 0), how, why, hangs)).collect();
+    // each says that it stays, and does
+    for (run, how, ..) in &mut runs {
+        while !run.read("err").contains("The process stays") {
+            assert!(run.child.try_wait().unwrap().is_none() && run.start.elapsed() < Duration::from_secs(20), "{how}: {}", run.read("err"));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    std::thread::sleep(3 * SHORT);
+    for (run, how, ..) in &mut runs {
+        assert!(run.child.try_wait().unwrap().is_none(), "{how}: ended with a card: {}", run.read("err"));
+        std::fs::write(run.dir.join("freed"), "").unwrap();
+    }
+    for (run, how, why, hangs) in runs {
+        let (code, err, out, _) = run.end();
+        assert_eq!(code, Some(panic_guard::EXIT_NOT_IN_ORDER), "{how}: {err}{out}");
+        assert!(err.contains(why) && !err.contains("went well"), "{how}: {err}");
+        assert_eq!((err.contains("did not end in time"), out.contains("the owner is through")), (hangs, !hangs), "{how}: {err}{out}");
+    }
+}
+
+#[test]
+fn a_way_out_that_goes_wrong_has_a_code_of_its_own() {
+    let runs = ["hangs", "failed", "error"].map(|how| (how, Case::new(how, 0)));
+    for (how, run) in runs {
+        let (code, err, out, took) = run.end();
+        assert_eq!(code, Some(panic_guard::EXIT_NOT_IN_ORDER), "{how}: {err}{out}");
+        assert!(err.contains("NOT IN ORDER") && !err.contains("went well"), "{how}: {err}");
+        assert_eq!((err.contains("did not end in time"), took >= SHORT && how == "hangs"), (how == "hangs", how == "hangs"), "{how}: {took:?} {err}");
+    }
+}
+
+/// A panic and a stop that somebody else sent can be told from the guard's.
+#[test]
+fn signals_from_outside_are_not_the_guards() {
+    for (how, signal, hit, stops, code) in [
+        // (it parks whichever thread got it, here the one that would end the program)
+        ("sent-ill", "ILL", "hit: 4 own false", "guard true outside 0", panic_guard::EXIT_NOT_IN_ORDER),
+        ("sent-term", "TERM", "hit: none", "guard false outside 1", 0),
+        // behind every look at the stops, while the card closes
+        ("late-term", "TERM", "hit: 4 own true", "guard true outside 0", panic_guard::EXIT_NOT_IN_ORDER),
+        ("late-term-server", "TERM", "hit: 4 own true", "guard true outside 0", panic_guard::EXIT_CODE),
+    ] {
+        let run = Case::new(how, 0);
+        until(&run.dir.join("ready"));
+        assert!(Command::new("sh").args(["-c", &format!("kill -{signal} {}", run.child.id())]).status().unwrap().success());
+        let (ended, err, out, _) = run.end();
+        assert_eq!(ended, Some(code), "{how}: {err}{out}");
+        assert!(out.contains(hit) && out.contains(stops), "{how}: {err}{out}");
+    }
+}
+
+/// The limit is over at about the time the program ends: one of the two settles how it went, never both.
+#[test]
+fn the_limit_and_the_end_never_both_have_their_way() {
+    let (mut well, mut late) = (0, 0);
+    for round in 0..10 {
+        let runs: Vec<_> = (0..12).map(|i| Case::new("race", 2 * i + round * 7 % 60)).collect();
+        for run in runs {
+            let (code, err, out, _) = run.end();
+            let (said_well, said_not) = (err.contains("went well"), err.contains("NOT IN ORDER"));
+            assert!(said_well != said_not, "{err}{out}");
+            assert_eq!(code, Some(if said_well { panic_guard::EXIT_CODE } else { panic_guard::EXIT_NOT_IN_ORDER }), "{err}{out}");
+            if said_well { well += 1 } else { late += 1 }
+        }
+    }
+    println!("{well} went well, {late} were late");
+    assert!(well > 0 && late > 0, "{well} went well, {late} were late: no race");
+}
+
+/// A card whose owner was lost without a word is never given up.
+#[test]
+fn a_card_that_nobody_closed_keeps_the_process() {
+    let mut run = Case::new("dropped", 0);
+    while !run.read("err").contains("The process stays") {
+        assert!(run.start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(3 * SHORT);
+    assert!(run.child.try_wait().unwrap().is_none());
+    // (no card is there: the test ends its own process)
+    run.child.kill().unwrap();
+    assert_eq!(run.end().0, None);
+}

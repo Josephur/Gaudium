@@ -200,8 +200,15 @@ impl DirectPlan {
         lanes: Lanes,
         probes_file: Option<&Path>,
     ) -> Result<Option<Self>, String> {
+        Self::select(model, max_ctx, lanes, probes_file, false)
+    }
+
+    /// A family that handles GDMTAPS1 itself can also run the shared readers.
+    pub(crate) fn select(
+        model: TapModel, max_ctx: u64, lanes: Lanes, probes_file: Option<&Path>, captures: bool,
+    ) -> Result<Option<Self>, String> {
         let o = options::get();
-        if o.watchdog || o.recorder || o.capture_dir.is_some() {
+        if o.watchdog || o.recorder || (!captures && o.capture_dir.is_some()) {
             return Err(
                 "Direct NIC taps support only context radar, mind reader and observatory".into(),
             );
@@ -225,8 +232,14 @@ impl DirectPlan {
         };
         // the radar of every image this backend accepts: no long summaries, no packed keys
         let cores = Cores { radar_caps: 0, ..Cores::all() };
+        // A separately owned capture has its own lane and tensor contract.
+        let readers;
+        let o = if captures && o.capture_dir.is_some() {
+            readers = options::Options { capture_dir: None, capture_tensors: vec![], ..o.clone() };
+            &readers
+        } else { o };
         let (radar, probes, unit) =
-            match super::want_for(&model, max_ctx, lanes.count, cores, ask, SteerAsk::Kernel)? {
+            match super::want_with(o, &model, max_ctx, lanes.count, cores, ask, SteerAsk::Kernel)? {
                 Some(w) => (w.radar, w.probes, w.calibrate),
                 None if observe => (None, None, None),
                 None => return Ok(None),

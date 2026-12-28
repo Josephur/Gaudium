@@ -1,0 +1,704 @@
+//! Opens a stage, runs its programs and copies, and serves the worker's requests ([`CardStageBackend`]).
+
+mod open;
+mod run;
+mod prefix;
+use crate::engine::multi_card::worker::{PrefixPart, PrefixData};
+
+use super::*;
+use crate::engine::multi_card::worker::WorkerCmd;
+
+impl CardStageBackend for DirectStageBackend {
+    fn prewarm_compiled_entries(&self) -> u64 {
+        (self.decode_cache.stats().entries + self.mtp_cache.stats().entries
+            + self.prefill_cache.stats().entries + self.wide_moe_cache.stats().entries) as u64
+    }
+
+    fn prefix_part(&mut self, part: PrefixPart) -> Result<PrefixData, String> {
+        prefix::transfer(self, part)
+    }
+
+    fn hbm_used_bytes(&self) -> u64 {
+        self.arena
+            .total_hbm_bytes
+            .saturating_add(self.observations.as_ref().map_or(0, |o| o.hbm))
+            .saturating_add(self.border_banks_layout.map_or(0, |l| l.total_bytes))
+            .saturating_add(self.vision.as_ref().map_or(0, StageVision::hbm_bytes))
+    }
+
+    fn rx_span(&self, rows: u32) -> Result<CardSpan, String> {
+        self.border_span(rows, false, ExpertClass::Reading)
+    }
+
+    fn tx_span(&self, rows: u32) -> Result<CardSpan, String> {
+        self.border_span(rows, true, ExpertClass::Reading)
+    }
+
+    fn step_rx_span(&self, rows: u32) -> Result<CardSpan, String> {
+        self.border_span(rows, false, ExpertClass::Writing)
+    }
+
+    fn step_tx_span(&self, rows: u32) -> Result<CardSpan, String> {
+        self.border_span(rows, true, ExpertClass::Writing)
+    }
+
+    fn border_buffers(&self) -> usize {
+        if self.border_banks_layout.is_some() { 2 } else { 1 }
+    }
+
+    fn rx_span_bank(&self, bank: BorderBank, rows: u32) -> Result<CardSpan, String> {
+        self.border_span_for_bank(bank, rows, false, ExpertClass::Reading)
+    }
+
+    fn tx_span_bank(&self, bank: BorderBank, rows: u32) -> Result<CardSpan, String> {
+        self.border_span_for_bank(bank, rows, true, ExpertClass::Reading)
+    }
+
+    fn step_rx_span_bank(&self, bank: BorderBank, rows: u32) -> Result<CardSpan, String> {
+        self.border_span_for_bank(bank, rows, false, ExpertClass::Writing)
+    }
+
+    fn step_tx_span_bank(&self, bank: BorderBank, rows: u32) -> Result<CardSpan, String> {
+        self.border_span_for_bank(bank, rows, true, ExpertClass::Writing)
+    }
+
+    fn stage_rx_from_bank(
+        &mut self,
+        bank: BorderBank,
+        rows: u32,
+        is_step: bool,
+    ) -> Result<(), String> {
+        self.stage_border_bank(bank, rows, is_step, false)
+    }
+
+    fn stage_tx_to_bank(
+        &mut self,
+        bank: BorderBank,
+        rows: u32,
+        is_step: bool,
+    ) -> Result<(), String> {
+        self.stage_border_bank(bank, rows, is_step, true)
+    }
+
+    fn exec_step(
+        &mut self,
+        input_tokens: &[i32],
+        slices: &[LaneStepSlice],
+        snapshot_for_rollback: bool,
+    ) -> Result<Vec<i32>, String> {
+        Ok(self
+            .exec_step_with_logits(input_tokens, slices, snapshot_for_rollback, false)?
+            .0)
+    }
+
+    fn exec_step_with_logits(
+        &mut self,
+        input_tokens: &[i32],
+        slices: &[LaneStepSlice],
+        snapshot_for_rollback: bool,
+        want_logits: bool,
+    ) -> Result<(Vec<i32>, Vec<f32>), String> {
+        let scores = if want_logits { Scores::Rows } else { Scores::None };
+        let out = self.exec_step_scored(input_tokens, slices, snapshot_for_rollback, scores)?;
+        Ok((out.tokens, out.logits_f32))
+    }
+
+    fn read_scores(&mut self, lane: usize, first: u32, rows: u32) -> Result<Vec<u16>, String> {
+        let vocab = self.arena.head.as_ref().ok_or("only the last stage has scores")?.1.vocab_size;
+        let base = self.arena_base()?;
+        let span = kept_scores(&self.arena, base, lane, vocab, first, rows)?
+            .ok_or_else(|| format!("no scores of rows {first}+{rows} of lane {lane} are kept"))?;
+        self.download_bf16(span)
+    }
+
+    fn exec_step_scored(
+        &mut self,
+        input_tokens: &[i32],
+        slices: &[LaneStepSlice],
+        snapshot_for_rollback: bool,
+        scores: Scores,
+    ) -> Result<StepOutput, String> {
+        let is_first = self.arena.rank == 0;
+        let is_last = self.arena.rank + 1 == self.arena.world_size;
+        let dim = self.spec.dim as usize;
+        let mut all = StepOutput::default();
+        let mut row_off = 0u32;
+
+        if self.profile_enabled {
+            self.reset_step_profile();
+        }
+        let step_t0 = Instant::now();
+
+        if slices.len() > 1 {
+            if let Some(packed_out) = self.try_exec_packed_step_scored(
+                input_tokens,
+                slices,
+                snapshot_for_rollback,
+                scores,
+                step_t0,
+            )? {
+                return Ok(packed_out);
+            }
+        }
+
+        for sl in slices {
+            if snapshot_for_rollback && sl.lane < self.lane_states.len() {
+                let st = &mut self.lane_states[sl.lane];
+                st.rollback_snap = Some(GdpRollbackSnap {
+                    start_pos: sl.start_pos,
+                    prev_conv_slot: st.conv_slot.clone(),
+                    wrote_side_base: vec![0u32; st.conv_slot.len()],
+                    wrote_rows: sl.row_count,
+                });
+            }
+            let slice_toks: &[i32] = if is_first {
+                let end = (row_off + sl.row_count) as usize;
+                input_tokens
+                    .get(row_off as usize..end)
+                    .ok_or("exec_step input_tokens shorter than slices")?
+            } else {
+                &[]
+            };
+            self.return_head_logits_f32 = scores != Scores::None;
+            self.take_head_lists = scores == Scores::Lists;
+            let res = self.exec_lane_rows(
+                sl.lane,
+                sl.start_pos,
+                sl.row_count,
+                slice_toks,
+                row_off,
+                snapshot_for_rollback,
+                is_last,
+                false,
+                false,
+                ExpertClass::Writing,
+                None,
+            );
+            self.return_head_logits_f32 = true;
+            self.take_head_lists = false;
+            let res = res?;
+            if is_last {
+                all.tokens.extend(res.argmax_tokens);
+                all.lists.extend(res.lists);
+                if scores != Scores::None {
+                    all.logits_f32.extend(res.logits_f32);
+                }
+                if self.arena.mtp.is_some() && !res.last_hidden_bf16.is_empty() {
+                    let st = &mut self.lane_states[sl.lane];
+                    // Align pending_mtp_h so index `(sl.start_pos - base)` starts right here.
+                    if sl.start_pos >= st.pending_mtp_h_base {
+                        let keep_rows = (sl.start_pos - st.pending_mtp_h_base) as usize;
+                        st.pending_mtp_h.truncate(keep_rows * dim);
+                    } else {
+                        st.pending_mtp_h_base = sl.start_pos;
+                        st.pending_mtp_h.clear();
+                    }
+                    st.pending_mtp_h.extend_from_slice(&res.last_hidden_bf16);
+                }
+            }
+            row_off += sl.row_count;
+        }
+        if self.profile_enabled {
+            self.steps_in_tile.push(row_off);
+            let p = self.step_profile();
+            let tot_ms = step_t0.elapsed().as_secs_f64() * 1e3;
+            write_stage_stderr_line(&format!(
+                "[PROFILE step stage {}] rows={row_off} total={tot_ms:.2}ms | prep={:.2}ms run={:.2}ms rel={:.2}ms up={:.2}ms dn={:.2}ms (dags={} edmas={}) | emb={:.2} gdp={:.2} sparse={:.2} dense={:.2} moe={:.2} head={:.2}\n",
+                self.arena.rank,
+                p.prepare_us / 1e3, p.run_us / 1e3, p.release_us / 1e3,
+                p.upload_us / 1e3, p.download_us / 1e3, p.dag_count, p.edma_count,
+                p.embed_us / 1e3, p.gdp_us / 1e3, p.sparse_us / 1e3,
+                p.dense_us / 1e3, p.moe_us / 1e3, p.head_us / 1e3,
+            ));
+        }
+        Ok(all)
+    }
+
+    fn exec_tile(&mut self, input_tokens: &[i32], tile: TileArgs) -> Result<Option<i32>, String> {
+        Ok(self.exec_tile_with_logits(input_tokens, tile, false)?.0)
+    }
+
+    fn exec_tile_with_logits(
+        &mut self,
+        input_tokens: &[i32],
+        tile: TileArgs,
+        want_logits: bool,
+    ) -> Result<(Option<i32>, Vec<f32>), String> {
+        self.exec_tile_with_breaks(input_tokens, tile, want_logits, &mut NoBreak)
+    }
+
+    fn exec_tile_with_breaks(
+        &mut self,
+        input_tokens: &[i32],
+        tile: TileArgs,
+        want_logits: bool,
+        between: &mut dyn TileBreak<Self>,
+    ) -> Result<(Option<i32>, Vec<f32>), String> {
+        let is_first = self.arena.rank == 0;
+        let is_last = self.arena.rank + 1 == self.arena.world_size;
+        let dim = self.spec.dim as usize;
+        if self.profile_enabled {
+            self.reset_step_profile();
+        }
+        self.steps_in_tile.clear();
+        let tile_t0 = Instant::now();
+        let active = tile.active_rows as usize;
+        // Zero-wire-change online MTP prime carry:
+        // - `world_size >= 2` last stage (`!is_first && is_last`): `input_tokens` carries the
+        //   shifted prompt tokens `prompt[start+1 .. min(start+rows+1, L)]` (`len <= active_rows`).
+        // - `world_size == 1` (`is_first && is_last`): non-last tiles with `builtin_mtp_depth > 0`
+        //   carry `active_rows + 1` tokens (`[..active_rows]` for trunk, `[1..active_rows+1]` for
+        //   MTP online prime); last tiles and legacy callers carry `active_rows` tokens unchanged.
+        // TODO(rusty-bends-overhaul): `mtp_prime_tokens.len() <= tile.active_rows` on every rank,
+        // and `trunk_tokens` covers all `tile.active_rows` rows on rank 0.
+        let (trunk_tokens, mtp_prime_tokens): (&[i32], &[i32]) = if !is_first && is_last {
+            if self.arena.mtp.is_some() && !input_tokens.is_empty() {
+                if input_tokens.len() > active {
+                    return Err(format!(
+                        "last-stage tile mtp_prime_tokens len {} > active_rows {active}",
+                        input_tokens.len()
+                    ));
+                }
+                (&[], input_tokens)
+            } else {
+                (&[], &[])
+            }
+        } else if is_first && is_last {
+            if self.arena.mtp.is_some() && input_tokens.len() == active + 1 {
+                (&input_tokens[..active], &input_tokens[1..active + 1])
+            } else {
+                (input_tokens, &[])
+            }
+        } else {
+            (input_tokens, &[])
+        };
+        let (want_head, want_h) = tile_outputs(is_last, self.arena.mtp.is_some());
+        self.return_head_logits_f32 = want_logits;
+        let res = self.exec_lane_rows_between(
+            tile.lane,
+            tile.start_pos,
+            tile.active_rows,
+            trunk_tokens,
+            mtp_prime_tokens,
+            0,
+            false,
+            false,
+            want_head,
+            want_h,
+            ExpertClass::Reading,
+            None,
+            between,
+        );
+        self.return_head_logits_f32 = true;
+        let res = res?;
+        if is_last && want_h && (res.online_mtp_primed_rows > 0 || !res.last_hidden_bf16.is_empty()) {
+            let kept = (res.last_hidden_bf16.len() / dim) as u64;
+            let h_start_pos = (tile.start_pos + u64::from(tile.active_rows)).saturating_sub(kept);
+            let st = &mut self.lane_states[tile.lane];
+            if h_start_pos >= st.pending_mtp_h_base {
+                let keep_rows = (h_start_pos - st.pending_mtp_h_base) as usize;
+                if keep_rows * dim <= st.pending_mtp_h.len() {
+                    st.pending_mtp_h.truncate(keep_rows * dim);
+                } else {
+                    st.pending_mtp_h_base = h_start_pos;
+                    st.pending_mtp_h.clear();
+                }
+            } else {
+                st.pending_mtp_h_base = h_start_pos;
+                st.pending_mtp_h.clear();
+            }
+            st.pending_mtp_h.extend_from_slice(&res.last_hidden_bf16);
+        }
+        if self.profile_enabled {
+            let inside = std::mem::take(&mut self.steps_in_tile);
+            let p = self.step_profile();
+            let tot_ms = tile_t0.elapsed().as_secs_f64() * 1e3;
+            write_stage_stderr_line(&format!(
+                "[PROFILE tile stage {}] pos={} rows={} steps_inside={inside:?} total={tot_ms:.2}ms | prep={:.2}ms run={:.2}ms rel={:.2}ms up={:.2}ms dn={:.2}ms (dags={} edmas={}) | emb={:.2} gdp={:.2} sparse={:.2} dense={:.2} moe={:.2} head={:.2} mtp={:.2}\n",
+                self.arena.rank, tile.start_pos, tile.active_rows,
+                p.prepare_us / 1e3, p.run_us / 1e3, p.release_us / 1e3,
+                p.upload_us / 1e3, p.download_us / 1e3, p.dag_count, p.edma_count,
+                p.embed_us / 1e3, p.gdp_us / 1e3, p.sparse_us / 1e3,
+                p.dense_us / 1e3, p.moe_us / 1e3, p.head_us / 1e3, p.mtp_us / 1e3,
+            ));
+        }
+        let logits = if is_last && want_logits { res.logits_f32 } else { Vec::new() };
+        Ok((res.argmax_tokens.last().copied(), logits))
+    }
+
+    fn prepare_ahead(&mut self, cmd: &WorkerCmd) {
+        if self.prepares_ahead {
+            // The run of `cmd` prepares again whatever failed here, and reports it.
+            let _ = self.prepare_waiting(cmd);
+        }
+    }
+
+    fn mtp_draft_batch(&mut self, requests: &[super::super::worker::DraftRequest]) -> Result<Vec<Vec<i32>>, String> {
+        let slices: Vec<_> = requests.iter().map(|r| MtpDraftBatchSlice {
+            lane: r.lane,
+            prime_tokens: &r.prime_tokens,
+            anchor_pos: r.anchor_pos,
+            anchor_token: r.anchor_token,
+            depth: r.depth,
+            eos_tokens: &r.eos_tokens,
+            sample: r.sample,
+        }).collect();
+        self.draft_batch_with_mtp(&slices)
+    }
+
+    fn mtp_draft(
+        &mut self,
+        lane: usize,
+        prime_tokens: &[i32],
+        anchor_pos: u64,
+        anchor_token: i32,
+        depth: usize,
+        eos_tokens: &[i32],
+        sample: Option<DraftSampleSpec>,
+    ) -> Result<Vec<i32>, String> {
+        self.with_step_memory(|b| {
+            b.draft_with_mtp(lane, prime_tokens, anchor_pos, anchor_token, depth, eos_tokens, sample)
+        })
+    }
+
+    fn reset_lane(&mut self, lane: usize) -> Result<(), String> {
+        if lane >= self.arena.lanes {
+            return Err(format!("reset_lane {lane} >= {}", self.arena.lanes));
+        }
+        let bound = self.bound_lane(lane)?;
+        // Zero all GDP recurrent state + conv ring + grid scratch spans in HBM.
+        let max_zero = bound
+            .gdp
+            .iter()
+            .flat_map(|g| {
+                [
+                    g.state.bytes(),
+                    g.conv.bytes(),
+                    g.kp.map_or(0, |s| s.bytes()),
+                    g.p.map_or(0, |s| s.bytes()),
+                ]
+            })
+            .max()
+            .unwrap_or(0) as usize;
+        let zeros = vec![0u8; max_zero];
+        for g in &bound.gdp {
+            self.upload_bytes(g.state, &zeros[..g.state.bytes() as usize])?;
+            self.upload_bytes(g.conv, &zeros[..g.conv.bytes() as usize])?;
+            if let Some(kp) = g.kp {
+                self.upload_bytes(kp, &zeros[..kp.bytes() as usize])?;
+            }
+            if let Some(p) = g.p {
+                self.upload_bytes(p, &zeros[..p.bytes() as usize])?;
+            }
+        }
+        let st = &mut self.lane_states[lane];
+        st.import = None;
+        st.pos = 0;
+        st.conv_slot.fill(0);
+        st.mtp_pos = 0;
+        st.rollback_snap = None;
+        st.pending_mtp_h_base = 0;
+        st.pending_mtp_h.clear();
+        st.soft_embeddings.clear();
+        st.checkpoints.clear();
+        st.shortlist_tracker.clear();
+        st.recent_tiles.clear();
+        Ok(())
+    }
+
+    fn rollback_lane(&mut self, lane: usize, accepted_pos: u64) -> Result<(), String> {
+        if lane >= self.arena.lanes {
+            return Err(format!("rollback_lane {lane} >= {}", self.arena.lanes));
+        }
+        let dim = self.spec.dim as usize;
+        let st = &mut self.lane_states[lane];
+        st.pos = accepted_pos;
+        st.mtp_pos = accepted_pos.saturating_sub(1);
+        if let Some(snap) = st.rollback_snap.take() {
+            if accepted_pos <= snap.start_pos {
+                st.conv_slot = snap.prev_conv_slot;
+            } else {
+                let committed_rows = (accepted_pos - snap.start_pos)
+                    .min(u64::from(snap.wrote_rows.max(1))) as u32;
+                let idx = committed_rows - 1;
+                for (slot, &base) in st.conv_slot.iter_mut().zip(&snap.wrote_side_base) {
+                    *slot = base + idx;
+                }
+            }
+        }
+        if accepted_pos >= st.pending_mtp_h_base {
+            let keep_rows = (accepted_pos - st.pending_mtp_h_base) as usize;
+            st.pending_mtp_h.truncate(keep_rows * dim);
+        } else {
+            st.pending_mtp_h_base = accepted_pos;
+            st.pending_mtp_h.clear();
+        }
+        Ok(())
+    }
+
+    fn set_decode_cache(&mut self, enabled: bool) {
+        self.bypass_decode_cache = !enabled;
+    }
+
+    fn stage_soft_embeddings(
+        &mut self,
+        lane: usize,
+        positions: &[u64],
+        hidden_bf16: &[u16],
+    ) -> Result<(), String> {
+        if lane >= self.arena.lanes {
+            return Err(format!("stage_soft_embeddings lane {lane} >= {}", self.arena.lanes));
+        }
+        if self.arena.rank != 0 {
+            return Ok(());
+        }
+        let d = self.spec.dim as usize;
+        if hidden_bf16.len() != positions.len().saturating_mul(d) {
+            return Err(format!(
+                "stage_soft_embeddings hidden_bf16 len {} != {} * {d}",
+                hidden_bf16.len(),
+                positions.len()
+            ));
+        }
+        let map = &mut self.lane_states[lane].soft_embeddings;
+        for (i, &pos) in positions.iter().enumerate() {
+            if pos >= u64::from(self.arena.lane_state.context_len) {
+                return Err(format!(
+                    "stage_soft_embeddings pos {pos} >= max_ctx {}",
+                    self.arena.lane_state.context_len
+                ));
+            }
+            map.insert(pos, hidden_bf16[i * d..(i + 1) * d].to_vec());
+        }
+        Ok(())
+    }
+
+    fn save_lane_checkpoint(&mut self, lane: usize, pos: u64) -> Result<(), String> {
+        if lane >= self.arena.lanes {
+            return Err(format!("save_lane_checkpoint lane {lane} >= {}", self.arena.lanes));
+        }
+        if self.lane_states[lane].pos != pos {
+            return Err(format!(
+                "save_lane_checkpoint stage {} lane {lane} pos mismatch: live {} != requested {pos}",
+                self.arena.rank, self.lane_states[lane].pos
+            ));
+        }
+        let bound = self.bound_lane(lane)?;
+        let n_gdp = bound.gdp.len();
+        let mut gdp_state = Vec::with_capacity(n_gdp);
+        let mut gdp_conv = Vec::with_capacity(n_gdp);
+        let mut gdp_kp = Vec::with_capacity(n_gdp);
+        let mut gdp_p = Vec::with_capacity(n_gdp);
+        for g in &bound.gdp {
+            gdp_state.push(self.download_bytes(g.state)?);
+            gdp_conv.push(self.download_bytes(g.conv)?);
+            gdp_kp.push(match g.kp {
+                Some(s) => Some(self.download_bytes(s)?),
+                None => None,
+            });
+            gdp_p.push(match g.p {
+                Some(s) => Some(self.download_bytes(s)?),
+                None => None,
+            });
+        }
+        let dim = self.spec.dim as usize;
+        let st = &self.lane_states[lane];
+        let conv_slot = st.conv_slot.clone();
+        // (a tile leaves at most its own rows; without a drafter they would grow with the prompt)
+        let (base, held) = (st.pending_mtp_h_base, st.pending_mtp_h.len() / dim);
+        let keep = held.min(self.arena.border_rows as usize + 1);
+        let (mtp_h_base, mtp_h) = match draft::pending_row_range(base, held, pos, keep) {
+            Some(r) => (pos - keep as u64, st.pending_mtp_h[r.start * dim..r.end * dim].to_vec()),
+            None => (pos, Vec::new()),
+        };
+        let ckpt = LaneGdpCheckpoint {
+            pos,
+            conv_slot,
+            gdp_state,
+            gdp_conv,
+            gdp_kp,
+            gdp_p,
+            mtp_h_base,
+            mtp_h,
+        };
+        let map = &mut self.lane_states[lane].checkpoints;
+        map.insert(pos, ckpt);
+        crate::engine::nemochonk::runtime::scheduler::prune_checkpoint_keys(
+            map,
+            crate::engine::nemochonk::runtime::scheduler::MAX_LANE_READ_CHECKPOINTS,
+        );
+        Ok(())
+    }
+
+    fn restore_lane_checkpoint(&mut self, lane: usize, pos: u64) -> Result<(), String> {
+        if lane >= self.arena.lanes {
+            return Err(format!("restore_lane_checkpoint lane {lane} >= {}", self.arena.lanes));
+        }
+        let ckpt = self.lane_states[lane]
+            .checkpoints
+            .get(&pos)
+            .cloned()
+            .ok_or_else(|| {
+                let held: Vec<u64> = self.lane_states[lane].checkpoints.keys().copied().collect();
+                format!(
+                    "restore_lane_checkpoint stage {} lane {lane}: requested pos {pos} not in saved checkpoints {held:?}",
+                    self.arena.rank
+                )
+            })?;
+        let bound = self.bound_lane(lane)?;
+        if bound.gdp.len() != ckpt.gdp_state.len() {
+            return Err("restore_lane_checkpoint GDP block count mismatch".into());
+        }
+        for (i, g) in bound.gdp.iter().enumerate() {
+            self.upload_bytes(g.state, &ckpt.gdp_state[i])?;
+            self.upload_bytes(g.conv, &ckpt.gdp_conv[i])?;
+            if let (Some(span), Some(bytes)) = (g.kp, ckpt.gdp_kp[i].as_ref()) {
+                self.upload_bytes(span, bytes)?;
+            }
+            if let (Some(span), Some(bytes)) = (g.p, ckpt.gdp_p[i].as_ref()) {
+                self.upload_bytes(span, bytes)?;
+            }
+        }
+        let st = &mut self.lane_states[lane];
+        st.checkpoints.retain(|&k, _| k <= pos);
+        st.pos = pos;
+        st.conv_slot = ckpt.conv_slot;
+        st.mtp_pos = pos.saturating_sub(1);
+        st.rollback_snap = None;
+        st.pending_mtp_h_base = ckpt.mtp_h_base;
+        st.pending_mtp_h = ckpt.mtp_h;
+        st.soft_embeddings.retain(|&p, _| p < pos);
+        Ok(())
+    }
+
+    fn encode_images(
+        &mut self,
+        images: &[crate::vision::PreparedImage],
+    ) -> Result<Vec<Vec<u16>>, String> {
+        if self.vision.is_none() {
+            return Err(format!(
+                "stage {} was loaded without a vision tower",
+                self.arena.rank
+            ));
+        }
+        let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
+        let live = guard
+            .as_mut()
+            .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
+        let _ = make_all_caches_room(
+            live,
+            MIN_FREE_CMD_PAGES_FOR_COMPILE,
+            self.arena.rank,
+            "vision",
+            self.profile_enabled,
+            &mut self.wide_moe_cache,
+            &mut self.prefill_cache,
+            &mut self.decode_cache,
+            &mut self.mtp_cache,
+            &[],
+            &[],
+            self.prefill_options.tiles.share_lanes,
+        )?;
+        let vision = self
+            .vision
+            .as_ref()
+            .ok_or_else(|| format!("stage {} was loaded without a vision tower", self.arena.rank))?;
+        match vision.encode_prepared(&mut live.session, images) {
+            Ok(out) => Ok(out),
+            Err(_)
+                if release_all_caches_sparing(
+                    live,
+                    self.arena.rank,
+                    "vision",
+                    self.profile_enabled,
+                    &mut self.wide_moe_cache,
+                    &mut self.prefill_cache,
+                    &mut self.decode_cache,
+                    &mut self.mtp_cache,
+                    &[],
+                    &[],
+                )? =>
+            {
+                let vision = self.vision.as_ref().ok_or_else(|| {
+                    format!("stage {} was loaded without a vision tower", self.arena.rank)
+                })?;
+                vision.encode_prepared(&mut live.session, images)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn live(&self) -> Option<&LiveReporter> {
+        Some(&self.live)
+    }
+
+    fn observe(&mut self, lane: usize, request: u64, event: crate::engine::multi_card::worker::Observation) -> Result<Vec<u8>, String> {
+        let mut obs = self.observations.take().ok_or("stage has no readers")?;
+        let result = obs.process(self, lane, request, event);
+        self.observations = Some(obs);
+        result
+    }
+
+    fn drain_and_close(&mut self) -> Result<(), String> {
+        if self.live.in_request() {
+            self.live.end_request_with("error");
+        }
+        self.live.set_phase(
+            "closing",
+            &format!("stage {} draining and closing", self.arena.rank),
+        );
+        if self.profile_enabled {
+            let line = format_cache_close_line(
+                self.arena.rank,
+                self.wide_moe_cache.stats(),
+                self.prefill_cache.stats(),
+                self.decode_cache.stats(),
+                self.mtp_cache.stats(),
+            );
+            write_stage_stderr_line(&line);
+        }
+        let closed = self.observations.take().map(|o| o.close()).transpose();
+        if let Some(tw) = self.tap_writer.as_mut() {
+            let _ = tw.flush();
+        }
+        let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
+        if let Some(mut live) = guard.take() {
+            if let Some(vision) = self.vision.take() {
+                vision.release(&mut live.session);
+            }
+            // Count actual owner releases so shared prompt DAGs are charged just once.
+            let before = live.session.free_command_pages();
+            self.prefill_cache
+                .release_all(|prog| prog.release(&mut live.session));
+            if self.profile_enabled {
+                let packed = self.decode_packed_cache.stats();
+                let pages = |dags: &[PreparedDag]| dags.iter().map(PreparedDag::command_pages).sum::<usize>();
+                write_stage_stderr_line(&format!(
+                    "[PROFILE residency stage {}] packed={}/{}/{} pages packed={} decode={} mtp={} wide={} prefill={}\n",
+                    self.arena.rank, packed.hits, packed.misses, packed.evictions,
+                    self.decode_packed_cache.used_command_pages(),
+                    self.decode_cache.iter().map(|(_, p)| pages(&p.dags)).sum::<usize>(),
+                    self.mtp_cache.iter().map(|(_, p)| pages(&p.dags)).sum::<usize>(),
+                    self.wide_moe_cache.iter().map(|(_, ds)| pages(ds)).sum::<usize>(),
+                    live.session.free_command_pages().saturating_sub(before),
+                ));
+            }
+            self.decode_packed_cache
+                .release_all(|prog| prog.release(&mut live.session));
+            self.decode_cache
+                .release_all(|prog| prog.release(&mut live.session));
+            self.wide_moe_cache.release_all(|dags| {
+                for d in dags {
+                    let _ = live.session.release(d);
+                }
+            });
+            self.mtp_cache
+                .release_all(|prog| prog.release(&mut live.session));
+            live.sram_guard.mark_all_drained();
+            live.session
+                .close()
+                .map_err(|e| format!("stage {} DagSession close: {e}", self.arena.rank))?;
+        }
+        closed.map(|_| ())
+    }
+}

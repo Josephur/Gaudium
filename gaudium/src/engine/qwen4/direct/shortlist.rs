@@ -103,8 +103,8 @@ pub(super) const STAGE1_FILE: &str = "direct_shortlist1_gaudi2.o";
 pub(super) const STAGE2_FILE: &str = "direct_shortlist2_gaudi2.o";
 
 const TEXT_PINS: [[u8; 48]; 2] = [
-    super::abi::pin("dea5e6d35569c4b059f29c8a61e08d6895b69b6396ca54c09ce2b636fb7053fa3bde6f06e89cd19cb3e272a9a980632a"),
-    super::abi::pin("9f13ab2067409d79fe2bb27be1fdf2d2f8a7a5ce23b8e1df9c095f2d1e78f364e0f9cd0f26e626f4c264a7e957537966"),
+    super::abi::pin("8691e3890d3cc37b5d3cac117a211d865a8fc0dc91c08c2ce9aef2fa5aff14507f4023b98425dc86a5481785126af200"),
+    super::abi::pin("021b8e9ff10c72aa4b516bb5002b888a309000325006105a0d5a47e491efd09af7f9e9be64da907c278706d4d3ac3207"),
 ];
 
 /// Reserve the maximum scratch even for an older, full-row-only kernel set.

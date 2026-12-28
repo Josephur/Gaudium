@@ -12,6 +12,7 @@ import { ModelSetup } from './setup.js';
 import { contextLine } from '../lib/setup.js';
 import { uid } from '../lib/tree.js';
 import { ghostOffered } from '../lib/ghost.js';
+import { optionsOff } from '../lib/insight.js';
 import { isFileWriteTool, mcpToolEnabled } from '../lib/mcp.js';
 
 function Dialog({ title, onClose, children, foot, narrow, tabs }) {
@@ -82,12 +83,12 @@ export function SettingsDialog({ settings, vision = true, video = false, set, on
       <${Field} id="s-key" label="API key" help="Only if the server was started with --api-key. Kept in this browser.">
         <input id="s-key" type="password" value=${s.apiKey} autocomplete="off" onInput=${(e) => set('apiKey', e.target.value)} /></${Field}>` : null}
     ${tab === 'sampling' ? html`
-      <p class="notice" style="margin:0">Empty fields use the server's defaults (the model's generation_config: T ${def.temperature ?? 1}, top-k ${def.top_k ?? 20}, top-p ${def.top_p ?? 0.95}). Temperature 0 is greedy: the engine then uses its greedy method${greedyMethod ? ` (${methodInfo(greedyMethod).label})` : ''}, otherwise its sampled method${sampledMethod ? ` (${methodInfo(sampledMethod).label})` : ''}.</p>
+      <p class="notice" style="margin:0">Empty fields use the server's defaults (the model's generation_config: T ${def.temperature ?? 1}, top-k ${def.top_k ?? 20}, top-p ${def.top_p ?? 0.95}, min-p ${def.min_p ?? 0}). Temperature 0 is greedy: the engine then uses its greedy method${greedyMethod ? ` (${methodInfo(greedyMethod).label})` : ''}, otherwise its sampled method${sampledMethod ? ` (${methodInfo(sampledMethod).label})` : ''}.</p>
       <div class="grid2">
         ${num('temperature', 'Temperature', '0 = greedy.', '0.05', def.temperature)}
         ${num('top_k', 'Top-k', '0 = off.', '1', def.top_k)}
         ${num('top_p', 'Top-p', '1 = off.', '0.01', def.top_p)}
-        ${num('min_p', 'Min-p', '0 = off.', '0.01', def.min_p)}
+        ${num('min_p', 'Min-p', '0 = off.', '0.001', def.min_p)}
         ${num('seed', 'Seed', 'Empty = a new random seed per message. The same seed gives the same reply, with or without speculation.', '1')}
         ${num('max_tokens', 'Max tokens', 'Empty = until the context is full.', '1')}
       </div>
@@ -232,6 +233,7 @@ export function CardDialog({ engine, telemetry, hello, live, waterfall, onClose,
       <dt>sampled</dt><dd>${methodInfo(info.sampled || (hello && hello.methods && hello.methods.sampled)).label} (${info.sampled || (hello && hello.methods && hello.methods.sampled) || '–'})</dd>
       <dt>loaded</dt><dd>${info.methods || (hello && hello.methods && hello.methods.loaded) || '–'}</dd>
       <dt>vision</dt><dd>${hello && hello.vision ? visionLine(props) : 'off'}</dd>
+      ${optionsOff(props).length ? html`<dt>disabled</dt><dd style="color:var(--muted)">${optionsOff(props).map((o) => html`<div><code>${o.flag}</code> — ${o.why}</div>`)}</dd>` : null}
       <dt>build</dt><dd>${info.build || (hello && hello.build) || '–'}</dd>
       ${info.startup_s ? html`<dt>engine start</dt><dd>${fmt1(info.startup_s)} s</dd>` : null}
     </dl></div>

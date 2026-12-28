@@ -34,8 +34,9 @@ use crate::engine::{
     direct_prefix::{self, Partly, Rows, Snapshots},
     insight::direct::InPlace,
     qwen4::{direct::planner::{Layout, RING}, KV_CHUNK},
-    qwen3::{park_tier::{ParkPlan, ParkReport}, prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats, Reuse}},
 };
+use crate::engine::shared::park::{ParkPlan, ParkReport};
+use crate::engine::shared::prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats, Reuse};
 
 /// Bytes of one kept position of a load whose target state is laid out as `layout`, with
 /// `draft` bytes of drafter state (0: a DFusion seed).

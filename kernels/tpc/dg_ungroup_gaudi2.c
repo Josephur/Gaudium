@@ -10,6 +10,7 @@ void main(tensor ao, tensor out, int T, int cs_bits)
     const int5 isz = get_index_space_size();
     const bfloat128 cs_v = (bfloat128)(short128)(short)((unsigned)cs_bits >> 16);
     for (int t = idx[1]; t < idx[1] + isz[1]; ++t)
+    #pragma unroll 8
     for (int p = idx[0]; p < idx[0] + isz[0]; ++p) {
         const int h0 = p << 1, h1 = h0 + 1;
         const int g0 = h0 >> 2, gl0 = h0 & 3;
@@ -26,6 +27,7 @@ void main(tensor ao, tensor out, int T)
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
     for (int t = idx[1]; t < idx[1] + isz[1]; ++t)
+    #pragma unroll 8
     for (int h = idx[0]; h < idx[0] + isz[0]; ++h) {
         const int g = h >> 2;
         const int gl = h & 3;

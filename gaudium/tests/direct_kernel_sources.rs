@@ -40,7 +40,10 @@ fn literals_in(
         } else if path.extension().is_some_and(|e| e == "rs") {
             let text = fs::read_to_string(&path).unwrap();
             let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
-            let direct = rel.contains("direct") || rel.contains("lbf16");
+            let direct = rel.contains("direct")
+                || rel.contains("lbf16")
+                || rel.contains("nemochonk")
+                || rel.contains("draft_shortlist");
             for s in text.split('"') {
                 let name = |b: u8| b.is_ascii_alphanumeric() || b"_.".contains(&b);
                 if direct && s.ends_with("_gaudi2.o") && s.bytes().all(name) {

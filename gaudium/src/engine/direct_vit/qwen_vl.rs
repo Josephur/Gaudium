@@ -86,6 +86,7 @@ impl QwenVision {
                 norm2: norm(&format!("V{l}_n2"))?,
                 up: dense(&format!("V{l}_fc1"), h)?,
                 down: dense(&format!("V{l}_fc2"), vs.intermediate)?,
+                gate: None,
                 sandwich: None,
             })
         };

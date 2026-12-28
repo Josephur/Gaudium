@@ -1,0 +1,743 @@
+//! The `config.json` of a model, as `gaudium::model_spec` reads it in Rust: which family it is of, and its sizes.
+//! The caller owns all memory.
+#![dialect(Rust)]
+use crate::json::{parse, Node, Parsed, Tree, ARRAY, END, FALSE, FLOAT, INT, NOWHERE, OBJECT, STR, TRUE};
+
+const INKLING2: u8 = 1;
+const MUSE_GLIMMER: u8 = 2;
+const GEMMA4_ASSISTANT: u8 = 3;
+const GEMMA4: u8 = 4;
+const QWEN4_MOE: u8 = 5;
+const QWEN35_MOE: u8 = 6;
+const QWEN3_MOE: u8 = 7;
+const QWEN35_DENSE: u8 = 8;
+const QWEN3: u8 = 9;
+
+/// Names that are not in the file, in the place of a string.
+const FULL: u8 = 20;
+const SLIDING: u8 = 21;
+const LINEAR: u8 = 22;
+const DEFAULT: u8 = 23;
+
+/// Of the caller's list.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Range {
+    first: usize,
+    n: usize,
+}
+
+/// Without `there` the file says nothing.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Maybe {
+    there: bool,
+    value: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Yarn {
+    there: bool,
+    factor: f64,
+    original: u64,
+    beta_fast: Maybe,
+    beta_slow: Maybe,
+    magnitude: Maybe,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Trunk {
+    family: u8,
+    has_text_config: bool,
+    tied: bool,
+    norm_topk_prob: bool,
+    has_vision: bool,
+    has_quantization: bool,
+    is_embedding: bool,
+    architecture: Node,
+    model_type: Node,
+    pooling: Node,
+    hidden: u64,
+    intermediate: u64,
+    vocab: u64,
+    n_layers: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    head_dim: u64,
+    rms_eps: f64,
+    rope_theta: f64,
+    rotary_dim: u64,
+    /// 0: the file states none.
+    stated_ctx: u64,
+    yarn: Yarn,
+    eos: Range,
+    layers: Range,
+    gdn_k_heads: u64,
+    gdn_v_heads: u64,
+    gdn_k_dim: u64,
+    gdn_v_dim: u64,
+    gdn_conv_k: u64,
+    n_experts: u64,
+    experts_per_tok: u64,
+    moe_intermediate: u64,
+    shared_expert_intermediate: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Inkling2 {
+    loop_start: u64,
+    loop_end: u64,
+    passes: u64,
+    gate_rank: u64,
+    block: u64,
+    d_rel: u64,
+    rel_extent: u64,
+    window: u64,
+    conv_taps: u64,
+    log_floor: u64,
+    log_alpha: f64,
+    qk_clip: f64,
+    rel_clip: f64,
+    gate_softcap: f64,
+    up_softcap: f64,
+    logit_softcap: f64,
+    route_scale: f64,
+    unpadded_vocab: u64,
+    image_token_id: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Qwen4 {
+    hc_count: u64,
+    hc_lowrank: u64,
+    ple_layer_ids: Range,
+    ple_embed_dim: u64,
+    ple_conv_kernel_size: u64,
+    ngram_size: u64,
+    heads_per_ngram: u64,
+    ngram_vocab_size_base: u64,
+    make_ngram_vocab_size_divisible_by: u64,
+    split_ngram_parts: u64,
+    seed: u64,
+    indexer_n_heads: u64,
+    indexer_kv_heads: u64,
+    indexer_head_dim: u64,
+    indexer_budget: u64,
+    indexer_compress_ratio: u64,
+    output_gate_sigmoid: bool,
+    mtp_num_hidden_layers: u64,
+    mtp_rope_theta: f64,
+    image_token_id: i32,
+    video_token_id: i32,
+    vision_start_token_id: i32,
+    vision_end_token_id: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MuseGlimmer {
+    sliding_window: u64,
+    max_position_embeddings: u64,
+    layer_rope_theta: Range,
+    qk_scale_factor: f64,
+    post_norm_eps: f64,
+    output_multiplier: f64,
+    final_logit_softcapping: f64,
+    bos_token_id: i32,
+    pad_token_id: i32,
+    image_token_id: i32,
+    video_token_id: i32,
+    out_hidden_size: u64,
+    projector_hidden_size: u64,
+    projector_hidden_act: Node,
+    v_hidden_size: u64,
+    v_intermediate_size: u64,
+    v_num_attention_heads: u64,
+    v_num_hidden_layers: u64,
+    v_patch_size: u64,
+    v_patch_temporal: u64,
+    v_merge_size: u64,
+    v_pos_emb_height: u64,
+    v_pos_emb_width: u64,
+    v_use_ij_pos_encoding: bool,
+    v_video_compression_ratio: u64,
+    v_layer_norm_eps: f64,
+    v_rope_theta: f64,
+    v_layer_types: Range,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Gemma4 {
+    unified: bool,
+    k_eq_v: bool,
+    double_wide_mlp: bool,
+    has_audio: bool,
+    bidirectional_vision: bool,
+    sliding_window: u64,
+    global_head_dim: u64,
+    global_kv_heads: u64,
+    softcap: f64,
+    ple_dim: u64,
+    ple_vocab: u64,
+    kv_shared: u64,
+    s_theta: f64,
+    g_theta: f64,
+    s_rope_type: Node,
+    g_rope_type: Node,
+    s_partial: f64,
+    g_partial: f64,
+    a_left: u64,
+    a_right: u64,
+    v_heads: u64,
+    v_head_dim: u64,
+    v_hidden: u64,
+    pad_id: i32,
+    audio_token_id: i32,
+}
+
+const UNKNOWN_FAMILY: u8 = 1;
+const LAYERS: u8 = 2;
+const YARN_FACTOR: u8 = 3;
+const YARN_ORIGINAL: u8 = 4;
+const ROPE_TYPE: u8 = 5;
+/// A `params.json` with the blocks of NemoChonk. The engine reads all of it in Rust.
+const NEMOCHONK: u8 = 6;
+
+/// `parsed` first: with an error there, or more nodes or text than there was room for, the rest says nothing. Then
+/// `code`, and with more than there was room for in the list again nothing. Of the families only its own part is set.
+#[repr(C)]
+pub struct Spec {
+    parsed: Parsed,
+    n_list: usize,
+    code: u8,
+    /// Of an error about positions: `rope_scaling`, not `rope_parameters`.
+    older: bool,
+    rope_type: Node,
+    trunk: Trunk,
+    inkling2: Inkling2,
+    qwen4: Qwen4,
+    muse_glimmer: MuseGlimmer,
+    gemma4: Gemma4,
+}
+
+fn contains(text: &[u8], part: &[u8]) -> bool {
+    let mut rest = text;
+    while rest.len() >= part.len() {
+        if rest.starts_with(part) {
+            return true;
+        }
+        match rest.get(1..) {
+            Some(shorter) => rest = shorter,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// The number, or for 0 another one.
+#[inline(always)]
+fn or(n: u64, other: u64) -> u64 {
+    if n > 0 { n } else { other }
+}
+
+/// The fields of an object, each with what counts where it is missing or of another type.
+impl<'a> Tree<'a> {
+    fn u64(&self, i: usize, key: &[u8]) -> u64 {
+        self.u64_or(i, key, 0)
+    }
+
+    fn u64_or(&self, i: usize, key: &[u8], other: u64) -> u64 {
+        match self.number(self.get(i, key)) {
+            Some(n) => n,
+            None => other,
+        }
+    }
+
+    fn f64(&self, i: usize, key: &[u8], other: f64) -> f64 {
+        match self.float(self.get(i, key)) {
+            Some(f) => f,
+            None => other,
+        }
+    }
+
+    fn maybe(&self, i: usize, key: &[u8]) -> Maybe {
+        match self.float(self.get(i, key)) {
+            Some(value) => Maybe { there: true, value },
+            None => Maybe { there: false, value: 0.0 },
+        }
+    }
+
+    fn bool(&self, i: usize, key: &[u8], other: bool) -> bool {
+        match self.kind(self.get(i, key)) {
+            TRUE => true,
+            FALSE => false,
+            _ => other,
+        }
+    }
+
+    fn i32(&self, i: usize, key: &[u8], other: i32) -> i32 {
+        match self.whole(self.get(i, key)) {
+            Some(n) => n as i32,
+            None => other,
+        }
+    }
+
+    fn str(&self, i: usize, key: &[u8]) -> Node {
+        self.string(self.get(i, key))
+    }
+
+    /// The value of a key, if it is an object.
+    fn object(&self, i: usize, key: &[u8]) -> usize {
+        let at = self.get(i, key);
+        if self.kind(at) == OBJECT { at } else { NOWHERE }
+    }
+}
+
+/// What the lists of the file hold, one behind the other. With more than there is room for it only counts, at least
+/// as many as there are.
+struct Lists<'a> {
+    list: &'a mut [Node],
+    n: usize,
+}
+
+impl<'a> Lists<'a> {
+    fn push(&mut self, what: u8, at: u64) {
+        self.push_node(Node { what: what as u64, at });
+    }
+
+    fn push_node(&mut self, node: Node) {
+        if self.n < self.list.len() {
+            self.list[self.n] = node;
+        }
+        self.n = self.n.saturating_add(1);
+    }
+
+    /// Everything from `first` on.
+    fn from(&self, first: usize) -> Range {
+        Range { first, n: self.n.saturating_sub(first) }
+    }
+
+    /// Unless it is there from `first` on.
+    fn push_once(&mut self, first: usize, id: i32) {
+        if let Some(there) = self.list.get(first..self.n) {
+            for node in there {
+                if node.at as i32 == id {
+                    return;
+                }
+            }
+        }
+        self.push(INT, id as i64 as u64);
+    }
+
+    /// In order from `first` on, each number once.
+    fn sort_once(&mut self, first: usize) {
+        let mut kept = first;
+        if let Some(ids) = self.list.get_mut(first..self.n) {
+            ids.sort_unstable_by_key(|node| node.at);
+            let mut n = 0usize;
+            for i in 0..ids.len() {
+                let node = ids[i];
+                if n == 0 || (n <= ids.len() && ids[n - 1].at != node.at) {
+                    if n < ids.len() {
+                        ids[n] = node;
+                    }
+                    n = n.saturating_add(1);
+                }
+            }
+            kept = first.saturating_add(n);
+        } else {
+            return;
+        }
+        self.n = kept;
+    }
+}
+
+fn family(t: &Tree, tc: usize, architecture: Node, model_type: Node) -> u8 {
+    let (a, m, x) = (t.bytes(architecture), t.bytes(model_type), t.bytes(t.str(tc, b"model_type")));
+    if contains(a, b"Inkling2") || m.starts_with(b"inkling2") || x.starts_with(b"inkling2") {
+        INKLING2
+    } else if contains(a, b"MuseGlimmer") || m == b"muse_glimmer" || x == b"muse_glimmer_text" {
+        MUSE_GLIMMER
+    } else if contains(a, b"Gemma4Assistant") || m == b"gemma4_assistant" {
+        GEMMA4_ASSISTANT
+    } else if contains(a, b"Gemma4") || m.starts_with(b"gemma4") || x.starts_with(b"gemma4") {
+        GEMMA4
+    } else if contains(a, b"Qwen4Moe") || contains(a, b"Qwen4Exp") || m == b"qwen4_moe" || x == b"qwen4_moe_text" || m == b"qwen4_exp" || x == b"qwen4_exp_text" {
+        QWEN4_MOE
+    } else if contains(a, b"Qwen3_5Moe") || x == b"qwen3_5_moe_text" || m == b"qwen3_5_moe" {
+        QWEN35_MOE
+    } else if contains(a, b"Qwen3Moe") || m == b"qwen3_moe" || x == b"qwen3_moe" {
+        QWEN3_MOE
+    } else if t.u64(tc, b"num_experts") > 0 {
+        // one without a name: the hybrid trunk declares linear-attention heads
+        if t.u64(tc, b"linear_num_key_heads") > 0 { QWEN35_MOE } else { QWEN3_MOE }
+    } else if contains(a, b"Qwen3_5") || x == b"qwen3_5_text" || t.u64(tc, b"linear_num_key_heads") > 0 {
+        QWEN35_DENSE
+    } else if contains(a, b"Qwen3") || m == b"qwen3" || m == b"qwen3vl" || m == b"qwen3_vl" {
+        QWEN3
+    } else {
+        0
+    }
+}
+
+/// The YaRN settings of a text configuration, or what is wrong: the code, where and with which type.
+fn own_yarn(t: &Tree, tc: usize, stated_ctx: u64, yarn: &mut Yarn) -> Result<(), (u8, bool, Node)> {
+    for older in [false, true] {
+        let r = t.object(tc, if older { b"rope_scaling" } else { b"rope_parameters" });
+        if r == NOWHERE {
+            continue;
+        }
+        let mut kind = t.str(r, b"rope_type");
+        if t.bytes(kind).is_empty() {
+            kind = t.str(r, b"type");
+        }
+        let name = t.bytes(kind);
+        if name.is_empty() || name == b"default" || name == b"mrope" {
+            continue;
+        }
+        if name != b"yarn" {
+            return Err((ROPE_TYPE, older, kind));
+        }
+        let factor = t.f64(r, b"factor", 0.0);
+        if !(factor < f64::INFINITY && factor >= 1.0) {
+            return Err((YARN_FACTOR, older, kind));
+        }
+        let mut original = t.u64(r, b"original_max_position_embeddings");
+        if original == 0 {
+            // the files that name none state the extended context
+            if stated_ctx == 0 {
+                return Err((YARN_ORIGINAL, older, kind));
+            }
+            original = (stated_ctx as f64 / factor).round() as u64;
+        }
+        *yarn = Yarn { there: true, factor, original, beta_fast: t.maybe(r, b"beta_fast"), beta_slow: t.maybe(r, b"beta_slow"), magnitude: t.maybe(r, b"attention_factor") };
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn layer_types(t: &Tree, tc: usize, n_layers: u64, lists: &mut Lists) -> Range {
+    let first = lists.n;
+    let (local, listed) = (t.get(tc, b"local_layer_ids"), t.get(tc, b"layer_types"));
+    if t.kind(local) == ARRAY {
+        // the layers with a sliding window are listed; every other layer is global
+        for l in 0..n_layers {
+            let (mut i, mut sliding) = (local.saturating_add(1), false);
+            while t.kind(i) != END && !sliding {
+                sliding = t.number(i) == Some(l);
+                i = t.behind(i);
+            }
+            lists.push(if sliding { SLIDING } else { FULL }, 0);
+        }
+    } else if t.kind(listed) == ARRAY {
+        let mut i = listed.saturating_add(1);
+        while t.kind(i) != END {
+            let name = t.string(i);
+            // a layer that selects its keys with an index has the cache of a full one
+            if t.bytes(name) == b"indexed_attention" { lists.push(FULL, 0) } else { lists.push_node(name) }
+            i = t.behind(i);
+        }
+    } else {
+        let interval = t.u64(tc, b"full_attention_interval");
+        for l in 0..n_layers {
+            let full = interval == 0 || l.saturating_add(1) % interval == 0;
+            lists.push(if full { FULL } else { LINEAR }, 0);
+        }
+    }
+    lists.from(first)
+}
+
+fn eos(t: &Tree, tc: usize, family: u8, lists: &mut Lists) -> Range {
+    let first = lists.n;
+    for from in [tc, 0] {
+        let at = t.get(from, b"eos_token_id");
+        if let Some(id) = t.whole(at) {
+            lists.push_once(first, id as i32);
+        } else if t.kind(at) == ARRAY {
+            let mut i = at.saturating_add(1);
+            while t.kind(i) != END {
+                if let Some(id) = t.whole(i) {
+                    lists.push_once(first, id as i32);
+                }
+                i = t.behind(i);
+            }
+        }
+    }
+    if lists.n == first && (family == QWEN3 || family == QWEN3_MOE) {
+        lists.push(INT, 151645);
+        lists.push(INT, 151643);
+    }
+    lists.from(first)
+}
+
+fn inkling2(t: &Tree, tc: usize, vocab: u64) -> Inkling2 {
+    let lc = t.get(tc, b"loop_config");
+    Inkling2 {
+        loop_start: t.u64(lc, b"core_start"),
+        loop_end: t.u64(lc, b"core_end"),
+        passes: or(t.u64(lc, b"num_passes"), 1),
+        gate_rank: t.u64(lc, b"gate_rank"),
+        block: t.u64(tc, b"n_layers_per_attn_res_block"),
+        d_rel: t.u64(tc, b"d_rel"),
+        rel_extent: t.u64(tc, b"rel_extent"),
+        window: t.u64(tc, b"sliding_window_size"),
+        conv_taps: t.u64(tc, b"sconv_kernel_size"),
+        log_floor: t.u64(tc, b"log_scaling_n_floor"),
+        log_alpha: t.f64(tc, b"log_scaling_alpha", 0.0),
+        qk_clip: t.f64(tc, b"qk_l2_clip_threshold", 0.0),
+        rel_clip: t.f64(tc, b"rel_l2_clip_threshold", 0.0),
+        gate_softcap: t.f64(tc, b"mlp_gate_softcap", 0.0),
+        up_softcap: t.f64(tc, b"mlp_up_softcap", 0.0),
+        logit_softcap: t.f64(tc, b"final_logit_softcapping", 0.0),
+        route_scale: t.f64(tc, b"route_scale", 1.0),
+        unpadded_vocab: or(t.u64(tc, b"unpadded_vocab_size"), vocab),
+        image_token_id: t.u64(0, b"image_token_id"),
+    }
+}
+
+fn qwen4(t: &Tree, tc: usize, hidden: u64, rope_theta: f64, lists: &mut Lists) -> Qwen4 {
+    let mtp = t.get(tc, b"mtp");
+    let mut gate = t.get(tc, b"output_gate_type");
+    if t.kind(gate) != STR && t.kind(gate) != crate::json::TEXT {
+        gate = t.get(tc, b"hidden_act");
+    }
+    let (first, ids) = (lists.n, t.get(tc, b"ple_layer_ids"));
+    if t.kind(ids) == ARRAY {
+        let mut i = ids.saturating_add(1);
+        while t.kind(i) != END {
+            if let Some(id) = t.number(i) {
+                lists.push(INT, id);
+            }
+            i = t.behind(i);
+        }
+        lists.sort_once(first);
+    }
+    Qwen4 {
+        hc_count: t.u64_or(tc, b"hc_count", 4),
+        hc_lowrank: t.u64_or(tc, b"hc_lowrank", 320),
+        ple_layer_ids: lists.from(first),
+        ple_embed_dim: t.u64_or(tc, b"ple_embed_dim", hidden),
+        ple_conv_kernel_size: t.u64_or(tc, b"ple_conv_kernel_size", 4),
+        ngram_size: t.u64_or(tc, b"ngram_size", 3),
+        heads_per_ngram: t.u64_or(tc, b"heads_per_ngram", 8),
+        ngram_vocab_size_base: t.u64_or(tc, b"ngram_vocab_size_base", 20000000),
+        make_ngram_vocab_size_divisible_by: t.u64_or(tc, b"make_ngram_vocab_size_divisible_by", 128),
+        split_ngram_parts: t.u64_or(tc, b"split_ngram_parts", 512),
+        seed: t.u64_or(tc, b"seed", 1234),
+        indexer_n_heads: t.u64_or(tc, b"indexer_n_heads", 4),
+        indexer_kv_heads: t.u64_or(tc, b"indexer_kv_heads", 1),
+        indexer_head_dim: t.u64_or(tc, b"indexer_head_dim", 256),
+        indexer_budget: t.u64_or(tc, b"indexer_budget", 2048),
+        indexer_compress_ratio: t.u64_or(tc, b"indexer_compress_ratio", 4),
+        output_gate_sigmoid: t.bytes(t.string(gate)) == b"sigmoid",
+        mtp_num_hidden_layers: or(t.u64(tc, b"num_mtp_layers"), or(t.u64(tc, b"mtp_num_hidden_layers"), t.u64(mtp, b"num_hidden_layers"))),
+        mtp_rope_theta: t.f64(mtp, b"rope_theta", rope_theta),
+        image_token_id: t.i32(0, b"image_token_id", -1),
+        video_token_id: t.i32(0, b"video_token_id", -1),
+        vision_start_token_id: t.i32(0, b"vision_start_token_id", -1),
+        vision_end_token_id: t.i32(0, b"vision_end_token_id", -1),
+    }
+}
+
+fn muse_glimmer(t: &Tree, tc: usize, layers: Range, rope_theta: f64, lists: &mut Lists) -> MuseGlimmer {
+    let (first, thetas) = (lists.n, t.get(tc, b"layer_rope_theta"));
+    if t.kind(thetas) == ARRAY {
+        let mut i = thetas.saturating_add(1);
+        while t.kind(i) != END {
+            let theta = match t.float(i) {
+                Some(f) => f,
+                None => 0.0,
+            };
+            lists.push(FLOAT, theta.to_bits());
+            i = t.behind(i);
+        }
+    } else {
+        for l in 0..layers.n {
+            let at = layers.first.saturating_add(l);
+            let layer = if at < lists.list.len() { lists.list[at] } else { Node { what: FULL as u64, at: 0 } };
+            let sliding = layer.what as u8 == SLIDING || (layer.what as u8 != FULL && layer.what as u8 != LINEAR && t.bytes(layer) == b"sliding_attention");
+            lists.push(FLOAT, if sliding { rope_theta.to_bits() } else { 0 });
+        }
+    }
+    let layer_rope_theta = lists.from(first);
+    let v = t.object(0, b"vision_config");
+    let (v_first, types) = (lists.n, t.get(v, b"layer_types"));
+    if t.kind(types) == ARRAY {
+        let mut i = types.saturating_add(1);
+        while t.kind(i) != END {
+            lists.push_node(t.string(i));
+            i = t.behind(i);
+        }
+    }
+    MuseGlimmer {
+        sliding_window: t.u64(tc, b"sliding_window"),
+        max_position_embeddings: t.u64(tc, b"max_position_embeddings"),
+        layer_rope_theta,
+        qk_scale_factor: t.f64(tc, b"qk_scale_factor", 1.0),
+        post_norm_eps: t.f64(tc, b"post_norm_eps", 1e-8),
+        output_multiplier: t.f64(tc, b"output_multiplier", 1.0),
+        final_logit_softcapping: t.f64(tc, b"final_logit_softcapping", 0.0),
+        bos_token_id: t.i32(tc, b"bos_token_id", -1),
+        pad_token_id: t.i32(tc, b"pad_token_id", -1),
+        image_token_id: t.i32(0, b"image_token_id", -1),
+        video_token_id: t.i32(0, b"video_token_id", -1),
+        out_hidden_size: t.u64(0, b"out_hidden_size"),
+        projector_hidden_size: t.u64(0, b"projector_hidden_size"),
+        projector_hidden_act: t.str(0, b"projector_hidden_act"),
+        v_hidden_size: t.u64(v, b"hidden_size"),
+        v_intermediate_size: t.u64(v, b"intermediate_size"),
+        v_num_attention_heads: t.u64(v, b"num_attention_heads"),
+        v_num_hidden_layers: t.u64(v, b"num_hidden_layers"),
+        v_patch_size: t.u64(v, b"patch_size"),
+        v_patch_temporal: or(t.u64(v, b"patch_temporal"), 1),
+        v_merge_size: or(t.u64(v, b"merge_size"), 1),
+        v_pos_emb_height: t.u64(v, b"pos_emb_height"),
+        v_pos_emb_width: t.u64(v, b"pos_emb_width"),
+        v_use_ij_pos_encoding: t.bool(v, b"use_ij_pos_encoding", false),
+        v_video_compression_ratio: or(t.u64(v, b"video_compression_ratio"), 1),
+        v_layer_norm_eps: t.f64(v, b"layer_norm_eps", 1e-5),
+        v_rope_theta: t.f64(t.get(v, b"rope_parameters"), b"rope_theta", t.f64(v, b"rope_theta", 10000.0)),
+        v_layer_types: lists.from(v_first),
+    }
+}
+
+fn gemma4(t: &Tree, tc: usize, trunk: &Trunk) -> Gemma4 {
+    let rp = t.get(tc, b"rope_parameters");
+    let (s, g) = (t.get(rp, b"sliding_attention"), t.get(rp, b"full_attention"));
+    let (v, a) = (t.get(0, b"vision_config"), t.object(0, b"audio_config"));
+    let rope_type = |r: usize| if r == NOWHERE { Node { what: DEFAULT as u64, at: 0 } } else { t.str(r, b"rope_type") };
+    let pad = t.get(tc, b"pad_token_id");
+    let pad = t.whole(if pad == NOWHERE { t.get(0, b"pad_token_id") } else { pad });
+    Gemma4 {
+        unified: contains(t.bytes(trunk.architecture), b"Unified"),
+        k_eq_v: t.bool(tc, b"attention_k_eq_v", false),
+        double_wide_mlp: t.bool(tc, b"use_double_wide_mlp", false),
+        has_audio: a != NOWHERE,
+        bidirectional_vision: t.bytes(t.str(tc, b"use_bidirectional_attention")) == b"vision",
+        sliding_window: t.u64(tc, b"sliding_window"),
+        global_head_dim: or(t.u64(tc, b"global_head_dim"), trunk.head_dim),
+        global_kv_heads: or(t.u64(tc, b"num_global_key_value_heads"), trunk.n_kv_heads),
+        softcap: t.f64(tc, b"final_logit_softcapping", 0.0),
+        ple_dim: t.u64(tc, b"hidden_size_per_layer_input"),
+        ple_vocab: t.u64(tc, b"vocab_size_per_layer_input"),
+        kv_shared: t.u64(tc, b"num_kv_shared_layers"),
+        s_theta: t.f64(s, b"rope_theta", 10000.0),
+        g_theta: t.f64(g, b"rope_theta", 1000000.0),
+        s_rope_type: rope_type(s),
+        g_rope_type: rope_type(g),
+        s_partial: t.f64(s, b"partial_rotary_factor", 1.0),
+        g_partial: t.f64(g, b"partial_rotary_factor", 1.0),
+        a_left: t.u64(a, b"attention_context_left"),
+        a_right: t.u64(a, b"attention_context_right"),
+        v_heads: t.u64(v, b"num_attention_heads"),
+        v_head_dim: t.u64(v, b"head_dim"),
+        v_hidden: t.u64(v, b"hidden_size"),
+        pad_id: match pad {
+            Some(id) => id as i32,
+            None => 0,
+        },
+        audio_token_id: t.i32(0, b"audio_token_id", -1),
+    }
+}
+
+fn read(t: &Tree, max_layers: u64, lists: &mut Lists, spec: &mut Spec) {
+    if t.get(0, b"hybrid_layer_pattern") != NOWHERE && t.get(0, b"gdp") != NOWHERE {
+        spec.code = NEMOCHONK;
+        return;
+    }
+    let text_config = t.get(0, b"text_config");
+    let tc = if text_config == NOWHERE { 0 } else { text_config };
+    let architectures = t.get(0, b"architectures");
+    let architecture = t.string(if t.kind(architectures) == ARRAY { architectures.saturating_add(1) } else { NOWHERE });
+    let model_type = t.str(0, b"model_type");
+    let family = family(t, tc, architecture, model_type);
+    (spec.trunk.architecture, spec.trunk.model_type) = (architecture, model_type);
+    if family == 0 {
+        spec.code = UNKNOWN_FAMILY;
+        return;
+    }
+    let n_layers = t.u64(tc, b"num_hidden_layers");
+    spec.trunk.n_layers = n_layers;
+    if n_layers > max_layers {
+        spec.code = LAYERS;
+        return;
+    }
+    let (hidden, n_heads) = (t.u64(tc, b"hidden_size"), t.u64(tc, b"num_attention_heads"));
+    let head_dim = or(t.u64(tc, b"head_dim"), if n_heads == 0 { 0 } else { hidden / n_heads });
+    let rp = t.get(tc, b"rope_parameters");
+    let rope_theta = t.f64(rp, b"rope_theta", t.f64(tc, b"rope_theta", 1000000.0));
+    let partial = t.f64(rp, b"partial_rotary_factor", t.f64(tc, b"partial_rotary_factor", 1.0));
+    let stated_ctx = or(t.u64(tc, b"max_position_embeddings"), t.u64(tc, b"model_max_length"));
+    let mut yarn = Yarn { there: false, factor: 0.0, original: 0, beta_fast: t.maybe(NOWHERE, b""), beta_slow: t.maybe(NOWHERE, b""), magnitude: t.maybe(NOWHERE, b"") };
+    // the engines of the other families read their own rotary fields
+    if matches!(family, QWEN3 | QWEN3_MOE | QWEN35_DENSE | QWEN35_MOE | QWEN4_MOE) {
+        if let Err((code, older, rope_type)) = own_yarn(t, tc, stated_ctx, &mut yarn) {
+            (spec.code, spec.older, spec.rope_type) = (code, older, rope_type);
+            return;
+        }
+    }
+    let (gdn_k_heads, gdn_v_heads) = (t.u64(tc, b"linear_num_key_heads"), t.u64(tc, b"linear_num_value_heads"));
+    let (intermediate, vocab) = (t.u64(tc, b"intermediate_size"), t.u64(tc, b"vocab_size"));
+    let moe_intermediate = t.u64(tc, b"moe_intermediate_size");
+    let trunk = Trunk {
+        family,
+        has_text_config: text_config != NOWHERE,
+        tied: t.bool(0, b"tie_word_embeddings", t.bool(tc, b"tie_word_embeddings", false)),
+        norm_topk_prob: t.bool(tc, b"norm_topk_prob", true),
+        has_vision: t.object(0, b"vision_config") != NOWHERE,
+        has_quantization: t.object(0, b"quantization_config") != NOWHERE,
+        is_embedding: t.bool(0, b"gaudium_embedding", contains(t.bytes(architecture), b"Embedding")),
+        architecture,
+        model_type,
+        pooling: t.str(0, b"gaudium_pooling"),
+        hidden,
+        intermediate,
+        vocab,
+        n_layers,
+        n_heads,
+        n_kv_heads: t.u64(tc, b"num_key_value_heads"),
+        head_dim,
+        rms_eps: t.f64(tc, b"rms_norm_eps", 1e-6),
+        rope_theta,
+        rotary_dim: (head_dim as f64 * partial).round() as u64,
+        stated_ctx,
+        yarn,
+        eos: eos(t, tc, family, lists),
+        layers: layer_types(t, tc, n_layers, lists),
+        gdn_k_heads,
+        gdn_v_heads,
+        gdn_k_dim: or(t.u64(tc, b"linear_key_head_dim"), if gdn_k_heads > 0 { 128 } else { 0 }),
+        gdn_v_dim: or(t.u64(tc, b"linear_value_head_dim"), if gdn_v_heads > 0 { 128 } else { 0 }),
+        gdn_conv_k: t.u64(tc, b"linear_conv_kernel_dim"),
+        n_experts: if family == INKLING2 { t.u64(tc, b"n_routed_experts") } else { t.u64(tc, b"num_experts") },
+        experts_per_tok: t.u64(tc, b"num_experts_per_tok"),
+        moe_intermediate: if family == INKLING2 { intermediate } else { moe_intermediate },
+        shared_expert_intermediate: t.u64_or(tc, b"shared_expert_intermediate_size", if family == QWEN35_MOE { moe_intermediate } else { 0 }),
+    };
+    match family {
+        INKLING2 => spec.inkling2 = inkling2(t, tc, vocab),
+        QWEN4_MOE => spec.qwen4 = qwen4(t, tc, hidden, rope_theta, lists),
+        MUSE_GLIMMER => spec.muse_glimmer = muse_glimmer(t, tc, trunk.layers, rope_theta, lists),
+        GEMMA4 | GEMMA4_ASSISTANT => spec.gemma4 = gemma4(t, tc, &trunk),
+        _ => {}
+    }
+    spec.trunk = trunk;
+}
+
+/// `spec`: all zeros before the call. More than `max_layers` layers are a damaged file.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_model_spec(b: &[u8], utf8: bool, max_layers: u64, nodes: &mut [Node], text: &mut [u8], list: &mut [Node], spec: &mut Spec) {
+    spec.parsed = parse(b, utf8, &mut *nodes, &mut *text);
+    if spec.parsed.wrong.code != 0 {
+        return;
+    }
+    let (Some(nodes), Some(text)) = (nodes.get(..spec.parsed.n_nodes), text.get(..spec.parsed.n_text)) else { return };
+    let mut lists = Lists { list, n: 0 };
+    read(&Tree { input: b, text, nodes }, max_layers, &mut lists, spec);
+    spec.n_list = lists.n;
+}

@@ -37,6 +37,24 @@ pub fn live_engines(engine_dir: &Path) -> BTreeSet<String> {
     out
 }
 
+/// Whether `module` is the engine that hands the requests of an alias to the engines of its cards. It has
+/// no step, memory or taps of its own: the engines behind it come from the ordinary loader, and each has
+/// its own entry here.
+pub fn over_cards(engine_dir: &Path, module: &str) -> bool {
+    if module != "multi_card/users" {
+        return false;
+    }
+    let read = |file: &str| fs::read_to_string(engine_dir.join("multi_card").join(file)).expect("read multi_card source");
+    let (users, seat) = (read("users.rs"), read("seat.rs"));
+    let users = users.split("#[cfg(test)]").next().unwrap();
+    assert!(users.contains("cards: Vec<Box<dyn GenEngine>>") && users.contains("engine.serve_lanes(&mut CardFeed {"));
+    for own in ["LaneOut::Token(", "LiveReporter", "direct_owner"] {
+        assert!(!users.contains(own), "{module} has `{own}` of its own");
+    }
+    assert!(seat.contains("move || load(&own)") && seat.contains("UsersOverCards::new(engines)"));
+    true
+}
+
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).expect("read dir") {
         let p = entry.expect("dir entry").path();

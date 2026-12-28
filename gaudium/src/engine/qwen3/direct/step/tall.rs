@@ -10,6 +10,7 @@
 //! pages run alone, the first tile's before the second's. Both drafter
 //! contexts run last, in tile order.
 use super::*;
+use crate::engine::multi_card::rotation::Uses;
 
 // Built once per load, a few hundred stages; boxing the sections gains nothing.
 #[allow(clippy::large_enum_variant)]
@@ -218,6 +219,23 @@ fn joint_queues(b: &DagBinder<'_>, parts: [&Section; 2], lib: &Ready<'_>) -> Res
 }
 
 impl Stage {
+    /// What its programs use when it runs in `programs` of them ([`Stage::prepare`]). `caches`: those of a layer.
+    // TODO(rusty-bends-overhaul): a joint program has the uses of both tiles, and two programs each its tile's.
+    pub(in super::super) fn uses(&self, lib: &Library, programs: usize, caches: impl Fn(usize) -> Result<Vec<std::ops::Range<u64>>>) -> Result<Vec<Uses>> {
+        Ok(match (self, programs) {
+            (Stage::Pages { layer, .. }, 1) => vec![[caches(*layer)?, vec![]]],
+            (Stage::Run(a, None), 1) => vec![a.uses(lib)?],
+            (Stage::Run(a, Some(b)), 2) => vec![a.uses(lib)?, b.uses(lib)?],
+            (Stage::Run(a, Some(b)), 1) => {
+                let ([mut reads, mut writes], [more, others]) = (a.uses(lib)?, b.uses(lib)?);
+                reads.extend(more);
+                writes.extend(others);
+                vec![[reads, writes]]
+            }
+            _ => return Err("a stage of paired tiles in an unknown number of programs".into()),
+        })
+    }
+
     /// One joint program, or both sections in tile order when the SDK
     /// refuses to encode them together.
     pub(in super::super) fn prepare(self, s: &mut DagSession, lib: &Ready<'_>) -> Result<Vec<Step>> {

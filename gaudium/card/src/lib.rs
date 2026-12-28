@@ -1,0 +1,14 @@
+//! Gaudium card-access crate: Synapse runtime, MME/NIC firmware sidecars, live telemetry.
+#![allow(dead_code)]
+
+pub use gaudium_base::{
+    base64, card_meter, circuit_breaker, core, digest, fp8, heap_meter, host_clock,
+    hostmem, hw_block, json, logit_row, prefix_park, safetensors, signals, tls,
+    tls_cert, verified, wide,
+};
+
+pub mod live_profile;
+pub mod live_report;
+pub mod mme;
+pub mod nic;
+pub mod synapse;

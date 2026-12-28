@@ -20,7 +20,7 @@ use crate::engine::direct_load::Pool;
 use crate::engine::gemma4::spec::dflash::G4DFlash;
 use crate::engine::gemma4::G4Dims;
 use crate::engine::gemma4_packer::{build_g4_rope_tables, lane_order_row};
-use crate::engine::qwen3::spec::dflash2::packer_dflash2::{conv_base, f32_bytes};
+use crate::engine::shared::drafts::dflash2::packer_dflash2::{conv_base, f32_bytes};
 use crate::fp8::bf16_to_f32;
 use crate::live_report::LiveReporter;
 use crate::safetensors::SafetensorsStore;

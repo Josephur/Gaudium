@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "gaudium_rt",
+    const_eval = True,
+    deps = ["@rattle//library/std"],
+)

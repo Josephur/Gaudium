@@ -314,7 +314,7 @@ impl Windows for OnCard<'_> {
     fn store(&mut self, i: usize, data: &[u8]) -> std::result::Result<(), String> {
         // (a copy to the card only reads its host side)
         let pieces = self.parts.pieces(i, data.as_ptr().cast_mut())?;
-        with_copies(self.session, self.areas, self.guard, &mut |copier| Ok(copier.to_device(&pieces).map(|_| ())?)).map_err(|e| e.to_string())
+        with_copies(self.session, self.areas, self.guard, &mut |copier| Ok(copier.to_device(&pieces, &mut || false).map(|_| ())?)).map_err(|e| e.to_string())
     }
 }
 

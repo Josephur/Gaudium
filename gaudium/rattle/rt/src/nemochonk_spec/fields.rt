@@ -1,0 +1,317 @@
+//! NemoChonk `params.json` schema constants, key tables, object scanner, and typed field readers.
+#![dialect(Rust)]
+
+use super::{check_layers, NcErr};
+use crate::json::{Node, Tree, END, FALSE, NONE, NOWHERE, OBJECT, STR, TEXT, TRUE};
+
+pub(super) const NULL: u8 = 0;
+pub(super) const MXFP4_BLOCK_SIZE: u64 = 32;
+pub(super) const FP8_CACHE_GROUP_SIZE: u64 = 128;
+
+pub(super) const DSA_OFF: u8 = 0;
+pub(super) const DSA_FULL: u8 = 1;
+pub(super) const DSA_SHARED: u8 = 2;
+
+pub(super) const MIXER_GDP: u8 = 0;
+pub(super) const MIXER_SPARSE_MQA: u8 = 1;
+
+pub(super) const FFN_NONE: u8 = 0;
+pub(super) const FFN_DENSE: u8 = 1;
+pub(super) const FFN_SHORTCUT_MOE: u8 = 2;
+
+pub(super) const BIAS_SCORE: u8 = 0;
+pub(super) const BIAS_LOGIT: u8 = 1;
+
+pub(super) const CTX_PARAMS: u8 = 1;
+pub(super) const CTX_GDP: u8 = 2;
+pub(super) const CTX_GDP_DECAY: u8 = 3;
+pub(super) const CTX_DSA: u8 = 4;
+pub(super) const CTX_MOE: u8 = 5;
+pub(super) const CTX_RESIDUAL: u8 = 6;
+pub(super) const CTX_WIDE_RESIDUAL: u8 = 7;
+pub(super) const CTX_RETENTION: u8 = 8;
+pub(super) const CTX_QUANT: u8 = 9;
+pub(super) const CTX_CONVERTED: u8 = 10;
+pub(super) const CTX_VISION: u8 = 11;
+pub(super) const CTX_MTP: u8 = 12;
+pub(super) const CTX_MTP_DSA: u8 = 13;
+
+pub(super) const NC_OK: u8 = 0;
+pub(super) const NC_ERR_EXPECT_OBJ: u8 = 1;
+pub(super) const NC_ERR_DUP_KEY: u8 = 2;
+pub(super) const NC_ERR_UNKNOWN_KEY: u8 = 3;
+pub(super) const NC_ERR_REQ_U64: u8 = 4;
+pub(super) const NC_ERR_POS_U64: u8 = 5;
+pub(super) const NC_ERR_MAX_LAYERS: u8 = 6;
+pub(super) const NC_ERR_REQ_F64: u8 = 7;
+pub(super) const NC_ERR_FINITE_F64: u8 = 8;
+pub(super) const NC_ERR_POS_F64: u8 = 9;
+pub(super) const NC_ERR_REQ_BOOL: u8 = 10;
+pub(super) const NC_ERR_REQ_STR: u8 = 11;
+pub(super) const NC_ERR_NOT_NULL: u8 = 12;
+pub(super) const NC_ERR_EQ_STR: u8 = 13;
+pub(super) const NC_ERR_EQ_BOOL: u8 = 14;
+pub(super) const NC_ERR_EQ_U64: u8 = 15;
+pub(super) const NC_ERR_MISSING_KEY_WORD: u8 = 16;
+pub(super) const NC_ERR_MISSING_OBJ: u8 = 17;
+pub(super) const NC_ERR_HEAD_DIM_MOD: u8 = 18;
+pub(super) const NC_ERR_KV_HEADS: u8 = 19;
+pub(super) const NC_ERR_GDP_HEADS: u8 = 20;
+pub(super) const NC_ERR_GDP_CONV: u8 = 21;
+pub(super) const NC_ERR_GDP_DECAY_TYPE: u8 = 22;
+pub(super) const NC_ERR_GDP_DECAY_RANGE: u8 = 23;
+pub(super) const NC_ERR_DSA_SHARING_TYPE: u8 = 24;
+pub(super) const NC_ERR_DSA_SHARING_MODE: u8 = 25;
+pub(super) const NC_ERR_DSA_SHARING_LEN: u8 = 26;
+pub(super) const NC_ERR_MOE_TOPK: u8 = 27;
+pub(super) const NC_ERR_MOE_LATENT_MOD: u8 = 28;
+pub(super) const NC_ERR_MOE_HIDDEN_MOD: u8 = 29;
+pub(super) const NC_ERR_MOE_BIAS_SPACE: u8 = 30;
+pub(super) const NC_ERR_RET_INIT: u8 = 31;
+pub(super) const NC_ERR_RET_FORGET: u8 = 32;
+pub(super) const NC_ERR_U32_OVERFLOW: u8 = 33;
+pub(super) const NC_ERR_VIS_HEAD_DIV: u8 = 34;
+pub(super) const NC_ERR_VIS_STRIDE_OVF: u8 = 35;
+pub(super) const NC_ERR_VIS_IMG_DIV: u8 = 36;
+pub(super) const NC_ERR_VIS_MAX_IMG: u8 = 37;
+pub(super) const NC_ERR_MTP_SHORTCUT: u8 = 38;
+pub(super) const NC_ERR_MTP_SHARING: u8 = 39;
+pub(super) const NC_ERR_PAT_LEN: u8 = 40;
+pub(super) const NC_ERR_PAT_EMPTY: u8 = 41;
+pub(super) const NC_ERR_PAT_GDP_SHARING: u8 = 42;
+pub(super) const NC_ERR_PAT_NO_FULL: u8 = 43;
+pub(super) const NC_ERR_PAT_OFF_SPARSE: u8 = 44;
+pub(super) const NC_ERR_PAT_FFN_SHARING: u8 = 45;
+pub(super) const NC_ERR_PAT_NO_MIXER: u8 = 46;
+pub(super) const NC_ERR_PAT_CONSEC_FFN: u8 = 47;
+pub(super) const NC_ERR_PAT_UNKNOWN: u8 = 48;
+pub(super) const NC_ERR_NEED_ROOM: u8 = 255;
+
+pub(super) const EXP_NOPE: u64 = 1;
+pub(super) const EXP_MEGATRON: u64 = 2;
+pub(super) const EXP_SQUARED_RELU: u64 = 3;
+pub(super) const EXP_MAMBA2: u64 = 4;
+pub(super) const EXP_SOFTPLUS: u64 = 5;
+pub(super) const EXP_MXFP4: u64 = 6;
+pub(super) const EXP_NORM_SIGMOID: u64 = 7;
+pub(super) const EXP_BLOCK: u64 = 8;
+pub(super) const EXP_FP8_E4M3: u64 = 9;
+pub(super) const EXP_PATCH_MERGE: u64 = 10;
+pub(super) const EXP_MINUS_ONE: u64 = 11;
+
+pub(super) const PARAMS_KEYS: &[&[u8]] = &[
+    b"dim", b"n_layers", b"head_dim", b"hidden_dim", b"n_heads", b"n_kv_heads", b"rope_theta",
+    b"norm_eps", b"vocab_size", b"tied_embeddings", b"max_position_embeddings",
+    b"ragged_attention", b"nope", b"softmax_tanh_gating", b"llama_4_scaling", b"q_lora_rank",
+    b"qk_rope_head_dim", b"qk_nope_head_dim", b"kv_lora_rank", b"v_head_dim", b"ssmax_scaling",
+    b"lerope", b"dsa", b"yarn", b"kv_sharing", b"moe", b"vision_encoder", b"mtp",
+    b"hybrid_layer_pattern", b"layer_naming_convention", b"ffn_type",
+    b"squared_relu_tanh_clamp_scale", b"unemb_logits_in_fp32", b"gdp", b"residual",
+    b"quantization", b"converted",
+];
+pub(super) const GDP_KEYS: &[&[u8]] = &[
+    b"n_qk_heads", b"n_v_heads", b"qk_head_dim", b"v_head_dim", b"conv_kernel_size",
+    b"output_gate", b"decay", b"num_householder",
+];
+pub(super) const GDP_DECAY_KEYS: &[&[u8]] = &[b"activation", b"lower_bound"];
+pub(super) const DSA_KEYS: &[&[u8]] = &[
+    b"topk", b"n_heads", b"head_dim", b"rope_head_dim", b"match_nope", b"ssmax_scaling",
+    b"norm_eps", b"sharing", b"fp8_indexer", b"fp8_kv_cache",
+];
+pub(super) const MOE_KEYS: &[&[u8]] = &[
+    b"expert_parallel", b"expert_model_parallel", b"route_every_n", b"first_k_dense_replace",
+    b"num_experts", b"num_experts_per_tok", b"num_expert_groups", b"num_expert_groups_per_tok",
+    b"routed_scale", b"expert_hidden_dim", b"num_shared_experts", b"expert_latent_dim",
+    b"expert_latent_rms_norm", b"shortcut_moe_pos1", b"experts_fake_quant", b"renorm_strategy",
+    b"use_load_balancing_bias", b"router_bias_space",
+];
+pub(super) const RESIDUAL_KEYS: &[&[u8]] = &[b"residual_discount", b"wide_residual"];
+pub(super) const WIDE_RESIDUAL_KEYS: &[&[u8]] = &[b"num_residuals", b"wide_embedding", b"write_init_scale", b"retention"];
+pub(super) const RETENTION_KEYS: &[&[u8]] = &[b"init", b"max_forget"];
+pub(super) const QUANT_KEYS: &[&[u8]] = &[
+    b"qscheme_act", b"qformat_weight", b"qdynamic_act", b"qscheme_weight",
+    b"use_ue8m0_for_qscales", b"block_size_out", b"block_size_in", b"quantize_kv_a",
+    b"qformat_act", b"quantize_attn_projections", b"quantize_indexer_q_projection",
+];
+pub(super) const CONVERTED_KEYS: &[&[u8]] = &[b"PackMxfp4RoutedExperts"];
+pub(super) const VISION_KEYS: &[&[u8]] = &[
+    b"image_token_id", b"image_break_token_id", b"image_end_token_id", b"intermediate_size",
+    b"num_hidden_layers", b"num_attention_heads", b"mm_projector_id", b"spatial_merge_size",
+    b"hidden_size", b"num_channels", b"image_size", b"max_image_size", b"patch_size",
+    b"rope_theta", b"add_pre_mm_projector_layer_norm", b"adapter_bias",
+    b"projector_gelu_tanh_approximate",
+];
+pub(super) const MTP_KEYS: &[&[u8]] = &[
+    b"n_layers", b"depth", b"ragged_attention", b"target_activation_layers", b"norm_strategy",
+    b"dspark", b"is_moe", b"nope", b"shortcut_moe", b"dsa",
+];
+
+#[inline(always)]
+pub(super) fn nc_err(code: u8, ctx: u8, key: u8) -> NcErr
+    ensures code_set { result.code ≡ code }
+{
+    NcErr { code, ctx, key, sym: 0, node: NONE, node_idx: NOWHERE, a: 0, b: 0, c: 0, f: 0.0 }
+}
+
+#[inline(always)]
+pub(super) fn is_finite_f64(f: f64) -> bool {
+    f < f64::INFINITY && f > f64::NEG_INFINITY
+}
+
+pub(super) fn scan_object(t: &Tree, obj: usize, ctx: u8, allowed: &[&[u8]], slots: &mut [usize]) -> Result<(), NcErr> {
+    if t.kind(obj) != OBJECT {
+        return Err(nc_err(NC_ERR_EXPECT_OBJ, ctx, 0));
+    }
+    for s in slots.iter_mut() {
+        *s = NOWHERE;
+    }
+    let mut seen: u64 = 0;
+    let mut k = obj.saturating_add(1);
+    while t.kind(k) != END {
+        let kn = t.node(k);
+        let kb = t.bytes(kn);
+        let val = k.saturating_add(1);
+        let mut found: Option<usize> = None;
+        for (idx, &name) in allowed.iter().enumerate() {
+            if kb == name {
+                found = Some(idx);
+                break;
+            }
+        }
+        let Some(idx) = found else {
+            let mut e = nc_err(NC_ERR_UNKNOWN_KEY, ctx, 0);
+            e.node = kn;
+            return Err(e);
+        };
+        if idx < 64 {
+            let bit = 1u64 << (idx as u32);
+            if (seen & bit) != 0 {
+                let mut e = nc_err(NC_ERR_DUP_KEY, ctx, 0);
+                e.node = kn;
+                return Err(e);
+            }
+            seen |= bit;
+        }
+        if idx < slots.len() {
+            slots[idx] = val;
+        }
+        k = t.behind(val);
+    }
+    Ok(())
+}
+
+#[inline(always)]
+pub(super) fn slot_at(slots: &[usize], key: u8) -> usize {
+    match slots.get(key as usize) {
+        Some(&v) => v,
+        None => NOWHERE,
+    }
+}
+
+pub(super) fn nc_req_u64(t: &Tree, slots: &[usize], key: u8, ctx: u8) -> Result<u64, NcErr> {
+    match t.number(slot_at(slots, key)) {
+        Some(n) => Ok(n),
+        None => Err(nc_err(NC_ERR_REQ_U64, ctx, key)),
+    }
+}
+
+pub(super) fn nc_req_pos_u64(t: &Tree, slots: &[usize], key: u8, ctx: u8) -> Result<u64, NcErr> {
+    let n = nc_req_u64(t, slots, key, ctx)?;
+    if n == 0 {
+        return Err(nc_err(NC_ERR_POS_U64, ctx, key));
+    }
+    Ok(n)
+}
+
+pub(super) fn nc_req_layers(t: &Tree, slots: &[usize], key: u8, ctx: u8, max_layers: u64) -> Result<u64, NcErr>
+    ensures bounded { (v : ℕ) → result ≡ Ok v → (1 ≤ v) × (v ≤ max_layers) }
+{
+    let n = nc_req_u64(t, slots, key, ctx)?;
+    match check_layers(n, max_layers) {
+        Ok(v) => Ok(v),
+        Err(code) => {
+            let mut e = nc_err(code, ctx, key);
+            e.a = n;
+            Err(e)
+        }
+    }
+}
+
+pub(super) fn nc_req_f64(t: &Tree, slots: &[usize], key: u8, ctx: u8) -> Result<f64, NcErr> {
+    let Some(f) = t.float(slot_at(slots, key)) else {
+        return Err(nc_err(NC_ERR_REQ_F64, ctx, key));
+    };
+    if !is_finite_f64(f) {
+        let mut e = nc_err(NC_ERR_FINITE_F64, ctx, key);
+        e.f = f;
+        return Err(e);
+    }
+    Ok(f)
+}
+
+pub(super) fn nc_req_pos_f64(t: &Tree, slots: &[usize], key: u8, ctx: u8) -> Result<f64, NcErr> {
+    let f = nc_req_f64(t, slots, key, ctx)?;
+    if !(f > 0.0) {
+        let mut e = nc_err(NC_ERR_POS_F64, ctx, key);
+        e.f = f;
+        return Err(e);
+    }
+    Ok(f)
+}
+
+pub(super) fn nc_req_bool(t: &Tree, slots: &[usize], key: u8, ctx: u8) -> Result<bool, NcErr> {
+    match t.kind(slot_at(slots, key)) {
+        TRUE => Ok(true),
+        FALSE => Ok(false),
+        _ => Err(nc_err(NC_ERR_REQ_BOOL, ctx, key)),
+    }
+}
+
+pub(super) fn nc_req_str(t: &Tree, slots: &[usize], key: u8, ctx: u8) -> Result<Node, NcErr> {
+    let at = slot_at(slots, key);
+    if matches!(t.kind(at), STR | TEXT) { Ok(t.node(at)) } else { Err(nc_err(NC_ERR_REQ_STR, ctx, key)) }
+}
+
+pub(super) fn nc_expect_null(t: &Tree, slots: &[usize], key: u8, ctx: u8) -> Result<(), NcErr> {
+    let at = slot_at(slots, key);
+    if at == NOWHERE || t.kind(at) == NULL {
+        Ok(())
+    } else {
+        let mut e = nc_err(NC_ERR_NOT_NULL, ctx, key);
+        e.node_idx = at;
+        Err(e)
+    }
+}
+
+pub(super) fn nc_expect_eq_str(t: &Tree, slots: &[usize], key: u8, expected: &[u8], exp_id: u64, ctx: u8) -> Result<(), NcErr> {
+    let got = nc_req_str(t, slots, key, ctx)?;
+    if t.bytes(got) != expected {
+        let mut e = nc_err(NC_ERR_EQ_STR, ctx, key);
+        e.node = got;
+        e.a = exp_id;
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub(super) fn nc_expect_eq_bool(t: &Tree, slots: &[usize], key: u8, expected: bool, ctx: u8) -> Result<(), NcErr> {
+    let got = nc_req_bool(t, slots, key, ctx)?;
+    if got != expected {
+        let mut e = nc_err(NC_ERR_EQ_BOOL, ctx, key);
+        e.a = got as u64;
+        e.b = expected as u64;
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub(super) fn nc_expect_eq_u64(t: &Tree, slots: &[usize], key: u8, expected: u64, ctx: u8) -> Result<(), NcErr> {
+    let got = nc_req_u64(t, slots, key, ctx)?;
+    if got != expected {
+        let mut e = nc_err(NC_ERR_EQ_U64, ctx, key);
+        e.a = got;
+        e.b = expected;
+        return Err(e);
+    }
+    Ok(())
+}

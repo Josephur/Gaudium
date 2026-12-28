@@ -25,8 +25,13 @@ const INDEX: &str = "model.safetensors.index.json";
 // TODO(rusty-bends-overhaul): two folders with equal digests have equal names, lengths, file times,
 // headers and samples of every weight file a load opens.
 pub(crate) fn hash_checkpoint(h: &mut Sha256, dir: &Path) -> Result<()> {
-    hash_text(h, &dir.join("config.json"))?;
-    let index = dir.join(INDEX);
+    hash_checkpoint_files(h, dir, "config.json", INDEX)
+}
+
+/// Use the same config and shard manifest as the loader, including consolidated checkpoints.
+pub(crate) fn hash_checkpoint_files(h: &mut Sha256, dir: &Path, config: &str, index: &str) -> Result<()> {
+    hash_text(h, &dir.join(config))?;
+    let index = dir.join(index);
     let mut named = Vec::new();
     match File::open(&index) {
         Ok(f) => {
@@ -107,7 +112,7 @@ fn hash_time(h: &mut Sha256, meta: &Metadata) -> Result<()> {
     Ok(())
 }
 
-fn hash_text(h: &mut Sha256, path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn hash_text(h: &mut Sha256, path: &Path) -> Result<Vec<u8>> {
     hash_open_text(h, File::open(path).map_err(|e| at(path, e))?, path)
 }
 
@@ -135,7 +140,7 @@ fn hash_run(h: &mut Sha256, f: &mut File, buf: &mut [u8], mut n: u64) -> Result<
     Ok(())
 }
 
-fn hash_shard(h: &mut Sha256, name: &str, path: &Path) -> Result<()> {
+pub(crate) fn hash_shard(h: &mut Sha256, name: &str, path: &Path) -> Result<()> {
     let mut f = File::open(path)?;
     let meta = f.metadata()?;
     let len = meta.len();
@@ -223,6 +228,25 @@ mod tests {
 
     const SHARD: &str = "shards/one.safetensors";
     const SAME: Duration = Duration::ZERO;
+
+    #[test]
+    fn nemochonk_consolidated_index_and_params_bind_the_nested_shards() {
+        let d = Folder::indexed("consolidated");
+        let index = "consolidated.safetensors.index.json";
+        fs::rename(d.0.join(INDEX), d.0.join(index)).unwrap();
+        fs::rename(d.0.join("config.json"), d.0.join("params.json")).unwrap();
+        let key = || {
+            let mut h = Sha256::new();
+            hash_checkpoint_files(&mut h, &d.0, "params.json", index).unwrap();
+            h.finalize_hex()
+        };
+        let first = key();
+        d.rewrite(SHARD, SAME, |v| *v.last_mut().unwrap() ^= 1);
+        let second = key();
+        assert_ne!(first, second);
+        d.rewrite("params.json", SAME, |v| v.push(b' '));
+        assert_ne!(second, key());
+    }
 
     #[test]
     fn weights_changed_in_place_change_the_identity_of_their_checkpoint() {

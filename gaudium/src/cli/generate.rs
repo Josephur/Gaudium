@@ -1,0 +1,2017 @@
+//! `--generate` and `--build-cache` CLI command implementation.
+
+use std::env;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use gaudium::engine::fp8_graph::WeightPrecision;
+use gaudium::engine::qwen3::spec::{OracleRequest, SpecConfig, SpecMethod};
+use gaudium::engine::qwen3::{Qwen3Config, Qwen3GenParams, KV_CHUNK};
+use gaudium::engine::{load_engine, GenEngine};
+use gaudium::tokenizer::{
+    format_gemma4_chat, format_qwen3_chat, gemma4_template_closes_thought, StreamDecoder,
+};
+
+use super::options::{
+    check_direct_options, check_forced, check_note, direct_cli_engine, has_builtin_chat_form,
+    logprob_line, parse_sampling, parse_switch, print_insight, prompt_params, sampling_label,
+    tapped_params, teacher_nll_from_logprobs, teacher_prefix, write_prompt_ids, CliRequest,
+    Forced, MAX_PREFIX_SLOTS,
+};
+
+pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
+    let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
+    let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
+    let mut prompt: Option<String> = None;
+    let mut prompt_ids_raw: Option<String> = None;
+    let mut extra_prompt_ids_raw: Vec<String> = Vec::new();
+    let mut extra_prompt_texts: Vec<String> = Vec::new();
+    let mut chat = false;
+    let mut no_think = false;
+    let mut system_prompt: Option<String> = None;
+    let mut max_ctx = KV_CHUNK;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut no_cache = false;
+    let mut dump_tokens = false;
+    let mut dump_logprobs = None;
+    let mut verbose = false;
+    let mut precision = WeightPrecision::Auto;
+    let mut ple_tier = None;
+    let mut lm_head = gaudium::engine::lm_head::LmHeadPrecision::Bf16;
+    let mut fp8_act: Option<PathBuf> = None;
+    let mut fp8_cache: Option<PathBuf> = None;
+    let mut kv_dtype = gaudium::verified::KvDtype::KvBf16;
+    let mut kv_cache_asked = false;
+    let mut kv_fp8_values = None;
+    let mut indexer_kv_dtype: Option<gaudium::verified::KvDtype> = None;
+    let mut kv_scales: Option<PathBuf> = None;
+    let mut rope_scaling = gaudium::engine::rope::RopeScaling::default();
+    let mut moe_form = gaudium::verified::IkMoeForm::IkMoeAuto;
+    let mut moe_cache_mb = 0u64;
+    let mut moe_cache_host_mb = 0u64;
+    let mut moe_cache_tier = gaudium::engine::qwen3::MoeCacheTier::Auto;
+    let mut prefill_opts: Option<String> = None;
+    let mut params = Qwen3GenParams::default();
+    // (request, raw RGB8?, path / WxH:path): an image belongs to request 0 unless it follows a
+    // flag that adds a further request
+    let mut image_args: Vec<(CliRequest, bool, String)> = Vec::new();
+    let mut image_req = CliRequest::First;
+    let mut vision_max_patches = 0u64;
+    let mut dump_prompt_ids = false;
+    let mut vision_gelu_bf16 = false;
+    let mut vision_host = false;
+    let mut vision_host_mb = 0u64;
+    let mut dump_vision_emb: Option<String> = None;
+    // audio clips of request 0 (WAV files, in prompt order) and what the encoder is planned for
+    let mut audio_args: Vec<String> = Vec::new();
+    let mut audio_max_tokens: Option<u64> = None;
+    let mut dump_audio_emb: Option<String> = None;
+    let mut repeat = 1usize;
+    let mut after_ids_file: Option<String> = None;
+    let mut after_prompt: Option<String> = None;
+    let mut spec_method: Option<String> = None;
+    let mut draft_model: Option<PathBuf> = None;
+    let mut draft_k: Vec<u64> = Vec::new();
+    let mut oracle_streams: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut oracle_corrupt: Vec<usize> = Vec::new();
+    let mut tree_spec: Option<String> = None;
+    let mut draft_vocab: u64 = 0;
+    let mut samplings: Vec<String> = Vec::new();
+    let mut compare_k0 = false;
+    let mut sweep_draft_k = false;
+    let mut build_cache = false;
+    let mut build_cache_chunks: Vec<u64> = Vec::new();
+    let mut prefill_warm = 0u64;
+    let mut request_reset: Option<String> = None;
+    let mut prefix_slots = 0u64;
+    let mut embed_mode = false;
+    let mut embed_batch = gaudium::engine::embed::DEFAULT_EMBED_BATCH;
+    let mut embed_pooling: Option<gaudium::model_spec::PoolingType> = None;
+    let mut profile_windows: Vec<gaudium::synapse::profiler::ProfileWindow> = Vec::new();
+    let mut draft_vocab_set = false;
+    let mut draft_fp8: Option<bool> = None;
+    let mut draft_head_fp8: Option<bool> = None;
+    let mut draft_fp8_act: Option<PathBuf> = None;
+    let mut draft_fp8_calibrate: Option<PathBuf> = None;
+    let mut gdn_verify: Option<gaudium::engine::step_opts::GdnVerify> = None;
+    let mut k0_pipeline: Option<bool> = None;
+    let mut k0_hold: Option<u64> = None;
+    let mut gdn_fast_rows: Option<bool> = None;
+    let mut mtp_gate = false;
+    let mut draft_ring: Option<bool> = None;
+    let mut draft_gate: Option<f32> = None;
+    let mut draft_gate_min: Option<u64> = None;
+    let mut draft_gate_cut: Option<f32> = None;
+    let mut draft_full_rows: Option<u64> = None;
+    let mut draft_share_scratch: Option<bool> = None;
+    let mut draft_gate_width: Option<bool> = None;
+    let mut draft_block: Option<u64> = None;
+    let mut draft_lookup: Option<u64> = None;
+    let mut draft_lookup_match: Option<u64> = None;
+    let mut draft_lookup_branch: Option<gaudium::verified::LookupMode> = None;
+    let mut draft_lookup_branch_min: Option<u64> = None;
+    let mut draft_lookup_branch_rows: Option<u64> = None;
+    let mut draft_lookup_branch_low: Option<u64> = None;
+    let mut draft_gate_fresh: Option<bool> = None;
+    let mut draft_lookup_check = false;
+    let mut width_sweep = false;
+    let mut layer_skip_sched: Option<String> = None;
+    let mut direct_h6: Option<PathBuf> = None;
+    let mut mg_h6: Option<PathBuf> = None;
+    let mut mg_dflash2: Option<PathBuf> = None;
+    let mut g4_h6: Option<PathBuf> = None;
+    let mut ik2_h6: Option<PathBuf> = None;
+    let mut nc_h6: Option<PathBuf> = None;
+    let mut nc_cards: Option<String> = None;
+    let mut nc_transport = gaudium::engine::nemochonk::cards::transport::TransportConfig::default();
+    let mut g4_check = false;
+    let mut direct_nic = None;
+    let mut q3_h6: Option<PathBuf> = None;
+    let mut q3_nic: Option<PathBuf> = None;
+    // One staged profile for every Direct backend on the stock compute firmware.
+    let mut stock_nic: Option<PathBuf> = None;
+    let mut direct_g2r1 = None;
+    let mut direct_plan = None;
+    let mut save_readout = None;
+    let mut save_prefill = None;
+    let mut resume_prefill = None;
+    let mut step_prefill = false;
+    let mut df_args = gaudium::dfusion::Arguments::default();
+    let mut generation_flags = Vec::new();
+    let mut force_list: Vec<Forced> = Vec::new();
+    let mut score_rows: Option<gaudium::logprobs::RowFile> = None;
+    let mut scored_rows = 0u64;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {name}"))
+        };
+        if flag.starts_with("--dfusion-") {
+            df_args.set(flag, next_val(&mut i, flag)?)?;
+            i += 1;
+            continue;
+        }
+        generation_flags.push(flag);
+        match flag {
+            "--generate" => {}
+            "--q3-direct" | "--q3-direct-nic" | "--direct-nic" => {
+                let slot = match flag {
+                    "--q3-direct" => &mut q3_h6,
+                    "--q3-direct-nic" => &mut q3_nic,
+                    _ => &mut stock_nic,
+                };
+                let path = PathBuf::from(next_val(&mut i, flag)?);
+                if path.as_os_str().is_empty() || (flag != "--q3-direct" && !path.is_absolute()) || slot.replace(path).is_some() {
+                    return Err(format!("{flag} requires one path and the NIC directory must be absolute"));
+                }
+            }
+            "--q4-step-prefill" => {
+                if std::mem::replace(&mut step_prefill, true) {
+                    return Err("duplicate --q4-step-prefill".into());
+                }
+            }
+            "--q4-save-prefill" | "--q4-resume-prefill" => {
+                let path = next_val(&mut i, flag)?;
+                let slot = if flag == "--q4-save-prefill" {
+                    &mut save_prefill
+                } else {
+                    &mut resume_prefill
+                };
+                if path.is_empty() || slot.replace(PathBuf::from(path)).is_some() {
+                    return Err(format!("supply one directory for {flag}"));
+                }
+            }
+            "--q4-direct-g2r1" | "--q4-direct-plan" => {
+                let slot = if flag == "--q4-direct-g2r1" {
+                    &mut direct_g2r1
+                } else {
+                    &mut direct_plan
+                };
+                if slot.replace(next_val(&mut i, flag)?).is_some() {
+                    return Err(format!("duplicate {flag}"));
+                }
+            }
+            "--q4-direct-nic" => {
+                let path = PathBuf::from(next_val(&mut i, flag)?);
+                if !path.is_absolute() || direct_nic.replace(path).is_some() {
+                    return Err("--q4-direct-nic requires one absolute deployment directory".into());
+                }
+            }
+            "--q4-save-readout" => {
+                let path = next_val(&mut i, flag)?;
+                if path.is_empty() || save_readout.replace(PathBuf::from(path)).is_some() {
+                    return Err("--q4-save-readout requires one new file".into());
+                }
+            }
+            "--q4-direct" => {
+                if direct_h6.is_some() {
+                    return Err("duplicate --q4-direct".into());
+                }
+                direct_h6 = Some(PathBuf::from(next_val(&mut i, "--q4-direct")?));
+            }
+            "--mg-direct" => {
+                if mg_h6.is_some() {
+                    return Err("duplicate --mg-direct".into());
+                }
+                mg_h6 = Some(PathBuf::from(next_val(&mut i, "--mg-direct")?));
+            }
+            "--mg-dflash2" => {
+                if mg_dflash2.is_some() {
+                    return Err("duplicate --mg-dflash2".into());
+                }
+                mg_dflash2 = Some(PathBuf::from(next_val(&mut i, "--mg-dflash2")?));
+            }
+            "--g4-direct" => {
+                if g4_h6.is_some() {
+                    return Err("duplicate --g4-direct".into());
+                }
+                g4_h6 = Some(PathBuf::from(next_val(&mut i, "--g4-direct")?));
+            }
+            "--g4-direct-check" => g4_check = true,
+            "--ik2-direct" => {
+                if ik2_h6.is_some() {
+                    return Err("duplicate --ik2-direct".into());
+                }
+                ik2_h6 = Some(PathBuf::from(next_val(&mut i, "--ik2-direct")?));
+            }
+            "--nemochonk-direct" => {
+                if nc_h6.is_some() {
+                    return Err("duplicate --nemochonk-direct".into());
+                }
+                nc_h6 = Some(PathBuf::from(next_val(&mut i, "--nemochonk-direct")?));
+            }
+            "--cards" => {
+                nc_cards = Some(next_val(&mut i, "--cards")?);
+            }
+            "--nemochonk-transport" => {
+                nc_transport.kind = gaudium::engine::nemochonk::cards::transport::TransportKind::parse(
+                    &next_val(&mut i, "--nemochonk-transport")?,
+                )?;
+            }
+            "--nemochonk-net-fw" => nc_transport.allow_network_firmware = true,
+            "--nemochonk-verify-transport" => nc_transport.verify_integrity = true,
+            "--build-cache" => build_cache = true,
+            "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
+            "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
+            "--prompt" => prompt = Some(next_val(&mut i, "--prompt")?),
+            "--prompt-ids" => prompt_ids_raw = Some(next_val(&mut i, "--prompt-ids")?),
+            "--prompt-file" => {
+                let path = next_val(&mut i, "--prompt-file")?;
+                prompt = Some(
+                    std::fs::read_to_string(&path)
+                        .map_err(|e| format!("read --prompt-file {path}: {e}"))?,
+                );
+            }
+            "--prompt-ids-file" => {
+                let path = next_val(&mut i, "--prompt-ids-file")?;
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("read --prompt-ids-file {path}: {e}"))?;
+                if prompt_ids_raw.is_some() {
+                    extra_prompt_ids_raw.push(text);
+                    image_req = CliRequest::Ids(extra_prompt_ids_raw.len() - 1);
+                } else {
+                    prompt_ids_raw = Some(text);
+                }
+            }
+            "--also-prompt-file" => {
+                let path = next_val(&mut i, "--also-prompt-file")?;
+                extra_prompt_texts.push(
+                    std::fs::read_to_string(&path)
+                        .map_err(|e| format!("read --also-prompt-file {path}: {e}"))?,
+                );
+                image_req = CliRequest::Text(extra_prompt_texts.len() - 1);
+            }
+            "--also-prompt-ids-file" => {
+                let path = next_val(&mut i, "--also-prompt-ids-file")?;
+                extra_prompt_ids_raw.push(
+                    std::fs::read_to_string(&path)
+                        .map_err(|e| format!("read --also-prompt-ids-file {path}: {e}"))?,
+                );
+                image_req = CliRequest::Ids(extra_prompt_ids_raw.len() - 1);
+            }
+            "--chat" => chat = true,
+            "--no-think" => no_think = true,
+            "--system" => system_prompt = Some(next_val(&mut i, "--system")?),
+            "--max-new" => {
+                params.max_new = next_val(&mut i, "--max-new")?
+                    .parse()
+                    .map_err(|_| "invalid --max-new".to_string())?;
+            }
+            "--max-ctx" => {
+                max_ctx = next_val(&mut i, "--max-ctx")?
+                    .parse()
+                    .map_err(|_| "invalid --max-ctx".to_string())?;
+            }
+            "--temperature" => {
+                params.temperature = next_val(&mut i, "--temperature")?
+                    .parse()
+                    .map_err(|_| "invalid --temperature".to_string())?;
+            }
+            "--top-p" => {
+                params.top_p = next_val(&mut i, "--top-p")?
+                    .parse()
+                    .map_err(|_| "invalid --top-p".to_string())?;
+            }
+            "--top-k" => {
+                params.top_k = next_val(&mut i, "--top-k")?
+                    .parse()
+                    .map_err(|_| "invalid --top-k".to_string())?;
+            }
+            "--min-p" => {
+                params.min_p = next_val(&mut i, "--min-p")?
+                    .parse()
+                    .map_err(|_| "invalid --min-p".to_string())?;
+            }
+            "--seed" => {
+                params.seed = next_val(&mut i, "--seed")?
+                    .parse()
+                    .map_err(|_| "invalid --seed".to_string())?;
+            }
+            "--sampling" => samplings.push(next_val(&mut i, "--sampling")?),
+            "--coupled" => {
+                params.coupled = parse_switch(&next_val(&mut i, "--coupled")?, "--coupled")?
+            }
+            "--draft-trunc" => {
+                params.draft_trunc =
+                    parse_switch(&next_val(&mut i, "--draft-trunc")?, "--draft-trunc")?
+            }
+            "--sample-check" => params.sample_check = true,
+            "--compare-k0" => compare_k0 = true,
+            "--sweep-draft-k" => sweep_draft_k = true,
+            "--build-cache-chunks" => {
+                build_cache_chunks = next_val(&mut i, "--build-cache-chunks")?
+                    .split(',')
+                    .map(|s| s.trim().parse::<u64>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| "invalid --build-cache-chunks".to_string())?;
+            }
+            "--profile-steps" => {
+                profile_windows.push(gaudium::synapse::profiler::ProfileWindow::parse(
+                    &next_val(&mut i, "--profile-steps")?,
+                )?)
+            }
+            "--prefill-warm" => {
+                prefill_warm = next_val(&mut i, "--prefill-warm")?
+                    .parse()
+                    .map_err(|_| "invalid --prefill-warm".to_string())?;
+            }
+            "--no-eos" => params.stop_on_eos = false,
+            "--image" => image_args.push((image_req, false, next_val(&mut i, "--image")?)),
+            "--image-raw" => image_args.push((image_req, true, next_val(&mut i, "--image-raw")?)),
+            "--vision-max-patches" => {
+                vision_max_patches = next_val(&mut i, "--vision-max-patches")?
+                    .parse()
+                    .map_err(|_| "invalid --vision-max-patches".to_string())?;
+            }
+            "--dump-prompt-ids" => dump_prompt_ids = true,
+            "--vision-gelu-bf16" => vision_gelu_bf16 = true,
+            "--vision-host" => vision_host = true,
+            "--vision-host-mb" => {
+                vision_host_mb = next_val(&mut i, "--vision-host-mb")?
+                    .parse()
+                    .map_err(|_| "invalid --vision-host-mb".to_string())?;
+            }
+            "--dump-vision-emb" => dump_vision_emb = Some(next_val(&mut i, "--dump-vision-emb")?),
+            "--audio" => audio_args.push(next_val(&mut i, "--audio")?),
+            "--audio-max-tokens" => {
+                audio_max_tokens = Some(
+                    next_val(&mut i, "--audio-max-tokens")?
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&n| n <= gaudium::engine::gemma4::audio::MAX_REQUEST_TOKENS)
+                        .ok_or("invalid --audio-max-tokens (0 to 16777216)")?,
+                );
+            }
+            "--dump-audio-emb" => dump_audio_emb = Some(next_val(&mut i, "--dump-audio-emb")?),
+            "--repeat" => {
+                repeat = next_val(&mut i, "--repeat")?
+                    .parse()
+                    .map_err(|_| "invalid --repeat".to_string())?;
+            }
+            "--after-ids-file" => after_ids_file = Some(next_val(&mut i, "--after-ids-file")?),
+            "--after-prompt-file" => {
+                let path = next_val(&mut i, "--after-prompt-file")?;
+                after_prompt = Some(
+                    std::fs::read_to_string(&path)
+                        .map_err(|e| format!("read --after-prompt-file {path}: {e}"))?,
+                );
+            }
+            "--spec" => spec_method = Some(next_val(&mut i, "--spec")?),
+            "--layer-skip" => layer_skip_sched = Some(next_val(&mut i, "--layer-skip")?),
+            "--k0-first" => compare_k0 = true,
+            "--tree" => tree_spec = Some(next_val(&mut i, "--tree")?),
+            "--draft-fp8" => {
+                draft_fp8 = Some(parse_switch(
+                    &next_val(&mut i, "--draft-fp8")?,
+                    "--draft-fp8",
+                )?)
+            }
+            "--draft-head" => {
+                let s = next_val(&mut i, "--draft-head")?;
+                draft_head_fp8 = Some(match s.trim().to_ascii_lowercase().as_str() {
+                    "bf16" | "0" | "false" | "off" => false,
+                    "fp8" | "1" | "true" | "on" => true,
+                    other => {
+                        return Err(format!(
+                            "invalid --draft-head '{other}' (expected bf16 or fp8)"
+                        ));
+                    }
+                });
+            }
+            "--draft-fp8-act" => {
+                draft_fp8_act = Some(PathBuf::from(next_val(&mut i, "--draft-fp8-act")?))
+            }
+            "--draft-fp8-calibrate" => {
+                draft_fp8_calibrate =
+                    Some(PathBuf::from(next_val(&mut i, "--draft-fp8-calibrate")?))
+            }
+            "--width-sweep" => width_sweep = true,
+            "--gdn-fast-rows" => {
+                gdn_fast_rows = Some(parse_switch(
+                    &next_val(&mut i, "--gdn-fast-rows")?,
+                    "--gdn-fast-rows",
+                )?)
+            }
+            "--mtp-gate" => mtp_gate = true,
+            "--draft-ring" => {
+                draft_ring = Some(parse_switch(
+                    &next_val(&mut i, "--draft-ring")?,
+                    "--draft-ring",
+                )?)
+            }
+            "--draft-lookup" => {
+                let n: u64 = next_val(&mut i, "--draft-lookup")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-lookup".to_string())?;
+                if n > 30 {
+                    return Err("--draft-lookup: at most 30 rows".into());
+                }
+                draft_lookup = Some(n);
+            }
+            "--draft-lookup-match" => {
+                let n: u64 = next_val(&mut i, "--draft-lookup-match")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-lookup-match".to_string())?;
+                if !(2..=16).contains(&n) {
+                    return Err("--draft-lookup-match: 2..=16 tokens".into());
+                }
+                draft_lookup_match = Some(n);
+            }
+            "--draft-lookup-branch" => {
+                use gaudium::verified::LookupMode as M;
+                draft_lookup_branch = Some(
+                    match next_val(&mut i, "--draft-lookup-branch")?.as_str() {
+                        "off" => M::LookTail,
+                        "cut" => M::LookCut,
+                        "root" => M::LookRoot,
+                        _ => return Err("--draft-lookup-branch: off, cut or root".into()),
+                    },
+                );
+            }
+            "--draft-lookup-branch-min" => {
+                let n: u64 = next_val(&mut i, "--draft-lookup-branch-min")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-lookup-branch-min".to_string())?;
+                if !(1..=16).contains(&n) {
+                    return Err("--draft-lookup-branch-min: 1..=16 tokens".into());
+                }
+                draft_lookup_branch_min = Some(n);
+            }
+            "--draft-lookup-branch-low" => {
+                let n: u64 = next_val(&mut i, "--draft-lookup-branch-low")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-lookup-branch-low".to_string())?;
+                if !(1..=16).contains(&n) {
+                    return Err("--draft-lookup-branch-low: 1..=16 tokens".into());
+                }
+                draft_lookup_branch_low = Some(n);
+            }
+            "--draft-lookup-branch-rows" => {
+                let n: u64 = next_val(&mut i, "--draft-lookup-branch-rows")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-lookup-branch-rows".to_string())?;
+                if n > 31 {
+                    return Err("--draft-lookup-branch-rows: at most 31 rows".into());
+                }
+                draft_lookup_branch_rows = Some(n);
+            }
+            "--draft-gate-fresh" => {
+                draft_gate_fresh = Some(parse_switch(
+                    &next_val(&mut i, "--draft-gate-fresh")?,
+                    "--draft-gate-fresh",
+                )?)
+            }
+            "--draft-lookup-check" => draft_lookup_check = true,
+            "--draft-block" => {
+                let n: u64 = next_val(&mut i, "--draft-block")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-block".to_string())?;
+                if !(2..=32).contains(&n) {
+                    return Err("--draft-block: a block has 2..=32 rows".into());
+                }
+                draft_block = Some(n);
+            }
+            "--draft-gate" => {
+                let p: f32 = next_val(&mut i, "--draft-gate")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-gate".to_string())?;
+                if !(p > 0.0 && p < 1.0) {
+                    return Err("--draft-gate: a probability above 0 and below 1".into());
+                }
+                draft_gate = Some(p);
+            }
+            "--draft-gate-width" => {
+                draft_gate_width = Some(parse_switch(
+                    &next_val(&mut i, "--draft-gate-width")?,
+                    "--draft-gate-width",
+                )?)
+            }
+            "--draft-gate-cut" => {
+                let p: f32 = next_val(&mut i, "--draft-gate-cut")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-gate-cut".to_string())?;
+                if !(p > 0.0 && p < 1.0) {
+                    return Err("--draft-gate-cut: a probability above 0 and below 1".into());
+                }
+                draft_gate_cut = Some(p);
+            }
+            "--draft-share-scratch" => {
+                draft_share_scratch = Some(parse_switch(
+                    &next_val(&mut i, "--draft-share-scratch")?,
+                    "--draft-share-scratch",
+                )?)
+            }
+            "--draft-full-rows" => {
+                let n: u64 = next_val(&mut i, "--draft-full-rows")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-full-rows".to_string())?;
+                if n == 0 || n > 32 {
+                    return Err("--draft-full-rows: 1..=32 rows".into());
+                }
+                draft_full_rows = Some(n);
+            }
+            "--draft-gate-min" => {
+                let n: u64 = next_val(&mut i, "--draft-gate-min")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-gate-min".to_string())?;
+                if n > 31 {
+                    return Err("--draft-gate-min: at most 31 drafts".into());
+                }
+                draft_gate_min = Some(n);
+            }
+            "--k0-pipeline" => {
+                k0_pipeline = Some(parse_switch(
+                    &next_val(&mut i, "--k0-pipeline")?,
+                    "--k0-pipeline",
+                )?)
+            }
+            "--k0-hold" => {
+                k0_hold = Some(
+                    next_val(&mut i, "--k0-hold")?
+                        .parse()
+                        .map_err(|_| "invalid --k0-hold (a number of tokens)".to_string())?,
+                )
+            }
+            "--gdn-verify" => {
+                let v = next_val(&mut i, "--gdn-verify")?;
+                gdn_verify = Some(
+                    gaudium::engine::step_opts::GdnVerify::parse(&v)
+                        .ok_or_else(|| format!("--gdn-verify '{v}': checkpoint, replay or mme"))?,
+                )
+            }
+            "--draft-vocab" => {
+                draft_vocab_set = true;
+                draft_vocab = next_val(&mut i, "--draft-vocab")?
+                    .parse()
+                    .map_err(|_| "invalid --draft-vocab".to_string())?
+            }
+            "--draft-model" => {
+                draft_model = Some(PathBuf::from(next_val(&mut i, "--draft-model")?))
+            }
+            "--draft-k" => {
+                draft_k = next_val(&mut i, "--draft-k")?
+                    .split(',')
+                    .map(|s| s.trim().parse::<u64>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| "invalid --draft-k".to_string())?;
+            }
+            "--oracle-file" => {
+                let path = next_val(&mut i, "--oracle-file")?;
+                oracle_streams.push((
+                    std::fs::read_to_string(&path)
+                        .map_err(|e| format!("read --oracle-file {path}: {e}"))?,
+                    oracle_corrupt.clone(),
+                ));
+            }
+            "--oracle-corrupt" => {
+                oracle_corrupt = next_val(&mut i, "--oracle-corrupt")?
+                    .split(',')
+                    .map(|s| s.trim().parse::<usize>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| "invalid --oracle-corrupt".to_string())?;
+            }
+            "--cache-dir" => cache_dir = Some(PathBuf::from(next_val(&mut i, "--cache-dir")?)),
+            "--no-cache" => no_cache = true,
+            "--precision" => {
+                let s = next_val(&mut i, "--precision")?;
+                precision = WeightPrecision::parse(&s).ok_or_else(|| {
+                    format!("invalid --precision '{s}' (auto, bf16, fp8, fp8-all, hybrid-moe-fp8, lbf16)")
+                })?;
+            }
+            "--ple-tier" => ple_tier = Some(next_val(&mut i, "--ple-tier")?.parse()?),
+            "--lm-head" => {
+                let s = next_val(&mut i, "--lm-head")?;
+                lm_head = gaudium::engine::lm_head::LmHeadPrecision::parse(&s)
+                    .ok_or_else(|| format!("invalid --lm-head '{s}' (bf16, fp8, fp8-amax)"))?;
+            }
+            "--fp8-act" => fp8_act = Some(PathBuf::from(next_val(&mut i, "--fp8-act")?)),
+            "--fp8-cache" => fp8_cache = Some(PathBuf::from(next_val(&mut i, "--fp8-cache")?)),
+            "--kv-cache" => {
+                let s = next_val(&mut i, "--kv-cache")?;
+                (kv_dtype, kv_fp8_values) = gaudium::core::kv_cache::parse_kv_cache(&s)
+                    .ok_or_else(|| format!("invalid --kv-cache '{s}' (bf16, bf16-fp8, fp8, k8v4)"))?;
+                kv_cache_asked = true;
+            }
+            "--indexer-cache" => {
+                let s = next_val(&mut i, "--indexer-cache")?;
+                indexer_kv_dtype = Some(match s.as_str() {
+                    "fp8" => gaudium::verified::KvDtype::KvFp8,
+                    "bf16" => gaudium::verified::KvDtype::KvBf16,
+                    _ => return Err(format!("invalid --indexer-cache '{s}' (fp8, bf16)")),
+                });
+            }
+            "--kv-scales" => kv_scales = Some(PathBuf::from(next_val(&mut i, "--kv-scales")?)),
+            "--rope-scaling" => {
+                rope_scaling = gaudium::engine::rope::RopeScaling::parse(&next_val(&mut i, "--rope-scaling")?)?;
+            }
+            "--moe-form" => {
+                moe_form = match next_val(&mut i, "--moe-form")?.as_str() {
+                    "auto" => gaudium::verified::IkMoeForm::IkMoeAuto,
+                    "dense" => gaudium::verified::IkMoeForm::IkMoeDense,
+                    "routed" => gaudium::verified::IkMoeForm::IkMoeRouted,
+                    other => {
+                        return Err(format!("invalid --moe-form '{other}' (auto, dense, routed)"))
+                    }
+                };
+            }
+            "--moe-cache-mb" => {
+                let s = next_val(&mut i, "--moe-cache-mb")?;
+                moe_cache_mb = s
+                    .parse()
+                    .map_err(|_| format!("invalid --moe-cache-mb '{s}' (MiB, 0 = off)"))?;
+            }
+            "--moe-cache-host-mb" => {
+                let s = next_val(&mut i, "--moe-cache-host-mb")?;
+                moe_cache_host_mb = s
+                    .parse()
+                    .map_err(|_| format!("invalid --moe-cache-host-mb '{s}' (MiB, 0 = no cap)"))?;
+            }
+            "--moe-cache-tier" => moe_cache_tier = next_val(&mut i, "--moe-cache-tier")?.parse()?,
+            "--request-reset" => request_reset = Some(next_val(&mut i, "--request-reset")?),
+            "--prefix-cache" => {
+                let s = next_val(&mut i, "--prefix-cache")?;
+                prefix_slots = s
+                    .parse()
+                    .ok()
+                    .filter(|&n| gaudium::verified::ln_prefix_arg_ok(n, MAX_PREFIX_SLOTS))
+                    .ok_or_else(|| {
+                        format!("invalid --prefix-cache '{s}' (0..={MAX_PREFIX_SLOTS} positions)")
+                    })?;
+            }
+            "--prefill" => {
+                let s = next_val(&mut i, "--prefill")?;
+                gaudium::engine::qwen3::prefill::PrefillOpts::parse(&s)
+                    .map_err(|e| format!("--prefill: {e}"))?;
+                prefill_opts = Some(s);
+            }
+            "--embeddings" => embed_mode = true,
+            "--embed-batch" => {
+                let s = next_val(&mut i, "--embed-batch")?;
+                let raw = s
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| format!("invalid --embed-batch '{s}'"))?;
+                embed_batch = gaudium::engine::embed::normalize_embed_batch(raw)?;
+            }
+            "--pooling" => {
+                let s = next_val(&mut i, "--pooling")?;
+                embed_pooling = Some(
+                    gaudium::model_spec::PoolingType::parse(&s).ok_or_else(|| {
+                        format!("invalid --pooling '{s}' (last, mean, cls)")
+                    })?,
+                );
+            }
+            "--dump-tokens" => dump_tokens = true,
+            "--dump-logprobs" => {
+                let v = next_val(&mut i, "--dump-logprobs")?;
+                let top = v.parse().ok().filter(|&n| gaudium::logprobs::top_ok(n));
+                dump_logprobs = Some(top.ok_or_else(|| format!("--dump-logprobs {v}: 0 to {}", gaudium::logprobs::max_top()))?);
+            }
+            "--force-tokens-file" => {
+                let forced = Forced::parse(&next_val(&mut i, "--force-tokens-file")?)?;
+                force_list.push(forced);
+            }
+            "--score-rows" => {
+                let v = next_val(&mut i, "--score-rows")?;
+                score_rows = Some(gaudium::logprobs::RowFile::create(Path::new(&v)).map_err(|e| format!("--score-rows {v}: {e}"))?);
+            }
+            "--verbose" | "-v" => verbose = true,
+            other => return Err(format!("unknown argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    if score_rows.is_some() && force_list.is_empty() {
+        return Err("--score-rows needs --force-tokens-file".into());
+    }
+    if let [Forced::Ids(ids)] = &force_list[..] {
+        params.force_tokens = Some(ids.clone());
+        force_list.clear();
+    }
+    let df_options = df_args.finish()?;
+    if let Some(o) = &df_options {
+        if o.model.is_some() || build_cache || embed_mode {
+            return Err("DFusion needs generation. Use --dfusion-model only with --serve".into());
+        }
+        if let Some(dir) = &mg_dflash2 {
+            if draft_model.replace(dir.clone()).is_some() {
+                return Err("choose one of --mg-dflash2 and --draft-model".into());
+            }
+        }
+        if spec_method.is_none() {
+            let method = if draft_model.is_none() {
+                "dfusion"
+            } else if q3_h6.is_some()
+                && !draft_model.as_deref().is_some_and(gaudium::engine::qwen3::spec::dflash2::DFlash2Cfg::names_itself)
+            {
+                "dspine"
+            } else {
+                "dflash2"
+            };
+            spec_method = Some(method.to_owned());
+        }
+        if direct_h6.is_some() {
+            generation_flags.push("--dfusion-file");
+            direct_plan.get_or_insert_with(|| "token".to_owned());
+            direct_g2r1.get_or_insert_with(|| "reports".to_owned());
+        }
+        if mg_h6.is_some() {
+            mg_dflash2 = draft_model.clone();
+        }
+    }
+    let model_dir =
+        model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
+    let kernels_dir = kernels_dir
+        .ok_or_else(|| "missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())?;
+
+    if save_readout.is_some()
+        && (direct_h6.is_none() || direct_plan.as_deref() != Some("token")
+            || params.temperature != 0.0 || !matches!(params.max_new, 1..=128)
+            || !samplings.is_empty() || generation_flags.iter().any(|&s| matches!(s,
+                "--force-tokens-file" | "--also-prompt-file" | "--also-prompt-ids-file")))
+    {
+        return Err("--q4-save-readout needs --q4-direct-plan token and one unforced greedy request of 1..128 tokens".into());
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if gaudium::engine::qwen4::direct::prefill_commit_asked()?
+        && direct_h6.is_none()
+    {
+        return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires --q4-direct".into());
+    }
+    // Check the parsed selector too. A prompt or system message can itself
+    // be spelled like a flag, so the pre-staging scan is insufficient here.
+    if direct_h6.is_some() && (!direct_front || !args.first().is_some_and(|s| s == "--generate")) {
+        return Err("--q4-direct requires --generate first without global runtime options except Direct NIC taps".into());
+    }
+    if direct_h6.is_none() && direct_nic.is_some() {
+        return Err("--q4-direct-nic requires --q4-direct".into());
+    }
+    if direct_h6.is_none() && (direct_g2r1.is_some() || direct_plan.is_some()) {
+        return Err("--q4-direct-g2r1 and --q4-direct-plan require --q4-direct".into());
+    }
+    let direct_comparison = direct_h6.is_some()
+        || save_prefill.is_some()
+        || resume_prefill.is_some()
+        || step_prefill;
+    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some(), ik2_h6.is_some(), nc_h6.is_some()])?;
+    gaudium::observatory::validate_targets(&[
+        (direct_h6.is_some(), direct_nic.is_some()),
+        (q3_h6.is_some(), q3_nic.is_some()),
+        (mg_h6.is_some(), mg_nic.is_some()),
+        (g4_h6.is_some(), g4_nic.is_some()),
+        (ik2_h6.is_some(), ik2_nic.is_some()),
+        (nc_h6.is_some(), nc_nic.is_some()),
+    ])?;
+    if mg_dflash2.is_some() && mg_h6.is_none() {
+        return Err("--mg-dflash2 requires --mg-direct".into());
+    }
+    if g4_check && g4_h6.is_none() {
+        return Err("--g4-direct-check requires --g4-direct".into());
+    }
+    if ik2_h6.is_some() {
+        if direct_h6.is_some() || q3_h6.is_some() || mg_h6.is_some() || g4_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some() || step_prefill {
+            return Err("--ik2-direct cannot be combined with another Direct backend".into());
+        }
+        if !direct_front || !args.first().is_some_and(|a| a == "--generate") {
+            return Err("--ik2-direct requires --generate first without global runtime options".into());
+        }
+        if build_cache {
+            return Err("Direct Inkling 2 builds no recipes".into());
+        }
+    }
+    if g4_h6.is_some() {
+        if direct_h6.is_some() || q3_h6.is_some() || mg_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some() || step_prefill {
+            return Err("--g4-direct cannot be combined with another Direct backend".into());
+        }
+        if !direct_front || !args.first().is_some_and(|a| a == "--generate") {
+            return Err("--g4-direct requires --generate first without global runtime options".into());
+        }
+        if build_cache {
+            return Err("Direct Gemma 4 builds no recipes".into());
+        }
+    }
+    if mg_h6.is_some() {
+        if direct_h6.is_some() || q3_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some() || step_prefill {
+            return Err("--mg-direct cannot be combined with another Direct backend".into());
+        }
+        if !direct_front || !args.first().is_some_and(|a| a == "--generate") {
+            return Err("--mg-direct requires --generate first without global runtime options".into());
+        }
+        if spec_method.as_deref().is_some_and(|method|
+            df_options.is_none() || !matches!(method, "dfusion" | "dflash2"))
+        {
+            return Err("Direct Muse Glimmer accepts --mg-dflash2 for the assistant or --dfusion-file for a seed".into());
+        }
+        if max_ctx > 1_048_576 {
+            return Err("Direct Muse Glimmer supports --max-ctx up to 1048576".into());
+        }
+    }
+    if q3_h6.is_some() {
+        if direct_comparison || !direct_front || !args.first().is_some_and(|a| a == "--generate") {
+            return Err("--q3-direct requires --generate first, with only optional NIC taps and no other backend".into());
+        }
+        if build_cache || !profile_windows.is_empty() || audio_max_tokens.is_some_and(|n| n != 0) {
+            return Err("Direct Qwen3 does not build recipes, profile Synapse steps or accept audio".into());
+        }
+    }
+    if direct_comparison {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return Err("Qwen4 direct comparisons require Linux x86-64".into());
+        }
+        if resume_prefill.is_some() && profile_windows.iter().any(|w| w.prefill) {
+            return Err("restored prefixes have no prefill steps to profile".into());
+        }
+        if direct_h6.is_some() && spec_method.as_deref().is_some_and(|m| !matches!(m, "dflash2" | "dfusion")) {
+            return Err("Direct Qwen4 supports DFlash2 or a DFusion seed".into());
+        }
+        if direct_h6.is_some() && (!image_args.is_empty() || vision_max_patches > 0) {
+            vision_host = true;
+        }
+        check_direct_options(&generation_flags, params.temperature, precision, max_ctx)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if direct_h6.is_some() || resume_prefill.is_some() || step_prefill {
+            use gaudium::engine::qwen4::direct::validate_sampler;
+            validate_sampler(&params)?;
+            for raw in &samplings {
+                validate_sampler(&parse_sampling(raw, &params)?)?;
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let direct_options = gaudium::engine::qwen4::direct::Options::choose(
+        direct_g2r1.as_deref(),
+        direct_plan.as_deref(),
+        save_readout.is_some() || save_prefill.is_some() || resume_prefill.is_some()
+            || !profile_windows.is_empty() || direct_nic.is_some(),
+    )?;
+
+    // the model's text resources: a checkpoint directory or a GGUF file
+    let text = gaudium::model_text::ModelText::open(&model_dir)?;
+    // with the model's description, a tokenizer naming ids past its embedding rows is refused
+    let tok = std::sync::Arc::new(match text.spec() {
+        Ok(spec) => text.tokenizer_for(&spec)?,
+        Err(_) => text.tokenizer()?,
+    });
+    // tokens the checkpoint must never emit, where the Direct engine does not mask them itself
+    let direct_generation = q3_h6.is_some() || direct_h6.is_some() || mg_h6.is_some() || g4_h6.is_some() || ik2_h6.is_some() || nc_h6.is_some();
+    if let Some(spec) = text.spec().ok().filter(|s| direct_generation && !gaudium::engine::direct_masks_suppressed(s.family)) {
+        let ids = text.suppressed_ids()?;
+        if !ids.is_empty() {
+            params.penalties.vocab = gaudium::verified::pen_emit_vocab(spec.vocab, tok.vocab_size() as u64);
+            params.penalties.ban(&ids)?;
+        }
+    }
+    let is_inkling2 = text
+        .spec()
+        .is_ok_and(|s| s.family == gaudium::model_spec::ModelFamily::Inkling2);
+    let is_qwen4 = text
+        .spec()
+        .is_ok_and(|s| s.family == gaudium::model_spec::ModelFamily::Qwen4Moe);
+    if direct_comparison && !is_qwen4 {
+        return Err("Qwen4 Direct-SCAL and prefill comparisons require Qwen4-35B-A3B".into());
+    }
+    // `--chat`: the family's built-in chat form, or the model's own template (`mt_cli_chat`)
+    let builtin_chat = text.spec().map_or(true, |s| has_builtin_chat_form(s.family));
+    let one_turn = if gaudium::verified::mt_cli_wants_template(chat, builtin_chat) {
+        gaudium::server::OneTurnTemplate::load(&text)?
+    } else {
+        None
+    };
+    let chat_form = gaudium::verified::mt_cli_chat(
+        tok.token_id("<|turn>").is_some(),
+        builtin_chat,
+        one_turn.is_some(),
+    );
+    let gemma_closes = text
+        .chat_template_source()
+        .is_some_and(|t| gemma4_template_closes_thought(&t));
+    // a Qwen4 or Mistral v15 Tekken checkpoint encodes chats with its segment protocol, as the server does
+    let qwen4_protocol = text.uses_qwen4_protocol();
+    let tekken_meta = text.tekken_meta().transpose()?;
+    let segment_protocol = qwen4_protocol || tekken_meta.is_some();
+    let generation_eos = text.generation_eos_ids();
+    drop(text);
+    for id in tok
+        .token_id("<|im_end|>")
+        .into_iter()
+        .chain(
+            tekken_meta
+                .as_ref()
+                .and_then(|_| tok.token_id(gaudium::model_text::mistral_chat::EOS)),
+        )
+        .chain(generation_eos)
+    {
+        if !params.extra_eos_ids.contains(&id) {
+            params.extra_eos_ids.push(id);
+        }
+    }
+    // Image input: prepare on the host first, so the tower is planned for these image sizes.
+    // `request_images[r]`: the images of request r (request 0, the further token-ID requests in
+    // order, then the further text requests in order: the order of `all_prompts` below).
+    if after_ids_file.is_some() && after_prompt.is_some() {
+        return Err("give --after-ids-file or --after-prompt-file, not both".into());
+    }
+    let n_ids = extra_prompt_ids_raw.len();
+    let n_requests = 1 + n_ids + extra_prompt_texts.len();
+    let mut request_images: Vec<Option<gaudium::vision::cli::CliImages>> = Vec::new();
+    for r in 0..n_requests {
+        let args: Vec<(bool, String)> = image_args
+            .iter()
+            .filter(|(q, _, _)| q.index(n_ids) == r)
+            .map(|(_, raw, a)| (*raw, a.clone()))
+            .collect();
+        request_images.push(gaudium::vision::cli::prepare_cli_images(
+            &model_dir,
+            &args,
+            vision_max_patches,
+        )?);
+    }
+    let vision_in = request_images[0].as_ref();
+    let prompt = match (vision_in, prompt) {
+        (Some(v), p) if prompt_ids_raw.is_none() => {
+            let text = p.unwrap_or_else(|| "Describe this image.".to_string());
+            // Segment protocols emit image blocks as control segments inside `encode_text` so
+            // special tokens are recognized without exposing user prose to special-token parsing.
+            Some(if chat && segment_protocol {
+                text
+            } else {
+                v.with_placeholders(&text)
+            })
+        }
+        (_, p) => p,
+    };
+    // Audio input (request 0): the frontend's features of every clip, and their placeholder runs
+    // in a text prompt (token-ID prompts carry them already).
+    let mut audio_clips: Vec<gaudium::audio::ClipFeatures> = Vec::new();
+    if !audio_args.is_empty() {
+        let tokens = audio_max_tokens.unwrap_or(gaudium::engine::gemma4::audio::DEFAULT_CLIP_TOKENS);
+        let (dims, budget) = gaudium::engine::gemma4::audio::audio_model(&model_dir, tokens)?
+            .ok_or("--audio: this model has no audio input")?;
+        for path in &audio_args {
+            let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+            audio_clips.push(
+                gaudium::engine::gemma4::audio::clip_from_wav(&dims, &budget, &bytes)
+                    .map_err(|e| format!("{path}: {}", e.reason()))?,
+            );
+        }
+    }
+    let prompt = match prompt {
+        // a clip without a prompt is asked for its transcription (as an image is described)
+        p if !audio_clips.is_empty() && prompt_ids_raw.is_none() => {
+            let tokens: Vec<usize> = audio_clips.iter().map(|c| c.tokens).collect();
+            Some(gaudium::audio::with_placeholders(
+                p.as_deref().unwrap_or("Transcribe this audio clip."),
+                &tokens,
+            ))
+        }
+        p => p,
+    };
+    let parse_ids_csv = |csv: &str| -> Result<Vec<i32>, String> {
+        csv.split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                s.trim()
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid token id '{s}'"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+    // a text prompt as token ids, through the chat form when `--chat` is given
+    let encode_text =
+        |raw_prompt: String, imgs: Option<&gaudium::vision::cli::CliImages>| -> Result<Vec<i32>, String> {
+            use gaudium::verified::MtChatForm;
+            let sys = system_prompt.as_deref();
+            // Mistral v15 / Tekken: segment-safe chat protocol with reasoning effort and images.
+            if chat && tekken_meta.is_some() {
+                let (n_images, block) = match imgs {
+                    Some(v) => (v.images.len(), v.spec.image_block.as_str()),
+                    None => (0, ""),
+                };
+                let effort = if no_think { Some("low") } else { None };
+                return gaudium::model_text::encode_mistral_one_turn_with_images(
+                    &tok,
+                    &raw_prompt,
+                    sys,
+                    effort,
+                    tekken_meta.as_ref(),
+                    n_images,
+                    block,
+                );
+            }
+            // Qwen4: the prompt and system text are data, so control-token strings in them stay
+            // text; image placeholders are emitted as control segments.
+            if chat && qwen4_protocol {
+                let (n_images, block) = match imgs {
+                    Some(v) => (v.images.len(), v.spec.image_block.as_str()),
+                    None => (0, ""),
+                };
+                return gaudium::model_text::encode_qwen4_one_turn_with_images(
+                    &tok,
+                    &raw_prompt,
+                    sys,
+                    !no_think,
+                    n_images,
+                    block,
+                );
+            }
+            let formatted = match (chat, chat_form) {
+                (false, _) => raw_prompt,
+                (true, MtChatForm::MtChatGemma) => {
+                    format_gemma4_chat(&raw_prompt, sys, !no_think, gemma_closes)
+                }
+                (true, MtChatForm::MtChatChatml) => format_qwen3_chat(&raw_prompt, sys, !no_think),
+                (true, MtChatForm::MtChatTemplate) => one_turn
+                    .as_ref()
+                    .ok_or("--chat: the model's chat template was not loaded")?
+                    .render(&raw_prompt, sys, !no_think)?,
+                (true, MtChatForm::MtChatNone) => {
+                    return Err("--chat: the model has no chat template".into())
+                }
+            };
+            Ok(tok.encode(&formatted, true))
+        };
+    let prompt_ids: Vec<i32> = if let Some(csv) = prompt_ids_raw {
+        parse_ids_csv(&csv)?
+    } else {
+        encode_text(
+            prompt.unwrap_or_else(|| "The capital of France is".to_string()),
+            vision_in,
+        )?
+    };
+    // `--also-prompt-file`: more text requests for the same loaded engine
+    let extra_text_ids: Vec<Vec<i32>> = extra_prompt_texts
+        .into_iter()
+        .enumerate()
+        .map(|(k, text)| match &request_images[1 + n_ids + k] {
+            Some(v) if chat && segment_protocol => encode_text(text, Some(v)),
+            Some(v) => encode_text(v.with_placeholders(&text), None),
+            None => encode_text(text, None),
+        })
+        .collect::<Result<_, _>>()?;
+    // `--after-prompt-file`: a text request after all others, formatted like --prompt
+    let after_ids: Option<Vec<i32>> = match (&after_prompt, &after_ids_file) {
+        (Some(text), _) => Some(encode_text(text.clone(), None)?),
+        (None, Some(path)) => Some(gaudium::vision::cli::parse_ids(
+            &std::fs::read_to_string(path)
+                .map_err(|e| format!("read --after-ids-file {path}: {e}"))?,
+        )?),
+        (None, None) => None,
+    };
+    let prompt_ids = match vision_in {
+        Some(v) => v.expand_prompt(&prompt_ids)?,
+        None => prompt_ids,
+    };
+    if verbose {
+        eprintln!(
+            "[gaudium] prompt_tokens={} ids={:?}",
+            prompt_ids.len(),
+            &prompt_ids[..prompt_ids.len().min(32)]
+        );
+    }
+
+    let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
+    cfg.max_ctx = max_ctx;
+    cfg.q4_save_prefill = save_prefill;
+    cfg.q4_resume_prefill = resume_prefill;
+    cfg.q4_step_prefill = step_prefill;
+    // the encoder is planned when a clip is given (a request's clips up to the processor's cut)
+    cfg.audio_max_tokens = audio_max_tokens.unwrap_or(if audio_clips.is_empty() {
+        0
+    } else {
+        gaudium::engine::gemma4::audio::DEFAULT_CLIP_TOKENS
+    });
+    cfg.cache_dir = cache_dir;
+    cfg.no_cache = no_cache;
+    cfg.verbose = verbose;
+    cfg.precision = precision;
+    cfg.ple_tier = ple_tier;
+    cfg.lm_head = lm_head;
+    cfg.fp8_act = fp8_act;
+    cfg.fp8_cache = fp8_cache;
+    cfg.kv_dtype = kv_dtype;
+    if nc_h6.is_some() && !kv_cache_asked {
+        if let Ok(nc_spec) = gaudium::engine::nemochonk::spec::NemoChonkSpec::from_dir(&cfg.model_dir) {
+            cfg.kv_dtype = match nc_spec.default_state_opts(1, 1).kv_format {
+                gaudium::engine::nemochonk::spec::KvCacheFormat::Fp8Group128F32Scale
+                | gaudium::engine::nemochonk::spec::KvCacheFormat::Fp8Group128Ue8m0 => {
+                    gaudium::verified::KvDtype::KvFp8
+                }
+                gaudium::engine::nemochonk::spec::KvCacheFormat::Bf16 => {
+                    gaudium::verified::KvDtype::KvBf16
+                }
+            };
+        }
+    }
+    cfg.kv_fp8_values = kv_fp8_values;
+    if indexer_kv_dtype.is_some() && nc_h6.is_none() {
+        return Err("--indexer-cache is supported on NemoChonk Direct models only".into());
+    }
+    cfg.indexer_kv_dtype = indexer_kv_dtype;
+    if nc_h6.is_some() {
+        gaudium::engine::nemochonk::runtime::engine::resolve_kv_format(
+            cfg.kv_dtype,
+            cfg.kv_fp8_values == Some(true),
+        )?;
+        gaudium::engine::nemochonk::runtime::engine::resolve_indexer_format(cfg.indexer_kv_dtype)?;
+    }
+    cfg.kv_scales = kv_scales;
+    cfg.rope_scaling = rope_scaling;
+    cfg.moe_form = moe_form;
+    cfg.moe_routed = matches!(moe_form, gaudium::verified::IkMoeForm::IkMoeRouted);
+    cfg.moe_cache_mb = moe_cache_mb;
+    cfg.moe_cache_host_mb = moe_cache_host_mb;
+    cfg.moe_cache_tier = moe_cache_tier;
+    cfg.prefill_warm_rows = prefill_warm;
+    cfg.request_reset = request_reset;
+    cfg.prefix_slots = prefix_slots;
+    cfg.prefix_cache_asked = prefix_slots > 0;
+    cfg.embed_mode = embed_mode;
+    cfg.embed_batch = embed_batch;
+    cfg.embed_pooling = embed_pooling;
+    if let Some(v) = draft_fp8 {
+        cfg.step.draft_fp8 = Some(v);
+    }
+    if let Some(v) = draft_head_fp8 {
+        cfg.step.draft_head_fp8 = Some(v);
+    }
+    if draft_fp8_act.is_some() {
+        cfg.step.draft_fp8_act = draft_fp8_act;
+    }
+    cfg.step.draft_fp8_calibrate = draft_fp8_calibrate;
+    if let Some(v) = gdn_verify {
+        cfg.step.gdn_verify = v;
+        cfg.step.gdn_verify_asked = true;
+    }
+    if let Some(v) = k0_pipeline {
+        cfg.step.k0_pipeline = v;
+    }
+    if let Some(v) = k0_hold {
+        cfg.step.k0_hold = v;
+    }
+    if gdn_fast_rows.is_some() {
+        cfg.step.gdn_fast_rows = gdn_fast_rows;
+    }
+    if draft_ring.is_some() {
+        cfg.step.draft_ring = draft_ring;
+    }
+    if draft_gate.is_some() {
+        cfg.step.draft_gate = draft_gate;
+    }
+    if draft_gate_min.is_some() {
+        cfg.step.draft_gate_min = draft_gate_min;
+    }
+    if draft_gate_cut.is_some() {
+        cfg.step.draft_gate_cut = draft_gate_cut;
+    }
+    if draft_full_rows.is_some() {
+        cfg.step.draft_full_rows = draft_full_rows;
+    }
+    if draft_share_scratch.is_some() {
+        cfg.step.draft_share_scratch = draft_share_scratch;
+    }
+    if draft_gate_width.is_some() {
+        cfg.step.draft_gate_width = draft_gate_width;
+    }
+    if draft_block.is_some() {
+        cfg.step.draft_block = draft_block;
+    }
+    if draft_lookup.is_some() {
+        cfg.step.draft_lookup = draft_lookup;
+    }
+    if draft_lookup_match.is_some() {
+        cfg.step.draft_lookup_match = draft_lookup_match;
+    }
+    if draft_lookup_branch.is_some() {
+        cfg.step.draft_lookup_branch = draft_lookup_branch;
+    }
+    if draft_lookup_branch_min.is_some() {
+        cfg.step.draft_lookup_branch_min = draft_lookup_branch_min;
+    }
+    if draft_lookup_branch_rows.is_some() {
+        cfg.step.draft_lookup_branch_rows = draft_lookup_branch_rows;
+    }
+    if draft_lookup_branch_low.is_some() {
+        cfg.step.draft_lookup_branch_low = draft_lookup_branch_low;
+    }
+    if draft_gate_fresh.is_some() {
+        cfg.step.draft_gate_fresh = draft_gate_fresh;
+    }
+    if draft_lookup_check {
+        cfg.step.draft_lookup_check = true;
+    }
+    if mtp_gate {
+        cfg.step.mtp_gate = true;
+    }
+    if draft_vocab_set
+        && (direct_generation
+            || matches!(spec_method.as_deref(), Some("dspine" | "dflash2"))
+            || (spec_method.as_deref() == Some("mtp") && is_qwen4))
+    {
+        // the block drafters' and Qwen4 MTP's readout rows (other MTP heads take their own below)
+        cfg.step.draft_vocab = Some(draft_vocab);
+        draft_vocab = 0;
+    }
+    if !profile_windows.is_empty() {
+        // The profiler template must be in the environment before the device opens, and node
+        // names reach the trace only from recipes compiled in this process.
+        if !direct_generation {
+            gaudium::synapse::profiler::setup_env();
+            cfg.no_cache = true;
+        }
+        cfg.step.profile = profile_windows;
+    }
+    cfg.prefill = prefill_opts;
+    let with_images: Vec<&gaudium::vision::cli::CliImages> = request_images.iter().flatten().collect();
+    if df_options.is_some() && ((!direct_generation && !with_images.is_empty()) || !audio_clips.is_empty()) {
+        return Err("DFusion supports text generation and Direct host images".into());
+    }
+    cfg.vision_gelu_bf16 = vision_gelu_bf16;
+    if !with_images.is_empty() {
+        gaudium::vision::cli::configure_requests(&with_images, &mut cfg, vision_max_patches);
+    } else if vision_max_patches > 0 {
+        cfg.vision_max_patches = vision_max_patches;
+    }
+    if vision_host {
+        cfg.vision_device = gaudium::verified::VisDevice::VisHost;
+        cfg.vision_precompile.clear();
+    }
+    cfg.vision_host_budget_bytes = vision_host_mb.saturating_mul(1 << 20);
+    // audio soft tokens land in the image path's feature buffer: an audio run plans the image
+    // path too (the largest image of --vision-max-patches, else the server's default)
+    if cfg.audio_max_tokens > 0 && cfg.vision_max_patches == 0 {
+        cfg.vision_max_patches = if vision_max_patches > 0 {
+            vision_max_patches
+        } else {
+            gaudium::server::DEFAULT_VISION_MAX_PATCHES
+        };
+    }
+    let sweep_widths: Vec<u64> = draft_k.clone();
+    if let Some(method) = spec_method {
+        // (Inkling 2's MTP head and Qwen4-MoE drafters take their engine's own widths)
+        let engine_widths = (method == "mtp" && (is_inkling2 || is_qwen4))
+            || (method == "dflash2" && is_qwen4);
+        if draft_k.is_empty() && !engine_widths {
+            draft_k.push(match method.as_str() {
+                "dflash2" | "dfusion" if mg_h6.is_some() => 15,
+                "dflash2" | "dfusion" => 7,
+                "mtp" | "assistant" => 4,
+                "layerskip" => {
+                    let is_moe = gaudium::model_spec::ModelSpec::from_config_file(
+                        cfg.model_dir.join("config.json"),
+                    )
+                    .ok()
+                    .is_some_and(|s| s.is_moe());
+                    if is_moe { 2 } else { 1 }
+                }
+                _ => 15,
+            });
+        }
+        // a draft tree: one step verifies all its nodes (rows = nodes, so `nodes - 1` drafts)
+        let tree = match &tree_spec {
+            Some(t) if method == "mtp" || method == "oracle" => {
+                let shape = gaudium::tree::parse_tree_spec(t).map_err(|e| e.to_string())?;
+                draft_k = vec![(shape.n_nodes() as u64).saturating_sub(1)];
+                Some(shape)
+            }
+            Some(_) => return Err("--tree needs --spec mtp or --spec oracle".into()),
+            None => None,
+        };
+        let known_streams = || -> Result<Vec<OracleRequest>, String> {
+            let mut requests = Vec::new();
+            for (csv, corrupt) in &oracle_streams {
+                requests.push(OracleRequest {
+                    stream: parse_ids_csv(csv)?,
+                    corrupt: corrupt.clone(),
+                });
+            }
+            Ok(requests)
+        };
+        if draft_vocab > 0 && method != "mtp" {
+            return Err("--draft-vocab needs --spec mtp, dspine or dflash2".into());
+        }
+        let method = match method.as_str() {
+            "dfusion" if (df_options.is_some() || build_cache) && draft_model.is_none() => SpecMethod::DFusion,
+            "dfusion" => return Err("--spec dfusion requires --dfusion-file and no --draft-model".into()),
+            "mtp" => SpecMethod::Mtp {
+                reference: if tree.is_some() {
+                    known_streams()?.into_iter().map(|r| r.stream).collect()
+                } else {
+                    Vec::new()
+                },
+                tree,
+                draft_vocab,
+            },
+            "oracle" if tree.is_some() => SpecMethod::OracleTree {
+                requests: known_streams()?,
+                shape: tree.expect("checked"),
+            },
+            "dspine" => SpecMethod::DSpine {
+                draft_model: draft_model
+                    .ok_or_else(|| "--spec dspine needs --draft-model <dir>".to_string())?,
+            },
+            "dflash2" => SpecMethod::DFlash2 {
+                draft_model: draft_model
+                    .ok_or_else(|| "--spec dflash2 needs --draft-model <dir>".to_string())?,
+            },
+            "assistant" => SpecMethod::Assistant {
+                // a size's drafter is published beside it as `<model>-assistant`
+                draft_model: draft_model.unwrap_or_else(|| {
+                    let mut name = cfg
+                        .model_dir
+                        .as_os_str()
+                        .to_string_lossy()
+                        .trim_end_matches('/')
+                        .to_owned();
+                    name.push_str("-assistant");
+                    PathBuf::from(name)
+                }),
+            },
+            "layerskip" => SpecMethod::LayerSkip {
+                schedule: layer_skip_sched.clone().unwrap_or_default(),
+            },
+            "oracle" => {
+                let mut requests = Vec::new();
+                for (csv, corrupt) in &oracle_streams {
+                    requests.push(OracleRequest {
+                        stream: parse_ids_csv(csv)?,
+                        corrupt: corrupt.clone(),
+                    });
+                }
+                SpecMethod::Oracle { requests }
+            }
+            other => {
+                return Err(format!(
+                    "unknown --spec method '{other}' (dspine, dfusion, dflash2, mtp, assistant, layerskip, oracle)"
+                ))
+            }
+        };
+        if layer_skip_sched.is_some() && !matches!(method, SpecMethod::LayerSkip { .. }) {
+            return Err("--layer-skip needs --spec layerskip".into());
+        }
+        cfg.spec = Some(SpecConfig { method, draft_k });
+    } else if draft_model.is_some()
+        || !draft_k.is_empty()
+        || !oracle_streams.is_empty()
+        || tree_spec.is_some()
+        || draft_vocab > 0
+        || layer_skip_sched.is_some()
+    {
+        return Err(
+            "--draft-model / --draft-k / --oracle-file / --tree / --draft-vocab / --layer-skip need --spec <method>"
+                .into(),
+        );
+    }
+
+    // The requests, built on the host before anything is loaded (a malformed one fails here,
+    // also under --build-cache). Every `--prompt-ids-file` after the first is one more request served by the same loaded engine.
+    let mut all_prompts: Vec<Vec<i32>> = vec![prompt_ids];
+    for csv in &extra_prompt_ids_raw {
+        all_prompts.push(parse_ids_csv(csv)?);
+    }
+    all_prompts.extend(extra_text_ids);
+    // a further request's image-pad placeholders become its images' token runs
+    gaudium::vision::cli::expand_requests(&mut all_prompts[1..], &request_images[1..])?;
+    if !force_list.is_empty() {
+        let runs = if width_sweep || sweep_draft_k { 2 } else { samplings.len().max(1) };
+        check_forced(&force_list, all_prompts.len(), runs)?;
+    }
+    if dump_prompt_ids {
+        write_prompt_ids(io::stderr().lock(), &all_prompts, after_ids.as_deref())
+            .map_err(|e| format!("write prompt IDs: {e}"))?;
+    }
+    if let Some(path) = env::var_os("GAUDIUM_Q4_CAPTURE_W12").or_else(|| env::var_os("GAUDIUM_Q4_CAPTURE_HOT")) {
+        if build_cache || params.max_new < 2 || all_prompts.len() != 1 || Path::new(&path).exists() {
+            return Err("Qwen4 capture requires a new path, one prompt and at least two generated tokens".into());
+        }
+    }
+
+    // `--build-cache`: compile this configuration's recipes without the card (SynapseAI is
+    // initialized, the device is never acquired), then exit. With `--build-cache-chunks` the
+    // speculative step recipes of exactly those KV chunk counts are compiled (the routed
+    // mixture-of-experts steps take tens of seconds each); without it, every recipe a load of
+    // this configuration uses.
+    if build_cache {
+        if cfg.spec.as_ref().is_some_and(|s| matches!(s.method, SpecMethod::DFusion)) {
+            gaudium::dfusion::check_seed(&cfg)?;
+        }
+        if cfg.weight_patch.is_some() { return Err("--weight-patch requires a weight load".into()); }
+        if !build_cache_chunks.is_empty() {
+            return gaudium::engine::qwen3::build_cache(&cfg, &build_cache_chunks);
+        }
+        // the requests (in `all_prompts` order, then the --after request), for an engine whose
+        // recipes depend on them
+        let none: &[gaudium::vision::PreparedImage] = &[];
+        let requests: Vec<gaudium::engine::BuildRequest> = all_prompts
+            .iter()
+            .enumerate()
+            .map(|(r, p)| gaudium::engine::BuildRequest {
+                prompt: p,
+                images: request_images[r].as_ref().map_or(none, |v| &v.images),
+            })
+            .chain(after_ids.iter().map(|p| gaudium::engine::BuildRequest {
+                prompt: p,
+                images: none,
+            }))
+            .collect();
+        return gaudium::engine::build_cache(&cfg, &requests);
+    }
+    if !build_cache_chunks.is_empty() {
+        return Err("--build-cache-chunks needs --build-cache".into());
+    }
+
+    // `--mind-reader auto`: a one-shot run reads the probes the server made for this checkpoint
+    // and precision; it makes none itself
+    cfg.probes_file = gaudium::engine::insight::calibrate::cached(
+        None,
+        &cfg,
+        "they are calibrated by `gaudium --serve` when it loads the model",
+    )
+    .probes_file;
+    if let Some(cards) = nc_cards {
+        cfg.cards = Some(cards);
+    }
+    cfg.nemochonk_transport = nc_transport;
+    if let Some(direct) = direct_cli_engine(
+        ik2_h6.is_some(),
+        g4_h6.is_some(),
+        g4_check,
+        mg_h6.is_some(),
+        q3_h6.is_some(),
+        cfg.embed_mode,
+        direct_h6.is_some(),
+        nc_h6.is_some(),
+    ) {
+        gaudium::engine::option_support::check_direct_load(&cfg, direct)?;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(h6) = [&g4_h6, &mg_h6, &q3_h6].into_iter().find_map(|h| h.as_deref()).or(direct_h6.as_deref()) {
+        gaudium::engine::first_scales::ensure(&cfg, h6, false)?;
+    }
+    // (a Direct engine reads edited weights from a folder of their own, which is there until the end)
+    let (cfg, _edited) = if ik2_h6.is_some() || g4_h6.is_some() || mg_h6.is_some() || q3_h6.is_some() || direct_h6.is_some() {
+        gaudium::weight_patch::view::direct(&cfg, &Default::default(), None)?
+    } else {
+        (cfg, None)
+    };
+    let dfusion = df_options.map(|opts| {
+        gaudium::dfusion::Runtime::open(opts, &cfg, direct_generation, tok.clone())
+    }).transpose()?;
+    // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
+    gaudium::signals::install();
+    if let (Some(h6), true) = (g4_h6.as_deref(), g4_check) {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            if all_prompts.len() != 1 {
+                return Err("--g4-direct-check runs one prompt".into());
+            }
+            return gaudium::engine::gemma4::direct::check(&cfg, h6, &all_prompts[0], params.max_new);
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { let _ = h6; return Err("--g4-direct requires Linux x86-64".into()); }
+    }
+    let mut engine: Box<dyn GenEngine> = if let Some(h6) = ik2_h6.as_deref() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        { gaudium::engine::inkling2::direct::worker::load(&cfg, h6, ik2_nic.as_deref())? }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { let _ = h6; return Err("--ik2-direct requires Linux x86-64".into()); }
+    } else if let Some(h6) = g4_h6.as_deref() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        { gaudium::engine::gemma4::direct::load(&cfg, h6, g4_nic.as_deref())? }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { let _ = h6; return Err("--g4-direct requires Linux x86-64".into()); }
+    } else if let Some(h6) = mg_h6.as_deref() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            match mg_dflash2.as_deref() {
+                Some(dir) => gaudium::engine::muse_glimmer::direct::load_spec(&cfg, h6, dir, mg_nic.as_deref())?,
+                None => gaudium::engine::muse_glimmer::direct::load(&cfg, h6, mg_nic.as_deref())?,
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { let _ = h6; return Err("--mg-direct requires Linux x86-64".into()); }
+    } else if let Some(h6) = q3_h6.as_deref() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        { gaudium::engine::qwen3::direct::load(&cfg, h6, q3_nic.as_deref(), cfg.vision_max_patches > 0)? }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { let _ = h6; return Err("--q3-direct requires Linux x86-64".into()); }
+    } else if let Some(h6) = nc_h6.as_deref() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        { gaudium::engine::nemochonk::runtime::engine::open_live_with_nic(&cfg, h6, None, nc_nic.as_deref())? }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { let _ = (h6, nc_nic); return Err("--nemochonk-direct requires Linux x86-64".into()); }
+    } else if let Some(h6) = direct_h6.as_deref() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            gaudium::engine::qwen4::direct::load_with_profile(
+                &cfg,
+                h6,
+                None,
+                direct_options,
+                save_readout.as_deref(),
+                direct_nic.as_deref(),
+            )?
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = h6;
+            return Err("--q4-direct requires Linux x86-64".into());
+        }
+    } else {
+        load_engine(&cfg)?
+    };
+    if let Some(v) = vision_in {
+        engine.set_request_images(v.images.clone())?;
+    }
+    engine.set_request_audio(audio_clips.clone())?;
+
+    // Sampler settings every request runs under (`--sampling`, else the single base setting).
+    let mut settings: Vec<Qwen3GenParams> = Vec::new();
+    for raw in &samplings {
+        settings.push(parse_sampling(raw, &params)?);
+    }
+    if settings.is_empty() {
+        settings.push(params.clone());
+    }
+    // `--sweep-draft-k`: every setting once per listed width (fixed), then with the width policy
+    if sweep_draft_k {
+        let widths: Vec<u64> = cfg.spec.as_ref().map_or(Vec::new(), |s| s.draft_k.clone());
+        if widths.len() < 2 {
+            return Err("--sweep-draft-k needs --spec with several --draft-k widths".into());
+        }
+        let base = std::mem::take(&mut settings);
+        for p in base {
+            for &k in &widths {
+                let mut fixed = p.clone();
+                fixed.spec_k = Some(k);
+                settings.push(fixed);
+            }
+            settings.push(p);
+        }
+    }
+    let multi = all_prompts.len() * settings.len() > 1 || width_sweep;
+    let mut replies: Vec<Vec<i32>> = Vec::new();
+    // `--compare-k0`: the K=0 stream of a (request, sampler setting); settings that differ only
+    // in how drafts are drawn share it.
+    type K0Key = (usize, u32, u64, u32, u32, u64, bool);
+    let mut k0_streams: Vec<(K0Key, Vec<i32>)> = Vec::new();
+    // one run per (request, sampler setting); `--width-sweep`: once per fixed verify width of
+    // `--draft-k`, then once with the width policy
+    let mut forced: Vec<Option<u64>> = Vec::new();
+    if width_sweep {
+        forced.extend(sweep_widths.iter().map(|&k| Some(k)));
+    }
+    forced.push(None);
+    let runs: Vec<(usize, usize, Option<u64>)> = (0..all_prompts.len())
+        .flat_map(|p| (0..settings.len()).map(move |s| (p, s)))
+        .flat_map(|(p, s)| forced.iter().map(move |&f| (p, s, f)))
+        .collect();
+    for (prompt_idx, set_idx, force_k) in runs {
+        let mut run_params = prompt_params(&settings[set_idx], prompt_idx);
+        run_params.force_draft_k = force_k;
+        if let Some(ids) = force_list.get(prompt_idx).and_then(|f| f.ids(&replies)) {
+            run_params.max_new = ids.len() as u64;
+            run_params.stop_on_eos = false;
+            run_params.force_tokens = Some(ids.to_vec());
+        }
+        let (prompt_ids, params) = (&all_prompts[prompt_idx], &run_params);
+        if width_sweep {
+            match force_k {
+                Some(k) => eprintln!("[gaudium] width sweep: fixed verify width K={k}"),
+                None => eprintln!("[gaudium] width sweep: width policy"),
+            }
+        }
+        if gaudium::signals::term_requested() {
+            break;
+        }
+        if multi {
+            eprintln!(
+                "[gaudium] request {prompt_idx}: prompt_tokens={} sampling: {}{}",
+                prompt_ids.len(),
+                sampling_label(params),
+                match params.spec_k {
+                    Some(k) => format!(" | fixed draft width K={k}"),
+                    None if sweep_draft_k => " | width policy".to_string(),
+                    None => String::new(),
+                }
+            );
+        }
+        // `--compare-k0`: the reference stream first, on the same engine's non-speculative path
+        let k0_key: K0Key = (
+            prompt_idx,
+            params.temperature.max(0.0).to_bits(),
+            params.top_k,
+            params.top_p.to_bits(),
+            params.min_p.to_bits(),
+            if params.temperature > 0.0 {
+                params.seed
+            } else {
+                0
+            },
+            params.sample_check,
+        );
+        let k0_known = k0_streams
+            .iter()
+            .find(|(k, _)| *k == k0_key)
+            .map(|(_, v)| v.clone());
+        // (a forced run is a K=0 run itself)
+        let wants_k0 = compare_k0 && params.force_tokens.is_none();
+        let k0_ref: Option<Vec<i32>> = if let Some(known) = k0_known.filter(|_| wants_k0) {
+            Some(known)
+        } else if wants_k0 {
+            let mut p0 = params.clone();
+            p0.non_speculative = true;
+            // the reference is the plain K=0 loop, also for a non-speculative engine (whose
+            // greedy requests otherwise decode enqueue-ahead)
+            p0.k0_plain = true;
+            if let Some(v) = &request_images[prompt_idx] {
+                engine.set_request_images(v.images.clone())?;
+            }
+            if prompt_idx == 0 {
+                engine.set_request_audio(audio_clips.clone())?;
+            }
+            // An engine that switches speculation per engine rather than per request (Gemma 4)
+            // is switched around the reference run; the others honour `non_speculative`.
+            let switched = engine.set_speculative(false).is_ok();
+            let r0 = engine.generate_cancellable(
+                prompt_ids,
+                &p0,
+                Some(gaudium::signals::term_flag()),
+                &mut |_| {},
+            );
+            if switched {
+                engine.set_speculative(true)?;
+            }
+            let r0 = r0?;
+            eprintln!(
+                "[gaudium] K=0 reference: {} | prefill {:.1} ms | decode: {} tok in {:.1} ms ({:.2} tok/s, {:.2} ms/step){}",
+                r0.method,
+                r0.ttft_ms,
+                r0.generated_tokens.len().saturating_sub(1),
+                r0.decode_ms,
+                r0.decode_tok_s,
+                r0.ms_per_step,
+                check_note(&r0),
+            );
+            if gaudium::signals::term_requested() {
+                break;
+            }
+            k0_streams.push((k0_key, r0.generated_tokens.clone()));
+            Some(r0.generated_tokens)
+        } else {
+            None
+        };
+        // a request's images and clips: every run of it gets them again
+        if let Some(v) = &request_images[prompt_idx] {
+            engine.set_request_images(v.images.clone())?;
+        }
+        if prompt_idx == 0 {
+            engine.set_request_audio(audio_clips.clone())?;
+        }
+        let mut decoder = StreamDecoder::new(&tok);
+        let stdout = io::stdout();
+        // step taps (`--context-radar`, `--tap-capture`): this run's readout tap
+        let (mut tapped, mut insight_tap, nll_tap) = tapped_params(params, score_rows.as_ref(), dump_logprobs.unwrap_or(0));
+        // Direct manual steering runs on TPC without a NIC readout tap unless radar/probes/NIC were requested.
+        let o = gaudium::nic::options::get();
+        // NemoChonk only exchanges committed layers for an explicitly tapped request.
+        if nc_h6.is_some() && o.observatory && tapped.insight.is_none() {
+            tapped.insight = Some(gaudium::nic::insight::InsightTap::new());
+        }
+        if o.asks_steer() && !o.radar && !o.asks_probes()
+            && ((g4_h6.is_some() && g4_nic.is_none())
+                || (mg_h6.is_some() && mg_nic.is_none())
+                || (q3_h6.is_some() && q3_nic.is_none()))
+        {
+            tapped.insight = None;
+            insight_tap = None;
+        }
+        let params = &tapped;
+        let mut report = gaudium::dfusion::generate_request(
+            dfusion.as_ref(),
+            engine.as_mut(),
+            prompt_ids,
+            params,
+            gaudium::dfusion::Request::new(
+                None,
+                request_images[prompt_idx].is_some() || (prompt_idx == 0 && !audio_clips.is_empty()),
+            ),
+            Some(gaudium::signals::term_flag()),
+            &mut |id| {
+                if !tok.is_special(id) {
+                    let chunk = decoder.push(id);
+                    if !chunk.is_empty() {
+                        let mut lock = stdout.lock();
+                        let _ = lock.write_all(chunk.as_bytes());
+                        let _ = lock.flush();
+                    }
+                }
+            },
+        )?;
+
+        let tail = decoder.flush();
+        if !tail.is_empty() {
+            print!("{tail}");
+        }
+        println!();
+
+        if dump_tokens {
+            eprintln!("TOKENS: {:?}", report.generated_tokens);
+        }
+        if !force_list.is_empty() {
+            replies.push(report.generated_tokens.clone());
+        }
+        if let Some(t) = &insight_tap {
+            print_insight(t);
+        }
+        if let Some(forced) = &params.force_tokens {
+            let prefix = teacher_prefix(forced, &report.generated_tokens)?;
+            if let (Some(tap), Some(_)) = (&nll_tap, dump_logprobs) {
+                let rows = tap.queue.lock().unwrap();
+                rows.iter().take(prefix.len()).enumerate().for_each(|(i, row)| eprintln!("{}", logprob_line(i, row)));
+            }
+            if report.teacher_nll_count == 0 {
+                if let Some(tap) = &nll_tap {
+                    (report.teacher_nll_sum, report.teacher_nll_count) =
+                        teacher_nll_from_logprobs(tap, prefix)?;
+                }
+            } else if report.teacher_nll_count != prefix.len() as u64 {
+                return Err(format!(
+                    "teacher forcing scored {} of {} reference tokens",
+                    report.teacher_nll_count,
+                    prefix.len()
+                ));
+            }
+            eprintln!(
+                "[gaudium] teacher-forced {} positions: {} disagree with greedy K=0",
+                prefix.len(),
+                report.forks.len()
+            );
+            if report.teacher_nll_count == 0 && nll_tap.is_none() {
+                eprintln!(
+                    "[gaudium] teacher-forced NLL: not reported (only a greedy run with no penalty, \
+                     bias or grammar reads the model's own distribution)"
+                );
+            }
+            if let Some(f) = &score_rows {
+                // TODO(rusty-bends-overhaul): the file holds one row a scored position, in order.
+                scored_rows += report.teacher_nll_count;
+                let rows = f.flush().map_err(|e| format!("write --score-rows: {e}"))?;
+                if rows != scored_rows {
+                    return Err(format!("--score-rows: this engine wrote {rows} rows for {scored_rows} scored positions"));
+                }
+                eprintln!("[gaudium] --score-rows: {rows} rows");
+            }
+            if report.teacher_nll_count > 0 {
+                let mean_nll = report.teacher_nll_sum / report.teacher_nll_count as f64;
+                eprintln!(
+                    "[gaudium] teacher-forced NLL: {:.6} | PPL: {:.6} ({} tokens, top-1 agree: {:.2}%)",
+                    mean_nll,
+                    mean_nll.exp(),
+                    report.teacher_nll_count,
+                    100.0 * (report.teacher_nll_count.saturating_sub(report.forks.len() as u64)) as f64
+                        / report.teacher_nll_count as f64,
+                );
+            }
+            for f in &report.forks {
+                eprintln!(
+                    "FORK @{}: engine {} (logit {:.4}) vs forced {} (logit {:.4}) gap {:.4}",
+                    f.pos,
+                    f.engine_token,
+                    f.engine_logit,
+                    f.forced_token,
+                    f.forced_logit,
+                    f.engine_logit - f.forced_logit
+                );
+            }
+        }
+        eprintln!(
+        "[gaudium] prefill: {} tok in {:.1} ms ({:.1} tok/s) | decode: {} tok in {:.1} ms ({:.2} tok/s, {:.2} ms/step) | eos={}",
+        report.prompt_tokens,
+        report.ttft_ms,
+        report.prefill_tok_s,
+        report.generated_tokens.len().saturating_sub(1),
+        report.decode_ms,
+        report.decode_tok_s,
+        report.ms_per_step,
+        report.stopped_by_eos
+    );
+        if report.ttft_recipe_ms >= 0.05 {
+            eprintln!(
+                "[gaudium] prefill includes {:.1} ms loading / compiling recipes used for the first time in this process",
+                report.ttft_recipe_ms
+            );
+        }
+        if !report.method.is_empty() {
+            eprintln!(
+                "[gaudium] method: {} | launches: {} | tokens/launch: {:.3} | ms/launch: {:.2}{}{}",
+                report.method,
+                report.launches,
+                report.tokens_per_launch,
+                report.ms_per_step,
+                if report.drafted > 0 {
+                    format!(
+                        " | drafts accepted: {}/{} ({:.1}%)",
+                        report.draft_accepted,
+                        report.drafted,
+                        100.0 * report.draft_accepted as f64 / report.drafted as f64
+                    )
+                } else {
+                    String::new()
+                },
+                if report.accept_per_pos.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " | accept/pos: {}",
+                        report
+                            .accept_per_pos
+                            .iter()
+                            .map(|p| format!("{p:.2}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    )
+                }
+            );
+        }
+        if report.sample_check_rows > 0 {
+            eprintln!("[gaudium] sample-check:{}", check_note(&report));
+        }
+        if let Some(k0) = &k0_ref {
+            let got = &report.generated_tokens;
+            match k0.iter().zip(got.iter()).position(|(a, b)| a != b) {
+                None if k0.len() == got.len() => eprintln!(
+                    "[gaudium] IDENTITY vs K=0 ({}): identical, {} tokens",
+                    sampling_label(params),
+                    got.len()
+                ),
+                None => eprintln!(
+                    "[gaudium] IDENTITY vs K=0 ({}): LENGTH DIFFERS (K=0 {} tokens, speculative {}), common prefix identical",
+                    sampling_label(params),
+                    k0.len(),
+                    got.len()
+                ),
+                Some(i) => {
+                    eprintln!(
+                        "[gaudium] IDENTITY vs K=0 ({}): FIRST DIVERGENCE at generated index {i}: K=0 {} vs speculative {} (of {} / {} tokens)",
+                        sampling_label(params),
+                        k0[i],
+                        got[i],
+                        k0.len(),
+                        got.len()
+                    );
+                    // Margin trace of a greedy fork: the plain K=0 loop teacher-forced along the
+                    // run's whole stream, which records both tokens' logits at every position
+                    // where K=0 would have chosen otherwise (the first fork and any later one).
+                    if params.temperature <= 0.0 && i > 0 {
+                        let mut pt = params.clone();
+                        pt.non_speculative = true;
+                        pt.k0_plain = true;
+                        pt.force_draft_k = None;
+                        pt.max_new = got.len() as u64;
+                        pt.stop_on_eos = false;
+                        pt.force_tokens = Some(got.clone());
+                        if let Some(v) = &request_images[prompt_idx] {
+                            engine.set_request_images(v.images.clone())?;
+                        }
+                        if prompt_idx == 0 {
+                            engine.set_request_audio(audio_clips.clone())?;
+                        }
+                        let rt = engine.generate_cancellable(
+                            prompt_ids,
+                            &pt,
+                            Some(gaudium::signals::term_flag()),
+                            &mut |_| {},
+                        )?;
+                        for f in &rt.forks {
+                            eprintln!(
+                                "[gaudium] FORK TRACE at generated index {}: K=0 token {} logit {:.4} vs the run's token {} logit {:.4} (margin {:.4} BF16 logits)",
+                                f.pos,
+                                f.engine_token,
+                                f.engine_logit,
+                                f.forced_token,
+                                f.forced_logit,
+                                f.engine_logit - f.forced_logit,
+                            );
+                        }
+                        if !rt.forks.iter().any(|f| f.pos == i) {
+                            eprintln!(
+                                "[gaudium] FORK TRACE at generated index {i}: the teacher-forced K=0 pass agreed with the run's token"
+                            );
+                        }
+                        if !gaudium::signals::term_requested() {
+                            eprintln!(
+                                "[gaudium] FORK TRACE done: the run's {} tokens replayed on the K=0 loop, {} disagreement(s)",
+                                rt.generated_tokens.len(),
+                                rt.forks.len()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if set_idx == 0 && prompt_idx == 0 && !audio_clips.is_empty() {
+            if let Some(path) = dump_audio_emb.as_ref() {
+                let emb = engine.read_audio_embeddings()?;
+                std::fs::write(path, &emb)
+                    .map_err(|e| format!("write --dump-audio-emb {path}: {e}"))?;
+                eprintln!("[gaudium] wrote {} bytes of audio embeddings to {path}", emb.len());
+            }
+        }
+        // The vision report of each request with images (once, under its first sampler setting).
+        if set_idx == 0 && request_images[prompt_idx].is_some() {
+            if let Some(v) = engine.last_vision_report() {
+                eprintln!(
+                    "{}",
+                    gaudium::vision::cli::format_vision_report(&v, &report)
+                );
+            }
+            if let Some(path) = dump_vision_emb.as_ref().filter(|_| prompt_idx == 0) {
+                let emb = engine.read_vision_embeddings()?;
+                std::fs::write(path, &emb)
+                    .map_err(|e| format!("write --dump-vision-emb {path}: {e}"))?;
+                eprintln!(
+                    "[gaudium] wrote {} bytes of image embeddings to {path}",
+                    emb.len()
+                );
+            }
+            engine.release_vision_embeddings();
+        }
+    }
+    gaudium::vision::cli::run_extra_requests(
+        engine.as_mut(),
+        dfusion.as_ref(),
+        vision_in.map(|v| v.images.as_slice()),
+        &audio_clips,
+        &all_prompts[0],
+        &settings,
+        repeat,
+        after_ids.as_deref(),
+        gaudium::signals::term_flag(),
+    )?;
+    if let Some(runtime) = &dfusion {
+        runtime.finish_cli(engine.as_mut())?;
+        eprintln!("[DFusion] {}", runtime.status());
+    }
+    if direct_h6.is_some() || q3_h6.is_some() || mg_h6.is_some() {
+        let status = engine
+            .teardown_status()
+            .ok_or("missing Direct-SCAL teardown status")?;
+        drop(engine);
+        if let Some(err) = status
+            .lock()
+            .map_err(|_| "Direct-SCAL teardown status poisoned")?
+            .take()
+        {
+            return Err(err);
+        };
+    }
+    Ok(())
+}
+

@@ -41,9 +41,9 @@ pub(super) enum Mode {
 }
 
 impl Mode {
-    pub(super) fn info(self, drafter: Drafter) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
+    pub(super) fn info(self, drafter: Drafter) -> Option<crate::engine::shared::spec::SpecInfo> {
         self.has_block()
-            .then(|| crate::engine::qwen3::spec::readout::SpecInfo {
+            .then(|| crate::engine::shared::spec::SpecInfo {
                 method: if self.has_drafter() {
                     "dflash2"
                 } else {
@@ -462,13 +462,13 @@ pub(super) fn decode(
     let debug = std::env::var_os("GAUDIUM_MG_DRAFT_DEBUG").is_some();
     let mut step = 0u64;
     let lookup_min = if plan.source == Source::Assistant && plan.pace.is_none() {
-        crate::engine::qwen3::spec::lookup::prompt_lookup_min()
+        crate::engine::shared::spec::lookup::prompt_lookup_min()
     } else {
         None
     };
     let mut lookup = lookup_min.and_then(|_| {
         plan.prompt_history
-            .map(crate::engine::qwen3::spec::lookup::SuffixLookup::new)
+            .map(crate::engine::shared::spec::lookup::SuffixLookup::new)
     });
     let mut lookup_hits = 0u64;
     // what the rows beside the last block's chain say comes after the last token

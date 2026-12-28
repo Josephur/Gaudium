@@ -1,0 +1,46 @@
+#!/bin/bash
+# cargo, with the parts of the engine that are written in Rattle: tools/rattle/cargo build --release
+# Compiles gaudium/rattle/rt when it changed, turns on the feature `rattle` and joins the code to each program after
+# its link. Plain cargo builds the engine without them.
+# RATTLE_HOME: a built Rattle checkout (build/rattle and bazel-bin/library). Without it: `rattle` on the PATH with
+# its library in /usr/local/lib/rattle. Not proofs: tools/rattle/prove.
+set -euo pipefail
+here=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd); engine=$(cd "$here/../../gaudium" && pwd)
+die() { echo "tools/rattle/cargo: $*" >&2; exit 2; }
+[ $# -gt 0 ] || die "which cargo command?"
+if [ -n "${RATTLE_HOME:-}" ]; then compiler=$RATTLE_HOME/build/rattle library=$RATTLE_HOME/bazel-bin/library
+else compiler=$(command -v rattle) || die "no Rattle: set RATTLE_HOME to a built checkout"; library=/usr/local/lib/rattle; fi
+[ -x "$compiler" ] || die "no compiler at $compiler"
+std=(core os access heap global alloc std); below=() exports=() objects=()
+for c in "${std[@]}"; do
+  [ -f "$library/$c/$c.rto" ] || die "no built library at $library/$c (bazel build //library/std)"
+  below+=(--interface "$library/$c/$c.rti" --codegen-interface "$library/$c/$c.rtc"); exports+=("$library/$c/$c.rtg"); objects+=("$library/$c/$c.rto")
+done
+feature=rattle features=(); case " $* " in *rattle-trial*) feature=rattle-trial features=(--feature gaudium_rt/trial) ;; esac
+target=${CARGO_TARGET_DIR:-$engine/target}; mkdir -p "$target/$feature"; out=$(cd "$target/$feature" && pwd)
+
+(   # one build at a time writes there
+  flock 9
+  state=$( (cd "$engine/rattle/rt/src" && find . -type f | sort | xargs sha256sum; stat -Lc '%n %s %Y' "$compiler" "${objects[@]}"; cat "$here/cargo" "$here/join-cc") | sha256sum)
+  if [ "$state" != "$(cat "$out/state" 2>/dev/null)" ]; then
+    rm -f "$out/state"; common=(--crate-name gaudium_rt "${features[@]}"); root=rattle/rt/src/lib.rt; cd "$engine"; t=$(date +%s%N)
+    "$compiler" interface "${common[@]}" "${below[@]}" --codegen-output "$out/new.rtc" --output "$out/new.rti" "$root" &
+    "$compiler" bodies "${common[@]}" "${below[@]}" --export-output "$out/new.rtg" --output "$out/new.rtb" "$root"
+    wait $! ; "$compiler" object --crate-name gaudium_rt "${below[@]}" -O3 --output "$out/new.rto" "$out/new.rtb" "${exports[@]}"
+    "$compiler" imports --crate-name gaudium_rt --output "$out/new.o" "${objects[@]}" "$out/new.rto"
+    # untouched when the border is the same: cargo then has nothing to do. Another border: cargo links every program again
+    cmp -s "$out/new.o" "$out/imports.o" || { rm -f "$out/programs"; mv "$out/new.o" "$out/imports.o"; }
+    mv "$out/new.rto" "$out/gaudium_rt.rto"; printf '%s' "$state" > "$out/state"
+    echo "    Compiled the Rattle library in $((($(date +%s%N) - t) / 1000000)) ms" >&2
+    # the programs that cargo will find up to date
+    while IFS= read -r image; do
+      [ ! -f "$image.unjoined" ] || RATTLE_COMPILER=$compiler RATTLE_OBJECTS="${objects[*]} $out/gaudium_rt.rto" "$here/join-cc" --again "$image"
+    done < <(sort -u "$out/programs" 2>/dev/null)
+  fi
+) 9> "$out/lock"
+export GAUDIUM_RATTLE_OUT=$out RATTLE_COMPILER=$compiler RATTLE_OBJECTS="${objects[*]} $out/gaudium_rt.rto"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$here/join-cc
+command=$1; shift
+case $command in build|b|check|c|test|t|run|r|bench|clippy|rustc) set -- --features "$feature" "$@" ;; esac
+[ -f Cargo.toml ] || cd "$engine"
+exec cargo "$command" "$@"

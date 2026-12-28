@@ -13,6 +13,18 @@ import { steerOffered, steerUnavailable, applySteer } from './steer.js';
 // Nothing unless /props says so. `unavailable` lists the features the server was started with that this model was loaded
 // without, and why (a model that cannot take them, on a server of several models): the page says so instead of leaving
 // them out silently.
+export function optionsOff(props) {
+  const list = props && Array.isArray(props.options_off) ? props.options_off : [];
+  return list
+    .filter((o) => o && typeof o.flag === 'string' && typeof o.why === 'string' && o.flag && o.why)
+    .map((o) => ({ flag: o.flag, why: o.why }));
+}
+
+export function observatoryUnavailable(props) {
+  const hit = optionsOff(props).find((o) => o.flag === '--observatory');
+  return hit ? hit.why : null;
+}
+
 export function insightOffered(props) {
   const i = props && props.insight;
   const m = i && i.mind_reader && i.mind_reader.enabled && Array.isArray(i.mind_reader.probes) ? i.mind_reader : null;
@@ -21,6 +33,8 @@ export function insightOffered(props) {
   if (i && why(i.radar)) unavailable.push({ feature: 'Context radar', why: why(i.radar) });
   if (i && why(i.mind_reader)) unavailable.push({ feature: 'Mind reader', why: why(i.mind_reader) });
   if (steerUnavailable(props)) unavailable.push({ feature: 'Steering', why: steerUnavailable(props) });
+  const obsWhy = observatoryUnavailable(props);
+  if (obsWhy) unavailable.push({ feature: 'Observatory', why: obsWhy });
   return {
     radar: !!(i && i.radar && i.radar.enabled),
     mind: m ? {

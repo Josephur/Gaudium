@@ -102,10 +102,13 @@ impl Weights {
 
     /// What of the model the format covers.
     pub fn covers(self, shape: &Shape) -> &'static str {
-        let native = shape.family == ModelFamily::Inkling2;
+        let native = matches!(shape.family, ModelFamily::Inkling2 | ModelFamily::NemoChonk);
+        let nemochonk = shape.family == ModelFamily::NemoChonk;
         match self {
             Self::Bf16 if native => "every matrix but the experts, which keep the low-bit format of the file",
             Self::Bf16 => "every matrix in BF16",
+            Self::Fp8 if nemochonk => "the experts, the dense blocks, the shared experts and the two wide products of each recurrent mixer in FP8; attention, the other projections, embedding, output layer and norms stay BF16",
+            Self::Fp8Experts if nemochonk => "the experts in FP8 and the drafter's output layer; everything else in BF16",
             Self::Fp8 if shape.experts => "the matrices of the layers and the experts in FP8; embedding, output layer and norms stay BF16",
             Self::Fp8 => "the matrices of the layers in FP8; embedding, output layer and norms stay BF16",
             Self::Fp8Experts => "only the experts in FP8, everything else in BF16: the usual FP8 of this model",
@@ -207,14 +210,14 @@ pub fn weights(shape: &Shape, format: Weights) -> Support {
     use ModelFamily::*;
     match (format, shape.family) {
         (_, Qwen3Moe | Gemma4Assistant) => no_direct(),
-        (Weights::LowBit, Inkling2) => Never("This model's file is read as it is: its experts are low-bit already."),
+        (Weights::LowBit, Inkling2 | NemoChonk) => Never("This model's file is read as it is: its experts are low-bit already."),
         (Weights::LowBit, _) => NotYet(0, "Files in 2 to 8 bits (GGUF, AutoRound) run on the old engine only."),
         (Weights::Bf16 | Weights::Fp8, Qwen35Moe) if shape.lanes > ROUTED_LANES => NotYet(ALL_FORMATS, "This model runs on 1 to 8 slots only so far."),
         (Weights::Bf16, _) => Built,
         (Weights::Fp8, Inkling2) => NotYet(INKLING, "Only the experts can be FP8 so far, not the other matrices."),
-        (Weights::Fp8, Qwen3 | Qwen35Dense | Qwen35Moe | Qwen4Moe | MuseGlimmer | Gemma4) => Built,
+        (Weights::Fp8, Qwen3 | Qwen35Dense | Qwen35Moe | Qwen4Moe | MuseGlimmer | Gemma4 | NemoChonk) => Built,
         (Weights::Fp8Experts, _) if !shape.experts => Never("This model has no experts."),
-        (Weights::Fp8Experts, Qwen4Moe | Inkling2) => Built,
+        (Weights::Fp8Experts, Qwen4Moe | Inkling2 | NemoChonk) => Built,
         (Weights::Fp8Experts, _) => NotYet(ALL_FORMATS, "Here the experts are FP8 only together with the other matrices."),
         (Weights::Lbf16, MuseGlimmer) if shape.lanes <= 1 => Built,
         (Weights::Lbf16, MuseGlimmer) => NotYet(ALL_FORMATS, "Lossless packed weights run on one slot only so far."),
@@ -233,9 +236,10 @@ pub fn cache(shape: &Shape, format: Cache, weights: Weights) -> Support {
         (Cache::Bf16Fp8, Qwen3 | Qwen35Dense | Qwen35Moe | MuseGlimmer) if weights == Weights::Fp8 => Built,
         (Cache::Bf16Fp8, Qwen3 | Qwen35Dense | Qwen35Moe | MuseGlimmer) => NotYet(ALL_FORMATS, "FP8 values beside BF16 keys need FP8 weights so far."),
         (Cache::Bf16Fp8, Gemma4) => NotYet(GEMMA, "Here the values are FP8 only together with the keys."),
+        (Cache::Bf16Fp8, NemoChonk) => NotYet(ALL_FORMATS, "Here the values are FP8 only together with the keys."),
         (Cache::Bf16Fp8, Inkling2) => NotYet(INKLING, "This model keeps its values in BF16 so far."),
         (Cache::Fp8, Qwen3 | Qwen35Dense) if shape.embeds => NotYet(ALL_FORMATS, "Embeddings keep BF16 keys so far."),
-        (Cache::Fp8, Qwen3 | Qwen35Dense | Gemma4) => Built,
+        (Cache::Fp8, Qwen3 | Qwen35Dense | Gemma4 | NemoChonk) => Built,
         (Cache::Fp8, Inkling2) => NotYet(INKLING, "This model keeps its keys in BF16 so far."),
         (Cache::Fp8, Qwen35Moe | Qwen4Moe | MuseGlimmer) => NotYet(ALL_FORMATS, "This model keeps its keys in BF16 so far."),
     }
@@ -256,11 +260,13 @@ pub fn drafter(shape: &Shape, kind: Kind, own: bool) -> Support {
     }
     match (kind, shape.family) {
         (Kind::DFlash2, Qwen35Moe) if shape.lanes > ROUTED_LANES => NotYet(ALL_FORMATS, "This model drafts on 1 to 8 slots only so far."),
+        (Kind::DFlash2 | Kind::DSpine, NemoChonk) => NotYet(ALL_FORMATS, "Direct NemoChonk drafts with its own MTP head only."),
         (Kind::DFlash2, Qwen3 | Qwen35Dense | Qwen35Moe | Qwen4Moe | MuseGlimmer) => Built,
         (Kind::DFlash2, Gemma4) if shape.lanes <= 1 => Built,
         (Kind::DFlash2, Gemma4) => NotYet(GEMMA, "On several slots Gemma 4 drafts with the drafter made for its size only so far."),
         (Kind::DSpine, Qwen3 | Qwen35Dense) => Built,
-        (Kind::Mtp, Gemma4 | Inkling2) => Built,
+        (Kind::Mtp, NemoChonk) if !own => Never("This checkpoint has no MTP head."),
+        (Kind::Mtp, Gemma4 | Inkling2 | NemoChonk) => Built,
         (Kind::Mtp, Qwen35Dense | Qwen35Moe | Qwen4Moe) if own => NotYet(ALL_FORMATS, "The file has an MTP head; it runs on the old engine only."),
         (Kind::Mtp, _) => Never("This model's file has no MTP head."),
         (Kind::DFlash2, Inkling2) => NotYet(INKLING, "This model drafts with its own MTP head only so far."),
@@ -275,7 +281,8 @@ pub fn drafter(shape: &Shape, kind: Kind, own: bool) -> Support {
 pub fn draft_format(shape: &Shape, kind: Kind, fp8: bool) -> Option<Support> {
     use ModelFamily::*;
     match (kind, shape.family) {
-        (Kind::DSpine, Qwen3 | Qwen35Dense) => None,
+        // (the drafter's head follows the weights: FP8 with FP8 experts, unless a setting says otherwise)
+        (Kind::DSpine, Qwen3 | Qwen35Dense) | (Kind::Mtp, NemoChonk) => None,
         (_, MuseGlimmer) | (Kind::DFlash2, Qwen3 | Qwen35Dense | Qwen35Moe) | (Kind::Mtp, Gemma4) => Some(Built),
         _ if !fp8 => Some(Built),
         (_, Inkling2) => Some(NotYet(INKLING, "This model's drafter runs in BF16 so far.")),
@@ -307,6 +314,7 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     let drafter = cfg.spec.as_ref().and_then(|s| Kind::of(&s.method));
     let mut draft_fp8 = drafter.map(|_| false);
+    let mut own_weights = None;
     match spec.family {
         ModelFamily::Qwen4Moe => {
             spec.moe_routed = true;
@@ -321,14 +329,59 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
             draft_fp8 = drafter.map(|_| cfg.step.draft_fp8 == Some(true));
         }
         ModelFamily::Inkling2 => spec.fp8_moe_experts = inkling2::direct::worker::admitted_fp8_experts(cfg)?,
+        ModelFamily::NemoChonk => {
+            // Native MXFP4 routed experts + BF16 dense/attention/GDP projections, unless the load
+            // asks for FP8: the engine's own admission says what it runs, or refuses.
+            use crate::engine::nemochonk::{runtime::engine::admitted_formats, spec::NemoChonkSpec};
+            spec.moe_routed = true;
+            let nc = NemoChonkSpec::from_dir(&cfg.model_dir).map_err(|e| e.to_string())?;
+            if cfg.spec.as_ref().is_some_and(|s| !matches!(s.method, SpecMethod::Mtp { .. }) || nc.mtp.is_none()) {
+                return Err("NemoChonk Direct requires the checkpoint's own MTP head to draft".into());
+            }
+            let (formats, _) = admitted_formats(cfg, &nc)?;
+            (spec.fp8_weights, spec.fp8_moe_experts) = formats.spec_flags();
+            own_weights = Some(nemochonk_weights(&formats));
+            draft_fp8 = drafter.map(|_| formats.draft_head.has_fp8_head());
+            // Attention K/V is BF16 (default) or opt-in FP8, the indexer's keys FP8 (default) or BF16.
+            let kv_fmt = crate::engine::nemochonk::runtime::engine::resolve_kv_format(
+                cfg.kv_dtype,
+                cfg.kv_fp8_values == Some(true),
+            )?;
+            let idx_fmt = crate::engine::nemochonk::runtime::engine::resolve_indexer_format(
+                cfg.indexer_kv_dtype,
+            )?;
+            spec.kv_dtype = match kv_fmt {
+                crate::engine::nemochonk::spec::KvCacheFormat::Bf16 => KvDtype::KvBf16,
+                crate::engine::nemochonk::spec::KvCacheFormat::Fp8Group128F32Scale
+                | crate::engine::nemochonk::spec::KvCacheFormat::Fp8Group128Ue8m0 => KvDtype::KvFp8,
+            };
+            if let Some(idx) = idx_fmt {
+                spec.indexer_kv_dtype = Some(match idx {
+                    crate::engine::nemochonk::spec::IndexerCacheFormat::Bf16 => KvDtype::KvBf16,
+                    crate::engine::nemochonk::spec::IndexerCacheFormat::Fp8Group128 => KvDtype::KvFp8,
+                });
+            }
+        }
         _ => {
             let own;
             (spec, own) = qwen3::direct::admitted_formats(cfg)?;
             draft_fp8 = drafter.map(|_| own);
         }
     }
-    let weights = Weights::of(WeightPrecision::resolved(&spec)).unwrap_or(Weights::Bf16);
+    let weights = own_weights.unwrap_or_else(|| Weights::of(WeightPrecision::resolved(&spec)).unwrap_or(Weights::Bf16));
     Ok(Loaded { weights, cache: Cache::of(spec.kv_dtype, crate::engine::fp8_values(&spec)), drafter, draft_fp8 })
+}
+
+/// What the table calls a Direct NemoChonk load of `formats`: its word of `--precision`, and a mix
+/// of parts that no word names by the experts' word.
+// TODO(rusty-bends-overhaul): the word names no part in FP8 that the load runs in BF16.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn nemochonk_weights(formats: &crate::engine::nemochonk::cards::stage_loader::StageFormats) -> Weights {
+    match formats.precision() {
+        Some(word) => Weights::of(word).unwrap_or(Weights::Bf16),
+        None if formats.v2_experts => Weights::Fp8Experts,
+        None => Weights::Bf16,
+    }
 }
 
 /// The combinations a card run is recorded for: the family, whether it routes experts, the formats, and
@@ -336,7 +389,7 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
 /// there; this says that somebody saw it answer on a card. The page notes the difference and greys nothing
 /// out for it. A line is added with the run that proves it.
 #[rustfmt::skip]
-const RECORDED: [(ModelFamily, bool, Weights, Cache, Option<Kind>, Option<bool>, u8); 30] = {
+const RECORDED: [(ModelFamily, bool, Weights, Cache, Option<Kind>, Option<bool>, u8); 41] = {
     use {Cache as C, Kind::*, ModelFamily::*, Weights as W};
     const FP8: Option<bool> = Some(true);
     const BF16: Option<bool> = Some(false);
@@ -375,6 +428,19 @@ const RECORDED: [(ModelFamily, bool, Weights, Cache, Option<Kind>, Option<bool>,
         (Gemma4, false, W::Bf16, C::Bf16, Some(Mtp), FP8, 1),
         (MuseGlimmer, false, W::Fp8, C::Bf16Fp8, None, None, 2),
         (Qwen35Dense, false, W::Fp8, C::Bf16, None, None, 1),
+        // the task bars of the dense models, the scales measured at the first start, #447
+        (MuseGlimmer, false, W::Bf16, C::Bf16, None, None, 2),
+        (Qwen35Dense, false, W::Bf16, C::Bf16, None, None, 2),
+        (Qwen35Dense, false, W::Fp8, C::Bf16Fp8, None, None, 3),
+        (Qwen3, false, W::Fp8, C::Bf16Fp8, None, None, 3),
+        (Qwen4Moe, true, W::Fp8Experts, C::Bf16Fp8, None, None, 2),
+        (Qwen35Moe, true, W::Fp8, C::Bf16, Some(DFlash2), FP8, 1),
+        // docs/measurements/fp8-tasks
+        (Qwen3, false, W::Bf16, C::Bf16, None, None, 2),
+        (Qwen35Moe, true, W::Bf16, C::Bf16, None, None, 2),
+        (Qwen35Moe, true, W::Bf16, C::Bf16, Some(DFlash2), BF16, 1),
+        (Inkling2, true, W::Bf16, C::Bf16, None, None, 3),
+        (Inkling2, true, W::Fp8Experts, C::Bf16, None, None, 3),
     ]
 };
 
@@ -402,6 +468,42 @@ mod tests {
                 assert!(ran_on_card(&shape, &Loaded { weights: w, cache: c, drafter: kind, draft_fp8: fp8 }));
             }
         }
+    }
+
+    /// A Direct NemoChonk load is called by the word of `--precision` it runs, and its formats are
+    /// built in the table: the word never names more parts in FP8 than the load has.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn a_nemochonk_load_is_called_by_the_word_it_runs() {
+        use crate::engine::nemochonk::cards::stage_loader::{FormatSettings, StageFormats};
+        use crate::engine::nemochonk::spec::tests::flash_spec_for_tests;
+        use WeightPrecision as P;
+        let spec = flash_spec_for_tests();
+        let shape = Shape { family: ModelFamily::NemoChonk, experts: true, lanes: 1, embeds: false };
+        for (word, called) in [(P::Auto, Weights::Bf16), (P::Bf16, Weights::Bf16), (P::HybridMoeFp8, Weights::Fp8Experts), (P::Fp8, Weights::Fp8), (P::Fp8All, Weights::Fp8)] {
+            let (formats, _) = StageFormats::of_load(&spec, word, FormatSettings::default()).unwrap();
+            assert_eq!(nemochonk_weights(&formats), called, "{word:?}");
+            assert_eq!(weights(&shape, called), Built, "{word:?}");
+            // the drafter of the model itself has one format per load, which the load decides
+            assert_eq!(draft_format(&shape, Kind::Mtp, formats.draft_head.has_fp8_head()), None);
+        }
+        assert!(StageFormats::of_load(&spec, P::Lbf16, FormatSettings::default()).is_err());
+        assert_ne!(weights(&shape, Weights::Lbf16), Built);
+        // A mix that only the parts' settings reach: the dense blocks alone say nothing of the experts,
+        // and the experts with the dense blocks are not the whole of `fp8` (the recurrent mixers are BF16).
+        let mix = |change: fn(&mut FormatSettings)| {
+            let mut s = FormatSettings::default();
+            change(&mut s);
+            StageFormats::of_load(&spec, P::Auto, s).unwrap().0
+        };
+        assert_eq!(nemochonk_weights(&mix(|s| s.dense = Some("fp8".into()))), Weights::Bf16);
+        assert_eq!(
+            nemochonk_weights(&mix(|s| {
+                s.fp8 = Some("1".into());
+                s.dense = Some("fp8".into());
+            })),
+            Weights::Fp8Experts
+        );
     }
 
     #[test]
@@ -439,5 +541,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn nemochonk_cache_formats_support_bf16_and_fp8_and_refuse_mixed_or_int4() {
+        let shape = Shape {
+            family: ModelFamily::NemoChonk,
+            experts: true,
+            lanes: 4,
+            embeds: false,
+        };
+        assert_eq!(weights(&shape, Weights::Fp8Experts), Built);
+        assert_eq!(drafter(&shape, Kind::Mtp, true), Built);
+        assert_ne!(drafter(&shape, Kind::Mtp, false), Built);
+        for kind in [Kind::DFlash2, Kind::DSpine] {
+            assert_ne!(drafter(&shape, kind, true), Built);
+        }
+        assert_eq!(cache(&shape, Cache::Bf16, Weights::Bf16), Built);
+        assert_eq!(cache(&shape, Cache::Fp8, Weights::Bf16), Built);
+        assert!(matches!(cache(&shape, Cache::Bf16Fp8, Weights::Bf16), NotYet(..)));
+        assert!(matches!(cache(&shape, Cache::Fp8Int4, Weights::Bf16), NotYet(..)));
+
+        let dir = std::env::temp_dir().join(format!(
+            "gaudium-load-formats-nc-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        use crate::engine::nemochonk::spec::tests::{flash_spec_for_tests, make_index_json, FLASH_PARAMS};
+        let index = make_index_json(&flash_spec_for_tests().all_tensors(), None);
+        std::fs::write(dir.join("params.json"), FLASH_PARAMS).unwrap();
+        std::fs::write(dir.join("consolidated.safetensors.index.json"), index).unwrap();
+
+        let base = EngineConfig::new(dir.clone(), std::path::PathBuf::from("/tmp"));
+        // Default: BF16 attention KV cache.
+        let l_def = loaded(&base).unwrap();
+        assert_eq!(l_def.weights, Weights::Bf16);
+        assert_eq!(l_def.cache, Cache::Bf16);
+
+        // Opt-in FP8 KV + FP8 Indexer resolves cleanly to Cache::Fp8.
+        let mut fp8 = base.clone();
+        fp8.kv_dtype = KvDtype::KvFp8;
+        fp8.indexer_kv_dtype = Some(KvDtype::KvFp8);
+        let l_fp8 = loaded(&fp8).unwrap();
+        assert_eq!(l_fp8.cache, Cache::Fp8);
+
+        // `--precision` chooses the weights only: the caches stay what they were asked to be.
+        for (word, weights) in
+            [(WeightPrecision::Fp8, Weights::Fp8), (WeightPrecision::HybridMoeFp8, Weights::Fp8Experts)]
+        {
+            for (cfg, cache) in [(&base, Cache::Bf16), (&fp8, Cache::Fp8)] {
+                let l = loaded(&EngineConfig { precision: word, ..cfg.clone() }).unwrap();
+                assert_eq!((l.weights, l.cache), (weights, cache), "{word:?}");
+            }
+        }
+
+        // Opt-in BF16 Indexer with BF16 KV resolves cleanly to Cache::Bf16.
+        let mut idx_bf16 = base.clone();
+        idx_bf16.indexer_kv_dtype = Some(KvDtype::KvBf16);
+        assert_eq!(loaded(&idx_bf16).unwrap().cache, Cache::Bf16);
+
+        // Mixed BF16 keys + FP8 values, INT4 values, and invalid indexer dtype refuse pre-open.
+        let mut mixed = base.clone();
+        mixed.kv_fp8_values = Some(true);
+        assert!(loaded(&mixed).is_err());
+
+        let mut k8v4 = base.clone();
+        k8v4.kv_dtype = KvDtype::KvK8v4;
+        assert!(loaded(&k8v4).is_err());
+
+        let mut bad_idx = base;
+        bad_idx.indexer_kv_dtype = Some(KvDtype::KvK8v4);
+        assert!(loaded(&bad_idx).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

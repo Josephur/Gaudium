@@ -1,0 +1,124 @@
+//! The JSON header of a safetensors file, as `gaudium_base::safetensors` reads it in Rust: each tensor's name, type,
+//! shape and bytes, checked against the size of the file. The caller owns all memory.
+#![dialect(Rust)]
+use crate::json::{parse, Node, Parsed, Tree, ARRAY, END, NONE, OBJECT, STR, TEXT};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Tensor {
+    name: Node,
+    dtype: Node,
+    /// Its dimensions are `dims[first_dim..][..n_dims]`.
+    first_dim: usize,
+    n_dims: usize,
+    begin: u64,
+    end: u64,
+}
+
+const NOT_AN_OBJECT: u8 = 1;
+const DTYPE: u8 = 2;
+const SHAPE: u8 = 3;
+const OFFSETS: u8 = 4;
+const BEGIN: u8 = 5;
+const LAST: u8 = 6;
+const RANGE: u8 = 7;
+const DIM: u8 = 8;
+
+/// What is wrong with a tensor, and which.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Bad {
+    code: u8,
+    name: Node,
+    begin: u64,
+    end: u64,
+}
+
+/// `parsed` first: with an error there, or more nodes or text than there was room for, the rest says nothing.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Header {
+    parsed: Parsed,
+    n_tensors: usize,
+    n_dims: usize,
+    bad: Bad,
+}
+
+impl<'a> Tree<'a> {
+    /// Counts the tensors and their dimensions, and writes those that there is room for.
+    fn tensors(&self, avail: u64, out: &mut [Tensor], dims: &mut [u64]) -> (usize, usize, Bad) {
+        let (mut n_tensors, mut n_dims) = (0usize, 0usize);
+        if self.kind(0) != OBJECT {
+            return (0, 0, Bad { code: NOT_AN_OBJECT, name: NONE, begin: 0, end: 0 });
+        }
+        let mut i = 1usize;
+        while self.kind(i) != END {
+            let name = self.node(i);
+            let value = i.saturating_add(1);
+            i = self.behind(value);
+            if self.is(name, b"__metadata__") {
+                continue;
+            }
+            let bad = |code: u8, begin: u64, end: u64| Bad { code, name, begin, end };
+            // the first of each counts
+            let (mut dtype, mut shape, mut offsets) = (0usize, 0usize, 0usize);
+            if self.kind(value) == OBJECT {
+                let mut k = value.saturating_add(1);
+                while self.kind(k) != END {
+                    let (key, at) = (self.node(k), k.saturating_add(1));
+                    if dtype == 0 && self.is(key, b"dtype") {
+                        dtype = at;
+                    } else if shape == 0 && self.is(key, b"shape") {
+                        shape = at;
+                    } else if offsets == 0 && self.is(key, b"data_offsets") {
+                        offsets = at;
+                    }
+                    k = self.behind(at);
+                }
+            }
+            if dtype == 0 || !matches!(self.kind(dtype), STR | TEXT) {
+                return (n_tensors, n_dims, bad(DTYPE, 0, 0));
+            }
+            if shape == 0 || self.kind(shape) != ARRAY {
+                return (n_tensors, n_dims, bad(SHAPE, 0, 0));
+            }
+            let first = offsets.saturating_add(1);
+            let second = self.behind(first);
+            if offsets == 0 || self.kind(offsets) != ARRAY || self.kind(first) == END || self.kind(second) == END || self.kind(self.behind(second)) != END {
+                return (n_tensors, n_dims, bad(OFFSETS, 0, 0));
+            }
+            let Some(begin) = self.number(first) else { return (n_tensors, n_dims, bad(BEGIN, 0, 0)) };
+            let Some(end) = self.number(second) else { return (n_tensors, n_dims, bad(LAST, 0, 0)) };
+            if begin > end || end > avail {
+                return (n_tensors, n_dims, bad(RANGE, begin, end));
+            }
+            let (first_dim, mut d) = (n_dims, shape.saturating_add(1));
+            while self.kind(d) != END {
+                let Some(dim) = self.number(d) else { return (n_tensors, n_dims, bad(DIM, 0, 0)) };
+                if n_dims < dims.len() {
+                    dims[n_dims] = dim;
+                }
+                n_dims = n_dims.saturating_add(1);
+                d = self.behind(d);
+            }
+            if n_tensors < out.len() {
+                out[n_tensors] = Tensor { name, dtype: self.node(dtype), first_dim, n_dims: n_dims.saturating_sub(first_dim), begin, end };
+            }
+            n_tensors = n_tensors.saturating_add(1);
+        }
+        (n_tensors, n_dims, Bad { code: 0, name: NONE, begin: 0, end: 0 })
+    }
+}
+
+/// `avail`: the bytes of the file behind the header `b`. `utf8`: all of `b` is UTF-8.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safetensors(b: &[u8], utf8: bool, avail: u64, nodes: &mut [Node], text: &mut [u8], tensors: &mut [Tensor], dims: &mut [u64]) -> Header {
+    let parsed = parse(b, utf8, &mut *nodes, &mut *text);
+    let mut header = Header { parsed, n_tensors: 0, n_dims: 0, bad: Bad { code: 0, name: NONE, begin: 0, end: 0 } };
+    if parsed.wrong.code != 0 {
+        return header;
+    }
+    let (Some(nodes), Some(text)) = (nodes.get(..parsed.n_nodes), text.get(..parsed.n_text)) else { return header };
+    (header.n_tensors, header.n_dims, header.bad) = Tree { input: b, text, nodes }.tensors(avail, tensors, dims);
+    header
+}

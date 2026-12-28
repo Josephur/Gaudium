@@ -34,24 +34,19 @@ use std::time::Instant;
 
 use super::{
     add_rmsnorm, append_post_and_mlp, build_embed_graph, build_prefill_attn_layer_graph,
-    build_prefill_linear_layer_graph, is_generic_layer_weight, Qwen3Config, KV_CHUNK,
+    build_prefill_linear_layer_graph, is_generic_layer_weight, KV_CHUNK,
 };
 use crate::core::chunks::recipe_chunk_counts;
 use crate::kernels::KernelEnv;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::synapse::ffi::{SynDataType, SynapseApi};
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder, TensorId};
-use crate::synapse::ops::{as_param_bytes, u32_params, TransposeParams};
+use crate::synapse::ops::{as_param_bytes, u32_params};
 use crate::synapse::recipe_cache::RecipeCache;
 use crate::verified::{align_up, AttnGroupOutputPlan};
 
-/// Rows of one DeltaNet chunk of the MME recurrence (the solve kernel's blocks are 16 rows; 64
-/// rows is the largest chunk whose coefficient rows fit the TPC's local memory beside a table).
-pub const GDN_CHUNK: u64 = 64;
-/// Widest prefill tile Qwen3 plans for.
-pub const TILE_MAX: u64 = 512;
-/// Widest prefill tile `--prefill tile=N` accepts across all Qwen engines (Qwen4 up to 2048).
-pub const PREFILL_OPT_TILE_MAX: u64 = 2048;
+pub use crate::engine::shared::kv::{GDN_CHUNK, TILE_MAX};
+pub use crate::engine::shared::prefill_opts::PREFILL_OPT_TILE_MAX;
 /// Tile widths tried in order when the width is not fixed: the widest whose scratch fits.
 const TILE_CANDIDATES: [u64; 2] = [512, 256];
 /// [kv8] Widest prefill tile an FP8 K/V cache takes (`kv_tile_rows`): the same width as a BF16
@@ -66,164 +61,8 @@ pub const RING_FROM: u64 = 262_144;
 pub const RING_SLOTS: u64 = 3;
 /// Chunks of a ring slot.
 pub const RING_GROUP: u64 = 4;
-/// The prefill levers as the user sets them (`--prefill`, `GAUDIUM_PREFILL`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PrefillOpts {
-    /// Rows of a full tile (multiple of 64, at most [`TILE_MAX`]); 0 = the widest that fits.
-    pub tile: u64,
-    /// DeltaNet recurrence as chunked MME GEMMs.
-    pub mme: bool,
-    /// Conv prep / gated norm kernels of the MME form: 0 = one point per channel block,
-    /// 1 = row-parallel (two tables per kernel), 2 = row-parallel, one table per kernel.
-    pub rows: u32,
-    /// Tile attention recipes use the fast-`exp` chunk softmax and the paired-row combine.
-    pub fastexp: bool,
-    /// Chunk groups of a tile attention layer (1 = one QK / softmax / PV node each).
-    pub groups: u64,
-    /// Ring slots the chunk groups' score and `P` buffers take in turn (0 = every group its own
-    /// buffers); `None` = by context ([`RING_SLOTS`] past [`RING_FROM`] tokens, else 0).
-    pub ring: Option<u64>,
-    /// Half-width attention core: 0 = f32 scores, 1 = BF16 scores, 2 = BF16 scores and FP8 `P`;
-    /// `None` = by model (2 for dense FP8 weights, else 0).
-    pub s16: Option<u32>,
-    /// Synchronise after every prefill launch and report the device time per recipe class.
-    pub profile: bool,
-    /// Report the host-side split of the tile loop (uploads, launch calls, waiting) per request.
-    pub stats: bool,
-    /// Measurement: after the first request, time every half-layer recipe form over this many
-    /// launches (0 = off). The engine serves nothing afterwards.
-    pub half_probe: u32,
-    /// Two tiles in flight: full tiles run pairwise through two-body recipes (the second half of
-    /// one tile's layer with the first half of the next tile's), so the card overlaps one tile's
-    /// MME work with the other's TPC work. The same nodes on the same rows: the same bits.
-    pub wave: bool,
-}
 
-impl Default for PrefillOpts {
-    fn default() -> Self {
-        Self {
-            tile: 0,
-            mme: true,
-            rows: 2,
-            fastexp: true,
-            groups: 16,
-            ring: None,
-            s16: None,
-            profile: false,
-            stats: false,
-            half_probe: 0,
-            wave: true,
-        }
-    }
-}
-
-impl PrefillOpts {
-    /// The plain per-layer recipes of `qwen3.rs` on 256-row tiles.
-    pub fn plain() -> Self {
-        Self {
-            tile: 256,
-            mme: false,
-            rows: 0,
-            fastexp: false,
-            groups: 1,
-            ring: Some(0),
-            s16: Some(0),
-            profile: false,
-            stats: false,
-            half_probe: 0,
-            wave: false,
-        }
-    }
-
-    /// Parses `k=v[,k=v..]`: `tile`, `mme`, `rows`, `fastexp`, `groups`, `ring`, `s16`, `wave`, and the bare
-    /// words `plain` (every lever off, 256-row tiles), `profile` and `stats`. Later entries win.
-    pub fn parse(s: &str) -> Result<Self, String> {
-        let mut o = Self::default();
-        for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-            let (k, v) = match part.split_once('=') {
-                Some((k, v)) => (k.trim(), Some(v.trim())),
-                None => (part, None),
-            };
-            let num = |what: &str| -> Result<u64, String> {
-                v.ok_or_else(|| format!("prefill option '{what}' needs a value"))?
-                    .parse::<u64>()
-                    .map_err(|_| format!("prefill option '{part}': not a number"))
-            };
-            match k {
-                "plain" => {
-                    let (profile, stats, half_probe) = (o.profile, o.stats, o.half_probe);
-                    o = Self::plain();
-                    o.profile = profile;
-                    o.stats = stats;
-                    o.half_probe = half_probe;
-                }
-                "halfprobe" => o.half_probe = num("halfprobe")?.min(10_000) as u32,
-                "profile" => o.profile = v.is_none_or(|v| v != "0"),
-                "stats" => o.stats = v.is_none_or(|v| v != "0"),
-                "tile" => {
-                    let t = num("tile")?;
-                    if t != 0 && (t % 64 != 0 || t > PREFILL_OPT_TILE_MAX) {
-                        return Err(format!(
-                            "prefill tile {t}: must be a multiple of 64 up to {PREFILL_OPT_TILE_MAX} (0 = automatic)"
-                        ));
-                    }
-                    o.tile = t;
-                }
-                "mme" => o.mme = num("mme")? != 0,
-                "wave" => o.wave = num("wave")? != 0,
-                "rows" => {
-                    let r = num("rows")?;
-                    if r > 2 {
-                        return Err(format!("prefill rows {r}: 0, 1 or 2"));
-                    }
-                    o.rows = r as u32;
-                }
-                "fastexp" => o.fastexp = num("fastexp")? != 0,
-                "groups" => o.groups = num("groups")?.max(1),
-                "ring" => {
-                    let r = num("ring")?;
-                    if r > 16 {
-                        return Err(format!("prefill ring {r}: 0 (off) to 16 slots"));
-                    }
-                    o.ring = Some(r);
-                }
-                "s16" => {
-                    let s = num("s16")?;
-                    if s > 2 {
-                        return Err(format!("prefill s16 {s}: 0, 1 or 2"));
-                    }
-                    o.s16 = Some(s as u32);
-                }
-                other => {
-                    return Err(format!(
-                        "unknown prefill option '{other}' (tile, mme, rows, fastexp, groups, ring, s16, wave, plain, profile, stats, halfprobe)"
-                    ))
-                }
-            }
-        }
-        Ok(o)
-    }
-
-    /// The options of a load: `Qwen3Config::prefill`, else `GAUDIUM_PREFILL`, else the defaults.
-    pub fn from_config(cfg: &Qwen3Config) -> Result<Self, String> {
-        let mut o = match &cfg.prefill {
-            Some(s) => Self::parse(s)?,
-            None => match std::env::var("GAUDIUM_PREFILL") {
-                Ok(s) => Self::parse(&s).map_err(|e| format!("GAUDIUM_PREFILL: {e}"))?,
-                Err(_) => Self::default(),
-            },
-        };
-        // an explicit narrower `Qwen3Config::prefill_tile` still caps the tile, and Qwen3 never
-        // exceeds its own `TILE_MAX`
-        if o.tile > TILE_MAX {
-            o.tile = TILE_MAX;
-        }
-        if cfg.prefill_tile < TILE_MAX && (o.tile == 0 || o.tile > cfg.prefill_tile) {
-            o.tile = cfg.prefill_tile.max(1);
-        }
-        Ok(o)
-    }
-}
+pub use crate::engine::shared::prefill_opts::PrefillOpts;
 
 /// The recipe forms one model's tiles are built in ([`PrefillOpts`] resolved against the model).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -896,153 +735,7 @@ fn append_attn_first_tile(
     core
 }
 
-/// The chunked gated-delta recurrence of one layer from the matrix state `s0` over `nchk` chunks
-/// of `c` rows: coefficients on the TPCs, inverse and products on the MME, then the serial state
-/// chain. Returns `(X {128, 2c, hv, nchk}, state after the last chunk)`; rows `< c` of chunk `j`
-/// of `X` are the outputs of rows `j*c ..`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn append_chunk_core(
-    gb: &mut GraphBuilder,
-    lpfx: &str,
-    c: u64,
-    nchk: u64,
-    hv: u64,
-    s0: TensorId,
-    q: TensorId,
-    k: TensorId,
-    v: TensorId,
-    gate: TensorId,
-) -> (TensorId, TensorId) {
-    const D: u64 = 128;
-    let f32t = SynDataType::Float;
-    let tp = c * nchk;
-    let a = |gb: &mut GraphBuilder, n: &str, dims: &[u64]| {
-        gb.add_intermediate(format!("{lpfx}{n}"), f32t, dims)
-    };
-    let cc = [c, c, hv, nchk];
-
-    let gbt = a(gb, "gbT", &[tp, 128]);
-    let tpar = TransposeParams {
-        permutation: [1, 0, 0, 0, 0],
-        tensor_dim: 2,
-    };
-    gb.add_node(
-        "transpose",
-        format!("{lpfx}gbT"),
-        &[gate],
-        &[gbt],
-        as_param_bytes(&tpar),
-    );
-    let kk = a(gb, "KK", &cc);
-    let qk = a(gb, "QK", &cc);
-    gb.op_batch_gemm(format!("{lpfx}KK"), k, k, kk, false, true);
-    gb.op_batch_gemm(format!("{lpfx}QK"), q, k, qk, false, true);
-
-    let m3 = a(gb, "M3", &[c, 2 * c, hv, nchk]);
-    let an = a(gb, "An", &cc);
-    let gb2 = a(gb, "gb2", &[c, 2, hv, nchk]);
-    let gq0 = a(gb, "GQ0", &[D, 2 * c, hv, nchk]);
-    let ak = a(gb, "AK", &[D, 2 * c, hv, nchk]);
-    let gl = a(gb, "gL", &[1, 1, hv, nchk]);
-    gb.add_node(
-        "gaudium_gdn_chunk",
-        format!("{lpfx}chunk"),
-        &[gbt, kk, qk, q, k],
-        &[m3, an, gb2, gq0, ak, gl],
-        &[],
-    );
-
-    // (I + A)^-1 diag(beta): 16x16 diagonal blocks on the TPC, the rest by the exact Neumann
-    // series of the block-strictly-lower remainder on the MME
-    let d0n = a(gb, "D0n", &cc);
-    let dn = a(gb, "Dn", &cc);
-    let dg = a(gb, "Dg", &cc);
-    let lp = a(gb, "Lp", &cc);
-    let id = a(gb, "Id", &cc);
-    gb.add_node(
-        "gaudium_gdn_solve",
-        format!("{lpfx}solve"),
-        &[an, gb2],
-        &[d0n, dn, dg, lp, id],
-        &[],
-    );
-    let gemm3 = |gb: &mut GraphBuilder,
-                 n: String,
-                 x: TensorId,
-                 y: TensorId,
-                 z: TensorId,
-                 out: TensorId,
-                 ta: bool| {
-        let p = crate::synapse::ops::GemmParams::new(ta, false);
-        gb.add_node("batch_gemm", n, &[x, y, z], &[out], as_param_bytes(&p));
-    };
-    let y = a(gb, "Y", &cc);
-    gb.op_batch_gemm(format!("{lpfx}Y"), d0n, lp, y, false, false);
-    let mut n = a(gb, "N1", &cc);
-    gemm3(gb, format!("{lpfx}N1"), d0n, lp, id, n, false);
-    for it in 2..(c / 16) {
-        let n2 = a(gb, &format!("N{it}"), &cc);
-        gemm3(gb, format!("{lpfx}N{it}"), y, n, id, n2, false);
-        n = n2;
-    }
-    let mw = a(gb, "Mw", &cc);
-    let mun = a(gb, "Mun", &cc);
-    gb.op_batch_gemm(format!("{lpfx}Mun"), n, dn, mun, false, false);
-    gb.op_batch_gemm(format!("{lpfx}Mw"), n, dg, mw, false, false);
-
-    // chunk-batched products
-    let m2 = a(gb, "M2", &[c, 2 * c, hv, nchk]);
-    let un = a(gb, "Un", &[D, c, hv, nchk]);
-    let cx = a(gb, "CX", &[D, 2 * c, hv, nchk]);
-    let ax = a(gb, "AX", &[D, 2 * c, hv, nchk]);
-    gb.op_batch_gemm(format!("{lpfx}M2"), m3, mw, m2, false, false);
-    gb.op_batch_gemm(format!("{lpfx}Un"), mun, v, un, false, false);
-    gb.op_batch_gemm(format!("{lpfx}CX"), m3, un, cx, false, false);
-    gemm3(gb, format!("{lpfx}AX"), m2, k, gq0, ax, false);
-
-    // per-chunk operands: views along the outermost axis (for a single chunk, use the tensor
-    // directly without a degenerate 1-way split/concat)
-    let split = |gb: &mut GraphBuilder, src: TensorId, n: &str, dims: &[u64]| -> Vec<TensorId> {
-        if nchk == 1 {
-            return vec![src];
-        }
-        let parts: Vec<TensorId> = (0..nchk)
-            .map(|j| gb.add_intermediate(format!("{lpfx}{n}_{j}"), f32t, dims))
-            .collect();
-        gb.op_split(format!("{lpfx}{n}_split"), src, &parts, 3);
-        parts
-    };
-    let axj = split(gb, ax, "AXj", &[D, 2 * c, hv, 1]);
-    let cxj = split(gb, cx, "CXj", &[D, 2 * c, hv, 1]);
-    let akj = split(gb, ak, "AKj", &[D, 2 * c, hv, 1]);
-    let glj = split(gb, gl, "gLj", &[1, 1, hv, 1]);
-
-    // the serial chain over chunks: three nodes per chunk
-    let mut xs = Vec::with_capacity(nchk as usize);
-    let mut s = s0;
-    for j in 0..nchk as usize {
-        let xj = gb.add_intermediate(format!("{lpfx}X_{j}"), f32t, &[D, 2 * c, hv, 1]);
-        gemm3(gb, format!("{lpfx}X_{j}"), axj[j], s, cxj[j], xj, false);
-        let sd = a(gb, &format!("mSd_{j}"), &[D, D, hv, 1]);
-        gb.add_node(
-            "mult_fwd_f32",
-            format!("{lpfx}Sd_{j}"),
-            &[s, glj[j]],
-            &[sd],
-            &[],
-        );
-        let sn = a(gb, &format!("mS{}", j + 1), &[D, D, hv, 1]);
-        gemm3(gb, format!("{lpfx}Supd_{j}"), akj[j], xj, sd, sn, true);
-        xs.push(xj);
-        s = sn;
-    }
-    if nchk == 1 {
-        return (xs[0], s);
-    }
-    let x_all = a(gb, "X", &[D, 2 * c, hv, nchk]);
-    gb.op_concat(format!("{lpfx}Xcat"), &xs, x_all, 3);
-    (x_all, s)
-}
+pub(crate) use crate::engine::shared::gdn_prefill::append_chunk_core;
 
 /// Measurement only: the MME side of the chunk recurrence (Gram products, Neumann series,
 /// chunk-batched products, serial state chain) on its own, every operand a bound tensor of data

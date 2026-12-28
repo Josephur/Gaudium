@@ -31,6 +31,7 @@ pub mod run;
 
 use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
+use crate::model_spec::checked_layers;
 use crate::vision::media::Refusal;
 use crate::verified::{
     af_tokens, af_rate_len, g4_audio_ctx_valid, g4a_clip_cap, g4a_clip_ok, g4a_half, g4a_nb_row, g4a_pad_cols, g4a_prev, g4a_raw_tokens, g4a_recipe_rows, g4a_s1_row, g4a_s2_positions, g4a_tap, g4a_tap_in, g4a_tap_vals,
@@ -333,6 +334,7 @@ impl G4aDims {
 
     /// The sizes the kernels and the host layout take.
     pub fn validate(&self) -> Result<(), String> {
+        checked_layers("audio_config: num_hidden_layers", self.layers)?;
         let blocks = |c: u64| c > 0 && c % HEAD_CHANNELS == 0;
         if self.nh == 0 || self.hid != self.nh * HEAD_CHANNELS {
             return Err(format!(
@@ -686,6 +688,13 @@ pub(crate) mod tests {
         "attention_logit_cap":50.0,"conv_kernel_size":5,"hidden_act":"silu","output_proj_dims":1536,
         "residual_weight":0.5,"rms_norm_eps":1e-06,"subsampling_conv_channels":[128,32],
         "use_clipped_linears":true}}"#;
+
+    #[test]
+    fn the_count_of_layers_is_bounded() {
+        crate::model_spec::assert_layers_bounded(E4B_AUDIO, r#""num_hidden_layers":12"#, |t| {
+            G4aDims::from_config_json(t, 128).map(|d| d.layers)
+        });
+    }
 
     #[test]
     fn the_e4b_encoder_geometry() {

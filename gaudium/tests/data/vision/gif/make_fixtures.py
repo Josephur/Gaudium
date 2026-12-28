@@ -8,7 +8,7 @@ each frame:
     im = Image.open(path); im.seek(k); im.convert("RGB").tobytes(); im.info.get("duration", 0)
 
 Run it in this directory: it rewrites the *.gif files and prints the table that
-`gaudium/src/vision/decode/gif.rs` holds in its tests, followed by the hashes of the two
+`gaudium/pictures/src/image/decode/gif.rs` holds in its tests, followed by the hashes of the two
 files that test builds in memory (they are larger than a fixture should be).
 """
 import io

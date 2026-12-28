@@ -15,6 +15,7 @@ void main(tensor G, tensor src, tensor M)
     for (int b = off[0]; b < off[0] + sz[0]; ++b) {
         if (LDI(src, b) < 0) continue;
         for (int c = 0; c < C; ++c)
+            #pragma unroll 4
             for (int t = 0; t < NT; ++t) {
                 int5 gc = {256 * t, c, b, 0, 0};
                 const float64 g0 = v_f32_ld_tnsr_b(gc, G); gc[0] += 64;

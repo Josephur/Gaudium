@@ -1,8 +1,8 @@
 // Row RMS scale and the normalising pass of the Muse Glimmer norm kernels (mg_rmsnorm, mg_post_norm_add, mg_rmsnorm_fp8, mg_resnorm).
 //   s = rsqrt(mean(f32(x)^2) + eps),  n = f32(x) * s * (bias + f32(w))
 // The squares of the even and of the odd lanes are added up in channel order, each in its own accumulator, then the
-// two accumulators and their 64 lanes are folded. The normalising pass takes four vectors at a time, their loads
-// first, and works both F32 halves of a vector with one dual instruction (add x2, mul x2).
+// two accumulators and their 64 lanes are folded. Both halves of a vector use one dual instruction (add x2, mul x2).
+// A full hidden row has 52 blocks. Unroll its ordered fold to overlap loads and conversions.
 // TODO(rusty-bends-overhaul): the order of the additions and of the two products is part of the model's rounding
 // (bit-identical to the one-vector-at-a-time kernels this header replaced: simulator A/B over random rows).
 #ifndef MG_NORM_H
@@ -35,18 +35,8 @@ static inline uchar256 mg_norm_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (
 #define MG_NORM_SCALE(s_, x_, p_, C_, eps_, invc_) float64 s_; { \
     float128 mg_acc; mg_acc.v1 = 0.f; mg_acc.v2 = 0.f; \
     int5 _c = {0, p_, 0, 0, 0}; \
-    int _k = 0; \
-    for (; _k + 512 <= C_; _k += 512) { \
-        _c[0] = _k;       const bfloat128 _x0 = v_bf16_ld_tnsr_b(_c, x_); \
-        _c[0] = _k + 128; const bfloat128 _x1 = v_bf16_ld_tnsr_b(_c, x_); \
-        _c[0] = _k + 256; const bfloat128 _x2 = v_bf16_ld_tnsr_b(_c, x_); \
-        _c[0] = _k + 384; const bfloat128 _x3 = v_bf16_ld_tnsr_b(_c, x_); \
-        const float128 _f0 = v_convert_bf16_to_f32_all_b(_x0), _f1 = v_convert_bf16_to_f32_all_b(_x1); \
-        const float128 _f2 = v_convert_bf16_to_f32_all_b(_x2), _f3 = v_convert_bf16_to_f32_all_b(_x3); \
-        MG_NORM_SQ(_f0) MG_NORM_SQ(_f1) MG_NORM_SQ(_f2) MG_NORM_SQ(_f3) \
-    } \
-    for (; _k < C_; _k += 128) { \
-        _c[0] = _k; \
+    _Pragma("unroll 52") for (int _i = 0; _i < (C_) / 128; ++_i) { \
+        _c[0] = 128 * _i; \
         const float128 _f = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(_c, x_)); \
         MG_NORM_SQ(_f) \
     } \

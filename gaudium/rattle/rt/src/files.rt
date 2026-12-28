@@ -1,0 +1,6 @@
+//! What `gaudium-files` reads: base64, JSON and the header of safetensors files.
+#![dialect(Rust)]
+
+mod base64;
+pub mod json;
+mod safetensors;

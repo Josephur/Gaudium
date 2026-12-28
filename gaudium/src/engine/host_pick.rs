@@ -1,19 +1,33 @@
 //! A request's host sampler. A lane can change batch slots between launches.
 //! Its grammar and generated-token counts move with the request.
 
-use super::{qwen3::samp_rt::dev_params, GenParams};
+use super::{
+    qwen3::{samp_rt::dev_params, ForkRecord},
+    teacher_force::Forcing,
+    GenParams,
+};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use super::listed_pick::Gate;
+use super::{direct_row_list, listed_pick::{self, Gate}};
 use crate::grammar::constraint::Constraint;
 use crate::sampler_penalty::{pick_masked_at, PenaltyState};
 
-pub(super) struct Picker {
+/// Whether the lists of the rows' best scores can give the tokens of a request ([`Picker::pick_listed`]).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn takes_lists(p: &GenParams, vocab: u64) -> bool {
+    if p.host_picked() {
+        return listed_pick::serves(p, vocab);
+    }
+    let plain = p.force_tokens.is_none() && p.logprobs.is_none() && !p.sample_check && vocab > 0;
+    plain && direct_row_list::serves((p.temperature != 0.0).then(|| dev_params(p, vocab)).as_ref())
+}
+
+pub(crate) struct Picker {
     counts: PenaltyState,
     grammar: Option<Constraint>,
 }
 
 impl Picker {
-    pub(super) fn begin(params: &GenParams, prompt_len: usize) -> Self {
+    pub(crate) fn begin(params: &GenParams, prompt_len: usize) -> Self {
         Self {
             counts: params.pen_begin(prompt_len),
             grammar: params.grammar.clone().map(Constraint::begin),
@@ -22,7 +36,7 @@ impl Picker {
 
     /// Adjust the row in place so the logprob tap sees the same distribution.
     /// Callers check the raw row for non-finite values before masking it.
-    pub(super) fn pick(
+    pub(crate) fn pick(
         &mut self,
         params: &GenParams,
         row: &mut [u16],
@@ -33,7 +47,7 @@ impl Picker {
         self.pick_at(params, row, next, pos)
     }
 
-    pub(super) fn pick_at(
+    pub(crate) fn pick_at(
         &mut self,
         params: &GenParams,
         row: &mut [u16],
@@ -58,6 +72,89 @@ impl Picker {
         Ok(predicted)
     }
 
+    /// Shared checked host pick over a full BF16 logits row: rejects non-finite scores, applies
+    /// temperature/top-k/top-p/min-p, penalties, logit bias, grammar constraint, teacher forcing
+    /// (recording forks), and logprob capture.
+    // TODO(rusty-bends-overhaul): the token returned, scored and committed is the forced one where
+    // there is one, and a fork is recorded exactly where the pick differs from it.
+    pub(crate) fn pick_checked_row(
+        &mut self,
+        p: &GenParams,
+        row: &mut [u16],
+        prompt: usize,
+        pos: u32,
+        noise: u32,
+        forks: &mut Vec<ForkRecord>,
+    ) -> Result<i32, String> {
+        if !crate::logit_row::finite(row) {
+            return Err("nonfinite logit row".to_owned());
+        }
+        let picked = self.pick_at(p, row, pos, noise)?;
+        let at = (pos as usize).checked_sub(prompt).ok_or("a pick inside the prompt")?;
+        let token = Forcing::forced_at(p, at).unwrap_or(picked);
+        if token != picked {
+            forks.push(ForkRecord::of(at, picked, token, row)?);
+        }
+        if let Some(tap) = &p.logprobs {
+            let dev = dev_params(p, row.len() as u64);
+            tap.push(tap.read_row(row, &dev, token));
+        }
+        Ok(token)
+    }
+
+    /// Shared checked host pick over a full FP32 logits row.
+    ///
+    /// Rejects non-finite scores before any rounding or selection. For plain greedy requests
+    /// (`temperature <= 0.0` without penalties, logit bias, or grammar), picks directly in FP32
+    /// (lowest token ID on exact FP32 ties) so requesting `logprobs` or `force_tokens` cannot
+    /// diverge from on-card FP32 argmax due to BF16 rounding; reported greedy logprobs and fork
+    /// logits are also computed from the exact FP32 row. Sampled (`temperature > 0.0`) and
+    /// penalized/biased/grammar requests round once to BF16 and delegate to
+    /// [`Self::pick_checked_row`], preserving existing BF16 sampler, RNG, bias, penalty, and
+    /// grammar semantics unchanged.
+    // TODO(rusty-bends-overhaul): non-finite FP32 rows are rejected before selection, plain greedy
+    // picks the first token of the largest FP32 score, and forced tokens / logprobs match the
+    // selected row precision.
+    pub(crate) fn pick_checked_row_f32(
+        &mut self,
+        p: &GenParams,
+        row: &[f32],
+        prompt: usize,
+        pos: u32,
+        noise: u32,
+        forks: &mut Vec<ForkRecord>,
+    ) -> Result<i32, String> {
+        if row.is_empty() {
+            return Err("empty logit row".to_owned());
+        }
+        if row.iter().any(|v| !v.is_finite()) {
+            return Err("nonfinite logit row".to_owned());
+        }
+        let dev = dev_params(p, row.len() as u64);
+        if !p.host_picked() && (dev.i[3] & crate::sampler::F_GREEDY) != 0 {
+            let mut best_i = 0usize;
+            let mut best_v = row[0];
+            for (idx, &v) in row.iter().enumerate().skip(1) {
+                if v > best_v {
+                    best_v = v;
+                    best_i = idx;
+                }
+            }
+            let picked = i32::try_from(best_i).map_err(|_| "vocab index overflow".to_owned())?;
+            let at = (pos as usize).checked_sub(prompt).ok_or("a pick inside the prompt")?;
+            let token = Forcing::forced_at(p, at).unwrap_or(picked);
+            if token != picked {
+                forks.push(ForkRecord::of_f32(at, picked, token, row)?);
+            }
+            if let Some(tap) = &p.logprobs {
+                tap.push(tap.read_row_f32(row, &dev, token));
+            }
+            return Ok(token);
+        }
+        let mut bf16: Vec<u16> = row.iter().map(|&v| crate::fp8::f32_to_bf16_rne(v)).collect();
+        self.pick_checked_row(p, &mut bf16, prompt, pos, noise, forks)
+    }
+
     /// A host-picked request's pick proven without its whole row: `prove` gets the ledger
     /// and the position's grammar and returns the token the whole row's pick would take,
     /// or `None` (nothing is committed: read the row and [`Picker::pick_at`] it).
@@ -76,6 +173,25 @@ impl Picker {
         };
         self.commit(params, predicted)?;
         Ok(Some(predicted))
+    }
+
+    /// The token [`Self::pick_checked_row`] takes from the row, from the list of its best scores, where
+    /// [`takes_lists`] holds. `None`: the list does not decide it, and nothing is committed.
+    // TODO(rusty-bends-overhaul): a list and then its row pick one token and commit it once.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn pick_listed(
+        &mut self,
+        p: &GenParams,
+        list: &[u8],
+        vocab: usize,
+        pos: u32,
+        noise: u32,
+    ) -> Result<Option<i32>, String> {
+        if p.host_picked() {
+            return self.pick_proven(p, |counts, gate| listed_pick::of_list(p, vocab, list, counts, gate, pos, noise));
+        }
+        let dev = (p.temperature != 0.0).then(|| dev_params(p, vocab as u64));
+        Ok(direct_row_list::pick(list, vocab, dev.as_ref(), noise)?.map(|t| t as i32))
     }
 
     fn commit(&mut self, params: &GenParams, predicted: i32) -> Result<(), String> {
@@ -352,5 +468,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fp32_pick_preserves_greedy_near_ties_exact_ties_nonfinite_forcing_and_bf16_sampling_penalties() {
+        use crate::fp8::f32_to_bf16_rne;
+        use crate::logprobs::LogprobTap;
+
+        assert_eq!(f32_to_bf16_rne(16.00), f32_to_bf16_rne(16.04));
+
+        // 1. Plain greedy + logprobs resolves BF16-collapsing near-tie in FP32 and reports FP32 logprobs.
+        let tap = LogprobTap::new(3);
+        let p_lp = GenParams { temperature: 0.0, logprobs: Some(tap.clone()), ..GenParams::default() };
+        let mut picker = Picker::begin(&p_lp, 4);
+        let mut forks = Vec::new();
+        let row = [16.00f32, -3.0, 16.04, 1.0];
+        let tok = picker.pick_checked_row_f32(&p_lp, &row, 4, 4, 3, &mut forks).unwrap();
+        assert_eq!(tok, 2);
+        assert!(forks.is_empty());
+        let lp = tap.pop().unwrap();
+        assert_eq!(lp.token, 2);
+        assert_eq!(lp.top[0].0, 2);
+        assert_eq!(lp.top[1].0, 0);
+        assert!(lp.top[0].1 > lp.top[1].1);
+
+        // 2. Exact FP32 tie and -0.0/+0.0 tie keep lowest token ID.
+        let tok_tie = picker.pick_checked_row_f32(&p_lp, &[12.5, 12.5, 1.0], 4, 5, 4, &mut forks).unwrap();
+        assert_eq!(tok_tie, 0);
+        let lp_tie = tap.pop().unwrap();
+        assert_eq!((lp_tie.top[0].0, lp_tie.top[1].0), (0, 1));
+        assert!((lp_tie.top[0].1 - lp_tie.top[1].1).abs() < 1e-12);
+        let tok_zero = picker.pick_checked_row_f32(&p_lp, &[-1.0, -0.0, 0.0], 4, 6, 5, &mut forks).unwrap();
+        assert_eq!(tok_zero, 1);
+
+        // 3. Nonfinite (NaN, +Inf, -Inf) and empty rows fail closed.
+        for bad in [&[][..], &[1.0, f32::NAN], &[1.0, f32::INFINITY], &[1.0, f32::NEG_INFINITY]] {
+            assert!(picker.pick_checked_row_f32(&p_lp, bad, 4, 7, 6, &mut forks).is_err());
+        }
+
+        // 4. Forced tokens record exact FP32 logits on fork and no fork when matching FP32 argmax.
+        let p_force = GenParams {
+            temperature: 0.0,
+            force_tokens: Some(vec![2, 0]),
+            ..GenParams::default()
+        };
+        let mut pf = Picker::begin(&p_force, 4);
+        let mut ff = Vec::new();
+        assert_eq!(pf.pick_checked_row_f32(&p_force, &row, 4, 4, 3, &mut ff).unwrap(), 2);
+        assert!(ff.is_empty(), "forcing the FP32 winner must not record a fork");
+        assert_eq!(pf.pick_checked_row_f32(&p_force, &row, 4, 5, 4, &mut ff).unwrap(), 0);
+        assert_eq!(ff.len(), 1);
+        assert_eq!((ff[0].engine_token, ff[0].forced_token), (2, 0));
+        assert_eq!((ff[0].engine_logit, ff[0].forced_logit), (16.04, 16.00));
+
+        // 5. Seeded sampling (temperature > 0) stays bit-identical to BF16 pick_checked_row.
+        let p_samp = GenParams { temperature: 0.9, top_p: 0.95, seed: 42, ..GenParams::default() };
+        let mut pa = Picker::begin(&p_samp, 4);
+        let mut pb = Picker::begin(&p_samp, 4);
+        let srow = [2.11f32, 2.13, 1.87, -0.33, 2.09, 0.5];
+        let sbf16: Vec<u16> = srow.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        for step in 0..8u32 {
+            let ta = pa.pick_checked_row_f32(&p_samp, &srow, 4, 4 + step, 3 + step, &mut Vec::new()).unwrap();
+            let tb = pb.pick_checked_row(&p_samp, &mut sbf16.clone(), 4, 4 + step, 3 + step, &mut Vec::new()).unwrap();
+            assert_eq!(ta, tb, "seeded sampling step {step} must remain identical to BF16 path");
+        }
+
+        // 6. Penalties/logit_bias (host_picked) preserve existing BF16 semantics identically.
+        let p_pen = request();
+        let mut pp_f32 = Picker::begin(&p_pen, 4);
+        let mut pp_bf16 = Picker::begin(&p_pen, 4);
+        let prow = [16.04f32, 16.00, 16.02];
+        let mut pbf16: Vec<u16> = prow.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        assert_eq!(
+            pp_f32.pick_checked_row_f32(&p_pen, &prow, 4, 4, 3, &mut Vec::new()).unwrap(),
+            pp_bf16.pick_checked_row(&p_pen, &mut pbf16, 4, 4, 3, &mut Vec::new()).unwrap(),
+        );
     }
 }

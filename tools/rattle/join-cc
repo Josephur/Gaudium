@@ -1,0 +1,21 @@
+#!/bin/bash
+# The linker behind tools/rattle/cargo: links as cc does, then joins the Rattle library to a program that calls it.
+# join-cc --again PROGRAM: joins once more after a change of the library alone.
+set -euo pipefail
+# Room for the tables of generic code, one for each type it is used with: our crate fills 8 KB. It counts as data of
+# every process, also of a video decoder with its limit of 256 MB and its pictures, which the default uses up alone.
+tables=$((4 << 20))
+join() {
+  # shellcheck disable=SC2086
+  "$RATTLE_COMPILER" link --unproved --table-space "$tables" --crate-name gaudium_rt --image "$1" --output "$2.joined" $RATTLE_OBJECTS && mv -f "$2.joined" "$2"
+}
+if [ "${1:-}" = --again ]; then join "$2.unjoined" "$2"; exit; fi
+cc "$@"
+# a long command line comes in a file
+said="$*"; case ${1:-} in @*) said=$(tr '\n' ' ' < "${1#@}" | tr -d '"') ;; esac
+[[ $said == *libgaudium_rattle-* ]] || exit 0
+[[ $said =~ (^| )-o\ ([^ ]+) ]] || exit 0; out=${BASH_REMATCH[2]}
+# a program that calls none of it has no such section
+LC_ALL=C grep -aqF .rattle.imports "$out" || exit 0
+mv -f "$out" "$out.unjoined"; join "$out.unjoined" "$out"
+echo "$out" >> "$GAUDIUM_RATTLE_OUT/programs"

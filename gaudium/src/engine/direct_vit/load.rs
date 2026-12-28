@@ -25,6 +25,9 @@ pub(crate) struct LayerWeights {
     pub(crate) norm2: Norm,
     pub(crate) up: Projection,
     pub(crate) down: Projection,
+    /// Gate projection of a [`super::Form::PreRmsSwiGlu`] SwiGLU layer (`None` for `PreNorm` and
+    /// `Sandwich`, which carries its gate in `sandwich`).
+    pub(crate) gate: Option<Projection>,
     /// Of a layer of [`super::Form::Sandwich`].
     pub(crate) sandwich: Option<SandwichWeights>,
 }

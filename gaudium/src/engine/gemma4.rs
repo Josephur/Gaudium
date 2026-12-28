@@ -986,7 +986,7 @@ fn append_g4_layer(
     out
 }
 
-pub(super) use crate::engine::qwen3::spec::dspine::split_groups;
+pub(super) use crate::engine::shared::drafts::dspine::split_groups;
 
 /// Splits `x {d, b}` along axis 1 into `b` intermediate columns `{d, 1}`.
 pub(super) fn split_cols(
@@ -3661,7 +3661,7 @@ impl Gemma4Engine {
     }
 
     /// The speculative runtime this engine was loaded with (`None`: a `K = 0` engine).
-    pub fn spec_info(&self) -> Option<super::qwen3::spec::readout::SpecInfo> {
+    pub fn spec_info(&self) -> Option<crate::engine::shared::spec::SpecInfo> {
         Some(self.specrt.as_ref()?.cfg().info())
     }
 
@@ -5195,13 +5195,13 @@ pub(crate) mod tests {
     fn single_lane_graphs_keep_the_caches_they_write() {
         let d = G4Dims::from_spec(&e2b(), 256, G4NormMode::Row).unwrap();
         let step = build_step_graph(&d, 8192, 2, &[]);
-        assert!(crate::engine::qwen3::spec::dspine::tests::assert_partial_caches_kept(&step) > 0);
+        assert!(crate::engine::shared::drafts::dspine::tests::assert_partial_caches_kept(&step) > 0);
         assert!(step.persistent_reuse_off());
         let samp = build_step_samp_graph(&d, 8192, 2, &[]);
-        assert!(crate::engine::qwen3::spec::dspine::tests::assert_partial_caches_kept(&samp) > 0);
+        assert!(crate::engine::shared::drafts::dspine::tests::assert_partial_caches_kept(&samp) > 0);
         for kind in d.kinds() {
             let gb = build_layer_graph(&d, kind, 256, 8192, 2, &[]);
-            crate::engine::qwen3::spec::dspine::tests::assert_partial_caches_kept(&gb);
+            crate::engine::shared::drafts::dspine::tests::assert_partial_caches_kept(&gb);
         }
     }
 

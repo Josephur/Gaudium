@@ -18,21 +18,26 @@ void main(tensor x, tensor y, tensor g1, tensor g2, tensor xo, tensor h, int eps
     const int5 isz = get_index_space_size();
     const int N = get_dim_size(x, 1), C = get_dim_size(x, 0);
     const float eps = *(float*)&eps_bits, invc = 1.0f / (float)C;
+    if (N <= 0) return;
     LANE_PATTERNS
     PAIR_PATTERNS
     CLIP_BOUNDS(y, at)
     CLIP_BOUNDS(h, at + 1)
     for (int n = idx[0]; n < idx[0] + isz[0]; ++n) {
         float64 a0 = 0.f, a1 = 0.f;
-        for (int k = 0; k < C; k += 128) {
-            float128 d = LD_SUM(((int5){k, rows ? n : 0, 0, 0, 0}), y, rows);
+#pragma unroll 4
+        for (int block = 0; block < C / 128; ++block) {
+            const int k = block * 128;
+            float128 d = LD_RESIDUAL(k, n, y, rows);
             d.v1 = CLIP_TO(y, d.v1); d.v2 = CLIP_TO(y, d.v2);
             X[k >> 6] = d.v1; X[(k >> 6) + 1] = d.v2;
             a0 = a0 + d.v1 * d.v1; a1 = a1 + d.v2 * d.v2;
         }
         const float64 s = RSQRT(REDUCE_ADD(a0 + a1) * invc + eps);
         a0 = 0.f; a1 = 0.f;
-        for (int k = 0; k < C; k += 128) {
+#pragma unroll 4
+        for (int block = 0; block < C / 128; ++block) {
+            const int k = block * 128;
             const int5 c0 = {k, n, 0, 0, 0}, c1 = {k + 64, n, 0, 0, 0}, w0 = {k, 0, 0, 0, 0}, w1 = {k + 64, 0, 0, 0, 0};
             const float64 u = v_f32_ld_tnsr_b(c0, x) + X[k >> 6] * s * v_f32_ld_tnsr_b(w0, g1);
             const float64 w = v_f32_ld_tnsr_b(c1, x) + X[(k >> 6) + 1] * s * v_f32_ld_tnsr_b(w1, g1);
@@ -42,7 +47,9 @@ void main(tensor x, tensor y, tensor g1, tensor g2, tensor xo, tensor h, int eps
             a0 = a0 + u * u; a1 = a1 + w * w;
         }
         const float64 t = RSQRT(REDUCE_ADD(a0 + a1) * invc + eps);
-        for (int k = 0; k < C; k += 128) {
+#pragma unroll 4
+        for (int block = 0; block < C / 128; ++block) {
+            const int k = block * 128;
             float128 o;
             o.v1 = X[k >> 6] * t * v_f32_ld_tnsr_b(((int5){k, 0, 0, 0, 0}), g2);
             o.v2 = X[(k >> 6) + 1] * t * v_f32_ld_tnsr_b(((int5){k + 64, 0, 0, 0, 0}), g2);

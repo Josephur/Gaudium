@@ -16,7 +16,7 @@ use crate::engine::direct_host::SavedRows;
 use crate::engine::direct_lanes::LaneKeep;
 use crate::engine::direct_prefix::{self, Rows};
 use crate::engine::direct_state::{FileKey, PromptState};
-use crate::engine::qwen3::park_tier::ParkPlan;
+use crate::engine::shared::park::ParkPlan;
 use crate::engine::EngineConfig;
 use g2cf_exec::arena::Span;
 

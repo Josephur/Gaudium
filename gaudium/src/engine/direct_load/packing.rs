@@ -127,6 +127,69 @@ pub(crate) fn in_memory(all: impl IntoIterator<Item = [u64; 2]>, threads: usize)
     total.min(largest + second + under_way(threads)) + making + sending(threads)
 }
 
+/// Fair thread count for one loader when `world_size` parallel card loaders share the host with
+/// other jobs. Honors `GAUDIUM_LOAD_THREADS` when explicitly set; otherwise caps each loader at
+/// a fair share of its allowed CPUs (at most 12 threads/card, e.g. 48/160 total across 4 cards).
+/// When the process is already restricted by a cgroup/cpuset to a small fraction of the machine
+/// (e.g. a per-card slice), avoids dividing that private slice a second time by `world_size`.
+pub(crate) fn fair_threads_for_stages(world_size: usize) -> std::result::Result<usize, String> {
+    match std::env::var(ENV) {
+        Ok(v) => parse(ENV, &v),
+        Err(_) => {
+            let avail = thread::available_parallelism().map_or(8, |n| n.get());
+            let host = host_cpu_count().unwrap_or(avail).max(avail);
+            Ok(fair_thread_budget_with_host(avail, host, world_size))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn host_cpu_count() -> Option<usize> {
+    // SAFETY: `sysconf(_SC_NPROCESSORS_CONF)` is thread-safe and reads OS CPU topology.
+    let n = unsafe { libc_sysconf(SC_NPROCESSORS_CONF) };
+    usize::try_from(n).ok().filter(|&v| v > 0)
+}
+
+#[cfg(not(unix))]
+fn host_cpu_count() -> Option<usize> {
+    None
+}
+
+#[cfg(unix)]
+const SC_NPROCESSORS_CONF: i32 = 83;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "sysconf"]
+    fn libc_sysconf(name: i32) -> std::ffi::c_long;
+}
+
+/// Pure thread budget helper for [`fair_threads_for_stages`] when all stages share `avail_cpus`.
+// TODO(rusty-bends-overhaul): `1 <= fair_thread_budget(avail, stages) <= 12` and
+// `stages * fair_thread_budget(avail, stages) <= max(avail, stages)`.
+pub(crate) fn fair_thread_budget(avail_cpus: usize, world_size: usize) -> usize {
+    fair_thread_budget_with_host(avail_cpus, avail_cpus, world_size)
+}
+
+/// Pure thread budget helper distinguishing a full-host cpuset (`avail == host`) from a pre-sliced
+/// per-card cpuset (`avail * stages <= host`).
+pub(crate) fn fair_thread_budget_with_host(
+    avail_cpus: usize,
+    host_cpus: usize,
+    world_size: usize,
+) -> usize {
+    let avail = avail_cpus.max(1);
+    let host = host_cpus.max(avail);
+    let stages = world_size.max(1);
+    // If this process is already confined to a slice <= host / stages (e.g. 20 of 160 CPUs per card),
+    // treat `avail` as this stage's own share rather than dividing by `stages` twice.
+    if stages > 1 && avail.saturating_mul(stages) <= host {
+        (avail * 3 / 4).clamp(1, 12)
+    } else {
+        (avail / (stages * 2)).clamp(1, 12)
+    }
+}
+
 /// Threads that make weights: the number asked for, else one less than the cores this process may
 /// use, as one thread sends.
 fn threads() -> std::result::Result<usize, String> {
@@ -576,10 +639,21 @@ impl Sink for Transfers<'_> {
 impl Card<'_> {
     /// Uploads the weights `produce` names. The first and the last line of each are read back.
     pub(crate) fn load<R: Send>(self, produce: impl FnOnce(&Link) -> Result<R> + Send) -> Result<R> {
+        let threads = threads()?;
+        self.load_with_threads(threads, produce).map(|(made, _)| made)
+    }
+
+    /// Uploads the weights `produce` names using an explicit `threads` packing worker count,
+    /// returning the producer's result and transfer timing breakdown.
+    pub(crate) fn load_with_threads<R: Send>(
+        self,
+        threads: usize,
+        produce: impl FnOnce(&Link) -> Result<R> + Send,
+    ) -> Result<(R, Times)> {
         if let Some(lease) = self.lease {
             lease.verify()?;
         }
-        let threads = threads()?;
+        let threads = threads.max(1);
         let free = self.session.upload_space()?;
         let (buffers, count) = buffers(threads, free, |n| Ok(self.session.upload_buffers(n, PINNED as u64)?.into_iter().map(Buffer::Pinned).collect()));
         // (a session that is no longer usable ends the load here)
@@ -596,7 +670,7 @@ impl Card<'_> {
             t.waited.as_secs_f64(),
             t.threads
         );
-        Ok(made)
+        Ok((made, t))
     }
 }
 
@@ -819,5 +893,18 @@ mod tests {
         }
         assert_eq!(parse(FLAG, "12"), Ok(12));
         assert!((1..=MAX_THREADS).contains(&threads().unwrap()));
+    }
+
+    #[test]
+    fn fair_thread_budget_shares_host_across_stages() {
+        assert_eq!(fair_thread_budget(160, 4), 12); // 48 / 160 across 4 cards
+        assert_eq!(fair_thread_budget(160, 1), 12);
+        assert_eq!(fair_thread_budget(24, 1), 12);
+        assert_eq!(fair_thread_budget(24, 4), 3); // 12 / 24 across 4 cards
+        assert_eq!(fair_thread_budget(8, 4), 1);
+        assert_eq!(fair_thread_budget(1, 4), 1);
+        // Per-card cgroup/cpuset (20 of 160 host CPUs per worker): do not divide twice by 4.
+        assert_eq!(fair_thread_budget_with_host(20, 160, 4), 12);
+        assert_eq!(fair_thread_budget_with_host(12, 160, 4), 9);
     }
 }

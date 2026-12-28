@@ -413,7 +413,7 @@ clears its lane's rule state.
 **The control table.** Two slots of doses (one signed fixed-point word per lane, 256 = 1.0, up to 16 lanes).
 The core writes the slot that is not live, then makes it live with one store of the word `LIVE` and counts an
 epoch; a reader takes `LIVE`, then that slot, and never sees a slot half written. The engine mirrors every
-rule step on its own integer model of the firmware (`src/nic/twin.rs`) and compares the doses and counts the
+rule step on its own integer model of the firmware (`card/src/nic/twin.rs`) and compares the doses and counts the
 core returns with it; a disagreement is logged. The table is the core's own record of its per-token rule; the
 projection kernel reads the engine's dose cell, not the table.
 
@@ -970,7 +970,7 @@ refusal and judge rates, which still count every reply that has text.
   lane's rows are bit for bit those of a pass at its own dose alone.
 - The firmware's patcher role in both emulators (`firmware/nic-core/check/scenario_patcher.txt`: every
   reading, rule step, table word and refusal, against an integer model written independently of the image).
-- The engine's own integer model against the same scenario, the rule and the table (`src/nic/twin.rs`), the
+- The engine's own integer model against the same scenario, the rule and the table (`card/src/nic/twin.rs`), the
   patch file and the control (`src/steer/`), the worker (`src/nic/steer.rs`), the Gemma 4 graphs, the
   direction's layout and the request's dose, a cell per lane and a batched step that binds each slot's
   (`src/engine/gemma4_steer.rs`, `src/engine/gemma4_lanes.rs`), the shared tap layer's plan and

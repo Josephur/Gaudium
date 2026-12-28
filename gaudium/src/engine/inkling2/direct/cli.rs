@@ -5,11 +5,12 @@
 //! unless both write the same tokens; `--draft-k` names the draft counts a step may take.
 
 use super::draft;
-use super::runtime::{check_host, checkpoint, describe, experts, weights, Engine, Options};
+use super::runtime::{check_host, describe, experts, weights, Engine, Options};
 use crate::engine::direct_close::Left;
 use crate::engine::direct_owner::command::{batch::{Batch, check_room}, Replies};
-use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
-use crate::engine::{qwen3::samp_rt::dev_params, GenReport};
+use crate::engine::shared::spec::{SpecConfig, SpecMethod};
+use crate::engine::GenReport;
+use crate::engine::shared::sampling::dev_params;
 use crate::live_profile::{during, Phase};
 use crate::logprobs::row_logprobs_u16;
 use std::path::PathBuf;
@@ -98,9 +99,9 @@ fn run(args: &[String]) -> Result<(), String> {
             p.max_ctx, p.serving_bytes()?, p.weights, p.kv, p.rings, p.acts, p.scratch, p.tile, p.code
         );
         let t = Instant::now();
-        let store = checkpoint(&o.model_dir)?;
-        let source = crate::engine::inkling2::packer::StSource::new(&store);
-        let mut w = weights(&o.model_dir, &source, &m, &mut |_, _, _| Ok(()))?;
+        let files = m.files.as_ref().ok_or("a plan without its weight files")?;
+        let source = crate::engine::inkling2::packer::StSource::new(&files.model);
+        let mut w = weights(files, &source, &m, &mut |_, _, _| Ok(()))?;
         for layer in 0..m.d.n_layers {
             w.expert(&experts(&source, &m, layer)?.1);
         }

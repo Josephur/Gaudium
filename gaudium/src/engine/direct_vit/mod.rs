@@ -40,7 +40,7 @@ use g2cf_exec::{
 };
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix};
 use load::{PAIR_ATTENDED, PAIR_DOWN, PAIR_GATE, PAIR_JOINED};
-use kernels::{BOUNDS, GELU, HEADS, JOIN, LANES, PAIR_LANES, RESIDUAL, SOFTMAX};
+use kernels::{ADAPTER_ACT, BOUNDS, GELU, HEADS, JOIN, LANES, PAIR_LANES, RESIDUAL, SOFTMAX};
 use plan::{Activation, AdapterSet, Layout, Rows, SCORE_SLOTS};
 use crate::vision::PreparedImage;
 use std::{path::Path, sync::Arc};
@@ -350,6 +350,9 @@ impl DirectVit {
             if w.sandwich.is_some() != (t.form == Form::Sandwich) {
                 return Err("vision layer weights do not match their form".into());
             }
+            if w.gate.is_some() != (t.form == Form::PreRmsSwiGlu) {
+                return Err("vision layer gate weight does not match its form".into());
+            }
             self.put_norm(session, before, &w.norm1)?;
             before = &to.next;
             let bounds = w.sandwich.as_ref().and_then(|s| s.bounds);
@@ -376,10 +379,11 @@ impl DirectVit {
             let [out, down] = w.sandwich.as_ref().map_or([&w.out.bias, &w.down.bias], |s| [&s.attended, &s.down]);
             self.put(session, to.out.1, &load::lane_bytes(out, t.width)?)?;
             self.put(session, to.down.1, &load::lane_bytes(down, t.width)?)?;
-            match (to.act, &w.sandwich) {
-                (Activation::Bias(to), _) => self.put(session, to, &load::lane_bytes(&w.up.bias, t.inner())?)?,
-                (Activation::Gate(to), Some(s)) => self.put(session, to, &load::stored(&s.gate, [t.width, t.inner()])?)?,
-                (Activation::Gate(_), None) => return Err("a gated vision layer without its gate".into()),
+            match (to.act, &w.sandwich, &w.gate) {
+                (Activation::Bias(to), _, _) => self.put(session, to, &load::lane_bytes(&w.up.bias, t.inner())?)?,
+                (Activation::Gate(to), Some(s), None) => self.put(session, to, &load::stored(&s.gate, [t.width, t.inner()])?)?,
+                (Activation::Gate(to), None, Some(g)) => self.put(session, to, &load::stored(g, [t.width, t.inner()])?)?,
+                (Activation::Gate(_), _, _) => return Err("a gated vision layer without its gate".into()),
             }
         }
         if let Some(table) = table {
@@ -603,7 +607,7 @@ impl DirectVit {
         let (t, layout, used) = (&size.tower, &size.layout, u32::try_from(used(places))?);
         let width = t.width as usize;
         let parts = |each: usize| -> Vec<_> { places.iter().map(|p| p.start * width * each..p.end * width * each).collect() };
-        if t.form == Form::PreNorm && !raw && t.last_norm {
+        if matches!(t.form, Form::PreNorm | Form::PreRmsSwiGlu) && !raw && t.last_norm {
             return self.read(session, rows_of(layout.h, t.width, 2, 0, used)?, &parts(1), u16::from_le_bytes);
         }
         let all = self.read(session, rows_of(layout.stream, t.width, 4, 0, used)?, &parts(2), u16::from_le_bytes)?;
@@ -637,6 +641,100 @@ impl DirectVit {
         let parts: Vec<_> = tokens.iter().map(&mut part).collect();
         self.read(session, rows_of(layout.adapter[last].out, outputs, 4, 0, n as u32)?, &parts, f32::from_le_bytes)
     }
+
+    /// Times every phase of one single-image encode (unstreamed per-part breakdown plus normal
+    /// streamed end-to-end time) for performance analysis.
+    #[cfg(test)]
+    pub(crate) fn profile_one(
+        &self,
+        session: &mut DagSession,
+        patches: &Patches,
+        merge: impl Fn(&[u16]) -> Vec<u16>,
+    ) -> Result<EncodeProfile> {
+        use std::time::Instant;
+        let n = patches.windows.iter().sum::<usize>();
+        let size = self.size(n)?;
+        let slots = size.tower.slots;
+
+        let t_enter = Instant::now();
+        let ready = [Ready::new(&self.tower, patches)?];
+        let places = self.enter(session, &ready)?;
+        let enter_ms = t_enter.elapsed().as_secs_f64() * 1e3;
+
+        // First measure normal streamed layer pass (exact production path).
+        let t_stream = Instant::now();
+        self.layers(session, used(&places), 0..self.tower.layers())?;
+        let layers_streamed_ms = t_stream.elapsed().as_secs_f64() * 1e3;
+
+        // Then time each sub-program isolated across all layers (re-running from `enter`).
+        let _ = self.enter(session, &ready)?;
+        let t_s = Instant::now();
+        run_drained(session, &[&size.start])?;
+        let start_ms = t_s.elapsed().as_secs_f64() * 1e3;
+        let (mut fetch_ms, mut proj_ms, mut attn_ms, mut finish_ms) = (0.0, 0.0, 0.0, 0.0);
+        for fetch in &self.fetch {
+            let t0 = Instant::now();
+            run_drained(session, &[fetch])?;
+            fetch_ms += t0.elapsed().as_secs_f64() * 1e3;
+
+            let t1 = Instant::now();
+            run_drained(session, &[&size.layer[0]])?;
+            proj_ms += t1.elapsed().as_secs_f64() * 1e3;
+
+            let t2 = Instant::now();
+            run_drained(session, &[&size.layer[1]])?;
+            attn_ms += t2.elapsed().as_secs_f64() * 1e3;
+
+            let t3 = Instant::now();
+            run_drained(session, &[&size.layer[2]])?;
+            finish_ms += t3.elapsed().as_secs_f64() * 1e3;
+        }
+
+        let t_leave = Instant::now();
+        let rows = self.leave(session, &places, false)?;
+        let leave_ms = t_leave.elapsed().as_secs_f64() * 1e3;
+
+        let t_merge = Instant::now();
+        let merged = [merge(&rows[0])];
+        let merge_ms = t_merge.elapsed().as_secs_f64() * 1e3;
+
+        let t_adapt = Instant::now();
+        let _ = self.adapt(session, 0, &merged, &[n / self.tower.merge as usize])?;
+        let adapt_ms = t_adapt.elapsed().as_secs_f64() * 1e3;
+
+        Ok(EncodeProfile {
+            patches: n,
+            slots,
+            enter_ms,
+            layers_streamed_ms,
+            start_ms,
+            fetch_ms,
+            proj_ms,
+            attn_ms,
+            finish_ms,
+            leave_ms,
+            merge_ms,
+            adapt_ms,
+        })
+    }
+}
+
+/// Per-phase millisecond breakdown of one vision run (`DirectVit::profile_one`).
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct EncodeProfile {
+    pub(crate) patches: usize,
+    pub(crate) slots: u32,
+    pub(crate) enter_ms: f64,
+    pub(crate) layers_streamed_ms: f64,
+    pub(crate) start_ms: f64,
+    pub(crate) fetch_ms: f64,
+    pub(crate) proj_ms: f64,
+    pub(crate) attn_ms: f64,
+    pub(crate) finish_ms: f64,
+    pub(crate) leave_ms: f64,
+    pub(crate) merge_ms: f64,
+    pub(crate) adapt_ms: f64,
 }
 
 /// Gives `run` every item of `items` in order, with what `make` makes of it. While `run` has one, a thread
@@ -731,7 +829,10 @@ fn residual(
 ) -> Result<()> {
     let (c, n) = (t.width, t.slots);
     let (rows, halves, row) = ([c, n], [c, 2 * n], [c]);
-    let mut views: Vec<(Span, &[u32])> = vec![(x, &rows), (y, if parts == 0 { &row } else { &halves }), (beside, &row)];
+    let mut views: Vec<(Span, &[u32])> = vec![(x, &rows), (y, if parts == 0 { &row } else { &halves })];
+    if t.form != Form::PreRmsSwiGlu {
+        views.push((beside, &row));
+    }
     views.extend(norm.iter().map(|&s| (s, &row[..])));
     views.extend(clip.views());
     let reads: Vec<Span> = views.iter().map(|v| v.0).collect();
@@ -781,7 +882,7 @@ fn project_rows(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Resul
         // (the softmax keeps the keys of 128 rows in the lane order of its weights, and so do the values)
         let part = j as u32;
         let (width, scalars) = match t.form {
-            Form::PreNorm => (wide, vec![if j == 0 { elements.sqrt().recip() } else { 1f32 }.to_bits(), part]),
+            Form::PreNorm | Form::PreRmsSwiGlu => (wide, vec![if j == 0 { elements.sqrt().recip() } else { 1f32 }.to_bits(), part]),
             Form::Sandwich => (LANES, vec![elements.recip().to_bits(), t.eps.to_bits(), part]),
         };
         let clip = Clip(l.live.bounds, part);
@@ -884,10 +985,36 @@ fn finish_rows(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout) -> Result
 
 fn adapter(b: &Bind<'_, '_>, g: &mut Graph, t: &Tower, l: &Layout, merged: Span) -> Result<()> {
     let mut from = merged;
+    let last_step = l.adapter.len().saturating_sub(1);
+    let act_start = last_step.saturating_sub(t.activations);
     for (i, step) in l.adapter.iter().enumerate() {
         let [inputs, outputs] = t.adapter_step(i);
         project(g, [t.tokens(), inputs, outputs], from, step.weight, step.out)?;
-        if i < t.activations {
+        if t.form == Form::PreRmsSwiGlu {
+            if i < last_step {
+                let mode: u32 = if i < act_start {
+                    0
+                } else if t.adapter_tanh {
+                    1
+                } else {
+                    2
+                };
+                let op = b.launch(
+                    ADAPTER_ACT,
+                    &[
+                        (step.out, &[outputs, t.tokens()]),
+                        (step.bias, &[outputs]),
+                        (step.active, &[outputs, t.tokens()]),
+                    ],
+                    &[0, mode],
+                    space([outputs / LANES, t.tokens()], [outputs / LANES, t.tokens().div_ceil(CORES)]),
+                )?;
+                g.push(op, &[step.out, step.bias], &[step.active]);
+                from = step.active;
+            } else {
+                from = step.out;
+            }
+        } else if i < t.activations {
             gelu(b, g, t.adapter_tanh, [outputs, t.tokens()], false, [step.out, step.bias, step.active])?;
             from = step.active;
         } else {

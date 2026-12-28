@@ -14,6 +14,7 @@ void main(tensor table, tensor ids, tensor out)
         const int tok = s_i32_ld_g((__global__ int*)gen_addr(((int5){t, 0, 0, 0, 0}), ids));
         const int valid = ((unsigned)tok < V) ? 1 : 0;
         const int row = valid ? tok : 0;
+        #pragma unroll 8
         for (int k = 0; k < C; k += 128) {
             const bfloat128 xb = valid ? v_bf16_ld_tnsr_b(((int5){k, row, 0, 0, 0}), table) : (bfloat128)0;
             v_bf16_st_tnsr(((int5){k, t, 0, 0, 0}), out, xb);

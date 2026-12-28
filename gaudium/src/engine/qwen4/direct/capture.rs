@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn only_live_single_lane_bf16_decode_can_capture() {
-        use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+        use crate::engine::shared::spec::{SpecConfig, SpecMethod};
         let mut cfg = EngineConfig::new(PathBuf::new(), PathBuf::new());
         let mut spec = spec_35b();
         assert!(Capture::supported(&cfg, &spec, true, Q4Run::Load));

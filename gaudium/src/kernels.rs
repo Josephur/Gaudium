@@ -432,7 +432,7 @@ pub const STEER_GLUE: &str = "libgaudium_sr.so";
 pub const STEER_ELF: &str = "GAUDIUM_STEER_ELF";
 
 /// Glue plugin of the Wave MME routed-MoE kernels (`kernels/glue/mme_glue.cpp`).
-pub const MME_GLUE: &str = "libgaudium_mme.so";
+pub use crate::mme::layout::MME_GLUE;
 
 /// Resolved kernel & glue environment for a Gaudium run.
 #[derive(Debug, Clone)]

@@ -1,0 +1,393 @@
+//! MP4 / ISOBMFF box header scanner, track orientation (`tkhd`), media header (`mdhd`),
+//! video sample description (`stsd`), and H.264/HEVC codec configuration (`avcC`/`hvcC`)
+//! parsers in `#![never_panics]` Rattle.
+#![dialect(Rust)]
+
+use super::{
+    err_info, read_u16_be, read_u32_be, read_u64_be, ParamSpan, Span, VideoTrackInfo, CODEC_H264,
+    CODEC_HEVC, CODEC_VP9, ERR_INVALID_BOX_SIZE, ERR_MP4_AVCC_MISSING_PPS,
+    ERR_MP4_AVCC_PPS_EXCEEDS, ERR_MP4_AVCC_PPS_LEN, ERR_MP4_AVCC_SHORT, ERR_MP4_AVCC_SPS_EXCEEDS,
+    ERR_MP4_AVCC_SPS_LEN, ERR_MP4_HVCC_ARRAY_CNT, ERR_MP4_HVCC_ARRAY_HDR,
+    ERR_MP4_HVCC_NALU_EXCEEDS, ERR_MP4_HVCC_NALU_LEN, ERR_MP4_HVCC_SHORT, ERR_MP4_MDHD_BAD_VER,
+    ERR_MP4_MDHD_MISSING_VER, ERR_MP4_MDHD_V0_TRUNC, ERR_MP4_MDHD_V1_TRUNC, ERR_MP4_MISSING_AVCC,
+    ERR_MP4_MISSING_HVCC, ERR_MP4_STSD_NO_ENTRY, ERR_MP4_STSD_TRUNC, ERR_MP4_STSD_ZERO,
+    ERR_MP4_VISUAL_ENTRY_TRUNC, ERR_TRUNCATED_BOX, ERR_UNSUPPORTED_CODEC, PARAM_PPS, PARAM_SPS,
+    PARAM_VPS,
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct BoxSpan {
+    pub(super) kind: [u8; 4],
+    pub(super) payload_start: usize,
+    pub(super) payload_end: usize,
+    pub(super) box_end: usize,
+}
+
+#[inline(always)]
+pub(super) fn trunc_box(kind: [u8; 4], offset: usize) -> VideoTrackInfo {
+    let mut info = err_info(ERR_TRUNCATED_BOX);
+    info.err_kind = kind;
+    info.err_offset = offset;
+    info
+}
+
+#[inline(always)]
+pub(super) fn invalid_box_size(kind: [u8; 4], offset: usize, size: u64) -> VideoTrackInfo {
+    let mut info = err_info(ERR_INVALID_BOX_SIZE);
+    info.err_kind = kind;
+    info.err_offset = offset;
+    info.err_size = size;
+    info
+}
+
+/// Parses one MP4 box starting at `pos` inside container `c_start..c_end` of `file`.
+/// Errors report container-relative offset `pos - c_start` (matching `iter_boxes(..., 0)`).
+pub(super) fn next_box(file: &[u8], c_start: usize, c_end: usize, pos: usize) -> Result<BoxSpan, VideoTrackInfo> {
+    let rel = pos.saturating_sub(c_start);
+    if c_end > file.len() || pos >= c_end || c_end - pos < 8 {
+        return Err(trunc_box(*b"????", rel));
+    }
+    let size32 = u32::from_be_bytes([file[pos], file[pos + 1], file[pos + 2], file[pos + 3]]);
+    let kind = [file[pos + 4], file[pos + 5], file[pos + 6], file[pos + 7]];
+    let (hdr_len, box_len) = if size32 == 0 {
+        (8usize, c_end - pos)
+    } else if size32 == 1 {
+        if c_end - pos < 16 {
+            return Err(trunc_box(kind, rel));
+        }
+        let Some(large) = read_u64_be(file, pos + 8) else {
+            return Err(trunc_box(kind, rel));
+        };
+        if large < 16 {
+            return Err(invalid_box_size(kind, rel, large));
+        }
+        if large > usize::MAX as u64 {
+            return Err(invalid_box_size(kind, rel, large));
+        }
+        (16usize, large as usize)
+    } else if size32 < 8 {
+        return Err(invalid_box_size(kind, rel, size32 as u64));
+    } else {
+        (8usize, size32 as usize)
+    };
+    if box_len > c_end - pos || hdr_len > box_len {
+        return Err(trunc_box(kind, rel));
+    }
+    let end = pos + box_len;
+    Ok(BoxSpan { kind, payload_start: pos + hdr_len, payload_end: end, box_end: end })
+}
+
+/// Validates every sibling box in `c_start..c_end`, matching `iter_boxes` error order, and
+/// returns the first box matching `target` (if any).
+pub(super) fn find_first_box_validated(
+    file: &[u8],
+    c_start: usize,
+    c_end: usize,
+    target: [u8; 4],
+) -> Result<Option<Span>, VideoTrackInfo> {
+    if c_end > file.len() || c_start > c_end {
+        return Ok(None);
+    }
+    let mut found: Option<Span> = None;
+    let mut pos = c_start;
+    while pos < c_end {
+        let bx = next_box(file, c_start, c_end, pos)?;
+        if found.is_none() && bx.kind == target {
+            found = Some(Span { offset: bx.payload_start, len: bx.payload_end.saturating_sub(bx.payload_start) });
+        }
+        if bx.box_end <= pos {
+            return Err(trunc_box(bx.kind, pos.saturating_sub(c_start)));
+        }
+        pos = bx.box_end;
+    }
+    Ok(found)
+}
+
+/// Validates every sibling box in `c_start..c_end` without allocating.
+pub(super) fn validate_container(file: &[u8], c_start: usize, c_end: usize) -> Result<(), VideoTrackInfo> {
+    if c_end > file.len() || c_start > c_end {
+        return Ok(());
+    }
+    let mut pos = c_start;
+    while pos < c_end {
+        let bx = next_box(file, c_start, c_end, pos)?;
+        if bx.box_end <= pos {
+            return Err(trunc_box(bx.kind, pos.saturating_sub(c_start)));
+        }
+        pos = bx.box_end;
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn signum_i32(v: i32) -> i32 {
+    if v < 0 { -1 } else if v > 0 { 1 } else { 0 }
+}
+
+/// EXIF orientation (`1..=8`) from the 2x2 submatrix of a `tkhd` track header box.
+pub(super) fn parse_orientation(file: &[u8], start: usize, len: usize) -> u8 {
+    if start > file.len() || len > file.len() - start || len == 0 {
+        return 1;
+    }
+    let at = if file[start] == 1 { 52usize } else { 40usize };
+    if len < at + 20 {
+        return 1;
+    }
+    let (Some(a), Some(b), Some(c), Some(d)) = (
+        read_u32_be(file, start + at),
+        read_u32_be(file, start + at + 4),
+        read_u32_be(file, start + at + 12),
+        read_u32_be(file, start + at + 16),
+    ) else {
+        return 1;
+    };
+    match (signum_i32(a as i32), signum_i32(b as i32), signum_i32(c as i32), signum_i32(d as i32)) {
+        (-1, 0, 0, 1) => 2,
+        (-1, 0, 0, -1) => 3,
+        (1, 0, 0, -1) => 4,
+        (0, 1, 1, 0) => 5,
+        (0, 1, -1, 0) => 6,
+        (0, -1, -1, 0) => 7,
+        (0, -1, 1, 0) => 8,
+        _ => 1,
+    }
+}
+
+/// Parses an `mdhd` box (version 0 or 1), returning `(timescale, duration_ticks)`.
+pub(super) fn parse_mdhd(file: &[u8], start: usize, len: usize) -> Result<(u32, u64), VideoTrackInfo> {
+    if start > file.len() || len > file.len() - start || len < 4 {
+        return Err(err_info(ERR_MP4_MDHD_MISSING_VER));
+    }
+    let ver = file[start];
+    if ver == 0 {
+        if len < 24 {
+            return Err(err_info(ERR_MP4_MDHD_V0_TRUNC));
+        }
+        let ts = read_u32_be(file, start + 12).unwrap_or(0);
+        let dur = read_u32_be(file, start + 16).unwrap_or(0) as u64;
+        Ok((ts, dur))
+    } else if ver == 1 {
+        if len < 36 {
+            return Err(err_info(ERR_MP4_MDHD_V1_TRUNC));
+        }
+        let ts = read_u32_be(file, start + 20).unwrap_or(0);
+        let dur = read_u64_be(file, start + 24).unwrap_or(0);
+        Ok((ts, dur))
+    } else {
+        Err(err_info(ERR_MP4_MDHD_BAD_VER))
+    }
+}
+
+/// Parses an `avcC` decoder configuration record at `file[start..start + len]`.
+/// Writes `ParamSpan` entries into `params_out`, returning `(nal_length_size, n_params, total_param_bytes)`.
+pub(super) fn parse_avc_parameters(
+    file: &[u8],
+    start: usize,
+    len: usize,
+    params_out: &mut [ParamSpan],
+) -> Result<(u8, usize, usize), VideoTrackInfo> {
+    if start > file.len() || len > file.len() - start || len < 7 {
+        return Err(err_info(ERR_MP4_AVCC_SHORT));
+    }
+    let end = start + len;
+    let nal_length_size = (file[start + 4] & 0x03) + 1;
+    let num_sps = (file[start + 5] & 0x1F) as usize;
+    let mut pos = start + 6;
+    let mut n_params = 0usize;
+    let mut total_bytes = 0usize;
+
+    let mut i = 0usize;
+    while i < num_sps {
+        if pos > end || end - pos < 2 {
+            return Err(err_info(ERR_MP4_AVCC_SPS_LEN));
+        }
+        let Some(slen_u16) = read_u16_be(file, pos) else {
+            return Err(err_info(ERR_MP4_AVCC_SPS_LEN));
+        };
+        let slen = slen_u16 as usize;
+        pos += 2;
+        if slen > end - pos {
+            return Err(err_info(ERR_MP4_AVCC_SPS_EXCEEDS));
+        }
+        if n_params < params_out.len() {
+            params_out[n_params] = ParamSpan { kind: PARAM_SPS, offset: pos, len: slen };
+        }
+        n_params = n_params.saturating_add(1);
+        total_bytes = total_bytes.saturating_add(slen);
+        pos += slen;
+        i += 1;
+    }
+
+    if pos >= end {
+        return Err(err_info(ERR_MP4_AVCC_MISSING_PPS));
+    }
+    let num_pps = file[pos] as usize;
+    pos += 1;
+    let mut j = 0usize;
+    while j < num_pps {
+        if pos > end || end - pos < 2 {
+            return Err(err_info(ERR_MP4_AVCC_PPS_LEN));
+        }
+        let Some(plen_u16) = read_u16_be(file, pos) else {
+            return Err(err_info(ERR_MP4_AVCC_PPS_LEN));
+        };
+        let plen = plen_u16 as usize;
+        pos += 2;
+        if plen > end - pos {
+            return Err(err_info(ERR_MP4_AVCC_PPS_EXCEEDS));
+        }
+        if n_params < params_out.len() {
+            params_out[n_params] = ParamSpan { kind: PARAM_PPS, offset: pos, len: plen };
+        }
+        n_params = n_params.saturating_add(1);
+        total_bytes = total_bytes.saturating_add(plen);
+        pos += plen;
+        j += 1;
+    }
+
+    Ok((nal_length_size, n_params, total_bytes))
+}
+
+/// Parses an `hvcC` decoder configuration record at `file[start..start + len]`.
+/// Writes `ParamSpan` entries (VPS/SPS/PPS) into `params_out`, returning `(nal_length_size, n_params, total_param_bytes)`.
+pub(super) fn parse_hevc_parameters(
+    file: &[u8],
+    start: usize,
+    len: usize,
+    params_out: &mut [ParamSpan],
+) -> Result<(u8, usize, usize), VideoTrackInfo> {
+    if start > file.len() || len > file.len() - start || len < 23 {
+        return Err(err_info(ERR_MP4_HVCC_SHORT));
+    }
+    let end = start + len;
+    let nal_length_size = (file[start + 21] & 0x03) + 1;
+    let num_arrays = file[start + 22] as usize;
+    let mut pos = start + 23;
+    let mut n_params = 0usize;
+    let mut total_bytes = 0usize;
+
+    let mut a = 0usize;
+    while a < num_arrays {
+        if pos >= end {
+            return Err(err_info(ERR_MP4_HVCC_ARRAY_HDR));
+        }
+        let nalu_type = file[pos] & 0x3F;
+        if end - pos < 3 {
+            return Err(err_info(ERR_MP4_HVCC_ARRAY_CNT));
+        }
+        let Some(cnt_u16) = read_u16_be(file, pos + 1) else {
+            return Err(err_info(ERR_MP4_HVCC_ARRAY_CNT));
+        };
+        let count = cnt_u16 as usize;
+        pos += 3;
+        let mut k = 0usize;
+        while k < count {
+            if pos > end || end - pos < 2 {
+                return Err(err_info(ERR_MP4_HVCC_NALU_LEN));
+            }
+            let Some(nlen_u16) = read_u16_be(file, pos) else {
+                return Err(err_info(ERR_MP4_HVCC_NALU_LEN));
+            };
+            let nlen = nlen_u16 as usize;
+            pos += 2;
+            if nlen > end - pos {
+                return Err(err_info(ERR_MP4_HVCC_NALU_EXCEEDS));
+            }
+            if nalu_type == 32 || nalu_type == 33 || nalu_type == 34 {
+                let pkind = if nalu_type == 32 {
+                    PARAM_VPS
+                } else if nalu_type == 33 {
+                    PARAM_SPS
+                } else {
+                    PARAM_PPS
+                };
+                if n_params < params_out.len() {
+                    params_out[n_params] = ParamSpan { kind: pkind, offset: pos, len: nlen };
+                }
+                n_params = n_params.saturating_add(1);
+                total_bytes = total_bytes.saturating_add(nlen);
+            }
+            pos += nlen;
+            k += 1;
+        }
+        a += 1;
+    }
+
+    Ok((nal_length_size, n_params, total_bytes))
+}
+
+pub(super) struct StsdInfo {
+    pub(super) codec: u8,
+    pub(super) fourcc: [u8; 4],
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) nal_length_size: u8,
+    pub(super) n_params: usize,
+    pub(super) total_param_bytes: usize,
+}
+
+/// Parses an `stsd` video sample description box at `file[start..start + len]`.
+pub(super) fn parse_stsd_video(
+    file: &[u8],
+    start: usize,
+    len: usize,
+    params_out: &mut [ParamSpan],
+) -> Result<StsdInfo, VideoTrackInfo> {
+    if start > file.len() || len > file.len() - start || len < 8 {
+        return Err(err_info(ERR_MP4_STSD_TRUNC));
+    }
+    let entry_count = read_u32_be(file, start + 4).unwrap_or(0);
+    if entry_count == 0 {
+        return Err(err_info(ERR_MP4_STSD_ZERO));
+    }
+    let entries_start = start + 8;
+    let entries_end = start + len;
+    // Validate ALL entries inside stsd (matching `iter_boxes(&payload[8..], 0)?`), keeping the first.
+    let mut first: Option<BoxSpan> = None;
+    let mut pos = entries_start;
+    while pos < entries_end {
+        let bx = next_box(file, entries_start, entries_end, pos)?;
+        if first.is_none() {
+            first = Some(bx);
+        }
+        if bx.box_end <= pos {
+            return Err(trunc_box(bx.kind, pos.saturating_sub(entries_start)));
+        }
+        pos = bx.box_end;
+    }
+    let Some(entry) = first else {
+        return Err(err_info(ERR_MP4_STSD_NO_ENTRY));
+    };
+    let fourcc = entry.kind;
+    if entry.payload_end < entry.payload_start || entry.payload_end - entry.payload_start < 78 {
+        return Err(err_info(ERR_MP4_VISUAL_ENTRY_TRUNC));
+    }
+    let width = read_u16_be(file, entry.payload_start + 24).unwrap_or(0) as u32;
+    let height = read_u16_be(file, entry.payload_start + 26).unwrap_or(0) as u32;
+    let sub_start = entry.payload_start + 78;
+    let sub_end = entry.payload_end;
+
+    if fourcc == *b"avc1" || fourcc == *b"avc3" {
+        let Some(avcc) = find_first_box_validated(file, sub_start, sub_end, *b"avcC")? else {
+            return Err(err_info(ERR_MP4_MISSING_AVCC));
+        };
+        let (nal_length_size, n_params, total_param_bytes) =
+            parse_avc_parameters(file, avcc.offset, avcc.len, params_out)?;
+        Ok(StsdInfo { codec: CODEC_H264, fourcc, width, height, nal_length_size, n_params, total_param_bytes })
+    } else if fourcc == *b"hvc1" || fourcc == *b"hev1" {
+        let Some(hvcc) = find_first_box_validated(file, sub_start, sub_end, *b"hvcC")? else {
+            return Err(err_info(ERR_MP4_MISSING_HVCC));
+        };
+        let (nal_length_size, n_params, total_param_bytes) =
+            parse_hevc_parameters(file, hvcc.offset, hvcc.len, params_out)?;
+        Ok(StsdInfo { codec: CODEC_HEVC, fourcc, width, height, nal_length_size, n_params, total_param_bytes })
+    } else if fourcc == *b"vp09" {
+        validate_container(file, sub_start, sub_end)?;
+        Ok(StsdInfo { codec: CODEC_VP9, fourcc, width, height, nal_length_size: 0, n_params: 0, total_param_bytes: 0 })
+    } else {
+        validate_container(file, sub_start, sub_end)?;
+        let mut info = err_info(ERR_UNSUPPORTED_CODEC);
+        info.err_kind = fourcc;
+        Err(info)
+    }
+}

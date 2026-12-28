@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+-- One file for each module of `src/` whose loops need an invariant, below `Invariants/`. A new one adds its two lines
+-- here in the order of the names.
+pub mod Base64
+pub mod Gguf
+pub mod Json
+pub mod Media
+pub mod Safety
+
+pub from Rattle.gaudium_rt.crate.invariants.Base64 use *
+pub from Rattle.gaudium_rt.crate.invariants.Gguf use *
+pub from Rattle.gaudium_rt.crate.invariants.Json use *
+pub from Rattle.gaudium_rt.crate.invariants.Media use *
+pub from Rattle.gaudium_rt.crate.invariants.Safety use *

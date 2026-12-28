@@ -24,7 +24,7 @@
 use super::*;
 
 // the 128-channel block-drafter tables (RoPE rows, per-channel parameters in lane order)
-use crate::engine::qwen3::spec::dflash2::packer_dflash2 as tables;
+use crate::engine::shared::drafts::dflash2::packer_dflash2 as tables;
 
 /// Kernel ELFs of the drafter passes.
 pub(in super::super) const DFLASH_ELFS: &[&str] = &[

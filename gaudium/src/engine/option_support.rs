@@ -88,7 +88,7 @@ impl LoadOption {
 }
 
 /// Every model family, for the contract test and for callers that list answers.
-pub const FAMILIES: [ModelFamily; 9] = [
+pub const FAMILIES: [ModelFamily; 10] = [
     ModelFamily::Qwen3,
     ModelFamily::Qwen3Moe,
     ModelFamily::Qwen35Dense,
@@ -98,9 +98,10 @@ pub const FAMILIES: [ModelFamily; 9] = [
     ModelFamily::Gemma4Assistant,
     ModelFamily::Inkling2,
     ModelFamily::MuseGlimmer,
+    ModelFamily::NemoChonk,
 ];
 
-const NO_STORE: &str = "only Direct generation engines (Qwen3/3.6/3.8, Gemma 4, Inkling 2, Muse Glimmer, and block-verifier Qwen4, without GAUDIUM_LANE_STORES=0) keep prompts on disk";
+const NO_STORE: &str = "only Direct generation engines (Qwen3/3.6/3.8, Gemma 4, Inkling 2, Muse Glimmer, NemoChonk, and block-verifier Qwen4, without GAUDIUM_LANE_STORES=0) keep prompts on disk";
 const NO_REUSE: &str = "this engine keeps no prompt prefix between requests";
 const NO_PREFILL_LEVERS: &str = "this engine's prefill has none of the --prefill levers";
 const NO_DIRECT_PREFILL: &str = "Direct engines use fixed prompt-tile programs and take no --prefill options";
@@ -112,6 +113,8 @@ const NO_GATE: &str = "the MTP gate is a Wave Qwen4 DFlash2 drafter's option";
 const NO_MOE_CACHE: &str = "this engine has no routed-expert cache";
 const NO_HOST_EXPERTS: &str = "this engine keeps no experts in host memory";
 const NO_GHOSTS: &str = "this engine's speculative steps report no drafts";
+const NO_NEMO_PARK: &str = "Direct NemoChonk does not support --prefix-park-gb";
+const NO_LANE_DRAFTS: &str = "Direct NemoChonk drafts, but does not report its drafts yet";
 const NO_GELU: &str = "this engine's vision tower has no BF16 GELU form";
 
 /// A Direct-SCAL engine whose load options are validated before opening the card.
@@ -131,6 +134,8 @@ pub enum DirectEngine {
     MuseGlimmer,
     /// `--q4-direct`: Qwen4 Direct generation.
     Qwen4,
+    /// `--nemochonk-direct`: NemoChonk (1..=N card) Direct generation.
+    NemoChonk,
 }
 
 impl DirectEngine {
@@ -144,12 +149,13 @@ impl DirectEngine {
             Self::Inkling2 => "Direct Inkling 2",
             Self::MuseGlimmer => "Direct Muse Glimmer",
             Self::Qwen4 => "Direct Qwen4",
+            Self::NemoChonk => "Direct NemoChonk",
         }
     }
 }
 
 /// Every Direct engine, for the contract test and callers that enumerate them.
-pub const DIRECT_ENGINES: [DirectEngine; 7] = [
+pub const DIRECT_ENGINES: [DirectEngine; 8] = [
     DirectEngine::Qwen3,
     DirectEngine::Qwen3Embed,
     DirectEngine::Gemma4,
@@ -157,6 +163,7 @@ pub const DIRECT_ENGINES: [DirectEngine; 7] = [
     DirectEngine::Inkling2,
     DirectEngine::MuseGlimmer,
     DirectEngine::Qwen4,
+    DirectEngine::NemoChonk,
 ];
 
 /// Whether the graph-path engine of `family` honours `opt`: `Ok(())`, or `Err(why)` naming
@@ -228,7 +235,7 @@ pub fn honours(family: ModelFamily, opt: LoadOption) -> Result<(), &'static str>
         },
         // a drafter checkpoint and a model served only by its Direct engine have no graph-path
         // engine of their own: `load_engine` refuses them before any option matters
-        ModelFamily::Gemma4Assistant | ModelFamily::MuseGlimmer => {
+        ModelFamily::Gemma4Assistant | ModelFamily::MuseGlimmer | ModelFamily::NemoChonk => {
             Err("no graph-path engine loads this model family")
         }
     }
@@ -247,6 +254,20 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
             O::PrefillTile | O::PrefillLevers => Err(NO_DIRECT_PREFILL),
             O::ProfileSteps => Err(NO_TRACE),
             O::KvScales => Err(NO_Q3_KV_SCALES),
+            O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
+            O::VisionGeluBf16 => Err(NO_GELU),
+            O::MtpGate => Err(NO_GATE),
+            O::MoeCache => Err(NO_MOE_CACHE),
+            O::MoeCacheHost => Err(NO_HOST_EXPERTS),
+        },
+        // TODO(rusty-bends-overhaul): an option is honoured here only when the engine reads it.
+        D::NemoChonk => match opt {
+            O::PrefixCache | O::CacheRam | O::PromptStore => Ok(()),
+            O::PrefixPark => Err(NO_NEMO_PARK),
+            O::GhostDrafts => Err(NO_LANE_DRAFTS),
+            O::PrefillTile | O::PrefillLevers => Err(NO_DIRECT_PREFILL),
+            O::ProfileSteps => Err(NO_TRACE),
+            O::KvScales => Err(NO_KV_CAL),
             O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
             O::VisionGeluBf16 => Err(NO_GELU),
             O::MtpGate => Err(NO_GATE),
@@ -422,6 +443,23 @@ pub fn check_direct_load(cfg: &EngineConfig, engine: DirectEngine) -> Result<(),
     Ok(())
 }
 
+/// The same check when a server plans a Direct model, before a card is opened: refuses an option the
+/// engine cannot honour where the server serves this model alone, and otherwise returns what it is
+/// served without, for the start log and `/props`. `server`: options a server holds outside `cfg` (a
+/// `--cache-ram` budget, `--ghost-drafts`).
+// TODO(rusty-bends-overhaul): an option asked of a server's Direct model is honoured, refused or listed.
+pub fn check_direct_served(
+    cfg: &EngineConfig,
+    engine: DirectEngine,
+    server: &[LoadOption],
+    several: bool,
+) -> Result<Vec<crate::nic::options::Unavailable>, String> {
+    let mut asked = asked(cfg)?;
+    asked.extend(server.iter().filter(|&o| !asked.contains(o)).copied().collect::<Vec<_>>());
+    let off = decide_direct(engine, cfg, &asked, several)?;
+    Ok(off.into_iter().map(|(o, why)| crate::nic::options::Unavailable { flag: o.flag(), why: why.to_string() }).collect())
+}
+
 /// The `options_off` member of `/props` (led by a comma) for a model whose load left `off`:
 /// each load option asked for, and the observatory, that the model is served without, with the
 /// reason; nothing when there is none or the model has not been loaded yet. (`insight` has the
@@ -430,7 +468,16 @@ pub fn props_member(off: Option<&[crate::nic::options::Unavailable]>) -> String 
     let items: Vec<String> = off
         .unwrap_or(&[])
         .iter()
-        .filter(|u| u.flag == crate::nic::options::OBSERVATORY_FLAG || LoadOption::ALL.iter().any(|o| o.flag() == u.flag))
+        .filter(|u| {
+            u.flag == crate::nic::options::OBSERVATORY_FLAG
+                || LoadOption::ALL.iter().any(|o| o.flag() == u.flag)
+                || (u.flag != crate::nic::options::RADAR_FLAG
+                    && u.flag != crate::nic::options::PROBES_FLAG
+                    && u.flag != crate::nic::options::STEER_FLAG
+                    && crate::engine::multi_card::nic_policy::NicCoreFeature::ALL
+                        .iter()
+                        .any(|f| f.flag() == u.flag))
+        })
         .map(|u| {
             format!(
                 "{{\"flag\":{},\"why\":{}}}",
@@ -520,7 +567,8 @@ mod tests {
                 | ModelFamily::Gemma4
                 | ModelFamily::Gemma4Assistant
                 | ModelFamily::Inkling2
-                | ModelFamily::MuseGlimmer => {}
+                | ModelFamily::MuseGlimmer
+                | ModelFamily::NemoChonk => {}
             }
         }
         let distinct: std::collections::HashSet<String> = FAMILIES.iter().map(|f| format!("{f:?}")).collect();
@@ -650,12 +698,48 @@ mod tests {
                 | DirectEngine::Gemma4Check
                 | DirectEngine::Inkling2
                 | DirectEngine::MuseGlimmer
-                | DirectEngine::Qwen4 => {}
+                | DirectEngine::Qwen4
+                | DirectEngine::NemoChonk => {}
             }
         }
         let labels: std::collections::HashSet<&str> =
             DIRECT_ENGINES.iter().map(|e| e.label()).collect();
         assert_eq!(labels.len(), DIRECT_ENGINES.len());
+    }
+
+    /// Direct NemoChonk accepts the shared RAM tier. For unsupported options, alone
+    /// it refuses each before a card is opened, beside other models the server lists each once.
+    #[test]
+    fn a_served_direct_model_refuses_or_lists_what_its_engine_does_not_read() {
+        let plain = || EngineConfig::new("/nonexistent".into(), "/nonexistent".into());
+        let nc = DirectEngine::NemoChonk;
+        let mut park = plain();
+        park.park = Some(crate::prefix_park::Config { bytes: 1 << 30, rows: 4096, copy: Default::default() });
+        let mut store = plain();
+        store.prompt_store = crate::prompt_store::from_frame(("/prompts".into(), u64::MAX, 1 << 30, 2));
+        assert_eq!(check_direct_served(&plain(), nc, &[LoadOption::CacheRam], false), Ok(vec![]));
+        assert_eq!(check_direct_served(&store, nc, &[], false), Ok(vec![]));
+        assert_eq!(check_direct_load(&store, nc), Ok(()));
+        let cases: [(&str, EngineConfig, &[LoadOption]); 2] = [
+            ("--prefix-park-gb", park, &[]),
+            ("--ghost-drafts", plain(), &[LoadOption::GhostDrafts]),
+        ];
+        for (flag, cfg, server) in &cases {
+            let err = check_direct_served(cfg, nc, server, false).unwrap_err();
+            assert!(err.contains(flag) && err.contains("NemoChonk"), "{flag}: {err}");
+            let off = check_direct_served(cfg, nc, server, true).unwrap();
+            assert_eq!(off.iter().map(|u| u.flag).collect::<Vec<_>>(), [*flag]);
+            assert!(!off[0].why.is_empty());
+            // an engine that reads them serves with them
+            assert_eq!(check_direct_served(cfg, DirectEngine::Gemma4, server, false), Ok(vec![]), "{flag}");
+        }
+        // positions kept on the lane are the engine's own, and nothing asked for is nothing refused
+        let mut kept = plain();
+        kept.prefix_slots = 2;
+        kept.prefix_cache_asked = true;
+        for cfg in [kept, plain()] {
+            assert_eq!(check_direct_served(&cfg, nc, &[], false), Ok(vec![]));
+        }
     }
 
     #[test]
