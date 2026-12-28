@@ -42,9 +42,11 @@ mod tests;
 pub(super) use compile::compile_cached_prefill_program;
 pub(crate) use compile::{can_use_cached_prefill, PrefillDonor};
 pub(crate) use layout::{
-    CachedPrefillFixed, CachedPrefillProgram, CachedPrefillStep, PrefillCtrlLayout, PrefillDagKind, PrefillDagRef,
-    PrefillFixedKey, PrefillProgramKey, WideMoeStepSpec, DEFAULT_PREFILL_CACHE_CAPACITY,
+    CachedPrefillProgram, CachedPrefillStep, PrefillDagKind, PrefillFixedKey, PrefillProgramKey,
+    DEFAULT_PREFILL_CACHE_CAPACITY,
 };
+#[cfg(test)]
+pub(crate) use layout::{PrefillCtrlLayout, WideMoeStepSpec};
 #[allow(unused_imports)]
 pub(crate) use layout::{PlannedPrefillDag, PlannedSplitLoop, PlannedStagePrefill};
 pub(crate) use options::PrefillOptions;

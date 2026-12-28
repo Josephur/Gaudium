@@ -153,6 +153,7 @@ pub(super) fn text_tile_at(pos: u64, left: u64, tile: u64, max_ctx: u64, pad: bo
 /// own sizing (a padded tile is never wider than a full one).
 // TODO(rusty-bends-overhaul): with ring >= window + tile - 1, the slots a tile of width t <= tile
 // at row pos writes never hold a row in [pos + 1 - window, pos + rows] other than their own.
+#[cfg(test)]
 pub(super) fn ring_keeps_window(ring: u64, window: u64, tile: u64) -> bool {
     window.checked_add(tile).is_some_and(|w| ring + 1 >= w)
 }

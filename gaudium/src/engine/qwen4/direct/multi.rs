@@ -30,6 +30,7 @@ use std::{
 };
 
 const LAYERS: usize = 40;
+#[cfg(test)]
 pub(super) const ROUTES: u64 = 128 << 10;
 /// The SDK's arena for the route tables of every width a session loads (`COMPACT_ROUTE_BYTES`).
 pub(super) const ROUTE_ARENA: u64 = 1 << 20;
@@ -52,7 +53,7 @@ pub(super) fn route_bytes(p: &RowsPlan) -> Result<u64> {
 
 /// [`route_bytes`] of the step's program for the positions of `reach`.
 fn reach_route_bytes(p: &RowsPlan, reach: Reach) -> Result<u64> {
-    let ([model, scratch, id_lines, storage], _) = step_spans(p, ROUTE_ARENA, false)?;
+    let [model, scratch, id_lines, storage] = step_spans(p, ROUTE_ARENA)?;
     let step = Bound { p, b: p.bind(model, scratch)?, odd: false, id_lines, prefill_commit: false }.lower_reach(storage, reach)?;
     let words: u64 = step.ops.iter().map(|op| u64::from(op.wds())).sum();
     Ok((4 * words).next_multiple_of(CACHE_LINE))
@@ -919,17 +920,17 @@ impl Bound<'_> {
     // A route publisher replaces precisely one contiguous expert subgraph.
     #[cfg(test)]
     fn lower(&self, storage: Span) -> Result<Sequence> {
-        self.lower_with_taps(storage, None)
+        self.lower_scan_steered(storage, Reach::whole(self.p), false, None)
     }
 
     /// The step for a tile that ends inside `reach`.
     fn lower_reach(&self, storage: Span, reach: Reach) -> Result<Sequence> {
-        self.lower_scan_steered(storage, None, reach, false, None)
+        self.lower_scan_steered(storage, reach, false, None)
     }
 
     /// [`Self::lower_reach`] with optional activation steering at one layer.
     fn lower_reach_steered(&self, storage: Span, reach: Reach, steer: Option<SteerBind>) -> Result<Sequence> {
-        self.lower_scan_steered(storage, None, reach, false, steer)
+        self.lower_scan_steered(storage, reach, false, steer)
     }
 
     /// [`Self::lower`] with narrow products in pairs where that pays, and kernels beside the
@@ -941,7 +942,7 @@ impl Bound<'_> {
 
     /// [`Self::lower_paired`] with optional activation steering at one layer.
     fn lower_paired_steered(&self, storage: Span, reach: Reach, steer: Option<SteerBind>) -> Result<Sequence> {
-        let mut s = self.lower_scan_steered(storage, None, reach, pairs::pays(self.p), steer)?;
+        let mut s = self.lower_scan_steered(storage, reach, pairs::pays(self.p), steer)?;
         s.beside = pairs::overlaps(self.p);
         if s.beside {
             pairs::needed_first(&mut s.ops, &mut s.labels, &mut s.pairs);
@@ -949,16 +950,9 @@ impl Bound<'_> {
         Ok(s)
     }
 
-    // TODO(rusty-bends-overhaul): optional five-tap capture reads only parity-invariant
-    // `L{19,23,27,31,35}_R_out` spans and writes a disjoint, cache-aligned output slab.
-    fn lower_with_taps(&self, storage: Span, taps: Option<Span>) -> Result<Sequence> {
-        self.lower_scan_steered(storage, taps, Reach::whole(self.p), false, None)
-    }
-
     fn lower_scan_steered(
         &self,
         storage: Span,
-        taps: Option<Span>,
         reach: Reach,
         join: bool,
         steer: Option<SteerBind>,
@@ -1057,7 +1051,7 @@ impl Bound<'_> {
                             return Err("incomplete route".into());
                         }
                         published.push(cursor);
-                        labels.extend(self.p.experts.labels(fp8).iter().map(|s| format!("L{l}_mw_{s}")));
+                        labels.extend(self.p.experts.labels().iter().map(|s| format!("L{l}_mw_{s}")));
                         ops.extend(set);
                         cursor = cursor
                             .checked_add(batches * width.words())
@@ -1238,21 +1232,6 @@ impl Bound<'_> {
                     ops.push(op);
                 }
             }
-        }
-        if let Some(taps_span) = taps {
-            let Some(cfg) = self.p.slot_spec else {
-                return Err("target five-tap capture requires a multi-slot replay plan".into());
-            };
-            let _ = cfg;
-            if !self.b.disjoint(taps_span)
-                || taps_span.overlaps(storage)
-                || taps_span.overlaps(self.id_lines)
-            {
-                return Err("tap capture buffer overlaps target storage".into());
-            }
-            let work = two_slot::lower_taps(&self.b, t, taps_span)?;
-            ops.push(work);
-            labels.push("df_taps".to_owned());
         }
         let stock = ops.iter().map(Work::stock).sum();
         let expert_layers = self.p.expert_layers();
@@ -1926,61 +1905,40 @@ fn panel(label: &str) -> Option<&str> {
     (product.ends_with("_qsa_dot") && index.bytes().all(|b| b.is_ascii_digit())).then_some(product)
 }
 
-// TODO(rusty-bends-overhaul): the model, the slab, the ID lines, the
-// route words and the optional drafter tap rows are disjoint, aligned spans
-// of one checked HBM range.
-#[cfg(test)]
-fn storage_with_taps(p: &RowsPlan, with_taps: bool) -> Result<([Span; 4], Option<Span>)> {
-    step_spans(p, route_bytes(p)?, with_taps)
-}
-
-fn step_spans(p: &RowsPlan, routes: u64, with_taps: bool) -> Result<([Span; 4], Option<Span>)> {
+// TODO(rusty-bends-overhaul): the model, the slab, the ID lines and the
+// route words are disjoint, aligned spans of one checked HBM range.
+fn step_spans(p: &RowsPlan, routes: u64) -> Result<[Span; 4]> {
     let mut a = Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?;
-    let spans = [
+    Ok([
         a.persistent(p.layout.bytes(), CACHE_LINE)?,
         a.persistent(p.scratch_bytes, CACHE_LINE)?,
         a.persistent(line_bytes(p.rows), CACHE_LINE)?,
         a.persistent(routes, CACHE_LINE)?,
-    ];
-    let taps = if with_taps {
-        Some(a.persistent(two_slot::tap_bytes(p.rows), CACHE_LINE)?)
-    } else {
-        None
-    };
-    Ok((spans, taps))
+    ])
 }
 
 #[cfg(test)]
 fn storage(p: &RowsPlan) -> Result<[Span; 4]> {
-    Ok(storage_with_taps(p, false)?.0)
+    step_spans(p, route_bytes(p)?)
 }
 
+#[cfg(test)]
 fn proof(p: &RowsPlan, dir: &Path, prefill_commit: bool) -> Result<Library> {
-    proof_with_taps_and_steer(p, dir, prefill_commit, false, None)
+    proof_with_steer(p, dir, prefill_commit, None)
 }
 
 fn proof_steered(p: &RowsPlan, dir: &Path, prefill_commit: bool, steer_layer: Option<usize>) -> Result<Library> {
-    proof_with_taps_and_steer(p, dir, prefill_commit, false, steer_layer.map(|l| (l, 1)))
+    proof_with_steer(p, dir, prefill_commit, steer_layer.map(|l| (l, 1)))
 }
 
 fn proof_steered_slots(p: &RowsPlan, dir: &Path, prefill_commit: bool, steer_layer: Option<usize>, slots: u32) -> Result<Library> {
-    proof_with_taps_and_steer(p, dir, prefill_commit, false, steer_layer.map(|l| (l, slots)))
+    proof_with_steer(p, dir, prefill_commit, steer_layer.map(|l| (l, slots)))
 }
 
-fn proof_with_taps(
+fn proof_with_steer(
     p: &RowsPlan,
     dir: &Path,
     prefill_commit: bool,
-    with_taps: bool,
-) -> Result<Library> {
-    proof_with_taps_and_steer(p, dir, prefill_commit, with_taps, None)
-}
-
-fn proof_with_taps_and_steer(
-    p: &RowsPlan,
-    dir: &Path,
-    prefill_commit: bool,
-    with_taps: bool,
     steer_cfg: Option<(usize, u32)>,
 ) -> Result<Library> {
     let mut a = Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?;
@@ -1988,11 +1946,6 @@ fn proof_with_taps_and_steer(
     let scratch = a.persistent(p.scratch_bytes, CACHE_LINE)?;
     let id_lines = a.persistent(line_bytes(p.rows), CACHE_LINE)?;
     let storage = a.persistent(route_bytes(p)?, CACHE_LINE)?;
-    let taps = if with_taps {
-        Some(a.persistent(two_slot::tap_bytes(p.rows), CACHE_LINE)?)
-    } else {
-        None
-    };
     let steer = match steer_cfg {
         Some((layer, slots)) => {
             let span = a.persistent(SteerArena::total_bytes_for(p.rows, slots)?, CACHE_LINE)?;
@@ -2009,7 +1962,7 @@ fn proof_with_taps_and_steer(
             id_lines,
             prefill_commit,
         }
-        .lower_scan_steered(storage, taps, Reach::whole(p), false, steer)
+        .lower_scan_steered(storage, Reach::whole(p), false, steer)
     };
     let first = build(false)?;
     let second = build(true)?;
@@ -2351,7 +2304,7 @@ mod tests {
             let mut sum = 0;
             for p in &plans {
                 let bytes = route_bytes(p).unwrap();
-                let (at, _) = storage_with_taps(p, false).unwrap();
+                let at = storage(p).unwrap();
                 for odd in [false, true] {
                     let b = Bound { p, b: p.bind(at[0], at[1]).unwrap(), odd, id_lines: at[2], prefill_commit: false };
                     let words: u32 = b.lower(at[3]).unwrap().ops.iter().map(Work::wds).sum();
@@ -2421,7 +2374,7 @@ mod tests {
         for (t, ctx) in [(256, 131_072), (512, 262_144)] {
             let p = RowsPlan::build_wide_prompt_ctx(&spec, t, ctx).unwrap();
             let until = front(ctx).unwrap();
-            let ([model, scratch, id_lines, storage], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
+            let [model, scratch, id_lines, storage] = step_spans(&p, ROUTE_ARENA).unwrap();
             let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: false };
             let (full, part) = (bound.lower(storage).unwrap(), bound.lower_reach(storage, Reach { until, in_place: false, behind: false }).unwrap());
             assert_eq!(full.sections(&p).unwrap().len(), part.sections(&p).unwrap().len());
@@ -2492,7 +2445,7 @@ mod tests {
             (&fp8, 1, 1 << 18, 1 << 16, true),
         ] {
             let p = RowsPlan::build_replay_ctx(spec, t, ctx).unwrap();
-            let ([model, scratch, id_lines, storage], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
+            let [model, scratch, id_lines, storage] = step_spans(&p, ROUTE_ARENA).unwrap();
             let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd, id_lines, prefill_commit: false };
             let [whole, part] = [Reach::whole(&p), Reach { until, in_place: false, behind: false }].map(|reach| bound.lower_paired(storage, reach).unwrap());
             let shape = |s: &Sequence| s.labels.iter().filter(|l| !l.contains("qsa_dot")).cloned().collect::<Vec<_>>();
@@ -2541,7 +2494,7 @@ mod tests {
             let p = if t > 64 { RowsPlan::build_wide_prompt_ctx(&spec, t, ctx) } else { RowsPlan::build_replay_ctx(&spec, t, ctx) }.unwrap();
             let until = ctx;
             assert!(p.score_planes(ctx).is_some(), "T{t} {ctx}");
-            let ([model, scratch, ..], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
+            let [model, scratch, ..] = step_spans(&p, ROUTE_ARENA).unwrap();
             let b = p.bind(model, scratch).unwrap();
             let op = &p.attention["L3_qsa_dot"];
             let spans = [0, 1, 2].map(|i| b.tensor(&op.operands[i], false).unwrap());
@@ -4604,6 +4557,5 @@ pub(super) mod live;
 mod offline;
 #[cfg(test)]
 mod router_card;
-pub(in crate::engine::qwen4::direct) mod two_slot;
 mod sum;
 mod window;

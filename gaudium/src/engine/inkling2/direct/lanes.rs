@@ -28,7 +28,6 @@ use crate::engine::direct_files::Files;
 use crate::engine::direct_host::{self, Copies, HostSide};
 use crate::engine::direct_image::ImageLimits;
 use crate::engine::direct_lanes::{Ask, LaneEngine, LaneLoop, LaneStage, Refused, StagePairs, Stride, Verified};
-use crate::engine::direct_owner;
 use crate::engine::direct_state::PromptState;
 use crate::engine::direct_steer::{self, LaneSteerState, SteerStart};
 use crate::engine::inkling2::IkDims;

@@ -187,7 +187,7 @@ impl Pass {
     }
 
     /// The names of the steps [`lower`] gives, in their order.
-    pub(crate) fn labels(self, fp8: bool) -> Vec<String> {
+    pub(crate) fn labels(self) -> Vec<String> {
         let mut out: Vec<String> = vec![];
         if self.rows > 8 {
             if self.rows > 64 {
@@ -577,7 +577,7 @@ mod tests {
     fn a_list_starts_before_the_one_before_it_ends() {
         for t in [16, 64, 128, 512, 2048] {
             let p = Pass { rows: t, routes: 8, experts: 256, slots: SlotShape::of_rows(t) };
-            let products: Vec<_> = p.labels(true).into_iter().filter(|l| l.ends_with("W12") || l.ends_with("W3")).collect();
+            let products: Vec<_> = p.labels().into_iter().filter(|l| l.ends_with("W12") || l.ends_with("W3")).collect();
             for n in 0..p.lists() {
                 let [first, second] = p.products(n).map(|at| products[at as usize].clone());
                 assert_eq!([first, second], [format!("{n}_W12"), format!("{n}_W3")]);
@@ -618,7 +618,7 @@ mod tests {
                 assert_eq!(lower(p, &layer, storage, 76).is_err(), lanes, "T{t} fp8={fp8}");
                 layer.rows_from = from;
                 let steps = lower(p, &layer, storage, 76).unwrap_or_else(|e| panic!("T{t} fp8={fp8}: {e}"));
-                let labels = p.labels(fp8);
+                let labels = p.labels();
                 assert_eq!(steps.len(), labels.len(), "T{t} fp8={fp8}");
                 let after = waits(&labels.iter().map(String::as_str).collect::<Vec<_>>());
                 assert_eq!(after.is_some(), t > 4);
@@ -627,7 +627,7 @@ mod tests {
                 }
                 let mut routed = storage.address() + 76;
                 let written = |s: Span| [Some(scratch), Some(storage), Some(layer.out), layer.lines].iter().flatten().any(|o| o.contains(s));
-                for (step, label) in steps.iter().zip(p.labels(fp8)) {
+                for (step, label) in steps.iter().zip(p.labels()) {
                     match step {
                         Step::Routed(train, n) => {
                             assert!(label.ends_with("W12") || label.ends_with("W3"), "{label}");

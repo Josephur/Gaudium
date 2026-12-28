@@ -1314,7 +1314,7 @@ mod tests {
         for (limit, wide) in [(4096, &[32, 64][..]), (8192, &[32, 64]), (8192, &[64]), (8192, &[32]), (8192, &[]),
             (8192, &[64, 256]), (8192, &[32, 64, 256]), (8192, &[64, 128]), (8192, &[32, 64, 512]), (8192, &[32, 64, 512, 2048])] {
             for short in (1..700).step_by(3).chain((limit - 300..limit).step_by(37)) {
-                for (i, long) in [short + 1, short + 9, short + 64, short + 257, limit].into_iter().enumerate().filter(|&(_, l)| l <= limit) {
+                for long in [short + 1, short + 9, short + 64, short + 257, limit].into_iter().filter(|&l| l <= limit) {
                     let mut t = table(wide);
                     read(&mut t, &vec![1; short], &[], wide, limit);
                     let grid = t.tile() as usize;

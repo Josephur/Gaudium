@@ -24,10 +24,6 @@ impl Remote {
     pub(crate) fn wants_shortlist(&self) -> bool {
         self.rows.load(Ordering::Acquire) && self.shortlist.load(Ordering::Acquire)
     }
-    #[cfg(test)]
-    pub(crate) fn steer_dose(&self) -> f32 {
-        f32::from_bits(self.steer_dose.load(Ordering::Acquire))
-    }
     pub(crate) fn steer_dose_cell(&self) -> &AtomicU32 {
         &self.steer_dose
     }

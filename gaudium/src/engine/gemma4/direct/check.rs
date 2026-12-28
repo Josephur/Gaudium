@@ -4,9 +4,10 @@
 //! order (rounded to bf16 where the card stores bf16); so do a layer of each kind without keys of
 //! its own. A prompt whose tiles leave those out must end in the bits of one whose tiles do not. Then the whole model generates greedily.
 use super::engine::admit;
-use super::kernels::Bind;
 use super::plan::{prompt_layers, Layout, CHUNK, TILE};
-use super::program::{groups, units, Emit, Prog, Unit};
+#[cfg(test)]
+use super::{kernels::Bind, program::Emit};
+use super::program::{groups, units, Prog, Unit};
 use super::runtime::{Beside, Builder, Probe, Resident};
 use crate::engine::direct_load::WeightFiles;
 use crate::engine::direct_owner::Owner;

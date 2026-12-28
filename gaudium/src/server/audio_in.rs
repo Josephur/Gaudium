@@ -61,6 +61,7 @@ impl RequestClips {
         self.0.is_empty()
     }
 
+    #[cfg(test)]
     pub fn into_heard(self) -> Vec<ClipFeatures> {
         self.0.into_iter().filter_map(|c| if let Clip::Heard(f) = c { Some(f) } else { None }).collect()
     }

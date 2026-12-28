@@ -317,11 +317,6 @@ const OUT: Kernel = Kernel {
     validate: out,
 };
 
-/// Whether `file` is a kernel of a tile's recurrence.
-pub(crate) fn is_kernel(file: &str) -> bool {
-    [COEF, COEF_PAIRS, ROWS, NEXT, LAST, OUT].iter().any(|k| k.file == file)
-}
-
 type Checked = std::result::Result<(), PacketError>;
 
 /// The size of operand `i`.

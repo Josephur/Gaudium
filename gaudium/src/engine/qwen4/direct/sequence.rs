@@ -289,6 +289,7 @@ pub(super) fn contract_ctx(guid: &str, lmax: u64) -> Option<Program> {
 }
 
 /// Use the existing pinned replay kernels on a longer KV allocation.
+#[cfg(test)]
 pub(super) fn replay_ctx(guid: &str, rows: u64, lmax: u64) -> Option<Program> {
     let p = super::replay::contract(guid, rows)?;
     match rows {

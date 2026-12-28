@@ -1,7 +1,6 @@
 //! DFlash2 weight layout, handoff tensors and kernel plans for a single lane.
 //! The target supplies five residual means, its committed row and its cursor.
 //! Both context-only and complete graphs are authenticated before opening the card.
-pub mod batch;
 pub(super) mod custom;
 mod lower;
 pub(super) mod ops;

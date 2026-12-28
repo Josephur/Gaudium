@@ -86,7 +86,9 @@ fn a_plan_is_made_once_for_what_it_was_made_of() {
     assert_eq!(get("a", Err("no card")), Err("no card"));
     assert_eq!((get("a", Ok(1)), get("a", Ok(9)), get("b", Ok(2))), (Ok(1), Ok(1), Ok(2)));
     assert_eq!(made.get(), 3, "a refusal is asked again, a plan is not");
-    (0..64).for_each(|n| drop(get(&n.to_string(), Ok(n))));
+    for n in 0..64 {
+        get(&n.to_string(), Ok(n)).unwrap();
+    }
     assert_eq!((get("a", Ok(7)), get("63", Ok(0))), (Ok(7), Ok(63)), "the oldest goes first");
 }
 

@@ -61,7 +61,6 @@ pub(crate) struct UnifiedCtrlLayout {
     pub slab: Span,
     pub toks_off: usize,
     pub cur_offs: Vec<usize>,
-    pub val_off: usize,
     /// `slot_offs[gdp_idx][sub_idx]` byte offset inside `slab`.
     pub slot_offs: Vec<Vec<usize>>,
     /// `(row_offset, chunk_rows)` partitioning `0..sub_rows` (`<= min(conv_side, 16)` each).
@@ -156,7 +155,6 @@ impl UnifiedCtrlLayout {
             slab,
             toks_off: 0,
             cur_offs,
-            val_off,
             slot_offs,
             gdp_chunks,
             num_gdp,

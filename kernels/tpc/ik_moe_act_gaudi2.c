@@ -6,17 +6,10 @@
 // reads each weight once whatever the row count), so a verify pass of several rows costs little more than one row.
 //  in0 g bf16 {NE F, T}   in1 u bf16 {NE F, T}   in2 wd2 f32 {NE / 2, 2, T} (gaudium_ik_route)   out0 a bf16 {NE F, T}
 //  index space {NE, T}.   scalars: F (a multiple of 128), cg (f32 bits), cu (f32 bits)
-// -DBLOCKS (Direct): g, u and a stored expert-block-major, bf16 {EB F, T, NE / EB} (block b holds experts b EB .. b EB + EB - 1,
-// as the gate-up expansion's -DBLOCKS build lays them out).   scalar: EB, after cu
 #include "ik_common.h"
 
-#ifdef BLOCKS
-void main(tensor g, tensor u, tensor wd2, tensor a, int F, int cg_bits, int cu_bits, int EB)
-#define IK_AT(e, i, t) {((e) % EB) * F + (i), t, (e) / EB, 0, 0}
-#else
 void main(tensor g, tensor u, tensor wd2, tensor a, int F, int cg_bits, int cu_bits)
 #define IK_AT(e, i, t) {(e) * F + (i), t, 0, 0, 0}
-#endif
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();

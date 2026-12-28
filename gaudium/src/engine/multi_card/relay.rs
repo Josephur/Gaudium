@@ -881,7 +881,7 @@ mod tests {
     /// was cancelled.
     #[test]
     fn a_prompt_read_together_leaves_what_one_card_leaves() {
-        [false, true].map(reads_as_one_card);
+        [false, true].into_iter().for_each(reads_as_one_card);
     }
 
     fn reads_as_one_card(banks: bool) {

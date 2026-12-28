@@ -71,6 +71,28 @@ jobs:
           "$RUNNER_TEMP/gaudium-chat/bin/python" -m unittest discover -s cli/tests
           "$RUNNER_TEMP/gaudium-chat/bin/gaudium-chat" --help
 
+  # Every target of every crate, as it is served by default and with the features the other builds use. (Not with `rattle`, which needs its own compiler.)
+  warnings:
+    name: No compiler warnings
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: -Dwarnings
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup default "$RUST_VERSION"
+      - name: Default features
+        working-directory: gaudium
+        run: cargo check --locked --all-targets
+      - name: Optional features
+        working-directory: gaudium
+        run: cargo check --locked --all-targets --features q4-direct-single,q4-direct-t64-trim,rapid-family
+
   # The whole of `cargo test --locked`, in three parts at the same time, apart from the packaging: on a runner
   # with four cores they need far longer than 45 minutes, and a run cut off there also skipped every step after the tests.
   tests:

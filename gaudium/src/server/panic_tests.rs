@@ -57,7 +57,7 @@ pub(crate) fn peer(arg: &str) {
         SERVER => server(),
         WORKER => {
             panic_guard::install().unwrap();
-            crate::engine::run_direct_worker(|| batch::serve_worker::<MadeUp>(PROFILE))
+            crate::engine::run_direct_worker(|| batch::serve_worker_in(PROFILE, batch::open_serve_close::<MadeUp>))
         }
         CARD_WORKER => {
             panic_guard::install().unwrap();

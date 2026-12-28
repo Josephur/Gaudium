@@ -47,6 +47,7 @@ const BUILDS: &[Build] = &[
 ];
 
 /// Whether `file` is a kernel only loads with FP8 values launch.
+#[cfg(test)]
 pub(super) fn is_kernel(file: &str) -> bool {
     [NEAR.0, FLAT.0].contains(&file) || BUILDS.iter().any(|b| b.1 == file)
 }

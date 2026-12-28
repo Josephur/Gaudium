@@ -43,7 +43,6 @@ const DS_SCORE_PIN:[u8;48]=pin("dc33565a87d2bfc8031586a417215653c81d722054f024dc
 const DS_SOFTMAX_PIN:[u8;48]=direct_dflash2::SOFTMAX.1;
 pub(super) const GA_ARGMAX_PIN:[u8;48]=pin("fa0ded0ffbb6d14dfefa6a3c74499fb92c86e6dd2348b952bd296c71a0df30e5fb25f96e727d134b6ad370ce2cf93a98");
 pub(super) const GA_RMSNORM_PIN:[u8;48]=pin("d46f22fb752ee0366b906115ac661428eb1306a3096ff7f5a2a827c35793b9a598f3f53663fcd2c3f7b9ec4d7ad79a43");
-pub(super) const GDN_F32S_PIN:[u8;48]=pin("722e5f6eb47db4839a54b3d129bc49bc8402ff52a4028e698a252a73e23acc5d0db0e3ff8b1b185180f396f6c68160cf");
 pub(super) const GDN_GATE_PIN:[u8;48]=pin("6f544cadf9be6c74a00dc1f56e7a7f19dcf5aa6d22d6f870acbb21b85f6a60dd0b7733c17b90a00ec2816d4e3c758c03");
 const GDN_POSTD_FP8_PIN:[u8;48]=pin("89879bf762abc91e72ba43d633a6ad0f82d700937c03a6cce67f3a204fe2dbf2589d1f9e39279ed4fa72dd2eb03765cd");
 const GDN_POSTDZ_PIN:[u8;48]=pin("e8d83f081dbf70199f3d3713e8290d6f8d28950aec28d76dfe1f30114c8f1f079e3a230ff6406edb25bf36327da891f9");
@@ -51,7 +50,6 @@ const GDN_GATE_ROWS_PIN:[u8;48]=pin("2250c5176e6f525941bc3d587ccc0bfcecab843ee27
 const GDN_POST_WIDEZ_PIN:[u8;48]=pin("30533207d3c69a7bb798faa02747ae868f3c8982a07a90ffd139f1f30b05c2874505312afe207ee27d6d7cc56ae3f069");
 const GDN_POST_WIDE_FP8_PIN:[u8;48]=pin("4572234ae1bb8c64a684d5abc7f1ced410dc8e9885cb22d575bedcaad0ea7954c6cc95437dffdf8608759a09853ed929");
 pub(super) const GDN_POSTD_PIN:[u8;48]=pin("bec672981c27dbb04c98164f8abffc6eea7937eeae609561f41e4ae251b22ea4e6f811be177cfa173bd6757d6beb03de");
-pub(super) const GDN_PREPSD_PIN:[u8;48]=pin("e3561f51ff345cd10557b30d7c06fafd3766c4911a6a1d0662e751ef3c6ab77b5190f473a6a8af562f7ff3476554bf0c");
 
 pub(super) struct Entry {
     pub guid: &'static str,

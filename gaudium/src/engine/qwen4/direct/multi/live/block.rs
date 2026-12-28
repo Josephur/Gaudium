@@ -531,7 +531,7 @@ mod tests {
             let p = RowsPlan::build_replay_ctx(&spec, 1, 262144)?;
             let tile = RowsPlan::build_wide_prompt_packed(&spec, 512, p.max_ctx)?;
             let plan = Plan::with_readout(&tile, 4, true)?;
-            let ([model, scratch, id_lines, words], _) = step_spans(&p, ROUTE_ARENA, false)?;
+            let [model, scratch, id_lines, words] = step_spans(&p, ROUTE_ARENA)?;
             let b = p.bind(model, scratch)?;
             let mut a = Arena::hbm(0x1001_6000_0000_0000, 160 << 30)?;
             let wide = a.persistent(plan.bytes, CACHE_LINE)?;

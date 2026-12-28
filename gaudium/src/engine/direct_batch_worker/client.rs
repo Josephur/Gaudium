@@ -84,22 +84,6 @@ pub(crate) fn text_only(cfg: &EngineConfig, what: &str) -> Reply<()> {
     Ok(())
 }
 
-/// Starts a worker whose family binds no taps and takes no images.
-pub(crate) fn start_with_grant<F>(
-    profile: WorkerProfile,
-    cfg: &EngineConfig,
-    h6: &Path,
-    staged: Option<&Path>,
-    grant: direct_owner::Grant<'_>,
-    plan_fn: F,
-) -> Reply<Box<dyn GenEngine>>
-where
-    F: FnOnce(&EngineConfig, u64) -> Reply<(ModelSpec, MemReport, u64)>,
-{
-    crate::nic::options::untapped_reason(profile.long_name, "its step taps are not wired yet")?;
-    start_featured(profile, cfg, h6, Features { staged, ..Default::default() }, grant, plan_fn)
-}
-
 /// Starts a worker with `features`.
 pub(crate) fn start_featured<F>(
     profile: WorkerProfile,

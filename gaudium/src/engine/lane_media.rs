@@ -423,6 +423,7 @@ impl<T: Input + Send + Sync + 'static> LaneInputs<T> {
     }
 
     /// Bytes of host memory for what the lanes hold and what is kept behind their requests.
+    #[cfg(test)]
     pub(super) fn bytes(&self) -> u64 {
         self.ready() + self.held()
     }

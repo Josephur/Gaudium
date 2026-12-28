@@ -54,6 +54,7 @@ const HEADS: u64 = 2;
 const MAP: u64 = 10;
 
 /// Whether `file` is a kernel only this path launches.
+#[cfg(test)]
 pub(super) fn is_kernel(file: &str) -> bool {
     [SELECT, SELECT_SHORT, COPY, SOFTMAX, OUT].iter().any(|k| k.0 == file)
 }
@@ -288,6 +289,7 @@ impl Clean {
         Self { at, pieces: 0, of, loans: 0 }
     }
 
+    #[cfg(test)]
     pub(super) fn soil(&mut self) {
         self.pieces = 0;
     }
@@ -391,7 +393,7 @@ fn pieces(area: Span, zero: Span) -> Result<Vec<g2cf_exec::packets::dag::EdmaTra
 // TODO(rusty-bends-overhaul): two attentions with one number are of one lane, and have no section in
 // common, nor one between the sections of the other.
 pub(in super::super) fn turns(p: &RowsPlan) -> Result<Vec<usize>> {
-    let ([model, scratch, id_lines, storage], _) = step_spans(p, ROUTE_ARENA, false)?;
+    let [model, scratch, id_lines, storage] = step_spans(p, ROUTE_ARENA)?;
     let step = Bound { p, b: p.bind(model, scratch)?, odd: false, id_lines, prefill_commit: false }.lower_reach(storage, Reach::whole(p))?;
     let names = p.gathering();
     let mut lives: Vec<Option<(usize, usize)>> = vec![None; names.len()];
@@ -513,7 +515,7 @@ mod tests {
     }
 
     fn step(p: &RowsPlan) -> Sequence {
-        let ([model, scratch, id_lines, storage], _) = step_spans(p, ROUTE_ARENA, false).unwrap();
+        let [model, scratch, id_lines, storage] = step_spans(p, ROUTE_ARENA).unwrap();
         Bound { p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: false }.lower_reach(storage, Reach::whole(p)).unwrap()
     }
 
@@ -534,7 +536,7 @@ mod tests {
             assert_eq!(b.labels.iter().filter(|l| l.contains("_pv")).count(), 10 * rows as usize, "one product for the values of a row");
             let files = b.ops.iter().filter(|op| matches!(op, Work::Kernel(p, ..) if is_kernel(p.file))).count();
             assert_eq!(files, 40, "a selection, a copy, a softmax and an output a layer");
-            let ([model, scratch, ..], _) = step_spans(&grouped, ROUTE_ARENA, false).unwrap();
+            let [model, scratch, ..] = step_spans(&grouped, ROUTE_ARENA).unwrap();
             let bound = grouped.bind(model, scratch).unwrap();
             let own: Vec<_> = grouped.gathering().iter().flat_map(|l| {
                 let (space, values, _) = bound.group_space(l).unwrap().unwrap();
@@ -591,7 +593,7 @@ mod tests {
                         p
                     });
                     let lower = |p: &RowsPlan| {
-                        let ([model, scratch, id_lines, storage], _) = step_spans(p, ROUTE_ARENA, false).unwrap();
+                        let [model, scratch, id_lines, storage] = step_spans(p, ROUTE_ARENA).unwrap();
                         let bound = p.bind(model, scratch).unwrap();
                         // (a wide tile ends before the last of them reads: only its writer runs)
                         let lane = |j: u64| if lanes == 0 { String::new() } else { format!("s{j}_") };
@@ -647,7 +649,7 @@ mod tests {
                     let others = |seq: &Sequence| seq.labels.iter().filter(|l| !ours(l)).cloned().collect::<Vec<_>>();
                     assert_eq!(others(&a), others(&b));
                     // (what the copy leaves in a place is of the same lane until the step ends)
-                    let ([model, scratch, ..], _) = step_spans(&grouped, ROUTE_ARENA, false).unwrap();
+                    let [model, scratch, ..] = step_spans(&grouped, ROUTE_ARENA).unwrap();
                     let bound = grouped.bind(model, scratch).unwrap();
                     let mut places = BTreeMap::new();
                     for name in grouped.gathering() {
@@ -708,7 +710,7 @@ mod tests {
             assert_eq!(behind(&plain), None);
             let reach = behind(&grouped).unwrap();
             assert_eq!(reach, Reach { until: CTX, in_place: false, behind: true });
-            let ([model, scratch, id_lines, storage], _) = step_spans(&grouped, ROUTE_ARENA, false).unwrap();
+            let [model, scratch, id_lines, storage] = step_spans(&grouped, ROUTE_ARENA).unwrap();
             let ops = |p: &RowsPlan, reach| {
                 let bound = Bound { p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: false };
                 let seq = bound.lower_paired(storage, reach).unwrap();
@@ -737,7 +739,7 @@ mod tests {
     fn a_grouped_step_stays_inside_the_buffers_of_a_load() {
         for rows in [1, 2, 4, 8] {
             let p = plan(rows, 8 * KV_CHUNK);
-            let ([model, scratch, id_lines, storage], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
+            let [model, scratch, id_lines, storage] = step_spans(&p, ROUTE_ARENA).unwrap();
             let chip = p.chip_bytes();
             let sram = (chip > 0).then(|| g2cf_exec::arena::Arena::sram(48 << 20).unwrap().persistent(chip, CACHE_LINE).unwrap());
             let bound = Bound { p: &p, b: p.bind_on_chip(model, scratch, sram).unwrap(), odd: false, id_lines, prefill_commit: true };
@@ -781,7 +783,7 @@ mod tests {
         assert!(plans.iter().all(|p| p.values_at() == plans[0].values_at()));
         for p in &plans {
             // (one table of route words holds every form of the step)
-            let ([model, scratch, id_lines, storage], _) = step_spans(p, route_bytes(p).unwrap(), false).unwrap();
+            let [model, scratch, id_lines, storage] = step_spans(p, route_bytes(p).unwrap()).unwrap();
             let bound = Bound { p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: false };
             let place = scratch.address() + p.values_at()..scratch.address() + p.scratch_bytes;
             let forms = [Reach::whole(p), in_place::front_of(p, 8 * KV_CHUNK).unwrap(), super::super::live::behind(p).unwrap()];

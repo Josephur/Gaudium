@@ -73,20 +73,6 @@ pub(in super::super) fn catalog(p: &RowsPlan) -> Result<BTreeMap<String, Matrix>
     Ok(map)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(in super::super) fn upload(
-    plan: &RowsPlan,
-    b: &RowsBindings<'_>,
-    store: &SafetensorsStore,
-    spec: &ModelSpec,
-    session: &mut DagSession,
-    hbm: ResidentBuffer,
-    lease: &Lease,
-    live: &crate::live_report::LiveReporter,
-) -> Result<()> {
-    upload_with(plan, b, store, spec, &Fp8Source::default(), session, hbm, lease, live)
-}
-
 // TODO(rusty-bends-overhaul): every derived constant comes from the scale
 // tensors its node names, and its bytes equal its planned bank.
 /// The derived FP8 constants of a plan, keyed by their Direct names.

@@ -139,6 +139,7 @@ pub(crate) fn dump_json_spaced(v: &JsonValue) -> String {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn py_json(v: &JsonValue) -> String {
     with_tape(|tape| {
         let root = push_json(tape, v);

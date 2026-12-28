@@ -333,7 +333,7 @@ pub(crate) fn dense(tensor: &Tensor, dims: &[u32], bytes: u64) -> std::result::R
 
 /// A pinned kernel with one launch of it: its scalars and its index space.
 #[derive(Clone, Copy)]
-pub(crate) struct Pinned {
+pub struct Pinned {
     pub file: &'static str,
     pub spec: KernelSpec<'static>,
     pub scalars: &'static [u32],

@@ -973,13 +973,11 @@ pub mod card {
     use super::*;
     use crate::engine::{
         direct_vit::{
-            AdapterWeights, DirectVit, Form, Hold, LayerWeights, Norm, Patches, Projection, Tower,
+            AdapterWeights, DirectVit, Form, LayerWeights, Norm, Patches, Projection, Tower,
             Workspace,
         },
-        lane_media::Fault,
     };
     use g2cf_exec::runtime::dag::DagSession;
-    use std::sync::Arc;
 
     type Error = Box<dyn std::error::Error>;
 
@@ -1078,16 +1076,6 @@ pub mod card {
         pub fn hbm_split(spec: &NemoChonkSpec, max_patches: u64) -> Result<[u64; 2], Error> {
             let t = tower(spec, max_patches)?;
             DirectVit::hbm_split(&t)
-        }
-
-        /// `[weights, shared_inputs, borrowed_work]` split for workspace sharing.
-        pub(crate) fn hbm_parts(
-            spec: &NemoChonkSpec,
-            max_patches: u64,
-            hold: Hold,
-        ) -> Result<[u64; 3], Error> {
-            let t = tower(spec, max_patches)?;
-            DirectVit::hbm_parts(&t, hold)
         }
 
         /// Allocates buffers, prepares DAG programs, and uploads all vision weights from
@@ -1296,25 +1284,6 @@ pub mod card {
                 |i, rows| channel_major_merge(rows, grids[i].0, grids[i].1, hidden, m),
                 stop,
             )
-        }
-
-        /// Encodes as many leading images as share one card run (shared engine lane interface).
-        pub(crate) fn first(
-            &self,
-            session: &mut DagSession,
-            images: &[Arc<PreparedImage>],
-        ) -> Result<Vec<Vec<u16>>, Fault> {
-            let run = self
-                .vit
-                .first_run(images)
-                .map_err(|e| Fault::Request(e.to_string()))?;
-            run.iter()
-                .try_for_each(|im| self.front.check_prepared(im))
-                .map_err(Fault::Request)?;
-            let rows = self
-                .encode(session, &run, &|| false)
-                .map_err(|e| Fault::Device(e.to_string()))?;
-            rows.ok_or_else(|| Fault::Request("the request was cancelled during image encoding".into()))
         }
 
         /// Releases all prepared DAG programs before closing `session`.

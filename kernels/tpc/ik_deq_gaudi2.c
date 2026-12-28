@@ -14,9 +14,6 @@
 //  in2 lut i8 {256} (W4 only)
 //  gate-up out0 wg, out1 wu bf16 {NE EF, IN}        down out0 w2 bf16 {OUT, NE EF}
 //  index space {IN / BLK, TILES, NE}.   scalar: EF
-// -DBLOCKS (gate-up, Direct): wg and wu stored expert-block-major, bf16 {EB EF, IN, NE / EB}: block b holds experts b EB ..
-// b EB + EB - 1 as its own dense [IN, EB EF] matrix, so a product reads one block of columns as one dense view.
-// scalar: EB, after EF
 // -DBANK (Direct): one matrix per expert as the routed products read it, K rows of N, in P equal pieces of its N columns:
 //   gate-up: out0 w bf16 {2 EF / P, IN, NE, P}: piece q holds gate channels q EF / P .. and then the same up channels
 //   down:    out0 w bf16 {OUT / P, EF, NE, P}:  piece q holds output channels q OUT / P ..; row = the channel's pair-order position
@@ -67,8 +64,6 @@ static inline float64 over(const float64 p)
 
 #ifdef BANK
 void main(tensor codes, tensor scales, LUT_PAR OUT_PAR, int P)
-#elif defined(BLOCKS)
-void main(tensor codes, tensor scales, LUT_PAR OUT_PAR, int EF, int EB)
 #else
 void main(tensor codes, tensor scales, LUT_PAR OUT_PAR, int EF)
 #endif
@@ -144,11 +139,7 @@ void main(tensor codes, tensor scales, LUT_PAR OUT_PAR, int EF)
                     v_bf16_st_tnsr(gc, w, blo);
                     v_bf16_st_tnsr(uc, w, bhi);
 #elif defined(GU)
-#ifdef BLOCKS
-                    const int5 oc = {(e % EB) * EF + 128 * tt, col, e / EB, 0, 0};
-#else
                     const int5 oc = {e * EF + 128 * tt, col, 0, 0, 0};
-#endif
                     v_bf16_st_tnsr(oc, wg, blo);
                     v_bf16_st_tnsr(oc, wu, bhi);
 #else

@@ -342,7 +342,7 @@ fn stages(model: &str, file: &str) {
     let nv12 = vec![90u8; one.width * one.height * 3 / 2];
     let colour = gaudium::media::Colour { matrix: gaudium::media::surface::YuvMatrix::Bt709, full: false };
     step("  of it: the colours of one frame", 9, || gaudium::media::surface::nv12_to_rgb8(&nv12, one.width, one.height, one.width, colour).expect("colours"));
-    step("resizing one frame", 9, || small(one.clone()));
+    step("resizing one frame", 9, || small(one.clone()).expect("a picture"));
     let resized = step("decoding and resizing as the server does", 3, || MediaRuntime::decode_on_processor(true, &bytes, &kept, &small, &|| false).expect("frames"));
     let t = vs.temporal as usize;
     let n = kept.len();

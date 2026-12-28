@@ -84,7 +84,6 @@ pub(super) fn emit_sparse_mqa_mixer(
     let wr_logit = sw.mixer_write_logit.ok_or("trunk Sparse MQA missing mixer_write_logit")?;
     let ret_logit = sw.mixer_retention_logit.ok_or("trunk Sparse MQA missing mixer_retention_logit")?;
     let h_q = dsa_geom.q_heads;
-    let h_idx = dsa_geom.idx_heads;
 
     // What the write before left, or else the buffers the first program of a chunk fills. An index
     // scan reads BF16 rows, so FP8 rows alone are enough only without one.
@@ -136,7 +135,6 @@ pub(super) fn emit_sparse_mqa_mixer(
             d,
             s,
             h_q,
-            h_idx,
             chunk_rows,
             c0,
             norm_eps,
@@ -251,7 +249,6 @@ pub(super) fn emit_sparse_mqa_mixer_chunk(
     d: u32,
     s: u32,
     h_q: u32,
-    h_idx: u32,
     sub_rows: u32,
     chunk_row_offset: u32,
     norm_eps: f32,

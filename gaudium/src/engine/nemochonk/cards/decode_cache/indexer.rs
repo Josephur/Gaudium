@@ -6,24 +6,21 @@ use super::stage_plan::PinnedLauncher;
 use super::wide_moe::ExpertClass;
 use crate::engine::direct_abi::Pinned;
 use crate::engine::nemochonk::cards::direct_stage::ScratchBump;
-use crate::engine::nemochonk::cards::fp8_linear::{fanout_scratch_bytes, linear_scratch_bytes};
 use crate::engine::nemochonk::cards::stage_loader::{
-    FfnWeightsPlan, MixerWeightsPlan, SparseMqaWeightSpans, SparseMqaWeightsPlan,
+    SparseMqaWeightSpans, SparseMqaWeightsPlan,
 };
-use crate::engine::nemochonk::experts::dense::{DenseFfnConfig, DenseFfnScratchLayout};
-use crate::engine::nemochonk::experts::moe::{emit_bf16_nk_rows, MoeBlockConfig, MoeScratchLayout};
+use crate::engine::nemochonk::experts::moe::emit_bf16_nk_rows;
 use crate::engine::nemochonk::experts::weights::DensePrecision;
-use crate::engine::nemochonk::recurrent::{GdpGeometry, GDP_DK, GDP_DV, GDP_HOUSEHOLDER};
 use crate::engine::nemochonk::sparse::{
     bitmap_groups, dsa_dag_predecessors, dsa_step_access, indexer_two_stage_batches, lower_idx_prep,
-    lower_indexer_scan, lower_layernorm, DsaAttnDecodeWork, DsaGeometry, DsaIndexerWork,
+    lower_indexer_scan, lower_layernorm, DsaGeometry, DsaIndexerWork,
     DsaLayerCache, DsaStep, DSA_HEAD_DIM, DSA_IDX_HEAD_DIM, DSA_STAGE1_CHUNK,
 };
-use crate::engine::nemochonk::spec::{DsaSharing, NemoChonkSpec};
+use crate::engine::nemochonk::spec::DsaSharing;
 use crate::engine::nemochonk::state::BoundSparseBlock;
 use g2cf_exec::arena::Span;
 use g2cf_exec::packets::dag::{Node, Operation};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 pub(in crate::engine::nemochonk::cards) fn push_unique_span(reuse: &mut Vec<Span>, seen: &mut BTreeSet<(u64, u64)>, span: Span) {
     if seen.insert((span.address(), span.bytes())) {
@@ -406,121 +403,4 @@ pub(in crate::engine::nemochonk::cards) fn lower_decode_indexer(
         cache, cursor, s_out_pos, g_sc, reuse,
     )?);
     Ok(idx_prep_steps)
-}
-
-/// Conservative upper bound on transient scratch bytes consumed by one block at `sub_rows <= 16`.
-pub(super) fn estimate_block_scratch_bytes(
-    spec: &NemoChonkSpec,
-    blk_plan: &crate::engine::nemochonk::cards::stage_loader::StageBlockPlan,
-    gdp_geom: GdpGeometry,
-    dsa_geom: DsaGeometry,
-    dense_cfgs: &BTreeMap<usize, DenseFfnConfig>,
-    moe_cfgs: &BTreeMap<usize, MoeBlockConfig>,
-    sub_rows: u32,
-    ctx_bucket: u32,
-    use_wide_moe: bool,
-) -> u64 {
-    let d = u64::from(spec.dim as u32);
-    let r = u64::from(sub_rows);
-    let mixer_bytes = match &blk_plan.mixer {
-        MixerWeightsPlan::Gdp(gp) => {
-            let h = u64::from(gdp_geom.heads);
-            let conv_dim = u64::from(gdp_geom.conv_channels);
-            let out_dim = h * u64::from(GDP_DV);
-            let fp8_bytes = if gp.proj_precision == DensePrecision::Fp8 {
-                fanout_scratch_bytes(sub_rows, d as u32, &[conv_dim as u32, out_dim as u32])
-                    + linear_scratch_bytes(sub_rows, out_dim as u32, d as u32)
-            } else {
-                0
-            };
-            (d * r * 2) * 2
-                + conv_dim * r * 2
-                + out_dim * r * 4
-                + u64::from(gp.decay_pad_rows + gp.beta_pad_rows) * r * 2
-                + 64 * r * 4 * (1 + u64::from(GDP_HOUSEHOLDER))
-                + u64::from(GDP_DK) * h * r * 4 * (1 + u64::from(GDP_HOUSEHOLDER))
-                + u64::from(GDP_DV) * h * r * 4 * (1 + u64::from(GDP_HOUSEHOLDER))
-                + fp8_bytes
-                + (256 << 10)
-        }
-        MixerWeightsPlan::SparseMqa(sp) => {
-            let h_q = u64::from(dsa_geom.q_heads);
-            let h_idx = u64::from(dsa_geom.idx_heads);
-            let topk = u64::from(dsa_geom.topk);
-            let idx_bytes = if sp.indexer.is_some() {
-                let raw_bf16 = dsa_geom.decode_raw_bf16(ctx_bucket);
-                let raw_el = if raw_bf16 { 2u64 } else { 4u64 };
-                if dsa_geom.decode_idx_fastpath {
-                    let use_two_stage = dsa_geom.uses_two_stage_scan(ctx_bucket, sub_rows, raw_bf16);
-                    let (scan_keys, raw_banks, cand_bm_bytes) = if !use_two_stage {
-                        let bm = u64::from(ctx_bucket.div_ceil(8192)) * 1_024 * r;
-                        (u64::from(ctx_bucket), 1u64, bm)
-                    } else {
-                        let n_chunks = ctx_bucket.div_ceil(DSA_STAGE1_CHUNK);
-                        let batch = dsa_geom.step_chunks_batch(sub_rows, n_chunks);
-                        let banks = if indexer_two_stage_batches(ctx_bucket, batch) >= 2 {
-                            2u64
-                        } else {
-                            1u64
-                        };
-                        let cand = u64::from(n_chunks) * topk * r * 8;
-                        let bm1 = u64::from(batch) * r * 4_096;
-                        let bm2 = u64::from((n_chunks * dsa_geom.topk).div_ceil(8192)) * 1_024 * r;
-                        (u64::from(batch * DSA_STAGE1_CHUNK), banks, cand + bm1 + bm2)
-                    };
-                    d * r * 2
-                        + h_idx * u64::from(DSA_IDX_HEAD_DIM) * r * 4
-                        + scan_keys * (raw_banks * h_idx * raw_el + 4) * r
-                        + cand_bm_bytes
-                        + (4 << 20)
-                } else {
-                    let use_two_stage = DsaGeometry::scan_needs_merge(ctx_bucket, sub_rows);
-                    let scan_keys = if !use_two_stage {
-                        u64::from(ctx_bucket)
-                    } else {
-                        let n_chunks = ctx_bucket.div_ceil(DSA_STAGE1_CHUNK);
-                        u64::from(dsa_geom.step_chunks_batch(sub_rows, n_chunks) * DSA_STAGE1_CHUNK)
-                    };
-                    d * r * 2
-                        + h_idx * u64::from(DSA_IDX_HEAD_DIM) * r * 4
-                        + scan_keys * (h_idx * raw_el + 4) * r
-                        + (8 << 20)
-                }
-            } else {
-                0
-            };
-            let fp8_bytes = if sp.proj_precision == DensePrecision::Fp8 {
-                let q_dim = (h_q * u64::from(DSA_HEAD_DIM)) as u32;
-                fanout_scratch_bytes(sub_rows, d as u32, &[q_dim, DSA_HEAD_DIM, DSA_HEAD_DIM])
-                    + linear_scratch_bytes(sub_rows, q_dim, d as u32)
-            } else {
-                0
-            };
-            let attn_bytes = (d * r * 2) * 2
-                + h_q * u64::from(DSA_HEAD_DIM) * r * 6
-                + DsaAttnDecodeWork::bytes_needed(dsa_geom, sub_rows)
-                + fp8_bytes
-                + (1 << 20);
-            idx_bytes + attn_bytes
-        }
-    };
-    let ffn_bytes = match &blk_plan.ffn {
-        FfnWeightsPlan::None => 0,
-        FfnWeightsPlan::Dense(_) => dense_cfgs
-            .get(&blk_plan.block_idx)
-            .and_then(|c| DenseFfnScratchLayout::plan(c, sub_rows).ok())
-            .map_or(8 << 20, |l| l.total_bytes + (1 << 20)),
-        FfnWeightsPlan::ShortcutMoe(_) => {
-            if use_wide_moe {
-                // WideMoe executes in its own unit with a fresh `group_work_base`.
-                0
-            } else {
-                moe_cfgs
-                    .get(&blk_plan.block_idx)
-                    .and_then(|c| MoeScratchLayout::plan(c, sub_rows).ok())
-                    .map_or(16 << 20, |l| l.total_bytes + (1 << 20))
-            }
-        }
-    };
-    mixer_bytes + ffn_bytes + (2 << 20)
 }

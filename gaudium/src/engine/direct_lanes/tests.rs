@@ -1426,7 +1426,9 @@ fn lanes_step_apart_while_that_takes_less_time_a_token() {
     pace.shared(10.0);
     assert!(apart(&mut pace, 0..2), "then the lanes' own");
     for _ in 0..40 {
-        [(0, 12.0, 3), (1, 5.0, 1), (2, 8.0, 4)].map(|(lane, ms, n)| pace.took(lane, Some(ms), n));
+        for (lane, ms, n) in [(0, 12.0, 3), (1, 5.0, 1), (2, 8.0, 4)] {
+            pace.took(lane, Some(ms), n);
+        }
     }
     pace.spent = [0.0; 3];
     assert!(apart(&mut pace, 0..2), "4 + 5 ms against 10");
@@ -1437,7 +1439,9 @@ fn lanes_step_apart_while_that_takes_less_time_a_token() {
         let apart = apart(&mut pace, 0..3);
         spent[usize::from(apart)] += if apart { 25.0 } else { 10.0 };
         if apart {
-            [(0, 12.0, 3), (1, 5.0, 1), (2, 8.0, 4)].map(|(lane, ms, n)| pace.took(lane, Some(ms), n));
+            for (lane, ms, n) in [(0, 12.0, 3), (1, 5.0, 1), (2, 8.0, 4)] {
+                pace.took(lane, Some(ms), n);
+            }
         } else {
             pace.shared(10.0);
         }
@@ -1450,7 +1454,9 @@ fn lanes_step_apart_while_that_takes_less_time_a_token() {
         n += 1;
         assert!(n < 1000);
         if apart(&mut pace, 0..3) {
-            [(0, 12.0, 3), (1, 5.0, 5), (2, 8.0, 4)].map(|(lane, ms, n)| pace.took(lane, Some(ms), n));
+            for (lane, ms, n) in [(0, 12.0, 3), (1, 5.0, 5), (2, 8.0, 4)] {
+                pace.took(lane, Some(ms), n);
+            }
         } else {
             pace.shared(10.0);
         }
@@ -1469,7 +1475,9 @@ fn a_way_that_stays_slower_is_tried_less_and_less() {
             last = pace.way(0..2, true, false);
             if last == Way::Own {
                 // (4 tokens a lane in 32 ms)
-                [0, 1].map(|lane| pace.took(lane, Some(16.0), 4));
+                for lane in [0, 1] {
+                    pace.took(lane, Some(16.0), 4);
+                }
                 ms += 32.0;
             } else {
                 pace.shared(shared);
@@ -1495,7 +1503,9 @@ fn a_trial_that_finds_another_time_is_soon_followed_by_the_next() {
     let trial = |pace: &mut LanePace, shared: f64| {
         let mut ms = 0.0;
         while pace.way(0..2, true, false) == Way::Own {
-            [0, 1].map(|lane| pace.took(lane, Some(16.0), 4));
+            for lane in [0, 1] {
+                pace.took(lane, Some(16.0), 4);
+            }
             ms += 32.0;
         }
         pace.shared(shared);
@@ -1526,7 +1536,9 @@ fn the_first_drafts_of_a_request_do_not_decide_its_steps() {
     for i in 0..40 {
         assert!(apart(&mut pace, 0..2), "step {i}");
         let n = if i < 2 { 1 } else { 3 + i % 2 };
-        [0, 1].map(|lane| pace.took(lane, Some(11.0), n));
+        for lane in [0, 1] {
+            pace.took(lane, Some(11.0), n);
+        }
     }
     for _ in 0..3 {
         pace.begins(0, &[7]);
@@ -1535,12 +1547,16 @@ fn the_first_drafts_of_a_request_do_not_decide_its_steps() {
         for i in 0..40 {
             assert!(apart(&mut pace, 0..2), "step {i}");
             let n = if i < 2 { 1 } else { 3 + i % 2 };
-            [0, 1].map(|lane| pace.took(lane, Some(11.0), n));
+            for lane in [0, 1] {
+                pace.took(lane, Some(11.0), n);
+            }
         }
     }
     // drafts that go on failing do
     for _ in 0..40 {
-        [0, 1].map(|lane| pace.took(lane, Some(11.0), 1));
+        for lane in [0, 1] {
+            pace.took(lane, Some(11.0), 1);
+        }
     }
     assert!((0..20).filter(|_| apart(&mut pace, 0..2)).count() <= LanePace::TRIAL as usize);
 }
@@ -2759,7 +2775,7 @@ fn a_chat_on_its_way_to_host_memory_is_whole_or_counts_for_what_it_is() {
         let behind = |lanes: &LaneLoop| lanes.tiles.as_ref().unwrap().reuse.as_ref().unwrap().has_behind();
         assert!(behind(&lanes), "{case}");
         let stop = |lanes: &mut LaneLoop, card: &mut MockCard| lanes.step(card, vec![], &[1], Default::default()).unwrap();
-        let (mut lane, mut whole) = (1, true);
+        let mut lane = 1;
         match case {
             "in the other lane" => lane = 0,
             "another request" => {
@@ -2777,7 +2793,6 @@ fn a_chat_on_its_way_to_host_memory_is_whole_or_counts_for_what_it_is() {
                 let failed = (0..5_000).any(|_| lanes.step(&mut card, vec![], &[], Default::default()).is_err());
                 assert!(failed && !behind(&lanes));
                 card.copies_left = None;
-                whole = false;
                 // (the session ends with it; host memory is the next one's)
                 let store = lanes.prefix_stats().unwrap().host.unwrap();
                 assert_eq!(store.get().0.saves, 0);
@@ -2787,7 +2802,7 @@ fn a_chat_on_its_way_to_host_memory_is_whole_or_counts_for_what_it_is() {
         }
         lanes.step(&mut card, vec![ask(lane, &turn, 3, true)], &[], Default::default()).unwrap();
         let reply = finish(&mut lanes, &mut card, lane);
-        assert_eq!((reply.reused_tokens == 58 * 512, whole), (true, true), "{case}: {}", reply.reused_tokens);
+        assert_eq!(reply.reused_tokens, 58 * 512, "{case}");
         assert_eq!(reply.generated_tokens, alone(1, &turn, 3), "{case}");
     }
 }

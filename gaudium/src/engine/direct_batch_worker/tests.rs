@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Mutex;
 
 #[test]
 fn a_stop_during_the_last_look_at_the_programs_ends_a_worker_without_an_error() {
@@ -382,7 +383,9 @@ fn a_later_session_knows_what_the_lanes_keep() {
     });
     let mut link = Link::new(parent).unwrap();
     assert_eq!(link.code().unwrap(), READY);
-    (0..6).for_each(|_| drop(link.recv_u64().unwrap()));
+    for _ in 0..6 {
+        link.recv_u64().unwrap();
+    }
     let prefix = link.recv_prefix().unwrap();
     link.recv_widths().unwrap();
     assert_eq!(link.code().unwrap(), 0);
@@ -404,7 +407,7 @@ fn a_later_session_knows_what_the_lanes_keep() {
     assert_eq!([&a, &b].map(|p| lane_of(p.clone())), [0, 1]);
     assert_eq!([[a, vec![3; 9]].concat(), [b, vec![3; 9]].concat(), vec![3; 700]].map(&mut lane_of), [0, 1, 2]);
     drop(proxy);
-    worker.join().unwrap().unwrap();
+    let _ = worker.join().unwrap().unwrap();
 }
 
 /// The next turn of a chat is read ahead in the lane that holds the chat, and in none once another chat
@@ -454,7 +457,9 @@ fn a_turn_is_read_ahead_only_where_its_chat_is() {
     let worker = std::thread::spawn(move || serve_on_link(PROFILE, &mut Link::new(child).unwrap(), &mut Lanes { seen: to, run: None }));
     let mut link = Link::new(parent).unwrap();
     assert_eq!(link.code().unwrap(), READY);
-    (0..6).for_each(|_| drop(link.recv_u64().unwrap()));
+    for _ in 0..6 {
+        link.recv_u64().unwrap();
+    }
     assert!(link.recv_prefix().unwrap().is_none());
     link.recv_widths().unwrap();
     assert_eq!(link.code().unwrap(), 0);
@@ -478,7 +483,7 @@ fn a_turn_is_read_ahead_only_where_its_chat_is() {
     proxy.generate_cancellable(&c, &GenParams { cache_prompt: false, ..one }, None, &mut |_| {}).unwrap();
     assert!(!proxy.is_poisoned());
     drop(proxy);
-    worker.join().unwrap().unwrap();
+    let _ = worker.join().unwrap().unwrap();
     assert_eq!(*seen.lock().unwrap(), [(2, 950, true, true), (0, 700, true, false), (0, 750, true, true), (1, 850, true, true), (0, 700, false, false)]);
 }
 
@@ -548,7 +553,9 @@ fn a_turn_is_read_ahead_without_the_dose_of_the_server() {
     let worker = std::thread::spawn(move || serve_on_link(PROFILE, &mut Link::new(child).unwrap(), &mut lanes));
     let mut link = Link::new(parent).unwrap();
     assert_eq!(link.code().unwrap(), READY);
-    (0..6).for_each(|_| drop(link.recv_u64().unwrap()));
+    for _ in 0..6 {
+        link.recv_u64().unwrap();
+    }
     assert!(link.recv_prefix().unwrap().is_none());
     link.recv_widths().unwrap();
     assert_eq!(link.code().unwrap(), 0);
@@ -574,7 +581,7 @@ fn a_turn_is_read_ahead_without_the_dose_of_the_server() {
     st.set(&off).unwrap();
     ask(None);
     drop(proxy);
-    worker.join().unwrap().unwrap();
+    let _ = worker.join().unwrap().unwrap();
     let dose = |d: f32| Some(d.to_bits());
     assert_eq!(*seen.lock().unwrap(), [
         (2, Reuse::Ahead, dose(0.0)),
@@ -631,7 +638,9 @@ fn a_step_of_a_drafting_lane_picks_several_rows_and_reports_its_drafts() {
     let worker = std::thread::spawn(move || serve_on_link(PROFILE, &mut Link::new(child).unwrap(), &mut Three(700)));
     let mut link = Link::new(parent).unwrap();
     assert_eq!(link.code().unwrap(), READY);
-    (0..6).for_each(|_| drop(link.recv_u64().unwrap()));
+    for _ in 0..6 {
+        link.recv_u64().unwrap();
+    }
     link.recv_prefix().unwrap();
     link.recv_widths().unwrap();
     assert_eq!(link.code().unwrap(), 0);
@@ -670,7 +679,7 @@ fn a_step_of_a_drafting_lane_picks_several_rows_and_reports_its_drafts() {
         assert!(matches!(&ask(Some(k))[..], [e] if e.contains("only available on one lane")));
     }
     drop(proxy);
-    worker.join().unwrap().unwrap();
+    let _ = worker.join().unwrap().unwrap();
 }
 
 /// What two requests of six tokens hear on lanes that announce these draft widths, of which the first
@@ -738,7 +747,9 @@ fn heard_on_lanes_with(widths: &[u64]) -> [Vec<String>; 2] {
     let worker = std::thread::spawn(move || serve_on_link(PROFILE, &mut Link::new(child).unwrap(), &mut srv));
     let mut link = Link::new(parent).unwrap();
     assert_eq!(link.code().unwrap(), READY);
-    (0..6).for_each(|_| drop(link.recv_u64().unwrap()));
+    for _ in 0..6 {
+        link.recv_u64().unwrap();
+    }
     link.recv_prefix().unwrap();
     let told = link.recv_widths().unwrap();
     assert_eq!(link.code().unwrap(), 0);
@@ -762,7 +773,7 @@ fn heard_on_lanes_with(widths: &[u64]) -> [Vec<String>; 2] {
     });
     proxy.serve_lanes(&mut Queue(jobs.collect())).unwrap();
     drop(proxy);
-    worker.join().unwrap().unwrap();
+    let _ = worker.join().unwrap().unwrap();
     events.map(|e| std::mem::take(&mut *e.lock().unwrap()))
 }
 
@@ -854,7 +865,9 @@ fn each_lane_s_readouts_reach_their_own_request() {
     let worker = std::thread::spawn(move || serve_on_link(PROFILE, &mut Link::new(child).unwrap(), &mut Telling(vec![None, None])));
     let mut link = Link::new(parent).unwrap();
     assert_eq!(link.code().unwrap(), READY);
-    (0..6).for_each(|_| drop(link.recv_u64().unwrap()));
+    for _ in 0..6 {
+        link.recv_u64().unwrap();
+    }
     link.recv_prefix().unwrap();
     link.recv_widths().unwrap();
     assert_eq!(link.code().unwrap(), 0);
@@ -959,7 +972,9 @@ fn a_lane_takes_its_requests_images_and_may_refuse_them() {
     });
     let mut link = Link::new(parent).unwrap();
     assert_eq!(link.code().unwrap(), READY);
-    (0..6).for_each(|_| drop(link.recv_u64().unwrap()));
+    for _ in 0..6 {
+        link.recv_u64().unwrap();
+    }
     link.recv_prefix().unwrap();
     link.recv_widths().unwrap();
     assert_eq!(link.code().unwrap(), 0);
@@ -997,7 +1012,7 @@ fn a_lane_takes_its_requests_images_and_may_refuse_them() {
     assert!(got[2].1.contains("placeholder"), "{got:?}");
     assert!(!proxy.is_poisoned());
     drop(proxy);
-    worker.join().unwrap().unwrap();
+    let _ = worker.join().unwrap().unwrap();
 }
 
 #[test]
@@ -1088,7 +1103,7 @@ fn a_cancelled_request_ends_within_two_steps_and_the_worker_serves_the_next_one(
     let r = proxy.generate_cancellable(&[1, 2], &plain(2), None, &mut |_| {}).unwrap();
     assert_eq!(r.generated_tokens, vec![4, 5]);
     drop(proxy);
-    worker.join().unwrap().unwrap();
+    let _ = worker.join().unwrap().unwrap();
 }
 
 #[test]
@@ -1179,7 +1194,7 @@ fn batch_wire_worker_loop_round_trip() -> io::Result<()> {
 
     client.tag(CLOSE)?;
     client.flush()?;
-    handle.join().unwrap().unwrap();
+    let _ = handle.join().unwrap().unwrap();
     Ok(())
 }
 
@@ -1360,7 +1375,7 @@ fn worker_ready_handshake_rejects_mismatched_steer_patch_digest() -> io::Result<
         assert_eq!(res.is_ok(), expect_ok, "worker_digest={worker_digest:?} res={res:?}");
         link.tag(CLOSE)?;
         link.flush()?;
-        handle.join().unwrap().unwrap();
+        let _ = handle.join().unwrap().unwrap();
     }
     Ok(())
 }
@@ -1532,7 +1547,7 @@ fn steered_untapped_lanes_report_no_readout_reason_for_insight_requests() {
     assert!(why.contains("steering readouts"), "{why}");
     assert!(tap.take_no_readout().is_none(), "reason is delivered once");
     drop(proxy);
-    worker.join().unwrap().unwrap();
+    let _ = worker.join().unwrap().unwrap();
 }
 
 /// Recheck Finding 1: on a 2-lane worker whose `clear_all()` wipes pending per-lane doses,
@@ -1613,7 +1628,7 @@ fn generate_cancellable_preserves_pinned_steer_dose_across_clear_all_on_two_lane
     };
     proxy.generate_cancellable(&[1, 2], &p_host, None, &mut |_| {}).unwrap();
     drop(proxy);
-    worker.join().unwrap().unwrap();
+    let _ = worker.join().unwrap().unwrap();
     let got = seen.lock().unwrap().clone();
     assert_eq!(got, vec![Some(3.5), Some(3.5)], "pending steer dose was wiped by clear_all in serve_one");
 }
@@ -1695,7 +1710,7 @@ fn steer_auto_wire_round_trip_and_verdict_persists_across_runs() {
     proxy.generate_cancellable(&[10, 20, 30, 40, 7], &p2, None, &mut |_| {}).unwrap();
 
     drop(proxy);
-    worker.join().unwrap().unwrap();
+    let _ = worker.join().unwrap().unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
         vec!["auto:None:3".to_string(), "fixed:2.50".to_string()],

@@ -1,4 +1,14 @@
 //! Plans and prepares the programs of the drafter.
+//!
+//! Eliminates per-cycle MTP host prepare (~7.5 ms across 40 DAGs + 8 eDMAs), inter-depth H2D/D2H
+//! copies (~1.9 ms), and FP32 logits downloads + host argmax (~3.7 ms) by:
+//! 1. Replacing the two pitched eDMAs (`[e_n, h_n] -> cat`) with `direct_row_cat_gaudi2.o` inside
+//!    the compute DAG (0 eDMAs, 0 DAG breaks).
+//! 2. Skipping unused final-layer `Bf16Add + emit_mtp_moe + mtp.norm` during `Prime` (when only
+//!    MTP's Sparse MQA KV/indexer cache is populated).
+//! 3. Running `BF16 LM head -> ga_argmax_gaudi2.o` on-card inside each draft depth and feeding
+//!    `(s_tok_out[d], s_h_carry[d & 1])` directly into depth `d + 1` in HBM across ONE
+//!    `DagSession::run_sequence`, downloading only 384 bytes (3 picked `i32` draft tokens) at end!
 
 use super::mtp::{
     CachedMtpProgram, MtpCtrlLayout, MtpDecodeUnit, MtpProgramCtrl, MtpProgramKey, MtpProgramKind,
@@ -471,7 +481,6 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_mtp_program(
     let mut to_stage: Vec<(&'static str, KernelSpec<'static>)> = Vec::new();
     let mut staged_seen: BTreeSet<&'static str> = BTreeSet::new();
     let mut compile_units: Vec<MtpCompileUnit> = Vec::new();
-    let mut total_nodes = 0usize;
 
     let ctrl_out = {
         let probe = ProbeLauncher::new()?;
@@ -499,7 +508,6 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_mtp_program(
         for (ui, u) in planned.units.into_iter().enumerate() {
             match u {
                 MtpDecodeUnit::Plain(g) => {
-                    total_nodes += g.nodes.len();
                     compile_units.push(MtpCompileUnit::Plain {
                         unit_idx: ui,
                         reuse: g.reuse,
@@ -649,7 +657,6 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_mtp_program(
                             "verify cached WideMtp layer {layer_idx} T={rows} p={pi}: {e}"
                         ).into());
                     }
-                    total_nodes += 1;
                     dags.push(dag);
                 }
             }
@@ -659,6 +666,5 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_mtp_program(
     Ok(CachedMtpProgram {
         ctrl: ctrl_out,
         dags,
-        total_nodes,
     })
 }

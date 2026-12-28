@@ -19,7 +19,9 @@ use crate::engine::mem_report::MemReport;
 use crate::engine::qwen3::prefix_cache::ImageId;
 #[cfg(test)]
 use crate::steer::Ask;
-use crate::steer::{self, Control, Mode, Source as SteerSource, Steering};
+#[cfg(test)]
+use crate::steer::Control;
+use crate::steer::{self, Mode, Source as SteerSource, Steering};
 use crate::synapse::recipe_cache::Sha256;
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
@@ -345,6 +347,7 @@ pub(crate) struct AutoVerdict {
 /// Resolves a manual control's exact fixed-point dose (`0.0` when disabled).
 // TODO(rusty-bends-overhaul): disabled control yields exact `0.0`, enabled manual control yields
 // a finite value inside `[-DOSE_LIMIT, +DOSE_LIMIT]` on the fixed-point grid.
+#[cfg(test)]
 pub(crate) fn manual_dose(ctl: &Control) -> std::result::Result<f32, String> {
     if !ctl.enabled {
         return Ok(0.0);

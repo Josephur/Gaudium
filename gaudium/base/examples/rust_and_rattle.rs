@@ -100,7 +100,7 @@ fn json_answers(dice: &mut Dice, texts: &[Vec<u8>]) -> [usize; 2] {
         right[a.is_ok() as usize] += 1;
         // the same as a checked text
         if let Ok(t) = std::str::from_utf8(b) {
-            both::compare(both::Part::Json, b.len(), || json::parse_in_rust(b), || json::in_rattle::parse_str(t));
+            let _ = both::compare(both::Part::Json, b.len(), || json::parse_in_rust(b), || json::in_rattle::parse_str(t));
         }
     };
     for round in 0..150_000 {
@@ -287,7 +287,7 @@ fn main() {
         race("base64 encode", n, || drop(black_box(base64::encode_in_rust(black_box(&data)))), || drop(black_box(String::from_utf8(gaudium_rattle::files::base64::encode(black_box(&data))).unwrap())));
         race("base64 decode", text.len(), || drop(black_box(base64::decode_in_rust(black_box(&text)))), || drop(black_box(gaudium_rattle::files::base64::decode(black_box(text.as_bytes())))));
     }
-    let mut json = |name: &str, b: &[u8]| race(name, b.len(), || drop(black_box(json::parse_in_rust(black_box(b)))), || drop(black_box(json::in_rattle::parse(black_box(b)))));
+    let json = |name: &str, b: &[u8]| race(name, b.len(), || drop(black_box(json::parse_in_rust(black_box(b)))), || drop(black_box(json::in_rattle::parse(black_box(b)))));
     json("json, chat of 2 turns", &chat(2, 0, &mut dice));
     json("json, chat of 40 turns", &chat(40, 0, &mut dice));
     json("json, chat with a picture", &chat(4, 1_000_000, &mut dice));

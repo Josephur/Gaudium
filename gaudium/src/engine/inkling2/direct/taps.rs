@@ -217,11 +217,6 @@ mod tests {
     use crate::engine::inkling2::{try_build_step_graph, IK_CHUNK};
     use g2cf_exec::arena::Arena;
 
-    /// The plan of a load of one lane that steers `app`, if any, and its buffers as the engine carves them.
-    fn carved(d: &IkDims, ctx: u64, app: Option<usize>) -> (Plan, Buffers) {
-        carved_lanes(d, ctx, 1, TapRows::default(), app)
-    }
-
     fn carved_lanes(d: &IkDims, ctx: u64, lanes: usize, taps: TapRows, app: Option<usize>) -> (Plan, Buffers) {
         let p = plan::fit_lanes_steered(d, ctx, u64::MAX, lanes, Default::default(), taps, [0; 3], plan::MAX_TILE, app).unwrap();
         let mut arena = Arena::hbm(0x1001_6000_0000_0000, 96 << 30).unwrap();

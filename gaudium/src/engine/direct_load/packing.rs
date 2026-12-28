@@ -168,6 +168,7 @@ unsafe extern "C" {
 /// Pure thread budget helper for [`fair_threads_for_stages`] when all stages share `avail_cpus`.
 // TODO(rusty-bends-overhaul): `1 <= fair_thread_budget(avail, stages) <= 12` and
 // `stages * fair_thread_budget(avail, stages) <= max(avail, stages)`.
+#[cfg(test)]
 pub(crate) fn fair_thread_budget(avail_cpus: usize, world_size: usize) -> usize {
     fair_thread_budget_with_host(avail_cpus, avail_cpus, world_size)
 }

@@ -863,7 +863,6 @@ mod tests {
     #[test]
     fn analytical_cauchy_schwarz_v_bounds_and_qk_only_tables() {
         // 2 heads x head_dim=2, hid=4: check exact Cauchy-Schwarz bound sqrt(H) * ||W_v * w_in||_2
-        let hid = 4usize;
         let dh = 2usize;
         let nkv = 2usize;
         let w_in: Vec<f32> = vec![1.0, 2.0, 0.5, 0.0];

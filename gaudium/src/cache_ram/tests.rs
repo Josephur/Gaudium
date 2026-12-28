@@ -203,7 +203,7 @@ const LARGE: u64 = 8 * MIB;
 #[test]
 fn a_full_store_gives_up_spare_positions_of_the_oldest_chats_before_any_chat() {
     let mut c = HostCache::new(120 * MIB, false);
-    let mut chat = |c: &mut HostCache, i: i32| save_of(c, &prompt(4 * 512 + 50, i), 4, &[1, 2, 3, 4], SMALL, LARGE).unwrap();
+    let chat = |c: &mut HostCache, i: i32| save_of(c, &prompt(4 * 512 + 50, i), 4, &[1, 2, 3, 4], SMALL, LARGE).unwrap();
     // what fits keeps every position
     let mut ids: Vec<u64> = (1..=3).map(|i| chat(&mut c, i)).collect();
     assert!(ids.iter().all(|&id| c.states_of(id) == [1, 2, 3, 4]));
@@ -941,7 +941,7 @@ fn a_prompt_from_a_file_is_one_to_resume_from_only_when_all_of_it_is_there() {
     let mut c = HostCache::new(24 * MIB, false);
     let p = prompt(3 * 512 + 1, 0);
     let first = c.open_incoming(ENG, T, &p, &[], 3, [TB, SB]).unwrap();
-    let mut put = |c: &mut HostCache, id, at: u64, state: bool| {
+    let put = |c: &mut HostCache, id, at: u64, state: bool| {
         let mut b = c.take_block(id, if state { SB } else { TB }).unwrap();
         b.as_mut_slice().fill(at as u8 + 1);
         c.put_block(id, at, state, b, 70 + at)

@@ -471,7 +471,6 @@ impl MtpProgramCtrl {
 pub(crate) struct CachedMtpProgram {
     pub ctrl: MtpProgramCtrl,
     pub dags: Vec<PreparedDag>,
-    pub total_nodes: usize,
 }
 
 impl CachedMtpProgram {

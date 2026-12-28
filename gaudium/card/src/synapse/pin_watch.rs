@@ -17,7 +17,7 @@
 //! also gets one `[pin]` line when it is pinned: extents, time, the slowest extent and the pages
 //! the kernel migrated host-wide meanwhile.
 
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const GIB: u64 = 1 << 30;

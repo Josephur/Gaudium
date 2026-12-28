@@ -31,7 +31,7 @@ pub use config::{MoeBlockConfig, MoeScratchLayout};
 pub use mtp::{emit_mtp_moe, MtpMoeConfig, MtpMoeScratchLayout};
 pub use shortcut::emit_shortcut_moe;
 pub(crate) use stages::{
-    emit_bf16_nk_rows, emit_routed_moe_core, emit_shared_bf16_core, emit_shared_fp8_bf16, emit_shared_fp8_core,
+    emit_bf16_nk_rows, emit_routed_moe_core, emit_shared_bf16_core, emit_shared_fp8_bf16,
     mv_stride_m, RoutedCoreParams, RoutedCoreScratch, RoutedCoreWeights,
 };
 

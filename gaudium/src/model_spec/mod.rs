@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::json::{parse_json, JsonError, JsonValue};
+use crate::json::{parse_json, JsonValue};
 
 mod families;
 mod helpers;

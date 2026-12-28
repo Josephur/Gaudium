@@ -609,7 +609,7 @@ mod tests {
             let reads = family(all, &mut from, rows.next_multiple_of(4096), true);
             reads.check().unwrap();
             let each = reads.each();
-            let mut own = |from: &mut u64| match lanes {
+            let own = |from: &mut u64| match lanes {
                 1 => reads.clone(),
                 _ => {
                     let own = family(all, from, rows, true);
@@ -617,7 +617,7 @@ mod tests {
                     reads.at(&caches, &own.parts().copied().collect::<Vec<_>>()).unwrap()
                 }
             };
-            let mut place = |from: &mut u64| {
+            let place = |from: &mut u64| {
                 *from += each;
                 all.subspan(*from - each, each).unwrap()
             };

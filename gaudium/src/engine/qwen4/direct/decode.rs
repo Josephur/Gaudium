@@ -1424,7 +1424,7 @@ fn only_a_refused_step_on_a_whole_session_lets_the_model_load_again() {
             let request = rx.recv().unwrap();
             let why = why();
             request.reply.send(Err(why.to_string())).unwrap();
-            Failed::from(why).closed_as_usual()?;
+            let _ = Failed::from(why).closed_as_usual()?;
             lost.map_or(Ok(()), |e| Err(e.into()))
         });
         let teardown = Teardown::default();

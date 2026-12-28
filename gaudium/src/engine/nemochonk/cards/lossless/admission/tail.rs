@@ -14,7 +14,7 @@ pub(super) fn check_transitions(
     sram: Span,
     lane: &BoundLaneState,
     geom: GdpGeometry,
-    mut att: DsaGeometry,
+    att: DsaGeometry,
     dense: &BTreeMap<usize, DenseFfnConfig>,
     moe: &BTreeMap<usize, MoeBlockConfig>,
     gdps: &BTreeMap<usize, usize>,

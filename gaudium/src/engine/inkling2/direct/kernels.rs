@@ -63,11 +63,6 @@ pub(crate) enum K {
     Embed,
     /// The FP32 parts of a product whose reduction was split, summed to BF16 (Direct only).
     Sum,
-    /// The gate-up expansion and the expert activation stored expert-block-major (Direct only):
-    /// every block of experts is a dense matrix, so one product reads one block whole.
-    DeqW4GuB,
-    DeqW8GuB,
-    MoeActB,
     /// Launches of a decode step merged with the ones that feed them ([`super::fuse`], Direct
     /// only).
     MixN,
@@ -118,7 +113,7 @@ const MAX_WIDTH: u64 = 24 * 128;
 /// Lags of a short convolution whose taps the kernels hold in local memory (two vectors each).
 const MAX_TAPS: u64 = 8;
 
-pub(crate) const DEFS: [TableKernel; 62] = [
+pub(crate) const DEFS: [TableKernel; 59] = [
     def("ik_mix_gaudi2.o", pin("1ef8c384325789a694b4917c5d527cd74c2a233ad83e62db870e6a4d5c4f9b8c4a8bcc0cf978f2bdfba1a3e1a7ca5f2a"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(I32), Output(F32)], 2, structural::<7>),
     def("ik_mixf_gaudi2.o", pin("8f68752a74c9968e272ef450b9c53d02a0c56b3eb581dbe821d11b701482e04192933adecc7dd3a2ff97b782a7cd2c27"),
@@ -185,12 +180,6 @@ pub(crate) const DEFS: [TableKernel; 62] = [
         &[Input(Bf16), Input(I32), Output(Bf16)], 0, structural::<2>),
     def("direct_f32_sum_gaudi2.o", pin("cee016afb3c9116ae9fc463a1730bfa1a0dfd017314deb6ccc10e6bf4ad3e1c39ff7eb7b5c617218310d1baa849d16d4"),
         &[Input(F32), Output(Bf16)], 1, structural::<1>),
-    def("ik_deq_w4_gu_b_gaudi2.o", pin("1606970805d5c732f5b70ea26974d3e72d7761fe7757d4fd1872e44476d8c26d4b0382ab5a8e3df7b0b43dd52b52e146"),
-        &[Input(U8), Input(F16), Input(I8), Output(Bf16), Output(Bf16)], 2, structural::<3>),
-    def("ik_deq_w8_gu_b_gaudi2.o", pin("f7f09ea73b6c58a1812b292092ee1687e539d48d0c11d037f34ddc3a60ae536230a3b90f1585c1c0dbf4ea067c87ee3c"),
-        &[Input(I8), Input(F16), Output(Bf16), Output(Bf16)], 2, structural::<2>),
-    def("ik_moe_act_b_gaudi2.o", pin("18ef9bc39a3507cb1e1e0cd2bb23de64978dd302dcc35a1aa58605561ee1f789a5ddebf18b0509d0164309b4aa75b782"),
-        &[Input(Bf16), Input(Bf16), Input(F32), Output(Bf16)], 4, structural::<3>),
     def("ik_mixn_gaudi2.o", pin("af4e2dea18833166d5b1ea12a2a1b4de71ad48ddb1c6968834bc8985eae31836e297e695ef9c670d7dbb7423b0ff43bf"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(I32), Input(Bf16), Output(Bf16)], 3, structural::<8>),
     def("ik_mixfn_gaudi2.o", pin("b6a701d535ebdf4fcc53ed34a1e6239c174c6f5c0643fb7ea1cff91a79b946e38b41a5d25bb8a8ff098b1487e426076a"),
@@ -907,29 +896,6 @@ pub(crate) fn bank(w8: bool, up: bool, fp8: bool, [inputs, tiles, ne]: [u64; 3],
         (true, false) => K::BankW8Dn,
     };
     Ok(Call { kernel, scalars: vec![pieces], space: split(grid(&[inputs / blk, tiles, ne])?)? })
-}
-
-/// The experts of one block of the blocked expert form: the most that divide `ne` and whose
-/// `ef` channels each stay within one full-reduction product (the down product reads one block
-/// per slice of its reduction).
-// TODO(rusty-bends-overhaul): Some(e) => ne % e == 0, e * ef <= MAX_K, e * ef % 128 == 0, and no
-// larger divisor of ne satisfies both.
-pub(crate) fn experts_per_block(ne: u64, ef: u64, max_k: u64) -> Option<u64> {
-    (1..=ne).rev().find(|&e| ne % e == 0 && e * ef <= max_k && (e * ef) % 128 == 0)
-}
-
-/// The blocked build of a gate-up expansion or expert activation: the same launch with `eb`
-/// experts per block as its last scalar.
-pub(crate) fn blocked(c: &Call, eb: u64) -> Result<Call, String> {
-    let kernel = match c.kernel {
-        K::DeqW4Gu => K::DeqW4GuB,
-        K::DeqW8Gu => K::DeqW8GuB,
-        K::MoeAct => K::MoeActB,
-        k => return Err(format!("{} has no blocked build", DEFS[k as usize].file)),
-    };
-    let mut scalars = c.scalars.clone();
-    scalars.push(u32of(eb, "experts per block")?);
-    Ok(Call { kernel, scalars, space: c.space })
 }
 
 /// The element kinds a text expects, in operand order (for the lowering's own checks).

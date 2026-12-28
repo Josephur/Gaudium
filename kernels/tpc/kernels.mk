@@ -841,7 +841,7 @@ $(KDIR)/libgaudium_sr.so: $(GLUE_SRC)/sr_glue.cpp $(GLUE_SRC)/elf_cache.inc $(GL
 # Their glue is libgaudium_ik.so, a plugin of its own beside the other glue libraries.
 IK_KERNELS := ik_mix:ik_mix_gaudi2.c: ik_mixf:ik_mix_gaudi2.c:-DPF32 ik_gin:ik_gin_gaudi2.c: ik_mgate:ik_mgate_gaudi2.c: ik_mgatef:ik_mgate_gaudi2.c:-DFG_F32 \
   ik_norm:ik_norm_gaudi2.c: ik_save:ik_save_gaudi2.c: ik_conva:ik_conv_gaudi2.c: ik_convm:ik_conv_gaudi2.c:-DMLP ik_qprep:ik_qprep_gaudi2.c: \
-  ik_kvprep:ik_kvprep_gaudi2.c: ik_softmax:ik_softmax_gaudi2.c: ik_softmaxh:ik_softmax_gaudi2.c:-DHEADS ik_qpreph:ik_qprep_gaudi2.c:-DHEADS ik_kvpreph:ik_kvprep_gaudi2.c:-DHEADS ik_combineh:ik_combine_gaudi2.c:-DHEADS ik_combine:ik_combine_gaudi2.c: ik_route:ik_route_gaudi2.c: ik_moe_act:ik_moe_act_gaudi2.c: ik_moe_act_b:ik_moe_act_gaudi2.c:-DBLOCKS \
+  ik_kvprep:ik_kvprep_gaudi2.c: ik_softmax:ik_softmax_gaudi2.c: ik_softmaxh:ik_softmax_gaudi2.c:-DHEADS ik_qpreph:ik_qprep_gaudi2.c:-DHEADS ik_kvpreph:ik_kvprep_gaudi2.c:-DHEADS ik_combineh:ik_combine_gaudi2.c:-DHEADS ik_combine:ik_combine_gaudi2.c: ik_route:ik_route_gaudi2.c: ik_moe_act:ik_moe_act_gaudi2.c: \
   ik_argmax:ik_argmax_gaudi2.c: ik_qprep8:ik_qprep_gaudi2.c:-DKV8 ik_kvprep8:ik_kvprep_gaudi2.c:-DKV8 ik_softmax8:ik_softmax_gaudi2.c:-DKV8 ik_combine8:ik_combine_gaudi2.c:-DKV8 \
   ik_mixn:ik_mix_gaudi2.c:-DNORM ik_mixfn:ik_mix_gaudi2.c:-DPF32+-DNORM ik_convas:ik_conv_gaudi2.c:-DSAVE ik_convms:ik_conv_gaudi2.c:-DMLP+-DSAVE \
   ik_kvpreps:ik_kvprep_gaudi2.c:-DSAVE+-DHEADS ik_mgatefn:ik_mgate_gaudi2.c:-DFG_F32+-DNORM
@@ -873,7 +873,6 @@ IK_FAST_KERNELS := ik_route_r:ik_route_r_gaudi2.c: ik_route_rp:ik_route_r_gaudi2
   ik_w4_comb:ik_w4_comb_gaudi2.c: ik_softcap:ik_softcap_gaudi2.c: ik_mcap:ik_mcap_gaudi2.c: \
   ik_deq_w4_gu:ik_deq_gaudi2.c:-DGU ik_deq_w4_dn:ik_deq_gaudi2.c: \
   ik_deq_w8_gu:ik_deq_gaudi2.c:-DGU+-DW8 ik_deq_w8_dn:ik_deq_gaudi2.c:-DW8 \
-  ik_deq_w4_gu_b:ik_deq_gaudi2.c:-DGU+-DBLOCKS ik_deq_w8_gu_b:ik_deq_gaudi2.c:-DGU+-DW8+-DBLOCKS \
   ik_deq_w4_gu_k:ik_deq_gaudi2.c:-DGU+-DBANK ik_deq_w8_gu_k:ik_deq_gaudi2.c:-DGU+-DW8+-DBANK \
   ik_deq_w4_dn_k:ik_deq_gaudi2.c:-DBANK ik_deq_w8_dn_k:ik_deq_gaudi2.c:-DW8+-DBANK direct_ik_act:direct_ik_act_gaudi2.c: \
   ik_deq_w4_gu_f:ik_deq_gaudi2.c:-DGU+-DBANK+-DFP8 ik_deq_w8_gu_f:ik_deq_gaudi2.c:-DGU+-DW8+-DBANK+-DFP8 \

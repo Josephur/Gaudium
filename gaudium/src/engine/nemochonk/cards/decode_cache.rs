@@ -23,6 +23,8 @@
 
 mod ctrl;
 mod indexer;
+#[cfg(test)]
+mod joined_plan;
 mod mixer_input;
 mod mtp;
 mod mtp_batch;
@@ -78,8 +80,4 @@ pub(crate) use mtp_batch::plan_cached_mtp_batch_program;
 #[cfg(test)]
 pub(crate) use mtp_compile::{plan_cached_mtp_program, plan_cached_mtp_program_with_v2};
 #[cfg(test)]
-pub(crate) use stage_plan::plan_joined_stage_decode;
-
-/// Maximum consecutive logical blocks joined into one `PreparedDag` (keeps command pages compact
-/// under `stock-sram`'s 128-slot completion depth while collapsing ~69 DAGs/stage down to ~4).
-pub(crate) const MAX_BLOCKS_PER_JOINED_DAG: usize = 4;
+pub(crate) use joined_plan::plan_joined_stage_decode;

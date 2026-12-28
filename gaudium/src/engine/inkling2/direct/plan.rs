@@ -623,6 +623,7 @@ pub(crate) fn build_lanes(d: &IkDims, max_ctx: u64, tile: u64, lanes: usize, kee
 
 /// As [`build_lanes`], optionally accounting for `--steer` at application `steer_app` (zero extra
 /// buffers or code windows when `steer_app` is `None`).
+#[cfg(test)]
 pub(crate) fn build_lanes_steered(
     d: &IkDims,
     max_ctx: u64,

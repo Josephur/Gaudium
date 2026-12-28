@@ -436,6 +436,7 @@ impl Drafter {
     }
 
     /// The input of pass `i` in a pass of one row: the token's half and the state's half.
+    #[cfg(test)]
     pub(crate) fn input(&self, i: u32) -> Result<[Span; 2], String> {
         self.input_of(i, 0, 1)
     }
@@ -1098,6 +1099,7 @@ pub(crate) struct LaneLayout {
     pub(crate) drafted: Option<Round>,
     pub(crate) seats: Vec<Seat>,
     /// Each lane's position (word 0 of a line of its own).
+    #[cfg(test)]
     pub(crate) cursors: Span,
     /// What the host writes for a step of one row a lane: the tokens, then the positions.
     pub(crate) inputs: Span,
@@ -1256,7 +1258,7 @@ impl LaneLayout {
             Ok(Seat { own: Layout { dec, fin, draft, steer: seat_steer, step: one.step.iter().map(of).collect(), ..one.clone() }, rings: c.rings })
         });
         let seats = seats.collect::<Result<_, _>>()?;
-        Ok(Self { plain, drafted, seats, cursors, inputs, drafts, steer: lane_steer, kept, shelves, bytes, base })
+        Ok(Self { plain, drafted, seats, #[cfg(test)] cursors, inputs, drafts, steer: lane_steer, kept, shelves, bytes, base })
     }
 }
 

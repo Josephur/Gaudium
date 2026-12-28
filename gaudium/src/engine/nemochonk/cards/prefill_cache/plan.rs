@@ -30,7 +30,7 @@ use crate::engine::nemochonk::experts::dense::{
 };
 use crate::engine::nemochonk::experts::direct_kernels::{space_1d, K};
 use crate::engine::nemochonk::experts::moe::{
-    emit_bf16_nk_rows, emit_routed_moe_core, emit_shared_bf16_core, MoeBlockConfig,
+    emit_routed_moe_core, emit_shared_bf16_core, MoeBlockConfig,
     MoeScratchLayout, RoutedCoreParams, RoutedCoreScratch, RoutedCoreWeights, MAX_MOE_CHUNK_ROWS,
 };
 use crate::engine::nemochonk::experts::weights::{DensePrecision, SpanSlice};

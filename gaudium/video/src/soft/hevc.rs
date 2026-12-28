@@ -849,7 +849,7 @@ impl<S: Sample> Engine<S> {
             return Ok(None);
         }
         let grid = self.grid(s, p)?;
-        let out = self.draw(sets, s, p, &grid, h, units, poc, &near)?;
+        let out = self.draw(sets, s, p, &grid, units, poc, &near)?;
         let frame = if wanted && h.shown {
             Some(super::shown(&out.planes, out.width, s.window, s.depth, s.colour, full))
         } else {
@@ -872,7 +872,7 @@ impl<S: Sample> Engine<S> {
 
     // TODO(rusty-bends-overhaul): a picture that comes out has every coding tree block from exactly one slice.
     #[allow(clippy::too_many_arguments)]
-    fn draw(&self, sets: &Sets, s: &Sps, p: &Pps, grid: &Grid, first: &Slice, units: &[&[u8]], poc: i32, near: &[Vec<Named>; 2]) -> Result<Picture<S>, String> {
+    fn draw(&self, sets: &Sets, s: &Sps, p: &Pps, grid: &Grid, units: &[&[u8]], poc: i32, near: &[Vec<Named>; 2]) -> Result<Picture<S>, String> {
         let until = Instant::now() + LIMIT;
         let mut canvas = Canvas::<S>::new(s, p, grid);
         let factors = Factors::new(s.scaling.as_ref().map(|own| p.scaling.as_ref().unwrap_or(own)));

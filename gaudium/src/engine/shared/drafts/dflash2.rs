@@ -1700,8 +1700,6 @@ impl DFlash2 {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
-
     pub const CFG_27B: &str = r#"{
       "architectures": ["DFlash2DraftModel"], "is_causal": false,
       "dflash_config": {
@@ -1718,17 +1716,4 @@ pub(crate) mod tests {
       "vocab_size": 248320
     }"#;
 
-    fn target_27b() -> ModelSpec {
-        ModelSpec::from_config_json(
-            r#"{"architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "qwen3_5",
-              "text_config": {"model_type": "qwen3_5_text", "hidden_size": 5120,
-                "intermediate_size": 17408, "num_hidden_layers": 64, "num_attention_heads": 24,
-                "num_key_value_heads": 4, "head_dim": 256, "vocab_size": 248320,
-                "rms_norm_eps": 1e-6, "full_attention_interval": 4, "linear_num_key_heads": 16,
-                "linear_num_value_heads": 48, "linear_key_head_dim": 128,
-                "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
-                "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25}}}"#,
-        )
-        .unwrap()
-    }
 }

@@ -2,10 +2,9 @@
 
 use super::*;
 use crate::engine::w4::LiveExpertScan;
-use super::ctrl::DecodeCtrlLayout;
+use super::joined_plan::{plan_joined_stage_decode, DecodeCtrlLayout, MAX_BLOCKS_PER_JOINED_DAG};
 use super::mtp::MtpDecodeUnit;
 use super::mtp_compile::{bind_mtp_v2, plan_cached_mtp_program};
-use super::stage_plan::plan_joined_stage_decode;
 use crate::engine::direct_abi::Pinned;
 use crate::engine::direct_experts::routes::Routes;
 use crate::engine::nemochonk::cards::direct_stage::ScratchBump;

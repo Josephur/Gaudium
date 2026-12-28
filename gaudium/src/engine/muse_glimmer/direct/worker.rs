@@ -127,7 +127,7 @@ use std::{
     process::{Child, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -2335,7 +2335,7 @@ mod tests {
             assert!(host.broken.is_none());
             done(&mut child, &report_of(&[40, 41, 50]));
         });
-        let shown = Arc::new(Mutex::new(Vec::new()));
+        let shown = Arc::new(std::sync::Mutex::new(Vec::new()));
         let show = shown.clone();
         let ghost = Some(crate::ghost::GhostTap::new(move |d| show.lock().unwrap().push(d.ids.clone())));
         let p = GenParams { max_new: 99, ghost, ..Default::default() };

@@ -25,7 +25,7 @@ use super::{
     product::Dense,
     runtime::{append_head_nodes, append_part, DraftDags, ResidentModel},
     Result, DG_FC_IN, DG_KP, DG_KV_DIM, DG_LAYERS, DG_MASK_TOKEN, DG_Q_DIM, HEAD_DIM,
-    HEAD_BLOCKS, HIDDEN, INTER, PREFILL_ROWS, ROWS, SELECTOR_RANK, SWA_RING, VOCAB,
+    HIDDEN, INTER, PREFILL_ROWS, ROWS, SELECTOR_RANK, SWA_RING, VOCAB,
 };
 use crate::engine::direct_load::{self, check_stop};
 use crate::engine::direct_select::{self, SelectKernels};

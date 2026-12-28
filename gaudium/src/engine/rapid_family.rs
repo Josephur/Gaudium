@@ -4,6 +4,8 @@
 mod group;
 #[path = "rapid/overlay.rs"]
 mod overlay;
+// (the runner that `tools/rapid` adds to a build of NemoChonk uses the rest)
+#[allow(dead_code)]
 #[path = "rapid/plan.rs"]
 mod plan;
 use super::direct_schedule::{self, priority};

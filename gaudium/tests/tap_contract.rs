@@ -455,8 +455,27 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             continue;
         }
         if module == "direct_batch_worker/client" {
-            // A family that binds no taps refuses them here. These bind them, also for several lanes.
-            assert!(src.contains("nic::options::untapped_reason("));
+            // Every family that starts this worker hands it the taps it was asked for. (One that binds none
+            // has to refuse them first, with `nic::options::untapped_reason`.)
+            let mut callers = 0;
+            let mut dirs = vec![engine_dir.clone()];
+            while let Some(dir) = dirs.pop() {
+                for entry in fs::read_dir(&dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                        continue;
+                    }
+                    let text = fs::read_to_string(&path).unwrap_or_default();
+                    if text.contains("direct_batch_worker::start_featured(") {
+                        callers += 1;
+                        let asked = text.split_once("let features = Features {").and_then(|(_, rest)| rest.split_once('}'));
+                        let given = asked.is_some_and(|(fields, _)| fields.split(',').any(|f| matches!(f.trim(), "taps" | "taps: ask")));
+                        assert!(given || text.contains("nic::options::untapped_reason("), "{} drops the taps of a request", path.display());
+                    }
+                }
+            }
+            assert!(callers >= 5, "found {callers} families behind the worker");
             for (family, binding, owners) in [
                 ("gemma4/direct", "taps.rs", &["batch.rs", "runtime.rs"][..]),
                 ("qwen3/direct", "batch.rs", &["batch.rs", "runtime.rs"]),

@@ -29,7 +29,7 @@
 //! (`--cache-ram`, [`Kept::idle`]) and the files of `--prompt-store` ([`Disk`]).
 use super::*;
 use crate::engine::{
-    direct_host::{self, SavedRows},
+    direct_host::SavedRows,
     direct_files::{self, Contents, Disk},
     direct_prefix::{self, Partly, Rows, Snapshots},
     insight::direct::InPlace,

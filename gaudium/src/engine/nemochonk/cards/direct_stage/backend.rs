@@ -512,7 +512,6 @@ impl CardStageBackend for DirectStageBackend {
             None => (pos, Vec::new()),
         };
         let ckpt = LaneGdpCheckpoint {
-            pos,
             conv_slot,
             gdp_state,
             gdp_conv,
