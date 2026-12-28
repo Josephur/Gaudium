@@ -5,7 +5,7 @@ This experimental Linux x86-64 backend uses stock Direct-SCAL. With
 flow-transformer attention, head normalization and rotary embedding,
 modulated LayerNorm, gated residuals, flow MLPs, Euler updates and the
 optional vision tower. Seven pinned TPC programs support both projection
-precisions. Single-lane BF16 also loads two head layout kernels and the
+precisions. Single-lane flow also loads two head layout kernels and the
 two range softmax kernels shared with the vision encoders.
 Generation without a kernel directory uses the host flow reference with
 Direct projections. A supplied directory must pass kernel validation.
@@ -100,13 +100,15 @@ alignment and stock runtime reserve. Direct flow adds 6,579,544,064 bytes
 of workspace, 32,768 bytes of head norms and a 2 GiB conditioning bank for
 32 blocks. FP8 also uses 5,898,496 bytes of resident flow channel scales. The largest attention panel holds 98,304 keys.
 
-For single-lane BF16 generation and editing the matrix engines compute
-target attention when the rows tile evenly. Each head uses BF16 queries,
-keys, values and probabilities, with F32 scores and output. The range
+On a single lane the matrix engines compute target attention when the
+rows tile evenly. Each head uses BF16 queries, keys, values and
+probabilities, with F32 scores and output. FP8 projections restore F32
+rows before the head split, so attention uses the same precision with
+both weight formats. The range
 softmax excludes padding. Up to 4,096 padded keys use rotating slots
 in 36 MiB of reserved SRAM. Longer rows through 16,384 keys reuse the
 inactive tail of the query buffer in HBM. Conditioning, larger key
-counts, incompatible grids, FP8 and multiple lanes keep the F32 running
+counts, incompatible grids and multiple lanes keep the F32 running
 softmax in tiles of up to 128 query rows. Set
 `GAUDIUM_IMAGE_F32_ATTENTION=1` to use that path throughout.
 

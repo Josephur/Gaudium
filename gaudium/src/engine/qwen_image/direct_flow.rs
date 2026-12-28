@@ -38,14 +38,17 @@ const W: u32 = D as u32;
 const H: u32 = DH as u32;
 const HEADS: u32 = W / H;
 
-// Select the same authenticated kernel set at admission and startup.
+// Both formats restore F32 Q/K/V before attention. The precision
+// choice affects the projections, never the head layouts.
 pub(super) fn matrix_enabled(
     precision: WeightPrecision,
     lanes: usize,
     f32: Option<&std::ffi::OsStr>,
 ) -> Result<bool> {
     match f32.map(std::ffi::OsStr::to_str) {
-        None | Some(Some("0")) => Ok(precision == WeightPrecision::Bf16 && lanes == 1),
+        None | Some(Some("0")) => {
+            Ok(lanes == 1 && matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Fp8))
+        }
         Some(Some("1")) => Ok(false),
         _ => Err("GAUDIUM_IMAGE_F32_ATTENTION must be 0 or 1".into()),
     }
@@ -54,11 +57,13 @@ pub(super) fn matrix_enabled(
 #[test]
 fn matrix_selection() {
     use WeightPrecision::{Bf16, Fp8};
-    assert!(matrix_enabled(Bf16, 1, None).unwrap());
-    assert!(matrix_enabled(Bf16, 1, Some("0".as_ref())).unwrap());
-    assert!(!matrix_enabled(Bf16, 1, Some("1".as_ref())).unwrap());
-    assert!(!matrix_enabled(Bf16, 2, None).unwrap());
-    assert!(!matrix_enabled(Fp8, 1, None).unwrap());
+    for precision in [Bf16, Fp8] {
+        assert!(matrix_enabled(precision, 1, None).unwrap());
+        assert!(matrix_enabled(precision, 1, Some("0".as_ref())).unwrap());
+        assert!(!matrix_enabled(precision, 1, Some("1".as_ref())).unwrap());
+        assert!(!matrix_enabled(precision, 2, None).unwrap());
+    }
+    assert!(!matrix_enabled(WeightPrecision::Auto, 1, None).unwrap());
     assert!(matrix_enabled(Bf16, 1, Some("yes".as_ref())).is_err());
 }
 

@@ -193,7 +193,7 @@ Usage:
                         keeping its aspect ratio on a 32-pixel grid. The reference
                         area stays within 65,536 to 1,048,576 pixels per input.
                         --kernels <dir> runs flow on card. Omit for host reference.
-                        Single-lane BF16 uses matrix attention on compatible grids.
+                        One lane uses matrix attention for BF16 and FP8 where grids fit.
                         GAUDIUM_IMAGE_F32_ATTENTION=1 keeps F32 attention instead.
                         --image-latents <new.f32> saves final HWC (64 channels),
                         little-endian, before VAE scaling. Single renders only.
