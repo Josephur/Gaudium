@@ -115,6 +115,12 @@ impl Comparison {
         }
     }
 
+    pub(super) fn nemo_formats(&self, id: &str) -> Option<crate::engine::nemochonk::cards::stage_loader::StageFormats> {
+        let Self::Aliases(routes) = self else { return None };
+        let aliases::Route::NemoChonk { formats, .. } = routes.get(id)? else { return None };
+        Some(*formats)
+    }
+
     pub(super) fn options_off(&self, id: &str) -> Option<&[crate::nic::options::Unavailable]> {
         match self {
             Self::Aliases(routes) => routes.get(id).and_then(aliases::Route::options_off),

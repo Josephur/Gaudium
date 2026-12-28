@@ -46,7 +46,7 @@ mod exact_tests;
 mod tests;
 
 pub(super) use compile::{compile_unified_stage_writing, order_shape, shape_digest, StageOrder, STAGE_ORDER_ENV};
-pub(super) use exact::{parse_bf16_join, require_bf16_join, BF16_JOIN_ENV};
+pub(super) use exact::{require_bf16_join, BF16_JOIN_ENV};
 pub(crate) use layout::{
     decode_blocked_fp32_logits, kept_scores, listable, CachedUnifiedWritingProgram,
     HeadLogitsLayout, HeadPick, HeadPickKind, UNIFIED_WRITING_MAX_ROWS,

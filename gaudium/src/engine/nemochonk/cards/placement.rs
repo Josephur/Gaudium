@@ -949,8 +949,16 @@ pub(super) fn direct_request(
     patches: u64,
     formats: &StageFormats,
     tiles: TileOptions,
+    reserve_chain: bool,
 ) -> Result<PlacementRequest, String> {
-    let mut req = PlacementRequest::from_spec_with_tiles(spec, opts, cards, formats, tiles)?;
+    let mut req = if reserve_chain {
+        let desc = describe_prefill(spec, opts, cards.len(), formats, tiles, true)?;
+        let mut request = PlacementRequest::from_desc(&desc, cards);
+        super::stage_loader::compact::charge(spec, formats, opts.state, &mut request)?;
+        request
+    } else {
+        PlacementRequest::from_spec_with_tiles(spec, opts, cards, formats, tiles)?
+    };
     if opts.include_vision && patches != 0 {
         req.vision.weights = vision_boundary(spec, patches)?.weights;
         if req.vision.step_cost != 0 {
@@ -993,10 +1001,21 @@ pub(crate) fn plan_direct(
     if !(1..=NEMOCHONK_MAX_LANES).contains(&lanes) {
         return Err(format!("requested {lanes} lanes outside NemoChonk range 1..={NEMOCHONK_MAX_LANES}"));
     }
-    let fit = |width: usize| -> Result<PlacementPlan, String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let auto_chain = formats.precision() == Some(crate::engine::fp8_graph::WeightPrecision::HybridMoeFp8)
+        && StageFormats::native_layout(spec, cards.len(), opts.state.lanes)
+        && opts.state.kv_format == crate::engine::nemochonk::spec::KvCacheFormat::Bf16
+        && (64..=1024).contains(&opts.tile_rows)
+        && std::env::var_os(super::dag_sched::ENV).is_none()
+        && std::env::var_os(super::decode_stage_join::STAGE_ORDER_ENV).is_none()
+        && !std::env::var("GAUDIUM_NEMO_NO_DECODE_CACHE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        && crate::engine::nemochonk::experts::wide::allow_auto_chain()?;
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let auto_chain = false;
+    let fit = |width: usize, reserve_chain| -> Result<PlacementPlan, String> {
         let mut trial = opts;
         trial.state.lanes = width as u64;
-        let req = direct_request(spec, trial, cards.clone(), patches, formats, tiles)?;
+        let req = direct_request(spec, trial, cards.clone(), patches, formats, tiles, reserve_chain)?;
         let plan = super::stage_loader::compact::place(spec, &req, trial.state, formats, beside)?;
         for stage in &plan.stages {
             StageArenaPlan::plan_with_formats(
@@ -1005,9 +1024,15 @@ pub(crate) fn plan_direct(
         }
         Ok(plan)
     };
-    fit(lanes).map_err(|why| {
+    // TODO(rusty-bends-overhaul): an optional chain can never remove a previously admitted context or lane.
+    if auto_chain {
+        if let Ok(plan) = fit(lanes, true) {
+            return Ok(plan);
+        }
+    }
+    fit(lanes, false).map_err(|why| {
         // TODO(rusty-bends-overhaul): report only widths independently checked with the same context, scratch and formats.
-        let limit = (1..lanes).rev().find(|&b| fit(b).is_ok()).unwrap_or(0);
+        let limit = (1..lanes).rev().find(|&b| fit(b, false).is_ok()).unwrap_or(0);
         format!("{why} (ctx={}, requested lanes={lanes}, largest fitting lower width={limit})", opts.state.context_len)
     })
 }
@@ -1486,6 +1511,46 @@ mod tests {
                 assert_eq!((cut(4, 1024, 1), cut(16, 64, 0), cut(4, 1024, 0)), (served.clone(), served.clone(), served), "{lanes} lanes");
             }
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn automatic_chain_and_draft_head_fit_before_the_workers_start() {
+        use super::super::{dag_sched::Schedule, stage_loader::{FormatSettings, StageArenaPlan}};
+        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::engine::nemochonk::spec::tests::nano_spec_for_tests;
+        let spec = nano_spec_for_tests();
+        let pcis = "01:00.0";
+        let cards: Vec<_> = parse_pci_list(pcis).unwrap().into_iter().map(CardBudget::test_hl225).collect();
+        let single = cards.len() == 1;
+        let opts = SpecPlacementOpts {
+            state: spec.default_state_opts(1_048_576, 1),
+            max_step_rows: 4, tile_rows: 1024, prefix_slots: 0, include_vision: false,
+            include_mtp: true, kernel_code_bytes_per_card: 16 * MIB, border_buffers: 2,
+        };
+        let (f, s) = StageFormats::for_layout(&spec, WeightPrecision::Auto, FormatSettings::default(), cards.len(), 1, true, false).unwrap();
+        let fit = |cards: &[CardBudget], formats: &StageFormats| {
+            plan_direct(&spec, opts, cards.to_vec(), None, 0, formats, TileOptions::default())
+        };
+        let (plan, chosen, sent) = f.place_with_draft(&spec, s.clone(), single, false, |f| fit(&cards, f)).unwrap();
+        assert_eq!(chosen.draft_head.has_full_fp8(spec.vocab_size as usize), single);
+        assert_eq!(StageFormats::resolve(&spec, sent.vars()).unwrap(), chosen);
+        for stage in &plan.stages {
+            let mut arena = StageArenaPlan::plan_with_formats(&spec, &plan, stage, opts.state, 1024, 2, 4, &chosen).unwrap();
+            assert_eq!(Schedule::automatic(&spec, &arena, true, true), Schedule::ChainPolishBurst);
+            assert_eq!(Schedule::automatic(&spec, &arena, true, false), Schedule::PolishBurst);
+            assert_eq!(Schedule::automatic(&spec, &arena, false, true), Schedule::Default);
+            arena.scratch.bytes = 0;
+            assert_eq!(Schedule::automatic(&spec, &arena, true, true), Schedule::PolishBurst);
+        }
+        let base = fit(&cards, &StageFormats::BF16).unwrap();
+        let mut tight = cards.clone();
+        tight[0].usable_hbm_bytes = base.stages[0].total_hbm_bytes;
+        let (kept, fallback, wire) = f.place_with_draft(&spec, s, true, false, |f| fit(&tight, f)).unwrap();
+        assert_eq!(fallback, f);
+        assert_eq!(StageFormats::resolve(&spec, wire.vars()).unwrap(), f);
+        assert!(kept.stages[0].total_hbm_bytes <= tight[0].usable_hbm_bytes);
+        assert!(chosen.place_with_draft(&spec, sent, true, false, |f| fit(&tight, f)).is_err());
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

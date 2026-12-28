@@ -54,6 +54,13 @@ impl PrefillOptions {
         Ok(Self { split_scan, mask_tail, wave_order, dag_order, head_pingpong, tiles: TileOptions::parse(&get)? })
     }
 
+    /// Leave an explicit prefill policy alone when only the writing schedule was automatic.
+    pub(in crate::engine::nemochonk::cards) fn apply_default_schedule(&mut self, schedule: Schedule) {
+        if std::env::var_os(DAG_ORDER_ENV).is_none() && std::env::var_os(WAVE_ORDER_ENV).is_none() {
+            self.dag_order = self.dag_order.with_schedule(schedule);
+        }
+    }
+
     /// The order of one program.
     pub(super) fn order_of(self, kind: &PrefillDagKind) -> WaveOrder {
         match (self.dag_order, kind) {

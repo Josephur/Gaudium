@@ -146,7 +146,7 @@ fn same_files(cfg: &ServerConfig, a: &str, b: &str) -> bool {
 
 /// The formats model `id` has with the options of `cfg`, by the family's own check of them alone: no memory is
 /// planned, so a choice that is taken here may still not fit. An error is the refusal of that check.
-// TODO(rusty-bends-overhaul): where a plan is made, [`loaded_as`] has the same formats.
+// TODO(rusty-bends-overhaul): a plan can only change a format the engine settles by available memory.
 pub(super) fn judged(cfg: &ServerConfig, id: &str) -> Result<(Choice, Option<Kind>), String> {
     let mut cfg = cfg.clone();
     let engine = direct::settings(&mut cfg, id).ok_or("This model runs on the old engine.")??;
@@ -276,7 +276,10 @@ fn loaded_as(cfg: &ServerConfig, id: &str, capacity: Option<u64>) -> Result<Admi
     let _place = PLANS.enter(plans_at_once());
     let mut cfg = cfg.clone();
     let plan = direct::plan(&mut cfg, id, capacity).ok_or_else(|| Refusal::Other("This model runs on the old engine.".into()))??;
-    let l = loaded(&plan.engine).map_err(Refusal::Other)?;
+    let mut l = loaded(&plan.engine).map_err(Refusal::Other)?;
+    if let Some(fp8) = plan.planned_draft_fp8 {
+        l.draft_fp8 = l.drafter.map(|_| fp8);
+    }
     Ok(Admitted {
         choice: choice_of(&cfg, id, &l),
         kind: l.drafter,

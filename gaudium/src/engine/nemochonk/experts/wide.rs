@@ -48,7 +48,7 @@ pub(crate) use paired_tests::reading_pages;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use chain::{chained_scratch, prefill_chain_from_env};
+pub(crate) use chain::{allow_auto_chain, chained_scratch, prefill_chain_from_env};
 pub use joined::{joined_bf16_plan, JoinedWords, JOINED_BF16_MAX_ROWS};
 pub use mtp::WideMtpSchedule;
 pub use mtp_inline::emit_bf16_sram_mtp_moe_inline;

@@ -391,7 +391,7 @@ pub fn plan_from_dir(
     explicit_budgets: Option<Vec<CardBudget>>,
 ) -> Result<NemoChonkLaunchPlan, String> {
     let spec = NemoChonkSpec::from_dir(model_dir).map_err(|e| e.to_string())?;
-    let formats = StageFormats::from_env(&spec)?;
+    let (formats, _) = formats_for_cards(&spec, WeightPrecision::Auto, Some(pci_list), lanes as u64)?;
     let spec = spec.with_scan(&formats, true)?;
     plan_from_spec(
         &spec,
@@ -524,7 +524,24 @@ pub fn admitted_formats(cfg: &Qwen3Config, spec: &NemoChonkSpec) -> Result<(Stag
     if cfg.step.draft_fp8.is_some() {
         return Err("NemoChonk Direct takes no --draft-fp8; GAUDIUM_NEMO_DRAFTER_LAYERS chooses the drafter's format".into());
     }
-    StageFormats::of_load(spec, cfg.precision, FormatSettings::from_env())
+    formats_for_cards(spec, cfg.precision, cfg.cards.as_deref(), cfg.lanes)
+}
+
+/// The unloaded alias description and the load use the same placement inputs. In particular,
+/// no card list or no reports firmware leaves an automatic load in its file formats.
+pub(crate) fn formats_for_cards(
+    spec: &NemoChonkSpec,
+    precision: WeightPrecision,
+    cards: Option<&str>,
+    lanes: u64,
+) -> Result<(StageFormats, FormatSettings), String> {
+    let count = resolve_cards_list(cards).and_then(|v| parse_pci_list(&v)).map_or(0, |v| v.len());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let reports = g2cf_exec::runtime::dag_report_preflight().is_ok();
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let reports = false;
+    let join = std::env::var_os(crate::engine::nemochonk::cards::stage_loader::BF16_JOIN_ENV).is_some_and(|v| v == "1");
+    StageFormats::for_layout(spec, precision, FormatSettings::from_env(), count, lanes, reports, join)
 }
 
 /// What [`admitted_formats`] refuses without the checkpoint's description, for the server to
@@ -585,22 +602,16 @@ pub fn plan_from_spec_with_formats_and_slot_h(
     transport_cfg: &TransportConfig,
     explicit_budgets: Option<Vec<CardBudget>>,
 ) -> Result<NemoChonkLaunchPlan, String> {
-    let formats = StageFormats::from_env(spec)?;
-    plan_load(
-        spec,
-        pci_list,
-        max_ctx,
-        lanes,
-        tile_rows,
-        prefill_slot_h,
-        include_vision,
-        drafter,
-        kv_format,
-        indexer_format,
-        transport_cfg,
-        explicit_budgets,
-        &formats,
-    )
+    let (formats, settings) = formats_for_cards(spec, WeightPrecision::Auto, Some(pci_list), lanes as u64)?;
+    let single_mtp = lanes == 1 && matches!(drafter, DrafterKind::BuiltInMtp { .. })
+        && parse_pci_list(pci_list)?.len() == 1;
+    let (plan, _, _) = formats.place_with_draft(spec, settings, single_mtp, false, |formats| {
+        plan_load(
+            spec, pci_list, max_ctx, lanes, tile_rows, prefill_slot_h, include_vision, drafter,
+            kv_format, indexer_format, transport_cfg, explicit_budgets.clone(), formats,
+        )
+    })?;
+    Ok(plan)
 }
 
 /// [`plan_from_spec_with_formats_and_slot_h`] of a load in the weight formats `formats`
@@ -647,6 +658,8 @@ pub(crate) fn plan_with_readers(
     readers: Option<BlockWorkspace>,
     formats: &StageFormats,
 ) -> Result<NemoChonkLaunchPlan, String> {
+    let raw_join = std::env::var_os(crate::engine::nemochonk::cards::stage_loader::BF16_JOIN_ENV);
+    formats.bf16_join(raw_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), false, drafter != DrafterKind::None)?;
     if !SUPPORTED_PREFILL_SLOT_H.contains(&prefill_slot_h) {
         return Err(format!(
             "{PREFILL_SLOT_H_ENV}={prefill_slot_h} is unsupported; expected 32 or 64"
@@ -1167,22 +1180,23 @@ pub(crate) fn open_live_for_alias(
     let slot_h = resolve_prefill_slot_h()?;
     let tile_rows =
         resolve_arena_tile_rows_for_spec(tile_policy, &nc_spec, cards.len(), cfg.max_ctx, slot_h)?;
-    let precheck = plan_with_readers(
-        &nc_spec,
-        &pci_list,
-        cfg.max_ctx,
-        lanes,
-        tile_rows,
-        slot_h,
-        (vision_max_patches > 0).then_some(vision_max_patches),
-        plan_drafter,
-        Some(kv_format),
-        indexer_format,
-        &cfg.nemochonk_transport,
-        None,
-        readers,
-        &formats,
-    )?;
+    let (precheck, formats, settings) = formats.place_with_draft(
+        &nc_spec, settings, include_mtp && cards.len() == 1 && lanes == 1, true, |formats| plan_with_readers(
+            &nc_spec,
+            &pci_list,
+            cfg.max_ctx,
+            lanes,
+            tile_rows,
+            slot_h,
+            (vision_max_patches > 0).then_some(vision_max_patches),
+            plan_drafter,
+            Some(kv_format),
+            indexer_format,
+            &cfg.nemochonk_transport,
+            None,
+            readers,
+            formats,
+        ))?;
     let (report, total) = crate::engine::nemochonk::report_with_readers(&precheck.placement, readers.map_or(0, |w| w.bytes));
     let _ = report.matches_plan(total);
     report.log_plan();
@@ -1204,7 +1218,8 @@ pub(crate) fn open_live_for_alias(
             .map_err(|e| format!("NemoChonk checkpoint identity: {e}"))?;
         hash.update_str(&crate::prompt_store::kernels_id(&cfg.kernels_dir)?);
         hash.update_str(&crate::prompt_store::switches(&["GAUDIUM_NEMO_", "GAUDIUM_DRAFT_", "GAUDIUM_DIRECT_"]));
-        hash.update_str(&format!("{:?}/{kv_format:?}/{indexer_format:?}/{include_mtp}", cfg.precision));
+        // The implicit expert format depends on the layout and firmware, even under the same precision word.
+        hash.update_str(&format!("{formats:?}/{kv_format:?}/{indexer_format:?}/{include_mtp}"));
         Some(hash.finalize_hex())
     } else { None };
 

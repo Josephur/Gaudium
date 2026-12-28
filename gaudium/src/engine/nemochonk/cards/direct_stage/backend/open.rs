@@ -64,8 +64,9 @@ impl DirectStageBackend {
         });
         engine::validate_lookup_rows(engine::lookup_max_from_env()?, admitted)?;
         // (the formats the arena was planned in: the upload and every program follow them)
-        let schedule = Schedule::from_env()?;
-        let prefill_chain = prefill_chain_from_env(arena.formats.v2_experts)?;
+        let requested = std::env::var_os(crate::engine::nemochonk::cards::dag_sched::ENV);
+        let schedule = Schedule::parse(requested.as_deref())?;
+        let mut prefill_chain = prefill_chain_from_env(arena.formats.v2_experts)?;
         let formats = arena.formats;
         let want_v2_moe = formats.v2_experts;
         let want_idx_fastpath = {
@@ -83,18 +84,20 @@ impl DirectStageBackend {
         if arena.mtp.is_some() {
             validate_dsa_contig_kv_config(want_dsa_contig_kv, arena.lane_state.mtp_kv_format)?;
         }
-        let bf16_join = std::env::var_os(BF16_JOIN_ENV);
-        let bf16_join = parse_bf16_join(bf16_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), want_v2_moe)?;
+        let raw_join = std::env::var_os(BF16_JOIN_ENV);
+        let mut bf16_join = formats.bf16_join(raw_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), false, arena.mtp.is_some())?;
         schedule.validate(want_v2_moe, prefill_chain)?;
         if schedule.chains() {
             crate::engine::nemochonk::cards::placement::check_chain_scratch(&spec, &arena)?;
         }
         let stage_order = std::env::var_os(STAGE_ORDER_ENV);
+        let explicit = requested.is_some() || stage_order.is_some();
+        let bypass_decode_cache = std::env::var("GAUDIUM_NEMO_NO_DECODE_CACHE")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let stage_order = StageOrder::resolve(stage_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), bf16_join, &formats)?;
         check_v2_overlap(want_v2_moe)?;
-        let prefill_options = PrefillOptions::from_env()?;
+        let mut prefill_options = PrefillOptions::from_env()?;
         let prefill_buckets = prefill_buckets_from_env()? || prefill_options.mask_tail;
-        let stage_order = schedule.decode(stage_order);
         let h6 = Coefficients::verify(H6_VERSION, h6_bytes)
             .map_err(|e| format!("verify H6 ({} B): {e}", h6_bytes.len()))?;
         let vision_hbm = StageVision::hbm_reserve(&spec, vision_max_patches)?;
@@ -117,11 +120,24 @@ impl DirectStageBackend {
         } else { None };
         let use_compact_reports = images.is_some() || g2cf_exec::runtime::dag_report_preflight().is_ok();
         let expert_blocks = arena.blocks.iter().filter(|b| matches!(b.ffn, FfnWeightsPlan::ShortcutMoe(_))).count();
+        let native = use_compact_reports && expert_blocks > 0 && arena.border_rows <= 1024
+            && StageFormats::native_layout(&spec, arena.world_size, arena.lanes as u64);
+        let automatic = native && !explicit && !bypass_decode_cache;
+        let default_order = Schedule::automatic(
+            &spec, &arena, automatic, prefill_chain || crate::engine::nemochonk::experts::wide::allow_auto_chain()?,
+        );
+        if default_order != Schedule::Default {
+            prefill_chain |= default_order.chains();
+            prefill_options.apply_default_schedule(default_order);
+        }
+        let stage_order = default_order.decode(schedule.decode(stage_order));
         if !use_compact_reports || (schedule != Schedule::Default && expert_blocks == 0) {
             stage_order.require_inside(arena.rank, 0, expert_blocks)?;
         }
         formats.require_v2(arena.rank, expert_blocks, use_compact_reports)?;
-        if bf16_join {
+        let auto_join = raw_join.is_none() && arena.world_size == 1
+            && formats.bf16_join(None, automatic, arena.mtp.is_some())?;
+        if bf16_join || auto_join {
             if !use_compact_reports {
                 return Err(format!("{BF16_JOIN_ENV}=1: stage {} has no routed experts to replace on this firmware", arena.rank));
             }
@@ -129,7 +145,14 @@ impl DirectStageBackend {
                 .filter(|b| arena.blocks.iter().any(|a| a.block_idx == b.block_idx && matches!(a.ffn, FfnWeightsPlan::ShortcutMoe(_))))
                 .map(|b| MoeBlockConfig::from_block_with_precision(&spec, b, formats.dense))
                 .collect::<Result<Vec<_>, _>>()?;
-            require_bf16_join(arena.rank, cfgs.iter())?;
+            match require_bf16_join(arena.rank, cfgs.iter()) {
+                Ok(()) => bf16_join = true,
+                Err(reason) if auto_join => eprintln!("[nemochonk] keeping separate BF16 experts ({reason})"),
+                Err(reason) => return Err(reason),
+            }
+        }
+        if auto_join || default_order != Schedule::Default {
+            eprintln!("[stage {}] automatic schedule={default_order:?} prefill-chain={prefill_chain} bf16-join={bf16_join}", arena.rank);
         }
         let tiles = prefill_options.tiles;
         tiles.check_rows(arena.border_rows)?;
@@ -581,8 +604,7 @@ impl DirectStageBackend {
             ),
             wide_moe_cache: PreparedProgramCache::new(if prefill_buckets { 192 } else { 64 }),
             mtp_cache: PreparedProgramCache::new(if prefill_buckets { 48 } else { 0 }.max(mtp_capacity)),
-            bypass_decode_cache: std::env::var("GAUDIUM_NEMO_NO_DECODE_CACHE")
-                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            bypass_decode_cache,
             packed_step_enabled,
             stage_order,
             prefill_chain,

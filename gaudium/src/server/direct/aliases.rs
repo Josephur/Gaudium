@@ -92,6 +92,7 @@ pub(in crate::server) enum Route {
         bytes: u64,
         /// Per-card HBM bytes for each stage `0..N`.
         per_card_bytes: Vec<u64>,
+        formats: crate::engine::nemochonk::cards::stage_loader::StageFormats,
         cards: Vec<crate::engine::nemochonk::cards::pci::PciAddr>,
         transport: crate::engine::nemochonk::cards::transport::TransportKind,
         /// See [`Route::options_off`].
@@ -811,6 +812,8 @@ impl Refusal {
 pub(in crate::server) struct Plan {
     pub bytes: u64,
     pub engine: Qwen3Config,
+    /// The automatic draft head can only be settled after accounting for the full context.
+    pub planned_draft_fp8: Option<bool>,
 }
 
 /// Whether the Direct owner of `id` takes `cfg`, by the checks of a server start; `None` when no
@@ -863,7 +866,11 @@ pub(in crate::server) fn plan(cfg: &mut ServerConfig, id: &str, capacity: Option
         let dir = cfg.models.iter().find(|m| m.id == id).ok_or_else(|| Refusal::Other("Unknown model".into()))?.dir.clone();
         let (mut engine, _) = engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir));
         route.configure(&mut engine);
-        Ok(Plan { bytes, engine })
+        let planned_draft_fp8 = match route {
+            Route::NemoChonk { formats, .. } => Some(formats.draft_head.has_fp8_head()),
+            _ => None,
+        };
+        Ok(Plan { bytes, engine, planned_draft_fp8 })
     }))
 }
 
@@ -1467,35 +1474,38 @@ pub(in crate::server) fn routes_of(
                     &nc_spec, qcfg.max_ctx, qcfg.lanes as usize, decision.nic_cores_available_for_tools,
                     qcfg.probes_file.as_deref(), profile.as_deref(),
                 )?;
-                let (formats, _) = nc_engine::admitted_formats(&qcfg, &nc_spec)?;
+                let (formats, settings) = nc_engine::admitted_formats(&qcfg, &nc_spec)?;
                 let policy = nc_engine::resolve_prefill_tile_policy()?;
                 let slot_h = crate::engine::nemochonk::experts::wide::resolve_prefill_slot_h()?;
                 let tile_rows =
                     nc_engine::resolve_arena_tile_rows_for_spec(policy, &nc_spec, cards, qcfg.max_ctx, slot_h)?;
-                let p = nc_engine::plan_with_readers(
-                    &nc_spec.clone().with_scan(&formats, true)?,
-                    &pci_list,
-                    qcfg.max_ctx,
-                    qcfg.lanes as usize,
-                    tile_rows,
-                    slot_h,
-                    (qcfg.vision_max_patches > 0).then_some(qcfg.vision_max_patches),
-                    // Even K=0 on multiple ranks stages the checkpoint's MTP weights.
-                    if cards > 1 && nc_spec.mtp.is_some() {
-                        crate::engine::nemochonk::runtime::drafter::DrafterKind::BuiltInMtp {
-                            depth: crate::engine::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH,
-                        }
-                    } else { drafter },
-                    Some(kv_format),
-                    indexer_format,
-                    &qcfg.nemochonk_transport,
-                    explicit_budgets, readers, &formats,
-                )?;
-                Ok((p, decision))
+                let single_mtp = cards == 1 && qcfg.lanes == 1
+                    && matches!(drafter, crate::engine::nemochonk::runtime::drafter::DrafterKind::BuiltInMtp { .. });
+                let (p, formats, _) = formats.place_with_draft(
+                    &nc_spec, settings, single_mtp, false, |formats| nc_engine::plan_with_readers(
+                        &nc_spec.clone().with_scan(formats, true)?,
+                        &pci_list,
+                        qcfg.max_ctx,
+                        qcfg.lanes as usize,
+                        tile_rows,
+                        slot_h,
+                        (qcfg.vision_max_patches > 0).then_some(qcfg.vision_max_patches),
+                        // Even K=0 on multiple ranks stages the checkpoint's MTP weights.
+                        if cards > 1 && nc_spec.mtp.is_some() {
+                            crate::engine::nemochonk::runtime::drafter::DrafterKind::BuiltInMtp {
+                                depth: crate::engine::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH,
+                            }
+                        } else { drafter },
+                        Some(kv_format),
+                        indexer_format,
+                        &qcfg.nemochonk_transport,
+                        explicit_budgets.clone(), readers, formats,
+                    ))?;
+                Ok((p, decision, formats))
             })();
             routes.insert(
                 id.clone(),
-                Route::planned(id, plan, |(p, decision)| {
+                Route::planned(id, plan, |(p, decision, formats)| {
                     let per_card_bytes: Vec<u64> =
                         p.placement.stages.iter().map(|s| s.total_hbm_bytes).collect();
                     let bytes = per_card_bytes.iter().copied().max().unwrap_or(0);
@@ -1505,6 +1515,7 @@ pub(in crate::server) fn routes_of(
                         None
                     };
                     Route::NemoChonk {
+                        formats,
                         alias: id.clone(),
                         h6: h6.clone(),
                         profile: route_profile,

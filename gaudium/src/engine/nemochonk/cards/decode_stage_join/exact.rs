@@ -3,7 +3,6 @@
 use super::layout::MAX_JOINED_STAGE_NODES;
 use crate::engine::nemochonk::cards::decode_cache::PinnedLauncher;
 use crate::engine::nemochonk::cards::direct_stage::ScratchBump;
-use crate::engine::nemochonk::cards::stage_loader::{FP8_MODE_ENV, MOE_V2_ENV};
 use crate::engine::nemochonk::experts::moe::MoeBlockConfig;
 use crate::engine::nemochonk::experts::weights::MoeWeightSpans;
 use crate::engine::nemochonk::experts::wide::{
@@ -12,19 +11,7 @@ use crate::engine::nemochonk::experts::wide::{
 use g2cf_exec::{arena::Span, packets::dag::Node};
 use std::collections::BTreeMap;
 
-pub(in crate::engine::nemochonk::cards) const BF16_JOIN_ENV: &str = "GAUDIUM_NEMO_BF16_JOIN";
-
-/// Whether the exact experts of short written steps join the program of their stage.
-pub(in crate::engine::nemochonk::cards) fn parse_bf16_join(value: Option<&str>, v2_experts: bool) -> Result<bool, String> {
-    match value {
-        None | Some("0") => Ok(false),
-        Some("1") if v2_experts => Err(format!(
-            "{BF16_JOIN_ENV}=1 joins exact BF16 experts, and {FP8_MODE_ENV}=1 or {MOE_V2_ENV}=1 asks for FP8 ones; {MOE_V2_ENV}=0 keeps the exact ones"
-        )),
-        Some("1") => Ok(true),
-        Some(other) => Err(format!("{BF16_JOIN_ENV} is 0 or 1, not {other:?}")),
-    }
-}
+pub(in crate::engine::nemochonk::cards) use super::super::stage_loader::BF16_JOIN_ENV;
 
 /// Refuses, before the card is opened, experts that cannot join in every step the setting covers.
 pub(in crate::engine::nemochonk::cards) fn require_bf16_join<'a>(

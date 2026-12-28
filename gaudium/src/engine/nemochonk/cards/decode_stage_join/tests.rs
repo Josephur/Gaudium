@@ -469,21 +469,21 @@ fn long_scans_in_even_batches_fit_the_memory_of_steps() {
 }
 
 /// `GAUDIUM_NEMO_BF16_JOIN=1` beside the settings of a load's formats: each of the four stages runs
-/// a step of one row, and one of a token with three drafts, as one program. Only V2 experts refuse.
+/// a step of one row and one of four rows as one program. This tests graph construction only.
 #[test]
 fn joined_experts_make_a_flash_step_four_programs_in_every_format_of_a_load() {
     let spec = flash_spec_for_tests();
     let resolve = |vars| StageFormats::resolve(&spec, vars).unwrap();
     let dense = Some("fp8");
     let all_fp8 = FormatVars { fp8: Some("1"), dense, ..FormatVars::default() };
-    assert!(parse_bf16_join(Some("1"), resolve(all_fp8).v2_experts).is_err());
+    assert!(resolve(all_fp8).bf16_join(Some("1"), false, false).is_err());
     for (vars, fp8_caches) in [
         (FormatVars::default(), false),
         (FormatVars { dense, ..FormatVars::default() }, true),
         (FormatVars { moe_v2: Some("0"), ..all_fp8 }, true),
     ] {
         let formats = resolve(vars);
-        assert_eq!(parse_bf16_join(Some("1"), formats.v2_experts), Ok(true), "{vars:?}");
+        assert_eq!(formats.bf16_join(Some("1"), false, false), Ok(true), "{vars:?}");
         check_flash_steps(8, FlashCheck::Joined { fp8_caches }, &formats);
     }
 }

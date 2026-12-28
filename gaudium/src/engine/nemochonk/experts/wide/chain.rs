@@ -21,6 +21,11 @@ pub(crate) fn prefill_chain_from_env(v2: bool) -> Result<bool, String> {
     plain_chunks(chain, v2_overlap()?)
 }
 
+/// Automatic scheduling must honor both an explicit opt-out and a paired prefill.
+pub(crate) fn allow_auto_chain() -> Result<bool, String> {
+    Ok(std::env::var_os(ENV).is_none() && !v2_overlap()?)
+}
+
 /// A chain is made of plain chunks. Paired chunks already lay their own parts over each other.
 fn plain_chunks(chain: bool, overlap: bool) -> Result<bool, String> {
     if chain && overlap {
