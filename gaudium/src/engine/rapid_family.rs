@@ -575,6 +575,8 @@ pub(crate) fn retire_selected(s: &mut DagSession, free: &mut Option<usize>) -> C
         let returned = p.replacements.returned();
         if returned > 0 {
             eprintln!("[gaudium] Rapid replay: {returned} times a program of the candidate came back to the card, for want of command pages beside the load's own");
+            // The candidate's time then includes preparing programs again: the report prints no speed for it.
+            event(&format!("note\ttook-turns\t{returned}"));
         }
         for dag in std::mem::take(&mut p.replacements).drain() {
             leave(s, dag)?;

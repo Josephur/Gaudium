@@ -741,6 +741,13 @@ class RapidTest(unittest.TestCase):
         self.assertIn("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF.",shown)
         self.assertIn("GAUDIUM_NEMO_WIDE_COMMANDS=0",shown)
         self.assertIn("Formats of this load, as the engine resolved them: weights bf16, kv bf16.",shown)
+        # Programs of a candidate that took turns on the card: its time includes preparing them again, so no speed is printed.
+        path.write_text(raw.replace("RAPID\tcomplete","RAPID\tnote\ttook-turns\t3\nRAPID\tcomplete"))
+        shown = run("report",path)
+        self.assertIn("No candidate speed here.",shown)
+        self.assertIn("late                       exact at 9 positions",shown)
+        self.assertNotIn("% saved",shown)
+        self.assertNotIn("Note took-turns",shown)
         # One wrong token is named with its position and with how far the scores are. The session then fails as a screen.
         wrong = self.replay_log(bundle,[*arms[:3],("late","wrong-tokens",whole,8191),arms[4]])
         result = results.parse(wrong,expected=bundle)

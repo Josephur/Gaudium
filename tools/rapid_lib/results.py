@@ -924,11 +924,16 @@ def display_replay(result, b):
         print("  Quick mode prints no candidate speed. A candidate replays the windows deepest first and the first window of "
               "every arm includes its cold start, so its timing is no comparison (it is kept in result.json). "
               "Rank candidates with a timed screen.")
+    # Where a candidate's programs do not all fit beside the load's own they take turns on the card.
+    turns = "took-turns" in result.get("notes", {})
+    if turns and not plan["window"] and any(r["status"] == "ok" for r in b["ranking"]):
+        print("  No candidate speed here. On this load the programs of a candidate did not all fit on the card beside the load's own, "
+              "so they took turns there, and a candidate's time includes preparing them again. Rank candidates with a timed screen.")
     for row in b["ranking"]:
         got = row.get("replay")
         if row["status"] == "ok":
             fast, slow = replay_speed(got)
-            if plan["window"]:
+            if plan["window"] or turns:
                 # A candidate runs the windows deepest first and the control's repeat shallowest first, and the
                 # first window of an arm pays for its cold start. The two are no pair for a speed.
                 stats = f"exact at {b['candidate_checked']:,} positions"
@@ -1019,7 +1024,7 @@ def display(result):
         table = {"ram":"The lookup table was in RAM.", None:"This runner timed the lookup table from storage. Speeds are not comparable with serving."}
         print("Qwen4 runs the serving block verifier without a drafter. " + table.get(notes.get("qwen4-table"), f"Lookup table: {notes.get('qwen4-table')}."))
     for key, value in sorted(notes.items()):
-        if key not in ("qwen4-table", "timer", "control"):
+        if key not in ("qwen4-table", "timer", "control", "took-turns"):
             print(f"Note {key}: {value}")
     if any("replay" in b for b in result["rounds"]):
         print(f"Text {result['input']['tokens']:,} tokens, of which a replay reads the positions it fills. "
