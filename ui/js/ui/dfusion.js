@@ -56,7 +56,8 @@ function Goal({ goal: g, act, editable, disabled, teacher }) {
   </div>`;
 }
 
-export function DFusionPanel({ resident, onUpdate }) {
+// `restarting`: the server is away for a restart that this page asked for.
+export function DFusionPanel({ resident, onUpdate, restarting = false }) {
   const [info, setInfo] = useState(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -93,7 +94,7 @@ export function DFusionPanel({ resident, onUpdate }) {
     } catch (e) { setError(e.message); }
     finally { version.current++; setBusy(false); }
   };
-  return DFusionControls({ info, resident, busy, message, error, act });
+  return DFusionControls({ info, resident, busy, message, error: restarting && error === UNREACHABLE ? '' : error, act });
 }
 
 export function DFusionControls({ info, resident, busy, message, error, act }) {

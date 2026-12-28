@@ -675,6 +675,14 @@ separate, opt-in engine feature: it ends a request with an error, and can nudge 
   loaded (a file is gone) is not swapped silently: the model starts with the options of the command line and its profile in
   `setup` has the reason in `formatsLost`. A later change of only the context drops such a choice, because the
   new context was not checked with it; the screen says so before the restart. Both actions need the rights of `set_context`.
+- The restart of `set_formats`, `set_context`, `select_head` or `register` loads the model of the change by itself, once,
+  also when the page that asked is gone. `disabled_taps` and `client` mean what they mean for `load`.
+- With a model registry, every other start loads the model that a person loaded last with the button of the page, with
+  its features. Until there is one, or when it is not served or does not load any more, that is the first `--model`.
+  Only a load that succeeded counts, and only one that a browser sent from the server's own page: requests, chats and
+  programs that use this interface change nothing. A browser marks its requests only over HTTPS or on `localhost`, so a
+  page opened over plain HTTP remembers nothing. The registry keeps it in the file `last`. With `--lazy` a start loads
+  nothing by itself.
 
 ### 8.1 Sharing the card with other jobs (`--card-queue`)
 

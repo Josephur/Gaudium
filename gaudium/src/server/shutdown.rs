@@ -616,19 +616,12 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     }
 
     // Optional eager warm-up in a background thread so HTTP/UI responds immediately!
-    if !cfg.lazy {
+    if let Some((first, why)) = state.ask_first_load(first_load::restored(), cfg.lazy) {
         let st = Arc::clone(&state);
         thread::Builder::new()
             .name("gaudium-eager-load".into())
             .spawn(move || {
-                // the first model that can be served (`launch_checks` leaves one)
-                let first = (0..st.models.len()).find(|&i| st.refusal(i).is_none()).unwrap_or(0);
-                st.slot.lock().unwrap().loads.ask(first, load_origin::By::Start, None);
-                let loaded = st.ensure_loaded(first, true);
-                st.slot.lock().unwrap().loads.answered(first, &loaded);
-                if let Err(e) = loaded {
-                    eprintln!("[server] initial model load failed: {e}");
-                }
+                st.load_first(first, why);
                 let _ = trim_start.send(());
             })
             .ok();

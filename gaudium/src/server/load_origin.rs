@@ -70,6 +70,11 @@ impl Loads {
         self.asked = Some(Load { model, by, client, since: Instant::now(), active: true, error: String::new() });
     }
 
+    /// Whether an engine action or the start waits for its load.
+    pub(super) fn is_asked(&self) -> bool {
+        self.asked.is_some()
+    }
+
     /// The load of `model` starts. `admin`: an engine action or `/models/load`, not a request.
     pub(super) fn begin(&mut self, model: usize, admin: bool) -> By {
         let load = self.asked.take_if(|a| a.model == model).unwrap_or_else(|| Load {

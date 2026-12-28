@@ -245,6 +245,12 @@ pub(super) fn publish(base: &Path, name: &str, text: &str) -> std::io::Result<()
     rename(base, "editing", name)
 }
 
+/// Writes `name` beside the registry of a server that has one.
+pub(super) fn keep(name: &str, text: &str) -> std::io::Result<()> {
+    let _edit = EDIT.lock().unwrap_or_else(|e| e.into_inner());
+    root().filter(|_| RESTORED.load(Ordering::Acquire)).map_or(Ok(()), |base| publish(&base, name, text))
+}
+
 fn rename(base: &Path, from: &str, to: &str) -> std::io::Result<()> {
     fs::rename(base.join(from), base.join(to))?;
     #[cfg(unix)]
@@ -254,6 +260,7 @@ fn rename(base: &Path, from: &str, to: &str) -> std::io::Result<()> {
 
 pub(super) fn restore(cfg: &mut ServerConfig) -> Result<(), String> {
     let Some(base) = root() else { return Ok(()) };
+    super::first_load::restore(&base);
     TRIAL.store(restore_from(cfg, &base)?, Ordering::Release);
     // (changes are judged against this for as long as the server runs)
     let mut base = cfg.clone();
@@ -708,8 +715,11 @@ pub(super) fn handle(
             });
             lines = lines.lines().filter(|l| !replaced(l)).map(str::to_string).chain(kept).map(|l| l + "\n").collect();
         }
+        use super::first_load::{by_person, Pick, CHOSEN};
+        let chosen = Pick::asked(id, v, by_person(&req.headers, v))?.line();
         // (held until the trial is written, so no request starts in between)
         let _slot = idle().inspect_err(|_| refused = 409)?;
+        publish(&base, CHOSEN, &chosen).map_err(|e| e.to_string())?;
         publish(&base, "pending", &lines).map_err(|e| e.to_string())?;
         Ok(None)
     })();

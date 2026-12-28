@@ -22,7 +22,7 @@ import { hasStepProfile } from './lib/profile.js';
 import { advertisedMethods, methodPlanFor, requestMethodSettings } from './lib/methods.js';
 import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, expertsSplit, engineStatus } from './lib/model.js';
 import { busyInfo } from './lib/card.js';
-import { setupJobs } from './lib/setupjob.js';
+import { restarting, setupJobs } from './lib/setupjob.js';
 import { loadInfo } from './lib/setup.js';
 import { reserveTokens, compactPercent, projection, summaryMaxTokens, usedLive, estimateMessages, estimateText, longestText, elideMessage, setVisionLimits } from './lib/context.js';
 import { setAudioLimits } from './lib/audio.js';
@@ -704,7 +704,7 @@ const setEngine = (e) => set({ engine: e, engineAt: Date.now() });
 // What the button of Engine & Model started: it goes on when that screen is closed, and the header shows it (lib/setupjob.js)
 const jobs = setupJobs({
   api: { read: api.readEngine, change: api.changeEngine, load: api.loadModel, engine: api.getEngine, stopping: api.stopping, fusion: api.getDFusion, setFusion: (mode) => api.setDFusion('modes', mode) },
-  onEngine: setEngine,
+  onEngine: (e) => { if (S().downSince) set({ downSince: 0 }); setEngine(e); },   // (it answered: back before the event stream is)
   onChange: (job) => {
     set({ job });
     if (!job || S().dialog === 'card') return;
@@ -833,7 +833,7 @@ function Hello({ hello, props, onPick, desc }) {
 
 function CardPill({ engine, down, load, job, events, onClick, now, engineAt, precision }) {
   const e = engine || {};
-  const st = down ? 'offline' : e.state || (events === 'error' ? 'offline' : 'connecting');
+  const st = restarting(job) ? 'restarting' : down ? 'offline' : e.state || (events === 'error' ? 'offline' : 'connecting');
   const elapsed = Math.round((e.state_for_s || 0) + Math.max(0, (now - (engineAt || now)) / 1000));
   const bi = busyInfo(engine, engineAt, now);
   const wait = !down && job && !job.ended && (job.waiting || !(load && load.active));   // the button's own work before and between loads
@@ -841,10 +841,10 @@ function CardPill({ engine, down, load, job, events, onClick, now, engineAt, pre
     : !down && load && load.active ? `loading ${load.model} ${load.seconds} s`
     : bi && st === 'ready'
     ? `${bi.kind === 'compile' ? 'compiling' : 'busy'} ${Math.round(bi.elapsed)} s`
-    : ({ ready: e.mock && !e.available ? 'mock replay' : 'card ready', parked: 'card parked', queued: 'waiting for the card', loading: `warming up ${elapsed} s`, stopping: 'releasing the card', failed: 'engine failed', offline: 'server not reachable', connecting: 'connecting' }[st] || st);
+    : ({ ready: e.mock && !e.available ? 'mock replay' : 'card ready', parked: 'card parked', queued: 'waiting for the card', loading: `warming up ${elapsed} s`, stopping: 'releasing the card', failed: 'engine failed', offline: 'server not reachable', restarting: 'server restarting', connecting: 'connecting' }[st] || st);
   const moves = wait || (!down && load && load.active);
   const cls = moves || (bi && st === 'ready') ? 'warn' : st === 'ready' ? 'ok' : st === 'failed' || st === 'offline' ? 'bad' : 'warn';
-  const title = down ? `${api.UNREACHABLE} This page tries again by itself.` : load && load.active ? `Loading ${load.model} since ${load.clock}, started ${load.by}` : bi ? `${bi.headline}: ${bi.recipe} (${Math.round(bi.elapsed)} s) — click for details` : 'Engine & Model (Ctrl+Shift+G)';
+  const title = st === 'restarting' ? `The server restarts with the new settings, then it loads ${job.plan.label}.` : down ? `${api.UNREACHABLE} This page tries again by itself.` : load && load.active ? `Loading ${load.model} since ${load.clock}, started ${load.by}` : bi ? `${bi.headline}: ${bi.recipe} (${Math.round(bi.elapsed)} s) — click for details` : 'Engine & Model (Ctrl+Shift+G)';
   return html`<button class="cardpill" onClick=${onClick} title=${title}>
     <span class=${cx('dot', cls, (st === 'queued' || st === 'loading' || st === 'stopping' || moves || !!bi) && 'pulse')}></span>
     <span class="label">${text}</span>${precision && st === 'ready' && !bi && !moves ? html`<span class="mono">${precision}</span>` : null}
