@@ -22,13 +22,17 @@ pub struct DirectAliases<'a> {
 
 /// The families with a Direct owner and the flag that names their aliases. An array over the
 /// families is in this order.
-const FAMILIES: [(&str, ModelFamily); 5] = [
+const FAMILIES: [(&str, ModelFamily); 6] = [
     ("--q3-direct-model", ModelFamily::Qwen35Dense),
     ("--q4-direct-model", ModelFamily::Qwen4Moe),
     ("--mg-direct-model", ModelFamily::MuseGlimmer),
     ("--g4-direct-model", ModelFamily::Gemma4),
     ("--ik2-direct-model", ModelFamily::Inkling2),
+    ("--nemochonk-direct-model", ModelFamily::NemoChonk),
 ];
+
+/// The card queue hands out one card.
+pub(in crate::server) const ONE_QUEUE: &str = "a model on several cards (--cards) cannot wait in the card queue, which grants one card";
 
 /// Something of each of [`FAMILIES`].
 pub type PerFamily<T> = [T; FAMILIES.len()];
@@ -79,6 +83,20 @@ pub(in crate::server) enum Route {
         profile: Option<PathBuf>,
         bytes: u64,
     },
+    /// NemoChonk (`1..=N` cards selected by PCI address), planned by measured bytes per card.
+    NemoChonk {
+        alias: String,
+        h6: PathBuf,
+        profile: Option<PathBuf>,
+        /// Peak HBM bytes across all stages (checked against per-card capacity in `fits`).
+        bytes: u64,
+        /// Per-card HBM bytes for each stage `0..N`.
+        per_card_bytes: Vec<u64>,
+        cards: Vec<crate::engine::nemochonk::cards::pci::PciAddr>,
+        transport: crate::engine::nemochonk::cards::transport::TransportKind,
+        /// See [`Route::options_off`].
+        options_off: Vec<crate::nic::options::Unavailable>,
+    },
     /// A model no load of these settings can serve, and why. The server refuses its requests and
     /// serves the others.
     Refused(String),
@@ -104,7 +122,7 @@ impl Route {
     fn fits(&self, id: &str, capacity: Option<u64>) -> Result<u64, String> {
         let bytes = match self {
             Self::Refused(why) => return Err(why.clone()),
-            Self::Qwen4 { bytes, .. } | Self::Q4Batch { bytes, .. } | Self::DSpine { bytes, .. } | Self::Q3Batch { bytes, .. } | Self::Glimmer { bytes, .. } | Self::Gemma4 { bytes, .. } | Self::Inkling2 { bytes, .. } => *bytes,
+            Self::Qwen4 { bytes, .. } | Self::Q4Batch { bytes, .. } | Self::DSpine { bytes, .. } | Self::Q3Batch { bytes, .. } | Self::Glimmer { bytes, .. } | Self::Gemma4 { bytes, .. } | Self::Inkling2 { bytes, .. } | Self::NemoChonk { bytes, .. } => *bytes,
         };
         let usable = capacity.map(crate::engine::direct_hbm::limit_of);
         if let Some(usable) = usable.filter(|&n| n < bytes) {
@@ -122,7 +140,18 @@ impl Route {
     fn beside(&self) -> Option<&Beside> {
         match self {
             Self::Q3Batch { beside, .. } | Self::Q4Batch { beside, .. } | Self::Glimmer { beside, .. } | Self::Gemma4 { beside, .. } => beside.as_ref(),
-            Self::DSpine { .. } | Self::Qwen4 { .. } | Self::Inkling2 { .. } | Self::Refused(_) => None,
+            Self::DSpine { .. } | Self::Qwen4 { .. } | Self::Inkling2 { .. } | Self::NemoChonk { .. } | Self::Refused(_) => None,
+        }
+    }
+
+    /// Server-wide options this model is served without, decided before a card is opened: those its
+    /// engine does not honour and the network-engine features several cards exclude (Rule 8).
+    pub(in crate::server) fn options_off(&self) -> Option<&[crate::nic::options::Unavailable]> {
+        match self {
+            Self::NemoChonk { options_off, .. } if !options_off.is_empty() => {
+                Some(options_off.as_slice())
+            }
+            _ => None,
         }
     }
 
@@ -132,9 +161,21 @@ impl Route {
         capacity: Option<u64>,
     ) -> Result<(), String> {
         let bytes = self.fits(id, capacity)?;
-        eprintln!(
-            "[server] Direct-SCAL alias {id} needs {bytes} HBM bytes including SDK reservations"
-        );
+        if let Self::NemoChonk { per_card_bytes, cards, transport, .. } = self {
+            let stages: Vec<String> = per_card_bytes
+                .iter()
+                .map(|&b| format!("{:.2} GiB", crate::engine::direct_hbm::gib(b)))
+                .collect();
+            eprintln!(
+                "[server] Direct-SCAL alias {id} ({} card(s), {transport:?}) needs peak {bytes} HBM bytes [{}]",
+                cards.len(),
+                stages.join(", ")
+            );
+        } else {
+            eprintln!(
+                "[server] Direct-SCAL alias {id} needs {bytes} HBM bytes including SDK reservations"
+            );
+        }
         Ok(())
     }
 
@@ -170,6 +211,17 @@ impl Route {
         cfg: &Qwen3Config,
         grant: Option<&CardQueueConfig>,
     ) -> Result<Box<dyn GenEngine>, String> {
+        #[cfg(target_os = "linux")]
+        if !matches!(self, Self::NemoChonk { .. } | Self::Refused(_)) && crate::engine::multi_card::seat::several(cfg)? {
+            if grant.is_some() {
+                return Err(ONE_QUEUE.into());
+            }
+            let host = match self {
+                Self::Qwen4 { .. } | Self::Q4Batch { .. } => crate::engine::qwen4::direct::group::tables(cfg)?,
+                _ => None,
+            };
+            return crate::engine::multi_card::seat::on_each(cfg, host, &|own| self.load(own, None));
+        }
         if let Some(owner) = self.of_one_lane(cfg) {
             let mut cfg = cfg.clone();
             owner.configure(&mut cfg);
@@ -295,6 +347,24 @@ impl Route {
                     Err("Direct Inkling 2 requires Linux x86-64".into())
                 }
             }
+            Self::NemoChonk { alias, h6, profile, .. } => {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                {
+                    let lease = grant.map(|g| (g.owner.as_str(), g.dir.as_path()));
+                    crate::engine::nemochonk::runtime::engine::open_live_for_alias(
+                        cfg,
+                        h6,
+                        lease,
+                        profile.as_deref(),
+                        alias,
+                    )
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                {
+                    let _ = (alias, h6, profile, grant, cfg);
+                    Err("Direct NemoChonk requires Linux x86-64".into())
+                }
+            }
         }
     }
 }
@@ -303,7 +373,7 @@ impl Route {
 // or a family. A repeated or unknown selector cannot change a Wave owner.
 #[cfg(test)]
 fn selected<'a>(models: impl Iterator<Item = &'a str>, requested: &[String]) -> Result<(), String> {
-    select_families(models, [&[], requested, &[], &[], &[]])
+    select_families(models, [&[], requested, &[], &[], &[], &[]])
 }
 
 fn select_families<'a>(
@@ -328,6 +398,16 @@ fn select_families<'a>(
         return Err("select at least one Direct alias".into());
     }
     Ok(())
+}
+
+/// The load options asked of the whole server that no model's own configuration holds.
+fn server_wide_options(cfg: &ServerConfig) -> Vec<crate::engine::option_support::LoadOption> {
+    use crate::engine::option_support::LoadOption;
+    let asked = [
+        (LoadOption::CacheRam, cfg.cache_ram_bytes.is_some_and(|n| n > 0)),
+        (LoadOption::GhostDrafts, cfg.ghost_drafts),
+    ];
+    asked.into_iter().filter(|&(_, on)| on).map(|(o, _)| o).collect()
 }
 
 /// A Qwen4 alias without a weight format runs the one its checkpoint is in: from here on it is
@@ -445,7 +525,7 @@ pub fn run_alias_server(
     reader: Option<&str>,
     schedule: Option<&str>,
 ) -> Result<(), String> {
-    run_routed_server(cfg, [None, Some(DirectAliases { ids, h6, profile }), None, None, None], reader, schedule)
+    run_routed_server(cfg, [None, Some(DirectAliases { ids, h6, profile }), None, None, None, None], reader, schedule)
 }
 
 // Resolve where the tower runs before registration so metadata, memory planning,
@@ -534,22 +614,33 @@ pub(super) fn takes_taps(cfg: &ServerConfig, id: &str) -> bool {
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
     let lanes = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
     let staged = crate::engine::direct_owner::routed_nic_root().is_some();
-    entry.and_then(|m| crate::engine::model_spec(&m.dir).ok()).is_none_or(|s| has_taps(s.family, lanes, embeds(cfg, id), staged))
+    entry.and_then(|m| crate::engine::model_spec(&m.dir).ok()).is_none_or(|s| {
+        if s.family == ModelFamily::NemoChonk {
+            let cards = crate::engine::nemochonk::runtime::engine::resolve_cards_list(
+                own.and_then(|o| o.cards.as_deref()),
+            );
+            if !cards.is_ok_and(|list| crate::engine::nemochonk::cards::pci::parse_pci_list(&list)
+                .is_ok_and(|v| v.len() == 1)) {
+                return false;
+            }
+        }
+        has_taps(s.family, lanes, embeds(cfg, id), staged)
+    })
 }
 
-/// No model has them that embeds texts. Inkling 2 and the one of the Qwen3 family that routes experts have
+/// Embedding aliases take no taps. Routed families, including single-card NemoChonk, have
 /// them with the images `GAUDIUM_DIRECT_ROUTED_PROFILE` names (`staged`): their own MME image, and beside
 /// it the NIC image the others take from `--direct-nic`. Every family has them on one lane and on several.
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 fn has_taps(family: ModelFamily, lanes: u64, embeds: bool, staged: bool) -> bool {
     use ModelFamily::{Gemma4, Inkling2, MuseGlimmer, Qwen3, Qwen35Dense, Qwen35Moe, Qwen4Moe};
-    !embeds && (staged || !images_routed(family)) && (lanes == 1 || matches!(family, Gemma4 | Inkling2 | MuseGlimmer | Qwen3 | Qwen35Dense | Qwen35Moe | Qwen4Moe))
+    !embeds && (staged || !images_routed(family)) && (lanes == 1 || matches!(family, ModelFamily::NemoChonk | Gemma4 | Inkling2 | MuseGlimmer | Qwen3 | Qwen35Dense | Qwen35Moe | Qwen4Moe))
 }
 
 /// Whether a Direct worker of `family` opens on the images `GAUDIUM_DIRECT_ROUTED_PROFILE` names.
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
 fn images_routed(family: ModelFamily) -> bool {
-    matches!(family, ModelFamily::Inkling2 | ModelFamily::Qwen35Moe)
+    matches!(family, ModelFamily::NemoChonk | ModelFamily::Inkling2 | ModelFamily::Qwen35Moe)
 }
 
 /// The staged NIC profile the worker of `id` opens, where the server has one (`nic`).
@@ -804,6 +895,7 @@ pub(in crate::server) fn prepare(cfg: &mut ServerConfig, owners: PerFamily<Optio
                 cfg.per_model.len() - 1
             });
             let own = &mut cfg.per_model[i].1;
+            let initial = own.direct_family.is_none();
             own.direct_family = Some(family);
             // (settings that were planned before are planned anew)
             if own.images_left_out.take().is_some() {
@@ -825,6 +917,61 @@ pub(in crate::server) fn prepare(cfg: &mut ServerConfig, owners: PerFamily<Optio
             if family == ModelFamily::Inkling2 {
                 resolve_plain(own, parallel, selected, images).map_err(|e| format!("Direct alias {id} {e}"))?;
                 continue;
+            }
+            if family == ModelFamily::NemoChonk {
+                let max_lanes = crate::engine::nemochonk::runtime::engine::NEMOCHONK_MAX_LANES as u64;
+                if !(1..=max_lanes).contains(&parallel) {
+                    return Err(format!("Direct alias {id} serves 1 to {max_lanes} lanes (--parallel <id>=<n>)"));
+                }
+                if selected || own.ple_tier.is_some() || own.pooling.is_some() || own.embed_batch.is_some() {
+                    return Err(format!("Direct alias {id} takes no DFusion seed, PLE, or embedding options"));
+                }
+                if own.vision_patches != Some(0) && own.vision_device.or(images) == Some(crate::verified::VisDevice::VisHost) {
+                    return Err(format!("Direct alias {id} encodes images on the card alone (--model-vision <id>=card:<patches>)"));
+                }
+                let kv_dtype = own.kv_dtype.unwrap_or(crate::verified::KvDtype::KvBf16);
+                crate::engine::nemochonk::runtime::engine::resolve_kv_format(
+                    kv_dtype,
+                    own.kv_fp8_values == Some(true),
+                )
+                .map_err(|e| format!("Direct alias {id}: {e}"))?;
+                crate::engine::nemochonk::runtime::engine::resolve_indexer_format(
+                    own.indexer_kv_dtype,
+                )
+                .map_err(|e| format!("Direct alias {id}: {e}"))?;
+                // (what of its weight formats needs no checkpoint; the rest when its load is planned)
+                crate::engine::nemochonk::runtime::engine::admitted_words(
+                    own.precision.unwrap_or(crate::engine::fp8_graph::WeightPrecision::Auto),
+                    own.lm_head.unwrap_or_default(),
+                )
+                .map_err(|e| format!("Direct alias {id}: {e}"))?;
+                // Default to built-in 3-deep MTP + prompt lookup whenever the checkpoint ships an
+                // MTP block and no external drafter was specified (per-request `gaudium_method="0"`
+                // and `/gaudium/speculative` toggle K=0 cleanly at runtime).
+                // TODO(rusty-bends-overhaul): re-admission preserves K=0 and subsequent explicit format choices.
+                if let Some(path) = &own.draft_model {
+                    if path.as_os_str() != "off" || own.own_mtp {
+                        return Err(format!("Direct alias {id}: --draft-model takes mtp or off"));
+                    }
+                    own.draft_model = None;
+                } else if initial && !own.own_mtp {
+                    let has_mtp = cfg
+                        .models
+                        .iter()
+                        .find(|m| m.id == *id)
+                        .and_then(|m| crate::engine::nemochonk::spec::NemoChonkSpec::from_dir(&m.dir).ok())
+                        .is_some_and(|s| s.mtp.is_some());
+                    if has_mtp {
+                        own.own_mtp = true;
+                    }
+                }
+                resolve_images(own, images.map(|_| crate::verified::VisDevice::VisCard));
+                continue;
+            }
+            if own.indexer_kv_dtype.is_some() {
+                return Err(format!(
+                    "Direct alias {id}: --indexer-cache is supported on NemoChonk Direct models only"
+                ));
             }
             if parallel > 1 {
                 let tiles = reads_tiles(family, parallel, ctx);
@@ -972,7 +1119,7 @@ pub(in crate::server) fn leave_out_images(cfg: &mut ServerConfig, routes: &mut R
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(in crate::server) fn routes_of(
     cfg: &ServerConfig,
-    [q3, q4, mg, g4, ik2]: PerFamily<Option<DirectAliases<'_>>>,
+    [q3, q4, mg, g4, ik2, nc]: PerFamily<Option<DirectAliases<'_>>>,
     reader: Option<&str>,
     schedule: Option<&str>,
     preflight: bool,
@@ -980,7 +1127,7 @@ pub(in crate::server) fn routes_of(
     use crate::engine::qwen4::direct;
     let mut routes = Routes::new();
     crate::nic::options::set_several_models(cfg.models.len() > 1);
-    for id in [&q3, &q4, &mg, &g4, &ik2].into_iter().flatten().flat_map(|a| a.ids) {
+    for id in [&q3, &q4, &mg, &g4, &ik2, &nc].into_iter().flatten().flat_map(|a| a.ids) {
         // (no taps, so no probes)
         if !takes_taps(cfg, id) {
             continue;
@@ -1237,6 +1384,143 @@ pub(in crate::server) fn routes_of(
             routes.insert(id.clone(), Route::planned(id, bytes, |bytes| Route::Inkling2 { h6: h6.clone(), profile: nic, bytes })?);
         }
     }
+    if let Some(DirectAliases { ids, h6, profile }) = nc {
+        if !h6.is_file() {
+            return Err("--nemochonk-direct-model needs an H6 file".into());
+        }
+        for id in ids {
+            let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
+            let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+            let ctx = served_max_ctx(cfg, id, &entry.dir);
+            let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
+            let pci_list = crate::engine::nemochonk::runtime::engine::resolve_cards_list(
+                qcfg.cards.as_deref(),
+            )
+            .map_err(|e| format!("Direct alias {id}: {e}"))?;
+            let nc_spec = crate::engine::nemochonk::spec::NemoChonkSpec::from_dir(&entry.dir)
+                .map_err(|e| format!("Direct alias {id}: {e}"))?;
+            if qcfg.vision_max_patches == 0 && own.is_some_and(|o| {
+                o.vision_patches != Some(0) && (o.vision_patches.is_some() || o.vision_device.is_some())
+            }) {
+                return Err(format!("Direct alias {id}: requested vision tower is unavailable"));
+            }
+            let kv_format = crate::engine::nemochonk::runtime::engine::resolve_kv_format(
+                qcfg.kv_dtype,
+                qcfg.kv_fp8_values == Some(true),
+            )
+            .map_err(|e| format!("Direct alias {id}: {e}"))?;
+            let indexer_format = crate::engine::nemochonk::runtime::engine::resolve_indexer_format(
+                qcfg.indexer_kv_dtype,
+            )
+            .map_err(|e| format!("Direct alias {id}: {e}"))?;
+            let drafter = if own.is_some_and(|o| o.own_mtp) {
+                crate::engine::nemochonk::runtime::drafter::DrafterKind::BuiltInMtp {
+                    depth: crate::engine::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH,
+                }
+            } else if own.and_then(|o| o.draft_model.as_deref()).is_some() {
+                return Err(format!(
+                    "Direct alias {id}: NemoChonk Direct takes --draft-model {id}=mtp or {id}=off"
+                ));
+            } else {
+                crate::engine::nemochonk::runtime::drafter::DrafterKind::None
+            };
+            let explicit_budgets = if cfg.mock_engine.is_some() {
+                let parsed = crate::engine::nemochonk::cards::pci::parse_pci_list(&pci_list)
+                    .map_err(|e| format!("Direct alias {id}: {e}"))?;
+                Some(
+                    parsed
+                        .into_iter()
+                        .map(crate::engine::nemochonk::cards::placement::CardBudget::test_hl225)
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            // before any card is opened, like the rule for the network engines below
+            let mut unhonoured = crate::engine::option_support::check_direct_served(
+                &qcfg,
+                crate::engine::option_support::DirectEngine::NemoChonk,
+                &server_wide_options(cfg),
+                crate::nic::options::several_models(),
+            )
+            .map_err(|e| format!("Direct alias {id}: {e}"))?;
+            for u in &unhonoured {
+                eprintln!("[server] model '{id}' is served without {} ({})", u.flag, u.why);
+            }
+            // The load's weight formats and prompt tile, as its own start resolves them: an alias whose
+            // --precision, GAUDIUM_NEMO_PREFILL_TILE or GAUDIUM_NEMO_PREFILL_SLOT_H the engine would
+            // not run is refused here, with the engine's reason.
+            use crate::engine::nemochonk::runtime::engine as nc_engine;
+            // Check network exclusivity before probing budgets or selecting any reader.
+            let plan = (|| -> Result<_, String> {
+                let cards = crate::engine::nemochonk::cards::pci::parse_pci_list(&pci_list)?.len();
+                let decision = crate::engine::multi_card::nic_policy::check_and_note_process_nic_policy(
+                    cards, qcfg.nemochonk_transport.kind, id, profile.is_some(), false, false,
+                )?;
+                for u in &decision.options_off {
+                    eprintln!("[server] model '{id}' ({cards}-card): disabling {} ({})", u.flag, u.why);
+                }
+                if decision.nic_cores_available_for_tools && qcfg.steer_file.is_some() {
+                    return Err("NemoChonk Direct does not run steering".into());
+                }
+                let (_, readers) = crate::engine::nemochonk::cards::direct_stage::insight::select(
+                    &nc_spec, qcfg.max_ctx, qcfg.lanes as usize, decision.nic_cores_available_for_tools,
+                    qcfg.probes_file.as_deref(), profile.as_deref(),
+                )?;
+                let (formats, _) = nc_engine::admitted_formats(&qcfg, &nc_spec)?;
+                let policy = nc_engine::resolve_prefill_tile_policy()?;
+                let slot_h = crate::engine::nemochonk::experts::wide::resolve_prefill_slot_h()?;
+                let tile_rows =
+                    nc_engine::resolve_arena_tile_rows_for_spec(policy, &nc_spec, cards, qcfg.max_ctx, slot_h)?;
+                let p = nc_engine::plan_with_readers(
+                    &nc_spec.clone().with_scan(&formats, true)?,
+                    &pci_list,
+                    qcfg.max_ctx,
+                    qcfg.lanes as usize,
+                    tile_rows,
+                    slot_h,
+                    (qcfg.vision_max_patches > 0).then_some(qcfg.vision_max_patches),
+                    // Even K=0 on multiple ranks stages the checkpoint's MTP weights.
+                    if cards > 1 && nc_spec.mtp.is_some() {
+                        crate::engine::nemochonk::runtime::drafter::DrafterKind::BuiltInMtp {
+                            depth: crate::engine::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH,
+                        }
+                    } else { drafter },
+                    Some(kv_format),
+                    indexer_format,
+                    &qcfg.nemochonk_transport,
+                    explicit_budgets, readers, &formats,
+                )?;
+                Ok((p, decision))
+            })();
+            routes.insert(
+                id.clone(),
+                Route::planned(id, plan, |(p, decision)| {
+                    let per_card_bytes: Vec<u64> =
+                        p.placement.stages.iter().map(|s| s.total_hbm_bytes).collect();
+                    let bytes = per_card_bytes.iter().copied().max().unwrap_or(0);
+                    let route_profile = if decision.nic_cores_available_for_tools {
+                        profile.clone()
+                    } else {
+                        None
+                    };
+                    Route::NemoChonk {
+                        alias: id.clone(),
+                        h6: h6.clone(),
+                        profile: route_profile,
+                        bytes,
+                        per_card_bytes,
+                        cards: p.cards,
+                        transport: p.transport,
+                        options_off: {
+                            unhonoured.extend(decision.options_off);
+                            unhonoured
+                        },
+                    }
+                })?,
+            );
+        }
+    }
     Ok(routes)
 }
 
@@ -1279,7 +1563,10 @@ pub fn run_routed_server(
         return Err("Direct routing cannot use profile windows".into());
     }
     let options = crate::nic::options::get();
-    if options.watchdog || options.recorder || options.capture_dir.is_some()
+    let captures = owners.iter().zip(FAMILIES).all(|(owner, (_, family))| {
+        owner.is_none() || family == ModelFamily::NemoChonk
+    });
+    if options.watchdog || options.recorder || (options.capture_dir.is_some() && !captures)
     {
         return Err(
             "Direct aliases support context radar, mind reader, observatory and steering".into(),
@@ -1293,6 +1580,22 @@ pub fn run_routed_server(
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         log_prefill_commit(owners[1].as_ref().map_or(&[], |a| a.ids))?;
+        // Scale calibration can open a card before route planning. Refuse a
+        // conflicting explicit reader even before any other alias calibrates.
+        crate::nic::options::set_several_models(cfg.models.len() > 1);
+        if let Some(nc) = &owners[5] {
+            for id in nc.ids {
+                let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+                let list = crate::engine::nemochonk::runtime::engine::resolve_cards_list(
+                    own.and_then(|o| o.cards.as_deref()),
+                )?;
+                let cards = crate::engine::nemochonk::cards::pci::parse_pci_list(&list)?;
+                crate::engine::multi_card::nic_policy::check_and_note_process_nic_policy(
+                    cards.len(), own.and_then(|o| o.nemochonk_transport).unwrap_or_default().kind,
+                    id, nc.profile.is_some(), false, false,
+                )?;
+            }
+        }
         // (before the first plan, which reads the tables; the mock engine has no card to measure on)
         for family in owners.iter().flatten().filter(|_| cfg.mock_engine.is_none()) {
             for id in family.ids {
@@ -1629,14 +1932,15 @@ mod tests {
     fn one_worker_family_per_alias() {
         let ids = ["default", "bf", "fp", "q4"];
         let q3 = ["bf".into(), "fp".into()];
-        assert!(select_families(ids.into_iter(), [&q3, &["q4".into()], &[], &[], &[]]).is_ok());
-        assert!(select_families(ids.into_iter(), [&q3, &["bf".into()], &[], &[], &[]]).is_err());
-        assert!(select_families(ids.into_iter(), [&["bf".into(), "bf".into()], &[], &[], &[], &[]]).is_err());
-        assert!(select_families(ids.into_iter(), [&["FP".into()], &[], &[], &[], &[]]).is_err());
-        assert!(select_families(["bf", "fp"].into_iter(), [&q3, &[], &[], &[], &[]]).is_ok());
-        // a Gemma 4 alias is one family's alone too
-        assert!(select_families(ids.into_iter(), [&q3, &[], &[], &[], &["q4".into()]]).is_ok());
-        assert!(select_families(ids.into_iter(), [&q3, &[], &[], &["fp".into()], &[]]).is_err());
+        assert!(select_families(ids.into_iter(), [&q3, &["q4".into()], &[], &[], &[], &[]]).is_ok());
+        assert!(select_families(ids.into_iter(), [&q3, &["bf".into()], &[], &[], &[], &[]]).is_err());
+        assert!(select_families(ids.into_iter(), [&["bf".into(), "bf".into()], &[], &[], &[], &[], &[]]).is_err());
+        assert!(select_families(ids.into_iter(), [&["FP".into()], &[], &[], &[], &[], &[]]).is_err());
+        assert!(select_families(["bf", "fp"].into_iter(), [&q3, &[], &[], &[], &[], &[]]).is_ok());
+        // a Gemma 4 or NemoChonk alias is one family's alone too
+        assert!(select_families(ids.into_iter(), [&q3, &[], &[], &[], &["q4".into()], &[]]).is_ok());
+        assert!(select_families(ids.into_iter(), [&q3, &[], &[], &[], &[], &["q4".into()]]).is_ok());
+        assert!(select_families(ids.into_iter(), [&q3, &[], &[], &["fp".into()], &[], &[]]).is_err());
     }
 
     #[test]
@@ -1720,7 +2024,11 @@ mod tests {
     fn embedding_and_routed_qwen3_aliases_take_no_taps() {
         use crate::model_spec::ModelFamily::{Gemma4, Inkling2, MuseGlimmer, Qwen35Dense, Qwen35Moe, Qwen4Moe};
         assert!([Qwen35Dense, Qwen4Moe, MuseGlimmer, Gemma4].iter().all(|&f| has_taps(f, 1, false, false)));
-        for f in [Qwen35Moe, Inkling2] {
+        for f in [Qwen35Moe, Inkling2, crate::model_spec::ModelFamily::NemoChonk] {
+            for lanes in [1, 4, 8, 16] {
+                assert!(has_taps(f, lanes, false, true));
+                assert!(!has_taps(f, lanes, false, false));
+            }
             assert!(!has_taps(f, 1, false, false) && has_taps(f, 1, false, true) && images_routed(f));
         }
         assert!(!has_taps(Qwen35Dense, 1, true, true));

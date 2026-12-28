@@ -1390,6 +1390,30 @@ impl RequestMedia {
     /// Expands every pad placeholder of the tokenised prompt to its tower input's tokens. The
     /// pad runs must be this request's inputs in order and in kind (image pad / video pad).
     pub fn expand_ids(&self, ids: &[i32], vs: &VisionSpec) -> Result<Vec<i32>, String> {
+        if let ImageProcessor::Pixtral {
+            image_break_id,
+            image_end_id,
+            ..
+        } = vs.processor
+        {
+            let grids: Vec<(usize, usize)> = self
+                .inputs()
+                .map(|(p, video)| {
+                    if video {
+                        Err("this model takes no video input".to_string())
+                    } else {
+                        Ok((p.grid_h / p.merge, p.grid_w / p.merge))
+                    }
+                })
+                .collect::<Result<_, _>>()?;
+            return crate::engine::nemochonk::vision::expand_pixtral_ids(
+                ids,
+                &grids,
+                vs.image_token_id,
+                image_break_id,
+                image_end_id,
+            );
+        }
         let is_pad =
             |t: i32| t == vs.image_token_id || (vs.video_token_id >= 0 && t == vs.video_token_id);
         // kinds first: the k-th run's pad must be the k-th input's

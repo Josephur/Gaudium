@@ -7,6 +7,7 @@ use std::path::PathBuf;
 mod aliases;
 #[cfg(test)]
 pub(super) use aliases::Route;
+pub(super) use aliases::ONE_QUEUE;
 pub(super) use aliases::{admit, family_of, lanes_widths, plan, settings, Refusal};
 #[cfg(test)]
 pub(super) use aliases::select_for_tests;
@@ -14,9 +15,17 @@ pub(super) use aliases::select_for_tests;
 pub(super) use aliases::{leave_out_images, planned_routes, prepare, routes_of};
 pub use aliases::{run_alias_server, run_routed_server, DirectAliases};
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread asked [`makes_probes`].
+    pub(super) static PROBES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether a load of model `id`, one of a Direct engine if `direct`, may make the probes it reads
-/// (`--mind-reader auto`), or why not.
+/// (`--mind-reader auto`), or why not. It reads the description of the checkpoint, which takes milliseconds.
 pub(super) fn makes_probes(cfg: &ServerConfig, id: &str, direct: bool) -> Result<(), &'static str> {
+    #[cfg(test)]
+    PROBES_ASKED.with(|n| n.set(n.get() + 1));
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let taps = aliases::takes_taps(cfg, id);
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -54,7 +63,7 @@ impl Comparison {
                 // one lane: the request's own picker; batched: the parent's
                 | Route::Glimmer { .. }
                 // the parent picks every row a request controls
-                | Route::Gemma4 { .. } | Route::Inkling2 { .. }
+                | Route::Gemma4 { .. } | Route::Inkling2 { .. } | Route::NemoChonk { .. }
                 // (no request reaches it)
                 | Route::Refused(_) => true,
             }),
@@ -68,6 +77,10 @@ impl Comparison {
         use aliases::Route;
         matches!(self, Self::Aliases(routes) if routes.get(id).is_some_and(|route| match route {
             Route::DSpine { .. } | Route::Qwen4 { .. } | Route::Q3Batch { .. } | Route::Q4Batch { .. } | Route::Glimmer { .. } | Route::Gemma4 { .. } | Route::Inkling2 { .. } => true,
+            Route::NemoChonk { .. } => {
+                use crate::engine::option_support::{direct_honours, DirectEngine, LoadOption};
+                direct_honours(DirectEngine::NemoChonk, LoadOption::GhostDrafts).is_ok()
+            }
             // (no request reaches it)
             Route::Refused(_) => false,
         }))
@@ -84,7 +97,7 @@ impl Comparison {
         match self {
             Self::DSpine { .. } | Self::Direct(_) => true,
             Self::Aliases(routes) => routes.get(id).is_some_and(|route| match route {
-                Route::Qwen4 { .. } | Route::Q4Batch { .. } | Route::DSpine { .. } | Route::Q3Batch { .. } | Route::Glimmer { .. } | Route::Gemma4 { .. } | Route::Inkling2 { .. } => true,
+                Route::Qwen4 { .. } | Route::Q4Batch { .. } | Route::DSpine { .. } | Route::Q3Batch { .. } | Route::Glimmer { .. } | Route::Gemma4 { .. } | Route::Inkling2 { .. } | Route::NemoChonk { .. } => true,
                 Route::Refused(_) => false,
             }),
             Self::WaveSteps => false,
@@ -99,6 +112,13 @@ impl Comparison {
         match self {
             Self::Aliases(routes) => routes.contains_key(id),
             Self::WaveSteps | Self::Direct(_) | Self::DSpine { .. } => true,
+        }
+    }
+
+    pub(super) fn options_off(&self, id: &str) -> Option<&[crate::nic::options::Unavailable]> {
+        match self {
+            Self::Aliases(routes) => routes.get(id).and_then(aliases::Route::options_off),
+            _ => None,
         }
     }
 }

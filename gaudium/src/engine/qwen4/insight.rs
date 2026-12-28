@@ -45,7 +45,7 @@ pub fn tap_model(spec: &ModelSpec) -> TapModel {
         query_order: tapl::QueryOrder::HeadGroupRows,
         // the decode graphs' key caches are BF16 (`kcache`, `[dh, KV_CHUNK, nkv * chunks]`)
         kv_dtype: crate::core::kv_cache::KvDtype::KvBf16,
-        kv_chunk: crate::engine::qwen3::KV_CHUNK,
+        kv_chunk: crate::engine::shared::kv::KV_CHUNK,
         // the residual the final norm and the head read (a NaN or an infinity any layer makes
         // reaches it)
         watchdog_unit: spec.n_layers.saturating_sub(1),
@@ -207,7 +207,7 @@ mod tests {
         let ple_layers = validated_ple_layers(&spec).unwrap();
         let m = tap_model(&spec);
         let want = hidden_and_query_want();
-        let kv = crate::engine::qwen3::KV_CHUNK;
+        let kv = crate::engine::shared::kv::KV_CHUNK;
         let build = |tapped: &[String]| {
             Q4LoadGraphs::build(
                 &spec,
@@ -263,7 +263,7 @@ mod tests {
         let want = hidden_and_query_want();
         let mut fam = Q4LaneFamily { fp8: false, fp8_moe: false, lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16, gdn_fast: true, replay: false, mme_wave: false, ks: Vec::new(), draft: None, tapped: Vec::new() };
         let key = (Q4StepKind::K0 { b: 2, sampled: false }, 1);
-        let kv = crate::engine::qwen3::KV_CHUNK;
+        let kv = crate::engine::shared::kv::KV_CHUNK;
         let plain = fam.graph(&spec, kv, &key, &[]);
         fam.tapped = exposed(Some(&want), &tap_prefixes(2));
         let tapped = fam.graph(&spec, kv, &key, &[]);

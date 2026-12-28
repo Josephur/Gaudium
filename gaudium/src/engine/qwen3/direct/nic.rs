@@ -219,7 +219,7 @@ impl Hooks {
 /// stock MME, or the Reports image where the owner routes experts.
 pub(crate) fn preflight(root: &Path, routed: bool) -> std::result::Result<(), String> {
     if routed {
-        return crate::engine::qwen4::direct::nic_profile::check_reports(root).map_err(|e| e.to_string());
+        return crate::engine::shared::nic_profile::check_reports(root).map_err(|e| e.to_string());
     }
     crate::engine::insight::direct::stock::preflight(root)
 }

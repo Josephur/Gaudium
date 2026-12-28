@@ -52,7 +52,7 @@ use crate::core::inkling2::{
     IkWire, IK_MAX_STATES,
 };
 use crate::engine::direct_pages::joint::{Attend, Heads, Numbers, PAGE};
-use crate::engine::qwen3::spec::{chain_accept, SpecConfig, SpecMethod};
+use crate::engine::shared::spec::{chain_accept, SpecConfig, SpecMethod};
 use crate::engine::{EngineConfig, GenParams, GenReport};
 use crate::json::{parse_json, JsonValue};
 use crate::kernels::{KernelEnv, INKLING2_GLUE};
@@ -3579,7 +3579,7 @@ impl Inkling2Engine {
                 }
                 _ => None,
             };
-            let buckets = super::gemma4::recipes::step_buckets(max_chunks);
+            let buckets = crate::engine::graph_shared::step_buckets(max_chunks);
             let mut batched_recipes = match &lane_plan_ws0 {
                 Some(lp) => Some(lanes::prepare_batched_recipes(
                     &api,
@@ -4798,7 +4798,7 @@ impl Inkling2Engine {
         }
         let mut widths = vec![1, self.spec_rows.max(1)];
         widths.dedup();
-        for bucket in super::gemma4::recipes::step_buckets(self.max_chunks) {
+        for bucket in crate::engine::graph_shared::step_buckets(self.max_chunks) {
             for &rows in &widths {
                 if !self.step_recipes.contains_key(&(rows, bucket)) {
                     jobs.push(InklingStep { rows, bucket, sampled: false });
@@ -6583,7 +6583,7 @@ mod tests {
             assert_eq!(keys, launched, "ctx {max_ctx} tile {tile}");
             // every width is the ladder's or a smaller ladder piece of a tail at the context's end
             // (the build compiles them all: no tile is left to its first use)
-            let buckets = crate::engine::gemma4::recipes::step_buckets(max_chunks);
+            let buckets = crate::engine::graph_shared::step_buckets(max_chunks);
             for &(t, b) in &keys {
                 assert!(crate::engine::prefill_shapes::is_ladder_width(t, tile) && t <= tile, "T={t}");
                 if t < IK_MIN_PREFILL_TILE {
@@ -6600,7 +6600,7 @@ mod tests {
     fn inkling_text_tail_recipes_match_the_first_chunk() {
         let dims = IkDims::from_spec(&mini(), 128).unwrap();
         for max_chunks in [1, 2, 8, 32, 64] {
-            let buckets = crate::engine::gemma4::recipes::step_buckets(max_chunks);
+            let buckets = crate::engine::graph_shared::step_buckets(max_chunks);
             assert_eq!(buckets[0], step_bucket(1, max_chunks));
         }
         let max_ctx = 2 * IK_CHUNK;
@@ -6619,11 +6619,15 @@ mod tests {
     }
 
     pub(super) fn mini() -> ModelSpec {
+        ModelSpec::from_config_json(&mini_config()).unwrap()
+    }
+
+    pub(super) fn mini_config() -> String {
         let local: Vec<String> = (0..24u32)
             .filter(|l| (l + 1) % 6 != 0)
             .map(|l| l.to_string())
             .collect();
-        let json = format!(
+        format!(
             r#"{{"architectures":["Inkling2LoopForConditionalGeneration"],"model_type":"inkling2_loop","eos_token_id":200006,
             "text_config":{{"model_type":"inkling2_loop_text","hidden_size":2304,"num_hidden_layers":24,"vocab_size":201024,
             "num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,"d_rel":16,"rel_extent":1024,"log_scaling_n_floor":8192,
@@ -6633,8 +6637,7 @@ mod tests {
             "intermediate_size":1152,"mlp_gate_softcap":4.0,"mlp_up_softcap":25.0,"route_scale":8.0,
             "loop_config":{{"core_start":6,"core_end":18,"num_passes":3,"gate_rank":64}}}}}}"#,
             local.join(",")
-        );
-        ModelSpec::from_config_json(&json).unwrap()
+        )
     }
 
     #[test]
@@ -7072,7 +7075,7 @@ mod tests {
                 // the K/V ring and cache are kept: reuse off in BF16 as in FP8 (#198)
                 step.set_noreuse(false);
                 assert!(step.persistent_reuse_off());
-                assert!(crate::engine::qwen3::spec::dspine::tests::assert_partial_caches_kept(&step) > 0);
+                assert!(crate::engine::shared::drafts::dspine::tests::assert_partial_caches_kept(&step) > 0);
                 let specs: BTreeMap<String, SynDataType> = step
                     .persistent_tensor_specs()
                     .into_iter()
@@ -7115,7 +7118,7 @@ mod tests {
                 assert_eq!(app.fp8_weights(), fp8);
                 app.set_noreuse(false);
                 assert!(app.persistent_reuse_off());
-                assert!(crate::engine::qwen3::spec::dspine::tests::assert_partial_caches_kept(&app) > 0);
+                assert!(crate::engine::shared::drafts::dspine::tests::assert_partial_caches_kept(&app) > 0);
             }
         }
         let d_fp8 = IkDims::from_spec(&mini(), 8).unwrap().with_fp8(true);

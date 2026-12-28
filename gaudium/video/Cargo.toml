@@ -1,0 +1,19 @@
+[package]
+name = "gaudium-video"
+version = "0.0.3"
+edition = "2021"
+license = "MIT"
+description = "The readers and decoders of video files, on the card and on the host"
+
+[features]
+default = []
+# the helpers of this crate's tests, for the tests of the crates above
+test-support = []
+rattle = ["dep:gaudium-rattle", "gaudium-both/rattle", "gaudium-base/rattle", "gaudium-pictures/rattle"]
+rattle-trial = ["rattle", "gaudium-both/rattle-trial", "gaudium-base/rattle-trial", "gaudium-pictures/rattle-trial"]
+
+[dependencies]
+gaudium-both = { path = "../both" }
+gaudium-base = { path = "../base" }
+gaudium-pictures = { path = "../pictures" }
+gaudium-rattle = { path = "../rattle", optional = true }

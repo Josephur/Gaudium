@@ -5,7 +5,7 @@
 //! 2. rewrites the decoder's slot-indexed RoPE rows from the first image slot on
 //!    (`engine/rope.rs`),
 //! 3. runs the vision tower per image, leaving the merged embeddings in HBM (an image whose rows
-//!    all lie inside a prefix reused from the previous request is skipped: `engine/prefix_cache.rs`).
+//!    all lie inside a prefix reused from the previous request is skipped: `engine/shared/prefix_cache.rs`).
 //!
 //! During prefill, each tile's image-pad rows are overwritten on the device with those
 //! embeddings right after the tile's embedding gather. Decode needs nothing: it reads the RoPE

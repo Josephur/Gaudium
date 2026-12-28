@@ -1,0 +1,2345 @@
+//! `GenEngine` implementation and alias planning entry point for NemoChonk.
+//!
+//! Bridges the N-card [`CardCluster`], generic [`NemoDrafter`] slot, and multi-user
+//! [`serve_pipelined`] / [`serve_lane_feed`] scheduler to Gaudium's shared `GenEngine`
+//! trait used by both the HTTP server and the CLI.
+
+use super::drafter::{DrafterKind, NemoDrafter, NullDrafter};
+use super::scheduler::{
+    prefill_buckets_from_env, serve_lane_feed_with_vision, serve_single_with_vision, PrefixTracker,
+    SchedulerConfig, VisionRuntime,
+};
+use crate::engine::direct_close::Teardown;
+use crate::engine::fp8_graph::WeightPrecision;
+use crate::engine::direct_image::ImageLimits;
+use crate::engine::direct_lanes::LanePace;
+use crate::engine::mem_report::MemReport;
+use crate::engine::multi_card::lane_spread::{LaneSpread, LANE_SPREAD_ENV};
+use crate::engine::multi_card::telemetry::{reported_job, ReportedFeed};
+use crate::engine::nemochonk::cards::decode_stage_join::packed::{parse_packed_step_env, PACKED_MAX_ROWS, PACKED_STEP_ENV};
+use crate::engine::nemochonk::cards::pci::{parse_pci_list, resolve_pci_cards, PciAddr};
+use crate::engine::nemochonk::cards::placement::{
+    BlockWorkspace, CardBudget, PlacementPlan, SpecPlacementOpts,
+};
+use crate::engine::nemochonk::cards::prefill_cache::{stage_pages, PrefillOptions, POOL_PAGES};
+use crate::engine::nemochonk::cards::stage_loader::{FormatSettings, StageFormats};
+use crate::engine::nemochonk::cards::transport::{TransportConfig, TransportKind};
+use crate::engine::nemochonk::cards::worker::CardCluster;
+use crate::engine::nemochonk::experts::wide::{
+    resolve_prefill_slot_h, MAX_WIDE_MOE_ROWS, PREFILL_SLOT_H_ENV,
+    SUPPORTED_PREFILL_SLOT_H, V2_MAX_WIDE_MOE_ROWS,
+};
+use crate::engine::nemochonk::experts::weights::DensePrecision;
+use crate::engine::nemochonk::spec::NemoChonkSpec;
+use crate::engine::shared::prefix_cache::PrefixStats;
+use crate::engine::shared::spec::SpecInfo;
+use crate::engine::shared::config::Qwen3Config;
+use crate::engine::{GenEngine, GenParams, GenReport, LaneFeed, LaneJob, LaneOut};
+use crate::live_report::LiveReporter;
+use crate::model_spec::ModelSpec;
+use crate::vision::kept::KeptImages;
+use crate::vision::{PreparedImage, VisionReport, VisionSpec};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Default prefill tile width (rows) matching `DirectStageBackend`'s canonical prewarmed `T = 1,024`
+/// wide prefill tiles (`prefill_cache::prewarm_hot_prefill_programs`).
+pub const NEMOCHONK_TILE_ROWS: u32 = 1_024;
+
+/// The older name of [`PREFILL_TILE_ENV`].
+const PREFILL_ROWS_ENV: &str = "GAUDIUM_NEMO_PREFILL_ROWS";
+
+/// The tile width asked for under either name.
+// TODO(rusty-bends-overhaul): two names that ask for different widths are refused, neither is dropped.
+fn tile_word(tile: Option<String>, rows: Option<String>) -> Result<Option<String>, String> {
+    let asked = |v: Option<String>| v.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    match (asked(tile), asked(rows)) {
+        (Some(t), Some(r)) if t != r => {
+            Err(format!("{PREFILL_TILE_ENV}={t} and {PREFILL_ROWS_ENV}={r} ask for different widths, set one of them"))
+        }
+        (t, r) => Ok(t.or(r)),
+    }
+}
+
+fn tile_word_from_env() -> Result<Option<String>, String> {
+    let read = |name: &str| {
+        std::env::var_os(name).map(|v| v.into_string().map_err(|_| format!("{name} is not UTF-8"))).transpose()
+    };
+    tile_word(read(PREFILL_TILE_ENV)?, read(PREFILL_ROWS_ENV)?)
+}
+
+#[test]
+fn both_names_of_the_tile_width_ask_for_one_width() {
+    let word = |s: &str| Some(s.to_owned());
+    for (tile, rows, asked) in [
+        (None, None, None),
+        (word(""), None, None),
+        (word("2048"), None, word("2048")),
+        (None, word(" 4096 "), word("4096")),
+        (word("2048"), word("2048"), word("2048")),
+    ] {
+        assert_eq!(tile_word(tile, rows), Ok(asked));
+    }
+    assert!(tile_word(word("4096"), word("2048")).unwrap_err().contains("different widths"));
+    assert!(parse_prefill_tile_policy(tile_word(None, word("2049")).unwrap().as_deref()).is_err());
+}
+
+/// Environment variable selecting opt-in large-tile MoE prefill width (`1024` default,
+/// `2048` or `4096` opt-in, or `auto` for per-prompt adaptive tile width selection). Mixers and
+/// dense FFN sub-chunk at `<= 1,024` rows while wide routed MoE processes all `T` rows in one
+/// pass over the 512 experts.
+pub const PREFILL_TILE_ENV: &str = "GAUDIUM_NEMO_PREFILL_TILE";
+/// Supported fixed tile widths for [`PREFILL_TILE_ENV`]. `8,192` needs three more settings
+/// ([`TileOptions::check_rows`](crate::engine::nemochonk::cards::prefill_cache::TileOptions::check_rows)).
+pub const SUPPORTED_PREFILL_TILE_ROWS: [u32; 4] = [1_024, 2_048, 4_096, 8_192];
+/// Maximum tile width selectable by `GAUDIUM_NEMO_PREFILL_TILE=auto`.
+/// Live HL-225 sweeps showed `T = 4,096` regresses prefill (`-46%` on Nano due to multi-bucket
+/// `prefill_cache` + `wide_moe_cache` command-page thrashing), so `auto` caps strictly at `2,048`
+/// on multi-card clusters and stays at `1,024` on single-card Nano.
+pub const AUTO_MAX_PREFILL_TILE_ROWS: u32 = 2_048;
+/// Reserved command-page headroom for resident `decode_cache` + `mtp_cache` + kernel pages when
+/// sizing `GAUDIUM_NEMO_PREFILL_TILE=auto` without pool pinning so bucket transitions never evict `wide_moe_cache`.
+pub(crate) const AUTO_CACHE_RESERVE_PAGES: u64 = 5_120;
+/// Environment variable enabling opt-in pool-aware prefill eviction (`0` default, `1` opt-in).
+/// When `1`, `prefill_cache` proactively drops stale context buckets before compiling the next
+/// bucket so `wide_moe_cache` and `decode_cache` suffer zero evictions, throttles `prepare_ahead`
+/// before it can evict `wide_moe_cache`, and lets `GAUDIUM_NEMO_PREFILL_TILE=auto` size against
+/// single-active-bucket command-page fit (`1 * prefill_p + all_moe_p + reserve <= pool_pages`).
+pub const PREFILL_POOL_PIN_ENV: &str = "GAUDIUM_NEMO_PREFILL_POOL_PIN";
+/// Reserved command-page headroom for `decode_cache` + `mtp_cache` + kernel pages when
+/// `GAUDIUM_NEMO_PREFILL_POOL_PIN=1` pins `wide_moe_cache` and `decode_cache` in the 32,766-page pool.
+pub const POOL_PIN_DECODE_RESERVE_PAGES: u64 = 2_048;
+
+/// Parses [`PREFILL_POOL_PIN_ENV`], failing closed on any value outside `{0, 1}`.
+// TODO(rusty-bends-overhaul): returns only Ok(false) for unset/empty/"0" and Ok(true) for "1".
+pub fn parse_prefill_pool_pin(raw: Option<&str>) -> Result<bool, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    match s {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!(
+            "{PREFILL_POOL_PIN_ENV}={s:?} is unsupported; expected 0 or 1"
+        )),
+    }
+}
+
+/// Resolves [`PREFILL_POOL_PIN_ENV`] from the current environment (defaults to `false`).
+pub fn resolve_prefill_pool_pin() -> Result<bool, String> {
+    match std::env::var(PREFILL_POOL_PIN_ENV) {
+        Ok(v) => parse_prefill_pool_pin(Some(&v)),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+            "{PREFILL_POOL_PIN_ENV} contains invalid UTF-8; expected 0 or 1"
+        )),
+    }
+}
+
+/// Prefill tile selection policy parsed from [`PREFILL_TILE_ENV`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefillTilePolicy {
+    /// Fixed wide tile width in `{1024, 2048, 4096}`.
+    Fixed(u32),
+    /// Per-prompt adaptive tile width based on unread prompt length, cluster `world_size`, and
+    /// zero-thrashing command-page pool headroom.
+    Auto,
+}
+
+impl PrefillTilePolicy {
+    pub const fn is_auto(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
+/// Parses [`PREFILL_TILE_ENV`], failing closed on any value outside `{1024, 2048, 4096, 8192, auto}`.
+// TODO(rusty-bends-overhaul): returns only Auto or Fixed(1024 | 2048 | 4096 | 8192).
+pub fn parse_prefill_tile_policy(raw: Option<&str>) -> Result<PrefillTilePolicy, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(PrefillTilePolicy::Fixed(NEMOCHONK_TILE_ROWS));
+    };
+    if s.eq_ignore_ascii_case("auto") {
+        return Ok(PrefillTilePolicy::Auto);
+    }
+    let parsed = s.parse::<u32>().map_err(|_| {
+        format!("{PREFILL_TILE_ENV}={s:?} is invalid; expected one of 1024, 2048, 4096, 8192, auto")
+    })?;
+    if SUPPORTED_PREFILL_TILE_ROWS.contains(&parsed) {
+        Ok(PrefillTilePolicy::Fixed(parsed))
+    } else {
+        Err(format!(
+            "{PREFILL_TILE_ENV}={parsed} is unsupported; expected one of 1024, 2048, 4096, 8192, auto"
+        ))
+    }
+}
+
+/// Resolves [`PREFILL_TILE_ENV`] as a [`PrefillTilePolicy`] (defaults to `Fixed(1024)`).
+pub fn resolve_prefill_tile_policy() -> Result<PrefillTilePolicy, String> {
+    parse_prefill_tile_policy(tile_word_from_env()?.as_deref())
+}
+
+/// Parses [`PREFILL_TILE_ENV`] as a fixed tile width (`1024`, `2048`, `4096`, `8192`).
+/// Note: callers that also support `auto` should use [`parse_prefill_tile_policy`].
+// TODO(rusty-bends-overhaul): returns only 1024, 2048, 4096 or 8192 (multiples of 1024 and <= V2_MAX_WIDE_MOE_ROWS).
+pub fn parse_prefill_tile_rows(raw: Option<&str>) -> Result<u32, String> {
+    match parse_prefill_tile_policy(raw)? {
+        PrefillTilePolicy::Fixed(n) => Ok(n),
+        PrefillTilePolicy::Auto => Err(format!(
+            "{PREFILL_TILE_ENV}=auto requires cluster geometry; use resolve_prefill_tile_policy"
+        )),
+    }
+}
+
+/// Resolves [`PREFILL_TILE_ENV`] from the current environment (defaults to `1024`).
+pub fn resolve_prefill_tile_rows() -> Result<u32, String> {
+    parse_prefill_tile_rows(tile_word_from_env()?.as_deref())
+}
+
+/// Selects the per-prompt tile width under `GAUDIUM_NEMO_PREFILL_TILE=auto`, clamped to the
+/// stage arena's admitted `max_tile_rows` and strictly capped at [`AUTO_MAX_PREFILL_TILE_ROWS`]
+/// (`2,048` — `auto` never selects regressive `4,096`):
+/// - Single-card (`world_size <= 1`, e.g., 1-card Nano): stays at `1,024` (live HL-225 evidence
+///   showed `T=2048` gained `+11.2%` at `8K` where only 2 buckets exist, then regressed `-9.4%` at
+///   `31K` once multi-bucket + `want_last_row_head` `prefill_cache` entries evicted `wide_moe_cache`,
+///   and `T=4096` regressed `-46%`).
+/// - Multi-card (`world_size >= 2`, e.g., 4-card Flash): `1,024` for `<= 32K` (avoids 4-stage
+///   pipeline fill/drain bubble on `8K–32K`), `2,048` for `> 32K` when admitted within multi-bucket
+///   zero-eviction command-page headroom.
+// TODO(rusty-bends-overhaul): always returns 1024 on world_size <= 1 and a value in {1024, 2048}
+// strictly <= min(max_tile_rows, AUTO_MAX_PREFILL_TILE_ROWS) on world_size >= 2.
+pub fn adaptive_prompt_tile_rows(
+    prompt_remain: usize,
+    max_tile_rows: u32,
+    world_size: usize,
+) -> u32 {
+    adaptive_prompt_tile_rows_with_pool_pin(prompt_remain, max_tile_rows, world_size, false)
+}
+
+/// Like [`adaptive_prompt_tile_rows`], with explicit `pool_pin` (`GAUDIUM_NEMO_PREFILL_POOL_PIN=1`):
+/// - `pool_pin == false`: keeps single-card Nano at `1,024` and multi-card Flash at `<= 2,048`
+///   (`<= 32K -> 1,024`, `> 32K -> 2,048`, never `4,096`).
+/// - `pool_pin == true`: because stale `prefill_cache` buckets are proactively dropped before
+///   compiling the next bucket (protecting `wide_moe_cache` and `decode_cache` with `0` evictions),
+///   unlocks `2,048` (and `4,096` when admitted by single-active-bucket fit) on both 1-card Nano
+///   (`< 2K -> 1,024`, `2K..4K -> 2,048`, `>= 4K -> 4,096` clamped to `max_tile_rows`) and
+///   multi-card Flash (`<= 32K -> 1,024`, `32K..64K -> 2,048`, `> 64K -> 4,096` clamped to `max_tile_rows`).
+// TODO(rusty-bends-overhaul): always returns a value in {1024, 2048, 4096, 8192} <= max_tile_rows
+// (and <= AUTO_MAX_PREFILL_TILE_ROWS when !pool_pin, or 1024 on world_size <= 1 when !pool_pin).
+pub fn adaptive_prompt_tile_rows_with_pool_pin(
+    prompt_remain: usize,
+    max_tile_rows: u32,
+    world_size: usize,
+    pool_pin: bool,
+) -> u32 {
+    if !pool_pin {
+        let cap = max_tile_rows.clamp(NEMOCHONK_TILE_ROWS, AUTO_MAX_PREFILL_TILE_ROWS);
+        if world_size <= 1 {
+            return NEMOCHONK_TILE_ROWS;
+        }
+        return if prompt_remain <= 32_768 {
+            NEMOCHONK_TILE_ROWS
+        } else {
+            AUTO_MAX_PREFILL_TILE_ROWS.min(cap)
+        };
+    }
+    let cap = max_tile_rows.clamp(NEMOCHONK_TILE_ROWS, V2_MAX_WIDE_MOE_ROWS);
+    let desired = if world_size <= 1 {
+        if prompt_remain < 2_048 {
+            1_024
+        } else if prompt_remain < 4_096 {
+            2_048
+        } else if prompt_remain < 8_192 {
+            4_096
+        } else {
+            8_192
+        }
+    } else if prompt_remain <= 32_768 {
+        1_024
+    } else if prompt_remain <= 65_536 {
+        2_048
+    } else if prompt_remain <= 131_072 {
+        4_096
+    } else {
+        8_192
+    };
+    desired.min(cap)
+}
+
+/// Resolves the stage arena's maximum tile width (`arena.border_rows`) for `policy`.
+///
+/// For `PrefillTilePolicy::Fixed(t)`, returns `t` directly (pre-open HBM & page-pool validation
+/// happens in [`plan_from_spec_with_formats_and_slot_h`]).
+/// For `PrefillTilePolicy::Auto` without the pool pin, never selects `4,096`, keeps single-card Nano at `1,024`, and
+/// on multi-card clusters picks `2,048` only when `2 * prefill_cache + ALL stage wide_moe_cache
+/// + AUTO_CACHE_RESERVE_PAGES <= 32,766` across every stage (preventing bucket-transition /
+/// `want_last_row_head` `wide_moe_cache` eviction thrashing).
+// TODO(rusty-bends-overhaul): Auto returns only 1024 (world_size <= 1) or a width in {1024, 2048}
+// whose 2*prefill_p + all_moe_p + AUTO_CACHE_RESERVE_PAGES <= MAX_STOCK_SHARED_BYTES / 4096.
+pub fn resolve_arena_tile_rows_for_spec(
+    policy: PrefillTilePolicy,
+    spec: &NemoChonkSpec,
+    world_size: usize,
+    max_ctx: u64,
+    slot_h: u32,
+) -> Result<u32, String> {
+    let mut options = PrefillOptions::from_env()?;
+    options.tiles.slot_h = slot_h;
+    arena_tile_rows(policy, spec, world_size, max_ctx, options)
+}
+
+/// [`resolve_arena_tile_rows_for_spec`] under `options`. With the pool pin the programs of one
+/// context length are resident, else those of two, and the widths above 2,048 are not considered.
+// TODO(rusty-bends-overhaul): Auto selects a width only if on every stage the prompt programs it
+// keeps, all experts and the reserve stay within POOL_PAGES; Fixed only one its settings admit.
+pub(crate) fn arena_tile_rows(
+    policy: PrefillTilePolicy,
+    spec: &NemoChonkSpec,
+    world_size: usize,
+    max_ctx: u64,
+    options: PrefillOptions,
+) -> Result<u32, String> {
+    let tiles = options.tiles;
+    if !SUPPORTED_PREFILL_SLOT_H.contains(&tiles.slot_h) {
+        return Err(format!("{PREFILL_SLOT_H_ENV}={} is unsupported; expected 32 or 64", tiles.slot_h));
+    }
+    if let PrefillTilePolicy::Fixed(rows) = policy {
+        tiles.check_rows(rows)?;
+        return Ok(rows);
+    }
+    let stages = world_size.max(1);
+    let cap = if tiles.pool_pin { tiles.max_rows() } else { AUTO_MAX_PREFILL_TILE_ROWS };
+    let (resident, reserve) = if tiles.pool_pin { (1, POOL_PIN_DECODE_RESERVE_PAGES) } else { (2, AUTO_CACHE_RESERVE_PAGES) };
+    let mut rows = adaptive_prompt_tile_rows_with_pool_pin(max_ctx as usize, cap, stages, tiles.pool_pin);
+    let n = spec.blocks.len();
+    while rows > NEMOCHONK_TILE_ROWS {
+        let mut fits = true;
+        for r in 0..stages {
+            // (an even cut, as the placement makes it)
+            let p = stage_pages(spec, r * n / stages..(r + 1) * n / stages, rows, max_ctx, options)?;
+            fits &= resident * p.prefill + p.all_moe + reserve <= POOL_PAGES;
+        }
+        if fits {
+            return Ok(rows);
+        }
+        rows /= 2;
+    }
+    Ok(NEMOCHONK_TILE_ROWS)
+}
+
+/// Protocol ceiling. Every requested width must also pass per-stage placement and arena checks.
+// TODO(rusty-bends-overhaul): only 1..=16 lanes fitting every stage can reach live launch.
+pub const NEMOCHONK_MAX_LANES: usize = 16;
+/// Maximum context length per lane supported by NemoChonk (1,048,576 tokens).
+pub const NEMOCHONK_MAX_CTX: u64 = 1_048_576;
+
+/// Resolves the ordered PCI card list from an explicit `--cards` option, `GAUDIUM_CARDS`, or
+/// `IG_PCI` (whitespace- or comma-separated).
+pub fn resolve_cards_list(explicit: Option<&str>) -> Result<String, String> {
+    if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(s.split_whitespace().collect::<Vec<_>>().join(","));
+    }
+    for env_key in ["GAUDIUM_CARDS", "IG_PCI"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let joined = val.split_whitespace().collect::<Vec<_>>().join(",");
+            if !joined.is_empty() {
+                return Ok(joined);
+            }
+        }
+    }
+    Err("NemoChonk requires --cards <pci0[,pci1,...]> (or GAUDIUM_CARDS / IG_PCI)".into())
+}
+
+/// Resolved multi-card launch plan produced before opening any card.
+#[derive(Clone, Debug)]
+pub struct NemoChonkLaunchPlan {
+    pub cards: Vec<PciAddr>,
+    pub transport: TransportKind,
+    pub placement: PlacementPlan,
+    pub drafter: DrafterKind,
+    pub ledger: [u64; 5],
+}
+
+impl NemoChonkLaunchPlan {
+    /// Summarizes the 5-category HBM ledger `[weights, kv, state, scratch, workspace]` summed
+    /// across all stages of `placement`.
+    pub fn ledger_of(plan: &PlacementPlan) -> [u64; 5] {
+        let weights = plan.stages.iter().map(|s| s.weights_bytes).sum();
+        let kv = plan.stages.iter().map(|s| s.kv_cache_bytes).sum();
+        let state = plan.stages.iter().map(|s| s.state_bytes).sum();
+        let scratch = plan.stages.iter().map(|s| s.scratch_bytes).sum();
+        let workspace = plan
+            .stages
+            .iter()
+            .map(|s| s.activation_bytes + s.route_bytes + s.session_reserve_bytes)
+            .sum();
+        [weights, kv, state, scratch, workspace]
+    }
+}
+
+/// Resolves PCI cards, validates transport (keeping network firmware off by default), and runs
+/// exact N-card placement from `params.json` + checkpoint index BEFORE opening any card.
+pub fn plan_from_dir(
+    model_dir: &Path,
+    pci_list: &str,
+    max_ctx: u64,
+    lanes: usize,
+    tile_rows: u32,
+    include_vision: bool,
+    drafter: DrafterKind,
+    transport_cfg: &TransportConfig,
+    explicit_budgets: Option<Vec<CardBudget>>,
+) -> Result<NemoChonkLaunchPlan, String> {
+    let spec = NemoChonkSpec::from_dir(model_dir).map_err(|e| e.to_string())?;
+    let formats = StageFormats::from_env(&spec)?;
+    let spec = spec.with_scan(&formats, true)?;
+    plan_from_spec(
+        &spec,
+        pci_list,
+        max_ctx,
+        lanes,
+        tile_rows,
+        include_vision,
+        drafter,
+        transport_cfg,
+        explicit_budgets,
+    )
+}
+
+/// Resolves a CLI/server `--kv-cache` selection into the NemoChonk attention K/V cache format.
+///
+/// Both BF16 (default, `1,024 B/tok`) and FP8 group-128 (`528 B/tok`) attention K/V caches are
+/// supported on live Direct-SCAL workers.
+// TODO(rusty-bends-overhaul): only KvBf16 and KvFp8 (with kv_fp8_values == false) are admitted.
+pub fn resolve_kv_format(
+    kv_dtype: crate::verified::KvDtype,
+    kv_fp8_values: bool,
+) -> Result<crate::engine::nemochonk::spec::KvCacheFormat, String> {
+    use crate::engine::nemochonk::spec::KvCacheFormat;
+    use crate::verified::KvDtype;
+    if kv_fp8_values {
+        return Err(
+            "NemoChonk Direct supports --kv-cache bf16 (default) or --kv-cache fp8, not mixed BF16 keys with FP8 values"
+                .into(),
+        );
+    }
+    match kv_dtype {
+        KvDtype::KvBf16 => Ok(KvCacheFormat::Bf16),
+        KvDtype::KvFp8 => Ok(KvCacheFormat::Fp8Group128F32Scale),
+        other => Err(format!(
+            "NemoChonk Direct supports --kv-cache bf16 (default) or --kv-cache fp8, not {}",
+            crate::core::kv_cache::kv_dtype_name(other),
+        )),
+    }
+}
+
+/// Resolves an optional CLI/server `--indexer-cache` selection into the NemoChonk sparse-attention
+/// indexer key cache format (`None` keeps the default FP8 group-128 format).
+// TODO(rusty-bends-overhaul): only None, KvFp8, and KvBf16 are admitted for NemoChonk indexer keys.
+pub fn resolve_indexer_format(
+    indexer_kv_dtype: Option<crate::verified::KvDtype>,
+) -> Result<Option<crate::engine::nemochonk::spec::IndexerCacheFormat>, String> {
+    use crate::engine::nemochonk::spec::IndexerCacheFormat;
+    use crate::verified::KvDtype;
+    match indexer_kv_dtype {
+        None => Ok(None),
+        Some(KvDtype::KvFp8) => Ok(Some(IndexerCacheFormat::Fp8Group128)),
+        Some(KvDtype::KvBf16) => Ok(Some(IndexerCacheFormat::Bf16)),
+        Some(other) => Err(format!(
+            "NemoChonk Direct supports --indexer-cache fp8 (default) or --indexer-cache bf16, not {}",
+            crate::core::kv_cache::kv_dtype_name(other),
+        )),
+    }
+}
+
+/// Same as [`plan_from_dir`] from an already-parsed [`NemoChonkSpec`] (used by host tests and
+/// alias admission), using the checkpoint's default attention K/V format.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_from_spec(
+    spec: &NemoChonkSpec,
+    pci_list: &str,
+    max_ctx: u64,
+    lanes: usize,
+    tile_rows: u32,
+    include_vision: bool,
+    drafter: DrafterKind,
+    transport_cfg: &TransportConfig,
+    explicit_budgets: Option<Vec<CardBudget>>,
+) -> Result<NemoChonkLaunchPlan, String> {
+    plan_from_spec_with_kv(
+        spec,
+        pci_list,
+        max_ctx,
+        lanes,
+        tile_rows,
+        include_vision,
+        drafter,
+        None,
+        transport_cfg,
+        explicit_budgets,
+    )
+}
+
+/// Same as [`plan_from_spec`] with an optional attention K/V format override (`None` = default
+/// BF16 attention K/V + FP8 indexer keys).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_from_spec_with_kv(
+    spec: &NemoChonkSpec,
+    pci_list: &str,
+    max_ctx: u64,
+    lanes: usize,
+    tile_rows: u32,
+    include_vision: bool,
+    drafter: DrafterKind,
+    kv_format: Option<crate::engine::nemochonk::spec::KvCacheFormat>,
+    transport_cfg: &TransportConfig,
+    explicit_budgets: Option<Vec<CardBudget>>,
+) -> Result<NemoChonkLaunchPlan, String> {
+    plan_from_spec_with_formats(
+        spec,
+        pci_list,
+        max_ctx,
+        lanes,
+        tile_rows,
+        include_vision,
+        drafter,
+        kv_format,
+        None,
+        transport_cfg,
+        explicit_budgets,
+    )
+}
+
+/// The weight formats of a load of `cfg` and the settings its card workers resolve them from
+/// again: what `--precision` and this process's `GAUDIUM_NEMO_*` settings ask for together, or
+/// the refusal of a load that would not run what it was asked. Reads the checkpoint's description
+/// only; no card is opened.
+// TODO(rusty-bends-overhaul): the server's plan, the parent's placement, every card worker and the
+// model's description all have the formats this returns for the load's configuration.
+pub fn admitted_formats(cfg: &Qwen3Config, spec: &NemoChonkSpec) -> Result<(StageFormats, FormatSettings), String> {
+    admitted_words(cfg.precision, cfg.lm_head)?;
+    if cfg.fp8_calibrate || cfg.fp8_act.is_some() || cfg.fp8_cache.is_some() || cfg.kv_calibrate || cfg.kv_scales.is_some() {
+        return Err("NemoChonk Direct does not consume external FP8 calibration, scales or caches".into());
+    }
+    if cfg.step.draft_fp8.is_some() {
+        return Err("NemoChonk Direct takes no --draft-fp8; GAUDIUM_NEMO_DRAFTER_LAYERS chooses the drafter's format".into());
+    }
+    StageFormats::of_load(spec, cfg.precision, FormatSettings::from_env())
+}
+
+/// What [`admitted_formats`] refuses without the checkpoint's description, for the server to
+/// refuse an alias while it reads its options.
+pub fn admitted_words(precision: WeightPrecision, lm_head: crate::engine::lm_head::LmHeadPrecision) -> Result<(), String> {
+    if lm_head != crate::engine::lm_head::LmHeadPrecision::Bf16 {
+        return Err("Direct NemoChonk keeps the target's head in BF16 and cannot honor --lm-head".into());
+    }
+    FormatSettings::default().with_precision(precision).map(drop)
+}
+
+/// Same as [`plan_from_spec`] with optional attention K/V and sparse-indexer key format overrides
+/// (`None` keeps defaults: BF16 attention K/V + FP8 group-128 indexer keys), for a load whose
+/// weight formats this process's settings alone decide.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_from_spec_with_formats(
+    spec: &NemoChonkSpec,
+    pci_list: &str,
+    max_ctx: u64,
+    lanes: usize,
+    tile_rows: u32,
+    include_vision: bool,
+    drafter: DrafterKind,
+    kv_format: Option<crate::engine::nemochonk::spec::KvCacheFormat>,
+    indexer_format: Option<crate::engine::nemochonk::spec::IndexerCacheFormat>,
+    transport_cfg: &TransportConfig,
+    explicit_budgets: Option<Vec<CardBudget>>,
+) -> Result<NemoChonkLaunchPlan, String> {
+    plan_from_spec_with_formats_and_slot_h(
+        spec,
+        pci_list,
+        max_ctx,
+        lanes,
+        tile_rows,
+        resolve_prefill_slot_h()?,
+        include_vision,
+        drafter,
+        kv_format,
+        indexer_format,
+        transport_cfg,
+        explicit_budgets,
+    )
+}
+
+/// Same as [`plan_from_spec_with_formats`] with explicit V2 prefill slot height (`32` or `64`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_from_spec_with_formats_and_slot_h(
+    spec: &NemoChonkSpec,
+    pci_list: &str,
+    max_ctx: u64,
+    lanes: usize,
+    tile_rows: u32,
+    prefill_slot_h: u32,
+    include_vision: bool,
+    drafter: DrafterKind,
+    kv_format: Option<crate::engine::nemochonk::spec::KvCacheFormat>,
+    indexer_format: Option<crate::engine::nemochonk::spec::IndexerCacheFormat>,
+    transport_cfg: &TransportConfig,
+    explicit_budgets: Option<Vec<CardBudget>>,
+) -> Result<NemoChonkLaunchPlan, String> {
+    let formats = StageFormats::from_env(spec)?;
+    plan_load(
+        spec,
+        pci_list,
+        max_ctx,
+        lanes,
+        tile_rows,
+        prefill_slot_h,
+        include_vision,
+        drafter,
+        kv_format,
+        indexer_format,
+        transport_cfg,
+        explicit_budgets,
+        &formats,
+    )
+}
+
+/// [`plan_from_spec_with_formats_and_slot_h`] of a load in the weight formats `formats`
+/// ([`admitted_formats`]).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_load(
+    spec: &NemoChonkSpec,
+    pci_list: &str,
+    max_ctx: u64,
+    lanes: usize,
+    tile_rows: u32,
+    prefill_slot_h: u32,
+    include_vision: bool,
+    drafter: DrafterKind,
+    kv_format: Option<crate::engine::nemochonk::spec::KvCacheFormat>,
+    indexer_format: Option<crate::engine::nemochonk::spec::IndexerCacheFormat>,
+    transport_cfg: &TransportConfig,
+    explicit_budgets: Option<Vec<CardBudget>>,
+    formats: &StageFormats,
+) -> Result<NemoChonkLaunchPlan, String> {
+    let patches = include_vision.then_some(0);
+    plan_with_readers(
+        spec, pci_list, max_ctx, lanes, tile_rows, prefill_slot_h, patches, drafter, kv_format,
+        indexer_format, transport_cfg, explicit_budgets, None, formats,
+    )
+}
+
+/// [`plan_load`] with the readers beside the model and the tower for the patches the load serves
+/// (`None`: no tower, 0: the most the model takes).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_with_readers(
+    spec: &NemoChonkSpec,
+    pci_list: &str,
+    max_ctx: u64,
+    lanes: usize,
+    tile_rows: u32,
+    prefill_slot_h: u32,
+    vision_patches: Option<u64>,
+    drafter: DrafterKind,
+    kv_format: Option<crate::engine::nemochonk::spec::KvCacheFormat>,
+    indexer_format: Option<crate::engine::nemochonk::spec::IndexerCacheFormat>,
+    transport_cfg: &TransportConfig,
+    explicit_budgets: Option<Vec<CardBudget>>,
+    readers: Option<BlockWorkspace>,
+    formats: &StageFormats,
+) -> Result<NemoChonkLaunchPlan, String> {
+    if !SUPPORTED_PREFILL_SLOT_H.contains(&prefill_slot_h) {
+        return Err(format!(
+            "{PREFILL_SLOT_H_ENV}={prefill_slot_h} is unsupported; expected 32 or 64"
+        ));
+    }
+    let mut options = PrefillOptions::from_env()?;
+    options.tiles.slot_h = prefill_slot_h;
+    options.tiles.check_rows(tile_rows)?;
+    options.tiles.check_formats(tile_rows, formats)?;
+    crate::engine::nemochonk::experts::activation::for_formats(formats)?;
+    if lanes == 0 || lanes > NEMOCHONK_MAX_LANES {
+        return Err(format!(
+            "requested {lanes} lanes outside NemoChonk range 1..={NEMOCHONK_MAX_LANES}"
+        ));
+    }
+    if max_ctx == 0 || max_ctx > spec.max_position_embeddings || max_ctx > NEMOCHONK_MAX_CTX {
+        let cap = spec.max_position_embeddings.min(NEMOCHONK_MAX_CTX);
+        return Err(format!(
+            "requested context {max_ctx} outside model range 1..={cap}"
+        ));
+    }
+    let cards = parse_pci_list(pci_list)?;
+    let transport = transport_cfg.validate(cards.len())?;
+
+    let lookup_max = lookup_max_from_env()?;
+    let budgets = match explicit_budgets {
+        Some(b) => {
+            if b.len() != cards.len() {
+                return Err(format!(
+                    "card budget count {} != PCI address count {}",
+                    b.len(),
+                    cards.len()
+                ));
+            }
+            b
+        }
+        None => {
+            let resolved = resolve_pci_cards(&cards)?;
+            let mut out = Vec::with_capacity(resolved.len());
+            for info in resolved {
+                let dram = info
+                    .probe_hw()
+                    .map(|p| p.dram_size_bytes)
+                    .filter(|&b| b > 0)
+                    .ok_or_else(|| {
+                        format!(
+                            "card {} ({}) HBM size unavailable",
+                            info.pci,
+                            info.control_node.display()
+                        )
+                    })?;
+                out.push(CardBudget::from_dram_bytes(info.pci, dram, false));
+            }
+            out
+        }
+    };
+
+    let include_mtp = matches!(drafter, DrafterKind::BuiltInMtp { .. });
+    if include_mtp && spec.mtp.is_none() {
+        return Err("requested built-in MTP drafter, but this checkpoint has no MTP block".into());
+    }
+    let rows = u32::try_from(drafter.max_draft_k()).ok()
+        .and_then(|k| k.checked_add(1)).ok_or("NemoChonk draft width overflow")?;
+    let max_step_rows = step_rows(lanes, rows.max(4), packed_for_load(formats)?, lookup_max);
+    let state = spec.default_state_opts(max_ctx, lanes as u64)
+        .with_cache_formats(kv_format, indexer_format);
+    let placement = crate::engine::nemochonk::cards::placement::plan_direct(spec, SpecPlacementOpts {
+        state, max_step_rows, tile_rows, prefix_slots: 0,
+        include_vision: vision_patches.is_some(), include_mtp,
+        kernel_code_bytes_per_card: 16 << 20, border_buffers: 2,
+    }, budgets, readers, vision_patches.unwrap_or(0), formats, options.tiles)?;
+    for stage in &placement.stages {
+        validate_lookup_rows(lookup_max, stage.step_rows)?;
+    }
+    // On large tiles (`tile_rows > 1024`), verify pre-open command-page pool fit (`STOCK_SHARED_PAGES = 32,766`)
+    // so no stage can exhaust DagSession's 128 MiB command pool mid-prompt (e.g. 1-card Nano at T=4096 + 1M).
+    // TODO(rusty-bends-overhaul): every admitted (stage, max_ctx, tile_rows, prefill_slot_h) keeps
+    // its cached prefill program + active wide-MoE reserve strictly below MAX_STOCK_SHARED_BYTES / 4096.
+    if tile_rows > NEMOCHONK_TILE_ROWS {
+        for s in &placement.stages {
+            let p = stage_pages(spec, s.block_start..s.block_end, tile_rows, max_ctx, options)?;
+            // (tiles above 4,096 rows run with the pool pin, which keeps all experts resident)
+            let experts = match p.one_moe {
+                0 => 0,
+                _ if tile_rows > MAX_WIDE_MOE_ROWS => p.all_moe,
+                one => one.max(2_048),
+            };
+            let reserve = experts + POOL_PIN_DECODE_RESERVE_PAGES;
+            if p.prefill + reserve > POOL_PAGES {
+                return Err(format!(
+                    "stage {} [{}] {PREFILL_TILE_ENV}={tile_rows} ({PREFILL_SLOT_H_ENV}={prefill_slot_h}) at max_ctx={max_ctx} needs ~{} prefill command pages (+ {reserve} reserve) > {POOL_PAGES} command-page pool; use GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1, {PREFILL_TILE_ENV}=2048, {PREFILL_TILE_ENV}=auto or max_ctx<=262144",
+                    s.rank, s.pci, p.prefill,
+                ));
+            }
+        }
+    }
+    // On multi-card large tiles (`tile_rows > 1024`), also verify before opening any card that
+    // the separate 2-bank transport buffer (`BorderBanksLayout`) fits inside card HBM headroom.
+    // TODO(rusty-bends-overhaul): fail closed before card open if stage HBM + separate 2-bank
+    // border banks exceeds usable_hbm_bytes.
+    if cards.len() > 1 && tile_rows > NEMOCHONK_TILE_ROWS {
+        for s in &placement.stages {
+            let banks = usize::from(s.rank > 0) + usize::from(s.rank + 1 < placement.stages.len());
+            let tile_bank_bytes = placement
+                .border_token_bytes
+                .saturating_mul(u64::from(tile_rows))
+                .next_multiple_of(128);
+            let extra_border_banks = tile_bank_bytes.saturating_mul(2 * banks as u64).next_multiple_of(4096);
+            let need = s.total_hbm_bytes.saturating_add(extra_border_banks);
+            if need > s.usable_hbm_bytes {
+                return Err(format!(
+                    "stage {} [{}] large-tile T={tile_rows} requires {:.2} GiB (incl. {:.0} MiB 2-bank border transport) > {:.2} GiB usable HBM",
+                    s.rank,
+                    s.pci,
+                    need as f64 / (1u64 << 30) as f64,
+                    extra_border_banks as f64 / (1u64 << 20) as f64,
+                    s.usable_hbm_bytes as f64 / (1u64 << 30) as f64,
+                ));
+            }
+        }
+    }
+    let ledger = NemoChonkLaunchPlan::ledger_of(&placement);
+
+    Ok(NemoChonkLaunchPlan { cards, transport, placement, drafter, ledger })
+}
+
+/// Live NemoChonk engine implementing Gaudium's shared [`GenEngine`] trait over `N >= 1` cards.
+pub struct NemoChonkEngine {
+    spec: ModelSpec,
+    cluster: CardCluster,
+    drafter: Box<dyn NemoDrafter>,
+    scheduler_cfg: SchedulerConfig,
+    prefix: PrefixTracker,
+    pace: LanePace,
+    ledger: [u64; 5],
+    spec_info: Option<SpecInfo>,
+    speculative_enabled: bool,
+    vision_spec: Option<VisionSpec>,
+    vision_limits: Option<ImageLimits>,
+    pending_images: Vec<PreparedImage>,
+    kept_images: KeptImages,
+    last_vision_report: Option<VisionReport>,
+    /// Every part of the weights with the format this load runs it in ([`StageFormats::parts`]).
+    profile_exact: bool,
+    weight_parts: Vec<(&'static str, String)>,
+    teardown: Teardown,
+}
+
+pub use super::scheduler::host::PersistenceStats;
+
+impl NemoChonkEngine {
+    /// Live counters for this pipeline, including writes completed since the last reply.
+    pub fn persistence_stats(&self) -> Option<PersistenceStats> {
+        self.prefix.host.as_ref().map(|host| host.persistence_stats()).or_else(|| {
+            self.prefix.monitor.as_ref().map(|m| *m.lock().unwrap_or_else(|e| e.into_inner()))
+        })
+    }
+
+    pub fn new(
+        spec: ModelSpec,
+        cluster: CardCluster,
+        drafter: Box<dyn NemoDrafter>,
+        mut scheduler_cfg: SchedulerConfig,
+        ledger: [u64; 5],
+    ) -> Self {
+        let teardown = Arc::clone(&cluster.teardown);
+        if scheduler_cfg.eos_id.is_none() {
+            scheduler_cfg.eos_id = spec.eos_token_ids.first().copied();
+        }
+        if scheduler_cfg.vocab_size == 0 {
+            scheduler_cfg.vocab_size = spec.vocab as usize;
+        }
+        let prefix = PrefixTracker::new(scheduler_cfg.max_lanes, scheduler_cfg.tile_rows);
+        let pace = LanePace::new(scheduler_cfg.max_lanes);
+        let k = drafter
+            .kind()
+            .max_draft_k()
+            .max(scheduler_cfg.builtin_mtp_depth);
+        let method = if scheduler_cfg.builtin_mtp_depth > 0 {
+            "mtp"
+        } else {
+            drafter.kind().label()
+        };
+        let spec_info = (k > 0).then(|| SpecInfo {
+            method,
+            draft_k: vec![k as u64],
+            samples: true,
+            tree: None,
+            drafter_matrix: None,
+        });
+        Self {
+            spec,
+            cluster,
+            drafter,
+            scheduler_cfg,
+            prefix,
+            pace,
+            ledger,
+            spec_info,
+            speculative_enabled: k > 0,
+            vision_spec: None,
+            vision_limits: None,
+            pending_images: Vec::new(),
+            kept_images: KeptImages::default(),
+            last_vision_report: None,
+            profile_exact: false,
+            weight_parts: Vec::new(),
+            teardown,
+        }
+    }
+
+    /// Attaches a loaded Pixtral vision specification and per-load patch/token admission limits.
+    pub(crate) fn with_vision(mut self, spec: VisionSpec, limits: ImageLimits) -> Self {
+        self.vision_spec = Some(spec);
+        self.vision_limits = Some(limits);
+        self
+    }
+
+    /// Records the weight formats this engine's cards were loaded in, for its description.
+    pub fn with_formats(mut self, formats: &StageFormats) -> Self {
+        self.profile_exact = !formats.fp8_mode && !formats.v2_experts
+            && (crate::engine::direct_trace::mark_pages() != 0 || std::env::var("GAUDIUM_NEMO_PROFILE")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")));
+        self.weight_parts = formats.parts(self.spec.vocab).to_vec();
+        self
+    }
+
+    /// Attaches a loaded Pixtral vision specification with admission limits derived from `cfg`.
+    pub fn with_vision_cfg(self, spec: VisionSpec, cfg: &Qwen3Config) -> Self {
+        let limits = ImageLimits::new("NemoChonk", cfg, Some(&spec));
+        self.with_vision(spec, limits)
+    }
+
+    pub fn cluster(&self) -> &CardCluster {
+        &self.cluster
+    }
+
+    /// Builds, checks, logs and publishes the itemised [`MemReport`] for a loaded NemoChonk plan.
+    pub fn report_memory_plan(plan: &PlacementPlan, live: Option<&LiveReporter>) -> MemReport {
+        let (mem_report, planned_total) = crate::engine::nemochonk::hbm_plan_report_of_placement(plan);
+        let _ = mem_report.matches_plan(planned_total);
+        mem_report.log_plan();
+        if let Some(l) = live {
+            mem_report.publish_live(l);
+        }
+        mem_report
+    }
+
+
+}
+
+/// Opens a live `1..=N`-card NemoChonk Direct-SCAL engine for the HTTP server (`Route::NemoChonk`)
+/// or CLI (`--nemochonk-direct`).
+///
+/// Validates PCI addresses, lanes (`1..=16`), context (`1..=1,048,576`), transport, drafter
+/// support, and per-card HBM budgets BEFORE spawning any worker process or opening any card.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn open_live(
+    cfg: &Qwen3Config,
+    h6: &Path,
+    grant: Option<(&str, &Path)>,
+) -> Result<Box<dyn GenEngine>, String> {
+    open_live_with_nic(cfg, h6, grant, None)
+}
+
+const BATCHED_DRAFT_ENV: &str = "GAUDIUM_NEMO_BATCHED_DRAFT";
+
+const PREFIX_CHECKPOINTS_ENV: &str = "GAUDIUM_NEMO_PREFIX_CHECKPOINTS";
+const FAIR_PREFILL_ENV: &str = "GAUDIUM_NEMO_PREFILL_CHUNK_FAIR";
+const INTERLEAVE_ENV: &str = "GAUDIUM_NEMO_PREFILL_INTERLEAVE";
+const WAVE_PACK_ENV: &str = "GAUDIUM_NEMO_WAVE_PACK";
+
+const LOOKUP_MAX_ENV: &str = "GAUDIUM_NEMO_LOOKUP_MAX";
+
+fn parse_lookup_max(value: Option<&std::ffi::OsStr>, direct_enabled: bool) -> Result<usize, String> {
+    let Some(value) = value else { return Ok(if direct_enabled { 4 } else { 0 }) };
+    let width = value.to_str()
+        .filter(|s| s.as_bytes().iter().all(u8::is_ascii_digit) && (s.len() == 1 || !s.starts_with('0')))
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n <= 15);
+    width.ok_or_else(|| format!("{LOOKUP_MAX_ENV} must be 0..=15, got {value:?}"))
+}
+
+pub(crate) fn lookup_max_from_env() -> Result<usize, String> {
+    // The shared helper also supplies a minimum when its switch is absent.
+    let direct = std::env::var_os("GAUDIUM_DIRECT_PROMPT_LOOKUP").is_some()
+        && crate::engine::shared::spec::lookup::prompt_lookup_min().is_some();
+    parse_lookup_max(std::env::var_os(LOOKUP_MAX_ENV).as_deref(), direct)
+}
+
+// TODO(rusty-bends-overhaul): the anchor and all lookup candidates fit every admitted verify buffer.
+pub(crate) fn validate_lookup_rows(width: usize, rows: u32) -> Result<(), String> {
+    if width > 15 || width >= rows as usize {
+        return Err(format!("{LOOKUP_MAX_ENV}={width} plus the anchor must fit {rows} verify rows (maximum 15 drafts)"));
+    }
+    Ok(())
+}
+
+#[test]
+fn lookup_max_is_strict_and_includes_the_anchor() {
+    use std::os::unix::ffi::OsStrExt;
+    assert_eq!(parse_lookup_max(None, false).unwrap(), 0);
+    assert_eq!(parse_lookup_max(None, true).unwrap(), 4);
+    for n in 0..=15 {
+        let raw = n.to_string();
+        assert_eq!(parse_lookup_max(Some(raw.as_ref()), true).unwrap(), n);
+        assert!(validate_lookup_rows(n, n as u32 + 1).is_ok());
+        assert!(validate_lookup_rows(n, n as u32).is_err());
+        for lanes in 1..=NEMOCHONK_MAX_LANES {
+            for packed in [false, true] {
+                let rows = step_rows(lanes, 8, packed, n);
+                assert!(validate_lookup_rows(n, rows).is_ok());
+                assert!(rows <= PACKED_MAX_ROWS);
+            }
+        }
+    }
+    for bad in ["", " 1", "1 ", "1\n", "+1", "-0", "00", "01", "16", "999999999999999999999"] {
+        assert!(parse_lookup_max(Some(bad.as_ref()), false).is_err());
+    }
+    assert!(parse_lookup_max(Some(std::ffi::OsStr::from_bytes(&[0xff])), true).is_err());
+    assert!(validate_lookup_rows(usize::MAX, 16).is_err());
+}
+
+pub(crate) fn interleave_from_env() -> Result<bool, String> {
+    scheduler_switch(INTERLEAVE_ENV, std::env::var_os(INTERLEAVE_ENV).as_deref())
+}
+
+pub(crate) fn wave_pack_from_env() -> Result<bool, String> {
+    scheduler_switch(WAVE_PACK_ENV, std::env::var_os(WAVE_PACK_ENV).as_deref())
+}
+
+// TODO(rusty-bends-overhaul): only draft batching defaults on and only literal 0 or 1 can override it.
+fn scheduler_switch(name: &str, value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+    match value {
+        None => Ok(name == BATCHED_DRAFT_ENV),
+        Some(v) if v == "0" => Ok(false),
+        Some(v) if v == "1" => Ok(true),
+        Some(v) => Err(format!("{name} must be 0 or 1, got {v:?}")),
+    }
+}
+
+/// Whether this load's writing steps of several users share one program. Resolved from the load's own
+/// formats, the same way in placement, scheduler and worker. The shared program reads its weights as
+/// they are, so it cannot run the lossless ones. With an FP8 target head it runs when asked for.
+// TODO(rusty-bends-overhaul): no packed step reads a compressed weight, and an explicit wish is kept
+// or refused before a card is opened.
+fn packed_step(raw: Option<&str>, formats: &StageFormats) -> Result<bool, String> {
+    let reads_plain = !formats.lbf16_trunk && !formats.lbf16_head;
+    match raw {
+        None => Ok(reads_plain && formats.target_head == DensePrecision::Bf16),
+        Some(_) if !parse_packed_step_env(raw) => Ok(false),
+        Some(_) if !reads_plain => Err(format!(
+            "{PACKED_STEP_ENV}=1 does not run lossless target weights; leave it unset or serve them without GAUDIUM_NEMO_LBF16_TRUNK and GAUDIUM_NEMO_LBF16_HEAD"
+        )),
+        Some(_) => Ok(true),
+    }
+}
+
+pub(crate) fn packed_for_load(formats: &StageFormats) -> Result<bool, String> {
+    let raw = std::env::var_os(PACKED_STEP_ENV);
+    packed_step(raw.as_ref().map(|v| v.to_string_lossy()).as_deref(), formats)
+}
+
+#[test]
+fn packed_steps_follow_the_formats_of_the_load() {
+    let fp8_head = StageFormats { target_head: DensePrecision::Fp8, ..StageFormats::BF16 };
+    let fp8_experts = StageFormats { v2_experts: true, ..StageFormats::BF16 };
+    let trunk = StageFormats { lbf16_trunk: true, ..StageFormats::BF16 };
+    let head = StageFormats { lbf16_head: true, ..StageFormats::BF16 };
+    for (formats, usual, asked) in [
+        (StageFormats::BF16, true, Some(true)),
+        (fp8_experts, true, Some(true)),
+        (fp8_head, false, Some(true)),
+        (trunk, false, None),
+        (head, false, None),
+    ] {
+        assert_eq!(packed_step(None, &formats), Ok(usual));
+        assert_eq!(packed_step(Some("1"), &formats).ok(), asked);
+        for off in ["0", "false", ""] {
+            assert_eq!(packed_step(Some(off), &formats), Ok(false));
+        }
+    }
+}
+
+// TODO(rusty-bends-overhaul): both placement and launch reserve every row of an enabled group.
+fn step_rows(lanes: usize, single: u32, packed: bool, lookup_max: usize) -> u32 {
+    let single = single.max(1 + lookup_max as u32);
+    if lanes > 1 && packed { single.max(PACKED_MAX_ROWS) } else { single }
+}
+
+#[test]
+fn batch_switches_and_row_reservations() {
+    for name in [BATCHED_DRAFT_ENV, FAIR_PREFILL_ENV, INTERLEAVE_ENV, PREFIX_CHECKPOINTS_ENV, WAVE_PACK_ENV] {
+        assert_eq!(scheduler_switch(name, None).unwrap(), name == BATCHED_DRAFT_ENV);
+        assert!(!scheduler_switch(name, Some("0".as_ref())).unwrap());
+        assert!(scheduler_switch(name, Some("1".as_ref())).unwrap());
+        for v in ["", "2", "yes", "true", " 1", "0 ", "+1", "-0", "01", "1\n", "on", "false"] {
+            assert!(scheduler_switch(name, Some(v.as_ref())).unwrap_err().contains(name));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = std::ffi::OsStr::from_bytes(&[0xff]);
+        assert!(scheduler_switch(WAVE_PACK_ENV, Some(bad)).unwrap_err().contains(WAVE_PACK_ENV));
+    }
+    for lanes in 1..=16 {
+        assert_eq!(step_rows(lanes, 4, false, 0), 4);
+        assert_eq!(step_rows(lanes, 8, true, 0), if lanes == 1 { 8 } else { 16 });
+    }
+}
+
+/// Like [`open_live`], checking the requested profile against the routed worker image.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn open_live_with_nic(
+    cfg: &Qwen3Config,
+    h6: &Path,
+    grant: Option<(&str, &Path)>,
+    direct_nic: Option<&Path>,
+) -> Result<Box<dyn GenEngine>, String> {
+    let model_label = cfg
+        .model_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("nemochonk");
+    open_live_for_alias(cfg, h6, grant, direct_nic, model_label)
+}
+
+/// Use the same per-model NIC options as admission, even for aliases of one checkpoint.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn open_live_for_alias(
+    cfg: &Qwen3Config,
+    h6: &Path,
+    grant: Option<(&str, &Path)>,
+    direct_nic: Option<&Path>,
+    model_label: &str,
+) -> Result<Box<dyn GenEngine>, String> {
+    let prefill_buckets = prefill_buckets_from_env()?;
+    let mask_tail = super::scheduler::mask_tail_from_env()?;
+    let pci_list = resolve_cards_list(cfg.cards.as_deref())?;
+    let cards = parse_pci_list(&pci_list)?;
+    // Before any card opens: the cards read the same variable and refuse the same values.
+    let lane_spread = LaneSpread::from_env()?;
+    let switch = |name: &str| scheduler_switch(name, std::env::var_os(name).as_deref());
+    let draft_batching = switch(BATCHED_DRAFT_ENV)?;
+    let prefix_checkpoints = switch(PREFIX_CHECKPOINTS_ENV)?;
+    let fair_prefill = switch(FAIR_PREFILL_ENV)?;
+    let interleave = interleave_from_env()?;
+    let wave_pack = wave_pack_from_env()?;
+    let lookup_max = lookup_max_from_env()?;
+    let nic_policy = crate::engine::multi_card::nic_policy::check_and_note_process_nic_policy(
+        cards.len(),
+        cfg.nemochonk_transport.kind,
+        model_label,
+        direct_nic.is_some(),
+        false,
+        false,
+    )?;
+    let use_builtin_mtp = match cfg.spec.as_ref().map(|s| &s.method) {
+        None => false,
+        Some(crate::engine::shared::spec::SpecMethod::Mtp { .. }) => true,
+        Some(_) => {
+            return Err(
+                "NemoChonk Direct takes --draft-model <id>=mtp or <id>=off"
+                    .into(),
+            );
+        }
+    };
+    let lanes = cfg.lanes as usize;
+    let nc_spec = NemoChonkSpec::from_dir(&cfg.model_dir).map_err(|e| e.to_string())?;
+    // (the load's weight formats, or its refusal, before a card is opened)
+    let (formats, settings) = admitted_formats(cfg, &nc_spec)?;
+    let packed = packed_for_load(&formats)?;
+    let nc_spec = nc_spec.with_scan(&formats, true)?;
+    let kv_format = resolve_kv_format(cfg.kv_dtype, cfg.kv_fp8_values == Some(true))?;
+    let indexer_format = resolve_indexer_format(cfg.indexer_kv_dtype)?;
+    if use_builtin_mtp && nc_spec.mtp.is_none() {
+        return Err("requested --draft-model <id>=mtp, but this NemoChonk checkpoint has no MTP block".into());
+    }
+    // Match `serve_live_card_worker`'s MTP staging decision so parent and child placements match
+    // byte-for-byte on both 1-card Nano and 4-card Flash.
+    let include_mtp = use_builtin_mtp || (cards.len() > 1 && nc_spec.mtp.is_some());
+    let plan_drafter = if include_mtp {
+        DrafterKind::BuiltInMtp {
+            depth: super::drafter::DEFAULT_MTP_DEPTH,
+        }
+    } else {
+        DrafterKind::None
+    };
+    let vision_max_patches = cfg.vision_max_patches;
+    if vision_max_patches > 0 && cfg.vision_device == crate::verified::VisDevice::VisHost {
+        return Err("NemoChonk Direct encodes images on the card only".into());
+    }
+    let loaded_vision = if vision_max_patches > 0 {
+        let tekken = if cfg.model_dir.join(crate::tokenizer::tekken::TEKKEN_FILE).is_file() {
+            Some(crate::tokenizer::tekken::TekkenMeta::from_dir(&cfg.model_dir).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+        let vs = crate::engine::nemochonk::vision::vision_spec(&nc_spec, tekken.as_ref())?;
+        let limits = ImageLimits::new("NemoChonk", cfg, Some(&vs));
+        Some((vs, limits))
+    } else {
+        None
+    };
+
+    use crate::engine::nemochonk::cards::direct_stage::insight;
+    if nic_policy.nic_cores_available_for_tools && cfg.steer_file.is_some() {
+        return Err("NemoChonk Direct does not run steering".into());
+    }
+    let (ask, readers) = insight::select(
+        &nc_spec, cfg.max_ctx, lanes, nic_policy.nic_cores_available_for_tools, cfg.probes_file.as_deref(), direct_nic,
+    )?;
+    let tap_cfg = insight::capture(&nc_spec, kv_format)?;
+    let capture = tap_cfg.is_some();
+    let observe = readers.is_some() || capture;
+    let tile_policy = resolve_prefill_tile_policy()?;
+    let slot_h = resolve_prefill_slot_h()?;
+    let tile_rows =
+        resolve_arena_tile_rows_for_spec(tile_policy, &nc_spec, cards.len(), cfg.max_ctx, slot_h)?;
+    let precheck = plan_with_readers(
+        &nc_spec,
+        &pci_list,
+        cfg.max_ctx,
+        lanes,
+        tile_rows,
+        slot_h,
+        (vision_max_patches > 0).then_some(vision_max_patches),
+        plan_drafter,
+        Some(kv_format),
+        indexer_format,
+        &cfg.nemochonk_transport,
+        None,
+        readers,
+        &formats,
+    )?;
+    let (report, total) = crate::engine::nemochonk::report_with_readers(&precheck.placement, readers.map_or(0, |w| w.bytes));
+    let _ = report.matches_plan(total);
+    report.log_plan();
+
+    // Match the manifest selected by NemoChonkSpec::from_dir. Skip all fingerprint
+    // work when the server has disabled the shared tier.
+    if let Some(config) = &cfg.prompt_store {
+        crate::prompt_store::Store::check_dir(config)?;
+    }
+    let reuse = cfg.prefix_slots > 0 || cfg.prompt_store.is_some();
+    let host = if reuse && (cfg.host_cache.is_some() || cfg.prompt_store.is_some()) {
+        let mut hash = crate::synapse::recipe_cache::Sha256::new();
+        let index = if cfg.model_dir.join("consolidated.safetensors.index.json").is_file() {
+            "consolidated.safetensors.index.json"
+        } else {
+            "model.safetensors.index.json"
+        };
+        crate::checkpoint_id::hash_checkpoint_files(&mut hash, &cfg.model_dir, "params.json", index)
+            .map_err(|e| format!("NemoChonk checkpoint identity: {e}"))?;
+        hash.update_str(&crate::prompt_store::kernels_id(&cfg.kernels_dir)?);
+        hash.update_str(&crate::prompt_store::switches(&["GAUDIUM_NEMO_", "GAUDIUM_DRAFT_", "GAUDIUM_DIRECT_"]));
+        hash.update_str(&format!("{:?}/{kv_format:?}/{indexer_format:?}/{include_mtp}", cfg.precision));
+        Some(hash.finalize_hex())
+    } else { None };
+
+    let h6_bytes = crate::engine::direct_load::load_h6(h6).map_err(|e| e.to_string())?;
+    let base_tag = std::env::var("GAUDI_LIVE_TAG")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "nemochonk".to_owned());
+
+    let (cluster, placement, sock_dir) =
+        crate::engine::nemochonk::cards::direct_stage::spawn_with_readers(
+            &crate::engine::nemochonk::cards::direct_stage::LiveClusterLaunch {
+                model_dir: cfg.model_dir.clone(),
+                kernels_dir: cfg.kernels_dir.clone(),
+                h6_bytes,
+                raw_pcis: pci_list,
+                max_ctx: cfg.max_ctx,
+                lanes,
+                max_step_rows: step_rows(lanes, if use_builtin_mtp { 8 } else { 4 }, packed, lookup_max),
+                tile_rows,
+                include_mtp,
+                verify_transport: cfg.nemochonk_transport.verify_integrity,
+                transport_kind: cfg.nemochonk_transport.kind,
+                allow_network_firmware: cfg.nemochonk_transport.allow_network_firmware,
+                tap_cfg,
+                live_tag_prefix: base_tag,
+                kv_format: Some(kv_format),
+                indexer_format,
+                vision_max_patches,
+                settings,
+            },
+            &nc_spec,
+            Some(&ask),
+            readers,
+            grant,
+        )?;
+    // All workers have connected and reported Ready; the temporary listener directory is no
+    // longer needed.
+    let _ = std::fs::remove_dir_all(&sock_dir);
+
+
+    let ledger = NemoChonkLaunchPlan::ledger_of(&placement);
+
+    let mut model_spec = ModelSpec::from_nemochonk_spec(nc_spec);
+    (model_spec.fp8_weights, model_spec.fp8_moe_experts) = formats.spec_flags();
+    model_spec.kv_dtype = match kv_format {
+        crate::engine::nemochonk::spec::KvCacheFormat::Bf16 => crate::verified::KvDtype::KvBf16,
+        crate::engine::nemochonk::spec::KvCacheFormat::Fp8Group128F32Scale
+        | crate::engine::nemochonk::spec::KvCacheFormat::Fp8Group128Ue8m0 => {
+            crate::verified::KvDtype::KvFp8
+        }
+    };
+    if let Some(idx) = indexer_format {
+        model_spec.indexer_kv_dtype = Some(match idx {
+            crate::engine::nemochonk::spec::IndexerCacheFormat::Bf16 => {
+                crate::verified::KvDtype::KvBf16
+            }
+            crate::engine::nemochonk::spec::IndexerCacheFormat::Fp8Group128 => {
+                crate::verified::KvDtype::KvFp8
+            }
+        });
+    }
+    let mut sched = SchedulerConfig::for_cluster(
+        lanes,
+        cfg.max_ctx,
+        tile_rows,
+        cluster.world_size(),
+    )
+    .with_adaptive_tile(tile_policy.is_auto())
+    .with_tiles(PrefillOptions::from_env()?.tiles);
+    if use_builtin_mtp {
+        sched = sched.with_builtin_mtp(super::drafter::DEFAULT_MTP_DEPTH, lookup_max);
+    }
+    sched.committed_observations = observe;
+    sched.capture = capture;
+    sched.reader_rank = readers.map(|w| {
+        let unit = w.block;
+        placement.stages.iter().position(|s| (s.block_start..s.block_end).contains(&unit))
+            .ok_or("reader layer missing from placement")
+    }).transpose()?;
+    sched.eos_id = model_spec.eos_token_ids.first().copied();
+    sched.vocab_size = model_spec.vocab as usize;
+    sched.enable_prefix_reuse = reuse;
+    sched.prefill_buckets = prefill_buckets;
+    sched.spread_lanes = lane_spread.is_on();
+    sched.packed_step = packed;
+    sched.wave_pack = wave_pack;
+    sched.prefill_interleave = interleave;
+    if interleave && lanes > 1 {
+        eprintln!("NemoChonk: {INTERLEAVE_ENV}=1, rotating prompt tiles between decode waves");
+    }
+    sched.batched_draft = lanes > 1 && use_builtin_mtp && draft_batching;
+    if lanes > 1 {
+        eprintln!("NemoChonk: packed_step={packed}, batched_draft={}, fair_prefill={fair_prefill}", sched.batched_draft);
+    }
+    sched.prefix_checkpoints = prefix_checkpoints;
+    sched.fair_prefill = fair_prefill;
+    if lane_spread.is_on() {
+        eprintln!(
+            "NemoChonk: {LANE_SPREAD_ENV}=1, drafts run past a step that waits for the card before, drafted steps of different users enter one last-card cycle apart"
+        );
+    }
+    sched.mask_tail = mask_tail;
+
+    let mut engine = NemoChonkEngine::new(
+        model_spec,
+        cluster,
+        Box::new(NullDrafter),
+        sched,
+        ledger,
+    )
+    .with_formats(&formats);
+    if let Some(checkpoint) = host {
+        // (the formats this load resolved, which the command line may have chosen)
+        engine.prefix.host = Some(super::scheduler::host::Host::new(
+            cfg.host_cache.clone(), cfg.prompt_store.as_ref(), &checkpoint, formats, &engine.cluster,
+        ));
+    } else {
+        let counters = Arc::new(Mutex::new(PersistenceStats {
+            prewarm_compiled_entries: engine.cluster.members.iter().map(|m| m.prewarm_compiled_entries).sum(),
+            ..Default::default()
+        }));
+        super::scheduler::host::Monitor::register(&engine.cluster.teardown, &counters);
+        engine.prefix.monitor = Some(counters);
+    }
+    if let Some((vs, limits)) = loaded_vision {
+        engine = engine.with_vision(vs, limits);
+    }
+    Ok(Box::new(engine))
+}
+
+/// What the live record calls this engine's requests.
+const METHOD: &str = "NemoChonk Direct";
+
+impl GenEngine for NemoChonkEngine {
+    fn spec(&self) -> &ModelSpec {
+        &self.spec
+    }
+
+    fn max_ctx(&self) -> u64 {
+        self.scheduler_cfg.max_ctx
+    }
+
+    fn hbm_bytes(&self) -> [u64; 5] {
+        self.ledger
+    }
+
+    fn weight_parts(&self) -> Vec<(&'static str, String)> {
+        self.weight_parts.clone()
+    }
+
+    fn lanes(&self) -> usize {
+        self.scheduler_cfg.max_lanes
+    }
+
+    fn spec_info(&self) -> Option<SpecInfo> {
+        self.speculative_enabled
+            .then(|| self.spec_info.clone())
+            .flatten()
+    }
+
+    fn set_speculative(&mut self, on: bool) -> Result<(), String> {
+        if on
+            && self.drafter.kind() == DrafterKind::None
+            && self.scheduler_cfg.builtin_mtp_depth == 0
+        {
+            return Err("NemoChonk engine was loaded without a drafter".into());
+        }
+        self.speculative_enabled = on;
+        Ok(())
+    }
+
+    fn host_tier_facts(&self) -> Option<crate::engine::shared::tier_report::TierFacts> {
+        self.prefix.host.as_ref().map(|h| h.facts)
+    }
+
+    fn prefix_stats(&self) -> Option<PrefixStats> {
+        let mut stats = self.prefix.stats().clone();
+        stats.files = self.prefix.host.as_ref().and_then(|h| h.file_stats());
+        Some(stats)
+    }
+
+    fn is_poisoned(&self) -> bool {
+        !self.cluster.is_healthy()
+    }
+
+    fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+        Some(Arc::clone(&self.teardown))
+    }
+
+    fn vision_spec(&self) -> Option<&VisionSpec> {
+        self.vision_spec.as_ref()
+    }
+
+    fn set_request_images(&mut self, images: Vec<PreparedImage>) -> Result<(), String> {
+        self.pending_images.clear();
+        if images.is_empty() {
+            return Ok(());
+        }
+        let Some(limits) = self.vision_limits else {
+            return Err("NemoChonk Direct load has no image input enabled (--vision-max-patches)".into());
+        };
+        limits.validate(self.vision_spec.as_ref(), &images)?;
+        self.pending_images = images;
+        Ok(())
+    }
+
+    fn last_vision_report(&self) -> Option<VisionReport> {
+        self.last_vision_report.clone()
+    }
+
+    fn release_vision_embeddings(&mut self) {
+        self.pending_images.clear();
+    }
+
+    fn vision_shares_decode_rope(&self) -> bool {
+        false
+    }
+
+    fn lanes_keep_media(&self) -> bool {
+        true
+    }
+
+    fn generate_cancellable(
+        &mut self,
+        prompt_ids: &[i32],
+        params: &GenParams,
+        cancel: Option<&AtomicBool>,
+        on_token: &mut dyn FnMut(i32),
+    ) -> Result<GenReport, String> {
+        let cancel_arc = Arc::new(AtomicBool::new(
+            cancel.is_some_and(|c| c.load(Ordering::Relaxed)),
+        ));
+        // A reader of the launches writes them between the tokens, so it gets each token at once.
+        let live = Arc::clone(&self.cluster.live);
+        let at_once = live.profile_handle().has_launch_sink();
+        let (tok_tx, tok_rx) = std::sync::mpsc::channel::<(i32, Option<std::sync::mpsc::SyncSender<()>>)>();
+        let result_slot = Arc::new(Mutex::new(None::<(Result<GenReport, String>, Option<VisionReport>)>));
+
+        let r_out = Arc::clone(&result_slot);
+        let mut p = params.clone();
+        if !self.speculative_enabled {
+            p.non_speculative = true;
+        }
+        let req_images = std::mem::take(&mut self.pending_images);
+        self.last_vision_report = None;
+        let job = LaneJob {
+            id: 0,
+            prompt: prompt_ids.to_vec(),
+            params: p,
+            images: (!req_images.is_empty()).then_some(req_images),
+            audio: None,
+            cancel: Arc::clone(&cancel_arc),
+            out: Box::new(move |ev| {
+                if let Some(tok) = ev.as_token() {
+                    let (ack, heard) = std::sync::mpsc::sync_channel(1);
+                    if tok_tx.send((tok, at_once.then_some(ack))).is_ok() && at_once {
+                        let _ = heard.recv();
+                    }
+                } else if let LaneOut::Done(d) = ev {
+                    *r_out.lock().unwrap() = Some((d.report, d.vision));
+                }
+            }),
+        };
+
+        let job = reported_job(job, live, METHOD);
+
+        let mut cfg = self.scheduler_cfg;
+        if !self.speculative_enabled {
+            cfg.builtin_mtp_depth = 0;
+            cfg.prompt_lookup_max = 0;
+        }
+        let spec_on = self.speculative_enabled;
+        let decoder_dim = self.spec.hidden as usize;
+        let cluster = &mut self.cluster;
+        let drafter = self.drafter.as_mut();
+        let prefix = &mut self.prefix;
+        let pace = &mut self.pace;
+        let vision_rt = match (self.vision_spec.as_ref(), self.vision_limits) {
+            (Some(spec), Some(limits)) => Some(VisionRuntime {
+                spec,
+                limits,
+                decoder_dim,
+                kept: &mut self.kept_images,
+            }),
+            _ => None,
+        };
+
+        let sched_res = std::thread::scope(|s| {
+            let worker = s.spawn(move || {
+                if spec_on {
+                    serve_single_with_vision(cluster, drafter, cfg, job, prefix, pace, vision_rt)
+                } else {
+                    serve_single_with_vision(
+                        cluster,
+                        &mut NullDrafter,
+                        cfg,
+                        job,
+                        prefix,
+                        pace,
+                        vision_rt,
+                    )
+                }
+            });
+
+            loop {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    cancel_arc.store(true, Ordering::Relaxed);
+                }
+                match tok_rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                    Ok(first) => {
+                        for (tok, ack) in std::iter::once(first).chain(tok_rx.try_iter()) {
+                            on_token(tok);
+                            if let Some(ack) = ack {
+                                let _ = ack.send(());
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            worker
+                .join()
+                .unwrap_or_else(|_| Err("NemoChonk scheduler thread panicked".into()))
+        });
+
+        sched_res?;
+        let (out, vrep) = result_slot
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| (Err("NemoChonk generation ended without a Done event".into()), None));
+        if self.profile_exact {
+            if let Ok(r) = &out {
+                eprintln!(
+                    "[PROFILE decode] steps={} drafted={} accepted={} mean_accepted={:.4} tokens_per_step={:.4} ms_per_step={:.4}",
+                    r.launches, r.drafted, r.draft_accepted,
+                    r.draft_accepted as f64 / r.launches.max(1) as f64, r.tokens_per_launch, r.ms_per_step,
+                );
+            }
+        }
+        self.last_vision_report = vrep;
+        out
+    }
+
+    fn serve_lanes(&mut self, feed: &mut dyn LaneFeed) -> Result<(), String> {
+        let feed = &mut ReportedFeed::new(feed, Arc::clone(&self.cluster.live), METHOD);
+        let decoder_dim = self.spec.hidden as usize;
+        let vision_rt = match (self.vision_spec.as_ref(), self.vision_limits) {
+            (Some(spec), Some(limits)) => Some(VisionRuntime {
+                spec,
+                limits,
+                decoder_dim,
+                kept: &mut self.kept_images,
+            }),
+            _ => None,
+        };
+        if self.speculative_enabled {
+            serve_lane_feed_with_vision(
+                &mut self.cluster,
+                self.drafter.as_mut(),
+                self.scheduler_cfg,
+                feed,
+                &mut self.prefix,
+                &mut self.pace,
+                vision_rt,
+            )
+            .map(|_| ())
+        } else {
+            let mut k0_cfg = self.scheduler_cfg;
+            k0_cfg.builtin_mtp_depth = 0;
+            k0_cfg.prompt_lookup_max = 0;
+            serve_lane_feed_with_vision(
+                &mut self.cluster,
+                &mut NullDrafter,
+                k0_cfg,
+                feed,
+                &mut self.prefix,
+                &mut self.pace,
+                vision_rt,
+            )
+            .map(|_| ())
+        }
+    }
+
+    fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
+        Some(self.cluster.live.profile_handle())
+    }
+
+    fn before_release(&mut self) {
+        let _ = self.cluster.close_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::nemochonk::cards::prefill_cache::{MixerSplit, TileOptions};
+    use crate::engine::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH;
+
+    #[test]
+    fn alias_planner_qualifies_real_nano_1card_and_flash_4cards_and_refuses_bad_configs() {
+        let nano = crate::engine::nemochonk::spec::tests::nano_spec_for_tests();
+        let nano_budget = vec![CardBudget::test_hl225(PciAddr::parse("01:00.0").unwrap())];
+        let plan_n = plan_from_spec(
+            &nano,
+            "01:00.0",
+            1_048_576,
+            1,
+            256,
+            true,
+            DrafterKind::BuiltInMtp { depth: DEFAULT_MTP_DEPTH },
+            &TransportConfig::default(),
+            Some(nano_budget),
+        )
+        .unwrap();
+        assert_eq!(plan_n.cards.len(), 1);
+        assert_eq!(plan_n.transport, TransportKind::SingleCard);
+        assert!(plan_n.ledger[0] > 55u64 << 30);
+
+        let flash = crate::engine::nemochonk::spec::tests::flash_spec_for_tests();
+        let flash_cards = parse_pci_list("01:00.0,02:00.0,03:00.0,04:00.0").unwrap();
+        let flash_budgets: Vec<_> = flash_cards.into_iter().map(CardBudget::test_hl225).collect();
+        let plan_f = plan_from_spec(
+            &flash,
+            "01:00.0,02:00.0,03:00.0,04:00.0",
+            1_048_576,
+            4,
+            256,
+            true,
+            DrafterKind::BuiltInMtp { depth: DEFAULT_MTP_DEPTH },
+            &TransportConfig::default(),
+            Some(flash_budgets.clone()),
+        )
+        .unwrap();
+        assert_eq!(plan_f.cards.len(), 4);
+        assert_eq!(plan_f.transport, TransportKind::HostMemory);
+
+        // Network firmware without opt-in flag MUST be refused before card open!
+        let net_cfg = TransportConfig { kind: TransportKind::NicWtd, ..Default::default() };
+        assert!(plan_from_spec(
+            &flash,
+            "01:00.0,02:00.0,03:00.0,04:00.0",
+            8192,
+            1,
+            256,
+            false,
+            DrafterKind::None,
+            &net_cfg,
+            Some(flash_budgets.clone()),
+        )
+        .unwrap_err()
+        .contains("off by default"));
+
+        // Lanes outside 1..=16 MUST be refused before card open!
+        for bad_lanes in [0usize, 17usize] {
+            assert!(plan_from_spec(
+                &flash,
+                "01:00.0,02:00.0,03:00.0,04:00.0",
+                8192,
+                bad_lanes,
+                NEMOCHONK_TILE_ROWS,
+                false,
+                DrafterKind::None,
+                &TransportConfig::default(),
+                Some(flash_budgets.clone()),
+            )
+            .unwrap_err()
+            .contains("1..=16"));
+        }
+
+        // Up to 8 lanes on Flash at 131,072 ctx must plan cleanly.
+        let plan_f8 = plan_from_spec(
+            &flash,
+            "01:00.0,02:00.0,03:00.0,04:00.0",
+            131_072,
+            8,
+            NEMOCHONK_TILE_ROWS,
+            false,
+            DrafterKind::None,
+            &TransportConfig::default(),
+            Some(flash_budgets.clone()),
+        )
+        .unwrap();
+        assert_eq!(plan_f8.placement.lanes, 8);
+
+        // Context exceeding model limit MUST be refused!
+        assert!(plan_from_spec(
+            &flash,
+            "01:00.0,02:00.0,03:00.0,04:00.0",
+            2_000_000,
+            1,
+            256,
+            false,
+            DrafterKind::None,
+            &TransportConfig::default(),
+            Some(flash_budgets),
+        )
+        .unwrap_err()
+        .contains("outside model range"));
+    }
+
+    /// The memory of a load is planned in the formats its `--precision` asks for, and what no
+    /// Direct NemoChonk load runs is refused before a checkpoint is read.
+    #[test]
+    fn a_load_is_planned_in_the_formats_of_its_precision() {
+        use crate::engine::lm_head::LmHeadPrecision as Head;
+        use WeightPrecision as P;
+        for word in [P::Auto, P::Bf16, P::HybridMoeFp8, P::Fp8, P::Fp8All] {
+            assert_eq!(admitted_words(word, Head::Bf16), Ok(()), "{word:?}");
+        }
+        assert!(admitted_words(P::Lbf16, Head::Bf16).unwrap_err().contains("lbf16"));
+        for head in [Head::Fp8, Head::Fp8Amax] {
+            assert!(admitted_words(P::Fp8, head).unwrap_err().contains("--lm-head"));
+        }
+
+        let flash = crate::engine::nemochonk::spec::tests::flash_spec_for_tests();
+        let cards = "01:00.0,02:00.0,03:00.0,04:00.0";
+        let plan = |word, lanes: usize, ctx: u64| {
+            let (formats, _) = StageFormats::of_load(&flash, word, FormatSettings::default()).unwrap();
+            let budgets = parse_pci_list(cards).unwrap().into_iter().map(CardBudget::test_hl225).collect();
+            plan_load(
+                &flash,
+                cards,
+                ctx,
+                lanes,
+                NEMOCHONK_TILE_ROWS,
+                crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
+                true,
+                DrafterKind::BuiltInMtp { depth: DEFAULT_MTP_DEPTH },
+                None,
+                None,
+                &TransportConfig::default(),
+                Some(budgets),
+                &formats,
+            )
+        };
+        // What FP8 frees on a card is room for users: at the longest context six of them fit where
+        // BF16, and the experts alone in FP8, hold five. Every stage's arena fits its card in each.
+        let drafter = DrafterKind::BuiltInMtp { depth: DEFAULT_MTP_DEPTH };
+        for lanes in 1..=8usize {
+            for (word, most) in [(P::Bf16, 5), (P::HybridMoeFp8, 5), (P::Fp8, 6)] {
+                let planned = plan(word, lanes, 1_048_576);
+                assert_eq!(planned.is_ok(), lanes <= most, "{word:?}, {lanes} lanes: {:?}", planned.as_ref().err());
+                let Ok(p) = planned else { continue };
+                let (formats, _) = StageFormats::of_load(&flash, word, FormatSettings::default()).unwrap();
+                let mut state = flash.default_state_opts(1_048_576, lanes as u64);
+                state.include_mtp = true;
+                state.spec_extra_recurrent_slots = 1;
+                state.spec_extra_conv_slots = drafter.max_draft_k() as u64;
+                for stage in &p.placement.stages {
+                    crate::engine::nemochonk::cards::stage_loader::StageArenaPlan::plan_with_formats(
+                        &flash,
+                        &p.placement,
+                        stage,
+                        state,
+                        NEMOCHONK_TILE_ROWS,
+                        2,
+                        4,
+                        &formats,
+                    )
+                    .unwrap_or_else(|e| panic!("{word:?}, {lanes} lanes, stage {}: {e}", stage.rank));
+                }
+            }
+        }
+        for (lanes, ctx) in [(1, 8_192), (1, 1_048_576), (4, 262_144), (8, 131_072)] {
+            let weights = |word| plan(word, lanes, ctx).unwrap().ledger[0];
+            // no word and `bf16` are one plan, and `fp8-all` is `fp8`
+            assert_eq!(weights(P::Auto), weights(P::Bf16));
+            assert_eq!(weights(P::Fp8All), weights(P::Fp8));
+            // the FP8 mode adds the drafter's FP8 head beside the BF16 one; the dense blocks, the
+            // shared experts and the recurrent mixers' wide products are half of their bytes
+            assert!(weights(P::HybridMoeFp8) > weights(P::Bf16), "{lanes} lanes, {ctx}");
+            let saved = weights(P::HybridMoeFp8).saturating_sub(weights(P::Fp8));
+            assert!((11_410_000_000..11_420_000_000).contains(&saved), "{lanes} lanes, {ctx}: {saved}");
+            // every card of every plan holds its stage
+            for word in [P::Bf16, P::HybridMoeFp8, P::Fp8] {
+                let p = plan(word, lanes, ctx).unwrap();
+                assert!(p.placement.stages.iter().all(|s| s.total_hbm_bytes <= 96 << 30), "{word:?} {lanes} lanes, {ctx}");
+            }
+        }
+    }
+
+    #[test]
+    fn generate_cancellable_streams_live_stops_on_cancel_and_reuses_prefix() {
+        use std::os::unix::net::UnixStream;
+        use std::path::PathBuf;
+        use std::time::Duration;
+        use crate::engine::nemochonk::block::{LaneStepSlice, TileArgs};
+        use crate::engine::nemochonk::cards::transport::{
+            CardSpan, SingleCardTransport, HBM_BASE, HBM_GUARD_BYTES,
+        };
+        use crate::engine::direct_close::Teardown;
+        use crate::engine::nemochonk::cards::worker::{
+            build_chain_rings, read_open_spec, serve_card_worker, CardStageBackend,
+            WorkerHandle, WorkerOpenSpec,
+        };
+
+        struct SlowDeterministicStage {
+            delay: Duration,
+            lane_tokens: Vec<Vec<i32>>,
+            checkpoints: Vec<std::collections::BTreeMap<u64, Vec<i32>>>,
+        }
+        impl SlowDeterministicStage {
+            fn pred(&self, hist: &[i32]) -> i32 {
+                let s: i64 = hist.iter().enumerate().map(|(i, &t)| (i as i64 + 1) * (t as i64 + 3)).sum();
+                ((s.abs() as usize) % 29 + 3) as i32
+            }
+        }
+        impl CardStageBackend for SlowDeterministicStage {
+            fn hbm_used_bytes(&self) -> u64 {
+                1 << 30
+            }
+            fn rx_span(&self, rows: u32) -> Result<CardSpan, String> {
+                CardSpan::checked_hbm(HBM_BASE + HBM_GUARD_BYTES + 4096, 0, 0, rows as u64 * 256)
+            }
+            fn tx_span(&self, rows: u32) -> Result<CardSpan, String> {
+                CardSpan::checked_hbm(HBM_BASE + HBM_GUARD_BYTES + (64 << 20), 1, 0, rows as u64 * 256)
+            }
+            fn exec_step(
+                &mut self,
+                input_tokens: &[i32],
+                slices: &[LaneStepSlice],
+                _snapshot_for_rollback: bool,
+            ) -> Result<Vec<i32>, String> {
+                std::thread::sleep(self.delay);
+                let mut out = Vec::new();
+                let mut cursor = 0usize;
+                for s in slices {
+                    let rows = s.row_count as usize;
+                    for r in 0..rows {
+                        let pos = (s.start_pos + r as u64) as usize;
+                        self.lane_tokens[s.lane].truncate(pos);
+                        self.lane_tokens[s.lane].push(input_tokens[cursor + r]);
+                        out.push(self.pred(&self.lane_tokens[s.lane]));
+                    }
+                    cursor += rows;
+                }
+                Ok(out)
+            }
+            fn exec_tile(&mut self, input_tokens: &[i32], tile: TileArgs) -> Result<Option<i32>, String> {
+                for (r, &tok) in input_tokens.iter().take(tile.active_rows as usize).enumerate() {
+                    let pos = (tile.start_pos + r as u64) as usize;
+                    self.lane_tokens[tile.lane].truncate(pos);
+                    self.lane_tokens[tile.lane].push(tok);
+                }
+                Ok(Some(self.pred(&self.lane_tokens[tile.lane])))
+            }
+            fn reset_lane(&mut self, lane: usize) -> Result<(), String> {
+                self.lane_tokens[lane].clear();
+                self.checkpoints[lane].clear();
+                Ok(())
+            }
+            fn rollback_lane(&mut self, lane: usize, accepted_pos: u64) -> Result<(), String> {
+                self.lane_tokens[lane].truncate(accepted_pos as usize);
+                Ok(())
+            }
+            fn save_lane_checkpoint(&mut self, lane: usize, pos: u64) -> Result<(), String> {
+                let ckpts = &mut self.checkpoints[lane];
+                ckpts.insert(pos, self.lane_tokens[lane][..pos as usize].to_vec());
+                crate::engine::nemochonk::runtime::scheduler::prune_checkpoint_keys(
+                    ckpts,
+                    crate::engine::nemochonk::runtime::scheduler::MAX_LANE_READ_CHECKPOINTS,
+                );
+                Ok(())
+            }
+            fn restore_lane_checkpoint(&mut self, lane: usize, pos: u64) -> Result<(), String> {
+                let saved = self.checkpoints[lane]
+                    .get(&pos)
+                    .cloned()
+                    .ok_or_else(|| format!("missing checkpoint at pos {pos}"))?;
+                self.lane_tokens[lane] = saved;
+                self.checkpoints[lane].retain(|&k, _| k <= pos);
+                Ok(())
+            }
+            fn drain_and_close(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let pci = PciAddr::parse("52:00.0").unwrap();
+        let (rings, _) = build_chain_rings(1, 2, 1024).unwrap();
+        let (parent_sock, mut child_sock) = UnixStream::pair().unwrap();
+        let spec = WorkerOpenSpec {
+            rank: 0,
+            world_size: 1,
+            pci: pci.clone(),
+            accel_index: 0,
+            module_id: Some(0),
+            block_start: 0,
+            block_end: 4,
+            has_embedding: true,
+            has_vision: false,
+            has_final_head: true,
+            has_drafter: false,
+            max_ctx: 4096,
+            lanes: 1,
+            max_step_rows: 4,
+            tile_rows: 16,
+            border_token_bytes: 256,
+            planned_hbm_bytes: 16 << 30,
+            transport_kind: TransportKind::SingleCard,
+            allow_network_firmware: false,
+            ring_slots: 2,
+            max_slot_bytes: 1024,
+            kv_format_tag: 0,
+            indexer_format_tag: 0,
+            vision_max_patches: 0,
+            model_dir: PathBuf::from("/model"),
+            kernels_dir: PathBuf::from("/kernels"),
+        };
+        let handle = std::thread::spawn(move || {
+            let open = read_open_spec(&mut child_sock).map_err(|e| e.to_string())?;
+            let backend = SlowDeterministicStage {
+                delay: Duration::from_millis(15),
+                lane_tokens: vec![Vec::new()],
+                checkpoints: vec![std::collections::BTreeMap::new()],
+            };
+            serve_card_worker(&mut child_sock, &open, "gen-cancel", backend, SingleCardTransport::new())
+        });
+        let cluster = CardCluster::start_with(
+            vec![(spec, parent_sock, WorkerHandle::Thread(Some(handle)))],
+            rings,
+            Teardown::default(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let nano = crate::engine::nemochonk::spec::tests::nano_spec_for_tests();
+        let model_spec = ModelSpec::from_nemochonk_spec(nano);
+        let mut sched = SchedulerConfig::for_cluster(1, 4096, 16, 1);
+        sched.enable_prefix_reuse = true;
+        let mut eng = NemoChonkEngine::new(model_spec, cluster, Box::new(NullDrafter), sched, [0; 5]);
+
+        // 1. Live streaming + mid-stream cancel stops far before max_new=40.
+        let cancel = AtomicBool::new(false);
+        let mut streamed = Vec::new();
+        let params = GenParams { max_new: 40, stop_on_eos: false, ..GenParams::default() };
+        let res = eng.generate_cancellable(&[5, 6, 7, 8], &params, Some(&cancel), &mut |tok| {
+            streamed.push(tok);
+            if streamed.len() >= 2 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        // (the server ends replies this way for stop strings and thinking budgets)
+        let cut = res.expect("a cancelled reply ends with its report");
+        assert!(cut.stopped_by_cancel && !cut.stopped_by_eos);
+        assert_eq!(cut.generated_tokens, streamed);
+        assert!(streamed.len() >= 2 && streamed.len() < 10, "expected early cancel stop, got {} tokens", streamed.len());
+
+        // 2. Clean recovery + 1-lane prefix reuse on exact extension.
+        let p1 = vec![5, 6, 7, 8, 9];
+        let mut out1 = Vec::new();
+        let rep1 = eng
+            .generate_cancellable(
+                &p1,
+                &GenParams { max_new: 4, stop_on_eos: false, ..GenParams::default() },
+                None,
+                &mut |t| out1.push(t),
+            )
+            .unwrap();
+        assert_eq!(out1, rep1.generated_tokens);
+        // the cut reply's prompt was read whole: its end is a position to resume from
+        assert_eq!(rep1.reused_tokens, 4);
+        assert!(!rep1.stopped_by_cancel);
+
+        let mut p2 = p1.clone();
+        p2.extend_from_slice(&rep1.generated_tokens);
+        p2.extend_from_slice(&[11, 12]);
+        let mut out2 = Vec::new();
+        let rep2 = eng
+            .generate_cancellable(
+                &p2,
+                &GenParams { max_new: 4, stop_on_eos: false, ..GenParams::default() },
+                None,
+                &mut |t| out2.push(t),
+            )
+            .unwrap();
+        assert_eq!(out2, rep2.generated_tokens);
+        // Under the READ-only prompt checkpoint rule, Turn 2 resumes Turn 1's READ prompt-end
+        // checkpoint (`p1.len()`) and re-reads Turn 1's reply via `RunTile`.
+        assert_eq!(rep2.reused_tokens, p1.len() as u64, "expected 1-lane READ prompt checkpoint reuse");
+        eng.before_release();
+    }
+
+    #[test]
+    fn prefill_tile_env_parser_and_preopen_fail_closed() {
+        assert_eq!(parse_prefill_tile_rows(None).unwrap(), 1_024);
+        assert_eq!(parse_prefill_tile_rows(Some("")).unwrap(), 1_024);
+        assert_eq!(parse_prefill_tile_rows(Some("  ")).unwrap(), 1_024);
+        assert_eq!(parse_prefill_tile_rows(Some("1024")).unwrap(), 1_024);
+        assert_eq!(parse_prefill_tile_rows(Some("2048")).unwrap(), 2_048);
+        assert_eq!(parse_prefill_tile_rows(Some("4096")).unwrap(), 4_096);
+        assert_eq!(parse_prefill_tile_rows(Some("8192")).unwrap(), 8_192);
+        for bad in ["0", "512", "1536", "3072", "16384", "-1024", "abc"] {
+            assert!(
+                parse_prefill_tile_rows(Some(bad)).is_err(),
+                "parse_prefill_tile_rows({bad:?}) must fail closed"
+            );
+        }
+
+        let nano = crate::engine::nemochonk::spec::tests::nano_spec_for_tests();
+        let flash = crate::engine::nemochonk::spec::tests::flash_spec_for_tests();
+        let nano_budget = vec![CardBudget::test_hl225(PciAddr::parse("01:00.0").unwrap())];
+        let flash_budgets: Vec<CardBudget> = ["01:00.0", "02:00.0", "03:00.0", "04:00.0"]
+            .iter()
+            .map(|p| CardBudget::test_hl225(PciAddr::parse(p).unwrap()))
+            .collect();
+
+        // Nano (1 card): T=2048 fits full 1M; T=4096 fits up to 262K and fails closed at 1M
+        // (1-card 40-block command-page pool exceeds 32,766 pages at T=4096 + 1M).
+        let pn_2048 = plan_from_spec(
+            &nano,
+            "01:00.0",
+            1_048_576,
+            1,
+            2_048,
+            true,
+            DrafterKind::BuiltInMtp { depth: super::super::drafter::DEFAULT_MTP_DEPTH },
+            &TransportConfig::default(),
+            Some(nano_budget.clone()),
+        )
+        .expect("Nano 1M T=2048 must succeed");
+        assert!(pn_2048.placement.stages[0].fits());
+
+        let pn_4096_256k = plan_from_spec(
+            &nano,
+            "01:00.0",
+            262_144,
+            1,
+            4_096,
+            true,
+            DrafterKind::BuiltInMtp { depth: super::super::drafter::DEFAULT_MTP_DEPTH },
+            &TransportConfig::default(),
+            Some(nano_budget.clone()),
+        )
+        .expect("Nano 262K T=4096 must succeed");
+        assert!(pn_4096_256k.placement.stages[0].fits());
+
+        let pn_4096_1m_err = plan_from_spec(
+            &nano,
+            "01:00.0",
+            1_048_576,
+            1,
+            4_096,
+            true,
+            DrafterKind::BuiltInMtp { depth: super::super::drafter::DEFAULT_MTP_DEPTH },
+            &TransportConfig::default(),
+            Some(nano_budget),
+        )
+        .unwrap_err();
+        assert!(
+            pn_4096_1m_err.contains("command pages"),
+            "Nano 1M T=4096 must fail closed on command pages before card open, got: {pn_4096_1m_err}"
+        );
+
+        // Flash (4 cards): BOTH T=2048 and T=4096 plan cleanly across 8K..1M (1 and 4 lanes).
+        for &tile in &[2_048u32, 4_096u32] {
+            for lanes in [1usize, 4usize] {
+                let pf = plan_from_spec(
+                    &flash,
+                    "01:00.0,02:00.0,03:00.0,04:00.0",
+                    1_048_576,
+                    lanes,
+                    tile,
+                    true,
+                    DrafterKind::BuiltInMtp { depth: super::super::drafter::DEFAULT_MTP_DEPTH },
+                    &TransportConfig::default(),
+                    Some(flash_budgets.clone()),
+                )
+                .unwrap_or_else(|e| panic!("Flash 1M lanes={lanes} T={tile}: {e}"));
+                assert!(pf.placement.stages.iter().all(|s| s.fits()));
+            }
+        }
+
+        // Unsupported tile_rows MUST fail closed BEFORE opening any card.
+        for bad_tile in [0u32, 4_097, 8_192] {
+            assert!(
+                plan_from_spec(
+                    &flash,
+                    "01:00.0,02:00.0,03:00.0,04:00.0",
+                    8_192,
+                    1,
+                    bad_tile,
+                    false,
+                    DrafterKind::None,
+                    &TransportConfig::default(),
+                    Some(flash_budgets.clone()),
+                )
+                .is_err(),
+                "plan_from_spec must refuse tile_rows={bad_tile}"
+            );
+        }
+
+        // Tight HBM budget that fits T=1024 but overflows T=4096 MUST fail closed before card open.
+        let p1024 = plan_from_spec(
+            &flash,
+            "01:00.0,02:00.0,03:00.0,04:00.0",
+            1_048_576,
+            1,
+            1_024,
+            false,
+            DrafterKind::None,
+            &TransportConfig::default(),
+            Some(flash_budgets.clone()),
+        )
+        .unwrap();
+        let tight_hbm = p1024
+            .placement
+            .stages
+            .iter()
+            .map(|s| s.total_hbm_bytes)
+            .max()
+            .unwrap()
+            + (256 << 20);
+        let tight_budgets: Vec<CardBudget> = flash_budgets
+            .into_iter()
+            .map(|mut b| {
+                b.usable_hbm_bytes = tight_hbm;
+                b
+            })
+            .collect();
+        assert!(
+            plan_from_spec(
+                &flash,
+                "01:00.0,02:00.0,03:00.0,04:00.0",
+                1_048_576,
+                1,
+                4_096,
+                false,
+                DrafterKind::None,
+                &TransportConfig::default(),
+                Some(tight_budgets),
+            )
+            .is_err(),
+            "tight HBM budget must fail closed on T=4096 before card open"
+        );
+    }
+
+    #[test]
+    fn adaptive_tile_policy_and_h64_preopen_planning_nano_and_flash() {
+        let nano = crate::engine::nemochonk::spec::tests::nano_spec_for_tests();
+        let flash = crate::engine::nemochonk::spec::tests::flash_spec_for_tests();
+        let nano_budget = vec![CardBudget::test_hl225(PciAddr::parse("01:00.0").unwrap())];
+        let flash_budgets: Vec<CardBudget> = ["01:00.0", "02:00.0", "03:00.0", "04:00.0"]
+            .iter()
+            .map(|p| CardBudget::test_hl225(PciAddr::parse(p).unwrap()))
+            .collect();
+
+        // 1. Policy parser accepts 1024/2048/4096/auto and fails closed on everything else.
+        assert_eq!(parse_prefill_tile_policy(None).unwrap(), PrefillTilePolicy::Fixed(1_024));
+        assert_eq!(parse_prefill_tile_policy(Some("auto")).unwrap(), PrefillTilePolicy::Auto);
+        assert_eq!(parse_prefill_tile_policy(Some(" AUTO ")).unwrap(), PrefillTilePolicy::Auto);
+        assert_eq!(parse_prefill_tile_policy(Some("2048")).unwrap(), PrefillTilePolicy::Fixed(2_048));
+        assert_eq!(parse_prefill_tile_policy(Some("4096")).unwrap(), PrefillTilePolicy::Fixed(4_096));
+        assert_eq!(parse_prefill_tile_policy(Some("8192")).unwrap(), PrefillTilePolicy::Fixed(8_192));
+        for bad in ["512", "3072", "16384", "adaptive", "0"] {
+            assert!(parse_prefill_tile_policy(Some(bad)).is_err(), "bad policy {bad}");
+        }
+
+        // 2. Per-prompt adaptive tile width rules (4-card Flash vs 1-card Nano; NEVER selects 4096).
+        // 4-card Flash: <=32K -> 1024 (avoids pipeline bubble), >32K -> 2048 (capped at 2048).
+        assert_eq!(adaptive_prompt_tile_rows(8_192, 4_096, 4), 1_024);
+        assert_eq!(adaptive_prompt_tile_rows(16_384, 4_096, 4), 1_024);
+        assert_eq!(adaptive_prompt_tile_rows(32_768, 4_096, 4), 1_024);
+        assert_eq!(adaptive_prompt_tile_rows(32_769, 4_096, 4), 2_048);
+        assert_eq!(adaptive_prompt_tile_rows(65_536, 4_096, 4), 2_048);
+        assert_eq!(adaptive_prompt_tile_rows(131_072, 4_096, 4), 2_048);
+        assert_eq!(adaptive_prompt_tile_rows(1_048_576, 4_096, 4), 2_048);
+
+        // 1-card Nano: always stays at 1024 under auto (avoids multi-bucket wide_moe_cache thrashing).
+        assert_eq!(adaptive_prompt_tile_rows(1_024, 4_096, 1), 1_024);
+        assert_eq!(adaptive_prompt_tile_rows(8_192, 4_096, 1), 1_024);
+        assert_eq!(adaptive_prompt_tile_rows(32_768, 4_096, 1), 1_024);
+        assert_eq!(adaptive_prompt_tile_rows(131_072, 4_096, 1), 1_024);
+        assert_eq!(adaptive_prompt_tile_rows(1_048_576, 4_096, 1), 1_024);
+
+        // 3. Auto arena tile width selection NEVER picks 4096 and respects 2*prefill + all_moe + reserve <= 32,766:
+        // Nano (1c, H=32 and H=64): stays at 1024 across all contexts.
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &nano, 1, 8_192, 32).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &nano, 1, 262_144, 32).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &nano, 1, 1_048_576, 32).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &nano, 1, 131_072, 64).unwrap(), 1_024);
+        // Flash (4c, H=32): 1024 at <=32K, 2048 at 64K..262K (zero multi-bucket eviction), 1024 at 1M.
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 32_768, 32).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 65_536, 32).unwrap(), 2_048);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 131_072, 32).unwrap(), 2_048);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 262_144, 32).unwrap(), 2_048);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 1_048_576, 32).unwrap(), 1_024);
+        // Flash (4c, H=64): 1024 throughout, two context lengths do not fit beside its experts.
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 32_768, 64).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 131_072, 64).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 262_144, 64).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 1_048_576, 64).unwrap(), 1_024);
+        // Invalid slot_h fails closed pre-open.
+        assert!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 1_048_576, 128).is_err());
+
+        // 3b. GAUDIUM_NEMO_PREFILL_POOL_PIN=0|1 fail-closed parser & single-active-bucket TILE=auto unlock:
+        assert!(!parse_prefill_pool_pin(None).unwrap());
+        assert!(!parse_prefill_pool_pin(Some("")).unwrap());
+        assert!(!parse_prefill_pool_pin(Some("0")).unwrap());
+        assert!(parse_prefill_pool_pin(Some("1")).unwrap());
+        for bad in ["2", "true", "false", "yes", "on", "-1", "auto"] {
+            assert!(parse_prefill_pool_pin(Some(bad)).is_err(), "bad pool_pin {bad}");
+        }
+        // Under pool_pin=true, single-active-bucket fit unlocks T=2048 across 8K..1M on BOTH Nano & Flash
+        // (and T=4096 where 1*prefill_p + all_moe_p + 2048 <= 32,766 cleanly fits with 0 wide_moe evictions):
+        let options = |slot_h, pool_pin, split| PrefillOptions {
+            tiles: TileOptions { slot_h, pool_pin, split, ..Default::default() },
+            ..Default::default()
+        };
+        let (off, pieces) = (MixerSplit::Off, MixerSplit::Loop);
+        for (spec, cards, ctx, slot_h, pin, split, rows) in [
+            (&nano, 1, 131_072u64, 32u32, true, off, 4_096u32),
+            (&nano, 1, 1_048_576, 32, true, off, 2_048),
+            (&flash, 4, 32_768, 32, true, off, 1_024),
+            (&flash, 4, 1_048_576, 32, true, off, 2_048),
+            (&flash, 4, 1_048_576, 64, true, off, 2_048),
+            // mixers in pieces: 2,048 rows without the pin, 4,096 up to 1M with it
+            (&flash, 4, 131_072, 64, false, pieces, 2_048),
+            (&nano, 1, 8_192, 32, true, pieces, 4_096),
+            (&nano, 1, 262_144, 32, true, pieces, 4_096),
+            (&nano, 1, 1_048_576, 32, true, pieces, 4_096),
+            (&flash, 4, 32_768, 32, true, pieces, 1_024),
+            (&flash, 4, 65_536, 32, true, pieces, 2_048),
+            (&flash, 4, 131_072, 32, true, pieces, 4_096),
+            (&flash, 4, 262_144, 32, true, pieces, 4_096),
+            (&flash, 4, 1_048_576, 32, true, pieces, 4_096),
+            (&flash, 4, 1_048_576, 64, true, pieces, 4_096),
+            // slots of 64 rows as well: 8,192 rows where the experts of the stage leave the pages
+            (&nano, 1, 8_192, 64, true, pieces, 8_192),
+            (&nano, 1, 131_072, 64, true, pieces, 8_192),
+            (&nano, 1, 262_144, 64, true, pieces, 8_192),
+            (&nano, 1, 1_048_576, 64, true, pieces, 4_096),
+            (&flash, 4, 262_144, 64, true, pieces, 4_096),
+        ] {
+            let got = arena_tile_rows(PrefillTilePolicy::Auto, spec, cards, ctx, options(slot_h, pin, split)).unwrap();
+            assert_eq!(got, rows, "{cards} cards, {ctx}, H={slot_h}, pin {pin}, {split:?}");
+        }
+        for (slot_h, pin, split, ok) in [(64, true, pieces, true), (32, true, pieces, false), (64, false, pieces, false), (64, true, off, false)] {
+            let got = arena_tile_rows(PrefillTilePolicy::Fixed(8_192), &nano, 1, 262_144, options(slot_h, pin, split));
+            assert_eq!(got.is_ok(), ok, "{got:?}");
+        }
+        for (left, cap, cards, rows) in [(8_192, 8_192, 1, 8_192), (4_096, 8_192, 1, 4_096), (262_144, 8_192, 4, 8_192), (131_072, 8_192, 4, 4_096)] {
+            assert_eq!(adaptive_prompt_tile_rows_with_pool_pin(left, cap, cards, true), rows);
+        }
+        // Tiles of 4,096 rows at 1M: the pool holds the programs of a stage only in pieces.
+        for (spec, blocks) in [(&nano, 0..nano.blocks.len()), (&flash, 32..48)] {
+            let pages = |split| stage_pages(spec, blocks.clone(), 4_096, 1_048_576, options(32, true, split)).unwrap();
+            let sum = |p: crate::engine::nemochonk::cards::prefill_cache::StagePages| p.prefill + p.all_moe + POOL_PIN_DECODE_RESERVE_PAGES;
+            assert!(sum(pages(off)) > POOL_PAGES && sum(pages(pieces)) <= POOL_PAGES);
+        }
+        assert_eq!(adaptive_prompt_tile_rows_with_pool_pin(8_192, 2_048, 1, true), 2_048);
+        assert_eq!(adaptive_prompt_tile_rows_with_pool_pin(8_192, 4_096, 1, true), 4_096);
+        assert_eq!(adaptive_prompt_tile_rows_with_pool_pin(131_072, 2_048, 4, true), 2_048);
+
+        // 4. H=64 explicit pre-open placement: Flash T=2048 & T=4096 fit 96 GiB across 1..4 lanes at 1M,
+        //    and H=64 budgets larger V2 scratch than H=32 (because worst-case m_tot = n_slots * H grows +28.8%).
+        for &tile in &[2_048u32, 4_096u32] {
+            // (V2 experts: a load that runs everything in BF16 has no slots, its wide tiles take the same scratch at any height)
+            let v2 = StageFormats::resolve(&flash, crate::engine::nemochonk::cards::stage_loader::FormatVars { moe_v2: Some("1"), ..Default::default() }).unwrap();
+            let plan = |slot_h: u32| {
+                plan_load(
+                    &flash,
+                    "01:00.0,02:00.0,03:00.0,04:00.0",
+                    1_048_576,
+                    1,
+                    tile,
+                    slot_h,
+                    true,
+                    DrafterKind::BuiltInMtp { depth: super::super::drafter::DEFAULT_MTP_DEPTH },
+                    None,
+                    None,
+                    &TransportConfig::default(),
+                    Some(flash_budgets.clone()),
+                    &v2,
+                )
+                .unwrap()
+            };
+            let (p32, p64) = (plan(32), plan(64));
+            assert!(p64.placement.stages.iter().all(|s| s.fits()));
+            assert!(
+                p64.placement.stages[0].scratch_bytes > p32.placement.stages[0].scratch_bytes,
+                "Flash T={tile} H=64 scratch ({}) must cover larger m_tot than H=32 ({})",
+                p64.placement.stages[0].scratch_bytes,
+                p32.placement.stages[0].scratch_bytes,
+            );
+            // 4-lane 1M with H=64 also fits 96 GiB.
+            let p64_4l = plan_from_spec_with_formats_and_slot_h(
+                &flash,
+                "01:00.0,02:00.0,03:00.0,04:00.0",
+                1_048_576,
+                4,
+                tile,
+                64,
+                true,
+                DrafterKind::BuiltInMtp { depth: super::super::drafter::DEFAULT_MTP_DEPTH },
+                None,
+                None,
+                &TransportConfig::default(),
+                Some(flash_budgets.clone()),
+            )
+            .unwrap();
+            assert!(p64_4l.placement.stages.iter().all(|s| s.fits()));
+        }
+        // Nano T=2048 H=64 fits 1M; invalid slot_h fails closed pre-open.
+        assert!(plan_from_spec_with_formats_and_slot_h(
+            &nano,
+            "01:00.0",
+            1_048_576,
+            1,
+            2_048,
+            64,
+            true,
+            DrafterKind::BuiltInMtp { depth: super::super::drafter::DEFAULT_MTP_DEPTH },
+            None,
+            None,
+            &TransportConfig::default(),
+            Some(nano_budget.clone()),
+        )
+        .is_ok());
+        assert!(plan_from_spec_with_formats_and_slot_h(
+            &nano,
+            "01:00.0",
+            8_192,
+            1,
+            1_024,
+            48,
+            false,
+            DrafterKind::None,
+            None,
+            None,
+            &TransportConfig::default(),
+            Some(nano_budget),
+        )
+        .is_err());
+    }
+}

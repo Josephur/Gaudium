@@ -26,7 +26,7 @@ use std::time::Instant;
 use super::Qwen4Engine;
 use crate::core::qwen4::q4_vision_rope_hi_checked;
 use crate::core::vision::drafter_runs_with_vision;
-use crate::engine::qwen3::spec::SpecMethod;
+use crate::engine::shared::spec::SpecMethod;
 use crate::engine::EngineConfig;
 use crate::model_spec::ModelSpec;
 use crate::vision::mrope::layout_prompt;

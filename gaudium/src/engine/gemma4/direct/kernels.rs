@@ -133,7 +133,7 @@ pub(crate) const GATED_GELU: TableKernel = TableKernel {
 pub(crate) static KERNELS: [TableKernel; 45] = [
     TableKernel {
         file: "ga_rmsnorm_pad_gaudi2.o",
-        pin: pin("a3499d86549c1ecbaf9136e69ec95641af0abba5af6f2644252d9128a894c1bd403f025125127c14b9204f8d54b15091"),
+        pin: pin("255ea47192963401fe3c712da9306f212ada8604920861a675ab188913b5710f555e6a1dafbdf1637d628988c5765107"),
         operands: &[Input(Bf16), Input(Bf16), Output(Bf16)],
         scalars: 1,
         validate: norm,
@@ -220,7 +220,7 @@ pub(crate) static KERNELS: [TableKernel; 45] = [
     },
     TableKernel {
         file: "ga_argmax_gaudi2.o",
-        pin: pin("b3513d245953dc9f0cc2bb95b6315a408ab0c4a724cd52ea53d9295c932aab7266f474def25090d02089f81498380c4f"),
+        pin: pin("fa0ded0ffbb6d14dfefa6a3c74499fb92c86e6dd2348b952bd296c71a0df30e5fb25f96e727d134b6ad370ce2cf93a98"),
         operands: &[Input(Bf16), Output(I32)],
         scalars: 0,
         validate: argmax,
@@ -234,7 +234,7 @@ pub(crate) static KERNELS: [TableKernel; 45] = [
     },
     TableKernel {
         file: "direct_df_embed_gaudi2.o",
-        pin: pin("f5e4497ecdbf9f854aba49249b7def6875f543492c9fe7e78d2572926c99baae5e7eb730140df400e3a7dccfb1ff794f"),
+        pin: pin("a01a3b7ab2d3750be3969d2798165eb7f9936c9f76be01bea2cf099f43c3e21c0f72737b40f4da3fd37036fde21e5b8c"),
         operands: &[Input(Bf16), Input(I32), Output(Bf16)],
         scalars: 0,
         validate: embed,
@@ -269,7 +269,7 @@ pub(crate) static KERNELS: [TableKernel; 45] = [
     },
     TableKernel {
         file: "ga_rmsnorm_fp8_gaudi2.o",
-        pin: pin("6082b560694f65351317eaf844a10b876a61fb518fb76b1f4ce539b248a365c850bcd1930ffb8c424f5af6d8406b5b6b"),
+        pin: pin("79b2db43d5618c90f7ad7deb00c644d1f31482bc48e5d9d0e94039de9fecb53dee9635c54ba1ca0fd028b672fd9da297"),
         operands: &[Input(Bf16), Input(Bf16), Input(F32), Output(Fp8_143)],
         scalars: 2,
         validate: norm8,
@@ -446,7 +446,7 @@ pub(crate) static KERNELS: [TableKernel; 45] = [
     },
     TableKernel {
         file: "direct_df_add_gaudi2.o",
-        pin: pin("16d49ab0209ccb98965f7732fd15980c4c6d3b50bc68238f47372f47f5327671f83681b64b889e0bd1d24d9a91d90d3d"),
+        pin: pin("4d7d2a3aba6453fc43f828b9bd6ab4fb75de25f9ac725b25d45a888ecdda5459ad2f14c5b25531499be395383ac00b0e"),
         operands: &[Input(Bf16), Input(Bf16), Output(Bf16)],
         scalars: 0,
         validate: add,

@@ -33,7 +33,7 @@ use crate::kernels::KernelEnv;
 use crate::live_report::LiveReporter;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::safetensors::SafetensorsStore;
-use crate::sampler::{sample_row, SampleParams};
+use crate::sampler::sample_row;
 use crate::synapse::device::{HbmArena, HpuDevice, PinnedBuf};
 use crate::synapse::ffi::{SynDataType, SynapseApi};
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch, TensorId};
@@ -43,8 +43,8 @@ use crate::verified::{align_up, HbmCat};
 
 pub mod prefill;
 // prefix reuse across requests: kept positions, their device slots
-#[path = "prefix_cache.rs"]
-pub mod prefix_cache;
+pub use crate::engine::shared::prefix_cache;
+mod prefix_slots;
 // prefix reuse from host memory: what is copied between the device and the store, and when
 #[path = "host_tier.rs"]
 pub mod host_tier;
@@ -58,8 +58,7 @@ mod request_reset;
 pub mod kv8;
 mod vision_hooks;
 
-/// KV cache chunk length (matches `CHUNK = 4096` in `attn_prep_gaudi2.c`).
-pub const KV_CHUNK: u64 = 4096;
+pub use crate::engine::shared::kv::KV_CHUNK;
 
 /// The chunk count of the recipe a step takes that reaches `rows` cache rows, in a context of
 /// `max_chunks` chunks: the chunks the rows need, past 64 of them rounded up to a count the
@@ -68,31 +67,8 @@ pub(crate) fn chunks_for(rows: u64, max_chunks: u64) -> u64 {
     crate::core::chunks::recipe_chunks(rows.div_ceil(KV_CHUNK), max_chunks)
 }
 
-/// The two Direct program sets: one page of K/V at 4,096 positions, and the paged attention of
-/// every longer context, built for at least this many positions (the checkpoint's native RoPE
-/// limit) and for the served context above it.
-pub(crate) const DIRECT_LONG_CTX: u64 = 262_144;
-/// The K/V pages the compact-statistics fold of a paged prompt tile takes: it keeps one
-/// 256-byte weight vector per page in the 16 KiB of VLM its reciprocal tables leave. A layout of
-/// more pages folds with the plain statistics, whose fold keeps none.
-pub(crate) const DIRECT_COMPACT_PAGES: u64 = 64;
-/// The positions Qwen3.8 Direct can address: every whole page a signed 32-bit position (the
-/// kernels' cursors and row indices) holds. The memory plan decides what fits below it.
-pub(crate) const DIRECT_REACH: u64 = (i32::MAX as u64 / KV_CHUNK) * KV_CHUNK;
-/// Whether `n` positions are a whole number of K/V pages, at least one: a context the Direct
-/// layout can be planned for (its memory decides whether it fits).
-pub(crate) fn direct_context_pages(n: u64) -> bool {
-    n >= KV_CHUNK && n.is_multiple_of(KV_CHUNK)
-}
-/// The contexts Qwen3.8 Direct serves: every multiple of 4,096 positions its 32-bit positions
-/// address. A context above 4,096 runs the long programs, limited to the context asked; whether
-/// it fits is the memory plan's answer. Keep this admission check available to server preflight
-/// on every platform.
-// TODO(rusty-bends-overhaul): a served context is a whole number of K/V pages, at least one,
-// and every position in it fits a signed 32-bit index.
-pub(crate) fn direct_context_supported(n: u64) -> bool {
-    direct_context_pages(n) && n <= DIRECT_REACH
-}
+pub(crate) use crate::engine::shared::direct_context::{direct_context_pages, direct_context_supported, DIRECT_COMPACT_PAGES, DIRECT_LONG_CTX, DIRECT_REACH};
+
 /// Maximum prefill tile width pre-planned into the activation scratch arena.
 pub const MAX_PREFILL_TILE: u64 = prefill::TILE_MAX;
 
@@ -209,422 +185,10 @@ pub(crate) const MIN_SHARED_WORKSPACE_BYTES: u64 = 256 * 1024 * 1024;
 /// Reusable host pinned staging buffer size for chunked weight uploads.
 const STAGE_BUF_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
-pub struct Qwen3Config {
-    /// Host prefix-store reservation carried into the PLE placement plan.
-    pub prefix_ram_reservation: Option<u64>,
-    /// Private prompt state for standalone Qwen4 decode comparisons.
-    pub q4_save_prefill: Option<PathBuf>,
-    pub q4_resume_prefill: Option<PathBuf>,
-    /// Use the Wave K=0 graph for each prompt token in a standalone comparison.
-    pub q4_step_prefill: bool,
-    /// The mixed server has a separate Qwen4 target for --mme-buckets-v2.
-    pub mixed_bucket_server: bool,
-    pub ple_tier: Option<crate::engine::qwen4_ple_tier::PleTier>,
-    /// Unused host prompt-cache budget (bytes) reserved beside Direct PLE RAM (`None` = use default).
-    pub ple_prefix_reserve: Option<u64>,
-    pub model_dir: PathBuf,
-    pub kernels_dir: PathBuf,
-    pub max_ctx: u64,
-    pub cache_dir: Option<PathBuf>,
-    pub no_cache: bool,
-    pub prefill_tile: u64,
-    /// [prefill] Prefill levers, `k=v[,k=v..]` (`engine/qwen3/prefill.rs`); `None`:
-    /// `GAUDIUM_PREFILL`, else the defaults.
-    pub prefill: Option<String>,
-    pub verbose: bool,
-    /// `--mind-reader`: the probes file of this model (`nic::options::probes_for`), if any.
-    pub probes_file: Option<PathBuf>,
-    /// Startup edits for this model in checkpoint order.
-    pub live_patches: Vec<std::sync::Arc<crate::weight_patch::Patch>>,
-    pub weight_patch: Option<std::sync::Arc<crate::weight_patch::Patch>>,
-    /// `--steer`: the steering patch of this model (`nic::options::steer_for`), if any.
-    pub steer_file: Option<crate::steer::Source>,
-    /// Largest image (in patches) the vision tower is planned for; 0 = no image input.
-    pub vision_max_patches: u64,
-    /// Image tokens one request may hold (0 = the tokens of one largest image).
-    pub vision_max_tokens: u64,
-    /// Audio soft tokens one request may hold (models with an audio encoder); 0 = no audio input.
-    pub audio_max_tokens: u64,
-    /// Patch counts whose tower recipes are compiled at start-up (others on first use).
-    pub vision_precompile: Vec<u64>,
-    /// Further patch counts whose tower recipes `build_cache` compiles into the recipe cache
-    /// (image sizes a load compiles on their first use). A load ignores them.
-    pub vision_cache_sizes: Vec<u64>,
-    /// Evaluate the tower's GELU with the BF16 kernel (default: in F32).
-    pub vision_gelu_bf16: bool,
-    /// Where the shared Qwen vision tower runs (`VisCard` default, or `VisHost` on host CPU with
-    /// zero HBM reserved).
-    pub vision_device: crate::verified::VisDevice,
-    /// Host RAM budget (bytes) for one host-vision image encode (`0` = automatic against live
-    /// available host/cgroup memory minus reserve).
-    pub vision_host_budget_bytes: u64,
-    /// Speculative decoding (`--spec`); `None` = the non-speculative `K = 0` engine.
-    pub spec: Option<spec::SpecConfig>,
-    /// [moe/fp8] Device precision of the projection / MLP weight matrices (`engine/fp8_graph.rs`).
-    pub precision: crate::engine::fp8_graph::WeightPrecision,
-    /// [moe/fp8] Activation-scale table of the FP8 graphs. Default: `GAUDIUM_FP8_ACT`, else
-    /// `<model_dir>-gaudium-pc/act_scales_lc.txt`.
-    pub fp8_act: Option<PathBuf>,
-    /// [moe/fp8] Optional directory caching the quantised FP8 matrices (or `GAUDIUM_FP8_CACHE`).
-    pub fp8_cache: Option<PathBuf>,
-    /// [moe/fp8] Calibration load: BF16 graphs, every prefill records the GEMM input sites.
-    pub fp8_calibrate: bool,
-    /// Device precision of the readout matrix (`--lm-head`, `engine/lm_head.rs`): BF16 (default)
-    /// or the opt-in FP8 codes.
-    pub lm_head: crate::engine::lm_head::LmHeadPrecision,
-    /// [moe] Requested MoE execution form (`--moe-form`: `auto`, `dense`, `routed`).
-    pub moe_form: crate::verified::IkMoeForm,
-    /// [moe] Routed MoE form: stacked BF16 experts read through the vendor expert-select node
-    /// (decode reads only the routed experts); default: the dense-masked wide MLP.
-    pub moe_routed: bool,
-    /// [moe] HBM cap of the routed form's expert tensors in MiB (`--moe-cache-mb`); 0 = every
-    /// expert on the card. Experts past the cap live in host memory (`engine/moe_slots.rs`).
-    pub moe_cache_mb: u64,
-    /// [moe] Host memory the slot cache may keep spilled experts in, MiB
-    /// (`--moe-cache-host-mb`); 0 = as many layers as the cap is spread over best.
-    pub moe_cache_host_mb: u64,
-    /// [moe] Where the experts past the cap are kept (`--moe-cache-tier`).
-    pub moe_cache_tier: MoeCacheTier,
-    /// [moe] The model takes the lanes of `lanes` (`--moe-lanes`).
-    pub moe_lanes: bool,
-    /// Prompt-tail tile lengths `1..=N` whose prefill recipes are loaded (compiled on a recipe
-    /// cache miss) while the engine loads, so the first request of a prompt length does not pay
-    /// for them inside its time to first token. 0 = on first use (the default).
-    pub prefill_warm_rows: u64,
-    /// Per-request device state reset: `auto` (default), `dirty` or `full`
-    /// (`engine/request_reset.rs`); `None` reads `GAUDIUM_REQUEST_RESET`.
-    pub request_reset: Option<String>,
-    /// [step] Step-recipe options: DeltaNet verify state, drafter precision / readout width,
-    /// device traces (`engine/step_opts.rs`).
-    pub step: crate::engine::step_opts::StepOpts,
-    /// Prefix reuse across requests: positions of the previous prompt whose recurrent state is
-    /// kept on the device so that a later request resumes there (`engine/prefix_cache.rs`).
-    /// 0 = off. A load keeps as many as fit beside the rest of its plan.
-    pub prefix_slots: u64,
-    /// [Direct Gemma 4] A second drafter beside the one of `spec`, which the engine hands over to where it
-    /// brings more (`--draft-beside`).
-    pub draft_beside: Option<PathBuf>,
-    /// `prefix_slots` was asked for on the command line (a server's default prefix cache is
-    /// not): an engine that keeps no prefix refuses or reports it (`option_support`).
-    pub prefix_cache_asked: bool,
-    /// [Direct] The prefix parking a worker process was told to plan, `(slots, rows per slot)`:
-    /// the process that plans the HBM decides it from `--prefix-park-gb` (`None` there).
-    pub park_told: Option<(u64, u64)>,
-    /// [Direct Qwen3.8] Whether a long BF16 load runs 512-row prompt tiles, once the process that
-    /// plans the HBM has settled it (`direct::kept_config`); its worker is told. `None`: not settled.
-    pub direct_tall: Option<bool>,
-    /// `--prefix-park-gb` / `--prefix-park-rows` as asked for this model (`None`: it does not
-    /// park): its own values, else the plain ones (`prefix_park::config_for`).
-    pub park: Option<crate::prefix_park::Config>,
-    /// `--prompt-store` / `--prompt-save`: prompts kept on disk (`None`: off).
-    pub prompt_store: Option<crate::prompt_store::Config>,
-    /// The host-RAM tier of prefix reuse: the server's store (`cache_ram.rs`). `None`: this
-    /// engine keeps nothing in host memory.
-    pub host_cache: Option<Arc<crate::cache_ram::SharedCache>>,
-    /// `--cache-ram` was given (the store's default share is not asked).
-    pub cache_ram_asked: bool,
-    /// [kv8] Element type of the trunk's K/V caches (`--kv-cache`).
-    pub kv_dtype: crate::verified::KvDtype,
-    /// What was asked of the values beside BF16 keys: FP8 (`--kv-cache bf16-fp8`), BF16
-    /// (`--kv-cache bf16`) or nothing (`core::kv_cache::fp8_values_unasked`).
-    pub kv_fp8_values: Option<bool>,
-    /// Positions past the model's own context (`--rope-scaling`).
-    pub rope_scaling: rope::RopeScaling,
-    /// [kv8] The K/V calibration an FP8 load builds its scale tables from (`--kv-scales`);
-    /// `None`: `<model_dir>-gaudium-pc/kv_scales.txt`.
-    pub kv_scales: Option<PathBuf>,
-    /// [kv8] Calibration load (`gaudium --kv-calibrate`): BF16 caches, read back after every
-    /// prefill for their per-head maxima.
-    pub kv_calibrate: bool,
-
-    /// Requests served at once (`--parallel`): lanes with their own K/V rows, recurrent state
-    /// and prefix table, decoded together in batched steps. 1 = one request at a time.
-    pub lanes: u64,
-    /// Explicitly run in embedding mode (`--embeddings`).
-    pub embed_mode: bool,
-    /// Packed sequence batch budget (`--embed-batch`, `64..=4096`, default `512`).
-    pub embed_batch: u64,
-    /// Override embedding pooling strategy (`--pooling`).
-    pub embed_pooling: Option<crate::model_spec::PoolingType>,
-    /// Optional shared slot populated if [`HpuDevice::drop`] fails to confirm clean teardown.
-    pub teardown_err: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
-    /// Asks this load to end before the engine is ready (an unload, a switch to another model).
-    pub load_stop: crate::signals::LoadStop,
-}
-
-impl Qwen3Config {
-    pub fn new(model_dir: PathBuf, kernels_dir: PathBuf) -> Self {
-        Self {
-            prefix_ram_reservation: None,
-            q4_save_prefill: None,
-            q4_resume_prefill: None,
-            q4_step_prefill: false,
-            mixed_bucket_server: false,
-            ple_tier: None,
-            ple_prefix_reserve: None,
-            model_dir,
-            kernels_dir,
-            max_ctx: KV_CHUNK,
-            cache_dir: None,
-            no_cache: false,
-            prefill_tile: MAX_PREFILL_TILE,
-            prefill: None,
-            verbose: false,
-            probes_file: crate::nic::options::get().probes_for(None),
-            live_patches: Vec::new(),
-            weight_patch: crate::weight_patch::options().for_model(None),
-            steer_file: crate::nic::options::get().steer_for(None),
-            vision_max_patches: 0,
-            vision_max_tokens: 0,
-            audio_max_tokens: 0,
-            vision_precompile: Vec::new(),
-            vision_cache_sizes: Vec::new(),
-            vision_gelu_bf16: false,
-            vision_device: crate::verified::VisDevice::VisCard,
-            vision_host_budget_bytes: 0,
-            spec: None,
-            precision: crate::engine::fp8_graph::WeightPrecision::Auto,
-            fp8_act: None,
-            fp8_cache: None,
-            fp8_calibrate: false,
-            lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16,
-            moe_form: crate::verified::IkMoeForm::IkMoeAuto,
-            moe_routed: false,
-            moe_cache_mb: 0,
-            moe_cache_host_mb: 0,
-            moe_cache_tier: MoeCacheTier::Auto,
-            moe_lanes: true,
-            prefill_warm_rows: 0,
-            request_reset: None,
-            step: crate::engine::step_opts::StepOpts::from_env(),
-            prefix_slots: 0,
-            prefix_cache_asked: false,
-            park_told: None,
-            draft_beside: None,
-            direct_tall: None,
-            park: crate::prefix_park::config_for(None),
-            prompt_store: crate::prompt_store::config(),
-            host_cache: None,
-            cache_ram_asked: false,
-            kv_dtype: crate::verified::KvDtype::KvBf16,
-            kv_fp8_values: None,
-            rope_scaling: rope::RopeScaling::Auto,
-            kv_scales: None,
-            kv_calibrate: false,
-
-            lanes: 1,
-            embed_mode: false,
-            embed_batch: crate::engine::embed::DEFAULT_EMBED_BATCH,
-            embed_pooling: None,
-            teardown_err: None,
-            load_stop: crate::signals::LoadStop::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct Qwen3GenParams {
-    /// Private proposal callback for an admitted DFusion engine.
-    pub dfusion: Option<crate::dfusion::Tap>,
-    pub max_new: u64,
-    pub temperature: f32,
-    pub top_p: f32,
-    pub top_k: u64,
-    pub min_p: f32,
-    pub seed: u64,
-    pub stop_on_eos: bool,
-    pub extra_eos_ids: Vec<i32>,
-    /// Teacher forcing for exactness checks: when set, generated position `i` continues with
-    /// `force_tokens[i]` instead of the engine's own greedy token, and every position where the
-    /// two differ is recorded in `Qwen3GenReport::forks` with both BF16 logits.
-    pub force_tokens: Option<Vec<i32>>,
-    /// Sampled speculative requests: the drafter draws its drafts with the verify's position
-    /// noise on its own scores (DSpine's coupled walk). Never changes the tokens, only how many
-    /// drafts are accepted. `false`: the drafter's greedy chain.
-    pub coupled: bool,
-    /// Coupled drafts also apply top-k / top-p / min-p to the drafter's candidates.
-    pub draft_trunc: bool,
-    /// Debug check: every row the card samples is sampled again on the host from the card's own
-    /// logits with the bit-exact CPU twin; rows and mismatches are counted in the report.
-    /// Runs one launch at a time.
-    pub sample_check: bool,
-    /// Run this request on the non-speculative `K = 0` path of an engine loaded with `--spec`
-    /// (the exactness reference of the speculative stream, without a second engine load).
-    pub non_speculative: bool,
-    /// Measurement runs on an engine loaded with several `--draft-k` widths: verify exactly this
-    /// many drafts per launch (one of the listed widths) instead of the width policy's choice.
-    pub spec_k: Option<u64>,
-    /// [step] Measurement: verify exactly this many drafts in every launch of the request (one
-    /// of the engine's `--draft-k` widths) instead of letting the width policy choose.
-    pub force_draft_k: Option<u64>,
-    /// [step] Run the `K = 0` decode of this request as the plain loop (one host round trip per
-    /// token) even where the enqueue-ahead loop applies: the reference of `--compare-k0`.
-    pub k0_plain: bool,
-    /// The request may resume its prefill from state the engine holds for a prefix of its prompt
-    /// (`false`: a cold prefill from position 0, the reference a resumed one is identical to).
-    pub cache_prompt: bool,
-    /// The server reads the start of a chat's next turn ahead ([`prefix_cache::Reuse::Ahead`]).
-    pub read_ahead: bool,
-    /// It goes on from no row that was only read ahead ([`prefix_cache::Reuse::Asked`]): a card owner's
-    /// copy of what [`steer::Request::steered`](crate::steer::Request::steered) says.
-    pub asked_only: bool,
-    /// Presence / frequency / repetition penalties and the logit bias (`sampler_penalty`). An
-    /// active set runs the request on the host-picked `K = 0` path (`pen_path_allowed`).
-    pub penalties: crate::sampler_penalty::Penalties,
-    /// The reply's own tokens at the end of the prompt: a reply resumed as a new generation after
-    /// a thinking budget's forced close is prompted with the reasoning it kept and the marker.
-    /// The penalties count them as generated (`PenaltyState::resume`); empty for any other
-    /// request.
-    pub pen_carried: Vec<i32>,
-    /// The reply's grammar (`response_format`, strict tools: `crate::grammar`). A constrained
-    /// request runs on the host-picked `K = 0` path too (`gram_host_pick`), each position masked
-    /// to the tokens the grammar admits.
-    pub grammar: Option<std::sync::Arc<crate::grammar::constraint::Plan>>,
-    /// Per-token log-probabilities: every emitted token's entry goes to this tap before the
-    /// token goes to `on_token` (`None`: the request does not ask; nothing is read back).
-    pub logprobs: Option<crate::logprobs::LogprobTap>,
-    /// Ghost drafts (`crate::ghost`): every chain speculative step's drafts go to this tap while
-    /// the step runs (`None`: the request does not ask; nothing more is read back).
-    pub ghost: Option<crate::ghost::GhostTap>,
-    /// The readouts of the features on the NIC cores (`--context-radar`): what they compute for
-    /// this request's decode steps goes to this tap (`None`: the request does not ask; the
-    /// cores are sent nothing for it).
-    pub insight: Option<crate::nic::insight::InsightTap>,
-    /// Steering (`--steer`): the request's own control, and the verdict its runs share (`None`:
-    /// the live control, and a verdict for each run).
-    pub steer: Option<crate::steer::Request>,
-}
-
-impl Qwen3GenParams {
-    /// The recipe verifier emits its own accepted tokens. Only the plain loop applies
-    /// each forced ID before the next row and scores the reference continuation.
-    fn recipe_drafter(&self, available: bool) -> bool {
-        // TODO(rusty-bends-overhaul): every replay row consumes the reference prefix.
-        self.force_tokens.is_none()
-            && crate::verified::spec_request_runs_drafter(available, self.non_speculative)
-    }
-
-    /// The request's own steering control (`gaudium_steer`), if it named one.
-    pub fn steer_ask(&self) -> Option<crate::steer::Ask> {
-        self.steer.as_ref().and_then(|s| s.ask)
-    }
-
-    /// What the request may take over, and what becomes of the rows it reads.
-    pub fn reuse(&self) -> prefix_cache::Reuse {
-        use prefix_cache::Reuse;
-        let asked_only = self.asked_only || self.steer.as_ref().is_some_and(crate::steer::Request::steered);
-        match (self.read_ahead, asked_only) {
-            (true, _) => Reuse::Ahead,
-            (false, true) => Reuse::Asked,
-            (false, false) => Reuse::Keep,
-        }
-        .only_if(self.cache_prompt)
-    }
-
-    /// Sets that again from a card owner's copy ([`prefix_cache::Reuse::word`]).
-    pub(crate) fn set_reuse(&mut self, word: u8) -> std::io::Result<()> {
-        use prefix_cache::Reuse;
-        let reuse = Reuse::of_word(word).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid prompt reuse"))?;
-        (self.cache_prompt, self.read_ahead, self.asked_only) = (reuse.wanted(), reuse == Reuse::Ahead, reuse == Reuse::Asked);
-        Ok(())
-    }
-
-    /// The request's tokens are picked on the host, where its penalties and its grammar apply.
-    pub fn host_picked(&self) -> bool {
-        crate::verified::gram_host_pick(self.penalties.active(), self.grammar.is_some())
-    }
-
-    /// The request's penalty ledger before its first token from `prompt_len` prompt tokens, of
-    /// which the last are the reply's own when it resumes (`pen_carried`).
-    pub fn pen_begin(&self, prompt_len: usize) -> crate::sampler_penalty::PenaltyState {
-        crate::sampler_penalty::PenaltyState::resume(prompt_len, &self.pen_carried)
-    }
-}
-
-impl Default for Qwen3GenParams {
-    fn default() -> Self {
-        Self {
-            dfusion: None,
-            max_new: 64,
-            temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            min_p: 0.0,
-            seed: 0,
-            stop_on_eos: true,
-            extra_eos_ids: Vec::new(),
-            force_tokens: None,
-            coupled: true,
-            draft_trunc: true,
-            sample_check: false,
-            non_speculative: false,
-            spec_k: None,
-            force_draft_k: None,
-            k0_plain: false,
-            cache_prompt: true,
-            read_ahead: false,
-            asked_only: false,
-            penalties: crate::sampler_penalty::Penalties::default(),
-            pen_carried: Vec::new(),
-            grammar: None,
-            logprobs: None,
-            ghost: None,
-            insight: None,
-            steer: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Qwen3GenReport {
-    pub prompt_tokens: usize,
-    pub generated_tokens: Vec<i32>,
-    pub ttft_ms: f64,
-    pub prefill_tok_s: f64,
-    pub decode_ms: f64,
-    pub decode_tok_s: f64,
-    pub ms_per_step: f64,
-    pub stopped_by_eos: bool,
-    pub stopped_by_cancel: bool,
-    /// Teacher-forced positions where the engine's greedy token differed from the forced one.
-    pub forks: Vec<ForkRecord>,
-    /// Sum of exact f64 negative log-likelihoods across teacher-forced positions (`0.0` when unset).
-    pub teacher_nll_sum: f64,
-    /// Number of teacher-forced positions included in `teacher_nll_sum`.
-    pub teacher_nll_count: u64,
-    /// Decode launches after the first token (`K = 0`: one per token).
-    pub launches: u64,
-    /// Decode tokens per launch (`K = 0`: 1.0).
-    pub tokens_per_launch: f64,
-    /// Decode method label, e.g. `K=0 BF16 greedy` or `dspine K=15 BF16 greedy`.
-    pub method: String,
-    /// Speculative runs: `P(draft i accepted | verified)` per draft position; empty at `K = 0`.
-    pub accept_per_pos: Vec<f64>,
-    /// Speculative runs: drafts verified over the request, and how many of them were accepted.
-    pub drafted: u64,
-    pub draft_accepted: u64,
-    /// `sample_check`: rows sampled again on the host, and how many differed from the card.
-    pub sample_check_rows: u64,
-    pub sample_check_mismatches: u64,
-    /// Host-sampled rows the parent drew from the card's top-64 shortlist, and rows it read in
-    /// full (a request or row the shortlist cannot decide exactly). Qwen4 Direct only.
-    pub shortlist_rows: u64,
-    pub full_rows: u64,
-    /// Part of `ttft_ms` spent loading or compiling recipes this request used for the first
-    /// time in the process (a prefill tile length, a step family).
-    pub ttft_recipe_ms: f64,
-    /// Prompt rows taken over from the previous request (not prefilled); 0 = a cold prefill.
-    /// `prefill_tok_s` counts the rows that were prefilled.
-    pub reused_tokens: u64,
-    /// Rows of the prompt that equal the prompt the engine held (0 without prefix reuse).
-    pub prefix_common: u64,
-    /// Where the reused rows came from, and what the host-RAM tier copied for this request
-    /// (`None`: the engine has no host tier).
-    pub host_tier: Option<host_tier::TierReport>,
-    /// What prefix parking copied for this request (`None`: the engine parks nothing).
-    pub park: Option<park_tier::ParkReport>,
-}
+pub use crate::engine::shared::config::Qwen3Config;
+pub use crate::engine::shared::gen_params::Qwen3GenParams;
+pub use crate::engine::shared::gen_report::Qwen3GenReport;
+pub use crate::engine::shared::moe_cache_tier::MoeCacheTier;
 
 /// Method label of a request decoded on the `K = 0` path, e.g. `K=0 FP8 T=0.70` or
 /// `K=0 BF16 greedy penalised`.
@@ -642,37 +206,7 @@ fn k0_method_label(wprec: &str, params: &Qwen3GenParams) -> String {
     }
 }
 
-/// One greedy-vs-reference disagreement observed under teacher forcing.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ForkRecord {
-    /// Index into the generated stream (0 = first generated token).
-    pub pos: usize,
-    pub engine_token: i32,
-    pub forced_token: i32,
-    /// BF16 logits of the two tokens at this position, widened to f32.
-    pub engine_logit: f32,
-    pub forced_logit: f32,
-}
-
-impl ForkRecord {
-    /// The disagreement at `pos` between the engine's token and the forced one, from the BF16
-    /// logit row both are indexed in.
-    pub(crate) fn of(pos: usize, engine: i32, forced: i32, row: &[u16]) -> Result<Self, String> {
-        let logit = |id: i32| {
-            row.get(id as usize)
-                .copied()
-                .map(crate::fp8::bf16_to_f32)
-                .ok_or("invalid forced or predicted ID")
-        };
-        Ok(Self {
-            pos,
-            engine_token: engine,
-            forced_token: forced,
-            engine_logit: logit(engine)?,
-            forced_logit: logit(forced)?,
-        })
-    }
-}
+pub use crate::engine::shared::fork_record::ForkRecord;
 
 /// What a request's prefill left (`Qwen3Engine::run_prefill`).
 pub(super) enum Prefilled {
@@ -888,37 +422,6 @@ pub(crate) fn served_lanes(cfg: &Qwen3Config, spec: &ModelSpec) -> u64 {
 
 /// [moe] Name of the one region that holds the gate blocks of every spilled layer.
 pub(crate) const MOE_GATE_REGION: &str = "moe_gate_region";
-
-/// [moe] Where the routed experts past `--moe-cache-mb` are kept (`--moe-cache-tier`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MoeCacheTier {
-    /// The first that the cap and the checkpoint allow: hot, packed slots, slots.
-    #[default]
-    Auto,
-    /// Packed on the card (FP8 codes), with hot slots that keep experts expanded between passes
-    /// where the cap has room for them.
-    Hot,
-    /// Packed on the card (FP8 codes, expanded per pass): refused when they do not fit.
-    Packed,
-    /// FP8 codes in HBM slots, every expert's codes in host memory.
-    PackedSlots,
-    /// BF16 experts in HBM slots, every expert in host memory.
-    Slots,
-}
-
-impl std::str::FromStr for MoeCacheTier {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, String> {
-        match s {
-            "auto" => Ok(Self::Auto),
-            "hot" => Ok(Self::Hot),
-            "packed" => Ok(Self::Packed),
-            "packed-slots" => Ok(Self::PackedSlots),
-            "slots" => Ok(Self::Slots),
-            _ => Err(format!("invalid --moe-cache-tier '{s}' (auto, hot, packed, packed-slots or slots)")),
-        }
-    }
-}
 
 /// [moe] How a load keeps its routed experts under `--moe-cache-mb` (`engine/moe_pack.rs`): an
 /// empty plan when no cap is set or every expert fits under it. The plan depends on the flags
@@ -1226,60 +729,7 @@ fn add_fused_add_norm_fp8(
     }
 }
 
-/// Helper: BF16 linear projection `y {N, T} = W {K, N}^T . x {K, T}`.
-pub(crate) fn add_linear_bf16(
-    gb: &mut GraphBuilder,
-    x: TensorId,
-    w_name: &str,
-    k: u64,
-    n: u64,
-    t: u64,
-    y_name: &str,
-) -> TensorId {
-    add_linear_bf16_as(gb, x, w_name, k, n, t, y_name, true)
-}
-
-/// Helper: BF16/FP8 linear projection whose output is a compiler-placed intermediate tensor.
-pub(crate) fn add_linear_bf16_interm(
-    gb: &mut GraphBuilder,
-    x: TensorId,
-    w_name: &str,
-    k: u64,
-    n: u64,
-    t: u64,
-    y_name: &str,
-) -> TensorId {
-    add_linear_bf16_as(gb, x, w_name, k, n, t, y_name, false)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn add_linear_bf16_as(
-    gb: &mut GraphBuilder,
-    x: TensorId,
-    w_name: &str,
-    k: u64,
-    n: u64,
-    t: u64,
-    y_name: &str,
-    y_persistent: bool,
-) -> TensorId {
-    // [fp8 hook] the quantisable matrices of an FP8 graph: site cast + fp8_gemm (same names)
-    if gb.fp8_matrix(w_name) {
-        return if y_persistent {
-            crate::engine::fp8_graph::add_linear_fp8(gb, x, w_name, k, n, t, y_name)
-        } else {
-            crate::engine::fp8_graph::add_linear_fp8_interm(gb, x, w_name, k, n, t, y_name)
-        };
-    }
-    let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[k, n]);
-    let y = if y_persistent {
-        gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[n, t])
-    } else {
-        gb.add_intermediate(y_name, SynDataType::Bf16, &[n, t])
-    };
-    gb.op_gemm(format!("{y_name}_gemm"), x, w, y, false, true);
-    y
-}
+pub(crate) use crate::engine::shared::wave_graph::{add_linear_bf16, add_linear_bf16_interm};
 
 /// Shared post-attention residual + norm + SwiGLU MLP + tail residual (+ optional fused next norm).
 #[allow(clippy::too_many_arguments)]
@@ -2578,7 +2028,7 @@ pub struct Qwen3Engine {
     /// Prefix reuse: the table of kept positions, the device buffers of its slots, and what
     /// the running request does with them.
     prefix: prefix_cache::PrefixCache,
-    prefix_slots: Vec<prefix_cache::SlotAddrs>,
+    prefix_slots: Vec<prefix_slots::SlotAddrs>,
     prefix_plan: prefix_cache::Plan,
     prefix_images: Vec<prefix_cache::ImageId>,
     /// Prefix reuse from host memory (`engine/host_tier.rs`) and the pinned ring its copies go
@@ -3791,9 +3241,9 @@ impl Qwen3Engine {
         }
 
         // prefix reuse: per kept position, the state buffers of every recurrent layer
-        let mut prefix_slots: Vec<prefix_cache::SlotAddrs> = Vec::new();
+        let mut prefix_slots: Vec<prefix_slots::SlotAddrs> = Vec::new();
         for _ in 0..pfx_granted {
-            let mut m = prefix_cache::SlotAddrs::new();
+            let mut m = prefix_slots::SlotAddrs::new();
             for l in 0..(spec.n_layers as usize) {
                 if !spec.is_full_attention_layer(l) {
                     let s = suballoc(&mut kv_arena, s_one_bytes)?;
@@ -5445,7 +4895,7 @@ impl Qwen3Engine {
             None => self.vision_prepare(prompt_ids)?,
         };
         // Prefix reuse: where this prefill starts and which kept positions it reads and writes
-        // (`engine/prefix_cache.rs`); a cold plan launches exactly what the engine always did.
+        // (`engine/shared/prefix_cache.rs`); a cold plan launches exactly what the engine always did.
         self.prefix_images = rope::positions_id(self.rope.form).into_iter().collect();
         if let Some((images, layout)) = vis_prepared.as_ref() {
             self.prefix_images.extend(prefix_cache::image_ids(images, layout));
@@ -5716,11 +5166,11 @@ impl Qwen3Engine {
         // the state buffers of this tile's recurrent layers (a tile at a kept position
         // reads or writes that position's slot), resolved before its first launch
         let tile_idx = pos as u64 / self.prefill_tile.max(1);
-        let mut tile_state: BTreeMap<usize, prefix_cache::StateIo> = BTreeMap::new();
+        let mut tile_state: BTreeMap<usize, prefix_slots::StateIo> = BTreeMap::new();
         for (&l, st) in &self.gdn_state {
             tile_state.insert(
                 l,
-                prefix_cache::state_io(
+                prefix_slots::state_io(
                     st,
                     &self.prefix_slots,
                     &self.prefix_plan,
@@ -7236,54 +6686,7 @@ fn is_gdn_state_tensor(name: &str) -> bool {
         || name.ends_with("_cs_out")
 }
 
-pub(crate) fn is_weight_or_table(name: &str) -> bool {
-    if matches!(
-        name,
-        "embed_table"
-            | "W_lm"
-            | "w_final"
-            | "norm_ones"
-            | "rope_c"
-            | "rope_s"
-            | "zero_slot"
-            | crate::engine::moe::GATE_CTL
-    ) || crate::engine::lm_head::is_fp8_tensor(name)
-    {
-        return true;
-    }
-    if let Some(rest) = name.strip_prefix('L') {
-        if let Some(sep) = rest.find('_') {
-            if rest[..sep].chars().all(|c| c.is_ascii_digit()) && !rest[..sep].is_empty() {
-                // [moe/fp8 hook] router, shared gate, FP8 weight scales and site cast scales
-                if crate::engine::moe::is_ext_layer_weight(&rest[sep + 1..]) {
-                    return true;
-                }
-                return matches!(
-                    &rest[sep + 1..],
-                    "w_in"
-                        | "w_post"
-                        | "W_qg"
-                        | "W_k"
-                        | "W_v"
-                        | "qn_w"
-                        | "kn_w"
-                        | "W_qkvz"
-                        | "W_ba"
-                        | "conv_w"
-                        | "conv_b"
-                        | "A_log"
-                        | "dt_bias"
-                        | "norm_w"
-                        | "W_o"
-                        | "W_gate"
-                        | "W_up"
-                        | "W_down"
-                );
-            }
-        }
-    }
-    false
-}
+pub(crate) use crate::engine::shared::wave_names::is_weight_or_table;
 
 pub(crate) fn is_generic_layer_weight(name: &str) -> bool {
     // [moe/fp8 hook] the generic per-layer names of the extra layer weights

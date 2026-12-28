@@ -6,20 +6,17 @@ use crate::model_spec::ModelFamily;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Characters of one text: a request of a few thousand tokens, with several prompt steps in it.
-const LONGEST: usize = 12_000;
-
 /// The texts, each read as one conversation: prose, code in two languages, a question, and the short
-/// requests of the probe calibration in five languages.
+/// requests of the probe calibration in five languages. They stay as they are: the task scores in
+/// docs/quality.md are those of the tables these texts give.
 pub fn texts() -> Vec<(String, String)> {
     let files = [
-        ("prose", include_str!("../../../README.md")),
-        ("code", include_str!("../fp8.rs")),
-        ("script", include_str!("../../../tools/quality/bar.py")),
+        ("prose", include_str!("first_scales/prose.txt")),
+        ("code", include_str!("first_scales/code.txt")),
+        ("script", include_str!("first_scales/script.txt")),
         ("question", "What is the capital of France?"),
     ];
-    let cut = |text: &str| text.char_indices().nth(LONGEST).map_or(text, |(end, _)| &text[..end]).to_string();
-    let mut all: Vec<_> = files.map(|(name, text)| (name.to_string(), cut(text))).into();
+    let mut all: Vec<_> = files.map(|(name, text)| (name.to_string(), text.to_string())).into();
     all.extend((0..5).map(|language| {
         let lines: Vec<_> = (0..20).map(|round| super::insight::calibrate::prompt(round * 8 + language).0).collect();
         (format!("language {}", language + 1), lines.join("\n"))
@@ -81,6 +78,16 @@ pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Characters of one text: a request of a few thousand tokens, with several prompt steps in it.
+    const LONGEST: usize = 12_000;
+
+    /// Another text gives another table, and the task scores of the FP8 formats have to be measured again.
+    #[test]
+    fn the_texts_are_those_the_judged_tables_were_measured_on() {
+        let all: String = texts().into_iter().map(|(name, text)| format!("{name}\n{text}\n")).collect();
+        assert_eq!(crate::synapse::recipe_cache::sha256_hex(all.as_bytes()), "2d1bcefcb81efc967f72fcf4048d9db7eebb9a8ae2a01969daffd57f0f3aa6f5");
+    }
 
     #[test]
     fn the_texts_are_several_kinds_and_none_is_too_long() {

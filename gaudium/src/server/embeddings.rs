@@ -3,8 +3,8 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::Instant;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::engine::embed::format_embeddings_json;
 use crate::engine::EmbedOpts;
@@ -34,8 +34,9 @@ pub(super) struct EmbedJob {
 }
 
 impl EmbedJob {
-    fn total_tokens(&self) -> usize {
-        self.items.iter().map(Vec::len).sum()
+    /// The rows its texts take in a tile of `cap` rows.
+    fn rows(&self, cap: usize) -> usize {
+        self.items.iter().map(|ids| crate::engine::embed::slot(ids.len(), cap)).sum()
     }
 
     /// The encoder may refuse an image, which must fail the request it came with alone.
@@ -52,17 +53,53 @@ fn opts_match(a: &EmbedOpts, b: &EmbedOpts) -> bool {
 struct ModelEmbeds {
     active: bool,
     queue: VecDeque<(Instant, EmbedJob)>,
+    /// How many requests are likely to wait at this time, and until when they are waited for
+    /// ([`EmbedHub::answered`]).
+    back: Option<(usize, Instant)>,
 }
+
+/// How long the card is kept for the clients just answered. One that sends text after text is back with
+/// its next one within a millisecond or two; a tile takes 13 to 38.
+const CLIENTS_RETURN: Duration = Duration::from_millis(3);
 
 /// Per-model embedding queues coordinating dynamic batching and card turns.
 pub(super) struct EmbedHub {
     mu: Mutex<Vec<ModelEmbeds>>,
+    /// A request came.
+    came: Condvar,
 }
 
 impl EmbedHub {
     pub fn new(models: usize) -> Self {
         Self {
             mu: Mutex::new((0..models).map(|_| ModelEmbeds::default()).collect()),
+            came: Condvar::new(),
+        }
+    }
+
+    /// Notes that `jobs` requests of model `idx` get their answers now. Several clients that send text after
+    /// text would else never share a tile again: the first one back would take the card alone.
+    // TODO(rusty-bends-overhaul): a request waits for others only behind the answer to another client, and
+    // never past CLIENTS_RETURN from that answer.
+    pub fn answered(&self, idx: usize, jobs: usize) {
+        let mut g = self.mu.lock().unwrap();
+        let m = &mut g[idx];
+        let all = m.queue.len() + jobs;
+        m.back = (all > 1).then(|| (all, Instant::now() + CLIENTS_RETURN));
+    }
+
+    /// Waits until the clients just answered are back, their time is over, or the requests that wait fill a
+    /// tile of `max_tokens`.
+    pub fn gather(&self, idx: usize, max_tokens: usize) {
+        let mut g = self.mu.lock().unwrap();
+        while let Some((jobs, until)) = g[idx].back {
+            let q = &g[idx].queue;
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || q.len() >= jobs || q.iter().map(|(_, j)| j.rows(max_tokens)).sum::<usize>() >= max_tokens {
+                g[idx].back = None;
+                return;
+            }
+            g = self.came.wait_timeout(g, left).unwrap().0;
         }
     }
 
@@ -74,6 +111,7 @@ impl EmbedHub {
         m.queue.push_back((Instant::now(), job));
         let start = crate::core::lanes::session_starts(m.active);
         m.active = true;
+        self.came.notify_all();
         start
     }
 
@@ -130,7 +168,7 @@ impl EmbedHub {
     }
 
     /// Dequeues the oldest active job and coalesces compatible non-cancelled jobs up to
-    /// `max_tokens` when the front job fits within the packed bucket limit. A job with images is
+    /// `max_tokens` rows of a tile when the front job fits within the packed bucket limit. A job with images is
     /// a batch of its own.
     // TODO(rusty-bends-overhaul): a batch that holds an image holds one job.
     pub fn take_batch(&self, idx: usize, max_tokens: usize) -> Vec<EmbedJob> {
@@ -149,9 +187,9 @@ impl EmbedHub {
                 }
             }
             if let Some(head) = first {
-                let mut accum_tokens = head.total_tokens();
+                let mut accum_rows = head.rows(max_tokens);
                 batch.push(head);
-                if accum_tokens <= max_tokens && !batch[0].has_images() {
+                if accum_rows <= max_tokens && !batch[0].has_images() {
                     let mut i = 0;
                     while i < q.len() {
                         if q[i].1.cancel.load(Ordering::Relaxed) {
@@ -160,13 +198,13 @@ impl EmbedHub {
                             }
                             continue;
                         }
-                        let cand_toks = q[i].1.total_tokens();
+                        let cand_rows = q[i].1.rows(max_tokens);
                         if !q[i].1.has_images()
                             && opts_match(&q[i].1.opts, &batch[0].opts)
-                            && accum_tokens.saturating_add(cand_toks) <= max_tokens
+                            && accum_rows.saturating_add(cand_rows) <= max_tokens
                         {
                             if let Some((_, next)) = q.remove(i) {
-                                accum_tokens += cand_toks;
+                                accum_rows += cand_rows;
                                 batch.push(next);
                             }
                             continue;
@@ -192,6 +230,8 @@ pub(super) fn drive_embeddings(state: Arc<AppState>, idx: usize) {
     let limits = || TurnLimits::read(state.cfg.queue_config.as_deref());
     let batch_budget = state.models[idx].embed_batch.max(1) as usize;
     loop {
+        // (before the card is asked for: another model's request may take it meanwhile)
+        state.embeds.gather(idx, batch_budget);
         let since = state.embeds.oldest(idx).unwrap_or_else(Instant::now);
         let Some(turn) = state.turns.acquire_from_unless(
             idx,
@@ -302,6 +342,7 @@ pub(super) fn drive_embeddings(state: Arc<AppState>, idx: usize) {
         drop(turn);
         state.publish_engine_event();
 
+        state.embeds.answered(idx, jobs.len());
         match res {
             Ok(report) => {
                 let mut iter = report.embeddings.into_iter();
@@ -734,6 +775,53 @@ mod tests {
     }
 
     #[test]
+    fn a_request_waits_for_the_clients_just_answered_and_not_for_long() {
+        let hub = EmbedHub::new(2);
+        let mut kept = vec![];
+        let mut submit = |tokens: usize| {
+            let (job, rx) = mk_job(tokens, EmbedOpts::default());
+            hub.submit(0, job);
+            kept.push(rx);
+        };
+        let waits = |idx: usize| {
+            let t = Instant::now();
+            hub.gather(idx, 512);
+            t.elapsed()
+        };
+        let noted = |idx: usize| hub.mu.lock().unwrap()[idx].back;
+        // one client alone never waits, nor does another model; two that take turns do
+        hub.answered(0, 1);
+        assert!(noted(0).is_none());
+        submit(50);
+        hub.answered(0, 1);
+        assert!(noted(0).is_some_and(|(jobs, _)| jobs == 2));
+        hub.answered(0, 2);
+        assert!(noted(0).is_some_and(|(jobs, _)| jobs == 3) && noted(1).is_none());
+        // two of three are missing: the time runs out, once
+        assert!(waits(0) >= CLIENTS_RETURN - Duration::from_millis(1));
+        assert!(noted(0).is_none());
+        // all are back, or a tile is full: no wait, however far away the time is
+        let far = Instant::now() + Duration::from_secs(600);
+        submit(50);
+        submit(50);
+        hub.mu.lock().unwrap()[0].back = Some((3, far));
+        assert!(waits(0) < Duration::from_secs(60));
+        submit(400);
+        hub.mu.lock().unwrap()[0].back = Some((16, far));
+        assert!(waits(0) < Duration::from_secs(60));
+        // a request that comes ends the wait where it is the last one
+        hub.take_batch(0, 512);
+        hub.take_batch(0, 512);
+        hub.mu.lock().unwrap()[0].back = Some((1, far));
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| hub.gather(0, 512));
+            submit(50);
+            waiting.join().unwrap();
+        });
+        assert!(noted(0).is_none());
+    }
+
+    #[test]
     fn embed_hub_coalesces_matching_jobs_up_to_max_tokens_and_avoids_starvation() {
         let hub = EmbedHub::new(1);
         let default_opts = EmbedOpts::default();
@@ -744,7 +832,7 @@ mod tests {
 
         let (j1, _r1) = mk_job(200, default_opts.clone());
         let (j2, _r2) = mk_job(100, mrl_opts.clone());
-        let (j3, _r3) = mk_job(300, default_opts.clone());
+        let (j3, _r3) = mk_job(250, default_opts.clone());
         let (j4, _r4) = mk_job(400, default_opts);
 
         assert!(hub.submit(0, j1));
@@ -752,11 +840,11 @@ mod tests {
         assert!(!hub.submit(0, j3));
         assert!(!hub.submit(0, j4));
 
-        // First batch picks j1 (200) and coalesces j3 (300) = 500 <= 512, skipping mrl j2 and huge j4
+        // First batch picks j1 (200) and coalesces j3 (250), 256 rows each, skipping mrl j2 and huge j4
         let b1 = hub.take_batch(0, 512);
         assert_eq!(b1.len(), 2);
-        assert_eq!(b1[0].total_tokens(), 200);
-        assert_eq!(b1[1].total_tokens(), 300);
+        assert_eq!(b1[0].items[0].len(), 200);
+        assert_eq!(b1[1].items[0].len(), 250);
         assert!(!hub.end_if_empty(0));
 
         // Next batch starts with j2 (mrl_opts), preventing starvation
@@ -767,7 +855,7 @@ mod tests {
         // Final batch picks j4
         let b3 = hub.take_batch(0, 512);
         assert_eq!(b3.len(), 1);
-        assert_eq!(b3[0].total_tokens(), 400);
+        assert_eq!(b3[0].items[0].len(), 400);
         assert!(hub.end_if_empty(0));
     }
 

@@ -1,0 +1,171 @@
+//! Sets of states, each kept once.
+#![dialect(Rust)]
+use super::nfa::{Free, Nfa};
+use crate::grammar::{at, put, NONE};
+
+/// Lists of numbers, each kept once and numbered in the order in which they came.
+pub(crate) struct Lists {
+    pub(crate) data: Vec<u32>,
+    pub(crate) ends: Vec<usize>,
+    pub(crate) hashes: Vec<u32>,
+    /// The number of a list at the place that its hash gives, or behind it. At least half of them are free.
+    pub(crate) slots: Vec<u32>,
+}
+
+pub(crate) fn hash(list: &[u32]) -> u32 {
+    let mut h = 0u64;
+    for &v in list {
+        h = (h.rotate_left(5) ^ v as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    (h >> 32) as u32
+}
+
+impl Lists {
+    pub(crate) fn new() -> Self {
+        Self { data: Vec::new(), ends: Vec::new(), hashes: Vec::new(), slots: vec![NONE; 64] }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn list(&self, id: usize) -> &[u32] {
+        let end = if id < self.ends.len() { self.ends[id] } else { 0 };
+        let before = id.wrapping_sub(1);
+        let start = if before < self.ends.len() { self.ends[before] } else { 0 };
+        self.data.get(start..end).unwrap_or(&[])
+    }
+
+    /// The number of a list, `NONE` if it isn't there.
+    pub(crate) fn find(&self, list: &[u32], hash: u32) -> u32 {
+        let mask = self.slots.len().wrapping_sub(1);
+        let mut i = hash as usize & mask;
+        for _ in 0..self.slots.len() {
+            let id = at(&self.slots, i);
+            if id == NONE || at(&self.hashes, id as usize) == hash && self.list(id as usize) == list {
+                return id;
+            }
+            i = i.wrapping_add(1) & mask;
+        }
+        NONE
+    }
+
+    fn place(&mut self, id: u32, hash: u32) {
+        let mask = self.slots.len().wrapping_sub(1);
+        let mut i = hash as usize & mask;
+        for _ in 0..self.slots.len() {
+            if at(&self.slots, i) == NONE {
+                break;
+            }
+            i = i.wrapping_add(1) & mask;
+        }
+        put(&mut self.slots, i, id);
+    }
+
+    /// Adds a list that isn't there.
+    pub(crate) fn add(&mut self, list: &[u32], hash: u32) -> u32 {
+        let id = self.ends.len();
+        self.data.extend_from_slice(list);
+        self.ends.push(self.data.len());
+        self.hashes.push(hash);
+        if id.saturating_mul(2) >= self.slots.len() {
+            self.slots = vec![NONE; self.slots.len().saturating_mul(2)];
+            for i in 0..id {
+                self.place(i as u32, at(&self.hashes, i));
+            }
+        }
+        self.place(id as u32, hash);
+        id as u32
+    }
+
+    pub(crate) fn id(&mut self, list: &[u32]) -> u32 {
+        let h = hash(list);
+        let id = self.find(list, h);
+        if id == NONE { self.add(list, h) } else { id }
+    }
+}
+
+/// Sets of states, and what they lead to.
+pub(crate) struct Sets {
+    pub(crate) lists: Lists,
+    /// Of each set: the set with its free steps taken (`NONE`: not asked for yet), how many states that has, and
+    /// whether the last state of its pattern is among them.
+    pub(crate) closed: Vec<u32>,
+    /// The row of the automaton that was last charged for it.
+    pub(crate) charged: Vec<u32>,
+    /// Of each state: the last closure it was seen in.
+    pub(crate) seen: Vec<u32>,
+    pub(crate) turn: u32,
+    pub(crate) set: Vec<u32>,
+    pub(crate) stack: Vec<u32>,
+}
+
+impl Sets {
+    pub(crate) fn new(states: usize) -> Self {
+        Self { lists: Lists::new(), closed: Vec::new(), charged: Vec::new(), seen: vec![0; states], turn: 0, set: Vec::new(), stack: Vec::new() }
+    }
+
+    pub(crate) fn id(&mut self, set: &[u32]) -> u32 {
+        let id = self.lists.id(set);
+        if self.closed.len() < self.lists.len() {
+            self.closed.push(NONE);
+            self.charged.push(NONE);
+        }
+        id
+    }
+
+    /// The set `id` with every state that free steps lead to.
+    pub(crate) fn closure(&mut self, nfa: &Nfa, id: u32) -> u32 {
+        let known = at(&self.closed, id as usize);
+        if known != NONE {
+            return known;
+        }
+        self.turn = self.turn.wrapping_add(1);
+        let turn = self.turn;
+        self.set.clear();
+        self.set.extend_from_slice(self.lists.list(id as usize));
+        for &s in &self.set {
+            put(&mut self.seen, s as usize, turn);
+        }
+        self.stack.clear();
+        self.stack.extend_from_slice(&self.set);
+        while let Some(s) = self.stack.pop() {
+            let mut e = at(&nfa.free, s as usize) as usize;
+            while e < nfa.frees.len() {
+                let Free { to, next } = nfa.frees[e];
+                let i = to as usize;
+                if i < self.seen.len() && self.seen[i] != turn {
+                    self.seen[i] = turn;
+                    self.set.push(to);
+                    self.stack.push(to);
+                }
+                e = next as usize;
+            }
+        }
+        self.set.sort_unstable();
+        let set = std::mem::take(&mut self.set);
+        let closed = self.id(&set);
+        self.set = set;
+        put(&mut self.closed, id as usize, closed);
+        closed
+    }
+}
+
+/// Whether an ordered list holds `x`.
+pub(crate) fn has(list: &[u32], x: u32) -> bool {
+    let (mut from, mut to) = (0usize, list.len());
+    while from < to {
+        let middle = from.saturating_add(to.wrapping_sub(from) >> 1);
+        let v = at(list, middle);
+        if v == x {
+            return true;
+        }
+        if v < x {
+            from = middle.saturating_add(1);
+        } else {
+            to = middle;
+        }
+    }
+    false
+}

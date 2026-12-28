@@ -4,7 +4,7 @@
 Supports:
   1. `DSpineDraftHead` (`--arch dspine`): EAGLE-3-style multi-layer `[low, mid, high]` tap-fusion
      causal block drafter with `nl >= 1` Qwen3 layers and DSpine selected-prefix code bridge
-     (exact mathematical match to `gaudium/src/engine/dspine.rs`, `ds_bridge_gaudi2.c`, and
+     (exact mathematical match to `gaudium/src/engine/shared/drafts/dspine.rs`, `ds_bridge_gaudi2.c`, and
      `ds_tail_gaudi2.c`). Exports `config.json` + `model.safetensors` loadable directly by
      `gaudium --spec dspine --draft-model <dir>` (plus optional `fp8_143` cache via `fp8_export.py`).
   2. `MtpDraftHead` (`--arch mtp`): Single-layer MTP projection head matching
@@ -703,7 +703,7 @@ class DSpineDraftHead(nn.Module):
         }
 
     def export_state_dict_bf16(self) -> Dict[str, torch.Tensor]:
-        """Build exact BF16 + I64 Safetensors dict expected by `gaudium/src/engine/dspine.rs`."""
+        """Build exact BF16 + I64 Safetensors dict expected by `gaudium/src/engine/shared/drafts/dspine.rs`."""
         sd: Dict[str, torch.Tensor] = {}
         bf = lambda t: t.detach().to("cpu", dtype=torch.bfloat16).contiguous()
         sd["fc.weight"] = bf(self.fc.weight)

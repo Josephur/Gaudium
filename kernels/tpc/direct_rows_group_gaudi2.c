@@ -54,18 +54,31 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
 #else
     for (int t = 0; t < T; ++t) {
 #endif
+#pragma unroll
         for (int k = 0; k < 8; ++k) {
             const int id = ROUTE(k, t);
             bad |= (id < 0) | (id > 255);
         }
     }
-    for (int e = 0; e < 256; ++e) OPEN[e] = -1;
+#pragma unroll 8
+    for (int e = 0; e < 256; ++e) OPEN[e] = 0;
+#pragma unroll 8
     for (int s = 0; s < S; ++s) WORD[s] = 0;
 
-    // Row by row, route by route. Join the open slot of the expert, or
-    // open the next slot when it has none or its slot holds SLOT_ROWS rows.
+    // OPEN is the next position within the expert's current slot.
+    // A multiple of eight marks either an unseen expert or a full slot.
     int used = 0;
     for (int t = 0; t < T; ++t) {
+        int id[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+#if defined(DIRECT_GROUP_TRIM)
+            id[k] = t < active_T ? ROUTE(k, t) : 0;
+#else
+            id[k] = ROUTE(k, t);
+#endif
+        }
+#pragma unroll 8
         for (int k = 0; k < 8; ++k) {
             const int5 at = {k, t, 0, 0, 0};
             int p = -1;
@@ -74,19 +87,18 @@ void main(tensor rid, tensor pos, tensor compact_words, tensor scnt)
 #else
             if (!bad) {
 #endif
-                const int id = ROUTE(k, t);
-                int s = OPEN[id];
-                if (s < 0 || (WORD[s] >> 16) == SLOT_ROWS) {
-                    s = used++;
-                    OPEN[id] = s;
-                    WORD[s] = id;
-                }
-                p = s * SLOT_ROWS + (WORD[s] >> 16);
-                WORD[s] += 1 << 16;
+                const int e = id[k];
+                const int next = OPEN[e];
+                const int row = next & (SLOT_ROWS - 1);
+                p = row == 0 ? used * SLOT_ROWS : next;
+                used += row == 0;
+                OPEN[e] = p + 1;
+                WORD[p / SLOT_ROWS] = e | ((row + 1) << 16);
             }
             s_i32_st_g(gen_addr(at, pos), p);
         }
     }
+#pragma unroll 8
     for (int s = 0; s < S; ++s) {
         unsigned word = (unsigned)WORD[s];
         // One row of expert 0xffff: the firmware latches its table fault

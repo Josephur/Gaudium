@@ -21,6 +21,9 @@ test('traffic the card counted is called that, and modelled traffic is not', () 
   assert.match(m.title, /modelled from the graph, not measured/);
   // a window that also read another request's prompt has no traffic of one step
   assert.equal(hbmLine(counted({ gb_per_step: null }), true).text, '88% of 2.45 TB/s');
+  // a model on several cards: their sum, of what they can do together
+  const four = hbmLine(counted({ gbps: 4900, cards: 4 }), true);
+  assert.deepEqual([four.text, four.share], ['50% of 4 x 2.45 TB/s · 51.9 GB/step', 50]);
 });
 
 test('a missing number says why', () => {

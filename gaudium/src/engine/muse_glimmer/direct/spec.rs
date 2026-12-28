@@ -608,12 +608,11 @@ pub(super) fn upload_draft_weights(
     session: &mut DagSession,
     hbm: ResidentBuffer,
     layout: &ModelLayout,
-    draft_dir: &Path,
+    store: &SafetensorsStore,
 ) -> Result<DraftHost> {
     if !layout.draft.present {
         return Err("drafter layout not allocated (spec mode off)".into());
     }
-    let store = SafetensorsStore::open(draft_dir)?;
     let base = layout.base;
     let up =
         |session: &mut DagSession, span: g2cf_exec::arena::Span, bytes: &[u8]| -> Result<()> {
@@ -629,7 +628,7 @@ pub(super) fn upload_draft_weights(
         };
 
     let d = &layout.draft;
-    let fc_raw = require(&store, "fc.weight", &[u64::from(HIDDEN), u64::from(DG_FC_IN)])?;
+    let fc_raw = require(store, "fc.weight", &[u64::from(HIDDEN), u64::from(DG_FC_IN)])?;
     let fc_repacked = repack_fc_slabs(fc_raw, HIDDEN as usize, 5)?;
     up(session, d.fc, &fc_repacked)?;
     drop(fc_repacked);
@@ -637,12 +636,12 @@ pub(super) fn upload_draft_weights(
     up(
         session,
         d.hidden_norm,
-        require(&store, "hidden_norm.weight", &[u64::from(HIDDEN)])?,
+        require(store, "hidden_norm.weight", &[u64::from(HIDDEN)])?,
     )?;
     up(
         session,
         d.final_norm,
-        require(&store, "norm.weight", &[u64::from(HIDDEN)])?,
+        require(store, "norm.weight", &[u64::from(HIDDEN)])?,
     )?;
 
     for (l, dl) in d.layers.iter().enumerate() {
@@ -658,12 +657,12 @@ pub(super) fn upload_draft_weights(
             ("self_attn.q_norm.weight", dl.q_norm, &[u64::from(HEAD_DIM)][..]),
             ("self_attn.k_norm.weight", dl.k_norm, &[u64::from(HEAD_DIM)][..]),
         ] {
-            let bytes = require(&store, &format!("{p}{suffix}"), shape)?;
+            let bytes = require(store, &format!("{p}{suffix}"), shape)?;
             up(session, span, bytes)?;
         }
         let (attn_out_scale, mlp_out_scale) = if d.fp8 {
             let mut up_fp8 = |suffix: &str, span: g2cf_exec::arena::Span, shape: &[u64]| -> Result<i32> {
-                let raw = require(&store, &format!("{p}{suffix}"), shape)?;
+                let raw = require(store, &format!("{p}{suffix}"), shape)?;
                 let (w8, kb) = fp8_onescale::quantize_pow2(raw)?;
                 up(session, span, &w8)?;
                 Ok(kb)
@@ -685,7 +684,7 @@ pub(super) fn upload_draft_weights(
                 ("mlp.up_proj.weight", dl.mlp_up, &[u64::from(INTER), h][..]),
                 ("mlp.down_proj.weight", dl.mlp_down, &[h, u64::from(INTER)][..]),
             ] {
-                let bytes = require(&store, &format!("{p}{suffix}"), shape)?;
+                let bytes = require(store, &format!("{p}{suffix}"), shape)?;
                 up(session, span, bytes)?;
             }
             (1.0f32, 1.0f32)
@@ -697,7 +696,7 @@ pub(super) fn upload_draft_weights(
             ("attention_conv.kernel_projection.weight", dl.attn_conv_proj, attn_out_scale),
             ("mlp_conv.kernel_projection.weight", dl.mlp_conv_proj, mlp_out_scale),
         ] {
-            let raw = require(&store, &format!("{p}{suffix}"), &[u64::from(DG_KP), h])?;
+            let raw = require(store, &format!("{p}{suffix}"), &[u64::from(DG_KP), h])?;
             let trans = transpose_conv_proj_scaled(raw, DG_KP as usize, HIDDEN as usize, out_scale)?;
             up(session, span, &trans)?;
         }
@@ -715,14 +714,14 @@ pub(super) fn upload_draft_weights(
                 mlp_out_scale,
             ),
         ] {
-            let bytes = require(&store, &format!("{p}{suffix}"), &[2, 2, h])?;
+            let bytes = require(store, &format!("{p}{suffix}"), &[2, 2, h])?;
             up(session, in_span, &conv_base_side_scaled(bytes, 0, 1.0))?;
             up(session, out_span, &conv_base_side_scaled(bytes, 1, out_scale))?;
         }
     }
 
     let hp = require(
-        &store,
+        store,
         "candidate_selector.hidden_projection.weight",
         &[u64::from(SELECTOR_RANK), u64::from(HIDDEN)],
     )?;
@@ -731,14 +730,14 @@ pub(super) fn upload_draft_weights(
     drop(hp_t);
 
     let pred = require(
-        &store,
+        store,
         "candidate_selector.predecessor_codebook",
         &[VOCAB as u64, u64::from(SELECTOR_RANK)],
     )?;
     up(session, d.select_w.pred, pred)?;
 
     let succ = require(
-        &store,
+        store,
         "candidate_selector.successor_codebook",
         &[VOCAB as u64, u64::from(SELECTOR_RANK)],
     )?;

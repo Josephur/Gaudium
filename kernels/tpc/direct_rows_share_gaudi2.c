@@ -48,9 +48,31 @@ void main(tensor rid, tensor hist)
 void main(tensor hist, tensor before)
 {
     const int E = get_dim_size(hist, 0), G = get_dim_size(hist, 1);
+    // Two independent columns keep the prefix chains in flight together.
+    if (E == 128 || E == 256) {
+        for (int c = 0; c < E; c += 128) {
+            int5 a = {c, 0, 0, 0, 0}, b = {c + 64, 0, 0, 0, 0};
+            int64 x = 0, y = 0;
+#pragma unroll 8
+            for (int g = 0; g < G; ++g) {
+                const int64 m = v_i32_ld_tnsr_b(a, hist);
+                const int64 n = v_i32_ld_tnsr_b(b, hist);
+                v_i32_st_tnsr(a, before, x);
+                v_i32_st_tnsr(b, before, y);
+                x += m;
+                y += n;
+                a[1] += 1;
+                b[1] += 1;
+            }
+            v_i32_st_tnsr(a, before, x);
+            v_i32_st_tnsr(b, before, y);
+        }
+        return;
+    }
     for (int c = 0; c < E; c += 64) {
         int5 at = {c, 0, 0, 0, 0};
         int64 sum = 0;
+#pragma unroll 8
         for (int g = 0; g < G; ++g) {
             const int64 n = v_i32_ld_tnsr_b(at, hist);
             v_i32_st_tnsr(at, before, sum);

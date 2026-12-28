@@ -1,0 +1,53 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Media ⦃this_target : ThisTarget⦄ where
+from Rattle.gaudium_rt.crate.given use
+    media-gif-gr_gif_delays-given, media-pdf_lex-gr_pdf_leaves-given, media-pdf_lex-hex_string-given,
+    media-pdf_lex-literal_string-given, media-pdf_lex-name-given, media-pdf_lex-skip_ws-given,
+    media-pdf_lex-word-given, media-wav-gr_wav-given, media-webp-impl-Parser-a-extended_file-given
+from RattleGenerated.Prelude use length, ◌≡◌, ◌≤◌, ◌⊎◌
+
+abbrev pub media-wav-gr_wav {𝓁} : media-wav-gr_wav-given {𝓁, _}
+media-wav-gr_wav = record {
+  loop-at = λ now. (now.data ≤ now.end) × (now.end ≤ length now.b.now);
+}
+
+abbrev pub media-webp-impl-Parser-a-extended_file {𝓁} : media-webp-impl-Parser-a-extended_file-given {𝓁, _}
+media-webp-impl-Parser-a-extended_file = record {
+  loop-c = λ now. now.self.old.pos ≤ length now.self.old.d.now;
+}
+
+abbrev pub media-pdf_lex-skip_ws {𝓁} : media-pdf_lex-skip_ws-given {𝓁, _}
+media-pdf_lex-skip_ws = record {
+  loop-pos = λ now. (now.from ≤ now.pos) × ((now.pos ≤ length now.d.now) ⊎ (now.pos ≡ now.from));
+  loop-pos-then-c-eq37 = λ now. (now.from ≤ now.pos) × ((now.pos ≤ length now.d.now) ⊎ (now.pos ≡ now.from));
+}
+
+abbrev pub media-pdf_lex-word {𝓁} : media-pdf_lex-word-given {𝓁, _}
+media-pdf_lex-word = record {
+  loop-end = λ now. (now.from ≤ now.end) × ((now.end ≤ length now.d.now) ⊎ (now.end ≡ now.from));
+}
+
+abbrev pub media-pdf_lex-name {𝓁} : media-pdf_lex-name-given {𝓁, _}
+media-pdf_lex-name = record {
+  loop-pos = λ now. (now.from ≤ now.pos) × ((now.pos ≤ length now.d.now) ⊎ (now.pos ≡ now.from));
+}
+
+abbrev pub media-pdf_lex-hex_string {𝓁} : media-pdf_lex-hex_string-given {𝓁, _}
+media-pdf_lex-hex_string = record {
+  loop-pos = λ now. (now.from ≤ now.pos) × ((now.pos ≤ length now.d.now) ⊎ (now.pos ≡ now.from));
+}
+
+abbrev pub media-pdf_lex-literal_string {𝓁} : media-pdf_lex-literal_string-given {𝓁, _}
+media-pdf_lex-literal_string = record {
+  loop-pos = λ now. (now.from ≤ now.pos) × ((now.pos ≤ length now.d.now) ⊎ (now.pos ≡ now.from));
+}
+
+abbrev pub media-pdf_lex-gr_pdf_leaves {𝓁} : media-pdf_lex-gr_pdf_leaves-given {𝓁, _}
+media-pdf_lex-gr_pdf_leaves = record {
+  loop-count = λ now. (now.count ≤ length now.leaves.old) × (length now.leaves.old ≡ length now.args.leaves.old);
+}
+
+abbrev pub media-gif-gr_gif_delays {𝓁} : media-gif-gr_gif_delays-given {𝓁, _}
+media-gif-gr_gif_delays = record {
+  loop-count = λ now. (now.count ≤ length now.delays.old) × (length now.delays.old ≡ length now.args.delays.old);
+}

@@ -57,9 +57,14 @@ Gemma 4 12B with FP8 matrices on its Direct engine misses the bar on this suite'
 perplexity ratio there is 1.099, against at most 1.03. A second test, texts framed as replies in the
 chat template, was chosen after that result, because a chat model is used in that form and the plain
 texts are far from it. There the ratio is 1.005
-([measurements](measurements/gemma4-direct-fp8/README.md)). BF16 stays the default. The tool still
-reports the plain-text miss as a failure. E2B and E4B meet every bar, 1.001 and 1.011 on the plain
-texts ([measurements](measurements/gemma4-direct-fp8-e/README.md)). **BF16 weights are recommended on 12B**, and an FP8 load of it says so.
+([measurements](measurements/gemma4-direct-fp8/README.md)). The tool still reports the plain-text miss as
+a failure. **On 12B, BF16 stays the default and is recommended for plain text**, that is, text outside a
+conversation in its chat template; an FP8 load says so. For the chat and task use that was tested, FP8 is
+an option for speed: a ratio of 1.005 on framed replies, 99.72 % of BF16's score on 1,910
+published tasks (95 % range 99.01–100.44), and 12.80 → 8.24 ms a step without drafts, 218.6 → 320.5
+tok/s with its assistant ([measurements](measurements/fp8-tasks/README.md)). Neither result covers the
+other kind of text. E2B and E4B meet every bar, 1.001 and 1.011 on the plain
+texts ([measurements](measurements/gemma4-direct-fp8-e/README.md)).
 
 Gemma 4 31B on its Direct engine was judged with `--long-rows` (below): 3,200 tokens a column behind
 eight prompts, in its chat template, against BF16 weights and BF16 K/V. The numbers are perplexity
@@ -77,20 +82,10 @@ activation table `gaudium --fp8-calibrate ... --g4-direct <H6>` writes (`--fp8-a
 config sets `"one_load"`: each variant loads once and runs all three parts in that process, at the
 context the needles need.
 
-FP8 on tasks (`tools/quality/bar.py`, 2,678 questions, temperature 0, thinking off, 16 lanes, no drafter),
-Gemma 4 E4B in BF16, converted to FP8 here, and as its publisher's FP8 file:
-
-| Right answers | BF16 | Converted to FP8 | Publisher's FP8 file |
-|---|---:|---:|---:|
-| GSM8K, HumanEval, MBPP (1,910) | 89.32 % | 89.01 % | 88.95 % |
-| Share of BF16's score (95 % range) | 100 % | 99.65 % (98.80–100.49) | 99.59 % (98.61–100.57) |
-| Generated math, JSON, tool calls (720) | 551 | 551 | 547 |
-| Passkeys (48) | 48 | 48 | 48 |
-
-Both shares lie above 99 %, but the range of each still reaches below it. Against the publisher's file the
-converted one keeps 100.06 % (99.05–101.07). The generated sets of the publisher's file ran with scales
-measured from the file itself (8 lanes); its other rows used the BF16 model's table, with which it got 360 of
-the 480 math and JSON answers, against 355.
+FP8 on tasks and in speed, every family against BF16 and against the published FP8 files:
+[measurements](measurements/fp8-tasks/README.md), with what they do not decide.
+`tools/quality/bar.py` asks 1,910 published questions and sets of its own, grades the replies and compares
+two loads question by question.
 
 Its `"framed"` texts run in the same process. Each is teacher-forced as the model's reply to a request
 in its chat template, thinking off. They are scored on the pooled perplexity ratio (bar 1.03) and on

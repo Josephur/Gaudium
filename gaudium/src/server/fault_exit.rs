@@ -21,7 +21,7 @@ const LIMIT: Duration = Duration::from_secs(60);
 const REST: Duration = Duration::from_secs(10);
 /// What every stop has beyond its limit once no worker is left to wait for: it leaves the queue of the card
 /// and sends the last replies. The service manager gives at least 30 s.
-const TAIL: Duration = Duration::from_secs(20);
+pub(super) const TAIL: Duration = Duration::from_secs(20);
 /// What the ordinary way has beyond the limit, to save what it keeps and to say itself that the worker is
 /// still there.
 const SLACK: Duration = Duration::from_secs(5);
@@ -40,7 +40,28 @@ static LEFT: AtomicBool = AtomicBool::new(false);
 /// start the next server beside it.
 // TODO(rusty-bends-overhaul): no exit code asks for a new server beside a living worker.
 pub fn end_code(failed: bool) -> i32 {
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    if crate::panic_guard::hit().is_some() {
+        behind_a_panic(Restarts::across_starts());
+    }
     code_of(direct_left::who_is_here().is_some(), LEFT.load(Ordering::Acquire), failed)
+}
+
+/// A panic in Rattle ends this server. A service manager may start it again as long as that is counted together with
+/// the card faults: the input that caused the panic may come again with the next start.
+// TODO(rusty-bends-overhaul): behind a panic no code asks for a new server that is not noted on disk, and none past
+// TIMES within WINDOW.
+#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+fn behind_a_panic(kept: Option<Restarts>) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| match kept.map(|k| k.note()) {
+        Some(Ok(n)) => tell(format_args!("[server] a panic in Rattle ends this server; it may be started again (reload or restart {n} of at most {TIMES} within {} minutes)", WINDOW.as_secs() / 60)),
+        no => {
+            let why = no.and_then(Result::err).unwrap_or_else(|| "nothing counts how often (--exit-on-card-fault is not set)".into());
+            tell(format_args!("[server] a panic in Rattle ends this server; it must not be started again by itself: {why}"));
+            crate::panic_guard::stay_down();
+        }
+    });
 }
 
 fn code_of(worker: bool, behind_a_fault: bool, failed: bool) -> i32 {
@@ -320,6 +341,8 @@ fn end_now(code: i32) -> ! {
     extern "C" {
         fn _exit(code: i32) -> !;
     }
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    let code = crate::panic_guard::before_the_end(code);
     // SAFETY: `_exit` takes a plain number and never returns.
     unsafe { _exit(code) }
 }

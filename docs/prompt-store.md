@@ -45,8 +45,10 @@ Text prompts of:
 - **Direct Qwen4**, one or several lanes, with or without a drafter, at any context. Positions are
   64 rows apart, or 32 or 8 on a load whose widest prompt tile is that, and 128 with several lanes.
 - **Direct Inkling 2**, one or several lanes, at any context. Positions are a widest prompt tile apart.
+- **Direct NemoChonk**, one or several lanes. A position ends on a whole prompt tile, typically
+  1,024 rows. See the [pipeline requirements](#direct-nemochonk) below.
 
-A file holds the same bytes whatever load wrote it. A prompt saved with one lane comes back into a
+For the other families, a file holds the same bytes whatever load wrote it. A prompt saved with one lane comes back into a
 load with several and the other way round, with any context that holds it. Qwen4 is the exception:
 several lanes keep less state behind a prompt than one lane does, so a file comes back into any number
 of lanes from two on, or into one lane, but not from one of these to the other.
@@ -55,6 +57,69 @@ The load keeps a prompt position on the card for it (`--prefix-cache`); a contex
 room for one runs without saved prompts, and the log says so. Any other engine refuses the options when it is served alone; beside other
 models it is served without them, and `/props` lists them as off. The file format is shared code,
 and a new model family gets its files from the description of its state ([a new model family](prefix-park.md#a-new-model-family)).
+
+## Direct NemoChonk
+
+The pipeline can save text checkpoints across all stages. Each key covers the checkpoint,
+resolved target and drafter formats, kernels, K/V and indexer formats, context, tile and step
+widths, ordered stage partition and snapshot version. `--prompt-store-any-build` only relaxes the
+build check.
+
+Admission selects the longest available exact prefix across the lane, shared RAM and disk,
+in that order on ties. At least one input token must remain for live logits. A new file stores
+only the IDs of the rows it covers. The last stage primes the next shifted token from the
+incoming request, so a new question can start immediately after a saved document. Version 3
+uses a new key. Older NemoChonk files cannot be reused, even with the build check relaxed.
+
+RAM and disk share a manifest containing the prefix digest, shifted position, snapshot epoch,
+row bytes and the ordered byte count for each rank. The coordinator checks the epoch, rank
+and frame sequence on each reply. The RAM entry becomes readable after the final rank
+confirms its bytes. The disk writer publishes one checksummed file for the entire pipeline.
+On cancellation or failure, incomplete captures are discarded. A worker failure closes the
+cluster and invalidates its lane checkpoints.
+
+`GAUDIUM_NEMO_PREFIX_CHECKPOINTS=1` requests one additional checkpoint halfway to the last
+reusable whole tile, rounded down to a tile boundary. The default is 0. A disk save at an
+explicit row uses that row as the upper bound. With RAM alone the switch also aligns the
+later checkpoint to a full tile. These saves use the existing lane checkpoint slots, shared
+RAM budget and two outstanding file writes. Under pressure a checkpoint may be skipped or
+evicted. Requests with `cache_prompt=false` bypass reuse and capture.
+
+Each worker reports the expected byte count before a file import. A verified snapshot can
+stay in RAM for later requests if the configured cache admits it. When a longer file competes
+with a shorter RAM hit, the engine streams the file and keeps the RAM entry available as a
+fallback. If validation fails, admission tries a shorter prefix. A partial upload must be
+overwritten on all stages or the lane is reset before prefill.
+
+With RAM caching off, restores stream through one checksum block and two 4 MiB host windows.
+The copy thread reads ahead while the worker uploads the preceding frame. Small copies and
+hosts that cannot lock both windows use serial transfer. Each block passes its checksum before
+upload. Admission still waits for its own restore.
+
+With `--prompt-save`, a background writer accepts at most two outstanding saves per pipeline,
+including the active write. A full queue skips new saves. With RAM caching off, each save uses
+two reusable 4 MiB windows. The scheduler fills them one frame per retiring lane per turn.
+It tries to lock both windows and uses ordinary pages if the host refuses. The writer assembles
+one checksum block at a time. The snapshot can be larger than host RAM. Leave room for the
+windows, transfer buffers, checksum block and prompt IDs.
+
+A new request can reclaim a lane before capture finishes. The writer discards the incomplete
+file. With RAM caching on, workers fill the admitted RAM image directly. An outstanding write
+holds an immutable read pin on that image. Later requests can reuse it during the flush, and
+the cache can evict it again after the last reader finishes. Writeback needs one checksum
+block and prompt metadata alongside the image. Cancellation stops either kind of save.
+Shutdown drains accepted writes before returning. A stalled filesystem can delay shutdown.
+
+For a resident pipeline with a host tier, `/props` and `/gaudium/observatory` expose the
+same `prefix_cache` counters. `hits_local`, `hits_ram` and `hits_disk` count the winning
+source since load. Promotion counts as a disk hit. `restore_ms` sums successful host imports.
+`ram_bytes` and `evictions` describe the shared RAM store. `disk_bytes` and `disk_entries`
+sample the prompt directory at load and after writeback. `prefix_tree_entries` counts RAM
+entries when enabled, otherwise disk entries. `queue_depth` includes the active write and
+`rollbacks` counts aborted captures, uploads and failed writes.
+
+The runtime reports writeback depth, dropped writes, flush time and streaming restore GB/s.
+The following sections describe the other families' scheduling and drive speed rules.
 
 ## When a prompt is saved
 

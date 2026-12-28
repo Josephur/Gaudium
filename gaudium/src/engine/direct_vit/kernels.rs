@@ -31,8 +31,11 @@ pub(super) const SOFTMAX: usize = 1;
 pub(super) const JOIN: usize = 2;
 pub(super) const RESIDUAL: usize = 3;
 pub(super) const GELU: usize = 4;
+pub(super) const ADAPTER_ACT: usize = 5;
 /// Most keys of a row whose exponentials `vit_softmax` holds in its local memory.
 const MAX_KEYS: u32 = 8192;
+/// Most keys of a row `vit_softmax_wide` handles (streams past 8,192 keys).
+const MAX_KEYS_WIDE: u32 = 16384;
 
 /// Values of a layer's table of bounds, pairs of a low and a high one ([`Tower::clips`]).
 pub(super) const BOUNDS: u32 = 64;
@@ -43,8 +46,17 @@ pub(super) fn table(t: &Tower) -> &'static [TableKernel] {
         (Form::PreNorm, _) => &KERNELS,
         (Form::Sandwich, false) => &SANDWICH,
         (Form::Sandwich, true) => &CLIPPED,
+        (Form::PreRmsSwiGlu, _) => &PRE_RMS_SWIGLU,
     }
 }
+
+const HEADS_KERNEL: TableKernel = TableKernel {
+    file: "vit_heads_gaudi2.o",
+    pin: pin("a52539f072f85d66e6127e7ada6b1aa5657de4a39fdaa1da5426b1d694ffc5aa09ff5fe20a150c400a7b8f83ae97c6e7"),
+    operands: &[Input(F32), Input(F32), Input(F32), Output(Bf16)],
+    scalars: 2,
+    validate: heads,
+};
 
 const SOFTMAX_KERNEL: TableKernel = TableKernel {
     file: "vit_softmax_gaudi2.o",
@@ -56,7 +68,7 @@ const SOFTMAX_KERNEL: TableKernel = TableKernel {
 
 const JOIN_KERNEL: TableKernel = TableKernel {
     file: "vit_join_gaudi2.o",
-    pin: pin("5e2944e3e913afa2e85a313a38bfe515cb1f8709b1d429d00805e864b40d28cb9be2e90377420fd933fd96882c6853a8"),
+    pin: pin("c8d6a6bf551da1f56e329d8df37582978fecf0561b7f264c0ef64bba6c15f04f84fdf999e60167405491c9d8cb4f17d8"),
     operands: &[Input(F32), Output(Bf16)],
     scalars: 0,
     validate: join,
@@ -65,7 +77,7 @@ const JOIN_KERNEL: TableKernel = TableKernel {
 static SANDWICH: [TableKernel; 5] = [
     TableKernel {
         file: "vit_normheads_gaudi2.o",
-        pin: pin("e2cd14b83be59be5e7c0b3a57ec50f6a876573b81f66406a8525bdb0b99638166f98d798e15ab644be94dbb62c1d5421"),
+        pin: pin("b1ec58f070621f701e65c5708485add05487d5484bf340bf935e2bdce4340f8b6ea2cc83663bdf1dd1fdf4f414973d98"),
         operands: &[Input(F32), Input(F32), Input(F32), Output(Bf16)],
         scalars: 3,
         validate: normheads,
@@ -74,14 +86,14 @@ static SANDWICH: [TableKernel; 5] = [
     JOIN_KERNEL,
     TableKernel {
         file: "vit_sandwich_gaudi2.o",
-        pin: pin("5852c6e6775fe765f20c2f5e4ae21a7016310970147b387ee6989b7c86e2697e85dc78eb540aa176ccae2c024d84b608"),
+        pin: pin("1f65d631a6dda2006845c7b2c1cf74d4b081cd731199a15ca7b3f3e7f9b5b8d75e0ba47b598cb23524f81c6ae6f799f8"),
         operands: &[Input(F32), Input(F32), Input(F32), Input(F32), Output(F32), Output(Bf16)],
         scalars: 2,
         validate: sandwich,
     },
     TableKernel {
         file: "vit_gated_gelu_gaudi2.o",
-        pin: pin("d9971be510bfdc6f5f52624bbdabb2a5079293cbc36f4d92da004a7e5f5743374afce9b72b43b4f91e2632ec04204d7b"),
+        pin: pin("60ec3a29385dfbce1da65e8ed71bf0027b510b95cd12d743e3a5339b69916cb86f8459ffd2b13a9087719849cecacbcb"),
         operands: &[Input(F32), Input(F32), Output(Bf16)],
         scalars: 0,
         validate: gated_gelu,
@@ -93,7 +105,7 @@ static SANDWICH: [TableKernel; 5] = [
 static CLIPPED: [TableKernel; 5] = [
     TableKernel {
         file: "vit_normheads_clip_gaudi2.o",
-        pin: pin("031cfead7f525602fd276e9e4bacded014d3d33167dae6dbb71fa3ab653a0dc2f135d515048f2e89ea3defa5c2310446"),
+        pin: pin("055dcdf5861c0a23a7d67cb5da292d45085b16c4b6037b667d06c61fd9161c7cc66a97a661b5b33529108028fee5a6f4"),
         operands: &[Input(F32), Input(F32), Input(F32), Input(F32), Output(Bf16)],
         scalars: 4,
         validate: |t, s, sp| clipped(normheads, 3, 1, t, s, sp),
@@ -101,40 +113,67 @@ static CLIPPED: [TableKernel; 5] = [
     SOFTMAX_KERNEL,
     TableKernel {
         file: "vit_join_clip_gaudi2.o",
-        pin: pin("b63584a78a0a6af80e828499295c17b531067ad8d8a02bd515d2010a6ea5daf4d5af3bc83405034fd6ce71d9fbc2b6d1"),
+        pin: pin("7251a4794af37115d3846bda7bd35bb43697448e7b2a92f31869ee072a39e0e4e5766ebebb8ffa894be065317bb7dcea"),
         operands: &[Input(F32), Input(F32), Output(Bf16)],
         scalars: 1,
         validate: |t, s, sp| clipped(join, 1, 1, t, s, sp),
     },
     TableKernel {
         file: "vit_sandwich_clip_gaudi2.o",
-        pin: pin("91d13f1e6dd4583845fe50b7eb98b42265d6958d1d18e323329acf1de98890563f4897c957d1acdd05008e9b7b9ff06c"),
+        pin: pin("007ac5bf0480b3b1e6665a110f16f42c1453a6473eb63ba6599142cfd1598f2a301777549b05bd13bc20e7eb7348c0ec"),
         operands: &[Input(F32), Input(F32), Input(F32), Input(F32), Input(F32), Output(F32), Output(Bf16)],
         scalars: 3,
         validate: |t, s, sp| clipped(sandwich, 4, 2, t, s, sp),
     },
     TableKernel {
         file: "vit_gated_gelu_clip_gaudi2.o",
-        pin: pin("85ef2e635507d05ea7784dd0ed40d5bcaa602fdc18ca9295d2f46217aef662ddb7427df5cdbb9c6ec2a4192050537e01"),
+        pin: pin("4f835ec3fd0922f158d1e4e80d7a30e6a9ac8cc116eec7f98d403536ed1143c630e1b637c509aa1823c758a83d66a3e0"),
         operands: &[Input(F32), Input(F32), Input(F32), Output(Bf16)],
         scalars: 1,
         validate: |t, s, sp| clipped(gated_gelu, 2, 3, t, s, sp),
     },
 ];
 
-static KERNELS: [TableKernel; 5] = [
+static PRE_RMS_SWIGLU: [TableKernel; 6] = [
+    HEADS_KERNEL,
     TableKernel {
-        file: "vit_heads_gaudi2.o",
-        pin: pin("e05e3f3ea12b15262ec294ec65009f47c99e7b2cd2557f766e79b69b9839344447f560eac96629eb5e22a908fa30e95a"),
-        operands: &[Input(F32), Input(F32), Input(F32), Output(Bf16)],
-        scalars: 2,
-        validate: heads,
+        file: "vit_softmax_wide_gaudi2.o",
+        pin: pin("ef5227370a3f257faa876706a4ec57b78d864c71e71f206089698836cb4dc56f84b964228cb736ed35a34552a8f56a1a"),
+        operands: &[Input(F32), Input(I32), Output(Bf16)],
+        scalars: 0,
+        validate: softmax_wide,
     },
+    JOIN_KERNEL,
+    TableKernel {
+        file: "vit_rms_residual_gaudi2.o",
+        pin: pin("fa5aefd2f27ef51c6b766575fd2d2b13af5ffcc8a82d25e0ef7efc58cdc2f06ebc04f55b7a9e538f268855669dc4214f"),
+        operands: &[Input(F32), Input(F32), Input(F32), Output(F32), Output(Bf16)],
+        scalars: 2,
+        validate: rms_residual,
+    },
+    TableKernel {
+        file: "vit_gated_silu_gaudi2.o",
+        pin: pin("c6d961dad4017a13c02fc05698e465ed2fb610b9c1d8da464784d0ae8364cfaefc578696f470835e7752160451ae5767"),
+        operands: &[Input(F32), Input(F32), Output(Bf16)],
+        scalars: 0,
+        validate: gated_gelu,
+    },
+    TableKernel {
+        file: "vit_adapter_act_gaudi2.o",
+        pin: pin("e86b51777329da22d4f9a09b294898967f529ee95a4e1d5a70748821772f1a9539c97f067f32030cf07c15958fb2b998"),
+        operands: &[Input(F32), Input(F32), Output(Bf16)],
+        scalars: 2,
+        validate: adapter_act,
+    },
+];
+
+static KERNELS: [TableKernel; 5] = [
+    HEADS_KERNEL,
     SOFTMAX_KERNEL,
     JOIN_KERNEL,
     TableKernel {
         file: "vit_residual_gaudi2.o",
-        pin: pin("542c57fb4168c989e6ea997f31084b5c185c09d2e5b18097860a95e6d996a727bf451f6cff2a0527b50fe57706b5c8d1"),
+        pin: pin("54227ce4a3f537b6d76331a29bef9dd29049d0f63576df2cbe9847beaa63c61f742e69d393a1e49d2375247625e13db9"),
         operands: &[
             Input(F32),
             Input(F32),
@@ -199,6 +238,31 @@ fn softmax(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> 
     let [k, r, ..] = t.first().ok_or(PacketError::Job)?.size;
     check(lanes(k) && k <= MAX_KEYS && s.is_empty())?;
     exact(t, &[(F32, &[k, r]), (I32, &[2, r]), (Bf16, &[k, r])], 1, [r, 1], sp)
+}
+
+// TODO(rusty-bends-overhaul): vit_softmax_wide writes every lane of p {K, R}; it reads s {K, R}
+// only inside each row's range [lo, hi) <= K <= MAX_KEYS_WIDE, holding up to 16,384 exponentials
+// in 64 KiB of the 80 KiB Large VLM (zero SFU LUTs).
+fn softmax_wide(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
+    let [k, r, ..] = t.first().ok_or(PacketError::Job)?.size;
+    check(lanes(k) && k <= MAX_KEYS_WIDE && s.is_empty())?;
+    exact(t, &[(F32, &[k, r]), (I32, &[2, r]), (Bf16, &[k, r])], 1, [r, 1], sp)
+}
+
+// TODO(rusty-bends-overhaul): vit_rms_residual holds one row of C <= MAX_WIDTH channels in local
+// memory (40 vectors) and touches only its row of x, xo, g2, and its two of h and y (with rows=0
+// one row of y).
+fn rms_residual(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
+    stream(t, s, 1, sp)
+}
+
+// TODO(rusty-bends-overhaul): vit_adapter_act maps every vector of y {F, N} (or sums of rows n and
+// N+n of y {F, 2N}) with mode 0 (identity cast), 1 (GELU_TANH) or 2 (GELU_ERF) to o.
+fn adapter_act(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
+    let [f, all, ..] = t.first().ok_or(PacketError::Job)?.size;
+    check(lanes(f) && s.len() == 2 && s[1] <= 2 && (s[0] == 0 || 2 * u64::from(s[0]) == u64::from(all)))?;
+    let n = if s[0] == 0 { all } else { s[0] };
+    exact(t, &[(F32, &[f, all]), (F32, &[f]), (Bf16, &[f, all])], 1, [f / LANES, n], sp)
 }
 
 // TODO(rusty-bends-overhaul): vit_join reads every pair of vectors of a {128, N, H} once and writes

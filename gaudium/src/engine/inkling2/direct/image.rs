@@ -11,7 +11,7 @@ use crate::engine::direct_image::{image_ids, image_runs, ImageLimits};
 use crate::engine::direct_vit::{room::Loan, rows::{par_rows, wide}, AdapterWeights, DirectVit, Form, Hold, LayerWeights, Norm, Patches, Projection, Tower, Workspace};
 use crate::engine::inkling2::vision::{interp_taps, inv_freq, rope_positions, rope_row, vision_spec, IkvDims, StTower, TowerSource};
 use crate::engine::lane_media::{Fault, LaneEncoder, LaneImages, LaneInputs};
-use crate::engine::qwen3::prefix_cache::ImageId;
+use crate::engine::shared::prefix_cache::ImageId;
 use crate::engine::EngineConfig;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::safetensors::SafetensorsStore;
@@ -241,6 +241,7 @@ fn layer(src: &dyn TowerSource, d: &IkvDims, i: usize) -> Reply<LayerWeights> {
         norm2: norm("ln_2")?,
         up: dense("mlp.c_fc", [d.inter, d.hid])?,
         down: scaled(dense("mlp.c_proj", [d.hid, d.inter])?, &src.f32s(&at("ls_2.gamma"), d.hid)?)?,
+        gate: None,
         sandwich: None,
     })
 }
@@ -520,7 +521,7 @@ pub(crate) mod tests {
     #[test]
     fn no_chat_goes_on_from_rows_of_another_picture_or_another_dose() {
         use crate::engine::direct_steer::{fixed_dose_mark, tests::dummy_plan};
-        use crate::engine::qwen3::prefix_cache::{shared_rows, PrefixCache};
+        use crate::engine::shared::prefix_cache::{shared_rows, PrefixCache};
         let mut cfg = EngineConfig::new("m".into(), "k".into());
         cfg.vision_max_patches = 4096;
         let mut p = Pictures::new(&cfg, 1, spec());

@@ -25,11 +25,13 @@ use crate::core::qwen4::{
 use crate::engine::direct_gdn;
 use crate::engine::mme_moe::DirectGrouped;
 use crate::engine::moe::{append_moe_sublayer_with, MOE_GROUP_ROWS};
-use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
-use crate::engine::qwen3::spec::dspine::{cat_slot_cols, packed_rows, split_slot_cols, StepSlot};
-use crate::engine::qwen3::{add_linear_bf16_interm, KV_CHUNK};
-use crate::engine::qwen3::lanes_rt::slot_pfx;
-use crate::engine::qwen3::spec::replay as spec_replay;
+use crate::engine::shared::drafts::dflash2;
+use crate::engine::shared::drafts::dflash2::DFlash2Cfg;
+use crate::engine::shared::drafts::dspine::{cat_slot_cols, packed_rows, split_slot_cols, StepSlot};
+use crate::engine::shared::wave_graph::add_linear_bf16_interm;
+use crate::engine::shared::kv::KV_CHUNK;
+use crate::engine::shared::wave_names::slot_pfx;
+use crate::engine::shared::wave_names as spec_replay;
 use crate::engine::sampler::{append_sampler_as, SamplerAt, SAMPLER_ELFS};
 use crate::model_spec::ModelSpec;
 use crate::synapse::ffi::SynDataType;
@@ -54,7 +56,7 @@ pub const PLE_CONV_DILATION: u64 = 3;
 /// RMSNorm epsilon `gaudium_hc_norm` and `gaudium_hc_comb_norm` are built with.
 pub const HC_NORM_EPS: f64 = 1e-6;
 /// Chunk width (rows) of the MME GDN prefill recurrence.
-pub const Q4_GDN_CHUNK: u64 = crate::engine::qwen3::prefill::GDN_CHUNK;
+pub const Q4_GDN_CHUNK: u64 = crate::engine::shared::kv::GDN_CHUNK;
 /// Maximum active KV chunks (× 4096 tokens = 16,384) handled by chunked masked QSA prefill
 /// before switching to gathered sparse QSA.
 pub const Q4_QSA_CHUNKED_MAX_CHUNKS: u64 = 4;
@@ -1173,7 +1175,7 @@ fn append_q4_gdn_slots_cal_mode(
             &[s0],
             &u32_params(&[0u32]),
         );
-        let (x_all, s_last) = crate::engine::qwen3::prefill::append_chunk_core(
+        let (x_all, s_last) = crate::engine::shared::gdn_prefill::append_chunk_core(
             gb, &ssp, c, nchk, hv, s0, q, k, v, gate,
         );
         gb.add_node(

@@ -106,6 +106,8 @@ class Client:
         self.headers = {"Content-Type": "application/json", **({"Authorization": "Bearer " + key} if key else {})}
         self.methods, self.drafter, self.think_kw = [], False, {}
         self.seen = []      # methods of the running check
+        # a model that always reasons: its lowest reasoning_effort, and the tokens an answer gets more for the reasoning
+        self.effort, self.room = None, 0
 
     def open(self, path, body=None, timeout=None):
         c = http.client.HTTPConnection(self.host, self.port, timeout=timeout or self.timeout)
@@ -141,10 +143,25 @@ class Client:
         b = {"model": self.model, "messages": messages, "temperature": 0, "max_tokens": 48, "gaudium_return_tokens": True,
              "chat_template_kwargs": {"enable_thinking": False}}
         b.update(fields)
+        if self.effort and b["chat_template_kwargs"] == {"enable_thinking": False}:
+            b["chat_template_kwargs"] = None
+            b.setdefault("reasoning_effort", self.effort)
+            # (the story is only compared token by token, and the exact lengths of the others below are the check's own)
+            if messages != user(STORY) and b["max_tokens"] > 12 and not {"ignore_eos", "gaudium_loop_guard"} & set(fields):
+                b["max_tokens"] += self.room
         if b["chat_template_kwargs"]:
             # a fixed day: a template that writes the date (Muse Glimmer's) then gives the same prompt on every day
             b["chat_template_kwargs"] = {"current_date": "2026-12-24", **b["chat_template_kwargs"]}
         return {k: v for k, v in b.items() if v is not None}
+
+    def learn_thinking(self):
+        """Whether the model can answer without reasoning. If not, the checks ask for its lowest effort."""
+        status, o = self.raw("/apply-template", self.body("Say hello.", {}))
+        if status != 400 or "enable_thinking" not in str(o):
+            return
+        levels = (self.call("/props?model=" + urllib.parse.quote(self.model, safe="")).get("chat_template_caps") or {}).get("reasoning_effort_levels")
+        need(levels, f"no reasoning can be switched off, and /props names no reasoning_effort_levels: {str(o)[:200]}")
+        self.effort, self.room = levels[0], 1024
 
     def note(self, o, body):
         g = o.get("gaudium") or {}
@@ -269,7 +286,7 @@ def animal(text):
     try:
         v = json.loads(text)
     except ValueError:
-        raise Broken(f"not JSON: {text[:120]!r}") from None
+        raise Broken(f"not JSON ({len(text)} characters): {text[:120]!r} ... {text[-80:]!r}") from None
     need(isinstance(v, dict) and set(v) == set(SCHEMA["required"]) and isinstance(v["name"], str) and type(v["legs"]) is int
          and type(v["wild"]) is bool and 1 <= len(v["colours"]) <= 3
          and set(v["colours"]) <= {"black", "white", "orange", "grey"}, f"outside the schema: {text[:120]!r}")
@@ -300,7 +317,7 @@ def greedy(c):
     a.same(b, "its repeat")
     a.same(c.k0(STORY, max_tokens=96), "the run without speculation")
     need(a.g.get("sampling", {}).get("greedy"), "not reported as greedy")
-    need(len(a.text) > 100, f"short reply {a.text!r}")
+    need(len(a.text + a.reasoning) > 100, f"short reply {a.text!r}")
 
 
 @check("seeded sampling")
@@ -338,7 +355,8 @@ def top_k(c):
     r = effect(c, c.chat(STORY, top_k=0, **f), STORY, "top_k 3", top_k=3, **f)
     lp = c.chat(STORY, top_k=3, logprobs=True, top_logprobs=5, **f)
     lp.same(r, "the reply without log probabilities")
-    bad = [t["token"] for t in lp.logprobs if t["logprob"] < sorted((x["logprob"] for x in t["top_logprobs"]), reverse=True)[2] - 1e-4]
+    # (a model's own min_p can leave fewer than three)
+    bad = [t["token"] for t in lp.logprobs if t["logprob"] < sorted((x["logprob"] for x in t["top_logprobs"]), reverse=True)[:3][-1] - 1e-4]
     need(not bad, f"tokens outside the best three: {bad[:5]}")
 
 
@@ -510,12 +528,22 @@ def ignore_eos(c):
 
 @check("stop strings")
 def stop(c):
-    plain = c.chat(COUNT, max_tokens=80)
-    need("13" in plain.text, f"unexpected reply {plain.text!r}")
-    for f in ({"stop": "13"}, {"stop": ["zebra", "13"], "stream": True}, {"stop": ["13"], "presence_penalty": 0.01}):
-        r = c.chat(COUNT, max_tokens=80, **f)
-        need(r.finish == "stop" and "13" not in r.text and "12" in r.text, f"{f}: {r.finish}, {r.text!r}")
-        need(plain.text.startswith(r.text), f"{f}: {r.text!r} is not the start of the plain reply")
+    word = "13"
+    for f in ({}, {"stream": True}, {"presence_penalty": 0.01}):
+        f = dict(f, max_tokens=80)
+        plain = c.chat(COUNT, **f)
+        if word in plain.reasoning:
+            # (a stop string is matched on the raw reply: it ends one in its reasoning, which has to end there exactly)
+            r = c.chat(COUNT, stop=word, **f)
+            want = plain.reasoning[:plain.reasoning.index(word)]
+            need(r.finish == "stop" and not r.text and r.reasoning.strip() == want.strip(), f"{f}, in the reasoning: {r.finish}, {r.reasoning!r}, {r.text!r} for {want!r}")
+            # and in the answer: a thought too short to write the whole answer down in
+            f["thinking_budget_tokens"] = 8
+            plain = c.chat(COUNT, **f)
+        need(word in plain.text and word not in plain.reasoning, f"unexpected reply {plain.text!r}, reasoning {plain.reasoning!r}")
+        r = c.chat(COUNT, stop=["zebra", word] if len(f) > 1 else word, **f)
+        want = plain.text[:plain.text.index(word)]
+        need(r.finish == "stop" and r.text.rstrip() == want.rstrip(), f"{f}, stop {word!r}: {r.finish}, {r.text!r} for {want!r}")
 
 
 @check("streaming")
@@ -560,6 +588,8 @@ def think_on(c):
 
 @check("thinking off")
 def think_off(c):
+    if c.effort:
+        raise Inapplicable(f"the model always reasons, its lowest reasoning_effort is {c.effort!r}")
     r = c.chat(SUM, max_tokens=4000)
     need("391" in r.text, f"wrong answer {r.text[:100]!r}")
     if r.reasoning:
@@ -832,6 +862,10 @@ def reuse(c):
         c.chat(first)
         r = c.chat(q, **f)
         crates(r.text)
+        if not r.timings.get("cache_n") and "response_format" in f:
+            # (a template that writes the format ahead of the messages shares nothing with a turn without it)
+            c.chat(first, **f)
+            r = c.chat(q, **f)
         if not r.timings.get("cache_n"):
             raise Missing(f"nothing was reused ({f or 'greedy'})")
         r.same(fresh, f"the reply without reuse ({f or 'greedy'}, {r.timings['cache_n']} reused)")
@@ -996,7 +1030,7 @@ def live(c):
     need(split["verify"] > 0 and abs(sum(split.values()) - step) < 0.02 * step + 0.01, f"the split {split} is not the step's {step} ms")
     if p.get("hbm_basis"):      # counted by the card, of the whole reply
         need(p["window_steps"] == last["launches"], f"a profile of {p['window_steps']} steps, a reply of {last['launches']}")
-        need(100 < hbm["gbps"] < 2450 and (hbm["gb_per_step"] or 0) > 0, f"HBM traffic: {hbm}")
+        need(100 < hbm["gbps"] < 2450 * hbm.get("cards", 1) and (hbm["gb_per_step"] or 0) > 0, f"HBM traffic: {hbm}")
         need(abs(hbm["gb_per_step"] * 1000 / step - hbm["gbps"]) < 0.1 * hbm["gbps"], f"{hbm} in steps of {step} ms")
     return (f"step {step:.2f} ms: " + ", ".join(f"{k} {v:.2f}" for k, v in split.items()) + f"; HBM {hbm['gbps']:.0f} GB/s"
             f"{'' if p.get('hbm_basis') else ' (modelled)'}, {hbm['gb_per_step'] or 0:.1f} GB a step")
@@ -1037,7 +1071,7 @@ def other_apis(c):
     animal("".join(p.get("text", "") for i in r["output"] if i["type"] == "message" for p in i["content"]))
     # a prompt the client rendered itself, then plain text (which a chat model need not continue sensibly)
     chat = c.call("/apply-template", c.body("What is the capital of France? Answer in one short sentence.", {}))["prompt"]
-    f = {"model": c.model, "max_tokens": 32, "temperature": 0}
+    f = {"model": c.model, "max_tokens": 32 + c.room, "temperature": 0}
     a = c.call("/v1/completions", {**f, "prompt": chat, "add_special_tokens": False, "logprobs": 2, "frequency_penalty": 0.1})
     need("Paris" in a["choices"][0]["text"] and a["choices"][0]["logprobs"], f"completions: {str(a)[:200]}")
     a = c.call("/v1/completions", {**f, "prompt": "Rome is the capital of Italy.\nMadrid is the capital of", "max_tokens": 8})
@@ -1110,6 +1144,8 @@ def main():
                 raise SystemExit(f"the server does not answer (exit {server and server.poll()}); see {a.log}")
             time.sleep(1)
         first = Client(a.url, a.model, a.load_timeout, a.api_key)
+        first.learn_thinking()
+        c.effort, c.room = first.effort, first.room
         first.chat("Say hello.", max_tokens=4)
         info = c.call("/gaudium/engine").get("info") or {}
         props = c.call("/props?model=" + urllib.parse.quote(a.model, safe=""))

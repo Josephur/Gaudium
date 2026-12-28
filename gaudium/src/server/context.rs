@@ -32,6 +32,7 @@ fn direct_limit(family: ModelFamily) -> u64 {
     match family {
         ModelFamily::Qwen4Moe => crate::engine::qwen4::direct::planner::MAX_CTX,
         ModelFamily::MuseGlimmer => u64::from(crate::engine::muse_glimmer::direct::MAX_CTX),
+        ModelFamily::NemoChonk => crate::engine::nemochonk::runtime::engine::NEMOCHONK_MAX_CTX,
         _ => crate::engine::qwen3::DIRECT_REACH,
     }
 }
@@ -63,7 +64,48 @@ fn model_cap(positions: u64) -> u64 {
 /// The memory of the card a load of `cfg` gets. The mock engine has one of the usual size, and so have
 /// host tests, whatever cards their machine has.
 pub(super) fn capacity(cfg: &ServerConfig) -> Result<Option<u64>, String> {
-    if cfg!(test) || cfg.mock_engine.is_some() { Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES)) } else { crate::media::probe::card_hbm() }
+    if cfg!(test) || cfg.mock_engine.is_some() {
+        return Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES));
+    }
+    match crate::media::probe::card_hbm() {
+        Ok(v) => Ok(v),
+        Err(single_err) => {
+            // Multi-card NemoChonk servers open one isolated worker per PCI address rather than
+            // opening a card in the coordinator process. Probe the minimum HBM across the
+            // explicitly configured PCI cards (or IG_PCI for a NemoChonk alias).
+            if let Some(hbm) = multi_card_pci_hbm(cfg) {
+                Ok(Some(hbm))
+            } else {
+                Err(single_err)
+            }
+        }
+    }
+}
+
+fn multi_card_pci_hbm(cfg: &ServerConfig) -> Option<u64> {
+    let explicit = cfg
+        .per_model
+        .iter()
+        .find_map(|(_, o)| o.cards.as_deref())
+        .map(str::to_owned);
+    let list = explicit.or_else(|| {
+        let has_nc = cfg.models.iter().any(|m| {
+            crate::engine::nemochonk::spec::NemoChonkSpec::from_dir(&m.dir).is_ok()
+        });
+        if has_nc {
+            crate::engine::nemochonk::runtime::engine::resolve_cards_list(None).ok()
+        } else {
+            None
+        }
+    })?;
+    let parsed = crate::engine::nemochonk::cards::pci::parse_pci_list(&list).ok()?;
+    let resolved = crate::engine::nemochonk::cards::pci::resolve_pci_cards(&parsed).ok()?;
+    let mut min_dram = u64::MAX;
+    for info in resolved {
+        let dram = info.probe_hw().map(|p| p.dram_size_bytes).filter(|&b| b > 0)?;
+        min_dram = min_dram.min(dram);
+    }
+    (min_dram < u64::MAX).then_some(min_dram)
 }
 
 /// Runs the checks of a server start for model `id` as `cfg` has it. Gives why the model would be served

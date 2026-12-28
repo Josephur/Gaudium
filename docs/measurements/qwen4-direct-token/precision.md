@@ -27,7 +27,7 @@ table in FP8. The last column is the form that was dropped.
 | Published sets together | 93.19 % | 94.19 % | 93.87 % | 94.03 % | 93.40 % |
 | Share of BF16's score (95 % range) | 100 % | 101.07 (100.24–101.90) | 100.73 (100.01–101.45) | 100.90 (100.06–101.74) | 100.22 (99.42–101.03) |
 | Share of the publisher's score (95 % range) | | 100 % | 99.67 (98.94–100.39) | 99.83 (98.95–100.71) | 99.17 (98.34–99.99) |
-| Generated math, 288 | 238 | 238 | 239 | 240 | 239 |
+| Generated math, 288 | 286 | 285 | 287 | 287 | 286 |
 | Generated JSON, 240 | 193 | 193 | 196 | 195 | 192 |
 | Generated tool calls, 192 | 184 | 172 | 187 | 192 | 187 |
 | Passkeys, 48 | 48 | 48 | 48 | 48 | 48 |

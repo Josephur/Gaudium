@@ -311,7 +311,7 @@ mod tests {
                 temperature: [0.0, 0.7, 1.0, 0.0][n.next(4) as usize],
                 top_k: [0, 1, 20, 64, 128][n.next(5) as usize],
                 top_p: [1.0, 0.95, 0.5][n.next(3) as usize],
-                min_p: [0.0, 0.05][n.next(2) as usize],
+                min_p: [0.0, 0.05, 0.005][n.next(3) as usize],
                 seed: u64::from(round),
                 penalties: Penalties { bias: if penalties.active() { penalties.bias } else { TokenMask::new(vec![(1, Bias::Add(-1.0))]) }, ..penalties },
                 ..GenParams::default()

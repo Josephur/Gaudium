@@ -48,7 +48,7 @@ pub(super) const WIDE_256_MAX_CTX: u64 = 49_152;
 
 /// Opt-in committed prompt-only width for single-lane Direct-SCAL Qwen4 batch mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::engine::qwen4::direct) enum WidePrompt {
+pub(in crate::engine) enum WidePrompt {
     #[default]
     Off,
     Rows128,
@@ -88,7 +88,7 @@ pub(super) fn verify_h6(bytes: &[u8]) -> std::result::Result<Coefficients<'_>, S
     Coefficients::verify(H6_VERSION, bytes).map_err(|e| e.to_string())
 }
 
-pub(super) fn open_ple(
+pub(in crate::engine::qwen4::direct) fn open_ple(
     model_dir: &Path,
     store: &SafetensorsStore,
     spec: &ModelSpec,

@@ -74,7 +74,7 @@ $(KDIR)/vtest_bf16_gaudi2.o: $(TPC_SRC)/vtest_bf16_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/rmw_add_gaudi2.o: $(TPC_SRC)/rmw_add_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/accept_e_gaudi2.o: $(TPC_SRC)/accept_e_gaudi2.c | $(KDIR)
+$(KDIR)/accept_e_gaudi2.o: $(TPC_SRC)/accept_e_gaudi2.c $(TPC_SRC)/accept_three.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/sel_gaudi2.o: $(TPC_SRC)/sel_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
@@ -92,13 +92,13 @@ $(KDIR)/cert_compact_gaudi2.o: $(TPC_SRC)/cert_compact_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/cert_final_gaudi2.o: $(TPC_SRC)/cert_final_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/accept_t_gaudi2.o: $(TPC_SRC)/accept_t_gaudi2.c | $(KDIR)
+$(KDIR)/accept_t_gaudi2.o: $(TPC_SRC)/accept_t_gaudi2.c $(TPC_SRC)/accept_three.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/df_conv_gaudi2.o: $(TPC_SRC)/df_conv_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/df_attn_prep_gaudi2.o: $(TPC_SRC)/df_attn_prep_gaudi2.c | $(KDIR)
+$(KDIR)/df_attn_prep_gaudi2.o: $(TPC_SRC)/df_attn_prep_gaudi2.c $(TPC_SRC)/draft_rms4.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/df_ctx_gaudi2.o: $(TPC_SRC)/df_ctx_gaudi2.c | $(KDIR)
+$(KDIR)/df_ctx_gaudi2.o: $(TPC_SRC)/df_ctx_gaudi2.c $(TPC_SRC)/df_ctx_body.h $(TPC_SRC)/draft_rms4.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/df_softmax_gaudi2.o: $(TPC_SRC)/df_softmax_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
@@ -112,7 +112,7 @@ $(KDIR)/ds_softmax_gaudi2.o: $(TPC_SRC)/df_softmax_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DCAUSAL -x c++ -c $(notdir $<) -o $@
 $(KDIR)/ga_dfsoftr_gaudi2.o: $(TPC_SRC)/ga_dfsoftr_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/ga_dfctxr_gaudi2.o: $(TPC_SRC)/ga_dfctxr_gaudi2.c | $(KDIR)
+$(KDIR)/ga_dfctxr_gaudi2.o: $(TPC_SRC)/ga_dfctxr_gaudi2.c $(TPC_SRC)/df_ctx_body.h $(TPC_SRC)/draft_rms4.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/ds_read_gaudi2.o: $(TPC_SRC)/ds_bridge_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DREAD -x c++ -c $(notdir $<) -o $@
@@ -170,7 +170,7 @@ $(KDIR)/attn_combinef_gaudi2.o: $(TPC_SRC)/attn_combine_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFRESH -x c++ -c $(notdir $<) -o $@
 $(KDIR)/pld_tailg_gaudi2.o: $(TPC_SRC)/pld_tail_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DGATE -x c++ -c $(notdir $<) -o $@
-$(KDIR)/accept_eg_gaudi2.o: $(TPC_SRC)/accept_e_gaudi2.c | $(KDIR)
+$(KDIR)/accept_eg_gaudi2.o: $(TPC_SRC)/accept_e_gaudi2.c $(TPC_SRC)/accept_three.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DNV -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_prept_gaudi2.o: $(TPC_SRC)/attn_prep_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DTREE -x c++ -c $(notdir $<) -o $@
@@ -297,7 +297,7 @@ $(KDIR)/samp_part_gaudi2.o: $(TPC_SRC)/samp_gaudi2.c $(TPC_SRC)/samp_noise.h | $
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DSAMP_PART -x c++ -c $(notdir $<) -o $@
 $(KDIR)/samp_red_gaudi2.o: $(TPC_SRC)/samp_gaudi2.c $(TPC_SRC)/samp_noise.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DSAMP_RED -x c++ -c $(notdir $<) -o $@
-$(KDIR)/samp_gumbel_gaudi2.o: $(TPC_SRC)/samp_gaudi2.c $(TPC_SRC)/samp_noise.h | $(KDIR)
+$(KDIR)/samp_gumbel_gaudi2.o: $(TPC_SRC)/samp_gaudi2.c $(TPC_SRC)/samp_noise.h $(TPC_SRC)/samp_block_noise.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DSAMP_GUMBEL -x c++ -c $(notdir $<) -o $@
 $(KDIR)/samp_final_gaudi2.o: $(TPC_SRC)/samp_gaudi2.c $(TPC_SRC)/samp_noise.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DSAMP_FINAL -x c++ -c $(notdir $<) -o $@
@@ -583,6 +583,11 @@ $(foreach sh,$(GDN_SHAPES),$(foreach k,$(GDN_VARIANT_KERNELS),$(eval $(call SHAP
 GDN_SIG_SHAPES := k16r3s:16:3 k16r2s:16:2
 GDN_SIG_KERNELS := gdn_post:gdn_post_gaudi2.c:-DGATE_SIGMOID gdn_postd:gdn_post_gaudi2.c:-DDECODE+-DGATE_SIGMOID gdn_post2:gdn_post2_gaudi2.c:-DGATE_SIGMOID gdn_postb:gdn_postb_gaudi2.c:-DGATE_SIGMOID
 $(foreach sh,$(GDN_SIG_SHAPES),$(foreach k,$(GDN_SIG_KERNELS),$(eval $(call SHAPE_VARIANT_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))),$(word 1,$(subst :, ,$(sh))),-DGDN_HK=$(word 2,$(subst :, ,$(sh))) -DGDN_REP=$(word 3,$(subst :, ,$(sh)))))))
+
+# The post and split preparation variants share the 16-row norm reduction.
+$(addprefix $(KDIR)/,gdn_post2_gaudi2.o gdn_post2_k16r2_gaudi2.o gdn_post2_k16r2s_gaudi2.o gdn_post2_k16r3s_gaudi2.o): $(TPC_SRC)/gdn_norm_rows.h
+$(addprefix $(KDIR)/,gdn_prepb_gaudi2.o gdn_prepb_k16r2_gaudi2.o gdn_prepbkh_gaudi2.o gdn_unitj_gaudi2.o gdn_unitj_k16r2_gaudi2.o): $(TPC_SRC)/gdn_norm_rows.h
+
 # The Direct prompts of the 32-value-head models visit two 32-row panels per value head.
 $(eval $(call SHAPE_VARIANT_RULE,gdn_postdp,gdn_post_gaudi2.c,-DDECODE+-DGATE_SIGMOID+-DGDN_PROMPT+-DWIDE_ROWS,k16r2s,-DGDN_HK=16 -DGDN_REP=2))
 # Their output gate for FP8 steps above 64 rows, four rows at a time.
@@ -793,7 +798,7 @@ KERNEL_OBJS += $(KDIR)/ds_softr_gaudi2.o
 $(KDIR)/ds_gwalk_gaudi2.o: $(TPC_SRC)/ds_gwalk_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/ds_gwalk_gaudi2.o
-$(KDIR)/accept_tn_gaudi2.o: $(TPC_SRC)/accept_t_gaudi2.c | $(KDIR)
+$(KDIR)/accept_tn_gaudi2.o: $(TPC_SRC)/accept_t_gaudi2.c $(TPC_SRC)/accept_three.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DNV -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/accept_tn_gaudi2.o
 # pld_scanx / pld_tailx(g): prompt lookup with a match of up to 16 tokens and lookup rows that may start inside the block (at the
@@ -846,6 +851,8 @@ $$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/ik_common.h $$(TPC_SRC)/ik_
 	cd $$(TPC_SRC) && $$(TPC_CC) -march=gaudi2 -O2 $(subst +, ,$(3)) -x c++ -c $(2) -o $$@
 KERNEL_OBJS += $$(KDIR)/$(1)_gaudi2.o
 endef
+$(KDIR)/ik_argmax_gaudi2.o $(KDIR)/ik_margmax_gaudi2.o: $(TPC_SRC)/ik_argmax.h
+$(KDIR)/ik_dkv_gaudi2.o $(KDIR)/ik_dqprep_gaudi2.o: $(TPC_SRC)/draft_rms4.h
 $(foreach k,$(IK_KERNELS),$(eval $(call IK_RULE,$(word 1,$(subst :, ,$(k))),$(word 2,$(subst :, ,$(k))),$(word 3,$(subst :, ,$(k))))))
 # The Inkling 2 block drafter (mtp.safetensors): context mixes, context / block heads with rotary positions, a two-set softmax over the
 # context state and the block, the merge, a plain SwiGLU, the recurrent head's step and its arg-max. Same glue library.
@@ -909,7 +916,7 @@ KERNEL_OBJS += $(KDIR)/add_norm_fp8_gaudi2.o $(KDIR)/add_norm_fp8y_gaudi2.o \
   $(KDIR)/gdn_postd_fp8_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2s_gaudi2.o \
   $(KDIR)/moe_act_fp8_gaudi2.o $(KDIR)/hc_combine_fp8_gaudi2.o $(KDIR)/hc_comb_norm_fp8_gaudi2.o
 # ---- DFlash2 16Q/2KV (g2q8) drafter head-geometry builds (Qwen4-35B-A3B-Dflash2)
-$(KDIR)/df_attn_prep_g2q8_gaudi2.o: $(TPC_SRC)/df_attn_prep_gaudi2.c | $(KDIR)
+$(KDIR)/df_attn_prep_g2q8_gaudi2.o: $(TPC_SRC)/df_attn_prep_gaudi2.c $(TPC_SRC)/draft_rms4.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDF_NQ=16 -DDF_GQ=8 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/df_post_g2q8_gaudi2.o: $(TPC_SRC)/df_post_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDF_GQ=8 -x c++ -c $(notdir $<) -o $@
@@ -1002,7 +1009,7 @@ $(KDIR)/libgaudium_mme.so: $(GLUE_SRC)/mme_glue.cpp $(GLUE_SRC)/elf_cache.inc $(
 	$(CXX) -O2 -std=c++17 -fPIC -shared -I$(HABANA_INC) $< -o $@
 # Direct-SCAL target, DSpine and drafter programs (no graph compiler glue).
 $(foreach k,direct_embed direct_silu direct_row_cat direct_ids8 direct_wave_plan direct_df_add direct_df_embed direct_df_mul direct_ds_taps direct_chscale direct_swiglu,$(eval $(call Q4X_RULE,$(k))))
-$(foreach k,direct_q4_taps direct_q4_taps_keep direct_rows_zero direct_rows_plan direct_rows_plan8 direct_rows_group direct_rows_copy direct_rows_observe direct_df_cast direct_df_dvmap direct_df_fold_sum direct_f32_sum direct_columns_halves,$(eval $(call Q4X_RULE,$(k))))
+$(foreach k,direct_q4_taps direct_q4_taps_keep direct_rows_zero direct_rows_plan direct_rows_plan8 direct_rows_group direct_rows_copy direct_rows_observe direct_df_cast direct_df_dvmap direct_df_fold_sum direct_f32_sum direct_f32_rows direct_columns_halves,$(eval $(call Q4X_RULE,$(k))))
 $(KDIR)/direct_rows_plan_two_gaudi2.o: $(TPC_SRC)/direct_rows_plan_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DLISTED=2 -DPROJECTIONS=3 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_rows_plan_two_gaudi2.o
@@ -1053,7 +1060,7 @@ $$(KDIR)/$(1)_from_gaudi2.o: $$(TPC_SRC)/$(1)_gaudi2.c $$(TPC_SRC)/direct_rows_f
 KERNEL_OBJS += $$(KDIR)/$(1)_from_gaudi2.o
 KERNEL_ASMS += $$(KDIR)/$(1)_from_gaudi2.asm
 endef
-$(foreach k,direct_rows_plan direct_rows_plan8 direct_rows_group,$(eval $(call ROWS_FROM_RULE,$(k))))
+$(foreach k,direct_rows_plan direct_rows_group,$(eval $(call ROWS_FROM_RULE,$(k))))
 # Builds of the planners and of what follows them for steps of up to eight rows: <object>,<source>,<flags>.
 define ROWS_BUILD_RULE
 $$(KDIR)/$(1)_gaudi2.o: $$(TPC_SRC)/$(2) $$(TPC_SRC)/direct_rows_slots.h $$(TPC_SRC)/direct_rows_from.h $$(TPC_SRC)/moe_w4_common.h | $$(KDIR)
@@ -1067,6 +1074,8 @@ $(eval $(call ROWS_BUILD_RULE,direct_rows_plan_listed_from,direct_rows_plan_gaud
 $(eval $(call ROWS_BUILD_RULE,direct_rows_plan8_listed,direct_rows_plan8_gaudi2.c,-DLISTED=0))
 $(eval $(call ROWS_BUILD_RULE,direct_rows_plan8_listed_from,direct_rows_plan8_gaudi2.c,-DLISTED=0 -DDIRECT_ROWS_FROM -DROWS_FROM_5))
 $(patsubst %,$(KDIR)/direct_rows_plan%_gaudi2.o,8 _two _four _pieces) $(KDIR)/direct_rows_plan_gaudi2.o: $(TPC_SRC)/direct_rows_slots.h
+# (those words for the second product of five to eight rows)
+$(eval $(call ROWS_BUILD_RULE,direct_rows_copy_list,direct_rows_copy_gaudi2.c,-DWORDS=0))
 # (a step of one row: its slots and what they read in one program)
 $(eval $(call ROWS_BUILD_RULE,direct_rows_one,moe_mme_gc_gaudi2.c,-DGATHER -DDIRECT_ONE_ROW))
 $(eval $(call ROWS_BUILD_RULE,direct_rows_one_fp8,moe_wave_gaudi2.c,-DWAVE_GATHER_FP8 -DDIRECT_ONE_ROW))
@@ -1075,12 +1084,10 @@ $(eval $(call ROWS_BUILD_RULE,direct_swiglu_rows_fp8,moe_wave_gaudi2.c,-DWAVE_SW
 # (the combine, the channels of a row shared by the cores)
 $(eval $(call ROWS_BUILD_RULE,direct_mcomb_columns,moe_mme_gc_gaudi2.c,-DCOLUMNS))
 # The same for the numbers of rows between those of the objects above.
-$(KDIR)/direct_rows_plan7_from_gaudi2.o: $(TPC_SRC)/direct_rows_plan8_gaudi2.c $(TPC_SRC)/direct_rows_from.h $(TPC_SRC)/direct_rows_slots.h | $(KDIR)
-	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDIRECT_ROWS_FROM -DROWS_BELOW_8 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/direct_rows_group56_from_gaudi2.o: $(TPC_SRC)/direct_rows_group_gaudi2.c $(TPC_SRC)/direct_rows_from.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDIRECT_ROWS_FROM -DROWS_BY_8 -x c++ -c $(notdir $<) -o $@
-KERNEL_OBJS += $(KDIR)/direct_rows_plan7_from_gaudi2.o $(KDIR)/direct_rows_group56_from_gaudi2.o
-KERNEL_ASMS += $(KDIR)/direct_rows_plan7_from_gaudi2.asm $(KDIR)/direct_rows_group56_from_gaudi2.asm
+KERNEL_OBJS += $(KDIR)/direct_rows_group56_from_gaudi2.o
+KERNEL_ASMS += $(KDIR)/direct_rows_group56_from_gaudi2.asm
 $(KDIR)/direct_mcomb_pieces_gaudi2.o: $(TPC_SRC)/moe_mme_gc_gaudi2.c $(MME_DEPS) | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DPIECES -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_mcomb_pieces_gaudi2.o
@@ -1094,7 +1101,7 @@ $(KDIR)/direct_mcomb_pad_gaudi2.o: $(TPC_SRC)/moe_mme_gc_gaudi2.c $(MME_DEPS) | 
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DPAD_ZERO -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/direct_mcomb_pad_gaudi2.o
 KERNEL_ASMS += $(KDIR)/direct_mcomb_pad_gaudi2.asm
-$(KDIR)/direct_df_cast_gaudi2.o $(KDIR)/direct_df_fold_sum_gaudi2.o $(KDIR)/direct_f32_sum_gaudi2.o: $(TPC_SRC)/direct_df_lanes.h
+$(KDIR)/direct_df_cast_gaudi2.o $(KDIR)/direct_df_fold_sum_gaudi2.o $(KDIR)/direct_f32_sum_gaudi2.o $(KDIR)/direct_f32_rows_gaudi2.o: $(TPC_SRC)/direct_df_lanes.h
 # Direct-SCAL exact BF16 top-64 logit shortlist (stage 1 per-chunk + stage 2 merge, no SFU LUTs).
 $(KDIR)/direct_shortlist1_gaudi2.o: $(TPC_SRC)/direct_shortlist_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -fno-reroll-loops -x c++ -c $(notdir $<) -o $@
@@ -1148,7 +1155,7 @@ $(eval $(call ATTN_COLS_RULE,finish,finish,))
 KERNEL_OBJS += $(ATTN_COLS_OBJS)
 
 # ---- shared vision encoder (engine/direct_vit)
-VIT_OBJS := $(patsubst %,$(KDIR)/vit_%_gaudi2.o,heads softmax join residual gelu gated_gelu normheads sandwich)
+VIT_OBJS := $(patsubst %,$(KDIR)/vit_%_gaudi2.o,heads softmax softmax_wide join residual rms_residual gelu adapter_act gated_gelu gated_silu normheads sandwich)
 $(VIT_OBJS): $(KDIR)/%.o: $(TPC_SRC)/%.c $(TPC_SRC)/vit_common.h $(TPC_SRC)/vit_parts.h $(TPC_SRC)/wh256.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 # the same for towers whose projections are held inside bounds
@@ -1200,9 +1207,9 @@ $(KDIR)/mg_copy_gaudi2.o: $(TPC_SRC)/mg_copy_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/dg_embed_gaudi2.o: $(TPC_SRC)/dg_embed_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/dg_attn_prep_gaudi2.o: $(TPC_SRC)/dg_attn_prep_gaudi2.c | $(KDIR)
+$(KDIR)/dg_attn_prep_gaudi2.o: $(TPC_SRC)/dg_attn_prep_gaudi2.c $(TPC_SRC)/dg_prep.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
-$(KDIR)/dg_ctx_prep_gaudi2.o: $(TPC_SRC)/dg_ctx_prep_gaudi2.c | $(KDIR)
+$(KDIR)/dg_ctx_prep_gaudi2.o: $(TPC_SRC)/dg_ctx_prep_gaudi2.c $(TPC_SRC)/dg_prep.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/dg_ungroup_gaudi2.o: $(TPC_SRC)/dg_ungroup_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
@@ -1320,6 +1327,285 @@ $(KDIR)/lbf16_4e_asm_pf_gaudi2.o: $(TPC_SRC)/lbf16_4e_asm_pf_gaudi2.s | $(KDIR)
 $(KDIR)/lbf16_tile_join_gaudi2.o: $(TPC_SRC)/lbf16_tile_join_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 KERNEL_OBJS += $(KDIR)/lbf16_4e_asm_pf_gaudi2.o $(KDIR)/lbf16_tile_join_gaudi2.o
+
+# ---- MXFP4 & NemoChonk (Direct-SCAL)
+MXFP4_DEPS := $(TPC_SRC)/mxfp4_common.h $(TPC_SRC)/ik_common.h
+$(KDIR)/mxfp4_deq_gaudi2.o: $(TPC_SRC)/mxfp4_deq_gaudi2.c $(MXFP4_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mxfp4_deq_sel_gaudi2.o: $(TPC_SRC)/mxfp4_deq_gaudi2.c $(MXFP4_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DINDEXED -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mxfp4_deq_w1_live_gaudi2.o: $(TPC_SRC)/mxfp4_deq_live_gaudi2.c $(MXFP4_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DLIVE_W1 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mxfp4_deq_w2_live_gaudi2.o: $(TPC_SRC)/mxfp4_deq_live_gaudi2.c $(MXFP4_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DLIVE_W2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mxfp4_mv_w1_gaudi2.o: $(TPC_SRC)/mxfp4_mv_gaudi2.c $(TPC_SRC)/mxfp4_mv_body.h $(MXFP4_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DW1 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/mxfp4_mv_w2_gaudi2.o: $(TPC_SRC)/mxfp4_mv_gaudi2.c $(TPC_SRC)/mxfp4_mv_body.h $(MXFP4_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_route_gaudi2.o: $(TPC_SRC)/nc_route_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_route_p_gaudi2.o: $(TPC_SRC)/nc_route_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPLAN -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_relu2_gaudi2.o: $(TPC_SRC)/nc_relu2_gaudi2.c $(MXFP4_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_relu2_p2_gaudi2.o: $(TPC_SRC)/nc_relu2_gaudi2.c $(MXFP4_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPIECES2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wave_plan_gaudi2.o: $(TPC_SRC)/nc_wave_plan_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSINGLE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wave_count_gaudi2.o: $(TPC_SRC)/nc_wave_plan_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DCOUNT -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wave_sum_gaudi2.o: $(TPC_SRC)/nc_wave_plan_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSUM -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wave_place_gaudi2.o: $(TPC_SRC)/nc_wave_plan_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPLACE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_init_gaudi2.o: $(TPC_SRC)/nc_wres_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DINIT -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_read_norm_gaudi2.o: $(TPC_SRC)/nc_wres_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DREAD_NORM -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_write_gaudi2.o: $(TPC_SRC)/nc_wres_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DWRITE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_write2_gaudi2.o: $(TPC_SRC)/nc_wres_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DWRITE -DEXTRA -x c++ -c $(notdir $<) -o $@
+NC_FP8_DEPS := $(MXFP4_DEPS) $(TPC_SRC)/f8_row.h
+$(KDIR)/nc_wres_read_norm_fp8_gaudi2.o: $(TPC_SRC)/nc_fp8_gaudi2.c $(NC_FP8_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DREAD_NORM_FP8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_relu2_fp8_gaudi2.o: $(TPC_SRC)/nc_fp8_gaudi2.c $(NC_FP8_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DRELU2_FP8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_write_s_gaudi2.o: $(TPC_SRC)/nc_fp8_gaudi2.c $(NC_FP8_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DWRITE_S -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_write2_s_gaudi2.o: $(TPC_SRC)/nc_fp8_gaudi2.c $(NC_FP8_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DWRITE_S -DEXTRA -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_bf16_to_fp8_row_gaudi2.o: $(TPC_SRC)/nc_fp8_quant_gaudi2.c $(TPC_SRC)/ik_common.h $(TPC_SRC)/f8_row.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DOP_QUANT -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_fp8_descale_bf16_gaudi2.o: $(TPC_SRC)/nc_fp8_quant_gaudi2.c $(TPC_SRC)/ik_common.h $(TPC_SRC)/f8_row.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DOP_DESCALE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/v2_mxfp4_deq_fp8_gaudi2.o: $(TPC_SRC)/v2_mxfp4_deq_fp8_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/v2_mxfp4_deq_fp8_w2_gaudi2.o: $(TPC_SRC)/v2_mxfp4_deq_fp8_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DW2_LIVE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/v2_split_2row_gaudi2.o: $(TPC_SRC)/v2_act_ops_gaudi2.c $(MXFP4_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DOP_SPLIT -x c++ -c $(notdir $<) -o $@
+$(KDIR)/v2_relu2_split_gaudi2.o: $(TPC_SRC)/v2_act_ops_gaudi2.c $(MXFP4_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DOP_RELU2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/v2_comb_2row_gaudi2.o: $(TPC_SRC)/v2_act_ops_gaudi2.c $(MXFP4_DEPS) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DOP_COMB -x c++ -c $(notdir $<) -o $@
+$(KDIR)/v2_route_plan_gaudi2.o: $(TPC_SRC)/v2_route_plan_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/v2_plan_count_gaudi2.o: $(TPC_SRC)/v2_route_plan_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPLAN_COUNT -x c++ -c $(notdir $<) -o $@
+$(KDIR)/v2_plan_place_gaudi2.o: $(TPC_SRC)/v2_route_plan_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPLAN_PLACE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/v2_copy_fp8_w1_gaudi2.o: $(TPC_SRC)/v2_copy_fp8_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/v2_copy_fp8_w2_gaudi2.o: $(TPC_SRC)/v2_copy_fp8_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DW2_COPY -x c++ -c $(notdir $<) -o $@
+NC_OBJS := $(foreach k,mxfp4_deq mxfp4_deq_sel mxfp4_deq_w1_live mxfp4_deq_w2_live mxfp4_mv_w1 mxfp4_mv_w2 nc_route nc_route_p nc_relu2 nc_relu2_p2 nc_wave_plan nc_wave_count nc_wave_sum nc_wave_place nc_wres_init nc_wres_read_norm nc_wres_write nc_wres_write2 nc_wres_read_norm_fp8 nc_relu2_fp8 nc_wres_write_s nc_wres_write2_s nc_bf16_to_fp8_row nc_fp8_descale_bf16 v2_mxfp4_deq_fp8 v2_mxfp4_deq_fp8_w2 v2_copy_fp8_w1 v2_copy_fp8_w2 v2_split_2row v2_relu2_split v2_comb_2row v2_route_plan v2_plan_count v2_plan_place,$(KDIR)/$(k)_gaudi2.o)
+KERNEL_OBJS += $(NC_OBJS)
+
+# ---- NemoChonk Gated DeltaProduct (GDP) recurrence (runtime H <= 64, DK=128, DV=64, 3 Householder steps, chunk 16)
+$(KDIR)/gdp_gate_gaudi2.o: $(TPC_SRC)/gdp_gate_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdp_prep_gaudi2.o: $(TPC_SRC)/gdp_prep_gaudi2.c $(TPC_SRC)/gdn_grid.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdp_preps_gaudi2.o: $(TPC_SRC)/gdp_prep_gaudi2.c $(TPC_SRC)/gdn_grid.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DGDP_SIDES -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdp_prepj_gaudi2.o: $(TPC_SRC)/gdp_prep_gaudi2.c $(TPC_SRC)/gdn_grid.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DGDP_JOINT -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdp_prepja_gaudi2.o: $(TPC_SRC)/gdp_prep_wide_gaudi2.c $(TPC_SRC)/gdn_grid.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPREPA -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdp_prepjb_gaudi2.o: $(TPC_SRC)/gdp_prep_wide_gaudi2.c $(TPC_SRC)/gdn_grid.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPREPB -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdp_grid_gaudi2.o: $(TPC_SRC)/gdp_grid_gaudi2.c $(TPC_SRC)/gdn_grid.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdp_post_gaudi2.o: $(TPC_SRC)/gdp_post_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+GDP_CHUNKS_SRC := $(TPC_SRC)/gdp_chunks_gaudi2.c $(TPC_SRC)/gdn_grid.h
+define GDP_CHUNKS_RULE
+$(KDIR)/gdp_$(1)_gaudi2.o: $(GDP_CHUNKS_SRC) | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 $(2) -x c++ -c gdp_chunks_gaudi2.c -o $$@
+GDP_OBJS += $(KDIR)/gdp_$(1)_gaudi2.o
+endef
+GDP_OBJS := $(KDIR)/gdp_gate_gaudi2.o $(KDIR)/gdp_prep_gaudi2.o $(KDIR)/gdp_preps_gaudi2.o $(KDIR)/gdp_prepj_gaudi2.o \
+            $(KDIR)/gdp_prepja_gaudi2.o $(KDIR)/gdp_prepjb_gaudi2.o \
+            $(KDIR)/gdp_grid_gaudi2.o $(KDIR)/gdp_post_gaudi2.o
+$(eval $(call GDP_CHUNKS_RULE,coef,-DCOEF))
+$(eval $(call GDP_CHUNKS_RULE,rows,-DROWS))
+$(eval $(call GDP_CHUNKS_RULE,next,-DNEXT))
+$(eval $(call GDP_CHUNKS_RULE,last,-DLAST_CHUNK))
+$(eval $(call GDP_CHUNKS_RULE,out,-DOUT))
+KERNEL_OBJS += $(GDP_OBJS)
+
+# ---- NemoChonk DSA Sparse Attention + 1M Lightning Indexer (runtime H_q, H_idx, K_top, FP8 & BF16 KV/indexer)
+$(KDIR)/dsa_layernorm_gaudi2.o: $(TPC_SRC)/dsa_layernorm_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_idx_prep_gaudi2.o: $(TPC_SRC)/dsa_idx_prep_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_idx_prep_bf16_gaudi2.o: $(TPC_SRC)/dsa_idx_prep_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DIDX_BF16 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_idx_score_gaudi2.o: $(TPC_SRC)/dsa_idx_score_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_idx_score_raw16_gaudi2.o: $(TPC_SRC)/dsa_idx_score_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DRAW_BF16 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_idx_score_bf16_gaudi2.o: $(TPC_SRC)/dsa_idx_score_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DIDX_BF16 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_idx_select_gaudi2.o: $(TPC_SRC)/dsa_idx_select_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_idx_pack0_gaudi2.o: $(TPC_SRC)/dsa_idx_pack_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_idx_pack1_gaudi2.o: $(TPC_SRC)/dsa_idx_pack_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPACK_STAGE1 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_idx_pack2_gaudi2.o: $(TPC_SRC)/dsa_idx_pack_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPACK_STAGE2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_idx_stream_score_gaudi2.o: $(TPC_SRC)/dsa_idx_stream_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSTREAM_SCORE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_idx_stream_sel_gaudi2.o: $(TPC_SRC)/dsa_idx_stream_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSTREAM_SEL -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_idx_stream_pack_gaudi2.o: $(TPC_SRC)/dsa_idx_stream_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSTREAM_PACK -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_kv_write_fp8_gaudi2.o: $(TPC_SRC)/dsa_kv_write_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_kv_write_bf16_gaudi2.o: $(TPC_SRC)/dsa_kv_write_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DKV_BF16 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_gather_fp8_gaudi2.o: $(TPC_SRC)/dsa_gather_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_gather_bf16_gaudi2.o: $(TPC_SRC)/dsa_gather_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DKV_BF16 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_softmax_gaudi2.o: $(TPC_SRC)/dsa_softmax_gaudi2.c $(TPC_SRC)/qsa_sum.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_out_gaudi2.o: $(TPC_SRC)/dsa_out_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nemo_commit_gaudi2.o: $(TPC_SRC)/nemo_commit_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+KERNEL_OBJS += $(KDIR)/nemo_commit_gaudi2.o
+$(KDIR)/dsa_softmax_linear_gaudi2.o: $(TPC_SRC)/dsa_attn_dense_gaudi2.c $(TPC_SRC)/qsa_sum.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DMODE_SOFTMAX_LINEAR -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_kv_unpack_bf16_gaudi2.o: $(TPC_SRC)/dsa_attn_dense_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DMODE_KV_UNPACK_BF16 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_kv_zero_tail_bf16_gaudi2.o: $(TPC_SRC)/dsa_attn_dense_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DMODE_KV_ZERO_TAIL_BF16 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_q_quant_fp8_gaudi2.o: $(TPC_SRC)/dsa_attn_fp8_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DMODE_Q_QUANT -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_gather_fp8_mme_gaudi2.o: $(TPC_SRC)/dsa_attn_fp8_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DMODE_GATHER_FP8_MME -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_kv_repack_fp8_gaudi2.o: $(TPC_SRC)/dsa_attn_fp8_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DMODE_KV_REPACK_FP8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_softmax_fp8_gaudi2.o: $(TPC_SRC)/dsa_attn_fp8_gaudi2.c $(TPC_SRC)/qsa_sum.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DMODE_SOFTMAX_FP8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_softmax_masked_bf16_gaudi2.o: $(TPC_SRC)/dsa_contig_kv_gaudi2.c $(TPC_SRC)/qsa_sum.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DMODE_MASKED_BF16 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/dsa_softmax_masked_fp8_gaudi2.o: $(TPC_SRC)/dsa_contig_kv_gaudi2.c $(TPC_SRC)/qsa_sum.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DMODE_MASKED_FP8 -x c++ -c $(notdir $<) -o $@
+DSA_OBJS := $(KDIR)/dsa_layernorm_gaudi2.o $(KDIR)/dsa_idx_prep_gaudi2.o $(KDIR)/dsa_idx_prep_bf16_gaudi2.o \
+            $(KDIR)/dsa_idx_score_gaudi2.o $(KDIR)/dsa_idx_score_raw16_gaudi2.o $(KDIR)/dsa_idx_score_bf16_gaudi2.o \
+            $(KDIR)/dsa_idx_select_gaudi2.o $(KDIR)/dsa_idx_pack0_gaudi2.o $(KDIR)/dsa_idx_pack1_gaudi2.o $(KDIR)/dsa_idx_pack2_gaudi2.o \
+            $(KDIR)/dsa_idx_stream_score_gaudi2.o $(KDIR)/dsa_idx_stream_sel_gaudi2.o $(KDIR)/dsa_idx_stream_pack_gaudi2.o \
+            $(KDIR)/dsa_kv_write_fp8_gaudi2.o $(KDIR)/dsa_kv_write_bf16_gaudi2.o \
+            $(KDIR)/dsa_gather_fp8_gaudi2.o $(KDIR)/dsa_gather_bf16_gaudi2.o \
+            $(KDIR)/dsa_softmax_gaudi2.o $(KDIR)/dsa_out_gaudi2.o \
+            $(KDIR)/dsa_softmax_linear_gaudi2.o $(KDIR)/dsa_kv_unpack_bf16_gaudi2.o \
+            $(KDIR)/dsa_kv_zero_tail_bf16_gaudi2.o $(KDIR)/dsa_q_quant_fp8_gaudi2.o \
+            $(KDIR)/dsa_gather_fp8_mme_gaudi2.o $(KDIR)/dsa_kv_repack_fp8_gaudi2.o \
+            $(KDIR)/dsa_softmax_fp8_gaudi2.o \
+            $(KDIR)/dsa_softmax_masked_bf16_gaudi2.o $(KDIR)/dsa_softmax_masked_fp8_gaudi2.o
+KERNEL_OBJS += $(DSA_OBJS)
+
+# ---- NemoChonk fused wide-residual write + next read(s) + RMSNorm(s) (R1 #11, 3 stream passes -> 1, bit-exact)
+$(KDIR)/nc_wres_wr_rn_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DREAD1 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_wr_rn2_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DREAD2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_wr2_rn_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DEXTRA -DREAD1 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_wr2_rn2_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DEXTRA -DREAD2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_read2_norm_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DREAD2_ONLY -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_wr_rn_fp8_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h $(TPC_SRC)/f8_row.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DREAD1_FP8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_wr2_scaled_rn_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DEXTRA_SCALED -DREAD1 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_wr2_scaled_rn2_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DEXTRA_SCALED -DREAD2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_wr2_scaled_rn_fp8_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h $(TPC_SRC)/f8_row.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DEXTRA_SCALED -DREAD1_FP8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_read_norm_dual_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h $(TPC_SRC)/f8_row.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DREAD1_ONLY -DDUAL1 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_read2_norm_dual_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h $(TPC_SRC)/f8_row.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DREAD2_ONLY -DDUAL1 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_wr_rn_dual_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h $(TPC_SRC)/f8_row.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DREAD1 -DDUAL1 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_wr_rn2_dual_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h $(TPC_SRC)/f8_row.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DREAD2 -DDUAL1 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_wr2_scaled_rn_dual_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h $(TPC_SRC)/f8_row.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DEXTRA_SCALED -DREAD1 -DDUAL1 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_wr2_scaled_rn2_dual_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h $(TPC_SRC)/f8_row.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DEXTRA_SCALED -DREAD2 -DDUAL1 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_wrs_rn_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSCALED_UPD -DREAD1 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_wrs_rn2_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSCALED_UPD -DREAD2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_wrs_rn_fp8_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h $(TPC_SRC)/f8_row.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSCALED_UPD -DREAD1_FP8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_wrs_rn_dual_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h $(TPC_SRC)/f8_row.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSCALED_UPD -DREAD1 -DDUAL1 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_wres_wrs_rn2_dual_gaudi2.o: $(TPC_SRC)/nc_wres_fused_gaudi2.c $(TPC_SRC)/ik_common.h $(TPC_SRC)/f8_row.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSCALED_UPD -DREAD2 -DDUAL1 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_fp8_descale_relu2_fp8_gaudi2.o: $(TPC_SRC)/nc_fp8_ffn_fused_gaudi2.c $(TPC_SRC)/ik_common.h $(TPC_SRC)/f8_row.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_fp8_descale_bf16_pair_gaudi2.o: $(TPC_SRC)/nc_fp8_descale_multi_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DOP_PAIR -x c++ -c $(notdir $<) -o $@
+$(KDIR)/nc_fp8_descale_bf16_triple_gaudi2.o: $(TPC_SRC)/nc_fp8_descale_multi_gaudi2.c $(TPC_SRC)/ik_common.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DOP_TRIPLE -x c++ -c $(notdir $<) -o $@
+WRES_FUSED_OBJS := $(KDIR)/nc_wres_wr_rn_gaudi2.o $(KDIR)/nc_wres_wr_rn2_gaudi2.o \
+                   $(KDIR)/nc_wres_wr2_rn_gaudi2.o $(KDIR)/nc_wres_wr2_rn2_gaudi2.o \
+                   $(KDIR)/nc_wres_read2_norm_gaudi2.o \
+                   $(KDIR)/nc_wres_wr_rn_fp8_gaudi2.o $(KDIR)/nc_wres_wr2_scaled_rn_gaudi2.o \
+                   $(KDIR)/nc_wres_wr2_scaled_rn2_gaudi2.o $(KDIR)/nc_wres_wr2_scaled_rn_fp8_gaudi2.o \
+                   $(KDIR)/nc_wres_read_norm_dual_gaudi2.o $(KDIR)/nc_wres_read2_norm_dual_gaudi2.o \
+                   $(KDIR)/nc_wres_wr_rn_dual_gaudi2.o $(KDIR)/nc_wres_wr_rn2_dual_gaudi2.o \
+                   $(KDIR)/nc_wres_wr2_scaled_rn_dual_gaudi2.o $(KDIR)/nc_wres_wr2_scaled_rn2_dual_gaudi2.o \
+                   $(KDIR)/nc_wres_wrs_rn_gaudi2.o $(KDIR)/nc_wres_wrs_rn2_gaudi2.o \
+                   $(KDIR)/nc_wres_wrs_rn_fp8_gaudi2.o $(KDIR)/nc_wres_wrs_rn_dual_gaudi2.o \
+                   $(KDIR)/nc_wres_wrs_rn2_dual_gaudi2.o \
+                   $(KDIR)/nc_fp8_descale_relu2_fp8_gaudi2.o \
+                   $(KDIR)/nc_fp8_descale_bf16_pair_gaudi2.o $(KDIR)/nc_fp8_descale_bf16_triple_gaudi2.o
+KERNEL_OBJS += $(WRES_FUSED_OBJS)
+
+# ---- Shared draft-only FP8 shortlist LM head + 24-core on-card coupled sampler (all families)
+$(KDIR)/draft_rmsnorm_fp8_gaudi2.o: $(TPC_SRC)/draft_shortlist_head_gaudi2.c $(TPC_SRC)/f8_row.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DNORM_BF16_FP8 -x c++ -c $(notdir $<) -o $@
+$(KDIR)/draft_samp_scale_bmax_gaudi2.o: $(TPC_SRC)/draft_shortlist_head_gaudi2.c $(TPC_SRC)/samp_noise.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DSAMP_SCALE_BMAX -x c++ -c $(notdir $<) -o $@
+$(KDIR)/draft_samp_bmax_raw_gaudi2.o: $(TPC_SRC)/draft_shortlist_head_gaudi2.c $(TPC_SRC)/samp_noise.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DSAMP_BMAX_RAW -x c++ -c $(notdir $<) -o $@
+$(KDIR)/draft_samp_init_gaudi2.o: $(TPC_SRC)/draft_shortlist_head_gaudi2.c $(TPC_SRC)/samp_noise.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DSAMP_INIT -x c++ -c $(notdir $<) -o $@
+$(KDIR)/draft_samp_part_gaudi2.o: $(TPC_SRC)/draft_shortlist_head_gaudi2.c $(TPC_SRC)/samp_noise.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DSAMP_PART -x c++ -c $(notdir $<) -o $@
+$(KDIR)/draft_samp_red_gaudi2.o: $(TPC_SRC)/draft_shortlist_head_gaudi2.c $(TPC_SRC)/samp_noise.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DSAMP_RED -x c++ -c $(notdir $<) -o $@
+$(KDIR)/draft_samp_gumbel_map_gaudi2.o: $(TPC_SRC)/draft_shortlist_head_gaudi2.c $(TPC_SRC)/samp_noise.h $(TPC_SRC)/samp_block_noise.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DSAMP_GUMBEL -DHAS_VMAP -x c++ -c $(notdir $<) -o $@
+$(KDIR)/draft_samp_gumbel_id_gaudi2.o: $(TPC_SRC)/draft_shortlist_head_gaudi2.c $(TPC_SRC)/samp_noise.h $(TPC_SRC)/samp_block_noise.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DSAMP_GUMBEL -x c++ -c $(notdir $<) -o $@
+$(KDIR)/draft_samp_final_gaudi2.o: $(TPC_SRC)/draft_shortlist_head_gaudi2.c $(TPC_SRC)/samp_noise.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -ffp-contract=off -DSAMP_FINAL -x c++ -c $(notdir $<) -o $@
+DRAFT_SHORTLIST_OBJS := $(KDIR)/draft_rmsnorm_fp8_gaudi2.o $(KDIR)/draft_samp_scale_bmax_gaudi2.o \
+                        $(KDIR)/draft_samp_bmax_raw_gaudi2.o $(KDIR)/draft_samp_init_gaudi2.o \
+                        $(KDIR)/draft_samp_part_gaudi2.o $(KDIR)/draft_samp_red_gaudi2.o \
+                        $(KDIR)/draft_samp_gumbel_map_gaudi2.o $(KDIR)/draft_samp_gumbel_id_gaudi2.o \
+                        $(KDIR)/draft_samp_final_gaudi2.o
+KERNEL_OBJS += $(DRAFT_SHORTLIST_OBJS)
+
+# ---- Grouped draft head: centres first, then only the rows of the best groups (all families)
+$(KDIR)/draft_group_pick_gaudi2.o: $(TPC_SRC)/draft_groups_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DG_PICK -x c++ -c $(notdir $<) -o $@
+$(KDIR)/draft_group_list_gaudi2.o: $(TPC_SRC)/draft_groups_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DG_LIST -x c++ -c $(notdir $<) -o $@
+$(KDIR)/draft_group_score_gaudi2.o: $(TPC_SRC)/draft_groups_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DG_SCORE -x c++ -c $(notdir $<) -o $@
+DRAFT_GROUP_OBJS := $(KDIR)/draft_group_pick_gaudi2.o $(KDIR)/draft_group_list_gaudi2.o $(KDIR)/draft_group_score_gaudi2.o
+KERNEL_OBJS += $(DRAFT_GROUP_OBJS)
 
 # The exponential these kernels share (last in this file, so that every object is in the list).
 $(filter $(foreach k,attn_combine attn128_combine attn_softmax_chunk attn_softmax_fresh attn_softmax_pack moe_route ds_softmax ds_softr df_softmax df_softr,$(KDIR)/$(k)%),$(KERNEL_OBJS) $(KDIR)/attn_softmax_chunkxs_gaudi2.o): $(TPC_SRC)/exp_decay.h

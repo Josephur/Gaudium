@@ -426,6 +426,7 @@ where
     F: FnMut(&Gguf, &TensorInfo) -> Result<Vec<(String, ViewSpec)>, GgufError>,
 {
     let mut done = Registered::default();
+    g.files.iter().for_each(|f| store.made_from(f.pin()));
     let src = g.source.display().to_string();
     for t in g.tensors() {
         let views = map(g, t)?;

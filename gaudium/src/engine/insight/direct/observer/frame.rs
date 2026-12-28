@@ -60,6 +60,7 @@ impl Reports {
 
 pub(super) struct Step {
     pub run: std::sync::Arc<str>,
+    pub job: Option<u64>,
     /// Of several lanes: which one the request is on, and how many there are.
     pub lane: Option<[usize; 2]>,
     pub step: u64,
@@ -222,6 +223,9 @@ impl Step {
             self.target.json(), self.draft.json(), fw::ARC_OBSERVER, sample.status,
             sample.elapsed.as_micros(), sample.ticks, self.dropped
         );
+        if let Some(job) = self.job {
+            write!(out, ",\"job\":{job}").unwrap();
+        }
         if let Some([lane, lanes]) = self.lane {
             write!(out, ",\"lane\":{lane},\"lanes\":{lanes}").unwrap();
         }
@@ -276,6 +280,7 @@ mod tests {
     fn test_step(rows: u32) -> Step {
         Step {
             run: "test".into(),
+            job: None,
             lane: None,
             step: 1,
             position: 12,
@@ -289,6 +294,19 @@ mod tests {
             target: Reports::default(),
             draft: Reports::default(),
             dropped: 0,
+        }
+    }
+
+    #[test]
+    fn reused_lane_keeps_the_job_of_each_observer_step() {
+        let model = &Model::routed("test", "BF16", 40);
+        for job in [Some(12), Some(1 << 36), None] {
+            let mut step = test_step(1);
+            step.lane = Some([2, 4]);
+            step.job = job;
+            let frame = step.json(model, Sample::checked(model, 1, vec![], 0));
+            let parsed = parse_json(&frame).unwrap();
+            assert_eq!(parsed.get("job").and_then(|j| j.as_u64()), job);
         }
     }
 

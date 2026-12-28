@@ -121,12 +121,7 @@ pub(super) fn pf_graph(
     })
 }
 
-/// The decode-step buckets of a context of `max_chunks` chunks (every rung a decode can reach).
-pub(in crate::engine) fn step_buckets(max_chunks: u64) -> Vec<u64> {
-    let mut v: Vec<u64> = (1..=max_chunks).map(|n| step_bucket(n, max_chunks)).collect();
-    v.dedup();
-    v
-}
+pub(in crate::engine) use crate::engine::graph_shared::step_buckets;
 
 /// Every `(tile width, chunks)` a text prefill of a prompt of up to `max_ctx` rows runs, by the
 /// prefill's own tile picker (`text_tile_at`, `tile_chunks`).

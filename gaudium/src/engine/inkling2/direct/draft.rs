@@ -18,7 +18,7 @@ use crate::engine::inkling2::{
     mtp::{self, MtpConfig, MtpGeom, MtpPacker, MtpTap, StMtp, MTP_FILE},
     IkDims,
 };
-use crate::engine::qwen3::spec::WidthPolicy;
+use crate::engine::shared::spec::WidthPolicy;
 use crate::safetensors::SafetensorsStore;
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::GraphBuilder;
@@ -176,11 +176,15 @@ fn head_bias(head: &[u8], b: &[u8]) -> Vec<u8> {
     })
 }
 
+/// The file of the drafter in the folder of a checkpoint, every header in it checked.
+pub(super) fn file(dir: &Path) -> Result<SafetensorsStore> {
+    SafetensorsStore::open_file(dir.join(MTP_FILE)).map_err(|e| format!("open the drafter: {MTP_FILE}: {e}"))
+}
+
 /// The drafter's weights `names` with their bytes, as the graphs read them. `head`: the packed
 /// unembedding. What [`fold`] makes is left out.
-pub(super) fn weights(dir: &Path, g: &MtpGeom, names: &[&str], head: &[u8], put: &mut dyn FnMut(&str, Vec<u8>) -> Result<()>) -> Result<()> {
-    let store = SafetensorsStore::open_file(dir.join(MTP_FILE)).map_err(|e| format!("open {MTP_FILE}: {e}"))?;
-    let source = StMtp(&store);
+pub(super) fn weights(store: &SafetensorsStore, g: &MtpGeom, names: &[&str], head: &[u8], put: &mut dyn FnMut(&str, Vec<u8>) -> Result<()>) -> Result<()> {
+    let source = StMtp(store);
     let packer = MtpPacker::new(&source, g);
     for &name in names {
         match packer.pack(name)? {

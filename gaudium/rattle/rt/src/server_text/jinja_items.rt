@@ -1,0 +1,77 @@
+//! What a chat template is made of, as it is handed to the Rust side: a flat list in which every value and every block
+//! stands behind its parts. `rattle/src/server_text/jinja.rs` has the same numbers.
+#![dialect(Rust)]
+
+/// How deep expressions and blocks may nest, as `MAX_NEST` of the Rust side.
+pub(crate) const MAX_NEST: usize = 100;
+
+// What the kinds of `Item` are. Values, whose parts are the values before them:
+pub(crate) const V_NONE: u8 = 0;
+pub(crate) const V_FALSE: u8 = 1;
+pub(crate) const V_TRUE: u8 = 2;
+pub(crate) const V_INT: u8 = 3;
+pub(crate) const V_FLOAT: u8 = 4;
+pub(crate) const V_STR: u8 = 5;
+pub(crate) const V_NAME: u8 = 6;
+pub(crate) const V_LIST: u8 = 7;
+pub(crate) const V_DICT: u8 = 8;
+pub(crate) const V_ATTR: u8 = 9;
+pub(crate) const V_INDEX: u8 = 10;
+/// `what` has a bit for each of its three parts that is there.
+pub(crate) const V_SLICE: u8 = 11;
+/// `n` arguments and `m` with a name.
+pub(crate) const V_CALL: u8 = 12;
+pub(crate) const V_FILTER: u8 = 13;
+/// `what` is 1 behind a `not`.
+pub(crate) const V_TEST: u8 = 14;
+pub(crate) const V_NOT: u8 = 15;
+pub(crate) const V_NEG: u8 = 16;
+/// `what` is its operator, one of `OPS` or of these.
+pub(crate) const V_BINARY: u8 = 17;
+pub(crate) const V_COND: u8 = 18;
+/// The value before it is the argument of this name.
+pub(crate) const V_KEYWORD: u8 = 19;
+/// The value before the last one goes.
+pub(crate) const V_REPLACE: u8 = 20;
+
+pub(crate) const OP_OR: u8 = 25;
+pub(crate) const OP_AND: u8 = 26;
+pub(crate) const OP_IN: u8 = 27;
+pub(crate) const OP_NOT_IN: u8 = 28;
+pub(crate) const NO_OP: u8 = 255;
+
+/// A part of the parsed template, in the order in which it is built.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Item {
+    pub(crate) kind: u8,
+    pub(crate) what: u8,
+    pub(crate) n: u32,
+    pub(crate) m: u32,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
+}
+
+pub(crate) const ITEM: Item = Item { kind: 0, what: 0, n: 0, m: 0, at: 0, len: 0 };
+
+// Statements among the items, whose parts are the values and targets before them:
+pub(crate) const S_TEXT: u8 = 32;
+pub(crate) const S_OUTPUT: u8 = 33;
+/// The name of something that is set or looped over.
+pub(crate) const S_TARGET: u8 = 34;
+pub(crate) const S_IF: u8 = 35;
+pub(crate) const S_ELIF: u8 = 36;
+pub(crate) const S_ELSE: u8 = 37;
+pub(crate) const S_END: u8 = 38;
+/// `n` targets; `what` is 1 with a condition.
+pub(crate) const S_FOR: u8 = 39;
+pub(crate) const S_SET: u8 = 40;
+pub(crate) const S_SET_ATTR: u8 = 41;
+pub(crate) const S_SET_BLOCK: u8 = 42;
+/// A parameter of a macro; `what` is 1 with a default.
+pub(crate) const S_PARAMETER: u8 = 43;
+pub(crate) const S_MACRO: u8 = 44;
+pub(crate) const S_DO: u8 = 45;
+pub(crate) const S_GENERATION: u8 = 46;
+pub(crate) const S_BREAK: u8 = 47;
+pub(crate) const S_CONTINUE: u8 = 48;

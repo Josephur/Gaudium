@@ -158,11 +158,15 @@ pub(crate) fn write_observations(out: &mut impl Write, tag: u8) -> io::Result<()
     }
     if options::get().observatory {
         for record in crate::observatory::forward() {
-            out.write_all(&[tag, RECORD])?;
-            text(out, record.as_bytes())?;
+            write_record(out, tag, &record)?;
         }
     }
     Ok(())
+}
+
+pub(crate) fn write_record(out: &mut impl Write, tag: u8, record: &str) -> io::Result<()> {
+    out.write_all(&[tag, RECORD])?;
+    text(out, record.as_bytes())
 }
 
 /// One forwarded observation: a record is published in the parent's stream, a profile block

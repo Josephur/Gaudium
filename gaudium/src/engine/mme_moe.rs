@@ -147,33 +147,7 @@ pub fn mme_wave_required_elfs(spec: &ModelSpec) -> &'static [&'static str] {
     }
 }
 
-/// Returns `true` for recipe-fingerprint hash keys belonging exclusively to Wave MME kernels or
-/// `libgaudium_mme.so`. Non-Wave-MME graphs (such as wide `T = 2048` BF16 `moe_bf16` prefill
-/// tiles, `head_t1`, and drafter graphs) omit these keys from their recipe cache fingerprint so
-/// enabling or updating Wave MME kernels preserves existing stock recipe caches.
-pub fn is_mme_wave_only_hash_key(key: &str) -> bool {
-    key == crate::kernels::MME_GLUE
-        || matches!(
-            key,
-            "GAUDIUM_MGATHER_ELF"
-                | "GAUDIUM_MCOMB_ELF"
-                | "GAUDIUM_MWPLAN_ELF"
-                | "GAUDIUM_MWSWIGLU_ELF"
-                | "GAUDIUM_MWPLAN8_ELF"
-                | "GAUDIUM_MWGATHER8_ELF"
-                | "GAUDIUM_MWSWIGLU8_ELF"
-                | "GAUDIUM_MWCOMB8_ELF"
-        )
-}
-
-/// Synapse graph-compiler toggles required on Wave MME graphs so Synapse keeps each `W12`/`W3`
-/// slot reading its persistent HBM weight pointer directly (preventing shared-weight SRAM reuse
-/// slicing across slots that firmware redirects to distinct experts), while preserving on-chip
-/// SRAM and MME CD-concurrency for every GEMM in the graph.
-pub const MME_WAVE_GC_SETTINGS: &[(&str, &str)] = &[
-    ("SRAM_SLICER_SHARED_MME_INPUT_EXPANSION_ENABLED", "false"),
-    ("ENABLE_LB_CACHE_REUSED_SLICES", "false"),
-];
+pub use crate::mme::layout::{is_mme_wave_only_hash_key, MME_WAVE_GC_SETTINGS};
 
 /// Verified Wave MME geometry `(c, req_slots, wave_slots, n_waves, total_slots)` for one batch width `t`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,7 +211,8 @@ pub fn mme_wave_bf16_supported_family(family: ModelFamily) -> bool {
         | ModelFamily::Gemma4
         | ModelFamily::Gemma4Assistant
         | ModelFamily::Inkling2
-        | ModelFamily::MuseGlimmer => false,
+        | ModelFamily::MuseGlimmer
+        | ModelFamily::NemoChonk => false,
     }
 }
 
@@ -2457,6 +2432,7 @@ mod tests {
             ModelFamily::Inkling2,
             ModelFamily::Qwen4Moe,
             ModelFamily::MuseGlimmer,
+            ModelFamily::NemoChonk,
         ];
         for fam in all {
             let supported = mme_wave_bf16_supported_family(fam);
@@ -2469,7 +2445,8 @@ mod tests {
                 | ModelFamily::Gemma4
                 | ModelFamily::Gemma4Assistant
                 | ModelFamily::Inkling2
-                | ModelFamily::MuseGlimmer => assert!(!supported),
+                | ModelFamily::MuseGlimmer
+                | ModelFamily::NemoChonk => assert!(!supported),
             }
         }
     }

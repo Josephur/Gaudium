@@ -1352,7 +1352,8 @@ fn begin_lane(eng: &mut Gemma4Engine, lane: usize, job: LaneJob) -> Result<Optio
     } else {
         format!("K=0 {wprec} greedy")
     };
-    eng.live.begin_lane(lane, prompt.len() as u64, &label, live_alone(eng));
+    let running = eng.lanes.as_ref().map_or(1, |rt| rt.table.busy() as usize);
+    eng.live.begin_lane(lane, prompt.len() as u64, &label, running);
 
     eng.breaker = breaker.clone();
     // step taps: every request tells them its lane's prompt before the prefill writes the lane's
@@ -2894,7 +2895,7 @@ mod tests {
                 assert!(kept.contains(&format!("s{j}_D0_kblk")));
                 assert!(kept.contains(&format!("s{j}_D4_vblk")));
             }
-            let caches = crate::engine::qwen3::spec::dspine::tests::assert_partial_caches_kept(&gb);
+            let caches = crate::engine::shared::drafts::dspine::tests::assert_partial_caches_kept(&gb);
             assert!(caches >= blk.len());
             let mut bytes_per_slot = [0; 3];
             for (name, _, dims, bytes) in gb.persistent_tensor_specs() {

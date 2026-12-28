@@ -3,7 +3,8 @@
 pub(in crate::engine::qwen4::direct) mod batch;
 use super::super::draft::{self, DraftPlan, Geometry, Layout, Seat};
 use super::*;
-use crate::engine::{qwen3::spec::dflash2::DFlash2Cfg, ModelSpec};
+use crate::engine::ModelSpec;
+use crate::engine::shared::drafts::dflash2::DFlash2Cfg;
 use g2cf_exec::tpc::{
     Element::{Bf16, I32},
     Operand::{Input, Output},
@@ -614,7 +615,7 @@ fn published_widths_bind_and_authenticate_taps_context_and_readout() -> Result<(
     let spec = crate::engine::qwen4::tests::spec_35b();
     let mut cfg = crate::engine::qwen4::tests::drafter_cfg();
     cfg.nvd = NV;
-    let short = crate::engine::qwen3::KV_CHUNK;
+    let short = crate::engine::shared::kv::KV_CHUNK;
     let dir = std::path::PathBuf::from(std::env::var("GAUDIUM_KERNELS")?);
     let mut images = Images::default();
     for (rows, lmax) in [(64, short), (32, short), (8, short), (4, short), (2, short),
@@ -635,7 +636,7 @@ fn published_widths_bind_and_authenticate_taps_context_and_readout() -> Result<(
 #[test]
 fn a_drafter_reads_the_rows_kept_for_its_lane() -> Result<()> {
     use crate::engine::qwen4::direct::planner::Parts;
-    let (spec, ctx) = (crate::engine::qwen4::tests::spec_35b(), crate::engine::qwen3::KV_CHUNK);
+    let (spec, ctx) = (crate::engine::qwen4::tests::spec_35b(), crate::engine::shared::kv::KV_CHUNK);
     let mut cfg = crate::engine::qwen4::tests::drafter_cfg();
     cfg.nvd = NV;
     cfg.plan_context(ctx, 64, true);

@@ -501,7 +501,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         Gemma 4 Direct and Qwen4 Direct (whole 4,096-row chunks) and
                         Qwen3 / Qwen3.8 Direct above 4,096 positions (16,384-row
                         chunks); the Direct engines copy by eDMA programs prepared
-                        at load (see docs/prefix-park.md)
+                        at load (see docs/prefix-park.md). Direct NemoChonk does not
+                        park yet and refuses the option when served alone
   --prefix-park-rows <N|id=N>
                         Rows of a prompt one parking slot holds (default: 4096; from 1
                         to 1048576); id=N for one model, as --prefix-park-gb. A longer
@@ -520,14 +521,15 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         for its user only) copies that part from disk and reads only
                         the rest, in any later process. Direct Qwen3/3.6/3.8 with a
                         context above 4,096, Direct Muse Glimmer, Direct Gemma 4,
-                        Direct Inkling 2 and block-verifier Direct Qwen4, with one
-                        or several lanes.
-                        Several lanes save and restore through host memory
-                        (--cache-ram) while the others reply. A file is taken only
-                        by a load of the same build, checkpoint, drafter, kernels,
-                        weight and K/V formats, positions and prompt tiles (not:
-                        the same context or number of lanes), and only
-                        when every checksum holds; otherwise the log says why and the
+                        Direct Inkling 2, block-verifier Direct Qwen4 and Direct
+                        NemoChonk support one or several lanes. NemoChonk saves
+                        whole text tiles and stages the full snapshot in host
+                        memory. It requires the same context, stage partition,
+                        layout and indexer format. With --cache-ram off the
+                        staging memory is released after each copy.
+                        A file requires the same build, checkpoint, drafter,
+                        kernels, weight and K/V formats, positions and prompt
+                        tiles. If any checksum fails, the file is skipped and the
                         prompt is read. A restored prompt skips the code that reads
                         prompts: never use one to qualify a change of that code (see
                         docs/prompt-store.md)
@@ -657,7 +659,24 @@ Serve options:
                         attention rows stay in place). On Qwen4,
                         Qwen3.8 and Muse Glimmer Direct the context comes first: the
                         count, given or default, shrinks to what fits beside the
-                        context, down to 0 (logged with the numbers)
+                        context, down to 0 (logged with the numbers). Direct NemoChonk
+                        (any N > 0) keeps two positions per lane in host memory: the
+                        ends of the first and of the latest prompt it read
+  --cards <PCI,..|id=PCI,..>  The cards of a Direct model by PCI address, 1 to 8. Each
+                        holds the whole model and serves --parallel requests of its
+                        own at the context of one card: more cards take more users,
+                        not a longer context. A request goes to the card with the
+                        fewest, or to the one that holds its chat. On Qwen4, Muse
+                        Glimmer and the Qwen3 family Direct (there in prompt tiles
+                        of 512 rows) with --parallel 1 all cards read a
+                        prompt of 8,192 tokens or more together while no other
+                        request runs, and one of them reads on alone when another
+                        comes. Not yet with more requests a card, images, audio,
+                        steering or readouts, which one card reads as before.
+                        NemoChonk is split over its cards instead. A table in
+                        host memory (--ple-tier) is there once for all cards.
+                        Needs GAUDIUM_CARD_LAUNCH, and does not go with the card
+                        queue, embeddings or DFusion
   --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for
                         generation, up to 64 for embedding models and on the Direct
                         engine; pass <id>=<N> for a
@@ -689,12 +708,14 @@ Serve options:
                         step from its own acceptance and the measured step times;
                         with checkpoint every lane steps at the narrowest. Inkling 2
                         models (dense or routed, text or vision) run parallel lanes at
-                        K = 0 or with batched MTP (--draft-model <id>=mtp). Other models
+                        K = 0 or with batched MTP (--draft-model <id>=mtp). Direct
+                        NemoChonk admits 1 to 16 lanes when memory fits. Other models
                         are served with one lane (the log says why). /props total_slots
                         and /slots show the lanes. With --cache-ram, models with a
                         host-RAM tier (Qwen3/3.5/3.8, and Direct Muse Glimmer,
                         Gemma 4 and Qwen4) share one host-RAM store across lanes,
-                        while Inkling 2 reuses its on-card prefix rings
+                        while Inkling 2 reuses its on-card prefix rings and
+                        NemoChonk its own two kept positions per lane
   --max-choices <N>     Choices a chat completion may ask for with n (default: 8; at
                         most 64); a larger n is refused with a 400. A greedy request
                         runs once and returns that stream as every choice; sampled
@@ -749,8 +770,10 @@ Serve options:
                         buffers come on top, and 128 MiB for a moment at each load;
                         all of it is asked for against what the host has left at that
                         moment, and an engine that cannot have it serves without the
-                        cache. Direct models keep theirs in
-                        their worker, until the model is unloaded. Needs
+                        cache. Direct NemoChonk uses the server store across
+                        loads and streams one stage at a time through existing
+                        transfer buffers. Other Direct models keep their cache
+                        in their worker until unload. Needs
                         --prefix-cache > 0; about 64 KiB per token and 0.15 GiB per
                         kept position for a 16-attention-layer, 48-DeltaNet-layer model
   --response-store <N>  Responses POST /v1/responses keeps in host memory for GET
@@ -829,7 +852,9 @@ Serve options:
                         drafts with the model's own MTP head (no checkpoint; 4 drafts,
                         3 in the routed mixture-of-experts form; an Inkling 2 model:
                         its block drafter, 1 draft in its routed form, 7 dense, as
-                        --spec mtp finds it).
+                        --spec mtp finds it). Direct NemoChonk uses MTP-3 when the
+                        checkpoint includes it. <id>=off disables drafting for that
+                        alias. Requests may select K=0 with gaudium_method "0".
                         A request with presence / frequency / repetition penalties
                         or logit_bias, or with structured output, has its tokens
                         picked on the host from the logits, over every generated
@@ -895,7 +920,11 @@ Serve options:
                         matrix of the layers; of Qwen4 it covers the routed experts
                         only, the rest stays BF16 and no table is needed (also
                         called hybrid-moe-fp8 or moe-fp8, which Inkling 2 takes
-                        too), and fp8-all covers every matrix of its layers. The
+                        too), and fp8-all covers every matrix of its layers. Of
+                        Direct NemoChonk, hybrid-moe-fp8 covers the routed experts
+                        and the drafter's head, and fp8 also the dense blocks, the
+                        shared experts and the recurrent mixers' two wide products;
+                        its attention stays BF16 (see --nemochonk-direct). The
                         embedding, the output layer and the norms stay BF16. Or
                         lbf16 (opt-in lossless BF16 compression, 1-lane Direct
                         Muse Glimmer only: ~10.9 GiB less card memory, bit-exact
@@ -1037,6 +1066,9 @@ Serve options:
                         Muse Glimmer Direct keeps BF16 keys and takes bf16 or, with
                         FP8 weights, bf16-fp8, its default there
                         Gemma 4 Direct takes fp8 for its global layers, and no table
+  --indexer-cache <id=d>
+                        Sparse-attention indexer key cache of model <id> (NemoChonk Direct):
+                        fp8 (default, group-128) or bf16
   --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free
                         analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt
                         if present, else analytical)
@@ -1068,7 +1100,8 @@ Serve options:
                         same with it on or off. /props says ghost_drafts when it is on;
                         the Web UI then offers it in its settings. Requests that do not
                         ask are unchanged. On Direct every model that drafts shows them,
-                        also with --parallel. Of the graph engines only the Qwen one
+                        also with --parallel, except NemoChonk, which refuses the option
+                        when served alone. Of the graph engines only the Qwen one
                         does, for chain DSpine / MTP steps without --parallel
   --xray                Offer the Web UI's X-ray mode (default: off): the page then shows
                         a toggle that asks for logprobs with each reply and shades every
@@ -1270,6 +1303,9 @@ Engine environment variables:
   GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:
                         weight bytes that are not in the page cache are read directly)
   GAUDIUM_LOAD_THREADS  The same as --load-threads
+  GAUDIUM_RATTLE        Only in a build with the feature rattle (tools/rattle/cargo): the
+                        language of the parts that exist in two. rattle (default), rust,
+                        or both = run each call in both, compare the answers, use Rust's
   GAUDIUM_ACQUIRE_RETRIES  Attempts to acquire the card at start, 2 s apart (default: 10)
   GAUDIUM_PIN_STALL_S   Seconds per started GiB a pin of host memory for the device may
                         take before the log says [pin] STALL with the host's memory
@@ -1287,6 +1323,15 @@ Engine environment variables:
                         them for the divergence a steering dose causes)
   GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a
                         request (default: a summary)
+  GAUDIUM_CARD_LAUNCH   The command that starts a program with one card in its sight, for
+                        --cards: {pci} and {module} in it stand for the card's address
+                        and module number, and the program follows it (no default)
+  GAUDIUM_CARD_BOARD    A file in host memory, new for every start, over which 2 to 8
+                        processes on a card each read the prompt of --generate
+                        --q4-direct together, block by block in turn. All get the same
+                        request, and GAUDI_CARD_STAGE_RANK (0 writes the reply) and
+                        GAUDI_CARD_WORLD_SIZE. Without pictures, kept prompts,
+                        readouts and steering (default: one card)
   GAUDIUM_STEER_ROWS_DUMP  A calibration tool (Gemma 4 with --steer): <dir> writes the
                         steered layer's rows of the last 16 tokens of every prompt
                         whose reading is taken (BF16, before the projection) to
@@ -1314,6 +1359,9 @@ Engine environment variables:
                         keep their prompts in the lanes alone, not on the
                         card beside them (--prefix-park-gb), in host memory
                         (--cache-ram) or on disk (--prompt-store). Default: they do.
+  GAUDIUM_SHARED_TABLES  Where a worker of --cards finds the lookup tables its server
+                        keeps in host memory once for all cards, with commas between
+                        them. The server sets it for each worker it starts.
   GAUDIUM_DIRECT_CACHE_RAM  Bytes of host memory a Direct worker may keep
                         prompts in. The server sets it for each worker it starts:
                         what its other models have left of --cache-ram.
@@ -1355,6 +1403,11 @@ Engine environment variables:
                         that runs alone, its readout or a decode step; pairs of tiles
                         are not counted). On a --q4-direct-model: the same of the
                         steps that write, with the time of each kind of operation.
+                        On exact NemoChonk, count cached decode and MTP submissions
+                        together. Report MME and TPC queue coverage and time outside
+                        both queues. Marked calls include trace costs. Set
+                        GAUDIUM_NEMO_PROFILE=1 for stage and draft times, host gaps
+                        between calls on a rank and mean accepted drafts in --generate.
                         Several windows: first,count;first,count.
                         Set at all (0,0), an --ik2-direct model also prints each
                         program it prepares and, at its end, its steps by shape
@@ -1770,6 +1823,10 @@ Generate options:
   --mg-direct-verify <model> <ref> <kernels> <H6>  Verify Muse Glimmer Direct-SCAL
                         kernels, layers and full-model logits against CPU references
                         (opens the leased card; no server).
+  --nc-direct-check <mode> <kernels> <model> <H6>  Verify and time NemoChonk Direct-SCAL
+                        MXFP4/expert/residual kernels on one leased card (mode: kernels).
+                        wide-v2-compare:<flash_dir>:<ref_root> compares packed and
+                        expanded FP8 expert blocks and reloads using <model> for Nano.
   --q3-direct-batch     Run standalone Qwen3 / Qwen3.8 Direct-SCAL batched generation.
   --q4-direct-batch     Run standalone Qwen4 Direct-SCAL batched generation.
                         Both require --model <dir>, --kernels <dir> and --h6 <file>.
@@ -1825,6 +1882,316 @@ Generate options:
                         takes images on every lane, with and without the drafter,
                         encoded on the card (--vision-max-patches up to 8188, or
                         --model-vision <id>=card:<patches>), and no video.
+  --nemochonk-direct <H6> Direct-SCAL for NemoChonk (Mistral 5) on 1..=N cards.
+                        Select cards strictly by PCI address with --cards <pci0,...>
+                        (or GAUDIUM_CARDS / IG_PCI). Default multi-card transport uses
+                        host memory (--nemochonk-transport host); direct card-to-card
+                        RDMA (nic-rawdb, nic-wtd) is off by default and requires
+                        --nemochonk-net-fw. --nemochonk-verify-transport enables
+                        per-transfer 64-bit checksums. --precision chooses the weight
+                        formats of the load: bf16 (default; routed experts as in the
+                        file), hybrid-moe-fp8 (GAUDIUM_NEMO_FP8=1: FP8 experts and FP8
+                        draft head) or fp8 (also GAUDIUM_NEMO_DENSE=fp8 and
+                        GAUDIUM_NEMO_MIXERS=fp8); attention and the experts' latent
+                        projections are BF16 without GAUDIUM_NEMO_FULL_FP8=1, the target's
+                        head without GAUDIUM_NEMO_TARGET_HEAD=fp8 and the drafter's layers
+                        without GAUDIUM_NEMO_DRAFTER_LAYERS=fp8. A GAUDIUM_NEMO_* setting
+                        that contradicts the word refuses the load before a card is
+                        opened; auto leaves the formats to those settings. With --serve,
+                        pass --nemochonk-direct-model <id> (repeatable) and
+                        --precision <id>=<p>.
+                        Host transport supports Context Radar, Mind Reader and
+                        Observatory with matching --direct-nic and routed NIC
+                        images. For SSE, request gaudium_insight=true to include
+                        a stream. Network transport reserves the scale-up image.
+  --nemochonk-load-check
+                        Qualify 1..=N-card NemoChonk placement, parallel weight upload,
+                        HBM readback spot-checks and border transport hops (--model <dir>,
+                        optional --cards, --max-ctx, --lanes, --no-mtp, --verify-transport).
+  --nemochonk-ref-check Run 1..=N-card NemoChonk Direct-SCAL inference and verify logits,
+                        greedy tokens, per-block streams (--dump-blocks) and 3-deep MTP
+                        (--test-mtp) against CPU reference dumps (--model, --kernels, --h6,
+                        --ref <dir>, optional --cards, --max-ctx, --lanes, --gen <n>,
+                        --tile-rows <n>, --bench-prefill <csv>, --bf16-kv, --fp8-kv).
+  --nemochonk-pipeline-check
+                        Qualify 1..=N-card NemoChonk multi-user pipelining (4 concurrent
+                        users with cancellation and streaming; --skip-multi to omit),
+                        built-in 3-deep MTP + prompt lookup token-for-token equality
+                        against K=0 (greedy and seeded sampling; --skip-mtp to omit),
+                        optional GDMTAPS1 capture (--tap-out <dir>, --tap-blocks <csv>),
+                        and per-stage step breakdowns (GAUDIUM_NEMO_PROFILE=1; set
+                        GAUDIUM_NEMO_NO_DECODE_CACHE=1 to bypass cached joined decode DAGs,
+                        GAUDIUM_NEMO_PREWARM=0 to skip load-time hot decode pre-warming,
+                        GAUDIUM_NEMO_FP8=0|1 for the FP8 mode of a load: V2 FP8-143 SRAM-B
+                        experts and the full FP8 draft head, default 0 (BF16 and the file's
+                        experts, unchanged); a part's own variable wins over the mode,
+                        GAUDIUM_NEMO_LBF16_TRUNK=0|1|speed (default off) streams
+                        lossless BF16 trunk weights. Mode 1 keeps expanding FFNs
+                        raw. Experimental speed also keeps matrices raw when
+                        modeled unpack and synchronization costs outweigh saved
+                        reads. Both modes require cached BF16 execution.
+                        GAUDIUM_NEMO_LBF16_HEAD=0|1 packs the shared output matrix,
+                        GAUDIUM_NEMO_LBF16_DRAFTER=0|1 packs MTP projections (both
+                        default off, lossless 4E v7, BF16 execution only),
+                        GAUDIUM_NEMO_MOE_V2=0|1 for the V2 FP8-143 SRAM-B experts alone (a
+                        stage that cannot run them refuses the load before it opens its card),
+                        GAUDIUM_NEMO_DENSE=bf16|fp8 for the dense FFN blocks and the shared
+                        experts, default bf16 in every mode,
+                        GAUDIUM_NEMO_MIXERS=bf16|fp8 for the wide products of each
+                        recurrent mixer (wqkv, wo_gate, wo), default bf16 in every mode,
+                        GAUDIUM_NEMO_FULL_FP8=0|1 for every large product of the blocks in
+                        FP8 (default 0): the FP8 mode, GAUDIUM_NEMO_DENSE=fp8 and
+                        GAUDIUM_NEMO_MIXERS=fp8, and also the attention products (wq, wk,
+                        wv, wo) and the experts' latent projections (down_proj, up_proj);
+                        routers, decay, beta and index projections, norms, embeddings, the
+                        drafter's layers and the target's head stay BF16 or FP32 (the last
+                        two have variables of their own), and a part's own variable wins,
+                        GAUDIUM_NEMO_MIXERS_BF16=<block,...> for blocks whose mixer stays
+                        BF16 in a load that has it in FP8,
+                        GAUDIUM_NEMO_DRAFTER_LAYERS=bf16|fp8 for the products of the
+                        built-in drafter's own layers (its input projection, attention
+                        wq, wk, wv, wo, latent projections and shared expert), default
+                        bf16 in every mode, also with GAUDIUM_NEMO_FULL_FP8=1; the target
+                        still checks every draft, so tokens stay those of K=0,
+                        GAUDIUM_NEMO_TARGET_HEAD=bf16|fp8 for the target's head
+                        (output.weight), default bf16 in every mode, also with
+                        GAUDIUM_NEMO_FULL_FP8=1; with GAUDIUM_DRAFT_SHORTLIST=0 the
+                        drafter scores with the same FP8 head,
+                        GAUDIUM_NEMO_PREFILL_ROWS as another name of GAUDIUM_NEMO_PREFILL_TILE.
+                        In BF16 or LBF16 tiles above 1024 rows need reports firmware.
+                        Multi-card prompts up to 16384 tokens use tiles of at most
+                        1024 rows even when a larger border is allocated.
+                        GAUDIUM_NEMO_STAGE_BALANCE=reads balances one target step and
+                        one draft by fixed reads on four cards in those same formats.
+                        Use blocks|decode|decode-k0|fullfp8 to choose what the cut
+                        of a model into its cards' stages evens out: the blocks (default),
+                        or the time each card is busy in a decode cycle with the drafter's
+                        drafts (decode) or without drafts (decode-k0), or the bytes each card
+                        reads in a cycle of a Full-FP8 load (fullfp8); the last card then
+                        holds fewer blocks and prompt tiles take longer on the others,
+                        GAUDIUM_NEMO_PREFILL_CHAIN=0|1 (default 0) to run all chunks of a
+                        wide expert block of a prompt tile as one program; it needs V2
+                        experts and more scratch memory on each card, and excludes
+                        GAUDIUM_NEMO_V2_OVERLAP=1,
+                        GAUDIUM_NEMO_STAGE_ORDER=listed|time|large-gemm-first|lbf16-pipe|bf16-burst for
+                        writing steps with V2 experts or with the joined BF16
+                        experts of GAUDIUM_NEMO_BF16_JOIN=1. Also orders checked
+                        exact prefill compute. Listed is the default and retains
+                        the original issue order. Use lbf16-pipe only with joined
+                        BF16 and GAUDIUM_NEMO_LBF16_TRUNK=1 or speed to issue
+                        independent SRAM weight fills ahead of their products.
+                        Use bf16-burst with joined pure BF16 or all three LBF16
+                        groups to issue ready matrix siblings together while
+                        preserving SRAM fill order,
+                        GAUDIUM_NEMO_DAG_SCHED=default|large-gemm-first|chain-time|chained-priority
+                                               |polish-burst|chain-polish-burst|feed-polish-burst|polish-short-cover
+                                               |polish-v2-gentle|chain-polish-v2|feed-polish-v2
+                                               |chain-ticket-local|feed-ticket-local|chain-v2-burst|chain-siblings
+                        default preserves the settings above. Other modes need V2 and the decode
+                        cache. large-gemm-first prioritizes large writing-step products after the
+                        selected stage order. polish-burst replaces the writing and cached MTP
+                        orders with a schedule that groups ready work with shared inputs.
+                        polish-short-cover favors work that fits while the other engine is busy
+                        in wide prefill, writing and cached MTP.
+                        chain-time, chained-priority, chain-polish-burst and feed-polish-burst
+                        require GAUDIUM_NEMO_PREFILL_CHAIN=1 and use time order for wide prefill.
+                        chain-time also uses time order for writing. chained-priority then favors
+                        ready matrix work in prefill and large products in writing.
+                        chain-polish-burst and feed-polish-burst use polish-burst for writing
+                        and cached MTP. feed-polish-burst also favors ready matrix work in prefill.
+                        polish-v2-gentle favors nearby ready work in wide prefill, writing
+                        and cached MTP. It tries moving critical operations ahead by one
+                        or two queue positions for up to three passes. Both cost estimates
+                        must hold steady or improve, and at least one must improve.
+                        chain-polish-v2 and feed-polish-v2 require GAUDIUM_NEMO_PREFILL_CHAIN=1.
+                        They apply the same passes after native time ordering in wide prefill.
+                        feed-polish-v2 also prioritizes ready matrix work before those passes.
+                        Both use polish-v2-gentle for writing and cached MTP.
+                        chain-ticket-local and chain-v2-burst use chain-polish-v2 wide prefill.
+                        feed-ticket-local uses feed-polish-v2 wide prefill. All three require
+                        GAUDIUM_NEMO_PREFILL_CHAIN=1 and apply the same three-pass optimization
+                        to writing and cached MTP. The ticket-local modes favor engine locality,
+                        matrix size and long remaining paths. chain-v2-burst groups ready work
+                        with shared inputs on the same engine.
+                        chain-siblings also requires GAUDIUM_NEMO_PREFILL_CHAIN=1. It uses
+                        chain-polish-v2 wide prefill. In writing and cached MTP it groups siblings
+                        even across unequal start estimates before applying the same passes,
+                        GAUDIUM_NEMO_PREPARE_AHEAD=1 to let a card prepare the programs of its
+                        next tile or step while the card before it still works on the input,
+                        GAUDIUM_NEMO_FINE_SCAN=1 for context buckets at 192K, 384K and 768K and
+                        evenly filled cores in the attention index of decode steps,
+                        GAUDIUM_NEMO_V2_COMPACT_HBM=0|1|speed|decode-speed (default 0).
+                        All opt-ins reserve packed V2 bytes and check session memory.
+                        1 balances weight bytes. speed balances decode and draft reads
+                        with prefill work. decode-speed balances one-row targets
+                        or four-row verification plus three drafts with MTP loaded.
+                        The parent builds a missing scan in <model>-gaudium-pc/nemo-v2.
+                        Workers require a valid scan. Refused with GAUDIUM_NEMO_MOE_V2=0,
+                        another GAUDIUM_NEMO_STAGE_BALANCE than blocks, or lbf16 weights,
+                        GAUDIUM_NEMO_MOE_SRAM=0|1 for dense and shared ReLU² in SRAM
+                        on 256/512/1024-row cached tiles and routed activations where
+                        they fit in 1-8 row joined V2 steps, default 0,
+                        GAUDIUM_NEMO_ASYNC_BORDERS=1 for two buffers per card border, so that a
+                        transfer overlaps the work on the next tile or step (default 0: one),
+                        GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing
+                        steps of up to four rows into the one program of the stage, with
+                        the same BF16 arithmetic (default 0; refused with the V2 FP8
+                        experts of GAUDIUM_NEMO_FP8=1 or GAUDIUM_NEMO_MOE_V2=1),
+                        GAUDIUM_NEMO_V2_OVERLAP=0|1 to run part of the activation of the
+                        V2 experts of prompt pieces of more than 64 rows next to their
+                        products, in fewer programs (default 0; same tokens; needs V2
+                        experts: GAUDIUM_NEMO_FP8=1 or GAUDIUM_NEMO_MOE_V2=1; about
+                        80 MiB more scratch where the experts are 4096 wide),
+                        GAUDIUM_NEMO_PREFILL_SCAN_SPLIT=0|1 to leave the unused top of
+                        a context bucket of 128K keys or more out of the key scan of
+                        prompt pieces (default 0; same tokens, more command pages),
+                        GAUDIUM_NEMO_PREFILL_DSA_ORDER=listed|time for the order in which
+                        the sparse attention of prompt pieces is issued, default listed,
+                        GAUDIUM_NEMO_PREFILL_DAG_ORDER=listed|time for every program of
+                        cached prompt pieces, default listed; time issues independent
+                        matrix and vector work together and joins the first panel of
+                        the key scan to its preparation (same tokens),
+                        GAUDIUM_NEMO_IDX_FASTPATH=0|1 to opt into the long-context decode
+                        HBM index fast path (24-TPC-balanced batches and pack slices, two
+                        raw banks in turn, QKV/indexer overlap, one pass over 64K keys for
+                        prompt pieces; the score rounding stays the same), default 0,
+                        GAUDIUM_NEMO_PREFILL_MASK_TAIL=0|1 to run a partial prompt in one
+                        padded wide tile with masked state and cache writes (default 0,
+                        overrides PREFILL_BUCKETS, uses reading steps for up to 16 rows),
+                        GAUDIUM_NEMO_PREFILL_BUCKETS=0|1 to split non-1,024 prompt tails into
+                        canonical cached tile widths (512..=1) and prewarm them under
+                        GAUDIUM_NEMO_PREWARM=1, default 0,
+                        GAUDIUM_NEMO_DSA_DENSE_SHORT=0|1 to bypass dsa_gather (and the redundant
+                        indexer scan while keeping idx_k_cache populated) when ctx <= topk and
+                        run batched dense MME QK/PV over contiguous KV, default 0,
+                        GAUDIUM_NEMO_DSA_FP8_MME=0|1 to keep gathered FP8 KV in FP8 and run
+                        Fp32Gemm::fp8_143 MME attention on FP8-KV prefill tiles (T >= 16),
+                        default 0,
+                        GAUDIUM_NEMO_DSA_FP8_MME_DECODE=0|1 to keep gathered FP8 KV in FP8 and
+                        run Fp32Gemm::fp8_143 MME attention on FP8-KV decode/verify (T = 1..=16)
+                        and MTP-3 drafter sparse attention, default 0,
+                        GAUDIUM_NEMO_DSA_CONTIG_KV=0|1 to keep the exact top-2,048 indexer mask
+                        while bypassing dsa_gather when 2,048 < kv_len <= 8,192 on prefill
+                        tiles (T >= 16) via contiguous batched MME QK/PV and
+                        dsa_softmax_masked_{bf16,fp8} (BF16 or FP8 KV), default 0,
+                        GAUDIUM_NEMO_PREFILL_TILE=1024|2048|4096|8192|auto for opt-in large-tile
+                        or adaptive MoE prefill (default 1024; 8192 requires SLOT_H=64 +
+                        SPLIT_MIXER=1 + POOL_PIN=1 and runs 8K in one single V2 MoE pass;
+                        auto picks 1024..8192 within zero-eviction command-page and HBM
+                        headroom, selecting 8192 only when SLOT_H=64 + SPLIT_MIXER=1 +
+                        POOL_PIN=1 are active and admitted),
+                        GAUDIUM_NEMO_PREFILL_SLOT_H=32|64 for opt-in 64-token stacked-row V2 FP8
+                        prefill slots (default 32; 64 uses 2x64 bit-exact MME tiles with fewer
+                        expert unpacks while writing/decode steps always stay <=32),
+                        GAUDIUM_NEMO_GDP_HEAD_PINGPONG=0|1 for opt-in 2-group head ping-pong
+                        GDP prefill overlap (default 0; splits the H heads into two halves so
+                        MME and TPC gdp_rows/gdp_next overlap with 0 extra state HBM, bit-exact),
+                        GAUDIUM_NEMO_PREFILL_POOL_PIN=0|1 for opt-in pool-aware prefill cache
+                        eviction (default 0; drops stale prefill context buckets before compiling
+                        the next bucket so wide_moe_cache and decode_cache suffer zero evictions,
+                        trims startup decode prewarm to T=1,4 across 512/2048/8192 and lets
+                        canonical T=1024 wide_moe co-reside alongside warm T=4096 when headroom
+                        allows, throttles prepare_ahead before wide_moe eviction, and lets
+                        GAUDIUM_NEMO_PREFILL_TILE=auto size against single-active-bucket fit),
+                        GAUDIUM_NEMO_PREFILL_ADAPTIVE_TILE=0|1 for opt-in multi-card per-prompt
+                        tile width selection (default 0; when world_size>1 and tile_rows>512,
+                        picks the largest power-of-2 tile in 2048..=tile_rows supplying at least
+                        2*world_size tiles, 512 for short prompts <=world_size*1024, and 1024 in
+                        between so 4-card Flash T=4096 runs <=4K at 512, 4K..16K at 1024,
+                        16K..32K at 2048, and >=32K at 4096 while single-card stays on full
+                        tile_rows; bit-exact),
+                        GAUDIUM_NEMO_PREFILL_SHORT_TILE=512|1024 for opt-in multi-card short-prompt
+                        adaptive tile width (default 1024; 512 requires GAUDIUM_NEMO_PREFILL_ADAPTIVE_TILE=1
+                        and enforces a strict two-width (512 / tile_rows) policy: <=2*world_size*1024
+                        (<=8K on 4-card Flash) runs prewarmed T=512 (16x512 = 84.2% pipeline fill)
+                        while >8K stays on prewarmed full tile_rows with zero intermediate T=1024/2048
+                        cold-compile cliffs and zero pool thrash, bit-exact),
+                        GAUDIUM_NEMO_CROSS_LANE_CACHE=0|1 for opt-in cross-lane fixed-prefill DAG
+                        sharing and canonical wide_moe_cache protection across B=8/B=16 lanes
+                        (default 0; shares provably lane-invariant fixed prefill Arc<PreparedDag>
+                        entries via 128-bit digest + explicit arena.state/bound_lane disjointness
+                        proof, scales prefill_cache capacity to max(8, lanes), reclaims stale
+                        prefill_cache before wide_moe_cache, and runs one-off non-canonical short
+                        prompt widths transiently so warm canonical wide_moe_cache never thrashes),
+                        GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=0|1 for opt-in split-width MoE prefill
+                        (default 0; on T=2048/4096 keeps WideMoeSchedule(V2) at full wide T while
+                        executing GDP, Sparse MQA, and Dense FFN as T/1024 sequential 1024-row
+                        sub-tiles reusing one compiled 1024-row program via eDMA slice staging,
+                        cutting prefill command pages ~2x-4x with bit-exact outputs so T=4096
+                        fits cleanly through 1M alongside GAUDIUM_NEMO_PREFILL_POOL_PIN=1),
+                        GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS=0|1 for opt-in full-T hoisting of
+                        row-independent BF16 GEMMs out of the 1024-row split-mixer loop (default
+                        0; requires GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1; executes Dense FFN directly
+                        at full T with zero SplitLoop eDMA copies, hoists GDP in_proj/gdp_gate and
+                        wo/wres_write around the 1024-row recurrence loop, and hoists Sparse MQA
+                        qkv/indexer projs/idx_prep and wo/wres_write around the 1024-row DSA/KV
+                        loop, reusing idle block_work with 0 extra stage HBM and bit-exact outputs),
+                        GAUDIUM_NEMO_PREFILL_ZERO_EDMA=0|1|gdp|auto for opt-in budget-gated
+                        direct-offset 1024-row hoisted mixer chunks (default 0; requires both
+                        GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1 and GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS=1;
+                        1 = full budget-gated GDP+Sparse across 8K..1M, gdp = GDP-only keeping
+                        Sparse in compact SplitLoop, auto = full GDP+Sparse at <=8K and page-delta
+                        capped <=3,500 pages at >8K so Nano 32K..1M has zero page bloat while
+                        preserving the 8K win and Flash GDP_PP=1 keeps GDP zero-eDMA across 8K..1M),
+                        GAUDIUM_LANE_SPREAD=1 for several users on several cards: the last
+                        card drafts for one user while another user's step is still on its
+                        way, drafted steps of different users enter one last-card cycle
+                        apart, and a prompt that waits on a card busy with steps gets its
+                        turn after four of them (same tokens; default 0, anything but 0
+                        and 1 is refused),
+                        --parallel accepts 1..=16 lanes subject to per-card memory.
+                        GAUDIUM_NEMO_PREFIX_CHECKPOINTS=0|1 adds a shared tile boundary
+                        halfway to the last reusable tile (default 0). Other values
+                        are refused. Requires --cache-ram or --prompt-store with saves.
+                        GAUDIUM_NEMO_PREFILL_INTERLEAVE=0|1 (default 0) rotates
+                        prompt tiles and keeps at most one tile ahead of active
+                        decode waves. Packed steps reuse complete groups of four
+                        lane slots. Other values are refused before opening.
+                        GAUDIUM_NEMO_PREFILL_CHUNK_FAIR=0|1 (default 0) rotates whole
+                        tiles when multiple prompts need prefill. Other values are refused.
+                        GAUDIUM_NEMO_LOOKUP_MAX=0..=15 sets the host suffix draft
+                        limit before built-in MTP. Default 0, or 4 with an explicit
+                        GAUDIUM_DIRECT_PROMPT_LOOKUP minimum. Its value 0 disables
+                        lookup. Each hit skips neural drafting. The anchor and drafts
+                        must fit the admitted verify rows on every stage.
+                        GAUDIUM_NEMO_WAVE_PACK=0|1 (default 0) groups five or more
+                        decoding lanes into stable batches of up to four. Smaller
+                        multi-card sets use stage balancing and measured pacing.
+                        Other values are refused before opening.
+                        GAUDIUM_NEMO_PACKED_STEP=0 disables automatic packed trunk steps
+                        (2..=4 ready lanes, <=16 rows). GAUDIUM_NEMO_BATCHED_DRAFT=0
+                        disables grouping compatible MTP depths. Both accept 1
+                        to enable. With GAUDIUM_NEMO_TARGET_HEAD=fp8 packed steps run only
+                        when asked for. GAUDIUM_NEMO_LBF16_TRUNK or _HEAD keeps them off,
+                        and =1 is then refused. Neither setting selects weights here.
+                        GAUDIUM_NEMO_MTP_MOE_V2=0|1 for the experts of the built-in drafter
+                        as V2 FP8 rows, default 0 in every mode, also with
+                        GAUDIUM_NEMO_FP8=1 and GAUDIUM_NEMO_FULL_FP8=1; the target still
+                        checks every draft, so tokens stay those of K=0,
+                        GAUDIUM_DRAFT_SHORTLIST=0|full-fp8|groups|65536..=131072 for the
+                        generic draft-only FP8 LM head (groups: score only the best groups
+                        of similar output rows and the text's recent rare tokens), default the
+                        full BF16 head,
+                        GAUDIUM_DRAFT_SHORTLIST_MAX_OOV=0.0..=1.0|off for host-side OOV
+                        full-head fallback, GAUDIUM_DRAFT_SHORTLIST_FULL_FP8=0|1 for full-vocab
+                        FP8 fallback backing).
+  --nemochonk-transport-bench
+                        Measure multi-card host-memory transport hop latency across
+                        PCI-selected cards (--cards <pci0,...>, --iters <n>; shared flag
+                        --multi-card-transport-bench).
+  --roce-border-qual    Qualify single-process live Gaudi 2 scale-up RoCEv2 border
+                        transfers (10 KiB to 16 MiB, send_recv and simultaneous
+                        send_recv_matrix, ComputeEdma(0), 24-slot resident directory,
+                        50 MHz PSOC timestamps) over 2..=8 HLS2 cards; requires
+                        --nemochonk-net-fw and SCAL_CFG_OVERRIDE_PATH (optional
+                        --cards <m0,m1,...|pci0,...>, --iters <n>, --verify-transport).
+  --nemochonk-card-worker <sock>
+                        Internal per-card Direct-SCAL subprocess spawned by the
+                        coordinator (shared flags --multi-card-worker and
+                        --multi-card-transport-worker; also --nemochonk-load-worker,
+                        --nemochonk-ref-worker, --nemochonk-transport-worker); scoped via
+                        GAUDI_CARD_PCI, GAUDI_CARD_STAGE_RANK, GAUDI_CARD_WORLD_SIZE,
+                        and IG_ROOT.
   --g4-direct-batch     Run standalone Gemma 4 Direct-SCAL generation.
   --ik2-direct-batch    Run standalone Inkling 2 Direct-SCAL generation.
                         Both require --model <dir>, --kernels <dir>, --h6 <file>
@@ -2275,6 +2642,8 @@ Generate options:
                         its sliding rings stay BF16
                         Muse Glimmer Direct keeps BF16 keys and takes bf16 or, with
                         FP8 weights, bf16-fp8, its default there
+  --indexer-cache <d>   Sparse-attention indexer key cache (NemoChonk Direct): fp8
+                        (default, group-128) or bf16
   --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force
                         calibration-free analytical Cauchy-Schwarz V bounds (default:
                         <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)
@@ -2519,6 +2888,9 @@ or reads it to rewrite a file.
 | `GAUDIUM_G4A_MODEL`, `GAUDIUM_G4A_REFS` | `engine::gemma4::direct::audio::tests::card_audio_matches_a_reference` (`--ignored`, needs the card) | A Gemma 4 E2B or E4B model directory, a directory of WAV clips `<name>.wav` with the soft tokens `gaudium/tests/data/audio/make_encoder_refs.py` wrote for them in `<name>.bf16`, the kernel directory and the H6 tables: the Direct audio encoder must reproduce the rows (mean cosine above 0.99), the same bits every time. It writes its own rows to `<name>.got`. |
 | `GAUDIUM_MARKER_MODELS` | `server::http_tests::typed_marker_tests::typed_markers_on_real_checkpoints` (`--ignored`) | Colon-separated model directories: with each one's own tokenizer and chat template, a control marker typed in message data must encode as its plain text, and a prompt without markers as before. |
 | `GAUDIUM_TEST_CARDS` | `media::probe::tests::every_open_card_answers_for_itself` (`--ignored`, opens the cards) | The compute nodes of the cards to open, separated by commas (`/dev/accel/accel2,/dev/accel/accel5`): each one's own control node must answer for it, and with several open a question that names none must be refused. Only inside a job that holds these cards. |
+| `GAUDIUM_TEST_TABLE_DIR` | `engine::qwen4_ple::tests::a_card_that_reads_the_one_table` (`--ignored`) | Folder of the small checkpoint whose lookup table is read. Set by the test that starts this one as a process of its own |
+| `GAUDIUM_TEST_PANIC_SERVER` | the tests in `src/server/panic_tests.rs` (feature `rattle-trial`) | Set by the tests themselves for the processes they start: the case, its limits and its folder. |
+| `GAUDIUM_TEST_UP_TO_THE_GRANT` | the tests `a_load_reads_every_header_ahead_of_the_grant` | Set by the test itself for the process it starts: the folder with the damaged weight files. |
 | `GAUDIUM_VISION_REF_DIR` | `vision::tests::reference_prompt_records_match_bit_for_bit` (`--ignored`) | A directory of reference prompt records (token ids, image grids, positions, patch rows) that the prompt layout and the image preprocessing must reproduce. |
 | `GAUDIUM_GGUF_REF_DIR` | `gguf::tests::reference_gguf_files_open_and_decode` (`--ignored`) | A directory of published GGUF files (and its `dspark/` subdirectory): every file must open, the Inkling 2 Mini model must have its 744 tensors with architecture `inkling2_loop` and NVFP4 weights, every NVFP4 tensor its per-expert `.scale`, and one row of every type must decode to finite numbers. |
 | `GAUDIUM_INKLING2_GGUF` | `engine::inkling2::gguf_source::tests::gguf_and_checkpoint_pack_the_same_device_tensors`, `tokenizer::gguf::tests::inkling2_gguf_tokenizer_matches_the_checkpoint`, `server::chat::tests::inkling2_gguf_renders_like_the_checkpoint`, `engine::inkling2::vision::gguf_tower::tests::projector_and_checkpoint_pack_the_same_tower` (`--ignored`, with `GAUDIUM_INKLING2_DIR`) | A GGUF file of the same Inkling 2 model as the checkpoint directory `GAUDIUM_INKLING2_DIR`: both must pack byte-identical device tensors, the tokenizer built from the file's metadata must equal the one of `tokenizer.json` (every token, every merge, the fixture cases), and the file's chat template must render the Jinja2 fixture contexts and a set of chat requests to the same prompts and ids as the checkpoint's. The projector file beside it must give the checkpoint's tower geometry, image spec and every tower device tensor byte for byte. |
@@ -2538,7 +2910,16 @@ or reads it to rewrite a file.
 | `GAUDIUM_VIT_PATCHES` | `engine::direct_vit::qwen_vl::tests::card_times_of_a_picture` (`--ignored`) | The largest picture, in patches, the timed encoder has programs for; 8,192 without it |
 | `GAUDIUM_VIT_REFS` | `card_tower_matches_a_reference` of `engine::gemma4::direct::image::tests` and `engine::inkling2::direct::image::tests` (`--ignored`) | Gemma 4: the output directory of `tests/data/vision/gemma4/make_gemma4_refs.py` for that checkpoint. The test leaves its own soft tokens beside them (`<stem>.got.bf16`, for `cmp_soft.py`). Inkling 2: a directory of pictures `<stem>.png`, each with `<stem>.tower.f32`, the rows a 32-bit run of the original vision tower makes of it. |
 | `GAUDIUM_VIT_IMAGE` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision` (`--ignored`) | The PPM image those checks shrink to two sizes and encode. |
-| `GAUDIUM_H6` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision`, `card_tower_matches_a_reference` of `engine::gemma4::direct::image::tests` and `engine::inkling2::direct::image::tests`, `engine::direct_vit::card_tests::card_times_of_the_parts_of_a_layer` (`--ignored`) | The H6 coefficient file those checks install in their session. |
+| `GAUDIUM_H6` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision`, `card_tower_matches_a_reference` of `engine::gemma4::direct::image::tests` and `engine::inkling2::direct::image::tests`, `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference`, `engine::direct_vit::card_tests::card_times_of_the_parts_of_a_layer`, `engine::nemochonk::{recurrent,sparse}::card_tests` (`--ignored`) | The H6 coefficient file those checks install in their session. |
+| `GAUDIUM_NEMOCHONK_DIR` | `engine::nemochonk::spec::tests::checkpoint_dir_from_env_validates_every_tensor_and_byte` (`--ignored`) | A NemoChonk checkpoint directory (`params.json` and `consolidated.safetensors.index.json`) verified against the tensor and byte catalog of `spec.rs`. |
+| `GAUDIUM_NEMO_REF` | `engine::nemochonk::sparse::card_tests::card_dsa_real_nano_block3_against_n1_ref` (`--ignored`, needs the card) | Directory containing per-block 32-bit reference `.npy` dumps for a prompt (`prefill_block_*`, `decode_00_block_*`) compared against real on-card Sparse MQA execution. |
+| `GAUDIUM_PCI` | `engine::nemochonk::cards::prefill_cache::tests` (`--ignored`, needs the card) | Target card PCI address (`domain:bus:device.function`) for ignored cached-prefill single-card tests. |
+| `GAUDIUM_TEKKEN_JSON` | `tokenizer::tekken::tests::real_tekken_json_loads_and_roundtrips`, `server::chat::tests::real_tekken_matches_reference_corpus_token_for_token` (`--ignored`) | Path to a real Tekken v15 `tekken.json` tokenizer file verified for exact roundtrip and cross-checked token for token against a reference corpus. |
+| `GAUDIUM_TEKKEN_CROSSCHECK_JSON` | `tokenizer::tekken::tests::real_tekken_matches_mistral_common_crosscheck`, `server::chat::tests::real_tekken_matches_reference_corpus_token_for_token` (`--ignored`) | Path to a JSON corpus of plain-text and chat/tool/reasoning-effort cases with reference Tekken v15 token IDs. |
+| `GAUDIUM_NEMO_MODEL` | `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference` (`--ignored`, needs the card) | A NemoChonk checkpoint directory (Nano or Flash) whose Direct vision tower and projector are qualified against the 32-bit processor reference dumps. |
+| `GAUDIUM_NEMO_REF_DIR` | `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference` (`--ignored`, needs the card) | Directory holding 32-bit processor reference vision dumps (`vision/<name>_emb.npy`) for the checkpoint named by `GAUDIUM_NEMO_MODEL`. |
+| `GAUDIUM_NEMO_INPUTS_DIR` | `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference` (`--ignored`, needs the card) | Directory holding input `.npy` (CHW f32) and `.png` pictures corresponding to the dumps under `GAUDIUM_NEMO_REF_DIR`. |
+| `GAUDIUM_NEMO_MAX_PATCHES` | `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference` (`--ignored`, needs the card) | Optional patch-count override for the NemoChonk Direct vision card test (`0` or unset defaults to `(max_image_size / patch_size)^2`, 12,100 patches). |
 | `GAUDIUM_UPDATE_KERNEL_SOURCES` | `tests/direct_kernel_sources.rs` | `1` = record the current sources of the pinned Direct kernels in `kernels/tpc/direct_sources.txt`. It takes the rebuilt kernel directory and refuses objects without a pin. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 

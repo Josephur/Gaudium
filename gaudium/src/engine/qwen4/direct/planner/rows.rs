@@ -212,6 +212,13 @@ impl Layout {
         Ok(more)
     }
 
+    /// The layer whose tensor lies at `offset`.
+    pub(in super::super) fn layer_at(&self, offset: u64) -> Option<usize> {
+        let all = self.fixed.iter().map(|(n, r)| (n, r)).chain(self.pairs.iter().flat_map(|(n, p)| p.iter().map(move |r| (n, r))));
+        let mut here = all.filter(|(_, r)| r.offset <= offset && offset < r.offset + r.bytes);
+        here.find_map(|(name, _)| split_layer(name).map(|(l, _)| l))
+    }
+
     /// Bytes behind the weights: caches, states and step I/O.
     pub(in super::super) fn own_bytes(&self) -> u64 {
         self.bytes - self.weights

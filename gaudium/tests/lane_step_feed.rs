@@ -28,7 +28,7 @@ fn engine_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// The file's code before its test module (the lane engines keep their tests at the end).
 fn non_test(src: &str) -> &str {
-    src.find("#[cfg(test)]\nmod tests").map_or(src, |i| &src[..i])
+    ["#[cfg(test)]\nmod tests", "#[cfg(test)]\npub(super) mod tests"].iter().filter_map(|m| src.find(m)).min().map_or(src, |i| &src[..i])
 }
 
 #[test]
@@ -42,18 +42,27 @@ fn every_lane_engine_reports_its_requests_launches() {
     for f in &files {
         let name = f.strip_prefix(&root).unwrap().display().to_string();
         // (test-only files)
-        if name.ends_with("_tests.rs") || name == "mock.rs" {
+        if name.ends_with("_tests.rs") || name.ends_with("/tests.rs") || name == "mock.rs" {
             continue;
         }
         let src = fs::read_to_string(f).unwrap();
         let code = non_test(&src);
-        let tokens = code.contains("LaneOut::Token(");
+        // (a file that only matches on a token takes it from an engine and hands none out)
+        let tokens = code.lines().any(|l| l.split("LaneOut::Token(").skip(1).any(|t| !t.contains("=>")));
         let started = code.contains("LaneOut::Started {");
         if !tokens && !started {
             continue;
         }
+        // (no engine: it watches the events of the engines behind it and passes each on, launches
+        // too, which its own test `every_event_passes_through_in_order` holds it to)
+        if name == "multi_card/telemetry.rs" {
+            if !code.contains("LaneOut::Step {") || !src.contains("fn every_event_passes_through_in_order()") {
+                problems.push(format!("{name}: watches lane requests without passing on their launches"));
+            }
+            continue;
+        }
         checked += 1;
-        if tokens && !code.contains("LaneSteps") && !code.contains("generate_in_lane") {
+        if tokens && !code.contains("LaneSteps") && !code.contains("generate_in_lane") && !code.contains(")(LaneOut::Step {") {
             problems.push(format!(
                 "{name}: hands lane requests tokens but never reports their launches (LaneSteps)"
             ));
@@ -65,6 +74,8 @@ fn every_lane_engine_reports_its_requests_launches() {
             && code.contains(".generate_cancellable(")
             && !code.contains("generate_in_lane(")
             && !code.contains("serve_lanes_serially(self, feed)")
+            // (hands lane requests on to the engines of several cards)
+            && !code.contains("engine.serve_lanes(&mut CardFeed {")
         {
             problems.push(format!(
                 "{name}: runs a lane request with generate_cancellable outside generate_in_lane"
@@ -102,7 +113,7 @@ fn every_engine_with_prefix_reuse_reports_prompt_cached() {
     let mut problems = Vec::new();
     for f in &files {
         let name = f.strip_prefix(&root).unwrap().display().to_string();
-        if name.ends_with("_tests.rs") || name == "mock.rs" {
+        if name.ends_with("_tests.rs") || name.ends_with("/tests.rs") || name == "mock.rs" {
             continue;
         }
         let src = fs::read_to_string(f).unwrap();

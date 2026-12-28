@@ -16,7 +16,7 @@ use crate::engine::qwen3::direct::{
     layout::{Layout, Views},
     KV_CHUNK,
 };
-use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::shared::lease::Lease;
 use g2cf_exec::packets::dag::EdmaTransfer;
 use g2cf_exec::runtime::dag::ResidentBuffer;
 use std::sync::OnceLock;

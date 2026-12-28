@@ -163,6 +163,8 @@ impl Prog {
                     Operation::Tpc(_) => "kernel",
                     Operation::Edma(_) => "edma",
                     Operation::CompactMme(_) => "compact mme",
+                    Operation::ExternalSignal(_) => "external signal",
+                    Operation::ExternalWait(_) => "external wait",
                 };
                 format!("{mark}: {kind}")
             })

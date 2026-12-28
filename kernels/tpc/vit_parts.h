@@ -19,6 +19,25 @@
 // the pair r_ at c_, and its lo part rest_ rows behind it (rest_ > 0)
 #define ST_PARTS(c_, o_, rest_, r_) { int5 _sc = (c_); const float128 _sr = (r_); const bfloat128 _sh = v_convert_f32_to_bf16_all_b(_sr); \
     v_bf16_st_tnsr(_sc, o_, _sh); if ((rest_) > 0) { _sc[1] += (rest_); v_bf16_st_tnsr(_sc, o_, LO_PART(_sr, _sh)); } }
+// Sum projection parts before one permutation. With a shared bias row,
+// suppress the second load and the addition (including for negative zero).
+#define LD_RESIDUAL(k_, n_, y_, rows_) ({ \
+    const int5 _lo = {k_, (rows_) ? (n_) : 0, 0, 0, 0}, _hi = {(k_) + 64, (rows_) ? (n_) : 0, 0, 0, 0}; \
+    const int5 _rest = {0, rows_, 0, 0, 0}; \
+    const bool _pair = (rows_) > 0; \
+    const float64 _a = v_f32_ld_tnsr_b(_lo, y_), _b = v_f32_ld_tnsr_b(_hi, y_); \
+    const float64 _first = v_f32_add_b(_a, v_f32_ld_tnsr_b(_lo + _rest, y_, 0, 0, _pair), 0, _a, _pair); \
+    const float64 _second = v_f32_add_b(_b, v_f32_ld_tnsr_b(_hi + _rest, y_, 0, 0, _pair), 0, _b, _pair); \
+    float128 _r; \
+    WH_DEINTERLEAVE_PAIR(_first, _second, _r.v1, _r.v2, PAIR_G, PAIR_4, PAIR_8, PAIR_ODD); _r; })
+// Gated activations stay in channel order through the high and low casts.
+#define ST_LINEAR_PARTS(c_, o_, rest_, r_) { \
+    float128 _r = (r_); \
+    const bfloat128 _hi = convert_float128_to_bfloat128(_r, SW_LINEAR | SW_RHNE); \
+    const float128 _rounded = convert_bfloat128_to_float128(_hi, SW_LINEAR); \
+    _r.v1 -= _rounded.v1; _r.v2 -= _rounded.v2; \
+    v_bf16_st_tnsr(c_, o_, _hi); \
+    v_bf16_st_tnsr((c_) + (rest_), o_, convert_float128_to_bfloat128(_r, SW_LINEAR | SW_RHNE)); }
 // What a head's product of queries and keys takes, 3 x 128 lanes a row: [hi, lo, hi] of the queries on [hi, hi, lo] of the keys, so that it
 // adds up hi hi + lo hi + hi lo. The values stay one part, and row r of every 128 rows of them is written at the lane its key has in the
 // weights of vit_softmax (2 r below 64, 2 (r - 64) + 1 above).

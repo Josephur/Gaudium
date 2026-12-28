@@ -222,10 +222,11 @@ fn both_steps_lower_with_real_routed_dispatch_head_outputs_and_optional_taps() {
                                 );
                             }
                         }
-                        if rows::publishes(p.file) {
+                        // The second launch of a pass copies the words of the first.
+                        if rows::publishes(p.file) || p.file == rows::COPY {
                             plan_publishers += 1;
                             assert_eq!(
-                                p.file == rows::PLAN8_FROM,
+                                matches!(p.file, rows::PLAN8_LISTED_FROM | rows::COPY),
                                 step == TwoSlotStep::Verify4
                             );
                         }

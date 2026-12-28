@@ -128,6 +128,10 @@ impl Link {
         for &t in &p.extra_eos_ids {
             self.send_i32(t)?;
         }
+        self.send_u64(p.lookup_extra_tokens.len() as u64)?;
+        for &t in &p.lookup_extra_tokens {
+            self.send_i32(t)?;
+        }
         match &p.force_tokens {
             Some(forced) => {
                 self.send_u64(forced.len() as u64 + 1)?;
@@ -157,6 +161,14 @@ impl Link {
         for _ in 0..n_eos {
             extra_eos_ids.push(self.recv_i32()?);
         }
+        let n_extra = self.recv_u64()? as usize;
+        if n_extra > 262_144 {
+            return Err(bad("lookup_extra_tokens exceeds wire cap"));
+        }
+        let mut lookup_extra_tokens = Vec::with_capacity(n_extra);
+        for _ in 0..n_extra {
+            lookup_extra_tokens.push(self.recv_i32()?);
+        }
         let force_len = self.recv_u64()?;
         let force_tokens = if force_len == 0 {
             None
@@ -178,6 +190,7 @@ impl Link {
         params.seed = seed;
         params.stop_on_eos = stop_on_eos;
         params.extra_eos_ids = extra_eos_ids;
+        params.lookup_extra_tokens = lookup_extra_tokens;
         params.force_tokens = force_tokens;
         Ok(params)
     }
@@ -409,12 +422,12 @@ mod tests {
 
     /// The files of each worker's protocol, and the tags in them that only ever answer another one.
     const PROTOCOLS: [(&[&str], &[&str]); 4] = [
-        (&["direct_batch_worker.rs", "direct_batch_pick.rs", "direct_owner.rs"], &["GO", "STOP", "GO_DOSE"]),
+        (&["direct_batch_worker/protocol.rs", "direct_batch_pick.rs", "direct_owner.rs"], &["GO", "STOP", "GO_DOSE"]),
         (&["muse_glimmer/direct/worker.rs", "direct_owner.rs"], &[]),
         (
             &[
-                "qwen4/direct/worker.rs", "qwen4/direct/worker/delivery.rs", "qwen4/direct/worker/dspine.rs", "qwen4/direct/worker/embed.rs",
-                "qwen4/direct/worker/fusion.rs", "qwen4/direct/worker/link.rs", "qwen4/direct/worker/owner.rs",
+                "direct_worker.rs", "direct_worker/delivery.rs", "direct_worker/dspine.rs", "direct_worker/embed.rs",
+                "direct_worker/fusion.rs", "direct_worker/link.rs", "direct_worker/owner.rs", "shared/worker_link.rs",
             ],
             &[],
         ),

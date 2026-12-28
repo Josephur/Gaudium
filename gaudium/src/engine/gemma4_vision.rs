@@ -29,6 +29,7 @@
 
 use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
+use crate::model_spec::checked_layers;
 use crate::verified::{
     g4v_grid_ok, g4v_pool_count, g4v_pool_x, g4v_pool_y, g4v_rope_freq, g4v_rope_row_axis, g4v_rot_quarter,
     g4v_row_values, g4v_size_ok, g4v_soft_budget, g4v_table_holds, g4v_target_h, g4v_target_w, g4v_token_patches,
@@ -243,6 +244,7 @@ impl G4vDims {
 
     /// Shape rules the graphs and the host layout rely on (the verified guards).
     pub fn validate(&self) -> Result<(), String> {
+        checked_layers("vision_config: num_hidden_layers", self.layers)?;
         if !g4v_grid_ok(self.patch, self.pool, self.npos) {
             return Err("vision_config: patch, pooling and position table sizes must be positive".into());
         }

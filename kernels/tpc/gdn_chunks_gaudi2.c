@@ -129,7 +129,7 @@ void main(tensor S, tensor wc, tensor Z, tensor to) {
         const int h = i >> 2, c0 = 32 * (i & 3);
         const int5 last = {0, CHUNK - 1, h, 0, 0};
         const float64 G = lane_of(v_f32_ld_tnsr_b(last, wc), CHUNK - 1);
-#pragma unroll 4
+#pragma unroll 32
         for (int c = c0; c < c0 + 32; ++c) {
             int5 at = {0, c, h, 0, 0};
             v_f32_st_tnsr(at, to, on_grid(v_f32_mac_b(G, v_f32_ld_tnsr_b(at, S), v_f32_ld_tnsr_b(at, Z)))); at[0] = 64;
@@ -152,20 +152,29 @@ void main(tensor S, tensor between, tensor wc, tensor Z, tensor k, tensor d, ten
     const int valid = s_i32_ld_g(gen_addr(one, slot));
     const int full = valid <= 0 || valid >= CHUNK * n, chunk = full ? n - 1 : valid >> 6;
     const int pending = !full && (valid & (CHUNK - 1)) != 0, par = chunk & 1;
-    for (int e = 0; e < 16; ++e) PATS[e] = (float64)pat_of(e);
-    for (int i = idx[0]; i < idx[0] + isz[0]; ++i) {
-        const int h = i >> 2, part = i & 3, kh = h / rep;
-        const int5 last = {0, CHUNK - 1, h, 0, 0};
-        const float64 G = lane_of(v_f32_ld_tnsr_b(last, wc), CHUNK - 1);
-        // (a branch each: a choice inside the loop would keep its accesses one by one)
-#define STATE(from_, set, value) _Pragma("unroll 4") for (int c = 32 * part; c < 32 * part + 32; ++c) { int5 at = {0, c, h, 0, 0}, of = {0, c, h, set, 0}; \
+    // Keep each state transfer in a separate loop so all 32 rows can overlap.
+#define STATE(from_, set, value) _Pragma("unroll 32") for (int c = 32 * part; c < 32 * part + 32; ++c) { int5 at = {0, c, h, 0, 0}, of = {0, c, h, set, 0}; \
             { const float64 x = v_f32_ld_tnsr_b(of, from_); v_f32_st_tnsr(at, to, value); } at[0] = 64; of[0] = 64; \
             { const float64 x = v_f32_ld_tnsr_b(of, from_); v_f32_st_tnsr(at, to, value); } }
-        if (full) { STATE(between, chunk - 1, on_grid(v_f32_mac_b(G, x, v_f32_ld_tnsr_b(at, Z)))) }
-        else if (chunk > 0) { STATE(between, chunk - 1, x) }
+    // At an internal chunk boundary there are no pending rows to transpose.
+    if (!full && !pending) {
+        for (int i = idx[0]; i < idx[0] + isz[0]; ++i) {
+            const int h = i >> 2, part = i & 3;
+            STATE(between, chunk - 1, x)
+        }
+        return;
+    }
+    for (int i = idx[0]; i < idx[0] + isz[0]; ++i) {
+        const int h = i >> 2, part = i & 3;
+        if (full) {
+            const int5 last = {0, CHUNK - 1, h, 0, 0};
+            const float64 G = lane_of(v_f32_ld_tnsr_b(last, wc), CHUNK - 1);
+            STATE(between, chunk - 1, on_grid(v_f32_mac_b(G, x, v_f32_ld_tnsr_b(at, Z))))
+        } else if (chunk > 0) { STATE(between, chunk - 1, x) }
         else { STATE(S, 0, x) }
         if (!pending) continue;
         if (part < 2) {
+            const int kh = h / rep;
             // half the channels of k, by columns and by rows
             if (h != kh * rep) continue;
             // rows t, 16 + t, 32 + t and 48 + t trade their dual groups, then each group turns its 16 x 16 numbers
@@ -177,23 +186,40 @@ void main(tensor S, tensor between, tensor wc, tensor Z, tensor k, tensor d, ten
 #define TRADE(g) { float64 y = PLACE(x0, g, 3, 0, 0, 0, x0); y = PLACE(x1, g, 0, 3, 0, 0, y); y = PLACE(x2, g, 0, 0, 3, 0, y); KPV[16 * g + t] = PLACE(x3, g, 0, 0, 0, 3, y); }
                 FOUR(ROW) FOUR(TRADE)
             }
-            const int64 in_group = v_i32_and_b((int64)V_LANE_ID_32, 15);
+            // Transpose each 16x16 dual group by exchanging the four row and lane bits.
+            const uchar256 lane = (read_lane_id_1b_b() >> 2) & 15;
+            const int64 id = (int64)V_LANE_ID_32;
 #pragma nounroll
-            for (int c = 0; c < 64; c += 4) {
-#define COLUMN(m) float64 a##m = 0.f; const uchar256 p##m = PAT((c & 15) + m); const int5 col##m = {0, 64 * part + c + m, kh, par, 0};
-#define TURNED(m) a##m = v_f32_sel_eq_i32_b(in_group, t, ELEM(y, p##m), a##m);
-#define PUT(m) v_f32_st_tnsr(col##m, KP, a##m);
-                FOUR(COLUMN)
-                for (int t = 0; t < 16; ++t) { const float64 y = KPV[(c & 48) + t]; FOUR(TURNED) }
-                FOUR(PUT)
+            for (int base = 0; base < 64; base += 16) {
+                float64 rows[16];
+#pragma unroll
+                for (int i = 0; i < 16; ++i) rows[i] = KPV[base + i];
+#define SWAP_BIT(bit) { \
+                const uchar256 src = lane ^ (unsigned char)bit; \
+                const uchar256 pat = ((src & 7) | ((src >> 3) << 5)) | 0x80; \
+                const int64 hi = id & bit; \
+                _Pragma("unroll") for (int i = 0; i < 16; ++i) if (!(i & bit)) { \
+                    const float64 x = rows[i], y = rows[i + bit]; \
+                    rows[i] = v_f32_sel_eq_i32_b(hi, 0, x, v_f32_shuffle_b(y, pat, 0, y)); \
+                    rows[i + bit] = v_f32_sel_eq_i32_b(hi, 0, v_f32_shuffle_b(x, pat, 0, x), y); \
+                } }
+                SWAP_BIT(1) SWAP_BIT(2) SWAP_BIT(4) SWAP_BIT(8)
+#undef SWAP_BIT
+#pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    const int5 col = {0, 64 * part + base + i, kh, par, 0};
+                    v_f32_st_tnsr(col, KP, rows[i]);
+                }
             }
         } else if (part == 2) {
+#pragma unroll 8
             for (int t = 0; t < 2 * CHUNK; ++t) {
                 const int5 from = {64 * (t & 1), t >> 1, h, chunk, 0}, row = {0, t, h, par, 0};
                 v_f32_st_tnsr(row, P, v_f32_ld_tnsr_b(from, d));
             }
         } else {
             float64 keep = e_first();
+#pragma unroll 4
             for (int t = 0; t < CHUNK; ++t) {
                 const int5 of_g = {0, CHUNK * chunk + t, 0, 0, 0}, row = {0, 2 * CHUNK + t, h, par, 0};
                 const float64 x = keep * lane_of(v_f32_ld_tnsr_b(of_g, eg), h);
@@ -210,7 +236,7 @@ void main(tensor wc, tensor AB, tensor Y, tensor o, int heads) {
     const int5 idx = get_index_space_offset(), isz = get_index_space_size();
     for (int i = idx[0]; i < idx[0] + isz[0]; ++i) {
         const int j = i / heads, h = i - j * heads;
-#pragma unroll 4
+#pragma unroll 32
         for (int t = 0; t < CHUNK; ++t) {
             int5 at = {0, t, h, j, 0}, of_b = {0, CHUNK + t, h, j, 0}, to = {0, h, 64 * j + t, 0, 0};
             const float64 G = lane_of(v_f32_ld_tnsr_b(at, wc), CHUNK - 1);

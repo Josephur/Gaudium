@@ -1,0 +1,394 @@
+//! Unicode NFC normalization (canonical decomposition, canonical ordering, canonical composition)
+//! in `#![never_panics]` Rattle. Iterative bounded decomposition (zero recursion), stable
+//! insertion/counting sort, in-place composition, and UTF-8 validation on entry.
+#![dialect(Rust)]
+
+use super::{encode_utf8_cp, next_utf8, UTF8_VALID};
+
+const NFC_BORROWED: u8 = 0;
+const NFC_OK: u8 = 1;
+const NFC_NEED_ROOM: u8 = 2;
+const NFC_INVALID_UTF8: u8 = 3;
+
+const S_BASE: u32 = 0xAC00;
+const L_BASE: u32 = 0x1100;
+const V_BASE: u32 = 0x1161;
+const T_BASE: u32 = 0x11A7;
+const L_COUNT: u32 = 19;
+const V_COUNT: u32 = 21;
+const T_COUNT: u32 = 28;
+const N_COUNT: u32 = V_COUNT * T_COUNT;
+const S_COUNT: u32 = L_COUNT * N_COUNT;
+const NFC_FIRST: u32 = 0x300;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DecompEntry {
+    pub cp: u32,
+    pub a: u32,
+    pub b: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CompEntry {
+    pub a: u32,
+    pub b: u32,
+    pub out: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NfcResult {
+    pub status: u8,
+    pub n_cps: usize,
+    pub n_out: usize,
+}
+
+#[inline(always)]
+fn lookup_ccc(ccc: &[u32], cp: u32) -> u8 {
+    if cp > 0x10FFFF || ccc.is_empty() {
+        return 0;
+    }
+    let mut lo = 0usize;
+    let mut hi = ccc.len();
+    while lo < hi && hi <= ccc.len() {
+        let mid = lo + (hi - lo) / 2;
+        let entry = ccc[mid];
+        let key = entry >> 8;
+        if key < cp {
+            lo = mid + 1;
+        } else if key > cp {
+            hi = mid;
+        } else {
+            return (entry & 0xFF) as u8;
+        }
+    }
+    0
+}
+
+#[inline(always)]
+fn lookup_decomp(decomp: &[DecompEntry], cp: u32) -> Option<(u32, u32)> {
+    let mut lo = 0usize;
+    let mut hi = decomp.len();
+    while lo < hi && hi <= decomp.len() {
+        let mid = lo + (hi - lo) / 2;
+        let e = decomp[mid];
+        if e.cp < cp {
+            lo = mid + 1;
+        } else if e.cp > cp {
+            hi = mid;
+        } else {
+            return Some((e.a, e.b));
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn lookup_comp(comp: &[CompEntry], a: u32, b: u32) -> Option<u32> {
+    if b < NFC_FIRST {
+        return None;
+    }
+    if a >= L_BASE && a < L_BASE + L_COUNT && b >= V_BASE && b < V_BASE + V_COUNT {
+        return Some(S_BASE + ((a - L_BASE) * V_COUNT + (b - V_BASE)) * T_COUNT);
+    }
+    if a >= S_BASE
+        && a < S_BASE + S_COUNT
+        && (a - S_BASE) % T_COUNT == 0
+        && b >= T_BASE + 1
+        && b < T_BASE + T_COUNT
+    {
+        return Some(a + (b - T_BASE));
+    }
+    let mut lo = 0usize;
+    let mut hi = comp.len();
+    while lo < hi && hi <= comp.len() {
+        let mid = lo + (hi - lo) / 2;
+        let e = comp[mid];
+        if e.a < a || (e.a == a && e.b < b) {
+            lo = mid + 1;
+        } else if e.a > a || e.b > b {
+            hi = mid;
+        } else {
+            return Some(e.out);
+        }
+    }
+    None
+}
+
+/// Iteratively decomposes one Unicode scalar into `cps` at `*n_cps`, with bounded stack and steps.
+fn decompose_one(decomp: &[DecompEntry], c: u32, cps: &mut [u32], n_cps: &mut usize) {
+    let mut stack = [0u32; 16];
+    let mut sp = 1usize;
+    stack[0] = c;
+    let mut steps = 0usize;
+    while sp > 0 && sp <= 16 && steps < 32 {
+        sp -= 1;
+        steps += 1;
+        let cur = stack[sp];
+        if cur >= S_BASE && cur < S_BASE + S_COUNT {
+            let s = cur - S_BASE;
+            let p0 = *n_cps;
+            if p0 < cps.len() {
+                cps[p0] = L_BASE + s / N_COUNT;
+            }
+            let p1 = p0.saturating_add(1);
+            if p1 < cps.len() {
+                cps[p1] = V_BASE + (s % N_COUNT) / T_COUNT;
+            }
+            if s % T_COUNT != 0 {
+                let p2 = p1.saturating_add(1);
+                if p2 < cps.len() {
+                    cps[p2] = T_BASE + s % T_COUNT;
+                }
+                *n_cps = p2.saturating_add(1);
+            } else {
+                *n_cps = p1.saturating_add(1);
+            }
+        } else if let Some((a, b)) = lookup_decomp(decomp, cur) {
+            let need = if b != 0 { 2usize } else { 1usize };
+            if sp <= 16 - need {
+                if b != 0 {
+                    stack[sp] = b;
+                    sp += 1;
+                }
+                stack[sp] = a;
+                sp += 1;
+            } else {
+                let p = *n_cps;
+                if p < cps.len() {
+                    cps[p] = cur;
+                }
+                *n_cps = p.saturating_add(1);
+            }
+        } else {
+            let p = *n_cps;
+            if p < cps.len() {
+                cps[p] = cur;
+            }
+            *n_cps = p.saturating_add(1);
+        }
+    }
+}
+
+/// Stable sort of `cc[start..end]` and `cps[start..end]` by `cc`: insertion sort for short runs,
+/// O(n + 256) stable counting sort using scratch buffers for long runs when scratch fits.
+fn sort_combining_run(
+    cps: &mut [u32],
+    cc: &mut [u8],
+    scratch_cps: &mut [u32],
+    scratch_cc: &mut [u8],
+    start: usize,
+    end: usize,
+) {
+    if start >= end || end > cps.len() || end > cc.len() {
+        return;
+    }
+    let len = end - start;
+    if len <= 1 {
+        return;
+    }
+    if len > 32 && len <= scratch_cps.len() && len <= scratch_cc.len() {
+        let mut counts = [0usize; 256];
+        let mut i = start;
+        while i < end && i < cc.len() {
+            let k = cc[i] as usize;
+            counts[k] = counts[k].saturating_add(1);
+            i += 1;
+        }
+        let mut offsets = [0usize; 256];
+        let mut acc = 0usize;
+        let mut b = 0usize;
+        while b < 256 {
+            offsets[b] = acc;
+            acc = acc.saturating_add(counts[b]);
+            b += 1;
+        }
+        let mut i = start;
+        while i < end && i < cc.len() && i < cps.len() {
+            let k = cc[i] as usize;
+            let dst = offsets[k];
+            if dst < scratch_cc.len() && dst < scratch_cps.len() {
+                scratch_cc[dst] = cc[i];
+                scratch_cps[dst] = cps[i];
+            }
+            offsets[k] = dst.saturating_add(1);
+            i += 1;
+        }
+        let mut k = 0usize;
+        while k < len
+            && start + k < end
+            && start + k < cps.len()
+            && start + k < cc.len()
+            && k < scratch_cps.len()
+            && k < scratch_cc.len()
+        {
+            cps[start + k] = scratch_cps[k];
+            cc[start + k] = scratch_cc[k];
+            k += 1;
+        }
+        return;
+    }
+    let mut i = start + 1;
+    while i < end && i < cps.len() && i < cc.len() {
+        let key_cc = cc[i];
+        let key_cp = cps[i];
+        let mut j = i;
+        while j > start && j < cps.len() && j < cc.len() {
+            let prev = j - 1;
+            if cc[prev] > key_cc {
+                cc[j] = cc[prev];
+                cps[j] = cps[prev];
+                j = prev;
+            } else {
+                break;
+            }
+        }
+        if j < cps.len() && j < cc.len() {
+            cc[j] = key_cc;
+            cps[j] = key_cp;
+        }
+        i += 1;
+    }
+}
+
+/// Unicode NFC normalization. Validates UTF-8 inside Rattle.
+/// Returns `NFC_BORROWED` when every scalar is `< U+0300`, `NFC_OK` when normalized output fits
+/// in `out[..res.n_out]`, `NFC_NEED_ROOM` with exact `n_cps` / `n_out` when buffers are too small,
+/// or `NFC_INVALID_UTF8` on invalid UTF-8 input.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_nfc(
+    input: &[u8],
+    ccc: &[u32],
+    decomp: &[DecompEntry],
+    comp: &[CompEntry],
+    cps: &mut [u32],
+    cc: &mut [u8],
+    scratch_cps: &mut [u32],
+    scratch_cc: &mut [u8],
+    out: &mut [u8],
+    res: &mut NfcResult,
+) {
+    let mut needs_nfc = false;
+    let mut i = 0usize;
+    while i < input.len() {
+        if input[i] < 0x80 {
+            i += 1;
+            continue;
+        }
+        let (cp, step, kind) = next_utf8(input, i);
+        if kind != UTF8_VALID || step == 0 {
+            *res = NfcResult { status: NFC_INVALID_UTF8, n_cps: 0, n_out: 0 };
+            return;
+        }
+        if cp >= NFC_FIRST {
+            needs_nfc = true;
+            break;
+        }
+        i = i.saturating_add(step);
+    }
+    if !needs_nfc {
+        *res = NfcResult { status: NFC_BORROWED, n_cps: 0, n_out: input.len() };
+        return;
+    }
+
+    let decomp_min = if !decomp.is_empty() { decomp[0].cp } else { u32::MAX };
+    let ccc_min = if !ccc.is_empty() { ccc[0] >> 8 } else { u32::MAX };
+
+    let mut n_cps = 0usize;
+    let mut pos = 0usize;
+    while pos < input.len() {
+        let b0 = input[pos];
+        if b0 < 0x80 && (b0 as u32) < decomp_min {
+            if n_cps < cps.len() {
+                cps[n_cps] = b0 as u32;
+            }
+            n_cps = n_cps.saturating_add(1);
+            pos += 1;
+            continue;
+        }
+        let (cp, step, kind) = next_utf8(input, pos);
+        if kind != UTF8_VALID || step == 0 {
+            *res = NfcResult { status: NFC_INVALID_UTF8, n_cps: 0, n_out: 0 };
+            return;
+        }
+        if cp < decomp_min {
+            if n_cps < cps.len() {
+                cps[n_cps] = cp;
+            }
+            n_cps = n_cps.saturating_add(1);
+        } else {
+            decompose_one(decomp, cp, cps, &mut n_cps);
+        }
+        pos = pos.saturating_add(step);
+    }
+    if n_cps > cps.len() || n_cps > cc.len() {
+        *res = NfcResult { status: NFC_NEED_ROOM, n_cps, n_out: n_cps.saturating_mul(4) };
+        return;
+    }
+
+    let mut k = 0usize;
+    while k < n_cps && k < cps.len() && k < cc.len() {
+        let cp = cps[k];
+        cc[k] = if cp < ccc_min { 0 } else { lookup_ccc(ccc, cp) };
+        k += 1;
+    }
+
+    let mut idx = 0usize;
+    while idx < n_cps && idx < cc.len() {
+        if cc[idx] == 0 {
+            idx += 1;
+            continue;
+        }
+        let start = idx;
+        while idx < n_cps && idx < cc.len() && cc[idx] != 0 {
+            idx += 1;
+        }
+        sort_combining_run(cps, cc, scratch_cps, scratch_cc, start, idx);
+    }
+
+    let mut out_len = 0usize;
+    let mut has_starter = false;
+    let mut starter = 0usize;
+    let mut idx = 0usize;
+    while idx < n_cps && idx < cps.len() && idx < cc.len() {
+        let c = cps[idx];
+        let k_cc = cc[idx];
+        let mut composed = false;
+        if has_starter && out_len > 0 && out_len <= cps.len() && out_len <= cc.len() && starter < out_len {
+            let last = cc[out_len - 1];
+            let blocked = out_len - 1 > starter && (last == 0 || last >= k_cc);
+            if !blocked {
+                if let Some(x) = lookup_comp(comp, cps[starter], c) {
+                    cps[starter] = x;
+                    composed = true;
+                }
+            }
+        }
+        if !composed {
+            if k_cc == 0 {
+                has_starter = true;
+                starter = out_len;
+            }
+            if out_len < cps.len() && out_len < cc.len() {
+                cps[out_len] = c;
+                cc[out_len] = k_cc;
+            }
+            out_len = out_len.saturating_add(1);
+        }
+        idx += 1;
+    }
+
+    let mut n_out = 0usize;
+    let mut j = 0usize;
+    while j < out_len && j < cps.len() {
+        n_out = encode_utf8_cp(cps[j], out, n_out);
+        j += 1;
+    }
+    if n_out > out.len() {
+        *res = NfcResult { status: NFC_NEED_ROOM, n_cps, n_out };
+    } else {
+        *res = NfcResult { status: NFC_OK, n_cps, n_out };
+    }
+}

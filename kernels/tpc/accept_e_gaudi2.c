@@ -1,3 +1,5 @@
+#include "accept_three.h"
+
 // gaudium_accept_e: speculative-decode acceptance decided on the device, engine version (one TPC, scalar code).
 //  in0 ids     int32 {K+1}     the verify recipe's input ids: ids[0] = last emitted token, ids[1..K] = the drafts
 //  in1 tokens  int32 {1, K+1}  verify argmax per row
@@ -23,19 +25,31 @@ void main(tensor ids, tensor tokens, tensor cursor, tensor a_out, tensor cursor_
     const int Ka = K;
 #endif
     const int cur = s_i32_ld_g(gen_addr(c, cursor));
-    int a = 0, ok = 1;
-    for (int i = 0; i < Ka; ++i) {
-        ct[1] = i; c[0] = i + 1;
+    if (K == 3 && Ka == 3) {
+        const int accepted = accept_three(ids, tokens, emitted);
+        s_i32_st_g(gen_addr(c, a_out), accepted);
+        s_i32_st_g(gen_addr(c, cursor_out), cur + accepted + 1);
+        s_i32_st_g(gen_addr(c, ncommit), accepted + 1);
+        return;
+    }
+    // Every accepted draft equals the corresponding verify token. Emit it while
+    // comparing, then emit the first mismatch (or the bonus at the limit).
+    int a = 0;
+    for (; a < Ka; ++a) {
+        ct[1] = a; c[0] = a + 1;
         const int t = s_i32_ld_g(gen_addr(ct, tokens));
         const int d = s_i32_ld_g(gen_addr(c, ids));
-        ok = ok & (t == d);
-        a += ok;
+        if (t != d) break;
+        c[0] = a;
+        s_i32_st_g(gen_addr(c, emitted), t);
     }
-    for (int i = 0; i <= K; ++i) {
-        int v = -1;
-        if (i < a) { c[0] = i + 1; v = s_i32_ld_g(gen_addr(c, ids)); }
-        else if (i == a) { ct[1] = a; v = s_i32_ld_g(gen_addr(ct, tokens)); }
-        c[0] = i; s_i32_st_g(gen_addr(c, emitted), v);
+    ct[1] = a;
+    const int bonus = s_i32_ld_g(gen_addr(ct, tokens));
+    c[0] = a;
+    s_i32_st_g(gen_addr(c, emitted), bonus);
+    for (int i = a + 1; i <= K; ++i) {
+        c[0] = i;
+        s_i32_st_g(gen_addr(c, emitted), -1);
     }
     c[0] = 0;
     s_i32_st_g(gen_addr(c, a_out), a);

@@ -1,0 +1,186 @@
+use super::{binding::Binding, state::State};
+use crate::dfusion::config::{Lock, Options, MAX_FILE};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+/// Keep a stable side-file locked across atomic replacement of the data file.
+pub(crate) struct Store {
+    path: PathBuf,
+    pub(super) lock: File,
+}
+
+impl Drop for Store {
+    // TODO(rusty-bends-overhaul): a checkpoint is locked exactly as long as its store lives.
+    fn drop(&mut self) {
+        // The lock belongs to the open file, which a process started by another thread shares
+        // until it runs its program: closing ours would leave the checkpoint locked until then.
+        let _ = self.lock.unlock();
+    }
+}
+
+fn private() -> OpenOptions {
+    let mut o = OpenOptions::new();
+    o.write(true);
+    #[cfg(unix)]
+    o.mode(0o600);
+    o
+}
+pub(super) fn suffix(p: &Path, extra: &str) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(extra);
+    s.into()
+}
+fn parent(p: &Path) -> &Path {
+    p.parent()
+        .filter(|v| !v.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+pub(in crate::dfusion) fn read_file(path: &Path, max: usize) -> Result<Option<State>, String> {
+    let max = max.min(MAX_FILE);
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && m.len() <= max as u64 => (),
+        Ok(_) => return Err("expected a regular DFusion file within the memory budget".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    }
+    let mut bytes = Vec::new();
+    let mut f = File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(max as u64 + 1);
+    f.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > max {
+        return Err("DFusion file grew during read".into());
+    }
+    State::decode(&bytes).map(Some)
+}
+
+fn persist(path: &Path, bytes: &[u8], exclusive: bool) -> Result<(), String> {
+    let tmp = suffix(
+        path,
+        &format!(
+            ".tmp.{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ),
+    );
+    let mut f = private()
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("DFusion create temporary checkpoint: {e}"))?;
+    let result = (|| -> std::io::Result<()> {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        if exclusive {
+            fs::hard_link(&tmp, path)?;
+            fs::remove_file(&tmp)?;
+        } else {
+            fs::rename(&tmp, path)?;
+        }
+        #[cfg(unix)]
+        File::open(parent(path))?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result.map_err(|e| format!("DFusion write {}: {e}", path.display()))
+}
+
+impl Store {
+    pub fn open(o: &Options, binding: Binding) -> Result<(Option<Self>, State), String> {
+        let path = &o.file;
+        let limit = (o.ram / 2).min(MAX_FILE);
+        if let Some(state) = read_file(path, limit)?.filter(|s| s.readonly) {
+            state.check(&binding, o)?;
+            if o.lock.is_some_and(|l| l != Lock::Frozen) {
+                return Err("an inference-only DFusion export cannot be unlocked".into());
+            }
+            return Ok((None, state));
+        }
+        let lock = suffix(path, ".lock");
+        if fs::symlink_metadata(&lock).is_ok_and(|s| !s.is_file()) {
+            return Err("invalid DFusion lock file".into());
+        }
+        let file = private()
+            .create(true)
+            .truncate(false)
+            .open(lock)
+            .map_err(|e| format!("DFusion lock: {e}"))?;
+        file.try_lock()
+            .map_err(|e| format!("cannot lock DFusion checkpoint (another writer?): {e}"))?;
+        let this = Self {
+            path: path.clone(),
+            lock: file,
+        };
+        let state = match read_file(path, limit)? {
+            Some(s) => {
+                s.check(&binding, o)?;
+                if s.readonly {
+                    return Err("DFusion file changed while opening".into());
+                }
+                s
+            }
+            None => {
+                let mut s = State::new(binding, o.rank)?;
+                s.goals = o.goals.clone();
+                s.learner.fits(o)?;
+                persist(path, &s.encode(false)?, true)?;
+                s
+            }
+        };
+        Ok((Some(this), state))
+    }
+    pub fn save(&self, state: &State) -> Result<(), String> {
+        if state.readonly {
+            return Err("inference-only DFusion checkpoint".into());
+        }
+        persist(&self.path, &state.encode(false)?, false)
+    }
+}
+pub fn export(source: &Path, destination: &Path) -> Result<(), String> {
+    let s = read_file(source, MAX_FILE)?.ok_or("missing DFusion checkpoint")?;
+    let bytes = s.encode(true)?;
+    persist(destination, &bytes, true)
+}
+pub fn inspect(path: &Path) -> Result<String, String> {
+    let s = read_file(path, MAX_FILE)?.ok_or("missing DFusion checkpoint")?;
+    Ok(format!(
+        concat!(
+            r#"{{"backend":"{}","inference_only":{},"lock":"{}","rank":{},"#,
+            r#""steps":{},"learned":{},"misses":{},"lessons":{},"active":{},"#,
+            r#""pending":{},"rollback":{},"promotions":{},"auto_rollbacks":{},"#,
+            r#""phase":"{}","active_rank":{},"pending_rank":{},"trials":{},"#,
+            r#""head_bytes":{},"trainable_parameters":{},"goals":[{}]}}"#
+        ),
+        s.binding.kind.id(),
+        s.readonly,
+        s.lock.name(),
+        s.learner.adapter.rank(),
+        s.steps,
+        s.learned,
+        s.misses,
+        s.lessons,
+        s.active.is_some(),
+        s.pending.is_some(),
+        s.rollback,
+        s.promotions,
+        s.auto_rollbacks,
+        s.phase(),
+        s.active.as_ref().map_or(0, |m| m.adapter.rank()),
+        s.pending.as_ref().map_or(0, |m| m.adapter.rank()),
+        s.trials,
+        s.learner.size(),
+        s.learner.adapter.parameters(),
+        s.goals_json()
+    ))
+}

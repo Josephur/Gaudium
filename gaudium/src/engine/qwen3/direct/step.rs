@@ -1298,6 +1298,28 @@ impl Compiled {
         Ok(())
     }
 }
+/// The address ranges of the buffers a call reads, and of those it writes (none of a routed product).
+pub(super) fn ends(texts: &Texts, call: &Call) -> Result<[Vec<std::ops::Range<u64>>; 2]> {
+    let of = |t: &Tensor| t.buffer.address()..t.buffer.address() + t.buffer.bytes();
+    let product = |spans: [(u64, u64); 3]| {
+        let [a, b, c] = spans.map(|(at, bytes)| at..at + bytes);
+        [vec![a, b], vec![c]]
+    };
+    let kernel = |ops: &[Operand], io: &[Tensor]| {
+        let (w, r): (Vec<_>, Vec<_>) = ops.iter().zip(io).partition(|(op, _)| matches!(op, Operand::Output(_)));
+        [r, w].map(|v| v.into_iter().map(|(_, t)| of(t)).collect())
+    };
+    Ok(match call {
+        Call::Project(Operation::Gemm(g)) => product(g.matrix_spans()),
+        Call::Project(Operation::Fp32(g)) => product(g.matrix_spans()),
+        Call::Project(Operation::DenseF32(g)) => product(g.matrix_spans()),
+        Call::Project(_) => return Err("a product of an unknown kind".into()),
+        Call::Kernel(slot, io) => kernel(&texts.programs[*slot].sig.ops, io),
+        Call::Expert(slot, io, _) => kernel(texts.pinned.get(*slot).ok_or("unknown kernel")?.0.spec.operands, io),
+        Call::Cast(_, _, [x, table, y]) => [vec![of(x), of(table)], vec![of(y)]],
+        Call::Routed(..) | Call::Waiting(_) => Default::default(),
+    })
+}
 /// A product's sizes and walk, without its addresses.
 #[cfg(test)]
 pub(super) fn told(op: &Operation) -> String {
@@ -1406,6 +1428,18 @@ impl Section {
     #[cfg(test)]
     pub(super) fn parts(&self) -> (&[Call], &[(usize, usize)], &[Span]) {
         (&self.calls, &self.edges, &self.reuse)
+    }
+    /// The address ranges of the buffers its calls read, and of those they write. A routed product has
+    /// weights and activations alone, which no tile leaves for the next.
+    // TODO(rusty-bends-overhaul): every buffer of the recurrent state and of the caches is among them.
+    pub(super) fn uses(&self, lib: &Library) -> Result<crate::engine::multi_card::rotation::Uses> {
+        let mut all: crate::engine::multi_card::rotation::Uses = Default::default();
+        for call in &self.calls {
+            for (all, own) in all.iter_mut().zip(ends(&lib.texts, call)?) {
+                all.extend(own);
+            }
+        }
+        Ok(all)
     }
     /// The layer whose attention this section is, if a paged load replaces it.
     pub(super) fn page(&self) -> Option<usize> {

@@ -64,16 +64,36 @@ void main(tensor logits, tensor rsel, tensor bm)
     const int5 idx = get_index_space_offset(), isz = get_index_space_size();
     LANE_PATS
     const int rs = ldi(rsel, 0); const int V = get_dim_size(logits, 0);
-    for (int r = idx[1]; r < idx[1] + isz[1]; ++r)
-        for (int b = idx[0]; b < idx[0] + isz[0]; ++b) {
-            int nv = (V - b * BLK) / 128; if (nv > 8) nv = 8;
+    for (int r = idx[1]; r < idx[1] + isz[1]; ++r) {
+        const int end = idx[0] + isz[0];
+        // Overlap two full-block reductions, leaving the partial
+        // vocabulary block to the box containing the final index.
+        const int full = s_i32_min(end, V / BLK);
+#pragma unroll 2
+        for (int b = idx[0]; b < full; ++b) {
             int5 c = {b * BLK, rs + r, 0, 0, 0};
             bfloat128 mx = v_bf16_ld_tnsr_b(c, logits);
-            for (int q = 1; q < nv; ++q) { c[0] = b * BLK + 128 * q; mx = v_bf16_max_b(mx, v_bf16_ld_tnsr_b(c, logits)); }
-            float128 f = v_convert_bf16_to_f32_all_b(mx);
-            float64 m = REDUCE_MAX(v_f32_max_b(f.v1, f.v2));
-            int5 o = {0, b, r, 0, 0}; v_f32_st_tnsr(o, bm, m);
+#pragma unroll
+            for (int q = 1; q < 8; ++q) {
+                c[0] += 128;
+                mx = v_bf16_max_b(mx, v_bf16_ld_tnsr_b(c, logits));
+            }
+            const float128 f = v_convert_bf16_to_f32_all_b(mx);
+            const float64 m = REDUCE_MAX(v_f32_max_b(f.v1, f.v2));
+            v_f32_st_tnsr((int5){0, b, r, 0, 0}, bm, m);
         }
+        if (full < end) {
+            int5 c = {full * BLK, rs + r, 0, 0, 0};
+            bfloat128 mx = v_bf16_ld_tnsr_b(c, logits);
+            for (int q = 1; q < (V % BLK) / 128; ++q) {
+                c[0] += 128;
+                mx = v_bf16_max_b(mx, v_bf16_ld_tnsr_b(c, logits));
+            }
+            const float128 f = v_convert_bf16_to_f32_all_b(mx);
+            const float64 m = REDUCE_MAX(v_f32_max_b(f.v1, f.v2));
+            v_f32_st_tnsr((int5){0, full, r, 0, 0}, bm, m);
+        }
+    }
 }
 #elif defined(SAMP_INIT)
 void main(tensor bm, tensor st)
@@ -82,6 +102,7 @@ void main(tensor bm, tensor st)
     const int NB = get_dim_size(bm, 1);
     for (int r = idx[0]; r < idx[0] + isz[0]; ++r) {
         float64 m = NEGF;
+#pragma unroll 8
         for (int b = 0; b < NB; ++b) { int5 c = {0, b, r, 0, 0}; m = v_f32_max_b(m, v_f32_ld_tnsr_b(c, bm)); }
         float64 z = 0.0f;
         for (int f = 0; f < 8; ++f) { int5 o = {0, f, r, 0, 0}; v_f32_st_tnsr(o, st, f == 4 ? m : z); }
@@ -100,31 +121,67 @@ void main(tensor logits, tensor rsel, tensor spf, tensor spi, tensor st, tensor 
     for (int r = idx[1]; r < idx[1] + isz[1]; ++r) {
         const float m = ldf(st, 0, 4, r, 0);
         int lo, hi, done; BRACKET(it, st, r, m, spf, spi, tact, lo, hi, done);
+        if (done) {
+#pragma unroll 8
+            for (int b = idx[0]; b < idx[0] + isz[0]; ++b)
+                v_f32_st_tnsr((int5){0, b, r, 0, 0}, part, (float64)0.0f);
+            continue;
+        }
         float tv[NTH];
         { const int n = hi - lo + 1; const int s = (n + NTH - 1) / NTH;
           for (int j = 0; j < NTH; ++j) { if (n <= NTH) tv[j] = j < n ? val_of_key(lo + j) : PINF; else { int t = lo + j * s; if (t > 65535) t = 65535; tv[j] = val_of_key(t); } } }
         for (int b = idx[0]; b < idx[0] + isz[0]; ++b) {
             int5 o = {0, b, r, 0, 0};
-            if (done || ldf(bm, 0, b, r, 0) < tv[0]) { float64 z = 0.0f; v_f32_st_tnsr(o, part, z); continue; }
+            if (ldf(bm, 0, b, r, 0) < tv[0]) { float64 z = 0.0f; v_f32_st_tnsr(o, part, z); continue; }
             int nv = (V - b * BLK) / 128; if (nv > 8) nv = 8;
             float64 a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
             float64 a8 = 0.0f, a9 = 0.0f, a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f, a14 = 0.0f, a15 = 0.0f;
             for (int q = 0; q < nv; ++q) {
                 int5 c = {b * BLK + 128 * q, rs + r, 0, 0, 0};
                 float128 f = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, logits));
-                for (int h = 0; h < 2; ++h) {
-                    float64 l = h ? f.v2 : f.v1;
-                    float64 w = 1.0f;
-                    if (phaseB) { float64 x = l - m; x = x * invT; x = v_f32_max_b(x, -30.0f); w = VEXP(x); }
-#define ACC(j, a) a = a + v_f32_sel_geq_f32_b(l, tv[j], w, 0.0f);
-                    ACC(0, a0) ACC(1, a1) ACC(2, a2) ACC(3, a3) ACC(4, a4) ACC(5, a5) ACC(6, a6) ACC(7, a7)
-                    ACC(8, a8) ACC(9, a9) ACC(10, a10) ACC(11, a11) ACC(12, a12) ACC(13, a13) ACC(14, a14) ACC(15, a15)
+                float64 w0 = 1.0f, w1 = 1.0f;
+                if (phaseB) {
+                    w0 = VEXP(v_f32_max_b((f.v1 - m) * invT, -30.0f));
+                    w1 = VEXP(v_f32_max_b((f.v2 - m) * invT, -30.0f));
                 }
+                // Accumulate even then odd in the original order.
+#define ACC(j, a) do { \
+    a += v_f32_sel_geq_f32_b(f.v1, tv[j], w0, 0.0f); \
+    a += v_f32_sel_geq_f32_b(f.v2, tv[j], w1, 0.0f); \
+} while (0)
+                ACC(0, a0); ACC(1, a1); ACC(2, a2); ACC(3, a3);
+                ACC(4, a4); ACC(5, a5); ACC(6, a6); ACC(7, a7);
+                ACC(8, a8); ACC(9, a9); ACC(10, a10); ACC(11, a11);
+                ACC(12, a12); ACC(13, a13); ACC(14, a14); ACC(15, a15);
+#undef ACC
             }
-            float64 out = 0.0f;
-#define PUT(j, a) out = v_f32_sel_eq_i32_b(lane, j, REDUCE_SUM(a), out);
-            PUT(0, a0) PUT(1, a1) PUT(2, a2) PUT(3, a3) PUT(4, a4) PUT(5, a5) PUT(6, a6) PUT(7, a7)
-            PUT(8, a8) PUT(9, a9) PUT(10, a10) PUT(11, a11) PUT(12, a12) PUT(13, a13) PUT(14, a14) PUT(15, a15)
+            // Reduce the dual groups in the same order as REDUCE_SUM.
+            // Each subsequent shuffle duplicates one more bit of the lane
+            // index. Fill that bit with an independent threshold result.
+#define DG_SUM(a) do { \
+    a += MOVDG_ALL(a, 1, 2, 3, 0, a); \
+    a += MOVDG_ALL(a, 2, 3, 0, 1, a); \
+    a += v_f32_shuffle_b(a, P8, 0, a); \
+} while (0)
+            DG_SUM(a0); DG_SUM(a1); DG_SUM(a2); DG_SUM(a3);
+            DG_SUM(a4); DG_SUM(a5); DG_SUM(a6); DG_SUM(a7);
+            DG_SUM(a8); DG_SUM(a9); DG_SUM(a10); DG_SUM(a11);
+            DG_SUM(a12); DG_SUM(a13); DG_SUM(a14); DG_SUM(a15);
+#undef DG_SUM
+#define PAIR(a, b, bit, pat) do { \
+    a = v_f32_sel_eq_i32_b(lane & (bit), 0, a, b); \
+    a += v_f32_shuffle_b(a, pat, 0, a); \
+} while (0)
+            PAIR(a0, a8, 8, P4); PAIR(a1, a9, 8, P4);
+            PAIR(a2, a10, 8, P4); PAIR(a3, a11, 8, P4);
+            PAIR(a4, a12, 8, P4); PAIR(a5, a13, 8, P4);
+            PAIR(a6, a14, 8, P4); PAIR(a7, a15, 8, P4);
+            PAIR(a0, a4, 4, P2); PAIR(a1, a5, 4, P2);
+            PAIR(a2, a6, 4, P2); PAIR(a3, a7, 4, P2);
+            PAIR(a0, a2, 2, P1); PAIR(a1, a3, 2, P1);
+#undef PAIR
+            const float64 packed = v_f32_sel_eq_i32_b(lane & 1, 0, a0, a1);
+            const float64 out = v_f32_sel_less_i32_b(lane, NTH, packed, 0.0f);
             v_f32_st_tnsr(o, part, out);
         }
     }
@@ -134,7 +191,6 @@ void main(tensor part, tensor spf, tensor spi, tensor st, tensor st_out, int it,
 {
     const int5 idx = get_index_space_offset(), isz = get_index_space_size();
     const int64 lane = (int64)read_lane_id_4b_b();
-    const float64 lanef = v_convert_i32_to_f32_b(lane, SW_RHNE);
     LANE_PATS
     const int NB = get_dim_size(part, 1);
     const int fl = ldi(spi, 3); const int tact = TACTIVE(role, fl);
@@ -146,6 +202,7 @@ void main(tensor part, tensor spf, tensor spi, tensor st, tensor st_out, int it,
         if (!done) {
             const int n = hi - lo + 1; const int s = (n + NTH - 1) / NTH;
             float64 tot = 0.0f;
+#pragma unroll 8
             for (int b = 0; b < NB; ++b) { int5 c = {0, b, r, 0, 0}; tot = tot + v_f32_ld_tnsr_b(c, part); }
             float64 thr;
             if (!phaseB) thr = (float)ldi(spi, 0);
@@ -153,9 +210,10 @@ void main(tensor part, tensor spf, tensor spi, tensor st, tensor st_out, int it,
             else thr = vtarget;
             float64 cnt = REDUCE_SUM(v_f32_sel_geq_f32_b(tot, thr, 1.0f, 0.0f));
             float64 J = cnt - 1.0f;
-            float64 tvk = n <= NTH ? lanef + (float)lo : v_f32_min_b(lanef * (float)s + (float)lo, 65535.0f);
-            float64 tJ = REDUCE_SUM(v_f32_sel_eq_f32_b(lanef, J, tvk, 0.0f));
-            float64 tJ1 = REDUCE_SUM(v_f32_sel_eq_f32_b(lanef, J + 1.0f, tvk, 0.0f));
+            // J is uniform. Evaluate the two neighboring keys directly,
+            // matching the unclamped unit-step case for the final bracket.
+            const float64 tJ = n <= NTH ? J + (float)lo : v_f32_min_b(J * (float)s + (float)lo, 65535.0f);
+            const float64 tJ1 = v_f32_min_b((J + 1.0f) * (float)s + (float)lo, 65535.0f);
             float64 neg = v_f32_sel_less_f32_b(J, 0.0f, 1.0f, 0.0f);            // J < 0: |C| < k, the bracket start stands
             vlo = v_f32_sel_eq_f32_b(neg, 1.0f, (float)lo, tJ);
             if (n <= NTH) { vhi = vlo; vdone = 1.0f; }
@@ -174,6 +232,7 @@ void main(tensor part, tensor spf, tensor spi, tensor st, tensor st_out, int it,
     }
 }
 #elif defined(SAMP_GUMBEL)
+#include "samp_block_noise.h"
 void main(tensor logits, tensor rsel, tensor base, tensor spf, tensor spi, tensor st, tensor bm, tensor gp, int off, int role, int searched)
 {
     const int5 idx = get_index_space_offset(), isz = get_index_space_size();
@@ -196,27 +255,30 @@ void main(tensor logits, tensor rsel, tensor base, tensor spf, tensor spi, tenso
         const unsigned rk = row_key(slo, shi, (unsigned)(pos0 + r));
         for (int b = idx[0]; b < idx[0] + isz[0]; ++b) {
             float64 bz = NEGF, bi = PINF;
-            if (!(ldf(bm, 0, b, r, 0) < thr)) {
-                int nv = (V - b * BLK) / 128; if (nv > 8) nv = 8;
-                for (int q = 0; q < nv; ++q) {
-                    int5 c = {b * BLK + 128 * q, rs + r, 0, 0, 0};
-                    float128 f = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, logits));
-                    const int64 ie = lane * 2 + (b * BLK + 128 * q);
-                    for (int h = 0; h < 2; ++h) {
-                        float64 l = h ? f.v2 : f.v1;
-                        int64 iv = ie + h;
-                        float64 x = l - m; x = x * invT;
-                        float64 zz = x;
-                        if (noise) {
-                            float64 g = VGUMBEL(rk, iv);
-                            zz = x + g;
-                        }
-                        zz = v_f32_sel_geq_f32_b(l, thr, zz, NEGF);
-                        float64 ivf = v_convert_i32_to_f32_b(iv, SW_RHNE);
-                        bi = v_f32_sel_grt_f32_b(zz, bz, ivf, bi);
-                        bz = v_f32_max_b(zz, bz);
-                    }
+            if (ldf(bm, 0, b, r, 0) < thr) {
+                v_f32_st_tnsr((int5){0, 0, b, r, 0}, gp, bz);
+                v_f32_st_tnsr((int5){0, 1, b, r, 0}, gp, bi);
+                continue;
+            }
+            int nv = (V - b * BLK) / 128; if (nv > 8) nv = 8;
+            if (noise) block_noise(rk, b * BLK, nv, lane);
+            for (int q = 0; q < nv; ++q) {
+                int5 c = {b * BLK + 128 * q, rs + r, 0, 0, 0};
+                float128 f = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, logits));
+                const int64 ie = lane * 2 + (b * BLK + 128 * q);
+                float64 z0 = (f.v1 - m) * invT;
+                float64 z1 = (f.v2 - m) * invT;
+                if (noise) {
+                    z0 += NOISE[2 * q];
+                    z1 += NOISE[2 * q + 1];
                 }
+                z0 = v_f32_sel_geq_f32_b(f.v1, thr, z0, NEGF);
+                z1 = v_f32_sel_geq_f32_b(f.v2, thr, z1, NEGF);
+                const float64 id = v_convert_i32_to_f32_b(ie, SW_RHNE);
+                bi = v_f32_sel_grt_f32_b(z0, bz, id, bi);
+                bz = v_f32_max_b(z0, bz);
+                bi = v_f32_sel_grt_f32_b(z1, bz, v_convert_i32_to_f32_b(ie + 1, SW_RHNE), bi);
+                bz = v_f32_max_b(z1, bz);
             }
             float64 zm = REDUCE_MAX(bz);
             float64 im = REDUCE_MIN(v_f32_sel_eq_f32_b(bz, zm, bi, PINF));
@@ -231,6 +293,7 @@ void main(tensor gp, tensor rsel, tensor tokens)
     const int rs = ldi(rsel, 0); const int NB = get_dim_size(gp, 2);
     for (int r = idx[0]; r < idx[0] + isz[0]; ++r) {
         float64 best = NEGF, bi = 0.0f;
+#pragma unroll 8
         for (int b = 0; b < NB; ++b) {
             int5 c = {0, 0, b, r, 0}; float64 z = v_f32_ld_tnsr_b(c, gp); c[1] = 1; float64 i = v_f32_ld_tnsr_b(c, gp);
             bi = v_f32_sel_grt_f32_b(z, best, i, bi); best = v_f32_max_b(z, best);

@@ -21,7 +21,7 @@ use crate::engine::direct_load::{
     host::{check as check_direct_host, packing_stage},
     load_h6,
     packing::{load_threads, sending},
-    zero_spans, Bank, Card, ZERO_TILE,
+    zero_spans, Bank, Card, WeightFiles, ZERO_TILE,
 };
 use crate::engine::direct_steer::{self, AutoVerdict, SteerKernel, SteerPlan, SteerText, DOSE_CELL_BYTES};
 use crate::engine::direct_row_list::{self, LIST_BYTES};
@@ -42,8 +42,8 @@ use crate::engine::inkling2::{
 use crate::engine::direct_lanes::LaneKeep;
 use crate::engine::{direct_close::{Failed, Left}, direct_owner::Owner};
 use crate::engine::direct_prefix::Kept;
-use crate::engine::qwen4::direct::device::Lease;
-use crate::engine::qwen3::spec::WidthPolicy;
+use crate::engine::shared::lease::Lease;
+use crate::engine::shared::spec::WidthPolicy;
 use crate::hostmem::Stage;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::verified::mtp_ctx_seen;
@@ -54,7 +54,6 @@ use g2cf_exec::{
     runtime::dag::{DagBinder, DagSession, PreparedDag, ResidentBuffer},
     tpc::{Coefficients, H6_VERSION},
 };
-use crate::safetensors::SafetensorsStore;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -119,6 +118,9 @@ pub(crate) struct Model {
     pub eos: Vec<i32>,
     /// What the step taps read, where a display was asked for ([`super::taps`]).
     pub taps: Option<DirectPlan>,
+    /// The checkpoint and, where the load drafts, its drafter. The plan was made from these very mappings. The load
+    /// takes them, copies from them and closes them (`None` from then on).
+    pub files: Option<WeightFiles>,
 }
 
 /// Reads the checkpoint's description and plans the load; every refusal happens here, before the
@@ -153,8 +155,8 @@ pub(super) fn describe_tiled(o: &Options, widest: bool) -> Result<Model> {
             o.max_ctx
         ));
     }
-    let store = crate::safetensors::SafetensorsStore::open(&o.model_dir).map_err(|e| format!("open safetensors: {e}"))?;
-    let source = packer::StSource::new(&store);
+    let mut files = WeightFiles::open(&o.model_dir, [])?;
+    let source = packer::StSource::new(&files.model);
     let fmts = (0..spec.n_layers as usize).map(|l| source.expert_fmt(l)).collect::<Result<Vec<_>>>()?;
     let mut d = IkDims::from_spec(&spec, plan::MAX_TILE)?.with_routed(true, fmts).with_pieces().with_fp8_banks(spec.fp8_moe_experts);
     d.pieces().map_err(|e| format!("Inkling 2 Direct: {e}"))?;
@@ -164,6 +166,7 @@ pub(super) fn describe_tiled(o: &Options, widest: bool) -> Result<Model> {
     if o.draft {
         let c = draft::of_checkpoint(&o.model_dir, &d)?;
         d = draft::with(d, c)?;
+        files.drafters.push(draft::file(&o.model_dir)?);
     }
     let (taps, mut readers) = taps::plan(&d, o.max_ctx, o.lanes, o.probes.as_deref(), o.nic)?;
     readers.every = o.dump;
@@ -177,7 +180,7 @@ pub(super) fn describe_tiled(o: &Options, widest: bool) -> Result<Model> {
     let plan = plan::fit_lanes_steered(&d, o.max_ctx, o.hbm_budget, o.lanes, o.keep, readers, vision, least, steer_app)?;
     d.attend = plan.attend;
     let drafter = draft::geom(&d, o.max_ctx, plan.tile)?;
-    Ok(Model { spec, d, plan, drafter, eos, taps })
+    Ok(Model { spec, d, plan, drafter, eos, taps, files: Some(files) })
 }
 
 /// What [`weights`] went through.
@@ -327,17 +330,12 @@ pub(super) fn check_host(model: &Model, images: Option<&Images>, requests: impl 
     check_direct_host(&steps, requests)
 }
 
-/// The checkpoint of a load, for [`weights`].
-pub(crate) fn checkpoint(model_dir: &Path) -> Result<SafetensorsStore> {
-    SafetensorsStore::open(model_dir).map_err(|e| format!("open safetensors: {e}"))
-}
-
 /// Packs every weight the widest step names from the checkpoint, checks its size against the plan
 /// and hands it to `put`, with the layout ([`lower::Lowered::transposed`]) of one that a BF16
 /// product reads as `[K, N]`: `put` transposes it. The banks of the experts are not among them
 /// ([`experts`]). No device: `--plan-only` runs it alone.
 pub(crate) fn weights<'a>(
-    model_dir: &Path,
+    files: &WeightFiles,
     source: &'a packer::StSource<'a>,
     m: &'a Model,
     put: &mut dyn FnMut(&str, Cow<'a, [u8]>, Option<[u64; 2]>) -> Result<()>,
@@ -372,7 +370,8 @@ pub(crate) fn weights<'a>(
     }
     if let Some(g) = &m.drafter {
         let names: Vec<&str> = drafter.iter().map(|(n, _)| n.as_str()).collect();
-        draft::weights(model_dir, g, &names, &packer.pack("W_head")?, &mut |name, data| put(name, Cow::Owned(data), p.buffers[name]))?;
+        let file = files.drafters.first().ok_or("a load that drafts without the file of its drafter")?;
+        draft::weights(file, g, &names, &packer.pack("W_head")?, &mut |name, data| put(name, Cow::Owned(data), p.buffers[name]))?;
     }
     Ok(w)
 }
@@ -893,6 +892,7 @@ impl Engine {
     /// Opens the card and loads `model`, with room for the `kept` prompts of its server. The session is drained and closed on every failure.
     pub(crate) fn open(o: &Options, mut model: Model, kept: &Kept) -> Result<Self> {
         check_host(&model, o.images.as_ref(), [])?;
+        let files = model.files.take().ok_or("the weight files of this plan were loaded before")?;
         let t0 = Instant::now();
         let h6 = load_h6(&o.h6).map_err(s)?;
         let coefficients = Coefficients::verify(H6_VERSION, &h6).map_err(s)?;
@@ -984,7 +984,7 @@ impl Engine {
             vision: None,
             verbose: o.verbose,
         };
-        match e.load(o, t0, taps.map(|plan| (plan, &arcs))) {
+        match e.load(o, files, t0, taps.map(|plan| (plan, &arcs))) {
             Ok(()) => Ok(e),
             Err(err) => {
                 Err(e.ends(err))
@@ -1208,7 +1208,8 @@ impl Engine {
         self.session.as_mut().expect("an open engine has a session")
     }
 
-    fn load(&mut self, o: &Options, t0: Instant, taps: Option<(DirectPlan, &VerifiedArcs)>) -> Result<()> {
+    // TODO(rusty-bends-overhaul): no weight file stays mapped once its load has ended.
+    fn load(&mut self, o: &Options, files: WeightFiles, t0: Instant, taps: Option<(DirectPlan, &VerifiedArcs)>) -> Result<()> {
         let p = &self.model.plan;
         // The arena: every persistent buffer by name, then the prompt scratch.
         // Whole cache lines each, as the plan counts them, so a buffer is cleared by whole lines.
@@ -1237,14 +1238,14 @@ impl Engine {
         }
         self.owner.live.set_phase("loading", "uploading Inkling 2 weights");
         let t_up = Instant::now();
-        let store = checkpoint(&o.model_dir)?;
-        let source = packer::StSource::new(&store);
+        files.unchanged()?;
+        let source = packer::StSource::new(&files.model);
         let (bufs, model, scratch, buffers) = (&self.bufs, &self.model, self.scratch, [self.hbm]);
         let (session, owner) = (self.session.as_mut().expect("an open engine has a session"), &self.owner);
         let mut w = Card { session: &mut *session, buffers: &buffers, lease: Some(&owner.lease), live: &owner.live }
             .load(|link| {
                 link.pool(|pool| {
-                    Ok(weights(&o.model_dir, &source, model, &mut |name, data, layout| {
+                    Ok(weights(&files, &source, model, &mut |name, data, layout| {
                         let dst = bufs[name].subspan(0, data.len() as u64).map_err(s)?;
                         match layout {
                             None => pool.copy(name, dst, data).map_err(s),
@@ -1293,7 +1294,7 @@ impl Engine {
             self.owner.live.set_phase("loading", "loading the Inkling 2 vision tower");
             self.owner.lease.before_program().map_err(s)?;
             let before = self.session().free_command_pages();
-            let loaded = CardVision::load(self.session(), &kernels, &store, dims, tower, Some(Workspace { buffer: hbm, span: scratch, hold }));
+            let loaded = CardVision::load(self.session(), &kernels, &files.model, dims, tower, Some(Workspace { buffer: hbm, span: scratch, hold }));
             self.vision = Some(loaded.map_err(|e| format!("load the vision tower: {e}"))?);
             let free = self.session().free_command_pages();
             let lent = if hold == Hold::Lent { ", its layer weights and first rows in the prompt scratch" } else { "" };
@@ -2306,6 +2307,60 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plan opens every weight file, so a damaged header is refused with no card in sight, and a file that
+    /// changed while the load waited for its card is refused behind the grant.
+    #[test]
+    fn a_damaged_or_changed_file_is_refused() {
+        use crate::model_spec::INKLING2_PREFIX;
+        use crate::engine::{direct_load::up_to_the_grant::file, inkling2::{mtp::{tests::MTP_JSON, MTP_FILE}, tests::mini_config}};
+        let dir = std::env::temp_dir().join(format!("gaudium-ik2-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = mini_config().replacen('{', &format!("{},", MTP_JSON.strip_suffix('}').unwrap()), 1);
+        std::fs::write(dir.join("config.json"), config).unwrap();
+        let drafter = r#"{"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#.to_string();
+        let experts = (0..24).flat_map(|l| ["w13", "w2"].map(|w| format!(r#""{INKLING2_PREFIX}layers.{l}.mlp.experts.{w}_weight":{{"dtype":"U8","shape":[4],"data_offsets":[0,4]}}"#)));
+        let model = format!("{{{}}}", experts.collect::<Vec<_>>().join(","));
+        let options = |draft| Options {
+            model_dir: dir.clone(),
+            kernels_dir: "kernels".into(),
+            h6: "h6".into(),
+            precision: WeightPrecision::Bf16,
+            max_ctx: 2 * IK_CHUNK,
+            hbm_budget: 96 << 30,
+            draft,
+            lanes: 1,
+            keep: LaneKeep::default(),
+            probes: None,
+            nic: false,
+            images: None,
+            verbose: false,
+            dump: false,
+            parent: None,
+            steer: None,
+        };
+        let parts = [("model.safetensors", "open the checkpoint", &model), (MTP_FILE, "open the drafter", &drafter)];
+        let sound = || parts.iter().for_each(|(name, _, header)| std::fs::write(dir.join(name), file(header, 4)).unwrap());
+        for (name, part, header) in parts {
+            for (bytes, want) in [(file("{", 4), "json"), (file(header, 3), "out of range"), (vec![0; 3], "too small")] {
+                sound();
+                std::fs::write(dir.join(name), bytes).unwrap();
+                let e = describe(&options(true)).err().unwrap();
+                assert!(e.contains(part) && e.contains(want), "{name}: {e}");
+            }
+            sound();
+            let m = describe(&options(true)).unwrap();
+            let files = m.files.unwrap();
+            assert_eq!((files.drafters.len(), m.drafter.is_some()), (1, true));
+            files.unchanged().unwrap();
+            // (longer by a byte, so that it is noticed whatever the clock of the file system does)
+            std::fs::write(dir.join(name), file(header, 5)).unwrap();
+            assert!(files.unchanged().unwrap_err().contains("changed after its header was checked"), "{name}");
+        }
+        sound();
+        assert!(describe(&options(false)).unwrap().files.unwrap().drafters.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Rows of pictures that follow each other go up as one, and those behind the tile not at all.
     #[test]

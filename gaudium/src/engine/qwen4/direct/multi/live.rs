@@ -11,6 +11,7 @@ mod order;
 pub(in crate::engine::qwen4::direct) use kept::Parked;
 mod request;
 pub(super) mod reset;
+mod rotate;
 pub(super) mod settle;
 mod speculate;
 mod taps;
@@ -22,6 +23,7 @@ use crate::engine::{direct_trace, direct_vit::{qwen_vl::{Early, Site}, room::{Ro
 use crate::engine::insight::direct::{observer::Reports, DirectPlan};
 use crate::{
     engine::{
+        direct_load::WeightFiles,
         mem_report::MemReport,
         qwen4::HostPle,
         qwen4_ple::{PleAhead, PleContext},
@@ -966,6 +968,8 @@ struct Session<'s, 'p> {
     settle: Option<settle::Settle>,
     /// Several wide tiles in one pass, where the load has room for it.
     block: Option<block::Block>,
+    /// The other cards that read this load's prompt blocks with it.
+    rotate: Option<crate::engine::multi_card::relay::Relay>,
     /// Embedding rows of the next prompt tile, read during the last one.
     ahead: Option<PleAhead>,
     /// Positions the prompt tiles read in place ([`in_place::positions`]; 0: none).
@@ -1707,6 +1711,15 @@ impl Setup {
         })
     }
 
+    /// The files of this load: the model's, opened here, and the drafter's, which the plan opened. The load
+    /// owns them from now on, so they close behind the last weight while this plan goes on serving.
+    // TODO(rusty-bends-overhaul): a load copies the drafter from the very files its plan was checked against.
+    pub(in crate::engine::qwen4::direct) fn files(&mut self, model: &Path) -> Result<WeightFiles> {
+        let mut files = WeightFiles::open(model, [])?;
+        files.drafters.extend(self.draft.as_mut().map(speculate::Plans::take_files).transpose()?);
+        Ok(files)
+    }
+
     /// Refuses this load if host or cgroup memory cannot satisfy its weight/drafter/vision stages
     /// plus any `lane_media` shelf, before loading host vision or opening the card.
     // TODO(rusty-bends-overhaul): every `Setup`-based Direct Qwen4 load calls `check_host` once
@@ -1770,7 +1783,7 @@ impl Setup {
         lease: &'a Lease,
         live: &'a LiveReporter,
         ple: &'a HostPle,
-        store: &SafetensorsStore,
+        files: &WeightFiles,
         spec: &'a ModelSpec,
         fp8: &packed::Fp8Source,
         vision: Option<(crate::vision::VisionSpec, Early)>,
@@ -1858,6 +1871,7 @@ impl Setup {
             // Set once the prompt widths are in.
             settle: None,
             block: None,
+            rotate: None,
             ahead: None,
             in_place: usize::try_from(self.in_place)?,
             near: false,
@@ -1891,7 +1905,7 @@ impl Setup {
         packed::upload_with(
             &self.plans[0],
             &self.plans[0].bind(buf.model.span(), buf.scratch.span())?,
-            store,
+            &files.model,
             spec,
             fp8,
             session.s,
@@ -1901,12 +1915,12 @@ impl Setup {
         )?;
         if let (Some(plans), Proposer::Flash(device)) = (&self.draft, &draft) {
             live.set_notes("loading DFlash2 weights");
-            plans.load(&mut session, device, spec, store)?;
+            plans.load(&mut session, device, spec, files)?;
         }
         let vision = vision
             .map(|(vs, early)| {
                 live.set_notes("loading the vision encoder");
-                image::Tower::load(session.s, kernels, store, vs, early, buf.scratch)
+                image::Tower::load(session.s, kernels, &files.model, vs, early, buf.scratch)
             })
             .transpose()?;
         let model = Resident {
@@ -1936,9 +1950,9 @@ fn ordered_scratch(plans: &mut [RowsPlan], lanes: Option<&mut lanes::LanePlan>) 
 // position returned is not 0 do too.
 fn kernels(plans: &mut [RowsPlan], lanes: Option<&mut lanes::LanePlan>, pins: &Path, prefill_commit: bool, scratch: u64, steer_layer: Option<usize>) -> Result<(u64, Vec<Library>)> {
     let max_ctx = plans.first().ok_or("missing target widths")?.max_ctx;
+    let apart = lanes.is_some();
     let mut in_place = in_place::positions(max_ctx);
     if in_place > 0 {
-        let apart = lanes.is_some();
         let mut steps: Vec<_> = plans.iter_mut().filter(|p| !prompt_only(p.rows)).collect();
         steps.extend(lanes.into_iter().flat_map(|l| l.steps_mut()));
         let plain: Vec<u64> = steps.iter().map(|p| p.scratch_bytes).collect();
@@ -1964,7 +1978,13 @@ fn kernels(plans: &mut [RowsPlan], lanes: Option<&mut lanes::LanePlan>, pins: &P
     }
     let library = |p: &RowsPlan| {
         let mut lib = proof_steered(p, pins, prefill_commit && !p.prompt_only, steer_layer)?;
-        if in_place > 0 && (prefill_commit || !prompt_only(p.rows)) || p.prompt_only {
+        let forms = if prompt_only(p.rows) {
+            p.prompt_only || (in_place > 0 && prefill_commit)
+        } else {
+            // Even without the scratch for groups a single lane prepares shorter index products.
+            !apart || in_place > 0
+        };
+        if forms {
             in_place::add_kernels(&mut lib, p, in_place, pins)?;
         }
         Ok::<_, Box<dyn std::error::Error>>(lib)
@@ -2208,7 +2228,6 @@ impl Proposer {
 
     /// Clears the K/V rows, which nothing is to be copied from any more.
     fn clear_rows(&self, s: &mut Session<'_, '_>) -> Result<()> {
-        eprintln!("[gaudium] Qwen4 Direct: the K/V rows are cleared, an earlier request did not end cleanly");
         match self {
             Self::Flash(device) => device.clear_rows(s)?,
             Self::Seed(reset) => reset.rows(s)?,
@@ -2230,6 +2249,25 @@ pub(in crate::engine::qwen4::direct) struct Resident<'a, 'b> {
 /// product is a few percent of a step.
 fn step_fronts(max_ctx: u64) -> impl Iterator<Item = u64> {
     fronts(max_ctx).filter(|&until| until >= 65_536)
+}
+/// Extra attention forms whose kernels a narrow step needs. Its whole context can end partway
+/// through an index plane even though its fronts end on whole planes. One front per additional
+/// layout suffices, since the grid is bound separately at each launch.
+// TODO(rusty-bends-overhaul): the whole step and these forms cover both score texts used by its fronts.
+pub(super) fn step_forms(p: &RowsPlan, positions: u64) -> Result<Vec<Reach>> {
+    let mut forms = Vec::new();
+    if positions > 0 {
+        forms.push(in_place::front_of(p, positions)?);
+        forms.extend(behind(p));
+    }
+    if !p.is_whole() {
+        let planar = p.score_planes(p.max_ctx).is_some();
+        let mut fronts = step_fronts(p.max_ctx).map(|until| Reach { until, ..Reach::whole(p) });
+        if let Some(other) = fronts.find(|r| p.score_planes(r.index(p)).is_some() != planar) {
+            forms.push(other);
+        }
+    }
+    Ok(forms)
 }
 /// What the programs of a narrow step for the whole context serve where its rows take groups and it
 /// has fronts: the steps behind the shortest of [`step_fronts`], whose rows take none, so they stay as
@@ -2523,6 +2561,20 @@ impl<'a, 'b> Resident<'a, 'b> {
 }
 
 impl Resident<'_, '_> {
+    /// Joins the other cards of `group`, once every part of the load is there. Waits for all of them.
+    pub(in crate::engine::qwen4::direct) fn join(&mut self, group: &crate::engine::multi_card::relay::Group) -> Result<()> {
+        let s = &mut self.session;
+        let block = s.block.as_ref().ok_or("cards read prompts together in blocks, and this load has no room for one")?;
+        let plan = s.pairs[0].plan;
+        let shape = [self.spec.n_kv_heads, plan.max_ctx, block.rows as u64];
+        let drafter = match &self.draft {
+            Proposer::Flash(device) => Some(device.state()?.1),
+            Proposer::Seed(_) | Proposer::Lanes(_) => None,
+        };
+        s.rotate = Some(rotate::open(group, s.buf.model.span(), &plan.layout, shape, &block.uses, drafter)?);
+        Ok(())
+    }
+
     /// The prompt widths that found room, whether they commit the recurrent state, and how far they read
     /// the cache in place, for the key of the files of one lane or several. After [`Resident::add_prompt_widths`].
     fn saved_tiles(&self) -> String {
@@ -2574,12 +2626,12 @@ impl Resident<'_, '_> {
     }
 
     /// The prefix cache's counters (`None`: this load keeps no prompt position).
-    pub(in crate::engine::qwen4::direct) fn prefix_stats(&self) -> Option<crate::engine::qwen3::prefix_cache::PrefixStats> {
+    pub(in crate::engine::qwen4::direct) fn prefix_stats(&self) -> Option<crate::engine::shared::prefix_cache::PrefixStats> {
         self.kept.stats()
     }
 
     /// What parking did for the last request (`None`: this load parks nothing).
-    pub(in crate::engine::qwen4::direct) fn park_last(&self) -> Option<crate::engine::qwen3::park_tier::ParkReport> {
+    pub(in crate::engine::qwen4::direct) fn park_last(&self) -> Option<crate::engine::shared::park::ParkReport> {
         self.kept.park_last()
     }
 
@@ -2710,6 +2762,38 @@ mod setup_tests {
         }
     }
 
+    /// A load rounded up by one KV chunk uses flat scores for the whole context and planes for
+    /// its narrow front. The same library must bind both, even without workspace for groups.
+    #[test]
+    #[ignore = "authenticates the release objects in GAUDIUM_KERNELS"]
+    fn a_partial_plane_load_binds_both_score_layouts() -> Result<()> {
+        let dir = std::env::var("GAUDIUM_KERNELS")?;
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let ctx = (1 << 18) + KV_CHUNK;
+        for grouped in [true, false] {
+            let mut plans = [RowsPlan::build_replay_ctx(&spec, 1, ctx)?];
+            let scratch = if grouped { ordered_scratch(&mut plans, None)? } else { 0 };
+            let (positions, libs) = kernels(&mut plans, None, Path::new(&dir), true, scratch, None)?;
+            assert_eq!(positions > 0, grouped);
+            let p = &plans[0];
+            let front = Reach { until: step_fronts(ctx).next().unwrap(), ..Reach::whole(p) };
+            assert_eq!(p.score_planes(front.index(p)), Some(5));
+            assert_eq!(p.score_planes(p.max_ctx), None);
+            for reach in [behind(p).unwrap_or(Reach::whole(p)), front] {
+                let mut desk = offline::Desk::new(p, p.scratch_bytes)?;
+                let step = Bound {
+                    p,
+                    b: p.bind(desk.model, desk.scratch)?,
+                    odd: false,
+                    id_lines: desk.id_lines,
+                    prefill_commit: true,
+                }.lower_paired(desk.routes, reach)?;
+                desk.count(&step.sections(p)?, &libs[0], p.rows)?;
+            }
+        }
+        Ok(())
+    }
+
     /// A program for the front of the context finds every kernel it launches among those of its
     /// width, in each weight format and at each length.
     #[test]
@@ -2719,11 +2803,19 @@ mod setup_tests {
         };
         let specs = [crate::engine::qwen4::tests::spec_35b(), super::super::super::decode::resolved_fp8_spec(true)];
         for spec in &specs {
-            for (rows, ctx) in [(1, 1 << 20), (8, 1 << 20), (1, 1 << 18)] {
+            for (rows, ctx) in [(1, 1 << 20), (8, 1 << 20), (1, 1 << 18), (1, (1 << 18) + KV_CHUNK)] {
                 let p = RowsPlan::build_replay_ctx(spec, rows, ctx).unwrap();
                 let ([model, scratch, id_lines, storage], _) = step_spans(&p, ROUTE_ARENA, false).unwrap();
                 let bound = Bound { p: &p, b: p.bind(model, scratch).unwrap(), odd: false, id_lines, prefill_commit: false };
-                let staged = files(&bound.lower(storage).unwrap().ops);
+                let mut staged = files(&bound.lower(storage).unwrap().ops);
+                let forms = step_forms(&p, 0).unwrap();
+                assert_eq!(forms.len(), usize::from(ctx == (1 << 18) + KV_CHUNK));
+                for reach in forms {
+                    let step = bound.lower_reach(storage, reach).unwrap();
+                    for core in step.split(&p, true).unwrap().iter().filter(|part| part.core) {
+                        staged.extend(files(core.ops));
+                    }
+                }
                 for until in step_fronts(ctx) {
                     let front = files(&bound.lower_paired(storage, Reach { until, in_place: false, behind: false }).unwrap().ops);
                     assert!(front.is_subset(&staged), "T{rows} {ctx} {until}: {:?}", front.difference(&staged));

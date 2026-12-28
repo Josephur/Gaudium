@@ -27,14 +27,28 @@ void main(tensor cursor, tensor keys, tensor values, tensor skeys, tensor svalue
         return;
     if (off[0] == 0) s_i32_st_g(gen_addr(c, line), rel);
     const int units = (u >> 5) * heads;
-    for (int m = off[0]; m < off[0] + size[0]; ++m)
+    if (!heads) return;
+    // Walk the head and row-block coordinates with one carry per
+    // stride. The inner copy never divides by the number of heads.
+    const int blocks = members / heads, extra = members - blocks * heads;
+    for (int m = off[0]; m < off[0] + size[0]; ++m) {
+        int block = m / heads, head = m - block * heads;
         for (int w = m; w < units; w += members) {
-            const int x = 256 * (w % heads), r0 = (w / heads) << 5;
+            const int x = head << 8, r0 = block << 5;
+            head += extra;
+            block += blocks + (head >= heads);
+            if (head >= heads) head -= heads;
             const int s0 = page * rows + r0;
+#ifdef K8
             int5 s = {x, s0, 0, 0, 0}, d = {x, r0, 0, 0, 0};
-#pragma clang loop unroll_count(8)
+#endif
+#pragma clang loop unroll_count(32)
             for (int r = 0; r < 32; ++r) {
+#ifdef K8
                 s[1] = s0 + r; d[1] = r0 + r;
+#else
+                int5 s = {x, s0 + r, 0, 0, 0}, d = {x, r0 + r, 0, 0, 0};
+#endif
                 v_f8_st_tnsr(d, svalues, v_f8_ld_tnsr_b(s, values));
 #ifdef K8
                 v_f8_st_tnsr(d, skeys, v_f8_ld_tnsr_b(s, keys));
@@ -46,4 +60,5 @@ void main(tensor cursor, tensor keys, tensor values, tensor skeys, tensor svalue
 #endif
             }
         }
+    }
 }

@@ -4,9 +4,9 @@ use super::super::super::{
     decode::{NotFinite, PickRejected},
     shortlist::{ShortlistRow, SHORTLIST_WIDTHS},
     wide_prompt,
-    worker::{PickReply, Remote},
 };
 use super::*;
+use crate::engine::shared::worker_remote::{PickReply, Remote};
 use crate::{
     core::budget::SequenceBudget,
     engine::{GenParams, GenReport},
@@ -14,7 +14,7 @@ use crate::{
 };
 
 mod lookup;
-use crate::engine::{direct_close::reading, qwen4::KV_CHUNK};
+use crate::engine::{direct_close::reading, multi_card::{relay::Read, Together}, qwen4::KV_CHUNK};
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Proposal {
     Empty,
@@ -148,6 +148,9 @@ pub(super) fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usi
     Ok((block, n))
 }
 
+/// Said before a request that has to clear the rows of earlier ones.
+const CLEARED: &str = "[gaudium] Qwen4 Direct: the K/V rows are cleared, an earlier request did not end cleanly";
+
 /// Whether the state behind a prompt block that ends at row `end` may be kept: a block that ends
 /// on the load's grid of `tile` rows, not the prompt's `last` (that one may be padded), that a
 /// loaded drafter reads as context (`drafted`; a request at K=0 leaves the drafter's state
@@ -228,7 +231,7 @@ struct Readout<'a> {
     position: u64,
     /// Tokens a local request has emitted, and what it read off their rows.
     emitted: usize,
-    forks: Vec<crate::engine::qwen3::ForkRecord>,
+    forks: Vec<crate::engine::shared::fork_record::ForkRecord>,
     checked: u64,
 }
 
@@ -378,7 +381,16 @@ impl Resident<'_, '_> {
         cancelled: impl Fn() -> bool + Sync,
         token: impl FnMut(i32) -> std::result::Result<(), String>,
     ) -> Result<GenReport> {
-        let done = self.run(prompt, images, params, k, adaptive, budget, remote, taps, cancelled, token);
+        // (`None` for the standalone run of one card)
+        let own = self.session.rotate.as_ref().filter(|_| remote.is_none() && images.is_empty()).map(|r| r.standalone());
+        let together = params.together.or(own);
+        if let Some(r) = self.session.rotate.as_ref().filter(|_| together.is_some()) {
+            r.asked();
+        }
+        let done = self.run(prompt, images, together, params, k, adaptive, budget, remote, taps, cancelled, token);
+        if let Some(r) = self.session.rotate.as_ref().filter(|_| together.is_some()) {
+            r.over();
+        }
         // (a pick the host rejected is no fault of the card; behind scores that are not finite the rows are)
         if done.as_ref().is_err_and(|e| !e.is::<PickRejected>()) {
             self.session.old_rows.failed();
@@ -396,6 +408,7 @@ impl Resident<'_, '_> {
         &mut self,
         prompt: &[i32],
         images: &[crate::vision::PreparedImage],
+        together: Option<Together>,
         params: &GenParams,
         k: usize,
         adaptive: bool,
@@ -496,7 +509,7 @@ impl Resident<'_, '_> {
                 }
             }
         }
-        let build_marks = |dose: f32| -> Vec<crate::engine::qwen3::prefix_cache::ImageId> {
+        let build_marks = |dose: f32| -> Vec<crate::engine::shared::prefix_cache::ImageId> {
             let Some(plan) = steer_plan.as_ref() else {
                 return image_ids.clone();
             };
@@ -584,11 +597,13 @@ impl Resident<'_, '_> {
             };
             // Allow prefix reuse up to `vrow` even when `back > 0` (`probe_prefix_only`): passing
             // `&prompt[..=vrow]` guarantees `plan.resume <= vrow`, so reuse never skips `vrow`.
-            let begin_wanted = params.reuse().only_if(!steer_tainted);
+            // (cards that read together all start at the first row)
+            let begin_wanted = if together.is_some() { params.reuse().afresh() } else { params.reuse() }.only_if(!steer_tainted);
             // TODO(rusty-bends-overhaul): no prompt starts from its first row while the rows are `unsure`, and
             // none is cleared that is still to go to host memory.
             s.old_rows.begin();
             if s.old_rows.bad() {
+                eprintln!("{CLEARED}");
                 self.draft.clear_rows(s)?;
             }
             let (plan, restored) = kept.begin(s, begin_prompt, &ids, begin_wanted)?;
@@ -597,6 +612,7 @@ impl Resident<'_, '_> {
                 None => {
                     if s.old_rows.unsure() {
                         kept.before_step(s, usize::MAX)?;
+                        eprintln!("{CLEARED}");
                         self.draft.clear_rows(s)?;
                     }
                     self.draft.fresh(s)?
@@ -647,11 +663,13 @@ impl Resident<'_, '_> {
             lane.pictures.clone_from(&pictures);
             lookup = use_lookup.then(|| SuffixLookup::new(host));
             if let Some(index) = &mut lookup {
+                index.push_corpus(&params.lookup_extra_tokens);
                 index.push_committed(&prompt[..resume])?;
             }
             // the device state is one a later request can go on from
             let mut consistent = !steer_tainted && !probe_prefix_only;
             pending_proposal = Proposal::Empty;
+            let mut together = together;
             while lane.pos < prompt.len() {
                 if cancelled() {
                     if steer_tainted {
@@ -675,14 +693,51 @@ impl Resident<'_, '_> {
                         }
                     }
                 }
-                let from = lane.pos;
+                let (from, limit) = (lane.pos, lane.limit);
                 let block = |from: usize, settled: bool| {
                     let keep = if primed && !steer_tainted { kept.next(&plan, from) } else { None };
                     // (a load without the programs that read in place gives those rows to the narrow steps,
                     // which add the same numbers in the same order)
                     let wide = if from < edge && !near { &[][..] } else { &wide };
-                    prompt_block(prompt, from, lane.limit, wide, settled, keep, edge)
+                    prompt_block(prompt, from, limit, wide, settled, keep, edge)
                 };
+                if let Some(who) = together.take() {
+                    // the whole blocks from here on, which every card counts alike: whatever it keeps
+                    let rows = s.rotate.as_ref().map_or(0, |r| r.rows());
+                    let whole = |at: usize| prompt_block(prompt, at, limit, &wide, true, None, edge).map(|(tile, _)| at < prompt.len() && tile.len() == rows);
+                    let mut end = from;
+                    while s.rotate.is_some() && lane.settled() && (from >= edge || near) && whole(end)? {
+                        end += rows;
+                    }
+                    let read = if end - from >= 2 * rows && rows > 0 {
+                        s.read_together(&mut lane, &prompt[from..end], flash.filter(|_| k > 0), who, &cancelled, &progress).map_err(|e| reading(end, e))?
+                    } else if who.goes_on {
+                        Read::Alone
+                    } else {
+                        Read::Elsewhere
+                    };
+                    match read {
+                        Read::Alone => {}
+                        Read::Elsewhere => {
+                            kept.spoiled();
+                            // (nobody has read the scores of its last block. Now no card waits for this)
+                            kept.before_step(s, usize::MAX)?;
+                            self.draft.clear_rows(s)?;
+                            report.stopped_by_cancel = true;
+                            return Ok(report);
+                        }
+                        Read::Here(rows) => {
+                            let end = from + rows;
+                            if let Some(index) = &mut lookup {
+                                index.push_committed(&prompt[from..end])?;
+                            }
+                            s.live.prefill_progress(end as u64);
+                            consistent = keeps_position(end, kept.tile(), false, primed);
+                            kept.drained(s, &plan, from, &mut lane, consistent)?;
+                            continue;
+                        }
+                    }
+                }
                 let (input, n) = block(from, lane.settled())?;
                 let last = lane.pos + n == prompt.len();
                 // The tile this one leads to when it settles the lane. Another one reads its own rows.
@@ -1164,7 +1219,8 @@ mod tests {
         assert!(readout.choose(6, &mut row()).unwrap_err().to_string().contains("card 6, host 7"));
     }
 
-    use crate::engine::{direct_files::save_row, direct_prefix::{block_captures, next_capture}, qwen3::prefix_cache::{ImageId, PrefixCache, Reuse, AHEAD_BLOCK}};
+    use crate::engine::{direct_files::save_row, direct_prefix::{block_captures, next_capture}};
+    use crate::engine::shared::prefix_cache::{ImageId, PrefixCache, Reuse, AHEAD_BLOCK};
 
     /// Prompt tiles read this many positions in place in [`read`].
     const EDGE: usize = 4096;

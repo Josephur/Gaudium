@@ -6,7 +6,10 @@ result a second test was chosen: texts framed as the model's reply to a request 
 That is the form in which a chat model is used, and the plain texts are far from it (BF16's own
 perplexity there is 55). On framed texts the ratio is 1.005. Because this test was chosen afterwards,
 its six texts were fixed by a written rule before any variant was scored on them
-([docs/quality.md](../../quality.md)). BF16 stays the default and FP8 is opt-in.
+([docs/quality.md](../../quality.md)). BF16 stays the default and is recommended for plain text. FP8 is an
+opt-in for speed in the chat and task use that was tested: later it scored 99.72 % (95 % range
+99.01–100.44) of BF16's score on [1,910 published tasks](../fp8-tasks/README.md), asked in the
+chat template.
 
 One Gaudi 2, one lane, 2026-12-23. The attention and MLP matrices are FP8-143 with one power-of-two
 scale each and calibrated activation scales. The embedding table (which is the readout), the norms,
@@ -75,7 +78,8 @@ value at all 192 sites and none clipping.
 
 ## Not measured
 
-- KL divergence on the card, a full coding, maths or tool suite, and HBM traffic.
+- KL divergence on the card and HBM traffic. (Coding, maths and tool-call tasks were run later:
+  [FP8 on tasks](../fp8-tasks/README.md).)
 - A 36,388-token prompt read cold against the same prompt kept: the first of the two had already been
   kept by an earlier request.
 - The effect of the repeat and presence penalties: the prompt's next token led by too much for either

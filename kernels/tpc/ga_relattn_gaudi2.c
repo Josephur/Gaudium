@@ -42,7 +42,6 @@ static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsi
     float64 _m = v_f32_sel_less_f32_b(_a, 0.015625f, _small, _big, 0, 0, 1, 0); \
     v_f32_sel_less_f32_b(_d, 0.0f, _m * -1.0f, _m, 0, 0, 1, 0); })
 
-__local__ float64 XV[16];   // one row's capped scores, then its exponentials (every lane the same value)
 
 #ifdef CLIP
 void main(tensor q, tensor k, tensor v, tensor r, tensor qs, tensor bounds, tensor o, int cap_bits, int ks_bits, int at)
@@ -71,7 +70,11 @@ void main(tensor q, tensor k, tensor v, tensor r, tensor qs, tensor o, int cap_b
         const float128 qq = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, q));
         const float64 q1 = CLIP_TO(q, qq.v1) * qs1, q2 = CLIP_TO(q, qq.v2) * qs2;
         const int nd = (t + 1 < W) ? t + 1 : W;
-        float64 m = -1e30f;
+        // The two dot products broadcast their result across each 16-lane
+        // group. Hold one distance per lane to cap and exponentiate together.
+        const int64 slot = (int64)read_lane_id_4b_b() & 15;
+        float64 scores = 0.f;
+        #pragma unroll 4
         for (int d = 0; d < nd; ++d) {
             c[1] = t - d;
             const float128 kk = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, k));
@@ -80,17 +83,30 @@ void main(tensor q, tensor k, tensor v, tensor r, tensor qs, tensor o, int cap_b
             const float64 r2 = v_f32_ld_tnsr_b(rd, r);
             const float64 ac = REDUCE64(q1 * (CLIP_TO(k, kk.v1) * ks) + q2 * (CLIP_TO(k, kk.v2) * ks), P8, P4, P2, P1);
             const float64 bd = REDUCE64(q1 * r1 + q2 * r2, P8, P4, P2, P1);
-            const float64 x = TANH(QUOT(ac + bd)) * cap;
-            XV[d] = x; m = v_f32_max_b(m, x);
+            scores = v_f32_sel_eq_i32_b(slot, d, ac + bd, scores);
         }
+        const float64 capped = TANH(QUOT(scores)) * cap;
+        float64 m = -1e30f;
+        #pragma unroll 4
+        for (int d = 0; d < nd; ++d) {
+            const uchar256 pat = (uchar256)(unsigned char)(0x80 | (d & 7) | ((d >> 3) << 5));
+            m = v_f32_max_b(m, v_f32_shuffle_b(capped, pat, 0, capped));
+        }
+        const float64 exps = EXPD(capped - m);
         float64 sum = 0.f;
-        for (int d = nd - 1; d >= 0; --d) { const float64 e = EXPD(XV[d] - m); XV[d] = e; sum = sum + e; }   // oldest key first, as the reference sums
+        #pragma unroll 4
+        for (int d = nd - 1; d >= 0; --d) {
+            const uchar256 pat = (uchar256)(unsigned char)(0x80 | (d & 7) | ((d >> 3) << 5));
+            sum = sum + v_f32_shuffle_b(exps, pat, 0, exps);
+        }
         const float64 inv = RECIP(sum);
         float64 o1 = 0.f, o2 = 0.f;
+        #pragma unroll 4
         for (int d = nd - 1; d >= 0; --d) {
             c[1] = t - d;
             const float128 vv = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, v));
-            const float64 w = XV[d] * inv;
+            const uchar256 pat = (uchar256)(unsigned char)(0x80 | (d & 7) | ((d >> 3) << 5));
+            const float64 w = v_f32_shuffle_b(exps, pat, 0, exps) * inv;
             o1 = o1 + w * CLIP_TO(v, vv.v1); o2 = o2 + w * CLIP_TO(v, vv.v2);
         }
         float128 oo; oo.v1 = CLIP_TO(o, o1); oo.v2 = CLIP_TO(o, o2);

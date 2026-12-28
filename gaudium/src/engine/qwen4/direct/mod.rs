@@ -6,10 +6,11 @@ mod abi;
 pub(crate) mod capture;
 mod combine;
 mod dag;
-mod decode;
+pub(in crate::engine) mod decode;
 pub(crate) mod device;
 mod experts;
 mod fp8;
+pub(crate) mod group;
 mod hc;
 mod host;
 mod hot;
@@ -25,9 +26,8 @@ mod values;
 mod weights;
 mod wide_prompt;
 pub mod batch_worker;
-pub(crate) mod worker;
-#[doc(hidden)]
-pub use worker::{serve_worker,serve_dspine_worker};
+/// The worker hosts the Qwen 3 engine too, so it lives above the families; this name stays for the callers that start it.
+pub(crate) use crate::engine::direct_worker as worker;
 
 pub(super) use crate::engine::direct_abi::Pinned as Program;
 use crate::engine::direct_experts::rows;
@@ -531,5 +531,5 @@ mod tests {
 }
 
 mod draft;
-mod replay;
+pub(in crate::engine) mod replay;
 pub mod multi;

@@ -103,51 +103,7 @@ pub(crate) const NO_REUSE: &str =
 /// Tuning, not a rule: the save is correct at any value.
 pub const IDLE_GRACE: std::time::Duration = std::time::Duration::from_millis(30);
 
-/// Where the rows of a request's prompt came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Tier {
-    /// All prefilled.
-    #[default]
-    Prefilled,
-    /// The first rows were still on the device.
-    Device,
-    /// The first rows were copied back from host memory.
-    Host,
-}
-
-impl Tier {
-    /// The tier of a request that reused `reused` rows, `restored`: after a restore from host
-    /// memory (the verified `hc_tier`).
-    pub fn of(restored: bool, reused: u64) -> Self {
-        match crate::verified::hc_tier(restored, reused) {
-            crate::verified::HcTier::HcPrefilled => Self::Prefilled,
-            crate::verified::HcTier::HcFromDevice => Self::Device,
-            crate::verified::HcTier::HcFromHost => Self::Host,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Prefilled => "prefilled",
-            Self::Device => "device",
-            Self::Host => "host",
-        }
-    }
-}
-
-/// What the tier did for one request.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct TierReport {
-    pub tier: Tier,
-    /// The restore, inside the request's time to first token.
-    pub restore_ms: f64,
-    pub restore_bytes: u64,
-    /// Rows the restore made resumable beyond what the device held.
-    pub restore_rows: u64,
-    /// A save the request paid for before it overwrote kept positions.
-    pub save_ms: f64,
-    pub save_bytes: u64,
-}
+pub use crate::engine::shared::tier_report::{Rates, Tier, TierFacts, TierReport};
 
 /// What one save did.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -160,15 +116,6 @@ pub struct SaveReport {
     pub complete: bool,
     /// A waiting request cut it short.
     pub yielded: bool,
-}
-
-/// Measured rates of this engine: copies in bytes per second, prefill in rows per second
-/// (0 = not measured yet).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Rates {
-    pub to_host: u64,
-    pub to_device: u64,
-    pub prefill_rows: u64,
 }
 
 /// Whether a slice of `most` bytes that copied `done` leaves the next `piece` to the next slice.
@@ -224,17 +171,6 @@ fn digests(ids: &[i32], at: &[usize]) -> Vec<(usize, u64)> {
     out
 }
 
-/// What a loaded engine's tier measured and what its entries cost, with its last request.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct TierFacts {
-    pub rates: Rates,
-    /// Host bytes per saved prompt row (K/V rows), per kept position, and of the drafter rings.
-    pub bytes_per_row: u64,
-    pub bytes_per_state: u64,
-    pub ring_bytes: u64,
-    pub last: TierReport,
-}
-
 /// One checksum for each piece a copy moved, in order, of the bytes as they came from the card
 /// (to host) or as they went to it (to the device): the same for the same bytes, however a copy
 /// cuts them. Empty: the copier takes none, and what it saves is not checked.
@@ -284,8 +220,9 @@ pub trait Copier {
         pieces: &[Piece],
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<(usize, XferStats, Sums), String>;
-    /// Host to device; complete on return.
-    fn to_device(&mut self, pieces: &[Piece]) -> Result<(XferStats, Sums), String>;
+    /// Host to device; whether all of it is there. `stop` is asked between transfers, and one it cuts short
+    /// leaves any part of the pieces written, but no transfer running: nothing of it is written later.
+    fn to_device(&mut self, pieces: &[Piece], stop: &mut dyn FnMut() -> bool) -> Result<(bool, XferStats, Sums), String>;
 }
 
 /// The transfer ring of a loaded engine as a [`Copier`].
@@ -312,11 +249,12 @@ impl Copier for RingCopier<'_> {
             .map_err(|e| format!("host tier: copy to host: {e}"))
     }
 
-    fn to_device(&mut self, pieces: &[Piece]) -> Result<(XferStats, Sums), String> {
+    // (one call of the ring: it is not cut short)
+    fn to_device(&mut self, pieces: &[Piece], _: &mut dyn FnMut() -> bool) -> Result<(bool, XferStats, Sums), String> {
         // SAFETY: as above; nothing reads the device ranges until the request's prefill, which
         // is enqueued after this returns.
         unsafe { self.ring.h2d(self.dev, pieces) }
-            .map(|st| (st, Sums::new()))
+            .map(|st| (true, st, Sums::new()))
             .map_err(|e| format!("host tier: copy to the device: {e}"))
     }
 }
@@ -758,7 +696,15 @@ pub struct HostTier {
     lost: Arc<std::sync::Mutex<std::collections::VecDeque<Lost>>>,
     /// The write count of each entry this share's `clean` range or `ring_owner` was recorded at.
     seen: Map<u64, u64>,
+    /// The seconds a request waits by: [`seconds`], or a test's.
+    clock: fn() -> f64,
     verbose: bool,
+}
+
+/// Seconds since the first call.
+fn seconds() -> f64 {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    START.elapsed().as_secs_f64()
 }
 
 impl HostTier {
@@ -801,6 +747,7 @@ impl HostTier {
             writes: Arc::new(std::sync::Mutex::new(Map::new())),
             lost: Default::default(),
             seen: Map::new(),
+            clock: seconds,
             verbose,
         }
     }
@@ -966,7 +913,7 @@ impl HostTier {
             len: bytes as usize,
         }];
         let (_, down, _) = copier.to_host(&pieces, &mut || false)?;
-        let (up, _) = copier.to_device(&pieces)?;
+        let (_, up, _) = copier.to_device(&pieces, &mut || false)?;
         self.rates.to_host = down.rate();
         self.rates.to_device = up.rate();
         self.rated = [down.bytes, up.bytes];
@@ -1032,6 +979,27 @@ impl HostTier {
         }
         quick_save(self.copy_bytes(kept_rows), kept_rows, &self.rates)
             .then(|| Some(2.0 * kept_rows as f64 / self.rates.prefill_rows as f64 / QUICK_SAVE as f64 - spent_ms / 1e3))
+    }
+
+    /// The seconds reading `rows` rows again takes, as far as this load has measured it: no request waits longer
+    /// for a copy that spares these rows.
+    fn reading_s(&self, rows: u64) -> Option<f64> {
+        (self.rates.prefill_rows > 0).then(|| rows as f64 / self.rates.prefill_rows as f64)
+    }
+
+    /// The rows of the held prompt that are read again when nothing more of it is saved.
+    fn lost_rows(&self, table: &PrefixCache) -> u64 {
+        let (held, images, _) = table.open();
+        table.kept_rows().saturating_sub(self.offers(table, held, images, true))
+    }
+
+    fn count_late_save(&self) {
+        let mut store = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+        store.stats_mut().late_saves += 1;
+        self.cache.publish(&store);
+        if self.verbose {
+            eprintln!("[cache-ram] the held prompt is not saved whole: reading it again is as fast as waiting for it longer");
+        }
     }
 
     /// Whether copying a prompt of `rows` rows out whole is faster than reading it again.
@@ -1134,7 +1102,8 @@ impl HostTier {
         let bytes = hc_restore_bytes(left, tile_bytes, self.state_bytes, false, 0);
         let done = if self.back.0 == found.entry { self.back.1.bytes } else { 0 };
         let gained = found.pos.saturating_sub(pk_offer(peek.resume, offer));
-        if left == 0 || bytes <= most || done >= 2 * found.tiles * tile_bytes || !hc_copy_wins(bytes, self.rates.to_device, gained, self.rates.prefill_rows) {
+        let late = self.back.0 == found.entry && self.reading_s(gained).is_some_and(|s| self.back.1.wall_s >= s);
+        if late || left == 0 || bytes <= most || done >= 2 * found.tiles * tile_bytes || !hc_copy_wins(bytes, self.rates.to_device, gained, self.rates.prefill_rows) {
             return None;
         }
         let n = (most / tile_bytes).max(1);
@@ -1170,7 +1139,7 @@ impl HostTier {
             for &t in &tiles {
                 self.rows.tile_pieces(t, view.rows[t as usize] as *mut u8, &mut pieces)?;
             }
-            let (st, sums) = copier.to_device(&pieces)?;
+            let (_, st, sums) = copier.to_device(&pieces, &mut || false)?;
             Ok((st, self.damaged(&view, &tiles, &sums)))
         })();
         store.end_read(found.entry, matches!(copied, Ok((_, None))));
@@ -1281,10 +1250,17 @@ impl HostTier {
         if self.may_wait {
             self.make_way(table, copier, prompt, images, wanted, park_offer)?;
         } else if let Some(most) = self.due(table, prompt, peek.cap, ahead.ms) {
-            let t0 = Instant::now();
-            let rep = self.save(table, copier, &mut || most.is_some_and(|most| t0.elapsed().as_secs_f64() > most))?;
+            // (for no longer than reading the rows again takes that host memory does not hold)
+            let again = self.reading_s(self.lost_rows(table)).filter(|&s| s > 0.0);
+            let most = most.into_iter().chain(again).reduce(f64::min);
+            let (clock, began) = (self.clock, (self.clock)());
+            let rep = self.save(table, copier, &mut || most.is_some_and(|most| clock() - began > most))?;
             self.last.save_ms += rep.ms;
             self.last.save_bytes += rep.bytes;
+            if rep.yielded && again.is_some_and(|s| clock() - began > s) {
+                self.count_late_save();
+                self.lose_unsaved(table);
+            }
         }
         if loses {
             self.lose_unsaved(table);
@@ -1327,6 +1303,14 @@ impl HostTier {
         if !hc_copy_wins(bytes, self.rates.to_device, gained, self.rates.prefill_rows) {
             return Ok(None);
         }
+        // (the slices that went ahead of it count too)
+        let most_s = self.reading_s(gained).map(|s| if back_of == found.entry { s - back.wall_s } else { s });
+        if most_s.is_some_and(|s| s <= 0.0) {
+            store.stats_mut().late_restores += 1;
+            store.settle();
+            cache.publish(&store);
+            return Ok(None);
+        }
         let Some(view) = store.begin_read(found.entry, found.tiles) else {
             return Ok(None);
         };
@@ -1363,8 +1347,14 @@ impl HostTier {
             }
             Ok(pieces)
         })();
+        let (clock, mut late) = (self.clock, false);
         let res = way.and(pieces).and_then(|pieces| {
-            let (st, sums) = copier.to_device(&pieces)?;
+            let began = clock();
+            let (whole, st, sums) = copier.to_device(&pieces, &mut || most_s.is_some_and(|most| clock() - began >= most))?;
+            if !whole {
+                late = true;
+                return Ok((st, None));
+            }
             // every block that was copied against the checksum it was saved with
             let states = slot.map_or(0, |s| self.slots[s].len());
             let behind = copy_tiles.len() * self.rows.pieces_per_tile();
@@ -1394,6 +1384,23 @@ impl HostTier {
                 cache.publish(&store);
                 self.torn(table);
                 Err(e)
+            }
+            // TODO(rusty-bends-overhaul): no request goes on from rows of a copy that was not whole.
+            Ok((st, None)) if late => {
+                // The card holds any part of it: nothing there counts, and the prompt is read from its first
+                // row. What host memory holds stays as it was.
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                store.stats_mut().late_restores += 1;
+                store.end_read(found.entry, true);
+                store.settle();
+                cache.publish(&store);
+                self.note_rate(false, &st);
+                (self.last.restore_ms, self.last.restore_bytes) = (ms, st.bytes);
+                if self.verbose {
+                    eprintln!("[cache-ram] entry {}: {:.1} MiB came back in {ms:.0} ms, and reading its {gained} rows takes no longer: the prompt is read from its start", found.entry, st.bytes as f64 / (1u64 << 20) as f64);
+                }
+                self.torn(table);
+                Ok(None)
             }
             Ok((mut st, None)) => {
                 table.restore_done(found.tiles);
@@ -2293,7 +2300,7 @@ pub(super) fn rows_layouts(
 /// The device ranges of one kept-position slot: the recurrent and conv state of every Gated
 /// DeltaNet layer, in layer order (`gdn_state` gives their sizes).
 pub(super) fn slot_ranges(
-    slot: &super::prefix_cache::SlotAddrs,
+    slot: &super::prefix_slots::SlotAddrs,
     gdn_state: &BTreeMap<usize, GdnLayerState>,
 ) -> Vec<(u64, u64)> {
     slot.iter()
@@ -2420,6 +2427,8 @@ mod tests {
         up: u64,
         down: u64,
         fail_next: bool,
+        /// Seconds of [`by_hand`] that pass before each buffer.
+        wait: f64,
     }
 
     const BASE: u64 = 0x1000_0000;
@@ -2474,6 +2483,7 @@ mod tests {
                 up: 0,
                 down: 0,
                 fail_next: false,
+                wait: 0.0,
             }
         }
 
@@ -2539,6 +2549,12 @@ mod tests {
             out
         }
 
+        /// The next buffer's time passes: whether the copy is to stop before it.
+        fn passes(&self, stop: &mut dyn FnMut() -> bool) -> bool {
+            CLOCK.set(CLOCK.get() + self.wait);
+            stop()
+        }
+
         fn sums(pieces: &[Piece]) -> Sums {
             let bytes = |p: &Piece| unsafe { std::slice::from_raw_parts(p.host as *const u8, p.len) };
             pieces.iter().map(|p| u64::from(bytes_sum(bytes(p)))).collect()
@@ -2566,7 +2582,7 @@ mod tests {
             let mut done = 0;
             for (i, p) in pieces.iter().enumerate() {
                 // a "ring buffer" every 8 pieces
-                if i % 8 == 0 && stop() {
+                if i % 8 == 0 && self.passes(stop) {
                     break;
                 }
                 let src = self.at(p.dev, p.len).as_ptr();
@@ -2579,24 +2595,36 @@ mod tests {
             Ok((done, st, Self::sums(&pieces[..done])))
         }
 
-        fn to_device(&mut self, pieces: &[Piece]) -> Result<(XferStats, Sums), String> {
+        fn to_device(&mut self, pieces: &[Piece], stop: &mut dyn FnMut() -> bool) -> Result<(bool, XferStats, Sums), String> {
             if std::mem::take(&mut self.fail_next) {
                 return Err("device error".into());
             }
             let mut st = XferStats::default();
-            for p in pieces {
+            let mut whole = true;
+            for (i, p) in pieces.iter().enumerate() {
+                if i % 8 == 0 && self.passes(stop) {
+                    whole = false;
+                    break;
+                }
                 let dst = self.at(p.dev, p.len).as_mut_ptr();
                 unsafe { std::ptr::copy_nonoverlapping(p.host as *const u8, dst, p.len) };
                 st.bytes += p.len as u64;
             }
             self.up += st.bytes;
             st.wall_s = 1e-3;
-            Ok((st, Self::sums(pieces)))
+            Ok((whole, st, Self::sums(pieces)))
         }
     }
 
     fn prompt(n: usize, salt: i32) -> Vec<i32> {
         (0..n as i32).map(|i| i.wrapping_mul(31) ^ salt).collect()
+    }
+
+    thread_local!(static CLOCK: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) });
+
+    /// A clock that only the copies of a [`FakeDev`] move.
+    fn by_hand() -> f64 {
+        CLOCK.get()
     }
 
     struct Rig {
@@ -3415,8 +3443,8 @@ mod tests {
         fn to_host(&mut self, pieces: &[Piece], _: &mut dyn FnMut() -> bool) -> Result<(usize, XferStats, Sums), String> {
             self.0.to_host(&pieces[..pieces.len().min(self.1)], &mut || false)
         }
-        fn to_device(&mut self, pieces: &[Piece]) -> Result<(XferStats, Sums), String> {
-            self.0.to_device(pieces)
+        fn to_device(&mut self, pieces: &[Piece], stop: &mut dyn FnMut() -> bool) -> Result<(bool, XferStats, Sums), String> {
+            self.0.to_device(pieces, stop)
         }
     }
 
@@ -3467,6 +3495,177 @@ mod tests {
         r.tier.fix_rates(Rates { to_host: 3 * all / (tiles * T) + 1, to_device: 100 << 30, prefill_rows: 1 });
         r.request(a, true);
         r
+    }
+
+    /// Requests wait for the copy of a prompt to host memory no longer than reading its rows takes, and one
+    /// buffer, over all they write to. Then it is given up: what host memory has of it is true, nothing more is
+    /// copied from the rows that are written over, and its next turn is what a cold read gives. While nothing
+    /// waits, a copy may take as long as it takes.
+    #[test]
+    fn no_request_waits_for_a_save_longer_than_reading_takes() {
+        let (a, b) = (prompt(8 * 512 + 100, 1), prompt(8 * 512 + 60, 2));
+        let next = [&a[..], &prompt(300, 5)].concat();
+        // (copies as they were measured are quick, so the prompt is saved)
+        let quick = || {
+            let mut r = once_read(&a, 8);
+            let rates = r.tier.rates();
+            r.tier.fix_rates(Rates { to_host: 10 * rates.to_host, ..rates });
+            r.tier.clock = by_hand;
+            r
+        };
+        let mut ends = [0, 0];
+        for (each, wait) in [1, 8].into_iter().flat_map(|e| [0.0, 1.0, 30.0, 90.0, 300.0, 700.0, 1500.0, 9000.0].map(|w| (e, w))) {
+            let mut r = quick();
+            r.tier.begin_request(&mut r.table, &mut r.dev, &b, &[], true, false).unwrap();
+            assert!(r.tier.has_behind());
+            (r.dev.wait, r.dev.down) = (wait, 0);
+            let began = by_hand();
+            for tiles in (each..=8).step_by(each as usize) {
+                r.tier.save_behind(&mut r.dev, Goal::Tiles(tiles), &mut || false).unwrap();
+            }
+            let (waited, late) = (by_hand() - began, r.cache.stats().late_saves);
+            // (a row is read in a second)
+            assert!(waited <= 8.0 * 512.0 + wait, "{waited} s, {wait} s a buffer");
+            assert_eq!(late == 1, waited >= 8.0 * 512.0, "{waited} s, {wait} s a buffer");
+            ends[late as usize] += 1;
+            if late == 1 {
+                assert!(!r.tier.has_behind());
+                // the request writes over the rows: nothing of them is copied any more
+                let down = r.dev.down;
+                r.dev.write_rows(&b, 0, 8 * 512);
+                r.tier.save_behind(&mut r.dev, Goal::Rest(u64::MAX), &mut || false).unwrap();
+                assert_eq!(r.dev.down, down);
+            } else {
+                r.tier.save_behind(&mut r.dev, Goal::Rest(u64::MAX), &mut || false).unwrap();
+            }
+            let mut lane = rig_on(Arc::clone(&r.cache), 4, false, [7, 7]);
+            let resume = lane.request(&next, true).0;
+            assert_eq!(resume, if late == 1 { 0 } else { 8 * 512 });
+            assert!(lane.dev.rows_of(0, 8 * 512) == Rig::cold(&next, 8 * 512, 4).0, "{wait} s a buffer");
+        }
+        assert!(ends[0] > 3 && ends[1] > 3, "{ends:?}");
+        // nothing waits for these
+        let mut r = quick();
+        r.tier.begin_request(&mut r.table, &mut r.dev, &b, &[], true, false).unwrap();
+        r.dev.wait = 9000.0;
+        for _ in 0..3 {
+            r.tier.save_behind(&mut r.dev, Goal::Rest(1), &mut || false).unwrap();
+        }
+        r.tier.save_behind(&mut r.dev, Goal::Rest(u64::MAX), &mut || false).unwrap();
+        assert_eq!((r.cache.stats().late_saves, r.cache.stats().held_rows), (0, 8 * 512));
+    }
+
+    /// The same for the next turn of a prompt still on its way, and for a card that saves a whole prompt before
+    /// the next request: the request reads what does not come in time, and the replies are those of a cold read.
+    #[test]
+    fn a_turn_whose_own_save_is_late_reads_its_prompt() {
+        let (a, b) = (prompt(8 * 512 + 100, 1), prompt(700, 2));
+        let next = [&a[..], &prompt(300, 5)].concat();
+        for (behind, wait) in [true, false].into_iter().flat_map(|b| [0.0, 9000.0].map(|w| (b, w))) {
+            let mut r = if behind { once_read(&a, 8) } else { rig(64 << 20, 4) };
+            r.tier.clock = by_hand;
+            if behind {
+                r.tier.begin_request(&mut r.table, &mut r.dev, &b, &[], true, false).unwrap();
+                assert!(r.tier.has_behind());
+                r.table.clear();
+                r.dev.wait = wait;
+            } else {
+                // (a conversation that went on: another request saves it first)
+                r.request(&a[..4 * 512 + 9], true);
+                r.idle();
+                r.request(&a, true);
+                r.dev.wait = wait;
+                r.request(&b, true);
+            }
+            let (resume, _) = r.request(&next, true);
+            let late = wait > 0.0;
+            assert_eq!(r.cache.stats().late_saves > 0, late, "{behind}");
+            assert!(if late { resume < 8 * 512 } else { resume == 8 * 512 }, "{behind}, {wait}: {resume}");
+            assert!(r.dev.rows_of(0, 8 * 512) == Rig::cold(&next, 8 * 512, 4).0, "{behind}, {wait}");
+        }
+    }
+
+    /// A request whose prompt comes back from host memory waits for it no longer than reading it takes, and one
+    /// buffer. Wherever the copy stops, nothing on the card counts then: the prompt is read from its first row,
+    /// every row is what a cold read writes, and nothing of the copy comes later. Host memory still has it.
+    #[test]
+    fn a_restore_that_takes_longer_than_reading_gives_way_to_it() {
+        let (a, b) = (prompt(8 * 512 + 100, 1), prompt(9 * 512, 2));
+        let next = [&a[..], &prompt(300, 5)].concat();
+        let again = [&next[..], &prompt(200, 6)].concat();
+        let limit = 8.0 * 512.0 / 6500.0;
+        // (both chats are in host memory, and the card holds the second)
+        let both = || {
+            let mut r = rig(64 << 20, 4);
+            let rates = r.tier.rates();
+            r.tier.fix_rates(rates);
+            r.tier.clock = by_hand;
+            for p in [&a, &b] {
+                r.request(p, true);
+                r.idle();
+            }
+            r
+        };
+        let mut ends = [0, 0];
+        for wait in (0..40).map(|i| limit * i as f64 / 25.0) {
+            let mut r = both();
+            let (up, began) = (r.dev.up, by_hand());
+            r.dev.wait = wait;
+            let (resume, report) = r.request(&next, true);
+            let (waited, late) = (by_hand() - began, r.cache.stats().late_restores);
+            r.dev.wait = 0.0;
+            assert!(waited < limit + 2.0 * wait, "{waited} s, {wait} s a buffer");
+            ends[late as usize] += 1;
+            assert_eq!((resume, report.tier), if late == 1 { (0, Tier::Prefilled) } else { (8 * 512, Tier::Host) });
+            assert_eq!(report.restore_bytes, r.dev.up - up, "what came counts");
+            assert_eq!(report.restore_rows > 0, late == 0);
+            assert!(r.dev.rows_of(0, 8 * 512) == Rig::cold(&next, 8 * 512, 4).0, "{wait} s a buffer");
+            assert!(r.resume_state(8 * 512) == Rig::cold(&next, 8 * 512, 4).1, "{wait} s a buffer");
+            // the next turn goes on from the card, and after another chat from host memory
+            assert_eq!(r.request(&again, true).0, 8 * 512);
+            r.idle();
+            r.request(&b, true);
+            assert_eq!(r.request(&again, true).1.tier, Tier::Host);
+            assert!(r.dev.rows_of(0, 8 * 512) == Rig::cold(&again, 8 * 512, 4).0);
+            assert_eq!(r.cache.stats().late_restores, late);
+            // a request that ends before it has read a row: the rows of the chat the card held are partly gone,
+            // and its next turn does not take them for its own
+            let mut r = both();
+            r.dev.wait = wait;
+            let came = r.tier.begin_request(&mut r.table, &mut r.dev, &next, &[], true, false).unwrap();
+            r.dev.wait = 0.0;
+            if came.is_none() {
+                let more = [&b[..], &prompt(200, 7)].concat();
+                assert_eq!(r.request(&more, true).0, 8 * 512);
+                assert!(r.dev.rows_of(0, 8 * 512) == Rig::cold(&more, 8 * 512, 4).0, "{wait} s a buffer");
+            }
+        }
+        assert!(ends[0] > 3 && ends[1] > 3, "{ends:?}");
+    }
+
+    /// The slices that bring a prompt back ahead of its request count: when they have taken as long as reading,
+    /// no more of it comes, and the request goes on from what there is.
+    #[test]
+    fn slices_that_took_too_long_are_the_last_ones() {
+        let (a, b) = (prompt(8 * 512 + 100, 1), prompt(9 * 512, 2));
+        let next = [&a[..], &prompt(300, 5)].concat();
+        let mut r = rig(64 << 20, 4);
+        let bytes = r.tier.rows.tile_bytes();
+        r.tier = r.tier.saving_behind();
+        r.request(&a, true);
+        r.idle();
+        r.request(&b, true);
+        r.idle();
+        r.tier.restore_slice(&mut r.table, &mut r.dev, &next, &[], true, 0, 2 * bytes).unwrap();
+        assert!(r.tier.back.1.bytes > 0 && r.tier.restores_first(&r.table, &next, &[], true, 0, bytes));
+        r.tier.back.1.wall_s = 1.0;
+        let up = r.dev.up;
+        assert!(!r.tier.restores_first(&r.table, &next, &[], true, 0, bytes));
+        r.tier.restore_slice(&mut r.table, &mut r.dev, &next, &[], true, 0, bytes).unwrap();
+        let (resume, report) = r.request(&next, true);
+        assert!(resume < 8 * 512 && r.dev.up == up && report.restore_rows == 0, "{resume}");
+        assert_eq!(r.cache.stats().late_restores, 1);
+        assert!(r.dev.rows_of(0, 8 * 512) == Rig::cold(&next, 8 * 512, 4).0);
     }
 
     /// What decides is how long the next request waits, and not how long the whole copy takes.

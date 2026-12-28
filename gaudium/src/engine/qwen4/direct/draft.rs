@@ -12,7 +12,8 @@ mod tests;
 
 use super::super::{ModelFamily, ModelSpec};
 use crate::engine::lm_head::{self, LmHeadPrecision};
-use crate::engine::qwen3::spec::dflash2::{self, DFlash2Cfg};
+use crate::engine::shared::drafts::dflash2;
+use crate::engine::shared::drafts::dflash2::DFlash2Cfg;
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
 use g2cf_exec::arena::CACHE_LINE;

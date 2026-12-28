@@ -1,0 +1,1337 @@
+//! Prompt tiles: the cached prefill programs and the wide expert programs.
+
+use super::*;
+use super::prefill_room::{prepared_lengths, Keep};
+use super::super::lossless::programs::compile_cached_prefill_program;
+
+/// Command pages that stay free, beyond the compile watermark, after the prompt programs of a lane
+/// behind the first are built at load: what the automatic tile width leaves for all other programs.
+/// The decode, draft and packed programs of the first requests come later and must not displace
+/// the experts.
+const OTHER_LANE_RESERVE_PAGES: usize = AUTO_CACHE_RESERVE_PAGES as usize;
+
+/// Whether the prompt programs of `lane` for one context length are built at load, with `free`
+/// command pages left. `floor` is what a build of the first lane asks for, `cost` what that build
+/// took for the same context length: a later lane has the same programs on other state, also where
+/// it takes most of them from its own shorter context length.
+// TODO(rusty-bends-overhaul): a lane behind the first builds only at a known cost, and only if
+// OTHER_LANE_RESERVE_PAGES beyond the compile watermark stay free after it.
+fn prewarm_fits(lane: usize, free: usize, floor: usize, cost: Option<usize>) -> bool {
+    match (lane, cost) {
+        (0, _) => free >= floor,
+        (_, Some(cost)) => {
+            free >= floor && free.saturating_sub(cost) >= MIN_FREE_CMD_PAGES_FOR_COMPILE + OTHER_LANE_RESERVE_PAGES
+        }
+        (_, None) => false,
+    }
+}
+
+/// Builds with `donor` once. If that fails the donor goes back through `release` at once, so that
+/// whatever is evicted next to make room frees all its pages, and the next attempt builds alone.
+// TODO(rusty-bends-overhaul): no donor outlives a failed attempt, and each donated program is
+// released once, by its last holder.
+fn one_attempt<S, D, P, E>(
+    donor: &mut Option<D>,
+    session: &mut S,
+    build: impl FnOnce(&mut S, Option<&D>) -> Result<P, E>,
+    release: impl FnOnce(D, &mut S),
+) -> Result<P, E> {
+    let built = build(session, donor.as_ref());
+    if built.is_err() {
+        if let Some(gone) = donor.take() {
+            release(gone, session);
+        }
+    }
+    built
+}
+
+#[test]
+fn a_failed_attempt_gives_its_donor_back_before_room_is_made() {
+    use std::sync::Arc;
+    // A program is a counted page block; the pool gets it back when its last holder lets go.
+    fn let_go(held: Vec<Arc<usize>>, free: &mut usize) {
+        held.into_iter().filter_map(Arc::into_inner).for_each(|pages| *free += pages);
+    }
+    let (shared, sparse_a, sparse_b) = (Arc::new(3_000usize), Arc::new(700usize), Arc::new(700usize));
+    // Two context lengths of one lane: equal programs are one block, held twice.
+    let entry_a = vec![Arc::clone(&shared), sparse_a];
+    let entry_b = vec![shared, sparse_b];
+    let mut free = 0usize;
+
+    // The build fails for lack of pages: the donor is gone before the caller evicts.
+    let mut donor = Some(entry_a.clone());
+    let failed: Result<(), ()> = one_attempt(&mut donor, &mut free, |_, d| d.map(|_| ()).ok_or(()).and(Err(())), let_go);
+    assert!(failed.is_err() && donor.is_none() && free == 0);
+    // Evicting one entry frees what it holds alone, the other one the rest, each block once.
+    let_go(entry_a, &mut free);
+    assert_eq!(free, 700);
+    // The second attempt has no donor and builds alone.
+    let alone: Result<bool, ()> = one_attempt(&mut donor, &mut free, |_, d| Ok(d.is_none()), let_go);
+    assert_eq!(alone, Ok(true));
+    let_go(entry_b, &mut free);
+    assert_eq!(free, 4_400);
+
+    // A build that succeeds keeps its donor for the caller to release.
+    let mut donor = Some(vec![Arc::new(1usize)]);
+    let done: Result<usize, ()> = one_attempt(&mut donor, &mut free, |_, d| Ok(d.map_or(0, Vec::len)), let_go);
+    assert_eq!((done, donor.is_some(), free), (Ok(1), true, 4_400));
+}
+
+#[test]
+fn a_later_lane_is_prepared_only_with_room_to_spare() {
+    let (floor, keep) = (MIN_FREE_CMD_PAGES_FOR_COMPILE + 4096, MIN_FREE_CMD_PAGES_FOR_COMPILE + OTHER_LANE_RESERVE_PAGES);
+    assert!(prewarm_fits(0, floor, floor, None) && !prewarm_fits(0, floor - 1, floor, Some(0)));
+    for lane in 1..4 {
+        assert!(!prewarm_fits(lane, usize::MAX, floor, None));
+        for cost in [0, 700, 3_694] {
+            assert!(prewarm_fits(lane, keep + cost, floor, Some(cost)) || keep + cost < floor);
+            assert!(!prewarm_fits(lane, keep + cost - 1, floor, Some(cost)));
+            assert!(!prewarm_fits(lane, floor - 1, floor, Some(cost)));
+        }
+    }
+    // Two users of 12K each, as measured: 21,511 pages free, 3,694 a tile, 4,536 the experts.
+    let free = 21_511 - 3_694 - 4_536;
+    assert!(prewarm_fits(1, free, floor, Some(3_694)));
+}
+
+// Share the first full tile's program with the next three. Two distinct large
+// programs plus their expert programs can force eviction during prewarm.
+// TODO(rusty-bends-overhaul): enlarge only the scan bound, never the live cursor, and stay within capacity.
+pub(super) fn full_tile_bucket(rows: u32, bucket: u32, capacity: u32) -> u32 {
+    if rows == 2_048 && bucket == 2_048 && capacity >= 8_192 {
+        8_192
+    } else {
+        bucket
+    }
+}
+
+#[test]
+fn first_four_extended_tiles_share_a_warm_program() {
+    for end in [2048, 4096, 6144, 8192] {
+        let bucket = ctx_bucket_for(end, 131_072).unwrap();
+        assert_eq!(full_tile_bucket(2048, bucket, 131_072), 8192);
+    }
+    assert_eq!(full_tile_bucket(2048, 2048, 4096), 2048);
+    assert_eq!(full_tile_bucket(1024, 2048, 131_072), 2048);
+    assert_eq!(full_tile_bucket(2048, 32768, 131_072), 32768);
+}
+
+impl DirectStageBackend {
+    /// Active maximum rows per wide prefill segment for this stage (`arena.border_rows`,
+    /// clamped to `1..=V2_MAX_WIDE_MOE_ROWS`: `1,024` default, or `2,048` to `8,192` opt-in).
+    pub(super) fn max_wide_sub_rows(&self) -> u32 {
+        self.arena.border_rows.clamp(1, V2_MAX_WIDE_MOE_ROWS)
+    }
+
+    /// This load runs its prompt tiles as the admission checked them (see [`StageFormats::checked_tiles`]).
+    pub(super) fn checked_tiles(&self) -> bool {
+        self.arena.formats.checked_tiles(self.arena.border_rows)
+    }
+
+    /// Copies every non-zero GDP conv ring slot back to slot `0` via one on-card EDMA DAG so
+    /// wide cached prefill segments (`prefill_cache`) always look up `conv_slot_in = 0` under
+    /// `GAUDIUM_NEMO_PREFILL_BUCKETS=1`. No-op when all conv slots are already `0`.
+    // TODO(rusty-bends-overhaul): for every GDP block with `cur != 0`, `conv_slot(cur)` and
+    // `conv_slot(0)` are disjoint equal-size FP32 spans; copying them preserves bit-exact conv
+    // state while keeping `PrefillProgramKey::conv_slot_in == 0`.
+    pub(super) fn normalize_conv_slots_to_zero(&mut self, lane: usize) -> Result<(), String> {
+        if self.lane_states[lane].conv_slot.iter().all(|&c| c == 0) {
+            return Ok(());
+        }
+        let bound_lane = self.bound_lane(lane)?;
+        let mut nodes = Vec::new();
+        for (gdp_idx, &cur) in self.lane_states[lane].conv_slot.iter().enumerate() {
+            if cur == 0 {
+                continue;
+            }
+            let bg = bound_lane.gdp[gdp_idx];
+            if bg.conv_side() == 0 {
+                continue;
+            }
+            let src = bg.conv_slot(cur).map_err(|e| e.to_string())?;
+            let dst = bg.conv_slot(0).map_err(|e| e.to_string())?;
+            let bytes = u32::try_from(src.bytes())
+                .map_err(|_| "normalize_conv_slots_to_zero byte overflow")?;
+            let edma = EdmaTransfer::linear(src, dst, bytes, Element::F32)
+                .map_err(|e| format!("normalize_conv_slots_to_zero EDMA: {e:?}"))?;
+            nodes.push(Node { op: Operation::Edma(edma), after: vec![] });
+        }
+        if !nodes.is_empty() {
+            self.run_edma_dag(|| Ok(nodes))?;
+        }
+        self.lane_states[lane].conv_slot.fill(0);
+        Ok(())
+    }
+
+    /// Pre-compiles one wide prefill width `sub_rows` across `buckets` into `prefill_cache` for every
+    /// lane, warming `wide_moe_cache` once for `sub_rows` (shared across all lanes and context buckets).
+    /// Each context length goes to all lanes before the next one, and a lane after the first builds
+    /// only while [`OTHER_LANE_RESERVE_PAGES`] more stay free: its programs wait for a second user.
+    /// A `beside` width comes after the full one: it leaves room for the decode programs, which are
+    /// prepared last then, and its experts only stay when those of both widths fit.
+    /// Returns `(compiled_entries, wide_moe_warmed, hit_budget_limit)`.
+    fn prewarm_wide_prefill_width(
+        &mut self,
+        sub_rows: u32,
+        buckets: &[u32],
+        beside: bool,
+    ) -> Result<(usize, bool, bool), String> {
+        let base = self.arena_base()?;
+        let sram_arena = self.sram_arena().ok();
+        let is_last_stage = self.arena.rank + 1 == self.arena.world_size;
+        let use_wide_moe = self.routes.is_some();
+        let (want_last_row_head, want_all_hidden) =
+            tile_outputs(is_last_stage, self.arena.mtp.is_some());
+        let mut compiled_count = 0usize;
+        let mut wide_moe_warmed = false;
+        let mut budget_stopped = false;
+
+        let lanes = self.lane_states.len();
+        let users = buckets.iter().flat_map(|&b| (0..lanes).map(move |lane| (b, lane)));
+        // What the first lane took for each context length, and the lanes that went without one.
+        let mut costs: BTreeMap<u32, usize> = BTreeMap::new();
+        let mut behind: BTreeSet<usize> = BTreeSet::new();
+        'outer: for (ctx_bucket, lane) in users {
+            if self.prefill_cache.stats().entries >= self.prefill_cache.capacity() {
+                budget_stopped = true;
+                break;
+            }
+            let bound_lane = self.bound_lane(lane)?;
+            let key = PrefillProgramKey {
+                lane,
+                sub_rows,
+                border_row_offset: 0,
+                ctx_bucket,
+                state_parity: 0,
+                conv_slot_in: 0,
+                want_all_hidden: want_all_hidden || (want_last_row_head && self.arena.formats.lbf16_head),
+                want_last_row_head: want_last_row_head && !self.arena.formats.lbf16_head,
+                expert_class: ExpertClass::Reading,
+            };
+            if !self.prefill_cache.contains(&key) {
+                let min_free = if self.prefill_pool_pin {
+                    self.stage_prefill_pool_budget(sub_rows, ctx_bucket)?.target_free(None)
+                } else {
+                    MIN_FREE_CMD_PAGES_FOR_COMPILE + 4096
+                } + if beside { 4096 } else { 0 };
+                // (a lane that lacks a shorter context length would build everything, at another cost)
+                if behind.contains(&lane) {
+                    continue;
+                }
+                // (what this user or another one already holds is not built again)
+                let donor = self.prefill_donor(key)?.map(|(donor, _)| donor);
+                let compiled = {
+                    let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
+                    let live = guard
+                        .as_mut()
+                        .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
+                    let free_before = live.session.free_command_pages();
+                    if !prewarm_fits(lane, free_before, min_free, costs.get(&ctx_bucket).copied()) {
+                        if let Some(donor) = donor {
+                            donor.release_if_unique(&mut live.session);
+                        }
+                        // (a later lane goes without; the first lane of the next length may still fit)
+                        if lane > 0 {
+                            behind.insert(lane);
+                            continue;
+                        }
+                        budget_stopped = true;
+                        break 'outer;
+                    }
+                    let built = compile_cached_prefill_program(
+                        &mut live.session,
+                        &mut self.bank,
+                        &self.spec,
+                        &self.arena,
+                        base,
+                        sram_arena,
+                        &bound_lane,
+                        self.gdp_geom,
+                        self.dsa_geom,
+                        &self.dense_cfgs,
+                        &self.moe_cfgs,
+                        &self.gdp_index_of_block,
+                        &self.sparse_index_of_block,
+                        key,
+                        use_wide_moe,
+                        self.prefill_options,
+                        self.stage_order,
+                        donor.as_ref(),
+                    );
+                    if let Some(donor) = donor {
+                        donor.release_if_unique(&mut live.session);
+                    }
+                    let took = free_before.saturating_sub(live.session.free_command_pages());
+                    if lane == 0 && built.is_ok() {
+                        costs.insert(ctx_bucket, took);
+                    }
+                    if self.profile_enabled {
+                        write_stage_stderr_line(&format!(
+                            "[PROFILE prewarm_prefill stage {}] lane={lane} T={sub_rows} ctx_bucket={ctx_bucket} built={} cmd_pages={took} free_pages={}\n",
+                            self.arena.rank,
+                            built.is_ok(),
+                            live.session.free_command_pages(),
+                        ));
+                    }
+                    match built {
+                        Ok(p) => p,
+                        Err(e) => match PrepareError::released(e) {
+                            PrepareError::Full(_) => {
+                                budget_stopped = true;
+                                break 'outer;
+                            }
+                            other => return Err(other.message()),
+                        },
+                    }
+                };
+                let wide_specs: Vec<_> = if !wide_moe_warmed && (!beside || self.narrow_fits_beside(sub_rows)?) {
+                    compiled
+                        .steps
+                        .iter()
+                        .filter_map(|st| match st {
+                            CachedPrefillStep::WideMoe(wm) => Some(*wm),
+                            CachedPrefillStep::Prepared(_) | CachedPrefillStep::SplitLoop(_) => None,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                {
+                    let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
+                    let live = guard
+                        .as_mut()
+                        .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
+                    if let Err((uninserted, msg)) = self
+                        .prefill_cache
+                        .try_insert_miss(key, compiled, &[], |old| old.release(&mut live.session))
+                    {
+                        uninserted.release(&mut live.session);
+                        return Err(format!("prewarm prefill_cache insert failed: {msg}"));
+                    }
+                }
+                compiled_count += 1;
+
+                // Warm lane- & ctx_bucket-independent `wide_moe_cache` ONCE for `sub_rows` (serves
+                // every bucket 2K..1M and every lane without duplicating command pages!).
+                if !wide_specs.is_empty() {
+                    let mut ok_all = true;
+                    for wm in wide_specs {
+                        let blk = &self.arena.blocks[wm.stage_block_idx];
+                        let (Some(fsl), FfnWeightsPlan::ShortcutMoe(mp)) = (&blk.ffn_slice, &blk.ffn)
+                        else {
+                            continue;
+                        };
+                        let mp_clone = mp.clone();
+                        let fsl_copy = *fsl;
+                        if self
+                            .prewarm_wide_moe_entry(
+                                wm.block_idx,
+                                &mp_clone,
+                                fsl_copy,
+                                sub_rows,
+                                ExpertClass::Reading,
+                                wm.r_block_in,
+                                wm.r_post_mixer,
+                                wm.r_out,
+                                wm.work_base,
+                            )
+                            .is_err()
+                        {
+                            ok_all = false;
+                            budget_stopped = true;
+                            break;
+                        }
+                    }
+                    wide_moe_warmed = ok_all;
+                }
+            }
+        }
+        Ok((compiled_count, wide_moe_warmed, budget_stopped))
+    }
+
+    /// Pre-compiles canonical short `ExpertClass::Reading` tail widths (`1, 4, 16`) in tile memory
+    /// into `decode_cache` while keeping `MIN_FREE_CMD_PAGES_FOR_COMPILE + 4096` free pages.
+    fn prewarm_short_reading_buckets(&mut self, max_len: u32) -> Result<usize, String> {
+        let base = self.arena_base()?;
+        let is_last_stage = self.arena.rank + 1 == self.arena.world_size;
+        let bound_lane = self.bound_lane(0)?;
+        let mut buckets: Vec<u32> = Vec::new();
+        for &target in &[2_048u32, 8_192, 512] {
+            if target > max_len && !buckets.is_empty() {
+                continue;
+            }
+            let b = step_ctx_bucket(
+                u64::from(target.min(max_len)),
+                max_len,
+                self.dsa_geom.even_batches,
+            )?;
+            if !buckets.contains(&b) {
+                buckets.push(b);
+            }
+        }
+        let mut compiled = 0usize;
+        'outer: for &ctx_bucket in &buckets {
+            for &sub_rows in CANONICAL_SHORT_PREFILL_BUCKETS.iter().rev() {
+                if sub_rows > self.arena.border_rows
+                    || sub_rows > max_len
+                    || ((self.checked_tiles() || self.arena.formats.lbf16_head)
+                        && sub_rows > 8)
+                {
+                    continue;
+                }
+                if self.decode_cache.stats().entries >= self.decode_cache.capacity() {
+                    break 'outer;
+                }
+                let key = DecodeProgramKey {
+                    lane: 0,
+                    sub_rows,
+                    border_row_offset: 0,
+                    ctx_bucket,
+                    want_all_logits: is_last_stage,
+                    expert_class: ExpertClass::Reading,
+                };
+                if self.decode_cache.contains(&key) {
+                    continue;
+                }
+                let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
+                let live = guard
+                    .as_mut()
+                    .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
+                if live.session.free_command_pages() < MIN_FREE_CMD_PAGES_FOR_COMPILE + 4096 {
+                    break 'outer;
+                }
+                let prog = match compile_unified_stage_writing(
+                    &mut live.session,
+                    Admission::Conservative,
+                    &mut self.bank,
+                    self.routes.as_mut(),
+                    Some(live.sram_base),
+                    &self.moe_scales_normal,
+                    &self.moe_v2_plans,
+                    &self.spec,
+                    &self.arena,
+                    base,
+                    &bound_lane,
+                    self.gdp_geom,
+                    self.dsa_geom,
+                    &self.dense_cfgs,
+                    &self.moe_cfgs,
+                    &self.gdp_index_of_block,
+                    &self.sparse_index_of_block,
+                    key,
+                    self.stage_order,
+                    self.bf16_join,
+                ) {
+                    Ok(p) => p,
+                    Err(PrepareError::Full(_)) => break 'outer,
+                    Err(e) => return Err(e.message()),
+                };
+                if let Err((uninserted, msg)) = self
+                    .decode_cache
+                    .try_insert_miss(key, prog, &[], |old| old.release(&mut live.session))
+                {
+                    uninserted.release(&mut live.session);
+                    return Err(format!("prewarm short-reading decode_cache insert failed: {msg}"));
+                }
+                compiled += 1;
+            }
+        }
+        Ok(compiled)
+    }
+
+    /// Pre-compiles the full-width (`1,024`, or opt-in `2,048` / `4,096`) wide-prefill stage
+    /// programs + shared `wide_moe_cache` entries at load time (parallel across all N cards) for
+    /// common prompt buckets so even the very first prompt pays `0.00 ms` prepare.
+    ///
+    /// When `GAUDIUM_NEMO_PREFILL_BUCKETS=1` is enabled, also prewarms key canonical partial-tail
+    /// buckets (`1, 4, 16` in `decode_cache` and `512, 256, 128, 64, 32` in `prefill_cache` +
+    /// `wide_moe_cache`), prioritizing `8K` (warming all 5 `wide_moe_cache` widths for `0..1M`)
+    /// before `2K` while keeping at least `MIN_FREE_CMD_PAGES_FOR_COMPILE + 4096` free pages.
+    pub fn prewarm_hot_prefill_programs(&mut self) -> Result<usize, String> {
+        let t0 = Instant::now();
+        let sub_rows = self.max_wide_sub_rows();
+        let max_len = self.arena.lane_state.capacity_len as u32;
+        if sub_rows < 64 || !sub_rows.is_multiple_of(GDP_CHUNK_TOKENS) || max_len < sub_rows {
+            return Ok(0);
+        }
+
+        let two_widths = self.two_widths();
+        let buckets = prepared_lengths(sub_rows, max_len, self.prefill_pool_pin, two_widths)?;
+        let (mut compiled_count, wide_moe_warmed, _) =
+            self.prewarm_wide_prefill_width(sub_rows, &buckets, false)?;
+        let (mut short, mut short_moe) = (0, false);
+        if two_widths {
+            let rows = SHORT_TILE_ROWS;
+            let bucket = ctx_bucket_for(u64::from(max_len.clamp(rows, 8_192)), max_len)?;
+            (short, short_moe, _) = self.prewarm_wide_prefill_width(rows, &[bucket], true)?;
+            compiled_count += short;
+        }
+
+        let mut tail_short = 0usize;
+        let mut tail_wide = 0usize;
+        if self.prefill_buckets && !self.prefill_options.mask_tail {
+            tail_short = self.prewarm_short_reading_buckets(max_len)?;
+            compiled_count += tail_short;
+            // Warm `8K` across all canonical tail widths first so `wide_moe_cache` is populated
+            // for every width `512..=32` (serving `0..1M`), then `2K` while page headroom permits.
+            let mut tail_targets: Vec<u32> = Vec::new();
+            for &target in &[8_192u32, 2_048] {
+                if target > max_len && !tail_targets.is_empty() {
+                    continue;
+                }
+                let b = ctx_bucket_for(u64::from(target.min(max_len)), max_len)?;
+                if !tail_targets.contains(&b) {
+                    tail_targets.push(b);
+                }
+            }
+            'tail_ctx: for &ctx_bucket in &tail_targets {
+                for &w in &CANONICAL_WIDE_PREFILL_BUCKETS {
+                    if w >= sub_rows || w > ctx_bucket || w > max_len {
+                        continue;
+                    }
+                    let (cnt, _, stopped) = self.prewarm_wide_prefill_width(w, &[ctx_bucket], false)?;
+                    tail_wide += cnt;
+                    compiled_count += cnt;
+                    if stopped {
+                        break 'tail_ctx;
+                    }
+                }
+            }
+        }
+        if self.profile_enabled && compiled_count > 0 {
+            write_stage_stderr_line(&format!(
+                "[PROFILE prewarm_prefill stage {}] warmed {} entries (T={} wide_moe={} short={short} short_moe={short_moe} tail_wide={} tail_short={}) in {:.1}ms\n",
+                self.arena.rank,
+                compiled_count,
+                sub_rows,
+                wide_moe_warmed,
+                tail_wide,
+                tail_short,
+                t0.elapsed().as_secs_f64() * 1e3,
+            ));
+        }
+        Ok(compiled_count)
+    }
+
+    /// Compiles one `wide_moe_cache` entry at load time without executing it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prewarm_wide_moe_entry(
+        &mut self,
+        block_idx: usize,
+        mp: &MoeWeightsPlan,
+        ffn_slice: SpanSlice,
+        sub_rows: u32,
+        expert_class: ExpertClass,
+        r_block_in: Span,
+        r_post_mixer: Span,
+        r_out: Span,
+        work_base: Span,
+    ) -> Result<(), String> {
+        let key = wide_moe_key(
+            block_idx, sub_rows, expert_class, [r_block_in, r_post_mixer, r_out, work_base],
+        );
+        if self.wide_moe_cache.contains(&key) {
+            return Ok(());
+        }
+        let base = self.arena_base()?;
+        let m_cfg = self.moe_cfgs[&block_idx].clone();
+        let block_span = ffn_slice.bind(base)?;
+        let (mw, v2_spans) = if let Some(v2p) = self.moe_v2_plans.get(&block_idx) {
+            let (mw, v2s) = v2p.bind(block_span)?;
+            (mw, Some(v2s))
+        } else {
+            (mp.bind(block_span)?, None)
+        };
+        let scales_normal = self
+            .moe_scales_normal
+            .get(&block_idx)
+            .copied()
+            .unwrap_or([false, false]);
+        let floor = if self.prefill_pool_pin {
+            self.stage_prefill_pool_budget(sub_rows, sub_rows)?.block_floor()
+        } else {
+            MIN_FREE_CMD_PAGES_FOR_COMPILE + 2048
+        };
+        let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
+        let live = guard
+            .as_mut()
+            .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
+        if live.session.free_command_pages() < floor {
+            return Err("low command pages during wide_moe prewarm".into());
+        }
+        let bank_ref = &self.bank;
+        let sched = open_wide_moe_schedule(
+            expert_class,
+            &m_cfg,
+            work_base,
+            self.routes.as_mut(),
+            sub_rows,
+            Some(live.sram_base),
+            scales_normal,
+            v2_spans,
+            self.arena.moe_sram,
+        )?;
+        let mut dags = Vec::with_capacity(sched.program_count());
+        if let Some(p) = self.arena.packed.as_ref().filter(|_| self.arena.formats.lbf16_trunk) {
+            dags = p.prepare_wide(&mut live.session, bank_ref, base, &sched, &m_cfg, &mw, [r_block_in, r_post_mixer, r_out], self.stage_order)?;
+        } else {
+            for group in sched.prefill_groups(self.prefill_chain) {
+                let pi = group.start;
+                let dag = prefill_chain::prepare(
+                    self.prefill_options.dag_order,
+                    &mut live.session,
+                    bank_ref,
+                    &sched,
+                    group,
+                    self.stage_order,
+                    &m_cfg,
+                    &mw,
+                    [r_block_in, r_post_mixer, r_out],
+                )
+                .map_err(|e| {
+                    for prev in dags.drain(..) {
+                        let _ = live.session.release(prev);
+                    }
+                    format!("prewarm WideMoe blk {block_idx} T={sub_rows} p={pi}: {e}")
+                })?;
+                if let Err(e) = live.session.verify_program(&dag) {
+                    let _ = live.session.release(dag);
+                    for prev in dags.drain(..) {
+                        let _ = live.session.release(prev);
+                    }
+                    return Err(format!("prewarm verify WideMoe blk {block_idx} T={sub_rows} p={pi}: {e}"));
+                }
+                dags.push(dag);
+            }
+        }
+        if let Err((uninserted, msg)) = cache_wide_moe(
+            &mut self.wide_moe_cache, &self.prefill_cache, &live.sram_guard, key, dags,
+            |old| {
+                for d in old {
+                    let _ = live.session.release(d);
+                }
+            },
+        ) {
+            for d in uninserted {
+                let _ = live.session.release(d);
+            }
+            return Err(format!("prewarm wide_moe_cache insert failed: {msg}"));
+        }
+        Ok(())
+    }
+
+    /// Executes one wide (`T = 1..=1,024`) routed MoE sublayer through N2's `WideMoeSchedule`
+    /// interface, caching compiled `PreparedDag`s per `(block_idx, sub_rows, expert_class,
+    /// tensor addresses)` so tiles `1..N`, all lanes, and all context buckets `0..1M` pay
+    /// `0.00 ms` host prepare. Shared seam called by both `exec_lane_rows` and N3's `prefill_cache`.
+    ///
+    /// Beside a writer (`between.wanted()`) it runs one program at a time and lets steps in after
+    /// each. Not with the V2 experts: their weight banks stay in SRAM from program to program.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_cached_wide_moe(
+        &mut self,
+        block_idx: usize,
+        mp: &MoeWeightsPlan,
+        ffn_slice: SpanSlice,
+        sub_rows: u32,
+        expert_class: ExpertClass,
+        r_block_in: Span,
+        r_post_mixer: Span,
+        r_out: Span,
+        work_base: Span,
+        between: &mut dyn TileBreak<Self>,
+    ) -> Result<(), String> {
+        let mut pinned_wide: Option<WideMoeCacheKey> = None;
+        let res = self.run_cached_wide_moe_inner(
+            block_idx,
+            mp,
+            ffn_slice,
+            sub_rows,
+            expert_class,
+            r_block_in,
+            r_post_mixer,
+            r_out,
+            work_base,
+            between,
+            &mut pinned_wide,
+        );
+        if let Some(k) = pinned_wide {
+            self.wide_moe_cache.unpin(k);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_cached_wide_moe_inner(
+        &mut self,
+        block_idx: usize,
+        mp: &MoeWeightsPlan,
+        ffn_slice: SpanSlice,
+        sub_rows: u32,
+        expert_class: ExpertClass,
+        r_block_in: Span,
+        r_post_mixer: Span,
+        r_out: Span,
+        work_base: Span,
+        between: &mut dyn TileBreak<Self>,
+        pinned_wide: &mut Option<WideMoeCacheKey>,
+    ) -> Result<(), String> {
+        let whole = self.arena.formats.lbf16_trunk || self.moe_v2_plans.contains_key(&block_idx) || self.arena.step_mem.is_none();
+        let mut from = 0;
+        loop {
+            let one = !whole && !self.bypass_decode_cache && between.wanted();
+            let next = self.run_wide_moe_programs(
+                block_idx, mp, ffn_slice, sub_rows, expert_class, r_block_in, r_post_mixer, r_out,
+                work_base, from, one, pinned_wide,
+            )?;
+            let Some(next) = next else { return Ok(()) };
+            from = next;
+            self.let_steps_in(between)?;
+        }
+    }
+
+    /// Runs the programs of one wide MoE sublayer from number `from` on, or only that one, and
+    /// returns the number of the next, if any is left.
+    ///
+    /// Programs a step pushed out of the cache may get other route words when they are compiled
+    /// again, so the pass then starts over: nothing it reads has been written yet.
+    // TODO(rusty-bends-overhaul): every program of a pass that writes its output belongs to the
+    // same compilation as the one that wrote its route words.
+    #[allow(clippy::too_many_arguments)]
+    fn run_wide_moe_programs(
+        &mut self,
+        block_idx: usize,
+        mp: &MoeWeightsPlan,
+        ffn_slice: SpanSlice,
+        sub_rows: u32,
+        expert_class: ExpertClass,
+        r_block_in: Span,
+        r_post_mixer: Span,
+        r_out: Span,
+        work_base: Span,
+        mut from: usize,
+        one: bool,
+        pinned_wide: &mut Option<WideMoeCacheKey>,
+    ) -> Result<Option<usize>, String> {
+        let base = self.arena_base()?;
+        let m_cfg = self.moe_cfgs[&block_idx].clone();
+        let block_span = ffn_slice.bind(base)?;
+        let (mw, v2_spans) = if let Some(v2p) = self.moe_v2_plans.get(&block_idx) {
+            let (mw, v2s) = v2p.bind(block_span)?;
+            (mw, Some(v2s))
+        } else {
+            (mp.bind(block_span)?, None)
+        };
+        let scales_normal = self
+            .moe_scales_normal
+            .get(&block_idx)
+            .copied()
+            .unwrap_or([false, false]);
+        let sram_ranges = if self.arena.formats.lbf16_trunk {
+            vec![SramRange::new("trunk_wide", 0, DSA_SRAM_ARENA_BYTES)?]
+        } else if v2_spans.is_some() {
+            vec![SramRange::new("v2_sram_b", 0, 2 * V2_SRAM_BANK_MAX_BYTES)?]
+        } else {
+            Vec::new()
+        };
+        let key = wide_moe_key(
+            block_idx, sub_rows, expert_class, [r_block_in, r_post_mixer, r_out, work_base],
+        );
+        let mut keep = self.keep_wide(&key, one)?;
+        let beside = match keep {
+            Keep::Beside => self.stage_prefill_pool_budget(sub_rows, sub_rows)?.one_moe + 512,
+            _ => 0,
+        };
+
+        let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
+        let live = guard
+            .as_mut()
+            .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
+        let bank_ref = &self.bank;
+
+        let sram = live.sram_base;
+        let compile_dags = |session: &mut DagSession,
+                            routes: Option<&mut Routes>|
+         -> Result<Vec<PreparedDag>, String> {
+            let sched = open_wide_moe_schedule(
+                expert_class,
+                &m_cfg,
+                work_base,
+                routes,
+                sub_rows,
+                Some(sram),
+                scales_normal,
+                v2_spans,
+                self.arena.moe_sram,
+            )?;
+            if let Some(p) = self.arena.packed.as_ref().filter(|_| self.arena.formats.lbf16_trunk) {
+                return p.prepare_wide(session, bank_ref, base, &sched, &m_cfg, &mw, [r_block_in, r_post_mixer, r_out], self.stage_order);
+            }
+            let mut dags = Vec::with_capacity(sched.program_count());
+            for group in sched.prefill_groups(self.prefill_chain) {
+                let pi = group.start;
+                let dag = prefill_chain::prepare(
+                    self.prefill_options.dag_order,
+                    session,
+                    bank_ref,
+                    &sched,
+                    group,
+                    self.stage_order,
+                    &m_cfg,
+                    &mw,
+                    [r_block_in, r_post_mixer, r_out],
+                )
+                .map_err(|e| {
+                    for prev in dags.drain(..) {
+                        let _ = session.release(prev);
+                    }
+                    format!(
+                        "WideMoe blk {block_idx} T={sub_rows} p={pi}/{}: {e}",
+                        sched.program_count()
+                    )
+                })?;
+                if let Err(e) = session.verify_program(&dag) {
+                    let _ = session.release(dag);
+                    for prev in dags.drain(..) {
+                        let _ = session.release(prev);
+                    }
+                    return Err(format!(
+                        "verify WideMoe blk {block_idx} T={sub_rows} p={pi}: {e}"
+                    ));
+                }
+                dags.push(dag);
+            }
+            Ok(dags)
+        };
+
+        // Experts of a second width only take room that other prompt programs give up.
+        // TODO(rusty-bends-overhaul): `Beside` releases no expert and no decode program.
+        if keep == Keep::Beside {
+            let made = reclaim_prefill_only_for_pool_pin(
+                &mut self.prefill_cache,
+                &live.sram_guard,
+                &[],
+                &mut live.session,
+                |s| s.free_command_pages(),
+                beside,
+                |s, old| old.release(s),
+            )?;
+            let entries = self.wide_moe_cache.stats().entries;
+            if !made.fits_without_touching_pinned_caches || entries >= self.wide_moe_cache.capacity() {
+                keep = Keep::Never;
+            }
+        }
+        if keep != Keep::Never {
+            if !self.wide_moe_cache.contains(&key) {
+                from = 0;
+                let t_p0 = Instant::now();
+                let dags = prepare_stage_program(
+                    live, self.arena.rank, "wide_moe", self.profile_enabled,
+                    &mut self.wide_moe_cache, &mut self.prefill_cache,
+                    &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
+                    PrepareMode::of_prompt(self.prefill_options.tiles, false),
+                    |session, _| compile_dags(session, self.routes.as_mut()).map_err(PrepareError::released),
+                )?;
+                self.step_profile.prepare_us += t_p0.elapsed().as_secs_f64() * 1e6;
+                if let Err((uninserted, msg)) = cache_wide_moe(
+                    &mut self.wide_moe_cache, &self.prefill_cache, &live.sram_guard, key, dags,
+                    |old| {
+                        for d in old {
+                            let _ = live.session.release(d);
+                        }
+                    },
+                ) {
+                    for d in uninserted {
+                        let _ = live.session.release(d);
+                    }
+                    return Err(format!("wide_moe_cache insert failed: {msg}"));
+                }
+            }
+            if pinned_wide.is_none() {
+                let _ = self.wide_moe_cache.pin(key);
+                *pinned_wide = Some(key);
+            }
+            let dags = self
+                .wide_moe_cache
+                .get_hit(&key)
+                .ok_or("cached WideMoe program vanished")?;
+            let upto = if one { from + 1 } else { dags.len() };
+            let refs: Vec<&PreparedDag> = dags
+                .get(from..upto)
+                .ok_or_else(|| format!("WideMoe blk {block_idx} has no program {from}"))?
+                .iter()
+                .collect();
+            let t_r0 = Instant::now();
+            live.run_sequence_guarded(
+                &format!("wide_moe_cached_blk{block_idx}_T{sub_rows}"),
+                &sram_ranges,
+                true,
+                &refs,
+            )?;
+            self.step_profile.run_us += t_r0.elapsed().as_secs_f64() * 1e6;
+            self.step_profile.dag_count += refs.len() as u32;
+            return Ok((upto < dags.len()).then_some(upto));
+        }
+
+        // Programs that do not stay: compile, run, release.
+        // Only ever asked for as a whole: `one` needs the programs to stay.
+        let t_p0 = Instant::now();
+            let dags = prepare_stage_program(
+                live, self.arena.rank, "wide_moe_uncached", self.profile_enabled,
+                &mut self.wide_moe_cache, &mut self.prefill_cache,
+                &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
+                PrepareMode::of_prompt(self.prefill_options.tiles, false),
+                |session, _| compile_dags(session, self.routes.as_mut()).map_err(PrepareError::released),
+        )?;
+        let t_p1 = Instant::now();
+        let refs: Vec<&PreparedDag> = dags.iter().collect();
+        let run_res = live.run_sequence_guarded(
+            &format!("wide_moe_uncached_blk{block_idx}_T{sub_rows}"),
+            &sram_ranges,
+            true,
+            &refs,
+        );
+        let t_p2 = Instant::now();
+        let n_dags = dags.len() as u32;
+        let mut rel_res = Ok(());
+        for dag in dags {
+            if let Err(e) = live.session.release(dag) {
+                if rel_res.is_ok() {
+                    rel_res = Err(format!("release uncached WideMoe: {e}"));
+                }
+            }
+        }
+        let t_p3 = Instant::now();
+        self.step_profile.prepare_us += (t_p1 - t_p0).as_secs_f64() * 1e6;
+        self.step_profile.run_us += (t_p2 - t_p1).as_secs_f64() * 1e6;
+        self.step_profile.release_us += (t_p3 - t_p2).as_secs_f64() * 1e6;
+        self.step_profile.dag_count += n_dags;
+        run_res?;
+        rel_res.map(|()| None)
+    }
+
+    /// Physical program width. All positions and transport lengths stay logical.
+    // TODO(rusty-bends-overhaul): padding fits the same border bank and never applies to a writing step.
+    pub(super) fn prompt_width(&self, rows: u32, offset: u32, class: ExpertClass) -> u32 {
+        if self.prefill_options.mask_tail && class == ExpertClass::Reading && rows > 16 {
+            masked_width(rows, self.arena.border_rows.saturating_sub(offset))
+        } else {
+            rows
+        }
+    }
+
+    /// The prepared program that one wide segment of a tile runs. `fits` is what
+    /// [`can_use_cached_prefill`] gave for it, `outputs` are all hidden rows and the last row's head.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefill_key(
+        &self,
+        lane: usize,
+        cur_pos: u64,
+        sub_rows: u32,
+        border_row_offset: u32,
+        fits: (u32, u32),
+        outputs: (bool, bool),
+        expert_class: ExpertClass,
+    ) -> Result<PrefillProgramKey, String> {
+        let slots = self.bound_lane(lane)?.gdp.first().map_or(2, |g| g.slots);
+        Ok(PrefillProgramKey {
+            lane,
+            sub_rows,
+            border_row_offset,
+            ctx_bucket: full_tile_bucket(sub_rows, fits.0, self.arena.lane_state.capacity_len as u32),
+            state_parity: ((cur_pos / u64::from(GDP_CHUNK_TOKENS)) % u64::from(slots)) as u8,
+            conv_slot_in: fits.1,
+            want_all_hidden: outputs.0 || (outputs.1 && self.arena.formats.lbf16_head),
+            want_last_row_head: outputs.1 && !self.arena.formats.lbf16_head,
+            expert_class,
+        })
+    }
+
+    /// Compiles the prefill program of `key` unless it is there already.
+    pub(super) fn ensure_prefill_program(&mut self, key: PrefillProgramKey) -> Result<(), String> {
+        let bound_lane = self.bound_lane(key.lane)?;
+        let base = self.arena_base()?;
+        let sram_arena = self.sram_arena().ok();
+        let use_wide_moe = self.routes.is_some();
+
+        if !self.prefill_cache.contains(&key) {
+            let t0 = Instant::now();
+            // (looked up first: the program it comes from may be the next one to go)
+            let (mut donor, built_pages) = self.prefill_donor(key)?.unzip();
+            let (built_pages, shared) = (built_pages.flatten(), donor.is_some());
+            let pin_target_free = if self.prefill_pool_pin {
+                Some(self.stage_prefill_pool_budget(key.sub_rows, key.ctx_bucket)?.target_free(built_pages))
+            } else {
+                None
+            };
+            let compiled = {
+                let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
+                let live = guard
+                    .as_mut()
+                    .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
+                if let Some(target_free) = pin_target_free {
+                    // Proactively evict ONLY stale/unpinned prefill_cache buckets BEFORE compiling
+                    // so wide_moe_cache and decode_cache experience zero evictions.
+                    let chk = reclaim_prefill_only_for_pool_pin(
+                        &mut self.prefill_cache,
+                        &live.sram_guard,
+                        &[],
+                        &mut live.session,
+                        |s| s.free_command_pages(),
+                        target_free,
+                        |s, old| old.release(s),
+                    )?;
+                    if self.profile_enabled && chk.evicted_prefill > 0 {
+                        write_stage_stderr_line(&format!(
+                            "[PROFILE pool_pin stage {}] pre-evicted {} prefill bucket(s) target={} free={} wide={} decode={}\n",
+                            self.arena.rank,
+                            chk.evicted_prefill,
+                            chk.target_free,
+                            live.session.free_command_pages(),
+                            self.wide_moe_cache.stats().entries,
+                            self.decode_cache.stats().entries,
+                        ));
+                    }
+                }
+                let compiled = prepare_stage_program(
+                    live, self.arena.rank, "prefill", self.profile_enabled,
+                    &mut self.wide_moe_cache, &mut self.prefill_cache,
+                    &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
+                    PrepareMode::of_prompt(self.prefill_options.tiles, true),
+                    |session, _| {
+                        // A donor is held for one attempt. Making room comes next, and a program
+                        // that a donor still holds would keep its pages when its entry goes.
+                        one_attempt(&mut donor, session, |session, donor| compile_cached_prefill_program(
+                        session,
+                        &mut self.bank,
+                        &self.spec,
+                        &self.arena,
+                        base,
+                        sram_arena,
+                        &bound_lane,
+                        self.gdp_geom,
+                        self.dsa_geom,
+                        &self.dense_cfgs,
+                        &self.moe_cfgs,
+                        &self.gdp_index_of_block,
+                        &self.sparse_index_of_block,
+                        key,
+                        use_wide_moe,
+                        self.prefill_options,
+                        self.stage_order,
+                        donor,
+                        ), |gone, session| gone.release_if_unique(session)).map_err(PrepareError::released)
+                    },
+                );
+                if let Some(donor) = donor {
+                    donor.release_if_unique(&mut live.session);
+                }
+                compiled?
+            };
+            self.step_profile.prepare_us += t0.elapsed().as_secs_f64() * 1e6;
+            let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
+            let live = guard
+                .as_mut()
+                .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
+            let free_after = live.session.free_command_pages();
+            let used_after = live.session.command_footprint().command_pages;
+            let n_dags = compiled.prepared_dag_count();
+            let n_steps = compiled.steps.len();
+            let n_nodes = compiled.total_nodes;
+            if let Err((uninserted, msg)) = self
+                .prefill_cache
+                .try_insert_miss(key, compiled, &[], |old| old.release(&mut live.session))
+            {
+                uninserted.release(&mut live.session);
+                return Err(format!("prefill_cache insert failed: {msg}"));
+            }
+            if self.profile_enabled {
+                write_stage_stderr_line(&format!(
+                    "[PROFILE prefill_cache stage {}] MISS lane={} T={} ctx_bucket={} par={} cs={} wide_moe={} shared={shared} | dags={} steps={} nodes={} prep={:.2}ms | cmd_pages={} free_pages={} entries={}\n",
+                    self.arena.rank,
+                    key.lane,
+                    key.sub_rows,
+                    key.ctx_bucket,
+                    key.state_parity,
+                    key.conv_slot_in,
+                    use_wide_moe,
+                    n_dags,
+                    n_steps,
+                    n_nodes,
+                    t0.elapsed().as_secs_f64() * 1e3,
+                    used_after,
+                    free_after,
+                    self.prefill_cache.stats().entries,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes one chunk-aligned wide prefill segment (`sub_rows >= 32`, multiple of 16,
+    /// `cur_pos % 16 == 0`) via [`prefill_cache`] (0 ms prepare on hit, 1 control-slab upload,
+    /// 1 `DagSession::run_sequence` across fused GDP/Sparse/FFN + R1 #11 fused wres DAGs).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_cached_prefill_segment(
+        &mut self,
+        lane: usize,
+        cur_pos: u64,
+        sub_rows: u32,
+        valid_rows: u32,
+        input_tokens: &[i32],
+        mtp_prime_tokens: &[i32],
+        border_row_offset: u32,
+        ctx_bucket: u32,
+        conv_slot_in: u32,
+        want_all_hidden: bool,
+        want_last_row_head: bool,
+        expert_class: ExpertClass,
+        out: &mut LaneRowsOutput,
+        between: &mut dyn TileBreak<Self>,
+    ) -> Result<(), String> {
+        let mut pinned_prefill: Option<PrefillProgramKey> = None;
+        let res = self.exec_cached_prefill_segment_inner(
+            lane,
+            cur_pos,
+            sub_rows,
+            valid_rows,
+            input_tokens,
+            mtp_prime_tokens,
+            border_row_offset,
+            ctx_bucket,
+            conv_slot_in,
+            want_all_hidden,
+            want_last_row_head,
+            expert_class,
+            out,
+            between,
+            &mut pinned_prefill,
+        );
+        if let Some(k) = pinned_prefill {
+            self.prefill_cache.unpin(k);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_cached_prefill_segment_inner(
+        &mut self,
+        lane: usize,
+        cur_pos: u64,
+        sub_rows: u32,
+        valid_rows: u32,
+        input_tokens: &[i32],
+        mtp_prime_tokens: &[i32],
+        border_row_offset: u32,
+        ctx_bucket: u32,
+        conv_slot_in: u32,
+        want_all_hidden: bool,
+        want_last_row_head: bool,
+        expert_class: ExpertClass,
+        out: &mut LaneRowsOutput,
+        between: &mut dyn TileBreak<Self>,
+        pinned_prefill: &mut Option<PrefillProgramKey>,
+    ) -> Result<(), String> {
+        let key = self.prefill_key(
+            lane, cur_pos, sub_rows, border_row_offset, (ctx_bucket, conv_slot_in),
+            (want_all_hidden, want_last_row_head), expert_class,
+        )?;
+        let is_first_stage = self.arena.rank == 0;
+        let is_last_stage = self.arena.rank + 1 == self.arena.world_size;
+        self.ensure_prefill_program(key)?;
+        let _ = self.prefill_cache.pin(key);
+        *pinned_prefill = Some(key);
+
+        let (ctrl_slab, ctrl_bytes, next_conv_slot, all_hidden, last_head, block_work, step_count) = {
+            let prog = self
+                .prefill_cache
+                .get_hit(&key)
+                .ok_or("cached prefill program vanished")?;
+            let packed = prog.ctrl.validate_and_pack(
+                cur_pos,
+                valid_rows,
+                u64::from(self.arena.lane_state.context_len),
+                ctx_bucket,
+                self.spec.vocab_size,
+                is_first_stage,
+                input_tokens,
+            )?;
+            (
+                prog.ctrl.slab,
+                packed,
+                prog.next_conv_slot,
+                prog.all_hidden,
+                prog.last_head,
+                prog.block_work,
+                prog.steps.len(),
+            )
+        };
+        self.upload_bytes(ctrl_slab, &ctrl_bytes)?;
+
+        // Interleave consecutive cached PreparedDags (`run_sequence_streamed`) with shared
+        // lane- & ctx_bucket-independent `run_cached_wide_moe` steps.
+        let mut step_idx = 0usize;
+        while step_idx < step_count {
+            let next_wm = {
+                let prog = self
+                    .prefill_cache
+                    .get_hit(&key)
+                    .ok_or("cached prefill program vanished")?;
+                match &prog.steps[step_idx] {
+                    CachedPrefillStep::WideMoe(wm) => Some(*wm),
+                    CachedPrefillStep::Prepared(_) | CachedPrefillStep::SplitLoop(_) => {
+                        let end = step_idx + prog.steps[step_idx..]
+                            .iter()
+                            .take_while(|s| !matches!(s, CachedPrefillStep::WideMoe(_)))
+                            .count();
+                        let keys = cur_pos + u64::from(valid_rows);
+                        let refs: Vec<&PreparedDag> = prog
+                            .sequence(&prog.steps[step_idx..end], keys)
+                            .into_iter()
+                            .map(|dag| prog.dag_ref(dag))
+                            .collect();
+                        let t_run = Instant::now();
+                        {
+                            let mut guard =
+                                self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
+                            let live = guard
+                                .as_mut()
+                                .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
+                            let sparse_sram = if self.arena.moe_sram || self.arena.formats.lbf16_trunk || sub_rows >= 64 && key.ctx_bucket > 32_768 {
+                                vec![SramRange::new("sparse_sram_arena", 0, DSA_SRAM_ARENA_BYTES)?]
+                            } else {
+                                Vec::new()
+                            };
+                            live.run_sequence_guarded(
+                                &format!("cached_prefill_plain_s{}_T{sub_rows}", self.arena.rank),
+                                &sparse_sram,
+                                true,
+                                &refs,
+                            )?;
+                        }
+                        self.step_profile.run_us += t_run.elapsed().as_secs_f64() * 1e6;
+                        self.step_profile.dag_count += refs.len() as u32;
+                        step_idx = end;
+                        None
+                    }
+                }
+            };
+            if let Some(wm) = next_wm {
+                let blk = &self.arena.blocks[wm.stage_block_idx];
+                let (Some(fsl), FfnWeightsPlan::ShortcutMoe(mp)) = (&blk.ffn_slice, &blk.ffn)
+                else {
+                    return Err(format!(
+                        "cached prefill WideMoe step missing ShortcutMoe weights on block {}",
+                        wm.block_idx
+                    ));
+                };
+                let mp_clone = mp.clone();
+                let fsl_copy = *fsl;
+                self.run_cached_wide_moe(
+                    wm.block_idx,
+                    &mp_clone,
+                    fsl_copy,
+                    sub_rows,
+                    expert_class,
+                    wm.r_block_in,
+                    wm.r_post_mixer,
+                    wm.r_out,
+                    wm.work_base,
+                    between,
+                )?;
+                step_idx += 1;
+            }
+            if step_idx < step_count {
+                // Everything the tile holds now lies in its scratch and its lane. A step may have
+                // pushed the program out of the cache; the same key gives the same addresses.
+                self.let_steps_in(between)?;
+                self.ensure_prefill_program(key)?;
+            }
+        }
+
+        for slot in &mut self.lane_states[lane].conv_slot {
+            *slot = next_conv_slot;
+        }
+
+        if is_last_stage {
+            // Read `last_head` (`s_h1`, `s_l1` at start of `block_work`) FIRST before online MTP
+            // priming reuses `block_work` while `s_hall` (strictly before `block_work`) stays live.
+            // TODO(rusty-bends-overhaul): `s_h1`/`s_l1` downloads complete before `prime_mtp_from_hbm`
+            // writes `block_work`, and `s_hall` is strictly disjoint from `block_work`.
+            let mut last_row_h: Option<Vec<u16>> = None;
+            if let Some((s_h1, s_l1)) = last_head {
+                let hp = &self
+                    .arena
+                    .head
+                    .as_ref()
+                    .ok_or("last stage missing HeadWeightsPlan")?
+                    .1;
+                let (argmax, logits, h_bf16) = self.decode_head_outputs(
+                    s_h1,
+                    s_l1,
+                    1,
+                    hp.vocab_size,
+                    hp.logits_in_fp32(),
+                )?;
+                out.argmax_tokens.extend(argmax);
+                out.logits_f32.extend(logits);
+                last_row_h = Some(h_bf16);
+            }
+            if self.arena.formats.lbf16_head && want_last_row_head {
+                let row = 2 * self.spec.dim;
+                let h = all_hidden
+                    .ok_or("missing LBF16 hidden rows")?
+                    .subspan(u64::from(sub_rows - 1) * row, row)
+                    .map_err(|e| e.to_string())?;
+                let (ids, scores) = self.run_plain_lm_head(h, 1, block_work)?;
+                out.argmax_tokens.extend(ids);
+                if self.return_head_logits_f32 {
+                    out.logits_f32.extend(scores);
+                }
+                last_row_h = Some(self.download_bf16(h)?);
+            }
+            if let Some(s_hall) = all_hidden.filter(|_| want_all_hidden) {
+                if !mtp_prime_tokens.is_empty() && self.arena.mtp.is_some() {
+                    let n_prime = u32::try_from(mtp_prime_tokens.len())
+                        .map_err(|_| "mtp_prime_tokens len overflow")?;
+                    if n_prime > valid_rows {
+                        return Err(format!(
+                            "cached prefill mtp_prime_tokens len {n_prime} > valid_rows {valid_rows}"
+                        ));
+                    }
+                    self.prime_mtp_from_hbm(
+                        lane,
+                        cur_pos,
+                        mtp_prime_tokens,
+                        s_hall,
+                        block_work,
+                        true,
+                    )?;
+                    out.online_mtp_primed_rows = out
+                        .online_mtp_primed_rows
+                        .checked_add(n_prime)
+                        .ok_or("online_mtp_primed_rows overflow")?;
+                    out.last_hidden_bf16 = match last_row_h.take() {
+                        Some(h1) if valid_rows - n_prime <= 1 => h1,
+                        _ => self.unprimed_tail(s_hall, valid_rows, n_prime)?,
+                    };
+                } else {
+                    out.last_hidden_bf16.extend(self.unprimed_tail(s_hall, valid_rows, 0)?);
+                }
+            } else if let Some(h1) = last_row_h {
+                out.last_hidden_bf16.extend(h1);
+            }
+        }
+        Ok(())
+    }
+}
+
+// TODO(rusty-bends-overhaul): a canonical bucket covers all real rows without crossing a border.
+pub(in crate::engine::nemochonk::cards) fn masked_width(rows: u32, capacity: u32) -> u32 {
+    CANONICAL_WIDE_PREFILL_BUCKETS
+        .iter()
+        .rev()
+        .copied()
+        .find(|&w| rows > 16 && rows <= w && w <= capacity.min(PREFILL_MIXER_CHUNK_ROWS))
+        .unwrap_or(rows)
+}

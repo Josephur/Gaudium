@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::qwen3::KV_CHUNK;
+use crate::engine::shared::kv::KV_CHUNK;
 use crate::engine::qwen4::{
     direct::planner::DecodePlan,
     graphs,

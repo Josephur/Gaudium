@@ -17,8 +17,12 @@ use std::path::Path;
 pub(crate) mod host;
 mod kn;
 pub mod packing;
+mod weight_files;
 pub(crate) use kn::Bank;
 pub(crate) use packing::{Card, Link, Pool, Source};
+#[cfg(test)]
+pub(crate) use weight_files::up_to_the_grant;
+pub(crate) use weight_files::WeightFiles;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

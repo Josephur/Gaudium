@@ -1,0 +1,440 @@
+//! Reads the expressions of a chat template, as `ExprParser` of `server/jinja.rs`, without recursion: `open` has what
+//! is begun and waits for a value. A value is written behind its parts, so the Rust side builds it from a stack.
+#![dialect(Rust)]
+use super::jinja_items::*;
+use super::jinja_lex::*;
+
+// What waits for a value:
+/// `value [if test [else other]]`: the value, the test, the other.
+const COND: u8 = 0;
+const COND_TEST: u8 = 1;
+const COND_OTHER: u8 = 2;
+/// The left side (`what` is `NO_OP`) or the right side of an operator of the level `n`.
+const BINARY: u8 = 3;
+const NOT_OF: u8 = 4;
+const NEG_OF: u8 = 5;
+const PLUS_OF: u8 = 6;
+/// What stands behind a value: attributes, subscripts and calls, and then (`what`) filters and tests.
+pub(crate) const POSTFIX: u8 = 7;
+pub(crate) const FILTERS: u8 = 8;
+const IN_PAREN: u8 = 9;
+const IN_TUPLE: u8 = 10;
+const IN_LIST: u8 = 11;
+const DICT_KEY: u8 = 12;
+const DICT_VALUE: u8 = 13;
+/// Behind `n` colons, with a bit in `m` for each part that is there; `what` is 1 in a slice.
+pub(crate) const SUB: u8 = 14;
+/// An argument, behind `n` others and `m` with a name; its own name is the token `name`.
+pub(crate) const ARG: u8 = 15;
+pub(crate) const ARG_NAMED: u8 = 16;
+/// Whose arguments they are.
+pub(crate) const OF_CALL: u8 = 17;
+pub(crate) const OF_FILTER: u8 = 18;
+pub(crate) const OF_TEST: u8 = 19;
+/// The one argument of a test without parentheses.
+pub(crate) const TEST_ARG: u8 = 20;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Open {
+    pub(crate) kind: u8,
+    pub(crate) what: u8,
+    pub(crate) n: u32,
+    pub(crate) m: u32,
+    pub(crate) name: Token,
+}
+
+/// What comes next in an expression.
+pub(crate) enum Next {
+    /// One begins: a whole one, one of a level, one behind a sign, or one that begins with its first token.
+    Whole,
+    Level(u32),
+    Signed(bool),
+    First,
+    /// A value ended.
+    Value,
+    /// Another item of a list, a dict, a subscript or arguments, or its end.
+    List(u32),
+    Dict(u32),
+    Sub(Open),
+    Args(u32, u32),
+    ArgsEnd(u32, u32),
+}
+
+pub(crate) struct Parser<'a> {
+    pub(crate) tokens: &'a [Token],
+    /// The next token, and the end of the tag.
+    pub(crate) i: usize,
+    pub(crate) end: usize,
+    pub(crate) items: &'a mut [Item],
+    pub(crate) n_items: usize,
+    pub(crate) open: Vec<Open>,
+    deep: usize,
+}
+
+impl<'a> Parser<'a> {
+    pub(crate) fn new(tokens: &'a [Token], items: &'a mut [Item]) -> Self {
+        Self { tokens, i: 0, end: 0, items, n_items: 0, open: Vec::new(), deep: 0 }
+    }
+
+    pub(crate) fn put(&mut self, item: Item) {
+        if self.n_items < self.items.len() {
+            self.items[self.n_items] = item;
+        }
+        self.n_items = self.n_items.saturating_add(1);
+    }
+
+    pub(crate) fn value(&mut self, kind: u8) {
+        self.put(Item { kind, ..ITEM });
+    }
+
+    /// An item with a place in a text.
+    pub(crate) fn named(&mut self, kind: u8, what: u8, n: u32, m: u32, name: Token) {
+        self.put(Item { kind, what, n, m, at: name.at, len: name.n });
+    }
+
+    #[inline(always)]
+    pub(crate) fn token_at(&self, i: usize) -> Token {
+        if i < self.end && i < self.tokens.len() { self.tokens[i] } else { NOTHING }
+    }
+
+    #[inline(always)]
+    pub(crate) fn peek(&self) -> Token {
+        self.token_at(self.i)
+    }
+
+    #[inline(always)]
+    pub(crate) fn step(&mut self) {
+        self.i = self.i.saturating_add(1);
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_op(&self, op: u8) -> bool {
+        let t = self.peek();
+        t.kind == OP && t.what == op
+    }
+
+    #[inline(always)]
+    pub(crate) fn eat_op(&mut self, op: u8) -> bool {
+        let hit = self.is_op(op);
+        if hit {
+            self.step();
+        }
+        hit
+    }
+
+    #[inline(always)]
+    pub(crate) fn eat_word(&mut self, word: u8) -> bool {
+        let t = self.peek();
+        let hit = t.kind == NAME && t.what == word;
+        if hit {
+            self.step();
+        }
+        hit
+    }
+
+    pub(crate) fn wrong_here(&self, code: u8) -> Wrong {
+        Wrong { code, what: 0, token: self.peek() }
+    }
+
+    pub(crate) fn expect(&mut self, op: u8) -> Result<(), Wrong> {
+        if self.eat_op(op) { Ok(()) } else { Err(Wrong { what: op, ..self.wrong_here(EXPECTED) }) }
+    }
+
+    pub(crate) fn name(&mut self) -> Result<Token, Wrong> {
+        let t = self.peek();
+        if t.kind != NAME {
+            return Err(self.wrong_here(NO_NAME));
+        }
+        self.step();
+        Ok(t)
+    }
+
+    pub(crate) fn done(&self) -> Result<(), Wrong> {
+        if self.i >= self.end { Ok(()) } else { Err(self.wrong_here(UNEXPECTED)) }
+    }
+
+    pub(crate) fn wait(&mut self, kind: u8, what: u8, n: u32, m: u32) {
+        self.open.push(Open { kind, what, n, m, name: NOTHING });
+    }
+
+    fn deeper(&mut self) -> Result<(), Wrong> {
+        self.deep = self.deep.saturating_add(1);
+        if self.deep > MAX_NEST { Err(wrong(DEPTH, 0, 0)) } else { Ok(()) }
+    }
+
+    /// A whole expression.
+    pub(crate) fn expr(&mut self) -> Result<(), Wrong> {
+        self.read(Next::Whole)
+    }
+
+    /// One without `if`, as in the head of a loop.
+    pub(crate) fn no_cond(&mut self) -> Result<(), Wrong> {
+        self.read(Next::Level(0))
+    }
+
+    // TODO(rusty-bends-overhaul): what is written builds one value, and at the end nothing is open.
+    fn read(&mut self, first: Next) -> Result<(), Wrong> {
+        self.open.clear();
+        self.deep = 0;
+        let mut next = first;
+        loop {
+            next = match next {
+                Next::Whole => {
+                    self.deeper()?;
+                    self.wait(COND, 0, 0, 0);
+                    Next::Level(0)
+                }
+                Next::Level(level) => self.level(level)?,
+                Next::Signed(filters) => {
+                    self.wait(POSTFIX, filters as u8, 0, 0);
+                    let (minus, plus) = (self.is_op(MINUS), self.is_op(PLUS));
+                    if minus || plus {
+                        self.step();
+                        self.deeper()?;
+                        self.wait(if minus { NEG_OF } else { PLUS_OF }, 0, 0, 0);
+                        Next::Signed(false)
+                    } else {
+                        Next::First
+                    }
+                }
+                Next::First => self.first()?,
+                Next::Value => match self.open.pop() {
+                    None => return Ok(()),
+                    Some(open) => self.ended(open)?,
+                },
+                Next::List(n) => {
+                    if !self.is_op(BRACKET_END) {
+                        self.wait(IN_LIST, 0, n, 0);
+                        Next::Whole
+                    } else {
+                        self.list(n, BRACKET_END)?
+                    }
+                }
+                Next::Dict(n) => {
+                    if !self.is_op(BRACE_END) {
+                        self.wait(DICT_KEY, 0, n, 0);
+                        Next::Whole
+                    } else {
+                        self.dict(n)?
+                    }
+                }
+                Next::Sub(open) => self.subscript(open)?,
+                Next::Args(n, m) => self.argument(n, m)?,
+                Next::ArgsEnd(n, m) => self.args_end(n, m)?,
+            };
+        }
+    }
+
+    /// From the operators of a level down to the ones that bind the most.
+    fn level(&mut self, level: u32) -> Result<Next, Wrong> {
+        for at in level..7 {
+            if at == 2 && level < 2 {
+                // between `and` and the comparisons
+                while self.eat_word(NOT) {
+                    self.deeper()?;
+                    self.wait(NOT_OF, 0, 0, 0);
+                }
+            }
+            self.wait(BINARY, NO_OP, at, 0);
+        }
+        Ok(Next::Signed(true))
+    }
+
+    /// The operator of a level that stands here.
+    fn operator(&mut self, level: u32) -> u8 {
+        let t = self.peek();
+        let op = match (level, t.kind, t.what) {
+            (0, NAME, OR) => OP_OR,
+            (1, NAME, AND) => OP_AND,
+            (2, OP, EQ | NE | LE | GE | LT | GT) => t.what,
+            (2, NAME, IN) => OP_IN,
+            (2, NAME, NOT) => {
+                let after = self.token_at(self.i.saturating_add(1));
+                if after.kind != NAME || after.what != IN {
+                    return NO_OP;
+                }
+                self.step();
+                OP_NOT_IN
+            }
+            (3, OP, PLUS | MINUS) => t.what,
+            (4, OP, TILDE) => t.what,
+            (5, OP, TIMES | FLOOR | SLASH | PERCENT) => t.what,
+            (6, OP, POW) => t.what,
+            _ => return NO_OP,
+        };
+        self.step();
+        op
+    }
+
+    /// The first token of a value.
+    fn first(&mut self) -> Result<Next, Wrong> {
+        let t = self.peek();
+        match (t.kind, t.what) {
+            (NO_TOKEN, _) => return Err(self.wrong_here(NO_VALUE)),
+            (NAME, TRUE) => self.value(V_TRUE),
+            (NAME, FALSE) => self.value(V_FALSE),
+            (NAME, NIL) => self.value(V_NONE),
+            (NAME, _) => self.named(V_NAME, 0, 0, 0, t),
+            (INT, _) => self.named(V_INT, 0, 0, 0, t),
+            (FLOAT, _) => self.named(V_FLOAT, 0, 0, 0, t),
+            (STR, _) => {
+                // strings behind each other are one, and lie behind each other
+                let mut n = t.n;
+                loop {
+                    let more = self.token_at(self.i.saturating_add(1));
+                    if more.kind != STR {
+                        break;
+                    }
+                    n = n.saturating_add(more.n);
+                    self.step();
+                }
+                self.named(V_STR, 0, 0, 0, Token { n, ..t });
+            }
+            (OP, PAREN) => {
+                self.step();
+                if self.eat_op(PAREN_END) {
+                    self.value(V_LIST);
+                    return Ok(Next::Value);
+                }
+                self.wait(IN_PAREN, 0, 0, 0);
+                return Ok(Next::Whole);
+            }
+            (OP, BRACKET) => {
+                self.step();
+                return Ok(Next::List(0));
+            }
+            (OP, BRACE) => {
+                self.step();
+                return Ok(Next::Dict(0));
+            }
+            _ => return Err(self.wrong_here(UNEXPECTED)),
+        }
+        self.step();
+        Ok(Next::Value)
+    }
+
+    fn list(&mut self, n: u32, close: u8) -> Result<Next, Wrong> {
+        self.expect(close)?;
+        self.put(Item { kind: V_LIST, n, ..ITEM });
+        Ok(Next::Value)
+    }
+
+    fn dict(&mut self, n: u32) -> Result<Next, Wrong> {
+        self.expect(BRACE_END)?;
+        self.put(Item { kind: V_DICT, n, ..ITEM });
+        Ok(Next::Value)
+    }
+
+    /// A value ended that `open` waited for.
+    fn ended(&mut self, open: Open) -> Result<Next, Wrong> {
+        let more = open.n.saturating_add(1);
+        Ok(match open.kind {
+            COND => {
+                if self.eat_word(IF) {
+                    self.wait(COND_TEST, 0, 0, 0);
+                    return Ok(Next::Level(0));
+                }
+                self.deep = self.deep.saturating_sub(1);
+                Next::Value
+            }
+            COND_TEST => {
+                if self.eat_word(ELSE) {
+                    self.wait(COND_OTHER, 0, 0, 0);
+                    return Ok(Next::Whole);
+                }
+                self.value(V_COND);
+                self.wait(COND, 0, 0, 0);
+                Next::Value
+            }
+            COND_OTHER => {
+                self.put(Item { kind: V_COND, what: 1, ..ITEM });
+                self.wait(COND, 0, 0, 0);
+                Next::Value
+            }
+            BINARY => {
+                if open.what != NO_OP {
+                    self.put(Item { kind: V_BINARY, what: open.what, ..ITEM });
+                }
+                let op = self.operator(open.n);
+                if op == NO_OP {
+                    return Ok(Next::Value);
+                }
+                self.wait(BINARY, op, open.n, 0);
+                // behind `and` a `not` may stand
+                if open.n == 1 {
+                    while self.eat_word(NOT) {
+                        self.deeper()?;
+                        self.wait(NOT_OF, 0, 0, 0);
+                    }
+                }
+                Next::Level(more)
+            }
+            NOT_OF | NEG_OF | PLUS_OF => {
+                self.deep = self.deep.saturating_sub(1);
+                match open.kind {
+                    NOT_OF => self.value(V_NOT),
+                    NEG_OF => self.value(V_NEG),
+                    _ => {}
+                }
+                Next::Value
+            }
+            POSTFIX => return self.postfix(open),
+            FILTERS => return self.filters(),
+            IN_PAREN if !self.is_op(COMMA) => {
+                self.expect(PAREN_END)?;
+                Next::Value
+            }
+            IN_PAREN | IN_TUPLE => {
+                if self.eat_op(COMMA) && !self.is_op(PAREN_END) {
+                    self.wait(IN_TUPLE, 0, more, 0);
+                    return Ok(Next::Whole);
+                }
+                return self.list(more, PAREN_END);
+            }
+            IN_LIST => {
+                if self.eat_op(COMMA) {
+                    return Ok(Next::List(more));
+                }
+                return self.list(more, BRACKET_END);
+            }
+            DICT_KEY => {
+                self.expect(COLON)?;
+                self.wait(DICT_VALUE, 0, open.n, 0);
+                Next::Whole
+            }
+            DICT_VALUE => {
+                if self.eat_op(COMMA) {
+                    return Ok(Next::Dict(more));
+                }
+                return self.dict(more);
+            }
+            SUB => {
+                // two values without a colon between them: the last one counts
+                let bit = 1u32.wrapping_shl(open.n);
+                if open.m & bit != 0 {
+                    self.value(V_REPLACE);
+                }
+                Next::Sub(Open { m: open.m | bit, ..open })
+            }
+            ARG | ARG_NAMED => {
+                let (mut n, mut m) = (open.n, open.m);
+                if open.kind == ARG {
+                    n = more;
+                } else {
+                    self.named(V_KEYWORD, 0, 0, 0, open.name);
+                    m = m.saturating_add(1);
+                }
+                if self.eat_op(COMMA) {
+                    return Ok(Next::Args(n, m));
+                }
+                Next::ArgsEnd(n, m)
+            }
+            TEST_ARG => {
+                self.named(V_TEST, open.what, 1, 0, open.name);
+                Next::Value
+            }
+            // the others wait for arguments and not for a value
+            _ => return Err(self.wrong_here(UNEXPECTED)),
+        })
+    }
+}

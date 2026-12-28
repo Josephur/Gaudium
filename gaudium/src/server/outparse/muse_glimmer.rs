@@ -11,9 +11,11 @@
 //! template; non-string parameters (numbers, booleans, null, arrays, objects) are parsed as JSON
 //! according to the tool schema when available.
 
-use super::{partial_suffix, CallStyle, Delta, OutputFormat, OutputParser};
-use crate::core::tool_calls::{release_len, CallEvent};
+use super::scan::{in_both, Words};
+use super::{CallStyle, Delta, OutputFormat, OutputParser};
+use crate::core::tool_calls::CallEvent;
 use crate::json::{parse_json, quote_json};
+use std::sync::LazyLock;
 
 pub(super) const START: &str = "<|start|>";
 pub(super) const MESSAGE: &str = "<|message|>";
@@ -29,6 +31,7 @@ pub(super) const STOP_MARKERS: [&str; 5] = [
 ];
 
 const MARKERS: [&str; 4] = [START, MESSAGE, EOM, EOT];
+static WORDS: LazyLock<Words> = LazyLock::new(|| Words::new(MARKERS.map(String::from).to_vec()));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MgState {
@@ -86,7 +89,7 @@ fn escape_attr(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn unescape_attr(s: &str) -> String {
+pub(super) fn unescape_attr(s: &str) -> String {
     s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&#39;", "'")
@@ -117,7 +120,11 @@ fn parse_recipient(header: &str) -> Option<String> {
 }
 
 /// Parses one or more `<atem:invoke name="...">...</atem:invoke>` blocks from `raw`.
-fn parse_atem_invokes(raw: &str) -> Vec<(String, Vec<(String, String)>)> {
+pub(super) fn parse_atem_invokes(raw: &str) -> Vec<(String, Vec<(String, String)>)> {
+    in_both!(raw.len(), parse_atem_invokes_in_rust(raw), super::rattle::invokes(raw))
+}
+
+pub(super) fn parse_atem_invokes_in_rust(raw: &str) -> Vec<(String, Vec<(String, String)>)> {
     const INV_OPEN: &str = "<atem:invoke";
     const INV_CLOSE: &str = "</atem:invoke>";
     const PARAM_OPEN: &str = "<atem:parameter";
@@ -198,22 +205,9 @@ impl OutputParser {
                 self.buf.clear();
                 return;
             }
-            let hit = MARKERS
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, m)| self.buf.find(m).map(|p| (p, m.len(), idx)))
-                .min_by_key(|(p, _, _)| *p);
-            let Some((p, len, idx)) = hit else {
-                let hold = if last {
-                    0
-                } else {
-                    MARKERS
-                        .iter()
-                        .map(|m| partial_suffix(&self.buf, m))
-                        .max()
-                        .unwrap_or(0)
-                };
-                let cut = release_len(self.buf.len(), hold);
+            let hit = WORDS.scan(&self.buf);
+            let Some(idx) = hit.which else {
+                let cut = if last { self.buf.len() } else { hit.at };
                 if cut > 0 {
                     let chunk: String = self.buf.drain(..cut).collect();
                     self.mg_words(&chunk, d);
@@ -223,6 +217,7 @@ impl OutputParser {
                 }
                 return;
             };
+            let (p, len) = (hit.at, MARKERS[idx].len());
             if p > 0 {
                 let chunk: String = self.buf.drain(..p).collect();
                 self.mg_words(&chunk, d);

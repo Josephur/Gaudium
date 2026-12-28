@@ -32,36 +32,13 @@ use super::{
 use crate::engine::fp8_onescale::Fp8Files;
 use crate::{
     dfusion::BatchTeacher,
-    engine::{
-        direct_batch_pick::Lane,
-        direct_image::{image_ids, image_runs, ImageLimits},
-        direct_lanes::{pool_note, run_with_params, Ask, LaneEngine, LaneKeep, LaneLoop, LaneStage, Refused, StagePairs, Stride, Verified},
-        direct_files::{self, Files},
-        direct_host::{self, Copies, HostSide},
-        direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
-        direct_load::{check_stop, packing::load_threads, Card},
-        direct_owner::load_failed,
-        direct_prefix::slot_bytes,
-        direct_refusal::{settled, Ended, Held},
-        direct_row_list,
-        direct_select::SelectTexts,
-        direct_state::{FileKey, PromptState},
-        direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText, DOSE_CELL_BYTES},
-        direct_trace::{self, run_one},
-        direct_vit::{DirectVit, Tower},
-        lane_media::{EncoderThread, Fault, LaneEncoder, LaneImages, LaneInputs},
-        lane_reuse::{Kept, Shelves},
-        qwen3::prefix_cache::{ImageId, PrefixStats},
-        fp8_graph::WeightPrecision,
-        fp8_onescale::sidx,
-        insight::direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, stock, DirectPlan, VerifiedArcs},
-        EngineConfig,
-    },
+    engine::{direct_batch_pick::Lane, direct_image::{image_ids, image_runs, ImageLimits}, direct_lanes::{pool_note, run_with_params, Ask, LaneEngine, LaneKeep, LaneLoop, LaneStage, Refused, StagePairs, Stride, Verified}, direct_files::{self, Files}, direct_host::{self, Copies, HostSide}, direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit}, direct_load::{check_stop, packing::load_threads, Card, WeightFiles}, direct_owner::load_failed, direct_prefix::slot_bytes, direct_refusal::{settled, Ended, Held}, direct_row_list, direct_select::SelectTexts, direct_state::{FileKey, PromptState}, direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText, DOSE_CELL_BYTES}, direct_trace::{self, run_one}, direct_vit::{DirectVit, Tower}, lane_media::{EncoderThread, Fault, LaneEncoder, LaneImages, LaneInputs}, lane_reuse::{Kept, Shelves}, fp8_graph::WeightPrecision, fp8_onescale::sidx, insight::direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, stock, DirectPlan, VerifiedArcs}, EngineConfig},
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
     tokenizer::Tokenizer,
     vision::{PreparedImage, VisionSpec},
 };
+use crate::engine::shared::prefix_cache::{ImageId, PrefixStats};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     packets::dag::{Node, Operation},
@@ -800,21 +777,20 @@ impl BatchLayout {
     // each holds a lane's ring block or whole chunks of its paged caches.
     fn keeping(mut self, keep: LaneKeep) -> Result<Self> {
         let Some(m) = self.model.as_ref().filter(|_| keep.slots > 0) else { return Ok(self) };
-        let (n, each) = (keep.places(self.lanes.into()), slot_bytes(&m.rings));
+        let plan = keep.retention(self.lanes.into(), slot_bytes(&m.rings), KV_CHUNK.into())?;
         let mut sizes = Vec::new();
         for l in (0..N_LAYERS).filter(|&l| is_full_layer(l)) {
-            let chunks = keep.rows.div_ceil(KV_CHUNK.into());
-            sizes.push((chunks * m.layers[l].k_chunk(0)?.bytes(), chunks * m.layers[l].v_chunk(0)?.bytes()));
+            let layer = &m.layers[l];
+            sizes.push((plan.cache_bytes(layer.k_chunk(0)?.bytes())?, plan.cache_bytes(layer.v_chunk(0)?.bytes())?));
         }
-        let shelf: u64 = sizes.iter().map(|(k, v)| k + v).sum();
-        let bytes = n * each + keep.shelves * shelf;
+        let bytes = plan.packed_bytes(sizes.iter().flat_map(|&(k, v)| [k, v]))?;
         let all = Arena::hbm(self.base + self.total_bytes, bytes)?.backing();
         let mut at = 0;
         let mut take = |bytes: u64| -> Result<Span> {
             at += bytes;
             Ok(all.subspan(at - bytes, bytes)?)
         };
-        self.kept = (0..n).map(|_| take(each)).collect::<Result<_>>()?;
+        self.kept = plan.states(&mut take)?;
         self.shelves = (0..keep.shelves)
             .map(|_| sizes.iter().map(|&(k, v)| Ok((take(k)?, take(v)?))).collect())
             .collect::<Result<_>>()?;
@@ -1844,7 +1820,7 @@ impl BatchEngine {
         fp8: Option<&Fp8Files>,
     ) -> Result<Self> {
         let load = LaneLoad::text(lanes, max_ctx, formats, LaneKeep::default());
-        Self::open_with_parent(model_dir, kernels_dir, h6_path, &load, fp8, None, None, Tapping::none(), None, |_| Ok(()), &Ended::default())
+        Self::open_with_parent(model_dir, &WeightFiles::open(model_dir, [])?, kernels_dir, h6_path, &load, fp8, None, None, Tapping::none(), None, |_| Ok(()), &Ended::default())
     }
 
     /// The card with the lanes of `load`, which has room for its encoder ([`Self::open_images`]).
@@ -1855,6 +1831,7 @@ impl BatchEngine {
     #[allow(clippy::too_many_arguments)]
     fn open_with_parent(
         model_dir: &Path,
+        files: &WeightFiles,
         kernels_dir: &Path,
         h6_path: &Path,
         load: &LaneLoad,
@@ -1933,6 +1910,7 @@ impl BatchEngine {
             None => crate::engine::direct_hbm::on_its_card(DagSession::open_stock_sram(cfg)?)?,
         };
         let mut session = Held::new(session, ended);
+        files.unchanged()?;
         if std::thread::available_parallelism().map_or(false, |n| n.get() >= 3) {
             let _ = session.set_completion_spin_limit(std::time::Duration::from_millis(10));
         }
@@ -2137,24 +2115,24 @@ impl BatchEngine {
 
         // Upload weights: a paged layout's are its one-lane layout's, as one lane uploads them.
         let t_up = Instant::now();
-        let store = SafetensorsStore::open(model_dir)?;
+        let store = &files.model;
         let card = Card { session: &mut session, buffers: &[hbm], lease: Some(&owner.lease), live: &owner.live };
         let mut lm_kb = None;
         if let Some(model) = &layout.model {
-            lm_kb = upload_all_weights(card, model, &store, &spec, fp8)?;
+            lm_kb = upload_all_weights(card, model, store, &spec, fp8)?;
         } else {
             fp8.inspect(|files| files.label());
             let p = &spec.text_prefix;
             card.load(|link| {
                 link.pool(|pool| {
-                    upload_shared(pool, &store, p, [layout.embed_tokens, layout.lm_head, layout.final_norm, layout.rope_cos, layout.rope_sin])?;
+                    upload_shared(pool, store, p, [layout.embed_tokens, layout.lm_head, layout.final_norm, layout.rope_cos, layout.rope_sin])?;
                     for (l, ls) in layout.layers.iter().enumerate().take(N_LAYERS) {
                         let scales = match (fp8, ls.scale) {
                             (Some(files), Some(scale)) => Some((files, scale)),
                             (None, None) => None,
                             _ => return Err("batch precision and scale layout disagree".into()),
                         };
-                        upload_layer(pool, &store, l, &format!("{p}layers.{l}."), ls, scales, false, false)?;
+                        upload_layer(pool, store, l, &format!("{p}layers.{l}."), ls, scales, false, false)?;
                     }
                     Ok(())
                 })
@@ -2163,9 +2141,9 @@ impl BatchEngine {
         // (the drafter's programs hold the scale of its readout, which its weights decide)
         let mut shared = 0;
         let drafts = match (&drafter, &layout, single, &row_kernels, &select_kernels) {
-            (Some((dir, wide, _, scale)), BatchLayout { draft: Some((_, joint)), model: Some(model), .. }, Some(one), Some(rk), Some(select)) => {
+            (Some((_, wide, _, scale)), BatchLayout { draft: Some((_, joint)), model: Some(model), .. }, Some(one), Some(rk), Some(select)) => {
                 owner.live.set_phase("loading", "uploading DFlash2 drafter weights");
-                spec::upload_draft_weights(&mut session, hbm, model, dir)?;
+                spec::upload_draft_weights(&mut session, hbm, model, files.drafters.first().ok_or("the drafter's file was not opened")?)?;
                 let pages = layout.paged().ok_or("a paged layout without its lines")?;
                 let lines = (0..lanes).map(|lane| pages.line(lane)).collect::<Result<Vec<_>>>()?;
                 let steer = steer_kernel.as_ref().zip(layout.steer.as_ref()).map(|(k, (layer, spans, _))| (k, *layer, spans));
@@ -2250,13 +2228,13 @@ impl BatchEngine {
     }
 
     /// Loads the encoder of a load that takes images, as `vision` describes them.
-    fn open_images(&mut self, cfg: &EngineConfig, load: &LaneLoad, (vision, early): (VisionSpec, Early), kernels_dir: &Path) -> Result<()> {
+    fn open_images(&mut self, cfg: &EngineConfig, model: &SafetensorsStore, load: &LaneLoad, (vision, early): (VisionSpec, Early), kernels_dir: &Path) -> Result<()> {
         if self.prompts.is_none() {
             return Err("lanes that take images read their prompts in tiles".into());
         }
         self.owner.lease.before_program()?;
         let before = self.session.free_command_pages();
-        let encoder = Vision::load(&mut self.session, kernels_dir, &cfg.model_dir, early, &self.owner.live)?;
+        let encoder = Vision::load(&mut self.session, kernels_dir, model, early, &self.owner.live)?;
         let free = self.session.free_command_pages();
         eprintln!("[mg-batch] picture encoder ready ({} command pages, {free} free)", before.saturating_sub(free));
         self.pictures = Some(Pictures::new(cfg, load.lanes as usize, vision, encoder)?);
@@ -3069,14 +3047,15 @@ impl BatchLaneServer {
             &super::runtime::host_steps(fp8.as_ref(), spec.fp8_quantized, load.drafter, load_threads()),
             vision.as_ref().map(|(vs, _)| LaneImages::stage(&check_cfg, vs)),
         )?;
+        let files = WeightFiles::open(&cfg.model_dir, draft_dir.as_deref())?;
         let rest = |engine: &mut BatchEngine| {
             if let Some(vision) = vision {
-                engine.open_images(&check_cfg, &load, vision, &kernels_dir)?;
+                engine.open_images(&check_cfg, &files.model, &load, vision, &kernels_dir)?;
             }
             engine.bind_taps(&cfg.model_dir)
         };
         let ended = Ended::default();
-        let mut engine = BatchEngine::open_with_parent(&cfg.model_dir, &kernels_dir, h6, &load, fp8.as_ref(), parent, steer, tapping, draft_dir.as_deref(), rest, &ended).map_err(|e| ended.told(e.to_string()))?;
+        let mut engine = BatchEngine::open_with_parent(&cfg.model_dir, &files, &kernels_dir, h6, &load, fp8.as_ref(), parent, steer, tapping, draft_dir.as_deref(), rest, &ended).map_err(|e| ended.told(e.to_string()))?;
         let ledger = engine.hbm_ledger();
         let formats = [direct_files::weights(&check_cfg, spec.fp8_weights), format!("{:?}", load.drafter)];
         let values8 = engine.layout.model.as_ref().is_some_and(|m| m.values8);

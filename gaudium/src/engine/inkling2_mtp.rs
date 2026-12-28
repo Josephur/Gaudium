@@ -37,6 +37,7 @@ use std::borrow::Cow;
 pub mod gguf;
 use crate::engine::fp8_graph::{site_of_cast_scale, ActCalibrator};
 use crate::fp8::{cache_load_fp8, cache_store_fp8, quantize_rows_bf16, ActScale};
+use crate::model_spec::checked_layers;
 use crate::verified::{
     ikf_decide_mtp_head, mtp_ctx_chunks, mtp_ctx_seen, mtp_draft_count, mtp_frnn_row, mtp_ring_ok,
     mtp_ring_slots, mtp_w_cols, mtp_w_rows, IkHeadDecision, IkMtpHeadPrec, MtpW,
@@ -109,7 +110,7 @@ impl MtpConfig {
             .ok_or_else(|| bad("config.json has no mtp_config"))?;
         let num = |k: &str| m.get(k).and_then(JsonValue::as_u64);
         let need = |k: &str| num(k).ok_or_else(|| bad(&format!("no {k}")));
-        let n_layers = need("num_hidden_layers")?;
+        let n_layers = checked_layers("num_hidden_layers", need("num_hidden_layers")?).map_err(|e| bad(&e))?;
         let list = |k: &str| -> Result<Vec<u64>, String> {
             Ok(m.get(k)
                 .and_then(JsonValue::as_array)
@@ -2221,6 +2222,13 @@ pub(super) mod tests {
         assert_eq!(taps[3].step_name(), "h_final");
         let bad = MTP_JSON.replace("rnn_hidden", "linear");
         assert!(MtpConfig::from_config_json(&bad).is_err());
+    }
+
+    #[test]
+    fn the_count_of_layers_is_bounded() {
+        crate::model_spec::assert_layers_bounded(MTP_JSON, r#""num_hidden_layers": 3"#, |t| {
+            MtpConfig::from_config_json(t).map(|c| c.local.len() as u64)
+        });
     }
 
     #[test]

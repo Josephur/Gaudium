@@ -29,9 +29,9 @@ For Gaudi 2 hardware questions, consult **both Gaudi Grimoire MCP and web search
 
 ## 3. Runtime and verification
 
-Write engine logic in `gaudium/src/`, device kernels and graph glue in `kernels/`, and browser code in `ui/`. Use stable Rust with `~/.cargo/bin` first on PATH. Build kernels with `tpc-clang` and the Gaudi SDK headers on the SDK host or container.
+Write engine logic in `gaudium/src/` (and shared base/card crates in `gaudium/base/src/` and `gaudium/card/src/`), device kernels and graph glue in `kernels/`, and browser code in `ui/`. Use stable Rust with `~/.cargo/bin` first on PATH. Build kernels with `tpc-clang` and the Gaudi SDK headers on the SDK host or container.
 
-The default build copies `gaudium/src/verified_snapshot.rs` into `OUT_DIR/verified.rs`. Keep the opt-in `rusty-bends` feature intact. Unless explicitly asked to resume verification, leave `.bend` files, Lean proofs, `gaudium/rusty-bends.lock` and `rusty-bends-build/` untouched. Skip Lean verdicts and mutation tests.
+The default build copies `gaudium/snapshot/src/verified_snapshot.rs` into `OUT_DIR/verified.rs`. Keep the opt-in `rusty-bends` feature intact. Unless explicitly asked to resume verification, leave `.bend` files, Lean proofs, `gaudium/rusty-bends.lock` and `rusty-bends-build/` untouched. Skip Lean verdicts and mutation tests.
 
 You may relax a historical cap in the snapshot or replace its caller with a Rust helper. For every edited snapshot function and new safety-critical decision, add a fast Rust test and a one-line invariant. This includes memory accounting, bounds, alignment, slot or cache conservation and device addresses.
 

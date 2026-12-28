@@ -32,7 +32,7 @@ impl Files {
             return None;
         }
         Some(match tokenizer_file_of_dir(&text.dir)? {
-            TokenizerFile::Json(p) => Self::Json(p),
+            TokenizerFile::Json(p) | TokenizerFile::Tekken(p) => Self::Json(p),
             TokenizerFile::Tiktoken(p) => {
                 Self::Ranks(p, tiktoken::config_of_dir(&text.dir).map(|(name, _)| text.dir.join(name)))
             }

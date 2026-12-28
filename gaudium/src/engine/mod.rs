@@ -19,9 +19,11 @@ mod direct_feed;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_image;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_prompt;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_audio;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod direct_batch_pick;
+pub(crate) mod direct_batch_pick;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_lane_drafts;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -38,11 +40,13 @@ pub(crate) mod direct_abi;
 pub(crate) mod direct_windows;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_batch_worker;
+pub(crate) mod direct_worker;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_calibrate;
 /// The kernels of a block drafter at the shapes of its own graph.
 mod direct_dflash2;
 pub(crate) mod draft_scales;
+pub mod draft_shortlist;
 mod direct_experts;
 mod direct_gdn;
 mod graph_shared;
@@ -51,6 +55,8 @@ mod host_pick;
 pub mod direct_load;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_order;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_schedule;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_close;
 #[doc(hidden)]
@@ -65,6 +71,7 @@ pub(crate) mod direct_refusal;
 mod direct_pages;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_host;
+pub mod host_table;
 mod direct_files;
 mod restore_or_read;
 mod direct_prefix;
@@ -73,6 +80,8 @@ mod direct_state;
 pub(crate) use direct_prefix::{note, quietly};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_vit;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod direct_f32_rows;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_row_list;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -118,7 +127,9 @@ pub mod moe;
 pub mod moe_autoround;
 pub mod moe_pack;
 pub mod moe_slots;
+pub mod multi_card;
 pub mod muse_glimmer;
+pub mod nemochonk;
 pub mod packer;
 pub mod qwen3;
 pub mod qwen3_traffic;
@@ -126,10 +137,12 @@ pub mod qwen4;
 pub mod qwen4_ple;
 mod qwen4_ple_cache;
 pub(crate) mod qwen4_ple_ram;
-pub mod qwen4_ple_tier;
+pub use shared::ple_tier as qwen4_ple_tier;
 pub mod rope;
 pub mod sampler;
+pub mod shared;
 pub mod step_opts;
+pub mod w4;
 pub(crate) mod teacher_force;
 pub mod option_support;
 
@@ -138,11 +151,11 @@ mod recipe_prepare;
 pub use recipe_prepare::{DecodeRecipe, PreparedDecodeRecipe};
 
 /// Engine-independent load configuration (model dir, kernels, context capacity, recipe cache).
-pub type EngineConfig = qwen3::Qwen3Config;
+pub type EngineConfig = shared::config::Qwen3Config;
 /// Engine-independent generation parameters (sampling, limits, EOS handling).
-pub type GenParams = qwen3::Qwen3GenParams;
+pub type GenParams = shared::gen_params::Qwen3GenParams;
 /// Engine-independent generation report (prefill and decode timings kept separate).
-pub type GenReport = qwen3::Qwen3GenReport;
+pub type GenReport = shared::gen_report::Qwen3GenReport;
 
 /// Options controlling embedding execution (`pooling`, optional MRL truncation `dimensions`, L2 `normalize`).
 #[derive(Debug, Clone)]
@@ -238,15 +251,25 @@ pub enum LaneOut {
     Done(Box<LaneDone>),
 }
 
+impl LaneOut {
+    /// Returns the emitted token ID when this event carries a generated token.
+    pub fn as_token(&self) -> Option<i32> {
+        match self {
+            Self::Token(t) => Some(*t),
+            _ => None,
+        }
+    }
+}
+
 /// The end of a lane request: its report, and what the engine knew about it then.
 pub struct LaneDone {
     pub report: Result<GenReport, String>,
     /// The tower's timings of a request with images.
     pub vision: Option<crate::vision::VisionReport>,
     /// Prefix reuse of the lane the request ran in, as of its end.
-    pub prefix: Option<qwen3::prefix_cache::PrefixStats>,
+    pub prefix: Option<shared::prefix_cache::PrefixStats>,
     /// The engine's host-RAM tier as of the request's end.
-    pub host_tier: Option<qwen3::host_tier::TierFacts>,
+    pub host_tier: Option<shared::tier_report::TierFacts>,
 }
 
 /// A lane request's decode launches as [`LaneOut::Step`] events. A lane engine keeps one per
@@ -360,20 +383,7 @@ pub enum FeedHead {
     End,
 }
 
-/// One lane as `/slots` shows it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LaneView {
-    /// `free`, `prefill`, `decode` or `done` (`core::lanes::LaneTable::state_name`).
-    pub state: &'static str,
-    /// Id of the request in the lane (`LaneJob::id`).
-    pub job: Option<u64>,
-    pub prompt_tokens: u64,
-    pub generated: u64,
-    /// Prompt rows the lane's request took over from what the lane held.
-    pub reused: u64,
-    /// The lane holds a request (`core::lanes::LaneTable::is_busy`).
-    pub busy: bool,
-}
+pub use crate::live_report::LaneView;
 
 /// Where an engine's lanes take their requests from, in arrival order.
 pub trait LaneFeed {
@@ -490,7 +500,7 @@ pub trait GenEngine: Send {
     ) -> Result<GenReport, String>;
 
     /// Reads the prompt `ids` ahead, the start of the next turn of the chat whose last prompt was `last`,
-    /// for a request that may never come ([`qwen3::prefix_cache::Reuse::Ahead`]). It gives way behind the
+    /// for a request that may never come ([`shared::prefix_cache::Reuse::Ahead`]). It gives way behind the
     /// next prompt block once `cancel` is set, and what it read until then stays. `None`: nothing was
     /// read, because the card does not hold that chat any more. `steer`: on a model served with steering
     /// the control that switches it off for this prompt, whatever the server's is. An engine of several lanes
@@ -532,7 +542,7 @@ pub trait GenEngine: Send {
     }
 
     /// The speculative runtime the engine was loaded with (`None`: every request is `K = 0`).
-    fn spec_info(&self) -> Option<qwen3::spec::readout::SpecInfo> {
+    fn spec_info(&self) -> Option<shared::spec::SpecInfo> {
         None
     }
 
@@ -613,7 +623,7 @@ pub trait GenEngine: Send {
     }
     /// Prefix reuse across requests: the positions the engine keeps to resume a prefill from
     /// and what its requests took over (`None`: this engine prefills every prompt whole).
-    fn prefix_stats(&self) -> Option<qwen3::prefix_cache::PrefixStats> {
+    fn prefix_stats(&self) -> Option<shared::prefix_cache::PrefixStats> {
         None
     }
     /// Loaded activation steering handle, if this engine was opened with `--steer`.
@@ -636,7 +646,17 @@ pub trait GenEngine: Send {
     fn before_release(&mut self) {}
     /// The host-RAM tier of this engine: measured rates, entry sizes, the last request
     /// (`None`: it has none).
-    fn host_tier_facts(&self) -> Option<qwen3::host_tier::TierFacts> {
+    fn host_tier_facts(&self) -> Option<shared::tier_report::TierFacts> {
+        None
+    }
+    /// Every part of the weights with the format this engine loaded it in, for a family whose
+    /// load decides more parts than the two flags of its spec say (empty: the spec says all).
+    fn weight_parts(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+    /// The least tokens of a prompt that this engine reads together with those of the alias's other cards
+    /// (`None`: it reads alone).
+    fn reads_together(&self) -> Option<usize> {
         None
     }
     /// Requests the engine runs at once (its lanes, `--parallel`).
@@ -702,7 +722,7 @@ impl GenEngine for qwen3::Qwen3Engine {
     fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
         Some(qwen3::Qwen3Engine::live_profile(self))
     }
-    fn spec_info(&self) -> Option<qwen3::spec::readout::SpecInfo> {
+    fn spec_info(&self) -> Option<shared::spec::SpecInfo> {
         qwen3::Qwen3Engine::spec_info(self)
     }
     fn last_reset_ms(&self) -> f64 {
@@ -735,7 +755,7 @@ impl GenEngine for qwen3::Qwen3Engine {
     fn kv_calibration(&self) -> Option<crate::core::kv_cache::KvCalibration> {
         qwen3::Qwen3Engine::kv_calibration(self)
     }
-    fn prefix_stats(&self) -> Option<qwen3::prefix_cache::PrefixStats> {
+    fn prefix_stats(&self) -> Option<shared::prefix_cache::PrefixStats> {
         qwen3::Qwen3Engine::prefix_stats(self)
     }
     fn idle_work(&mut self, waiting: &dyn Fn() -> u64) {
@@ -744,7 +764,7 @@ impl GenEngine for qwen3::Qwen3Engine {
     fn before_release(&mut self) {
         qwen3::Qwen3Engine::before_release(self)
     }
-    fn host_tier_facts(&self) -> Option<qwen3::host_tier::TierFacts> {
+    fn host_tier_facts(&self) -> Option<shared::tier_report::TierFacts> {
         qwen3::Qwen3Engine::host_tier_facts(self)
     }
     fn lanes(&self) -> usize {
@@ -803,7 +823,7 @@ impl GenEngine for gemma4::Gemma4Engine {
     fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
         Some(gemma4::Gemma4Engine::live_profile(self))
     }
-    fn spec_info(&self) -> Option<qwen3::spec::readout::SpecInfo> {
+    fn spec_info(&self) -> Option<shared::spec::SpecInfo> {
         gemma4::Gemma4Engine::spec_info(self)
     }
     fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
@@ -895,10 +915,10 @@ impl GenEngine for inkling2::Inkling2Engine {
     fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
         Some(inkling2::Inkling2Engine::live_profile(self))
     }
-    fn prefix_stats(&self) -> Option<qwen3::prefix_cache::PrefixStats> {
+    fn prefix_stats(&self) -> Option<shared::prefix_cache::PrefixStats> {
         inkling2::Inkling2Engine::prefix_stats(self)
     }
-    fn spec_info(&self) -> Option<qwen3::spec::readout::SpecInfo> {
+    fn spec_info(&self) -> Option<shared::spec::SpecInfo> {
         inkling2::Inkling2Engine::spec_info(self)
     }
     fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
@@ -967,7 +987,7 @@ impl GenEngine for embed::Qwen3EmbedEngine {
 
 /// Most lanes an engine is loaded with (`--parallel`): the batched step graphs carry one
 /// attention and recurrence subgraph per lane.
-pub const MAX_LANES: u64 = 16;
+pub use crate::core::lanes::MAX_LANES;
 /// Maximum concurrent request parallelism (`--parallel`) advertised for embedding models.
 pub const MAX_EMBED_LANES: u64 = 64;
 
@@ -1043,7 +1063,7 @@ pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::Lane
             moe.draft_kind.unwrap_or(crate::verified::DraftKind::DkOther),
             d,
         ),
-        ModelFamily::MuseGlimmer => matches!(d, crate::verified::LaneDrafter::LdNone | crate::verified::LaneDrafter::LdBatched),
+        ModelFamily::MuseGlimmer | ModelFamily::NemoChonk => matches!(d, crate::verified::LaneDrafter::LdNone | crate::verified::LaneDrafter::LdBatched),
         // a drafter checkpoint is never served on its own; Qwen3 MoE (plain Qwen3 attention with
         // routed experts) loads the Qwen engine, whose batched steps were not built or measured
         // for it
@@ -1103,7 +1123,8 @@ pub fn applies_penalties(family: ModelFamily, lanes: usize) -> bool {
         | ModelFamily::Qwen4Moe
         | ModelFamily::MuseGlimmer
         | ModelFamily::Gemma4
-        | ModelFamily::Inkling2 => true,
+        | ModelFamily::Inkling2
+        | ModelFamily::NemoChonk => true,
         ModelFamily::Gemma4Assistant => false,
     }
 }
@@ -1285,7 +1306,8 @@ pub fn has_logprob_readout(family: ModelFamily, _lanes: usize) -> bool {
         | ModelFamily::Qwen4Moe
         | ModelFamily::Gemma4
         | ModelFamily::Inkling2
-        | ModelFamily::MuseGlimmer => true,
+        | ModelFamily::MuseGlimmer
+        | ModelFamily::NemoChonk => true,
         ModelFamily::Gemma4Assistant => false,
     }
 }
@@ -1301,7 +1323,8 @@ pub fn spec_logprobs(family: ModelFamily) -> bool {
         | ModelFamily::Qwen3Moe
         | ModelFamily::Qwen35Dense
         | ModelFamily::Qwen35Moe
-        | ModelFamily::MuseGlimmer => true,
+        | ModelFamily::MuseGlimmer
+        | ModelFamily::NemoChonk => true,
         ModelFamily::Qwen4Moe
         | ModelFamily::Gemma4
         | ModelFamily::Gemma4Assistant
@@ -1319,7 +1342,8 @@ pub fn chain_takes_lookup_rows(family: ModelFamily) -> bool {
         | ModelFamily::Gemma4
         | ModelFamily::Gemma4Assistant
         | ModelFamily::Inkling2
-        | ModelFamily::MuseGlimmer => false,
+        | ModelFamily::MuseGlimmer
+        | ModelFamily::NemoChonk => false,
     }
 }
 
@@ -1339,7 +1363,8 @@ pub fn spec_off_per_request(family: ModelFamily, lanes: usize, direct: bool) -> 
         | ModelFamily::Qwen35Moe
         | ModelFamily::Qwen4Moe
         | ModelFamily::Inkling2
-        | ModelFamily::MuseGlimmer => true,
+        | ModelFamily::MuseGlimmer
+        | ModelFamily::NemoChonk => true,
         ModelFamily::Gemma4 | ModelFamily::Gemma4Assistant => lanes <= 1,
     }
 }
@@ -1354,7 +1379,7 @@ pub fn has_offcard_build(family: ModelFamily) -> bool {
         | ModelFamily::Gemma4
         | ModelFamily::Qwen4Moe
         | ModelFamily::Inkling2 => true,
-        ModelFamily::Gemma4Assistant | ModelFamily::MuseGlimmer => false,
+        ModelFamily::Gemma4Assistant | ModelFamily::MuseGlimmer | ModelFamily::NemoChonk => false,
     }
 }
 
@@ -1470,6 +1495,34 @@ pub fn clamp_ctx_to_model(requested: u64, model_dir: &std::path::Path, scaling: 
         Some(max_pos) => want.min((max_pos / chunk).max(1) * chunk),
         None => want,
     }
+}
+
+/// Runs the worker of a Direct model that `arg` names to its end, in the process that is that worker, and gives its exit
+/// code (`None`: `arg` names none).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn serve_direct_worker(arg: &str) -> Option<i32> {
+    let entry = match arg {
+        "--q4-direct-worker" => direct_worker::serve_worker,
+        "--q3-direct-worker" => direct_worker::serve_dspine_worker,
+        "--q4-direct-batch-worker" => qwen4::direct::batch_worker::serve_worker,
+        "--q3-direct-batch-worker" => qwen3::direct::batch_worker::serve_worker,
+        "--mg-direct-worker" => muse_glimmer::direct::worker::serve_worker,
+        "--g4-direct-worker" => gemma4::direct::serve_worker,
+        "--ik2-direct-worker" => inkling2::direct::worker::serve_worker,
+        _ => return None,
+    };
+    Some(run_direct_worker(entry))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn run_direct_worker(entry: fn() -> Result<(), String>) -> i32 {
+    crate::signals::install();
+    #[cfg(feature = "rattle")]
+    crate::panic_guard::this_is_a_worker();
+    let Err(e) = entry() else { return 0 };
+    direct_left::tell_fault();
+    eprintln!("Direct worker: {e}");
+    2
 }
 
 #[cfg(test)]

@@ -43,10 +43,7 @@ use crate::engine::lane_slices::{any_prefilling, Slice, SliceDriver, SlicedLanes
 use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
 use crate::engine::graph_shared;
 
-/// Name prefix of slot `j`'s own tensors in a batched step.
-pub fn slot_pfx(j: u64) -> String {
-    format!("s{j}_")
-}
+pub use crate::engine::shared::wave_names::{slot_pfx, tap_prefixes};
 
 /// Name of a batched step recipe.
 pub fn batched_step_name(b: u64, nch: u64, sampled: bool) -> String {
@@ -439,7 +436,7 @@ pub(super) struct LaneBufs {
     gdn_state: BTreeMap<usize, GdnLayerState>,
     reset: request_reset::ResetState,
     prefix: prefix_cache::PrefixCache,
-    prefix_slots: Vec<prefix_cache::SlotAddrs>,
+    prefix_slots: Vec<prefix_slots::SlotAddrs>,
     prefix_plan: prefix_cache::Plan,
     prefix_images: Vec<prefix_cache::ImageId>,
     /// This lane's private decoder RoPE tables (`rope_c`, `rope_s`) when `per_lane_rope` is
@@ -498,12 +495,6 @@ pub(super) struct LanePlan {
     pub fresh: bool,
     /// Step taps: the batched steps' tapped tensors (`add_tap_buffers`).
     pub tap_tensors: Vec<String>,
-}
-
-/// The name prefixes of a batched step's tensors with `n` slots: none (the tensors every slot's
-/// rows share), then each slot's own.
-pub fn tap_prefixes(n: usize) -> Vec<String> {
-    std::iter::once(String::new()).chain((0..n as u64).map(slot_pfx)).collect()
 }
 
 /// Bytes of one scalar buffer of the step io (each one its own 256-aligned buffer).
@@ -1417,7 +1408,7 @@ pub(super) fn allocate_lanes(
         }
         let mut prefix_slots = Vec::new();
         for _ in 0..pfx_per_lane {
-            let mut m = prefix_cache::SlotAddrs::new();
+            let mut m = prefix_slots::SlotAddrs::new();
             for l in 0..(spec.n_layers as usize) {
                 if !spec.is_full_attention_layer(l) {
                     let s = suballoc(s_one_bytes)?;
@@ -2204,7 +2195,8 @@ fn begin_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     let label = lane_method_label(eng, uses_spec, wprec, &params);
     // the live record follows the lane session: it begins with the first busy lane (a request
     // admitted beside others must not reset what they report) and ends with the last
-    eng.live.begin_lane(lane, prompt.len() as u64, &label, live_alone(eng));
+    let running = eng.lanes.as_ref().map_or(1, |rt| rt.table.busy() as usize);
+    eng.live.begin_lane(lane, prompt.len() as u64, &label, running);
     // Batched launches provide their own byte models.
     eng.live.set_launch_model(None);
     let t_start = Instant::now();

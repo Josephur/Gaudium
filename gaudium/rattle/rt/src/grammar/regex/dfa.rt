@@ -1,0 +1,278 @@
+//! The automaton of a string: the patterns together, its length, and the words that must not come.
+#![dialect(Rust)]
+use super::nfa::{Free, Nfa};
+use super::sets::{has, hash, Lists, Sets};
+use super::*;
+use crate::grammar::{at, put, Slices, NONE};
+
+/// Bytes that a JSON string can carry in its value: no control character without a short escape.
+fn writable(b: usize) -> bool {
+    b >= 0x20 || matches!(b, 0x08 | 0x09 | 0x0A | 0x0C | 0x0D)
+}
+
+/// After `matched` bytes of `word`, how many are matched once `b` follows.
+fn advance(word: &[u8], matched: usize, b: u8) -> usize {
+    let mut k = matched;
+    loop {
+        if k < word.len() && word[k] == b {
+            return k + 1;
+        }
+        if k == 0 {
+            return 0;
+        }
+        // the longest proper prefix of what is matched that also ends it
+        let done = word.get(..k).unwrap_or(&[]);
+        k -= 1;
+        while k > 0 && !(done.starts_with(done.get(..k).unwrap_or(&[])) && done.ends_with(done.get(..k).unwrap_or(&[]))) {
+            k -= 1;
+        }
+    }
+}
+
+/// Which bytes no pattern and no other rule tells apart: they are next to each other.
+struct Classes {
+    of: [u8; 256],
+    /// The first byte of each, and 256 behind the last.
+    first: [usize; 257],
+    n: usize,
+}
+
+fn classes(nfa: &Nfa, words: &Slices) -> Classes {
+    let mut cut = [false; 257];
+    // what may be written, and where characters begin
+    (cut[0x08], cut[0x0B], cut[0x0C], cut[0x0E]) = (true, true, true, true);
+    (cut[0x20], cut[0x80], cut[0xC0]) = (true, true, true);
+    for e in &nfa.edges {
+        cut[e.lo as usize] = true;
+        cut[e.hi as usize + 1] = true;
+    }
+    for i in 0..words.spans.len() {
+        for &b in words.get(i) {
+            cut[b as usize] = true;
+            cut[b as usize + 1] = true;
+        }
+    }
+    let mut c = Classes { of: [0; 256], first: [256; 257], n: 1 };
+    c.first[0] = 0;
+    for b in 1..256 {
+        if cut[b] && c.n < 256 {
+            c.first[c.n] = b;
+            c.n += 1;
+        }
+        c.of[b] = c.n.wrapping_sub(1) as u8;
+    }
+    c
+}
+
+/// A list of states, and whether it is in order and without a state twice.
+struct Bucket {
+    states: Vec<u32>,
+    sorted: bool,
+}
+
+pub(crate) fn automaton(nfa: &mut Nfa, ends: &[(u32, u32)], avoid: &Slices, min: u32, max: u32, next: &mut [u32], accept: &mut [bool]) -> Compiled {
+    let classes = classes(nfa, avoid);
+    for e in nfa.edges.iter_mut() {
+        (e.from_class, e.to_class) = (classes.of[e.lo as usize], classes.of[e.hi as usize]);
+    }
+    let bounded = max != NONE;
+    let (n_patterns, n_avoid) = (ends.len(), avoid.spans.len());
+    let mut avoid_work = 0u64;
+    for i in 0..n_avoid {
+        avoid_work = avoid_work.saturating_add(avoid.get(i).len() as u64);
+    }
+    let mut sets = Sets::new(nfa.edge.len());
+    let mut buckets: Vec<Bucket> = Vec::with_capacity(classes.n);
+    for _ in 0..classes.n {
+        buckets.push(Bucket { states: Vec::new(), sorted: true });
+    }
+    let mut work = 0u64;
+    // a state of the automaton: the set of each pattern, the characters so far (no more than count), and how much is
+    // matched of each word that must not come
+    let mut keys = Lists::new();
+    let mut key: Vec<u32> = Vec::with_capacity(n_patterns.saturating_add(n_avoid).saturating_add(1));
+    for &(s, _) in ends {
+        let id = sets.id(&[s]);
+        let closed = sets.closure(nfa, id);
+        work = work.saturating_add(sets.lists.list(closed as usize).len() as u64);
+        key.push(closed);
+    }
+    key.resize(n_patterns.saturating_add(n_avoid).saturating_add(1), 0);
+    let _ = keys.id(&key);
+    let mut now: Vec<u32> = Vec::new();
+    // of each pattern the set that each class leads to
+    let mut moves: Vec<u32> = Vec::new();
+    let mut i = 0usize;
+    while i < keys.len() {
+        now.clear();
+        now.extend_from_slice(keys.list(i));
+        let count = at(&now, n_patterns);
+        let mut ok = count >= min;
+        for (k, &(_, last)) in ends.iter().enumerate() {
+            ok = ok && has(sets.lists.list(at(&now, k) as usize), last);
+        }
+        if i >= accept.len() {
+            return compiled(BAD_CALL, ALL);
+        }
+        accept[i] = ok;
+        moves.clear();
+        for k in 0..n_patterns {
+            for &s in sets.lists.list(at(&now, k) as usize) {
+                let mut e = at(&nfa.edge, s as usize) as usize;
+                while e < nfa.edges.len() {
+                    let edge = nfa.edges[e];
+                    work = work.saturating_add((edge.hi as u64).saturating_sub(edge.lo as u64).saturating_add(1));
+                    for c in edge.from_class..=edge.to_class {
+                        if let Some(b) = buckets.get_mut(c as usize) {
+                            match b.states.last() {
+                                Some(&last) if last == edge.to => continue,
+                                Some(&last) if last > edge.to => b.sorted = false,
+                                _ => {}
+                            }
+                            b.states.push(edge.to);
+                        }
+                    }
+                    e = edge.next as usize;
+                }
+            }
+            for b in buckets.iter_mut() {
+                if b.states.is_empty() {
+                    moves.push(NONE);
+                    continue;
+                }
+                if !b.sorted {
+                    b.states.sort_unstable();
+                    b.states.dedup();
+                    b.sorted = true;
+                }
+                moves.push(sets.id(&b.states));
+                b.states.clear();
+            }
+        }
+        if work > MAX_BUILD_WORK {
+            return compiled(STEPS, ALL);
+        }
+        let start = i.saturating_mul(256);
+        let Some(row) = next.get_mut(start..start.saturating_add(256)) else { return compiled(BAD_CALL, ALL) };
+        row.fill(NONE);
+        for c in 0..classes.n {
+            let first = at_or(&classes.first, c);
+            let behind = at_or(&classes.first, c.saturating_add(1));
+            let mut leads = writable(first);
+            for k in 0..n_patterns {
+                leads = leads && at(&moves, k.saturating_mul(classes.n).saturating_add(c)) != NONE;
+            }
+            if !leads {
+                continue;
+            }
+            work = work.saturating_add(avoid_work.saturating_mul(behind.saturating_sub(first) as u64));
+            key.clear();
+            key.resize(n_patterns.saturating_add(1), 0);
+            for k in 0..n_avoid {
+                let word = avoid.get(k);
+                let m = advance(word, at(&now, n_patterns.saturating_add(k).saturating_add(1)) as usize, first as u8) as u16;
+                leads = leads && m as usize != word.len();
+                key.push(m as u32);
+            }
+            let starts = first & 0xC0 != 0x80;
+            if !leads || bounded && starts && count >= max {
+                continue;
+            }
+            let after = if !starts {
+                count
+            } else if bounded {
+                count.saturating_add(1)
+            } else {
+                count.saturating_add(1).min(min)
+            };
+            put(&mut key, n_patterns, after);
+            for k in 0..n_patterns {
+                let set = at(&moves, k.saturating_mul(classes.n).saturating_add(c));
+                let closed = sets.closure(nfa, set);
+                if at(&sets.charged, set as usize) != i as u32 {
+                    put(&mut sets.charged, set as usize, i as u32);
+                    work = work.saturating_add(sets.lists.list(closed as usize).len() as u64);
+                }
+                put(&mut key, k, closed);
+            }
+            let h = hash(&key);
+            let mut id = keys.find(&key, h);
+            if id == NONE {
+                if keys.len() >= MAX_DFA_STATES {
+                    return compiled(AUTOMATON, ALL);
+                }
+                id = keys.add(&key, h);
+            }
+            if let Some(same) = row.get_mut(first..behind) {
+                same.fill(id);
+            }
+        }
+        if work > MAX_BUILD_WORK {
+            return compiled(STEPS, ALL);
+        }
+        i += 1;
+    }
+    let n = keys.len();
+    if !keep_live(&classes, n, next, accept) {
+        return compiled(NO_STRING, ALL);
+    }
+    Compiled { code: 0, c: 0, which: 0, states: n }
+}
+
+#[inline(always)]
+fn at_or(v: &[usize; 257], i: usize) -> usize {
+    if i < 257 { v[i] } else { 256 }
+}
+
+/// Takes out what leads to a state from which the string can't end. `false`: that is so at the start.
+fn keep_live(classes: &Classes, n: usize, next: &mut [u32], accept: &[bool]) -> bool {
+    // of each state the first of the steps that lead to it, and of each step where it comes from and the next one
+    let mut first = vec![NONE; n];
+    let mut from: Vec<Free> = Vec::new();
+    for s in 0..n {
+        let mut last = NONE;
+        for c in 0..classes.n {
+            let to = at(next, s.saturating_mul(256).saturating_add(at_or(&classes.first, c)));
+            if to != NONE && to != last {
+                let id = from.len() as u32;
+                from.push(Free { to: s as u32, next: at(&first, to as usize) });
+                put(&mut first, to as usize, id);
+                last = to;
+            }
+        }
+    }
+    let mut live = vec![false; n];
+    let mut stack = Vec::new();
+    for (s, (live, &accept)) in live.iter_mut().zip(accept).enumerate() {
+        if accept {
+            *live = true;
+            stack.push(s as u32);
+        }
+    }
+    let mut all = stack.len();
+    while let Some(s) = stack.pop() {
+        let mut e = at(&first, s as usize) as usize;
+        while e < from.len() {
+            let Free { to, next } = from[e];
+            let i = to as usize;
+            if i < live.len() && !live[i] {
+                live[i] = true;
+                stack.push(to);
+                all = all.saturating_add(1);
+            }
+            e = next as usize;
+        }
+    }
+    if !matches!(live.first(), Some(true)) {
+        return false;
+    }
+    if all < n {
+        for to in next.iter_mut().take(n.saturating_mul(256)) {
+            let i = *to as usize;
+            if i < live.len() && !live[i] {
+                *to = NONE;
+            }
+        }
+    }
+    true
+}

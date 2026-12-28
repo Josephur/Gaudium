@@ -6,7 +6,7 @@
 //! single tiles. Both ways give the same bits.
 use super::super::block::{is_rows, Plan, Step, CURSOR_LINE, EMBEDDING};
 use super::*;
-use crate::engine::{direct_prefix::copy_programs, qwen4::graphs::Q4_DRAFT_TAPS};
+use crate::engine::{direct_prefix::copy_programs, multi_card::relay::{Card, Turn}, qwen4::graphs::Q4_DRAFT_TAPS};
 use g2cf_exec::{packets::dag::EdmaTransfer, tpc::Element};
 
 /// Rows of a prompt block: unset = [`ROWS`], 0 = none.
@@ -111,6 +111,8 @@ pub(super) struct Block {
     inputs: Vec<[Span; 3]>,
     /// By part, the copies that put its residual taps where the drafter reads the tile's.
     taps: Vec<Vec<PreparedDag>>,
+    /// What each launch reads and writes of the lane's states and caches.
+    pub(super) uses: Vec<crate::engine::multi_card::rotation::Uses>,
 }
 
 impl Block {
@@ -145,8 +147,10 @@ impl Block {
         let rows = block.shape.rows();
         let mut runs = Vec::new();
         let mut taps = Vec::new();
+        let mut launches = Vec::new();
         let made = (|| -> Result<()> {
             for step in &steps {
+                launches.push(runs.len());
                 let section = match (step, step.section()) {
                     (_, Some(section)) => section,
                     (&Step::Core { core, part }, _) => {
@@ -163,6 +167,7 @@ impl Block {
                     sound?;
                 }
             }
+            launches.push(runs.len());
             if drafted {
                 let tile = plan.bind(model, scratch.subspan(0, plan.scratch_bytes)?)?;
                 for part in 0..own.parts {
@@ -183,15 +188,16 @@ impl Block {
                 Ok([block.tensor(scratch, part, CURSOR_LINE)?, block.tensor(scratch, part, EMBEDDING)?, lines])
             })
             .collect::<Result<Vec<_>>>();
-        let this = |inputs| Self { part: plan.rows as usize, rows: rows as usize, runs, inputs, taps };
-        match (made, inputs) {
-            (Ok(()), Ok(inputs)) => {
-                let this = this(inputs);
+        let this = |inputs, uses| Self { part: plan.rows as usize, rows: rows as usize, runs, inputs, taps, uses };
+        let uses = made.and_then(|()| rotate::uses(model, &plan.layout, steps.iter().zip(launches.windows(2).map(|w| w[1] - w[0]))));
+        match (uses, inputs) {
+            (Ok(uses), Ok(inputs)) => {
+                let this = this(inputs, uses);
                 this.verify(s.s)?;
                 Ok(this)
             }
             (Err(e), _) | (_, Err(e)) => {
-                super::super::cleanup::finish(Err(e), "release a prompt block", this(vec![]).release(s.s))
+                super::super::cleanup::finish(Err(e), "release a prompt block", this(vec![], vec![]).release(s.s))
             }
         }
     }
@@ -231,6 +237,12 @@ impl Session<'_, '_> {
     // TODO(rusty-bends-overhaul): the lane is settled, every row of the block is a prompt row and
     // not the prompt's last, and nothing the lane reads changes before the block is done.
     pub(super) fn read_block(&mut self, l: &Lane, input: &[i32], next: Option<Vec<i32>>, cancelled: &impl Fn() -> bool) -> Result<Option<Reply>> {
+        self.read_block_in(l, input, next.map(|tokens| (&[][..], tokens)), cancelled, None)
+    }
+
+    /// [`Self::read_block`], as the `turn` of this card among several. `next`: the block it reads after
+    /// this one, and the tokens between them.
+    pub(super) fn read_block_in(&mut self, l: &Lane, input: &[i32], next: Option<(&[i32], Vec<i32>)>, cancelled: &impl Fn() -> bool, mut turn: Option<&mut Turn<'_>>) -> Result<Option<Reply>> {
         self.lease.verify()?;
         let start = self.counters.map(|_| Instant::now());
         let block = self.block.as_ref().filter(|b| b.rows == input.len()).ok_or("no prompt block of this width")?;
@@ -270,15 +282,19 @@ impl Session<'_, '_> {
         // (one expert pass over the rows of all parts)
         self.old_rows.step();
         let (done, ahead) = std::thread::scope(|scope| {
-            let reader = next.map(|tokens| {
+            let reader = next.map(|(between, tokens)| {
                 let mut ctx = l.ctx.clone();
                 ctx.advance(input);
+                ctx.advance(between);
                 scope.spawn(move || PleAhead::read(table, ctx, tokens))
             });
             let done = (|| -> Result<bool> {
-                for run in &block.runs {
+                for (launch_no, run) in block.runs.iter().enumerate() {
                     if cancelled() || crate::signals::term_requested() {
                         return Ok(false);
+                    }
+                    if let Some(turn) = &mut turn {
+                        turn.before(&mut Card { session: self.s, areas: &[self.buf.model] }, launch_no)?;
                     }
                     match run {
                         Run::Program(part) => launch(self.s, self.lease, &mut self.counters, part, block.rows, &mut None)?,
@@ -288,6 +304,9 @@ impl Session<'_, '_> {
                                 launch(self.s, self.lease, &mut self.counters, piece, block.rows, &mut None)?;
                             }
                         }
+                    }
+                    if let Some(turn) = &mut turn {
+                        turn.behind(&mut Card { session: self.s, areas: &[self.buf.model] }, launch_no)?;
                     }
                 }
                 Ok(true)

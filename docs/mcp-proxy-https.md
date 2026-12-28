@@ -13,7 +13,7 @@ For these, the Gaudium server offers a proxy: the page sends the request to its 
 (`/cors-proxy`), and the server makes it. This page describes the proxy, its guards, and the
 HTTPS listener that lets the Web UI be opened over `https://`.
 
-Sources: `gaudium/src/server/proxy.rs`, `gaudium/src/server/conn.rs`, `gaudium/src/tls.rs`;
+Sources: `gaudium/src/server/proxy.rs`, `gaudium/src/server/conn.rs`, `gaudium/base/src/tls.rs`;
 the decisions are in `gaudium/verified/mcp_proxy.bend`, `gaudium/verified/server_names.bend` and
 `gaudium/verified/tls_listener.bend`.
 

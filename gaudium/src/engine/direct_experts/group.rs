@@ -21,9 +21,9 @@ pub(crate) const GROUP_FROM: &str = "direct_rows_group_from_gaudi2.o";
 /// [`GROUP_FROM`] for the multiples of eight rows below 64 that [`GROUP`] does not take.
 pub(crate) const GROUP56_FROM: &str = "direct_rows_group56_from_gaudi2.o";
 pub(crate) const COPY: &str = "direct_rows_copy_gaudi2.o";
-const GROUP_TRIM_TEXT_SHA384: [u8; 48] = pin("f71a58715e3c5be913e7817423546a770451081a75b7e3aef86fa609c6e617e6d24480248910a700ea6c4faaaf67c0d1");
-const GROUP_FROM_TEXT_SHA384: [u8; 48] = pin("9c97b14f06a77a9bdf65df4012521ef80af5809ecced0635ab8e3bf2ba0e5aa2489d147f00e3aa084d50c619274a5029");
-const GROUP56_FROM_TEXT_SHA384: [u8; 48] = pin("cceedfbd2c8fb03afafaea31f22156bf49d3dfe20e778bcf9f00f05224c798f7d0f24cf882ca66eb59d77820c26bff08");
+const GROUP_TRIM_TEXT_SHA384: [u8; 48] = pin("90c9372f4050208c3e46caef48b6228461f59b999f57761182ee3032295258c5f41eaa6d7d852d6623ea08277941dcc1");
+const GROUP_FROM_TEXT_SHA384: [u8; 48] = pin("4a84a3f2d05dbeadf1d56d9a7ebb67cc02c7a283a83c3bae2e358df10a06b5f171d67898661dd275a9f57800db388cb7");
+const GROUP56_FROM_TEXT_SHA384: [u8; 48] = pin("4f038839b349e469df12360d9a70262e9f36937df3ce3e9e0173071b6a12601edd33504bdaf10ceabb01035cf127cf59");
 const COMB_PAD_TEXT_SHA384: [u8; 48] = pin("15bc912dd3935ea4ba1dac6e67ed05f50e1aaeb3009ec3688c6b3da998c51ae31b3aa4810839abc327541ae33a6a433f");
 
 /// Single-user T=64 padded-row route trimming: on whenever the T=64 GDN prefill
@@ -267,7 +267,7 @@ fn programs_with_mode(pass: Pass, trim: bool) -> super::Result<[Program; 5]> {
             scalars: &[],
             space: ONE,
             spec: KernelSpec {
-                text_sha384: pin("0a7eb4b5788b4bb6a2a093107782b8c2034672c80ecef505cfd20defa7c0b1ef01f64ce26fbadf8e16b65a80383516bd"),
+                text_sha384: pin("993c906b0075b38b50a65cf487faac6a55f3b564af2436d8e39cb802250511d556aebcad508eaeb7d8f9b340d0458c0c"),
                 operands: &[Input(I32), Output(I32), Output(U32), Output(I32)],
                 scalar_words: 0,
                 validate: validate_group,
@@ -342,7 +342,7 @@ pub(crate) mod share {
                 file: FILES[1],
                 scalars: &[],
                 space: ONE,
-                spec: spec(pin("b2bb59affeace0ac9fb22853af059b383f8acd3a9b0821ec00b327e6330c061a270942c05a9ef1358c51270d10024cba"), &[Input(I32), Output(I32)], 0, |a, s, g| {
+                spec: spec(pin("275f303dd4e6a51af2843232340fece08277561c4f72cb6d1c2dff3fa6ea48e3728cbb5fa9ae65937acdce99be0785cb"), &[Input(I32), Output(I32)], 0, |a, s, g| {
                     let ([hist, before], []) = (a, s) else { return Err(PacketError::Job) };
                     let e = hist.size[0];
                     table(e)?;
@@ -382,7 +382,7 @@ pub(super) fn copier() -> Program {
         scalars: &[0],
         space: ONE,
         spec: KernelSpec {
-            text_sha384: pin("940f85da1049a7e8f8096450054a1d0e43a83e2b8322ac49fab8d89dc7b28ee73d352e60f1bde343b0f217ed9c6175c8"),
+            text_sha384: pin("160980ee2e363b543551724a5d5bbb0038db52669f5f1fa5db7992dcfbfe5f9484efd3cae3c081a6514b7611a9db35b3"),
             operands: &[Input(U32), Output(U32)],
             scalar_words: 1,
             validate: validate_copy,

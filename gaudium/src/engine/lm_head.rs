@@ -478,7 +478,7 @@ mod tests {
     fn every_recipe_family_reads_the_loads_one_matrix() {
         use crate::engine::qwen3::lanes_rt::build_batched_step_graph;
         use crate::engine::qwen3::spec::lanes::{build_batched_spec_step_graph, LaneDraft};
-        use crate::engine::qwen3::spec::{build_spec_step_graph, dflash2, dspine, mtp, tree_step};
+        use crate::engine::qwen3::spec::{build_spec_step_graph, dflash2, dflash2_step, dspine, mtp, tree_step};
         use crate::engine::qwen3::{
             build_decode_step_graph, build_head_t1_graph, build_sampled_decode_step_graph,
             build_sampled_head_t1_graph,
@@ -500,8 +500,8 @@ mod tests {
                 ("sampled step", build_sampled_decode_step_graph(s, 16384, 1, &[])),
                 ("verify", build_spec_step_graph(s, 16384, 1, 8, 16, None, &[])),
                 ("dspine", build_spec_step_graph(s, 16384, 1, 8, 16, Some(&dsc), &[])),
-                ("dflash2", dflash2::build_step_graph(s, &dfc, 16384, 1, 8, 8, &[])),
-                ("dflash2 dv", dflash2::build_step_graph(s, &dfc_dv, 16384, 1, 8, 8, &[])),
+                ("dflash2", dflash2_step::build_step_graph(s, &dfc, 16384, 1, 8, 8, &[])),
+                ("dflash2 dv", dflash2_step::build_step_graph(s, &dfc_dv, 16384, 1, 8, 8, &[])),
                 ("mtp", mtp::build_chain_step_graph(s, 16384, 1, 4, 7, 0, &[])),
                 ("mtp dv", mtp::build_chain_step_graph(s, 16384, 1, 4, 7, 4096, &[])),
                 ("mtp first", mtp::build_first_graph(s, 16384, 1, 3, 0, None, &[])),

@@ -257,7 +257,7 @@ impl Pieced {
         let mut steps: Vec<(Step, Vec<usize>)> = vec![];
         if t == 1 {
             let (out, word) = PLAN_SLICE.descriptor(storage, routes)?;
-            steps.push((Step::kernel(PLAN, vec![v(l.rid, &ids)?, v(pos, &ids)?, out, v(count, &all)?], Some(word))?, vec![]));
+            steps.push((Step::kernel(PLAN, vec![v(l.rid, &all)?, v(pos, &all)?, out, v(count, &all)?], Some(word))?, vec![]));
         } else if t > 64 {
             let (counted, before) = (own(Part::Counted)?, own(Part::Before)?);
             let ids_of = share::ids(e.count);
@@ -270,7 +270,9 @@ impl Pieced {
             steps.push((Step::kernel(place, args, None)?, vec![1]));
         } else {
             let words = own(Part::Words)?;
-            let mut args = vec![v(l.rid, &ids)?, v(pos, &ids)?];
+            // (the planners of up to eight rows take the ids and the positions as one dimension)
+            let ids: &[u32] = if t <= 8 { &[ROUTES * t] } else { &ids };
+            let mut args = vec![v(l.rid, ids)?, v(pos, ids)?];
             let (plan, word) = if let Some((plan, slice, _)) = few(t) {
                 let (out, word) = slice.descriptor(storage, routes.subspan(0, words.bytes())?)?;
                 args.extend([out, v(count, &all)?, v(words, &[slice.words])?]);
@@ -414,7 +416,7 @@ pub(crate) fn published(file: &str) -> Option<U32Slice> {
 const PLAN: Pinned = Pinned {
     file: PLAN_FILE,
     spec: KernelSpec {
-        text_sha384: pin("ec975fe2541e62fc9178b3d1187f62f08521e3010cba2b5a551fb59d8ebdb2286552df20e996efef2163479ad597eaa4"),
+        text_sha384: pin("bc1aeeba09eac57522d20af25d5cfa8d95c61c2637757497fc227580e5d1faa5b57c84eee77fe3c0250309954c4b9d5a"),
         operands: &[Input(I32), Output(I32), Output(U32), Output(I32)],
         scalar_words: 1,
         validate: validate_plan,
@@ -439,7 +441,7 @@ const LISTED: &[Operand] = &[Input(I32), Output(I32), Output(U32), Output(I32), 
 const PLAN_TWO: Pinned = Pinned {
     file: PLAN_TWO_FILE,
     spec: KernelSpec {
-        text_sha384: pin("5ce9ee9e4a0fd29d2f13dd30dcb3d311ad320db112b0559b0679b544cce4911d96db7282e77778fc1a13e7b6a5216c18"),
+        text_sha384: pin("678260e690eed4de138f1db01f214fc21c4fc5f751c33d7dcb970651f4cdefe65c9c9d9fbb2513c5730560941e27d7ad"),
         operands: LISTED,
         scalar_words: 1,
         validate: |a, s, g| validate_listed(a, s, g, 2, SLICE_TWO.words),
@@ -452,7 +454,7 @@ const PLAN_TWO: Pinned = Pinned {
 const PLAN_FOUR: Pinned = Pinned {
     file: PLAN_FOUR_FILE,
     spec: KernelSpec {
-        text_sha384: pin("1dbdb9bbb445431f6d2e881dcfb6c6e37279ce739bc7899d3e20c32f51b4ebc1ddc9865255de7ff2be2df113bfea9630"),
+        text_sha384: pin("34a2907f0929b54b102c305c1a69c52fd7c6fcc0412074dc17b644a50acdf1b771c26a47b8827e660af970be41e1d59b"),
         operands: LISTED,
         scalar_words: 1,
         validate: |a, s, g| validate_listed(a, s, g, 4, SLICE_FOUR.words),
@@ -464,7 +466,7 @@ const PLAN_FOUR: Pinned = Pinned {
 const COPY48: Pinned = Pinned {
     file: COPY48_FILE,
     spec: KernelSpec {
-        text_sha384: pin("440ed3fed559fa17c57c86fcaa89c7434d06fbe0d632d4b77448556a20576dbb0f774b74f33964565f20ad522dfd7020"),
+        text_sha384: pin("1236d7ab4247c67754cbf2f582c01ddf54f065a7baa6f730acd836b08a5b727cd5b060762419c0563d8ed4eeb1494fe1"),
         operands: &[Input(U32), Output(U32)],
         scalar_words: 1,
         validate: |a, s, g| {
@@ -494,8 +496,8 @@ fn validate_listed(a: &[Tensor], s: &[u32], g: &IndexSpace, t: u32, n: u32) -> C
     if *offset >= 32 || *g != ONE {
         return Err(PacketError::Job);
     }
-    dense(rid, &[ROUTES, t], 4)?;
-    dense(pos, &[ROUTES, t], 4)?;
+    dense(rid, &[ROUTES * t], 4)?;
+    dense(pos, &[ROUTES * t], 4)?;
     dense(words, &[offset + n], 4)?;
     dense(count, &[ROUTES * t], 4)?;
     dense(list, &[n], 4)
@@ -506,8 +508,8 @@ fn validate_plan(a: &[Tensor], s: &[u32], g: &IndexSpace) -> Checked {
     if *offset >= 32 || *g != ONE {
         return Err(PacketError::Job);
     }
-    dense(rid, &[ROUTES, 1], 4)?;
-    dense(pos, &[ROUTES, 1], 4)?;
+    dense(rid, &[ROUTES], 4)?;
+    dense(pos, &[ROUTES], 4)?;
     dense(words, &[offset + PLAN_SLICE.words], 4)?;
     dense(count, &[ROUTES], 4)
 }
@@ -653,7 +655,7 @@ fn combine(t: u32, fp8: bool) -> Pinned {
     Pinned {
         file: "direct_mcomb_pieces_gaudi2.o",
         spec: KernelSpec {
-            text_sha384: pin("b7602a1c35324139ae16c152148424ec793110c73a8c259819ae82aeb7ca981a123ebede220f33b08b4b001054ef80e6"),
+            text_sha384: pin("52c6c939d31403450dd1b24af91f06d730868e1101a57e1c2fd82475ef3d6f76f83c6ed3d1d1686e9ccca899d4fac926"),
             operands: &[Input(Bf16), Input(I32), Input(F32), Output(Bf16)],
             scalar_words: 1,
             validate: |a, s, g| {

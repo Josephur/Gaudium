@@ -1,0 +1,50 @@
+//! The parts of the grammar compiler (`gaudium/text/src/grammar`) that work through what a client's schema holds. Each gives
+//! the numbers from which the Rust side builds its own types and messages. Nothing recurses: what nests in the input
+//! lies on a list of its own, with a bound.
+#![dialect(Rust)]
+
+mod calendar;
+mod range;
+mod regex;
+mod schema;
+
+/// No state, no list, no edge, no character.
+pub(crate) const NONE: u32 = u32::MAX;
+
+/// What is there, or `NONE`.
+#[inline(always)]
+pub(crate) fn at(v: &[u32], i: usize) -> u32 {
+    if i < v.len() { v[i] } else { NONE }
+}
+
+#[inline(always)]
+pub(crate) fn put(v: &mut [u32], i: usize, x: u32) {
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// A place in a text.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub(crate) at: usize,
+    pub(crate) n: usize,
+}
+
+/// Several texts in one.
+pub(crate) struct Slices<'a> {
+    pub(crate) text: &'a [u8],
+    pub(crate) spans: &'a [Span],
+}
+
+impl<'a> Slices<'a> {
+    #[inline(always)]
+    pub(crate) fn get(&self, i: usize) -> &'a [u8] {
+        if i >= self.spans.len() {
+            return &[];
+        }
+        let s = self.spans[i];
+        self.text.get(s.at..).unwrap_or(&[]).get(..s.n).unwrap_or(&[])
+    }
+}

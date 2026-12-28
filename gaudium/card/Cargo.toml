@@ -1,0 +1,24 @@
+[package]
+name = "gaudium-card"
+version = "0.0.3"
+edition = "2021"
+license = "MIT"
+
+[features]
+default = []
+rusty-bends = ["gaudium-base/rusty-bends"]
+rattle = ["gaudium-base/rattle"]
+rattle-trial = ["rattle", "gaudium-base/rattle-trial"]
+test-support = ["gaudium-base/test-support"]
+q4-direct-lookup = []
+q4-direct-single = ["q4-direct-lookup"]
+q4-direct-t64-trim = []
+
+[dependencies]
+gaudium-base = { path = "../base" }
+g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "52f10b8844c71f9adf9b94407d96aac0e4b5371b" }
+g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "52f10b8844c71f9adf9b94407d96aac0e4b5371b" }
+g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "52f10b8844c71f9adf9b94407d96aac0e4b5371b" }
+
+[dev-dependencies]
+gaudium-base = { path = "../base", features = ["test-support"] }

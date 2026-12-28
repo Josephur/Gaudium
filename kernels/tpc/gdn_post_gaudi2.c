@@ -28,6 +28,56 @@
 //  flags bit5: o is the chunked X {128, 2C, 48, NCH} of the MME prefill path (C = flags >> 16): row t at {., t % C, h, t / C}
 //  one index-space point = one head (48); loops over T.
 #include "gdn_ops.h"
+#if !defined(DECODE) || (defined(GDN_BATCHED) && defined(GDN_PROMPT))
+// The sum of squares is replicated in each group of 16 lanes. Use four
+// lanes per group for four independent rows. Compute the inverse norms
+// for up to 64 rows before switching to the sigmoid table.
+__local__ float64 post_inv[16];
+static inline void post_rows(tensor o, tensor qkvz, tensor core, int h, int end,
+                             int chunked, int CH, float64 wa, float64 wb,
+                             uchar256 P8, uchar256 P4, uchar256 P2, uchar256 P1)
+{
+    const int64 slot = (int64)read_lane_id_4b_b() & 3;
+    for (int tb = 0; tb < end; tb += 64) {
+        const int limit = tb + 64 < end ? tb + 64 : end;
+        for (int base = tb; base < limit; base += 4) {
+            float64 packed = 0.f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int t = base + j < limit ? base + j : limit - 1;
+                int5 oc = {0, chunked ? t % CH : h, chunked ? h : t, chunked ? t / CH : 0, 0};
+                const float64 a = v_f32_ld_tnsr_b(oc, o);
+                oc[0] = 64;
+                const float64 b = v_f32_ld_tnsr_b(oc, o);
+                const float64 ss = REDUCE64(a * a + b * b, P8, P4, P2, P1);
+                packed = v_f32_sel_eq_i32_b(slot, j, ss, packed);
+            }
+            post_inv[(base - tb) >> 2] = v_rsqrt_f32(packed * (1.f / 128.f) + 1e-6f);
+        }
+        for (int base = tb; base < limit; base += 4) {
+            const float64 inv = post_inv[(base - tb) >> 2];
+#ifndef GDN_BATCHED
+            #pragma unroll
+#endif
+            for (int j = 0; j < 4; ++j) {
+                const int t = base + j;
+                int5 oc = {0, chunked ? t % CH : h, chunked ? h : t, chunked ? t / CH : 0, 0};
+                const float64 a = v_f32_ld_tnsr_b(oc, o, 0, 0, t < limit);
+                oc[0] = 64;
+                const float64 b = v_f32_ld_tnsr_b(oc, o, 0, 0, t < limit);
+                const float64 r = v_f32_shuffle_b(inv, (uchar256)(0x80 | j), 0, inv);
+                const int5 zc = {GDN_Z_BASE + 128 * h, t, 0, 0, 0};
+                const float128 z = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(zc, qkvz, 0, 0, t < limit));
+                float128 res;
+                res.v1 = (a * r) * wa * GATE(z.v1);
+                res.v2 = (b * r) * wb * GATE(z.v2);
+                const int5 cc = {128 * h, t, 0, 0, 0};
+                v_bf16_st_tnsr(cc, core, v_convert_f32_to_bf16_all_b(res), 0, t < limit);
+            }
+        }
+    }
+}
+#endif
 
 #ifdef DECODE
 __local__ float64 RV[32];   // a kernel that uses special functions has 16 KB of vector memory for static data and spills together
@@ -110,6 +160,9 @@ ROW_LOOP
             }
         }
     }
+#elif defined(GDN_BATCHED) && defined(GDN_PROMPT)
+    for (int h = idx[0]; h < idx[0] + isz[0]; ++h)
+        post_rows(o, qkvz, core, h, T, 1, 64, wa, wb, P8, P4, P2, P1);
 #elif defined(DECODE)
     // ONE special-function table at a time (2026-11-11, level-1 traces): rsqrt and sigmoid are LUT functions and a TPC holds one table;
     // alternating them per row cost this kernel 0.81 ms per 16-row step (0.13 with one table) plus ~8 us of idle time after the node.
@@ -171,23 +224,7 @@ ROW_LOOP
     }
 #endif
 #else
-    for (int h = idx[0]; h < idx[0] + isz[0]; ++h) {
-#ifndef DECODE
-#pragma unroll 4
-#endif
-        for (int t = 0; t < T; ++t) {
-            int5 oc = {0, chunked ? t % CH : h, chunked ? h : t, chunked ? t / CH : 0, 0};
-            float64 oa = v_f32_ld_tnsr_b(oc, o); oc[0] = 64; float64 ob = v_f32_ld_tnsr_b(oc, o);
-            float64 ss = REDUCE64(oa * oa + ob * ob, P8, P4, P2, P1);
-            float64 r = v_rsqrt_f32(ss * inv_n + eps);
-            int5 zc = {GDN_Z_BASE + 128 * h, t, 0, 0, 0};
-            float128 z = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(zc, qkvz));
-            float128 res;
-            res.v1 = (oa * r) * wa * GATE(z.v1);
-            res.v2 = (ob * r) * wb * GATE(z.v2);
-            int5 cc = {128 * h, t, 0, 0, 0};
-            v_bf16_st_tnsr(cc, core, v_convert_f32_to_bf16_all_b(res));
-        }
-    }
+    for (int h = idx[0]; h < idx[0] + isz[0]; ++h)
+        post_rows(o, qkvz, core, h, T, chunked, CH, wa, wb, P8, P4, P2, P1);
 #endif
 }

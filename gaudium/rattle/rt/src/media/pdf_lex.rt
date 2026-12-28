@@ -1,0 +1,357 @@
+//! The words of a PDF file (ISO 32000-1, 7.2 and 7.3), as `gaudium_pictures::pdf::lex` reads them in Rust: white space
+//! and comments, names, the two kinds of strings, and the runs of regular characters that are numbers and keywords.
+//! What a word is made into, and the arrays and dictionaries around it, stay in Rust. The caller owns the bytes of a
+//! name or a string.
+#![dialect(Rust)]
+
+/// The end of the data.
+const END: u8 = 0;
+/// `[`.
+const ARRAY: u8 = 1;
+/// `<<`.
+const DICT: u8 = 2;
+/// A string in hexadecimal digits, a string in parentheses and a name: its bytes are written.
+const HEX: u8 = 3;
+const LITERAL: u8 = 4;
+const NAME: u8 = 5;
+/// One of `)`, `>`, `]`, `}` and `{` where nothing opened it: `byte`.
+const CLOSER: u8 = 6;
+/// A byte that begins nothing: `byte`.
+const STRAY: u8 = 7;
+/// A run of regular characters.
+const WORD: u8 = 8;
+
+/// The data ends inside a string.
+const OPEN: u8 = 1;
+/// A name or a string is longer than the `room`.
+const OVER: u8 = 2;
+
+/// For `number`: no number, one without a point, one with a point.
+const NO_NUMBER: u8 = 0;
+const WHOLE: u8 = 1;
+const REAL: u8 = 2;
+
+/// What stands at the cursor: it begins at `at`, behind the white space, and the cursor is then at `end`. `n` are
+/// the bytes of a name or a string, of which those are written that there was room for. With a `fail` the cursor
+/// stays where reading stopped.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PdfLeaf {
+    kind: u8,
+    fail: u8,
+    byte: u8,
+    number: u8,
+    at: usize,
+    end: usize,
+    n: usize,
+}
+
+#[inline(always)]
+fn is_white(c: u8) -> bool {
+    matches!(c, 0 | 9 | 10 | 12 | 13 | 32)
+}
+
+#[inline(always)]
+fn is_regular(c: u8) -> bool {
+    !matches!(c, 0 | 9 | 10 | 12 | 13 | 32 | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+}
+
+/// The value of a hexadecimal digit, 16 for another character.
+#[inline(always)]
+fn hex(c: u8) -> u8
+    ensures digit { result ≤ 16 }
+{
+    match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        b'A'..=b'F' => c - b'A' + 10,
+        _ => 16,
+    }
+}
+
+/// Where the white space and the comments from `from` on end.
+#[inline(always)]
+fn skip_ws(d: &[u8], from: usize) -> usize
+    ensures on { (from ≤ result) × (result ≤ length d.now ⊎ result ≡ from) }
+{
+    let mut pos = from;
+    while pos < d.len() {
+        let c = d[pos];
+        if is_white(c) {
+            pos += 1;
+        } else if c == b'%' {
+            while pos < d.len() && d[pos] != b'\n' && d[pos] != b'\r' {
+                pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// Where the run of regular characters from `from` on ends, and whether it is written as a number is: digits with
+/// one point at most, behind a sign or not.
+#[inline(always)]
+fn word(d: &[u8], from: usize) -> (usize, u8)
+    ensures on { (from ≤ result.0) × (result.0 ≤ length d.now ⊎ result.0 ≡ from) }
+{
+    let mut end = from;
+    let (mut digit, mut point, mut other) = (false, false, false);
+    if end < d.len() && matches!(d[end], b'+' | b'-') {
+        end += 1;
+    }
+    while end < d.len() && is_regular(d[end]) {
+        let c = d[end];
+        if c.is_ascii_digit() {
+            digit = true;
+        } else if c == b'.' && !point {
+            point = true;
+        } else {
+            other = true;
+        }
+        end += 1;
+    }
+    let number = if other || !digit {
+        NO_NUMBER
+    } else if point {
+        REAL
+    } else {
+        WHOLE
+    };
+    (end, number)
+}
+
+/// The bytes that are written, and how many there are.
+struct Bytes<'a> {
+    out: &'a mut [u8],
+    n: usize,
+}
+
+impl<'a> Bytes<'a> {
+    #[inline(always)]
+    fn push(&mut self, c: u8) {
+        if self.n < self.out.len() {
+            self.out[self.n] = c;
+        }
+        self.n = self.n.saturating_add(1);
+    }
+
+    /// Whether one more byte is within the `room` of a name or a string before which `held` bytes were written.
+    #[inline(always)]
+    fn fits(&self, held: usize, room: u64) -> bool {
+        (self.n.saturating_sub(held) as u64) < room
+    }
+}
+
+/// A name from `from` on, behind its `/`: regular characters, where `#` and two hexadecimal digits are one byte.
+fn name(d: &[u8], from: usize, room: u64, held: usize, to: &mut Bytes) -> (u8, usize)
+    ensures on { (from ≤ result.1) × (result.1 ≤ length d.now ⊎ result.1 ≡ from) }
+{
+    let mut pos = from;
+    while pos < d.len() {
+        let c = d[pos];
+        if !is_regular(c) {
+            break;
+        }
+        if !to.fits(held, room) {
+            return (OVER, pos);
+        }
+        pos += 1;
+        if c == b'#' && d.len() - pos >= 2 {
+            let (h, l) = (hex(d[pos]), hex(d[pos + 1]));
+            if h < 16 && l < 16 {
+                to.push(h << 4 | l);
+                pos += 2;
+                continue;
+            }
+        }
+        to.push(c);
+    }
+    (0, pos)
+}
+
+/// A string in hexadecimal digits from `from` on, behind its `<`: each two digits are a byte, a last one alone is the
+/// high half of one, and every other character is stepped over.
+fn hex_string(d: &[u8], from: usize, room: u64, held: usize, to: &mut Bytes) -> (u8, usize)
+    ensures on { (from ≤ result.1) × (result.1 ≤ length d.now ⊎ result.1 ≡ from) }
+{
+    let (mut pos, mut high) = (from, 16u8);
+    loop {
+        if pos >= d.len() {
+            return (OPEN, pos);
+        }
+        let c = d[pos];
+        pos += 1;
+        if c == b'>' {
+            break;
+        }
+        let v = hex(c);
+        if v < 16 {
+            if high < 16 {
+                if !to.fits(held, room) {
+                    return (OVER, pos);
+                }
+                to.push(high << 4 | v);
+                high = 16;
+            } else {
+                high = v;
+            }
+        }
+    }
+    if high < 16 {
+        to.push(high << 4);
+    }
+    (0, pos)
+}
+
+/// A string in parentheses from `from` on, behind its `(`: parentheses in it nest, a backslash escapes, and an end of
+/// line is a line feed, whatever its bytes are.
+fn literal_string(d: &[u8], from: usize, room: u64, held: usize, to: &mut Bytes) -> (u8, usize)
+    ensures on { (from ≤ result.1) × (result.1 ≤ length d.now ⊎ result.1 ≡ from) }
+{
+    let (mut pos, mut open) = (from, 1usize);
+    loop {
+        if pos >= d.len() {
+            return (OPEN, pos);
+        }
+        let c = d[pos];
+        if !to.fits(held, room) {
+            return (OVER, pos);
+        }
+        pos += 1;
+        match c {
+            b'(' => {
+                open = open.saturating_add(1);
+                to.push(c);
+            }
+            b')' => {
+                if open <= 1 {
+                    break;
+                }
+                open -= 1;
+                to.push(c);
+            }
+            b'\\' => {
+                if pos >= d.len() {
+                    return (OPEN, pos);
+                }
+                let e = d[pos];
+                pos += 1;
+                match e {
+                    b'n' => to.push(b'\n'),
+                    b'r' => to.push(b'\r'),
+                    b't' => to.push(b'\t'),
+                    b'b' => to.push(8),
+                    b'f' => to.push(12),
+                    b'\r' => {
+                        if pos < d.len() && d[pos] == b'\n' {
+                            pos += 1;
+                        }
+                    }
+                    b'\n' => {}
+                    b'0'..=b'7' => {
+                        // up to three octal digits, of which the low eight bits count
+                        let mut v = (e - b'0') as u32;
+                        if pos < d.len() && matches!(d[pos], b'0'..=b'7') {
+                            v = v * 8 + (d[pos] - b'0') as u32;
+                            pos += 1;
+                            if pos < d.len() && matches!(d[pos], b'0'..=b'7') {
+                                v = v * 8 + (d[pos] - b'0') as u32;
+                                pos += 1;
+                            }
+                        }
+                        to.push((v & 0xff) as u8);
+                    }
+                    other => to.push(other),
+                }
+            }
+            b'\r' => {
+                if pos < d.len() && d[pos] == b'\n' {
+                    pos += 1;
+                }
+                to.push(b'\n');
+            }
+            _ => to.push(c),
+        }
+    }
+    (0, pos)
+}
+
+/// What stands at `pos` behind the white space and the comments. A name or a string may have `room` bytes, and those
+/// that `to` has room for are written behind the bytes it holds.
+#[inline(always)]
+fn leaf_at(d: &[u8], pos: usize, room: u64, to: &mut Bytes) -> PdfLeaf
+    ensures inside { (pos ≤ result.at) × (result.at ≤ result.end) × (result.end ≤ length d.now ⊎ result.end ≡ pos) }
+{
+    let at = skip_ws(d, pos);
+    let leaf = |kind: u8, byte: u8, number: u8, end: usize| PdfLeaf { kind, fail: 0, byte, number, at, end, n: 0 };
+    if at >= d.len() {
+        return leaf(END, 0, 0, at);
+    }
+    let c = d[at];
+    let held = to.n;
+    let (kind, (fail, end)) = match c {
+        b'[' => return leaf(ARRAY, c, 0, at + 1),
+        b'<' if d.len() - at >= 2 && d[at + 1] == b'<' => return leaf(DICT, c, 0, at + 2),
+        b'<' => (HEX, hex_string(d, at + 1, room, held, to)),
+        b'(' => (LITERAL, literal_string(d, at + 1, room, held, to)),
+        b'/' => (NAME, name(d, at + 1, room, held, to)),
+        b')' | b'>' | b']' | b'}' | b'{' => return leaf(CLOSER, c, 0, at + 1),
+        _ => {
+            let (end, number) = word(d, at);
+            return if end == at { leaf(STRAY, c, 0, at + 1) } else { leaf(WORD, c, number, end) };
+        }
+    };
+    PdfLeaf { kind, fail, byte: c, number: 0, at, end, n: to.n.saturating_sub(held) }
+}
+
+/// What stands at `pos` behind the white space and the comments. A name or a string may have `room` bytes, and those
+/// that `out` has room for are written.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_pdf_leaf(d: &[u8], pos: usize, room: u64, out: &mut [u8]) -> PdfLeaf
+    ensures inside { (pos ≤ result.at) × (result.at ≤ result.end) × (result.end ≤ length d.now ⊎ result.end ≡ pos) }
+{
+    let mut to = Bytes { out, n: 0 };
+    leaf_at(d, pos, room, &mut to)
+}
+
+/// As many bytes behind the first leaf are read ahead for the leaves that follow it.
+const AHEAD: usize = 512;
+
+/// The leaf at `pos`, as `gr_pdf_leaf` reads it, and the leaves behind it that are whole within `AHEAD` bytes, as
+/// many as `leaves` has room for: `result` of them are written. The bytes of their names and strings stand in `out`
+/// one behind the other; a leaf whose bytes have no room there ends the reading, and so does one that fails. Of the
+/// first leaf alone the bytes may be more than the room: read it again by itself then.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_pdf_leaves(d: &[u8], pos: usize, room: u64, leaves: &mut [PdfLeaf], out: &mut [u8]) -> usize
+    ensures counted { result ≤ length leaves.old }
+{
+    if leaves.len() == 0 {
+        return 0;
+    }
+    let mut to = Bytes { out, n: 0 };
+    let first = leaf_at(d, pos, room, &mut to);
+    leaves[0] = first;
+    if first.kind == END || first.fail != 0 || first.end > d.len() {
+        return 1;
+    }
+    // a leaf that ends where the bytes read ahead end may go on behind them: only the end of the data ends one
+    let whole = d.len() - first.end <= AHEAD;
+    let limit = if whole { d.len() } else { first.end + AHEAD };
+    let ahead = &d[..limit];
+    let (mut count, mut from) = (1usize, first.end);
+    while count < leaves.len() {
+        let leaf = leaf_at(ahead, from, room, &mut to);
+        if leaf.fail != 0 || to.n > to.out.len() || (!whole && (leaf.kind == END || leaf.end >= limit)) {
+            break;
+        }
+        leaves[count] = leaf;
+        count += 1;
+        if leaf.kind == END {
+            break;
+        }
+        from = leaf.end;
+    }
+    count
+}

@@ -427,7 +427,7 @@ macro_rules! width {
                 // next cursor, the emitted ids and the unused leaf fix-up.
                 "gaudium_accept_t" => program!(
                     "accept_t_gaudi2.o",
-                    "4687379d1cd6af4690daef8586c17d6ff0b80c1361271578cd08f372f8a611dd455ca9ef7d205924a193a68c2db89d45",
+                    "06ebc17400d91cea310c2e786a5f63d0ff05345e49ded01c59d1d79b8697ff026c67ba2a180293447b07e386dd231829",
                     ONE, [],
                     Input(I32) => [$rows],
                     Input(I32) => [1, $rows],

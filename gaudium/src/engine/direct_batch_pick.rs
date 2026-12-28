@@ -6,7 +6,6 @@ use super::{
     host_pick::Picker,
     listed_pick,
     qwen3::{park_tier::ParkReport, ForkRecord},
-    teacher_force::Forcing,
     GenParams,
 };
 use std::io::{self, Read, Write};
@@ -46,20 +45,7 @@ impl Control {
     // TODO(rusty-bends-overhaul): the token returned, scored and committed is the forced one where
     // there is one, and a fork is recorded exactly where the pick differs from it.
     pub fn pick_row(&mut self, p: &GenParams, row: &mut [u16], pos: u32, noise: u32) -> Result<i32, String> {
-        if !crate::logit_row::finite(row) {
-            return Err("nonfinite logit row".to_owned());
-        }
-        let picked = self.picker.pick_at(p, row, pos, noise)?;
-        let at = (pos as usize).checked_sub(self.prompt).ok_or("a pick inside the prompt")?;
-        let token = Forcing::forced_at(p, at).unwrap_or(picked);
-        if token != picked {
-            self.forks.push(ForkRecord::of(at, picked, token, row)?);
-        }
-        if let Some(tap) = &p.logprobs {
-            let dev = super::qwen3::samp_rt::dev_params(p, row.len() as u64);
-            tap.push(tap.read_row(row, &dev, token));
-        }
-        Ok(token)
+        self.picker.pick_checked_row(p, row, self.prompt, pos, noise, &mut self.forks)
     }
 
     /// The token [`Self::pick_row`] picks from the row, taken from the list of its best scores. None: the list

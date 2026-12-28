@@ -33,6 +33,12 @@ impl Restarts {
         Self::Process { since: Instant::now(), times: Mutex::default() }
     }
 
+    /// Those kept in a file, which count across the starts of the server (`None`: nothing does).
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn across_starts() -> Option<Self> {
+        FILE.get().map(|f| Self::File(f.clone()))
+    }
+
     /// Notes one more now and returns its number within the window, or why there must be none.
     pub(crate) fn note(&self) -> Result<usize, String> {
         self.note_by(|| match self {

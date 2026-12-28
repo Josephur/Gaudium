@@ -24,8 +24,7 @@
 
 use super::*;
 
-/// Kernel of the replay recurrence (served by the step glue library).
-pub const GDNR_ELF: &str = "GAUDIUM_GDNR_ELF";
+pub use crate::engine::shared::wave_names::GDNR_ELF;
 
 /// Is the step family with these kernels built in the replay form?
 pub fn enabled(elf_hashes: &[(String, String)]) -> bool {

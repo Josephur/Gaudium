@@ -106,16 +106,7 @@ pub struct DevSampleParams {
     pub i: [i32; 8],
 }
 
-// ---- Murmur3 finaliser over Weyl-keyed position counter ----
-#[inline]
-pub fn fmix32(mut h: u32) -> u32 {
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x85EB_CA6B);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0xC2B2_AE35);
-    h ^= h >> 16;
-    h
-}
+pub use gaudium_base::digest::fmix32;
 
 #[inline]
 pub fn row_key(seed_lo: u32, seed_hi: u32, seq_pos: u32) -> u32 {
@@ -326,13 +317,37 @@ wide! {
 
 wide! {
     /// The weight `exp((l - m) / T)` of each entry, never below that of `-30`.
-    weights(logits: &[f32], m: f32, inv_t: f32) -> Vec<f32> {
-        let weight = |&l: &f32| {
+    weights(logits: &[f32], m: f32, inv_t: f32, out: &mut [f32]) {
+        for (w, &l) in out.iter_mut().zip(logits) {
             let x = (l - m) * inv_t;
-            mexp(if x < -30.0 { -30.0 } else { x })
-        };
-        logits.iter().map(weight).collect()
+            *w = mexp(if x < -30.0 { -30.0 } else { x });
+        }
     }
+}
+
+/// [`weights`] into `out`, whatever it held.
+fn weights_into(logits: &[f32], m: f32, inv_t: f32, out: &mut Vec<f32>) {
+    out.resize(logits.len(), 0.0);
+    weights(logits, m, inv_t, out);
+}
+
+/// The memory one draw needs, kept for the next one: a row has some 250,000 entries.
+#[derive(Default)]
+struct Scratch {
+    tops: Vec<i16>,
+    near: Near,
+    weights: Vec<f32>,
+    scores: Vec<f32>,
+}
+
+/// `f` with this thread's [`Scratch`]. One that is in use is not there for a call inside `f`, which
+/// gets an empty one.
+fn with_scratch<T>(f: impl FnOnce(&mut Scratch) -> T) -> T {
+    thread_local!(static SCRATCH: std::cell::Cell<Scratch> = const { std::cell::Cell::new(Scratch { tops: Vec::new(), near: Near { ids: Vec::new(), logits: Vec::new() }, weights: Vec::new(), scores: Vec::new() }) });
+    let mut scratch = SCRATCH.take();
+    let got = f(&mut scratch);
+    SCRATCH.set(scratch);
+    got
 }
 
 // TODO(rusty-bends-overhaul): the sums are those of the kernels, which add every entry of a block:
@@ -349,9 +364,13 @@ wide! {
             // entries 2k and 2k + 1 of a vector of 128 share lane k; a tail runs in plain order
             let whole = (n - start).min(BLK) / 128 * 128;
             let mut acc = [[0.0f32; NTH]; 64];
-            while let Some(at) = near.ids.get(i).map(|&id| id as usize - start).filter(|&at| at < BLK) {
-                let lane = if at < whole { at % 128 / 2 } else { (at - whole) % 64 };
-                let (l, w) = (near.logits[i], w[i]);
+            let entries = near.ids[i..].iter().zip(&near.logits[i..]).zip(&w[i..]);
+            for ((&id, &l), &w) in entries.take(BLK) {
+                let at = id as usize - start;
+                if at >= BLK {
+                    break;
+                }
+                let lane = if at < whole { at / 2 } else { at - whole } % 64;
                 for (sum, &t) in acc[lane].iter_mut().zip(tv) {
                     *sum += if l >= t { w } else { 0.0 };
                 }
@@ -369,7 +388,10 @@ wide! {
 /// phase B the weight. `near` holds every entry that reaches the lowest threshold.
 pub(crate) fn totals(n: usize, near: &Near, m: f32, inv_t: f32, tv: &[f32; NTH], phase_b: bool) -> [f32; NTH] {
     if phase_b {
-        masses(n, near, &weights(&near.logits, m, inv_t), tv)
+        with_scratch(|s| {
+            weights_into(&near.logits, m, inv_t, &mut s.weights);
+            masses(n, near, &s.weights, tv)
+        })
     } else {
         counts(&near.logits, tv)
     }
@@ -478,6 +500,14 @@ pub fn row_support(
     role: i32,
     searched: bool,
 ) -> RowSupport {
+    with_scratch(|s| {
+        let found = support_into(logits_bf16, dev, role, searched, s);
+        RowSupport { near: Near { ids: s.near.ids.clone(), logits: s.near.logits.clone() }, ..found }
+    })
+}
+
+/// [`row_support`], its tokens left in `s.near`.
+fn support_into(logits_bf16: &[u16], dev: &DevSampleParams, role: i32, searched: bool, s: &mut Scratch) -> RowSupport {
     assert!(!logits_bf16.is_empty());
     let coupled = (dev.i[3] & F_COUPLED) != 0;
     let dtrunc = (dev.i[3] & F_DTRUNC) != 0;
@@ -485,11 +515,15 @@ pub fn row_support(
     let noise = !greedy && (role == 0 || coupled);
     let trunc_active = !greedy && (role == 0 || (coupled && dtrunc));
 
-    let row = Row::new(logits_bf16);
+    let Scratch { tops, near, weights, .. } = s;
+    let row = Row::with(logits_bf16, std::mem::take(tops));
     let m = NEG.max(row.max());
     // only what is this near the largest logit can be drawn
     let window = if noise { key_ceil(m - dev.f[1]) } else { key_of(m) };
-    let mut near = row.from(val_of_key(window));
+    row.from_into(val_of_key(window), near);
+    *tops = row.into_memory();
+    // the weights of `near`, once a round has asked for them
+    weights.clear();
     let mut st = SearchState {
         max_logit: m,
         ..SearchState::default()
@@ -497,7 +531,15 @@ pub fn row_support(
     let mut tau = window;
     if searched {
         for round in 0..(2 * NIT) {
-            let of = |tv: &[f32; NTH], phase_b| totals(logits_bf16.len(), &near, m, dev.f[0], tv, phase_b);
+            let of = |tv: &[f32; NTH], phase_b: bool| {
+                if !phase_b {
+                    return counts(&near.logits, tv);
+                }
+                if weights.is_empty() {
+                    weights_into(&near.logits, m, dev.f[0], weights);
+                }
+                masses(logits_bf16.len(), near, weights, tv)
+            };
             st = search_step(round, st, dev, trunc_active, of);
             if trunc_active && st.lo > tau {
                 tau = st.lo;
@@ -505,7 +547,7 @@ pub fn row_support(
                 // number: later rounds still weigh those entries, and the final cut drops them
                 let floor = val_of_key(tau);
                 if !floor.is_nan() {
-                    near.raise(floor);
+                    near.raise_with(floor, weights);
                 }
             }
         }
@@ -521,7 +563,7 @@ pub fn row_support(
         thr,
         noise,
         state: st,
-        near,
+        near: Near::default(),
     }
 }
 
@@ -533,43 +575,76 @@ pub fn sample_row(
     seq_pos: u32,
     searched: bool,
 ) -> SampleResult {
-    let sup = row_support(logits_bf16, dev, role, searched);
-    draw(&sup.near, dev, seq_pos, sup.noise, sup.state, sup.tau_key)
+    with_scratch(|s| {
+        let sup = support_into(logits_bf16, dev, role, searched, s);
+        draw_with(&s.near, dev, seq_pos, sup.noise, sup.state, sup.tau_key, &mut s.scores)
+    })
 }
 
 wide! {
     /// What each token of a support scores in the draw at row key `rk`.
-    noisy(near: &Near, m: f32, inv_t: f32, rk: u32) -> Vec<f32> {
-        near.ids.iter().zip(&near.logits).map(|(&id, &l)| (l - m) * inv_t + gumbel(rk, id)).collect()
+    noisy(near: &Near, m: f32, inv_t: f32, rk: u32, out: &mut [f32]) {
+        for (z, (&id, &l)) in out.iter_mut().zip(near.ids.iter().zip(&near.logits)) {
+            *z = (l - m) * inv_t + gumbel(rk, id);
+        }
     }
 }
+
+wide! {
+    /// Whether an entry is above `floor`.
+    any_above(z: &[f32], floor: f32) -> bool {
+        let mut any = false;
+        for &z in z {
+            any |= z > floor;
+        }
+        any
+    }
+}
+
+/// The scores looked at together for one that matters.
+const DRAW_PART: usize = 256;
 
 /// Draws from a support, whose tokens keep the ids of the vocabulary: they key the noise, and the
 /// lowest one wins a tie.
 pub(crate) fn draw(near: &Near, dev: &DevSampleParams, seq_pos: u32, noise: bool, st: SearchState, tau: i32) -> SampleResult {
+    with_scratch(|s| draw_with(near, dev, seq_pos, noise, st, tau, &mut s.scores))
+}
+
+/// [`draw`] with memory for the scores.
+fn draw_with(near: &Near, dev: &DevSampleParams, seq_pos: u32, noise: bool, st: SearchState, tau: i32, scores: &mut Vec<f32>) -> SampleResult {
     let (m, inv_t) = (st.max_logit, dev.f[0]);
-    let scores = if noise {
-        noisy(near, m, inv_t, row_key(dev.i[1] as u32, dev.i[2] as u32, seq_pos))
+    scores.resize(near.ids.len(), 0.0);
+    if noise {
+        noisy(near, m, inv_t, row_key(dev.i[1] as u32, dev.i[2] as u32, seq_pos), scores);
     } else {
-        near.logits.iter().map(|l| (l - m) * inv_t).collect()
-    };
+        for (z, l) in scores.iter_mut().zip(&near.logits) {
+            *z = (l - m) * inv_t;
+        }
+    }
     let mut best = NEG;
     let mut bi = 0usize;
     let mut best2 = NEG;
     let mut bi2 = None;
 
-    for (&v, z) in near.ids.iter().zip(scores) {
-        let v = v as usize;
-        if z > best {
-            if best > NEG {
-                best2 = best;
-                bi2 = Some(bi);
+    // TODO(rusty-bends-overhaul): a part left out has no score above the second best, so none of its
+    // entries would change a thing.
+    for (ids, scores) in near.ids.chunks(DRAW_PART).zip(scores.chunks(DRAW_PART)) {
+        if !any_above(scores, best2) {
+            continue;
+        }
+        for (&v, &z) in ids.iter().zip(scores) {
+            let v = v as usize;
+            if z > best {
+                if best > NEG {
+                    best2 = best;
+                    bi2 = Some(bi);
+                }
+                best = z;
+                bi = v;
+            } else if z > best2 {
+                best2 = z;
+                bi2 = Some(v);
             }
-            best = z;
-            bi = v;
-        } else if z > best2 {
-            best2 = z;
-            bi2 = Some(v);
         }
     }
 

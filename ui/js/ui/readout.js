@@ -208,7 +208,7 @@ export function Readout({ mode, st, info, switchStep, rec, steps, sampling, note
     <div class="ro-bars">
       <div class="ro-bar">
         <div class=${cx('k', hbm.gbps == null && 'why')} title=${hbm.title}><span>HBM flow <b>${fmtGBs(hbm.gbps)}</b></span><span>${hbm.text}</span></div>
-        <div class="meter" title="dashed line: 2.24 TB/s, the best measured on this card"><div class="fill" style=${`width:${hbm.gbps == null ? 0 : Math.min(100, (100 * hbm.gbps) / HBM_SPEC)}%`}></div><div class="tick" style=${`left:${(100 * HBM_BEST) / HBM_SPEC}%`}></div></div>
+        <div class="meter" title="dashed line: 2.24 TB/s, the best measured on this card"><div class="fill" style=${`width:${hbm.gbps == null ? 0 : Math.min(100, hbm.share)}%`}></div><div class="tick" style=${`left:${(100 * HBM_BEST) / HBM_SPEC}%`}></div></div>
       </div>
       <div class="ro-bar">
         <div class="k" title=${(prof && prof.timing_basis) || ''}><span>one step <b>${stepMs ? `${fmt2(stepMs)} ms` : '–'}</b></span><span>${prof && prof.busy_pct != null ? `device busy ${fmt1(prof.busy_pct)}%` : ''}</span></div>

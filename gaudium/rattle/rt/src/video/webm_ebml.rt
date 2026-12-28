@@ -1,0 +1,604 @@
+//! WebM / Matroska EBML variable-length integer (`vint`) and iterative element/track/cluster
+//! demuxer (`RFC 8794`, `RFC 9559`) in `#![never_panics]` Rattle.
+#![dialect(Rust)]
+
+use super::mp4_boxes::{parse_avc_parameters, parse_hevc_parameters};
+use super::{
+    empty_info, err_info, ParamSpan, Span, VideoSample, VideoTrackInfo, CODEC_H264, CODEC_HEVC,
+    CODEC_VP9, ERR_NO_VIDEO_TRACK, ERR_SAMPLE_LIMIT_EXCEEDED, ERR_UNSUPPORTED_FORMAT,
+    ERR_WEBM_BLOCK_CUT, ERR_WEBM_BLOCK_NO_TRACK, ERR_WEBM_ENCODED_TRACK,
+    ERR_WEBM_FRAMES_BEFORE_TRACKS, ERR_WEBM_LACING, ERR_WEBM_NO_HEADER, ERR_WEBM_NO_ID,
+    ERR_WEBM_NO_SEGMENT, ERR_WEBM_NO_SIZE, ERR_WEBM_UINT_WIDE, MAX_SAMPLE_COUNT, STATUS_NEED_ROOM,
+    STATUS_OK,
+};
+
+const EBML: u32 = 0x1a45_dfa3;
+const SEGMENT: u32 = 0x1853_8067;
+const INFO: u32 = 0x1549_a966;
+const TICK_NS: u32 = 0x2a_d7b1;
+const TRACKS: u32 = 0x1654_ae6b;
+const TRACK_ENTRY: u32 = 0xae;
+const TRACK_NUMBER: u32 = 0xd7;
+const TRACK_TYPE: u32 = 0x83;
+const CODEC_ID: u32 = 0x86;
+const CODEC_PRIVATE: u32 = 0x63a2;
+const ENCODINGS: u32 = 0x6d80;
+const VIDEO: u32 = 0xe0;
+const WIDTH: u32 = 0xb0;
+const HEIGHT: u32 = 0xba;
+const CLUSTER: u32 = 0x1f43_b675;
+const CLUSTER_TIME: u32 = 0xe7;
+const SIMPLE_BLOCK: u32 = 0xa3;
+const BLOCK_GROUP: u32 = 0xa0;
+const BLOCK: u32 = 0xa1;
+const REFERENCE: u32 = 0xfb;
+const MAX_HEAD: usize = 12;
+
+#[inline(always)]
+fn is_beside(id: u32) -> bool {
+    id == CLUSTER
+        || id == INFO
+        || id == TRACKS
+        || id == 0x114d_9b74
+        || id == 0x1c53_bb6b
+        || id == 0x1941_a469
+        || id == 0x1254_c367
+}
+
+#[derive(Clone, Copy)]
+struct Vint {
+    sized: bool,
+    val: u64,
+    len: usize,
+}
+
+/// Decodes an EBML variable-length integer (`1..=8` bytes) at `file[at..end]`.
+#[inline(always)]
+fn ebml_vint(file: &[u8], at: usize, end: usize) -> Option<Vint> {
+    if end > file.len() || at >= end {
+        return None;
+    }
+    let first = file[at];
+    if first >= 0x80 {
+        return Some(Vint { sized: first != 0xFF, val: (first & 0x7F) as u64, len: 1 });
+    }
+    if first == 0 {
+        return None;
+    }
+    let len = (first.leading_zeros() as usize) + 1;
+    if len > 8 || end - at < len {
+        return None;
+    }
+    let mut v = 0u64;
+    let mut k = 0usize;
+    while k < len && at + k < file.len() {
+        v = (v << 8) | (file[at + k] as u64);
+        k += 1;
+    }
+    let mask = match len {
+        1 => 0x0000_0000_0000_007Fu64,
+        2 => 0x0000_0000_0000_3FFFu64,
+        3 => 0x0000_0000_001F_FFFFu64,
+        4 => 0x0000_0000_0FFF_FFFFu64,
+        5 => 0x0000_0007_FFFF_FFFFu64,
+        6 => 0x0000_03FF_FFFF_FFFFu64,
+        7 => 0x0001_FFFF_FFFF_FFFFu64,
+        _ => 0x00FF_FFFF_FFFF_FFFFu64,
+    };
+    let val = v & mask;
+    Some(Vint { sized: val != mask, val, len })
+}
+
+#[derive(Clone, Copy)]
+struct Element {
+    id: u32,
+    start: usize,
+    end: usize,
+    sized: bool,
+    cut: bool,
+}
+
+/// Reads one EBML element at `at` inside parent ending at `end` (`<= file.len()`).
+#[inline(always)]
+fn ebml_element(file: &[u8], at: usize, end: usize) -> Result<Element, VideoTrackInfo> {
+    if end > file.len() || at >= end {
+        return Err(err_info(ERR_WEBM_NO_ID));
+    }
+    let first = file[at];
+    if first >= 0x80 && end - at >= 2 {
+        let s0 = file[at + 1];
+        if s0 >= 0x80 {
+            let start = at + 2;
+            let sized = s0 != 0xFF;
+            let val = (s0 & 0x7F) as usize;
+            let (elem_end, cut) = if !sized {
+                (end, false)
+            } else if val > end - start {
+                (end, true)
+            } else {
+                (start + val, false)
+            };
+            return Ok(Element { id: first as u32, start, end: elem_end, sized, cut });
+        }
+    }
+    if first == 0 {
+        return Err(err_info(ERR_WEBM_NO_ID));
+    }
+    let id_len = (first.leading_zeros() as usize) + 1;
+    if id_len > 4 || end - at < id_len {
+        return Err(err_info(ERR_WEBM_NO_ID));
+    }
+    let mut id = 0u32;
+    let mut k = 0usize;
+    while k < id_len && at + k < file.len() {
+        id = (id << 8) | (file[at + k] as u32);
+        k += 1;
+    }
+    let after_id = at + id_len;
+    let Some(sz) = ebml_vint(file, after_id, end) else {
+        return Err(err_info(ERR_WEBM_NO_SIZE));
+    };
+    if sz.len > end - after_id {
+        return Err(err_info(ERR_WEBM_NO_SIZE));
+    }
+    let start = after_id + sz.len;
+    let (elem_end, cut) = if !sz.sized {
+        (end, false)
+    } else if sz.val > (end - start) as u64 {
+        (end, true)
+    } else {
+        (start + (sz.val as usize), false)
+    };
+    Ok(Element { id, start, end: elem_end, sized: sz.sized, cut })
+}
+
+fn ebml_uint(file: &[u8], start: usize, end: usize) -> Result<u64, VideoTrackInfo> {
+    if end > file.len() || start > end || end - start > 8 {
+        return Err(err_info(ERR_WEBM_UINT_WIDE));
+    }
+    let mut n = 0u64;
+    let mut i = start;
+    while i < end && i < file.len() {
+        n = (n << 8) | (file[i] as u64);
+        i += 1;
+    }
+    Ok(n)
+}
+
+#[derive(Clone, Copy)]
+struct WebmTrack {
+    number: u64,
+    codec: u8,
+    fourcc: [u8; 4],
+    width: u32,
+    height: u32,
+    nal_length_size: u8,
+    n_params: usize,
+}
+
+#[inline(always)]
+fn slice_eq(file: &[u8], start: usize, len: usize, lit: &[u8]) -> bool {
+    if len != lit.len() || start > file.len() || len > file.len() - start {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < lit.len() && start + i < file.len() {
+        if file[start + i] != lit[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn parse_webm_track(
+    file: &[u8],
+    entry: Element,
+    params_out: &mut [ParamSpan],
+) -> Result<Option<WebmTrack>, VideoTrackInfo> {
+    let mut number = 0u64;
+    let mut kind = 0u64;
+    let mut codec_id = Span { offset: 0, len: 0 };
+    let mut private = Span { offset: 0, len: 0 };
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut encoded = false;
+
+    let mut pos = entry.start;
+    while pos < entry.end {
+        let e = ebml_element(file, pos, entry.end)?;
+        if e.id == TRACK_NUMBER {
+            number = ebml_uint(file, e.start, e.end)?;
+        } else if e.id == TRACK_TYPE {
+            kind = ebml_uint(file, e.start, e.end)?;
+        } else if e.id == CODEC_ID {
+            codec_id = Span { offset: e.start, len: e.end.saturating_sub(e.start) };
+        } else if e.id == CODEC_PRIVATE {
+            private = Span { offset: e.start, len: e.end.saturating_sub(e.start) };
+        } else if e.id == ENCODINGS {
+            encoded = true;
+        } else if e.id == VIDEO {
+            let mut vpos = e.start;
+            while vpos < e.end {
+                let v = ebml_element(file, vpos, e.end)?;
+                if v.id == WIDTH {
+                    let n = ebml_uint(file, v.start, v.end)?;
+                    width = if n > u32::MAX as u64 { u32::MAX } else { n as u32 };
+                } else if v.id == HEIGHT {
+                    let n = ebml_uint(file, v.start, v.end)?;
+                    height = if n > u32::MAX as u64 { u32::MAX } else { n as u32 };
+                }
+                if v.end <= vpos {
+                    break;
+                }
+                vpos = v.end;
+            }
+        }
+        if e.end <= pos {
+            break;
+        }
+        pos = e.end;
+    }
+
+    if kind != 1 {
+        return Ok(None);
+    }
+    if encoded {
+        return Err(err_info(ERR_WEBM_ENCODED_TRACK));
+    }
+
+    // Trim trailing NUL bytes (exact match for `String::from_utf8_lossy(id).trim_end_matches('\0')`).
+    let mut trimmed_len = codec_id.len;
+    if codec_id.offset <= file.len() && trimmed_len <= file.len() - codec_id.offset {
+        while trimmed_len > 0 && trimmed_len <= file.len() - codec_id.offset && file[codec_id.offset + trimmed_len - 1] == 0 {
+            trimmed_len -= 1;
+        }
+    }
+
+    if slice_eq(file, codec_id.offset, trimmed_len, b"V_VP9") {
+        Ok(Some(WebmTrack { number, codec: CODEC_VP9, fourcc: *b"vp09", width, height, nal_length_size: 0, n_params: 0 }))
+    } else if slice_eq(file, codec_id.offset, trimmed_len, b"V_MPEG4/ISO/AVC") {
+        let (nls, n_params, _) = parse_avc_parameters(file, private.offset, private.len, params_out)?;
+        Ok(Some(WebmTrack { number, codec: CODEC_H264, fourcc: *b"avc1", width, height, nal_length_size: nls, n_params }))
+    } else if slice_eq(file, codec_id.offset, trimmed_len, b"V_MPEGH/ISO/HEVC") {
+        let (nls, n_params, _) = parse_hevc_parameters(file, private.offset, private.len, params_out)?;
+        Ok(Some(WebmTrack { number, codec: CODEC_HEVC, fourcc: *b"hvc1", width, height, nal_length_size: nls, n_params }))
+    } else {
+        let mut info = err_info(ERR_UNSUPPORTED_FORMAT);
+        info.err_span = Span { offset: codec_id.offset, len: trimmed_len };
+        Err(info)
+    }
+}
+
+/// Parses one SimpleBlock or Block element, updating `n_raw_samples` (including zero-size blocks)
+/// and writing non-zero-size samples into `samples_out[n_out]`.
+fn parse_webm_block(
+    file: &[u8],
+    start: usize,
+    end: usize,
+    track_wanted: u64,
+    cluster_time: i64,
+    forced_key: u8, // 0 = use flags bit 0x80, 1 = false, 2 = true
+    n_raw_samples: &mut usize,
+    n_out: &mut usize,
+    samples_out: &mut [VideoSample],
+) -> Result<(), VideoTrackInfo> {
+    if end > file.len() || start > end {
+        return Err(err_info(ERR_WEBM_BLOCK_NO_TRACK));
+    }
+    let Some(trk) = ebml_vint(file, start, end) else {
+        return Err(err_info(ERR_WEBM_BLOCK_NO_TRACK));
+    };
+    if !trk.sized || trk.val != track_wanted {
+        return Ok(());
+    }
+    if trk.len > end - start {
+        return Err(err_info(ERR_WEBM_BLOCK_CUT));
+    }
+    let head_at = start + trk.len;
+    if end - head_at < 3 {
+        return Err(err_info(ERR_WEBM_BLOCK_CUT));
+    }
+    let h0 = file[head_at];
+    let h1 = file[head_at + 1];
+    let h2 = file[head_at + 2];
+    if (h2 & 0x06) != 0 {
+        return Err(err_info(ERR_WEBM_LACING));
+    }
+    if *n_raw_samples >= MAX_SAMPLE_COUNT {
+        let mut info = err_info(ERR_SAMPLE_LIMIT_EXCEEDED);
+        info.err_index = (*n_raw_samples).saturating_add(1);
+        return Err(info);
+    }
+    *n_raw_samples += 1;
+    let payload_off = head_at + 3;
+    let payload_size = end - payload_off;
+    if payload_size > 0 {
+        let rel_time = i16::from_be_bytes([h0, h1]) as i64;
+        let ticks = cluster_time.saturating_add(rel_time);
+        let is_key = if forced_key == 2 {
+            1u8
+        } else if forced_key == 1 {
+            0u8
+        } else if (h2 & 0x80) != 0 {
+            1u8
+        } else {
+            0u8
+        };
+        if *n_out < samples_out.len() {
+            samples_out[*n_out] = VideoSample {
+                offset: payload_off,
+                size: payload_size,
+                dts_ticks: 0,
+                pts_ticks: ticks,
+                duration_ticks: 0,
+                is_keyframe: is_key,
+            };
+        }
+        *n_out = (*n_out).saturating_add(1);
+    }
+    Ok(())
+}
+
+/// Scales raw WebM ticks by `tick_ns / 1000` clamped to `0..=i64::MAX`, matching `webm.rs`.
+#[inline(always)]
+fn scale_ticks_us(ticks: i64, tick_ns: u64) -> i64 {
+    if ticks <= 0 {
+        return 0;
+    }
+    // `ticks > 0` and `tick_ns >= 1`: use unsigned u128 arithmetic (`u64::MAX * u64::MAX < u128::MAX`).
+    let prod = (ticks as u128).saturating_mul(tick_ns as u128);
+    let us = prod / 1000u128;
+    if us > i64::MAX as u128 { i64::MAX } else { us as i64 }
+}
+
+/// Demuxes the primary video track of a WebM / Matroska file into `params_out`, `samples_out`, and `out`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_webm_demux(
+    file: &[u8],
+    params_out: &mut [ParamSpan],
+    samples_out: &mut [VideoSample],
+    out: &mut VideoTrackInfo,
+) {
+    let head = match ebml_element(file, 0, file.len()) {
+        Ok(e) => e,
+        Err(e) => {
+            *out = e;
+            return;
+        }
+    };
+    if head.id != EBML || !head.sized {
+        *out = err_info(ERR_WEBM_NO_HEADER);
+        return;
+    }
+    let segment = match ebml_element(file, head.end, file.len()) {
+        Ok(e) => e,
+        Err(e) => {
+            *out = e;
+            return;
+        }
+    };
+    if segment.id != SEGMENT || segment.start > segment.end || segment.end > file.len() {
+        *out = err_info(ERR_WEBM_NO_SEGMENT);
+        return;
+    }
+
+    let mut tick_ns = 1_000_000u64;
+    let mut found: Option<WebmTrack> = None;
+    let mut n_raw_samples = 0usize;
+    let mut n_out = 0usize;
+
+    let mut at = segment.start;
+    let mut has_cluster = false;
+    let mut cluster_end = 0usize;
+    let mut cluster_time = 0i64;
+
+    while at < segment.end && segment.end <= file.len() {
+        if has_cluster && at >= cluster_end {
+            has_cluster = false;
+        }
+        let cur_end = if has_cluster { cluster_end } else { segment.end };
+        let mut e = match ebml_element(file, at, cur_end) {
+            Ok(el) => el,
+            Err(err) => {
+                if file.len() - at < MAX_HEAD && n_raw_samples > 0 {
+                    break;
+                }
+                *out = err;
+                return;
+            }
+        };
+        if is_beside(e.id) {
+            has_cluster = false;
+            e = match ebml_element(file, at, segment.end) {
+                Ok(el) => el,
+                Err(err) => {
+                    *out = err;
+                    return;
+                }
+            };
+        }
+        let next_at = e.end;
+        if e.id == INFO {
+            let mut ipos = e.start;
+            while ipos < e.end {
+                let iel = match ebml_element(file, ipos, e.end) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        *out = err;
+                        return;
+                    }
+                };
+                if iel.id == TICK_NS {
+                    match ebml_uint(file, iel.start, iel.end) {
+                        Ok(v) => tick_ns = if v == 0 { 1 } else { v },
+                        Err(err) => {
+                            *out = err;
+                            return;
+                        }
+                    }
+                }
+                if iel.end <= ipos {
+                    break;
+                }
+                ipos = iel.end;
+            }
+            at = next_at;
+        } else if e.id == TRACKS {
+            let mut refused: Option<VideoTrackInfo> = None;
+            let mut tpos = e.start;
+            while tpos < e.end {
+                let tel = match ebml_element(file, tpos, e.end) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        *out = err;
+                        return;
+                    }
+                };
+                if tel.id == TRACK_ENTRY && found.is_none() {
+                    match parse_webm_track(file, tel, params_out) {
+                        Ok(t) => found = t,
+                        Err(err) => {
+                            if refused.is_none() {
+                                refused = Some(err);
+                            }
+                        }
+                    }
+                }
+                if tel.end <= tpos {
+                    break;
+                }
+                tpos = tel.end;
+            }
+            if found.is_none() {
+                if let Some(err) = refused {
+                    *out = err;
+                    return;
+                }
+            }
+            at = next_at;
+        } else if e.id == CLUSTER {
+            has_cluster = true;
+            cluster_end = if e.sized { e.end } else { segment.end };
+            cluster_time = 0;
+            at = e.start;
+        } else if e.id == CLUSTER_TIME && has_cluster {
+            match ebml_uint(file, e.start, e.end) {
+                Ok(v) => cluster_time = if v > i64::MAX as u64 { i64::MAX } else { v as i64 },
+                Err(err) => {
+                    *out = err;
+                    return;
+                }
+            }
+            at = next_at;
+        } else if (e.id == SIMPLE_BLOCK || e.id == BLOCK_GROUP) && e.cut {
+            at = next_at;
+        } else if (e.id == SIMPLE_BLOCK || e.id == BLOCK_GROUP) && has_cluster {
+            let Some(trk) = found else {
+                *out = err_info(ERR_WEBM_FRAMES_BEFORE_TRACKS);
+                return;
+            };
+            if e.id == SIMPLE_BLOCK {
+                if let Err(err) = parse_webm_block(
+                    file,
+                    e.start,
+                    e.end,
+                    trk.number,
+                    cluster_time,
+                    0,
+                    &mut n_raw_samples,
+                    &mut n_out,
+                    samples_out,
+                ) {
+                    *out = err;
+                    return;
+                }
+            } else {
+                // Pass 1: validate all children and detect any ReferenceBlock.
+                let mut has_ref = false;
+                let mut bpos = e.start;
+                while bpos < e.end {
+                    let bel = match ebml_element(file, bpos, e.end) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            *out = err;
+                            return;
+                        }
+                    };
+                    if bel.id == REFERENCE {
+                        has_ref = true;
+                    }
+                    if bel.end <= bpos {
+                        break;
+                    }
+                    bpos = bel.end;
+                }
+                // Pass 2: parse every Block child with forced keyframe = !has_ref.
+                let forced_key = if has_ref { 1u8 } else { 2u8 };
+                let mut bpos = e.start;
+                while bpos < e.end {
+                    let bel = match ebml_element(file, bpos, e.end) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            *out = err;
+                            return;
+                        }
+                    };
+                    if bel.id == BLOCK {
+                        if let Err(err) = parse_webm_block(
+                            file,
+                            bel.start,
+                            bel.end,
+                            trk.number,
+                            cluster_time,
+                            forced_key,
+                            &mut n_raw_samples,
+                            &mut n_out,
+                            samples_out,
+                        ) {
+                            *out = err;
+                            return;
+                        }
+                    }
+                    if bel.end <= bpos {
+                        break;
+                    }
+                    bpos = bel.end;
+                }
+            }
+            at = next_at;
+        } else {
+            at = next_at;
+        }
+    }
+
+    let Some(trk) = found else {
+        *out = err_info(ERR_NO_VIDEO_TRACK);
+        return;
+    };
+
+    // Scale emitted sample timestamps from raw ticks to microseconds.
+    let mut k = 0usize;
+    while k < n_out && k < samples_out.len() {
+        samples_out[k].pts_ticks = scale_ticks_us(samples_out[k].pts_ticks, tick_ns);
+        k += 1;
+    }
+
+    let mut info = empty_info();
+    info.status = if trk.n_params > params_out.len() || n_out > samples_out.len() {
+        STATUS_NEED_ROOM
+    } else {
+        STATUS_OK
+    };
+    info.codec = trk.codec;
+    info.fourcc = trk.fourcc;
+    info.width = trk.width;
+    info.height = trk.height;
+    info.timescale = 1_000_000;
+    info.duration_ticks = 0;
+    info.nal_length_size = trk.nal_length_size;
+    info.orientation = 1;
+    info.n_params = trk.n_params;
+    info.n_samples = n_out;
+    *out = info;
+}

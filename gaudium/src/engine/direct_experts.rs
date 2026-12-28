@@ -151,7 +151,7 @@ impl Pass {
     pub(crate) const fn line_bytes(self) -> u64 {
         match self.rows {
             0..=4 => 0,
-            5..=8 => rows::MIRROR_BYTES,
+            5..=8 => rows::WORDS_BYTES,
             9..=64 => 512 * self.lists(),
             _ => 512 * self.lists() + group::share::tables(self.experts),
         }
@@ -174,7 +174,7 @@ impl Pass {
         out.extend([(Part::Places, 4 * self.routes * self.rows), (Part::Counts, 4 * slots * lists)]);
         if fp8 {
             out.extend([(Part::InputScales, 4 * pooled), (Part::ActivationScales, 4 * pooled)]);
-            if small && self.rows > 1 {
+            if matches!(self.rows, 2..=4) {
                 out.push((Part::Words, rows::WORDS_BYTES));
             }
         }
@@ -204,13 +204,10 @@ impl Pass {
             }
             out.push("combine".into());
         } else {
-            out.push("0_plan".into());
-            if self.line_bytes() > 0 {
-                out.push("0_duplicate".into());
-            }
-            // (the publisher of one row gathers it too)
+            // (the publisher of one row gathers it too, and above four rows a copy publishes the words of the second product)
             let gather = if self.rows > 1 { Some("gather") } else { None };
-            out.extend(gather.into_iter().chain(["W12", "swiglu", "W3", "combine"]).map(|s| format!("0_{s}")));
+            let copy = if self.line_bytes() > 0 { Some("copy") } else { None };
+            out.extend(["plan"].into_iter().chain(gather).chain(copy).chain(["W12", "swiglu", "W3", "combine"]).map(|s| format!("0_{s}")));
         }
         out
     }
@@ -225,11 +222,15 @@ impl Pass {
 }
 
 /// The steps of a pass that each of them follows, by their places in its `labels`
-/// ([`Pass::labels`]); the first follows what is before the pass. `None` for a pass of up to eight
+/// ([`Pass::labels`]); the first follows what is before the pass. `None` for a pass of up to four
 /// rows, whose steps run one after another.
 // TODO(rusty-bends-overhaul): a step follows every step whose result it reads, and a product the
 // publication of its words; the last step follows all others.
 pub(crate) fn waits(labels: &[&str]) -> Option<Vec<Vec<usize>>> {
+    if *labels.get(2)? == "0_copy" {
+        // The first product does not wait for the words of the second one.
+        return Some([&[][..], &[0], &[0], &[1], &[3], &[2, 4], &[5]].map(<[usize]>::to_vec).into());
+    }
     if !matches!(labels.first(), Some(&"group" | &"count")) {
         return None;
     }
@@ -408,7 +409,7 @@ const WIDE_SWIGLU_FP8: &str = "direct_swiglup_fp8_gaudi2.o";
 
 /// Whether the scalar of a program is the coordinate of a slot word.
 fn addresses_words(file: &str) -> bool {
-    rows::publishes(file) || pieces::published(file).is_some() || matches!(file, rows::SWIGLU_FP8 | rows::SWIGLU_ROWS_FP8 | WIDE_SWIGLU_FP8)
+    rows::publishes(file) || file == rows::COPY || pieces::published(file).is_some() || matches!(file, rows::SWIGLU_FP8 | rows::SWIGLU_ROWS_FP8 | WIDE_SWIGLU_FP8)
 }
 
 /// The slot words that a publishing program writes in a step whose rows, or the first eight of
@@ -416,6 +417,7 @@ fn addresses_words(file: &str) -> bool {
 pub(crate) fn published(file: &str, width: rows::Rows) -> Result<Option<U32Slice>> {
     Ok(match file {
         group::COPY => Some(group::SLICE),
+        rows::COPY => Some(rows::copied(width).ok_or("a copy for a step whose words one launch writes")?),
         _ if !rows::publishes(file) => None,
         _ if !rows::publishes_for(file, width) => return Err("wrong publisher width".into()),
         _ => Some(width.slice()),
@@ -550,7 +552,9 @@ mod tests {
             match s {
                 Step::Routed(t, _) => vec![(t.a(), false), (t.b(), false), (t.routes(), false), (t.c(), true)],
                 // (a copy's view starts at the cache line of its first word)
-                Step::Kernel(k, args, at) if k.file == group::COPY => vec![(args[0].buffer, false), (args[1].buffer.subspan(4 * u64::from(at[0]), 256).unwrap(), true)],
+                Step::Kernel(k, args, at) if matches!(k.file, group::COPY | rows::COPY) => {
+                    vec![(args[0].buffer, false), (args[1].buffer.subspan(4 * u64::from(at[0]), args[0].buffer.bytes()).unwrap(), true)]
+                }
                 Step::Kernel(k, args, _) => args.iter().zip(k.spec.operands).map(|(a, o)| (a.buffer, matches!(o, Operand::Output(_)))).collect(),
             }
         };
@@ -617,7 +621,7 @@ mod tests {
                 let labels = p.labels(fp8);
                 assert_eq!(steps.len(), labels.len(), "T{t} fp8={fp8}");
                 let after = waits(&labels.iter().map(String::as_str).collect::<Vec<_>>());
-                assert_eq!(after.is_some(), t > 8);
+                assert_eq!(after.is_some(), t > 4);
                 if let Some(after) = after {
                     follows_what_it_reads(&steps, &after);
                 }
@@ -646,7 +650,7 @@ mod tests {
                     Ok(from) => {
                         assert!(t <= 64 && from.len() == steps.len(), "T{t} fp8={fp8}");
                         let reads = |s: &Step| matches!(s, Step::Kernel(k, args, _) if (rows::publishes(k.file) || matches!(k.file, group::GROUP_FROM | group::GROUP56_FROM)) && args.last().unwrap().buffer == layer.rows_from.unwrap());
-                        assert_eq!(from.iter().filter(|s| reads(s)).count(), match t { 1 => 0, 5..=8 => 2, _ => 1 });
+                        assert_eq!(from.iter().filter(|s| reads(s)).count(), u64::from(t > 1) as usize);
                     }
                     Err(e) => assert!(t > 64, "T{t} fp8={fp8}: {e}"),
                 }
@@ -658,7 +662,7 @@ mod tests {
                 let own = std::mem::replace(&mut layer.own, Buffers::cut(p, !fp8, take(p.scratch(!fp8))).unwrap());
                 assert!(lower(p, &layer, storage, 76).is_err(), "T{t} fp8={fp8}");
                 layer.own = own;
-                layer.lines = if layer.lines.is_some() { None } else { Some(take(512)) };
+                layer.lines = if layer.lines.is_some() { None } else { Some(take(rows::WORDS_BYTES)) };
                 assert!(lower(p, &layer, storage, 76).is_err(), "T{t} fp8={fp8}");
             }
         }

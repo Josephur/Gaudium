@@ -39,7 +39,7 @@ use crate::engine::direct_spare::{ByWidth, LeftOut};
 use crate::engine::insight::direct::lanes::{LaneEvent, StepPlanes};
 use crate::engine::lane_reuse::{Kept, Shelves};
 use crate::engine::lane_media::Fault;
-use crate::engine::qwen3::prefix_cache::{ImageId, PrefixStats};
+use crate::engine::shared::prefix_cache::{ImageId, PrefixStats};
 use crate::engine::{direct_audio::{AudioInput, Clip}, direct_image::ImageLimits, EngineConfig, GenParams};
 use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 use g2cf_exec::arena::Span;

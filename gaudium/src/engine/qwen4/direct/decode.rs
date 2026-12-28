@@ -3,7 +3,7 @@
 mod cache;
 mod profile;
 mod speculative;
-pub(super) mod step;
+pub(in crate::engine) mod step;
 mod taps;
 use crate::engine::insight::direct::{DirectPlan, Step as TapStep, Taps, VerifiedArcs};
 use super::{
@@ -15,7 +15,7 @@ use super::{
     weights,
 };
 use crate::{
-    engine::{direct_calibrate::Calibration, direct_close::{self, Failed, Left, Teardown}, direct_experts::{reports::{self, Counters}, routes::opened}, direct_plans::{made_of, Plans}, fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
+    engine::{direct_calibrate::Calibration, direct_close::{self, Failed, Left, Teardown}, direct_experts::{reports::{self, Counters}, routes::opened}, direct_load::WeightFiles, direct_plans::{made_of, Plans}, fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
     live_report::ProfileHandle,
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
@@ -81,19 +81,7 @@ const SHARED: u64 = 48 << 20;
 const VOCAB: u64 = 248_320;
 const HIDDEN: usize = 2048;
 
-/// Reject unusable sampler settings before loading the model or starting a
-/// request. The BF16 logits readout uses the same sampler as Wave.
-pub fn validate_sampler(p: &GenParams) -> Reply<()> {
-    if !p.temperature.is_finite()
-        || p.temperature < 0.0
-        || (p.temperature > 0.0 && !p.temperature.recip().is_finite())
-        || !(0.0..=1.0).contains(&p.top_p)
-        || !(0.0..=1.0).contains(&p.min_p)
-    {
-        return Err("invalid Direct sampler temperature, top_p or min_p".into());
-    }
-    Ok(())
-}
+pub use crate::engine::shared::sampling::validate_sampler;
 
 enum Event {
     Token(i32),
@@ -178,7 +166,7 @@ struct Load {
     /// Standalone JSONL uses the live verifier with a requested prompt tile size.
     batch: Option<super::multi::batch::WidePrompt>,
     vision: Option<(VisionSpec, Site)>,
-    remote: Option<Arc<super::worker::Remote>>,
+    remote: Option<Arc<crate::engine::shared::worker_remote::Remote>>,
     taps: Option<DirectPlan>,
     prefix_slots: u64,
     /// Prompts kept on disk (`--prompt-store`), of a block verifier, and what their key says of
@@ -287,7 +275,7 @@ struct Engine {
     /// The widest draft of a block verifier (0 without a drafter or seed); `None`: the engine
     /// that reads one row a step.
     verify: Option<usize>,
-    draft: Option<crate::engine::qwen3::spec::readout::SpecInfo>,
+    draft: Option<crate::engine::shared::spec::SpecInfo>,
     max_ctx: u64,
     stats: cache::Stats,
     spec: ModelSpec,
@@ -341,13 +329,13 @@ pub fn load_with_profile(
 
 /// A JSONL command is local, but it selects firmware like a load of several
 /// lanes. Its staged profile does not request the diagnostic one-row engine.
-pub(super) enum Client {
+pub(in crate::engine) enum Client {
     Local,
-    Worker(Arc<super::worker::Remote>),
+    Worker(Arc<crate::engine::shared::worker_remote::Remote>),
     Batch(super::multi::batch::WidePrompt),
 }
 
-pub(super) fn load_with_transport(
+pub(in crate::engine) fn load_with_transport(
     cfg: &EngineConfig,
     h6: &Path,
     resume: Option<&Path>,
@@ -439,7 +427,7 @@ pub(super) fn load_with_transport(
     }
     let vision = site.as_ref().map(|(vs, _)| vs.clone());
     let ple_prefix_reserve = super::super::ple_storage::direct_prefix_reserve(cfg);
-    crate::engine::qwen4_ple::plan_direct_ple_dir(&cfg.model_dir, cfg.ple_tier, ple_prefix_reserve)?;
+    crate::engine::qwen4_ple::plan_direct_ple(cfg)?;
     crate::signals::register_direct()?;
     let (commands, rx) = mpsc::sync_channel(0);
     let (tx, started) = mpsc::sync_channel(1);
@@ -529,7 +517,7 @@ impl GenEngine for Engine {
     fn steer_patch(&self) -> Option<Arc<crate::steer::Steering>> {
         self.steer.clone()
     }
-    fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
+    fn spec_info(&self) -> Option<crate::engine::shared::spec::SpecInfo> {
         self.draft.clone()
     }
     fn max_ctx(&self) -> u64 {
@@ -538,7 +526,7 @@ impl GenEngine for Engine {
     fn hbm_bytes(&self) -> Ledger {
         self.ledger
     }
-    fn prefix_stats(&self) -> Option<crate::engine::qwen3::prefix_cache::PrefixStats> {
+    fn prefix_stats(&self) -> Option<crate::engine::shared::prefix_cache::PrefixStats> {
         *self.stats.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
@@ -563,7 +551,7 @@ impl GenEngine for Engine {
             let (max_patches, max_tokens) = self.image_limits;
             let mut left = if max_tokens == 0 { self.max_ctx } else { max_tokens.min(self.max_ctx) } as usize;
             for image in &images {
-                let n = super::worker::checked_image(vs, image, &mut left).map_err(|e| e.to_string())?;
+                let n = crate::vision::preprocess::checked_direct_image(vs, image, &mut left).map_err(|e| e.to_string())?;
                 if n != image.pixels.len() || image.n_patches() as u64 > max_patches {
                     return Err("Direct image is incomplete or exceeds the patch budget".into());
                 }
@@ -757,7 +745,7 @@ impl super::Options {
     }
 
     /// [`Self::kept_config`] and its plan, as [`speculative::Planner::plan`] gives it.
-    pub(super) fn kept_plan(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<KeptPlan> {
+    pub(in crate::engine) fn kept_plan(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<KeptPlan> {
         let (plan, prefix_slots, park_told) = PLANS.get(format!("{self:?} {profile} {spec:?} {}", made_of(cfg, &[])), || {
             // (the taps each plan runs, as its load plans them)
             let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
@@ -843,7 +831,7 @@ fn plan_total(report: &crate::engine::mem_report::MemReport) -> Reply<u64> {
 
 /// Says in the load log which engine a load got, and what it plans: the block verifier, or the
 /// one-row engine that a `diagnostic` option asks for.
-pub(super) fn note_engine(diagnostic: Option<&str>, report: &crate::engine::mem_report::MemReport) {
+pub(in crate::engine) fn note_engine(diagnostic: Option<&str>, report: &crate::engine::mem_report::MemReport) {
     eprintln!("{}", engine_line(diagnostic, report.total_bytes()));
 }
 
@@ -1026,11 +1014,11 @@ fn run(
         .as_ref()
         .map(|dir| super::prefix::Archive::open(dir, model_dir, &g, true))
         .transpose()?;
-    let store = SafetensorsStore::open(model_dir)?;
+    let files = WeightFiles::open(model_dir, [])?;
     let root = crate::json::parse_json(&std::fs::read_to_string(model_dir.join("config.json"))?)?;
     let ple = HostPle::open(
         model_dir,
-        &store,
+        &files.model,
         root.get("text_config").unwrap_or(&root),
         &[1],
         spec.n_layers,
@@ -1161,7 +1149,10 @@ fn run(
             session.total_command_pages() - session.free_command_pages(), start.elapsed().as_secs_f64()
         );
         live.set_phase("loading", "uploading Direct-SCAL weights");
-        weights::upload(&plan, token, &store, &spec, &mut session, hbm, sram, &lease, &live)?;
+        files.unchanged()?;
+        weights::upload(&plan, token, &files.model, &spec, &mut session, hbm, sram, &lease, &live)?;
+        // (every weight is on the card, and the lookup table has file handles of its own)
+        drop(files);
         // Match the Synapse control's logical byte estimate. This includes
         // SRAM hits and is not a hardware HBM counter.
         live.prime_launch(readout::step_key(1, false), || {
@@ -1560,7 +1551,7 @@ pub(crate) fn add_tower(dir: &Path) {
 /// table, without a tensor.
 #[cfg(test)]
 pub(crate) fn fp8_request(dir: &Path) -> EngineConfig {
-    use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+    use crate::engine::shared::spec::{SpecConfig, SpecMethod};
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("config.json"), crate::engine::qwen4::tests::SPEC_35B_JSON).unwrap();
     let act = dir.join("act.txt");
@@ -1736,7 +1727,7 @@ fn fp8_formats_resolve_before_the_card() {
 #[test]
 #[ignore = "needs GAUDIUM_QWEN4_DIR, GAUDIUM_DFLASH2_DIR and the model's FP8 table and cache"]
 fn fp8_weights_pack_from_the_converter_cache() -> Result<()> {
-    use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+    use crate::engine::shared::spec::{SpecConfig, SpecMethod};
     let var = |k: &str| std::env::var(k).map(PathBuf::from).map_err(|e| format!("{k}: {e}"));
     let model = var("GAUDIUM_QWEN4_DIR")?;
     let mut cfg = EngineConfig::new(model.clone(), PathBuf::new());

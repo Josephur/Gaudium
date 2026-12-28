@@ -1,0 +1,501 @@
+//! What a panic in Rattle does to a server and its Direct worker, each in a process of its own (`rattle-trial`).
+//!
+//! The server is the real one from its accept loop to its exit code, and so are the worker's client, its process, its
+//! protocol and its end. Only the card is made up: the worker opens a file that is named like one, which the guard
+//! takes for one, and its close takes as long as the case says. Nothing here opens a card.
+use super::*;
+use crate::engine::direct_batch_worker::{self as batch, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Environment, Features, LaneServer, Stepped, WorkerProfile};
+use crate::engine::direct_batch_pick::HostRows;
+use crate::engine::direct_close::{Left, Teardown};
+use crate::engine::mem_report::MemReport;
+use crate::engine::EngineConfig;
+use crate::panic_guard::{self, EXIT_CODE, EXIT_NOT_IN_ORDER};
+use gaudium_base::both::{self, Part};
+use crate::engine::multi_card::describe::{LaneStepSlice, TileArgs};
+use crate::engine::multi_card::pci::parse_pci_list;
+use crate::engine::multi_card::transport::{CardSpan, SingleCardTransport, TransportKind};
+use crate::engine::multi_card::worker::{read_open_spec, serve_card_worker, CardCluster, CardStageBackend, WorkerHandle, WorkerOpenSpec, CACHE_FMT_DEFAULT};
+use std::os::fd::AsFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::process::{Child, Command, Stdio};
+
+const SERVER: &str = "--panic-test-server";
+const WORKER: &str = "--panic-test-worker";
+/// One of the workers of several cards: it finds its server by a socket in the folder.
+const CARD_WORKER: &str = "--panic-test-card-worker";
+/// The case: where it panics, `--stop-limit` in seconds, what the close of the card takes in milliseconds, a folder.
+const CASE: &str = "GAUDIUM_TEST_PANIC_SERVER";
+
+const PROFILE: WorkerProfile = WorkerProfile {
+    version: u64::from_le_bytes(*b"PANICTS1"),
+    worker_arg: WORKER,
+    long_name: "Panic test",
+    short_name: "PT",
+    environment: Environment::Inherited,
+    dense_conversion: false,
+    predicted_position: false,
+};
+
+struct Case {
+    how: String,
+    limit: u64,
+    drain: Duration,
+    dir: PathBuf,
+}
+
+impl Case {
+    fn of_process() -> Self {
+        let case = std::env::var(CASE).unwrap();
+        let [how, limit, drain, dir] = case.splitn(4, ' ').collect::<Vec<_>>()[..] else { panic!("{case}") };
+        Self { how: how.into(), limit: limit.parse().unwrap(), drain: Duration::from_millis(drain.parse().unwrap()), dir: dir.into() }
+    }
+}
+
+/// The processes of these tests begin here, ahead of the test program's own `main`.
+pub(crate) fn peer(arg: &str) {
+    let code = match arg {
+        SERVER => server(),
+        WORKER => {
+            panic_guard::install().unwrap();
+            crate::engine::run_direct_worker(|| batch::serve_worker::<MadeUp>(PROFILE))
+        }
+        CARD_WORKER => {
+            panic_guard::install().unwrap();
+            crate::signals::install();
+            card_worker().map_or(2, |()| 0)
+        }
+        // the program's own workers, as `main` starts them
+        _ if std::env::var_os(CASE).is_some() => {
+            panic_guard::install().unwrap();
+            both::panic_in(Part::Json);
+            match crate::engine::serve_direct_worker(arg) {
+                Some(code) => code,
+                None => return,
+            }
+        }
+        _ => return,
+    };
+    std::process::exit(code)
+}
+
+/// The worker's lanes on the made-up card.
+struct MadeUp {
+    card: std::fs::File,
+    case: Case,
+    out: Vec<i32>,
+}
+
+impl LaneServer for MadeUp {
+    fn hbm_bytes(&self) -> [u64; 5] {
+        report().totals()
+    }
+    fn clear_all(&mut self) {
+        self.out.clear();
+    }
+    fn step_lanes(&mut self, _: Vec<BatchLaneAdmit>, cancels: &[usize], _: HostRows<'_>) -> Stepped {
+        thread::sleep(Duration::from_millis(20));
+        if !cancels.is_empty() {
+            let end = GenReport { stopped_by_cancel: true, generated_tokens: self.out.clone(), method: "made up".into(), ..Default::default() };
+            return Ok(BatchLaneStepResult { dones: vec![(0, end)], ..Default::default() });
+        }
+        self.out.push(1);
+        Ok(BatchLaneStepResult { tokens: vec![(0, 1)], ..Default::default() })
+    }
+}
+
+impl BatchLaneServer for MadeUp {
+    fn open_with_parent(_: &EngineConfig, _: &Path, _: u32, _: Option<u32>) -> Result<Self, String> {
+        let case = Case::of_process();
+        gaudium_base::before_a_card()?;
+        let card = std::fs::File::open(case.dir.join("accel/accel0")).unwrap();
+        if case.how.starts_with("worker") {
+            let how = case.how.clone();
+            let freed = case.dir.join("freed");
+            thread::spawn(move || {
+                if how == "worker-child" {
+                    let _ = Command::new("sh").args(["-c", "until [ -e \"$0\" ]; do sleep 0.02; done"]).arg(freed).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+                }
+                thread::sleep(Duration::from_millis(300));
+                gaudium_base::trial_panic(5);
+            });
+        }
+        Ok(Self { card, case, out: Vec::new() })
+    }
+    fn close(self, left: Left) -> Result<(), String> {
+        assert_eq!(left, Left::Whole);
+        thread::sleep(self.case.drain);
+        std::fs::write(self.case.dir.join("drained"), "").unwrap();
+        drop(self.card);
+        Ok(())
+    }
+}
+
+impl CardStageBackend for MadeUp {
+    fn hbm_used_bytes(&self) -> u64 {
+        5
+    }
+    fn rx_span(&self, _: u32) -> Result<CardSpan, String> {
+        Err("no stream".into())
+    }
+    fn tx_span(&self, _: u32) -> Result<CardSpan, String> {
+        Err("no stream".into())
+    }
+    fn exec_step(&mut self, _: &[i32], _: &[LaneStepSlice], _: bool) -> Result<Vec<i32>, String> {
+        Err("no step".into())
+    }
+    fn exec_tile(&mut self, _: &[i32], _: TileArgs) -> Result<Option<i32>, String> {
+        Err("no tile".into())
+    }
+    fn reset_lane(&mut self, _: usize) -> Result<(), String> {
+        Ok(())
+    }
+    fn rollback_lane(&mut self, _: usize, _: u64) -> Result<(), String> {
+        Ok(())
+    }
+    fn drain_and_close(&mut self) -> Result<(), String> {
+        thread::sleep(self.case.drain);
+        std::fs::write(self.case.dir.join("drained"), "").map_err(|e| e.to_string())
+    }
+}
+
+/// The loop of a worker of several cards, on the made-up card.
+fn card_worker() -> Result<(), String> {
+    gaudium_base::before_a_card()?;
+    let case = Case::of_process();
+    let mut sock = UnixStream::connect(case.dir.join("sock")).unwrap();
+    let open = read_open_spec(&mut sock).unwrap();
+    let card = std::fs::File::open(case.dir.join("accel/accel0")).unwrap();
+    serve_card_worker(&mut sock, &open, "test", MadeUp { card, case, out: Vec::new() }, SingleCardTransport::new())
+}
+
+/// Starts such a worker as `spawn_live_cluster` does: it is this server's before it has connected.
+fn cluster(case: &Case) -> CardCluster {
+    let listener = UnixListener::bind(case.dir.join("sock")).unwrap();
+    let child = Command::new(std::env::current_exe().unwrap()).arg(CARD_WORKER).stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+    crate::engine::direct_left::started(child.id(), listener.as_fd());
+    let (sock, _) = listener.accept().unwrap();
+    crate::engine::direct_left::connected(child.id(), sock.as_fd());
+    let spec = WorkerOpenSpec {
+        rank: 0,
+        world_size: 1,
+        pci: parse_pci_list("01:00.0").unwrap().remove(0),
+        accel_index: 0,
+        module_id: None,
+        block_start: 0,
+        block_end: 1,
+        has_embedding: true,
+        has_vision: false,
+        has_final_head: true,
+        has_drafter: false,
+        max_ctx: 4096,
+        lanes: 1,
+        max_step_rows: 1,
+        tile_rows: 16,
+        border_token_bytes: 4096,
+        planned_hbm_bytes: 5,
+        transport_kind: TransportKind::SingleCard,
+        allow_network_firmware: false,
+        ring_slots: 2,
+        max_slot_bytes: 1 << 20,
+        kv_format_tag: CACHE_FMT_DEFAULT,
+        indexer_format_tag: CACHE_FMT_DEFAULT,
+        vision_max_patches: 0,
+        model_dir: case.dir.clone(),
+        kernels_dir: "k".into(),
+    };
+    CardCluster::start_with(vec![(spec, sock, WorkerHandle::Process(child))], Vec::new(), Teardown::default(), Duration::from_secs(20)).unwrap()
+}
+
+fn report() -> MemReport {
+    let mut r = MemReport::new();
+    r.add(crate::verified::HbmCat::CatOther, "test", "made up", 5);
+    r
+}
+
+fn engine(profile: WorkerProfile, model: &Path, teardown: &Teardown) -> Result<Box<dyn GenEngine>, String> {
+    let mut cfg = EngineConfig::new(model.to_path_buf(), "k".into());
+    cfg.teardown_err = Some(teardown.clone());
+    let mut spec = crate::engine::gemma4::tests::e2b();
+    spec.vocab = 4;
+    let h6 = model.join("h6");
+    batch::start_featured(profile, &cfg, &h6, Features::default(), None, |_, _| Ok((spec, report(), 5)))
+}
+
+/// Panics on a thread of its own while it has what `with` gives.
+fn parks<T>(with: impl FnOnce() -> T + Send + 'static) {
+    thread::spawn(move || {
+        let _held = with();
+        gaudium_base::trial_panic(0);
+    });
+}
+
+fn server() -> i32 {
+    let case = Case::of_process();
+    let how = case.how.as_str();
+    crate::engine::direct_left::set_stop_limit(Duration::from_secs(case.limit));
+    // (as for `--stop-limit`)
+    assert_eq!(panic_guard::limit(), Duration::from_secs(case.limit) + crate::engine::direct_left::BEHIND_STOP);
+    crate::signals::install();
+    panic_guard::install().unwrap();
+    if how == "old-limit" {
+        // the guard's limit as it was: shorter than the drain
+        panic_guard::set_limit(Duration::from_secs(1));
+    }
+    if std::fs::exists(case.dir.join("count")).unwrap() {
+        crate::engine::direct_restarts::keep_in(&case.dir.join("count"), 1);
+    }
+    let mut h = harness();
+    Arc::get_mut(&mut h.state).unwrap().comparison = Some(direct::Comparison::WaveSteps);
+    let teardown = Teardown::default();
+    if how == "load" {
+        // the real worker of Gemma 4 panics while it reads the model's description, ahead of its grant
+        let start = Instant::now();
+        let real = WorkerProfile { environment: Environment::Inherited, ..crate::engine::gemma4::direct::worker::PROFILE };
+        let e = engine(real, &case.dir, &teardown).err().unwrap();
+        eprintln!("LOAD {} s: {e}; {:?}", start.elapsed().as_secs(), teardown.lock().unwrap());
+        return 0;
+    }
+    // (its owner never closes it: a server that is parked in a lock does not get there either)
+    let _cluster = (how == "cluster").then(|| std::mem::ManuallyDrop::new(cluster(&case)));
+    if how != "cluster" {
+        let made_up = engine(PROFILE, &case.dir, &teardown).unwrap();
+        h.state.slot.lock().unwrap().engine = Some(made_up);
+    }
+    let state = Arc::clone(&h.state);
+    match how {
+        // as a request does while it reads its body
+        "request" | "old-limit" => parks(move || std::mem::forget(state.fault_exit.answering())),
+        // another request has the card at that time
+        "busy" => {
+            let (runs, is) = std::sync::mpsc::channel();
+            let other = Arc::clone(&state);
+            thread::spawn(move || {
+                let _op = other.card_op.lock().unwrap();
+                let mut engine = other.slot.lock().unwrap().engine.take().unwrap();
+                let ends = crate::signals::term_flag();
+                let mut n = 0;
+                let r = engine.generate_cancellable(&[1, 2], &crate::engine::GenParams { max_new: 1000, ..Default::default() }, Some(ends), &mut |_| {
+                    n += 1;
+                    if n == 3 {
+                        runs.send(()).unwrap();
+                    }
+                });
+                eprintln!("CUT {:?}", r.map(|r| (r.stopped_by_cancel, r.generated_tokens.len() >= 3)));
+                other.slot.lock().unwrap().engine = Some(engine);
+            });
+            is.recv().unwrap();
+            parks(|| ());
+        }
+        // the parked thread has a lock that the way out needs, so nobody asks the worker to close
+        "lock" | "helper" | "cluster" => {
+            if how == "helper" {
+                // as the waiter of the card's queue: it ends with the server, and the server must not wait for it
+                let waiter = Command::new("sleep").arg("600").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+                panic_guard::started_a_helper(waiter.id());
+                eprintln!("HELPER {}", waiter.id());
+            }
+            let (has, is) = std::sync::mpsc::channel();
+            parks(move || {
+                let op = state.card_op.lock().unwrap();
+                std::mem::forget(op);
+                has.send(()).unwrap();
+            });
+            is.recv().unwrap();
+        }
+        "main" => {
+            gaudium_base::trial_panic(0);
+        }
+        // the worker panics with the card open; the server is asked to stop later, by the test
+        "worker" | "worker-child" => eprintln!("OPEN"),
+        _ => panic!("{how}"),
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    super::super::accept_requests(&h.state, &listener);
+    let served = super::super::shut_down(&h.state, &listener, None);
+    eprintln!("CLOSED {served:?} {:?}", teardown.lock().unwrap());
+    super::super::fault_exit::end_code(served.is_err())
+}
+
+struct Run {
+    child: Child,
+    dir: PathBuf,
+    start: Instant,
+}
+
+impl Run {
+    fn new(how: &str, limit: u64, drain_ms: u64, count: Option<&Path>) -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("gaudium-panic-server-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(dir.join("accel")).unwrap();
+        for file in ["accel/accel0", "h6"] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"gemma4"}"#).unwrap();
+        if let Some(c) = count {
+            std::os::unix::fs::symlink(c, dir.join("count")).unwrap();
+        }
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg(SERVER)
+            // (no grant, no queue and no profile of this machine)
+            .env_clear()
+            .env("GAUDIUM_RATTLE", "rattle")
+            .env(CASE, format!("{how} {limit} {drain_ms} {}", dir.display()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(dir.join("err")).unwrap())
+            .spawn()
+            .unwrap();
+        Self { child, dir, start: Instant::now() }
+    }
+
+    fn err(&self) -> String {
+        std::fs::read_to_string(self.dir.join("err")).unwrap()
+    }
+
+    fn until(&mut self, what: impl Fn(&Self) -> bool) {
+        while !what(self) {
+            assert!(self.child.try_wait().unwrap().is_none() && self.start.elapsed() < Duration::from_secs(40), "{}", self.err());
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Its code, what it wrote, whether its worker closed the card, and how long it took.
+    fn end(mut self) -> (Option<i32>, String, bool, Duration) {
+        while self.child.try_wait().unwrap().is_none() {
+            if self.start.elapsed() > Duration::from_secs(60) {
+                // (no card is there: the test ends its own process)
+                self.child.kill().unwrap();
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let took = self.start.elapsed();
+        let all = (self.child.wait().unwrap().code(), self.err(), self.dir.join("drained").exists(), took);
+        std::fs::remove_dir_all(&self.dir).unwrap();
+        all
+    }
+}
+
+fn counting(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gaudium-panic-count-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
+/// The server waits for the whole drain, up to `--stop-limit`, and the guard for the server.
+#[test]
+fn a_slow_drain_behind_a_panic_is_in_order() {
+    let count = counting("drain");
+    thread::scope(|s| {
+        for (how, words) in [("request", ""), ("busy", "CUT Ok((true, true))")] {
+            let dir = count.join(how);
+            std::fs::create_dir(&dir).unwrap();
+            s.spawn(move || {
+                let (code, err, drained, took) = Run::new(how, 20, 4000, Some(&dir)).end();
+                assert!(code == Some(EXIT_CODE) && drained && took >= Duration::from_secs(4), "{how}: {code:?} {took:?} {err}");
+                assert!(err.contains("CLOSED Ok(()) None") && err.contains("went well") && err.contains(words), "{how}: {err}");
+            });
+        }
+        // the limit the guard had before cannot tell a slow drain from one that hangs
+        s.spawn(|| {
+            let (code, err, drained, _) = Run::new("old-limit", 20, 4000, None).end();
+            assert!(code == Some(EXIT_NOT_IN_ORDER) && drained && err.contains("did not end in time"), "{code:?} {err}");
+        });
+    });
+    std::fs::remove_dir_all(count).unwrap();
+}
+
+/// Whatever keeps the server from closing its worker in time, the worker drains to its end, is never killed, and the
+/// server is there until then. Neither waits for the other for good.
+#[test]
+fn a_worker_always_drains_and_the_server_ends_behind_it() {
+    thread::scope(|s| {
+        for (how, limit, drain, words) in [
+            ("request", 5, 13_000, "at the end of the longest stop"),
+            ("lock", 5, 1500, "the stop took longer than 5 s"),
+            ("helper", 5, 1500, "HELPER"),
+            // the worker of several cards, whose connection came after its start
+            ("cluster", 5, 1500, "the stop took longer than 5 s"),
+            ("main", 60, 1500, "the parked thread is the program's first"),
+        ] {
+            s.spawn(move || {
+                let (code, err, drained, took) = Run::new(how, limit, drain, None).end();
+                assert!(code == Some(EXIT_NOT_IN_ORDER) && drained && err.contains(words), "{how}: {code:?} drained {drained} {took:?} {err}");
+                assert!(took < Duration::from_secs(30), "{how}: {took:?} {err}");
+                if let Some(helper) = err.split_once("HELPER ").map(|(_, l)| l.lines().next().unwrap()) {
+                    assert!(!Path::new(&format!("/proc/{helper}")).exists(), "the helper is still there");
+                }
+            });
+        }
+    });
+}
+
+/// A worker that panics never takes its server with it, and drains the card that it has. One with a child of its own
+/// stays until that child has ended, and the server waits for it.
+#[test]
+fn a_panic_in_a_worker_ends_that_worker_in_order() {
+    thread::scope(|s| {
+        for (how, code) in [("worker", EXIT_CODE), ("worker-child", EXIT_NOT_IN_ORDER)] {
+            s.spawn(move || {
+                let mut run = Run::new(how, 20, 1500, None);
+                run.until(|r| r.dir.join("drained").exists());
+                if how == "worker-child" {
+                    run.until(|r| r.err().contains("a child process is still there"));
+                }
+                assert!(run.child.try_wait().unwrap().is_none(), "the server ended with its worker: {}", run.err());
+                assert!(crate::signals::stop_child(&run.child));
+                if how == "worker-child" {
+                    thread::sleep(Duration::from_secs(1));
+                    assert!(run.child.try_wait().unwrap().is_none(), "the server did not wait: {}", run.err());
+                    std::fs::write(run.dir.join("freed"), "").unwrap();
+                }
+                let (ended, err, ..) = run.end();
+                // (the server has no panic: its own code says that a worker did not close as it should)
+                assert_eq!(ended, Some(1), "{how}: {err}");
+                assert!(err.contains(&format!("exit=Ok(Some(ExitStatus(unix_wait_status({}))))", code << 8)), "{how}: {err}");
+            });
+        }
+        // the program's own worker, ahead of its grant: the load fails at once and says so
+        s.spawn(|| {
+            let (code, err, _, took) = Run::new("load", 20, 0, None).end();
+            assert!(code == Some(0) && err.contains("a worker that has taken no card ends at once"), "{code:?} {err}");
+            assert!(err.contains("LOAD ") && took < Duration::from_secs(15), "{took:?} {err}");
+            assert!(err.contains(&format!("unix_wait_status({})", EXIT_NOT_IN_ORDER << 8)), "{err}");
+        });
+    });
+}
+
+/// Only a start that is counted on disk may follow a panic by itself, and not a third one within the window.
+#[test]
+fn a_server_is_started_again_behind_a_panic_only_while_that_is_counted() {
+    let count = counting("restarts");
+    for (kept, code, words) in [
+        (false, EXIT_NOT_IN_ORDER, "nothing counts how often"),
+        (true, EXIT_CODE, "restart 1 of at most 2"),
+        (true, EXIT_CODE, "restart 2 of at most 2"),
+        (true, EXIT_NOT_IN_ORDER, "2 times within 30 minutes"),
+    ] {
+        let (ended, err, drained, _) = Run::new("request", 20, 0, kept.then_some(&count)).end();
+        assert!(ended == Some(code) && drained && err.contains(words), "{ended:?} {err}");
+        assert_eq!(err.contains("NOT TO BE STARTED AGAIN"), code != EXIT_CODE, "{err}");
+    }
+    std::fs::remove_dir_all(count).unwrap();
+}
+
+/// The guard's limit is behind every end that the server gives itself, whatever `--stop-limit` says.
+#[test]
+fn the_guard_waits_longer_than_the_server() {
+    use crate::engine::direct_left::{BEHIND_STOP, STOP};
+    assert_eq!(panic_guard::LIMIT, STOP + BEHIND_STOP);
+    assert!(BEHIND_STOP >= super::super::fault_exit::TAIL + Duration::from_secs(10));
+}
+
+/// A service manager starts no server again that did not end in order.
+#[test]
+fn the_packaged_service_stays_down_behind_a_way_out_that_failed() {
+    let unit = include_str!("../../../packaging/linux/gaudium.service");
+    let set = |key: &str| unit.lines().filter_map(|l| l.strip_prefix(key)?.strip_prefix('=')).collect::<Vec<_>>();
+    assert_eq!(set("Restart"), ["on-failure"]);
+    assert_eq!(set("RestartPreventExitStatus"), [EXIT_NOT_IN_ORDER.to_string()]);
+}

@@ -1,0 +1,596 @@
+//! A single tiled window can ask the owner for a contiguous run before evicting anything.
+//! A split sequence must release partial programs before retrying. Code reservations
+//! are checked before transfer and installed kernels stay in the session bank.
+
+use super::decode_cache::MIN_FREE_CMD_PAGES_FOR_COMPILE;
+use crate::engine::direct_refusal::CODE_WINDOW_REFUSALS;
+use crate::engine::multi_card::{program_cache::ensure_idle_for_eviction, sram_guard::SramFlightGuard};
+use g2cf_exec::packets::PacketError;
+use std::error::Error;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReclaimMode {
+    /// Incremental LRU eviction targeting at least `usize` total free command pages.
+    Incremental(usize),
+    /// Last-resort idle flush of every unpinned, non-spared cache entry to coalesce
+    /// fragmented shared HBM command pages into one contiguous run.
+    Full,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Admission {
+    Single,
+    Conservative,
+}
+
+#[derive(Debug)]
+pub(super) enum PrepareError {
+    /// Discovery only. No kernels staged, routes taken or programs prepared by this attempt.
+    Multi,
+    Full(String),
+    Failed(String),
+}
+
+impl From<String> for PrepareError {
+    fn from(message: String) -> Self {
+        // KernelBank adds the file only at stage_kernel, after ELF authentication.
+        // TODO(rusty-bends-overhaul): only an exact pre-upload code reservation refusal permits reclaim. Never retry an upload or readback failure.
+        if message.strip_prefix("stage kernel ").and_then(|m| m.split_once(": "))
+            .is_some_and(|(file, why)| file.ends_with(".o") && CODE_WINDOW_REFUSALS.contains(&why))
+        {
+            Self::Full(message)
+        } else {
+            Self::Failed(message)
+        }
+    }
+}
+
+impl From<&str> for PrepareError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_owned())
+    }
+}
+
+impl PrepareError {
+    /// Older multi-program compilers return a contextual string after releasing
+    /// partial DAGs. This conversion is never used for single-window binders.
+    // TODO(rusty-bends-overhaul): a released sequence can retry only the final SDK space error, never an arbitrary validation failure.
+    pub(super) fn released(message: String) -> Self {
+        let cause = message.rsplit_once(": ").map_or(message.as_str(), |(_, cause)| cause);
+        if !message.starts_with("stage kernel ") && cause == PacketError::CommandSpace.to_string() {
+            Self::Full(message)
+        } else {
+            Self::from(message)
+        }
+    }
+
+    // The SDK checks top-page ownership before transferring any kernel bytes.
+    // TODO(rusty-bends-overhaul): only the exact pre-upload collision permits idle reclaim.
+    pub(super) fn kernel(file: &str, reason: &str) -> Self {
+        let message = format!("stage kernel {file}: {reason}");
+        if reason == "shared HBM top pages occupied by active prepared DAGs" {
+            Self::Full(message)
+        } else {
+            Self::Failed(message)
+        }
+    }
+
+    pub(super) fn message(self) -> String {
+        match self {
+            Self::Multi => "expected one plain program".into(),
+            Self::Failed(message) | Self::Full(message) => message,
+        }
+    }
+}
+
+impl Admission {
+    // TODO(rusty-bends-overhaul): discovery declines a split plan before the first owned allocation.
+    pub(super) fn check(self, single_plain: bool) -> Result<(), PrepareError> {
+        if self == Self::Single && !single_plain {
+            return Err(PrepareError::Multi);
+        }
+        Ok(())
+    }
+
+    /// Only a refusal from the owner after a successful bind authorizes reclamation.
+    // TODO(rusty-bends-overhaul): a binder error, even one of the same type, never permits a retry.
+    pub(super) fn refused(self, bound: bool, error: Box<dyn Error>, context: &str) -> PrepareError {
+        let message = format!("{context}: {error}");
+        if bound && error.downcast_ref() == Some(&PacketError::CommandSpace) {
+            PrepareError::Full(message)
+        } else {
+            PrepareError::Failed(message)
+        }
+    }
+}
+
+/// A fragmented pool can refuse a program even above the usual watermark.
+// TODO(rusty-bends-overhaul): a retry requires an idle guard and a strict increase in free pages.
+fn target(free: usize) -> Result<usize, String> {
+    Ok(free
+        .checked_add(1)
+        .ok_or("command page count overflow")?
+        .max(MIN_FREE_CMD_PAGES_FOR_COMPILE))
+}
+
+/// The only repeatable operation here is a fresh bind and prepare. Launch, publication and
+/// state changes are outside this function. A second refusal is final.
+// TODO(rusty-bends-overhaul): only one bound command-space refusal can lead to one further prepare.
+#[cfg(test)]
+pub(super) fn try_single<S, T>(
+    session: &mut S,
+    guard: impl Fn(&S) -> &SramFlightGuard,
+    free: impl Fn(&S) -> usize,
+    mut prepare: impl FnMut(&mut S) -> Result<T, PrepareError>,
+    reclaim: impl FnOnce(&mut S, usize) -> Result<(), String>,
+) -> Result<Option<T>, String> {
+    let mut once = Some(reclaim);
+    try_single_or_flush(session, guard, free, &mut prepare, |s, mode| match mode {
+        ReclaimMode::Incremental(goal) => {
+            if let Some(f) = once.take() {
+                f(s, goal)?;
+            }
+            Ok(true)
+        }
+        ReclaimMode::Full => Ok(false),
+    })
+}
+
+/// Tries a single-window (or atomic multi-chunk) prepare without evicting resident caches first;
+/// on a code-window or bound owner command refusal, escalates once to incremental LRU reclaim
+/// and—if shared HBM command pages remain too fragmented to offer one contiguous run—escalates
+/// once more to an idle full unpinned cache flush before a final prepare attempt.
+///
+/// Any binder/validation error (`PrepareError::Failed`) or split-plan discovery refusal
+/// (`PrepareError::Multi`) returns immediately without touching any cache.
+// TODO(rusty-bends-overhaul): only a pre-upload code refusal or recoverable command-space or pre-upload code collision escalates from
+// zero-eviction probe -> incremental reclaim -> idle full unpinned cache flush, with at most
+// three binds and a strict free-page increase required before every retry.
+pub(super) fn try_single_or_flush<S, T>(
+    session: &mut S,
+    guard: impl Fn(&S) -> &SramFlightGuard,
+    free: impl Fn(&S) -> usize,
+    mut prepare: impl FnMut(&mut S) -> Result<T, PrepareError>,
+    mut reclaim: impl FnMut(&mut S, ReclaimMode) -> Result<bool, String>,
+) -> Result<Option<T>, String> {
+    ensure_idle_for_eviction(guard(session))?;
+    let mut refusal = match prepare(session) {
+        Ok(program) => return Ok(Some(program)),
+        Err(PrepareError::Multi) => return Ok(None),
+        Err(PrepareError::Failed(e)) => return Err(e),
+        Err(PrepareError::Full(e)) => e,
+    };
+    ensure_idle_for_eviction(guard(session))?;
+    let before = free(session);
+    let _ = reclaim(session, ReclaimMode::Incremental(target(before)?))?;
+    if free(session) > before {
+        ensure_idle_for_eviction(guard(session))?;
+        match prepare(session) {
+            Ok(program) => return Ok(Some(program)),
+            Err(PrepareError::Multi) => return Ok(None),
+            Err(PrepareError::Failed(e)) => return Err(e),
+            Err(PrepareError::Full(e)) => refusal = e,
+        }
+    }
+    ensure_idle_for_eviction(guard(session))?;
+    let before_flush = free(session);
+    if !reclaim(session, ReclaimMode::Full)? || free(session) <= before_flush {
+        return Err(refusal);
+    }
+    ensure_idle_for_eviction(guard(session))?;
+    prepare(session).map(Some).map_err(PrepareError::message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::multi_card::program_cache::PreparedProgramCache;
+
+    #[derive(Default)]
+    struct Pool {
+        guard: SramFlightGuard,
+        runs: Vec<usize>,
+        binds: usize,
+    }
+
+    impl Pool {
+        fn new(runs: &[usize]) -> Self {
+            Self {
+                runs: runs.to_vec(),
+                ..Self::default()
+            }
+        }
+
+        fn free(&self) -> usize {
+            self.runs.iter().sum()
+        }
+
+        fn prepare(&mut self, pages: usize) -> Result<usize, PrepareError> {
+            self.binds += 1;
+            let Some(run) = self.runs.iter_mut().find(|run| **run >= pages) else {
+                return Err(Admission::Single.refused(true, Box::new(PacketError::CommandSpace), "owner"));
+            };
+            *run -= pages;
+            Ok(pages)
+        }
+
+        fn acquire(
+            &mut self,
+            pages: usize,
+            reclaim: impl FnOnce(&mut Self, usize) -> Result<(), String>,
+        ) -> Result<usize, String> {
+            try_single(self, |s| &s.guard, Self::free, |s| s.prepare(pages), reclaim)?
+                .ok_or("unexpected split plan".into())
+        }
+    }
+
+    #[test]
+    fn code_window_at_the_top_survives_lower_page_reclaim_and_needs_an_idle_flush() {
+        for reason in CODE_WINDOW_REFUSALS {
+            let mut pool = Pool::new(&[27, 0]);
+            let mut modes = Vec::new();
+            let staged = try_single_or_flush(
+                &mut pool,
+                |s| &s.guard,
+                Pool::free,
+                |s| {
+                    s.binds += 1;
+                    if s.runs[1] < 16 {
+                        return Err(format!("stage kernel dsa_idx_pack2_gaudi2.o: {reason}").into());
+                    }
+                    Ok(())
+                },
+                |s, mode| {
+                    modes.push(mode);
+                    match mode {
+                        ReclaimMode::Incremental(goal) => s.runs[0] = goal,
+                        ReclaimMode::Full => s.runs[1] = 16,
+                    }
+                    Ok(true)
+                },
+            );
+            assert_eq!(staged, Ok(Some(())));
+            assert_eq!(pool.binds, 3);
+            assert_eq!(modes, [ReclaimMode::Incremental(target(27).unwrap()), ReclaimMode::Full]);
+        }
+    }
+
+    #[test]
+    fn kernel_file_validation_transfer_and_readback_errors_never_evict() {
+        for msg in [
+            "read kernel missing.o: No such file",
+            "authenticate bad.o: text signature mismatch",
+            "stage kernel bad.o: TPC kernel code readback mismatch",
+            "stage kernel bad.o: upload failed",
+            "stage kernel bad.o: insufficient free shared HBM command pages",
+            "stage kernel bad.o: shared HBM top pages occupied by active prepared DAGs (also failed to release)",
+            "read kernel bad.o: insufficient shared HBM for kernel code window",
+        ] {
+            let mut pool = Pool::new(&[27]);
+            let result: Result<Option<()>, _> = try_single_or_flush(
+                &mut pool, |s| &s.guard, Pool::free,
+                |s| { s.binds += 1; Err(msg.to_owned().into()) },
+                |_, _| unreachable!("non-room failure must not evict"),
+            );
+            assert_eq!(result, Err(msg.into()));
+            assert_eq!(pool.binds, 1);
+            assert!(matches!(PrepareError::released(msg.to_owned()), PrepareError::Failed(_)));
+        }
+    }
+
+    #[test]
+    fn released_sequences_recognize_only_owner_space_or_code_reservations() {
+        let room = PacketError::CommandSpace;
+        for message in [
+            format!("compile_cached_prefill_program dag[0/8]: {room}"),
+            format!("WideMoe blk 1 T=4096 p=0/1: {room}"),
+            format!("stage kernel idx.o: {}", CODE_WINDOW_REFUSALS[0]),
+        ] {
+            assert!(matches!(PrepareError::released(message), PrepareError::Full(_)));
+        }
+        assert!(matches!(Admission::Conservative.refused(true, Box::new(room), "mtp"), PrepareError::Full(_)));
+        assert!(matches!(Admission::Conservative.refused(false, Box::new(room), "mtp"), PrepareError::Failed(_)));
+    }
+
+    #[test]
+    fn kernel_window_refusal_never_reclaims_in_flight() {
+        let mut pool = Pool::new(&[27]);
+        let result: Result<Option<()>, _> = try_single_or_flush(
+            &mut pool, |s| &s.guard, Pool::free,
+            |s| {
+                s.binds += 1;
+                s.guard.begin_submit("other", &[]).unwrap();
+                Err(format!("stage kernel idx.o: {}", CODE_WINDOW_REFUSALS[0]).into())
+            },
+            |_, _| unreachable!("reclaim with outstanding work"),
+        );
+        assert!(result.is_err());
+        assert_eq!(pool.binds, 1);
+        assert!(!pool.guard.is_idle());
+    }
+
+    #[test]
+    fn a_fitting_single_window_never_touches_the_caches() {
+        for free in [1, 3917, 4096, 5100] {
+            let mut pool = Pool::new(&[free]);
+            assert_eq!(pool.acquire(free, |_, _| unreachable!()), Ok(free));
+            assert_eq!((pool.free(), pool.binds), (0, 1));
+        }
+    }
+
+    #[test]
+    fn fragmentation_above_the_watermark_forces_progress_without_releasing_pins_or_spares() {
+        let mut pool = Pool::new(&[2100, 2100]);
+        let mut cache = PreparedProgramCache::new(4);
+        for k in 0..4 {
+            cache.insert_miss(k, k, |_| unreachable!());
+        }
+        cache.pin(0);
+        let pages = pool.acquire(2300, |s, goal| {
+            assert_eq!(goal, 4201);
+            cache.make_room_if_idle(
+                &s.guard,
+                &[1],
+                &mut s.runs,
+                |r| r.iter().sum::<usize>() >= goal,
+                |r, k| {
+                    assert_eq!(k, 2);
+                    r[0] += 200;
+                },
+            )?;
+            Ok(())
+        });
+        assert_eq!(pages, Ok(2300));
+        assert_eq!((pool.binds, pool.free()), (2, 2100));
+        assert_eq!(cache.stats().evictions, 1);
+        assert!(cache.is_pinned(&0) && cache.contains(&1) && cache.contains(&3));
+        assert!(target(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn no_progress_exhaustion_and_failed_release_are_terminal() {
+        let mut pool = Pool::new(&[5]);
+        let mut cache = PreparedProgramCache::new(2);
+        cache.insert_miss(0, (), |_| unreachable!());
+        cache.insert_miss(1, (), |_| unreachable!());
+        cache.pin(0);
+        assert!(pool
+            .acquire(6, |s, goal| {
+                assert_eq!(goal, MIN_FREE_CMD_PAGES_FOR_COMPILE);
+                assert!(!cache.make_room_if_idle(
+                    &s.guard,
+                    &[1],
+                    &mut s.runs,
+                    |_| false,
+                    |_, _| unreachable!()
+                )?);
+                Ok(())
+            })
+            .is_err());
+        assert_eq!((pool.binds, cache.stats().evictions), (1, 0));
+        let mut exhausted = Pool::new(&[1]);
+        assert!(exhausted
+            .acquire(5, |s, _| {
+                s.runs[0] += 1;
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(exhausted.binds, 2);
+        let mut failed = Pool::new(&[0]);
+        assert_eq!(
+            failed.acquire(5, |s, _| {
+                s.runs[0] = 10;
+                Err("release failed".into())
+            }),
+            Err("release failed".into())
+        );
+        assert_eq!(failed.binds, 1);
+    }
+
+    #[test]
+    fn only_a_bound_owner_refusal_can_reclaim() {
+        for (bound, error) in [
+            (false, Box::new(PacketError::CommandSpace) as Box<dyn Error>),
+            (true, Box::new(PacketError::Length)),
+            (true, Box::new(PacketError::CompactTableSpace)),
+            (true, PacketError::CommandSpace.to_string().into()),
+        ] {
+            let mut pool = Pool::default();
+            let mut failure = Some(Admission::Single.refused(bound, error, "prepare"));
+            let result: Result<Option<()>, _> = try_single(
+                &mut pool,
+                |s| &s.guard,
+                Pool::free,
+                |_| Err(failure.take().unwrap()),
+                |_, _| unreachable!(),
+            );
+            assert!(result.is_err());
+            assert!(failure.is_none());
+        }
+    }
+
+    #[test]
+    fn no_speculative_bind_during_flight_or_after_split_discovery() {
+        let mut pool = Pool::new(&[4000]);
+        let ticket = pool.guard.begin_submit("live", &[]).unwrap();
+        assert!(pool.acquire(1, |_, _| unreachable!()).is_err());
+        assert_eq!(pool.binds, 0);
+        pool.guard.mark_drained(ticket).unwrap();
+        let fallback = try_single(
+            &mut pool,
+            |s| &s.guard,
+            Pool::free,
+            |s| {
+                Admission::Single.check(false)?;
+                s.prepare(1)
+            },
+            |_, _| unreachable!(),
+        );
+        assert_eq!(fallback, Ok(None));
+        assert_eq!(pool.binds, 0);
+        assert!(Admission::Conservative.check(false).is_ok());
+        assert!(Admission::Single.check(true).is_ok());
+    }
+
+    #[test]
+    fn recheck_idle_before_reclaim_and_rebind() {
+        for flight_before_reclaim in [true, false] {
+            let mut pool = Pool::default();
+            let failed = try_single(
+                &mut pool,
+                |s| &s.guard,
+                Pool::free,
+                |s| {
+                    if flight_before_reclaim {
+                        let _ = s.guard.begin_submit("live", &[]).unwrap();
+                    }
+                    s.prepare(1)
+                },
+                |s, _| {
+                    assert!(!flight_before_reclaim);
+                    s.runs.push(1);
+                    let _ = s.guard.begin_submit("live", &[]).unwrap();
+                    Ok(())
+                },
+            );
+            assert!(failed.is_err());
+            assert_eq!(pool.binds, 1);
+        }
+    }
+
+    #[test]
+    fn repeated_long_prime_releases_each_transient_window_and_retains_the_writing_programs() {
+        // The trace gives a joint cost for draft and writing, so exercise every split.
+        for draft in 1..475 {
+            let mut pool = Pool::new(&[3917]);
+            for before in [3917, 3442] {
+                for _ in 0..8191usize.div_ceil(64) {
+                    for pages in [1, 7, 256] {
+                        // stand-in transient sizes
+                        let actual = pool.acquire(pages, |_, _| unreachable!()).unwrap();
+                        pool.runs[0] += actual;
+                    }
+                }
+                assert_eq!(pool.free(), before);
+                if before == 3917 {
+                    for pages in [draft, 475 - draft] {
+                        pool.acquire(pages, |_, _| unreachable!()).unwrap();
+                    }
+                }
+            }
+            assert_eq!(pool.binds, 2 * 384 + 2);
+        }
+    }
+
+    #[test]
+    fn fragmented_1m_pool_above_watermark_escalates_to_full_flush_and_recovers() {
+        // Reproduce the exact Flash-422B 1M failure shape (out-fp8-v2 stage 0: 4,821 free pages
+        // scattered across small holes with 40 resident entries; out-bf16-v2 stage 2: 5,088 free
+        // pages across small holes with 45 resident entries) while needing a contiguous 1,200-page
+        // 1M `lower_indexer_sram_stream` window.
+        let mut pool = Pool::new(&[400; 12]); // 4,800 total free pages, max contiguous hole = 400
+        let mut cache = PreparedProgramCache::new(48);
+        for k in 0..40usize {
+            cache.insert_miss(k, 650usize, |_| unreachable!());
+        }
+        cache.pin(0); // pinned entry must survive even full flush
+
+        let mut modes = Vec::new();
+        let res = try_single_or_flush(
+            &mut pool,
+            |s| &s.guard,
+            Pool::free,
+            |s| s.prepare(1200),
+            |s, mode| {
+                modes.push(mode);
+                match mode {
+                    ReclaimMode::Incremental(goal) => {
+                        assert_eq!(goal, 4801);
+                        // Evicting one LRU entry adds another disconnected 300-page hole (still
+                        // fragmented: total 5,100 > 4,096, max contiguous hole = 400 < 1,200).
+                        cache.make_room_if_idle(
+                            &s.guard,
+                            &[1],
+                            &mut s.runs,
+                            |r| r.iter().sum::<usize>() >= goal,
+                            |r, _| r.push(300),
+                        )?;
+                        Ok(true)
+                    }
+                    ReclaimMode::Full => {
+                        let freed = cache.release_unpinned_if_idle(&s.guard, &[1], |_| {})?;
+                        if freed > 0 {
+                            // Releasing all unpinned, non-spared entries coalesces the shared pool.
+                            let total = s.runs.iter().sum::<usize>() + freed * 650;
+                            s.runs = vec![total];
+                        }
+                        Ok(freed > 0)
+                    }
+                }
+            },
+        );
+        assert_eq!(res, Ok(Some(1200)));
+        assert_eq!(modes, vec![ReclaimMode::Incremental(4801), ReclaimMode::Full]);
+        assert_eq!(pool.binds, 3);
+        assert!(cache.is_pinned(&0), "pinned entry must survive full flush");
+        assert!(cache.contains(&1), "spared entry must survive full flush");
+        assert_eq!(cache.stats().entries, 2);
+    }
+
+    #[test]
+    fn try_single_or_flush_skips_flush_on_fit_or_non_command_space_or_inflight_guard() {
+        // 1. Fitting window at 8K/128K/256K: zero evictions, zero flush.
+        let mut fit = Pool::new(&[1500]);
+        let ok = try_single_or_flush(
+            &mut fit,
+            |s| &s.guard,
+            Pool::free,
+            |s| s.prepare(1200),
+            |_, _| unreachable!("fitting window must not evict or flush"),
+        );
+        assert_eq!(ok, Ok(Some(1200)));
+        assert_eq!(fit.binds, 1);
+
+        // 2. Non-CommandSpace error never triggers reclaim or flush.
+        let mut bad = Pool::new(&[100]);
+        let err: Result<Option<usize>, _> = try_single_or_flush(
+            &mut bad,
+            |s| &s.guard,
+            Pool::free,
+            |_| Err(Admission::Single.refused(true, Box::new(PacketError::Length), "prepare")),
+            |_, _| unreachable!("non-CommandSpace must not evict or flush"),
+        );
+        assert!(err.is_err());
+
+        // 3. Full flush making no free-page progress fails closed without a 3rd bind.
+        let mut stuck = Pool::new(&[200, 200]);
+        let mut saw_full = false;
+        let stuck_err = try_single_or_flush(
+            &mut stuck,
+            |s| &s.guard,
+            Pool::free,
+            |s| s.prepare(1200),
+            |_, mode| {
+                if mode == ReclaimMode::Full {
+                    saw_full = true;
+                    return Ok(false);
+                }
+                Ok(false)
+            },
+        );
+        assert!(stuck_err.is_err());
+        assert!(saw_full);
+        assert_eq!(stuck.binds, 1);
+    }
+}
+
+#[test]
+fn kernel_reclaim_is_confined_to_the_owner_preflight_collision() {
+    let collision = "shared HBM top pages occupied by active prepared DAGs";
+    assert!(matches!(PrepareError::kernel("a", collision), PrepareError::Full(_)));
+    for why in ["TPC kernel code readback mismatch", "insufficient shared HBM for kernel code window",
+        "shared HBM top pages occupied by active prepared DAGs (cleanup failed)"] {
+        assert!(matches!(PrepareError::kernel("a", why), PrepareError::Failed(_)));
+    }
+    assert!(matches!(PrepareError::from(collision), PrepareError::Failed(_)));
+}

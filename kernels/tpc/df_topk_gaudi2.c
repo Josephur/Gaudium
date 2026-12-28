@@ -160,6 +160,7 @@ void main(tensor logits, tensor pv, tensor pi, int CH, int VB)
 
         // Pass 1: load bf16 chunk into VLM as unique monotonic int32 sort keys and track per-lane maximum.
         int64 m0 = NEG_CODE, m1 = NEG_CODE;
+#pragma unroll 4
         for (int r = 0; r < ncnt; ++r) {
             int5 xc = {128 * (v0 + r), t, 0, 0, 0};
             bfloat128 xb = v_bf16_ld_tnsr_b(xc, logits);
@@ -185,6 +186,7 @@ void main(tensor logits, tensor pv, tensor pi, int CH, int VB)
             if (k + 1 < K) {
                 int64 b0 = NEG_CODE, b1 = NEG_CODE, b2 = NEG_CODE, b3 = NEG_CODE;
                 int j = 0;
+#pragma unroll 4
                 for (; j + 4 <= nvec; j += 4) {
                     int64 c0 = CODE[j], c1 = CODE[j + 1], c2 = CODE[j + 2], c3 = CODE[j + 3];
                     b0 = v_i32_max_b(b0, v_i32_sel_less_i32_b(c0, w, c0, NEG_CODE));

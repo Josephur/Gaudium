@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes third_party/pdf-core14-metrics/metrics.rs: the advance widths of the 14 standard PDF
 fonts and the built-in encodings of Symbol and ZapfDingbats, for the PDF text reader
-(gaudium/src/pdf/font.rs).
+(gaudium/pictures/src/pdf/font.rs).
 
 Inputs (not vendored; see third_party/pdf-core14-metrics/LICENSE):
   - the 14 Adobe Core14 AFM files (Courier*, Helvetica*, Times*, Symbol, ZapfDingbats)

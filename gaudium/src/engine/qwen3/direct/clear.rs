@@ -1,7 +1,8 @@
 //! Clear the private state and workspace with stock compute eDMA. A read-only
 //! zero tile lives in SRAM, separate from every model and observation view.
 use super::{layout::Layout, reuse, Result};
-use crate::engine::{direct_load::{zero_copies, zero_from}, qwen4::direct::device::Lease};
+use crate::engine::direct_load::{zero_copies, zero_from};
+use crate::engine::shared::lease::Lease;
 use g2cf_exec::{
     arena::Span,
     packets::dag::{EdmaTransfer, Node, Operation},

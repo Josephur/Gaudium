@@ -20,18 +20,25 @@ void main(
     }
 
     for (int p = idx[0]; p < idx[0] + isz[0]; ++p) {
-        const int k_base = p << 6; // 64 rows per point * 256 points = 16384
-        const int v_base = p << 5; // 32 rows per point * 256 points = 8192
+        // For each group the two halves of K and the two V tensors all
+        // advance by one 128-element row. Reuse the V address for both halves.
         for (int g = 0; g < 2; ++g) {
-            for (int r = 0; r < 64; ++r) {
-                const bfloat128 kv = v_bf16_ld_tnsr_b(((int5){0, k_base + r, g, 0, 0}), k_in);
-                v_bf16_st_tnsr(((int5){0, k_base + r, g, 0, 0}), k_out, kv);
-            }
+            int5 kl = {0, p * 64, g, 0, 0};
+            int5 kh = {0, p * 64 + 32, g, 0, 0};
+            int5 v = {0, p * 32, g, 0, 0};
+#pragma unroll 32
             for (int r = 0; r < 32; ++r) {
-                const bfloat128 v0 = v_bf16_ld_tnsr_b(((int5){0, v_base + r, g, 0, 0}), v0_in);
-                v_bf16_st_tnsr(((int5){0, v_base + r, g, 0, 0}), v0_out, v0);
-                const bfloat128 v1 = v_bf16_ld_tnsr_b(((int5){0, v_base + r, g, 0, 0}), v1_in);
-                v_bf16_st_tnsr(((int5){0, v_base + r, g, 0, 0}), v1_out, v1);
+                const bfloat128 k0 = v_bf16_ld_tnsr_b(kl, k_in);
+                const bfloat128 k1 = v_bf16_ld_tnsr_b(kh, k_in);
+                const bfloat128 v0 = v_bf16_ld_tnsr_b(v, v0_in);
+                const bfloat128 v1 = v_bf16_ld_tnsr_b(v, v1_in);
+                v_bf16_st_tnsr(kl, k_out, k0);
+                v_bf16_st_tnsr(kh, k_out, k1);
+                v_bf16_st_tnsr(v, v0_out, v0);
+                v_bf16_st_tnsr(v, v1_out, v1);
+                kl[1] += 1;
+                kh[1] += 1;
+                v[1] += 1;
             }
         }
     }

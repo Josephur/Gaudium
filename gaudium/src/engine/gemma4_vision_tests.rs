@@ -56,6 +56,13 @@ fn spec(cfg: &str) -> VisionSpec {
 }
 
 #[test]
+fn the_count_of_layers_is_bounded() {
+    crate::model_spec::assert_layers_bounded(TOWER_31B, r#""num_hidden_layers": 27"#, |t| {
+        G4vDims::from_config_json(t).map(|d| d.layers)
+    });
+}
+
+#[test]
 fn the_two_image_paths_parse() {
     let s = spec(TOWER_31B);
     assert_eq!(s.processor, ImageProcessor::Gemma4 { merged: false });

@@ -36,7 +36,7 @@ simulated cycle count, or what differed.
 | `attn_combine_pair` | `gaudium_attn_combine` and `gaudium_attn128_combine` | plain, unrolled and paired prefill modes select their respective kernels and agree byte for byte for five rows, masked chunks and lane-dependent sums |
 | `add_norm` | `gaudium_fused_add_norm` (`add_norm_gaudi2.c`, zero-centred weights) | the residual sums bit for bit, the normalised rows within one BF16 unit of the host reference, and at most 1 % of them one unit off (0 measured) |
 | `add_norm_plain` | the same with plain weights (`add_normp_gaudi2.o`, node parameter 1 = 1) | the same, with the two roundings of the plain form |
-| `direct_rows_small` | `direct_rows_plan*`, `direct_rows_plan8*` | the slots of one to eight rows against a plain model of them, a bad route number and rows with the routes of another included; words outside a launch stay as they are |
+| `direct_rows_small` | `direct_rows_plan*`, `direct_rows_plan8*`, `direct_rows_copy*` | the slots of one to eight rows against a plain model of them, a bad route number and rows with the routes of another included; words outside a launch stay as they are, for the copies of the words too |
 | `direct_rows_one` | `direct_rows_one`, `direct_rows_one_fp8` | a step of one row in one program leaves the bytes of the planner and the gather |
 | `direct_rows_fp8` | `direct_swiglup_fp8`, `direct_swiglu_rows_fp8`, `moe_wave_swiglup`, `moe_wave_combp_fp8` | the builds that ask for all words of a row together, against the ordinary ones, for slots of one to eight rows: the same bytes |
 | `direct_mcomb_columns` | `direct_mcomb_columns` | the combine whose cores share the channels of a row, against the one with a core a row: the same bytes |

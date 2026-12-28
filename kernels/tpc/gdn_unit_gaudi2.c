@@ -13,7 +13,7 @@ void main(tensor A, tensor B, int HV)
     const int end = idx[0] + isz[0];
     for (int i = idx[0]; i < end; ++i) {
         int5 c = {0, 0, i % HV, i / HV, 0};
-#pragma unroll 4
+#pragma unroll
         for (int t = 0; t < 64; ++t) {
             c[1] = t;
             const float64 row = v_f32_sel_eq_i32_b(lane, t, 1.f, zero);

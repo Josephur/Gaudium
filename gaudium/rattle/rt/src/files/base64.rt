@@ -1,0 +1,119 @@
+//! Base64 (RFC 4648), as `gaudium_base::base64` in Rust. The caller owns the output.
+#![dialect(Rust)]
+
+const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const PAD: u8 = 0x80;
+const SPACE: u8 = 0x81;
+const WRONG: u8 = 0xFF;
+
+/// The value of each character of the standard and the URL-safe alphabet, or what else it is: bit 7
+/// is set in none of the 64 values and in all of the others.
+const VALUES: [u8; 256] = values();
+
+const fn values() -> [u8; 256] {
+    let mut t = [WRONG; 256];
+    let mut i = 0;
+    while i < 64 {
+        t[LETTERS[i] as usize] = i as u8;
+        i += 1;
+    }
+    t[b'-' as usize] = 62;
+    t[b'_' as usize] = 63;
+    t[b'=' as usize] = PAD;
+    t[b' ' as usize] = SPACE;
+    t[b'\n' as usize] = SPACE;
+    t[b'\r' as usize] = SPACE;
+    t[b'\t' as usize] = SPACE;
+    t
+}
+
+#[inline(always)]
+fn letter(v: u32) -> u8 {
+    LETTERS[(v & 63) as usize]
+}
+
+/// Encodes in the standard alphabet with `=` padding. `out` has four bytes for each three begun.
+fn encode(data: &[u8], out: &mut [u8]) {
+    let mut to = out.chunks_exact_mut(4);
+    let mut from = data.chunks_exact(3);
+    while let Some(&[a, b, c]) = from.next() {
+        let v = (a as u32) << 16 | (b as u32) << 8 | c as u32;
+        if let Some([w, x, y, z]) = to.next() {
+            *w = letter(v >> 18);
+            *x = letter(v >> 12);
+            *y = letter(v >> 6);
+            *z = letter(v);
+        }
+    }
+    let (v, two) = match from.remainder() {
+        &[a, b] => ((a as u32) << 16 | (b as u32) << 8, true),
+        &[a] => ((a as u32) << 16, false),
+        _ => return,
+    };
+    if let Some([w, x, y, z]) = to.next() {
+        *w = letter(v >> 18);
+        *x = letter(v >> 12);
+        *y = if two { letter(v >> 6) } else { b'=' };
+        *z = b'=';
+    }
+}
+
+/// The number of bytes decoded, or `None` for a wrong text. `out` has room for three bytes for each four
+/// characters, and three more.
+fn decode(text: &[u8], out: &mut [u8]) -> Option<usize> {
+    let room = out.len();
+    let (mut rest, mut to) = (text, out);
+    let (mut acc, mut bits, mut ended) = (0u32, 0u32, false);
+    loop {
+        if bits == 0 && !ended {
+            // groups of four letters, until one holds anything else
+            while let &[a, b, c, d, ref after @ ..] = rest {
+                let (a, b, c, d) = (VALUES[a as usize], VALUES[b as usize], VALUES[c as usize], VALUES[d as usize]);
+                if (a | b | c | d) & 0x80 != 0 {
+                    break;
+                }
+                let v = (a as u32) << 18 | (b as u32) << 12 | (c as u32) << 6 | d as u32;
+                let [x, y, z, more @ ..] = to else { return None };
+                *x = (v >> 16) as u8;
+                *y = (v >> 8) as u8;
+                *z = v as u8;
+                to = more;
+                rest = after;
+            }
+        }
+        let [c, after @ ..] = rest else {
+            // a lone trailing character carries no byte
+            return if bits < 6 { Some(room.saturating_sub(to.len())) } else { None };
+        };
+        rest = after;
+        match VALUES[*c as usize] {
+            PAD => ended = true,
+            SPACE => {}
+            v if v < 64 && !ended => {
+                acc = acc << 6 | v as u32;
+                bits += 6;
+                if bits >= 8 {
+                    bits -= 8;
+                    let [x, more @ ..] = to else { return None };
+                    *x = (acc >> bits) as u8;
+                    to = more;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_base64_encode(data: &[u8], out: &mut [u8]) {
+    encode(data, out)
+}
+
+/// The length, or -1.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_base64_decode(text: &[u8], out: &mut [u8]) -> isize {
+    match decode(text, out) {
+        Some(n) => n as isize,
+        None => -1,
+    }
+}

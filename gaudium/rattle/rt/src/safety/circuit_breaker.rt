@@ -1,0 +1,268 @@
+//! The circuit breaker of `gaudium_base::circuit_breaker`: which logits are no numbers, when a reply that repeats
+//! itself is a loop, and what the guard of a request does about either. One step at a time as the Rust functions
+//! (`cb_*` of `gaudium_base::verified`), the guard as a whole table, and a reply as a whole run.
+#![dialect(Rust)]
+use super::{num, product, Num};
+
+pub(crate) const FINITE: u8 = 0;
+pub(crate) const INFINITY: u8 = 1;
+pub(crate) const NAN: u8 = 2;
+
+/// `cb_classify_bf16`: what the 16 bits of a logit are. Its exponent is bits 7 to 14.
+pub(crate) fn kind_of(bits: u64) -> u8
+    ensures finite { result ≡ 0 → (bits / 128) % 256 < 255 }
+    ensures none { 0 < result → (bits / 128) % 256 ≡ 255 }
+    ensures infinite { result ≡ 1 → bits % 128 ≡ 0 }
+    ensures nan { result ≡ 2 → 0 < bits % 128 }
+    ensures kinds { result ≤ 2 }
+{
+    if (bits / 128) % 256 != 255 {
+        FINITE
+    } else if bits % 128 == 0 {
+        INFINITY
+    } else {
+        NAN
+    }
+}
+
+/// `first_bad`: where the first logit of a row is that is no number, or the length of the row.
+pub(crate) fn first_bad(row: &[u16]) -> usize
+    ensures inside { result ≤ length row.now }
+{
+    let mut i = 0;
+    while i < row.len() {
+        if kind_of(row[i] as u64) != FINITE {
+            return i;
+        }
+        i += 1;
+    }
+    row.len()
+}
+
+/// `cb_loop_need`: how often a reply must repeat itself at `period` to be a loop: `cycles` periods and at least
+/// `span` tokens. None with no cycles: loops are not looked for.
+pub(crate) fn loop_need(period: u64, cycles: u64, span: u64) -> Option<u64>
+    ensures off { cycles ≡ 0 → result ≡ Some 0 }
+    ensures periods { (r : ℕ) → result ≡ Some r → 0 < cycles → cycles * period ≤ r }
+    ensures tokens { (r : ℕ) → result ≡ Some r → 0 < cycles → span ≤ r }
+{
+    if cycles == 0 {
+        return Some(0);
+    }
+    let Some(periods) = product(cycles, period) else { return None };
+    Some(if periods < span { span } else { periods })
+}
+
+pub(crate) const ARMED: u8 = 0;
+pub(crate) const TRIPPED: u8 = 1;
+/// The count does not fit 64 bits.
+pub(crate) const NO_COUNT: u8 = 2;
+
+/// The loop detector: the period the reply last repeated at, and for how many tokens in a row.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Loop {
+    state: u8,
+    period: u64,
+    streak: u64,
+}
+
+/// `cb_loop_step`: the detector after a token that repeats the reply at `period`, with `need` from `loop_need`.
+pub(crate) fn loop_step(tripped: bool, last: u64, streak: u64, period: u64, need: u64) -> Loop
+    ensures stays { tripped ≡ true → (result.state ≡ 1) × (result.period ≡ last) × (result.streak ≡ streak) }
+    ensures off { tripped ≡ false → need ≡ 0 → (result.state ≡ 0) × (result.streak ≡ 1) }
+    ensures trips { tripped ≡ false → result.state ≡ 1 → (0 < need) × (need ≤ result.streak) }
+    ensures armed { tripped ≡ false → result.state ≡ 0 → 0 < need → result.streak < need }
+    ensures counts { tripped ≡ false → result.state < 2 → (result.streak ≡ 1) ⊎ ((last ≡ period) × (result.streak ≡ streak + 1)) }
+    ensures follows { tripped ≡ false → result.state < 2 → result.period ≡ period }
+{
+    if tripped {
+        return Loop { state: TRIPPED, period: last, streak };
+    }
+    if need == 0 {
+        return Loop { state: ARMED, period, streak: 1 };
+    }
+    let next = if last == period {
+        if streak == u64::MAX {
+            return Loop { state: NO_COUNT, period: 0, streak: 0 };
+        }
+        streak + 1
+    } else {
+        1
+    };
+    Loop { state: if need <= next { TRIPPED } else { ARMED }, period, streak: next }
+}
+
+pub(crate) const WATCHING: u8 = 0;
+pub(crate) const NUDGING: u8 = 1;
+pub(crate) const ENDED: u8 = 2;
+/// No state: what was asked about is none.
+pub(crate) const UNKNOWN: u8 = 3;
+
+pub(crate) const HEALTHY: u8 = 0;
+pub(crate) const NAN_INF: u8 = 1;
+pub(crate) const REP_LOOP: u8 = 2;
+pub(crate) const HANG: u8 = 3;
+
+/// The guard of a request: `value` is the nudges given so far, or of one that is ended the reason, numbered as the
+/// events are.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Guard {
+    kind: u8,
+    value: u64,
+}
+
+/// `cb_guard_step`: the guard after an event, with at most `max_nudges` nudges before a loop ends the request.
+pub(crate) fn guard_step(kind: u8, value: u64, ev: u8, max_nudges: u64) -> Guard
+    ensures ended_stays { kind ≡ 2 → (result.kind ≡ 2) × (result.value ≡ value) }
+    ensures bounded { kind < 2 → ev ≤ 3 → value ≤ max_nudges → result.kind < 2 → result.value ≤ max_nudges }
+    ensures nudged { kind < 2 → ev ≤ 3 → result.kind ≡ 1 → (ev ≡ 2) × (value < max_nudges) × (result.value ≡ value + 1) }
+    ensures watched { kind < 2 → ev ≤ 3 → result.kind ≡ 0 → (ev ≡ 0) × (result.value ≡ value) }
+    ensures ends { kind < 2 → ev ≤ 3 → result.kind ≡ 2 → (0 < ev) × (result.value ≡ ev) × ((ev ≡ 2) → max_nudges ≤ value) }
+    ensures bad_ends { kind < 2 → (ev ≡ 1) ⊎ (ev ≡ 3) → result.kind ≡ 2 }
+    ensures known { kind ≤ 2 → ev ≤ 3 → result.kind ≤ 2 }
+{
+    if kind == ENDED {
+        return Guard { kind, value };
+    }
+    if kind > ENDED || ev > HANG {
+        return Guard { kind: UNKNOWN, value: 0 };
+    }
+    match ev {
+        HEALTHY => Guard { kind: WATCHING, value },
+        REP_LOOP if value < max_nudges => Guard { kind: NUDGING, value: value + 1 },
+        _ => Guard { kind: ENDED, value: ev as u64 },
+    }
+}
+
+/// `cb_ring_slot`: where snapshot `seq` goes in a ring of `cap`.
+pub(crate) fn ring_slot(seq: u64, cap: u64) -> u64
+    ensures inside { 0 < cap → result < cap }
+{
+    if cap == 0 { seq } else { seq % cap }
+}
+
+/// The number of a guard's state in `guard_table`: 0 for none, 1 to 3 ended by that event, `4 + 2 * n` watching
+/// after `n` nudges, `5 + 2 * n` nudged. 255 from 125 nudges on.
+fn number_of(g: Guard) -> u8 {
+    let n = match g.kind {
+        ENDED => g.value,
+        WATCHING => g.value.saturating_mul(2).saturating_add(4),
+        NUDGING => g.value.saturating_mul(2).saturating_add(5),
+        _ => 0,
+    };
+    if n < 255 { n as u8 } else { 255 }
+}
+
+/// The guard as a table: entry `4 * s + ev` is the number of the state that follows state number `s` on event
+/// `ev`. It has as many entries as `out` has room for.
+pub(crate) fn guard_table(max_nudges: u64, out: &mut [u8]) {
+    let mut i = 0;
+    while i < out.len() {
+        let (s, ev) = ((i / 4) as u64, (i % 4) as u8);
+        let from = if s == 0 {
+            Guard { kind: UNKNOWN, value: 0 }
+        } else if s < 4 {
+            Guard { kind: ENDED, value: s }
+        } else {
+            Guard { kind: if (s - 4) % 2 == 0 { WATCHING } else { NUDGING }, value: (s - 4) / 2 }
+        };
+        out[i] = number_of(guard_step(from.kind, from.value, ev, max_nudges));
+        i += 1;
+    }
+}
+
+pub(crate) const GO: u8 = 0;
+pub(crate) const NUDGE: u8 = 1;
+pub(crate) const END: u8 = 2;
+
+/// Where a reply got to.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Replay {
+    /// The tokens that got a verdict. The last one's is `END` if the request ended.
+    steps: usize,
+    /// The token behind them would take a count past 64 bits.
+    no_count: bool,
+    guard: Guard,
+    detector: Loop,
+}
+
+/// A whole reply: `periods[i]` is the period at which token `i` repeats the reply. Each token goes to the detector
+/// and what that says to the guard, as `Watcher::token` does it, up to the token that ends the request. `out` gets
+/// the verdict of each token there is room for.
+pub(crate) fn replay(periods: &[u64], cycles: u64, span: u64, max_nudges: u64, out: &mut [u8]) -> Replay {
+    let mut guard = Guard { kind: WATCHING, value: 0 };
+    let mut detector = Loop { state: ARMED, period: 0, streak: 0 };
+    let mut i = 0;
+    while i < periods.len() {
+        let period = periods[i];
+        let Some(need) = loop_need(period, cycles, span) else {
+            return Replay { steps: i, no_count: true, guard, detector };
+        };
+        let next = loop_step(detector.state == TRIPPED, detector.period, detector.streak, period, need);
+        if next.state == NO_COUNT {
+            return Replay { steps: i, no_count: true, guard, detector };
+        }
+        detector = next;
+        let was = if guard.kind == ENDED { 0 } else { guard.value };
+        guard = guard_step(guard.kind, guard.value, if detector.state == TRIPPED { REP_LOOP } else { HEALTHY }, max_nudges);
+        let mut verdict = GO;
+        if guard.kind == ENDED {
+            verdict = END;
+        } else if guard.kind == NUDGING && guard.value > was {
+            // a fresh window for the tokens that the nudge leads to
+            detector = Loop { state: ARMED, period: 0, streak: 0 };
+            verdict = NUDGE;
+        }
+        if i < out.len() {
+            out[i] = verdict;
+        }
+        i += 1;
+        if verdict == END {
+            break;
+        }
+    }
+    Replay { steps: i, no_count: false, guard, detector }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_cb_kind(bits: u64) -> u8 {
+    kind_of(bits)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_cb_first_bad(row: &[u16]) -> usize {
+    first_bad(row)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_cb_loop_need(period: u64, cycles: u64, span: u64) -> Num {
+    num(loop_need(period, cycles, span))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_cb_loop_step(tripped: bool, last: u64, streak: u64, period: u64, need: u64) -> Loop {
+    loop_step(tripped, last, streak, period, need)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_cb_guard_step(kind: u8, value: u64, ev: u8, max_nudges: u64) -> Guard {
+    guard_step(kind, value, ev, max_nudges)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_cb_ring_slot(seq: u64, cap: u64) -> u64 {
+    ring_slot(seq, cap)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_cb_guard_table(max_nudges: u64, out: &mut [u8]) {
+    guard_table(max_nudges, out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_cb_replay(periods: &[u64], cycles: u64, span: u64, max_nudges: u64, out: &mut [u8], replay_out: &mut Replay) {
+    *replay_out = replay(periods, cycles, span, max_nudges, out);
+}

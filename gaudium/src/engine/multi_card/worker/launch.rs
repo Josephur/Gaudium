@@ -1,0 +1,181 @@
+use super::super::telemetry::fold;
+use super::super::transport::{CardRank, ShmRingMapping};
+use super::wire_cmd::{read_reply, write_cmd};
+use super::{WorkerCmd, WorkerOpenSpec, WorkerReply, CARD_WORKER_FLAG};
+use crate::engine::direct_close::{keep_closed, Teardown};
+use crate::live_report::LiveReporter;
+use std::collections::{BTreeMap, VecDeque};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+// ---------------------------------------------------------------------------
+// Coordinator owning N workers (subprocesses on live cards, or threads in tests).
+// ---------------------------------------------------------------------------
+
+/// Handle to one live worker managed by [`CardCluster`].
+pub enum WorkerHandle {
+    /// OS child process monitored via `direct_left`.
+    Process(Child),
+    /// In-process thread handle used for deterministic host tests without a card.
+    Thread(Option<std::thread::JoinHandle<Result<(), String>>>),
+}
+
+impl WorkerHandle {
+    pub(super) fn wait_clean(&mut self, sock: &UnixStream, teardown: &Teardown) -> Result<(), String> {
+        let _ = sock.shutdown(std::net::Shutdown::Both);
+        match self {
+            Self::Process(child) => {
+                match crate::engine::direct_left::wait(child, Instant::now()) {
+                    Ok(()) => Ok(()),
+                    Err(why) => {
+                        let msg = format!("multi-card worker teardown unconfirmed ({why})");
+                        keep_closed(teardown, msg.clone());
+                        Err(msg)
+                    }
+                }
+            }
+            Self::Thread(handle) => {
+                if let Some(h) = handle.take() {
+                    match h.join() {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => Err("multi-card worker thread panicked".into()),
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+}
+
+/// Environment configuration applied when spawning a real card worker subprocess.
+pub fn configure_worker_command(
+    cmd: &mut Command,
+    spec: &WorkerOpenSpec,
+    base_live_tag: &str,
+    cardlock_dir: Option<&Path>,
+    card_owner: Option<&str>,
+) {
+    configure_worker_command_with_flag(cmd, CARD_WORKER_FLAG, spec, base_live_tag, cardlock_dir, card_owner);
+}
+
+/// Environment configuration with a caller-selected CLI worker flag.
+pub fn configure_worker_command_with_flag(
+    cmd: &mut Command,
+    worker_flag: &str,
+    spec: &WorkerOpenSpec,
+    base_live_tag: &str,
+    cardlock_dir: Option<&Path>,
+    card_owner: Option<&str>,
+) {
+    cmd.arg(worker_flag)
+        .env("GAUDI_CARD_PCI", spec.pci.canonical())
+        .env("GAUDI_CARD_ACCEL_INDEX", spec.accel_index.to_string())
+        .env("GAUDI_CARD_STAGE_RANK", spec.rank.to_string())
+        .env("GAUDI_CARD_WORLD_SIZE", spec.world_size.to_string())
+        .env("GAUDI_LIVE_TAG", spec.live_tag(base_live_tag))
+        .stdin(Stdio::null());
+    if let Some(dir) = cardlock_dir {
+        cmd.env("GAUDI_CARDLOCK_DIR", dir);
+    }
+    if let Some(owner) = card_owner {
+        cmd.env("GAUDI_CARD_OWNER", owner);
+    }
+}
+
+/// Sends what comes out of `rx` to one card at once and hands every answer back with the item it
+/// belongs to, until `rx` ends and everything is answered. A card has several commands at a time,
+/// so a step can overtake a tile there.
+///
+/// What the card counted goes to `live`, as card `rank`. `answer` returns `false` to stop. The first failure goes to `fail` and ends both directions.
+pub fn pump_card<I: Send>(
+    sock: &UnixStream,
+    (live, rank): (&LiveReporter, usize),
+    rx: std::sync::mpsc::Receiver<I>,
+    to_cmd: impl Fn(&I) -> WorkerCmd + Send,
+    answer: impl Fn(WorkerReply, I) -> bool,
+    fail: impl Fn(String),
+) {
+    let (sent_tx, sent_rx) = std::sync::mpsc::channel::<(Option<u64>, I)>();
+    let stop = AtomicBool::new(false);
+    let write_err = std::sync::Mutex::new(None::<String>);
+    std::thread::scope(|scope| {
+        let (stop, write_err) = (&stop, &write_err);
+        scope.spawn(move || {
+            let mut out = sock;
+            for item in rx {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                let cmd = to_cmd(&item);
+                // Before the write: the answer may be faster than this thread.
+                if sent_tx.send((cmd.step_seq(), item)).is_err() {
+                    return;
+                }
+                if let Err(e) = write_cmd(&mut out, &cmd) {
+                    *write_err.lock().unwrap_or_else(|p| p.into_inner()) = Some(format!("send cmd: {e}"));
+                    let _ = sock.shutdown(std::net::Shutdown::Read);
+                    return;
+                }
+            }
+        });
+        let mut open: VecDeque<(Option<u64>, I)> = VecDeque::new();
+        let mut input = sock;
+        let failed = |e: String| {
+            stop.store(true, Ordering::Release);
+            let first = write_err.lock().unwrap_or_else(|p| p.into_inner()).take();
+            fail(first.unwrap_or(e));
+        };
+        loop {
+            if open.is_empty() {
+                match sent_rx.recv() {
+                    Ok(sent) => open.push_back(sent),
+                    Err(_) => return,
+                }
+            }
+            let mut rep = match read_reply(&mut input) {
+                Ok(WorkerReply::Error(msg)) => return failed(format!("worker error: {msg}")),
+                Ok(rep) => rep,
+                Err(e) => return failed(format!("read reply: {e}")),
+            };
+            open.extend(sent_rx.try_iter());
+            let seq = rep.step_seq();
+            let Some(at) = open.iter().position(|(s, _)| *s == seq) else {
+                return failed(format!("answer to nothing that was sent: {rep:?}"));
+            };
+            let (_, item) = open.remove(at).expect("position is inside");
+            fold(live, rank, &mut rep);
+            if !answer(rep, item) {
+                stop.store(true, Ordering::Release);
+                return;
+            }
+        }
+    });
+}
+
+/// Builds a map of directed `tx` and `rx` shared-memory rings for a linear chain `0 -> 1 -> ... -> N-1`.
+pub fn build_chain_rings(
+    world_size: usize,
+    ring_slots: usize,
+    max_slot_bytes: usize,
+) -> Result<(Vec<Arc<ShmRingMapping>>, Vec<(BTreeMap<CardRank, Arc<ShmRingMapping>>, BTreeMap<CardRank, Arc<ShmRingMapping>>)>), String> {
+    if world_size == 0 {
+        return Err("chain requires world_size >= 1".into());
+    }
+    let mut all_rings = Vec::with_capacity(world_size.saturating_sub(1));
+    let mut per_rank: Vec<(BTreeMap<CardRank, Arc<ShmRingMapping>>, BTreeMap<CardRank, Arc<ShmRingMapping>>)> =
+        (0..world_size).map(|_| (BTreeMap::new(), BTreeMap::new())).collect();
+
+    for src in 0..world_size.saturating_sub(1) {
+        let ring = ShmRingMapping::new_heap(ring_slots, max_slot_bytes)?;
+        per_rank[src].0.insert(CardRank(src + 1), Arc::clone(&ring));
+        per_rank[src + 1].1.insert(CardRank(src), Arc::clone(&ring));
+        all_rings.push(ring);
+    }
+    Ok((all_rings, per_rank))
+}

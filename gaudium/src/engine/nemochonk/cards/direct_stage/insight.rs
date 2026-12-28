@@ -1,0 +1,1131 @@
+//! Stage-local observations. Decode retains proposed rows, and only the scheduler
+//! may publish their committed prefix. The radar owner joins hidden rows from host-memory peers.
+use super::*;
+use crate::engine::multi_card::placement::BlockWorkspace;
+use crate::engine::{
+    insight::direct::{
+        self,
+        lanes::{LaneEvent, LaneTaps, StepPlanes, Stepped},
+        link, observer, Blocks, DirectPlan, OneLane, TapSource, Taps, VerifiedArcs, View,
+    },
+    multi_card::worker::Observation,
+};
+use crate::nic::insight::InsightTap;
+
+pub(crate) fn select(
+    spec: &NemoChonkSpec,
+    ctx: u64,
+    lanes: usize,
+    available: bool,
+    probes: Option<&Path>,
+    profile: Option<&Path>,
+) -> Result<(link::Ask, Option<BlockWorkspace>), String> {
+    let plan = if available {
+        plan(spec, ctx, lanes, probes, profile.is_some())?
+    } else {
+        None
+    };
+    let ask = link::Ask::selected(plan.as_ref(), probes).map_err(|e| e.to_string())?;
+    if plan.is_some() {
+        verify_images(profile, direct_owner::routed_nic_root().as_deref())?;
+    }
+    Ok((ask, workspace(plan.as_ref())?))
+}
+
+// Peer rows are retained in host Vecs from the existing trunk output. Only
+// the owner allocates additional HBM for a mirror and reader planes.
+pub(super) fn workspace(plan: Option<&DirectPlan>) -> Result<Option<BlockWorkspace>, String> {
+    let Some(p) = plan else { return Ok(None) };
+    Ok(Some(BlockWorkspace {
+        block: reader_unit(p),
+        bytes: bytes(Some(p))?,
+    }))
+}
+
+// TODO(rusty-bends-overhaul): bind only the requested, authenticated NIC image alongside the verified routed MME.
+fn verify_images(profile: Option<&Path>, routed: Option<&Path>) -> Result<(), String> {
+    let profile = profile.ok_or("readers require --direct-nic")?;
+    let routed = routed.ok_or("missing routed NIC images")?;
+    direct_owner::check_routed_images()?;
+    crate::engine::shared::nic_profile::check_reports(routed).map_err(|e| e.to_string())?;
+    if profile != routed {
+        direct::stock::preflight(profile)?;
+        let image = |p: &Path| -> std::io::Result<Vec<u8>> {
+            let mut data = vec![];
+            std::fs::File::open(p.join("images").join(direct::profile::NAME))?
+                .take(crate::nic::layout::IMAGE_BYTES as u64 + 1)
+                .read_to_end(&mut data)?;
+            Ok(data)
+        };
+        let expected = image(profile).map_err(|e| e.to_string())?;
+        if expected.len() != crate::nic::layout::IMAGE_BYTES as usize
+            || expected != image(routed).map_err(|e| e.to_string())?
+        {
+            return Err("--direct-nic and routed worker NIC images differ".into());
+        }
+    }
+    Ok(())
+}
+
+fn reader_model(spec: &NemoChonkSpec) -> Result<crate::engine::insight::TapModel, String> {
+    let mut model = crate::engine::nemochonk::tap_model(
+        &crate::model_spec::ModelSpec::from_nemochonk_spec(spec.clone()),
+    )?;
+    // The reader sees a committed BF16 mirror, including when the trunk uses FP8.
+    model.kv_dtype = crate::verified::KvDtype::KvBf16;
+    // A mirror is contiguous. Its chunks can cover the full summary width,
+    // independently of the trunk's 128-position KV allocation granularity.
+    model.kv_chunk = crate::nic::layout::DEF_CHUNK_POS;
+    // TODO(rusty-bends-overhaul): split MQA heads into equal groups over identical
+    // mirrored keys. Every original query contributes exactly once to the score.
+    let limit = crate::nic::layout::MAX_GQ;
+    if model.nkv != 1 {
+        return Err("NemoChonk reader requires shared DSA keys".into());
+    }
+    if model.gq > limit {
+        let groups = (2..=crate::nic::layout::MAX_KV_HEADS)
+            .find(|&n| model.gq.is_multiple_of(n) && model.gq / n <= limit);
+        if let Some(n) = groups {
+            model.nkv = n;
+            model.gq /= n;
+        }
+    }
+    Ok(model)
+}
+
+pub(super) fn plan(
+    spec: &NemoChonkSpec,
+    ctx: u64,
+    lanes: usize,
+    probes: Option<&Path>,
+    nic: bool,
+) -> Result<Option<DirectPlan>, String> {
+    let o = crate::nic::options::get();
+    if o.watchdog || o.recorder {
+        return Err("NemoChonk Direct does not run watchdog or recorder".into());
+    }
+    if !o.radar && !o.asks_probes() && !o.observatory {
+        return Ok(None);
+    }
+    let model = reader_model(spec)?;
+    let plan = direct::DirectPlan::select(
+        model,
+        ctx,
+        direct::Lanes {
+            count: lanes as u64,
+            rows: 1,
+        },
+        probes,
+        true,
+    )?;
+    direct::stock::require_profile(plan.as_ref(), nic, "--direct-nic")?;
+    if plan.is_some() && direct_owner::routed_nic_root().is_none() {
+        return Err("missing routed NIC images".into());
+    }
+    Ok(plan)
+}
+
+pub(crate) fn capture(
+    spec: &NemoChonkSpec,
+    kv: KvCacheFormat,
+) -> Result<Option<TapCaptureConfig>, String> {
+    let o = crate::nic::options::get();
+    let Some(dir) = &o.capture_dir else {
+        return Ok(None);
+    };
+    Ok(Some(TapCaptureConfig {
+        dir: dir.join(crate::observatory::new_id()),
+        block_indices: TapCaptureConfig::parse_block_taps(&o.capture_tensors, spec.blocks.len())?,
+        hidden_dim: spec.dim as u32,
+        n_kv_heads: spec.n_kv_heads as u32,
+        gq: (spec.n_heads / spec.n_kv_heads.max(1)) as u32,
+        head_dim: spec.head_dim as u32,
+        kv_elem_bytes: if kv == KvCacheFormat::Bf16 { 2 } else { 1 },
+    }))
+}
+
+const KEY: u64 = DSA_HEAD_DIM as u64 * 2;
+
+// TODO(rusty-bends-overhaul): every lane owns a disjoint padded key mirror, and only one
+// drained row is presented at a time to the shared Direct copy ring.
+fn sizes(p: &DirectPlan) -> Result<(u64, u64), String> {
+    let m = p.model();
+    let key = if p.radar_unit().is_some() {
+        if m.nkv == 0 || m.dh != DSA_HEAD_DIM as u64 {
+            return Err("unsupported radar geometry".into());
+        }
+        p.max_ctx()
+            .next_multiple_of(m.kv_chunk)
+            .checked_mul(KEY)
+            .and_then(|n| n.checked_mul(m.nkv))
+            .ok_or("key mirror overflow")?
+    } else {
+        0
+    };
+    let units = if p.observes() {
+        m.units
+    } else {
+        u64::from(p.probe_unit().is_some())
+    };
+    let n = m
+        .hidden_stride
+        .checked_mul(units)
+        .and_then(|n| n.checked_add(p.row_bytes().0))
+        .and_then(|n| n.checked_add(key.checked_mul(p.lanes())?))
+        .and_then(|n| n.checked_next_multiple_of(4096))
+        .ok_or("tap planes overflow")?;
+    Ok((n, key))
+}
+
+pub(super) fn bytes(plan: Option<&DirectPlan>) -> Result<u64, String> {
+    let Some(p) = plan else { return Ok(0) };
+    direct::workspace_bytes(plan)?
+        .checked_add(sizes(p)?.0)
+        .ok_or_else(|| "Direct reader size overflow".into())
+}
+
+struct Planes {
+    buf: ResidentBuffer,
+    hidden: BTreeMap<usize, Span>,
+    radar: Option<usize>,
+    query: Option<Span>,
+    keys: Vec<Span>,
+    groups: u64,
+    heads: u64,
+}
+
+impl TapSource for Planes {
+    fn widths(&self) -> Vec<u32> {
+        vec![1]
+    }
+    fn hidden(&self, u: u64, _: usize, _: u32, _: bool) -> Result<View, String> {
+        Ok((
+            self.buf,
+            *self.hidden.get(&(u as usize)).ok_or("no hidden plane")?,
+        ))
+    }
+    fn query(&self, _: u64, _: usize, _: u32, _: bool) -> Result<View, String> {
+        Ok((self.buf, self.query.ok_or("no query plane")?))
+    }
+    fn keys(&self, _: u64, lane: usize) -> Result<View, String> {
+        Ok((self.buf, *self.keys.get(lane).ok_or("no keys")?))
+    }
+    fn attention_blocks(&self, _: u64) -> Result<[Blocks; 2], String> {
+        Ok([self.groups, self.heads].map(|count| Blocks { count, row: KEY }))
+    }
+}
+
+enum Readers {
+    Single(OneLane),
+    Many(LaneTaps),
+}
+const OWN: StepPlanes = StepPlanes::Own {
+    width: 1,
+    odd: false,
+};
+
+struct Nic {
+    planes: Planes,
+    readers: Readers,
+}
+
+// TODO(rusty-bends-overhaul): key replicas follow [chunk, group, position, channel],
+// including a partial restore or accepted step straddling the next chunk.
+fn mirror_rows(
+    mut pos: u64,
+    rows: usize,
+    groups: u64,
+    mut upload: impl FnMut(u64, std::ops::Range<usize>) -> Result<(), String>,
+) -> Result<(), String> {
+    let chunk = crate::nic::layout::DEF_CHUNK_POS;
+    let mut done = 0;
+    while done < rows {
+        let n = (rows - done).min((chunk - pos % chunk) as usize);
+        for group in 0..groups {
+            let start = crate::verified::kv_batch_off(pos / chunk, group, groups, chunk * KEY);
+            upload(
+                start + pos % chunk * KEY,
+                done * KEY as usize..(done + n) * KEY as usize,
+            )?;
+        }
+        done += n;
+        pos += n as u64;
+    }
+    Ok(())
+}
+
+impl Nic {
+    fn bind(
+        p: DirectPlan,
+        dir: &Path,
+        s: &mut DagSession,
+        arcs: &VerifiedArcs,
+    ) -> Result<Self, String> {
+        let (size, key) = sizes(&p)?;
+        let buf = s.alloc_hbm_aligned(size, 4096).map_err(|e| e.to_string())?;
+        let mut offset = 0;
+        let mut take = |n| -> Result<Span, String> {
+            let span = buf.span().subspan(offset, n).map_err(|e| e.to_string())?;
+            offset += n;
+            Ok(span)
+        };
+        let m = p.model();
+        let mut hidden = BTreeMap::new();
+        for u in 0..m.units {
+            if p.observes() || p.probe_unit() == Some(u) {
+                hidden.insert(u as usize, take(m.hidden_stride)?);
+            }
+        }
+        let radar = p.radar_unit().map(|n| n as usize);
+        let query = radar.map(|_| take(p.row_bytes().0)).transpose()?;
+        let mut keys = Vec::new();
+        if radar.is_some() {
+            for _ in 0..p.lanes() {
+                keys.push(take(key)?);
+            }
+        }
+        let planes = Planes {
+            buf,
+            hidden,
+            radar,
+            query,
+            keys,
+            groups: m.nkv,
+            heads: m.nkv * m.gq,
+        };
+        let model = observer::Model::dense(dir, "BF16", m.units as usize, m.hidden_stride);
+        let readers = if p.lanes() == 1 {
+            let source = p.observes().then(|| observer::Source {
+                model,
+                allocation: buf,
+                planes: planes.hidden.values().copied().collect(),
+                max_rows: 1,
+                route_planes: None,
+            });
+            Readers::Single(OneLane::new(Taps::bind(p, &planes, s, arcs, source)?))
+        } else {
+            Readers::Many(LaneTaps::bind(p, &planes, model, s, arcs)?)
+        };
+        Ok(Self { planes, readers })
+    }
+
+    // Rebuild from the actual bound cache after restore. The existing DSA gather
+    // handles both BF16 and group-scaled FP8 without touching trunk state.
+    fn mirror(
+        &self,
+        b: &mut DirectStageBackend,
+        lane: usize,
+        start: u64,
+        rows: usize,
+    ) -> Result<(), String> {
+        let Some(unit) = self.planes.radar else {
+            return Ok(());
+        };
+        let index = *b.sparse_index_of_block.get(&unit).ok_or("no radar cache")?;
+        let cache = b.bound_lane(lane)?.sparse[index].cache;
+        let key = self.planes.keys[lane];
+        if start.checked_add(rows as u64).is_none_or(|n| {
+            n > u64::from(cache.max_len) || n > key.bytes() / KEY / self.planes.groups
+        }) {
+            return Err("radar rows exceed cache".into());
+        }
+        let g = b.dsa_geom;
+        let mut sc = ScratchBump::new(b.arena.scratch.bind(b.arena_base()?)?);
+        let ids = sc.take(g.topk, 1, 4)?;
+        let kg = sc.take(DSA_HEAD_DIM, g.topk, 2)?;
+        let vg = sc.take(DSA_HEAD_DIM, g.topk, 2)?;
+        let step = crate::engine::nemochonk::sparse::lower_gather(
+            g,
+            1,
+            cache.max_len,
+            1,
+            cache.k_cache,
+            cache.v_cache,
+            cache.kv_scale,
+            ids,
+            kg,
+            vg,
+        )
+        .map_err(|e| e.to_string())?;
+        b.ensure_dsa_steps_staged(std::slice::from_ref(&step))?;
+        let mut positions = vec![0; g.topk as usize];
+        for off in (0..rows).step_by(positions.len()) {
+            let n = (rows - off).min(positions.len());
+            let pos = start + off as u64;
+            for (i, x) in positions.iter_mut().enumerate() {
+                *x = (pos + i.min(n - 1) as u64) as i32;
+            }
+            b.upload_i32s(ids, &positions)?;
+            b.run_compute_dag(&[], |binder, bank| {
+                let DsaStep::Kernel(p, t, s) = &step else {
+                    return Err("invalid radar gather".into());
+                };
+                Ok(vec![Node {
+                    op: Operation::Tpc(bank.launch_pinned(binder, p, t, s)?),
+                    after: vec![],
+                }])
+            })?;
+            let data =
+                b.download_bytes(kg.subspan(0, n as u64 * KEY).map_err(|e| e.to_string())?)?;
+            let mut guard = b.shared.lock().map_err(|_| "session poisoned")?;
+            let s = &mut guard.as_mut().ok_or("closed session")?.session;
+            mirror_rows(pos, n, self.planes.groups, |offset, range| {
+                direct_load::upload(
+                    s,
+                    self.planes.buf,
+                    key.address() - self.planes.buf.address() + offset,
+                    &data[range],
+                )
+                .map_err(|e| e.to_string())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn commit(
+        &mut self,
+        s: &mut DagSession,
+        lane: usize,
+        r: &Request,
+        n: usize,
+    ) -> Result<(), String> {
+        let p = &self.planes;
+        for i in 0..n {
+            match &mut self.readers {
+                Readers::Single(t) => t.run(|| ())?,
+                Readers::Many(t) => t.told(s, LaneEvent::Runs, OWN),
+            }
+            let mut put = |span: Span, data: &[u8]| -> Result<(), String> {
+                let size = span.bytes() as usize;
+                let row = data
+                    .get(i * size..(i + 1) * size)
+                    .ok_or("missing committed tap row")?;
+                direct_load::upload(s, p.buf, span.address() - p.buf.address(), row)
+                    .map_err(|e| e.to_string())
+            };
+            for (&unit, &span) in &p.hidden {
+                put(span, r.hidden.get(&unit).ok_or("missing tap block")?)?;
+            }
+            if let Some(q) = p.query {
+                put(q, &r.query)?;
+            }
+            let pos = r.pos as usize + i;
+            match &mut self.readers {
+                Readers::Single(t) => t.step(s, pos, 1, 1)?,
+                Readers::Many(t) => t.told(
+                    s,
+                    LaneEvent::Wrote(&[Stepped {
+                        lane,
+                        pos,
+                        rows: 1,
+                        reply: true,
+                    }]),
+                    OWN,
+                ),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn reader_unit(p: &DirectPlan) -> usize {
+    p.radar_unit().or_else(|| p.probe_unit()).unwrap_or(0) as usize
+}
+
+/// All peers reconstruct the same plan. Only the owner binds a reader, so
+/// query and key planes stay local and observatory sees the full model once.
+pub(in crate::engine::nemochonk) struct LayerShare {
+    pub(super) owner: bool,
+    local: std::ops::Range<usize>,
+    units: usize,
+    observe: bool,
+    probe: Option<usize>,
+    stride: usize,
+}
+
+impl LayerShare {
+    pub(super) fn new(p: &DirectPlan, arena: &StageArenaPlan) -> Self {
+        Self::for_range(p, arena.block_start..arena.block_end)
+    }
+
+    fn for_range(p: &DirectPlan, local: std::ops::Range<usize>) -> Self {
+        Self {
+            owner: local.contains(&reader_unit(p)),
+            local,
+            units: p.model().units as usize,
+            observe: p.observes(),
+            probe: p.probe_unit().map(|u| u as usize),
+            stride: p.model().hidden_stride as usize,
+        }
+    }
+
+    // TODO(rusty-bends-overhaul): at the widest step the owner can receive exactly the sum of peer frames.
+    pub(super) fn validate_split(p: &DirectPlan, split: &PlacementPlan) -> Result<(), String> {
+        let mut sent = 0usize;
+        let mut received = None;
+        for s in &split.stages {
+            let share = Self::for_range(p, s.block_start..s.block_end);
+            if s.block_start >= s.block_end || s.block_end > share.units {
+                return Err("invalid observation layer range".into());
+            }
+            let plane = share
+                .stride
+                .checked_mul(s.step_rows as usize)
+                .ok_or("observation row overflow")?;
+            let bytes = share.payload_bytes(plane)?;
+            if share.owner {
+                if received.replace(bytes).is_some() {
+                    return Err("multiple observation owners".into());
+                }
+            } else {
+                sent = sent
+                    .checked_add(bytes)
+                    .ok_or("observation frame overflow")?;
+            }
+        }
+        if received != Some(sent) {
+            return Err("observation frame sizes disagree".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::engine::nemochonk) fn fixture(rank: usize, world: usize) -> Self {
+        Self {
+            owner: rank == world / 2,
+            local: rank * 12..(rank + 1) * 12,
+            units: world * 12,
+            observe: true,
+            probe: None,
+            stride: 16,
+        }
+    }
+
+    fn wants(&self, unit: usize) -> bool {
+        self.observe || self.probe == Some(unit)
+    }
+
+    // Peers read existing trunk planes into host memory. The wire adds a u32
+    // index to each selected layer, with no additional HBM on those stages.
+    // TODO(rusty-bends-overhaul): only remote planes enter the owner and every peer frame fits the wire.
+    fn payload_bytes(&self, plane: usize) -> Result<usize, String> {
+        let count = if self.observe {
+            if self.owner {
+                self.units - self.local.len()
+            } else {
+                self.local.len()
+            }
+        } else {
+            usize::from(
+                self.probe
+                    .is_some_and(|u| self.local.contains(&u) != self.owner),
+            )
+        };
+        plane
+            .checked_add(4)
+            .and_then(|n| n.checked_mul(count))
+            .filter(|&n| n <= crate::engine::multi_card::worker::OBSERVATION_BYTES)
+            .ok_or_else(|| "committed layer payload too large".into())
+    }
+
+    // TODO(rusty-bends-overhaul): copy only committed rows, with exactly one plane per selected layer in global order.
+    pub(in crate::engine::nemochonk) fn exchange(
+        &self,
+        rows: usize,
+        hidden: &mut BTreeMap<usize, Vec<u8>>,
+        mut incoming: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let size = self
+            .stride
+            .checked_mul(rows)
+            .ok_or("observation row overflow")?;
+        let bytes = self.payload_bytes(size)?;
+        if incoming.len() != if self.owner { bytes } else { 0 } {
+            return Err("unexpected observation payload length".into());
+        }
+        let mut out = Vec::with_capacity(if self.owner { 0 } else { bytes });
+        for unit in 0..self.units {
+            // A peer sends its own layers. The reader consumes only remote ones.
+            let local = self.local.contains(&unit);
+            let exchange = if self.owner { !local } else { local };
+            if !exchange || !self.wants(unit) {
+                continue;
+            }
+            if self.owner {
+                let (id, rest) = incoming.split_at_checked(4).ok_or("missing layer index")?;
+                let (data, rest) = rest.split_at_checked(size).ok_or("short committed layer")?;
+                if id != (unit as u32).to_le_bytes() || hidden.contains_key(&unit) {
+                    return Err("duplicate or out-of-order observation layer".into());
+                }
+                hidden.insert(unit, data.to_vec());
+                incoming = rest;
+            } else {
+                let data = hidden
+                    .get(&unit)
+                    .and_then(|p| p.get(..size))
+                    .ok_or("missing committed layer")?;
+                out.extend_from_slice(&(unit as u32).to_le_bytes());
+                out.extend_from_slice(data);
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct Request {
+    tapped: bool,
+    id: u64,
+    pos: u64,
+    tap: Option<InsightTap>,
+    writer: Option<TapCaptureWriter>,
+    hidden: BTreeMap<usize, Vec<u8>>,
+    query: Vec<u8>,
+}
+
+pub(in crate::engine::nemochonk) fn write_frames(
+    bytes: &mut Vec<u8>,
+    items: Vec<crate::nic::insight::Item>,
+) -> Result<(), String> {
+    for item in items {
+        let (step, from, 1) = link::extent_of(&item).ok_or("unexpected tap")? else {
+            return Err("invalid committed frame".into());
+        };
+        let mut row = vec![];
+        link::write_items(&mut row, [item], true, |kind| match kind {
+            link::Kind::Radar => 1,
+            link::Kind::Probes => 2,
+        })
+        .map_err(|e| e.to_string())?;
+        bytes.push(row[0]);
+        bytes.extend(step.to_le_bytes());
+        bytes.extend(from.to_le_bytes());
+        bytes.extend(&row[1..]);
+    }
+
+    Ok(())
+}
+
+impl Request {
+    fn frames(&self) -> Result<Vec<u8>, String> {
+        let mut bytes = vec![];
+        link::write_observations(&mut bytes, 0).map_err(|e| e.to_string())?;
+        if let Some(tap) = &self.tap {
+            write_frames(&mut bytes, tap.drain())?;
+            if let Some(reason) = tap.take_no_readout() {
+                bytes.push(3);
+                bytes.extend(reason.as_bytes());
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn capture(
+        &mut self,
+        lane: usize,
+        dim: usize,
+        inputs: &[i32],
+        outputs: &[i32],
+    ) -> Result<(), String> {
+        let Some(w) = &mut self.writer else {
+            return Ok(());
+        };
+        let n = inputs.len();
+        let mut slices = BTreeMap::new();
+        for &unit in w.local_blocks() {
+            let data = self
+                .hidden
+                .get(&unit)
+                .and_then(|v| v.get(..n * dim * 2))
+                .ok_or("missing committed capture rows")?;
+            slices.insert(unit, data);
+        }
+        w.record_step(
+            &TapStepMeta {
+                path_code: u32::from(n > 1),
+                slot: lane as u32,
+                total_rows: n as u32,
+                cursor: self.pos,
+                toks_in: inputs,
+                toks_out: outputs,
+                top1: &[],
+            },
+            &slices,
+        )
+    }
+}
+
+pub(super) struct Observations {
+    share: Option<LayerShare>,
+    nic: Option<Nic>,
+    capture: Option<TapCaptureConfig>,
+    lanes: Vec<Option<Request>>,
+    sequence: u64,
+    pub(super) hbm: u64,
+}
+
+impl Observations {
+    pub(super) fn new(
+        arena: &StageArenaPlan,
+        dir: &Path,
+        capture: Option<TapCaptureConfig>,
+        plan: Option<DirectPlan>,
+        share: Option<LayerShare>,
+        session: &mut DagSession,
+        arcs: &VerifiedArcs,
+    ) -> Result<Self, String> {
+        let hbm = bytes(plan.as_ref())?;
+        let nic = plan.map(|p| Nic::bind(p, dir, session, arcs)).transpose()?;
+        Ok(Self {
+            nic,
+            share,
+            capture,
+            lanes: (0..arena.lanes).map(|_| None).collect(),
+            sequence: 0,
+            hbm,
+        })
+    }
+
+    pub(super) fn active(&self, lane: usize) -> bool {
+        self.lanes
+            .get(lane)
+            .and_then(Option::as_ref)
+            .is_some_and(|r| {
+                r.writer.is_some()
+                    || (r.tapped
+                        && (self.nic.is_some()
+                            || self.share.as_ref().is_some_and(|s| {
+                                s.observe || s.probe.is_some_and(|u| s.local.contains(&u))
+                            })))
+            })
+    }
+
+    pub(super) fn wants(&self, lane: usize, unit: usize) -> bool {
+        self.lanes[lane].as_ref().is_some_and(|r| {
+            r.writer
+                .as_ref()
+                .is_some_and(|w| w.local_blocks().contains(&unit))
+                || (r.tapped && self.share.as_ref().is_some_and(|s| s.wants(unit)))
+        })
+    }
+
+    pub(super) fn retain(&mut self, lane: usize, unit: usize, bytes: &[u8]) {
+        if let Some(r) = &mut self.lanes[lane] {
+            r.hidden.entry(unit).or_default().extend_from_slice(bytes);
+        }
+    }
+    pub(super) fn radar(&self, lane: usize, unit: usize) -> bool {
+        self.lanes[lane].as_ref().is_some_and(|r| r.tapped)
+            && self
+                .nic
+                .as_ref()
+                .is_some_and(|n| n.planes.radar == Some(unit))
+    }
+    pub(super) fn query(&mut self, lane: usize, bytes: &[u8]) {
+        if let Some(r) = &mut self.lanes[lane] {
+            r.query.extend_from_slice(bytes);
+        }
+    }
+
+    // TODO(rusty-bends-overhaul): only the active request may advance the lane's cursor.
+    // Discard the entire proposal after each decision, including every rejected row.
+    pub(super) fn process(
+        &mut self,
+        b: &mut DirectStageBackend,
+        lane: usize,
+        id: u64,
+        event: Observation,
+    ) -> Result<Vec<u8>, String> {
+        let slot = self.lanes.get_mut(lane).ok_or("unknown observation lane")?;
+        let shared = b.shared.clone();
+        let session = || shared.lock().map_err(|_| "session poisoned");
+        if let Observation::Begin {
+            prompt,
+            cached,
+            base,
+        } = event
+        {
+            if slot.is_some() || cached > prompt.len() as u64 {
+                return Err("invalid observation start".into());
+            }
+            self.sequence += 1;
+            let mut writer = if let Some(mut c) = self.capture.clone() {
+                c.dir
+                    .push(format!("request-{}-{id}-lane-{lane}", self.sequence));
+                TapCaptureWriter::open_for_stage(
+                    &c,
+                    b.arena.rank,
+                    b.arena.world_size,
+                    b.arena.block_start,
+                    b.arena.block_end,
+                )?
+            } else {
+                None
+            };
+            if let Some(w) = &mut writer {
+                w.begin_request(&prompt)?;
+            }
+            let tap = base.filter(|_| self.nic.is_some()).map(|base| {
+                let t = InsightTap::for_job(id);
+                t.set_base(base);
+                t
+            });
+            let len = prompt.len();
+            if let Some(nic) = self.nic.as_mut().filter(|_| tap.is_some()) {
+                nic.mirror(b, lane, 0, len)?;
+                match &mut nic.readers {
+                    Readers::Single(t) => {
+                        t.begin(tap.clone(), len)?;
+                        t.prefilled(len, cached);
+                    }
+                    Readers::Many(t) => {
+                        let mut guard = session()?;
+                        let s = &mut guard.as_mut().ok_or("closed session")?.session;
+                        for e in [
+                            LaneEvent::Begins {
+                                lane,
+                                tap: tap.as_ref(),
+                                kept: 0,
+                                prompt: len,
+                                reused: cached as usize,
+                            },
+                            LaneEvent::Read { lane, rows: len },
+                            LaneEvent::First { lane },
+                        ] {
+                            t.told(s, e, OWN);
+                        }
+                    }
+                }
+            }
+            *slot = Some(Request {
+                tapped: base.is_some(),
+                id,
+                pos: len as u64,
+                tap,
+                writer,
+                hidden: BTreeMap::new(),
+                query: vec![],
+            });
+            return Ok(vec![]);
+        }
+        let r = slot
+            .as_mut()
+            .filter(|r| r.id == id)
+            .ok_or("stale observation request")?;
+        let ending = matches!(event, Observation::End);
+        let mut outgoing = vec![];
+        match event {
+            Observation::Commit {
+                pos,
+                inputs,
+                outputs,
+                layers,
+            } => {
+                let n = inputs.len();
+                if pos != r.pos || n == 0 || n != outputs.len() {
+                    return Err("invalid observation cursor".into());
+                }
+                if let Some(s) = self.share.as_ref().filter(|_| r.tapped) {
+                    outgoing = s.exchange(n, &mut r.hidden, &layers)?;
+                } else if !layers.is_empty() {
+                    return Err("unsolicited observation layers".into());
+                }
+                if let Some(nic) = self.nic.as_mut().filter(|_| r.tap.is_some()) {
+                    nic.mirror(b, lane, pos, n)?;
+                    let mut guard = session()?;
+                    nic.commit(
+                        &mut guard.as_mut().ok_or("closed session")?.session,
+                        lane,
+                        r,
+                        n,
+                    )?;
+                }
+                r.capture(lane, b.spec.dim as usize, &inputs, &outputs)?;
+                r.pos += n as u64;
+                r.hidden.clear();
+                r.query.clear();
+            }
+            Observation::End => {
+                if let Some(w) = &mut r.writer {
+                    w.flush()?;
+                }
+                if let Some(nic) = self.nic.as_mut().filter(|_| r.tap.is_some()) {
+                    match &mut nic.readers {
+                        Readers::Single(t) => t.end()?,
+                        Readers::Many(t) => t.told(
+                            &mut session()?.as_mut().ok_or("closed session")?.session,
+                            LaneEvent::Ends { lane },
+                            OWN,
+                        ),
+                    }
+                }
+            }
+            Observation::Begin { .. } => unreachable!(),
+        }
+        let bytes = if r.tap.is_some() {
+            r.frames()?
+        } else {
+            outgoing
+        };
+        if ending {
+            *slot = None;
+        }
+        Ok(bytes)
+    }
+
+    pub(super) fn close(self) -> Result<(), String> {
+        match self.nic.map(|nic| nic.readers) {
+            Some(Readers::Single(mut t)) => t.close(),
+            Some(Readers::Many(t)) => t.close(),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::nemochonk::cards::{pci::parse_pci_list, placement::plan_placement_in};
+
+    #[test]
+    fn missing_or_unverified_reader_images_are_refused_before_open() {
+        let missing = Path::new("missing-reader-images");
+        assert!(verify_images(None, Some(missing))
+            .unwrap_err()
+            .contains("--direct-nic"));
+        assert!(verify_images(Some(missing), None).is_err());
+        assert!(verify_images(Some(missing), Some(missing)).is_err());
+    }
+
+    #[test]
+    fn nano_readers_reserve_every_lane_on_the_owner() {
+        assert_eq!(bytes(None).unwrap(), 0);
+        let spec = crate::engine::nemochonk::spec::tests::nano_spec_for_tests();
+        let m = reader_model(&spec).unwrap();
+        for count in [1, 4, 8, 16] {
+            for (radar, probe, observe) in [
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+                (true, true, true),
+            ] {
+                let plan = DirectPlan::planned_lanes(
+                    m.clone(),
+                    32769,
+                    direct::Lanes { count, rows: 1 },
+                    radar,
+                    probe,
+                    observe,
+                )
+                .unwrap();
+                let n = bytes(Some(&plan)).unwrap();
+                let hidden = m.hidden_stride * if observe { m.units } else { u64::from(probe) };
+                let attention = if radar {
+                    assert_eq!(plan.radar_unit(), m.default_radar_unit);
+                    (33792 * count + m.gq) * KEY
+                } else {
+                    0
+                };
+                assert_eq!(
+                    n,
+                    plan.hbm_bytes().next_multiple_of(4096)
+                        + (attention + hidden).next_multiple_of(4096)
+                );
+                let w = workspace(Some(&plan)).unwrap().unwrap();
+                assert_eq!((w.block, w.bytes), (reader_unit(&plan), n));
+            }
+        }
+    }
+
+    #[test]
+    fn flash_only_charges_the_stage_holding_the_reader_layer() {
+        let spec = crate::engine::nemochonk::spec::tests::flash_spec_for_tests();
+        for ctx in [262144, 524288, 1048576] {
+            let plan = DirectPlan::planned_lanes(
+                reader_model(&spec).unwrap(),
+                ctx,
+                direct::Lanes { count: 1, rows: 1 },
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            let w = workspace(Some(&plan)).unwrap().unwrap();
+            let model = plan.model();
+            assert_eq!(model.nkv * model.gq, spec.n_heads);
+            assert_eq!(model.nkv, 2);
+            assert!(w.bytes >= ctx * KEY * model.nkv);
+            let cards = parse_pci_list("01:00.0,02:00.0,03:00.0,04:00.0")
+                .unwrap()
+                .into_iter()
+                .map(CardBudget::test_hl225)
+                .collect();
+            let req = PlacementRequest::from_spec(
+                &spec,
+                SpecPlacementOpts {
+                    state: spec.default_state_opts(ctx, 1),
+                    max_step_rows: 8,
+                    tile_rows: 1024,
+                    prefix_slots: 0,
+                    include_vision: true,
+                    include_mtp: true,
+                    kernel_code_bytes_per_card: 16 << 20,
+                    border_buffers: 2,
+                },
+                cards,
+            )
+            .unwrap();
+            let split = plan_placement_in(&req, Some(w), None).unwrap();
+            LayerShare::validate_split(&plan, &split).unwrap();
+            let mut mismatch = split.clone();
+            mismatch.stages[0].step_rows += 1;
+            assert!(LayerShare::validate_split(&plan, &mismatch).is_err());
+            let mut recovered = 0;
+            for stage in &split.stages {
+                let base = req.cards[stage.rank].session_reserve_bytes;
+                let owns = (stage.block_start..stage.block_end).contains(&w.block);
+                assert_eq!(
+                    stage.session_reserve_bytes,
+                    base + if owns { w.bytes } else { 0 }
+                );
+                recovered += base + w.bytes - stage.session_reserve_bytes;
+                assert!(stage.fits());
+            }
+            assert_eq!(recovered, 3 * w.bytes);
+            eprintln!("ctx={ctx} recovered per peer {} bytes", w.bytes);
+            for bad in [
+                BlockWorkspace {
+                    block: spec.blocks.len(),
+                    ..w
+                },
+                BlockWorkspace {
+                    bytes: u64::MAX,
+                    ..w
+                },
+                BlockWorkspace { bytes: 0, ..w },
+            ] {
+                assert!(plan_placement_in(&req, Some(bad), None).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn radar_replicas_match_every_key_across_chunk_boundaries() {
+        let chunk = crate::nic::layout::DEF_CHUNK_POS;
+        for groups in [1, 2, 4] {
+            let mut copies = vec![];
+            mirror_rows(chunk - 2, 5, groups, |offset, range| {
+                copies.push((
+                    offset / KEY,
+                    range.start as u64 / KEY,
+                    range.len() as u64 / KEY,
+                ));
+                Ok(())
+            })
+            .unwrap();
+            for g in 0..groups {
+                assert_eq!(copies[g as usize], ((g + 1) * chunk - 2, 0, 2));
+                assert_eq!(copies[(g + groups) as usize], ((groups + g) * chunk, 2, 3));
+            }
+        }
+    }
+
+    #[test]
+    fn peer_taps_use_bounded_host_frames_only_for_selected_layers() {
+        for rank in 0..4 {
+            let mut s = LayerShare::fixture(rank, 4);
+            assert_eq!(
+                s.payload_bytes(32).unwrap(),
+                if rank == 2 { 36 * 36 } else { 12 * 36 }
+            );
+            assert!(s.payload_bytes(usize::MAX).is_err());
+            assert!(s
+                .payload_bytes(crate::engine::multi_card::worker::OBSERVATION_BYTES)
+                .is_err());
+            s.observe = false;
+            assert_eq!(s.payload_bytes(32).unwrap(), 0);
+            s.probe = Some(12);
+            assert_eq!(
+                s.payload_bytes(32).unwrap(),
+                if matches!(rank, 1 | 2) { 36 } else { 0 }
+            );
+        }
+    }
+
+    #[test]
+    fn only_globally_ordered_committed_layers_reach_the_reader() {
+        let mut planes = BTreeMap::new();
+        let mut all = vec![];
+        for rank in [0, 1, 3] {
+            let s = LayerShare::fixture(rank, 4);
+            let mut proposed = BTreeMap::new();
+            for u in s.local.clone() {
+                proposed.insert(u, [vec![u as u8; 32], vec![255; 32]].concat());
+            }
+            assert!(s.exchange(5, &mut proposed, &[]).is_err());
+            all.extend(s.exchange(2, &mut proposed, &[]).unwrap());
+        }
+        let s = LayerShare::fixture(2, 4);
+        assert_eq!(all.len(), 36 * 36);
+        for malformed in [
+            &all[..all.len() - 1],
+            &all[36..],
+            &[all.clone(), vec![1]].concat()[..],
+        ] {
+            assert!(s.exchange(2, &mut BTreeMap::new(), malformed).is_err());
+        }
+        s.exchange(2, &mut planes, &all).unwrap();
+        assert_eq!(planes.len(), 36);
+        for (u, data) in &planes {
+            assert!(!s.local.contains(u));
+            assert_eq!(data, &vec![*u as u8; 32]);
+        }
+        assert!(s.exchange(2, &mut planes, &all).is_err());
+    }
+
+    #[test]
+    fn capture_only_writes_the_committed_prefix_to_each_request_and_rank() {
+        let root = std::env::temp_dir().join(crate::observatory::new_id());
+        for world in [1, 4] {
+            for lane in 0..16 {
+                for rank in 0..world {
+                    let tag = (lane * 4 + rank) as u8;
+                    let cfg = TapCaptureConfig {
+                        dir: root.join(format!("{world}-{lane}")),
+                        block_indices: (0..world).collect(),
+                        hidden_dim: 2,
+                        n_kv_heads: 1,
+                        gq: 16,
+                        head_dim: 256,
+                        kv_elem_bytes: 1,
+                    };
+                    let mut writer =
+                        TapCaptureWriter::open_for_stage(&cfg, rank, world, rank, rank + 1)
+                            .unwrap()
+                            .unwrap();
+                    writer.begin_request(&[2, 3]).unwrap();
+                    let mut r = Request {
+                        tapped: false,
+                        id: lane as u64,
+                        pos: 2,
+                        tap: None,
+                        writer: Some(writer),
+                        hidden: BTreeMap::from([(rank, [vec![tag; 8], vec![255; 8]].concat())]),
+                        query: vec![],
+                    };
+                    r.capture(lane, 2, &[7, 8], &[8, 9]).unwrap();
+                    let mut w = r.writer.unwrap();
+                    w.flush().unwrap();
+                    let data = std::fs::read(w.path()).unwrap();
+                    assert_eq!(&data[data.len() - 8..], &[tag; 8]);
+                    assert_eq!(
+                        u32::from_le_bytes(
+                            data[data.len() - 12..data.len() - 8].try_into().unwrap()
+                        ),
+                        8
+                    );
+                }
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

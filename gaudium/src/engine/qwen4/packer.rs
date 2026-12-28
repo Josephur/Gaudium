@@ -73,7 +73,7 @@ pub(crate) fn is_q4_weight_or_table(name: &str) -> bool {
             return true;
         }
     }
-    crate::engine::qwen3::is_weight_or_table(name)
+    crate::engine::shared::wave_names::is_weight_or_table(name)
 }
 
 /// `L<digits>_<suffix>` -> `(layer, suffix)`.

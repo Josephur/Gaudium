@@ -1,0 +1,24 @@
+[package]
+name = "gaudium-pictures"
+version = "0.0.3"
+edition = "2021"
+license = "MIT"
+description = "The readers of pictures, sounds and PDF files"
+
+[features]
+default = []
+rattle = ["dep:gaudium-rattle", "gaudium-both/rattle", "gaudium-base/rattle"]
+rattle-trial = ["rattle", "gaudium-both/rattle-trial", "gaudium-base/rattle-trial"]
+
+[dependencies]
+gaudium-both = { path = "../both" }
+gaudium-base = { path = "../base" }
+gaudium-rattle = { path = "../rattle", optional = true }
+
+[[example]]
+name = "media_times"
+required-features = ["rattle"]
+
+[[example]]
+name = "media_rust_and_rattle"
+required-features = ["rattle"]

@@ -1,0 +1,460 @@
+//! Character-class lookup and pre-tokenization piece splitting (Qwen2, Qwen3.5, LetterCase,
+//! Tekken v15) in `#![never_panics]` Rattle.
+#![dialect(Rust)]
+
+use super::{next_utf8, UTF8_VALID};
+
+const PRETOK_OK: u8 = 0;
+const PRETOK_NEED_ROOM: u8 = 1;
+const PRETOK_BAD_MODE: u8 = 2;
+const PRETOK_INVALID_UTF8: u8 = 3;
+
+const MODE_QWEN2: u8 = 0;
+const MODE_QWEN35: u8 = 1;
+const MODE_LETTER_CASE: u8 = 2;
+const MODE_TEKKEN_V15: u8 = 3;
+
+const CLS_OTHER: u8 = 0;
+const CLS_UPPER: u8 = 1;
+const CLS_LOWER: u8 = 2;
+const CLS_BOTH: u8 = 3;
+const CLS_MARK: u8 = 4;
+const CLS_NUMBER: u8 = 5;
+const CLS_SPACE: u8 = 6;
+
+const FLAG_L: u8 = 1;
+const FLAG_M: u8 = 2;
+const FLAG_N: u8 = 4;
+const FLAG_WS: u8 = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PretokResult {
+    pub status: u8,
+    pub n_pieces: usize,
+    pub n_chars: usize,
+}
+
+#[inline(always)]
+fn char_class_of(runs: &[u32], cp: u32) -> u8 {
+    if cp > 0x10FFFF || runs.is_empty() {
+        return CLS_OTHER;
+    }
+    let key = (cp << 3) | 7;
+    let mut lo = 0usize;
+    let mut hi = runs.len();
+    while lo < hi && hi <= runs.len() {
+        let mid = lo + (hi - lo) / 2;
+        if runs[mid] <= key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let idx = lo.saturating_sub(1);
+    if idx < runs.len() {
+        let c = (runs[idx] & 7) as u8;
+        if c <= CLS_SPACE { c } else { CLS_OTHER }
+    } else {
+        CLS_OTHER
+    }
+}
+
+/// Character class ID (`0..=6`) of Unicode code point `cp` from `runs` (`CLASS_RUNS`).
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_char_class(cp: u32, runs: &[u32]) -> u8 {
+    char_class_of(runs, cp)
+}
+
+#[inline(always)]
+fn cls_to_flags(c: u8) -> u8 {
+    match c {
+        CLS_UPPER | CLS_LOWER | CLS_BOTH => FLAG_L,
+        CLS_MARK => FLAG_M,
+        CLS_NUMBER => FLAG_N,
+        CLS_SPACE => FLAG_WS,
+        _ => 0,
+    }
+}
+
+#[inline(always)]
+fn fold_contraction_char(chars: &[u32], n: usize, k: usize) -> u32 {
+    if k >= n || k >= chars.len() {
+        return 0;
+    }
+    let u = chars[k];
+    if u >= b'A' as u32 && u <= b'Z' as u32 {
+        u + 32
+    } else if u == 0x017F {
+        b's' as u32
+    } else {
+        u
+    }
+}
+
+#[inline(always)]
+fn qwen_fl(cls: &[u8], n: usize, k: usize) -> u8 {
+    if k < n && k < cls.len() { cls_to_flags(cls[k]) } else { 0 }
+}
+
+fn match_qwen_at(chars: &[u32], cls: &[u8], n: usize, i: usize, include_marks: bool) -> usize {
+    if i >= n || i >= chars.len() {
+        return n;
+    }
+    // 1. Contractions: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+    if chars[i] == b'\'' as u32 && n - i > 1 {
+        let a = fold_contraction_char(chars, n, i + 1);
+        if a == b's' as u32 || a == b't' as u32 || a == b'm' as u32 || a == b'd' as u32 {
+            return i + 2;
+        }
+        let b = fold_contraction_char(chars, n, i + 2);
+        if n - i > 2
+            && ((a == b'r' as u32 && b == b'e' as u32)
+                || (a == b'v' as u32 && b == b'e' as u32)
+                || (a == b'l' as u32 && b == b'l' as u32))
+        {
+            return i + 3;
+        }
+    }
+
+    let f0 = qwen_fl(cls, n, i);
+    let lm = if include_marks { FLAG_L | FLAG_M } else { FLAG_L };
+
+    // 2. [^\r\n\p{L}\p{N}]?[\p{L}(\p{M})]+
+    if (f0 & FLAG_L) != 0 {
+        let mut k = i;
+        while k < n && (qwen_fl(cls, n, k) & lm) != 0 {
+            k += 1;
+        }
+        return k;
+    }
+    if chars[i] != b'\r' as u32 && chars[i] != b'\n' as u32 && (f0 & FLAG_N) == 0 {
+        if (qwen_fl(cls, n, i + 1) & lm) != 0 {
+            let mut k = i + 1;
+            while k < n && (qwen_fl(cls, n, k) & lm) != 0 {
+                k += 1;
+            }
+            return k;
+        }
+        if (f0 & lm) != 0 {
+            let mut k = i;
+            while k < n && (qwen_fl(cls, n, k) & lm) != 0 {
+                k += 1;
+            }
+            return k;
+        }
+    }
+
+    // 3. \p{N}
+    if (f0 & FLAG_N) != 0 {
+        return i + 1;
+    }
+
+    // 4.  ?[^\s\p{L}(\p{M})\p{N}]+[\r\n]*
+    let mask_not_other = FLAG_WS | lm | FLAG_N;
+    let mut k = i;
+    if chars[i] == b' ' as u32 && i + 1 < n && (qwen_fl(cls, n, i + 1) & mask_not_other) == 0 {
+        k = i + 1;
+    }
+    if k < n && (qwen_fl(cls, n, k) & mask_not_other) == 0 {
+        while k < n && (qwen_fl(cls, n, k) & mask_not_other) == 0 {
+            k += 1;
+        }
+        while k < n && k < chars.len() && (chars[k] == b'\r' as u32 || chars[k] == b'\n' as u32) {
+            k += 1;
+        }
+        return k;
+    }
+
+    // 5-7. Whitespace runs
+    if (f0 & FLAG_WS) != 0 {
+        let mut j = i;
+        while j < n && (qwen_fl(cls, n, j) & FLAG_WS) != 0 {
+            j += 1;
+        }
+        let mut q = j;
+        while q > i {
+            let prev = q - 1;
+            if prev < chars.len() && (chars[prev] == b'\r' as u32 || chars[prev] == b'\n' as u32) {
+                return q;
+            }
+            q = prev;
+        }
+        if j == n {
+            return j;
+        }
+        if j > i + 1 {
+            return j - 1;
+        }
+        return j;
+    }
+
+    i + 1
+}
+
+#[inline(always)]
+fn lc_is_upper(cls: &[u8], n: usize, k: usize) -> bool {
+    if k < n && k < cls.len() {
+        let c = cls[k];
+        c == CLS_UPPER || c == CLS_BOTH || c == CLS_MARK
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn lc_is_lower(cls: &[u8], n: usize, k: usize) -> bool {
+    if k < n && k < cls.len() {
+        let c = cls[k];
+        c == CLS_LOWER || c == CLS_BOTH || c == CLS_MARK
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn lc_is_prefix(chars: &[u32], cls: &[u8], n: usize, k: usize) -> bool {
+    if k < n && k < chars.len() && k < cls.len() {
+        let c = cls[k];
+        c != CLS_UPPER
+            && c != CLS_LOWER
+            && c != CLS_BOTH
+            && c != CLS_NUMBER
+            && chars[k] != b'\r' as u32
+            && chars[k] != b'\n' as u32
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn lc_is_other(cls: &[u8], n: usize, k: usize) -> bool {
+    if k < n && k < cls.len() {
+        let c = cls[k];
+        c == CLS_OTHER || c == CLS_MARK
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+fn lc_contraction_end(chars: &[u32], n: usize, end: usize) -> usize {
+    if end >= n || end >= chars.len() || chars[end] != b'\'' as u32 || n - end < 2 {
+        return end;
+    }
+    let f1 = fold_contraction_char(chars, n, end + 1);
+    if f1 == b's' as u32 || f1 == b't' as u32 || f1 == b'm' as u32 || f1 == b'd' as u32 {
+        return end + 2;
+    }
+    if n - end >= 3 {
+        let f2 = fold_contraction_char(chars, n, end + 2);
+        if ((f1 == b'r' as u32 || f1 == b'v' as u32) && f2 == b'e' as u32)
+            || (f1 == b'l' as u32 && f2 == b'l' as u32)
+        {
+            return end + 3;
+        }
+    }
+    end
+}
+
+fn match_letter_case_at(
+    chars: &[u32],
+    cls: &[u8],
+    n: usize,
+    i: usize,
+    allow_contractions: bool,
+    right_align_digits: bool,
+) -> usize {
+    if i >= n || i >= chars.len() || i >= cls.len() {
+        return n;
+    }
+    // 1. P? U* L+ C?
+    for pass in 0..2 {
+        let take = pass == 0;
+        if take && !lc_is_prefix(chars, cls, n, i) {
+            continue;
+        }
+        let k0 = if take { i + 1 } else { i };
+        let mut u_end = k0;
+        while u_end < n && lc_is_upper(cls, n, u_end) {
+            u_end += 1;
+        }
+        let mut p = u_end;
+        loop {
+            if lc_is_lower(cls, n, p) {
+                let mut end = p;
+                while end < n && lc_is_lower(cls, n, end) {
+                    end += 1;
+                }
+                return if allow_contractions { lc_contraction_end(chars, n, end) } else { end };
+            }
+            if p <= k0 {
+                break;
+            }
+            p -= 1;
+        }
+    }
+    // 2. P? U+ L* C?
+    for pass in 0..2 {
+        let take = pass == 0;
+        if take && !lc_is_prefix(chars, cls, n, i) {
+            continue;
+        }
+        let k0 = if take { i + 1 } else { i };
+        let mut u_end = k0;
+        while u_end < n && lc_is_upper(cls, n, u_end) {
+            u_end += 1;
+        }
+        if u_end > k0 {
+            let mut end = u_end;
+            while end < n && lc_is_lower(cls, n, end) {
+                end += 1;
+            }
+            return if allow_contractions { lc_contraction_end(chars, n, end) } else { end };
+        }
+    }
+    // 3. \p{N}{1,3} (left-aligned or Tekken v15 right-aligned)
+    if cls[i] == CLS_NUMBER {
+        if right_align_digits {
+            let mut end = i;
+            while end < n && end < cls.len() && cls[end] == CLS_NUMBER {
+                end += 1;
+            }
+            let len = end.saturating_sub(i);
+            let rem = len % 3;
+            let step = if rem == 0 { 3usize } else { rem };
+            return if step <= n - i { i + step } else { n };
+        }
+        let mut k = i + 1;
+        while k < n && k < cls.len() && k >= i && k - i < 3 && cls[k] == CLS_NUMBER {
+            k += 1;
+        }
+        return k;
+    }
+    // 4.  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    let k0 = if chars[i] == b' ' as u32 && lc_is_other(cls, n, i + 1) { i + 1 } else { i };
+    if lc_is_other(cls, n, k0) {
+        let mut k = k0;
+        while k < n && lc_is_other(cls, n, k) {
+            k += 1;
+        }
+        while k < n && k < chars.len() && (chars[k] == b'\r' as u32 || chars[k] == b'\n' as u32 || chars[k] == b'/' as u32) {
+            k += 1;
+        }
+        return k;
+    }
+    // 5-7. Whitespace runs
+    if cls[i] == CLS_SPACE {
+        let mut j = i;
+        while j < n && j < cls.len() && cls[j] == CLS_SPACE {
+            j += 1;
+        }
+        let mut q = j;
+        while q > i {
+            let prev = q - 1;
+            if prev < chars.len() && (chars[prev] == b'\r' as u32 || chars[prev] == b'\n' as u32) {
+                return q;
+            }
+            q = prev;
+        }
+        if j == n {
+            return j;
+        }
+        if j > i + 1 {
+            return j - 1;
+        }
+        return j;
+    }
+    i + 1
+}
+
+/// Splits UTF-8 `text` into pre-tokenizer pieces for `mode` (`0`=Qwen2, `1`=Qwen3.5, `2`=LetterCase,
+/// `3`=TekkenV15), writing piece end byte offsets into `ends[..res.n_pieces]`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_pretok_split(
+    text: &[u8],
+    runs: &[u32],
+    mode: u8,
+    chars: &mut [u32],
+    offs: &mut [usize],
+    cls: &mut [u8],
+    ends: &mut [usize],
+    res: &mut PretokResult,
+) {
+    if mode > MODE_TEKKEN_V15 {
+        *res = PretokResult { status: PRETOK_BAD_MODE, n_pieces: 0, n_chars: 0 };
+        return;
+    }
+    if text.is_empty() {
+        *res = PretokResult { status: PRETOK_OK, n_pieces: 0, n_chars: 0 };
+        return;
+    }
+    let mut ascii_cache = [0xFFu8; 128];
+    let mut n_chars = 0usize;
+    let mut byte_pos = 0usize;
+    while byte_pos < text.len() {
+        let b0 = text[byte_pos];
+        let (cp, step, c) = if b0 < 0x80 {
+            let cached = ascii_cache[b0 as usize];
+            let c = if cached != 0xFF {
+                cached
+            } else {
+                let computed = char_class_of(runs, b0 as u32);
+                ascii_cache[b0 as usize] = computed;
+                computed
+            };
+            (b0 as u32, 1usize, c)
+        } else {
+            let (cp, step, kind) = next_utf8(text, byte_pos);
+            if kind != UTF8_VALID || step == 0 {
+                *res = PretokResult { status: PRETOK_INVALID_UTF8, n_pieces: 0, n_chars };
+                return;
+            }
+            (cp, step, char_class_of(runs, cp))
+        };
+        if n_chars < chars.len() {
+            chars[n_chars] = cp;
+        }
+        if n_chars < offs.len() {
+            offs[n_chars] = byte_pos;
+        }
+        if n_chars < cls.len() {
+            cls[n_chars] = c;
+        }
+        n_chars = n_chars.saturating_add(1);
+        byte_pos = byte_pos.saturating_add(step);
+    }
+    if n_chars >= offs.len() || n_chars > chars.len() || n_chars > cls.len() {
+        *res = PretokResult { status: PRETOK_NEED_ROOM, n_pieces: 0, n_chars };
+        return;
+    }
+    offs[n_chars] = text.len();
+
+    let mut i = 0usize;
+    let mut n_pieces = 0usize;
+    while i < n_chars {
+        let raw_e = match mode {
+            MODE_QWEN2 => match_qwen_at(chars, cls, n_chars, i, false),
+            MODE_QWEN35 => match_qwen_at(chars, cls, n_chars, i, true),
+            MODE_LETTER_CASE => match_letter_case_at(chars, cls, n_chars, i, true, false),
+            _ => match_letter_case_at(chars, cls, n_chars, i, false, true),
+        };
+        let e = if raw_e <= i {
+            i + 1
+        } else if raw_e > n_chars {
+            n_chars
+        } else {
+            raw_e
+        };
+        if e < offs.len() && n_pieces < ends.len() {
+            ends[n_pieces] = offs[e];
+        }
+        n_pieces = n_pieces.saturating_add(1);
+        i = e;
+    }
+    if n_pieces > ends.len() {
+        *res = PretokResult { status: PRETOK_NEED_ROOM, n_pieces, n_chars };
+    } else {
+        *res = PretokResult { status: PRETOK_OK, n_pieces, n_chars };
+    }
+}

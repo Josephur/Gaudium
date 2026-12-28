@@ -1,0 +1,104 @@
+//! The chunks of a RIFF / WAVE file, as `gaudium_pictures::audio::wav` reads them in Rust.
+#![dialect(Rust)]
+
+const PCM: u16 = 1;
+const FLOAT: u16 = 3;
+const EXTENSIBLE: u16 = 0xFFFE;
+const MIN_RATE: u32 = 4_000;
+const MAX_RATE: u32 = 192_000;
+
+const WAV_NOT: u8 = 1;
+const WAV_FMT_SHORT: u8 = 2;
+const WAV_EXTENSIBLE_SHORT: u8 = 3;
+const WAV_NO_FMT: u8 = 4;
+const WAV_NO_DATA: u8 = 5;
+/// No channel, or a rate outside `MIN_RATE..=MAX_RATE`.
+const WAV_SHAPE: u8 = 6;
+/// Samples that are not read.
+const WAV_FORMAT: u8 = 7;
+
+/// What a WAV file says of its samples. With a code the numbers are those of its message, and the rest is 0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Wav {
+    code: u8,
+    tag: u16,
+    channels: u16,
+    bits: u16,
+    rate: u32,
+    /// The bytes of one sample of one channel.
+    width: usize,
+    /// The samples are `b[data..end]`, of which `frames` whole frames are read.
+    data: usize,
+    end: usize,
+    frames: usize,
+}
+
+#[inline(always)]
+fn wav_bad(code: u8, tag: u16, channels: u16, bits: u16, rate: u32) -> Wav
+    ensures same { result.code ≡ code }
+{
+    Wav { code, tag, channels, bits, rate, width: 0, data: 0, end: 0, frames: 0 }
+}
+
+/// The last `fmt ` and the last `data` chunk of a RIFF / WAVE file. A chunk may claim more than the file holds: what is
+/// there is taken.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_wav(b: &[u8]) -> Wav
+    ensures framed { result.code ≡ 0 → (result.data ≤ result.end) × (result.end ≤ length b.now) × (0 < result.width) × (result.width ≤ 8) × (0 < result.channels) }
+{
+    if b.len() < 12 || !b.starts_with(b"RIFF") || !b[8..].starts_with(b"WAVE") {
+        return wav_bad(WAV_NOT, 0, 0, 0, 0);
+    }
+    let (mut fmt, mut tag, mut channels, mut rate, mut bits) = (false, 0u16, 0u16, 0u32, 0u16);
+    let (mut found, mut data, mut end) = (false, 0usize, 0usize);
+    let mut at = 12usize;
+    while at <= b.len() && b.len() - at >= 8 {
+        let size = u32::from_le_bytes([b[at + 4], b[at + 5], b[at + 6], b[at + 7]]) as usize;
+        let start = at + 8;
+        let room = b.len() - start;
+        let len = if size < room { size } else { room };
+        if b[at..].starts_with(b"fmt ") {
+            if len < 16 {
+                return wav_bad(WAV_FMT_SHORT, 0, 0, 0, 0);
+            }
+            tag = u16::from_le_bytes([b[start], b[start + 1]]);
+            channels = u16::from_le_bytes([b[start + 2], b[start + 3]]);
+            rate = u32::from_le_bytes([b[start + 4], b[start + 5], b[start + 6], b[start + 7]]);
+            bits = u16::from_le_bytes([b[start + 14], b[start + 15]]);
+            // the extensible header names the real format in its sub-format
+            if tag == EXTENSIBLE {
+                if len < 26 {
+                    return wav_bad(WAV_EXTENSIBLE_SHORT, 0, 0, 0, 0);
+                }
+                tag = u16::from_le_bytes([b[start + 24], b[start + 25]]);
+            }
+            fmt = true;
+        } else if b[at..].starts_with(b"data") {
+            found = true;
+            data = start;
+            end = start + len;
+        }
+        // chunks are padded to an even size
+        at = start.saturating_add(size).saturating_add(size & 1);
+    }
+    if !fmt {
+        return wav_bad(WAV_NO_FMT, 0, 0, 0, 0);
+    }
+    if !found {
+        return wav_bad(WAV_NO_DATA, 0, 0, 0, 0);
+    }
+    if channels == 0 || rate < MIN_RATE || rate > MAX_RATE {
+        return wav_bad(WAV_SHAPE, tag, channels, bits, rate);
+    }
+    let width: usize = match (tag, bits) {
+        (PCM, 8) => 1,
+        (PCM, 16) => 2,
+        (PCM, 24) => 3,
+        (PCM, 32) | (FLOAT, 32) => 4,
+        (FLOAT, 64) => 8,
+        _ => return wav_bad(WAV_FORMAT, tag, channels, bits, rate),
+    };
+    let frames = end.saturating_sub(data) / width / channels as usize;
+    Wav { code: 0, tag, channels, bits, rate, width, data, end, frames }
+}

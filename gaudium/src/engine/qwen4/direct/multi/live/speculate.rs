@@ -4,7 +4,7 @@ use super::super::super::draft::{
 };
 use super::super::drafter::{self, Carve, Handles, Images, Mode, ProgramSet};
 use super::*;
-use crate::engine::ModelSpec;
+use crate::engine::{direct_load::WeightFiles, ModelSpec};
 use std::ops::Range;
 
 pub(super) struct Plans {
@@ -299,6 +299,10 @@ impl Plans {
             tmp,
             taps,
         })
+    }
+    /// The drafter's files, for the load ([`Checkpoint::take_files`]).
+    pub(super) fn take_files(&mut self) -> Result<SafetensorsStore> {
+        Ok(self.checkpoint.take_files()?)
     }
     /// Bytes of [`Device::kept`].
     pub(super) fn kept_bytes(&self) -> u64 {
@@ -624,12 +628,14 @@ impl Plans {
         s: &mut Session<'_, '_>,
         dev: &Device,
         spec: &ModelSpec,
-        target: &SafetensorsStore,
+        files: &WeightFiles,
     ) -> Result<()> {
-        let readout = store::readout(target, spec)?;
+        let [own] = &files.drafters[..] else { return Err("a load without the files of its drafter".into()) };
+        let readout = store::readout(&files.model, spec)?;
         let plan = &self.networks[0];
         let mut parts = BTreeSet::new();
         let loaded = self.checkpoint.stream(
+            own,
             plan,
             spec,
             Some(readout),
@@ -754,6 +760,11 @@ impl Device {
     /// What a kept prompt position holds of the drafter: everything a request reset clears.
     pub(super) fn kept(&self) -> [Span; 3] {
         [self.clear, self.mem.whole, self.mem.taps]
+    }
+    /// The drafter's context rings and block state, for a card that goes on behind another one's rows.
+    pub(super) fn state(&self) -> Result<(ResidentBuffer, Range<u64>)> {
+        let area = self.areas.iter().find(|a| a.span().contains(self.clear)).ok_or("the drafter's state lies in no allocation")?;
+        Ok((*area, self.clear.address()..self.clear.address() + self.clear.bytes()))
     }
     /// The allocations [`Self::kept`] lies in.
     pub(super) fn areas(&self) -> &[ResidentBuffer] {

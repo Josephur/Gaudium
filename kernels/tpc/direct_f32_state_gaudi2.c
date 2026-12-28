@@ -7,7 +7,7 @@ void main(tensor s, tensor gL, tensor ab, tensor out, int which)
     for (int h = first; h < end; ++h) {
         int5 index = {0, 0, h, which, 0};
         const float alpha = s_f32_ld_g(gen_addr(index, gL));
-#pragma unroll 4
+#pragma unroll 32
         for (int j = 0; j < 256; ++j) {
             int5 p = {0,j,h,0,0};
             const float64 x = v_f32_ld_tnsr_b(p,s);

@@ -39,6 +39,7 @@ void main(tensor x, tensor coef, tensor base, tensor y, int T, int foff, int tof
         bc[1] = 1; bc[0] = c0; float64 b1a = v_f32_ld_tnsr_b(bc, base); bc[0] = c0 + 64; float64 b1b = v_f32_ld_tnsr_b(bc, base);
         bc[0] = c1; float64 b1c = v_f32_ld_tnsr_b(bc, base); bc[0] = c1 + 64; float64 b1d = v_f32_ld_tnsr_b(bc, base);
         float64 pa = 0.f, pb = 0.f, pc = 0.f, pd = 0.f;
+        #pragma unroll 4
         for (int t = 0; t < T; ++t) {
             int5 xc0 = {c0, t, 0, 0, 0}, xc1 = {c1, t, 0, 0, 0};
             float128 xf0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(xc0, x));
@@ -74,6 +75,7 @@ void main(tensor x, tensor coef, tensor base, tensor y, int T, int foff, int tof
 #ifdef BLOCKS
         int left = 0;                 // rows left in the current block
 #endif
+        #pragma unroll 4
         for (int t = 0; t < T; ++t) {
             int5 xc = {c0, t, 0, 0, 0};
             float128 xf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(xc, x));

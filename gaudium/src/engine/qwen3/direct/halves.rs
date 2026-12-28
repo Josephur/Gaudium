@@ -6,7 +6,7 @@
 //! it does with the convolution's rows. Between two tiles the state is moved where the next one
 //! looks for it.
 use super::{layout::Layout, Result};
-use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::shared::lease::Lease;
 use g2cf_exec::{
     arena::Span,
     packets::dag::{EdmaTransfer, Node, Operation},
@@ -63,6 +63,12 @@ impl Halves {
     /// The state was cleared or restored: every chunk's is in its own half.
     pub(super) fn reset(&mut self) {
         self.second = false;
+    }
+
+    /// Another card's state lies, or will, in the `second` half, or in the first.
+    // TODO(rusty-bends-overhaul): it is behind the rows before the next tile, in the half that tile reads.
+    pub(super) fn arrived(&mut self, second: bool) {
+        self.second = second;
     }
 
     /// Moves the state to the `second` half, or to the first.

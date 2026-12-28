@@ -21,6 +21,7 @@ use std::sync::Mutex;
 
 use super::IkDims;
 use crate::core::gemma4::{lane_in_block, natural_channel};
+use crate::engine::w4::{self, W4Format};
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::safetensors::{SafetensorsStore, TensorMeta};
 use crate::verified::{
@@ -33,48 +34,22 @@ use crate::verified::{
 /// Values of the sixteen 4-bit codes (sign, two exponent bits, one mantissa bit). Code 8 is a
 /// negative zero in the format; it is stored as the same weight, a positive zero, so that every
 /// source of one model gives one byte image.
-const E2M1: [f32; 16] = [
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-];
+#[cfg(test)]
+const E2M1: [f32; 16] = w4::E2M1_POS_ZERO_F32;
 
 /// Value of an 8-bit float with 4 exponent and 3 mantissa bits (bias 7, no infinities).
 pub fn e4m3_to_f32(b: u8) -> f32 {
-    let sign = if b & 0x80 != 0 { -1.0f32 } else { 1.0 };
-    let e = i32::from((b >> 3) & 0xF);
-    let m = f32::from(b & 7);
-    if e == 0xF && (b & 7) == 7 {
-        return f32::NAN;
-    }
-    let mag = if e == 0 {
-        m / 8.0 * 2f32.powi(-6)
-    } else {
-        (1.0 + m / 8.0) * 2f32.powi(e - 7)
-    };
-    sign * mag
+    w4::e4m3_to_f32(b)
 }
 
 fn e4m3_table() -> [f32; 256] {
-    let mut t = [0f32; 256];
-    for (b, v) in t.iter_mut().enumerate() {
-        *v = e4m3_to_f32(b as u8);
-    }
-    t
+    w4::e4m3_table()
 }
 
 /// Decodes one row of 4-bit codes (two per byte, the even element in the low nibble) with one
 /// 8-bit float scale per 16 values and the expert's factor, to BF16.
 pub fn decode_nib_row(codes: &[u8], scales: &[u8], factor: f32, f8: &[f32; 256], out: &mut [u8]) {
-    for (bi, &sb) in scales.iter().enumerate() {
-        let s = f8[sb as usize];
-        for k in 0..8 {
-            let byte = codes[bi * 8 + k];
-            let lo = (E2M1[(byte & 15) as usize] * s) * factor;
-            let hi = (E2M1[(byte >> 4) as usize] * s) * factor;
-            let o = (bi * 16 + 2 * k) * 2;
-            out[o..o + 2].copy_from_slice(&f32_to_bf16_rne(lo).to_le_bytes());
-            out[o + 2..o + 4].copy_from_slice(&f32_to_bf16_rne(hi).to_le_bytes());
-        }
-    }
+    w4::decode_nvfp4_row_bf16(codes, scales, factor, f8, out)
 }
 
 /// Decodes one row of 8-bit floats with one power-of-two scale `2^(scale - 127)` per 32 values,
@@ -128,25 +103,20 @@ pub(super) fn routed_layer_extents(
     }
     match fmt {
         IkExpertFmt::W4 => {
-            let inner_cols = ik_nib_row_bytes(in_cols);
-            if inner_cols == 0 {
-                return Err(format!(
-                    "routed W4 packing requires non-zero columns % 16 == 0, got {in_cols}"
-                ));
-            }
-            let nblk = ik_nib_row_scales(in_cols);
-            let code_bytes = ikr_w4_code_bytes(in_cols, tiles, ne)
-                .ok_or_else(|| "routed W4 code pool byte size overflows u64".to_string())?;
-            let scale_bytes = ikr_scale_bytes(in_cols, 16, tiles, ne)
-                .ok_or_else(|| "routed W4 scale pool byte size overflows u64".to_string())?;
+            let ext = W4Format::NVFP4.tiled_extents_with_tiles(tiles, in_cols, ne)?;
+            // Cross-check against the verified snapshot helpers.
+            debug_assert_eq!(ext.inner_cols, ik_nib_row_bytes(in_cols));
+            debug_assert_eq!(ext.nblk, ik_nib_row_scales(in_cols));
+            debug_assert_eq!(Some(ext.code_bytes), ikr_w4_code_bytes(in_cols, tiles, ne));
+            debug_assert_eq!(Some(ext.scale_bytes), ikr_scale_bytes(in_cols, 16, tiles, ne));
             Ok(RoutedLayerExtents {
-                blk: 16,
-                nblk,
-                inner_cols,
-                code_dims: [256, inner_cols, tiles, ne],
-                scale_dims: [256, nblk, tiles, ne],
-                code_bytes,
-                scale_bytes,
+                blk: ext.blk,
+                nblk: ext.nblk,
+                inner_cols: ext.inner_cols,
+                code_dims: ext.code_dims,
+                scale_dims: ext.scale_dims,
+                code_bytes: ext.code_bytes,
+                scale_bytes: ext.scale_bytes,
             })
         }
         IkExpertFmt::W8 => {
@@ -241,14 +211,7 @@ pub fn f16_to_f32(h: u16) -> f32 {
 
 /// 256-byte `int8(2 * E2M1)` LUT replicated across all 16-byte SIMD groups for `gaudium_ik_w4_*`.
 pub fn ik_nvfp4_lut() -> Vec<u8> {
-    const LV: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
-    let mut out = Vec::with_capacity(256);
-    for _ in 0..16 {
-        for &v in &LV {
-            out.push(v as u8);
-        }
-    }
-    out
+    w4::e2m1_int2_lut_256()
 }
 
 #[inline]

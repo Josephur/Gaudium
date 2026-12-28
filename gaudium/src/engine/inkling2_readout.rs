@@ -22,7 +22,7 @@
 
 use super::mtp::{build_block_graph, build_ctx_graph, MtpGeom};
 use super::*;
-use crate::engine::qwen3::spec::readout::SpecInfo;
+use crate::engine::shared::spec::SpecInfo;
 use crate::live_profile::{Kind, Phase, Traffic, TrafficRules};
 
 /// The data kind of a tensor of any Inkling 2 graph, the drafter's included.

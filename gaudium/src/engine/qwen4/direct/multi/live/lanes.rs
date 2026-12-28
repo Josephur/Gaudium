@@ -35,12 +35,14 @@ use crate::engine::{
     insight::direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, VerifiedArcs},
     lane_media::LaneImages,
     lane_reuse::{Kept, Shelves},
-    qwen3::{direct::image::{Images, Pictures}, prefix_cache::{ImageId, PrefixStats}},
     qwen4::KV_CHUNK,
-    EngineConfig, GenParams,
+    EngineConfig,
+    GenParams,
 };
+use crate::engine::shared::image_rows::{Images, Pictures};
+use crate::engine::shared::prefix_cache::{ImageId, PrefixStats};
 use crate::engine::qwen4::direct::{decode::{early_vision, vision_site}, planner::{Layout, Parts, RING}};
-use crate::engine::qwen3::spec::{LaneShare, SharedWidth};
+use crate::engine::shared::spec::{LaneShare, SharedWidth};
 use super::{confidence::Expected, kept::{store_key, SAVED_GRID}};
 use crate::prompt_store::{Key, Store};
 use crate::verified::{q4_pair_slot, HbmCat};
@@ -672,7 +674,7 @@ fn drafter_bytes(cfg: &EngineConfig, spec: &ModelSpec) -> Result<Option<[u64; 3]
 }
 
 fn drafter_dir(cfg: &EngineConfig) -> Option<&Path> {
-    cfg.spec.as_ref().and_then(crate::engine::qwen3::spec::SpecConfig::draft_model)
+    cfg.spec.as_ref().and_then(crate::engine::shared::spec::SpecConfig::draft_model)
 }
 
 /// `cfg` with what its lanes have room for beside their context ([`direct_lanes::lanes_config`]),
@@ -994,7 +996,7 @@ struct Lanes<'a, 'b> {
 
 impl<'a, 'b> Lanes<'a, 'b> {
     /// `taps`: the readers to start, the checkpoint they name, and the NIC cores that were verified.
-    fn prepare(mut model: Resident<'a, 'b>, setup: &'b Setup, store: &SafetensorsStore, cfg: &EngineConfig, taps: Option<(DirectPlan, &Path, &VerifiedArcs)>) -> Result<Self> {
+    fn prepare(mut model: Resident<'a, 'b>, setup: &'b Setup, files: &WeightFiles, cfg: &EngineConfig, taps: Option<(DirectPlan, &Path, &VerifiedArcs)>) -> Result<Self> {
         let (plan, libs) = setup.lanes.as_ref().ok_or("a load of one lane")?;
         let one = &setup.plans[0].layout;
         let pages = model.session.s.free_command_pages();
@@ -1006,7 +1008,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
                 let sb = s.steer.as_ref().map(|st| st.arena.bind_shared(step.rows)).transpose()?;
                 Decoder::Together(Pair::prepare(s.s, &mut s.code, s.lease, s.buf, step, &auth, false, &[false, true], Cores::Inside, sb).map_err(|e| format!("Direct lanes step: {e}"))?)
             }
-            (Decode::Apart(apart), libs) => Self::apart(&mut model, setup, apart, libs, store)?,
+            (Decode::Apart(apart), libs) => Self::apart(&mut model, setup, apart, libs, files)?,
             _ => return Err("the lanes' step and its kernels differ".into()),
         };
         let s = &mut model.session;
@@ -1117,7 +1119,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
 
     /// The verify steps the lanes share, and the drafter: a device for each lane, and that of the
     /// staging, whose context programs the prompt widths bring.
-    fn apart(model: &mut Resident<'a, 'b>, setup: &'b Setup, apart: &'b Apart, libs: &[Library], store: &SafetensorsStore) -> Result<Decoder<'b>> {
+    fn apart(model: &mut Resident<'a, 'b>, setup: &'b Setup, apart: &'b Apart, libs: &[Library], files: &WeightFiles) -> Result<Decoder<'b>> {
         let (one, drafter) = (&setup.plans[0].layout, setup.draft.as_ref().ok_or("lanes that draft without a drafter")?);
         let s = &mut model.session;
         let span = s.buf.model.span();
@@ -1134,7 +1136,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
         let (staging, devices, drafts) = drafter.prepare_lanes(s, &parts, &setup.plans, bind, &shared, (apart.slots as u64, &rows), apart.waiting > 0).map_err(|e| format!("Direct lanes DFlash2: {e}"))?;
         eprintln!("[gaudium] Qwen4 Direct drafter behind them: {} command pages", free - s.s.free_command_pages());
         s.live.set_notes("loading DFlash2 weights");
-        drafter.load(s, devices.first().ok_or("a drafter of no lane")?, model.spec, store)?;
+        drafter.load(s, devices.first().ok_or("a drafter of no lane")?, model.spec, files)?;
         model.draft = Proposer::Flash(Box::new(staging));
         let turn = |drafter| Turn { pairs: vec![], drafter, next: Default::default(), last: Default::default(), behind: None, missed: false, row: None };
         Ok(Decoder::Apart(devices.into_iter().map(turn).collect(), Shared { steps: shared, drafts, fed: None }))
@@ -1890,7 +1892,7 @@ impl LaneEngine for Lanes<'_, '_> {
     }
 
     fn lane_retired(&mut self, lane: usize) {
-        self.views.retire(lane);
+        self.views.retire(self.model.session.live, lane);
         if let Some(p) = &mut self.pictures {
             p.ended(lane);
         }
@@ -2159,15 +2161,15 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
     use super::super::batch::{firmware, load_h6, open_compact_session, open_ple, verify_h6};
     let (spec, fp8) = model_spec(cfg)?;
     let ple_prefix_reserve = crate::engine::qwen4::ple_storage::direct_prefix_reserve(cfg);
-    crate::engine::qwen4_ple::plan_direct_ple_dir(&cfg.model_dir, cfg.ple_tier, ple_prefix_reserve)?;
+    crate::engine::qwen4_ple::plan_direct_ple(cfg)?;
     let profile = direct_owner::staged_profile().is_some();
     let (cfg, ..) = planned(cfg, &spec, profile)?;
     let taps = readers(&cfg, &spec, profile)?;
     let vision = vision_site(&cfg, &spec)?;
     let steer = super::super::super::decode::validate_steer(&cfg, &spec, false)?;
-    let setup = Setup::lanes(&spec, &cfg.kernels_dir, &cfg, taps.as_ref(), vision.as_ref().map(|(_, site)| site), steer.as_ref()).map_err(|e| e.to_string())?;
-    let store = SafetensorsStore::open(&cfg.model_dir).map_err(|e| format!("open safetensors: {e}"))?;
-    let ple = open_ple(&cfg.model_dir, &store, &spec)?;
+    let mut setup = Setup::lanes(&spec, &cfg.kernels_dir, &cfg, taps.as_ref(), vision.as_ref().map(|(_, site)| site), steer.as_ref()).map_err(|e| e.to_string())?;
+    let files = setup.files(&cfg.model_dir).map_err(|e| e.to_string())?;
+    let ple = open_ple(&cfg.model_dir, &files.model, &spec)?;
     let h6 = load_h6(h6)?;
     let coefficients = verify_h6(&h6)?;
     crate::signals::register_direct()?;
@@ -2180,7 +2182,7 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
         vision.as_ref().map(|(vs, site)| (vs, site)),
         lane_media,
     )?;
-    let vision = early_vision(vision, &store)?;
+    let vision = early_vision(vision, &files.model)?;
     let (_exclusive, lease) = direct_owner::acquire(parent)?;
     let live = LiveReporter::for_active_device(&cfg.model_dir);
     live.set_phase("loading", "opening Direct-SCAL lanes");
@@ -2190,16 +2192,19 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
     let mut serving = false;
     let served = (|| -> Result<()> {
         session.install_h6(&coefficients)?;
-        let model = setup.load(&mut session, &lease, &live, &ple, &store, &spec, &fp8, vision, &cfg.kernels_dir, steer.as_ref())?;
-        let mut engine = Lanes::prepare(model, &setup, &store, &cfg, taps.map(|plan| (plan, cfg.model_dir.as_path(), &verified)))?;
+        files.unchanged()?;
+        let model = setup.load(&mut session, &lease, &live, &ple, &files, &spec, &fp8, vision, &cfg.kernels_dir, steer.as_ref())?;
+        let mut engine = Lanes::prepare(model, &setup, &files, &cfg, taps.map(|plan| (plan, cfg.model_dir.as_path(), &verified)))?;
+        // (every weight is on the card, and the lookup table has file handles of its own)
+        drop(files);
         let hosts = engine.host_sides()?;
-        let files = engine.files(&cfg, &spec, hosts.as_deref())?;
+        let saved = engine.files(&cfg, &spec, hosts.as_deref())?;
         lease.before_program()?;
         live.set_phase("idle", "Direct-SCAL lanes ready");
         if let Err(e) = ple.start_direct_ram(cfg.ple_tier.unwrap_or_default(), ple_prefix_reserve) {
             eprintln!("[gaudium] PLE background RAM loader not started: {e}");
         }
-        let mut server = Server { lanes: LaneLoop::new(&engine).with_host(hosts).with_files(files), engine, ledger: setup.report.totals() };
+        let mut server = Server { lanes: LaneLoop::new(&engine).with_host(hosts).with_files(saved), engine, ledger: setup.report.totals() };
         serving = true;
         let served = serve(&mut server);
         // (their cores let go of the card's memory before it goes)

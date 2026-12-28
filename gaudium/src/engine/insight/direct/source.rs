@@ -417,8 +417,12 @@ impl OneLane {
     // come back from another place.
     pub(crate) fn begin(&mut self, tap: Option<InsightTap>, prompt: usize) -> Result<(), String> {
         let Some(taps) = &mut self.0 else { return Ok(()) };
+        let job = tap.as_ref().and_then(InsightTap::job);
         taps.begin(0, tap, InPlace::default())?;
         taps.run(prompt);
+        if let Some(reader) = taps.active.observer.as_mut() {
+            reader.set_job(job);
+        }
         Ok(())
     }
 

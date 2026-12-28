@@ -8,25 +8,19 @@ use super::{
     is_full_layer, Result, KV_CHUNK, PREFILL_ROWS, ROWS,
 };
 use crate::{
-    engine::{
-        direct_host::SavedRows,
-        direct_prefix::{park_from, slot_bytes, Snapshots, MAX_SLOTS},
-        direct_state::{FileKey, PromptState},
-        draft_rows::Rows as BlockRows,
-        qwen3::{
-            park_tier::{ParkPlan, ParkReport},
-            prefix_cache::{Plan, Reuse},
-        },
-        EngineConfig,
-    },
+    engine::{direct_host::SavedRows, direct_prefix::{park_from, slot_bytes, Snapshots, MAX_SLOTS}, direct_state::{FileKey, PromptState}, draft_rows::Rows as BlockRows, EngineConfig},
     live_report::LiveReporter,
 };
+use crate::engine::direct_prompt::Plan as PromptPlan;
+use crate::engine::shared::park::{ParkPlan, ParkReport};
+use crate::engine::shared::prefix_cache::{Plan, Reuse};
+use crate::engine::multi_card::{relay::Read, Together};
 use g2cf_exec::arena::Span;
 use std::{path::Path, sync::atomic::{AtomicBool, Ordering}};
 
 /// Rows between two positions a request can resume at: two prompt tiles, so a resumed prompt
 /// runs the same tile pairs as a cold one.
-const TILE: usize = 2 * PREFILL_ROWS as usize;
+pub(super) const TILE: usize = 2 * PREFILL_ROWS as usize;
 
 /// Prompt positions a load of `cfg` keeps, in each of its lanes.
 pub(super) fn slots(cfg: &EngineConfig) -> u64 {
@@ -114,7 +108,9 @@ pub(super) struct Prompt<'a> {
     /// Run rows a tile no longer fits behind in blocks (the block verifier's), not one by one.
     pub(super) blocks: bool,
     /// Optional synthetic prefix-cache mark for fixed non-zero steering dose.
-    pub(super) steer_mark: Option<crate::engine::qwen3::prefix_cache::ImageId>,
+    pub(super) steer_mark: Option<crate::engine::shared::prefix_cache::ImageId>,
+    /// Other cards read it too, and one goes on.
+    pub(super) together: Option<Together>,
 }
 
 /// The first `N` tokens of `ids`, padded.
@@ -132,6 +128,8 @@ pub(super) struct Ran {
     pub(super) first: Option<u32>,
     /// Rows of the prompt that are on the card: all, or fewer when it was cancelled.
     pub(super) rows: usize,
+    /// Another card goes on with it.
+    pub(super) elsewhere: bool,
     pub(super) plan: Plan,
     /// What prefix parking copied for it (`None`: the load parks nothing).
     pub(super) park: Option<ParkReport>,
@@ -180,7 +178,7 @@ pub(super) fn run_auto_probe(
     reading: Option<usize>,
     verdict_row: usize,
     steer_dose: Option<&std::sync::atomic::AtomicU64>,
-) -> Result<(Ran, Option<(bool, Option<crate::engine::qwen3::prefix_cache::ImageId>)>)> {
+) -> Result<(Ran, Option<(bool, Option<crate::engine::shared::prefix_cache::ImageId>)>)> {
     run_inner(resident, kept, p, reuse, false, live, guard, Some((reading, verdict_row)), steer_dose)
 }
 
@@ -195,13 +193,15 @@ fn run_inner(
     guard: &dyn Fn() -> std::result::Result<(), String>,
     auto_probe: Option<(Option<usize>, usize)>,
     steer_dose: Option<&std::sync::atomic::AtomicU64>,
-) -> Result<(Ran, Option<(bool, Option<crate::engine::qwen3::prefix_cache::ImageId>)>)> {
+) -> Result<(Ran, Option<(bool, Option<crate::engine::shared::prefix_cache::ImageId>)>)> {
     let ids: Vec<i32> = p.ids.iter().map(|&t| t as i32).collect();
     let mut images = p.embeds.images.clone();
     if let Some(m) = p.steer_mark {
         images.insert(0, m);
     }
     let images = &images;
+    // (cards that read together all start at the first row)
+    let reuse = if p.together.is_some() { reuse.afresh() } else { reuse };
     // (every prompt tile runs the loaded drafter's context, so its state is a whole one)
     let mut plan = kept.begin(&mut resident.session, &ids, images, reuse.only_if(!tainted), guard)?;
     // Under a Phase-1 Mode::Auto probe, `verdict_row` MUST execute fresh so its unsteered
@@ -214,13 +214,31 @@ fn run_inner(
         }
     }
     live.set_cached(plan.resume);
-    let mut verdict_out: Option<(bool, Option<crate::engine::qwen3::prefix_cache::ImageId>)> = None;
+    let mut from = plan.resume as usize;
+    if let Some(who) = p.together.filter(|_| from == 0 && auto_probe.is_none()) {
+        match super::rotate::read(resident, &ids, who, &|| p.stop.load(Ordering::Relaxed), &|rows| live.prefill_progress(rows as u64))? {
+            Read::Alone => {}
+            // TODO(rusty-bends-overhaul): no later request starts from what a card holds of a prompt it read
+            // only in part.
+            Read::Elsewhere => {
+                kept.failed();
+                return Ok((Ran { first: None, rows: 0, elsewhere: true, plan, park: None }, None));
+            }
+            Read::Here(rows) => {
+                // (the positions on the way were never copied)
+                kept.drained(&mut resident.session, &plan, 0, rows as u64, true, guard)?;
+                live.prefill_progress(rows as u64);
+                from = rows;
+            }
+        }
+    }
+    let mut verdict_out: Option<(bool, Option<crate::engine::shared::prefix_cache::ImageId>)> = None;
     let mut armed_restart = false;
     let mut live_tainted = tainted;
     let (first, rows) = pass(
         resident,
         p,
-        plan.resume as usize,
+        from,
         reuse != Reuse::Ahead,
         live,
         auto_probe,
@@ -269,7 +287,7 @@ fn run_inner(
         // Generation writes behind the prompt only, and never a slot.
         kept.finished(&ids, images, rows as u64);
     }
-    Ok((Ran { first, rows, plan, park: kept.park_last() }, verdict_out))
+    Ok((Ran { first, rows, elsewhere: false, plan, park: kept.park_last() }, verdict_out))
 }
 
 /// Evaluates any `auto_probe` covering `pos..pos+rows` BEFORE running the final-row readout pick,
@@ -282,28 +300,57 @@ fn resolve_tile_tail<C>(
     auto_probe: &mut Option<(Option<usize>, usize)>,
     pos: usize,
     rows: usize,
-    src_kind: u8,
-    tile_rows: usize,
-    is_last: bool,
+    pass: Pass,
+    pick: Option<usize>,
     on_verdict: &mut impl FnMut(&mut C, u8, usize) -> Result<bool>,
-    pick_last: impl FnOnce(&mut C) -> Result<Option<u32>>,
+    pick_last: impl FnOnce(&mut C, usize) -> Result<Option<u32>>,
 ) -> Result<(bool, Option<u32>)> {
     if let Some((_, vrow)) = *auto_probe {
         if pos <= vrow && vrow < pos + rows {
             *auto_probe = None;
             let rel = vrow - pos;
-            let (src, row_in_src) = if src_kind == 4 {
-                if rel < tile_rows { (0, rel) } else { (1, rel - tile_rows) }
-            } else {
-                (src_kind, rel)
+            let (src, row_in_src) = match pass {
+                Pass::Pair if rel >= PREFILL_ROWS as usize => (1, rel - PREFILL_ROWS as usize),
+                Pass::Pair | Pass::Tile => (0, rel),
+                Pass::Block => (2, rel),
+                Pass::Token => (3, rel),
             };
             if on_verdict(ctx, src, row_in_src)? {
                 return Ok((true, None));
             }
         }
     }
-    let first = if is_last { pick_last(ctx)? } else { None };
+    let first = if let Some(row) = pick { pick_last(ctx, row)? } else { None };
     Ok((false, first))
+}
+
+/// The probe observes the source selected here before any final pick. A one-row
+/// step does its own readout, so it never asks for a separate pick.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Pass {
+    Pair,
+    Tile,
+    Block,
+    Token,
+}
+
+// TODO(rusty-bends-overhaul): the pair starts on its grid, contains no embedding override,
+// and the final pick is in the last buffer, before any padding.
+fn select(
+    plan: PromptPlan, pos: usize, len: usize, most: usize, pairs: bool, blocks: bool, embeds: &EmbedRows,
+) -> (Pass, usize, Option<usize>) {
+    let together = |_, b: crate::engine::direct_prompt::Tile| {
+        pairs && pos.is_multiple_of(TILE) && !embeds.has_any_in(pos as u32, b.end as u32)
+    };
+    if let Some(tiles) = plan.next(pos, len, most, |_, end| end, together) {
+        let pass = if tiles.second.is_some() { Pass::Pair } else { Pass::Tile };
+        (pass, tiles.last().end - pos, tiles.readout(len).map(|(_, row)| row))
+    } else if blocks && most >= ROWS as usize {
+        let rows = (len - pos).min(ROWS as usize);
+        (Pass::Block, rows, (pos + rows == len).then_some(rows - 1))
+    } else {
+        (Pass::Token, 1, None)
+    }
 }
 
 // TODO(rusty-bends-overhaul): the rows `from..` are run once each, in order, and `drained` sees
@@ -318,8 +365,8 @@ fn pass(
     on_verdict: &mut impl FnMut(&mut ResidentModel, u8, usize) -> Result<bool>,
     mut drained: impl FnMut(&mut ResidentModel, usize) -> Result<()>,
 ) -> Result<(Option<u32>, usize)> {
-    let (tile_rows, block) = (PREFILL_ROWS as usize, ROWS as usize);
-    let (context, max_kv) = (resident.layout.context_tokens() as usize, resident.layout.max_kv_tokens() as usize);
+    let tile_rows = PREFILL_ROWS as usize;
+    let context = resident.layout.context_tokens() as usize;
     let len = p.ids.len();
     if len == 0 || len > context || from >= len {
         return Err(format!("a prompt pass of {from}..{len} exceeds the {context} context").into());
@@ -336,48 +383,32 @@ fn pass(
             (0..rows).filter_map(|r| Some((r as u32, p.embeds.at((pos + r) as u32)?))).collect()
         };
         let at = |e: super::Error| format!("prompt rows at {pos}: {e}");
-        let rows;
-        let src_kind: u8;
         let most = crate::engine::direct_trace::prompt_rows(pos)?;
-        let is_last;
-        if pairs
-            && resident.has_prefill_pair()
-            && most >= TILE
-            && pos.is_multiple_of(TILE)
-            && rest.len() > tile_rows
-            && pos + TILE <= max_kv
-            && !p.embeds.has_any_in(pos as u32, (pos + rest.len().min(TILE)) as u32)
-        {
-            rows = rest.len().min(TILE);
-            src_kind = 4; // pair: < tile_rows -> PfA (0), >= tile_rows -> PfB (1)
-            is_last = rows == rest.len();
-            resident.prefill_pair_512(&tile(rest), &tile(&rest[tile_rows..]), pos as u32).map_err(at)?;
-            if drafter {
-                pf_context_update(resident)?;
-                pf_context_update_b(resident)?;
+        let (pass, rows, pick) = select(resident.prompt_plan, pos, len, most, pairs, p.blocks, p.embeds);
+        match pass {
+            Pass::Pair => {
+                resident.prefill_pair_512(&tile(rest), &tile(&rest[tile_rows..]), pos as u32).map_err(at)?;
+                if drafter {
+                    pf_context_update(resident)?;
+                    pf_context_update_b(resident)?;
+                }
             }
-        } else if most >= tile_rows && pos + tile_rows <= max_kv {
-            rows = rest.len().min(tile_rows);
-            src_kind = 0; // PfA
-            is_last = rows == rest.len();
-            resident.prefill_chunk_256(&tile(rest), pos as u32, &embeds(rows)).map_err(at)?;
-            if drafter {
-                pf_context_update(resident)?;
+            Pass::Tile => {
+                resident.prefill_chunk_256(&tile(rest), pos as u32, &embeds(rows)).map_err(at)?;
+                if drafter {
+                    pf_context_update(resident)?;
+                }
             }
-        } else if p.blocks && most >= block {
-            rows = rest.len().min(block);
-            src_kind = 2; // Block
-            is_last = rows == rest.len();
-            resident.block_pass_embed(&BlockRows::chain(tile(rest)), pos as u32, is_last, &embeds(rows)).map_err(at)?;
-            if drafter {
-                context_update(resident)?;
+            Pass::Block => {
+                resident.block_pass_embed(&BlockRows::chain(tile(rest)), pos as u32, pick.is_some(), &embeds(rows)).map_err(at)?;
+                if drafter {
+                    context_update(resident)?;
+                }
             }
-        } else {
-            rows = 1;
-            src_kind = 3; // T1
-            is_last = false;
-            resident.step_token_embed(rest[0], pos as u32, rest.len() == 1, p.embeds.at(pos as u32)).map_err(at)?;
-        }
+            Pass::Token => {
+                resident.step_token_embed(rest[0], pos as u32, rest.len() == 1, p.embeds.at(pos as u32)).map_err(at)?;
+            }
+        };
         // Decide Mode::Auto verdict BEFORE any final-row pick so an armed probe on the final tile
         // never sends a duplicate P_ROW or records a discarded local pick.
         let (restarted, picked) = resolve_tile_tail(
@@ -385,18 +416,17 @@ fn pass(
             &mut auto_probe,
             pos,
             rows,
-            src_kind,
-            tile_rows,
-            is_last,
+            pass,
+            pick,
             &mut |res, src, row_in_src| on_verdict(res, src, row_in_src),
-            |res| match src_kind {
-                4 => Ok(Some(res.prefill_readout_row_b(rows - tile_rows - 1, p.pick, (len - 1) as u32)?)),
-                0 => Ok(Some(res.prefill_readout_row(rows - 1, p.pick, (len - 1) as u32)?)),
-                2 => {
+            |res, row| match pass {
+                Pass::Pair => Ok(Some(res.prefill_readout_row_b(row, p.pick, (len - 1) as u32)?)),
+                Pass::Tile => Ok(Some(res.prefill_readout_row(row, p.pick, (len - 1) as u32)?)),
+                Pass::Block => {
                     let lists = res.block_lists(p.pick)?;
-                    Ok(Some(res.block_token(p.pick, lists.as_deref(), rows - 1, (len - 1) as u32)?))
+                    Ok(Some(res.block_token(p.pick, lists.as_deref(), row, (len - 1) as u32)?))
                 }
-                _ => Ok(None),
+                Pass::Token => Ok(None),
             },
         )?;
         if restarted {
@@ -418,6 +448,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prompt_plan_matches_previous_pair_tile_block_and_token_choices() {
+        use crate::engine::direct_prompt::Tail;
+        let (width, block, cap) = (PREFILL_ROWS as usize, ROWS as usize, KV_CHUNK as usize * 2);
+        for has_pair in [false, true] {
+            let plan = PromptPlan::new(width, cap, has_pair, Tail::Smaller);
+            for pos in [0, 1, width, TILE, cap / 2 - TILE, cap / 2, cap - TILE, cap - width - 1, cap - width, cap - width + 1, cap - 1] {
+                for left in [1, block - 1, block, block + 1, width - 1, width, width + 1, TILE - 1, TILE, TILE + 1] {
+                    if pos + left > cap {
+                        continue;
+                    }
+                    for most in [1, block, width - 1, width, TILE - 1, TILE, usize::MAX] {
+                        for (pairs, blocks) in [(true, true), (true, false), (false, true), (false, false)] {
+                            for image in [None, Some(pos), Some(pos + width), Some(pos + left - 1), Some(pos + left)] {
+                                let embeds = EmbedRows { positions: image.map(|i| i as u32).into_iter().collect(), rows: vec![], images: vec![] };
+                                let (kind, size) = if pairs && has_pair && most >= TILE && pos % TILE == 0
+                                    && left > width && pos + TILE <= cap && image.is_none_or(|i| i >= pos + left.min(TILE))
+                                {
+                                    (Pass::Pair, TILE)
+                                } else if most >= width && pos + width <= cap {
+                                    (Pass::Tile, width)
+                                } else if blocks && most >= block {
+                                    (Pass::Block, block)
+                                } else {
+                                    (Pass::Token, 1)
+                                };
+                                let pick = (left <= size && kind != Pass::Token)
+                                    .then(|| if kind == Pass::Pair { left - width - 1 } else { left - 1 });
+                                let now = select(plan, pos, pos + left, most, pairs, blocks, &embeds);
+                                assert_eq!(now, (kind, left.min(size), pick), "pos={pos} left={left} most={most} image={image:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_plan_routes_probe_and_pick_to_the_correct_tile() {
+        let w = PREFILL_ROWS as usize;
+        for (pass, relative, expected) in [
+            (Pass::Pair, w - 1, (0, w - 1)), (Pass::Pair, w, (1, 0)),
+            (Pass::Block, 1, (2, 1)), (Pass::Token, 0, (3, 0)),
+        ] {
+            let mut probe = Some((None, TILE + relative));
+            let pick = (pass != Pass::Token).then_some(1);
+            let result = resolve_tile_tail(
+                &mut (), &mut probe, TILE, if pass == Pass::Pair { w + 2 } else { relative + 1 },
+                pass, pick, &mut |_, src, row| {
+                    assert_eq!((src, row), expected);
+                    Ok(false)
+                },
+                |_, row| Ok(Some(row as u32)),
+            ).unwrap();
+            assert_eq!(result, (false, pick.map(|r| r as u32)));
+            assert!(probe.is_none());
+        }
+    }
+
+    #[test]
     fn armed_auto_probe_on_final_tile_decides_before_picking_token_zero() {
         let mut probe = Some((None, 63));
         let mut picks = 0usize;
@@ -426,14 +516,13 @@ mod tests {
             &mut probe,
             0,
             64,
-            0,
-            256,
-            true,
+            Pass::Tile,
+            Some(63),
             &mut |_, src, row| {
                 assert_eq!((src, row), (0, 63));
                 Ok(true) // armed
             },
-            |p| {
+            |p, _| {
                 *p += 1;
                 Ok(Some(42))
             },
@@ -451,14 +540,14 @@ mod tests {
             &mut probe2,
             0,
             64,
-            0,
-            256,
-            true,
+            Pass::Tile,
+            Some(63),
             &mut |log, _, _| {
                 log.push("verdict");
                 Ok(false)
             },
-            |log| {
+            |log, row| {
+                assert_eq!(row, 63);
                 log.push("pick");
                 Ok(Some(77))
             },

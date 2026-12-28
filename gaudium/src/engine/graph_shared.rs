@@ -142,6 +142,13 @@ pub fn step_bucket(need: u64, max_chunks: u64) -> u64 {
     }
 }
 
+/// The decode-step buckets of a context of `max_chunks` chunks (every rung a decode can reach).
+pub(in crate::engine) fn step_buckets(max_chunks: u64) -> Vec<u64> {
+    let mut v: Vec<u64> = (1..=max_chunks).map(|n| step_bucket(n, max_chunks)).collect();
+    v.dedup();
+    v
+}
+
 // ============================================================================
 // SynapseAI session, device and recipe cache
 // ============================================================================

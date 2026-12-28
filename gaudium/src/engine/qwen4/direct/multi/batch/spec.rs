@@ -1,7 +1,7 @@
 //! Paired JSONL admission. The live lanes own both the target and the drafter.
 use super::{Batch, VOCAB};
 use super::super::two_slot::{LANES, MAX_CTX};
-use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+use crate::engine::shared::spec::{SpecConfig, SpecMethod};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;

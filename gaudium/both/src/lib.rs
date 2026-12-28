@@ -1,0 +1,21 @@
+//! The bottom of the workspace: which language runs a part that exists in Rust and in Rattle, the process's way out
+//! after a panic there, and the signals that way needs. It depends on no other crate of the engine, so that the crates
+//! of files and formats need not depend on `gaudium-base`.
+
+#[cfg(feature = "rattle")]
+pub mod both;
+#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+pub mod panic_guard;
+pub mod signals;
+
+#[cfg(feature = "rattle-trial")]
+pub use gaudium_rattle::trial_panic;
+
+/// Every way to a card of its own calls this before the process takes the card. In a build with Rattle, no call runs
+/// there from then on (`both::close_for_a_card`): a panic in Rattle parks its thread, and the thread that drives a card
+/// has to drain and close it. An error: the card must not be taken.
+pub fn before_a_card() -> Result<(), String> {
+    #[cfg(feature = "rattle")]
+    both::close_for_a_card()?;
+    Ok(())
+}

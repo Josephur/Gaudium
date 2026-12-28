@@ -55,6 +55,22 @@ class Bar(unittest.TestCase):
             self.assertEqual(q, bar.questions(d, made, 2, 2000))
             self.assertEqual(len(q), 2 * (36 + 30 + 24) + 48)
             self.assertEqual(len({x[0] for x in q}), len(q))
+            some = bar.questions(d, made, 2, 2000, needles=6, every=5)
+            self.assertEqual(some[:36], q[:180:5])
+            self.assertEqual(len(some), 38)
+
+    def test_the_same_replies_are_told_from_others(self):
+        with tempfile.TemporaryDirectory() as d:
+            def file(name, *rows):
+                path = os.path.join(d, name)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.writelines(json.dumps({"name": n, "content": c, "calls": [], "finish": "stop", "tokens": 3}) + "\n" for n, c in rows)
+                return path
+            run = lambda a, b: subprocess.run([sys.executable, "-B", bar.__file__, "same", a, b], capture_output=True, text=True)
+            all_, part = file("all", ("a-1", "x"), ("a-2", "y")), file("part", ("a-2", "y"))
+            self.assertEqual((run(all_, part).returncode, run(all_, part).stdout), (0, "1 of 1 replies are the same\n"))
+            self.assertIn("others: a-2", run(all_, file("other", ("a-2", "z"))).stdout)
+            self.assertEqual(run(all_, file("none", ("b-1", "y"))).returncode, 1)
 
 
 if __name__ == "__main__":

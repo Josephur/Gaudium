@@ -1,0 +1,452 @@
+//! Reads a pattern into its parts.
+#![dialect(Rust)]
+use super::*;
+use crate::grammar::{at, NONE};
+
+/// A set of characters: ASCII ones, every other one, or those of a list.
+#[derive(Clone, Copy)]
+pub(crate) struct Class {
+    pub(crate) ascii: u128,
+    pub(crate) non_ascii: bool,
+    /// Of `Tree::chars`.
+    pub(crate) first: usize,
+    pub(crate) n: usize,
+}
+
+pub(crate) fn bit(c: u32) -> u128 {
+    if c < 128 { 1u128.wrapping_shl(c) } else { 0 }
+}
+
+/// The characters `lo ..= hi` as far as they are ASCII.
+fn span(lo: u32, hi: u32) -> u128 {
+    if lo > hi || lo > 127 {
+        return 0;
+    }
+    let from = u128::MAX.wrapping_shl(lo);
+    if hi >= 127 { from } else { from & bit(hi + 1).wrapping_sub(1) }
+}
+
+impl Class {
+    fn ascii(ascii: u128) -> Self {
+        Self { ascii, non_ascii: false, first: 0, n: 0 }
+    }
+
+    fn digits() -> Self {
+        Self::ascii(span('0' as u32, '9' as u32))
+    }
+
+    fn word() -> Self {
+        Self::ascii(span('0' as u32, '9' as u32) | span('a' as u32, 'z' as u32) | span('A' as u32, 'Z' as u32) | bit('_' as u32))
+    }
+
+    fn space() -> Self {
+        Self::ascii(span(9, 13) | bit(' ' as u32))
+    }
+
+    /// All but these.
+    fn others(self) -> Self {
+        Self { ascii: !self.ascii, non_ascii: true, first: 0, n: 0 }
+    }
+}
+
+pub(crate) const CHAR: u8 = 0;
+pub(crate) const SET: u8 = 1;
+pub(crate) const CAT: u8 = 2;
+pub(crate) const ALT: u8 = 3;
+const REP: u8 = 4;
+
+/// A part of a pattern: a character, a set by its number, parts in a row or alternatives (`a ..` of `Tree::kids`, `b`
+/// of them), or `b` to `c` times the part `a` (`NONE`: no bound).
+#[derive(Clone, Copy)]
+pub(crate) struct Re {
+    pub(crate) kind: u8,
+    pub(crate) a: u32,
+    pub(crate) b: u32,
+    pub(crate) c: u32,
+}
+
+pub(crate) struct Tree {
+    pub(crate) parts: Vec<Re>,
+    pub(crate) kids: Vec<u32>,
+    pub(crate) sets: Vec<Class>,
+    pub(crate) chars: Vec<u32>,
+}
+
+impl Tree {
+    fn add(&mut self, re: Re) -> u32 {
+        let id = self.parts.len() as u32;
+        self.parts.push(re);
+        id
+    }
+
+    fn set(&mut self, c: Class) -> u32 {
+        let a = self.sets.len() as u32;
+        self.sets.push(c);
+        self.add(Re { kind: SET, a, b: 0, c: 0 })
+    }
+
+    fn of_kids(&mut self, kind: u8, kids: &[u32]) -> u32 {
+        let a = self.kids.len() as u32;
+        self.kids.extend_from_slice(kids);
+        self.add(Re { kind, a, b: kids.len() as u32, c: 0 })
+    }
+
+    fn alternatives(&mut self, alts: &[u32]) -> u32 {
+        match alts {
+            [one] => *one,
+            _ => self.of_kids(ALT, alts),
+        }
+    }
+
+    /// Any text.
+    fn any(&mut self) -> u32 {
+        let a = self.set(Class { ascii: u128::MAX, non_ascii: true, first: 0, n: 0 });
+        self.add(Re { kind: REP, a, b: 0, c: NONE })
+    }
+
+    pub(crate) fn part(&self, i: u32) -> Re {
+        let i = i as usize;
+        if i < self.parts.len() { self.parts[i] } else { Re { kind: CAT, a: 0, b: 0, c: 0 } }
+    }
+}
+
+/// A character, or a class that stands for several.
+enum One {
+    Char(u32),
+    Set(Class),
+}
+
+pub(crate) struct Parser {
+    pub(crate) s: Vec<u32>,
+    pub(crate) i: usize,
+    pub(crate) t: Tree,
+}
+
+/// Where the alternatives and the parts of a group around this one begin.
+struct Open {
+    alts: usize,
+    parts: usize,
+}
+
+const STAR: u32 = '*' as u32;
+const PLUS: u32 = '+' as u32;
+const QUESTION: u32 = '?' as u32;
+const BAR: u32 = '|' as u32;
+const OPEN: u32 = '(' as u32;
+const CLOSE: u32 = ')' as u32;
+const CARET: u32 = '^' as u32;
+const END: u32 = '$' as u32;
+const BRACE: u32 = '{' as u32;
+const ESCAPED: u32 = '\\' as u32;
+const BRACKET: u32 = '[' as u32;
+const BRACKET_END: u32 = ']' as u32;
+
+fn digit(c: u32, radix: u32) -> Option<u32> {
+    let v = match c {
+        0x30..=0x39 => c - 0x30,
+        0x41..=0x46 => c - 0x41 + 10,
+        0x61..=0x66 => c - 0x61 + 10,
+        _ => return None,
+    };
+    if v < radix { Some(v) } else { None }
+}
+
+fn is_letter_or_digit(c: u32) -> bool {
+    matches!(c, 0x30..=0x39 | 0x41..=0x5A | 0x61..=0x7A)
+}
+
+impl Parser {
+    #[inline(always)]
+    fn peek_at(&self, k: usize) -> u32 {
+        at(&self.s, self.i.saturating_add(k))
+    }
+
+    #[inline(always)]
+    fn peek(&self) -> u32 {
+        at(&self.s, self.i)
+    }
+
+    #[inline(always)]
+    fn skip(&mut self, n: usize) {
+        self.i = self.i.saturating_add(n);
+    }
+
+    fn bump(&mut self) -> u32 {
+        let c = self.peek();
+        self.skip(1);
+        c
+    }
+
+    /// The whole pattern. Each alternative outside of a group is anchored where it says so.
+    pub(crate) fn pattern(&mut self) -> Result<u32, Refused> {
+        let mut open: Vec<Open> = Vec::new();
+        let mut alts: Vec<u32> = Vec::new();
+        let mut parts: Vec<u32> = Vec::new();
+        let (mut first_alt, mut first_part) = (0usize, 0usize);
+        let mut anchored = self.eat(CARET);
+        loop {
+            let c = self.peek();
+            let top = open.is_empty();
+            let ends = c == NONE || c == BAR || c == CLOSE || c == END && top && matches!(self.peek_at(1), NONE | BAR);
+            if !ends {
+                if c != OPEN {
+                    let atom = self.atom()?;
+                    let part = self.quantified(atom)?;
+                    parts.push(part);
+                    continue;
+                }
+                self.skip(1);
+                self.group_kind()?;
+                if open.len() >= MAX_GROUP_DEPTH {
+                    return Err(refused(DEPTH));
+                }
+                open.push(Open { alts: first_alt, parts: first_part });
+                (first_alt, first_part) = (alts.len(), parts.len());
+                continue;
+            }
+            let mut cat = self.t.of_kids(CAT, parts.get(first_part..).unwrap_or(&[]));
+            parts.truncate(first_part);
+            if top {
+                let end = self.eat(END);
+                let c = self.peek();
+                if c == CLOSE {
+                    return Err(refused(UNBALANCED));
+                }
+                if c != NONE && c != BAR {
+                    return Err(refused(DOLLAR));
+                }
+                if !anchored {
+                    let any = self.t.any();
+                    cat = self.t.of_kids(CAT, &[any, cat]);
+                }
+                if !end {
+                    let any = self.t.any();
+                    cat = self.t.of_kids(CAT, &[cat, any]);
+                }
+                alts.push(cat);
+                if c == NONE {
+                    return Ok(self.t.alternatives(&alts));
+                }
+                self.skip(1);
+                anchored = self.eat(CARET);
+                continue;
+            }
+            alts.push(cat);
+            if self.eat(BAR) {
+                continue;
+            }
+            let inner = self.t.alternatives(alts.get(first_alt..).unwrap_or(&[]));
+            alts.truncate(first_alt);
+            if !self.eat(CLOSE) {
+                return Err(refused(GROUP));
+            }
+            if let Some(o) = open.pop() {
+                (first_alt, first_part) = (o.alts, o.parts);
+            }
+            let part = self.quantified(inner)?;
+            parts.push(part);
+        }
+    }
+
+    fn eat(&mut self, c: u32) -> bool {
+        let there = self.peek() == c;
+        if there {
+            self.skip(1);
+        }
+        there
+    }
+
+    /// Behind a `(`: nothing, `?:` or `?<name>`.
+    fn group_kind(&mut self) -> Result<(), Refused> {
+        if self.peek() != QUESTION {
+            return Ok(());
+        }
+        let (a, b) = (self.peek_at(1), self.peek_at(2));
+        if a == ':' as u32 {
+            self.skip(2);
+        } else if a == '<' as u32 && b != NONE && b != '=' as u32 && b != '!' as u32 {
+            // the name is skipped
+            while !matches!(self.bump(), NONE | 0x3E) {}
+        } else {
+            return Err(refused(LOOK));
+        }
+        Ok(())
+    }
+
+    fn number(&mut self) -> Option<u32> {
+        let mut n = None;
+        while let Some(d) = digit(self.peek(), 10) {
+            n = Some(n.unwrap_or(0u32).saturating_mul(10).saturating_add(d));
+            self.skip(1);
+        }
+        n
+    }
+
+    fn quantified(&mut self, a: u32) -> Result<u32, Refused> {
+        let c = self.peek();
+        let (b, c) = match c {
+            STAR => (0, NONE),
+            PLUS => (1, NONE),
+            QUESTION => (0, 1),
+            BRACE => {
+                let save = self.i;
+                self.skip(1);
+                let Some(lo) = self.number() else {
+                    // a literal brace
+                    self.i = save;
+                    return Ok(a);
+                };
+                let hi = if self.eat(',' as u32) { self.number() } else { Some(lo) };
+                if self.peek() != '}' as u32 {
+                    self.i = save;
+                    return Ok(a);
+                }
+                if let Some(h) = hi {
+                    if h < lo {
+                        return Err(refused(BELOW));
+                    }
+                    if h > MAX_REPEAT {
+                        return Err(refused(COUNTS));
+                    }
+                }
+                if lo > MAX_REPEAT {
+                    return Err(refused(COUNTS));
+                }
+                (lo, hi.unwrap_or(NONE))
+            }
+            _ => return Ok(a),
+        };
+        self.skip(1);
+        // a lazy one matches the same strings
+        let _ = self.eat(QUESTION);
+        if matches!(self.peek(), STAR | PLUS | QUESTION) {
+            return Err(refused(TWICE));
+        }
+        Ok(self.t.add(Re { kind: REP, a, b, c }))
+    }
+
+    /// Anything but a group.
+    fn atom(&mut self) -> Result<u32, Refused> {
+        let c = self.bump();
+        let one = match c {
+            NONE => return Err(refused(EARLY)),
+            CLOSE => return Err(refused(UNBALANCED)),
+            BRACKET => One::Set(self.class()?),
+            0x2E => One::Set(Class::ascii(bit('\n' as u32) | bit('\r' as u32)).others()),
+            ESCAPED => self.escape(false)?,
+            CARET | END => return Err(refused(ANCHOR)),
+            STAR | PLUS | QUESTION => return Err(refused(NOTHING)),
+            c => One::Char(c),
+        };
+        Ok(match one {
+            One::Char(a) => self.t.add(Re { kind: CHAR, a, b: 0, c: 0 }),
+            One::Set(c) => self.t.set(c),
+        })
+    }
+
+    fn hex(&mut self, n: usize) -> Result<One, Refused> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            let Some(d) = digit(self.bump(), 16) else { return Err(refused(HEX)) };
+            v = v << 4 | d;
+        }
+        if char::from_u32(v).is_none() {
+            return Err(refused(SURROGATE));
+        }
+        Ok(One::Char(v))
+    }
+
+    /// Behind a `\`. In a class `\b` is a backspace.
+    fn escape(&mut self, in_class: bool) -> Result<One, Refused> {
+        let c = self.bump();
+        if c == NONE {
+            return Err(refused(BACKSLASH));
+        }
+        if c >= 128 {
+            return Ok(One::Char(c));
+        }
+        Ok(match c as u8 {
+            b'd' => One::Set(Class::digits()),
+            b'D' => One::Set(Class::digits().others()),
+            b'w' => One::Set(Class::word()),
+            b'W' => One::Set(Class::word().others()),
+            b's' => One::Set(Class::space()),
+            b'S' => One::Set(Class::space().others()),
+            b'n' => One::Char(10),
+            b'r' => One::Char(13),
+            b't' => One::Char(9),
+            b'f' => One::Char(12),
+            b'v' => One::Char(11),
+            b'b' if in_class => One::Char(8),
+            b'0' if digit(self.peek(), 10).is_none() => One::Char(0),
+            b'x' => self.hex(2)?,
+            b'u' => self.hex(4)?,
+            b'b' | b'B' => return Err(refused(WORD)),
+            b'1'..=b'9' => return Err(refused(BACK)),
+            _ if is_letter_or_digit(c) => return Err(Refused { code: ESCAPE, c }),
+            _ => One::Char(c),
+        })
+    }
+
+    /// Behind a `[`.
+    fn class(&mut self) -> Result<Class, Refused> {
+        let negate = self.eat(CARET);
+        let mut set = Class { ascii: 0, non_ascii: false, first: self.t.chars.len(), n: 0 };
+        let mut first = true;
+        loop {
+            let c = self.bump();
+            if c == NONE {
+                return Err(refused(CLASS));
+            }
+            if c == BRACKET_END && !first {
+                break;
+            }
+            first = false;
+            let mut lo = c;
+            if c == ESCAPED {
+                match self.escape(true)? {
+                    One::Char(c) => lo = c,
+                    One::Set(s) => {
+                        set.ascii |= s.ascii;
+                        set.non_ascii |= s.non_ascii;
+                        continue;
+                    }
+                }
+            }
+            let mut hi = lo;
+            if self.peek() == '-' as u32 && !matches!(self.peek_at(1), BRACKET_END | NONE) {
+                self.skip(1);
+                hi = self.bump();
+                if hi == ESCAPED {
+                    match self.escape(true)? {
+                        One::Char(c) => hi = c,
+                        One::Set(_) => return Err(refused(RANGE_SET)),
+                    }
+                }
+                if hi < lo {
+                    return Err(refused(ORDER));
+                }
+            }
+            set.ascii |= span(lo, hi);
+            if hi > 127 {
+                let from = lo.max(128);
+                if hi.saturating_sub(from) >= MAX_CLASS_CHARS {
+                    return Err(refused(MANY));
+                }
+                for c in from..=hi {
+                    if char::from_u32(c).is_some() {
+                        self.t.chars.push(c);
+                    }
+                }
+            }
+        }
+        set.n = self.t.chars.len().saturating_sub(set.first);
+        if negate {
+            if set.n > 0 || set.non_ascii {
+                return Err(refused(NEGATED));
+            }
+            set = set.others();
+        }
+        Ok(set)
+    }
+}

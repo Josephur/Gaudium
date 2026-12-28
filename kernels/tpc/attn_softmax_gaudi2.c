@@ -17,6 +17,11 @@
     _a = _a + v_f32_shuffle_b(_a, P2, 0, _a); _a = _a + v_f32_shuffle_b(_a, P1, 0, _a); _a; })
 static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsigned char)s; return ((src & 7) | ((src >> 3) << 5)) | 0x80; }
 
+// Keep the first 4096 exponentials (16 KiB) for the normalization pass.
+// Longer contexts recompute only the uncached suffix.
+#define CACHE_COLS 4096
+__local__ float64 exponentials[CACHE_COLS / 64];
+
 void main(tensor scores, tensor cursor, tensor P, int T, int Lmax, int coff)
 {
     const int5 idx = get_index_space_offset();
@@ -34,9 +39,12 @@ void main(tensor scores, tensor cursor, tensor P, int T, int Lmax, int coff)
         const int row = p % R, g = p / R, t = row % T;
         const int nvalid = cur + t + 1;
         int5 c = {0, row, g, 0, 0};
+        const int used = nvalid < Lmax ? nvalid : Lmax;
+        const int end = used > 0 ? (used + 127) & ~127 : 0;
         // pass 1: max over valid columns
         float64 m = NEG;
-        for (int j = 0; j < Lmax; j += 64) {
+        #pragma unroll 4
+        for (int j = 0; j < end; j += 64) {
             c[0] = j;
             float64 x = v_f32_ld_tnsr_b(c, scores);
             int64 posv = lane + j;
@@ -44,27 +52,45 @@ void main(tensor scores, tensor cursor, tensor P, int T, int Lmax, int coff)
             m = v_f32_max_b(m, x);
         }
         m = REDUCE_MAX64(m, P8, P4, P2, P1);
-        // pass 2: sum of exp
-        float64 s = 0.f;
-        for (int j = 0; j < Lmax; j += 64) {
-            c[0] = j;
-            float64 x = v_f32_ld_tnsr_b(c, scores);
-            int64 posv = lane + j;
-            float64 e = v_exp_f32(x - m);
-            e = v_f32_sel_less_i32_b(posv, nvalid, e, 0.f);
-            s = s + e;
+        // Use the same two exponential pipelines for the sum and any
+        // uncached suffix. Accumulate the low half before the high half.
+        float64 inv = 0.f;
+        const int cached = end < CACHE_COLS ? end : CACHE_COLS;
+        #pragma nounroll
+        for (int pass = 0; pass < 2; ++pass) {
+            float64 s = 0.f;
+            for (int j = pass ? cached : 0; j < end; j += 128) {
+                const int5 lo = {j, row, g, 0, 0}, hi = {j + 64, row, g, 0, 0};
+                const float64 e0 = v_exp_f32(v_f32_ld_tnsr_b(lo, scores) - m);
+                const float64 e1 = v_exp_f32(v_f32_ld_tnsr_b(hi, scores) - m);
+                if (!pass) {
+                    if (j < cached) {
+                        exponentials[j >> 6] = e0;
+                        exponentials[(j >> 6) + 1] = e1;
+                    }
+                    s = s + v_f32_sel_less_i32_b(lane + j, nvalid, e0, 0.f);
+                    s = s + v_f32_sel_less_i32_b(lane + (j + 64), nvalid, e1, 0.f);
+                } else {
+                    float128 pr;
+                    pr.v1 = v_f32_sel_less_i32_b(lane + j, nvalid, e0 * inv, 0.f);
+                    pr.v2 = v_f32_sel_less_i32_b(lane + (j + 64), nvalid, e1 * inv, 0.f);
+                    v_bf16_st_tnsr(lo, P, v_convert_f32_to_bf16_all_b(pr));
+                }
+            }
+            if (!pass) inv = v_reciprocal_f32(REDUCE64(s, P8, P4, P2, P1));
         }
-        s = REDUCE64(s, P8, P4, P2, P1);
-        float64 inv = v_reciprocal_f32(s);
-        // pass 3: normalised probabilities, two f32 vectors -> one bf16 vector (interleaved order, matched by the V cache)
-        for (int j = 0; j < Lmax; j += 128) {
+        #pragma unroll 4
+        for (int j = 0; j < cached; j += 128) {
             float128 pr;
-            c[0] = j;      float64 x0 = v_f32_ld_tnsr_b(c, scores); int64 p0 = lane + j;
-            c[0] = j + 64; float64 x1 = v_f32_ld_tnsr_b(c, scores); int64 p1 = lane + (j + 64);
-            pr.v1 = v_f32_sel_less_i32_b(p0, nvalid, v_exp_f32(x0 - m) * inv, 0.f);
-            pr.v2 = v_f32_sel_less_i32_b(p1, nvalid, v_exp_f32(x1 - m) * inv, 0.f);
+            pr.v1 = v_f32_sel_less_i32_b(lane + j, nvalid, exponentials[j >> 6] * inv, 0.f);
+            pr.v2 = v_f32_sel_less_i32_b(lane + (j + 64), nvalid, exponentials[(j >> 6) + 1] * inv, 0.f);
             int5 oc = {j, row, g, 0, 0};
             v_bf16_st_tnsr(oc, P, v_convert_f32_to_bf16_all_b(pr));
+        }
+        #pragma unroll 8
+        for (int j = end; j < Lmax; j += 128) {
+            const int5 oc = {j, row, g, 0, 0};
+            v_bf16_st_tnsr(oc, P, (bfloat128)0);
         }
     }
 }

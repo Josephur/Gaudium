@@ -1,0 +1,46 @@
+//! The decisions that keep a card safe, as `gaudium_base` makes them in Rust, each with what it promises:
+//! parking (`prefix_park`), the circuit breaker (`circuit_breaker`), and the memory and slot decisions of
+//! `gaudium_base::verified` (`snapshot_mem`, `snapshot_slots`).
+//!
+//! No function here panics, on any input: where the Rust function ends the process over a number that does not fit
+//! 64 bits, this one answers that it does not fit, and the Rust side of the border ends the process as before. None
+//! takes a `requires`: Rust calls in, and nothing would hold it to one.
+#![dialect(Rust)]
+
+pub(crate) mod circuit_breaker;
+pub(crate) mod prefix_park;
+pub(crate) mod snapshot_mem;
+pub(crate) mod snapshot_slots;
+
+/// A number, or that there is none.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Num {
+    pub(crate) ok: bool,
+    pub(crate) value: u64,
+}
+
+pub(crate) fn num(v: Option<u64>) -> Num {
+    match v {
+        Some(value) => Num { ok: true, value },
+        None => Num { ok: false, value: 0 },
+    }
+}
+
+/// `a + b`, if it fits.
+#[inline(always)]
+pub(crate) fn sum(a: u64, b: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ a + b }
+    ensures none { result ≡ None → 18446744073709551615 < a + b }
+{
+    if b <= u64::MAX - a { Some(a + b) } else { None }
+}
+
+/// `a * b`, if it fits.
+#[inline(always)]
+pub(crate) fn product(a: u64, b: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ a * b }
+    ensures none { result ≡ None → 18446744073709551615 < a * b }
+{
+    a.checked_mul(b)
+}

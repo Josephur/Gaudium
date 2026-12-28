@@ -35,17 +35,36 @@ pub(crate) const BUDGET: &str = "GAUDIUM_DIRECT_CACHE_RAM";
 
 /// The budget of a worker of a server whose store is `cache` (`None`: `--cache-ram 0`): what the
 /// prompts of the server's other engines have left of it, less what a `table` (bytes) of this load
-/// needs of the host's memory. Whether there is room for that table ([`hostmem::share`]).
+/// needs of the host's memory. Whether there is room for that table ([`hostmem::share`]). Workers of
+/// the same load on `cards` cards share the budget.
 // TODO(rusty-bends-overhaul): the server's store and its worker's together hold at most the budget.
-pub(super) fn tell(cmd: &mut std::process::Command, cache: Option<&Arc<SharedCache>>, table: u64) -> bool {
-    let left = cache.map(|c| c.stats()).map_or(0, |s| s.budget_bytes.saturating_sub(s.held_bytes));
-    let named = cache.is_some_and(|c| c.is_budget_named());
+pub(super) fn tell(cmd: &mut std::process::Command, cache: Option<&Arc<SharedCache>>, table: u64, cards: u64) -> bool {
+    let (left, named) = left(cache);
+    let left = left / cards.max(1);
     let (fits, n) = if table == 0 { (false, left) } else { share_now(table, left, named) };
+    give(cmd, n);
+    fits
+}
+
+/// Gives the worker `cmd` a budget of `n` bytes.
+pub(super) fn give(cmd: &mut std::process::Command, n: u64) {
     match n {
         0 => cmd.env_remove(BUDGET),
         n => cmd.env(BUDGET, n.to_string()),
     };
-    fits
+}
+
+/// What the prompts of the server's engines have left of its store's budget, and whether the user named it.
+fn left(cache: Option<&Arc<SharedCache>>) -> (u64, bool) {
+    let left = cache.map(|c| c.stats()).map_or(0, |s| s.budget_bytes.saturating_sub(s.held_bytes));
+    (left, cache.is_some_and(|c| c.is_budget_named()))
+}
+
+/// For a load on several cards with one `table` for all: whether there is room for it, and what the prompts
+/// of all its cards may take together.
+pub(super) fn share(cache: Option<&Arc<SharedCache>>, table: u64) -> (bool, u64) {
+    let (left, named) = left(cache);
+    share_now(table, left, named)
 }
 
 /// [`hostmem::share`] of what the host has now, with the numbers in the log.
@@ -476,8 +495,10 @@ impl<P: Port> Copier for PortCopier<P> {
         Ok((done, st, sums))
     }
 
-    fn to_device(&mut self, pieces: &[Piece]) -> std::result::Result<(XferStats, Sums), String> {
-        let (t0, mut st) = (Instant::now(), XferStats::default());
+    // TODO(rusty-bends-overhaul): behind it no transfer runs and no thread holds a piece, also when `stop` cut it
+    // short: each write is on the card before the next one, and the scope ends after its movers.
+    fn to_device(&mut self, pieces: &[Piece], stop: &mut dyn FnMut() -> bool) -> std::result::Result<(bool, XferStats, Sums), String> {
+        let (t0, mut st, mut whole) = (Instant::now(), XferStats::default(), true);
         let summing = Summing::new(pieces.len());
         let (sums, buffers) = (&summing, &Buffers::of(TRANSFER));
         std::thread::scope(|scope| {
@@ -497,6 +518,10 @@ impl<P: Port> Copier for PortCopier<P> {
                 })
                 .collect();
             for (i, (dev, bytes)) in places.into_iter().enumerate() {
+                if stop() {
+                    whole = false;
+                    break;
+                }
                 let data = movers[i % MOVERS].recv().map_err(|_| "a copy thread ended")?;
                 self.0.write(dev, &data)?;
                 buffers.give(data);
@@ -508,7 +533,7 @@ impl<P: Port> Copier for PortCopier<P> {
         st.wall_s = t0.elapsed().as_secs_f64();
         let (sums, s) = summing.done(pieces.len());
         st.sum_s = s;
-        Ok((st, sums))
+        Ok((whole, st, sums))
     }
 }
 
@@ -941,13 +966,13 @@ mod tests {
         let saved = std::mem::replace(&mut card.bytes, fill(2));
         // the checksums are the same in another order of the pieces, with other neighbours to join
         let back: Vec<Piece> = pieces.iter().rev().copied().collect();
-        let mut sums = PortCopier(&mut card).to_device(&back).unwrap().1;
+        let mut sums = PortCopier(&mut card).to_device(&back, &mut || false).unwrap().2;
         sums.reverse();
         assert_eq!(sums, saved_sums);
         // ... and one changed bit in the store changes the one of its piece, and no other
         let hit = pieces.len() / 2;
         unsafe { *pieces[hit].host.add(pieces[hit].len - 1) ^= 0x80 };
-        let sums = PortCopier(&mut Memory { base: BASE, bytes: fill(3), largest: 0, moves: 0 }).to_device(&pieces).unwrap().1;
+        let sums = PortCopier(&mut Memory { base: BASE, bytes: fill(3), largest: 0, moves: 0 }).to_device(&pieces, &mut || false).unwrap().2;
         assert!((0..pieces.len()).all(|i| (sums[i] == saved_sums[i]) == (i != hit)));
         let mut mine = vec![false; card.bytes.len()];
         for (dev, n) in (0..11).flat_map(|t| rows.tile_ranges(t).unwrap()) {
@@ -974,6 +999,33 @@ mod tests {
         assert_eq!(window(&[big(2 * WINDOW), big(1)], 0), 1);
     }
 
+    /// A copy to the card that is stopped has made the transfers before that and makes no other: the bytes it
+    /// was to write behind them are the card's own, whatever happens to its host memory afterwards.
+    #[test]
+    fn a_copy_to_the_card_that_is_stopped_writes_nothing_more() {
+        const LEN: usize = 48 << 20;
+        let transfers = LEN / TRANSFER as usize;
+        let mut host = vec![7u8; LEN];
+        for asks in 0..=transfers {
+            let mut card = Memory { base: BASE, bytes: vec![1; LEN], largest: 0, moves: 0 };
+            // (the pieces lie in host memory in the opposite order)
+            let half = LEN / 2;
+            let pieces = [(0, half), (half, 0)].map(|(dev, at)| Piece { dev: BASE + dev as u64, host: unsafe { host.as_mut_ptr().add(at) }, len: half });
+            let mut left = asks;
+            let stop = &mut || {
+                let none = left == 0;
+                left = left.saturating_sub(1);
+                none
+            };
+            let (whole, st, _) = PortCopier(&mut card).to_device(&pieces, stop).unwrap();
+            host.fill(9);
+            assert_eq!((whole, card.moves, st.bytes as usize), (asks == transfers, asks, asks * TRANSFER as usize));
+            let (came, own) = card.bytes.split_at(st.bytes as usize);
+            assert!(came.iter().all(|&b| b == 7) && own.iter().all(|&b| b == 1), "{asks}");
+            host.fill(7);
+        }
+    }
+
     #[test]
     fn a_request_that_arrives_while_the_card_copies_is_the_next_one() {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -997,9 +1049,12 @@ mod tests {
     fn a_worker_is_told_what_the_other_engines_left() {
         let mut cmd = std::process::Command::new("true");
         let of = |cmd: &std::process::Command| cmd.get_envs().find(|(k, _)| *k == BUDGET).and_then(|(_, v)| v.map(|v| v.to_owned()));
-        tell(&mut cmd, Some(&Arc::new(SharedCache::new(5 << 30, 0, false, false))), 0);
+        tell(&mut cmd, Some(&Arc::new(SharedCache::new(5 << 30, 0, false, false))), 0, 1);
         assert_eq!(of(&cmd).unwrap(), (5u64 << 30).to_string().as_str());
-        tell(&mut cmd, None, 0);
+        // (four cards hold no more together than one)
+        tell(&mut cmd, Some(&Arc::new(SharedCache::new(8 << 30, 0, false, false))), 0, 4);
+        assert_eq!(of(&cmd).unwrap(), (2u64 << 30).to_string().as_str());
+        tell(&mut cmd, None, 0, 1);
         assert_eq!(of(&cmd), None);
     }
 }

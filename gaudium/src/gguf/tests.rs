@@ -1156,6 +1156,35 @@ fn tiny_qwen35(trunk: u32, mtp: u32, h: u64, with_trunk: bool) -> Builder {
 }
 
 #[test]
+fn the_count_of_blocks_is_bounded() {
+    use crate::model_spec::MAX_LAYERS;
+    let dir = temp_dir("qwen35blocks");
+    let p = dir.join("m.gguf");
+    let read = |blocks: u64| {
+        let mut b = Builder::new();
+        b.kv_str("general.architecture", "qwen35")
+            .kv_raw("qwen35.block_count", 10, &blocks.to_le_bytes())
+            .kv_u32("qwen35.embedding_length", 4)
+            .kv_u32("qwen35.ssm.group_count", 2)
+            .kv_u32("qwen35.ssm.time_step_rank", 4)
+            .kv_u32("qwen35.ssm.state_size", 1)
+            .kv_u32("qwen35.ssm.inner_size", 4);
+        b.tensor("token_embd.weight", &[4, 1], GgmlType::F32, f32_bytes(&[0.0; 4]));
+        fs::write(&p, b.build()).unwrap();
+        let read = super::qwen35::dims(&Gguf::open(&p).unwrap());
+        read.map(|d| d.n_layers).map_err(|e| e.to_string())
+    };
+    for n in [MAX_LAYERS + 1, 100_000_000_000_000, 1 << 63, u64::MAX] {
+        let e = read(n).unwrap_err();
+        assert!(e.contains(&format!("block_count={n} (at most {MAX_LAYERS} layers)")), "{e}");
+    }
+    for n in [1, 27, 200, 1_024, MAX_LAYERS] {
+        assert_eq!(read(n), Ok(n));
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn qwen35_metadata_gives_the_model_description() {
     use super::qwen35;
     let dir = temp_dir("qwen35cfg");

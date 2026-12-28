@@ -6,8 +6,10 @@ use crate::engine::{
     direct_batch_worker::{self, Environment, Features, Reply, WorkerProfile},
     direct_owner,
     insight::direct::link::Ask,
-    qwen3::spec::readout::SpecInfo, EngineConfig, GenEngine,
+    EngineConfig,
+    GenEngine,
 };
+use crate::engine::shared::spec::SpecInfo;
 use std::path::Path;
 
 const PROFILE: WorkerProfile = WorkerProfile {
@@ -32,11 +34,7 @@ pub(crate) fn start_with_grant(
     profile: Option<&Path>,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
-    crate::engine::qwen4_ple::plan_direct_ple_dir(
-        &cfg.model_dir,
-        cfg.ple_tier,
-        crate::engine::qwen4::ple_storage::direct_prefix_reserve(cfg),
-    )?;
+    crate::engine::qwen4_ple::plan_direct_ple(cfg)?;
     let mut cfg = cfg.clone();
     let drafter = cfg.spec.as_mut().map(|spec| {
         spec.draft_k = lanes::DRAFTS.to_vec();

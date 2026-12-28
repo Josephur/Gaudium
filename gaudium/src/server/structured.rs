@@ -71,6 +71,42 @@ pub fn request(val: &JsonValue, prompt: &ChatPrompt) -> Result<Option<Request>, 
         },
         Some(_) => return Err("response_format must be an object".into()),
     };
+    let (tools, strict) = tools_of(prompt);
+    if strict > 0 {
+        label.push(format!("strict tools ({strict})"));
+    }
+    if answer.is_none() && strict == 0 {
+        return Ok(None);
+    }
+    if prompt.continue_final {
+        return Err(
+            "structured output (response_format or strict tools) can not continue a prefilled assistant message"
+                .into(),
+        );
+    }
+    Ok(Some(Request {
+        answer,
+        tools,
+        label: label.join(", "),
+    }))
+}
+
+/// [`request`], and where the prompt ends in the bare opening of a call that any offered function may
+/// follow (`tool_choice: "required"`) in a form that writes the name as plain text: a model that always
+/// reasons would write its thoughts there, so the reply is held to one of the names.
+// TODO(rusty-bends-overhaul): a call opened without a name continues with the name of an offered tool.
+pub fn request_for(val: &JsonValue, prompt: &ChatPrompt, format: &OutputFormat) -> Result<Option<Request>, String> {
+    let asked = request(val, prompt)?;
+    let unnamed = format.style == CallStyle::MistralArgs && !prompt.forced_prefix.is_empty() && prompt.forced_prefix == format.tool_open;
+    if asked.is_some() || !unnamed {
+        return Ok(asked);
+    }
+    let (tools, _) = tools_of(prompt);
+    Ok((!tools.is_empty()).then(|| Request { answer: None, tools, label: "tool_choice required".into() }))
+}
+
+/// The functions a rendered request offers, each name once, and how many of them are strict.
+fn tools_of(prompt: &ChatPrompt) -> (Vec<ToolDef>, usize) {
     let mut tools = Vec::new();
     let mut strict = 0;
     for t in prompt
@@ -97,23 +133,7 @@ pub fn request(val: &JsonValue, prompt: &ChatPrompt) -> Result<Option<Request>, 
             });
         }
     }
-    if strict > 0 {
-        label.push(format!("strict tools ({strict})"));
-    }
-    if answer.is_none() && strict == 0 {
-        return Ok(None);
-    }
-    if prompt.continue_final {
-        return Err(
-            "structured output (response_format or strict tools) can not continue a prefilled assistant message"
-                .into(),
-        );
-    }
-    Ok(Some(Request {
-        answer,
-        tools,
-        label: label.join(", "),
-    }))
+    (tools, strict)
 }
 
 /// The grammar of `req` for a model whose replies have the form `format`, started where the
@@ -142,6 +162,7 @@ pub fn plan(
         CallStyle::MuseGlimmer => CallForm::Atem,
         CallStyle::Call => CallForm::Bare,
         CallStyle::Blocks => CallForm::JsonArgs,
+        CallStyle::MistralArgs => CallForm::Args,
     };
     if matches!(form, CallForm::Atem | CallForm::JsonArgs) && req.answer.is_some() && !req.tools.is_empty() {
         // the answer is held from the reply's first byte, where a call would need its message
@@ -156,7 +177,11 @@ pub fn plan(
         // it, with or without the `<atem:function_calls>` wrapper
         open: match form {
             CallForm::Atem => build::ATEM_INVOKE.to_string(),
-            CallForm::Params | CallForm::Json | CallForm::JsonArgs | CallForm::Bare => format.tool_open.clone(),
+            CallForm::Params
+            | CallForm::Json
+            | CallForm::JsonArgs
+            | CallForm::Bare
+            | CallForm::Args => format.tool_open.clone(),
         },
         close: format.tool_close.clone(),
         form,
@@ -622,6 +647,41 @@ mod tests {
         // the answer alone is held as before
         let r = request(&body, &prompt(None)).unwrap().unwrap();
         assert!(plan(&r, &prompt(None), &f, Arc::new(TokenTable::new(vec![b"a".to_vec()], vec![crate::grammar::vocab::Kind::Text])), false).is_ok());
+    }
+
+    /// `tool_choice: "required"` without a name leaves the prompt at the call's opening tag: a model that
+    /// always reasons is held to an offered name there, and nothing else about the request changes.
+    #[test]
+    fn a_required_call_of_a_reasoning_model_starts_with_an_offered_name() {
+        use crate::grammar::constraint::Constraint;
+        let tools = r#"[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}},
+            {"type":"function","function":{"name":"get_time"}}]"#;
+        let f = OutputFormat::mistral_v15();
+        let body = parse_json("{}").unwrap();
+        let mut p = prompt(Some(tools));
+        // free to answer, or forced to a function by its name: not held
+        assert!(request_for(&body, &p, &f).unwrap().is_none());
+        p.forced_prefix = f.forced_prefix("get_time");
+        assert!(request_for(&body, &p, &f).unwrap().is_none());
+
+        p.forced_prefix = f.forced_prefix("");
+        let r = request_for(&body, &p, &f).unwrap().unwrap();
+        assert_eq!(r.label, "tool_choice required");
+        let held = c_plan(&r, &p, &f);
+        for bad in ["I should", "[THINK]", "get_x", " ", "get_time{"] {
+            assert!(mg_feed(&mut Constraint::begin(Arc::clone(&held)), bad).is_err(), "{bad}");
+        }
+        let mut c = Constraint::begin(Arc::clone(&held));
+        assert!(!c.complete());
+        let rest = r#"get_weather[ARGS]{"city":"Paris"}"#;
+        assert_eq!(mg_feed(&mut c, rest), Ok(()));
+        assert!(c.complete());
+        let read = mg_parse(&p, &f, &format!("{}{rest}", p.forced_prefix));
+        assert_eq!(read.tool_calls()[0].name, "get_weather");
+        // a form whose forced opening leads into the name by itself stays as it is
+        let json = OutputFormat::default();
+        p.forced_prefix = json.forced_prefix("");
+        assert!(request_for(&body, &p, &json).unwrap().is_none());
     }
 
     /// Strict tools on the forms with a call of their own: Gemma 4 (bare keys, tagged strings) and

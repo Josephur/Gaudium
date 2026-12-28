@@ -39,7 +39,22 @@ void main(tensor x, tensor pos, tensor xg, int K)
     for (int t = off[0]; t < off[0] + sz[0]; ++t) {
         for (int k = 0; k < K; ++k) PK[k] = LDI2(pos, k, t);
         if (PK[0] < 0) continue;
-        for (int c = 0; c < NC; ++c) {
+        // Reuse each destination row across four consecutive channel blocks.
+        int c = 0;
+        for (; c + 4 <= NC; c += 4) {
+            const bfloat128 v0 = v_bf16_ld_tnsr_b(((int5){128 * c, t, 0, 0, 0}), x);
+            const bfloat128 v1 = v_bf16_ld_tnsr_b(((int5){128 * (c + 1), t, 0, 0, 0}), x);
+            const bfloat128 v2 = v_bf16_ld_tnsr_b(((int5){128 * (c + 2), t, 0, 0, 0}), x);
+            const bfloat128 v3 = v_bf16_ld_tnsr_b(((int5){128 * (c + 3), t, 0, 0, 0}), x);
+            for (int k = 0; k < K; ++k) {
+                const int row = PK[k];
+                v_bf16_st_tnsr(((int5){128 * c, row, 0, 0, 0}), xg, v0);
+                v_bf16_st_tnsr(((int5){128 * (c + 1), row, 0, 0, 0}), xg, v1);
+                v_bf16_st_tnsr(((int5){128 * (c + 2), row, 0, 0, 0}), xg, v2);
+                v_bf16_st_tnsr(((int5){128 * (c + 3), row, 0, 0, 0}), xg, v3);
+            }
+        }
+        for (; c < NC; ++c) {
             const bfloat128 v = v_bf16_ld_tnsr_b(((int5){128 * c, t, 0, 0, 0}), x);
             for (int k = 0; k < K; ++k) v_bf16_st_tnsr(((int5){128 * c, PK[k], 0, 0, 0}), xg, v);
         }
@@ -126,6 +141,9 @@ void main(tensor yb, tensor pos, tensor w, tensor add, tensor out, int K)
 #else
             const float128 a0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(((int5){128 * c, t, 0, 0, 0}), add));
             float64 ae = a0.v1, ao = a0.v2;
+#endif
+#ifdef PIECES
+            #pragma unroll 4
 #endif
             for (int k = 0; k < K; ++k) {
                 const uchar256 pk = (unsigned char)(FPAT(k));

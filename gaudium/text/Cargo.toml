@@ -1,0 +1,20 @@
+[package]
+name = "gaudium-text"
+version = "0.0.3"
+edition = "2021"
+license = "MIT"
+description = "Tokenizers, and the grammar that holds a reply to a schema"
+
+[features]
+default = []
+# the helpers of this crate's tests, for the tests of the crates above
+test-support = []
+rusty-bends = ["gaudium-snapshot/rusty-bends"]
+rattle = ["dep:gaudium-rattle", "gaudium-both/rattle", "gaudium-files/rattle", "gaudium-snapshot/rattle"]
+rattle-trial = ["rattle", "gaudium-both/rattle-trial", "gaudium-files/rattle-trial", "gaudium-snapshot/rattle-trial"]
+
+[dependencies]
+gaudium-both = { path = "../both" }
+gaudium-files = { path = "../files" }
+gaudium-snapshot = { path = "../snapshot" }
+gaudium-rattle = { path = "../rattle", optional = true }

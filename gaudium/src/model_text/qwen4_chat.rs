@@ -296,7 +296,7 @@ fn id_key(v: &JsonValue) -> String {
         JsonValue::Int(i) => i.to_string(),
         JsonValue::Float(f) => py_float(*f),
         JsonValue::Bool(b) => if *b { "True" } else { "False" }.to_string(),
-        other => py_json(other),
+        other => py_json_in_rust(other),
     }
 }
 
@@ -389,7 +389,26 @@ impl Segs {
 }
 
 /// Messages (and tools) to the segments of the Qwen4 protocol.
+#[cfg_attr(feature = "rattle", track_caller)]
 pub fn format_qwen4_segments(
+    messages: &[JsonValue],
+    tools: &[JsonValue],
+    opts: &Qwen4ChatOptions,
+) -> Result<Vec<Qwen4Segment>, String> {
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    return gaudium_base::both::run(
+        gaudium_base::both::Part::ModelText,
+        messages.len().saturating_add(tools.len()),
+        || crate::model_text::rattle_chat::SegsAnswer(format_qwen4_segments_in_rust(messages, tools, opts)),
+        || crate::model_text::rattle_chat::SegsAnswer(crate::model_text::rattle_chat::format_qwen4_segments(messages, tools, opts)),
+    )
+    .0;
+    #[cfg(not(all(feature = "rattle", target_os = "linux", target_arch = "x86_64")))]
+    format_qwen4_segments_in_rust(messages, tools, opts)
+}
+
+#[doc(hidden)]
+pub fn format_qwen4_segments_in_rust(
     messages: &[JsonValue],
     tools: &[JsonValue],
     opts: &Qwen4ChatOptions,
@@ -486,7 +505,7 @@ fn render_tools_block(s: &mut Segs, tools: &[JsonValue]) {
         false,
     );
     for t in tools {
-        s.dt(&py_json(t), "tools/schema", false);
+        s.dt(&py_json_in_rust(t), "tools/schema", false);
         s.sp("\n", "tools/sep", false);
     }
     s.sp(
@@ -588,13 +607,13 @@ fn reasoning_text(r: Option<&JsonValue>) -> String {
                     match p.get("text") {
                         Some(JsonValue::Str(t)) => t.clone(),
                         None | Some(JsonValue::Null) => String::new(),
-                        Some(other) => py_json(other),
+                        Some(other) => py_json_in_rust(other),
                     }
                 }
-                other => py_json(other),
+                other => py_json_in_rust(other),
             })
             .collect(),
-        Some(other) => py_json(other),
+        Some(other) => py_json_in_rust(other),
     }
 }
 
@@ -619,14 +638,14 @@ fn render_content(
                     continue;
                 }
                 if part.as_object().is_none() {
-                    return Err(format!("unsupported content part: {}", py_json(part)));
+                    return Err(format!("unsupported content part: {}", py_json_in_rust(part)));
                 }
                 let ptype = field(part, "type").and_then(JsonValue::as_str);
                 match ptype {
                     Some("text") => match part.get("text") {
                         Some(JsonValue::Str(t)) => s.dt(t, tag, trainable),
                         None | Some(JsonValue::Null) => {}
-                        Some(other) => s.dt(&py_json(other), tag, trainable),
+                        Some(other) => s.dt(&py_json_in_rust(other), tag, trainable),
                     },
                     Some("image") | Some("image_url") => s.sp(
                         &format!("{VISION_START}{IMAGE_PAD}{VISION_END}"),
@@ -654,7 +673,7 @@ fn render_content(
             Ok(())
         }
         Some(other) => {
-            s.dt(&py_json(other), tag, trainable);
+            s.dt(&py_json_in_rust(other), tag, trainable);
             Ok(())
         }
     }
@@ -676,7 +695,7 @@ fn normalize_tools(tools: &[JsonValue]) -> Result<Vec<JsonValue>, String> {
     let mut out = Vec::with_capacity(tools.len());
     for t in tools {
         if t.as_object().is_none() {
-            return Err(format!("unsupported tool spec: {}", py_json(t)));
+            return Err(format!("unsupported tool spec: {}", py_json_in_rust(t)));
         }
         let typed = t.get("type").and_then(JsonValue::as_str) == Some("function");
         let out_t = match t.get("function") {
@@ -719,7 +738,11 @@ fn argument_pairs(args: Option<&JsonValue>) -> Result<Vec<(String, JsonValue)>, 
             if t.is_empty() {
                 return Ok(Vec::new());
             }
-            parsed = crate::json::parse_json(t)
+            #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+            let res = crate::json::parse_in_rust(t.as_bytes());
+            #[cfg(not(all(feature = "rattle", target_os = "linux", target_arch = "x86_64")))]
+            let res = crate::json::parse_json(t);
+            parsed = res
                 .map_err(|_| format!("tool arguments are not valid JSON: {s:?}"))?;
             &parsed
         }
@@ -735,21 +758,21 @@ fn argument_pairs(args: Option<&JsonValue>) -> Result<Vec<(String, JsonValue)>, 
                     other => {
                         return Err(format!(
                             "a list argument element must be an object, got {}",
-                            py_json(other)
+                            py_json_in_rust(other)
                         ))
                     }
                 }
             }
             Ok(pairs)
         }
-        other => Err(format!("unsupported tool arguments: {}", py_json(other))),
+        other => Err(format!("unsupported tool arguments: {}", py_json_in_rust(other))),
     }
 }
 
 /// `<tool_call>\n` + the call body as one data segment + `</tool_call>`.
 fn tool_call_segments(s: &mut Segs, tc: &JsonValue) -> Result<(), String> {
     if tc.as_object().is_none() {
-        return Err(format!("a tool call is not an object: {}", py_json(tc)));
+        return Err(format!("a tool call is not an object: {}", py_json_in_rust(tc)));
     }
     let src = match tc.get("function") {
         Some(f @ JsonValue::Object(_)) => f,
@@ -761,7 +784,7 @@ fn tool_call_segments(s: &mut Segs, tc: &JsonValue) -> Result<(), String> {
         Some(other) => {
             return Err(format!(
                 "tool call name is not a string: {}",
-                py_json(other)
+                py_json_in_rust(other)
             ))
         }
     };
@@ -787,7 +810,7 @@ fn tool_call_segments(s: &mut Segs, tc: &JsonValue) -> Result<(), String> {
 fn as_text(v: &JsonValue) -> String {
     match v {
         JsonValue::Str(s) => s.clone(),
-        other => py_json(other),
+        other => py_json_in_rust(other),
     }
 }
 
@@ -825,7 +848,21 @@ pub(crate) fn py_float(f: f64) -> String {
 }
 
 /// Python's `json.dumps(v, ensure_ascii=False)` (`", "` and `": "` separators, keys in order).
+#[cfg_attr(feature = "rattle", track_caller)]
+#[cfg_attr(not(feature = "rattle"), allow(dead_code))]
 pub(crate) fn py_json(v: &JsonValue) -> String {
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    return gaudium_base::both::run(
+        gaudium_base::both::Part::ModelText,
+        0,
+        || py_json_in_rust(v),
+        || crate::model_text::rattle_chat::py_json(v),
+    );
+    #[cfg(not(all(feature = "rattle", target_os = "linux", target_arch = "x86_64")))]
+    py_json_in_rust(v)
+}
+
+pub(crate) fn py_json_in_rust(v: &JsonValue) -> String {
     let mut o = String::new();
     py_json_into(v, &mut o);
     o

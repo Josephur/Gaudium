@@ -32,10 +32,18 @@
 //! Jinja copy in `tokenizer-compat/` renders the same text, but tokenizing that text in one piece
 //! turns control-token strings in message data into control tokens.
 
+pub mod mistral_chat;
 pub mod qwen4_chat;
+#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod rattle_chat;
 mod shared_tokenizers;
 pub use shared_tokenizers::SharedTokenizers;
 
+pub use mistral_chat::{
+    encode_mistral_chat, encode_mistral_one_turn, encode_mistral_one_turn_with_images,
+    encode_mistral_segments, format_mistral_segments, render_mistral_string, ChatSegment,
+    MistralChatOptions, MISTRAL_DEFAULT_EFFORT, MISTRAL_DEFAULT_EFFORT_LEVELS,
+};
 pub use qwen4_chat::{
     encode_qwen4_chat, encode_qwen4_one_turn, encode_qwen4_one_turn_with_images,
     encode_qwen4_segments, format_qwen4_segments, render_qwen4_string, Qwen4ChatOptions,
@@ -161,18 +169,28 @@ impl ModelText {
         self.dir.join(name).is_file()
     }
 
-    /// The `config.json` text of the model: the checkpoint's file, or the description built from
-    /// a GGUF file's metadata.
+    /// The `config.json` (or Mistral `params.json`) text of the model: the checkpoint's file,
+    /// or the description built from a GGUF file's metadata.
     pub fn config_json(&self) -> Result<String, String> {
         let from_file = self.gguf.as_deref().map(|g| gguf_config_json(&self.path, g));
         let in_file = matches!(from_file, Some(Ok(_)));
-        match self.source(in_file, self.dir_has("config.json")) {
+        let dir_cfg = if self.dir_has("config.json") {
+            Some("config.json")
+        } else if self.dir_has("params.json") {
+            Some("params.json")
+        } else {
+            None
+        };
+        match self.source(in_file, dir_cfg.is_some()) {
             MtSource::MtFromFile => from_file.unwrap_or_else(|| Err(String::new())),
-            MtSource::MtFromDir => std::fs::read_to_string(self.dir.join("config.json"))
-                .map_err(|e| format!("{}: {e}", self.dir.join("config.json").display())),
+            MtSource::MtFromDir => {
+                let name = dir_cfg.unwrap_or("config.json");
+                std::fs::read_to_string(self.dir.join(name))
+                    .map_err(|e| format!("{}: {e}", self.dir.join(name).display()))
+            }
             MtSource::MtAbsent => Err(match from_file {
                 Some(Err(e)) => e,
-                _ => format!("no config.json in {}", self.dir.display()),
+                _ => format!("no config.json or params.json in {}", self.dir.display()),
             }),
         }
     }
@@ -197,10 +215,18 @@ impl ModelText {
             .and_then(|g| g.arch_kv("context_length"))
             .and_then(|x| x.as_u64())
             .filter(|&n| n > 0);
-        match self.source(from_file.is_some(), self.dir_has("config.json")) {
+        let dir_cfg = if self.dir_has("config.json") {
+            Some("config.json")
+        } else if self.dir_has("params.json") {
+            Some("params.json")
+        } else {
+            None
+        };
+        match self.source(from_file.is_some(), dir_cfg.is_some()) {
             MtSource::MtFromFile => from_file,
             MtSource::MtFromDir => {
-                let root = parse_json(&self.read_dir_file("config.json")?).ok()?;
+                let name = dir_cfg.unwrap_or("config.json");
+                let root = parse_json(&self.read_dir_file(name)?).ok()?;
                 let tc = root.get("text_config").unwrap_or(&root);
                 ["max_position_embeddings", "model_max_length"]
                     .iter()
@@ -241,7 +267,8 @@ impl ModelText {
             MtSource::MtFromDir => Tokenizer::from_model_dir(&self.dir).map_err(|e| {
                 let path = match tokenizer_file_of_dir(&self.dir) {
                     Some(crate::tokenizer::TokenizerFile::Json(p))
-                    | Some(crate::tokenizer::TokenizerFile::Tiktoken(p)) => p,
+                    | Some(crate::tokenizer::TokenizerFile::Tiktoken(p))
+                    | Some(crate::tokenizer::TokenizerFile::Tekken(p)) => p,
                     None => self.dir.join("tokenizer.json"),
                 };
                 format!("{}: {e}", path.display())
@@ -286,6 +313,24 @@ impl ModelText {
                 .is_some_and(|c| {
                     c.get("tokenizer_class").and_then(JsonValue::as_str) == Some("Qwen4Tokenizer")
                 })
+    }
+
+    /// The checkpoint encodes chats with the Mistral v15 Tekken protocol ([`mistral_chat`]):
+    /// its directory carries `tekken.json` (and no `tokenizer.json` or `tiktoken.model`).
+    pub fn uses_tekken_protocol(&self) -> bool {
+        self.gguf.is_none()
+            && matches!(
+                tokenizer_file_of_dir(&self.dir),
+                Some(crate::tokenizer::TokenizerFile::Tekken(_))
+            )
+    }
+
+    /// Metadata from `tekken.json` (version, image geometry, reasoning effort levels, json_schema)
+    /// when [`Self::uses_tekken_protocol`] is true.
+    pub fn tekken_meta(&self) -> Option<Result<crate::tokenizer::tekken::TekkenMeta, String>> {
+        self.uses_tekken_protocol().then(|| {
+            crate::tokenizer::tekken::TekkenMeta::from_dir(&self.dir).map_err(|e| e.to_string())
+        })
     }
 
     /// The chat template's source text and the configuration it is read with (the special-token
@@ -365,6 +410,9 @@ impl ModelText {
     /// The token a text without a chat template starts with: the begin token of a model that names
     /// one and does not say it adds none.
     pub fn begin_id(&self, tok: &Tokenizer) -> Option<i32> {
+        if self.uses_tekken_protocol() {
+            return tok.token_id(mistral_chat::BOS);
+        }
         let cfg = self.chat_template().1?;
         let from_file = self.gguf.as_deref().and_then(|g| g.kv("tokenizer.ggml.add_bos_token")).and_then(|v| v.as_bool());
         if from_file.or_else(|| cfg.get("add_bos_token").and_then(JsonValue::as_bool)) == Some(false) {
@@ -382,6 +430,26 @@ impl ModelText {
     /// writes.
     // TODO(rusty-bends-overhaul): the ids hold the text's own tokens and every marker a request adds.
     pub fn request_ids(&self, tok: &Tokenizer, text: &str) -> Result<(Vec<i32>, &'static str), String> {
+        if self.uses_tekken_protocol() {
+            let meta = self.tekken_meta().transpose()?;
+            let turn = |(role, content): (&str, &str)| {
+                JsonValue::Object(
+                    [("role", role), ("content", content)]
+                        .map(|(k, v)| (k.to_string(), JsonValue::Str(v.into())))
+                        .into(),
+                )
+            };
+            let (turns, framing) = match thirds(text) {
+                Some([ask, answer, next]) => (
+                    vec![("user", ask), ("assistant", answer), ("user", next)],
+                    "mistral v15 protocol, user and assistant turns",
+                ),
+                None => (vec![("user", text)], "mistral v15 protocol"),
+            };
+            let msgs: Vec<JsonValue> = turns.into_iter().map(turn).collect();
+            let opts = MistralChatOptions::from_meta(meta.as_ref());
+            return Ok((encode_mistral_chat(tok, &msgs, &[], &opts)?, framing));
+        }
         if self.chat_template_source().is_some() {
             let turn = |(role, content): (&str, &str)| {
                 JsonValue::Object([("role", role), ("content", content)].map(|(k, v)| (k.to_string(), JsonValue::Str(v.into()))).into())

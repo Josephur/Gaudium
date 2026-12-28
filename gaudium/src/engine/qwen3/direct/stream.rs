@@ -17,6 +17,7 @@ use crate::engine::{
     qwen3::{direct::Drafter, spec::{dflash2::{self, DFlash2}, dspine::{self, DSpine}}},
     step_opts::StepOpts,
 };
+use crate::safetensors::SafetensorsStore;
 use crate::hostmem::Stage;
 use crate::synapse::upload::ChunkHeads;
 use g2cf_exec::{
@@ -26,7 +27,7 @@ use g2cf_exec::{
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     time::Instant,
 };
 
@@ -370,12 +371,55 @@ pub(super) fn weight_steps(
     steps
 }
 
+/// The weight files of a load, opened and checked before the card is asked for ([`direct_load::WeightFiles`]
+/// for the families whose drafters are files alone).
+///
+/// [`direct_load::WeightFiles`]: crate::engine::direct_load::WeightFiles
+pub(super) struct Checkpoints {
+    pub model: SafetensorsStore,
+    draft: Option<DraftFiles>,
+}
+
+enum DraftFiles {
+    DSpine(PathBuf, dspine::DSpineCfg, SafetensorsStore),
+    DFlash2(dflash2::DFlash2Cfg, SafetensorsStore),
+}
+
+impl Checkpoints {
+    /// `draft`: the drafter and its checkpoint.
+    pub(super) fn open(model: &Path, draft: Option<(&Path, &Drafter)>, spec: &ModelSpec, verbose: bool) -> Result<Self> {
+        let spec = &super::emitted(spec);
+        let model = crate::engine::qwen3::open_weights(model, None, verbose)?;
+        let draft = draft.map(|(path, d)| {
+            Ok::<_, String>(match d {
+                Drafter::DSpine(_) => {
+                    let (cfg, store) = DSpine::open(path, spec)?.into_files()?;
+                    DraftFiles::DSpine(path.to_path_buf(), cfg, store)
+                }
+                Drafter::DFlash2(_) => {
+                    let (cfg, store) = DFlash2::open(path, spec)?.into_files()?;
+                    DraftFiles::DFlash2(cfg, store)
+                }
+            })
+        });
+        Ok(Self { model, draft: draft.transpose()? })
+    }
+
+    /// Asked with the card open, before the first copy.
+    // TODO(rusty-bends-overhaul): no tensor is copied from a file that is not the one whose header was checked.
+    pub(super) fn unchanged(&self) -> Result<()> {
+        let draft = self.draft.as_ref().map(|d| match d {
+            DraftFiles::DSpine(_, _, store) | DraftFiles::DFlash2(_, store) => store,
+        });
+        Ok(std::iter::once(&self.model).chain(draft).try_for_each(SafetensorsStore::unchanged).map_err(|e| e.to_string())?)
+    }
+}
+
 pub(super) struct Weights<'a> {
     pub live: &'a crate::live_report::LiveReporter,
-    pub model: &'a Path,
-    /// The drafter's checkpoint. A DFusion seed has none and uploads the
-    /// target alone.
-    pub draft: Option<(&'a Path, &'a Drafter)>,
+    pub files: Checkpoints,
+    /// The drafter. A DFusion seed has none and uploads the target alone.
+    pub draft: Option<&'a Drafter>,
     /// The drafter's activation table, where one was named.
     pub draft_act: Option<&'a Path>,
     pub act: &'a Path,
@@ -493,44 +537,48 @@ impl<'env> Uploader<'_, 'env> {
 
 impl Weights<'_> {
     pub(super) fn upload(
-        &self,
+        self,
         s: &mut DagSession,
         slab: ResidentBuffer,
         l: &Layout,
         spec: &ModelSpec,
-        lease: &crate::engine::qwen4::direct::device::Lease,
+        lease: &crate::engine::shared::lease::Lease,
     ) -> Result<()> {
         let place = slab.span();
         Card { session: s, buffers: &[slab], lease: Some(lease), live: self.live }.load(|link| self.pack(place, l, spec, link))
     }
 
-    fn pack(&self, slab: Span, l: &Layout, spec: &ModelSpec, link: &Link) -> Result<()> {
+    fn pack(self, slab: Span, l: &Layout, spec: &ModelSpec, link: &Link) -> Result<()> {
         let begin = Instant::now();
-        let source = self.draft.map_or("K=0", |(_, d)| d.name());
+        let source = self.draft.map_or("K=0", Drafter::name);
         let spec = &super::emitted(spec);
-        let store = crate::engine::qwen3::open_weights(self.model, None, self.verbose)?;
+        self.files.unchanged()?;
+        let Checkpoints { model: store, draft: files } = self.files;
         if self.draft.is_some() == l.seed {
             return Err("Direct layout and drafter checkpoint disagree".into());
         }
-        let mut draft = match self.draft {
-            Some((path, Drafter::DSpine(dc))) => {
-                let mut draft = DSpine::open(path, spec)?;
+        let (mut draft, mut blocks) = (None, None);
+        match (files, self.draft) {
+            (Some(DraftFiles::DSpine(path, cfg, store)), Some(Drafter::DSpine(dc))) => {
+                let mut own = DSpine::of(cfg, store);
                 let opt = StepOpts {
                     draft_fp8: Some(dc.fp8),
                     draft_fp8_act: self.draft_act.map(Path::to_path_buf),
                     ..StepOpts::default()
                 };
-                let conf = draft.configure(spec, path, &opt)?;
-                if (draft.cfg.fp8, draft.cfg.fp8_head, draft.cfg.nvd) != (dc.fp8, dc.fp8_head, dc.nvd) {
+                let conf = own.configure(spec, &path, &opt)?;
+                if (own.cfg.fp8, own.cfg.fp8_head, own.cfg.nvd) != (dc.fp8, dc.fp8_head, dc.nvd) {
                     return Err("incompatible drafter precisions".into());
                 }
                 if self.verbose {
                     eprintln!("[gaudium] Direct DSpine: {conf}");
                 }
-                Some(draft)
+                draft = Some(own);
             }
-            _ => None,
-        };
+            (Some(DraftFiles::DFlash2(cfg, store)), Some(Drafter::DFlash2(_))) => blocks = Some(DFlash2::of(cfg, store)),
+            (None, None) => {}
+            _ => return Err("the drafter's files are not those of the load".into()),
+        }
         let scales = if spec.fp8_weights {
             crate::fp8::load_act_sites(self.act)?.0
         } else {
@@ -547,10 +595,6 @@ impl Weights<'_> {
         let (rope, ctx) = self.rope;
         packer.rope_gain = rope.gain(ctx);
         let ropes = crate::engine::packer::rope_tables(rope.rope(crate::engine::rope::Positions::Native), l.program() as usize);
-        let blocks = match self.draft {
-            Some((path, Drafter::DFlash2(_))) => Some(DFlash2::open(path, spec)?),
-            _ => None,
-        };
         link.pool(|pool| {
             let mut up = Uploader {
                 pool,
@@ -633,6 +677,30 @@ impl Weights<'_> {
             Ok(())
         })
     }
+}
+/// The files of a load, which `run` opens ahead of the grant (`the_places_that_read_a_checkpoint_are_known` holds
+/// it to that): a damaged header is refused, and so is a file that changed while the load waited for the card.
+#[cfg(test)]
+#[test]
+fn a_damaged_or_changed_checkpoint_is_refused() {
+    use crate::engine::direct_load::up_to_the_grant::file;
+    let dir = std::env::temp_dir().join(format!("gaudium-q3-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (spec, path) = (super::tests::model_35b(false), dir.join("model.safetensors"));
+    let open = || Checkpoints::open(&dir, None, &spec, false);
+    let sound = r#"{"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
+    for (bytes, want) in [(file("{", 4), "json"), (file(sound, 3), "out of range"), (vec![0; 3], "too small")] {
+        std::fs::write(&path, bytes).unwrap();
+        let e = open().err().unwrap().to_string();
+        assert!(e.contains("open safetensors") && e.contains(want), "{e}");
+    }
+    std::fs::write(&path, file(sound, 4)).unwrap();
+    let files = open().unwrap();
+    files.unchanged().unwrap();
+    // (longer by a byte, so that it is noticed whatever the clock of the file system does)
+    std::fs::write(&path, file(sound, 5)).unwrap();
+    assert!(files.unchanged().unwrap_err().to_string().contains("changed after its header was checked"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 #[cfg(test)]
 #[test]

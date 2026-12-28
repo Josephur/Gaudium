@@ -46,7 +46,8 @@ void main(tensor scores, tensor cursor, tensor probs, int T, int window, int sca
     const int end_pos = p0 + T;
     const int base_epoch = (ring > 0) ? ((end_pos / ring) * ring) : 0;
     const int rem = (ring > 0) ? (end_pos - base_epoch) : 0;
-    const int prev_base = base_epoch - ring;
+    // Both offsets vanish for linear keys. Use the same vector select in either layout.
+    const int prev_base = ring > 0 ? base_epoch - ring : 0;
     const int pre_wrap = (ring == 0) || (end_pos < ring);
     float128 z128;
     z128.v1 = (float64)0.0f;
@@ -66,12 +67,11 @@ void main(tensor scores, tensor cursor, tensor probs, int T, int window, int sca
             const int active_even = (active + 1) & ~1;
             const int end_k = (active_even < nvec) ? active_even : nvec;
             float64 m = -1e30f;
+            #pragma unroll 2
             for (int k = 0; k < active; ++k) {
                 const int j0 = k << 6;
                 const int64 jv = lane + j0;
-                const int64 jpos = (ring > 0)
-                    ? v_i32_sel_less_i32_b(jv, rem, jv + base_epoch, jv + prev_base)
-                    : jv;
+                const int64 jpos = v_i32_sel_less_i32_b(jv, rem, jv + base_epoch, jv + prev_base);
                 const float64 x = v_f32_ld_tnsr_b(((int5){j0, row, g, 0, 0}), scores) * scale;
                 const float64 v1 = v_f32_sel_less_i32_b(jpos, hi, x, -1e30f);
                 const float64 v2 = v_f32_sel_geq_i32_b(jpos, lo, v1, -1e30f);
@@ -81,12 +81,11 @@ void main(tensor scores, tensor cursor, tensor probs, int T, int window, int sca
             m = REDUCE_MAX64(m, P8, P4, P2, P1);
 
             float64 sum = 0.f;
+            #pragma unroll 2
             for (int k = 0; k < active; ++k) {
                 const int j0 = k << 6;
                 const int64 jv = lane + j0;
-                const int64 jpos = (ring > 0)
-                    ? v_i32_sel_less_i32_b(jv, rem, jv + base_epoch, jv + prev_base)
-                    : jv;
+                const int64 jpos = v_i32_sel_less_i32_b(jv, rem, jv + base_epoch, jv + prev_base);
                 const float64 e0 = EXPD(XV[k] - m);
                 const float64 e1 = v_f32_sel_less_i32_b(jpos, hi, e0, 0.f);
                 const float64 e2 = v_f32_sel_geq_i32_b(jpos, lo, e1, 0.f);
@@ -99,23 +98,24 @@ void main(tensor scores, tensor cursor, tensor probs, int T, int window, int sca
             sum = REDUCE64(sum, P8, P4, P2, P1);
             const float64 inv = RECIP(sum);
 
+            #pragma unroll 2
             for (int k = 0; k < end_k; k += 2) {
                 float128 pr;
                 pr.v1 = XV[k] * inv;
                 pr.v2 = XV[k + 1] * inv;
                 v_bf16_st_tnsr(((int5){k << 6, row, g, 0, 0}), probs, v_convert_f32_to_bf16_all_b(pr));
             }
+            #pragma unroll 2
             for (int k = end_k; k < nvec; k += 2) {
                 v_bf16_st_tnsr(((int5){k << 6, row, g, 0, 0}), probs, zb);
             }
         } else {
             float64 m = -1e30f;
+            #pragma unroll 2
             for (int k = 0; k < nvec; ++k) {
                 const int j0 = k << 6;
                 const int64 jv = lane + j0;
-                const int64 jpos = (ring > 0)
-                    ? v_i32_sel_less_i32_b(jv, rem, jv + base_epoch, jv + prev_base)
-                    : jv;
+                const int64 jpos = v_i32_sel_less_i32_b(jv, rem, jv + base_epoch, jv + prev_base);
                 const float64 x = v_f32_ld_tnsr_b(((int5){j0, row, g, 0, 0}), scores) * scale;
                 const float64 v1 = v_f32_sel_less_i32_b(jpos, hi, x, -1e30f);
                 const float64 v2 = v_f32_sel_geq_i32_b(jpos, lo, v1, -1e30f);
@@ -124,12 +124,11 @@ void main(tensor scores, tensor cursor, tensor probs, int T, int window, int sca
             m = REDUCE_MAX64(m, P8, P4, P2, P1);
 
             float64 sum = 0.f;
+            #pragma unroll 2
             for (int k = 0; k < nvec; ++k) {
                 const int j0 = k << 6;
                 const int64 jv = lane + j0;
-                const int64 jpos = (ring > 0)
-                    ? v_i32_sel_less_i32_b(jv, rem, jv + base_epoch, jv + prev_base)
-                    : jv;
+                const int64 jpos = v_i32_sel_less_i32_b(jv, rem, jv + base_epoch, jv + prev_base);
                 const float64 x = v_f32_ld_tnsr_b(((int5){j0, row, g, 0, 0}), scores) * scale;
                 const float64 v1 = v_f32_sel_less_i32_b(jpos, hi, x, -1e30f);
                 const float64 v2 = v_f32_sel_geq_i32_b(jpos, lo, v1, -1e30f);
@@ -141,14 +140,13 @@ void main(tensor scores, tensor cursor, tensor probs, int T, int window, int sca
             sum = REDUCE64(sum, P8, P4, P2, P1);
             const float64 inv = RECIP(sum);
 
+            #pragma unroll 2
             for (int k = 0; k < nvec; k += 2) {
                 float128 pr;
                 {
                     const int j0 = k << 6;
                     const int64 jv = lane + j0;
-                    const int64 jpos = (ring > 0)
-                        ? v_i32_sel_less_i32_b(jv, rem, jv + base_epoch, jv + prev_base)
-                        : jv;
+                    const int64 jpos = v_i32_sel_less_i32_b(jv, rem, jv + base_epoch, jv + prev_base);
                     const float64 x = v_f32_ld_tnsr_b(((int5){j0, row, g, 0, 0}), scores) * scale;
                     const float64 v1 = v_f32_sel_less_i32_b(jpos, hi, x, -1e30f);
                     const float64 v2 = v_f32_sel_geq_i32_b(jpos, lo, v1, -1e30f);
@@ -159,9 +157,7 @@ void main(tensor scores, tensor cursor, tensor probs, int T, int window, int sca
                 {
                     const int j0 = (k + 1) << 6;
                     const int64 jv = lane + j0;
-                    const int64 jpos = (ring > 0)
-                        ? v_i32_sel_less_i32_b(jv, rem, jv + base_epoch, jv + prev_base)
-                        : jv;
+                    const int64 jpos = v_i32_sel_less_i32_b(jv, rem, jv + base_epoch, jv + prev_base);
                     const float64 x = v_f32_ld_tnsr_b(((int5){j0, row, g, 0, 0}), scores) * scale;
                     const float64 v1 = v_f32_sel_less_i32_b(jpos, hi, x, -1e30f);
                     const float64 v2 = v_f32_sel_geq_i32_b(jpos, lo, v1, -1e30f);

@@ -1,0 +1,219 @@
+//! Proved `#![never_panics]` video container parsing core (`family-crates.md` Layer 1 `video`):
+//! container sniffing & probe helpers (`probe.rt`), MP4 box/codec-config parsers (`mp4_boxes.rt`),
+//! MP4 track/sample-table demuxer (`mp4_tracks.rt`), and WebM/EBML demuxer (`webm_ebml.rt`).
+//!
+//! Every `extern "C"` entrypoint validates all arguments without `requires`. Every loop is
+//! iterative with bounded work and zero recursion. The caller owns all output buffers.
+#![dialect(Rust)]
+
+mod mp4_boxes;
+mod mp4_tracks;
+mod probe;
+mod webm_ebml;
+
+pub(super) const STATUS_OK: u8 = 0;
+pub(super) const STATUS_NEED_ROOM: u8 = 1;
+pub(super) const STATUS_ERR: u8 = 2;
+
+pub(super) const CODEC_H264: u8 = 1;
+pub(super) const CODEC_HEVC: u8 = 2;
+pub(super) const CODEC_VP9: u8 = 3;
+
+pub(super) const PARAM_VPS: u8 = 0;
+pub(super) const PARAM_SPS: u8 = 1;
+pub(super) const PARAM_PPS: u8 = 2;
+
+pub(super) const MAX_SAMPLE_COUNT: usize = 2_000_000;
+pub(super) const MAX_PARAMETER_SETS: usize = 64 << 10;
+
+// Error codes mapping 1-to-1 to `gaudium_video::mp4::Mp4Error`.
+pub(super) const ERR_NONE: u8 = 0;
+pub(super) const ERR_TRUNCATED_BOX: u8 = 1;
+pub(super) const ERR_INVALID_BOX_SIZE: u8 = 2;
+pub(super) const ERR_NO_VIDEO_TRACK: u8 = 3;
+pub(super) const ERR_UNSUPPORTED_CODEC: u8 = 4;
+pub(super) const ERR_UNSUPPORTED_FORMAT: u8 = 5;
+pub(super) const ERR_SAMPLE_OUT_OF_BOUNDS: u8 = 6;
+pub(super) const ERR_SAMPLE_LIMIT_EXCEEDED: u8 = 7;
+
+// Malformed MP4 box messages (10..=49).
+pub(super) const ERR_MP4_MISSING_MOOV: u8 = 10;
+pub(super) const ERR_MP4_MISSING_HDLR: u8 = 11;
+pub(super) const ERR_MP4_HDLR_SHORT: u8 = 12;
+pub(super) const ERR_MP4_MISSING_MDHD: u8 = 13;
+pub(super) const ERR_MP4_MISSING_MINF: u8 = 14;
+pub(super) const ERR_MP4_MISSING_STBL: u8 = 15;
+pub(super) const ERR_MP4_MISSING_STSD: u8 = 16;
+pub(super) const ERR_MP4_MISSING_STSZ: u8 = 17;
+pub(super) const ERR_MP4_SAMPLES_EXCEED_FILE: u8 = 18;
+pub(super) const ERR_MP4_TOO_MANY_PARAMS: u8 = 19;
+pub(super) const ERR_MP4_MISSING_STTS: u8 = 20;
+pub(super) const ERR_MP4_MISSING_STCO: u8 = 21;
+pub(super) const ERR_MP4_MISSING_STSC: u8 = 22;
+pub(super) const ERR_MP4_DTS_OVERFLOW: u8 = 23;
+pub(super) const ERR_MP4_MDHD_MISSING_VER: u8 = 24;
+pub(super) const ERR_MP4_MDHD_V0_TRUNC: u8 = 25;
+pub(super) const ERR_MP4_MDHD_V1_TRUNC: u8 = 26;
+pub(super) const ERR_MP4_MDHD_BAD_VER: u8 = 27;
+pub(super) const ERR_MP4_STSD_TRUNC: u8 = 28;
+pub(super) const ERR_MP4_STSD_ZERO: u8 = 29;
+pub(super) const ERR_MP4_STSD_NO_ENTRY: u8 = 30;
+pub(super) const ERR_MP4_VISUAL_ENTRY_TRUNC: u8 = 31;
+pub(super) const ERR_MP4_MISSING_AVCC: u8 = 32;
+pub(super) const ERR_MP4_MISSING_HVCC: u8 = 33;
+pub(super) const ERR_MP4_AVCC_SHORT: u8 = 34;
+pub(super) const ERR_MP4_AVCC_SPS_LEN: u8 = 35;
+pub(super) const ERR_MP4_AVCC_SPS_EXCEEDS: u8 = 36;
+pub(super) const ERR_MP4_AVCC_MISSING_PPS: u8 = 37;
+pub(super) const ERR_MP4_AVCC_PPS_LEN: u8 = 38;
+pub(super) const ERR_MP4_AVCC_PPS_EXCEEDS: u8 = 39;
+pub(super) const ERR_MP4_HVCC_SHORT: u8 = 40;
+pub(super) const ERR_MP4_HVCC_ARRAY_HDR: u8 = 41;
+pub(super) const ERR_MP4_HVCC_ARRAY_CNT: u8 = 42;
+pub(super) const ERR_MP4_HVCC_NALU_LEN: u8 = 43;
+pub(super) const ERR_MP4_HVCC_NALU_EXCEEDS: u8 = 44;
+pub(super) const ERR_MP4_STSZ_TRUNC: u8 = 45;
+pub(super) const ERR_MP4_STSZ_TABLE_TRUNC: u8 = 46;
+pub(super) const ERR_MP4_STTS_TRUNC: u8 = 47;
+pub(super) const ERR_MP4_STTS_OVERFLOW: u8 = 48;
+pub(super) const ERR_MP4_STTS_TABLE_TRUNC: u8 = 49;
+pub(super) const ERR_MP4_STTS_FEWER: u8 = 50;
+pub(super) const ERR_MP4_CTTS_TRUNC: u8 = 51;
+pub(super) const ERR_MP4_CTTS_OVERFLOW: u8 = 52;
+pub(super) const ERR_MP4_CTTS_TABLE_TRUNC: u8 = 53;
+pub(super) const ERR_MP4_STSS_TRUNC: u8 = 54;
+pub(super) const ERR_MP4_STSS_TABLE_TRUNC: u8 = 55;
+pub(super) const ERR_MP4_STCO_TRUNC: u8 = 56;
+pub(super) const ERR_MP4_STCO_TABLE_TRUNC: u8 = 57;
+pub(super) const ERR_MP4_CO64_TRUNC: u8 = 58;
+pub(super) const ERR_MP4_CO64_TABLE_TRUNC: u8 = 59;
+pub(super) const ERR_MP4_STSC_TRUNC: u8 = 60;
+pub(super) const ERR_MP4_STSC_BAD_COUNT: u8 = 61;
+pub(super) const ERR_MP4_STSC_TABLE_TRUNC: u8 = 62;
+pub(super) const ERR_MP4_STSC_ZERO_CHUNK: u8 = 63;
+pub(super) const ERR_MP4_CHUNKS_SHORT: u8 = 64;
+
+// WebM / Matroska error messages (70..=79).
+pub(super) const ERR_WEBM_NO_ID: u8 = 70;
+pub(super) const ERR_WEBM_NO_SIZE: u8 = 71;
+pub(super) const ERR_WEBM_UINT_WIDE: u8 = 72;
+pub(super) const ERR_WEBM_ENCODED_TRACK: u8 = 73;
+pub(super) const ERR_WEBM_BLOCK_NO_TRACK: u8 = 74;
+pub(super) const ERR_WEBM_BLOCK_CUT: u8 = 75;
+pub(super) const ERR_WEBM_LACING: u8 = 76;
+pub(super) const ERR_WEBM_NO_HEADER: u8 = 77;
+pub(super) const ERR_WEBM_NO_SEGMENT: u8 = 78;
+pub(super) const ERR_WEBM_FRAMES_BEFORE_TRACKS: u8 = 79;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub offset: usize,
+    pub len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ParamSpan {
+    pub kind: u8,
+    pub offset: usize,
+    pub len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VideoSample {
+    pub offset: usize,
+    pub size: usize,
+    pub dts_ticks: u64,
+    pub pts_ticks: i64,
+    pub duration_ticks: u32,
+    pub is_keyframe: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VideoTrackInfo {
+    pub status: u8,
+    pub err_code: u8,
+    pub err_kind: [u8; 4],
+    pub err_offset: usize,
+    pub err_size: u64,
+    pub err_index: usize,
+    pub err_span: Span,
+    pub codec: u8,
+    pub fourcc: [u8; 4],
+    pub width: u32,
+    pub height: u32,
+    pub timescale: u32,
+    pub duration_ticks: u64,
+    pub nal_length_size: u8,
+    pub orientation: u8,
+    pub n_params: usize,
+    pub n_samples: usize,
+}
+
+pub(super) fn empty_info() -> VideoTrackInfo {
+    VideoTrackInfo {
+        status: STATUS_OK,
+        err_code: ERR_NONE,
+        err_kind: [0; 4],
+        err_offset: 0,
+        err_size: 0,
+        err_index: 0,
+        err_span: Span { offset: 0, len: 0 },
+        codec: 0,
+        fourcc: [0; 4],
+        width: 0,
+        height: 0,
+        timescale: 0,
+        duration_ticks: 0,
+        nal_length_size: 0,
+        orientation: 1,
+        n_params: 0,
+        n_samples: 0,
+    }
+}
+
+pub(super) fn err_info(code: u8) -> VideoTrackInfo {
+    let mut info = empty_info();
+    info.status = STATUS_ERR;
+    info.err_code = code;
+    info
+}
+
+#[inline(always)]
+pub(super) fn read_u16_be(b: &[u8], off: usize) -> Option<u16> {
+    if off <= b.len() && b.len() - off >= 2 {
+        Some(u16::from_be_bytes([b[off], b[off + 1]]))
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+pub(super) fn read_u32_be(b: &[u8], off: usize) -> Option<u32> {
+    if off <= b.len() && b.len() - off >= 4 {
+        Some(u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]))
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+pub(super) fn read_u64_be(b: &[u8], off: usize) -> Option<u64> {
+    if off <= b.len() && b.len() - off >= 8 {
+        Some(u64::from_be_bytes([
+            b[off],
+            b[off + 1],
+            b[off + 2],
+            b[off + 3],
+            b[off + 4],
+            b[off + 5],
+            b[off + 6],
+            b[off + 7],
+        ]))
+    } else {
+        None
+    }
+}

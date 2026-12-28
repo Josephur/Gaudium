@@ -1,13 +1,7 @@
 //! Opt-in execution choices for the standalone BF16 decoder. The staged
 //! MME image selects the command-fetch order independently of the reader.
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum Reader {
-    #[default]
-    Compact,
-    G2r1Parallel,
-    G2r1Reports,
-}
+pub(super) use crate::engine::shared::nic_profile::Reader;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum Schedule {

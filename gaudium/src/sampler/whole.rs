@@ -106,6 +106,18 @@ pub(crate) fn rows() -> Vec<Vec<u16>> {
     rows
 }
 
+/// Rows longer than the entries looked at together, with NaNs of both signs, infinities, both zeros and ties.
+fn long_rows() -> Vec<Vec<u16>> {
+    let mut h = 5u32;
+    let odd = [0x7FC0u16, 0xFFC0, 0x7F81, 0xFF81, 0x7FFF, 0xFFFF, 0xFF80, 0, 0x8000, 1, 0x8001, 0x7F80];
+    [(16_384, 11), (16_385, 7), (40_000, 12)].map(|(n, odds)| {
+        (0..n).map(|i| {
+            h = fmix32(h ^ i);
+            if h % 50 == 0 { odd[(h >> 8) as usize % odds] } else { f32_to_bf16_rne(((h >> 12) % 700) as f32 * 0.02 - 6.0) }
+        }).collect()
+    }).into()
+}
+
 /// Settings from greedy to an almost flat draw.
 pub(crate) fn settings() -> Vec<SampleParams> {
     let mut all = vec![SampleParams::default()];
@@ -125,8 +137,10 @@ fn the_entries_near_the_largest_give_the_whole_rows_draw() {
         ([r.token, r.second.unwrap_or(usize::MAX)], [r.tau_key, st.lo, st.hi, i32::from(st.done)], [r.thr, r.z_best, r.z_second, st.target, st.max_logit].map(of))
     };
     let mut drawn = 0;
-    for (i, row) in rows().iter().enumerate() {
-        for p in settings() {
+    // (a long row before the short ones: each draw takes the memory of the last)
+    let long = long_rows();
+    for (i, row) in long.iter().chain(&rows()).enumerate() {
+        for p in settings().into_iter().step_by(if i < long.len() { 3 } else { 1 }) {
             for (role, coupled, draft_trunc, searched) in [(0, true, true, true), (0, false, false, false), (1, true, false, true), (1, false, true, true), (1, true, true, true)] {
                 let dev = SampleParams { coupled, draft_trunc, ..p }.to_dev(row.len() as u64);
                 let (got, want) = (sample_row(row, &dev, role, i as u32, searched), sample(row, &dev, role, i as u32, searched));

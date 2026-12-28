@@ -26,22 +26,26 @@ void main(tensor table, tensor ids, tensor out, int eps_bits)
 
     for (int t = idx[0]; t < idx[0] + isz[0]; ++t) {
         const int tok = s_i32_ld_g((__global__ int*)gen_addr(((int5){t, 0, 0, 0, 0}), ids));
-        const int valid = ((unsigned)tok < V) ? 1 : 0;
+        const bool valid = (unsigned)tok < V;
         const int row = valid ? tok : 0;
-        float64 a1 = 0.f, a2 = 0.f;
-        for (int k = 0; k < C; k += 128) {
-            const bfloat128 xb = valid ? v_bf16_ld_tnsr_b(((int5){k, row, 0, 0, 0}), table) : (bfloat128)0;
+        float128 acc;
+        acc.v1 = 0.f;
+        acc.v2 = 0.f;
+        #pragma unroll 4
+        for (int i = 0; i < C / 128; ++i) {
+            const int k = i * 128;
+            const bfloat128 xb = v_bf16_ld_tnsr_b(((int5){k, row, 0, 0, 0}), table, 0, (bfloat128)0, valid);
             const float128 xf = v_convert_bf16_to_f32_all_b(xb);
-            a1 = a1 + xf.v1 * xf.v1;
-            a2 = a2 + xf.v2 * xf.v2;
+            const float128 sq = v_f32_mul_x2_b(xf, xf.v1, xf.v2);
+            acc = v_f32_add_x2_b(acc, sq.v1, sq.v2);
         }
-        const float64 s = v_rsqrt_f32(REDUCE64(a1 + a2, P8, P4, P2, P1) * invc + eps);
-        for (int k = 0; k < C; k += 128) {
-            const bfloat128 xb = valid ? v_bf16_ld_tnsr_b(((int5){k, row, 0, 0, 0}), table) : (bfloat128)0;
+        const float64 s = v_rsqrt_f32(REDUCE64(acc.v1 + acc.v2, P8, P4, P2, P1) * invc + eps);
+        #pragma unroll 4
+        for (int i = 0; i < C / 128; ++i) {
+            const int k = i * 128;
+            const bfloat128 xb = v_bf16_ld_tnsr_b(((int5){k, row, 0, 0, 0}), table, 0, (bfloat128)0, valid);
             const float128 xf = v_convert_bf16_to_f32_all_b(xb);
-            float128 o;
-            o.v1 = xf.v1 * s;
-            o.v2 = xf.v2 * s;
+            const float128 o = v_f32_mul_x2_b(xf, s, s);
             v_bf16_st_tnsr(((int5){k, t, 0, 0, 0}), out, v_convert_f32_to_bf16_all_b(o));
         }
     }

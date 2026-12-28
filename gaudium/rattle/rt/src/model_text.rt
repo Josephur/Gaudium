@@ -1,0 +1,523 @@
+//! Shared chat-segment writer, iterative JSON serializer, and whitespace helpers for
+//! Mistral v15 (`mistral.rt`) and Qwen4 (`qwen4.rt`) segment-safe chat protocols.
+//!
+//! Isolated from geometry/format parsers (`nemochonk_spec.rt`); all loops are bounded and iterative.
+#![dialect(Rust)]
+
+mod mistral;
+mod qwen4;
+
+use crate::json::{parse, Node, Tree, ARRAY, END, FALSE, FLOAT, INT, NONE, NOWHERE, OBJECT, STR, TEXT, TRUE};
+use std::vec::Vec;
+
+pub(super) const NULL: u8 = 0;
+
+pub(super) const PIECE_STATIC: u8 = 0;
+pub(super) const PIECE_INPUT: u8 = 1;
+pub(super) const PIECE_OUT: u8 = 2;
+pub(super) const PIECE_FLOAT_DEBUG: u8 = 3;
+pub(super) const PIECE_FLOAT_PY: u8 = 4;
+
+pub(super) const ROLE_SYSTEM: u8 = 1;
+pub(super) const ROLE_USER: u8 = 2;
+pub(super) const ROLE_ASSISTANT: u8 = 3;
+pub(super) const ROLE_TOOL: u8 = 4;
+
+pub(super) const CE_OK: u8 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PieceOut {
+    pub kind: u8,
+    pub at: u64,
+    pub len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SegOut {
+    pub piece_first: usize,
+    pub piece_len: usize,
+    pub allow_special: u8,
+    pub trainable: u8,
+    pub tag_id: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ChatErr {
+    pub code: u8,
+    pub role: u8,
+    pub aux_a: u8,
+    pub aux_b: u8,
+    pub piece_first: usize,
+    pub piece_len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ChatOut {
+    pub n_segs: usize,
+    pub n_pieces: usize,
+    pub n_text: usize,
+    pub err: ChatErr,
+}
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline(always)]
+pub(super) fn is_finite_f64(f: f64) -> bool {
+    f < f64::INFINITY && f > f64::NEG_INFINITY
+}
+
+#[inline(always)]
+pub(super) fn chat_err(code: u8, role: u8) -> ChatErr {
+    ChatErr { code, role, aux_a: 0, aux_b: 0, piece_first: 0, piece_len: 0 }
+}
+
+pub(super) fn chat_err_str(code: u8, role: u8, off: usize, len: usize, w: &mut Writer) -> ChatErr {
+    w.flush_run();
+    let first = w.n_pieces;
+    w.put_input(off, len);
+    ChatErr { code, role, aux_a: 0, aux_b: 0, piece_first: first, piece_len: w.n_pieces.saturating_sub(first) }
+}
+
+#[inline(always)]
+pub(super) fn span_of(n: Node) -> (usize, usize) {
+    (n.at as usize, (n.what >> 8) as usize)
+}
+
+#[inline(always)]
+pub(super) fn get_str_node(t: &Tree, obj: usize, key: &[u8]) -> Option<Node> {
+    let at = t.get(obj, key);
+    if matches!(t.kind(at), STR | TEXT) { Some(t.node(at)) } else { None }
+}
+
+#[inline(always)]
+pub(super) fn py_space(c: char) -> bool {
+    c.is_whitespace() || (c >= '\u{1c}' && c <= '\u{1f}')
+}
+
+/// Returns `(start, end)` byte bounds inside `b` after trimming `py_space` on valid UTF-8.
+pub(super) fn trim_py_bounds(b: &[u8], trim_start: bool, trim_end: bool) -> (usize, usize) {
+    let Ok(s) = std::str::from_utf8(b) else {
+        return (0, b.len());
+    };
+    let s1 = if trim_start { s.trim_start_matches(py_space) } else { s };
+    let head = s.len().saturating_sub(s1.len());
+    let s2 = if trim_end { s1.trim_end_matches(py_space) } else { s1 };
+    (head, head.saturating_add(s2.len()))
+}
+
+pub(super) struct Writer<'a> {
+    pub(super) segs: &'a mut [SegOut],
+    pub(super) n_segs: usize,
+    pub(super) pieces: &'a mut [PieceOut],
+    pub(super) n_pieces: usize,
+    pub(super) text: &'a mut [u8],
+    pub(super) n_text: usize,
+    run_start: usize,
+}
+
+impl<'a> Writer<'a> {
+    pub(super) fn new(segs: &'a mut [SegOut], pieces: &'a mut [PieceOut], text: &'a mut [u8]) -> Writer<'a> {
+        Writer { segs, n_segs: 0, pieces, n_pieces: 0, text, n_text: 0, run_start: NOWHERE }
+    }
+
+    #[inline(always)]
+    fn push_piece(&mut self, p: PieceOut) {
+        if self.n_pieces < self.pieces.len() {
+            self.pieces[self.n_pieces] = p;
+        }
+        self.n_pieces = self.n_pieces.saturating_add(1);
+    }
+
+    #[inline(always)]
+    pub(super) fn flush_run(&mut self) {
+        if self.run_start != NOWHERE {
+            let len = self.n_text.saturating_sub(self.run_start);
+            if len > 0 {
+                self.push_piece(PieceOut { kind: PIECE_OUT, at: self.run_start as u64, len });
+            }
+            self.run_start = NOWHERE;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn put_byte(&mut self, c: u8) {
+        if self.run_start == NOWHERE {
+            self.run_start = self.n_text;
+        }
+        if self.n_text < self.text.len() {
+            self.text[self.n_text] = c;
+        }
+        self.n_text = self.n_text.saturating_add(1);
+    }
+
+    #[inline(always)]
+    pub(super) fn put_bytes(&mut self, b: &[u8]) {
+        if b.is_empty() { return; }
+        if self.run_start == NOWHERE {
+            self.run_start = self.n_text;
+        }
+        if let Some(room) = self.text.get_mut(self.n_text..) {
+            for (to, from) in room.iter_mut().zip(b) {
+                *to = *from;
+            }
+        }
+        self.n_text = self.n_text.saturating_add(b.len());
+    }
+
+    #[inline(always)]
+    pub(super) fn put_static(&mut self, id: u64) {
+        self.flush_run();
+        self.push_piece(PieceOut { kind: PIECE_STATIC, at: id, len: 0 });
+    }
+
+    #[inline(always)]
+    pub(super) fn put_input(&mut self, off: usize, len: usize) {
+        if len == 0 { return; }
+        self.flush_run();
+        self.push_piece(PieceOut { kind: PIECE_INPUT, at: off as u64, len });
+    }
+
+    #[inline(always)]
+    pub(super) fn put_float(&mut self, bits: u64, py: bool) {
+        self.flush_run();
+        self.push_piece(PieceOut {
+            kind: if py { PIECE_FLOAT_PY } else { PIECE_FLOAT_DEBUG },
+            at: bits,
+            len: 0,
+        });
+    }
+
+    #[inline(always)]
+    pub(super) fn begin_seg(&mut self) -> usize {
+        self.flush_run();
+        self.n_pieces
+    }
+
+    #[inline(always)]
+    pub(super) fn end_seg(&mut self, first: usize, allow_special: bool, trainable: bool, tag_id: u8, keep_empty: bool) {
+        self.flush_run();
+        let len = self.n_pieces.saturating_sub(first);
+        if len == 0 && !keep_empty { return; }
+        if self.n_segs < self.segs.len() {
+            self.segs[self.n_segs] = SegOut {
+                piece_first: first, piece_len: len,
+                allow_special: allow_special as u8, trainable: trainable as u8, tag_id,
+            };
+        }
+        self.n_segs = self.n_segs.saturating_add(1);
+    }
+
+    #[inline(always)]
+    pub(super) fn emit_static_seg(&mut self, st_id: u64, allow_special: bool, trainable: bool, tag_id: u8) {
+        let first = self.begin_seg();
+        self.put_static(st_id);
+        self.end_seg(first, allow_special, trainable, tag_id, false);
+    }
+
+    pub(super) fn write_i64(&mut self, i: i64) {
+        if i < 0 { self.put_byte(b'-'); }
+        let mut v = i.unsigned_abs();
+        if v == 0 { self.put_byte(b'0'); return; }
+        let mut buf = [0u8; 20];
+        let mut n = 0usize;
+        while v > 0 && n < 20 {
+            buf[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n = n.saturating_add(1);
+        }
+        while n > 0 {
+            n = n.saturating_sub(1);
+            if n < buf.len() {
+                self.put_byte(buf[n]);
+            }
+        }
+    }
+
+    pub(super) fn write_escaped_json(&mut self, s: &[u8]) {
+        let mut i = 0usize;
+        while i < s.len() {
+            let start = i;
+            while i < s.len() {
+                let c = s[i];
+                if c == b'"' || c == b'\\' || c < 0x20 { break; }
+                i = i.saturating_add(1);
+            }
+            if i > start {
+                if let Some(run) = s.get(start..i) { self.put_bytes(run); }
+            }
+            if i >= s.len() { break; }
+            let c = s[i];
+            i = i.saturating_add(1);
+            match c {
+                b'"' => self.put_bytes(b"\\\""),
+                b'\\' => self.put_bytes(b"\\\\"),
+                b'\n' => self.put_bytes(b"\\n"),
+                b'\r' => self.put_bytes(b"\\r"),
+                b'\t' => self.put_bytes(b"\\t"),
+                8 => self.put_bytes(b"\\b"),
+                12 => self.put_bytes(b"\\f"),
+                _ => {
+                    let hi = HEX_LOWER[((c >> 4) & 0x0f) as usize];
+                    let lo = HEX_LOWER[(c & 0x0f) as usize];
+                    self.put_bytes(&[b'\\', b'u', b'0', b'0', hi, lo]);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn key_seen_before(t: &Tree, first_entry: usize, cur_k: usize, k_bytes: &[u8]) -> bool {
+    let mut p = first_entry;
+    while p < cur_k && t.kind(p) != END {
+        if t.bytes(t.node(p)) == k_bytes { return true; }
+        p = t.behind(p.saturating_add(1));
+    }
+    false
+}
+
+pub(super) fn last_value_for_key(t: &Tree, cur_k: usize, k_bytes: &[u8]) -> usize {
+    let mut best = cur_k.saturating_add(1);
+    let mut p = t.behind(best);
+    while t.kind(p) != END {
+        let v = p.saturating_add(1);
+        if t.bytes(t.node(p)) == k_bytes { best = v; }
+        p = t.behind(v);
+    }
+    best
+}
+
+#[derive(Clone, Copy)]
+struct DumpFrame {
+    is_object: bool,
+    first_entry: usize,
+    cur: usize,
+    emitted_any: bool,
+}
+
+/// Fast single-pass O(N) stack-allocated spaced JSON dumper for `!dedup_keys` up to depth 128.
+/// Returns `true` on completion, or `false` if nesting exceeds 128 (caller rewinds `w` and uses `dump_json`).
+fn dump_json_linear(t: &Tree, root: usize, py_floats: bool, w: &mut Writer) -> bool {
+    let mut stack = [0u8; 128];
+    let mut sp = 0usize;
+    let mut cur = root;
+    let max_steps = t.nodes.len().saturating_mul(2).saturating_add(16);
+    let mut steps = 0usize;
+    loop {
+        if steps >= max_steps { return true; }
+        steps = steps.saturating_add(1);
+        if sp > 0 && sp <= 128 {
+            if t.kind(cur) == END {
+                sp -= 1;
+                w.put_byte(if (stack[sp] & 1) != 0 { b'}' } else { b']' });
+                cur = cur.saturating_add(1);
+                if sp == 0 { return true; }
+                continue;
+            }
+            let top_i = sp - 1;
+            let state = stack[top_i];
+            if (state & 2) != 0 {
+                w.put_bytes(b", ");
+            } else {
+                stack[top_i] = state | 2;
+            }
+            if (state & 1) != 0 {
+                let kn = t.node(cur);
+                w.put_byte(b'"');
+                w.write_escaped_json(t.bytes(kn));
+                w.put_bytes(b"\": ");
+                cur = cur.saturating_add(1);
+            }
+        }
+        let n = t.node(cur);
+        cur = cur.saturating_add(1);
+        match n.what as u8 {
+            NULL => w.put_bytes(b"null"),
+            FALSE => w.put_bytes(b"false"),
+            TRUE => w.put_bytes(b"true"),
+            INT => w.write_i64(n.at as i64),
+            FLOAT => {
+                let f = f64::from_bits(n.at);
+                if !py_floats && !is_finite_f64(f) { w.put_bytes(b"null"); } else { w.put_float(n.at, py_floats); }
+            }
+            STR | TEXT => {
+                w.put_byte(b'"');
+                w.write_escaped_json(t.bytes(n));
+                w.put_byte(b'"');
+            }
+            ARRAY => {
+                w.put_byte(b'[');
+                if t.kind(cur) == END {
+                    w.put_byte(b']');
+                    cur = cur.saturating_add(1);
+                } else if sp < 128 {
+                    stack[sp] = 0;
+                    sp += 1;
+                    continue;
+                } else {
+                    return false;
+                }
+            }
+            OBJECT => {
+                w.put_byte(b'{');
+                if t.kind(cur) == END {
+                    w.put_byte(b'}');
+                    cur = cur.saturating_add(1);
+                } else if sp < 128 {
+                    stack[sp] = 1;
+                    sp += 1;
+                    continue;
+                } else {
+                    return false;
+                }
+            }
+            _ => w.put_bytes(b"null"),
+        }
+        if sp == 0 { return true; }
+    }
+}
+
+/// Iteratively dumps `root` from `t` into `w` with spaced separators `", "` and `": "`.
+// TODO(rusty-bends-overhaul): prove iterative JSON dumping terminates within bounded steps and never panics.
+pub(super) fn dump_json(t: &Tree, root: usize, dedup_keys: bool, py_floats: bool, w: &mut Writer) {
+    if !dedup_keys {
+        let (saved_p, saved_t, saved_r) = (w.n_pieces, w.n_text, w.run_start);
+        if dump_json_linear(t, root, py_floats, w) {
+            return;
+        }
+        w.n_pieces = saved_p;
+        w.n_text = saved_t;
+        w.run_start = saved_r;
+    }
+    let mut stack: Vec<DumpFrame> = Vec::new();
+    let mut cur = root;
+    let max_steps = t.nodes.len().saturating_mul(8).saturating_add(64);
+    let mut steps = 0usize;
+    loop {
+        if steps >= max_steps { break; }
+        steps = steps.saturating_add(1);
+        let n = t.node(cur);
+        match n.what as u8 {
+            NULL => w.put_bytes(b"null"),
+            FALSE => w.put_bytes(b"false"),
+            TRUE => w.put_bytes(b"true"),
+            INT => w.write_i64(n.at as i64),
+            FLOAT => {
+                let f = f64::from_bits(n.at);
+                if !py_floats && !is_finite_f64(f) { w.put_bytes(b"null"); } else { w.put_float(n.at, py_floats); }
+            }
+            STR | TEXT => {
+                w.put_byte(b'"');
+                w.write_escaped_json(t.bytes(n));
+                w.put_byte(b'"');
+            }
+            ARRAY => {
+                w.put_byte(b'[');
+                let first = cur.saturating_add(1);
+                if t.kind(first) == END { w.put_byte(b']'); }
+                else { stack.push(DumpFrame { is_object: false, first_entry: first, cur: first, emitted_any: false }); }
+            }
+            OBJECT => {
+                w.put_byte(b'{');
+                let first = cur.saturating_add(1);
+                if t.kind(first) == END { w.put_byte(b'}'); }
+                else { stack.push(DumpFrame { is_object: true, first_entry: first, cur: first, emitted_any: false }); }
+            }
+            _ => w.put_bytes(b"null"),
+        }
+
+        let mut found_next = false;
+        while let Some(mut top) = stack.pop() {
+            if steps >= max_steps { return; }
+            steps = steps.saturating_add(1);
+            if !top.is_object {
+                let elem = top.cur;
+                if t.kind(elem) == END { w.put_byte(b']'); continue; }
+                if top.emitted_any { w.put_bytes(b", "); }
+                top.emitted_any = true;
+                top.cur = t.behind(elem);
+                stack.push(top);
+                cur = elem;
+                found_next = true;
+                break;
+            } else {
+                let mut k = top.cur;
+                let mut picked_val = NOWHERE;
+                let mut picked_key = NONE;
+                while t.kind(k) != END {
+                    let v = k.saturating_add(1);
+                    let next_k = t.behind(v);
+                    let kn = t.node(k);
+                    let kb = t.bytes(kn);
+                    if !dedup_keys || !key_seen_before(t, top.first_entry, k, kb) {
+                        picked_key = kn;
+                        picked_val = if dedup_keys { last_value_for_key(t, k, kb) } else { v };
+                        k = next_k;
+                        break;
+                    }
+                    k = next_k;
+                }
+                if picked_val == NOWHERE { w.put_byte(b'}'); continue; }
+                if top.emitted_any { w.put_bytes(b", "); }
+                top.emitted_any = true;
+                top.cur = k;
+                w.put_byte(b'"');
+                w.write_escaped_json(t.bytes(picked_key));
+                w.put_bytes(b"\": ");
+                stack.push(top);
+                cur = picked_val;
+                found_next = true;
+                break;
+            }
+        }
+        if !found_next { break; }
+    }
+}
+
+/// Parses an embedded JSON string (e.g. tool call arguments) in at most 2 bounded passes.
+pub(super) fn parse_inner_json(b: &[u8]) -> Option<(Vec<Node>, Vec<u8>)> {
+    let cap_n = (b.len() / 4).saturating_add(8);
+    let mut nodes: Vec<Node> = Vec::with_capacity(cap_n);
+    for _ in 0..cap_n { nodes.push(NONE); }
+    let mut text: Vec<u8> = Vec::with_capacity(b.len());
+    for _ in 0..b.len() { text.push(0); }
+    for _ in 0..2 {
+        let p = parse(b, false, nodes.as_mut_slice(), text.as_mut_slice());
+        if p.wrong.code != 0 { return None; }
+        if p.n_nodes <= nodes.len() && p.n_text <= text.len() {
+            while nodes.len() > p.n_nodes { let _ = nodes.pop(); }
+            while text.len() > p.n_text { let _ = text.pop(); }
+            return Some((nodes, text));
+        }
+        while nodes.len() < p.n_nodes { nodes.push(NONE); }
+        while text.len() < p.n_text { text.push(0); }
+    }
+    None
+}
+
+/// Direct iterative spaced JSON dump (`dump_json_spaced` or `py_json`).
+// TODO(rusty-bends-overhaul): prove `gr_dump_json_spaced` never panics on any flat tape or output buffer size.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_dump_json_spaced(
+    nodes: &[Node],
+    in_text: &[u8],
+    root: usize,
+    dedup_keys: bool,
+    py_floats: bool,
+    out_pieces: &mut [PieceOut],
+    out_text: &mut [u8],
+    res: &mut ChatOut,
+) {
+    let mut dummy_segs = [SegOut { piece_first: 0, piece_len: 0, allow_special: 0, trainable: 0, tag_id: 0 }; 0];
+    let mut w = Writer::new(&mut dummy_segs, out_pieces, out_text);
+    let t = Tree { input: in_text, text: &[], nodes };
+    dump_json(&t, root, dedup_keys, py_floats, &mut w);
+    w.flush_run();
+    res.n_segs = 0;
+    res.n_pieces = w.n_pieces;
+    res.n_text = w.n_text;
+    res.err = chat_err(CE_OK, 0);
+}

@@ -26,18 +26,30 @@ void main(tensor x, tensor g, tensor b, tensor y, int eps_bits)
     for (int p = idx[0]; p < idx[0] + isz[0]; ++p) {
         int5 c = {0, p, 0, 0, 0};
         float64 acc = 0.f;
-        for (int k = 0; k < C; k += 128) { c[0] = k; const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x)); acc = acc + a.v1 + a.v2; }
+        #pragma unroll 10
+        for (int block = 0; block < C / 128; ++block) {
+            const int k = 128 * block;
+            c[0] = k; const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x)); acc = acc + a.v1 + a.v2;
+        }
         const float64 mean = REDUCE64(acc, P8, P4, P2, P1) * invc;
         float64 vacc = 0.f;
-        for (int k = 0; k < C; k += 128) { c[0] = k; const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
-            const float64 d1 = a.v1 - mean, d2 = a.v2 - mean; vacc = vacc + d1 * d1 + d2 * d2; }
+        #pragma unroll 10
+        for (int block = 0; block < C / 128; ++block) {
+            const int k = 128 * block;
+            c[0] = k; const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
+            const float64 d1 = a.v1 - mean, d2 = a.v2 - mean; vacc = vacc + d1 * d1 + d2 * d2;
+        }
         const float64 s = v_rsqrt_f32(REDUCE64(vacc, P8, P4, P2, P1) * invc + eps);
         const float64 bias = mean * s * -1.0f;
-        for (int k = 0; k < C; k += 128) { c[0] = k; const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
+        #pragma unroll 10
+        for (int block = 0; block < C / 128; ++block) {
+            const int k = 128 * block;
+            c[0] = k; const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
             int5 w = {k, 0, 0, 0, 0};
             const float64 g1 = v_f32_ld_tnsr_b(w, g), b1 = v_f32_ld_tnsr_b(w, b); w[0] = k + 64;
             const float64 g2 = v_f32_ld_tnsr_b(w, g), b2 = v_f32_ld_tnsr_b(w, b);
             float128 oo; oo.v1 = (a.v1 * s + bias) * g1 + b1; oo.v2 = (a.v2 * s + bias) * g2 + b2;
-            v_bf16_st_tnsr(c, y, v_convert_f32_to_bf16_all_b(oo)); }
+            v_bf16_st_tnsr(c, y, v_convert_f32_to_bf16_all_b(oo));
+        }
     }
 }

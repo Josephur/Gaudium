@@ -6,10 +6,10 @@ use super::{
     image::{self, Images},
     halves::{self, Halves},
     layout::Layout,
-    nic,
+    nic, rotate,
     sides::{Sides, KEPT_ROW},
     step::{self, stagger, Compiled},
-    stream::Weights,
+    stream::{Checkpoints, Weights},
     Result,
 };
 use super::{Ask, Event, Load, Prepared, Request};
@@ -33,8 +33,10 @@ use crate::engine::direct_vit::{
     qwen_vl::{self, Encoder, Fault, QwenVision},
     DirectVit, Tower,
 };
+use crate::engine::multi_card::relay::{Card, Read as CardsRead, Relay, Turn};
 use crate::engine::qwen3::park_tier::ParkPlan;
-use crate::engine::qwen4::direct::{device::Lease, worker::PickReply};
+use crate::engine::shared::worker_remote::PickReply;
+use crate::engine::shared::lease::Lease;
 use crate::{
     engine::GenReport,
     live_profile::{during, part, Phase},
@@ -62,8 +64,8 @@ const ROWS: usize = stagger::ROWS;
 /// What only the recurrences read: the accepted proposals of the step before, the slot and the valid
 /// rows of a prompt tile's convolution and of the second's of a pair, and the word of a padded tile.
 const REPLAYED: &str = "a_in";
-const TILE_ROWS: &str = "pf_rows";
-const LATE_ROWS: &str = "#late.pf_rows";
+pub(super) const TILE_ROWS: &str = "pf_rows";
+pub(super) const LATE_ROWS: &str = "#late.pf_rows";
 const VALID_ROWS: &str = crate::engine::direct_gdn::graph::VALID_ROWS;
 
 /// How many sections at the end of a program of `w` rows are the drafter's, without the draft head.
@@ -178,7 +180,7 @@ pub(super) struct Runner<'a> {
     pub s: &'a mut DagSession,
     pub counters: Counters,
     pub live: &'a crate::live_report::LiveReporter,
-    remote: Option<&'a crate::engine::qwen4::direct::worker::Remote>,
+    remote: Option<&'a crate::engine::shared::worker_remote::Remote>,
     pub slab: ResidentBuffer,
     pub layout: &'a Layout,
     pub lease: &'a Lease,
@@ -237,6 +239,8 @@ pub(super) struct Runner<'a> {
     last_prompt_tiles: (usize, usize, Option<(usize, usize)>),
     /// Up to which position the step at work of a request alone reads its prompt.
     reading: Option<usize>,
+    /// The card's part in the prompts all cards of an alias read.
+    relay: Option<Relay>,
 }
 // Two full 512-row FP8 prompt tiles run one layer apart. Both tiles use
 // the list-scheduled, row-split lowering.
@@ -295,7 +299,7 @@ fn draft_skip() -> bool {
 
 /// The rows at the start of a prompt whose drafter context a ring of `ring` rows (0: it is none) loses
 /// before the prompt ends.
-fn skipped_context(ring: u64, prompt: usize) -> usize {
+pub(super) fn skipped_context(ring: u64, prompt: usize) -> usize {
     if ring == 0 || !draft_skip() { 0 } else { prompt.saturating_sub(ring as usize) }
 }
 
@@ -526,7 +530,7 @@ impl Runner<'_> {
                 (pos + rows, ROWS, true)
             }
             NextTile::Tall if stride == Stride::Free => {
-                self.paired_tall(pos, &prompt[pos..pos + 1024], spine)?;
+                self.paired_tall(pos, &prompt[pos..pos + 1024], spine, None)?;
                 (pos + 1024, 512, true)
             }
             next => {
@@ -534,7 +538,7 @@ impl Runner<'_> {
                 let end = pos + rows;
                 let mut ids = [0u32; 512];
                 ids[..end - pos].copy_from_slice(&prompt[pos..end]);
-                self.tile(&ids[..w], pos as u32, odd, end - pos, end == prompt.len(), spine)?;
+                self.tile(&ids[..w], pos as u32, odd, end - pos, end == prompt.len(), spine, None)?;
                 (end, w, false)
             }
         };
@@ -797,7 +801,7 @@ impl Runner<'_> {
     // Two full 512-row tiles at an even parity, the second one layer behind.
     // The first tile's state is the second's input, and the second leaves
     // the original state bank for the next tile, as two serial tiles do.
-    fn paired_tall(&mut self, pos: usize, ids: &[u32], spine: bool) -> Result<()> {
+    fn paired_tall(&mut self, pos: usize, ids: &[u32], spine: bool, mut turn: Option<&mut Turn<'_>>) -> Result<()> {
         const T: usize = 512;
         // A seed's steps hold no drafter context.
         let contexts = if self.layout.seed { 0 } else { 2 };
@@ -847,7 +851,12 @@ impl Runner<'_> {
             pages.cursors(s, *slab, pos as u32, T as u32)?;
             cursors = Some(pos as u32);
         }
+        let (areas, target) = ([*slab], steps.len() - contexts);
         for (index, step) in steps[..count].iter().enumerate() {
+            if let Some(t) = turn.as_deref_mut() {
+                let mut card = Card { session: s, areas: &areas };
+                if index < target { t.before(&mut card, index)? } else if index == target { t.before_drafter(&mut card)? }
+            }
             // The last two steps are the drafter contexts of the two tiles.
             if let Some(tile) = (index + 2).checked_sub(steps.len()).filter(|_| contexts != 0) {
                 if !matches!(step, step::tall::Step::Run(cmd) if cmd.name == "ctx_concat") {
@@ -890,6 +899,13 @@ impl Runner<'_> {
                     place_images(s, *slab, layout, img, field, at as u32, T as u32)?;
                 }
             }
+            if let Some(t) = turn.as_deref_mut().filter(|_| index < target) {
+                t.behind(&mut Card { session: s, areas: &areas }, index)?;
+            }
+        }
+        // (a tile whose context a later one overwrites was left out on the way)
+        if let Some(t) = turn.filter(|_| count > target) {
+            t.behind_drafter(&mut Card { session: s, areas: &areas })?;
         }
         if images.is_some() && tiles.next().is_some() {
             return Err("paired 512-row tiles without both embedding gathers".into());
@@ -955,6 +971,10 @@ impl Runner<'_> {
         Attention::select(pos, w, |v| self.code.contains_key(&(w, odd, v)))
     }
     fn part(&mut self, w: u32, odd: bool, which: RunPart, pos: u32) -> Result<()> {
+        self.part_in(w, odd, which, pos, None)
+    }
+    /// The same, for a tile that is a block of a prompt several cards read, in its `turn`.
+    fn part_in(&mut self, w: u32, odd: bool, which: RunPart, pos: u32, mut turn: Option<&mut Turn<'_>>) -> Result<()> {
         // TODO(rusty-bends-overhaul): the entire submitted tile fits the
         // selected capacity, including rejected and padded suffix rows.
         let end = u64::from(pos) + u64::from(w);
@@ -1019,7 +1039,12 @@ impl Runner<'_> {
             pages.cursors(self.s, self.slab, pos, w)?;
         }
         let mut marked = crate::engine::direct_trace::mark_step();
+        let areas = [self.slab];
         for (index, buf) in parts.iter().enumerate() {
+            if let Some(t) = turn.as_deref_mut() {
+                let mut card = Card { session: self.s, areas: &areas };
+                if index < count { t.before(&mut card, index)? } else { t.before_drafter(&mut card)? }
+            }
             let draft = matches!(which, RunPart::Draft | RunPart::Block)
                 || (matches!(which, RunPart::Prompt { spine: true }) && index == count);
             let mut submit = |cmd: &Compiled| -> Result<()> {
@@ -1064,6 +1089,10 @@ impl Runner<'_> {
                     place_images(self.s, self.slab, self.layout, img, "x0", pos, w)?;
                 }
             }
+            if let Some(t) = turn.as_deref_mut() {
+                let mut card = Card { session: self.s, areas: &areas };
+                if index < count { t.behind(&mut card, index)? } else { t.behind_drafter(&mut card)? }
+            }
         }
         if let Some(m) = marked {
             m.finish(&format!("{w} rows at {pos}"));
@@ -1081,11 +1110,12 @@ impl Runner<'_> {
         last: bool,
         spine: bool,
     ) -> Result<Vec<u32>> {
-        self.tile(ids, pos, odd, rows, last, spine)?;
+        self.tile(ids, pos, odd, rows, last, spine, None)?;
         self.prompt_votes(u32::try_from(ids.len())?, odd, rows, last, false)
     }
     /// Runs one prompt tile, up to the normed last layer of its rows.
-    fn tile(&mut self, ids: &[u32], pos: u32, odd: bool, rows: usize, last: bool, spine: bool) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn tile(&mut self, ids: &[u32], pos: u32, odd: bool, rows: usize, last: bool, spine: bool, turn: Option<&mut Turn<'_>>) -> Result<()> {
         let w = u32::try_from(ids.len())?;
         let recurs = self.layout.geom.recurs();
         // (a narrower tile may end at an even chunk, for a wide one to follow)
@@ -1102,19 +1132,44 @@ impl Runner<'_> {
         }
         self.put("ids", ids)?;
         self.put("cursor", &[pos])?;
-        self.run_tile((w, rows), odd, pos, spine)?;
+        self.run_tile((w, rows), odd, pos, spine, turn)?;
         // a reply, and what is kept of a prompt, take every state from its own half
         if last { self.settle(false) } else { Ok(()) }
     }
+    /// Leaves out the drafter's context of the prompt's rows below `row`. The row before.
+    pub(super) fn leave_out(&mut self, row: usize) -> usize {
+        std::mem::replace(&mut self.draft_skip, row)
+    }
+    /// The rows of the drafter's context rings.
+    pub(super) fn draft_ring(&self) -> u64 {
+        self.draft_ring
+    }
+    /// The recurrent state behind a block another card read is in the `second` bank, or in the first.
+    pub(super) fn arrived(&mut self, second: bool) {
+        if let Some(h) = &mut self.halves {
+            h.arrived(second);
+        }
+    }
+    /// Reads `ids` from `pos` on, a block of a prompt that several cards read, in its `turn`.
+    // TODO(rusty-bends-overhaul): the tile one card reads there, from the same bank.
+    pub(super) fn read_block(&mut self, ids: &[u32], pos: usize, turn: &mut Turn<'_>) -> Result<()> {
+        let (odd, spine) = (ids.len() == 512 && pos % 1024 == 512, turn.drafts());
+        self.arrived(odd);
+        match ids.len() {
+            512 => self.tile(ids, u32::try_from(pos)?, odd, 512, false, spine, Some(turn)),
+            1024 => self.paired_tall(pos, ids, spine, Some(turn)),
+            n => Err(format!("a block of {n} rows").into()),
+        }
+    }
     /// Runs the programs of a tile of `w` rows, `rows` of them tokens, whose inputs are written.
-    fn run_tile(&mut self, (w, rows): (u32, usize), odd: bool, pos: u32, spine: bool) -> Result<()> {
+    fn run_tile(&mut self, (w, rows): (u32, usize), odd: bool, pos: u32, spine: bool, turn: Option<&mut Turn<'_>>) -> Result<()> {
         let wide = w >= 128;
         self.recur(TILE_ROWS, &[0, rows as u32])?;
         self.settle(wide && odd)?;
         if !wide {
             self.valid((rows < w as usize).then_some(rows as u32))?;
         }
-        self.part(w, odd, RunPart::Prompt { spine }, pos)?;
+        self.part_in(w, odd, RunPart::Prompt { spine }, pos, turn)?;
         self.last_prompt_tiles = (pos as usize, pos as usize + rows, None);
         match self.halves.as_mut().filter(|_| wide) {
             Some(h) => h.crossed(self.s, self.lease, odd, rows),
@@ -1134,7 +1189,7 @@ impl Runner<'_> {
         self.calib.as_mut().ok_or("not a calibration load")?.rows = tokens.len();
         self.put("ids", ids)?;
         self.put("cursor", &[pos as u32])?;
-        self.run_tile((w as u32, rows), odd, pos as u32, false)
+        self.run_tile((w as u32, rows), odd, pos as u32, false, None)
     }
     // Only the final valid hidden row feeds the one-row readout. Its bank
     // also holds the cached readout when the next request reuses this prefix.
@@ -1713,9 +1768,16 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         .then(|| load.vision.as_ref().map(|vs| crate::engine::lane_media::LaneImages::stage(cfg, vs)))
         .flatten();
     crate::engine::direct_load::host::check(&steps, lane_media)?;
+    // TODO(rusty-bends-overhaul): every header and configuration this load reads is parsed ahead of the grant.
+    let draft = match &load.proposals {
+        super::engine::Proposals::Drafter { draft, block } => Some((draft.as_path(), block)),
+        _ => None,
+    };
+    let files = Checkpoints::open(&cfg.model_dir, draft, &load.model, cfg.verbose)?;
+    let first_special = crate::tokenizer::tiktoken::first_added_token(&cfg.model_dir).unwrap_or(layout.vocab());
     let mut encoder = match (&load.vision, &tower) {
         (Some(vs), None) => Some(Encoder::Host(Box::new(HostVision::load(
-            &crate::safetensors::SafetensorsStore::open(&cfg.model_dir).map_err(|e| e.to_string())?,
+            &files.model,
             vs,
             cfg.vision_host_budget_bytes,
         )?))),
@@ -2032,6 +2094,24 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             Some(p) => Some(p.kernels(&mut lib, &cfg.kernels_dir, lanes_draft.as_ref(), &layout)?),
             None => None,
         };
+        // What a block of a prompt touches that several cards read: a tile, or a stage of a pair by the
+        // programs it may take.
+        let (mut blocks, mut stage_uses) = (None, vec![]);
+        if load.group.is_some() {
+            let of = |bank: bool| programs.iter().find(|p| p.0 == (512, bank, Attention::Full)).map(|p| p.2.as_slice());
+            let own = draft_parts(&layout, 512)?;
+            if let Some(stages) = &tall_stages {
+                let caches = |layer: usize| -> Result<Vec<std::ops::Range<u64>>> {
+                    let of = |kind: &str| layout.fields.get(&format!("L{layer}_{kind}")).map(|f| slab.address() + f.offset..slab.address() + f.offset + f.bytes);
+                    Ok(["kcache", "vcache"].map(of).into_iter().collect::<Option<_>>().ok_or("attention without caches")?)
+                };
+                stage_uses.extend(stages.iter().map(|stage| [1, 2].map(|programs| stage.uses(&lib, programs, caches))));
+            } else if let (Some(a), Some(b)) = (of(false), of(true)) {
+                blocks = Some(rotate::Blocks::tiles(&lib, [a, b].map(|p| &p[..p.len().saturating_sub(own)]))?);
+            } else {
+                eprintln!("[gaudium] Direct {source}: no prompt tiles of 512 rows, so each card reads the prompts of its own requests alone");
+            }
+        }
         let kernels = lib.stage(&mut s)?;
         let mut pages = long_plan
             .map(|p| p.prepare(&mut s, &kernels, &lease))
@@ -2141,13 +2221,20 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                     eprintln!("[gaudium] Direct paired T512, {} stages, {before} free pages", stages.len());
                 }
                 let mut steps = Vec::with_capacity(stages.len());
+                let (mut told, mut uses) = (stage_uses.into_iter(), vec![]);
                 for (index, stage) in stages.into_iter().enumerate() {
                     lease.before_program()?;
-                    steps.extend(
-                        stage
-                            .prepare(&mut s, &kernels)
-                            .map_err(|e| format!("paired 512-row stage {index}: {e}"))?,
-                    );
+                    let made = stage
+                        .prepare(&mut s, &kernels)
+                        .map_err(|e| format!("paired 512-row stage {index}: {e}"))?;
+                    if let Some([one, two]) = told.next() {
+                        uses.extend(if made.len() == 1 { one? } else { two? });
+                    }
+                    steps.extend(made);
+                }
+                if load.group.is_some() {
+                    uses.truncate(steps.len() - if layout.seed { 0 } else { 2 });
+                    blocks = Some(rotate::Blocks::Pairs(uses));
                 }
                 if cfg.verbose {
                     eprintln!(
@@ -2164,9 +2251,9 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         if let (Some(vs), Some(tower)) = (&load.vision, tower) {
             lease.before_program()?;
             live.set_phase("loading", format!("loading Direct {source} vision tower"));
-            let store = crate::safetensors::SafetensorsStore::open(&cfg.model_dir).map_err(|e| e.to_string())?;
+            files.unchanged()?;
             let before = s.free_command_pages();
-            encoder = Some(Encoder::Card(QwenVision::load(&mut s, &cfg.kernels_dir, &store, vs, tower, None)?));
+            encoder = Some(Encoder::Card(QwenVision::load(&mut s, &cfg.kernels_dir, &files.model, vs, tower, None)?));
             eprintln!("[gaudium] Direct {source} vision tower: {} command pages, {} left", before - s.free_command_pages(), s.free_command_pages());
         }
         lease.before_program()?;
@@ -2310,22 +2397,20 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             draft_window: load.proposals.drafter().map_or(0, |d| d.window() as usize),
             draft_skip: 0,
             calib: load.calib.clone().map(|c| Reading { sites, into: c, rows: 0 }),
-            first_special: crate::tokenizer::tiktoken::first_added_token(&cfg.model_dir).unwrap_or(layout.vocab()),
+            first_special,
             steer: None,
             steer_verified_steps: 0,
             last_prompt_tiles: (0, 0, None),
             reading: None,
+            relay: None,
         };
         runner.verify()?;
         let act = fp8_pack::act_path_of(cfg);
         live.set_phase("loading", format!("uploading Direct {source} weights"));
         Weights {
             live: &live,
-            model: &cfg.model_dir,
-            draft: match &load.proposals {
-                super::engine::Proposals::Drafter { draft, block } => Some((draft.as_path(), block)),
-                _ => None,
-            },
+            files,
+            draft: draft.map(|(_, block)| block),
             draft_act: cfg.step.draft_fp8_act.as_deref(),
             act: &act,
             quant: quant.as_deref(),
@@ -2355,6 +2440,9 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 rt.plan.steering.patch.name, rt.plan.layer, rt.plan.hidden
             );
             runner.steer = Some(rt);
+        }
+        if let Some((group, blocks)) = load.group.as_ref().zip(blocks.as_ref()) {
+            runner.relay = Some(rotate::join(&layout, slab.span(), group, blocks)?);
         }
         lease.before_program()?;
         let (started, requests) = match (purpose, lanes) {
@@ -2398,6 +2486,10 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 }
             };
             let reply = request.reply.clone();
+            let together = request.params.together.is_some();
+            if let Some(relay) = runner.relay.as_ref().filter(|_| together) {
+                relay.asked();
+            }
             live.begin_request(
                 request.prompt.len() as u64,
                 super::engine::label(load.model.family),
@@ -2408,6 +2500,9 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 },
             );
             let mut result = runner.request(&load, encoder.as_mut().map(|e| (e, &mut kept)), request, taps.as_deref_mut());
+            if let Some(relay) = runner.relay.as_ref().filter(|_| together) {
+                relay.over();
+            }
             runner.doubt |= !matches!(&result, Ok(Event::Done(r, ..)) if !r.stopped_by_cancel);
             let steer_dirty = runner.steer_is_dirty();
             if let Some(cache) = runner.cache.as_mut() {
@@ -2721,6 +2816,14 @@ impl Runner<'_> {
             // device error that ends the owner session, never a soft request rejection.
             rt.begin_request(self.s, 0, init_dose, self.images.is_some())?;
         }
+        // (cards that read together all start at the first row)
+        let together = p.together.filter(|_| self.relay.is_some() && self.images.is_none() && auto_probe.is_none());
+        // TODO(rusty-bends-overhaul): only the card that goes on answers a request that all cards got.
+        if together.is_none() && p.together.is_some_and(|t| !t.goes_on) {
+            report.stopped_by_cancel = true;
+            return Ok(done(report, vision));
+        }
+        let kind = if together.is_some() { p.reuse().afresh() } else { p.reuse() };
         let marks = super::reuse::Marks::new(
             r.positions,
             steer_mark,
@@ -2728,7 +2831,7 @@ impl Runner<'_> {
         );
         if let Some(cache) = self.cache.as_mut() {
             // parking copies go through the live state, which the reset clears next
-            cache.before_reset(self.s, self.lease, &r.prompt, p.reuse(), &marks)?;
+            cache.before_reset(self.s, self.lease, &r.prompt, kind, &marks)?;
             report.park = cache.park_last();
         }
         self.reset()?;
@@ -2757,7 +2860,7 @@ impl Runner<'_> {
         let mut pos = 0usize;
         let mut odd = false;
         if let Some(cache) = self.cache.as_mut() {
-            let found = cache.begin(self.s, self.lease, &r.prompt, p.reuse(), spine, self.layout.seed, &marks)?;
+            let found = cache.begin(self.s, self.lease, &r.prompt, kind, spine, self.layout.seed, &marks)?;
             // Under a Phase-1 Mode::Auto probe, `verdict_row` MUST execute fresh in a prompt tile
             // (never skipped by prefix reuse or exact-end restore).
             if auto_probe.is_some_and(|(_, vrow)| found.rows > vrow) {
@@ -2783,6 +2886,42 @@ impl Runner<'_> {
         }
         if report.reused_tokens != 0 {
             self.live.set_cached(report.reused_tokens);
+        }
+        if let Some((who, mut relay)) = together.and_then(|who| Some((who, self.relay.take()?))) {
+            let live = self.live;
+            let progress = |rows: usize| -> Result<bool> {
+                live.prefill_progress(rows as u64);
+                Ok(remote.map(|c| c.prompt_progress(rows as u64, 0)).transpose()?.unwrap_or(false))
+            };
+            // (one that goes on from rows it has does not start with the others)
+            let read = if pos == 0 {
+                self.reading = Some(prompt);
+                rotate::read(self, &mut relay, &r.prompt, spine, who, &cancelled, &progress)
+            } else {
+                Ok(relay.alone(who))
+            };
+            self.relay = Some(relay);
+            match read? {
+                CardsRead::Alone => {}
+                // TODO(rusty-bends-overhaul): no later request starts from what a card holds of a prompt it
+                // read only in part.
+                CardsRead::Elsewhere => {
+                    if let Some(cache) = self.cache.as_mut() {
+                        cache.taint();
+                    }
+                    report.stopped_by_cancel = true;
+                    return Ok(done(report, vision));
+                }
+                CardsRead::Here(rows) => {
+                    (pos, odd) = (rows, rows % 1024 == 512);
+                    self.live.prefill_progress(rows as u64);
+                    let drafted = self.draft_skip == 0 || pos >= self.draft_skip.saturating_add(self.draft_window);
+                    if let Some(cache) = self.cache.as_mut() {
+                        // (the positions on the way were never copied)
+                        cache.part_done(self.s, self.lease, pos, !odd, drafted)?;
+                    }
+                }
+            }
         }
         let mut previous = 0;
         let mut next = vec![];
@@ -2915,7 +3054,7 @@ impl Runner<'_> {
                 self.put("cursor", &[pos as u32])?;
             } else if tall_pair {
                 overlap_radar(previous_keys.take(), || {
-                    self.paired_tall(pos, &r.prompt[pos..pos + 1024], spine)
+                    self.paired_tall(pos, &r.prompt[pos..pos + 1024], spine, None)
                 })?;
                 pos += 512;
                 odd = true;

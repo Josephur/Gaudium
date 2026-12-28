@@ -1,0 +1,713 @@
+//! Opens the card of a stage and loads its weights and kernels.
+
+use super::*;
+use crate::engine::nemochonk::cards::dag_sched::Schedule;
+use crate::engine::nemochonk::cards::stage_loader::{DraftReads, StepReads};
+use crate::engine::nemochonk::sparse::{
+    dsa_contig_kv_from_env, dsa_dense_short_from_env, dsa_fp8_mme_decode_from_env,
+    dsa_fp8_mme_from_env, validate_dsa_contig_kv_config,
+};
+
+impl DirectStageBackend {
+    /// Opens the card's Direct-SCAL session, installs H6, allocates the unified HBM arena,
+    /// streams all weights belonging to `arena`, stages N2's 20 kernels, and zeroes lane states.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        spec: NemoChonkSpec,
+        arena: StageArenaPlan,
+        model_dir: &Path,
+        kernels_dir: &Path,
+        h6_bytes: &[u8],
+        tap_cfg: Option<&TapCaptureConfig>,
+        live: LiveReporter,
+    ) -> Result<(Self, SharedCardSession, StageUploadReport), String> {
+        Self::open_with_vision(spec, arena, model_dir, kernels_dir, h6_bytes, tap_cfg, live, 0)
+    }
+
+    /// Like [`Self::open`], additionally loading the local on-card Pixtral vision tower when
+    /// `vision_max_patches > 0` and the checkpoint includes `vision_encoder`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_vision(
+        spec: NemoChonkSpec,
+        arena: StageArenaPlan,
+        model_dir: &Path,
+        kernels_dir: &Path,
+        h6_bytes: &[u8],
+        tap_cfg: Option<&TapCaptureConfig>,
+        live: LiveReporter,
+        vision_max_patches: u64,
+    ) -> Result<(Self, SharedCardSession, StageUploadReport), String> {
+        Self::open_stage(spec, arena, model_dir, kernels_dir, h6_bytes, tap_cfg, live, vision_max_patches, false, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::engine::nemochonk::cards::direct_stage) fn open_stage(
+        spec: NemoChonkSpec,
+        arena: StageArenaPlan,
+        model_dir: &Path,
+        kernels_dir: &Path,
+        h6_bytes: &[u8],
+        tap_cfg: Option<&TapCaptureConfig>,
+        live: LiveReporter,
+        vision_max_patches: u64,
+        committed: bool,
+        plan: Option<crate::engine::insight::direct::DirectPlan>,
+        queue_parent: Option<u32>,
+    ) -> Result<(Self, SharedCardSession, StageUploadReport), String> {
+        use crate::engine::nemochonk::runtime::engine;
+        engine::wave_pack_from_env()?;
+        let rows = arena.step_mem.as_ref().map_or(arena.border_rows, |step| step.border_rows);
+        // Each rollback side must hold every writing row, even when tile memory is larger.
+        let admitted = arena.lane_state.gdp_blocks.iter().fold(rows, |n, g| {
+            let side = g.conv_total_bytes.checked_div(g.conv_slot_bytes).unwrap_or(0) / 2;
+            u64::from(n).min(side.max(1)) as u32
+        });
+        engine::validate_lookup_rows(engine::lookup_max_from_env()?, admitted)?;
+        // (the formats the arena was planned in: the upload and every program follow them)
+        let schedule = Schedule::from_env()?;
+        let prefill_chain = prefill_chain_from_env(arena.formats.v2_experts)?;
+        let formats = arena.formats;
+        let want_v2_moe = formats.v2_experts;
+        let want_idx_fastpath = {
+            let raw = std::env::var_os(IDX_FASTPATH_ENV);
+            parse_idx_fastpath_env(raw.as_ref().map(|v| v.to_string_lossy()).as_deref())?
+        };
+        let want_dsa_dense_short = dsa_dense_short_from_env()?;
+        let mut arena = arena;
+        arena.moe_sram = crate::engine::nemochonk::experts::activation::for_formats(&formats)?;
+        let want_dsa_fp8_mme = dsa_fp8_mme_from_env()?;
+        let want_dsa_fp8_mme_decode = dsa_fp8_mme_decode_from_env()?;
+        let want_dsa_contig_kv = dsa_contig_kv_from_env()?;
+        // Fail closed BEFORE acquiring the card on unsupported KV cache formats (AGENTS.md §3b).
+        validate_dsa_contig_kv_config(want_dsa_contig_kv, arena.lane_state.kv_format)?;
+        if arena.mtp.is_some() {
+            validate_dsa_contig_kv_config(want_dsa_contig_kv, arena.lane_state.mtp_kv_format)?;
+        }
+        let bf16_join = std::env::var_os(BF16_JOIN_ENV);
+        let bf16_join = parse_bf16_join(bf16_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), want_v2_moe)?;
+        schedule.validate(want_v2_moe, prefill_chain)?;
+        if schedule.chains() {
+            crate::engine::nemochonk::cards::placement::check_chain_scratch(&spec, &arena)?;
+        }
+        let stage_order = std::env::var_os(STAGE_ORDER_ENV);
+        let stage_order = StageOrder::resolve(stage_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), bf16_join, &formats)?;
+        check_v2_overlap(want_v2_moe)?;
+        let prefill_options = PrefillOptions::from_env()?;
+        let prefill_buckets = prefill_buckets_from_env()? || prefill_options.mask_tail;
+        let stage_order = schedule.decode(stage_order);
+        let h6 = Coefficients::verify(H6_VERSION, h6_bytes)
+            .map_err(|e| format!("verify H6 ({} B): {e}", h6_bytes.len()))?;
+        let vision_hbm = StageVision::hbm_reserve(&spec, vision_max_patches)?;
+        let async_borders = std::env::var_os(ASYNC_BORDERS_ENV);
+        let border_buffers = border_buffers_wanted(async_borders.as_ref().map(|v| v.to_string_lossy()).as_deref())?;
+        let border_banks_layout = BorderBanksLayout::plan(&arena, border_buffers)?;
+        let border_banks_hbm = border_banks_layout.map_or(0, |l| l.total_bytes);
+
+        // Prefer routed G2R1 Reports MME session whenever the reports firmware is staged
+        // (enabling N2's unified `WideMoeSchedule` for all widths `T = 1..=1,024`);
+        // otherwise fall back cleanly to `open_stock_sram`.
+        let share = plan.as_ref().map(|p| insight::LayerShare::new(p, &arena));
+        let plan = plan.filter(|_| share.as_ref().is_some_and(|layout| layout.owner));
+        let bytes = insight::bytes(plan.as_ref())?;
+        let arcs = crate::engine::insight::direct::VerifiedArcs::default();
+        // Every process inherits the routed image. Only the owner issues reader commands.
+        let images = if share.is_some() {
+            let root = direct_owner::routed_nic_root().ok_or("missing routed NIC images")?;
+            Some(routes::Images::checked(Some(root)).map_err(|e| e.to_string())?)
+        } else { None };
+        let use_compact_reports = images.is_some() || g2cf_exec::runtime::dag_report_preflight().is_ok();
+        let expert_blocks = arena.blocks.iter().filter(|b| matches!(b.ffn, FfnWeightsPlan::ShortcutMoe(_))).count();
+        if !use_compact_reports || (schedule != Schedule::Default && expert_blocks == 0) {
+            stage_order.require_inside(arena.rank, 0, expert_blocks)?;
+        }
+        formats.require_v2(arena.rank, expert_blocks, use_compact_reports)?;
+        if bf16_join {
+            if !use_compact_reports {
+                return Err(format!("{BF16_JOIN_ENV}=1: stage {} has no routed experts to replace on this firmware", arena.rank));
+            }
+            let cfgs = spec.blocks.iter()
+                .filter(|b| arena.blocks.iter().any(|a| a.block_idx == b.block_idx && matches!(a.ffn, FfnWeightsPlan::ShortcutMoe(_))))
+                .map(|b| MoeBlockConfig::from_block_with_precision(&spec, b, formats.dense))
+                .collect::<Result<Vec<_>, _>>()?;
+            require_bf16_join(arena.rank, cfgs.iter())?;
+        }
+        let tiles = prefill_options.tiles;
+        tiles.check_rows(arena.border_rows)?;
+        tiles.check_formats(arena.border_rows, &formats)?;
+        if arena.border_rows > MAX_WIDE_MOE_ROWS && !use_compact_reports {
+            return Err(format!("stage {}: tiles of {} rows need firmware with compact reports", arena.rank, arena.border_rows));
+        }
+        // (a worker did this first; the checks that open a stage in their own process come here directly)
+        // TODO(rusty-bends-overhaul): no stage opens its card while a call may be in Rattle, whoever opens it.
+        crate::engine::nemochonk::cards::lossless::authenticate(&formats, kernels_dir)?;
+        let packed = if arena.packed_join.is_some() {
+            crate::engine::nemochonk::cards::lossless::prepare_stage(&arena, &spec, model_dir)?
+        } else {
+            Default::default()
+        };
+        crate::engine::nemochonk::cards::lossless::admission::check(
+            &spec, &arena, &packed, use_compact_reports, bf16_join, prefill_options,
+        )?;
+        let mut arena = arena;
+        gaudium_base::before_a_card()?;
+        let mut reader_lease = None;
+        let (mut session, has_compact_mme) = if use_compact_reports {
+            let cfg = direct_owner::routed_config(
+                arena
+                    .total_hbm_bytes
+                    .saturating_add(vision_hbm)
+                    .saturating_add(border_banks_hbm)
+                    .saturating_add(routes::SETUP)
+                    .checked_add(bytes).ok_or("reader HBM overflow")?,
+                0,
+            )?;
+            let mut s = if let Some(images) = images {
+                let guards = crate::engine::shared::lease::Lease::acquire_for(queue_parent).map_err(|e| e.to_string())?;
+                let s = images.open(&[cfg.into()], &guards.1, &arcs).map_err(|e| e.to_string())?;
+                reader_lease = Some(guards);
+                s
+            } else {
+                routes::opened(DagSession::open_compact_mme_reports(cfg)
+                    .map_err(|e| format!("stage {} open_compact_mme_reports: {e}", arena.rank))?)
+                    .map_err(|e| format!("stage {} routes::opened: {e}", arena.rank))?
+            };
+            let policy = CompactSetupPolicy {
+                allow_nonzero_initial_cursor: true,
+                parallel_setup_readback: true,
+                share_identical_tables: true,
+                carry_verified_idle_state: true,
+                ..CompactSetupPolicy::NONE
+            };
+            s.set_compact_setup_policy(policy)
+                .map_err(|e| format!("stage {} set_compact_setup_policy: {e}", arena.rank))?;
+            s.set_mme_report_limit(MME_REPORT_LIMIT)
+                .map_err(|e| format!("stage {} set_mme_report_limit: {e}", arena.rank))?;
+            s.set_mme_completion_reports(true)
+                .map_err(|e| format!("stage {} set_mme_completion_reports: {e}", arena.rank))?;
+            if std::thread::available_parallelism().map_or(0, |n| n.get()) >= 3 {
+                let _ = s.set_completion_spin_limit(Duration::from_millis(10));
+            }
+            (s, true)
+        } else {
+            let cfg = direct_owner::stock_config(
+                arena
+                    .total_hbm_bytes
+                    .saturating_add(vision_hbm)
+                    .saturating_add(border_banks_hbm),
+            )?;
+            let s = DagSession::open_stock_sram(cfg)
+                .map_err(|e| format!("stage {} open_stock_sram: {e}", arena.rank))?;
+            (s, false)
+        };
+
+        let init_res = (|| -> Result<(ResidentBuffer, Option<ResidentBuffer>, ResidentBuffer, KernelBank, Option<Routes>, StageUploadReport, Option<StageVision>), String> {
+            session
+                .install_h6(&h6)
+                .map_err(|e| format!("stage {} install_h6: {e}", arena.rank))?;
+            let routes = if has_compact_mme {
+                Some(
+                    Routes::open(&mut session)
+                        .map_err(|e| format!("stage {} Routes::open: {e}", arena.rank))?,
+                )
+            } else {
+                None
+            };
+            let buf = session
+                .alloc_hbm_aligned(arena.total_hbm_bytes, 4096)
+                .map_err(|e| {
+                    format!(
+                        "stage {} alloc_hbm_aligned ({} B): {e}",
+                        arena.rank, arena.total_hbm_bytes
+                    )
+                })?;
+            let border_banks_buf = match border_banks_layout {
+                Some(layout) => Some(
+                    session
+                        .alloc_hbm_aligned(layout.total_bytes, 4096)
+                        .map_err(|e| {
+                            format!(
+                                "stage {} alloc_hbm_aligned border_banks ({} B): {e}",
+                                arena.rank, layout.total_bytes
+                            )
+                        })?,
+                ),
+                None => None,
+            };
+            let sram_buf = session
+                .alloc_sram_aligned(DSA_SRAM_ARENA_BYTES, 4096)
+                .map_err(|e| {
+                    format!(
+                        "stage {} alloc_sram_aligned ({} B, remaining {} B): {e}",
+                        arena.rank,
+                        DSA_SRAM_ARENA_BYTES,
+                        session.sram_remaining()
+                    )
+                })?;
+            let use_v2_fp8 = has_compact_mme && want_v2_moe;
+            crate::engine::nemochonk::cards::lossless::upload(&mut arena,&spec,packed,&mut session,buf,sram_buf.span(),&live)?;
+            let report = upload_stage_weights_with_v2(
+                &mut session,
+                buf,
+                &arena,
+                &spec,
+                model_dir,
+                &live,
+                use_v2_fp8,
+            )?;
+            // `require_bf16_join` passed: every exact expert block joins.
+            let inside = if bf16_join { expert_blocks } else { report.moe_v2_plans.len() };
+            if !bf16_join || expert_blocks != 0 {
+                stage_order.require_inside(arena.rank, inside, expert_blocks)?;
+            }
+            let drafter_layers = arena.mtp.as_ref().filter(|_| formats.mtp_v2_experts).map_or(0, |(_, mp)| mp.layers.len());
+            // TODO(rusty-bends-overhaul): every uploaded drafter layer has its V2 plan when they were
+            // asked for; the drafter never quietly runs in the format of the file.
+            if report.mtp_v2_plans.len() != drafter_layers {
+                return Err(format!(
+                    "stage {}: {} drafter layers have V2 experts, not {drafter_layers}",
+                    arena.rank,
+                    report.mtp_v2_plans.len(),
+                ));
+            }
+            let mut bank = KernelBank::new(kernels_dir.to_path_buf());
+            bank.stage_all_n2_defs(&mut session)?;
+            if arena.packed.is_some() {
+                use crate::engine::lbf16::kernel::*;
+                bank.ensure_staged(&mut session,LBF16_4E_KERNEL_FILE,&LBF16_4E_SPEC)?;
+                bank.ensure_staged(&mut session,LBF16_TILE_JOIN_KERNEL_FILE,&LBF16_TILE_JOIN_SPEC)?;
+            }
+            let vision = StageVision::load(
+                &mut session,
+                kernels_dir,
+                model_dir,
+                &spec,
+                vision_max_patches,
+                &live,
+            )?;
+            use crate::engine::nemochonk::experts::activation;
+            if arena.moe_sram && use_v2_fp8
+                && activation::can_extend(session.sram_capacity(), session.sram_remaining())
+            {
+                arena.moe_extra = Some(session.alloc_sram_aligned(activation::EXTRA, 4096)
+                    .map_err(|e| format!("alloc V2 activation SRAM: {e}"))?.span());
+            }
+            Ok((buf, border_banks_buf, sram_buf, bank, routes, report, vision))
+        })();
+
+        let (arena_buf, border_banks_buf, sram_buf, bank, routes, mut report, vision) = match init_res {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = session.close();
+                return Err(e);
+            }
+        };
+        let moe_scales_normal = report.moe_scales_normal.clone();
+        let moe_v2_plans = report.moe_v2_plans.clone();
+        let mtp_scales_normal = report.mtp_scales_normal.clone();
+        let mtp_v2_plans = report.mtp_v2_plans.clone();
+        // The legacy counter floors losses at zero per layer. Metadata can outweigh compaction.
+        let net_weight_bytes = arena.blocks.iter().filter_map(|bp| {
+            let packed = moe_v2_plans.get(&bp.block_idx)?;
+            let FfnWeightsPlan::ShortcutMoe(base) = &bp.ffn else { return None };
+            let original = if let Some(cache) = &spec.v2_census {
+                cache.original_bytes[&bp.block_idx]
+            } else {
+                base.total_bytes
+            };
+            Some(i128::from(original) - i128::from(packed.total_bytes))
+        }).sum::<i128>();
+        let n_normal = moe_scales_normal.values().filter(|f| f[0] && f[1]).count();
+        let mtp_fmt_note = if arena.mtp.is_some() {
+            format!(
+                ", mtp_kv={}, mtp_idx={}, mtp_v2_fp8={}/{}",
+                arena.lane_state.mtp_kv_format.label(),
+                arena.lane_state.mtp_indexer_format.label(),
+                mtp_v2_plans.len(),
+                mtp_scales_normal.len(),
+            )
+        } else {
+            String::new()
+        };
+        write_stage_stderr_line(&format!(
+            "[stage {}] session={} (WideMoeSchedule={has_compact_mme}, v2_fp8_sram_b={}/{}, saved={:.2} GiB, moe_normal={n_normal}/{}, kv={}, idx={}{mtp_fmt_note}, border_buffers={}, idx_fastpath={want_idx_fastpath}, dsa_dense_short={want_dsa_dense_short}, dsa_fp8_mme={want_dsa_fp8_mme}, dsa_fp8_mme_decode={want_dsa_fp8_mme_decode}, dsa_contig_kv={want_dsa_contig_kv}, moe_sram={}, moe_extra_bytes={}, v2_weight_positive_bytes={}, v2_weight_net_bytes={net_weight_bytes})\n",
+            arena.rank,
+            if has_compact_mme { "compact-mme-reports" } else { "stock-sram" },
+            moe_v2_plans.len(),
+            moe_scales_normal.len(),
+            report.moe_v2_saved_bytes as f64 / (1u64 << 30) as f64,
+            moe_scales_normal.len(),
+            arena.lane_state.kv_format.label(),
+            arena.lane_state.indexer_format.label(),
+            if border_banks_layout.is_some() { 2 } else { 1 },
+            arena.moe_sram,
+            arena.moe_extra.map_or(0, |sp| sp.bytes()),
+            report.moe_v2_saved_bytes,
+        ));
+        if let Some(p) = &arena.packed {
+            write_stage_stderr_line(&format!(
+                "[stage {}] formats: lbf16-4e-v7 reserved={} resident={} target_head={} draft_head={} draft_layers={} trunk={} raw_ffn_masks={:x?} speed={} join_workspace={} bytes\n",
+                arena.rank,
+                p.reserved(),
+                p.resident(),
+                p.head,
+                if arena.mtp.is_some() { p.head } else { 0 },
+                p.traffic() - p.head - p.trunk.iter().sum::<u64>(),
+                p.trunk.iter().sum::<u64>(),
+                arena.formats.raw_ffn.ffn,
+                arena.formats.raw_ffn.speed,
+                arena.packed_join.map_or(0, |s| s.bytes),
+            ));
+        }
+        let reads = StepReads::of(&arena);
+        let saved = StepReads::saved(&arena);
+        let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+        write_stage_stderr_line(&format!(
+            "[stage {}] formats: {}; a writing step reads {:.3} GiB of weights (mixers {:.3}, dense+shared {:.3}, router+latent {:.3}, target head {:.3}) and up to {:.3} GiB of experts a row{}{}\n",
+            arena.rank,
+            formats.describe(spec.vocab_size),
+            gib(reads.fixed()),
+            gib(reads.recurrent + reads.attention),
+            gib(reads.dense_ffn + reads.shared_expert),
+            gib(reads.expert_frame),
+            gib(reads.target_head),
+            gib(reads.routed_per_row),
+            DraftReads::of(&arena).map_or(String::new(), |d| format!(
+                "; a draft reads {:.3} GiB of layers{}",
+                gib(d.layers()),
+                d.head.map_or(String::new(), |h| format!(" and {:.3} GiB of head", gib(h))),
+            )),
+            if saved.fixed() == 0 {
+                String::new()
+            } else {
+                format!(
+                    "; FP8 saves a step {:.3} GiB against BF16 (mixers {:.3}, dense+shared {:.3}, latent {:.3}, target head {:.3})",
+                    gib(saved.fixed()),
+                    gib(saved.recurrent + saved.attention),
+                    gib(saved.dense_ffn + saved.shared_expert),
+                    gib(saved.expert_frame),
+                    gib(saved.target_head),
+                )
+            },
+        ));
+
+        let observations = if committed && (share.is_some() || tap_cfg.is_some()) {
+            match insight::Observations::new(&arena, model_dir, tap_cfg.cloned(), plan, share, &mut session, &arcs) {
+                Ok(o) => Some(Box::new(o)),
+                Err(e) => {
+                    let _ = session.close();
+                    return Err(e);
+                }
+            }
+        } else { None };
+        let arena_base = arena_buf.span();
+        let arena_addr = arena_buf.address();
+        let border_banks_base = border_banks_buf.map(|b| b.span());
+        let sram_base = sram_buf.span();
+        let exact = !formats.fp8_mode && !formats.v2_experts;
+        let marks = exact && crate::engine::direct_trace::mark_pages() != 0;
+        let profile_enabled = marks || std::env::var("GAUDIUM_NEMO_PROFILE")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let shared = Arc::new(Mutex::new(Some(LiveCardSession {
+            timing: (profile_enabled && exact).then_some(super::super::session::SequenceTiming {
+                rank: arena.rank, marks, last_return: None,
+            }),
+            session,
+            arena_buf,
+            arena_base,
+            arena_addr,
+            border_banks_buf,
+            border_banks_base,
+            border_banks_layout,
+            sram_buf,
+            sram_base,
+            sram_guard: SramFlightGuard::new(),
+        })));
+
+        let gdp_geom =
+            GdpGeometry::from_config(&spec.gdp, spec.norm_eps).map_err(|e| e.to_string())?;
+        let mut dsa_geom = DsaGeometry::from_spec(
+            &spec,
+            &spec.dsa,
+            arena.lane_state.kv_format,
+            arena.lane_state.indexer_format,
+        )
+        .map_err(|e| e.to_string())?
+        .with_decode_idx_fastpath(want_idx_fastpath)
+        .with_dsa_dense_short(want_dsa_dense_short)
+        .with_dsa_fp8_mme(want_dsa_fp8_mme)
+        .with_dsa_fp8_mme_decode(want_dsa_fp8_mme_decode)
+        .with_dsa_contig_kv(want_dsa_contig_kv);
+        dsa_geom.even_batches = std::env::var(FINE_SCAN_ENV)
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let mtp_dsa_geom = match &spec.mtp {
+            Some(mtp) if arena.mtp.is_some() => Some(
+                DsaGeometry::from_spec(
+                    &spec,
+                    &mtp.dsa,
+                    arena.lane_state.mtp_kv_format,
+                    arena.lane_state.mtp_indexer_format,
+                )
+                .map_err(|e| e.to_string())?
+                .with_decode_idx_fastpath(want_idx_fastpath)
+                .with_dsa_fp8_mme_decode(want_dsa_fp8_mme_decode)
+                .with_dsa_contig_kv(want_dsa_contig_kv),
+            ),
+            _ => None,
+        };
+
+        let mut dense_cfgs = BTreeMap::new();
+        let mut moe_cfgs = BTreeMap::new();
+        for blk_plan in &arena.blocks {
+            let blk = &spec.blocks[blk_plan.block_idx];
+            match &blk.ffn {
+                // (in the format of the block's planned weights)
+                Some(FfnSpec::Dense(_)) => {
+                    dense_cfgs.insert(blk.block_idx, DenseFfnConfig::from_block_with_precision(&spec, blk, formats.dense)?);
+                }
+                Some(FfnSpec::ShortcutMoe(_)) => {
+                    moe_cfgs.insert(
+                        blk.block_idx,
+                        MoeBlockConfig::from_block_with_precisions(&spec, blk, formats.dense, formats.moe_latent)?,
+                    );
+                }
+                None => {}
+            }
+        }
+        let mut mtp_moe_cfgs = Vec::new();
+        if let Some((_, mp)) = &arena.mtp {
+            for (_, lp) in &mp.layers {
+                mtp_moe_cfgs.push(MtpMoeConfig::from_spec_with_precision(
+                    &spec,
+                    lp.layer_idx,
+                    formats.drafter_layers,
+                )?);
+            }
+        }
+
+        let mut gdp_index_of_block = BTreeMap::new();
+        for (i, g) in arena.lane_state.gdp_blocks.iter().enumerate() {
+            gdp_index_of_block.insert(g.block_idx, i);
+        }
+        let mut sparse_index_of_block = BTreeMap::new();
+        for (i, s) in arena.lane_state.sparse_blocks.iter().enumerate() {
+            sparse_index_of_block.insert(s.block_idx, i);
+        }
+        let num_gdp = arena.lane_state.gdp_blocks.len();
+        let lane_states = (0..arena.lanes)
+            .map(|_| LaneRuntimeState::new(num_gdp))
+            .collect();
+
+        let tap_writer = match tap_cfg.filter(|_| !committed) {
+            Some(cfg) => TapCaptureWriter::open_for_stage(
+                cfg,
+                arena.rank,
+                arena.world_size,
+                arena.block_start,
+                arena.block_end,
+            )?,
+            None => None,
+        };
+
+        let shortlist_is_identity = report.draft_shortlist_is_identity;
+        let draft_group_tiles = std::mem::take(&mut report.draft_group_tiles);
+        let (shortlist_gate, has_full_fp8_draft) =
+            if let Some((_, mp)) = &arena.mtp {
+                if let Some((_, dp)) = &mp.draft_shortlist {
+                    let full_fp8 = u64::from(dp.resident_vocab) == spec.vocab_size;
+                    let is_partial = u64::from(dp.shortlist_vocab) < spec.vocab_size;
+                    let gate = if is_partial && !report.draft_shortlist_ids.is_empty() {
+                        let max_oov = resolve_shortlist_max_oov()?;
+                        Some(DraftShortlistGate::default_from_ids(
+                            spec.vocab_size as usize,
+                            &report.draft_shortlist_ids,
+                            max_oov,
+                        ))
+                    } else {
+                        None
+                    };
+                    (gate, full_fp8)
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
+            };
+        let lanes = arena.lanes;
+        let default_draft_head_mode = arena.mtp.as_ref().map_or(MtpDraftHeadMode::FullBf16, |(_, mp)| MtpDraftHeadMode::of(mp, spec.vocab_size));
+
+        let (_, packed_pages) = trunk_page_shares(arena.lanes);
+        let mtp_capacity = MtpProgramKey::capacity_for_lanes(arena.lanes);
+        let packed_step_enabled = engine::packed_for_load(&formats)?;
+        let mut backend = Self {
+            spec,
+            arena,
+            border_banks_layout,
+            shared: Arc::clone(&shared),
+            bank,
+            routes,
+            has_compact_mme,
+            moe_scales_normal,
+            moe_v2_plans,
+            mtp_scales_normal,
+            mtp_v2_plans,
+            gdp_geom,
+            dsa_geom,
+            mtp_dsa_geom,
+            dense_cfgs,
+            moe_cfgs,
+            mtp_moe_cfgs,
+            gdp_index_of_block,
+            sparse_index_of_block,
+            lane_states,
+            tap_writer,
+            observations,
+            _reader_lease: reader_lease,
+            live,
+            profile_enabled,
+            step_profile: StageStepProfile::default(),
+            decode_cache: PreparedProgramCache::new(if prefill_buckets {
+                DEFAULT_CACHE_CAPACITY * 2
+            } else {
+                DEFAULT_CACHE_CAPACITY
+            }),
+            decode_packed_cache: DecodePackedCache::new(
+                DEFAULT_PACKED_CACHE_CAPACITY,
+                packed_pages,
+            ),
+            // (shared programs stay only while each user has a place; so does what every user is
+            // given at the start, see `prepared_lengths`)
+            prefill_cache: PreparedProgramCache::new(
+                if prefill_buckets { 24 } else { DEFAULT_PREFILL_CACHE_CAPACITY }.max(4 * lanes),
+            ),
+            wide_moe_cache: PreparedProgramCache::new(if prefill_buckets { 192 } else { 64 }),
+            mtp_cache: PreparedProgramCache::new(if prefill_buckets { 48 } else { 0 }.max(mtp_capacity)),
+            bypass_decode_cache: std::env::var("GAUDIUM_NEMO_NO_DECODE_CACHE")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            packed_step_enabled,
+            stage_order,
+            prefill_chain,
+            prepares_ahead: ahead::wanted_by_env(),
+            bf16_join,
+            prefill_options,
+            prefill_buckets,
+            prefill_pool_pin: tiles.pool_pin,
+            shortlist_gate,
+            draft_group_tiles,
+            shortlist_is_identity,
+            has_full_fp8_draft,
+            default_draft_head_mode,
+            vision,
+            return_head_logits_f32: true,
+            take_head_lists: false,
+            steps_in_tile: Vec::new(),
+        };
+
+        // Claim the indexer code windows before prepared programs can own the
+        // high pages. Only discovery runs here, including when prewarm is off.
+        let exact = !backend.arena.formats.fp8_mode && !backend.arena.formats.v2_experts;
+        if exact && backend.arena.lane_state.context_len > DSA_STAGE1_CHUNK {
+            let lane = backend.bound_lane(0)?;
+            let scratch = backend.arena.scratch.bind(backend.arena_base()?)?;
+            for (blocks, geom) in [
+                (&lane.sparse, Some(backend.dsa_geom)),
+                (&lane.mtp, backend.mtp_dsa_geom),
+            ] {
+                if let (Some(block), Some(geom)) = (blocks.iter().find(|b| b.cache.idx_k_cache.is_some()), geom) {
+                    backend.ensure_dsa_steps_staged(&indexer_pins(geom, block.cache, scratch)?)?;
+                }
+            }
+        }
+
+        // Zero every lane's GDP state on open so fresh lanes start cleanly.
+        for lane in 0..backend.arena.lanes {
+            backend.reset_lane(lane)?;
+        }
+
+        // Pre-warm hot decode & wide-prefill programs at load time (parallel across all N cards)
+        // so both the first prompt tiles (2K/8K/32K) and first user token pay 0 ms compile overhead.
+        let prewarm_enabled = !backend.bypass_decode_cache
+            && std::env::var("GAUDIUM_NEMO_PREWARM")
+                .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"));
+        if prewarm_enabled {
+            // (a load all in BF16 has room for both, as its admission checked)
+            let prompt_first = prefill_room::prompt_first(&tiles, backend.arena.border_rows) && !backend.checked_tiles();
+            if prompt_first {
+                backend.prewarm_hot_prefill_programs()?;
+            }
+            backend.with_step_memory(Self::prewarm_hot_decode_programs)?;
+            if !prompt_first {
+                backend.prewarm_hot_prefill_programs()?;
+            }
+        }
+
+        Ok((backend, shared, report))
+    }
+}
+
+// Discover the merge kernels through the real indexer lowering. This scan is
+// never bound or submitted. Two rows cross the first merge boundary, and three
+// chunks cover both short and long score modes without sizing work for 1M keys.
+// TODO(rusty-bends-overhaul): discovery touches no lane data and only stages authenticated kernels for an owned indexer cache.
+fn indexer_pins(
+    geom: DsaGeometry,
+    cache: DsaLayerCache,
+    scratch: Span,
+) -> Result<Vec<DsaStep>, String> {
+    if cache.max_len <= DSA_STAGE1_CHUNK || cache.idx_k_cache.is_none() {
+        return Ok(Vec::new());
+    }
+    let keys = cache.max_len.min(3 * DSA_STAGE1_CHUNK);
+    let rows = 2;
+    // Discover the multi-row merge even when the runtime can skip it for
+    // a particular bucket. This local copy never selects the execution path.
+    let geom = geom.with_decode_idx_fastpath(false);
+    let raw = geom.is_fp8_indexer();
+    let mut sc = ScratchBump::new(scratch);
+    let q = sc.take(DSA_IDX_HEAD_DIM, geom.idx_heads * rows, if raw { 1 } else { 2 })?;
+    let weights = sc.take(64, rows, 4)?;
+    let cursor = sc.take(1, 1, 4)?;
+    let positions = sc.take(geom.topk, rows, 4)?;
+    let work = plan_hbm_indexer_scan(geom, keys, rows, raw, &mut sc, &mut Vec::new())?;
+    lower_indexer_scan(geom, rows, keys, 0, raw, q, weights, &cache, cursor, &work, positions)
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn long_indexer_stages_merge_pins_before_the_first_program() {
+    use crate::engine::nemochonk::{
+        spec::tests::{flash_spec_for_tests, nano_spec_for_tests},
+        state::{LaneStatePlan, StateLayoutConfig},
+    };
+    use g2cf_exec::arena::Arena;
+    for spec in [nano_spec_for_tests(), flash_spec_for_tests()] {
+        for fmt in [IndexerCacheFormat::Fp8Group128, IndexerCacheFormat::Bf16] {
+            let mut cfg = StateLayoutConfig::from_spec(&spec, 196608, 1, true);
+            cfg.indexer_format = fmt;
+            let plan = LaneStatePlan::plan(&spec, &cfg).unwrap();
+            let arena = Arena::hbm(0x1001_6008_0000_0000, plan.total_lanes_bytes).unwrap();
+            let lane = plan.bind_lane(arena.backing()).unwrap();
+            let scratch = Arena::hbm(0x1001_6048_0000_0000, 128 << 20).unwrap().backing();
+            let geom = DsaGeometry::from_spec(&spec, &spec.dsa, cfg.kv_format, fmt).unwrap();
+            let mut cache = lane.sparse.iter().find(|b| b.cache.idx_k_cache.is_some()).unwrap().cache;
+            for keys in [32768, 32896, 65536, 196608] {
+                cache.max_len = keys;
+                let steps = indexer_pins(geom, cache, scratch).unwrap();
+                let files: BTreeSet<_> = steps.iter().filter_map(|s| match s {
+                    DsaStep::Kernel(p, ..) => Some(p.file),
+                    _ => None,
+                }).collect();
+                if keys == DSA_STAGE1_CHUNK {
+                    assert!(files.is_empty());
+                    continue;
+                }
+                assert_eq!(files.len(), 4);
+                assert!(files.contains("dsa_idx_pack1_gaudi2.o"));
+                assert!(files.contains("dsa_idx_pack2_gaudi2.o"));
+                assert!(files.contains("dsa_idx_select_gaudi2.o"));
+                assert_eq!(files.contains("dsa_idx_score_raw16_gaudi2.o"), geom.is_fp8_indexer());
+            }
+            cache.idx_k_cache = None;
+            assert!(indexer_pins(geom, cache, scratch).unwrap().is_empty());
+        }
+    }
+}

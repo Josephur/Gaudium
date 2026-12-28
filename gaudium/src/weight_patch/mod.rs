@@ -132,7 +132,7 @@ pub(crate) fn validate_model(path: &Path, spec: &ModelSpec) -> Result<(), String
         || crate::gguf::looks_like_gguf(path)
     {
         return Err(format!(
-            "{FLAG} requires a Direct model, or a Gemma 4 BF16 Safetensors checkpoint (got {:?})",
+            "{FLAG} requires a Direct model whose loader reads edited weights, or a Gemma 4 BF16 Safetensors checkpoint (got {:?})",
             spec.family
         ));
     }

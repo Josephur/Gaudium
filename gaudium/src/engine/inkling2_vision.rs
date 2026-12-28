@@ -55,6 +55,7 @@ use crate::core::hbm::HbmLedgerGuard;
 use crate::core::vision::EmbRows;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::json::{parse_json, JsonValue};
+use crate::model_spec::checked_layers;
 use crate::safetensors::SafetensorsStore;
 use crate::synapse::device::{HbmArena, HpuDevice, PinnedBuf};
 use crate::synapse::ffi::{SynDataType, SynapseApi};
@@ -183,6 +184,7 @@ impl IkvDims {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
+        checked_layers("vision_config: num_hidden_layers", self.layers)?;
         if self.hid == 0 || self.layers == 0 || self.nh == 0 || self.inter == 0 || self.proj == 0 {
             return Err("vision_config: sizes must be positive".into());
         }

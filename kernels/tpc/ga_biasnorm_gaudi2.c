@@ -16,6 +16,7 @@ void main(tensor x, tensor b, tensor y, int eps_bits)
     const int64 ln = (int64)read_lane_id_4b_b(), ODD = v_i32_and_b(v_i32_xor_b(v_i32_shr_b(ln, 2), v_i32_shr_b(ln, 3)), 1);
     for (int p = idx[0]; p < idx[0] + isz[0]; ++p) {
         float64 a1 = 0.f, a2 = 0.f;
+        #pragma unroll 4
         for (int k = 0; k < C; k += 128) {
             const float64 u = v_f32_ld_tnsr_b(((int5){k, p, 0, 0, 0}), x) + v_f32_ld_tnsr_b(((int5){k, 0, 0, 0, 0}), b);
             const float64 w = v_f32_ld_tnsr_b(((int5){k + 64, p, 0, 0, 0}), x) + v_f32_ld_tnsr_b(((int5){k + 64, 0, 0, 0, 0}), b);
@@ -26,6 +27,7 @@ void main(tensor x, tensor b, tensor y, int eps_bits)
             a1 = a1 + o.v1 * o.v1; a2 = a2 + o.v2 * o.v2;
         }
         const float64 s = v_rsqrt_f32(REDUCE_ADD(a1 + a2) * invc + eps);
+        #pragma unroll 4
         for (int k = 0; k < C; k += 128) {
             float128 o; o.v1 = V[k >> 6] * s; o.v2 = V[(k >> 6) + 1] * s;
             v_bf16_st_tnsr(((int5){k, p, 0, 0, 0}), y, v_convert_f32_to_bf16_all_b(o));

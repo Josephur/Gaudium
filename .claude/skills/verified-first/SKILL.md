@@ -57,7 +57,7 @@ the state in a Bend type, write one step function over every state and every eve
 that each pair keeps the invariant. That proof holds for runs of any length. The Rust side holds
 the Bend state and changes it only through the step function. `gaudium/verified/lifecycle.bend` is the model:
 `req_step` with `req_cancel_idempotent` and `req_terminal_absorbing`, held in Rust by
-`RequestGuard` in `gaudium/src/core/lifecycle.rs`, which changes its state only through
+`RequestGuard` in `gaudium/base/src/core/lifecycle.rs`, which changes its state only through
 `req_step` and `req_cancel`.
 
 ## 6. Promise, catches, and showing it

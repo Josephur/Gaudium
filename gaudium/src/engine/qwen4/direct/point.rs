@@ -158,7 +158,7 @@ pub(super) fn contract(guid: &str) -> Option<Program> {
         // The complete BF16 column, with lowest token ID winning ties.
         "argmax_fwd_bf16" => program!(
             "ga_argmax_gaudi2.o",
-            "b3513d245953dc9f0cc2bb95b6315a408ab0c4a724cd52ea53d9295c932aab7266f474def25090d02089f81498380c4f",
+            "fa0ded0ffbb6d14dfefa6a3c74499fb92c86e6dd2348b952bd296c71a0df30e5fb25f96e727d134b6ad370ce2cf93a98",
             ONE, [],
             Input(Bf16) => [248320, 1],
             Output(I32) => [1, 1],

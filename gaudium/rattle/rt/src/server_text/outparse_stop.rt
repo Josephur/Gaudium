@@ -1,0 +1,120 @@
+//! Finds stop strings and tags in the text of a reply that arrives in pieces, and what must be held back because it
+//! may still become one: `scan` of `server/outparse/scan.rs`.
+#![dialect(Rust)]
+use super::{cut, pass, Span, BLOCK};
+
+/// Words that are looked for together.
+pub(crate) trait Words {
+    fn count(&self) -> usize;
+    fn word(&self, i: usize) -> &[u8];
+}
+
+/// Several in one text.
+pub(crate) struct Listed<'a> {
+    text: &'a [u8],
+    spans: &'a [Span],
+}
+
+impl<'a> Words for Listed<'a> {
+    #[inline(always)]
+    fn count(&self) -> usize {
+        self.spans.len()
+    }
+
+    #[inline(always)]
+    fn word(&self, i: usize) -> &[u8] {
+        if i < self.spans.len() { cut(self.text, self.spans[i].at, self.spans[i].n) } else { &[] }
+    }
+}
+
+/// Three.
+pub(crate) struct Few<'a>(pub(crate) &'a [u8], pub(crate) &'a [u8], pub(crate) &'a [u8]);
+
+impl<'a> Words for Few<'a> {
+    #[inline(always)]
+    fn count(&self) -> usize {
+        3
+    }
+
+    #[inline(always)]
+    fn word(&self, i: usize) -> &[u8] {
+        match i {
+            0 => self.0,
+            1 => self.1,
+            _ => self.2,
+        }
+    }
+}
+
+/// No word: the text before `at` may go, the rest may still become one.
+pub(crate) const NONE: usize = usize::MAX;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Found {
+    pub(crate) at: usize,
+    pub(crate) which: usize,
+}
+
+/// The first word in a text, and of several at one place the first of them.
+// TODO(rusty-bends-overhaul): no byte before `at` is part of a word of the list, and with NONE what is held back is
+// the longest end of the text that begins one.
+#[inline(always)]
+pub(crate) fn scan<W: Words>(text: &[u8], words: &W) -> Found
+    ensures inside { result.at ≤ length text.now }
+{
+    let n = words.count();
+    // which bytes a word begins with; an empty one is found at once
+    let mut firsts = [0u64; 4];
+    let mut empty = false;
+    // most lists have words that all begin alike: whole blocks without that byte are passed
+    let first = words.word(0).first().copied().unwrap_or(0);
+    let mut alike = true;
+    for k in 0..n {
+        let Some(&c) = words.word(k).first() else {
+            empty = true;
+            continue;
+        };
+        alike = alike && c == first;
+        firsts[(c >> 6) as usize & 3] |= 1u64.wrapping_shl(c as u32 & 63);
+    }
+    if empty {
+        for k in 0..n {
+            if text.starts_with(words.word(k)) {
+                return Found { at: 0, which: k };
+            }
+        }
+    }
+    let mut hold = text.len();
+    let mut i = 0;
+    let long = alike && text.len() >= 2 * BLOCK;
+    while i < text.len() {
+        if long && text[i] != first {
+            let to = pass(text, i, first);
+            if to > i {
+                i = to;
+                continue;
+            }
+        }
+        let c = text[i];
+        if firsts[(c >> 6) as usize & 3].wrapping_shr(c as u32 & 63) & 1 != 0 {
+            let rest = &text[i..];
+            for k in 0..n {
+                let word = words.word(k);
+                if rest.starts_with(word) {
+                    return Found { at: i, which: k };
+                }
+                if hold == text.len() && word.starts_with(rest) {
+                    hold = i;
+                }
+            }
+        }
+        i += 1;
+    }
+    Found { at: hold.min(text.len()), which: NONE }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_reply_scan(text: &[u8], words: &[u8], spans: &[Span], out: &mut Found) {
+    *out = scan(text, &Listed { text: words, spans });
+}

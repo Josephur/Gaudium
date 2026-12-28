@@ -18,10 +18,10 @@
 //! numbers; rows that differ report numbers that differ by the change of the logits (scaled by
 //! `1 / T`) and nothing more.
 
-use std::collections::VecDeque;
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use crate::fp8::bf16_to_f32;
+use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::logit_row::Row;
 use crate::sampler::{row_support, DevSampleParams, F_GREEDY};
 use crate::verified;
@@ -118,6 +118,16 @@ impl LogprobTap {
             f.write(row);
         }
         row_logprobs_u16(row, dev, token, self.top)
+    }
+
+    /// The readout of `token` from its full FP32 logits row. If a BF16 row file (`--score-rows`)
+    /// is attached, the rounded BF16 row is still written to it.
+    pub fn read_row_f32(&self, row: &[f32], dev: &DevSampleParams, token: i32) -> TokenLogprob {
+        if let Some(f) = &self.rows {
+            let bf16: Vec<u16> = row.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+            f.write(&bf16);
+        }
+        row_logprobs_f32(row, dev, token, self.top)
     }
 
     pub fn push(&self, e: TokenLogprob) {
@@ -233,6 +243,105 @@ pub fn row_logprobs_u16(
         best.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         best.truncate(want as usize);
         out.top = best.into_iter().map(|(v, id)| (id as i32, scaled(v) - lse)).collect();
+    }
+    out
+}
+
+/// [`row_logprobs_u16`] over a full FP32 logits row.
+///
+/// For greedy rows (`F_GREEDY`), computes the exact `f64` temperature-1 softmax and top-k order
+/// directly from the FP32 scores (treating `-0.0` as `0.0` so ties break strictly by smaller token
+/// ID, matching on-card FP32 argmax). Sampled rows (`temperature > 0`) use the BF16 sampler
+/// distribution and therefore round once to BF16 and delegate to [`row_logprobs_u16`].
+// TODO(rusty-bends-overhaul): greedy FP32 logprobs exclude -inf/NaN, order top alternatives by
+// descending FP32 logit then ascending token ID, and preserve `lp_top_count`.
+pub fn row_logprobs_f32(
+    row: &[f32],
+    dev: &DevSampleParams,
+    token: i32,
+    top: u64,
+) -> TokenLogprob {
+    let mut out = TokenLogprob { token, logprob: f64::NEG_INFINITY, top: Vec::new() };
+    if row.is_empty() {
+        return out;
+    }
+    if (dev.i[3] & F_GREEDY) == 0 {
+        let bf16: Vec<u16> = row.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        return row_logprobs_u16(&bf16, dev, token, top);
+    }
+
+    #[derive(Clone, Copy)]
+    struct WorstFirst(f32, u32);
+    impl PartialEq for WorstFirst {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.to_bits() == other.0.to_bits() && self.1 == other.1
+        }
+    }
+    impl Eq for WorstFirst {}
+    impl PartialOrd for WorstFirst {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for WorstFirst {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            other.0.total_cmp(&self.0).then_with(|| self.1.cmp(&other.1))
+        }
+    }
+
+    let mut m = f32::NEG_INFINITY;
+    let mut support = 0u64;
+    for &raw in row {
+        if raw.is_nan() || raw == f32::NEG_INFINITY {
+            continue;
+        }
+        let v = if raw == 0.0 { 0.0 } else { raw };
+        support += 1;
+        if v > m {
+            m = v;
+        }
+    }
+    if support == 0 {
+        return out;
+    }
+
+    let want = verified::lp_top_count(top, support) as usize;
+    let mut heap = BinaryHeap::<WorstFirst>::with_capacity(want);
+    let mut sum = 0.0f64;
+    let m64 = m as f64;
+    for (id, &raw) in row.iter().enumerate() {
+        if raw.is_nan() || raw == f32::NEG_INFINITY {
+            continue;
+        }
+        let v = if raw == 0.0 { 0.0 } else { raw };
+        sum += (v as f64 - m64).exp();
+        if want > 0 {
+            let entry = WorstFirst(v, id as u32);
+            if heap.len() < want {
+                heap.push(entry);
+            } else if let Some(mut worst) = heap.peek_mut() {
+                if entry < *worst {
+                    *worst = entry;
+                }
+            }
+        }
+    }
+    let lse = sum.ln();
+    let own = usize::try_from(token)
+        .ok()
+        .and_then(|i| row.get(i))
+        .copied()
+        .filter(|v| !v.is_nan() && *v != f32::NEG_INFINITY);
+    if let Some(v) = own {
+        out.logprob = (v as f64 - m64) - lse;
+    }
+    if want > 0 {
+        let mut best = heap.into_vec();
+        best.sort_unstable();
+        out.top = best
+            .into_iter()
+            .map(|WorstFirst(v, id)| (id as i32, (v as f64 - m64) - lse))
+            .collect();
     }
     out
 }
@@ -613,6 +722,48 @@ mod tests {
         }
         assert_eq!(tap.rows.as_ref().unwrap().flush(), Ok(2));
         assert_eq!(std::fs::read(&path).unwrap(), rows.concat().iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn greedy_fp32_logprobs_preserve_near_ties_exact_ties_and_row_file_format() {
+        // Two scores that collapse to the same BF16 word (16.0) stay strictly ordered in FP32.
+        assert_eq!(f32_to_bf16_rne(16.00), f32_to_bf16_rne(16.04));
+        let row = [16.00f32, -2.0, 16.04, 14.5, 14.5, f32::NEG_INFINITY];
+        let dev = SampleParams::default().to_dev(row.len() as u64);
+        let r = row_logprobs_f32(&row, &dev, 2, 10);
+        assert_eq!(r.token, 2);
+        assert_eq!(r.top.iter().map(|t| t.0).collect::<Vec<_>>(), vec![2, 0, 3, 4, 1]);
+        assert!((r.logprob - r.top[0].1).abs() < 1e-12);
+        assert!(((r.top[0].1 - r.top[1].1) - (16.04f64 - 16.00f64)).abs() < 1e-6);
+        assert!((r.top[2].1 - r.top[3].1).abs() < 1e-12, "exact FP32 tie must match");
+        let mass: f64 = r.top.iter().map(|t| t.1.exp()).sum();
+        assert!((mass - 1.0).abs() < 1e-12);
+
+        // -0.0 and +0.0 tie with smaller token ID first.
+        let zeros = [-5.0f32, -0.0, 0.0];
+        let rz = row_logprobs_f32(&zeros, &SampleParams::default().to_dev(3), 1, 2);
+        assert_eq!(rz.top.iter().map(|t| t.0).collect::<Vec<_>>(), vec![1, 2]);
+        assert!((rz.top[0].1 - rz.top[1].1).abs() < 1e-12);
+
+        // Sampled row delegates to BF16 distribution.
+        let sampled_dev = SampleParams { temperature: 0.8, top_k: 3, seed: 7, ..SampleParams::default() }
+            .to_dev(row.len() as u64);
+        let bf16: Vec<u16> = row.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        assert_eq!(
+            row_logprobs_f32(&row, &sampled_dev, 0, 4),
+            row_logprobs_u16(&bf16, &sampled_dev, 0, 4),
+        );
+
+        // LogprobTap::read_row_f32 still writes BF16 rows to --score-rows while returning FP32 logprobs.
+        let path = std::env::temp_dir().join(format!("gaudium-rows-f32-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let tap = LogprobTap { rows: Some(RowFile::create(&path).unwrap()), ..LogprobTap::new(2) };
+        let got = tap.read_row_f32(&row[..5], &SampleParams::default().to_dev(5), 2);
+        assert_eq!(got, row_logprobs_f32(&row[..5], &SampleParams::default().to_dev(5), 2, 2));
+        assert_eq!(tap.rows.as_ref().unwrap().flush(), Ok(1));
+        let want_bytes: Vec<u8> = row[..5].iter().flat_map(|&v| f32_to_bf16_rne(v).to_le_bytes()).collect();
+        assert_eq!(std::fs::read(&path).unwrap(), want_bytes);
         std::fs::remove_file(&path).unwrap();
     }
 }

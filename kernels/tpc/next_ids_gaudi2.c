@@ -8,6 +8,19 @@ void main(tensor tokens, tensor a_in, tensor tokens_mtp, tensor drafts_rec, tens
     int5 c = {0, 0, 0, 0, 0}, ct = {0, 0, 0, 0, 0};
     const int K = get_dim_size(next_ids, 0) - 1;
     const int a = s_i32_ld_g(gen_addr(c, a_in));
+    if (K == 3) {
+        const int d2 = s_i32_ld_g(gen_addr(c, drafts_rec));
+        const int d3 = s_i32_ld_g(gen_addr((int5){0, 1, 0, 0, 0}, drafts_rec));
+        const int5 at = {0, a, 0, 0, 0};
+        const int root = s_i32_ld_g(gen_addr(at, tokens));
+        const int d1 = s_i32_ld_g(gen_addr(at, tokens_mtp));
+        __global__ int *out = (__global__ int *)gen_addr(c, next_ids);
+        s_i32_st_g_inc(&out, root);
+        s_i32_st_g_inc(&out, d1);
+        s_i32_st_g_inc(&out, d2);
+        s_i32_st_g_inc(&out, d3);
+        return;
+    }
     ct[1] = a;
     const int t0 = s_i32_ld_g(gen_addr(ct, tokens));
     const int d1 = s_i32_ld_g(gen_addr(ct, tokens_mtp));

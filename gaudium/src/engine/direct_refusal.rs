@@ -40,13 +40,20 @@ impl Session for DagSession {
     }
 }
 
+/// The two host-side code reservation refusals from SharedPool::peek_code.
+pub(crate) const CODE_WINDOW_REFUSALS: [&str; 2] = [
+    "shared HBM top pages occupied by active prepared DAGs",
+    "insufficient shared HBM for kernel code window",
+];
+
 /// The mark of a load that ended with `why`, if a program, its code or its tables found no room. The SDK
 /// says all of these while it plans, on the host. A program longer than the free pages reads as one of a
 /// bad length, and one with too many tiles can read as one of a bad completion.
 fn mark(why: &str) -> Option<&'static str> {
     let sdk = |errors: [PacketError; 2]| errors.iter().any(|e| why.contains(&e.to_string()));
     let full = sdk([PacketError::CommandSpace, PacketError::CompactTableSpace])
-        || ["completions exceed the limit of", "shared HBM top pages occupied by active prepared DAGs", "insufficient shared HBM for kernel code window"].iter().any(|t| why.contains(t))
+        || why.contains("completions exceed the limit of")
+        || CODE_WINDOW_REFUSALS.iter().any(|t| why.contains(t))
         || why.contains(direct_experts::routes::NO_WORDS)
         || is_no_room(why);
     if full {

@@ -8,8 +8,9 @@ use super::kernels::Bind;
 use super::plan::{prompt_layers, Layout, CHUNK, TILE};
 use super::program::{groups, units, Emit, Prog, Unit};
 use super::runtime::{Beside, Builder, Probe, Resident};
+use crate::engine::direct_load::WeightFiles;
 use crate::engine::direct_owner::Owner;
-use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::shared::lease::Lease;
 use g2cf_exec::arena::Span;
 use g2cf_exec::runtime::dag::PreparedDag;
 use crate::engine::gemma4::G4Dims;
@@ -279,10 +280,11 @@ pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Rep
     }
     adm.check_host([])?;
     crate::signals::register_direct()?;
+    let files = WeightFiles::open(&cfg.model_dir, [])?;
     let owner = Owner::open(&cfg.model_dir, 1, &adm.report, None)?;
-    let mut res = Resident::open(&adm.spec, &d, &cfg.model_dir, &cfg.kernels_dir, h6, adm.ctx, Beside { bytes: adm.beside_bytes(), fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone(), ..Default::default() }, &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
+    let mut res = Resident::open(&adm.spec, &d, &cfg.model_dir, &files, &cfg.kernels_dir, h6, adm.ctx, Beside { bytes: adm.beside_bytes(), fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone(), ..Default::default() }, &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
     println!("[g4-direct-check] loaded ctx {} cmd_pages {} free_pages {}", adm.ctx, res.pages.0, res.pages.1);
-    let ran = run(&mut res, &owner, cfg, &adm.spec, &d, &ids, rows, &layers, prompt, max_new, &adm.eos);
+    let ran = run(&mut res, &owner, (cfg, &files.model), &adm.spec, &d, &ids, rows, &layers, prompt, max_new, &adm.eos);
     let closed = res.close().map_err(|e| format!("close: {e}"));
     owner.live.set_phase("idle", "closed");
     ran.and(closed)
@@ -506,7 +508,7 @@ fn trace(res: &mut Resident, lease: &Lease, progs: &[(PreparedDag, Vec<String>)]
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, d: &G4Dims, ids: &[u32], rows: usize, layers: &[usize], prompt: &[i32], max_new: u64, eos: &[i32]) -> Reply<()> {
+fn run(res: &mut Resident, owner: &Owner, (cfg, store): (&EngineConfig, &SafetensorsStore), spec: &ModelSpec, d: &G4Dims, ids: &[u32], rows: usize, layers: &[usize], prompt: &[i32], max_new: u64, eos: &[i32]) -> Reply<()> {
     let lease = &owner.lease;
     let progs = res.probes(&cfg.kernels_dir, probes(layers)).map_err(|e| e.to_string())?;
     let measured = (|| -> Reply<Vec<(usize, Vec<Vec<f32>>, Vec<Vec<f32>>)>> {
@@ -537,8 +539,7 @@ fn run(res: &mut Resident, owner: &Owner, cfg: &EngineConfig, spec: &ModelSpec, 
         let _ = res.release(p);
     }
     let measured = measured?;
-    let store = SafetensorsStore::open(&cfg.model_dir).map_err(|e| e.to_string())?;
-    let w = Weights { store: &store, prefix: &spec.text_prefix };
+    let w = Weights { store, prefix: &spec.text_prefix };
     let x = embed(&w, d, ids)?;
     let mut failed = Vec::new();
     for (layer, tile, steps) in measured {

@@ -4,6 +4,7 @@
     tools/quality/bar.py run   --base <url> --model <id> --data <dir> --out <replies.jsonl> [--clients 16] [--sets gsm8k,...]
     tools/quality/bar.py grade <replies.jsonl> --data <dir> --out <grades.json>
     tools/quality/bar.py compare <BF16 grades.json> <other grades.json> ...
+    tools/quality/bar.py same  <replies.jsonl> <other replies.jsonl>
 
 `run` asks a server (temperature 0, thinking off unless --thinking, no prompt reuse) and appends every reply to the file; a
 second start goes on where the first one stopped. `grade` needs no server and no card. `compare` gives the share of the BF16
@@ -14,6 +15,7 @@ template counts several times: "published sets" (gsm8k, humaneval, mbpp: indepen
 Sets: gsm8k (the 1,319 test questions), humaneval (164), mbpp (427, the hand-checked ones): files of the publishers in
 --data, not kept here: gsm8k.jsonl, humaneval.jsonl, mbpp.json. Made here from fixed seeds: math, json, tool (tasks.py,
 --draws of each) and needle (a passkey in a long record, 48 depths).
+--every 10 asks a tenth of all, enough to compare replies (`same`) but not scores.
 
 Generated programs run in a sandbox: own user, process, mount and network name spaces, an empty root with /usr read-only,
 no network, limits on time, memory, files and processes. Where the kernel refuses one, `grade` stops.
@@ -39,7 +41,7 @@ SETS = ("gsm8k", "humaneval", "mbpp", "math", "json", "tool", "needle")
 CODE = " Return only the code in one Markdown code block, without tests or examples."
 
 
-def questions(data, sets, draws, needle_chars):
+def questions(data, sets, draws, needle_chars, needles=48, every=1):
     """[(name, prompt, tools, how to grade it)], the same for every run of the same arguments."""
     out = []
     read = lambda name: open(os.path.join(data, name), encoding="utf-8")
@@ -65,20 +67,25 @@ def questions(data, sets, draws, needle_chars):
         for draw in range(draws if kind in sets else 0):
             out += [(f"{name}.{draw}", ask, tools, how) for name, ask, how, tools in make(random.Random(seed + 100 * draw))]
     if "needle" in sets:
-        for i in range(48):
+        for i in range(needles):
             key = random.Random(9000 + i).randint(100000, 999999)
-            out.append((f"needle-{i}", needle_prompt(needle_text(needle_chars, (i + 0.5) / 48, key, 7000 + i)), None, ("digits", str(key))))
-    return out
+            out.append((f"needle-{i}", needle_prompt(needle_text(needle_chars, (i + 0.5) / needles, key, 7000 + i)), None, ("digits", str(key))))
+    return out[::every]
 
 
 # ------------------------------------------------------------------------------------------ asking
+def post_chat(base, body, timeout=1800):
+    req = urllib.request.Request(base.rstrip("/") + "/v1/chat/completions", json.dumps(body).encode(),
+                                 {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
 def ask(a, q):
     name, prompt, tools, _ = q
     body = {"model": a.model, "messages": [{"role": "user", "content": prompt}], "temperature": 0, "max_tokens": a.max_tokens, "cache_prompt": False,
             "chat_template_kwargs": {"enable_thinking": a.thinking, "current_date": a.date}} | ({"tools": tools} if tools else {})
-    req = urllib.request.Request(a.base.rstrip("/") + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=1800) as r:
-        got = json.load(r)
+    got = post_chat(a.base, body)
     c = got["choices"][0]
     m = c["message"]
     return {"name": name, "content": m.get("content") or "", "calls": [x["function"] for x in m.get("tool_calls") or []], "finish": c.get("finish_reason"),
@@ -86,7 +93,7 @@ def ask(a, q):
 
 
 def run(a):
-    todo = questions(a.data, a.sets, a.draws, a.needle_chars)
+    todo = questions(a.data, a.sets, a.draws, a.needle_chars, a.needles, a.every)
     done = set()
     if os.path.exists(a.out):
         with open(a.out, encoding="utf-8") as f:
@@ -198,7 +205,7 @@ def good(how, got):
 
 def grade(a):
     check_sandbox()
-    how = {q[0]: q[3] for q in questions(a.data, a.sets, a.draws, a.needle_chars)}
+    how = {q[0]: q[3] for q in questions(a.data, a.sets, a.draws, a.needle_chars, a.needles, a.every)}
     with open(a.replies, encoding="utf-8") as f:
         got = {r["name"]: r for r in map(json.loads, f)}
     if strange := got.keys() - how.keys():
@@ -261,6 +268,19 @@ def compare(a):
             print(f"| {name} | {len(k)} | {100 * b:.2f} % | {100 * o:.2f} % | {lost} | {gained} | {share} | {verdict(b, d, s)} |")
 
 
+def same(a):
+    """Whether two loads gave the same replies to the questions both were asked: for a drafter, lanes or a kept prompt."""
+    both = []
+    for path in (a.base, a.other):
+        with open(path, encoding="utf-8") as f:
+            both.append({r["name"]: (r["content"], r["calls"], r["finish"], r["tokens"]) for r in map(json.loads, f)})
+    names = [n for n in both[0] if n in both[1]]
+    other = [n for n in names if both[0][n] != both[1][n]]
+    print(f"{len(names) - len(other)} of {len(names)} replies are the same" + (f", others: {' '.join(other[:20])}" if other else ""))
+    if other or not names:
+        raise SystemExit(1)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     s = p.add_subparsers(dest="cmd", required=True)
@@ -271,6 +291,8 @@ def main():
         c.add_argument("--sets", type=lambda x: x.split(","), default=list(SETS))
         c.add_argument("--draws", type=int, default=8)
         c.add_argument("--needle-chars", type=int, default=30000)
+        c.add_argument("--needles", type=int, default=48, help="passkeys, at as many depths")
+        c.add_argument("--every", type=int, default=1, help="only every n-th question of the sets")
         if name == "grade":
             c.add_argument("replies")
         else:
@@ -283,10 +305,13 @@ def main():
     c = s.add_parser("compare")
     c.add_argument("base")
     c.add_argument("others", nargs="+")
+    c = s.add_parser("same")
+    c.add_argument("base")
+    c.add_argument("other")
     a = p.parse_args()
     if bad := set(getattr(a, "sets", [])) - set(SETS):
         raise SystemExit(f"bar: no set named {', '.join(sorted(bad))}")
-    {"run": run, "grade": grade, "compare": compare}[a.cmd](a)
+    {"run": run, "grade": grade, "compare": compare, "same": same}[a.cmd](a)
 
 
 if __name__ == "__main__":

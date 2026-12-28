@@ -97,8 +97,19 @@ pub(crate) struct Routes {
     /// Bytes [`Routes::released`] gave back, by their first one.
     free: BTreeMap<u64, u64>,
     /// By the routed descriptors of a program with one run of them: the plain ones there is room
-    /// for before and behind, and the first word of the room.
-    around: BTreeMap<u32, [u64; 3]>,
+    /// for before and behind, and the first word of the room. Each user has its own.
+    around: BTreeMap<(RouteUser, u32), [u64; 3]>,
+    user: RouteUser,
+}
+
+/// Whose programs [`Routes::around`] gives words to. A pass may write its words in one program and
+/// read them in later ones, so work that runs between the programs of a pass needs words of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RouteUser {
+    #[default]
+    Whole,
+    /// Steps let in between the programs of a prompt tile.
+    Between,
 }
 
 impl Routes {
@@ -177,14 +188,21 @@ impl Routes {
         self.storage.and_then(|s| s.subspan(at, bytes).ok())
     }
 
-    /// As [`Routes::table`], for a program with one run of routed descriptors: every program with
-    /// `routed` of them shares that run's words, however many plain ones are before and behind.
+    /// Gives the words of the programs that follow to `user`, and says who had them before.
+    pub(crate) fn hand_to(&mut self, user: RouteUser) -> RouteUser {
+        std::mem::replace(&mut self.user, user)
+    }
+
+    /// As [`Routes::table`], for a program with one run of routed descriptors: every program of the
+    /// same user with `routed` of them shares that run's words, however many plain ones are before
+    /// and behind.
     // TODO(rusty-bends-overhaul): the words before and behind the run are plain in every program
-    // that shares it, so none of them is ever written.
+    // that shares it, so none of them is ever written. Two users never share a word.
     pub(crate) fn around(&mut self, before: u32, routed: u32, behind: u32) -> Result<u64> {
         let line = CACHE_LINE / 4;
         let need = [before, behind].map(|n| u64::from(n).next_multiple_of(line));
-        let room = self.around.get(&routed).copied();
+        let key = (self.user, routed);
+        let room = self.around.get(&key).copied();
         if let Some([lead, tail, at]) = room {
             if lead >= need[0] && tail >= need[1] {
                 return Ok(at + 4 * (lead - u64::from(before)));
@@ -197,7 +215,7 @@ impl Routes {
         if end > self.storage.map_or(ROUTE_ARENA, |s| s.bytes()) {
             return Err(format!("{end} bytes of {NO_WORDS}").into());
         }
-        self.around.insert(routed, [lead, tail, self.taken]);
+        self.around.insert(key, [lead, tail, self.taken]);
         self.taken = end;
         self.around(before, routed, behind)
     }
@@ -288,6 +306,19 @@ mod tests {
         let words = ROUTE_ARENA as u32 / 4;
         assert!(r.table(vec![words, 1]).unwrap_err().to_string().contains(NO_WORDS));
         assert_eq!(r.table(vec![words]).unwrap(), 0);
+    }
+
+    #[test]
+    fn steps_inside_a_tile_have_words_of_their_own() {
+        let mut r = Routes::default();
+        let tile = r.around(100, 384, 50).unwrap();
+        assert_eq!(r.hand_to(RouteUser::Between), RouteUser::Whole);
+        let step = r.around(100, 384, 50).unwrap();
+        let bytes = 4 * (100 + 384 + 50);
+        assert!(step >= tile + bytes || tile >= step + bytes);
+        assert_eq!(r.around(100, 384, 50).unwrap(), step);
+        assert_eq!(r.hand_to(RouteUser::Whole), RouteUser::Between);
+        assert_eq!(r.around(100, 384, 50).unwrap(), tile);
     }
 
     #[test]

@@ -1,0 +1,14 @@
+[package]
+name = "gaudium-both"
+version = "0.0.3"
+edition = "2021"
+license = "MIT"
+description = "Which language runs a part that exists in Rust and in Rattle, and the way out after a panic. Below every other crate"
+
+[features]
+default = []
+rattle = []
+rattle-trial = ["rattle", "dep:gaudium-rattle", "gaudium-rattle/trial"]
+
+[dependencies]
+gaudium-rattle = { path = "../rattle", optional = true }

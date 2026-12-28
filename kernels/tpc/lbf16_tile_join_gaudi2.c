@@ -30,34 +30,39 @@ void main(tensor src, tensor dst, int main_w)
         return;
     }
 
-    const int col0 = v_start << 7;
-    int tile_off = (col0 / main_w) * main_w;
-    int tile_end = tile_off + main_w;
-    if (tile_end > N) {
-        tile_end = N;
-    }
-    int tile_w = tile_end - tile_off;
-    int in_col = col0 - tile_off;
-
-    for (int v = v_start; v < v_end; ++v) {
-        const int col = v << 7;
-        if (col >= tile_end) {
-            tile_off = tile_end;
-            tile_end = tile_off + main_w;
-            if (tile_end > N) {
-                tile_end = N;
+    // Intersect this box with one MME tile at a time. Both views are
+    // contiguous within each row of the intersection, including the tail.
+    const int width = main_w >> 7;
+    int tile = v_start == 0 ? 0 : (v_start / width) * width;
+    for (; tile < v_end; tile += width) {
+        const int stride = s_i32_min(width, n_vecs - tile);
+        const int begin = s_i32_max(tile, v_start);
+        const int end = s_i32_min(tile + stride, v_end);
+        int row = tile * M + (begin - tile) + r_start * stride;
+        // When a box spans fewer than four vectors, unroll across rows.
+        if (end - begin < 4) {
+            for (int v = begin; v < end; ++v) {
+                int source = row + v - begin;
+#pragma unroll 4
+                for (int r = r_start; r < r_end; ++r) {
+                    const bfloat128 val = v_bf16_ld_tnsr_b((int5){0, source, 0, 0, 0}, src);
+                    v_bf16_st_tnsr((int5){128 * v, r, 0, 0, 0}, dst, val);
+                    source += stride;
+                }
             }
-            tile_w = tile_end - tile_off;
-            in_col = 0;
+            continue;
         }
-        const int base_vec = (tile_off * M + in_col) >> 7;
-        const int stride_vec = tile_w >> 7;
-        int src_vec = base_vec + r_start * stride_vec;
         for (int r = r_start; r < r_end; ++r) {
-            const bfloat128 val = v_bf16_ld_tnsr_b(((int5){0, src_vec, 0, 0, 0}), src);
-            v_bf16_st_tnsr(((int5){col, r, 0, 0, 0}), dst, val);
-            src_vec += stride_vec;
+            int5 from = {0, row, 0, 0, 0};
+            int5 to = {128 * begin, r, 0, 0, 0};
+#pragma unroll 4
+            for (int v = begin; v < end; ++v) {
+                const bfloat128 val = v_bf16_ld_tnsr_b(from, src);
+                v_bf16_st_tnsr(to, dst, val);
+                from[1]++;
+                to[0] += 128;
+            }
+            row += stride;
         }
-        in_col += 128;
     }
 }

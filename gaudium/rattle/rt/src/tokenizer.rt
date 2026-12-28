@@ -1,0 +1,239 @@
+//! Proved `#![never_panics]` tokenizer core, split into focused submodules for the `text` layer:
+//! UTF-8 decoding and byte helpers (`mod.rt`), Unicode NFC (`nfc.rt`), character classes and
+//! pre-tokenization (`char_classes.rt`), BPE merge loops (`bpe.rt`), tiktoken rank-table parsing
+//! (`tiktoken.rt`), and Tekken v15 JSON scanning (`tekken.rt`).
+//!
+//! Every `extern "C"` entrypoint validates all arguments without `requires`. Every loop is
+//! iterative with bounded work and zero recursion. The caller owns all scratch and output memory.
+#![dialect(Rust)]
+
+mod bpe;
+mod char_classes;
+mod nfc;
+mod tekken;
+mod tiktoken;
+
+pub(super) const UTF8_VALID: u8 = 0;
+pub(super) const UTF8_INVALID: u8 = 1;
+pub(super) const UTF8_INCOMPLETE: u8 = 2;
+
+/// Decodes one UTF-8 step at `b[i..]`, matching Rust `std::str::from_utf8` maximal-subpart rules.
+/// Returns `(scalar_or_fffd, step_bytes, kind)`.
+#[inline(always)]
+pub(super) fn next_utf8(b: &[u8], i: usize) -> (u32, usize, u8) {
+    if i >= b.len() {
+        return (0xFFFD, 0, UTF8_INVALID);
+    }
+    let rem = b.len() - i;
+    let b0 = b[i];
+    if b0 < 0x80 {
+        return (b0 as u32, 1, UTF8_VALID);
+    }
+    if b0 < 0xC2 {
+        return (0xFFFD, 1, UTF8_INVALID);
+    }
+    if b0 <= 0xDF {
+        if rem < 2 {
+            return (0xFFFD, rem, UTF8_INCOMPLETE);
+        }
+        let b1 = b[i + 1];
+        if (b1 & 0xC0) == 0x80 {
+            let cp = (((b0 & 0x1F) as u32) << 6) | ((b1 & 0x3F) as u32);
+            return (cp, 2, UTF8_VALID);
+        }
+        return (0xFFFD, 1, UTF8_INVALID);
+    }
+    if b0 <= 0xEF {
+        if rem < 2 {
+            return (0xFFFD, rem, UTF8_INCOMPLETE);
+        }
+        let b1 = b[i + 1];
+        let b1_ok = if b0 == 0xE0 {
+            b1 >= 0xA0 && b1 <= 0xBF
+        } else if b0 == 0xED {
+            b1 >= 0x80 && b1 <= 0x9F
+        } else {
+            (b1 & 0xC0) == 0x80
+        };
+        if !b1_ok {
+            return (0xFFFD, 1, UTF8_INVALID);
+        }
+        if rem < 3 {
+            return (0xFFFD, rem, UTF8_INCOMPLETE);
+        }
+        let b2 = b[i + 2];
+        if (b2 & 0xC0) == 0x80 {
+            let cp = (((b0 & 0x0F) as u32) << 12) | (((b1 & 0x3F) as u32) << 6) | ((b2 & 0x3F) as u32);
+            return (cp, 3, UTF8_VALID);
+        }
+        return (0xFFFD, 2, UTF8_INVALID);
+    }
+    if b0 <= 0xF4 {
+        if rem < 2 {
+            return (0xFFFD, rem, UTF8_INCOMPLETE);
+        }
+        let b1 = b[i + 1];
+        let b1_ok = if b0 == 0xF0 {
+            b1 >= 0x90 && b1 <= 0xBF
+        } else if b0 == 0xF4 {
+            b1 >= 0x80 && b1 <= 0x8F
+        } else {
+            (b1 & 0xC0) == 0x80
+        };
+        if !b1_ok {
+            return (0xFFFD, 1, UTF8_INVALID);
+        }
+        if rem < 3 {
+            return (0xFFFD, rem, UTF8_INCOMPLETE);
+        }
+        let b2 = b[i + 2];
+        if (b2 & 0xC0) != 0x80 {
+            return (0xFFFD, 2, UTF8_INVALID);
+        }
+        if rem < 4 {
+            return (0xFFFD, rem, UTF8_INCOMPLETE);
+        }
+        let b3 = b[i + 3];
+        if (b3 & 0xC0) == 0x80 {
+            let cp = (((b0 & 0x07) as u32) << 18)
+                | (((b1 & 0x3F) as u32) << 12)
+                | (((b2 & 0x3F) as u32) << 6)
+                | ((b3 & 0x3F) as u32);
+            return (cp, 4, UTF8_VALID);
+        }
+        return (0xFFFD, 3, UTF8_INVALID);
+    }
+    (0xFFFD, 1, UTF8_INVALID)
+}
+
+#[inline(always)]
+pub(super) fn put_byte(out: &mut [u8], pos: usize, byte: u8) -> usize {
+    if pos < out.len() {
+        out[pos] = byte;
+    }
+    pos.saturating_add(1)
+}
+
+#[inline(always)]
+pub(super) fn encode_utf8_cp(cp: u32, out: &mut [u8], pos: usize) -> usize {
+    if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        return pos;
+    }
+    if cp < 0x80 {
+        put_byte(out, pos, cp as u8)
+    } else if cp < 0x800 {
+        let p = put_byte(out, pos, (0xC0 | (cp >> 6)) as u8);
+        put_byte(out, p, (0x80 | (cp & 0x3F)) as u8)
+    } else if cp < 0x10000 {
+        let p = put_byte(out, pos, (0xE0 | (cp >> 12)) as u8);
+        let p = put_byte(out, p, (0x80 | ((cp >> 6) & 0x3F)) as u8);
+        put_byte(out, p, (0x80 | (cp & 0x3F)) as u8)
+    } else {
+        let p = put_byte(out, pos, (0xF0 | (cp >> 18)) as u8);
+        let p = put_byte(out, p, (0x80 | ((cp >> 12) & 0x3F)) as u8);
+        let p = put_byte(out, p, (0x80 | ((cp >> 6) & 0x3F)) as u8);
+        put_byte(out, p, (0x80 | (cp & 0x3F)) as u8)
+    }
+}
+
+/// Longest prefix byte length of `b` ending on a complete UTF-8 sequence (valid or
+/// invalid-but-terminated), holding back only a trailing incomplete multi-byte prefix.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_utf8_complete_prefix(b: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] < 0x80 {
+            i += 1;
+            continue;
+        }
+        let (_, step, kind) = next_utf8(b, i);
+        if kind == UTF8_INCOMPLETE || step == 0 {
+            return i;
+        }
+        i = i.saturating_add(step);
+    }
+    b.len()
+}
+
+/// Exact `String::from_utf8_lossy` equivalent into `out`. Always returns the total UTF-8 byte
+/// length needed; if `result <= out.len()`, `out[..result]` holds the complete lossy UTF-8 text.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_utf8_lossy_decode(b: &[u8], out: &mut [u8]) -> usize {
+    let mut i = 0usize;
+    let mut w = 0usize;
+    while i < b.len() {
+        let b0 = b[i];
+        if b0 < 0x80 {
+            if w < out.len() {
+                while i < b.len() && w < out.len() {
+                    let c = b[i];
+                    if c >= 0x80 {
+                        break;
+                    }
+                    out[w] = c;
+                    w += 1;
+                    i += 1;
+                }
+            }
+            while i < b.len() && b[i] < 0x80 {
+                w = w.saturating_add(1);
+                i += 1;
+            }
+            continue;
+        }
+        let (_, step, kind) = next_utf8(b, i);
+        if step == 0 {
+            break;
+        }
+        if kind == UTF8_VALID {
+            if w <= out.len() && out.len() - w >= step && b.len() - i >= step {
+                if step == 2 {
+                    out[w] = b[i];
+                    out[w + 1] = b[i + 1];
+                } else if step == 3 {
+                    out[w] = b[i];
+                    out[w + 1] = b[i + 1];
+                    out[w + 2] = b[i + 2];
+                } else if step == 4 {
+                    out[w] = b[i];
+                    out[w + 1] = b[i + 1];
+                    out[w + 2] = b[i + 2];
+                    out[w + 3] = b[i + 3];
+                } else {
+                    out[w] = b[i];
+                }
+                w += step;
+            } else {
+                w = w.saturating_add(step);
+            }
+        } else if w <= out.len() && out.len() - w >= 3 {
+            out[w] = 0xEF;
+            out[w + 1] = 0xBF;
+            out[w + 2] = 0xBD;
+            w += 3;
+        } else {
+            w = w.saturating_add(3);
+        }
+        i = i.saturating_add(step);
+    }
+    w
+}
+
+/// Parses `<0xNN>` uppercase hex fallback byte tokens, returning `0..=255` or `-1`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_parse_hex_byte_token(s: &[u8]) -> i32 {
+    if s.len() != 6 || s[0] != b'<' || s[1] != b'0' || s[2] != b'x' || s[5] != b'>' {
+        return -1;
+    }
+    let hi = match s[3] {
+        b'0'..=b'9' => (s[3] - b'0') as i32,
+        b'A'..=b'F' => (s[3] - b'A' + 10) as i32,
+        _ => return -1,
+    };
+    let lo = match s[4] {
+        b'0'..=b'9' => (s[4] - b'0') as i32,
+        b'A'..=b'F' => (s[4] - b'A' + 10) as i32,
+        _ => return -1,
+    };
+    (hi << 4) | lo
+}

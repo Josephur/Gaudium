@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::qwen3::spec::dflash2::packer_dflash2 as tables;
+use crate::engine::shared::drafts::dflash2::packer_dflash2 as tables;
 use crate::engine::qwen4::direct::draft::Layout;
 use crate::engine::qwen4::tests::{drafter_cfg, spec_35b};
 use crate::safetensors::LazyRows;
@@ -129,6 +129,10 @@ fn bare(options: Options) -> Result<Checkpoint> {
     Checkpoint::with(drafter, &spec_35b(), options)
 }
 
+fn files(c: &Checkpoint) -> &SafetensorsStore {
+    c.drafter.store().unwrap()
+}
+
 fn slab(plan: &DraftPlan) -> Span {
     Arena::hbm(HBM, 8 << 30)
         .unwrap()
@@ -208,8 +212,7 @@ fn every_weight_of_the_slab_has_a_source_of_its_planned_size() {
                 continue;
             }
             let source = c
-                .sources()
-                .unwrap()
+                .sources(files(&c))
                 .source(&spec, name, dv.then_some(full.as_slice()))
                 .unwrap();
             assert_eq!(source.len() as u64, bytes, "{name}");
@@ -381,7 +384,7 @@ fn the_stream_fills_the_weights_where_the_plan_reads_them() {
     let mut end = slab.address();
     let mut seen = BTreeSet::new();
     let loaded = c
-        .stream(&p, &spec, None, slab, |name, part, bytes| {
+        .stream(files(&c), &p, &spec, None, slab, |name, part, bytes| {
             assert_eq!(part, bound.tensor(name).unwrap(), "{name}");
             assert_eq!(part.bytes(), bytes.len() as u64, "{name}");
             assert!(part.address() >= end && !part.overlaps(cleared), "{name}");
@@ -402,11 +405,33 @@ fn the_stream_fills_the_weights_where_the_plan_reads_them() {
 
     // A refused write stops the stream.
     let mut calls = 0;
-    let stopped = c.stream(&p, &spec, None, slab, |_, _, _| {
+    let stopped = c.stream(files(&c), &p, &spec, None, slab, |_, _, _| {
         calls += 1;
         Err("stop".into())
     });
     assert_eq!((stopped, calls), (Err("stop".into()), 1));
+}
+
+/// A serving engine keeps the plans of its drafter, so they must not keep the files.
+#[test]
+fn a_load_takes_the_files_and_the_settings_stay() {
+    let spec = spec_35b();
+    let (mut c, raw) = checkpoint(Options::direct().full_linear(), |_| {});
+    let settings = |c: &Checkpoint| (c.config().clone(), c.lmax(), c.draft_vocab(&spec), c.bound(0), c.plan(&spec, 4).unwrap().storage);
+    let before = settings(&c);
+    let p = c.plan(&spec, 4).unwrap();
+    let files = c.take_files().unwrap();
+    assert!(c.take_files().is_err(), "the files have one owner");
+    assert!(c.weight(&p, &spec, "D0_W_v", None).is_err(), "a plan without its files makes no weight");
+    let count = || raw.values().filter(|t| Arc::strong_count(t) > 1).count();
+    assert_eq!(count(), raw.len());
+    let loaded = c.stream(&files, &p, &spec, None, slab(&p), |_, _, _| Ok(())).unwrap();
+    assert_eq!(loaded.tensors, 94);
+    // (as behind a load that failed)
+    assert!(c.stream(&files, &p, &spec, None, slab(&p), |_, _, _| Err("stop".into())).is_err());
+    drop(files);
+    assert_eq!(count(), 0, "something still holds a tensor of the closed files");
+    assert!(settings(&c) == before);
 }
 
 #[test]
@@ -441,7 +466,7 @@ fn refuses_what_is_not_a_planned_finite_weight() {
     let short = slab.subspan(0, slab.bytes() - CACHE_LINE).unwrap();
     let unaligned = slab.subspan(2, slab.bytes() - 2).unwrap();
     for wrong in [short, unaligned, self::slab(&wide)] {
-        assert!(c.stream(&p, &spec, None, wrong, |_, _, _| Ok(())).is_err());
+        assert!(c.stream(files(&c), &p, &spec, None, wrong, |_, _, _| Ok(())).is_err());
         assert!(p.cleared(wrong).is_err());
     }
 
@@ -470,7 +495,7 @@ fn refuses_what_is_not_a_planned_finite_weight() {
         assert!(c.weight(&p, &spec, name, None).is_err(), "{name}");
     }
     assert!(c.weight(&p, &spec, "D0_W_v", None).is_ok());
-    let failed = c.stream(&p, &spec, None, slab, |_, _, _| Ok(()));
+    let failed = c.stream(files(&c), &p, &spec, None, slab, |_, _, _| Ok(()));
     assert!(failed.is_err());
 
     // Only rings have a context bound.
@@ -566,7 +591,7 @@ fn the_released_checkpoint_fills_the_slab() {
         let mut end = slab.address();
         let mut by_kind = BTreeMap::<&str, (usize, u64)>::new();
         let loaded = c
-            .stream(&p, &spec, Some(full), slab, |name, part, bytes| {
+            .stream(files(&c), &p, &spec, Some(full), slab, |name, part, bytes| {
                 assert!(part.address() >= end && slab.contains(part), "{name}");
                 assert_eq!(part.bytes(), bytes.len() as u64, "{name}");
                 end = part.address() + part.bytes();

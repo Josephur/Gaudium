@@ -1,0 +1,277 @@
+//! The markers of a JPEG file and its frame header, as `gaudium_pictures::image::decode::jpeg` reads them in Rust.
+#![dialect(Rust)]
+use super::{Span, NO_SPAN};
+
+/// The EXIF block of a JPEG file: what lies behind `Exif\0\0` in its first APP1 segment of that kind in front of
+/// the first scan.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_jpeg_exif(b: &[u8]) -> Span
+    ensures inside { result.at + result.len ≤ length b.now }
+{
+    let mut pos = 2usize;
+    loop {
+        // a marker: 0xFF, which fill bytes repeat, then the code
+        if pos >= b.len() || b[pos] != 0xFF {
+            return NO_SPAN;
+        }
+        while pos < b.len() && b.len() - pos > 1 && b[pos + 1] == 0xFF {
+            pos += 1;
+        }
+        if pos >= b.len() || b.len() - pos < 2 {
+            return NO_SPAN;
+        }
+        let code = b[pos + 1];
+        pos += 2;
+        match code {
+            0xD8 | 0x01 | 0xD0..=0xD7 => continue,
+            0xD9 | 0xDA => return NO_SPAN,
+            _ => {}
+        }
+        if b.len() - pos < 2 {
+            return NO_SPAN;
+        }
+        let len = u16::from_be_bytes([b[pos], b[pos + 1]]) as usize;
+        let step = if len < 2 { 2 } else { len };
+        if step > b.len() - pos {
+            return NO_SPAN;
+        }
+        if code == 0xE1 && step >= 8 && b[pos + 2..pos + step].starts_with(b"Exif\0\0") {
+            return Span { found: 1, at: pos + 8, len: step - 8 };
+        }
+        pos += step;
+    }
+}
+
+const JPEG_2000: u8 = 1;
+const JPEG_XL: u8 = 2;
+const JPEG_NOT: u8 = 3;
+const JPEG_NO_MARKER: u8 = 4;
+
+/// Whether a file begins as a JPEG file does, with a marker right behind the start of the image. 0: it does.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_jpeg_open(b: &[u8]) -> u8 {
+    if !b.starts_with(&[0xFF, 0xD8]) {
+        if b.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]) || b.starts_with(&[0, 0, 0, 0x0C, 0x6A, 0x50, 0x20, 0x20]) {
+            return JPEG_2000;
+        }
+        if b.starts_with(&[0xFF, 0x0A]) || b.starts_with(&[0, 0, 0, 0x0C, 0x4A, 0x58, 0x4C, 0x20]) {
+            return JPEG_XL;
+        }
+        return JPEG_NOT;
+    }
+    if b.len() > 2 && b[2] != 0xFF { JPEG_NO_MARKER } else { 0 }
+}
+
+/// A marker: its code and the place behind it. `found` 0: there is none.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JpegMarker {
+    found: u8,
+    code: u8,
+    after: usize,
+}
+
+/// The next marker at or behind `from`. Bytes that are not 0xFF, fill bytes and stuffed zeros are stepped over.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_jpeg_marker(b: &[u8], from: usize) -> JpegMarker
+    ensures inside { result.after ≤ length b.now }
+{
+    let mut pos = from;
+    loop {
+        while pos < b.len() && b[pos] != 0xFF {
+            pos += 1;
+        }
+        while pos < b.len() && b[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= b.len() {
+            return JpegMarker { found: 0, code: 0, after: 0 };
+        }
+        let code = b[pos];
+        pos += 1;
+        if code != 0 {
+            return JpegMarker { found: 1, code, after: pos };
+        }
+    }
+}
+
+const SEGMENT_CUT: u8 = 1;
+const SEGMENT_LENGTH: u8 = 2;
+
+/// The body `b[start..end]` of a marker segment, behind the two bytes of its length. The next marker is at `end`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JpegSegment {
+    code: u8,
+    start: usize,
+    end: usize,
+}
+
+#[inline(always)]
+fn segment_bad(code: u8) -> JpegSegment
+    ensures same { result.code ≡ code }
+{
+    JpegSegment { code, start: 0, end: 0 }
+}
+
+/// The segment whose length is at `pos`. `loose`: a length below 2 is read as a segment without a body, as for
+/// segments that are only stepped over. Else it is refused.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_jpeg_segment(b: &[u8], pos: usize, loose: bool) -> JpegSegment
+    ensures inside { result.code ≡ 0 → (result.start ≡ pos + 2) × (result.start ≤ result.end) × (result.end ≤ length b.now) }
+{
+    if pos > b.len() || b.len() - pos < 2 {
+        return segment_bad(SEGMENT_CUT);
+    }
+    let mut len = u16::from_be_bytes([b[pos], b[pos + 1]]) as usize;
+    if len < 2 {
+        if !loose {
+            return segment_bad(SEGMENT_LENGTH);
+        }
+        len = 2;
+    }
+    if len > b.len() - pos {
+        return segment_bad(SEGMENT_CUT);
+    }
+    JpegSegment { code: 0, start: pos + 2, end: pos + len }
+}
+
+const MAX_DIMENSION: usize = 65500;
+
+const FRAME_SHORT: u8 = 1;
+/// `a`: the bits of a sample.
+const FRAME_PRECISION: u8 = 2;
+const FRAME_ZERO: u8 = 3;
+/// Larger than `MAX_DIMENSION`: the width and the height are given.
+const FRAME_LARGE: u8 = 4;
+/// `a`: the components.
+const FRAME_COMPONENTS: u8 = 5;
+const FRAME_LENGTH: u8 = 6;
+const FRAME_SAMPLING: u8 = 7;
+const FRAME_UNEVEN: u8 = 8;
+
+/// A component of a frame: how it is sampled and how many blocks it has.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JpegComponent {
+    id: u8,
+    h: u8,
+    v: u8,
+    /// Its quantization table.
+    tq: u8,
+    /// Pixels for each of its samples, across and down.
+    h_expand: usize,
+    v_expand: usize,
+    /// The columns and rows of samples that carry the image, and the blocks that cover them.
+    data_w: usize,
+    data_h: usize,
+    blocks_w: usize,
+    blocks_h: usize,
+    /// Blocks in a row and in a column when it is padded to whole MCUs.
+    mcu_blocks_w: usize,
+    mcu_blocks_h: usize,
+}
+
+const NO_COMPONENT: JpegComponent = JpegComponent {
+    id: 0, h: 1, v: 1, tq: 0, h_expand: 1, v_expand: 1, data_w: 0, data_h: 0, blocks_w: 0, blocks_h: 0, mcu_blocks_w: 0, mcu_blocks_h: 0,
+};
+
+/// What a frame header says: the size of the image, its MCUs and its `count` components.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JpegFrame {
+    code: u8,
+    a: u8,
+    count: u8,
+    width: usize,
+    height: usize,
+    mcus_x: usize,
+    mcus_y: usize,
+    components: [JpegComponent; 4],
+}
+
+#[inline(always)]
+fn frame_bad(code: u8, a: u8, width: usize, height: usize) -> JpegFrame
+    ensures same { result.code ≡ code }
+{
+    JpegFrame { code, a, count: 0, width, height, mcus_x: 0, mcus_y: 0, components: [NO_COMPONENT; 4] }
+}
+
+/// `n` of `each` in a row, rounded up. `each` is 1 to 32.
+#[inline(always)]
+fn groups(n: usize, each: usize) -> usize
+    ensures small { result ≤ n }
+{
+    if each == 0 { n } else { n / each + if n % each != 0 { 1 } else { 0 } }
+}
+
+/// The body of a frame header: 8 bits a sample, 1, 3 or 4 components, each sampled 1 to 4 times across and down by a
+/// factor that divides the largest.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_jpeg_frame(body: &[u8]) -> JpegFrame
+    ensures sized {
+        result.code ≡ 0 → (0 < result.width) × (result.width ≤ 65500) × (0 < result.height) × (result.height ≤ 65500) × (0 < result.count) × (result.count ≤ 4)
+          × (result.mcus_x ≤ result.width) × (result.mcus_y ≤ result.height)
+    }
+{
+    if body.len() < 6 {
+        return frame_bad(FRAME_SHORT, 0, 0, 0);
+    }
+    let precision = body[0];
+    let height = u16::from_be_bytes([body[1], body[2]]) as usize;
+    let width = u16::from_be_bytes([body[3], body[4]]) as usize;
+    let count = body[5];
+    if precision != 8 {
+        return frame_bad(FRAME_PRECISION, precision, 0, 0);
+    }
+    if width == 0 || height == 0 {
+        return frame_bad(FRAME_ZERO, 0, 0, 0);
+    }
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return frame_bad(FRAME_LARGE, 0, width, height);
+    }
+    if !matches!(count, 1 | 3 | 4) {
+        return frame_bad(FRAME_COMPONENTS, count, 0, 0);
+    }
+    let n = count as usize;
+    if body.len() != 6 + 3 * n {
+        return frame_bad(FRAME_LENGTH, 0, 0, 0);
+    }
+    let mut components = [NO_COMPONENT; 4];
+    let (mut h_max, mut v_max) = (1usize, 1usize);
+    let mut i = 0usize;
+    while i < n && i < 4 && body.len() - 6 >= 3 * i + 3 {
+        let (id, sampling, tq) = (body[6 + 3 * i], body[7 + 3 * i], body[8 + 3 * i]);
+        let (h, v) = (sampling >> 4, sampling & 15);
+        if h < 1 || h > 4 || v < 1 || v > 4 {
+            return frame_bad(FRAME_SAMPLING, 0, 0, 0);
+        }
+        components[i] = JpegComponent { id, h, v, tq, ..NO_COMPONENT };
+        if h as usize > h_max {
+            h_max = h as usize;
+        }
+        if v as usize > v_max {
+            v_max = v as usize;
+        }
+        i += 1;
+    }
+    if h_max > 4 || v_max > 4 {
+        return frame_bad(FRAME_SAMPLING, 0, 0, 0);
+    }
+    let (mcus_x, mcus_y) = (groups(width, 8 * h_max), groups(height, 8 * v_max));
+    let mut i = 0usize;
+    while i < n && i < 4 {
+        let c = components[i];
+        let (h, v) = (c.h as usize, c.v as usize);
+        if h == 0 || v == 0 || h > 4 || v > 4 || h_max % h != 0 || v_max % v != 0 {
+            return frame_bad(FRAME_UNEVEN, 0, 0, 0);
+        }
+        let (data_w, data_h) = (groups(width * h, h_max), groups(height * v, v_max));
+        components[i] = JpegComponent {
+            h_expand: h_max / h, v_expand: v_max / v, data_w, data_h, blocks_w: groups(data_w, 8), blocks_h: groups(data_h, 8), mcu_blocks_w: mcus_x * h,
+            mcu_blocks_h: mcus_y * v, ..c
+        };
+        i += 1;
+    }
+    JpegFrame { code: 0, a: 0, count, width, height, mcus_x, mcus_y, components }
+}

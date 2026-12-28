@@ -26,6 +26,15 @@
     _a = _a + v_f32_shuffle_b(_a, P2, 0, _a); _a = _a + v_f32_shuffle_b(_a, P1, 0, _a); _a; })
 static inline uchar256 xor_pat(uchar256 l16, int s) { uchar256 src = l16 ^ (unsigned char)s; return ((src & 7) | ((src >> 3) << 5)) | 0x80; }
 
+static inline bfloat128 normalize_block(tensor x, tensor w, int5 c, float64 scale)
+{
+    const int5 wc = {c[0], 0, 0, 0, 0};
+    const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
+    const float128 b = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, w));
+    const float128 y = v_f32_mul_x2_b(a, scale, scale);
+    return v_convert_f32_to_bf16_all_b(v_f32_mul_x2_b(y, b.v1, b.v2));
+}
+
 #ifdef FP8
 #define TO_FP8(p_, q_) ({ bfloat256 _b; _b.v1 = (p_); _b.v2 = (q_); convert_bfloat256_to_minifloat256(_b, SW_LINEAR | SW_RHNE | SW_CLIP_FP); })
 void main(tensor x, tensor w, tensor sc, tensor y, int eps_bits, int cidx)
@@ -54,35 +63,65 @@ void main(tensor x, tensor w, tensor y, int eps_bits)
 #endif
     for (int p = idx[0]; p < idx[0] + isz[0]; ++p) {
         int5 c = {0, p, 0, 0, 0};
-        // the sum of squares: two accumulators (the even and the odd channels of each block), block after block from channel 0
-        // (four blocks' loads in flight per iteration: the kernel is bound by the load latency. The order of the additions is the
-        // plain loop's, block after block, so the unrolled and the tail iterations give one result.)
-        float64 a1 = 0.f, a2 = 0.f; int k = 0;
-        for (; k + 512 <= N; k += 512) {
-            c[0] = k; const bfloat128 x0 = v_bf16_ld_tnsr_b(c, x); c[0] = k + 128; const bfloat128 x1 = v_bf16_ld_tnsr_b(c, x);
-            c[0] = k + 256; const bfloat128 x2 = v_bf16_ld_tnsr_b(c, x); c[0] = k + 384; const bfloat128 x3 = v_bf16_ld_tnsr_b(c, x);
-            const float128 f0 = v_convert_bf16_to_f32_all_b(x0), f1 = v_convert_bf16_to_f32_all_b(x1), f2 = v_convert_bf16_to_f32_all_b(x2), f3 = v_convert_bf16_to_f32_all_b(x3);
-            a1 = a1 + f0.v1 * f0.v1; a2 = a2 + f0.v2 * f0.v2; a1 = a1 + f1.v1 * f1.v1; a2 = a2 + f1.v2 * f1.v2;
-            a1 = a1 + f2.v1 * f2.v1; a2 = a2 + f2.v2 * f2.v2; a1 = a1 + f3.v1 * f3.v1; a2 = a2 + f3.v2 * f3.v2; }
-        for (; k < N; k += 128) { c[0] = k; const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x)); a1 = a1 + a.v1 * a.v1; a2 = a2 + a.v2 * a.v2; }
+        // Keep the even and odd sums independent and ordered across blocks.
+        float128 acc;
+        acc.v1 = 0.f;
+        acc.v2 = 0.f;
+#pragma unroll 8
+        for (int i = 0; i < N / 128; ++i) {
+            c[0] = 128 * i;
+            const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x));
+            const float128 sq = v_f32_mul_x2_b(a, a.v1, a.v2);
+            acc = v_f32_add_x2_b(acc, sq.v1, sq.v2);
+        }
+        const float64 s0 = v_rsqrt_f32(REDUCE64(acc.v1 + acc.v2, P8, P4, P2, P1) * invc + eps);
 #ifdef FP8
-        const float64 s = v_rsqrt_f32(REDUCE64(a1 + a2, P8, P4, P2, P1) * invc + eps) * cs;
+        const float64 s = s0 * cs;
+        const int step = 256;
 #else
-        const float64 s = v_rsqrt_f32(REDUCE64(a1 + a2, P8, P4, P2, P1) * invc + eps);
+        const float64 s = s0;
+        const int step = 128;
 #endif
-        int5 wc = {0, 0, 0, 0, 0};
-        for (k = 0; k + 256 <= N; k += 256) {
-            c[0] = k; wc[0] = k; const bfloat128 x0 = v_bf16_ld_tnsr_b(c, x), w0 = v_bf16_ld_tnsr_b(wc, w);
-            c[0] = k + 128; wc[0] = k + 128; const bfloat128 x1 = v_bf16_ld_tnsr_b(c, x), w1 = v_bf16_ld_tnsr_b(wc, w);
-            const float128 f0 = v_convert_bf16_to_f32_all_b(x0), g0 = v_convert_bf16_to_f32_all_b(w0), f1 = v_convert_bf16_to_f32_all_b(x1), g1 = v_convert_bf16_to_f32_all_b(w1);
-            float128 o0, o1; o0.v1 = f0.v1 * s * g0.v1; o0.v2 = f0.v2 * s * g0.v2; o1.v1 = f1.v1 * s * g1.v1; o1.v2 = f1.v2 * s * g1.v2;
+        const int stop = N / step;
+        int i = 0;
+        for (; i + 8 <= stop; i += 8) {
+            bfloat128 lo[8];
 #ifdef FP8
-            c[0] = k; v_f8_st_tnsr(c, y, TO_FP8(v_convert_f32_to_bf16_all_b(o0), v_convert_f32_to_bf16_all_b(o1))); }
+            bfloat128 hi[8];
+#endif
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                c[0] = (i + j) * step;
+                lo[j] = normalize_block(x, w, c, s);
+#ifdef FP8
+                c[0] += 128;
+                hi[j] = normalize_block(x, w, c, s);
+#endif
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                c[0] = (i + j) * step;
+#ifdef FP8
+                v_f8_st_tnsr(c, y, TO_FP8(lo[j], hi[j]));
 #else
-            c[0] = k; v_bf16_st_tnsr(c, y, CLIP_TO_BF16(y, v_convert_f32_to_bf16_all_b(o0))); c[0] = k + 128; v_bf16_st_tnsr(c, y, CLIP_TO_BF16(y, v_convert_f32_to_bf16_all_b(o1))); }
-        for (; k < N; k += 128) { c[0] = k; wc[0] = k; const float128 a = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, x)), g = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(wc, w));
-            float128 oo; oo.v1 = a.v1 * s * g.v1; oo.v2 = a.v2 * s * g.v2;
-            v_bf16_st_tnsr(c, y, CLIP_TO_BF16(y, v_convert_f32_to_bf16_all_b(oo))); }
+                v_bf16_st_tnsr(c, y, CLIP_TO_BF16(y, lo[j]));
+#endif
+            }
+        }
+        for (; i < stop; ++i) {
+            c[0] = i * step;
+            const bfloat128 lo = normalize_block(x, w, c, s);
+#ifdef FP8
+            int5 hi = c;
+            hi[0] += 128;
+            const bfloat128 upper = normalize_block(x, w, hi, s);
+            v_f8_st_tnsr(c, y, TO_FP8(lo, upper));
+#else
+            v_bf16_st_tnsr(c, y, CLIP_TO_BF16(y, lo));
+#endif
+        }
+#ifdef PADDED
+        int k = N;
 #endif
 #ifdef FP8
         const minifloat256 zero = 0;

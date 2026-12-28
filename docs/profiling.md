@@ -1,8 +1,8 @@
 # Built-in profiling: the live record's `profile` block
 
-The engine writes a live-stats record while it serves (`gaudium/src/live_report.rs`; the record's
+The engine writes a live-stats record while it serves (`gaudium/card/src/live_report.rs`; the record's
 fields and the card-sharing side are in [card-sharing.md](card-sharing.md)). Its optional
-`profile` object is the level-0 profiler of `gaudium/src/live_profile.rs`, always on. It has two
+`profile` object is the level-0 profiler of `gaudium/card/src/live_profile.rs`, always on. It has two
 parts, a decode window and the current request's prefill entry. GB are 1e9 bytes. `peak_gbps` is
 the Gaudi 2 HBM2E specification, 2450 GB/s (vendor white paper and architecture page, tier B),
 and is only a scale.
@@ -35,8 +35,12 @@ What the numbers rest on depends on the engine, and the block names it:
   `live_profile::part`, on the thread that runs its card.
 - `hbm` covers the newest window of about a second (the first one 0.1 s), all traffic of the card in it.
   `gb_per_step` is `null` for a window that also read prompt rows.
+- A model on several cards adds `cards` and the rate of each (`card_gbps`) to `hbm`. `gbps`, `gb_per_step`
+  and `peak_gbps` are then sums over the cards, and nothing is shown until every card has a window. Each
+  card's worker counts and sends its windows with its answers (`engine/multi_card/telemetry.rs`); the split
+  is the one of the process that runs the requests, whose `verify` includes the way between the cards.
 - During a reply the block describes about the last second, and the one after its end the whole reply.
-- The count comes from two of the card's twelve memory controllers, times six (`gaudium/src/card_meter.rs`).
+- The count comes from two of the card's twelve memory controllers, times six (`gaudium/base/src/card_meter.rs`).
   The controllers share the traffic evenly: with replies of Qwen3.8, Gemma E4B, Glimmer and Qwen4 any two of
   them gave the bytes of all twelve within 1.3 % in every 0.2 s, and the two that are read within 0.5 %.
   Copies of known size between host and card were counted within 0.1 % (all measured on the card, tier A).

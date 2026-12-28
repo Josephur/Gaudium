@@ -15,9 +15,9 @@ use g2cf_exec::{
 /// The kernels for rows of BF16, FP8 and F32 values: a call may read only what was written in its format.
 pub(super) const FILES: [&str; 3] = ["direct_rows_zero_gaudi2.o", "direct_rows_zero_fp8_gaudi2.o", "direct_rows_zero_f32_gaudi2.o"];
 const TEXTS: [[u8; 48]; 3] = [
-    abi::pin("04c8b34351d2ddeae02fd5fe7be42789308dd91305ae3df43bc03134feb3be94803cf0e01916086f9823cd8d76b2745d"),
-    abi::pin("39df2a6058728c252ef698532443e1f1c882f8ce9a102fe46e2f89b34ee2d0e08ee6038beb8102093262d0b2f5dd1dbf"),
-    abi::pin("33583a6bd04dbd7ac554f6c085c9aa740b10c7dc2220e8eaeaf03c9e9ede0e42a26010e1c41fd0e212c5a3bb231db405"),
+    abi::pin("baf1ca54260f25203b5ffc7cb7b3087d45f76feec7c2d9556dcad85b433d8f5efd3bc1de286d02f3495a085c04f3e172"),
+    abi::pin("f6ecd986dc66f726ee04a42b54ac39796ce42e3c1714a511afae6dba25729c13177d793a8e05b339afcc46276058e2a9"),
+    abi::pin("fec7d8f792f87c1801a4f28e3081969ae9f958c419c796a2866b0d398441f13380c2e2e9880d9dcd0321404135f31a6b"),
 ];
 const OPS: [&[Operand]; 3] = [&[Output(Bf16)], &[Output(Fp8_143)], &[Output(F32)]];
 /// Bytes of a row the kernels see: a row of the residual streams is four of them.

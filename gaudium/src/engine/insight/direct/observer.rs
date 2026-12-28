@@ -632,6 +632,7 @@ struct Did {
 #[derive(Default)]
 struct Run {
     id: Arc<str>,
+    job: Option<u64>,
     /// Of several lanes: which one it is on, and how many there are.
     lane: Option<[usize; 2]>,
     prompt: usize,
@@ -660,6 +661,7 @@ impl Run {
         }
         let step = Step {
             run: self.id.clone(),
+            job: self.job,
             lane: self.lane,
             step: self.step,
             prompt: self.prompt,
@@ -706,6 +708,10 @@ impl Observer {
             gather: None,
             run: Run::default(),
         })
+    }
+
+    pub(super) fn set_job(&mut self, job: Option<u64>) {
+        self.run.job = job;
     }
 
     pub(crate) fn begin(&mut self, prompt: usize) {

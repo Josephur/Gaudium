@@ -1,0 +1,309 @@
+//! Per-section validators for NemoChonk `params.json` (GDP, DSA, MoE, residual, quantization,
+//! vision encoder, and MTP drafter).
+#![dialect(Rust)]
+
+use super::fields::*;
+use super::{NcDsa, NcErr, NcGdp, NcMoe, NcMtp, NcQuant, NcVision, NcWideResidual};
+use crate::json::{Tree, FALSE, NOWHERE, STR, TEXT, TRUE};
+
+pub(super) fn parse_nc_gdp(t: &Tree, obj: usize) -> Result<NcGdp, NcErr> {
+    let mut s = [NOWHERE; 8];
+    scan_object(t, obj, CTX_GDP, GDP_KEYS, &mut s)?;
+    let n_qk_heads = nc_req_pos_u64(t, &s, 0, CTX_GDP)?;
+    let n_v_heads = nc_req_pos_u64(t, &s, 1, CTX_GDP)?;
+    if n_qk_heads != n_v_heads {
+        let mut e = nc_err(NC_ERR_GDP_HEADS, CTX_GDP, 0);
+        e.a = n_qk_heads; e.b = n_v_heads;
+        return Err(e);
+    }
+    let qk_head_dim = nc_req_pos_u64(t, &s, 2, CTX_GDP)?;
+    let v_head_dim = nc_req_pos_u64(t, &s, 3, CTX_GDP)?;
+    let conv_kernel_size = nc_req_pos_u64(t, &s, 4, CTX_GDP)?;
+    if conv_kernel_size < 2 {
+        let mut e = nc_err(NC_ERR_GDP_CONV, CTX_GDP, 4);
+        e.a = conv_kernel_size;
+        return Err(e);
+    }
+    nc_expect_eq_str(t, &s, 5, b"mamba2", EXP_MAMBA2, CTX_GDP)?;
+    let num_householder = nc_req_pos_u64(t, &s, 7, CTX_GDP)?;
+    let decay_at = s[6];
+    if decay_at == NOWHERE {
+        return Err(nc_err(NC_ERR_MISSING_KEY_WORD, CTX_GDP, 6));
+    }
+    let mut ds = [NOWHERE; 2];
+    scan_object(t, decay_at, CTX_GDP_DECAY, GDP_DECAY_KEYS, &mut ds)?;
+    nc_expect_eq_str(t, &ds, 0, b"softplus", EXP_SOFTPLUS, CTX_GDP_DECAY)?;
+    let lb_at = ds[1];
+    let (has_decay_lower_bound, decay_lower_bound) = if lb_at == NOWHERE || t.kind(lb_at) == NULL {
+        (false, 0.0)
+    } else {
+        let Some(x) = t.float(lb_at) else { return Err(nc_err(NC_ERR_GDP_DECAY_TYPE, CTX_GDP_DECAY, 1)); };
+        if !is_finite_f64(x) || x > 0.0 {
+            let mut e = nc_err(NC_ERR_GDP_DECAY_RANGE, CTX_GDP_DECAY, 1);
+            e.f = x;
+            return Err(e);
+        }
+        (true, x)
+    };
+    Ok(NcGdp { n_qk_heads, n_v_heads, qk_head_dim, v_head_dim, conv_kernel_size, num_householder, has_decay_lower_bound, decay_lower_bound })
+}
+
+pub(super) fn parse_nc_dsa(
+    t: &Tree, obj: usize, expected_len: Option<usize>, ctx: u8,
+    sharing_out: &mut [u8], n_sharing: &mut usize,
+) -> Result<NcDsa, NcErr> {
+    let mut s = [NOWHERE; 10];
+    scan_object(t, obj, ctx, DSA_KEYS, &mut s)?;
+    let topk = nc_req_pos_u64(t, &s, 0, ctx)?;
+    let n_heads = nc_req_pos_u64(t, &s, 1, ctx)?;
+    let head_dim = nc_req_pos_u64(t, &s, 2, ctx)?;
+    if head_dim % FP8_CACHE_GROUP_SIZE != 0 {
+        let mut e = nc_err(NC_ERR_HEAD_DIM_MOD, ctx, 2);
+        e.a = head_dim;
+        return Err(e);
+    }
+    nc_expect_eq_u64(t, &s, 3, 0, ctx)?;
+    nc_expect_eq_bool(t, &s, 4, true, ctx)?;
+    nc_expect_eq_bool(t, &s, 5, false, ctx)?;
+    let norm_eps = nc_req_pos_f64(t, &s, 6, ctx)?;
+    let fp8_indexer = nc_req_bool(t, &s, 8, ctx)?;
+    let fp8_kv_cache = nc_req_bool(t, &s, 9, ctx)?;
+    let sh_at = s[7];
+    let has_sharing = if sh_at == NOWHERE || t.kind(sh_at) == NULL {
+        false
+    } else {
+        if !matches!(t.kind(sh_at), STR | TEXT) {
+            return Err(nc_err(NC_ERR_DSA_SHARING_TYPE, ctx, 7));
+        }
+        let sh_node = t.node(sh_at);
+        let bytes = t.bytes(sh_node);
+        let text = match std::str::from_utf8(bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                let mut e = nc_err(NC_ERR_DSA_SHARING_MODE, ctx, 7);
+                e.node = sh_node; e.a = 0; e.b = bytes.len() as u64;
+                return Err(e);
+            }
+        };
+        let mut count = 0usize;
+        let mut start = 0usize;
+        loop {
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b',' {
+                end = end.saturating_add(1);
+            }
+            let raw = match text.get(start..end) { Some(v) => v, None => "" };
+            let mode = match raw.trim().as_bytes() {
+                b"off" => DSA_OFF,
+                b"full" => DSA_FULL,
+                b"shared" => DSA_SHARED,
+                _ => {
+                    let mut e = nc_err(NC_ERR_DSA_SHARING_MODE, ctx, 7);
+                    e.node = sh_node; e.a = start as u64; e.b = end.saturating_sub(start) as u64;
+                    return Err(e);
+                }
+            };
+            if count < sharing_out.len() {
+                sharing_out[count] = mode;
+            }
+            count = count.saturating_add(1);
+            if end >= bytes.len() { break; }
+            start = end.saturating_add(1);
+        }
+        if let Some(exp) = expected_len {
+            if count != exp {
+                let mut e = nc_err(NC_ERR_DSA_SHARING_LEN, ctx, 7);
+                e.a = count as u64; e.b = exp as u64;
+                return Err(e);
+            }
+            *n_sharing = count;
+        }
+        true
+    };
+    Ok(NcDsa { topk, n_heads, head_dim, norm_eps, fp8_indexer, fp8_kv_cache, has_sharing })
+}
+
+pub(super) fn parse_nc_moe(t: &Tree, obj: usize) -> Result<NcMoe, NcErr> {
+    let mut s = [NOWHERE; 18];
+    scan_object(t, obj, CTX_MOE, MOE_KEYS, &mut s)?;
+    if s[0] != NOWHERE { let _ = nc_req_pos_u64(t, &s, 0, CTX_MOE)?; }
+    if s[1] != NOWHERE { let _ = nc_req_pos_u64(t, &s, 1, CTX_MOE)?; }
+    nc_expect_eq_u64(t, &s, 2, 1, CTX_MOE)?;
+    nc_expect_eq_u64(t, &s, 3, 0, CTX_MOE)?;
+    let num_experts = nc_req_pos_u64(t, &s, 4, CTX_MOE)?;
+    let num_experts_per_tok = nc_req_pos_u64(t, &s, 5, CTX_MOE)?;
+    if num_experts_per_tok > num_experts {
+        let mut e = nc_err(NC_ERR_MOE_TOPK, CTX_MOE, 5);
+        e.a = num_experts_per_tok; e.b = num_experts;
+        return Err(e);
+    }
+    nc_expect_eq_u64(t, &s, 6, 1, CTX_MOE)?;
+    nc_expect_eq_u64(t, &s, 7, 1, CTX_MOE)?;
+    let routed_scale = nc_req_pos_f64(t, &s, 8, CTX_MOE)?;
+    let expert_hidden_dim = nc_req_pos_u64(t, &s, 9, CTX_MOE)?;
+    let num_shared_experts = nc_req_pos_u64(t, &s, 10, CTX_MOE)?;
+    let expert_latent_dim = nc_req_pos_u64(t, &s, 11, CTX_MOE)?;
+    if expert_latent_dim % MXFP4_BLOCK_SIZE != 0 {
+        let mut e = nc_err(NC_ERR_MOE_LATENT_MOD, CTX_MOE, 11);
+        e.a = expert_latent_dim;
+        return Err(e);
+    }
+    if expert_hidden_dim % MXFP4_BLOCK_SIZE != 0 {
+        let mut e = nc_err(NC_ERR_MOE_HIDDEN_MOD, CTX_MOE, 9);
+        e.a = expert_hidden_dim;
+        return Err(e);
+    }
+    nc_expect_eq_bool(t, &s, 12, true, CTX_MOE)?;
+    nc_expect_eq_bool(t, &s, 13, true, CTX_MOE)?;
+    nc_expect_eq_str(t, &s, 14, b"mxfp4", EXP_MXFP4, CTX_MOE)?;
+    nc_expect_eq_str(t, &s, 15, b"NORMALIZED_SIGMOID", EXP_NORM_SIGMOID, CTX_MOE)?;
+    nc_expect_eq_bool(t, &s, 16, true, CTX_MOE)?;
+    let rbs = nc_req_str(t, &s, 17, CTX_MOE)?;
+    let router_bias_space = match t.bytes(rbs) {
+        b"score" => BIAS_SCORE,
+        b"logit" => BIAS_LOGIT,
+        _ => { let mut e = nc_err(NC_ERR_MOE_BIAS_SPACE, CTX_MOE, 17); e.node = rbs; return Err(e); }
+    };
+    Ok(NcMoe { num_experts, num_experts_per_tok, num_shared_experts, expert_hidden_dim, expert_latent_dim, routed_scale, router_bias_space })
+}
+
+pub(super) fn parse_nc_residual(t: &Tree, obj: usize) -> Result<NcWideResidual, NcErr> {
+    let mut s = [NOWHERE; 2];
+    scan_object(t, obj, CTX_RESIDUAL, RESIDUAL_KEYS, &mut s)?;
+    nc_expect_null(t, &s, 0, CTX_RESIDUAL)?;
+    let wr_at = s[1];
+    if wr_at == NOWHERE { return Err(nc_err(NC_ERR_MISSING_OBJ, CTX_RESIDUAL, 1)); }
+    let mut ws = [NOWHERE; 4];
+    scan_object(t, wr_at, CTX_WIDE_RESIDUAL, WIDE_RESIDUAL_KEYS, &mut ws)?;
+    let num_residuals = nc_req_pos_u64(t, &ws, 0, CTX_WIDE_RESIDUAL)?;
+    nc_expect_eq_bool(t, &ws, 1, false, CTX_WIDE_RESIDUAL)?;
+    let write_init_scale = nc_req_pos_f64(t, &ws, 2, CTX_WIDE_RESIDUAL)?;
+    let ret_at = ws[3];
+    if ret_at == NOWHERE { return Err(nc_err(NC_ERR_MISSING_OBJ, CTX_WIDE_RESIDUAL, 3)); }
+    let mut rs = [NOWHERE; 2];
+    scan_object(t, ret_at, CTX_RETENTION, RETENTION_KEYS, &mut rs)?;
+    let retention_init = nc_req_f64(t, &rs, 0, CTX_RETENTION)?;
+    if !(0.0 < retention_init && retention_init < 1.0) {
+        let mut e = nc_err(NC_ERR_RET_INIT, CTX_RETENTION, 0);
+        e.f = retention_init;
+        return Err(e);
+    }
+    let max_forget = nc_req_f64(t, &rs, 1, CTX_RETENTION)?;
+    if !(0.0 < max_forget && max_forget <= 1.0) {
+        let mut e = nc_err(NC_ERR_RET_FORGET, CTX_RETENTION, 1);
+        e.f = max_forget;
+        return Err(e);
+    }
+    Ok(NcWideResidual { num_residuals, write_init_scale, retention_init, max_forget })
+}
+
+pub(super) fn parse_nc_quantization(t: &Tree, obj: usize) -> Result<NcQuant, NcErr> {
+    let mut s = [NOWHERE; 11];
+    scan_object(t, obj, CTX_QUANT, QUANT_KEYS, &mut s)?;
+    nc_expect_eq_str(t, &s, 0, b"BLOCK", EXP_BLOCK, CTX_QUANT)?;
+    nc_expect_eq_str(t, &s, 8, b"fp8_e4m3", EXP_FP8_E4M3, CTX_QUANT)?;
+    nc_expect_eq_bool(t, &s, 2, true, CTX_QUANT)?;
+    nc_expect_eq_str(t, &s, 3, b"BLOCK", EXP_BLOCK, CTX_QUANT)?;
+    nc_expect_eq_str(t, &s, 1, b"fp8_e4m3", EXP_FP8_E4M3, CTX_QUANT)?;
+    nc_expect_eq_bool(t, &s, 4, true, CTX_QUANT)?;
+    nc_expect_eq_u64(t, &s, 5, 1, CTX_QUANT)?;
+    nc_expect_eq_u64(t, &s, 6, 32, CTX_QUANT)?;
+    nc_expect_eq_bool(t, &s, 7, false, CTX_QUANT)?;
+    let quantize_attn_projections = nc_req_bool(t, &s, 9, CTX_QUANT)?;
+    let quantize_indexer_q_projection = nc_req_bool(t, &s, 10, CTX_QUANT)?;
+    Ok(NcQuant { quantize_attn_projections, quantize_indexer_q_projection })
+}
+
+pub(super) fn parse_nc_vision(t: &Tree, obj: usize, max_layers: u64) -> Result<NcVision, NcErr>
+    ensures vision_bounded {
+        (v : _) → result ≡ Ok v → (1 ≤ v.num_hidden_layers) × (v.num_hidden_layers ≤ max_layers)
+    }
+{
+    let mut s = [NOWHERE; 17];
+    scan_object(t, obj, CTX_VISION, VISION_KEYS, &mut s)?;
+    let img_id_u64 = nc_req_u64(t, &s, 0, CTX_VISION)?;
+    if img_id_u64 > u32::MAX as u64 { return Err(nc_err(NC_ERR_U32_OVERFLOW, CTX_VISION, 0)); }
+    let brk_id_u64 = nc_req_u64(t, &s, 1, CTX_VISION)?;
+    if brk_id_u64 > u32::MAX as u64 { return Err(nc_err(NC_ERR_U32_OVERFLOW, CTX_VISION, 1)); }
+    let end_id_u64 = nc_req_u64(t, &s, 2, CTX_VISION)?;
+    if end_id_u64 > u32::MAX as u64 { return Err(nc_err(NC_ERR_U32_OVERFLOW, CTX_VISION, 2)); }
+    let hidden_size = nc_req_pos_u64(t, &s, 8, CTX_VISION)?;
+    let intermediate_size = nc_req_pos_u64(t, &s, 3, CTX_VISION)?;
+    let num_hidden_layers = nc_req_layers(t, &s, 4, CTX_VISION, max_layers)?;
+    let num_attention_heads = nc_req_pos_u64(t, &s, 5, CTX_VISION)?;
+    if num_attention_heads == 0 || hidden_size % num_attention_heads != 0 {
+        let mut e = nc_err(NC_ERR_VIS_HEAD_DIV, CTX_VISION, 8);
+        e.a = hidden_size; e.b = num_attention_heads;
+        return Err(e);
+    }
+    nc_expect_eq_str(t, &s, 6, b"patch_merge", EXP_PATCH_MERGE, CTX_VISION)?;
+    let spatial_merge_size = nc_req_pos_u64(t, &s, 7, CTX_VISION)?;
+    nc_expect_eq_u64(t, &s, 9, 3, CTX_VISION)?;
+    let image_size = nc_req_pos_u64(t, &s, 10, CTX_VISION)?;
+    let max_image_size = nc_req_pos_u64(t, &s, 11, CTX_VISION)?;
+    let patch_size = nc_req_pos_u64(t, &s, 12, CTX_VISION)?;
+    let Some(stride) = patch_size.checked_mul(spatial_merge_size) else {
+        let mut e = nc_err(NC_ERR_VIS_STRIDE_OVF, CTX_VISION, 12);
+        e.a = patch_size; e.b = spatial_merge_size;
+        return Err(e);
+    };
+    if stride == 0 || image_size % stride != 0 || max_image_size % stride != 0 {
+        let mut e = nc_err(NC_ERR_VIS_IMG_DIV, CTX_VISION, 10);
+        e.a = image_size; e.b = max_image_size; e.c = stride;
+        return Err(e);
+    }
+    if max_image_size < image_size {
+        let mut e = nc_err(NC_ERR_VIS_MAX_IMG, CTX_VISION, 11);
+        e.a = max_image_size; e.b = image_size;
+        return Err(e);
+    }
+    let rope_theta = nc_req_pos_f64(t, &s, 13, CTX_VISION)?;
+    nc_expect_eq_bool(t, &s, 14, true, CTX_VISION)?;
+    nc_expect_eq_bool(t, &s, 15, false, CTX_VISION)?;
+    nc_expect_eq_bool(t, &s, 16, true, CTX_VISION)?;
+    Ok(NcVision {
+        image_token_id: img_id_u64 as u32,
+        image_break_token_id: brk_id_u64 as u32,
+        image_end_token_id: end_id_u64 as u32,
+        hidden_size, intermediate_size, num_hidden_layers, num_attention_heads,
+        image_size, max_image_size, patch_size, spatial_merge_size, rope_theta,
+    })
+}
+
+pub(super) fn parse_nc_mtp(t: &Tree, obj: usize, max_layers: u64) -> Result<NcMtp, NcErr>
+    ensures mtp_bounded {
+        (m : _) → result ≡ Ok m → (1 ≤ m.n_layers) × (m.n_layers ≤ max_layers)
+    }
+{
+    let mut s = [NOWHERE; 10];
+    scan_object(t, obj, CTX_MTP, MTP_KEYS, &mut s)?;
+    let n_layers = nc_req_layers(t, &s, 0, CTX_MTP, max_layers)?;
+    let depth = nc_req_pos_u64(t, &s, 1, CTX_MTP)?;
+    nc_expect_null(t, &s, 2, CTX_MTP)?;
+    nc_expect_eq_str(t, &s, 3, b"-1", EXP_MINUS_ONE, CTX_MTP)?;
+    nc_expect_eq_str(t, &s, 4, b"megatron", EXP_MEGATRON, CTX_MTP)?;
+    nc_expect_null(t, &s, 5, CTX_MTP)?;
+    nc_expect_eq_bool(t, &s, 6, true, CTX_MTP)?;
+    nc_expect_eq_str(t, &s, 7, b"nope", EXP_NOPE, CTX_MTP)?;
+    let sm_at = s[8];
+    let shortcut_moe = if sm_at == NOWHERE || t.kind(sm_at) == NULL {
+        false
+    } else {
+        match t.kind(sm_at) {
+            TRUE => true,
+            FALSE => false,
+            _ => return Err(nc_err(NC_ERR_MTP_SHORTCUT, CTX_MTP, 8)),
+        }
+    };
+    let dsa_at = s[9];
+    if dsa_at == NOWHERE {
+        return Err(nc_err(NC_ERR_MISSING_KEY_WORD, CTX_MTP, 9));
+    }
+    let mut dummy_sharing = [0u8; 0];
+    let mut dummy_n = 0usize;
+    let dsa = parse_nc_dsa(t, dsa_at, None, CTX_MTP_DSA, &mut dummy_sharing, &mut dummy_n)?;
+    if dsa.has_sharing {
+        return Err(nc_err(NC_ERR_MTP_SHARING, CTX_MTP_DSA, 7));
+    }
+    Ok(NcMtp { n_layers, depth, shortcut_moe, dsa })
+}

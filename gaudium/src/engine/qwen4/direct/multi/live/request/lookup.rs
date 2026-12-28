@@ -8,12 +8,12 @@
 //! skipping the ~1.0 ms block pass and `blk_scores` readout.
 
 use super::{width, Result, KV_CHUNK, VOCAB};
-use crate::engine::qwen3::spec::lookup::{SuffixIndex, SuffixMatch};
+use crate::engine::shared::spec::lookup::{SuffixIndex, SuffixMatch};
 
 /// Maximum committed token history indexed for one 4K Direct DFlash2 request.
 pub(super) const MAX_HISTORY: usize = KV_CHUNK as usize;
 /// Exact n-gram anchor length for the hash chain (the shared index's).
-pub(super) const GRAM: usize = crate::engine::qwen3::spec::lookup::GRAM;
+pub(super) const GRAM: usize = crate::engine::shared::spec::lookup::GRAM;
 /// Maximum backward suffix extension measured per candidate occurrence.
 pub(super) const MAX_MATCH: usize = 32;
 /// Hard bound on hash-chain hops per query (guarantees bounded O(1) CPU work).
@@ -115,6 +115,18 @@ impl SuffixLookup {
             good_streak: 0,
             #[cfg(test)]
             stats: Stats::default(),
+        }
+    }
+
+    /// Indexes an auxiliary line-stripped lookup corpus before live committed history (separated
+    /// by `-1` sentinels so matches never bridge across block boundaries).
+    pub(super) fn push_corpus(&mut self, corpus: &[i32]) {
+        if corpus.is_empty() || self.closed {
+            return;
+        }
+        let room = MAX_HISTORY.saturating_sub(self.index.tokens().len().saturating_add(2));
+        if room >= GRAM {
+            self.index.push_corpus(&corpus[..corpus.len().min(room)]);
         }
     }
 

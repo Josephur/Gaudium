@@ -1,0 +1,2 @@
+"""The parts of the engine written in Rattle, for their proofs: tools/rattle/prove."""
+bazel_dep(name = "rattle")

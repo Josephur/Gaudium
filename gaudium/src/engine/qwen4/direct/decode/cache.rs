@@ -5,10 +5,8 @@
 //! A kept position holds the whole prompt state: the K/V and indexer rows of the one 4,096-row
 //! chunk and the recurrent pairs after them. This loop parks nothing.
 use super::*;
-use crate::engine::{
-    direct_prefix::{Linear, Snapshots, MAX_SLOTS},
-    qwen3::prefix_cache::{Plan, PrefixCache, PrefixStats},
-};
+use crate::engine::direct_prefix::{Linear, Snapshots, MAX_SLOTS};
+use crate::engine::shared::prefix_cache::{Plan, PrefixCache, PrefixStats};
 use g2cf_exec::arena::{Span, CACHE_LINE};
 
 pub(super) type Stats = Arc<Mutex<Option<PrefixStats>>>;

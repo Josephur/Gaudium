@@ -8,8 +8,11 @@ use g2cf_exec::arena::{Arena, Span};
 /// blocks in flight (matrix and vector engines work on different ones).
 const SCORE_ROWS: u32 = super::PANEL_ROWS;
 pub(super) const SCORE_SLOTS: usize = 3;
-/// The attention product takes at most this many keys.
+/// The attention product takes at most this many keys (`PreNorm` and `Sandwich`).
 const MAX_SLOTS: u32 = 8192;
+/// Extended key cap for [`Form::PreRmsSwiGlu`] (`vit_softmax_wide` streams past 8,192 keys,
+/// covering 1,540 x 1,540 px @ patch 14 = 12,100 patches -> 12,288 slots).
+const MAX_SLOTS_WIDE: u32 = 16384;
 /// Slots of one run come in steps of a row loop, which takes at least two of them and covers a
 /// product of up to 4,096 keys whole. Past that they come in steps of a score block.
 const LOOP_STEP: u32 = 512;
@@ -33,6 +36,11 @@ pub(crate) enum Form {
     /// first two with a weight, and scores are not scaled. The MLP is `down(gelu(gate(x)) up(x))`.
     /// No projection has a bias, and no norm follows the last layer.
     Sandwich,
+    /// Pre-RMSNorm in front of attention and MLP (and behind the last layer when `last_norm` is
+    /// set, e.g. `pre_mm_projector_norm`), no projection biases, attention scores scaled by
+    /// `1 / sqrt(head_dim)`, and SwiGLU MLP `down(silu(gate(x)) * up(x))` (Mistral/Pixtral
+    /// vision tower, supporting up to 16,384 slots via `vit_softmax_wide`).
+    PreRmsSwiGlu,
 }
 
 /// A vision tower: a stack of transformer layers with rotary attention, then dense steps on the
@@ -94,12 +102,46 @@ impl Tower {
         patches.next_multiple_of(u64::from(step)).clamp(u64::from(2 * LOOP_STEP), u64::from(MAX_SLOTS)) as u32
     }
 
+    /// Like [`Self::slots_for`], up to [`MAX_SLOTS_WIDE`] for [`Form::PreRmsSwiGlu`] (e.g.
+    /// 1,540 x 1,540 px = 12,100 patches -> 12,288 slots).
+    // TODO(rusty-bends-overhaul): for patches <= MAX_SLOTS_WIDE the result holds them and is a
+    // multiple of the encoder's step and SCORE_ROWS past LOOP_KEYS.
+    pub(crate) fn slots_for_wide(patches: u64, merge: u32) -> u32 {
+        let step = LOOP_STEP.max(PANEL_STEP * merge);
+        let step = if patches > u64::from(LOOP_KEYS) { step.next_multiple_of(SCORE_ROWS) } else { step };
+        patches.next_multiple_of(u64::from(step)).clamp(u64::from(2 * LOOP_STEP), u64::from(MAX_SLOTS_WIDE)) as u32
+    }
+
+    /// Whether one wide run ([`Form::PreRmsSwiGlu`]) holds an image of `patches`.
+    pub(crate) fn check_patches_wide(patches: u64) -> std::result::Result<(), String> {
+        if patches <= u64::from(MAX_SLOTS_WIDE) {
+            return Ok(());
+        }
+        Err(format!(
+            "the wide on-card vision encoder takes images of up to {MAX_SLOTS_WIDE} patches, not {patches}"
+        ))
+    }
+
     /// The encoder for every number of slots it has programs for, the smallest first and itself
     /// last. A run takes the first that holds its patches.
     // TODO(rusty-bends-overhaul): the slots grow, end with the tower's own, and each passes `check`.
     pub(super) fn sizes(&self) -> Vec<Self> {
-        let steps = std::iter::successors(Some(2 * LOOP_STEP), |&n| Some(2 * n)).take_while(|&n| n < self.slots);
-        steps.chain([self.slots]).map(|slots| Self { slots, ..self.clone() }).collect()
+        let mut list: Vec<u32> = std::iter::successors(Some(2 * LOOP_STEP), |&n| Some(2 * n))
+            .take_while(|&n| n < self.slots)
+            .collect();
+        if self.form == Form::PreRmsSwiGlu {
+            // Intermediate score-block buckets cut quadratic attention work on common 1 MP (~5,184p -> 6,144)
+            // and 2 MP (~10,000p -> 10,240) images without bloating the command pool.
+            let step = SCORE_ROWS.max(PANEL_STEP * self.merge);
+            for mid in [6144u32, 10240u32] {
+                if mid < self.slots && mid.is_multiple_of(step) && !list.contains(&mid) {
+                    list.push(mid);
+                }
+            }
+            list.sort_unstable();
+        }
+        list.push(self.slots);
+        list.into_iter().map(|slots| Self { slots, ..self.clone() }).collect()
     }
 
     /// Whether one run holds an image of `patches`.
@@ -119,7 +161,7 @@ impl Tower {
 
     /// Whether the rows behind the last layer leave through a norm.
     pub(super) fn closes(&self) -> bool {
-        self.form == Form::PreNorm && self.last_norm
+        matches!(self.form, Form::PreNorm | Form::PreRmsSwiGlu) && self.last_norm
     }
 
     /// Query rows of one score block.
@@ -158,6 +200,7 @@ impl Tower {
     // geometry checks.
     fn check(&self) -> Result<()> {
         let steps = self.adapter.len();
+        let max_slots = if self.form == Form::PreRmsSwiGlu { MAX_SLOTS_WIDE } else { MAX_SLOTS };
         let ok = self.width.is_multiple_of(LANES)
             && (LANES..=MAX_WIDTH).contains(&self.width)
             && (1..=64).contains(&self.heads)
@@ -171,12 +214,12 @@ impl Tower {
             && self.taps.is_sorted_by(|a, b| a < b)
             && self.taps.last().is_none_or(|&l| l + 1 < self.layers() && steps > 0 && self.form == Form::PreNorm)
             && self.slots.is_multiple_of(if self.whole_heads() { LOOP_STEP } else { SCORE_ROWS })
-            && (2 * LOOP_STEP..=MAX_SLOTS).contains(&self.slots)
+            && (2 * LOOP_STEP..=max_slots).contains(&self.slots)
             && self.merge > 0
             // (the merged rows of an image are its rows' over `merge`, rounded down)
             && self.lead < self.merge.max(2)
-            // the gated activation has the tanh form alone
-            && (self.form == Form::PreNorm || self.gelu_tanh)
+            // the gated GELU activation has the tanh form alone (PreRmsSwiGlu uses SiLU)
+            && (self.form != Form::Sandwich || self.gelu_tanh)
             && (self.form == Form::Sandwich || !self.clips)
             && (steps == 0
                 || steps >= 2
@@ -318,7 +361,7 @@ struct Held {
 }
 
 fn norm(p: &mut Take, t: &Tower) -> Result<Vec<Span>> {
-    (0..if t.form == Form::Sandwich { 1 } else { 2 }).map(|_| p.take(t.width, 1, 4)).collect()
+    (0..if matches!(t.form, Form::Sandwich | Form::PreRmsSwiGlu) { 1 } else { 2 }).map(|_| p.take(t.width, 1, 4)).collect()
 }
 
 fn bounds(p: &mut Take, t: &Tower) -> Result<Option<Span>> {
@@ -333,6 +376,7 @@ impl LayerSpans {
     fn take(p: &mut Take, t: &Tower) -> Result<Self> {
         let (at, c, wide, inner) = (p.used, t.width, t.heads * LANES, t.inner());
         let sandwich = t.form == Form::Sandwich;
+        let gated = matches!(t.form, Form::Sandwich | Form::PreRmsSwiGlu);
         // one weight serves the norm of every head
         let heads = |p: &mut Take| -> Result<Dense> { Ok((p.take(c, wide, 2)?, p.take(if sandwich { LANES } else { wide }, 1, 4)?)) };
         let mut l = Self {
@@ -341,7 +385,7 @@ impl LayerSpans {
             out: dense(p, wide, c)?,
             norm2: norm(p, t)?,
             up: p.take(c, inner, 2)?,
-            act: if sandwich { Activation::Gate(p.take(c, inner, 2)?) } else { Activation::Bias(p.take(inner, 1, 4)?) },
+            act: if gated { Activation::Gate(p.take(c, inner, 2)?) } else { Activation::Bias(p.take(inner, 1, 4)?) },
             down: dense(p, inner, c)?,
             next: norm(p, t)?,
             bounds: bounds(p, t)?,
@@ -489,7 +533,9 @@ impl Layout {
             joined: p.take(wide, 2 * n, 2)?,
             attended: p.take(c, 2 * n, 4)?,
             up: p.take(inner, 2 * n, 4)?,
-            gate: (t.form == Form::Sandwich).then(|| p.take(inner, 2 * n, 4)).transpose()?,
+            gate: matches!(t.form, Form::Sandwich | Form::PreRmsSwiGlu)
+                .then(|| p.take(inner, 2 * n, 4))
+                .transpose()?,
             active: p.take(inner, 2 * n, 2)?,
             down: p.take(c, 2 * n, 4)?,
             stream: [stream, p.take(c, n, 4)?, stream],

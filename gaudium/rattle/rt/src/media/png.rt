@@ -1,0 +1,160 @@
+//! The chunks of a PNG file and its IHDR, as `gaudium_pictures::image::decode::png` reads them in Rust. The checksums
+//! stay there.
+#![dialect(Rust)]
+use super::{Span, NO_SPAN};
+
+const PNG_END: u8 = 1;
+const PNG_CUT: u8 = 2;
+const PNG_TYPE: u8 = 3;
+const PNG_LENGTH: u8 = 4;
+
+/// A chunk of a PNG file: its type, its data `b[start..end]` and the checksum behind them.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PngChunk {
+    code: u8,
+    kind: [u8; 4],
+    crc: u32,
+    start: usize,
+    end: usize,
+}
+
+#[inline(always)]
+fn png_none(code: u8) -> PngChunk
+    ensures same { result.code ≡ code }
+{
+    PngChunk { code, kind: [0; 4], crc: 0, start: 0, end: 0 }
+}
+
+#[inline(always)]
+fn is_letter(c: u8) -> bool {
+    matches!(c, b'a'..=b'z' | b'A'..=b'Z')
+}
+
+/// The chunk at `pos`, whole in the file with its checksum, or `PNG_END` behind the last one.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_png_chunk(b: &[u8], pos: usize) -> PngChunk
+    ensures inside { result.code ≡ 0 → (result.start ≡ pos + 8) × (result.start ≤ result.end) × (result.end + 4 ≤ length b.now) }
+{
+    if pos >= b.len() {
+        return png_none(PNG_END);
+    }
+    if b.len() - pos < 8 {
+        return png_none(PNG_CUT);
+    }
+    let len = u32::from_be_bytes([b[pos], b[pos + 1], b[pos + 2], b[pos + 3]]);
+    let kind = [b[pos + 4], b[pos + 5], b[pos + 6], b[pos + 7]];
+    if !(is_letter(kind[0]) && is_letter(kind[1]) && is_letter(kind[2]) && is_letter(kind[3])) {
+        return png_none(PNG_TYPE);
+    }
+    if len > 0x7fff_ffff {
+        return png_none(PNG_LENGTH);
+    }
+    let (start, len) = (pos + 8, len as usize);
+    let left = b.len() - start;
+    if len > left || left - len < 4 {
+        return png_none(PNG_CUT);
+    }
+    let end = start + len;
+    let crc = u32::from_be_bytes([b[end], b[end + 1], b[end + 2], b[end + 3]]);
+    PngChunk { code: 0, kind, crc, start, end }
+}
+
+const PNG_IHDR: u8 = 1;
+const PNG_SIZE: u8 = 2;
+/// `a`: the colour type.
+const PNG_COLOUR: u8 = 3;
+/// `a`: the depth.
+const PNG_DEPTH: u8 = 4;
+const PNG_METHOD: u8 = 5;
+const PNG_INTERLACE: u8 = 6;
+
+/// What the IHDR chunk says. `colour` is its colour type: 0, 2, 3, 4 or 6. `sample_bits` are the bits of a pixel.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PngHead {
+    code: u8,
+    a: u8,
+    depth: u8,
+    colour: u8,
+    interlaced: bool,
+    sample_bits: u8,
+    width: u32,
+    height: u32,
+    /// The bytes of a row of the whole width, without its filter byte.
+    row: u64,
+}
+
+#[inline(always)]
+fn png_bad(code: u8, a: u8) -> PngHead
+    ensures same { result.code ≡ code }
+{
+    PngHead { code, a, depth: 0, colour: 0, interlaced: false, sample_bits: 0, width: 0, height: 0, row: 0 }
+}
+
+/// The 13 bytes of an IHDR chunk.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_png_ihdr(d: &[u8]) -> PngHead
+    ensures sized {
+        result.code ≡ 0 → (0 < result.width) × (result.width < 2147483648) × (0 < result.height) × (result.height < 2147483648)
+          × (0 < result.sample_bits) × (result.sample_bits ≤ 64) × (result.row * 8 < result.width * result.sample_bits + 8) × (result.width * result.sample_bits ≤ result.row * 8)
+    }
+{
+    if d.len() != 13 {
+        return png_bad(PNG_IHDR, 0);
+    }
+    let width = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+    let height = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
+    if width == 0 || height == 0 || width > 0x7fff_ffff || height > 0x7fff_ffff {
+        return png_bad(PNG_SIZE, 0);
+    }
+    let depth = d[8];
+    // the samples of a pixel, and whether the type allows the depth
+    let (channels, allowed): (u8, bool) = match d[9] {
+        0 => (1, matches!(depth, 1 | 2 | 4 | 8 | 16)),
+        2 => (3, matches!(depth, 8 | 16)),
+        3 => (1, matches!(depth, 1 | 2 | 4 | 8)),
+        4 => (2, matches!(depth, 8 | 16)),
+        6 => (4, matches!(depth, 8 | 16)),
+        other => return png_bad(PNG_COLOUR, other),
+    };
+    if !allowed || depth > 16 {
+        return png_bad(PNG_DEPTH, depth);
+    }
+    if d[10] != 0 || d[11] != 0 {
+        return png_bad(PNG_METHOD, 0);
+    }
+    if d[12] > 1 {
+        return png_bad(PNG_INTERLACE, 0);
+    }
+    let sample_bits = channels * depth;
+    let row = (width as u64 * sample_bits as u64 + 7) / 8;
+    PngHead { code: 0, a: 0, depth, colour: d[9], interlaced: d[12] == 1, sample_bits, width, height, row }
+}
+
+/// What the `eXIf` chunk of a PNG file holds.
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_png_exif(b: &[u8]) -> Span
+    ensures inside { result.at + result.len ≤ length b.now }
+{
+    let mut pos = 8usize;
+    loop {
+        if pos > b.len() || b.len() - pos < 8 {
+            return NO_SPAN;
+        }
+        let len = u32::from_be_bytes([b[pos], b[pos + 1], b[pos + 2], b[pos + 3]]) as usize;
+        let body = pos + 8;
+        let left = b.len() - body;
+        if b[pos + 4..].starts_with(b"eXIf") {
+            return if len <= left { Span { found: 1, at: body, len } } else { NO_SPAN };
+        }
+        if b[pos + 4..].starts_with(b"IEND") {
+            return NO_SPAN;
+        }
+        // the chunk and its checksum
+        if len > left || left - len < 4 {
+            return NO_SPAN;
+        }
+        pos = body + len + 4;
+    }
+}

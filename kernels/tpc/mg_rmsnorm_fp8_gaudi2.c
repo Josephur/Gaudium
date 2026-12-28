@@ -21,16 +21,9 @@ void main(tensor x, tensor w, tensor sc, tensor y, int eps_bits, int sidx)
 
     for (int p = idx[0]; p < idx[0] + isz[0]; ++p) {
         MG_NORM_SCALE(s, x, p, C, eps, invc)
-        int k = 0;
-        for (; k + 512 <= C; k += 512) {
-            MG_NORM_LD(0, x, w) MG_NORM_LD(1, x, w) MG_NORM_LD(2, x, w) MG_NORM_LD(3, x, w)
-            MG_NORM_N(0, s, 1.0f) MG_NORM_N(1, s, 1.0f) MG_NORM_N(2, s, 1.0f) MG_NORM_N(3, s, 1.0f)
-            bfloat256 q0, q1;
-            q0.v1 = NORM_Q(0); q0.v2 = NORM_Q(1); q1.v1 = NORM_Q(2); q1.v2 = NORM_Q(3);
-            v_f8_st_tnsr(c0, y, convert_bfloat256_to_minifloat256(q0, SW_LINEAR | SW_RHNE | SW_CLIP_FP));
-            v_f8_st_tnsr(c2, y, convert_bfloat256_to_minifloat256(q1, SW_LINEAR | SW_RHNE | SW_CLIP_FP));
-        }
-        for (; k < C; k += 256) {
+        #pragma unroll 13
+        for (int i = 0; i < C / 256; ++i) {
+            const int k = i * 256;
             bfloat256 q0;
             { MG_NORM_LD(0, x, w) MG_NORM_N(0, s, 1.0f) q0.v1 = NORM_Q(0); }
             { MG_NORM_LD(1, x, w) MG_NORM_N(1, s, 1.0f) q0.v2 = NORM_Q(1); }

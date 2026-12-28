@@ -1,0 +1,431 @@
+//! Cuts a chat template into text and tags, and the tags into tokens: `lex` and `lex_tag` of `server/jinja.rs`.
+#![dialect(Rust)]
+use super::{before, cut, find, from};
+
+/// Something is wrong with a template.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Wrong {
+    pub(crate) code: u8,
+    /// The operator, closing mark or word that the message names.
+    pub(crate) what: u8,
+    /// The token that stands there; its kind is `NO_TOKEN` at the end of a tag.
+    pub(crate) token: Token,
+}
+
+pub(crate) const UNCLOSED: u8 = 1;
+pub(crate) const STRING: u8 = 2;
+pub(crate) const NUMBER: u8 = 3;
+pub(crate) const CHARACTER: u8 = 4;
+pub(crate) const COMMENT: u8 = 5;
+pub(crate) const EXPECTED: u8 = 6;
+pub(crate) const NO_NAME: u8 = 7;
+pub(crate) const UNEXPECTED: u8 = 8;
+pub(crate) const NO_VALUE: u8 = 9;
+pub(crate) const ATTRIBUTE: u8 = 10;
+pub(crate) const COLONS: u8 = 11;
+pub(crate) const SUBSCRIPT: u8 = 12;
+pub(crate) const STATEMENT: u8 = 13;
+pub(crate) const MISSING: u8 = 14;
+pub(crate) const NO_IN: u8 = 15;
+pub(crate) const ONE_NAME: u8 = 16;
+pub(crate) const UNKNOWN: u8 = 17;
+pub(crate) const DEPTH: u8 = 18;
+pub(crate) const ROOM: u8 = 19;
+
+pub(crate) const NO_TOKEN: u8 = 0;
+/// `at` and `n` are its place in the template, and `what` says which word it is.
+pub(crate) const NAME: u8 = 1;
+/// `at` and `n` are its place in the text of all strings.
+pub(crate) const STR: u8 = 2;
+/// `at` has the bits of the number.
+pub(crate) const INT: u8 = 3;
+pub(crate) const FLOAT: u8 = 4;
+/// `what` is its place in `OPS`.
+pub(crate) const OP: u8 = 5;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Token {
+    pub(crate) kind: u8,
+    pub(crate) what: u8,
+    pub(crate) at: u64,
+    pub(crate) n: u64,
+}
+
+pub(crate) const NOTHING: Token = Token { kind: NO_TOKEN, what: 0, at: 0, n: 0 };
+
+pub(crate) fn wrong(code: u8, at: usize, n: usize) -> Wrong {
+    Wrong { code, what: 0, token: Token { kind: NO_TOKEN, what: 0, at: at as u64, n: n as u64 } }
+}
+
+// the operators, the longer ones first, as `OPS` of `server/jinja.rs`
+pub(crate) const POW: u8 = 0;
+pub(crate) const FLOOR: u8 = 1;
+pub(crate) const EQ: u8 = 2;
+pub(crate) const NE: u8 = 3;
+pub(crate) const LE: u8 = 4;
+pub(crate) const GE: u8 = 5;
+pub(crate) const PAREN: u8 = 6;
+pub(crate) const PAREN_END: u8 = 7;
+pub(crate) const BRACKET: u8 = 8;
+pub(crate) const BRACKET_END: u8 = 9;
+pub(crate) const BRACE: u8 = 10;
+pub(crate) const BRACE_END: u8 = 11;
+pub(crate) const COMMA: u8 = 12;
+pub(crate) const COLON: u8 = 13;
+pub(crate) const DOT: u8 = 14;
+pub(crate) const PIPE: u8 = 15;
+pub(crate) const TILDE: u8 = 16;
+pub(crate) const PLUS: u8 = 17;
+pub(crate) const MINUS: u8 = 18;
+pub(crate) const TIMES: u8 = 19;
+pub(crate) const SLASH: u8 = 20;
+pub(crate) const PERCENT: u8 = 21;
+pub(crate) const LT: u8 = 22;
+pub(crate) const GT: u8 = 23;
+pub(crate) const ASSIGN: u8 = 24;
+
+// the names that mean something in an expression
+pub(crate) const IF: u8 = 1;
+pub(crate) const ELSE: u8 = 2;
+pub(crate) const OR: u8 = 3;
+pub(crate) const AND: u8 = 4;
+pub(crate) const NOT: u8 = 5;
+pub(crate) const IN: u8 = 6;
+pub(crate) const IS: u8 = 7;
+pub(crate) const RECURSIVE: u8 = 8;
+pub(crate) const TRUE: u8 = 9;
+pub(crate) const FALSE: u8 = 10;
+pub(crate) const NIL: u8 = 11;
+
+fn keyword(name: &[u8]) -> u8 {
+    match name {
+        b"if" => IF,
+        b"else" => ELSE,
+        b"or" => OR,
+        b"and" => AND,
+        b"not" => NOT,
+        b"in" => IN,
+        b"is" => IS,
+        b"recursive" => RECURSIVE,
+        b"true" | b"True" => TRUE,
+        b"false" | b"False" => FALSE,
+        b"none" | b"None" => NIL,
+        _ => 0,
+    }
+}
+
+fn operator(c: u8, next: u8) -> Option<u8> {
+    Some(match (c, next) {
+        (b'*', b'*') => POW,
+        (b'/', b'/') => FLOOR,
+        (b'=', b'=') => EQ,
+        (b'!', b'=') => NE,
+        (b'<', b'=') => LE,
+        (b'>', b'=') => GE,
+        (b'(', _) => PAREN,
+        (b')', _) => PAREN_END,
+        (b'[', _) => BRACKET,
+        (b']', _) => BRACKET_END,
+        (b'{', _) => BRACE,
+        (b'}', _) => BRACE_END,
+        (b',', _) => COMMA,
+        (b':', _) => COLON,
+        (b'.', _) => DOT,
+        (b'|', _) => PIPE,
+        (b'~', _) => TILDE,
+        (b'+', _) => PLUS,
+        (b'-', _) => MINUS,
+        (b'*', _) => TIMES,
+        (b'/', _) => SLASH,
+        (b'%', _) => PERCENT,
+        (b'<', _) => LT,
+        (b'>', _) => GT,
+        (b'=', _) => ASSIGN,
+        _ => return None,
+    })
+}
+
+pub(crate) const TEXT: u8 = 0;
+pub(crate) const VAR: u8 = 1;
+pub(crate) const BLOCK: u8 = 2;
+
+/// Text at `at` of the template, or a tag whose `n` tokens begin at `at`.
+#[derive(Clone, Copy)]
+pub(crate) struct Piece {
+    pub(crate) kind: u8,
+    pub(crate) at: usize,
+    pub(crate) n: usize,
+}
+
+pub(crate) struct Lexer<'a> {
+    pub(crate) src: &'a [u8],
+    pub(crate) tokens: Vec<Token>,
+    pub(crate) pieces: Vec<Piece>,
+    /// The strings of all tags, without their escapes.
+    pub(crate) text: &'a mut [u8],
+    pub(crate) n_text: usize,
+}
+
+const SPACE: u8 = 0;
+const DIGIT: u8 = 1;
+const LETTER: u8 = 2;
+
+/// Whether a byte is one of these: white space, a digit, or part of a name.
+#[inline(always)]
+fn is(c: u8, class: u8) -> bool {
+    match class {
+        SPACE => matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 12),
+        DIGIT => c.is_ascii_digit(),
+        _ => c.is_ascii_alphanumeric() || c == b'_',
+    }
+}
+
+fn hex(c: u8) -> Option<u32> {
+    Some(match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        b'A'..=b'F' => c - b'A' + 10,
+        _ => return None,
+    } as u32)
+}
+
+/// The character that these digits name; like Rust's numbers they may begin with a `+`.
+fn code_point(digits: &[u8], n: usize) -> Option<char> {
+    if digits.len() != n {
+        return None;
+    }
+    let mut v = 0u32;
+    for (i, &c) in digits.iter().enumerate() {
+        if i == 0 && c == b'+' {
+            continue;
+        }
+        v = v.wrapping_shl(4) | hex(c)?;
+    }
+    char::from_u32(v)
+}
+
+impl<'a> Lexer<'a> {
+    #[inline(always)]
+    fn byte(&self, i: usize) -> u8 {
+        if i < self.src.len() { self.src[i] } else { 0 }
+    }
+
+    /// The first place from `i` on that has a byte of another class.
+    #[inline(always)]
+    fn skip(&self, i: usize, class: u8) -> usize {
+        let mut i = i;
+        while i < self.src.len() && is(self.src[i], class) {
+            i += 1;
+        }
+        i
+    }
+
+    #[inline(always)]
+    fn put(&mut self, c: u8) {
+        if self.n_text < self.text.len() {
+            self.text[self.n_text] = c;
+        }
+        self.n_text = self.n_text.saturating_add(1);
+    }
+
+    fn token(&mut self, kind: u8, what: u8, at: u64, n: usize) {
+        self.tokens.push(Token { kind, what, at, n: n as u64 });
+    }
+
+    /// Cuts the template. White space goes as with `trim_blocks` and `lstrip_blocks`, and where a `-` asks for it.
+    // TODO(rusty-bends-overhaul): each text begins and ends between two characters, and every byte of the template is
+    // in a piece, in a tag or in white space that goes.
+    pub(crate) fn template(&mut self) -> Result<(), Wrong> {
+        let (mut pos, mut start) = (0usize, 0usize);
+        while pos < self.src.len() {
+            if self.src[pos] != b'{' {
+                pos += 1;
+                continue;
+            }
+            let open = pos;
+            let kind = self.byte(pos + 1);
+            if !matches!(kind, b'{' | b'%' | b'#') {
+                pos += 1;
+                continue;
+            }
+            let mut inner = open.saturating_add(2);
+            let sign = self.byte(inner);
+            if sign == b'-' || sign == b'+' {
+                inner = inner.saturating_add(1);
+            }
+            let n = self.text_before(start, open, kind != b'{', sign);
+            if n > 0 {
+                self.pieces.push(Piece { kind: TEXT, at: start, n });
+            }
+            let (after, strip) = if kind == b'#' {
+                let Some(n) = find(from(self.src, inner), b"#}") else { return Err(wrong(COMMENT, open, 0)) };
+                let end = inner.saturating_add(n);
+                (end.saturating_add(2), n > 0 && self.byte(end.saturating_sub(1)) == b'-')
+            } else {
+                let first = self.tokens.len();
+                let tag = self.tag(inner, if kind == b'{' { b'}' } else { b'%' })?;
+                let n = self.tokens.len().saturating_sub(first);
+                self.pieces.push(Piece { kind: if kind == b'{' { VAR } else { BLOCK }, at: first, n });
+                tag
+            };
+            pos = after;
+            if strip {
+                pos = self.skip(pos, SPACE);
+            } else if kind != b'{' {
+                // the end of the line behind a block or a comment goes
+                if self.byte(pos) == b'\n' {
+                    pos = pos.saturating_add(1);
+                } else if self.byte(pos) == b'\r' && self.byte(pos.saturating_add(1)) == b'\n' {
+                    pos = pos.saturating_add(2);
+                }
+            }
+            start = pos;
+        }
+        if start < self.src.len() {
+            self.pieces.push(Piece { kind: TEXT, at: start, n: self.src.len() - start });
+        }
+        Ok(())
+    }
+
+    /// How much of the text from `start` up to a tag at `open` stays.
+    fn text_before(&self, start: usize, open: usize, block: bool, sign: u8) -> usize {
+        let text = cut(self.src, start, open.saturating_sub(start));
+        if sign == b'-' {
+            return match std::str::from_utf8(text) {
+                Ok(text) => text.trim_end().len(),
+                Err(_) => text.len(),
+            };
+        }
+        if !block || sign == b'+' {
+            return text.len();
+        }
+        // blanks between the beginning of a line and a block or a comment go
+        let mut line = text.len();
+        while line > 0 && matches!(before(text, line), b' ' | b'\t') {
+            line -= 1;
+        }
+        let begins = if line > 0 { before(text, line) == b'\n' } else { start == 0 || self.byte(start - 1) == b'\n' };
+        if begins { line } else { text.len() }
+    }
+
+    /// The tokens of a tag up to `close` and `}`: where it ends, and whether a `-` takes the white space behind it.
+    fn tag(&mut self, start: usize, close: u8) -> Result<(usize, bool), Wrong> {
+        let mut pos = start;
+        let mut depth = 0usize;
+        loop {
+            pos = self.skip(pos, SPACE);
+            if pos >= self.src.len() {
+                return Err(Wrong { what: close, ..wrong(UNCLOSED, pos, 0) });
+            }
+            let c = self.src[pos];
+            let next = self.byte(pos + 1);
+            if depth == 0 {
+                if c == close && next == b'}' {
+                    return Ok((pos.saturating_add(2), false));
+                }
+                if (c == b'-' || c == b'+') && next == close && self.byte(pos.saturating_add(2)) == b'}' {
+                    return Ok((pos.saturating_add(3), c == b'-'));
+                }
+            }
+            if c == b'\'' || c == b'"' {
+                pos = self.string(pos + 1, c)?;
+            } else if c.is_ascii_digit() {
+                pos = self.number(pos)?;
+            } else if is(c, LETTER) {
+                let end = self.skip(pos, LETTER);
+                let n = end.saturating_sub(pos);
+                self.token(NAME, keyword(cut(self.src, pos, n)), pos as u64, n);
+                pos = end;
+            } else {
+                let Some(op) = operator(c, next) else { return Err(wrong(CHARACTER, pos, 0)) };
+                match op {
+                    PAREN | BRACKET | BRACE => depth = depth.saturating_add(1),
+                    PAREN_END | BRACKET_END | BRACE_END => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                self.token(OP, op, 0, 0);
+                pos = pos.saturating_add(if op <= GE { 2 } else { 1 });
+            }
+        }
+    }
+
+    /// A string whose opening quote lies before `start`, and the place behind its end.
+    fn string(&mut self, start: usize, quote: u8) -> Result<usize, Wrong> {
+        let first = self.n_text;
+        let mut pos = start;
+        while pos < self.src.len() {
+            let c = self.src[pos];
+            pos += 1;
+            if c == quote {
+                self.token(STR, 0, first as u64, self.n_text.saturating_sub(first));
+                return Ok(pos);
+            }
+            if c != b'\\' {
+                self.put(c);
+                continue;
+            }
+            if pos >= self.src.len() {
+                break;
+            }
+            let e = self.src[pos];
+            pos += 1;
+            match e {
+                b'n' => self.put(b'\n'),
+                b't' => self.put(b'\t'),
+                b'r' => self.put(b'\r'),
+                b'0' => self.put(0),
+                b'\\' | b'\'' | b'"' => self.put(e),
+                _ => {
+                    let n = match e {
+                        b'x' => 2,
+                        b'u' => 4,
+                        _ => 0,
+                    };
+                    if n > 0 && let Some(c) = code_point(cut(self.src, pos, n), n) {
+                        let mut room = [0u8; 4];
+                        for &b in c.encode_utf8(&mut room).as_bytes() {
+                            self.put(b);
+                        }
+                        pos = pos.saturating_add(n);
+                    } else {
+                        // no escape: it stays as it is written
+                        self.put(b'\\');
+                        self.put(e);
+                    }
+                }
+            }
+        }
+        Err(wrong(STRING, start, 0))
+    }
+
+    fn number(&mut self, start: usize) -> Result<usize, Wrong> {
+        let mut end = self.skip(start, DIGIT);
+        let mut float = false;
+        if self.byte(end) == b'.' && self.byte(end.saturating_add(1)).is_ascii_digit() {
+            float = true;
+            end = self.skip(end.saturating_add(1), DIGIT);
+        }
+        if matches!(self.byte(end), b'e' | b'E') {
+            let mut q = end.saturating_add(1);
+            if matches!(self.byte(q), b'+' | b'-') {
+                q = q.saturating_add(1);
+            }
+            if self.byte(q).is_ascii_digit() {
+                float = true;
+                end = self.skip(q, DIGIT);
+            }
+        }
+        let n = end.saturating_sub(start);
+        let Ok(s) = std::str::from_utf8(cut(self.src, start, n)) else { return Err(wrong(NUMBER, start, n)) };
+        if float {
+            let Ok(f) = s.parse::<f64>() else { return Err(wrong(NUMBER, start, n)) };
+            self.token(FLOAT, 0, f.to_bits(), 0);
+        } else {
+            let Ok(i) = s.parse::<i64>() else { return Err(wrong(NUMBER, start, n)) };
+            self.token(INT, 0, i as u64, 0);
+        }
+        Ok(end)
+    }
+}

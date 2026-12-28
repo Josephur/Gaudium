@@ -1,0 +1,262 @@
+//! Prefix parking of `gaudium_base::prefix_park`: what the options may ask for, how many slots a load plans and
+//! where their pieces lie, which slot the next prompt takes, and the life of a slot.
+#![dialect(Rust)]
+use super::{num, product, sum, Num};
+use super::snapshot_slots::grant;
+
+/// The bits of 64.0, the most GiB that parking may be given.
+const MOST_GIB: u64 = 0x4050_0000_0000_0000;
+/// 64 GiB.
+const MOST_BYTES: u64 = 1 << 36;
+const MOST_ROWS: u64 = 1 << 20;
+
+/// The bytes of a size in GiB that is given by the bits of its `f64`: as `(gb * 2^30) as u64` for more than 0 and
+/// at most 64, none for any other, a NaN or an infinity too. In whole numbers, so that it is exact and proved.
+pub(crate) fn admit_gib(bits: u64) -> Option<u64>
+    ensures under { (r : ℕ) → result ≡ Some r → r ≤ 68719476736 }
+{
+    // floats above zero are in the order of their bits, and a sign, an infinity and a NaN are above all of them
+    if bits == 0 || bits > MOST_GIB {
+        return None;
+    }
+    let (exponent, fraction) = (bits >> 52, bits & ((1 << 52) - 1));
+    // the size is mantissa * 2^(exponent - 1075): times 2^30, and what is behind the point cut off
+    let (mantissa, exponent) = if exponent == 0 { (fraction, 1) } else { (fraction | (1 << 52), exponent) };
+    if exponent > 1045 {
+        return None;
+    }
+    let down = 1045 - exponent;
+    let bytes = if down >= 64 { 0 } else { mantissa >> down };
+    // compared again: the limit is proved, and not only computed. No size that is admitted fails here
+    if bytes <= MOST_BYTES { Some(bytes) } else { None }
+}
+
+/// Whether a slot may hold so many rows of a prompt.
+pub(crate) fn admit_rows(rows: u64) -> bool
+    ensures some { result ≡ true → (0 < rows) × (rows ≤ 1048576) }
+    ensures none { result ≡ false → (rows ≡ 0) ⊎ (1048576 < rows) }
+{
+    rows != 0 && rows <= MOST_ROWS
+}
+
+pub(crate) const PLANNED: u8 = 0;
+/// The engine has no K/V rows to park.
+pub(crate) const NO_ROWS: u8 = 1;
+/// A slot holds no whole tile.
+pub(crate) const NO_TILE: u8 = 2;
+/// The size of a slot does not fit 64 bits.
+pub(crate) const TOO_LARGE: u8 = 3;
+/// No slot fits: `wanted` and `slot_bytes` say what was looked for.
+pub(crate) const NO_ROOM: u8 = 4;
+
+/// The parking plan of a load.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Plan {
+    code: u8,
+    /// Whole tiles of a prompt that one slot holds.
+    cap_tiles: u64,
+    slot_bytes: u64,
+    /// The slots that the size asked for holds.
+    wanted: u64,
+    slots: u64,
+    /// The bytes of all the slots.
+    bytes: u64,
+}
+
+fn no_plan(code: u8, cap_tiles: u64, slot_bytes: u64, wanted: u64) -> Plan
+    ensures refused { (result.code ≡ code) × (result.slots ≡ 0) × (result.bytes ≡ 0) }
+{
+    Plan { code, cap_tiles, slot_bytes, wanted, slots: 0, bytes: 0 }
+}
+
+/// As many slots of `rows` rows as `most` bytes hold: each has `runs` runs of whole tiles in pieces of `piece` bytes,
+/// then `state` and `ring` bytes. With the card `opened`, only those that fit beside the `planned` bytes in `usable`.
+pub(crate) fn plan(most: u64, rows: u64, tile: u64, runs: u64, piece: u64, state: u64, ring: u64, planned: u64, usable: u64, opened: bool) -> Plan
+    ensures whole { result.code ≡ 0 → result.bytes ≡ result.slots * result.slot_bytes }
+    ensures under { result.code ≡ 0 → result.bytes ≤ most }
+    ensures beside { result.code ≡ 0 → opened ≡ true → planned + result.bytes ≤ usable }
+    ensures some { result.code ≡ 0 → (0 < result.slots) × (result.slots ≤ result.wanted) × (result.wanted * result.slot_bytes ≤ most) }
+    ensures unopened { result.code ≡ 0 → opened ≡ false → result.slots ≡ result.wanted }
+    ensures tiles { result.code ≡ 0 → (0 < result.cap_tiles) × (result.cap_tiles * tile ≤ rows) }
+    ensures slot { result.code ≡ 0 → result.slot_bytes ≡ runs * result.cap_tiles * piece + state + ring }
+    ensures refused { 0 < result.code → (result.slots ≡ 0) × (result.bytes ≡ 0) }
+{
+    if tile == 0 || runs == 0 || piece == 0 {
+        return no_plan(NO_ROWS, 0, 0, 0);
+    }
+    let cap_tiles = rows / tile;
+    if cap_tiles == 0 {
+        return no_plan(NO_TILE, 0, 0, 0);
+    }
+    let Some(pieces) = product(runs, cap_tiles) else { return no_plan(TOO_LARGE, cap_tiles, 0, 0) };
+    let Some(kv) = product(pieces, piece) else { return no_plan(TOO_LARGE, cap_tiles, 0, 0) };
+    let Some(with_state) = sum(kv, state) else { return no_plan(TOO_LARGE, cap_tiles, 0, 0) };
+    let Some(slot_bytes) = sum(with_state, ring) else { return no_plan(TOO_LARGE, cap_tiles, 0, 0) };
+    if slot_bytes == 0 {
+        return no_plan(TOO_LARGE, cap_tiles, 0, 0);
+    }
+    let wanted = most / slot_bytes;
+    // what is planned behind the context: what fits, or nothing
+    let slots = if opened { grant(wanted, slot_bytes, planned, usable) } else { wanted };
+    if slots == 0 {
+        return no_plan(NO_ROOM, cap_tiles, slot_bytes, wanted);
+    }
+    let Some(bytes) = product(slots, slot_bytes) else { return no_plan(TOO_LARGE, cap_tiles, slot_bytes, wanted) };
+    Plan { code: PLANNED, cap_tiles, slot_bytes, wanted, slots, bytes }
+}
+
+/// Where piece `t` of run `run` of slot `slot` begins in an arena of `slots` slots (`pk_slot_off` and
+/// `pk_piece_off`), or none for a piece that the plan does not have or that would not lie inside.
+pub(crate) fn piece_at(slot: u64, run: u64, t: u64, slots: u64, runs: u64, cap_tiles: u64, piece: u64, slot_bytes: u64) -> Option<u64>
+    ensures inside { (at : ℕ) → result ≡ Some at → at + piece ≤ slots * slot_bytes }
+    ensures in_slot { (at : ℕ) → result ≡ Some at → (slot * slot_bytes ≤ at) × (at + piece ≤ (slot + 1) * slot_bytes) }
+{
+    if slot >= slots || run >= runs || t >= cap_tiles {
+        return None;
+    }
+    let Some(begin) = product(slot, slot_bytes) else { return None };
+    let Some(before) = product(run, cap_tiles) else { return None };
+    let Some(index) = sum(before, t) else { return None };
+    let Some(within) = product(index, piece) else { return None };
+    let Some(behind) = sum(within, piece) else { return None };
+    // a plan whose slots are smaller than their pieces has no such piece
+    if behind > slot_bytes {
+        return None;
+    }
+    sum(begin, within)
+}
+
+/// `pk_slot_better`: whether a slot is a better one to save into than the best so far. The one whose prompt the new
+/// one continues from furthest (`first`), then a free one, then the one used longest ago.
+pub(crate) fn slot_better(first: u64, free: bool, used: u64, best_first: u64, best_free: bool, best_used: u64) -> bool
+    ensures further { best_first < first → result ≡ true }
+    ensures nearer { first < best_first → result ≡ false }
+    ensures free_stays { first ≡ best_first → best_free ≡ true → result ≡ false }
+    ensures free_wins { first ≡ best_first → best_free ≡ false → free ≡ true → result ≡ true }
+    ensures oldest { first ≡ best_first → best_free ≡ false → free ≡ false → (result ≡ true → used < best_used) × (used < best_used → result ≡ true) }
+{
+    if first != best_first {
+        return best_first < first;
+    }
+    if best_free {
+        return false;
+    }
+    free || used < best_used
+}
+
+/// Where nothing is.
+pub(crate) const NOWHERE: usize = usize::MAX;
+
+/// The slot that the next prompt is saved into, as `ParkTier::save` picks it: the best by `slot_better` of those
+/// that are not kept, the first of equals. Slot `i` has `first[i]`, is free if `free[i]` is not 0, and was last used
+/// at `used[i]`.
+pub(crate) fn victim(first: &[u64], free: &[u8], used: &[u64], keep: usize) -> usize
+    ensures one { (result ≡ 18446744073709551615) ⊎ ((result < length first.now) × (result ≢ keep)) }
+{
+    let mut best = NOWHERE;
+    let (mut best_first, mut best_free, mut best_used) = (0u64, false, 0u64);
+    let mut i = 0;
+    while i < first.len() && i < free.len() && i < used.len() {
+        if i != keep {
+            let is_free = free[i] != 0;
+            if best == NOWHERE || slot_better(first[i], is_free, used[i], best_first, best_free, best_used) {
+                best = i;
+                best_first = first[i];
+                best_free = is_free;
+                best_used = used[i];
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+pub(crate) const LIFE_FREE: u8 = 0;
+pub(crate) const LIFE_WRITING: u8 = 1;
+pub(crate) const LIFE_READY: u8 = 2;
+pub(crate) const LIFE_READING: u8 = 3;
+/// No life: what was asked about is none.
+pub(crate) const LIFE_UNKNOWN: u8 = 255;
+
+pub(crate) const BEGIN_WRITE: u8 = 0;
+pub(crate) const WRITE_OK: u8 = 1;
+pub(crate) const WRITE_FAIL: u8 = 2;
+pub(crate) const BEGIN_READ: u8 = 3;
+pub(crate) const READ_OK: u8 = 4;
+pub(crate) const READ_FAIL: u8 = 5;
+pub(crate) const DROP: u8 = 6;
+
+/// `pk_step`: the life of a parking slot after an event.
+pub(crate) fn life_step(life: u8, ev: u8) -> u8
+    ensures known { life ≤ 3 → ev ≤ 6 → result ≤ 3 }
+    ensures dropped { life ≤ 3 → ev ≡ 6 → result ≡ 0 }
+    ensures reads { life ≤ 3 → ev ≤ 6 → result ≡ 3 → (life ≡ 3) ⊎ ((life ≡ 2) × (ev ≡ 3)) }
+    ensures writes { life ≤ 3 → ev ≤ 6 → result ≡ 1 → (life ≡ 1) ⊎ ((ev ≡ 0) × ((life ≡ 0) ⊎ (life ≡ 2))) }
+    ensures ready { life ≤ 3 → ev ≤ 6 → result ≡ 2 → (life ≡ 2) ⊎ ((life ≡ 1) × (ev ≡ 1)) ⊎ ((life ≡ 3) × (ev ≡ 4)) }
+    ensures read_is_kept { life ≡ 3 → ev ≡ 0 → result ≡ 3 }
+{
+    if life > LIFE_READING || ev > DROP {
+        return LIFE_UNKNOWN;
+    }
+    match ev {
+        BEGIN_WRITE => if life == LIFE_FREE || life == LIFE_READY { LIFE_WRITING } else { life },
+        WRITE_OK => if life == LIFE_WRITING { LIFE_READY } else { life },
+        WRITE_FAIL => if life == LIFE_WRITING { LIFE_FREE } else { life },
+        BEGIN_READ => if life == LIFE_READY { LIFE_READING } else { life },
+        READ_OK => if life == LIFE_READING { LIFE_READY } else { life },
+        READ_FAIL => if life == LIFE_READING { LIFE_FREE } else { life },
+        _ => LIFE_FREE,
+    }
+}
+
+/// The lives as a table: entry `7 * life + ev` is the life after event `ev`, for as many entries as `out` has
+/// room for.
+pub(crate) fn life_table(out: &mut [u8]) {
+    let mut i = 0;
+    while i < out.len() {
+        let life = i / 7;
+        out[i] = if life <= 3 { life_step(life as u8, (i % 7) as u8) } else { LIFE_UNKNOWN };
+        i += 1;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_park_admit_gib(bits: u64) -> Num {
+    num(admit_gib(bits))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_park_admit_rows(rows: u64) -> bool {
+    admit_rows(rows)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_park_plan(most: u64, rows: u64, tile: u64, runs: u64, piece: u64, state: u64, ring: u64, planned: u64, usable: u64, opened: bool, plan_out: &mut Plan) {
+    *plan_out = plan(most, rows, tile, runs, piece, state, ring, planned, usable, opened);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_park_piece_at(slot: u64, run: u64, t: u64, slots: u64, runs: u64, cap_tiles: u64, piece: u64, slot_bytes: u64) -> Num {
+    num(piece_at(slot, run, t, slots, runs, cap_tiles, piece, slot_bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_park_slot_better(first: u64, free: bool, used: u64, best_first: u64, best_free: bool, best_used: u64) -> bool {
+    slot_better(first, free, used, best_first, best_free, best_used)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_park_victim(first: &[u64], free: &[u8], used: &[u64], keep: usize) -> usize {
+    victim(first, free, used, keep)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_park_life_step(life: u8, ev: u8) -> u8 {
+    life_step(life, ev)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_park_life_table(out: &mut [u8]) {
+    life_table(out)
+}

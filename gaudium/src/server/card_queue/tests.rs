@@ -1,0 +1,787 @@
+use super::*;
+
+fn dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("gaudium-cardq-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(d.join("queue")).unwrap();
+    d
+}
+
+#[test]
+fn the_view_follows_the_queues_run_order_and_finds_this_server() {
+    let d = dir("view");
+    let me = std::process::id();
+    fs::write(
+        d.join("holder"),
+        "owner=dev/a\nnote=sweep\nsince=1000\nlease_until=2800\nlane=normal\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("queue/1100.5.1"),
+        "owner=dev/b\nlease=20\nlane=normal\nenqueued=1100\npid=5\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join(format!("queue/0.0.1200.{me}.7")),
+        format!("owner=server/g\nlease=10\nlane=priority\nenqueued=1200\npid={me}\n"),
+    )
+    .unwrap();
+    let v = QueueView::read(&d);
+    assert_eq!(
+        v.tickets[0].owner, "server/g",
+        "bytewise: the user lane sorts first"
+    );
+    assert_eq!(v.position_of("server/g", me), Some(0));
+    assert_eq!(v.others("server/g", me, 1300), (1, 200));
+    fs::write(d.join("order"), format!("1100.5.1\n0.0.1200.{me}.7\n")).unwrap();
+    let v = QueueView::read(&d);
+    assert_eq!(
+        v.position_of("server/g", me),
+        Some(1),
+        "the queue's own order wins"
+    );
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_state_directory_follows_the_tool() {
+    let d = dir("tooldir");
+    fs::create_dir_all(d.join("bin")).unwrap();
+    fs::create_dir_all(d.join("links")).unwrap();
+    fs::write(d.join("bin/queue-tool"), "").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(d.join("bin/queue-tool"), fs::Permissions::from_mode(0o755)).unwrap();
+    // earlier on PATH, but not executable: passed over
+    fs::create_dir_all(d.join("plain/bin")).unwrap();
+    fs::write(d.join("plain/bin/queue-tool"), "").unwrap();
+    std::os::unix::fs::symlink(d.join("bin/queue-tool"), d.join("links/queue-tool")).unwrap();
+    let want = fs::canonicalize(&d).unwrap();
+    let path = std::ffi::OsString::from(format!(
+        "/nonexistent:{}:{}",
+        d.join("plain/bin").display(),
+        d.join("links").display()
+    ));
+    let of = |t: &Path| CardQueueConfig::dir_of_tool(t, &path);
+    assert_eq!(
+        of(Path::new("queue-tool")).unwrap(),
+        want,
+        "a bare name is found on PATH"
+    );
+    assert_eq!(of(&d.join("links/queue-tool")).unwrap(), want);
+    assert!(
+        of(Path::new("no-such-tool")).is_err(),
+        "never the working directory"
+    );
+    assert!(of(Path::new("./queue-tool")).is_err());
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn the_estimate_uses_past_jobs_else_leases() {
+    let d = dir("eta");
+    fs::write(
+        d.join("holder"),
+        "owner=dev/a\nsince=1000\nlease_until=2800\nlane=normal\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("queue/1100.5.1"),
+        "owner=joe/b\nlease=20\nlane=normal\nenqueued=1100\npid=5\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("queue/1200.6.1"),
+        "owner=server/g\nlease=10\nlane=normal\nenqueued=1200\npid=6\n",
+    )
+    .unwrap();
+    let v = QueueView::read(&d);
+    let none = History::default();
+    // no history: the holder's lease left (1800 - 300) + joe/b's lease 20 min + start 30
+    let e = estimate(&v, &none, Some(1), 1300, Some(30.0)).unwrap();
+    assert_eq!(
+        e,
+        Eta {
+            secs: 1500 + 1200 + 30,
+            from_history: false
+        }
+    );
+    fs::write(
+        d.join("acct"),
+        "end=1 owner=dev/a lane=normal held_s=400 waited_s=0 opens=1 how=unlock group=\n\
+         end=2 owner=dev/a lane=normal held_s=600 waited_s=0 opens=1 how=unlock group=\n\
+         end=3 owner=dev/a lane=normal held_s=500 waited_s=0 opens=1 how=unlock group=\n\
+         end=4 owner=joe/b2 lane=normal held_s=90 waited_s=0 opens=1 how=unlock group=\n",
+    )
+    .unwrap();
+    let h = History::read(&d);
+    assert_eq!(h.expected("dev/a"), Some(500));
+    assert_eq!(
+        h.expected("joe/b"),
+        Some(90),
+        "an owner without history: its agent's"
+    );
+    let e = estimate(&v, &h, Some(1), 1300, Some(30.0)).unwrap();
+    assert_eq!(
+        e,
+        Eta {
+            secs: 200 + 90 + 30,
+            from_history: true
+        }
+    );
+    fs::write(
+        d.join("holder"),
+        "owner=dev/a\nsince=1000\nlease_until=2800\nstuck=1700\n",
+    )
+    .unwrap();
+    assert_eq!(
+        estimate(&QueueView::read(&d), &h, Some(1), 1300, Some(30.0)),
+        None
+    );
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_short_lane_holder_is_capped_at_its_lease() {
+    let v = QueueView {
+        holder: Some(Holder {
+            owner: "dev/x".into(),
+            note: String::new(),
+            since: 1000,
+            lease_until: 1300,
+            lane: "express".into(),
+            stuck: false,
+            yields: false,
+            progress: String::new(),
+            pid: 7,
+        }),
+        tickets: vec![],
+    };
+    let e = estimate(&v, &History::default(), None, 1100, Some(0.0)).unwrap();
+    assert_eq!(
+        e,
+        Eta {
+            secs: 200,
+            from_history: true
+        }
+    );
+}
+
+#[test]
+fn the_scan_check_sees_a_process_holding_a_fake_device() {
+    let d = dir("scan");
+    let dev = d.join("accel0");
+    fs::write(&dev, "").unwrap();
+    let c = Control::Scan(dev.clone());
+    assert!(device_state(&c).unwrap().free());
+    let held = Holding::open(&dev);
+    assert!(!device_state(&c).unwrap().free());
+    assert!(wait_device_free(&c, Duration::from_millis(100)).is_err());
+    drop(held);
+    assert!(wait_device_free(&c, Duration::from_secs(2)).is_ok());
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A queue tool for the tests: `lock` waits for `grant` in its directory and writes the holder
+/// record, as the real one does; `deaf` makes it ignore TERM, `refuse` exits 9.
+pub(crate) fn fake_tool(d: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let tool = d.join("tool");
+    fs::write(
+        &tool,
+        format!(
+            r#"#!/bin/bash
+D='{}'
+case "$1" in
+version) echo "gaudi-card 2 (test)" ;;
+lock)
+echo "lock $* [$GAUDI_CARDLOCK_DIR]" >> "$D/calls"
+T="$D/queue/0.0.1.$$.1"
+# (before the ticket: a caller that sees it may send TERM at once)
+if [ -e "$D/deaf" ]; then trap '' TERM; else trap 'rm -f "$T"; exit 143' TERM; fi
+printf 'owner=%s\npid=%s\nlane=priority\nlease=10\nenqueued=1\n' "$3" "$PPID" > "$T"
+while [ ! -e "$D/grant" ]; do [ -e "$D/refuse" ] && {{ rm -f "$T"; exit 9; }}; sleep 0.05; done
+rm -f "$D/grant" "$T"
+printf 'owner=%s\npid=%s\nsince=1\nlease_until=9999999999\nlane=priority\nyields=1\n' "$3" "$PPID" > "$D/holder" ;;
+renew) grep -q "^owner=$3$" "$D/holder" 2>/dev/null || exit 2 ;;
+unlock) [ -e "$D/nounlock" ] && exit 2; echo unlock >> "$D/calls"; rm -f "$D/holder" ;;
+esac
+"#,
+            d.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    // a child another test forked meanwhile may still hold the file open for writing, and
+    // then it cannot be run yet
+    until("the tool runs", || {
+        Command::new(&tool).arg("version").output().is_ok()
+    });
+    tool
+}
+
+pub(crate) fn test_config(d: &Path) -> CardQueueConfig {
+    fs::write(d.join("accel0"), "").unwrap();
+    CardQueueConfig {
+        tool: fake_tool(d),
+        dir: d.to_path_buf(),
+        owner: "server/test".into(),
+        lease_min: 10,
+        lane: CardLane::User,
+        limits: IdleLimits {
+            yield_s: 60,
+            pause_s: 10,
+            fair_s: 600,
+            release_s: 0,
+            max_wait_s: 0,
+        },
+        control: Control::Scan(d.join("accel0")),
+        beat_s: 1,
+        release_wait_s: 1,
+        recheck_s: 1,
+    }
+}
+
+pub(crate) fn grant_test_turn(q: &CardQueue) {
+    let mut g = q.lock();
+    g.member.apply(CsEvent::CsEvWant);
+    g.member.apply(CsEvent::CsEvGranted);
+    g.member.apply(CsEvent::CsEvLoaded);
+}
+
+pub(crate) fn lose_test_turn(q: &CardQueue) {
+    q.lock().lost = true;
+}
+
+fn queue(name: &str) -> (PathBuf, Arc<CardQueue>) {
+    let d = dir(name);
+    let q = CardQueue::new(test_config(&d));
+    q.start();
+    (d, q)
+}
+
+fn until(what: &str, f: impl Fn() -> bool) {
+    // Ends as soon as `f` holds: the limit only has to outlast a loaded host.
+    let t0 = Instant::now();
+    while !f() {
+        assert!(t0.elapsed() < Duration::from_secs(60), "{what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn calls(d: &Path) -> String {
+    fs::read_to_string(d.join("calls")).unwrap_or_default()
+}
+
+/// A process that holds the fake device until it is dropped.
+struct Holding(Child);
+impl Holding {
+    fn open(dev: &Path) -> Self {
+        let c = Command::new("bash")
+            .arg("-c")
+            .arg(format!("exec 3<'{}'; exec sleep 60", dev.display()))
+            .spawn()
+            .unwrap();
+        until("the fake device is held", || !scan_holders(dev).is_empty());
+        Self(c)
+    }
+}
+impl Drop for Holding {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_request_waits_for_the_grant_loads_and_the_lock_goes_back_after_the_device_check() {
+    let (d, q) = queue("grant");
+    assert!(q
+        .begin_load()
+        .unwrap_err()
+        .contains("does not have the card's turn"));
+    let w = q.want();
+    until("queued", || q.state() == CsState::CsQueued);
+    until("a ticket", || {
+        fs::read_dir(d.join("queue")).unwrap().count() == 1
+    });
+    assert!(calls(&d).contains("--priority"), "{}", calls(&d));
+    assert!(calls(&d).contains("--note inference server "));
+    // the tool works on the directory the server reads, whatever the environment says
+    assert!(
+        calls(&d).contains(&format!("[{}]", d.display())),
+        "{}",
+        calls(&d)
+    );
+    let st = q.status(None);
+    assert_eq!(st.show.as_ref().unwrap().0, "queued", "{:?}", st.show);
+    fs::write(d.join("grant"), "").unwrap();
+    q.wait_turn(&|| false).unwrap();
+    q.begin_load().unwrap();
+    q.end_load(true);
+    drop(w);
+    assert!(q.status(None).holds && q.state() == CsState::CsHeld);
+    assert!(!calls(&d).contains("unlock"));
+    // the engine is dropped but something still holds the device: the lock is kept
+    let held = Holding::open(&d.join("accel0"));
+    q.released_engine("test");
+    assert_eq!(q.state(), CsState::CsStuck);
+    assert!(!calls(&d).contains("unlock") && d.join("holder").exists());
+    assert!(q.wait_turn(&|| false).unwrap_err().contains("stuck"));
+    drop(held);
+    until("the recheck gives the lock back", || {
+        q.state() == CsState::CsOff
+    });
+    until("unlocked", || calls(&d).contains("unlock"));
+    q.shutdown();
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_unlock_that_fails_is_tried_again_with_the_lock_kept() {
+    let (d, q) = queue("nounlock");
+    fs::write(d.join("nounlock"), "").unwrap();
+    let w = q.want();
+    fs::write(d.join("grant"), "").unwrap();
+    q.wait_turn(&|| false).unwrap();
+    q.begin_load().unwrap();
+    q.end_load(true);
+    drop(w);
+    q.released_engine("test");
+    assert_eq!(q.state(), CsState::CsStuck);
+    assert!(d.join("holder").exists());
+    // no second ticket behind this server's own lock
+    let w = q.want();
+    assert!(q
+        .wait_turn(&|| false)
+        .unwrap_err()
+        .contains("did not take the lock back"));
+    drop(w);
+    fs::remove_file(d.join("nounlock")).unwrap();
+    until("unlocked", || {
+        q.state() == CsState::CsOff && !d.join("holder").exists()
+    });
+    q.shutdown();
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_busy_device_is_never_opened_even_with_the_grant() {
+    let (d, q) = queue("busy");
+    let w = q.want();
+    fs::write(d.join("grant"), "").unwrap();
+    q.wait_turn(&|| false).unwrap();
+    let held = Holding::open(&d.join("accel0"));
+    assert!(q
+        .begin_load()
+        .unwrap_err()
+        .contains("not opening the device"));
+    q.end_load(false);
+    assert_eq!(
+        q.state(),
+        CsState::CsStuck,
+        "the failed load keeps the lock on a busy device"
+    );
+    drop(held);
+    drop(w);
+    until("given back", || q.state() == CsState::CsOff);
+    q.shutdown();
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_cancelled_wait_leaves_the_queue() {
+    let (d, q) = queue("cancel");
+    let w = q.want();
+    until("a ticket", || {
+        fs::read_dir(d.join("queue")).unwrap().count() == 1
+    });
+    assert!(q.wait_turn(&|| true).unwrap_err().contains("cancelled"));
+    drop(w);
+    until("the ticket is gone", || {
+        fs::read_dir(d.join("queue")).unwrap().count() == 0
+    });
+    assert_eq!(q.state(), CsState::CsOff);
+    // and the next request queues again
+    let w = q.want();
+    until("queued again", || {
+        calls(&d).matches("lock --owner").count() == 2
+    });
+    drop(w);
+    q.shutdown();
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_grant_that_comes_after_the_cancel_is_given_back_unopened() {
+    let (d, q) = queue("late");
+    fs::write(d.join("deaf"), "").unwrap();
+    let w = q.want();
+    until("a ticket", || {
+        fs::read_dir(d.join("queue")).unwrap().count() == 1
+    });
+    drop(w);
+    until("cancelled", || q.state() == CsState::CsOff);
+    // no second waiter while the first one still has its ticket
+    let w = q.want();
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(calls(&d).matches("lock --owner").count(), 1);
+    drop(w);
+    fs::write(d.join("grant"), "").unwrap();
+    until("given back", || calls(&d).contains("unlock"));
+    // (the state leaves CsYielding once the unlock has returned)
+    until("off again", || q.state() == CsState::CsOff);
+    assert!(!d.join("holder").exists());
+    q.shutdown();
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_unused_grant_goes_back() {
+    let (d, q) = queue("unused");
+    fs::write(d.join("grant"), "").unwrap();
+    let w = q.want();
+    until("granted", || q.state() == CsState::CsOpening);
+    drop(w);
+    until("given back", || {
+        q.state() == CsState::CsOff && calls(&d).contains("unlock")
+    });
+    q.shutdown();
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_stopping_server_gives_an_unused_grant_back_and_loads_nothing() {
+    let (d, q) = queue("stop");
+    fs::write(d.join("grant"), "").unwrap();
+    let w = q.want();
+    q.wait_turn(&|| false).unwrap();
+    // a request still waits, and the load has not begun
+    q.shutdown();
+    assert_eq!(q.state(), CsState::CsOff);
+    assert!(calls(&d).contains("unlock") && !d.join("holder").exists());
+    assert!(q.begin_load().is_err());
+    drop(w);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_load_that_waits_for_the_device_while_the_server_stops_opens_nothing() {
+    let (d, q) = queue("stopload");
+    fs::write(d.join("grant"), "").unwrap();
+    let w = q.want();
+    q.wait_turn(&|| false).unwrap();
+    let held = Holding::open(&d.join("accel0"));
+    thread::scope(|s| {
+        let load = s.spawn(|| {
+            let r = q.begin_load();
+            q.end_load(false);
+            r
+        });
+        until("the load has begun", || q.lock().loading);
+        q.stop();
+        drop(held);
+        assert!(load.join().unwrap().unwrap_err().contains("server stops"));
+    });
+    q.shutdown();
+    assert!(q.state() == CsState::CsOff && !d.join("holder").exists());
+    drop(w);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_parked_server_gives_its_grant_back_and_opens_nothing() {
+    let (d, q) = queue("parkgrant");
+    fs::write(d.join("grant"), "").unwrap();
+    let w = q.want();
+    q.wait_turn(&|| false).unwrap();
+    q.set_parked(true);
+    until("given back", || {
+        q.state() == CsState::CsOff && calls(&d).contains("unlock")
+    });
+    assert!(q.begin_load().is_err());
+    drop(w);
+    q.shutdown();
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_lock_broken_while_held_is_released_under_the_next_job() {
+    let (d, q) = queue("brokenbusy");
+    let w = q.want();
+    fs::write(d.join("grant"), "").unwrap();
+    q.wait_turn(&|| false).unwrap();
+    q.begin_load().unwrap();
+    q.end_load(true);
+    drop(w);
+    // the next job has the lock and is on the device
+    fs::write(
+        d.join("holder"),
+        "owner=dev/other\npid=1\nsince=1\nlease_until=2\n",
+    )
+    .unwrap();
+    let held = Holding::open(&d.join("accel0"));
+    q.released_engine("test");
+    assert_eq!(q.state(), CsState::CsOff, "not stuck behind another's job");
+    assert!(!calls(&d).contains("unlock") && d.join("holder").exists());
+    drop(held);
+    q.shutdown();
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_holder_record_that_cannot_be_read_keeps_the_lock() {
+    let (d, q) = queue("unreadable");
+    let w = q.want();
+    fs::write(d.join("grant"), "").unwrap();
+    q.wait_turn(&|| false).unwrap();
+    q.begin_load().unwrap();
+    q.end_load(true);
+    drop(w);
+    let record = fs::read_to_string(d.join("holder")).unwrap();
+    fs::write(d.join("holder"), "").unwrap();
+    let held = Holding::open(&d.join("accel0"));
+    q.released_engine("test");
+    assert_eq!(q.state(), CsState::CsStuck);
+    fs::write(d.join("holder"), record).unwrap();
+    drop(held);
+    until("given back", || {
+        q.state() == CsState::CsOff && !d.join("holder").exists()
+    });
+    q.shutdown();
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_stuck_server_whose_lock_is_broken_is_free_under_the_next_job() {
+    let (d, q) = queue("stuckbroken");
+    let w = q.want();
+    fs::write(d.join("grant"), "").unwrap();
+    q.wait_turn(&|| false).unwrap();
+    q.begin_load().unwrap();
+    q.end_load(true);
+    drop(w);
+    let held = Holding::open(&d.join("accel0"));
+    q.released_engine("test");
+    assert_eq!(q.state(), CsState::CsStuck);
+    fs::write(
+        d.join("holder"),
+        "owner=dev/other\npid=1\nsince=1\nlease_until=2\n",
+    )
+    .unwrap();
+    until("not stuck", || q.state() == CsState::CsOff);
+    assert!(!calls(&d).contains("unlock") && d.join("holder").exists());
+    drop(held);
+    q.shutdown();
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_refusal_fails_the_waiting_request_with_the_reason_and_the_next_one_queues() {
+    let (d, q) = queue("refuse");
+    fs::write(d.join("refuse"), "").unwrap();
+    let w = q.want();
+    let e = q.wait_turn(&|| false).unwrap_err();
+    assert!(e.contains("STUCK"), "{e}");
+    fs::remove_file(d.join("refuse")).unwrap();
+    // also while the first request still counts (overlapping requests never block the queue)
+    let w2 = q.want();
+    fs::write(d.join("grant"), "").unwrap();
+    q.wait_turn(&|| false).unwrap();
+    drop((w, w2));
+    q.shutdown();
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_parked_server_neither_queues_nor_keeps_its_ticket() {
+    let (d, q) = queue("parked");
+    let w = q.want();
+    until("a ticket", || {
+        fs::read_dir(d.join("queue")).unwrap().count() == 1
+    });
+    q.set_parked(true);
+    assert!(q.wait_turn(&|| false).unwrap_err().contains("parked"));
+    until("the ticket is gone", || {
+        fs::read_dir(d.join("queue")).unwrap().count() == 0
+    });
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(calls(&d).matches("lock --owner").count(), 1);
+    q.set_parked(false);
+    until("queued again", || {
+        calls(&d).matches("lock --owner").count() == 2
+    });
+    drop(w);
+    q.shutdown();
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_broken_lock_reopens_nothing() {
+    let (d, q) = queue("reopen");
+    let w = q.want();
+    fs::write(d.join("grant"), "").unwrap();
+    q.wait_turn(&|| false).unwrap();
+    q.begin_load().unwrap();
+    q.end_load(true);
+    drop(w); // (a waiting request would queue again at once)
+    fs::remove_file(d.join("holder")).unwrap();
+    let e = q.reopen_if_held().unwrap_err();
+    assert!(e.contains("no longer lists this server"), "{e}");
+    assert_eq!(q.state(), CsState::CsOff);
+    assert!(!q.has_turn());
+    // nor is a lock broken between the grant and the load loaded on
+    let w = q.want();
+    fs::write(d.join("grant"), "").unwrap();
+    q.wait_turn(&|| false).unwrap();
+    fs::remove_file(d.join("holder")).unwrap();
+    assert!(q
+        .begin_load()
+        .unwrap_err()
+        .contains("no longer lists this server"));
+    drop(w);
+    q.end_load(false);
+    assert_eq!(q.state(), CsState::CsOff);
+    q.shutdown();
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_lock_broken_from_outside_releases_the_engine_at_the_first_idle_moment() {
+    let (d, q) = queue("broken");
+    let w = q.want();
+    fs::write(d.join("grant"), "").unwrap();
+    q.wait_turn(&|| false).unwrap();
+    q.begin_load().unwrap();
+    q.end_load(true);
+    drop(w);
+    assert_eq!(q.idle_verdict(0, 0, true, 0), None);
+    fs::write(
+        d.join("holder"),
+        "owner=dev/other\npid=1\nsince=1\nlease_until=2\n",
+    )
+    .unwrap();
+    until("noticed", || q.idle_verdict(0, 0, true, 0).is_some());
+    assert_eq!(
+        q.idle_verdict(1, 0, true, 0),
+        None,
+        "never while a request runs"
+    );
+    q.shutdown();
+    let _ = fs::remove_dir_all(&d);
+}
+
+// #263: with a max wait set, chats that leave no pause still let a job in, between two of them
+#[test]
+fn past_the_max_wait_the_card_goes_back_between_two_requests() {
+    let d = dir("maxwait");
+    let mut cfg = test_config(&d);
+    cfg.limits.max_wait_s = 1800;
+    let q = CardQueue::new(cfg);
+    q.start();
+    let w = q.want();
+    fs::write(d.join("grant"), "").unwrap();
+    q.wait_turn(&|| false).unwrap();
+    q.begin_load().unwrap();
+    q.end_load(true);
+    drop(w);
+    let job = |waited: u64| {
+        fs::write(
+            d.join("queue/5.5.5"),
+            format!("owner=dev/a\npid=5\nlane=normal\nlease=30\nenqueued={}\n", now_unix() - waited),
+        )
+        .unwrap();
+        q.lock().view_at = None;
+    };
+    // a chat runs or waits for its turn at every look: no pause ever comes
+    job(1799);
+    assert!(!q.max_wait_due(false));
+    assert_eq!(q.idle_verdict(0, 1, false, 0), None, "the fair pause never comes");
+    job(1800);
+    assert!(q.max_wait_due(false));
+    assert!(!q.max_wait_due(true), "hold beats it");
+    assert_eq!(q.idle_verdict(1, 1, false, 0), None, "never while a request runs");
+    let why = q.idle_verdict(0, 1, false, 0).unwrap();
+    assert!(why.contains("dev/a") && why.contains("between two requests"), "{why}");
+    q.shutdown();
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_waiting_job_gets_the_card_after_the_yield_time_and_hold_keeps_it() {
+    let (d, q) = queue("yield");
+    let w = q.want();
+    fs::write(d.join("grant"), "").unwrap();
+    q.wait_turn(&|| false).unwrap();
+    q.begin_load().unwrap();
+    q.end_load(true);
+    drop(w);
+    assert_eq!(q.idle_verdict(0, 0, false, 99_999), None, "nobody waits");
+    let now = now_unix();
+    fs::write(
+        d.join("queue/5.5.5"),
+        format!("owner=dev/a\npid=5\nlane=normal\nlease=30\nenqueued={now}\n"),
+    )
+    .unwrap();
+    q.lock().view_at = None;
+    assert_eq!(q.idle_verdict(0, 0, false, 59), None);
+    let why = q.idle_verdict(0, 0, false, 60).unwrap();
+    assert!(why.contains("dev/a"), "{why}");
+    assert_eq!(q.idle_verdict(0, 0, true, 99_999), None, "hold");
+    let w = q.want();
+    assert_eq!(q.idle_verdict(0, 0, false, 60), None, "a load wants the card");
+    drop(w);
+    q.shutdown();
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_teardown_failure_keeps_the_lock_without_unlocking_even_when_device_is_free() {
+    for from_opening in [false, true] {
+        let suffix = if from_opening { "td_open" } else { "td_held" };
+        let (d, q) = queue(suffix);
+        let w = q.want();
+        fs::write(d.join("grant"), "").unwrap();
+        q.wait_turn(&|| false).unwrap();
+        q.begin_load().unwrap();
+        if !from_opening {
+            q.end_load(true);
+        }
+        drop(w);
+        assert!(device_state(&q.cfg.control).unwrap().free());
+        assert!(d.join("holder").exists());
+
+        q.teardown_failed("injected synDestroy failure");
+        assert_eq!(q.state(), CsState::CsStuck);
+        assert!(d.join("holder").exists(), "lock must remain held");
+        assert!(!calls(&d).contains("unlock"), "must never unlock: {}", calls(&d));
+
+        // Defensive `released_engine` after `teardown_failed` is already latched must not deadlock.
+        q.released_engine("defensive release while latched");
+        assert_eq!(q.state(), CsState::CsStuck);
+        assert!(d.join("holder").exists(), "lock must remain held");
+
+        // Clearing park or waiting across recheck ticks must not unlock or allow opening.
+        q.set_parked(false);
+        assert!(q.lock().parked);
+        thread::sleep(Duration::from_millis(1200));
+        assert_eq!(q.state(), CsState::CsStuck);
+        assert!(d.join("holder").exists());
+        assert!(!calls(&d).contains("unlock"), "recheck unlocked: {}", calls(&d));
+        assert!(q.reopen_if_held().unwrap_err().contains("injected synDestroy failure"));
+        assert!(q.begin_load().unwrap_err().contains("injected synDestroy failure"));
+        if from_opening {
+            q.end_load(false);
+            assert_eq!(q.state(), CsState::CsStuck);
+        }
+        assert!(q.wait_turn(&|| false).unwrap_err().contains("injected synDestroy failure"));
+
+        q.shutdown();
+        let _ = fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn lanes_parse() {
+    assert_eq!(CardLane::parse("user").unwrap(), CardLane::User);
+    assert!(CardLane::parse("vip").is_err());
+}

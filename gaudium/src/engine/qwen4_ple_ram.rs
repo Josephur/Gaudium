@@ -15,7 +15,9 @@ use crate::engine::qwen4::ple_storage;
 use crate::engine::qwen4_ple::{
     advise, read_row_bf16_at, FileAdvice, RowDtype, ShardRef,
 };
-use crate::hostmem::{AnonMap, HostMemory};
+use crate::engine::host_table::{Kept, Notes, Seen};
+use crate::hostmem::{Admitted, AnonMap, HostMemory};
+use crate::shared_mem::SharedMap;
 
 /// Default chunk granularity (64 MiB): ~611 chunks for the 38.15 GiB Qwen4-35B table
 /// (well below Linux `vm.max_map_count`, and dropping one bad chunk loses only ~0.16% of RAM).
@@ -169,6 +171,24 @@ pub(crate) struct PleActivity {
     pub(crate) ram_rows: AtomicU64,
     pub(crate) disk_rows: AtomicU64,
     pub(crate) disk_wait_ns: AtomicU64,
+    /// The notes of all cards that read the server's one table.
+    group: OnceLock<Group>,
+}
+
+/// The end of a shared table a process has.
+enum Group {
+    /// It fills the table.
+    Keeper(Arc<Kept>),
+    Reader(Arc<Seen>),
+}
+
+impl Group {
+    fn notes(&self) -> &Notes {
+        match self {
+            Self::Keeper(k) => &k.notes,
+            Self::Reader(s) => &s.notes,
+        }
+    }
 }
 
 pub(crate) struct DiskMissGuard<'a>(&'a PleActivity);
@@ -189,6 +209,7 @@ impl PleActivity {
             ram_rows: AtomicU64::new(0),
             disk_rows: AtomicU64::new(0),
             disk_wait_ns: AtomicU64::new(0),
+            group: OnceLock::new(),
         }
     }
 
@@ -200,6 +221,9 @@ impl PleActivity {
 
     pub(crate) fn note_lookup(&self) {
         self.last_lookup_ms.store(self.now_ms(), Ordering::Relaxed);
+        if let Some(g) = self.group.get() {
+            g.notes().lookup();
+        }
     }
 
     pub(crate) fn begin_disk_miss(&self) -> DiskMissGuard<'_> {
@@ -207,6 +231,10 @@ impl PleActivity {
         self.last_lookup_ms.store(now, Ordering::Relaxed);
         self.last_disk_miss_ms.store(now, Ordering::Relaxed);
         self.in_flight_misses.fetch_add(1, Ordering::AcqRel);
+        if let Some(g) = self.group.get() {
+            g.notes().lookup();
+            g.notes().miss();
+        }
         DiskMissGuard(self)
     }
 
@@ -216,12 +244,12 @@ impl PleActivity {
 
     fn recent_disk_miss(&self, window_ms: u64) -> bool {
         let last = self.last_disk_miss_ms.load(Ordering::Relaxed);
-        last != 0 && self.now_ms().saturating_sub(last) <= window_ms
+        last != 0 && self.now_ms().saturating_sub(last) <= window_ms || self.group.get().is_some_and(|g| g.notes().missed(window_ms))
     }
 
     fn recent_lookup(&self, window_ms: u64) -> bool {
         let last = self.last_lookup_ms.load(Ordering::Relaxed);
-        last != 0 && self.now_ms().saturating_sub(last) <= window_ms
+        last != 0 && self.now_ms().saturating_sub(last) <= window_ms || self.group.get().is_some_and(|g| g.notes().looked_up(window_ms))
     }
 }
 
@@ -236,6 +264,8 @@ pub(crate) struct TableKey {
     pub(crate) ple_layer_index: u64,
     pub(crate) total_rows: u64,
     pub(crate) row_width: usize,
+    /// The one the server keeps for several cards.
+    pub(crate) group: bool,
 }
 
 static SHARED_TABLES: OnceLock<Mutex<HashMap<TableKey, Weak<ResidentTable>>>> = OnceLock::new();
@@ -248,10 +278,40 @@ fn registry() -> &'static Mutex<HashMap<TableKey, Weak<ResidentTable>>> {
 // Chunked resident table + background loader + checksum scrubber
 // ---------------------------------------------------------------------------
 
+/// The memory of a chunk: this process's own, or a part of the table it keeps for several cards.
+enum Room {
+    Own(AnonMap),
+    Shared(SharedMap),
+}
+
+impl Room {
+    fn take(kept: Option<&Kept>, chunk: usize, bytes: u64, leave: &mut Admitted) -> Result<Self, String> {
+        match kept {
+            None => AnonMap::base_pages(bytes, leave).map(Self::Own),
+            Some(kept) => kept.chunk(chunk, leave).map(Self::Shared),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Own(m) => m.as_slice(),
+            Self::Shared(m) => m.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Own(m) => m.as_mut_slice(),
+            Self::Shared(m) => m.as_mut_slice(),
+        }
+    }
+}
+
 enum ChunkState {
     Unloaded,
     Loaded {
-        map: AnonMap,
+        map: Room,
         bytes: usize,
         checksum: [u64; 2],
     },
@@ -266,10 +326,14 @@ pub(crate) struct ResidentBacking {
     pub(crate) shard_rows: u64,
     pub(crate) shards: Vec<ShardRef>,
     pub(crate) files: Arc<Vec<File>>,
+    /// Where the table goes if several cards read it.
+    pub(crate) kept: Option<Arc<Kept>>,
 }
 
 struct ResidentInner {
     chunks: Vec<RwLock<ChunkState>>,
+    /// Several cards read this table: they learn from it which chunks are there.
+    kept: Option<Arc<Kept>>,
     dtype: RowDtype,
     chunk_rows: u64,
     total_rows: u64,
@@ -280,6 +344,8 @@ struct ResidentInner {
     loaded_bytes: AtomicU64,
     corrupt_chunks: AtomicU64,
     load_finished: AtomicBool,
+    /// Loading may begin.
+    go: AtomicBool,
     stop: AtomicBool,
     stop_lock: Mutex<()>,
     stop_cv: Condvar,
@@ -330,6 +396,9 @@ impl ResidentInner {
                 self.loaded_chunks.fetch_sub(1, Ordering::Relaxed);
                 self.loaded_bytes.fetch_sub(b, Ordering::Relaxed);
                 self.corrupt_chunks.fetch_add(1, Ordering::Relaxed);
+                if let Some(kept) = &self.kept {
+                    kept.damaged(chunk_idx);
+                }
                 old
             })
         };
@@ -431,7 +500,12 @@ impl ResidentTable {
         Self::open_or_start_inner(key, backing, activity, target_bytes, prefix_reserve, chunk_rows, Some(host))
     }
 
-    fn open_or_start_inner(
+    /// The table of `key`, if this process has it.
+    pub(crate) fn live(key: &TableKey) -> Option<Arc<Self>> {
+        registry().lock().unwrap().get(key).and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn open_or_start_inner(
         key: TableKey,
         backing: ResidentBacking,
         activity: Arc<PleActivity>,
@@ -486,8 +560,12 @@ impl ResidentTable {
         let num_chunks = total_rows.div_ceil(chunk_rows) as usize;
         let target_chunks = Self::chunks_for_budget(total_rows, row_width, chunk_rows, target_bytes);
         let chunks = (0..num_chunks).map(|_| RwLock::new(ChunkState::Unloaded)).collect();
+        if let Some(kept) = &backing.kept {
+            let _ = activity.group.set(Group::Keeper(Arc::clone(kept)));
+        }
         let inner = Arc::new(ResidentInner {
             chunks,
+            kept: backing.kept.clone(),
             dtype: backing.dtype,
             chunk_rows,
             total_rows,
@@ -497,6 +575,7 @@ impl ResidentTable {
             loaded_bytes: AtomicU64::new(0),
             corrupt_chunks: AtomicU64::new(0),
             load_finished: AtomicBool::new(target_chunks == 0),
+            go: AtomicBool::new(backing.kept.is_none()),
             stop: AtomicBool::new(false),
             stop_lock: Mutex::new(()),
             stop_cv: Condvar::new(),
@@ -545,12 +624,20 @@ impl ResidentTable {
         if end > *bytes || dst.len() != bf16_width {
             return false;
         }
-        let kept = &map.as_slice()[off..end];
-        match &self.inner.dtype {
-            codes @ RowDtype::Fp8(_) => codes.to_bf16(kept, dst),
-            RowDtype::Bf16 | RowDtype::F32 => dst.copy_from_slice(kept),
-        }
+        kept_to_bf16(&self.inner.dtype, &map.as_slice()[off..end], dst);
         true
+    }
+
+    /// Where the process of a card finds this table, if it is one for several cards.
+    pub(crate) fn place(&self) -> Option<String> {
+        self.inner.kept.as_ref().map(|k| k.place())
+    }
+
+    /// Lets a table for several cards load: they all have their weights.
+    pub(crate) fn begin(&self) {
+        let _g = self.inner.stop_lock.lock().unwrap();
+        self.inner.go.store(true, Ordering::Release);
+        self.inner.stop_cv.notify_all();
     }
 
     pub(crate) fn loaded_chunks(&self) -> u64 {
@@ -614,6 +701,68 @@ impl Drop for ResidentTable {
         }
         if let Some(handle) = self.thread.lock().unwrap().take() {
             let _ = handle.join();
+        }
+    }
+}
+
+/// The BF16 bytes of a row as it is kept in memory.
+#[inline]
+fn kept_to_bf16(dtype: &RowDtype, kept: &[u8], dst: &mut [u8]) {
+    match dtype {
+        codes @ RowDtype::Fp8(_) => codes.to_bf16(kept, dst),
+        RowDtype::Bf16 | RowDtype::F32 => dst.copy_from_slice(kept),
+    }
+}
+
+/// The server's one table, as the process of a card reads it.
+pub(crate) struct GroupTable {
+    seen: Arc<Seen>,
+    dtype: RowDtype,
+    chunk_rows: u64,
+    row_width: usize,
+}
+
+impl GroupTable {
+    pub(crate) fn new(seen: Seen, dtype: RowDtype, chunk_rows: u64, row_width: usize, activity: &PleActivity) -> Self {
+        let seen = Arc::new(seen);
+        let _ = activity.group.set(Group::Reader(Arc::clone(&seen)));
+        Self { seen, dtype, chunk_rows, row_width }
+    }
+
+    // TODO(rusty-bends-overhaul): a row comes whole from its own place in a chunk that is there, or not at all.
+    #[inline]
+    fn try_read_row(&self, row: u64, dst: &mut [u8]) -> bool {
+        let Some(chunk) = self.seen.chunk((row / self.chunk_rows) as usize) else { return false };
+        let off = (row % self.chunk_rows) as usize * self.row_width;
+        let Some(kept) = chunk.get(off..off + self.row_width) else { return false };
+        if dst.len() != self.row_width / self.dtype.kept() as usize * 2 {
+            return false;
+        }
+        kept_to_bf16(&self.dtype, kept, dst);
+        true
+    }
+}
+
+/// A table in host memory: this process's own, or the one the server keeps for all cards.
+pub(crate) enum InRam {
+    Own(Arc<ResidentTable>),
+    Group(GroupTable),
+}
+
+impl InRam {
+    #[inline]
+    pub(crate) fn try_read_row(&self, row: u64, dst: &mut [u8]) -> bool {
+        match self {
+            Self::Own(t) => t.try_read_row(row, dst),
+            Self::Group(t) => t.try_read_row(row, dst),
+        }
+    }
+
+    /// Chunks in memory, all chunks, bytes in memory, and damaged chunks.
+    pub(crate) fn counts(&self) -> (u64, u64, u64, u64) {
+        match self {
+            Self::Own(t) => (t.loaded_chunks(), t.total_chunks(), t.loaded_bytes(), t.corrupt_chunks()),
+            Self::Group(t) => (t.seen.loaded_chunks(), t.seen.chunks(), t.seen.loaded_bytes(), t.seen.damaged_chunks()),
         }
     }
 }
@@ -737,7 +886,7 @@ fn load_chunk_worker(
                 return;
             }
         };
-        let mut map = match AnonMap::base_pages(chunk_bytes as u64, &mut leave) {
+        let mut map = match Room::take(inner.kept.as_deref(), chunk_idx, chunk_bytes as u64, &mut leave) {
             Ok(m) => m,
             Err(why) => {
                 stop_loading.store(true, Ordering::Release);
@@ -837,6 +986,9 @@ fn load_chunk_worker(
 
         if io_failed {
             drop(map);
+            if let Some(Err(e)) = inner.kept.as_ref().map(|k| k.forget(chunk_idx)) {
+                eprintln!("[gaudium] PLE L{}: chunk {chunk_idx} keeps its memory: {e}", inner.layer_label);
+            }
             continue;
         }
         let expected = hasher.finish();
@@ -845,6 +997,9 @@ fn load_chunk_worker(
             drop(map);
             *inner.chunks[chunk_idx].write().unwrap() = ChunkState::Corrupt;
             inner.corrupt_chunks.fetch_add(1, Ordering::Relaxed);
+            if let Some(kept) = &inner.kept {
+                kept.damaged(chunk_idx);
+            }
             eprintln!(
                 "[gaudium] PLE L{}: checksum mismatch immediately after loading chunk {} (rows {}..{}, expected {:016x}{:016x}, got {:016x}{:016x}); keeping chunk on file reads",
                 inner.layer_label,
@@ -863,6 +1018,9 @@ fn load_chunk_worker(
             bytes: chunk_bytes,
             checksum: expected,
         };
+        if let Some(kept) = &inner.kept {
+            kept.there(chunk_idx);
+        }
         inner.loaded_chunks.fetch_add(1, Ordering::Relaxed);
         inner.loaded_bytes.fetch_add(chunk_bytes as u64, Ordering::Relaxed);
     }
@@ -877,6 +1035,11 @@ fn background_load_and_scrub(
     pace_for_replies: bool,
     host_override: Option<HostMemory>,
 ) {
+    while !inner.go.load(Ordering::Acquire) {
+        if inner.wait_stop(Duration::from_millis(250)) {
+            return;
+        }
+    }
     let start_time = Instant::now();
     let next_chunk = AtomicUsize::new(0);
     let stop_loading = AtomicBool::new(false);
