@@ -217,7 +217,7 @@ pub(crate) fn wide_commands_of(config: Option<&Path>, images: Option<&Path>) -> 
 }
 
 thread_local! {
-    static CHOSEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static CHOSEN: std::cell::Cell<Option<(u64, usize)>> = const { std::cell::Cell::new(None) };
 }
 
 /// The command area a parent chose for the load its thread is starting. While this lives, the
@@ -232,7 +232,7 @@ thread_local! {
 // made; the choice of one load never reaches another thread or outlives its guard.
 #[must_use = "the choice ends when this is dropped"]
 pub(crate) struct CommandArea {
-    before: Option<u64>,
+    before: Option<(u64, usize)>,
     wide: u64,
 }
 
@@ -240,13 +240,18 @@ impl CommandArea {
     /// The bytes of commands the wide area has beyond the common one, on each card.
     pub(crate) const WIDE: u64 = MAX_COMPACT_WIDE_SHARED_BYTES - MAX_COMPACT_SHARED_BYTES;
 
-    fn enter(wide: u64) -> Self {
-        Self { before: CHOSEN.replace(Some(wide)), wide }
+    fn enter(wide: u64, lanes: usize) -> Self {
+        Self { before: CHOSEN.replace(Some((wide, lanes))), wide }
     }
 
     /// The bytes beyond the common ones of the load this thread is starting, once chosen.
     pub(crate) fn chosen() -> Option<u64> {
-        CHOSEN.get()
+        CHOSEN.get().map(|(bytes, _)| bytes)
+    }
+
+    /// Only the multi-lane plan keeps the small tiles in a larger command area.
+    pub(crate) fn wide_for_lanes() -> bool {
+        CHOSEN.get().is_some_and(|(bytes, lanes)| bytes > 0 && lanes > 1)
     }
 
     /// The bytes beyond the common ones this choice gives the load.
@@ -258,8 +263,15 @@ impl CommandArea {
     /// else in the common one. `plan` reads the choice through [`Self::chosen`] and charges the
     /// bytes to each card ([`routed_config`] does at the open).
     pub(crate) fn choose<T>(available: bool, plan: impl Fn() -> Result<T, String>) -> Result<(Self, T), String> {
+        Self::choose_for_lanes(available, 1, plan)
+    }
+
+    // TODO(rusty-bends-overhaul): the lane count and command bytes follow the same scope through fallback.
+    pub(crate) fn choose_for_lanes<T>(
+        available: bool, lanes: usize, plan: impl Fn() -> Result<T, String>,
+    ) -> Result<(Self, T), String> {
         if available {
-            let area = Self::enter(Self::WIDE);
+            let area = Self::enter(Self::WIDE, lanes);
             match plan() {
                 Ok(made) => return Ok((area, made)),
                 Err(why) => eprintln!(
@@ -268,7 +280,7 @@ impl CommandArea {
                 ),
             }
         }
-        let area = Self::enter(0);
+        let area = Self::enter(0, lanes);
         let made = plan()?;
         Ok((area, made))
     }
@@ -331,9 +343,8 @@ pub(crate) enum NemoArea {
 /// on the routed NIC images, in weight and K/V formats the wide tiles were measured with
 /// (`measured`) or others. No file is touched.
 ///
-/// The engine offers the wide area where the switch is unset, the load is one lane on one card
-/// in the measured formats (the only place the wide area is measured to win; several cards or
-/// lanes and other formats keep what they had),
+/// The engine offers the wide area where the switch is unset, one card serves one to four lanes
+/// in the formats measured for that layout,
 /// no reader runs, and the workers start on a staged profile: the one named for them, else this process's own with the
 /// Reports image. A process on a wide patch of its own keeps it for its workers as before.
 // TODO(rusty-bends-overhaul): a worker that is started on a named profile is never planned with
@@ -356,7 +367,7 @@ pub(crate) fn nemo_area(reader: bool, cards: usize, lanes: usize, measured: bool
 /// wide patch of its own (`own`), the Reports profile it was started on (`staged`), the reader,
 /// the cards, the lanes and the formats.
 // TODO(rusty-bends-overhaul): unset, the switch offers the wide area to no load with a reader,
-// more than one card or lane, or formats it was not measured with.
+// multiple cards, more than four lanes or unmeasured formats.
 #[allow(clippy::too_many_arguments)]
 fn nemo_area_of(
     switch: Option<&std::ffi::OsStr>,
@@ -369,7 +380,7 @@ fn nemo_area_of(
     measured: bool,
 ) -> Result<NemoArea, String> {
     let offers = match switch {
-        None => cards == 1 && lanes == 1 && !reader && measured,
+        None => cards == 1 && (1..=4).contains(&lanes) && !reader && measured,
         Some(word) if word == "0" => false,
         Some(word) => return Err(format!("{NEMO_WIDE} is 0 or unset, not {word:?}: the engine chooses the wide command area itself")),
     };
@@ -386,7 +397,7 @@ fn nemo_area_of(
 }
 
 #[test]
-fn the_engine_offers_the_wide_area_only_to_one_lane_on_one_card_without_a_reader_on_a_staged_profile() {
+fn nemo_wide_area_needs_a_measured_layout_one_card_no_reader_and_a_staged_profile() {
     use std::ffi::OsStr;
     let (p, q) = (PathBuf::from("/p"), PathBuf::from("/q"));
     let on = |switch: Option<&str>, named: Option<&PathBuf>, own, staged: Option<&PathBuf>, reader, cards, lanes| {
@@ -398,8 +409,14 @@ fn the_engine_offers_the_wide_area_only_to_one_lane_on_one_card_without_a_reader
     for (reader, cards) in [(true, 1), (false, 2), (false, 4), (true, 4)] {
         assert_eq!(of(None, None, false, Some(&p), reader, cards), Ok(NemoArea::Inherited), "{reader} {cards}");
     }
-    // More lanes than one keep what they had: with a profile of the process's own and with a named one.
-    for lanes in [2, 4, 16] {
+    for lanes in 1..=4 {
+        assert_eq!(on(None, None, false, Some(&p), false, 1, lanes), Ok(NemoArea::Offered(p.clone())));
+        for (switch, reader, cards) in [(Some("0"), false, 1), (None, true, 1), (None, false, 4)] {
+            assert_eq!(on(switch, None, false, Some(&p), reader, cards, lanes), Ok(NemoArea::Inherited));
+        }
+        assert_eq!(nemo_area_of(None, None, false, || Some(p.clone()), false, 1, lanes, false), Ok(NemoArea::Inherited));
+    }
+    for lanes in [0, 5, 16] {
         assert_eq!(on(None, None, false, Some(&p), false, 1, lanes), Ok(NemoArea::Inherited), "{lanes}");
         assert_eq!(on(None, Some(&q), false, Some(&p), false, 1, lanes), Ok(NemoArea::Common), "{lanes}");
     }

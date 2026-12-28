@@ -4,6 +4,11 @@
 //! [`serve_pipelined`] / [`serve_lane_feed`] scheduler to Gaudium's shared `GenEngine`
 //! trait used by both the HTTP server and the CLI.
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod commands;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use commands::{plan_commands, Commands};
+
 use super::drafter::{DrafterKind, NemoDrafter, NullDrafter};
 use super::scheduler::{
     prefill_buckets_from_env, serve_lane_feed_with_vision, serve_single_with_vision, PrefixTracker,
@@ -1274,7 +1279,6 @@ pub(crate) fn open_live_for_alias(
     let nc_spec = NemoChonkSpec::from_dir(&cfg.model_dir).map_err(|e| e.to_string())?;
     // (the load's weight formats, or its refusal, before a card is opened)
     let (formats, settings) = admitted_formats(cfg, &nc_spec)?;
-    let packed = packed_for_load(&formats)?;
     let nc_spec = nc_spec.with_scan(&formats, true)?;
     let kv_format = resolve_kv_format(cfg.kv_dtype, cfg.kv_fp8_values == Some(true))?;
     let indexer_format = resolve_indexer_format(cfg.indexer_kv_dtype)?;
@@ -1320,13 +1324,13 @@ pub(crate) fn open_live_for_alias(
     let observe = readers.is_some() || capture;
     // The tiles and the plan of the load in the command area this thread plans with: the settings
     // of the tiles follow that area, so they are read again for each area that is tried.
-    let plan_load = || -> Result<_, String> {
+    let plan_load = |formats: StageFormats, settings: FormatSettings| -> Result<_, String> {
         let tile_policy = resolve_prefill_tile_policy()?;
         let slot_h = prefill_slot_h()?;
         let (tile_rows, narrow_why) =
             resolve_arena_tile_choice(tile_policy, &nc_spec, cards.len(), cfg.max_ctx, lanes, slot_h)?;
         let placed = formats.place_with_draft(
-            &nc_spec, settings.clone(), use_builtin_mtp.then_some((cards.len(), cfg.lanes)), true, |formats| {
+            &nc_spec, settings, use_builtin_mtp.then_some((cards.len(), cfg.lanes)), true, |formats| {
                 with_admitted_tiles(tile_policy, tile_rows, true, |rows| plan_with_readers(
                     &nc_spec,
                     &pci_list,
@@ -1346,29 +1350,10 @@ pub(crate) fn open_live_for_alias(
             })?;
         Ok((tile_policy, narrow_why, placed))
     };
-    // The parent's choice of the command area is the one source of the plan above and of the
-    // profile the stage workers start on below; it holds until the workers have been started.
-    use crate::engine::direct_owner::{nemo_area, CommandArea, NemoArea, NEMO_WIDE};
-    let measured = wide_tiles_measured(cfg, &formats, kv_format)?;
-    let (offer, copy) = match nemo_area(readers.is_some(), cards.len(), lanes, measured)? {
-        NemoArea::Inherited => (None, None),
-        NemoArea::Common => (Some(false), None),
-        NemoArea::Offered(root) => match crate::engine::shared::nic_profile::Wide::of_reports(&root) {
-            Ok(copy) => (Some(true), Some(copy)),
-            Err(e) => {
-                eprintln!("[gaudium] common command area: no copy of {} with more room for commands ({e})", root.display());
-                (Some(false), None)
-            }
-        },
-    };
-    let (_area, wide_copy, (tile_policy, narrow_why, ((tile_rows, precheck), formats, settings))) = match offer {
-        None => (None, None, plan_load()?),
-        Some(available) => {
-            let (area, planned) = CommandArea::choose(available, plan_load)?;
-            let copy = copy.filter(|_| area.wide() > 0);
-            (Some(area), copy, planned)
-        }
-    };
+    use crate::engine::direct_owner::{CommandArea, NEMO_WIDE};
+    let Commands { area: _area, copy: wide_copy, plan: (tile_policy, narrow_why, ((tile_rows, precheck), formats, settings)) } =
+        plan_commands(cfg, &nc_spec, cards.len(), readers.is_some(), use_builtin_mtp, kv_format, (formats, settings), true, plan_load)?;
+    let packed = packed_for_load(&formats)?;
     if wide_copy.is_some() {
         eprintln!(
             "[gaudium] wide command area: {} MiB more for commands on each card, chosen for this load ({NEMO_WIDE}=0 keeps the common one)",
@@ -1380,6 +1365,14 @@ pub(crate) fn open_live_for_alias(
     }
     // (read while the choice of the command area above still holds)
     let prefill = PrefillOptions::for_load(cards.len(), lanes, tile_rows, &formats)?;
+    if (2..=4).contains(&lanes) && cards.len() == 1 {
+        let tiles = prefill.tiles;
+        let reason = if wide_copy.is_some() { "keep the prompt programs of all lanes" }
+            else if tiles.wide_commands() > 0 { "inherited profile" }
+            else { commands::common_reason(cfg) };
+        eprintln!("[nemochonk] {lanes} lanes, {} MiB command area ({reason}), tile={tile_rows} split={:?} slot_h={} pool_pin={}, {}",
+            128 + (tiles.wide_commands() >> 20), tiles.split, tiles.slot_h, tiles.pool_pin, formats.describe(nc_spec.vocab_size));
+    }
     let (report, total) = crate::engine::nemochonk::report_with_readers(&precheck.placement, readers.map_or(0, |w| w.bytes));
     let _ = report.matches_plan(total);
     report.log_plan();

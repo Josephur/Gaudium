@@ -376,7 +376,7 @@ pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {
 /// of parts that no word names by the experts' word.
 // TODO(rusty-bends-overhaul): the word names no part in FP8 that the load runs in BF16.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn nemochonk_weights(formats: &crate::engine::nemochonk::cards::stage_loader::StageFormats) -> Weights {
+pub(crate) fn nemochonk_weights(formats: &crate::engine::nemochonk::cards::stage_loader::StageFormats) -> Weights {
     match formats.precision() {
         Some(word) => Weights::of(word).unwrap_or(Weights::Bf16),
         None if formats.v2_experts => Weights::Fp8Experts,
