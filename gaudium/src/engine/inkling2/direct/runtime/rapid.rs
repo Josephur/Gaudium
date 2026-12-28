@@ -1,6 +1,12 @@
 //! Drop the two lazy program caches while keeping the native load and its staged kernels.
-use super::{check_host, describe, s, zero_spans, Engine, Left, Options, Result};
+use super::super::reuse;
+use super::{check_host, describe, s, zero_spans, Engine, Left, Model, Options, Result};
+use crate::engine::direct_prefix::Kept;
 use crate::engine::direct_schedule::{StepOrder, STEP_ORDER_ENV};
+use crate::engine::direct_state::{
+    replay::{self, rows_end, Mark},
+    PromptState,
+};
 use crate::engine::rapid_family::{self, Budget, Config};
 
 fn options(c: &Config) -> Result<Options> {
@@ -24,8 +30,21 @@ fn options(c: &Config) -> Result<Options> {
     })
 }
 
+/// The load of `c`, and the HBM of the position a replay marks: beside the plan, as the kept
+/// positions of a serving load are. Narrower prompt tiles make the room, as they do for the context.
+fn planned(c: &Config) -> Result<(Options, Model, u64)> {
+    let o = options(c)?;
+    let ((o, model), mark) = replay::beside(c.usable, |card| {
+        let o = Options { hbm_budget: card, ..o.clone() };
+        let model = describe(&o)?;
+        let (reserved, mark) = (model.plan.serving_bytes()?, replay::bytes(&reuse::planned(&model.d, &model.plan)?));
+        Ok(((o, model), reserved, mark))
+    })?;
+    Ok((o, model, mark))
+}
+
 pub(crate) fn check(c: &Config) -> Result<Budget> {
-    let model = describe(&options(c)?)?;
+    let (_, model, mark) = planned(c)?;
     rapid_family::check_tokens(&c.tokens, model.spec.vocab)?;
     check_host(&model, None, [])?;
     let arena = model.plan.total()?;
@@ -38,16 +57,26 @@ pub(crate) fn check(c: &Config) -> Result<Budget> {
             .plan
             .serving_bytes()?
             .checked_sub(arena)
+            .and_then(|n| n.checked_add(mark))
             .ok_or("Inkling arena exceeds the load plan")?,
     })
 }
 
 pub(crate) fn run(c: &Config) -> Result<()> {
-    let o = options(c)?;
-    let model = describe(&o)?;
+    let (o, model, mark) = planned(c)?;
     crate::signals::register_direct()?;
-    let e = Engine::open(&o, model, &Default::default())?;
-    let mut adapter = Adapter { e, free: None };
+    let kept = Kept { slots: 1, slots_bytes: mark, park: None };
+    let mut e = Engine::open(&o, model, &kept)?;
+    let marked = e.state(None).and_then(|state| {
+        e.owner.lease.before_program().map_err(s)?;
+        let mark = Mark::open(e.session(), &state).map_err(|e| format!("Inkling 2 marked position: {e}"))?;
+        Ok((state, mark))
+    });
+    let (state, mark) = match marked {
+        Ok(v) => v,
+        Err(why) => return rapid_family::finish(Err(why), e.close(Left::Whole)),
+    };
+    let mut adapter = Adapter { e, free: None, at: At::default(), state, mark };
     adapter
         .e
         .owner
@@ -78,20 +107,86 @@ fn a_control_in_another_order_is_not_called_the_served_program() {
     }
 }
 
+/// Where a request stands: the rows read, the card's pick behind the last of them, and the row of
+/// the last pass the drafter's next block would start from.
+#[derive(Clone, Copy, Default)]
+struct At {
+    rows: usize,
+    pick: Option<i32>,
+    markov: u64,
+}
+
 struct Adapter {
     e: Engine,
     free: Option<usize>,
+    at: At,
+    /// What later rows overwrite: the sliding rings and the short histories, which a marked position
+    /// holds a copy of.
+    state: PromptState,
+    /// The marked positions, each with where the request stood there.
+    mark: Mark<At>,
+}
+
+impl Adapter {
+    fn context(&self) -> usize {
+        self.e.model.plan.max_ctx as usize
+    }
+
+    /// The rows of `ids` at `pos`, in the tiles serving reads the rest of a long prompt in: the pick
+    /// behind the last one.
+    fn tiles(&mut self, ids: &[i32], pos: usize) -> Result<i32> {
+        let (from, end) = (pos as u64, (pos + ids.len()) as u64);
+        let mut at = from;
+        loop {
+            let (next, token) = self.e.tile(at, end, end, false, &|row| ids[(row - from) as usize], &[])?;
+            self.e.owner.live.prefill_progress(next);
+            if let Some(token) = token {
+                return Ok(token);
+            }
+            at = next;
+        }
+    }
+}
+
+impl Adapter {
+    // The global caches are only appended to, and a row never reads past its own position: a marked
+    // position is the rings and the short histories, and where the request stood.
+    fn mark_at(&mut self, slot: usize) -> Result<bool> {
+        let e = &mut self.e;
+        let lease = &e.owner.lease;
+        let session = e.session.as_mut().ok_or("Inkling 2 session closed")?;
+        self.mark.save(session, &self.state, slot, self.at.rows, self.at, &|| lease.before_program().map_err(s)).map_err(s)?;
+        Ok(true)
+    }
+
+    // The rows in front of the position stay as they are on the card, whoever read them and whether
+    // this request has read as far. Rows are read next: the scores are of another position.
+    fn rewind_to(&mut self, slot: usize) -> Result<()> {
+        let e = &mut self.e;
+        let lease = &e.owner.lease;
+        let session = e.session.as_mut().ok_or("Inkling 2 session closed")?;
+        let (rows, &at) = self.mark.restore(session, &self.state, slot, &|| lease.before_program().map_err(s)).map_err(s)?;
+        if rows != at.rows {
+            return Err(format!("Inkling 2 marked row {rows} where the request stood at row {}", at.rows));
+        }
+        (self.at, e.markov, e.last_logits) = (At { pick: None, ..at }, at.markov, None);
+        Ok(())
+    }
 }
 
 impl rapid_family::Resident for Adapter {
     fn control_pages(&self) -> Option<usize> {
-        Some(self.e.session.as_ref()?.free_command_pages())
+        Some(self.e.session.as_ref()?.free_command_pages() + self.mark.pages())
     }
     fn control_is(&self) -> String {
         control_is(self.e.model.step_order, self.e.model.step_default)
     }
     fn rebind(&mut self, _: usize, _: usize) -> Result<()> {
-        Ok(())
+        // The programs of a load are made as a request needs them and fill the command pages: the
+        // copies of a marked position come first, as those of a kept position do in serving.
+        self.e.owner.lease.before_program().map_err(s)?;
+        let session = self.e.session.as_mut().ok_or("Inkling 2 session closed")?;
+        self.mark.ready(session, &self.state).map_err(|e| format!("Inkling 2 marked position: {e}"))
     }
     fn retire(&mut self) -> Result<()> {
         let e = &mut self.e;
@@ -101,6 +196,7 @@ impl rapid_family::Resident for Adapter {
         e.owner.lease.before_program().map_err(s)?;
         let session = e.session.as_mut().ok_or("Inkling 2 session closed")?;
         session.finish_uploads().map_err(s)?;
+        self.mark.retire(session).map_err(s)?;
         let old = std::mem::take(&mut e.steps)
             .into_values()
             .chain(std::mem::take(&mut e.prompt).into_values());
@@ -124,6 +220,8 @@ impl rapid_family::Resident for Adapter {
         zero_spans(e.session(), tile, zero.into_iter().chain([scratch])).map_err(s)?;
         e.markov = 0;
         e.last_logits = None;
+        self.at = At::default();
+        self.mark.clear();
         let prompt = if prefix.is_empty() {
             rapid_family::rows()
         } else {
@@ -134,23 +232,25 @@ impl rapid_family::Resident for Adapter {
             .live
             .begin_request(prompt as u64, "K=0", "Rapid Inkling 2");
         if !prefix.is_empty() {
-            self.e.prefill(prefix)?;
+            let pick = self.e.prefill(prefix)?;
+            self.at = At { rows: prefix.len(), pick: Some(pick), markov: self.e.markov };
         }
         Ok(())
     }
 
     fn forward(&mut self, ids: &[i32], pos: usize, decode: bool) -> Result<()> {
-        match (decode, ids) {
+        let pick = match (decode, ids) {
             (true, &[token]) => {
+                rows_end(pos, 1, self.at.rows, self.context())?;
                 self.e.owner.live.set_phase("decode", "Rapid Inkling 2");
-                self.e.step(token, pos as u64)?;
+                let pick = self.e.step(token, pos as u64)?;
                 self.e.owner.live.step(1, 0, 0);
+                pick
             }
-            (false, _) if pos == 0 => {
-                self.e.prefill(ids)?;
-            }
+            (false, _) if pos == 0 => self.e.prefill(ids)?,
             _ => return Err("Inkling 2 requires uncached prefill or a single decode row".into()),
-        }
+        };
+        self.at = At { rows: pos + ids.len(), pick: Some(pick), markov: self.e.markov };
         Ok(())
     }
     fn end_sample(&self, status: &str) {
@@ -163,6 +263,30 @@ impl rapid_family::Resident for Adapter {
             .into_iter()
             .map(crate::fp8::bf16_to_f32)
             .collect())
+    }
+
+    fn extend(&mut self, ids: &[i32], pos: usize) -> Result<()> {
+        let end = rows_end(pos, ids.len(), self.at.rows, self.context())?;
+        rapid_family::check_tokens(ids, self.e.model.spec.vocab)?;
+        self.e.owner.live.set_phase("prefill", "Rapid Inkling 2");
+        // (the rows of a failed tile are in no cache: the request is over)
+        self.at.pick = None;
+        let pick = self.tiles(ids, pos).map_err(|e| format!("Inkling 2 rows {pos}..{end}: {e}"))?;
+        self.at = At { rows: end, pick: Some(pick), markov: self.e.markov };
+        Ok(())
+    }
+
+    // The head of a prompt's last tile and of a step leave the card's own pick.
+    fn pick(&mut self) -> Result<i32> {
+        self.at.pick.ok_or_else(|| "Inkling 2 has no pick behind a failed read or an empty request".into())
+    }
+
+    fn mark(&mut self, slot: usize) -> Result<bool> {
+        self.mark_at(slot)
+    }
+
+    fn rewind(&mut self, slot: usize) -> Result<()> {
+        self.rewind_to(slot)
     }
 }
 
@@ -255,4 +379,94 @@ fn rapid_orders_a_step_from_the_order_serving_launches() {
     let prompt = rapid_family::candidate(256, 0, Weights([0, 0, 0, 0, 1, 0]), || make(serving));
     assert_eq!(prompt, (new, 0));
     assert_eq!(candidate(CRITICAL, None), (was, 0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{plan, reuse, tests::routed};
+    use super::replay;
+    use crate::engine::inkling2::{step_bucket, IK_CHUNK};
+
+    /// The Mini reads its longest context in BF16 beside a marked position, which holds the rings and
+    /// the short histories: what a prompt tile or a step overwrites.
+    #[test]
+    fn the_mini_holds_its_longest_context_and_a_marked_position_in_bf16() {
+        const USABLE: u64 = 95 << 30;
+        let (d, ctx) = (routed(plan::MAX_TILE).with_fp8_banks(false), 256 * IK_CHUNK);
+        assert_eq!(ctx, 1 << 20);
+        let (p, mark) = replay::beside(USABLE, |card| {
+            let p = plan::fit(&d, ctx, card)?;
+            let (reserved, mark) = (p.serving_bytes()?, replay::bytes(&reuse::planned(&d, &p)?));
+            Ok((p, reserved, mark))
+        })
+        .unwrap();
+        assert_eq!(mark, p.rings.next_multiple_of(4096));
+        assert!(p.serving_bytes().unwrap() + mark <= USABLE && p.max_ctx == ctx && p.tile >= plan::MIN_TILE);
+        eprintln!(
+            "Inkling 2 Mini BF16 at {ctx}: tiles of {} rows, weights {} K/V {} rings {} serving {} + marked position {mark} of {USABLE}",
+            p.tile,
+            p.weights,
+            p.kv,
+            p.rings,
+            p.serving_bytes().unwrap()
+        );
+    }
+
+    /// A replay reads on behind decode steps, at positions no tile of a cold prompt starts at: the tiles
+    /// the engine picks there take every row once, in order, none past the context, and the last one
+    /// ends the rows asked for, where the head runs.
+    #[test]
+    fn a_replay_reads_every_row_once_from_any_position() {
+        let (d, ctx) = (routed(plan::MAX_TILE), 256 * IK_CHUNK);
+        let most = plan::chunks(&d, ctx);
+        let bucket = |end: u64| step_bucket(end.div_ceil(d.chunk), most);
+        for tile in [plan::MAX_TILE, 256, plan::MIN_TILE] {
+            for (from, steps) in [(0, 0), (0, 4), (1024, 1), (300_000, 4), (700_000, 64), (ctx - 2 * 1024 - 7, 3)] {
+                let mut pos = from;
+                while pos + 1024 <= ctx && pos < from + 3 * 1024 {
+                    let end = pos + 1024;
+                    let mut at = pos;
+                    while at < end {
+                        // (as `Engine::tile` asks, with the whole of the rows left as its prompt)
+                        let widest = plan::tile_rows(&d, tile, ctx, at, &bucket);
+                        let (rows, t) = plan::tile_at(end - at, widest, ctx - at);
+                        assert!(rows >= 1 && at + rows <= end && at + t <= ctx, "tile at {at}: {rows} of {t} rows");
+                        assert!(bucket(at + t) <= plan::tile_chunks(&d, t, ctx) || t == 1, "tile at {at} reads too many chunks");
+                        at += rows;
+                    }
+                    assert_eq!(at, end);
+                    pos = (end + steps).min(ctx);
+                }
+            }
+        }
+    }
+
+    /// A block of a replay: 4,096 positions from a multiple of 4,096, all but the last `steps` of them read
+    /// in one call. The engine reads them in whole tiles of the width the depth allows, and pads only the
+    /// tile that ends them, where the head runs.
+    #[test]
+    fn a_block_of_a_replay_reads_whole_tiles_first_and_its_ragged_rest_last() {
+        const BLOCK: u64 = 4096;
+        let (d, ctx) = (routed(plan::MAX_TILE), 256 * IK_CHUNK);
+        let most = plan::chunks(&d, ctx);
+        let bucket = |end: u64| step_bucket(end.div_ceil(d.chunk), most);
+        for tile in [plan::MAX_TILE, 256, plan::MIN_TILE] {
+            for steps in [0, 1, 32, 512] {
+                for block in [0, 1, 20, 21, 42, 85, 170, ctx / BLOCK - 1] {
+                    let (pos, end) = (block * BLOCK, (block + 1) * BLOCK - steps);
+                    let (mut at, mut tiles) = (pos, 0);
+                    while at < end {
+                        // (as `Engine::tile` asks, with the whole of the rows left as its prompt)
+                        let widest = plan::tile_rows(&d, tile, ctx, at, &bucket);
+                        let (rows, t) = plan::tile_at(end - at, widest, ctx - at);
+                        assert!(rows >= 1 && at + rows <= end && at + t <= ctx, "tile at {at}: {rows} of {t} rows");
+                        assert!(rows == t || at + rows == end, "a padded tile at {at} before the end of rows {pos}..{end}");
+                        (at, tiles) = (at + rows, tiles + 1);
+                    }
+                    assert_eq!(at, end);
+                    assert!(tiles >= (BLOCK - steps).div_ceil(tile), "{tiles} tiles of at most {tile} rows");
+                }
+            }
+        }
+    }
 }

@@ -674,7 +674,7 @@ fn chunk_copies(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> R
     )
 }
 
-fn run_checked(session: &mut DagSession, program: &PreparedDag, guard: Guard) -> Result<()> {
+pub(super) fn run_checked(session: &mut DagSession, program: &PreparedDag, guard: Guard) -> Result<()> {
     guard()?;
     let r = session.run(program)?;
     if r.mme_patched != 0 || r.mme_skipped != 0 || r.mme_passthrough != 0 {

@@ -484,30 +484,62 @@ fn whole_step<'a>(whole: &'a WholeSteps, pages: Option<&step::pages::Bank<Compil
     }
 }
 
+/// What of a load decides the tiles its prompts are read in.
+#[derive(Clone, Copy, Debug)]
+struct Tiling {
+    /// Rows of the widest prompt tile of the load.
+    rows: u32,
+    /// 512-row tiles run from the first prompt row ([`early_tiles`]).
+    early: bool,
+    /// Two 512-row tiles run one layer apart.
+    tall: bool,
+    /// The model has recurrent layers.
+    recurs: bool,
+    /// Two 256-row tiles of the first page run in one set of programs.
+    pairs: bool,
+}
+
+impl Tiling {
+    /// The tile of a prompt of `prompt` tokens from row `pos` on, whose state is in bank `odd`.
+    /// `images`: a pair of 256-row tiles from `pos` would hold image rows.
+    // TODO(rusty-bends-overhaul): a 512-row tile is lowered only for a long context and starts
+    // aligned, past the first KV chunk unless early tiles are enabled. Short or unaligned rows of
+    // the first KV page, and every row of it without early tiles, use the paired schedule.
+    fn next(&self, pos: usize, prompt: usize, odd: bool, images: bool) -> NextTile {
+        let tall = |pos| tall_tile(self.rows, pos, prompt, self.early);
+        if tall(pos) {
+            let two = !odd && self.tall && prompt - pos >= 1024 && tall(pos + 512);
+            return if two { NextTile::Tall } else { NextTile::One(512, 512) };
+        }
+        match pair_len(pos, prompt.min(MAX as usize), odd, images) {
+            Some(rows) if self.pairs && (!self.recurs || pos.is_multiple_of(128)) => NextTile::Pair(rows),
+            _ => {
+                let (w, rows) = one_tile(self.recurs, pos, prompt - pos);
+                NextTile::One(w, rows)
+            }
+        }
+    }
+}
+
 impl Runner<'_> {
     /// Whether a pair of 256-row tiles from `pos` would hold rows of this request's images.
     fn image_within(&self, pos: usize) -> bool {
         self.images.as_ref().is_some_and(|v| v.within(pos..pos.saturating_add(2 * ROWS)))
     }
 
+    fn tiling(&self) -> Tiling {
+        Tiling {
+            rows: self.layout.prompt_rows,
+            early: early_tiles(),
+            tall: self.tall.is_some(),
+            recurs: self.layout.geom.recurs(),
+            pairs: self.layout.pairs(),
+        }
+    }
+
     /// The tile of a prompt of `prompt` tokens from row `pos` on, whose state is in bank `odd`.
-    // TODO(rusty-bends-overhaul): a 512-row tile is lowered only for a long context and starts
-    // aligned, past the first KV chunk unless early tiles are enabled. Short or unaligned rows of
-    // the first KV page, and every row of it without early tiles, use the paired schedule.
     fn next_tile(&self, pos: usize, prompt: usize, odd: bool) -> NextTile {
-        let tall = |pos| tall_tile(self.layout.prompt_rows, pos, prompt, early_tiles());
-        if tall(pos) {
-            let two = !odd && self.tall.is_some() && prompt - pos >= 1024 && tall(pos + 512);
-            return if two { NextTile::Tall } else { NextTile::One(512, 512) };
-        }
-        let recurs = self.layout.geom.recurs();
-        match pair_len(pos, prompt.min(MAX as usize), odd, self.image_within(pos)) {
-            Some(rows) if self.layout.pairs() && (!recurs || pos.is_multiple_of(128)) => NextTile::Pair(rows),
-            _ => {
-                let (w, rows) = one_tile(recurs, pos, prompt - pos);
-                NextTile::One(w, rows)
-            }
-        }
+        self.tiling().next(pos, prompt, odd, self.image_within(pos))
     }
 
     /// Reads the next tile of a lane's prompt from row `pos` on, as a request without a drafter

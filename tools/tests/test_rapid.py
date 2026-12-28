@@ -10,7 +10,7 @@ import unittest
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
-from rapid_lib import adapter, captures, orders, plans, results
+from rapid_lib import adapter, captures, orders, plans, results, scope
 
 
 def run(*args, success=True):
@@ -77,7 +77,7 @@ class RapidTest(unittest.TestCase):
         bad = self.temp/"bad.json"
         bad.write_text('[{"id":"t","time":true}]')
         for args in (["--cards",2],["--kv","fp8"],["--reserve-mib",32],
-                     ["--prefix",32],["--context",16384],["--variants",bad]):
+                     ["--prefix",32],["--context",2097152],["--context",5000],["--variants",bad]):
             run("plan","prefill","--model","qwen4",*args,success=False)
         run("plan","decode","--model","qwen3","--rows",2,success=False)
         run("plan","prefill","--model","gemma4","--context",1024,success=False)
@@ -128,7 +128,7 @@ class RapidTest(unittest.TestCase):
         trial(tile=512,pipeline=1)
         self.assertIn("1 prefill candidates",run(*args,"--rows",1024))
         self.assertIn("prefill options",run("plan","decode","--variants",p,success=False))
-        self.assertIn("--prompt {a,b,ab}",run("run","--help"))
+        self.assertIn("--prompt {a,b,ab,stream}",run("run","--help"))
         self.assertEqual(results.parse(log(status="unused-kernel",times="-"))["rounds"][0]["verdict"],"FAILED")
 
     # TODO(rusty-bends-overhaul): a Rapid frame never shares its number with a frame of the engine.
@@ -587,6 +587,308 @@ class RapidTest(unittest.TestCase):
         path.write_text(log().replace("RAPID\tclosed\n",start+lease))
         shown = subprocess.run([sys.executable,TOOLS/"rapid","report",path],text=True,capture_output=True)
         self.assertIn("NOT STARTED  round 2",shown.stdout)
+
+    def test_a_replay_plan_names_what_it_reads_and_what_it_generates(self):
+        out = self.temp/"long"
+        text = run("plan","prefill","--model","gemma4","--replay","max","--out",out)
+        # 131,072 positions are 32 blocks: 4,064 rows read and 32 tokens generated in each.
+        self.assertIn("2 prefill candidates  REPLAY  fills 131,072 positions in 32 blocks of 4,096: reads 130,048 tokens wide, "
+                      "generates 32 at the end of every block: 1,024 generated one step at a time, 0.78%. Every candidate fills all of it.",text)
+        self.assertIn("Reading a text is not generating it",text)
+        self.assertIn("gemma4 has no quick mode yet",text)
+        self.assertIn("tools/rapid scope",text)
+        self.assertIn("GEMMA4 on 1 card(s), BF16 weights, BF16 KV, 131072 context",text)
+        # On NemoChonk the engine chooses the weight formats, and the plan says where to read them.
+        self.assertIn("NANO on 1 card(s), weight formats as the engine resolves them (run --prepare-only prints them), BF16 KV,",
+                      run("plan","prefill","--model","nano","--count",1))
+        lines = [line.split("\t") for line in (out/"round-001/plan").read_text().splitlines()]
+        self.assertEqual([line[1:5]+line[11:] for line in lines],[["replay-prefill","0","131072","1024","-","32:0"]]*2)
+        self.assertFalse((out/"round-001/samples").exists())
+        self.assertEqual((out/"session").read_text().split()[5],"131072")
+        # Each checkpoint has its own rated maximum.
+        for model, phase, words in (("qwen3","prefill","fills 40,960 positions in 10 blocks of 4,096: reads 40,640"),
+                                    ("gemma4-31b","prefill","fills 262,144"),
+                                    ("muse","decode","fills 1,048,576 positions in 256 blocks of 4,096: reads 1,040,384 tokens wide, generates 32"),
+                                    ("inkling2","prefill","reads 1,040,384"),("flash","prefill","fills 1,048,576")):
+            self.assertIn(words,run("plan",phase,"--model",model,"--replay","max","--count",1))
+        # A replay longer than any that ran on a card for the model says so before a card is taken, with what was tried.
+        self.assertNotIn("ON A CARD",text)
+        self.assertIn("  NO REPLAY OF flash HAS RUN ON A CARD. Take the first session",run("plan","prefill","--model","flash","--replay",8192))
+        far = run("plan","both","--model","qwen4","--replay","max","--count",1)
+        self.assertEqual(far.count("NOT RUN ON A CARD AT THIS LENGTH. The longest replay of qwen4 that ran to its end filled 262,144 positions. "
+                                   "At 1,048,576 positions the engine refused the load on the card for want of command pages (issue 748)."),1)
+        self.assertIsNone(plans.replay_reach("qwen4",262144))
+        self.assertTrue(all(0 < rows <= plans.RATED[model] and rows % plans.BLOCK == 0 for model, rows in plans.REPLAYED.items()))
+        self.assertTrue(all(plans.REPLAYED.get(model,0) < rows <= plans.RATED[model] for model, (rows, _) in plans.STOPPED.items()))
+        # A given length takes the smallest context of the model that holds it.
+        self.assertIn("8192 context",run("plan","prefill","--model","gemma4","--replay",8192))
+        self.assertIn("8192 context",run("plan","prefill","--model","muse","--replay",4096))
+        both = run("plan","both","--model","qwen4","--replay",4096)
+        self.assertIn("4096 context",both)
+        # (Qwen4 has quick mode: six candidates by default)
+        self.assertIn("6 decode candidates  REPLAY  fills 4,096 positions in 1 blocks of 4,096: reads 4,064 tokens wide, generates 32 at",both)
+        self.assertIn("generates 64 at",run("plan","decode","--model","nano","--replay",4096,"--generate",64))
+        # Quick mode where the runner can return to a kept position: six candidates, each in the windows.
+        quick = run("plan","prefill","--model","nano","--replay",262144,"--out",self.temp/"quick")
+        self.assertIn("6 prefill candidates  REPLAY  fills 262,144 positions in 64 blocks",quick)
+        self.assertIn("Quick mode: the control fills all of it once, each candidate replays 13 of the 64 blocks in 5 windows (20%) and generates 416 tokens there.",quick)
+        self.assertIn("A fault that shows only outside the windows",quick)
+        self.assertEqual((self.temp/"quick/round-001/plan").read_text().splitlines()[0].split("\t")[12],"32:2")
+        whole = run("plan","prefill","--model","nano","--replay",262144,"--full")
+        self.assertIn("2 prefill candidates",whole)
+        self.assertIn("Every candidate fills all of it.",whole)
+        self.assertNotIn("outside the windows",whole)
+        self.assertIn("the windows cover every block",run("plan","decode","--model","flash","--replay",8192))
+        # The client and the runner cut the same windows.
+        self.assertEqual(plans.windows(256,2),[(0,3),(7,9),(15,17),(31,33),(60,62),(127,129),(254,256)])
+        self.assertEqual(plans.windows(20,2),[(0,3),(7,9),(15,17),(18,20)])
+        self.assertEqual((plans.windows(1,2),plans.windows(2,2),plans.windows(5,0)),([(0,1)],[(0,2)],[(0,5)]))
+        self.assertEqual((plans.repeats(64,0),plans.repeats(1,0),plans.repeats(20,2)),([(0,2)],[(0,1)],plans.windows(20,2)))
+        timed = self.temp/"timed.json"
+        timed.write_text('[{"id":"t","time":true}]')
+        for args, why in ((["--replay",6000],"multiple of 4096"),(["--replay",2048],"4096"),(["--replay","most"],"or max"),
+                          (["--replay","max","--rows",64],"Remove --rows"),(["--replay",8192,"--samples",3],"Remove --rows"),
+                          (["--generate",4],"belong to a replay"),(["--full"],"belong to a replay"),(["--replay",2097152],"rated for"),
+                          (["--replay",8192,"--context",4096],"--replay max"),(["--replay",8192,"--generate",513],"generate"),
+                          (["--replay",8192,"--variants",timed],"priority, orders and kernel")):
+            self.assertIn(why,run("plan","prefill","--model","nano",*args,success=False))
+        # Only generated tokens run a decode candidate's program.
+        self.assertIn("generate",run("plan","decode","--model","qwen3","--replay",8192,"--generate",0,success=False))
+        self.assertIn("--replay",run("next","--help"))
+        # Only a replay may book more than 25 minutes.
+        self.assertIn("12..25",run("run","prefill","--model","nano","--minutes",40,"--prepare-only",success=False))
+        self.assertIn("12..90",run("run","prefill","--model","nano","--replay",8192,"--minutes",91,"--prepare-only",success=False))
+
+    def test_the_guide_and_the_tool_state_the_same_scope(self):
+        said = run("scope")
+        self.assertEqual(said,scope.text())
+        for words in ("**Good at.","**Works, with limits.","**Not good at.","**Cannot do.","is not second-class",
+                      "`REPLAY EXACT` is not a generation result","models " + ", ".join(plans.WINDOWS)):
+            self.assertIn(words,said)
+        guide = (TOOLS.parent/"docs/rapid.md").read_text()
+        begin, end = "<!-- rapid scope: begin -->\n", "<!-- rapid scope: end -->\n"
+        self.assertEqual(guide[guide.index(begin)+len(begin):guide.index(end)],said)
+        # It stands before the first command of the guide.
+        self.assertLess(guide.index(end),guide.index("```sh"))
+        self.assertIn("rapid scope",run("--help"))
+
+    def replay_log(self, bundle, arms, generate=2, window=0, kernel=None, expect=True):
+        """A runner log of one replay round. Each arm: name, status, its stretches of blocks in run order,
+        first wrong position or None."""
+        a = "a"*96
+        pin = hashlib.sha384((bundle/"round-001/plan").read_bytes()).hexdigest()
+        rows = int((bundle/"round-001/plan").read_text().split("\t")[3])
+        blocks = rows//4096
+        lines = [f"RAPID\tinput\t{rows}\t{a}\t3\t1\t{rows}","RAPID\tscope\tdirect-logits","RAPID\tgroup\t1\t3","RAPID\tformats\tweights=bf16\tkv=bf16",
+                 "RAPID\tbudget\t0\t100\t80\t5\t15\t60\t1\t10\t4\t81","RAPID\tstage\t0\t500\t0000:00:00.0\t0\t3\t60\t81",
+                 "RAPID\tloaded\t123\t60\t1000","RAPID\tnote\tcontrol\tserving","RAPID\tnote\ttimer\tserving-step",
+                 f"RAPID\tround\t1\tReplayPrefill\t0\t{rows}\t{len((bundle/'round-001/plan').read_text().splitlines())}\t{pin}\t1",
+                 f"RAPID\twalk\t1\t{blocks}\t4096\t{generate}\t{window}\t{plans.stretches(plans.windows(blocks,window))}\t"
+                 f"{plans.stretches(plans.repeats(blocks,window))}"]
+        for op, (name, status, spans, wrong) in enumerate(arms, 10):
+            sig = hashlib.sha384(f"{name}:{sorted(spans)}".encode()).hexdigest()
+            if status == "refused":
+                lines += [f"RAPID\treason\t1\t{name}\tno such program", f"RAPID\tworker\t1\t{name}\t0\t500\t{op}\t{sig}\t0\t0\t0\t0\t-",
+                          f"RAPID\treadout\t1\t{name}\t-", f"RAPID\tarm\t1\t{name}\trefused\t0\t0\t0\t0\t0\t-\t{hashlib.sha384(sig.encode()).hexdigest()}"]
+                continue
+            own = sum(z-a for a, z in spans)
+            checked, steps = own*(1+generate), own*generate
+            exact = status in ("ok","duplicate-control")
+            binds = 4 if kernel == name else 0
+            lines.append(f"RAPID\tworker\t1\t{name}\t0\t500\t{op}\t{sig}\t3\t9\t{int(name != 'control')}\t{binds}\t-")
+            if binds:
+                lines.append(f"RAPID\tkernel\t1\t{name}\tgdp_gate_gaudi2.o\t{binds}\t{a}")
+            wide = step = 0
+            for first, end in spans:
+                # A stretch from position zero is reported in two parts where it passes 8,192.
+                for x, y in ((first, 2), (2, end)) if first == 0 and end > 2 and window == 0 else ((first, end),):
+                    part = (y-x)*800_000_000 - (80_000_000 if name == "late" else 0)
+                    lines.append(f"RAPID\tdepth\t1\t{name}\t{x}\t{y}\t{part}\t{(y-x)*generate}\t{(y-x)*generate*8_000_000}")
+                    wide, step = wide+part, step+(y-x)*generate*8_000_000
+            miss = f"1\t{wrong}\t17\t18" if wrong else "0\t-\t-\t-"
+            digest = hashlib.sha384(f"{sorted(spans)}:{exact or name}".encode()).hexdigest()
+            near = f"0\t0.000000000\t0.000000000\t{own*2:.6f}\t{own*2:.6f}" if exact else f"5\t0.660000000\t0.200000000\t{own*2.1:.6f}\t{own*2:.6f}"
+            lines += [f"RAPID\treplay\t1\t{name}\t{own}\t{own*4096}\t{checked}\t{miss}\t{own-1}\t{own}\t{wide}\t{steps}\t{step}\t5000\t{digest}",
+                      f"RAPID\tnear\t1\t{name}\t{near}",
+                      f"RAPID\tarm\t1\t{name}\t{status}\t7\t3\t9\t{int(name != 'control')}\t{binds}\t{wide+step}\t{hashlib.sha384(sig.encode()).hexdigest()}"]
+        return "\n".join(lines + ["RAPID\tcomplete\t1\t5000000","RAPID\tclosed"]) + "\n"
+
+    def test_a_replay_report_counts_reading_and_generating_apart(self):
+        bundle = self.temp/"replay"
+        run("plan","prefill","--model","gemma4","--replay",12288,"--generate",2,"--count",2,"--out",bundle)
+        ids = [line.split("\t")[0] for line in (bundle/"round-001/plan").read_text().splitlines()]
+        self.assertEqual(ids,["vector-first","late"])
+        whole, first = [(0,3)], [(0,2)]
+        arms = [("control","ok",whole,None),("vector-first","ok",whole,None),("control","ok",first,None),
+                ("late","ok",whole,None),("control","ok",first,None)]
+        raw = self.replay_log(bundle,arms)
+        result = results.parse(raw,expected=bundle)
+        batch = result["rounds"][0]
+        self.assertTrue(result["ok"])
+        self.assertEqual((batch["verdict"],batch["phase"],batch["distinct"]),("REPLAY EXACT","replay-prefill",2))
+        # 12,282 read, 6 generated: a replay never reports the text as generated.
+        self.assertEqual((batch["read"],batch["generated"],batch["checked"],batch["qualifies_generation"]),(12282,6,9,False))
+        self.assertEqual((batch["candidate_blocks"],batch["candidate_checked"]),(3,9))
+        path = self.temp/"replay.log"
+        path.write_text(raw)
+        shown = run("report",path)
+        for words in ("Round 1  replay, prefill candidates  REPLAY EXACT",
+                      "The control filled 12,288 positions in 3 blocks of 4,096. Read 12,282 tokens wide. Generated 6 one step at a time",
+                      "(2 at the end of every block): 0.05%.","Reading a text is not generating it",
+                      "It read 5,118 tokens/s and generated at 8.000 ms per token",
+                      "its choice was the text's token at 2 of 3 places (after 2 tokens of its own in each block, so a low count is normal; no quality figure)","Each candidate filled the whole context, generated 6 tokens, each fed the control's token, and was compared at 9 positions",
+                      "late                       exact  read 5,483 tokens/s (6.67% saved)","against the control's fill",
+                      "This is not a generation result","Exact against the control: prefill round 1: vector-first, late.",
+                      "the control repeated the first 2 block(s)","Control by context depth   0-8,192: 5,118 tok/s, 8.00 ms/token   8,192-12,288:",
+                      "What this result can and cannot show: tools/rapid scope"):
+            self.assertIn(words,shown)
+        for words in ("SCREEN LEADER","an older runner","Quick mode","THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES"):
+            self.assertNotIn(words,shown)
+        # A load the engine itself would serve from its wide command area: the report says whose program the control is.
+        path.write_text(raw.replace("\tkv=bf16\n","\tkv=bf16\tserved=wide-tiles\n"))
+        shown = run("report",path)
+        self.assertIn("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF.",shown)
+        self.assertIn("GAUDIUM_NEMO_WIDE_COMMANDS=0",shown)
+        self.assertIn("Formats of this load, as the engine resolved them: weights bf16, kv bf16.",shown)
+        # Programs of a candidate that took turns on the card: its time includes preparing them again, so no speed is printed.
+        path.write_text(raw.replace("RAPID\tcomplete","RAPID\tnote\ttook-turns\t3\nRAPID\tcomplete"))
+        shown = run("report",path)
+        self.assertIn("No candidate speed here.",shown)
+        self.assertIn("late                       exact at 9 positions",shown)
+        self.assertNotIn("% saved",shown)
+        self.assertNotIn("Note took-turns",shown)
+        self.assertNotIn("    By context depth",shown)
+        # A load that fills its command memory: every candidate was built with the control's spare programs, and it is said.
+        path.write_text(raw.replace("RAPID\tcomplete","RAPID\tnote\tspare-programs\t-1039\nRAPID\tcomplete"))
+        shown = run("report",path)
+        self.assertIn("Every candidate was built with the control's spare programs",shown)
+        self.assertIn("(1,039 fewer for the last such candidate)",shown)
+        self.assertNotIn("Note spare-programs",shown)
+        # One wrong token is named with its position and with how far the scores are. The session then fails as a screen.
+        wrong = self.replay_log(bundle,[*arms[:3],("late","wrong-tokens",whole,8191),arms[4]])
+        result = results.parse(wrong,expected=bundle)
+        self.assertEqual((result["ok"],result["rounds"][0]["verdict"]),(False,"REPLAY DIVERGED"))
+        path.write_text(wrong)
+        shown = subprocess.run([sys.executable,TOOLS/"rapid","report",path],text=True,capture_output=True)
+        self.assertEqual(shown.returncode,1)
+        for words in ("DIVERGED at position 8,191: the control chose token 17, it chose 18. This candidate only reorders work, so this is a fault.",
+                      "Same token at 88.89% of 9 checked positions. Scores differ at 5 of them. KL from the control at least 0.0733 nats",
+                      "0.2 at the worst","Perplexity ratio on the text's own next token 1.1052, at 3 places only.",
+                      "Exact against the control: prefill round 1: vector-first."):
+            self.assertIn(words,shown.stdout)
+        same = self.replay_log(bundle,[*arms[:3],("late","same-tokens",whole,None),arms[4]])
+        self.assertEqual(results.parse(same,expected=bundle)["rounds"][0]["verdict"],"REPLAY SAME TOKENS")
+        refused = self.replay_log(bundle,[*arms[:3],("late","refused",whole,None),arms[4]])
+        self.assertEqual(results.parse(refused,expected=bundle)["rounds"][0]["verdict"],"PARTIAL")
+        # A candidate that is the control's program again stays exact and is counted once.
+        twin = self.replay_log(bundle,[*arms[:3],("late","duplicate-control",whole,None),arms[4]])
+        self.assertEqual((results.parse(twin,expected=bundle)["rounds"][0]["verdict"],
+                          results.parse(twin,expected=bundle)["rounds"][0]["distinct"]),("REPLAY EXACT",1))
+        walk = "\twalk\t1\t3\t4096\t2\t0\t0-3\t0-2"
+        self.assertIn(walk,raw)
+        for bad in (raw.replace("RAPID"+walk+"\n",""),raw.replace(walk,walk.replace("\t2\t0\t","\t3\t0\t")),
+                    raw.replace(walk,walk.replace("\t0-2","\t0-3")),raw.replace(walk,"\twalk\t1\t12\t1024\t2\t2"),
+                    raw.replace("ReplayPrefill","Prefill"),raw.replace("\t1\nRAPID\twalk","\t2\nRAPID\twalk"),
+                    raw.replace("\treplay\t1\tlate\t3\t12288\t9","\treplay\t1\tlate\t3\t12288\t8"),
+                    raw.replace("\tdepth\t1\tlate\t2\t3","\tdepth\t1\tlate\t1\t3"),
+                    # The text can agree only where it goes on.
+                    raw.replace("\t0\t-\t-\t-\t2\t3\t2240000000","\t0\t-\t-\t-\t4\t3\t2240000000"),
+                    # A candidate may not pass with a record that differs from the control's.
+                    same.replace("\tsame-tokens\t","\tok\t"),wrong.replace("\twrong-tokens\t","\tok\t"),
+                    # Nor with rows of scores that differ, and a row that differs has a distance.
+                    raw.replace("\tnear\t1\tlate\t0\t","\tnear\t1\tlate\t1\t"),raw.replace("RAPID\tnear\t1\tlate\t0\t0.000000000\t0.000000000\t6.000000\t6.000000\n",""),
+                    same.replace("\tnear\t1\tlate\t5\t0.66","\tnear\t1\tlate\t0\t0.66"),same.replace("\t0.200000000\t","\t0.900000000\t"),
+                    # The control's repeats cover the first blocks only, and the record all of them.
+                    self.replay_log(bundle,[("control","ok",first,None),*arms[1:]]),
+                    self.replay_log(bundle,[*arms[:2],("control","ok",whole,None),*arms[3:]]),
+                    self.replay_log(bundle,arms[:3]), self.replay_log(bundle,arms,generate=3)):
+            with self.assertRaises(ValueError): results.parse(bad,expected=bundle)
+
+    def test_a_quick_replay_checks_the_windows_and_says_so(self):
+        bundle = self.temp/"quick"
+        run("plan","prefill","--model","nano","--replay",65536,"--generate",2,"--count",2,"--out",bundle)
+        windows = plans.windows(16,2)
+        self.assertEqual(windows,[(0,3),(7,9),(14,16)])
+        deep = windows[::-1]
+        arms = [("control","ok",[(0,16)],None),("matrix-first","ok",deep,None),("control","ok",windows,None),
+                ("vector-first","ok",deep,None),("control","ok",windows,None)]
+        raw = self.replay_log(bundle,arms,window=2)
+        result = results.parse(raw,expected=bundle)
+        batch = result["rounds"][0]
+        self.assertEqual((result["ok"],batch["verdict"],batch["checked"],batch["candidate_blocks"],batch["candidate_checked"]),
+                         (True,"REPLAY EXACT",48,7,21))
+        path = self.temp/"quick.log"
+        path.write_text(raw)
+        shown = run("report",path)
+        for words in ("Each candidate replayed 7 of the 16 blocks (0-12,288, 28,672-36,864, 57,344-65,536), deepest first, generated 14 tokens there, each fed the control's token, and was compared at 21 positions.",
+                      "A fault that shows only outside the windows","the control repeated the windows with the same answer",
+                      "Quick mode prints no candidate speed","Exact against the control in the windows: prefill round 1: matrix-first, vector-first.",
+                      "matrix-first               exact at 21 positions\n",
+                      "REPLAY EXACT  2 submitted, 2 distinct program(s) replayed","it names no winner",
+                      "Formats of this load, as the engine resolved them: weights bf16, kv bf16."):
+            self.assertIn(words,shown)
+        self.assertNotIn("saved",shown)
+        self.assertNotIn("    By context depth",shown)
+        self.assertNotIn("ms per generated token",shown)
+        # A candidate must cover the windows, the control's repeat too, and a candidate is held against that repeat.
+        for bad in (self.replay_log(bundle,[arms[0],("matrix-first","ok",deep[1:],None),*arms[2:]],window=2),
+                    self.replay_log(bundle,[*arms[:2],("control","ok",windows[:2],None),*arms[3:]],window=2),
+                    self.replay_log(bundle,[arms[0],("matrix-first","ok",[(0,16)],None),*arms[2:]],window=2),
+                    raw.replace("\t0-3,7-9,14-16\t0-3,7-9,14-16","\t0-3,7-9\t0-3,7-9"),
+                    self.replay_log(bundle,arms,window=0)):
+            with self.assertRaises(ValueError): results.parse(bad,expected=bundle)
+        # A replaced kernel that is not bit-equal is new arithmetic: its figures are shown, it is neither a fault nor a pass.
+        other = [*arms[:3],("vector-first","same-tokens",deep,None),arms[4]]
+        changed = results.parse(self.replay_log(bundle,other,window=2,kernel="vector-first"))
+        self.assertEqual((changed["ok"],changed["rounds"][0]["verdict"],changed["rounds"][0]["not_exact"]),(True,"REPLAY NOT EXACT",["vector-first"]))
+        path.write_text(self.replay_log(bundle,other,window=2,kernel="vector-first"))
+        shown = run("report",path)
+        for words in ("vector-first               NOT EXACT, new arithmetic.  Same token at 100.00% of 21 checked positions. Scores differ at 5 of them.",
+                      "NOT EXACT is neither a fault nor a pass","Not exact, new arithmetic: prefill round 1: vector-first. Their figures are a first screen.",
+                      "Replacements bound  gdp_gate_gaudi2.o × 4"):
+            self.assertIn(words,shown)
+        # The same finding on a candidate that only reorders work stays a fault.
+        self.assertEqual(results.parse(self.replay_log(bundle,other,window=2),expected=bundle)["rounds"][0]["verdict"],"REPLAY SAME TOKENS")
+        # Before the candidates the control replays the windows once in a candidate's order. The whole fill issues its
+        # programs in another order, so only this pass can show that a candidate is the control's own program.
+        twin = [arms[0],("control","ok",deep,None),("matrix-first","duplicate-control",deep,None),*arms[2:]]
+        raw = self.replay_log(bundle,twin,window=2)
+        found = results.parse(raw,expected=bundle)["rounds"][0]
+        self.assertEqual((found["verdict"],found["distinct"],found["duplicates"]),("REPLAY EXACT",1,1))
+        path.write_text(raw)
+        shown = run("report",path)
+        for words in ("Before the candidates the control replayed the windows once in a candidate's order, with the same answer. A candidate with the programs of this pass is the control",
+                      "matrix-first               same program as the control. Its replay proves nothing new",
+                      "Quick mode prints no candidate speed"):
+            self.assertIn(words,shown)
+        # A candidate that shows the programs of that pass and is still counted as distinct is refused.
+        mine, control = (hashlib.sha384(f"{name}:{sorted(deep)}".encode()).hexdigest() for name in ("matrix-first","control"))
+        same = self.replay_log(bundle,[twin[0],twin[1],("matrix-first","ok",deep,None),*arms[2:]],window=2)
+        self.assertIn(mine,same)
+        with self.assertRaisesRegex(ValueError,"duplicate program"):
+            results.parse(same.replace(mine,control).replace(hashlib.sha384(mine.encode()).hexdigest(),hashlib.sha384(control.encode()).hexdigest()),expected=bundle)
+        # That pass must be exact and cover the windows like a candidate.
+        for bad in (self.replay_log(bundle,[twin[0],("control","ok",deep[1:],None),*twin[2:]],window=2),
+                    self.replay_log(bundle,[twin[0],("control","same-tokens",deep,None),*twin[2:]],window=2)):
+            with self.assertRaises(ValueError): results.parse(bad,expected=bundle)
+
+    def test_a_replay_that_did_not_fit_still_shows_the_controls_fill(self):
+        bundle = self.temp/"long"
+        run("plan","prefill","--model","gemma4","--replay",12288,"--generate",2,"--count",2,"--out",bundle)
+        raw = self.replay_log(bundle,[("control","ok",[(0,3)],None)])
+        raw = raw.replace("RAPID\tcomplete\t1\t5000000\n","RAPID\tskipped\t1\t900\t120\nRAPID\tclosing\tlease\nRAPID\tdrained\n")
+        result = results.parse(raw,expected=bundle)
+        self.assertEqual((result["ok"],result["rounds"],result["skipped"]["need_s"],result["not_run"]),(False,[],900,["round-001"]))
+        path = self.temp/"long.log"
+        path.write_text(raw)
+        cmd = subprocess.run([sys.executable,TOOLS/"rapid","report",str(path)],text=True,capture_output=True)
+        self.assertEqual(cmd.returncode,1)
+        shown = cmd.stdout
+        for words in ("NOT STARTED  round 1: from its own control it needed about 900 s and 120 s were left in the lease.",
+                      "The control's fill of 12,288 positions stands: 2 s, 5,118 tokens/s read, 8.000 ms per generated token.",
+                      "Control by context depth   0-8,192:","No candidate ran, so there is no result. Exit 1."):
+            self.assertIn(words,shown)
+        self.assertNotIn("Screen complete",shown)
 
     def test_each_round_carries_its_sample_count(self):
         bundle = self.temp/"mixed"

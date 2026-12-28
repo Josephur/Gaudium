@@ -232,11 +232,15 @@ impl Pool {
         Ok(())
     }
 
-    pub(super) fn coverage(&self, trial: &Trial) -> usize {
-        trial
-            .orders
-            .as_ref()
-            .map_or(0, |hash| self.schedules[hash].len())
+    /// The graphs a trial's orders name. With `inside`, only those the control met in the
+    /// windows: the others cannot occur in a replay of the windows.
+    pub(super) fn coverage(&self, trial: &Trial, inside: Option<&BTreeSet<String>>) -> usize {
+        trial.orders.as_ref().map_or(0, |hash| {
+            self.schedules[hash]
+                .keys()
+                .filter(|graph| inside.map_or(true, |met| met.contains(*graph)))
+                .count()
+        })
     }
 
     // TODO(rusty-bends-overhaul): only a bounded, independently pinned text with the original argument contract can enter the pool.

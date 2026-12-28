@@ -10,6 +10,9 @@ pub const MAX_ROWS: usize = 1024;
 pub const MAX_PREFIX: usize = 8192;
 pub const MAX_PREFILL: usize = 8192;
 pub const STEP_ROWS: u32 = 16;
+/// The longest context a session may ask for, and the longest stream a replay reads: the largest
+/// context any served model has. A load still has to fit its own model and card.
+pub const MAX_CONTEXT: usize = 1 << 20;
 
 // TODO(rusty-bends-overhaul): every GDP block has two disjoint convolution sides wide enough for a full writing step.
 pub fn check_ring(slots: u32, conv_bytes: u64, slot_bytes: u64) -> Result<(), String> {
@@ -115,6 +118,223 @@ fn a_round_starts_only_when_its_projection_fits_the_lease() {
     );
 }
 
+/// Positions of one block of a replay: several tiles of a long prompt.
+pub const BLOCK_ROWS: usize = 4096;
+/// Most tokens a replay generates in one block.
+pub const MAX_GENERATE: usize = 512;
+/// Blocks the control reads again after a candidate that filled the whole context. The load
+/// must answer them as before.
+pub const ANCHOR_BLOCKS: usize = 2;
+/// Blocks of one window: the last block before a depth of the ladder and the first one behind it.
+pub const WINDOW_BLOCKS: usize = 2;
+/// Most positions a control keeps in one replay for windows to start from.
+pub const MAX_MARKS: usize = 16;
+/// Context depths at which a replay reports its speed and places its windows. Its end is always
+/// the last one.
+pub const LADDER: [usize; 6] = [8192, 32768, 65536, 131072, 249856, 524288];
+
+/// A token replay. The context is filled in blocks of `BLOCK_ROWS` positions, each starting
+/// where serving starts a tile of a long prompt. The first `wide()` positions of a block are
+/// read from the stream as one stretch of a prompt, which the engine cuts into its own tiles.
+/// The engine then generates the last `generate` tokens of the block with its decode step, each
+/// from its own last choice. Reading a stream is not generating it: only these tokens count as
+/// generated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Replay {
+    pub generate: usize,
+    /// Blocks of a window. The control fills the whole context and each candidate replays only
+    /// the windows, from the control's state. Zero: every candidate fills the whole context.
+    pub window: usize,
+}
+
+impl Replay {
+    /// Rows of a block that are read wide.
+    // TODO(rusty-bends-overhaul): the rows read and the tokens generated fill a block exactly, and most of it is read.
+    pub fn wide(self) -> usize {
+        BLOCK_ROWS - self.generate.min(MAX_GENERATE)
+    }
+
+    /// Positions of the context that `blocks` blocks fill.
+    // TODO(rusty-bends-overhaul): a replay of n blocks fills n whole blocks from position zero, without overflow.
+    pub fn positions(self, blocks: usize) -> Option<usize> {
+        blocks.checked_mul(BLOCK_ROWS)
+    }
+
+    /// Checked positions of one block: one behind the rows read and one behind every generated token.
+    pub fn checks(self) -> usize {
+        1 + self.generate
+    }
+
+    /// The context position whose token check `k` of `block` predicts: check zero follows the
+    /// rows read wide, every later one a generated token.
+    // TODO(rusty-bends-overhaul): the checks of a block predict rising positions, the last of them the first position of the next block.
+    pub fn predicted(self, block: usize, k: usize) -> usize {
+        block * BLOCK_ROWS + self.wide() + k
+    }
+
+    /// The stretches of blocks a candidate replays, in rising order: the whole context, or with
+    /// windows the first blocks, the blocks around every depth of the ladder and the last blocks.
+    // TODO(rusty-bends-overhaul): the stretches are disjoint, rising, inside the replay, and need at most MAX_MARKS starts.
+    pub fn windows(self, blocks: usize) -> Vec<(usize, usize)> {
+        if self.window == 0 {
+            return vec![(0, blocks)];
+        }
+        let half = self.window / 2;
+        let mut spans = vec![(0, self.window.min(blocks))];
+        for end in ladder(blocks) {
+            let first = if end == blocks {
+                blocks.saturating_sub(self.window)
+            } else {
+                end - half.min(end)
+            };
+            let span = (first, (first + self.window).min(blocks));
+            let last = spans.last_mut().expect("one stretch");
+            if span.0 <= last.1 {
+                last.1 = last.1.max(span.1);
+            } else {
+                spans.push(span);
+            }
+        }
+        spans
+    }
+
+    /// The stretches the control repeats after a candidate: the windows, or the first blocks
+    /// after a candidate that filled the whole context.
+    pub fn repeats(self, blocks: usize) -> Vec<(usize, usize)> {
+        if self.window == 0 {
+            vec![(0, ANCHOR_BLOCKS.min(blocks))]
+        } else {
+            self.windows(blocks)
+        }
+    }
+}
+
+/// The block counts at which a replay of `blocks` blocks closes a speed segment, in rising order.
+// TODO(rusty-bends-overhaul): the segments of a replay are disjoint, in order, and end at its last block.
+pub fn ladder(blocks: usize) -> Vec<usize> {
+    let mut ends: Vec<_> = LADDER
+        .iter()
+        .map(|rows| rows / BLOCK_ROWS)
+        .filter(|&end| end < blocks)
+        .collect();
+    ends.push(blocks);
+    ends
+}
+
+#[test]
+fn a_replay_reports_at_the_ladder_depths_and_at_its_end() {
+    assert_eq!(ladder(1), [1]);
+    assert_eq!(ladder(2), [2]);
+    assert_eq!(ladder(3), [2, 3]);
+    assert_eq!(ladder(32), [2, 8, 16, 32]);
+    assert_eq!(ladder(250), [2, 8, 16, 32, 61, 128, 250]);
+    assert!(LADDER.iter().all(|rows| rows.is_multiple_of(BLOCK_ROWS)));
+}
+
+#[test]
+fn every_block_of_a_replay_ends_with_generated_tokens() {
+    let r = Replay { generate: 32, window: 0 };
+    assert_eq!((r.wide(), r.checks()), (4064, 33));
+    assert_eq!(Replay { generate: 512, window: 0 }.wide(), 3584);
+    assert_eq!(Replay { generate: 0, window: 0 }.wide(), 4096);
+    assert_eq!(r.positions(2), Some(8192));
+    assert_eq!(r.positions(usize::MAX), None);
+    // A check predicts the position behind what was read: the last one of a block the next block's first.
+    assert_eq!((r.predicted(0, 0), r.predicted(1, 0)), (4064, 4096 + 4064));
+    assert_eq!((r.predicted(1, 1), r.predicted(1, 32)), (4096 + 4065, 8192));
+}
+
+#[test]
+fn the_windows_of_a_replay_lie_around_the_ladder_and_at_both_ends() {
+    let r = Replay { generate: 32, window: WINDOW_BLOCKS };
+    assert_eq!(r.windows(1), [(0, 1)]);
+    assert_eq!(r.windows(2), [(0, 2)]);
+    assert_eq!(r.windows(3), [(0, 3)]);
+    assert_eq!(r.windows(10), [(0, 3), (7, 10)]);
+    assert_eq!(r.windows(32), [(0, 3), (7, 9), (15, 17), (30, 32)]);
+    let all = r.windows(256);
+    assert_eq!(all, [(0, 3), (7, 9), (15, 17), (31, 33), (60, 62), (127, 129), (254, 256)]);
+    assert!(all.iter().filter(|s| s.0 != 0).count() < MAX_MARKS);
+    assert_eq!(r.repeats(256), all);
+    let whole = Replay { generate: 32, window: 0 };
+    assert_eq!(whole.windows(256), [(0, 256)]);
+    assert_eq!((whole.repeats(256), whole.repeats(1)), (vec![(0, 2)], vec![(0, 1)]));
+}
+
+/// A short digest of one row of scores, for comparing two replays row by row.
+// TODO(rusty-bends-overhaul): rows with different bits or a different order of bits fold to different digests in practice, and equal rows always fold alike.
+pub fn fold(scores: &[f32]) -> u64 {
+    scores.iter().fold(0x9e37_79b9_7f4a_7c15, |h, v| {
+        (h ^ u64::from(v.to_bits()))
+            .wrapping_mul(0x0000_0100_0000_01b3)
+            .rotate_left(23)
+    })
+}
+
+#[test]
+fn a_score_digest_sees_values_signs_and_order() {
+    let row = [0.5f32, -1.0, 3.25, 0.0];
+    assert_eq!(fold(&row), fold(&row));
+    assert_ne!(fold(&row), fold(&[0.5, -1.0, 0.0, 3.25]));
+    assert_ne!(fold(&row), fold(&[0.5, -1.0, 3.25, -0.0]));
+    assert_ne!(fold(&row), fold(&row[..3]));
+    assert_ne!(fold(&[]), fold(&[0.0]));
+}
+
+/// Whether the candidates of a replay end inside the lease, judged from the wall time of the
+/// control's own replay of `blocks` blocks. Every candidate replays `each` blocks: its own and
+/// the control's repeat. The blocks count 15 % more than the control's. With windows (`cold`)
+/// every candidate adds twenty seconds: both of its arms start a window on programs that have
+/// not run yet. Measured on one card at 65,536 positions: 38 s a candidate, projected 50 s.
+/// With windows the control also replays them once before the first candidate, the way a
+/// candidate does: half of `each` and ten seconds more.
+// TODO(rusty-bends-overhaul): a replay starts its candidates only when its projection ends inside the lease.
+pub fn replay_fits(
+    walk_us: u128,
+    blocks: usize,
+    each: usize,
+    cold: bool,
+    trials: usize,
+    left_s: u64,
+) -> Result<(), (u64, u64)> {
+    let own = if cold { each as u128 / 2 } else { 0 };
+    let passes = (trials as u128)
+        .saturating_mul(each as u128)
+        .saturating_add(own);
+    let us = walk_us.saturating_mul(passes) / (blocks.max(1) as u128);
+    let us = (us.saturating_mul(115) / 100).saturating_add(if cold {
+        20_000_000 * trials as u128 + 10_000_000
+    } else {
+        0
+    });
+    let need = u64::try_from(us.div_ceil(1_000_000)).unwrap_or(u64::MAX);
+    if need > left_s {
+        return Err((need, left_s));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_replay_starts_only_when_its_candidates_fit_the_lease() {
+    // Three candidates of 100 s each over 100 blocks, two anchor blocks after each, plus 15 %: 352 s.
+    assert_eq!(replay_fits(100_000_000, 100, 102, false, 3, 352), Ok(()));
+    assert_eq!(replay_fits(100_000_000, 100, 102, false, 3, 351), Err((352, 351)));
+    // A one-block replay is followed by a control as long as itself.
+    assert_eq!(replay_fits(1_000_000, 1, 2, false, 1, 2), Err((3, 2)));
+    // Twelve candidates in windows: 32 of 1,024 blocks each and 16 for the control's own pass, plus 15 %,
+    // and twenty seconds for the cold starts of each candidate, ten for the control's pass.
+    assert_eq!(replay_fits(600_000_000, 1024, 32, true, 12, 520), Ok(()));
+    assert_eq!(replay_fits(600_000_000, 1024, 32, true, 12, 519), Err((520, 519)));
+    // A whole fill of an hour leaves room for two candidates in 26 minutes.
+    assert_eq!(replay_fits(3_600_000_000, 256, 30, true, 2, 26 * 60), Ok(()));
+    assert!(replay_fits(3_600_000_000, 256, 30, true, 3, 26 * 60).is_err());
+    assert_eq!(replay_fits(0, 1024, 1026, false, 64, 0), Ok(()));
+    assert_eq!(
+        replay_fits(u128::MAX, 1024, 1026, false, 64, u64::MAX - 1),
+        Err((u64::MAX, u64::MAX - 1))
+    );
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Prefill,
@@ -150,6 +370,8 @@ pub struct Trial {
     pub weights: Weights,
     pub kernels: Vec<Kernel>,
     pub orders: Option<String>,
+    /// A token replay that fills `rows` positions. `phase` names the programs its candidates change.
+    pub replay: Option<Replay>,
 }
 
 fn number(s: &str) -> Result<usize, String> {
@@ -190,10 +412,16 @@ fn ident(s: &str) -> bool {
 impl Trial {
     // TODO(rusty-bends-overhaul): the entire replay interval belongs to the real prompt and to the allocated context.
     pub fn check_input(&self, available: usize, context: u64) -> Result<(), String> {
-        let end = self
-            .prefix
-            .checked_add(self.rows)
-            .ok_or("token interval overflow")?;
+        let end = self.positions().ok_or("token interval overflow")?;
+        if self.replay.is_some() {
+            if end as u64 > context {
+                return Err(format!("the replay fills {end} positions, context is {context}. Increase --context or reduce --replay"));
+            }
+            if end > available {
+                return Err(format!("the replay needs {end} tokens, the stream has {available}. Reduce --replay, or start a new run with --prompt stream"));
+            }
+            return Ok(());
+        }
         if end as u64 > context {
             return Err(format!("need {end} positions, context is {context}. Increase --context or reduce --prefix or --rows"));
         }
@@ -201,6 +429,14 @@ impl Trial {
             return Err(format!("need {end} tokens, prompt has {available}. Reduce --prefix or --rows, or start a new run with --prompt ab"));
         }
         Ok(())
+    }
+
+    /// Context positions the trial fills, from zero: for a replay every row read and every token generated.
+    pub fn positions(&self) -> Option<usize> {
+        match self.replay {
+            Some(replay) => replay.positions(self.rows / BLOCK_ROWS),
+            None => self.prefix.checked_add(self.rows),
+        }
     }
 
     // TODO(rusty-bends-overhaul): in-flight tiles never exceed the granted stages or the number of complete prompt tiles.
@@ -263,7 +499,25 @@ impl Trial {
         if prefix > MAX_PREFIX || !prefix.is_multiple_of(32) {
             return Err("prefix must be 0..8192, in multiples of 32".into());
         }
+        let replays = phase.starts_with("replay-");
         let phase = match *phase {
+            // A replay fills whole blocks from position zero. Its last column says how many
+            // tokens of each it generates, and how many blocks a window has.
+            "replay-prefill" | "replay-decode"
+                if prefix == 0
+                    && (BLOCK_ROWS..=MAX_CONTEXT).contains(&rows)
+                    && rows.is_multiple_of(BLOCK_ROWS)
+                    && tile == MAX_ROWS
+                    && extra.len() == 2 =>
+            {
+                if *phase == "replay-prefill" {
+                    Phase::Prefill
+                } else if !chain && !merge {
+                    Phase::Decode
+                } else {
+                    return Err(format!("{id} has prefill switches on a decode replay"));
+                }
+            }
             "prefill"
                 if (32..=MAX_PREFILL).contains(&rows)
                     && (rows <= MAX_ROWS || rows.is_multiple_of(MAX_ROWS))
@@ -285,7 +539,29 @@ impl Trial {
             }
         };
         let weights = weights(scores)?;
+        let replay = match extra {
+            [_entry, shape] if replays => {
+                let (generate, window) = shape
+                    .split_once(':')
+                    .ok_or_else(|| format!("{id} needs generated tokens and window blocks"))?;
+                let (generate, window) = (number(generate)?, number(window)?);
+                // Only generated tokens run a decode candidate's programs.
+                if generate > MAX_GENERATE || (phase == Phase::Decode && generate == 0) {
+                    return Err(format!(
+                        "{id} needs 0..{MAX_GENERATE} generated tokens in each block, at least one in a decode replay"
+                    ));
+                }
+                if window != 0 && window != WINDOW_BLOCKS {
+                    return Err(format!(
+                        "{id} needs windows of {WINDOW_BLOCKS} blocks, or 0 to fill the whole context"
+                    ));
+                }
+                Some(Replay { generate, window })
+            }
+            _ => None,
+        };
         let (extra, pipeline) = match extra {
+            [_entry, _generate] if replays => (&extra[..1], None),
             [_entry, depth] if phase == Phase::Prefill => {
                 let n = number(depth)?;
                 if n == 0 || n > (rows / tile).min(8) {
@@ -346,6 +622,7 @@ impl Trial {
             weights,
             orders,
             kernels,
+            replay,
         })
     }
 }
@@ -484,6 +761,61 @@ mod tests {
         assert!(batch(&multi.replace("a.o,b.o", "a.o,a.o")).is_err());
         assert!(batch(&multi.replace("a.o,b.o", "a.o")).is_err());
         assert_eq!(k[0].control().tile, 256);
+    }
+    #[test]
+    fn a_replay_line_fills_whole_blocks_from_zero_and_names_what_it_generates() {
+        let line = "r\treplay-prefill\t0\t131072\t1024\t0\t0\t0\t0,1,0,0,0,0\t-\t-\t-\t32:2";
+        let t = &batch(line).unwrap()[0];
+        let wanted = Some(Replay { generate: 32, window: 2 });
+        assert_eq!(
+            (t.phase, t.rows, t.tile, t.replay, t.pipeline),
+            (Phase::Prefill, 131072, 1024, wanted, None)
+        );
+        assert_eq!(t.positions(), Some(131072));
+        assert_eq!(t.control().replay, wanted);
+        assert!(t.check_input(131072, 131072).is_ok());
+        let short = t.check_input(131071, 1 << 20).unwrap_err();
+        assert!(short.contains("stream") && !short.contains("--context"));
+        assert!(t
+            .check_input(1 << 20, 126976)
+            .unwrap_err()
+            .contains("--context"));
+        let decode = line.replace("replay-prefill", "replay-decode");
+        assert_eq!(batch(&decode).unwrap()[0].phase, Phase::Decode);
+        assert!(batch(&line.replace("\t32:2", "\t0:2")).is_ok());
+        let whole = &batch(&line.replace("\t32:2", "\t32:0")).unwrap()[0];
+        assert_eq!(whole.replay, Some(Replay { generate: 32, window: 0 }));
+        // The longest replay fills the largest context.
+        let longest = line.replace("131072", "1048576");
+        assert_eq!(batch(&longest).unwrap()[0].positions(), Some(1 << 20));
+        assert!(batch(&line.replace("\t32:2", "\t512:2")).is_ok());
+        let hash = "01".repeat(48);
+        let ordered = line.replace("0,1,0", "0,0,0").replace("\t-\t32:2", &format!("\t{hash}\t32:2"));
+        assert_eq!(batch(&ordered).unwrap()[0].orders, Some(hash));
+        for bad in [
+            line.replace("\t0\t131072", "\t32\t131072"),
+            line.replace("131072", "6144"),
+            line.replace("131072", "2048"),
+            line.replace("131072", "2097152"),
+            line.replace("131072\t1024", "131072\t512"),
+            line.replace("\t32:2", "\t513:2"),
+            line.replace("\t32:2", "\t32:1"),
+            line.replace("\t32:2", "\t32:4"),
+            line.replace("\t32:2", "\t32"),
+            line.replace("\t-\t32:2", "\t-"),
+            line.replace("\t-\t32:2", ""),
+            line.replace("\t32:2", "\t32:2\t1"),
+            line.replace("replay-prefill", "replay"),
+            decode.replace("\t32:2", "\t0:2"),
+            decode.replace("1024\t0\t0\t0", "1024\t1\t0\t0"),
+            // One round has one stream, one count of generated tokens, one kind of window and one kind of candidate.
+            format!("{line}\n{}", line.replace("r\t", "s\t").replace("\t32:2", "\t33:2")),
+            format!("{line}\n{}", line.replace("r\t", "s\t").replace("\t32:2", "\t32:0")),
+            format!("{line}\n{}", decode.replace("r\t", "s\t")),
+            format!("{line}\n{GOOD}"),
+        ] {
+            assert!(batch(&bad).is_err(), "{bad:?}");
+        }
     }
     #[test]
     fn a_line_inherits_only_what_it_leaves_open() {

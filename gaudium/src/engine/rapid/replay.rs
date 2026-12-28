@@ -132,16 +132,21 @@ impl Cluster {
     }
 
     fn tile(&mut self, start: usize, tokens: &[i32]) -> Result<Output, String> {
+        self.padded(start, tokens, tokens.len())
+    }
+
+    /// The first rows of a tile `width` rows wide. The rest of it is padding, as in the last
+    /// tile of a prompt.
+    fn padded(&mut self, start: usize, tokens: &[i32], width: usize) -> Result<Output, String> {
         self.seq += 1;
-        let rows = tokens.len() as u32;
         let result = self.cards.run_tile(
             self.seq,
             tokens,
             TileArgs {
                 lane: 0,
                 start_pos: start as u64,
-                active_rows: rows,
-                tile_rows: rows,
+                active_rows: tokens.len() as u32,
+                tile_rows: width as u32,
             },
         )?;
         Ok(Output {
@@ -150,27 +155,32 @@ impl Cluster {
         })
     }
 
+    /// One decode step over `tokens` from `start`, as serving runs it. The scores stay on the card.
+    fn step(&mut self, start: usize, tokens: &[i32]) -> Result<Output, String> {
+        self.seq += 1;
+        let (r, _) = self.cards.run_step_with_logits(
+            self.seq,
+            tokens,
+            &[LaneStepSlice {
+                lane: 0,
+                row_offset: 0,
+                row_count: tokens.len() as u32,
+                start_pos: start as u64,
+            }],
+            false,
+            false,
+        )?;
+        Ok(Output {
+            tokens: r.output_tokens,
+            compute: r.stage_compute_us,
+        })
+    }
+
     /// The replay as serving runs it. The scores stay on the card.
     fn replay(&mut self, t: &Trial, s: &Session) -> Result<Output, String> {
         let tokens = &s.tokens[t.prefix..t.prefix + t.rows];
         if t.phase == Phase::Decode {
-            self.seq += 1;
-            let (r, _) = self.cards.run_step_with_logits(
-                self.seq,
-                tokens,
-                &[LaneStepSlice {
-                    lane: 0,
-                    row_offset: 0,
-                    row_count: t.rows as u32,
-                    start_pos: t.prefix as u64,
-                }],
-                false,
-                false,
-            )?;
-            return Ok(Output {
-                tokens: r.output_tokens,
-                compute: r.stage_compute_us,
-            });
+            return self.step(t.prefix, tokens);
         }
         if t.tile == tokens.len() {
             return self.tile(t.prefix, tokens);
@@ -462,7 +472,7 @@ impl Round {
                     trace.save(&s.root, n)?;
                 }
                 if status == "ok" {
-                    if trace.hits.len() != s.pool.coverage(t) {
+                    if trace.hits.len() != s.pool.coverage(t, None) {
                         status = "unused-graph".into();
                     } else if t
                         .kernels
@@ -522,7 +532,7 @@ impl Round {
             println!(
                 "RAPID\torder\t{n}\t{id}\t{}\t{}\t{hash}",
                 trace.hits.len(),
-                s.pool.coverage(t)
+                s.pool.coverage(t, None)
             );
         }
         for (file, (count, pin)) in &trace.targets {
@@ -542,6 +552,348 @@ impl Round {
     }
 }
 
+/// The worker group as a token replay sees it: one lane, read in the engine's tiles and
+/// extended by decode steps.
+struct Lane<'a> {
+    s: &'a Session,
+    b: &'a mut Cluster,
+    /// Rows of the tiles the engine reads a prompt of this length in.
+    width: usize,
+    last: Vec<i32>,
+    compute: Vec<f64>,
+    label: String,
+    /// The first worker whose committed state differs from the control's where a stretch ends.
+    state: Option<String>,
+}
+
+impl Lane<'_> {
+    fn keep(&mut self, out: Output) -> Result<(), String> {
+        if out.compute.len() != self.compute.len() {
+            return Err("missing compute duration".into());
+        }
+        for (sum, us) in self.compute.iter_mut().zip(&out.compute) {
+            if !us.is_finite() || *us < 0. {
+                return Err("invalid stage duration".into());
+            }
+            *sum += us;
+        }
+        self.last = out.tokens;
+        Ok(())
+    }
+}
+
+impl group::Stream for Lane<'_> {
+    fn turn(&mut self, block: usize, _pos: usize, _total: usize) -> Result<(), String> {
+        // The queue may want the cards for a short job between two parts of a long replay.
+        if group::queue_turn(block) {
+            self.s.gate("end")?;
+            self.s.available()?;
+            self.s.gate("begin")
+        } else {
+            self.s.available()
+        }
+    }
+    fn start(&mut self) -> Result<(), String> {
+        self.b.barrier("restore")
+    }
+    fn read(&mut self, ids: &[i32], pos: usize) -> Result<(), String> {
+        for (i, rows) in ids.chunks(self.width).enumerate() {
+            let out = self.b.padded(pos + i * self.width, rows, self.width)?;
+            self.keep(out)?;
+        }
+        Ok(())
+    }
+    fn step(&mut self, token: i32, pos: usize) -> Result<(), String> {
+        let out = self.b.step(pos, &[token])?;
+        self.keep(out)
+    }
+    // The last stage names one token for a tile: its choice after the last row read.
+    fn pick(&mut self) -> Result<i32, String> {
+        match std::mem::take(&mut self.last).as_slice() {
+            [token] => Ok(*token),
+            other => Err(format!(
+                "incomplete last-stage output: {} tokens for one row",
+                other.len()
+            )),
+        }
+    }
+    fn scores(&mut self) -> Result<Vec<f32>, String> {
+        let scores = self.b.scores()?;
+        if scores.len() != self.b.vocab {
+            return Err(format!(
+                "incomplete last-stage output: {} logits for one row",
+                scores.len()
+            ));
+        }
+        Ok(scores)
+    }
+    fn mark(&mut self, slot: usize, pos: usize) -> Result<(), String> {
+        self.b.barrier(&format!("mark {slot} {pos}"))
+    }
+    fn rewind(&mut self, slot: usize, pos: usize) -> Result<(), String> {
+        self.b.barrier(&format!("rewind {slot} {pos}"))
+    }
+    fn ended(&mut self, _pos: usize) -> Result<(), String> {
+        for (rank, verdict) in self.b.send("ended")?.iter().enumerate() {
+            if verdict != "ok" && self.state.is_none() {
+                self.state = Some(format!("{verdict}-rank-{rank}"));
+            }
+        }
+        Ok(())
+    }
+    fn reached(&mut self, done: usize, all: usize) {
+        event(&format!("progress\t{}\t{done}\t{all}", self.label));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Record,
+    /// With windows: the control replays them once the way a candidate does, deepest first.
+    /// It shows what a candidate that changes nothing shows there.
+    Twin,
+    Candidate,
+    Anchor,
+}
+
+/// The replays of one round: the control's record and what every later replay is held against.
+struct Walks {
+    n: usize,
+    record: Option<group::Walk>,
+    /// The programs of the control's replay and of its short repeats.
+    control: Option<String>,
+    anchor: Option<String>,
+    /// The programs of the control's own pass through the windows, and the graphs it met there.
+    twin: Option<String>,
+    inside: Option<BTreeSet<String>>,
+    signatures: BTreeMap<String, String>,
+}
+
+impl Walks {
+    // One replay of the stream: by the control as the record, by a candidate, or by the control
+    // again after a candidate.
+    fn arm(
+        &mut self,
+        s: &Session,
+        b: &mut Cluster,
+        t: &Trial,
+        index: usize,
+        part: Part,
+    ) -> Result<(), String> {
+        s.available()?;
+        let (n, id) = (self.n, &t.id);
+        let replay = t.replay.ok_or("not a replay")?;
+        let blocks = t.rows / plan::BLOCK_ROWS;
+        let control = part != Part::Candidate;
+        let width = s.tiles.rows_per_tile(t.rows, 0) as usize;
+        if width == 0 || !plan::BLOCK_ROWS.is_multiple_of(width) {
+            return Err(format!(
+                "the engine reads this prompt in tiles of {width} rows, which a replay cannot follow"
+            ));
+        }
+        // With windows the control keeps the lane at the start of each while it fills the
+        // context. A candidate replays them deepest first, so each still finds the control's
+        // rows in front of it. The control then repeats them from the first, which also puts
+        // its own rows back.
+        let windows = if replay.window == 0 {
+            Vec::new()
+        } else {
+            replay.windows(blocks)
+        };
+        let spans = match part {
+            Part::Record => vec![(0, blocks)],
+            Part::Candidate | Part::Twin => replay.windows(blocks).into_iter().rev().collect(),
+            Part::Anchor => replay.repeats(blocks),
+        };
+        // The control's fill shows its state wherever a later repeat of it ends.
+        let ends: Vec<usize> = match part {
+            Part::Record => replay.repeats(blocks).iter().map(|s| s.1).collect(),
+            _ => Vec::new(),
+        };
+        let route = group::Route {
+            spans: &spans,
+            windows: &windows,
+            keep: part == Part::Record && !windows.is_empty(),
+            ends: &ends,
+        };
+        let setup = Instant::now();
+        b.barrier(&format!("select {index} {id}"))?;
+        let warm = setup.elapsed().as_micros();
+        let mut lane = Lane {
+            s,
+            width,
+            last: vec![],
+            compute: vec![0.; s.cards],
+            label: format!("{n}\t{id}"),
+            state: None,
+            b: &mut *b,
+        };
+        let w = group::walk(&mut lane, &s.tokens, replay, route, self.record.as_ref())?;
+        let (compute, state) = (lane.compute, lane.state);
+        let mut trace = Trace::default();
+        let mut status = state.unwrap_or_else(|| "ok".into());
+        for (rank, reply) in b.send("inspect")?.iter().enumerate() {
+            let mut lines = reply.lines();
+            let result = lines.next().ok_or("missing stage verdict")?;
+            if result != "ok" && status == "ok" {
+                status = format!("{result}-rank-{rank}");
+            }
+            trace.add(&mut lines)?;
+            let us = compute.get(rank).ok_or("missing compute duration")?;
+            trace.stages[rank].times.push((us * 1e3).round() as u64);
+        }
+        let signature = trace.signature();
+        let (mut wrong, mut first) = (0, None);
+        if !w.finite {
+            status = "nonfinite".into();
+        } else if let Some(record) = &self.record {
+            // A wrong token says more than the state it leaves behind.
+            let (verdict, count, at) = group::against(record, &w, replay)?;
+            if verdict != "ok" {
+                status = verdict.into();
+            }
+            (wrong, first) = (count, at);
+        }
+        if part == Part::Record {
+            if status != "ok" {
+                return Err(format!("control replay failed ({status}). Discard this run"));
+            }
+            trace.save(&s.root, n)?;
+            std::fs::write(
+                s.root.join(format!("replay-{n:03}.record")),
+                group::record_bytes(&w, replay),
+            )
+            .map_err(|e| e.to_string())?;
+            self.signatures.insert(signature.clone(), id.clone());
+        }
+        let aimed = s.pool.coverage(t, self.inside.as_ref());
+        if control {
+            let known = match part {
+                Part::Record => &mut self.control,
+                Part::Twin => &mut self.twin,
+                _ => &mut self.anchor,
+            };
+            if status != "ok" || known.as_ref().is_some_and(|old| *old != signature) {
+                return Err("control changed after replay".into());
+            }
+            *known = Some(signature.clone());
+            if part == Part::Twin {
+                // A candidate with these programs is the control: the whole fill issues its
+                // programs in another order, so its signature cannot tell.
+                self.signatures.insert(signature.clone(), id.clone());
+                self.inside = Some(trace.catalog.keys().cloned().collect());
+            }
+        } else if status == "ok" {
+            if trace.hits.len() != aimed || (t.orders.is_some() && aimed == 0) {
+                status = "unused-graph".into();
+            } else if t
+                .kernels
+                .iter()
+                .any(|k| !trace.targets.contains_key(&k.file))
+            {
+                status = "unused-kernel".into();
+            } else if trace.stages.iter().any(|x| x.graphs == 0 && x.binds == 0) {
+                status = "no-program".into();
+            } else if let Some(previous) = self.signatures.get(&signature) {
+                status = format!("duplicate-{previous}");
+            } else {
+                self.signatures.insert(signature.clone(), id.clone());
+            }
+        }
+        let [graphs, nodes, moved, binds] = trace.report(n, id, b);
+        if let Some(hash) = &t.orders {
+            // An order for no graph of the windows is shown against all it names.
+            let total = if aimed == 0 { s.pool.coverage(t, None) } else { aimed };
+            println!(
+                "RAPID\torder\t{n}\t{id}\t{}\t{total}\t{hash}",
+                trace.hits.len()
+            );
+        }
+        for (file, (count, pin)) in &trace.targets {
+            println!("RAPID\tkernel\t{n}\t{id}\t{file}\t{count}\t{pin}");
+        }
+        let digest = |data: &[u8]| hex(&g2cf_proto::crypto::sha384(data));
+        let found = (wrong, first);
+        for line in group::walk_lines((n, id), replay, &w, self.record.as_ref(), found, digest) {
+            println!("RAPID\t{line}");
+        }
+        println!(
+            "RAPID\tarm\t{n}\t{id}\t{status}\t{warm}\t{graphs}\t{nodes}\t{moved}\t{binds}\t{}\t{signature}",
+            (w.wide_ns + w.step_ns).max(1)
+        );
+        if part == Part::Record {
+            self.record = Some(w);
+        }
+        Ok(())
+    }
+}
+
+/// One replay round. The control replays the whole stream first. Each candidate then replays
+/// it, or with windows the blocks around every depth of the ladder, and the control repeats
+/// its own after it. With windows the control also replays them once before the first
+/// candidate, in a candidate's order.
+// TODO(rusty-bends-overhaul): no candidate replays before the control's own replay has shown that all of them fit the lease.
+fn stream(s: &mut Session, b: &mut Cluster, n: usize, batch: &Batch) -> Result<bool, String> {
+    let begun = Instant::now();
+    let Batch {
+        control, trials, ..
+    } = batch;
+    let replay = control.replay.ok_or("not a replay")?;
+    let blocks = control.rows / plan::BLOCK_ROWS;
+    println!(
+        "RAPID\tround\t{n}\tReplay{:?}\t0\t{}\t{}\t{}\t1",
+        control.phase,
+        control.rows,
+        trials.len(),
+        batch.plan
+    );
+    let (own, again) = (replay.windows(blocks), replay.repeats(blocks));
+    println!(
+        "RAPID\twalk\t{n}\t{blocks}\t{}\t{}\t{}\t{}\t{}",
+        plan::BLOCK_ROWS,
+        replay.generate,
+        replay.window,
+        group::stretches(&own),
+        group::stretches(&again)
+    );
+    let mut r = Walks {
+        n,
+        record: None,
+        control: None,
+        anchor: None,
+        twin: None,
+        inside: None,
+        signatures: BTreeMap::new(),
+    };
+    let arm = s.attempt(|s| {
+        b.barrier(&format!("round {n} {} -", batch.plan))?;
+        b.barrier("save")?;
+        let arm = Instant::now();
+        r.arm(s, b, control, 0, Part::Record)?;
+        let record = r.record.as_ref().ok_or("missing control record")?;
+        s.references
+            .check(n, control, &record.picks, &group::mark_bits(record))?;
+        Ok(arm.elapsed().as_micros())
+    })?;
+    let left = group::seconds_left(s.deadline, now());
+    let each = own.iter().chain(&again).map(|s| s.1 - s.0).sum();
+    if let Err((need, left)) = plan::replay_fits(arm, blocks, each, replay.window != 0, trials.len(), left) {
+        println!("RAPID\tskipped\t{n}\t{need}\t{left}");
+        return Ok(false);
+    }
+    if replay.window != 0 {
+        s.attempt(|s| r.arm(s, b, control, 0, Part::Twin))?;
+    }
+    for (i, t) in trials.iter().enumerate() {
+        s.attempt(|s| {
+            r.arm(s, b, t, i + 1, Part::Candidate)?;
+            r.arm(s, b, control, 0, Part::Anchor)
+        })?;
+    }
+    println!("RAPID\tcomplete\t{n}\t{}", begun.elapsed().as_micros());
+    Ok(true)
+}
+
 /// Measure one round. False means its candidates do not fit the lease, so none was measured.
 // TODO(rusty-bends-overhaul): no candidate starts before the round's own control has shown that the whole round fits.
 pub(super) fn round(
@@ -550,6 +902,9 @@ pub(super) fn round(
     n: usize,
     batch: &Batch,
 ) -> Result<bool, String> {
+    if batch.control.replay.is_some() {
+        return stream(s, b, n, batch);
+    }
     let begun = Instant::now();
     let Batch {
         control, trials, ..

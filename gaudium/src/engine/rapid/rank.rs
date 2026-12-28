@@ -25,15 +25,7 @@ fn settings(b: &DirectStageBackend) -> Result<String, String> {
     let (f, p, d) = (&b.arena.formats, &b.prefill_options, &b.dsa_geom);
     let tiles = tile_rule(&b.spec, b.arena.world_size, b.arena.max_ctx)?;
     let on = |x: bool| u8::from(x).to_string();
-    let mut all = vec![("fp8", on(f.fp8_mode)), ("full-fp8", on(f.full_fp8))];
-    for (name, format) in f.parts(b.spec.vocab_size) {
-        let key = match name {
-            "dense+shared" => "dense",
-            "experts" | "recurrent" | "attention" | "latent" | "target-head" => name,
-            _ => continue,
-        };
-        all.push((key, format));
-    }
+    let mut all = super::format_words(f, b.spec.vocab_size);
     all.extend([
         ("kv", b.arena.lane_state.kv_format.label().to_owned()),
         (
@@ -163,7 +155,12 @@ struct Rank {
     arm: usize,
     sample: usize,
     start: Option<Start>,
-    expected: Option<Vec<Vec<u8>>>,
+    /// The first control of a round records the graphs and kernels it binds.
+    capturing: bool,
+    /// The lane as the control left it at the start of each window of a token replay.
+    marks: Vec<Option<Start>>,
+    /// The control's committed state, by the position a replay or a window of it ended at.
+    expected: BTreeMap<u64, Vec<Vec<u8>>>,
     before: Option<[ProgramCacheStats; 5]>,
 }
 
@@ -183,7 +180,9 @@ pub(in crate::engine::nemochonk::cards::direct_stage) fn install(
         arm: 0,
         sample: 0,
         start: None,
-        expected: None,
+        capturing: false,
+        marks: Vec::new(),
+        expected: BTreeMap::new(),
         before: None,
     }));
 }
@@ -214,10 +213,17 @@ struct Start {
     spans: Vec<(Span, Vec<u8>)>,
 }
 
+// TODO(rusty-bends-overhaul): a replay from position zero reads no KV or index row it has not written itself.
 fn rows(b: &DirectStageBackend, t: &Trial) -> Result<Vec<Span>, String> {
-    let end = t.prefix + t.rows;
+    let end = t.positions().ok_or("attempt beyond loaded context")?;
     if end as u64 > b.arena.max_ctx {
         return Err("attempt beyond loaded context".into());
+    }
+    if t.replay.is_some() {
+        // A token replay starts at position zero and writes every row before it reads it. The
+        // rows of a whole context are neither saved nor compared. Tokens and scores are, at the
+        // places a block is checked: behind its last row read and behind every generated token.
+        return Ok(Vec::new());
     }
     Ok(b.bound_lane(0)?
         .append_only_prefix_spans(end as u32)
@@ -230,10 +236,16 @@ fn rows(b: &DirectStageBackend, t: &Trial) -> Result<Vec<Span>, String> {
 impl Start {
     // TODO(rusty-bends-overhaul): the saved lane covers every GDP slot and every KV and index row the replay can read or write.
     fn capture(b: &mut DirectStageBackend, t: &Trial) -> Result<Self, String> {
-        if b.lane_states[0].pos != t.prefix as u64 {
-            return Err("prefix did not reach the requested position".into());
+        let spans = rows(b, t)?;
+        Self::at(b, t.prefix as u64, spans)
+    }
+
+    /// The lane at `pos` with these rows. A window of a token replay starts from one without
+    /// rows: those in front of it stay on the card, and it writes its own before it reads them.
+    fn at(b: &mut DirectStageBackend, pos: u64, mut spans: Vec<Span>) -> Result<Self, String> {
+        if b.lane_states[0].pos != pos {
+            return Err("the lane did not reach the requested position".into());
         }
-        let mut spans = rows(b, t)?;
         for g in &b.bound_lane(0)?.gdp {
             spans.extend([g.state, g.conv]);
             spans.extend(g.kp);
@@ -260,7 +272,11 @@ impl Start {
 
 // TODO(rusty-bends-overhaul): compare committed state and every live KV/index row on every rank, excluding unused scratch.
 fn state(b: &mut DirectStageBackend, t: &Trial) -> Result<Vec<Vec<u8>>, String> {
-    if b.lane_states[0].pos != (t.prefix + t.rows) as u64 {
+    let end = t.positions().ok_or("partial stage replay")? as u64;
+    // A token replay is compared where a stretch of whole blocks ends.
+    let pos = b.lane_states[0].pos;
+    let whole = t.replay.is_some() && pos != 0 && pos.is_multiple_of(plan::BLOCK_ROWS as u64);
+    if pos != end && !(whole && pos < end) {
         return Err("partial stage replay".into());
     }
     let slots = b.lane_states[0].conv_slot.clone();
@@ -326,7 +342,9 @@ impl Rank {
                 self.trials.insert(0, control);
                 self.pool.select(b, &self.trials[0])?;
                 self.start = None;
-                self.expected = None;
+                self.capturing = false;
+                self.marks.clear();
+                self.expected.clear();
                 self.before = None;
                 self.round = n;
                 b.reset_lane(0)?;
@@ -340,12 +358,18 @@ impl Rank {
             ["select", index, id] if self.start.is_some() && self.before.is_none() => {
                 self.arm = index.parse().map_err(|_| "invalid program index")?;
                 let t = self.trials.get(self.arm).ok_or("invalid program index")?;
-                if *id != t.id || (self.arm != 0 && self.expected.is_none()) {
+                if *id != t.id || (self.arm != 0 && self.expected.is_empty()) {
                     return Err("worker selected the wrong program".into());
                 }
                 self.pool.select(b, t)?;
-                if self.expected.is_none() {
+                if self.expected.is_empty() {
                     program::capture();
+                    self.capturing = true;
+                } else if self.arm == 0 && t.replay.is_some() {
+                    // The control's later replays name their graphs too. From its pass through
+                    // the windows the coordinator learns which graphs a candidate can meet there.
+                    program::capture();
+                    self.capturing = true;
                 }
                 self.sample = 0;
             }
@@ -357,6 +381,28 @@ impl Rank {
                 HEAD.set(None);
                 self.before = Some(program::stats(b));
             }
+            // TODO(rusty-bends-overhaul): a window starts only from a position the control of this round kept, with its lane and recurrent state.
+            ["mark", slot, pos] if self.arm == 0 && self.before.is_some() => {
+                let slot = slot.parse::<usize>().map_err(|_| "invalid slot")?;
+                let pos = pos.parse::<u64>().map_err(|_| "invalid position")?;
+                if slot >= plan::MAX_MARKS || self.trials[0].replay.is_none() {
+                    return Err("invalid kept position".into());
+                }
+                self.marks.resize_with(self.marks.len().max(slot + 1), || None);
+                self.marks[slot] = Some(Start::at(b, pos, Vec::new())?);
+            }
+            ["rewind", slot, pos] if self.start.is_some() => {
+                let slot = slot.parse::<usize>().map_err(|_| "invalid slot")?;
+                let pos = pos.parse::<u64>().map_err(|_| "invalid position")?;
+                let kept = self.marks.get(slot).and_then(Option::as_ref);
+                let kept = kept.filter(|k| k.lane.pos == pos).ok_or("no such kept position")?;
+                kept.restore(b)?;
+                HEAD.set(None);
+                if self.before.is_none() {
+                    self.before = Some(program::stats(b));
+                }
+            }
+            ["ended"] if self.before.is_some() => return self.settle(b).map(Into::into),
             ["inspect"] => return self.inspect(b),
             ["wait"] if self.before.is_none() => {
                 b.live.set_phase("ready", "Rapid waiting for a round")
@@ -383,9 +429,25 @@ impl Rank {
         Ok(read?.1)
     }
 
+    /// Compare the committed state with the control's at the same position, or keep it as the
+    /// control's.
+    // TODO(rusty-bends-overhaul): every position a replay or a window ends at has one control state, set by the control before any candidate is compared there.
+    fn settle(&mut self, b: &mut DirectStageBackend) -> Result<&'static str, String> {
+        let t = self.trials.get(self.arm).ok_or("no program")?;
+        let observed = state(b, t)?;
+        let end = b.lane_states[0].pos;
+        if let Some(expected) = self.expected.get(&end) {
+            return Ok(if *expected == observed { "ok" } else { "wrong-state" });
+        }
+        if self.arm != 0 {
+            return Err("missing control state".into());
+        }
+        self.expected.insert(end, observed);
+        Ok("ok")
+    }
+
     fn inspect(&mut self, b: &mut DirectStageBackend) -> Result<String, String> {
         let before = self.before.take().ok_or("no matching restore")?;
-        let t = self.trials.get(self.arm).ok_or("no program")?;
         let mut status = "ok";
         if self.sample != 0 {
             let after = program::stats(b);
@@ -399,17 +461,11 @@ impl Rank {
                 status = "uncached";
             }
         }
-        let observed = state(b, t)?;
-        let first = self.expected.is_none();
-        if let Some(expected) = &self.expected {
-            if *expected != observed {
-                status = "wrong-state";
-            }
-        } else if self.arm == 0 {
-            self.expected = Some(observed);
-        } else {
-            return Err("missing control state".into());
+        let first = std::mem::take(&mut self.capturing);
+        if self.settle(b)? != "ok" {
+            status = "wrong-state";
         }
+        let t = self.trials.get(self.arm).ok_or("no program")?;
         self.sample += 1;
         if self.sample != 1 {
             return Ok(status.into());

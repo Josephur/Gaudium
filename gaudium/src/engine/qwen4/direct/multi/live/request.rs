@@ -129,7 +129,7 @@ fn uncached_end(reuse: crate::engine::shared::prefix_cache::Reuse, block: Option
 // TODO(rusty-bends-overhaul): only the loaded block with a separate final readout can end
 // the prompt above 64 rows. All earlier stops (kept states, alignment and edge) still apply.
 #[allow(clippy::too_many_arguments)]
-fn prompt_tile(prompt: &[i32], pos: usize, limit: usize, wide: &[usize], settled: bool, keep: Option<usize>, edge: usize, final_block: Option<usize>) -> Result<(Vec<i32>, usize)> {
+pub(super) fn prompt_tile(prompt: &[i32], pos: usize, limit: usize, wide: &[usize], settled: bool, keep: Option<usize>, edge: usize, final_block: Option<usize>) -> Result<(Vec<i32>, usize)> {
     if pos >= prompt.len() || prompt.len() > limit || !pos.is_multiple_of(8) || !wide.iter().all(|&w| matches!(w, 32 | 64) || wide_prompt::is_wide_rows(w as u64) || super::super::block::is_rows(w as u64)) {
         return Err("bad Direct prompt offset".into());
     }

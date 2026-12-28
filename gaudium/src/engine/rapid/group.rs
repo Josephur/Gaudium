@@ -365,7 +365,7 @@ pub fn durations(ns: &[u128]) -> String {
 pub const MAX_REFERENCES: usize = 16;
 
 struct Reference {
-    workload: (Phase, usize, usize),
+    workload: (Phase, usize, usize, Option<plan::Replay>),
     round: usize,
     tokens: Vec<i32>,
     bits: Vec<u32>,
@@ -384,7 +384,7 @@ impl References {
         tokens: &[i32],
         bits: &[u32],
     ) -> Result<(), String> {
-        let workload = (t.phase, t.prefix, t.rows);
+        let workload = (t.phase, t.prefix, t.rows, t.replay);
         if let Some(r) = self.0.iter_mut().find(|r| r.workload == workload) {
             if r.tokens != tokens || r.bits != bits {
                 return Err(format!(
@@ -406,6 +406,492 @@ impl References {
         });
         Ok(())
     }
+}
+
+/// What a token replay needs from a loaded model, whatever runs it: one card or a group.
+pub trait Stream {
+    /// Before each block: a stop request, the queue's turn, and what the dashboard shows.
+    fn turn(&mut self, block: usize, pos: usize, total: usize) -> Result<(), String>;
+    /// Empty the lane. The next row read is position zero.
+    fn start(&mut self) -> Result<(), String>;
+    /// Read `ids` from `pos` as one stretch of a prompt that ends behind them. The engine cuts
+    /// it into its own tiles, as serving does.
+    fn read(&mut self, ids: &[i32], pos: usize) -> Result<(), String>;
+    /// Generate: one decode step that takes `token` at `pos`.
+    fn step(&mut self, token: i32, pos: usize) -> Result<(), String>;
+    /// The engine's choice after the rows read or after that step.
+    fn pick(&mut self) -> Result<i32, String>;
+    /// Every score of the last row computed.
+    fn scores(&mut self) -> Result<Vec<f32>, String>;
+    /// A block is full.
+    fn settled(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Keep the lane as it stands at `pos` under `slot`, for a window to start from.
+    fn mark(&mut self, _slot: usize, _pos: usize) -> Result<(), String> {
+        Err(NO_MARK.into())
+    }
+    /// Continue at `pos` from what `slot` keeps. The rows in front of it stay as the control
+    /// wrote them: a window reads them and writes only its own.
+    fn rewind(&mut self, _slot: usize, _pos: usize) -> Result<(), String> {
+        Err(NO_MARK.into())
+    }
+    /// A stretch of blocks ends at `pos`.
+    fn ended(&mut self, _pos: usize) -> Result<(), String> {
+        Ok(())
+    }
+    /// A speed segment is done: positions replayed so far, of all this replay fills.
+    fn reached(&mut self, _done: usize, _all: usize) {}
+}
+
+pub const NO_MARK: &str =
+    "this model cannot return to a kept position yet, so it has no windows. Use --full";
+
+/// Likeliest tokens the control keeps of every checked row of scores.
+pub const NEAR: usize = 32;
+
+/// What the control keeps of one row of scores. A candidate whose row is not bit-equal gets a
+/// closeness figure from it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Near {
+    /// The natural logarithm of the summed exponentials of the row.
+    pub lse: f64,
+    /// The likeliest tokens and their scores, best first.
+    pub top: Vec<(u32, f32)>,
+    /// The loss of the text's own next token, where the text goes on behind this row.
+    pub loss: Option<f64>,
+}
+
+fn lse(scores: &[f32]) -> f64 {
+    let max = f64::from(scores.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+    max + scores
+        .iter()
+        .map(|&x| (f64::from(x) - max).exp())
+        .sum::<f64>()
+        .ln()
+}
+
+fn top(scores: &[f32]) -> Vec<(u32, f32)> {
+    let mut best: Vec<(u32, f32)> = Vec::with_capacity(NEAR + 1);
+    for (i, &v) in scores.iter().enumerate() {
+        if best.len() < NEAR || v > best[NEAR - 1].1 {
+            let at = best.partition_point(|b| b.1 >= v);
+            best.insert(at, (i as u32, v));
+            best.truncate(NEAR);
+        }
+    }
+    best
+}
+
+/// How far a row of scores is from the control's: the divergence of the control's distribution
+/// from this one in nats, over the control's likeliest tokens with all others as one. It never
+/// exceeds the divergence over every token.
+// TODO(rusty-bends-overhaul): the figure is zero for an equal row, never negative, and never above the full divergence.
+fn divergence(control: &Near, scores: &[f32], own: f64) -> Option<f64> {
+    let (mut sum, mut p_in) = (0f64, 0f64);
+    let mut ids = Vec::with_capacity(control.top.len());
+    for &(id, score) in &control.top {
+        let p = f64::from(score) - control.lse;
+        let q = f64::from(*scores.get(id as usize)?) - own;
+        sum += p.exp() * (p - q);
+        p_in += p.exp();
+        ids.push(id);
+    }
+    let p_out = 1. - p_in;
+    if p_out > 1e-12 {
+        // This row's mass on all other tokens, summed from the row itself. One minus the mass
+        // on the likeliest ones loses it when this row is far more peaked than the control's,
+        // and the figure would then exceed the full divergence.
+        ids.sort_unstable();
+        let q_out: f64 = scores
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| ids.binary_search(&(*i as u32)).is_err())
+            .map(|(_, &x)| (f64::from(x) - own).exp())
+            .sum();
+        sum += p_out * (p_out.ln() - q_out.max(1e-300).ln());
+    }
+    Some(sum.max(0.))
+}
+
+/// What one replay gave: the engine's token at every checked position, a digest of every row of
+/// scores read on the way, how close those rows are to the control's, and the time each part took.
+#[derive(Default)]
+pub struct Walk {
+    /// The stretches of blocks replayed, in the order they ran.
+    pub spans: Vec<(usize, usize)>,
+    pub picks: Vec<i32>,
+    pub marks: Vec<u64>,
+    /// Of the control's own replay only.
+    pub near: Vec<Near>,
+    pub finite: bool,
+    pub steps: usize,
+    pub wide_ns: u128,
+    pub step_ns: u128,
+    pub read_ns: u128,
+    /// Per speed segment: its first block, the block behind its last, its wide time, its
+    /// generated tokens and their time.
+    pub depths: Vec<(usize, usize, u128, usize, u128)>,
+    /// Rows of scores that are not bit-equal to the control's, the sum of their divergence from
+    /// the control's in nats, and the largest.
+    pub differ: usize,
+    pub apart: f64,
+    pub furthest: f64,
+    /// Checked rows behind which the text goes on, how often the engine's choice is the text's
+    /// own token there, and the summed loss of that token: this replay's and the control's.
+    pub places: usize,
+    pub agree: usize,
+    pub loss: f64,
+    pub control_loss: f64,
+}
+
+impl Walk {
+    /// Where the checks of `block` start in this replay.
+    pub fn at(&self, replay: plan::Replay, block: usize) -> Option<usize> {
+        let mut before = 0;
+        for &(first, end) in &self.spans {
+            if (first..end).contains(&block) {
+                return Some((before + block - first) * replay.checks());
+            }
+            before += end - first;
+        }
+        None
+    }
+
+    pub fn blocks(&self) -> usize {
+        self.spans.iter().map(|s| s.1 - s.0).sum()
+    }
+
+    fn note(
+        &mut self,
+        scores: &[f32],
+        pick: i32,
+        text: Option<i32>,
+        control: Option<(&Walk, usize)>,
+    ) -> Result<(), String> {
+        let finite = !scores.is_empty() && scores.iter().all(|x| x.is_finite());
+        self.finite &= finite;
+        let mark = plan::fold(scores);
+        self.picks.push(pick);
+        self.marks.push(mark);
+        let own = |scores: &[f32]| {
+            let sum = lse(scores);
+            let loss = text.and_then(|t| Some(sum - f64::from(*scores.get(usize::try_from(t).ok()?)?)));
+            (sum, loss)
+        };
+        let (loss, base) = match control {
+            None => {
+                let (sum, loss) = if finite { own(scores) } else { (f64::NAN, None) };
+                self.near.push(Near {
+                    lse: sum,
+                    top: top(scores),
+                    loss,
+                });
+                (loss, loss)
+            }
+            Some((record, i)) => {
+                let kept = record.near.get(i).ok_or("a replay left the control's record")?;
+                if record.marks.get(i) == Some(&mark) {
+                    (kept.loss, kept.loss)
+                } else {
+                    self.differ += 1;
+                    if !finite {
+                        (None, None)
+                    } else {
+                        let (sum, loss) = own(scores);
+                        let far = divergence(kept, scores, sum)
+                            .ok_or("a row of scores is narrower than the control's")?;
+                        self.apart += far;
+                        self.furthest = self.furthest.max(far);
+                        (loss, kept.loss)
+                    }
+                }
+            }
+        };
+        if let (Some(text), Some(loss), Some(base)) = (text, loss, base) {
+            self.places += 1;
+            self.agree += usize::from(text == pick);
+            self.loss += loss;
+            self.control_loss += base;
+        }
+        Ok(())
+    }
+}
+
+/// Blocks between two visits to the queue inside one replay.
+pub const GATE_BLOCKS: usize = 16;
+
+/// Whether the queue gets a turn before this block of a long replay.
+pub fn queue_turn(block: usize) -> bool {
+    block != 0 && block.is_multiple_of(GATE_BLOCKS)
+}
+
+/// Which blocks one replay covers and where each stretch of them starts.
+#[derive(Clone, Copy)]
+pub struct Route<'a> {
+    /// The stretches of blocks to replay, in the order to run them.
+    pub spans: &'a [(usize, usize)],
+    /// The windows of the round, in rising order. The control keeps the lane at the start of
+    /// each, under the window's index, and a stretch that starts there continues from it.
+    pub windows: &'a [(usize, usize)],
+    /// The control's own replay of the whole context: it keeps those positions as it passes them.
+    pub keep: bool,
+    /// Block ends, besides the last of a stretch, where the lane shows what it leaves behind.
+    /// The control's own replay names the ends of its later repeats, so each of them is
+    /// compared with a state from before any candidate.
+    pub ends: &'a [usize],
+}
+
+/// Replay the blocks of `route`. The stream supplies the rows read wide. The tokens generated
+/// in a block come from the engine's own choices, or from `record` for a candidate: the
+/// control's token is the candidate's own for as long as it is exact, so one wrong token does
+/// not hide what comes after it. A stretch starts on an empty lane at position zero, or from
+/// the position the control kept.
+// TODO(rusty-bends-overhaul): a replay fills every position of its stretches exactly once, in rising order within a stretch, and reads the stream only at the positions it does not generate.
+pub fn walk(
+    s: &mut impl Stream,
+    tokens: &[i32],
+    replay: plan::Replay,
+    route: Route,
+    record: Option<&Walk>,
+) -> Result<Walk, String> {
+    let wide = replay.wide();
+    let all: usize = route.spans.iter().map(|s| s.1.saturating_sub(s.0)).sum();
+    let end = route.spans.iter().map(|s| s.1).max().unwrap_or(0);
+    let total = replay.positions(end).ok_or("replay overflow")?;
+    if tokens.len() < total {
+        return Err("the stream is shorter than the replay".into());
+    }
+    if route.windows.len() > plan::MAX_MARKS
+        || route.spans.iter().any(|s| s.0 >= s.1)
+        || (route.keep && route.spans.first().map(|s| s.0) != Some(0))
+        || (route.keep && route.spans.len() != 1)
+    {
+        return Err("invalid replay route".into());
+    }
+    let mut w = Walk {
+        finite: true,
+        spans: route.spans.to_vec(),
+        ..Default::default()
+    };
+    let (mut segment, mut done) = ((0usize, 0u128, 0usize, 0u128), 0);
+    for &(first, last) in route.spans {
+        let slot = route.windows.iter().position(|w| w.0 == first);
+        // The speed of a whole replay is reported by depth, that of a window as one figure.
+        let ends = match slot {
+            Some(_) if !route.keep => vec![last],
+            _ => plan::ladder(last).into_iter().filter(|e| *e > first).collect(),
+        };
+        match slot {
+            Some(slot) if !route.keep => s.rewind(slot, first * plan::BLOCK_ROWS)?,
+            _ if first == 0 => s.start()?,
+            _ => return Err("a replay can start only at position zero or where the control kept one".into()),
+        }
+        segment.0 = first;
+        for block in first..last {
+            let mut pos = block * plan::BLOCK_ROWS;
+            if route.keep {
+                if let Some(slot) = route.windows.iter().position(|w| w.0 == block) {
+                    s.mark(slot, pos)?;
+                }
+            }
+            s.turn(block, pos, total)?;
+            let from = match record {
+                Some(r) => Some((r, r.at(replay, block).ok_or("a replay left the control's record")?)),
+                None => None,
+            };
+            let text = |k: usize| {
+                let at = replay.predicted(block, k);
+                (at % plan::BLOCK_ROWS < wide).then(|| tokens.get(at).copied()).flatten()
+            };
+            let begin = std::time::Instant::now();
+            s.read(&tokens[pos..pos + wide], pos)?;
+            segment.1 += begin.elapsed().as_nanos();
+            pos += wide;
+            let begin = std::time::Instant::now();
+            let pick = s.pick()?;
+            w.note(&s.scores()?, pick, text(0), from.map(|(r, i)| (r, i)))?;
+            w.read_ns += begin.elapsed().as_nanos();
+            for k in 0..replay.generate {
+                let own = w.picks.len() - 1;
+                let feed = match from {
+                    Some((r, i)) => *r.picks.get(i + k).ok_or("a replay left the control's record")?,
+                    None => w.picks[own],
+                };
+                if feed < 0 {
+                    return Err("the engine chose no token to generate from".into());
+                }
+                let begin = std::time::Instant::now();
+                s.step(feed, pos)?;
+                segment.3 += begin.elapsed().as_nanos();
+                segment.2 += 1;
+                pos += 1;
+                let begin = std::time::Instant::now();
+                let pick = s.pick()?;
+                w.note(&s.scores()?, pick, text(k + 1), from.map(|(r, i)| (r, i + k + 1)))?;
+                w.read_ns += begin.elapsed().as_nanos();
+            }
+            s.settled()?;
+            done += plan::BLOCK_ROWS;
+            if ends.contains(&(block + 1)) {
+                // A long replay shows where it is while it runs. The report uses the lines after it.
+                s.reached(done, all * plan::BLOCK_ROWS);
+                w.depths.push((segment.0, block + 1, segment.1, segment.2, segment.3));
+                w.wide_ns += segment.1;
+                w.steps += segment.2;
+                w.step_ns += segment.3;
+                segment = (block + 1, 0, 0, 0);
+            }
+            // What a stretch leaves behind is compared where it ends, so the control shows it there too.
+            if block + 1 == last || route.ends.contains(&(block + 1)) {
+                s.ended(pos)?;
+            }
+        }
+    }
+    Ok(w)
+}
+
+/// How a replay compares with the control's record: its status, the number of wrong picks and
+/// the block and check of the first of them.
+// TODO(rusty-bends-overhaul): a replay is exact only when every pick and every score digest equals the record's at the same place.
+pub fn against(
+    record: &Walk,
+    got: &Walk,
+    replay: plan::Replay,
+) -> Result<(&'static str, usize, Option<(usize, usize)>), String> {
+    let per = replay.checks();
+    if got.picks.len() != got.blocks() * per || got.marks.len() != got.picks.len() {
+        return Err("a replay checked other positions than its blocks have".into());
+    }
+    let (mut wrong, mut first, mut same) = (0, None, true);
+    let mut own = 0;
+    for &(a, b) in &got.spans {
+        for block in a..b {
+            let at = record
+                .at(replay, block)
+                .filter(|at| at + per <= record.picks.len() && at + per <= record.marks.len())
+                .ok_or("a replay checked other positions than the control's")?;
+            for k in 0..per {
+                if record.picks[at + k] != got.picks[own + k] {
+                    wrong += 1;
+                    first = first.or(Some((block, k)));
+                }
+            }
+            same &= record.marks[at..at + per] == got.marks[own..own + per];
+            own += per;
+        }
+    }
+    let status = if wrong != 0 {
+        "wrong-tokens"
+    } else if !same {
+        "same-tokens"
+    } else {
+        "ok"
+    };
+    Ok((status, wrong, first))
+}
+
+/// The record a round keeps of the control's replay, as reference bits.
+pub fn mark_bits(w: &Walk) -> Vec<u32> {
+    w.marks
+        .iter()
+        .flat_map(|m| [*m as u32, (*m >> 32) as u32])
+        .collect()
+}
+
+/// The control's record as a file: what another replay of the same stream, by any engine
+/// build, can be held against. Little-endian: the name, a version, the blocks, the tokens
+/// generated in each, the likeliest tokens kept per row and the number of rows. Then per row the
+/// engine's choice, the digest of its scores, the logarithm of their summed exponentials, the
+/// loss of the text's next token (not a number where the text does not go on), and the
+/// likeliest tokens with their scores.
+pub fn record_bytes(w: &Walk, replay: plan::Replay) -> Vec<u8> {
+    let mut out = b"RAPIDREC".to_vec();
+    for n in [1, w.blocks(), replay.generate, NEAR, w.picks.len()] {
+        out.extend((n as u32).to_le_bytes());
+    }
+    out.extend(w.picks.iter().flat_map(|x| x.to_le_bytes()));
+    out.extend(w.marks.iter().flat_map(|x| x.to_le_bytes()));
+    out.extend(w.near.iter().flat_map(|x| (x.lse as f32).to_le_bytes()));
+    out.extend(w.near.iter().flat_map(|x| (x.loss.unwrap_or(f64::NAN) as f32).to_le_bytes()));
+    for row in &w.near {
+        for i in 0..NEAR {
+            let (id, score) = row.top.get(i).copied().unwrap_or((u32::MAX, f32::NAN));
+            out.extend(id.to_le_bytes());
+            out.extend(score.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// The stretches of blocks of a replay, as a line names them.
+pub fn stretches(spans: &[(usize, usize)]) -> String {
+    let all: Vec<_> = spans.iter().map(|(a, b)| format!("{a}-{b}")).collect();
+    all.join(",")
+}
+
+/// The lines that report one replay: a `depth` line per speed segment, one `replay` line and
+/// one `near` line. `found` is the count of wrong picks and the first of them, against `record`.
+pub fn walk_lines(
+    (n, id): (usize, &str),
+    replay: plan::Replay,
+    w: &Walk,
+    record: Option<&Walk>,
+    found: (usize, Option<(usize, usize)>),
+    digest: impl Fn(&[u8]) -> String,
+) -> Vec<String> {
+    let mut lines: Vec<_> = w
+        .depths
+        .iter()
+        .map(|(first, end, wide, steps, step)| {
+            format!("depth\t{n}\t{id}\t{first}\t{end}\t{wide}\t{steps}\t{step}")
+        })
+        .collect();
+    let (wrong, first) = found;
+    let miss = match (first, record) {
+        (Some((block, k)), Some(record)) => {
+            let theirs = record.at(replay, block).and_then(|at| record.picks.get(at + k));
+            let ours = w.at(replay, block).and_then(|at| w.picks.get(at + k));
+            match (theirs, ours) {
+                (Some(want), Some(got)) => format!("{}\t{want}\t{got}", replay.predicted(block, k)),
+                _ => "-\t-\t-".into(),
+            }
+        }
+        _ => "-\t-\t-".into(),
+    };
+    // The digest names the blocks in rising order, so two replays of the same blocks agree
+    // whichever stretch ran first.
+    let mut order = w.spans.clone();
+    order.sort_unstable();
+    let rows: Vec<_> = order
+        .iter()
+        .filter_map(|&(a, b)| Some((w.at(replay, a)?, (b - a) * replay.checks())))
+        .collect();
+    let mut all: Vec<u8> = Vec::new();
+    for &(at, len) in &rows {
+        all.extend(w.picks.get(at..at + len).unwrap_or(&[]).iter().flat_map(|x| x.to_le_bytes()));
+    }
+    for &(at, len) in &rows {
+        all.extend(w.marks.get(at..at + len).unwrap_or(&[]).iter().flat_map(|x| x.to_le_bytes()));
+    }
+    let blocks = w.blocks();
+    lines.push(format!(
+        "replay\t{n}\t{id}\t{blocks}\t{}\t{}\t{wrong}\t{miss}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        blocks * plan::BLOCK_ROWS,
+        w.picks.len(),
+        w.agree,
+        w.places,
+        w.wide_ns,
+        w.steps,
+        w.step_ns,
+        w.read_ns,
+        digest(&all)
+    ));
+    lines.push(format!(
+        "near\t{n}\t{id}\t{}\t{:.9}\t{:.9}\t{:.6}\t{:.6}",
+        w.differ, w.apart, w.furthest, w.loss, w.control_loss
+    ));
+    lines
 }
 
 /// What a graph node runs. Rapid reorders a graph only when all of it is vector and matrix work.
@@ -507,6 +993,269 @@ impl Window {
 mod tests {
     use super::super::plan;
     use super::*;
+
+    /// A lane whose choice after a row depends on every token before it. `wrong` is the position
+    /// whose token it gets wrong, `blurred` the position whose scores it gets slightly off.
+    #[derive(Default)]
+    struct Toy {
+        state: u64,
+        pos: usize,
+        last: i32,
+        off: bool,
+        wrong: Option<usize>,
+        blurred: Option<usize>,
+        kept: Vec<Option<(u64, usize)>>,
+        turns: Vec<usize>,
+        reached: Vec<(usize, usize)>,
+        ended: Vec<usize>,
+    }
+
+    impl Toy {
+        fn eat(&mut self, id: i32) {
+            self.state = self.state.wrapping_mul(31).wrapping_add(id as u64 + 1);
+            self.pos += 1;
+            self.last = (self.state % 50) as i32 + i32::from(self.wrong == Some(self.pos));
+            self.off = self.blurred == Some(self.pos);
+        }
+    }
+
+    impl Stream for Toy {
+        fn turn(&mut self, block: usize, pos: usize, _total: usize) -> Result<(), String> {
+            assert_eq!((pos, self.pos), (block * plan::BLOCK_ROWS, pos));
+            self.turns.push(block);
+            Ok(())
+        }
+        fn start(&mut self) -> Result<(), String> {
+            (self.state, self.pos) = (0, 0);
+            Ok(())
+        }
+        fn read(&mut self, ids: &[i32], pos: usize) -> Result<(), String> {
+            assert_eq!(pos, self.pos);
+            ids.iter().for_each(|&id| self.eat(id));
+            Ok(())
+        }
+        fn step(&mut self, token: i32, pos: usize) -> Result<(), String> {
+            assert_eq!(pos, self.pos);
+            self.eat(token);
+            Ok(())
+        }
+        fn pick(&mut self) -> Result<i32, String> {
+            Ok(self.last)
+        }
+        // Fifty scores whose largest is the choice.
+        fn scores(&mut self) -> Result<Vec<f32>, String> {
+            let mut row: Vec<f32> = (0..50).map(|i| ((self.state >> (i % 13)) % 7) as f32 * 0.25).collect();
+            row[self.last.min(49) as usize] = 4. + if self.off { 0.125 } else { 0. };
+            Ok(row)
+        }
+        fn mark(&mut self, slot: usize, pos: usize) -> Result<(), String> {
+            assert_eq!(pos, self.pos);
+            self.kept.resize(self.kept.len().max(slot + 1), None);
+            self.kept[slot] = Some((self.state, pos));
+            Ok(())
+        }
+        fn rewind(&mut self, slot: usize, pos: usize) -> Result<(), String> {
+            (self.state, self.pos) = self.kept[slot].ok_or("nothing kept")?;
+            assert_eq!(pos, self.pos);
+            Ok(())
+        }
+        fn ended(&mut self, pos: usize) -> Result<(), String> {
+            self.ended.push(pos);
+            Ok(())
+        }
+        fn reached(&mut self, done: usize, all: usize) {
+            self.reached.push((done, all));
+        }
+    }
+
+    #[test]
+    fn a_replay_fills_every_position_once_and_feeds_a_candidate_the_record() {
+        const B: usize = plan::BLOCK_ROWS;
+        let tokens: Vec<i32> = (0..10 * B as i32).map(|i| i * 7 % 50).collect();
+        let replay = plan::Replay { generate: 3, window: 0 };
+        let whole = [(0, 9)];
+        let route = Route { spans: &whole, windows: &[], keep: false, ends: &[] };
+        let mut control = Toy::default();
+        let record = walk(&mut control, &tokens, replay, route, None).unwrap();
+        // Nine blocks: 4,093 rows read and 3 tokens generated in each.
+        assert_eq!((control.pos, control.turns.len()), (9 * B, 9));
+        assert_eq!(control.reached, [(2 * B, 9 * B), (8 * B, 9 * B), (9 * B, 9 * B)]);
+        assert_eq!(control.ended, [9 * B]);
+        assert_eq!((record.picks.len(), record.marks.len(), record.near.len()), (36, 36, 36));
+        assert_eq!((record.steps, record.finite, record.blocks()), (27, true, 9));
+        assert_eq!(record.depths.iter().map(|d| (d.0, d.1, d.3)).collect::<Vec<_>>(), [(0, 2, 6), (2, 8, 18), (8, 9, 3)]);
+        // The text goes on behind the last check of every block: one place each.
+        assert_eq!((record.places, record.differ), (9, 0));
+        assert!(record.loss > 0. && record.loss == record.control_loss);
+        assert_eq!((record.at(replay, 0), record.at(replay, 8), record.at(replay, 9)), (Some(0), Some(32), None));
+        // The same program again is exact, and so is a shorter repeat of it.
+        let mut same = Toy::default();
+        let again = walk(&mut same, &tokens, replay, route, Some(&record)).unwrap();
+        assert_eq!(against(&record, &again, replay), Ok(("ok", 0, None)));
+        assert_eq!((again.differ, again.apart, again.loss), (0, 0., record.loss));
+        let first = Route { spans: &[(0, 2)], ..route };
+        let short = walk(&mut same, &tokens, replay, first, Some(&record)).unwrap();
+        assert_eq!(against(&record, &short, replay), Ok(("ok", 0, None)));
+        // One wrong generated token is one finding: the candidate goes on from the control's token.
+        let at = 3 * B + B - 1;
+        let mut bad = Toy {
+            wrong: Some(at),
+            ..Default::default()
+        };
+        let got = walk(&mut bad, &tokens, replay, route, Some(&record)).unwrap();
+        let (status, count, first) = against(&record, &got, replay).unwrap();
+        assert_eq!((status, count, first), ("wrong-tokens", 1, Some((3, 2))));
+        assert_eq!(replay.predicted(3, 2), at);
+        let lines = walk_lines((2, "bad"), replay, &got, Some(&record), (count, first), |_| "d".into());
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].starts_with("depth\t2\tbad\t0\t2\t"));
+        let fields: Vec<_> = lines[3].split('\t').collect();
+        assert_eq!(fields.len(), 17);
+        assert_eq!(fields[..7], ["replay", "2", "bad", "9", "36864", "36", "1"]);
+        assert_eq!(fields[7], at.to_string());
+        assert!(lines[4].starts_with("near\t2\tbad\t1\t"));
+        // Scores that are slightly off with the same token are not exact, and the figure says how far.
+        let mut blur = Toy {
+            blurred: Some(at),
+            ..Default::default()
+        };
+        let near = walk(&mut blur, &tokens, replay, route, Some(&record)).unwrap();
+        assert_eq!(against(&record, &near, replay).unwrap(), ("same-tokens", 0, None));
+        assert_eq!(near.differ, 1);
+        assert!(near.apart > 0. && near.apart < 0.01 && near.furthest == near.apart);
+        // Without a record the walk follows its own choices, so a wrong token changes what follows.
+        let mut alone = Toy {
+            wrong: Some(at),
+            ..Default::default()
+        };
+        let drift = walk(&mut alone, &tokens, replay, route, None).unwrap();
+        assert!(against(&record, &drift, replay).unwrap().1 > 1);
+        // A stream shorter than the replay is refused before anything runs.
+        let mut none = Toy::default();
+        assert!(walk(&mut none, &tokens[..9 * B - 1], replay, route, None).is_err());
+        assert!(none.turns.is_empty());
+        assert!(queue_turn(16) && queue_turn(32) && !queue_turn(0) && !queue_turn(17));
+        // The record as a file: a header of 28 bytes, then 20 bytes and the likeliest tokens per row.
+        assert_eq!(record_bytes(&record, replay).len(), 28 + 36 * (20 + NEAR * 8));
+        assert_eq!(mark_bits(&record).len(), 72);
+        assert_eq!(stretches(&[(0, 3), (7, 9)]), "0-3,7-9");
+    }
+
+    #[test]
+    fn a_window_starts_from_what_the_control_kept_and_sees_only_its_own_blocks() {
+        const B: usize = plan::BLOCK_ROWS;
+        let tokens: Vec<i32> = (0..20 * B as i32).map(|i| i * 11 % 50).collect();
+        let replay = plan::Replay { generate: 2, window: 2 };
+        let windows = replay.windows(20);
+        assert_eq!(windows, [(0, 3), (7, 9), (15, 17), (18, 20)]);
+        let whole = [(0, 20)];
+        let mut lane = Toy::default();
+        let ends: Vec<usize> = windows.iter().map(|w| w.1).collect();
+        let fill = Route { spans: &whole, windows: &windows, keep: true, ends: &ends };
+        let record = walk(&mut lane, &tokens, replay, fill, None).unwrap();
+        assert_eq!(lane.kept.iter().map(|k| k.unwrap().1).collect::<Vec<_>>(), [0, 7 * B, 15 * B, 18 * B]);
+        // The control repeats the windows, shallowest first, with its own answers.
+        let again = walk(&mut lane, &tokens, replay, Route { spans: &windows, windows: &windows, keep: false, ends: &[] }, Some(&record)).unwrap();
+        assert_eq!(against(&record, &again, replay), Ok(("ok", 0, None)));
+        assert_eq!((again.blocks(), again.picks.len()), (9, 27));
+        assert_eq!(again.depths.iter().map(|d| (d.0, d.1)).collect::<Vec<_>>(), windows);
+        // The control showed what it leaves behind at the end of every window, in the fill and in the repeat.
+        assert_eq!(lane.ended, [3 * B, 9 * B, 17 * B, 20 * B, 3 * B, 9 * B, 17 * B, 20 * B]);
+        // A candidate replays them deepest first. A wrong token inside a window is found.
+        let deep: Vec<_> = windows.iter().rev().copied().collect();
+        let route = Route { spans: &deep, windows: &windows, keep: false, ends: &[] };
+        lane.wrong = Some(15 * B + B - 1);
+        let got = walk(&mut lane, &tokens, replay, route, Some(&record)).unwrap();
+        assert_eq!(against(&record, &got, replay).unwrap(), ("wrong-tokens", 1, Some((15, 1))));
+        assert_eq!(got.at(replay, 18), Some(0));
+        // One outside every window is not: a window checks only its own blocks.
+        lane.wrong = Some(12 * B);
+        let blind = walk(&mut lane, &tokens, replay, route, Some(&record)).unwrap();
+        assert_eq!(against(&record, &blind, replay), Ok(("ok", 0, None)));
+        // An exact replay of the windows and the control's repeat name one digest, whichever stretch ran first.
+        let name = |w: &Walk| {
+            let lines = walk_lines((1, "x"), replay, w, Some(&record), (0, None), |b| format!("{b:?}"));
+            let line = lines.iter().find(|l| l.starts_with("replay\t")).unwrap();
+            line.rsplit('\t').next().unwrap().to_string()
+        };
+        assert_eq!(name(&blind), name(&again));
+        assert_ne!(name(&got), name(&again));
+        // A stretch that starts where nothing was kept is refused, and so is a model without kept positions.
+        let stray = Route { spans: &[(4, 6)], windows: &windows, keep: false, ends: &[] };
+        assert!(walk(&mut lane, &tokens, replay, stray, Some(&record)).is_err());
+        struct Plain(Toy);
+        impl Stream for Plain {
+            fn turn(&mut self, b: usize, p: usize, t: usize) -> Result<(), String> {
+                self.0.turn(b, p, t)
+            }
+            fn start(&mut self) -> Result<(), String> {
+                self.0.start()
+            }
+            fn read(&mut self, ids: &[i32], pos: usize) -> Result<(), String> {
+                self.0.read(ids, pos)
+            }
+            fn step(&mut self, token: i32, pos: usize) -> Result<(), String> {
+                self.0.step(token, pos)
+            }
+            fn pick(&mut self) -> Result<i32, String> {
+                self.0.pick()
+            }
+            fn scores(&mut self) -> Result<Vec<f32>, String> {
+                self.0.scores()
+            }
+        }
+        let refused = walk(&mut Plain(Toy::default()), &tokens, replay, fill, None).map(drop);
+        assert_eq!(refused, Err(NO_MARK.into()));
+    }
+
+    #[test]
+    fn the_closeness_figure_is_zero_for_an_equal_row_and_grows_with_the_distance() {
+        let row: Vec<f32> = (0..100).map(|i| (i % 17) as f32 * 0.5).collect();
+        let kept = Near {
+            lse: lse(&row),
+            top: top(&row),
+            loss: None,
+        };
+        assert_eq!(kept.top.len(), NEAR);
+        assert_eq!(kept.top[0], (16, 8.0));
+        assert!(kept.top.windows(2).all(|w| w[0].1 >= w[1].1));
+        assert!(divergence(&kept, &row, kept.lse).unwrap().abs() < 1e-12);
+        // A constant added to every score is the same distribution.
+        let shifted: Vec<f32> = row.iter().map(|x| x + 3.).collect();
+        assert!(divergence(&kept, &shifted, lse(&shifted)).unwrap() < 1e-6);
+        let mut near = row.clone();
+        near[16] += 0.01;
+        let mut far = row.clone();
+        far[16] -= 4.;
+        let (a, b) = (
+            divergence(&kept, &near, lse(&near)).unwrap(),
+            divergence(&kept, &far, lse(&far)).unwrap(),
+        );
+        assert!(a > 0. && a < 1e-4 && b > 0.1, "{a} {b}");
+        assert_eq!(divergence(&kept, &row[..10], 0.), None);
+        // A row far more peaked than the control's has almost no mass outside the control's
+        // likeliest tokens. The figure still stays below the divergence over every token.
+        let mut sharp = row.clone();
+        for (i, x) in sharp.iter_mut().enumerate() {
+            if kept.top.iter().all(|t| t.0 as usize != i) {
+                *x -= 60.;
+            }
+        }
+        let own = lse(&sharp);
+        let full: f64 = row
+            .iter()
+            .zip(&sharp)
+            .map(|(&p, &q)| {
+                let (p, q) = (f64::from(p) - kept.lse, f64::from(q) - own);
+                p.exp() * (p - q)
+            })
+            .sum();
+        let bound = divergence(&kept, &sharp, own).unwrap();
+        assert!(bound > 1. && bound <= full + 1e-9, "{bound} {full}");
+        // The summed probability is one.
+        let p: f64 = row.iter().map(|&x| (f64::from(x) - kept.lse).exp()).sum();
+        assert!((p - 1.).abs() < 1e-9);
+    }
 
     /// A two-sided convolution buffer of one block that flips once per wave of up to 256 rows.
     fn replay(rows: usize, tile: usize) -> ([Vec<u8>; 2], u32) {
