@@ -8,6 +8,7 @@ use super::options::{PrefillOptions, Reordered};
 use super::plan::plan_cached_stage_prefill;
 use super::plan_dsa::emit_index_scan;
 use super::record::{fingerprint, launches_in, touches, Recorded, Recorder};
+use super::super::window_fit::PrepareError;
 use crate::engine::direct_abi::Pinned;
 use crate::engine::nemochonk::cards::decode_cache::{ctx_bucket_for, PinnedLauncher};
 use crate::engine::nemochonk::cards::direct_stage::{
@@ -525,7 +526,9 @@ impl PrefillProgramKey {
     // TODO(rusty-bends-overhaul): only a failed plan or a fully released build before dispatch
     // can fall back. The caller runs the real rows once, without any padded input.
     fn unbuilt<T>(self, options: PrefillOptions, checked: bool, error: String) -> Result<Option<T>, String> {
-        if checked || !self.mask_slab(options) {
+        // TODO(rusty-bends-overhaul): a full pool reaches the caller's reclaim and retry
+        // path, including the final idle flush, even for optional prompt programs.
+        if checked || !self.mask_slab(options) || matches!(PrepareError::released(error.clone()), PrepareError::Full(_)) {
             return Err(error);
         }
         write_stage_stderr_line(&format!(
@@ -547,6 +550,10 @@ fn masked_prefill_build_failure_returns_to_plain_rows() {
     let opts = PrefillOptions { mask_tail: true, ..Default::default() };
     let fail = |k: PrefillProgramKey, opts, checked| k.unbuilt::<()>(opts, checked, "failed bind".into());
     assert_eq!(fail(key, opts, false), Ok(None));
+    let full = format!("compile_cached_prefill_program dag[10/191]: {}", g2cf_exec::packets::PacketError::CommandSpace);
+    let refusal = key.unbuilt::<()>(opts, false, full.clone()).unwrap_err();
+    assert_eq!(refusal, full);
+    assert!(matches!(PrepareError::released(refusal), PrepareError::Full(_)));
     assert!(fail(key, PrefillOptions::default(), false).is_err());
     assert!(fail(key, opts, true).is_err());
     assert!(fail(PrefillProgramKey { expert_class: ExpertClass::Writing, ..key }, opts, false).is_err());
