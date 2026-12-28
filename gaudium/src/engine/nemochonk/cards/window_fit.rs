@@ -10,7 +10,19 @@ use std::error::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReclaimMode {
-    /// Incremental LRU eviction targeting at least `usize` total free command pages.
+    /// Idle prompt tiles and experts of a width only one prompt length has, until `usize` command
+    /// pages are free.
+    Tails(usize),
+    /// All of those and, if there is one, even in use, the decode programs outside the common writing
+    /// widths.
+    TailsAll,
+    /// Idle prompt tiles and their experts, oldest first, until `usize` command pages are free.
+    Reading(usize),
+    /// All idle prompt tiles and experts.
+    ReadingAll,
+    /// Those, and the decode programs outside the common writing widths.
+    Cold,
+    /// Programs of every kind until `usize` command pages are free, writing and draft programs last.
     Incremental(usize),
     /// Last-resort idle flush of every unpinned, non-spared cache entry to coalesce
     /// fragmented shared HBM command pages into one contiguous run.
@@ -132,20 +144,21 @@ pub(super) fn try_single<S, T>(
             }
             Ok(true)
         }
-        ReclaimMode::Full => Ok(false),
+        _ => Ok(false),
     })
 }
 
 /// Tries a single-window (or atomic multi-chunk) prepare without evicting resident caches first;
-/// on a code-window or bound owner command refusal, escalates once to incremental LRU reclaim
-/// and—if shared HBM command pages remain too fragmented to offer one contiguous run—escalates
-/// once more to an idle full unpinned cache flush before a final prepare attempt.
+/// on a code-window or bound owner command refusal, frees idle programs in tiers and tries again
+/// after each one that freed pages. Programs of one prompt length go first, then all that read
+/// prompts, then uncommon decode programs, then the oldest of all, and only at the end everything
+/// that is idle.
 ///
 /// Any binder/validation error (`PrepareError::Failed`) or split-plan discovery refusal
 /// (`PrepareError::Multi`) returns immediately without touching any cache.
 // TODO(rusty-bends-overhaul): only a pre-upload code refusal or recoverable command-space or pre-upload code collision escalates from
-// zero-eviction probe -> incremental reclaim -> idle full unpinned cache flush, with at most
-// three binds and a strict free-page increase required before every retry.
+// tier to tier, with at most eight binds, an idle guard and a strict free-page increase before every
+// retry. No tier before the last two frees a common writing program or a draft program.
 pub(super) fn try_single_or_flush<S, T>(
     session: &mut S,
     guard: impl Fn(&S) -> &SramFlightGuard,
@@ -160,10 +173,22 @@ pub(super) fn try_single_or_flush<S, T>(
         Err(PrepareError::Failed(e)) => return Err(e),
         Err(PrepareError::Full(e)) => e,
     };
-    ensure_idle_for_eviction(guard(session))?;
-    let before = free(session);
-    let _ = reclaim(session, ReclaimMode::Incremental(target(before)?))?;
-    if free(session) > before {
+    for tier in 0..7 {
+        ensure_idle_for_eviction(guard(session))?;
+        let before = free(session);
+        let goal = target(before)?;
+        let _ = reclaim(session, match tier {
+            0 => ReclaimMode::Tails(goal),
+            1 => ReclaimMode::TailsAll,
+            2 => ReclaimMode::Reading(goal),
+            3 => ReclaimMode::ReadingAll,
+            4 => ReclaimMode::Cold,
+            5 => ReclaimMode::Incremental(goal),
+            _ => ReclaimMode::Full,
+        })?;
+        if free(session) <= before {
+            continue;
+        }
         ensure_idle_for_eviction(guard(session))?;
         match prepare(session) {
             Ok(program) => return Ok(Some(program)),
@@ -172,13 +197,7 @@ pub(super) fn try_single_or_flush<S, T>(
             Err(PrepareError::Full(e)) => refusal = e,
         }
     }
-    ensure_idle_for_eviction(guard(session))?;
-    let before_flush = free(session);
-    if !reclaim(session, ReclaimMode::Full)? || free(session) <= before_flush {
-        return Err(refusal);
-    }
-    ensure_idle_for_eviction(guard(session))?;
-    prepare(session).map(Some).map_err(PrepareError::message)
+    Err(refusal)
 }
 
 #[cfg(test)]
@@ -245,13 +264,19 @@ mod tests {
                     match mode {
                         ReclaimMode::Incremental(goal) => s.runs[0] = goal,
                         ReclaimMode::Full => s.runs[1] = 16,
+                        _ => {}
                     }
                     Ok(true)
                 },
             );
             assert_eq!(staged, Ok(Some(())));
             assert_eq!(pool.binds, 3);
-            assert_eq!(modes, [ReclaimMode::Incremental(target(27).unwrap()), ReclaimMode::Full]);
+            let goal = target(27).unwrap();
+            assert_eq!(modes, [
+                ReclaimMode::Tails(goal), ReclaimMode::TailsAll,
+                ReclaimMode::Reading(goal), ReclaimMode::ReadingAll, ReclaimMode::Cold,
+                ReclaimMode::Incremental(goal), ReclaimMode::Full,
+            ]);
         }
     }
 
@@ -526,11 +551,16 @@ mod tests {
                         }
                         Ok(freed > 0)
                     }
+                    _ => Ok(false),
                 }
             },
         );
         assert_eq!(res, Ok(Some(1200)));
-        assert_eq!(modes, vec![ReclaimMode::Incremental(4801), ReclaimMode::Full]);
+        assert_eq!(modes, [
+            ReclaimMode::Tails(4801), ReclaimMode::TailsAll,
+            ReclaimMode::Reading(4801), ReclaimMode::ReadingAll, ReclaimMode::Cold,
+            ReclaimMode::Incremental(4801), ReclaimMode::Full,
+        ]);
         assert_eq!(pool.binds, 3);
         assert!(cache.is_pinned(&0), "pinned entry must survive full flush");
         assert!(cache.contains(&1), "spared entry must survive full flush");

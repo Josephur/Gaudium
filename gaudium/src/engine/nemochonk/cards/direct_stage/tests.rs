@@ -100,6 +100,30 @@ fn expert_coverage_preserves_alternating_tiles_across_stage_sizes() {
     }
 }
 
+/// 250,000 tokens ended in tiles of 143 rows and of one row. The 8K prompt after them found 20 of
+/// the 28 experts of full tiles gone and spent 1.2 s on them.
+#[test]
+fn the_rest_of_a_prompt_leaves_the_experts_of_full_tiles() {
+    let flight = SramFlightGuard::new();
+    let mut wide = PreparedProgramCache::new(64);
+    let mut tiles = PreparedProgramCache::new(2);
+    let (tile, program, full) = expert_tile(1024, 0..28);
+    tiles.try_insert_miss(tile, program, &[], |_| unreachable!()).ok().unwrap();
+    let mut released = Vec::new();
+    for rows in [1024, 143, 1, 1013, 762] {
+        let (_, _, keys) = expert_tile(rows, 0..28);
+        for &k in &keys {
+            if wide.get_hit(&k).is_none() {
+                cache_wide_moe(&mut wide, &tiles, &flight, k, k, |v| released.push(v)).unwrap();
+            }
+        }
+        assert!(keys.iter().chain(&full).all(|k| wide.contains(k)), "{rows} rows");
+        assert!(wide.stats().entries <= 64);
+    }
+    assert_eq!(released.len(), 5 * 28 - 64);
+    assert_eq!(released.iter().collect::<BTreeSet<_>>().len(), released.len());
+}
+
 #[test]
 fn expert_coverage_uses_exact_spans_and_respects_writing_order() {
     let flight = SramFlightGuard::new();
@@ -1585,6 +1609,7 @@ fn flash_1m_partial_tail_991_indexer_dag_fits_shared_pool_and_recovers_from_frag
                         s.holes = vec![total];
                         Ok(true)
                     }
+                    _ => Ok(false),
                 },
             );
             assert_eq!(

@@ -25,6 +25,7 @@ mod pipeline_check;
 mod prefill;
 mod prefill_chain;
 mod prefill_room;
+mod reclaim;
 mod ref_check;
 mod session;
 mod wire;
@@ -660,7 +661,8 @@ fn wide_moe_key(
 }
 
 /// On a full expert cache, prefer to displace reading programs that no resident tile calls.
-/// Only do this for a caller with coverage so an uncached tile can keep a full pass too.
+/// A caller without coverage spares those of its own row count, so an uncached tile can keep a
+/// full pass too.
 /// Page pressure still uses the shared age order. No extra pins survive insertion.
 // TODO(rusty-bends-overhaul): coverage requires the exact block, class, row count and four
 // addresses, and can only change the choice among idle, unprotected eviction candidates.
@@ -684,12 +686,16 @@ fn cache_wide_moe<V>(
                 })
         })
     };
-    let prefer = wide.stats().entries == wide.capacity()
-        && key.expert_class == ExpertClass::Reading
-        && covered(&key);
+    let prefer = wide.stats().entries == wide.capacity() && key.expert_class == ExpertClass::Reading;
+    let incoming_covered = prefer && covered(&key);
+    // The rest of a prompt runs in widths without a prompt program. Two such widths together would
+    // push out the experts of full tiles, and the next prompt would build those again.
+    // TODO(rusty-bends-overhaul): without coverage of its own, an incoming expert replaces a covered one only
+    // when every idle, unprotected Reading expert is covered or of the incoming row count.
     wide.try_insert_preferring_if_idle(
         flight, key, value, &[],
-        |old| !prefer || (old.expert_class == ExpertClass::Reading && !covered(old)),
+        |old| !prefer || (old.expert_class == ExpertClass::Reading && !covered(old)
+            && (incoming_covered || old.sub_rows != key.sub_rows)),
         release,
     ).map(|_| ())
 }
@@ -756,8 +762,8 @@ pub(super) fn reclaim_prefill_only_for_pool_pin<K: Ord + Copy, V, S>(
     })
 }
 
-/// Evicts LRU unprotected programs across all four stage caches (`wide_moe_cache`,
-/// `prefill_cache`, `mtp_cache`, `decode_cache`) until the target is met,
+/// Evicts unprotected programs across all four stage caches (`wide_moe_cache`,
+/// `prefill_cache`, `mtp_cache`, `decode_cache`) as far as `mode` goes ([`reclaim::idle`]),
 /// failing closed if `live.sram_guard` reports any in-flight program and strictly sparing pinned
 /// and caller-spared entries.
 // TODO(rusty-bends-overhaul): no eviction occurs while `!live.sram_guard.is_idle()`, every
@@ -766,7 +772,7 @@ pub(super) fn reclaim_prefill_only_for_pool_pin<K: Ord + Copy, V, S>(
 #[allow(clippy::too_many_arguments)]
 fn make_all_caches_room(
     live: &mut LiveCardSession,
-    target: usize,
+    mode: ReclaimMode,
     rank: usize,
     reason: &str,
     profile_enabled: bool,
@@ -786,7 +792,7 @@ fn make_all_caches_room(
     let session = &mut live.session;
     // Finish returning every DAG of a selected entry, but stop selecting victims on an error.
     let release_error = std::cell::RefCell::new(None);
-    let room = |s: &DagSession| release_error.borrow().is_some() || s.free_command_pages() >= target;
+    let room = |s: &DagSession, goal| release_error.borrow().is_some() || s.free_command_pages() >= goal;
     let release = |s: &mut DagSession, dag| {
         if let Err(e) = s.release(dag) {
             release_error.borrow_mut().get_or_insert_with(|| format!("release cached DAG: {e}"));
@@ -800,17 +806,10 @@ fn make_all_caches_room(
     let release_prompt = |s: &mut DagSession, old: CachedPrefillProgram| {
         old.release_with(|dag| release(s, dag));
     };
-    let prompts = if prefill_before_wide {
-        prefill_cache.make_room_if_idle(flight, spare_prefill, session, room, release_prompt)?
-            || wide_moe_cache.make_room_if_idle(flight, &[], session, room, release_wide)?
-    } else {
-        wide_moe_cache.make_room_by_age_if_idle(
-            prefill_cache, flight, &[], spare_prefill, session, room, release_wide, release_prompt,
-        )?
-    };
-    // A hot chain must not be evicted ahead of an unused scalar prewarm.
-    let ok = prompts || mtp_cache.make_room_by_age_if_idle(
-        decode_cache, flight, spare_mtp, &[], session, room,
+    let ok = reclaim::idle(
+        mode, flight, session, room, prefill_before_wide,
+        wide_moe_cache, prefill_cache, decode_cache, mtp_cache, spare_prefill, spare_mtp,
+        release_wide, release_prompt,
         |s, old| release_wide(s, old.dags), |s, old| release_wide(s, old.dags),
     )?;
     if let Some(e) = release_error.into_inner() {
@@ -823,7 +822,7 @@ fn make_all_caches_room(
     let freed = after.saturating_sub(before);
     if profile_enabled && freed > 0 {
         write_stage_stderr_line(&format!(
-            "[PROFILE evict stage {rank} reason={reason}] freed={freed} free_pages={} wide={} prefill={} decode={} mtp={}\n",
+            "[PROFILE evict stage {rank} reason={reason}] freed={freed} free_pages={} wide={} prefill={} decode={} mtp={} tier={mode:?}\n",
             session.free_command_pages(),
             wide_moe_cache.stats().entries,
             prefill_cache.stats().entries,
@@ -868,7 +867,7 @@ fn reclaim_step_pages(
     match mode {
         ReclaimMode::Incremental(target) => {
             if make_all_caches_room(
-                live, target, rank, reason, profile_enabled, wide, prefill, decode, mtp, &[], beside, prefill_before_wide,
+                live, mode, rank, reason, profile_enabled, wide, prefill, decode, mtp, &[], beside, prefill_before_wide,
             )? {
                 return Ok(true);
             }
@@ -883,6 +882,9 @@ fn reclaim_step_pages(
             packed.make_room_if_idle(&live.sram_guard, &mut live.session, |_| false, |s, old| old.release(s))?;
             Ok(released || packed.used_command_pages() < before)
         }
+        _ => make_all_caches_room(
+            live, mode, rank, reason, profile_enabled, wide, prefill, decode, mtp, &[], beside, prefill_before_wide,
+        ),
     }
 }
 
@@ -906,7 +908,7 @@ fn prepare_stage_program<T>(
 ) -> Result<T, String> {
     // (ahead of a prompt, prompt programs stay and the wide ones go; the pool pin gives up prompts first)
     let mut reclaim = |live: &mut LiveCardSession, request: ReclaimMode| {
-        if matches!((&request, &mode), (ReclaimMode::Incremental(_), PrepareMode::PinnedPrompt { all: true }))
+        if matches!((&request, &mode), (ReclaimMode::Reading(_), PrepareMode::PinnedPrompt { all: true }))
             && prefill.release_unpinned_if_idle(&live.sram_guard, &[], |old| old.release(&mut live.session))? > 0
         {
             return Ok(true);

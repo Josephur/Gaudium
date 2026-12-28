@@ -243,16 +243,16 @@ impl DirectStageBackend {
                 .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
             let bank = &self.bank;
             let reclaim = |live: &mut LiveCardSession, mode: ReclaimMode| match mode {
-                ReclaimMode::Incremental(target) => make_all_caches_room(
-                    live, target, self.arena.rank, "final_head", self.profile_enabled,
-                    &mut self.wide_moe_cache, &mut self.prefill_cache,
-                    &mut self.decode_cache, &mut self.mtp_cache, &[], &[],
-                self.prefill_options.tiles.share_lanes,
-                ),
                 ReclaimMode::Full => release_all_caches_sparing(
                     live, self.arena.rank, "final_head", self.profile_enabled,
                     &mut self.wide_moe_cache, &mut self.prefill_cache,
                     &mut self.decode_cache, &mut self.mtp_cache, &[], &[],
+                ),
+                tier => make_all_caches_room(
+                    live, tier, self.arena.rank, "final_head", self.profile_enabled,
+                    &mut self.wide_moe_cache, &mut self.prefill_cache,
+                    &mut self.decode_cache, &mut self.mtp_cache, &[], &[],
+                    self.prefill_options.tiles.share_lanes,
                 ),
             };
             let tp0 = Instant::now();
@@ -499,16 +499,16 @@ impl DirectStageBackend {
                 .as_mut()
                 .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
             let reclaim = |live: &mut LiveCardSession, mode: ReclaimMode| match mode {
-                ReclaimMode::Incremental(target) => make_all_caches_room(
-                    live, target, self.arena.rank, "plain_lm_head", self.profile_enabled,
-                    &mut self.wide_moe_cache, &mut self.prefill_cache,
-                    &mut self.decode_cache, &mut self.mtp_cache, &[], &[],
-                self.prefill_options.tiles.share_lanes,
-                ),
                 ReclaimMode::Full => release_all_caches_sparing(
                     live, self.arena.rank, "plain_lm_head", self.profile_enabled,
                     &mut self.wide_moe_cache, &mut self.prefill_cache,
                     &mut self.decode_cache, &mut self.mtp_cache, &[], &[],
+                ),
+                tier => make_all_caches_room(
+                    live, tier, self.arena.rank, "plain_lm_head", self.profile_enabled,
+                    &mut self.wide_moe_cache, &mut self.prefill_cache,
+                    &mut self.decode_cache, &mut self.mtp_cache, &[], &[],
+                    self.prefill_options.tiles.share_lanes,
                 ),
             };
             let prepared = try_single_or_flush(
