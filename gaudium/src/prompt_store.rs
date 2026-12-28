@@ -331,7 +331,7 @@ impl Stall {
 
     /// Takes its time at `block`; how long that was, where the test has a time of its own.
     fn at(stall: &Mutex<Self>, block: u64, time: Option<&TestTime>) -> Option<Duration> {
-        let (began, mut hangs) = (time.map(TestTime::now), None);
+        let mut hangs = None;
         loop {
             let Self { from, each } = *stall.lock().unwrap();
             if block >= from && each == Self::HANGS {
@@ -340,13 +340,10 @@ impl Stall {
                 continue;
             }
             let each = if block < from { Duration::ZERO } else { each };
-            let Some((time, began)) = time.zip(began) else {
+            let Some(time) = time else {
                 std::thread::sleep(each);
                 return None;
             };
-            if hangs.is_some() {
-                return Some(time.now() - began);
-            }
             time.pass(each);
             return Some(each);
         }
@@ -1205,10 +1202,10 @@ impl Store {
         Self { reserve: 0, ..self }
     }
 
-    /// For a test of waits, which must not depend on how busy the machine is.
+    /// For a test of waits, which must not depend on how busy the machine is. (No save of it is too slow.)
     pub(crate) fn in_test_time(self) -> Self {
         let time = TestTime { start: Instant::now(), passed: Mutex::default(), hanging: Default::default() };
-        Self { time: Some(time.into()), ..self }
+        Self { time: Some(time.into()), pace: None, ..self }
     }
 }
 

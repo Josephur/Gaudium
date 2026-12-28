@@ -129,7 +129,7 @@ fn go_on(now: Duration, left: Option<u64>, lately: u64, read: Duration) -> bool 
 }
 
 /// The time the waits for a drive are measured in: the machine's, or that of a test.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Clock {
     #[cfg(test)]
     test: Option<Arc<crate::prompt_store::TestTime>>,
