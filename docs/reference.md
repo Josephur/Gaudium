@@ -195,6 +195,8 @@ Usage:
                         --kernels <dir> runs flow on card. Omit for host reference.
                         One lane uses matrix attention for BF16 and FP8 where grids fit.
                         GAUDIUM_IMAGE_F32_ATTENTION=1 keeps F32 attention instead.
+                        GAUDIUM_IMAGE_REPLAY=0 disables single-lane program reuse
+                        and packs FP8 scales in separate allocations.
                         --image-latents <new.f32> saves final HWC (64 channels),
                         little-endian, before VAE scaling. Single renders only.
                         --rapid-image flow|vae|both screens a candidate against the

@@ -1,0 +1,297 @@
+//! Handles live for one render. Only the layer body is stationary. Time,
+//! alternating latent inputs, Euler deltas, conditioning and VAE stay outside.
+use super::*;
+use crate::engine::direct_trace;
+use g2cf_exec::{packets::dag::Dag, runtime::dag::PreparedDag};
+use std::{cell::Cell, collections::HashMap};
+
+type Region = (u64, u64);
+pub(super) fn region(s: Span) -> Region {
+    (s.address(), s.bytes())
+}
+
+#[derive(Hash, PartialEq, Eq, Debug)]
+pub(super) struct Output {
+    n: usize,
+    k: usize,
+    fp8: bool,
+    weight: Region,
+    channel: Region,
+    destination: Region,
+}
+
+#[derive(Hash, PartialEq, Eq, Debug)]
+pub(super) enum Key {
+    Launch {
+        kernel: usize,
+        points: u32,
+        scalars: [Option<u32>; 2],
+        views: [Option<(Region, u32, Option<u32>)>; 5],
+    },
+    Projection {
+        rows: usize,
+        buffers: [Region; 3],
+        x: Region,
+        outputs: [Option<Output>; 3],
+        tail: Option<Region>,
+    },
+    Copy([(Region, Region); 2]),
+    Attention {
+        plan: matrix::Plan,
+        slots: Region,
+        operands: [Region; 4],
+    },
+}
+
+// TODO(rusty-bends-overhaul): equal keys in a render have identical staged code, launch geometry, scalar bits, ordered reads and writes.
+impl Key {
+    pub(super) fn launch(
+        kernel: usize,
+        views: &[(Span, &[u32])],
+        scalars: &[u32],
+        points: u32,
+    ) -> Option<Self> {
+        if views.len() > 5
+            || scalars.len() > 2
+            || views.iter().any(|(_, d)| !(1..=2).contains(&d.len()))
+        {
+            return None;
+        }
+        Some(Self::Launch {
+            kernel,
+            points,
+            scalars: std::array::from_fn(|i| scalars.get(i).copied()),
+            views: std::array::from_fn(|i| {
+                views
+                    .get(i)
+                    .map(|(s, d)| (region(*s), d[0], d.get(1).copied()))
+            }),
+        })
+    }
+    pub(super) fn projection(
+        rows: usize,
+        buffers: [Span; 3],
+        x: Span,
+        outputs: &[Projection],
+        tail: Option<Span>,
+    ) -> Option<Self> {
+        if outputs.len() > 3 {
+            return None;
+        }
+        Some(Self::Projection {
+            rows,
+            buffers: buffers.map(region),
+            x: region(x),
+            tail: tail.map(region),
+            outputs: std::array::from_fn(|i| {
+                outputs.get(i).map(|p| Output {
+                    n: p.matrix.n,
+                    k: p.matrix.k,
+                    fp8: p.matrix.fp8,
+                    weight: region(p.weight),
+                    channel: region(p.channel),
+                    destination: region(p.y),
+                })
+            }),
+        })
+    }
+}
+
+#[derive(Default)]
+pub(in crate::engine::qwen_image) struct Programs {
+    pub(super) active: bool,
+    pub(super) disabled: bool,
+    reserve: usize,
+    entries: HashMap<Key, (PreparedDag, Option<Span>)>,
+}
+
+impl Programs {
+    // TODO(rusty-bends-overhaul): retaining a program leaves room for the largest command bound seen in this render. Larger future binds are checked again.
+    fn retain(&mut self, bound: usize, free_after: usize) -> bool {
+        self.reserve = self.reserve.max(bound);
+        free_after >= self.reserve
+    }
+
+    pub(in crate::engine::qwen_image) fn report(&self) {
+        let pages: usize = self.entries.values().map(|(p, _)| p.command_pages()).sum();
+        eprintln!(
+            "image replay programs={} command_pages={pages} capacity_fallback={}",
+            self.entries.len(),
+            self.disabled
+        );
+    }
+}
+
+#[derive(Default)]
+pub(in crate::engine::qwen_image) struct Pages {
+    free: Option<usize>,
+    bound: Cell<usize>,
+}
+
+impl Pages {
+    fn short(&self) -> bool {
+        self.free.is_some_and(|free| self.bound.get() > free)
+    }
+
+    // TODO(rusty-bends-overhaul): the binder checks the command bound before reservation, a shortage retires all cached handles before retry.
+    pub(in crate::engine::qwen_image) fn check(
+        &self,
+        nodes: &[Node],
+    ) -> crate::engine::direct_graph::Result<()> {
+        if self.free.is_none() {
+            return Ok(());
+        }
+        self.bound.set(Dag::command_pages_upper_bound(nodes)?);
+        if self.short() {
+            return Err("insufficient free command pages for image program".into());
+        }
+        Ok(())
+    }
+}
+
+// TODO(rusty-bends-overhaul): release every drained handle once even if a previous release failed.
+fn release_all<P>(
+    programs: impl Iterator<Item = P>,
+    mut release: impl FnMut(P) -> Result<()>,
+) -> Result<()> {
+    let mut result = Ok(());
+    for program in programs {
+        result = result.and(release(program));
+    }
+    result
+}
+
+#[test]
+fn a_release_error_does_not_strand_later_handles() {
+    let mut released = vec![];
+    let result = release_all(0..5, |i| {
+        released.push(i);
+        if i == 1 || i == 3 {
+            Err(format!("failed at {i}"))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(released, [0, 1, 2, 3, 4]);
+    assert_eq!(result.unwrap_err(), "failed at 1");
+}
+
+impl Device<'_> {
+    pub(in crate::engine::qwen_image) fn release_programs(&mut self) -> Result<()> {
+        self.programs.active = false;
+        release_all(self.programs.entries.drain(), |(_, (program, _))| {
+            self.session.release(program).map_err(err)
+        })
+    }
+
+    pub(super) fn reusable(
+        &mut self,
+        kind: &str,
+        key: impl FnOnce() -> Option<Key>,
+        mut bind: impl FnMut(&mut DagSession, &Pages) -> Result<(PreparedDag, Option<Span>)>,
+    ) -> Result<Option<Span>> {
+        self.check()?;
+        let key = if self.programs.active && self.marked.is_none() {
+            key()
+        } else {
+            None
+        };
+        if let Some((program, out)) = key.as_ref().and_then(|k| self.programs.entries.get(k)) {
+            direct_trace::run_drained(self.session, &[program]).map_err(err)?;
+            return Ok(*out);
+        }
+        let pages = Pages {
+            free: if key.is_some() || !self.programs.entries.is_empty() {
+                Some(self.session.free_command_pages())
+            } else {
+                None
+            },
+            bound: Cell::new(0),
+        };
+        let prepared = bind(self.session, &pages);
+        if prepared.is_err() && pages.short() {
+            self.programs.disabled = true;
+            self.release_programs()?;
+            self.check()?;
+            // Return to the ordinary single-program binder. Its own checks
+            // still apply when no other handles occupy command pages.
+            let retry = Pages::default();
+            let (program, out) = bind(self.session, &retry)?;
+            self.run(kind, program)?;
+            return Ok(out);
+        }
+        let (program, out) = prepared?;
+        // Programs at the tail of a large grid can still run one at a
+        // time while the retained prefix continues to replay.
+        if let Some(key) = key.filter(|_| {
+            self.programs
+                .retain(pages.bound.get(), self.session.free_command_pages())
+        }) {
+            let run = self
+                .check()
+                .and_then(|()| direct_trace::run_drained(self.session, &[&program]).map_err(err));
+            self.programs.entries.insert(key, (program, out));
+            run?;
+        } else {
+            self.run(kind, program)?;
+        }
+        Ok(out)
+    }
+}
+
+#[test]
+fn leave_space_for_uncached_programs() {
+    let mut p = Programs::default();
+    assert!(p.retain(3, 15));
+    assert!(p.retain(10, 10));
+    assert!(!p.retain(1, 9));
+    assert!(p.retain(2, 10));
+    assert!(!p.retain(11, 10));
+}
+
+#[test]
+fn exact_replay_identity_and_pages() {
+    use g2cf_exec::arena::Arena;
+    let mut a = Arena::hbm(0x1001_6000_8000_0000, 1 << 24).unwrap();
+    let [x, y, z] = [0; 3].map(|_| a.persistent(4096, 256).unwrap());
+    let key = |k, v, d: &[u32], s: &[u32], n| Key::launch(k, &[(v, d)], s, n);
+    let first = key(0, x, &[4, 8], &[1], 32);
+    assert!(first.is_some());
+    assert_eq!(first, key(0, x, &[4, 8], &[1], 32));
+    assert_ne!(first, key(1, x, &[4, 8], &[1], 32));
+    assert_ne!(first, key(0, y, &[4, 8], &[1], 32));
+    assert_ne!(first, key(0, x, &[8, 4], &[1], 32));
+    assert_ne!(first, key(0, x, &[4, 8], &[1, 0], 32));
+    assert_ne!(first, key(0, x, &[4, 8], &[1], 64));
+    assert!(key(0, x, &[1, 2, 3], &[], 32).is_none());
+    let proj = |weight, channel| {
+        Key::projection(
+            128,
+            [x, y, z],
+            x,
+            &[Projection {
+                matrix: Matrix {
+                    n: D,
+                    k: D,
+                    fp8: true,
+                },
+                weight,
+                channel,
+                y,
+            }],
+            None,
+        )
+    };
+    assert_ne!(proj(y, z), proj(x, z));
+    assert_ne!(proj(y, z), proj(y, x));
+    let nodes = copies(x, y).unwrap();
+    let pages = Dag::command_pages_upper_bound(&nodes).unwrap();
+    for free in [pages - 1, pages] {
+        let p = Pages {
+            free: Some(free),
+            bound: Cell::new(0),
+        };
+        assert_eq!(p.check(&nodes).is_err(), free < pages);
+        assert_eq!(p.short(), free < pages);
+    }
+}

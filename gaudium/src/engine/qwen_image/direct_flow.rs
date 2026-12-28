@@ -4,6 +4,7 @@
 use super::*;
 mod matrix;
 mod paired;
+mod replay;
 use crate::engine::{
     direct_abi::{pin, TableKernel, TableKernels, TableTexts},
     direct_graph::{copies, exact, rows_space},
@@ -25,6 +26,8 @@ use g2cf_exec::{
 };
 pub(super) use paired::Member;
 use paired::{stripe, Stripe};
+use replay::{region, Key as ProgramKey};
+pub(super) use replay::{Pages, Programs};
 use weights::Matrix;
 
 const ROW: u64 = (D * 4) as u64;
@@ -235,7 +238,7 @@ fn pack_views(
 }
 
 // TODO(rusty-bends-overhaul): only resident DiT products need one F32 scale per real FP8 output channel.
-pub(super) fn channel_bytes(key: &str, m: Matrix) -> u64 {
+pub(super) fn channel_bytes(key: &str, m: Matrix) -> Result<u64> {
     if m.fp8
         && [
             "transformer_blocks.",
@@ -248,9 +251,13 @@ pub(super) fn channel_bytes(key: &str, m: Matrix) -> u64 {
         .iter()
         .any(|p| key.starts_with(p))
     {
-        (4 * m.n) as u64
+        let n = u32::try_from(m.n).map_err(err)?;
+        if n == 0 || !n.is_multiple_of(64) {
+            return Err("unaligned DiT channel scale vector".into());
+        }
+        Ok(4 * u64::from(n))
     } else {
-        0
+        Ok(0)
     }
 }
 
@@ -291,10 +298,36 @@ struct Lane {
     bank: Vec<[ResidentBuffer; 2]>,
 }
 
+pub(super) struct Files {
+    pub texts: TableTexts,
+    pub matrix: bool,
+    pub replay: bool,
+}
+
+// TODO(rusty-bends-overhaul): replay and the shared scale area are selected together for a single lane before opening a device.
+pub(super) fn replay_enabled(lanes: usize, setting: Option<&std::ffi::OsStr>) -> Result<bool> {
+    match setting.map(std::ffi::OsStr::to_str) {
+        None | Some(Some("1")) => Ok(lanes == 1),
+        Some(Some("0")) => Ok(false),
+        _ => Err("GAUDIUM_IMAGE_REPLAY must be 0 or 1".into()),
+    }
+}
+
+#[test]
+fn only_single_lane_flow_replays() {
+    assert!(replay_enabled(1, None).unwrap());
+    assert!(replay_enabled(1, Some("1".as_ref())).unwrap());
+    assert!(!replay_enabled(1, Some("0".as_ref())).unwrap());
+    assert!(!replay_enabled(2, None).unwrap());
+    assert!(!replay_enabled(2, Some("1".as_ref())).unwrap());
+    assert!(replay_enabled(1, Some("yes".as_ref())).is_err());
+}
+
 pub(super) struct Flow<'k> {
     kernels: TableKernels<'k>,
     work: Workspace,
     attention: Option<Span>,
+    replay: bool,
     lanes: Vec<Lane>,
     mods: ResidentBuffer,
     final_gain: ResidentBuffer,
@@ -314,12 +347,11 @@ impl<'k> Flow<'k> {
     pub fn load(
         session: &mut DagSession,
         model: &Model,
-        texts: &'k TableTexts,
-        matrix: bool,
+        files: &'k Files,
         check: impl Fn() -> Result<()>,
     ) -> Result<Self> {
         check()?;
-        let kernels = texts.stage(session).map_err(err)?;
+        let kernels = files.texts.stage(session).map_err(err)?;
         let mut alloc = |bytes| session.alloc_hbm_aligned(bytes, 256).map_err(err);
         let work = Workspace::load(&mut alloc)?;
         let mut lanes = Vec::with_capacity(model.lanes);
@@ -349,7 +381,7 @@ impl<'k> Flow<'k> {
         session
             .upload_range(work.unit, 0, &row_bytes(&vec![1.; 4 * D]))
             .map_err(err)?;
-        let attention = if matrix {
+        let attention = if files.matrix {
             Some(
                 session
                     .alloc_sram_aligned(matrix::SRAM, 256)
@@ -361,6 +393,7 @@ impl<'k> Flow<'k> {
         };
         Ok(Self {
             attention,
+            replay: files.replay,
             kernels,
             work,
             lanes,
@@ -451,31 +484,53 @@ impl Device<'_> {
     ) -> Result<()> {
         self.check()?;
         let f = self.flow.ok_or("missing flow kernels")?;
-        let prog = self
-            .session
-            .prepare(|b| {
-                let launch = f.kernels.launch(b, idx, views, s, rows_space(points))?;
-                b.with_data_dependencies(vec![Node {
-                    op: Operation::Tpc(launch),
-                    after: vec![],
-                }])
-            })
-            .map_err(err)?;
-        self.run(TABLE[idx].file, prog)
+        self.reusable(
+            TABLE[idx].file,
+            || ProgramKey::launch(idx, views, s, points),
+            |session, pages| {
+                let prog = session
+                    .prepare(|b| {
+                        let launch = f.kernels.launch(b, idx, views, s, rows_space(points))?;
+                        let nodes = b.with_data_dependencies(vec![Node {
+                            op: Operation::Tpc(launch),
+                            after: vec![],
+                        }])?;
+                        pages.check(&nodes)?;
+                        Ok(nodes)
+                    })
+                    .map_err(err)?;
+                Ok((prog, None))
+            },
+        )
+        .map(|_| ())
     }
     fn copy_kv(&mut self, i: usize, n: usize, save: bool, base: usize) -> Result<()> {
-        self.check()?;
         let f = self.flow.unwrap();
-        let mut nodes = vec![];
-        for (&slot, work) in f.lanes[self.lane].bank[i].iter().zip([f.work.k, f.work.v]) {
-            let (a, b) = (span(slot, 0, n)?, span(work, base, n)?);
-            nodes.extend(if save { copies(b, a) } else { copies(a, b) }.map_err(err)?);
-        }
-        let prog = self
-            .session
-            .prepare(|b| b.with_data_dependencies(nodes))
-            .map_err(err)?;
-        self.run("prefix copy", prog)
+        let pair = |j, work| -> Result<_> {
+            let a = span(f.lanes[self.lane].bank[i][j], 0, n)?;
+            let b = span(work, base, n)?;
+            Ok(if save { (b, a) } else { (a, b) })
+        };
+        let spans = [pair(0, f.work.k)?, pair(1, f.work.v)?];
+        self.reusable(
+            "prefix copy",
+            || Some(ProgramKey::Copy(spans.map(|(a, b)| (region(a), region(b))))),
+            |session, pages| {
+                let prog = session
+                    .prepare(|b| {
+                        let mut nodes = vec![];
+                        for (src, dst) in spans {
+                            nodes.extend(copies(src, dst)?);
+                        }
+                        let nodes = b.with_data_dependencies(nodes)?;
+                        pages.check(&nodes)?;
+                        Ok(nodes)
+                    })
+                    .map_err(err)?;
+                Ok((prog, None))
+            },
+        )
+        .map(|_| ())
     }
     fn put_rows(&mut self, dst: ResidentBuffer, offset: u64, data: &[f32]) -> Result<()> {
         let chunk = crate::engine::direct_load::UPLOAD_CHUNK;
@@ -528,7 +583,7 @@ impl Device<'_> {
             *out = Some(Projection {
                 matrix: m,
                 weight: w.buf.span(),
-                channel: w.channel.unwrap_or(f.work.unit).span(),
+                channel: w.channel.unwrap_or(f.work.unit.span()),
                 y,
             });
         }
@@ -543,19 +598,31 @@ impl Device<'_> {
             f.work.v
         };
         let buffers = [self.input.span(), self.output.span(), scales.span()];
-        let prog =
-            direct::prepare_projection(self.session, n, outputs.iter().map(|p| p.matrix), |b| {
-                let bind = crate::engine::direct_graph::Bind::Card(b, &f.kernels);
-                projection(
-                    |k, v| bind.launch(k, v, &[], rows_space(v[0].1[1])),
+        self.reusable(
+            targets.first().map_or("projection", |t| t.0),
+            || ProgramKey::projection(n, buffers, x, &outputs, value_tail),
+            |session, pages| {
+                let prog = direct::prepare_projection(
+                    session,
                     n,
-                    buffers,
-                    x,
-                    &outputs,
-                    value_tail,
-                )
-            })?;
-        self.run(targets.first().map_or("projection", |t| t.0), prog)
+                    outputs.iter().map(|p| p.matrix),
+                    Some(pages),
+                    |b| {
+                        let bind = crate::engine::direct_graph::Bind::Card(b, &f.kernels);
+                        projection(
+                            |k, v| bind.launch(k, v, &[], rows_space(v[0].1[1])),
+                            n,
+                            buffers,
+                            x,
+                            &outputs,
+                            value_tail,
+                        )
+                    },
+                )?;
+                Ok((prog, None))
+            },
+        )
+        .map(|_| ())
     }
 
     fn mix(
@@ -883,16 +950,26 @@ impl Device<'_> {
         delta: f32,
         mut trace: Option<&mut Vec<u8>>,
     ) -> Result<()> {
+        if self.marked.is_some() {
+            self.release_programs()?;
+        }
         if self.mod_row.is_none() {
             self.time(step, 1)?;
         }
         self.input_rows(n, step, None)?;
+        self.programs.active = self.flow.is_some_and(|f| f.replay)
+            && !self.programs.disabled
+            && self.marked.is_none()
+            && self.model.lanes == 1
+            && self.mod_row.is_none()
+            && p.kv.iter().all(|kv| kv.rows <= BANK);
         for (i, kv) in p.kv.iter().enumerate() {
             self.layer(i, n, Some(kv), None)?;
             if let Some(bytes) = trace.as_mut() {
                 self.trace_row(0, bytes)?;
             }
         }
+        self.programs.active = false;
         self.output_rows(n, step, delta, None)
     }
 
@@ -1175,7 +1252,7 @@ fn flow_contracts_and_conditioning_bounds() {
                 assert!(projection(bind, n, buffers, x, &targets, None).is_err());
             }
             assert_eq!(
-                channel_bytes("transformer_blocks.0.attn.to_q.weight", m),
+                channel_bytes("transformer_blocks.0.attn.to_q.weight", m).unwrap(),
                 if fp8 { (4 * w) as u64 } else { 0 }
             );
         }

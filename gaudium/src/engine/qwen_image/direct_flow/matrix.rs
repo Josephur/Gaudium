@@ -39,7 +39,7 @@ pub(super) const MERGE: TableKernel = TableKernel {
     }
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Plan {
     queries: u32,
     valid: u32,
@@ -180,16 +180,27 @@ impl Plan {
         )?;
         let data = [w.queries.span(), w.k.span(), w.v.span(), ranges];
         let slots = self.slots(sram, data[0])?;
-        let result = std::cell::Cell::new(None);
-        let program = direct_graph::prepare(d.session, &flow.kernels, &[slots], |b, g| {
-            result.set(Some(self.graph(b, g, slots, data)?));
-            Ok(())
-        })
-        .map_err(err)?;
-        d.run("image_attention_matrix", program)?;
-        result
-            .get()
-            .ok_or_else(|| "missing attention result".into())
+        d.reusable(
+            "image_attention_matrix",
+            || {
+                Some(ProgramKey::Attention {
+                    plan: self,
+                    slots: region(slots),
+                    operands: data.map(region),
+                })
+            },
+            |session, pages| {
+                let result = std::cell::Cell::new(None);
+                let program = direct_graph::prepare(session, &flow.kernels, &[slots], |b, g| {
+                    result.set(Some(self.graph(b, g, slots, data)?));
+                    pages.check(&g.nodes)?;
+                    Ok(())
+                })
+                .map_err(err)?;
+                Ok((program, result.get()))
+            },
+        )?
+        .ok_or_else(|| "missing attention result".into())
     }
 }
 
