@@ -740,9 +740,11 @@ pub(super) fn print_tail() {
          \x20                                              |polish-v2-gentle|chain-polish-v2|feed-polish-v2\n\
          \x20                                              |chain-ticket-local|feed-ticket-local|chain-v2-burst|chain-siblings\n\
          \x20                       Explicit default preserves the settings above. With neither\n\
-         \x20                       order set, cached hybrid V2 writing with BF16 KV on these\n\
-         \x20                       single-card loads uses chain-polish-burst for tiles up to\n\
-         \x20                       1024 rows, or polish-burst if chaining is off or cannot fit.\n\
+         \x20                       order set, cached hybrid V2 writing with BF16 KV on one\n\
+         \x20                       or four cards and one lane uses chain-polish-burst for\n\
+         \x20                       tiles up to 1024 rows, or polish-burst if chaining is\n\
+         \x20                       off or cannot fit. Set GAUDIUM_NEMO_DAG_SCHED=default\n\
+         \x20                       to disable both automatic choices.\n\
          \x20                       Other modes need V2 and the decode cache.\n\
          \x20                       large-gemm-first prioritizes large writing-step products after the\n\
          \x20                       selected stage order. polish-burst replaces the writing and cached MTP\n\

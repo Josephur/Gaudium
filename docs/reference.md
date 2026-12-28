@@ -2045,9 +2045,11 @@ Generate options:
                                                |polish-v2-gentle|chain-polish-v2|feed-polish-v2
                                                |chain-ticket-local|feed-ticket-local|chain-v2-burst|chain-siblings
                         Explicit default preserves the settings above. With neither
-                        order set, cached hybrid V2 writing with BF16 KV on these
-                        single-card loads uses chain-polish-burst for tiles up to
-                        1024 rows, or polish-burst if chaining is off or cannot fit.
+                        order set, cached hybrid V2 writing with BF16 KV on one
+                        or four cards and one lane uses chain-polish-burst for
+                        tiles up to 1024 rows, or polish-burst if chaining is
+                        off or cannot fit. Set GAUDIUM_NEMO_DAG_SCHED=default
+                        to disable both automatic choices.
                         Other modes need V2 and the decode cache.
                         large-gemm-first prioritizes large writing-step products after the
                         selected stage order. polish-burst replaces the writing and cached MTP

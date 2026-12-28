@@ -121,7 +121,7 @@ impl DirectStageBackend {
         let use_compact_reports = images.is_some() || g2cf_exec::runtime::dag_report_preflight().is_ok();
         let expert_blocks = arena.blocks.iter().filter(|b| matches!(b.ffn, FfnWeightsPlan::ShortcutMoe(_))).count();
         let native = use_compact_reports && expert_blocks > 0 && arena.border_rows <= 1024
-            && StageFormats::native_layout(&spec, arena.world_size, arena.lanes as u64);
+            && StageFormats::schedule_layout(&spec, arena.world_size, arena.lanes as u64);
         let automatic = native && !explicit && !bypass_decode_cache;
         let default_order = Schedule::automatic(
             &spec, &arena, automatic, prefill_chain || crate::engine::nemochonk::experts::wide::allow_auto_chain()?,
