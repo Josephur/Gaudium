@@ -10,12 +10,12 @@ use super::draft::{Drafter, Steps, Widths};
 use super::batch::{self, LanePrograms};
 use super::plan::{self, Acts, Extra, LaneLayout, Layout, Mat, Soft, CHUNK, STEP_ROWS, TILE};
 use super::reuse::{Kept, INTERVAL};
-use super::program::{chunk_runs, coarse, groups, units, widths, chunks_of, Emit, Prog, Unit, RUN};
+use super::program::{chunk_runs, coarse, groups, units, chunks_of, Emit, Prog, Unit, RUN};
 use crate::engine::direct_abi::TableTexts;
 use crate::engine::direct_calibrate::{Calibration, Site};
 use crate::engine::direct_row_list::Lister;
 use super::audio::{AudioTower, DirectAudio};
-use crate::engine::direct_spare::{ByWidth, LeftOut};
+use crate::engine::direct_spare::{saving_order, sizes, ByWidth, LeftOut};
 use crate::engine::direct_vit::{DirectVit, Tower};
 use crate::engine::direct_lanes::{LaneKeep, LaneStage};
 use crate::engine::direct_prefix::position_at;
@@ -543,7 +543,7 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &Widths, lanes: Option<&LaneLayo
     };
     // Spare programs, the ones that save most first: whole runs of chunks, which keep both engines
     // busy; the tile of half the rows, which halves the time of most turns; steps that read fewer
-    // empty keys, from the longest caches down; the tile of a quarter; the rest of the runs.
+    // empty keys, those of the widest gaps first; the tile of a quarter; the rest of the runs.
     begin(m, "spare programs");
     let g0 = globals.first().copied().unwrap_or(0);
     // a tile of `n` rows, chunk after chunk while there is room
@@ -608,13 +608,14 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &Widths, lanes: Option<&LaneLayo
         b.add_alone(e.k, l, need.iter().rev().copied(), e.steer, m, &mut left)?;
         b.add_drafted(e.k, l, e.steer, m, &mut left)?;
     }
-    for nch in widths(chunks).into_iter().rev().filter(|w| lanes.is_none() && !need.contains(w)) {
+    let finer: Vec<u32> = saving_order(&sizes(chunks)).into_iter().filter(|w| !need.contains(w)).collect();
+    for &nch in finer.iter().filter(|_| lanes.is_none()) {
         steps.add(e, nch, m, &mut left, true, "")?;
     }
     let quarter = shorter(m, &mut left, quarter)?;
     runs(m, &mut left, 2..=RUN - 1)?;
     if let (Some(l), Some(b)) = (lanes, &mut batched) {
-        b.add_alone(e.k, l, widths(chunks).into_iter().rev().filter(|w| !need.contains(w)), e.steer, m, &mut left)?;
+        b.add_alone(e.k, l, finer.iter().copied(), e.steer, m, &mut left)?;
     }
     let short = quarter.into_iter().chain(half).collect();
     let tail = groups(d).iter().take_while(|g| g.start < plan::prompt_layers(d)).count();

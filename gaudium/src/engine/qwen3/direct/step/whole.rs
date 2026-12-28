@@ -9,7 +9,7 @@
 //! whole context first, which every position can run, and then those that save the most, while
 //! there is room.
 use super::*;
-use crate::engine::{direct_spare::{merged, saving_order, LeftOut}, qwen3::direct::layout::Layout};
+use crate::engine::{direct_spare::{merged, saving_order, sizes, LeftOut}, qwen3::direct::layout::Layout};
 use pages::Reach;
 
 /// The most calls of one program: the SDK takes as many nodes.
@@ -62,14 +62,6 @@ pub(in super::super) fn kind(rows: u32, room: &str) -> String {
     format!("{rows}-row steps ({room}) over pages")
 }
 
-/// The numbers of pages that have whole steps of their own in a context of `all` pages, in the order
-/// to prepare them: all of the first eight, then four to every doubling.
-// TODO(rusty-bends-overhaul): the first is `all`, and none is listed twice.
-pub(super) fn sizes(all: u32) -> Vec<u32> {
-    let own = |n: u32| n == all || n.is_multiple_of((n.next_power_of_two() / 8).max(1));
-    saving_order(all).into_iter().filter(|&n| own(n)).collect()
-}
-
 /// The share of a load's steps that run in `t` rows: with a drafter hardly any has one row.
 fn share(rows: &[u32], t: u32) -> f64 {
     if t == 1 && rows.len() > 1 { 0.125 } else { 1.0 }
@@ -79,7 +71,7 @@ fn share(rows: &[u32], t: u32) -> f64 {
 /// in `rows` and numbers of pages.
 // TODO(rusty-bends-overhaul): every width has every size below `all` once.
 fn order(rows: &[u32], all: u32) -> Vec<(usize, u32)> {
-    let kinds: Vec<_> = rows.iter().map(|&t| (share(rows, t), sizes(all))).collect();
+    let kinds: Vec<_> = rows.iter().map(|&t| (share(rows, t), saving_order(&sizes(all)))).collect();
     merged(&kinds).into_iter().filter(|x| x.1 != all).collect()
 }
 
@@ -166,7 +158,7 @@ mod tests {
                 let got = order(rows, all);
                 for i in 0..rows.len() {
                     let own: Vec<_> = got.iter().filter(|x| x.0 == i).map(|x| x.1).collect();
-                    assert_eq!(own, sizes(all)[1..], "{rows:?} {all}");
+                    assert_eq!(own, saving_order(&sizes(all))[1..], "{rows:?} {all}");
                 }
             }
         }
@@ -244,18 +236,5 @@ mod tests {
             runs.into_iter().try_for_each(|r| r.join().map_err(|_| "a load panicked".to_owned())?)
         })?;
         Ok(())
-    }
-
-    #[test]
-    fn a_context_has_steps_of_its_own_size_and_few_shorter_ones() {
-        for all in 1..=256 {
-            let mut own = sizes(all);
-            assert_eq!(own[0], all);
-            own.sort_unstable();
-            assert!(own.windows(2).all(|w| w[0] < w[1] && 4 * w[1] <= 5 * w[0].max(8)), "{all}: {own:?}");
-        }
-        let mut own = sizes(64);
-        own.sort_unstable();
-        assert_eq!(own, [1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64]);
     }
 }

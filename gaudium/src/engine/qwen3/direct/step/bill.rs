@@ -534,7 +534,7 @@ mod tests {
             let text = Arena::hbm(0x1001_60f8_0000_0000, 1024 * g2cf_exec::tpc::KERNEL_BYTES)?.backing();
             let commands = Arena::hbm(0x1001_60fc_5000_0000, 64 << 20)?.backing();
             let all = u32::try_from(l.kv_rows() / KV_CHUNK)?;
-            let steps: Vec<(u32, u32)> = widths.iter().flat_map(|&t| whole::sizes(all).into_iter().map(move |n| (t, n))).collect();
+            let steps: Vec<(u32, u32)> = widths.iter().flat_map(|&t| crate::engine::direct_spare::sizes(all).into_iter().map(move |n| (t, n))).collect();
             let one = |(t, n): (u32, u32)| -> Result<String> {
                 let g = &gs.iter().find(|(w, _)| *w == t).ok_or("no graph")?.1;
                 let mut lib = Library::new();
@@ -860,7 +860,7 @@ mod tests {
             let widest = have.first().is_some_and(|f| f.0 == all);
             assert!(!widest || have[0].1 == graphs.iter().map(|g| g.0).collect::<Vec<_>>(), "{have:?}");
             assert!(have.iter().skip(1).all(|f| f.0 < all && f.1.len() == 1), "{have:?}");
-            let sizes = whole::sizes(all).len();
+            let sizes = crate::engine::direct_spare::sizes(all).len();
             assert_eq!(steps.left.is_empty(), have.len() == 1 + graphs.len() * (sizes - 1), "{have:?}");
             let (mut sum, mut most) = (tables.clone(), 0);
             for f in &steps.forms {

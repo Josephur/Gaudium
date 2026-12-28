@@ -3,7 +3,7 @@
 //! A decode step runs a group of whole layers per program: the sliding layers up to a global
 //! layer, and that layer. Each layer of a step has buffers of its own, so a step program writes
 //! no byte twice, and the step taps find every layer's rows after it. A step's programs exist once per width of a
-//! ladder of chunk counts ([`widths`]): the pass runs those of the narrowest width that holds its
+//! ladder of chunk counts ([`direct_spare::sizes`](crate::engine::direct_spare::sizes)): the pass runs those of the narrowest width that holds its
 //! positions, and the softmax masks the keys past them. A prompt tile runs one program per unit
 //! ([`Unit`]: a sliding layer, or a global layer's front or tail) over buffers its layers share;
 //! programs of a few chunks each and one merge per chunk count run between a global layer's two
@@ -1028,28 +1028,14 @@ pub(crate) fn units(d: &crate::engine::gemma4::G4Dims) -> Vec<Unit> {
     out
 }
 
-/// The chunk counts a step has programs for, ascending to `chunks`: every count up to 8, then
-/// four per doubling, so a pass reads at most a quarter more keys than its chunks hold.
-// TODO(rusty-bends-overhaul): widths(c) ascends strictly from 1 to c.
-pub(crate) fn widths(chunks: u32) -> Vec<u32> {
-    let mut out = Vec::new();
-    let mut w = 1;
-    while w < chunks {
-        out.push(w);
-        w += if w < 8 { 1 } else { 1 << (w.ilog2() - 2) };
-    }
-    out.push(chunks);
-    out
-}
-
 /// The chunks a program must hold to run position `pos`.
 // TODO(rusty-bends-overhaul): chunks_of(pos) * CHUNK > pos.
 pub(crate) const fn chunks_of(pos: u32) -> u32 {
     pos / CHUNK + 1
 }
 
-/// The counts of [`widths`] that serve every step alone: each doubling, and the load's own.
-// TODO(rusty-bends-overhaul): coarse(c) is a subset of widths(c) that ends with c.
+/// The counts of [`direct_spare::sizes`](crate::engine::direct_spare::sizes) that serve every step alone: each doubling, and the load's own.
+// TODO(rusty-bends-overhaul): coarse(c) is a subset of sizes(c) that ends with c.
 pub(crate) fn coarse(chunks: u32) -> Vec<u32> {
     (0..).map(|i| 1 << i).take_while(|&w| w < chunks).chain([chunks]).collect()
 }
@@ -1136,7 +1122,7 @@ mod tests {
     #[test]
     fn the_coarse_widths_serve_every_position() {
         for chunks in 1..=64u32 {
-            let (all, few) = (widths(chunks), coarse(chunks));
+            let (all, few) = (crate::engine::direct_spare::sizes(chunks), coarse(chunks));
             assert!(few.iter().all(|w| all.contains(w)) && few.windows(2).all(|x| x[0] < x[1]), "{few:?}");
             let mut have = ByWidth::default();
             few.iter().rev().for_each(|&w| have.insert(w, w));
@@ -1146,23 +1132,6 @@ mod tests {
                 assert!(got >= need && got < 2 * need, "{need} chunks run {got}");
             }
             assert_eq!(have.serving(chunks_of(chunks * CHUNK)), None);
-        }
-    }
-
-    #[test]
-    fn widths_ascend_to_the_load_and_hold_every_position_closely() {
-        for chunks in 1..=64u32 {
-            let w = widths(chunks);
-            assert_eq!((w[0], w.last().copied()), (1, Some(chunks)), "{chunks}");
-            assert!(w.windows(2).all(|x| x[0] < x[1]), "{w:?}");
-            let mut have = ByWidth::default();
-            w.iter().for_each(|&w| have.insert(w, w));
-            for need in 1..=chunks {
-                for pos in [(need - 1) * CHUNK, need * CHUNK - 1] {
-                    let got = *have.serving(chunks_of(pos)).unwrap().1;
-                    assert!(got >= need && got * 4 <= need * 5, "{need} chunks run {got} of {w:?}");
-                }
-            }
         }
     }
 }

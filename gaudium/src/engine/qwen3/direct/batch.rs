@@ -2413,8 +2413,8 @@ fn alone_counts<'a>(d: &Dims, counts: &'a [u32]) -> &'a [u32] {
 // TODO(rusty-bends-overhaul): the first two are over the whole context, and none is listed twice.
 fn drafted_alone(counts: &[u32]) -> Vec<[u32; 2]> {
     let all = counts.last().copied().unwrap_or(1);
-    let own = |n: &u32| *n == all || *n >= ALONE_FROM && counts.contains(n);
-    crate::engine::direct_spare::saving_order(all).into_iter().filter(own).flat_map(|n| [[EACH, n], [1, n]]).collect()
+    let own: Vec<u32> = counts.iter().copied().filter(|&n| n >= ALONE_FROM && n < all).chain([all]).collect();
+    crate::engine::direct_spare::saving_order(&own).into_iter().flat_map(|n| [[EACH, n], [1, n]]).collect()
 }
 
 /// The steps of a lane alone that wait for command pages: those of `own` that are not `built` (none are:
