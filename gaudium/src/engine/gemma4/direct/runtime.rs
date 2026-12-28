@@ -2306,6 +2306,79 @@ mod tests {
         assert_eq!(got.each_ref().map(|x| x[0].as_str()), ["70f3c43959e055d2", "f28c134ec9d44eae", "a1cbd6667698677f", "96b34f2ac2ec83c1"]);
     }
 
+    /// From chunk 1 on, a prompt tile reads exactly the keys and values of the chunks a program is for, up to the
+    /// longest context, one chunk at a time and in longer runs. From one start to the next, every address, size and
+    /// position in the programs moves by the same step; so do the merges, from two chunks on.
+    #[test]
+    fn a_tiles_chunk_programs_read_their_own_chunks_and_move_by_one_step() {
+        let numbers = |t: &str| t.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).map(|n| n.parse::<i128>().unwrap()).collect::<Vec<_>>();
+        // the bytes of `s` that a program touches, as joined ranges from its start
+        let touched = |t: &str, s: Span| {
+            let digits = |b: &u8| b.is_ascii_digit();
+            let mut all: Vec<_> = t
+                .match_indices("..")
+                .filter_map(|(i, _)| {
+                    let (a, b) = (&t[..i], &t[i + 2..]);
+                    let a = &a[a.len() - a.bytes().rev().take_while(digits).count()..];
+                    let b = &b[..b.bytes().take_while(digits).count()];
+                    Some((a.parse::<u64>().ok()?.max(s.address()), b.parse::<u64>().ok()?.min(s.address() + s.bytes())))
+                })
+                .filter(|(a, b)| a < b)
+                .map(|(a, b)| [a - s.address(), b - s.address()])
+                .collect();
+            all.sort();
+            all.dedup_by(|b, a| b[0] <= a[1] && { a[1] = a[1].max(b[1]); true });
+            all
+        };
+        let check = |spec: ModelSpec, kv8: bool| {
+            let d = G4Dims { kv8, ..plan::dims(&spec).unwrap() };
+            let l = Layout::plan(&d, 262_144, &Extra::default()).unwrap();
+            let mut by_name = std::collections::HashMap::<_, Vec<_>>::new();
+            for (what, text) in programs_text(&d, 262_144, &Extra::default()).unwrap() {
+                by_name.entry(what).or_default().push(text);
+            }
+            // both tiles' programs, one after the other
+            let even = |starts: &[u32], name: &dyn Fn(u32) -> String| {
+                for tile in 0..2 {
+                    let all: Vec<_> = starts.iter().map(|&c| numbers(&by_name[&name(c)][tile])).collect();
+                    let step = |w: &[Vec<i128>]| {
+                        assert_eq!(w[0].len(), w[1].len(), "{}: other operations", name(starts[0]));
+                        w[1].iter().zip(&w[0]).map(|(b, a)| b - a).collect::<Vec<_>>()
+                    };
+                    let first = step(&all[..2]);
+                    assert!(first.iter().any(|&x| x > 0));
+                    for (w, &c) in all.windows(2).zip(starts) {
+                        assert!(step(w) == first, "tile {tile}, {} and the next", name(c));
+                    }
+                }
+            };
+            for g in (0..d.n_layers).filter(|&g| d.is_global(g)) {
+                let kv = l.dec.seen[g];
+                for len in 1..=RUN {
+                    let starts: Vec<u32> = (1..64).step_by(if len == 1 { 1 } else { RUN as usize }).filter(|c| c + len <= 64).collect();
+                    let name = |c: u32| format!("tile layer {g} chunks {c}+{len}");
+                    for &c in &starts {
+                        for (tile, text) in by_name[&name(c)].iter().enumerate() {
+                            for s in [kv.k, kv.v] {
+                                let chunk = s.bytes() / 64;
+                                assert_eq!(touched(text, s), [[u64::from(c) * chunk, u64::from(c + len) * chunk]], "tile {tile}, {}", name(c));
+                            }
+                        }
+                    }
+                    even(&starts, &name);
+                }
+            }
+            // (the view of a single chunk has no step to the next)
+            even(&(2..64).collect::<Vec<_>>(), &|c| format!("tile merge {c}"));
+        };
+        std::thread::scope(|s| {
+            for (spec, kv8) in [(b12(), false), (b12(), true), (b31(), false), (b31(), true)] {
+                let check = &check;
+                s.spawn(move || check(spec, kv8));
+            }
+        });
+    }
+
     /// FP8 K/V halves the global caches and changes nothing of the sliding layers.
     #[test]
     fn fp8_kv_changes_the_global_attention_only() {
