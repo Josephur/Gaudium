@@ -187,10 +187,21 @@ pub(super) fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
         return Err("--check measures a table and writes none: leave --out away".into());
     }
     let out = out.unwrap_or_else(|| default_fp8_dir(&model_dir).join(ACT_TABLE_FILE));
+    let q3_direct = direct.as_ref().is_some_and(|(flag, _)| flag == "--q3-direct");
+    let source = (q3_direct && check.is_none())
+        .then(|| gaudium::engine::fp8_pack::Q3Source::of(&model_dir))
+        .transpose().map_err(|e| format!("identify calibration checkpoint: {e}"))?;
     // the table the new measurement is held against: read before any card time
+    let read = |path: &Path| {
+        if q3_direct || direct.is_none() {
+            gaudium::engine::fp8_pack::read_q3_sites(path, &model_dir)
+        } else {
+            load_act_sites(path)
+        }
+    };
     let known = match &check {
-        Some(path) => Some((path.clone(), load_act_sites(path).map_err(|e| format!("read --check {}: {e}", path.display()))?)),
-        None => load_act_sites(&out).ok().map(|t| (out.clone(), t)),
+        Some(path) => Some((path.clone(), read(path).map_err(|e| format!("read --check {}: {e}", path.display()))?)),
+        None => read(&out).ok().map(|t| (out.clone(), t)),
     };
     if check.is_some() && known.as_ref().is_some_and(|(_, t)| t.0.is_empty()) {
         return Err("the --check table has no scales".into());
@@ -264,7 +275,10 @@ pub(super) fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     let kept = measured.kept();
-    store_act_scales(&out, &table, &kept, &framing).map_err(|e| format!("write {}: {e}", out.display()))?;
+    match source {
+        Some(source) => source.store(&cfg.model_dir, &out, &table, &kept, &framing),
+        None => store_act_scales(&out, &table, &kept, &framing),
+    }.map_err(|e| format!("write {}: {e}", out.display()))?;
     if verbose {
         for (site, a) in &table {
             eprintln!("[calibrate] {site} k={} amax={} rms={} lost={:.4}", a.k, a.amax, a.rms, measured.lost(site));

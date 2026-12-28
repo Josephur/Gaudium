@@ -1922,9 +1922,17 @@ Generate options:
                         and per-stage step breakdowns (GAUDIUM_NEMO_PROFILE=1; set
                         GAUDIUM_NEMO_NO_DECODE_CACHE=1 to bypass cached joined decode DAGs,
                         GAUDIUM_NEMO_PREWARM=0 to skip load-time hot decode pre-warming,
-                        GAUDIUM_NEMO_FP8=0|1 for the FP8 mode of a load: V2 FP8-143 SRAM-B
-                        experts and the full FP8 draft head, default 0 (BF16 and the file's
-                        experts, unchanged); a part's own variable wins over the mode,
+                        GAUDIUM_NEMO_FP8=0|1 for V2 FP8-143 SRAM-B experts and the
+                        full FP8 draft head. Per-part settings take precedence.
+                        With --precision auto and no weight settings, one lane on
+                        one card uses V2 routed experts when their geometry and
+                        reports firmware allow it. Dense and shared weights, mixers
+                        and the target head stay BF16. With one card and MTP, hybrid
+                        loads use a full FP8 draft head if it fits at the requested
+                        context, otherwise the shared BF16 head. Set GAUDIUM_DRAFT_SHORTLIST=0
+                        to keep the shared head. The loaded formats
+                        line reports experts=fp8-v2 or experts=file. V2 can change
+                        target tokens. Set GAUDIUM_NEMO_MOE_V2=0 for file experts.
                         GAUDIUM_NEMO_LBF16_TRUNK=0|1|speed (default off) streams
                         lossless BF16 trunk weights. Mode 1 keeps expanding FFNs
                         raw. Experimental speed also keeps matrices raw when
@@ -1969,15 +1977,16 @@ Generate options:
                         drafts (decode) or without drafts (decode-k0), or the bytes each card
                         reads in a cycle of a Full-FP8 load (fullfp8); the last card then
                         holds fewer blocks and prompt tiles take longer on the others,
-                        GAUDIUM_NEMO_PREFILL_CHAIN=0|1 (default 0) to run all chunks of a
-                        wide expert block of a prompt tile as one program; it needs V2
-                        experts and more scratch memory on each card, and excludes
-                        GAUDIUM_NEMO_V2_OVERLAP=1,
+                        GAUDIUM_NEMO_PREFILL_CHAIN=0|1 to run wide prompt chunks of
+                        one V2 expert block as one program. Explicit 1 reserves the
+                        additional scratch and excludes GAUDIUM_NEMO_V2_OVERLAP=1.
+                        Automatic chaining tries the larger workspace first and
+                        keeps separate chunks if it would reduce the context.
                         GAUDIUM_NEMO_STAGE_ORDER=listed|time|large-gemm-first|lbf16-pipe|bf16-burst for
                         writing steps with V2 experts or with the joined BF16
                         experts of GAUDIUM_NEMO_BF16_JOIN=1. Also orders checked
-                        exact prefill compute. Listed is the default and retains
-                        the original issue order. Use lbf16-pipe only with joined
+                        exact prefill compute. Set listed for the original issue
+                        order. Use lbf16-pipe only with joined
                         BF16 and GAUDIUM_NEMO_LBF16_TRUNK=1 or speed to issue
                         independent SRAM weight fills ahead of their products.
                         Use bf16-burst with joined pure BF16 or all three LBF16
@@ -1987,8 +1996,12 @@ Generate options:
                                                |polish-burst|chain-polish-burst|feed-polish-burst|polish-short-cover
                                                |polish-v2-gentle|chain-polish-v2|feed-polish-v2
                                                |chain-ticket-local|feed-ticket-local|chain-v2-burst|chain-siblings
-                        default preserves the settings above. Other modes need V2 and the decode
-                        cache. large-gemm-first prioritizes large writing-step products after the
+                        Explicit default preserves the settings above. With neither
+                        order set, cached hybrid V2 writing with BF16 KV on these
+                        single-card loads uses chain-polish-burst for tiles up to
+                        1024 rows, or polish-burst if chaining is off or cannot fit.
+                        Other modes need V2 and the decode cache.
+                        large-gemm-first prioritizes large writing-step products after the
                         selected stage order. polish-burst replaces the writing and cached MTP
                         orders with a schedule that groups ready work with shared inputs.
                         polish-short-cover favors work that fits while the other engine is busy
@@ -2034,9 +2047,11 @@ Generate options:
                         GAUDIUM_NEMO_ASYNC_BORDERS=1 for two buffers per card border, so that a
                         transfer overlaps the work on the next tile or step (default 0: one),
                         GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing
-                        steps of up to four rows into the one program of the stage, with
-                        the same BF16 arithmetic (default 0; refused with the V2 FP8
-                        experts of GAUDIUM_NEMO_FP8=1 or GAUDIUM_NEMO_MOE_V2=1),
+                        steps of up to eight rows into one stage program, with
+                        the same BF16 arithmetic. Automatic on compatible pure BF16
+                        loads with reports firmware, one lane on one card, no drafter,
+                        cached decode, no order override and tiles up to 1024 rows.
+                        Set 0 for separate programs. V2 or a drafter excludes join=1.
                         GAUDIUM_NEMO_V2_OVERLAP=0|1 to run part of the activation of the
                         V2 experts of prompt pieces of more than 64 rows next to their
                         products, in fewer programs (default 0; same tokens; needs V2

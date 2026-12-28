@@ -146,7 +146,7 @@ fn same_files(cfg: &ServerConfig, a: &str, b: &str) -> bool {
 
 /// The formats model `id` has with the options of `cfg`, by the family's own check of them alone: no memory is
 /// planned, so a choice that is taken here may still not fit. An error is the refusal of that check.
-// TODO(rusty-bends-overhaul): where a plan is made, [`loaded_as`] has the same formats.
+// TODO(rusty-bends-overhaul): a plan can only change a format the engine settles by available memory.
 pub(super) fn judged(cfg: &ServerConfig, id: &str) -> Result<(Choice, Option<Kind>), String> {
     let mut cfg = cfg.clone();
     let engine = direct::settings(&mut cfg, id).ok_or("This model runs on the old engine.")??;
@@ -276,7 +276,10 @@ fn loaded_as(cfg: &ServerConfig, id: &str, capacity: Option<u64>) -> Result<Admi
     let _place = PLANS.enter(plans_at_once());
     let mut cfg = cfg.clone();
     let plan = direct::plan(&mut cfg, id, capacity).ok_or_else(|| Refusal::Other("This model runs on the old engine.".into()))??;
-    let l = loaded(&plan.engine).map_err(Refusal::Other)?;
+    let mut l = loaded(&plan.engine).map_err(Refusal::Other)?;
+    if let Some(fp8) = plan.planned_draft_fp8 {
+        l.draft_fp8 = l.drafter.map(|_| fp8);
+    }
     Ok(Admitted {
         choice: choice_of(&cfg, id, &l),
         kind: l.drafter,
@@ -345,6 +348,10 @@ pub(super) fn json_of(c: &Choice) -> String {
 
 /// Reads [`json_of`].
 pub(super) fn parse(v: &JsonValue) -> Result<Choice, String> {
+    // TODO(rusty-bends-overhaul): a registry entry cannot change its explicit output layer on restore.
+    if v.get("head").is_some_and(|head| head.as_str() != Some("bf16")) {
+        return Err("Only a BF16 output layer can be selected through the model registry.".into());
+    }
     let field = |k: &str| v.get(k).and_then(JsonValue::as_str).unwrap_or("");
     let weights = Weights::ALL.into_iter().find(|w| w.word() == field("weights")).ok_or("Unknown format of the weights.")?;
     let cache = Cache::ALL.into_iter().find(|c| (c.keys(), c.values()) == (field("keys"), field("values"))).ok_or("No engine has this pair of cache formats.")?;
@@ -395,8 +402,11 @@ fn config_of(dir: &Path) -> Option<JsonValue> {
     json::parse_json(&std::fs::read_to_string(dir.join("config.json")).ok()?).ok()
 }
 
-/// Whether the checkpoint at `dir` says it brings an MTP head.
-fn has_mtp_head(dir: &Path) -> bool {
+/// A Qwen3.5-family export can drop the head without changing the layer count.
+pub(super) fn has_mtp_head(dir: &Path, family: ModelFamily) -> bool {
+    if matches!(family, ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe) {
+        return crate::engine::qwen3::spec::mtp::check_checkpoint(dir).is_ok();
+    }
     if let Some(v) = config_of(dir) {
         let layers = |v: &JsonValue| {
             ["num_mtp_layers", "mtp_num_hidden_layers", "num_nextn_predict_layers"]
@@ -731,7 +741,7 @@ pub(super) fn describe(base: &ServerConfig, id: &str, v: &JsonValue, capacity: O
     let screen = Screen {
         base, id, shape, own_mtp: match &spec.nemochonk {
             Some(nc) => nc.mtp.is_some(),
-            None => shape.family == ModelFamily::Inkling2 || has_mtp_head(&dir_of(base, id)?),
+            None => shape.family == ModelFamily::Inkling2 || has_mtp_head(&dir_of(base, id)?, shape.family),
         },
         choice: asked.unwrap_or_else(|| set.choice.clone()),
         ctx: v.get("context").and_then(JsonValue::as_u64), capacity, drafters, names: names(base, id), asked: Default::default(),

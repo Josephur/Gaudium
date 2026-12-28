@@ -242,7 +242,7 @@ pub(super) const DSA_KV_WRITE_BF16: Kernel = Kernel {
 
 pub(super) const DSA_GATHER_FP8: Kernel = Kernel {
     file: "dsa_gather_fp8_gaudi2.o",
-    pin: pin("b01626afdcfa1d405acc637eb4368ab64c6652c67a75ada88631c961710fb75e4bf41c38f27f26da07fb0224a523491d"),
+    pin: pin("5fa43927e9c7b0404d86d2d5116c07684abefe472a5912cdef53a723dce27c37af7787988c6600b35da63120fa3c71e2"),
     operands: &[
         Input(Fp8_143),
         Input(Fp8_143),

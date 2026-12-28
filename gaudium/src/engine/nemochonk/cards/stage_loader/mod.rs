@@ -314,4 +314,21 @@ mod tests {
             }
         }
     }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn stage_load_summary_separates_v2_and_verify_phase_timers_truthfully() {
+        let streamed = 54u64 * (1u64 << 30);
+        let planned = 55u64 * (1u64 << 30);
+        let v2_line = live::format_stage_load_summary(
+            0, 1, 0.125, 10, streamed, planned, 6.0, 4.2, true, 1.5, 3.1, 0.05, 0.025, 0.018, 50,
+        );
+        assert!(v2_line.contains("streamed=54.00 GiB (planned=55.00 GiB) in 6.00 s (9.66 GB/s, pack_wait=4.20 s; v2_scan=1.50 s, v2_pack_chunk_max=3.10 s, v2_asm_meta=0.05 s) + mtp_extras=25.0 ms + verify=18.0 ms (50 tensor-kind samples OK)"), "{v2_line}");
+
+        let bf16_line = live::format_stage_load_summary(
+            0, 1, 0.0, 10, streamed, planned, 4.0, 3.0, false, 0.0, 0.0, 0.0, 0.012, 0.015, 54,
+        );
+        assert!(bf16_line.contains("streamed=54.00 GiB (planned=55.00 GiB) in 4.00 s (14.50 GB/s, pack_wait=3.00 s) + mtp_extras=12.0 ms + verify=15.0 ms (54 tensor-kind samples OK)"), "{bf16_line}");
+        assert!(!bf16_line.contains("v2_scan="), "{bf16_line}");
+    }
 }

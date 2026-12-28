@@ -341,12 +341,13 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
 
 /// The families whose `--generate --chat` prompt has a built-in form (the others render the
 /// model's own chat template).
-pub(super) fn has_builtin_chat_form(family: gaudium::model_spec::ModelFamily) -> bool {
+pub(super) fn use_builtin_chat_form(family: gaudium::model_spec::ModelFamily, has_template: bool) -> bool {
     use gaudium::model_spec::ModelFamily as F;
     match family {
-        F::Qwen3 | F::Qwen3Moe | F::Qwen35Dense | F::Qwen35Moe | F::Gemma4 | F::Gemma4Assistant => {
-            true
-        }
+        // Hybrid checkpoints can set a reasoning effort and open the thought in the
+        // prompt. Preserve their one-turn protocol just as the HTTP renderer does.
+        F::Qwen35Dense | F::Qwen35Moe => !has_template,
+        F::Qwen3 | F::Qwen3Moe | F::Gemma4 | F::Gemma4Assistant => true,
         F::Qwen4Moe | F::Inkling2 | F::MuseGlimmer | F::NemoChonk => false,
     }
 }

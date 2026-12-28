@@ -67,6 +67,8 @@ pub(super) enum StepOrigin {
 pub(super) struct SuffixLookup {
     /// Committed tokens and their 4-gram chain (the index every family's lookup shares).
     index: SuffixIndex,
+    /// Auxiliary code and its separator are outside the request's position space.
+    offset: usize,
     closed: bool,
     sampled: bool,
     regime: Regime,
@@ -106,6 +108,7 @@ impl SuffixLookup {
     pub(super) fn new(sampled: bool) -> Self {
         Self {
             index: SuffixIndex::new(&[]),
+            offset: 0,
             closed: false,
             sampled,
             regime: Regime::Cold,
@@ -120,27 +123,30 @@ impl SuffixLookup {
 
     /// Indexes an auxiliary line-stripped lookup corpus before live committed history (separated
     /// by `-1` sentinels so matches never bridge across block boundaries).
+    // TODO(rusty-bends-overhaul): auxiliary tokens precede live history and consume no lane positions.
     pub(super) fn push_corpus(&mut self, corpus: &[i32]) {
-        if corpus.is_empty() || self.closed {
+        if corpus.is_empty() || !self.index.tokens().is_empty() {
             return;
         }
-        let room = MAX_HISTORY.saturating_sub(self.index.tokens().len().saturating_add(2));
-        if room >= GRAM {
-            self.index.push_corpus(&corpus[..corpus.len().min(room)]);
-        }
+        self.index.push_corpus(&corpus[..corpus.len().min(MAX_HISTORY)]);
+        self.offset = self.index.tokens().len();
+    }
+
+    fn committed(&self) -> &[i32] {
+        &self.index.tokens()[self.offset..]
     }
 
     /// Appends target-verified, committed tokens only.
     ///
     /// Never pass padded prompt suffixes or speculative draft tokens here.
     // TODO(rusty-bends-overhaul): only validated committed tokens in 0..VOCAB
-    // enter history, and history.len() never exceeds MAX_HISTORY.
+    // enter history, and committed().len() never exceeds MAX_HISTORY.
     pub(super) fn push_committed(&mut self, tokens: &[i32]) -> Result<()> {
         for &tok in tokens {
             if !valid_token(tok) {
                 return Err("invalid committed lookup token".into());
             }
-            if self.closed || self.index.tokens().len() >= MAX_HISTORY {
+            if self.closed || self.committed().len() >= MAX_HISTORY {
                 // Terminal token at/past KV_CHUNK cannot start a speculative
                 // step anyway; close cleanly without overflowing MAX_HISTORY.
                 self.closed = true;
@@ -211,7 +217,7 @@ impl SuffixLookup {
         if !matches!(max_width, 2 | 4 | 8) || next_pos + max_width > MAX_HISTORY {
             return Err("invalid lookup schedule width".into());
         }
-        let history = self.index.tokens();
+        let history = self.committed();
         if history.len() != next_pos + 1 || history.last() != Some(&anchor) {
             return Err("lookup history cursor drift".into());
         }
@@ -277,7 +283,8 @@ impl SuffixLookup {
         for j in 0..probe_drafts {
             let tok = self.continuation_token(matched, j);
             if !valid_token(tok) {
-                return Err("invalid lookup continuation token".into());
+                // A continuation can reach the end of an auxiliary code fragment.
+                return Ok(None);
             }
             // If row j predicts EOS (`tok`), r.verify stops at n = j + 1.
             if eos_cap.is_none() && is_eos(tok) {
@@ -314,7 +321,7 @@ impl SuffixLookup {
             tokens,
             meta: LookupMeta {
                 match_len: matched.len,
-                match_end: matched.end,
+                match_end: matched.end.saturating_sub(self.offset),
                 width: chosen_width,
             },
         }))
@@ -454,6 +461,22 @@ impl SuffixLookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auxiliary_code_does_not_advance_the_request_cursor() -> Result<()> {
+        let corpus: Vec<_> = (1..=20).collect();
+        let mut lookup = SuffixLookup::new(false);
+        lookup.push_corpus(&corpus);
+        lookup.push_committed(&corpus[..8])?;
+        let hit = lookup.propose_block(8, 7, 7, true, 8, |_| false)?.unwrap();
+        assert_eq!(hit.tokens, &corpus[7..15]);
+        // A candidate that would include the separator falls back to DFlash2.
+        let mut short = SuffixLookup::new(false);
+        short.push_corpus(&corpus[..11]);
+        short.push_committed(&corpus[..8])?;
+        assert!(short.propose_block(8, 7, 7, true, 8, |_| false)?.is_none());
+        Ok(())
+    }
 
     /// The Qwen4 search as it was before it shared `SuffixIndex` (a `u16` hash chain over the
     /// committed tokens), kept as the oracle the shared index must agree with.

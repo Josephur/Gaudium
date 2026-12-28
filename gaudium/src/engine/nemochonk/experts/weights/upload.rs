@@ -350,26 +350,7 @@ fn scan_expert_pool_live_weights(
     let d_exp = expert_hidden_dim as usize;
     let d_lat = latent_dim as usize;
 
-    let mut slices: Vec<(&[u8], &[u8], &[u8], &[u8])> = Vec::with_capacity(e_cnt);
-    for e in 0..e_cnt {
-        let eu = e as u64;
-        let get_u8 = |name: &str| -> Result<&[u8], String> {
-            let meta = store.get(name).map_err(|err| format!("lookup '{name}': {err}"))?;
-            if meta.dtype != "U8" {
-                return Err(format!("MXFP4 tensor '{name}' must be U8, got {}", meta.dtype));
-            }
-            store
-                .tensor_bytes(name)
-                .map_err(|err| format!("read '{name}': {err}"))?
-                .ok_or_else(|| format!("'{name}' has no mapped bytes"))
-        };
-        let w1c = get_u8(&moe.experts.w1_weight_name(eu))?;
-        let w1s = get_u8(&moe.experts.w1_scale_name(eu))?;
-        let w2c = get_u8(&moe.experts.w2_weight_name(eu))?;
-        let w2s = get_u8(&moe.experts.w2_scale_name(eu))?;
-        slices.push((w1c, w1s, w2c, w2s));
-    }
-
+    let slices = expert_slices(moe, store, e_cnt)?;
     let per = e_cnt.div_ceil(threads).max(1);
     let mut results: Vec<Option<LiveExpertScan>> = (0..e_cnt).map(|_| None).collect();
     std::thread::scope(|sc| -> Result<(), String> {
@@ -498,6 +479,15 @@ pub fn scan_mtp_moe_live_weights(
     layer: &MtpLayerTensors,
     store: &SafetensorsStore,
 ) -> Result<MoeLiveScan, String> {
+    scan_mtp_with_threads(plan, layer, store, scan_threads())
+}
+
+pub(crate) fn scan_mtp_with_threads(
+    plan: &MtpMoeWeightsPlan,
+    layer: &MtpLayerTensors,
+    store: &SafetensorsStore,
+    threads: usize,
+) -> Result<MoeLiveScan, String> {
     scan_expert_pool_live_weights(
         plan.layer_idx,
         plan.num_experts,
@@ -505,7 +495,7 @@ pub fn scan_mtp_moe_live_weights(
         plan.latent_dim,
         &layer.moe,
         store,
-        scan_threads(),
+        threads,
     )
 }
 
@@ -716,3 +706,50 @@ pub fn upload_moe_block_weights_live(
     Ok(scan.scales_normal)
 }
 
+
+
+fn expert_slices<'a>(
+    moe: &MoeBlockTensors, store: &'a SafetensorsStore, e_cnt: usize,
+) -> Result<Vec<(&'a [u8], &'a [u8], &'a [u8], &'a [u8])>, String> {
+    let mut slices: Vec<(&[u8], &[u8], &[u8], &[u8])> = Vec::with_capacity(e_cnt);
+    for e in 0..e_cnt {
+        let eu = e as u64;
+        let get_u8 = |name: &str| -> Result<&[u8], String> {
+            let meta = store.get(name).map_err(|err| format!("lookup '{name}': {err}"))?;
+            if meta.dtype != "U8" {
+                return Err(format!("MXFP4 tensor '{name}' must be U8, got {}", meta.dtype));
+            }
+            store
+                .tensor_bytes(name)
+                .map_err(|err| format!("read '{name}': {err}"))?
+                .ok_or_else(|| format!("'{name}' has no mapped bytes"))
+        };
+        let w1c = get_u8(&moe.experts.w1_weight_name(eu))?;
+        let w1s = get_u8(&moe.experts.w1_scale_name(eu))?;
+        let w2c = get_u8(&moe.experts.w2_weight_name(eu))?;
+        let w2s = get_u8(&moe.experts.w2_scale_name(eu))?;
+        slices.push((w1c, w1s, w2c, w2s));
+    }
+
+    Ok(slices)
+}
+
+/// Like [`scan_moe_live_weights`], running across the shared `direct_load::Pool`'s existing
+/// worker threads (zero extra OS threads; respects `--load-threads`, including `N = 1`).
+pub(crate) fn scan_moe_live_weights_with_pool<'env>(
+    plan: &MoeWeightsPlan,
+    block: &BlockSpec,
+    store: &'env SafetensorsStore,
+    pool: &direct_load::Pool<'_, 'env>,
+) -> Result<MoeLiveScan, String> {
+    let Some(FfnSpec::ShortcutMoe(moe)) = &block.ffn else {
+        return Err(format!("block {} is not a ShortcutMoe block", block.block_idx));
+    };
+    let slices = expert_slices(moe, store, plan.num_experts as usize)?;
+    let d_exp = plan.expert_hidden_dim as usize;
+    let d_lat = plan.latent_dim as usize;
+    let experts = pool.par_try_map(slices, move |(w1c, w1s, w2c, w2s)| {
+        scan_mxfp4_live_expert(w1c, w1s, w2c, w2s, d_exp, d_lat, NibbleOrder::Interleaved)
+    })?;
+    summarize(plan.block_idx, plan.num_experts, plan.expert_hidden_dim, experts)
+}

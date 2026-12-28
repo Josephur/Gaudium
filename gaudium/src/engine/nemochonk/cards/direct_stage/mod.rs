@@ -63,7 +63,7 @@ use super::decode_stage_join::{
         PackedProgramKey, DEFAULT_PACKED_CACHE_CAPACITY, DEFAULT_PACKED_MAX_COMMAND_PAGES,
         PACKED_MAX_LANES, PACKED_MAX_ROWS, PACKED_MIN_LANES,
     },
-    parse_bf16_join, require_bf16_join,
+    require_bf16_join,
     CachedUnifiedWritingProgram, HeadLogitsLayout, HeadPick, HeadPickKind, StageOrder, BF16_JOIN_ENV, STAGE_ORDER_ENV,
     UNIFIED_WRITING_MAX_ROWS,
 };

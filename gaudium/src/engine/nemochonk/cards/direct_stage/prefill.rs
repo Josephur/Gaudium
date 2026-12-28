@@ -958,18 +958,19 @@ impl DirectStageBackend {
             let t0 = Instant::now();
             // (looked up first: the program it comes from may be the next one to go)
             let (mut donor, built_pages) = self.prefill_donor(key)?.unzip();
-            let (built_pages, shared) = (built_pages.flatten(), donor.is_some());
-            let pin_target_free = if self.prefill_pool_pin {
-                Some(self.stage_prefill_pool_budget(key.sub_rows, key.ctx_bucket)?.target_free(built_pages))
+            let pin_budget = if self.prefill_pool_pin {
+                Some(self.stage_prefill_pool_budget(key.sub_rows, key.ctx_bucket)?)
             } else {
                 None
             };
+            let shared;
             let compiled = {
                 let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
                 let live = guard
                     .as_mut()
                     .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
-                if let Some(target_free) = pin_target_free {
+                if let Some(budget) = pin_budget {
+                    let target_free = budget.target_for_build(&mut donor, built_pages.flatten(), live.session.free_command_pages());
                     // Proactively evict ONLY stale/unpinned prefill_cache buckets BEFORE compiling
                     // so wide_moe_cache and decode_cache experience zero evictions.
                     let chk = reclaim_prefill_only_for_pool_pin(
@@ -993,6 +994,7 @@ impl DirectStageBackend {
                         ));
                     }
                 }
+                shared = donor.is_some();
                 let compiled = prepare_stage_program(
                     live, self.arena.rank, "prefill", self.profile_enabled,
                     &mut self.wide_moe_cache, &mut self.prefill_cache,

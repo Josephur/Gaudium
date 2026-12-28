@@ -306,7 +306,7 @@ pub struct Loaded {
 }
 
 /// [`Loaded`] of a load of `cfg`, whose settings are those its owner gets; an error is the refusal of that
-/// owner. Reads the checkpoint's description and the tables of scales, never a weight, and needs no card.
+/// owner. Needs no card. Tagged Qwen3 scales also check the checkpoint's shard headers and samples.
 // TODO(rusty-bends-overhaul): the formats named here are those the worker of the load is told.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn loaded(cfg: &EngineConfig) -> Result<Loaded, String> {

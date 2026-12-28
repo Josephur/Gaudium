@@ -1,9 +1,9 @@
 //! Lanes of one loaded engine (`--parallel N`): several requests at once, each in a lane of its
 //! own (its own K/V rows, recurrent state and prefix table), decoded together in batched steps.
 //!
-//! Every decision delegates to the verified core: the lane lifecycle, routing and the slot table
-//! of a step to `verified/lanes.bend`, admission (how many lanes may be busy, an image request
-//! alone) to `lane_can_admit` in `verified/lifecycle.bend`. This module keeps the table and asks.
+//! The verified core handles the lane lifecycle, routing and the slot table of a step in
+//! `verified/lanes.bend`, admission in `verified/lifecycle.bend` and turn selection in
+//! `verified/lane_turns.bend`. This module keeps the table and accounts for whole decode steps.
 
 /// Maximum concurrent lanes admitted by the core lane table.
 pub const MAX_LANES: u64 = 16;
@@ -234,6 +234,9 @@ pub const LANE_PREFILL_PATIENCE: u64 = 16;
 #[derive(Debug, Clone)]
 pub struct LaneSched {
     owed: u64,
+    // Credit for the last whole decode step, valid for one more slice of the same mix.
+    overpaid_us: u64,
+    last_mix: (u64, u64),
     stamps: Vec<u64>,
     clock: u64,
     in_flight: Option<usize>,
@@ -244,6 +247,8 @@ impl LaneSched {
     pub fn new(n: usize) -> Self {
         Self {
             owed: 0,
+            overpaid_us: 0,
+            last_mix: (0, 0),
             stamps: vec![0; n],
             clock: 0,
             in_flight: None,
@@ -283,6 +288,8 @@ impl LaneSched {
     /// A request entered lane `lane` to prefill: its wait for a slice counts from now.
     pub fn admitted(&mut self, lane: usize) {
         self.stamps[lane] = self.clock;
+        // Replacing a cancelled request can leave the lane counts unchanged.
+        self.last_mix = (0, 0);
     }
 
     fn overdue(&self, lane: usize) -> bool {
@@ -303,8 +310,12 @@ impl LaneSched {
     /// known before it is drained).
     pub fn slice_launched(&mut self, lane: usize) {
         self.stamp(lane);
+        // The floor forces a drain before decoding. Charge the tile only at that drain.
+        if self.in_flight.is_some() {
+            self.last_mix = (0, 0);
+        }
         self.in_flight = Some(lane);
-        self.owe(0, 0, 0);
+        self.owed = 1;
     }
 
     /// The tile in flight is drained, `us` after its slice began, with `decoding` lanes decoding
@@ -323,6 +334,8 @@ impl LaneSched {
 
     /// The decoding lanes ran a step that took `us`.
     pub fn step_ended(&mut self, us: u64) {
+        // An unopposed decoder earns no credit against future prompts.
+        self.overpaid_us = if self.owed == 0 { 0 } else { us.saturating_sub(self.owed) };
         self.owed = lt_owed_after_step(self.owed, us);
     }
 
@@ -343,8 +356,17 @@ impl LaneSched {
 
     fn owe(&mut self, us: u64, decoding: u64, prefilling: u64) {
         // (`None`: the share overflowed, which the cap rules out for any real lane count)
-        self.owed = lt_owed_after_slice(us, decoding, prefilling, LANE_OWED_CAP_US)
+        let share = lt_owed_after_slice(us, decoding, prefilling, LANE_OWED_CAP_US)
             .unwrap_or(LANE_OWED_CAP_US);
+        // TODO(rusty-bends-overhaul): credit excess once per unchanged mix, keeping 1..=LANE_OWED_CAP_US.
+        let mix = (decoding, prefilling);
+        self.owed = if decoding > 0 && prefilling > 0 && self.last_mix == mix {
+            share.saturating_sub(self.overpaid_us).max(1)
+        } else {
+            share
+        };
+        self.overpaid_us = 0;
+        self.last_mix = mix;
     }
 }
 
@@ -846,6 +868,55 @@ mod tests {
         }
         assert_eq!(log.iter().filter(|t| *t == "D").count(), 400, "and every step");
         assert_eq!(sched.in_flight(), None);
+    }
+
+    #[test]
+    fn mixed_turns_round_the_total_decode_share_to_whole_steps() {
+        // Times like the observed mixed turns: the step does not divide a tile evenly.
+        // The last tile is the next prompt's first token, so count only earlier steps.
+        for (tile, step) in [(86_000, 17_850), (131_000, 17_850), (30, 10)] {
+            let mut remaining = [0, 61];
+            let log = run_turns(&mut LaneSched::new(2), &mut remaining, 640, tile, step);
+            let mut steps = 0;
+            let mut tiles = 0_u64;
+            for turn in log {
+                if turn == "D" {
+                    steps += 1;
+                } else {
+                    assert_eq!(turn, "P1");
+                    assert_eq!(steps, (tiles * tile).div_ceil(step));
+                    tiles += 1;
+                }
+            }
+            assert_eq!((tiles, steps), (61, 640));
+        }
+    }
+
+    #[test]
+    fn rounding_never_skips_a_turn_or_charges_a_new_mix() {
+        let mut paid = LaneSched::new(3);
+        paid.slice_launched(1);
+        paid.slice_drained(100, 1, 1);
+        paid.step_ended(60);
+        paid.step_ended(60);
+        let next = |mut s: LaneSched, decoding, prefilling| {
+            s.slice_launched(1);
+            assert_eq!(s.turn(true, true, false), LaneTurn::LtDecode);
+            s.slice_drained(100, decoding, prefilling);
+            s.owed()
+        };
+        assert_eq!(next(paid.clone(), 1, 1), 80);
+        assert_eq!(next(paid.clone(), 2, 1), 200);
+        assert_eq!(next(paid.clone(), 1, 2), 50);
+        let mut replaced = paid.clone();
+        replaced.admitted(1);
+        assert_eq!(next(replaced, 1, 1), 100);
+        // An extra decode after prefill cancellation must not bank time.
+        paid.step_ended(500);
+        assert_eq!(next(paid.clone(), 1, 1), 100);
+        paid.slice_ended(1, 100, 1, 1);
+        paid.step_ended(u64::MAX);
+        assert_eq!(next(paid, 1, 1), 1);
     }
 
     #[test]

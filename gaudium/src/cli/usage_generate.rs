@@ -662,9 +662,17 @@ pub(super) fn print_tail() {
          \x20                       and per-stage step breakdowns (GAUDIUM_NEMO_PROFILE=1; set\n\
          \x20                       GAUDIUM_NEMO_NO_DECODE_CACHE=1 to bypass cached joined decode DAGs,\n\
          \x20                       GAUDIUM_NEMO_PREWARM=0 to skip load-time hot decode pre-warming,\n\
-         \x20                       GAUDIUM_NEMO_FP8=0|1 for the FP8 mode of a load: V2 FP8-143 SRAM-B\n\
-         \x20                       experts and the full FP8 draft head, default 0 (BF16 and the file's\n\
-         \x20                       experts, unchanged); a part's own variable wins over the mode,\n\
+         \x20                       GAUDIUM_NEMO_FP8=0|1 for V2 FP8-143 SRAM-B experts and the\n\
+         \x20                       full FP8 draft head. Per-part settings take precedence.\n\
+         \x20                       With --precision auto and no weight settings, one lane on\n\
+         \x20                       one card uses V2 routed experts when their geometry and\n\
+         \x20                       reports firmware allow it. Dense and shared weights, mixers\n\
+         \x20                       and the target head stay BF16. With one card and MTP, hybrid\n\
+         \x20                       loads use a full FP8 draft head if it fits at the requested\n\
+         \x20                       context, otherwise the shared BF16 head. Set GAUDIUM_DRAFT_SHORTLIST=0\n\
+         \x20                       to keep the shared head. The loaded formats\n\
+         \x20                       line reports experts=fp8-v2 or experts=file. V2 can change\n\
+         \x20                       target tokens. Set GAUDIUM_NEMO_MOE_V2=0 for file experts.\n\
          \x20                       GAUDIUM_NEMO_LBF16_TRUNK=0|1|speed (default off) streams\n\
          \x20                       lossless BF16 trunk weights. Mode 1 keeps expanding FFNs\n\
          \x20                       raw. Experimental speed also keeps matrices raw when\n\
@@ -709,15 +717,16 @@ pub(super) fn print_tail() {
          \x20                       drafts (decode) or without drafts (decode-k0), or the bytes each card\n\
          \x20                       reads in a cycle of a Full-FP8 load (fullfp8); the last card then\n\
          \x20                       holds fewer blocks and prompt tiles take longer on the others,\n\
-         \x20                       GAUDIUM_NEMO_PREFILL_CHAIN=0|1 (default 0) to run all chunks of a\n\
-         \x20                       wide expert block of a prompt tile as one program; it needs V2\n\
-         \x20                       experts and more scratch memory on each card, and excludes\n\
-         \x20                       GAUDIUM_NEMO_V2_OVERLAP=1,\n\
+         \x20                       GAUDIUM_NEMO_PREFILL_CHAIN=0|1 to run wide prompt chunks of\n\
+         \x20                       one V2 expert block as one program. Explicit 1 reserves the\n\
+         \x20                       additional scratch and excludes GAUDIUM_NEMO_V2_OVERLAP=1.\n\
+         \x20                       Automatic chaining tries the larger workspace first and\n\
+         \x20                       keeps separate chunks if it would reduce the context.\n\
          \x20                       GAUDIUM_NEMO_STAGE_ORDER=listed|time|large-gemm-first|lbf16-pipe|bf16-burst for\n\
          \x20                       writing steps with V2 experts or with the joined BF16\n\
          \x20                       experts of GAUDIUM_NEMO_BF16_JOIN=1. Also orders checked\n\
-         \x20                       exact prefill compute. Listed is the default and retains\n\
-         \x20                       the original issue order. Use lbf16-pipe only with joined\n\
+         \x20                       exact prefill compute. Set listed for the original issue\n\
+         \x20                       order. Use lbf16-pipe only with joined\n\
          \x20                       BF16 and GAUDIUM_NEMO_LBF16_TRUNK=1 or speed to issue\n\
          \x20                       independent SRAM weight fills ahead of their products.\n\
          \x20                       Use bf16-burst with joined pure BF16 or all three LBF16\n\
@@ -727,8 +736,12 @@ pub(super) fn print_tail() {
          \x20                                              |polish-burst|chain-polish-burst|feed-polish-burst|polish-short-cover\n\
          \x20                                              |polish-v2-gentle|chain-polish-v2|feed-polish-v2\n\
          \x20                                              |chain-ticket-local|feed-ticket-local|chain-v2-burst|chain-siblings\n\
-         \x20                       default preserves the settings above. Other modes need V2 and the decode\n\
-         \x20                       cache. large-gemm-first prioritizes large writing-step products after the\n\
+         \x20                       Explicit default preserves the settings above. With neither\n\
+         \x20                       order set, cached hybrid V2 writing with BF16 KV on these\n\
+         \x20                       single-card loads uses chain-polish-burst for tiles up to\n\
+         \x20                       1024 rows, or polish-burst if chaining is off or cannot fit.\n\
+         \x20                       Other modes need V2 and the decode cache.\n\
+         \x20                       large-gemm-first prioritizes large writing-step products after the\n\
          \x20                       selected stage order. polish-burst replaces the writing and cached MTP\n\
          \x20                       orders with a schedule that groups ready work with shared inputs.\n\
          \x20                       polish-short-cover favors work that fits while the other engine is busy\n\
@@ -774,9 +787,11 @@ pub(super) fn print_tail() {
          \x20                       GAUDIUM_NEMO_ASYNC_BORDERS=1 for two buffers per card border, so that a\n\
          \x20                       transfer overlaps the work on the next tile or step (default 0: one),\n\
          \x20                       GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing\n\
-         \x20                       steps of up to four rows into the one program of the stage, with\n\
-         \x20                       the same BF16 arithmetic (default 0; refused with the V2 FP8\n\
-         \x20                       experts of GAUDIUM_NEMO_FP8=1 or GAUDIUM_NEMO_MOE_V2=1),\n\
+         \x20                       steps of up to eight rows into one stage program, with\n\
+         \x20                       the same BF16 arithmetic. Automatic on compatible pure BF16\n\
+         \x20                       loads with reports firmware, one lane on one card, no drafter,\n\
+         \x20                       cached decode, no order override and tiles up to 1024 rows.\n\
+         \x20                       Set 0 for separate programs. V2 or a drafter excludes join=1.\n\
          \x20                       GAUDIUM_NEMO_V2_OVERLAP=0|1 to run part of the activation of the\n\
          \x20                       V2 experts of prompt pieces of more than 64 rows next to their\n\
          \x20                       products, in fewer programs (default 0; same tokens; needs V2\n\

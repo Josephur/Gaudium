@@ -484,7 +484,7 @@ impl V2Fp8WeightsPlan {
 
         let total_bytes = cur.total_bytes();
         let saved_bytes = base.total_bytes.saturating_sub(total_bytes);
-        Ok(Self {
+        let mut plan_out = Self {
             matrices: pool.matrices,
             base: b,
             d_exp_live: pool.d_exp_live,
@@ -503,7 +503,10 @@ impl V2Fp8WeightsPlan {
             exp_meta: pool.exp_meta,
             total_bytes,
             saved_bytes,
-        })
+        };
+        let scratch = super::v2_post_scan_host_scratch_bytes(&plan_out, scan, direct_load::packing::load_threads(), 0)?;
+        plan_out.base.host_upload_scratch = plan_out.base.host_upload_scratch.max(scratch);
+        Ok(plan_out)
     }
 
     /// Derive the alternative from a packed plan. The dense prefix ends at
@@ -575,4 +578,3 @@ impl V2Fp8WeightsPlan {
         Ok((mw, v2))
     }
 }
-

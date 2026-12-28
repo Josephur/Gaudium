@@ -720,9 +720,11 @@ mod cases {
         // 2. Verify `/props` surfaces pre-open Rule 8 `options_off` from `Route::NemoChonk` on a
         //    2-card model (before load!) while keeping 1-card Nano untouched.
         let mut routes = std::collections::BTreeMap::new();
+        let formats = crate::engine::nemochonk::cards::stage_loader::StageFormats::BF16;
         routes.insert(
             "flash2".to_string(),
             direct::Route::NemoChonk {
+                formats,
                 alias: "nc".into(),
                 h6: PathBuf::from("h6"),
                 profile: None,
@@ -753,6 +755,8 @@ mod cases {
         let comp = direct::Comparison::Aliases(routes);
         assert_eq!(comp.options_off("flash2").map(|v| v.len()), Some(NicCoreFeature::ALL.len()));
         assert!(comp.options_off("nano1").is_none());
+        assert_eq!(comp.nemo_formats("flash2"), Some(formats));
+        assert!(comp.nemo_formats("nano1").is_none());
         // it reports no drafts, so the server offers no ghost drafts for it
         assert!(!comp.preview_worker("flash2") && !comp.preview_worker("nano1"));
         let _ = h;

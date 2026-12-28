@@ -1,7 +1,7 @@
 //! N-choices, penalties, structured JSON schema, thinking budget, and API-key/model-list HTTP tests.
 
 #[cfg(test)]
-mod cases {
+pub(super) mod cases {
     use super::super::*;
 
     /// `n` sampled choices: one generation each, choice `i` with seed + i, the prompt counted once.
@@ -287,7 +287,7 @@ mod cases {
         }
     }
 
-    fn check_lane_logprobs(h: Harness) {
+    pub(in crate::server::http_tests) fn check_lane_logprobs(h: Harness) {
         let tok = Arc::clone(&h.state.models[0].tokenizer);
         let reply = "a</think>\n\nGreedy lane.";
         h.script(reply);
@@ -323,7 +323,7 @@ mod cases {
         }
     }
 
-    fn check_lane_sampling(h: Harness) {
+    pub(in crate::server::http_tests) fn check_lane_sampling(h: Harness) {
         h.script("p={presence}</think>\n\nDone.");
         let (status, r) = h.chat(r#","temperature":0.8,"seed":4,"presence_penalty":0.5,"logit_bias":{"7":5}"#);
         assert_eq!(status, 200, "{}", r.dump());
@@ -1182,7 +1182,10 @@ mod cases {
     /// and the ones that have not started, and the request still answers once each ended.
     #[test]
     fn a_cancel_stops_every_choice() {
-        let h = harness();
+        check_cancel_and_recovery(harness());
+    }
+
+    pub(in crate::server::http_tests) fn check_cancel_and_recovery(h: Harness) {
         h.script("</think>\n\nabcdefghijklmnopqrstuvwxyz");
         h.script("</think>\n\nzyxwvutsrqponmlkjihgfedcba");
         h.hold_after(3);

@@ -137,6 +137,17 @@ impl PoolBudget {
         )
     }
 
+    /// An unpriced donor is budgeted as a full build. If that requires eviction, give up the
+    /// borrowed references while all their programs still have a cache owner.
+    // TODO(rusty-bends-overhaul): reclaim for a full build holds no donor pages on behalf of the build.
+    pub(super) fn target_for_build<D>(&self, donor: &mut Option<D>, built: Option<usize>, free: usize) -> usize {
+        let target = self.target_free(built);
+        if built.is_none() && free < target {
+            *donor = None;
+        }
+        target
+    }
+
     /// The free pages with which one more expert block leaves the decode reserve alone.
     pub(super) fn block_floor(&self) -> usize {
         self.one_moe + (POOL_PIN_DECODE_RESERVE_PAGES as usize).saturating_sub(self.decode_resident)
@@ -314,6 +325,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_full_build_releases_its_donor_before_reclaiming_another_user() {
+        // The oldest program alone can supply the missing pages if the donor lets it go.
+        let budget = PoolBudget {
+            prefill: 100, one_moe: 0, all_moe: 0, wide_resident: 0,
+            decode_resident: POOL_PIN_DECODE_RESERVE_PAGES as usize,
+        };
+        let mut cache = PreparedProgramCache::new(2);
+        let own = Arc::new(80usize);
+        let mut donor = Some(Arc::clone(&own));
+        cache.try_insert_miss(0, own, &[], |_| unreachable!()).unwrap();
+        cache.try_insert_miss(1, Arc::new(100), &[], |_| unreachable!()).unwrap();
+        let mut free = 20;
+        // Preserve sharing when a full build already fits or only the known scan pages are needed.
+        assert_eq!(budget.target_for_build(&mut donor, None, 100), 100);
+        assert_eq!(budget.target_for_build(&mut donor, Some(10), free), 10);
+        assert!(donor.is_some());
+        let target = budget.target_for_build(&mut donor, None, free);
+        let check = reclaim_prefill_only_for_pool_pin(
+            &mut cache, &SramFlightGuard::new(), &[], &mut free, |n| *n, target,
+            |n, block| *n += Arc::into_inner(block).unwrap_or_default(),
+        ).unwrap();
+        assert_eq!((check.evicted_prefill, free), (1, 100));
+        assert!(cache.contains(&1) && donor.is_none());
     }
 
     #[test]

@@ -418,6 +418,7 @@ pub(super) fn pack_draft_groups(
     spec: &NemoChonkSpec,
     model_dir: &Path,
     store: &SafetensorsStore,
+    threads: usize,
 ) -> Result<Option<groups::PackedGroups>, String> {
     let Some((_, groups_plan)) = &plan.draft_groups else { return Ok(None) };
     let start = Instant::now();
@@ -430,7 +431,7 @@ pub(super) fn pack_draft_groups(
         .tensor_bytes(&spec.output.name)
         .map_err(|e| format!("draft groups read '{}': {e}", spec.output.name))?
         .ok_or_else(|| format!("tensor '{}' has no mapped bytes", spec.output.name))?;
-    let packed = groups::pack(rows, groups_plan, &order)?;
+    let packed = groups::pack_with_threads(rows, groups_plan, &order, threads)?;
     write_stage_stderr_line(&format!(
         "[nemochonk] draft head: {} groups of output rows, {} of {} tiles, largest {} rows, {:.1} s beside the upload\n",
         groups_plan.shape.groups, packed.used_tiles, groups_plan.tiles, packed.largest, start.elapsed().as_secs_f32()
@@ -450,6 +451,7 @@ pub(super) fn upload_mtp_extras(
     store: &SafetensorsStore,
     packed_groups: Option<groups::PackedGroups>,
     mtp_scales_normal: Vec<[bool; 2]>,
+    threads: usize,
 ) -> Result<MtpUploadResult, String> {
     let mut draft_shortlist_ids = Vec::new();
     let mut draft_shortlist_is_identity = true;
@@ -469,12 +471,13 @@ pub(super) fn upload_mtp_extras(
             .tensor_bytes(&spec.output.name)
             .map_err(|e| format!("draft shortlist read '{}': {e}", spec.output.name))?
             .ok_or_else(|| format!("tensor '{}' has no mapped bytes", spec.output.name))?;
-        let packed = pack_shortlist_head_fp8(
+        let packed = pack_shortlist_head_fp8_with_threads(
             raw_out,
             full_vocab,
             spec.dim as usize,
             shortlist_v,
             &ordered_ids,
+            threads,
         )?;
         if raw_out.len() >= (1 << 20) {
             crate::safetensors::advise_dontneed(raw_out);
@@ -518,8 +521,28 @@ pub(super) fn upload_mtp_extras(
 /// Summary returned by [`upload_stage_weights`].
 #[derive(Clone, Debug)]
 pub struct StageUploadReport {
+    /// Aligned planned weight bytes for this stage (including any MTP extras).
     pub uploaded_bytes: u64,
+    /// Actual payload bytes transferred through `direct_load::Card` (`times.bytes`).
+    pub streamed_bytes: u64,
     pub elapsed_secs: f64,
+    /// Wall seconds inside the pinned streaming `direct_load::Card` upload (includes V2 MoE
+    /// scan/pack/assembly/DMA when `use_v2_fp8 == true`).
+    pub stream_secs: f64,
+    /// Seconds the owner DMA thread waited for producer/pack pieces during streaming.
+    pub pack_wait_secs: f64,
+    /// Seconds spent scanning MXFP4 experts for V2 living channels (`0.0` for BF16/MXFP4).
+    pub v2_scan_secs: f64,
+    /// Cumulative seconds spent in V2 FP8-143 expert packing (`0.0` for BF16/MXFP4); overlaps
+    /// pinned DMA when `--load-threads >= 2`.
+    pub v2_pack_secs: f64,
+    /// Seconds spent in V2 metadata/overflow serialization and (when expanded) `expand_kn`
+    /// (`0.0` for BF16/MXFP4; excludes pinned `Pool` memcpy closures).
+    pub v2_assemble_secs: f64,
+    /// Seconds spent uploading MTP extras (draft shortlist/grouped head/MTP metadata).
+    pub mtp_extras_secs: f64,
+    /// Seconds spent strictly in post-upload HBM readback verification.
+    pub verify_secs: f64,
     pub spot_checks_verified: usize,
     pub digest: u64,
     /// Upload-verified `[w1_all_normal, w2_all_normal]` UE8M0 scale flags per MoE trunk block.

@@ -49,6 +49,50 @@ use super::dspine::{cat_slot_cols, packed_rows, split_slot_cols, StepSlot};
 use super::SpecRuntime;
 use crate::tree::TreeShape;
 
+/// A fine-tune can retain the base model's MTP layer count while shipping only the
+/// target. Check the fusion, norms and attention common to both expert layouts.
+/// The packer still checks each tensor's shape and dtype.
+// TODO(rusty-bends-overhaul): an absent MTP fusion or layer cannot be used as a drafter.
+pub(crate) fn check_head(has: impl Fn(&str) -> bool) -> Result<(), String> {
+    for name in [
+        "mtp.fc.weight",
+        "mtp.pre_fc_norm_embedding.weight",
+        "mtp.pre_fc_norm_hidden.weight",
+        "mtp.norm.weight",
+        "mtp.layers.0.input_layernorm.weight",
+        "mtp.layers.0.post_attention_layernorm.weight",
+        "mtp.layers.0.self_attn.q_norm.weight",
+        "mtp.layers.0.self_attn.k_norm.weight",
+        "mtp.layers.0.self_attn.q_proj.weight",
+        "mtp.layers.0.self_attn.k_proj.weight",
+        "mtp.layers.0.self_attn.v_proj.weight",
+        "mtp.layers.0.self_attn.o_proj.weight",
+    ] {
+        if !has(name) {
+            return Err(format!("--spec mtp: the checkpoint has no MTP head tensor '{name}'"));
+        }
+    }
+    Ok(())
+}
+
+/// An index can rule out a head without opening shards. For a positive answer,
+/// verify the actual headers with the same reader as the load, without copying weights.
+// TODO(rusty-bends-overhaul): an index alone cannot establish that the MTP tensors are present.
+pub(crate) fn check_checkpoint(dir: &std::path::Path) -> Result<(), String> {
+    let index = dir.join("model.safetensors.index.json");
+    match std::fs::read(&index) {
+        Ok(bytes) => {
+            let root = crate::json::parse_json_bytes(&bytes).map_err(|e| e.to_string())?;
+            let map = root.get("weight_map").ok_or("missing safetensors weight_map")?;
+            check_head(|name| map.get(name).and_then(|v| v.as_str()).is_some())?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", index.display())),
+    }
+    let store = SafetensorsStore::open(dir).map_err(|e| format!("--spec mtp: {e}"))?;
+    check_head(|name| store.find(name).is_some())
+}
+
 /// Kernel ELFs the MTP passes need beyond the trunk's and the verify's.
 pub const MTP_ELFS: &[&str] = &[
     "GAUDIUM_APREPF_ELF",

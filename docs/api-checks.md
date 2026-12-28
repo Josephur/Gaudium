@@ -77,6 +77,12 @@ and too long requests, simultaneous requests, prompt reuse, the readouts on the 
 Each check proves an effect: a field that is dropped silently fails. Where a model has a drafter, the reply
 must equal the same request with `gaudium_method: "0"`.
 
+With several slots and a drafter, `--only "lanes show their drafts"` compares concurrent streams
+with previews off, on for alternate requests and on for every request against K=0. A draft that
+fades in full still counts as shown. The check accounts for each preview's solid and faded pieces,
+rejects previews sent to other requests and requires at least half the requests in the all-on group
+to show drafts. The scheduler can run the remaining requests without speculation.
+
 `--videos <folder>` adds a check with whole files: short H.264, HEVC and VP9 clips and a JPEG. Make the folder
 once, on any machine with `ffmpeg` (libx264, libx265, libvpx-vp9); no card is needed:
 

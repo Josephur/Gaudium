@@ -105,6 +105,7 @@ class Client:
         self.host, self.port, self.model, self.timeout = u.hostname, u.port or 80, model, timeout
         self.headers = {"Content-Type": "application/json", **({"Authorization": "Bearer " + key} if key else {})}
         self.methods, self.drafter, self.think_kw = [], False, {}
+        self.slots = 1
         self.seen = []      # methods of the running check
         # a model that always reasons: its lowest reasoning_effort, and the tokens an answer gets more for the reasoning
         self.effort, self.room = None, 0
@@ -971,16 +972,97 @@ def steering(c):
                                   "mode": orig.get("mode", "manual"), "alpha": float(orig.get("alpha", 0.0))})
 
 
+def preview_counts(r, *, lanes=False):
+    """Count visible pieces and those that became text. A fully rejected preview still settles."""
+    tried, accepted = r.timings.get("draft_n"), r.timings.get("draft_n_accepted")
+    need(type(tried) is int and type(accepted) is int and 0 <= accepted <= tried, "invalid draft counters")
+    pending = shown = kept = widths = 0
+    for event in r.events:
+        g = event.get("gaudium_ghost", {})
+        # A single chunk can settle the last preview and start the next one.
+        if "settle" in g:
+            solid, faded = g["settle"]["solid"], g["settle"]["faded"]
+            need(pending and type(solid) is int and type(faded) is int and min(solid, faded) >= 0
+                 and solid + faded == pending, "settlement differs from the preview")
+            kept += solid
+            pending = 0
+        if "draft" in g:
+            d = g["draft"]
+            need(not pending and isinstance(d["tokens"], list) and type(d["width"]) is int
+                 and 0 < len(d["tokens"]) <= d["width"] and all(isinstance(p, str) for p in d["tokens"]),
+                 "invalid or overlapping draft")
+            pending = len(d["tokens"])
+            shown += pending
+            widths += d["width"]
+    need(not pending, "unsettled draft")
+    need(widths <= tried and bool(shown) == bool(tried), f"showed {shown} pieces of {tried} attempts")
+    # A preview can stop at a special token. On a single stream the last accepted
+    # piece can count as the model's own token at the reply limit.
+    need(accepted - (tried - shown) <= kept <= accepted + (0 if lanes else 1),
+         f"{kept} of the drafts shown became text, the model took {accepted}")
+    if accepted:
+        need(kept >= (0.8 * accepted if lanes else 1), f"only {kept} of {accepted} accepted drafts shown")
+    return shown, kept
+
+
 @check("ghost drafts")
 def ghosts(c):
     r = c.chat(STORY, stream=True, gaudium_ghost=True)
-    seen = [e["gaudium_ghost"] for e in r.events if "gaudium_ghost" in e]
-    if not any("draft" in g for g in seen):
+    if not r.timings.get("draft_n") and not any("gaudium_ghost" in e for e in r.events):
         raise Missing("no chunk carries drafts" + ("" if c.drafter else " (no drafter loaded)"))
-    kept, right = sum(g["settle"]["solid"] for g in seen if "settle" in g), r.timings["draft_n_accepted"]
-    # (one more where a reply ends on a draft: engines count a step's tokens less the model's own)
-    need(0 < kept <= right + 1, f"{kept} of the drafts shown became text, the model took {right}")
+    preview_counts(r)
     need(r.ids == c.chat(STORY, stream=True).ids, "another reply than without the drafts shown")
+
+
+@check("lanes show their drafts")
+def lane_ghosts(c):
+    if c.slots < 2:
+        raise Inapplicable("one lane")
+    if not c.drafter or "0" not in c.methods:
+        raise Missing("need a drafter and K=0")
+    topics = ("a lighthouse", "a lost map", "two brothers", "a winter market",
+              "a clockmaker", "a river ferry", "an old bridge", "a night train")
+    languages = ("Python", "Rust", "Go")
+    prompts = [f"Write a short story about {topics[i % len(topics)]}." if i % 4 < 2 else
+               f"Write a function in {languages[i % len(languages)]} that merges overlapping intervals. Only the code."
+               for i in range(c.slots)]
+
+    def group(ask, **extra):
+        def run(i):
+            fields = {"gaudium_ghost": True} if ask(i) else {}
+            return c.chat(prompts[i], stream=True, max_tokens=160, cache_prompt=False, **fields, **extra)
+        with concurrent.futures.ThreadPoolExecutor(c.slots) as pool:
+            return list(pool.map(run, range(c.slots)))
+
+    group(lambda i: False)  # warm up before comparing the three ways to request previews
+    quiet = group(lambda i: False)
+    half = group(lambda i: i % 2 == 0)
+    every = group(lambda i: True)
+    # As in Client.k0, exclude the explicit reference from the automatic method report.
+    seen = list(c.seen)
+    try:
+        plain = group(lambda i: False, gaudium_method="0")
+    finally:
+        c.seen = seen
+    visible = 0
+    for i, (off, mixed, on, ref) in enumerate(zip(quiet, half, every, plain)):
+        need(ref.ids and off.ids == mixed.ids == on.ids == ref.ids, f"request {i} differs from K=0")
+        need(ref.g.get("method") == "0" and ref.timings["draft_n"] == ref.timings["draft_n_accepted"] == 0,
+             f"request {i} did not run at K=0")
+        for r in (off, ref, mixed) if i % 2 else (off, ref):
+            need(not any("gaudium_ghost" in e for e in r.events), f"request {i} got unsolicited drafts")
+        try:
+            if i % 2 == 0:
+                preview_counts(mixed, lanes=True)
+            shown, kept = preview_counts(on, lanes=True)
+        except Broken as exc:
+            raise Broken(f"request {i}: {exc}") from exc
+        accepted = on.timings["draft_n_accepted"]
+        visible += shown > 0
+        print(f"request {i}: {shown} shown, {kept} solid, {on.timings['draft_n']} tried, {accepted} accepted")
+    # The shared scheduler can choose plain steps for some requests.
+    need(2 * visible >= c.slots, f"only {visible}/{c.slots} requests showed drafts")
+    return f"{visible}/{c.slots} requests showed drafts"
 
 
 @check("token counters")
@@ -1152,6 +1234,7 @@ def main():
         methods = info.get("methods") or {}
         c.methods = info.get("selectable") or methods.get("selectable") or []
         c.drafter = any(m != "0" for m in c.methods)
+        c.slots = props.get("total_slots") or 1
         out.update(load_s=round(time.time() - t, 1), methods=c.methods, n_ctx=props["default_generation_settings"]["n_ctx"],
                    slots=props.get("total_slots"), modalities=props.get("modalities"), options_off=props.get("options_off"))
         print(json.dumps({k: v for k, v in out.items() if k != "rows"}), flush=True)

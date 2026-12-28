@@ -442,6 +442,30 @@ pub fn pack_shortlist_head_fp8(
     shortlist_vocab: usize,
     ordered_ids: &[i32],
 ) -> Result<PackedDraftShortlistHead, String> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16);
+    pack_shortlist_head_fp8_with_threads(
+        raw_bf16,
+        full_vocab,
+        dim,
+        shortlist_vocab,
+        ordered_ids,
+        threads,
+    )
+}
+
+/// Like [`pack_shortlist_head_fp8`], strictly bounded to at most `threads.clamp(1, 16)`
+/// simultaneous worker threads (`threads == 1` executes inline with zero spawned OS threads).
+pub fn pack_shortlist_head_fp8_with_threads(
+    raw_bf16: &[u8],
+    full_vocab: usize,
+    dim: usize,
+    shortlist_vocab: usize,
+    ordered_ids: &[i32],
+    threads: usize,
+) -> Result<PackedDraftShortlistHead, String> {
     let v_res = ordered_ids.len();
     if v_res == 0
         || !v_res.is_multiple_of(128)
@@ -473,47 +497,60 @@ pub fn pack_shortlist_head_fp8(
 
     let mut w_fp8 = vec![0u8; v_res * dim];
     let mut w_scale_bf16 = vec![0u16; v_res];
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 16);
+    let threads = threads.clamp(1, 16);
     let rows_per_chunk = v_res.div_ceil(threads);
     let row_bytes_in = dim * 2;
-
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for ((out_w, out_sc), id_chunk) in w_fp8
-            .chunks_mut(rows_per_chunk * dim)
-            .zip(w_scale_bf16.chunks_mut(rows_per_chunk))
-            .zip(ordered_ids.chunks(rows_per_chunk))
-        {
-            handles.push(scope.spawn(move || {
-                for (local_r, &tok_id) in id_chunk.iter().enumerate() {
-                    let src_off = (tok_id as usize) * row_bytes_in;
-                    let src_row = &raw_bf16[src_off..src_off + row_bytes_in];
-                    let mut amax = 0.0f32;
-                    for c in 0..dim {
-                        let bits = u16::from_le_bytes([src_row[2 * c], src_row[2 * c + 1]]);
-                        let v = bf16_to_f32(bits).abs();
-                        if v > amax {
-                            amax = v;
-                        }
-                    }
-                    let sc = pow2_ceil(weight_scale_quotient(amax).unwrap_or(MIN_WEIGHT_SCALE));
-                    let inv_sc = 1.0f32 / sc;
-                    out_sc[local_r] = f32_to_bf16_rne(sc);
-                    let dst_row = &mut out_w[local_r * dim..(local_r + 1) * dim];
-                    for c in 0..dim {
-                        let bits = u16::from_le_bytes([src_row[2 * c], src_row[2 * c + 1]]);
-                        dst_row[c] = f32_to_e4m3(bf16_to_f32(bits) * inv_sc);
-                    }
+    let pack_chunk = |out_w: &mut [u8], out_sc: &mut [u16], id_chunk: &[i32]| {
+        for (local_r, &tok_id) in id_chunk.iter().enumerate() {
+            let src_off = (tok_id as usize) * row_bytes_in;
+            let src_row = &raw_bf16[src_off..src_off + row_bytes_in];
+            let mut amax = 0.0f32;
+            for c in 0..dim {
+                let bits = u16::from_le_bytes([src_row[2 * c], src_row[2 * c + 1]]);
+                let v = bf16_to_f32(bits).abs();
+                if v > amax {
+                    amax = v;
                 }
-            }));
+            }
+            let sc = pow2_ceil(weight_scale_quotient(amax).unwrap_or(MIN_WEIGHT_SCALE));
+            let inv_sc = 1.0f32 / sc;
+            out_sc[local_r] = f32_to_bf16_rne(sc);
+            let dst_row = &mut out_w[local_r * dim..(local_r + 1) * dim];
+            for c in 0..dim {
+                let bits = u16::from_le_bytes([src_row[2 * c], src_row[2 * c + 1]]);
+                dst_row[c] = f32_to_e4m3(bf16_to_f32(bits) * inv_sc);
+            }
         }
-        for h in handles {
-            h.join().expect("draft shortlist FP8 packer thread panicked");
-        }
-    });
+    };
+
+    if threads == 1 || rows_per_chunk >= v_res {
+        pack_chunk(&mut w_fp8, &mut w_scale_bf16, ordered_ids);
+    } else {
+        std::thread::scope(|scope| -> Result<(), String> {
+            let mut chunks = w_fp8
+                .chunks_mut(rows_per_chunk * dim)
+                .zip(w_scale_bf16.chunks_mut(rows_per_chunk))
+                .zip(ordered_ids.chunks(rows_per_chunk));
+            let mine = chunks.next();
+            let mut handles = Vec::new();
+            for ((out_w, out_sc), id_chunk) in chunks {
+                handles.push(scope.spawn(move || pack_chunk(out_w, out_sc, id_chunk)));
+            }
+            if let Some(((out_w, out_sc), id_chunk)) = mine {
+                pack_chunk(out_w, out_sc, id_chunk);
+            }
+            let mut failed = false;
+            for h in handles {
+                if h.join().is_err() {
+                    failed = true;
+                }
+            }
+            if failed {
+                return Err("draft shortlist FP8 packer thread panicked".into());
+            }
+            Ok(())
+        })?;
+    }
 
     let is_identity = is_identity_prefix(ordered_ids);
     let mut vocab_map_interleaved = vec![0i32; v_res];
@@ -1763,5 +1800,14 @@ mod tests {
             }
         }
         assert_eq!(best_id, 407);
+        let p1 = pack_shortlist_head_fp8_with_threads(&raw_bf16, full_vocab, dim, 256, &ordered, 1).unwrap();
+        let p2 = pack_shortlist_head_fp8_with_threads(&raw_bf16, full_vocab, dim, 256, &ordered, 2).unwrap();
+        let p10 = pack_shortlist_head_fp8_with_threads(&raw_bf16, full_vocab, dim, 256, &ordered, 10).unwrap();
+        assert_eq!(p1.w_fp8, packed.w_fp8);
+        assert_eq!(p1.w_scale_bf16, packed.w_scale_bf16);
+        assert_eq!(p1.w_fp8, p2.w_fp8);
+        assert_eq!(p1.w_fp8, p10.w_fp8);
+        assert_eq!(p1.w_scale_bf16, p2.w_scale_bf16);
+        assert_eq!(p1.w_scale_bf16, p10.w_scale_bf16);
     }
 }

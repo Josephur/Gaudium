@@ -352,16 +352,19 @@ pub mod direct;
 #[path = "moe_rt.rs"]
 mod moe_rt;
 /// The weight store of a load: the checkpoint directory's safetensors, or a GGUF model's tensors
-/// under the checkpoint names (`gguf::qwen35::open_store`). A GGUF model asked to draft with an
-/// MTP head that it neither carries nor finds beside it (`verified::qgm_has_head`) is refused
-/// here, before any device time.
+/// under the checkpoint names (`gguf::qwen35::open_store`). Check an explicitly requested MTP
+/// head before any device time, including when the config still declares a removed head.
 pub(crate) fn open_weights(
     model: &std::path::Path,
     sc: Option<&spec::SpecConfig>,
     verbose: bool,
 ) -> Result<SafetensorsStore, String> {
     if !crate::gguf::looks_like_gguf(model) {
-        return SafetensorsStore::open(model).map_err(|e| format!("open safetensors: {e}"));
+        let store = SafetensorsStore::open(model).map_err(|e| format!("open safetensors: {e}"))?;
+        if sc.is_some_and(|sc| matches!(sc.method, spec::SpecMethod::Mtp { .. })) {
+            spec::mtp::check_head(|name| store.find(name).is_some())?;
+        }
+        return Ok(store);
     }
     let g = crate::gguf::Gguf::open(model).map_err(|e| format!("open GGUF: {e}"))?;
     if crate::gguf::qwen3::is_family(&g) {

@@ -1,7 +1,7 @@
 //! Props, templates, routing, MCP proxy, TLS/HTTPS/HSTS, and X-Ray HTTP route tests.
 
 #[cfg(test)]
-mod cases {
+pub(super) mod cases {
     use super::super::*;
 
     #[test]
@@ -651,7 +651,10 @@ mod cases {
 
     #[test]
     fn prefix_reuse_is_reported_to_the_client() {
-        let h = harness();
+        check_prefix_reporting(harness());
+    }
+
+    pub(in crate::server::http_tests) fn check_prefix_reporting(h: Harness) {
         let u = |v: &JsonValue, path: &[&str]| at(v, path).as_u64().unwrap();
         // a first request has nothing to take over
         h.script("First.");

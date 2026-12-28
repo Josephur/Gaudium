@@ -351,15 +351,15 @@ pub(crate) fn enqueue_mxfp4_pool<'env>(
     Ok(all_normal)
 }
 
-pub(crate) fn enqueue_moe_block_weights<'env>(
+pub(super) fn enqueue_moe_dense_weights<'b, 'env>(
     pool: &direct_load::Pool<'_, 'env>,
     base: Span,
     plan: &MoeWeightsPlan,
-    block: &BlockSpec,
+    block: &'b BlockSpec,
     store: &'env SafetensorsStore,
     packed: bool,
     raw: [bool;2],
-) -> Result<[Arc<std::sync::atomic::AtomicBool>; 2], String> {
+) -> Result<&'b MoeBlockTensors, String> {
     let Some(FfnSpec::ShortcutMoe(moe)) = &block.ffn else {
         return Err(format!("block {} is not a ShortcutMoe block", block.block_idx));
     };
@@ -405,6 +405,19 @@ pub(crate) fn enqueue_moe_block_weights<'env>(
         }
     }
 
+    Ok(moe)
+}
+
+pub(crate) fn enqueue_moe_block_weights<'env>(
+    pool: &direct_load::Pool<'_, 'env>,
+    base: Span,
+    plan: &MoeWeightsPlan,
+    block: &BlockSpec,
+    store: &'env SafetensorsStore,
+    packed: bool,
+    raw: [bool;2],
+) -> Result<[Arc<std::sync::atomic::AtomicBool>; 2], String> {
+    let moe = enqueue_moe_dense_weights(pool, base, plan, block, store, packed, raw)?;
     let w1_norm = enqueue_mxfp4_pool(
         pool,
         base,
@@ -758,4 +771,3 @@ pub fn upload_head_weights(
         }
     }
 }
-

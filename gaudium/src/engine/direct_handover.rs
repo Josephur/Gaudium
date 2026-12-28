@@ -9,9 +9,9 @@
 //! kept by that share, over the requests of a load: a request starts with what the ones before it taught, and
 //! a text that changes finds the right record by itself. The first request starts from a guess, by the
 //! widths of the drafters alone. The step times are those of late, by drafter and
-//! width ([`G4Widths`]). The drafter that is not in use gets a step now and then: the more it is expected to
+//! width ([`DraftWidths`]). The drafter that is not in use gets a step now and then: the more it is expected to
 //! lose, the later.
-use super::gemma4::spec::G4Widths;
+use super::shared::spec::width::DraftWidths;
 
 /// The kinds of text, by the share of wrong drafts: below [`EASY`] is in the first, above [`HARD`] in the last,
 /// the others lie between them in equal ratios.
@@ -39,7 +39,7 @@ const LEAST: f64 = 0.1;
 /// tokens and steps.
 #[derive(Clone, Debug)]
 struct Arm {
-    policy: G4Widths,
+    policy: DraftWidths,
     brought: [(f64, f64); KINDS],
 }
 
@@ -66,7 +66,7 @@ impl Handover {
     /// (at least one drafter, each with at least one width).
     pub(super) fn new(drafters: &[(&[u64], bool)]) -> Self {
         let brought = |w: &[u64], block| std::array::from_fn(|at| (GUESS * guess(at, w.iter().copied().max().unwrap_or(0), block), GUESS));
-        let arms = drafters.iter().map(|&(w, block)| Arm { policy: G4Widths::new(w), brought: brought(w, block) }).collect();
+        let arms = drafters.iter().map(|&(w, block)| Arm { policy: DraftWidths::new(w), brought: brought(w, block) }).collect();
         Self { arms, wrong: START.0, seen: START.1, waited: vec![[0; KINDS]; drafters.len()] }
     }
 

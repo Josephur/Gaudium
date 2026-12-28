@@ -6,7 +6,7 @@ use crate::engine::nemochonk::sparse::{
 };
 use crate::engine::nemochonk::cards::stage_loader::StageFormats;
 use crate::engine::nemochonk::cards::placement::{
-    arena_budget, direct_request, vision_weights, BlockWorkspace,
+    arena_budget, plan_direct, vision_weights, BlockWorkspace,
 };
 use crate::engine::nemochonk::runtime::engine::{lookup_max_from_env, validate_lookup_rows};
 
@@ -175,7 +175,7 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
         let include_mtp = open.has_drafter || (open.world_size > 1 && spec.mtp.is_some());
         let formats = StageFormats::resolve(&spec, settings.vars())?;
         let spec = spec.with_scan(&formats, false)?;
-        let req = direct_request(
+        let placement = plan_direct(
             &spec,
             SpecPlacementOpts {
                 state: state_opts,
@@ -188,11 +188,11 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
                 border_buffers: 2,
             },
             budgets,
+            workspace,
             open.vision_max_patches,
             &formats,
             PrefillOptions::from_env()?.tiles,
         )?;
-        let placement = compact::place(&spec, &req, state_opts, &formats, workspace)?;
         if let Some(p) = &plan {
             insight::LayerShare::validate_split(p, &placement)?;
         }
@@ -217,7 +217,7 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
         let arena = StageArenaPlan::plan_with_formats(
             &spec,
             &placement,
-            &arena_budget(stage, req.vision.weights)?,
+            &arena_budget(stage, vision_weights(&spec, open.has_vision, open.vision_max_patches)?)?,
             state_opts,
             open.tile_rows,
             gdp_state_slots,
@@ -451,7 +451,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let vision_max_patches = launch.vision_max_patches;
     let formats = StageFormats::resolve(spec, launch.settings.vars())?;
     let raw_join = std::env::var_os(BF16_JOIN_ENV);
-    let joined = parse_bf16_join(raw_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), formats.v2_experts)?;
+    let joined = formats.bf16_join(raw_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), false, launch.include_mtp)?;
     let raw_order = std::env::var_os(STAGE_ORDER_ENV);
     StageOrder::resolve(raw_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), joined, &formats)?;
     crate::engine::nemochonk::cards::lossless::authenticate(&formats, &launch.kernels_dir)?;

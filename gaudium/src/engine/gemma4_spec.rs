@@ -40,7 +40,7 @@
 use super::*;
 use crate::engine::shared::spec::{SpecConfig, SpecMethod, SpecStats, SPEC_MAX_ROWS};
 use crate::synapse::ops::GatherParams;
-use crate::tree::{choose_shape, make_shape, TreeCost, TreeShape, TreeStats};
+pub use crate::engine::shared::spec::width::DraftWidths as G4Widths;
 use std::path::{Path, PathBuf};
 
 #[path = "gemma4_dflash.rs"]
@@ -1684,93 +1684,6 @@ pub(crate) fn pack_assist_weight(
 /// The draft counts of an assistant that drafts alone on one lane. Code, lists and arithmetic are worth more
 /// than four, prose fewer.
 pub const ASSISTANT_ALONE: [u64; 2] = [6, 3];
-
-/// Picks the number of drafts a step makes for the step after it, from the measured acceptance
-/// per draft position and the measured launch time of each width (`crate::tree`: expected tokens
-/// per millisecond; a width is launched [`G4Widths::MIN_TIMED`] times before its time is used).
-#[derive(Debug, Clone)]
-pub struct G4Widths {
-    shapes: Vec<TreeShape>,
-    keys: Vec<String>,
-    stats: TreeStats,
-    cost: TreeCost,
-}
-
-impl G4Widths {
-    pub const MIN_TIMED: usize = 3;
-
-    /// `ks`: the candidate draft counts, widest first.
-    pub fn new(ks: &[u64]) -> Self {
-        let kmax = ks.first().copied().unwrap_or(1) as usize;
-        Self {
-            keys: ks.iter().map(|k| format!("chain{k}")).collect(),
-            shapes: ks
-                .iter()
-                .map(|&k| make_shape(k as usize, &[], &format!("chain{k}")))
-                .collect(),
-            stats: TreeStats::new(kmax, 1),
-            cost: TreeCost::default(),
-        }
-    }
-
-    /// For another text: what the widths cost stays, what was accepted does not.
-    pub fn again(&self) -> Self {
-        Self { cost: self.cost.clone(), ..self.anew() }
-    }
-
-    /// For another text at another place: only the widths stay.
-    pub fn anew(&self) -> Self {
-        Self::new(&self.shapes.iter().map(|s| s.spine() as u64).collect::<Vec<_>>())
-    }
-
-    /// The milliseconds of a step of `k` drafts, once they count.
-    pub fn time(&self, k: u64) -> Option<f64> {
-        let i = self.shapes.iter().position(|s| s.spine() as u64 == k)?;
-        self.cost.measured.get(&self.keys[i]).filter(|m| m.1 >= Self::MIN_TIMED).map(|m| m.0)
-    }
-
-    fn timed(&self, i: usize) -> usize {
-        self.cost.measured.get(&self.keys[i]).map_or(0, |m| m.1)
-    }
-
-    /// The largest draft count.
-    pub fn widest(&self) -> u64 {
-        self.shapes[0].spine() as u64
-    }
-
-    /// The draft count to make next.
-    pub fn choose(&self) -> u64 {
-        if self.shapes.len() == 1 {
-            return self.shapes[0].spine() as u64;
-        }
-        if let Some(i) = (0..self.shapes.len()).find(|&i| self.timed(i) < Self::MIN_TIMED) {
-            return self.shapes[i].spine() as u64;
-        }
-        let keys: Vec<&str> = self.keys.iter().map(String::as_str).collect();
-        choose_shape(&self.stats, &self.shapes, &self.cost, None, &keys)
-            .map_or(self.shapes[0].spine() as u64, |c| {
-                self.shapes[c].spine() as u64
-            })
-    }
-
-    /// A step verified `k` drafts and accepted the first `accepted`. `ms`: its launch time when
-    /// the step also drafted `k` tokens (a width's own steady-state cost), else `None`.
-    pub fn observe(&mut self, k: u64, accepted: usize, ms: Option<f64>) {
-        if k == 0 {
-            return;
-        }
-        let shape = match self.shapes.iter().position(|s| s.spine() as u64 == k) {
-            Some(i) => {
-                if let Some(ms) = ms {
-                    self.cost.observe(&self.keys[i], ms);
-                }
-                self.shapes[i].clone()
-            }
-            None => make_shape(k as usize, &[], "chain"),
-        };
-        self.stats.observe(&shape, accepted, accepted);
-    }
-}
 
 // ============================================================================
 // Runtime

@@ -415,6 +415,22 @@ impl Checkpoints {
     }
 }
 
+// TODO(rusty-bends-overhaul): upload uses the validated snapshot and the planned BF16 blocks.
+pub(super) fn upload_scales(
+    cfg: &crate::engine::EngineConfig, model: &ModelSpec,
+) -> std::result::Result<BTreeMap<String, crate::fp8::ActScale>, String> {
+    use crate::engine::fp8_pack::{act_path_of, q3_scales};
+    if !model.fp8_weights {
+        return Ok(BTreeMap::new());
+    }
+    let path = act_path_of(cfg);
+    let (act, kept) = q3_scales(&path, &cfg.model_dir, &super::emitted(model))?;
+    if kept != model.bf16_sites {
+        return Err(format!("{} changed its BF16 sites after planning", path.display()));
+    }
+    Ok(act)
+}
+
 pub(super) struct Weights<'a> {
     pub live: &'a crate::live_report::LiveReporter,
     pub files: Checkpoints,
@@ -422,7 +438,7 @@ pub(super) struct Weights<'a> {
     pub draft: Option<&'a Drafter>,
     /// The drafter's activation table, where one was named.
     pub draft_act: Option<&'a Path>,
-    pub act: &'a Path,
+    pub act: BTreeMap<String, crate::fp8::ActScale>,
     pub quant: Option<&'a Path>,
     pub cache: Option<&'a Path>,
     /// The positions of the load, and its context.
@@ -579,12 +595,7 @@ impl Weights<'_> {
             (None, None) => {}
             _ => return Err("the drafter's files are not those of the load".into()),
         }
-        let scales = if spec.fp8_weights {
-            crate::fp8::load_act_sites(self.act)?.0
-        } else {
-            BTreeMap::new()
-        };
-        let ext = ExtPacker::new(&store, spec, scales, self.quant.map(Path::to_path_buf)).with_fp8_experts();
+        let ext = ExtPacker::new(&store, spec, self.act, self.quant.map(Path::to_path_buf)).with_fp8_experts();
         let mut packer = WeightPacker::new(&store, spec);
         packer.ext = Some(&ext);
         // FP8 K/V: the keys and queries take their scales from the layer's norm weights. The

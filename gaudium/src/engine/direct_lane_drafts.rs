@@ -2,7 +2,7 @@
 //! the card reads before such a step, and what each lane read and chose in it. The loop that calls it is
 //! [`super::direct_lanes`]; the programs, their buffers and the drafter are the family's.
 use super::direct_lanes::{LanePace, Verified};
-use super::gemma4::spec::G4Widths;
+use super::shared::spec::width::DraftWidths;
 use super::qwen3::prefix_cache::{shared_rows, ImageId};
 
 /// What a word of the card has to itself, so that kernels that write others leave it alone.
@@ -14,7 +14,7 @@ type Told<T> = std::result::Result<T, &'static str>;
 #[derive(Default)]
 pub(super) struct Drafting {
     /// How many tokens its next step drafts (`None`: its request drafts none).
-    policy: Option<G4Widths>,
+    policy: Option<DraftWidths>,
     /// The row the drafter goes on from, among the lanes' states (of a drafter that starts from one).
     pub(super) state: u32,
     /// The drafts of its last step and the milliseconds that took.
@@ -24,7 +24,7 @@ pub(super) struct Drafting {
 impl Drafting {
     /// Of a request that drafts with one of `widths`, widest first (none: it does not).
     pub(super) fn of(widths: &[u64]) -> Self {
-        Self { policy: (!widths.is_empty()).then(|| G4Widths::new(widths)), ..Self::default() }
+        Self { policy: (!widths.is_empty()).then(|| DraftWidths::new(widths)), ..Self::default() }
     }
 
     pub(super) fn drafts(&self) -> bool {

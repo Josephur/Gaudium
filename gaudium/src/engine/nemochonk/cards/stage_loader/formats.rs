@@ -2,7 +2,7 @@
 //! card is opened.
 //!
 //! The parent's placement, every card worker's arena plan, the upload and the programs of a stage all
-//! read the one [`StageFormats`] of the load. BF16 is what a load runs unless it is asked otherwise.
+//! read the one [`StageFormats`] of the load. An automatic reports load resolves these settings before planning.
 
 use crate::engine::draft_shortlist::{
     draft_shortlist_config, DraftShortlistConfig, DRAFT_SHORTLIST_ENV, DRAFT_SHORTLIST_FULL_FP8_ENV,
@@ -27,6 +27,7 @@ pub const FULL_FP8_ENV: &str = "GAUDIUM_NEMO_FULL_FP8";
 /// `0` or `1`: the routed experts as V2 FP8-143 rows. Without it [`FP8_MODE_ENV`] and
 /// [`FULL_FP8_ENV`] decide.
 pub const MOE_V2_ENV: &str = "GAUDIUM_NEMO_MOE_V2";
+pub(crate) const BF16_JOIN_ENV: &str = "GAUDIUM_NEMO_BF16_JOIN";
 /// `bf16` or `fp8`: the dense feed-forward blocks and the shared expert of each expert block.
 /// Without it FP8 under [`FULL_FP8_ENV`] and BF16 otherwise, also in the FP8 mode.
 pub const DENSE_ENV: &str = "GAUDIUM_NEMO_DENSE";
@@ -499,6 +500,10 @@ impl StageFormats {
         if !spec.mtp_weights.as_ref().is_some_and(|w| !w.layers.is_empty()) {
             return Err("the checkpoint has no weights of drafter layers".into());
         }
+        Self::check_v2_geometry(spec)
+    }
+
+    fn check_v2_geometry(spec: &NemoChonkSpec) -> Result<(), String> {
         let moe = &spec.moe;
         let sizes = [moe.expert_latent_dim, moe.expert_hidden_dim, moe.num_experts, moe.num_experts_per_tok];
         let [lat, exp, e, k] = sizes.map(|v| u32::try_from(v).ok());
@@ -528,6 +533,88 @@ impl StageFormats {
     /// blocks with the shared experts are FP8, and the routed experts are.
     pub const fn spec_flags(&self) -> (bool, bool) {
         (matches!(self.dense, DensePrecision::Fp8), self.v2_experts)
+    }
+
+    /// The measured layouts use native routed experts. The same geometry check as the
+    /// drafter keeps other dimensions on their original path.
+    pub(crate) fn native_layout(spec: &NemoChonkSpec, cards: usize, lanes: u64) -> bool {
+        cards == 1 && lanes == 1
+            && spec.blocks.iter().any(|b| matches!(b.ffn, Some(FfnSpec::ShortcutMoe(_))))
+            && Self::check_v2_geometry(spec).is_ok()
+    }
+
+    /// The joined four-row verifier can disagree with the single-row target.
+    // TODO(rusty-bends-overhaul): no load able to speculate may use joined BF16 verification.
+    pub(crate) fn bf16_join(self, requested: Option<&str>, automatic: bool, drafts: bool) -> Result<bool, String> {
+        match requested {
+            Some("1") if drafts => Err(format!(
+                "{BF16_JOIN_ENV}=1 is incompatible with a drafter because joined BF16 verification can change tokens. Disable the drafter or set {BF16_JOIN_ENV}=0"
+            )),
+            Some("1") if self.v2_experts => Err(format!("{BF16_JOIN_ENV}=1 requires file experts ({MOE_V2_ENV}=0)")),
+            Some("1") => Ok(true),
+            Some("0") => Ok(false),
+            None => Ok(automatic && !drafts && self.exact_weights() && !self.lbf16_trunk),
+            Some(other) => Err(format!("{BF16_JOIN_ENV} is 0 or 1, not {other:?}")),
+        }
+    }
+
+    /// Resolve an automatic load before placement. Set the experts alone, so the existing
+    /// metadata reservation covers both representations and no second readout is allocated.
+    // TODO(rusty-bends-overhaul): only a native reports load without an explicit target format may change arithmetic.
+    pub(crate) fn for_layout(
+        spec: &NemoChonkSpec,
+        precision: WeightPrecision,
+        mut settings: FormatSettings,
+        cards: usize,
+        lanes: u64,
+        reports: bool,
+        join_requested: bool,
+    ) -> Result<(Self, FormatSettings), String> {
+        if precision == WeightPrecision::Auto && reports && !join_requested
+            && Self::native_layout(spec, cards, lanes)
+            && settings == (FormatSettings {
+                draft_head: settings.draft_head.clone(),
+                draft_full_fp8: settings.draft_full_fp8.clone(),
+                ..FormatSettings::default()
+            })
+        {
+            settings.moe_v2 = Some("1".into());
+        }
+        Self::of_load(spec, precision, settings)
+    }
+
+    /// A single stage shares the target's BF16 head unless a second readout fits. Place the
+    /// entire load, including any tower and side readers, before sending a head to the workers.
+    // TODO(rusty-bends-overhaul): a requested head is never substituted and an automatic head never reduces context.
+    pub(crate) fn place_with_draft<T>(
+        self,
+        spec: &NemoChonkSpec,
+        settings: FormatSettings,
+        single_mtp: bool,
+        log_fallback: bool,
+        mut place: impl FnMut(&Self) -> Result<T, String>,
+    ) -> Result<(T, Self, FormatSettings), String> {
+        let implicit = single_mtp && self.precision() == Some(WeightPrecision::HybridMoeFp8)
+            && self.draft_head == DraftShortlistConfig::disabled()
+            && settings.draft_head.is_none() && settings.draft_full_fp8.is_none();
+        if implicit {
+            let mut faster = settings.clone();
+            faster.draft_head = Some("full-fp8".into());
+            let attempt = Self::resolve(spec, faster.vars()).and_then(|formats| {
+                place(&formats).map(|plan| (plan, formats, faster))
+            });
+            match attempt {
+                Ok(planned) => return Ok(planned),
+                Err(reason) => {
+                    let plan = place(&self)?;
+                    if log_fallback {
+                        eprintln!("[nemochonk] keeping the shared BF16 draft head to preserve context ({reason})");
+                    }
+                    return Ok((plan, self, settings));
+                }
+            }
+        }
+        Ok((place(&self)?, self, settings))
     }
 
     /// The formats of a load that `--precision` and `settings` ask for, with the settings every
@@ -661,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn a_load_without_settings_is_bf16_and_the_fp8_mode_moves_experts_and_draft_head_only() {
+    fn raw_settings_resolve_literally_and_fp8_mode_moves_experts_and_draft_head_only() {
         for spec in [nano_spec_for_tests(), flash_spec_for_tests()] {
             let vocab = spec.vocab_size as usize;
             assert_eq!(StageFormats::resolve(&spec, FormatVars::default()).unwrap(), StageFormats::BF16);
@@ -684,6 +771,48 @@ mod tests {
             let experts = StageFormats::resolve(&spec, vars(None, Some("1"), None, None)).unwrap();
             assert_eq!(experts, StageFormats { v2_experts: true, ..StageFormats::BF16 });
         }
+    }
+
+    #[test]
+    fn joined_bf16_is_only_automatic_without_a_drafter() {
+        let exact = StageFormats::BF16;
+        assert!(exact.bf16_join(None, true, false).unwrap());
+        assert!(!exact.bf16_join(None, false, false).unwrap());
+        assert!(!exact.bf16_join(None, true, true).unwrap());
+        assert!(!exact.bf16_join(Some("0"), true, false).unwrap());
+        assert!(exact.bf16_join(Some("1"), false, true).unwrap_err().contains("drafter"));
+        assert!(!StageFormats { v2_experts: true, ..exact }.bf16_join(None, true, false).unwrap());
+    }
+
+    #[test]
+    fn automatic_reports_experts_are_resolved_before_placement_and_sent_to_workers() {
+        use WeightPrecision::{Auto, Bf16};
+        let flash = flash_spec_for_tests();
+        assert_eq!(StageFormats::for_layout(&flash, Auto, FormatSettings::default(), 4, 1, true, false).unwrap().0, StageFormats::BF16);
+        let spec = nano_spec_for_tests();
+        let cards = 1;
+        let load = |p, settings, cards, lanes, reports, join| {
+            StageFormats::for_layout(&spec, p, settings, cards, lanes, reports, join).unwrap()
+        };
+        let none = FormatSettings::default;
+        let (formats, settings) = load(Auto, none(), cards, 1, true, false);
+        assert_eq!(formats, StageFormats { v2_experts: true, ..StageFormats::BF16 });
+        let sent = FormatSettings::from_fields(settings.fields().map(String::from));
+        assert_eq!(StageFormats::resolve(&spec, sent.vars()).unwrap(), formats);
+        for (f, _) in [
+            load(Bf16, none(), cards, 1, true, false),
+            load(Auto, none(), cards, 1, false, false),
+            load(Auto, none(), cards, 1, true, true),
+            load(Auto, none(), cards, 2, true, false),
+            load(Auto, none(), 2, 1, true, false),
+            load(Auto, FormatSettings { moe_v2: Some("0".into()), ..none() }, cards, 1, true, false),
+            load(Auto, FormatSettings { fp8: Some("0".into()), ..none() }, cards, 1, true, false),
+        ] {
+            assert_eq!(f, StageFormats::BF16);
+        }
+        let mut invalid = spec.clone();
+        invalid.moe.expert_hidden_dim = u64::MAX;
+        assert!(!StageFormats::native_layout(&invalid, cards, 1));
     }
 
     #[test]

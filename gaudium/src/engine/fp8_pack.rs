@@ -291,6 +291,27 @@ enum Layout<'a> {
     Blocks { srcs: Vec<Src<'a>> },
 }
 
+/// Use the very same block boundaries and scale tensor as the matrix packer. In particular,
+/// a partial final block does not shrink all preceding blocks.
+// TODO(rusty-bends-overhaul): every value in a KV bound uses the scale of its checkpoint block.
+pub(crate) fn fp8_value_bounds(
+    store: &SafetensorsStore,
+    name: &str,
+    input_norm: &[f32],
+    heads: u64,
+    width: u64,
+) -> Result<Vec<f32>, String> {
+    let rows = heads.checked_mul(width).ok_or("V projection row count overflow")?;
+    let src = Src::of(store, name, None, rows, input_norm.len() as u64)?;
+    let scales = src.scale.ok_or_else(|| format!("expected FP8 scales for '{name}'"))?;
+    let [br, bc] = scales.of;
+    let count = scales.data.len() / if scales.f32 { 4 } else { 2 };
+    let values: Vec<_> = (0..count).map(|i| scales.at(i)).collect();
+    crate::engine::qwen3::kv8::analytical_v_bounds_block_fp8(
+        input_norm, src.data, &values, heads, width, br, bc,
+    )
+}
+
 struct MatPlan<'a> {
     n: usize,
     k: usize,
@@ -492,7 +513,11 @@ pub(crate) fn layer_act(act: &BTreeMap<String, ActScale>, l: usize) -> Result<[i
 /// Loads a calibration table and checks that it is this model's: exactly the sites
 /// `L<l>_{h, core, h2, m}` of its layers must be present.
 pub fn load_act_table(path: &Path, spec: &ModelSpec) -> Result<BTreeMap<String, ActScale>, String> {
-    match load_act_table_kept(path, spec)? {
+    without_kept(path, load_act_table_kept(path, spec)?)
+}
+
+fn without_kept(path: &Path, table: ActSites) -> Result<BTreeMap<String, ActScale>, String> {
+    match table {
         (act, kept) if kept.is_empty() => Ok(act),
         (_, kept) => Err(format!(
             "{} keeps the matrices of {kept:?} in BF16, which this engine cannot do",
@@ -504,7 +529,57 @@ pub fn load_act_table(path: &Path, spec: &ModelSpec) -> Result<BTreeMap<String, 
 /// [`load_act_table`] for an engine that can keep matrices in BF16: the table and the sites it
 /// keeps, a feed-forward block by its `h2` (`ModelSpec::bf16_sites`).
 pub fn load_act_table_kept(path: &Path, spec: &ModelSpec) -> Result<(BTreeMap<String, ActScale>, BTreeSet<String>), String> {
-    let (act, sites) = load_act_sites(path).map_err(|e| {
+    checked_table(path, spec, load_act_sites(path))
+}
+
+type ActSites = (BTreeMap<String, ActScale>, BTreeSet<String>);
+const Q3_SOURCE: &str = "# qwen3-direct-source";
+
+/// The checkpoint and cast layout at the start of a Direct Qwen3 calibration.
+#[derive(PartialEq)]
+pub struct Q3Source(String);
+
+impl Q3Source {
+    /// Bump the layout version if the cast sites or their scale convention change.
+    pub fn of(dir: &Path) -> std::io::Result<Self> {
+        let mut h = crate::synapse::recipe_cache::Sha256::new();
+        h.update_str("qwen3-direct-bf16-to-fp8-sites-v1");
+        crate::checkpoint_id::hash_checkpoint(&mut h, dir)?;
+        Ok(Self(h.finalize_hex()))
+    }
+
+    /// Never label measurements made before a checkpoint replacement with its new identity.
+    pub fn store(
+        &self, dir: &Path, path: &Path, scales: &BTreeMap<String, ActScale>, kept: &BTreeSet<String>, framing: &str,
+    ) -> std::io::Result<()> {
+        if *self != Self::of(dir)? {
+            return Err(std::io::Error::other("checkpoint changed during FP8 calibration"));
+        }
+        let header = format!("{Q3_SOURCE} {}\n", self.0);
+        crate::fp8::store_act_scales_with_header(path, scales, kept, framing, &header)
+    }
+}
+
+/// Read the original site names for calibration comparisons. Older, untagged tables remain usable.
+// TODO(rusty-bends-overhaul): tagged scales belong to the checkpoint and cast layout being loaded.
+pub fn read_q3_sites(path: &Path, dir: &Path) -> std::io::Result<ActSites> {
+    crate::fp8::read_act_sites(path, |text| {
+        let mut tags = text.lines().filter_map(|line| line.trim().strip_prefix(Q3_SOURCE));
+        if let Some(source) = tags.next() {
+            if tags.next().is_some() || source.strip_prefix(' ') != Some(Q3Source::of(dir)?.0.as_str()) {
+                return Err(std::io::Error::other("activation table belongs to a different checkpoint or layout, or has an invalid source header"));
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn q3_scales(path: &Path, dir: &Path, spec: &ModelSpec) -> Result<ActSites, String> {
+    checked_table(path, spec, read_q3_sites(path, dir))
+}
+
+fn checked_table(path: &Path, spec: &ModelSpec, table: std::io::Result<ActSites>) -> Result<ActSites, String> {
+    let (act, sites) = table.map_err(|e| {
         format!(
             "FP8 weights need this model's activation-scale table: cannot read {} ({e}). \
              Create it with `gaudium --fp8-calibrate` (a BF16-graph prefill pass over a few prompts).",
@@ -1601,7 +1676,7 @@ pub(crate) fn resolve_precision(
         return Ok(BTreeMap::new());
     }
     let path = act_path_of(cfg);
-    let act = load_act_table(&path, spec)?;
+    let act = without_kept(&path, q3_scales(&path, &cfg.model_dir, spec)?)?;
     if cfg.verbose {
         eprintln!(
             "[gaudium] precision: FP8 weights per output channel{}, {} activation sites from {}",
@@ -2595,6 +2670,12 @@ mod tests {
         for (name, of) in [("block", [128, 128]), ("inv", [128, 128]), ("row", [1, cols])] {
             let full = format!("{name}.weight");
             check_matrices(&store, [(full.clone(), size)]).unwrap();
+            let norm = vec![1.0; cols];
+            let expected = crate::engine::qwen3::kv8::analytical_v_bounds_block_fp8(
+                &norm, &codes, &scale[..rows.div_ceil(of[0]) * cols.div_ceil(of[1])],
+                2, 100, of[0], of[1],
+            ).unwrap();
+            assert_eq!(fp8_value_bounds(&store, &full, &norm, 2, 100).unwrap(), expected);
             let made = matrix_bf16(&store, &full, size).unwrap();
             assert!(matches!(made, Cow::Owned(_)));
             for (i, &v) in made.as_chunks::<2>().0.iter().enumerate() {

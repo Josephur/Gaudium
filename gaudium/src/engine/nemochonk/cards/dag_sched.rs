@@ -52,6 +52,31 @@ impl Schedule {
         Self::parse(std::env::var_os(ENV).as_deref())
     }
 
+    /// Apply the measured cached writing schedule only to stages with the same arithmetic.
+    /// Chaining is optional and must fit the arena admitted by placement.
+    // TODO(rusty-bends-overhaul): the default never chains without an admitted workspace or replaces a requested schedule.
+    pub(super) fn automatic(
+        spec: &crate::engine::nemochonk::spec::NemoChonkSpec,
+        arena: &super::stage_loader::StageArenaPlan,
+        enabled: bool,
+        allow_chain: bool,
+    ) -> Self {
+        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::engine::nemochonk::spec::KvCacheFormat;
+        if !enabled || arena.formats.precision() != Some(WeightPrecision::HybridMoeFp8)
+            || arena.lane_state.kv_format != KvCacheFormat::Bf16
+        {
+            return Self::Default;
+        }
+        if allow_chain {
+            match super::placement::check_chain_scratch(spec, arena) {
+                Ok(()) => return Self::ChainPolishBurst,
+                Err(reason) => eprintln!("[nemochonk] keeping separate prefill chunks to retain the requested context ({reason})"),
+            }
+        }
+        Self::PolishBurst
+    }
+
     pub(super) fn chains(self) -> bool {
         matches!(
             self,

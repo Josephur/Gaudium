@@ -1774,6 +1774,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         _ => None,
     };
     let files = Checkpoints::open(&cfg.model_dir, draft, &load.model, cfg.verbose)?;
+    let act = super::stream::upload_scales(cfg, &load.model)?;
     let first_special = crate::tokenizer::tiktoken::first_added_token(&cfg.model_dir).unwrap_or(layout.vocab());
     let mut encoder = match (&load.vision, &tower) {
         (Some(vs), None) => Some(Encoder::Host(Box::new(HostVision::load(
@@ -2405,14 +2406,13 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             relay: None,
         };
         runner.verify()?;
-        let act = fp8_pack::act_path_of(cfg);
         live.set_phase("loading", format!("uploading Direct {source} weights"));
         Weights {
             live: &live,
             files,
             draft: draft.map(|(_, block)| block),
             draft_act: cfg.step.draft_fp8_act.as_deref(),
-            act: &act,
+            act,
             quant: quant.as_deref(),
             cache: cfg.cache_dir.as_deref().filter(|_| !cfg.no_cache),
             rope: (&load.rope, cfg.max_ctx),

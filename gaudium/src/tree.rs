@@ -443,6 +443,8 @@ pub struct TreeCost {
     /// Launches observed so far, and the number each key was last seen at.
     seen: u64,
     last: BTreeMap<String, u64>,
+    /// Last three solo launch times per chain. Travels with the cost across nearby requests.
+    samples: BTreeMap<String, [f64; 3]>,
 }
 
 impl Default for TreeCost {
@@ -455,6 +457,7 @@ impl Default for TreeCost {
             measured: BTreeMap::new(),
             seen: 0,
             last: BTreeMap::new(),
+            samples: BTreeMap::new(),
         }
     }
 }
@@ -469,6 +472,43 @@ impl TreeCost {
         self.last
             .get(key)
             .is_some_and(|&at| self.seen - at > Self::STALE)
+    }
+
+    /// Revisit a chain soon after calibration, then about once per hundred other launches.
+    /// Two probes can replace a bad initial majority before a short reply is over.
+    pub(crate) fn width_due(&self, key: &str) -> bool {
+        self.last.get(key).is_some_and(|&at| {
+            let warm = self.measured.get(key).is_some_and(|&(_, n)| n >= 6);
+            self.seen - at >= if warm { 112 } else { 48 }
+        })
+    }
+
+    /// One stalled launch (even the first after a long gap) cannot set a chain's cost.
+    /// The median moves to a new steady cost after two observations there.
+    pub(crate) fn observe_width(&mut self, key: &str, ms: f64) {
+        if !(ms.is_finite() && ms > 0.0) {
+            return;
+        }
+        self.seen += 1;
+        if let Some(at) = self.last.get_mut(key) {
+            *at = self.seen;
+        } else {
+            self.last.insert(key.to_owned(), self.seen);
+        }
+        let raw = match self.samples.get_mut(key) {
+            Some(raw) => raw,
+            None => {
+                self.samples.insert(key.to_owned(), [ms; 3]);
+                self.measured.insert(key.to_owned(), (ms, 1));
+                return;
+            }
+        };
+        let Some((cost, count)) = self.measured.get_mut(key) else { return };
+        raw[*count % 3] = ms;
+        *count += 1;
+        let mut sorted = *raw;
+        sorted.sort_unstable_by(f64::total_cmp);
+        *cost = sorted[1];
     }
 
     pub fn model_ms(&self, rows: usize, drafted: usize, has_leaves: bool) -> f64 {

@@ -1,6 +1,7 @@
 //! Whole stages with their exact experts inside.
 
-use super::exact::{parse_bf16_join, require_bf16_join};
+use super::exact::require_bf16_join;
+use crate::engine::nemochonk::cards::stage_loader::StageFormats;
 use super::tests::{HostPinnedLauncher, STOCK_COMPLETION_DEPTH, STOCK_SHARED_PAGES};
 use super::*;
 use crate::engine::direct_abi::Pinned;
@@ -97,7 +98,8 @@ pub(super) fn check_joined_stage(
 }
 
 #[test]
-fn the_join_setting_is_off_by_default_and_refuses_what_it_does_not_know() {
+fn explicit_join_refuses_unknown_values_and_v2_experts() {
+    let parse_bf16_join = |value, v2_experts| StageFormats { v2_experts, ..StageFormats::BF16 }.bf16_join(value, false, false);
     for v2 in [false, true] {
         assert_eq!(parse_bf16_join(None, v2), Ok(false));
         assert_eq!(parse_bf16_join(Some("0"), v2), Ok(false));

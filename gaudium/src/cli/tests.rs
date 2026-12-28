@@ -9,6 +9,17 @@ use super::options::{
 };
 
 #[test]
+fn hybrid_chat_uses_the_checkpoint_prompt_when_available() {
+    use gaudium::model_spec::ModelFamily::*;
+    for family in [Qwen35Dense, Qwen35Moe] {
+        assert!(!super::options::use_builtin_chat_form(family, true));
+        assert!(super::options::use_builtin_chat_form(family, false));
+    }
+    assert!(super::options::use_builtin_chat_form(Qwen3, true));
+    assert!(!super::options::use_builtin_chat_form(Qwen4Moe, true));
+}
+
+#[test]
 fn prompt_dump_keeps_duplicate_inputs_and_labels_the_followup() {
     let mut out = Vec::new();
     let prompts = [vec![1], vec![2, 3], vec![1]];
@@ -17,6 +28,24 @@ fn prompt_dump_keeps_duplicate_inputs_and_labels_the_followup() {
         String::from_utf8(out).unwrap(),
         "PROMPT_IDS: [1]\nPROMPT_IDS: [2, 3]\nPROMPT_IDS: [1]\nAFTER_PROMPT_IDS: [4, 5]\n"
     );
+}
+
+#[test]
+fn q3_calibration_check_refuses_a_foreign_table_before_prompts() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("gaudium-check-q3-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("config.json"), "{}").unwrap();
+    fs::write(dir.join("model.safetensors"), b"test").unwrap();
+    let path = dir.join("act.txt");
+    fs::write(&path, format!("# qwen3-direct-source {}\nL0_h 2 30 1\n", "0".repeat(64))).unwrap();
+    let args = [
+        "--model", dir.to_str().unwrap(), "--kernels", "kernels", "--q3-direct", "h6",
+        "--check", path.to_str().unwrap(), "--prompt-file", dir.join("missing").to_str().unwrap(),
+    ].map(str::to_string);
+    let error = super::run_fp8_calibrate(&args).unwrap_err();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(error.contains("read --check") && error.contains("different checkpoint"), "{error}");
 }
 
 #[test]
