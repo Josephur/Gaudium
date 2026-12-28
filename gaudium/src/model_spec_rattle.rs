@@ -1,5 +1,6 @@
 //! [`ModelSpec::from_config_json`], read by the library in Rattle.
 use super::*;
+use crate::json::JsonError;
 use gaudium_base::both::SameBits;
 use gaudium_rattle::model_spec::{Spec, Wrong};
 

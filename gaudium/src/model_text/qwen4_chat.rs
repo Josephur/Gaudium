@@ -848,8 +848,8 @@ pub(crate) fn py_float(f: f64) -> String {
 }
 
 /// Python's `json.dumps(v, ensure_ascii=False)` (`", "` and `": "` separators, keys in order).
+#[cfg(test)]
 #[cfg_attr(feature = "rattle", track_caller)]
-#[cfg_attr(not(feature = "rattle"), allow(dead_code))]
 pub(crate) fn py_json(v: &JsonValue) -> String {
     #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
     return gaudium_base::both::run(

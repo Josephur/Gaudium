@@ -278,7 +278,9 @@ fn answers(dice: &mut Dice, said: &mut Said) {
             break (b, head);
         }
     };
-    (0..whole.len()).for_each(|n| drop(check(&whole[..n], said)));
+    for n in 0..whole.len() {
+        check(&whole[..n], said);
+    }
     for at in 0..head {
         for v in [0, 1, 2, 7, 8, 9, 12, 13, 31, 0x7f, 0x80, 0xff] {
             let mut b = whole.clone();

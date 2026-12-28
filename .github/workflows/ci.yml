@@ -71,7 +71,7 @@ jobs:
           "$RUNNER_TEMP/gaudium-chat/bin/python" -m unittest discover -s cli/tests
           "$RUNNER_TEMP/gaudium-chat/bin/gaudium-chat" --help
 
-  # Every target of every crate, as it is served by default and with the features the other builds use.
+  # Every target of every crate, as it is served by default and with the features the other builds use. (Not with `rattle`, which needs its own compiler.)
   warnings:
     name: No compiler warnings
     runs-on: ubuntu-24.04
