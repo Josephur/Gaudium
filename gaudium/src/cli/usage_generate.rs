@@ -674,10 +674,13 @@ pub(super) fn print_tail() {
          \x20                       With --precision auto and no weight settings, one lane on\n\
          \x20                       one or four cards uses V2 routed experts when geometry and\n\
          \x20                       reports firmware allow it. Dense and shared weights, mixers\n\
-         \x20                       and the target head stay BF16. With MTP, these hybrid\n\
-         \x20                       loads use a full FP8 draft head if it fits at the requested\n\
-         \x20                       context, otherwise the shared BF16 head. Set GAUDIUM_DRAFT_SHORTLIST=0\n\
-         \x20                       to keep the shared head. The loaded formats\n\
+         \x20                       and the target head stay BF16. With MTP, one-lane hybrid\n\
+         \x20                       loads try grouped FP8 on one card only. On four cards, or\n\
+         \x20                       if groups do not fit, they try full FP8. Both fall back\n\
+         \x20                       to shared BF16 to preserve the requested context.\n\
+         \x20                       GAUDIUM_DRAFT_SHORTLIST=full-fp8 selects the full FP8 head,\n\
+         \x20                       and 0 keeps the shared head. Grouped tables are cached in\n\
+         \x20                       <checkpoint>-gaudium-pc/draft-groups. The loaded formats\n\
          \x20                       line reports experts=fp8-v2 or experts=file. V2 can change\n\
          \x20                       target tokens. Use --precision bf16 or\n\
          \x20                       GAUDIUM_NEMO_MOE_V2=0 for file experts.\n\

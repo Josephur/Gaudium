@@ -1983,10 +1983,13 @@ Generate options:
                         With --precision auto and no weight settings, one lane on
                         one or four cards uses V2 routed experts when geometry and
                         reports firmware allow it. Dense and shared weights, mixers
-                        and the target head stay BF16. With MTP, these hybrid
-                        loads use a full FP8 draft head if it fits at the requested
-                        context, otherwise the shared BF16 head. Set GAUDIUM_DRAFT_SHORTLIST=0
-                        to keep the shared head. The loaded formats
+                        and the target head stay BF16. With MTP, one-lane hybrid
+                        loads try grouped FP8 on one card only. On four cards, or
+                        if groups do not fit, they try full FP8. Both fall back
+                        to shared BF16 to preserve the requested context.
+                        GAUDIUM_DRAFT_SHORTLIST=full-fp8 selects the full FP8 head,
+                        and 0 keeps the shared head. Grouped tables are cached in
+                        <checkpoint>-gaudium-pc/draft-groups. The loaded formats
                         line reports experts=fp8-v2 or experts=file. V2 can change
                         target tokens. Use --precision bf16 or
                         GAUDIUM_NEMO_MOE_V2=0 for file experts.

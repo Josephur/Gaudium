@@ -284,38 +284,25 @@ pub fn upload_stage_weights_with_v2(
     }
 
     let root = buf.span();
-    // Enforce `--load-threads` / `fair_threads` across ALL background worker pools
-    // (note: dense FP8 linear packing in `enqueue_linear_fp8` runs on the producer thread
-    // independently of active `Pool` workers):
-    // - When `fair_threads == 1` (or no grouped draft head is configured), do not spawn a
-    //   concurrent `pack_draft_groups` thread alongside the upload pool.
-    // - When `fair_threads >= 2` and a grouped draft head exists, reserve 1 worker thread for
-    //   it and pass explicit `threads = 1` into `pack_draft_groups` (bounding nested `par_rows`
-    //   strictly inline) so `pool_threads + 1 == fair_threads`.
-    let draft_groups_plan = arena
-        .mtp
-        .as_ref()
-        .and_then(|(_, mp)| mp.draft_groups.as_ref().map(|(_, gp)| *gp));
-    let has_draft_groups = draft_groups_plan.is_some();
-    let concurrent_draft_groups = has_draft_groups && fair_threads >= 2;
-    let pool_threads = if concurrent_draft_groups {
-        fair_threads - 1
-    } else {
-        fair_threads
-    };
-    let concurrent_draft_scratch = match (concurrent_draft_groups, draft_groups_plan) {
-        (true, Some(gp)) => groups::pack_host_scratch_bytes(spec.vocab_size as usize, &gp)?,
+    // The draft head and the streaming pool share one stage budget. A cache
+    // hit needs just one reader. At a budget of one run both jobs serially.
+    let draft = arena.mtp.as_ref()
+        .and_then(|(_, mp)| mp.draft_groups.as_ref())
+        .map(|(_, plan)| draft_group_table(plan, spec, model_dir).map(|table| (plan, table)))
+        .transpose()?;
+    let draft_threads = draft.as_ref().map_or(0, |(_, table)| table.workers(fair_threads));
+    let concurrent_draft_groups = draft_threads != 0 && fair_threads >= 2;
+    let pool_threads = if concurrent_draft_groups { fair_threads - draft_threads } else { fair_threads };
+    let concurrent_draft_scratch = match (concurrent_draft_groups, &draft) {
+        (true, Some((gp, _))) => groups::pack_host_scratch_bytes(spec.vocab_size as usize, gp)?,
         _ => 0,
     };
+    let pack_groups = || draft.as_ref().map(|(plan, table)| {
+        pack_draft_groups(plan, table, spec, &store, draft_threads)
+    }).transpose();
 
     let (loaded, packed_groups) = std::thread::scope(|scope| {
-        let packing = if concurrent_draft_groups {
-            arena.mtp.as_ref().map(|(_, mp)| {
-                scope.spawn(|| pack_draft_groups(mp, spec, model_dir, &store, 1))
-            })
-        } else {
-            None
-        };
+        let packing = concurrent_draft_groups.then(|| scope.spawn(&pack_groups));
         let loaded = direct_load::Card {
             session,
             buffers: &[buf],
@@ -519,13 +506,8 @@ pub fn upload_stage_weights_with_v2(
     let t_mtp_extras = Instant::now();
     let packed_groups = if concurrent_draft_groups {
         packed_groups?
-    } else if has_draft_groups {
-        match &arena.mtp {
-            Some((_, mp)) => pack_draft_groups(mp, spec, model_dir, &store, fair_threads)?,
-            None => None,
-        }
     } else {
-        None
+        pack_groups()?
     };
     let mut mtp_v2_plans: Vec<V2Fp8MtpWeightsPlan> = Vec::new();
     if use_mtp_v2_fp8 {
