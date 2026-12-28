@@ -54,7 +54,7 @@ pub(crate) fn check(c: &Config) -> Reply<Budget> {
             watched(cfg, &l.model),
             None,
         )?;
-        let profile = command_profile(&l.model, &layout, keeps(cfg), false, None, None, 0)?;
+        let profile = command_profile(&l.model, &layout, keeps(cfg), false, None, None, [0, 0])?;
         let offers = command_sets(profile, &layout)?;
         let (_, ledger) = memory(
             &layout,

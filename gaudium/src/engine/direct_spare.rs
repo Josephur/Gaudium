@@ -51,7 +51,6 @@ impl LeftOut {
         self.0.entry(kind).or_default().push(which);
     }
 
-    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

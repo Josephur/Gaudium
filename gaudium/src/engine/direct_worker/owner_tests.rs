@@ -234,6 +234,7 @@ fn test_worker(mode: &str) -> Worker {
         teardown: Teardown::default(),
         repeats: Repeats::alone(),
         together: false,
+        _wide: None,
     }
 }
 
@@ -586,6 +587,7 @@ fn ready_digest_mismatch_closes_child_cleanly() {
         teardown: teardown.clone(),
         repeats: Repeats::alone(),
         together: false,
+        _wide: None,
     };
     let err = finish_ready(&mut worker)
         .expect("handshake io should succeed")

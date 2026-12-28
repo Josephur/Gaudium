@@ -267,11 +267,19 @@ fn spawn(
     // coefficient file. This supports the launcher's anonymous H6 memfd
     // without copying it to disk. All diagnostics go to the service stderr.
     let mut cmd = settings(crate::engine::multi_card::seat::program(cfg)?, profile);
+    // (a load planned with more room for commands opens through a copy of its profile that has it)
+    let wide = if cfg.more_commands.unwrap_or(0) > 0 {
+        let routed = spec.is_moe();
+        let root = if routed { crate::engine::direct_owner::routed_nic_root() } else { profile.map(Path::to_owned) };
+        Some(crate::engine::direct_owner::widen(&mut cmd, &root.ok_or("more room for commands without a staged profile")?, routed)?)
+    } else { None };
+    let copy = wide.as_ref().map(|w| w.root().to_owned());
+    let profile = profile.map(|p| copy.as_deref().unwrap_or(p));
     let together = cfg.card_at.is_some() && !ds.seed && !ds.tapped && !ds.embeds && ds.steer.is_none();
     if together {
         crate::engine::multi_card::seat::meet(&mut cmd, cfg);
     }
-    if q3 && profile.is_none() {
+    if q3 && profile.is_none() && wide.is_none() {
         if spec.is_moe() {
             // (one lane: no copy of the profile to keep)
             let _ = crate::engine::direct_owner::routed_environment(&mut cmd, 1)?;
@@ -306,6 +314,7 @@ fn spawn(
         state: State::Busy,
         repeats: Repeats::of_server(),
         together,
+        _wide: wide,
     };
     let init = (|| -> io::Result<Result<(), String>> {
         {
@@ -397,6 +406,8 @@ struct Worker {
     repeats: Repeats,
     /// It meets the workers of the alias's other cards to read prompts.
     together: bool,
+    /// The copy of the profile it was started on, which goes when the worker has ended.
+    _wide: Option<super::shared::nic_profile::Wide>,
 }
 
 impl Drop for Worker {

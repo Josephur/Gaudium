@@ -56,7 +56,7 @@ pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>
     if let Some(store) = &cfg.prompt_store {
         crate::prompt_store::Store::check_dir(store)?;
     }
-    let Admitted { spec, report, total, kept, taps, images, audio, draft, .. } = admit(cfg, card_bytes(), nic.is_some())?;
+    let Admitted { spec, report, total, kept, taps, images, audio, draft, more, .. } = admit(cfg, card_bytes(), nic.is_some())?;
     if let Some(note) = super::codes::quality_note(&spec) {
         eprintln!("[gaudium] Gemma 4 Direct: {note}");
     }
@@ -70,7 +70,7 @@ pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>
         cfg.vision_max_tokens = geo.max_tokens;
         geo.spec
     });
-    let features = Features { staged: nic, taps: ask, vision, audio, drafter: G4SpecCfg::info_of(draft.iter().map(|x| &x.0)), lanes_taps: true, lanes_draft: true, lanes_media: true };
+    let features = Features { staged: nic, more_commands: more, taps: ask, vision, audio, drafter: G4SpecCfg::info_of(draft.iter().map(|x| &x.0)), lanes_taps: true, lanes_draft: true, lanes_media: true };
     direct_batch_worker::start_featured(PROFILE, &cfg, h6, features, grant, |_, _| Ok((spec, report, total)))
 }
 
@@ -681,7 +681,8 @@ impl LaneServer for Server {
 /// layout is the plan's byte for byte.
 pub(super) fn open_resident(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) -> Reply<(Admitted, Owner, Resident)> {
     let profile = direct_owner::staged_profile();
-    let mut adm = admit(cfg, card_bytes(), profile.is_some())?;
+    // (the parent settled the room for commands, and started this process on a profile that has it)
+    let mut adm = admit(&EngineConfig { more_commands: Some(direct_owner::own_more_commands(false)?), ..cfg.clone() }, card_bytes(), profile.is_some())?;
     // (all together: the load, its pictures and its clips take the room of the same host)
     let lanes = adm.images.as_ref().filter(|_| cfg.lanes > 1);
     let pictures = lanes.map(|(geo, _)| LaneImages::stage(cfg, &geo.spec));
@@ -693,14 +694,14 @@ pub(super) fn open_resident(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) 
     let tapping = profile.as_deref().map(|profile| Tapping { profile, plan });
     let images = adm.images.as_ref().map(|(geo, z)| (geo.d, *z));
     let draft = adm.draft.iter().map(|(own, sizes)| (own, sizes.clone())).collect();
-    let beside = Beside { bytes: adm.beside_bytes(), tapping, images, tower: adm.tower.clone(), hearing: adm.hearing.clone(), draft, fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone(), steer: adm.steer.take(), lanes: adm.kept.lanes.map(|l| (l.0, l.1)) };
+    let beside = Beside { bytes: adm.beside_bytes(), more_commands: adm.more, tapping, images, tower: adm.tower.clone(), hearing: adm.hearing.clone(), draft, fp8: adm.fp8.as_ref(), suppress: adm.suppress.clone(), steer: adm.steer.take(), lanes: adm.kept.lanes.map(|l| (l.0, l.1)) };
     let opened = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &files, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease);
     let resident = opened.map_err(|e| {
         owner.live.set_phase("idle", "Gemma 4 Direct load failed");
         format!("Gemma 4 Direct load: {e}")
     })?;
     // The layout the session built is the one the parent admitted, byte for byte.
-    match report(&resident.layout, &adm.kept, adm.tap_bytes, adm.encoder_bytes) {
+    match report(&resident.layout, &adm.kept, adm.tap_bytes, adm.encoder_bytes).map(|r| direct_owner::with_more_commands(r, adm.more)) {
         Ok((r, total)) if r.matches_plan(adm.total) && total == adm.total && r.totals() == owner.ledger => {
             r.log_plan();
             r.publish_live(&owner.live);

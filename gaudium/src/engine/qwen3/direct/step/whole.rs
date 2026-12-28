@@ -91,6 +91,46 @@ pub(in super::super) fn wanted(l: &Layout, rows: &[u32]) -> Result<usize> {
     Ok(rows.iter().map(|&t| powers(if share(rows, t) < 1.0 { 2 } else { 1 })).sum())
 }
 
+/// How much of [`Section::pages`] a whole step takes, in thousandths: 69 to 81 in the four loads the test below counts.
+const TAKEN: usize = 74;
+
+/// About the command pages of the whole steps of `gs` over `n` pages of keys, one step each: lowered
+/// as a load lowers them, without a kernel or a card. (The readout and the drafter's programs are
+/// the same in every step, so a load has them once.)
+pub(super) fn pages_of(gs: &[(u32, &GraphBuilder)], l: &Layout, n: u32) -> Result<Vec<usize>> {
+    use g2cf_exec::arena::Arena;
+    let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+    let sram = if l.geom.experts > 0 { None } else { Some(Arena::sram(48 << 20)?.backing().subspan(14 << 20, pages::score_sram(l.geom.heads()))?) };
+    let mut lib = Library::unread();
+    let mut one = |&(t, g): &(u32, &GraphBuilder)| -> Result<usize> {
+        let mut own: Vec<Section> = vec![];
+        for odd in [false, true] {
+            let v = Views { whole: Some(Reach::pages(n)?), slots: sram, ..l.bind(slab, t, odd)? };
+            for p in lib.alternative(|lib| lower(g, v, lib, Path::new(""), false))? {
+                if p.name.starts_with("step ") && !own.iter().any(|q| q.identical(&p)) {
+                    own.push(p);
+                }
+            }
+        }
+        Ok(own.iter().map(Section::pages).sum())
+    };
+    gs.iter().map(&mut one).collect()
+}
+
+/// About the command pages that whole steps of every size a load may have would take, for the graphs
+/// `gs` of its steps: a page of keys more takes the same in every step of a width.
+pub(in super::super) fn every_step(gs: &[(u32, &GraphBuilder)], l: &Layout) -> Result<usize> {
+    let all = u32::try_from(l.kv_rows() / super::super::KV_CHUNK)?;
+    let ends = [pages_of(gs, l, 1)?, pages_of(gs, l, all)?];
+    let calls: usize = (0..gs.len()).map(|i| sizes(all).into_iter().map(|n| between([ends[0][i], ends[1][i]], n, all)).sum::<usize>()).sum();
+    Ok(calls * TAKEN / 1000)
+}
+
+/// What a step over `n` of `all` pages has, from what those over one and over all have.
+fn between([one, last]: [usize; 2], n: u32, all: u32) -> usize {
+    one + last.saturating_sub(one) * (n as usize - 1) / (all as usize - 1).max(1)
+}
+
 impl Steps {
     /// Lowers the steps of the graphs `gs`, by their rows, whose run tables the pool holds beside
     /// `tables`: first those of every width over the whole context, all or none, then the shorter
@@ -163,6 +203,42 @@ mod tests {
             }
         }
         assert_eq!(order(&[16, 8, 1], 64)[..8], [(0, 16), (1, 16), (0, 4), (1, 4), (0, 32), (1, 32), (2, 16), (0, 8)]);
+    }
+
+    // What four loads took on a card for the whole steps they had, against what is counted for the same steps.
+    #[test]
+    fn the_counted_pages_of_whole_steps_are_those_a_card_took() -> Result<()> {
+        use crate::engine::qwen3::direct::{graphs_at, plan_context, program_context, tests, KV_CHUNK};
+        let dense = |ctx: u64, (s, mut d): (crate::model_spec::ModelSpec, crate::engine::qwen3::spec::dspine::DSpineCfg)| -> Result<_> {
+            plan_context(&mut d, ctx)?;
+            let gs = graphs_at(&s, &d, program_context(ctx));
+            let l = Layout::plan_ctx(&gs, true, ctx, &s)?;
+            Ok((gs, l))
+        };
+        const SMALL: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 10, 12];
+        let drafted = |more: &[u32]| [&[1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16], more].concat();
+        let powers = |most: u32| (0..).map(|b| 1 << b).take_while(|&n| n <= most).collect::<Vec<_>>();
+        let loads = [
+            ("27B 262,144", dense(262_144, tests::model(true))?, vec![(1, powers(64)), (8, drafted(&[32, 64])), (16, drafted(&[20, 24, 32, 64]))], 15_035),
+            ("8B 131,072", dense(131_072, tests::model_8b_in(true))?, vec![(1, powers(32)), (8, drafted(&[20, 32])), (16, drafted(&[20, 32]))], 13_940),
+            ("8B 49,152", dense(49_152, tests::model_8b_in(true))?, vec![(1, SMALL.to_vec()), (8, SMALL.to_vec()), (16, SMALL.to_vec())], 8_235),
+            ("35B 262,144", tests::load_35b(true, 262_144, true)?, vec![(1, vec![2, 4, 8, 16, 32, 64]), (8, [SMALL, &[14, 16, 32, 64]].concat().into_iter().filter(|n| *n != 7).collect())], 10_906),
+        ];
+        let mut far = vec![];
+        for (name, (gs, l), had, took) in &loads {
+            let start = std::time::Instant::now();
+            let all = u32::try_from(l.kv_rows() / KV_CHUNK)?;
+            let graphs: Vec<_> = had.iter().map(|(t, _)| Ok((*t, &gs.iter().find(|g| g.0 == *t).ok_or("no graph")?.1))).collect::<Result<_>>()?;
+            let [one, last] = [pages_of(&graphs, l, 1)?, pages_of(&graphs, l, all)?];
+            let calls: usize = had.iter().enumerate().flat_map(|(i, (_, own))| own.iter().map(move |&n| (i, n))).map(|(i, n)| between([one[i], last[i]], n, all)).sum();
+            let counted = calls * TAKEN / 1000;
+            eprintln!("{name}: {one:?} to {last:?}, {calls} calls' pages, {counted} counted, {took} taken; every step {}, {:.2} s", every_step(&graphs, l)?, start.elapsed().as_secs_f64());
+            if counted.abs_diff(*took) * 7 >= *took {
+                far.push(format!("{name}: {counted} counted, {took} taken"));
+            }
+        }
+        assert!(far.is_empty(), "{far:?}");
+        Ok(())
     }
 
     /// A whole step is one program for both sides of the convolution rows, in every kind of load, and

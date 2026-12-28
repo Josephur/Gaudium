@@ -112,6 +112,10 @@ pub struct Qwen3Config {
     /// [Direct Qwen3.8] Whether a long BF16 load runs 512-row prompt tiles, once the process that
     /// plans the HBM has settled it (`direct::kept_config`); its worker is told. `None`: not settled.
     pub direct_tall: Option<bool>,
+    /// [Direct] The bytes for commands a load of one lane has beyond the common ones
+    /// (`direct_owner::CommandArea::WIDE`, or 0), once the process that plans the HBM has settled it; its
+    /// worker reads it from the profile it was started on. `None`: not settled, and counted as 0.
+    pub more_commands: Option<u64>,
     /// `--prefix-park-gb` / `--prefix-park-rows` as asked for this model (`None`: it does not
     /// park): its own values, else the plain ones (`prefix_park::config_for`).
     pub park: Option<crate::prefix_park::Config>,
@@ -215,6 +219,7 @@ impl Qwen3Config {
             park_told: None,
             draft_beside: None,
             direct_tall: None,
+            more_commands: None,
             park: crate::prefix_park::config_for(None),
             prompt_store: crate::prompt_store::config(),
             host_cache: None,

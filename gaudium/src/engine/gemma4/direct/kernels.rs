@@ -1091,14 +1091,12 @@ fn ple(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> std::result::Result<(), Pack
 #[derive(Clone, Copy)]
 pub(crate) enum Bind<'a, 'b> {
     Card(&'a DagBinder<'b>),
-    // Built only by the host check of the tests (`runtime::host_check`).
-    #[cfg_attr(not(test), allow(dead_code))]
+    // (the count of a load's command pages, and the host check of the tests)
     Host(&'a [Span]),
 }
 
 enum Table<'k> {
     Card(TableKernels<'k>),
-    #[cfg_attr(not(test), allow(dead_code))]
     Host { code: Vec<Authenticated<'k>>, owned: Vec<Span>, text: Span },
     /// No kernel files: each launch is checked against its contract and written down.
     #[cfg(test)]
@@ -1177,7 +1175,6 @@ impl<'k> Kernels<'k> {
     }
 
     /// Bind the real launch contracts to the planned buffers and a separate kernel window.
-    #[cfg(test)]
     pub(crate) fn host(files: Option<&'k crate::engine::direct_abi::TableTexts>, data: &[Span], text: Span) -> Result<Self> {
         let code = crate::engine::direct_abi::host_table(&KERNELS, files)?;
         let mut owned = data.to_vec();

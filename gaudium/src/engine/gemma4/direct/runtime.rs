@@ -34,6 +34,7 @@ use crate::live_report::LiveReporter;
 use crate::model_spec::ModelSpec;
 use crate::nic::insight::InsightTap;
 use g2cf_exec::{
+    packets::dag::Dag,
     arena::Span,
     packets::PacketError,
     runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
@@ -446,6 +447,66 @@ impl Prepare for OnCard<'_, '_> {
         self.made -= v.len();
         v.into_iter().try_for_each(|p| self.session.release(p))
     }
+}
+
+/// [`Prepare`] without a card: a program is the command pages it takes, counted by the encoder of the
+/// session, and a spare one has room under the rule of [`OnCard`].
+struct Counted<'a, 'e> {
+    emit: &'a Emit<'e>,
+    data: &'a [Span],
+    /// The pages the programs so far leave free.
+    free: usize,
+}
+
+/// The completion depth of the stock configuration, which the length of a program depends on.
+const DEPTH: u32 = 128;
+
+impl Prepare for Counted<'_, '_> {
+    type P = usize;
+
+    fn make(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<usize> {
+        let mut p = Prog::default();
+        f(&mut p, Bind::Host(self.data)).map_err(|e| format!("{what}: {e}"))?;
+        let reuse = self.emit.reuse();
+        let pages = Dag::tiled_window_pages(&p.finish(Bind::Host(self.data), &reuse, what)?, &reuse, DEPTH)?;
+        self.free = self.free.saturating_sub(pages);
+        Ok(pages)
+    }
+
+    fn spare(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<Option<usize>> {
+        if self.free <= COPY_PAGES {
+            return Ok(None);
+        }
+        self.make(what, f).map(Some)
+    }
+
+    fn release(&mut self, v: Vec<usize>) -> Result<()> {
+        self.free += v.into_iter().sum::<usize>();
+        Ok(())
+    }
+}
+
+/// The first place that stands in for the memory of a card.
+const STAND_IN: u64 = 0x1001_6000_0000_0000;
+
+/// Whether the common command memory leaves programs of a load of one lane out: the programs are
+/// built as the load builds them, over stand-in places, until one finds no room. `encoders`: the
+/// pages of the encoders' programs, which come first.
+// TODO(rusty-bends-overhaul): a load whose every program fits the common memory never asks for more.
+pub(super) fn short_of_commands(d: &G4Dims, ctx: u32, beside: &Extra, ks: &Widths, encoders: usize) -> Result<bool> {
+    use g2cf_exec::{arena::Arena, runtime::dag::MAX_STOCK_SHARED_BYTES, tpc::KERNEL_BYTES};
+    let bytes = Layout::plan(d, ctx, beside)?.total().next_multiple_of(4096);
+    let layout = Layout::build(d, ctx, beside, STAND_IN, bytes)?;
+    let data = [Arena::hbm(STAND_IN, bytes)?.backing()];
+    let text = Arena::hbm((STAND_IN + bytes).next_multiple_of(KERNEL_BYTES), KERNEL_BYTES)?.backing();
+    let kernels = Kernels::host(None, &data, text)?;
+    let emit = Emit::new(&kernels, &layout);
+    // (every kernel has a window at the end of the same memory, and one is lost to its place)
+    let windows = (KERNELS.len() as u64 + 1) * KERNEL_BYTES;
+    let free = usize::try_from((MAX_STOCK_SHARED_BYTES - windows) / 4096)?.saturating_sub(encoders);
+    let mut m = Counted { emit: &emit, data: &data, free };
+    let progs = build_programs(&emit, ks, None, &|_| {}, &mut m)?;
+    Ok(m.free == 0 || !progs.left.is_empty())
 }
 
 fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &Widths, lanes: Option<&LaneLayout>, phase: &dyn Fn(&str), m: &mut M) -> Result<Programs<M::P>> {
@@ -874,6 +935,8 @@ pub(crate) struct Tapping<'a> {
 pub(crate) struct Beside<'a> {
     /// HBM the caller takes from the session behind the layout.
     pub(super) bytes: u64,
+    /// The bytes for commands beyond the common ones that the worker's profile has.
+    pub(super) more_commands: u64,
     pub(super) tapping: Option<Tapping<'a>>,
     /// The image input, with the embedder's sizes in the layout.
     pub(super) images: Option<(G4vDims, Soft)>,
@@ -930,7 +993,7 @@ impl Resident {
         #[cfg(feature = "rapid-family")] retain: Option<&mut Option<(Kernels<'k>, ResidentBuffer)>>,
     ) -> Result<Self> {
         let store = &files.model;
-        let Beside { bytes: beside, tapping, images, tower, hearing, draft, fp8, suppress, steer, lanes } = beside;
+        let Beside { bytes: beside, more_commands, tapping, images, tower, hearing, draft, fp8, suppress, steer, lanes } = beside;
         let steer_text = steer
             .as_ref()
             .map(|_| crate::engine::direct_steer::SteerText::load(kernels_dir))
@@ -946,11 +1009,11 @@ impl Resident {
         let encoder = images.map(|(v, _)| Encoder::load(store, v)).transpose()?;
         let planned = Layout::plan(d, ctx, &extra)?;
         let arena = planned.total().next_multiple_of(4096);
-        let config = crate::engine::direct_owner::stock_config(arena.checked_add(beside).ok_or("HBM size overflow")?)?;
+        let config = crate::engine::direct_owner::stock_config_with(arena.checked_add(beside).ok_or("HBM size overflow")?, more_commands)?;
         live.set_phase("loading", "opening Gemma 4 Direct");
         let arcs = VerifiedArcs::default();
         let mut session = match &tapping {
-            Some(t) => stock::open(t.profile, config.hbm_bytes, &[stock::whole_arena()?], lease, &arcs)?,
+            Some(t) => stock::open(t.profile, config.hbm_bytes, &[stock::whole_arena(more_commands > 0)?], lease, &arcs)?,
             None => crate::engine::direct_hbm::on_its_card(DagSession::open_stock_sram(config)?)?,
         };
         let opened = (|| -> Result<(ResidentBuffer, Layout, Option<(ResidentBuffer, LaneLayout)>, Option<LaneStage>, (Programs, Lister), (usize, usize), (Option<Taps>, Option<LaneTaps>), Option<crate::engine::direct_steer::SteerRuntime>, Option<DirectVit>, Option<DirectAudio>)> {
@@ -2206,6 +2269,22 @@ mod tests {
     }
 
     /// The programs of the sizes that were qualified on the card. A change here needs that again.
+    /// The common command memory is counted as a load fills it. Of the loads on the card the 31B at
+    /// 262,144 positions left steps out, the E2B at 131,072 nothing.
+    #[test]
+    fn a_load_asks_for_more_command_memory_only_where_programs_find_no_room() -> Result<()> {
+        let spec = |s: ModelSpec| -> Result<_> { Ok(G4Dims { fp8: true, ..plan::dims(&s)? }) };
+        for (name, d, ctx, k, short) in [("E2B", spec(e2b())?, 131_072, 4, false), ("31B", spec(b31())?, 32_768, 6, false), ("31B", spec(b31())?, 131_072, 6, true), ("31B", spec(b31())?, 262_144, 6, true)] {
+            let own = plan::Draft { d: super::super::draft::tests::assist(&d).decoder_dims(&d), k };
+            let beside = Extra { draft: Some(own), ..Extra::default() };
+            let t = Instant::now();
+            let got = short_of_commands(&d, ctx, &beside, &asked(&beside), 256)?;
+            eprintln!("{name} at {ctx}: short {got}, counted in {:.2} s", t.elapsed().as_secs_f64());
+            assert_eq!(got, short, "{name} at {ctx}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn qualified_sizes_keep_their_programs() {
         let soft = Some(Soft { budget: 280, values: Some(6912), hid: 3840, samples: Some(640) });
