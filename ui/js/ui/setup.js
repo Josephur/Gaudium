@@ -4,6 +4,7 @@ import { UNREACHABLE, getDFusion, readEngine } from '../lib/api.js';
 import { persist } from '../lib/net.js';
 import { draftClash, choose, contextFacts, contextStops, features, losesImages, nearestStop, parseContext, profiles, slotContext, tokens } from '../lib/setup.js';
 import { pickOption, sameFormats } from '../lib/formats.js';
+import { restarting } from '../lib/setupjob.js';
 import { DFusionPanel } from './dfusion.js';
 import { Formats } from './formats.js';
 
@@ -235,10 +236,10 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
   guard.current = { dirty: dirty && !pending };
   // The selected settings are what the engine runs with: there is nothing to load.
   const running = !!row.resident && engine.state === 'ready' && !busy && !dirty;
-  const down = !online || lost;
+  const down = !online || lost, back = restarting(job);
   const ago = s => s < 90 ? s + ' s' : Math.round(s / 60) + ' min';
   const status = html`<div class="setup-status" role="status">
-    ${down && !(waiting && job.stops) ? html`<p class="setup-down">${UNREACHABLE} Your choices are kept, and this page tries again by itself.</p>` : null}
+    ${down && !back && !(waiting && job.stops) ? html`<p class="setup-down">${UNREACHABLE} Your choices are kept, and this page tries again by itself.</p>` : null}
     ${loading?.active ? html`<p><strong>Loading ${loading.model}</strong> since ${loading.clock} (${ago(loading.seconds)}), started ${loading.by}. You can close this screen; the load goes on.</p>` :
       loading && !loading.mine && !loading.error && loading.model === engine.resident && engine.state === 'ready' && loading.seconds < 900 ? html`<p>${loading.model} was loaded at ${loading.clock}, started ${loading.by}.</p>` : null}
     ${loading?.error && !loading.active && !(job?.error || '').includes(loading.error) ? html`<p class="setup-down">${loading.model} did not load (started ${loading.by}): ${loading.error}</p>` : null}</div>`;
@@ -259,7 +260,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
         mode:changeMode ? mode : '', edits:{ masks, sizes, plan, formats } });
   };
   const notices = html`${(error || job?.error) && html`<small role="alert">${error || job.error}</small>`}${pending && !waiting && html`<strong role="status">${pending}</strong>`}
-    ${waiting && html`<div class="setup-wait"><strong role="status">${waiting === 'server' ? `${job.stops || 'Waiting for the server.'} ${job.plan.label} loads as soon as ${job.stops ? 'the next one is up' : 'it is back'}.` :
+    ${waiting && html`<div class="setup-wait"><strong role="status">${back && !job.stops ? `The server restarts with your settings, which takes about half a minute. ${job.plan.label} then loads by itself, also when you leave this page.` : waiting === 'server' ? `${job.stops || 'Waiting for the server.'} ${job.plan.label} loads as soon as ${job.stops ? 'the next one is up' : 'it is back'}.` :
       `The engine is busy with ${moving ? 'another load' : 'a reply'}. ${job.plan.label} loads as soon as it is free.`}</strong>${job.since && html`<small>${job.since}</small>`}
       <button class="btn" onClick=${jobs.stop}>Stop waiting</button></div>`}`;
   if (adding) return html`<section class="setup">${notices}<${Registration} initial=${adding} folders=${folders || []}
@@ -308,7 +309,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
   };
   return html`<section class="setup" aria-label="Model setup">
     ${status}
-    <div class="setup-top"><span><span class=${'dot ' + (down ? 'bad' : engine.state==='ready' ? 'ok' : 'warn')}></span>
+    <div class="setup-top"><span><span class=${'dot ' + (back ? 'warn' : down ? 'bad' : engine.state==='ready' ? 'ok' : 'warn')}></span>
       ${down ? 'Last seen running' : loading?.active && loading.model !== engine.resident ? 'Loaded before' : engine.state==='ready' ? 'Running' : engine.state==='parked' ? 'Parked' : engine.state==='loading' ? 'Loading' : engine.state}   <strong>${engine.resident}</strong></span>
       <button class="setup-add" disabled=${!access || !!busy} onClick=${() => begin()}>+ Add model</button></div>
     <div class="setup-grid">

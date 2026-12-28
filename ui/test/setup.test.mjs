@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { choose, draftClash, contextLine, contextStops, features, losesImages, nearestStop, parseContext, profiles, slotContext, contextFacts, loadInfo } from '../js/lib/setup.js';
-import { isDraft, setupJobs, stopLine, stopTime } from '../js/lib/setupjob.js';
+import { isDraft, restarting, setupJobs, stopLine, stopTime } from '../js/lib/setupjob.js';
 import { HttpError, STOPPING, UNREACHABLE, isUnreachable, persist, requestJson } from '../js/lib/net.js';
 import { ENGINE_READS, readEngine, stopping } from '../js/lib/api.js';
 
@@ -202,6 +202,22 @@ test('a context change is sent once even when its answer is lost in the restart'
   assert.equal(s.jobs.get().ended, 'ok', s.jobs.get().error);
   assert.deepEqual(s.posts.map(p => p[0]), ['set_context', 'load']);
   assert.equal(s.context.B, 16384);
+});
+test('after a change the server loads the model by itself, and the page follows that load', async () => {
+  const s = server({ slow:4 }), away = []; const change = s.api.change;
+  s.api.change = async (action, data) => { const r = await change(action, data); s.load = { model:data.id, by:'screen', active:true, error:'' }; s.left = s.slow; return r; };
+  s.tick = () => { const job = s.jobs.get(); if (job.waiting === 'server') away.push(restarting(job)); };
+  await s.jobs.start({ ...planB, disabled:2, context:16384, before:8192 });
+  assert.equal(s.jobs.get().ended, 'ok', s.jobs.get().error); assert.equal(s.resident, 'B');
+  assert.deepEqual(s.posts.map(p => p[0]), ['set_context'], 'no second load is asked for'); assert.equal(s.posts[0][1].disabled_taps, 2);
+  // the page says that the server restarts, not that it is lost; a restart that does not end is told as away
+  assert.ok(away.length && away.every(Boolean)); const job = { waiting:'server', restart:1000, ended:'' };
+  assert.deepEqual([restarting(job, 61000), restarting(job, 200000), restarting({ ...job, restart:0 }, 1000), restarting(null)], [true, false, false, false]);
+  // one that fails is reported with the engine's reason, and the old size comes back
+  const f = server({ refuse:(m, ctx) => ctx > 8192 ? 'too large' : '' }), ask = f.api.change;
+  f.api.change = async (action, data) => { const r = await ask(action, data); f.load = { model:data.id, by:'screen', active:true, error:'' }; f.left = 2; return r; };
+  await f.jobs.start({ ...planB, context:1048576, before:8192 });
+  assert.match(f.jobs.get().error, /^too large The model is back at 8,192 tokens/); assert.deepEqual(f.posts.map(p => p[0]), ['set_context', 'set_context']);
 });
 test('a change waits for a server that says it is stopping, also when that server refused the change itself', async () => {
   let s = server({ stops:4 });

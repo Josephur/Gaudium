@@ -1,6 +1,7 @@
 //! The private model registry across restarts.
 use super::embed_http_tests::{build_embed_harness, make_temp_model};
 use super::*;
+use crate::server::first_load::{by_person, read, First, Pick, Why};
 use crate::server::registry::{forwarded, publish, restore_from};
 use std::fs;
 
@@ -112,4 +113,54 @@ fn a_changed_context_returns_after_a_restart_and_is_checked_like_a_new_entry() {
         publish(&base.0, "pending", &format!("{bad}\n")).unwrap();
         assert!(restore_from(&mut cfg.clone(), &base.0).is_err(), "a new one is refused: {bad}");
     }
+}
+
+#[test]
+fn a_choice_loads_at_the_start_that_tries_its_change_and_a_persons_model_at_the_others() {
+    let (base, _model, _) = setup("registry-first");
+    let pick = |model: &str| Pick { model: model.into(), disabled: 5, client: "tab-7".into(), person: true };
+    let put = |name: &str, line: &str| publish(&base.0, name, line).unwrap();
+    let last = || Some(pick("last"));
+    // left behind by a change that was never written: gone, and nothing is loaded for it
+    put("chosen", &pick("first").line());
+    put("last", &pick("last").line());
+    for _ in 0..2 {
+        assert_eq!(read(&base.0), First { chosen: None, last: last() });
+        put("pending", "");
+    }
+    put("chosen", &pick("first").line());
+    assert_eq!(read(&base.0), First { chosen: Some(pick("first")), last: last() });
+    assert_eq!(read(&base.0), First { chosen: None, last: last() }, "once");
+    for bad in ["not json", "{}", r#"{"model":"last","disabled_taps":8}"#] {
+        put("chosen", bad);
+        put("last", bad);
+        assert_eq!(read(&base.0), First::default(), "{bad}");
+        assert!(!base.0.join("chosen").exists());
+    }
+
+    let e = build_embed_harness(&[("first", false, None), ("last", false, None)], 4096, 64, 1, Vec::new(), None);
+    let state = &e.h.state;
+    let first = |chosen: Option<&str>, last: Option<&str>| First { chosen: chosen.map(pick), last: last.map(pick) };
+    let asks = |f: First, lazy| state.ask_first_load(f, lazy);
+    assert_eq!(asks(first(None, None), false), Some((0, Why::Start)));
+    assert_eq!(asks(first(Some("gone"), Some("gone")), false), Some((0, Why::Start)));
+    assert_eq!(asks(first(None, Some("last")), false), Some((1, Why::Last)));
+    assert_eq!(asks(first(Some("first"), Some("last")), false), Some((0, Why::Chosen(pick("first")))));
+    // where loads wait for a request, only a change asks for one
+    assert_eq!(asks(first(None, Some("last")), true), None);
+    assert_eq!(asks(first(Some("last"), None), true), Some((1, Why::Chosen(pick("last")))));
+    let s = state.slot.lock().unwrap();
+    assert_eq!(s.resident_idx, Some(1));
+    assert_eq!(s.disabled_taps[&1] & !crate::server::setup::available(state, 1), 0);
+}
+
+#[test]
+fn only_the_button_of_a_page_says_what_a_person_wants() {
+    let from = |site: &str| HashMap::from([("sec-fetch-site".to_string(), site.to_string())]);
+    let v = |s: &str| crate::json::parse_json(s).unwrap();
+    let page = v(r#"{"action":"load","model":"a","client":"tab-7"}"#);
+    assert!(by_person(&from("same-origin"), &page));
+    assert!(!by_person(&HashMap::new(), &page), "a program that names a tab");
+    assert!(!by_person(&from("cross-site"), &page) && !by_person(&from("none"), &page));
+    assert!(!by_person(&from("same-origin"), &v(r#"{"action":"load","model":"a"}"#)));
 }

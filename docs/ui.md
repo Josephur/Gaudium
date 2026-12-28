@@ -42,7 +42,9 @@ for models of the old engine, the screen shows what is loaded and lets you pick 
 remains visible above your selection. Clicking outside,
 pressing Escape or closing with unapplied changes asks whether to keep editing or discard the changes.
 
-The screen can be closed while a model loads: the load goes on and the header follows it. While a model loads,
+The screen can be closed while a model loads: the load goes on and the header follows it. A change that restarts the
+server needs no open page either: the restarted server loads the chosen model by itself.
+The server remembers the model you loaded last here and loads it at every later start. While a model loads,
 the screen names it, says since when, and who started it: this screen, another tab, a chat message or another
 request, another program, or the server's start. **Load … next** waits for that load and then runs yours.
 When the selected settings are what runs, the button says **Running now**.

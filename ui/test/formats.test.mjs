@@ -52,7 +52,7 @@ const plan = { target:'M', label:'M', disabled:0, instance:1, edits:{}, formats:
 test('the job sends the choice, checks that the server runs it, and goes back when it does not load', async () => {
   let s = server();
   await s.jobs.start({ ...plan });
-  assert.deepEqual([s.jobs.get().ended, s.posts], ['ok', [['set_formats', { id:'M', formats:{ weights:'new' } }]]]);
+  assert.deepEqual([s.jobs.get().ended, s.posts], ['ok', [['set_formats', { id:'M', disabled_taps:plan.disabled, formats:{ weights:'new' } }]]]);
 
   s = server({ takes:false });
   await s.jobs.start({ ...plan });

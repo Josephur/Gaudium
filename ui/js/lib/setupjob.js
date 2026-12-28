@@ -20,6 +20,10 @@ export const stopTime = (now) => now?.waited_s >= 0 && now.limit_s ? `${now.wait
 // "coding.bf16.dflash2.dfusion".
 export const isDraft = (name, plan) => name === plan.head || !!plan.create && name.startsWith(plan.head.replace(/dfusion$/, '')) && name.endsWith('.dfusion');
 
+// Is the server away because this job has just asked for its restart? One that takes longer than this is told as away.
+const RESTART_MS = 120000;
+export const restarting = (job, now = Date.now()) => !!job && !job.ended && job.waiting === 'server' && !!job.restart && now - job.restart < RESTART_MS;
+
 export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause = pauseFor }) {
   let job = null, stop = false;
   const tell = (change) => { job = { ...job, ...change }; onChange(job); };
@@ -53,8 +57,8 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
   // again the server is asked whether it is there already. Resolves with the new server process.
   async function configure(plan) {
     let base = plan.instance, lost = false, sent = 0;
-    const change = () => (plan.register ? api.change('register', plan.register)
-      : api.change(plan.head ? 'select_head' : plan.formats ? 'set_formats' : 'set_context', { id: plan.target,
+    const change = () => (plan.register ? api.change('register', { ...plan.register, disabled_taps: plan.disabled })
+      : api.change(plan.head ? 'select_head' : plan.formats ? 'set_formats' : 'set_context', { id: plan.target, disabled_taps: plan.disabled,
         ...(plan.head && { head: plan.head, create: !!plan.create }), ...(plan.context && { context: plan.context }), ...(plan.formats && { formats: plan.formats }) }));
     tell({ step: 'Checking the configuration…' });
     await hold(async () => {
@@ -70,12 +74,13 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
       }
       try { sent++; await change(); } catch (e) { lost = isUnreachable(e); if (!lost) sent--; throw e; }
     }, true);
-    tell({ step: 'Restarting the server with the new configuration…' });
+    tell({ step: 'Restarting the server with the new configuration…', restart: Date.now() });
     for (;;) {
       const now = await setup();
       if (now.instance !== base) {
         const wrong = await applied(plan, now);
         if (wrong) throw new Error(wrong);
+        tell({ restart: 0 });
         return now.instance;
       }
       if (stop) throw new Error('Stopped.');
@@ -83,13 +88,18 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
     }
   }
 
-  // Loads the model and waits for the end. A load that a restart of the server cut off is asked for again.
-  async function load(plan) {
+  // Loads the model and waits for the end. A load that a restart of the server cut off is asked for again. After the restart of a
+  // change the server loads the model by itself: that load is followed, not asked for a second time.
+  async function load(plan, changed = false) {
     const { target } = plan;
     tell({ step: `Loading ${plan.label}…` });
     for (;;) {
-      const { status } = await hold(() => api.load(target, plan.disabled), true);
-      if (status) onEngine(status);
+      const own = changed && (await hold(() => api.engine())).load;
+      changed = false;
+      if (!own || own.by !== 'screen' || own.model !== target) {
+        const { status } = await hold(() => api.load(target, plan.disabled), true);
+        if (status) onEngine(status);
+      }
       let away = false, quiet = 0;
       for (;;) {
         const e = await hold(async () => { try { return await api.engine(); } catch (x) { away = away || isUnreachable(x); throw x; } });
@@ -111,9 +121,10 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
 
   async function run(plan) {
     let resized = false;
+    const changes = !!(plan.register || plan.head || plan.context || plan.formats);
     try {
-      if (plan.register || plan.head || plan.context || plan.formats) { plan.instance = await configure(plan); resized = !!(plan.before || plan.formatsBefore); }
-      await load(plan);
+      if (changes) { plan.instance = await configure(plan); resized = !!(plan.before || plan.formatsBefore); }
+      await load(plan, changes);
       resized = false;
       if (plan.mode) {
         const status = await hold(() => api.fusion());
@@ -130,7 +141,7 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
         tell({ step: `This ${what} did not load. Going back to ${was}…` });
         try {
           const old = { ...plan, head: '', register: null, context: plan.before, formats: plan.formatsBefore };
-          await configure(old); await load(old);
+          await configure(old); await load(old, true);
           error += ` The model is back at ${was}.`;
         } catch (again) { error += ` The old ${what} could not be restored: ${again.message}`; }
       }
@@ -144,7 +155,7 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
     // Resolves when the job has ended; a second start while one runs is refused.
     start(plan) {
       if (job && !job.ended) return null;
-      stop = false; job = { plan, step: '', waiting: '', stops: '', since: '', ended: '', error: '' };
+      stop = false; job = { plan, step: '', waiting: '', stops: '', since: '', restart: 0, ended: '', error: '' };
       return run(plan);
     },
     // Ends a wait. A load the server has started goes on.

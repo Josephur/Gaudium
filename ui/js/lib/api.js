@@ -24,7 +24,6 @@ export async function readEngine(action, data = {}) {
 export async function stopping(fetcher = fetch) {
   try { const now = await (await fetcher('/health')).json(); return now?.status === 'stopping' ? now : null; } catch { return null; }
 }
-export const changeEngine = (action, data = {}) => postJson('/gaudium/engine', { ...data, action });
 // this tab's name: the engine record gives it back with the load this tab asked for
 let tab = '';
 export function tabId() {
@@ -33,6 +32,8 @@ export function tabId() {
   try { tab = sessionStorage.getItem('gaudium-ui.tab') || made(); sessionStorage.setItem('gaudium-ui.tab', tab); } catch { tab = made(); }
   return tab;
 }
+// (the restarted server loads the model of the change by itself, and names this tab with it)
+export const changeEngine = (action, data = {}) => postJson('/gaudium/engine', { ...data, action, client: tabId() });
 export const loadModel = (model, disabled_taps) => postJson('/gaudium/engine', { action: 'load', model, disabled_taps, client: tabId() });
 export const getDFusion = () => getJson('/gaudium/dfusion');
 export const setDFusion = (action, value) => postJson('/gaudium/dfusion', { action, value });

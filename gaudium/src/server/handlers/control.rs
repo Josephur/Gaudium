@@ -164,9 +164,14 @@ pub(in crate::server) fn handle_engine_action(state: &Arc<AppState>, req: &HttpR
                 s.loads.ask(idx, by, client);
             }
             state.publish_engine_event();
+            // (the button of the page, not an unpark: only that says which model a person wants)
+            let pick = (action == "load").then(|| first_load::Pick::asked(&state.models[idx].id, &val, first_load::by_person(&req.headers, &val)).ok()).flatten();
             let st_clone = Arc::clone(state);
             thread::spawn(move || {
                 let loaded = st_clone.switch_to(idx);
+                if let Some(pick) = pick.filter(|_| loaded.is_ok()) {
+                    first_load::remember(&pick);
+                }
                 st_clone.slot.lock().unwrap().loads.answered(idx, &loaded);
                 st_clone.publish_engine_event();
             });
