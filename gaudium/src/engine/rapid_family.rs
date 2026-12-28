@@ -800,7 +800,10 @@ struct Round<'a> {
     seq: u64,
     reference: Option<Vec<u32>>,
     control: Option<String>,
-    pages: Option<usize>,
+    // The control's free command pages, by what it ran: [0] a timed round or the whole fill of a
+    // replay, [1] its short walks (the windows or the first blocks). A load that makes its
+    // programs as a request needs them holds more of them after the whole fill.
+    pages: [Option<usize>; 2],
     seen: BTreeMap<String, String>,
     selected: BTreeSet<usize>,
     // The control's replay of the whole stream, and the programs of its short repeats.
@@ -1008,7 +1011,8 @@ impl Round<'_> {
             .count();
         if control {
             if let Some(free) = a.control_pages() {
-                check_pages(&mut self.pages, free)?;
+                // TODO(rusty-bends-overhaul): the control's free pages are compared only between walks over the same stretches.
+                check_pages(&mut self.pages[usize::from(part != Part::Record)], free)?;
             }
             if part == Part::Twin {
                 if status != "ok" || self.twin.is_some() {
@@ -1225,7 +1229,7 @@ impl Round<'_> {
         }
         if control {
             if let Some(free) = a.control_pages() {
-                check_pages(&mut self.pages, free)?;
+                check_pages(&mut self.pages[0], free)?;
             }
             if status != "ok" || self.control.as_ref().is_some_and(|old| *old != sig) {
                 return Err("control changed after replay".into());
@@ -1356,7 +1360,7 @@ impl<A: Resident> group::Rounds for Loaded<'_, A> {
             seq: self.seq,
             reference: None,
             control: None,
-            pages: None,
+            pages: [None; 2],
             seen: BTreeMap::new(),
             selected: BTreeSet::new(),
             record: None,
@@ -1804,6 +1808,11 @@ mod tests {
         broken: bool,
         walks: usize,
         kept: Vec<Option<(u64, usize)>>,
+        // A load that makes one program per block as a request reaches it, and holds them until
+        // its programs are released. `lost` pages never come back.
+        lazy: bool,
+        made: usize,
+        lost: usize,
     }
     const WRONG: usize = 8191;
     // A generated position that no window of a twelve-block replay covers.
@@ -1818,6 +1827,9 @@ mod tests {
                 broken: false,
                 walks: 0,
                 kept: vec![],
+                lazy: false,
+                made: 0,
+                lost: 0,
             }
         }
         fn eat(&mut self, id: i32) -> i32 {
@@ -1834,7 +1846,11 @@ mod tests {
     }
     impl Resident for Toy {
         fn retire(&mut self) -> Result<(), String> {
+            self.made = 0;
             Ok(())
+        }
+        fn control_pages(&self) -> Option<usize> {
+            self.lazy.then(|| 1000 - self.made - self.lost)
         }
         fn rebind(&mut self, prefix: usize, rows: usize) -> Result<(), String> {
             assert!(replaying() && prefix == 0 && rows == plan::MAX_ROWS);
@@ -1862,6 +1878,7 @@ mod tests {
         fn extend(&mut self, ids: &[i32], pos: usize) -> Result<(), String> {
             // Every block starts on the grid and reads all rows that are not generated.
             assert!(pos == self.pos && pos % plan::BLOCK_ROWS == 0 && ids.len() == 4094);
+            self.made = self.made.max(pos / plan::BLOCK_ROWS + 1);
             self.last = ids.iter().map(|&id| self.eat(id)).collect();
             Ok(())
         }
@@ -1956,7 +1973,7 @@ mod tests {
                 seq: 0,
                 reference: None,
                 control: None,
-                pages: None,
+                pages: [None; 2],
                 selected: Default::default(),
                 seen: Default::default(),
                 record: None,
@@ -2009,6 +2026,48 @@ mod tests {
     }
 
     #[test]
+    fn the_controls_pages_are_compared_between_walks_over_the_same_stretches() {
+        let line = replay_line("exact", 3);
+        let c = replay_config(&[&line]);
+        let (_, ts, _) = c.batch(1).unwrap();
+        let base = ts[0].control();
+        let mut references = References::default();
+        let mut r = Round {
+            references: &mut references,
+            samples: 1,
+            n: 1,
+            seq: 0,
+            reference: None,
+            control: None,
+            pages: [None; 2],
+            selected: Default::default(),
+            seen: Default::default(),
+            record: None,
+            anchor: None,
+            twin: None,
+        };
+        let mut toy = Toy::new();
+        toy.lazy = true;
+        let ok = |v: (&str, usize, Option<usize>)| Ok((v.0.to_string(), v.1, v.2));
+        // The whole fill makes the programs of three blocks, the repeat behind a candidate those
+        // of two: fewer programs on the card, and no page lost.
+        assert_eq!(r.replay(&c, &mut toy, &base, Part::Record), ok(("ok", 0, None)));
+        assert_eq!(toy.control_pages(), Some(997));
+        assert_eq!(r.replay(&c, &mut toy, &ts[0], Part::Candidate).unwrap().0, "ok");
+        for _ in 0..2 {
+            assert_eq!(r.replay(&c, &mut toy, &base, Part::Anchor), ok(("ok", 0, None)));
+            assert_eq!(toy.control_pages(), Some(998));
+        }
+        assert_eq!(r.pages, [Some(997), Some(998)]);
+        // A page that does not come back shows between two repeats of the same blocks.
+        toy.lost = 1;
+        let after = r.replay(&c, &mut toy, &base, Part::Anchor);
+        assert_eq!(after.unwrap_err(), "command page count changed after program release");
+        ACTIVE.take();
+        fs::remove_dir_all(c.session.root).unwrap();
+    }
+
+    #[test]
     fn a_replay_round_runs_the_record_then_every_candidate_and_its_control() {
         let lines = [replay_line("exact", 3), replay_line("wrong", 1)];
         let c = replay_config(&lines.iter().map(String::as_str).collect::<Vec<_>>());
@@ -2050,7 +2109,7 @@ mod tests {
             seq: 0,
             reference: None,
             control: None,
-            pages: None,
+            pages: [None; 2],
             selected: Default::default(),
             seen: Default::default(),
             record: None,
@@ -2109,7 +2168,7 @@ mod tests {
             seq: 0,
             reference: None,
             control: None,
-            pages: None,
+            pages: [None; 2],
             selected: Default::default(),
             seen: Default::default(),
             record: None,
@@ -2158,7 +2217,7 @@ mod tests {
             seq: 7,
             reference: None,
             control: None,
-            pages: None,
+            pages: [None; 2],
             selected: Default::default(),
             seen: Default::default(),
             record: None,
