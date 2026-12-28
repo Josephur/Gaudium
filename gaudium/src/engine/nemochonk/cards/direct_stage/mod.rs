@@ -735,31 +735,48 @@ pub(super) fn prefill_pool_pin_target_free(
 /// entries BEFORE compiling a new `prefill_cache` bucket whenever keeping `>= 2` buckets would
 /// drop free pages below `target_free` (preserving `wide_moe_cache` and `decode_cache` with
 /// **0** evictions). Never touches `wide_moe_cache`, `decode_cache`, or `mtp_cache`.
+///
+/// The `optional` programs go first, whatever their age: a tile runs without them, in the program
+/// they stand beside.
 // TODO(rusty-bends-overhaul): only idle, unpinned, unspared `prefill_cache` entries are released
-// (exactly once each); `wide_moe_cache` and `decode_cache` eviction counts remain strictly unchanged.
+// (exactly once each); `wide_moe_cache` and `decode_cache` eviction counts remain strictly unchanged;
+// no other program is released while an idle, unspared optional one is left.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn reclaim_prefill_only_for_pool_pin<K: Ord + Copy, V, S>(
     prefill_cache: &mut PreparedProgramCache<K, V>,
     flight: &SramFlightGuard,
     spare_prefill: &[K],
+    optional: impl Fn(&K) -> bool,
     pool: &mut S,
     free_pages: impl Fn(&S) -> usize,
     target_free: usize,
-    release_one: impl FnMut(&mut S, V),
+    mut release_one: impl FnMut(&mut S, V),
 ) -> Result<PrefillPoolPinCheck, String> {
     let before = prefill_cache.stats().evictions;
-    let fits = prefill_cache.make_room_if_idle(
-        flight,
-        spare_prefill,
-        pool,
-        |s| free_pages(s) >= target_free,
-        release_one,
-    )?;
+    let room = |s: &S| free_pages(s) >= target_free;
+    let fits = optional_prefill_room(prefill_cache, flight, spare_prefill, optional, pool, &room, &mut release_one)?
+        || prefill_cache.make_room_if_idle(flight, spare_prefill, pool, &room, release_one)?;
     let evicted_prefill = (prefill_cache.stats().evictions - before) as usize;
     Ok(PrefillPoolPinCheck {
         target_free,
         evicted_prefill,
         fits_without_touching_pinned_caches: fits,
     })
+}
+
+/// Makes `room` by releasing `optional` prompt programs alone, oldest first.
+// TODO(rusty-bends-overhaul): releases idle, unpinned, unspared optional programs and nothing else.
+pub(super) fn optional_prefill_room<K: Ord + Copy, V, S>(
+    prefill_cache: &mut PreparedProgramCache<K, V>,
+    flight: &SramFlightGuard,
+    spare_prefill: &[K],
+    optional: impl Fn(&K) -> bool,
+    pool: &mut S,
+    room: impl Fn(&S) -> bool,
+    release_one: impl FnMut(&mut S, V),
+) -> Result<bool, String> {
+    let kept: Vec<K> = prefill_cache.iter().map(|(k, _)| *k).filter(|k| !optional(k) || spare_prefill.contains(k)).collect();
+    prefill_cache.make_room_if_idle(flight, &kept, pool, room, release_one)
 }
 
 /// Evicts unprotected programs across all four stage caches (`wide_moe_cache`,

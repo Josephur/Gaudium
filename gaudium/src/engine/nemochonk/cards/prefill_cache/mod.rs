@@ -54,6 +54,8 @@ pub(crate) use options::WaveOrder;
 pub(crate) use order::PrefillDagOrder;
 #[allow(unused_imports)]
 pub(crate) use page_budget::{direct_offsets, scan_site_pages, stage_pages, DirectOffsets, StagePages, POOL_PAGES};
+#[cfg(test)]
+pub(crate) use page_budget::pool_pages;
 #[allow(unused_imports)]
 pub(crate) use plan::plan_cached_stage_prefill;
 #[allow(unused_imports)]

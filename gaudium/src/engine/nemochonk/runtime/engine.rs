@@ -21,12 +21,12 @@ use crate::engine::nemochonk::cards::pci::{parse_pci_list, resolve_pci_cards, Pc
 use crate::engine::nemochonk::cards::placement::{
     BlockWorkspace, CardBudget, PlacementPlan, SpecPlacementOpts,
 };
-use crate::engine::nemochonk::cards::prefill_cache::{stage_pages, PrefillOptions, POOL_PAGES};
+use crate::engine::nemochonk::cards::prefill_cache::{stage_pages, PrefillOptions};
 use crate::engine::nemochonk::cards::stage_loader::{FormatSettings, StageFormats};
 use crate::engine::nemochonk::cards::transport::{TransportConfig, TransportKind};
 use crate::engine::nemochonk::cards::worker::CardCluster;
 use crate::engine::nemochonk::experts::wide::{
-    resolve_prefill_slot_h, MAX_WIDE_MOE_ROWS, PREFILL_SLOT_H_ENV,
+    MAX_WIDE_MOE_ROWS, PREFILL_SLOT_H_ENV,
     SUPPORTED_PREFILL_SLOT_H, V2_MAX_WIDE_MOE_ROWS,
 };
 use crate::engine::nemochonk::experts::weights::DensePrecision;
@@ -176,7 +176,49 @@ pub fn parse_prefill_tile_policy(raw: Option<&str>) -> Result<PrefillTilePolicy,
 
 /// Resolves [`PREFILL_TILE_ENV`] as a [`PrefillTilePolicy`] (defaults to `Fixed(1024)`).
 pub fn resolve_prefill_tile_policy() -> Result<PrefillTilePolicy, String> {
-    parse_prefill_tile_policy(tile_word_from_env()?.as_deref())
+    tile_policy_of(tile_word_from_env()?.as_deref(), PrefillOptions::from_env()?.tiles)
+}
+
+/// [`parse_prefill_tile_policy`] for a process with `tiles`: where a stage keeps two widths
+/// resident and no width was asked for, the engine chooses it ([`two_width_rows`]).
+// TODO(rusty-bends-overhaul): a width that was asked for is the policy; Auto without being asked
+// only where two widths are resident.
+fn tile_policy_of(raw: Option<&str>, tiles: crate::engine::nemochonk::cards::prefill_cache::TileOptions) -> Result<PrefillTilePolicy, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None if tiles.two_resident() => Ok(PrefillTilePolicy::Auto),
+        word => parse_prefill_tile_policy(word),
+    }
+}
+
+/// The expert slot height of this process's settings ([`TileOptions::parse`]), which in the wide
+/// command area is the engine's choice where none was asked for.
+///
+/// [`TileOptions::parse`]: crate::engine::nemochonk::cards::prefill_cache::TileOptions
+pub(crate) fn prefill_slot_h() -> Result<u32, String> {
+    Ok(PrefillOptions::from_env()?.tiles.slot_h)
+}
+
+/// A load's tile width and what `plan` makes of it. A width the engine chose itself
+/// ([`narrow_tiles_instead`]) that the load has no plan for, by its memory or its formats, gives
+/// way to tiles of 1,024 rows, with a line in the log if `log`; any other width fails with its numbers.
+// TODO(rusty-bends-overhaul): the launch and the check before it plan the same width for one load.
+pub(crate) fn with_admitted_tiles<T>(
+    policy: PrefillTilePolicy,
+    tile_rows: u32,
+    log: bool,
+    plan: impl Fn(u32) -> Result<T, String>,
+) -> Result<(u32, T), String> {
+    let narrow = narrow_tiles_instead(policy, tile_rows, PrefillOptions::from_env()?.tiles);
+    match plan(tile_rows) {
+        Err(why) if narrow => {
+            let made = plan(NEMOCHONK_TILE_ROWS)?;
+            if log {
+                eprintln!("[gaudium] prompt tiles of 1,024 rows: this load has no plan with tiles of {tile_rows} rows ({why})");
+            }
+            Ok((NEMOCHONK_TILE_ROWS, made))
+        }
+        made => Ok((tile_rows, made?)),
+    }
 }
 
 /// Parses [`PREFILL_TILE_ENV`] as a fixed tile width (`1024`, `2048`, `4096`, `8192`).
@@ -281,33 +323,109 @@ pub fn resolve_arena_tile_rows_for_spec(
     spec: &NemoChonkSpec,
     world_size: usize,
     max_ctx: u64,
+    lanes: usize,
     slot_h: u32,
 ) -> Result<u32, String> {
+    resolve_arena_tile_choice(policy, spec, world_size, max_ctx, lanes, slot_h).map(|(rows, _)| rows)
+}
+
+/// [`resolve_arena_tile_rows_for_spec`] with the reason of [`arena_tile_choice`].
+pub(crate) fn resolve_arena_tile_choice(
+    policy: PrefillTilePolicy,
+    spec: &NemoChonkSpec,
+    world_size: usize,
+    max_ctx: u64,
+    lanes: usize,
+    slot_h: u32,
+) -> Result<(u32, Option<String>), String> {
     let mut options = PrefillOptions::from_env()?;
     options.tiles.slot_h = slot_h;
-    arena_tile_rows(policy, spec, world_size, max_ctx, options)
+    arena_tile_choice(policy, spec, world_size, max_ctx, lanes, options)
 }
 
 /// [`resolve_arena_tile_rows_for_spec`] under `options`. With the pool pin the programs of one
 /// context length are resident, else those of two, and the widths above 2,048 are not considered.
 // TODO(rusty-bends-overhaul): Auto selects a width only if on every stage the prompt programs it
-// keeps, all experts and the reserve stay within POOL_PAGES; Fixed only one its settings admit.
+// keeps, all experts and the reserve stay within the pages of the stage's session; Fixed only one its settings admit.
 pub(crate) fn arena_tile_rows(
     policy: PrefillTilePolicy,
     spec: &NemoChonkSpec,
     world_size: usize,
     max_ctx: u64,
+    lanes: usize,
     options: PrefillOptions,
 ) -> Result<u32, String> {
+    arena_tile_choice(policy, spec, world_size, max_ctx, lanes, options).map(|(rows, _)| rows)
+}
+
+/// What a stage in the wide command area keeps free beside the prompt programs and experts of two
+/// resident tile widths: the decode programs of the start (9,799 pages for one user) and the
+/// reserve of two widths.
+const TWO_WIDTH_RESERVE_PAGES: u64 = 16_384;
+
+/// The widest tile of an automatic load in the wide command area, where tiles of 1,024 rows stay
+/// resident beside it for short prompts and the rest of long ones: the widest of 4,096 and 2,048
+/// rows whose prompt program and experts fit, with those of the narrow width and
+/// [`TWO_WIDTH_RESERVE_PAGES`], the pages of every stage's session. No context length decides.
+/// Wider tiles gained nothing on the card (211 ms per 1,024 rows at 8,192 against 213 to 216).
+/// With no such width the load runs tiles of 1,024 rows, and the reason is returned for the log.
+// TODO(rusty-bends-overhaul): a width above 1,024 rows is returned only if both widths and the
+// reserve fit the pages of every stage; otherwise 1,024 rows with the pages that were missing.
+fn two_width_rows(spec: &NemoChonkSpec, stages: usize, max_ctx: u64, lanes: usize, options: PrefillOptions) -> Result<(u32, Option<String>), String> {
+    let (n, pool, users) = (spec.blocks.len(), options.tiles.pool_pages, lanes.max(1) as u64);
+    let mut missing = None;
+    for rows in [MAX_WIDE_MOE_ROWS, AUTO_MAX_PREFILL_TILE_ROWS] {
+        if options.tiles.check_rows(rows).is_err() {
+            continue;
+        }
+        let mut worst = (0, 0);
+        for r in 0..stages {
+            let blocks = r * n / stages..(r + 1) * n / stages;
+            let full = stage_pages(spec, blocks.clone(), rows, max_ctx, options)?;
+            let narrow = stage_pages(spec, blocks, NEMOCHONK_TILE_ROWS, max_ctx, options)?;
+            // (each user has prompt programs of its own; the experts serve them all)
+            let need = users * (full.prefill + narrow.prefill) + full.all_moe + narrow.all_moe + TWO_WIDTH_RESERVE_PAGES;
+            worst = worst.max((need, r));
+        }
+        if worst.0 <= pool {
+            return Ok((rows, None));
+        }
+        missing.get_or_insert((rows, worst));
+    }
+    Ok((NEMOCHONK_TILE_ROWS, missing.map(|(rows, (need, stage))| {
+        format!("prompt tiles of 1,024 rows: tiles of {rows} rows beside them need {need} command pages on stage {stage}, its session has {pool}")
+    })))
+}
+
+/// Whether a load whose plan with tiles of `rows` did not fit its cards is planned again with
+/// tiles of 1,024 rows: an automatic load in the wide command area, where the engine chose the
+/// width. A width that was asked for, and a load elsewhere, fail with their numbers as before.
+// TODO(rusty-bends-overhaul): only a width the engine chose itself is ever replaced by a narrower one.
+fn narrow_tiles_instead(policy: PrefillTilePolicy, rows: u32, tiles: crate::engine::nemochonk::cards::prefill_cache::TileOptions) -> bool {
+    policy.is_auto() && rows > NEMOCHONK_TILE_ROWS && tiles.two_resident()
+}
+
+/// [`arena_tile_rows`] with the reason, for the log, why an automatic load keeps tiles of 1,024 rows.
+pub(crate) fn arena_tile_choice(
+    policy: PrefillTilePolicy,
+    spec: &NemoChonkSpec,
+    world_size: usize,
+    max_ctx: u64,
+    lanes: usize,
+    options: PrefillOptions,
+) -> Result<(u32, Option<String>), String> {
     let tiles = options.tiles;
     if !SUPPORTED_PREFILL_SLOT_H.contains(&tiles.slot_h) {
         return Err(format!("{PREFILL_SLOT_H_ENV}={} is unsupported; expected 32 or 64", tiles.slot_h));
     }
     if let PrefillTilePolicy::Fixed(rows) = policy {
         tiles.check_rows(rows)?;
-        return Ok(rows);
+        return Ok((rows, None));
     }
     let stages = world_size.max(1);
+    if tiles.two_resident() {
+        return two_width_rows(spec, stages, max_ctx, lanes, options);
+    }
     let cap = if tiles.pool_pin { tiles.max_rows() } else { AUTO_MAX_PREFILL_TILE_ROWS };
     let (resident, reserve) = if tiles.pool_pin { (1, POOL_PIN_DECODE_RESERVE_PAGES) } else { (2, AUTO_CACHE_RESERVE_PAGES) };
     let mut rows = adaptive_prompt_tile_rows_with_pool_pin(max_ctx as usize, cap, stages, tiles.pool_pin);
@@ -317,14 +435,29 @@ pub(crate) fn arena_tile_rows(
         for r in 0..stages {
             // (an even cut, as the placement makes it)
             let p = stage_pages(spec, r * n / stages..(r + 1) * n / stages, rows, max_ctx, options)?;
-            fits &= resident * p.prefill + p.all_moe + reserve <= POOL_PAGES;
+            fits &= resident * p.prefill + p.all_moe + reserve <= tiles.pool_pages;
         }
         if fits {
-            return Ok(rows);
+            return Ok((rows, None));
         }
         rows /= 2;
     }
-    Ok(NEMOCHONK_TILE_ROWS)
+    Ok((NEMOCHONK_TILE_ROWS, None))
+}
+
+/// Whether a stage whose session has `pool` command pages holds the prompt program of a tile wider
+/// than 1,024 rows beside the experts it keeps and the decode reserve; if not, that reserve.
+// TODO(rusty-bends-overhaul): a tile wider than 1,024 rows is admitted only if this holds for the
+// pages of the session each stage opens.
+fn wide_tile_room(p: crate::engine::nemochonk::cards::prefill_cache::StagePages, tile_rows: u32, pool: u64) -> Result<(), u64> {
+    // (tiles above 4,096 rows run with the pool pin, which keeps all experts resident)
+    let experts = match p.one_moe {
+        0 => 0,
+        _ if tile_rows > MAX_WIDE_MOE_ROWS => p.all_moe,
+        one => one.max(2_048),
+    };
+    let reserve = experts + POOL_PIN_DECODE_RESERVE_PAGES;
+    if p.prefill + reserve > pool { Err(reserve) } else { Ok(()) }
 }
 
 /// Protocol ceiling. Every requested width must also pass per-stage placement and arena checks.
@@ -576,7 +709,7 @@ pub fn plan_from_spec_with_formats(
         max_ctx,
         lanes,
         tile_rows,
-        resolve_prefill_slot_h()?,
+        prefill_slot_h()?,
         include_vision,
         drafter,
         kv_format,
@@ -742,16 +875,10 @@ pub(crate) fn plan_with_readers(
     if tile_rows > NEMOCHONK_TILE_ROWS {
         for s in &placement.stages {
             let p = stage_pages(spec, s.block_start..s.block_end, tile_rows, max_ctx, options)?;
-            // (tiles above 4,096 rows run with the pool pin, which keeps all experts resident)
-            let experts = match p.one_moe {
-                0 => 0,
-                _ if tile_rows > MAX_WIDE_MOE_ROWS => p.all_moe,
-                one => one.max(2_048),
-            };
-            let reserve = experts + POOL_PIN_DECODE_RESERVE_PAGES;
-            if p.prefill + reserve > POOL_PAGES {
+            let pool = options.tiles.pool_pages;
+            if let Err(reserve) = wide_tile_room(p, tile_rows, pool) {
                 return Err(format!(
-                    "stage {} [{}] {PREFILL_TILE_ENV}={tile_rows} ({PREFILL_SLOT_H_ENV}={prefill_slot_h}) at max_ctx={max_ctx} needs ~{} prefill command pages (+ {reserve} reserve) > {POOL_PAGES} command-page pool; use GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1, {PREFILL_TILE_ENV}=2048, {PREFILL_TILE_ENV}=auto or max_ctx<=262144",
+                    "stage {} [{}] {PREFILL_TILE_ENV}={tile_rows} ({PREFILL_SLOT_H_ENV}={prefill_slot_h}) at max_ctx={max_ctx} needs ~{} prefill command pages (+ {reserve} reserve) > {pool} command-page pool; use GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1, {PREFILL_TILE_ENV}=2048, {PREFILL_TILE_ENV}=auto or max_ctx<=262144",
                     s.rank, s.pci, p.prefill,
                 ));
             }
@@ -791,6 +918,9 @@ pub(crate) fn plan_with_readers(
 pub struct NemoChonkEngine {
     spec: ModelSpec,
     cluster: CardCluster,
+    /// The private profile with the wide command area the stage workers were started on, if the
+    /// load has that area. Declared after the cluster, so it goes after the workers have ended.
+    wide_profile: Option<crate::engine::shared::nic_profile::Wide>,
     drafter: Box<dyn NemoDrafter>,
     scheduler_cfg: SchedulerConfig,
     prefix: PrefixTracker,
@@ -854,6 +984,7 @@ impl NemoChonkEngine {
         Self {
             spec,
             cluster,
+            wide_profile: None,
             drafter,
             scheduler_cfg,
             prefix,
@@ -990,6 +1121,17 @@ pub(crate) fn interleave_from_env() -> Result<bool, String> {
 
 pub(crate) fn wave_pack_from_env() -> Result<bool, String> {
     scheduler_switch(WAVE_PACK_ENV, std::env::var_os(WAVE_PACK_ENV).as_deref())
+}
+
+/// Whether the load of `cfg` is one the wide prompt tiles were measured with
+/// ([`StageFormats::wide_tiles_measured`]): the launch and the server's check before it ask here.
+pub(crate) fn wide_tiles_measured(
+    cfg: &Qwen3Config, formats: &StageFormats, kv: crate::engine::nemochonk::spec::KvCacheFormat,
+) -> Result<bool, String> {
+    use crate::engine::nemochonk::cards::stage_loader::MeasuredLoad;
+    let boundaries = scheduler_switch(PREFIX_CHECKPOINTS_ENV, std::env::var_os(PREFIX_CHECKPOINTS_ENV).as_deref())?;
+    let load = MeasuredLoad { max_ctx: cfg.max_ctx, checkpoints: boundaries || cfg.prompt_store.is_some() };
+    Ok(formats.wide_tiles_measured(kv == crate::engine::nemochonk::spec::KvCacheFormat::Bf16, load))
 }
 
 // TODO(rusty-bends-overhaul): only draft batching defaults on and only literal 0 or 1 can override it.
@@ -1176,27 +1318,67 @@ pub(crate) fn open_live_for_alias(
     let tap_cfg = insight::capture(&nc_spec, kv_format)?;
     let capture = tap_cfg.is_some();
     let observe = readers.is_some() || capture;
-    let tile_policy = resolve_prefill_tile_policy()?;
-    let slot_h = resolve_prefill_slot_h()?;
-    let tile_rows =
-        resolve_arena_tile_rows_for_spec(tile_policy, &nc_spec, cards.len(), cfg.max_ctx, slot_h)?;
-    let (precheck, formats, settings) = formats.place_with_draft(
-        &nc_spec, settings, use_builtin_mtp.then_some((cards.len(), cfg.lanes)), true, |formats| plan_with_readers(
-            &nc_spec,
-            &pci_list,
-            cfg.max_ctx,
-            lanes,
-            tile_rows,
-            slot_h,
-            (vision_max_patches > 0).then_some(vision_max_patches),
-            plan_drafter,
-            Some(kv_format),
-            indexer_format,
-            &cfg.nemochonk_transport,
-            None,
-            readers,
-            formats,
-        ))?;
+    // The tiles and the plan of the load in the command area this thread plans with: the settings
+    // of the tiles follow that area, so they are read again for each area that is tried.
+    let plan_load = || -> Result<_, String> {
+        let tile_policy = resolve_prefill_tile_policy()?;
+        let slot_h = prefill_slot_h()?;
+        let (tile_rows, narrow_why) =
+            resolve_arena_tile_choice(tile_policy, &nc_spec, cards.len(), cfg.max_ctx, lanes, slot_h)?;
+        let placed = formats.place_with_draft(
+            &nc_spec, settings.clone(), use_builtin_mtp.then_some((cards.len(), cfg.lanes)), true, |formats| {
+                with_admitted_tiles(tile_policy, tile_rows, true, |rows| plan_with_readers(
+                    &nc_spec,
+                    &pci_list,
+                    cfg.max_ctx,
+                    lanes,
+                    rows,
+                    slot_h,
+                    (vision_max_patches > 0).then_some(vision_max_patches),
+                    plan_drafter,
+                    Some(kv_format),
+                    indexer_format,
+                    &cfg.nemochonk_transport,
+                    None,
+                    readers,
+                    formats,
+                ))
+            })?;
+        Ok((tile_policy, narrow_why, placed))
+    };
+    // The parent's choice of the command area is the one source of the plan above and of the
+    // profile the stage workers start on below; it holds until the workers have been started.
+    use crate::engine::direct_owner::{nemo_area, CommandArea, NemoArea, NEMO_WIDE};
+    let measured = wide_tiles_measured(cfg, &formats, kv_format)?;
+    let (offer, copy) = match nemo_area(readers.is_some(), cards.len(), lanes, measured)? {
+        NemoArea::Inherited => (None, None),
+        NemoArea::Common => (Some(false), None),
+        NemoArea::Offered(root) => match crate::engine::shared::nic_profile::Wide::of_reports(&root) {
+            Ok(copy) => (Some(true), Some(copy)),
+            Err(e) => {
+                eprintln!("[gaudium] common command area: no copy of {} with more room for commands ({e})", root.display());
+                (Some(false), None)
+            }
+        },
+    };
+    let (_area, wide_copy, (tile_policy, narrow_why, ((tile_rows, precheck), formats, settings))) = match offer {
+        None => (None, None, plan_load()?),
+        Some(available) => {
+            let (area, planned) = CommandArea::choose(available, plan_load)?;
+            let copy = copy.filter(|_| area.wide() > 0);
+            (Some(area), copy, planned)
+        }
+    };
+    if wide_copy.is_some() {
+        eprintln!(
+            "[gaudium] wide command area: {} MiB more for commands on each card, chosen for this load ({NEMO_WIDE}=0 keeps the common one)",
+            CommandArea::WIDE >> 20
+        );
+    }
+    if let Some(why) = &narrow_why {
+        eprintln!("[gaudium] {why}");
+    }
+    // (read while the choice of the command area above still holds)
     let prefill = PrefillOptions::for_load(cards.len(), lanes, tile_rows, &formats)?;
     let (report, total) = crate::engine::nemochonk::report_with_readers(&precheck.placement, readers.map_or(0, |w| w.bytes));
     let _ = report.matches_plan(total);
@@ -1251,6 +1433,7 @@ pub(crate) fn open_live_for_alias(
                 indexer_format,
                 vision_max_patches,
                 settings,
+                wide_profile: wide_copy.as_ref().map(|copy| copy.root().to_path_buf()),
             },
             &nc_spec,
             Some(&ask),
@@ -1333,6 +1516,7 @@ pub(crate) fn open_live_for_alias(
         ledger,
     )
     .with_formats(&formats);
+    engine.wide_profile = wide_copy;
     if let Some(checkpoint) = host {
         // (the formats this load resolved, which the command line may have chosen)
         engine.prefix.host = Some(super::scheduler::host::Host::new(
@@ -1619,6 +1803,7 @@ impl GenEngine for NemoChonkEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::nemochonk::cards::prefill_cache::POOL_PAGES;
     use crate::engine::nemochonk::cards::prefill_cache::{MixerSplit, TileOptions};
     use crate::engine::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH;
 
@@ -2200,23 +2385,23 @@ mod tests {
 
         // 3. Auto arena tile width selection NEVER picks 4096 and respects 2*prefill + all_moe + reserve <= 32,766:
         // Nano (1c, H=32 and H=64): stays at 1024 across all contexts.
-        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &nano, 1, 8_192, 32).unwrap(), 1_024);
-        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &nano, 1, 262_144, 32).unwrap(), 1_024);
-        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &nano, 1, 1_048_576, 32).unwrap(), 1_024);
-        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &nano, 1, 131_072, 64).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &nano, 1, 8_192, 1, 32).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &nano, 1, 262_144, 1, 32).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &nano, 1, 1_048_576, 1, 32).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &nano, 1, 131_072, 1, 64).unwrap(), 1_024);
         // Flash (4c, H=32): 1024 at <=32K, 2048 at 64K..262K (zero multi-bucket eviction), 1024 at 1M.
-        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 32_768, 32).unwrap(), 1_024);
-        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 65_536, 32).unwrap(), 2_048);
-        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 131_072, 32).unwrap(), 2_048);
-        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 262_144, 32).unwrap(), 2_048);
-        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 1_048_576, 32).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 32_768, 1, 32).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 65_536, 1, 32).unwrap(), 2_048);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 131_072, 1, 32).unwrap(), 2_048);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 262_144, 1, 32).unwrap(), 2_048);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 1_048_576, 1, 32).unwrap(), 1_024);
         // Flash (4c, H=64): 1024 throughout, two context lengths do not fit beside its experts.
-        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 32_768, 64).unwrap(), 1_024);
-        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 131_072, 64).unwrap(), 1_024);
-        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 262_144, 64).unwrap(), 1_024);
-        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 1_048_576, 64).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 32_768, 1, 64).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 131_072, 1, 64).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 262_144, 1, 64).unwrap(), 1_024);
+        assert_eq!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 1_048_576, 1, 64).unwrap(), 1_024);
         // Invalid slot_h fails closed pre-open.
-        assert!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 1_048_576, 128).is_err());
+        assert!(resolve_arena_tile_rows_for_spec(PrefillTilePolicy::Auto, &flash, 4, 1_048_576, 1, 128).is_err());
 
         // 3b. GAUDIUM_NEMO_PREFILL_POOL_PIN=0|1 fail-closed parser & single-active-bucket TILE=auto unlock:
         assert!(!parse_prefill_pool_pin(None).unwrap());
@@ -2257,15 +2442,93 @@ mod tests {
             (&nano, 1, 1_048_576, 64, true, pieces, 4_096),
             (&flash, 4, 262_144, 64, true, pieces, 4_096),
         ] {
-            let got = arena_tile_rows(PrefillTilePolicy::Auto, spec, cards, ctx, options(slot_h, pin, split)).unwrap();
+            let got = arena_tile_rows(PrefillTilePolicy::Auto, spec, cards, ctx, 1, options(slot_h, pin, split)).unwrap();
             assert_eq!(got, rows, "{cards} cards, {ctx}, H={slot_h}, pin {pin}, {split:?}");
         }
         for (slot_h, pin, split, ok) in [(64, true, pieces, true), (32, true, pieces, false), (64, false, pieces, false), (64, true, off, false)] {
-            let got = arena_tile_rows(PrefillTilePolicy::Fixed(8_192), &nano, 1, 262_144, options(slot_h, pin, split));
+            let got = arena_tile_rows(PrefillTilePolicy::Fixed(8_192), &nano, 1, 262_144, 1, options(slot_h, pin, split));
             assert_eq!(got.is_ok(), ok, "{got:?}");
         }
         for (left, cap, cards, rows) in [(8_192, 8_192, 1, 8_192), (4_096, 8_192, 1, 4_096), (262_144, 8_192, 4, 8_192), (131_072, 8_192, 4, 4_096)] {
             assert_eq!(adaptive_prompt_tile_rows_with_pool_pin(left, cap, cards, true), rows);
+        }
+        // The pages of the session decide: the widest tile a stage is given is the one whose prompt
+        // program, experts and reserve its pages hold, to the page.
+        {
+            use crate::engine::nemochonk::cards::prefill_cache::{pool_pages, StagePages};
+            let with = |pool| {
+                let mut o = options(64, true, pieces);
+                o.tiles.pool_pages = pool;
+                o
+            };
+            let common = with(POOL_PAGES);
+            assert_eq!(arena_tile_rows(PrefillTilePolicy::Auto, &nano, 1, 1_048_576, 1, common).unwrap(), 4_096);
+            // In the wide command area tiles of 1,024 rows stay resident beside the wide ones, and
+            // the pages of both decide at every context length, to the page.
+            let wide = pool_pages(96 << 20);
+            let users = |spec, cards, ctx, lanes, pool| arena_tile_choice(PrefillTilePolicy::Auto, spec, cards, ctx, lanes, with(pool)).unwrap();
+            let choice = |spec, cards, ctx, pool| users(spec, cards, ctx, 1, pool);
+            for ctx in [8_192u64, 262_144, 1_048_576] {
+                let both = |rows, pool| {
+                    let of = |rows| stage_pages(&nano, 0..nano.blocks.len(), rows, ctx, with(pool)).unwrap();
+                    let (full, narrow) = (of(rows), of(1_024));
+                    full.prefill + full.all_moe + narrow.prefill + narrow.all_moe + TWO_WIDTH_RESERVE_PAGES
+                };
+                // (the area as the card has it holds both widths up to 262,144 tokens; at the longest
+                // context the prompt programs are larger and a narrower width is chosen)
+                let need = both(4_096, wide);
+                assert!(need > POOL_PAGES && (need <= wide) == (ctx <= 262_144), "{ctx}: {need}");
+                assert_eq!(choice(&nano, 1, ctx, wide).0 == 4_096, need <= wide, "{ctx}");
+                assert_eq!(choice(&nano, 1, ctx, need), (4_096, None), "{ctx}");
+                let (rows, why) = choice(&nano, 1, ctx, need - 1);
+                assert!(rows < 4_096 && (rows == 1_024) == why.is_some(), "{ctx}: {rows} {why:?}");
+                // With one page more than the common area nothing wide fits: narrow tiles, and why.
+                let (rows, why) = choice(&nano, 1, ctx, POOL_PAGES + 1);
+                let (need, why) = (both(4_096, POOL_PAGES + 1), why.unwrap());
+                assert_eq!(rows, 1_024, "{ctx}");
+                assert!(why.contains(&format!("tiles of 4096 rows beside them need {need} command pages on stage 0, its session has {}", POOL_PAGES + 1)), "{why}");
+            }
+            assert!(choice(&flash, 4, 1_048_576, wide).0 <= 4_096);
+            // Each user has prompt programs of both widths: every further one needs their pages
+            // again, so a width that one user is given can be too much for several.
+            {
+                let ctx = 262_144;
+                let of = |rows| stage_pages(&nano, 0..nano.blocks.len(), rows, ctx, with(wide)).unwrap();
+                let (full, narrow) = (of(4_096), of(1_024));
+                let need = |lanes: u64| lanes * (full.prefill + narrow.prefill) + full.all_moe + narrow.all_moe + TWO_WIDTH_RESERVE_PAGES;
+                for lanes in 1..=4u64 {
+                    assert_eq!(users(&nano, 1, ctx, lanes as usize, need(lanes)), (4_096, None), "{lanes}");
+                    assert!(users(&nano, 1, ctx, lanes as usize, need(lanes) - 1).0 < 4_096, "{lanes}");
+                }
+                assert!(need(2) > need(1) && users(&nano, 1, ctx, 0, need(1)).0 == 4_096);
+            }
+            // Where two widths are resident the engine chooses the width unless one was asked for.
+            for (word, two, common) in [
+                (None, PrefillTilePolicy::Auto, PrefillTilePolicy::Fixed(1_024)),
+                (Some(" "), PrefillTilePolicy::Auto, PrefillTilePolicy::Fixed(1_024)),
+                (Some("1024"), PrefillTilePolicy::Fixed(1_024), PrefillTilePolicy::Fixed(1_024)),
+                (Some("4096"), PrefillTilePolicy::Fixed(4_096), PrefillTilePolicy::Fixed(4_096)),
+                (Some("auto"), PrefillTilePolicy::Auto, PrefillTilePolicy::Auto),
+            ] {
+                assert_eq!(tile_policy_of(word, with(wide).tiles), Ok(two), "{word:?}");
+                for one in [with(POOL_PAGES).tiles, TileOptions { pool_pin: false, ..with(wide).tiles }] {
+                    assert_eq!(tile_policy_of(word, one), Ok(common), "{word:?}");
+                }
+            }
+            assert!(tile_policy_of(Some("3000"), with(wide).tiles).is_err());
+            // Only a width the engine chose in the wide area is replaced by narrow tiles when memory is short.
+            let tiles = |pool| with(pool).tiles;
+            assert!(narrow_tiles_instead(PrefillTilePolicy::Auto, 4_096, tiles(wide)));
+            assert!(!narrow_tiles_instead(PrefillTilePolicy::Auto, 1_024, tiles(wide)));
+            assert!(!narrow_tiles_instead(PrefillTilePolicy::Auto, 4_096, tiles(POOL_PAGES)));
+            assert!(!narrow_tiles_instead(PrefillTilePolicy::Fixed(4_096), 4_096, tiles(wide)));
+            assert!(!narrow_tiles_instead(PrefillTilePolicy::Auto, 4_096, TileOptions { pool_pin: false, ..tiles(wide) }));
+            let p = StagePages { prefill: POOL_PAGES - 4_096, one_moe: 300, all_moe: 8_400 };
+            assert_eq!(wide_tile_room(p, 4_096, POOL_PAGES), Ok(()));
+            assert_eq!(wide_tile_room(StagePages { prefill: p.prefill + 1, ..p }, 4_096, POOL_PAGES), Err(4_096));
+            assert_eq!(wide_tile_room(StagePages { prefill: p.prefill + 1, ..p }, 4_096, POOL_PAGES + 1), Ok(()));
+            assert_eq!(wide_tile_room(p, 8_192, POOL_PAGES), Err(8_400 + POOL_PIN_DECODE_RESERVE_PAGES));
+            assert_eq!(wide_tile_room(p, 8_192, pool_pages(96 << 20)), Ok(()));
         }
         // Tiles of 4,096 rows at 1M: the pool holds the programs of a stage only in pieces.
         for (spec, blocks) in [(&nano, 0..nano.blocks.len()), (&flash, 32..48)] {

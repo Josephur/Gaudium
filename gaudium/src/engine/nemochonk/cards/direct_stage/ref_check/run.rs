@@ -146,7 +146,8 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
 
     let spec = NemoChonkSpec::from_dir(&model_dir).map_err(|e| e.to_string())?;
     let formats = StageFormats::from_env(&spec)?;
-    let mask_tail = PrefillOptions::for_load(n, lanes, border_rows, &formats)?.mask_tail;
+    let prompt_options = PrefillOptions::for_load(n, lanes, border_rows, &formats)?;
+    let (mask_tail, rest_rows) = (prompt_options.mask_tail, prompt_options.tiles.rest_rows(border_rows));
     let spec = spec.with_scan(&formats, true)?;
     let mut state_opts = spec.default_state_opts(max_ctx, lanes as u64);
     state_opts.kv_format = if bf16_kv {
@@ -657,6 +658,7 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
                                 false,
                                 prefill_buckets,
                                 mask_tail,
+                                rest_rows,
                             );
                         let is_last = pos + chunk == plen;
                         step_seq += 1;

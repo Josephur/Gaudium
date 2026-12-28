@@ -410,7 +410,7 @@ pub fn spawn_scoped_card_process(
     world_size: usize,
     tag_prefix: &str,
 ) -> Result<Child, String> {
-    spawn_with_grant(exe, worker_flag, sock_path, info, rank, world_size, tag_prefix, None, [])
+    spawn_with_grant(exe, worker_flag, sock_path, info, rank, world_size, tag_prefix, None, [], None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -424,6 +424,7 @@ pub(crate) fn spawn_with_grant(
     tag_prefix: &str,
     grant: direct_owner::Grant<'_>,
     settings: impl IntoIterator<Item = (&'static str, &'static str)>,
+    wide_profile: Option<&Path>,
 ) -> Result<Child, String> {
     let mut cmd = if let (Some(ig_root), Some(mod_id)) = (std::env::var_os("IG_ROOT"), info.module_id) {
         let igs = Path::new(&ig_root).join("bin").join("igs");
@@ -447,7 +448,10 @@ pub(crate) fn spawn_with_grant(
         c
     };
 
-    if std::env::var_os("GAUDIUM_DIRECT_ROUTED_PROFILE").is_some() {
+    if let Some(profile) = wide_profile {
+        // The copy with the wide command area its parent chose for the load ([`direct_owner::nemo_area`]).
+        direct_owner::wide_environment(&mut cmd, profile);
+    } else if std::env::var_os("GAUDIUM_DIRECT_ROUTED_PROFILE").is_some() {
         let _ = direct_owner::routed_environment(&mut cmd, 1)?;
     } else if g2cf_exec::runtime::dag_report_preflight().is_err() {
         direct_owner::stock_environment(&mut cmd)?;

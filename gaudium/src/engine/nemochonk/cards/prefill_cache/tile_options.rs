@@ -9,6 +9,8 @@ use crate::engine::nemochonk::experts::wide::{
 use crate::engine::nemochonk::runtime::engine::{
     parse_prefill_pool_pin, NEMOCHONK_TILE_ROWS, PREFILL_POOL_PIN_ENV, PREFILL_TILE_ENV,
 };
+use super::page_budget::{pool_pages, POOL_PAGES};
+use std::path::PathBuf;
 
 const SPLIT_ENV: &str = "GAUDIUM_NEMO_PREFILL_SPLIT_MIXER";
 const HOIST_ENV: &str = "GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS";
@@ -17,6 +19,9 @@ const ADAPTIVE_ENV: &str = "GAUDIUM_NEMO_PREFILL_ADAPTIVE_TILE";
 const SHORT_TILE_ENV: &str = "GAUDIUM_NEMO_PREFILL_SHORT_TILE";
 const SHARE_LANES_ENV: &str = "GAUDIUM_NEMO_CROSS_LANE_CACHE";
 
+/// The rows of an expert slot the engine chooses in the wide command area, for tiles wider than
+/// 1,024 rows ([`TileOptions::slot_rows`]).
+const WIDE_SLOT_H: u32 = 64;
 /// The narrowest tile of a short prompt on several cards.
 pub(crate) const SHORT_TILE_ROWS: u32 = 512;
 /// The most pieces of 1,024 rows a tile has.
@@ -72,6 +77,10 @@ pub(crate) struct TileOptions {
     pub short_tile: Option<u32>,
     /// Programs that touch no user's state serve every user.
     pub share_lanes: bool,
+    /// The command pages of a stage's session: those of the common area, or of the wide one where
+    /// the process runs on that profile ([`crate::engine::direct_owner::wide_commands_of`]). The
+    /// plan of a load and the stage that opens the card read it from the same two names.
+    pub pool_pages: u64,
 }
 
 impl Default for TileOptions {
@@ -82,13 +91,24 @@ impl Default for TileOptions {
             pool_pin: false,
             short_tile: None,
             share_lanes: false,
+            pool_pages: POOL_PAGES,
         }
     }
 }
 
 impl TileOptions {
     // TODO(rusty-bends-overhaul): a setting that needs another one is refused without it, never dropped.
+    #[cfg(test)]
     pub(super) fn parse(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        Self::parse_in(get, None)
+    }
+
+    /// [`Self::parse`] with the command area of the load: `area` where the parent of a load chose
+    /// it for the load it is starting, else that of the profile the process itself runs on (a
+    /// worker's is the one its parent started it on).
+    // TODO(rusty-bends-overhaul): a parent plans with its choice and a worker with the patch it was
+    // started on, which is the one its parent planned with.
+    pub(super) fn parse_in(get: impl Fn(&str) -> Option<String>, area: Option<u64>) -> Result<Self, String> {
         let word = |name: &str| get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         let on = |name: &str| match word(name).as_deref() {
             None | Some("0") => Ok(false),
@@ -102,7 +122,17 @@ impl TileOptions {
             Some("auto") => ZeroEdma::Auto,
             Some(other) => return Err(format!("{ZERO_EDMA_ENV} is 0, 1, gdp or auto, not {other:?}")),
         };
-        let split = match (on(SPLIT_ENV)?, on(HOIST_ENV)?, direct) {
+        let pool_pages = {
+            let [config, images] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"].map(|name| get(name).map(PathBuf::from));
+            pool_pages(area.unwrap_or_else(|| crate::engine::direct_owner::wide_commands_of(config.as_deref(), images.as_deref())))
+        };
+        // In the wide command area the engine chooses what a wide tile needs, each where its name is
+        // unset: mixers in pieces, expert slots of 64 rows and the pin. A name that is set, to 0 as
+        // well, keeps its meaning, and so does a load in the common area.
+        let chosen = |names: &[&str]| pool_pages > POOL_PAGES && names.iter().all(|name| word(name).is_none());
+        let hoist = on(HOIST_ENV)?;
+        let pieces = on(SPLIT_ENV)? || (chosen(&[SPLIT_ENV]) && !hoist && direct == ZeroEdma::Off);
+        let split = match (pieces, hoist, direct) {
             (true, true, direct) => MixerSplit::Hoisted(direct),
             (_, _, direct) if direct != ZeroEdma::Off => {
                 return Err(format!("{ZERO_EDMA_ENV} needs {SPLIT_ENV}=1 and {HOIST_ENV}=1"));
@@ -122,11 +152,58 @@ impl TileOptions {
         }
         Ok(Self {
             split,
-            slot_h: parse_prefill_slot_h(get(PREFILL_SLOT_H_ENV).as_deref())?,
-            pool_pin: parse_prefill_pool_pin(get(PREFILL_POOL_PIN_ENV).as_deref())?,
+            slot_h: if chosen(&[PREFILL_SLOT_H_ENV]) { WIDE_SLOT_H } else { parse_prefill_slot_h(get(PREFILL_SLOT_H_ENV).as_deref())? },
+            pool_pin: chosen(&[PREFILL_POOL_PIN_ENV]) || parse_prefill_pool_pin(get(PREFILL_POOL_PIN_ENV).as_deref())?,
             short_tile: adaptive.then_some(short),
             share_lanes: on(SHARE_LANES_ENV)?,
+            pool_pages,
         })
+    }
+
+    /// Whether a stage keeps two tile widths resident: the one its cards were opened with and
+    /// 1,024 rows, for short prompts and the rest of long ones. Only the wide command area has
+    /// the pages for both, and only the pin keeps other context lengths out of them.
+    pub(crate) const fn two_resident(&self) -> bool {
+        self.pool_pin && self.wide_commands() > 0
+    }
+
+    /// The widest tile whose load on `cards` cards takes the chained schedule without being asked:
+    /// on one card the widest one the engine admits by itself, on more cards 1,024 rows, the
+    /// widest their chain was measured with.
+    // TODO(rusty-bends-overhaul): the plan of a load and the stage that opens the card name the same
+    // width, so a chain the plan kept scratch for is the chain the stage runs.
+    pub(crate) const fn auto_chain_rows(&self, cards: usize) -> u32 {
+        if cards == 1 && self.two_resident() { MAX_WIDE_MOE_ROWS } else { NEMOCHONK_TILE_ROWS }
+    }
+
+    /// The width of a prompt's tiles on cards opened with tiles of `full`, where the length of
+    /// the prompt asks for `rows`: with two resident widths, one of those two.
+    // TODO(rusty-bends-overhaul): with two resident widths no prompt asks for a third one.
+    pub(crate) fn resident_width(&self, rows: u32, full: u32) -> u32 {
+        if self.two_resident() && rows < full { NEMOCHONK_TILE_ROWS.min(full) } else { rows.min(full) }
+    }
+
+    /// The rows a masked prompt cuts its rest into below a full tile of `full`: with two resident
+    /// widths the narrow one, which is prepared at the start, so the rest never asks for a third
+    /// width. Without them `None`, and the rest takes its largest power of two.
+    // TODO(rusty-bends-overhaul): `Some` only where the narrow width is resident beside a wider full one.
+    pub(crate) const fn rest_rows(&self, full: u32) -> Option<usize> {
+        if self.two_resident() && full > NEMOCHONK_TILE_ROWS { Some(NEMOCHONK_TILE_ROWS as usize) } else { None }
+    }
+
+    /// The bytes of commands a stage with these settings asks for beyond the common ones.
+    pub(crate) const fn wide_commands(&self) -> u64 {
+        self.pool_pages.saturating_sub(POOL_PAGES) * 4096
+    }
+
+    /// The slot height of the experts of a tile of `rows`. In the wide command area the height that
+    /// was asked for is that of tiles wider than 1,024 rows, and narrower tiles keep the common one:
+    /// their experts have few rows each, so slots of 64 rows are mostly padding (a tile of 1,024
+    /// rows ran 280 ms with them and 247 to 251 ms with slots of 32).
+    // TODO(rusty-bends-overhaul): the height a program is built with is the one its pages and its
+    // scratch were counted with; outside the wide command area it is the one asked for.
+    pub(crate) const fn slot_rows(&self, rows: u32) -> u32 {
+        if self.wide_commands() > 0 && rows <= NEMOCHONK_TILE_ROWS { DEFAULT_PREFILL_SLOT_H } else { self.slot_h }
     }
 
     /// The widest tile these settings run.
@@ -205,6 +282,110 @@ mod tests {
 
     fn set(vars: &[(&str, &str)]) -> Result<TileOptions, String> {
         TileOptions::parse(|name| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| (*v).to_owned()))
+    }
+
+    #[test]
+    fn slots_of_64_rows_are_for_tiles_wider_than_1024_rows_in_the_wide_command_area() {
+        let wide = TileOptions { slot_h: 64, pool_pages: pool_pages(96 << 20), ..Default::default() };
+        assert_eq!([512, 1_024, 2_048, 4_096, 8_192].map(|rows| wide.slot_rows(rows)), [32, 32, 64, 64, 64]);
+        // Elsewhere, and with the common height, every width has the height that was asked for.
+        let common = TileOptions { slot_h: 64, ..Default::default() };
+        assert_eq!([512, 1_024, 4_096].map(|rows| common.slot_rows(rows)), [64; 3]);
+        let low = TileOptions { pool_pages: wide.pool_pages, ..Default::default() };
+        assert_eq!([512, 1_024, 4_096].map(|rows| low.slot_rows(rows)), [32; 3]);
+    }
+
+    #[test]
+    fn the_wide_command_area_chooses_what_is_unset_and_keeps_what_is_set() {
+        let wide = [("SCAL_CFG_OVERRIDE_PATH", "/p/config-wide.json"), ("HABANA_SCAL_BIN_PATH", "/p/images")];
+        let with = |more: &[(&'static str, &'static str)]| set(&[&wide[..], more].concat());
+        let o = with(&[]).unwrap();
+        assert_eq!((o.split, o.slot_h, o.pool_pin), (MixerSplit::Loop, 64, true));
+        assert!(o.two_resident() && o.auto_chain_rows(1) == 4_096 && o.auto_chain_rows(4) == 1_024 && o.check_rows(4_096).is_ok());
+        assert_eq!([512, 1_024, 4_096].map(|rows| o.slot_rows(rows)), [32, 32, 64]);
+        // Each name that is set keeps its meaning, also when it says 0, and leaves the others chosen.
+        for (name, value, want) in [
+            (SPLIT_ENV, "0", (MixerSplit::Off, 64, true)),
+            (SPLIT_ENV, "1", (MixerSplit::Loop, 64, true)),
+            (PREFILL_SLOT_H_ENV, "32", (MixerSplit::Loop, 32, true)),
+            (PREFILL_POOL_PIN_ENV, "0", (MixerSplit::Loop, 64, false)),
+            (PREFILL_POOL_PIN_ENV, "1", (MixerSplit::Loop, 64, true)),
+        ] {
+            let o = with(&[(name, value)]).unwrap();
+            assert_eq!((o.split, o.slot_h, o.pool_pin), want, "{name}={value}");
+        }
+        assert_eq!(with(&[(SPLIT_ENV, "1"), (HOIST_ENV, "1")]).unwrap().split, MixerSplit::Hoisted(ZeroEdma::Off));
+        // A setting that needs another one is refused as in the common area, never completed.
+        assert!(with(&[(HOIST_ENV, "1")]).unwrap_err().contains(SPLIT_ENV));
+        assert!(with(&[(ZERO_EDMA_ENV, "1")]).unwrap_err().contains(SPLIT_ENV));
+        assert_eq!(with(&[(HOIST_ENV, "0"), (ZERO_EDMA_ENV, "0")]).unwrap().split, MixerSplit::Loop);
+        // Without the pin one width is resident, and the chain keeps its range.
+        let loose = with(&[(PREFILL_POOL_PIN_ENV, "0")]).unwrap();
+        assert!(!loose.two_resident() && loose.auto_chain_rows(1) == 1_024);
+        // The common area chooses nothing.
+        let common = set(&[]).unwrap();
+        assert_eq!(common, TileOptions::default());
+        assert!(!common.two_resident() && common.auto_chain_rows(1) == 1_024);
+        let pinned = set(&[(PREFILL_POOL_PIN_ENV, "1")]).unwrap();
+        assert!(!pinned.two_resident() && pinned.auto_chain_rows(1) == 1_024);
+    }
+
+    #[test]
+    fn a_parents_choice_and_else_the_profile_give_the_command_area() {
+        let wide = [("SCAL_CFG_OVERRIDE_PATH", "/p/config-wide.json"), ("HABANA_SCAL_BIN_PATH", "/p/images")];
+        let pages = |vars: &[(&str, &str)], area| {
+            TileOptions::parse_in(|name| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| (*v).to_owned()), area).map(|o| o.pool_pages)
+        };
+        let (common, more) = (POOL_PAGES, POOL_PAGES + 24_576);
+        for (vars, area, want) in [
+            // A process by itself, and a worker: the patch it was started on.
+            (&[][..], None, common),
+            (&wide[..], None, more),
+            // A parent plans with its choice, whatever its own profile says.
+            (&[][..], Some(96 << 20), more),
+            (&wide[..], Some(0), common),
+        ] {
+            assert_eq!(pages(vars, area), Ok(want), "{vars:?} {area:?}");
+        }
+        // The engine's other choices follow the area that was chosen, not the profile.
+        let chosen = TileOptions::parse_in(|_| None, Some(96 << 20)).unwrap();
+        assert_eq!((chosen.split, chosen.slot_h, chosen.pool_pin), (MixerSplit::Loop, 64, true));
+        let kept = TileOptions::parse_in(|name| wide.iter().find(|(n, _)| *n == name).map(|(_, v)| (*v).to_owned()), Some(0)).unwrap();
+        assert_eq!((kept.split, kept.slot_h, kept.pool_pin), (MixerSplit::Off, TileOptions::default().slot_h, false));
+    }
+
+    #[test]
+    fn with_two_resident_widths_no_prompt_asks_for_a_third() {
+        let two = TileOptions { pool_pin: true, pool_pages: pool_pages(96 << 20), ..Default::default() };
+        for full in [1_024, 2_048, 4_096] {
+            for rows in [1_024, 2_048, 4_096, 8_192] {
+                let got = two.resident_width(rows, full);
+                assert_eq!(got, if rows >= full { full } else { 1_024 }, "{rows} of {full}");
+                // One resident width: the width the length asked for, never above the cards'.
+                for one in [TileOptions { pool_pin: true, ..Default::default() }, TileOptions { pool_pages: two.pool_pages, ..Default::default() }] {
+                    assert_eq!(one.resident_width(rows, full), rows.min(full));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_wide_patch_of_the_process_own_images_gives_more_command_pages() {
+        let (config, images) = ("SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH");
+        let wide = set(&[(config, "/p/config-wide.json"), (images, "/p/images")]).unwrap();
+        assert_eq!((wide.pool_pages, wide.wide_commands()), (POOL_PAGES + 24_576, 96 << 20));
+        for vars in [
+            vec![],
+            vec![(config, "/p/config-wide.json")],
+            vec![(images, "/p/images")],
+            vec![(config, "/p/config.json"), (images, "/p/images")],
+            vec![(config, "/p/mme-sram-wide.json"), (images, "/p/images")],
+            vec![(config, "/p/config-wide.json"), (images, "/q/images")],
+            vec![(config, "config-wide.json"), (images, "images")],
+        ] {
+            let o = set(&vars).unwrap();
+            assert_eq!((o.pool_pages, o.wide_commands()), (POOL_PAGES, 0), "{vars:?}");
+        }
     }
 
     #[test]

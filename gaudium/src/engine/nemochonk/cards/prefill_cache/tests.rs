@@ -85,11 +85,35 @@ fn masked_prefill_defaults_only_to_one_lane_of_one_card_with_v2_experts() {
         (1, 1, 1024, StageFormats::BF16, false),
         (1, 1, 1024, checked, false),
     ] {
-        let auto = PrefillOptions::automatic_mask(cards, lanes, rows, &formats);
+        let auto = PrefillOptions::automatic_mask(cards, lanes, rows, &formats, TileOptions::default());
         for (raw, expected) in [(None, want), (Some("1"), true), (Some("0"), false)] {
             let get = |name: &str| if name.ends_with("_MASK_TAIL") { raw.map(str::to_owned) } else { None };
             assert_eq!(PrefillOptions::parse(get, auto).unwrap().mask_tail, expected);
         }
+    }
+}
+
+#[test]
+fn masked_prefill_defaults_to_wide_tiles_only_beside_a_resident_narrow_width() {
+    let v2 = StageFormats { v2_experts: true, ..StageFormats::BF16 };
+    // (the wide command area with the pin: 4,096 and 1,024 rows are resident)
+    let two = TileOptions { pool_pin: true, pool_pages: super::page_budget::pool_pages(96 << 20), ..Default::default() };
+    assert_eq!((two.rest_rows(4_096), two.rest_rows(2_048), two.rest_rows(1_024)), (Some(1_024), Some(1_024), None));
+    let one = TileOptions { pool_pin: true, ..Default::default() };
+    assert_eq!((one.rest_rows(4_096), TileOptions { pool_pin: false, ..two }.rest_rows(4_096)), (None, None));
+    for (cards, lanes, rows, formats, tiles, want) in [
+        (1, 1, 4096, v2, two, true),
+        (1, 1, 1024, v2, two, true),
+        // (where 4,096 rows do not fit, the engine takes 2,048 beside 1,024)
+        (1, 1, 2048, v2, two, true),
+        // A width the engine never takes, more lanes or cards, one width, or the exact path: not by itself.
+        (1, 1, 8192, v2, two, false),
+        (1, 2, 4096, v2, two, false),
+        (4, 1, 4096, v2, two, false),
+        (1, 1, 4096, v2, one, false),
+        (1, 1, 4096, StageFormats::BF16, two, false),
+    ] {
+        assert_eq!(PrefillOptions::automatic_mask(cards, lanes, rows, &formats, tiles), want, "{cards} {lanes} {rows}");
     }
 }
 
@@ -2845,7 +2869,7 @@ fn check_masked_scans(cap: u32, buffers: &[Span], mut plan: impl FnMut(PrefillPr
         }
         // One row over an edge is a reading step, never a padded program of the preceding class.
         let at = ctx_bucket as usize;
-        assert_eq!(plan_prompt_tile(at, at + 1, 1024, false, true, true), (1, false));
+        assert_eq!(plan_prompt_tile(at, at + 1, 1024, false, true, true, None), (1, false));
         assert_eq!(can_use_cached_prefill(false, false, false, false, at as u64, 1, 1, &[0], cap), None);
         let next = at as u64 + 1;
         assert_eq!(ctx_bucket_for(next, cap * 2), Ok(ctx_bucket * 2));

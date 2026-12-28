@@ -55,7 +55,7 @@ pub use mtp_inline::emit_bf16_sram_mtp_moe_inline;
 pub use paired_v2::check_v2_overlap;
 pub use plan::{WideMoeScratchLayout, WidePlan};
 pub use plan_v2::{
-    estimate_v2_moe_block_pages, parse_prefill_slot_h, resolve_prefill_slot_h,
+    estimate_v2_moe_block_pages, parse_prefill_slot_h,
     v2_fp8_128_short_rows_active, V2ScratchLayout, V2WidePlan, DEFAULT_PREFILL_SLOT_H,
     PREFILL_SLOT_H_ENV, SUPPORTED_PREFILL_SLOT_H, V2_MAX_WIDE_MOE_ROWS, V2_SRAM_BANK_MAX_BYTES,
 };

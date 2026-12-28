@@ -37,21 +37,37 @@ impl PrefillOptions {
         Self::from_env_with_default(false)
     }
 
-    // TODO(rusty-bends-overhaul): only a single lane on one card with the measured V2 expert
-    // width defaults to masking. The scheduler and each worker use the same resolved formats.
-    pub(super) fn automatic_mask(cards: usize, lanes: usize, rows: u32, formats: &StageFormats) -> bool {
-        cards == 1 && lanes == 1 && rows == 1024 && formats.v2_experts && !formats.checked_tiles(rows)
+    // TODO(rusty-bends-overhaul): only a single lane on one card with V2 experts defaults to
+    // masking: with 1,024 rows, or with a wider tile the engine takes by itself (up to 4,096 rows)
+    // that keeps 1,024 rows resident for the rest of a prompt. No such load builds a program for
+    // the last rows of a prompt. The scheduler and each worker use the same formats and tiles.
+    pub(super) fn automatic_mask(cards: usize, lanes: usize, rows: u32, formats: &StageFormats, tiles: TileOptions) -> bool {
+        let measured = rows == 1024 || (rows <= tiles.auto_chain_rows(cards) && tiles.rest_rows(rows).is_some());
+        cards == 1 && lanes == 1 && measured && formats.v2_experts && !formats.checked_tiles(rows)
     }
 
     pub(crate) fn for_load(cards: usize, lanes: usize, rows: u32, formats: &StageFormats) -> Result<Self, String> {
-        Self::from_env_with_default(Self::automatic_mask(cards, lanes, rows, formats))
+        // (the tiles of the load first: they say whether the rest of a prompt has a resident width)
+        let tiles = Self::from_env_with_default(false)?.tiles;
+        Self::from_env_with_default(Self::automatic_mask(cards, lanes, rows, formats, tiles))
     }
 
     fn from_env_with_default(automatic: bool) -> Result<Self, String> {
-        Self::parse(|name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()), automatic)
+        // (a parent that chose the command area of the load it is starting plans with its choice)
+        Self::parse_in(
+            |name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()),
+            automatic,
+            crate::engine::direct_owner::CommandArea::chosen(),
+        )
     }
 
+    #[cfg(test)]
     pub(super) fn parse(get: impl Fn(&str) -> Option<String>, automatic: bool) -> Result<Self, String> {
+        Self::parse_in(get, automatic, None)
+    }
+
+    /// [`Self::parse`] for a load whose command area has `area` bytes beyond the common one, if chosen.
+    fn parse_in(get: impl Fn(&str) -> Option<String>, automatic: bool, area: Option<u64>) -> Result<Self, String> {
         let on = |name: &str| match get(name).as_deref() {
             None | Some("0") => Ok(false),
             Some("1") => Ok(true),
@@ -67,7 +83,7 @@ impl PrefillOptions {
         let dag_order = PrefillDagOrder::parse(get(DAG_ORDER_ENV).as_deref())?
             .with_schedule(Schedule::parse(get(SCHED_ENV).as_deref().map(OsStr::new))?);
         let mask_tail = parse_mask_tail(get(MASK_TAIL_ENV).as_deref(), automatic)?;
-        Ok(Self { split_scan, mask_tail, wave_order, dag_order, head_pingpong, tiles: TileOptions::parse(&get)? })
+        Ok(Self { split_scan, mask_tail, wave_order, dag_order, head_pingpong, tiles: TileOptions::parse_in(&get, area)? })
     }
 
     /// Leave an explicit prefill policy alone when only the writing schedule was automatic.

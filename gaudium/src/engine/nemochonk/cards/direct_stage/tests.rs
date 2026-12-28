@@ -2308,6 +2308,7 @@ fn prefill_pool_pin_zero_wide_moe_evictions_nano_and_flash_8k_to_1m() {
                             &mut prefill_cache,
                             &flight,
                             &[],
+                            |_| false,
                             &mut pool,
                             |s| s.free(),
                             target,
@@ -2402,6 +2403,7 @@ fn prefill_pool_pin_zero_wide_moe_evictions_nano_and_flash_8k_to_1m() {
                             &mut prefill_cache,
                             &flight,
                             &[],
+                            |_| false,
                             &mut pool,
                             |s| s.free(),
                             target,
@@ -2520,7 +2522,7 @@ fn masked_prefill_reuses_one_expert_width_across_measured_sequence() {
             let mut start = 0;
             let before = (tiles.stats().misses, wide.stats().misses);
             while start < len {
-                let (n, _) = plan_prompt_tile(start, len, 1024, false, true, true);
+                let (n, _) = plan_prompt_tile(start, len, 1024, false, true, true, None);
                 let width = prefill::masked_width(n as u32, 1024);
                 assert_eq!(width, 1024);
                 let (mut key, plan, keys) = expert_tile(width, blocks.clone());

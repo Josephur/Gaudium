@@ -828,9 +828,10 @@ pub(super) fn print_tail() {
          \x20                       prompt pieces; the score rounding stays the same), default 0,\n\
          \x20                       GAUDIUM_NEMO_PREFILL_MASK_TAIL=0|1 to run a partial prompt in one\n\
          \x20                       padded wide tile with masked state and cache writes (default on\n\
-         \x20                       for one card, one lane and 1,024-row tiles with V2 FP8 experts\n\
-         \x20                       outside the exact tile path, otherwise off. When enabled it\n\
-         \x20                       overrides PREFILL_BUCKETS and reads up to 16 rows as steps),\n\
+         \x20                       for one card, one lane and V2 FP8 experts outside the exact tile\n\
+         \x20                       path, with 1,024-row tiles or with wider tiles of the engine's own\n\
+         \x20                       choice that keep 1,024 rows resident for the rest, otherwise off. When\n\
+         \x20                       enabled it overrides PREFILL_BUCKETS and reads up to 16 rows as steps),\n\
          \x20                       GAUDIUM_NEMO_PREFILL_BUCKETS=0|1 to split non-1,024 prompt tails into\n\
          \x20                       canonical cached tile widths (512..=1) and prewarm them under\n\
          \x20                       GAUDIUM_NEMO_PREWARM=1, default 0,\n\
@@ -853,6 +854,21 @@ pub(super) fn print_tail() {
          \x20                       auto picks 1024..8192 within zero-eviction command-page and HBM\n\
          \x20                       headroom, selecting 8192 only when SLOT_H=64 + SPLIT_MIXER=1 +\n\
          \x20                       POOL_PIN=1 are active and admitted),\n\
+         \x20                       where the process runs on a config-wide.json beside its own Reports\n\
+         \x20                       images (224 MiB for commands, 96 MiB of memory on each card) a stage\n\
+         \x20                       keeps tiles of 1,024 rows beside a wider width, and each of these that\n\
+         \x20                       is unset is the engine's choice: GAUDIUM_NEMO_PREFILL_TILE=auto (4096 or\n\
+         \x20                       2048 rows if the command pages and the memory hold both widths for every\n\
+         \x20                       user, else 1024 with a line in the log), slots of 64 rows for tiles wider\n\
+         \x20                       than 1,024, GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1 and\n\
+         \x20                       GAUDIUM_NEMO_PREFILL_POOL_PIN=1; a name that is set keeps its value,\n\
+         \x20                       GAUDIUM_NEMO_WIDE_COMMANDS=0 keeps the engine from choosing that wide command\n\
+         \x20                       area itself: unset, a load of one lane on one card without a reader, with V2\n\
+         \x20                       FP8 experts beside BF16 mixers and BF16 K/V, a context of at most 262,144 and\n\
+         \x20                       no prompt store or GAUDIUM_NEMO_PREFIX_CHECKPOINTS=1, starts its stage workers\n\
+         \x20                       on a private copy of their staged Reports profile with the SDK's wide patch if\n\
+         \x20                       the plan with 96 MiB more on the card fits, and in the common area with a line\n\
+         \x20                       in the log if not; any other load keeps the common area,\n\
          \x20                       GAUDIUM_NEMO_PREFILL_SLOT_H=32|64 for opt-in 64-token stacked-row V2 FP8\n\
          \x20                       prefill slots (default 32; 64 uses 2x64 bit-exact MME tiles with fewer\n\
          \x20                       expert unpacks while writing/decode steps always stay <=32),\n\

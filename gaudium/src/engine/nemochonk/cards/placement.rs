@@ -262,19 +262,39 @@ fn stream_bytes(rows: u64, dim: u64, topk: u64, stream_row_bytes: u64) -> Result
     add(add(add(streams, emb_and_handoff)?, opos)?, 4 << 20)
 }
 
+/// Whether the stage of `arena` takes the measured order without being asked: a layout whose
+/// order was measured, with tiles no wider than the widest that order was measured with there.
+// TODO(rusty-bends-overhaul): a stage chains by itself only where the plan of its load did.
+pub(super) fn auto_order_layout(spec: &NemoChonkSpec, arena: &super::stage_loader::StageArenaPlan, tiles: TileOptions) -> bool {
+    arena.border_rows <= tiles.auto_chain_rows(arena.world_size)
+        && StageFormats::native_layout(spec, arena.world_size, arena.lanes as u64)
+}
+
 // TODO(rusty-bends-overhaul): a chained preset must fit the arena planned for this stage before opening it.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) fn check_chain_scratch(
     spec: &NemoChonkSpec,
     arena: &super::stage_loader::StageArenaPlan,
 ) -> Result<(), String> {
-    let rows = arena.border_rows.min(1024);
+    chain_scratch_fits(spec, arena, PrefillOptions::from_env()?.tiles)
+}
+
+/// [`check_chain_scratch`] under `tiles`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn chain_scratch_fits(
+    spec: &NemoChonkSpec,
+    arena: &super::stage_loader::StageArenaPlan,
+    tiles: TileOptions,
+) -> Result<(), String> {
+    let rows = arena.border_rows.min(tiles.auto_chain_rows(arena.world_size));
     let residual = ResidualContract::from_spec(spec, TensorDtype::Bf16)?;
     let streams = stream_bytes(u64::from(rows), spec.dim, spec.dsa.topk, residual.bytes_per_row()?)?;
     let block = arena.blocks.iter().map(|b| &spec.blocks[b.block_idx])
         .find(|b| b.kind.has_moe()).ok_or("chained scheduling requires a V2 expert block")?;
     let cfg = MoeBlockConfig::from_block_with_precisions(spec, block, arena.formats.dense, arena.formats.moe_latent)?;
-    let work = chained_scratch(&cfg, rows, PrefillOptions::from_env()?.tiles.slot_h)?;
+    // (as `describe_prefill` sizes it: the full width and, beside a wider one, 1,024 rows with their own slots)
+    let narrow = rows.min(crate::engine::nemochonk::runtime::engine::NEMOCHONK_TILE_ROWS);
+    let work = chained_scratch(&cfg, rows, tiles.slot_rows(rows))?.max(chained_scratch(&cfg, narrow, tiles.slot_rows(narrow))?);
     if rows < 64 || add(work, streams)? > arena.scratch.bytes {
         return Err(format!("stage {} needs a wide tile with the native prefill chain scratch reservation", arena.rank));
     }
@@ -362,14 +382,22 @@ pub(super) fn describe_prefill(
             if formats.checked_tiles(opts.tile_rows) && r_wide > 1024 {
                 return Some(bf16);
             }
-            let v2 = WideMoeScratchLayout::max_bytes_for_v2_slot_h(c, r_wide, true, c.expert_hidden_dim, prefill_slot_h).ok()?;
-            Some(bf16.max(v2))
+            let v2_of = |rows: u32| WideMoeScratchLayout::max_bytes_for_v2_slot_h(c, rows, true, c.expert_hidden_dim, tiles.slot_rows(rows)).ok();
+            // (in the wide command area a second width of 1,024 rows runs with its own slot height)
+            let narrow = if tiles.wide_commands() > 0 { v2_of(r_wide.min(crate::engine::nemochonk::runtime::engine::NEMOCHONK_TILE_ROWS))? } else { 0 };
+            Some(bf16.max(v2_of(r_wide)?).max(narrow))
         };
         let wide_need = [&wide_moe_bf16, &wide_moe_fmt].into_iter().flatten().filter_map(need_for).max().unwrap_or(0);
         // One transient slab serves the whole stage. Writing steps and separate programs keep their size.
         let chained = if chain && prefill {
             let cfg = wide_moe_fmt.as_ref().ok_or("missing V2 prefill geometry")?;
-            chained_scratch(cfg, r_wide, prefill_slot_h)?
+            let narrow = if tiles.wide_commands() > 0 {
+                let rows = r_wide.min(crate::engine::nemochonk::runtime::engine::NEMOCHONK_TILE_ROWS);
+                chained_scratch(cfg, rows, tiles.slot_rows(rows))?
+            } else {
+                0
+            };
+            chained_scratch(cfg, r_wide, tiles.slot_rows(r_wide))?.max(narrow)
         } else {
             0
         };
@@ -951,6 +979,9 @@ pub(super) fn direct_request(
     tiles: TileOptions,
     reserve_chain: bool,
 ) -> Result<PlacementRequest, String> {
+    // A parent plans through here and each of its workers places its own stage through here,
+    // so both take the wide command area out of the same cards.
+    let cards = wide_budgets(cards, tiles.wide_commands());
     let mut req = if reserve_chain {
         let desc = describe_prefill(spec, opts, cards.len(), formats, tiles, true)?;
         let mut request = PlacementRequest::from_desc(&desc, cards);
@@ -986,6 +1017,18 @@ pub(super) fn arena_budget(stage: &CardStagePlan, vision_weights: u64) -> Result
 /// host checkpoints are outside HBM. Draft rollback and kept scores are in it.
 // TODO(rusty-bends-overhaul): every admitted width fits its command pools and all aligned stage arenas including reserve.
 #[allow(clippy::too_many_arguments)]
+/// The budgets of cards whose stages open with `wide` bytes of commands beyond the common ones
+/// ([`TileOptions::wide_commands`]): each session takes them out of its card's memory, so they are
+/// part of every card's reserve before anything is placed.
+// TODO(rusty-bends-overhaul): every card of a load in the wide command area has exactly `wide`
+// bytes less for its stage, and a load in the common one what it had.
+fn wide_budgets(mut cards: Vec<CardBudget>, wide: u64) -> Vec<CardBudget> {
+    for card in &mut cards {
+        card.session_reserve_bytes = card.session_reserve_bytes.saturating_add(wide);
+    }
+    cards
+}
+
 pub(crate) fn plan_direct(
     spec: &NemoChonkSpec,
     opts: SpecPlacementOpts,
@@ -1005,7 +1048,7 @@ pub(crate) fn plan_direct(
     let auto_chain = formats.precision() == Some(crate::engine::fp8_graph::WeightPrecision::HybridMoeFp8)
         && StageFormats::native_layout(spec, cards.len(), opts.state.lanes)
         && opts.state.kv_format == crate::engine::nemochonk::spec::KvCacheFormat::Bf16
-        && (64..=1024).contains(&opts.tile_rows)
+        && (64..=tiles.auto_chain_rows(cards.len())).contains(&opts.tile_rows)
         && std::env::var_os(super::dag_sched::ENV).is_none()
         && std::env::var_os(super::decode_stage_join::STAGE_ORDER_ENV).is_none()
         && !std::env::var("GAUDIUM_NEMO_NO_DECODE_CACHE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1734,6 +1777,121 @@ mod tests {
         let err16 = plan_placement(&req16).unwrap_err();
         assert!(direct_hbm::is_no_room(&err16), "{err16}");
         assert!(err16.contains("kv ") && err16.contains("over"), "{err16}");
+    }
+
+    #[test]
+    fn the_wide_command_area_is_taken_out_of_every_card_before_anything_is_placed() {
+        use crate::engine::nemochonk::cards::prefill_cache::pool_pages;
+        use crate::engine::nemochonk::spec::tests::{flash_spec_for_tests, nano_spec_for_tests};
+        const WIDE: u64 = 96 * MIB;
+        let wide = TileOptions { pool_pages: pool_pages(WIDE), ..Default::default() };
+        assert_eq!((TileOptions::default().wide_commands(), wide.wide_commands()), (0, WIDE));
+        for (spec, pcis) in [
+            (nano_spec_for_tests(), "43:00.0"),
+            (flash_spec_for_tests(), "43:00.0,44:00.0,19:00.0,1a:00.0"),
+        ] {
+            let cards: Vec<_> = parse_pci_list(pcis).unwrap().into_iter().map(CardBudget::test_hl225).collect();
+            assert_eq!(wide_budgets(cards.clone(), 0), cards);
+            for (plain, more) in cards.iter().zip(wide_budgets(cards.clone(), WIDE)) {
+                assert_eq!(more, CardBudget { session_reserve_bytes: plain.session_reserve_bytes + WIDE, ..plain.clone() });
+            }
+            let opts = SpecPlacementOpts {
+                state: spec.default_state_opts(8192, 2),
+                max_step_rows: 16, tile_rows: 1024, prefix_slots: 0,
+                include_vision: false, include_mtp: true,
+                kernel_code_bytes_per_card: 16 * MIB, border_buffers: 2,
+            };
+            let plan = |cards: Vec<CardBudget>, tiles| plan_direct(&spec, opts, cards, None, 0, &StageFormats::BF16, tiles);
+            let (common, larger) = (plan(cards.clone(), TileOptions::default()).unwrap(), plan(cards.clone(), wide).unwrap());
+            assert_eq!(common.stages.len(), larger.stages.len());
+            for (a, b) in common.stages.iter().zip(&larger.stages) {
+                assert_eq!(b.session_reserve_bytes, a.session_reserve_bytes + WIDE, "stage {}", a.rank);
+                assert!(b.fits());
+            }
+            // A worker places its own stage from the cards as probed, as its parent did: both
+            // count the same bytes, with the wide area and without it.
+            for (tiles, parent) in [(TileOptions::default(), &common), (wide, &larger)] {
+                let req = direct_request(&spec, opts, cards.clone(), 0, &StageFormats::BF16, tiles, false).unwrap();
+                let own = super::super::stage_loader::compact::place(&spec, &req, opts.state, &StageFormats::BF16, None).unwrap();
+                let bytes = |p: &PlacementPlan| p.stages.iter().map(|s| (s.total_hbm_bytes, s.session_reserve_bytes)).collect::<Vec<_>>();
+                assert_eq!(bytes(&own), bytes(parent));
+            }
+            assert!(larger.stages.iter().zip(&common.stages).all(|(b, a)| b.total_hbm_bytes == a.total_hbm_bytes + WIDE));
+            // The least memory a card needs for the load grows by the wide area: a card with room
+            // for the common one alone is refused before it opens.
+            if cards.len() == 1 {
+                let fits = |usable: u64, tiles| {
+                    let mut tight = cards.clone();
+                    tight[0].usable_hbm_bytes = usable;
+                    plan(tight, tiles).is_ok()
+                };
+                let least = |tiles: TileOptions| {
+                    let (mut lo, mut hi) = (0u64, cards[0].usable_hbm_bytes / 4096);
+                    while lo + 1 < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if fits(mid * 4096, tiles) { hi = mid } else { lo = mid }
+                    }
+                    hi * 4096
+                };
+                let (plain, more) = (least(TileOptions::default()), least(wide));
+                assert!(more >= plain + WIDE && more <= plain + WIDE + MIB, "{plain} {more}");
+                assert!(fits(more, wide) && !fits(more - 4096, wide) && fits(more - 4096, TileOptions::default()));
+            }
+        }
+    }
+
+    /// The chain a load takes without being asked reaches the widest tile the engine admits by
+    /// itself: 1,024 rows, and 4,096 where two widths are resident. The plan keeps the scratch of
+    /// the chain, and the check a stage makes before it opens its card finds that scratch.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn a_load_with_two_resident_widths_chains_its_wide_tiles_without_being_asked() {
+        use crate::engine::nemochonk::cards::prefill_cache::{pool_pages, MixerSplit};
+        use crate::engine::nemochonk::cards::stage_loader::{FormatVars, StageArenaPlan};
+        use crate::engine::nemochonk::spec::tests::nano_spec_for_tests;
+        if [super::super::dag_sched::ENV, super::super::decode_stage_join::STAGE_ORDER_ENV, "GAUDIUM_NEMO_NO_DECODE_CACHE", "GAUDIUM_NEMO_PREFILL_CHAIN", "GAUDIUM_NEMO_V2_OVERLAP"]
+            .iter().any(|name| std::env::var_os(name).is_some())
+        {
+            return; // (a schedule that was asked for is not the automatic one)
+        }
+        let spec = nano_spec_for_tests();
+        let formats = StageFormats::resolve(&spec, FormatVars { moe_v2: Some("1"), ..Default::default() }).unwrap();
+        let wide = TileOptions { split: MixerSplit::Loop, slot_h: 64, pool_pin: true, pool_pages: pool_pages(96 * MIB), ..Default::default() };
+        let common = TileOptions { pool_pages: TileOptions::default().pool_pages, ..wide };
+        assert_eq!((wide.auto_chain_rows(1), common.auto_chain_rows(1), wide.auto_chain_rows(4)), (4_096, 1_024, 1_024));
+        assert!(formats.precision() == Some(crate::engine::fp8_graph::WeightPrecision::HybridMoeFp8) && StageFormats::native_layout(&spec, 1, 1));
+        let cards: Vec<_> = parse_pci_list("43:00.0").unwrap().into_iter().map(CardBudget::test_hl225).collect();
+        for (tiles, rows, chained) in [(wide, 4_096, true), (wide, 2_048, true), (wide, 1_024, true), (common, 4_096, false), (common, 1_024, true)] {
+            let opts = SpecPlacementOpts {
+                state: spec.default_state_opts(262_144, 1),
+                max_step_rows: 16, tile_rows: rows, prefix_slots: 0,
+                include_vision: false, include_mtp: true,
+                kernel_code_bytes_per_card: 16 * MIB, border_buffers: 2,
+            };
+            let placed = |reserve_chain| {
+                let req = direct_request(&spec, opts, cards.clone(), 0, &formats, tiles, reserve_chain).unwrap();
+                super::super::stage_loader::compact::place(&spec, &req, opts.state, &formats, None).unwrap()
+            };
+            let bytes = |p: &PlacementPlan| p.stages.iter().map(|s| s.total_hbm_bytes).collect::<Vec<_>>();
+            let plan = plan_direct(&spec, opts, cards.clone(), None, 0, &formats, tiles).unwrap();
+            assert_eq!(bytes(&plan), bytes(&placed(chained)), "{rows} {chained}");
+            let arena = |p: &PlacementPlan| {
+                StageArenaPlan::plan_with_formats(&spec, p, &arena_budget(&p.stages[0], 0).unwrap(), opts.state, rows, 2, opts.max_step_rows, &formats).unwrap()
+            };
+            let reserved = arena(&placed(true));
+            chain_scratch_fits(&spec, &reserved, tiles).unwrap();
+            // (the stage takes the measured order by itself exactly where the plan chained; on four
+            // cards only up to the 1,024 rows their order was measured with)
+            assert_eq!(auto_order_layout(&spec, &reserved, tiles), chained, "{rows}");
+            let four = StageArenaPlan { world_size: 4, ..reserved.clone() };
+            assert_eq!(auto_order_layout(&spec, &four, tiles), rows <= 1_024, "{rows}");
+            if chained {
+                assert_eq!(super::super::dag_sched::Schedule::automatic(&spec, &reserved, true, true), super::super::dag_sched::Schedule::ChainPolishBurst, "{rows}");
+            }
+            let mut tight = reserved.clone();
+            tight.scratch.bytes = 4096;
+            assert!(chain_scratch_fits(&spec, &tight, tiles).is_err(), "{rows}");
+        }
     }
 
     #[test]

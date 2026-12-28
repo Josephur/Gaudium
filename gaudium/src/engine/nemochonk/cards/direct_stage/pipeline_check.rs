@@ -212,7 +212,7 @@ pub fn run_pipeline_check(args: &[String]) -> Result<(), String> {
     let n_cards = parse_pci_list(&raw_pcis)?.len();
     let pipe_spec = NemoChonkSpec::from_dir(&model_dir).map_err(|e| e.to_string())?;
     let tile_rows =
-        arena_tile_rows(tile_policy, &pipe_spec, n_cards, max_ctx, options)?;
+        arena_tile_rows(tile_policy, &pipe_spec, n_cards, max_ctx, lanes.max(4), options)?;
     let (mut cluster, _placement, sock_dir) = spawn_live_cluster(&LiveClusterLaunch {
         model_dir,
         kernels_dir,
@@ -232,6 +232,7 @@ pub fn run_pipeline_check(args: &[String]) -> Result<(), String> {
         indexer_format: None,
         vision_max_patches: 0,
         settings: FormatSettings::from_env(),
+        wide_profile: None,
     })?;
     let world_size = cluster.world_size();
     let sched = || SchedulerConfig {

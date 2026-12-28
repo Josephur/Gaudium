@@ -22,6 +22,13 @@ const DIRECT_OFFSET_MARGIN_PAGES: u64 = 3_584;
 /// All the command pages of a card's session.
 pub(crate) const POOL_PAGES: u64 = (g2cf_exec::runtime::dag::MAX_STOCK_SHARED_BYTES / 4096) as u64;
 
+/// The command pages of a session that has `wide` more bytes of commands than the common ones
+/// ([`crate::engine::direct_owner::own_wide_commands`]).
+// TODO(rusty-bends-overhaul): never more pages than the session of the stage was opened with.
+pub(crate) const fn pool_pages(wide: u64) -> u64 {
+    POOL_PAGES + wide / 4096
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StagePages {
     /// The prompt programs of one tile width and context length.
@@ -163,7 +170,7 @@ fn split_pages(
             rows,
             true,
             V2_SRAM_BANK_MAX_BYTES,
-            options.tiles.slot_h,
+            options.tiles.slot_rows(rows),
         )?;
         let short_rows = plan.slot_rows >= 64 && v2_fp8_128_short_rows_active(d_lat, d_exp);
         estimate_v2_moe_block_pages(plan.n_waves, d_lat, d_exp, plan.slot_rows, short_rows)
@@ -174,7 +181,7 @@ fn split_pages(
 }
 
 // TODO(rusty-bends-overhaul): with what is admitted, the prompt programs, all experts and the decode
-// reserve stay within POOL_PAGES; `auto` above 8K adds at most AUTO_LONG_CTX_PAGES.
+// reserve stay within the pages of the stage's session; `auto` above 8K adds at most AUTO_LONG_CTX_PAGES.
 fn plan_direct(
     spec: &NemoChonkSpec,
     blocks: Range<usize>,
@@ -196,7 +203,7 @@ fn plan_direct(
     let gdp = if heads < 40 && options.head_pingpong { 350 } else { looped };
     let attention = if spec.n_heads >= 32 { 195 } else { 165 };
     let mut sum = pages.prefill + n.gdp * (gdp - looped);
-    let free = POOL_PAGES.saturating_sub(pages.all_moe + POOL_PIN_DECODE_RESERVE_PAGES + DIRECT_OFFSET_MARGIN_PAGES);
+    let free = tiles.pool_pages.saturating_sub(pages.all_moe + POOL_PIN_DECODE_RESERVE_PAGES + DIRECT_OFFSET_MARGIN_PAGES);
     // (without the pin the programs of two context lengths are resident)
     let mut room = if tiles.pool_pin { free } else { free / 2 };
     if mode == ZeroEdma::Auto && ctx_bucket_for(ctx, ctx as u32)? > 8_192 {
@@ -216,4 +223,30 @@ fn plan_direct(
     let full_sparse = sparse && admit(n.full_sparse, attention + scan_pages(ctx)?, 6);
     let direct = DirectOffsets { gdp, shared_sparse, full_sparse };
     Ok(Some((direct, if direct == DirectOffsets::default() { pages.prefill } else { sum })))
+}
+
+#[test]
+fn mixers_address_their_pieces_in_place_only_within_the_pages_of_the_session() {
+    use super::tile_options::{MixerSplit, TileOptions, ZeroEdma};
+    use crate::engine::nemochonk::spec::tests::{flash_spec_for_tests, nano_spec_for_tests};
+    let mut some = 0;
+    for spec in [nano_spec_for_tests(), flash_spec_for_tests()] {
+        for ctx in [8_192u64, 32_768, 262_144] {
+            let at = |pool| {
+                let tiles = TileOptions { split: MixerSplit::Hoisted(ZeroEdma::All), slot_h: 64, pool_pin: true, pool_pages: pool, ..Default::default() };
+                let options = PrefillOptions { tiles, ..Default::default() };
+                let pages = stage_pages(&spec, 0..spec.blocks.len(), 4_096, ctx, options).unwrap();
+                (direct_offsets(&spec, 0..spec.blocks.len(), 4_096, ctx, options).unwrap(), pages)
+            };
+            let (common, pages) = at(POOL_PAGES);
+            let (wide, _) = at(pool_pages(96 << 20));
+            // (a session with no page beyond its experts and reserves admits none)
+            let (none, _) = at(pages.all_moe + POOL_PIN_DECODE_RESERVE_PAGES + DIRECT_OFFSET_MARGIN_PAGES);
+            assert_eq!(none, DirectOffsets::default(), "{ctx}");
+            // (the recurrent mixers are asked first, so more pages never take them away)
+            assert!(wide.gdp || !common.gdp, "{ctx}: {common:?} {wide:?}");
+            some += usize::from(wide != DirectOffsets::default());
+        }
+    }
+    assert!(some > 0);
 }

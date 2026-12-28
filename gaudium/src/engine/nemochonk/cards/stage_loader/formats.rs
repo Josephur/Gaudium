@@ -227,6 +227,18 @@ impl FormatSettings {
     }
 }
 
+/// The longest context a load with wide prompt tiles was measured at.
+pub(crate) const WIDE_TILES_MEASURED_CTX: u64 = 262_144;
+
+/// What [`StageFormats::wide_tiles_measured`] asks of a load beyond its formats.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MeasuredLoad {
+    /// The context of the load, in positions.
+    pub max_ctx: u64,
+    /// The load saves prompt checkpoints on tile boundaries: to a prompt store, or in memory.
+    pub checkpoints: bool,
+}
+
 /// What a load runs in which format. The experts' router, the recurrent mixers' decay and beta, the
 /// index projections, norms and embeddings are BF16 or FP32 in every load; the drafter's layers and
 /// the target's head unless they are asked for by name.
@@ -309,6 +321,22 @@ impl StageFormats {
         draft_head: DraftShortlistConfig::disabled(),
         balance: StageBalance::Blocks,
     };
+
+    /// Whether the wide prompt tiles of one card were measured with a load like this one: V2 FP8
+    /// experts beside BF16 mixers and BF16 K/V (`kv_bf16`), outside the exact tile path, a context
+    /// of at most [`WIDE_TILES_MEASURED_CTX`], and no checkpoints on tile boundaries (their rows
+    /// are counted in tiles of 1,024). Any other load keeps the common command area and its tiles
+    /// of 1,024 rows until it is measured.
+    // TODO(rusty-bends-overhaul): false for a load all in BF16, with FP8 mixers or FP8 K/V, with a
+    // longer context, or with checkpoint saves.
+    pub(crate) fn wide_tiles_measured(&self, kv_bf16: bool, load: MeasuredLoad) -> bool {
+        self.v2_experts
+            && kv_bf16
+            && load.max_ctx <= WIDE_TILES_MEASURED_CTX
+            && !load.checkpoints
+            && [self.recurrent_mixers, self.attention_mixers] == [DensePrecision::Bf16; 2]
+            && !self.checked_tiles(4_096)
+    }
 
     pub(crate) fn checked_tiles(&self, rows: u32) -> bool {
         self.lbf16_trunk || self.balance == StageBalance::Reads || (rows > 1024 && self.runs_bf16())
@@ -1082,6 +1110,22 @@ mod tests {
         let v2 = StageFormats { v2_experts: true, ..StageFormats::BF16 };
         assert!(v2.check_exact(2048).is_ok() && !v2.checked_tiles(2048));
         assert!(StageFormats { balance: StageBalance::Reads, ..v2 }.check_exact(2048).is_err());
+        // The wide tiles were measured with V2 experts beside BF16 mixers and BF16 K/V, and nowhere else.
+        let load = MeasuredLoad { max_ctx: 262_144, checkpoints: false };
+        assert!(v2.wide_tiles_measured(true, load) && !v2.wide_tiles_measured(false, load) && !StageFormats::BF16.wide_tiles_measured(true, load));
+        // A longer context than the longest measured one, or checkpoint saves: as before.
+        assert!(v2.wide_tiles_measured(true, MeasuredLoad { max_ctx: 8_192, ..load }));
+        assert!(!v2.wide_tiles_measured(true, MeasuredLoad { max_ctx: 262_145, ..load }));
+        assert!(!v2.wide_tiles_measured(true, MeasuredLoad { max_ctx: 1_048_576, ..load }));
+        assert!(!v2.wide_tiles_measured(true, MeasuredLoad { checkpoints: true, ..load }));
+        for other in [
+            StageFormats { recurrent_mixers: DensePrecision::Fp8, ..v2 },
+            StageFormats { attention_mixers: DensePrecision::Fp8, ..v2 },
+            StageFormats { lbf16_trunk: true, ..v2 },
+            StageFormats { balance: StageBalance::Reads, ..v2 },
+        ] {
+            assert!(!other.wide_tiles_measured(true, load));
+        }
         assert_eq!((cut(Some("default")), cut(Some("FullFp8"))), (Ok(StageBalance::Blocks), Ok(StageBalance::FullFp8)));
         for bad in ["1", "0", "fp8", "bf16", "full-fp8", "auto"] {
             assert!(cut(Some(bad)).unwrap_err().contains(STAGE_BALANCE_ENV), "{bad}");

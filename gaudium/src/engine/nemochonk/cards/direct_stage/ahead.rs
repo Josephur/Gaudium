@@ -135,13 +135,23 @@ impl DirectStageBackend {
                     .as_mut()
                     .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
                 if built.is_some() {
-                    if live.session.free_command_pages() < target_free {
+                    // (the optional programs go before the preparation is given up)
+                    if !optional_prefill_room(
+                        &mut self.prefill_cache,
+                        &live.sram_guard,
+                        &[],
+                        |k| k.full_only,
+                        &mut live.session,
+                        |s| s.free_command_pages() >= target_free,
+                        |s, old| old.release(s),
+                    )? {
                         return Ok(());
                     }
                 } else if !reclaim_prefill_only_for_pool_pin(
                     &mut self.prefill_cache,
                     &live.sram_guard,
                     &[],
+                    |k| k.full_only,
                     &mut live.session,
                     |s| s.free_command_pages(),
                     target_free,

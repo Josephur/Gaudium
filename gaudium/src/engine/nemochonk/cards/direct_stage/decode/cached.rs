@@ -59,7 +59,8 @@ impl DirectStageBackend {
         // With the pin the rest of the pages belongs to the experts of the prompt.
         let pinned = self.prefill_pool_pin;
         let mut buckets = Vec::new();
-        for &target in if pinned { &[512u32, 2_048, 8_192][..] } else { &[512, 2_048, 8_192, 16_384] } {
+        let short = prefill_room::decode_set_short(pinned, self.prefill_options.tiles.pool_pages);
+        for &target in if short { &[512u32, 2_048, 8_192][..] } else { &[512, 2_048, 8_192, 16_384] } {
             if target > max_len && !buckets.is_empty() {
                 continue;
             }
@@ -71,7 +72,7 @@ impl DirectStageBackend {
 
         let mut compiled_count = 0usize;
         'outer: for (lane, ctx_bucket, sub_rows) in hot_shapes(self.arena.lanes, &buckets, max_width)
-            .filter(|&(_, _, width)| !pinned || matches!(width, 1 | 4))
+            .filter(|&(_, _, width)| !short || matches!(width, 1 | 4))
         {
             if self.decode_cache.stats().entries >= self.decode_cache.capacity() {
                 break 'outer;
@@ -92,7 +93,7 @@ impl DirectStageBackend {
             let live = guard
                 .as_mut()
                 .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
-            if live.session.free_command_pages() < prefill_room::decode_floor(pinned, compiled_count) {
+            if live.session.free_command_pages() < prefill_room::decode_floor(pinned, short, compiled_count) {
                 break 'outer;
             }
             let prog = match compile_unified_stage_writing(

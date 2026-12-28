@@ -39,6 +39,7 @@ fn left_out(key: &str) -> Option<&'static str> {
         k if k.ends_with("_ELF") => "graph compiler overrides, Direct authenticates pinned objects",
         "GAUDIUM_NEMO_ASYNC_BORDERS" | "GAUDIUM_NEMO_NO_DECODE_CACHE" | "GAUDIUM_NEMO_PREPARE_AHEAD"
         | "GAUDIUM_NEMO_PREWARM" | "GAUDIUM_NEMO_PROFILE" => "separate NemoChonk stage launcher",
+        "GAUDIUM_NEMO_WIDE_COMMANDS" => "parent chooses the command area, its NemoChonk stage workers start on that profile",
         "GAUDIUM_PREFILL" => "parent resolves graph prefill options",
         "GAUDIUM_CIRCUIT_BREAKER_TEST_NAN" => "fault injection must stay out of the worker",
         "GAUDIUM_MG_DRAFT_DEBUG" | "GAUDIUM_MG_KERNELS" | "GAUDIUM_MG_FP8_TRACE" | "GAUDIUM_MG_LANE_PAGES"

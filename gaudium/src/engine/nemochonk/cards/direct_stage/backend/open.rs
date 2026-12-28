@@ -121,8 +121,8 @@ impl DirectStageBackend {
         } else { None };
         let use_compact_reports = images.is_some() || g2cf_exec::runtime::dag_report_preflight().is_ok();
         let expert_blocks = arena.blocks.iter().filter(|b| matches!(b.ffn, FfnWeightsPlan::ShortcutMoe(_))).count();
-        let native = use_compact_reports && expert_blocks > 0 && arena.border_rows <= 1024
-            && StageFormats::native_layout(&spec, arena.world_size, arena.lanes as u64);
+        let native = use_compact_reports && expert_blocks > 0
+            && crate::engine::nemochonk::cards::placement::auto_order_layout(&spec, &arena, prefill_options.tiles);
         let automatic = native && !explicit && !bypass_decode_cache;
         let default_order = Schedule::automatic(
             &spec, &arena, automatic, prefill_chain || crate::engine::nemochonk::experts::wide::allow_auto_chain()?,
@@ -177,6 +177,8 @@ impl DirectStageBackend {
         let mut arena = arena;
         gaudium_base::before_a_card()?;
         let mut reader_lease = None;
+        let wide_commands = prefill_room::session_wide(tiles.wide_commands(), use_compact_reports, images.is_some())
+            .map_err(|why| format!("stage {}: {why}", arena.rank))?;
         let (mut session, has_compact_mme) = if use_compact_reports {
             let cfg = direct_owner::routed_config(
                 arena
@@ -185,7 +187,7 @@ impl DirectStageBackend {
                     .saturating_add(border_banks_hbm)
                     .saturating_add(routes::SETUP)
                     .checked_add(bytes).ok_or("reader HBM overflow")?,
-                0,
+                wide_commands,
             )?;
             let mut s = if let Some(images) = images {
                 let guards = crate::engine::shared::lease::Lease::acquire_for(queue_parent).map_err(|e| e.to_string())?;
