@@ -405,23 +405,14 @@ pub(super) fn run(
     live.set_phase("closing", "releasing Direct-SCAL block verifier");
     let looked = reports::last_look(&mut session);
     let outcome = outcome.map_err(|e| if serving { e } else { crate::engine::direct_refusal::settled_or_noted(e.to_string(), &mut session, &load.teardown).into() });
-    let retired = taps.map(Taps::close).transpose();
+    let retired = taps.map_or(Ok(()), Taps::close);
     #[cfg(feature = "rapid-family")]
     let drained_error = rapid.is_some() && outcome.is_err() && retired.is_ok();
-    let outcome = match retired {
-        Ok(_) => outcome,
-        Err(e) => Err(direct_close::keep_closed(&load.teardown, format!("Direct NIC close: {e}")).into()),
-    };
-    if let Err(e) = reports::end(session, looked) {
-        let message = match outcome {
-            Ok(()) => format!("Direct-SCAL close: {e}"),
-            Err(err) => format!("{err}, Direct-SCAL close: {e}"),
-        };
-        return Err(direct_close::keep_closed(&load.teardown, message).into());
-    }
+    let outcome = super::closed_behind(outcome, "Direct NIC", retired, &load.teardown);
+    let closed = reports::end(session, looked);
     #[cfg(feature = "rapid-family")]
-    crate::engine::rapid_family::drained(drained_error, true);
-    outcome
+    crate::engine::rapid_family::drained(drained_error, closed.is_ok());
+    super::closed_behind(outcome, "Direct-SCAL", closed, &load.teardown)
 }
 
 #[cfg(test)]
