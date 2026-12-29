@@ -23,6 +23,7 @@ ENGINE = DRIVER.parents[2] / "gaudium"
 SNAPSHOT = ("gaudium_snapshot", "snapshot/src/openrattle.rs")
 FILES = ("gaudium_files", "files/src/lib.rs")
 BOTH = ("gaudium_both", "both/src/lib.rs")
+PROCESS_ASM = "both/src/process/spawn_x86_64.S"
 TEXT = ("gaudium_text", "text/src/lib.rs")
 PICTURES = ("gaudium_pictures", "pictures/src/lib.rs")
 VIDEO = ("gaudium_video", "video/src/lib.rs")
@@ -144,48 +145,48 @@ def driver_snapshot():
 
 
 def check_process_abi(cc):
-    # linux.rs treats libc objects as opaque caller-owned storage.
+    # Verify the Linux x86-64 syscall numbers, clone_args offsets and signal/wait
+    # ABI constants relied on by both/src/process/linux.rs and spawn_x86_64.S.
     subprocess.run([cc, "-std=c11", "-fsyntax-only", "-x", "c", "-"], check=True,
                    text=True, input="""\
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
+#include <linux/sched.h>
 #include <poll.h>
-#include <spawn.h>
+#include <signal.h>
 #include <stddef.h>
-#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
-#include <signal.h>
-#include <errno.h>
 #if !defined(__linux__) || !defined(__x86_64__)
 #error The native process backend requires Linux x86-64
 #endif
-#if !defined(__GLIBC__) || !__GLIBC_PREREQ(2, 39)
-#error The native process backend requires pidfd_spawn of glibc 2.39
-#endif
-#include <sys/pidfd.h>
-#define FITS(T) _Static_assert(sizeof(T) <= 512 && _Alignof(T) <= 8, #T)
-FITS(posix_spawnattr_t);
-FITS(posix_spawn_file_actions_t);
-FITS(sigset_t);
-_Static_assert(F_DUPFD_CLOEXEC == 1030 && F_SETFD == 2 && FD_CLOEXEC == 1, "descriptor flags");
-_Static_assert(SYS_pidfd_send_signal == 424 && _IOWR(0xFF, 11, char[64]) == 0xC040FF0B, "process handles");
-#ifdef PIDFD_GET_INFO
-_Static_assert(_IOC_TYPE(PIDFD_GET_INFO) == 0xFF && _IOC_NR(PIDFD_GET_INFO) == 11, "handle information");
-_Static_assert(PIDFD_INFO_SIZE_VER0 == 64 && PIDFD_INFO_PID == 1, "handle information");
-_Static_assert(offsetof(struct pidfd_info, mask) == 0 && offsetof(struct pidfd_info, pid) == 16, "handle information");
-#endif
-static int (*const spawn_with_handle)(int *restrict, const char *restrict, const posix_spawn_file_actions_t *restrict,
-    const posix_spawnattr_t *restrict, char *const[restrict], char *const[restrict]) = pidfd_spawn;
+_Static_assert(SYS_close == 3 && SYS_rt_sigaction == 13 && SYS_rt_sigprocmask == 14, "core syscalls");
+_Static_assert(SYS_dup2 == 33 && SYS_clone == 56 && SYS_execve == 59 && SYS_exit == 60 && SYS_fcntl == 72, "child syscalls");
+_Static_assert(SYS_openat == 257 && SYS_pidfd_send_signal == 424 && SYS_clone3 == 435, "process syscalls");
+_Static_assert(CLONE_VM == 0x100 && CLONE_PIDFD == 0x1000 && CLONE_VFORK == 0x4000, "clone flags");
+_Static_assert((CLONE_VM | CLONE_PIDFD | CLONE_VFORK | SIGCHLD) == 0x5111, "legacy clone fallback flags");
+_Static_assert(CLONE_CLEAR_SIGHAND == 0x100000000ULL && CLONE_ARGS_SIZE_VER0 == 64, "clone3 layout");
+_Static_assert(offsetof(struct clone_args, flags) == 0 && offsetof(struct clone_args, pidfd) == 8, "clone_args");
+_Static_assert(offsetof(struct clone_args, child_tid) == 16 && offsetof(struct clone_args, parent_tid) == 24, "clone_args");
+_Static_assert(offsetof(struct clone_args, exit_signal) == 32 && offsetof(struct clone_args, stack) == 40, "clone_args");
+_Static_assert(offsetof(struct clone_args, stack_size) == 48 && offsetof(struct clone_args, tls) == 56, "clone_args");
+_Static_assert(AT_FDCWD == -100 && O_RDONLY == 0 && O_WRONLY == 1, "openat flags");
+_Static_assert(F_GETFD == 1 && F_SETFD == 2 && FD_CLOEXEC == 1 && F_DUPFD_CLOEXEC == 1030, "descriptor flags");
+_Static_assert(SIG_SETMASK == 2 && SIGKILL == 9 && SIGPIPE == 13 && SIGTERM == 15 && SIGCHLD == 17 && SIGSTOP == 19, "signals");
+_Static_assert(EPERM == 1 && ENOENT == 2 && ESRCH == 3 && EINTR == 4 && EIO == 5 && ECHILD == 10 && EACCES == 13 && ENOTDIR == 20 && EINVAL == 22 && ENOSYS == 38, "errors");
 _Static_assert(sizeof(siginfo_t) == 128 && offsetof(siginfo_t, si_code) == 8, "wait information");
 _Static_assert(offsetof(siginfo_t, si_pid) == 16 && offsetof(siginfo_t, si_status) == 24, "wait information");
 _Static_assert(P_PIDFD == 3 && WNOHANG == 1 && WEXITED == 4 && sizeof(id_t) == 4, "wait by handle");
 _Static_assert(CLD_EXITED == 1 && CLD_KILLED == 2 && CLD_DUMPED == 3, "wait codes");
-_Static_assert(ESRCH == 3 && ECHILD == 10, "errors");
-_Static_assert(POSIX_SPAWN_SETSIGDEF == 4 && POSIX_SPAWN_SETSIGMASK == 8, "spawn flags");
 _Static_assert(sizeof(pid_t) == 4 && sizeof(struct pollfd) == 8 && POLLIN == 1, "process ABI");
-_Static_assert(SIGPIPE == 13 && SIGTERM == 15 && SIGKILL == 9 && O_WRONLY == 1, "signals and IO");
 """)
+
+
+def assembly_inputs(crates, sdk):
+    # The standalone host contracts need the process leaf even without an SDK.
+    process = (PROCESS_ASM,) if BOTH in crates else ()
+    return process + (tuple(ASSEMBLY) if sdk is not None else ())
 
 
 def compile_program(crates, tool, work, binary, sdk=None, cache=None, inputs=None):
@@ -194,9 +195,9 @@ def compile_program(crates, tool, work, binary, sdk=None, cache=None, inputs=Non
     if BOTH in crates:
         check_process_abi(cc)
     interfaces, objects, exports = [], [], []
-    host_objects = []
+    host_objects = [Path("gaudium") / path for path in assembly_inputs(crates, sdk)]
     if sdk is not None:
-        host_objects = [sdk / native_sdk.ADAPTER, *[Path("gaudium") / path for path in ASSEMBLY]]
+        host_objects.insert(0, sdk / native_sdk.ADAPTER)
         try:
             import tomllib
         except ModuleNotFoundError:
@@ -310,8 +311,10 @@ def main():
         if sdk:
             info["sdk"] = {"source_sha256": native_sdk.SOURCE,
                            "artifacts_sha256": native_sdk.ARTIFACTS}
-            info["assembly"] = {path: sources[Path("gaudium") / path] for path in ASSEMBLY}
             info["build_commit"] = os.environ.get("GAUDIUM_BUILD_COMMIT") or None
+        assembly = assembly_inputs(crates, sdk)
+        if assembly:
+            info["assembly"] = {path: sources[Path("gaudium") / path] for path in assembly}
         if crates[-1][0] in {CLI, DECODER_CHECK}:
             info["table_bytes"] = TABLE_BYTES
         manifest = binary.with_suffix(".json")
