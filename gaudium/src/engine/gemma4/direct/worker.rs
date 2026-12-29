@@ -259,7 +259,7 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
     fn finish(&mut self, lane: Lane<u32, Reuse>, eos: bool, cancelled: bool) -> Reply<GenReport> {
         self.resident.tap_end().map_err(|e| format!("Direct taps: {e}"))?;
         if CAPTURE {
-            self.capture.as_mut().ok_or("missing Direct decode capture")?.end()?;
+            self.capture.as_mut().ok_or("missing Direct decode capture")?.end();
         }
         self.owner.retire(0);
         let (resume, common) = (lane.auxiliary.plan.resume, lane.auxiliary.plan.lcp);
@@ -576,7 +576,7 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
             let placed = self.encode(images, clips, &runs, blocks, encode_resume_for(probe.is_some(), plan.resume as usize))?;
             self.resident.tap_begin(params.insight.clone(), prompt.len()).map_err(|e| format!("Direct taps: {e}"))?;
             if CAPTURE {
-                self.capture.as_mut().ok_or("missing Direct decode capture")?.begin(&a.prompt)?;
+                self.capture.as_mut().ok_or("missing Direct decode capture")?.begin(&a.prompt);
             }
             let at = plan.resume as usize;
             let mut lane = Lane::new(prompt, params, Reuse { ids: a.prompt, media: ids, plan, placed, drafting });
@@ -789,7 +789,9 @@ impl<const CAPTURE: bool> BatchLaneServer for Server<CAPTURE> {
     fn close(self, _: Left) -> Reply<()> {
         let Self { resident, mut capture, owner, .. } = self;
         let closed = resident.close().map_err(|e| format!("close Gemma 4 Direct: {e}"));
-        let closed = crate::engine::direct_close::both(closed, capture.as_mut().map_or(Ok(()), Capture::end)).map_err(|e| e.to_string());
+        if let Some(capture) = capture.as_mut() {
+            capture.end();
+        }
         owner.live.set_phase("idle", "closed");
         closed
     }

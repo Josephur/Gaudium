@@ -500,7 +500,8 @@ pub(super) fn print_operator_reference() {
          \x20                       the earlier files as they are. One lane (--parallel 1). Slows\n\
          \x20                       decode. Give both capture options before --generate or --serve.\n\
          \x20                       Direct Qwen3 and Gemma 4 capture post-layer output rows\n\
-         \x20                       (L<l>_out) on one BF16 lane.\n\
+         \x20                       (L<l>_out) on one BF16 lane. A file error disables capture\n\
+         \x20                       for that load and is logged.\n\
          \x20 --tap-capture-tensors <a,b,..>\n\
          \x20                       The step tensors to capture, each by the model's own name:\n\
          \x20                       L<l>_out (the output rows of layer l; on Qwen4-MoE L<l>_R_out,\n\

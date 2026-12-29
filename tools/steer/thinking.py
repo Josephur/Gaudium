@@ -22,7 +22,9 @@ def samples(directory, layer, back, warmup):
     import taps
 
     count = len(benign.SPLITS["derive"]) + len(benign.SPLITS["base"])
-    capture = taps.Capture(directory / "taps.bin")
+    source = directory / "taps.bin" if directory.is_dir() else directory
+    directory = source.parent
+    capture = taps.Capture(source)
     requests = capture.requests[int(warmup):]
     if len(requests) != count or any(len(r["steps"]) != 64 for r in requests):
         raise ValueError("unexpected capture size, check the warmup and request order")
@@ -113,7 +115,7 @@ def main():
     parser.add_argument("--model", required=True)
     commands = parser.add_subparsers(required=True, dest="action")
     p = commands.add_parser("fit")
-    p.add_argument("directory", type=Path)
+    p.add_argument("directory", type=Path, help="capture directory or an exact taps-N.bin file")
     p.add_argument("--layer", type=int, default=30)
     p.add_argument("--prompt-back", type=int, choices=(0, 1), help="use a prompt token instead of reasoning")
     p.add_argument("--warmup", action="store_true", help="skip one warmup request without insight")

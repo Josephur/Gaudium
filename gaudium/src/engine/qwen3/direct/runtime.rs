@@ -2637,7 +2637,9 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 }
             }
             let finished = runner.observer.as_deref_mut().map_or(Ok(()), Observer::finish);
-            let finished = both(finished, capture.as_mut().map_or(Ok(()), Capture::end)).map_err(|e| e.to_string());
+            if let Some(capture) = capture.as_mut() {
+                capture.end();
+            }
             drop(launches);
             if let Some(end) = answered(
                 result,
@@ -3032,7 +3034,7 @@ impl Runner<'_> {
         }
         if CAPTURE {
             let capture = capture.as_deref_mut().ok_or("missing Direct decode capture")?;
-            capture.begin(&r.prompt.iter().map(|&id| id as i32).collect::<Vec<_>>())?;
+            capture.begin(&r.prompt.iter().map(|&id| id as i32).collect::<Vec<_>>());
         }
         if let Some(observer) = self.observer.as_deref_mut() {
             observer.begin(prompt);

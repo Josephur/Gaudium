@@ -4,10 +4,11 @@ use super::{TapSource, View, source::Step};
 use crate::core::kv_cache;
 use crate::engine::insight::{TapModel, tap_file};
 use crate::nic::options::{self, CAPTURE_FLAG, Options, TapKind};
-use g2cf_exec::runtime::dag::DagSession;
+use g2cf_exec::{arena::Span, runtime::dag::DagSession};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 pub(crate) struct Plan {
     dir: PathBuf,
@@ -81,7 +82,13 @@ impl Plan {
                     .iter()
                     .map(|(_, unit)| {
                         let view = source.hidden(u64::from(*unit), 0, width, odd)?;
-                        checked(view, width, width_bytes, self.hidden_stride)?;
+                        checked(
+                            view.0.span(),
+                            view.1,
+                            width,
+                            width_bytes,
+                            self.hidden_stride,
+                        )?;
                         Ok(view)
                     })
                     .collect::<Result<_, String>>()?;
@@ -91,16 +98,24 @@ impl Plan {
         if planes.is_empty() {
             return Err(format!("{CAPTURE_FLAG}: no bound decode width"));
         }
-        fs::create_dir_all(&self.dir)
-            .map_err(|e| format!("{CAPTURE_FLAG}: {}: {e}", self.dir.display()))?;
-        let (path, file) = tap_file::open_numbered(&self.dir)
-            .map_err(|e| format!("{CAPTURE_FLAG}: {}: {e}", self.dir.display()))?;
-        let tensors = self
-            .tensors
-            .iter()
-            .map(|(name, unit)| (name, TapKind::Hidden, *unit));
-        let writer = tap_file::Writer::new(file, self.geometry, tensors)
-            .map_err(|e| format!("{CAPTURE_FLAG}: {}: {e}", path.display()))?;
+        let mut path = self.dir;
+        let opened = fs::create_dir_all(&path)
+            .and_then(|()| tap_file::open_numbered(&path))
+            .and_then(|(file_path, file)| {
+                path = file_path;
+                let tensors = self
+                    .tensors
+                    .iter()
+                    .map(|(name, unit)| (name, TapKind::Hidden, *unit));
+                tap_file::Writer::new(file, self.geometry, tensors)
+            });
+        let writer = match opened {
+            Ok(writer) => Some(writer),
+            Err(error) => {
+                disabled(&path, error);
+                None
+            }
+        };
         Ok(Capture {
             writer,
             path,
@@ -113,7 +128,13 @@ impl Plan {
 
 // TODO(rusty-bends-overhaul): the visible bytes of every bound row lie within both the tensor
 // view and its resident allocation, and fit in a GDMTAPS1 record.
-fn checked((buffer, span): View, width: u32, row_bytes: u64, stride: u64) -> Result<(), String> {
+fn checked(
+    buffer: Span,
+    span: Span,
+    width: u32,
+    row_bytes: u64,
+    stride: u64,
+) -> Result<(), String> {
     let extent = u64::from(width.saturating_sub(1))
         .checked_mul(stride)
         .and_then(|n| n.checked_add(row_bytes));
@@ -135,19 +156,17 @@ fn checked((buffer, span): View, width: u32, row_bytes: u64, stride: u64) -> Res
     Ok(())
 }
 
-pub(crate) struct Capture {
-    writer: tap_file::Writer<File>,
+pub(crate) struct Capture<W: Write = File> {
+    writer: Option<tap_file::Writer<W>>,
     path: PathBuf,
     planes: BTreeMap<(u32, bool), Vec<View>>,
     row_bytes: u64,
     stride: u64,
 }
 
-impl Capture {
-    pub(crate) fn begin(&mut self, prompt: &[i32]) -> Result<(), String> {
-        self.writer
-            .begin_request(prompt)
-            .map_err(|e| self.failed(e))
+impl<W: Write> Capture<W> {
+    pub(crate) fn begin(&mut self, prompt: &[i32]) {
+        self.write(|file| file.begin_request(prompt));
     }
 
     /// Read the rows only after the step drains and the sampler commits their tokens, before a
@@ -160,6 +179,9 @@ impl Capture {
         output: &[i32],
         logprobs: &[f32],
     ) -> Result<(), String> {
+        if self.writer.is_none() {
+            return Ok(());
+        }
         let accepted = step.committed;
         if step.lane != 0
             || accepted == 0
@@ -195,16 +217,32 @@ impl Capture {
             self.stride as usize,
             raw,
         )?;
-        self.writer.step(record).map_err(|e| self.failed(e))
+        self.write(|file| file.step(record));
+        Ok(())
     }
 
-    pub(crate) fn end(&mut self) -> Result<(), String> {
-        self.writer.flush().map_err(|e| self.failed(e))
+    pub(crate) fn end(&mut self) {
+        self.write(tap_file::Writer::flush);
+    }
+
+    fn write(&mut self, write: impl FnOnce(&mut tap_file::Writer<W>) -> io::Result<()>) {
+        // File I/O is optional. Device transfer errors above still go through the owner's drain.
+        if let Some(Err(error)) = self.writer.as_mut().map(write) {
+            self.writer = None;
+            disabled(&self.path, error);
+        }
     }
 
     fn failed(&self, error: impl std::fmt::Display) -> String {
         format!("{CAPTURE_FLAG}: {}: {error}", self.path.display())
     }
+}
+
+fn disabled(path: &Path, error: io::Error) {
+    eprintln!(
+        "[{CAPTURE_FLAG}] stopped writing {}: {error}",
+        path.display()
+    );
 }
 
 fn encode(
@@ -236,6 +274,62 @@ fn encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hidden_view_must_fit_its_allocation_and_the_wire_lengths() {
+        use g2cf_exec::arena::Arena;
+        let backing = Arena::hbm(0x1001_6000_0000_0000, 32 << 30)
+            .unwrap()
+            .backing();
+        let buffer = backing.subspan(4096, 4096).unwrap();
+        let view = buffer.subspan(64, 32).unwrap();
+        assert!(checked(buffer, view, 3, 4, 8).is_ok());
+        assert!(checked(buffer, view, 0, 4, 8).is_err());
+        assert!(checked(buffer, view, 5, 4, 8).is_err());
+        assert!(checked(buffer, backing.subspan(0, 32).unwrap(), 1, 4, 8).is_err());
+        assert!(checked(buffer, backing.subspan(8192 - 8, 32).unwrap(), 1, 4, 8).is_err());
+        assert!(checked(backing, backing, 1 << 16, 1 << 16, 1 << 16).is_err());
+    }
+
+    #[test]
+    fn a_failed_file_flush_disables_only_capture() -> io::Result<()> {
+        struct FullDisk;
+        impl Write for FullDisk {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("disk full"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let writer = tap_file::Writer::new(
+            FullDisk,
+            tap_file::Geometry {
+                hidden: 2,
+                kv_heads: 1,
+                query_heads_per_kv_head: 1,
+                head_dim: 2,
+                kv_elem_bytes: 2,
+            },
+            [("L0_out", TapKind::Hidden, 0)].into_iter(),
+        )?;
+        let mut capture = Capture {
+            writer: Some(writer),
+            path: "taps.bin".into(),
+            planes: BTreeMap::new(),
+            row_bytes: 4,
+            stride: 4,
+        };
+        capture.begin(&[7]);
+        assert!(capture.writer.is_some());
+        capture.end();
+        assert!(capture.writer.is_none());
+        capture.begin(&[8]);
+        capture.end();
+        assert!(capture.writer.is_none());
+        Ok(())
+    }
 
     #[test]
     fn a_capture_names_existing_bf16_hidden_units_on_one_lane() {

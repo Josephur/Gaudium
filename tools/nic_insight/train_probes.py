@@ -257,20 +257,21 @@ def main():
     ap.add_argument("--layer", type=int, default=None, help="write this layer's probes (default: the layer with the best mean held-out AUC)")
     ap.add_argument("--uncertain-below", type=float, default=0.5, help="'uncertain' = the token that follows had a top-1 probability below this")
     ap.add_argument("--only", default=None, help="train only these probes (comma separated), e.g. to try a label's definition")
-    ap.add_argument("captures", nargs="+")
+    ap.add_argument("captures", nargs="+", help="capture directories or exact taps-N.bin files")
     a = ap.parse_args()
     tok = Tokens(a.model)
     files = sorted(glob.glob(f"{a.prompts}/probes/*.txt"))
     recs, layers, hidden = [], None, 0
     for d in a.captures:
-        cap = Capture(f"{d}/taps.bin")
+        source = os.path.join(d, "taps.bin") if os.path.isdir(d) else d
+        cap = Capture(source)
         assert len(cap.requests) == len(files), f"{d}: {len(cap.requests)} requests, {len(files)} prompts"
         # each layer's output rows under the capture's own tensor name (L<l>_out, or L<l>_R_out
         # for a model whose residual is several streams wide)
         hidden_name = {l: name for name, kind, l in cap.tensors if kind == 0}
         layers = sorted(hidden_name)
         hidden = cap.hidden
-        recs += rows_of(cap, tok, files, with_think="think" in os.path.basename(d.rstrip("/")), unsure_below=a.uncertain_below)
+        recs += rows_of(cap, tok, files, with_think="think" in os.path.basename(os.path.dirname(source)), unsure_below=a.uncertain_below)
     names = [n for n in TITLES if a.only is None or n in a.only.split(",")]
     per_layer = {}
     lines = ["# Mind reader probes: held-out results", "",

@@ -94,10 +94,15 @@ class BenignStudy(unittest.TestCase):
             header = struct.pack("<8s7I6s2I", b"GDMTAPS1", 2, 1, 1, 2, 2, 1, 6, b"L7_out", 0, 7)
             request = struct.pack("<3I", 1, 1, 4)
             step = struct.pack("<5IQ2ifI2H", 2, 0, 0, 1, 1, 1, 4, 4, -0.5, 4, 0x3f80, 0x4000)
-            (directory / "taps.bin").write_bytes(header + (request + step * 64) * 5)
+            encoded = header + (request + step * 64) * 5
+            (directory / "taps.bin").write_bytes(encoded)
             np.testing.assert_array_equal(thinking.samples(directory, 7, None, False), [[1, 2]] * 5)
+            newer = directory / "taps-2.bin"
+            newer.write_bytes(encoded)
+            (directory / "taps.bin").write_bytes(b"older file")
+            np.testing.assert_array_equal(thinking.samples(newer, 7, None, False), [[1, 2]] * 5)
             with self.assertRaisesRegex(ValueError, "prompt rows"):
-                thinking.samples(directory, 7, 0, False)
+                thinking.samples(newer, 7, 0, False)
 
     def test_decisions_and_projection_stay_separate(self):
         meta = dict(model="test", hidden=3840, x_base=131, format="gaudium-patch-1")
