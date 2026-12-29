@@ -837,7 +837,7 @@ impl Resident<'_, '_> {
                         steer_local_verdict = Some(verdict.armed);
                         auto_probe = None;
                         if let Some(r) = remote {
-                            r.steer_verdict(verdict.armed)?;
+                            r.steer_verdict(verdict)?;
                         } else if let Some(req) = params.steer.as_ref() {
                             req.set_verdict(verdict.armed);
                         }

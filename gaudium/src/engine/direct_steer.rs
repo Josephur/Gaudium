@@ -339,9 +339,37 @@ pub(crate) enum SteerStart {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct AutoVerdict {
     pub(crate) armed: bool,
+    /// Prompt reading index (`None` = trigger layer's own direction, `Some(i)` = `patch.prompt[i]`).
+    pub(crate) reading: Option<usize>,
     pub(crate) dose: f32,
     pub(crate) raw_dot: i32,
     pub(crate) threshold: i32,
+    /// Trigger layer's real `h . r` on the verdict row (always populated, even when `reading` is `Some`).
+    pub(crate) trigger_dot: f32,
+    /// Real `h . r` along `patch.prompt_dir(reading)` that decided `armed`.
+    pub(crate) reading_dot: f32,
+    /// Real `|h|` of the verdict row.
+    pub(crate) norm: f32,
+    /// Count of fixed-point saturations seen while scoring the verdict row.
+    pub(crate) saturated: u32,
+}
+
+#[cfg(test)]
+impl AutoVerdict {
+    /// Synthetic verdict helper for host unit tests that exercise worker/lane transport.
+    pub(crate) fn test(armed: bool, dose: f32) -> Self {
+        Self {
+            armed,
+            reading: None,
+            dose,
+            raw_dot: if armed { 100 } else { -100 },
+            threshold: 0,
+            trigger_dot: if armed { 5.0 } else { -5.0 },
+            reading_dot: if armed { 5.0 } else { -5.0 },
+            norm: 20.0,
+            saturated: 0,
+        }
+    }
 }
 
 /// Resolves a manual control's exact fixed-point dose (`0.0` when disabled).
@@ -472,18 +500,182 @@ pub(crate) fn eval_prompt_verdict(
         }
         None => patch.rule_fixed().on,
     };
-    let (cells, _sat) = crate::nic::twin::steer_cells(
+    let (cells, sat) = crate::nic::twin::steer_cells(
         &[vec![&bf16_row[..need]]],
         &dir.weights,
         hidden,
         patch.x_base as i32,
     );
-    let raw_dot = cells[0][0].dot;
+    let cell = cells[0][0];
+    let raw_dot = cell.dot;
     let armed = raw_dot > threshold;
     let dose = steer::verdict_dose(&patch.rule, armed);
-    let verdict = AutoVerdict { armed, dose, raw_dot, threshold };
-    crate::prompt_capture::steer_prompt(patch, reading, &bf16_row[..need], cells[0][0].norm, &verdict);
+    let reading_dot = patch.prompt_reading(reading, raw_dot);
+    let norm = patch.norm(cell.norm);
+    let (trigger_dot, saturated) = match reading {
+        None => (reading_dot, sat),
+        Some(_) => {
+            let (tcells, tsat) = crate::nic::twin::steer_cells(
+                &[vec![&bf16_row[..need]]],
+                &patch.layers[patch.trigger].dir.weights,
+                hidden,
+                patch.x_base as i32,
+            );
+            (
+                patch.reading(patch.trigger, tcells[0][0].dot),
+                sat.saturating_add(tsat),
+            )
+        }
+    };
+    let verdict = AutoVerdict {
+        armed,
+        reading,
+        dose,
+        raw_dot,
+        threshold,
+        trigger_dot,
+        reading_dot,
+        norm,
+        saturated,
+    };
+    crate::prompt_capture::steer_prompt(patch, reading, &bf16_row[..need], cell.norm, &verdict);
     Ok(verdict)
+}
+
+/// Exact fixed byte length of an encoded [`AutoVerdict`] body on the worker link.
+pub(crate) const STEER_VERDICT_BODY_BYTES: usize = 37;
+
+/// Encodes `verdict` into a fixed-size little-endian body with field validation.
+// TODO(rusty-bends-overhaul): every finite `AutoVerdict` round-trips bit-for-bit through
+// `encode_steer_verdict` / `decode_steer_verdict` in exactly `STEER_VERDICT_BODY_BYTES` bytes.
+pub(crate) fn encode_steer_verdict(verdict: &AutoVerdict) -> std::io::Result<[u8; STEER_VERDICT_BODY_BYTES]> {
+    if !verdict.dose.is_finite()
+        || !verdict.trigger_dot.is_finite()
+        || !verdict.reading_dot.is_finite()
+        || !verdict.norm.is_finite()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "non-finite float in AutoVerdict",
+        ));
+    }
+    let reading_wire = match verdict.reading {
+        None => u64::MAX,
+        Some(i) => {
+            let v = i as u64;
+            if v == u64::MAX {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "prompt reading index collides with sentinel",
+                ));
+            }
+            v
+        }
+    };
+    let mut body = [0u8; STEER_VERDICT_BODY_BYTES];
+    body[0] = u8::from(verdict.armed);
+    body[1..9].copy_from_slice(&reading_wire.to_le_bytes());
+    body[9..13].copy_from_slice(&verdict.dose.to_le_bytes());
+    body[13..17].copy_from_slice(&verdict.raw_dot.to_le_bytes());
+    body[17..21].copy_from_slice(&verdict.threshold.to_le_bytes());
+    body[21..25].copy_from_slice(&verdict.trigger_dot.to_le_bytes());
+    body[25..29].copy_from_slice(&verdict.reading_dot.to_le_bytes());
+    body[29..33].copy_from_slice(&verdict.norm.to_le_bytes());
+    body[33..37].copy_from_slice(&verdict.saturated.to_le_bytes());
+    Ok(body)
+}
+
+/// Decodes an [`AutoVerdict`] from `body`, rejecting any wrong size, invalid flag, or non-finite float.
+pub(crate) fn decode_steer_verdict(body: &[u8]) -> std::io::Result<AutoVerdict> {
+    if body.len() != STEER_VERDICT_BODY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "invalid steer verdict size {} (expected {STEER_VERDICT_BODY_BYTES})",
+                body.len()
+            ),
+        ));
+    }
+    let armed = match body[0] {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid steer verdict armed flag {other}"),
+            ));
+        }
+    };
+    let reading_wire = u64::from_le_bytes(body[1..9].try_into().unwrap());
+    let reading = if reading_wire == u64::MAX {
+        None
+    } else {
+        Some(usize::try_from(reading_wire).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("steer verdict reading index {reading_wire} out of range"),
+            )
+        })?)
+    };
+    let dose = f32::from_le_bytes(body[9..13].try_into().unwrap());
+    let raw_dot = i32::from_le_bytes(body[13..17].try_into().unwrap());
+    let threshold = i32::from_le_bytes(body[17..21].try_into().unwrap());
+    let trigger_dot = f32::from_le_bytes(body[21..25].try_into().unwrap());
+    let reading_dot = f32::from_le_bytes(body[25..29].try_into().unwrap());
+    let norm = f32::from_le_bytes(body[29..33].try_into().unwrap());
+    let saturated = u32::from_le_bytes(body[33..37].try_into().unwrap());
+    if !dose.is_finite() || !trigger_dot.is_finite() || !reading_dot.is_finite() || !norm.is_finite() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "non-finite float in steer verdict payload",
+        ));
+    }
+    Ok(AutoVerdict {
+        armed,
+        reading,
+        dose,
+        raw_dot,
+        threshold,
+        trigger_dot,
+        reading_dot,
+        norm,
+        saturated,
+    })
+}
+
+/// Writes a length-checked [`AutoVerdict`] payload to a Direct worker link.
+pub(crate) fn write_steer_verdict(
+    w: &mut impl std::io::Write,
+    verdict: &AutoVerdict,
+) -> std::io::Result<()> {
+    let body = encode_steer_verdict(verdict)?;
+    let len = u32::try_from(body.len()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "steer verdict length overflow")
+    })?;
+    if len as usize != STEER_VERDICT_BODY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unexpected steer verdict write size {len}"),
+        ));
+    }
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(&body)
+}
+
+/// Reads a length-checked [`AutoVerdict`] payload from a Direct worker link.
+pub(crate) fn read_steer_verdict(r: &mut impl std::io::Read) -> std::io::Result<AutoVerdict> {
+    let mut len_buf = [0u8; 4];
+    r.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len != STEER_VERDICT_BODY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid steer verdict wire length {len} (expected {STEER_VERDICT_BODY_BYTES})"),
+        ));
+    }
+    let mut body = [0u8; STEER_VERDICT_BODY_BYTES];
+    r.read_exact(&mut body)?;
+    decode_steer_verdict(&body)
 }
 
 /// Wire encoding of `Mode::Auto` `(reading, verdict_row)` for `STEER_AUTO` frames.
@@ -1737,13 +1929,19 @@ pub(crate) mod tests {
             assert_eq!(v.dose, if want_armed { 2.5 } else { 0.0 });
         }
 
-        // Check prompt reading Some(0) (ch 1, threshold 2.0, back 2).
+        // Check prompt reading Some(0) (ch 1, threshold 2.0, back 2) alongside a distinct trigger
+        // channel value (ch 0 = 0.75) so trigger_dot and reading_dot are verified independently.
         for &(val, want_armed) in &[(1.5f32, false), (2.0f32, false), (2.5f32, true)] {
             let mut row = vec![0u8; (hidden + 64) * 2]; // padded row also accepted
+            row[0..2].copy_from_slice(&f32_to_bf16_rne(0.75).to_le_bytes());
             row[2..4].copy_from_slice(&f32_to_bf16_rne(val).to_le_bytes());
             let v = eval_prompt_verdict(&patch, Some(0), &row).unwrap();
             assert_eq!(v.armed, want_armed, "prompt reading val={val}");
+            assert_eq!(v.reading, Some(0));
             assert_eq!(v.dose, if want_armed { 2.5 } else { 0.0 });
+            assert!((v.reading_dot - val).abs() < 0.05, "reading_dot={} want~{val}", v.reading_dot);
+            assert!((v.trigger_dot - 0.75).abs() < 0.05, "trigger_dot={} want~0.75", v.trigger_dot);
+            assert!(v.norm > 0.0 && v.norm.is_finite(), "norm={}", v.norm);
         }
 
         // Check resolve_start & verdict reuse across thinking-budget cuts.
@@ -1794,5 +1992,62 @@ pub(crate) mod tests {
         assert!(!st.note_live_dose(0, 0.0));
         assert_eq!(st.auto_probe_row(0), None);
         assert_eq!(st.active_dose(0), 0.0);
+    }
+
+    #[test]
+    fn steer_verdict_codec_round_trips_and_checks_size_and_values() {
+        let cases = [
+            AutoVerdict {
+                armed: false,
+                reading: None,
+                dose: 0.0,
+                raw_dot: -42,
+                threshold: 100,
+                trigger_dot: -0.42,
+                reading_dot: -0.42,
+                norm: 12.5,
+                saturated: 0,
+            },
+            AutoVerdict {
+                armed: true,
+                reading: Some(2),
+                dose: 1.75,
+                raw_dot: 512,
+                threshold: 256,
+                trigger_dot: 3.25,
+                reading_dot: 5.5,
+                norm: 41.25,
+                saturated: 3,
+            },
+        ];
+        for v in cases {
+            let mut buf = Vec::new();
+            write_steer_verdict(&mut buf, &v).unwrap();
+            assert_eq!(buf.len(), 4 + STEER_VERDICT_BODY_BYTES);
+            let got = read_steer_verdict(&mut buf.as_slice()).unwrap();
+            assert_eq!(got, v);
+        }
+
+        // Wrong wire length prefix is refused immediately.
+        let mut wrong_len = (STEER_VERDICT_BODY_BYTES as u32 + 1).to_le_bytes().to_vec();
+        wrong_len.extend_from_slice(&[0u8; STEER_VERDICT_BODY_BYTES + 1]);
+        assert!(read_steer_verdict(&mut wrong_len.as_slice()).is_err());
+
+        // Short or long body slices are refused by decode_steer_verdict.
+        assert!(decode_steer_verdict(&[0u8; STEER_VERDICT_BODY_BYTES - 1]).is_err());
+        assert!(decode_steer_verdict(&[0u8; STEER_VERDICT_BODY_BYTES + 1]).is_err());
+
+        // Invalid armed flag byte is refused.
+        let mut bad_armed = encode_steer_verdict(&cases[0]).unwrap();
+        bad_armed[0] = 2;
+        assert!(decode_steer_verdict(&bad_armed).is_err());
+
+        // Non-finite floats are refused on both encode and decode.
+        let mut nan_v = cases[0];
+        nan_v.trigger_dot = f32::NAN;
+        assert!(encode_steer_verdict(&nan_v).is_err());
+        let mut bad_float = encode_steer_verdict(&cases[0]).unwrap();
+        bad_float[21..25].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(decode_steer_verdict(&bad_float).is_err());
     }
 }

@@ -212,7 +212,7 @@ pub(super) struct Prepared {
 pub(super) enum Event {
     Token(i32),
     Preview(Vec<i32>, u64),
-    SteerVerdict(bool),
+    SteerVerdict(crate::engine::direct_steer::AutoVerdict),
     Launch(LaunchEvent),
     /// The reply, its vision report and the load's prompt reuse counters after it.
     Done(Box<GenReport>, Option<VisionReport>, Option<PrefixStats>),
@@ -1542,9 +1542,9 @@ impl GenEngine for Engine {
                         tap.preview_inputs(&inputs, room)
                     }
                 }
-                Ok(Ok(Event::SteerVerdict(armed))) => {
+                Ok(Ok(Event::SteerVerdict(verdict))) => {
                     if let Some(req) = &p.steer {
-                        req.set_verdict(armed);
+                        req.set_verdict(verdict.armed);
                     }
                 }
                 Ok(Ok(Event::Done(report, vs, prefix))) => {

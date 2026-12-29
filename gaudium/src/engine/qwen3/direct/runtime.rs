@@ -3425,9 +3425,9 @@ impl Runner<'_> {
                         auto_probe = None;
                         let (verdict, mark) = self.steer_eval_auto_1l(reading_idx, vrow)?;
                         if let Some(c) = remote {
-                            c.steer_verdict(verdict.armed)?;
+                            c.steer_verdict(verdict)?;
                         } else {
-                            let _ = r.reply.send(Ok(Event::SteerVerdict(verdict.armed)));
+                            let _ = r.reply.send(Ok(Event::SteerVerdict(verdict)));
                         }
                         if verdict.armed && verdict.dose != 0.0 {
                             // Armed: mirror dose into live cell, drop unsteered probe state, and

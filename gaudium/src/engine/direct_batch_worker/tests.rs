@@ -1679,7 +1679,7 @@ fn steer_auto_wire_round_trip_and_verdict_persists_across_runs() {
             for a in admits {
                 if let Some((reading, vrow)) = self.next_auto[a.lane].take() {
                     self.seen.lock().unwrap().push(format!("auto:{reading:?}:{vrow}"));
-                    r.steer_verdicts.push((a.lane, true));
+                    r.steer_verdicts.push((a.lane, super::super::direct_steer::AutoVerdict::test(true, 2.5)));
                 } else if let Some(dose) = self.next_dose[a.lane].take() {
                     self.seen.lock().unwrap().push(format!("fixed:{dose:.2}"));
                 }

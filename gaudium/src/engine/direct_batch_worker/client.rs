@@ -623,15 +623,15 @@ impl GenEngine for Proxy {
                     }
                     STEER_VERDICT => {
                         let _lane = self.link.recv_u64()?;
-                        let armed = self.link.code()? != 0;
+                        let verdict = super::super::direct_steer::read_steer_verdict(&mut self.link.read)?;
                         if let Some(req) = &p.steer {
-                            req.set_verdict(armed);
+                            req.set_verdict(verdict.armed);
                         }
                         if let Some((st, _, _, last_dose, armed_slot, probing)) = steer_state.as_mut() {
-                            *armed_slot = Some(armed);
+                            *armed_slot = Some(verdict.armed);
                             *probing = false;
                             if !steer_live_overridden {
-                                *last_dose = crate::steer::verdict_dose(&st.patch.rule, armed);
+                                *last_dose = crate::steer::verdict_dose(&st.patch.rule, verdict.armed);
                             }
                         }
                     }
@@ -1006,16 +1006,17 @@ impl GenEngine for Proxy {
                     }
                     if tag == STEER_VERDICT {
                         let lane = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
-                        let armed = self.link.code().map_err(|e| e.to_string())? != 0;
+                        let verdict = super::super::direct_steer::read_steer_verdict(&mut self.link.read)
+                            .map_err(|e| e.to_string())?;
                         if let Some(job) = active.get(lane).and_then(Option::as_ref) {
                             if let Some(req) = &job.params.steer {
-                                req.set_verdict(armed);
+                                req.set_verdict(verdict.armed);
                             }
                         }
                         if let (Some(st), Some(Some((_, _, last_dose, armed_slot, probing)))) = (&self.steer, lane_steer.get_mut(lane)) {
-                            *armed_slot = Some(armed);
+                            *armed_slot = Some(verdict.armed);
                             *probing = false;
-                            *last_dose = crate::steer::verdict_dose(&st.patch.rule, armed);
+                            *last_dose = crate::steer::verdict_dose(&st.patch.rule, verdict.armed);
                         }
                         continue;
                     }

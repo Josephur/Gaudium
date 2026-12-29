@@ -1060,7 +1060,8 @@ impl Client {
                     }
                 }
                 STEER_VERDICT => {
-                    let armed = w.flag()?;
+                    let verdict = crate::engine::direct_steer::read_steer_verdict(&mut w.read)?;
+                    let armed = verdict.armed;
                     if let Some(req) = &p.steer {
                         req.set_verdict(armed);
                     }

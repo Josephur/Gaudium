@@ -413,7 +413,7 @@ enum Event {
     /// The block the next pass verifies, for a request that shows its drafts.
     Verifying(Vec<i32>),
     /// `Mode::Auto` prompt-boundary verdict resolved (`armed`).
-    SteerVerdict(bool),
+    SteerVerdict(direct_steer::AutoVerdict),
 }
 
 struct Request {
@@ -560,15 +560,15 @@ impl Request {
                 self.steer_dose.as_deref(),
             )
             .map_err(|e| format!("Muse Glimmer auto steering probe: {e}"))?;
-            if let Some((armed, mark)) = verdict {
+            if let Some((verdict, mark)) = verdict {
                 let armed_dose = resident.steer_current_dose();
                 match resolve_auto_probe_next(
-                    armed,
+                    verdict.armed,
                     mark,
                     armed_dose,
                     self.steer_dose.as_deref(),
-                    |a| {
-                        let _ = self.reply.send(Ok(Event::SteerVerdict(a)));
+                    |_| {
+                        let _ = self.reply.send(Ok(Event::SteerVerdict(verdict)));
                     },
                 ) {
                     AutoProbeNext::KeepRan => return Ok(ran),
@@ -681,7 +681,7 @@ pub(super) trait Host {
         false
     }
     /// Reports a `Mode::Auto` prompt-boundary verdict back to the caller/parent.
-    fn steer_verdict(&mut self, _armed: bool) {}
+    fn steer_verdict(&mut self, _verdict: direct_steer::AutoVerdict) {}
 }
 
 pub(super) fn image_spec(cfg: &EngineConfig, spec: &ModelSpec) -> Option<VisionSpec> {
@@ -1989,7 +1989,7 @@ fn pump(
             Ok(Ok(Event::Tapped(rows))) => host.tapped(rows),
             Ok(Ok(Event::Launch(l))) if host_err.is_none() => host.launch(l),
             Ok(Ok(Event::Verifying(block))) if host_err.is_none() => host.verifying(&block),
-            Ok(Ok(Event::SteerVerdict(armed))) => host.steer_verdict(armed),
+            Ok(Ok(Event::SteerVerdict(verdict))) => host.steer_verdict(verdict),
             Ok(Ok(Event::Launch(_) | Event::Verifying(_))) => {}
             Ok(Ok(Event::Pick(row, pos, tx))) => {
                 // A refused pick (a grammar with no way on, a lost link) fails
@@ -2035,9 +2035,9 @@ struct TapHost<'a> {
 }
 
 impl Host for TapHost<'_> {
-    fn steer_verdict(&mut self, armed: bool) {
+    fn steer_verdict(&mut self, verdict: direct_steer::AutoVerdict) {
         if let Some(req) = self.steer_req {
-            req.set_verdict(armed);
+            req.set_verdict(verdict.armed);
         }
     }
     fn token(&mut self, id: i32) {

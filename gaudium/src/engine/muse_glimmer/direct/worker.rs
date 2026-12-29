@@ -786,12 +786,12 @@ fn drive_with(
                 on_token(id);
             }
             STEER_VERDICT => {
-                let armed = link.code()? != 0;
+                let verdict = crate::engine::direct_steer::read_steer_verdict(&mut link.read)?;
                 if let Some(req) = steer_req {
-                    req.set_verdict(armed);
+                    req.set_verdict(verdict.armed);
                 }
                 if let Some((_, _, armed_slot)) = &mut live_steer {
-                    *armed_slot = Some(armed);
+                    *armed_slot = Some(verdict.armed);
                 }
             }
             F_ANCHOR | F_PROPOSE | F_COMMITTED | F_SEED_CHAIN | F_SEED_PROGRESS => {
@@ -1495,11 +1495,11 @@ impl Host for LinkHost<'_> {
         self.lists
     }
 
-    fn steer_verdict(&mut self, armed: bool) {
+    fn steer_verdict(&mut self, verdict: crate::engine::direct_steer::AutoVerdict) {
         if let Err(e) = self
             .link
             .tag(STEER_VERDICT)
-            .and_then(|_| self.link.tag(u8::from(armed)))
+            .and_then(|_| crate::engine::direct_steer::write_steer_verdict(&mut self.link.write, &verdict))
             .and_then(|_| self.link.flush())
         {
             self.fail(format!("Muse Glimmer Direct steer verdict link: {e}"));
