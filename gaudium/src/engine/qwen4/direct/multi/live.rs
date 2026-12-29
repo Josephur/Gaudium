@@ -15,6 +15,7 @@ pub(super) mod reset;
 mod rotate;
 pub(super) mod settle;
 mod speculate;
+pub(in crate::engine::qwen4::direct) use speculate::admit_drafter;
 mod taps;
 use super::super::planner::{Commit, RING, WIDTHS};
 use super::batch::WidePrompt;

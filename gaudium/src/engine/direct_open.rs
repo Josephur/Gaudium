@@ -19,7 +19,7 @@ use super::{
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::model_text::ModelText;
 use crate::weight_patch::view::View as WeightPatchView;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -190,7 +190,7 @@ impl DirectLoad {
         if h6.as_os_str().is_empty() {
             return Err(missing_h6_message(detected));
         }
-        check_h6_file(&h6)?;
+        super::direct_target::check_h6_file(&h6)?;
         if let Some(nic) = &self.nic {
             if !nic.is_absolute() || !nic.is_dir() {
                 return Err(format!(
@@ -1084,17 +1084,6 @@ impl GenEngine for EditedEngine {
     fn serve_lanes(&mut self, feed: &mut dyn LaneFeed) -> Result<(), String> {
         self.engine.serve_lanes(feed)
     }
-}
-
-/// Validates that `path` is not empty and exists as a regular file, for callers sharing H6 checks.
-fn check_h6_file(path: &Path) -> Result<(), String> {
-    if !path.is_file() {
-        return Err(format!(
-            "Direct needs an H6 file: {} does not exist",
-            path.display()
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

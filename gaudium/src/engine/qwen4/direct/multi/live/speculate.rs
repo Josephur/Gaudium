@@ -269,6 +269,32 @@ enum Need {
 }
 /// Rows of one drafter context program of a wider prompt tile.
 const SLICE: u64 = 64;
+/// Validates a Qwen4 Direct DFlash2 drafter checkpoint against `spec` and `lmax` before opening
+/// any card or starting first-load FP8 calibration.
+// TODO(rusty-bends-overhaul): every admitted Qwen4 Direct DFlash2 load opens a valid drafter
+// checkpoint matching the target's exact geometry before calibration or device acquisition.
+pub(in crate::engine::qwen4::direct) fn admit_drafter(
+    dir: &Path,
+    spec: &ModelSpec,
+    lmax: u64,
+) -> Result<Checkpoint> {
+    let ckpt = Checkpoint::open(dir, spec, Options { lmax, ..Options::direct() })?;
+    let reference = drafter::config(spec, dir, lmax)?;
+    let dc = ckpt.config();
+    if dc.taps != reference.taps
+        || dc.ring != reference.ring
+        || dc.nvd != reference.nvd
+        || ckpt.lmax() != lmax
+        || dc.block != 8
+        || dc.lookup.rows != 0
+        || dc.ring != 2432
+        || dc.nvd != 98304
+    {
+        return Err("unexpected draft geometry".into());
+    }
+    Ok(ckpt)
+}
+
 impl Plans {
     pub(super) fn create(
         dir: &Path,
@@ -277,20 +303,7 @@ impl Plans {
         targets: &[RowsPlan],
     ) -> Result<Self> {
         let lmax = targets.first().ok_or("missing target plan")?.max_ctx;
-        let ckpt = Checkpoint::open(dir, spec, Options { lmax, ..Options::direct() })?;
-        let reference = drafter::config(spec, dir, lmax)?;
-        let dc = ckpt.config();
-        if dc.taps != reference.taps
-            || dc.ring != reference.ring
-            || dc.nvd != reference.nvd
-            || ckpt.lmax() != lmax
-            || dc.block != 8
-            || dc.lookup.rows != 0
-            || dc.ring != 2432
-            || dc.nvd != 98304
-        {
-            return Err("unexpected draft geometry".into());
-        }
+        let ckpt = admit_drafter(dir, spec, lmax)?;
         let mut networks = Vec::new();
         let mut images = Images::default();
         for target in targets.iter().filter(|v| v.rows > 1 && !v.prompt_only) {

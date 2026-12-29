@@ -28,8 +28,8 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 enum Choice {
     /// This program runs the child entries itself.
     Own,
-    /// A `gaudium` program, and whether it has answered the contract.
-    Named { path: PathBuf, answered: bool },
+    /// A `gaudium` program that has answered the contract of this build.
+    Named(PathBuf),
 }
 
 static CHOICE: Mutex<Option<Choice>> = Mutex::new(None);
@@ -56,18 +56,41 @@ pub fn answered(args: &[String]) -> bool {
 }
 
 /// Names the `gaudium` program this process starts for its children: an absolute path to the program of
-/// the same build. A second name, or a name for a program that serves its own children, is refused.
-// TODO(rusty-bends-overhaul): one process starts one program for its children, from its first child on.
+/// the same build. The program is checked for the contract before it is stored, so a failed attempt
+/// leaves recovery in the same process open. Once verified and stored, a second name, or a name for a
+/// program that serves its own children, is refused.
+// TODO(rusty-bends-overhaul): CHOICE stores Named(p) only after p answers CONTRACT; once stored, one
+// process starts every child from that one program.
 pub fn set(path: impl Into<PathBuf>) -> Result<(), String> {
     let path = usable(path.into())?;
+    match &*choice() {
+        None => {}
+        Some(Choice::Named(named)) if *named == path => return Ok(()),
+        Some(Choice::Named(named)) => {
+            return Err(format!(
+                "this process starts its workers from {}; it cannot also start them from {}",
+                named.display(),
+                path.display()
+            ));
+        }
+        Some(Choice::Own) => {
+            return Err(format!(
+                "this program runs its own workers; it cannot also start them from {}",
+                path.display()
+            ));
+        }
+    }
+    // Probe outside the lock and only store after the contract succeeds so a bad path never
+    // poisons the process against later recovery.
+    ask(&path)?;
     let mut chosen = choice();
     match &*chosen {
         None => {
-            *chosen = Some(Choice::Named { path, answered: false });
+            *chosen = Some(Choice::Named(path));
             Ok(())
         }
-        Some(Choice::Named { path: named, .. }) if *named == path => Ok(()),
-        Some(Choice::Named { path: named, .. }) => Err(format!(
+        Some(Choice::Named(named)) if *named == path => Ok(()),
+        Some(Choice::Named(named)) => Err(format!(
             "this process starts its workers from {}; it cannot also start them from {}",
             named.display(),
             path.display()
@@ -96,25 +119,28 @@ fn unnamed() -> String {
     )
 }
 
-/// The program of this process's children, asked for the contract if it is a named one.
+/// The program of this process's children, asked for the contract if it comes from [`ENV`] and has
+/// not been verified yet.
 // TODO(rusty-bends-overhaul): a program that neither serves its children nor named a checked one starts no child.
 fn resolved() -> Result<Option<PathBuf>, String> {
-    let mut chosen = choice();
-    if chosen.is_none() {
-        if let Some(path) = std::env::var_os(ENV).filter(|p| !p.is_empty()) {
-            *chosen = Some(Choice::Named { path: usable(path.into())?, answered: false });
-        }
+    match &*choice() {
+        Some(Choice::Own) => return Ok(None),
+        Some(Choice::Named(path)) => return Ok(Some(path.clone())),
+        None => {}
     }
-    match chosen.as_mut() {
-        None => Err(unnamed()),
-        Some(Choice::Own) => Ok(None),
-        Some(Choice::Named { path, answered }) => {
-            if !*answered {
-                ask(path)?;
-                *answered = true;
-            }
-            Ok(Some(path.clone()))
+    let Some(raw) = std::env::var_os(ENV).filter(|p| !p.is_empty()) else {
+        return Err(unnamed());
+    };
+    let path = usable(raw.into())?;
+    ask(&path)?;
+    let mut chosen = choice();
+    match &*chosen {
+        None => {
+            *chosen = Some(Choice::Named(path.clone()));
+            Ok(Some(path))
         }
+        Some(Choice::Own) => Ok(None),
+        Some(Choice::Named(named)) => Ok(Some(named.clone())),
     }
 }
 
@@ -222,22 +248,22 @@ mod tests {
         assert!(set(dir.join("absent")).unwrap_err().contains("absolute path"));
         assert_eq!(*choice(), None);
 
-        // A program that answers something else, fails, or never answers is refused, each time it is asked.
+        // A program that answers something else or fails is refused without poisoning the process,
+        // so retrying with a valid program in the same process succeeds.
         let count = dir.join("asked");
         let wrong = program(&dir, "wrong", &format!("echo x >> {}\necho gaudium-child-contract 0", count.display()));
-        set(&wrong).unwrap();
         for _ in 0..2 {
-            assert!(check().unwrap_err().contains("not the gaudium program of this build"));
+            assert!(set(&wrong).unwrap_err().contains("not the gaudium program of this build"));
+            assert_eq!(*choice(), None);
         }
         assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 2);
-        assert!(set(dir.join("wrong2")).is_err());
-        *choice() = None;
         let failing = program(&dir, "failing", &format!("echo '{CONTRACT}'\nexit 3"));
-        set(&failing).unwrap();
-        assert!(command().map(drop).unwrap_err().contains(CONTRACT_FLAG));
+        assert!(set(&failing).unwrap_err().contains(CONTRACT_FLAG));
+        assert_eq!(*choice(), None);
+        assert!(check().unwrap_err().contains(ENV));
 
-        // One that answers is asked once, with the flag alone and the mark of the question.
-        *choice() = None;
+        // Recovering in the same process (without resetting state) with a program that answers
+        // stores it after a single contract probe; once stored, replacing it is refused.
         let seen = dir.join("seen");
         let good = program(&dir, "good", &format!("echo \"$# $1 ${PROBE}\" >> {}\necho '{CONTRACT}'", seen.display()));
         set(&good).unwrap();

@@ -5,6 +5,7 @@ pub(crate) use step::rapid;
 mod cache;
 mod profile;
 mod speculative;
+pub(super) use speculative::check_drafter_options;
 pub(in crate::engine) mod step;
 mod taps;
 use crate::engine::insight::direct::{DirectPlan, Step as TapStep, Taps, VerifiedArcs};
@@ -270,6 +271,7 @@ pub(super) fn quality_note(spec: &ModelSpec) -> Option<&'static str> {
 /// `spec` with the weight formats a Direct load of `cfg` runs, for its memory plan. Refuses
 /// what that load refuses. (A served load has no diagnostic option.)
 pub(crate) fn resolve_formats(cfg: &EngineConfig, spec: &mut ModelSpec) -> Reply<()> {
+    speculative::check_drafter_options(cfg)?;
     direct_precision(cfg, spec, None).map(|_| ()).map_err(|e| e.to_string())
 }
 
@@ -389,7 +391,7 @@ pub(crate) fn admit_worker(cfg: &EngineConfig, profile: bool, scales: Scales) ->
 pub(crate) fn serving_bytes(cfg: &EngineConfig, options: super::Options, readout: Option<&Path>, profile: bool) -> Reply<u64> {
     let adm = admit(cfg, Ask { resume: None, options, readout, profile, remote: false }, Scales::Read, false)?;
     match adm.draft {
-        Some(_) => options.verifier_bytes(&adm.spec, &adm.cfg, profile),
+        Some(_) => options.verifier_bytes_for(&adm.spec, &adm.cfg, profile, false),
         None => options.serving_bytes(&adm.spec, adm.cfg.prefix_slots, adm.cfg.probes_file.as_deref(), profile),
     }
 }
@@ -450,13 +452,19 @@ pub(in crate::engine) fn admit(cfg: &EngineConfig, ask: Ask<'_>, scales: Scales,
     // (a worker is told what its parent decided)
     let stored;
     let cfg = if settle && (cfg.prompt_store.is_some() || cfg.prefix_slots > 0) && diagnostic.is_none() && !remote {
-        stored = options.kept_config(&spec, cfg, profile)?;
+        stored = options.kept_config_for(&spec, cfg, profile, false)?;
         &stored
     } else {
         cfg
     };
     let taps = options.tap_plan(&spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
     let draft = speculative::validate(cfg, diagnostic)?;
+    if remote && draft.as_ref().is_some_and(|d| d.root().is_some() && d.is_pinned()) {
+        return Err("Direct serving chooses DFlash2 width per request".into());
+    }
+    if let Some(dir) = draft.as_ref().and_then(speculative::Config::root) {
+        super::multi::live::admit_drafter(dir, &spec, cfg.max_ctx).map_err(|e| e.to_string())?;
+    }
     if draft.is_none() {
         if cfg.steer_file.is_some() {
             return Err(format!(
@@ -790,10 +798,20 @@ impl super::Options {
         Ok(plan)
     }
 
-    /// The HBM bytes of a block verifier load of `cfg`, with the prompt positions it keeps
+    /// The HBM bytes of a served block verifier load of `cfg`, with the prompt positions it keeps
     /// ([`Self::kept_config`]).
     pub(crate) fn verifier_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<u64> {
-        plan_total(&self.kept_plan(spec, cfg, profile)?.1.1)
+        self.verifier_bytes_for(spec, cfg, profile, true)
+    }
+
+    pub(super) fn verifier_bytes_for(
+        self,
+        spec: &ModelSpec,
+        cfg: &EngineConfig,
+        profile: bool,
+        serving: bool,
+    ) -> Reply<u64> {
+        plan_total(&self.kept_plan_for(spec, cfg, profile, serving)?.1.1)
     }
 
     /// What keeps a load of `cfg` without a drafter on the engine that reads one row a step: the
@@ -819,20 +837,44 @@ impl super::Options {
     /// `--prefix-cache` count, or the default, shrunk to what fits beside the
     /// context in the card's HBM. The worker is told this count and plans it as told.
     /// `profile`: whether the load was given a staged NIC profile.
+    #[cfg(feature = "rapid-family")]
     pub(crate) fn kept_config(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<EngineConfig> {
-        let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
-        Self::settled(cfg, &speculative::Planner::new(self, spec, taps.as_ref()))
+        self.kept_config_for(spec, cfg, profile, false)
     }
 
-    /// [`Self::kept_config`] and its plan, as [`speculative::Planner::plan`] gives it.
+    fn kept_config_for(
+        self,
+        spec: &ModelSpec,
+        cfg: &EngineConfig,
+        profile: bool,
+        serving: bool,
+    ) -> Reply<EngineConfig> {
+        let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
+        Self::settled(cfg, &speculative::Planner::new(self, spec, taps.as_ref(), serving))
+    }
+
+    /// [`Self::kept_config`] and its plan for a served worker, as [`speculative::Planner::plan`] gives it.
     pub(in crate::engine) fn kept_plan(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<KeptPlan> {
-        let (plan, prefix_slots, park_told) = PLANS.get(format!("{self:?} {profile} {spec:?} {}", made_of(cfg, &[])), || {
-            // (the taps each plan runs, as its load plans them)
-            let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
-            let planner = speculative::Planner::new(self, spec, taps.as_ref());
-            let cfg = Self::settled(cfg, &planner)?;
-            Ok::<_, String>((planner.plan(&cfg)?, cfg.prefix_slots, cfg.park_told))
-        })?;
+        self.kept_plan_for(spec, cfg, profile, true)
+    }
+
+    fn kept_plan_for(
+        self,
+        spec: &ModelSpec,
+        cfg: &EngineConfig,
+        profile: bool,
+        serving: bool,
+    ) -> Reply<KeptPlan> {
+        let (plan, prefix_slots, park_told) = PLANS.get(
+            format!("{self:?} {profile} {serving} {spec:?} {}", made_of(cfg, &[])),
+            || {
+                // (the taps each plan runs, as its load plans them)
+                let taps = self.tap_plan(spec, cfg.probes_file.as_deref(), profile, cfg.max_ctx)?;
+                let planner = speculative::Planner::new(self, spec, taps.as_ref(), serving);
+                let cfg = Self::settled(cfg, &planner)?;
+                Ok::<_, String>((planner.plan(&cfg)?, cfg.prefix_slots, cfg.park_told))
+            },
+        )?;
         // (the rest is the caller's own: a load has a stop and a teardown slot of its own)
         // TODO(rusty-bends-overhaul): this is what `settled` makes of `cfg`.
         Ok((EngineConfig { prefix_slots, park_told, park: None, ..cfg.clone() }, plan))

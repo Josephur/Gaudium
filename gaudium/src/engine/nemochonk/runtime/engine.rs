@@ -771,14 +771,16 @@ pub fn plan_load(
     formats: &StageFormats,
 ) -> Result<NemoChonkLaunchPlan, String> {
     let patches = include_vision.then_some(0);
+    let include_mtp = matches!(drafter, DrafterKind::BuiltInMtp { .. });
     plan_with_readers(
-        spec, pci_list, max_ctx, lanes, tile_rows, prefill_slot_h, patches, drafter, kv_format,
-        indexer_format, transport_cfg, explicit_budgets, None, formats,
+        spec, pci_list, max_ctx, lanes, tile_rows, prefill_slot_h, patches, drafter, include_mtp,
+        kv_format, indexer_format, transport_cfg, explicit_budgets, None, formats,
     )
 }
 
 /// [`plan_load`] with the readers beside the model and the tower for the patches the load serves
-/// (`None`: no tower, 0: the most the model takes).
+/// (`None`: no tower, 0: the most the model takes). `include_mtp`: whether the MTP block is staged
+/// on the last rank (true both when `drafter` is `BuiltInMtp` and for multi-card K=0 loads).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_with_readers(
     spec: &NemoChonkSpec,
@@ -789,6 +791,7 @@ pub(crate) fn plan_with_readers(
     prefill_slot_h: u32,
     vision_patches: Option<u64>,
     drafter: DrafterKind,
+    include_mtp: bool,
     kv_format: Option<crate::engine::nemochonk::spec::KvCacheFormat>,
     indexer_format: Option<crate::engine::nemochonk::spec::IndexerCacheFormat>,
     transport_cfg: &TransportConfig,
@@ -797,7 +800,9 @@ pub(crate) fn plan_with_readers(
     formats: &StageFormats,
 ) -> Result<NemoChonkLaunchPlan, String> {
     let raw_join = std::env::var_os(crate::engine::nemochonk::cards::stage_loader::BF16_JOIN_ENV);
-    let drafting = if drafter == DrafterKind::None { None } else { Some((parse_pci_list(pci_list)?.len(), lanes)) };
+    let use_builtin_mtp = matches!(drafter, DrafterKind::BuiltInMtp { .. });
+    let include_mtp = include_mtp || use_builtin_mtp;
+    let drafting = include_mtp.then_some((parse_pci_list(pci_list)?.len(), lanes));
     formats.bf16_join(raw_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), false, drafting)?;
     if !SUPPORTED_PREFILL_SLOT_H.contains(&prefill_slot_h) {
         return Err(format!(
@@ -856,13 +861,16 @@ pub(crate) fn plan_with_readers(
         }
     };
 
-    let include_mtp = matches!(drafter, DrafterKind::BuiltInMtp { .. });
     if include_mtp && spec.mtp.is_none() {
         return Err("requested built-in MTP drafter, but this checkpoint has no MTP block".into());
     }
-    let rows = u32::try_from(drafter.max_draft_k()).ok()
-        .and_then(|k| k.checked_add(1)).ok_or("NemoChonk draft width overflow")?;
-    let max_step_rows = step_rows(lanes, rows.max(4), packed_for_load(formats)?, lookup_max);
+    let max_step_rows = launch_step_rows(
+        lanes,
+        drafter,
+        use_builtin_mtp,
+        packed_for_load(formats)?,
+        lookup_max,
+    )?;
     let state = spec.default_state_opts(max_ctx, lanes as u64)
         .with_cache_formats(kv_format, indexer_format);
     let placement = crate::engine::nemochonk::cards::placement::plan_direct(spec, SpecPlacementOpts {
@@ -1198,6 +1206,30 @@ fn step_rows(lanes: usize, single: u32, packed: bool, lookup_max: usize) -> u32 
     if lanes > 1 && packed { single.max(PACKED_MAX_ROWS) } else { single }
 }
 
+/// Verify rows reserved for a load across pre-open placement, server routing, and live worker
+/// launch: built-in MTP reserves 8 verify rows even when `GAUDIUM_NEMO_LOOKUP_MAX=0`, while other
+/// loads reserve `max(4, drafter.max_draft_k() + 1)` before prompt-lookup and packed-step floors.
+// TODO(rusty-bends-overhaul): pre-open placement, server routing, and live worker launch compute
+// `max_step_rows` through this single rule.
+pub(crate) fn launch_step_rows(
+    lanes: usize,
+    drafter: DrafterKind,
+    use_builtin_mtp: bool,
+    packed: bool,
+    lookup_max: usize,
+) -> Result<u32, String> {
+    let single = if use_builtin_mtp {
+        8
+    } else {
+        u32::try_from(drafter.max_draft_k())
+            .ok()
+            .and_then(|k| k.checked_add(1))
+            .ok_or("NemoChonk draft width overflow")?
+            .max(4)
+    };
+    Ok(step_rows(lanes, single, packed, lookup_max))
+}
+
 #[test]
 fn batch_switches_and_row_reservations() {
     for name in [BATCHED_DRAFT_ENV, FAIR_PREFILL_ENV, INTERLEAVE_ENV, PREFIX_CHECKPOINTS_ENV, WAVE_PACK_ENV] {
@@ -1298,6 +1330,8 @@ pub(crate) struct Placed {
     pub(crate) tile_policy: PrefillTilePolicy,
     pub(crate) narrow_why: Option<String>,
     pub(crate) tile_rows: u32,
+    pub(crate) max_step_rows: u32,
+    pub(crate) nic_policy: crate::engine::multi_card::nic_policy::NicPolicyDecision,
     pub(crate) plan: NemoChonkLaunchPlan,
     pub(crate) formats: StageFormats,
     pub(crate) settings: FormatSettings,
@@ -1305,6 +1339,11 @@ pub(crate) struct Placed {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl Placed {
+    /// The HBM the load reserves on each card stage, in rank order.
+    pub(crate) fn per_card_bytes(&self) -> Vec<u64> {
+        self.plan.placement.stages.iter().map(|s| s.total_hbm_bytes).collect()
+    }
+
     /// The HBM the load reserves on the card that holds the most of it.
     pub(crate) fn card_bytes(&self) -> u64 {
         self.plan.placement.stages.iter().map(|s| s.total_hbm_bytes).max().unwrap_or(0)
@@ -1334,7 +1373,7 @@ pub(crate) fn place_load(
         false,
     )?;
     let lanes = cfg.lanes as usize;
-    let plan_drafter = if include_mtp {
+    let plan_drafter = if use_builtin_mtp {
         DrafterKind::BuiltInMtp {
             depth: super::drafter::DEFAULT_MTP_DEPTH,
         }
@@ -1366,6 +1405,7 @@ pub(crate) fn place_load(
         &nc_spec, cfg.max_ctx, lanes, nic_policy.nic_cores_available_for_tools, cfg.probes_file.as_deref(), direct_nic,
     )?;
     let tap_cfg = insight::capture(&nc_spec, kv_format)?;
+    let base_formats = formats;
     // The tiles and the plan of the load in the command area this thread plans with: the settings
     // of the tiles follow that area, so they are read again for each area that is tried.
     let plan_load = |formats: StageFormats, settings: FormatSettings| -> Result<_, String> {
@@ -1375,8 +1415,15 @@ pub(crate) fn place_load(
             resolve_arena_tile_choice(tile_policy, &nc_spec, cards.len(), cfg.max_ctx, lanes, slot_h)?;
         let placed = formats.place_with_draft(
             &nc_spec, settings, use_builtin_mtp.then_some((cards.len(), cfg.lanes)), launch, |formats| {
+                let scanned;
+                let spec = if *formats == base_formats {
+                    &nc_spec
+                } else {
+                    scanned = nc_spec.clone().with_scan(formats, true)?;
+                    &scanned
+                };
                 with_admitted_tiles(tile_policy, tile_rows, launch, |rows| plan_with_readers(
-                    &nc_spec,
+                    spec,
                     &pci_list,
                     cfg.max_ctx,
                     lanes,
@@ -1384,6 +1431,7 @@ pub(crate) fn place_load(
                     slot_h,
                     (vision_max_patches > 0).then_some(vision_max_patches),
                     plan_drafter,
+                    include_mtp,
                     Some(kv_format),
                     indexer_format,
                     &cfg.nemochonk_transport,
@@ -1396,10 +1444,16 @@ pub(crate) fn place_load(
     };
     let Commands { area, copy: wide_copy, plan: (tile_policy, narrow_why, ((tile_rows, plan), formats, settings)) } =
         plan_commands(cfg, &nc_spec, cards.len(), readers.is_some(), use_builtin_mtp, kv_format, (formats, settings), launch, plan_load)?;
+    let nc_spec = if formats == base_formats {
+        nc_spec
+    } else {
+        nc_spec.with_scan(&formats, true)?
+    };
+    let max_step_rows = plan.placement.stages.first().map_or(4, |s| s.step_rows);
     let cards = cards.len();
     Ok(Placed {
         pci_list, cards, use_builtin_mtp, include_mtp, nc_spec, kv_format, indexer_format, loaded_vision, ask, readers, tap_cfg,
-        area, wide_copy, tile_policy, narrow_why, tile_rows, plan, formats, settings,
+        area, wide_copy, tile_policy, narrow_why, tile_rows, max_step_rows, nic_policy, plan, formats, settings,
     })
 }
 
@@ -1435,7 +1489,7 @@ pub(crate) fn open_live_for_alias(
     let lookup_max = lookup_max_from_env()?;
     let Placed {
         pci_list, cards, use_builtin_mtp, include_mtp, nc_spec, kv_format, indexer_format, loaded_vision, ask, readers, tap_cfg,
-        area: _area, wide_copy, tile_policy, narrow_why, tile_rows, plan: precheck, formats, settings,
+        area: _area, wide_copy, tile_policy, narrow_why, tile_rows, max_step_rows, nic_policy: _, plan: precheck, formats, settings,
     } = place_load(cfg, direct_nic, model_label, true, None)?;
     let lanes = cfg.lanes as usize;
     let vision_max_patches = cfg.vision_max_patches;
@@ -1503,7 +1557,7 @@ pub(crate) fn open_live_for_alias(
                 raw_pcis: pci_list,
                 max_ctx: cfg.max_ctx,
                 lanes,
-                max_step_rows: step_rows(lanes, if use_builtin_mtp { 8 } else { 4 }, packed, lookup_max),
+                max_step_rows,
                 tile_rows,
                 include_mtp,
                 verify_transport: cfg.nemochonk_transport.verify_integrity,

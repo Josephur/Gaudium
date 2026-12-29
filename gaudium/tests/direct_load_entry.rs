@@ -562,6 +562,13 @@ fn client(dir: &Path, h6: &Path, env: &[(&str, &Path)]) -> String {
         .args(["--exact", "an_embedder", "--nocapture", "--test-threads=1"])
         .env_remove("GAUDIUM_CHILD_PROGRAM")
         .env_remove("EMBEDDER_API_PROGRAM")
+        .env_remove("EMBEDDER_MODE")
+        .env_remove("EMBEDDER_RETRY_PROGRAM")
+        .env_remove("EMBEDDER_EXTRA_PROGRAM")
+        .env_remove("EMBEDDER_CARDS")
+        .env_remove("GAUDIUM_CARD_LAUNCH")
+        .env_remove("GAUDIUM_DIRECT_STOCK_CONFIG")
+        .env_remove("GAUDIUM_DIRECT_ROUTED_PROFILE")
         .env_remove("GAUDIUM_FP8_ACT")
         .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
         .env("EMBEDDER_MODEL", dir)
@@ -585,17 +592,43 @@ fn an_embedder() {
     writeln!(runs, "{}", std::process::id()).unwrap();
     let mut cfg = EngineConfig::new(dir.clone(), dir.join("missing-kernels"));
     cfg.lanes = 2;
+    if let Some(cards) = std::env::var_os("EMBEDDER_CARDS") {
+        cfg.cards = Some(cards.to_string_lossy().into_owned());
+    }
     let h6 = PathBuf::from(std::env::var_os("GAUDIUM_H6").unwrap());
     let api_program = std::env::var_os("EMBEDDER_API_PROGRAM").map(PathBuf::from);
-    match DirectLoad::with_h6(h6).with_child_program(api_program).preflight(&cfg) {
-        Ok(_) => println!("ADMITTED"),
-        Err(e) => println!("REFUSED {e}"),
+    match std::env::var("EMBEDDER_MODE").ok().as_deref() {
+        Some("recover") => {
+            let first = DirectLoad::with_h6(&h6)
+                .with_child_program(api_program)
+                .preflight(&cfg);
+            let retry_prog = PathBuf::from(std::env::var_os("EMBEDDER_RETRY_PROGRAM").unwrap());
+            let second = DirectLoad::with_h6(&h6)
+                .with_child_program(Some(retry_prog))
+                .preflight(&cfg);
+            let extra_prog = PathBuf::from(std::env::var_os("EMBEDDER_EXTRA_PROGRAM").unwrap());
+            let third = DirectLoad::with_h6(&h6)
+                .with_child_program(Some(extra_prog))
+                .preflight(&cfg);
+            println!("FIRST={:?}", first.err());
+            println!("SECOND={}", second.is_ok());
+            println!("THIRD={:?}", third.err());
+        }
+        Some("open") => match DirectLoad::with_h6(&h6).with_child_program(api_program).open(&cfg) {
+            Ok(_) => println!("OPENED"),
+            Err(e) => println!("OPEN_ERR {e}"),
+        },
+        _ => match DirectLoad::with_h6(h6).with_child_program(api_program).preflight(&cfg) {
+            Ok(_) => println!("ADMITTED"),
+            Err(e) => println!("REFUSED {e}"),
+        },
     }
 }
 
 /// A program that links the library never becomes its own worker: without a named program its load is
-/// refused, one that names itself is found out by the question for the contract, and one that names the
-/// `gaudium` of this build is admitted.
+/// refused, one that names itself is found out by the question for the contract, a failed contract
+/// check still allows recovery in the same process, and opening a generation worker starts it from
+/// the named program (and through `GAUDIUM_CARD_LAUNCH` when an explicit card is selected).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn an_embedder_starts_its_workers_from_the_program_it_names() {
@@ -637,6 +670,128 @@ fn an_embedder_starts_its_workers_from_the_program_it_names() {
     let said = client(&dir, &h6, &[("EMBEDDER_API_PROGRAM", &gaudium)]);
     assert!(said.contains("ADMITTED"), "{said}");
     assert_eq!(runs(), 1);
+
+    // Same-process recovery: a failed preflight with `/usr/bin/true` (or any non-contract binary)
+    // does not poison the process; retrying with genuine `gaudium` succeeds, and replacing the
+    // verified binary afterwards is refused.
+    let bad = s.0.join("not-gaudium");
+    fs::write(&bad, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&bad, fs::Permissions::from_mode(0o755)).unwrap();
+    let other = s.0.join("other-program");
+    fs::write(&other, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+    let said = client(
+        &dir,
+        &h6,
+        &[
+            ("EMBEDDER_MODE", Path::new("recover")),
+            ("EMBEDDER_API_PROGRAM", &bad),
+            ("EMBEDDER_RETRY_PROGRAM", &gaudium),
+            ("EMBEDDER_EXTRA_PROGRAM", &other),
+        ],
+    );
+    assert!(
+        said.contains("FIRST=Some(") && said.contains("is not the gaudium program of this build"),
+        "{said}"
+    );
+    assert!(said.contains("SECOND=true"), "{said}");
+    assert!(said.contains("THIRD=Some(") && said.contains("cannot also start them"), "{said}");
+    assert_eq!(runs(), 1);
+
+    // Actual generation worker startup: opening a 2-lane Qwen3 BF16 load spawns `--q3-direct-batch-worker`
+    // from the named child program and never re-execs the embedder itself.
+    let worker_log = s.0.join("worker.log");
+    let wrapper = s.0.join("worker-wrapper");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --child-contract ] && exec '{}' \"$@\"\necho \"$@\" >> '{}'\nexit 7\n",
+            gaudium.display(),
+            worker_log.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let said = client(
+        &dir,
+        &h6,
+        &[
+            ("EMBEDDER_MODE", Path::new("open")),
+            ("EMBEDDER_API_PROGRAM", &wrapper),
+        ],
+    );
+    assert!(said.contains("OPEN_ERR"), "{said}");
+    assert_eq!(runs(), 1);
+    let spawned: Vec<String> = fs::read_to_string(&worker_log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(spawned, vec!["--q3-direct-batch-worker"], "{said}");
+
+    // Explicit card preflight requires GAUDIUM_CARD_LAUNCH and admits when present.
+    let said = client(
+        &dir,
+        &h6,
+        &[
+            ("EMBEDDER_API_PROGRAM", &gaudium),
+            ("EMBEDDER_CARDS", Path::new("01:00.0")),
+        ],
+    );
+    assert!(said.contains("REFUSED") && said.contains("GAUDIUM_CARD_LAUNCH"), "{said}");
+    assert_eq!(runs(), 1);
+
+    // When the host exposes accel sysfs entries (read-only discovery; zero `/dev/accel` opens),
+    // exercise full `DirectLoad::open` worker startup on an explicitly selected card through
+    // `GAUDIUM_CARD_LAUNCH`, verifying the launcher receives the PCI address, module id (if
+    // reported), named child program, and `--q3-direct-batch-worker`.
+    if let Ok(cards) = gaudium::engine::multi_card::pci::discover_accel_cards() {
+        if let Some((pci, info)) = cards.iter().next() {
+            let launch_log = s.0.join("card-launch.log");
+            let launcher = s.0.join("card-launcher");
+            fs::write(
+                &launcher,
+                format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 7\n", launch_log.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+            let template = match info.module_id {
+                Some(_) => format!("{} {{pci}} {{module}} --", launcher.display()),
+                None => format!("{} {{pci}} --", launcher.display()),
+            };
+            let pci_str = pci.canonical();
+            let said = client(
+                &dir,
+                &h6,
+                &[
+                    ("EMBEDDER_MODE", Path::new("open")),
+                    ("EMBEDDER_API_PROGRAM", &wrapper),
+                    ("EMBEDDER_CARDS", Path::new(&pci_str)),
+                    ("GAUDIUM_CARD_LAUNCH", Path::new(&template)),
+                ],
+            );
+            assert!(said.contains("OPEN_ERR"), "{said}");
+            assert_eq!(runs(), 1);
+            let logged = fs::read_to_string(&launch_log).unwrap_or_default();
+            let expected = match info.module_id {
+                Some(m) => format!("{pci_str} {m} -- {} --q3-direct-batch-worker", wrapper.display()),
+                None => format!("{pci_str} -- {} --q3-direct-batch-worker", wrapper.display()),
+            };
+            assert_eq!(logged.trim(), expected, "{said}");
+        }
+    }
+}
+
+/// Valid synthetic Qwen4 DFlash2 drafter checkpoint (`config.json` + empty `model.safetensors`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn write_qwen4_dflash2(s: &Scratch, name: &str) -> PathBuf {
+    let dir = s.checkpoint(
+        name,
+        "config.json",
+        r#"{"architectures": ["DFlash2DraftModel"], "is_causal": true, "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 5, "intermediate_size": 6144, "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 128, "rms_norm_eps": 1e-06, "rope_theta": 10000000, "sliding_window": 2048, "use_sliding_window": true, "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248077, "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [19, 23, 27, 31, 35]}}"#,
+    );
+    fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    dir
 }
 
 /// A load that has its activation scales measured first starts exactly one calibration, from the named
@@ -680,6 +835,26 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
                 .open(&cfg);
             assert!(diag.is_err(), "q4 diagnostic FP8 must fail closed");
             assert_eq!(children.started(), Vec::<String>::new(), "q4 diagnostic FP8");
+
+            // Invalid/nonexistent DFlash2 drafter directory (with default draft_k) must be refused
+            // before calibration on both 1-lane and 2-lane Qwen4 loads.
+            for lanes in [1u64, 2] {
+                let mut bad_draft = cfg.clone();
+                bad_draft.lanes = lanes;
+                bad_draft.spec = Some(SpecConfig {
+                    method: SpecMethod::DFlash2 { draft_model: s.0.join("missing-dflash2") },
+                    draft_k: vec![],
+                });
+                assert!(
+                    DirectLoad::with_h6(&h6).prepare(&bad_draft).is_err(),
+                    "q4 lanes={lanes} invalid drafter must fail prepare"
+                );
+                assert_eq!(
+                    children.started(),
+                    Vec::<String>::new(),
+                    "q4 lanes={lanes} invalid drafter must start no calibration"
+                );
+            }
         }
         let e = DirectLoad::with_h6(&h6).open(&cfg).err().expect("the named program measures nothing");
         assert!(e.contains("calibration") && e.contains("did not finish"), "{name}: {e}");
@@ -689,4 +864,122 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
         assert!(started[0].contains(dir.to_str().unwrap()), "{started:?}");
         fs::remove_file(&children.log).unwrap();
     }
+}
+
+/// Minimal valid ByteLevel BPE `tokenizer.json` for CLI `--generate` tests.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn write_tiny_tokenizer(dir: &Path) {
+    let mut vocab = Vec::with_capacity(256);
+    let mut extra = 256u32;
+    for b in 0u32..=255 {
+        let keep = matches!(b, 33..=126 | 161..=172 | 174..=255);
+        let cp = if keep { b } else { let n = extra; extra += 1; n };
+        let s = char::from_u32(cp).unwrap().to_string();
+        vocab.push(format!("{}: {b}", gaudium::json::quote_json(&s)));
+    }
+    fs::write(
+        dir.join("tokenizer.json"),
+        format!(
+            r#"{{"model":{{"type":"BPE","vocab":{{{}}},"merges":[]}},"added_tokens":[]}}"#,
+            vocab.join(",")
+        ),
+    )
+    .unwrap();
+}
+
+/// Explicit drafter settings never silently disappear in CLI or standalone Rust loads:
+/// Qwen4 refuses `--draft-fp8 on` (1-lane & multi-lane) and CLI `--spec mtp` refuses `--draft-model`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn explicit_drafter_settings_are_not_silently_dropped() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[
+        ("GAUDIUM_FP8_ACT", None),
+        ("GAUDIUM_CARDS", None),
+        ("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None),
+    ]);
+    let _children = Children::named();
+    let s = Scratch::new("drafter-settings");
+    let h6 = s.h6();
+    let q4 = s.checkpoint("q4", "config.json", QWEN4_CONFIG);
+    write_tiny_tokenizer(&q4);
+    let q4_draft = write_qwen4_dflash2(&s, "q4-dflash2");
+
+    // CLI Qwen4 `--spec dflash2 --draft-fp8 on` (and `GAUDIUM_DRAFT_FP8=1`) are refused instead
+    // of silently running a BF16 drafter.
+    let cli_q4 = cli_stderr(
+        &q4,
+        &[
+            "--generate",
+            "--precision",
+            "bf16",
+            "--spec",
+            "dflash2",
+            "--draft-model",
+            q4_draft.to_str().unwrap(),
+            "--draft-fp8",
+            "on",
+            "--prompt-ids",
+            "0,1",
+            "--h6",
+            h6.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(cli_q4.contains("--draft-fp8"), "{cli_q4}");
+
+    let cli_q4_env = cli_stderr(
+        &q4,
+        &[
+            "--generate",
+            "--precision",
+            "bf16",
+            "--spec",
+            "dflash2",
+            "--draft-model",
+            q4_draft.to_str().unwrap(),
+            "--prompt-ids",
+            "0,1",
+            "--h6",
+            h6.to_str().unwrap(),
+        ],
+        &[("GAUDIUM_DRAFT_FP8", "1")],
+    );
+    assert!(cli_q4_env.contains("BF16 only"), "{cli_q4_env}");
+
+    // Standalone Rust Qwen4 (1-lane and 2-lane) refuses `cfg.step.draft_fp8 = Some(true)`.
+    for lanes in [1u64, 2] {
+        let mut cfg = EngineConfig::new(q4.clone(), s.0.join("missing-kernels"));
+        cfg.lanes = lanes;
+        cfg.spec = Some(SpecConfig {
+            method: SpecMethod::DFlash2 { draft_model: q4_draft.clone() },
+            draft_k: vec![],
+        });
+        cfg.step.draft_fp8 = Some(true);
+        let err = DirectLoad::with_h6(&h6).preflight(&cfg).unwrap_err();
+        assert!(err.contains("BF16 only"), "lanes={lanes}: {err}");
+    }
+
+    // CLI `--spec mtp --draft-model /missing` is refused before reaching NemoChonk.
+    let nc = s.checkpoint("nc", "params.json", NEMOCHONK_PARAMS);
+    write_nemochonk_index(&nc, NEMOCHONK_PARAMS);
+    write_tiny_tokenizer(&nc);
+    let cli_mtp = cli_stderr(
+        &nc,
+        &[
+            "--generate",
+            "--cards",
+            "01:00.0,02:00.0,03:00.0,04:00.0",
+            "--spec",
+            "mtp",
+            "--draft-model",
+            "/missing",
+            "--prompt-ids",
+            "0,1",
+            "--h6",
+            h6.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(cli_mtp.contains("--spec mtp") && cli_mtp.contains("--draft-model"), "{cli_mtp}");
 }

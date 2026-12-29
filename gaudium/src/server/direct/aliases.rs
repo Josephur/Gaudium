@@ -1483,43 +1483,25 @@ pub(in crate::server) fn routes_of(
         if !h6.is_file() {
             return Err("--nemochonk-direct-model needs an H6 file".into());
         }
+        use crate::engine::nemochonk::runtime::engine as nc_engine;
         for id in ids {
             let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
             let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
             let ctx = served_max_ctx(cfg, id, &entry.dir);
             let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
-            let pci_list = crate::engine::nemochonk::runtime::engine::resolve_cards_list(
-                qcfg.cards.as_deref(),
-            )
-            .map_err(|e| format!("Direct alias {id}: {e}"))?;
-            let nc_spec = crate::engine::nemochonk::spec::NemoChonkSpec::from_dir(&entry.dir)
-                .map_err(|e| format!("Direct alias {id}: {e}"))?;
             if qcfg.vision_max_patches == 0 && own.is_some_and(|o| {
                 o.vision_patches != Some(0) && (o.vision_patches.is_some() || o.vision_device.is_some())
             }) {
                 return Err(format!("Direct alias {id}: requested vision tower is unavailable"));
             }
-            let kv_format = crate::engine::nemochonk::runtime::engine::resolve_kv_format(
-                qcfg.kv_dtype,
-                qcfg.kv_fp8_values == Some(true),
-            )
-            .map_err(|e| format!("Direct alias {id}: {e}"))?;
-            let indexer_format = crate::engine::nemochonk::runtime::engine::resolve_indexer_format(
-                qcfg.indexer_kv_dtype,
-            )
-            .map_err(|e| format!("Direct alias {id}: {e}"))?;
-            let drafter = if own.is_some_and(|o| o.own_mtp) {
-                crate::engine::nemochonk::runtime::drafter::DrafterKind::BuiltInMtp {
-                    depth: crate::engine::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH,
-                }
-            } else if own.and_then(|o| o.draft_model.as_deref()).is_some() {
+            if !own.is_some_and(|o| o.own_mtp) && own.and_then(|o| o.draft_model.as_deref()).is_some() {
                 return Err(format!(
                     "Direct alias {id}: NemoChonk Direct takes --draft-model {id}=mtp or {id}=off"
                 ));
-            } else {
-                crate::engine::nemochonk::runtime::drafter::DrafterKind::None
-            };
+            }
             let explicit_budgets = if cfg.mock_engine.is_some() {
+                let pci_list = nc_engine::resolve_cards_list(qcfg.cards.as_deref())
+                    .map_err(|e| format!("Direct alias {id}: {e}"))?;
                 let parsed = crate::engine::nemochonk::cards::pci::parse_pci_list(&pci_list)
                     .map_err(|e| format!("Direct alias {id}: {e}"))?;
                 Some(
@@ -1542,86 +1524,37 @@ pub(in crate::server) fn routes_of(
             for u in &unhonoured {
                 eprintln!("[server] model '{id}' is served without {} ({})", u.flag, u.why);
             }
-            // The load's weight formats and prompt tile, as its own start resolves them: an alias whose
-            // --precision, GAUDIUM_NEMO_PREFILL_TILE or GAUDIUM_NEMO_PREFILL_SLOT_H the engine would
-            // not run is refused here, with the engine's reason.
-            use crate::engine::nemochonk::runtime::engine as nc_engine;
-            // Check network exclusivity before probing budgets or selecting any reader.
-            let plan = (|| -> Result<_, String> {
-                let cards = crate::engine::nemochonk::cards::pci::parse_pci_list(&pci_list)?.len();
-                let decision = crate::engine::multi_card::nic_policy::check_and_note_process_nic_policy(
-                    cards, qcfg.nemochonk_transport.kind, id, profile.is_some(), false, false,
-                )?;
-                for u in &decision.options_off {
-                    eprintln!("[server] model '{id}' ({cards}-card): disabling {} ({})", u.flag, u.why);
-                }
-                if decision.nic_cores_available_for_tools && qcfg.steer_file.is_some() {
-                    return Err("NemoChonk Direct does not run steering".into());
-                }
-                let (_, readers) = crate::engine::nemochonk::cards::direct_stage::insight::select(
-                    &nc_spec, qcfg.max_ctx, qcfg.lanes as usize, decision.nic_cores_available_for_tools,
-                    qcfg.probes_file.as_deref(), profile.as_deref(),
-                )?;
-                let (formats, settings) = nc_engine::admitted_formats(&qcfg, &nc_spec)?;
-                let mtp_layout = matches!(drafter, crate::engine::nemochonk::runtime::drafter::DrafterKind::BuiltInMtp { .. })
-                    .then_some((cards, qcfg.lanes));
-                // (as the launch plans it: in the command area the parent would choose, and with the
-                // width it would run, where a wide one the engine chose gives way to 1,024 rows)
-                let (p, formats) = nc_engine::plan_commands(
-                    &qcfg, &nc_spec, cards, readers.is_some(), mtp_layout.is_some(), kv_format,
-                    (formats, settings), false, |formats, settings| {
-                        let policy = nc_engine::resolve_prefill_tile_policy()?;
-                        let slot_h = nc_engine::prefill_slot_h()?;
-                        let tile_rows = nc_engine::resolve_arena_tile_rows_for_spec(
-                            policy, &nc_spec, cards, qcfg.max_ctx, qcfg.lanes as usize, slot_h,
-                        )?;
-                        let ((_, p), formats, _) = formats.place_with_draft(
-                            &nc_spec, settings, mtp_layout, false, |formats| nc_engine::with_admitted_tiles(policy, tile_rows, false, |tile_rows| nc_engine::plan_with_readers(
-                                &nc_spec.clone().with_scan(formats, true)?,
-                                &pci_list,
-                                qcfg.max_ctx,
-                                qcfg.lanes as usize,
-                                tile_rows,
-                                slot_h,
-                                (qcfg.vision_max_patches > 0).then_some(qcfg.vision_max_patches),
-                                // Even K=0 on multiple ranks stages the checkpoint's MTP weights.
-                                if cards > 1 && nc_spec.mtp.is_some() {
-                                    crate::engine::nemochonk::runtime::drafter::DrafterKind::BuiltInMtp {
-                                        depth: crate::engine::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH,
-                                    }
-                                } else { drafter },
-                                Some(kv_format),
-                                indexer_format,
-                                &qcfg.nemochonk_transport,
-                                explicit_budgets.clone(), readers, formats,
-                            )))?;
-                        Ok((p, formats))
-                    },
-                )?.plan;
-                Ok((p, decision, formats))
-            })();
+            // Share the exact admission and placement inputs used by standalone Rust, CLI, and
+            // live launch (`nc_engine::place_load`), so registry admission and server routes never
+            // diverge on verify width, MTP staging, formats, or per-card budgets.
+            let plan = nc_engine::place_load(&qcfg, profile.as_deref(), id, false, explicit_budgets);
             routes.insert(
                 id.clone(),
-                Route::planned(id, plan, |(p, decision, formats)| {
-                    let per_card_bytes: Vec<u64> =
-                        p.placement.stages.iter().map(|s| s.total_hbm_bytes).collect();
-                    let bytes = per_card_bytes.iter().copied().max().unwrap_or(0);
-                    let route_profile = if decision.nic_cores_available_for_tools {
+                Route::planned(id, plan, |placed| {
+                    for u in &placed.nic_policy.options_off {
+                        eprintln!(
+                            "[server] model '{id}' ({}-card): disabling {} ({})",
+                            placed.cards, u.flag, u.why
+                        );
+                    }
+                    let per_card_bytes = placed.per_card_bytes();
+                    let bytes = placed.card_bytes();
+                    let route_profile = if placed.nic_policy.nic_cores_available_for_tools {
                         profile.clone()
                     } else {
                         None
                     };
                     Route::NemoChonk {
-                        formats,
+                        formats: placed.formats,
                         alias: id.clone(),
                         h6: h6.clone(),
                         profile: route_profile,
                         bytes,
                         per_card_bytes,
-                        cards: p.cards,
-                        transport: p.transport,
+                        cards: placed.plan.cards,
+                        transport: placed.plan.transport,
                         options_off: {
-                            unhonoured.extend(decision.options_off);
+                            unhonoured.extend(placed.nic_policy.options_off);
                             unhonoured
                         },
                     }

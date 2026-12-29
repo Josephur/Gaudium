@@ -3,13 +3,24 @@
 use super::option_support::DirectEngine;
 use crate::model_spec::ModelFamily;
 use crate::model_text::ModelText;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Common H6 coefficient path configured in the environment (`GAUDIUM_H6`), when non-empty.
 pub fn default_h6() -> Option<PathBuf> {
     std::env::var_os("GAUDIUM_H6")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
+}
+
+/// Validates that `path` exists as a regular file before calibration or device acquisition.
+pub fn check_h6_file(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!(
+            "Direct needs an H6 file: {} does not exist",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Shared refusal diagnostic when no H6 file was supplied for a Direct load.

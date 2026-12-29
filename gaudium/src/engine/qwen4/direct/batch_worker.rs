@@ -50,6 +50,7 @@ pub(crate) fn options(cfg: &EngineConfig) -> Reply<()> {
     if !drafter {
         return Err("the Qwen4 Direct batch drafts with DFlash2 only".into());
     }
+    super::decode::check_drafter_options(cfg)?;
     // (their loads take FP8 values with every format of the weights)
     direct_batch_worker::lanes_options(&EngineConfig { spec: None, vision_max_patches: 0, kv_fp8_values: None, ..cfg.clone() }, true, true)?;
     if matches!(cfg.rope_scaling, crate::engine::rope::RopeScaling::Yarn(_)) {
@@ -82,6 +83,13 @@ fn admitted(cfg: &EngineConfig, profile: bool, scales: Scales) -> Reply<Option<c
     crate::engine::qwen4_ple::plan_direct_ple(cfg)?;
     lanes::formats(cfg, scales)?;
     let spec = crate::engine::model_spec(&cfg.model_dir)?;
+    if let Some(dir) = cfg
+        .spec
+        .as_ref()
+        .and_then(crate::engine::shared::spec::SpecConfig::draft_model)
+    {
+        super::multi::live::admit_drafter(dir, &spec, cfg.max_ctx).map_err(|e| e.to_string())?;
+    }
     let taps = lanes::readers(cfg, &spec, profile)?;
     let _ = super::decode::validate_steer(cfg, &spec, false)?;
     lanes::image_input(cfg)?;

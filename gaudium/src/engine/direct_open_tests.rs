@@ -1299,17 +1299,35 @@ fn the_plan_of_qwen4_lanes_is_the_plan_of_their_worker() {
     assert!(told[2] < told[0], "FP8 values take less: {told:?}");
 }
 
+/// Valid synthetic Qwen4 DFlash2 drafter directory (`config.json` + empty `model.safetensors`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn qwen4_dflash2_dir(root: &TempDir, name: &str) -> PathBuf {
+    let dir = root.path().join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("config.json"),
+        r#"{"architectures": ["DFlash2DraftModel"], "is_causal": true, "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 5, "intermediate_size": 6144, "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 128, "rms_norm_eps": 1e-06, "rope_theta": 10000000, "sliding_window": 2048, "use_sliding_window": true, "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248077, "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [19, 23, 27, 31, 35]}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    dir
+}
+
 /// What a plan tells of a NemoChonk load is the placement its launch makes: in the formats it was
-/// admitted with, with the MTP block that several cards stage also without a drafter, and with the
-/// readers on the card that holds them.
+/// admitted with, with the MTP block that several cards stage also without a drafter, with the
+/// exact verify row width `LiveClusterLaunch` sends to workers (including `GAUDIUM_NEMO_LOOKUP_MAX=0`),
+/// and with the readers on the card that holds them.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
-    use crate::engine::nemochonk::cards::{pci::parse_pci_list, placement::CardBudget};
+    use crate::engine::nemochonk::cards::{
+        pci::parse_pci_list,
+        placement::{plan_direct, CardBudget, SpecPlacementOpts},
+        prefill_cache::PrefillOptions,
+    };
     use crate::engine::nemochonk::runtime::{drafter::{DrafterKind, DEFAULT_MTP_DEPTH}, engine as nc};
     use crate::engine::nemochonk::spec::tests::{FLASH_PARAMS, NANO_PARAMS};
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _env = EnvGuard::set(&[("GAUDIUM_CARDS", None)]);
     let root = TempDir::new("nc-bytes");
     let h6 = root.write("coeff.h6", b"stub-h6");
     let dram = 96u64 << 30;
@@ -1320,59 +1338,113 @@ fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
         })
     };
     let four = "01:00.0,02:00.0,03:00.0,04:00.0";
-    for (name, params, cards) in [("nano", NANO_PARAMS, "01:00.0"), ("flash", FLASH_PARAMS, four)] {
-        let dir = root.path().join(name);
-        nemochonk_checkpoint(&dir, params);
-        let mut told = Vec::new();
-        for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
-            for spec in [None, mtp()] {
-                let mut cfg = EngineConfig::new(dir.clone(), root.path().join("kernels"));
-                (cfg.cards, cfg.precision, cfg.spec) = (Some(cards.into()), precision, spec);
-                cfg.max_ctx = 32_768;
-                let drafts = cfg.spec.is_some();
-                let what = format!("{name}, {precision:?}, drafts {drafts}");
-                let bytes = DirectLoad::with_h6(&h6)
-                    .preflight(&cfg)
-                    .and_then(|p| p.serving_bytes_for_dram(dram))
-                    .unwrap_or_else(|e| panic!("{what}: {e}"));
-                let budgets = || -> Vec<CardBudget> {
-                    let list = parse_pci_list(cards).unwrap();
-                    list.into_iter().map(|pci| CardBudget::from_dram_bytes(pci, dram, false)).collect()
-                };
-                let launch = nc::place_load(&cfg, None, name, true, Some(budgets())).unwrap();
-                assert_eq!(bytes, launch.card_bytes(), "{what}");
-                assert_eq!(launch.use_builtin_mtp, drafts, "{what}");
-                assert_eq!(launch.include_mtp, drafts || launch.cards > 1, "{what}");
-                // the planner of the launch, given that load's own settings, with and without the block
-                // and the readers
-                let plan = |drafter, readers| {
-                    nc::plan_with_readers(
-                        &launch.nc_spec, &launch.pci_list, cfg.max_ctx, 1, launch.tile_rows,
-                        nc::prefill_slot_h().unwrap(), None, drafter, Some(launch.kv_format),
-                        launch.indexer_format, &cfg.nemochonk_transport, Some(budgets()), readers,
+    for lookup_env in [Some("0"), None] {
+        let _env = EnvGuard::set(&[
+            ("GAUDIUM_CARDS", None),
+            ("GAUDIUM_NEMO_LOOKUP_MAX", lookup_env),
+            ("GAUDIUM_DIRECT_PROMPT_LOOKUP", None),
+        ]);
+        for (name, params, cards) in [("nano", NANO_PARAMS, "01:00.0"), ("flash", FLASH_PARAMS, four)] {
+            let dir = root.path().join(format!("{name}-{}", lookup_env.unwrap_or("unset")));
+            nemochonk_checkpoint(&dir, params);
+            let mut told = Vec::new();
+            for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
+                for spec in [None, mtp()] {
+                    let mut cfg = EngineConfig::new(dir.clone(), root.path().join("kernels"));
+                    (cfg.cards, cfg.precision, cfg.spec) = (Some(cards.into()), precision, spec);
+                    cfg.max_ctx = 32_768;
+                    let drafts = cfg.spec.is_some();
+                    let what = format!("{name}, lookup={lookup_env:?}, {precision:?}, drafts {drafts}");
+                    let bytes = DirectLoad::with_h6(&h6)
+                        .preflight(&cfg)
+                        .and_then(|p| p.serving_bytes_for_dram(dram))
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let budgets = || -> Vec<CardBudget> {
+                        let list = parse_pci_list(cards).unwrap();
+                        list.into_iter().map(|pci| CardBudget::from_dram_bytes(pci, dram, false)).collect()
+                    };
+                    let launch = nc::place_load(&cfg, None, name, true, Some(budgets())).unwrap();
+                    assert_eq!(bytes, launch.card_bytes(), "{what}");
+                    assert_eq!(launch.use_builtin_mtp, drafts, "{what}");
+                    assert_eq!(launch.include_mtp, drafts || launch.cards > 1, "{what}");
+                    // Live launch reserves 8 verify rows for built-in MTP even with LOOKUP_MAX=0,
+                    // and 4 verify rows for K=0 (including multi-card K=0 that stages MTP weights).
+                    let expected_rows = if drafts { 8 } else { 4 };
+                    assert_eq!(launch.max_step_rows, expected_rows, "{what}");
+
+                    // Reconstruct the exact `SpecPlacementOpts` that `live_worker::spawn_with_readers`
+                    // builds from `LiveClusterLaunch` and verify byte-for-byte agreement with
+                    // `DirectPlan::serving_bytes_for_dram`.
+                    let state = launch
+                        .nc_spec
+                        .default_state_opts(cfg.max_ctx, cfg.lanes)
+                        .with_cache_formats(Some(launch.kv_format), launch.indexer_format);
+                    let worker_placement = plan_direct(
+                        &launch.nc_spec,
+                        SpecPlacementOpts {
+                            state,
+                            max_step_rows: launch.max_step_rows.max(4),
+                            tile_rows: launch.tile_rows.max(16),
+                            prefix_slots: 0,
+                            include_vision: false,
+                            include_mtp: launch.include_mtp,
+                            kernel_code_bytes_per_card: 16 << 20,
+                            border_buffers: 2,
+                        },
+                        budgets(),
+                        launch.readers,
+                        0,
                         &launch.formats,
+                        PrefillOptions::from_env().unwrap().tiles,
                     )
-                    .unwrap_or_else(|e| panic!("{what}: {e}"))
-                };
-                let stages = |p: &nc::NemoChonkLaunchPlan| -> Vec<u64> {
-                    p.placement.stages.iter().map(|s| s.total_hbm_bytes).collect()
-                };
-                let block = DrafterKind::BuiltInMtp { depth: DEFAULT_MTP_DEPTH };
-                let staged = plan(if launch.include_mtp { block } else { DrafterKind::None }, None);
-                assert_eq!(stages(&staged), stages(&launch.plan), "{what}");
-                let sum = |p: &nc::NemoChonkLaunchPlan| stages(p).iter().sum::<u64>();
-                if launch.include_mtp {
-                    let bare = plan(DrafterKind::None, None);
-                    assert!(sum(&bare) < sum(&staged), "{what}: the MTP block was not counted");
+                    .unwrap_or_else(|e| panic!("{what} worker placement: {e}"));
+                    let worker_stages: Vec<u64> =
+                        worker_placement.stages.iter().map(|s| s.total_hbm_bytes).collect();
+                    assert_eq!(worker_stages, launch.per_card_bytes(), "{what}: worker stages");
+                    assert_eq!(
+                        bytes,
+                        worker_stages.iter().copied().max().unwrap_or(0),
+                        "{what}: serving_bytes_for_dram vs worker placement"
+                    );
+                    for s in &worker_placement.stages {
+                        assert_eq!(s.step_rows, expected_rows, "{what}: stage step_rows");
+                    }
+
+                    // the planner of the launch, given that load's own settings, with and without the block
+                    // and the readers
+                    let plan = |drafter, include_mtp, readers| {
+                        nc::plan_with_readers(
+                            &launch.nc_spec, &launch.pci_list, cfg.max_ctx, 1, launch.tile_rows,
+                            nc::prefill_slot_h().unwrap(), None, drafter, include_mtp,
+                            Some(launch.kv_format), launch.indexer_format, &cfg.nemochonk_transport,
+                            Some(budgets()), readers, &launch.formats,
+                        )
+                        .unwrap_or_else(|e| panic!("{what}: {e}"))
+                    };
+                    let stages = |p: &nc::NemoChonkLaunchPlan| -> Vec<u64> {
+                        p.placement.stages.iter().map(|s| s.total_hbm_bytes).collect()
+                    };
+                    let active_drafter = if launch.use_builtin_mtp {
+                        DrafterKind::BuiltInMtp { depth: DEFAULT_MTP_DEPTH }
+                    } else {
+                        DrafterKind::None
+                    };
+                    let staged = plan(active_drafter, launch.include_mtp, None);
+                    assert_eq!(stages(&staged), stages(&launch.plan), "{what}");
+                    let sum = |p: &nc::NemoChonkLaunchPlan| stages(p).iter().sum::<u64>();
+                    if launch.include_mtp {
+                        let bare = plan(DrafterKind::None, false, None);
+                        assert!(sum(&bare) < sum(&staged), "{what}: the MTP block was not counted");
+                    }
+                    let ws = crate::engine::multi_card::placement::BlockWorkspace { block: 0, bytes: 64 << 20 };
+                    let read = plan(active_drafter, launch.include_mtp, Some(ws));
+                    assert_eq!(sum(&read), sum(&staged) + (64 << 20), "{what}: the readers");
+                    told.push((precision, drafts, bytes));
                 }
-                let ws = crate::engine::multi_card::placement::BlockWorkspace { block: 0, bytes: 64 << 20 };
-                let read = plan(if launch.include_mtp { block } else { DrafterKind::None }, Some(ws));
-                assert_eq!(sum(&read), sum(&staged) + (64 << 20), "{what}: the readers");
-                told.push((precision, drafts, bytes));
             }
+            let of = |p| told.iter().find(|t| t.0 == p && !t.1).unwrap().2;
+            assert_ne!(of(WeightPrecision::Bf16), of(WeightPrecision::Fp8), "{name}: the formats of the load");
         }
-        let of = |p| told.iter().find(|t| t.0 == p && !t.1).unwrap().2;
-        assert_ne!(of(WeightPrecision::Bf16), of(WeightPrecision::Fp8), "{name}: the formats of the load");
     }
 }
 
@@ -1394,6 +1466,7 @@ fn named_cards_and_draft_widths_are_run_or_refused() {
 
     // The lanes of Qwen4 verify 1, 3 and 7 drafts together.
     let q4 = EngineConfig { lanes: 2, ..at("q4", qwen4_moe_json().into()) };
+    let q4_drafter = qwen4_dflash2_dir(&root, "q4-dflash2");
     for (widths, runs) in [
         (vec![], true),
         (vec![1, 3, 7], true),
@@ -1404,12 +1477,15 @@ fn named_cards_and_draft_widths_are_run_or_refused() {
     ] {
         let mut cfg = q4.clone();
         cfg.spec = Some(SpecConfig {
-            method: SpecMethod::DFlash2 { draft_model: root.path().join("drafter") },
+            method: SpecMethod::DFlash2 { draft_model: q4_drafter.clone() },
             draft_k: widths.clone(),
         });
         let got = load.preflight(&cfg).map(drop);
-        let refused = got.as_ref().is_err_and(|e| e.contains("verify drafts of 1, 3 and 7"));
-        assert_eq!(refused, !runs, "{widths:?}: {got:?}");
+        assert_eq!(got.is_ok(), runs, "{widths:?}: {got:?}");
+        if !runs {
+            let err = got.unwrap_err();
+            assert!(err.contains("verify drafts of 1, 3 and 7"), "{widths:?}: {err}");
+        }
     }
 
     // NemoChonk drafts one depth.
@@ -1435,5 +1511,127 @@ fn named_cards_and_draft_widths_are_run_or_refused() {
             let e = load.preflight(&EngineConfig { cards: Some(cards.into()), ..cfg.clone() }).unwrap_err();
             assert!(e.contains(why), "{name} {cards}: {e}");
         }
+    }
+}
+
+/// Standalone 1-lane Qwen4 offline memory planning accepts pinned DFlash2 widths (`draft_k = [3]`)
+/// just like preflight and live execution, while server admission and server planning still refuse
+/// them (`Direct serving chooses DFlash2 width per request`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn qwen4_standalone_planner_accepts_pinned_dflash2_width_while_server_refuses_it() {
+    use crate::engine::{first_scales::Scales, qwen4::direct};
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None), ("GAUDIUM_FP8_ACT", None)]);
+    let root = TempDir::new("q4-pinned-width");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let dir = root.path().join("q4");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config.json"), qwen4_moe_json()).unwrap();
+    let drafter = qwen4_dflash2_dir(&root, "q4-dflash2");
+
+    let mut unpinned = EngineConfig::new(dir.clone(), root.path().join("missing-kernels"));
+    unpinned.lanes = 1;
+    unpinned.precision = WeightPrecision::Bf16;
+    unpinned.prefix_slots = 0;
+    unpinned.prompt_store = None;
+    unpinned.spec = Some(SpecConfig {
+        method: SpecMethod::DFlash2 { draft_model: drafter.clone() },
+        draft_k: vec![],
+    });
+    let mut pinned = unpinned.clone();
+    pinned.spec = Some(SpecConfig {
+        method: SpecMethod::DFlash2 { draft_model: drafter },
+        draft_k: vec![3],
+    });
+
+    let load = DirectLoad::with_h6(&h6);
+    let plan_unpinned = load.preflight(&unpinned).unwrap();
+    let plan_pinned = load.preflight(&pinned).unwrap();
+    let got_unpinned = plan_unpinned.serving_bytes();
+    let got_pinned = plan_pinned.serving_bytes();
+    // Both reach the same kernel/setup check; standalone never hits the server width refusal.
+    assert_eq!(got_pinned, got_unpinned);
+    if let Err(err) = &got_pinned {
+        assert!(
+            !err.contains("Direct serving chooses DFlash2 width per request"),
+            "standalone serving_bytes hit server refusal: {err}"
+        );
+    }
+
+    // Server admission and server verifier planning still refuse pinned DFlash2 width.
+    let spec = crate::engine::model_spec(&dir).unwrap();
+    let srv_bytes = direct::Options::TOKEN.verifier_bytes(&spec, &pinned, false).unwrap_err();
+    assert!(srv_bytes.contains("Direct serving chooses DFlash2 width per request"), "{srv_bytes}");
+    let srv_admit = direct::admit_worker(&pinned, false, Scales::Read).unwrap_err();
+    assert!(srv_admit.contains("Direct serving chooses DFlash2 width per request"), "{srv_admit}");
+}
+
+/// Qwen4 refuses explicit unsupported drafter settings (including `draft_fp8 = Some(true)`) and
+/// invalid/missing drafter checkpoints before calibration on both 1-lane and multi-lane loads.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn qwen4_explicit_drafter_settings_and_missing_drafter_are_refused() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None), ("GAUDIUM_FP8_ACT", None)]);
+    let root = TempDir::new("q4-drafter-settings");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let dir = root.path().join("q4");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config.json"), qwen4_moe_json()).unwrap();
+    let valid_drafter = qwen4_dflash2_dir(&root, "q4-dflash2");
+    let missing_drafter = root.path().join("no-such-drafter");
+    let load = DirectLoad::with_h6(&h6);
+
+    for lanes in [1u64, 2] {
+        // Missing drafter directory on Fp8All without scales fails preflight/prepare before any scale dir is created.
+        let mut missing = EngineConfig::new(dir.clone(), root.path().join("kernels"));
+        missing.lanes = lanes;
+        missing.precision = WeightPrecision::Fp8All;
+        missing.spec = Some(SpecConfig {
+            method: SpecMethod::DFlash2 { draft_model: missing_drafter.clone() },
+            draft_k: vec![],
+        });
+        let table = crate::engine::fp8_pack::act_path_of(&missing);
+        assert!(load.preflight(&missing).is_err(), "lanes={lanes} missing drafter");
+        assert!(load.prepare(&missing).is_err(), "lanes={lanes} prepare missing drafter");
+        assert!(!table.parent().unwrap().exists(), "lanes={lanes}: calibration must not start");
+
+        // Valid drafter with explicit BF16 (`draft_fp8 = Some(false)`) is accepted.
+        let mut base = EngineConfig::new(dir.clone(), root.path().join("kernels"));
+        base.lanes = lanes;
+        base.precision = WeightPrecision::Bf16;
+        base.spec = Some(SpecConfig {
+            method: SpecMethod::DFlash2 { draft_model: valid_drafter.clone() },
+            draft_k: vec![],
+        });
+        let mut bf16_draft = base.clone();
+        bf16_draft.step.draft_fp8 = Some(false);
+        load.preflight(&bf16_draft)
+            .unwrap_or_else(|e| panic!("lanes={lanes} draft_fp8=false should pass: {e}"));
+
+        // Explicit FP8 / calibration drafter settings are refused on both 1-lane and 2-lane loads.
+        for (label, mutate) in [
+            ("draft_fp8=true", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
+            ("draft_head_fp8=true", Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(true))),
+            ("draft_fp8_act", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(root.path().join("act.txt")))),
+            ("draft_fp8_calibrate", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(root.path().join("out.txt")))),
+        ] {
+            let mut bad = base.clone();
+            mutate(&mut bad);
+            let err = load.preflight(&bad).unwrap_err();
+            assert!(err.contains("BF16 only"), "lanes={lanes} {label}: {err}");
+            assert!(
+                crate::engine::load_formats::loaded(&bad).is_err(),
+                "lanes={lanes} {label}: load_formats::loaded must also refuse"
+            );
+        }
+
+        // Drafter precision without a drafter is refused.
+        let mut no_drafter = EngineConfig::new(dir.clone(), root.path().join("kernels"));
+        no_drafter.lanes = lanes;
+        no_drafter.step.draft_fp8 = Some(false);
+        let err = load.preflight(&no_drafter).unwrap_err();
+        assert!(err.contains("needs a drafter"), "lanes={lanes}: {err}");
     }
 }

@@ -40,16 +40,37 @@ fn words(launch: &str, pci: &str, module: Option<u8>) -> Result<Vec<String>, Str
 
 /// This program as a worker for the load `cfg`, on the card it names.
 pub fn program(cfg: &EngineConfig) -> Result<Command, String> {
-    let Some(list) = cfg.cards.as_deref() else { return crate::child_program::command() };
-    let of = served(Some(list))?;
+    program_with(
+        cfg,
+        std::env::var(LAUNCH).ok().as_deref(),
+        |card| {
+            let known = pci::resolve_pci_cards(std::slice::from_ref(card))?;
+            Ok(known.first().and_then(|c| c.module_id))
+        },
+        crate::child_program::command,
+        crate::child_program::path,
+    )
+}
+
+fn program_with(
+    cfg: &EngineConfig,
+    launch: Option<&str>,
+    resolve_module: impl FnOnce(&pci::PciAddr) -> Result<Option<u8>, String>,
+    own_command: impl FnOnce() -> Result<Command, String>,
+    own_path: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<Command, String> {
+    let Some(list) = cfg.cards.as_deref() else { return own_command() };
+    let of = count(Some(list), launch)?;
     let cards = pci::parse_pci_list(list)?;
-    let card = cards.get(cfg.card_at.as_ref().map_or(0, |s| s.at)).ok_or_else(|| format!("no card {:?} of {of}", cfg.card_at))?;
-    let known = pci::resolve_pci_cards(std::slice::from_ref(card))?;
-    let launch = std::env::var(LAUNCH).map_err(|e| format!("{LAUNCH}: {e}"))?;
-    let words = words(&launch, &card.canonical(), known.first().and_then(|c| c.module_id))?;
+    let card = cards
+        .get(cfg.card_at.as_ref().map_or(0, |s| s.at))
+        .ok_or_else(|| format!("no card {:?} of {of}", cfg.card_at))?;
+    let module_id = resolve_module(card)?;
+    let launch = launch.ok_or_else(|| format!("{LAUNCH} is not set"))?;
+    let words = words(launch, &card.canonical(), module_id)?;
     let (first, rest) = words.split_first().ok_or_else(|| format!("{LAUNCH} is empty"))?;
     // (the launcher is a program of its own: /proc/self would be it)
-    let own = crate::child_program::path().map_err(|e| format!("{e} (several cards need the program's file)"))?;
+    let own = own_path().map_err(|e| format!("{e} (several cards need the program's file)"))?;
     let mut cmd = Command::new(first);
     cmd.args(rest).arg(own);
     Ok(cmd)
@@ -172,5 +193,50 @@ mod tests {
         seen.sort();
         assert_eq!(seen, [0, 1, 2]);
         assert_eq!(on_each(&cfg, None, &|_| Ok(super::super::users::tests::echo())).unwrap().lanes(), 3);
+    }
+
+    #[test]
+    fn explicit_card_program_passes_card_and_named_child_to_launcher() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gaudium-seat-program-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let launcher = dir.join("launcher.sh");
+        let log = dir.join("launched.txt");
+        let worker = dir.join("gaudium-child");
+        std::fs::write(&worker, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            &launcher,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nexit 0\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let expected_pci = pci::PciAddr::parse("01:00.0").unwrap().canonical();
+        let cfg = EngineConfig {
+            cards: Some("01:00.0".into()),
+            ..EngineConfig::new(Default::default(), Default::default())
+        };
+        let template = format!("{} --pci {{pci}} --mod {{module}} --", launcher.display());
+        let mut cmd = program_with(
+            &cfg,
+            Some(&template),
+            |card| {
+                assert_eq!(card.canonical(), expected_pci);
+                Ok(Some(5))
+            },
+            || unreachable!("explicit card uses launcher"),
+            || Ok(worker.clone()),
+        )
+        .unwrap();
+        let status = cmd.arg("--q3-direct-batch-worker").status().unwrap();
+        assert!(status.success());
+        let got = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            got.trim(),
+            format!("--pci {expected_pci} --mod 5 -- {} --q3-direct-batch-worker", worker.display())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

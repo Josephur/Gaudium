@@ -1283,6 +1283,9 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         if draft_vocab > 0 && method != "mtp" {
             return Err("--draft-vocab needs --spec mtp, dspine or dflash2".into());
         }
+        if draft_model.is_some() && matches!(method.as_str(), "mtp" | "layerskip" | "oracle") {
+            return Err(format!("--spec {method} uses no external drafter: omit --draft-model"));
+        }
         let method = match method.as_str() {
             "dfusion" if (df_options.is_some() || build_cache) && draft_model.is_none() => SpecMethod::DFusion,
             "dfusion" => return Err("--spec dfusion requires --dfusion-file and no --draft-model".into()),
