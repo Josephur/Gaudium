@@ -1549,11 +1549,12 @@ mod cases {
             };
             for interrupt in [true, false] {
                 probe.interrupt.store(interrupt, Ordering::Release);
+                let second_pair = interrupt.then(|| probe.watch_second_pair());
                 let seed = if interrupt { 40 } else { 70 };
                 // Hold the real turn gate until both handlers join, independently
                 // of thread start time or the short collection window.
                 h.state.turns.set_gate(true);
-                let left = send_raw(&h.state, PATH, &body(0, seed, steps[0]));
+                let mut left = send_raw(&h.state, PATH, &body(0, seed, steps[0]));
                 wait_until("first image ticket", || images.waiting(id) == 1);
                 let right = send_raw(&h.state, PATH, &body(1, seed + 1, steps[1]));
                 wait_until("second image ticket", || images.waiting(id) == 2);
@@ -1561,10 +1562,15 @@ mod cases {
                 assert_eq!(h.post(PATH, &body(0, 99, steps[0])).0, 503);
                 h.state.turns.set_gate(false);
                 let pair = |step| Pair(step, [130, 273], true, true);
-                if interrupt {
-                    wait_until("second paired projection", || {
-                        probe.events.lock().unwrap().contains(&pair(1))
+                if let Some(second_pair) = second_pair {
+                    // Read proof of the first step before timing an already running batch.
+                    // The scripted worker keeps the channel only for this batch, so an
+                    // early exit is distinguishable from a projection that never arrives.
+                    read_until_count(&mut left, &mut Vec::new(), "image.progress", 1);
+                    let event = second_pair.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|why| {
+                        panic!("second paired projection ({why}): {:?}", probe.events.lock().unwrap())
                     });
+                    assert_eq!(event, pair(1), "projection trace: {:?}", probe.events.lock().unwrap());
                     let slots = h.get("/slots").1;
                     assert_eq!(slots.matches(r#""step":1,"#).count(), 2, "{slots}");
                     drop(left);
