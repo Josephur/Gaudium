@@ -115,8 +115,8 @@ directory of the launch checkpoint and lists compatible `.dfusion` and `.dfusion
 Before registering the first alias of a Direct family without a configured owner, pass `--h6 FILE`
 or set `GAUDIUM_H6` in the supervised server's startup configuration. The H6 file must be available
 to the server. If the family already has an owner, the new alias uses that owner's H6 file.
-Support for `--q4-direct-nic` when the registry supplies the only Qwen4 owner is pending.
-[Issue #939](https://github.com/Josephur/Gaudium/issues/939)
+A `--q4-direct-nic` profile given at startup also applies when the registry supplies the only Qwen4
+model.
 
 For passwordless LAN management, list trusted HTTPS authorities (including nondefault ports) in
 `hosts` and private IPv4 client networks (/24 through /32) in `networks`, one entry per line.
