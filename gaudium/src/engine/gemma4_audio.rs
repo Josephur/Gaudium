@@ -148,7 +148,7 @@ pub fn clip_from_wav(d: &G4aDims, budget: &AudioBudget, bytes: &[u8]) -> Result<
     let n = usize::try_from(n.min(most)).map_err(|_| Refusal::Invalid("an audio clip past the address space".into()))?;
     let samples = crate::audio::wav::resample(&w.samples, w.rate, crate::audio::RATE, n);
     Ok(match d.kind {
-        G4aKind::Encoder => crate::audio::features(&samples),
+        G4aKind::Encoder => crate::audio::features(&samples).map_err(|e| Refusal::Invalid(e.to_string()))?,
         G4aKind::Raw => raw_frames(&samples, d.spt),
     })
 }

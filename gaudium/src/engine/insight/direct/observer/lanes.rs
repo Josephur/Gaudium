@@ -7,6 +7,7 @@
 //! lines of a further step are not copied, and the records of that step say that the reader was busy.
 //!
 //! Each lane has the records of its own requests ([`Records`]), numbered and timed as those of one lane.
+use crate::threads::{self, JoinHandle};
 use super::super::{
     lanes::{LaneEvent, Shape, StepPlanes, Stepped},
     Lanes, TapSource, View,
@@ -36,7 +37,6 @@ use std::{
         mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError},
         Arc,
     },
-    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -279,6 +279,7 @@ impl Watched {
 }
 
 /// The records of the lanes' requests, on the way to the thread that writes them.
+
 struct Records {
     lanes: Vec<Watched>,
     tx: SyncSender<Told>,
@@ -288,7 +289,7 @@ struct Records {
 impl Records {
     fn start(lanes: usize, worker: impl FnOnce(Receiver<Told>) -> Result<(), String> + Send + 'static) -> Result<Self, String> {
         let (tx, rx) = sync_channel(16 * lanes);
-        let worker = thread::Builder::new().name("direct-observer".into()).spawn(move || worker(rx)).map_err(|e| e.to_string())?;
+        let worker = threads::spawn_on(std::thread::Builder::new().name("direct-observer".into()), move || worker(rx)).map_err(|e| e.to_string())?;
         Ok(Self { lanes: (0..lanes).map(|_| Watched::of(false, Run::default(), 0)).collect(), tx, worker: Some(worker) })
     }
 
@@ -336,11 +337,12 @@ impl Records {
         let Some(of) = self.lanes.get_mut(lane).filter(|of| of.busy) else { return Ok(()) };
         of.busy = false;
         let gone = "observer worker stopped";
+        let worker = self.worker.as_ref().ok_or(gone)?;
         if let Some(step) = of.run.tail.take() {
-            self.tx.send(Told::Step(step, None, Gathered::None)).map_err(|_| gone)?;
+            threads::send_to(worker, &self.tx, Told::Step(step, None, Gathered::None)).map_err(|_| gone)?;
         }
         let (tx, rx) = sync_channel(1);
-        self.tx.send(Told::Flush(tx)).map_err(|_| gone)?;
+        threads::send_to(worker, &self.tx, Told::Flush(tx)).map_err(|_| gone)?;
         match rx.recv_timeout(END_WAIT) {
             Ok(written) => written,
             // (the other lanes do not wait for a slow reader: these records follow later)
@@ -351,8 +353,8 @@ impl Records {
 
     fn close(&mut self) -> Result<(), String> {
         let Some(worker) = self.worker.take() else { return Ok(()) };
-        let _ = self.tx.send(Told::Close);
-        worker.join().map_err(|_| "observer worker panicked".to_string())?
+        let _ = threads::send_to(&worker, &self.tx, Told::Close);
+        threads::wait(worker).map_err(|_| "observer worker panicked".to_string())?
     }
 }
 

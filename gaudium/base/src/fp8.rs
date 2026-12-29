@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
 use std::thread;
 
 /// Gaudi 2 `fp8_143` maximum finite representable magnitude (`S.1110.111` = 240.0).
@@ -144,7 +145,7 @@ pub fn quantize_rows_bf16(
     let mut sub_counts = vec![0usize; threads];
 
     let rows_per = n.div_ceil(threads);
-    thread::scope(|s| {
+    gaudium_both::threads::scope(|s| {
         let mut w8_rem = w8.as_mut_slice();
         let mut sc_rem = scale.as_mut_slice();
         let mut am_rem = amaxv.as_mut_slice();
@@ -185,7 +186,7 @@ pub fn quantize_rows_bf16(
                 *sub_out = nsub;
             });
         }
-    });
+    })?;
 
     if let Some(row) = amaxv.iter().position(|a| !a.is_finite()) {
         return Err(format!("row {row} of {n} holds an infinite or NaN weight"));

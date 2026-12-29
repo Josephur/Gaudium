@@ -111,9 +111,7 @@ impl Request {
         // owner's next step can advance its cumulative counters. A dropped caller
         // disconnects the channel, including when the token callback unwinds.
         if let Some(delivered) = &self.delivered {
-            delivered
-                .recv()
-                .map_err(|_| "direct token receiver closed")?;
+            crate::threads::recv(delivered).map_err(|_| "direct token receiver closed")?;
         }
         Ok(())
     }
