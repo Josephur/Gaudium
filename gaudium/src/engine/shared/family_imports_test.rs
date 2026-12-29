@@ -175,6 +175,56 @@ struct Reference {
 }
 
 #[derive(Default)]
+struct ModulePaths {
+    fixed: Option<String>,
+    conditional: Vec<String>,
+}
+
+impl ModulePaths {
+    fn read_attr(&mut self, attr: &[(Tok, usize)], conditional: bool) {
+        match attr {
+            [(Tok::Word(name), _), (Tok::Punct('='), _), (Tok::Text(path), _)]
+                if name == "path" =>
+            {
+                if conditional {
+                    self.conditional.push(path.clone());
+                } else {
+                    self.fixed = Some(path.clone());
+                }
+            }
+            [(Tok::Word(name), _), (Tok::Punct('('), _), args @ .., (Tok::Punct(')'), _)]
+                if name == "cfg_attr" =>
+            {
+                let mut depth = 0;
+                let args = args.split(|(token, _)| match token {
+                    Tok::Punct('(' | '[' | '{') => {
+                        depth += 1;
+                        false
+                    }
+                    Tok::Punct(')' | ']' | '}') => {
+                        depth -= 1;
+                        false
+                    }
+                    Tok::Punct(',') => depth == 0,
+                    _ => false,
+                });
+                // The first argument is the predicate. Inspect every following attribute.
+                for attr in args.skip(1) {
+                    self.read_attr(attr, true);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct ModuleSource {
+    module: Module,
+    explicit: BTreeSet<String>,
+    defaults: Vec<String>,
+}
+
+#[derive(Default)]
 struct Tree {
     modules: BTreeSet<Module>,
     references: Vec<Reference>,
@@ -186,12 +236,18 @@ struct Tree {
 }
 
 impl Tree {
-    fn visit(&mut self, file: &str, module: Module, src: &str) -> Vec<(Module, Vec<String>)> {
+    fn visit(
+        &mut self,
+        file: &str,
+        module: Module,
+        src: &str,
+        overridden: bool,
+    ) -> Vec<ModuleSource> {
         self.modules.insert(module.clone());
         let file_path = Path::new(file);
         let here = file_path.parent().unwrap();
         let stem = file_path.file_stem().unwrap().to_str().unwrap();
-        let below = if ["lib", "mod"].contains(&stem) {
+        let below = if overridden || ["lib", "mod"].contains(&stem) {
             here.to_path_buf()
         } else {
             here.join(stem)
@@ -203,7 +259,7 @@ impl Tree {
         let mut braces = Scope::new();
         let mut inline = Vec::new();
         let mut foreign = None;
-        let mut path_attr = None;
+        let mut paths = ModulePaths::default();
         let mut link_name = None;
         let mut public = false;
         let mut i = 0;
@@ -232,20 +288,23 @@ impl Tree {
                 Tok::Punct('#')
                     if punct(i + 1, '[') || (punct(i + 1, '!') && punct(i + 2, '[')) =>
                 {
-                    if let Some((Tok::Text(value), _)) = t.get(i + 4) {
-                        if is(i + 2, "path") {
-                            path_attr = Some(value.clone());
-                        } else if is(i + 2, "link_name") {
+                    let inner = punct(i + 1, '!');
+                    if !inner && is(i + 2, "link_name") {
+                        if let Some((Tok::Text(value), _)) = t.get(i + 4) {
                             link_name = Some(value.clone());
                         }
                     }
                     // Attributes can contain bracketed arrays. Skip the complete attribute.
                     let mut depth = 1;
-                    i += if punct(i + 1, '!') { 3 } else { 2 };
+                    i += if inner { 3 } else { 2 };
+                    let start = i;
                     while i < t.len() && depth > 0 {
                         depth += usize::from(punct(i, '['));
                         depth -= usize::from(punct(i, ']'));
                         i += 1;
+                    }
+                    if !inner && depth == 0 {
+                        paths.read_attr(&t[start..i - 1], false);
                     }
                     continue;
                 }
@@ -272,12 +331,8 @@ impl Tree {
                             let nested = at[module.len()..]
                                 .iter()
                                 .fold(below.clone(), |dir, part| dir.join(part));
-                            let candidates = if let Some(path) = path_attr.take() {
-                                let dir = if inline.is_empty() { here } else { &nested };
-                                let file = portable_path(&dir.join(path));
-                                self.overrides.push((site(), name.clone(), file.clone()));
-                                vec![file]
-                            } else {
+                            let dir = if inline.is_empty() { here } else { &nested };
+                            let defaults = if paths.fixed.is_none() {
                                 let mut files = vec![
                                     portable_path(&nested.join(format!("{child}.{suffix}"))),
                                     portable_path(
@@ -288,11 +343,25 @@ impl Tree {
                                     files.push(portable_path(&nested.join(format!("{child}.rs"))));
                                 }
                                 files
+                            } else {
+                                Vec::new()
                             };
-                            children.push((name, candidates));
+                            let explicit: BTreeSet<_> = paths
+                                .fixed
+                                .iter()
+                                .chain(&paths.conditional)
+                                .map(|path| portable_path(&dir.join(path)))
+                                .collect();
+                            for file in &explicit {
+                                self.overrides.push((site(), name.clone(), file.clone()));
+                            }
+                            children.push(ModuleSource {
+                                module: name,
+                                explicit,
+                                defaults,
+                            });
                         }
                     }
-                    path_attr = None;
                 }
                 Tok::Word(w) if w == "use" || (w == "extern" && is(i + 1, "crate")) => {
                     let mut end = i + if w == "use" { 1 } else { 2 };
@@ -313,6 +382,7 @@ impl Tree {
                         });
                     }
                     i = end;
+                    paths = ModulePaths::default();
                     public = false;
                     continue;
                 }
@@ -357,6 +427,7 @@ impl Tree {
                 }
                 _ => {}
             }
+            paths = ModulePaths::default();
             public = false;
             i += 1;
         }
@@ -365,18 +436,34 @@ impl Tree {
 
     fn walk(root: &str, read: impl Fn(&str) -> Option<String>) -> Self {
         let mut tree = Self::default();
-        let mut pending = VecDeque::from([(Vec::new(), vec![root.to_owned()])]);
-        while let Some((module, candidates)) = pending.pop_front() {
-            let (file, src) = candidates
-                .iter()
-                .find_map(|f| read(f).map(|s| (f, s)))
-                .unwrap_or_else(|| {
-                    panic!(
-                        "module {} has no source at {candidates:?}",
-                        module.join("::")
-                    )
+        let mut pending = VecDeque::from([ModuleSource {
+            module: Vec::new(),
+            explicit: BTreeSet::new(),
+            defaults: vec![root.to_owned()],
+        }]);
+        while let Some(ModuleSource {
+            module,
+            explicit,
+            defaults,
+        }) = pending.pop_front()
+        {
+            // Read all literal overrides and the default if it exists. A module gated by
+            // the same predicate as its path override may have no default source at all.
+            let default = defaults.iter().find_map(|f| read(f).map(|s| (f, s)));
+            assert!(
+                !explicit.is_empty() || default.is_some(),
+                "module {} has no source at {defaults:?}",
+                module.join("::")
+            );
+            if let Some((file, src)) = default.filter(|(file, _)| !explicit.contains(*file)) {
+                pending.extend(tree.visit(file, module.clone(), &src, false));
+            }
+            for file in explicit {
+                let src = read(&file).unwrap_or_else(|| {
+                    panic!("module {} has no source at {file}", module.join("::"))
                 });
-            pending.extend(tree.visit(file, module, &src));
+                pending.extend(tree.visit(&file, module.clone(), &src, true));
+            }
         }
         let source_dir = Path::new(root).parent().unwrap();
         for (_, declared, file) in &tree.overrides {
@@ -418,13 +505,16 @@ impl Tree {
                     [&at[..depth], &path[ups..]].concat()
                 }
                 Some(head) => {
+                    let local = |id: &usize| {
+                        self.references[*id].site.file == r.site.file && !trail.contains(id)
+                    };
                     let binding = (0..=r.scope.len()).rev().find_map(|depth| {
                         self.imports
                             .get(&(at.clone(), r.scope[..depth].to_vec(), head.to_owned()))
-                            .filter(|ids| ids.iter().any(|id| !trail.contains(id)))
+                            .filter(|ids| ids.iter().any(local))
                     });
                     if let Some(ids) = binding {
-                        for &id in ids {
+                        for &id in ids.iter().filter(|id| local(id)) {
                             pending.push((
                                 id,
                                 [&self.references[id].path, &path[1..]].concat(),
@@ -574,10 +664,23 @@ fn engine_rule(from: &[String], to: &[String]) -> Option<&'static str> {
         return Some("multi-family worker dependency");
     }
     if planner {
-        if target.is_some()
+        let direct_worker = target.is_some()
             && matches!(to.get(2..4), Some([direct, worker])
-                if direct == "direct" && matches!(worker.as_str(), "worker" | "batch_worker"))
-        {
+                if direct == "direct" && matches!(worker.as_str(), "worker" | "batch_worker"));
+        // These entry points are dispatched outside of the families' Direct worker modules.
+        let worker_entry = has_prefix(
+            to,
+            &[
+                "engine::serve_direct_worker",
+                "engine::nemochonk::cards::direct_stage::live_worker::serve_live_card_worker",
+                "engine::nemochonk::cards::direct_stage::ref_check::serve_ref_worker",
+                "engine::nemochonk::cards::stage_loader::live::serve_load_worker",
+                "engine::multi_card::live_bench::serve_transport_worker",
+                "engine::multi_card::worker::serve::serve_card_worker",
+                "engine::multi_card::worker::serve::serve_card_worker_with",
+            ],
+        );
+        if direct_worker || worker_entry {
             return Some("worker dependency in planning or contracts");
         }
         if device(to) {
@@ -923,7 +1026,7 @@ fn family_and_planning_checks_follow_aliases_and_path_overrides() {
 }
 
 #[test]
-fn planners_cannot_import_their_own_direct_workers() {
+fn planners_cannot_import_worker_entry_points() {
     let tree = fixture(
         "src/lib.rs",
         &[(
@@ -951,18 +1054,88 @@ fn planners_cannot_import_their_own_direct_workers() {
                         }
                     }
                 }
+                mod nemochonk {
+                    mod cards {
+                        pub mod direct_stage {
+                            pub use live_worker::serve_live_card_worker;
+                            mod live_worker { pub fn serve_live_card_worker() {} }
+                            pub struct BorderBanksLayout;
+                        }
+                    }
+                    mod experts {
+                        mod direct_kernels {
+                            mod contracts {
+                                use super::super::super::cards::direct_stage::{
+                                    serve_live_card_worker, BorderBanksLayout,
+                                };
+                            }
+                        }
+                    }
+                }
             }
             "#,
         )],
     );
     let bad = engine_violations(&tree, false);
-    assert_eq!(bad.len(), 2, "{bad:#?}");
+    assert_eq!(bad.len(), 3, "{bad:#?}");
     for expected in [
         "[engine::gemma4::direct::plan] -> engine::gemma4::direct::worker::serve_worker",
         "[engine::qwen4::direct::planner] -> engine::qwen4::direct::batch_worker::serve_worker",
+        concat!(
+            "[engine::nemochonk::experts::direct_kernels::contracts] -> ",
+            "engine::nemochonk::cards::direct_stage::live_worker::serve_live_card_worker"
+        ),
     ] {
         let expected = format!("{expected}: worker dependency in planning or contracts");
         assert!(bad.iter().any(|edge| edge.ends_with(&expected)), "{bad:#?}");
+    }
+}
+
+#[test]
+fn conditional_module_paths_include_default_and_alternate_sources() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[
+            ("src/lib.rs", "mod engine;"),
+            (
+                "src/engine.rs",
+                r#"
+                #[cfg_attr(all(feature = "demo", unix), allow(dead_code), path = "engine/demo.rs")]
+                mod direct_plans;
+                #[cfg(all(feature = "demo", unix))]
+                #[cfg_attr(feature = "demo", cfg_attr(unix, path = "engine/graph_demo.rs"))]
+                mod direct_graph;
+                "#,
+            ),
+            (
+                "src/engine/direct_plans.rs",
+                "use g2cf_exec::runtime::BaseSession as api;",
+            ),
+            (
+                "src/engine/demo.rs",
+                "mod detail;\nuse g2cf_exec::runtime::DemoSession;\nuse std::mem as api;\n\
+                 fn probe() { let _ = api::size_of::<u32>(); }",
+            ),
+            (
+                "src/engine/detail.rs",
+                "use g2cf_exec::runtime::NestedSession;",
+            ),
+            (
+                "src/engine/graph_demo.rs",
+                "use g2cf_exec::runtime::GraphSession;",
+            ),
+        ],
+    );
+    let bad = engine_violations(&tree, false);
+    assert_eq!(bad.len(), 4, "{bad:#?}");
+    for expected in [
+        "src/engine/direct_plans.rs:1 [engine::direct_plans] -> g2cf_exec::runtime::BaseSession",
+        "src/engine/demo.rs:2 [engine::direct_plans] -> g2cf_exec::runtime::DemoSession",
+        "src/engine/detail.rs:1 [engine::direct_plans::detail] -> g2cf_exec::runtime::NestedSession",
+        "src/engine/graph_demo.rs:1 [engine::direct_graph] -> g2cf_exec::runtime::GraphSession",
+    ] {
+        let expected = format!("{expected}: device dependency in planning or contracts");
+        assert!(bad.contains(&expected), "missing {expected} in {bad:#?}");
     }
 }
 
