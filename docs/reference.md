@@ -77,7 +77,12 @@ The launching thread waits for a queue waiter to arm its parent-death signal and
 the exec handoff. The native fixtures exercise a full descriptor table, automatic reaping,
 closed streams, inherited signals, both launch paths and repeated failed lookups.
 
-A child starts with the blocked signals of the thread that launches it, in both builds, and with the default action for SIGPIPE. Only a queue waiter differs: SIGTERM is open and has its default action there, so that its owner's stop and the parent-death signal always end it. The Cargo build starts its queue waiter by the same rules. Both builds check that a child is asked to stop only once it handles SIGTERM and then ends by its own handler, and that direct termination stops reaching it once reaped. Whether a child is still there is asked of the kernel through its handle, which takes no descriptor and no procfs. A child counts as there until its last thread has ended.
+A child inherits the launching thread's signal mask and starts with the default action for SIGPIPE.
+For a queue waiter both launchers also unblock SIGTERM and restore its default action, so that its
+owner's stop and the parent-death signal always end it. Both builds check that a child is asked to
+stop only once it handles SIGTERM and then ends by its own handler, and that direct termination stops
+reaching it once reaped. Whether a child is still there is asked of the kernel through its handle,
+which takes no descriptor and no procfs. A child counts as there until its last thread has ended.
 
 Captured helper output is limited to 16 MiB per stream in the native backend. A read failure or overflow stops and reaps the child. Worker sockets and redirected files do not use these capture buffers. The host link and process operations are outside the proof scope.
 
