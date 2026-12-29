@@ -190,7 +190,7 @@ where
         .map_or(4, |n| n.get())
         .clamp(1, 32);
     let per = experts.div_ceil(threads).max(1);
-    std::thread::scope(|sc| {
+    crate::threads::scope_result(|sc| {
         let mut handles = Vec::new();
         for (chunk_idx, (c_chunk, s_chunk)) in codes
             .chunks_mut(per * exp_c)
@@ -216,7 +216,7 @@ where
             }));
         }
         for h in handles {
-            h.join()
+            crate::threads::wait(h)
                 .map_err(|_| "MXFP4 safetensors packer thread panicked".to_string())??;
         }
         Ok::<(), String>(())

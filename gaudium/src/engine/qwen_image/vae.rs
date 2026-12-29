@@ -127,11 +127,11 @@ struct Map {
 impl Map {
     fn norm(&mut self, dev: &Device, key: &str, act: bool) -> Result<()> {
         let scale = dev.model.weights.vector(&format!("{key}.gamma"))?;
-        dit::rms(&mut self.x, &scale, 1e-12, 0.);
+        dit::rms(&mut self.x, &scale, 1e-12, 0.)?;
         if act {
             par_rows(&mut self.x, 4096, |_, r| {
                 r.iter_mut().for_each(|x| *x = dit::silu(*x))
-            })
+            })?
         }
         Ok(())
     }
@@ -145,7 +145,7 @@ impl Map {
         count: usize,
         pitch: usize,
         convert: impl Fn(f32) -> T + Sync,
-    ) -> Vec<T> {
+    ) -> Result<Vec<T>> {
         let w = self.w / step;
         let c = self.x.len() / (self.w * self.h);
         let pad = if step == 1 { k / 2 } else { 0 };
@@ -163,15 +163,15 @@ impl Map {
                     }
                 }
             }
-        });
-        patch
+        })?;
+        Ok(patch)
     }
 
-    fn packed(&self, k: usize, step: usize, start: usize, count: usize, pitch: usize) -> Vec<u8> {
-        self.patches(k, step, start, count, pitch, |v| {
+    fn packed(&self, k: usize, step: usize, start: usize, count: usize, pitch: usize) -> Result<Vec<u8>> {
+        Ok(self.patches(k, step, start, count, pitch, |v| {
             crate::fp8::f32_to_bf16_rne(v).to_le_bytes()
-        })
-        .into_flattened()
+        })?
+        .into_flattened())
     }
 
     fn conv(&self, dev: &mut Device, p: &str, k: usize, step: usize) -> Result<Self> {
@@ -189,7 +189,7 @@ impl Map {
                 dev.counts.patch_rows += count;
                 out
             } else {
-                let patch = self.patches(k, step, start, count, width, |v| v);
+                let patch = self.patches(k, step, start, count, width, |v| v)?;
                 dev.linear(p, &patch)?
             };
             for row in out.chunks_mut(n) {
@@ -248,7 +248,7 @@ impl Map {
                         c,
                         threads(),
                         dev.cancelled,
-                    );
+                    )?;
                     self = self.conv(dev, &format!("{p}.proj"), 1, 1)?;
                     for (x, y) in self.x.iter_mut().zip(shortcut) {
                         *x += y
@@ -271,7 +271,7 @@ impl Map {
                     par_rows(&mut x, c, |i, row| {
                         let j = (i / w / 2 * self.w + i % w / 2) * c;
                         row.copy_from_slice(&self.x[j..][..c]);
-                    });
+                    })?;
                     self = Map { w, h, x }.conv(dev, &p, 3, 1)?;
                     par_rows(&mut self.x, c, |i, row| {
                         let j = (i / w / 2 * (w / 2) + i % w / 2) * inputs;
@@ -279,7 +279,7 @@ impl Map {
                         for (a, v) in row.iter_mut().enumerate() {
                             *v += shortcut[j + up_channel(a, sub, inputs, c, temporal)]
                         }
-                    });
+                    })?;
                 }
                 Down(c, temporal) => {
                     let shortcut = skip.take().ok_or("missing downsample shortcut")?;
@@ -298,7 +298,7 @@ impl Map {
                                 }
                             }
                         }
-                    });
+                    })?;
                 }
             }
         }
@@ -370,11 +370,11 @@ fn png_roundtrip() {
         x: vec![1., 2., 3., 4.],
     };
     assert_eq!(
-        map.patches(3, 1, 0, 1, 9, |v| v),
+        map.patches(3, 1, 0, 1, 9, |v| v).unwrap(),
         [0., 0., 0., 0., 1., 2., 0., 3., 4.]
     );
     assert_eq!(
-        map.patches(3, 2, 0, 1, 9, |v| v),
+        map.patches(3, 2, 0, 1, 9, |v| v).unwrap(),
         [1., 2., 0., 3., 4., 0., 0., 0., 0.]
     );
     for alpha in [true, false] {
@@ -399,7 +399,7 @@ fn packed_patches_match_staged_bf16_with_padding_and_tails() {
             let width = channels * k * k;
             let pitch = width.next_multiple_of(128);
             let rows = 48 / (step * step);
-            let reference = map.patches(k, step, 0, rows, width, |x| x);
+            let reference = map.patches(k, step, 0, rows, width, |x| x).unwrap();
             let expected: Vec<_> = reference
                 .chunks_exact(width)
                 .flat_map(|r| {
@@ -409,8 +409,8 @@ fn packed_patches_match_staged_bf16_with_padding_and_tails() {
                         .flat_map(u16::to_le_bytes)
                 })
                 .collect();
-            let mut got = map.packed(k, step, 0, rows - 1, pitch);
-            got.extend(map.packed(k, step, rows - 1, 1, pitch));
+            let mut got = map.packed(k, step, 0, rows - 1, pitch).unwrap();
+            got.extend(map.packed(k, step, rows - 1, 1, pitch).unwrap());
             assert!(expected == got);
         }
     }

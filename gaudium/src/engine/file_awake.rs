@@ -12,7 +12,7 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::thread::JoinHandle;
+use crate::threads::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const EVERY: Duration = Duration::from_millis(3);
@@ -70,7 +70,7 @@ impl Drop for FileAwake {
         if let Some(Some((shared, thread))) = self.thread.take() {
             shared.stop.store(true, Ordering::Relaxed);
             thread.thread().unpark();
-            let _ = thread.join();
+            let _ = threads::wait(thread);
         }
     }
 }
@@ -95,7 +95,8 @@ fn start(paths: &[PathBuf]) -> Option<(Arc<Shared>, JoinHandle<()>)> {
         reads: AtomicU64::new(0),
     });
     let own = shared.clone();
-    let thread = std::thread::Builder::new().name("file-awake".into()).spawn(move || run(&files, &own)).ok()?;
+    let builder = std::thread::Builder::new().name("file-awake".into());
+    let thread = threads::spawn_on(builder, move || run(&files, &own)).ok()?;
     Some((shared, thread))
 }
 

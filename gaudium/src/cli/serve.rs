@@ -1102,7 +1102,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         cards: server_cards.clone(),
         nemochonk_transport: Some(server_nc_transport),
     };
-    let [q3_h6, direct_h6, mg_h6, g4_h6, ik2_h6, nc_h6] = direct.h6;
+    let [q3_h6, direct_h6, mg_h6, g4_h6, ik2_h6, nc_h6] = direct.h6.clone();
     let [.., nc_models] = &direct.ids;
     // A routed server checks each selected Qwen4 alias itself.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1162,7 +1162,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
 
     let direct_front = turn.front().standalone();
     if image_service {
-        if turn.front().taps() || turn.front().steers() || turn.front().has_store() {
+        if turn.front().taps() || turn.front().captures() || turn.front().steers() || turn.front().has_store() {
             return Err("image aliases do not support decoder taps or a prompt store".into());
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1202,16 +1202,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
         }
     }
-    // TODO(rusty-bends-overhaul): both `serve` and `--serve` run `turn.begin()` only after
-    // option, H6, route, observatory and NIC profile validation succeed.
-    turn.begin_as(live)?;
-    if let Some(limit) = stop_limit {
-        gaudium::engine::direct_left::set_stop_limit(limit);
-    }
-    if !profile.is_empty() {
-        // Install the profiler template before the device opens.
-        gaudium::synapse::profiler::setup_env()?;
-    }
     let card_queue = card_queue_tool.map(|tool| gaudium::server::CardQueueConfig {
         dir: card_queue_dir.clone().unwrap_or_default(),
         owner: card_owner
@@ -1233,6 +1223,24 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         recheck_s: 15,
         tool,
     });
+    // TODO(rusty-bends-overhaul): both `serve` and `--serve` run `turn.begin()` only after
+    // option, queue, H6, kernels, route, observatory and NIC profile validation succeed.
+    if direct.ids.iter().any(|ids| !ids.is_empty()) {
+        gaudium::server::check_routed_options(
+            direct.ids.each_ref().map(Vec::as_slice), &per_model, server_cards.as_deref(), card_queue.as_ref(), &profile,
+        )?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        gaudium::server::check_q4_choice(&direct.ids[1], &per_model, parallel, direct_reader.as_deref(), direct_plan.as_deref())?;
+    }
+    direct.check_files(&kernels_dir, mock_engine.is_some())?;
+    turn.begin_as(live)?;
+    if let Some(limit) = stop_limit {
+        gaudium::engine::direct_left::set_stop_limit(limit);
+    }
+    if !profile.is_empty() {
+        // Install the profiler template before the device opens.
+        gaudium::synapse::profiler::setup_env()?;
+    }
     let mut cfg = ServerConfig {
         dfusion,
         host,

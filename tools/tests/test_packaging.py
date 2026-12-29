@@ -42,7 +42,7 @@ def build_record(binary, commit):
         "recipe_sha256": identity.sha256_records(driver.driver_snapshot().items()),
         "features": native_features.resolve(driver.ENGINE),
         "sdk": {"commit": native_sdk.COMMIT, "source_sha256": native_sdk.SOURCE,
-                "artifacts_sha256": native_sdk.ARTIFACTS},
+                "artifacts_sha256": native_sdk.ARTIFACTS, "adapter_sha256": next(iter(native_sdk.ADAPTERS))},
         "toolchain": {"source": {"commit": pin["source_commit"], "git_dirty": False},
                       "compiler": {"sha256": pin["compiler_sha256"]},
                       "stdlib": {"stdlib_sha256": pin["stdlib_sha256"]}},
@@ -245,7 +245,8 @@ class NativeArchive(Packaging):
             "features": {**record["features"], "gaudium": ["default"]},
             "toolchain": {**record["toolchain"], "source": {**record["toolchain"]["source"], "git_dirty": True}},
         }
-        for key, value in [*other.items(), ("build_commit", None), ("build_commit", self.head[:7])]:
+        for key, value in [*other.items(), ("build_commit", None), ("build_commit", self.head[:7]),
+                           ("sdk", {**record["sdk"], "adapter_sha256": "0" * 64})]:
             with self.subTest(key=key, value=value), \
                  self.assertRaisesRegex(identity.IdentityError, "does not fit this checkout"):
                 native_record.check({**record, key: value}, self.engine, self.head)

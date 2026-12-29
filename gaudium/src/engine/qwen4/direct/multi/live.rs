@@ -1321,7 +1321,7 @@ impl Session<'_, '_> {
         }
         let active_rows = valid.unwrap_or(t);
         // TODO(rusty-bends-overhaul): the reader ends inside the step, also when a program fails.
-        let (done, ahead) = std::thread::scope(|scope| {
+        let (done, ahead) = crate::threads::scope(|scope| {
             let reader = next.map(|tokens| {
                 let mut ctx = l.ctx.clone();
                 ctx.advance(&input[..valid.unwrap_or(t)]);
@@ -1335,8 +1335,8 @@ impl Session<'_, '_> {
                 marked.into_iter().for_each(|m| m.finish(&format!("a lane's own step of {t} rows")));
                 Ok(())
             })();
-            (done, reader.and_then(|r| r.join().ok()).flatten())
-        });
+            (done, reader.and_then(|r| crate::threads::wait(r).ok()).flatten())
+        })?;
         done?;
         self.ahead = ahead;
         if let Some(st) = self.steer.as_mut().filter(|st| st.verify && (valid.is_some() || st.arena.slots == 1)) {
@@ -1566,7 +1566,7 @@ impl Chosen {
             _ => &[512, 128],
         };
         let likely = [1, 2, 4, 8, 32, 64].into_iter().chain(extra.iter().copied());
-        widths.ahead(&likely.map(|t| (t, false)).collect::<Vec<_>>());
+        widths.ahead(&likely.map(|t| (t, false)).collect::<Vec<_>>())?;
         let mut plans = [1, 2, 4, 8].into_iter().map(|t| widths.plan((t, false))).collect::<std::result::Result<Vec<_>, _>>()?;
         // The order in which rows are added decides the last bits of a reply, a prompt tile only how fast
         // it is read: room for the first comes before the tiles.
@@ -2032,7 +2032,7 @@ fn kernels(plans: &mut [RowsPlan], lanes: Option<&mut lanes::LanePlan>, pins: &P
         }
         Ok::<_, Box<dyn std::error::Error>>(lib)
     };
-    let libraries = in_parallel(plans, |p| library(p).map_err(|e| e.to_string())).into_iter().collect::<std::result::Result<Vec<_>, _>>()?;
+    let libraries = in_parallel(plans, |p| library(p).map_err(|e| e.to_string()))?.into_iter().collect::<std::result::Result<Vec<_>, _>>()?;
     Ok((in_place, libraries))
 }
 

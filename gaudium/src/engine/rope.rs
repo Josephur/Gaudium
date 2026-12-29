@@ -134,11 +134,11 @@ impl Rope {
         hi: usize,
         section: impl Fn(usize) -> usize + Sync,
         pos: impl Fn(usize, usize) -> i64 + Sync,
-    ) -> (Vec<f32>, Vec<f32>) {
+    ) -> Result<(Vec<f32>, Vec<f32>), crate::threads::Parked> {
         let n = hi.saturating_sub(lo);
         let (mut c, mut s) = (vec![0.0f32; n * LANES], vec![0.0f32; n * LANES]);
-        self.fill_threaded(lo, &mut c, &mut s, section, pos);
-        (c, s)
+        self.fill_threaded(lo, &mut c, &mut s, section, pos)?;
+        Ok((c, s))
     }
 
     fn fill_threaded(
@@ -148,19 +148,20 @@ impl Rope {
         s: &mut [f32],
         section: impl Fn(usize) -> usize + Sync,
         pos: impl Fn(usize, usize) -> i64 + Sync,
-    ) {
+    ) -> Result<(), crate::threads::Parked> {
         let rows = c.len() / LANES;
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 32);
         let per = rows.div_ceil(threads).max(1024);
         let (section, pos) = (&section, &pos);
         if rows <= per {
-            return self.fill(lo, c, s, section, pos);
+            self.fill(lo, c, s, section, pos);
+            return Ok(());
         }
-        std::thread::scope(|scope| {
+        crate::threads::scope(|scope| {
             for (i, (c, s)) in c.chunks_mut(per * LANES).zip(s.chunks_mut(per * LANES)).enumerate() {
                 scope.spawn(move || self.fill(lo + i * per, c, s, section, pos));
             }
-        });
+        })
     }
 }
 
@@ -512,7 +513,7 @@ impl RopeRows {
                     |slot, sec| l.position(slot, sec),
                 ),
                 None => rope.rows(r.start, r.end, |_| 0, |slot, _| slot as i64),
-            };
+            }?;
             let at = (r.start * LANES * 4) as u64;
             for (rows, addr, what) in [(&c, cos, "cos"), (&s, sin, "sin")] {
                 dev.upload_h2d_chunked(&row_bytes(rows), addr + at, stage)
@@ -611,7 +612,7 @@ mod tests {
         let facts = RopeFacts { theta: 1e7, dim: 16, own_yarn: None, card: Some(Yarn::new(4.0, 8192)), stated: Some(8192) };
         let plan = RopePlan::new(&facts, RopeScaling::Auto).unwrap();
         let rows = 8 * BLOCK + 1000;
-        let (mut c, mut s) = plan.rope(Positions::Native).rows(0, rows, |_| 0, |slot, _| slot as i64);
+        let (mut c, mut s) = plan.rope(Positions::Native).rows(0, rows, |_| 0, |slot, _| slot as i64).unwrap();
         let mut held = RopeRows::loaded(rows as u64);
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = |n: u64| {
@@ -633,7 +634,7 @@ mod tests {
             let cut = next(4) == 0;
             let rope = plan.rope(form);
             let res = held.update(form, pic, need, |r| {
-                let (rc, rs) = rope.rows(r.start, r.end, |_| 0, pos);
+                let (rc, rs) = rope.rows(r.start, r.end, |_| 0, pos).unwrap();
                 // a write cut short leaves part of its rows written
                 let n = if cut { rc.len() / 2 } else { rc.len() };
                 c[r.start * LANES..r.start * LANES + n].copy_from_slice(&rc[..n]);
@@ -644,7 +645,7 @@ mod tests {
                 Ok(n) => written += n,
                 Err(_) => continue,
             }
-            let (wc, ws) = rope.rows(0, need, |_| 0, pos);
+            let (wc, ws) = rope.rows(0, need, |_| 0, pos).unwrap();
             assert!(c[..need * LANES] == wc[..] && s[..need * LANES] == ws[..], "{form:?} {need} {pic:?}");
             checked += 1;
         }
@@ -837,7 +838,7 @@ mod tests {
     fn long_tables_are_the_same_whatever_the_threads() {
         let r = Rope::yarn(1e7, 64, &Yarn::new(4.0, 262_144));
         let (lo, n) = (1_000_000 - 20_000, 20_000);
-        let (c, s) = r.rows(lo, lo + n, |_| 0, |slot, _| slot as i64);
+        let (c, s) = r.rows(lo, lo + n, |_| 0, |slot, _| slot as i64).unwrap();
         let (mut c1, mut s1) = (vec![0.0; n * LANES], vec![0.0; n * LANES]);
         r.fill(lo, &mut c1, &mut s1, |_| 0, |slot, _| slot as i64);
         assert!(c == c1 && s == s1);

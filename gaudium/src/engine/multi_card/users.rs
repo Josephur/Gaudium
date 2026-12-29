@@ -135,7 +135,17 @@ impl LaneFeed for CardFeed<'_> {
             if desk.closed {
                 return FeedHead::End;
             }
-            desk = self.hall.bell.wait(desk).unwrap_or_else(|e| e.into_inner());
+            #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+            {
+                desk = self.hall.bell.wait(desk).unwrap_or_else(|e| e.into_inner());
+            }
+            #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+            {
+                let Some(awake) = crate::threads::wait_for_signal(&self.hall.bell, desk) else {
+                    return FeedHead::End;
+                };
+                desk = awake;
+            }
         }
     }
 
@@ -233,6 +243,8 @@ fn hand_out(hall: &Hall, feed: &mut dyn LaneFeed, together: Option<usize>, numbe
         let mut desk = hall.desk();
         let view: Vec<LaneView> = desk.cards.iter().flat_map(|c| c.view.iter().cloned()).collect();
         let failed = desk.cards.iter().any(|c| c.over.is_some());
+        #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+        let failed = failed || crate::panic_guard::hit().is_some();
         let idle = desk.cards.iter().all(|c| c.there.users.load(Ordering::Acquire) == 0);
         if failed {
             desk.closed = true;
@@ -372,7 +384,7 @@ impl GenEngine for UsersOverCards {
         let together = self.reads_together();
         let hall = Hall::default();
         hall.desk().cards = self.cards.iter().zip(&mut self.known).map(|(c, known)| Card { known: std::mem::take(known), lanes: c.lanes().max(1), view: vec![LaneView { state: "free", ..LaneView::default() }; c.lanes().max(1)], ..Card::default() }).collect();
-        std::thread::scope(|scope| {
+        let served = crate::threads::scope(|scope| {
             for (card, engine) in self.cards.iter_mut().enumerate() {
                 let hall = &hall;
                 scope.spawn(move || {
@@ -394,7 +406,7 @@ impl GenEngine for UsersOverCards {
         let desk = hall.desk.into_inner().unwrap_or_else(|e| e.into_inner());
         let free: Vec<LaneView> = desk.cards.iter().flat_map(|c| c.view.iter().cloned()).collect();
         feed.lanes(&free);
-        let mut all = Ok(());
+        let mut all = served.map_err(String::from);
         for (card, known) in desk.cards.into_iter().zip(&mut self.known) {
             *known = card.known;
             if let Some((job, _)) = card.next {

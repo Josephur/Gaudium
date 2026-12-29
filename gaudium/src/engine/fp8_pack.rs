@@ -393,7 +393,7 @@ where
     let threads = threads.clamp(1, n.max(1));
     let rows_per = n.div_ceil(threads);
     let mut all_ok = true;
-    thread::scope(|s| {
+    if crate::threads::scope(|s| {
         let mut handles = Vec::new();
         for (ti, (dchunk, pchunk)) in dst
             .chunks_mut(rows_per * row_bytes)
@@ -418,9 +418,11 @@ where
             }));
         }
         for h in handles {
-            all_ok &= h.join().unwrap_or(false);
+            all_ok &= crate::threads::wait(h).unwrap_or(false);
         }
-    });
+    }).is_err() {
+        return false;
+    }
     all_ok
 }
 
