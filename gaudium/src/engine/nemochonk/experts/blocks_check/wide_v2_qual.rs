@@ -34,7 +34,7 @@ pub fn run_wide_v2_qual(
 
     let buffer_bytes: u64 = if compare_layouts { 14 << 30 } else { 8400 << 20 };
     let arena_bytes = buffer_bytes + (200 << 20);
-    let config = direct_owner::routed_config(arena_bytes + routes::SETUP, 0)?;
+    let config = direct_owner::routed_config(arena_bytes, 0)?;
     let mut session = routes::opened(DagSession::open_compact_mme_reports(config).map_err(|e| format!("open compact reports session: {e}"))?)
         .map_err(|e| format!("routes::opened(reports): {e}"))?;
 
