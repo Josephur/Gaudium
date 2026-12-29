@@ -33,7 +33,7 @@ use super::{
 use crate::engine::fp8_onescale::Fp8Files;
 use crate::{
     dfusion::BatchTeacher,
-    engine::{direct_batch_pick::Lane, direct_image::{image_ids, image_runs, ImageLimits}, direct_lanes::{pool_note, run_with_params, Ask, LaneEngine, LaneKeep, LaneLoop, LaneProgress, LaneStage, Refused, StagePairs, Stride, Verified}, direct_files::{self, Files}, direct_host::{self, Copies, HostSide}, direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit}, direct_load::{check_stop, packing::load_threads, Card, WeightFiles}, direct_owner::load_failed, direct_prefix::slot_bytes, direct_refusal::{settled, Ended, Held}, direct_row_list, direct_select::SelectTexts, direct_state::{FileKey, PromptState}, direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText, DOSE_CELL_BYTES}, direct_trace::{self, run_one}, direct_vit::{DirectVit, Tower}, lane_media::{EncoderThread, Fault, LaneEncoder, LaneImages, LaneInputs}, lane_reuse::{Kept, Shelves}, fp8_graph::WeightPrecision, fp8_onescale::sidx, insight::direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, stock, DirectPlan, VerifiedArcs}, EngineConfig},
+    engine::{direct_batch_pick::Lane, direct_close::release_and_close, direct_image::{image_ids, image_runs, ImageLimits}, direct_lanes::{pool_note, run_with_params, Ask, LaneEngine, LaneKeep, LaneLoop, LaneProgress, LaneStage, Refused, StagePairs, Stride, Verified}, direct_files::{self, Files}, direct_host::{self, Copies, HostSide}, direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit}, direct_load::{check_stop, packing::load_threads, Card, WeightFiles}, direct_owner::load_failed, direct_prefix::slot_bytes, direct_refusal::{settled, Ended, Held}, direct_row_list, direct_select::SelectTexts, direct_state::{FileKey, PromptState}, direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText, DOSE_CELL_BYTES}, direct_trace::{self, run_one}, direct_vit::{DirectVit, Tower}, lane_media::{EncoderThread, Fault, LaneEncoder, LaneImages, LaneInputs}, lane_reuse::{Kept, Shelves}, fp8_graph::WeightPrecision, fp8_onescale::sidx, insight::direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, stock, DirectPlan, VerifiedArcs}, EngineConfig},
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
     tokenizer::Tokenizer,
@@ -1430,6 +1430,18 @@ enum LayerDags {
     Paged { pre: PreparedDag, chunks: Vec<Vec<PreparedDag>>, post: PreparedDag },
 }
 
+impl LayerDags {
+    /// Every program, to be released.
+    fn all(self) -> impl Iterator<Item = PreparedDag> {
+        let (one, ring, chunks, post) = match self {
+            Self::Whole(d) => (Some(d), vec![], vec![], None),
+            Self::Ring(ring) => (None, ring, vec![], None),
+            Self::Paged { pre, chunks, post } => (Some(pre), vec![], chunks, Some(post)),
+        };
+        one.into_iter().chain(ring).chain(chunks.into_iter().flatten()).chain(post)
+    }
+}
+
 /// A paged engine's prompt reading: the one-lane 512-row prompt programs on the staging caches,
 /// and the copies between those and each lane's own caches.
 struct LanePrompts {
@@ -2393,39 +2405,15 @@ impl BatchEngine {
             );
         }
         let read = self.taps.take().map_or(Ok(()), LaneTaps::close);
-        let _ = self.session.release(self.embed_dag);
-        for d in self.layer_dags.drain(..) {
-            match d {
-                LayerDags::Whole(d) => {
-                    let _ = self.session.release(d);
-                }
-                LayerDags::Ring(programs) => {
-                    for d in programs {
-                        let _ = self.session.release(d);
-                    }
-                }
-                LayerDags::Paged { pre, chunks, post } => {
-                    for d in std::iter::once(pre).chain(chunks.into_iter().flatten()).chain([post]) {
-                        let _ = self.session.release(d);
-                    }
-                }
-            }
-        }
-        let _ = self.session.release(self.readout_dag);
-        if let Some(p) = self.prompts.take() {
-            for d in p.dags.all() {
-                let _ = self.session.release(d);
-            }
-            p.stage.release(&mut self.session);
-        }
-        if let Some(d) = self.drafts.take() {
-            d.release(&mut self.session);
-        }
-        if let Some(card) = self.pictures.take().and_then(|p| p.card) {
-            card.release(&mut self.session);
-        }
-        self.session.close()?;
-        Ok(read?)
+        let prompts = self.prompts.into_iter().flat_map(|p| p.dags.all().chain(p.stage.all()));
+        let vision = self.pictures.and_then(|p| p.card).into_iter().flat_map(CardVision::all);
+        let programs = std::iter::once(self.embed_dag)
+            .chain(self.layer_dags.into_iter().flat_map(LayerDags::all))
+            .chain([self.readout_dag])
+            .chain(prompts)
+            .chain(self.drafts.into_iter().flat_map(Drafts::all))
+            .chain(vision);
+        release_and_close([read], self.session, programs, DagSession::release, DagSession::close)
     }
 
     /// One 512-row tile of lane `lane`'s prompt at row `base`: `rows` are its prompt rows from

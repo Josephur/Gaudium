@@ -5471,6 +5471,11 @@ impl ResidentModel {
 
     /// Releases every program and drains and closes the session, also behind a step that failed.
     pub(super) fn close(self) -> Result<()> {
+        self.close_with([])
+    }
+
+    /// [`Self::close`], which also releases the programs `beside` those of this model.
+    pub(super) fn close_with(self, beside: impl IntoIterator<Item = PreparedDag>) -> Result<()> {
         // Every reader settles before a program or the session is released.
         let taps = self.taps.map_or(Ok(()), |t| t.close(None));
         let drafts = self.draft_dags.into_iter().flat_map(|d| [d.ctx_whole, d.pf_ctx_whole, d.pf_ctx_whole_b, d.draft_whole]);
@@ -5482,7 +5487,8 @@ impl ResidentModel {
             .chain(self.calib_dags.into_iter().flat_map(CalibDags::all))
             .chain(self.prefill_dags.all())
             .chain(self.prefill_pair_dags.into_iter().flat_map(PrefillPairDags::all))
-            .chain(drafts);
+            .chain(drafts)
+            .chain(beside);
         release_and_close([taps], self.session, programs, DagSession::release, DagSession::close)
     }
 }

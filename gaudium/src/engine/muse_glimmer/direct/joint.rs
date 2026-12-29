@@ -15,11 +15,13 @@ use super::{
 };
 use crate::engine::{
     direct_batch_worker::request_widths,
+    direct_close::all,
     direct_lane_drafts::Drafting,
     direct_lanes::{Ask, LanePace, Verified, Way},
     direct_load::check_stop,
     direct_pages::row_pipe::{RowPageKernels, BLOCK_TABLE},
     direct_prefix,
+    direct_refusal::preparation_failed,
     direct_row_list,
     direct_select::SelectKernels,
     direct_steer::{SteerKernel, SteerSpans},
@@ -374,13 +376,12 @@ impl JointPlan {
         seq
     }
 
-    pub(super) fn release(self, session: &mut DagSession) {
-        self.own.into_iter().for_each(|x| x.release(session));
-        let first = self.first.into_iter().flatten().flatten();
-        let chunks = self.chunks.into_iter().flatten().flatten();
-        for dag in [self.embed, self.end, self.context, self.step_context].into_iter().chain(self.draft).chain(self.groups).chain(first).chain(chunks) {
-            let _ = session.release(dag);
-        }
+    /// Every program, to be released.
+    fn all(self) -> impl Iterator<Item = PreparedDag> {
+        let Self { embed, groups, first, chunks, end, context, step_context, draft, own } = self;
+        let (first, chunks) = (first.into_iter().flatten().flatten(), chunks.into_iter().flatten().flatten());
+        let shared = [embed, end, context, step_context].into_iter().chain(draft).chain(groups).chain(first).chain(chunks);
+        own.into_iter().flat_map(OwnPlan::programs).chain(shared)
     }
 }
 
@@ -389,6 +390,41 @@ struct OwnPlan {
     step: DecodePlan,
     context: PreparedDag,
     draft: PreparedDag,
+}
+
+/// What `make` prepares for each of `lanes` lanes, all or none: `None` and why where the command pages, of
+/// which `free` tells how many are left, do not hold them all. `guess`: what one lane may take, which only
+/// spares a try that cannot end well.
+// TODO(rusty-bends-overhaul): a want of command pages never fails the load, and whatever else does, or a
+// program that could not be given back, is never taken for one.
+fn of_each_lane<S, T>(
+    space: &mut S,
+    lanes: usize,
+    guess: usize,
+    free: impl Fn(&S) -> usize,
+    mut make: impl FnMut(&mut S, usize) -> Result<T>,
+    give_back: impl Fn(&mut S, T) -> Result<()>,
+) -> Result<(Vec<T>, Option<String>)> {
+    let (before, mut each, mut out) = (free(space), guess, Vec::with_capacity(lanes));
+    for i in 0..lanes {
+        let left = free(space);
+        // (behind the first lane, what those before it took)
+        let (why, lacks) = if own_steps_fit(left, each, if i == 0 { 1 } else { lanes - i }) {
+            match make(space, i).map_err(|e| format!("({left} pages available): {e}")) {
+                Ok(made) => {
+                    out.push(made);
+                    each = before.saturating_sub(free(space)).div_ceil(i + 1);
+                    continue;
+                }
+                Err(why) => (format!("lane {i} {why}"), direct_prefix::short_of_pages(&why)),
+            }
+        } else {
+            (format!("{each} command pages each for its own, {left} free"), true)
+        };
+        let given = all(out.into_iter().map(|made| give_back(space, made)));
+        return if lacks && given.is_ok() { Ok((Vec::new(), Some(why))) } else { Err(preparation_failed(why, given)) };
+    }
+    Ok((out, None))
 }
 
 /// Whether the own steps of `lanes` more lanes, of `each` command pages, fit in `free`.
@@ -415,12 +451,7 @@ impl OwnPlan {
         }, |session, dag| Ok(session.release(dag)?));
         match made.and_then(|made| <[_; 2]>::try_from(made).map_err(|_| "a lane's own steps lack a program".into())) {
             Ok([context, draft]) => Ok(Self { step, context, draft }),
-            Err(e) => {
-                for dag in step.all() {
-                    let _ = session.release(dag);
-                }
-                Err(e)
-            }
+            Err(e) => Err(preparation_failed(e, direct_prefix::release(session, step.all()))),
         }
     }
 
@@ -430,42 +461,22 @@ impl OwnPlan {
     // TODO(rusty-bends-overhaul): nothing of a load is prepared behind them, so they take no page that
     // an encoder or a reader needs; and a want of command pages never fails the load.
     fn all(session: &mut DagSession, m: &Making<'_, '_>, l: &JointLayout, head: DraftHead, shared: usize) -> Result<Vec<Self>> {
-        let mut out = Vec::with_capacity(l.own.len());
         if m.steer.is_some() {
-            return Ok(out);
+            return Ok(Vec::new());
         }
-        let before = session.free_command_pages();
-        // (a guess for the first lane, which only spares a try that cannot end well; then what they took)
-        let mut each = shared;
-        for (i, own) in l.own.iter().enumerate() {
+        let (made, lacks) = of_each_lane(session, l.own.len(), shared, DagSession::free_command_pages, |session, i| {
             check_stop()?;
-            let free = session.free_command_pages();
-            let lacks = if own_steps_fit(free, each, if i == 0 { 1 } else { l.own.len() - i }) {
-                match Self::prepare(session, m, own, head).map_err(|e| format!("({free} pages available): {e}")) {
-                    Ok(made) => {
-                        out.push(made);
-                        each = before.saturating_sub(session.free_command_pages()).div_ceil(i + 1);
-                        None
-                    }
-                    Err(e) if direct_prefix::short_of_pages(&e) => Some(e),
-                    Err(e) => return Err(format!("lane {i} {e}").into()),
-                }
-            } else {
-                Some(format!("{each} command pages each for its own, {free} free"))
-            };
-            if let Some(why) = lacks {
-                out.drain(..).for_each(|x: Self| x.release(session));
-                eprintln!("[mg-batch] few busy lanes draft in the steps of all lanes: {why}");
-                break;
-            }
+            Self::prepare(session, m, &l.own[i], head)
+        }, |session, own| direct_prefix::release(session, own.programs()))?;
+        if let Some(why) = lacks {
+            eprintln!("[mg-batch] few busy lanes draft in the steps of all lanes: {why}");
         }
-        Ok(out)
+        Ok(made)
     }
 
-    fn release(self, session: &mut DagSession) {
-        for dag in self.step.all().chain([self.context, self.draft]) {
-            let _ = session.release(dag);
-        }
+    /// Every program, to be released.
+    fn programs(self) -> impl Iterator<Item = PreparedDag> {
+        self.step.all().chain([self.context, self.draft])
     }
 }
 
@@ -768,9 +779,9 @@ impl Drafts {
         Ok(())
     }
 
-    pub(super) fn release(self, session: &mut DagSession) {
-        self.plan.release(session);
-        let _ = session.release(self.prompt);
+    /// Every program, to be released.
+    pub(super) fn all(self) -> impl Iterator<Item = PreparedDag> {
+        self.plan.all().chain([self.prompt])
     }
 }
 
@@ -817,6 +828,46 @@ mod tests {
     fn own_steps_need_pages_for_every_lane_left() {
         assert!(own_steps_fit(8775, 585, 15) && !own_steps_fit(8774, 585, 15));
         assert!(own_steps_fit(0, 585, 0) && !own_steps_fit(usize::MAX, usize::MAX, 2));
+    }
+
+    /// The lanes have a step each or none has. A want of command pages leaves the load as it was before the
+    /// first; another failure, or a program that is not given back, ends it with every cause.
+    #[test]
+    fn cleanup_errors_of_a_lanes_own_steps_end_the_load() {
+        use g2cf_exec::packets::PacketError::CommandSpace;
+        struct Pages { free: usize, back: Vec<usize> }
+        let of = |free, fails: Option<(usize, &'static str)>, lost: &'static [usize]| {
+            let mut space = Pages { free, back: vec![] };
+            let made = of_each_lane(&mut space, 4, 10, |s| s.free, |s, i| match fails {
+                Some((lane, why)) if lane == i => Err(if why.is_empty() { CommandSpace.into() } else { why.into() }),
+                _ => {
+                    s.free -= 10;
+                    Ok(i)
+                }
+            }, |s, i| {
+                s.back.push(i);
+                if lost.contains(&i) { return Err(format!("own step {i} is lost").into()) }
+                s.free += 10;
+                Ok(())
+            });
+            (made.map_err(|e| e.to_string()), space.free, space.back)
+        };
+        assert_eq!(of(40, None, &[]), (Ok((vec![0, 1, 2, 3], None)), 0, vec![]));
+        let (made, free, back) = of(39, None, &[]);
+        assert!(matches!(made, Ok((none, Some(_))) if none.is_empty()));
+        assert_eq!((free, back), (39, vec![0]));
+        let (made, free, back) = of(99, Some((2, "")), &[]);
+        assert!(matches!(made, Ok((none, Some(why))) if none.is_empty() && why.contains(&CommandSpace.to_string())));
+        assert_eq!((free, back), (99, vec![0, 1]));
+        // (every one is still given back behind one that is lost)
+        let (made, _, back) = of(99, Some((3, "")), &[0, 2]);
+        let why = made.unwrap_err();
+        assert_eq!(back, [0, 1, 2]);
+        assert!([&CommandSpace.to_string(), "own step 0 is lost", "own step 2 is lost"].iter().all(|t| why.contains(*t)) && !direct_prefix::short_of_pages(&why), "{why}");
+        let (made, free, back) = of(99, Some((1, "the card is lost")), &[]);
+        assert_eq!((made, free, back), (Err("lane 1 (89 pages available): the card is lost".into()), 99, vec![0]));
+        let (made, ..) = of(39, None, &[0]);
+        assert!(made.unwrap_err().contains("own step 0 is lost"));
     }
 
     /// A lane's own step holds that lane's rows alone.
