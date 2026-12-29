@@ -472,6 +472,61 @@ mod tests {
         assert_eq!(n[28].after, vec![20]);
     }
 
+    fn bind_fan_in(writers: usize, rows: u32, products_per_writer: usize) -> Result<Vec<Node>, String> {
+        let buf = |n: &str, bytes, persistent| Buffer { name: n.into(), bytes, persistent };
+        let part_bytes = 2 * 64 * u64::from(rows);
+        let all_bytes = writers as u64 * part_bytes;
+        // Independent products fill disjoint parts of one intermediate. The reader consumes it whole.
+        let mut ops: Vec<_> = (0..writers)
+            .map(|i| {
+                let mut writer = product(0, 1, 2, rows);
+                writer.node = format!("writer_{i}");
+                writer.outputs[0].offset = i as u64 * part_bytes;
+                writer
+            })
+            .collect();
+        let mut reader = product(2, 1, 3, rows * writers as u32);
+        reader.node = "reader".into();
+        ops.push(reader);
+        let l = Lowered {
+            buffers: vec![buf("x", part_bytes, true), buf("w", 2 * 64 * 64, true), buf("y", all_bytes, false), buf("z", all_bytes, true)],
+            ops,
+            ..Default::default()
+        };
+        let placed = placed(&l);
+        let persistent = [0, 1, 3].map(|i| (l.buffers[i].name.clone(), placed[i])).into_iter().collect();
+        let spans = bind::spans(&l, &persistent, placed[2]).unwrap();
+        let edges = bind::edges(&l, &spans).unwrap();
+        assert_eq!(edges[writers], (0..writers).collect::<Vec<_>>());
+        assert!(edges[..writers].iter().all(Vec::is_empty));
+        for op in &l.ops[..writers] {
+            assert_eq!(Size::of(op, &spans).unwrap().nodes, products_per_writer);
+        }
+        let ps = programs(&l, &spans).unwrap();
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0].ops, 0..writers + 1);
+        own_bytes(&l, &spans, &ps).unwrap();
+        nodes(&l, &spans, &edges, &ps[0], None, &mut |_, _| unreachable!())
+    }
+
+    #[test]
+    fn expanded_waits_accept_eight_wide_writers() {
+        let nodes = bind_fan_in(8, 2048 * 8, 8).unwrap();
+        assert_eq!(nodes[64].after, (0..64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn expanded_waits_refuse_nine_wide_writers() {
+        let err = bind_fan_in(9, 2048 * 8, 8).err().expect("the reader must refuse 72 expanded waits");
+        assert_eq!(err, "reader: waits for 72 nodes, at most 64");
+    }
+
+    #[test]
+    fn expanded_waits_refuse_sixty_five_single_writers() {
+        let err = bind_fan_in(65, 4, 1).err().expect("the reader must refuse 65 expanded waits");
+        assert_eq!(err, "reader: waits for 65 nodes, at most 64");
+    }
+
     /// A program ends before an operation that writes what it already touched.
     #[test]
     fn a_rewrite_starts_a_program() {
