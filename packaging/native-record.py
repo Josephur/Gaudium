@@ -28,7 +28,6 @@ import identity  # noqa: E402
 import native_features  # noqa: E402
 import native_sdk  # noqa: E402
 
-LINK = "openrattle-native-unproved"
 LICENCE = re.compile(r"(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE|CREDITS)([-_.][A-Za-z0-9_.-]*)?", re.I)
 SOURCE = re.compile(r"\.(rt|rs|py|bazel|antt)$")  # such as the proofs named Copying.antt
 
@@ -53,7 +52,7 @@ def check(record, binary, commit):
     built = record.get("build_commit") or ""
     for what, right in (
         ("program", record.get("program") == "gaudium"),
-        ("link", record.get("link") == LINK),
+        ("link", record.get("link") == identity.NATIVE_LINK),
         ("executable", record.get("binary_sha256") == identity.sha256_file(binary)),
         ("commit (GAUDIUM_BUILD_COMMIT)", len(built) >= 12 and commit.startswith(built)),
         ("sources", record.get("source_sha256") == identity.sha256_records(sources.items())),
@@ -89,6 +88,10 @@ def pack_licences(home, commit, target):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(archive.extractfile(name).read())
             path.chmod(0o644)
+    # The notice of the whole repository names the copyright holders and says that this is a modified version.
+    notice = target / "NOTICE.repository"
+    notice.write_bytes(git(home, "show", f"{commit}:NOTICE"))
+    notice.chmod(0o644)
 
 
 def main():
