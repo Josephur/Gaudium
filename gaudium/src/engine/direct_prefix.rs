@@ -28,6 +28,7 @@
 //! only prepares the copies (at load: nothing is prepared or allocated per request) and runs them.
 use super::direct_files::{self, Disk};
 use super::direct_host::{SavedRows, HostSide};
+use super::direct_refusal::{left_something, ALSO};
 use super::insight::direct::InPlace;
 use super::qwen3::host_tier::Share;
 use super::qwen3::park_tier::{self, HbmCopyStats, ParkPlan, ParkReport, ParkSite, ParkTier, SlotLayout};
@@ -192,7 +193,7 @@ fn preparation_failed(
 ) -> Box<dyn std::error::Error> {
     match rollback {
         Ok(()) => cause,
-        Err(e) => format!("{cause} (also failed to release prepared programs: {e})").into(),
+        Err(e) => format!("{cause} ({ALSO}release prepared programs: {e})").into(),
     }
 }
 
@@ -223,10 +224,12 @@ pub(super) fn as_many<S, T>(
 /// of pages at all, or a fused program that did not compile into the largest free run the session offered
 /// (the SDK plans into a smaller run and reports the overflow as a packet length; planning changes no
 /// session state). The caller says before such an error how many `pages available)` there were.
+// TODO(rusty-bends-overhaul): a failed rollback never permits a shortage fallback.
 pub(super) fn short_of_pages(e: &str) -> bool {
-    e.contains(&PacketError::CommandSpace.to_string())
-        || e.contains("insufficient contiguous Compact MME table pages")
-        || (e.contains("pages available)") && e.contains("invalid packet length or count"))
+    !left_something(e)
+        && (e.contains(&PacketError::CommandSpace.to_string())
+            || e.contains("insufficient contiguous Compact MME table pages")
+            || (e.contains("pages available)") && e.contains("invalid packet length or count")))
 }
 
 pub(super) fn release(session: &mut DagSession, programs: impl IntoIterator<Item = PreparedDag>) -> Result<()> {
