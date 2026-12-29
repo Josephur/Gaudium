@@ -706,7 +706,7 @@ pub(super) fn open_resident(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) 
         format!("Gemma 4 Direct load: {e}")
     })?;
     // The layout the session built is the one the parent admitted, byte for byte.
-    match report(&resident.layout, &adm.kept, adm.tap_bytes, adm.encoder_bytes).map(|r| direct_owner::with_more_commands(r, adm.more)) {
+    match report(&resident.layout, &adm.kept, adm.tap_bytes, adm.encoder_bytes).map(|r| crate::engine::shared::session_size::with_more_commands(r, adm.more)) {
         Ok((r, total)) if r.matches_plan(adm.total) && total == adm.total && r.totals() == owner.ledger => {
             r.log_plan();
             r.publish_live(&owner.live);
