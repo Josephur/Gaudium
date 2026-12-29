@@ -165,23 +165,16 @@ pub(super) fn add_with_capacity(
     add_with_preflight_cap(cfg, base, v, selection, admit_now, None, cap_of)
 }
 
-fn add_with_preflight(
-    cfg: &mut ServerConfig,
-    base: &Path,
-    v: &JsonValue,
-    selection: Option<&mut direct::Selection>,
-    admit_now: bool,
-    lanes_ready: Option<&dyn Fn() -> Result<(), String>>,
-) -> Result<String, String> {
-    add_with_preflight_cap(
-        cfg,
-        base,
-        v,
-        selection,
-        admit_now,
-        lanes_ready,
-        &super::context::capacity_for,
-    )
+/// Deferred Stage 1A validations that a Phase 2 saved load entry (`context` / `formats`)
+/// may supersede during [`restore_lines`]. Live registration passes [`Deferred::default`].
+#[derive(Default)]
+struct Deferred {
+    /// A saved `Load::Context` entry exists for this alias, so base `CtxBudget::per_slot`
+    /// is checked on the effective Phase 2 context instead of the superseded base context.
+    context: bool,
+    /// A saved `Load::Formats` entry parses to a drafter choice that may supersede a stale
+    /// base or CLI drafter path; any validation error is carried to Phase 2 fallback.
+    supersedes_draft: Option<formats::Drafter>,
 }
 
 fn add_with_preflight_cap(
@@ -193,7 +186,7 @@ fn add_with_preflight_cap(
     lanes_ready: Option<&dyn Fn() -> Result<(), String>>,
     cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
 ) -> Result<String, String> {
-    let line = bind(cfg, base, v, selection.as_deref_mut(), admit_now)?;
+    let (line, _) = bind(cfg, base, v, selection.as_deref_mut(), admit_now, &Deferred::default())?;
     if let Some(sel) = selection.filter(|_| cfg.mock_engine.is_none() && admit_now) {
         let id = label(field(v, "id"))?;
         let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
@@ -206,14 +199,16 @@ fn add_with_preflight_cap(
 }
 
 /// Adds the model of `v` to `cfg` and to its Direct owner, without a plan of its load, and gives its line of the
-/// registry. `asked`: `v` is a new request, not a line of the registry.
+/// registry plus any deferred drafter error superseded by a Phase 2 `formats` entry.
+/// `asked`: `v` is a new request, not a line of the registry.
 fn bind(
     cfg: &mut ServerConfig,
     base: &Path,
     v: &JsonValue,
     selection: Option<&mut direct::Selection>,
     asked: bool,
-) -> Result<String, String> {
+    defer: &Deferred,
+) -> Result<(String, Option<String>), String> {
     let id = label(field(v, "id"))?;
     if cfg.models.iter().any(|m| m.id.eq_ignore_ascii_case(id)) {
         return Err("That model name is already registered.".into());
@@ -222,16 +217,39 @@ fn bind(
     if dir.join("model_index.json").is_file() {
         return Err("Image models cannot be registered as text models.".into());
     }
-    // A drafter of the command line, or its `mtp`, replaces the kept one. The kept one is not read then, and may
-    // be gone; a new request (`asked`) names one that is there, since it is kept for later starts.
-    // TODO(rusty-bends-overhaul): the drafter a load reads is always checked, and a replaced one never refuses a start.
+    // A drafter of the command line, its `mtp`, or a saved Phase 2 `formats` entry replaces the
+    // kept one. The kept one is not read then, and may be gone; a new request (`asked`) names one
+    // that is there, since it is kept for later starts.
+    // TODO(rusty-bends-overhaul): the drafter a load reads is always checked, a replaced one never
+    // refuses a start, and any deferred drafter error is enforced if Phase 2 skips `formats`.
     let draft = field(v, "draft");
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
     let replaced = own.is_some_and(|o| o.own_mtp || o.draft_model.is_some());
+    let supersedes = |raw: &Path| {
+        !asked
+            && defer.supersedes_draft.as_ref().is_some_and(|next| match next {
+                formats::Drafter::File(p) => p != raw,
+                formats::Drafter::None | formats::Drafter::Own => true,
+            })
+    };
+    let mut deferred_draft_err: Option<String> = None;
     let draft_model = if draft.is_empty() || replaced && !asked {
         None
     } else {
-        Some(location(base, draft)?)
+        match location(base, draft).and_then(|d| {
+            if d == dir || !d.join("config.json").is_file() {
+                Err("Choose a separate drafter directory with config.json.".into())
+            } else {
+                Ok(d)
+            }
+        }) {
+            Ok(d) => Some(d),
+            Err(e) if supersedes(Path::new(draft)) => {
+                deferred_draft_err = Some(e);
+                Some(PathBuf::from(draft))
+            }
+            Err(e) => return Err(e),
+        }
     };
     let own_draft = own.filter(|o| !o.own_mtp).and_then(|o| o.draft_model.clone()).filter(|d| d.as_os_str() != "off");
     let ctx = v
@@ -271,15 +289,15 @@ fn bind(
     {
         return Err("No Safetensors weights in this directory.".into());
     }
-    if let Some(d) = &draft_model {
-        if d == &dir || !d.join("config.json").is_file() {
-            return Err("Choose a separate drafter directory with config.json.".into());
-        }
-    }
     if let Some(d) = own_draft {
         let there = d.join("config.json").is_file() || crate::gguf::dflash2::is_dflash_gguf(&d);
         if !there || d.canonicalize().is_ok_and(|d| d == dir) {
-            return Err(format!("--draft-model {id}={} names no separate drafter.", d.display()));
+            let err = format!("--draft-model {id}={} names no separate drafter.", d.display());
+            if supersedes(&d) {
+                deferred_draft_err.get_or_insert(err);
+            } else {
+                return Err(err);
+            }
         }
     }
     cfg.models.push(ModelSpecEntry {
@@ -310,7 +328,11 @@ fn bind(
             },
         ));
     }
-    if !super::embed_settings_of(cfg, id, &spec).is_ok_and(|(emb, _, _)| emb) {
+    // When a saved Phase 2 `context` override exists for this alias, defer per-slot budget
+    // checking until Phase 2 evaluates the effective context (and recheck on fallback if skipped).
+    // TODO(rusty-bends-overhaul): no non-embedding alias survives restore with `per_slot()` failing,
+    // while a valid saved context override is never rejected against a smaller superseded base context.
+    if !defer.context && !super::embed_settings_of(cfg, id, &spec).is_ok_and(|(emb, _, _)| emb) {
         super::ctx_budget::CtxBudget::of(cfg, id).per_slot()?;
     }
     if let Some(sel) = selection {
@@ -320,11 +342,14 @@ fn bind(
             .map_err(|e| format!("model '{id}': {e}"))?;
         return Err(format!("missing Direct owner for alias '{id}'"));
     }
-    Ok(format!(
-        r#"{{"id":{},"path":{},"draft":{},"context":{ctx},"parallel":{slots}}}"#,
-        jq(id),
-        jq(field(v, "path")),
-        jq(draft)
+    Ok((
+        format!(
+            r#"{{"id":{},"path":{},"draft":{},"context":{ctx},"parallel":{slots}}}"#,
+            jq(id),
+            jq(field(v, "path")),
+            jq(draft)
+        ),
+        deferred_draft_err,
     ))
 }
 
@@ -357,7 +382,7 @@ pub(super) fn register_with_capacity(
     let Some(formats) = formats else {
         return add_with_preflight_cap(&mut next, base, v, selection, true, Some(preflight), cap_of);
     };
-    let model = bind(&mut next, base, v, selection.as_deref_mut(), true)?;
+    let (model, _) = bind(&mut next, base, v, selection.as_deref_mut(), true, &Deferred::default())?;
     let selection = selection.ok_or("Formats are chosen for a Direct model only.")?;
     let id = label(field(v, "id"))?;
     let line = crate::nic::options::planned_apart(|| {
@@ -515,11 +540,37 @@ fn restore_lines(
             Load::Formats(v) => models[i].2 = Some((v, !old(line))),
         }
     }
+    // When a trial removes an accepted `context` or `formats` line (such as resetting saved
+    // formats back to defaults), any refusal of that alias's resulting default load belongs to
+    // the trial rather than a stale accepted entry.
+    // TODO(rusty-bends-overhaul): a trial that removes an accepted format or context override
+    // fails and rolls back to `active` if the resulting load is refused, never dropping the alias.
+    let mut accepted_loads = std::collections::BTreeMap::<String, (bool, bool)>::new();
+    if trial {
+        for (id, load) in accepted.lines().filter_map(load_entry) {
+            let slot = accepted_loads.entry(id).or_default();
+            match load {
+                Load::Context(_) => slot.0 = true,
+                Load::Formats(_) => slot.1 = true,
+            }
+        }
+    }
+    let removed_load_for = |id: &str, has_ctx: bool, has_fmt: bool| -> (bool, bool) {
+        if !trial {
+            return (false, false);
+        }
+        let Some(&(had_ctx, had_fmt)) = accepted_loads.get(id) else {
+            return (false, false);
+        };
+        (had_ctx && !has_ctx, had_fmt && !has_fmt)
+    };
     struct AddedEntry {
         id: String,
         is_new: bool,
+        load_removed: bool,
         has_load: bool,
         load_is_new: bool,
+        deferred_draft_err: Option<String>,
         prior_per_model: Option<ModelRunOptions>,
         prior_dfusion: Option<crate::dfusion::Options>,
     }
@@ -548,7 +599,7 @@ fn restore_lines(
     // Whether a refusal of `entry` is one of what this trial brings, not of a kept model.
     let of_trial = |cfg: &ServerConfig, entry: &AddedEntry| {
         let new_head = cfg.dfusion.as_ref().is_some_and(|o| o.origin == Origin::New) && fusion::selected(cfg, &entry.id);
-        entry.is_new || new_head
+        entry.is_new || entry.load_removed || new_head
     };
     let has_load = |id: &str| models.iter().any(|(own, ..)| own == id);
     let mut kept_dfusion = cfg.dfusion.clone();
@@ -562,13 +613,34 @@ fn restore_lines(
         let mut next = cfg.clone();
         let mut next_sel = selection.as_deref().cloned();
         let prior_dfusion = cfg.dfusion.clone();
-        match apply_with(&mut next, base, line, next_sel.as_mut()) {
-            Ok(added_id) => {
+        let (defer, entry_removed_load) = json::parse_json(line)
+            .ok()
+            .filter(|v| v.get("head").is_none())
+            .map(|v| {
+                let id = field(&v, "id");
+                let saved = models.iter().find(|(own, ..)| own == id);
+                let has_ctx = saved.is_some_and(|(_, ctx, _)| ctx.is_some());
+                let has_fmt = saved.is_some_and(|(_, _, fmt)| fmt.is_some());
+                let (rc, rf) = removed_load_for(id, has_ctx, has_fmt);
+                (
+                    Deferred {
+                        context: has_ctx,
+                        supersedes_draft: saved
+                            .and_then(|(_, _, fmt)| fmt.as_ref())
+                            .and_then(|(fmt, _)| formats::parse(fmt).ok())
+                            .map(|c| c.drafter),
+                    },
+                    rc || rf,
+                )
+            })
+            .unwrap_or_default();
+        match apply_with_deferred(&mut next, base, line, next_sel.as_mut(), &defer) {
+            Ok(added_info) => {
                 if let Some(o) = next.dfusion.as_mut().filter(|_| line.starts_with(HEAD) && old(line)) {
                     o.origin = Origin::Kept;
                     kept_dfusion = Some(o.clone());
                 }
-                if let Some(id) = added_id {
+                if let Some((id, deferred_draft_err)) = added_info {
                     let prior_per_model = cfg
                         .per_model
                         .iter()
@@ -578,8 +650,10 @@ fn restore_lines(
                     added.push(AddedEntry {
                         id,
                         is_new: !old(line),
+                        load_removed: entry_removed_load,
                         has_load: has_override,
                         load_is_new: false,
+                        deferred_draft_err,
                         prior_per_model,
                         prior_dfusion,
                     });
@@ -589,7 +663,7 @@ fn restore_lines(
                     *sel = updated;
                 }
             }
-            Err(e) if old(line) => {
+            Err(e) if old(line) && !entry_removed_load => {
                 eprintln!("[server] WARNING: skipped a model registry entry: {e} ({line})");
             }
             Err(e) => return Err(format!("model registry: {e}")),
@@ -681,16 +755,23 @@ fn restore_lines(
                 return Err(format!("model registry: {e}"));
             }
         }
+        let (rem_ctx, rem_fmt) = removed_load_for(&id, ctx.is_some(), choice.is_some());
+        let trial_load = new_ctx || new_choice || rem_ctx || rem_fmt;
         // One of the two may go, when it is an accepted one. Beside a new one it goes only when it no longer
         // loads by itself: what the owner has just chosen is loaded as chosen or not at all.
+        // Never keep `context_only` if the base/CLI drafter had a deferred validation error that only `formats` superseded,
+        // or if the trial removed an accepted context override.
+        let has_deferred_draft = added
+            .iter()
+            .any(|d| d.id == id && d.deferred_draft_err.is_some());
         let alone = |ctx, choice| with_load_cap(cfg, &id, ctx, choice, cap_of).ok();
-        let context_only = || alone(ctx, None).filter(|_| choice.is_some() && !new_choice && (!new_ctx || formats::apply(cfg, &id, choice.as_ref().unwrap()).is_err()));
-        let formats_only = || alone(None, choice.as_ref()).filter(|_| ctx.is_some() && choice.is_some() && !new_ctx && (!new_choice || context::with(cfg, &id, ctx.unwrap()).is_err()));
+        let context_only = || alone(ctx, None).filter(|_| !has_deferred_draft && !rem_ctx && choice.is_some() && !new_choice && (!new_ctx || formats::apply(cfg, &id, choice.as_ref().unwrap()).is_err()));
+        let formats_only = || alone(None, choice.as_ref()).filter(|_| ctx.is_some() && choice.is_some() && !new_ctx && !rem_fmt && (!new_choice || context::with(cfg, &id, ctx.unwrap()).is_err()));
         let (kept, lost) = match context_only() {
             Some(next) => (Some(next), true),
             None => (formats_only(), false),
         };
-        if kept.is_none() && (new_ctx || new_choice) {
+        if kept.is_none() && trial_load {
             return Err(format!("model registry: {e}"));
         }
         eprintln!("[server] WARNING: skipped what the registry keeps for model {id}: {e}");
@@ -706,34 +787,48 @@ fn restore_lines(
             formats::lost(cfg, &id, e);
         }
         // TODO(rusty-bends-overhaul): a deferred Phase 1 alias whose saved loads were all skipped
-        // must pass fallback Direct admission, or fail a trial / be removed transactionally with
-        // its Selection owner if accepted.
-        if none && cfg.mock_engine.is_none() {
+        // must pass deferred drafter/budget checks and fallback Direct admission, or fail a trial /
+        // be removed transactionally with its Selection owner if accepted.
+        if none {
             if let Some(pos) = added.iter().position(|d| d.id == id && d.has_load) {
-                if let (Some(sel), Some(dir)) = (
-                    selection.as_deref(),
-                    cfg.models.iter().find(|m| m.id == id).map(|m| m.dir.clone()),
-                ) {
-                    let cap = cap_of(cfg, &id);
-                    if let Err(err) =
-                        sel.admit_added(cfg, &id, &dir, cap.clone().ok().flatten())
-                    {
-                        if of_trial(cfg, &added[pos]) {
-                            return Err(format!("model registry: {err}"));
+                let mut fallback_err = added[pos].deferred_draft_err.clone();
+                if fallback_err.is_none() {
+                    if let Some(dir) = cfg.models.iter().find(|m| m.id == id).map(|m| m.dir.clone()) {
+                        if let Ok(spec) = ModelText::open(&dir).and_then(|t| t.spec()) {
+                            if !super::embed_settings_of(cfg, &id, &spec).is_ok_and(|(emb, _, _)| emb) {
+                                if let Err(err) = super::ctx_budget::CtxBudget::of(cfg, &id).per_slot() {
+                                    fallback_err = Some(err);
+                                }
+                            }
                         }
-                        let entry = added.remove(pos);
-                        eprintln!(
-                            "[server] WARNING: skipped a model registry entry: {err} ({})",
-                            entry.id
-                        );
-                        drop(active_selection);
-                        rollback_added(cfg, selection.as_deref_mut(), &entry);
-                        active_selection = selection.as_deref().map(direct::scope_selection);
-                        phase2_removed = true;
-                    } else {
-                        // (a wrong option is told first: it needs no card)
-                        cap?;
+                        if fallback_err.is_none() && cfg.mock_engine.is_none() {
+                            if let Some(sel) = selection.as_deref() {
+                                let cap = cap_of(cfg, &id);
+                                if let Err(err) =
+                                    sel.admit_added(cfg, &id, &dir, cap.clone().ok().flatten())
+                                {
+                                    fallback_err = Some(err);
+                                } else {
+                                    // (a wrong option is told first: it needs no card)
+                                    cap?;
+                                }
+                            }
+                        }
                     }
+                }
+                if let Some(err) = fallback_err {
+                    if of_trial(cfg, &added[pos]) {
+                        return Err(format!("model registry: {err}"));
+                    }
+                    let entry = added.remove(pos);
+                    eprintln!(
+                        "[server] WARNING: skipped a model registry entry: {err} ({})",
+                        entry.id
+                    );
+                    drop(active_selection);
+                    rollback_added(cfg, selection.as_deref_mut(), &entry);
+                    active_selection = selection.as_deref().map(direct::scope_selection);
+                    phase2_removed = true;
                 }
             }
         }
@@ -790,11 +885,22 @@ fn apply_with(
     line: &str,
     selection: Option<&mut direct::Selection>,
 ) -> Result<Option<String>, String> {
+    apply_with_deferred(cfg, base, line, selection, &Deferred::default())
+        .map(|opt| opt.map(|(id, _)| id))
+}
+
+fn apply_with_deferred(
+    cfg: &mut ServerConfig,
+    base: &Path,
+    line: &str,
+    selection: Option<&mut direct::Selection>,
+    defer: &Deferred,
+) -> Result<Option<(String, Option<String>)>, String> {
     let v = json::parse_json(line).map_err(|_| "Invalid server registry")?;
     if v.get("head").is_none() {
         let id = field(&v, "id").to_string();
-        add_with_preflight(cfg, base, &v, selection, false, None)?;
-        return Ok(Some(id));
+        let (_, deferred_draft_err) = bind(cfg, base, &v, selection, false, defer)?;
+        return Ok(Some((id, deferred_draft_err)));
     }
     let id = label(field(&v, "id"))?;
     let id = cfg

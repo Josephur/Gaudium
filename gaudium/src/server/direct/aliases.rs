@@ -1088,6 +1088,10 @@ impl Selection {
             plan_with(self, &mut check, id, capacity, lanes_ready)
                 .ok_or_else(|| format!("missing Direct owner for alias '{id}'"))?
                 .map_err(Refusal::text)?;
+            let spec = crate::engine::model_spec(dir)?;
+            if !super::super::embed_settings_of(&check, id, &spec).is_ok_and(|(emb, _, _)| emb) {
+                super::super::ctx_budget::CtxBudget::of(&check, id).per_slot()?;
+            }
             let ctx = served_max_ctx(&check, id, dir);
             super::super::vision_serve_of(&check, id, dir, ctx)?;
             Ok(())
