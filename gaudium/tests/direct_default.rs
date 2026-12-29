@@ -1030,12 +1030,15 @@ fn serve_warns_for_options_and_patches_of_a_skipped_registration() {
     // The models that stay come from the registry too: one of the command line would end at the made-up H6 file.
     let entry = |id: &str, dir: &std::path::Path| format!(r#"{{"id":"{id}","path":"{}","context":4096}}"#, dir.display());
     let accepted = entry("gone", &missing);
-    let stock = entry("stock", &c.0);
+    let served = c.0.join("served");
+    std::fs::create_dir(&served).unwrap();
+    let stock = entry("stock", &served);
     std::fs::write(&active, format!("{stock}\n{accepted}\n")).unwrap();
 
     let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
-    std::fs::write(c.0.join("tokenizer.json"), &tok).unwrap();
-    std::fs::write(c.0.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    std::fs::copy(c.0.join("config.json"), served.join("config.json")).unwrap();
+    std::fs::write(served.join("tokenizer.json"), &tok).unwrap();
+    std::fs::write(served.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
     let h6 = c.0.join("common.h6");
     std::fs::write(&h6, b"h6").unwrap();
     let patch = c.0.join("edit.json");
@@ -1067,8 +1070,8 @@ fn serve_warns_for_options_and_patches_of_a_skipped_registration() {
         .replace(r#""num_experts": 16"#, r#""num_experts": 256"#)
         .replace(r#""num_experts_per_tok": 4"#, r#""num_experts_per_tok": 8"#);
     std::fs::write(q4.join("config.json"), config).unwrap();
-    std::fs::copy(c.0.join("tokenizer.json"), q4.join("tokenizer.json")).unwrap();
-    std::fs::copy(c.0.join("model.safetensors"), q4.join("model.safetensors")).unwrap();
+    std::fs::copy(served.join("tokenizer.json"), q4.join("tokenizer.json")).unwrap();
+    std::fs::copy(served.join("model.safetensors"), q4.join("model.safetensors")).unwrap();
     std::fs::write(&active, format!("{}\n{accepted}\n", entry("q4", &q4))).unwrap();
     let msg = c.reject(
         &["--serve", "--lazy", "--h6", h6.to_str().unwrap(), "--direct-nic", reports.to_str().unwrap()],
