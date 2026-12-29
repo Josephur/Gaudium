@@ -9,6 +9,7 @@ pub mod card_meter;
 pub mod card_node;
 pub mod circuit_breaker;
 pub mod core;
+pub mod ctx_budget;
 pub mod digest;
 pub mod fp8;
 pub mod fp8_names;
