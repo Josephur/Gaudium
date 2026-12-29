@@ -279,7 +279,7 @@
     "--parallel",
     "4",
     "--max-ctx",
-    "8192",
+    "16384",
     "--lm-head",
     "Qwen3.8-27B-FP8=fp8",
     "--draft-model",
