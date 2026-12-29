@@ -11,11 +11,33 @@ use gaudium::engine::qwen3::{Qwen3GenParams, KV_CHUNK};
 /// and the slot size in checked arithmetic; far more than any card holds).
 pub(super) const MAX_PREFIX_SLOTS: u64 = 4096;
 
+/// Parsed global options that a standalone Direct owner can use.
+#[derive(Default)]
+pub(super) struct DirectFront {
+    count: usize,
+    taps: usize,
+    store: usize,
+    steer: usize,
+    edit: usize,
+    generation_first: bool,
+}
+
+impl DirectFront {
+    pub(super) fn allows(&self, flags: &[&str]) -> bool {
+        // Only these owners consume steering. A standalone run owns its weight edits.
+        let steer = flags.iter().any(|&flag| matches!(flag, "--g4-direct" | "--mg-direct" | "--q3-direct"));
+        let direct_args = self.taps
+            + self.store
+            + if steer { self.steer } else { 0 }
+            + if self.generation_first { self.edit } else { 0 };
+        self.count == direct_args
+    }
+}
 
 /// Reads the global options without reading a file, creating one or staging firmware. They take
 /// effect in the returned setup, which the command calls with its name once it has read its own
 /// options (`turn.rs`): only its parser tells a request for help from a value.
-pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&str>, &[&str]) -> bool> {
+pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl FnOnce(Option<&str>, &[&str], bool))> {
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
@@ -160,7 +182,6 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         eprintln!("FAIL: unknown or incomplete command after global options. See --help");
         process::exit(2);
     }
-    let front_count = original_count - args.len();
     let generation_first = matches!(args.get(1).map(String::as_str), Some("run" | "--generate"));
     let park = match park.finish() {
         Ok(p) => p,
@@ -187,21 +208,21 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         println!("gaudium {}", gaudium::version());
         return None;
     }
-    Some(move |mode: Option<&str>, flags: &[&str]| {
+    let front = DirectFront {
+        count: original_count - args.len(),
+        taps: direct_tap_args,
+        store: direct_store_args,
+        steer: direct_steer_args,
+        edit: edit_args,
+        generation_first,
+    };
+    let setup = move |mode: Option<&str>, flags: &[&str], direct_front: bool| {
         if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
             && (!cfg!(all(target_os = "linux", target_arch = "x86_64")) || !generation_first)
         {
             eprintln!("FAIL: Qwen4 capture requires gaudium run (or --generate) on Linux x86-64");
             process::exit(2);
         }
-        // Direct taps use only the independently authenticated deployment. Each supported
-        // steering backend reads the selected file and a standalone run owns its weight edits.
-        let direct_steer_ok = flags.iter().any(|&flag| matches!(flag, "--g4-direct" | "--mg-direct" | "--q3-direct"));
-        let direct_args = direct_tap_args
-            + direct_store_args
-            + if direct_steer_ok { direct_steer_args } else { 0 }
-            + if generation_first { edit_args } else { 0 };
-        let direct_front = front_count == direct_args;
         // Only an explicitly routed service owns Wave controls as well. Its
         // Direct workers have an independent environment and fresh loader.
         let routed = mode == Some("--serve")
@@ -332,8 +353,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
             cfg.ends = mode != Some("--serve");
             gaudium::prompt_store::configure(cfg);
         }
-        direct_front
-    })
+    };
+    Some((front, setup))
 }
 
 /// The families whose `--generate --chat` prompt has a built-in form (the others render the

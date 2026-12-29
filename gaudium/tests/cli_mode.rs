@@ -570,6 +570,24 @@ fn task_preflight_refuses_invalid_settings_before_global_setup() {
             "--g4-direct-check requires --g4-direct",
         ),
         (
+            &["run", model, kernels, "--g4-direct=absent"],
+            "--g4-direct requires --generate first without global runtime options",
+        ),
+        (
+            &["run", model, kernels, "--ik2-direct=absent"],
+            "--ik2-direct requires --generate first without global runtime options",
+        ),
+        (
+            &[
+                "run",
+                model,
+                kernels,
+                "--prompt-ids-file=absent",
+                "--prompt-ids=42",
+            ],
+            "Put --prompt-ids first to keep both requests",
+        ),
+        (
             &["inspect", "absent", "extra"],
             "inspect requires one checkpoint path",
         ),
@@ -582,6 +600,20 @@ fn task_preflight_refuses_invalid_settings_before_global_setup() {
         assert_refused(&args, error);
         assert!(!placement.exists(), "{args:?} applied global setup");
     }
+}
+
+#[test]
+fn inline_prompt_ids_can_be_followed_by_a_file_request() {
+    assert_refused(
+        &[
+            "run",
+            "--model=absent",
+            "--kernels=absent",
+            "--prompt-ids=42",
+            "--prompt-ids-file=absent",
+        ],
+        "read --prompt-ids-file absent",
+    );
 }
 
 struct Checkpoint(PathBuf);

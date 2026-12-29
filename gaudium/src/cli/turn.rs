@@ -7,7 +7,7 @@
 //! stays a prompt. A parser only reads the line. What a value names is opened, created or set
 //! up after [`Turn::begin`], which a line that asks for help never reaches.
 
-use super::usage;
+use super::{options::DirectFront, usage};
 
 #[derive(Clone, Copy)]
 pub(super) enum Task {
@@ -43,7 +43,7 @@ fn is_help(word: &str) -> bool {
 }
 
 /// What takes effect once a command is known: the global options, told the command's name.
-type Setup<'a> = Box<dyn FnOnce(Option<&str>, &[&str]) -> bool + 'a>;
+type Setup<'a> = Box<dyn FnOnce(Option<&str>, &[&str], bool) + 'a>;
 
 /// The reading of a line by one command's parser after another.
 pub(super) struct Turn<'a> {
@@ -55,12 +55,17 @@ pub(super) struct Turn<'a> {
     asked: bool,
     /// The parser of this turn read the line to its end, and its name nowhere.
     ended: bool,
+    front: DirectFront,
     setup: Option<Setup<'a>>,
 }
 
 impl<'a> Turn<'a> {
-    pub(super) fn new(task: Option<Task>, setup: impl FnOnce(Option<&str>, &[&str]) -> bool + 'a) -> Self {
-        Self { task, names: &[], named: None, help: false, asked: false, ended: false, setup: Some(Box::new(setup)) }
+    pub(super) fn new(
+        task: Option<Task>,
+        front: DirectFront,
+        setup: impl FnOnce(Option<&str>, &[&str], bool) + 'a,
+    ) -> Self {
+        Self { task, names: &[], named: None, help: false, asked: false, ended: false, front, setup: Some(Box::new(setup)) }
     }
 
     /// Lets `parser` read the line as the command of `names`. `None`: it read none of them as
@@ -100,6 +105,11 @@ impl<'a> Turn<'a> {
         self.task.is_some()
     }
 
+    /// Check whether the parsed global options are suitable for standalone Direct.
+    pub(super) fn allows_direct_front(&self, flags: &[&str]) -> bool {
+        self.front.allows(flags)
+    }
+
     /// For a parser after its last option: the global options take effect, and from here the
     /// command may read, write and set up. An error when the line is another command's.
     pub(super) fn begin(&mut self) -> Result<bool, String> {
@@ -120,7 +130,7 @@ impl<'a> Turn<'a> {
     /// them and the usage is printed. An error: the parser refuses them, as it would in every
     /// run they are handed to.
     pub(super) fn forwarded<T>(parser: impl FnOnce(&mut Turn) -> Result<T, String>) -> Result<bool, String> {
-        let mut turn = Turn { task: None, names: &[], named: None, help: false, asked: false, ended: false, setup: None };
+        let mut turn = Turn { task: None, names: &[], named: None, help: false, asked: false, ended: false, front: DirectFront::default(), setup: None };
         // (without a name the parser stops at `begin`, at the latest)
         let result = parser(&mut turn);
         if turn.help {
@@ -148,7 +158,11 @@ impl<'a> Turn<'a> {
 
     fn set_up(&mut self, mode: Option<&str>, flags: &[&str]) -> bool {
         // (one command begins in a process; a second one finds the options in effect)
-        self.setup.take().is_some_and(|setup| setup(mode, flags))
+        self.setup.take().is_some_and(|setup| {
+            let direct_front = self.allows_direct_front(flags);
+            setup(mode, flags, direct_front);
+            direct_front
+        })
     }
 }
 

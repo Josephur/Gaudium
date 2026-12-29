@@ -57,7 +57,7 @@ pub(crate) fn run() {
     if workers::try_dispatch(&args) {
         return;
     }
-    let Some(setup) = options::parse_front(&mut args) else {
+    let Some((front, setup)) = options::parse_front(&mut args) else {
         return;
     };
     if args.len() == 2 && args[1] == "--help-all" {
@@ -70,7 +70,7 @@ pub(crate) fn run() {
         args[1] = task.selector().into();
     }
     let rest = &args[1..];
-    let mut turn = Turn::new(task, setup);
+    let mut turn = Turn::new(task, front, setup);
     if args.len() >= 3 && args[1] == "--vision-suite" {
         match turn.offer(&["--vision-suite"], |turn| run_vision_suite(rest, turn)) {
             Some(Ok(true)) => return,

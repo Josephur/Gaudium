@@ -266,7 +266,13 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                     Text::File("--prompt-file", options.value()?)
                 });
             }
-            "--prompt-ids" => prompt_ids_raw = Some(Text::Given(options.value()?)),
+            "--prompt-ids" => {
+                let ids = options.value()?;
+                if turn.explicit_task() && matches!(prompt_ids_raw, Some(Text::File(..))) {
+                    return Err("--prompt-ids cannot follow --prompt-ids-file. Put --prompt-ids first to keep both requests".into());
+                }
+                prompt_ids_raw = Some(Text::Given(ids));
+            }
             "--prompt-ids-file" => {
                 options.repeatable();
                 let text = Text::File("--prompt-ids-file", options.value()?);
@@ -880,10 +886,7 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             || !profile_windows.is_empty() || direct_nic.is_some(),
     )?;
 
-    let direct_front = match legacy_front {
-        Some(allowed) => allowed,
-        None => turn.begin_with_flags(&generation_flags)?,
-    };
+    let direct_front = legacy_front.unwrap_or_else(|| turn.allows_direct_front(&generation_flags));
     if direct_h6.is_some() && (!direct_front || !args.first().is_some_and(|s| s == "--generate")) {
         return Err("--q4-direct requires --generate first without global runtime options except Direct NIC taps".into());
     }
@@ -898,6 +901,9 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
     }
     if q3_h6.is_some() && (direct_comparison || !direct_front || !args.first().is_some_and(|a| a == "--generate")) {
         return Err("--q3-direct requires --generate first, with only optional NIC taps and no other backend".into());
+    }
+    if legacy_front.is_none() {
+        turn.begin_with_flags(&generation_flags)?;
     }
     gaudium::observatory::validate_targets(&[
         (direct_h6.is_some(), direct_nic.is_some()),
