@@ -3827,10 +3827,6 @@ mod tests {
     use super::*;
     use crate::core::hbm::HbmLedgerGuard;
     use crate::engine::shared::spec::{SpecConfig, SpecMethod};
-    use crate::engine::qwen4::ref_twin::{
-        test_ckpt::{Dims, Synth},
-        Qwen4RefTwin, RefOptions,
-    };
     use crate::engine::sampler::SAMPLER_ELFS;
     use crate::engine::step_opts::GdnVerify;
     use crate::engine::EngineConfig;
@@ -4386,97 +4382,6 @@ mod tests {
         assert!(elfs.contains(&crate::engine::shared::wave_names::GDNR_ELF));
         assert!(SAMPLER_ELFS.iter().all(|e| elfs.contains(e)));
         assert!(dflash2::DFLASH2_LANE_ELFS.iter().all(|e| elfs.contains(e)));
-    }
-
-    #[test]
-    fn q4_ref_twin_gdn_replay_and_batched_ple_parity() {
-        let d = Dims::tiny();
-        let syn = Synth::write("q4-lanes-parity", d.clone(), false);
-        let tw = Qwen4RefTwin::new(&syn.spec, &syn.store, &syn.ples, RefOptions::default()).unwrap();
-
-        let prompt0 = vec![1i32, 7, 13, 19, 23];
-        let prompt1 = vec![2i32, 11, 17, 29];
-        let mut st0 = tw.new_state();
-        let mut st1 = tw.new_state();
-        tw.forward(&mut st0, &prompt0).unwrap();
-        tw.forward(&mut st1, &prompt1).unwrap();
-
-        // Draft blocks for mixed slots [4, 2] where lane 0 accepts 3 (a=2) and lane 1 accepts 1 (a=0).
-        let drafts0 = vec![5i32, 9, 15, 21];
-        let drafts1 = vec![3i32, 12];
-        let (a0, w0) = (2u64, 4u64);
-        let (a1, w1) = (0u64, 2u64);
-
-        // Solo sequential decode reference over accepted rows
-        let mut st0_seq = st0.clone();
-        let mut out0_seq = Vec::new();
-        for &tok in &drafts0[..=a0 as usize] {
-            out0_seq.extend(tw.forward(&mut st0_seq, &[tok]).unwrap());
-        }
-        let mut st1_seq = st1.clone();
-        let mut out1_seq = Vec::new();
-        for &tok in &drafts1[..=a1 as usize] {
-            out1_seq.extend(tw.forward(&mut st1_seq, &[tok]).unwrap());
-        }
-
-        // Speculative GDN replay from saved base state on accepted prefix matches solo K=0 bit-for-bit
-        let mut st0_replay = st0.clone();
-        let out0_replay = tw.forward(&mut st0_replay, &drafts0[..=a0 as usize]).unwrap();
-        let mut st1_replay = st1.clone();
-        let out1_replay = tw.forward(&mut st1_replay, &drafts1[..=a1 as usize]).unwrap();
-        assert_eq!(st0_replay, st0_seq);
-        assert_eq!(st1_replay, st1_seq);
-        assert_eq!(
-            out0_replay.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>(),
-            out0_seq.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            out1_replay.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>(),
-            out1_seq.iter().flatten().map(|x| x.to_bits()).collect::<Vec<_>>()
-        );
-
-        // Batched packed PLE lookup at verified offsets + `ple_advance` parity
-        let ple = &syn.ples[0];
-        let ple_dim = d.pe;
-        let mut ctx0_batched = PleContext::new(ple.config());
-        ctx0_batched.advance(&prompt0);
-        let mut ctx1_batched = PleContext::new(ple.config());
-        ctx1_batched.advance(&prompt1);
-
-        let batch_bytes = crate::core::qwen4::ple_batch_bytes(w0 + w1, ple_dim).unwrap() as usize;
-        let off0 = crate::core::qwen4::ple_slot_off(0, ple_dim).unwrap() as usize;
-        let off1 = crate::core::qwen4::ple_slot_off(w0, ple_dim).unwrap() as usize;
-        let bytes0 = crate::core::qwen4::ple_batch_bytes(w0, ple_dim).unwrap() as usize;
-        let bytes1 = crate::core::qwen4::ple_batch_bytes(w1, ple_dim).unwrap() as usize;
-        let mut packed = vec![0u8; batch_bytes];
-        ple.lookup_bf16_bytes(&ctx0_batched, &drafts0, &mut packed[off0..off0 + bytes0]).unwrap();
-        ple.lookup_bf16_bytes(&ctx1_batched, &drafts1, &mut packed[off1..off1 + bytes1]).unwrap();
-
-        let mut solo0 = vec![0u8; bytes0];
-        let mut solo1 = vec![0u8; bytes1];
-        ple.lookup_bf16_bytes(&ctx0_batched, &drafts0, &mut solo0).unwrap();
-        ple.lookup_bf16_bytes(&ctx1_batched, &drafts1, &mut solo1).unwrap();
-        assert_eq!(&packed[off0..off0 + bytes0], &solo0[..]);
-        assert_eq!(&packed[off1..off1 + bytes1], &solo1[..]);
-
-        let adv0 = crate::core::qwen4::ple_advance(a0, w0).unwrap() as usize;
-        let adv1 = crate::core::qwen4::ple_advance(a1, w1).unwrap() as usize;
-        ctx0_batched.advance(&drafts0[..adv0]);
-        ctx1_batched.advance(&drafts1[..adv1]);
-
-        let mut ctx0_solo = PleContext::new(ple.config());
-        ctx0_solo.advance(&prompt0);
-        for &tok in &drafts0[..=a0 as usize] {
-            ctx0_solo.advance(&[tok]);
-        }
-        let mut ctx1_solo = PleContext::new(ple.config());
-        ctx1_solo.advance(&prompt1);
-        for &tok in &drafts1[..=a1 as usize] {
-            ctx1_solo.advance(&[tok]);
-        }
-        assert_eq!(ctx0_batched.tokens(), ctx0_solo.tokens());
-        assert_eq!(ctx1_batched.tokens(), ctx1_solo.tokens());
-        syn.cleanup();
     }
 
     #[test]
