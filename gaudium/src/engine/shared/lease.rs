@@ -387,11 +387,11 @@ mod tests {
             .unwrap();
         std::thread::sleep(REREAD);
         assert!(lease.verify().is_err());
-        assert!(lease.last.lock().unwrap().is_none());
-        // A grant that has expired is refused without reading the file.
+        assert!(lease.reads.lock().unwrap().last.is_none());
+        // Expiry invalidates the cached grant before the next read.
         std::fs::write(&holder, format!("owner=one\npid=13\nlease_until={}\n", now + 600)).unwrap();
         lease.verify().unwrap();
-        *lease.last.lock().unwrap() = Some((Instant::now(), now - 1));
+        lease.reads.lock().unwrap().last = Some((Instant::now(), now - 1));
         std::fs::remove_file(&holder).unwrap();
         assert!(lease.verify().is_err());
         std::fs::remove_dir(&dir).unwrap();
