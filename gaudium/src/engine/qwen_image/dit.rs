@@ -558,7 +558,7 @@ fn cached_attention_and_seed() {
 fn reference_prefix_split_matches_joint_mask_exactly() {
     let mut x = vec![3.; D];
     assert_eq!(host_adaptive(&x, &vec![1.; D], &|| false).unwrap(), vec![0.; D]);
-    residual(&mut x, &vec![2.; D], Some(&vec![-0.5; D]));
+    residual(&mut x, &vec![2.; D], Some(&vec![-0.5; D])).unwrap();
     assert_eq!(x, vec![2.; D]);
     let pos = [[0; 3], [1; 3], [2; 3], [3; 3]];
     let eval = |range: std::ops::Range<usize>, ends: Option<&[usize]>, prefix: Option<&Kv>| {

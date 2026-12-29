@@ -1024,7 +1024,7 @@ mod tests {
         eprintln!("cos cos={:.6}", cos_of(&cos_w, &href_cos));
         let full_lens = vec![n];
         for (i, layer) in vision.layers.iter().enumerate() {
-            vision.layer(layer, &mut xr, n, if layer.full { &full_lens } else { &window_lens }, (&cos, &sin, &order), run);
+            vision.layer(layer, &mut xr, n, if layer.full { &full_lens } else { &window_lens }, (&cos, &sin, &order), run).unwrap();
             if [0usize, 1, 3].contains(&i) {
                 let href = read_npy_f32(&format!("{prefix}_layer{i}.npy"));
                 eprintln!("layer{i} cos={:.6}", cos_of(&xr, &href));
