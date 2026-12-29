@@ -15,6 +15,7 @@
 //! that lays caches out per lane allocates either kind from the same graph shapes.
 
 use super::*;
+use crate::graph::{DataType as SynDataType, GraphBuilder};
 use crate::core::kv_cache::{
     check_fp8_load, check_k8v4_load, check_table_heads, default_table_path, kv_dtype_name,
     select_scale_mode, uses_fp8_qk, Kv8Layer, Kv8Load, KvCalibration, KvDecode, KvScaleMode,
@@ -552,6 +553,7 @@ impl Qwen3Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+use crate::graph::{DataType as SynDataType, GraphBuilder};
     use crate::engine::qwen3::prefill::{build_attn_tile_graph, PrefillOpts, TileForm, KV8_TILE_MAX};
     use crate::verified::kv_tile_rows;
 

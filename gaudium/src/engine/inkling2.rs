@@ -60,6 +60,7 @@ use crate::live_report::LiveReporter;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::sampler::{sample_row, SampleParams};
 use crate::synapse::device::{HbmArena, HpuDevice, PinnedBuf};
+use crate::graph::GraphBuilder as NeutralGraph;
 use crate::synapse::ffi::{SynDataType, SynapseApi};
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch, TensorId};
 use crate::synapse::ops::u32_params;
@@ -659,7 +660,7 @@ fn f32_bits(v: f32) -> u32 {
 
 /// Attention projection `y {n, t} = W {k, n}^T . x {k, t}`: uses FP8 when enabled on the graph.
 fn ik_attn_linear_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -681,7 +682,7 @@ fn ik_attn_linear_as(
 
 /// Attention projection `y {n, t} = W {k, n}^T . x {k, t}`: uses FP8 when enabled on the graph.
 fn ik_attn_linear(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -694,7 +695,7 @@ fn ik_attn_linear(
 
 /// BF16 linear projection `y {n, t} = W {k, n}^T . x {k, t}`.
 fn ik_linear_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -715,7 +716,7 @@ fn ik_linear_as(
 
 /// BF16 linear projection `y {n, t} = W {k, n}^T . x {k, t}`.
 fn ik_linear(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -728,7 +729,7 @@ fn ik_linear(
 
 /// A second view of `x` with other dims (no data moves: a workspace tensor behind a reshape).
 fn ik_view(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     name: &str,
     dtype: SynDataType,
@@ -742,7 +743,7 @@ fn ik_view(
 /// Linear projection of BF16 rows with an f32 result `y {n, t}` (a batch of one on the matrix
 /// engine, whose batched product accumulates into f32). The weight tensor is `{k, n, 1}`.
 fn ik_linear_f32_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -765,7 +766,7 @@ fn ik_linear_f32_as(
 /// Linear projection of BF16 rows with an f32 result `y {n, t}` (a batch of one on the matrix
 /// engine, whose batched product accumulates into f32). The weight tensor is `{k, n, 1}`.
 fn ik_linear_f32(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -776,23 +777,31 @@ fn ik_linear_f32(
     ik_linear_f32_as(gb, x, w_name, k, n, t, y_name, true)
 }
 
-fn record_elfs(gb: &mut GraphBuilder, elf_hashes: &[(String, String)]) {
+fn record_elfs(gb: &mut NeutralGraph, elf_hashes: &[(String, String)]) {
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
 }
 
-fn ik_graph(name: String, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(name);
+fn ik_graph_ir(name: String, elf_hashes: &[(String, String)]) -> NeutralGraph {
+    let mut gb = NeutralGraph::new(name);
     record_elfs(&mut gb, elf_hashes);
     gb
 }
 
-fn ik_graph_for(d: &IkDims, name: String, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    let mut gb = ik_graph(name, elf_hashes);
+fn ik_graph_for_ir(d: &IkDims, name: String, elf_hashes: &[(String, String)]) -> NeutralGraph {
+    let mut gb = ik_graph_ir(name, elf_hashes);
     gb.set_fp8_weights(d.fp8);
     gb.set_noreuse(d.fp8);
     gb
+}
+
+fn ik_graph(name: String, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    ik_graph_ir(name, elf_hashes).into()
+}
+
+fn ik_graph_for(d: &IkDims, name: String, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    ik_graph_for_ir(d, name, elf_hashes).into()
 }
 
 /// Where one application's inputs and state come from.
@@ -820,7 +829,7 @@ struct IkIo<'a> {
 /// projected from the normalised pair `[h | m]` through the rank-`rank` bottleneck.
 #[allow(clippy::too_many_arguments)]
 fn append_ik_gate(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     io: &IkIo<'_>,
     which: &str,
@@ -871,7 +880,7 @@ fn ik_lane_pfx(lanes: usize, j: usize, apfx: &str) -> String {
 }
 
 /// The `own` rows of every lane of `x`, `width` values each.
-fn ik_lane_rows(gb: &mut GraphBuilder, x: TensorId, dt: SynDataType, width: u64, own: u64, lanes: usize, name: &str) -> Vec<TensorId> {
+fn ik_lane_rows(gb: &mut NeutralGraph, x: TensorId, dt: SynDataType, width: u64, own: u64, lanes: usize, name: &str) -> Vec<TensorId> {
     if lanes == 1 {
         return vec![x];
     }
@@ -881,12 +890,12 @@ fn ik_lane_rows(gb: &mut GraphBuilder, x: TensorId, dt: SynDataType, width: u64,
 }
 
 /// What a lane makes of rows that [`ik_lanes_joined`] puts together.
-fn ik_lane_part(gb: &mut GraphBuilder, lanes: usize, name: &str, dt: SynDataType, dims: &[u64]) -> TensorId {
+fn ik_lane_part(gb: &mut NeutralGraph, lanes: usize, name: &str, dt: SynDataType, dims: &[u64]) -> TensorId {
     if lanes == 1 { gb.add_persistent_tensor(name, dt, dims) } else { gb.add_intermediate(name, dt, dims) }
 }
 
 /// The lanes' rows behind one another as `name`, `rows` in all.
-fn ik_lanes_joined(gb: &mut GraphBuilder, parts: &[TensorId], dt: SynDataType, width: u64, rows: u64, name: &str) -> TensorId {
+fn ik_lanes_joined(gb: &mut NeutralGraph, parts: &[TensorId], dt: SynDataType, width: u64, rows: u64, name: &str) -> TensorId {
     if let [one] = parts {
         return *one;
     }
@@ -900,7 +909,7 @@ fn ik_lanes_joined(gb: &mut GraphBuilder, parts: &[TensorId], dt: SynDataType, w
 /// layer's weights.
 #[allow(clippy::too_many_arguments)]
 fn append_ik_attention(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     l: &str,
     a: &str,
@@ -926,7 +935,7 @@ fn append_ik_attention(
 // reads a score or probability of the other.
 #[allow(clippy::too_many_arguments)]
 fn append_ik_attention_halved(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     l: &str,
     a: &str,
@@ -963,7 +972,7 @@ fn append_ik_attention_halved(
 /// tile needs is named by the second prefix, what the parts have in turn and the caches by the first.
 #[allow(clippy::too_many_arguments)]
 fn append_ik_scores(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     l: &str,
     [a, own]: [&str; 2],
@@ -1111,7 +1120,7 @@ fn append_ik_scores(
 }
 
 /// The heads of the rows [`append_ik_scores`] left the sums and statistics of, over `nchx` pages.
-fn append_ik_combine(gb: &mut GraphBuilder, d: &IkDims, a: &str, [ao_part, stats]: [TensorId; 2], [qx, sink]: [TensorId; 2], core: TensorId, nchx: u64) {
+fn append_ik_combine(gb: &mut NeutralGraph, d: &IkDims, a: &str, [ao_part, stats]: [TensorId; 2], [qx, sink]: [TensorId; 2], core: TensorId, nchx: u64) {
     let mut comb_params = vec![nchx as u32, ik_gate_off(d.nh) as u32];
     comb_params.extend(d.sink_off.map(|o| o as u32));
     if d.kv_fp8 {
@@ -1136,7 +1145,7 @@ pub(crate) fn value_rows(kv: u64, queries: u64) -> Attend {
 /// The products `names[0]` of the probabilities `p` of `t` tokens, of `b` heads and pages, with such values
 /// `v`, into `names[1]`: a row of a shared product is as wide as its heads, and holds something in its own
 /// head's place alone.
-fn append_ik_values(gb: &mut GraphBuilder, of: Attend, names: [&str; 2], [p, v]: [TensorId; 2], t: u64, b: u64) -> Result<TensorId, String> {
+fn append_ik_values(gb: &mut NeutralGraph, of: Attend, names: [&str; 2], [p, v]: [TensorId; 2], t: u64, b: u64) -> Result<TensorId, String> {
     let rows = u32::try_from(t).map_err(|_| format!("{}: {t} rows", names[0]))?;
     let y = gb.add_persistent_tensor(names[1], SynDataType::Float, &[128 * of.joint(rows), of.heads.queries * t, b]);
     gb.add_node(IK_VALUES, names[0], &[p, v], &[y], &u32_params(&[rows]));
@@ -1156,7 +1165,7 @@ fn append_ik_values(gb: &mut GraphBuilder, of: Attend, names: [&str; 2], [p, v]:
 /// out = bf16(r + conv(experts(norm(h))))
 /// ```
 fn append_ik_app(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     io: &IkIo<'_>,
     kind: IkKind,
@@ -1486,7 +1495,7 @@ fn append_ik_app(
 /// The experts as one node: the pass of `direct_experts::pieces` over the layer's expanded banks.
 /// A step and a prompt tile of any width build the same one, so they compute the same bits.
 fn append_ik_pieced_experts(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     io: &IkIo<'_>,
     h2: TensorId,
@@ -1545,7 +1554,7 @@ const IK_BANK_SCALE: &str = "s";
 /// routing (zero for an unselected expert). The weights read are the ones the routed kernels read.
 #[allow(clippy::too_many_arguments)]
 fn append_ik_dense_experts(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     io: &IkIo<'_>,
     fmt: packer::IkExpertFmt,
@@ -1619,7 +1628,7 @@ impl IkDims {
 }
 
 /// Appends the normed embedding gather: `x0 = norm(table[id])`.
-fn append_ik_embed(gb: &mut GraphBuilder, d: &IkDims, ids: &[TensorId], t: u64) -> TensorId {
+fn append_ik_embed(gb: &mut NeutralGraph, d: &IkDims, ids: &[TensorId], t: u64) -> TensorId {
     let bf = SynDataType::Bf16;
     let table = gb.get_or_add_persistent_tensor("embed", bf, &[d.hid, d.vocab_in]);
     let w = gb.get_or_add_persistent_tensor("w_embed", bf, &[d.hid]);
@@ -1642,7 +1651,7 @@ fn append_ik_embed(gb: &mut GraphBuilder, d: &IkDims, ids: &[TensorId], t: u64) 
 
 /// Appends the final mix of the block states and the last layer's output, and the final norm.
 fn append_ik_final(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     states: [TensorId; 4],
     x: TensorId,
@@ -1675,7 +1684,7 @@ fn append_ik_final(
 /// Appends the readout: logits over the padded unembedding and the arg-max over the rows the
 /// model can emit. (The logit soft cap is monotonic: the greedy token needs no cap; a sampled
 /// request uses [`append_ik_head_samp`].)
-fn append_ik_head(gb: &mut GraphBuilder, d: &IkDims, h_final: TensorId, t: u64) -> (TensorId, TensorId) {
+fn append_ik_head(gb: &mut NeutralGraph, d: &IkDims, h_final: TensorId, t: u64) -> (TensorId, TensorId) {
     let logits = ik_linear(gb, h_final, "W_head", d.hid, d.vocab_pad, t, "logits");
     let tokens = gb.add_persistent_tensor("tokens", SynDataType::Int32, &[1, t]);
     gb.add_node(
@@ -1691,7 +1700,7 @@ fn append_ik_head(gb: &mut GraphBuilder, d: &IkDims, h_final: TensorId, t: u64) 
 /// On-card softcap + Gumbel-max readout: masks `[vocab_out..vocab_pad)` to `-MAX_BF16` and
 /// samples row `r` at sequence index `base[0] + off + r` (`role = 0`).
 fn append_ik_head_samp(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     d: &IkDims,
     h_final: TensorId,
     t: u64,
@@ -1721,6 +1730,17 @@ fn four(states: &[TensorId], fill: TensorId) -> [TensorId; 4] {
     out
 }
 
+/// Neutral fallible monolithic decode step builder (`crate::graph::GraphBuilder`).
+pub(crate) fn try_build_step_graph_ir(
+    d: &IkDims,
+    lmax: u64,
+    nch: u64,
+    t: u64,
+    elf_hashes: &[(String, String)],
+) -> Result<NeutralGraph, String> {
+    try_build_step_graph_inner(d, lmax, nch, t, elf_hashes, false, 1)
+}
+
 /// Fallible monolithic decode step builder (`try_*` avoids panicking on unvalidated dims).
 pub fn try_build_step_graph(
     d: &IkDims,
@@ -1729,13 +1749,13 @@ pub fn try_build_step_graph(
     t: u64,
     elf_hashes: &[(String, String)],
 ) -> Result<GraphBuilder, String> {
-    try_build_step_graph_inner(d, lmax, nch, t, elf_hashes, false, 1)
+    try_build_step_graph_ir(d, lmax, nch, t, elf_hashes).map(Into::into)
 }
 
 /// The step of `lanes` streams with `t` rows each. What a stream alone has is named with its place
 /// (`s0_A7_kring`, `s0_ids`, `s0_cursor`); the rows of the other tensors are the streams' behind one
 /// another. The nodes over them are those of one stream's step, so its rows get the same bits.
-pub(crate) fn try_build_lanes_step_graph(d: &IkDims, lmax: u64, nch: u64, t: u64, lanes: usize) -> Result<GraphBuilder, String> {
+pub(crate) fn try_build_lanes_step_graph(d: &IkDims, lmax: u64, nch: u64, t: u64, lanes: usize) -> Result<NeutralGraph, String> {
     try_build_step_graph_inner(d, lmax, nch, t, &[], false, lanes)
 }
 
@@ -1747,7 +1767,7 @@ pub fn try_build_step_graph_samp(
     t: u64,
     elf_hashes: &[(String, String)],
 ) -> Result<GraphBuilder, String> {
-    try_build_step_graph_inner(d, lmax, nch, t, elf_hashes, true, 1)
+    try_build_step_graph_inner(d, lmax, nch, t, elf_hashes, true, 1).map(Into::into)
 }
 
 /// Monolithic decode step `g_ik_step_T{t}_C{nch}`: embedding, every layer application, the final
@@ -1783,11 +1803,11 @@ fn try_build_step_graph_inner(
     elf_hashes: &[(String, String)],
     sampled: bool,
     lanes: usize,
-) -> Result<GraphBuilder, String> {
+) -> Result<NeutralGraph, String> {
     if lanes == 0 || (sampled && lanes > 1) {
         return Err("a step of no lanes, or one that samples for several".into());
     }
-    let mut gb = ik_graph_for(
+    let mut gb = ik_graph_for_ir(
         d,
         format!(
             "g_ik_{}{}{}_T{t}_C{nch}_A{}",
@@ -1863,26 +1883,31 @@ fn try_build_step_graph_inner(
     Ok(gb)
 }
 
-/// Prefill tile front end `g_ik_embed_T{t}`: `ids {t}` -> `x0 {hid, t}`.
-pub fn build_embed_graph(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    let mut gb = ik_graph(format!("g_ik_embed_T{t}"), elf_hashes);
+/// Neutral prefill tile front end `g_ik_embed_T{t}`: `ids {t}` -> `x0 {hid, t}`.
+pub(crate) fn build_embed_graph_ir(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> NeutralGraph {
+    let mut gb = ik_graph_ir(format!("g_ik_embed_T{t}"), elf_hashes);
     let ids = gb.add_persistent_tensor("ids", SynDataType::Int32, &[t]);
     let _ = append_ik_embed(&mut gb, d, &[ids], t);
     gb
 }
 
+/// Prefill tile front end `g_ik_embed_T{t}`: `ids {t}` -> `x0 {hid, t}`.
+pub fn build_embed_graph(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    build_embed_graph_ir(d, t, elf_hashes).into()
+}
+
 /// The first position of the second half of a prompt tile whose attention runs in halves.
 pub(crate) const SECOND_HALF: &str = "cursor_half";
 
-/// Fallible generic single-application prefill recipe builder (`try_*`).
-pub fn try_build_app_graph(
+/// Neutral fallible generic single-application prefill graph builder.
+pub(crate) fn try_build_app_graph_ir(
     d: &IkDims,
     kind: IkKind,
     t: u64,
     lmax: u64,
     nch: u64,
     elf_hashes: &[(String, String)],
-) -> Result<GraphBuilder, String> {
+) -> Result<NeutralGraph, String> {
     let mut name = if kind.sliding {
         format!("g_ik_{}_T{t}", kind.tag())
     } else {
@@ -1898,7 +1923,7 @@ pub fn try_build_app_graph(
     if d.kv_fp8 {
         name.push_str("_KV8");
     }
-    let mut gb = ik_graph_for(d, name, elf_hashes);
+    let mut gb = ik_graph_for_ir(d, name, elf_hashes);
     let bf = SynDataType::Bf16;
     let x_in = gb.add_persistent_tensor("x_in", bf, &[d.hid, t]);
     let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
@@ -1932,6 +1957,18 @@ pub fn try_build_app_graph(
     Ok(gb)
 }
 
+/// Fallible generic single-application prefill recipe builder (`try_*`).
+pub fn try_build_app_graph(
+    d: &IkDims,
+    kind: IkKind,
+    t: u64,
+    lmax: u64,
+    nch: u64,
+    elf_hashes: &[(String, String)],
+) -> Result<GraphBuilder, String> {
+    try_build_app_graph_ir(d, kind, t, lmax, nch, elf_hashes).map(Into::into)
+}
+
 /// Generic single-application prefill recipe of one kind: `g_ik_<kind>_T{t}[_C{nch}]`.
 /// Inputs under generic names: `x_in`, the block states `S0..S3`, for a kind with messages the
 /// sources `P0..P3`, `ph` and `ctl_msg`; the layer's weights `L_*`; the application's state and
@@ -1948,10 +1985,9 @@ pub fn build_app_graph(
         .expect("valid Inkling 2 application graph")
 }
 
-/// Final mix and norm over a prefill tile `g_ik_final_T{t}`: the block states `S0..S3` and the
-/// last layer's output `x_in` -> `h_final {hid, t}`.
-pub fn build_final_graph(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    let mut gb = ik_graph(format!("g_ik_final_T{t}"), elf_hashes);
+/// Neutral final mix and norm over a prefill tile `g_ik_final_T{t}`.
+pub(crate) fn build_final_graph_ir(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> NeutralGraph {
+    let mut gb = ik_graph_ir(format!("g_ik_final_T{t}"), elf_hashes);
     let bf = SynDataType::Bf16;
     let x_in = gb.add_persistent_tensor("x_in", bf, &[d.hid, t]);
     let mut states = [x_in; 4];
@@ -1962,12 +1998,23 @@ pub fn build_final_graph(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) ->
     gb
 }
 
-/// One-row readout `g_ik_head_T1`: `h_in {hid, 1}` (a final-norm row) -> `logits`, `tokens`.
-pub fn build_head_graph(d: &IkDims, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    let mut gb = ik_graph("g_ik_head_T1".into(), elf_hashes);
+/// Final mix and norm over a prefill tile `g_ik_final_T{t}`: the block states `S0..S3` and the
+/// last layer's output `x_in` -> `h_final {hid, t}`.
+pub fn build_final_graph(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    build_final_graph_ir(d, t, elf_hashes).into()
+}
+
+/// Neutral one-row readout `g_ik_head_T1`: `h_in {hid, 1}` -> `logits`, `tokens`.
+pub(crate) fn build_head_graph_ir(d: &IkDims, elf_hashes: &[(String, String)]) -> NeutralGraph {
+    let mut gb = ik_graph_ir("g_ik_head_T1".into(), elf_hashes);
     let h_in = gb.add_persistent_tensor("h_in", SynDataType::Bf16, &[d.hid, 1]);
     let _ = append_ik_head(&mut gb, d, h_in, 1);
     gb
+}
+
+/// One-row readout `g_ik_head_T1`: `h_in {hid, 1}` (a final-norm row) -> `logits`, `tokens`.
+pub fn build_head_graph(d: &IkDims, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    build_head_graph_ir(d, elf_hashes).into()
 }
 
 /// One-row sampled readout `g_ik_shead_T1`: applies logit softcap and samples at `samp_pos0[0]`.
@@ -6528,7 +6575,7 @@ impl Inkling2Engine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// The count `prefill_begin` starts from is the number of tiles the prefill runs, so the last
@@ -6620,7 +6667,7 @@ mod tests {
         }
     }
 
-    pub(super) fn mini() -> ModelSpec {
+    pub(in crate::engine) fn mini() -> ModelSpec {
         ModelSpec::from_config_json(&mini_config()).unwrap()
     }
 
