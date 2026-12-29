@@ -327,6 +327,7 @@ pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
         samples: true,
         multi_lane_width: Some(DIRECT_LANE_WIDTH),
         fixed_widths: &[],
+        beside_widths: None,
     };
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
