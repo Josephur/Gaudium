@@ -980,11 +980,11 @@ pub(super) fn engine_config_of(
     (qcfg, drafter_dir)
 }
 
-/// The start's check of every served model's context (`engine::launch_check`), with the engine
-/// configuration a load of the model takes ([`engine_config_of`]): a context the engine's
-/// kernels do not reach, or whose smallest device-memory plan is larger than the card's whole
-/// user HBM (`card_hbm`, `None` when no card is visible), is refused with the numbers. So is a
-/// Direct model whose plan is larger than a load may use. The server starts without the refused
+/// The start's check of every served model. A Direct model whose plan is larger than a load may use
+/// of the card's whole user HBM (`card_hbm`, `None` when no card is visible) is refused with the
+/// numbers. A model without a Direct route is checked from its checkpoint and options alone
+/// (`engine::launch_check`), with the configuration a load of it takes ([`engine_config_of`]):
+/// a context the kernels do not reach is refused. The server starts without the refused
 /// models and says why; it does not start when no model is left. A graph model whose configuration
 /// cannot be planned here is left to its load, which reports it.
 // TODO(rusty-bends-overhaul): the start fails only when every model is refused.

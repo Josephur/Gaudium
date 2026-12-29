@@ -277,16 +277,8 @@ impl AppState {
                 let is_q4_dflash = m.spec.family == ModelFamily::Qwen4Moe && kind == "dflash2";
                 let is_q4_mtp = m.spec.family == ModelFamily::Qwen4Moe && kind == "mtp";
                 let direct = self.is_direct(idx);
-                if is_q4_dflash && direct {
-                    ks = vec![7, 3, 1];
-                } else if is_q4_dflash {
+                if is_q4_dflash {
                     ks = crate::engine::qwen4::Q4_DEFAULT_WIDTHS.to_vec();
-                    crate::engine::qwen4::fit_wave_defaults(
-                        &mut ks,
-                        m.lanes,
-                        fp8_moe_experts,
-                        crate::mme::start::started().is_some_and(|s| s.buckets_requested),
-                    );
                 } else if is_q4_mtp {
                     ks = crate::engine::qwen4::Q4_MTP_DEFAULT_WIDTHS.to_vec();
                 } else if direct && m.card_lanes() > 1 && m.spec.family == ModelFamily::Qwen35Dense {

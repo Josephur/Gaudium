@@ -1421,14 +1421,14 @@ pub enum LaunchCheck {
     Refused(String),
 }
 
-/// Checks, without the card and without compiling, that a load of `cfg` is not already known
-/// to fail on its context: the context is one the engine's kernels reach, and the smallest
-/// device-memory plan a load can come to fits `card_hbm_bytes`, the card's whole user HBM
-/// (`None` when no card is visible). `Ok(None)`: the model family has no such check and reports
-/// at load. `Err`: the configuration could not be planned; the load reports that.
+/// Checks, from the checkpoint and the options alone, that a load of `cfg` is not already known to
+/// fail: a Qwen4 context is one its kernels reach, and a Qwen3 checkpoint asked to draft with its
+/// own head has one. No check here sizes a load. The Direct owner of a model plans its memory
+/// against the card, so `_card_hbm_bytes` rules nothing out. `Ok(None)`: the model family has no
+/// such check and reports at load. `Err`: the configuration could not be read; the load reports that.
 pub fn launch_check(
     cfg: &EngineConfig,
-    card_hbm_bytes: Option<u64>,
+    _card_hbm_bytes: Option<u64>,
 ) -> Result<Option<LaunchCheck>, String> {
     if crate::gguf::looks_like_gguf(&cfg.model_dir) {
         return Ok(None);
@@ -1439,7 +1439,7 @@ pub fn launch_check(
         {
             Ok(qwen3::spec::mtp::check_checkpoint(&cfg.model_dir).err().map(LaunchCheck::Refused))
         }
-        ModelFamily::Qwen4Moe => qwen4::Qwen4Engine::launch_check(cfg, card_hbm_bytes).map(Some),
+        ModelFamily::Qwen4Moe => qwen4::Qwen4Engine::launch_check(cfg).map(Some),
         _ => Ok(None),
     }
 }

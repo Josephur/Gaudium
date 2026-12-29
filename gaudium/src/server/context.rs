@@ -143,8 +143,8 @@ pub(super) fn check_draft_k(cfg: &ServerConfig) -> Result<(), String> {
 
 /// What a passed check knows of the load.
 struct Checked {
-    /// The device memory of the load was planned in full. A graph engine plans it only while it loads,
-    /// so there a passed check does not promise that the size fits.
+    /// The device memory of the load was planned in full, which the Direct owner of an alias does.
+    /// Without one a passed check does not promise that the size fits.
     planned: bool,
     images_left_out: Option<String>,
 }
