@@ -590,10 +590,15 @@ impl LaneReuse {
     }
 
     /// Where a prompt read up to row `done` stops when it is cancelled: at the next row that can be a
-    /// kept position, or, where the rows are all there is, at once.
-    // TODO(rusty-bends-overhaul): less than one kept position's rows are read after a cancel.
-    pub(super) fn stop(&self, done: usize) -> usize {
-        if self.kept.state > 0 { done.next_multiple_of(self.kept.tile as usize) } else { done }
+    /// kept position, or, where the rows are all there is or the request keeps nothing, at once.
+    // TODO(rusty-bends-overhaul): less than one kept position's rows are read after a cancel, and a
+    // request that keeps nothing reads none.
+    pub(super) fn stop(&self, lane: usize, done: usize) -> usize {
+        if self.kept.state > 0 && self.tables.get(lane).is_some_and(PrefixCache::may_keep) {
+            done.next_multiple_of(self.kept.tile as usize)
+        } else {
+            done
+        }
     }
 
     /// The first row behind those lane `lane` keeps.

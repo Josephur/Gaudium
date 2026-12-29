@@ -4141,12 +4141,17 @@ mod prompt_tests {
     fn compact_serial_paired_and_paged_lanes_capture_and_reuse_exact_prefixes() -> Result<()> {
         use super::super::engine::Proposals;
         use crate::engine::lane_reuse::{Kept, LaneReuse};
-        use crate::engine::qwen3::prefix_cache::Reuse;
+        use crate::engine::qwen3::prefix_cache::{pixel_digest, ImageId, Reuse};
         use crate::model_spec::ModelSpec;
         use crate::verified::KvDtype;
 
         fn tokens(len: usize, salt: i32) -> Vec<i32> {
             (0..len as i32).map(|i| i * 13 + salt + 1).collect()
+        }
+
+        fn image_mark(start: u64, len: u64, rows: u64, cols: u64, seed: u16) -> ImageId {
+            let px: Vec<u16> = (0..64u16).map(|i| i.wrapping_mul(17).wrapping_add(seed)).collect();
+            ImageId { start, len, rows, cols, pixels: pixel_digest(&px, (rows as usize, cols as usize)) }
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -4156,18 +4161,19 @@ mod prompt_tests {
             reuse: &mut LaneReuse,
             lane: usize,
             prompt: &[i32],
+            marks: &[ImageId],
             kind: Reuse,
             stride: Stride,
-            image_range: Option<std::ops::Range<usize>>,
         ) -> (usize, Vec<usize>, Vec<PlannedTile>) {
-            let start = reuse.begin(lane, prompt, &[], kind).unwrap();
+            let start = reuse.begin(lane, prompt, marks, kind).unwrap();
             let mut pos = start.rows;
             let mut odd = false;
             let mut captures = Vec::new();
             let mut steps = Vec::new();
             let boundary = super::super::reuse::kept_rows(layout.tall());
             let has_image = |at: usize| {
-                image_range.as_ref().is_some_and(|r| r.start < at.saturating_add(2 * ROWS) && at < r.end)
+                let end = at.saturating_add(2 * ROWS) as u64;
+                marks.iter().any(|im| im.len > 0 && im.start < end && (at as u64) < im.start + im.len)
             };
             while pos < prompt.len() {
                 let plan = plan_read_tile(layout, tiling, pos, prompt.len(), odd, stride, has_image);
@@ -4204,26 +4210,31 @@ mod prompt_tests {
         let mut reuse = LaneReuse::new(2, Kept::of(super::super::reuse::kept_rows(moe_4k.tall()) as u64, 3, 1 << 20, u64::from(MAX))).unwrap();
 
         let chat = tokens(2093, 0);
-        let (reused, caps, steps) = run_lane(&moe_4k, moe_tiling, &mut reuse, 0, &chat, Reuse::Keep, Stride::Free, None);
+        // Fresh-lane bypass (`cache_prompt=false`): 0 reused and 0 disposable captures.
+        let (reused_fresh_bypass, caps_fresh_bypass, _) =
+            run_lane(&moe_4k, moe_tiling, &mut reuse, 0, &chat, &[], Reuse::Not, Stride::Free);
+        assert_eq!((reused_fresh_bypass, caps_fresh_bypass.len()), (0, 0));
+
+        let (reused, caps, steps) = run_lane(&moe_4k, moe_tiling, &mut reuse, 0, &chat, &[], Reuse::Keep, Stride::Free);
         assert_eq!(reused, 0);
         assert!(steps.iter().all(|s| !matches!(s.next, NextTile::Pair(_))), "routed MoE must never run paired T256");
         assert!(caps.contains(&2048) && caps.len() == 3, "expected 3 kept slots including 2048, got {caps:?}");
         // Warm identical chat on same lane and across lanes: exact 2,048-token hit, 1 tail tile.
-        let (reused, _, tail) = run_lane(&moe_4k, moe_tiling, &mut reuse, 0, &chat, Reuse::Keep, Stride::Free, None);
+        let (reused, _, tail) = run_lane(&moe_4k, moe_tiling, &mut reuse, 0, &chat, &[], Reuse::Keep, Stride::Free);
         assert_eq!(reused, 2048);
         assert_eq!(tail.len(), 1);
         assert_eq!((tail[0].next, tail[0].end, tail[0].filled, tail[0].whole), (NextTile::One(64, 45), 2093, 2112, false));
-        let (reused_other, _, _) = run_lane(&moe_4k, moe_tiling, &mut reuse, 1, &chat, Reuse::Keep, Stride::Free, None);
+        let (reused_other, _, _) = run_lane(&moe_4k, moe_tiling, &mut reuse, 1, &chat, &[], Reuse::Keep, Stride::Free);
         assert_eq!(reused_other, 2048);
-        // Bypass (`cache_prompt=false`): cold read, 0 reused.
-        let (reused_bypass, _, _) = run_lane(&moe_4k, moe_tiling, &mut reuse, 0, &chat, Reuse::Not, Stride::Free, None);
-        assert_eq!(reused_bypass, 0);
+        // Warm-lane bypass (`cache_prompt=false`): cold read, 0 reused, 0 captures, existing slots kept.
+        let (reused_bypass, caps_bypass, _) = run_lane(&moe_4k, moe_tiling, &mut reuse, 0, &chat, &[], Reuse::Not, Stride::Free);
+        assert_eq!((reused_bypass, caps_bypass.len()), (0, 0));
 
         // Completion prompt (1,280 tokens): captures 512 and 1,024; warm repeat reuses 1,024.
         let comp = tokens(1280, 100);
-        let (reused, caps, _) = run_lane(&moe_4k, moe_tiling, &mut reuse, 0, &comp, Reuse::Keep, Stride::Free, None);
+        let (reused, caps, _) = run_lane(&moe_4k, moe_tiling, &mut reuse, 0, &comp, &[], Reuse::Keep, Stride::Free);
         assert_eq!((reused, caps), (0, vec![512, 1024]));
-        let (reused, _, tail) = run_lane(&moe_4k, moe_tiling, &mut reuse, 0, &comp, Reuse::Keep, Stride::Free, None);
+        let (reused, _, tail) = run_lane(&moe_4k, moe_tiling, &mut reuse, 0, &comp, &[], Reuse::Keep, Stride::Free);
         assert_eq!(reused, 1024);
         assert_eq!(tail.len(), 1);
         assert_eq!((tail[0].next, tail[0].end, tail[0].odd, tail[0].whole), (NextTile::One(256, 256), 1280, true, false));
@@ -4232,64 +4243,62 @@ mod prompt_tests {
         for (len, expect_reuse) in [(512usize, 0usize), (1024, 512), (4096, 3584)] {
             let mut r = LaneReuse::new(2, Kept::of(512, 3, 1 << 20, 4096)).unwrap();
             let p = tokens(len, len as i32);
-            let (cold, _, _) = run_lane(&moe_4k, moe_tiling, &mut r, 0, &p, Reuse::Keep, Stride::Free, None);
-            let (warm, _, _) = run_lane(&moe_4k, moe_tiling, &mut r, 0, &p, Reuse::Keep, Stride::Free, None);
+            let (cold, _, _) = run_lane(&moe_4k, moe_tiling, &mut r, 0, &p, &[], Reuse::Keep, Stride::Free);
+            let (warm, _, _) = run_lane(&moe_4k, moe_tiling, &mut r, 0, &p, &[], Reuse::Keep, Stride::Free);
             assert_eq!((cold, warm), (0, expect_reuse), "exact multiple len={len}");
         }
 
-        // Prefill cancellation: wrong bank (256) refuses keep; aligned bank-0 stops (512 planned,
-        // 1,024 unplanned via keep_stop) keep exact positions.
+        // Routed MoE with image marks at 600..700: identical image hits 1,024; pixel or grid change
+        // stops reuse before the image at 512.
         let mut r = LaneReuse::new(2, Kept::of(512, 3, 1 << 20, 4096)).unwrap();
-        let start = r.begin(0, &chat, &[], Reuse::Keep).unwrap();
-        assert_eq!(start.rows, 0);
-        let first = plan_read_tile(&moe_4k, moe_tiling, 0, chat.len(), false, Stride::Free, |_| false);
-        assert_eq!((first.end, first.odd, first.whole), (256, true, false));
-        assert_eq!(r.read(0, 0, first.end, first.whole), None);
-        assert_eq!(r.end(0, first.end, true, first.whole), None, "wrong-bank cancel must not keep");
-        assert_eq!(r.expected(0, &chat, &[], true), 0);
+        let img_prompt = tokens(1280, 77);
+        let img_late_a = [image_mark(600, 100, 10, 10, 1)];
+        let img_late_px = [image_mark(600, 100, 10, 10, 2)];
+        let img_late_grid = [ImageId { rows: 5, cols: 20, ..img_late_a[0] }];
+        let (_, caps, _) = run_lane(&moe_4k, moe_tiling, &mut r, 0, &img_prompt, &img_late_a, Reuse::Keep, Stride::Free);
+        assert_eq!(caps, vec![512, 1024]);
+        assert_eq!(run_lane(&moe_4k, moe_tiling, &mut r, 0, &img_prompt, &img_late_a, Reuse::Keep, Stride::Free).0, 1024);
+        assert_eq!(run_lane(&moe_4k, moe_tiling, &mut r, 0, &img_prompt, &img_late_px, Reuse::Keep, Stride::Free).0, 512);
+        assert_eq!(run_lane(&moe_4k, moe_tiling, &mut r, 0, &img_prompt, &img_late_grid, Reuse::Keep, Stride::Free).0, 512);
 
-        let _ = r.begin(0, &chat, &[], Reuse::Keep).unwrap();
-        let (mut pos, mut odd, mut kept_512, mut kept_1024) = (0usize, false, false, false);
-        while pos < 1024 {
-            let step = plan_read_tile(&moe_4k, moe_tiling, pos, chat.len(), odd, Stride::Free, |_| false);
-            if r.read(0, pos, step.end, step.whole).is_some() {
-                if step.end == 512 { kept_512 = true; }
-                if step.end == 1024 { kept_1024 = true; }
-            }
-            pos = step.end;
-            odd = step.odd;
-            if pos == 1024 {
-                assert_eq!((step.odd, step.whole), (false, true));
-                if r.end(0, pos, true, step.whole).is_some() {
-                    kept_1024 = true;
-                }
-            }
-        }
-        assert!(kept_512 && kept_1024, "expected bank-0 stops at 512 and 1,024 to be kept");
-        assert_eq!(r.expected(0, &chat, &[], true), 1024);
-
-        // 2. Dense paired compact 4,096: text pairs, image-blocked block falls back to serial and still captures.
+        // 2. Dense paired compact 4,096: text pairs, image-blocked block falls back to serial and still captures,
+        // and real image marks refuse reuse past pixel or grid changes.
         let dense_4k = Proposals::Plain.layout_observed(&tests::model(false).0, u64::from(MAX), false, false, false, None)?.1;
         assert!(!dense_4k.long() && dense_4k.pairs());
         let dense_tiling = make_tiling(&dense_4k, true, false);
         let mut r = LaneReuse::new(2, Kept::of(512, 3, 1 << 20, 4096)).unwrap();
-        let (cold, caps, steps) = run_lane(&dense_4k, dense_tiling, &mut r, 0, &chat, Reuse::Keep, Stride::Free, None);
+        let (cold, caps, steps) = run_lane(&dense_4k, dense_tiling, &mut r, 0, &chat, &[], Reuse::Keep, Stride::Free);
         assert_eq!(cold, 0);
         assert!(steps.iter().any(|s| matches!(s.next, NextTile::Pair(512))));
         assert!(caps.contains(&2048));
-        let (warm, _, _) = run_lane(&dense_4k, dense_tiling, &mut r, 0, &chat, Reuse::Keep, Stride::Free, None);
+        let (warm, _, _) = run_lane(&dense_4k, dense_tiling, &mut r, 0, &chat, &[], Reuse::Keep, Stride::Free);
         assert_eq!(warm, 2048);
 
         // Image at rows 100..200 disables pairing for 0..512 only; 512 is still captured, 512..1024 pairs.
+        // Changing pixels or grid at 100..200 must drop reuse to 0 (cannot reuse 512 or 1,024).
+        let img_a = [image_mark(100, 100, 10, 10, 1)];
+        let img_px = [image_mark(100, 100, 10, 10, 2)];
+        let img_grid = [ImageId { rows: 5, cols: 20, ..img_a[0] }];
         let mut r = LaneReuse::new(2, Kept::of(512, 3, 1 << 20, 4096)).unwrap();
-        let img_prompt = tokens(1280, 77);
-        let (_, caps, steps) = run_lane(&dense_4k, dense_tiling, &mut r, 0, &img_prompt, Reuse::Keep, Stride::Free, Some(100..200));
+        let (_, caps, steps) = run_lane(&dense_4k, dense_tiling, &mut r, 0, &img_prompt, &img_a, Reuse::Keep, Stride::Free);
         assert_eq!(caps, vec![512, 1024]);
         assert_eq!(steps[0].next, NextTile::One(256, 256));
         assert_eq!(steps[1].next, NextTile::One(256, 256));
         assert_eq!(steps[2].next, NextTile::Pair(512));
-        let (warm, _, _) = run_lane(&dense_4k, dense_tiling, &mut r, 0, &img_prompt, Reuse::Keep, Stride::Free, Some(100..200));
-        assert_eq!(warm, 1024);
+        assert_eq!(run_lane(&dense_4k, dense_tiling, &mut r, 0, &img_prompt, &img_a, Reuse::Keep, Stride::Free).0, 1024);
+        assert_eq!(run_lane(&dense_4k, dense_tiling, &mut r, 0, &img_prompt, &img_px, Reuse::Keep, Stride::Free).0, 0);
+        assert_eq!(run_lane(&dense_4k, dense_tiling, &mut r, 0, &img_prompt, &img_grid, Reuse::Keep, Stride::Free).0, 0);
+
+        // Image at rows 600..700: 0..512 pairs, 512..1024 falls back to serial; pixel/grid change reuses 512 only.
+        let mut r = LaneReuse::new(2, Kept::of(512, 3, 1 << 20, 4096)).unwrap();
+        let (_, caps, steps) = run_lane(&dense_4k, dense_tiling, &mut r, 0, &img_prompt, &img_late_a, Reuse::Keep, Stride::Free);
+        assert_eq!(caps, vec![512, 1024]);
+        assert_eq!(steps[0].next, NextTile::Pair(512));
+        assert_eq!(steps[1].next, NextTile::One(256, 256));
+        assert_eq!(steps[2].next, NextTile::One(256, 256));
+        assert_eq!(run_lane(&dense_4k, dense_tiling, &mut r, 0, &img_prompt, &img_late_a, Reuse::Keep, Stride::Free).0, 1024);
+        assert_eq!(run_lane(&dense_4k, dense_tiling, &mut r, 0, &img_prompt, &img_late_px, Reuse::Keep, Stride::Free).0, 512);
+        assert_eq!(run_lane(&dense_4k, dense_tiling, &mut r, 0, &img_prompt, &img_late_grid, Reuse::Keep, Stride::Free).0, 512);
 
         // 3. Paged 8,192 and LONG plans: non-tall (512) and tall (1,024), serial/paired/halved strides.
         let moe_8k_256 = Proposals::Plain.layout_observed(&tests::model_35b(false), 8192, false, false, false, None)?.1;
@@ -4310,14 +4319,260 @@ mod prompt_tests {
             let tiling = make_tiling(l, early, tall_paired);
             for stride in [Stride::Free, Stride::Tile, Stride::Half] {
                 let mut r = LaneReuse::new(2, Kept::of(boundary as u64, 3, 1 << 20, 8192)).unwrap();
-                let (cold, caps, _) = run_lane(l, tiling, &mut r, 0, &chat, Reuse::Keep, stride, None);
+                let (cold, caps, _) = run_lane(l, tiling, &mut r, 0, &chat, &[], Reuse::Keep, stride);
                 assert_eq!(cold, 0, "{tag} {stride:?}");
                 assert!(caps.iter().all(|c| c.is_multiple_of(boundary)), "{tag} {stride:?}: {caps:?}");
                 assert!(caps.contains(&2048), "{tag} {stride:?}: expected 2048 in {caps:?}");
-                let (warm, _, _) = run_lane(l, tiling, &mut r, 0, &chat, Reuse::Keep, stride, None);
+                let (warm, _, _) = run_lane(l, tiling, &mut r, 0, &chat, &[], Reuse::Keep, stride);
                 assert_eq!(warm, 2048, "{tag} {stride:?}");
             }
         }
+        Ok(())
+    }
+
+    /// Drives the production [`crate::engine::direct_lanes::LaneLoop`] with a compact serial routed-MoE
+    /// layout to exercise:
+    /// 1. Fresh-lane and warm-lane `cache_prompt=false` bypass producing zero `keep()` copies on both
+    ///    completion and cancellation (without extra post-cancel tiles), while keeping `Reuse::Ahead`.
+    /// 2. Production cancellation advancing from 256 to 512 before stopping and capturing 512.
+    /// 3. Unplanned stop capture at 1,024 succeeding when staging owns the cancelled lane and being
+    ///    refused when another lane evicted staging before the cancel.
+    #[test]
+    fn lane_loop_serial_cancel_staging_ownership_and_fresh_bypass() -> Result<()> {
+        use super::super::engine::Proposals;
+        use crate::engine::{
+            direct_batch_pick::HostRows,
+            direct_batch_worker::BatchLaneAdmit,
+            direct_lanes::{LaneEngine, LaneLoop},
+            lane_reuse::Kept,
+            GenParams,
+        };
+
+        struct SerialMock {
+            layout: Layout,
+            tiling: Tiling,
+            lanes: usize,
+            odd: Vec<bool>,
+            whole: Vec<bool>,
+            staged: Option<(usize, usize)>,
+            tiles_run: usize,
+            keep_calls: Vec<usize>,
+            resumes: Vec<(usize, usize, usize)>,
+        }
+
+        impl SerialMock {
+            fn new(layout: Layout, lanes: usize) -> Self {
+                let tiling = Tiling {
+                    rows: layout.prompt_rows,
+                    early: true,
+                    tall: false,
+                    recurs: layout.geom.recurs(),
+                    pairs: layout.pairs(),
+                };
+                Self {
+                    layout,
+                    tiling,
+                    lanes,
+                    odd: vec![false; lanes],
+                    whole: vec![false; lanes],
+                    staged: None,
+                    tiles_run: 0,
+                    keep_calls: Vec::new(),
+                    resumes: Vec::new(),
+                }
+            }
+        }
+
+        impl LaneEngine for SerialMock {
+            fn lanes(&self) -> usize { self.lanes }
+            fn max_ctx(&self) -> usize { self.layout.context() as usize }
+            fn eos_ids(&self) -> &[u32] { &[] }
+            fn method(&self) -> &'static str { "mock-serial" }
+            fn vocab(&self) -> [usize; 2] { [self.layout.vocab() as usize; 2] }
+            fn tile_rows(&self) -> Option<usize> { Some(self.layout.prompt_rows as usize) }
+            fn tiled_rows(&self, len: usize) -> usize { len }
+
+            fn lane_starts(&mut self, lane: usize, _request: &mut crate::engine::direct_batch_pick::Lane<u32>) -> Result<()> {
+                self.odd[lane] = false;
+                self.whole[lane] = false;
+                Ok(())
+            }
+
+            fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, stride: Stride, _keep: Option<usize>) -> Result<usize> {
+                let plan = plan_read_tile(&self.layout, self.tiling, base, prompt.len(), self.odd[lane], stride, |_| false);
+                assert!(!matches!(plan.next, NextTile::Pair(_)));
+                self.odd[lane] = plan.odd;
+                self.whole[lane] = plan.whole;
+                self.staged = Some((lane, plan.end));
+                self.tiles_run += 1;
+                Ok(plan.end)
+            }
+
+            fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()> {
+                assert_eq!(self.staged, Some((lane, rows)));
+                self.staged = None;
+                Ok(())
+            }
+
+            fn prompt_dropped(&mut self, lane: usize) {
+                if self.staged.is_some_and(|(l, _)| l == lane) {
+                    self.staged = None;
+                }
+            }
+
+            fn kept(&self) -> Option<Kept> {
+                Some(Kept::of(super::super::reuse::kept_rows(self.layout.tall()) as u64, 3, 1 << 20, self.layout.context()))
+            }
+
+            fn resume(&mut self, lane: usize, from: usize, rows: usize, _slot: usize) -> Result<()> {
+                self.odd[lane] = false;
+                self.whole[lane] = false;
+                self.staged = Some((lane, rows));
+                self.resumes.push((lane, from, rows));
+                Ok(())
+            }
+
+            fn state_is_whole(&self, lane: usize) -> bool { self.whole[lane] }
+
+            fn keep(&mut self, slot: usize) -> Result<()> {
+                self.keep_calls.push(slot);
+                Ok(())
+            }
+
+            fn prompt_stopped(&mut self, lane: usize) -> Result<bool> {
+                let owned = self.staged.is_some_and(|(l, _)| l == lane);
+                if owned {
+                    self.staged = None;
+                }
+                Ok(owned)
+            }
+
+            fn step_parked(&mut self, _tok_ids: &[u32], _cursors: &[i32], _parked: &[u32], _need_logits: bool) -> Result<()> {
+                Ok(())
+            }
+
+            fn argmax_batch(&mut self) -> Result<Vec<u32>> { Ok(vec![1; self.lanes]) }
+            fn logit_rows(&mut self) -> Result<Vec<u8>> { Ok(Vec::new()) }
+            fn lane_admitted(&mut self, _lane: usize, _prompt_len: usize) {}
+            fn lane_drafted(&mut self, _drafts: usize) {}
+            fn lane_advanced(&mut self, _lane: usize, _pos: usize, _elapsed: Duration) {}
+            fn lane_retired(&mut self, _lane: usize) {}
+            fn lanes_stepped(&mut self) {}
+            fn lanes_cleared(&mut self) {}
+        }
+
+        let make_env = || -> Result<(SerialMock, LaneLoop)> {
+            let layout = Proposals::Plain.layout_observed(&tests::model_35b(false), u64::from(MAX), false, false, false, None)?.1;
+            let eng = SerialMock::new(layout, 2);
+            let lanes = LaneLoop::new(&eng);
+            Ok((eng, lanes))
+        };
+        let admit = |lane: usize, prompt: &[i32], cache_prompt: bool, read_ahead: bool| BatchLaneAdmit {
+            lane,
+            prompt: prompt.to_vec(),
+            params: GenParams { max_new: 1, cache_prompt, read_ahead, ..Default::default() },
+        };
+        let run_to_done = |lanes: &mut LaneLoop, eng: &mut SerialMock, req: BatchLaneAdmit| -> u64 {
+            let lane = req.lane;
+            let mut r = lanes.step(eng, vec![req], &[], HostRows::default()).unwrap();
+            for _ in 0..64 {
+                if let Some((_, rep)) = r.dones.into_iter().find(|(l, _)| *l == lane) {
+                    return rep.reused_tokens;
+                }
+                r = lanes.step(eng, vec![], &[], HostRows::default()).unwrap();
+            }
+            panic!("lane {lane} did not finish within 64 steps");
+        };
+
+        let chat: Vec<i32> = (0..2093).map(|i| i * 13 + 1).collect();
+        let comp: Vec<i32> = (0..1280).map(|i| i * 13 + 101).collect();
+
+        // 1. Fresh-table bypass (`cache_prompt=false`): 0 captures on completion and on cancel.
+        let (mut eng, mut lanes) = make_env()?;
+        assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, false, false)), 0);
+        assert!(eng.keep_calls.is_empty(), "fresh bypass completion must make 0 keep copies");
+
+        assert_eq!(run_to_done(&mut lanes, &mut eng, admit(1, &comp, false, false)), 0);
+        assert!(eng.keep_calls.is_empty(), "fresh bypass completion (1,280) must make 0 keep copies");
+
+        // Fresh-table bypass cancelled at 256 (unaligned) and at 512 (aligned bank 0 with staging):
+        // zero extra post-cancel tiles and zero keep copies.
+        let before_tiles = eng.tiles_run;
+        let r = lanes.step(&mut eng, vec![admit(0, &chat, false, false)], &[], HostRows::default())?;
+        assert_eq!(r.read, Some((0, [256, 0])));
+        assert_eq!(eng.tiles_run, before_tiles + 1);
+        let r = lanes.step(&mut eng, vec![], &[0], HostRows::default())?;
+        assert_eq!(r.dones.len(), 1);
+        assert_eq!(eng.tiles_run, before_tiles + 1, "bypass cancel at 256 must not read an extra tile to 512");
+        assert!(eng.keep_calls.is_empty(), "bypass cancel at 256 must make 0 keep copies");
+
+        let _ = lanes.step(&mut eng, vec![admit(0, &chat, false, false)], &[], HostRows::default())?; // 0..256
+        let r = lanes.step(&mut eng, vec![], &[], HostRows::default())?; // 256..512
+        assert_eq!(r.read, Some((0, [512, 0])));
+        assert_eq!(eng.staged, Some((0, 512)));
+        let r = lanes.step(&mut eng, vec![], &[0], HostRows::default())?;
+        assert_eq!(r.dones.len(), 1);
+        assert!(eng.keep_calls.is_empty(), "bypass cancel at aligned bank-0 512 must make 0 keep copies");
+
+        // Warm lane + bypass (same and longer): 0 extra captures and existing 2,048 reuse survives.
+        assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, false)), 0);
+        assert_eq!(eng.keep_calls.len(), 3);
+        let kept_before = eng.keep_calls.len();
+        assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, false, false)), 0);
+        let longer = [&chat[..], &(0..500).map(|i| 80_000 + i).collect::<Vec<_>>()[..]].concat();
+        assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &longer, false, false)), 0);
+        assert_eq!(eng.keep_calls.len(), kept_before, "warm bypass must make 0 keep copies");
+        assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, false)), 2048);
+
+        // Reuse::Ahead still captures on fresh lane and enables warm hit.
+        let (mut eng, mut lanes) = make_env()?;
+        assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, true)), 0);
+        assert_eq!(eng.keep_calls.len(), 3, "Reuse::Ahead must keep scheduled captures");
+        assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, false)), 2048);
+
+        // 2. Production cancel at 256 advances to 512 before stopping and captures 512.
+        let (mut eng, mut lanes) = make_env()?;
+        let r = lanes.step(&mut eng, vec![admit(0, &chat, true, false)], &[], HostRows::default())?;
+        assert_eq!(r.read, Some((0, [256, 0])));
+        assert_eq!((eng.tiles_run, eng.keep_calls.len()), (1, 0));
+        let r = lanes.step(&mut eng, vec![], &[0], HostRows::default())?;
+        assert_eq!(r.dones.len(), 1);
+        assert_eq!(eng.tiles_run, 2, "cancel at 256 must advance one tile to 512");
+        assert_eq!(eng.keep_calls.len(), 1, "cancel advancing to 512 must capture slot at 512");
+        assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, false)), 512);
+
+        // 3a. Unplanned boundary 1,024 cancelled WITH staging ownership -> captured via keep_stop.
+        let (mut eng, mut lanes) = make_env()?;
+        let _ = lanes.step(&mut eng, vec![admit(0, &chat, true, false)], &[], HostRows::default())?; // 0..256
+        let _ = lanes.step(&mut eng, vec![], &[], HostRows::default())?; // 256..512 (planned capture)
+        let r = lanes.step(&mut eng, vec![], &[], HostRows::default())?; // 512..768
+        assert_eq!(r.read, Some((0, [768, 0])));
+        assert_eq!((eng.staged, eng.keep_calls.len()), (Some((0, 768)), 1));
+        let r = lanes.step(&mut eng, vec![], &[0], HostRows::default())?; // advances 768..1024 + keep_stop
+        assert_eq!(r.dones.len(), 1);
+        assert_eq!(eng.keep_calls.len(), 2, "staging-owned cancel at unplanned 1,024 must keep_stop");
+        assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, false)), 1024);
+
+        // 3b. Unplanned boundary 1,024 cancelled WITHOUT staging ownership (lane 1 took staging) ->
+        // prompt_stopped returns false, no unplanned keep_stop copy, next request resumes at 512.
+        let (mut eng, mut lanes) = make_env()?;
+        let _ = lanes.step(&mut eng, vec![admit(0, &chat, true, false)], &[], HostRows::default())?; // 0..256
+        let _ = lanes.step(&mut eng, vec![], &[], HostRows::default())?; // 256..512 (planned capture)
+        let _ = lanes.step(&mut eng, vec![], &[], HostRows::default())?; // 512..768
+        let r = lanes.step(&mut eng, vec![], &[], HostRows::default())?; // 768..1024 (unplanned)
+        assert_eq!(r.read, Some((0, [1024, 0])));
+        assert_eq!((eng.staged, eng.keep_calls.len()), (Some((0, 1024)), 1));
+        // Admit lane 1 with shorter prompt (400 < 2,093 - 1,024) so shortest-remaining-first
+        // gives lane 1 the next prefill turn and takes staging away from lane 0.
+        let short: Vec<i32> = (0..400).map(|i| i * 13 + 301).collect();
+        let r = lanes.step(&mut eng, vec![admit(1, &short, true, false)], &[], HostRows::default())?;
+        assert_eq!(r.read, Some((1, [256, 0])), "lane 1 must take staging before lane 0 is cancelled");
+        assert_eq!(eng.staged, Some((1, 256)));
+        let r = lanes.step(&mut eng, vec![], &[0], HostRows::default())?;
+        assert!(r.dones.iter().any(|(l, rep)| *l == 0 && rep.stopped_by_cancel));
+        assert_eq!(eng.keep_calls.len(), 1, "cancel without staging ownership must refuse unplanned stop capture");
+        // Verify lane 0 resumes at 512 (not 1,024).
+        assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, false)), 512);
         Ok(())
     }
 

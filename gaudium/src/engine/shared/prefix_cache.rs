@@ -319,6 +319,8 @@ pub struct PrefixCache {
     asked: u64,
     /// The running request reads ahead.
     ahead: bool,
+    /// The running request bypassed reuse (`Reuse::Not`) and schedules no new captures.
+    bypass: bool,
     /// Rows from here on were left by a request that ended before anyone had seen scores behind them
     /// ([`Self::unscored`]): a value among them may not be finite.
     scored: u64,
@@ -421,6 +423,7 @@ impl PrefixCache {
             open: 0,
             asked: u64::MAX,
             ahead: false,
+            bypass: false,
             scored: u64::MAX,
             vouched: 0,
             doubt: false,
@@ -525,6 +528,7 @@ impl PrefixCache {
         self.open = 0;
         self.asked = u64::MAX;
         self.ahead = false;
+        self.bypass = false;
         self.scored = u64::MAX;
         self.vouched = 0;
         self.ring_from = 0;
@@ -619,11 +623,12 @@ impl PrefixCache {
         restored: Option<(u64, u64)>,
     ) -> Plan {
         let reuse = reuse.into();
-        let (wanted, ahead) = (reuse.wanted(), reuse == Reuse::Ahead);
+        let (wanted, ahead, bypass) = (reuse.wanted(), reuse == Reuse::Ahead, reuse == Reuse::Not);
         if reuse == Reuse::Asked {
             self.drop_ahead();
         }
         self.ahead = ahead;
+        self.bypass = bypass;
         self.seq += 1;
         // (the counters are those of requests)
         self.stats.requests += u64::from(!ahead);
@@ -669,55 +674,60 @@ impl PrefixCache {
         // the verified order picks
         // TODO(rusty-bends-overhaul): A T=1 K=0 snapshot may retain through
         // row P-2. Strict prefix matching still leaves the final row to run.
-        let anchor = if self.one_row_tail {
-            p.saturating_sub(1)
-        } else {
-            pc_anchor_tiles(p, tile)
-        };
-        let mut keep: Vec<(u64, u64)> = (0..self.slots.len() as u64)
-            .map(|rank| (pc_ladder_tiles(anchor, rank), rank))
-            .take_while(|&(k, _)| pc_capture_ok(k, resume_tiles, p, tile))
-            .map(|(k, rank)| (wide_position(k, anchor, self.wide), rank))
-            .collect();
-        // TODO(rusty-bends-overhaul): the position at an image's end is a table position no row of
-        // the text behind the image lies below, and it never takes the slot of the position
-        // nearest the prompt's end.
-        if let Some(im) = images.last().filter(|_| self.behind_images) {
-            keep.insert(keep.len().min(1), (im.start.saturating_add(im.len) / tile, 0));
-        }
-        // TODO(rusty-bends-overhaul): the row the user named is a table position of a prompt that goes
-        // past it, and is given a slot first.
-        if self.keep_at >= tile && p > self.keep_at {
-            keep.insert(0, (self.keep_at / tile, 0));
-        }
+        // TODO(rusty-bends-overhaul): a `Reuse::Not` (`cache_prompt: false`) request schedules no
+        // new captures and writes no stop slot; existing retained slots within `self.open` stay
+        // intact.
         let mut captures: Vec<(u64, usize)> = Vec::new();
-        for (k, rank) in keep {
-            if captures.iter().any(|&(t, _)| t == k) {
-                continue;
-            }
-            // a position that is still held needs no second slot
-            if let Some(s) = self
-                .slots
-                .iter_mut()
-                .find(|s| pc_readable(s.state) && pc_slot_tiles(s.state) == k)
-            {
-                s.seq = self.seq;
-                s.rank = s.rank.min(rank);
-                continue;
-            }
-            // (the position at an image's end, or one moved down, may lie before the resume point
-            // or be row 0)
-            if !pc_capture_ok(k, resume_tiles, p, tile) {
-                continue;
-            }
-            // the tile that writes position k is tile k - 1; the resume slot is read by tile
-            // `resume_tiles`
-            let same_tile = k == resume_tiles + 1;
-            let Some(i) = self.begin_keep(k, rank, resume_slot, same_tile) else {
-                // nothing this request keeps from here on is worth more than what is held
-                break;
+        if !bypass {
+            let anchor = if self.one_row_tail {
+                p.saturating_sub(1)
+            } else {
+                pc_anchor_tiles(p, tile)
             };
-            captures.push((k, i));
+            let mut keep: Vec<(u64, u64)> = (0..self.slots.len() as u64)
+                .map(|rank| (pc_ladder_tiles(anchor, rank), rank))
+                .take_while(|&(k, _)| pc_capture_ok(k, resume_tiles, p, tile))
+                .map(|(k, rank)| (wide_position(k, anchor, self.wide), rank))
+                .collect();
+            // TODO(rusty-bends-overhaul): the position at an image's end is a table position no row of
+            // the text behind the image lies below, and it never takes the slot of the position
+            // nearest the prompt's end.
+            if let Some(im) = images.last().filter(|_| self.behind_images) {
+                keep.insert(keep.len().min(1), (im.start.saturating_add(im.len) / tile, 0));
+            }
+            // TODO(rusty-bends-overhaul): the row the user named is a table position of a prompt that goes
+            // past it, and is given a slot first.
+            if self.keep_at >= tile && p > self.keep_at {
+                keep.insert(0, (self.keep_at / tile, 0));
+            }
+            for (k, rank) in keep {
+                if captures.iter().any(|&(t, _)| t == k) {
+                    continue;
+                }
+                // a position that is still held needs no second slot
+                if let Some(s) = self
+                    .slots
+                    .iter_mut()
+                    .find(|s| pc_readable(s.state) && pc_slot_tiles(s.state) == k)
+                {
+                    s.seq = self.seq;
+                    s.rank = s.rank.min(rank);
+                    continue;
+                }
+                // (the position at an image's end, or one moved down, may lie before the resume point
+                // or be row 0)
+                if !pc_capture_ok(k, resume_tiles, p, tile) {
+                    continue;
+                }
+                // the tile that writes position k is tile k - 1; the resume slot is read by tile
+                // `resume_tiles`
+                let same_tile = k == resume_tiles + 1;
+                let Some(i) = self.begin_keep(k, rank, resume_slot, same_tile) else {
+                    // nothing this request keeps from here on is worth more than what is held
+                    break;
+                };
+                captures.push((k, i));
+            }
         }
 
         // a position that was resumed from counts as used now (after the choice above, which
@@ -822,7 +832,7 @@ impl PrefixCache {
     // is never resumed at, because a resume position is a slot's.
     pub fn keep_stop(&mut self, prompt: &[i32], images: &[ImageId]) -> Option<usize> {
         let rows = self.held.len() as u64;
-        if !self.supported || rows == 0 || !rows.is_multiple_of(self.tile) {
+        if !self.supported || self.bypass || rows == 0 || !rows.is_multiple_of(self.tile) {
             return None;
         }
         self.extend_held(prompt, images, rows + 1);
@@ -934,6 +944,7 @@ impl PrefixCache {
         if !self.supported {
             return;
         }
+        self.bypass = false;
         if !ok {
             self.clear();
             return;
@@ -1062,6 +1073,11 @@ impl PrefixCache {
     /// The request planned last reads ahead ([`Reuse::Ahead`]).
     pub fn reads_ahead(&self) -> bool {
         self.ahead
+    }
+
+    /// Whether the running request may capture new positions (`false` for [`Reuse::Not`]).
+    pub fn may_keep(&self) -> bool {
+        self.supported && !self.bypass
     }
 
     /// Kept positions as `(whole tiles, slot)`, ascending.

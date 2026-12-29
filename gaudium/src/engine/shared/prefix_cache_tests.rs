@@ -672,3 +672,71 @@ fn today_s_tuning_values() {
     assert_eq!(crate::verified::pc_ring_after(100, 512, 9500, 8960), 540);
     assert_eq!(crate::verified::pc_ring_after(100, 512, 9500, 0), 100);
 }
+
+#[test]
+fn bypass_requests_schedule_no_captures_or_stop_slots_while_ahead_and_afresh_keep() {
+    let chat = prompt(2093, 1);
+    let comp = prompt(1280, 2);
+
+    // Fresh table + Reuse::Not: zero captures on completion and zero stop captures on cancel.
+    for p in [&chat, &comp] {
+        let mut c = cache(3);
+        let plan = c.plan(p, &[], Reuse::Not, false);
+        assert_eq!(plan.resume, 0);
+        assert!(plan.captures.is_empty(), "fresh bypass must schedule no disposable captures");
+        assert!(!c.may_keep());
+        c.tiles_done(p, &[], p.len() as u64 / T);
+        c.prefill_end(p, &[], p.len() as u64);
+        c.request_end(true, p.len() as u64);
+        assert!(c.held_boundaries().is_empty());
+        assert!(c.may_keep());
+
+        // Cancel on an aligned boundary: keep_stop must return None for Reuse::Not.
+        let plan = c.plan(p, &[], Reuse::Not, false);
+        assert!(plan.captures.is_empty());
+        c.tiles_done(p, &[], 1);
+        c.prefill_end(p, &[], T);
+        assert_eq!(c.keep_stop(p, &[]), None, "bypass cancel must not allocate a stop slot");
+        c.request_end(true, T);
+        assert!(c.held_boundaries().is_empty());
+    }
+
+    // Warm table + Reuse::Not: no new captures, no stop slots, and existing retained slots stay intact.
+    let mut c = cache(3);
+    run(&mut c, &chat, &[], true);
+    let held = c.held_boundaries();
+    assert_eq!(held, vec![512, 1536, 2048]);
+    let same_bypass = run(&mut c, &chat, &[], false);
+    assert_eq!((same_bypass.resume, same_bypass.captures.len()), (0, 0));
+    assert_eq!(c.held_boundaries(), held);
+
+    let longer = [&chat[..], &prompt(1500, 9)[..]].concat();
+    let longer_bypass = run(&mut c, &longer, &[], false);
+    assert_eq!((longer_bypass.resume, longer_bypass.captures.len()), (0, 0));
+    assert_eq!(c.held_boundaries(), held, "bypass extending past held prompt must not evict existing slots");
+
+    let other = prompt(2093, 99);
+    let other_bypass = c.plan(&other, &[], Reuse::Not, false);
+    assert_eq!((other_bypass.resume, other_bypass.captures.len()), (0, 0));
+    c.tiles_done(&other, &[], 1);
+    c.prefill_end(&other, &[], T);
+    assert_eq!(c.keep_stop(&other, &[]), None);
+    c.request_end(true, T);
+    assert!(c.held_boundaries().is_empty());
+
+    // Reuse::Ahead and Reuse::Afresh retain capture and keep_stop semantics unchanged.
+    for reuse in [Reuse::Ahead, Reuse::Afresh] {
+        let mut c = cache(3);
+        let plan = c.plan(&chat, &[], reuse, false);
+        assert_eq!(plan.resume, 0);
+        assert!(c.may_keep());
+        assert_eq!(plan.captures.len(), 3, "{reuse:?} must still schedule captures");
+        // Unplanned boundary 2 * T (1,024) on cancel still allocates a stop slot.
+        c.tiles_done(&chat, &[], 2);
+        c.prefill_end(&chat, &[], 2 * T);
+        assert!(c.keep_stop(&chat, &[]).is_some(), "{reuse:?} must keep unplanned stop boundary");
+        c.tiles_done(&chat, &[], 2);
+        c.request_end(true, 2 * T);
+        assert!(c.held_boundaries().contains(&(2 * T)));
+    }
+}
