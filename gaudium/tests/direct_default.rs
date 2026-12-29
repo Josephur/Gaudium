@@ -23,13 +23,27 @@ impl Checkpoint {
         Self(dir)
     }
 
-    fn reject(&self, args: &[&str], env: &[(&str, &str)]) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
-            .env_remove("GAUDIUM_H6")
+    /// Build a subprocess command isolated from host device/control-node discovery and
+    /// inherited serving environment variables using a nonexistent fixture path.
+    fn isolated_command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+        cmd.env_remove("GAUDIUM_H6")
             .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
             .env_remove("GAUDIUM_QUEUE_CONFIG")
+            .env_remove("GAUDIUM_MODEL_REGISTRY")
+            .env_remove("GAUDIUM_CARDS")
+            .env_remove("IG_PCI")
+            .env_remove("GAUDIUM_CARD_LAUNCH")
+            .env_remove("GAUDI_CARD_ACCEL_INDEX")
+            .env("GAUDIUM_CARD_CONTROL", self.0.join("missing-card-control"))
+            .env("GAUDIUM_KERNELS", self.0.join("missing-kernels"));
+        cmd
+    }
+
+    fn reject(&self, args: &[&str], env: &[(&str, &str)]) -> String {
+        let out = self
+            .isolated_command()
             .env("GAUDIUM_MODEL", &self.0)
-            .env("GAUDIUM_KERNELS", self.0.join("missing-kernels"))
             .envs(env.iter().copied())
             .args(args)
             .output()
@@ -323,12 +337,9 @@ fn serve_registry_only_startup_routes_persisted_aliases_through_direct() {
     std::fs::write(q3.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
 
     let reject_no_cli_model = |args: &[&str], env: &[(&str, &str)]| -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
-            .env_remove("GAUDIUM_H6")
+        let out = c
+            .isolated_command()
             .env_remove("GAUDIUM_MODEL")
-            .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
-            .env_remove("GAUDIUM_QUEUE_CONFIG")
-            .env("GAUDIUM_KERNELS", c.0.join("missing-kernels"))
             .env("GAUDIUM_MODEL_REGISTRY", &reg)
             .envs(env.iter().copied())
             .args(args)
@@ -491,12 +502,9 @@ fn serve_image_only_cli_startup_evaluates_registry_and_binds_direct_text_aliases
     std::fs::write(q3.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
 
     let reject_img_cli = |args: &[&str], env: &[(&str, &str)]| -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
-            .env_remove("GAUDIUM_H6")
+        let out = c
+            .isolated_command()
             .env_remove("GAUDIUM_MODEL")
-            .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
-            .env_remove("GAUDIUM_QUEUE_CONFIG")
-            .env("GAUDIUM_KERNELS", c.0.join("missing-kernels"))
             .env("GAUDIUM_MODEL_REGISTRY", &reg)
             .envs(env.iter().copied())
             .args(args)
@@ -560,4 +568,44 @@ fn serve_image_only_cli_startup_evaluates_registry_and_binds_direct_text_aliases
         &[],
     );
     assert!(bad_ctx.contains("multiple of 4096"), "{bad_ctx}");
+
+    // 4. Managed image-only startup with an empty pending registry must not probe HBM
+    // (even on a multi-control-node host without GAUDIUM_CARD_CONTROL) and must not
+    // promote `pending` -> `active` when `images::serve` fails before binding its listener.
+    let prior_active = "# prior accepted registry sentinel\n";
+    std::fs::write(reg.join("active"), prior_active).unwrap();
+    std::fs::write(&pending, "").unwrap();
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = occupied.local_addr().unwrap().port().to_string();
+    let out = c
+        .isolated_command()
+        .env_remove("GAUDIUM_MODEL")
+        .env_remove("GAUDIUM_CARD_CONTROL")
+        .env_remove("GAUDIUM_KERNELS")
+        .env("GAUDIUM_MODEL_REGISTRY", &reg)
+        .args([
+            "--serve",
+            "--lazy",
+            "--model",
+            &img_arg,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port,
+        ])
+        .output()
+        .unwrap();
+    drop(occupied);
+    assert!(!out.status.success());
+    let img_err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        !img_err.contains("GAUDIUM_CARD_CONTROL") && !img_err.contains("this machine has"),
+        "empty managed image-only startup must not probe HBM: {img_err}"
+    );
+    assert!(!pending.exists() && reg.join("trial").exists());
+    assert_eq!(
+        std::fs::read_to_string(reg.join("active")).unwrap(),
+        prior_active,
+        "failed image fallback must not promote pending trial to active"
+    );
 }

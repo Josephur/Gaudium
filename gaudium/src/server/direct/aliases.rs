@@ -1057,7 +1057,7 @@ impl Selection {
         crate::nic::options::planned_apart(|| {
             let mut check = cfg.clone();
             crate::nic::options::set_several_models(super::super::serves_several_models(&check));
-            match plan_as_set_with(self, &mut check, id, capacity, lanes_ready)
+            match plan_with(self, &mut check, id, capacity, lanes_ready)
                 .ok_or_else(|| format!("missing Direct owner for alias '{id}'"))?
             {
                 Ok(_) => {}
@@ -1071,6 +1071,10 @@ impl Selection {
                     if !crate::engine::first_scales::needed(&engine) {
                         return Err(why);
                     }
+                    // First-load FP8 skips scale-dependent format resolution, but must still
+                    // pass firmware lane and staged profile preflight before publishing `pending`.
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    preflight_alias_firmware(&check, self, id, dir, lanes_ready)?;
                 }
                 Err(refused) => return Err(refused.text()),
             }
@@ -1178,23 +1182,80 @@ pub(in crate::server) fn load_as_run(cfg: &ServerConfig, id: &str) -> Option<Res
 // TODO(rusty-bends-overhaul): a load that passes without a kept file is not refused because of that file, unless
 // the file fits it: then a start plans it with the file too.
 pub(in crate::server) fn plan(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<Plan, Refusal>> {
+    let sel = selection_snapshot()?;
+    plan_with(&sel, cfg, id, capacity, None)
+}
+
+fn plan_with(
+    sel: &Selection,
+    cfg: &mut ServerConfig,
+    id: &str,
+    capacity: Option<u64>,
+    lanes_ready: Option<&dyn Fn() -> Result<(), String>>,
+) -> Option<Result<Plan, Refusal>> {
     let mut without = super::super::fusion::selected(cfg, id).then(|| cfg.clone());
-    let refused = match plan_as_set(cfg, id, capacity)? {
+    let refused = match plan_as_set_with(sel, cfg, id, capacity, lanes_ready)? {
         Ok(plan) => return Some(Ok(plan)),
         Err(refused) => refused,
     };
-    match without.as_mut().map(super::super::fusion::leave_out_misfit) {
+    let left_out = {
+        let _scope = scope_selection(sel);
+        without.as_mut().map(super::super::fusion::leave_out_misfit)
+    };
+    match left_out {
         Some(Ok(Some(_))) => {
             *cfg = without?;
-            plan_as_set(cfg, id, capacity)
+            plan_as_set_with(sel, cfg, id, capacity, lanes_ready)
         }
         _ => Some(Err(refused)),
     }
 }
 
-fn plan_as_set(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<Plan, Refusal>> {
-    let sel = selection_snapshot()?;
-    plan_as_set_with(&sel, cfg, id, capacity, None)
+/// Shared firmware lane and staged NIC profile preflight for one Direct alias, used before
+/// first-load FP8 registration acceptance and before automatic FP8 calibration at startup.
+// TODO(rusty-bends-overhaul): no first-load FP8 alias publishes `pending` or triggers
+// automatic calibration without first passing Qwen4 lane firmware and staged profile preflight.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn preflight_alias_firmware(
+    cfg: &ServerConfig,
+    sel: &Selection,
+    id: &str,
+    dir: &std::path::Path,
+    lanes_ready: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<(), String> {
+    let Some(ready) = lanes_ready else {
+        return Ok(());
+    };
+    let Some(one) = owner_of(sel, id) else {
+        return Ok(());
+    };
+    let par = cfg
+        .per_model
+        .iter()
+        .find(|(k, _)| k == id)
+        .and_then(|(_, o)| o.parallel)
+        .unwrap_or(cfg.parallel);
+    if let Some(q3) = &one[0] {
+        if let Some(p) = nic_profile_of(cfg, id, q3.profile.clone()) {
+            let routed = crate::engine::model_spec(dir)?.is_moe();
+            crate::engine::qwen4::direct::worker::preflight_dspine(&q3.h6, &p, routed)?;
+        }
+    } else if let Some(q4) = &one[1] {
+        if let Some(ref p) = q4.profile {
+            crate::engine::qwen4::direct::worker::preflight(&q4.h6, p)?;
+        } else if par > 1 {
+            ready().map_err(|e| format!("Direct alias {id}: {e}"))?;
+        }
+    } else if let Some(mg) = &one[2] {
+        if let Some(ref p) = mg.profile {
+            crate::engine::insight::direct::stock::preflight(p)?;
+        }
+    } else if let Some(g4) = &one[3] {
+        if let Some(ref p) = g4.profile {
+            crate::engine::insight::direct::stock::preflight(p)?;
+        }
+    }
+    Ok(())
 }
 
 fn plan_as_set_with(
@@ -1978,7 +2039,6 @@ fn run_routed_server_inner(
             if !cfg.models.is_empty()
                 && cfg.models.iter().all(|m| m.dir.join("model_index.json").is_file())
             {
-                super::super::registry::commit()?;
                 return super::super::images::serve(cfg, flags);
             }
         }
@@ -2064,19 +2124,31 @@ fn run_routed_server_inner(
                 super::super::check_model_cards(&cfg, id, &spec)?;
             }
         }
+        let lanes_ready: &dyn Fn() -> Result<(), String> = &crate::engine::qwen4::direct::worker::preflight_lanes;
         // (before the first plan, which reads the tables; the mock engine has no card to measure on)
-        for family in owners.iter().flatten().filter(|_| cfg.mock_engine.is_none()) {
-            for id in family.ids {
-                let dir = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?.dir.clone();
-                let own = engine_config_of(&cfg, id, &dir, served_max_ctx(&cfg, id, &dir)).0;
-                crate::engine::first_scales::ensure(&own, &family.h6, cfg.card_queue.is_some()).map_err(|e| format!("Direct alias {id}: {e}"))?;
+        if cfg.mock_engine.is_none() {
+            let mut cal_targets = Vec::new();
+            for family in owners.iter().flatten() {
+                for id in family.ids {
+                    let dir = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?.dir.clone();
+                    let own = engine_config_of(&cfg, id, &dir, served_max_ctx(&cfg, id, &dir)).0;
+                    cal_targets.push((id.clone(), dir, family.h6.clone(), own));
+                }
+            }
+            if cal_targets.iter().any(|(_, _, _, own)| crate::engine::first_scales::needed(own)) {
+                for (id, dir, _, _) in &cal_targets {
+                    preflight_alias_firmware(&cfg, &selection, id, dir, Some(lanes_ready))?;
+                }
+            }
+            for (id, _, h6, own) in cal_targets {
+                crate::engine::first_scales::ensure(&own, &h6, cfg.card_queue.is_some())
+                    .map_err(|e| format!("Direct alias {id}: {e}"))?;
             }
         }
         super::super::fusion::settle(&mut cfg, managed)?;
         super::super::formats::note_served(&cfg);
         // (the mock engine plans as a card would and runs nothing, so it asks for no firmware)
         let (mock, capacity) = (cfg.mock_engine.is_some(), super::super::context::capacity(&cfg));
-        let lanes_ready: &dyn Fn() -> Result<(), String> = &crate::engine::qwen4::direct::worker::preflight_lanes;
         let routes = planned_routes(&mut cfg, owners, [reader, schedule], (!mock).then_some(lanes_ready), capacity.clone().ok().flatten())?;
         // (a wrong option is told first: it needs no card)
         capacity?;

@@ -111,7 +111,20 @@ fn multi_card_pci_hbm(cfg: &ServerConfig) -> Option<u64> {
 /// Runs the checks of a server start for model `id` as `cfg` has it. Gives why the model would be served
 /// without the images it has by default, if so.
 pub(super) fn check(cfg: &ServerConfig, id: &str) -> Result<Option<String>, String> {
-    check_on(cfg, id, capacity(cfg)?).map(|c| c.images_left_out)
+    check_with(cfg, id, capacity(cfg))
+}
+
+/// [`check`] with a pre-probed card HBM result so wrong options are reported before an
+/// ambiguous multi-card control-node error, while valid options still fail closed on it.
+pub(super) fn check_with(
+    cfg: &ServerConfig,
+    id: &str,
+    cap: Result<Option<u64>, String>,
+) -> Result<Option<String>, String> {
+    let checked = check_on(cfg, id, cap.clone().ok().flatten())?;
+    // (a wrong option is told first: it needs no card)
+    cap?;
+    Ok(checked.images_left_out)
 }
 
 /// Refuses a change that leaves the widths of `--draft-k` without a drafter. `cfg` is the whole configuration of the

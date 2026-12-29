@@ -943,12 +943,24 @@ mod direct_binding {
     }
 
     /// The real management registration handler (`registry::handle_in`) runs the firmware lane
-    /// preflight callback for multi-lane Qwen4 aliases and staged profile checks before writing
-    /// `pending` or `chosen`.
+    /// preflight callback for multi-lane Qwen4 aliases (including first-load FP8 without an
+    /// activation-scale table) and staged profile checks before writing `pending` or `chosen`.
     #[test]
     fn management_handler_runs_qwen4_lane_and_profile_preflight_before_writing_pending() {
-        let (root, reg, q3_dir, _mg_dir, q3_h6, common_h6, _) = direct_site("handler-preflight");
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (root, reg, q3_dir, mg_dir, q3_h6, common_h6, _) = direct_site("handler-preflight");
         let q4_dir = root.0.join("models/q4");
+        let q4_fp8_dir = root.0.join("models/q4-fp8-first");
+        crate::engine::qwen4::direct::fp8_request(&q4_fp8_dir);
+        let _ = fs::remove_file(q4_fp8_dir.join("act.txt"));
+        fs::copy(q4_dir.join("tokenizer.json"), q4_fp8_dir.join("tokenizer.json")).unwrap();
+        fs::copy(
+            q4_dir.join("model.safetensors"),
+            q4_fp8_dir.join("model.safetensors"),
+        )
+        .unwrap();
+
         let mut e = build_embed_harness(&[("first", false, None)], 65_536, 64, 1, Vec::new(), None);
         {
             let state = Arc::get_mut(&mut e.h.state).unwrap();
@@ -984,7 +996,8 @@ mod direct_binding {
         };
 
         // Case A: Multi-lane Qwen4 alias (`parallel: 2`, `profile: None`) with a failing
-        // offline firmware lane preflight callback must return 400 and leave `pending` absent.
+        // offline firmware lane preflight callback must run the callback, return 400 and leave
+        // `pending` absent.
         let ids = ["first".to_string()];
         let owners = [
             Some(DirectAliases { ids: &ids, h6: q3_h6.clone(), profile: None }),
@@ -1004,36 +1017,381 @@ mod direct_binding {
         .unwrap();
         let out = Arc::new(Mutex::new(Vec::new()));
         let mut conn = crate::server::conn::Conn::memory(Arc::clone(&out));
-        let failing_lanes = || Err("inherited firmware failed lane preflight".to_string());
+        let ran_bf16 = AtomicBool::new(false);
+        let failing_lanes = || {
+            ran_bf16.store(true, Ordering::SeqCst);
+            Err("inherited firmware failed lane preflight".to_string())
+        };
         crate::server::registry::handle_in(&e.h.state, &req, true, &mut conn, "register", &q4_req, &reg, &failing_lanes);
         let reply = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(ran_bf16.load(Ordering::SeqCst), "lane preflight callback must run");
         assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
         assert!(reply.contains("inherited firmware failed lane preflight"), "{reply}");
         assert!(!reg.join("pending").exists(), "failed preflight must not publish pending");
         assert!(!reg.join("chosen").exists(), "failed preflight must not publish chosen");
 
-        // Case B: Staged NIC profile check runs during registration preflight and blocks
-        // publishing `pending` when the staged profile directory is invalid.
+        // Case A2: First-load FP8 two-lane Qwen4 (no activation-scale table, no card queue)
+        // must STILL invoke the lane preflight callback and refuse publishing `pending`.
+        {
+            let state = Arc::get_mut(&mut e.h.state).unwrap();
+            state.cfg.card_queue = None;
+            state.cfg.per_model.push((
+                "q4-fp8-lanes".into(),
+                ModelRunOptions {
+                    precision: Some(crate::engine::fp8_graph::WeightPrecision::Fp8),
+                    ..Default::default()
+                },
+            ));
+        }
+        let q4_fp8_req = json::parse_json(&format!(
+            r#"{{"action":"register","id":"q4-fp8-lanes","path":"{}","draft":"","context":16384,"parallel":2}}"#,
+            q4_fp8_dir.display()
+        ))
+        .unwrap();
+        let out_fp8 = Arc::new(Mutex::new(Vec::new()));
+        let mut conn_fp8 = crate::server::conn::Conn::memory(Arc::clone(&out_fp8));
+        let ran_fp8 = AtomicBool::new(false);
+        let failing_fp8_lanes = || {
+            ran_fp8.store(true, Ordering::SeqCst);
+            Err("first-load fp8 firmware failed lane preflight".to_string())
+        };
+        crate::server::registry::handle_in(
+            &e.h.state,
+            &req,
+            true,
+            &mut conn_fp8,
+            "register",
+            &q4_fp8_req,
+            &reg,
+            &failing_fp8_lanes,
+        );
+        let reply_fp8 = String::from_utf8(out_fp8.lock().unwrap().clone()).unwrap();
+        assert!(
+            ran_fp8.load(Ordering::SeqCst),
+            "first-load FP8 registration must run Qwen4 lane preflight callback"
+        );
+        assert!(reply_fp8.starts_with("HTTP/1.1 400"), "{reply_fp8}");
+        assert!(
+            reply_fp8.contains("first-load fp8 firmware failed lane preflight"),
+            "{reply_fp8}"
+        );
+        assert!(!reg.join("pending").exists(), "first-load FP8 failing preflight must not publish pending");
+        assert!(!reg.join("chosen").exists(), "first-load FP8 failing preflight must not publish chosen");
+        {
+            let state = Arc::get_mut(&mut e.h.state).unwrap();
+            state.cfg.per_model.retain(|(k, _)| k != "q4-fp8-lanes");
+        }
+
+        // Case B: Staged NIC profile check runs during registration preflight and inspects the
+        // staged profile directory itself (using MuseGlimmer, whose `stock::preflight` checks
+        // `images/eng_gaudium_nic.bin` directly without an H6 short-circuit).
         let bad_profile = root.0.join("bad-stock-profile");
-        fs::create_dir_all(&bad_profile).unwrap();
-        let prof_owners = [
-            Some(DirectAliases { ids: &ids, h6: q3_h6, profile: Some(bad_profile) }),
-            None, None, None, None, None,
-        ];
-        let prof_sel = Selection::from_owners(&prof_owners, DirectDefaults::default(), None, None);
+        fs::create_dir_all(bad_profile.join("images")).unwrap();
+        fs::write(
+            bad_profile.join("images").join("eng_gaudium_nic.bin"),
+            b"short",
+        )
+        .unwrap();
+        let prof_sel = Selection::from_owners(
+            &owners,
+            DirectDefaults {
+                h6: Some(common_h6),
+                stock_nic: Some(bad_profile),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
         drop(_scoped);
         let _scoped2 = crate::server::direct::scope_selection(&prof_sel);
-        let q3_req = json::parse_json(&format!(
-            r#"{{"action":"register","id":"q3-bad-prof","path":"{}","draft":"","context":8192,"parallel":1}}"#,
-            q3_dir.display()
+        let mg_req = json::parse_json(&format!(
+            r#"{{"action":"register","id":"mg-bad-prof","path":"{}","draft":"","context":8192,"parallel":1}}"#,
+            mg_dir.display()
         ))
         .unwrap();
         let out2 = Arc::new(Mutex::new(Vec::new()));
         let mut conn2 = crate::server::conn::Conn::memory(Arc::clone(&out2));
         let ok_lanes = || Ok(());
-        crate::server::registry::handle_in(&e.h.state, &req, true, &mut conn2, "register", &q3_req, &reg, &ok_lanes);
+        crate::server::registry::handle_in(&e.h.state, &req, true, &mut conn2, "register", &mg_req, &reg, &ok_lanes);
         let reply2 = String::from_utf8(out2.lock().unwrap().clone()).unwrap();
         assert!(reply2.starts_with("HTTP/1.1 400"), "{reply2}");
+        assert!(
+            reply2.contains("wrong worker length"),
+            "expected staged profile worker check, got: {reply2}"
+        );
         assert!(!reg.join("pending").exists(), "failed profile preflight must not publish pending");
+    }
+
+    /// Saved context overrides must not make `--ghost-drafts` admission order-dependent when
+    /// another accepted alias fails Phase 2 and is removed, shrinking the server to one model.
+    #[test]
+    fn saved_context_overrides_do_not_make_ghost_draft_admission_order_dependent() {
+        use crate::server::registry::{publish, restore_from_with};
+
+        let (root, reg, _q3_dir, _mg_dir, _q3_h6, common_h6, mut cfg) = direct_site("ctx-order");
+        let nano_dir = root.0.join("models/nano");
+        write_nano_checkpoint(&nano_dir);
+
+        // Break MuseGlimmer geometry so its saved context and fallback both fail in Phase 2.
+        let stale_mg = root.0.join("models/stale-mg");
+        let orig_mg_cfg = crate::engine::muse_glimmer::tests::glimmer_15_config();
+        let bad_mg_cfg = orig_mg_cfg.replace(
+            r#""intermediate_size": 19968"#,
+            r#""intermediate_size": 16384"#,
+        );
+        assert_ne!(bad_mg_cfg, orig_mg_cfg);
+        write_checkpoint(&stale_mg, &bad_mg_cfg);
+
+        cfg.models.clear();
+        cfg.max_ctx = 65_536;
+        cfg.ghost_drafts = true;
+        cfg.per_model = vec![(
+            "nano".into(),
+            ModelRunOptions {
+                cards: Some("01:00.0".into()),
+                ..Default::default()
+            },
+        )];
+        let empty_owners: [Option<DirectAliases<'_>>; 6] = Default::default();
+        let defaults = DirectDefaults {
+            h6: Some(common_h6),
+            nemochonk_transport: Some(
+                crate::engine::nemochonk::cards::transport::TransportConfig::default(),
+            ),
+            ..Default::default()
+        };
+
+        let nano_add = add_line("nano", &nano_dir, 4096);
+        let stale_add = add_line("stale-mg", &stale_mg, 4096);
+        let nano_ctx = r#"{"id":"nano","context":8192}"#;
+        let stale_ctx = r#"{"id":"stale-mg","context":8192}"#;
+
+        for (label, content) in [
+            (
+                "nano-ctx-first",
+                format!("{nano_add}\n{stale_add}\n{nano_ctx}\n{stale_ctx}\n"),
+            ),
+            (
+                "stale-ctx-first",
+                format!("{nano_add}\n{stale_add}\n{stale_ctx}\n{nano_ctx}\n"),
+            ),
+        ] {
+            publish(&reg, "active", &content).unwrap();
+            let mut sel = Selection::from_owners(&empty_owners, defaults.clone(), None, None);
+            let mut restored = cfg.clone();
+            assert_eq!(
+                restore_from_with(&mut restored, &reg, Some(&mut sel)),
+                Ok(false),
+                "{label}"
+            );
+            assert!(
+                restored.models.is_empty(),
+                "{label}: singleton-refused nano must not escape restore: {:?}",
+                ids_of(&restored)
+            );
+            assert!(sel.owner_for("nano").is_none(), "{label}");
+            assert!(sel.owner_for("stale-mg").is_none(), "{label}");
+        }
+    }
+
+    /// A kept DFusion head (`Origin::Kept`) pointing at an accepted alias whose checkpoint
+    /// changed to a non-DFusion family (Gemma 4) must not drop the healthy alias, while a new
+    /// incompatible head (`Origin::New`) in `pending` must still fail the trial.
+    #[test]
+    fn kept_dfusion_head_does_not_drop_healthy_gemma_alias_while_new_head_refuses_trial() {
+        use crate::server::registry::{publish, restore_from_with};
+
+        let (root, reg, _q3_dir, _mg_dir, _q3_h6, common_h6, mut cfg) = direct_site("kept-head");
+        let gemma_dir = root.0.join("models/gemma");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+        let head_file = root.0.join("heads/keep.dfusion");
+        fs::create_dir_all(head_file.parent().unwrap()).unwrap();
+        fs::write(&head_file, b"head").unwrap();
+
+        cfg.models.clear();
+        cfg.per_model.clear();
+        cfg.max_ctx = 65_536;
+        let mut df_args = crate::dfusion::Arguments::default();
+        df_args
+            .set("--dfusion-file", head_file.to_str().unwrap().into())
+            .unwrap();
+        let mut df_opts = df_args.finish().unwrap().unwrap();
+        df_opts.origin = crate::dfusion::Origin::Kept;
+        cfg.dfusion = Some(df_opts);
+        let empty_owners: [Option<DirectAliases<'_>>; 6] = Default::default();
+        let defaults = DirectDefaults {
+            h6: Some(common_h6),
+            ..Default::default()
+        };
+
+        let gemma_add = add_line("gemma", &gemma_dir, 4096);
+        let head_line = r#"{"head":"keep.dfusion","id":"gemma"}"#;
+
+        // 1. Both registration and head are accepted (`active` -> `Origin::Kept`): healthy Gemma 4
+        // alias survives Phase 1 admission so managed startup's `fusion::settle` can leave the head out.
+        publish(&reg, "active", &format!("{gemma_add}\n{head_line}\n")).unwrap();
+        let mut sel = Selection::from_owners(&empty_owners, defaults.clone(), None, None);
+        let mut restored = cfg.clone();
+        assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut sel)), Ok(false));
+        assert_eq!(ids_of(&restored), ["gemma"]);
+        assert!(sel.owner_for("gemma").is_some());
+
+        // 2. A newly chosen incompatible head (`pending` -> `Origin::New`) still rejects the trial.
+        publish(&reg, "active", &format!("{gemma_add}\n")).unwrap();
+        publish(&reg, "pending", &format!("{gemma_add}\n{head_line}\n")).unwrap();
+        let mut trial_sel = Selection::from_owners(&empty_owners, defaults, None, None);
+        let err = restore_from_with(&mut cfg.clone(), &reg, Some(&mut trial_sel)).unwrap_err();
+        assert!(err.contains("Direct alias gemma"), "{err}");
+    }
+
+    /// On a multi-card host without `GAUDIUM_CARD_CONTROL`:
+    /// 1. Empty or skipped registries never probe card capacity prematurely.
+    /// 2. Wrong options (invalid context, 2-card embedding, bad card list) are reported first.
+    /// 3. Valid plans still fail closed with the ambiguous multi-card error in restore, live
+    ///    registration, and Phase 2 load checks.
+    #[test]
+    fn multi_card_ambiguous_control_reports_option_errors_first_and_rejects_valid_plans() {
+        use crate::server::registry::{add_with_capacity, publish, restore_from_with_capacity};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (root, reg, q3_dir, _mg_dir, _q3_h6, common_h6, mut base) = direct_site("multi-ctrl");
+        let emb_dir = root.0.join("models/q3-emb");
+        let emb_cfg = QWEN3_CFG
+            .replace("Qwen3ForCausalLM", "Qwen3VLForEmbedding")
+            .replace(r#""model_type": "qwen3""#, r#""model_type": "qwen3vl""#);
+        assert_ne!(emb_cfg, QWEN3_CFG);
+        write_checkpoint(&emb_dir, &emb_cfg);
+
+        let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
+        let probes = AtomicUsize::new(0);
+        let err_cap = |_cfg: &ServerConfig| -> Result<Option<u64>, String> {
+            probes.fetch_add(1, Ordering::Relaxed);
+            Err(ambiguous.into())
+        };
+
+        let empty_owners: [Option<DirectAliases<'_>>; 6] = Default::default();
+        base.models.clear();
+        base.per_model.clear();
+        base.max_ctx = 65_536;
+
+        // 1. Accepted entry skipped in Stage 1A (no H6) leaves no plain entries to admit,
+        // so restore must not probe card capacity and must succeed with empty models.
+        let valid_line = format!(
+            r#"{{"id":"reg-q3","path":"{}","draft":"","context":4096}}"#,
+            q3_dir.display()
+        );
+        publish(&reg, "active", &format!("{valid_line}\n")).unwrap();
+        let mut skipped_cfg = base.clone();
+        let mut skipped_sel =
+            Selection::from_owners(&empty_owners, DirectDefaults::default(), None, None);
+        assert_eq!(
+            restore_from_with_capacity(&mut skipped_cfg, &reg, Some(&mut skipped_sel), &err_cap),
+            Ok(false)
+        );
+        assert!(skipped_cfg.models.is_empty());
+        assert_eq!(probes.load(Ordering::Relaxed), 0, "skipped registry must not probe capacity");
+
+        // 2. Wrong context (2048) in pending trial is reported BEFORE ambiguous card control.
+        let defaults = DirectDefaults {
+            h6: Some(common_h6.clone()),
+            ..Default::default()
+        };
+        let bad_ctx_line = format!(
+            r#"{{"id":"reg-q3","path":"{}","draft":"","context":2048}}"#,
+            q3_dir.display()
+        );
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &format!("{bad_ctx_line}\n")).unwrap();
+        let mut sel = Selection::from_owners(&empty_owners, defaults.clone(), None, None);
+        let err = restore_from_with_capacity(&mut base.clone(), &reg, Some(&mut sel), &err_cap)
+            .unwrap_err();
+        assert!(err.contains("multiple of 4096"), "{err}");
+
+        // 3. Embedding alias under a two-card default is reported BEFORE ambiguous card control.
+        let emb_line = format!(
+            r#"{{"id":"emb-reg","path":"{}","draft":"","context":4096}}"#,
+            emb_dir.display()
+        );
+        let two_card_defaults = DirectDefaults {
+            h6: Some(common_h6.clone()),
+            cards: Some("01:00.0,02:00.0".into()),
+            ..Default::default()
+        };
+        publish(&reg, "pending", &format!("{emb_line}\n")).unwrap();
+        let mut emb_sel = Selection::from_owners(&empty_owners, two_card_defaults.clone(), None, None);
+        let err = restore_from_with_capacity(&mut base.clone(), &reg, Some(&mut emb_sel), &err_cap)
+            .unwrap_err();
+        assert!(
+            err.contains("emb-reg")
+                && (err.contains("an embedding model runs on one card, not on the 2 of --cards")
+                    || err.contains("GAUDIUM_CARD_LAUNCH")),
+            "{err}"
+        );
+
+        // 4. Valid pending trial STILL fails closed on ambiguous card control.
+        publish(&reg, "pending", &format!("{valid_line}\n")).unwrap();
+        let mut valid_sel = Selection::from_owners(&empty_owners, defaults.clone(), None, None);
+        let err = restore_from_with_capacity(&mut base.clone(), &reg, Some(&mut valid_sel), &err_cap)
+            .unwrap_err();
+        assert!(err.contains(ambiguous), "{err}");
+
+        // 5. Live registration (`add_with_capacity`): wrong option first, valid plan still rejects.
+        let emb_req = json::parse_json(&emb_line).unwrap();
+        let mut reg_sel = Selection::from_owners(&empty_owners, two_card_defaults, None, None);
+        let err = add_with_capacity(
+            &mut base.clone(),
+            &reg,
+            &emb_req,
+            Some(&mut reg_sel),
+            true,
+            &err_cap,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("emb-reg")
+                && (err.contains("an embedding model runs on one card, not on the 2 of --cards")
+                    || err.contains("GAUDIUM_CARD_LAUNCH")),
+            "{err}"
+        );
+
+        let valid_req = json::parse_json(&valid_line).unwrap();
+        let mut ok_reg_sel = Selection::from_owners(&empty_owners, defaults.clone(), None, None);
+        let err = add_with_capacity(
+            &mut base.clone(),
+            &reg,
+            &valid_req,
+            Some(&mut ok_reg_sel),
+            true,
+            &err_cap,
+        )
+        .unwrap_err();
+        assert!(err.contains(ambiguous), "{err}");
+
+        // 6. Phase 2 `context::check_with`: wrong option first, valid load still rejects.
+        let mut phase2_cfg = base.clone();
+        phase2_cfg.models.push(ModelSpecEntry {
+            id: "reg-q3".into(),
+            dir: q3_dir.clone(),
+        });
+        phase2_cfg.per_model.push((
+            "reg-q3".into(),
+            ModelRunOptions {
+                max_ctx: Some(2048),
+                parallel: Some(1),
+                ..Default::default()
+            },
+        ));
+        let mut p2_sel = Selection::from_owners(&empty_owners, defaults, None, None);
+        p2_sel.bind_added(&mut phase2_cfg, "reg-q3", &q3_dir).unwrap();
+        let _scoped = crate::server::direct::scope_selection(&p2_sel);
+        let bad_p2 = crate::server::context::check_with(&phase2_cfg, "reg-q3", Err(ambiguous.into()))
+            .unwrap_err();
+        assert!(bad_p2.contains("multiple of 4096"), "{bad_p2}");
+        phase2_cfg.per_model[0].1.max_ctx = Some(4096);
+        let ok_p2 = crate::server::context::check_with(&phase2_cfg, "reg-q3", Err(ambiguous.into()))
+            .unwrap_err();
+        assert!(ok_p2.contains(ambiguous), "{ok_p2}");
     }
 }
