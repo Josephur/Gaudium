@@ -843,13 +843,41 @@ pub(super) fn run_generate_with(
         }
         turn.command_with_flags(&generation_flags)?;
     }
-    if spec_method.is_none()
-        && (draft_model.is_some()
-            || !draft_k.is_empty()
-            || !oracle_streams.is_empty()
-            || tree_spec.is_some()
-            || draft_vocab > 0
-            || layer_skip_sched.is_some())
+    if let Some(o) = &df_options {
+        if o.model.is_some() || embed_mode {
+            return Err("DFusion needs generation. Use --dfusion-model only with --serve".into());
+        }
+        if mg_dflash2.is_some() && draft_model.is_some() {
+            return Err("choose one of --mg-dflash2 and --draft-model".into());
+        }
+    }
+    if let Some(method) = spec_method.as_deref() {
+        if method == "dfusion" && df_options.is_none() {
+            return Err("--spec dfusion requires --dfusion-file and no --draft-model".into());
+        }
+        if method == "dspine" && draft_model.is_none() {
+            return Err("--spec dspine needs --draft-model <dir>".into());
+        }
+        if method == "dflash2" && draft_model.is_none() && !(df_options.is_some() && mg_dflash2.is_some()) {
+            return Err("--spec dflash2 needs --draft-model <dir>".into());
+        }
+    } else if df_options.is_some() {
+        // DFusion infers `dfusion`, `dspine`, or `dflash2` once the model family is known;
+        // `--draft-model` and `--draft-k` are valid here, but tree/layerskip/oracle options are not.
+        if tree_spec.is_some() {
+            return Err("--tree needs --spec mtp or --spec oracle".into());
+        }
+        if layer_skip_sched.is_some() {
+            return Err("--layer-skip needs --spec layerskip".into());
+        }
+        if !oracle_streams.is_empty() {
+            return Err("--oracle-file needs --spec oracle or --spec mtp".into());
+        }
+    } else if draft_model.is_some()
+        || !draft_k.is_empty()
+        || !oracle_streams.is_empty()
+        || tree_spec.is_some()
+        || layer_skip_sched.is_some()
     {
         return Err(
             "--draft-model / --draft-k / --oracle-file / --tree / --draft-vocab / --layer-skip need --spec <method>"
@@ -859,7 +887,12 @@ pub(super) fn run_generate_with(
     if score_rows_path.is_some() && force_files.is_empty() {
         return Err("--score-rows needs --force-tokens-file".into());
     }
-    turn.stop_if_validating(&generation_flags)?;
+    if turn.validating() {
+        if gdn_verify == Some(gaudium::engine::step_opts::GdnVerify::Mme) {
+            generation_flags.push("--gdn-verify=mme");
+        }
+        turn.stop_if_validating(&generation_flags)?;
+    }
     let task = turn.explicit_task();
     if task {
         if model_dir.is_none() {

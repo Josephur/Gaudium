@@ -1279,10 +1279,13 @@ fn vision_suite_refuses_incomplete_assembled_rows_before_creating_out_dir() {
     let out_s = out.to_str().unwrap();
     let suite_s = suite.to_str().unwrap();
 
-    for (forwarded, expected) in [
-        (&["--score-rows", "rows.bin"][..], "--score-rows needs --force-tokens-file"),
-        (&["--dfusion-rank", "4"][..], "DFusion options require --dfusion-file"),
-        (&["--tree", "4:1-2@2"][..], "need --spec <method>"),
+    for (only, forwarded, expected) in [
+        ("qwen4-35b-a3b-bf16/k0", &["--score-rows", "rows.bin"][..], "--score-rows needs --force-tokens-file"),
+        ("qwen4-35b-a3b-bf16/k0", &["--dfusion-rank", "4"][..], "DFusion options require --dfusion-file"),
+        ("qwen4-35b-a3b-bf16/k0", &["--tree", "4:1-2@2"][..], "need --spec <method>"),
+        ("qwen3.8-27b-bf16/k0", &["--spec", "dfusion"][..], "--spec dfusion requires --dfusion-file and no --draft-model"),
+        ("qwen3.8-27b-bf16/k0", &["--spec", "dspine"][..], "--spec dspine needs --draft-model"),
+        ("qwen3.8-27b-bf16/k0", &["--spec", "dflash2"][..], "--spec dflash2 needs --draft-model"),
     ] {
         let mut args = vec![
             "--vision-suite",
@@ -1294,7 +1297,7 @@ fn vision_suite_refuses_incomplete_assembled_rows_before_creating_out_dir() {
             "--h6",
             "/h6/coeffs.bin",
             "--only",
-            "qwen4-35b-a3b-bf16/k0",
+            only,
             "--out",
             out_s,
             "--",
@@ -1305,5 +1308,35 @@ fn vision_suite_refuses_incomplete_assembled_rows_before_creating_out_dir() {
         assert_eq!(result.status.code(), Some(2), "{args:?}: {stderr}");
         assert!(stderr.contains("VISION SUITE FAIL") && stderr.contains(expected), "{args:?}: {stderr}");
         assert!(!out.exists(), "{args:?} created --out before rejecting incomplete row");
+    }
+}
+
+#[test]
+fn documented_dfusion_invocations_without_explicit_spec_reach_model_open() {
+    for extra in [
+        &["--dfusion-file", "seed.dfusion", "--draft-model", "/draft"][..],
+        &["--dfusion-file", "seed.dfusion", "--draft-k", "7"],
+    ] {
+        let mut args = vec![
+            "--generate",
+            "--model",
+            "absent-dfusion-model",
+            "--kernels",
+            "absent-kernels",
+            "--h6",
+            "absent-h6",
+        ];
+        args.extend_from_slice(extra);
+        let result = output(&args);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains("need --spec <method>"),
+            "{args:?} was falsely rejected before DFusion spec inference: {stderr}"
+        );
+        assert!(
+            stderr.contains("no config.json or params.json in absent-dfusion-model"),
+            "{args:?} did not reach checkpoint open: {stderr}"
+        );
     }
 }

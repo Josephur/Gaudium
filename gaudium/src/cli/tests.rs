@@ -1300,11 +1300,32 @@ fn vision_suite_qwen4_planning_uses_shared_generate_parser_and_never_treats_valu
         (vec!["--score-rows".into(), "rows.bin".into()], "--score-rows needs --force-tokens-file"),
         (vec!["--dfusion-rank".into(), "4".into()], "DFusion options require --dfusion-file"),
         (vec!["--tree".into(), "4:1-2@2".into()], "need --spec <method>"),
+        (vec!["--spec".into(), "dfusion".into()], "--spec dfusion requires --dfusion-file and no --draft-model"),
+        (vec!["--spec".into(), "dspine".into()], "--spec dspine needs --draft-model"),
+        (vec!["--spec".into(), "dflash2".into()], "--spec dflash2 needs --draft-model"),
     ] {
         let mut incomplete = base_opts.clone();
         incomplete.extra = extra;
         let err = child_command(&suite, &incomplete, q4, k0, Path::new("/out/incomplete")).unwrap_err();
         assert!(err.contains(expected), "{err}");
+    }
+
+    // Documented DFusion invocations infer `--spec` from `--dfusion-file` (with `--draft-model`
+    // or `--draft-k`) and must not be rejected by early complete-command validation.
+    for extra in [
+        vec!["--dfusion-file".into(), "seed.dfusion".into(), "--draft-model".into(), "/draft".into()],
+        vec!["--dfusion-file".into(), "seed.dfusion".into(), "--draft-k".into(), "7".into()],
+    ] {
+        let mut cmd = vec!["--generate".into()];
+        cmd.extend(extra.iter().cloned());
+        super::generate::validate_complete_generate_flags(&cmd)
+            .unwrap_or_else(|e| panic!("documented DFusion invocation {cmd:?} was rejected: {e}"));
+
+        let mut inferred = base_opts.clone();
+        inferred.extra = extra;
+        let c = child_command(&suite, &inferred, q4, k0, Path::new("/out/dfusion-infer"))
+            .unwrap_or_else(|e| panic!("DFusion vision row was rejected: {e}"));
+        assert!(c.plan.compare_k0 && c.args.contains(&"--compare-k0".to_string()));
     }
 }
 
@@ -1386,6 +1407,15 @@ fn vision_suite_opt_in_judging_never_treats_option_values_as_tree_or_mme_flags()
     let cmd_mme = child_command(&suite, &opts, row, &real_mme, Path::new("/out/mme")).unwrap();
     assert_eq!(cmd_mme.plan.opt_in_forks, Some(true));
 
+    // Appending `-- --gdn-verify replay` overrides the method's `--gdn-verify mme` in the
+    // final child command, so judging must fall back to exact identity.
+    let mut replay_override_opts = opts.clone();
+    replay_override_opts.extra = vec!["--gdn-verify".into(), "replay".into()];
+    let cmd_mme_overridden =
+        child_command(&suite, &replay_override_opts, row, &real_mme, Path::new("/out/mme-replay"))
+            .unwrap();
+    assert_eq!(cmd_mme_overridden.plan.opt_in_forks, Some(false));
+
     let real_tree = Method {
         name: "mtp-tree".into(),
         args: vec!["--spec".into(), "mtp".into(), "--tree".into(), "4:1-2@2".into()],
@@ -1423,6 +1453,12 @@ AFTER TOKENS: [1]
     assert!(
         mme_verdict.pass && mme_verdict.identity_ok,
         "real --gdn-verify mme with opt_in_forks should accept a traced tie: {mme_verdict:?}"
+    );
+    let mme_overridden_verdict =
+        judge_with_plan(&suite, &real_mme, &rep, cmd_mme_overridden.plan, &decode);
+    assert!(
+        !mme_overridden_verdict.pass && !mme_overridden_verdict.identity_ok,
+        "forwarded `-- --gdn-verify replay` override must enforce exact identity: {mme_overridden_verdict:?}"
     );
     let tree_verdict = judge_with_plan(&suite, &real_tree, &rep, cmd_tree.plan, &decode);
     assert!(
