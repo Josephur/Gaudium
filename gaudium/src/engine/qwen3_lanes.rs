@@ -2011,7 +2011,7 @@ fn fail_request(
     eng: &mut Qwen3Engine,
     lane: usize,
     prompt_len: u64,
-    out: &mut Box<dyn FnMut(LaneOut) + Send>,
+    out: &mut Box<dyn FnMut(LaneOut) + Send + 'static>,
     e: String,
     vision: Option<crate::vision::VisionReport>,
 ) {
@@ -2078,7 +2078,7 @@ fn begin_lane(eng: &mut Qwen3Engine, lane: usize, job: LaneJob) -> Result<Option
     out(LaneOut::Started { lane, steps: true });
     let prompt_len = prompt.len() as u64;
     let fail = |eng: &mut Qwen3Engine,
-                out: &mut Box<dyn FnMut(LaneOut) + Send>,
+                out: &mut Box<dyn FnMut(LaneOut) + Send + 'static>,
                 e: String,
                 vision: Option<crate::vision::VisionReport>| {
         fail_request(eng, lane, prompt_len, out, e, vision)
@@ -2407,7 +2407,7 @@ fn finish_prefill(eng: &mut Qwen3Engine, lane: usize, p: Prefilling, done: Promp
         lane_steps: crate::engine::LaneSteps::default(),
     };
     let fail_start = |eng: &mut Qwen3Engine,
-                      out: &mut Box<dyn FnMut(LaneOut) + Send>,
+                      out: &mut Box<dyn FnMut(LaneOut) + Send + 'static>,
                       vision: Option<crate::vision::VisionReport>,
                       pe: super::PrefillErr|
      -> Result<Option<Run>, String> {

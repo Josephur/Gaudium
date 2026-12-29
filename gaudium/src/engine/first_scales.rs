@@ -436,6 +436,18 @@ mod tests {
         assert_eq!(names_beside(&table), [used.path().file_name().unwrap().to_str().unwrap(), TABLE]);
         drop(used);
 
+        // A link error without a racing table also leaves the measured file recoverable.
+        let own = beside(&table).unwrap();
+        let candidate = output(&own);
+        let unavailable = table.with_file_name("missing-dir").join(TABLE);
+        let mut calibrated = child("good");
+        calibrated.arg("--out").arg(&candidate);
+        let error = run_calibration(calibrated, own, &unavailable, &cfg.model_dir, &spec, "by hand").unwrap_err();
+        assert!(error.contains(candidate.to_str().unwrap()), "{error}");
+        clear_calibration_scratch(&table);
+        assert_eq!(fs::read_to_string(&candidate).unwrap(), scales(1.0));
+        fs::remove_dir_all(candidate.parent().unwrap()).unwrap();
+
         // a table that appears meanwhile stays, good or not
         std::fs::remove_file(&table).unwrap();
         let publication = run("late").unwrap();

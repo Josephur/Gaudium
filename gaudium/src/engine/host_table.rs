@@ -7,7 +7,7 @@
 //! process that dies leaves nothing to clean up, and the memory goes when the last process is gone.
 use crate::hostmem::HostMemory;
 use crate::shared_mem::{page, SharedMap, SharedMem, SharedView};
-use std::process::Command;
+use gaudium_base::process::Command;
 use std::sync::{atomic::Ordering, Arc};
 
 /// Where the worker of a card finds the tables its server keeps: their places, with commas between them.

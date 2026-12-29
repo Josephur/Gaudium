@@ -757,7 +757,7 @@ impl Session {
         Ok(())
     }
     fn gate(&self, op: &str) -> Result<(), String> {
-        if !std::process::Command::new(&self.queue)
+        if !gaudium_base::process::Command::new(&self.queue)
             .arg(op)
             .status()
             .map_err(|e| e.to_string())?
@@ -1628,7 +1628,7 @@ pub fn command() -> Result<(), String> {
             return Err("missing grant".into());
         }
         let status =
-            std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+            gaudium_base::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
                 .arg("--rapid-direct-worker")
                 .args(&args[1..])
                 .arg(std::process::id().to_string())
