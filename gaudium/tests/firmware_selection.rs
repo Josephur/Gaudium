@@ -66,45 +66,15 @@ fn comparison_servers_reject_incompatible_options_before_model_or_card_access() 
     assert!(String::from_utf8_lossy(&out.stderr).contains("without global runtime options"));
 
     for (args, message) in [
-        (
-            vec!["--q4-direct", "x", "--q4-step-prefill"],
-            "does not support --q4-step-prefill",
-        ),
-        (
-            vec!["--q4-step-prefill", "--q4-step-prefill"],
-            "duplicate --q4-step-prefill",
-        ),
-        (
-            vec!["--q4-step-prefill", "--parallel", "2"],
-            "one lane",
-        ),
-        (
-            vec!["--q4-step-prefill", "--max-ctx", "8192"],
-            "context 4096",
-        ),
-        (
-            vec!["--q4-step-prefill", "--draft-model", "test=mtp"],
-            "does not support --draft-model",
-        ),
-        (
-            vec!["--q4-step-prefill", "--precision", "test=fp8"],
-            "requires BF16",
-        ),
-        (
-            vec!["--q4-step-prefill", "--model", "other=elsewhere"],
-            "requires one Qwen4",
-        ),
-        (
-            vec!["--q4-step-prefill"],
-            "requires --mme-firmware and --mme-buckets-v2",
-        ),
+        (vec!["--q4-step-prefill"], "--q4-step-prefill has been retired"),
+        (vec!["--q4-direct", "x", "--q4-step-prefill"], "--q4-step-prefill has been retired"),
         (
             vec!["--q4-direct-nic", "/unused"],
-            "server options require --q4-direct",
+            "no config.json or params.json in absent",
         ),
         (
             vec!["--q4-direct-plan", "token"],
-            "server options require --q4-direct",
+            "no config.json or params.json in absent",
         ),
         (
             vec!["--q4-direct", "x", "--q4-direct", "x"],
@@ -133,7 +103,7 @@ fn comparison_servers_reject_incompatible_options_before_model_or_card_access() 
         (vec!["--q4-direct", "x", "--mock-engine"], "needs an H6 file"),
         (
             vec!["--q4-direct", "x", "--model", "other=elsewhere"],
-            "requires one Qwen4",
+            "no config.json or params.json in absent",
         ),
         (
             vec!["--q4-direct", "x", "--q4-direct-plan", "token"],
@@ -222,7 +192,7 @@ fn direct_nic_discovery_is_explicit_and_cannot_start_via_wave() {
                 "--q4-direct-nic",
                 "/unused",
             ],
-            "--q4-direct-nic requires --q4-direct",
+            "no config.json or params.json in missing-model",
         ),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
@@ -273,7 +243,7 @@ fn direct_active_taps_need_a_private_profile_and_refuse_wave_controls() {
 }
 
 #[test]
-fn wave_prompt_and_system_values_are_not_direct_selectors() {
+fn prompt_and_system_values_are_not_direct_selectors() {
     for flag in ["--prompt", "--system"] {
         let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
             .args([
@@ -333,7 +303,7 @@ fn direct_radar_passes_only_the_serving_and_generation_tap_options() {
                 "synthetic",
                 "--dump-tokens",
             ],
-            "missing-q4-nic-test has no tokenizer",
+            "no config.json or params.json in missing-q4-nic-test",
         ),
     ] {
         let out = Command::new(binary)
@@ -396,13 +366,13 @@ fn prompt_commit_checks_parsed_selectors_and_limits_no_lazy_alias() {
             "--generate", "--model", "absent", "--kernels", "absent",
             "--prompt", "--q4-direct", "--system", "--draft-model",
         ]),
-        "requires --q4-direct",
+        "no config.json or params.json in absent",
     );
     reject(
         command().args([
             "--serve", "--model", "q=absent", "--kernels", "absent", "--draft-model", "q=none",
         ]),
-        "requires --q4-direct",
+        "no config.json or params.json in absent",
     );
     for (extra, expected) in [
         // The switch applies to every Direct Qwen4 alias and stops none: each selection reaches the
@@ -417,7 +387,7 @@ fn prompt_commit_checks_parsed_selectors_and_limits_no_lazy_alias() {
     ] {
         reject(
             command().args([
-                "--serve", "--lazy", "--model", "w=missing", "--model", "a=missing",
+                "--serve", "--lazy", "--model", "a=missing",
                 "--model", "b=missing", "--parallel", "1", "--max-ctx", "4096",
                 "--q4-direct", "absent-h6", "--q4-direct-model", "a", "--q4-direct-model", "b",
                 "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token", "--kernels", "absent",
@@ -449,14 +419,14 @@ fn prompt_commit_by_default_stops_no_other_start() {
             let stderr = run(args, value);
             assert!(!stderr.contains(ENV) && stderr.contains("absent"), "{args:?} {value:?}: {stderr}");
         }
-        for (value, why) in [("1", "requires --q4-direct"), ("2", "expects 0 or 1")] {
+        for (value, why) in [("1", "no config.json or params.json in absent"), ("2", "expects 0 or 1")] {
             let stderr = run(args, Some(value));
             assert!(stderr.contains(why), "{args:?} {value}: {stderr}");
         }
     }
     // the aliases it applies to are named as with 1
     let stderr = run(&[
-        "--serve", "--lazy", "--model", "w=missing", "--model", "a=missing", "--parallel", "1", "--max-ctx", "4096",
+        "--serve", "--lazy", "--model", "a=missing", "--parallel", "1", "--max-ctx", "4096",
         "--q4-direct", "absent-h6", "--q4-direct-model", "a", "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token", "--kernels", "absent",
     ], None);
     assert!(stderr.contains("applies to: a\n"), "{stderr}");
@@ -464,22 +434,22 @@ fn prompt_commit_by_default_stops_no_other_start() {
 
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn explicit_alias_accepts_wave_settings_and_refuses_bad_selections_before_open() {
+fn explicit_alias_refuses_bad_selections_and_unresolved_owners_before_open() {
     let profile = std::env::current_dir().unwrap();
     for flags in [["--ghost-drafts", "--serve"], ["--serve", "--ghost-drafts"]] {
         for (ids, why) in [
-            (vec!["q4-direct"], "needs an H6 file"),
+            (vec!["q4-direct"], "model 'second': no config.json or params.json in missing"),
             (vec!["missing"], "unknown or repeated"),
             (vec!["q4-direct", "q4-direct"], "unknown or repeated"),
             // An all-Direct service must reach the same H6 check.
-            (vec!["wave", "q4-direct"], "needs an H6 file"),
+            (vec!["second", "q4-direct"], "needs an H6 file"),
         ] {
             let mut command = Command::new(env!("CARGO_BIN_EXE_gaudium"));
             command
                 .args(["--no-comm-layer", "--context-radar"])
                 .args(flags)
                 .args([
-                    "--model", "wave=missing", "--model", "q4-direct=missing",
+                    "--model", "second=missing", "--model", "q4-direct=missing",
                     "--parallel", "2", "--max-ctx", "262144", "--prepare-recipes", "idle",
                     "--lazy", "--model-ctx", "q4-direct=4096", "--parallel", "q4-direct=1",
                     "--model-vision", "q4-direct=off", "--precision", "q4-direct=bf16",
@@ -543,8 +513,8 @@ fn observatory_refuses_missing_profiles_and_incompatible_modes_before_open() {
         (vec!["--observatory", "--serve", "--mg-direct", "missing"], "Direct NIC taps require --direct-nic"),
         (vec!["--observatory", "--generate"], "use --observatory before --serve"),
         (vec!["--observatory-trace", "capture", "--serve"], "use --observatory before --serve"),
-        (vec!["--observatory", "--serve", "--model", "test=missing", "--kernels", "missing"], "Observatory requires Direct"),
-        (vec!["--observatory-trace", "capture", "--generate", "--model", "missing", "--prompt", "test", "--kernels", "missing"], "Observatory requires Direct"),
+        (vec!["--observatory", "--serve", "--model", "test=missing", "--kernels", "missing"], "no config.json or params.json in missing"),
+        (vec!["--observatory-trace", "capture", "--generate", "--model", "missing", "--prompt", "test", "--kernels", "missing"], "no config.json or params.json in missing"),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_gaudium")).args(&args).output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);

@@ -3,7 +3,7 @@
 use gaudium::engine::fp8_graph::WeightPrecision;
 use super::commands::calibration_ctx;
 use super::options::{
-    check_direct_options, check_forced, direct_cli_engine, logprob_line, parse_force_tokens,
+    check_direct_options, check_forced, logprob_line, parse_force_tokens,
     prompt_params, tapped_params, teacher_nll_from_logprobs, teacher_prefix, write_prompt_ids,
     Forced,
 };
@@ -298,18 +298,4 @@ fn force_tokens_file_refuses_negative_and_oversized_ids() {
     assert!(parse_force_tokens("1,-2,3").unwrap_err().contains("'-2'"));
     assert!(parse_force_tokens("2147483648").is_err());
     assert!(parse_force_tokens("1,x").unwrap_err().contains("'x'"));
-}
-
-#[test]
-fn direct_cli_engine_maps_every_standalone_flag() {
-    use gaudium::engine::option_support::DirectEngine;
-    assert_eq!(direct_cli_engine(false, false, false, false, false, false, false, false), None);
-    assert_eq!(direct_cli_engine(true, false, false, false, false, false, false, false), Some(DirectEngine::Inkling2));
-    assert_eq!(direct_cli_engine(false, true, false, false, false, false, false, false), Some(DirectEngine::Gemma4));
-    assert_eq!(direct_cli_engine(false, true, true, false, false, false, false, false), Some(DirectEngine::Gemma4Check));
-    assert_eq!(direct_cli_engine(false, false, false, true, false, false, false, false), Some(DirectEngine::MuseGlimmer));
-    assert_eq!(direct_cli_engine(false, false, false, false, true, false, false, false), Some(DirectEngine::Qwen3));
-    assert_eq!(direct_cli_engine(false, false, false, false, true, true, false, false), Some(DirectEngine::Qwen3Embed));
-    assert_eq!(direct_cli_engine(false, false, false, false, false, false, true, false), Some(DirectEngine::Qwen4));
-    assert_eq!(direct_cli_engine(false, false, false, false, false, false, false, true), Some(DirectEngine::NemoChonk));
 }

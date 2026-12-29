@@ -7,13 +7,13 @@ use std::path::{Path, PathBuf};
 use gaudium::engine::fp8_graph::WeightPrecision;
 use gaudium::engine::qwen3::spec::{OracleRequest, SpecConfig, SpecMethod};
 use gaudium::engine::qwen3::{Qwen3Config, Qwen3GenParams, KV_CHUNK};
-use gaudium::engine::{load_engine, GenEngine};
+use gaudium::engine::{direct_target::DirectTarget, option_support::DirectEngine, GenEngine};
 use gaudium::tokenizer::{
     format_gemma4_chat, format_qwen3_chat, gemma4_template_closes_thought, StreamDecoder,
 };
 
 use super::options::{
-    check_direct_options, check_forced, check_note, direct_cli_engine, use_builtin_chat_form,
+    check_direct_options, check_forced, check_note, use_builtin_chat_form,
     logprob_line, parse_sampling, parse_switch, print_insight, prompt_params, sampling_label,
     tapped_params, teacher_nll_from_logprobs, teacher_prefix, write_prompt_ids, CliRequest,
     Forced, MAX_PREFIX_SLOTS,
@@ -116,17 +116,12 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     let mut draft_lookup_check = false;
     let mut width_sweep = false;
     let mut layer_skip_sched: Option<String> = None;
-    let mut direct_h6: Option<PathBuf> = None;
-    let mut mg_h6: Option<PathBuf> = None;
+    let mut direct = super::direct::DirectArgs::default();
     let mut mg_dflash2: Option<PathBuf> = None;
-    let mut g4_h6: Option<PathBuf> = None;
-    let mut ik2_h6: Option<PathBuf> = None;
-    let mut nc_h6: Option<PathBuf> = None;
     let mut nc_cards: Option<String> = None;
     let mut nc_transport = gaudium::engine::nemochonk::cards::transport::TransportConfig::default();
     let mut g4_check = false;
     let mut direct_nic = None;
-    let mut q3_h6: Option<PathBuf> = None;
     let mut q3_nic: Option<PathBuf> = None;
     // One staged profile for every Direct backend on the stock compute firmware.
     let mut stock_nic: Option<PathBuf> = None;
@@ -135,7 +130,6 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     let mut save_readout = None;
     let mut save_prefill = None;
     let mut resume_prefill = None;
-    let mut step_prefill = false;
     let mut df_args = gaudium::dfusion::Arguments::default();
     let mut generation_flags = Vec::new();
     let mut force_list: Vec<Forced> = Vec::new();
@@ -156,25 +150,24 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             i += 1;
             continue;
         }
+        if direct.parse(flag, false, || next_val(&mut i, flag))? {
+            i += 1;
+            continue;
+        }
         generation_flags.push(flag);
         match flag {
             "--generate" => {}
-            "--q3-direct" | "--q3-direct-nic" | "--direct-nic" => {
+            "--q3-direct-nic" | "--direct-nic" => {
                 let slot = match flag {
-                    "--q3-direct" => &mut q3_h6,
                     "--q3-direct-nic" => &mut q3_nic,
                     _ => &mut stock_nic,
                 };
                 let path = PathBuf::from(next_val(&mut i, flag)?);
-                if path.as_os_str().is_empty() || (flag != "--q3-direct" && !path.is_absolute()) || slot.replace(path).is_some() {
+                if !path.is_absolute() || slot.replace(path).is_some() {
                     return Err(format!("{flag} requires one path and the NIC directory must be absolute"));
                 }
             }
-            "--q4-step-prefill" => {
-                if std::mem::replace(&mut step_prefill, true) {
-                    return Err("duplicate --q4-step-prefill".into());
-                }
-            }
+            "--q4-step-prefill" => return Err(super::direct::RETIRED_STEP.into()),
             "--q4-save-prefill" | "--q4-resume-prefill" => {
                 let path = next_val(&mut i, flag)?;
                 let slot = if flag == "--q4-save-prefill" {
@@ -208,43 +201,13 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
                     return Err("--q4-save-readout requires one new file".into());
                 }
             }
-            "--q4-direct" => {
-                if direct_h6.is_some() {
-                    return Err("duplicate --q4-direct".into());
-                }
-                direct_h6 = Some(PathBuf::from(next_val(&mut i, "--q4-direct")?));
-            }
-            "--mg-direct" => {
-                if mg_h6.is_some() {
-                    return Err("duplicate --mg-direct".into());
-                }
-                mg_h6 = Some(PathBuf::from(next_val(&mut i, "--mg-direct")?));
-            }
             "--mg-dflash2" => {
                 if mg_dflash2.is_some() {
                     return Err("duplicate --mg-dflash2".into());
                 }
                 mg_dflash2 = Some(PathBuf::from(next_val(&mut i, "--mg-dflash2")?));
             }
-            "--g4-direct" => {
-                if g4_h6.is_some() {
-                    return Err("duplicate --g4-direct".into());
-                }
-                g4_h6 = Some(PathBuf::from(next_val(&mut i, "--g4-direct")?));
-            }
             "--g4-direct-check" => g4_check = true,
-            "--ik2-direct" => {
-                if ik2_h6.is_some() {
-                    return Err("duplicate --ik2-direct".into());
-                }
-                ik2_h6 = Some(PathBuf::from(next_val(&mut i, "--ik2-direct")?));
-            }
-            "--nemochonk-direct" => {
-                if nc_h6.is_some() {
-                    return Err("duplicate --nemochonk-direct".into());
-                }
-                nc_h6 = Some(PathBuf::from(next_val(&mut i, "--nemochonk-direct")?));
-            }
             "--cards" => {
                 nc_cards = Some(next_val(&mut i, "--cards")?);
             }
@@ -727,12 +690,52 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         i += 1;
     }
 
+    let q4_profile = direct_nic.is_some();
+    let stock_profile = stock_nic.is_some() || q3_nic.is_some();
+    direct.check_front(direct_front, q4_profile, stock_profile);
+    super::options::check_tap_files();
     if score_rows.is_some() && force_list.is_empty() {
         return Err("--score-rows needs --force-tokens-file".into());
     }
     if let [Forced::Ids(ids)] = &force_list[..] {
         params.force_tokens = Some(ids.clone());
         force_list.clear();
+    }
+    let model_dir = model_dir.ok_or("missing --model <dir> (or GAUDIUM_MODEL env var)")?;
+    let kernels_dir = kernels_dir.ok_or("missing --kernels <dir> (or GAUDIUM_KERNELS env var)")?;
+    if build_cache && direct.configured() {
+        return Err("Direct has no recipes to build".into());
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let prompt_commit = gaudium::engine::qwen4::direct::prefill_commit_asked()?;
+    let text = gaudium::model_text::ModelText::open(&model_dir)?;
+    let spec = text.spec();
+    let selection = if build_cache {
+        None
+    } else {
+        let selected = direct.single(|| DirectTarget::from_spec(&text, spec.as_ref().map_err(Clone::clone)?))?;
+        generation_flags.push(selected.target.flag);
+        Some(selected)
+    };
+    let direct_generation = selection.is_some();
+    let selected = selection.as_ref().map(|s| s.target.engine);
+    if let Some(engine) = selected.filter(|_| !direct.has_override()) {
+        super::direct::check_controls(engine, direct_front, q4_profile, stock_profile);
+    }
+    let q3 = selected == Some(DirectEngine::Qwen3);
+    let q4 = selected == Some(DirectEngine::Qwen4);
+    let muse = selected == Some(DirectEngine::MuseGlimmer);
+    let gemma = selected == Some(DirectEngine::Gemma4);
+    let inkling = selected == Some(DirectEngine::Inkling2);
+    let nemo = selected == Some(DirectEngine::NemoChonk);
+    if direct_generation && !args.first().is_some_and(|a| a == "--generate") {
+        return Err("Direct requires --generate first without global runtime options except Direct NIC taps".into());
+    }
+    if !q4 && (save_prefill.is_some() || resume_prefill.is_some()) {
+        return Err("prefill snapshots require Qwen4 Direct".into());
+    }
+    if (q3 || q4) && spec_method.as_deref() == Some("mtp") {
+        return Err("Direct checkpoint MTP for Qwen is pending (#784). Use ordinary decoding or a supported external drafter".into());
     }
     let df_options = df_args.finish()?;
     if let Some(o) = &df_options {
@@ -747,7 +750,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         if spec_method.is_none() {
             let method = if draft_model.is_none() {
                 "dfusion"
-            } else if q3_h6.is_some()
+            } else if q3
                 && !draft_model.as_deref().is_some_and(gaudium::engine::qwen3::spec::dflash2::DFlash2Cfg::names_itself)
             {
                 "dspine"
@@ -756,22 +759,17 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             };
             spec_method = Some(method.to_owned());
         }
-        if direct_h6.is_some() {
+        if q4 {
             generation_flags.push("--dfusion-file");
             direct_plan.get_or_insert_with(|| "token".to_owned());
             direct_g2r1.get_or_insert_with(|| "reports".to_owned());
         }
-        if mg_h6.is_some() {
+        if muse {
             mg_dflash2 = draft_model.clone();
         }
     }
-    let model_dir =
-        model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
-    let kernels_dir = kernels_dir
-        .ok_or_else(|| "missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())?;
-
     if save_readout.is_some()
-        && (direct_h6.is_none() || direct_plan.as_deref() != Some("token")
+        && (!q4 || direct_plan.as_deref() != Some("token")
             || params.temperature != 0.0 || !matches!(params.max_new, 1..=128)
             || !samplings.is_empty() || generation_flags.iter().any(|&s| matches!(s,
                 "--force-tokens-file" | "--also-prompt-file" | "--also-prompt-ids-file")))
@@ -779,70 +777,31 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         return Err("--q4-save-readout needs --q4-direct-plan token and one unforced greedy request of 1..128 tokens".into());
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if gaudium::engine::qwen4::direct::prefill_commit_asked()?
-        && direct_h6.is_none()
-    {
-        return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires --q4-direct".into());
+    if prompt_commit && !q4 {
+        return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires a Qwen4 Direct model".into());
     }
-    // Check the parsed selector too. A prompt or system message can itself
-    // be spelled like a flag, so the pre-staging scan is insufficient here.
-    if direct_h6.is_some() && (!direct_front || !args.first().is_some_and(|s| s == "--generate")) {
-        return Err("--q4-direct requires --generate first without global runtime options except Direct NIC taps".into());
-    }
-    if direct_h6.is_none() && direct_nic.is_some() {
+    if !q4 && direct_nic.is_some() {
         return Err("--q4-direct-nic requires --q4-direct".into());
     }
-    if direct_h6.is_none() && (direct_g2r1.is_some() || direct_plan.is_some()) {
+    if !q4 && (direct_g2r1.is_some() || direct_plan.is_some()) {
         return Err("--q4-direct-g2r1 and --q4-direct-plan require --q4-direct".into());
     }
-    let direct_comparison = direct_h6.is_some()
-        || save_prefill.is_some()
-        || resume_prefill.is_some()
-        || step_prefill;
-    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some(), ik2_h6.is_some(), nc_h6.is_some()])?;
+    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3, [muse, gemma, inkling, nemo])?;
     gaudium::observatory::validate_targets(&[
-        (direct_h6.is_some(), direct_nic.is_some()),
-        (q3_h6.is_some(), q3_nic.is_some()),
-        (mg_h6.is_some(), mg_nic.is_some()),
-        (g4_h6.is_some(), g4_nic.is_some()),
-        (ik2_h6.is_some(), ik2_nic.is_some()),
-        (nc_h6.is_some(), nc_nic.is_some()),
+        (q4, direct_nic.is_some()),
+        (q3, q3_nic.is_some()),
+        (muse, mg_nic.is_some()),
+        (gemma, g4_nic.is_some()),
+        (inkling, ik2_nic.is_some()),
+        (nemo, nc_nic.is_some()),
     ])?;
-    if mg_dflash2.is_some() && mg_h6.is_none() {
+    if mg_dflash2.is_some() && !muse {
         return Err("--mg-dflash2 requires --mg-direct".into());
     }
-    if g4_check && g4_h6.is_none() {
+    if g4_check && !gemma {
         return Err("--g4-direct-check requires --g4-direct".into());
     }
-    if ik2_h6.is_some() {
-        if direct_h6.is_some() || q3_h6.is_some() || mg_h6.is_some() || g4_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some() || step_prefill {
-            return Err("--ik2-direct cannot be combined with another Direct backend".into());
-        }
-        if !direct_front || !args.first().is_some_and(|a| a == "--generate") {
-            return Err("--ik2-direct requires --generate first without global runtime options".into());
-        }
-        if build_cache {
-            return Err("Direct Inkling 2 builds no recipes".into());
-        }
-    }
-    if g4_h6.is_some() {
-        if direct_h6.is_some() || q3_h6.is_some() || mg_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some() || step_prefill {
-            return Err("--g4-direct cannot be combined with another Direct backend".into());
-        }
-        if !direct_front || !args.first().is_some_and(|a| a == "--generate") {
-            return Err("--g4-direct requires --generate first without global runtime options".into());
-        }
-        if build_cache {
-            return Err("Direct Gemma 4 builds no recipes".into());
-        }
-    }
-    if mg_h6.is_some() {
-        if direct_h6.is_some() || q3_h6.is_some() || save_prefill.is_some() || resume_prefill.is_some() || step_prefill {
-            return Err("--mg-direct cannot be combined with another Direct backend".into());
-        }
-        if !direct_front || !args.first().is_some_and(|a| a == "--generate") {
-            return Err("--mg-direct requires --generate first without global runtime options".into());
-        }
+    if muse {
         if spec_method.as_deref().is_some_and(|method|
             df_options.is_none() || !matches!(method, "dfusion" | "dflash2"))
         {
@@ -852,30 +811,27 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             return Err("Direct Muse Glimmer supports --max-ctx up to 1048576".into());
         }
     }
-    if q3_h6.is_some() {
-        if direct_comparison || !direct_front || !args.first().is_some_and(|a| a == "--generate") {
-            return Err("--q3-direct requires --generate first, with only optional NIC taps and no other backend".into());
-        }
+    if q3 {
         if build_cache || !profile_windows.is_empty() || audio_max_tokens.is_some_and(|n| n != 0) {
             return Err("Direct Qwen3 does not build recipes, profile Synapse steps or accept audio".into());
         }
     }
-    if direct_comparison {
+    if q4 {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err("Qwen4 direct comparisons require Linux x86-64".into());
         }
         if resume_prefill.is_some() && profile_windows.iter().any(|w| w.prefill) {
             return Err("restored prefixes have no prefill steps to profile".into());
         }
-        if direct_h6.is_some() && spec_method.as_deref().is_some_and(|m| !matches!(m, "dflash2" | "dfusion")) {
+        if spec_method.as_deref().is_some_and(|m| !matches!(m, "dflash2" | "dfusion")) {
             return Err("Direct Qwen4 supports DFlash2 or a DFusion seed".into());
         }
-        if direct_h6.is_some() && (!image_args.is_empty() || vision_max_patches > 0) {
+        if !image_args.is_empty() || vision_max_patches > 0 {
             vision_host = true;
         }
         check_direct_options(&generation_flags, params.temperature, precision, max_ctx)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if direct_h6.is_some() || resume_prefill.is_some() || step_prefill {
+        {
             use gaudium::engine::qwen4::direct::validate_sampler;
             validate_sampler(&params)?;
             for raw in &samplings {
@@ -892,34 +848,26 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             || !profile_windows.is_empty() || direct_nic.is_some(),
     )?;
 
-    // the model's text resources: a checkpoint directory or a GGUF file
-    let text = gaudium::model_text::ModelText::open(&model_dir)?;
-    // with the model's description, a tokenizer naming ids past its embedding rows is refused
-    let tok = std::sync::Arc::new(match text.spec() {
-        Ok(spec) => text.tokenizer_for(&spec)?,
-        Err(_) => text.tokenizer()?,
-    });
-    // tokens the checkpoint must never emit, where the Direct engine does not mask them itself
-    let direct_generation = q3_h6.is_some() || direct_h6.is_some() || mg_h6.is_some() || g4_h6.is_some() || ik2_h6.is_some() || nc_h6.is_some();
-    if let Some(spec) = text.spec().ok().filter(|s| direct_generation && !gaudium::engine::direct_masks_suppressed(s.family)) {
+    let spec = spec?;
+    if (spec.is_embedding || embed_mode) && spec.family != gaudium::model_spec::ModelFamily::Qwen3 {
+        return Err("Direct embeddings require a dense Qwen3 checkpoint".into());
+    }
+    if let Some(chosen) = &selection {
+        chosen.check(DirectTarget::from_spec(&text, &spec)?)?;
+    }
+    let tok = std::sync::Arc::new(text.tokenizer_for(&spec)?);
+    if direct_generation && !gaudium::engine::direct_masks_suppressed(spec.family) {
         let ids = text.suppressed_ids()?;
         if !ids.is_empty() {
             params.penalties.vocab = gaudium::verified::pen_emit_vocab(spec.vocab, tok.vocab_size() as u64);
             params.penalties.ban(&ids)?;
         }
     }
-    let is_inkling2 = text
-        .spec()
-        .is_ok_and(|s| s.family == gaudium::model_spec::ModelFamily::Inkling2);
-    let is_qwen4 = text
-        .spec()
-        .is_ok_and(|s| s.family == gaudium::model_spec::ModelFamily::Qwen4Moe);
-    if direct_comparison && !is_qwen4 {
-        return Err("Qwen4 Direct-SCAL and prefill comparisons require Qwen4-35B-A3B".into());
-    }
+    let is_inkling2 = spec.family == gaudium::model_spec::ModelFamily::Inkling2;
+    let is_qwen4 = spec.family == gaudium::model_spec::ModelFamily::Qwen4Moe;
     // `--chat`: the family's built-in chat form, or the model's own template (`mt_cli_chat`)
     let template = text.chat_template_source();
-    let builtin_chat = text.spec().map_or(true, |s| use_builtin_chat_form(s.family, template.is_some()));
+    let builtin_chat = use_builtin_chat_form(spec.family, template.is_some());
     let one_turn = if gaudium::verified::mt_cli_wants_template(chat, builtin_chat) {
         gaudium::server::OneTurnTemplate::load(&text)?
     } else {
@@ -1119,7 +1067,6 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     cfg.max_ctx = max_ctx;
     cfg.q4_save_prefill = save_prefill;
     cfg.q4_resume_prefill = resume_prefill;
-    cfg.q4_step_prefill = step_prefill;
     // the encoder is planned when a clip is given (a request's clips up to the processor's cut)
     cfg.audio_max_tokens = audio_max_tokens.unwrap_or(if audio_clips.is_empty() {
         0
@@ -1135,7 +1082,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     cfg.fp8_act = fp8_act;
     cfg.fp8_cache = fp8_cache;
     cfg.kv_dtype = kv_dtype;
-    if nc_h6.is_some() && !kv_cache_asked {
+    if nemo && !kv_cache_asked {
         if let Ok(nc_spec) = gaudium::engine::nemochonk::spec::NemoChonkSpec::from_dir(&cfg.model_dir) {
             cfg.kv_dtype = match nc_spec.default_state_opts(1, 1).kv_format {
                 gaudium::engine::nemochonk::spec::KvCacheFormat::Fp8Group128F32Scale
@@ -1149,11 +1096,11 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         }
     }
     cfg.kv_fp8_values = kv_fp8_values;
-    if indexer_kv_dtype.is_some() && nc_h6.is_none() {
+    if indexer_kv_dtype.is_some() && !nemo {
         return Err("--indexer-cache is supported on NemoChonk Direct models only".into());
     }
     cfg.indexer_kv_dtype = indexer_kv_dtype;
-    if nc_h6.is_some() {
+    if nemo {
         gaudium::engine::nemochonk::runtime::engine::resolve_kv_format(
             cfg.kv_dtype,
             cfg.kv_fp8_values == Some(true),
@@ -1298,7 +1245,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             || (method == "dflash2" && is_qwen4);
         if draft_k.is_empty() && !engine_widths {
             draft_k.push(match method.as_str() {
-                "dflash2" | "dfusion" if mg_h6.is_some() => 15,
+                "dflash2" | "dfusion" if muse => 15,
                 "dflash2" | "dfusion" => 7,
                 "mtp" | "assistant" => 4,
                 "layerskip" => {
@@ -1477,24 +1424,16 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         cfg.cards = Some(cards);
     }
     cfg.nemochonk_transport = nc_transport;
-    if let Some(direct) = direct_cli_engine(
-        ik2_h6.is_some(),
-        g4_h6.is_some(),
-        g4_check,
-        mg_h6.is_some(),
-        q3_h6.is_some(),
-        cfg.embed_mode,
-        direct_h6.is_some(),
-        nc_h6.is_some(),
-    ) {
-        gaudium::engine::option_support::check_direct_load(&cfg, direct)?;
-    }
+    let selection = selection.ok_or("missing Direct target")?;
+    let h6 = selection.h6.as_path();
+    let engine = selection.target.load_kind(cfg.embed_mode, g4_check)?;
+    gaudium::engine::option_support::check_direct_load(&cfg, engine)?;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if let Some(h6) = [&g4_h6, &mg_h6, &q3_h6].into_iter().find_map(|h| h.as_deref()).or(direct_h6.as_deref()) {
+    if selection.target.measures_scales() {
         gaudium::engine::first_scales::ensure(&cfg, h6, false)?;
     }
     // (a Direct engine reads edited weights from a folder of their own, which is there until the end)
-    let (cfg, _edited) = if ik2_h6.is_some() || g4_h6.is_some() || mg_h6.is_some() || q3_h6.is_some() || direct_h6.is_some() {
+    let (cfg, _edited) = if !nemo {
         gaudium::weight_patch::view::direct(&cfg, &Default::default(), None)?
     } else {
         (cfg, None)
@@ -1504,66 +1443,32 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     }).transpose()?;
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
     gaudium::signals::install();
-    if let (Some(h6), true) = (g4_h6.as_deref(), g4_check) {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let mut engine: Box<dyn GenEngine> = {
+        let _ = (h6, q3_nic, g4_nic, mg_nic, ik2_nic, nc_nic);
+        return Err("Direct requires Linux x86-64".into());
+    };
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let mut engine: Box<dyn GenEngine> = match engine {
+        DirectEngine::Gemma4Check => {
             if all_prompts.len() != 1 {
                 return Err("--g4-direct-check runs one prompt".into());
             }
             return gaudium::engine::gemma4::direct::check(&cfg, h6, &all_prompts[0], params.max_new);
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        { let _ = h6; return Err("--g4-direct requires Linux x86-64".into()); }
-    }
-    let mut engine: Box<dyn GenEngine> = if let Some(h6) = ik2_h6.as_deref() {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        { gaudium::engine::inkling2::direct::worker::load(&cfg, h6, ik2_nic.as_deref())? }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        { let _ = h6; return Err("--ik2-direct requires Linux x86-64".into()); }
-    } else if let Some(h6) = g4_h6.as_deref() {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        { gaudium::engine::gemma4::direct::load(&cfg, h6, g4_nic.as_deref())? }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        { let _ = h6; return Err("--g4-direct requires Linux x86-64".into()); }
-    } else if let Some(h6) = mg_h6.as_deref() {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            match mg_dflash2.as_deref() {
-                Some(dir) => gaudium::engine::muse_glimmer::direct::load_spec(&cfg, h6, dir, mg_nic.as_deref())?,
-                None => gaudium::engine::muse_glimmer::direct::load(&cfg, h6, mg_nic.as_deref())?,
-            }
-        }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        { let _ = h6; return Err("--mg-direct requires Linux x86-64".into()); }
-    } else if let Some(h6) = q3_h6.as_deref() {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        { gaudium::engine::qwen3::direct::load(&cfg, h6, q3_nic.as_deref(), cfg.vision_max_patches > 0)? }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        { let _ = h6; return Err("--q3-direct requires Linux x86-64".into()); }
-    } else if let Some(h6) = nc_h6.as_deref() {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        { gaudium::engine::nemochonk::runtime::engine::open_live_with_nic(&cfg, h6, None, nc_nic.as_deref())? }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        { let _ = (h6, nc_nic); return Err("--nemochonk-direct requires Linux x86-64".into()); }
-    } else if let Some(h6) = direct_h6.as_deref() {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            gaudium::engine::qwen4::direct::load_with_profile(
-                &cfg,
-                h6,
-                None,
-                direct_options,
-                save_readout.as_deref(),
-                direct_nic.as_deref(),
-            )?
-        }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        {
-            let _ = h6;
-            return Err("--q4-direct requires Linux x86-64".into());
-        }
-    } else {
-        load_engine(&cfg)?
+        DirectEngine::Inkling2 => gaudium::engine::inkling2::direct::worker::load(&cfg, h6, ik2_nic.as_deref())?,
+        DirectEngine::Gemma4 => gaudium::engine::gemma4::direct::load(&cfg, h6, g4_nic.as_deref())?,
+        DirectEngine::MuseGlimmer => match mg_dflash2.as_deref() {
+            Some(dir) => gaudium::engine::muse_glimmer::direct::load_spec(&cfg, h6, dir, mg_nic.as_deref())?,
+            None => gaudium::engine::muse_glimmer::direct::load(&cfg, h6, mg_nic.as_deref())?,
+        },
+        DirectEngine::Qwen3 | DirectEngine::Qwen3Embed =>
+            gaudium::engine::qwen3::direct::load(&cfg, h6, q3_nic.as_deref(), cfg.vision_max_patches > 0)?,
+        DirectEngine::NemoChonk =>
+            gaudium::engine::nemochonk::runtime::engine::open_live_with_nic(&cfg, h6, None, nc_nic.as_deref())?,
+        DirectEngine::Qwen4 => gaudium::engine::qwen4::direct::load_with_profile(
+            &cfg, h6, None, direct_options, save_readout.as_deref(), direct_nic.as_deref(),
+        )?,
     };
     if let Some(v) = vision_in {
         engine.set_request_images(v.images.clone())?;
@@ -1720,13 +1625,13 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         // Direct manual steering runs on TPC without a NIC readout tap unless radar/probes/NIC were requested.
         let o = gaudium::nic::options::get();
         // NemoChonk only exchanges committed layers for an explicitly tapped request.
-        if nc_h6.is_some() && o.observatory && tapped.insight.is_none() {
+        if nemo && o.observatory && tapped.insight.is_none() {
             tapped.insight = Some(gaudium::nic::insight::InsightTap::new());
         }
         if o.asks_steer() && !o.radar && !o.asks_probes()
-            && ((g4_h6.is_some() && g4_nic.is_none())
-                || (mg_h6.is_some() && mg_nic.is_none())
-                || (q3_h6.is_some() && q3_nic.is_none()))
+            && ((gemma && g4_nic.is_none())
+                || (muse && mg_nic.is_none())
+                || (q3 && q3_nic.is_none()))
         {
             tapped.insight = None;
             insight_tap = None;
@@ -1998,7 +1903,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         runtime.finish_cli(engine.as_mut())?;
         eprintln!("[DFusion] {}", runtime.status());
     }
-    if direct_h6.is_some() || q3_h6.is_some() || mg_h6.is_some() {
+    if q4 || q3 || muse {
         let status = engine
             .teardown_status()
             .ok_or("missing Direct-SCAL teardown status")?;

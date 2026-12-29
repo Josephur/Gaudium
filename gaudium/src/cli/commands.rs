@@ -13,8 +13,8 @@ use gaudium::core::lifecycle::{DeviceGuard, ExpertSlotGuard, RecipeGuard, Reques
 use gaudium::core::shapes::{validate_gdn, validate_gqa, validate_hidden};
 use gaudium::engine::fp8_graph::{MeasuresScales, WeightPrecision};
 use gaudium::engine::fp8_pack::{default_fp8_dir, ACT_TABLE_FILE};
-use gaudium::engine::qwen3::{Qwen3Config, Qwen3GenParams, KV_CHUNK};
-use gaudium::engine::{load_engine, GenEngine};
+use gaudium::engine::qwen3::{Qwen3Config, KV_CHUNK};
+use gaudium::engine::{direct_target::DirectTarget, option_support::DirectEngine, GenEngine};
 use gaudium::fp8::{bf16_to_f32, f32_to_bf16_rne, load_act_sites, store_act_scales};
 use gaudium::model_spec::ModelSpec;
 use gaudium::safetensors::SafetensorsStore;
@@ -142,7 +142,7 @@ pub(super) fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     let mut no_cache = false;
     let mut verbose = false;
     // the Direct engine that measures, and its coefficients
-    let mut direct: Option<(String, PathBuf)> = None;
+    let mut direct = super::direct::DirectArgs::default();
     let mut check: Option<PathBuf> = None;
 
     let mut i = 0usize;
@@ -154,13 +154,12 @@ pub(super) fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        if direct.parse(flag, false, || next_val(&mut i, flag))? {
+            i += 1;
+            continue;
+        }
         match flag {
             "--fp8-calibrate" => {}
-            "--mg-direct" | "--q3-direct" | "--g4-direct" | "--q4-direct" => {
-                if direct.replace((flag.to_string(), next_val(&mut i, flag)?.into())).is_some() {
-                    return Err("name one Direct engine, once".into());
-                }
-            }
             "--check" => check = Some(next_val(&mut i, "--check")?.into()),
             "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
             "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
@@ -181,10 +180,16 @@ pub(super) fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     }
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
+    let text = gaudium::model_text::ModelText::open(&model_dir)?;
+    let detected = DirectTarget::checkpoint(&text);
+    let selected = direct.single(|| detected.clone())?;
+    if !selected.target.measures_scales() {
+        return Err(format!("{} has no FP8 activation scale collector", selected.target.engine.label()));
+    }
     // Direct Muse Glimmer has a place of its own to look when no directory is named.
-    let kernels_dir = match (kernels_dir, &direct) {
+    let kernels_dir = match (kernels_dir, selected.target.engine) {
         (Some(d), _) => d,
-        (None, Some((f, _))) if f == "--mg-direct" => PathBuf::new(),
+        (None, DirectEngine::MuseGlimmer) => PathBuf::new(),
         (None, _) => {
             return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())
         }
@@ -193,13 +198,13 @@ pub(super) fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
         return Err("--check measures a table and writes none: leave --out away".into());
     }
     let out = out.unwrap_or_else(|| default_fp8_dir(&model_dir).join(ACT_TABLE_FILE));
-    let q3_direct = direct.as_ref().is_some_and(|(flag, _)| flag == "--q3-direct");
+    let q3_direct = selected.target.engine == DirectEngine::Qwen3;
     let source = (q3_direct && check.is_none())
         .then(|| gaudium::engine::fp8_pack::Q3Source::of(&model_dir))
         .transpose().map_err(|e| format!("identify calibration checkpoint: {e}"))?;
     // the table the new measurement is held against: read before any card time
     let read = |path: &Path| {
-        if q3_direct || direct.is_none() {
+        if q3_direct {
             gaudium::engine::fp8_pack::read_q3_sites(path, &model_dir)
         } else {
             load_act_sites(path)
@@ -213,6 +218,7 @@ pub(super) fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
         return Err("the --check table has no scales".into());
     }
 
+    selected.check(detected?)?;
     // (without texts of the caller: our own)
     let own = if id_files.is_empty() && text_files.is_empty() { gaudium::engine::first_scales::texts() } else { vec![] };
     let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files, own)?;
@@ -226,21 +232,22 @@ pub(super) fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     cfg.fp8_calibrate = true;
 
     gaudium::signals::install();
-    let mut engine: Box<dyn MeasuresScales> = match &direct {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        Some((flag, h6)) => match flag.as_str() {
-            "--mg-direct" => Box::new(gaudium::engine::muse_glimmer::direct::load(&cfg, h6, None)?),
-            "--g4-direct" => gaudium::engine::gemma4::direct::calibrate(&cfg, h6)?,
-            "--q4-direct" => {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let mut engine: Box<dyn MeasuresScales> = {
+        let h6 = selected.h6.as_path();
+        match selected.target.engine {
+            DirectEngine::MuseGlimmer => Box::new(gaudium::engine::muse_glimmer::direct::load(&cfg, h6, None)?),
+            DirectEngine::Gemma4 => gaudium::engine::gemma4::direct::calibrate(&cfg, h6)?,
+            DirectEngine::Qwen4 => {
                 use gaudium::engine::qwen4::direct::{load_with_options, Options};
                 Box::new(load_with_options(&cfg, h6, None, Options::TOKEN)?)
             }
-            _ => Box::new(gaudium::engine::qwen3::direct::load(&cfg, h6, None, false)?),
-        },
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        Some(_) => return Err("the Direct engines require Linux x86-64".into()),
-        None => Box::new(load_engine(&cfg)?),
+            DirectEngine::Qwen3 => Box::new(gaudium::engine::qwen3::direct::load(&cfg, h6, None, false)?),
+            _ => return Err("Direct FP8 calibration supports Qwen3, Qwen4, Gemma 4 and Muse Glimmer".into()),
+        }
     };
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let mut engine: Box<dyn MeasuresScales> = return Err("Direct requires Linux x86-64".into());
     let mut rows = 0usize;
     for (name, ids) in &prompts {
         if gaudium::signals::term_requested() {
@@ -306,138 +313,9 @@ pub(super) fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// K/V calibration pass: a cold prefill of every given prompt on BF16 caches, after each of which
-/// the trunk's caches are read back for their per-head maxima (`core/kv_cache.rs`); writes the
-/// table an `--kv-cache fp8` load builds its scale tables from.
-pub(super) fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
-    let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
-    let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
-    let mut id_files: Vec<String> = Vec::new();
-    let mut text_files: Vec<String> = Vec::new();
-    let mut out: Option<PathBuf> = None;
-    let mut max_ctx: Option<u64> = None;
-    let mut precision = WeightPrecision::Auto;
-    let mut fp8_act: Option<PathBuf> = None;
-    let mut fp8_cache: Option<PathBuf> = None;
-    let mut cache_dir: Option<PathBuf> = None;
-    let mut no_cache = false;
-    let mut verbose = false;
-
-    let mut i = 0usize;
-    while i < args.len() {
-        let flag = args[i].as_str();
-        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
-            *idx += 1;
-            args.get(*idx)
-                .cloned()
-                .ok_or_else(|| format!("missing value for {name}"))
-        };
-        match flag {
-            "--kv-calibrate" => {}
-            "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
-            "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
-            "--prompt-ids-file" => id_files.push(next_val(&mut i, "--prompt-ids-file")?),
-            "--prompt-file" => text_files.push(next_val(&mut i, "--prompt-file")?),
-            "--out" => out = Some(PathBuf::from(next_val(&mut i, "--out")?)),
-            "--max-ctx" => {
-                max_ctx = Some(
-                    next_val(&mut i, "--max-ctx")?
-                        .parse()
-                        .map_err(|_| "invalid --max-ctx".to_string())?,
-                );
-            }
-            "--precision" => {
-                let s = next_val(&mut i, "--precision")?;
-                precision = WeightPrecision::parse(&s).ok_or_else(|| {
-                    format!("invalid --precision '{s}' (auto, bf16, fp8, fp8-all, hybrid-moe-fp8, lbf16)")
-                })?;
-            }
-            "--fp8-act" => fp8_act = Some(PathBuf::from(next_val(&mut i, "--fp8-act")?)),
-            "--fp8-cache" => fp8_cache = Some(PathBuf::from(next_val(&mut i, "--fp8-cache")?)),
-            "--cache-dir" => cache_dir = Some(PathBuf::from(next_val(&mut i, "--cache-dir")?)),
-            "--no-cache" => no_cache = true,
-            "--verbose" | "-v" => verbose = true,
-            other => return Err(format!("unknown --kv-calibrate argument '{other}'")),
-        }
-        i += 1;
-    }
-    let model_dir =
-        model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
-    let kernels_dir = kernels_dir
-        .ok_or_else(|| "missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())?;
-    let out = out.unwrap_or_else(|| gaudium::core::kv_cache::default_table_path(&model_dir));
-    let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files, vec![])?;
-    if prompts.is_empty() {
-        return Err("--kv-calibrate needs at least one --prompt-ids-file or --prompt-file".into());
-    }
-
-    let mut cfg = Qwen3Config::new(model_dir.clone(), kernels_dir);
-    cfg.max_ctx = calibration_ctx(max_ctx.unwrap_or(0), &prompts);
-    cfg.cache_dir = cache_dir;
-    cfg.no_cache = no_cache;
-    cfg.verbose = verbose;
-    cfg.precision = precision;
-    cfg.fp8_act = fp8_act;
-    cfg.fp8_cache = fp8_cache;
-    cfg.kv_calibrate = true;
-
-    gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = load_engine(&cfg)?;
-    let params = Qwen3GenParams {
-        max_new: 1,
-        stop_on_eos: false,
-        cache_prompt: false,
-        ..Qwen3GenParams::default()
-    };
-    let mut rows = 0usize;
-    for (name, ids) in &prompts {
-        if gaudium::signals::term_requested() {
-            return Err("cancelled before every prompt was measured: no table written".into());
-        }
-        let report = engine.generate_cancellable(
-            ids,
-            &params,
-            Some(gaudium::signals::term_flag()),
-            &mut |_| {},
-        )?;
-        if report.stopped_by_cancel {
-            return Err("cancelled before every prompt was measured: no table written".into());
-        }
-        engine.kv_measure(ids.len() as u64)?;
-        rows += ids.len();
-        eprintln!(
-            "[kv-calibrate] {name}: {} prompt tokens, prefill {:.1} ms",
-            ids.len(),
-            report.ttft_ms
-        );
-    }
-    let mut table = engine
-        .kv_calibration()
-        .ok_or_else(|| "this model's engine has no K/V calibration pass".to_string())?;
-    let model_name = model_dir
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    table.notes.push(format!(
-        "model {model_name}, {} prompts, {rows} rows, weights {:?}",
-        prompts.len(),
-        precision
-    ));
-    table.note_texts(&framing);
-    table.store(&out)?;
-    if verbose {
-        for (l, a) in &table.layers {
-            eprintln!("[kv-calibrate] layer {l}: K {:?} V {:?}", a.k, a.v);
-        }
-    }
-    println!(
-        "KV CALIBRATION OK: {} layers from {} prompts ({} rows) -> {}",
-        table.layers.len(),
-        prompts.len(),
-        rows,
-        out.display()
-    );
-    Ok(())
+/// Keep the command discoverable until Direct can produce and reload these tables.
+pub(super) fn run_kv_calibrate(_args: &[String]) -> Result<(), String> {
+    Err("Direct K/V scale calibration and reload are pending (#785). No scale table was written".into())
 }
 
 /// The context of a calibration run: `asked` positions, or as many as its longest prompt needs, with
@@ -821,7 +699,7 @@ pub(super) fn run_embed(args: &[String]) -> Result<(), String> {
     let mut mock_engine = false;
     let mut verbose = false;
     let mut texts: Vec<String> = Vec::new();
-    let mut q3_h6: Option<PathBuf> = None;
+    let mut direct = super::direct::DirectArgs::default();
     let mut precision = WeightPrecision::Auto;
     let (mut fp8_act, mut fp8_cache) = (None, None);
 
@@ -834,6 +712,10 @@ pub(super) fn run_embed(args: &[String]) -> Result<(), String> {
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        if direct.parse(flag, false, || next_val(&mut i, flag))? {
+            i += 1;
+            continue;
+        }
         match flag {
             "--embed" => {
                 if let Some(next) = args.get(i + 1) {
@@ -869,11 +751,6 @@ pub(super) fn run_embed(args: &[String]) -> Result<(), String> {
                     format!("invalid --pooling '{s}' (last, mean, cls)")
                 })?);
             }
-            "--q3-direct" => {
-                if q3_h6.replace(PathBuf::from(next_val(&mut i, "--q3-direct")?)).is_some() {
-                    return Err("duplicate --q3-direct".into());
-                }
-            }
             "--precision" => {
                 let s = next_val(&mut i, "--precision")?;
                 precision = WeightPrecision::parse(&s).ok_or_else(|| format!("invalid --precision '{s}' (auto, bf16, fp8)"))?;
@@ -900,6 +777,17 @@ pub(super) fn run_embed(args: &[String]) -> Result<(), String> {
 
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
     let spec = text.spec()?;
+    let selected = if mock_engine || build_cache {
+        None
+    } else {
+        let target = DirectTarget::from_spec(&text, &spec)?;
+        let selected = direct.single(|| Ok(target))?;
+        selected.check(target)?;
+        if spec.family != gaudium::model_spec::ModelFamily::Qwen3 {
+            return Err("Direct embeddings require a dense Qwen3 checkpoint".into());
+        }
+        Some(selected)
+    };
     let tok = text.tokenizer_for(&spec)?;
     let mut cfg = Qwen3Config::new(model_dir.clone(), kernels_dir);
     cfg.max_ctx = max_ctx;
@@ -910,17 +798,11 @@ pub(super) fn run_embed(args: &[String]) -> Result<(), String> {
     cfg.embed_batch = embed_batch;
     cfg.embed_pooling = pooling;
 
-    if q3_h6.is_some() && (build_cache || mock_engine) {
-        return Err("--q3-direct has no recipes to build and no mock engine".into());
+    if direct.configured() && (build_cache || mock_engine) {
+        return Err("Direct embeddings have no recipes to build and no mock engine".into());
     }
-    if q3_h6.is_some() {
-        gaudium::engine::option_support::check_direct_load(
-            &cfg,
-            gaudium::engine::option_support::DirectEngine::Qwen3Embed,
-        )?;
-    }
-    if q3_h6.is_none() && (precision.converts() || fp8_act.is_some() || fp8_cache.is_some()) {
-        return Err("FP8 weights of an embedding model need --q3-direct".into());
+    if (mock_engine || build_cache) && (precision.converts() || fp8_act.is_some() || fp8_cache.is_some()) {
+        return Err("FP8 embedding weights require a Direct load".into());
     }
     if precision == WeightPrecision::Lbf16 {
         return Err("--precision lbf16 is currently only wired for Direct Muse Glimmer (not embeddings)".into());
@@ -949,13 +831,13 @@ pub(super) fn run_embed(args: &[String]) -> Result<(), String> {
     gaudium::signals::install();
     let mut engine: Box<dyn GenEngine> = if mock_engine {
         Box::new(gaudium::engine::mock::MockEngine::load(&cfg, 60.0)?)
-    } else if let Some(h6) = q3_h6.as_deref() {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        { gaudium::engine::qwen3::direct::load(&cfg, h6, None, false)? }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        { let _ = h6; return Err("--q3-direct requires Linux x86-64".into()); }
     } else {
-        load_engine(&cfg)?
+        let selected = selected.ok_or("missing Direct embedding target")?;
+        gaudium::engine::option_support::check_direct_load(&cfg, selected.target.load_kind(true, false)?)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        { gaudium::engine::qwen3::direct::load(&cfg, &selected.h6, None, false)? }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        { return Err("Direct requires Linux x86-64".into()); }
     };
     let report = engine.embed_batch(
         &items,

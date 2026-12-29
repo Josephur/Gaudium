@@ -1,5 +1,5 @@
 //! Select owners by the exact served ID. Two IDs may share a checkpoint
-//! and have different capabilities. Ordinary Wave entries keep their options.
+//! and have different capabilities. Every live text alias requires an owner.
 use super::super::{engine_config_of, served_max_ctx, CardQueueConfig, ServerConfig};
 use super::{GenEngine, Qwen3Config, KV_CHUNK};
 use crate::{engine::direct_beside::Beside, model_spec::ModelFamily};
@@ -20,16 +20,7 @@ pub struct DirectAliases<'a> {
     pub profile: Option<PathBuf>,
 }
 
-/// The families with a Direct owner and the flag that names their aliases. An array over the
-/// families is in this order.
-const FAMILIES: [(&str, ModelFamily); 6] = [
-    ("--q3-direct-model", ModelFamily::Qwen35Dense),
-    ("--q4-direct-model", ModelFamily::Qwen4Moe),
-    ("--mg-direct-model", ModelFamily::MuseGlimmer),
-    ("--g4-direct-model", ModelFamily::Gemma4),
-    ("--ik2-direct-model", ModelFamily::Inkling2),
-    ("--nemochonk-direct-model", ModelFamily::NemoChonk),
-];
+use crate::engine::direct_target::{DirectTarget, FAMILIES};
 
 /// The card queue hands out one card.
 pub(in crate::server) const ONE_QUEUE: &str = "a model on several cards (--cards) cannot wait in the card queue, which grants one card";
@@ -377,6 +368,59 @@ fn selected<'a>(models: impl Iterator<Item = &'a str>, requested: &[String]) -> 
     select_families(models, [&[], requested, &[], &[], &[], &[]])
 }
 
+/// Keep each explicit alias assignment and infer the remaining text owners
+/// from checkpoint metadata. Images have their own registry and lifecycle.
+pub fn complete_direct_selection(
+    models: &[crate::server::ModelSpecEntry],
+    selected: &mut PerFamily<Vec<String>>,
+) -> Result<(), String> {
+    if selected.iter().any(|group| !group.is_empty()) {
+        select_families(models.iter().map(|m| m.id.as_str()), selected.each_ref().map(Vec::as_slice))?;
+    }
+    for model in models {
+        if model.dir.join("model_index.json").is_file() || selected.iter().any(|ids| ids.contains(&model.id)) {
+            continue;
+        }
+        let text = crate::model_text::ModelText::open(&model.dir)?;
+        let owner = DirectTarget::checkpoint(&text).map_err(|e| format!("model '{}': {e}", model.id))?;
+        let slot = FAMILIES.iter().position(|&t| t == owner).ok_or("unknown Direct family")?;
+        selected[slot].push(model.id.clone());
+    }
+    Ok(())
+}
+
+// Validate every checkpoint before the first calibration can take a card.
+// TODO(rusty-bends-overhaul): each live text alias has exactly one matching Direct owner.
+fn check_owners(cfg: &ServerConfig, owners: &PerFamily<Option<DirectAliases<'_>>>) -> Result<(), String> {
+    for (family, aliases) in FAMILIES.iter().zip(owners) {
+        if aliases.as_ref().is_some_and(|a| !a.h6.is_file()) {
+            return Err(format!("{} needs an H6 file", family.alias));
+        }
+    }
+    for model in &cfg.models {
+        let selected = owners.iter().position(|o| o.as_ref().is_some_and(|a| a.ids.contains(&model.id)));
+        if model.dir.join("model_index.json").is_file() {
+            if selected.is_some() {
+                return Err(format!("image alias '{}' cannot be assigned to a text owner", model.id));
+            }
+            continue;
+        }
+        let i = selected.ok_or_else(|| format!("missing Direct owner for alias '{}'", model.id))?;
+        let target = FAMILIES[i];
+        if matches!(target.family, ModelFamily::Qwen35Dense | ModelFamily::Qwen4Moe)
+            && cfg.per_model.iter().any(|(id, opts)| *id == model.id && opts.own_mtp)
+        {
+            return Err(format!("model '{}': Direct checkpoint MTP for Qwen is pending (#784)", model.id));
+        }
+        let text = crate::model_text::ModelText::open(&model.dir)?;
+        let actual = DirectTarget::checkpoint(&text).map_err(|e| format!("model '{}': {e}", model.id))?;
+        if target != actual {
+            return Err(format!("{} '{}' conflicts with the checkpoint. Its selector is {}", target.alias, model.id, actual.flag));
+        }
+    }
+    Ok(())
+}
+
 fn select_families<'a>(
     models: impl Iterator<Item = &'a str>,
     selected: PerFamily<&[String]>,
@@ -388,7 +432,8 @@ fn select_families<'a>(
         }
     }
     let mut seen = BTreeSet::new();
-    for ((flag, _), ids) in FAMILIES.iter().zip(selected) {
+    for (target, ids) in FAMILIES.iter().zip(selected) {
+        let flag = target.alias;
         for id in ids {
             if !available.contains(id.as_str()) || !seen.insert(id) {
                 return Err(format!("unknown or repeated {flag} '{id}'"));
@@ -790,7 +835,7 @@ pub(in crate::server) fn select_for_tests(ids: PerFamily<Vec<String>>, h6: PathB
 /// The family whose Direct owner serves `id`; `None` when no Direct owner serves it.
 pub(in crate::server) fn family_of(id: &str) -> Option<ModelFamily> {
     let named = |f: &Option<(Vec<String>, PathBuf, Option<PathBuf>)>| f.as_ref().is_some_and(|(ids, ..)| ids.iter().any(|own| own == id));
-    SELECTION.get()?.families.iter().position(named).map(|f| FAMILIES[f].1)
+    SELECTION.get()?.families.iter().position(named).map(|f| FAMILIES[f].family)
 }
 
 /// Why a start does not take a model: it needs more of the card than a load may use, or anything else.
@@ -917,7 +962,8 @@ fn runs_alone(family: crate::model_spec::ModelFamily, seeded: bool) -> bool {
 pub(in crate::server) fn prepare(cfg: &mut ServerConfig, owners: PerFamily<Option<&DirectAliases<'_>>>) -> Result<(), String> {
     // Resolve the direct owner before reading the drafter or vision plan.
     // A seed may be the only option supplied for a model.
-    for (aliases, (_, family)) in owners.into_iter().zip(FAMILIES) {
+    for (aliases, target) in owners.into_iter().zip(FAMILIES) {
+        let family = target.family;
         let Some(aliases) = aliases else { continue };
         if aliases.profile.as_ref().is_some_and(|p| !p.is_absolute() || !p.is_dir()) {
             return Err("Direct NIC profile must be an absolute directory".into());
@@ -1618,8 +1664,8 @@ pub fn run_routed_server(
         return Err("Direct routing cannot use profile windows".into());
     }
     let options = crate::nic::options::get();
-    let captures = owners.iter().zip(FAMILIES).all(|(owner, (_, family))| {
-        owner.is_none() || family == ModelFamily::NemoChonk
+    let captures = owners.iter().zip(FAMILIES).all(|(owner, target)| {
+        owner.is_none() || target.family == ModelFamily::NemoChonk
     });
     if options.watchdog || options.recorder || (options.capture_dir.is_some() && !captures)
     {
@@ -1650,6 +1696,9 @@ pub fn run_routed_server(
                     id, nc.profile.is_some(), false, false,
                 )?;
             }
+        }
+        if cfg.mock_engine.is_none() {
+            check_owners(&cfg, &owners)?;
         }
         // (before the first plan, which reads the tables; the mock engine has no card to measure on)
         for family in owners.iter().flatten().filter(|_| cfg.mock_engine.is_none()) {
@@ -1727,8 +1776,6 @@ mod tests {
             assert!(!routes.selects(id));
             assert!(!routes.direct_alias(id));
         }
-        assert!(Comparison::WaveSteps.selects("q4"));
-        assert!(!Comparison::WaveSteps.direct_alias("q4"));
     }
 
     #[test]
