@@ -33,6 +33,33 @@ When adding a flag or variable, update the help in `gaudium/src/cli/usage.rs` or
 `usage_generate.rs`. From `gaudium/`, run
 `GAUDIUM_UPDATE_REFERENCE=1 cargo test --locked --test reference_docs` to refresh this page.
 
+## Native checkpoint tool
+
+With `RATTLE_HOME` pointing to the pinned OpenRattle source checkout, run `tools/rattle/native checkpoint` at the repository root. The last line names the binary. The driver compiles the shared files, text, token-ID parsing and frozen decision sources directly with OpenRattle. It uses the system C linker for the host image and writes a JSON build record beside the executable. Cargo and a device installation are unnecessary for this tool.
+
+```sh
+checkpoint=$(tools/rattle/native checkpoint)
+"$checkpoint" inspect /path/to/checkpoint
+"$checkpoint" inspect /path/to/shard.safetensors
+"$checkpoint" tokenize /path/to/checkpoint 'A short prompt'
+"$checkpoint" detokenize /path/to/checkpoint '42, 93'
+```
+
+`inspect` lists SafeTensors names, types, shapes and byte counts in name order. It reads headers and checks file identity. Payload contents, architecture support, memory admission and generation are outside its scope. `tokenize` and `detokenize` accept directory tokenizers and also accept the spellings `--tokenize` and `--detokenize`. Use the main engine for GGUF metadata and full model inspection.
+
+This host image is linked with `--unproved`. To compare tokenization with a Cargo-built engine and check indexed, malformed and truncated SafeTensors files, run `tools/rattle/check-checkpoint "$checkpoint" /path/to/gaudium`. The comparison creates synthetic files locally and needs no checkpoint or accelerator.
+
+## Host allocator and signal checks
+
+Use `cargo test --locked -p gaudium-pictures --test host_contract` in `gaudium/` for the Rust build. For the native OpenRattle build, run these commands from the project root.
+
+```sh
+host_check=$(tools/rattle/native host-check)
+"$host_check"
+```
+
+Both programs check heap ownership and reallocation across nested scopes, independent per-thread counts, PDF extraction and memory limits, and shutdown signals on Linux x86-64. Run the signal checks in their own process. The native build uses OpenRattle’s heap for allocation and for the meter’s private table. It compiles the media modules without the accelerator SDK. This is an unproved host test. It does not exercise panic recovery, device shutdown or firmware.
+
 ## Rapid experiment commands
 
 See [Rapid](rapid.md) for examples, safety checks and results. Use `tools/rapid COMMAND --help` for details. `plan` is offline. Only `run` without `--prepare-only` requests a grant.
@@ -3044,7 +3071,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_VIT_PATCHES` | `engine::direct_vit::qwen_vl::tests::card_times_of_a_picture` (`--ignored`) | The largest picture, in patches, the timed encoder has programs for; 8,192 without it |
 | `GAUDIUM_VIT_REFS` | `card_tower_matches_a_reference` of `engine::gemma4::direct::image::tests` and `engine::inkling2::direct::image::tests` (`--ignored`) | Gemma 4: the output directory of `tests/data/vision/gemma4/make_gemma4_refs.py` for that checkpoint. The test leaves its own soft tokens beside them (`<stem>.got.bf16`, for `cmp_soft.py`). Inkling 2: a directory of pictures `<stem>.png`, each with `<stem>.tower.f32`, the rows a 32-bit run of the original vision tower makes of it. |
 | `GAUDIUM_VIT_IMAGE` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision` (`--ignored`) | The PPM image those checks shrink to two sizes and encode. |
-| `GAUDIUM_NEMOCHONK_DIR` | `engine::nemochonk::spec::tests::checkpoint_dir_from_env_validates_every_tensor_and_byte` (`--ignored`) | A NemoChonk checkpoint directory (`params.json` and `consolidated.safetensors.index.json`) verified against the tensor and byte catalog of `spec.rs`. |
+| `GAUDIUM_NEMOCHONK_DIR` | `model_spec::nemochonk::tests::checkpoint_dir_from_env_validates_every_tensor_and_byte` (`--ignored`) | A NemoChonk checkpoint directory (`params.json` and `consolidated.safetensors.index.json`) verified against the tensor and byte catalog of `model_spec/nemochonk/`. |
 | `GAUDIUM_NEMO_REF` | `engine::nemochonk::sparse::card_tests::card_dsa_real_nano_block3_against_n1_ref` (`--ignored`, needs the card) | Directory containing per-block 32-bit reference `.npy` dumps for a prompt (`prefill_block_*`, `decode_00_block_*`) compared against real on-card Sparse MQA execution. |
 | `GAUDIUM_PCI` | `engine::nemochonk::cards::prefill_cache::tests` (`--ignored`, needs the card) | Target card PCI address (`domain:bus:device.function`) for ignored cached-prefill single-card tests. |
 | `GAUDIUM_TEKKEN_JSON` | `tokenizer::tekken::tests::real_tekken_json_loads_and_roundtrips`, `server::chat::tests::real_tekken_matches_reference_corpus_token_for_token` (`--ignored`) | Path to a real Tekken v15 `tekken.json` tokenizer file verified for exact roundtrip and cross-checked token for token against a reference corpus. |
@@ -3053,6 +3080,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_NEMO_REF_DIR` | `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference` (`--ignored`, needs the card) | Directory holding 32-bit processor reference vision dumps (`vision/<name>_emb.npy`) for the checkpoint named by `GAUDIUM_NEMO_MODEL`. |
 | `GAUDIUM_NEMO_INPUTS_DIR` | `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference` (`--ignored`, needs the card) | Directory holding input `.npy` (CHW f32) and `.png` pictures corresponding to the dumps under `GAUDIUM_NEMO_REF_DIR`. |
 | `GAUDIUM_NEMO_MAX_PATCHES` | `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference` (`--ignored`, needs the card) | Optional patch-count override for the NemoChonk Direct vision card test (`0` or unset defaults to `(max_image_size / patch_size)^2`, 12,100 patches). |
+| `GAUDIUM_DIRECT_PLANNER` | `tests/direct_planner.rs` (`the_native_planner_answers_as_rust_does`, `--ignored`) | A program that speaks the words of the [Direct planner](direct-planner.md): the test gives it its requests within 384 MiB of address space and takes no answer but the one this build gives. `tools/rattle/planner check` builds the program from the engine's planner files with OpenRattle and runs the test. |
 | `GAUDIUM_UPDATE_KERNEL_SOURCES` | `tests/direct_kernel_sources.rs` | `1` = record the current sources of the pinned Direct kernels in `kernels/tpc/direct_sources.txt`. It takes the rebuilt kernel directory and refuses objects without a pin. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 

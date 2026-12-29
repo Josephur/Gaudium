@@ -1656,7 +1656,7 @@ fn seed_graphs_are_the_target_nodes_of_the_drafter_graphs() -> Result<()> {
                 assert!(seed.len() < full.len() || *t == 1, "T{t}");
                 for (a, b) in seed.iter().zip(&full) {
                     assert_eq!((a.name, a.guid), (b.name, b.guid), "T{t}");
-                    let shape = |n: &crate::synapse::graph::NodeIoView<'_>| {
+                    let shape = |n: &crate::graph::NodeIoView<'_>| {
                         n.inputs
                             .iter()
                             .chain(&n.outputs)

@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.direct_planner.crate.given use bounds-waits_hold-given, bounds-places_hold-given, bounds-edges_hold-given
+from Rattle.direct_planner.specs use item
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub bounds-waits_hold {𝓁} : bounds-waits_hold-given {𝓁, _}
+bounds-waits_hold = record {
+  loop-i = λ now. (k : ℕ) → k < now.i → (item now.list.now k < now.args.at) × (0 < k → item now.list.now (k - 1) < item now.list.now k);
+  loop-i-measure = λ now. length now.list - now.i;
+}
+
+abbrev pub bounds-places_hold {𝓁} : bounds-places_hold-given {𝓁, _}
+bounds-places_hold = record {
+  loop-k = λ now. (length now.order.now ≡ length now.at.now) × ((j : ℕ) → j < now.k → (item now.order.now j < length now.at.now) × (item now.at.now (item now.order.now j) ≡ j));
+  loop-k-measure = λ now. length now.order - now.k;
+}
+
+abbrev pub bounds-edges_hold {𝓁} : bounds-edges_hold-given {𝓁, _}
+bounds-edges_hold = record {
+  loop-e = λ now. (length now.before.now ≡ length now.behind.now) × ((j : ℕ) → j < now.e → (item now.before.now j < length now.at.now) × (item now.behind.now j < length now.at.now) × (item now.at.now (item now.before.now j) < item now.at.now (item now.behind.now j)));
+  loop-e-measure = λ now. length now.before - now.e;
+}
