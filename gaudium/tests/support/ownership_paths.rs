@@ -98,6 +98,7 @@ pub(super) struct Reference {
     scope: Scope,
     features: Features,
     pub(super) path: Module,
+    call: bool,
     // Type aliases and in-place paths never qualify for an import re-export exception.
     pub(super) import: Option<(String, bool)>,
 }
@@ -302,7 +303,8 @@ pub(super) struct Tree {
     pub(super) modules: BTreeSet<Module>,
     pub(super) references: Vec<Reference>,
     imports: BTreeMap<(Module, Scope, String), Vec<usize>>,
-    declarations: BTreeMap<Module, Vec<Features>>,
+    type_declarations: BTreeMap<Module, Vec<Features>>,
+    call_declarations: BTreeMap<Module, Vec<Features>>,
     pub(super) overrides: Vec<(Site, Module, String, Features)>,
     override_targets: BTreeMap<Module, Vec<(Module, Features)>>,
     pub(super) exports: Vec<(Site, String)>,
@@ -365,15 +367,25 @@ impl Tree {
                 line: t[i].1,
             };
             if let [(Tok::Word(kind), _), (Tok::Word(name), _), ..] = &t[i..] {
-                if matches!(kind.as_str(), "struct" | "enum" | "union" | "trait" | "mod")
-                    && scope().is_empty()
-                {
+                let declares_type =
+                    matches!(kind.as_str(), "struct" | "enum" | "union" | "trait" | "mod");
+                // A tuple constructor binds a value too. A braced struct does not.
+                let callable = kind == "fn" || (kind == "struct" && punct(i + 2, '('));
+                if (declares_type || callable) && scope().is_empty() {
                     let mut declared = at.clone();
                     declared.push(name.clone());
-                    self.declarations
-                        .entry(declared)
-                        .or_default()
-                        .push(features());
+                    if declares_type {
+                        self.type_declarations
+                            .entry(declared.clone())
+                            .or_default()
+                            .push(features());
+                    }
+                    if callable {
+                        self.call_declarations
+                            .entry(declared)
+                            .or_default()
+                            .push(features());
+                    }
                 }
             }
             match &t[i].0 {
@@ -555,6 +567,7 @@ impl Tree {
                             scope: scope(),
                             features: features(),
                             path,
+                            call: false,
                             import: (w != "type").then_some((name, public)),
                         });
                     }
@@ -595,7 +608,10 @@ impl Tree {
                 }
                 Tok::Word(w)
                     if t.get(i + 1).is_some_and(|x| x.0 == Tok::Sep)
-                        && !matches!(w.as_str(), "return" | "as" | "impl" | "dyn" | "yield") =>
+                        && !matches!(
+                            w.as_str(),
+                            "return" | "as" | "impl" | "for" | "dyn" | "yield"
+                        ) =>
                 {
                     let mut path = vec![w.clone()];
                     if i > 0 && t[i - 1].0 == Tok::Sep {
@@ -614,6 +630,7 @@ impl Tree {
                             scope: scope(),
                             features: features(),
                             path,
+                            call: punct(end + 1, '('),
                             import: None,
                         });
                         i = end;
@@ -787,12 +804,21 @@ impl Tree {
                 ] {
                     if let Some(ids) = ids {
                         if glob {
+                            // Only the last component of a qualified call is a value.
+                            // Keep the original call site across re-export hops.
+                            let call = self.references[source].call && j + 1 == target.len();
                             let imports = named
                                 .into_iter()
                                 .flatten()
-                                .map(|&id| &self.references[id].features);
-                            let declared =
-                                self.declarations.get(&target[..=j]).into_iter().flatten();
+                                .map(|&id| &self.references[id])
+                                .filter(|r| !call || r.import.is_some())
+                                .map(|r| &r.features);
+                            let declarations = if call {
+                                &self.call_declarations
+                            } else {
+                                &self.type_declarations
+                            };
+                            let declared = declarations.get(&target[..=j]).into_iter().flatten();
                             if features.covered_by(imports.chain(declared)) {
                                 continue;
                             }

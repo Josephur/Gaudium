@@ -881,24 +881,68 @@ fn absolute_sdk_paths_ignore_local_aliases() {
                 use ::g2cf_exec::runtime::dag::{DagBinder, DagSession};
                 use crate::facade::Live;
                 fn handle(_: ::g2cf_exec::runtime::dag::PreparedDag) {}
+                trait Marker {}
+                impl Marker for ::g2cf_exec::runtime::dag::DagSession {}
             }
         }
     "#,
         )],
     );
     let bad = engine_violations(&tree, false);
-    assert_eq!(bad.len(), 4, "{bad:#?}");
+    assert_eq!(bad.len(), 5, "{bad:#?}");
     for (line, name) in [
         (10, "DagBinder"),
         (10, "DagSession"),
         (11, "DagSession"),
         (12, "PreparedDag"),
+        (14, "DagSession"),
     ] {
         let edge = format!(
             "src/lib.rs:{line} [engine::direct_prompt] -> g2cf_exec::runtime::dag::{name}:"
         );
         assert!(bad.iter().any(|e| e.starts_with(&edge)), "{bad:#?}");
     }
+}
+
+#[test]
+fn a_named_field_struct_does_not_shadow_a_glob_function_call() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        mod bridge { pub use crate::engine::qwen4::{Shape, Tuple, local}; }
+        mod facade {
+            pub use crate::bridge::*;
+            pub struct Shape { pub rows: usize }
+            pub struct Tuple(pub usize);
+            pub fn local() {}
+        }
+        mod engine {
+            pub mod qwen4 {
+                pub fn Shape() {}
+                pub fn Tuple(_: usize) {}
+                pub fn local() {}
+            }
+            mod direct_prompt {
+                fn probe() {
+                    let _: crate::facade::Shape = crate::facade::Shape { rows: 1 };
+                    let _ = crate::facade::Tuple(1);
+                    crate::facade::local();
+                    crate::facade::Shape();
+                }
+            }
+        }
+    "#,
+        )],
+    );
+    assert_eq!(
+        engine_violations(&tree, false),
+        BTreeSet::from([
+            "src/lib.rs:20 [engine::direct_prompt] -> engine::qwen4::Shape: sibling family dependency"
+                .to_owned()
+        ])
+    );
 }
 
 #[test]
