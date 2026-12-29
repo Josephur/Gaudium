@@ -108,6 +108,16 @@ impl Options {
             .unwrap_or_default()
     }
 
+    /// Only the five Direct owners that load a patched view can edit checkpoint tensors.
+    pub fn validate_aliases(
+        &self,
+        cfg: &crate::server::ServerConfig,
+        [q3, q4, mg, g4, ik2, _nc]: [&[String]; crate::engine::direct_target::FAMILIES.len()],
+    ) -> Result<(), String> {
+        let direct = [q3, q4, mg, g4, ik2].concat();
+        self.validate_server(&cfg.models, &direct, cfg.mock_engine.is_some(), false)
+    }
+
     pub fn validate_server(
         &self,
         models: &[crate::server::ModelSpecEntry],
@@ -127,13 +137,20 @@ impl Options {
             }
         }
         for m in models {
-            if direct.contains(&m.id) {
-                for patch in self.for_model(Some(&m.id)).iter().chain(&self.live_for(&m.id)) {
-                    view::check(&m.dir, patch).map_err(|e| format!("{}: {e}", m.id))?;
-                }
-            } else if self.for_model(Some(&m.id)).is_some() || !self.live_for(&m.id).is_empty() {
-                validate_model(&m.dir, &crate::engine::model_spec(&m.dir)?)?;
+            self.validate_alias(&m.id, &m.dir, direct.contains(&m.id))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_alias(&self, id: &str, dir: &Path, patched_view: bool) -> Result<(), String> {
+        let initial = self.for_model(Some(id));
+        let live = self.live_for(id);
+        if patched_view {
+            for patch in initial.iter().chain(&live) {
+                view::check(dir, patch).map_err(|e| format!("{id}: {e}"))?;
             }
+        } else if initial.is_some() || !live.is_empty() {
+            validate_model(dir, &crate::engine::model_spec(dir)?)?;
         }
         Ok(())
     }

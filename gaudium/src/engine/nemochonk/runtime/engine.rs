@@ -1481,6 +1481,10 @@ pub(crate) fn open_live_for_alias(
     direct_nic: Option<&Path>,
     model_label: &str,
 ) -> Result<Box<dyn GenEngine>, String> {
+    // TODO(rusty-bends-overhaul): a single-card queue lease never reaches a multi-card NemoChonk launch.
+    if grant.is_some() && parse_pci_list(&resolve_cards_list(cfg.cards.as_deref())?)?.len() > 1 {
+        return Err("a model on several cards (--cards, GAUDIUM_CARDS or IG_PCI) cannot wait in the card queue, which grants one card".into());
+    }
     let prefill_buckets = prefill_buckets_from_env()?;
     // Before any card opens: the cards read the same variable and refuse the same values.
     let lane_spread = LaneSpread::from_env()?;

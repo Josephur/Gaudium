@@ -153,7 +153,7 @@ make -C kernels -j"$(nproc)"
 
 # Engine: checks every Bend law (needs Lean with BEND_VERDICT=require), then builds
 cd gaudium
-BEND_VERDICT=require cargo build --release
+BEND_VERDICT=require cargo build --release --features release
 cargo test
 
 # Web UI tests
@@ -162,6 +162,8 @@ cd ../ui && node --test test/
 
 The verified core and the Rust tests build and run without a Gaudi card; only running a
 model needs one.
+
+For `tools/rattle/native`, see the [native OpenRattle build and host prerequisites](docs/reference.md#native-openrattle-prerequisites).
 
 ## Running
 

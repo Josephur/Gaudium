@@ -695,14 +695,14 @@ impl DirectPlan {
     pub(crate) fn admit(&self) -> Result<(), String> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            use super::first_scales::Scales;
             self.check_cards(self.in_worker())?;
-            let scales = Scales::of(
-                &self.cfg,
-                self.ensure_first_scales && self.target.measures_scales(),
-            );
-            self.admit_owner(scales)?;
-            if scales == Scales::Pending || self.in_worker() {
+            // TODO(rusty-bends-overhaul): a load is admitted without its table only if `prepare` makes that table first.
+            let to_make = (self.ensure_first_scales && self.target.measures_scales())
+                .then(|| super::first_scales::table_to_make(&self.cfg))
+                .flatten();
+            let measures = to_make.is_some();
+            super::fp8_pack::with_tables_to_come(to_make, || self.admit_owner())?;
+            if measures || self.in_worker() {
                 crate::child_program::check()?;
             }
         }
@@ -715,20 +715,18 @@ impl DirectPlan {
     fn admit_calibrator(&self) -> Result<(), String> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            use super::first_scales::Scales::Read;
             self.check_cards(false)?;
             let cfg = &self.cfg;
             match self.engine {
-                DirectEngine::Qwen3 => super::qwen3::direct::admit_load(cfg, false, Read)?,
+                DirectEngine::Qwen3 => super::qwen3::direct::admit_load(cfg, false)?,
                 DirectEngine::Qwen4 => super::qwen4::direct::admit_load(
                     cfg,
                     self.calibrator_qwen4_options(),
                     None,
                     false,
-                    Read,
                 )?,
                 DirectEngine::MuseGlimmer => {
-                    super::muse_glimmer::direct::admit_load(cfg, false, Read)?
+                    super::muse_glimmer::direct::admit_load(cfg, false)?
                 }
                 DirectEngine::Gemma4 => super::gemma4::direct::admit_calibration(cfg)?,
                 _ => return Err(NO_CALIBRATOR.into()),
@@ -746,31 +744,30 @@ impl DirectPlan {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn admit_owner(&self, scales: super::first_scales::Scales) -> Result<(), String> {
+    fn admit_owner(&self) -> Result<(), String> {
         let nic = self.nic.is_some();
         let cfg = &self.owner_config();
         match self.engine {
             DirectEngine::Qwen3 if cfg.lanes > 1 => {
-                super::qwen3::direct::batch_worker::admit_load(cfg, nic, scales)
+                super::qwen3::direct::batch_worker::admit_load(cfg, nic)
             }
             DirectEngine::Qwen3 | DirectEngine::Qwen3Embed => {
-                super::qwen3::direct::admit_load(cfg, nic, scales)
+                super::qwen3::direct::admit_load(cfg, nic)
             }
             DirectEngine::Qwen4 if cfg.lanes > 1 => {
-                super::qwen4::direct::batch_worker::admit_load(cfg, nic, scales)
+                super::qwen4::direct::batch_worker::admit_load(cfg, nic)
             }
             DirectEngine::Qwen4 => super::qwen4::direct::admit_load(
                 cfg,
                 self.resolved_qwen4_options()?,
                 self.specializations.qwen4_save_readout.as_deref(),
                 nic,
-                scales,
             ),
             DirectEngine::MuseGlimmer => {
-                super::muse_glimmer::direct::admit_load(cfg, nic, scales)
+                super::muse_glimmer::direct::admit_load(cfg, nic)
             }
-            DirectEngine::Gemma4 => super::gemma4::direct::admit_load(cfg, nic, scales),
-            DirectEngine::Gemma4Check => super::gemma4::direct::admit_load(cfg, false, scales),
+            DirectEngine::Gemma4 => super::gemma4::direct::admit_load(cfg, nic),
+            DirectEngine::Gemma4Check => super::gemma4::direct::admit_load(cfg, false),
             DirectEngine::Inkling2 => {
                 use super::inkling2::direct::worker;
                 worker::admit_load(cfg, worker::own_profile(self.nic.as_deref()).is_some())

@@ -847,18 +847,12 @@ fn edited_engine_preserves_weight_patch_view_lifetime_drop_order_and_zero_overhe
     let ckpt_dir = TempDir::new("patch-ckpt");
     let model_dir = write_bf16_safetensors_checkpoint(&ckpt_dir, &qwen3_dense_json(false));
 
-    let patch_file = root.write(
-        "patch.json",
-        br#"{"format":"gaudium-patch-1","name":"scale-norm","weights":[{"tensor":"norm.weight","op":"scale","value":1.05}]}"#,
+    let patch = Arc::new(
+        crate::weight_patch::Patch::parse(
+            r#"{"format":"gaudium-patch-1","name":"scale-norm","weights":[{"tensor":"norm.weight","op":"scale","value":1.05}]}"#,
+        )
+        .unwrap(),
     );
-    let mut opts = crate::weight_patch::Options::default();
-    let mut args = vec![
-        "gaudium".into(),
-        "--weight-patch".into(),
-        patch_file.to_string_lossy().into_owned(),
-    ];
-    assert!(opts.take_one(&mut args).unwrap());
-    let patch = opts.for_model(None).unwrap();
 
     // Standalone live_patches are refused (never silently dropped).
     let mut live_cfg = EngineConfig::new(model_dir.clone(), root.path().join("kernels"));
@@ -1528,13 +1522,28 @@ fn named_cards_and_draft_widths_are_run_or_refused() {
     }
 }
 
+/// What an owner says of `cfg` before the table of its activation scales is measured.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn before_its_table(cfg: &EngineConfig, owner: impl FnOnce(&EngineConfig) -> Result<(), String>) -> Result<(), String> {
+    use crate::engine::fp8_pack::{act_path_of, with_tables_to_come};
+    with_tables_to_come([act_path_of(cfg)], || owner(cfg))
+}
+
+/// What the one-lane Qwen4 load of a server's worker decides.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn served(cfg: &EngineConfig) -> Result<(), String> {
+    use crate::engine::qwen4::direct::{decode, Options};
+    let ask = decode::Ask { resume: None, options: Options::TOKEN, readout: None, profile: false, remote: true };
+    decode::admit(cfg, ask, false).map(drop)
+}
+
 /// Standalone 1-lane Qwen4 offline memory planning accepts pinned DFlash2 widths (`draft_k = [3]`)
 /// just like preflight and live execution, while server admission and server planning still refuse
 /// them (`Direct serving chooses DFlash2 width per request`).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn qwen4_standalone_planner_accepts_pinned_dflash2_width_while_server_refuses_it() {
-    use crate::engine::{first_scales::Scales, qwen4::direct};
+    use crate::engine::qwen4::direct;
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None), ("GAUDIUM_FP8_ACT", None)]);
     let root = TempDir::new("q4-pinned-width");
@@ -1577,7 +1586,7 @@ fn qwen4_standalone_planner_accepts_pinned_dflash2_width_while_server_refuses_it
     let spec = crate::engine::model_spec(&dir).unwrap();
     let srv_bytes = direct::Options::TOKEN.verifier_bytes(&spec, &pinned, false).unwrap_err();
     assert!(srv_bytes.contains("Direct serving chooses DFlash2 width per request"), "{srv_bytes}");
-    let srv_admit = direct::admit_worker(&pinned, false, Scales::Read).unwrap_err();
+    let srv_admit = served(&pinned).unwrap_err();
     assert!(srv_admit.contains("Direct serving chooses DFlash2 width per request"), "{srv_admit}");
 }
 
@@ -2084,7 +2093,7 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
-    use crate::engine::{first_scales::Scales::Pending, shared::drafts::dspine, step_opts::GdnVerify};
+    use crate::engine::{shared::drafts::dspine, step_opts::GdnVerify};
     use crate::verified::LookupMode;
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::set(&[
@@ -2174,10 +2183,10 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
             let e_pre = load.preflight(&bad).unwrap_err();
             let e_prep = load.prepare(&bad).err().unwrap();
             let e_own = if lanes > 1 {
-                crate::engine::qwen3::direct::batch_worker::admit_load(&bad, false, Pending)
+                before_its_table(&bad, |cfg| crate::engine::qwen3::direct::batch_worker::admit_load(cfg, false))
                     .unwrap_err()
             } else {
-                crate::engine::qwen3::direct::admit_load(&bad, false, Pending).unwrap_err()
+                before_its_table(&bad, |cfg| crate::engine::qwen3::direct::admit_load(cfg, false)).unwrap_err()
             };
             for (where_, err) in [("preflight", e_pre), ("prepare", e_prep), ("owner", e_own)] {
                 assert!(err.contains(flag), "lanes={lanes} {flag} ({where_}): {err}");
@@ -2198,7 +2207,7 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
             bad.step.gdn_verify = mode;
             assert!(!bad.step.gdn_verify_asked);
             let e_pre = load.preflight(&bad).unwrap_err();
-            let e_own = crate::engine::qwen3::direct::admit_load(&bad, false, Pending).unwrap_err();
+            let e_own = before_its_table(&bad, |cfg| crate::engine::qwen3::direct::admit_load(cfg, false)).unwrap_err();
             assert!(e_pre.contains("--gdn-verify"), "{mode:?} preflight: {e_pre}");
             assert!(e_own.contains("--gdn-verify"), "{mode:?} owner: {e_own}");
         }
@@ -2230,7 +2239,7 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn qwen4_batch_refuses_profile_steps_while_one_lane_keeps_it() {
-    use crate::engine::{first_scales::Scales, qwen4::direct};
+    use crate::engine::qwen4::direct;
     use crate::synapse::profiler::ProfileWindow;
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None), ("GAUDIUM_FP8_ACT", None)]);
@@ -2251,7 +2260,7 @@ fn qwen4_batch_refuses_profile_steps_while_one_lane_keeps_it() {
     load.preflight(&one)
         .unwrap_or_else(|e| panic!("1-lane BF16 K=0 profiling should pass: {e}"));
     // Remote 1-lane served worker refuses `--profile-steps` because its wire does not carry it.
-    let err = direct::admit_worker(&one, false, Scales::Read).unwrap_err();
+    let err = served(&one).unwrap_err();
     assert!(err.contains("--profile-steps"), "1-lane worker: {err}");
 
     // Multi-lane (`lanes = 2`) BF16 and FP8All loads refuse `--profile-steps` everywhere before
@@ -2266,14 +2275,12 @@ fn qwen4_batch_refuses_profile_steps_while_one_lane_keeps_it() {
         let e_pre = load.preflight(&two).unwrap_err();
         let e_prep = load.prepare(&two).err().unwrap();
         let e_opts = direct::batch_worker::options(&two).unwrap_err();
-        let e_admit = direct::batch_worker::admit_load(&two, false, Scales::Pending).unwrap_err();
-        let e_served = direct::batch_worker::admit_served(&two, false, Scales::Pending).unwrap_err();
+        let e_admit = before_its_table(&two, |cfg| direct::batch_worker::admit_load(cfg, false)).unwrap_err();
         for (where_, err) in [
             ("preflight", e_pre),
             ("prepare", e_prep),
             ("options", e_opts),
             ("admit_load", e_admit),
-            ("admit_served", e_served),
         ] {
             assert!(
                 err.contains("--profile-steps"),
@@ -2292,7 +2299,6 @@ fn qwen4_batch_refuses_profile_steps_while_one_lane_keeps_it() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn gemma4_and_muse_glimmer_k0_refuse_unused_draft_fp8_before_calibration() {
-    use crate::engine::first_scales::Scales::Pending;
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::set(&[
         ("GAUDIUM_FP8_ACT", None),
@@ -2325,9 +2331,9 @@ fn gemma4_and_muse_glimmer_k0_refuse_unused_draft_fp8_before_calibration() {
                 let e_pre = load.preflight(&bad).unwrap_err();
                 let e_prep = load.prepare(&bad).err().unwrap();
                 let e_own = if name == "gemma4" {
-                    crate::engine::gemma4::direct::admit_load(&bad, false, Pending).unwrap_err()
+                    before_its_table(&bad, |cfg| crate::engine::gemma4::direct::admit_load(cfg, false)).unwrap_err()
                 } else {
-                    crate::engine::muse_glimmer::direct::admit_load(&bad, false, Pending).unwrap_err()
+                    before_its_table(&bad, |cfg| crate::engine::muse_glimmer::direct::admit_load(cfg, false)).unwrap_err()
                 };
                 for (where_, err) in [("preflight", e_pre), ("prepare", e_prep), ("owner", e_own)] {
                     assert!(
@@ -2384,7 +2390,7 @@ fn gemma4_and_muse_glimmer_k0_refuse_unused_draft_fp8_before_calibration() {
             let e_pre = load.preflight(&orphan).unwrap_err();
             let e_prep = load.prepare(&orphan).err().unwrap();
             let e_own =
-                crate::engine::gemma4::direct::admit_load(&orphan, false, Pending).unwrap_err();
+                before_its_table(&orphan, |cfg| crate::engine::gemma4::direct::admit_load(cfg, false)).unwrap_err();
             for (where_, err) in [("preflight", e_pre), ("prepare", e_prep), ("owner", e_own)] {
                 assert!(
                     err.contains("--draft-beside"),

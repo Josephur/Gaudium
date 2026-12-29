@@ -10,7 +10,7 @@ This document specifies:
 
 ## 1. Required Fork and Toolchain Identity
 
-Gaudium requires the **OpenRattle** community fork (`https://github.com/openrattleorg/rattle`). Both `tools/rattle/cargo` and `tools/rattle/prove` fail closed if:
+Gaudium requires the **OpenRattle** community fork (`https://github.com/openrattleorg/rattle`). `tools/rattle/cargo`, `tools/rattle/native` and `tools/rattle/prove` fail closed if:
 
 - `RATTLE_HOME` is unset or empty (no fallback to `rattle` on `PATH` or `/usr/local/lib/rattle`),
 - `RATTLE_HOME` does not point to the `rattle/` directory of an OpenRattle checkout (checked via `../NOTICE`, `../FORK-CHANGES.yaml`, `README.md`, and `MODULE.bazel`),
@@ -18,11 +18,13 @@ Gaudium requires the **OpenRattle** community fork (`https://github.com/openratt
 - the git commit does not match `source_commit` in [`tools/rattle/openrattle.pin`](../tools/rattle/openrattle.pin) (or an explicit `GAUDIUM_OPENRATTLE_COMMIT` override),
 - tracked files in the OpenRattle checkout are modified (unless `GAUDIUM_OPENRATTLE_ALLOW_DIRTY=1`),
 - `$RATTLE_HOME/build/rattle` is missing, fails `--print target-list`, or does not match `compiler_sha256` (or `GAUDIUM_OPENRATTLE_COMPILER_SHA256`), or
-- (for `tools/rattle/cargo` / `--mode build`) any built standard library artifact (`core`, `os`, `access`, `heap`, `global`, `alloc`, `std`; `.rti`, `.rtc`, `.rtg`, `.rtb`, `.rto`) under `$RATTLE_HOME/bazel-bin/library/` is missing, empty, older than `build/rattle`, or its aggregate SHA-256 does not match `stdlib_sha256` (or the explicit candidate digest in `GAUDIUM_OPENRATTLE_STDLIB_SHA256`).
+- (for `tools/rattle/cargo`, `tools/rattle/native` and `--mode build`) any built standard library artifact (`core`, `os`, `access`, `heap`, `global`, `alloc`, `std`; `.rti`, `.rtc`, `.rtg`, `.rtb`, `.rto`) under `$RATTLE_HOME/bazel-bin/library/` is missing, empty, older than `build/rattle`, or its aggregate SHA-256 does not match `stdlib_sha256` (or the explicit candidate digest in `GAUDIUM_OPENRATTLE_STDLIB_SHA256`).
 
 ### Pinned Identity and Portable Overrides
 
-[`tools/rattle/openrattle.pin`](../tools/rattle/openrattle.pin) is the single source of truth for `source_commit`, `compiler_sha256`, `compiler_stamp` and `stdlib_sha256`. `compiler_stamp` is what the pinned compiler writes into the header of every file it makes (`rattle <stamp> <kind>`). Proof artifacts with another stamp are refused.
+[`tools/rattle/openrattle.pin`](../tools/rattle/openrattle.pin) is the single source of truth for `source_commit`, `compiler_sha256`, `compiler_stamp`, `stdlib_sha256` and `default_processor`. `compiler_stamp` is what the pinned compiler writes into the header of every file it makes (`rattle <stamp> <kind>`). Proof artifacts with another stamp are refused.
+
+Follow the pinned checkout's `rattle/README.md` to prepare `build/rattle` and the standard library artifacts.
 
 To inspect a checkout and emit a path-free JSON identity manifest:
 
@@ -43,15 +45,35 @@ export GAUDIUM_OPENRATTLE_STDLIB_SHA256=<64-hex-sha256>
 
 The stamp override takes exactly one value. Without it a candidate compiler's proof artifacts are held to the pinned stamp and fail. The other overrides accept comma-separated exact hex digests and still require valid OpenRattle fork markers, clean git state (unless `GAUDIUM_OPENRATTLE_ALLOW_DIRTY=1`), and non-stale standard library artifacts.
 
-## 2. Ordinary Cargo vs. Mixed-Host OpenRattle Builds
+## 2. Cargo and Native OpenRattle Builds
 
-- **Ordinary Cargo build (default):** Run `cargo check --locked`, `cargo test --locked`, or `cargo build --release --locked` inside `gaudium/` with no OpenRattle installation required.
+- **Ordinary Cargo build (default)** uses the Rust build's CPU baseline and runtime dispatch, with no OpenRattle installation required. Run `cargo check --locked`, `cargo test --locked`, or `cargo build --release --locked` inside `gaudium/`.
 - **Mixed-host OpenRattle build:** Run `tools/rattle/cargo` with `RATTLE_HOME` set:
 
   ```bash
   RATTLE_HOME=/path/to/openrattle/rattle tools/rattle/cargo check --locked --all-targets --features rattle-trial
   RATTLE_HOME=/path/to/openrattle/rattle tools/rattle/cargo test --locked -p gaudium-base --features rattle-trial --test panic_guard
   ```
+
+  Cargo still compiles the Rust host and keeps its runtime dispatch. The resulting binary also contains OpenRattle-generated code. The reference body used for an `asm fn` can still contain instructions emitted by the pinned OpenRattle compiler.
+- **Native OpenRattle build** uses `tools/rattle/native` and compiles the host program with OpenRattle. See the [native build and runtime prerequisites](reference.md#native-openrattle-prerequisites).
+
+### Native host check
+
+Run the same command locally and on a private CI runner with the [native build prerequisites](reference.md#native-openrattle-prerequisites).
+
+```sh
+RATTLE_HOME=/path/to/openrattle/rattle \
+  tools/check-native --sdk-source /path/to/G2CFirm-SDK --target-dir /path/to/host-check-output
+```
+
+Provision the pinned checkout with its prebuilt compiler at `build/rattle` and standard library under `bazel-bin/library`. The check verifies the checkout, compiler and standard library against [the OpenRattle pin](../tools/rattle/openrattle.pin). A missing or mismatched toolchain stops the check. It ignores the OpenRattle pin overrides used for toolchain development.
+
+With `--sdk-source`, the command builds the SDK libraries from the Git commit in `gaudium/Cargo.toml`. If those libraries are already built, pass `--sdk DIRECTORY` instead. The driver verifies the SDK objects before linking. The native executables and build records go below `--target-dir` in `openrattle/`. The target directory defaults to `CARGO_TARGET_DIR` or `gaudium/target`. Give concurrent runs separate target directories.
+
+The default builds without a crate cache. On a trusted runner, add `--cache DIRECTORY` to keep crate objects between runs and compare the engine byte for byte with a separate `--no-cache` build. Use a cache writable only by trusted builds. A cache miss recompiles the affected crates. Budget roughly five minutes for each clean engine build on a development machine, plus SDK and contract time. The command prints wall time for each phase and the driver reports crate cache hits.
+
+The gate builds the native engine, runs its version and linked decoder checks, and runs the allocator and signals, startup environment, subprocess, stream copy, checkpoint, and decoder contracts on the CPU. Exit status 0 means all requested checks passed, 1 identifies the failed phase, and 2 means the command-line arguments were invalid. Hosted CI runs `tools/check-native --source-only`, which catches Rust-only Unix process launch extensions outside the shared process boundary and test-only code.
 
 ### How `tools/rattle/cargo` and `tools/rattle/join-cc` Work
 

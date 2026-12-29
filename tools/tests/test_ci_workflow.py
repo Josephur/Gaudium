@@ -157,6 +157,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(commands[:2], ["tools/hygiene.sh --self-test", "tools/hygiene.sh"])
         for part in ("pip\" install ./cli", "unittest discover -s cli/tests", "gaudium-chat\" --help"):
             self.assertIn(part, commands[2])
+        self.assertEqual(commands[3:], ["tools/check-native --source-only"])
         self.assertFalse([s for s in job["steps"] if "continue-on-error" in s])
         for event, github in EVENTS.items():
             for failed in [None] + names[1:]:
@@ -175,6 +176,12 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(event=event):
                 skipped = trusted if event == "fork pull request" else [notice]
                 self.assertEqual(run_steps(job, github), [n for n in names if n not in skipped])
+
+    def test_the_release_and_its_warnings_check_take_the_release_features(self):
+        """Only gaudium/Cargo.toml lists them. tools/rattle/native reads the same list."""
+        command, _ = self.step("build", "Release binary")["run"].splitlines()
+        self.assertRegex(command, r" cargo build --release --locked --features release$")
+        self.assertRegex(self.step("warnings", "Optional features")["run"], r" --features release,")
 
     def test_the_archive_goes_through_the_artifact_store(self):
         steps = self.jobs["build"]["steps"]

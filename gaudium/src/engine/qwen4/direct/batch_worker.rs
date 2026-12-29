@@ -9,7 +9,6 @@ use crate::engine::{
     EngineConfig,
     GenEngine,
 };
-use crate::engine::first_scales::Scales;
 use crate::engine::shared::spec::SpecInfo;
 use std::path::Path;
 
@@ -76,12 +75,12 @@ fn fixed_widths(cfg: &EngineConfig) -> Reply<()> {
 
 /// What a load of several lanes decides before its worker is started, in the process that starts it: the
 /// lanes and their options, the per-layer table, the weight formats of the routed experts, the readers
-/// and the steering. `scales`: whether the table of an all-FP8 load is read, or measured before the load.
-fn admitted(cfg: &EngineConfig, profile: bool, scales: Scales) -> Reply<Option<crate::engine::insight::direct::DirectPlan>> {
+/// and the steering.
+fn admitted(cfg: &EngineConfig, profile: bool) -> Reply<Option<crate::engine::insight::direct::DirectPlan>> {
     shape(cfg.lanes, cfg.max_ctx, false)?;
     options(cfg)?;
     crate::engine::qwen4_ple::plan_direct_ple(cfg)?;
-    lanes::formats(cfg, scales)?;
+    lanes::formats(cfg)?;
     let spec = crate::engine::model_spec(&cfg.model_dir)?;
     if let Some(dir) = cfg
         .spec
@@ -98,15 +97,9 @@ fn admitted(cfg: &EngineConfig, profile: bool, scales: Scales) -> Reply<Option<c
 
 /// What a standalone start of several lanes is refused for before its worker, or the calibration ahead of
 /// it, is started: what the load decides itself ([`admitted`]), and draft widths it would not run.
-pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool, scales: Scales) -> Reply<()> {
+pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool) -> Reply<()> {
     fixed_widths(cfg)?;
-    admitted(cfg, profile, scales).map(drop)
-}
-
-/// [`admit_load`] for lanes of a server, whose draft widths are those of its other models:
-/// [`start_with_grant`] replaces them.
-pub(crate) fn admit_served(cfg: &EngineConfig, profile: bool, scales: Scales) -> Reply<()> {
-    admitted(cfg, profile, scales).map(drop)
+    admitted(cfg, profile).map(drop)
 }
 
 /// The HBM a load of several lanes of `cfg` reserves: the total of the plan its worker allocates
@@ -122,7 +115,7 @@ pub(crate) fn start_with_grant(
     profile: Option<&Path>,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
-    let taps = admitted(cfg, profile.is_some(), Scales::Read)?;
+    let taps = admitted(cfg, profile.is_some())?;
     let mut cfg = cfg.clone();
     let drafter = cfg.spec.as_mut().map(|spec| {
         spec.draft_k = lanes::DRAFTS.to_vec();

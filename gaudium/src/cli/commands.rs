@@ -178,6 +178,20 @@ pub(super) fn run_tokenize(dir: &Path, text: &str) -> Result<(), String> {
 /// FP8 calibration pass: prefill of every given prompt on the BF16 graphs, recording the amax of
 /// each GEMM input site, then one table of static power-of-two activation scales.
 pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
+    run_fp8_calibrate_with(
+        args,
+        turn,
+        (&mut std::io::stdout(), &mut std::io::stderr()),
+        |load, cfg| load.open_calibrator(cfg),
+    )
+}
+
+pub(super) fn run_fp8_calibrate_with(
+    args: &[String],
+    turn: &mut super::turn::Turn,
+    (stdout, stderr): (&mut impl Write, &mut impl Write),
+    load_direct: impl FnOnce(&gaudium::engine::DirectLoad, &Qwen3Config) -> Result<Box<dyn MeasuresScales>, String>,
+) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
     let mut id_files: Vec<String> = Vec::new();
@@ -291,68 +305,88 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
     cfg.fp8_calibrate = true;
 
     gaudium::signals::install();
-    let mut engine: Box<dyn MeasuresScales> = gaudium::engine::DirectLoad::with_h6(&selected.h6)
-        .with_expected_target(selected.target)
-        .open_calibrator(&cfg)?;
-    let mut rows = 0usize;
-    for (name, ids) in &prompts {
-        if gaudium::signals::term_requested() {
-            return Err("cancelled before every prompt was measured: no table written".into());
+    let load = gaudium::engine::DirectLoad::with_h6(&selected.h6).with_expected_target(selected.target);
+    let engine = load_direct(&load, &cfg)?;
+    let (measured, table, rows, fit) = super::generate::run_and_close(engine, |engine| engine.teardown_status(), |engine| {
+        let mut rows = 0usize;
+        for (name, ids) in &prompts {
+            if gaudium::signals::term_requested() {
+                return Err("cancelled before every prompt was measured: no table written".into());
+            }
+            let report = engine.measure(ids, gaudium::signals::term_flag())?;
+            if report.stopped_by_cancel {
+                return Err("cancelled before every prompt was measured: no table written".into());
+            }
+            rows += ids.len();
+            report_fp8_calibration_progress(name, ids.len(), report.ttft_ms);
         }
-        let report = engine.measure(ids, gaudium::signals::term_flag())?;
-        if report.stopped_by_cancel {
-            return Err("cancelled before every prompt was measured: no table written".into());
+        let measured = engine
+            .measured()
+            .ok_or_else(|| "this model's engine has no FP8 calibration pass".to_string())?;
+        let table = measured.table();
+        if table.is_empty() {
+            return Err("calibration measured no site (prompts of one token run no prefill)".into());
         }
-        rows += ids.len();
-        report_fp8_calibration_progress(name, ids.len(), report.ttft_ms);
-    }
-    let measured = engine
-        .measured()
-        .ok_or_else(|| "this model's engine has no FP8 calibration pass".to_string())?;
-    let table = measured.table();
-    if table.is_empty() {
-        return Err("calibration measured no site (prompts of one token run no prefill)".into());
-    }
-    if let Some((path, (known, in_bf16))) = &known {
-        let (mut clips, missing) = measured.against(known);
-        // a site that stays in BF16 has no scale to clip at
-        clips.retain(|c| !in_bf16.contains(&c.site));
-        let lost = clips.iter().filter(|c| c.any()).count();
-        for c in clips.iter().filter(|c| verbose || c.any()) {
-            println!("[calibrate] {}: {} of {} values clip at k={} (largest {}, table {})", c.site, c.clipped, c.values, c.scale.k, c.amax, c.scale.amax);
+        let mut fit = String::new();
+        if let Some((path, (known, in_bf16))) = &known {
+            let (mut clips, missing) = measured.against(known);
+            // a site that stays in BF16 has no scale to clip at
+            clips.retain(|c| !in_bf16.contains(&c.site));
+            let lost = clips.iter().filter(|c| c.any()).count();
+            for c in clips.iter().filter(|c| verbose || c.any()) {
+                fit += &format!("[calibrate] {}: {} of {} values clip at k={} (largest {}, table {})\n", c.site, c.clipped, c.values, c.scale.k, c.amax, c.scale.amax);
+            }
+            fit += &format!("[calibrate] {}: {lost} of {} sites clip on these texts, {} measured sites have no scale\n", path.display(), clips.len(), missing.len());
+            if check.is_some() && (lost > 0 || !missing.is_empty()) {
+                // (the misfit is the result, whether or not its lines could be written)
+                let _ = tell(stdout, &fit);
+                return Err("the table does not fit these texts: calibrate again with texts like them".into());
+            }
         }
-        println!("[calibrate] {}: {lost} of {} sites clip on these texts, {} measured sites have no scale", path.display(), clips.len(), missing.len());
-        if check.is_some() {
-            return if lost == 0 && missing.is_empty() { Ok(()) } else { Err("the table does not fit these texts: calibrate again with texts like them".into()) };
-        }
-    }
-    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        Ok((measured, table, rows, fit))
+    })?;
+    // TODO(rusty-bends-overhaul): write a table or report success only after a clean Direct close.
+    tell(stdout, &fit).map_err(|e| format!("write the calibration report: {e}"))?;
+    if check.is_some() {
+        return Ok(());
     }
     let kept = measured.kept();
-    match source {
-        Some(source) => source.store(&cfg.model_dir, &out, &table, &kept, &framing),
-        None => store_act_scales(&out, &table, &kept, &framing),
-    }.map_err(|e| format!("write {}: {e}", out.display()))?;
-    if verbose {
-        for (site, a) in &table {
-            gaudium::engine::direct_left::tell(format_args!("[calibrate] {site} k={} amax={} rms={} lost={:.4}", a.k, a.amax, a.rms, measured.lost(site)));
-        }
+    let mut sites = String::new();
+    for (site, a) in table.iter().filter(|_| verbose) {
+        sites += &format!("[calibrate] {site} k={} amax={} rms={} lost={:.4}\n", a.k, a.amax, a.rms, measured.lost(site));
     }
+    let mut report = String::new();
     for site in &kept {
-        println!("[calibrate] {site}: the scale for its largest value ({}) turns {:.0} % of the others into zero: the layer's feed-forward block stays in BF16", table[site].amax, 100.0 * measured.lost(site));
+        report += &format!("[calibrate] {site}: the scale for its largest value ({}) turns {:.0} % of the others into zero: the layer's feed-forward block stays in BF16\n", table[site].amax, 100.0 * measured.lost(site));
     }
     let (kmin, kmax) = table.values().fold((i32::MAX, i32::MIN), |(lo, hi), a| {
         (lo.min(a.k), hi.max(a.k))
     });
-    println!(
-        "FP8 CALIBRATION OK: {} sites from {} prompts ({} rows), k in [{kmin}, {kmax}] -> {}",
+    report += &format!(
+        "FP8 CALIBRATION OK: {} sites from {} prompts ({rows} rows), k in [{kmin}, {kmax}] -> {}\n",
         table.len(),
         prompts.len(),
-        rows,
         out.display()
     );
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    match source {
+        Some(source) => source.store(&cfg.model_dir, &out, &table, &kept, &framing),
+        None => store_act_scales(&out, &table, &kept, &framing),
+    }.map_err(|e| format!("write {}: {e}", out.display()))?;
+    // TODO(rusty-bends-overhaul): no step behind the written table makes the run fail.
+    let _ = tell(stderr, &sites);
+    if let Err(e) = tell(stdout, &report) {
+        let _ = tell(stderr, &format!("[calibrate] {} is written, but not all of its report: {e}\n", out.display()));
+    }
     Ok(())
+}
+
+/// Writes `text` through to the end of `out`, past its buffer.
+fn tell(out: &mut impl Write, text: &str) -> std::io::Result<()> {
+    out.write_all(text.as_bytes())?;
+    out.flush()
 }
 
 /// Keep the command discoverable until Direct can produce and reload these tables. Its options

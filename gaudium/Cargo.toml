@@ -21,6 +21,9 @@ license = "MIT"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattle-native", "proved-bounds"))'] }
 
 [features]
+# The features of a release, listed here only. `cargo build --release --features release` and
+# `tools/rattle/native gaudium` both read this line, so the two builds cannot differ in features.
+release = ["q4-direct-single", "q4-direct-t64-trim"]
 rapid-family = []
 # The NemoChonk runner of `tools/rapid` and its entry points in the engine. Only the Rapid
 # coordinator starts the runner's stage workers, which carry no drafter. A direct stage
@@ -84,3 +87,8 @@ required-features = ["rapid-family"]
 name = "rapid-stage"
 path = "src/bin/rapid-stage.rs"
 required-features = ["rapid-stage"]
+
+# Exercise the real startup settings before any test harness threads.
+[[test]]
+name = "vendor_environment"
+harness = false

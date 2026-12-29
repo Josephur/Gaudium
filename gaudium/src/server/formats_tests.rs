@@ -32,7 +32,7 @@ fn block_drafter(hidden: u64, inter: u64, layers: u64, taps: &str) -> String {
 }
 
 /// The drafter made for the 31B Gemma 4, as its `config.json` describes it.
-const GEMMA_ASSISTANT: &str = r#"{"architectures": ["Gemma4AssistantForCausalLM"], "backbone_hidden_size": 5376, "centroid_intermediate_top_k": 32,
+pub(super) const GEMMA_ASSISTANT: &str = r#"{"architectures": ["Gemma4AssistantForCausalLM"], "backbone_hidden_size": 5376, "centroid_intermediate_top_k": 32,
 "model_type": "gemma4_assistant", "num_centroids": 2048, "tie_word_embeddings": true, "use_ordered_embeddings": false,
 "text_config": {"_name_or_path": "", "architectures": null, "attention_bias": false, "attention_k_eq_v": true,
 "chunk_size_feed_forward": 0, "enable_moe_block": false, "final_logit_softcapping": null, "global_head_dim": 512, "head_dim":
@@ -186,7 +186,13 @@ fn the_table_of_formats_is_what_a_server_start_takes() {
         let mut parts = vec![table::weights(&shape, c.weights), table::cache(&shape, c.cache, c.weights)];
         parts.extend(kind.map(|k| table::drafter(&shape, k, own)));
         parts.extend(kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(&shape, k, fp8)));
-        let built = parts.iter().all(|p| *p == Support::Built);
+        let settled = kind.zip(c.draft_fp8).is_some_and(|(k, fp8)| table::draft_format(&shape, k, fp8).is_none());
+        let built = parts.iter().all(|p| *p == Support::Built)
+            && (!settled
+                || formats::with(&site.cfg, &m.id, c)
+                    .ok()
+                    .and_then(|cfg| formats::current(&cfg, &m.id))
+                    .is_some_and(|(got, _)| got.draft_fp8 == c.draft_fp8));
         let start = std::panic::catch_unwind(|| formats::admit(&site.cfg, &m.id, c, None))
             .unwrap_or_else(|_| Err(direct::Refusal::Other("a panic, see above".into())));
         // A start of Inkling 2, or of one slot of Qwen4, reads weights or kernel files, which these checkpoints
@@ -261,7 +267,8 @@ fn a_start_is_refused_before_scales_are_measured_only_where_its_route_is() {
                     let dir = site.dir.join(name);
                     let load = engine_config_of(&cfg, &id, &dir, served_max_ctx(&cfg, &id, &dir)).0;
                     assert!(crate::engine::first_scales::needed(&load), "{id}: nothing to measure");
-                    direct::admit_before_scales(&cfg, &owners, [None, None])
+                    // (the start plans everything before the first measurement, which is not run here)
+                    direct::measure_first_unpreflighted(&cfg, &owners, [None, None], &|_| Ok(None), &|_, _, _| Ok(())).map(drop)
                 }
             })
         });
