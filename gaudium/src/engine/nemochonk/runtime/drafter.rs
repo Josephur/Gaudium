@@ -26,6 +26,7 @@ pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
         samples: true,
         multi_lane_width: None,
         fixed_widths: &[("mtp", &[DEFAULT_MTP_DEPTH as u64])],
+        beside_widths: None,
     };
 
 /// Identifies which speculative drafter occupies the generic drafter slot.

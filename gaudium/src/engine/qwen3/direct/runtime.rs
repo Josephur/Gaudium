@@ -27,6 +27,7 @@ use crate::engine::direct_lanes::Stride;
 use crate::engine::direct_spare::{fill, ByWidth};
 use crate::engine::direct_trace::tally;
 use crate::engine::insight::direct::{
+    decode_capture::Capture,
     lanes::LaneTaps,
     observer::{Observer, Reports},
     DirectPlan, InPlace, Step, Taps, VerifiedArcs,
@@ -1803,6 +1804,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         eprintln!("[gaudium] Direct {source}: {line}");
     }
     let taps = taps_of(cfg, &load.model, load.nic.is_some())?;
+    let capture = nic::capture_plan(&load.model, cfg.lanes)?;
     let extra = taps.as_ref().map_or(0, DirectPlan::hbm_bytes);
     let obs_pages = taps.as_ref().map_or(0, DirectPlan::command_pages) as u64;
     let tower = vision_tower(cfg, load.vision.as_ref())?;
@@ -2488,6 +2490,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             Some(h) => (h.observer.as_mut(), Some(&mut h.readouts)),
             None => (None, None),
         };
+        let mut capture = capture.map(|plan| nic::bind_capture(plan, &load.model, &layout, slab)).transpose()?;
         let mut runner = Runner {
             live: &live,
             remote: load.remote.as_deref(),
@@ -2630,7 +2633,11 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                     source
                 },
             );
-            let mut result = runner.request(&load, encoder.as_mut().map(|e| (e, &mut kept)), request, taps.as_deref_mut());
+            let encoder = encoder.as_mut().map(|e| (e, &mut kept));
+            let mut result = match capture.as_mut() {
+                Some(capture) => runner.request::<true>(&load, encoder, request, taps.as_deref_mut(), Some(capture)),
+                None => runner.request::<false>(&load, encoder, request, taps.as_deref_mut(), None),
+            };
             if let Some(relay) = runner.relay.as_ref().filter(|_| together) {
                 relay.over();
             }
@@ -2648,6 +2655,9 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 }
             }
             let finished = runner.observer.as_deref_mut().map_or(Ok(()), Observer::finish);
+            if let Some(capture) = capture.as_mut() {
+                capture.end();
+            }
             drop(launches);
             if let Some(end) = answered(
                 result,
@@ -2971,12 +2981,13 @@ fn overlap_radar<R>(
 }
 
 impl Runner<'_> {
-    fn request(
+    fn request<const CAPTURE: bool>(
         &mut self,
         load: &Load,
         encoder: Option<(&mut Encoder, &mut KeptImages)>,
         mut r: Request,
         mut readouts: Option<&mut Taps>,
+        mut capture: Option<&mut Capture>,
     ) -> Result<Event> {
         use super::{readout::Readout, spec::WidthPolicy};
         let start = Instant::now();
@@ -3038,6 +3049,10 @@ impl Runner<'_> {
         if cancelled() || r.max_new == 0 {
             report.stopped_by_cancel = cancelled();
             return Ok(done(report, vision));
+        }
+        if CAPTURE {
+            let capture = capture.as_deref_mut().ok_or("missing Direct decode capture")?;
+            capture.begin(&r.prompt.iter().map(|&id| id as i32).collect::<Vec<_>>());
         }
         if let Some(observer) = self.observer.as_deref_mut() {
             observer.begin(prompt);
@@ -3630,6 +3645,14 @@ impl Runner<'_> {
                 if !prefill {
                     if w > 1 && committed > accept(&ids[..w], &votes)? {
                         return Err("accepted a rejected proposal".into());
+                    }
+                    if CAPTURE && committed != 0 {
+                        let capture = capture.as_deref_mut().ok_or("missing Direct decode capture")?;
+                        self.lease.verify()?;
+                        let input = ids[..committed].iter().map(|&id| id as i32).collect::<Vec<_>>();
+                        let output = outputs.iter().map(|choice| choice.token).collect::<Vec<_>>();
+                        let lp = outputs.iter().map(|choice| choice.probabilities.as_ref().map_or(f32::NAN, |p| p.logprob as f32)).collect::<Vec<_>>();
+                        capture.step(self.s, Step { lane: 0, pos, width: t, committed, odd }, &input, &output, &lp)?;
                     }
                     if let Some(h) = readouts.as_deref_mut() {
                         self.lease.verify()?;
