@@ -1,7 +1,6 @@
 //! Graph sections of the Synapse (Wave) recipes that more than one family appends.
 
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
+use crate::graph::{DataType as SynDataType, GraphBuilder, TensorId};
 
 /// Helper: BF16 linear projection `y {N, T} = W {K, N}^T . x {K, T}`.
 pub(crate) fn add_linear_bf16(

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     engine::direct_row_list,
-    synapse::{ffi::SynDataType, graph::GraphBuilder},
+    graph::{DataType as SynDataType, GraphBuilder},
 };
 use g2cf_exec::tpc::{
     Element::*,

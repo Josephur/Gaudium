@@ -264,15 +264,7 @@ impl ModelText {
                 Tokenizer::from_gguf(g)
                     .map_err(|e| format!("tokenizer of {}: {e}", self.path.display()))
             }
-            MtSource::MtFromDir => Tokenizer::from_model_dir(&self.dir).map_err(|e| {
-                let path = match tokenizer_file_of_dir(&self.dir) {
-                    Some(crate::tokenizer::TokenizerFile::Json(p))
-                    | Some(crate::tokenizer::TokenizerFile::Tiktoken(p))
-                    | Some(crate::tokenizer::TokenizerFile::Tekken(p)) => p,
-                    None => self.dir.join("tokenizer.json"),
-                };
-                format!("{}: {e}", path.display())
-            }),
+            MtSource::MtFromDir => Tokenizer::open_checkpoint_dir(&self.dir),
             MtSource::MtAbsent => Err(format!(
                 "no tokenizer: {} has no tokenizer.json{}",
                 self.dir.display(),

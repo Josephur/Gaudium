@@ -34,9 +34,8 @@ use crate::engine::shared::wave_names::slot_pfx;
 use crate::engine::shared::wave_names as spec_replay;
 use crate::engine::sampler::{append_sampler_as, SamplerAt, SAMPLER_ELFS};
 use crate::model_spec::ModelSpec;
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, NodeId, TensorId};
-use crate::synapse::ops::u32_params;
+use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder as NeutralGraph, NodeId, TensorId};
+use crate::synapse::graph::GraphBuilder;
 
 /// Tokens per QSA index block the QSA kernels are built for (`gaudium_qsa_prep`,
 /// `gaudium_qsa_gather` and `gaudium_qsa_select` group 4 cache rows per block).
@@ -372,7 +371,7 @@ pub(super) fn hc_width(hc: u64, hid: u64) -> u64 {
 /// when `use_combine`) starting from an already-normalized residual `xn {S * H, T}`.
 #[allow(clippy::too_many_arguments)]
 pub fn append_hc_read_from_xn(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     xn: TensorId,
     wpfx: &str,
     apfx: &str,
@@ -399,7 +398,7 @@ pub fn append_hc_read_from_xn(
 
 #[allow(clippy::too_many_arguments)]
 fn append_hc_read_from_xn_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     xn: TensorId,
     wpfx: &str,
     apfx: &str,
@@ -479,7 +478,7 @@ fn append_hc_read_from_xn_as(
 /// (pre-scaled by 1/S).
 #[allow(clippy::too_many_arguments)]
 pub fn append_hc_read(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     r_in: TensorId,
     wpfx: &str,
     apfx: &str,
@@ -506,7 +505,7 @@ pub fn append_hc_read(
 
 #[allow(clippy::too_many_arguments)]
 fn append_hc_read_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     r_in: TensorId,
     wpfx: &str,
     apfx: &str,
@@ -551,7 +550,7 @@ fn append_hc_read_as(
 /// `R'[s] = R[s] + (2 * sigmoid(inj[s])) * blk`.
 #[allow(clippy::too_many_arguments)]
 pub fn append_hc_write(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     r_in: TensorId,
     blk_out: TensorId,
     inj: TensorId,
@@ -581,7 +580,7 @@ pub fn append_hc_write(
 /// raw pure-MME `blk_out` before `R'[s] = R[s] + (2 * sigmoid(inj[s])) * (blk * sc)`.
 #[allow(clippy::too_many_arguments)]
 pub fn append_hc_write_fp8(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     r_in: TensorId,
     blk_out: TensorId,
     inj: TensorId,
@@ -611,7 +610,7 @@ pub fn append_hc_write_fp8(
 /// computes `R'` and `hc_norm(R', next_w_norm)` in one TPC node without re-reading `R'` from HBM.
 #[allow(clippy::too_many_arguments)]
 pub fn append_hc_write_norm(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     r_in: TensorId,
     blk_out: TensorId,
     inj: TensorId,
@@ -647,7 +646,7 @@ pub fn append_hc_write_norm(
 /// 128-lane `lane256` order) to raw pure-MME `blk_out`, then writes `R'` and `hc_norm(R', w)`.
 #[allow(clippy::too_many_arguments)]
 pub fn append_hc_write_norm_fp8(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     r_in: TensorId,
     blk_out: TensorId,
     inj: TensorId,
@@ -683,7 +682,7 @@ pub fn append_hc_write_norm_fp8(
 /// DFlash2 target feature capture at `target_layer_ids`).
 #[allow(clippy::too_many_arguments)]
 pub fn append_hc_mean(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     r_in: TensorId,
     out_name: &str,
     out_persistent: bool,
@@ -736,7 +735,7 @@ pub fn append_hc_mean(
 /// Load refuses a checkpoint whose conv is not [`PLE_CONV_TAPS`] taps at [`PLE_CONV_DILATION`].
 #[allow(clippy::too_many_arguments)]
 pub fn append_ple_sublayer(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     r_in: TensorId,
     pre_qn: Option<TensorId>,
     ple_emb: TensorId,
@@ -785,7 +784,7 @@ pub fn append_ple_sublayer(
 /// `s{j}_L{l}_ps_in/ps_ck/ps_out` state).
 #[allow(clippy::too_many_arguments)]
 pub fn append_ple_sublayer_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     r_in: TensorId,
     pre_qn: Option<TensorId>,
     ple_emb: TensorId,
@@ -963,7 +962,7 @@ pub fn append_ple_sublayer_slots(
 /// already mixed by `attn_hyper_connection`; uses sigmoid output gate when `output_gate_sigmoid`).
 #[allow(clippy::too_many_arguments)]
 pub fn append_q4_gdn_sublayer(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x: TensorId,
     slot: TensorId,
@@ -990,7 +989,7 @@ pub fn append_q4_gdn_sublayer(
 /// recurrence per slot (supporting both checkpointing and `gaudium_gdn_f32r` replay).
 #[allow(clippy::too_many_arguments)]
 pub fn append_q4_gdn_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x: TensorId,
     slots: &[Q4StepSlot],
@@ -1004,7 +1003,7 @@ pub fn append_q4_gdn_slots(
 
 #[allow(clippy::too_many_arguments)]
 fn append_q4_gdn_slots_cal(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x: TensorId,
     slots: &[Q4StepSlot],
@@ -1022,7 +1021,7 @@ fn append_q4_gdn_slots_cal(
 
 #[allow(clippy::too_many_arguments)]
 fn append_q4_gdn_slots_cal_mode(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x: TensorId,
     slots: &[Q4StepSlot],
@@ -1094,7 +1093,7 @@ fn append_q4_gdn_slots_cal_mode(
     );
 
     // Every slot's rows of the two projections.
-    let rows_of = |gb: &mut GraphBuilder| -> (Vec<TensorId>, Vec<TensorId>) {
+    let rows_of = |gb: &mut NeutralGraph| -> (Vec<TensorId>, Vec<TensorId>) {
         let widths: Vec<u64> = slots.iter().map(|s| s.t).collect();
         if slots.len() == 1 {
             (vec![qkvz], vec![ba])
@@ -1462,7 +1461,7 @@ fn append_q4_gdn_slots_cal_mode(
 
 #[allow(clippy::too_many_arguments)]
 fn append_q4_qsa_slots_cal(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x: TensorId,
     slots: &[Q4StepSlot],
@@ -1709,7 +1708,7 @@ fn append_q4_qsa_slots_cal(
 /// active prefix fits within `Q4_QSA_CHUNKED_MAX_CHUNKS` chunks.
 #[allow(clippy::too_many_arguments)]
 fn append_q4_qsa_chunked_core_cal(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     qb: TensorId,
     qi: TensorId,
@@ -1928,7 +1927,7 @@ pub(super) fn qsa_gather_spans(t: u64, sub_t: u64) -> Vec<(u64, u64)> {
 /// an MTP catch-up anchored at `cursor_out`). Emits `core {nh*dh, t}` before `W_o`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_q4_qsa_core_pre_wo(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     qb: TensorId,
     qi: TensorId,
@@ -1951,7 +1950,7 @@ pub(super) fn append_q4_qsa_core_pre_wo(
 
 #[allow(clippy::too_many_arguments)]
 fn append_q4_qsa_core_pre_wo_cal(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     qb: TensorId,
     qi: TensorId,
@@ -2114,7 +2113,7 @@ fn append_q4_qsa_core_pre_wo_cal(
 
 #[allow(clippy::too_many_arguments)]
 fn append_q4_qsa_core_block(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     qb: TensorId,
     qi: TensorId,
@@ -2256,7 +2255,7 @@ fn append_q4_qsa_core_block(
 /// [`append_q4_qsa_core_pre_wo`] followed by `W_o` -> `attn {H, t}`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_q4_qsa_core_at(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     qb: TensorId,
     qi: TensorId,
@@ -2291,7 +2290,7 @@ pub(super) fn append_q4_qsa_core_at(
 /// and `hc_comb_norm_ok`, fuses the trailing `mhc_comb` with that next `hc_norm`.
 #[allow(clippy::too_many_arguments)]
 fn append_q4_decoder_layer(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     r_in: TensorId,
     pre_xn: Option<TensorId>,
@@ -2353,7 +2352,7 @@ fn append_q4_decoder_layer(
 /// while QSA or GDN splits/concatenates per slot only when `slots.len() > 1`.
 #[allow(clippy::too_many_arguments)]
 fn append_q4_decoder_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     r_in: TensorId,
     pre_xn: Option<TensorId>,
@@ -2403,7 +2402,7 @@ fn append_q4_decoder_slots(
 
 #[allow(clippy::too_many_arguments)]
 fn append_q4_decoder_slots_mode(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     r_in: TensorId,
     pre_xn: Option<TensorId>,
@@ -3077,7 +3076,7 @@ pub fn q4_batched_step_name_prec(
 /// Shared trunk loop across `slots` (`total_rows = sum(s.t)`), returning `(layer_out, pending_xn)`.
 #[allow(clippy::too_many_arguments)]
 fn append_q4_decoder_trunk_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x0: TensorId,
     rope_c: TensorId,
@@ -3095,7 +3094,7 @@ fn append_q4_decoder_trunk_slots(
 
 #[allow(clippy::too_many_arguments)]
 fn append_q4_decoder_trunk_slots_mode(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x0: TensorId,
     rope_c: TensorId,
@@ -3208,7 +3207,7 @@ pub(crate) fn build_q4_direct_prompt_step_graph(
     lmax: u64,
     nch: u64,
     rows: u64,
-) -> Result<GraphBuilder, String> {
+) -> Result<NeutralGraph, String> {
     if !spec.moe_routed {
         return Err(format!(
             "direct wide prompt step requires routed Qwen4 experts (got T={rows})"
@@ -3218,7 +3217,7 @@ pub(crate) fn build_q4_direct_prompt_step_graph(
     spec.qwen4.as_ref().ok_or("direct wide prompt step requires a Qwen4 spec")?;
     let hid = spec.hidden;
 
-    let mut gb = GraphBuilder::new(format!("direct_q4_prompt_T{rows}_C{nch}"));
+    let mut gb = NeutralGraph::new(format!("direct_q4_prompt_T{rows}_C{nch}"));
     gb.set_fp8_weights(spec.fp8_weights);
     gb.set_chunk_slots(2);
     gb.set_mme_wave(true);
@@ -3274,11 +3273,11 @@ pub fn build_q4_decode_step_graph_mode(
     mme_wave: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    q4_decode_step_graph(spec, lmax, nch, gdn_fast, mme_wave, 0, elf_hashes)
+    q4_decode_step_graph(spec, lmax, nch, gdn_fast, mme_wave, 0, elf_hashes).into()
 }
 
 /// The one-row step that Direct lowers: its recurrent layers keep a chunk state.
-pub(crate) fn build_q4_direct_decode_step_graph(spec: &ModelSpec, lmax: u64, nch: u64) -> GraphBuilder {
+pub(crate) fn build_q4_direct_decode_step_graph(spec: &ModelSpec, lmax: u64, nch: u64) -> NeutralGraph {
     q4_decode_step_graph(spec, lmax, nch, true, true, 2, &[])
 }
 
@@ -3290,7 +3289,7 @@ fn q4_decode_step_graph(
     mme_wave: bool,
     chunk_slots: u64,
     elf_hashes: &[(String, String)],
-) -> GraphBuilder {
+) -> NeutralGraph {
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
     let hc = q4.hc_count;
@@ -3299,7 +3298,7 @@ fn q4_decode_step_graph(
     let prec_tag = q4_prec_tag(spec.fp8_weights, spec.fp8_moe_experts);
     let lm_tag = q4_lm_head_tag(spec.lm_head);
     let wave_tag = if mme_wave { "_mmew" } else { "" };
-    let mut gb = GraphBuilder::new(format!("g_q4_step_T1_C{nch}{prec_tag}{lm_tag}{wave_tag}"));
+    let mut gb = NeutralGraph::new(format!("g_q4_step_T1_C{nch}{prec_tag}{lm_tag}{wave_tag}"));
     gb.set_fp8_weights(spec.fp8_weights);
     gb.set_chunk_slots(chunk_slots);
     gb.set_mme_wave(mme_wave);
@@ -3368,12 +3367,12 @@ pub fn build_q4_batched_decode_step_graph_mode(
     mme_wave: bool,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    q4_batched_decode_step_graph(spec, lmax, nch, b, gdn_fast, sampled, mme_wave, 0, elf_hashes)
+    q4_batched_decode_step_graph(spec, lmax, nch, b, gdn_fast, sampled, mme_wave, 0, elf_hashes).into()
 }
 
 /// The greedy one-row step of `b` lanes that Direct lowers. Its recurrent layers keep a chunk state,
 /// in one slot: the step never takes a row back.
-pub(crate) fn build_q4_direct_batched_decode_step_graph(spec: &ModelSpec, lmax: u64, nch: u64, b: u64) -> GraphBuilder {
+pub(crate) fn build_q4_direct_batched_decode_step_graph(spec: &ModelSpec, lmax: u64, nch: u64, b: u64) -> NeutralGraph {
     q4_batched_decode_step_graph(spec, lmax, nch, b, true, false, true, 1, &[])
 }
 
@@ -3388,14 +3387,14 @@ fn q4_batched_decode_step_graph(
     mme_wave: bool,
     chunk_slots: u64,
     elf_hashes: &[(String, String)],
-) -> GraphBuilder {
+) -> NeutralGraph {
     assert!(b >= 1, "batched decode step requires b >= 1");
     let q4 = spec.qwen4.as_ref().expect("Qwen4Spec required");
     let hid = spec.hidden;
     let hc = q4.hc_count;
     let lr = q4.hc_lowrank;
 
-    let mut gb = GraphBuilder::new(q4_batched_step_name_prec(
+    let mut gb = NeutralGraph::new(q4_batched_step_name_prec(
         b,
         nch,
         sampled,
@@ -3533,7 +3532,7 @@ pub(super) struct Q4SpecTrunkVerifySlots {
 /// argmax, and per-slot `gaudium_accept_t` chain acceptance onto `gb`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_q4_spec_trunk_verify_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     lmax: u64,
     nch: u64,
@@ -3557,7 +3556,7 @@ pub(super) fn append_q4_spec_trunk_verify_slots(
 // and disjoint across slots, and that per-slot argmax + accept match the packed head bit-for-bit.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_q4_spec_trunk_verify_slots_split_head(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     lmax: u64,
     nch: u64,
@@ -3583,7 +3582,7 @@ pub(super) fn append_q4_spec_trunk_verify_slots_split_head(
 
 #[allow(clippy::too_many_arguments)]
 fn append_q4_spec_trunk_verify_slots_inner(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     lmax: u64,
     nch: u64,
@@ -3811,7 +3810,7 @@ pub fn q4_spec_df2_step_name_prec(
 /// Appends 4-stream HC mean taps (`df_tap_{i}`) and runs `dflash2::append_step_drafter_slots`
 /// across `tr.slots`.
 fn append_q4_df2_drafter_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     dc: &DFlash2Cfg,
     tr: &Q4SpecTrunkVerifySlots,
@@ -4228,7 +4227,7 @@ mod tests {
     fn qsa_core_graph(t: u64, lmax: u64, coff: u32, plan: QsaPlan) -> GraphBuilder {
         let spec = spec_35b();
         let mut gb = GraphBuilder::new("qsa_core_probe");
-        let i = |gb: &mut GraphBuilder, n: &str| gb.add_persistent_tensor(n, SynDataType::Bf16, &[1]);
+        let i = |gb: &mut NeutralGraph, n: &str| gb.add_persistent_tensor(n, SynDataType::Bf16, &[1]);
         let (qb, qi, qg) = (i(&mut gb, "qb"), i(&mut gb, "qi"), i(&mut gb, "qg"));
         let (k, v, ib) = (i(&mut gb, "k"), i(&mut gb, "v"), i(&mut gb, "ib"));
         let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
