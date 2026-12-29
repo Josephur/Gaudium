@@ -38,8 +38,8 @@ pub(crate) struct Budget {
 pub(crate) trait Resident {
     // A failed drain, release or page check always ends the load.
     fn retire(&mut self) -> Result<(), String>;
-    // Prepare only. No replay may have launched when this returns an error.
-    fn rebind(&mut self, prefix: usize, rows: usize) -> Result<(), String>;
+    // Prepare only. No trial may have launched when this returns an error.
+    fn rebind(&mut self, prefix: usize, rows: usize) -> Result<(), RebindError>;
     fn ready(&mut self, _c: &Config) -> Result<(), String> {
         Ok(())
     }
@@ -96,6 +96,30 @@ pub(crate) trait Resident {
         Err(group::NO_MARK.into())
     }
 }
+
+#[derive(Debug)]
+pub(crate) enum RebindError {
+    Refused(Box<dyn std::error::Error>),
+    Fatal(Box<dyn std::error::Error>),
+}
+
+impl RebindError {
+    fn cause(self) -> Box<dyn std::error::Error> {
+        match self {
+            Self::Refused(e) | Self::Fatal(e) => e,
+        }
+    }
+}
+
+impl std::fmt::Display for RebindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(e) | Self::Fatal(e) => std::fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+impl std::error::Error for RebindError {}
 
 /// The greedy token of one row of scores: the first position of the largest score.
 // TODO(rusty-bends-overhaul): the result indexes the row, or is -1 for a row without a comparable score.
@@ -163,10 +187,34 @@ struct Graph {
     order: Vec<usize>,
 }
 
+type Catalog = BTreeMap<String, (usize, String)>;
+
+/// Reconstructs the work described by the control's graph catalog.
+fn read_shape(shape: &str) -> CardResult<Vec<plan::Work>> {
+    shape
+        .split(';')
+        .map(|node| {
+            let mut parts = node.split(',');
+            let (kind, bytes) = parts.next().unwrap_or_default().split_at_checked(1)
+                .ok_or("missing recorded Rapid operation")?;
+            let matrix = match kind {
+                "M" => true,
+                "V" => false,
+                _ => return Err("invalid recorded Rapid operation".into()),
+            };
+            Ok(plan::Work {
+                matrix,
+                bytes: bytes.parse()?,
+                after: parts.map(str::parse).collect::<Result<_, _>>()?,
+            })
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct Evidence {
     hits: BTreeSet<String>,
-    catalog: BTreeMap<String, (usize, String)>,
+    catalog: Catalog,
     encoded: Vec<u8>,
     nodes: usize,
     moved: usize,
@@ -364,14 +412,14 @@ pub(crate) fn native<T>(f: impl FnOnce() -> T) -> T {
 
 // TODO(rusty-bends-overhaul): every issued operation keeps its original predecessors and occurs exactly once.
 pub(crate) fn issue(nodes: Vec<Node>) -> Result<Vec<Node>, String> {
-    issue_with_fixed(nodes, &BTreeSet::new())
+    issue_with_fixed(nodes, &BTreeSet::new()).map_err(|e| e.cause().to_string())
 }
 
 // Fixed positions constrain both priority scheduling and imported permutations.
-pub(crate) fn issue_with_fixed(
+fn issue_with_fixed(
     nodes: Vec<Node>,
     fixed: &BTreeSet<usize>,
-) -> Result<Vec<Node>, String> {
+) -> Result<Vec<Node>, RebindError> {
     ACTIVE.with_borrow_mut(|active| {
         let Some(b) = active else { return Ok(nodes) };
         let work = direct_schedule::seen(&nodes, fixed);
@@ -380,20 +428,29 @@ pub(crate) fn issue_with_fixed(
         }
         let shape = plan::describe(&work);
         let key = hash(shape.as_bytes());
-        let order = if let Some(v) = b.orders.get(&key) {
+        let captured = b.orders.get(&key);
+        let order = if let Some(v) = captured {
             v.clone()
         } else if b.weights == plan::Weights::default() {
             (0..nodes.len()).collect()
         } else {
-            plan::issue(&work, b.weights)?
+            plan::issue(&work, b.weights).map_err(|e| RebindError::Fatal(e.into()))?
         };
-        plan::mapping(&order, &work)?;
+        // A bad captured order is rejected here, before any SDK preparation.
+        plan::mapping(&order, &work).map_err(|e| {
+            if captured.is_some() {
+                RebindError::Refused(e.into())
+            } else {
+                RebindError::Fatal(e.into())
+            }
+        })?;
         // TODO(rusty-bends-overhaul): an identity schedule preserves the serving builder's exact nodes, edges and layout.
         if order.len() == nodes.len() && order.iter().copied().eq(0..nodes.len()) {
             b.issued.push(Graph { key, shape, order });
             return Ok(nodes);
         }
-        let ordered = direct_schedule::reissue(nodes, &order)?;
+        let ordered = direct_schedule::reissue(nodes, &order)
+            .map_err(|e| RebindError::Fatal(e.into()))?;
         b.issued.push(Graph { key, shape, order });
         Ok(ordered)
     })
@@ -403,7 +460,7 @@ pub(crate) fn issue_with_fixed(
 // an overlay on just the programs the native warmup submitted, never on its prefix.
 use g2cf_exec::{
     arena::Span,
-    packets::dag::ParallelGemm,
+    packets::{PacketError, dag::ParallelGemm},
     runtime::dag::{DagSession, PreparedDag, RunReport},
 };
 type CardResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -471,7 +528,7 @@ pub(crate) fn remember(dag: &PreparedDag) {
 }
 
 // TODO(rusty-bends-overhaul): never move a companion away from its primary or change any routed descriptor slot.
-fn ordered(recipe: &Recipe) -> Result<Vec<Node>, String> {
+fn ordered(recipe: &Recipe) -> Result<Vec<Node>, RebindError> {
     let mut fixed = BTreeSet::new();
     if let Mode::Parallel(pairs) = &recipe.mode {
         fixed.extend(pairs.iter().map(|p| p.node));
@@ -504,35 +561,35 @@ fn place(
     recipe: &Recipe,
     nodes: &[Node],
     paging: bool,
-) -> CardResult<()> {
+) -> Result<(), RebindError> {
     let dag = held.place(
         key,
         paging,
         s,
-        |s| -> CardResult<PreparedDag> {
-            Ok(match &recipe.mode {
-                Mode::Tiled => s.prepare_tiled_mixed_pipeline(|_| Ok(nodes.to_vec()))?,
+        |s| {
+            let prepared = match &recipe.mode {
+                Mode::Tiled => s.prepare_tiled_mixed_pipeline(|_| Ok(nodes.to_vec())),
                 Mode::Reusing(reuse) => {
-                    s.prepare_tiled_windows_reusing(reuse, |_| Ok(nodes.to_vec()))?
+                    s.prepare_tiled_windows_reusing(reuse, |_| Ok(nodes.to_vec()))
                 }
                 Mode::Parallel(pairs) => {
-                    s.prepare_parallel_gemms(|_| Ok((nodes.to_vec(), pairs.clone())))?
+                    s.prepare_parallel_gemms(|_| Ok((nodes.to_vec(), pairs.clone())))
                 }
-            })
+            };
+            prepared.map_err(prepare_error)
         },
-        |e| short(e.as_ref()),
-        leave,
+        |e| matches!(e, RebindError::Refused(_)),
+        |s, dag| leave(s, dag).map_err(RebindError::Fatal),
     );
     // Only with nothing of the candidate left on the card: this one program finds no room.
-    let dag = dag.map_err(|e| match paging && short(e.as_ref()) {
-        true => format!(
+    let dag = dag.map_err(|e| match e {
+        RebindError::Refused(e) if paging => RebindError::Refused(format!(
             "{e}: one program of the candidate ({} operations) finds no run of command pages beside the load's own programs, with no other of the candidate's on the card",
             nodes.len()
-        )
-        .into(),
-        false => e,
+        ).into()),
+        e => e,
     })?;
-    s.verify_program(dag)?;
+    s.verify_program(dag).map_err(RebindError::Fatal)?;
     let routed = recipe
         .nodes
         .iter()
@@ -543,13 +600,29 @@ fn place(
         dag.uses_compact_mme(),
         routed,
     ) {
-        return Err("invalid Rapid replacement routing or completion windows".into());
+        return Err(RebindError::Fatal(
+            "invalid Rapid replacement routing or completion windows".into(),
+        ));
     }
     Ok(())
 }
-// Whether a program failed only for want of command pages or of room for its run table.
-fn short(e: &dyn std::error::Error) -> bool {
-    super::direct_prefix::short_of_pages(&e.to_string())
+// TODO(rusty-bends-overhaul): only SDK planning errors that leave pages and device images untouched permit a capacity refusal.
+pub(super) fn prepare_error(e: Box<dyn std::error::Error>) -> RebindError {
+    let e = match e.downcast::<RebindError>() {
+        Ok(e) => return *e,
+        Err(e) => e,
+    };
+    let mut source = Some(e.as_ref());
+    while let Some(cause) = source {
+        if matches!(
+            cause.downcast_ref::<PacketError>(),
+            Some(PacketError::CommandSpace | PacketError::CompactTableSpace)
+        ) {
+            return RebindError::Refused(e);
+        }
+        source = cause.source();
+    }
+    RebindError::Fatal(e)
 }
 // A candidate's program leaves the card: its image is still the one that ran.
 fn leave(s: &mut DagSession, dag: PreparedDag) -> CardResult<()> {
@@ -565,22 +638,30 @@ fn leave(s: &mut DagSession, dag: PreparedDag) -> CardResult<()> {
 pub(crate) fn bind_selected(
     s: &mut DagSession,
     before: impl Fn() -> CardResult<()>,
-) -> CardResult<()> {
+) -> Result<(), RebindError> {
     let paging = replaying();
     PROGRAMS.with_borrow_mut(|p| {
-        let p = p.as_mut().ok_or("missing serving programs")?;
+        let p = p
+            .as_mut()
+            .ok_or_else(|| RebindError::Fatal("missing serving programs".into()))?;
         let selected = ACTIVE.with_borrow(|v| v.as_ref().unwrap().selected.clone());
         for slot in selected {
             let key = slot as u64;
-            let recipe = p.recipes.get(&key).ok_or("missing serving recipe")?;
-            before()?;
+            let recipe = p
+                .recipes
+                .get(&key)
+                .ok_or_else(|| RebindError::Fatal("missing serving recipe".into()))?;
+            before().map_err(RebindError::Fatal)?;
             let nodes = ordered(recipe)?;
             let changed = ACTIVE.with_borrow_mut(|v| {
                 let b = v.as_mut().unwrap();
-                let graph = b.issued.pop().ok_or("empty serving program")?;
+                let graph = b
+                    .issued
+                    .pop()
+                    .ok_or_else(|| RebindError::Fatal("empty serving program".into()))?;
                 let changed = graph.order.iter().enumerate().any(|(i, &j)| i != j);
                 b.pending.insert(key, (slot, graph));
-                Ok::<_, String>(changed)
+                Ok(changed)
             })?;
             if !changed {
                 continue;
@@ -631,12 +712,13 @@ pub(crate) fn submit(s: &mut DagSession, dag: &PreparedDag) -> CardResult<RunRep
                 b.selected.is_empty() && b.used.insert(key as usize)
             });
             if first {
-                ordered(recipe)?;
+                ordered(recipe).map_err(RebindError::cause)?;
             }
             // In a replay the candidate's program may have left the card for another of its own.
             if p.replacements.left(key) {
                 let nodes = p.orders.get(&key).ok_or("a Rapid program left the card without its order")?;
-                place(s, &mut p.replacements, key, recipe, nodes, true)?;
+                place(s, &mut p.replacements, key, recipe, nodes, true)
+                    .map_err(RebindError::cause)?;
             }
         }
         s.run(p.replacements.held(key).unwrap_or(dag))
@@ -675,7 +757,7 @@ impl Session {
         Ok(())
     }
     fn gate(&self, op: &str) -> Result<(), String> {
-        if !std::process::Command::new(&self.queue)
+        if !gaudium_base::process::Command::new(&self.queue)
             .arg(op)
             .status()
             .map_err(|e| e.to_string())?
@@ -826,6 +908,7 @@ struct Round<'a> {
     seq: u64,
     reference: Option<Vec<u32>>,
     control: Option<String>,
+    graphs: Catalog,
     // The control's free command pages, by what it ran: [0] a timed round or the whole fill of a
     // replay, [1] its short walks (the windows or the first blocks). A load that makes its
     // programs as a request needs them holds more of them after the whole fill.
@@ -843,7 +926,7 @@ struct Round<'a> {
 /// fill cannot tell: it submits the programs of every depth, in another order.
 struct Twin {
     used: BTreeSet<usize>,
-    graphs: BTreeSet<String>,
+    graphs: Catalog,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -955,6 +1038,9 @@ impl Round<'_> {
         let control = part != Part::Candidate;
         c.live.set_phase("prefill", format!("Rapid replay {id}"));
         let orders = c.session.orders(n, t)?;
+        if !self.rebound(id, control, self.check_orders(&orders))? {
+            return Ok(("refused".into(), 0, None));
+        }
         let start = Instant::now();
         a.retire()?;
         ACTIVE.set(Some(Binding {
@@ -971,12 +1057,7 @@ impl Round<'_> {
             ..Default::default()
         }));
         let bound = rows();
-        if let Err(e) = a.rebind(0, bound) {
-            ACTIVE.take();
-            if control {
-                return Err(e);
-            }
-            println!("{}", self.rejected(id, "refused", &e));
+        if !self.rebound(id, control, a.rebind(0, bound))? {
             return Ok(("refused".into(), 0, None));
         }
         let warm = start.elapsed().as_micros();
@@ -999,7 +1080,7 @@ impl Round<'_> {
                 return Err(e);
             }
         };
-        let evidence = ACTIVE.with_borrow_mut(|a| a.as_mut().unwrap().evidence());
+        let mut evidence = ACTIVE.with_borrow_mut(|a| a.as_mut().unwrap().evidence());
         let binding = ACTIVE.take().unwrap();
         let sig = hash(&evidence.encoded);
         let mut status = "ok".to_string();
@@ -1035,7 +1116,7 @@ impl Round<'_> {
         let aimed = binding
             .orders
             .keys()
-            .filter(|graph| self.twin.as_ref().map_or(true, |t| t.graphs.contains(*graph)))
+            .filter(|graph| self.twin.as_ref().map_or(true, |t| t.graphs.contains_key(*graph)))
             .count();
         if control {
             if let Some(free) = a.control_pages() {
@@ -1050,7 +1131,7 @@ impl Round<'_> {
                 self.seen.insert(sig.clone(), id.clone());
                 self.twin = Some(Twin {
                     used: binding.used.clone(),
-                    graphs: evidence.catalog.keys().cloned().collect(),
+                    graphs: std::mem::take(&mut evidence.catalog),
                 });
             } else {
                 let known = if part == Part::Record {
@@ -1086,6 +1167,7 @@ impl Round<'_> {
                 group::record_bytes(&w, replay),
             )
             .map_err(|e| e.to_string())?;
+            self.graphs = evidence.catalog;
         }
         self.seq += 1;
         let (g, nodes, m) = (evidence.graphs, evidence.nodes, evidence.moved);
@@ -1121,6 +1203,43 @@ impl Round<'_> {
 // TODO(rusty-bends-overhaul): a candidate is compared only when it submitted the programs the control submitted.
 const OTHER_PROGRAMS: &str = "with this candidate the load ran other programs than with the control, so nothing of it is compared";
 impl Round<'_> {
+    // TODO(rusty-bends-overhaul): a captured order that violates a control graph's dependencies is refused before any candidate work.
+    fn check_orders(&self, orders: &plan::Orders) -> Result<(), RebindError> {
+        let graphs = self.twin.as_ref().map_or(&self.graphs, |twin| &twin.graphs);
+        for (key, order) in orders {
+            if let Some((_, shape)) = graphs.get(key) {
+                let work = read_shape(shape).map_err(RebindError::Fatal)?;
+                plan::mapping(order, &work)
+                    .map_err(|e| RebindError::Refused(format!("captured order for {key}: {e}").into()))?;
+            }
+        }
+        Ok(())
+    }
+
+    // TODO(rusty-bends-overhaul): a failed rebind clears the active binding, and only a candidate refusal reaches another arm.
+    fn rebound(
+        &mut self,
+        id: &str,
+        control: bool,
+        result: Result<(), RebindError>,
+    ) -> Result<bool, String> {
+        let Err(error) = result else {
+            return Ok(true);
+        };
+        ACTIVE.take();
+        match error {
+            RebindError::Refused(cause) if !control => {
+                println!("{}", self.rejected(id, "refused", &cause.to_string()));
+                Ok(false)
+            }
+            error => Err(format!(
+                "Rapid round {} {id} rebind: {}",
+                self.n,
+                error.cause()
+            )),
+        }
+    }
+
     // TODO(rusty-bends-overhaul): a refused arm advances sequence once and contributes no timings or bindings.
     fn rejected(&mut self, id: &str, status: &str, why: &str) -> String {
         self.seq += 1;
@@ -1154,6 +1273,9 @@ impl Round<'_> {
         let phase = if decode { "decode" } else { "prefill" };
         c.live.set_phase(phase, format!("Rapid {id}"));
         let orders = c.session.orders(n, t)?;
+        if !self.rebound(id, control, self.check_orders(&orders))? {
+            return Ok(());
+        }
         let start = Instant::now();
         a.retire()?;
         ACTIVE.set(Some(Binding {
@@ -1165,12 +1287,7 @@ impl Round<'_> {
             orders,
             ..Default::default()
         }));
-        if let Err(e) = a.rebind(t.prefix, t.rows) {
-            ACTIVE.take();
-            if control {
-                return Err(e);
-            }
-            println!("{}", self.rejected(id, "refused", &e));
+        if !self.rebound(id, control, a.rebind(t.prefix, t.rows))? {
             return Ok(());
         }
         let mut samples = Vec::new();
@@ -1277,6 +1394,7 @@ impl Round<'_> {
                     .collect();
                 fs::write(c.session.root.join(format!("graphs-{n:03}.tsv")), data)
                     .map_err(|e| e.to_string())?;
+                self.graphs = b.catalog;
             }
         }
         if status == "ok" {
@@ -1394,6 +1512,7 @@ impl<A: Resident> group::Rounds for Loaded<'_, A> {
             seq: self.seq,
             reference: None,
             control: None,
+            graphs: Default::default(),
             pages: [None; 2],
             seen: BTreeMap::new(),
             selected: BTreeSet::new(),
@@ -1509,7 +1628,7 @@ pub fn command() -> Result<(), String> {
             return Err("missing grant".into());
         }
         let status =
-            std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+            gaudium_base::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
                 .arg("--rapid-direct-worker")
                 .args(&args[1..])
                 .arg(std::process::id().to_string())
@@ -1651,6 +1770,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_typed_capacity_errors_from_prepare_are_refusals() {
+        for error in [PacketError::CommandSpace, PacketError::CompactTableSpace] {
+            assert!(matches!(
+                prepare_error(error.into()),
+                RebindError::Refused(cause) if cause.downcast_ref() == Some(&error)
+            ));
+        }
+        assert!(matches!(
+            prepare_error(PacketError::Length.into()),
+            RebindError::Fatal(cause) if cause.downcast_ref() == Some(&PacketError::Length)
+        ));
+        for error in [
+            PacketError::CommandSpace.to_string(),
+            "(3 pages available): invalid packet length or count".to_owned(),
+            "DAG command page readback mismatch".to_owned(),
+        ] {
+            assert!(matches!(
+                prepare_error(error.clone().into()),
+                RebindError::Fatal(cause) if cause.to_string() == error
+            ));
+        }
+    }
+
+    #[test]
+    fn preparation_rollback_failure_keeps_both_causes_and_stops() {
+        let error = super::super::direct_prefix::each(
+            &mut (),
+            [false, true],
+            |_, full| {
+                if full { Err(PacketError::CommandSpace.into()) } else { Ok(()) }
+            },
+            |_, ()| Err("program release failed".into()),
+        ).unwrap_err();
+        assert!(matches!(
+            prepare_error(error),
+            RebindError::Fatal(cause) if cause.to_string().contains(&PacketError::CommandSpace.to_string())
+                && cause.to_string().contains("program release failed")
+        ));
+    }
+
+    #[test]
     fn replacement_preserves_routing_and_bounded_completion_windows() {
         assert!(valid_completion(&[127, 1], 128, true, true));
         assert!(!valid_completion(&[127, 1], 128, false, true));
@@ -1695,6 +1855,37 @@ mod tests {
                 assert!(!PROGRAMS.with_borrow(|p| p.as_ref().unwrap().measuring));
             });
         });
+    }
+
+    #[test]
+    fn a_capture_that_moves_a_predecessor_behind_its_consumer_is_refused() {
+        use g2cf_exec::{arena::Arena, packets::dag::EdmaTransfer, tpc::Element};
+        let slab = Arena::hbm(0x1001_6000_0000_0000, 4096).unwrap().backing();
+        let copy = |from, to, after| Node {
+            op: Operation::Edma(
+                EdmaTransfer::linear(
+                    slab.subspan(from, 128).unwrap(),
+                    slab.subspan(to, 128).unwrap(),
+                    128,
+                    Element::Bf16,
+                )
+                .unwrap(),
+            ),
+            after,
+        };
+        let nodes = vec![copy(0, 128, vec![]), copy(128, 256, vec![0])];
+        let fixed = BTreeSet::new();
+        let shape = plan::describe(&direct_schedule::seen(&nodes, &fixed));
+        ACTIVE.set(Some(Binding {
+            orders: [(hash(shape.as_bytes()), vec![1, 0])].into(),
+            ..Default::default()
+        }));
+        let result = issue_with_fixed(nodes, &fixed);
+        assert!(ACTIVE.take().unwrap().issued.is_empty());
+        assert!(matches!(
+            result,
+            Err(RebindError::Refused(cause)) if cause.to_string() == "invalid issue at 0, source 1"
+        ));
     }
 
     fn trial() -> Trial {
@@ -1753,11 +1944,11 @@ mod tests {
             fn retire(&mut self) -> Result<(), String> {
                 Ok(())
             }
-            fn rebind(&mut self, _: usize, _: usize) -> Result<(), String> {
+            fn rebind(&mut self, _: usize, _: usize) -> Result<(), RebindError> {
                 self.calls.push(0);
                 ACTIVE.with_borrow_mut(|a| a.as_mut().unwrap().issued.push(graph("ready")));
                 if self.calls.len() == 2 {
-                    return Err("refused".into());
+                    return Err(RebindError::Refused("refused".into()));
                 }
                 Ok(())
             }
@@ -1886,7 +2077,7 @@ mod tests {
         fn control_pages(&self) -> Option<usize> {
             self.lazy.then(|| 1000 - self.made - self.lost)
         }
-        fn rebind(&mut self, prefix: usize, rows: usize) -> Result<(), String> {
+        fn rebind(&mut self, prefix: usize, rows: usize) -> Result<(), RebindError> {
             assert!(replaying() && prefix == 0 && rows == plan::MAX_ROWS);
             self.mode = ACTIVE.with_borrow(|a| a.as_ref().unwrap().weights.0[0]);
             let key = format!("toy-{}", self.mode);
@@ -1898,7 +2089,7 @@ mod tests {
                 ACTIVE.with_borrow_mut(|a| a.as_mut().unwrap().used.insert(1));
             }
             if self.mode == 9 {
-                return Err("no such program".into());
+                return Err(RebindError::Refused("no such program".into()));
             }
             Ok(())
         }
@@ -1967,6 +2158,208 @@ mod tests {
         format!("{id}\treplay-prefill\t0\t12288\t1024\t0\t0\t0\t{mode},0,0,0,0,0\t-\t-\t-\t2:0")
     }
 
+    #[test]
+    fn rebind_failure_reports_and_drain() {
+        // Capture the actual runner protocol lines from a host-only Resident.
+        const CASE: &str = "RUST_TEST_RAPID_REBIND_CASE";
+        const CHECK: &str = "DAG command image changed after execution";
+        const SHAPE: &str = "M0;M0,0";
+        if let Ok(case) = std::env::var(CASE) {
+            struct Probe {
+                error: Option<(i32, RebindError)>,
+                binds: Vec<i32>,
+                resets: usize,
+            }
+
+            impl Resident for Probe {
+                fn retire(&mut self) -> Result<(), String> {
+                    assert!(ACTIVE.with_borrow(Option::is_none));
+                    Ok(())
+                }
+                fn rebind(&mut self, _: usize, _: usize) -> Result<(), RebindError> {
+                    let mode = ACTIVE.with_borrow_mut(|a| {
+                        let a = a.as_mut().unwrap();
+                        assert!(a.orders.is_empty(), "invalid order reached rebind");
+                        a.issued.push(Graph {
+                            key: hash(SHAPE.as_bytes()),
+                            shape: SHAPE.into(),
+                            order: vec![0, 1],
+                        });
+                        a.weights.0[0]
+                    });
+                    self.binds.push(mode);
+                    if self.error.as_ref().is_some_and(|(at, _)| mode == *at) {
+                        return Err(self.error.take().unwrap().1);
+                    }
+                    Ok(())
+                }
+                fn reset(&mut self, _: &[i32]) -> Result<(), String> {
+                    assert_ne!(self.binds.last(), Some(&1));
+                    self.resets += 1;
+                    Ok(())
+                }
+                fn forward(&mut self, _: &[i32], _: usize, _: bool) -> Result<(), String> {
+                    Ok(())
+                }
+                fn extend(&mut self, _: &[i32], _: usize) -> Result<(), String> {
+                    Ok(())
+                }
+                fn scores(&mut self) -> Result<Vec<f32>, String> {
+                    Ok(vec![1., 2.])
+                }
+            }
+
+            let (path, outcome) = case.split_once('/').unwrap();
+            let replay = path == "replay";
+            let line = |id, mode| {
+                if replay {
+                    replay_line(id, mode)
+                } else {
+                    format!("{id}\tprefill\t0\t32\t32\t0\t0\t0\t{mode},0,0,0,0,0\t-\t-")
+                }
+            };
+            let refused = outcome == "refused";
+            let captured = outcome == "captured";
+            let control_refused = outcome == "control-refused";
+            let mut blocked = line("blocked", i32::from(!captured));
+            let order_file = format!("{}\t1,0\n", hash(SHAPE.as_bytes()));
+            let pin = hash(order_file.as_bytes());
+            if captured {
+                if replay {
+                    blocked = blocked.replace("-\t2:0", &format!("{pin}\t2:0"));
+                } else {
+                    blocked.push_str(&format!("\t{pin}"));
+                }
+            }
+            let c = replay_config(&[&blocked, &line("next", 2)]);
+            if captured {
+                fs::write(c.session.dir(1).join(format!("{pin}.order")), order_file).unwrap();
+            }
+            use super::super::direct_prefix::preparation_context;
+            let error = if refused || control_refused {
+                PacketError::CommandSpace.into()
+            } else {
+                CHECK.into()
+            };
+            let mut probe = Probe {
+                error: Some((
+                    i32::from(!control_refused),
+                    prepare_error(preparation_context(error, |e| format!("prepare fixture: {e}"))),
+                )),
+                binds: vec![],
+                resets: 0,
+            };
+            let work = screen(&c, &mut probe);
+            assert!(ACTIVE.with_borrow(Option::is_none));
+            let samples = if replay { 1 } else { c.session.samples + 1 };
+            if refused || captured {
+                let expected: &[i32] = if captured { &[0, 0, 2, 0] } else { &[0, 1, 0, 2, 0] };
+                assert_eq!(probe.binds, expected);
+                // A timed candidate equivalent to the control stops after its duplicate warmup.
+                assert_eq!(probe.resets, 3 * samples + 1);
+                assert_eq!(finish(work, Ok(())), Ok(()));
+            } else {
+                if control_refused {
+                    assert_eq!(probe.binds, [0]);
+                    assert_eq!(probe.resets, 0);
+                } else {
+                    assert_eq!(probe.binds, [0, 1]);
+                    assert_eq!(probe.resets, samples);
+                }
+                let close = match outcome {
+                    "close-fails" => Err("close failed".into()),
+                    "release-fails" => {
+                        use super::super::direct_close::release_and_close;
+
+                        let calls = std::cell::RefCell::new(Vec::new());
+                        let closed = release_and_close(
+                            [Ok(()), Ok(())],
+                            &calls,
+                            ["first program", "last program"],
+                            |calls, program| {
+                                calls.borrow_mut().push(program);
+                                if program == "first program" {
+                                    Err("resident program release failed")
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                            |calls| {
+                                calls.borrow_mut().push("SDK close");
+                                Ok::<_, &str>(())
+                            },
+                        );
+                        assert_eq!(*calls.borrow(), ["first program", "last program", "SDK close"]);
+                        closed.map_err(|e| format!("Gemma 4 close: {e}"))
+                    }
+                    _ => Ok(()),
+                };
+                let reason = finish(work, close).unwrap_err();
+                let diagnostic = if control_refused {
+                    format!("Rapid round 1 control rebind: prepare fixture: {}", PacketError::CommandSpace)
+                } else {
+                    format!("Rapid round 1 blocked rebind: prepare fixture: {CHECK}")
+                };
+                assert!(reason.starts_with(&diagnostic));
+                assert_eq!(reason.contains("close failed"), outcome == "close-fails");
+                assert_eq!(
+                    reason.contains("Gemma 4 close: resident program release failed"),
+                    outcome == "release-fails"
+                );
+                eprintln!("{reason}");
+            }
+            fs::remove_dir_all(c.session.root).unwrap();
+            return;
+        }
+
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::rebind_failure_reports_and_drain");
+        for path in ["timed", "replay"] {
+            for outcome in ["refused", "captured", "control-refused", "verified-failure", "close-fails", "release-fails"] {
+                let case = format!("{path}/{outcome}");
+                let run = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &test, "--nocapture"])
+                    .env(CASE, &case)
+                    .output()
+                    .unwrap();
+                let out = String::from_utf8(run.stdout).unwrap();
+                let err = String::from_utf8(run.stderr).unwrap();
+                assert!(run.status.success(), "{case}: {out}\n{err}");
+                assert!(out.contains("test result: ok. 1 passed"), "{case}: {out}");
+                let refused = matches!(outcome, "refused" | "captured");
+                assert_eq!(
+                    out.contains("RAPID\tarm\t1\tblocked\trefused\t0\t0\t0\t0\t0\t-\t"),
+                    refused
+                );
+                assert_eq!(out.contains("RAPID\tarm\t1\tnext\t"), refused);
+                assert_eq!(out.contains("RAPID\tcomplete\t1\t"), refused);
+                if refused {
+                    assert!(out.contains("RAPID\treason\t1\tblocked\t"));
+                    if outcome == "captured" {
+                        assert!(out.contains("invalid issue at 0, source 1"));
+                    } else {
+                        assert!(out.contains(&PacketError::CommandSpace.to_string()));
+                    }
+                    assert!(out.contains("RAPID\tclosing\tdone\n"));
+                    assert!(!out.contains("RAPID\tdrained\n"));
+                } else {
+                    assert!(!out.contains("RAPID\tarm\t1\tblocked\t"));
+                    if outcome == "control-refused" {
+                        assert!(!out.contains("RAPID\tarm\t1\tcontrol\t"));
+                        assert!(err.contains(&PacketError::CommandSpace.to_string()));
+                    } else {
+                        assert!(err.contains(CHECK));
+                    }
+                    let (_, after_closing) = out.split_once("RAPID\tclosing\terror\n").unwrap();
+                    assert_eq!(
+                        after_closing.contains("RAPID\tdrained\n"),
+                        !matches!(outcome, "close-fails" | "release-fails")
+                    );
+                }
+            }
+        }
+    }
+
     // Twelve blocks with windows: the first three, two around 32,768 and the last two.
     fn window_line(id: &str, mode: i32) -> String {
         replay_line(id, mode)
@@ -2012,6 +2405,7 @@ mod tests {
                 seq: 0,
                 reference: None,
                 control: None,
+                graphs: Default::default(),
                 pages: [None; 2],
                 selected: Default::default(),
                 seen: Default::default(),
@@ -2080,6 +2474,7 @@ mod tests {
             seq: 0,
             reference: None,
             control: None,
+            graphs: Default::default(),
             pages: [None; 2],
             selected: Default::default(),
             seen: Default::default(),
@@ -2150,6 +2545,7 @@ mod tests {
             seq: 0,
             reference: None,
             control: None,
+            graphs: Default::default(),
             pages: [None; 2],
             selected: Default::default(),
             seen: Default::default(),
@@ -2209,6 +2605,7 @@ mod tests {
             seq: 0,
             reference: None,
             control: None,
+            graphs: Default::default(),
             pages: [None; 2],
             selected: Default::default(),
             seen: Default::default(),
@@ -2258,6 +2655,7 @@ mod tests {
             seq: 7,
             reference: None,
             control: None,
+            graphs: Default::default(),
             pages: [None; 2],
             selected: Default::default(),
             seen: Default::default(),

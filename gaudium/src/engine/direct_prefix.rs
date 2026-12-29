@@ -28,6 +28,7 @@
 //! only prepares the copies (at load: nothing is prepared or allocated per request) and runs them.
 use super::direct_files::{self, Disk};
 use super::direct_host::{SavedRows, HostSide};
+use super::direct_refusal::{left_something, preparation_failed};
 use super::insight::direct::InPlace;
 use super::qwen3::host_tier::Share;
 use super::qwen3::park_tier::{self, HbmCopyStats, ParkPlan, ParkReport, ParkSite, ParkTier, SlotLayout};
@@ -158,12 +159,34 @@ pub(super) fn each<S, I, T>(
         match make(space, item) {
             Ok(made) => out.push(made),
             Err(e) => {
-                out.into_iter().try_for_each(|made| undo(space, made))?;
-                return Err(e);
+                return Err(preparation_failed(e, out.into_iter().try_for_each(|made| undo(space, made))));
             }
         }
     }
     Ok(out)
+}
+
+/// Adds diagnostics without hiding the SDK's error kind from callers.
+pub(super) fn preparation_context(
+    cause: Box<dyn std::error::Error>,
+    describe: impl FnOnce(&dyn std::error::Error) -> String,
+) -> Box<dyn std::error::Error> {
+    #[derive(Debug)]
+    struct Context {
+        message: String,
+        cause: Box<dyn std::error::Error>,
+    }
+    impl std::fmt::Display for Context {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.message)
+        }
+    }
+    impl std::error::Error for Context {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self.cause.as_ref())
+        }
+    }
+    Box::new(Context { message: describe(cause.as_ref()), cause })
 }
 
 /// What `make` prepares of the slots `0 .. ask`, as many as the command space has room for, and
@@ -193,10 +216,12 @@ pub(super) fn as_many<S, T>(
 /// of pages at all, or a fused program that did not compile into the largest free run the session offered
 /// (the SDK plans into a smaller run and reports the overflow as a packet length; planning changes no
 /// session state). The caller says before such an error how many `pages available)` there were.
+// TODO(rusty-bends-overhaul): a failed rollback never permits a shortage fallback.
 pub(super) fn short_of_pages(e: &str) -> bool {
-    e.contains(&PacketError::CommandSpace.to_string())
-        || e.contains("insufficient contiguous Compact MME table pages")
-        || (e.contains("pages available)") && e.contains("invalid packet length or count"))
+    !left_something(e)
+        && (e.contains(&PacketError::CommandSpace.to_string())
+            || e.contains("insufficient contiguous Compact MME table pages")
+            || (e.contains("pages available)") && e.contains("invalid packet length or count")))
 }
 
 pub(super) fn release(session: &mut DagSession, programs: impl IntoIterator<Item = PreparedDag>) -> Result<()> {
@@ -211,10 +236,7 @@ pub(super) fn both_ways(
     let save = make(session, true)?;
     match make(session, false) {
         Ok(restore) => Ok([save, restore]),
-        Err(e) => {
-            release(session, save)?;
-            Err(e)
-        }
+        Err(e) => Err(preparation_failed(e, release(session, save))),
     }
 }
 

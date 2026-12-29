@@ -38,7 +38,7 @@ pub(crate) const BUDGET: &str = "GAUDIUM_DIRECT_CACHE_RAM";
 /// needs of the host's memory. Whether there is room for that table ([`hostmem::share`]). Workers of
 /// the same load on `cards` cards share the budget.
 // TODO(rusty-bends-overhaul): the server's store and its worker's together hold at most the budget.
-pub(super) fn tell(cmd: &mut std::process::Command, cache: Option<&Arc<SharedCache>>, table: u64, cards: u64) -> bool {
+pub(super) fn tell(cmd: &mut gaudium_base::process::Command, cache: Option<&Arc<SharedCache>>, table: u64, cards: u64) -> bool {
     let (left, named) = left(cache);
     let left = left / cards.max(1);
     let (fits, n) = if table == 0 { (false, left) } else { share_now(table, left, named) };
@@ -47,7 +47,7 @@ pub(super) fn tell(cmd: &mut std::process::Command, cache: Option<&Arc<SharedCac
 }
 
 /// Gives the worker `cmd` a budget of `n` bytes.
-pub(super) fn give(cmd: &mut std::process::Command, n: u64) {
+pub(super) fn give(cmd: &mut gaudium_base::process::Command, n: u64) {
     match n {
         0 => cmd.env_remove(BUDGET),
         n => cmd.env(BUDGET, n.to_string()),
