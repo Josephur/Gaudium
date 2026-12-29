@@ -5,7 +5,7 @@ use crate::prompt_store::{Card, Fault};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Mutex};
-use std::thread::JoinHandle;
+use crate::threads::{self, JoinHandle};
 
 // One active and one waiting, with two windows per streamed save.
 const CAPACITY: usize = 2;
@@ -125,8 +125,8 @@ impl Writer {
         let notify = completed.clone();
         let worker = std::thread::Builder::new()
             .name("prompt-writer".into())
-            .stack_size(256 << 10)
-            .spawn(move || {
+            .stack_size(256 << 10);
+        let worker = threads::spawn_on(worker, move || {
                 for mut source in rx {
                     let start = Instant::now();
                     let result = source.flush(&disk).map(|path| {
@@ -258,7 +258,7 @@ impl Drop for Writer {
         // TODO(rusty-bends-overhaul): no writer survives the last owner, and no cache lock is held during join.
         drop(self.tx.take());
         if let Some(worker) = self.worker.take() {
-            if worker.join().is_err() {
+            if threads::wait(worker).is_err() {
                 eprintln!("[gaudium] prompt writer failed during shutdown");
             }
         }

@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::thread;
+use gaudium_base::threads::{self, Parked};
 
 use super::*;
 
@@ -139,14 +139,14 @@ pub(super) fn mapped_backing(bytes: &[u8]) -> Option<(PathBuf, u64, Backing)> {
 }
 
 /// Fills `dst` from `file` at `offset` with `threads` positional readers (`dst.len()`, `offset`
-/// and the buffer are block-aligned for a file opened with `O_DIRECT`). `false`: a read failed
+/// and the buffer are block-aligned for a file opened with `O_DIRECT`). `Ok(false)`: a read failed
 /// or came up short, and `dst` must be filled another way.
 pub fn read_file_parallel(
     file: &std::fs::File,
     offset: u64,
     dst: &mut [u8],
     threads: usize,
-) -> bool {
+) -> Result<bool, Parked> {
     use std::os::unix::fs::FileExt;
     let fill = |part: &mut [u8], at: u64| -> bool {
         let mut got = 0usize;
@@ -160,10 +160,10 @@ pub fn read_file_parallel(
     };
     let n = dst.len();
     if threads <= 1 || n < PAR_MIN_BYTES {
-        return fill(dst, offset);
+        return Ok(fill(dst, offset));
     }
     let per = n.div_ceil(threads).next_multiple_of(BLOCK);
-    thread::scope(|s| {
+    threads::scope_result(|s| {
         let handles: Vec<_> = dst
             .chunks_mut(per)
             .enumerate()
@@ -172,23 +172,33 @@ pub fn read_file_parallel(
                 s.spawn(move || fill(part, offset + (i * per) as u64))
             })
             .collect();
-        handles.into_iter().all(|h| h.join().unwrap_or(false))
+        for handle in handles {
+            let filled = threads::wait(handle);
+            #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+            let filled = filled.unwrap_or(false);
+            #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+            let filled = filled?;
+            if !filled {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     })
 }
 
 /// `dst.copy_from_slice(src)` split over `threads` scoped threads for large pieces.
-pub fn copy_parallel(src: &[u8], dst: &mut [u8], threads: usize) {
+pub fn copy_parallel(src: &[u8], dst: &mut [u8], threads: usize) -> Result<(), Parked> {
     debug_assert_eq!(src.len(), dst.len());
     let n = src.len();
     if threads <= 1 || n < PAR_MIN_BYTES {
         dst.copy_from_slice(src);
-        return;
+        return Ok(());
     }
     // whole pages per thread
     let per = n.div_ceil(threads).next_multiple_of(4096);
-    thread::scope(|s| {
+    threads::scope(|s| {
         for (d, c) in dst.chunks_mut(per).zip(src.chunks(per)) {
             s.spawn(move || d.copy_from_slice(c));
         }
-    });
+    })
 }

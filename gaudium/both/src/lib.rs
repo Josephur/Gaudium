@@ -8,6 +8,7 @@ pub mod both;
 pub mod panic_guard;
 pub mod environment;
 pub mod signals;
+pub mod threads;
 #[cfg(target_os = "linux")]
 pub mod c_error;
 

@@ -1244,7 +1244,7 @@ impl<'a> Weights<'a> {
             }
             "rope128_c" | "rope128_s" => {
                 let (rc, rs) =
-                    packer_dflash2::rope128_tables(c.rope_theta, (lmax + ROPE_PAD) as usize);
+                    packer_dflash2::rope128_tables(c.rope_theta, (lmax + ROPE_PAD) as usize)?;
                 let t = if name == "rope128_c" { rc } else { rs };
                 return Ok(Cow::Owned(packer_dflash2::f32_bytes(&t)));
             }

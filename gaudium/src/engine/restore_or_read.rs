@@ -5,6 +5,7 @@
 //! block, and while none comes. When reading is faster it leaves, and the thread, which may hang in the
 //! drive, writes to nothing that is used again. A request that no file can serve asks nobody and waits for
 //! nothing. Nothing here knows a model or a drive.
+use crate::threads::{self, JoinHandle};
 use crate::prompt_store::{Body, Card, Fault, Saved, Store};
 use std::{
     collections::VecDeque,
@@ -14,7 +15,6 @@ use std::{
         mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender},
         Arc, Mutex,
     },
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -46,7 +46,7 @@ pub(super) fn end_of(thread: JoinHandle<()>, most: Duration) -> bool {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    let _ = thread.join();
+    let _ = threads::wait(thread);
     true
 }
 

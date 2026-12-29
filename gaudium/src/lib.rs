@@ -18,6 +18,7 @@ pub use gaudium_pictures::{audio, image, pdf};
 pub use gaudium_base::panic_guard;
 #[allow(unused_imports)]
 pub(crate) use gaudium_base::{card_meter, logit_row, wide};
+pub(crate) use gaudium_base::threads;
 pub use gaudium_card::{live_profile, live_report, mme, synapse};
 
 pub mod media {

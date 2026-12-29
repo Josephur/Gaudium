@@ -24,7 +24,6 @@ use std::{
         mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
         Arc,
     },
-    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -682,6 +681,8 @@ impl Run {
     }
 }
 
+use crate::threads::{self, JoinHandle};
+
 pub(crate) struct Observer {
     tx: SyncSender<Message>,
     worker: Option<JoinHandle<Result<(), String>>>,
@@ -697,9 +698,9 @@ impl Observer {
         let (tx, rx) = sync_channel(16);
         let generation = Arc::new(Generation::default());
         let current = generation.clone();
-        let handle = thread::Builder::new()
-            .name("direct-observer".into())
-            .spawn(move || worker(rx, current))
+        let handle = threads::spawn_on(
+            std::thread::Builder::new().name("direct-observer".into()), move || worker(rx, current),
+        )
             .map_err(|e| e.to_string())?;
         Ok(Self {
             tx,
@@ -761,22 +762,21 @@ impl Observer {
 
     /// Wait only at a request boundary, before handing off the last records.
     pub(crate) fn finish(&mut self) -> Result<(), String> {
+        let worker = self.worker.as_ref().ok_or("observer worker stopped")?;
         if let Some(step) = self.run.tail.take() {
-            self.tx
-                .send(Message::Commit(step))
+            threads::send_to(worker, &self.tx, Message::Commit(step))
                 .map_err(|_| "observer worker stopped")?;
         }
         let (tx, rx) = sync_channel(1);
-        self.tx
-            .send(Message::Flush(tx))
+        threads::send_to(worker, &self.tx, Message::Flush(tx))
             .map_err(|_| "observer worker stopped")?;
-        rx.recv().map_err(|_| "observer worker did not flush")?
+        threads::recv(&rx).map_err(|_| "observer worker did not flush")?
     }
 
     pub(super) fn close(&mut self) -> Result<(), String> {
         if let Some(worker) = self.worker.take() {
-            let _ = self.tx.send(Message::Close);
-            worker.join().map_err(|_| "observer worker panicked")??;
+            let _ = threads::send_to(&worker, &self.tx, Message::Close);
+            threads::wait(worker).map_err(|_| "observer worker panicked")??;
         }
         Ok(())
     }

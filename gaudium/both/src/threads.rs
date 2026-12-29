@@ -1,0 +1,541 @@
+//! Waits used by card owners and by the helpers that must return before they can close.
+//! In an unwinding build these are standard thread waits, including panic propagation.
+//! In a native build the panic guard's permanent park is also an end to the worker's work.
+
+use std::{fmt, io, thread};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Parked;
+
+impl fmt::Display for Parked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a card helper thread panicked")
+    }
+}
+
+impl std::error::Error for Parked {}
+
+impl From<Parked> for String {
+    fn from(parked: Parked) -> Self {
+        parked.to_string()
+    }
+}
+
+impl From<Parked> for io::Error {
+    fn from(parked: Parked) -> Self {
+        io::Error::other(parked)
+    }
+}
+
+#[cfg(all(
+    feature = "openrattle-native",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+pub use native::{spawn, JoinHandle, Scope, ScopedJoinHandle};
+#[cfg(not(all(
+    feature = "openrattle-native",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+pub use thread::{spawn, JoinHandle, Scope, ScopedJoinHandle};
+
+#[cfg(not(all(
+    feature = "openrattle-native",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+pub type WaitResult<T> = thread::Result<T>;
+#[cfg(all(
+    feature = "openrattle-native",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+pub type WaitResult<T> = Result<T, Parked>;
+
+/// A standard thread handle in an unwinding build, or work registered with the native guard.
+pub trait Wait<T> {
+    fn wait(self) -> WaitResult<T>;
+    fn is_finished(&self) -> bool;
+}
+
+pub fn wait<T>(thread: impl Wait<T>) -> WaitResult<T> {
+    thread.wait()
+}
+
+/// Propagates a joined panic in an unwinding build, or returns the native park.
+pub fn wait_or_unwind<T>(thread: impl Wait<T>) -> Result<T, Parked> {
+    #[cfg(not(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    return match thread.wait() {
+        Ok(value) => Ok(value),
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
+    #[cfg(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    thread.wait()
+}
+
+#[cfg(not(all(
+    feature = "openrattle-native",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+impl<T> Wait<T> for JoinHandle<T> {
+    fn wait(self) -> WaitResult<T> {
+        self.join()
+    }
+
+    fn is_finished(&self) -> bool {
+        JoinHandle::is_finished(self)
+    }
+}
+
+#[cfg(not(all(
+    feature = "openrattle-native",
+    target_os = "linux",
+    target_arch = "x86_64"
+)))]
+impl<T> Wait<T> for ScopedJoinHandle<'_, T> {
+    fn wait(self) -> WaitResult<T> {
+        self.join()
+    }
+
+    fn is_finished(&self) -> bool {
+        ScopedJoinHandle::is_finished(self)
+    }
+}
+
+pub fn spawn_on<F, T>(builder: thread::Builder, work: F) -> io::Result<JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    #[cfg(not(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    return builder.spawn(work);
+    #[cfg(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    native::spawn_on(builder, work)
+}
+
+pub fn spawn_scoped_on<'scope, 'env, F, T>(
+    builder: thread::Builder,
+    scope: &'scope Scope<'scope, 'env>,
+    work: F,
+) -> io::Result<ScopedJoinHandle<'scope, T>>
+where
+    F: FnOnce() -> T + Send + 'env,
+    T: Send + 'env,
+{
+    #[cfg(not(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    return builder.spawn_scoped(scope, work);
+    #[cfg(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    scope.spawn_on(builder, work)
+}
+
+/// Used where the sender belongs to tracked work. A permanently parked sender can no
+/// longer deliver a message, but its copy of the sender remains on its stack.
+pub fn recv<T>(rx: &std::sync::mpsc::Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
+    #[cfg(not(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    return rx.recv();
+    #[cfg(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    {
+        use std::{
+            sync::mpsc::{RecvError, RecvTimeoutError},
+            time::Duration,
+        };
+        loop {
+            if crate::panic_guard::hit().is_some() {
+                return rx.try_recv().map_err(|_| RecvError);
+            }
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(value) => return Ok(value),
+                Err(RecvTimeoutError::Disconnected) => return Err(RecvError),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
+/// Lets an owner leave a condition wait after a native helper can no longer notify it.
+/// The caller still checks its own condition after every normal wake.
+pub fn wait_for_signal<'a, T>(
+    cv: &std::sync::Condvar,
+    state: std::sync::MutexGuard<'a, T>,
+) -> Option<std::sync::MutexGuard<'a, T>> {
+    #[cfg(not(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    return Some(cv.wait(state).unwrap());
+    #[cfg(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    {
+        if crate::panic_guard::hit().is_some() {
+            return None;
+        }
+        let (state, _) = cv
+            .wait_timeout(state, std::time::Duration::from_millis(20))
+            .unwrap();
+        crate::panic_guard::hit().is_none().then_some(state)
+    }
+}
+
+/// Sends a final message to a worker's bounded queue. If it parked with a full queue,
+/// it cannot read a new message and its owner must be able to continue to teardown.
+pub fn send_to<T, R>(
+    worker: &impl Wait<R>,
+    tx: &std::sync::mpsc::SyncSender<T>,
+    value: T,
+) -> Result<(), std::sync::mpsc::SendError<T>> {
+    #[cfg(not(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    {
+        let _ = worker;
+        tx.send(value)
+    }
+    #[cfg(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    {
+        use std::{
+            sync::mpsc::{SendError, TrySendError},
+            time::Duration,
+        };
+        let mut value = value;
+        loop {
+            match tx.try_send(value) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Disconnected(v)) => return Err(SendError(v)),
+                Err(TrySendError::Full(v)) if worker.is_finished() => return Err(SendError(v)),
+                Err(TrySendError::Full(v)) => value = v,
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Explicit waits return their normal result. The end of the scope also detects a parked worker
+/// whose handle the caller never waited on.
+pub fn scope<'env, F, T>(work: F) -> Result<T, Parked>
+where
+    F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T,
+{
+    #[cfg(not(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    return Ok(thread::scope(work));
+    #[cfg(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    native::scope(work)
+}
+
+/// A fallible scope with an ordinary error path for an implicitly waited-on helper's panic.
+pub fn scope_result<'env, F, T, E>(work: F) -> Result<T, E>
+where
+    F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> Result<T, E>,
+    E: From<Parked>,
+{
+    scope(work)?
+}
+
+#[cfg(all(
+    feature = "openrattle-native",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+mod native {
+    use super::{Parked, Wait, WaitResult};
+    use crate::panic_guard::ParkTracker;
+    use std::{
+        cell::{RefCell, UnsafeCell},
+        io,
+        marker::PhantomData,
+        sync::Arc,
+        thread,
+    };
+
+    pub type JoinHandle<T> = Handle<'static, T>;
+    pub type ScopedJoinHandle<'scope, T> = Handle<'scope, T>;
+
+    /// The worker is the only writer. The waiter reads only after observed completion.
+    struct Answer<T>(UnsafeCell<Option<T>>);
+
+    // SAFETY: the tracker synchronizes the worker's write with the waiter's take. A parked
+    // worker never resumes and its answer is left alone, even if it had started writing it.
+    unsafe impl<T: Send> Sync for Answer<T> {}
+
+    pub struct Handle<'scope, T> {
+        tracker: Arc<ParkTracker>,
+        answer: Arc<Answer<T>>,
+        slot: usize,
+        thread: thread::JoinHandle<()>,
+        scope: PhantomData<&'scope ()>,
+    }
+
+    impl<T> Handle<'_, T> {
+        pub fn thread(&self) -> &thread::Thread {
+            self.thread.thread()
+        }
+
+        pub fn is_finished(&self) -> bool {
+            self.tracker.handle_finished(self.slot)
+        }
+    }
+
+    impl<T> std::fmt::Debug for Handle<'_, T> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Debug::fmt(&self.thread, f)
+        }
+    }
+
+    impl<T> Wait<T> for Handle<'_, T> {
+        fn wait(self) -> WaitResult<T> {
+            if self.tracker.wait_handle(self.slot) {
+                return Err(Parked);
+            }
+            // SAFETY: this handle is the sole reader. The acquired completion indicates that
+            // the worker has written the answer and dropped its reference to the slot.
+            Ok(unsafe { (&mut *self.answer.0.get()).take() }.expect("ended worker left no answer"))
+        }
+
+        fn is_finished(&self) -> bool {
+            Handle::is_finished(self)
+        }
+    }
+
+    pub struct Scope<'scope, 'env: 'scope> {
+        tracker: &'scope RefCell<Option<Arc<ParkTracker>>>,
+        env: PhantomData<&'env mut &'env ()>,
+    }
+
+    impl<'scope, 'env: 'scope> Scope<'scope, 'env> {
+        pub fn spawn<F, T>(&'scope self, work: F) -> ScopedJoinHandle<'scope, T>
+        where
+            F: FnOnce() -> T + Send + 'env,
+            T: Send + 'env,
+        {
+            self.spawn_on(thread::Builder::new(), work)
+                .expect("failed to spawn scoped thread")
+        }
+
+        pub(super) fn spawn_on<F, T>(
+            &'scope self,
+            builder: thread::Builder,
+            work: F,
+        ) -> io::Result<ScopedJoinHandle<'scope, T>>
+        where
+            F: FnOnce() -> T + Send + 'env,
+            T: Send + 'env,
+        {
+            // SAFETY: the scope waits for every unjoined worker before 'env ends. A worker
+            // borrows 'env, so it cannot retain Scope or start more workers in this scope.
+            let mut tracker = self.tracker.borrow_mut();
+            unsafe { start(tracker.get_or_insert_with(ParkTracker::new), builder, work) }
+        }
+    }
+
+    pub(super) fn scope<'env, F, T>(work: F) -> Result<T, Parked>
+    where
+        F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T,
+    {
+        struct WaitOnDrop(RefCell<Option<Arc<ParkTracker>>>);
+        impl Drop for WaitOnDrop {
+            fn drop(&mut self) {
+                if let Some(tracker) = self.0.get_mut() {
+                    tracker.wait_all();
+                }
+            }
+        }
+
+        // Many decode steps have nothing to overlap. Keep those scopes on the stack and
+        // create a tracker only when the owner starts a helper.
+        let mut wait = WaitOnDrop(RefCell::new(None));
+        let result = work(&Scope {
+            tracker: &wait.0,
+            env: PhantomData,
+        });
+        // TODO(rusty-bends-overhaul): no scoped borrow leaves this call while a helper can
+        // still access it, whether the caller waited explicitly or dropped a handle.
+        let parked = wait
+            .0
+            .get_mut()
+            .take()
+            .is_some_and(|tracker| tracker.wait_all());
+        if parked {
+            Err(Parked)
+        } else {
+            Ok(result)
+        }
+    }
+
+    pub fn spawn<F, T>(work: F) -> JoinHandle<T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        spawn_on(thread::Builder::new(), work).expect("failed to spawn thread")
+    }
+
+    pub(super) fn spawn_on<F, T>(builder: thread::Builder, work: F) -> io::Result<JoinHandle<T>>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        // SAFETY: an owned helper and its answer borrow nothing.
+        unsafe { start(&ParkTracker::new(), builder, work) }
+    }
+
+    /// `work` must be static, or its scope must wait before its borrows expire.
+    unsafe fn start<'scope, 'env: 'scope, F, T>(
+        tracker: &Arc<ParkTracker>,
+        builder: thread::Builder,
+        work: F,
+    ) -> io::Result<Handle<'scope, T>>
+    where
+        F: FnOnce() -> T + Send + 'env,
+        T: Send + 'env,
+    {
+        let answer = Arc::new(Answer(UnsafeCell::new(None)));
+        let worker = Arc::clone(&answer);
+        // SAFETY: caller ensures this work is owned or waits for it before 'env ends.
+        let (slot, thread) = unsafe {
+            tracker.start(builder, move || {
+                let end = work();
+                // SAFETY: this worker is the sole writer. Completion is recorded after it
+                // has returned and dropped its copy of the answer slot.
+                *worker.0.get() = Some(end);
+            })?
+        };
+        Ok(Handle {
+            tracker: Arc::clone(tracker),
+            answer,
+            slot,
+            thread,
+            scope: PhantomData,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_and_scoped_waits_keep_the_original_panic_payloads() {
+        let panic = |n| move || std::panic::panic_any(n);
+        let err = wait(spawn(panic(7u32))).unwrap_err();
+        assert_eq!(err.downcast_ref::<u32>(), Some(&7));
+        let err = scope(|s| wait(s.spawn(panic(9u32)))).unwrap().unwrap_err();
+        assert_eq!(err.downcast_ref::<u32>(), Some(&9));
+    }
+
+    #[test]
+    fn unwinding_helper_panics_let_the_mock_card_end_once() {
+        struct Card<'a>(&'a mut Vec<&'static str>);
+        impl Drop for Card<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .extend(["drain_compute", "drain_h2d", "drain_d2h", "unmap", "close"]);
+            }
+        }
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                std::panic::panic_any("drop");
+            }
+        }
+
+        for phase in ["load", "serve", "drop"] {
+            let mut trace = vec!["open", "submit"];
+            let card = Card(&mut trace);
+            match phase {
+                "load" => {
+                    assert!(std::panic::catch_unwind(|| scope(|s| {
+                        s.spawn(|| panic!("load"));
+                    }))
+                    .is_err());
+                }
+                "serve" => {
+                    let result = wait(spawn(|| std::panic::panic_any("serve")));
+                    assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"serve"));
+                }
+                _ => {
+                    let result = scope(|s| wait(s.spawn(|| drop(PanicOnDrop)))).unwrap();
+                    assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"drop"));
+                }
+            }
+            drop(card);
+            assert_eq!(
+                trace,
+                [
+                    "open",
+                    "submit",
+                    "drain_compute",
+                    "drain_h2d",
+                    "drain_d2h",
+                    "unmap",
+                    "close"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn scope_waits_for_borrowed_work_and_preserves_the_owner_error() {
+        let mut value = 0;
+        let error = scope_result(|s| -> Result<(), String> {
+            s.spawn(|| value += 1);
+            Err("owner error".into())
+        });
+        assert_eq!(value, 1);
+        assert_eq!(error, Err("owner error".into()));
+        assert!(std::panic::catch_unwind(|| scope(|s| {
+            s.spawn(|| panic!("unjoined helper"));
+        }))
+        .is_err());
+    }
+}

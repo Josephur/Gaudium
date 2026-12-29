@@ -21,7 +21,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread::JoinHandle;
+use gaudium_base::threads::{self, JoinHandle};
 
 use super::cores::CoreLink;
 use super::insight::{InsightTap, Item, ProbeFrame};
@@ -293,9 +293,9 @@ impl MindReader {
         super::cores::configure_at_start(&core, "the mind reader", |c| setup.configure(c))?;
         let (tx, rx) = channel();
         let s2 = Arc::clone(&set);
-        let thread = std::thread::Builder::new()
-            .name("gdm-probes".into())
-            .spawn(move || run(s2, setup, core, rx, launched))
+        let builder = std::thread::Builder::new()
+            .name("gdm-probes".into());
+        let thread = threads::spawn_on(builder, move || run(s2, setup, core, rx, launched))
             .map_err(|e| format!("start the probe thread: {e}"))?;
         Ok(Self { set, tx, thread: Some(thread) })
     }
@@ -313,7 +313,7 @@ impl Drop for MindReader {
     fn drop(&mut self) {
         let _ = self.tx.send(Job::Quit);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            let _ = threads::wait(t);
         }
     }
 }

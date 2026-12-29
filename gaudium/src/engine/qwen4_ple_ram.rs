@@ -7,7 +7,8 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
-use std::thread::{self, JoinHandle};
+use crate::threads::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::core::qwen4::resolve_q4_ple_shard;
@@ -582,9 +583,8 @@ impl ResidentTable {
         });
         let thread = if target_chunks > 0 {
             let inner_bg = Arc::clone(&inner);
-            thread::Builder::new()
-                .name(format!("ple-ram-L{}", backing.layer_label))
-                .spawn(move || {
+            let builder = thread::Builder::new().name(format!("ple-ram-L{}", backing.layer_label));
+            threads::spawn_on(builder, move || {
                     lower_thread_priority();
                     background_load_and_scrub(
                         inner_bg,
@@ -700,7 +700,7 @@ impl Drop for ResidentTable {
             self.inner.stop_cv.notify_all();
         }
         if let Some(handle) = self.thread.lock().unwrap().take() {
-            let _ = handle.join();
+            let _ = threads::wait(handle);
         }
     }
 }
@@ -1047,7 +1047,7 @@ fn background_load_and_scrub(
     let n_workers = target_chunks.min(LOADER_THREADS).max(1);
     let host_ref = host_override.as_ref();
 
-    thread::scope(|s| {
+    if threads::scope(|s| {
         for worker_id in 1..n_workers {
             let inner_ref = &*inner;
             let backing_ref = &backing;
@@ -1084,7 +1084,9 @@ fn background_load_and_scrub(
             pace_for_replies,
             host_ref,
         );
-    });
+    }).is_err() {
+        return;
+    }
 
     if inner.stop.load(Ordering::Acquire) || crate::signals::term_requested() {
         return;
@@ -1239,9 +1241,8 @@ impl PleIoPool {
         for worker_id in 0..count {
             let shared_ref = Arc::clone(&shared);
             // A job waits for the workers `0..threads.len()`, so none may be missing among them.
-            let spawned = thread::Builder::new()
-                .name(format!("ple-io-{worker_id}"))
-                .spawn(move || {
+            let builder = thread::Builder::new().name(format!("ple-io-{worker_id}"));
+            let spawned = threads::spawn_on(builder, move || {
                     let mut seen_gen = 0u64;
                     let (lock, cv) = &*shared_ref;
                     loop {
@@ -1347,7 +1348,7 @@ impl PleIoPool {
         {
             let mut g = job.done_lock.lock().unwrap();
             while job.remaining_workers.load(Ordering::Acquire) > 0 {
-                g = job.done_cv.wait(g).unwrap();
+                g = threads::wait_for_signal(&job.done_cv, g).ok_or(threads::Parked)?;
             }
         }
         {
@@ -1381,7 +1382,7 @@ impl Drop for PleIoPool {
             cv.notify_all();
         }
         for h in self.threads.drain(..) {
-            let _ = h.join();
+            let _ = threads::wait(h);
         }
     }
 }

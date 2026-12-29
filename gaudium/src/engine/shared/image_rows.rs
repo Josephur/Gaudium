@@ -293,7 +293,7 @@ pub(in crate::engine) fn positions(
             |slot, section| v.layout.position(slot, section),
         ),
         _ => rope.rows(rows.start, rows.end, |_| 0, |slot, _| slot as i64),
-    })
+    }?)
 }
 
 #[cfg(test)]
@@ -363,7 +363,7 @@ mod tests {
         use crate::engine::rope::Positions;
         let (s, plan) = qwen38();
         assert_eq!(plan.limit, Some(1_048_576));
-        let load = crate::engine::packer::rope_tables(&s.own_rope(), 4096);
+        let load = crate::engine::packer::rope_tables(&s.own_rope(), 4096).unwrap();
         for sections in [None, Some([11, 11, 10])] {
             let (c, sin) = positions(&s, plan.rope(Positions::Native), sections, None, 0..4096, 4096).unwrap();
             assert_eq!((table(&c), table(&sin)), load);

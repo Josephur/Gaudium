@@ -146,7 +146,7 @@ impl Prompt {
         };
         inject(&mut x, 0);
         let causal: Vec<_> = (1..=self.ids.len()).collect();
-        let angles = Angles::text(c, &self.layout);
+        let angles = Angles::text(c, &self.layout)?;
         for i in 0..c.text.n_layers as usize {
             dev.check()?;
             let prefix = format!("model.language_model.layers.{i}");
@@ -293,13 +293,13 @@ pub(super) struct Angles {
     pub split: bool,
 }
 impl Angles {
-    fn text(c: &Config, layout: &PromptLayout) -> Self {
+    fn text(c: &Config, layout: &PromptLayout) -> Result<Self> {
         let (cos, sin) = c.text.own_rope().rows(
             0,
             layout.prompt_len(),
             |j| mrope::mrope_section_of(j, c.vision.mrope_section),
             |i, s| layout.position(i, s),
-        );
+        )?;
         let pairs = (0..layout.prompt_len() * DH / 2)
             .map(|i| {
                 let j = i % (DH / 2);
@@ -307,7 +307,7 @@ impl Angles {
                 (-sin[at], cos[at])
             })
             .collect();
-        Self { pairs, split: true }
+        Ok(Self { pairs, split: true })
     }
     pub fn image(pos: &[[i32; 3]]) -> Self {
         let mut pairs = Vec::with_capacity(pos.len() * DH / 2);

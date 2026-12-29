@@ -26,7 +26,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use crate::threads::{self, JoinHandle};
 
 use super::cores::CoreLink;
 use super::insight::{InsightTap, Item, SteerFrame};
@@ -130,9 +130,8 @@ impl Steerer {
         super::cores::configure_at_start(&core, "steering", |c| setup.configure(c))?;
         let (tx, rx) = channel();
         let s2 = Arc::clone(&steering);
-        let thread = std::thread::Builder::new()
-            .name("gdm-steer".into())
-            .spawn(move || run(s2, setup, core, rx, launched))
+        let builder = std::thread::Builder::new().name("gdm-steer".into());
+        let thread = threads::spawn_on(builder, move || run(s2, setup, core, rx, launched))
             .map_err(|e| format!("start the steering thread: {e}"))?;
         Ok(Self { steering, tx, thread: Some(thread) })
     }
@@ -186,7 +185,7 @@ impl Drop for Steerer {
     fn drop(&mut self) {
         let _ = self.tx.send(Job::Quit);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            let _ = threads::wait(t);
         }
     }
 }

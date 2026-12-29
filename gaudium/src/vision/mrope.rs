@@ -568,7 +568,7 @@ mod tests {
     fn text_rows_are_bit_identical_to_the_decoder_table() {
         let spec = ModelSpec::from_config_json(QWEN38_27B_CONFIG).unwrap();
         let store = SafetensorsStore::empty();
-        let (rc, rs) = WeightPacker::new(&store, &spec).build_rope_tables(300);
+        let (rc, rs) = WeightPacker::new(&store, &spec).build_rope_tables(300).unwrap();
         let (c, s) = mrope_rows_with(
             &spec.own_rope(),
             [11, 11, 10],

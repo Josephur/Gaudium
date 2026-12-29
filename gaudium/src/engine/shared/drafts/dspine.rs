@@ -2514,7 +2514,7 @@ impl DSpine {
             }
             "rope128_c" | "rope128_s" => {
                 let (rc, rs) =
-                    packer_dspine::rope128_tables(c.rope_theta, (lmax + ROPE_PAD) as usize);
+                    packer_dspine::rope128_tables(c.rope_theta, (lmax + ROPE_PAD) as usize)?;
                 let t = if name == "rope128_c" { rc } else { rs };
                 return Ok(Cow::Owned(t.iter().flat_map(|x| x.to_le_bytes()).collect()));
             }
@@ -2950,7 +2950,7 @@ impl DSpine {
             hid as usize,
             r as usize,
             cs as usize,
-        );
+        )?;
         if let Some(p) = &path {
             // write-then-rename: a concurrent or interrupted process never leaves a short file
             let tmp = p.with_extension(format!("tmp{}", std::process::id()));

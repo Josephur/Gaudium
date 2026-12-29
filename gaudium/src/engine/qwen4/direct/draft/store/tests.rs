@@ -343,7 +343,7 @@ fn weights_are_the_recipes_tensors_in_the_layouts_their_readers_use() {
         let base = raw(&format!("layers.3.{conv}.base_kernel"));
         assert_eq!(weight(name).as_ref(), tables::conv_base(base, side, HIDDEN));
     }
-    let (cos, sin) = tables::rope128_tables(c.config().rope_theta, 4096 + 256);
+    let (cos, sin) = tables::rope128_tables(c.config().rope_theta, 4096 + 256).unwrap();
     assert_eq!(weight("rope128_c").as_ref(), tables::f32_bytes(&cos));
     assert_eq!(weight("rope128_s").as_ref(), tables::f32_bytes(&sin));
     // (the bound of a ring is a lane's own, and its zeros mean the first position)

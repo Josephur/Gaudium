@@ -19,7 +19,7 @@ pub(super) fn matrices<T: Sync, V: Send>(
     let sizes = entries.iter().map(cost).collect::<Result<Vec<_>, _>>()?;
     let budget = Lbf16HostBudget::try_from_host("LBF16 preparation", *sizes.iter().max().unwrap())?;
     let next = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
+    crate::threads::scope_result(|scope| {
         let mut handles = vec![];
         for _ in 0..workers {
             handles.push(
@@ -47,7 +47,7 @@ pub(super) fn matrices<T: Sync, V: Send>(
         }
         let mut results = BTreeMap::new();
         for handle in handles {
-            for (name, v) in handle.join().map_err(|_| "LBF16 worker panicked")?? {
+            for (name, v) in crate::threads::wait(handle).map_err(|_| "LBF16 worker panicked")?? {
                 if results.insert(name, v).is_some() {
                     return Err("duplicate LBF16 tensor".into());
                 }

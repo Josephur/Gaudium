@@ -441,10 +441,10 @@ fn to_heads(
     rows: usize,
     rope: Option<(&[f32], &[f32], &[usize])>,
     scale: f32,
-) -> Vec<f32> {
+) -> Result<Vec<f32>> {
     let half = V_HEAD_DIM / 2;
     let mut out = vec![0f32; rows * V_HIDDEN];
-    std::thread::scope(|sc| {
+    crate::threads::scope(|sc| {
         for (head, dst) in out.chunks_mut((rows * V_HEAD_DIM).max(1)).enumerate() {
             sc.spawn(move || {
                 for (r, d) in dst.chunks_exact_mut(V_HEAD_DIM).enumerate() {
@@ -462,8 +462,8 @@ fn to_heads(
                 }
             });
         }
-    });
-    out
+    })?;
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -676,9 +676,9 @@ impl GlimmerVision {
             let at = start * V_HIDDEN..(start + len) * V_HIDDEN;
             let seg = (rope.0, rope.1, &rope.2[start..start + len]);
             tiled_attention(
-                &to_heads(&q[at.clone()], len, Some(seg), scale),
-                &to_heads(&k[at.clone()], len, Some(seg), 1.0),
-                &to_heads(&v[at.clone()], len, None, 1.0),
+                &to_heads(&q[at.clone()], len, Some(seg), scale)?,
+                &to_heads(&k[at.clone()], len, Some(seg), 1.0)?,
+                &to_heads(&v[at.clone()], len, None, 1.0)?,
                 &mut attn[at],
                 len,
                 V_HEADS,

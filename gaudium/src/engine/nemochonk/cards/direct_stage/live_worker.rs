@@ -535,14 +535,14 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             )
         };
         if formats.lbf16_trunk && placement.stages.len() > 1 {
-            std::thread::scope(|scope| {
+            crate::threads::scope_result(|scope| {
                 let mut jobs = Vec::new();
                 for stage in &placement.stages {
-                    jobs.push(std::thread::Builder::new().spawn_scoped(scope, || check(stage))
+                    jobs.push(crate::threads::spawn_scoped_on(std::thread::Builder::new(), scope, || check(stage))
                         .map_err(|e| format!("LBF16 stage check: {e}"))?);
                 }
                 for job in jobs {
-                    job.join().map_err(|_| "LBF16 stage check panicked")??;
+                    crate::threads::wait(job).map_err(|_| "LBF16 stage check panicked")??;
                 }
                 Ok::<_, String>(())
             })?;
@@ -709,7 +709,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let mut members = Vec::with_capacity(n);
     let mut first_err: Option<String> = None;
     let load_t0 = Instant::now();
-    let ready_replies: Vec<Result<WorkerReply, String>> = std::thread::scope(|sc| {
+    let ready_replies: Vec<Result<WorkerReply, String>> = crate::threads::scope(|sc| {
         let mut joins = Vec::with_capacity(launched.len());
         for (wspec, sock, _) in &mut launched {
             let rank = wspec.rank;
@@ -721,9 +721,9 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
         }
         joins
             .into_iter()
-            .map(|j| j.join().unwrap_or_else(|_| Err("ready wait panicked".into())))
+            .map(|j| crate::threads::wait(j).unwrap_or_else(|_| Err("ready wait panicked".into())))
             .collect()
-    });
+    })?;
 
     for ((wspec, sock, handle), rep) in launched.into_iter().zip(ready_replies) {
         match rep {

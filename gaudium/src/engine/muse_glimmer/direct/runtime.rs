@@ -891,7 +891,7 @@ fn preflight_lbf16_weights(
     let next_job = std::sync::atomic::AtomicUsize::new(0);
     let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let stop_flag = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|sc| {
+    crate::threads::scope(|sc| {
         for _ in 0..threads.min(jobs.len()) {
             sc.spawn(|| loop {
                 if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
@@ -913,7 +913,7 @@ fn preflight_lbf16_weights(
                 }
             });
         }
-    });
+    })?;
     if let Some(e) = first_err.into_inner().unwrap() {
         return Err(e.into());
     }
@@ -1072,7 +1072,7 @@ fn upload_lbf16_weights(
                 done_cv.notify_all();
             };
 
-            let upload_res: Result<()> = std::thread::scope(|sc| {
+            let upload_res: Result<()> = crate::threads::scope_result(|sc| {
                 // Dispatcher acquires permits strictly in consumer order 0..total_jobs.
                 sc.spawn(|| {
                     for idx in 0..total_jobs {
@@ -1109,7 +1109,10 @@ fn upload_lbf16_weights(
                                 if w.1 {
                                     break None;
                                 }
-                                w = work_cv.wait(w).unwrap();
+                                let Some(state) = crate::threads::wait_for_signal(&work_cv, w) else {
+                                    break None;
+                                };
+                                w = state;
                             }
                         };
                         let Some((idx, l, spec, mut permit)) = item else {
@@ -1179,7 +1182,10 @@ fn upload_lbf16_weights(
                                 if cancelled.load(std::sync::atomic::Ordering::Acquire) {
                                     break None;
                                 }
-                                slots = done_cv.wait(slots).unwrap();
+                                let Some(state) = crate::threads::wait_for_signal(&done_cv, slots) else {
+                                    break None;
+                                };
+                                slots = state;
                             }
                         };
                         let Some((res, permit)) = ready else {
@@ -5164,11 +5170,10 @@ impl ResidentModel {
         let Some(read) = reader else {
             return self.prefill_pair_tiles(tokens_a, tokens_b, base, None);
         };
-        std::thread::scope(|scope| {
+        crate::threads::scope_result(|scope| {
             let read = scope.spawn(read);
             let ran = self.prefill_pair_tiles(tokens_a, tokens_b, base, None);
-            let read = read
-                .join()
+            let read = crate::threads::wait(read)
                 .unwrap_or_else(|_| Err("the tap key reader panicked".into()));
             ran.and_then(|()| Ok(read?))
         })
@@ -5252,11 +5257,10 @@ impl ResidentModel {
         let Some(read) = reader else {
             return self.prefill_tile(tokens, base, embeds);
         };
-        std::thread::scope(|scope| {
+        crate::threads::scope_result(|scope| {
             let read = scope.spawn(read);
             let ran = self.prefill_tile(tokens, base, embeds);
-            let read = read
-                .join()
+            let read = crate::threads::wait(read)
                 .unwrap_or_else(|_| Err("the tap key reader panicked".into()));
             ran.and_then(|()| Ok(read?))
         })

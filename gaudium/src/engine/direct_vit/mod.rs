@@ -748,7 +748,7 @@ pub(crate) struct EncodeProfile {
 // TODO(rusty-bends-overhaul): `run` gets each item once, in order, with the product of that item.
 fn ahead<I: Sync, M: Send>(items: &[I], make: impl Fn(&I) -> M + Sync, mut run: impl FnMut(&I, M) -> Result<bool>) -> Result<bool> {
     let make = &make;
-    std::thread::scope(|s| {
+    crate::threads::scope_result(|s| {
         let mut made = items.first().map(make);
         for (i, item) in items.iter().enumerate() {
             let next = items.get(i + 1).map(|next| s.spawn(move || make(next)));
@@ -756,7 +756,7 @@ fn ahead<I: Sync, M: Send>(items: &[I], make: impl Fn(&I) -> M + Sync, mut run: 
             if !run(item, of)? {
                 return Ok(false);
             }
-            made = next.map(|next| next.join().map_err(|_| "preparing the rows of a vision run failed")).transpose()?;
+            made = next.map(|next| crate::threads::wait(next).map_err(|_| "preparing the rows of a vision run failed")).transpose()?;
         }
         Ok(true)
     })

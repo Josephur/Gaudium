@@ -861,7 +861,7 @@ impl Qwen3EmbedEngine {
 
         // Upload weights + RoPE tables via H2dStreamer
         let packer = WeightPacker::new(&store, &spec);
-        let (rope_c_bytes, rope_s_bytes) = packer.build_rope_tables(lmax as usize);
+        let (rope_c_bytes, rope_s_bytes) = packer.build_rope_tables(lmax as usize)?;
         let mut up = crate::synapse::upload::H2dStreamer::new(
             &dev,
             crate::synapse::upload::RING_BUFS,

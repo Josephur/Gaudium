@@ -313,7 +313,7 @@ impl Session<'_, '_> {
         let uploaded = prepared.map(|_| Instant::now());
         // (one expert pass over the rows of all parts)
         self.old_rows.step();
-        let (done, ahead) = std::thread::scope(|scope| {
+        let (done, ahead) = crate::threads::scope(|scope| {
             let reader = next.map(|(between, tokens)| {
                 let mut ctx = l.ctx.clone();
                 ctx.advance(input);
@@ -343,8 +343,8 @@ impl Session<'_, '_> {
                 }
                 Ok(true)
             })();
-            (done, reader.and_then(|r| r.join().ok()).flatten())
-        });
+            (done, reader.and_then(|r| crate::threads::wait(r).ok()).flatten())
+        })?;
         if !done? {
             return Ok(None);
         }

@@ -555,9 +555,9 @@ pub(crate) fn steps_scratch(d: &IkDims, p: &Plan) -> Result<u64, String> {
         }
         Ok::<u64, String>(most)
     };
-    std::thread::scope(|s| {
+    crate::threads::scope_result(|s| {
         let all: Vec<_> = (0..threads).map(|_| s.spawn(&work)).collect();
-        all.into_iter().try_fold(0, |most, t| Ok(most.max(t.join().map_err(|_| "a step could not be planned".to_string())??)))
+        all.into_iter().try_fold(0, |most, t| Ok(most.max(crate::threads::wait(t).map_err(|_| "a step could not be planned".to_string())??)))
     })
 }
 
@@ -847,7 +847,7 @@ mod tests {
             (1..=tile_chunks(&d, t, longest)).map(need).collect()
         };
         let mut all = std::collections::BTreeMap::new();
-        std::thread::scope(|s| {
+        crate::threads::scope_result(|s| {
             let of = |fp8| widths.iter().flat_map(move |&t| [(fp8, t, false), (fp8, t, true)]);
             let asks = [false, true].into_iter().flat_map(of).filter(|&(_, t, h)| !h || (2..=HALVED).contains(&t));
             let runs: Vec<_> = asks.map(|k| (k, s.spawn(move || needs(k.0, k.1, k.2)))).collect();
