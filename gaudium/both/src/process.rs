@@ -1,6 +1,6 @@
 //! Native Linux subprocesses. The pinned OpenRattle library can build commands,
-//! but does not yet start them on Linux. Keep all code in the parent. The
-//! platform's spawn implementation applies the descriptor actions in the child.
+//! but does not yet start them on Linux. The parent prepares the launch.
+//! Only the Linux assembly routine runs between cloning and exec in the child.
 //!
 //! Every launch returns the kernel's handle to its child together with the
 //! child. Signals and waits go through that handle, so they need no new
@@ -231,22 +231,14 @@ impl Command {
         }
         // A target that cannot be started or numbered fails the launch here,
         // before it runs.
-        let (handle, number) = linux::start(&args, &env, &fds, &pass, self.queue_parent.is_some())?;
+        let (handle, pid) = linux::start(&args, &env, &fds, &pass, self.queue_parent.is_some())?;
         drop(input);
         drop(writers);
         let [stdout, stderr] = output;
         // TODO(rusty-bends-overhaul): a launch never signals a target that has started.
-        let (pid, state) = match number {
-            linux::Number::Known(pid) => (pid, State::Running(handle)),
-            // Reaped by somebody else already: nothing is left to own.
-            linux::Number::Reaped => (NO_PROCESS, State::Lost),
-            // The target runs and may hold a device. It stays under its
-            // handle for its owner to end in order, without a number.
-            linux::Number::Untold => (NO_PROCESS, State::Running(handle)),
-        };
         let mut child = Child {
             pid,
-            state,
+            state: State::Running(handle),
             stdin,
             stdout,
             stderr,
@@ -293,11 +285,6 @@ enum State {
     /// Somebody else reaped it. Its status is gone and nothing names it.
     Lost,
 }
-
-/// The number of a child whose own number is not known: it was lost before
-/// the launch returned, or the kernel did not tell it. It is above every
-/// number Linux gives a process, so it can reach none.
-const NO_PROCESS: i32 = i32::MAX;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ExitStatus(i32);
@@ -420,9 +407,9 @@ fn await_exec(pipe: io::PipeReader) -> io::Result<()> {
     }
 }
 
-// posix_spawn cannot install a Linux parent-death signal. Only a queue
-// waiter re-enters the current image under this private argv[0]. It arms
-// the signal before replacing itself with the queue tool, retaining the PID.
+// Only a queue waiter re-enters the current image under this private
+// argv[0]. It arms the parent-death signal before replacing itself with
+// the queue tool, retaining the PID.
 const WAITER: &str = "gaudium/queue-waiter";
 
 /// Call before starting the normal engine, registering handlers or opening
