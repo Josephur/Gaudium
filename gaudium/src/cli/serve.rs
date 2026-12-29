@@ -1092,7 +1092,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let common_h6 = direct.default_h6();
     let shared_stock_nic = stock_nic.clone();
     let [q3_h6, direct_h6, mg_h6, g4_h6, ik2_h6, nc_h6] = direct.h6;
-    let [q3_models, direct_models, mg_models, g4_models, ik2_models, nc_models] = &direct.ids;
+    let [.., nc_models] = &direct.ids;
     // A routed server checks each selected Qwen4 alias itself.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if prompt_commit && direct_h6.is_none() {
@@ -1148,7 +1148,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 return Err("image serving requires a real Direct owner without mock mode".into());
             }
         }
-    } else if turn.front().observatory() {
+    } else if !registry_may_add_text && turn.front().observatory() {
         let targets = [
             (direct_h6.is_some(), direct_nic.is_some()),
             (q3_h6.is_some(), q3_nic.is_some()),
@@ -1294,9 +1294,10 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             return gaudium::server::images::serve(cfg, &serve_flags);
         }
     }
-    // Weight edits apply only to the five owners which consume a patched view.
-    let direct_ids = [q3_models, direct_models, mg_models, g4_models, ik2_models].map(|ids| ids.as_slice()).concat();
-    gaudium::weight_patch::options().validate_server(&cfg.models, &direct_ids, cfg.mock_engine.is_some(), false)?;
+    // Live managed starts check the installed patches once the registry has bound every owner.
+    if !managed_registry || cfg.mock_engine.is_some() {
+        gaudium::weight_patch::options().validate_aliases(&cfg, direct.ids.each_ref().map(Vec::as_slice))?;
+    }
     for id in direct.ids.iter().flatten() {
         let idx = match cfg.per_model.iter().position(|(k, _)| k == id) {
             Some(j) => j,

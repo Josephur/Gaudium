@@ -449,7 +449,7 @@ pub(super) fn restore(cfg: &mut ServerConfig) -> Result<(), String> {
 
 pub(super) fn restore_with(
     cfg: &mut ServerConfig,
-    selection: Option<&mut direct::Selection>,
+    mut selection: Option<&mut direct::Selection>,
 ) -> Result<(), String> {
     let Some(base) = root() else { return Ok(()) };
     super::first_load::restore(&base);
@@ -459,9 +459,14 @@ pub(super) fn restore_with(
     // TODO(rusty-bends-overhaul): every alias the command line names is served, no saved record
     // alone fails a start, and a start refused here arms no trial for `commit`.
     let named: Vec<String> = cfg.per_model.iter().map(|(id, _)| id.clone()).collect();
-    let trial = restore_from_with(cfg, &base, selection)?;
+    let trial = restore_from_with(cfg, &base, selection.as_deref_mut())?;
     for id in &named {
         require_model_alias(&cfg.models, id)?;
+    }
+    // TODO(rusty-bends-overhaul): only aliases that survived restore can receive a patch,
+    // and every selected tensor is checked before arming the trial or calibrating a model.
+    if let Some(selection) = selection.filter(|_| cfg.mock_engine.is_none()) {
+        crate::weight_patch::options().validate_aliases(cfg, selection.ids())?;
     }
     TRIAL.store(trial, Ordering::Release);
     // (changes are judged against this for as long as the server runs)

@@ -2108,6 +2108,90 @@ fn serve_registers_two_aliases_and_applies_each_context_override() {
     assert_mock_models(&model, cmd, &[("a", 4096), ("b", 8192)]);
 }
 
+fn saved_qwen3(label: &str) -> Checkpoint {
+    let model = Checkpoint::qwen3_bf16(label);
+    std::fs::create_dir(model.0.join("registry")).unwrap();
+    model.write("registry/roots", model.0.parent().unwrap().to_str().unwrap().as_bytes());
+    let record = format!(r#"{{"id":"reg-q3","path":"{}","draft":"","context":4096}}"#, model.path());
+    model.write("registry/active", record.as_bytes());
+    model.write("test.h6", b"h6");
+    model
+}
+
+fn refused_registry_start(model: &Checkpoint, args: &[&str]) -> String {
+    let out = command(args)
+        .current_dir(&model.0)
+        .env("GAUDIUM_MODEL_REGISTRY", model.0.join("registry"))
+        .env("GAUDIUM_CARD_CONTROL", model.0.join("missing-control"))
+        .env_remove("GAUDIUM_QUEUE_CONFIG")
+        .env_remove("GAUDIUM_CARDS")
+        .env_remove("IG_PCI")
+        .args(["--lazy", "--kernels", model.path(), "--h6", "test.h6", "--cache-dir", model.path()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{args:?}");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+#[test]
+fn registry_direct_observatory_checks_the_restored_stock_profile() {
+    let model = saved_qwen3("registry-observer");
+    let active = std::fs::read_to_string(model.0.join("registry/active")).unwrap();
+    let trial = active.replace("reg-q3", "trial-q3");
+    for mode in ["serve", "--serve"] {
+        // A directory passes selection. The deliberately short H6 must still fail authentication.
+        let err = refused_registry_start(&model, &["--observatory", mode, "--direct-nic", model.path()]);
+        assert!(err.contains("invalid Direct H6 extent"), "{err}");
+        model.write("registry/pending", trial.as_bytes());
+        let err = refused_registry_start(&model, &[
+            "--observatory", "--weight-patch", "absent.json", mode,
+            "--direct-nic", model.path(), "--q3-direct-nic", model.path(),
+        ]);
+        assert!(err.contains("give the Direct NIC profile once"), "{err}");
+        assert!(model.0.join("registry/pending").exists());
+        let err = refused_registry_start(&model, &["--observatory", mode]);
+        assert!(err.contains("model registry: Observatory requires Direct"), "{err}");
+        assert_eq!(std::fs::read_to_string(model.0.join("registry/trial")).unwrap(), trial);
+        assert_eq!(std::fs::read_to_string(model.0.join("registry/active")).unwrap(), active);
+    }
+}
+
+#[test]
+fn registry_direct_weight_patches_check_names_and_tensors_before_calibration() {
+    let model = saved_qwen3("registry-patches");
+    model.write("valid.json", br#"{"format":"gaudium-patch-1","name":"x","weights":[{"tensor":"norm.weight","op":"zero"}]}"#);
+    model.write("bad.json", br#"{"format":"gaudium-patch-1","name":"bad","weights":[{"tensor":"missing.weight","op":"zero"}]}"#);
+    let active = std::fs::read_to_string(model.0.join("registry/active")).unwrap();
+    let trial = active.replace("reg-q3", "trial-q3");
+    let cli = format!("cli={}", model.path());
+    // Stop ordinary lazy BF16 startup at bind, before the first request can load a model.
+    let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = reservation.local_addr().unwrap();
+    let port = addr.port().to_string();
+    for (mode, flag) in [("serve", "--weight-patch"), ("--serve", "--allow-runtime-patch")] {
+        let run = |value: &str| refused_registry_start(&model, &[
+            flag, value, mode, "--precision", "reg-q3=bf16", "--host", "127.0.0.1", "--port", &port,
+        ]);
+        for patch in ["reg-q3=valid.json", "valid.json"] {
+            let err = run(patch);
+            assert!(err.contains(&format!("bind {addr}:")), "{err}");
+        }
+        let err = run("typo=valid.json");
+        assert!(err.contains("weight patches: unknown model 'typo'"), "{err}");
+        // The CLI alias has a valid override. Only the new saved alias gets the bad default.
+        model.write("registry/pending", trial.as_bytes());
+        let err = refused_registry_start(&model, &[
+            flag, "bad.json", flag, "cli=valid.json", mode, "--model", &cli, "--profile-steps", "0-1",
+        ]);
+        assert!(err.contains("trial-q3: weight patch 'bad': the checkpoint has no tensor 'missing.weight'"), "{err}");
+        assert!(!model.0.join("registry/pending").exists());
+        assert_eq!(std::fs::read_to_string(model.0.join("registry/trial")).unwrap(), trial);
+        assert_eq!(std::fs::read_to_string(model.0.join("registry/active")).unwrap(), active);
+        let err = run("trial-q3=valid.json");
+        assert!(err.contains("weight patches: unknown model 'trial-q3'"), "{err}");
+    }
+}
+
 #[test]
 fn serve_accepts_registry_only_models_and_validates_their_options() {
     let model = Checkpoint::qwen3("saved-alias");

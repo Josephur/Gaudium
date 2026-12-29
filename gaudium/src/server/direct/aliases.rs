@@ -911,6 +911,10 @@ impl Selection {
         self.families.iter().any(|f| f.as_ref().is_some_and(|(ids, ..)| !ids.is_empty()))
     }
 
+    pub(in crate::server) fn ids(&self) -> PerFamily<&[String]> {
+        self.families.each_ref().map(|f| f.as_ref().map_or(&[][..], |(ids, ..)| ids.as_slice()))
+    }
+
     pub(in crate::server) fn as_owners(&self) -> PerFamily<Option<DirectAliases<'_>>> {
         self.families.each_ref().map(|f| {
             f.as_ref().map(|(ids, h6, profile)| DirectAliases {
@@ -2170,7 +2174,7 @@ fn run_routed_server_inner(
     if selection.has_any() {
         select_families(
             cfg.models.iter().map(|m| m.id.as_str()),
-            initial_owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids)),
+            selection.ids(),
         )?;
     }
     if managed && cfg.mock_engine.is_none() {
@@ -2179,11 +2183,11 @@ fn run_routed_server_inner(
     if cfg.mock_engine.is_some() {
         crate::engine::direct_hbm::assume(crate::engine::direct_hbm::TEST_CARD_BYTES);
     }
+    super::super::registry::restore_with(&mut cfg, Some(&mut selection))?;
     {
         use crate::weight_patch::view;
         view::clear_left(&view::place(cfg.cache_dir.as_deref()));
     }
-    super::super::registry::restore_with(&mut cfg, Some(&mut selection))?;
     if allow_unrouted && !selection.has_any() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(flags) = image_flags {
@@ -2203,7 +2207,7 @@ fn run_routed_server_inner(
     let owners = selection.as_owners();
     select_families(
         cfg.models.iter().map(|m| m.id.as_str()),
-        owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids)),
+        selection.ids(),
     )?;
     // Scope `selection` on this thread during preflight so a refused start never overwrites
     // process-wide `SELECTION`, while keeping `log_prefill_commit` and `check_owners` in order.
