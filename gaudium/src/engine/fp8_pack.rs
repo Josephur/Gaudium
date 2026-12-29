@@ -578,7 +578,42 @@ pub(crate) fn q3_scales(path: &Path, dir: &Path, spec: &ModelSpec) -> Result<Act
     checked_table(path, spec, read_q3_sites(path, dir))
 }
 
+thread_local! {
+    /// The tables a plan on this thread takes as made ([`with_tables_to_come`]).
+    static TO_COME: RefCell<BTreeSet<PathBuf>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// `plan` as it is once the missing `tables` are measured, for memory plans before a first calibration.
+/// Every matrix counts as FP8: a table that then keeps feed-forward blocks in BF16 needs more memory,
+/// which the plan of the load itself counts.
+// TODO(rusty-bends-overhaul): only a named table that does not exist is taken as made, on this thread and
+// until `plan` returns or panics. A load never runs inside.
+pub fn with_tables_to_come<T>(tables: impl IntoIterator<Item = PathBuf>, plan: impl FnOnce() -> T) -> T {
+    struct Back(BTreeSet<PathBuf>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            TO_COME.replace(std::mem::take(&mut self.0));
+        }
+    }
+    let before = TO_COME.with_borrow(BTreeSet::clone);
+    let all = before.iter().cloned().chain(tables).collect();
+    let _back = Back(before);
+    TO_COME.replace(all);
+    plan()
+}
+
+/// A table with every site of `spec` and no block in BF16.
+fn table_to_come(spec: &ModelSpec) -> ActSites {
+    let down = if spec.is_moe() { crate::engine::moe::down_site(spec) } else { "m" };
+    let sites = (0..spec.n_layers).flat_map(|l| ["h", "core", "h2", down].map(|s| (format!("L{l}_{s}"), ActScale { k: 0, amax: 1.0, rms: 1.0 })));
+    (sites.collect(), BTreeSet::new())
+}
+
 fn checked_table(path: &Path, spec: &ModelSpec, table: std::io::Result<ActSites>) -> Result<ActSites, String> {
+    let table = match table {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && TO_COME.with_borrow(|t| t.contains(path)) => Ok(table_to_come(spec)),
+        table => table,
+    };
     let (act, sites) = table.map_err(|e| {
         format!(
             "FP8 weights need this model's activation-scale table: cannot read {} ({e}). \

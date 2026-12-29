@@ -156,8 +156,13 @@ pub(super) fn judged(cfg: &ServerConfig, id: &str) -> Result<(Choice, Option<Kin
     {
         return loaded_as(&cfg, id, None).map(|a| (a.choice, a.kind)).map_err(Refusal::text);
     }
-    let l = loaded(&engine)?;
+    let l = loaded_at_start(&cfg, &engine)?;
     Ok((choice_of(&cfg, id, &l), l.drafter))
+}
+
+/// [`loaded`] behind the calibration that a start of `cfg` runs first, where it runs one.
+fn loaded_at_start(cfg: &ServerConfig, engine: &crate::engine::EngineConfig) -> Result<Loaded, String> {
+    crate::engine::fp8_pack::with_tables_to_come(direct::scales_to_come(cfg, engine), || loaded(engine))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -282,7 +287,7 @@ fn loaded_as(cfg: &ServerConfig, id: &str, capacity: Option<u64>) -> Result<Admi
     let _place = PLANS.enter(plans_at_once());
     let mut cfg = cfg.clone();
     let plan = direct::plan(&mut cfg, id, capacity).ok_or_else(|| Refusal::Other("This model runs on the old engine.".into()))??;
-    let mut l = loaded(&plan.engine).map_err(Refusal::Other)?;
+    let mut l = loaded_at_start(&cfg, &plan.engine).map_err(Refusal::Other)?;
     if let Some((weights, fp8)) = plan.planned_nemo {
         l.weights = weights;
         l.draft_fp8 = l.drafter.map(|_| fp8);
@@ -858,7 +863,20 @@ pub(super) fn asked(cfg: &ServerConfig, id: &str, v: &JsonValue, roots: &[PathBu
 /// The registry's line for `choice` ([`asked`]) of model `id`, after the checks of a start: at `cfg`, which has the
 /// context it is loaded with. `None`: the start's own formats, which need no line. With it the configuration.
 pub(super) fn record(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<(Option<String>, ServerConfig), String> {
-    admit(cfg, id, choice, context::capacity(cfg)?).map_err(|e| plain(e.text()))?;
+    record_with_capacity(cfg, id, choice, context::capacity(cfg))
+}
+
+/// [`record`] with a pre-probed card HBM result so wrong options are reported before an
+/// ambiguous multi-card control-node error, while valid plans still fail closed on it.
+pub(super) fn record_with_capacity(
+    cfg: &ServerConfig,
+    id: &str,
+    choice: &Choice,
+    cap: Result<Option<u64>, String>,
+) -> Result<(Option<String>, ServerConfig), String> {
+    admit(cfg, id, choice, cap.clone().ok().flatten()).map_err(|e| plain(e.text()))?;
+    // (a wrong option is told first: it needs no card)
+    cap?;
     let next = with(cfg, id, choice)?;
     let line = changed(&next, id).then(|| format!(r#"{{"formats":{},"id":{}}}"#, json_of(choice), jq(id)));
     Ok((line, next))
