@@ -1266,7 +1266,7 @@ mod direct_binding {
 
         let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
         let probes = AtomicUsize::new(0);
-        let err_cap = |_cfg: &ServerConfig| -> Result<Option<u64>, String> {
+        let err_cap = |_cfg: &ServerConfig, _id: &str| -> Result<Option<u64>, String> {
             probes.fetch_add(1, Ordering::Relaxed);
             Err(ambiguous.into())
         };

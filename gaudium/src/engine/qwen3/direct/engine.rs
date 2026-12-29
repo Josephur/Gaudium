@@ -794,7 +794,7 @@ pub(crate) fn with_commands(cfg: EngineConfig, nic: bool) -> Reply<EngineConfig>
     if cfg.lanes > 1 || cfg.more_commands.is_some() || cfg.max_ctx <= KV_CHUNK || matches!(source, Proposals::Embed { .. }) {
         return Ok(cfg);
     }
-    let (total, card) = (largest_plan(&cfg, nic)?, super::reuse::usable());
+    let (total, card) = (largest_plan(&cfg, nic)?, super::reuse::usable_for(&cfg)?);
     let more = if !holds_more_commands(total, card) { 0 } else {
         let key = format!("{nic} {widths:?} {model:?} {}", made_of(&cfg, &[]));
         let short = SHORT.get(key, || runtime::short_of_commands(&cfg, &model, &source, nic).map_err(|e| e.to_string()))?;
@@ -841,8 +841,9 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
             ..cfg.clone()
         });
     }
+    let usable_limit = super::reuse::usable_for(cfg)?;
     if cfg.lanes > 1 {
-        return lanes_config(cfg, super::reuse::usable().unwrap_or(u64::MAX), |c| largest_plan(c, nic));
+        return lanes_config(cfg, usable_limit.unwrap_or(u64::MAX), |c| largest_plan(c, nic));
     }
     let mut cfg = cfg.clone();
     if let Some(store) = &cfg.prompt_store {
@@ -867,7 +868,7 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
         made.borrow_mut().insert(key, bytes.clone());
         bytes
     };
-    settle(cfg, fp8, super::reuse::usable, plan, |c| quietly(|| Ok(park_told(c, nic)?.0)))
+    settle(cfg, fp8, || usable_limit, plan, |c| quietly(|| Ok(park_told(c, nic)?.0)))
 }
 
 /// `cfg` for several lanes ([`direct_lanes::lanes_config`]).

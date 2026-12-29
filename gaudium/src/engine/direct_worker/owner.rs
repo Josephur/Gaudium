@@ -106,6 +106,7 @@ fn run(ds: bool) -> io::Result<()> {
     });
     let teardown = Teardown::default();
     let mut cfg = EngineConfig::new(model, kernels);
+    cfg.cards = None;
     cfg.teardown_err = Some(teardown.clone());
     cfg.precision = crate::engine::fp8_graph::WeightPrecision::Bf16;
     cfg.verbose = verbose;

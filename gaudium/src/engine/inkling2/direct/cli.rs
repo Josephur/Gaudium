@@ -67,16 +67,29 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     let max_ctx = batch.max_ctx;
     let (cfg, h6) = batch.config()?;
+    let cap = hbm_gib
+        .map(|n| n.checked_mul(1 << 30).ok_or("--hbm-gib overflows"))
+        .transpose()?;
+    let hbm_budget = if plan_only && cap.is_some() && cfg.cards.is_none() {
+        cap.expect("checked Some")
+    } else {
+        let mut sized = cfg.clone();
+        sized.hbm_limit_bytes = cap;
+        crate::engine::direct_hbm::limit_for(&sized).map_err(|e| {
+            if cap.is_none() {
+                format!("{e}; --hbm-gib <n> plans without it")
+            } else {
+                e
+            }
+        })?
+    };
     let o = Options {
         model_dir: cfg.model_dir,
         kernels_dir: cfg.kernels_dir,
         h6: h6.into(),
         precision: batch.precision,
         max_ctx,
-        hbm_budget: match hbm_gib {
-            Some(n) => n.checked_mul(1 << 30).ok_or("--hbm-gib overflows")?,
-            None => crate::engine::direct_hbm::limit().map_err(|e| format!("{e}; --hbm-gib <n> plans without it"))?,
-        },
+        hbm_budget,
         draft: drafting,
         lanes: 1,
         keep: Default::default(),

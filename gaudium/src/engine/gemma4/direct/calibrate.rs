@@ -34,7 +34,7 @@ pub fn calibrate(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn MeasuresScales>
     let cal = Calibration::of(cfg, false)?.ok_or("a calibration load without --fp8-calibrate")?;
     let mut cfg = cfg.clone();
     (cfg.precision, cfg.fp8_calibrate, cfg.prefix_slots) = (WeightPrecision::Bf16, false, 0);
-    let adm = admit(&cfg, card_bytes(), false)?;
+    let adm = admit(&cfg, card_bytes(&cfg)?, false)?;
     adm.check_host([])?;
     crate::signals::register_direct()?;
     let files = WeightFiles::open(&cfg.model_dir, [])?;

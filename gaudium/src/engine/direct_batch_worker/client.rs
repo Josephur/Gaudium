@@ -228,6 +228,7 @@ where
             |l, n| l.send_u64(n),
         )?;
         super::super::direct_steer::write_worker_source(&mut proxy.link, cfg.steer_file.as_ref(), |l, s| l.send_text(s))?;
+        proxy.link.send_u64(cfg.hbm_limit_bytes.unwrap_or(0))?;
         proxy.link.flush()?;
         direct_owner::await_start(&mut proxy.child, proxy.link.read.get_ref(), &cfg.load_stop);
         match proxy.link.code()? {

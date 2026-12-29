@@ -325,9 +325,10 @@ fn plan_slab(l: &Layout) -> Result<Span> {
     Ok(Arena::hbm(PLAN_BASE, l.bytes)?.backing())
 }
 
-/// The HBM a load may plan (`direct_hbm::limit`), where the card can be read.
-pub(super) fn usable() -> Option<u64> {
-    crate::engine::direct_hbm::limit().ok()
+/// The HBM a load of `cfg` may plan (`direct_hbm::limit_opt_for`), resolving `cfg`'s own PCI
+/// placement or default card.
+pub(super) fn usable_for(cfg: &crate::engine::EngineConfig) -> std::result::Result<Option<u64>, String> {
+    crate::engine::direct_hbm::limit_opt_for(cfg)
 }
 
 /// The prefix parking of a load of `l` (`--prefix-park-gb`): the plan a worker was told, or
@@ -348,7 +349,7 @@ pub(super) fn park_for(cfg: &crate::engine::EngineConfig, l: &Layout, base: u64)
     };
     let usable = match cfg.park_told {
         Some(_) => None,
-        None => usable(),
+        None => usable_for(cfg)?,
     };
     park_from("Qwen3.8 Direct", cfg.park_told, ask, &rows, kept_rows(l.tall()) as u64, state_bytes(l)?, slots(l.long()), base, usable)
         .map_err(|e| format!("Qwen3.8 Direct prefix park: {e}").into())

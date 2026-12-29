@@ -256,7 +256,10 @@ pub(crate) fn start(
         return Err("Direct NIC observations require --q4-direct-nic".into());
     }
     // (the kept positions are decided here, once, and the worker plans them as told)
-    let (cfg, (draft, mem_report)): (_, (_, MemReport)) = Options::TOKEN.kept_plan(&spec, cfg, profile.is_some())?;
+    let (mut cfg, (draft, mem_report)): (_, (_, MemReport)) = Options::TOKEN.kept_plan(&spec, cfg, profile.is_some())?;
+    if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
+        cfg.hbm_limit_bytes = Some(crate::engine::direct_hbm::limit_for(&cfg)?);
+    }
     let cfg = &cfg;
     let client = dspine::Client::qwen4(cfg, &spec, draft, plan.is_some())?;
     let ask = Ask::selected(plan.as_ref(), cfg.probes_file.as_deref()).map_err(|e| e.to_string())?;

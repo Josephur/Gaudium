@@ -253,7 +253,8 @@ pub(crate) fn steer_plan_of(cfg: &EngineConfig) -> Reply<Option<SteerPlan>> {
 /// give way to the context. The process that admits the load decides it once; the worker is told
 /// the count and keeps it.
 pub(crate) fn kept_config(cfg: &EngineConfig, profile: bool) -> Reply<EngineConfig> {
-    kept_beside(cfg, profile, || crate::engine::direct_hbm::limit().ok())
+    let usable = crate::engine::direct_hbm::limit_opt_for(cfg)?;
+    kept_beside(cfg, profile, || usable)
 }
 
 /// [`kept_config`] in the `usable` bytes a load may plan (`None`: not known).
@@ -326,7 +327,7 @@ pub(crate) fn park_for(cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPl
         .map_err(|e| e.to_string())?;
     let usable = match cfg.park_told {
         Some(_) => None,
-        None => crate::engine::direct_hbm::limit().ok(),
+        None => crate::engine::direct_hbm::limit_opt_for(cfg)?,
     };
     prompt::park(&layout, slots, cfg.park_told, ask.as_ref(), base, usable)
         .map_err(|e| format!("Muse Glimmer prefix park: {e}"))

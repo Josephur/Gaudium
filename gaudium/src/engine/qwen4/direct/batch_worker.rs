@@ -44,8 +44,11 @@ pub(crate) fn start_with_grant(
     let taps = lanes::readers(&cfg, &spec, profile.is_some())?;
     let taps = taps.as_ref().map(|plan| Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
     let _ = super::decode::validate_steer(&cfg, &spec, false)?;
-    // (the worker has the shelves it is told)
-    let cfg = lanes::told(&cfg, profile.is_some())?;
+    // (the worker has the shelves it is told, and the resolved HBM cap when placed by PCI)
+    let mut cfg = lanes::told(&cfg, profile.is_some())?;
+    if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
+        cfg.hbm_limit_bytes = Some(crate::engine::direct_hbm::limit_for(&cfg)?);
+    }
     let features = Features { staged: profile, taps, lanes_taps: true, drafter, lanes_draft: true, vision: lanes::image_input(&cfg)?, lanes_media: true, ..Default::default() };
     direct_batch_worker::start_featured(PROFILE, &cfg, h6, features, grant, |cfg, lanes| {
         let report = lanes::report(&EngineConfig { lanes, ..cfg.clone() }, profile.is_some())?;

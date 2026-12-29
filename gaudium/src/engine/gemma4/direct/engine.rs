@@ -285,14 +285,14 @@ fn plan_fits(base: u64, taps: u64, encoders: EncoderBytes, card: u64) -> Reply<(
     crate::core::hbm::check_hbm_fit(need, card).map(drop).map_err(short)
 }
 
-/// The card-memory size of this host's card, when it reports one.
-pub(super) fn card_bytes() -> Option<u64> {
-    crate::engine::direct_hbm::limit().ok()
+/// The card-memory size of `cfg`'s selected card(s), when known.
+pub(super) fn card_bytes(cfg: &EngineConfig) -> Reply<Option<u64>> {
+    crate::engine::direct_hbm::limit_opt_for(cfg)
 }
 
 /// [`serving_bytes`] of several lanes, and what they have beside their context.
 pub(crate) fn serving_lanes(cfg: &EngineConfig, profile: bool) -> Reply<(u64, crate::engine::direct_beside::Beside)> {
-    let load = admit(cfg, card_bytes(), profile)?;
+    let load = admit(cfg, card_bytes(cfg)?, profile)?;
     let got = EngineConfig { prefix_slots: load.kept.slots, ..cfg.clone() };
     Ok((load.total, crate::engine::direct_beside::Beside::of(cfg, &got, false, &[], &load.report)))
 }
@@ -304,7 +304,7 @@ pub(crate) fn admitted_spec(cfg: &EngineConfig) -> Reply<ModelSpec> {
 
 /// The HBM a load of `cfg` reserves: the plan the owner allocates.
 pub fn serving_bytes(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
-    Ok(admit(cfg, card_bytes(), profile)?.total)
+    Ok(admit(cfg, card_bytes(cfg)?, profile)?.total)
 }
 
 #[cfg(test)]

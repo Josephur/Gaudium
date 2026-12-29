@@ -476,8 +476,12 @@ pub(crate) fn start_with_grant(
 ) -> Reply<Box<dyn GenEngine>> {
     let spec = super::descriptor(cfg)?;
     if cfg.lanes > 1 {
-        // (the worker keeps the positions it is told)
-        let cfg = &super::engine::kept_config(cfg, nic.is_some())?;
+        // (the worker keeps the positions it is told, and the resolved HBM cap when placed by PCI)
+        let mut cfg = super::engine::kept_config(cfg, nic.is_some())?;
+        if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
+            cfg.hbm_limit_bytes = crate::engine::direct_hbm::limit_opt_for(&cfg)?;
+        }
+        let cfg = &cfg;
         let read = super::batch::LaneLoad::of(cfg, nic.is_some())?.taps(cfg, nic.is_some())?;
         let ask = read.as_ref().map(|plan| taps::Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
         let vision = super::engine::image_spec(cfg, &spec);
@@ -489,7 +493,11 @@ pub(crate) fn start_with_grant(
             Ok((spec, report, total))
         });
     }
-    let cfg = &super::engine::kept_config(cfg, nic.is_some())?;
+    let mut cfg = super::engine::kept_config(cfg, nic.is_some())?;
+    if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
+        cfg.hbm_limit_bytes = crate::engine::direct_hbm::limit_opt_for(&cfg)?;
+    }
+    let cfg = &cfg;
     let (mode, draft_dir) = super::engine::mode_of(cfg)?;
     let drafter = super::engine::drafter_of(cfg, mode, spec.fp8_weights);
     let plan = super::engine::tap_plan(cfg, nic.is_some())?;
@@ -596,6 +604,7 @@ pub(crate) fn start_with_grant(
         ask.write(&mut proxy.link.write)?;
         direct_owner::send_weight_files(&mut proxy.link, cfg, crate::engine::fp8_graph::WeightPrecision::resolved(&spec), crate::engine::kv_word(&spec))?;
         crate::engine::direct_steer::write_worker_source(&mut proxy.link, cfg.steer_file.as_ref(), |l, s| l.send_text(s))?;
+        proxy.link.send_u64(cfg.hbm_limit_bytes.unwrap_or(0))?;
         proxy.link.flush()?;
         direct_owner::await_start(&mut proxy.child, proxy.link.read.get_ref(), &cfg.load_stop);
         match proxy.link.code()? {
@@ -1148,11 +1157,14 @@ fn serve(link: &mut Link) -> Reply<()> {
             .map(PathBuf::from);
         let ask = taps::Ask::read(&mut link.read)?;
         let mut cfg = EngineConfig::new(model_dir, kernels_dir);
+        cfg.cards = None;
         // This process runs the features its parent selected and no other.
         cfg.probes_file = ask.probes.clone();
         ask.configure();
         direct_owner::recv_weight_files(link, &mut cfg)?;
         cfg.steer_file = crate::engine::direct_steer::read_worker_source(link, |l| l.recv_text())?;
+        let hbm_cap = link.recv_u64()?;
+        cfg.hbm_limit_bytes = (hbm_cap > 0).then_some(hbm_cap);
         cfg.max_ctx = max_ctx;
         cfg.lanes = lanes;
         cfg.vision_max_patches = patches;

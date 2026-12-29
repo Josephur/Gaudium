@@ -22,7 +22,7 @@ use crate::engine::mem_report::MemReport;
 use crate::engine::multi_card::lane_spread::{LaneSpread, LANE_SPREAD_ENV};
 use crate::engine::multi_card::telemetry::{reported_job, ReportedFeed};
 use crate::engine::nemochonk::cards::decode_stage_join::packed::{parse_packed_step_env, PACKED_MAX_ROWS, PACKED_STEP_ENV};
-use crate::engine::nemochonk::cards::pci::{parse_pci_list, resolve_pci_cards, PciAddr};
+use crate::engine::nemochonk::cards::pci::{parse_pci_list, PciAddr};
 use crate::engine::nemochonk::cards::placement::{
     BlockWorkspace, CardBudget, PlacementPlan, SpecPlacementOpts,
 };
@@ -836,23 +836,11 @@ pub(crate) fn plan_with_readers(
             b
         }
         None => {
-            let resolved = resolve_pci_cards(&cards)?;
-            let mut out = Vec::with_capacity(resolved.len());
-            for info in resolved {
-                let dram = info
-                    .probe_hw()
-                    .map(|p| p.dram_size_bytes)
-                    .filter(|&b| b > 0)
-                    .ok_or_else(|| {
-                        format!(
-                            "card {} ({}) HBM size unavailable",
-                            info.pci,
-                            info.control_node.display()
-                        )
-                    })?;
-                out.push(CardBudget::from_dram_bytes(info.pci, dram, false));
-            }
-            out
+            let resolved = crate::engine::direct_hbm::resolve_pci_cards_dram(&cards)?;
+            resolved
+                .into_iter()
+                .map(|(info, dram)| CardBudget::from_dram_bytes(info.pci, dram, false))
+                .collect()
         }
     };
 

@@ -1471,8 +1471,21 @@ pub(in crate::server) fn planned_routes(
     lanes_ready: Option<&dyn Fn() -> Result<(), String>>,
     capacity: Option<u64>,
 ) -> Result<Routes, String> {
+    planned_routes_for(cfg, owners, [reader, schedule], lanes_ready, &|_| capacity)
+}
+
+/// [`planned_routes`] resolving stated card DRAM capacity per alias so disjoint aliases on
+/// different cards never borrow each other's capacity during [`leave_out_images_for`].
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(in crate::server) fn planned_routes_for(
+    cfg: &mut ServerConfig,
+    owners: PerFamily<Option<DirectAliases<'_>>>,
+    [reader, schedule]: [Option<&str>; 2],
+    lanes_ready: Option<&dyn Fn() -> Result<(), String>>,
+    capacity_of: &dyn Fn(&str) -> Option<u64>,
+) -> Result<Routes, String> {
     let mut routes = routes_of(cfg, owners.clone(), reader, schedule, lanes_ready.is_some())?;
-    leave_out_images(cfg, &mut routes, capacity, &|cfg, id| {
+    leave_out_images_for(cfg, &mut routes, capacity_of, &|cfg, id| {
         let one = owners.each_ref().map(|family| {
             let family = family.as_ref()?;
             let at = family.ids.iter().position(|own| own == id)?;
@@ -1496,8 +1509,20 @@ pub(in crate::server) fn planned_routes(
 // TODO(rusty-bends-overhaul): images are left out only of a model that did not ask for any and fits
 // without them, and never without `images_left_out`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::server) fn leave_out_images(cfg: &mut ServerConfig, routes: &mut Routes, capacity: Option<u64>, plan: &dyn Fn(&ServerConfig, &str) -> Option<Route>) {
+    leave_out_images_for(cfg, routes, &|_| capacity, plan);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(in crate::server) fn leave_out_images_for(
+    cfg: &mut ServerConfig,
+    routes: &mut Routes,
+    capacity_of: &dyn Fn(&str) -> Option<u64>,
+    plan: &dyn Fn(&ServerConfig, &str) -> Option<Route>,
+) {
     for (id, route) in routes {
+        let capacity = capacity_of(id);
         let Some(dir) = cfg.models.iter().find(|m| m.id == *id).map(|m| m.dir.clone()) else { continue };
         let Some(i) = cfg.per_model.iter().position(|(own, _)| own == id) else { continue };
         let by_default = cfg.per_model[i].1.images_by_default;
@@ -1854,7 +1879,9 @@ pub(in crate::server) fn routes_of(
             } else {
                 crate::engine::nemochonk::runtime::drafter::DrafterKind::None
             };
-            let explicit_budgets = if cfg!(test) || cfg.mock_engine.is_some() {
+            let explicit_budgets = if cfg.mock_engine.is_some()
+                || (cfg!(test) && !crate::engine::direct_hbm::has_test_probes())
+            {
                 let parsed = crate::engine::nemochonk::cards::pci::parse_pci_list(&pci_list)
                     .map_err(|e| format!("Direct alias {id}: {e}"))?;
                 Some(
@@ -2148,10 +2175,25 @@ fn run_routed_server_inner(
         super::super::fusion::settle(&mut cfg, managed)?;
         super::super::formats::note_served(&cfg);
         // (the mock engine plans as a card would and runs nothing, so it asks for no firmware)
-        let (mock, capacity) = (cfg.mock_engine.is_some(), super::super::context::capacity(&cfg));
-        let routes = planned_routes(&mut cfg, owners, [reader, schedule], (!mock).then_some(lanes_ready), capacity.clone().ok().flatten())?;
+        let mock = cfg.mock_engine.is_some();
+        let capacities: BTreeMap<String, Result<Option<u64>, String>> = owners
+            .iter()
+            .flatten()
+            .flat_map(|a| a.ids.iter())
+            .map(|id| (id.clone(), super::super::context::capacity_for(&cfg, id)))
+            .collect();
+        let cap_for = |id: &str| capacities.get(id).and_then(|r| r.as_ref().ok().copied().flatten());
+        let routes = planned_routes_for(
+            &mut cfg,
+            owners,
+            [reader, schedule],
+            (!mock).then_some(lanes_ready),
+            &cap_for,
+        )?;
         // (a wrong option is told first: it needs no card)
-        capacity?;
+        for (_, cap) in capacities {
+            cap?;
+        }
         // Only a model on the graph runtime can use the vendor's decoder library.
         cfg.vdec.library &= cfg.models.iter().any(|m| {
             !m.dir.join("model_index.json").is_file() && !routes.contains_key(&m.id)

@@ -7,7 +7,10 @@
 //! so every process decides the same; the open reads the driver's free count and refuses, with
 //! numbers, when something else still holds device memory.
 
+use super::multi_card::pci::{self, CardDeviceInfo, PciAddr};
+use super::EngineConfig;
 use crate::media::probe;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// HBM SCAL's fixed pools take before `global_hbm` gets the rest: `hbm_shared` (128 MiB) and
@@ -25,6 +28,33 @@ pub(crate) fn limit_of(card: u64) -> u64 {
     card.saturating_sub(SCAL_POOLS)
 }
 
+/// How a load or served alias selects its physical card(s) for capacity resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placement<'a> {
+    /// Default process card (open card, `GAUDIUM_CARD_CONTROL`, `GAUDI_CARD_ACCEL_INDEX`,
+    /// or the machine's only card).
+    Default,
+    /// Explicit or environment-selected PCI card list (one or more cards). When an entry spans
+    /// several cards, its scalar per-card capacity is the minimum across all selected cards.
+    Pci(&'a str),
+}
+
+/// The placement of `cfg`: explicit PCI list when `cfg.cards` is set, otherwise the default card.
+pub(crate) fn placement_of(cfg: &EngineConfig) -> Placement<'_> {
+    match cfg.cards.as_deref() {
+        Some(list) => Placement::Pci(list),
+        None => Placement::Default,
+    }
+}
+
+/// Read-only card discovery and DRAM-size probing hooks for checked placement resolution.
+/// Live callers use [`live_probes`]; host tests inject in-memory fixtures via [`with_test_probes`].
+pub(crate) struct Probes<'a> {
+    pub discover: &'a dyn Fn() -> Result<BTreeMap<PciAddr, CardDeviceInfo>, String>,
+    pub default_control: &'a dyn Fn() -> Result<Option<PathBuf>, String>,
+    pub dram_at: &'a dyn Fn(&Path) -> Option<u64>,
+}
+
 /// The size the mock engine plans for.
 #[cfg_attr(test, allow(dead_code))]
 static ASSUMED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -39,22 +69,324 @@ pub(crate) fn assume(bytes: u64) {
     let _ = ASSUMED.set(bytes);
 }
 
-/// The most a session may plan on this process's card ([`probe::control_node`]), or why it is not
-/// known. A size once read is kept; a failed read (the device resetting, its node missing for a
-/// moment) is not, so the next load reads again.
-pub(crate) fn limit() -> Result<u64, String> {
+#[cfg(not(test))]
+fn live_dram_at(node: &Path) -> Option<u64> {
+    card_bytes(&CARDS, node, || probe::probe_hw_media_at(node).map(|p| p.dram_size_bytes)).ok()
+}
+
+#[cfg(not(test))]
+fn live_probes() -> Probes<'static> {
+    Probes {
+        discover: &pci::discover_accel_cards,
+        default_control: &probe::control_node,
+        dram_at: &live_dram_at,
+    }
+}
+
+/// In-memory host fixture for testing multi-card, unequal-memory, missing-device, and single-card
+/// placement resolution without touching `/sys/class/accel` or opening any device node.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct TestFixture {
+    pub cards: BTreeMap<PciAddr, CardDeviceInfo>,
+    pub default_control: Result<Option<PathBuf>, String>,
+    pub dram_by_node: BTreeMap<PathBuf, u64>,
+}
+
+#[cfg(test)]
+impl TestFixture {
+    /// Builds a fixture with `(pci, accel_index, dram_bytes)` entries and `default_control`.
+    /// A `dram_bytes` of `None` omits the node from `dram_by_node` (simulating a missing or
+    /// unreadable control node).
+    pub(crate) fn from_cards(
+        entries: &[(&str, u32, Option<u64>)],
+        default_control: Result<Option<PathBuf>, String>,
+    ) -> Self {
+        let mut cards = BTreeMap::new();
+        let mut dram_by_node = BTreeMap::new();
+        for &(raw_pci, accel_index, dram) in entries {
+            let pci = PciAddr::parse(raw_pci).expect("valid fixture PCI");
+            let control_node = PathBuf::from(format!("/dev/accel/accel_controlD{accel_index}"));
+            let compute_node = PathBuf::from(format!("/dev/accel/accel{accel_index}"));
+            if let Some(bytes) = dram {
+                dram_by_node.insert(control_node.clone(), bytes);
+            }
+            cards.insert(
+                pci.clone(),
+                CardDeviceInfo {
+                    pci,
+                    accel_index,
+                    module_id: Some(accel_index as u8),
+                    compute_node,
+                    control_node,
+                },
+            );
+        }
+        Self { cards, default_control, dram_by_node }
+    }
+
+    fn run<R>(&self, f: impl FnOnce(&Probes<'_>) -> R) -> R {
+        let discover = || Ok(self.cards.clone());
+        let default_control = || self.default_control.clone();
+        let dram_at = |node: &Path| self.dram_by_node.get(node).copied();
+        let probes = Probes {
+            discover: &discover,
+            default_control: &default_control,
+            dram_at: &dram_at,
+        };
+        f(&probes)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PROBES: std::cell::RefCell<Option<TestFixture>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` on the current thread with `fixture` answering all card discovery and HBM probes
+/// (including real server and Direct family consumers). Restores any previous fixture on unwind.
+#[cfg(test)]
+pub(crate) fn with_test_probes<R>(fixture: TestFixture, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<TestFixture>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            TEST_PROBES.with(|cell| *cell.borrow_mut() = prev);
+        }
+    }
+    let prev = TEST_PROBES.with(|cell| cell.borrow_mut().replace(fixture));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Whether the current test thread has an explicit [`TestFixture`] installed via [`with_test_probes`].
+pub(crate) fn has_test_probes() -> bool {
     #[cfg(test)]
     {
-        Ok(limit_of(TEST_CARD_BYTES))
+        TEST_PROBES.with(|cell| cell.borrow().is_some())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+fn apply_cap(usable: u64, user_cap: Option<u64>) -> u64 {
+    match user_cap {
+        Some(cap) => usable.min(cap),
+        None => usable,
+    }
+}
+
+/// Resolves every requested PCI address in `requested`, probing its stated user DRAM (bytes)
+/// on its own control node and refusing any duplicate, missing, or unreadable card.
+// TODO(rusty-bends-overhaul): output length equals requested length in exact requested order,
+// every DRAM size is nonzero, and no missing or unreadable selected card is skipped.
+pub(crate) fn resolve_pci_cards_dram_with(
+    requested: &[PciAddr],
+    probes: &Probes<'_>,
+) -> Result<Vec<(CardDeviceInfo, u64)>, String> {
+    let discovered = (probes.discover)()?;
+    let resolved = pci::resolve_pci_cards_in(requested, &discovered)?;
+    let mut out = Vec::with_capacity(resolved.len());
+    for info in resolved {
+        let dram = (probes.dram_at)(&info.control_node)
+            .filter(|&b| b > 0)
+            .ok_or_else(|| {
+                format!(
+                    "card {} (accel{}, {}): HBM size unknown (driver did not answer)",
+                    info.pci,
+                    info.accel_index,
+                    info.control_node.display()
+                )
+            })?;
+        out.push((info, dram));
+    }
+    Ok(out)
+}
+
+/// Resolves the stated user DRAM size (bytes, before subtracting [`SCAL_POOLS`]) for `placement`.
+///
+/// - `Placement::Pci(list)`: parses and resolves every selected card, refusing any invalid,
+///   duplicate, missing, or unreadable card, and returns the minimum DRAM across all selected cards.
+/// - `Placement::Default`: resolves the single process control node. Returns `Ok(None)` only
+///   when the host has no card and none was named; refuses an ambiguous multi-card host or a
+///   control node whose driver does not answer.
+// TODO(rusty-bends-overhaul): explicit PCI selection never reads the global control node,
+// refuses any missing or unreadable card, and returns the minimum DRAM when spanning cards.
+pub(crate) fn resolve_card_dram_with(
+    placement: Placement<'_>,
+    probes: &Probes<'_>,
+) -> Result<Option<u64>, String> {
+    match placement {
+        Placement::Pci(list) => {
+            let parsed = pci::parse_pci_list(list)?;
+            let resolved = resolve_pci_cards_dram_with(&parsed, probes)?;
+            let min_dram = resolved
+                .into_iter()
+                .map(|(_, dram)| dram)
+                .min()
+                .ok_or_else(|| "card PCI address list is empty".to_string())?;
+            Ok(Some(min_dram))
+        }
+        Placement::Default => {
+            let Some(node) = (probes.default_control)()? else {
+                return Ok(None);
+            };
+            let dram = (probes.dram_at)(&node)
+                .filter(|&b| b > 0)
+                .ok_or_else(|| {
+                    format!(
+                        "{UNKNOWN}: the driver did not answer on {} (no card, or it is resetting)",
+                        node.display()
+                    )
+                })?;
+            Ok(Some(dram))
+        }
+    }
+}
+
+/// Usable Direct-SCAL HBM budget (bytes) for `placement`, tightened by `user_cap` when set.
+/// Returns `Ok(None)` only for `Placement::Default` on a cardless host when `user_cap` is `None`.
+// TODO(rusty-bends-overhaul): a user cap only tightens the resolved physical card limit
+// (never raises it above `limit_of(dram)`) and never masks a missing or ambiguous card error.
+pub(crate) fn resolve_limit_opt_with(
+    placement: Placement<'_>,
+    user_cap: Option<u64>,
+    probes: &Probes<'_>,
+) -> Result<Option<u64>, String> {
+    match resolve_card_dram_with(placement, probes)? {
+        Some(dram) => Ok(Some(apply_cap(limit_of(dram), user_cap))),
+        None => Ok(user_cap),
+    }
+}
+
+/// Required usable Direct-SCAL HBM budget (bytes) for `placement`, tightened by `user_cap`.
+pub(crate) fn resolve_limit_with(
+    placement: Placement<'_>,
+    user_cap: Option<u64>,
+    probes: &Probes<'_>,
+) -> Result<u64, String> {
+    match resolve_limit_opt_with(placement, user_cap, probes)? {
+        Some(limit) => Ok(limit),
+        None => Err(format!("{UNKNOWN}: no card is on this machine, or it is resetting")),
+    }
+}
+
+/// Resolves every requested PCI card and its stated DRAM size (bytes) on the active host
+/// (or scoped [`TestFixture`] in tests).
+pub(crate) fn resolve_pci_cards_dram(requested: &[PciAddr]) -> Result<Vec<(CardDeviceInfo, u64)>, String> {
+    #[cfg(test)]
+    if let Some(fixture) = TEST_PROBES.with(|cell| cell.borrow().clone()) {
+        return fixture.run(|probes| resolve_pci_cards_dram_with(requested, probes));
+    }
+    #[cfg(not(test))]
+    {
+        resolve_pci_cards_dram_with(requested, &live_probes())
+    }
+    #[cfg(test)]
+    {
+        let discovered = pci::discover_accel_cards()?;
+        let probes = Probes {
+            discover: &|| Ok(discovered.clone()),
+            default_control: &probe::control_node,
+            dram_at: &|node| probe::probe_hw_media_at(node).map(|p| p.dram_size_bytes),
+        };
+        resolve_pci_cards_dram_with(requested, &probes)
+    }
+}
+
+/// Stated user DRAM size (bytes, before [`SCAL_POOLS`]) for `placement` on the active host
+/// (or scoped [`TestFixture`] in tests).
+pub(crate) fn card_dram_for(placement: Placement<'_>) -> Result<Option<u64>, String> {
+    #[cfg(test)]
+    {
+        if let Some(fixture) = TEST_PROBES.with(|cell| cell.borrow().clone()) {
+            return fixture.run(|probes| resolve_card_dram_with(placement, probes));
+        }
+        if let Placement::Pci(list) = placement {
+            let _ = pci::parse_pci_list(list)?;
+        }
+        Ok(Some(TEST_CARD_BYTES))
     }
     #[cfg(not(test))]
     {
         if let Some(&bytes) = ASSUMED.get() {
-            return Ok(limit_of(bytes));
+            if let Placement::Pci(list) = placement {
+                let _ = pci::parse_pci_list(list)?;
+            }
+            return Ok(Some(bytes));
         }
-        let node = probe::control_node().map_err(|why| format!("{UNKNOWN}: {why}"))?.ok_or_else(|| format!("{UNKNOWN}: no card is on this machine, or it is resetting"))?;
-        card_bytes(&CARDS, &node, || probe::probe_hw_media_at(&node).map(|p| p.dram_size_bytes)).map(limit_of)
+        resolve_card_dram_with(placement, &live_probes())
     }
+}
+
+/// Optional usable Direct-SCAL HBM budget (bytes) for `cfg`, resolving its own PCI placement
+/// (or the default card when none is named), taking the minimum when spanning cards, and
+/// tightening by `cfg.hbm_limit_bytes`.
+pub(crate) fn limit_opt_for(cfg: &EngineConfig) -> Result<Option<u64>, String> {
+    let placement = placement_of(cfg);
+    #[cfg(test)]
+    {
+        if let Some(fixture) = TEST_PROBES.with(|cell| cell.borrow().clone()) {
+            return fixture.run(|probes| resolve_limit_opt_with(placement, cfg.hbm_limit_bytes, probes));
+        }
+        if let Placement::Pci(list) = placement {
+            let _ = pci::parse_pci_list(list)?;
+        }
+        Ok(Some(apply_cap(limit_of(TEST_CARD_BYTES), cfg.hbm_limit_bytes)))
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(&bytes) = ASSUMED.get() {
+            if let Placement::Pci(list) = placement {
+                let _ = pci::parse_pci_list(list)?;
+            }
+            return Ok(Some(apply_cap(limit_of(bytes), cfg.hbm_limit_bytes)));
+        }
+        resolve_limit_opt_with(placement, cfg.hbm_limit_bytes, &live_probes())
+    }
+}
+
+/// Required usable Direct-SCAL HBM budget (bytes) for `placement`, tightened by `user_cap`.
+pub(crate) fn limit_for_placement(
+    placement: Placement<'_>,
+    user_cap: Option<u64>,
+) -> Result<u64, String> {
+    #[cfg(test)]
+    {
+        if let Some(fixture) = TEST_PROBES.with(|cell| cell.borrow().clone()) {
+            return fixture.run(|probes| resolve_limit_with(placement, user_cap, probes));
+        }
+        if let Placement::Pci(list) = placement {
+            let _ = pci::parse_pci_list(list)?;
+        }
+        Ok(apply_cap(limit_of(TEST_CARD_BYTES), user_cap))
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(&bytes) = ASSUMED.get() {
+            if let Placement::Pci(list) = placement {
+                let _ = pci::parse_pci_list(list)?;
+            }
+            return Ok(apply_cap(limit_of(bytes), user_cap));
+        }
+        resolve_limit_with(placement, user_cap, &live_probes())
+    }
+}
+
+/// Required usable Direct-SCAL HBM budget (bytes) for `cfg`, resolving its own PCI placement
+/// (or the default card when none is named), taking the minimum when spanning cards, and
+/// tightening by `cfg.hbm_limit_bytes`.
+pub(crate) fn limit_for(cfg: &EngineConfig) -> Result<u64, String> {
+    limit_for_placement(placement_of(cfg), cfg.hbm_limit_bytes)
+}
+
+/// The most a session may plan on this process's card ([`probe::control_node`]), or why it is not
+/// known. A size once read is kept; a failed read (the device resetting, its node missing for a
+/// moment) is not, so the next load reads again.
+pub(crate) fn limit() -> Result<u64, String> {
+    limit_for_placement(Placement::Default, None)
 }
 
 const UNKNOWN: &str = "the card's HBM size is unknown";
@@ -295,5 +627,120 @@ mod tests {
         assert!(check_free_of(limit_of(card) + 1, Some(card)).is_err());
         assert!(check_free_of(1 << 30, Some(0)).unwrap_err().contains("another process"));
         assert!(check_free_of(u64::MAX, None).is_ok());
+    }
+
+    #[test]
+    fn placement_resolution_covers_single_card_multi_card_unequal_missing_and_caps() {
+        const G: u64 = 1 << 30;
+        let card96 = TEST_CARD_BYTES;
+        let card48 = 48 * G;
+        let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
+
+        // 1. Existing single-card route with no explicit --cards.
+        let single = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(card96))],
+            Ok(Some(PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(single, || {
+            let mut cfg = EngineConfig::new("m".into(), "k".into());
+            cfg.cards = None;
+            assert_eq!(card_dram_for(Placement::Default), Ok(Some(card96)));
+            assert_eq!(limit_for(&cfg), Ok(limit_of(card96)));
+            assert_eq!(limit_opt_for(&cfg), Ok(Some(limit_of(card96))));
+            // Tighter user cap clamps usable HBM; looser cap never exceeds the physical card.
+            cfg.hbm_limit_bytes = Some(40 * G);
+            assert_eq!(limit_for(&cfg), Ok(40 * G));
+            cfg.hbm_limit_bytes = Some(128 * G);
+            assert_eq!(limit_for(&cfg), Ok(limit_of(card96)));
+        });
+
+        // 2. Cardless host: default optional capacity is Ok(None), required limit fails unless user cap set.
+        let cardless = TestFixture::from_cards(&[], Ok(None));
+        with_test_probes(cardless, || {
+            let mut cfg = EngineConfig::new("m".into(), "k".into());
+            cfg.cards = None;
+            assert_eq!(card_dram_for(Placement::Default), Ok(None));
+            assert_eq!(limit_opt_for(&cfg), Ok(None));
+            assert!(limit_for(&cfg).unwrap_err().contains("no card is on this machine"));
+            cfg.hbm_limit_bytes = Some(40 * G);
+            assert_eq!(limit_opt_for(&cfg), Ok(Some(40 * G)));
+            assert_eq!(limit_for(&cfg), Ok(40 * G));
+        });
+
+        // 3. Multi-card host without GAUDIUM_CARD_CONTROL:
+        //    - Default fails closed (even with a user cap).
+        //    - Disjoint explicit PCI cards resolve independently without touching default control.
+        //    - Spanning unequal cards takes the minimum regardless of order.
+        //    - Missing PCI device, unreadable control node, duplicates, and empty list are refused.
+        let multi = TestFixture::from_cards(
+            &[
+                ("01:00.0", 0, Some(card96)),
+                ("02:00.0", 1, Some(card48)),
+                ("03:00.0", 2, None), // control node missing/unreadable
+            ],
+            Err(ambiguous.into()),
+        );
+        with_test_probes(multi, || {
+            let mut default_cfg = EngineConfig::new("m".into(), "k".into());
+            default_cfg.cards = None;
+            default_cfg.hbm_limit_bytes = Some(40 * G);
+            assert!(limit_for(&default_cfg).unwrap_err().contains(ambiguous));
+            assert!(limit_opt_for(&default_cfg).unwrap_err().contains(ambiguous));
+
+            let mut a = EngineConfig::new("m".into(), "k".into());
+            a.cards = Some("01:00.0".into());
+            assert_eq!(limit_for(&a), Ok(limit_of(card96)));
+
+            let mut b = EngineConfig::new("m".into(), "k".into());
+            b.cards = Some("02:00.0".into());
+            assert_eq!(limit_for(&b), Ok(limit_of(card48)));
+
+            // Unequal memory spanning cards: minimum in either order, plus user cap clamping.
+            for list in ["01:00.0,02:00.0", "02:00.0,01:00.0"] {
+                let mut span = EngineConfig::new("m".into(), "k".into());
+                span.cards = Some(list.into());
+                assert_eq!(card_dram_for(Placement::Pci(list)), Ok(Some(card48)));
+                assert_eq!(limit_for(&span), Ok(limit_of(card48)));
+                span.hbm_limit_bytes = Some(32 * G);
+                assert_eq!(limit_for(&span), Ok(32 * G));
+                span.hbm_limit_bytes = Some(80 * G);
+                assert_eq!(limit_for(&span), Ok(limit_of(card48)));
+            }
+
+            // Missing PCI card (even with user cap set) must be refused.
+            let p_miss = PciAddr::parse("09:00.0").unwrap().canonical();
+            let p_dead = PciAddr::parse("03:00.0").unwrap().canonical();
+            let mut missing = EngineConfig::new("m".into(), "k".into());
+            missing.cards = Some("01:00.0,09:00.0".into());
+            missing.hbm_limit_bytes = Some(32 * G);
+            let err = limit_for(&missing).unwrap_err();
+            assert!(err.contains(&p_miss) && err.contains("not found"), "{err}");
+
+            // Unreadable control node on an otherwise discovered PCI card must be refused.
+            let mut dead = EngineConfig::new("m".into(), "k".into());
+            dead.cards = Some("03:00.0".into());
+            let err = limit_for(&dead).unwrap_err();
+            assert!(err.contains(&p_dead) && err.contains("HBM size unknown"), "{err}");
+
+            // Duplicate and empty PCI lists are refused.
+            let mut dup = EngineConfig::new("m".into(), "k".into());
+            dup.cards = Some("01:00.0,01:00.0".into());
+            assert!(limit_for(&dup).unwrap_err().contains("duplicate"));
+            let mut empty = EngineConfig::new("m".into(), "k".into());
+            empty.cards = Some("   ".into());
+            assert!(limit_for(&empty).unwrap_err().contains("empty"));
+        });
+
+        // 4. Missing default control node (e.g. GAUDIUM_CARD_CONTROL pointing to absent node).
+        let missing_ctrl = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(card96))],
+            Ok(Some(PathBuf::from("/dev/accel/accel_controlD99"))),
+        );
+        with_test_probes(missing_ctrl, || {
+            let err = card_dram_for(Placement::Default).unwrap_err();
+            assert!(err.contains("accel_controlD99") && err.contains("did not answer"), "{err}");
+            // Explicit PCI card still succeeds independently of the broken default control.
+            assert_eq!(card_dram_for(Placement::Pci("01:00.0")), Ok(Some(card96)));
+        });
     }
 }

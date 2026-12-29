@@ -141,7 +141,7 @@ pub(super) fn add_with(
     selection: Option<&mut direct::Selection>,
     admit_now: bool,
 ) -> Result<String, String> {
-    add_with_preflight_cap(cfg, base, v, selection, admit_now, None, &super::context::capacity)
+    add_with_preflight_cap(cfg, base, v, selection, admit_now, None, &super::context::capacity_for)
 }
 
 #[cfg(test)]
@@ -151,7 +151,7 @@ pub(super) fn add_with_capacity(
     v: &JsonValue,
     selection: Option<&mut direct::Selection>,
     admit_now: bool,
-    cap_of: &dyn Fn(&ServerConfig) -> Result<Option<u64>, String>,
+    cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
 ) -> Result<String, String> {
     add_with_preflight_cap(cfg, base, v, selection, admit_now, None, cap_of)
 }
@@ -171,7 +171,7 @@ fn add_with_preflight(
         selection,
         admit_now,
         lanes_ready,
-        &super::context::capacity,
+        &super::context::capacity_for,
     )
 }
 
@@ -182,7 +182,7 @@ fn add_with_preflight_cap(
     selection: Option<&mut direct::Selection>,
     admit_now: bool,
     lanes_ready: Option<&dyn Fn() -> Result<(), String>>,
-    cap_of: &dyn Fn(&ServerConfig) -> Result<Option<u64>, String>,
+    cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
 ) -> Result<String, String> {
     let id = label(field(v, "id"))?;
     if cfg.models.iter().any(|m| m.id.eq_ignore_ascii_case(id)) {
@@ -274,7 +274,7 @@ fn add_with_preflight_cap(
     if let Some(sel) = selection {
         sel.bind_added(cfg, id, &dir)?;
         if cfg.mock_engine.is_none() && admit_now {
-            let cap = cap_of(cfg);
+            let cap = cap_of(cfg, id);
             sel.admit_added_with_preflight(
                 cfg,
                 id,
@@ -372,14 +372,14 @@ pub(super) fn restore_from_with(
     base: &Path,
     selection: Option<&mut direct::Selection>,
 ) -> Result<bool, String> {
-    restore_from_with_capacity(cfg, base, selection, &context::capacity)
+    restore_from_with_capacity(cfg, base, selection, &context::capacity_for)
 }
 
 pub(super) fn restore_from_with_capacity(
     cfg: &mut ServerConfig,
     base: &Path,
     mut selection: Option<&mut direct::Selection>,
-    cap_of: &dyn Fn(&ServerConfig) -> Result<Option<u64>, String>,
+    cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
 ) -> Result<bool, String> {
     let accepted = active(base)?;
     let trial = base.join("pending").exists();
@@ -495,9 +495,6 @@ pub(super) fn restore_from_with_capacity(
         {
             return Ok(());
         }
-        let mut cap = cap_of(cfg);
-        let hbm = cap.clone().ok().flatten();
-        let mut any_removed = false;
         loop {
             let mut removed = false;
             let mut i = 0;
@@ -512,6 +509,7 @@ pub(super) fn restore_from_with_capacity(
                     added.remove(i);
                     continue;
                 };
+                let hbm = cap_of(cfg, &id).ok().flatten();
                 let verdict = selection
                     .as_deref()
                     .expect("checked Some")
@@ -534,18 +532,13 @@ pub(super) fn restore_from_with_capacity(
                 }
                 i += 1;
             }
-            if removed {
-                any_removed = true;
-            } else {
+            if !removed {
                 break;
             }
         }
-        if added.iter().any(eligible) {
-            if any_removed && cap.is_err() {
-                cap = cap_of(cfg);
-            }
+        for entry in added.iter().filter(|e| eligible(e)) {
             // (a wrong option is told first: it needs no card)
-            cap?;
+            cap_of(cfg, &entry.id)?;
         }
         Ok(())
     };
@@ -598,7 +591,7 @@ pub(super) fn restore_from_with_capacity(
                     selection.as_deref(),
                     cfg.models.iter().find(|m| m.id == id).map(|m| m.dir.clone()),
                 ) {
-                    let cap = cap_of(cfg);
+                    let cap = cap_of(cfg, &id);
                     if let Err(err) =
                         sel.admit_added(cfg, &id, &dir, cap.clone().ok().flatten())
                     {
@@ -635,7 +628,7 @@ fn with_load_cap(
     id: &str,
     ctx: Option<u64>,
     choice: Option<&JsonValue>,
-    cap_of: &dyn Fn(&ServerConfig) -> Result<Option<u64>, String>,
+    cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
 ) -> Result<ServerConfig, String> {
     let mut next = match ctx {
         Some(ctx) => context::with(cfg, id, ctx)?.0,
@@ -645,7 +638,7 @@ fn with_load_cap(
         next = formats::apply(&next, id, choice)?;
     }
     // (the start itself says what it leaves out)
-    context::check_with(&next, id, cap_of(&next))?;
+    context::check_with(&next, id, cap_of(&next, id))?;
     Ok(next)
 }
 
@@ -916,7 +909,7 @@ pub(super) fn handle_in(
         }
         let id = field(v, "id");
         let described = || match choice {
-            _ if action == "load_options" => formats::describe(served, id, v, context::capacity(served)?, &roots),
+            _ if action == "load_options" => formats::describe(served, id, v, context::capacity_for(served, id)?, &roots),
             Some(choice) => context::describe(state, &formats::with(served, id, &formats::asked(served, id, choice, &roots)?)?, id),
             None => context::describe(state, served, id),
         };

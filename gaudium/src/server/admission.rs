@@ -975,12 +975,29 @@ pub(super) fn engine_config_of(
 /// models and says why; it does not start when no model is left. A graph model whose configuration
 /// cannot be planned here is left to its load, which reports it.
 // TODO(rusty-bends-overhaul): the start fails only when every model is refused.
+#[cfg(test)]
 pub(super) fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection: Option<&direct::Comparison>) -> Result<Refusals, String> {
+    launch_checks_with(cfg, selection, &|_, _| Ok(card_hbm))
+}
+
+/// [`launch_checks`] resolving stated card HBM capacity per text alias (`cap_of`), so disjoint
+/// aliases on different cards are checked against their own placement.
+// TODO(rusty-bends-overhaul): every text alias is checked against its own resolved card capacity,
+// and the start fails only when every model is refused (or a selected card cannot be resolved).
+pub(super) fn launch_checks_with(
+    cfg: &ServerConfig,
+    selection: Option<&direct::Comparison>,
+    cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
+) -> Result<Refusals, String> {
     use crate::engine::LaunchCheck;
     let mut refused = Refusals::new();
     // (the engine decides the NIC-core features as the server it starts in does)
     crate::nic::options::set_several_models(serves_several_models(cfg));
     for entry in &cfg.models {
+        if entry.dir.join("model_index.json").is_file() {
+            continue;
+        }
+        let card_hbm = cap_of(cfg, &entry.id)?;
         if let Some(direct::Comparison::Aliases(routes)) = selection {
             if let Some(owner) = routes.get(&entry.id) {
                 if let Err(why) = owner.check_memory(&entry.id, card_hbm) {

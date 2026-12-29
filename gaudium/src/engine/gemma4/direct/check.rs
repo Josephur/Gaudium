@@ -266,7 +266,7 @@ fn rows_of(res: &mut Resident, x: Span, n: usize) -> Reply<Vec<Vec<f32>>> {
 
 /// Runs the check and then a greedy generation of `max_new` tokens; prints one line per result.
 pub fn check(cfg: &EngineConfig, h6: &Path, prompt: &[i32], max_new: u64) -> Reply<()> {
-    let card = crate::engine::direct_hbm::limit().ok();
+    let card = crate::engine::direct_hbm::limit_opt_for(cfg)?;
     let adm = admit(cfg, card, false)?;
     adm.report.log_plan();
     if prompt.is_empty() {

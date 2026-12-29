@@ -858,7 +858,7 @@ pub(super) fn asked(cfg: &ServerConfig, id: &str, v: &JsonValue, roots: &[PathBu
 /// The registry's line for `choice` ([`asked`]) of model `id`, after the checks of a start: at `cfg`, which has the
 /// context it is loaded with. `None`: the start's own formats, which need no line. With it the configuration.
 pub(super) fn record(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<(Option<String>, ServerConfig), String> {
-    admit(cfg, id, choice, context::capacity(cfg)?).map_err(|e| plain(e.text()))?;
+    admit(cfg, id, choice, context::capacity_for(cfg, id)?).map_err(|e| plain(e.text()))?;
     let next = with(cfg, id, choice)?;
     let line = changed(&next, id).then(|| format!(r#"{{"formats":{},"id":{}}}"#, json_of(choice), jq(id)));
     Ok((line, next))

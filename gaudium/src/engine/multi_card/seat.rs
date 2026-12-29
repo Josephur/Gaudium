@@ -54,6 +54,7 @@ pub fn program(cfg: &EngineConfig) -> Result<Command, String> {
         return Err(format!("{} was replaced since the start; start the server again to use several cards", own.display()));
     }
     let mut cmd = Command::new(first);
+    cmd.env_remove("GAUDIUM_CARDS");
     cmd.args(rest).arg(own);
     Ok(cmd)
 }
@@ -97,12 +98,19 @@ pub fn several(cfg: &EngineConfig) -> Result<bool, String> {
 /// after the others have ended. `host`: what they share in host memory; it goes with their engine.
 pub fn on_each(cfg: &EngineConfig, mut host: Option<Box<dyn Owner>>, load: &(dyn Fn(&EngineConfig) -> Result<Box<dyn GenEngine>, String> + Sync)) -> Result<Box<dyn GenEngine>, String> {
     let cards = pci::parse_pci_list(cfg.cards.as_deref().unwrap_or(""))?;
+    // Resolve one shared per-card HBM cap (minimum across all selected cards, clamped by any
+    // user cap) so every card of the alias plans identically before `UsersOverCards::new`.
+    let shared_limit = crate::engine::direct_hbm::limit_opt_for(cfg)?;
     let board = BoardFile::new();
     let share = host.as_ref().map_or_else(Default::default, |h| h.share());
     let engines: Vec<Result<Box<dyn GenEngine>, String>> = std::thread::scope(|scope| {
         let each: Vec<_> = (0..cards.len())
             .map(|at| {
-                let own = EngineConfig { card_at: Some(Seat { at, board: board.0.clone(), host: share.clone() }), ..cfg.clone() };
+                let own = EngineConfig {
+                    card_at: Some(Seat { at, board: board.0.clone(), host: share.clone() }),
+                    hbm_limit_bytes: shared_limit,
+                    ..cfg.clone()
+                };
                 scope.spawn(move || load(&own))
             })
             .collect();

@@ -109,7 +109,7 @@ fn options(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u32>) -> Rep
         h6: h6.to_path_buf(),
         precision: cfg.precision,
         max_ctx: cfg.max_ctx,
-        hbm_budget: direct_hbm::limit()?,
+        hbm_budget: direct_hbm::limit_for(cfg)?,
         draft,
         lanes,
         keep: LaneKeep::default(),
@@ -210,7 +210,7 @@ pub(super) fn admit(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u32
         }
     }
     let kept = if options.lanes > 1 { Kept::default() } else {
-        reuse::planned(&model.d, &model.plan)?.plan_kept(cfg, model.plan.serving_bytes()?, direct_hbm::limit().ok())?
+        reuse::planned(&model.d, &model.plan)?.plan_kept(cfg, model.plan.serving_bytes()?, Some(options.hbm_budget))?
     };
     let (report, total) = model.plan.mem_report(&model.d, &kept)?;
     Ok(Admitted { options, model, kept, counts, report, total })
@@ -757,6 +757,9 @@ pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>
     let ask = model.taps.as_ref().map(|t| Ask::selected(Some(t), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
     // The worker opens what was admitted here, not what it would plan itself.
     let mut cfg = cfg.clone();
+    if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
+        cfg.hbm_limit_bytes = Some(options.hbm_budget);
+    }
     let keep = model.plan.keep;
     (cfg.prefix_slots, cfg.park_told) = if model.plan.lanes > 1 {
         (keep.slots, Some((keep.shelves, keep.rows)))
@@ -870,5 +873,75 @@ mod tests {
         }
         // a context that does not fit is refused as before
         assert!(keeping(&cfg, 60_000, 8, |c| of(60_000, c)).is_err());
+    }
+
+    #[test]
+    fn pci_selected_inkling2_options_resolve_card_capacity_without_global_control() {
+        use crate::engine::direct_hbm::{limit_of, with_test_probes, TestFixture, TEST_CARD_BYTES};
+        const G: u64 = 1 << 30;
+        let card96 = TEST_CARD_BYTES;
+        let card48 = 48 * G;
+        let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
+        let make_cfg = |cards: Option<&str>, cap: Option<u64>| {
+            let mut cfg = EngineConfig::new("missing".into(), "missing".into());
+            cfg.max_ctx = 8192;
+            cfg.lanes = 1;
+            cfg.cards = cards.map(str::to_owned);
+            cfg.hbm_limit_bytes = cap;
+            cfg
+        };
+
+        let fixture = TestFixture::from_cards(
+            &[
+                ("01:00.0", 0, Some(card96)),
+                ("02:00.0", 1, Some(card48)),
+                ("03:00.0", 2, None),
+            ],
+            Err(ambiguous.into()),
+        );
+        with_test_probes(fixture, || {
+            let err = options(&make_cfg(None, None), Path::new(""), false, None)
+                .err()
+                .expect("ambiguous control must fail");
+            assert!(err.contains(ambiguous), "{err}");
+
+            let o96 = options(&make_cfg(Some("01:00.0"), None), Path::new(""), false, None).unwrap();
+            assert_eq!(o96.hbm_budget, limit_of(card96));
+
+            let o48 = options(&make_cfg(Some("02:00.0"), None), Path::new(""), false, None).unwrap();
+            assert_eq!(o48.hbm_budget, limit_of(card48));
+
+            // Unequal spanning cards use the minimum across all selected cards.
+            let o_span = options(&make_cfg(Some("01:00.0,02:00.0"), None), Path::new(""), false, None).unwrap();
+            assert_eq!(o_span.hbm_budget, limit_of(card48));
+
+            // Tighter user cap clamps budget; looser cap cannot exceed the physical card.
+            let o_cap = options(&make_cfg(Some("01:00.0"), Some(40 * G)), Path::new(""), false, None).unwrap();
+            assert_eq!(o_cap.hbm_budget, 40 * G);
+            let o_high = options(&make_cfg(Some("02:00.0"), Some(128 * G)), Path::new(""), false, None).unwrap();
+            assert_eq!(o_high.hbm_budget, limit_of(card48));
+
+            // Missing PCI device and unreadable control node are refused.
+            let p_miss = crate::engine::multi_card::pci::PciAddr::parse("09:00.0").unwrap().canonical();
+            let p_dead = crate::engine::multi_card::pci::PciAddr::parse("03:00.0").unwrap().canonical();
+            let miss = options(&make_cfg(Some("09:00.0"), None), Path::new(""), false, None)
+                .err()
+                .expect("missing card must fail");
+            assert!(miss.contains(&p_miss) && miss.contains("not found"), "{miss}");
+            let dead = options(&make_cfg(Some("03:00.0"), None), Path::new(""), false, None)
+                .err()
+                .expect("unreadable control must fail");
+            assert!(dead.contains(&p_dead) && dead.contains("HBM size unknown"), "{dead}");
+        });
+
+        // Existing single-card route continues to resolve the default card.
+        let single = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(64 * G))],
+            Ok(Some(std::path::PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(single, || {
+            let o = options(&make_cfg(None, None), Path::new(""), false, None).unwrap();
+            assert_eq!(o.hbm_budget, limit_of(64 * G));
+        });
     }
 }
