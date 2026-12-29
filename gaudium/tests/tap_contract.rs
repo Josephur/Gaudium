@@ -279,6 +279,9 @@ fn every_model_family_describes_its_step_taps_or_is_pending() {
 
 #[path = "support/live_engines.rs"]
 mod engines;
+#[path = "support/ownership_tokens.rs"]
+mod ownership_tokens;
+use ownership_tokens::{tokens, Tok};
 
 /// The engine modules a pending family's models load into.
 fn pending_module(family: ModelFamily) -> &'static str {
@@ -330,10 +333,68 @@ fn assert_on_lane_taps(family: &str, binding: &str, owners: &[&str]) {
         owner.contains("fn tell(&mut self, event: LaneEvent<'_>)") && owner.contains(".told("),
         "the lanes of `{family}` never hand the shared readers what the lane loop tells"
     );
-    assert!(owner.contains("LaneTaps::close") || owner.contains("readers.map(|r| Ok(r.close()?))"), "the lanes of `{family}` never close their readers");
+    assert!(owners.iter().any(|src| closes_lane_taps(src)), "the lanes of `{family}` never close their readers");
     for own in ["begin_with_keys(", "completed_keys(", "DirectStep {", "nic::radar::", "nic::probes::Probes"] {
         assert!(!binding.contains(own) && !owner.contains(own), "the lanes of `{family}` reach past the shared tap interface (`{own}`)");
     }
+}
+
+/// Look for the shared close in code, with test-only items and statements skipped.
+fn closes_lane_taps(src: &str) -> bool {
+    let code = |text: &str| tokens(text).into_iter().map(|(token, _)| token).collect::<Vec<_>>();
+    let test = code("#[cfg(test)]");
+    let test_fn = code("#[test]");
+    let calls = [
+        code("LaneTaps::close("),
+        code(".map(LaneTaps::close"),
+        code(".map_or(Ok(()), LaneTaps::close"),
+    ];
+    let owners = code(src);
+    let mut rest = owners.as_slice();
+    while !rest.is_empty() {
+        if let Some(test_item) = rest.strip_prefix(test.as_slice()).or_else(|| rest.strip_prefix(test_fn.as_slice())) {
+            let mut depth = 0;
+            let end = test_item.iter().position(|token| match token {
+                Tok::Punct('{' | '(' | '[') => {
+                    depth += 1;
+                    false
+                }
+                Tok::Punct('}' | ')' | ']') if depth == 0 => true,
+                Tok::Punct('}' | ')' | ']') => {
+                    depth -= 1;
+                    depth == 0 && *token == Tok::Punct('}')
+                }
+                Tok::Punct(';' | ',') => depth == 0,
+                _ => false,
+            });
+            rest = end.map_or(&[][..], |i| &test_item[i + 1..]);
+        } else {
+            if calls.iter().any(|call| rest.starts_with(call)) {
+                return true;
+            }
+            rest = &rest[1..];
+        }
+    }
+    false
+}
+
+#[test]
+fn lane_tap_close_guard_requires_a_production_call() {
+    let missing = r#"
+        fn retire(readers: Option<LaneTaps>) {
+            drop(readers);
+            // readers.map(LaneTaps::close);
+            let _ = "readers.map(LaneTaps::close)";
+        }
+        #[cfg(test)]
+        mod tests { fn retire(readers: Option<LaneTaps>) { readers.map(LaneTaps::close); } }
+        #[cfg(test)]
+        #[test]
+        fn close() { LaneTaps::close(readers); }
+    "#;
+    assert!(!closes_lane_taps(missing));
+    assert!(closes_lane_taps(&format!("{missing}\nfn retire_readers() {{ readers.map(LaneTaps::close); }}")));
+    assert!(closes_lane_taps("fn retire_readers() { readers.map_or(Ok(()), LaneTaps::close); }"));
 }
 
 /// A live engine runs the shared taps, or every family it loads is pending and refuses a feature

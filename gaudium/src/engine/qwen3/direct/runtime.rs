@@ -27,6 +27,7 @@ use crate::engine::direct_lanes::Stride;
 use crate::engine::direct_spare::{fill, ByWidth};
 use crate::engine::direct_trace::tally;
 use crate::engine::insight::direct::{
+    lanes::LaneTaps,
     observer::{Observer, Reports},
     DirectPlan, InPlace, Step, Taps, VerifiedArcs,
 };
@@ -2636,7 +2637,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     let work = work.map_err(|e| if serving { e } else { settled_or_noted(e.to_string(), &mut s, &load.teardown).into() });
     // No command or readout may outlive any of its tensor bindings.
     live.set_phase("closing", format!("retiring Direct {source} hooks"));
-    let retired = retire_readers(hooks.map_or(Ok(()), nic::Hooks::close), readers.map(|r| r.close()));
+    let retired = retire_readers(hooks.map_or(Ok(()), nic::Hooks::close), readers.map(LaneTaps::close));
     live.set_phase("closing", format!("releasing Direct {source}"));
     if let Some(encoder) = encoder.filter(|_| !matches!(work, Ok(Left::Refused))) {
         encoder.release(&mut s);
