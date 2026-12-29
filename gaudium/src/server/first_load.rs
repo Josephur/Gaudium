@@ -1,7 +1,7 @@
 //! The model that a start loads by itself. A change on the model screen restarts the server, and the model it was
 //! made for loads then, whatever became of the page. Every other start loads the model that a person loaded last
 //! with the button of the page, or the first `--model`. What a program loads is never remembered.
-use super::{jq, load_origin::{client_tag, By}, registry, setup, AppState, Lifecycle};
+use super::{jq, load_origin::{client_tag, By}, registry, setup, AppState, EngineSlot, Lifecycle};
 use crate::json::{self, JsonValue};
 use std::{collections::HashMap, fs, path::Path, sync::{atomic::Ordering, Mutex}};
 
@@ -85,34 +85,52 @@ pub(super) enum Why {
     Start,
 }
 
+/// The load that a start asked for: the model, why, and the number of the ask.
+#[derive(Debug, PartialEq)]
+pub(super) struct Ask {
+    pub idx: usize,
+    pub why: Why,
+    pub number: u64,
+}
+
+/// What follows a remembered model that did not load.
+#[derive(Debug, PartialEq)]
+pub(super) enum After {
+    /// The first model, noted as asked for with this number.
+    Load(usize, u64),
+    /// Somebody waits for the model or the card: decide again when they are done.
+    Wait,
+    /// The failure is over, or somebody ended the load.
+    Nothing,
+}
+
 impl AppState {
     /// The model this start loads, noted as asked for; `None` where loads wait for a request (`lazy`) and no
     /// change asks for one.
     // TODO(rusty-bends-overhaul): an unknown or refused model changes nothing of a start.
-    pub(super) fn ask_first_load(&self, first: First, lazy: bool) -> Option<(usize, Why)> {
+    pub(super) fn ask_first_load(&self, first: First, lazy: bool) -> Option<Ask> {
         let served = |p: &Pick| self.model_named(&p.model).filter(|&i| self.refusal(i).is_none());
         let take = |idx: usize, p: &Pick, by: By, client: Option<&str>| {
             let disabled = p.disabled & setup::available(self, idx);
             let mut s = self.slot.lock().unwrap();
             s.disabled_taps.insert(idx, disabled);
             s.resident_idx = Some(idx);
-            s.loads.ask(idx, by, client);
+            s.loads.ask_at_start(idx, by, client)
         };
         if let Some((idx, p)) = first.chosen.and_then(|p| Some((served(&p)?, p))) {
             let client = client_tag(Some(&p.client));
-            take(idx, &p, if client.is_some() { By::Screen } else { By::Program }, client);
-            return Some((idx, Why::Chosen(p)));
+            let number = take(idx, &p, if client.is_some() { By::Screen } else { By::Program }, client);
+            return Some(Ask { idx, why: Why::Chosen(p), number });
         }
         if lazy {
             return None;
         }
         if let Some((idx, p)) = first.last.and_then(|p| Some((served(&p)?, p))) {
-            take(idx, &p, By::Start, None);
-            return Some((idx, Why::Last));
+            return Some(Ask { idx, why: Why::Last, number: take(idx, &p, By::Start, None) });
         }
         let idx = self.start_model();
-        self.slot.lock().unwrap().loads.ask(idx, By::Start, None);
-        Some((idx, Why::Start))
+        let number = self.slot.lock().unwrap().loads.ask_at_start(idx, By::Start, None);
+        Some(Ask { idx, why: Why::Start, number })
     }
 
     /// The first model that can be served (`launch_checks` leaves one).
@@ -120,47 +138,74 @@ impl AppState {
         (0..self.models.len()).find(|&i| self.refusal(i).is_none()).unwrap_or(0)
     }
 
-    /// The model to load after the remembered one, `failed`, did not load, noted as asked for. `None` when that load
-    /// was ended for something else (a park, another pick, a stop of the server) or when something else wants the card.
+    /// What follows after the remembered model, `failed`, did not load.
     // TODO(rusty-bends-overhaul): the start takes the card a second time only after a load that failed by itself,
     // and only while nobody parked it, picked a model or waits for one.
-    pub(super) fn ask_after_failure(&self, failed: usize) -> Option<usize> {
+    pub(super) fn after_failure(&self, failed: usize) -> After {
         let start = self.start_model();
         let mut s = self.slot.lock().unwrap();
-        let failed_by_itself = matches!(s.lifecycle, Lifecycle::Failed(_))
-            && s.resident_idx == Some(failed)
-            && s.teardown_failed.is_none()
-            && !self.turn.load_stop.lock().unwrap().asked()
-            && !crate::signals::term_requested();
-        let wanted = s.admin_parked
+        // (a request that waited for the model may try it once more)
+        let again = matches!(s.lifecycle, Lifecycle::Loading(cur) if cur == failed);
+        if start == failed
+            || s.resident_idx != Some(failed)
+            || !(again || matches!(s.lifecycle, Lifecycle::Failed(_)))
+            || s.admin_parked
+            || s.teardown_failed.is_some()
+            || self.turn.load_stop.lock().unwrap().asked()
+            || crate::signals::term_requested()
+        {
+            return After::Nothing;
+        }
+        if again
             || s.switching_for.is_some()
             || s.loads.is_asked()
             || s.waiting.iter().any(|&n| n > 0)
             || self.turn.blockers.load(Ordering::SeqCst) > 0
-            || self.turn.switches.load(Ordering::SeqCst) > 0;
-        (start != failed && failed_by_itself && !wanted).then(|| {
-            s.loads.ask(start, By::Start, None);
-            start
-        })
+            || self.turn.switches.load(Ordering::SeqCst) > 0
+        {
+            return After::Wait;
+        }
+        After::Load(start, s.loads.ask_at_start(start, By::Start, None))
+    }
+
+    /// Runs a load of the start. It gives way to a pick, a park or an unload that comes before it has the card, and
+    /// the first model after `failed` also to any other load.
+    // TODO(rusty-bends-overhaul): a load of the start never drops an engine that somebody asked for after it.
+    pub(super) fn load_at_start(&self, idx: usize, number: u64, failed: Option<usize>) -> bool {
+        let wanted = |s: &EngineSlot| {
+            s.loads.stands(number)
+                && failed.is_none_or(|f| s.resident_idx == Some(f) && matches!(s.lifecycle, Lifecycle::Failed(_)))
+        };
+        let gone = || !wanted(&self.slot.lock().unwrap());
+        let loaded = self.ensure_loaded_while(idx, failed.is_none(), &gone, &|| false, &wanted);
+        let mut s = self.slot.lock().unwrap();
+        if s.loads.stands(number) {
+            if loaded.is_ok() || wanted(&s) {
+                s.loads.answered(idx, &loaded);
+            } else {
+                s.loads.withdraw_start();
+            }
+        }
+        drop(s);
+        loaded.inspect_err(|e| eprintln!("[server] initial model load failed: {e}")).is_ok()
     }
 
     /// Runs the load of [`ask_first_load`](Self::ask_first_load). A remembered model that does not load any more
     /// makes room for the first `--model`.
-    pub(super) fn load_first(&self, idx: usize, why: Why) {
-        let load = |idx, unpark| {
-            let loaded = self.ensure_loaded(idx, unpark);
-            self.slot.lock().unwrap().loads.answered(idx, &loaded);
-            loaded.inspect_err(|e| eprintln!("[server] initial model load failed: {e}")).is_ok()
-        };
-        let loaded = load(idx, true);
-        match why {
+    pub(super) fn load_first(&self, ask: Ask) {
+        let loaded = self.load_at_start(ask.idx, ask.number, None);
+        match ask.why {
             Why::Chosen(p) if loaded => remember(&p),
-            // (a park that comes now stays)
-            Why::Last if !loaded => {
-                if let Some(start) = self.ask_after_failure(idx) {
-                    load(start, false);
+            Why::Last if !loaded => loop {
+                match self.after_failure(ask.idx) {
+                    After::Load(start, number) => {
+                        self.load_at_start(start, number, Some(ask.idx));
+                        break;
+                    }
+                    After::Wait => std::thread::sleep(std::time::Duration::from_millis(100)),
+                    After::Nothing => break,
                 }
-            }
+            },
             _ => {}
         }
     }

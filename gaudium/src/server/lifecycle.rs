@@ -17,6 +17,19 @@ impl AppState {
         wait_cancelled: &dyn Fn() -> bool,
         prepare_cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
+        self.ensure_loaded_while(target_idx, force_unpark, wait_cancelled, prepare_cancelled, &|_| true)
+    }
+
+    /// `wanted`: asked under the slot lock once the card is this load's, before anything on it is touched. It must
+    /// not lock.
+    pub(super) fn ensure_loaded_while(
+        &self,
+        target_idx: usize,
+        force_unpark: bool,
+        wait_cancelled: &dyn Fn() -> bool,
+        prepare_cancelled: &dyn Fn() -> bool,
+        wanted: &dyn Fn(&EngineSlot) -> bool,
+    ) -> Result<(), String> {
         // TODO(rusty-bends-overhaul): a refused model never takes the card or stops another one.
         if let Some(why) = self.refusal(target_idx) {
             return Err(why.into());
@@ -63,7 +76,8 @@ impl AppState {
                 None => load_engine(cfg),
             }
         };
-        self.ensure_loaded_using(target_idx, force_unpark, wait_cancelled, prepare_cancelled, |cfg| {
+        let stopping = &crate::signals::term_requested;
+        self.ensure_loaded_using_with_stop(target_idx, force_unpark, wait_cancelled, prepare_cancelled, stopping, wanted, |cfg| {
             // (inside the load: it reads the checkpoint's description, and every request comes by here)
             // a model that makes its own probes (`--mind-reader auto`) makes them at this load, in
             // the model's own chat form, before the first request can reach it
@@ -114,6 +128,7 @@ impl AppState {
         Ok(cfg)
     }
 
+    #[cfg(test)]
     pub(super) fn ensure_loaded_using(
         &self,
         target_idx: usize,
@@ -128,6 +143,7 @@ impl AppState {
             wait_cancelled,
             prepare_cancelled,
             &crate::signals::term_requested,
+            &|_| true,
             load,
         )
     }
@@ -139,6 +155,7 @@ impl AppState {
         wait_cancelled: &dyn Fn() -> bool,
         prepare_cancelled: &dyn Fn() -> bool,
         prepare_stopping: &dyn Fn() -> bool,
+        wanted: &dyn Fn(&EngineSlot) -> bool,
         load: impl FnOnce(&Qwen3Config) -> Result<Box<dyn GenEngine>, String>,
     ) -> Result<(), String> {
         // a batch request never loads a model or waits for the card: it runs on a resident one
@@ -212,6 +229,9 @@ impl AppState {
             {
                 s.last_activity = Instant::now();
                 return Ok(());
+            }
+            if !wanted(&s) {
+                return Err("the card went to something else meanwhile".into());
             }
             if s.active_requests > 0 {
                 s.switching_for = None;
@@ -620,6 +640,8 @@ impl AppState {
 
     /// Cleanly drains and releases `/dev/accel/accel0`.
     pub(super) fn park(&self, admin_parked: bool, reason: &str) -> Result<(), String> {
+        // (the start does not take the card again behind it)
+        self.held(&self.slot).loads.withdraw_start();
         // a load that runs now would be undone at once: it ends at its next boundary instead
         let stop = self.held(&self.turn.load_stop).claim();
         self.park_when(admin_parked, Some(stop), &|| Some(reason.to_string()))

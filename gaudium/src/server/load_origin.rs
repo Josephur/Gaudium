@@ -1,6 +1,7 @@
 //! Which model load runs, since when, and who asked for it. The engine record carries it as
 //! `load`, so a page can tell a load it started from one that a chat, another page or another
-//! program started. It decides nothing.
+//! program started. Of the
+//! server's own decisions only one looks at it: a load of the start gives way to a later ask.
 use super::jq;
 use std::time::Instant;
 
@@ -52,6 +53,8 @@ struct Load {
     since: Instant,
     active: bool,
     error: String,
+    /// The server's start asked for it.
+    start: bool,
 }
 
 #[derive(Default)]
@@ -60,6 +63,9 @@ pub(super) struct Loads {
     asked: Option<Load>,
     /// The load that runs, or the last one.
     last: Option<Load>,
+    /// Counts what was asked of the card by hand: engine actions, `/models/load`, the start, unloads and parks. A
+    /// load of the start gives way to everything after its own number.
+    asks: u64,
 }
 
 // TODO(rusty-bends-overhaul): at most one load is active, and it is the one of the model the
@@ -67,7 +73,26 @@ pub(super) struct Loads {
 impl Loads {
     pub(super) fn ask(&mut self, model: usize, by: By, client: Option<&str>) {
         let client = client.unwrap_or_default().to_string();
-        self.asked = Some(Load { model, by, client, since: Instant::now(), active: true, error: String::new() });
+        self.asked = Some(Load { model, by, client, since: Instant::now(), active: true, error: String::new(), start: false });
+        self.asks += 1;
+    }
+
+    /// The start asks for `model`. The number is for [`Loads::stands`].
+    pub(super) fn ask_at_start(&mut self, model: usize, by: By, client: Option<&str>) -> u64 {
+        self.ask(model, by, client);
+        self.asked = self.asked.take().map(|a| Load { start: true, ..a });
+        self.asks
+    }
+
+    /// Whether nobody asked for anything else since ask `number`.
+    pub(super) fn stands(&self, number: u64) -> bool {
+        self.asks == number
+    }
+
+    /// The card is to be released: the start does not load any more.
+    pub(super) fn withdraw_start(&mut self) {
+        self.asks += 1;
+        self.asked.take_if(|a| a.start);
     }
 
     /// Whether an engine action or the start waits for its load.
@@ -77,13 +102,17 @@ impl Loads {
 
     /// The load of `model` starts. `admin`: an engine action or `/models/load`, not a request.
     pub(super) fn begin(&mut self, model: usize, admin: bool) -> By {
-        let load = self.asked.take_if(|a| a.model == model).unwrap_or_else(|| Load {
+        let asked = self.asked.take_if(|a| a.model == model);
+        // (`/models/load` notes no ask)
+        self.asks += u64::from(admin && asked.is_none());
+        let load = asked.unwrap_or_else(|| Load {
             model,
             by: if admin { By::Program } else { By::Request },
             client: String::new(),
             since: Instant::now(),
             active: true,
             error: String::new(),
+            start: false,
         });
         let by = load.by;
         self.last = Some(load);

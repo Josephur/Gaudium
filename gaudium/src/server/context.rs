@@ -111,6 +111,10 @@ fn multi_card_pci_hbm(cfg: &ServerConfig) -> Option<u64> {
 /// Runs the checks of a server start for model `id` as `cfg` has it. Gives why the model would be served
 /// without the images it has by default, if so.
 pub(super) fn check(cfg: &ServerConfig, id: &str) -> Result<Option<String>, String> {
+    // (the only model that drafts with these widths may get another drafter)
+    // TODO(rusty-bends-overhaul): a change that the start would refuse for `--draft-k` is refused before the restart.
+    check_draft_k_target(cfg)
+        .map_err(|_| "The server was started with --draft-k, and no other model drafts with it. Keep this model's drafter, or start the server without --draft-k.")?;
     check_on(cfg, id, capacity(cfg)?).map(|c| c.images_left_out)
 }
 

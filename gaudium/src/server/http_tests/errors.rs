@@ -1079,7 +1079,7 @@ mod cases {
         let spec = state.models[0].spec.clone();
         let tier_c = Arc::clone(&tier);
         let err = state
-            .ensure_loaded_using_with_stop(0, false, &|| false, &|| false, &|| true, move |_| {
+            .ensure_loaded_using_with_stop(0, false, &|| false, &|| false, &|| true, &|_| true, move |_| {
                 Ok(Box::new(ScriptedEngine {
                     spec,
                     tok,
