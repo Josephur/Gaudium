@@ -374,19 +374,21 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
     // well-formed settings are read as before
     assert_refused(&["--generate", "--sampling", "0.7:40:0.9:0.05:7:1:0", "--invalid-test-argument"], "unknown argument");
     assert_refused(&["--serve", "--stop-limit", "320", "--stop-limit", "5", "--invalid-test-argument"], "unknown --serve flag");
-    // and a whole line of DFusion's options that is in order passes: the global option takes
-    // effect, and the run ends at what it lacks next
+    // and a whole line of DFusion's options that is in order passes: a server takes the global
+    // option and ends at what it lacks next, a generation refuses that option and ends there without it
     let whole = ["--dfusion-file", "absent", "--dfusion-max-rank", "64", "--dfusion-rank", "48", "--dfusion-sensor", "mW:absent", "--dfusion-power", "30W"];
-    for (mode, rest, by) in [
-        ("--generate", &["--prompt-file", "absent"][..], "GENERATE FAIL: read --prompt-file absent"),
-        ("--serve", &[], "missing --kernels"),
+    let front = ["--check-placement", path];
+    for (front, mode, rest, by) in [
+        (&front[..], "--serve", &[][..], "missing --kernels"),
+        (&front, "--generate", &["--prompt-file", "absent"], "FAIL: Direct requires --generate first"),
+        (&[], "--generate", &["--prompt-file", "absent"], "GENERATE FAIL: read --prompt-file absent"),
     ] {
-        let args = [&["--check-placement", path, mode][..], &whole[..], rest].concat();
+        let args = [front, &[mode], &whole[..], rest].concat();
         let result = output(&args);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success() && stderr.contains(by), "{args:?}: {:?} {stderr}", result.status);
-        assert!(!stderr.contains("DFusion") && dir.is_dir(), "{args:?}: {stderr}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!stderr.contains("DFusion") && dir.is_dir() == (mode == "--serve"), "{args:?}: {stderr}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -421,8 +423,8 @@ fn the_direct_guard_reads_options_and_never_their_values() {
         assert!(stderr.starts_with("FAIL: Direct ") && stderr.contains("without global runtime options"), "{args:?}: {stderr}");
         assert!(!dir.exists(), "{args:?} created {path}");
     }
-    // and the value of an option names no Direct engine: the global option takes effect
-    let args = ["--check-placement", path, "--generate", "--system", "--q4-direct", "--prompt-file", "absent"];
+    // and the value of an option names no Direct engine: the global option of an offline build takes effect
+    let args = ["--check-placement", path, "--generate", "--build-cache", "--system", "--q4-direct", "--prompt-file", "absent"];
     let result = output(&args);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.code() == Some(1) && stderr.contains("read --prompt-file"), "{stderr}");

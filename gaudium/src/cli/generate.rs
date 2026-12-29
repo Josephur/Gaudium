@@ -684,7 +684,10 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
     let q4_profile = direct_nic.is_some();
     let stock_profile = stock_nic.is_some() || q3_nic.is_some();
     direct.check_front(turn.front(), q4_profile, stock_profile);
-    turn.begin()?;
+    if !build_cache {
+        direct.check_inferred_front(turn.front());
+    }
+    turn.begin_as(!build_cache)?;
 
     let prompt = prompt.map(Text::read).transpose()?;
     let prompt_ids_raw = prompt_ids_raw.map(Text::read).transpose()?;
