@@ -153,7 +153,7 @@ make -C kernels -j"$(nproc)"
 
 # Engine: checks every Bend law (needs Lean with BEND_VERDICT=require), then builds
 cd gaudium
-BEND_VERDICT=require cargo build --release
+BEND_VERDICT=require cargo build --release --features release
 cargo test
 
 # Web UI tests

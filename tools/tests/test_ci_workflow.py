@@ -176,6 +176,12 @@ class WorkflowTests(unittest.TestCase):
                 skipped = trusted if event == "fork pull request" else [notice]
                 self.assertEqual(run_steps(job, github), [n for n in names if n not in skipped])
 
+    def test_the_release_and_its_warnings_check_take_the_release_features(self):
+        """Only gaudium/Cargo.toml lists them. tools/rattle/native reads the same list."""
+        command, _ = self.step("build", "Release binary")["run"].splitlines()
+        self.assertRegex(command, r" cargo build --release --locked --features release$")
+        self.assertRegex(self.step("warnings", "Optional features")["run"], r" --features release,")
+
     def test_the_archive_goes_through_the_artifact_store(self):
         steps = self.jobs["build"]["steps"]
         upload, empty, download, verify, libraries = steps[-5:]

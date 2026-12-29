@@ -118,7 +118,7 @@ Host tests require OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3` and the `openssl` 
 tools/hygiene.sh
 ```
 
-The compiler must print no warning. CI checks every target with `RUSTFLAGS=-Dwarnings`, by default and with the features `q4-direct-single`, `q4-direct-t64-trim`, `rapid-family` and `rapid-stage`. CI does not cover OpenRattle. When changing code in the mixed build, run `tools/rattle/cargo check --locked --all-targets --features rattle-trial` and the affected tests with the same wrapper and feature. For changes to proved code or contracts under `gaudium/rattle/rt/`, also set `RATTLE_PROOFS` to a writable Bazel output directory and run `tools/rattle/prove`. Delete code that nothing uses, and mark a helper only tests use `#[cfg(test)]`.
+The compiler must print no warning. CI checks every target with `RUSTFLAGS=-Dwarnings`, by default and with the features `release` (the list a release is built with), `rapid-family` and `rapid-stage`. CI does not cover OpenRattle. When changing code in the mixed build, run `tools/rattle/cargo check --locked --all-targets --features rattle-trial` and the affected tests with the same wrapper and feature. For changes to proved code or contracts under `gaudium/rattle/rt/`, also set `RATTLE_PROOFS` to a writable Bazel output directory and run `tools/rattle/prove`. Delete code that nothing uses, and mark a helper only tests use `#[cfg(test)]`.
 
 Rapid's NemoChonk runner is engine code behind the feature `rapid-stage`. Keep each of its entry points in the engine under that feature and beside the served code, never in place of it, so that a build without the feature stays the same. CI runs Rapid's tests. Run `python3 -B -m unittest tools/tests/test_rapid.py` when you change the tool.
 
