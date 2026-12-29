@@ -98,7 +98,6 @@ pub(crate) mod direct_steer;
 mod direct_spare;
 pub(crate) mod direct_beside;
 pub(crate) mod direct_hbm;
-pub use direct_hbm::check_standalone_placement;
 pub(crate) mod direct_plans;
 pub(crate) mod direct_trace;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -149,6 +148,10 @@ pub mod w4;
 pub(crate) mod teacher_force;
 pub mod option_support;
 pub mod direct_target;
+pub mod direct_open;
+pub use direct_open::{
+    DirectLoad, DirectOpened, DirectPlan, DirectSpecializations, PreparedDirect,
+};
 
 /// The decode recipes an engine compiles on first use.
 #[derive(Debug)]
@@ -1205,7 +1208,7 @@ pub fn model_spec(model: &std::path::Path) -> Result<ModelSpec, String> {
         .map_err(|e| format!("load config.json: {e}"))
 }
 
-fn check_bucket_target(cfg: &EngineConfig, spec: &ModelSpec) -> Result<(), String> {
+pub(crate) fn check_bucket_target(cfg: &EngineConfig, spec: &ModelSpec) -> Result<(), String> {
     if crate::mme::start::started().is_some_and(|s| s.buckets_requested)
         && !mme_moe::bucket_target_allowed(spec, cfg.mixed_bucket_server)
     {
@@ -1215,7 +1218,7 @@ fn check_bucket_target(cfg: &EngineConfig, spec: &ModelSpec) -> Result<(), Strin
 }
 
 /// Refuses `--rope-scaling yarn` for a model whose engine has no extended positions.
-fn check_rope_scaling(cfg: &EngineConfig, spec: &ModelSpec) -> Result<(), String> {
+pub(crate) fn check_rope_scaling(cfg: &EngineConfig, spec: &ModelSpec) -> Result<(), String> {
     match spec.family {
         ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe
             if !(spec.is_embedding || cfg.embed_mode) => Ok(()),
@@ -1223,90 +1226,15 @@ fn check_rope_scaling(cfg: &EngineConfig, spec: &ModelSpec) -> Result<(), String
     }
 }
 
-/// Loads the engine matching the model family declared in `<model_dir>/config.json` or GGUF metadata.
+/// Loads the standalone Direct-SCAL engine matching the checkpoint in `cfg.model_dir`, using
+/// `GAUDIUM_H6` for the H6 coefficient table.
+///
+/// Shares target selection, H6 and deployment validation, option support, first-load scale
+/// calibration, edited-weight view lifetime, and family dispatch with the standalone CLI modes via
+/// [`DirectLoad`]. For an explicit H6 path, NIC profile, or family specializations, call
+/// [`DirectLoad::open`] directly.
 pub fn load_engine(cfg: &EngineConfig) -> Result<Box<dyn GenEngine>, String> {
-    use crate::core::kv_cache::check_engine_setting_taken;
-    let spec = model_spec(&cfg.model_dir)?;
-    if cfg.weight_patch.is_some() || !cfg.live_patches.is_empty() {
-        crate::weight_patch::validate_model(&cfg.model_dir, &spec)?;
-        if cfg.fp8_calibrate {
-            return Err("--weight-patch cannot be used for calibration".into());
-        }
-    }
-    if cfg.ple_tier.is_some()
-        && spec
-            .qwen4
-            .as_ref()
-            .is_none_or(|q| q.ple_layer_ids.is_empty())
-    {
-        return Err("--ple-tier requires a Qwen4 model with per-layer embeddings".into());
-    }
-    if (std::env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some()
-        || std::env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
-        && spec.family != ModelFamily::Qwen4Moe
-    {
-        return Err("Direct capture requires Qwen4-35B-A3B".into());
-    }
-    check_bucket_target(cfg, &spec)?;
-    if spec.is_embedding || cfg.embed_mode {
-        if spec.family != ModelFamily::Qwen3 {
-            return Err(format!(
-                "embedding engine supports Qwen3 / Qwen3-VL dense models only, got {:?}",
-                spec.family
-            ));
-        }
-        check_rope_scaling(cfg, &spec)?;
-        return Ok(Box::new(embed::Qwen3EmbedEngine::load(cfg)?));
-    }
-    if cfg.embed_pooling.is_some() {
-        return Err("--pooling requires an embedding model (or --embeddings)".into());
-    }
-    // an option this model's engine cannot honour is refused (one model) or reported off (a
-    // server of several), never dropped silently
-    option_support::check_load(cfg, spec.family)?;
-    check_rope_scaling(cfg, &spec)?;
-    if crate::gguf::looks_like_gguf(&cfg.model_dir) {
-        let g = crate::gguf::Gguf::open(&cfg.model_dir).map_err(|e| format!("open GGUF: {e}"))?;
-        if inkling2::gguf_source::is_family(&g) {
-            drop(g);
-            check_engine_setting_taken(true, false, cfg.kv_dtype, "Inkling 2")?;
-            return Ok(Box::new(inkling2::Inkling2Engine::load(cfg)?));
-        }
-        if crate::gguf::qwen35::is_family(&g) || crate::gguf::qwen3::is_family(&g) {
-            drop(g);
-            return Ok(Box::new(qwen3::Qwen3Engine::load(cfg)?));
-        }
-        return Err(format!(
-            "no live Gaudi 2 engine loads a GGUF file of architecture '{}' yet",
-            g.arch()
-        ));
-    }
-    match spec.family {
-        // (a Qwen3 MoE checkpoint reaches the Qwen engine, which refuses a shape it has no
-        // kernels for with the shape it got)
-        ModelFamily::Qwen3
-        | ModelFamily::Qwen3Moe
-        | ModelFamily::Qwen35Dense
-        | ModelFamily::Qwen35Moe => Ok(Box::new(qwen3::Qwen3Engine::load(cfg)?)),
-        ModelFamily::Qwen4Moe => {
-            check_engine_setting_taken(false, false, cfg.kv_dtype, "Qwen4-MoE")?;
-            Ok(Box::new(qwen4::Qwen4Engine::load(cfg)?))
-        }
-        // [kv8] these engines' graphs have no FP8 attention
-        // (these engines have no step taps: a feature asked for is off for them on a server of
-        // several models, and says so; otherwise the load is refused, never served silently without it)
-        ModelFamily::Gemma4 => {
-            check_engine_setting_taken(false, false, cfg.kv_dtype, "Gemma 4")?;
-            Ok(Box::new(gemma4::Gemma4Engine::load(cfg)?))
-        }
-        ModelFamily::Inkling2 => {
-            check_engine_setting_taken(true, false, cfg.kv_dtype, "Inkling 2")?;
-            Ok(Box::new(inkling2::Inkling2Engine::load(cfg)?))
-        }
-        other => Err(format!(
-            "no live Gaudi 2 engine is wired up for model family {other:?} yet"
-        )),
-    }
+    DirectLoad::default().open(cfg)
 }
 
 /// Engines that read every emitted token's logits row out for per-token log-probabilities

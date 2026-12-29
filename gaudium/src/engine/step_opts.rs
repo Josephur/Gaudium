@@ -14,6 +14,17 @@ use crate::synapse::profiler::ProfileWindow;
 /// the lowest token ids (BPE merge order, most frequent first) plus the control-token block.
 pub const DEFAULT_DRAFT_VOCAB: u64 = 98_304;
 
+/// Drafter environment variables read by [`StepOpts::from_env`]. Stripped when spawning a
+/// target-only BF16 calibration child so parent drafter settings never leak into `--fp8-calibrate`.
+pub(crate) const DRAFTER_ENV_VARS: &[&str] = &[
+    "GAUDIUM_DRAFT_FP8",
+    "GAUDIUM_DRAFT_HEAD_FP8",
+    "GAUDIUM_DRAFT_FP8_ACT",
+    "GAUDIUM_DRAFT_VOCAB",
+    "GAUDIUM_DRAFT_RING",
+    "GAUDIUM_MTP_GATE",
+];
+
 /// How a speculative step carries the Gated DeltaNet recurrent state across its verify rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GdnVerify {
@@ -283,6 +294,96 @@ impl StepOpts {
         rows
     }
 
+    /// Clears drafter fields populated from ambient environment variables for target-only
+    /// `--fp8-calibrate` runs that load no drafter.
+    pub fn clear_drafter_env(&mut self) {
+        self.draft_vocab = None;
+        self.draft_fp8 = None;
+        self.draft_head_fp8 = None;
+        self.draft_fp8_act = None;
+        self.draft_fp8_calibrate = None;
+        self.draft_ring = None;
+        self.mtp_gate = false;
+    }
+
+    /// Lists every SynapseAI-only drafter steering or decode-step flag set in `self` (excluding
+    /// defaults and explicit `--draft-lookup 0` opt-out). Destructures `Self` exhaustively so any
+    /// new `StepOpts` field must be classified for Direct.
+    // TODO(rusty-bends-overhaul): every non-default StepOpts field is either honoured by the
+    // selected Direct engine (and forwarded to any worker) or reported here for upfront refusal.
+    pub(crate) fn direct_unsupported_flags(&self) -> Vec<&'static str> {
+        let Self {
+            // Checked by `option_support::LoadOption` across all Direct engines:
+            profile: _,
+            draft_vocab: _,
+            draft_ring: _,
+            mtp_gate: _,
+            // Checked by each Direct family's precision / activation-table / calibration admission:
+            draft_fp8: _,
+            draft_head_fp8: _,
+            draft_fp8_act: _,
+            draft_fp8_calibrate: _,
+            // SynapseAI-only drafter steering & experiment fields:
+            draft_block,
+            draft_gate,
+            draft_gate_min,
+            draft_gate_cut,
+            draft_gate_width,
+            draft_gate_fresh,
+            draft_full_rows,
+            draft_share_scratch,
+            draft_lookup,
+            draft_lookup_match,
+            draft_lookup_branch,
+            draft_lookup_branch_min,
+            draft_lookup_branch_rows,
+            draft_lookup_branch_low,
+            draft_lookup_check,
+            // SynapseAI-only DeltaNet verify & K=0 decode-loop fields:
+            gdn_verify,
+            gdn_verify_asked,
+            gdn_fast_rows,
+            k0_pipeline,
+            k0_hold,
+        } = self;
+
+        [
+            (draft_block.is_some(), "--draft-block"),
+            (draft_gate.is_some(), "--draft-gate"),
+            (draft_gate_min.is_some(), "--draft-gate-min"),
+            (draft_gate_cut.is_some(), "--draft-gate-cut"),
+            (draft_gate_width.is_some(), "--draft-gate-width"),
+            (draft_gate_fresh.is_some(), "--draft-gate-fresh"),
+            (draft_full_rows.is_some(), "--draft-full-rows"),
+            (draft_share_scratch.is_some(), "--draft-share-scratch"),
+            (draft_lookup.is_some_and(|n| n > 0), "--draft-lookup"),
+            (draft_lookup_match.is_some(), "--draft-lookup-match"),
+            (draft_lookup_branch.is_some(), "--draft-lookup-branch"),
+            (draft_lookup_branch_min.is_some(), "--draft-lookup-branch-min"),
+            (draft_lookup_branch_rows.is_some(), "--draft-lookup-branch-rows"),
+            (draft_lookup_branch_low.is_some(), "--draft-lookup-branch-low"),
+            (*draft_lookup_check, "--draft-lookup-check"),
+            (*gdn_verify_asked || *gdn_verify != GdnVerify::default(), "--gdn-verify"),
+            (gdn_fast_rows.is_some(), "--gdn-fast-rows"),
+            (!*k0_pipeline, "--k0-pipeline"),
+            (*k0_hold != DEFAULT_K0_HOLD, "--k0-hold"),
+        ]
+        .into_iter()
+        .filter_map(|(asked, flag)| asked.then_some(flag))
+        .collect()
+    }
+
+    /// Refuses SynapseAI-only drafter steering and decode-step flags that Direct engines do not
+    /// implement, without rejecting defaults (including explicit `--draft-lookup 0` opt-out).
+    pub(crate) fn check_direct_step_flags(&self, engine: &str) -> Result<(), String> {
+        if let Some(flag) = self.direct_unsupported_flags().into_iter().next() {
+            return Err(format!(
+                "{engine} does not support {flag} (SynapseAI-only decode/drafter steering option)"
+            ));
+        }
+        Ok(())
+    }
+
     /// Defaults, with the environment's overrides: `GAUDIUM_DRAFT_VOCAB` (rows, 0 = full),
     /// `GAUDIUM_DRAFT_FP8` (0 / 1), `GAUDIUM_DRAFT_FP8_ACT` (table path), `GAUDIUM_DRAFT_RING`
     /// (0 / 1), `GAUDIUM_GDN_VERIFY` (`checkpoint` / `replay` / `mme`), `GAUDIUM_GDN_FAST_ROWS`
@@ -460,5 +561,62 @@ mod tests {
         }
         assert_eq!(GdnVerify::parse("fast"), None);
         assert_eq!(GdnVerify::default(), GdnVerify::Checkpoint);
+    }
+
+    #[test]
+    fn direct_step_flags_accept_defaults_and_reject_every_synapse_only_option() {
+        use crate::verified::LookupMode;
+        assert!(StepOpts::default().check_direct_step_flags("Direct Qwen3").is_ok());
+
+        // Explicit `--draft-lookup 0` opt-out stays accepted.
+        let opt_out = StepOpts {
+            draft_lookup: Some(0),
+            ..Default::default()
+        };
+        assert!(opt_out.check_direct_step_flags("Direct Qwen3").is_ok());
+
+        let cases: [(&str, fn(&mut StepOpts)); 22] = [
+            ("--draft-block", |s| s.draft_block = Some(8)),
+            ("--draft-gate", |s| s.draft_gate = Some(0.5)),
+            ("--draft-gate-min", |s| s.draft_gate_min = Some(2)),
+            ("--draft-gate-cut", |s| s.draft_gate_cut = Some(0.6)),
+            ("--draft-gate-width", |s| s.draft_gate_width = Some(false)),
+            ("--draft-gate-fresh", |s| s.draft_gate_fresh = Some(true)),
+            ("--draft-full-rows", |s| s.draft_full_rows = Some(8)),
+            ("--draft-share-scratch", |s| s.draft_share_scratch = Some(true)),
+            ("--draft-lookup", |s| s.draft_lookup = Some(4)),
+            ("--draft-lookup-match", |s| s.draft_lookup_match = Some(8)),
+            ("--draft-lookup-branch", |s| s.draft_lookup_branch = Some(LookupMode::LookCut)),
+            ("--draft-lookup-branch-min", |s| s.draft_lookup_branch_min = Some(8)),
+            ("--draft-lookup-branch-rows", |s| s.draft_lookup_branch_rows = Some(4)),
+            ("--draft-lookup-branch-low", |s| s.draft_lookup_branch_low = Some(4)),
+            ("--draft-lookup-check", |s| s.draft_lookup_check = true),
+            ("--gdn-verify", |s| {
+                s.gdn_verify = GdnVerify::Mme;
+                s.gdn_verify_asked = true;
+            }),
+            // Public Rust callers setting the enum directly without `gdn_verify_asked`:
+            ("--gdn-verify", |s| {
+                s.gdn_verify = GdnVerify::Mme;
+                assert!(!s.gdn_verify_asked);
+            }),
+            ("--gdn-verify", |s| {
+                s.gdn_verify = GdnVerify::Replay;
+                assert!(!s.gdn_verify_asked);
+            }),
+            ("--gdn-verify", |s| {
+                s.gdn_verify = GdnVerify::Checkpoint;
+                s.gdn_verify_asked = true;
+            }),
+            ("--gdn-fast-rows", |s| s.gdn_fast_rows = Some(true)),
+            ("--k0-pipeline", |s| s.k0_pipeline = false),
+            ("--k0-hold", |s| s.k0_hold = 16),
+        ];
+        for (flag, mutate) in cases {
+            let mut s = StepOpts::default();
+            mutate(&mut s);
+            let err = s.check_direct_step_flags("Direct Qwen3").unwrap_err();
+            assert!(err.contains(flag), "missing {flag:?}: {err}");
+        }
     }
 }

@@ -25,7 +25,7 @@ mod verify;
 pub mod worker;
 
 #[allow(unused_imports)]
-pub(crate) use engine::{drafter_fp8, formats_of, serving_lanes};
+pub(crate) use engine::{admit_load, drafter_fp8, formats_of, serving_lanes, with_assistant};
 #[allow(unused_imports)]
 pub use engine::{descriptor, load, load_spec, serving_bytes, serving_bytes_for};
 pub use verify::verify_stage3_and_4;
