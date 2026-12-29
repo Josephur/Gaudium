@@ -429,7 +429,7 @@ pub(crate) fn nodes(l: &Lowered, spans: &[Span], edges: &[Vec<usize>], p: &Progr
 mod tests {
     use super::*;
     use crate::engine::inkling2::direct::lower::{Buffer, Matrix, Operand};
-    use crate::synapse::ffi::SynDataType;
+    use crate::graph::DataType as SynDataType;
     use g2cf_exec::arena::Arena;
 
     fn operand(buffer: usize, bytes: u64) -> Operand {

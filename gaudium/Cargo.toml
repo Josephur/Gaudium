@@ -11,6 +11,10 @@ edition = "2021"
 description = "Intel Gaudi 2 inference engine built with RustyBends v1 (Verified Core, Rust Shell)"
 license = "MIT"
 
+# Only OpenRattle enables the native prompt store assembly and planner proof contracts.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattle-native", "proved-bounds"))'] }
+
 [features]
 rapid-family = []
 # The NemoChonk runner of `tools/rapid` and its entry points in the engine. Only the Rapid
@@ -75,8 +79,3 @@ required-features = ["rapid-family"]
 name = "rapid-stage"
 path = "src/bin/rapid-stage.rs"
 required-features = ["rapid-stage"]
-
-# `proved-bounds` is no feature of Cargo: only OpenRattle's build of the Direct planner sets it, for
-# the one file of contracts that Rust cannot read.
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("proved-bounds"))'] }
