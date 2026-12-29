@@ -150,7 +150,8 @@ impl Command {
         Ok(env)
     }
 
-    /// The owner retains the descriptor for the duration of the launch.
+    /// Pass this descriptor on the next launch attempt only. Reusing the
+    /// command, even after an error, cannot reuse a recycled descriptor.
     ///
     /// # Safety
     /// The descriptor must name the same shared object until spawn returns.
@@ -167,7 +168,10 @@ impl Command {
         self.start(false)
     }
 
-    fn start(&self, capture: bool) -> io::Result<Child> {
+    fn start(&mut self, capture: bool) -> io::Result<Child> {
+        // Discard borrowed descriptor numbers on every exit, including failures
+        // while encoding arguments or preparing the child's pipes.
+        let pass = std::mem::take(&mut self.pass);
         let mut args = Vec::new();
         if let Some(parent) = self.queue_parent {
             args.push(CString::new(WAITER).unwrap());
@@ -206,12 +210,7 @@ impl Command {
                 }
             };
         }
-        let name = if self.queue_parent.is_some() {
-            c"/proc/self/exe"
-        } else {
-            args[0].as_c_str()
-        };
-        let pid = linux::start(name, &args, &env, &fds, &self.pass)?;
+        let pid = linux::start(&args, &env, &fds, &pass, self.queue_parent.is_some())?;
         drop(input);
         drop(writers);
         let [stdout, stderr] = output;

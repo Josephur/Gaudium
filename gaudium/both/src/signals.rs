@@ -166,7 +166,7 @@ impl Drop for LoadStopClaim {
 /// that the signal would end it without the clean way out its handler leads to.
 // TODO(rusty-bends-overhaul): only an unreaped child of this process is ever signalled.
 #[allow(unsafe_code)]
-pub fn stop_child(child: &std::process::Child) -> bool {
+pub fn stop_child(child: &crate::process::Child) -> bool {
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }

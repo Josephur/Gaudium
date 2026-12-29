@@ -1,7 +1,8 @@
 //! The Linux x86-64 libc boundary. posix_spawn returns errors directly, while
 //! kill, waitpid and the signal-set functions use libc's thread-local errno.
 use super::bad_input;
-use std::ffi::{c_char, CStr, CString};
+use crate::c_error::last as errno;
+use std::ffi::{c_char, CString};
 use std::io;
 use std::ptr;
 
@@ -11,7 +12,6 @@ use std::ptr;
 struct Storage([u64; 64]);
 
 unsafe extern "C" {
-    fn __errno_location() -> *mut i32;
     fn posix_spawn_file_actions_init(p: *mut Storage) -> i32;
     fn posix_spawn_file_actions_destroy(p: *mut Storage) -> i32;
     fn posix_spawn_file_actions_adddup2(p: *mut Storage, from: i32, to: i32) -> i32;
@@ -29,7 +29,7 @@ unsafe extern "C" {
     fn posix_spawnattr_setflags(p: *mut Storage, flags: i16) -> i32;
     fn sigemptyset(set: *mut Storage) -> i32;
     fn sigaddset(set: *mut Storage, sig: i32) -> i32;
-    fn posix_spawnp(
+    fn posix_spawn(
         pid: *mut i32,
         name: *const c_char,
         actions: *const Storage,
@@ -39,11 +39,6 @@ unsafe extern "C" {
     ) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn waitpid(pid: i32, word: *mut i32, flags: i32) -> i32;
-}
-
-fn errno() -> io::Error {
-    // SAFETY: always points at this thread's C library errno slot.
-    io::Error::from_raw_os_error(unsafe { *__errno_location() })
 }
 
 fn check(code: i32) -> io::Result<()> {
@@ -81,15 +76,16 @@ fn pointers(words: &[CString]) -> Vec<*const c_char> {
 }
 
 pub(super) fn start(
-    name: &CStr,
     args: &[CString],
     vars: &[CString],
     stdio: &[i32; 3],
     pass: &[i32],
+    waiter: bool,
 ) -> io::Result<i32> {
     const SETSIGDEF: i16 = 4;
     const SETSIGMASK: i16 = 8;
     const SIGPIPE: i32 = 13;
+    const SIGTERM: i32 = 15;
     if args.is_empty() {
         return Err(bad_input());
     }
@@ -111,6 +107,11 @@ pub(super) fn start(
         }
         check(posix_spawnattr_setsigmask(&mut attr.0, &signals))?;
         if sigaddset(&mut signals, SIGPIPE) != 0 {
+            return Err(errno());
+        }
+        // An ignored disposition survives exec. Never allow the parent's
+        // SIGTERM policy to defeat the queue waiter's parent-death signal.
+        if waiter && sigaddset(&mut signals, SIGTERM) != 0 {
             return Err(errno());
         }
         check(posix_spawnattr_setsigdefault(&mut attr.0, &signals))?;
@@ -142,14 +143,57 @@ pub(super) fn start(
             // in this child. No parent descriptor ever becomes inheritable.
             check(posix_spawn_file_actions_adddup2(&mut actions.0, fd, fd))?;
         }
-        check(posix_spawnp(
-            &mut pid,
-            name.as_ptr(),
-            &actions.0,
-            &attr.0,
-            argv.as_ptr(),
-            env.as_ptr(),
-        ))?;
+        // posix_spawnp uses the calling process's PATH, even with a
+        // different envp. Search the environment actually given to the child.
+        // Try to spawn directly without a racy access() pre-check.
+        let mut spawn = |path| {
+            posix_spawn(
+                &mut pid,
+                path,
+                &actions.0,
+                &attr.0,
+                argv.as_ptr(),
+                env.as_ptr(),
+            )
+        };
+        if waiter {
+            check(spawn(c"/proc/self/exe".as_ptr()))?;
+        } else {
+            let file = args[0].as_bytes();
+            if file.is_empty() || file.contains(&b'/') {
+                check(spawn(args[0].as_ptr()))?;
+            } else {
+                let path = vars
+                    .iter()
+                    .find_map(|v| v.as_bytes().strip_prefix(b"PATH="))
+                    .unwrap_or(b"/bin:/usr/bin");
+                let mut result = 2; // ENOENT
+                for dir in path.split(|&b| b == b':') {
+                    let mut target = dir.to_vec();
+                    if !dir.is_empty() {
+                        target.push(b'/');
+                    }
+                    target.extend_from_slice(file);
+                    let candidate = CString::new(target).map_err(|_| bad_input())?;
+                    match spawn(candidate.as_ptr()) {
+                        0 => {
+                            result = 0;
+                            break;
+                        }
+                        e @ (2 | 20) => {
+                            // Preserve ENOTDIR or ENOENT from the final attempt
+                            // unless an earlier candidate denied access.
+                            if result != 13 {
+                                result = e;
+                            }
+                        }
+                        13 => result = 13, // remember EACCES if no later match
+                        error => return Err(io::Error::from_raw_os_error(error)),
+                    }
+                }
+                check(result)?;
+            }
+        }
     }
     if pid <= 0 {
         return Err(bad_input());

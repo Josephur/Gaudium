@@ -7,6 +7,8 @@ pub mod both;
 #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
 pub mod panic_guard;
 pub mod signals;
+#[cfg(target_os = "linux")]
+pub mod c_error;
 
 /// Subprocesses below the engine and decoder. Cargo keeps its OS backend.
 #[cfg(not(feature = "openrattle-native"))]

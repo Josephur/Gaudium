@@ -65,6 +65,23 @@ fn process_contract() {
     assert!(output.stdout.is_empty());
     assert_eq!(output.stderr.as_slice(), b"grant\n");
 
+    // Search uses the child's path, never a similarly named host program.
+    assert_eq!(
+        Command::new("true")
+            .env("PATH", "/dev/null")
+            .status()
+            .err()
+            .unwrap()
+            .raw_os_error(),
+        Some(20)
+    );
+    assert!(Command::new("true")
+        .env_clear()
+        .env("PATH", "/dev/null:/bin")
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("true").env_clear().status().unwrap().success());
     let mut sleeper = Command::new("/bin/sleep").arg("30").spawn().unwrap();
     sleeper.kill().unwrap();
     assert_eq!(sleeper.wait().unwrap().code(), None);
@@ -78,7 +95,18 @@ fn process_contract() {
 fn main() {
     gaudium_both::process::run_queue_waiter();
     let arg = std::env::args().nth(1);
+    if arg.as_deref() == Some("fixture-path") {
+        assert!(Command::new("true")
+            .env("PATH", "/bin")
+            .status()
+            .unwrap()
+            .success());
+        return;
+    }
     if arg.as_deref() == Some("fixture-parent") {
+        // An inherited ignored SIGTERM must not outlive the queue owner.
+        const SIG_IGN: usize = 1;
+        assert_ne!(unsafe { signal(15, SIG_IGN) }, usize::MAX);
         let mut waiter = Command::new("/proc/self/exe");
         waiter.queue_waiter();
         let _ = waiter.args(["lock", "fixture-sleeper"]).status().unwrap();
@@ -92,6 +120,12 @@ fn main() {
         std::process::exit(93);
     }
     process_contract();
+    assert!(Command::new("/proc/self/exe")
+        .arg("fixture-path")
+        .env("PATH", "/dev/null")
+        .status()
+        .unwrap()
+        .success());
     parent_death();
     let overflow = Command::new("/usr/bin/head")
         .args(["-c", "16777217", "/dev/zero"])
@@ -115,6 +149,15 @@ fn main() {
     // SAFETY: file stays live through the launch.
     unsafe { one.inherit_fd(fd) };
     assert!(one.status().unwrap().success());
+    // A second launch without an explicit grant must not inherit the file.
+    assert!(!one.status().unwrap().success());
+    let mut retry = check();
+    // SAFETY: the file remains open until after both attempts.
+    unsafe { retry.inherit_fd(fd) };
+    retry.env("VALUE", "invalid\0value");
+    assert!(retry.spawn().is_err());
+    retry.env_remove("VALUE");
+    assert!(!retry.status().unwrap().success());
     assert!(!check().status().unwrap().success());
     drop(file);
 
@@ -134,6 +177,7 @@ fn main() {
 #[cfg(not(test))]
 unsafe extern "C" {
     fn prctl(option: i32, ...) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
 }
 
