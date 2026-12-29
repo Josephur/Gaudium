@@ -58,6 +58,17 @@ The same child socket, environment, two-pipe capture, error and reaping tests ru
 
 Captured helper output is limited to 16 MiB per stream in the native backend. A read failure or overflow stops and reaps the child. Worker sockets and redirected files do not use these capture buffers. The host link and process operations are outside the proof scope.
 
+## Isolated video decoder checks
+
+Run `cargo test --locked -p gaudium-video --features test-support --test decoder_process` from `gaudium/`. To run the same checks with native OpenRattle, use the repository root.
+
+```sh
+decoder_check=$(tools/rattle/native decoder-check)
+"$decoder_check"
+```
+
+The decoder runs in a child with a fixed data limit plus its frame budget. OpenRattle counts its generic code tables against this limit at startup. The decoder check reserves 16 MiB for those tables and leaves the sandbox limits intact. It exercises valid and damaged video, cancellation, descriptor isolation and termination on excess memory use. The test-only child commands are confined to this contract. The native link is unproved.
+
 ## Rapid experiment commands
 
 See [Rapid](rapid.md) for examples, safety checks and results. Use `tools/rapid COMMAND --help` for details. `plan` is offline. Only `run` without `--prepare-only` requests a grant.

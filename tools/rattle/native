@@ -20,6 +20,14 @@ ENGINE = Path(__file__).resolve().parents[2] / "gaudium"
 SNAPSHOT = ("gaudium_snapshot", "snapshot/src/openrattle.rs")
 FILES = ("gaudium_files", "files/src/lib.rs")
 BOTH = ("gaudium_both", "both/src/lib.rs")
+MEDIA = [
+    SNAPSHOT,
+    FILES,
+    BOTH,
+    ("gaudium_base", "base/src/openrattle_media.rs"),
+    ("gaudium_pictures", "pictures/src/lib.rs"),
+]
+DECODER_CHECK = "gaudium_decoder_check"
 PROGRAMS = {
     "process-check": [BOTH, ("gaudium_process_check", "both/tests/process_contract.rs")],
     "checkpoint": [
@@ -29,13 +37,11 @@ PROGRAMS = {
         ("gaudium_tokens", "src/cli/tokens.rs"),
         ("gaudium_checkpoint", "checkpoint/src/main.rt"),
     ],
-    "host-check": [
-        SNAPSHOT,
-        FILES,
-        BOTH,
-        ("gaudium_base", "base/src/openrattle_media.rs"),
-        ("gaudium_pictures", "pictures/src/lib.rs"),
-        ("gaudium_host_check", "pictures/tests/host_contract.rs"),
+    "host-check": [*MEDIA, ("gaudium_host_check", "pictures/tests/host_contract.rs")],
+    "decoder-check": [
+        *MEDIA,
+        ("gaudium_video", "video/src/lib.rs"),
+        (DECODER_CHECK, "video/tests/decoder_process.rs"),
     ],
 }
 
@@ -99,6 +105,9 @@ def compile_program(crates, tool, work, binary):
         args = ["--crate-name", name, "--edition", f"{name}/2021", *interfaces]
         if name in {"gaudium_base", "gaudium_both"}:
             args.extend(["--feature", f"{name}/openrattle-native"])
+        if name == "gaudium_video" and crates[-1][0] == DECODER_CHECK:
+            # Only the contract can spawn intentionally misbehaving decoders.
+            args.extend(["--feature", f"{name}/test-support"])
         if name == "gaudium_pictures":
             # Core14 metrics are shared data under the repository root.
             args.extend(["--source-folder", f"{name}/{ENGINE.parent}"])
@@ -118,7 +127,10 @@ def compile_program(crates, tool, work, binary):
     imports, image = work / "imports.o", work / "host"
     run(compiler, "imports", "--crate-name", name, "--output", imports, *objects)
     run(cc, "-fPIE", "-pie", imports, "-lm", "-ldl", "-pthread", "-o", image)
-    run(compiler, "link", "--unproved", "--crate-name", name, "--image", image,
+    # The default 256 MiB table counts against the decoder's data limit
+    # before it can allocate its first frame. Keep the sandbox unchanged.
+    limits = ["--table-space", str(16 << 20)] if name == DECODER_CHECK else []
+    run(compiler, "link", "--unproved", *limits, "--crate-name", name, "--image", image,
         "--output", binary, *objects)
 
 
