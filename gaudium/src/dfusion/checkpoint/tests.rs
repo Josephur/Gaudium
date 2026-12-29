@@ -248,3 +248,52 @@ fn atomic_private_exclusive_and_reject_mismatch() {
         fs::remove_file(p).unwrap()
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn published_checkpoints_stay_successful_after_cleanup_or_directory_sync_fails() {
+    use super::store::publication_faults;
+
+    let dir = std::env::temp_dir().join(format!("gaudium-dfusion-publication-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("checkpoint.dfusion");
+    let out = dir.join("export.dfusion");
+    let mut args = Arguments::default();
+    args.set("--dfusion-file", path.display().to_string()).unwrap();
+    let o = args.finish().unwrap().unwrap();
+
+    let assert_warnings = |warnings: &[String], file: &std::path::Path| {
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        for warning in warnings {
+            assert!(warning.contains(&file.display().to_string()) && warning.contains("was published"), "{warning}");
+        }
+        assert!(warnings[0].contains("temporary cleanup failed: injected failure"), "{warnings:?}");
+        assert!(warnings[1].contains("may not survive power loss: injected failure"), "{warnings:?}");
+    };
+
+    let (opened, warnings) = publication_faults::run(|| Store::open(&o, binding()));
+    let (store, mut state) = opened.unwrap();
+    assert_warnings(&warnings, &path);
+    assert_eq!(read_file(&path, o.ram / 2).unwrap().unwrap().binding, binding());
+    state.steps = 27;
+    state.pending = Some(state.learner.clone());
+    state.promote().unwrap();
+    let (saved, warnings) = publication_faults::run(|| store.unwrap().save(&state));
+    saved.unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("may not survive power loss: injected failure"), "{warnings:?}");
+    assert_eq!(read_file(&path, o.ram / 2).unwrap().unwrap().steps, 27);
+
+    let (exported, warnings) = publication_faults::run(|| export(&path, &out));
+    exported.unwrap();
+    assert_warnings(&warnings, &out);
+    assert!(read_file(&out, o.ram / 2).unwrap().unwrap().readonly);
+
+    let bytes = fs::read(&out).unwrap();
+    let (duplicate, warnings) = publication_faults::run(|| export(&path, &out));
+    assert!(duplicate.unwrap_err().contains("DFusion write"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(fs::read(&out).unwrap(), bytes);
+    fs::remove_dir_all(dir).unwrap();
+}
