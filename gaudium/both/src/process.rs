@@ -1,6 +1,6 @@
 //! Native Linux subprocesses. The pinned OpenRattle library can build commands,
-//! but does not yet start them on Linux. Keep all code in the parent. The
-//! platform's spawn implementation applies the descriptor actions in the child.
+//! but does not yet start them on Linux. The parent prepares the launch.
+//! Only the Linux assembly routine runs between cloning and exec in the child.
 //!
 //! Every launch returns the kernel's handle to its child together with the
 //! child. Signals and waits go through that handle, so they need no new
@@ -16,7 +16,6 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 
 mod linux;
@@ -231,24 +230,15 @@ impl Command {
                 }
             };
         }
-        // A target that cannot be started or numbered fails the launch here,
-        // before it runs.
-        let (handle, number) = linux::start(&args, &env, &fds, &pass, self.queue_parent.is_some())?;
+        // A target that cannot be started fails the launch here, before it runs.
+        let (handle, pid) = linux::start(&args, &env, &fds, &pass, self.queue_parent.is_some())?;
         drop(input);
         drop(writers);
         let [stdout, stderr] = output;
         // TODO(rusty-bends-overhaul): a launch never signals a target that has started.
-        let (pid, state) = match number {
-            linux::Number::Known(pid) => (pid, State::Running(Arc::new(handle))),
-            // Reaped by somebody else already: nothing is left to own.
-            linux::Number::Reaped => (unnumbered(), State::Lost),
-            // The target runs and may hold a device. It stays under its
-            // handle for its owner to end in order, without a number.
-            linux::Number::Untold => (unnumbered(), State::Running(Arc::new(handle))),
-        };
         let mut child = Child {
             pid,
-            state,
+            state: State::Running(Arc::new(handle)),
             stdin,
             stdout,
             stderr,
@@ -294,20 +284,6 @@ enum State {
     Exited(ExitStatus),
     /// Somebody else reaped it. Its status is gone and nothing names it.
     Lost,
-}
-
-/// A number for a child whose own number is not known: it was lost before
-/// the launch returned, or the kernel did not tell it. It is above every
-/// number Linux gives a process, so it can reach none, and no two children
-/// get the same, so whoever keeps children by number keeps them apart.
-// TODO(rusty-bends-overhaul): two children of one process never share a number that is not the kernel's.
-fn unnumbered() -> i32 {
-    // PID_MAX_LIMIT of the 64-bit kernel.
-    const LAST_PROCESS: i32 = 1 << 22;
-    static NEXT: AtomicI32 = AtomicI32::new(i32::MAX);
-    let next = |n: i32| (n > LAST_PROCESS + 1).then(|| n - 1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, next)
-        .unwrap_or(LAST_PROCESS + 1)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -439,9 +415,9 @@ fn await_exec(pipe: io::PipeReader) -> io::Result<()> {
     }
 }
 
-// posix_spawn cannot install a Linux parent-death signal. Only a queue
-// waiter re-enters the current image under this private argv[0]. It arms
-// the signal before replacing itself with the queue tool, retaining the PID.
+// Only a queue waiter re-enters the current image under this private
+// argv[0]. It arms the parent-death signal before replacing itself with
+// the queue tool, retaining the PID.
 const WAITER: &str = "gaudium/queue-waiter";
 
 /// Call before starting the normal engine, registering handlers or opening

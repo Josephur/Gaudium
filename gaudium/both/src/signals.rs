@@ -181,7 +181,7 @@ impl Drop for LoadStopClaim {
 
 /// Sends SIGTERM to `child` once it catches the signal, and returns whether it was sent. Before
 /// that the signal would end it without the clean way out its handler leads to. A status that cannot
-/// be read (no free descriptor, a child without a known number) is no word on the handler: nothing is
+/// be read (for example, when no free descriptor is available) is no word on the handler: nothing is
 /// sent, and the caller asks again or learns from the child itself that it is ready.
 // TODO(rusty-bends-overhaul): only an unreaped child of this process is ever signalled.
 pub fn stop_child(child: &mut crate::process::Child) -> bool {

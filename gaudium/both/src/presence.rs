@@ -33,7 +33,7 @@ impl Presence {
     /// Of a child that its owner has not waited for.
     #[cfg(feature = "openrattle-native")]
     pub fn of(child: &Child) -> Self {
-        // (the handle of the launch: it takes no descriptor and exists where the number is unknown)
+        // (the handle of the launch: it takes no descriptor and stays bound to this child)
         Self(child.handle().map_or(By::Gone, By::Handle))
     }
 

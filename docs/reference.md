@@ -54,11 +54,30 @@ process_check=$(tools/rattle/native process-check)
 "$process_check"
 ```
 
-The same child socket, environment, two-pipe capture, error and reaping tests run through Cargo with `cargo test --locked -p gaudium-both --test process_contract` in `gaudium/`. Cargo uses the Rust process library. The native build uses the host's POSIX spawn and wait functions. Its build checks the required ABI against the host headers. Its tests also check one-shot descriptor inheritance, executable lookup using the child’s PATH and the queue waiter handoff. The launching thread waits for the queue waiter to arm its parent-death signal and complete the exec handoff. Both builds check that a child is asked to stop only once it handles SIGTERM and then ends by its own handler. Local fixtures cover a missing executable, closed standard streams, automatic child reaping, an exiting launcher thread, blocked signals of the launching thread, an ignored or blocked SIGTERM in the parent, SIGTERM through the process handle and a full descriptor table. Most of them run a second time under a filter that makes the kernel answer as one older than Linux 6.13. No queue or device is opened.
+Run the same child socket, environment, two-pipe capture, error and reaping tests in
+`gaudium/` with `cargo test --locked -p gaudium-both --test process_contract`. Cargo uses
+the Rust process library. The native build checks the Linux ABI against the build host's
+headers and uses a small x86-64 assembly routine for launch. The tests run offline without
+opening a queue or a device.
 
-The native backend needs glibc 2.39 or later for `pidfd_spawn`, and Linux 5.4 or later. Its build stops below that C library version. A launch creates the child together with its process handle, so a full descriptor table fails the launch with EMFILE before any child exists. The program it starts may open a device at once, so a launch never fails and ends a program that has started. Every signal and wait goes through that handle. They need no further descriptor, and a numeric PID that the kernel gave to another process cannot redirect them. `Child::kill` sends SIGKILL and returns success for a child that is already reaped. The native `Child::terminate` sends SIGTERM whether or not the child handles it. It fails with ESRCH once the child is reaped, by this process or by anybody else, and returns any other error of the kernel unchanged. A wait fails with ECHILD for good once somebody else has reaped the child. A child that somebody else reaped before the launch returned gets a number above 4194304 of its own, which no Linux process can have. On Linux 6.13 or later the handle tells the child's number and a launch needs one free descriptor for it. Below that procfs tells the number. The launch then opens two more descriptors, and tries them on its own process, before it creates the child, so it fails with EMFILE or the error of procfs while no program has started. Should the kernel still not tell the number of a child that runs, the launch returns that child with a number of its own that no process can have (above 4194304). Signals and waits reach it through its handle. The fixtures use a program that leaves a mark when it starts and check that a failed launch leaves no mark, child or descriptor.
+The native launcher requires Linux 5.4 or later. It uses `clone3` and falls back to `clone`
+when the kernel returns `EINVAL`, `ENOSYS` or `EPERM`. The fallback resets caught signal
+handlers before running the program. Both paths obtain the child PID and its process
+descriptor together. In addition to pipes and redirection copies the parent needs one free
+descriptor. The launch fails with `EMFILE` if that descriptor is unavailable. An executable
+lookup uses the child's `PATH`. A failed attempt releases its process descriptor. Redirecting
+a stream does not leave its owned source open at the original descriptor after exec unless
+the caller grants it with `inherit_fd`. The parent keeps its own descriptor flags.
 
-A child starts with the blocked signals of the thread that launches it, in both builds, and with the default action for SIGPIPE. Only a queue waiter differs: SIGTERM is open and has its default action there, so that its owner's stop and the parent-death signal always end it. The Cargo build starts its queue waiter by the same rules. Whether a child is still there is asked of the kernel through its handle, which takes no descriptor and no procfs. A child counts as there until its last thread has ended.
+Signals and waits use the process descriptor so reuse of a numeric PID cannot redirect them.
+`Child::kill` sends SIGKILL and succeeds if the child is already reaped.
+`Child::terminate` sends SIGTERM regardless of the child's handlers and returns `ESRCH`
+after reaping. A wait returns `ECHILD` once another owner has reaped the child.
+The launching thread waits for a queue waiter to arm its parent-death signal and complete
+the exec handoff. The native fixtures exercise a full descriptor table, automatic reaping,
+closed streams, inherited signals, both launch paths and repeated failed lookups.
+
+A child starts with the blocked signals of the thread that launches it, in both builds, and with the default action for SIGPIPE. Only a queue waiter differs: SIGTERM is open and has its default action there, so that its owner's stop and the parent-death signal always end it. The Cargo build starts its queue waiter by the same rules. Both builds check that a child is asked to stop only once it handles SIGTERM and then ends by its own handler, and that direct termination stops reaching it once reaped. Whether a child is still there is asked of the kernel through its handle, which takes no descriptor and no procfs. A child counts as there until its last thread has ended.
 
 Captured helper output is limited to 16 MiB per stream in the native backend. A read failure or overflow stops and reaps the child. Worker sockets and redirected files do not use these capture buffers. The host link and process operations are outside the proof scope.
 
