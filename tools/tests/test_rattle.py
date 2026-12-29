@@ -1006,6 +1006,15 @@ class ProveWrapperTests(unittest.TestCase):
             "logic_hashes": logic_file,
         }
 
+    def _bep_cmdline_event(
+        self, compiler_label: str | None = "@rattle//:bootstrapped", extra_args: tuple[str, ...] = ()
+    ) -> dict:
+        args = ["build", "--override_module=rattle=/path/to/rattle"]
+        if compiler_label is not None:
+            args.append(f"--@rattle//bazel:rattle={compiler_label}")
+        args.extend(extra_args)
+        return {"id": {"unstructuredCommandLine": {}}, "unstructuredCommandLine": {"args": args}}
+
     def _write_proved_test_fixture(
         self,
         base: Path,
@@ -1024,9 +1033,12 @@ class ProveWrapperTests(unittest.TestCase):
         logic: bytes = PROOF_LOGIC,
         test_log_override: str | None = None,
         cached_locally: bool = False,
+        cached_remotely: bool = False,
         overall_status: str = "PASSED",
         result_status: str = "PASSED",
-    ) -> tuple[dict[str, Path], list[dict]]:
+        test_log_digest: str | None = None,
+        compiler_label: str | None = "@rattle//:bootstrapped",
+    ) -> tuple[dict[str, Path], list[dict], list[str]]:
         bin_root = base / "bazel-out" / "k8-fastbuild" / "bin"
         pkg_dir = bin_root / pkg if pkg else bin_root
         pkg_dir.mkdir(parents=True, exist_ok=True)
@@ -1107,26 +1119,38 @@ class ProveWrapperTests(unittest.TestCase):
         test_log = testlogs_dir / "test.log"
         if test_log_override is not None:
             test_log.write_text(test_log_override, encoding="utf-8")
+            body_lines = test_log_override.splitlines()
         else:
-            log_lines = [
-                'exec ${PAGER:-/usr/bin/less} "$0" || exit 1',
-                f"Executing tests from {target_label}",
-                "-----------------------------------------------------------------------------",
+            body_lines = [
                 *[f"ok      {name}" for name in passed_tests],
                 *[f"ignored {name}" for name in ignored_tests],
                 f"{len(passed_tests)} passed, 0 failed",
             ]
+            log_lines = [
+                'exec ${PAGER:-/usr/bin/less} "$0" || exit 1',
+                f"Executing tests from {target_label}",
+                "-----------------------------------------------------------------------------",
+                *body_lines,
+            ]
             test_log.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
 
+        stdout_lines = [
+            f"INFO: From Testing {target_label}:",
+            f"==================== Test output for {target_label}:",
+            *body_lines,
+            "=" * 80,
+        ]
+        test_log_output: dict[str, str] = {"name": "test.log", "uri": test_log.as_uri()}
+        if test_log_digest is not None:
+            test_log_output["digest"] = test_log_digest
         events = [
+            self._bep_cmdline_event(
+                compiler_label=compiler_label,
+                extra_args=("--nocache_test_results", "--test_output=all"),
+            ),
             {
                 "id": {"optionsParsed": {}},
-                "optionsParsed": {
-                    "cmdLine": [
-                        "--@rattle//bazel:rattle=@rattle//:bootstrapped",
-                        "--nocache_test_results",
-                    ]
-                },
+                "optionsParsed": {"cmdLine": ["--cache_test_results=0", "--test_output=all"]},
             },
             {
                 "id": {"targetConfigured": {"label": target_label}},
@@ -1144,7 +1168,8 @@ class ProveWrapperTests(unittest.TestCase):
                 "testResult": {
                     "status": result_status,
                     "cachedLocally": cached_locally,
-                    "testActionOutput": [{"name": "test.log", "uri": test_log.as_uri()}],
+                    "executionInfo": {"cachedRemotely": cached_remotely},
+                    "testActionOutput": [test_log_output],
                 },
             },
             {
@@ -1174,7 +1199,7 @@ class ProveWrapperTests(unittest.TestCase):
             "logic_hashes": logic_file,
             "test_log": test_log,
         }
-        return paths, events
+        return paths, events, stdout_lines
 
     def test_overlapping_proofs_keep_their_own_goals_and_clean_up_events(self) -> None:
         # Run the clean checkout after the first Bazel has logged its open goal
@@ -1188,10 +1213,13 @@ class ProveWrapperTests(unittest.TestCase):
                 out = base / "bin"
                 out.mkdir()
                 typing, _ = self._write_bound_pair(out, "gaudium_rt", 1)
-                events = [{
-                    "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
-                    "completed": {"success": True, "importantOutput": [{"uri": typing.as_uri()}]},
-                }]
+                events = [
+                    self._bep_cmdline_event(),
+                    {
+                        "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
+                        "completed": {"success": True, "importantOutput": [{"uri": typing.as_uri()}]},
+                    },
+                ]
                 destination = base / "shared logs" / "result.log"
                 args = (str(destination),) if explicit else ()
                 clean_report = base / "clean.json"
@@ -1658,6 +1686,7 @@ class ProveWrapperTests(unittest.TestCase):
             )
 
             events = [
+                self._bep_cmdline_event(),
                 {
                     "id": {"namedSet": {"id": "0"}},
                     "namedSetOfFiles": {"files": [{"uri": core_typing.as_uri()}]},
@@ -2153,7 +2182,7 @@ class ProveWrapperTests(unittest.TestCase):
             t = Path(tmp)
             # 1. Valid proved rattle_test (empty io_harness, 3 passed, 1 ignored).
             target = "//:direct_planner_test"
-            paths, events = self._write_proved_test_fixture(
+            paths, events, test_stdout = self._write_proved_test_fixture(
                 t / "ok",
                 target_name="direct_planner_test",
                 crate="direct_planner",
@@ -2168,6 +2197,7 @@ class ProveWrapperTests(unittest.TestCase):
             proc, report_path = self._run_prove_with_bep(
                 t / "run_ok",
                 events,
+                stdout_lines=test_stdout,
                 extra_env={"RATTLE_PROVE_TARGET": target, "RATTLE_PROVE_MODE": "test"},
                 argv_log=argv_log,
             )
@@ -2175,7 +2205,7 @@ class ProveWrapperTests(unittest.TestCase):
             bazel_argv = json.loads(argv_log.read_text(encoding="utf-8"))
             self.assertIn("test", bazel_argv)
             self.assertIn("--nocache_test_results", bazel_argv)
-            self.assertIn("--test_output=errors", bazel_argv)
+            self.assertIn("--test_output=all", bazel_argv)
             want_harness_sha = verify_mod.sha256_file(paths["harness"])
             self.assertIn("proof_kind=proved_test_verdict", proc.stdout)
             self.assertIn("passed=3 failed=0 ignored=1", proc.stdout)
@@ -2185,6 +2215,7 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertEqual(rep["mode"], "test")
             self.assertEqual(rep["bazel_command"], "test")
             self.assertEqual(rep["proof_kind"], "proved_test_verdict")
+            self.assertEqual(rep["verified_proof_kind"], "proved_test_verdict")
             self.assertFalse(rep["produces_executable"])
             self.assertFalse(rep["certifies_unproved_mixed_host_binary"])
             self.assertEqual(rep["crate_name"], "direct_planner")
@@ -2204,10 +2235,14 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertEqual(rep["tests"]["test_log_sha256"], verify_mod.sha256_file(paths["test_log"]))
             self.assertEqual(rep["tests"]["test_list_sha256"], verify_mod.sha256_file(paths["test_list"]))
             self.assertFalse(rep["tests"]["cached_locally"])
+            self.assertFalse(rep["tests"]["cached_remotely"])
+            self.assertTrue(rep["tests"]["test_log_bound_to_invocation"])
+            self.assertTrue(rep["evidence_scope"]["fresh_test_execution_established"])
+            self.assertFalse(rep["evidence_scope"]["fresh_action_execution_established"])
 
             # 2. Valid proved rattle_test in a subpackage with dotted target name and non-empty io_harness.
             sub_target = "//sub/pkg:planner.test"
-            sub_paths, sub_events = self._write_proved_test_fixture(
+            sub_paths, sub_events, sub_stdout = self._write_proved_test_fixture(
                 t / "ok_io",
                 pkg="sub/pkg",
                 target_name="planner.test",
@@ -2218,6 +2253,7 @@ class ProveWrapperTests(unittest.TestCase):
             p_io, r_io = self._run_prove_with_bep(
                 t / "run_io",
                 sub_events,
+                stdout_lines=sub_stdout,
                 extra_env={"RATTLE_PROVE_TARGET": sub_target},
                 extra_args=["--mode=test"],
             )
@@ -2230,15 +2266,24 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertEqual(io_rep["tests"]["passed_count"], 2)
 
             # 3. Negative fixtures for test mode: every single one MUST fail closed!
-            def run_neg(name: str, mutate, expect_err: str, *, bazel_rc: int = 0, **fx_kwargs) -> None:
+            def run_neg(
+                name: str,
+                mutate,
+                expect_err: str,
+                *,
+                bazel_rc: int = 0,
+                stdout_override: list[str] | None = None,
+                **fx_kwargs,
+            ) -> None:
                 case_dir = t / f"neg_{name}"
-                p, ev = self._write_proved_test_fixture(
+                p, ev, st_lines = self._write_proved_test_fixture(
                     case_dir / "ws", target_name="direct_planner_test", crate="direct_planner", **fx_kwargs
                 )
                 mutate(p, ev)
                 res, rep_p = self._run_prove_with_bep(
                     case_dir / "run",
                     ev,
+                    stdout_lines=st_lines if stdout_override is None else stdout_override,
                     bazel_rc=bazel_rc,
                     extra_env={"RATTLE_PROVE_TARGET": target, "RATTLE_PROVE_MODE": "test"},
                 )
@@ -2254,12 +2299,49 @@ class ProveWrapperTests(unittest.TestCase):
 
             run_neg("unproved_harness", unproved_harness, "contradicts the matching sibling")
 
-            # Cached test result (`cachedLocally: true`).
+            # Cached test result (`cachedLocally: true`) and remote/disk cached (`executionInfo.cachedRemotely: true`).
             run_neg(
                 "cached_test",
                 lambda _p, _ev: None,
                 "served from local cache",
                 cached_locally=True,
+            )
+            run_neg(
+                "cached_remotely_test",
+                lambda _p, _ev: None,
+                "cachedRemotely=true",
+                cached_remotely=True,
+            )
+            # Post-exit mutation of on-disk test.log disagrees with invocation-private Bazel test output.
+            run_neg(
+                "mutated_post_exit_test_log",
+                lambda p, _ev: p["test_log"].write_text(
+                    p["test_log"].read_text(encoding="utf-8").replace("test_three", "test_tampered"),
+                    encoding="utf-8",
+                ),
+                "do not match test-list non-ignored tests",
+            )
+            run_neg(
+                "extra_line_in_post_exit_test_log",
+                lambda p, _ev: p["test_log"].write_text(
+                    p["test_log"].read_text(encoding="utf-8") + "\n",
+                    encoding="utf-8",
+                ),
+                "does not match invocation-private Bazel test output",
+            )
+            # Missing invocation-private `--test_output=all` block in Bazel log fails closed.
+            run_neg(
+                "missing_invocation_test_output",
+                lambda _p, _ev: None,
+                "lacks '--test_output=all' block",
+                stdout_override=["INFO: Test passed without output"],
+            )
+            # Mismatched BEP testActionOutput digest fails closed.
+            run_neg(
+                "mismatched_test_log_digest",
+                lambda _p, _ev: None,
+                "does not match BEP testActionOutput digest",
+                test_log_digest="0" * 64,
             )
 
             # Missing testSummary (e.g. build-only BEP).
@@ -2353,10 +2435,11 @@ class ProveWrapperTests(unittest.TestCase):
             typing_f, _ = self._write_bound_pair(lib_bin, "gaudium_rt", 5)
             self._write_logic_hashes(lib_bin, PROOF_LOGIC.replace(b"11bb", b"11bc"))
             lib_events = [
+                self._bep_cmdline_event(),
                 {
                     "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
                     "completed": {"success": True, "importantOutput": [{"uri": typing_f.as_uri()}]},
-                }
+                },
             ]
             p_lib_logic, _ = self._run_prove_with_bep(lib_dir / "run", lib_events)
             self.assertNotEqual(p_lib_logic.returncode, 0)
@@ -2371,10 +2454,11 @@ class ProveWrapperTests(unittest.TestCase):
             lib_bin.mkdir(parents=True)
             typing_f, _ = self._write_bound_pair(lib_bin, "gaudium_rt", 5)
             lib_events = [
+                self._bep_cmdline_event(),
                 {
                     "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
                     "completed": {"success": True, "importantOutput": [{"uri": typing_f.as_uri()}]},
-                }
+                },
             ]
             p_lib_ok, _ = self._run_prove_with_bep(t / "bep_lib_ok", lib_events)
             self.assertEqual(p_lib_ok.returncode, 0, p_lib_ok.stderr)
@@ -2391,9 +2475,10 @@ class ProveWrapperTests(unittest.TestCase):
                 prog_bin, target_name="app", crate="app", claims=4
             )
             prog_events = [
+                self._bep_cmdline_event(),
                 {
                     "id": {"optionsParsed": {}},
-                    "optionsParsed": {"cmdLine": ["--@rattle//bazel:rattle=@rattle//:bootstrapped"]},
+                    "optionsParsed": {"cmdLine": ["--override_module=rattle=/path/to/rattle"]},
                 },
                 {
                     "id": {"targetConfigured": {"label": "//:app"}},
@@ -2425,24 +2510,26 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertEqual(list((t / "bep_prog_reject" / "proofs" / "tmp").glob("prove-bep*")), [])
 
             # Test mode: BEP cleanup on success AND on failure, plus zero partial evidence on failure.
-            tst_paths, tst_events = self._write_proved_test_fixture(
+            tst_paths, tst_events, tst_stdout = self._write_proved_test_fixture(
                 t / "tst_ws", target_name="app_test", crate="app"
             )
             p_tst_ok, _ = self._run_prove_with_bep(
                 t / "bep_tst_ok",
                 tst_events,
+                stdout_lines=tst_stdout,
                 extra_env={"RATTLE_PROVE_TARGET": "//:app_test", "RATTLE_PROVE_MODE": "test"},
             )
             self.assertEqual(p_tst_ok.returncode, 0, p_tst_ok.stderr)
             self.assertEqual(list((t / "bep_tst_ok" / "proofs" / "tmp").glob("prove-bep*")), [])
 
-            tst_fail_paths, tst_fail_events = self._write_proved_test_fixture(
+            tst_fail_paths, tst_fail_events, tst_fail_stdout = self._write_proved_test_fixture(
                 t / "tst_fail_ws", target_name="app_test", crate="app", cached_locally=True
             )
             self.assertTrue(tst_fail_paths["harness"].is_file())
             p_tst_fail, rep_tst_fail = self._run_prove_with_bep(
                 t / "bep_tst_fail",
                 tst_fail_events,
+                stdout_lines=tst_fail_stdout,
                 extra_env={"RATTLE_PROVE_TARGET": "//:app_test", "RATTLE_PROVE_MODE": "test"},
             )
             self.assertNotEqual(p_tst_fail.returncode, 0)
@@ -2463,10 +2550,11 @@ class ProveWrapperTests(unittest.TestCase):
                 ax_bin, "gaudium_rt", 3, body_extra=b"\n--@ axioms [Prim.Axiom.lem]\n"
             )
             ax_events = [
+                self._bep_cmdline_event(),
                 {
                     "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
                     "completed": {"success": True, "importantOutput": [{"uri": ax_typ.as_uri()}]},
-                }
+                },
             ]
             p_ax, rep_ax = self._run_prove_with_bep(t / "bep_ax", ax_events)
             self.assertNotEqual(p_ax.returncode, 0)
@@ -2496,17 +2584,134 @@ class ProveWrapperTests(unittest.TestCase):
                     f"stale passing report survived pre-Bazel failure ({label})",
                 )
 
-            # 3. Anti-stale-artifact BEP guards: --nobuild, failed_actions, buildFinished=false,
-            #    earlier targetCompleted failure, and dangling .unproved symlink.
-            nobuild_events = [
-                {
-                    "id": {"optionsParsed": {}},
-                    "optionsParsed": {
-                        "cmdLine": ["--@rattle//bazel:rattle=@rattle//:bootstrapped", "--nobuild"]
-                    },
-                },
+            # 3. Genuine Bazel unstructuredCommandLine compiler substitution & missing compiler flag
+            #    (including Gson `\u003d`-escaped `=` as Bazel 9.4.0 emits in raw BEP JSON, even
+            #    when optionsParsed has NO compiler flag).
+            raw_gson_bep = t / "gson_sub.bep.json"
+            raw_gson_bep.write_text(
+                '{"id":{"unstructuredCommandLine":{}},"unstructuredCommandLine":'
+                '{"args":["build","--@rattle//bazel:rattle\\u003d//evil:fake_compiler"]}}\n',
+                encoding="utf-8",
+            )
+            gson_parsed = verify_mod.parse_bep_file(raw_gson_bep, "//:app")
+            self.assertEqual(gson_parsed["compiler_flags"], ["//evil:fake_compiler"])
+            unstructured_sub_events = [
+                self._bep_cmdline_event(compiler_label="//evil:fake_compiler"),
                 prog_events[1],
                 prog_events[2],
+                prog_events[3],
+            ]
+            p_unstruct_sub, rep_unstruct_sub = self._run_prove_with_bep(
+                t / "bep_unstruct_sub",
+                unstructured_sub_events,
+                extra_env={"RATTLE_PROVE_TARGET": "//:app", "RATTLE_PROVE_MODE": "program"},
+            )
+            self.assertNotEqual(p_unstruct_sub.returncode, 0)
+            self.assertIn("compiler label substituted", p_unstruct_sub.stderr)
+            self.assertTrue(json.loads(rep_unstruct_sub.read_text(encoding="utf-8"))["compiler_substituted"])
+
+            missing_compiler_events = [
+                self._bep_cmdline_event(compiler_label=None),
+                prog_events[1],
+                prog_events[2],
+                prog_events[3],
+            ]
+            p_no_comp, _ = self._run_prove_with_bep(
+                t / "bep_no_comp",
+                missing_compiler_events,
+                extra_env={"RATTLE_PROVE_TARGET": "//:app", "RATTLE_PROVE_MODE": "program"},
+            )
+            self.assertNotEqual(p_no_comp.returncode, 0)
+            self.assertIn("BEP did not record --@rattle//bazel:rattle=", p_no_comp.stderr)
+
+            # 4. Log publication failure exits nonzero WITHOUT publishing a passing report.
+            bad_log_dest = t / "not_a_file_dir"
+            bad_log_dest.mkdir()
+            pub_fail_report = t / "pub_fail_report.json"
+            pub_fail_report.write_text('{"status": "passed", "stale": true}\n', encoding="utf-8")
+            p_log_fail, _ = self._run_prove_with_bep(
+                t / "bep_log_fail",
+                lib_events,
+                log_args=(str(bad_log_dest),),
+                extra_env={"RATTLE_PROVE_REPORT": str(pub_fail_report)},
+            )
+            self.assertEqual(p_log_fail.returncode, 2)
+            self.assertFalse(
+                pub_fail_report.exists(),
+                "passing report must not be published when optional log publication fails",
+            )
+            self.assertEqual(list((t / "bep_log_fail" / "proofs" / "tmp").glob("prove-*")), [])
+
+            # 5. Unavailable Bazel (exit 127) in program mode reports produces_executable=False,
+            #    verified_proof_kind=None, open_goals=None (never misleading True / 0).
+            p_127, rep_127 = self._run_prove_with_bep(
+                t / "bep_127",
+                [],
+                extra_env={
+                    "BAZEL": str(t / "no_such_bazel_binary"),
+                    "RATTLE_PROVE_TARGET": "//:app",
+                    "RATTLE_PROVE_MODE": "program",
+                },
+            )
+            self.assertEqual(p_127.returncode, 127)
+            r127 = json.loads(rep_127.read_text(encoding="utf-8"))
+            self.assertEqual(r127["status"], "failed")
+            self.assertEqual(r127["requested_mode"], "program")
+            self.assertIsNone(r127["verified_proof_kind"])
+            self.assertFalse(r127["produces_executable"])
+            self.assertIsNone(r127["open_goals"])
+            self.assertEqual(r127["evidence_scope"]["artifact_validation"], "failed")
+
+            # 6. Disk-cache hit metrics separate artifact validation from fresh prover execution.
+            cached_metrics_events = [
+                *lib_events,
+                {
+                    "id": {"buildMetrics": {}},
+                    "buildMetrics": {
+                        "actionSummary": {
+                            "runnerCount": [
+                                {"name": "total", "count": 70},
+                                {"name": "disk cache hit", "count": 62},
+                            ]
+                        }
+                    },
+                },
+            ]
+            p_cached, rep_cached = self._run_prove_with_bep(t / "bep_cached_metrics", cached_metrics_events)
+            self.assertEqual(p_cached.returncode, 0, p_cached.stderr)
+            rcached = json.loads(rep_cached.read_text(encoding="utf-8"))
+            self.assertEqual(rcached["evidence_scope"]["artifact_validation"], "passed")
+            self.assertFalse(rcached["evidence_scope"]["fresh_action_execution_established"])
+            self.assertEqual(rcached["evidence_scope"]["disk_cache_hits_observed"], 62)
+
+            # 7. verify --json-out removes a seeded passing report when verify fails.
+            verify_out = t / "verify_report.json"
+            verify_out.write_text('{"status": "passed", "stale": true}\n', encoding="utf-8")
+            v_fail = subprocess.run(
+                [
+                    str(RATTLE_TOOLS / "verify"),
+                    "--inspect-binary",
+                    str(t / "missing_binary"),
+                    "--json-out",
+                    str(verify_out),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(v_fail.returncode, 1)
+            self.assertFalse(
+                verify_out.exists(),
+                "verify --json-out must not leave a stale passing report on failure",
+            )
+
+            # 8. Anti-stale-artifact BEP guards: --nobuild, failed_actions, buildFinished=false,
+            #    earlier targetCompleted failure, and dangling .unproved symlink.
+            nobuild_events = [
+                self._bep_cmdline_event(extra_args=("--nobuild",)),
+                prog_events[1],
+                prog_events[2],
+                prog_events[3],
             ]
             p_nobuild, _ = self._run_prove_with_bep(
                 t / "bep_nobuild",
@@ -2554,11 +2759,12 @@ class ProveWrapperTests(unittest.TestCase):
             split_completed_events = [
                 prog_events[0],
                 prog_events[1],
+                prog_events[2],
                 {
                     "id": {"targetCompleted": {"label": "//:app"}},
                     "completed": {"success": False},
                 },
-                prog_events[2],
+                prog_events[3],
             ]
             p_split, _ = self._run_prove_with_bep(
                 t / "bep_split",
@@ -3158,6 +3364,7 @@ class DisassemblyNegativeAndElfTests(unittest.TestCase):
             )
 
             theorem_bep = {
+                "compiler_flags": ["@rattle//:bootstrapped"],
                 "failed_actions": [
                     {
                         "type": "RattleTheorem",
@@ -3166,7 +3373,7 @@ class DisassemblyNegativeAndElfTests(unittest.TestCase):
                         "exit_code": 1,
                         "stderr_uri": good_stderr_f.as_uri(),
                     }
-                ]
+                ],
             }
 
             # Authentic theorem obligation failure with passing control -> accepted!
@@ -3178,6 +3385,41 @@ class DisassemblyNegativeAndElfTests(unittest.TestCase):
                 control_passed=True,
             )
             self.assertTrue(good["rejected_as_expected"], good["diagnosis_failures"])
+
+            # Missing action-owned stderr MUST fail even when combined log has the mismatch text!
+            no_action_stderr = verify_mod.diagnose_negative_failure(
+                bazel_rc=1,
+                bep_info={
+                    "compiler_flags": ["@rattle//:bootstrapped"],
+                    "failed_actions": [
+                        {
+                            "type": "RattleTheorem",
+                            "label": target,
+                            "success": False,
+                            "exit_code": 1,
+                        }
+                    ],
+                },
+                log_text=real_mismatch_stderr,
+                expected_target=target,
+                control_passed=True,
+            )
+            self.assertFalse(no_action_stderr["rejected_as_expected"])
+            self.assertTrue(
+                any("action-owned stderr" in r for r in no_action_stderr["diagnosis_failures"]),
+                no_action_stderr["diagnosis_failures"],
+            )
+
+            # Negative fixture with substituted or missing compiler selection MUST fail!
+            for bad_flags in ([], ["//evil:fake"]):
+                bad_comp = verify_mod.diagnose_negative_failure(
+                    bazel_rc=1,
+                    bep_info={**theorem_bep, "compiler_flags": bad_flags},
+                    log_text="ERROR: Build did NOT complete successfully\n",
+                    expected_target=target,
+                    control_passed=True,
+                )
+                self.assertFalse(bad_comp["rejected_as_expected"], bad_flags)
 
             # Finding 3 repro: RattleTheorem action exit 137 with bazel_rc=1 MUST fail!
             sigkill_action = verify_mod.diagnose_negative_failure(

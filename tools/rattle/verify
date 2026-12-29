@@ -47,6 +47,7 @@ from verdict import (  # noqa: E402
     EXPECTED_COMPILER_LABEL,
     HEX64_RE,
     PROVENANCE_RULES,
+    check_bep_compiler_selection,
     check_proof_siblings,
     check_standalone_theorem,
     normalize_label,
@@ -342,6 +343,9 @@ def diagnose_negative_failure(
         reasons.append(f"negative fixture did not exit cleanly with build failure 1 (exit {bazel_rc})")
 
     want_norm = normalize_label(expected_target)
+    _, compiler_reasons = check_bep_compiler_selection(bep_info, expected_target)
+    reasons.extend(compiler_reasons)
+
     failed_actions = bep_info.get("failed_actions", [])
     matching_theorem_failures = [
         a
@@ -368,15 +372,22 @@ def diagnose_negative_failure(
             f"unexpected non-theorem action failures observed: {non_theorem_failures}"
         )
 
-    # Read the actual failed action's stderr file when BEP records `stderr_uri`.
-    action_stderr_text = log_text
-    if len(matching_theorem_failures) == 1 and matching_theorem_failures[0].get("stderr_uri"):
-        stderr_path = uri_to_path(matching_theorem_failures[0]["stderr_uri"])
-        if stderr_path is None or not stderr_path.is_file():
-            reasons.append("BEP recorded stderr_uri for failed RattleTheorem action, but file is unreadable")
-            action_stderr_text = ""
+    # Require action-owned stderr from BEP (never fall back to the combined Bazel log).
+    action_stderr_text = ""
+    if len(matching_theorem_failures) == 1:
+        act = matching_theorem_failures[0]
+        if act.get("stderr_uri"):
+            stderr_path = uri_to_path(act["stderr_uri"])
+            if stderr_path is None or not stderr_path.is_file():
+                reasons.append("BEP recorded stderr_uri for failed RattleTheorem action, but file is unreadable")
+            else:
+                action_stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
+        elif act.get("stderr_contents"):
+            action_stderr_text = str(act["stderr_contents"])
         else:
-            action_stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
+            reasons.append(
+                "failed RattleTheorem action in BEP lacks action-owned stderr (refusing combined log fallback)"
+            )
 
     # Scan BOTH the actual action stderr and combined Bazel log for infrastructure/ICE/syntax failures.
     combined_for_infra = f"{action_stderr_text}\n{log_text}"
@@ -1264,6 +1275,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    # Never leave a stale passing report behind if this invocation fails.
+    if args.json_out is not None:
+        args.json_out.unlink(missing_ok=True)
+
     try:
         if args.inspect_binary is not None:
             result = inspect_linked_binary(
@@ -1300,7 +1315,16 @@ def main(argv: list[str] | None = None) -> int:
     text = json.dumps(result, indent=2, sort_keys=True)
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(text + "\n", encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{args.json_out.name}.", suffix=".tmp", dir=args.json_out.parent
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+            os.replace(tmp_name, args.json_out)
+        except Exception:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
     print(text)
     return 0
 

@@ -116,8 +116,13 @@ mem_mb=${BAZEL_MEMORY_MB:-16000}
 export TMPDIR=$RATTLE_PROOFS/tmp
 mkdir -p -- "$TMPDIR" "$RATTLE_PROOFS/logs" || die "cannot create proof directories"
 bep_file=$(mktemp -- "$TMPDIR/prove-bep.XXXXXXXXXX.json") || die "cannot create build event file"
+staged_report=""
+if [ -n "$prove_report" ]; then
+  staged_report=$(mktemp -- "$TMPDIR/prove-report.XXXXXXXXXX.json") || die "cannot create staged report file"
+fi
 cleanup() {
   [ -n "${bep_file:-}" ] && rm -f -- "$bep_file"
+  [ -n "${staged_report:-}" ] && rm -f -- "$staged_report"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -142,7 +147,7 @@ fi
 if [ "$prove_mode" = "test" ]; then
   bazel_args+=(
     "--nocache_test_results"
-    "--test_output=errors"
+    "--test_output=all"
   )
 fi
 
@@ -160,22 +165,31 @@ echo "exit $r in ${elapsed_ms} ms, log $log"
 python3 "$here/verdict.py" \
   "$prove_mode" "$log" "$bep_file" "$r" "$prove_target" "$prove_dir_abs" "$repo_root" \
   "$RATTLE_SOURCE_COMMIT" "$RATTLE_COMPILER_SHA256" "$expected_compiler_label" \
-  "$prove_report" "$RATTLE_COMPILER_STAMP"
+  "$staged_report" "$RATTLE_COMPILER_STAMP"
 result=$?
 
-# Publish only complete logs, including failed builds. Concurrent copies to one
-# regular file leave the last copy there and preserve both private originals.
-if [ -n "$log_dest" ]; then
-  dest_dir=$(dirname -- "$log_dest")
-  mkdir -p -- "$dest_dir" || die "cannot create log directory $dest_dir"
-  if [ -L "$log_dest" ] || { [ -e "$log_dest" ] && [ ! -f "$log_dest" ]; }; then
-    cat -- "$log" > "$log_dest" || die "cannot write log to $log_dest"
+publish_file() {
+  local src=$1 dst=$2 label=$3
+  local dst_dir copy
+  dst_dir=$(dirname -- "$dst")
+  mkdir -p -- "$dst_dir" || die "cannot create $label directory $dst_dir"
+  if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -f "$dst" ]; }; then
+    cat -- "$src" > "$dst" || die "cannot write $label to $dst"
   else
-    copy=$(mktemp -- "$dest_dir/.prove.XXXXXXXXXX") || die "cannot stage log in $dest_dir"
-    if ! cp -- "$log" "$copy" || ! mv -fT -- "$copy" "$log_dest"; then
+    copy=$(mktemp -- "$dst_dir/.prove.XXXXXXXXXX") || die "cannot stage $label in $dst_dir"
+    if ! cp -- "$src" "$copy" || ! mv -fT -- "$copy" "$dst"; then
       rm -f -- "$copy"
-      die "cannot publish log to $log_dest"
+      die "cannot publish $label to $dst"
     fi
   fi
+}
+
+# Publish optional log copy BEFORE publishing the JSON report so a log publication
+# failure can never exit nonzero while leaving a passing report behind.
+if [ -n "$log_dest" ]; then
+  publish_file "$log" "$log_dest" "log"
+fi
+if [ -n "$prove_report" ] && [ -f "$staged_report" ]; then
+  publish_file "$staged_report" "$prove_report" "report"
 fi
 exit "$result"

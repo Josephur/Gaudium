@@ -58,6 +58,53 @@ _TEST_OK_RE = re.compile(r"^ok      (\S+)$")
 _TEST_FAILED_RE = re.compile(r"^FAILED  (\S+): ")
 _TEST_IGNORED_RE = re.compile(r"^ignored (\S+)$")
 _TEST_SUMMARY_RE = re.compile(r"^(\d+) passed, (\d+) failed$")
+_TEST_OUTPUT_HEADER_RE = re.compile(r"^==================== Test output for (\S+):$")
+_TEST_OUTPUT_END_LINE = "=" * 80
+_COMPILER_FLAG_PREFIXES = (
+    "--@rattle//bazel:rattle=",
+    "--@@rattle+//bazel:rattle=",
+)
+_COMPILER_FLAG_NAMES = (
+    "--@rattle//bazel:rattle",
+    "--@@rattle+//bazel:rattle",
+)
+
+
+def _extract_command_line_flags(
+    tokens: list[str],
+    compiler_flags: list[str],
+    output_group_flags: list[str],
+    all_flags: list[str],
+) -> None:
+    """Extract compiler, output_groups, and build-control flags from a Bazel argv list."""
+    i = 0
+    while i < len(tokens):
+        opt = tokens[i]
+        if not isinstance(opt, str):
+            i += 1
+            continue
+        all_flags.append(opt)
+        matched_compiler = False
+        for prefix in _COMPILER_FLAG_PREFIXES:
+            if opt.startswith(prefix):
+                compiler_flags.append(opt.split("=", 1)[1])
+                matched_compiler = True
+                break
+        if not matched_compiler and opt in _COMPILER_FLAG_NAMES and i + 1 < len(tokens):
+            nxt = tokens[i + 1]
+            if isinstance(nxt, str):
+                compiler_flags.append(nxt)
+            i += 2
+            continue
+        if opt.startswith("--output_groups="):
+            output_group_flags.append(opt.split("=", 1)[1])
+        elif opt == "--output_groups" and i + 1 < len(tokens):
+            nxt = tokens[i + 1]
+            if isinstance(nxt, str):
+                output_group_flags.append(nxt)
+            i += 2
+            continue
+        i += 1
 
 
 def sha256_file(path: Path) -> str:
@@ -138,7 +185,7 @@ def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
     named_sets: dict[str, dict[str, Any]] = {}
     target_configured_events: list[dict[str, Any]] = []
     target_completed_events: list[dict[str, Any]] = []
-    compiler_flags: list[str] = []
+    compiler_flags_by_source: dict[str, list[str]] = {}
     output_group_flags: list[str] = []
     cmd_line_flags: list[str] = []
     failed_actions: list[dict[str, Any]] = []
@@ -146,22 +193,53 @@ def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
     test_results: list[dict[str, Any]] = []
     test_summaries: list[dict[str, Any]] = []
     build_finished: dict[str, Any] | None = None
+    runner_counts: dict[str, int] | None = None
     want_norm = normalize_label(want_label)
 
     for ev in events:
         ev_id = ev.get("id", {})
         if "namedSet" in ev_id and "namedSetOfFiles" in ev:
             named_sets[ev_id["namedSet"]["id"]] = ev["namedSetOfFiles"]
+        if "unstructuredCommandLine" in ev:
+            args = ev["unstructuredCommandLine"].get("args", [])
+            if isinstance(args, list):
+                _extract_command_line_flags(
+                    args,
+                    compiler_flags_by_source.setdefault("unstructuredCommandLine", []),
+                    output_group_flags,
+                    cmd_line_flags,
+                )
         if "optionsParsed" in ev:
             opts = ev["optionsParsed"].get("cmdLine", []) + ev["optionsParsed"].get(
                 "explicitCmdLine", []
             )
-            cmd_line_flags.extend(opts)
-            for opt in opts:
-                if opt.startswith("--@rattle//bazel:rattle="):
-                    compiler_flags.append(opt.split("=", 1)[1])
-                if opt.startswith("--output_groups="):
-                    output_group_flags.append(opt.split("=", 1)[1])
+            _extract_command_line_flags(
+                opts,
+                compiler_flags_by_source.setdefault("optionsParsed", []),
+                output_group_flags,
+                cmd_line_flags,
+            )
+        if "structuredCommandLine" in ev:
+            scl = ev["structuredCommandLine"]
+            label = scl.get("commandLineLabel") or ev_id.get("structuredCommandLine", {}).get(
+                "commandLineLabel", ""
+            )
+            if label in ("", "original", "canonical"):
+                tokens: list[str] = []
+                for sec in scl.get("sections", []):
+                    for opt in sec.get("optionList", {}).get("option", []):
+                        cf = opt.get("combinedForm")
+                        if isinstance(cf, str) and cf:
+                            tokens.append(cf)
+                    for chunk in sec.get("chunkList", {}).get("chunk", []):
+                        if isinstance(chunk, str) and chunk:
+                            tokens.append(chunk)
+                _extract_command_line_flags(
+                    tokens,
+                    compiler_flags_by_source.setdefault(f"structuredCommandLine:{label or 'default'}", []),
+                    output_group_flags,
+                    cmd_line_flags,
+                )
         if "targetConfigured" in ev_id and "configured" in ev:
             lbl = normalize_label(ev_id["targetConfigured"].get("label", ""))
             if lbl == want_norm:
@@ -172,13 +250,16 @@ def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
                 target_completed_events.append(ev["completed"])
         if "action" in ev:
             act = ev["action"]
+            stderr_obj = act.get("stderr", {}) if isinstance(act.get("stderr"), dict) else {}
+            stdout_obj = act.get("stdout", {}) if isinstance(act.get("stdout"), dict) else {}
             act_info = {
                 "type": act.get("type", ""),
                 "label": normalize_label(act.get("label", "")),
                 "success": bool(act.get("success", False)),
                 "exit_code": act.get("exitCode", 0),
-                "stderr_uri": act.get("stderr", {}).get("uri", ""),
-                "stdout_uri": act.get("stdout", {}).get("uri", ""),
+                "stderr_uri": stderr_obj.get("uri", ""),
+                "stderr_contents": stderr_obj.get("contents", ""),
+                "stdout_uri": stdout_obj.get("uri", ""),
             }
             executed_actions.append(act_info)
             if not act_info["success"]:
@@ -188,11 +269,21 @@ def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
             if lbl == want_norm:
                 tr = ev["testResult"]
                 outputs: dict[str, Path] = {}
+                output_digests: dict[str, str] = {}
                 for item in tr.get("testActionOutput", []):
                     name = item.get("name", "")
                     path = uri_to_path(item.get("uri", ""))
                     if name and path is not None:
                         outputs[name] = path
+                        digest = item.get("digest", "")
+                        if isinstance(digest, str) and digest:
+                            output_digests[name] = digest
+                exec_info = tr.get("executionInfo", {})
+                cached_remotely = (
+                    bool(exec_info.get("cachedRemotely", False))
+                    if isinstance(exec_info, dict)
+                    else False
+                )
                 test_results.append(
                     {
                         "run": ev_id["testResult"].get("run"),
@@ -200,7 +291,9 @@ def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
                         "attempt": ev_id["testResult"].get("attempt"),
                         "status": tr.get("status", ""),
                         "cached_locally": bool(tr.get("cachedLocally", False)),
+                        "cached_remotely": cached_remotely,
                         "outputs": outputs,
+                        "output_digests": output_digests,
                     }
                 )
         if "testSummary" in ev_id and "testSummary" in ev:
@@ -230,6 +323,14 @@ def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
                 "overall_success": bool(fin.get("overallSuccess", False)),
                 "exit_code": exit_info.get("code") if isinstance(exit_info, dict) else None,
             }
+        if "buildMetrics" in ev:
+            action_summary = ev["buildMetrics"].get("actionSummary", {})
+            if isinstance(action_summary, dict) and isinstance(action_summary.get("runnerCount"), list):
+                counts: dict[str, int] = {}
+                for entry in action_summary["runnerCount"]:
+                    if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                        counts[entry["name"]] = int(entry.get("count", 0))
+                runner_counts = counts
 
     def collect_fileset(set_id: str, seen: set[str]) -> list[Path]:
         if set_id in seen or set_id not in named_sets:
@@ -260,6 +361,11 @@ def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
                 if fid:
                     target_files.extend(collect_fileset(fid, seen))
 
+    compiler_flags = [
+        vals[-1]
+        for vals in compiler_flags_by_source.values()
+        if vals
+    ]
     target_kinds = sorted(
         {cfg["targetKind"] for cfg in target_configured_events if isinstance(cfg.get("targetKind"), str)}
     )
@@ -272,6 +378,7 @@ def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
         and all(bool(ev.get("success", False)) for ev in target_completed_events),
         "target_files": list(dict.fromkeys(target_files)),
         "compiler_flags": compiler_flags,
+        "compiler_flags_by_source": {k: v for k, v in compiler_flags_by_source.items() if v},
         "output_group_flags": output_group_flags,
         "cmd_line_flags": cmd_line_flags,
         "executed_actions": executed_actions,
@@ -280,6 +387,10 @@ def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
         "test_summary": test_summaries[0] if len(test_summaries) == 1 else None,
         "test_summaries": test_summaries,
         "build_finished": build_finished,
+        "runner_counts": runner_counts,
+        "disk_cache_hits": (
+            runner_counts.get("disk cache hit", 0) if runner_counts is not None else None
+        ),
     }
 
 
@@ -342,18 +453,41 @@ def read_checked_logic_hashes(bin_root: Path) -> dict[str, Any]:
     }
 
 
+def check_bep_compiler_selection(
+    bep_info: dict[str, Any], target: str, expected_compiler_label: str = EXPECTED_COMPILER_LABEL
+) -> tuple[bool, list[str]]:
+    """Require BEP to record the expected OpenRattle compiler label and refuse proof-skipping flags."""
+    reasons: list[str] = []
+    substituted = False
+    flags = bep_info.get("compiler_flags") or []
+    if not flags:
+        reasons.append(
+            f"BEP did not record --@rattle//bazel:rattle={expected_compiler_label} for {target}"
+        )
+    else:
+        for got in flags:
+            if got != expected_compiler_label:
+                substituted = True
+                reasons.append(
+                    f"compiler label substituted for {target}: "
+                    f"expected {expected_compiler_label}, got {got}"
+                )
+    if any("code" in og.split(",") for og in bep_info.get("output_group_flags", [])):
+        reasons.append(f"refused --output_groups=code for {target} (skips proofs)")
+    if any(
+        flag == "--nobuild" or flag == "--build=false"
+        for flag in bep_info.get("cmd_line_flags", [])
+    ):
+        reasons.append(f"refused --nobuild for {target} (skips building and proving)")
+    return substituted, reasons
+
+
 def verify_bep_compiler_and_groups(
     bep_info: dict[str, Any], target: str, expected_compiler_label: str = EXPECTED_COMPILER_LABEL
 ) -> None:
-    if bep_info["compiler_flags"]:
-        final_flag = bep_info["compiler_flags"][-1]
-        if final_flag != expected_compiler_label:
-            raise RuntimeError(
-                f"compiler substitution detected for {target}: "
-                f"expected {expected_compiler_label}, got {final_flag}"
-            )
-    if any("code" in og.split(",") for og in bep_info["output_group_flags"]):
-        raise RuntimeError(f"refused --output_groups=code for {target} (skips proofs)")
+    _, reasons = check_bep_compiler_selection(bep_info, target, expected_compiler_label)
+    if reasons:
+        raise RuntimeError("; ".join(reasons))
 
 
 def check_proof_siblings(binary: Path, binary_sha: str, link_mode: str, proof_status: str) -> list[str]:
@@ -629,18 +763,64 @@ def parse_rattle_test_list(test_list_path: Path, target: str) -> dict[str, Any]:
     }
 
 
-def parse_rattle_test_log(
-    test_log_path: Path,
+def _strip_bazel_test_log_header(lines: list[str]) -> list[str]:
+    """Strip Bazel's 3-line `exec PAGER / Executing tests from ... / ---` test.log preamble."""
+    if (
+        len(lines) >= 3
+        and lines[0].startswith("exec ${PAGER:-")
+        and lines[1].startswith("Executing tests from ")
+        and set(lines[2].strip()) == {"-"}
+        and len(lines[2].strip()) >= 10
+    ):
+        return lines[3:]
+    return lines
+
+
+def extract_invocation_test_output(log_path: Path, target: str) -> list[str]:
+    """Extract the `--test_output=all` block for `target` from the invocation-private Bazel log."""
+    want_norm = normalize_label(target)
+    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    blocks: list[list[str]] = []
+    i = 0
+    while i < len(lines):
+        m = _TEST_OUTPUT_HEADER_RE.match(lines[i])
+        if m and normalize_label(m.group(1)) == want_norm:
+            body: list[str] = []
+            i += 1
+            closed = False
+            while i < len(lines):
+                if lines[i] == _TEST_OUTPUT_END_LINE:
+                    closed = True
+                    break
+                body.append(lines[i])
+                i += 1
+            if not closed:
+                raise RuntimeError(
+                    f"{target}: truncated Test output block in invocation-private log"
+                )
+            blocks.append(body)
+        i += 1
+    if len(blocks) == 0:
+        raise RuntimeError(
+            f"{target}: invocation-private Bazel log lacks '--test_output=all' block for {want_norm}"
+        )
+    if len(blocks) > 1:
+        raise RuntimeError(
+            f"{target}: invocation-private Bazel log contains {len(blocks)} Test output blocks "
+            f"for {want_norm}"
+        )
+    return blocks[0]
+
+
+def _parse_rattle_test_lines(
+    lines: list[str],
     target: str,
+    source_label: str,
     test_list_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Parse Bazel's `test.log` from OpenRattle `run_tests.sh` and cross-check counts."""
-    if not test_log_path.is_file() or test_log_path.stat().st_size == 0:
-        raise RuntimeError(f"{target}: missing or empty Bazel test.log")
-    lines = test_log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     non_empty = [line for line in lines if line.strip()]
     if not non_empty:
-        raise RuntimeError(f"{target}: Bazel test.log is blank")
+        raise RuntimeError(f"{target}: {source_label} is blank")
 
     passed_names: list[str] = []
     failed_names: list[str] = []
@@ -656,7 +836,7 @@ def parse_rattle_test_log(
     summary_match = _TEST_SUMMARY_RE.match(non_empty[-1].strip())
     if not summary_match:
         raise RuntimeError(
-            f"{target}: test.log does not end with OpenRattle summary line "
+            f"{target}: {source_label} does not end with OpenRattle summary line "
             f"'<N> passed, <M> failed' (got {non_empty[-1]!r})"
         )
     summary_passed = int(summary_match.group(1))
@@ -664,32 +844,32 @@ def parse_rattle_test_log(
 
     if summary_passed != len(passed_names):
         raise RuntimeError(
-            f"{target}: test.log summary reports {summary_passed} passed, "
+            f"{target}: {source_label} summary reports {summary_passed} passed, "
             f"but observed {len(passed_names)} 'ok' lines"
         )
     if summary_failed != len(failed_names):
         raise RuntimeError(
-            f"{target}: test.log summary reports {summary_failed} failed, "
+            f"{target}: {source_label} summary reports {summary_failed} failed, "
             f"but observed {len(failed_names)} 'FAILED' lines"
         )
     if summary_failed != 0:
         raise RuntimeError(
-            f"{target}: test.log reported {summary_failed} failed test(s): {failed_names}"
+            f"{target}: {source_label} reported {summary_failed} failed test(s): {failed_names}"
         )
     if summary_passed == 0:
         raise RuntimeError(
-            f"{target}: test.log reported 0 passed tests (ignored: {len(ignored_names)})"
+            f"{target}: {source_label} reported 0 passed tests (ignored: {len(ignored_names)})"
         )
 
     if test_list_info is not None:
         if passed_names != test_list_info["expected_run_names"]:
             raise RuntimeError(
-                f"{target}: test.log passed tests ({len(passed_names)}) do not match "
+                f"{target}: {source_label} passed tests ({len(passed_names)}) do not match "
                 f"test-list non-ignored tests ({len(test_list_info['expected_run_names'])})"
             )
         if ignored_names != test_list_info["expected_ignored_names"]:
             raise RuntimeError(
-                f"{target}: test.log ignored tests ({len(ignored_names)}) do not match "
+                f"{target}: {source_label} ignored tests ({len(ignored_names)}) do not match "
                 f"test-list ignored tests ({len(test_list_info['expected_ignored_names'])})"
             )
 
@@ -699,7 +879,47 @@ def parse_rattle_test_log(
         "ignored_count": len(ignored_names),
         "passed_names": passed_names,
         "ignored_names": ignored_names,
-        "test_log_sha256": sha256_file(test_log_path),
+    }
+
+
+def parse_rattle_test_log(
+    test_log_path: Path,
+    target: str,
+    test_list_info: dict[str, Any] | None = None,
+    *,
+    invocation_log_path: Path | None = None,
+    expected_test_log_digest: str | None = None,
+) -> dict[str, Any]:
+    """Parse Bazel's `test.log`, bind it to the invocation-private log, and cross-check counts."""
+    if not test_log_path.is_file() or test_log_path.stat().st_size == 0:
+        raise RuntimeError(f"{target}: missing or empty Bazel test.log")
+    test_log_sha = sha256_file(test_log_path)
+    if expected_test_log_digest is not None and test_log_sha != expected_test_log_digest:
+        raise RuntimeError(
+            f"{target}: test.log digest {test_log_sha} does not match BEP testActionOutput "
+            f"digest {expected_test_log_digest}"
+        )
+    log_lines = test_log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    parsed = _parse_rattle_test_lines(log_lines, target, "test.log", test_list_info=test_list_info)
+
+    invocation_bound = False
+    if invocation_log_path is not None:
+        private_lines = extract_invocation_test_output(invocation_log_path, target)
+        _parse_rattle_test_lines(
+            private_lines, target, "invocation test output", test_list_info=test_list_info
+        )
+        disk_body = _strip_bazel_test_log_header(log_lines)
+        if disk_body != private_lines:
+            raise RuntimeError(
+                f"{target}: on-disk test.log body does not match invocation-private Bazel "
+                "test output (test.log may have been modified after execution)"
+            )
+        invocation_bound = True
+
+    return {
+        **parsed,
+        "test_log_sha256": test_log_sha,
+        "test_log_bound_to_invocation": invocation_bound,
     }
 
 
@@ -752,7 +972,7 @@ def check_io_harness(
 
 
 def _check_bep_test_execution(
-    bep_info: dict[str, Any], target: str, test_list_info: dict[str, Any]
+    bep_info: dict[str, Any], target: str, test_list_info: dict[str, Any], *, log_path: Path
 ) -> dict[str, Any]:
     summaries = bep_info.get("test_summaries", [])
     summary = bep_info.get("test_summary")
@@ -782,13 +1002,22 @@ def _check_bep_test_execution(
                 f"{target}: BEP testResult was served from local cache; "
                 "refusing cached test run (require --nocache_test_results)"
             )
+        if tr.get("cached_remotely"):
+            raise RuntimeError(
+                f"{target}: BEP testResult was served from remote/disk cache "
+                "(executionInfo.cachedRemotely=true); refusing cached test run"
+            )
 
     log_paths: list[Path] = []
+    expected_digests: set[str] = set()
     for tr in results:
-        log_path = tr.get("outputs", {}).get("test.log")
-        if log_path is None:
+        log_out = tr.get("outputs", {}).get("test.log")
+        if log_out is None:
             raise RuntimeError(f"{target}: BEP testResult did not record a test.log output")
-        log_paths.append(log_path)
+        log_paths.append(log_out)
+        digest = tr.get("output_digests", {}).get("test.log")
+        if digest:
+            expected_digests.add(digest)
     summary_passed = [p.resolve() for p in summary["passed"]]
     for lp in log_paths:
         if lp.resolve() not in summary_passed:
@@ -799,13 +1028,22 @@ def _check_bep_test_execution(
         raise RuntimeError(
             f"{target}: ambiguous test.log outputs across {len(log_paths)} testResult events"
         )
+    if len(expected_digests) > 1:
+        raise RuntimeError(f"{target}: conflicting test.log digests across testResult events")
 
-    parsed = parse_rattle_test_log(log_paths[0], target, test_list_info=test_list_info)
+    parsed = parse_rattle_test_log(
+        log_paths[0],
+        target,
+        test_list_info=test_list_info,
+        invocation_log_path=log_path,
+        expected_test_log_digest=next(iter(expected_digests), None),
+    )
     return {
         "overall_status": summary["overall_status"],
         "total_run_count": summary["total_run_count"],
         "attempt_count": summary["attempt_count"],
         "cached_locally": False,
+        "cached_remotely": False,
         "test_list_sha256": test_list_info["test_list_sha256"],
         **parsed,
     }
@@ -908,18 +1146,12 @@ def evaluate_prove_run(
             failure_reasons.append(
                 f"BEP buildFinished reported unsuccessful build: {finished}"
             )
-        if bep_info["compiler_flags"]:
-            final_compiler_flag = bep_info["compiler_flags"][-1]
-            if final_compiler_flag != expected_compiler_label:
-                compiler_substituted = True
-                failure_reasons.append(
-                    f"compiler label substituted: expected {expected_compiler_label}, "
-                    f"got {final_compiler_flag}"
-                )
-        if any("code" in og.split(",") for og in bep_info["output_group_flags"]):
-            failure_reasons.append("output_groups=code requested (skips proofs)")
-        if any(flag == "--nobuild" or flag == "--build=false" for flag in bep_info["cmd_line_flags"]):
-            failure_reasons.append("refused --nobuild (skips building and proving)")
+        sub_detected, compiler_reasons = check_bep_compiler_selection(
+            bep_info, target, expected_compiler_label
+        )
+        if sub_detected:
+            compiler_substituted = True
+        failure_reasons.extend(compiler_reasons)
 
         expected_rule_kind = {
             "library": "_library rule",
@@ -1065,7 +1297,9 @@ def evaluate_prove_run(
                     )
                     cand_linked_sha = sha256_file(linked_theorem_file)
                     cand_linked_summary = compact_theorem_summary(linked_theorem)
-                    cand_tests_info = _check_bep_test_execution(bep_info, target, test_list_info)
+                    cand_tests_info = _check_bep_test_execution(
+                        bep_info, target, test_list_info, log_path=log_path
+                    )
                 except (RuntimeError, ValueError) as exc:
                     failure_reasons.append(str(exc))
                 else:
@@ -1086,17 +1320,24 @@ def evaluate_prove_run(
         workspace_rel = "<external>"
 
     is_default_target = (
-        mode == "library"
+        status == "passed"
+        and mode == "library"
         and workspace_rel == "gaudium/rattle/rt"
         and normalize_label(target) == "//:gaudium_rt"
     )
+    open_goals_value: int | None = goals if (goals > 0 or (rc == 0 and log_path.is_file())) else None
+    disk_cache_hits = bep_info.get("disk_cache_hits") if bep_info is not None else None
+    runner_counts = bep_info.get("runner_counts") if bep_info is not None else None
 
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "mode": mode,
+        "requested_mode": mode,
         "bazel_command": bazel_command,
         "proof_kind": proof_kind,
-        "produces_executable": mode == "program",
+        "requested_proof_kind": proof_kind,
+        "verified_proof_kind": proof_kind if status == "passed" else None,
+        "produces_executable": status == "passed" and mode == "program",
         "certifies_unproved_mixed_host_binary": False,
         "workspace_rel": workspace_rel,
         "target": normalize_label(target),
@@ -1107,7 +1348,8 @@ def evaluate_prove_run(
         "compiler_substituted": compiler_substituted,
         "status": status,
         "bazel_exit_code": rc,
-        "open_goals": goals,
+        "open_goals": open_goals_value,
+        "observed_open_goals": goals,
         "errors": errors,
         "failure_reasons": failure_reasons,
         "openrattle_commit": commit,
@@ -1115,6 +1357,18 @@ def evaluate_prove_run(
         "compiler_stamp": compiler_stamp,
         "workspace_sources_sha256": sha256_workspace_inputs(prove_dir),
         "logic_hashes_sha256": logic_hashes_sha,
+        "evidence_scope": {
+            "artifact_validation": "passed" if status == "passed" else "failed",
+            "fresh_action_execution_established": False,
+            "fresh_test_execution_established": status == "passed" and mode == "test",
+            "disk_cache_hits_observed": disk_cache_hits,
+            "runner_counts": runner_counts,
+            "note": (
+                "Validates the target's checked proof artifacts, digests, compiler selection, "
+                "stamp, logic list and BEP completion. Shared disk-cache hits reuse verified "
+                "action outputs and do not establish fresh prover execution."
+            ),
+        },
     }
     if mode == "library":
         report.update(
@@ -1147,7 +1401,12 @@ def evaluate_prove_run(
             }
         )
 
-    output_lines = [*errors, *goal_lines, f"{goals} open goals"]
+    goals_summary = (
+        f"{open_goals_value} open goals"
+        if open_goals_value is not None
+        else f"open goals not established (bazel exit {rc})"
+    )
+    output_lines = [*errors, *goal_lines, goals_summary]
     if status == "passed":
         if mode == "library":
             assert theorem_summary is not None
