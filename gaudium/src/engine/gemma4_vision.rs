@@ -46,6 +46,9 @@ pub mod run;
 #[path = "gemma4_vision_tests.rs"]
 pub(crate) mod tests;
 
+/// LayerNorm epsilon of the unified embedder (the library's default: its config has no field).
+pub const LN_EPS: f32 = 1e-5;
+
 /// The family's image text: the template writes the pad, the processor puts the begin and end
 /// tokens around it (read from `tokenizer_config.json` when there is one).
 const IMAGE_TOKEN: &str = "<|image|>";

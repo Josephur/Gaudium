@@ -22,7 +22,7 @@ use crate::engine::direct_lanes::Refused;
 use crate::engine::direct_vit::rows::{par_rows, wide};
 use crate::engine::direct_vit::{Bounds, DirectVit, Form, LayerWeights, Norm, Patches, Projection, SandwichWeights, Tower};
 use crate::engine::gemma4::vision::run::{bf16_of, bf16_vals, layer_bound, layer_tensor, G4vGeo};
-use crate::engine::gemma4::vision::{graphs::LN_EPS, merged_positions, tower_pairs, tower_positions, tower_table_holds, G4vDims, G4vKind};
+use crate::engine::gemma4::vision::{merged_positions, tower_pairs, tower_positions, tower_table_holds, G4vDims, G4vKind, LN_EPS};
 use crate::engine::shared::lease::Lease;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::hostmem::Stage;

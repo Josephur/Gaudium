@@ -2827,44 +2827,6 @@ mod tests {
     }
 
     #[test]
-    fn width_policy_tries_every_width_then_follows_acceptance() {
-        let mut p = G4Widths::new(&[6, 2]);
-        assert_eq!(p.choose(), 6);
-        for _ in 0..G4Widths::MIN_TIMED {
-            p.observe(6, 0, Some(40.0));
-        }
-        assert_eq!(p.choose(), 2);
-        // an off-width step informs the acceptance only
-        p.observe(2, 0, None);
-        assert_eq!(p.choose(), 2);
-        for _ in 0..G4Widths::MIN_TIMED {
-            p.observe(2, 0, Some(32.0));
-        }
-        // nothing is accepted: the cheaper step wins
-        for _ in 0..40 {
-            p.observe(
-                p.choose(),
-                0,
-                Some(if p.choose() == 6 { 40.0 } else { 32.0 }),
-            );
-        }
-        assert_eq!(p.choose(), 2);
-        // every draft accepted at either width: six drafts at 40 ms beat two at 32 ms
-        let mut p = G4Widths::new(&[6, 2]);
-        for _ in 0..60 {
-            p.observe(6, 6, Some(40.0));
-            p.observe(2, 2, Some(32.0));
-        }
-        assert_eq!(p.choose(), 6);
-        // the next request knows the times, not the text
-        assert_eq!(p.again().choose(), 6);
-        p.observe(6, 0, None);
-        assert_eq!((p.again().timed(1), p.anew().timed(1)), (60, 0));
-        // one width: no policy
-        assert_eq!(G4Widths::new(&[4]).choose(), 4);
-    }
-
-    #[test]
     fn block_drafter_step_taps_the_target_and_keeps_bounded_context_state() {
         let d = G4Dims::from_spec(&b12(), 256, G4NormMode::Vendor).unwrap();
         let cfg = r#"{

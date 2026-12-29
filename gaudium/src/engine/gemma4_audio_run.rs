@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::graphs::{graphs, is_weight, BOUNDS, CHAIN_TENSORS, CLAMPED, LAYER_WEIGHTS};
+use super::graphs::{graphs, is_weight, BOUNDS, CHAIN_TENSORS, CLAMPED};
 use super::{audio_model, encoder_inputs, AudioBudget, G4aDims, G4aKind, RAW_ROWS};
 use crate::audio::ClipFeatures;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
@@ -108,6 +108,19 @@ impl G4aPlan {
 // ============================================================================
 // Weights
 // ============================================================================
+
+/// The key scale of the attention: ln(1 + e) / ln 2 (the reference's `k_scale`).
+pub fn key_scale() -> f32 {
+    ((1.0f64 + std::f64::consts::E).ln() / std::f64::consts::LN_2) as f32
+}
+
+/// Weight kinds of one encoder layer: `ab_<kind>` in the generic recipe, `A<l>_<kind>` on the
+/// card. Norm weights are BF16 (`f1_post_w` / `f2_post_w` carry the residual weight), the
+/// distance table `rel` and the query scale `qs` f32 in the kernel's lane order.
+pub const LAYER_WEIGHTS: &[&str] = &[
+    "f1_pre_w", "f1a_W", "f1b_W", "f1_post_w", "npre_w", "q_W", "k_W", "v_W", "rel", "qs", "post_W", "npost_w",
+    "lpre_w", "ls_W", "dw_W", "cn_w", "le_W", "f2_pre_w", "f2a_W", "f2b_W", "f2_post_w", "nout_w",
+];
 
 fn bf16_of<'a>(store: &'a SafetensorsStore, name: &str, count: u64) -> Result<std::borrow::Cow<'a, [u8]>, String> {
     let meta = store

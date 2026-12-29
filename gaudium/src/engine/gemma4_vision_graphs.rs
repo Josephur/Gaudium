@@ -14,7 +14,7 @@
 //! - the host hands the patches over in pooling order (`super::pooling_order`), so the sum of a
 //!   block is one GEMM of the view `{pool^2 hid, N / pool^2}` with a 0 / 1 matrix.
 
-use super::{G4vDims, G4vKind};
+use super::{G4vDims, G4vKind, LN_EPS};
 use crate::engine::gemma4::G4Dims;
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, TensorId};
@@ -49,9 +49,6 @@ const _: () = {
     assert!(std::mem::size_of::<SoftmaxParams>() == 4);
     assert!(std::mem::size_of::<CastParams>() == 4);
 };
-
-/// LayerNorm epsilon of the unified embedder (the library's default: its config has no field).
-pub const LN_EPS: f32 = 1e-5;
 
 /// Weight kinds of one encoder layer: `vb_<kind>` in the generic recipe, `V<l>_<kind>` on the
 /// card. Norm weights over the tower width are BF16 (the row-norm kernel converts them like the

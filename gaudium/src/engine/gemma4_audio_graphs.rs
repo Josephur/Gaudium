@@ -26,6 +26,7 @@
 //! their formula in f32. Not applied: the reference's clamps to +-`gradient_clipping` (1e10), which
 //! no finite activation reaches.
 
+use super::run::{key_scale, LAYER_WEIGHTS};
 use super::{G4aDims, G4aKind, RAW_ROWS, TAPS};
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, TensorId};
@@ -44,18 +45,6 @@ pub const G4A_ELFS: &[&str] = &[
     "GAUDIUM_GALNRELU_ELF",
 ];
 
-/// The key scale of the attention: ln(1 + e) / ln 2 (the reference's `k_scale`).
-pub fn key_scale() -> f32 {
-    ((1.0f64 + std::f64::consts::E).ln() / std::f64::consts::LN_2) as f32
-}
-
-/// Weight kinds of one encoder layer: `ab_<kind>` in the generic recipe, `A<l>_<kind>` on the
-/// card. Norm weights are BF16 (`f1_post_w` / `f2_post_w` carry the residual weight), the
-/// distance table `rel` and the query scale `qs` f32 in the kernel's lane order.
-pub const LAYER_WEIGHTS: &[&str] = &[
-    "f1_pre_w", "f1a_W", "f1b_W", "f1_post_w", "npre_w", "q_W", "k_W", "v_W", "rel", "qs", "post_W", "npost_w",
-    "lpre_w", "ls_W", "dw_W", "cn_w", "le_W", "f2_pre_w", "f2a_W", "f2b_W", "f2_post_w", "nout_w",
-];
 /// The clamped projections of a layer, and the four bounds of each.
 pub const CLAMPED: &[&str] = &["f1a", "f1b", "q", "k", "v", "post", "ls", "le", "f2a", "f2b"];
 pub const BOUNDS: &[&str] = &["imin", "imax", "omin", "omax"];
