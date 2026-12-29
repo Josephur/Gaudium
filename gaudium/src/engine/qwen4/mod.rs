@@ -1845,7 +1845,7 @@ impl HostPle {
             if d.ram_rows == 0 && d.disk_rows == 0 {
                 continue;
             }
-            eprintln!(
+            crate::log_behind!(
                 "[gaudium] PLE L{layer} req: ram_rows={} disk_rows={} disk_wait={:.2}ms (ram={:.2}/{:.2} GiB chunks={}/{})",
                 d.ram_rows,
                 d.disk_rows,

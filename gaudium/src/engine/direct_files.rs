@@ -352,7 +352,7 @@ impl Tally {
     /// A prompt of `rows` rows that was to be saved is not.
     fn skip(&self, rows: u64, why: &str) {
         self.skipped.fetch_add(1, Relaxed);
-        eprintln!("[gaudium] saved prompts: a prompt of {rows} rows is not saved: {why}");
+        crate::log_behind!("[gaudium] saved prompts: a prompt of {rows} rows is not saved: {why}");
     }
 
     fn stats(&self) -> FileStats {
@@ -556,7 +556,7 @@ impl Saver {
                     drive.keep_speeds();
                     settle();
                     tally.wrote(body);
-                    eprintln!("[gaudium] saved prompts: {}", moved("saved", rows, body, t0, &path));
+                    crate::log_behind!("[gaudium] saved prompts: {}", moved("saved", rows, body, t0, &path));
                 }
                 Err(Fault::File(why) | Fault::Slow(why)) => {
                     settle();
@@ -994,7 +994,7 @@ impl Shelf {
                 Ok(path) => {
                     self.drive.keep_speeds();
                     self.tally.wrote(body);
-                    eprintln!("[gaudium] saved prompts: {}", moved("saved", rows, body, t0, &path));
+                    crate::log_behind!("[gaudium] saved prompts: {}", moved("saved", rows, body, t0, &path));
                 }
                 Err(Fault::File(why) | Fault::Slow(why)) => not(why),
                 Err(Fault::Card(why)) => {
@@ -1029,7 +1029,7 @@ impl Shelf {
         let (t0, rows, other_build, body) = (Instant::now(), file.rows, file.other_build, self.contents.body(file.rows));
         let Some(file) = self.drive.offer(file, body, &gone) else { return };
         let (tiles, ids) = ( rows / self.tile, &prompt[..rows as usize + 1]);
-        let not = |why: String| eprintln!("[gaudium] saved prompts: not restored: {why}");
+        let not = |why: String| crate::log_behind!("[gaudium] saved prompts: not restored: {why}");
         let need = [self.tile_bytes as u64, self.state.iter().sum::<usize>() as u64];
         let opened = lock().open_incoming(self.id, self.tile, ids, marks, tiles, need);
         let entry = match opened {
@@ -1048,7 +1048,7 @@ impl Shelf {
         let mut store = lock();
         match read {
             Ok(path) => {
-                eprintln!("[gaudium] saved prompts: {}, to host memory; reading them takes about {:.1} s", moved("restored", rows, body, t0, &path), reading.as_secs_f64());
+                crate::log_behind!("[gaudium] saved prompts: {}, to host memory; reading them takes about {:.1} s", moved("restored", rows, body, t0, &path), reading.as_secs_f64());
                 if other_build {
                     warn_other_build();
                 }

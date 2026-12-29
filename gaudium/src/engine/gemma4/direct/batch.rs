@@ -613,7 +613,7 @@ impl LaneEngine for Engine {
     /// Lands the prompt in the lane's own caches, and its readout in the lane's row of the step's.
     fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()> {
         if let Some(heard) = self.media.as_ref().and_then(|m| m.heard(lane)) {
-            eprintln!("[g4-direct] lane {lane} audio: {heard}");
+            crate::log_behind!("[g4-direct] lane {lane} audio: {heard}");
         }
         self.staged(|s, r| s.done(&mut r.session, lane, rows, 0))?;
         let (token, row) = (self.resident.token()?, self.resident.logits(0)?);
