@@ -3,7 +3,6 @@
 
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::json::{parse_json, JsonValue as J};
-use crate::model_spec::{ModelFamily, ModelSpec};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -183,23 +182,11 @@ impl Options {
                 view::check(dir, patch).map_err(|e| format!("{id}: {e}"))?;
             }
         } else if initial.is_some() || !live.is_empty() {
-            validate_model(dir, &crate::engine::model_spec(dir)?)?;
+            let family = crate::engine::model_spec(dir)?.family;
+            return Err(format!("{id}: {FLAG} requires a Direct model whose loader reads edited weights (got {family:?})"));
         }
         Ok(())
     }
-}
-
-pub(crate) fn validate_model(path: &Path, spec: &ModelSpec) -> Result<(), String> {
-    if spec.family != ModelFamily::Gemma4
-        || spec.fp8_quantized
-        || crate::gguf::looks_like_gguf(path)
-    {
-        return Err(format!(
-            "{FLAG} requires a Direct model whose loader reads edited weights, or a Gemma 4 BF16 Safetensors checkpoint (got {:?})",
-            spec.family
-        ));
-    }
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -568,14 +555,6 @@ impl Edit {
 
 #[cfg(test)]
 mod tests;
-
-/// Failure after device I/O begins invalidates the resident engine. A rejected request
-/// leaves its weights unchanged.
-#[derive(Debug)]
-pub enum LiveError {
-    Rejected(String),
-    Device(String),
-}
 
 /// The live patch of the resident model, and the ones Direct models are to be loaded with.
 #[derive(Debug, Default)]

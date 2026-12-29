@@ -315,7 +315,6 @@ pub(super) fn run_server_with_selection(
         }
         let mut vision = vision_serve_of(&cfg, &entry.id, &entry.dir, max_ctx)
             .map_err(|e| format!("vision input of '{}': {e}", entry.id))?;
-        // the graph engine of Gemma 4 reads images only
         let direct = comparison.as_ref().is_some_and(|c| c.direct_alias(&entry.id));
         if direct {
             crate::engine::settle_values(&mut spec, || engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx).0);
@@ -324,7 +323,7 @@ pub(super) fn run_server_with_selection(
             let apply = crate::steer::apply_status_for(spec.family, direct);
             if !apply.wired {
                 eprintln!(
-                    "[server] model '{}': --steer reads and reports only on this engine ({})",
+                    "[server] model '{}': --steer changes nothing on this engine ({})",
                     entry.id, apply.why
                 );
             }

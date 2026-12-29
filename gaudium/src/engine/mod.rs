@@ -504,10 +504,6 @@ pub trait GenEngine: Send {
         None
     }
 
-    /// Exclusive, idle engine only. A device error requires disposal before another request.
-    fn patch_weights(&mut self, _selection: &crate::weight_patch::Selection) -> Result<(), crate::weight_patch::LiveError> {
-        Err(crate::weight_patch::LiveError::Rejected("live weight patches are unavailable on this engine".into()))
-    }
     fn spec(&self) -> &ModelSpec;
     fn max_ctx(&self) -> u64;
     /// Exact 5-category HBM ledger bytes `[weights, kv, state, scratch, workspace]`.

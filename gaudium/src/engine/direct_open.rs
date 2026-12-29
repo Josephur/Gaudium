@@ -1010,12 +1010,6 @@ impl GenEngine for EditedEngine {
     fn media_device_id(&self) -> Option<u32> {
         self.engine.media_device_id()
     }
-    fn patch_weights(
-        &mut self,
-        selection: &crate::weight_patch::Selection,
-    ) -> Result<(), crate::weight_patch::LiveError> {
-        self.engine.patch_weights(selection)
-    }
     fn spec(&self) -> &ModelSpec {
         self.engine.spec()
     }

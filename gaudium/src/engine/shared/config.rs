@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use crate::engine::shared::kv::TILE_MAX;
 use crate::engine::rope;
 use crate::engine::shared::kv::KV_CHUNK;
 use crate::engine::shared::moe_cache_tier::MoeCacheTier;
@@ -22,7 +21,6 @@ pub struct Qwen3Config {
     pub max_ctx: u64,
     pub cache_dir: Option<PathBuf>,
     pub no_cache: bool,
-    pub prefill_tile: u64,
     pub verbose: bool,
     /// `--mind-reader`: the probes file of this model (`nic::options::probes_for`), if any.
     pub probes_file: Option<PathBuf>,
@@ -170,7 +168,6 @@ impl Qwen3Config {
             max_ctx: KV_CHUNK,
             cache_dir: None,
             no_cache: false,
-            prefill_tile: TILE_MAX,
             verbose: false,
             probes_file: crate::nic::options::get().probes_for(None),
             live_patches: Vec::new(),
