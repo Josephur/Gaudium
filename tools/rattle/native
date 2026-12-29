@@ -2,6 +2,7 @@
 """Build a host program from source with OpenRattle, without running Cargo."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -16,13 +17,23 @@ import identity  # noqa: E402
 ENGINE = Path(__file__).resolve().parents[2] / "gaudium"
 # Dependency order. The last crate is the entry point. Use the original Rust
 # edition for shared sources and the file's dialect for OpenRattle sources.
+SNAPSHOT = ("gaudium_snapshot", "snapshot/src/openrattle.rs")
+FILES = ("gaudium_files", "files/src/lib.rs")
 PROGRAMS = {
     "checkpoint": [
-        ("gaudium_snapshot", "snapshot/src/openrattle.rs"),
-        ("gaudium_files", "files/src/lib.rs"),
+        SNAPSHOT,
+        FILES,
         ("gaudium_text", "text/src/lib.rs"),
         ("gaudium_tokens", "src/cli/tokens.rs"),
         ("gaudium_checkpoint", "checkpoint/src/main.rt"),
+    ],
+    "host-check": [
+        SNAPSHOT,
+        FILES,
+        ("gaudium_both", "both/src/lib.rs"),
+        ("gaudium_base", "base/src/openrattle_media.rs"),
+        ("gaudium_pictures", "pictures/src/lib.rs"),
+        ("gaudium_host_check", "pictures/tests/host_contract.rs"),
     ],
 }
 
@@ -34,8 +45,10 @@ def source_hash(crates):
         files = [root] if name == "gaudium_tokens" else sorted(
             p for p in root.parent.rglob("*") if p.suffix in {".rs", ".rt"} and p.is_file()
         )
+        if name == "gaudium_pictures":
+            files.append(ENGINE.parent / "third_party/pdf-core14-metrics/metrics.rs")
         for path in files:
-            digest.update(f"{identity.sha256_file(path)}  {path.relative_to(ENGINE)}\n".encode())
+            digest.update(f"{identity.sha256_file(path)}  {path.relative_to(ENGINE.parent)}\n".encode())
     return digest.hexdigest()
 
 
@@ -57,6 +70,12 @@ def compile_program(crates, tool, work, binary):
     for name, entry in crates:
         print(f"OpenRattle {name}", file=sys.stderr)
         args = ["--crate-name", name, "--edition", f"{name}/2021", *interfaces]
+        if name == "gaudium_base":
+            args.extend(["--feature", "gaudium_base/openrattle-native"])
+        if name == "gaudium_pictures":
+            # Core14 metrics are shared data under the repository root.
+            args.extend(["--source-folder", f"{name}/{ENGINE.parent}"])
+            entry = ENGINE / entry
         base = work / name
         run(compiler, "interface", *args, "--codegen-output", base.with_suffix(".rtc"),
             "--output", base.with_suffix(".rti"), entry)
@@ -101,8 +120,12 @@ def main():
         }
         manifest = binary.with_suffix(".json")
         manifest.write_text(json.dumps(info, indent=2, sort_keys=True) + "\n")
-        manifest.replace(target / manifest.name)
-        binary.replace(target / binary.name)
+        # Concurrent builders may share a target. Serialize the two renames
+        # so the final manifest always describes the final executable.
+        with (target / f".{binary.name}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            manifest.replace(target / manifest.name)
+            binary.replace(target / binary.name)
         print(target / binary.name)
 
 
