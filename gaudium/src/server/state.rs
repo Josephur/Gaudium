@@ -56,7 +56,6 @@ pub struct ServerConfig {
     pub max_ctx: u64,
     pub cache_dir: Option<PathBuf>,
     pub no_cache: bool,
-    pub recipe_preparation: RecipePreparation,
     pub lazy: bool,
     /// `--mock-engine`: every model is served by the card-free stand-in engine
     /// (`engine/mock.rs`) at this many tokens a second; `None`: the real engines.
@@ -144,8 +143,6 @@ pub struct ServerConfig {
     pub parallel: u64,
     /// Choices a chat request may ask for (`n`, `--max-choices`).
     pub max_choices: u64,
-    /// Trim the recipe cache to a budget in the background (`--cache-max-gb`); `None` = never.
-    pub cache_trim: Option<crate::synapse::recipe_trim::ServerTrim>,
     /// Device-trace windows (`--profile-steps`) of the batched launches of a model served with
     /// lanes; empty = none.
     pub profile: Vec<crate::synapse::profiler::ProfileWindow>,
@@ -491,7 +488,6 @@ pub(super) struct EngineSlot {
     /// A chat request ended and the engine has not had its idle time since
     /// (`AppState::idle_work`).
     pub(super) idle_due: bool,
-    pub(super) decode_recipes: VecDeque<PendingDecodeRecipe>,
     /// Per model: the features on the NIC cores asked for that its load left off, and why
     /// (`None`: not loaded in this process yet). Shown in `/props`.
     pub(super) insight_off: Vec<Option<Vec<crate::nic::options::Unavailable>>>,

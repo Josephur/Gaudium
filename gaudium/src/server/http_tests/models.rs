@@ -98,7 +98,6 @@ mod cases {
             max_ctx: 8192,
             cache_dir: None,
             no_cache: false,
-            recipe_preparation: RecipePreparation::OnDemand,
             lazy: true,
             mock_engine: None,
             idle_park_secs: 0,
@@ -131,7 +130,6 @@ mod cases {
             ple_tier: None,
             cache_ram_bytes: Some(0),
             parallel: 1,
-            cache_trim: None,
             profile: Vec::new(),
             pdf: crate::pdf::Limits::default(),
             max_choices: crate::server::choices::DEFAULT_MAX_CHOICES,
@@ -228,7 +226,6 @@ mod cases {
             max_ctx: 8192,
             cache_dir: None,
             no_cache: false,
-            recipe_preparation: RecipePreparation::OnDemand,
             lazy: true,
             mock_engine: None,
             idle_park_secs: 0,
@@ -261,7 +258,6 @@ mod cases {
             ple_tier: None,
             cache_ram_bytes: Some(0),
             parallel: 1,
-            cache_trim: None,
             profile: Vec::new(),
             pdf: crate::pdf::Limits::default(),
             max_choices: crate::server::choices::DEFAULT_MAX_CHOICES,
@@ -650,10 +646,10 @@ mod cases {
         let waker = crate::server::turn_prefill::spawn(Arc::clone(&h.state), move || stopping.load(Ordering::SeqCst)).unwrap();
         h.script("x");
         let quiet = h.state.slot.lock().unwrap().last_activity;
-        await_recipe_case("the next turn is read", || ran() == 4 && !h.state.turn.pending());
+        wait_until("the next turn is read", || ran() == 4 && !h.state.turn.pending());
         assert!(quiet.elapsed() >= PAUSE);
         // (the engine is back)
-        await_recipe_case("the card is free", || h.state.slot.lock().unwrap().engine.is_some());
+        wait_until("the card is free", || h.state.slot.lock().unwrap().engine.is_some());
         let counts = || {
             let (_, props) = h.get("/props");
             let p = json::parse_json(&props).unwrap();
@@ -685,10 +681,10 @@ mod cases {
         thread::sleep(PAUSE);
         thread::scope(|s| {
             s.spawn(|| h.state.idle_work());
-            await_recipe_case("the read is held", || ran() == 2 && h.tier.lock().unwrap().paused);
+            wait_until("the read is held", || ran() == 2 && h.tier.lock().unwrap().paused);
             assert!(!h.state.turn.cancel.load(Ordering::SeqCst));
             let next = s.spawn(|| ask(r#"{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello there."},{"role":"user","content":"More"}"#, r#","cache_prompt":false"#));
-            await_recipe_case("the request stops it", || h.state.turn.cancel.load(Ordering::SeqCst));
+            wait_until("the request stops it", || h.state.turn.cancel.load(Ordering::SeqCst));
             assert_eq!(ran(), 2);
             h.release();
             let (status, body) = next.join().unwrap();
@@ -782,10 +778,8 @@ mod cases {
         )
         .unwrap();
         let h = harness_with(None, Some((dir.clone(), 100_000.0)));
-        queue_recipes(&h.state, &[2]);
         let (status, r) = h.chat("");
         assert_eq!(status, 200, "{}", r.dump());
-        assert!(h.state.slot.lock().unwrap().decode_recipes.is_empty());
         let msg = at(&r, &["choices", "0", "message"]);
         // the harness's prompt opens a reasoning block: the mock closes it first
         assert!(s(msg, &["reasoning_content"]).contains("does not reason"), "{}", r.dump());
@@ -839,11 +833,11 @@ mod cases {
             for stream in [false, true] {
                 let body = format!(r#"{{{ask},"{limit}":400,"stream":{stream}}}"#);
                 let c = send_raw(&h.state, path, &body);
-                await_recipe_case("the request runs", running);
+                wait_until("the request runs", running);
                 thread::sleep(Duration::from_millis(300));
                 assert!(running(), "{path} stream={stream}: its client waits");
                 drop(c);
-                await_recipe_case(&format!("{path} stream={stream} ends"), || !running());
+                wait_until(&format!("{path} stream={stream} ends"), || !running());
             }
             let body = format!(r#"{{{ask},"{limit}":20}}"#);
             let mut c = send_raw(&h.state, path, &body);
@@ -903,7 +897,6 @@ mod cases {
             max_ctx: 16384,
             cache_dir: None,
             no_cache: true,
-            recipe_preparation: RecipePreparation::OnDemand,
             lazy: true,
             mock_engine: None,
             idle_park_secs: 0,
@@ -938,7 +931,6 @@ mod cases {
             ple_tier: None,
             cache_ram_bytes: Some(0),
             parallel: 4,
-            cache_trim: None,
             profile: Vec::new(),
             response_store: ResponseStoreLimits::default(),
             files: Default::default(),
@@ -1336,7 +1328,6 @@ mod cases {
             max_ctx: 8192,
             cache_dir: None,
             no_cache: false,
-            recipe_preparation: RecipePreparation::OnDemand,
             lazy: true,
             mock_engine: None,
             idle_park_secs: 0,
@@ -1435,7 +1426,6 @@ mod cases {
             ple_tier: None,
             cache_ram_bytes: Some(0),
             parallel: 4,
-            cache_trim: None,
             profile: Vec::new(),
             pdf: crate::pdf::Limits::default(),
             max_choices: crate::server::choices::DEFAULT_MAX_CHOICES,
@@ -1492,7 +1482,7 @@ mod cases {
     }
 
     #[test]
-    fn inkling2_server_lanes_agree_with_engine_and_offcard_build() {
+    fn inkling2_server_lanes_agree_with_engine() {
         struct Guard(PathBuf);
         impl Drop for Guard {
             fn drop(&mut self) {
@@ -1541,7 +1531,6 @@ mod cases {
         )
         .unwrap();
         let spec = crate::model_spec::ModelSpec::from_config_json(cfg_json).unwrap();
-        assert!(crate::engine::has_offcard_build(ModelFamily::Inkling2));
 
         let mut cfg = ServerConfig {
             dfusion: None,
@@ -1553,7 +1542,6 @@ mod cases {
             max_ctx: 8192,
             cache_dir: None,
             no_cache: false,
-            recipe_preparation: RecipePreparation::OnDemand,
             lazy: true,
             mock_engine: None,
             idle_park_secs: 0,
@@ -1586,7 +1574,6 @@ mod cases {
             ple_tier: None,
             cache_ram_bytes: Some(0),
             parallel: 4,
-            cache_trim: None,
             profile: Vec::new(),
             pdf: crate::pdf::Limits::default(),
             max_choices: crate::server::choices::DEFAULT_MAX_CHOICES,

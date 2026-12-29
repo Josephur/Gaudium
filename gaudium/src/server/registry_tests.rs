@@ -161,7 +161,7 @@ fn the_first_model_follows_a_remembered_one_that_failed_by_itself_and_nothing_el
     let e = build_embed_harness(&[("first", false, None), ("last", false, None)], 4096, 64, 1, Vec::new(), None);
     let state = &e.h.state;
     let never = || false;
-    let fail = || state.ensure_loaded_using(1, true, &never, &never, |_| Err("broken".into())).unwrap_err();
+    let fail = || state.ensure_loaded_using(1, true, &never, &|_| true, |_| Err("broken".into())).unwrap_err();
     let after = || state.after_failure(1);
     let next = || {
         let After::Load(idx, number) = after() else { panic!("the first model is not asked for") };
@@ -188,7 +188,7 @@ fn the_first_model_follows_a_remembered_one_that_failed_by_itself_and_nothing_el
     let (running, runs) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         let load = scope.spawn(move || {
-            let ended = state.ensure_loaded_using(1, true, &never, &never, |cfg| {
+            let ended = state.ensure_loaded_using(1, true, &never, &|_| true, |cfg| {
                 running.send(()).unwrap();
                 while !cfg.load_stop.asked() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
@@ -212,7 +212,7 @@ fn the_first_model_follows_a_remembered_one_that_failed_by_itself_and_nothing_el
 fn a_load_of_the_start_gives_way_to_what_is_asked_after_it() {
     let harness = || build_embed_harness(&[("first", false, None), ("last", false, None)], 4096, 64, 1, Vec::new(), None);
     let person = |model: &str| Pick { model: model.into(), disabled: 0, client: String::new(), person: true };
-    let broken = |state: &AppState| state.ensure_loaded_using(1, true, &|| false, &|| false, |_| Err("broken".into())).unwrap_err();
+    let broken = |state: &AppState| state.ensure_loaded_using(1, true, &|| false, &|_| true, |_| Err("broken".into())).unwrap_err();
     // `meanwhile` runs while the load has to wait for the card
     let run = |state: &AppState, ask: Ask, meanwhile: &dyn Fn()| {
         std::thread::scope(|scope| {

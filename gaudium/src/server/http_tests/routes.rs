@@ -185,7 +185,6 @@ pub(super) mod cases {
         assert!(at(&props, &["a2ui"]).get("instructions").is_none());
     }
 
-    /// A model load and the off-card recipe build take one engine configuration.
     #[test]
     fn served_engine_configuration_follows_the_server_options() {
         let mut opts = ModelRunOptions::default();
@@ -204,7 +203,6 @@ pub(super) mod cases {
             max_ctx: 262_144,
             cache_dir: Some(PathBuf::from("/cache")),
             no_cache: false,
-            recipe_preparation: RecipePreparation::OnDemand,
             lazy: true,
             mock_engine: None,
             idle_park_secs: 0,
@@ -239,7 +237,6 @@ pub(super) mod cases {
             ple_tier: None,
             cache_ram_bytes: Some(0),
             parallel: 1,
-            cache_trim: None,
             profile: Vec::new(),
             response_store: ResponseStoreLimits::default(),
             files: Default::default(),
@@ -274,10 +271,25 @@ pub(super) mod cases {
         let (q, drafter) = engine_config_of(&cfg, "plain", Path::new("/models/Plain"), 4096);
         assert!(drafter.is_none() && q.spec.is_none());
         assert_eq!(q.kernels_dir, PathBuf::from("/kernels"));
-        // a configuration without models, or an id it does not serve, is refused before anything
-        // is compiled
-        assert!(build_cache(&cfg, &[]).is_err());
-        assert!(build_cache(&cfg, &["nope".to_string()]).is_err());
+    }
+
+    #[test]
+    fn server_start_leaves_existing_cache_staging_alone() {
+        let dir = std::env::temp_dir().join(format!("gaudium-server-cache-{}", std::process::id()));
+        let stage = dir.join(".compile-locks/00.stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let mut cfg = harness().state.cfg.clone();
+        cfg.models.push(ModelSpecEntry { id: "model".into(), dir: dir.clone() });
+        cfg.cache_dir = Some(dir.clone());
+        cfg.no_cache = false;
+        // Stop startup at TLS validation, before binding a socket or loading a model.
+        cfg.tls_cert = Some(dir.join("cert"));
+        cfg.tls_key = None;
+        let err = run_server_with(cfg, None).unwrap_err();
+        assert!(err.contains("--tls-key"), "{err}");
+        assert!(stage.is_dir());
+        assert!(!dir.join(".compile-locks/00.lock").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -451,7 +463,6 @@ pub(super) mod cases {
         cfg.draft_k = vec![3];
         let message = check_draft_k_target(&cfg).unwrap_err();
         assert!(message.contains("--draft-k") && message.contains("DSpine"));
-        assert_eq!(build_cache(&cfg, &[]).unwrap_err(), message);
         assert_eq!(run_server(cfg.clone()).unwrap_err(), message);
 
         cfg.per_model[0].1 = ModelRunOptions::default();

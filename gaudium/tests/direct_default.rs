@@ -221,6 +221,8 @@ fn retired_recipe_modes_and_controls_fail_explicitly_without_falling_back() {
         (&["--serve", "--prepare-recipes", "eager"][..], "--prepare-recipes has been retired"),
         (&["--serve", "--prepare-recipes", "idle"][..], "--prepare-recipes has been retired"),
         (&["--serve", "--prepare-recipes", "on-demand"][..], "--prepare-recipes has been retired"),
+        (&["serve", "--prepare-recipes=idle", "--dfusion-file=missing"][..], "--prepare-recipes has been retired"),
+        (&["serve", "--cache-dir", placement_str, "--cache-trim-every=1"][..], "--cache-trim-every"),
         (&["--serve", "--cache-max-gb", "10"][..], "--cache-max-gb"),
         (&["--serve", "--cache-keep-days", "1"][..], "--cache-keep-days"),
         (&["--serve", "--cache-trim-every", "30"][..], "--cache-trim-every"),
@@ -415,7 +417,6 @@ fn supported_direct_cache_dir_and_no_cache_flags_remain_accepted() {
     for args in [
         &["--generate", "--h6", h6, "--cache-dir", dir, "--no-cache", "--prompt", "hi"][..],
         &["--embed", "hi", "--h6", h6, "--cache-dir", dir, "--no-cache"][..],
-        &["--serve", "--h6", h6, "--cache-dir", dir, "--no-cache"][..],
     ] {
         let msg = c.reject(args, &[]);
         assert!(
@@ -423,6 +424,14 @@ fn supported_direct_cache_dir_and_no_cache_flags_remain_accepted() {
             "{args:?}: {msg}"
         );
     }
+    // The packaged service passes the H6 path in the environment. Both cache
+    // options must reach the same Direct deployment check as a plain startup.
+    let env = &[("GAUDIUM_H6", h6)];
+    let mut args = vec!["--serve", "--model", dir, "--max-ctx", "32768"];
+    let plain = c.reject(&args, env);
+    assert!(plain.contains("needs an H6 file"), "{plain}");
+    args.extend(["--cache-dir", dir, "--no-cache"]);
+    assert_eq!(c.reject(&args, env), plain);
 }
 
 #[test]

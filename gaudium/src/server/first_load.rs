@@ -187,7 +187,7 @@ impl AppState {
         };
         let wanted = |s: &EngineSlot| still(s, false);
         let gone = || !still(&self.slot.lock().unwrap(), true);
-        let loaded = self.ensure_loaded_while(idx, failed.is_none(), &gone, &|| false, &wanted);
+        let loaded = self.ensure_loaded_while(idx, failed.is_none(), &gone, &wanted);
         let mut s = self.slot.lock().unwrap();
         if s.loads.stands(number) {
             if loaded.is_ok() || wanted(&s) {
