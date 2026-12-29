@@ -15,15 +15,25 @@ pub(crate) type Teardown = Arc<Mutex<Option<String>>>;
 
 type Boxed = Box<dyn std::error::Error>;
 
-/// Notes why the card must stay closed, and returns it. The first reason stays, or the text that
-/// tells more of it.
+/// Between two reasons of one [`Teardown`].
+const THEN: &str = "; then ";
+
+/// Notes why the card must stay closed, and returns it. Every reason stays once, in the order they came:
+/// a text that tells more of one takes its place, and one that is told already adds nothing.
 // TODO(rusty-bends-overhaul): no reason to keep a card closed is ever taken back here.
 pub(crate) fn keep_closed(teardown: &Mutex<Option<String>>, why: impl Into<String>) -> String {
     let why = why.into();
     let mut told = teardown.lock().unwrap_or_else(|p| p.into_inner());
-    if told.as_ref().is_none_or(|first| why.contains(first.as_str())) {
-        *told = Some(why.clone());
-    }
+    let before = told.take().unwrap_or_default();
+    *told = Some(if before.contains(&why) {
+        before
+    } else {
+        let mut reasons: Vec<&str> = before.split(THEN).collect();
+        let place = reasons.iter().position(|r| why.contains(r)).unwrap_or(reasons.len());
+        reasons.retain(|r| !why.contains(r));
+        reasons.insert(place, &why);
+        reasons.join(THEN)
+    });
     why
 }
 
@@ -454,8 +464,25 @@ mod tests {
         assert_eq!(left(Ok(Ok(()))), None);
         assert_eq!(left(Ok(Err("completion timeout".into()))).as_deref(), Some("completion timeout"));
         assert_eq!(left(Err(Box::new(()))).as_deref(), Some("Test model owner panicked"));
+    }
+
+    #[test]
+    fn a_card_that_stays_closed_keeps_every_reason_once() {
         let teardown = Teardown::default();
-        for (why, told) in [("first", "first"), ("second", "first"), ("first, close: lost", "first, close: lost"), ("first", "first, close: lost")] {
+        for (why, told) in [
+            ("first", "first"),
+            ("first, close: lost", "first, close: lost"),
+            ("first", "first, close: lost"),
+            ("reader", "first, close: lost; then reader"),
+            ("reader", "first, close: lost; then reader"),
+            // the text that tells more takes the place of the one it holds
+            ("reader, session", "first, close: lost; then reader, session"),
+            ("last", "first, close: lost; then reader, session; then last"),
+            ("reader", "first, close: lost; then reader, session; then last"),
+            // (also of several, and of all that was told)
+            ("reader, session and last", "first, close: lost; then reader, session and last"),
+            ("first, close: lost; then reader, session and last", "first, close: lost; then reader, session and last"),
+        ] {
             assert_eq!(keep_closed(&teardown, why), why);
             assert_eq!(teardown.lock().unwrap().as_deref(), Some(told));
         }

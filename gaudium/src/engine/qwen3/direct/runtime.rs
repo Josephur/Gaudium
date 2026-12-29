@@ -2654,9 +2654,11 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
 // TODO(rusty-bends-overhaul): no session is left unclosed without a note that keeps the card closed.
 fn ended(source: &str, retired: Result<impl std::fmt::Debug>, close: Result<()>, work: Result<Left>, teardown: &crate::engine::direct_close::Teardown) -> Result<()> {
     if retired.is_err() || close.is_err() {
-        let why = format!(
-            "Direct {source} teardown failed, NIC {retired:?}, owner {close:?}, request {work:?}"
-        );
+        let why = format!("Direct {source} teardown failed, NIC {retired:?}, owner {close:?}");
+        let why = match work {
+            Ok(left) => format!("{why}, request {left:?}"),
+            Err(e) => format!("{e}, {why}"),
+        };
         return Err(keep_closed(teardown, why).into());
     }
     work.map(drop)
@@ -2676,6 +2678,19 @@ fn a_missing_first_report_keeps_the_card_closed() {
         let run = ended("Qwen3", Ok(()), reports::end(s, looked), work, &teardown);
         assert_eq!((run.is_err(), teardown.lock().unwrap().is_some()), (missing, note));
     }
+}
+
+/// A request that failed and a session that did not close are both told, the request's error first and as
+/// its client got it.
+#[cfg(test)]
+#[test]
+fn a_failed_close_keeps_the_error_of_the_request() {
+    const READ: &str = "calibration read: \"L0_h\"\ncompletion timeout";
+    let teardown = crate::engine::direct_close::Teardown::default();
+    let run = ended("Qwen3", Ok(()), Err("D2H did not drain".into()), Err(READ.into()), &teardown);
+    let left = teardown.lock().unwrap().clone().unwrap();
+    assert_eq!(run.unwrap_err().to_string(), left);
+    assert!(left.starts_with(READ) && left.matches("completion timeout").count() == 1 && left.contains("D2H did not drain"), "{left}");
 }
 
 // A linear verify step commits a contiguous prefix. Its last row supplies

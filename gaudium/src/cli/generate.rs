@@ -2186,11 +2186,11 @@ pub(super) fn run_and_close<E: ?Sized, T>(
     drop(engine);
 
     match (done, closed(status)) {
-        // Some request errors already include the shutdown diagnostic.
-        (Err(error), Err(close)) if !error.contains(&close) => {
-            Err(format!("{error} (teardown: {close})"))
-        }
-        (Err(error), _) => Err(error),
+        // Some request errors already include the shutdown diagnostic, and some owners note both.
+        (Err(error), Err(close)) if error.contains(&close) => Err(error),
+        (Err(error), Err(close)) if close.contains(&error) => Err(close),
+        (Err(error), Err(close)) => Err(format!("{error} (teardown: {close})")),
+        (Err(error), Ok(())) => Err(error),
         (Ok(output), closed) => closed.map(|()| output),
     }
 }
@@ -2292,6 +2292,16 @@ mod tests {
                 run_loaded_generation(Box::new(engine), |_| Err::<(), _>(error.clone())),
                 Err(error)
             );
+        }
+    }
+
+    /// An owner may note what ended the request together with its own close.
+    #[test]
+    fn direct_close_tells_a_request_error_that_its_status_holds_once() {
+        for failure in ["request failed, Direct-SCAL close: lost", "request failed; then Direct Muse Glimmer close: lost"] {
+            let engine = ClosingEngine { status: Some(Arc::default()), failure: Some(failure) };
+            let result = run_loaded_generation(Box::new(engine), |_| Err::<(), _>("request failed".into()));
+            assert_eq!(result, Err(failure.into()));
         }
     }
 

@@ -1643,10 +1643,15 @@ fn owner_loop(
     if let Some(Vision::Card(card)) = vision {
         card.release(&mut resident.session);
     }
-    if let Err(e) = resident.close() {
-        end_owner(&load.teardown, format!("Direct Muse Glimmer close: {e}"));
-    }
+    note_close(resident.close(), &load.teardown);
     Ok(())
+}
+
+/// Notes a session that did not close, beside what a request may have left before it.
+fn note_close(close: Result<(), impl std::fmt::Display>, teardown: &Teardown) {
+    if let Err(e) = close {
+        end_owner(teardown, format!("Direct Muse Glimmer close: {e}"));
+    }
 }
 
 /// A request fits when it has a prompt and the prompt plus its reply budget stay within the
@@ -2292,6 +2297,53 @@ mod tests {
 
     use super::super::DRAFT_K;
     use super::*;
+
+    /// An owner thread that ends as `owner_loop` does behind a calibration read that failed.
+    #[test]
+    fn a_failed_calibration_and_a_failed_close_are_both_kept_once() {
+        use crate::engine::fp8_graph::MeasuresScales;
+        const READ: &str = "calibration read: \"L0_h\"\ncompletion timeout";
+        for (close, left) in [
+            (None, READ.to_owned()),
+            (Some("D2H did not drain"), format!("{READ}; then Direct Muse Glimmer close: D2H did not drain")),
+            // (a close that fails for the reason the read did tells it once)
+            (Some(READ), format!("Direct Muse Glimmer close: {READ}")),
+        ] {
+            let teardown = Teardown::default();
+            let (tx, rx) = mpsc::sync_channel::<Request>(0);
+            let noted = teardown.clone();
+            let owner = thread::spawn(move || {
+                let req = rx.recv().unwrap();
+                end_owner(&noted, READ);
+                req.reply.send(Err(READ.into())).unwrap();
+                note_close(close.map_or(Ok(()), Err), &noted);
+                Ok(())
+            });
+            let engine: Box<dyn GenEngine> = Box::new(Engine {
+                max_ctx: 4096,
+                model: crate::engine::qwen4::tests::spec_35b(),
+                mode: Mode::Plain,
+                drafter: Drafter::Absent,
+                limits: ImageLimits::new("Muse Glimmer", &cfg(1, None), None),
+                vision_spec: None,
+                pending_images: vec![],
+                ledger: [0; 5],
+                prefix_stats: Default::default(),
+                vision_report: Default::default(),
+                tapped: false,
+                steer: None,
+                steer_plan: None,
+                tx: Some(tx),
+                owner: Some(owner),
+                teardown: teardown.clone(),
+                calib: None,
+            });
+            let mut load: Box<dyn MeasuresScales> = Box::new(engine);
+            assert_eq!(load.measure(&[1, 2, 3], &AtomicBool::new(false)).err().as_deref(), Some(READ));
+            drop(load);
+            assert_eq!(teardown.lock().unwrap().as_deref(), Some(left.as_str()));
+        }
+    }
     use crate::engine::shared::spec::SpecConfig;
     use fusion::Fusion;
 
