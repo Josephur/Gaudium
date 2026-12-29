@@ -36,8 +36,7 @@ impl Work {
         draft_steps: usize,
     ) -> Result<Self, String> {
         let scan = spec
-            .v2_census
-            .as_ref()
+            .v2_census()
             .ok_or("speed placement requires V2 census")?;
         let mut decode = vec![0u128];
         let mut verify = vec![0u128];

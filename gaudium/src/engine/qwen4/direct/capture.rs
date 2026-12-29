@@ -4,7 +4,7 @@
 use super::super::{Addrs, EngineConfig, ModelFamily, ModelSpec, Q4LoadGraphs, Q4Run, Qwen4Engine};
 use super::{combine, EXPERTS as SLOTS, MATRIX, OUT, ROW};
 use crate::engine::lm_head::LmHeadPrecision;
-use crate::synapse::ffi::SynDataType;
+use crate::graph::DataType as SynDataType;
 use g2cf_mme_desc::{K, N};
 use g2cf_proto::mme_indirect::is_valid_user_hbm_va;
 use std::path::PathBuf;

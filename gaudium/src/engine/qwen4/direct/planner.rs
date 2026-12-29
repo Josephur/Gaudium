@@ -13,8 +13,7 @@ pub(super) use rows::{by_halves, copied, expert_field, Commit, Placed};
 use super::super::{graphs, is_q4_weight_or_table, ModelFamily, ModelSpec, KV_CHUNK};
 use super::resident::{GROUPS, LAYERS, WIDTH};
 use crate::engine::insight::direct::Blocks;
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
+use crate::graph::{DataType as SynDataType, GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
 pub use attention::Attention;
 pub use rows::{
     Dense, Layout, Parts, RowsBindings, RowsPlan, SlotSpecConfig, MAX_CTX, RING, TWO_SLOT_LANES,

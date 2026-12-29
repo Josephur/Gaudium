@@ -532,7 +532,7 @@ impl Q4Plan {
     }
 
     /// Every persistent tensor of a whole-model recipe (per-layer names `L<l>_...`).
-    fn add_model_graph(&mut self, gb: &GraphBuilder) {
+    fn add_model_graph(&mut self, gb: &crate::graph::GraphBuilder) {
         for (name, _, _, bytes) in gb.persistent_tensor_specs() {
             if name == "R_last" || mme_moe::is_mme_wave_ctrl_tensor(&name) {
                 continue;
@@ -546,7 +546,7 @@ impl Q4Plan {
     }
 
     /// Every persistent tensor of the speculative step ([`classify_step`]).
-    fn add_step_graph(&mut self, gb: &GraphBuilder) {
+    fn add_step_graph(&mut self, gb: &crate::graph::GraphBuilder) {
         for (name, _, _, bytes) in gb.persistent_tensor_specs() {
             if mme_moe::is_mme_wave_ctrl_tensor(&name) {
                 continue;
@@ -566,7 +566,7 @@ impl Q4Plan {
     /// Every persistent tensor of a generic per-layer prefill recipe: an `L_<x>` name is the
     /// buffer `L<l>_<x>` of each layer `l` it serves when that is a weight, a cache or state, or
     /// when a whole-model recipe already has it; otherwise one shared `L_<x>` activation.
-    fn add_layer_graph(&mut self, gb: &GraphBuilder, layers: &[usize]) {
+    fn add_layer_graph(&mut self, gb: &crate::graph::GraphBuilder, layers: &[usize]) {
         for (name, _, _, bytes) in gb.persistent_tensor_specs() {
             if LAUNCH_BOUND.contains(&name.as_str()) || mme_moe::is_mme_wave_ctrl_tensor(&name) {
                 continue;
