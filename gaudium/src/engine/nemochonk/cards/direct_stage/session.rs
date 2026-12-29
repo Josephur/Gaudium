@@ -7,7 +7,7 @@ use super::*;
 // ===========================================================================
 
 /// Turns the double-buffered borders on.
-const ASYNC_BORDERS_ENV: &str = "GAUDIUM_NEMO_ASYNC_BORDERS";
+pub(crate) const ASYNC_BORDERS_ENV: &str = "GAUDIUM_NEMO_ASYNC_BORDERS";
 
 /// The border buffers per direction that `value` of [`ASYNC_BORDERS_ENV`] asks for. One is the
 /// default: two cost every step two on-card copies per hop, and a single user's steps never overlap.
