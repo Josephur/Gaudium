@@ -2,7 +2,6 @@
 //! in the command arena and share only the model and activation bindings.
 use super::{
     abi,
-    device::Lease,
     experts, hc,
     planner::{in_parallel, RowsBindings, RowsPlan, Widths},
     point, replay,
@@ -15,7 +14,8 @@ use crate::engine::direct_dense;
 use crate::engine::direct_experts::{self, group, Buffers, Layer, Part, Pass, SlotShape, Step};
 use crate::engine::direct_gdn;
 use crate::engine::qwen4::{split_layer, KV_CHUNK};
-use crate::synapse::{ffi::SynDataType, graph::{NodeIoView, TensorView}};
+use crate::engine::shared::lease::Lease;
+use crate::graph::{DataType as SynDataType, NodeIoView, TensorView};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     kernel::Kernel,

@@ -393,7 +393,7 @@ pub struct ModelSpec {
     pub inkling2: Option<Inkling2Spec>,
     pub qwen4: Option<Qwen4Spec>,
     pub muse_glimmer: Option<MuseGlimmerSpec>,
-    pub nemochonk: Option<Box<crate::engine::nemochonk::spec::NemoChonkSpec>>,
+    pub nemochonk: Option<Box<super::nemochonk::NemoChonkSpec>>,
     /// Model produces fixed-size sequence embeddings instead of next-token logits.
     pub is_embedding: bool,
     /// Sequence pooling mode for embedding checkpoints (`Last` by default).

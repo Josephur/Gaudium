@@ -16,16 +16,17 @@ use super::options::{
     check_direct_options, check_forced, check_note, use_builtin_chat_form,
     logprob_line, parse_sampling, parse_switch, print_insight, prompt_params, sampling_label,
     tapped_params, teacher_nll_from_logprobs, teacher_prefix, write_prompt_ids, CliRequest,
-    Forced, MAX_PREFIX_SLOTS,
+    Forced, Text, MAX_PREFIX_SLOTS,
 };
 
-pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
+pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
-    let mut prompt: Option<String> = None;
-    let mut prompt_ids_raw: Option<String> = None;
-    let mut extra_prompt_ids_raw: Vec<String> = Vec::new();
-    let mut extra_prompt_texts: Vec<String> = Vec::new();
+    // (the files of the prompts, the oracle and the forced tokens are read after the options)
+    let mut prompt: Option<Text> = None;
+    let mut prompt_ids_raw: Option<Text> = None;
+    let mut extra_prompt_ids_raw: Vec<Text> = Vec::new();
+    let mut extra_prompt_texts: Vec<Text> = Vec::new();
     let mut chat = false;
     let mut no_think = false;
     let mut system_prompt: Option<String> = None;
@@ -68,11 +69,11 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     let mut dump_audio_emb: Option<String> = None;
     let mut repeat = 1usize;
     let mut after_ids_file: Option<String> = None;
-    let mut after_prompt: Option<String> = None;
+    let mut after_prompt: Option<Text> = None;
     let mut spec_method: Option<String> = None;
     let mut draft_model: Option<PathBuf> = None;
     let mut draft_k: Vec<u64> = Vec::new();
-    let mut oracle_streams: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut oracle_streams: Vec<(Text, Vec<usize>)> = Vec::new();
     let mut oracle_corrupt: Vec<usize> = Vec::new();
     let mut tree_spec: Option<String> = None;
     let mut draft_vocab: u64 = 0;
@@ -132,8 +133,8 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     let mut resume_prefill = None;
     let mut df_args = gaudium::dfusion::Arguments::default();
     let mut generation_flags = Vec::new();
-    let mut force_list: Vec<Forced> = Vec::new();
-    let mut score_rows: Option<gaudium::logprobs::RowFile> = None;
+    let mut force_files: Vec<String> = Vec::new();
+    let mut score_path = None;
     let mut scored_rows = 0u64;
 
     let mut i = 0usize;
@@ -145,6 +146,9 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        if turn.reads(args, i) {
+            return Ok(());
+        }
         if flag.starts_with("--dfusion-") {
             df_args.set(flag, next_val(&mut i, flag)?)?;
             i += 1;
@@ -156,6 +160,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         }
         generation_flags.push(flag);
         match flag {
+            "--help" | "-h" => {}
             "--generate" => {}
             "--q3-direct-nic" | "--direct-nic" => {
                 let slot = match flag {
@@ -221,19 +226,11 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             "--build-cache" => build_cache = true,
             "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
             "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
-            "--prompt" => prompt = Some(next_val(&mut i, "--prompt")?),
-            "--prompt-ids" => prompt_ids_raw = Some(next_val(&mut i, "--prompt-ids")?),
-            "--prompt-file" => {
-                let path = next_val(&mut i, "--prompt-file")?;
-                prompt = Some(
-                    std::fs::read_to_string(&path)
-                        .map_err(|e| format!("read --prompt-file {path}: {e}"))?,
-                );
-            }
+            "--prompt" => prompt = Some(Text::Given(next_val(&mut i, "--prompt")?)),
+            "--prompt-ids" => prompt_ids_raw = Some(Text::Given(next_val(&mut i, "--prompt-ids")?)),
+            "--prompt-file" => prompt = Some(Text::File("--prompt-file", next_val(&mut i, "--prompt-file")?)),
             "--prompt-ids-file" => {
-                let path = next_val(&mut i, "--prompt-ids-file")?;
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("read --prompt-ids-file {path}: {e}"))?;
+                let text = Text::File("--prompt-ids-file", next_val(&mut i, "--prompt-ids-file")?);
                 if prompt_ids_raw.is_some() {
                     extra_prompt_ids_raw.push(text);
                     image_req = CliRequest::Ids(extra_prompt_ids_raw.len() - 1);
@@ -242,19 +239,11 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
                 }
             }
             "--also-prompt-file" => {
-                let path = next_val(&mut i, "--also-prompt-file")?;
-                extra_prompt_texts.push(
-                    std::fs::read_to_string(&path)
-                        .map_err(|e| format!("read --also-prompt-file {path}: {e}"))?,
-                );
+                extra_prompt_texts.push(Text::File("--also-prompt-file", next_val(&mut i, "--also-prompt-file")?));
                 image_req = CliRequest::Text(extra_prompt_texts.len() - 1);
             }
             "--also-prompt-ids-file" => {
-                let path = next_val(&mut i, "--also-prompt-ids-file")?;
-                extra_prompt_ids_raw.push(
-                    std::fs::read_to_string(&path)
-                        .map_err(|e| format!("read --also-prompt-ids-file {path}: {e}"))?,
-                );
+                extra_prompt_ids_raw.push(Text::File("--also-prompt-ids-file", next_val(&mut i, "--also-prompt-ids-file")?));
                 image_req = CliRequest::Ids(extra_prompt_ids_raw.len() - 1);
             }
             "--chat" => chat = true,
@@ -295,7 +284,13 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
                     .parse()
                     .map_err(|_| "invalid --seed".to_string())?;
             }
-            "--sampling" => samplings.push(next_val(&mut i, "--sampling")?),
+            "--sampling" => {
+                // (its form is checked here, before anything is read or loaded; the settings
+                // themselves are made once every option that they start from is read)
+                let raw = next_val(&mut i, "--sampling")?;
+                parse_sampling(&raw, &params)?;
+                samplings.push(raw);
+            }
             "--coupled" => {
                 params.coupled = parse_switch(&next_val(&mut i, "--coupled")?, "--coupled")?
             }
@@ -357,13 +352,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
                     .map_err(|_| "invalid --repeat".to_string())?;
             }
             "--after-ids-file" => after_ids_file = Some(next_val(&mut i, "--after-ids-file")?),
-            "--after-prompt-file" => {
-                let path = next_val(&mut i, "--after-prompt-file")?;
-                after_prompt = Some(
-                    std::fs::read_to_string(&path)
-                        .map_err(|e| format!("read --after-prompt-file {path}: {e}"))?,
-                );
-            }
+            "--after-prompt-file" => after_prompt = Some(Text::File("--after-prompt-file", next_val(&mut i, "--after-prompt-file")?)),
             "--spec" => spec_method = Some(next_val(&mut i, "--spec")?),
             "--layer-skip" => layer_skip_sched = Some(next_val(&mut i, "--layer-skip")?),
             "--k0-first" => compare_k0 = true,
@@ -564,12 +553,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
                     .map_err(|_| "invalid --draft-k".to_string())?;
             }
             "--oracle-file" => {
-                let path = next_val(&mut i, "--oracle-file")?;
-                oracle_streams.push((
-                    std::fs::read_to_string(&path)
-                        .map_err(|e| format!("read --oracle-file {path}: {e}"))?,
-                    oracle_corrupt.clone(),
-                ));
+                oracle_streams.push((Text::File("--oracle-file", next_val(&mut i, "--oracle-file")?), oracle_corrupt.clone()));
             }
             "--oracle-corrupt" => {
                 oracle_corrupt = next_val(&mut i, "--oracle-corrupt")?
@@ -676,27 +660,48 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
                 let top = v.parse().ok().filter(|&n| gaudium::logprobs::top_ok(n));
                 dump_logprobs = Some(top.ok_or_else(|| format!("--dump-logprobs {v}: 0 to {}", gaudium::logprobs::max_top()))?);
             }
-            "--force-tokens-file" => {
-                let forced = Forced::parse(&next_val(&mut i, "--force-tokens-file")?)?;
-                force_list.push(forced);
-            }
+            "--force-tokens-file" => force_files.push(next_val(&mut i, "--force-tokens-file")?),
             "--score-rows" => {
                 let v = next_val(&mut i, "--score-rows")?;
-                score_rows = Some(gaudium::logprobs::RowFile::create(Path::new(&v)).map_err(|e| format!("--score-rows {v}: {e}"))?);
+                if score_path.replace(v).is_some() {
+                    return Err("give --score-rows once".into());
+                }
             }
             "--verbose" | "-v" => verbose = true,
             other => return Err(format!("unknown argument '{other}'")),
         }
         i += 1;
     }
-
+    // DFusion's options are checked with the others, before anything starts. What a suite hands
+    // on is a part of a line: its values are checked here, and the line of each run as a whole.
+    let df_options = if turn.part() {
+        df_args.check_part()?;
+        None
+    } else {
+        df_args.finish()?
+    };
+    turn.command()?;
     let q4_profile = direct_nic.is_some();
     let stock_profile = stock_nic.is_some() || q3_nic.is_some();
-    direct.check_front(direct_front, q4_profile, stock_profile);
-    super::options::check_tap_files();
-    if score_rows.is_some() && force_list.is_empty() {
+    direct.check_front(turn.front(), q4_profile, stock_profile);
+    turn.begin()?;
+
+    let prompt = prompt.map(Text::read).transpose()?;
+    let prompt_ids_raw = prompt_ids_raw.map(Text::read).transpose()?;
+    let extra_prompt_ids_raw = extra_prompt_ids_raw.into_iter().map(Text::read).collect::<Result<Vec<_>, _>>()?;
+    let extra_prompt_texts = extra_prompt_texts.into_iter().map(Text::read).collect::<Result<Vec<_>, _>>()?;
+    let after_prompt = after_prompt.map(Text::read).transpose()?;
+    let oracle_streams = oracle_streams
+        .into_iter()
+        .map(|(text, corrupt)| Ok((text.read()?, corrupt)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut force_list = force_files.iter().map(|v| Forced::parse(v)).collect::<Result<Vec<_>, _>>()?;
+    if score_path.is_some() && force_list.is_empty() {
         return Err("--score-rows needs --force-tokens-file".into());
     }
+    let score_rows = score_path.map(|v| {
+        gaudium::logprobs::RowFile::create(Path::new(&v)).map_err(|e| format!("--score-rows {v}: {e}"))
+    }).transpose()?;
     if let [Forced::Ids(ids)] = &force_list[..] {
         params.force_tokens = Some(ids.clone());
         force_list.clear();
@@ -720,7 +725,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     let direct_generation = selection.is_some();
     let selected = selection.as_ref().map(|s| s.target.engine);
     if let Some(engine) = selected.filter(|_| !direct.has_override()) {
-        super::direct::check_controls(engine, direct_front, q4_profile, stock_profile);
+        super::direct::check_controls(engine, turn.front(), q4_profile, stock_profile);
     }
     let q3 = selected == Some(DirectEngine::Qwen3);
     let q4 = selected == Some(DirectEngine::Qwen4);
@@ -737,7 +742,6 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     if (q3 || q4) && spec_method.as_deref() == Some("mtp") {
         return Err("Direct checkpoint MTP for Qwen is pending (#784). Use ordinary decoding or a supported external drafter".into());
     }
-    let df_options = df_args.finish()?;
     if let Some(o) = &df_options {
         if o.model.is_some() || build_cache || embed_mode {
             return Err("DFusion needs generation. Use --dfusion-model only with --serve".into());

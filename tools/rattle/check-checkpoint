@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Compare a native checkpoint tool with a Cargo-built engine using local files."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+
+
+def run(program, *args, success=True):
+    result = subprocess.run([program, *args], capture_output=True, timeout=45)
+    if result.returncode != (0 if success else 1):
+        raise SystemExit(f"{args!r}: unexpected status {result.returncode} "
+                         f"{result.stdout[:240]!r} {result.stderr[:240]!r}")
+    return result.stdout, result.stderr
+
+
+def expect(actual, expected):
+    if actual != expected:
+        raise SystemExit(f"got {actual!r}, expected {expected!r}")
+
+
+def check_tokens(native, engine, directory):
+    def compare(command, text, success=True):
+        args = [f"--{command}", directory, text]
+        result = run(native, *args, success=success)
+        expect(result, run(engine, *args, success=success))
+        return result[0]
+
+    compare("tokenize", "no tokenizer", False)
+    source = directory / "tokenizer.json"
+    source.write_text('{"model":{"type":"invalid"}}')
+    compare("tokenize", "bad tokenizer", False)
+    # Byte-level BPE with one merge and one special token. Every byte has
+    # an ID, including the bytes of non-ASCII text.
+    alphabet = {}
+    extra = 256
+    for byte in range(256):
+        if 33 <= byte <= 126 or 161 <= byte <= 172 or 174 <= byte <= 255:
+            alphabet[chr(byte)] = byte
+        else:
+            alphabet[chr(extra)] = byte
+            extra += 1
+    alphabet["ab"] = 256
+    source.write_text(json.dumps({
+        "model": {"type": "BPE", "vocab": alphabet, "merges": ["a b"]},
+        "added_tokens": [{"id": 257, "content": "<end>", "special": True}],
+    }))
+    for text in ("", "ab", "ab<end>ab", "π 雪 🚀", "a\nb\t\\\"", "a " * 100):
+        reply = compare("tokenize", text)
+        expect(run(native, "tokenize", directory, text)[0], reply)
+        ids = json.loads(reply.splitlines()[1].decode().removeprefix("ids="))
+        decoded = compare("detokenize", ", ".join(str(i) for i in ids))
+        expect(decoded, text.encode() + b"\n")
+    expect(compare("detokenize", "256,\t257  256"), b"ab<end>ab\n")
+    for text in ("-1", "2147483648", "abcd", "1,2,3.5", "4294967296"):
+        compare("detokenize", text, False)
+    for flag in ("--help", "--serve", "--generate"):
+        reply, _ = run(native, "tokenize", directory, flag)
+        if not reply.startswith(b"vocab="):
+            raise SystemExit(f"parsed {flag} as an option inside the text argument")
+    source.unlink()
+
+
+def check_headers(native, directory):
+    def shard(path, name, data):
+        header = json.dumps({name: {"dtype": "U8", "shape": [len(data)],
+                                    "data_offsets": [0, len(data)]}}).encode()
+        header += b" " * (-len(header) % 8)
+        path.write_bytes(struct.pack("<Q", len(header)) + header + data)
+
+    a, b = directory / "a.safetensors", directory / "b.safetensors"
+    shard(a, "z", b"AB")
+    shard(b, "a", b"123")
+    expect(run(native, "inspect", a)[0], b'tensors=1 bytes=2\n"z" U8 [2] 2\n')
+    index = directory / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": {"z": a.name, "a": b.name}}))
+    expect(run(native, "inspect", directory)[0],
+           b'tensors=2 bytes=5\n"a" U8 [3] 3\n"z" U8 [2] 2\n')
+    for data in (a.read_bytes()[:-1], b"", b"\xff" * 8, b"\x01" + b"\0" * 7 + b"{"):
+        a.write_bytes(data)
+        expect(run(native, "inspect", directory, success=False)[0], b"")
+    a.unlink()
+    expect(run(native, "inspect", directory, success=False)[0], b"")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("native", type=Path)
+    parser.add_argument("engine", type=Path)
+    args = parser.parse_args()
+    native = args.native.resolve()
+    info = json.loads(native.with_suffix(".json").read_text())
+    expect(info["link"], "openrattle-native-unproved")
+    expect(info["binary_sha256"], hashlib.sha256(native.read_bytes()).hexdigest())
+    with tempfile.TemporaryDirectory(prefix="gaudium checkpoint ") as tmp:
+        check_tokens(native, args.engine.resolve(), Path(tmp))
+        check_headers(native, Path(tmp))
+    print("checkpoint tokenizer parity and SafeTensors header checks passed")
+
+
+if __name__ == "__main__":
+    main()

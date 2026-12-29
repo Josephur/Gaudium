@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+use Rattle.asm_probe_lib.crate.assembly as assembly
+from Rattle.asm_probe_lib.specs use biased_sum
+from RattleAssembly.Proofs.Lanes use lane-first, lane-joined
+from RattleAssembly.Proofs.Running use begin
+from RattleAssembly.State use size32
+from native.Nat use mod-mod
+from std.Path use refl
+
+pub sum_bias_u32-asm-by_hand {𝓁} : assembly.sum_bias_u32 {𝓁}
+sum_bias_u32-asm-by_hand _ lhs rhs valid _ = record {
+  result = biased_sum lhs rhs;
+  left = tt;
+  is_valid = (omega, tt);
+  is_allowed = refl;
+  is_only = λ _ _ _ allowed. (allowed, refl);
+  computes = begin omega λ _ known.
+      let passes = known.passes in
+      (refl,
+       rw (lane-joined size32 0 8 _ omega, lane-joined size32 0 8 _ omega)
+         (simp (lane-first size32 0 _ omega, mod-mod) omega),
+       tt);
+}

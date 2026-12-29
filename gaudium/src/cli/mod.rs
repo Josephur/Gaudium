@@ -10,6 +10,8 @@ mod direct;
 mod generate;
 mod options;
 mod serve;
+mod tokens;
+mod turn;
 mod usage;
 mod usage_generate;
 mod workers;
@@ -24,6 +26,24 @@ use commands::{
 use generate::run_generate;
 use options::parse_force_tokens;
 use serve::run_serve;
+use turn::Turn;
+
+/// The commands that read their arguments by place, with the fewest and the most arguments
+/// each takes. One that is not named here never runs, nor one with another number of them.
+const BY_PLACE: [(&str, usize, usize); 12] = [
+    ("--inspect-model", 1, 1),
+    ("--compare-weights", 2, usize::MAX),
+    ("--tokenize", 2, 2),
+    ("--detokenize", 2, 2),
+    ("--fp8-keep", 3, 3),
+    ("--apply-template", 2, 2),
+    ("--doctor", 0, 0),
+    ("--hpu-smoke", 0, 0),
+    (gaudium::nic::selftest::FLAG, 0, 0),
+    (gaudium::mme::selftest::FLAG, 0, 0),
+    ("--probe-copy", 0, 1),
+    ("--probe-park-copy", 0, 1),
+];
 
 pub(crate) fn run() {
     let mut args: Vec<String> = env::args().collect();
@@ -38,9 +58,96 @@ pub(crate) fn run() {
     if workers::try_dispatch(&args) {
         return;
     }
-    let Some(direct_front) = options::parse_and_configure_front(&mut args) else {
+    let Some((front, setup)) = options::parse_front(&mut args) else {
         return;
     };
+    let rest = &args[1..];
+    let mut turn = Turn::new(front, setup);
+    if args.len() >= 3 && args[1] == "--vision-suite" {
+        match turn.offer(&["--vision-suite"], |turn| run_vision_suite(rest, turn)) {
+            Some(Ok(true)) => return,
+            Some(Ok(false)) => process::exit(1),
+            Some(Err(e)) => {
+                eprintln!("VISION SUITE FAIL: {e}");
+                process::exit(2);
+            }
+            None => {}
+        }
+    }
+    // The commands in the order they were looked for before. The first whose own parser
+    // reads its name as an option is the command (`turn.rs`).
+    if let Some(done) = turn.offer(&["--fp8-pack"], |turn| run_fp8_pack(rest, turn)) {
+        if let Err(e) = done {
+            eprintln!("FP8 PACK FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if let Some(done) = turn.offer(&["--fp8-calibrate"], |turn| run_fp8_calibrate(rest, turn)) {
+        if let Err(e) = done {
+            gaudium::engine::direct_left::tell(format_args!("FP8 CALIBRATE FAIL: {e}"));
+            process::exit(1);
+        }
+        return;
+    }
+    if let Some(done) = turn.offer(&["--kv-calibrate"], |turn| run_kv_calibrate(rest, turn)) {
+        if let Err(e) = done {
+            eprintln!("KV CALIBRATE FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if let Some(done) = turn.offer(&["--make-cert"], |turn| run_make_cert(rest, turn)) {
+        if let Err(e) = done {
+            eprintln!("MAKE CERT FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    match turn.offer(&["--trim-cache"], |turn| run_trim_cache(rest, turn)) {
+        Some(Ok(true)) => return,
+        Some(Ok(false)) => process::exit(1),
+        Some(Err(e)) => {
+            eprintln!("TRIM CACHE FAIL: {e}");
+            process::exit(2);
+        }
+        None => {}
+    }
+    if let Some(served) = turn.offer(&["--serve"], |turn| run_serve(rest, turn)) {
+        if let Err(e) = &served {
+            gaudium::engine::direct_left::tell(format_args!("SERVE FAIL: {e}"));
+        }
+        match gaudium::server::fault_exit::end_code(served.is_err()) {
+            0 => return,
+            code => process::exit(code),
+        }
+    }
+    // `--generate` comes before `--embed`, and `--embed` before a `--build-cache` on its own.
+    for names in [&["--generate"][..], &["--embed"], &["--build-cache"]] {
+        let embed = names == ["--embed"];
+        let offered = turn.offer(names, |turn| if embed { run_embed(rest, turn) } else { run_generate(rest, turn) });
+        if let Some(done) = offered {
+            if let Err(e) = done {
+                eprintln!("{} FAIL: {e}", if embed { "EMBED" } else { "GENERATE" });
+                process::exit(1);
+            }
+            return;
+        }
+    }
+    // No parser read its own name. The first word is the command and reads the rest by place.
+    let mode = args.get(1).map(String::as_str);
+    let placed = mode.and_then(|word| BY_PLACE.iter().find(|(name, ..)| *name == word));
+    if turn.asked_without_a_parser(&args, placed.is_some()) {
+        usage::print_usage();
+        return;
+    }
+    // (refused before the global options take effect, as is a wrong number of arguments)
+    let fits = placed.is_some_and(|(_, least, most)| (*least..=*most).contains(&(args.len() - 2)));
+    if let Some(word) = mode.filter(|_| !fits) {
+        eprintln!("FAIL: unknown or incomplete command '{word}'. See --help");
+        process::exit(2);
+    }
+    turn.begin_by_place(mode);
     if args.len() == 3 && args[1] == "--inspect-model" {
         if let Err(e) = inspect_model(Path::new(&args[2])) {
             eprintln!("FAIL: {e}");
@@ -182,83 +289,9 @@ pub(crate) fn run() {
         }
         return;
     }
-    if args.len() >= 3 && args[1] == "--vision-suite" {
-        match run_vision_suite(&args[1..]) {
-            Ok(true) => return,
-            Ok(false) => process::exit(1),
-            Err(e) => {
-                eprintln!("VISION SUITE FAIL: {e}");
-                process::exit(2);
-            }
-        }
-    }
-    if args.iter().any(|a| a == "--fp8-pack") {
-        if let Err(e) = run_fp8_pack(&args[1..]) {
-            eprintln!("FP8 PACK FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if args.iter().any(|a| a == "--fp8-calibrate") {
-        if let Err(e) = run_fp8_calibrate(&args[1..]) {
-            eprintln!("FP8 CALIBRATE FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if args.iter().any(|a| a == "--kv-calibrate") {
-        if let Err(e) = run_kv_calibrate(&args[1..]) {
-            eprintln!("KV CALIBRATE FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if args.iter().any(|a| a == "--make-cert") {
-        if let Err(e) = run_make_cert(&args[1..]) {
-            eprintln!("MAKE CERT FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if args.iter().any(|a| a == "--trim-cache") {
-        match run_trim_cache(&args[1..]) {
-            Ok(true) => return,
-            Ok(false) => process::exit(1),
-            Err(e) => {
-                eprintln!("TRIM CACHE FAIL: {e}");
-                process::exit(2);
-            }
-        }
-    }
-    let serving = args.iter().any(|a| a == "--serve");
-    let generating = args.iter().any(|a| a == "--generate");
-    if !serving && !generating && args.iter().any(|a| a == "--embed") {
-        if let Err(e) = run_embed(&args[1..]) {
-            eprintln!("EMBED FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if !serving
-        && args
-            .iter()
-            .any(|a| a == "--generate" || a == "--build-cache")
-    {
-        if let Err(e) = run_generate(&args[1..], direct_front) {
-            eprintln!("GENERATE FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if args.iter().any(|a| a == "--serve") {
-        let served = run_serve(&args[1..], direct_front);
-        if let Err(e) = &served {
-            gaudium::engine::direct_left::tell(format_args!("SERVE FAIL: {e}"));
-        }
-        match gaudium::server::fault_exit::end_code(served.is_err()) {
-            0 => return,
-            code => process::exit(code),
-        }
+    if let Some(command) = mode {
+        eprintln!("FAIL: unknown or incomplete command '{command}'. See --help");
+        process::exit(2);
     }
     run_core_self_check();
 }

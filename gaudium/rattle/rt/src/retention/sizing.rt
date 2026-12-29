@@ -1,0 +1,195 @@
+//! The sizes themselves, each with what it promises. The program `retention/` is built from this same file and is
+//! proved by itself. The loop invariants are in `proofs/Invariants/Retention.antt`, and the two goals about entries
+//! of a list that the default tactic leaves are answered in `proofs/Retention.antt`.
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+
+/// The load is sized.
+pub(crate) const SIZED: u8 = 0;
+/// A cache chunk has no rows.
+pub(crate) const NO_ROWS: u8 = 1;
+/// The positions, or their state copies together, do not fit 64 bits.
+pub(crate) const TOO_LARGE: u8 = 2;
+
+/// The kept positions of a load: every lane's, then one of each shelf.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Places {
+    /// `SIZED`, or why not. Then the rest is 0.
+    pub(crate) code: u8,
+    /// The positions of the lanes. The first shelf's position has this index.
+    pub(crate) lanes: u64,
+    /// All positions.
+    pub(crate) all: u64,
+    /// The bytes of all their state copies.
+    pub(crate) state: u64,
+    /// The whole chunks of a cache that a shelf holds.
+    pub(crate) chunks: u64,
+}
+
+/// Bytes, or that they do not fit 64 bits. Then `bytes` is 0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Size {
+    pub(crate) ok: bool,
+    pub(crate) bytes: u64,
+}
+
+const NO_SIZE: Size = Size { ok: false, bytes: 0 };
+
+fn refused(code: u8) -> Places
+    ensures { (result.code ≡ code) × (result.lanes ≡ 0) × (result.all ≡ 0) × (result.state ≡ 0) × (result.chunks ≡ 0) }
+{
+    Places { code, lanes: 0, all: 0, state: 0, chunks: 0 }
+}
+
+/// The positions of `lanes` lanes with `slots` each and of `shelves` shelves, a copy of `state_bytes` at each, and
+/// the chunks of `chunk_rows` rows that hold the `rows` of a shelf.
+pub(crate) fn places(slots: u64, shelves: u64, rows: u64, lanes: u64, state_bytes: u64, chunk_rows: u64) -> Places
+    ensures flag { result.code ≤ 2 }
+    ensures no_rows { (result.code ≡ 1 → chunk_rows ≡ 0) × (chunk_rows ≡ 0 → result.code ≡ 1) }
+    ensures too_large {
+        result.code ≡ 2 → (0 < chunk_rows) ×
+        ((18446744073709551615 < lanes * slots + shelves) ⊎ (18446744073709551615 < (lanes * slots + shelves) * state_bytes))
+    }
+    ensures refused { 0 < result.code → (result.lanes ≡ 0) × (result.all ≡ 0) × (result.state ≡ 0) × (result.chunks ≡ 0) }
+    ensures lanes_first {
+        result.code ≡ 0 → (result.lanes ≡ lanes * slots) × (result.all ≡ lanes * slots + shelves) × (result.lanes + shelves ≡ result.all)
+    }
+    ensures every_state { result.code ≡ 0 → (result.state ≡ result.all * state_bytes) × (result.all * state_bytes ≤ 18446744073709551615) }
+    ensures whole_chunks {
+        result.code ≡ 0 → (0 < chunk_rows) × (rows ≤ result.chunks * chunk_rows) × (result.chunks * chunk_rows < rows + chunk_rows)
+    }
+{
+    if chunk_rows == 0 {
+        return refused(NO_ROWS);
+    }
+    let Some(of_lanes) = lanes.checked_mul(slots) else { return refused(TOO_LARGE) };
+    let Some(all) = of_lanes.checked_add(shelves) else { return refused(TOO_LARGE) };
+    let Some(state) = all.checked_mul(state_bytes) else { return refused(TOO_LARGE) };
+    // (as `u64::div_ceil`, which the Rust side calls: the whole chunks, and one more for the rows left over)
+    let full = rows / chunk_rows;
+    let chunks = if full * chunk_rows == rows { full } else { full + 1 };
+    Places { code: SIZED, lanes: of_lanes, all, state, chunks }
+}
+
+/// One cache on one shelf: `chunks` chunks of `chunk_bytes` each.
+pub(crate) fn cache(chunks: u64, chunk_bytes: u64) -> Size
+    ensures exact { result.ok ≡ true → result.bytes ≡ chunks * chunk_bytes }
+    ensures none { result.ok ≡ false → (18446744073709551615 < chunks * chunk_bytes) × (result.bytes ≡ 0) }
+{
+    match chunks.checked_mul(chunk_bytes) {
+        Some(bytes) => Size { ok: true, bytes },
+        None => NO_SIZE,
+    }
+}
+
+/// Everything without gaps: the state copies of all positions, and on each of `shelves` shelves the caches of one.
+pub(crate) fn packed(state: u64, shelves: u64, shelf: Size) -> Size
+    ensures exact { result.ok ≡ true → (shelf.ok ≡ true) × (result.bytes ≡ state + shelves * shelf.bytes) }
+    ensures none {
+        result.ok ≡ false → (result.bytes ≡ 0) ×
+        ((shelf.ok ≡ false) ⊎ (18446744073709551615 < state + shelves * shelf.bytes))
+    }
+{
+    if !shelf.ok {
+        return NO_SIZE;
+    }
+    let Some(on_shelves) = shelves.checked_mul(shelf.bytes) else { return NO_SIZE };
+    match state.checked_add(on_shelves) {
+        Some(bytes) => Size { ok: true, bytes },
+        None => NO_SIZE,
+    }
+}
+
+/// The caches of a shelf together, each of `chunks` chunks.
+pub(crate) fn shelf(chunks: u64, chunk_bytes: &[u64]) -> Size
+    ensures exact { result.ok ≡ true → result.bytes ≡ specs.on_shelf chunks chunk_bytes.now }
+    ensures none { result.ok ≡ false → (18446744073709551615 < specs.on_shelf chunks chunk_bytes.now) × (result.bytes ≡ 0) }
+{
+    let mut total = 0u64;
+    for &chunk in chunk_bytes {
+        let one = cache(chunks, chunk);
+        if !one.ok {
+            return NO_SIZE;
+        }
+        let Some(more) = total.checked_add(one.bytes) else { return NO_SIZE };
+        total = more;
+    }
+    Size { ok: true, bytes: total }
+}
+
+/// Each cache of a shelf from the bytes of one chunk of it: `chunk_bytes[i]` gives `caches[i]` as `cache` does, for
+/// as many as there is room.
+fn fill(chunks: u64, chunk_bytes: &[u64], caches: &mut [Size])
+    ensures as_many { length caches.new ≡ length caches.old }
+    ensures each {
+        (at : ℕ) → (chunk : ℕ) → (size : _) →
+        get_elem? chunk_bytes.now at ≡ Some chunk → get_elem? caches.new at ≡ Some size →
+        (size.ok ≡ true → size.bytes ≡ chunks * chunk) × (size.ok ≡ false → 18446744073709551615 < chunks * chunk)
+    }
+{
+    let mut i = 0;
+    while i < chunk_bytes.len() && i < caches.len() {
+        caches[i] = cache(chunks, chunk_bytes[i]);
+        i += 1;
+    }
+}
+
+/// A sized load.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Plan {
+    pub(crate) at: Places,
+    /// Everything without gaps, when the load is sized.
+    pub(crate) packed: Size,
+}
+
+/// A whole load in one call: its positions as `places` gives them, each cache of a shelf as `fill` leaves it in
+/// `caches`, and all of it packed. A load that is not sized leaves `caches` as it is.
+pub(crate) fn plan(slots: u64, shelves: u64, rows: u64, lanes: u64, state_bytes: u64, chunk_rows: u64, chunk_bytes: &[u64], caches: &mut [Size]) -> Plan
+    ensures flag { result.at.code ≤ 2 }
+    ensures no_rows { (result.at.code ≡ 1 → chunk_rows ≡ 0) × (chunk_rows ≡ 0 → result.at.code ≡ 1) }
+    ensures too_large {
+        result.at.code ≡ 2 → (0 < chunk_rows) ×
+        ((18446744073709551615 < lanes * slots + shelves) ⊎ (18446744073709551615 < (lanes * slots + shelves) * state_bytes))
+    }
+    ensures refused { 0 < result.at.code → (result.packed.ok ≡ false) × (result.packed.bytes ≡ 0) }
+    ensures lanes_first {
+        result.at.code ≡ 0 →
+        (result.at.lanes ≡ lanes * slots) × (result.at.all ≡ lanes * slots + shelves) × (result.at.lanes + shelves ≡ result.at.all)
+    }
+    ensures every_state {
+        result.at.code ≡ 0 → (result.at.state ≡ result.at.all * state_bytes) × (result.at.all * state_bytes ≤ 18446744073709551615)
+    }
+    ensures whole_chunks {
+        result.at.code ≡ 0 →
+        (0 < chunk_rows) × (rows ≤ result.at.chunks * chunk_rows) × (result.at.chunks * chunk_rows < rows + chunk_rows)
+    }
+    ensures all_packed {
+        result.at.code ≡ 0 → result.packed.ok ≡ true →
+        result.packed.bytes ≡ result.at.all * state_bytes + shelves * specs.on_shelf result.at.chunks chunk_bytes.now
+    }
+    ensures not_packed {
+        result.at.code ≡ 0 → result.packed.ok ≡ false →
+        (18446744073709551615 < result.at.all * state_bytes + shelves * specs.on_shelf result.at.chunks chunk_bytes.now) ⊎
+        (18446744073709551615 < specs.on_shelf result.at.chunks chunk_bytes.now)
+    }
+    ensures as_many { length caches.new ≡ length caches.old }
+    ensures each_cache {
+        result.at.code ≡ 0 → (at : ℕ) → (chunk : ℕ) → (size : _) →
+        get_elem? chunk_bytes.now at ≡ Some chunk → get_elem? caches.new at ≡ Some size →
+        (size.ok ≡ true → size.bytes ≡ result.at.chunks * chunk) ×
+        (size.ok ≡ false → 18446744073709551615 < result.at.chunks * chunk)
+    }
+    ensures untouched { 0 < result.at.code → caches.new ≡ caches.old }
+{
+    let at = places(slots, shelves, rows, lanes, state_bytes, chunk_rows);
+    if at.code != SIZED {
+        return Plan { at, packed: NO_SIZE };
+    }
+    let all = packed(at.state, shelves, shelf(at.chunks, chunk_bytes));
+    fill(at.chunks, chunk_bytes, caches);
+    Plan { at, packed: all }
+}
