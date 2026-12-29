@@ -524,6 +524,17 @@ impl SafetensorsStore {
         self.tensors.is_empty()
     }
 
+    /// Mapped tensor headers in name order, without reading any payload.
+    pub fn metadata(&self) -> impl Iterator<Item = (&str, &TensorMeta)> {
+        self.tensors.iter().map(|(name, tensor)| (name.as_str(), tensor))
+    }
+
+    /// Sum of declared tensor bytes. File padding and index bytes are excluded.
+    // TODO(rusty-bends-overhaul): the sum is exact or rejected before usize overflow.
+    pub fn total_tensor_bytes(&self) -> Option<usize> {
+        self.tensors.values().try_fold(0usize, |n, tensor| n.checked_add(tensor.nbytes))
+    }
+
     pub fn names(&self) -> Vec<&str> {
         self.tensors.keys().map(String::as_str).collect()
     }
@@ -614,6 +625,26 @@ impl SafetensorsStore {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn header_totals_are_exact_or_rejected_without_accessing_payloads() {
+        let mut store = SafetensorsStore::empty();
+        let header = |nbytes| TensorMeta {
+            dtype: "U8".into(),
+            shape: vec![nbytes as u64],
+            shard_idx: None,
+            byte_offset: 0,
+            nbytes,
+            shard_name: String::new(),
+            lazy: None,
+        };
+        assert_eq!(store.total_tensor_bytes(), Some(0));
+        store.tensors.insert("z".into(), header(usize::MAX));
+        assert_eq!(store.total_tensor_bytes(), Some(usize::MAX));
+        store.tensors.insert("a".into(), header(1));
+        assert_eq!(store.total_tensor_bytes(), None);
+        assert_eq!(store.metadata().map(|(name, _)| name).collect::<Vec<_>>(), ["a", "z"]);
+    }
 
     fn make_safetensors_bytes(header_json: &str, payload: &[u8]) -> Vec<u8> {
         let hb = header_json.as_bytes();
