@@ -4052,3 +4052,45 @@ fn auto_steer_with_lane_taps_isolates_events_and_verdicts() {
         assert_eq!(card.wrote_reply, [2, 2], "both lanes report exact reply rows (max_new - 1, tiled_all={tiled_all})");
     }
 }
+
+#[test]
+fn staging_reuses_pitched_transfer_plan_and_keeps_muse_linear_fallback() {
+    use g2cf_exec::arena::CACHE_LINE;
+
+    const MIB: u64 = 1 << 20;
+    let mut hbm = Arena::hbm(0x1001_6001_0000_0000, 16 << 30).unwrap();
+    let slab = hbm.persistent(6 << 30, CACHE_LINE).unwrap();
+    let own = hbm.persistent(6 << 30, CACHE_LINE).unwrap();
+    let outside = hbm.persistent(4 * MIB, CACHE_LINE).unwrap();
+
+    // 8 evenly spaced pairs with asymmetric pitches (side 0 pitch 4 MiB, side 1 pitch 2 MiB) -> 1 pitched transfer.
+    let pairs: Vec<(Span, Span)> = (0..8u64)
+        .map(|i| (slab.subspan(i * (4 * MIB), MIB).unwrap(), own.subspan(i * (2 * MIB), MIB).unwrap()))
+        .collect();
+    let pitched = StagePairs {
+        save: vec![pairs.clone()],
+        load: vec![pairs.clone()],
+        chunks: vec![pairs.clone(), pairs.clone()],
+        spared: pairs.clone(),
+        within: Some([slab, own]),
+    };
+    assert_eq!(copy_pages(&pairs, Some([slab, own])).unwrap(), 1);
+    assert_eq!(pitched.pages().unwrap(), 1 + 1 + 2 * (2 + 1));
+
+    // Separate linear fallback (`within: None`, used by Muse Glimmer) keeps one linear copy per pair.
+    let linear = StagePairs { within: None, ..pitched };
+    assert_eq!(copy_pages(&pairs, None).unwrap(), 8);
+    assert_eq!(linear.pages().unwrap(), 8 + 8 + 2 * (16 + 8));
+
+    // Out-of-range move inside a pitched staging list is rejected as a hard failure.
+    let mut bad = pairs.clone();
+    bad.push((outside.subspan(0, MIB).unwrap(), own.subspan(16 * MIB, MIB).unwrap()));
+    assert!(copy_pages(&bad, Some([slab, own])).is_err());
+
+    // Legal move beyond the strict 4 GiB extent splits cleanly rather than failing.
+    let wide = vec![
+        (slab.subspan(0, CACHE_LINE).unwrap(), own.subspan(0, CACHE_LINE).unwrap()),
+        (slab.subspan((1u64 << 32) - CACHE_LINE, CACHE_LINE).unwrap(), own.subspan(CACHE_LINE, CACHE_LINE).unwrap()),
+    ];
+    assert_eq!(copy_pages(&wide, Some([slab, own])).unwrap(), 2);
+}
