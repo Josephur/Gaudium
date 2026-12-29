@@ -53,6 +53,7 @@ pub(super) const METHODS: [&str; 4] = ["k0", "assistant", "dflash2", "assistant+
 /// Starts a Gemma 4 Direct worker for `cfg`, on the staged NIC profile `nic` if one is given;
 /// `grant` is the routed server's card queue.
 pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, grant: direct_owner::Grant<'_>) -> Reply<Box<dyn GenEngine>> {
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     if let Some(store) = &cfg.prompt_store {
         crate::prompt_store::Store::check_dir(store)?;
     }
@@ -863,5 +864,16 @@ mod tests {
         assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW04"));
         assert_eq!(PROFILE.worker_arg, "--g4-direct-worker");
         assert!(PROFILE.dense_conversion && !PROFILE.predicted_position);
+    }
+
+    #[test]
+    fn standalone_load_refuses_multi_card_without_replica_seat() {
+        let mut cfg = EngineConfig::new("missing-model".into(), "kernels".into());
+        cfg.cards = Some("01:00.0,02:00.0".into());
+        let err = load(&cfg, Path::new("h6"), None).err().expect("multi-card load without seat must fail");
+        assert!(
+            err.contains("single-worker") && err.contains("2 cards"),
+            "expected multi-card single-worker refusal before admission: {err}"
+        );
     }
 }

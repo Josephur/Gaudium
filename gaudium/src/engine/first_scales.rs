@@ -136,8 +136,18 @@ fn calibration_command_with(
     own_exe: impl FnOnce() -> Result<PathBuf, String>,
     resolve: &dyn Fn(&[super::multi_card::pci::PciAddr]) -> Result<Vec<super::multi_card::pci::CardDeviceInfo>, String>,
 ) -> Result<Command, String> {
-    let mut run = if cfg.cards.is_some() {
-        super::multi_card::seat::program_with(cfg, launch, own_exe, resolve)?
+    let mut run = if let Some(list) = cfg.cards.as_deref() {
+        // FP8 calibration intentionally runs one BF16 child on the first selected card of a
+        // multi-replica server alias (matching `aliases.rs` BF16 calibration capacity checks).
+        let parsed = super::multi_card::pci::parse_pci_list(list)?;
+        let idx = cfg.card_at.as_ref().map_or(0, |s| s.at);
+        let card = parsed
+            .get(idx)
+            .ok_or_else(|| format!("no calibration card {idx} of {}", parsed.len()))?;
+        let mut one = cfg.clone();
+        one.cards = Some(card.canonical());
+        one.card_at = None;
+        super::multi_card::seat::program_with(&one, launch, own_exe, resolve)?
     } else {
         Command::new(own_exe()?)
     };
@@ -345,5 +355,22 @@ mod tests {
                 "expected {key} removed from calibration command"
             );
         }
+
+        // Server multi-replica alias: calibration intentionally runs on the first selected card.
+        let card_a = PciAddr::parse("01:00.0").unwrap().canonical();
+        let mut multi = cfg.clone();
+        multi.cards = Some("01:00.0,02:00.0".into());
+        let multi_cmd = calibration_command_with(
+            &multi,
+            "--g4-direct",
+            Path::new("h6"),
+            Path::new("scales.txt"),
+            Some("card-launcher --only {pci} --"),
+            own,
+            &resolve,
+        )
+        .unwrap();
+        let multi_args: Vec<String> = multi_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(multi_args.iter().any(|a| a == &card_a), "expected first card {card_a} in {multi_args:?}");
     }
 }

@@ -191,6 +191,7 @@ impl Batch {
             return Err(format!("--{}-direct-batch does not support DFusion", self.tag));
         }
         let (mut cfg, h6) = self.config()?;
+        crate::engine::direct_hbm::check_single_worker_placement(&cfg)?;
         cfg.spec = spec;
         let vocab = crate::engine::model_spec(&cfg.model_dir)?.vocab;
         let tok = Tokenizer::from_model_dir(&cfg.model_dir).ok();
@@ -593,5 +594,27 @@ mod tests {
         let requests = (1..=3).map(|n| (n.to_string(), vec![42], n)).collect();
         let err = batch.drive(&mut Refill(0), requests, None).unwrap_err();
         assert!(err.contains("lane 1 refused: no room"), "{err}");
+    }
+
+    #[test]
+    fn text_batch_refuses_multi_card_pci_before_reading_model_or_spawning() {
+        if std::env::var_os("TEST_TEXT_BATCH_MULTI_PCI_ALONE").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("TEST_TEXT_BATCH_MULTI_PCI_ALONE", "1")
+                .env("GAUDIUM_CARDS", "01:00.0,02:00.0")
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{out:?}"
+            );
+            return;
+        }
+        let batch = cli("--model missing-model --kernels missing-kernels --h6 missing-h6").unwrap();
+        let err = batch
+            .text(None, |_, _| panic!("worker loader must not run on multi-card standalone batch"))
+            .unwrap_err();
+        assert!(err.contains("single-worker") && err.contains("2 cards"), "{err}");
     }
 }

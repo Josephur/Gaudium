@@ -474,6 +474,7 @@ pub(crate) fn start_with_grant(
     nic: Option<&Path>,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     let spec = super::descriptor(cfg)?;
     if cfg.lanes > 1 {
         // (the worker keeps the positions it is told, and the resolved HBM cap when placed by PCI)

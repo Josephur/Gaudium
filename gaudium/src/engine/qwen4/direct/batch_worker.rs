@@ -34,6 +34,7 @@ pub(crate) fn start_with_grant(
     profile: Option<&Path>,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     crate::engine::qwen4_ple::plan_direct_ple(cfg)?;
     let mut cfg = cfg.clone();
     let drafter = cfg.spec.as_mut().map(|spec| {

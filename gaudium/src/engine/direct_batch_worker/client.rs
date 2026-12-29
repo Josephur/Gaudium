@@ -165,6 +165,7 @@ pub(crate) fn start_featured<F>(
 where
     F: FnOnce(&EngineConfig, u64) -> Reply<(ModelSpec, MemReport, u64)>,
 {
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     let Features { staged, more_commands, taps: ask, vision, audio, drafter, lanes_taps, lanes_draft, lanes_media } = features;
     if !profile.dense_conversion {
         super::super::fp8_graph::require_bf16(cfg, profile.long_name)?;

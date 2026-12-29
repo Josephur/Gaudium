@@ -128,6 +128,7 @@ pub(crate) fn start_dspine(
     lease: Option<(&str, &Path)>,
     images: bool,
 ) -> Result<Box<dyn GenEngine>, String> {
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     // Without a NIC profile the owner runs on stock engines with no taps.
     match profile {
         Some(profile) => preflight_dspine(h6, profile, crate::engine::model_spec(&cfg.model_dir)?.is_moe())?,

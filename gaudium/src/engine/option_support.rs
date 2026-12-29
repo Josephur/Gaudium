@@ -139,17 +139,6 @@ pub enum DirectEngine {
 }
 
 impl DirectEngine {
-    /// Whether standalone `--generate` opens this engine in-process on the process's default
-    /// card rather than spawning PCI-routed workers (`seat::program`) or multi-card stages.
-    pub fn opens_in_process_standalone(self) -> bool {
-        match self {
-            Self::Qwen3 | Self::Qwen3Embed | Self::Gemma4Check | Self::MuseGlimmer | Self::Qwen4 => {
-                true
-            }
-            Self::Gemma4 | Self::Inkling2 | Self::NemoChonk => false,
-        }
-    }
-
     /// Human-readable engine label used in refusal diagnostics.
     pub fn label(self) -> &'static str {
         match self {

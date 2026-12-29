@@ -33,6 +33,7 @@ pub(crate) fn start_with_grant(
     nic: Option<&Path>,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     let vision = engine::vision(cfg)?;
     let images = vision.is_some();
     // (the worker keeps the positions and has the shelves it is told, and the resolved HBM cap when placed by PCI)

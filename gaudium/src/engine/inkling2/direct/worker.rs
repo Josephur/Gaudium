@@ -749,6 +749,7 @@ impl BatchLaneServer for Server {
 /// readers of the step taps too.
 // TODO(rusty-bends-overhaul): a display somebody asked for is served, or the start says why it is not.
 pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, grant: direct_owner::Grant<'_>) -> Reply<Box<dyn GenEngine>> {
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     if let Some(store) = &cfg.prompt_store {
         crate::prompt_store::Store::check_dir(store)?;
     }
@@ -794,6 +795,17 @@ fn the_worker_profile_is_its_own() {
     assert_eq!(PROFILE.version, u64::from_le_bytes(*b"IK2DRAFT"));
     assert_eq!(PROFILE.worker_arg, "--ik2-direct-worker");
     assert!(PROFILE.environment == Environment::Routed && PROFILE.dense_conversion);
+}
+
+#[test]
+fn standalone_load_refuses_multi_card_without_replica_seat() {
+    let mut cfg = EngineConfig::new("missing-model".into(), "kernels".into());
+    cfg.cards = Some("01:00.0,02:00.0".into());
+    let err = load(&cfg, Path::new("h6"), None).err().expect("multi-card load without seat must fail");
+    assert!(
+        err.contains("single-worker") && err.contains("2 cards"),
+        "expected multi-card single-worker refusal before admission: {err}"
+    );
 }
 
 /// The drafter is the checkpoint's own, asked for as every family's is; anything else is refused.

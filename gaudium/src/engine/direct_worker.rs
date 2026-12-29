@@ -244,6 +244,7 @@ pub(crate) fn start(
     lease: Option<(&str, &Path)>,
 ) -> Result<Box<dyn GenEngine>, String> {
     use crate::engine::{insight::direct::DirectPlan, mem_report::MemReport};
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     if !crate::engine::mme_moe::v2_model(&spec) {
         return Err("Direct worker requires a Qwen4-35B-A3B model".into());

@@ -369,19 +369,55 @@ pub(crate) fn check_in_process_placement(cfg: &EngineConfig) -> Result<(), Strin
     Ok(())
 }
 
-/// Refuses PCI card selection (`--cards` / `GAUDIUM_CARDS`) on standalone Direct loads whose
-/// engine opens in-process (bypassing `seat::program` / `GAUDIUM_CARD_LAUNCH`), so placement
-/// is rejected before first-use FP8 calibration or device open can run.
-// TODO(rusty-bends-overhaul): no standalone in-process Direct load calibrates or opens a card
-// when `cfg.cards` names a PCI placement it cannot honor.
+/// Refuses a multi-card PCI list (`cfg.cards` with more than one card) when no replica seat
+/// (`cfg.card_at`) has been assigned. Single-worker paths open only one card; without a replica
+/// orchestrator (`seat::on_each`), extra selected cards would be silently dropped while capacity
+/// planning still sees the whole list.
+// TODO(rusty-bends-overhaul): no single-worker launch with `card_at == None` silently drops
+// extra cards from `cfg.cards`.
+pub(crate) fn check_single_worker_placement(cfg: &EngineConfig) -> Result<(), String> {
+    if cfg.card_at.is_some() {
+        return Ok(());
+    }
+    let Some(list) = cfg.cards.as_deref() else {
+        return Ok(());
+    };
+    let cards = pci::parse_pci_list(list)?;
+    if cards.len() > 1 {
+        return Err(format!(
+            "single-worker Direct load cannot honor {} cards in --cards / GAUDIUM_CARDS ({list}) \
+             without a replica seat: pass one card, or use the routed server (`--serve`) to run \
+             replicas across every selected card",
+            cards.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses unsupported PCI card selections (`--cards` / `GAUDIUM_CARDS`) on standalone Direct
+/// loads before first-use FP8 calibration or device open can run:
+/// - in-process engines (`Qwen3`, `Qwen3Embed`, `Gemma4Check`, `MuseGlimmer`, `Qwen4`) refuse
+///   any named PCI placement because they open only this process's default card;
+/// - single-worker standalone engines (`Gemma4`, `Inkling2`) honor at most one PCI card when
+///   no replica seat (`card_at`) is assigned, refusing multi-card lists that would otherwise
+///   drop extra cards;
+/// - multi-card stage engines (`NemoChonk`) honor every selected card.
+// TODO(rusty-bends-overhaul): no standalone Direct load calibrates or opens a card when
+// `cfg.cards` names a placement that load would ignore or truncate.
 pub fn check_standalone_placement(
     cfg: &EngineConfig,
     engine: super::option_support::DirectEngine,
 ) -> Result<(), String> {
-    if engine.opens_in_process_standalone() {
-        check_in_process_placement(cfg)?;
+    match engine {
+        super::option_support::DirectEngine::Qwen3
+        | super::option_support::DirectEngine::Qwen3Embed
+        | super::option_support::DirectEngine::Gemma4Check
+        | super::option_support::DirectEngine::MuseGlimmer
+        | super::option_support::DirectEngine::Qwen4 => check_in_process_placement(cfg),
+        super::option_support::DirectEngine::Gemma4
+        | super::option_support::DirectEngine::Inkling2 => check_single_worker_placement(cfg),
+        super::option_support::DirectEngine::NemoChonk => Ok(()),
     }
-    Ok(())
 }
 
 /// Stated user DRAM size (bytes, before [`SCAL_POOLS`]) for `placement` on the active host
@@ -904,37 +940,62 @@ mod tests {
     }
 
     #[test]
-    fn standalone_placement_refuses_in_process_engines_only() {
+    fn standalone_placement_matches_each_engines_card_support() {
+        use super::super::multi_card::Seat;
         use super::super::option_support::DirectEngine;
 
-        let mut cfg = EngineConfig::new("m".into(), "k".into());
-        cfg.cards = Some("02:00.0".into());
-        for engine in [
+        let in_process = [
             DirectEngine::Qwen3,
             DirectEngine::Qwen3Embed,
             DirectEngine::Gemma4Check,
             DirectEngine::MuseGlimmer,
             DirectEngine::Qwen4,
-        ] {
-            let err = check_standalone_placement(&cfg, engine).unwrap_err();
+        ];
+        let single_worker = [DirectEngine::Gemma4, DirectEngine::Inkling2];
+
+        // 1. Single PCI card: refused by in-process engines, accepted by single-worker & multi-card.
+        let mut one = EngineConfig::new("m".into(), "k".into());
+        one.cards = Some("02:00.0".into());
+        for engine in in_process {
+            let err = check_standalone_placement(&one, engine).unwrap_err();
             assert!(err.contains("GAUDIUM_CARDS") && err.contains("02:00.0"), "{engine:?}: {err}");
         }
-        for engine in [DirectEngine::Gemma4, DirectEngine::Inkling2, DirectEngine::NemoChonk] {
-            assert_eq!(check_standalone_placement(&cfg, engine), Ok(()), "{engine:?}");
+        for engine in single_worker {
+            assert_eq!(check_standalone_placement(&one, engine), Ok(()), "{engine:?}");
         }
+        assert_eq!(check_standalone_placement(&one, DirectEngine::NemoChonk), Ok(()));
 
-        cfg.cards = None;
-        for engine in [
-            DirectEngine::Qwen3,
-            DirectEngine::Qwen3Embed,
-            DirectEngine::Gemma4,
-            DirectEngine::Gemma4Check,
-            DirectEngine::Inkling2,
-            DirectEngine::MuseGlimmer,
-            DirectEngine::Qwen4,
-            DirectEngine::NemoChonk,
-        ] {
-            assert_eq!(check_standalone_placement(&cfg, engine), Ok(()), "{engine:?}");
+        // 2. Multi-card PCI list without a replica seat: refused by in-process AND single-worker
+        //    engines (preventing silent truncation to cards[0]), accepted by NemoChonk.
+        let mut two = EngineConfig::new("m".into(), "k".into());
+        two.cards = Some("01:00.0,02:00.0".into());
+        for engine in in_process {
+            let err = check_standalone_placement(&two, engine).unwrap_err();
+            assert!(err.contains("GAUDIUM_CARDS"), "{engine:?}: {err}");
+        }
+        for engine in single_worker {
+            let err = check_standalone_placement(&two, engine).unwrap_err();
+            assert!(
+                err.contains("single-worker") && err.contains("2 cards") && err.contains("01:00.0,02:00.0"),
+                "{engine:?}: {err}"
+            );
+        }
+        assert_eq!(check_standalone_placement(&two, DirectEngine::NemoChonk), Ok(()));
+
+        // 3. Multi-card PCI list WITH an assigned replica seat: accepted by single-worker check.
+        let mut seated = two.clone();
+        seated.card_at = Some(Seat {
+            at: 1,
+            board: PathBuf::new(),
+            host: Default::default(),
+        });
+        assert_eq!(check_single_worker_placement(&seated), Ok(()));
+
+        // 4. Default card (no PCI list): accepted by every engine.
+        let mut none = EngineConfig::new("m".into(), "k".into());
+        none.cards = None;
+        for engine in in_process.into_iter().chain(single_worker).chain([DirectEngine::NemoChonk]) {
+            assert_eq!(check_standalone_placement(&none, engine), Ok(()), "{engine:?}");
         }
     }
 }

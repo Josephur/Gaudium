@@ -88,9 +88,11 @@ pub(crate) fn program_with(
     resolve: &dyn Fn(&[pci::PciAddr]) -> Result<Vec<pci::CardDeviceInfo>, String>,
 ) -> Result<Command, String> {
     let Some(list) = cfg.cards.as_deref() else { return Ok(Command::new("/proc/self/exe")) };
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     let of = count(Some(list), launch)?;
     let cards = pci::parse_pci_list(list)?;
-    let card = cards.get(cfg.card_at.as_ref().map_or(0, |s| s.at)).ok_or_else(|| format!("no card {:?} of {of}", cfg.card_at))?;
+    let idx = cfg.card_at.as_ref().map_or(0, |s| s.at);
+    let card = cards.get(idx).ok_or_else(|| format!("no card {:?} of {of}", cfg.card_at))?;
     let known = resolve(std::slice::from_ref(card))?;
     let launch = launch.ok_or_else(|| format!("{LAUNCH} is not set"))?;
     let words = words(launch, &card.canonical(), known.first().and_then(|c| c.module_id))?;
@@ -284,5 +286,48 @@ mod tests {
                 .unwrap();
             assert!(err.contains(&miss_pci) && err.contains("not found"), "{err}");
         });
+    }
+
+    #[test]
+    fn program_refuses_multi_card_without_replica_seat() {
+        let card_a = pci::PciAddr::parse("01:00.0").unwrap();
+        let card_b = pci::PciAddr::parse("02:00.0").unwrap();
+        let launch = Some("launcher --only {pci} --");
+        let own = || std::env::current_exe().map_err(|e| e.to_string());
+        let resolve = |requested: &[pci::PciAddr]| -> Result<Vec<pci::CardDeviceInfo>, String> {
+            Ok(requested
+                .iter()
+                .enumerate()
+                .map(|(i, p)| pci::CardDeviceInfo {
+                    pci: p.clone(),
+                    accel_index: i as u32,
+                    module_id: Some(i as u8),
+                    compute_node: PathBuf::from(format!("/dev/accel/accel{i}")),
+                    control_node: PathBuf::from(format!("/dev/accel/accel_controlD{i}")),
+                })
+                .collect())
+        };
+
+        // Multi-card list without a replica seat must refuse rather than silently picking cards[0].
+        let mut unseated = EngineConfig::new("m".into(), "k".into());
+        unseated.cards = Some("01:00.0,02:00.0".into());
+        let err = program_with(&unseated, launch, own, &resolve).unwrap_err();
+        assert!(err.contains("single-worker") && err.contains("2 cards"), "{err}");
+
+        // Single-card list without a replica seat succeeds and targets that card.
+        let mut one = EngineConfig::new("m".into(), "k".into());
+        one.cards = Some("01:00.0".into());
+        let cmd_one = program_with(&one, launch, own, &resolve).unwrap();
+        let args_one: Vec<String> = cmd_one.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args_one.iter().any(|a| a == &card_a.canonical()), "{args_one:?}");
+
+        // Multi-card list WITH an assigned replica seat succeeds and targets its own replica card.
+        for (at, want) in [(0usize, card_a.canonical()), (1usize, card_b.canonical())] {
+            let mut seated = unseated.clone();
+            seated.card_at = Some(Seat { at, board: PathBuf::new(), host: Default::default() });
+            let cmd = program_with(&seated, launch, own, &resolve).unwrap();
+            let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert!(args.iter().any(|a| a == &want), "replica {at}: expected {want} in {args:?}");
+        }
     }
 }
