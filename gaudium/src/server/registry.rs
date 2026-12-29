@@ -459,10 +459,17 @@ pub(super) fn restore_with(
     // TODO(rusty-bends-overhaul): every alias the command line names is served, no saved record
     // alone fails a start, and a start refused here arms no trial for `commit`.
     let named: Vec<String> = cfg.per_model.iter().map(|(id, _)| id.clone()).collect();
-    let trial = restore_from_with(cfg, &base, selection)?;
-    for id in &named {
-        require_model_alias(&cfg.models, id)?;
-    }
+    let trial = restore_checked(cfg, &base, selection, &context::capacity_for, &|cfg, selection| {
+        for id in &named {
+            require_model_alias(&cfg.models, id)?;
+        }
+        // TODO(rusty-bends-overhaul): only aliases that survived restore can receive a patch,
+        // and every selected tensor is checked before arming the trial or calibrating a model.
+        if let Some(selection) = selection.filter(|_| cfg.mock_engine.is_none()) {
+            crate::weight_patch::options().validate_aliases(cfg, selection.ids())?;
+        }
+        Ok(())
+    })?;
     TRIAL.store(trial, Ordering::Release);
     // (changes are judged against this for as long as the server runs)
     let mut base = cfg.clone();
@@ -484,6 +491,7 @@ pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, 
 /// evaluating saved context and format entries.
 // TODO(rusty-bends-overhaul): Phase 2 context/format entries always observe the Direct owner
 // of every Phase 1 addition, and skipped/refused entries never leak into `cfg` or `selection`.
+#[cfg(test)]
 pub(super) fn restore_from_with(
     cfg: &mut ServerConfig,
     base: &Path,
@@ -492,15 +500,31 @@ pub(super) fn restore_from_with(
     restore_from_with_capacity(cfg, base, selection, &context::capacity_for)
 }
 
-// TODO(rusty-bends-overhaul): a refused trial leaves `cfg` and `selection` as they were.
+#[cfg(test)]
 pub(super) fn restore_from_with_capacity(
+    cfg: &mut ServerConfig,
+    base: &Path,
+    selection: Option<&mut direct::Selection>,
+    cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
+) -> Result<bool, String> {
+    restore_checked(cfg, base, selection, cap_of, &|_, _| Ok(()))
+}
+
+/// Restores with `options`, the checks of the command line's options against the restored aliases. A card
+/// that could not be read (`cap_of`) refuses the start after them: a wrong option is told first.
+// TODO(rusty-bends-overhaul): a refused trial leaves `cfg` and `selection` as they were.
+fn restore_checked(
     cfg: &mut ServerConfig,
     base: &Path,
     mut selection: Option<&mut direct::Selection>,
     cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
+    options: &dyn Fn(&ServerConfig, Option<&direct::Selection>) -> Result<(), String>,
 ) -> Result<bool, String> {
     let before = (cfg.clone(), selection.as_deref().cloned());
-    let restored = restore_lines(cfg, base, selection.as_deref_mut(), cap_of);
+    let restored = restore_lines(cfg, base, selection.as_deref_mut(), cap_of).and_then(|(trial, unread)| {
+        options(cfg, selection.as_deref())?;
+        unread.map_or(Ok(trial), Err)
+    });
     if restored.is_err() {
         *cfg = before.0;
         if let (Some(selection), Some(was)) = (selection, before.1) {
@@ -510,12 +534,28 @@ pub(super) fn restore_from_with_capacity(
     restored
 }
 
+/// Whether `why` refuses alias `id` only because its card could not be read (`cap`). That says nothing
+/// about the registry entry: it stays, and the start fails with what the card said. A malformed card
+/// list is a wrong option instead.
+// TODO(rusty-bends-overhaul): no accepted entry is skipped because a card cannot be read.
+fn card_unread(cfg: &ServerConfig, id: &str, why: &str, cap: &Result<Option<u64>, String>) -> bool {
+    cap.as_ref().is_err_and(|card| why.contains(card.as_str())) && context::cards_well_formed(cfg, id)
+}
+
+/// Applies the registry: whether it is a trial, and why the card of a restored alias could not be read,
+/// with which no start may go on. `cfg` and `selection` then still hold every alias.
 fn restore_lines(
     cfg: &mut ServerConfig,
     base: &Path,
     mut selection: Option<&mut direct::Selection>,
     cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
-) -> Result<bool, String> {
+) -> Result<(bool, Option<String>), String> {
+    let unread = std::cell::RefCell::new(None::<String>);
+    let note_unread = |id: &str, cap: Result<Option<u64>, String>| {
+        if let Err(why) = cap {
+            unread.borrow_mut().get_or_insert_with(|| format!("Direct alias {id}: {why}"));
+        }
+    };
     let accepted = active(base)?;
     let trial = base.join("pending").exists();
     let lines = if trial {
@@ -552,6 +592,13 @@ fn restore_lines(
             match load {
                 Load::Context(_) => slot.0 = true,
                 Load::Formats(_) => slot.1 = true,
+            }
+        }
+        // A CLI alias has no registration line. If its last override disappeared,
+        // check its defaults with the other loads once all owners have been bound.
+        for model in &cfg.models {
+            if accepted_loads.contains_key(&model.id) && !models.iter().any(|(id, ..)| id == &model.id) {
+                models.push((model.id.clone(), None, None));
             }
         }
     }
@@ -700,12 +747,12 @@ fn restore_lines(
                     added.remove(i);
                     continue;
                 };
-                let hbm = cap_of(cfg, &id).ok().flatten();
+                let cap = cap_of(cfg, &id);
                 let verdict = selection
                     .as_deref()
                     .expect("checked Some")
-                    .admit_added(cfg, &id, &dir, hbm);
-                if let Err(err) = verdict {
+                    .admit_added(cfg, &id, &dir, cap.clone().ok().flatten());
+                if let Err(err) = verdict.or_else(|err| if card_unread(cfg, &id, &err, &cap) { Ok(()) } else { Err(err) }) {
                     if of_trial(cfg, &added[i]) || (include_loaded && added[i].load_is_new) {
                         return Err(format!("model registry: {err}"));
                     }
@@ -726,7 +773,7 @@ fn restore_lines(
         }
         for entry in added.iter().filter(|e| eligible(e)) {
             // (a wrong option is told first: it needs no card)
-            cap_of(cfg, &entry.id)?;
+            note_unread(&entry.id, cap_of(cfg, &entry.id));
         }
         Ok(())
     };
@@ -736,7 +783,17 @@ fn restore_lines(
     for (id, ctx, choice) in models {
         let (new_ctx, new_choice) = (ctx.is_some_and(|c| c.1), choice.as_ref().is_some_and(|c| c.1));
         let (ctx, choice) = (ctx.map(|c| c.0), choice.map(|c| c.0));
-        let e = match with_load_cap(cfg, &id, ctx, choice.as_ref(), cap_of) {
+        let judged = with_load(cfg, &id, ctx, choice.as_ref()).and_then(|next| {
+            let cap = cap_of(&next, &id);
+            match context::check_with(&next, &id, cap.clone()) {
+                Err(why) if !card_unread(&next, &id, &why, &cap) => Err(why),
+                _ => {
+                    note_unread(&id, cap);
+                    Ok(next)
+                }
+            }
+        });
+        let e = match judged {
             Ok(next) => {
                 *cfg = next;
                 if let Some(entry) = added.iter_mut().find(|d| d.id == id) {
@@ -804,13 +861,10 @@ fn restore_lines(
                         if fallback_err.is_none() && cfg.mock_engine.is_none() {
                             if let Some(sel) = selection.as_deref() {
                                 let cap = cap_of(cfg, &id);
-                                if let Err(err) =
-                                    sel.admit_added(cfg, &id, &dir, cap.clone().ok().flatten())
-                                {
-                                    fallback_err = Some(err);
-                                } else {
+                                match sel.admit_added(cfg, &id, &dir, cap.clone().ok().flatten()) {
+                                    Err(err) if !card_unread(cfg, &id, &err, &cap) => fallback_err = Some(err),
                                     // (a wrong option is told first: it needs no card)
-                                    cap?;
+                                    _ => note_unread(&id, cap),
                                 }
                             }
                         }
@@ -837,10 +891,27 @@ fn restore_lines(
     if phase2_removed && !serves_several_models(cfg) {
         admit_entries(cfg, &mut selection, &mut added, true)?;
     }
-    Ok(trial)
+    Ok((trial, unread.take()))
 }
 
-/// `cfg` with the context and the formats that the registry keeps for model `id`, after the checks of a start.
+/// `cfg` with the context and the formats that the registry keeps for model `id`.
+fn with_load(
+    cfg: &ServerConfig,
+    id: &str,
+    ctx: Option<u64>,
+    choice: Option<&JsonValue>,
+) -> Result<ServerConfig, String> {
+    let next = match ctx {
+        Some(ctx) => context::with(cfg, id, ctx)?.0,
+        None => cfg.clone(),
+    };
+    match choice {
+        Some(choice) => formats::apply(&next, id, choice),
+        None => Ok(next),
+    }
+}
+
+/// [`with_load`] after the checks of a start.
 fn with_load_cap(
     cfg: &ServerConfig,
     id: &str,
@@ -848,13 +919,7 @@ fn with_load_cap(
     choice: Option<&JsonValue>,
     cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
 ) -> Result<ServerConfig, String> {
-    let mut next = match ctx {
-        Some(ctx) => context::with(cfg, id, ctx)?.0,
-        None => cfg.clone(),
-    };
-    if let Some(choice) = choice {
-        next = formats::apply(&next, id, choice)?;
-    }
+    let next = with_load(cfg, id, ctx, choice)?;
     // (the start itself says what it leaves out)
     context::check_with(&next, id, cap_of(&next, id))?;
     Ok(next)

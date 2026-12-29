@@ -108,6 +108,16 @@ impl Options {
             .unwrap_or_default()
     }
 
+    /// Only the five Direct owners that load a patched view can edit checkpoint tensors.
+    pub fn validate_aliases(
+        &self,
+        cfg: &crate::server::ServerConfig,
+        [q3, q4, mg, g4, ik2, _nc]: [&[String]; crate::engine::direct_target::FAMILIES.len()],
+    ) -> Result<(), String> {
+        let direct = [q3, q4, mg, g4, ik2].concat();
+        self.validate_server(&cfg.models, &direct, cfg.mock_engine.is_some(), false)
+    }
+
     pub fn validate_server(
         &self,
         models: &[crate::server::ModelSpecEntry],

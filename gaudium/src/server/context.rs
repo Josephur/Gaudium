@@ -82,6 +82,14 @@ fn cards_list_for(cfg: &ServerConfig, id: &str) -> Result<(Option<String>, bool)
     Ok((std::env::var("GAUDIUM_CARDS").ok().filter(|s| !s.trim().is_empty()), false))
 }
 
+/// Whether the cards alias `id` names, if any, are PCI addresses at all. (Whether they are there is for
+/// [`capacity_for`].)
+pub(super) fn cards_well_formed(cfg: &ServerConfig, id: &str) -> bool {
+    cards_list_for(cfg, id).is_ok_and(|(list, _)| {
+        list.is_none_or(|l| crate::engine::multi_card::pci::parse_pci_list(&l).is_ok())
+    })
+}
+
 /// The stated user HBM (bytes) of the card(s) alias `id` in `cfg` gets. Uses only `id`'s own
 /// placement (never another alias's `--cards` list), takes the minimum when `id` spans cards,
 /// validates launcher substitutions (`{module}`) for every selected card of seat-launched families,

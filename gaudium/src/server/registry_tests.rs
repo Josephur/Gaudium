@@ -1382,6 +1382,20 @@ mod direct_binding {
             .unwrap_err();
         assert!(err.contains(ambiguous), "{err}");
 
+        // 4b. An accepted entry is no worse for it: the start fails, and neither the alias nor its saved
+        // context is skipped. The next start with a readable card has both.
+        let saved_ctx = r#"{"context":8192,"id":"reg-q3"}"#;
+        for lines in [valid_line.clone(), format!("{valid_line}\n{saved_ctx}")] {
+            publish(&reg, "active", &format!("{lines}\n")).unwrap();
+            let mut kept = base.clone();
+            let mut kept_sel = Selection::from_owners(&empty_owners, defaults.clone(), None, None);
+            let err = restore_from_with_capacity(&mut kept, &reg, Some(&mut kept_sel), &err_cap).unwrap_err();
+            assert!(err.contains("Direct alias reg-q3: ") && err.contains(ambiguous), "{err}");
+            assert!(kept.models.is_empty() && kept_sel.owner_for("reg-q3").is_none());
+            assert_eq!(restore_from_with(&mut kept, &reg, Some(&mut kept_sel)), Ok(false));
+            assert_eq!(ids_of(&kept), ["reg-q3"]);
+        }
+
         // 5. Live registration (`add_with_capacity`): wrong option first, valid plan still rejects.
         let emb_req = json::parse_json(&emb_line).unwrap();
         let mut reg_sel = Selection::from_owners(&empty_owners, two_card_defaults, None, None);
@@ -3629,6 +3643,54 @@ mod direct_binding {
                 );
             }
         }
+    }
+
+    #[test]
+    fn removing_the_last_cli_override_checks_the_load_before_accepting_the_trial() {
+        use crate::engine::direct_hbm::SCAL_POOLS;
+        use crate::server::direct::{plan, scope_selection};
+        use crate::server::registry::restore_from_with_capacity;
+        if alone_with(&[(ALONE_KEY, "last-cli-override")]).is_some() {
+            return;
+        }
+        let (_root, reg, dir, _, h6, _, mut cli) = direct_site("last-cli-override");
+        let ids = ["first".to_string(), "other".to_string()];
+        let mut sel = Selection::from_owners(&q3_owner(&ids, h6), DirectDefaults::default(), None, None);
+        cli.models.push(ModelSpecEntry { id: "other".into(), dir });
+        cli.per_model.push(("other".into(), cli.per_model[0].1.clone()));
+        let bytes = |ctx| {
+            let _scope = scope_selection(&sel);
+            let mut cfg = cli.clone();
+            cfg.per_model[0].1.max_ctx = Some(ctx);
+            plan(&mut cfg, "first", None).unwrap().unwrap().bytes
+        };
+        let (small, large) = (bytes(8192), bytes(32_768));
+        assert!(small < large);
+        let card = SCAL_POOLS + small + (large - small) / 2;
+        cli.per_model[0].1.max_ctx = Some(32_768);
+        let saved = "{\"context\":8192,\"id\":\"first\"}\n";
+        publish(&reg, "active", saved).unwrap();
+        publish(&reg, "pending", "").unwrap();
+
+        let mut cfg = cli.clone();
+        let restore = |cfg: &mut ServerConfig, sel: &mut Selection| {
+            // (the other alias has a roomy card of its own, which must not admit this one)
+            restore_from_with_capacity(cfg, &reg, Some(sel), &|_, id| {
+                Ok(Some(if id == "first" { card } else { crate::engine::direct_hbm::TEST_CARD_BYTES }))
+            })
+        };
+        let error = restore(&mut cfg, &mut sel).unwrap_err();
+        assert!(error.contains("card memory") || error.contains("does not fit"), "{error}");
+        assert_eq!(ctx_of(&cfg, "first"), Some(32_768));
+        assert_eq!(fs::read_to_string(reg.join("active")).unwrap(), saved);
+        assert_eq!(restore(&mut cfg, &mut sel), Ok(false));
+        assert_eq!(ids_of(&cfg), ["first", "other"]);
+        assert_eq!(ctx_of(&cfg, "first"), Some(8192));
+        assert!(ids.iter().all(|id| sel.owner_for(id).is_some()));
+
+        cli.per_model[0].1.max_ctx = Some(8192);
+        publish(&reg, "pending", "").unwrap();
+        assert_eq!(restore(&mut cli, &mut sel), Ok(true));
     }
 
     /// Resetting saved formats (or context) back to defaults removes lines from `pending` without
