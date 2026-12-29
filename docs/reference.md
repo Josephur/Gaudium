@@ -757,8 +757,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         the log says why with the numbers: a context is never refused
                         for parking. More than 0, at most 64. Needs prefix reuse
                         (--prefix-cache); off for an engine with several lanes. Parks on
-                        the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,
-                        Gemma 4 Direct and Qwen4 Direct (whole 4,096-row chunks) and
+                        Muse Glimmer Direct, Gemma 4 Direct and Qwen4 Direct (whole 4,096-row chunks) and
                         Qwen3 / Qwen3.8 Direct above 4,096 positions (16,384-row
                         chunks); the Direct engines copy by eDMA programs prepared
                         at load (see docs/prefix-park.md). Direct NemoChonk does not
@@ -1339,8 +1338,7 @@ Serve options:
                         the Web UI then offers it in its settings. Requests that do not
                         ask are unchanged. On Direct every model that drafts shows them,
                         also with --parallel, except NemoChonk, which refuses the option
-                        when served alone. Of the graph engines only the Qwen one
-                        does, for chain DSpine / MTP steps without --parallel
+                        when served alone
   --xray                Offer the Web UI's X-ray mode (default: off): the page then shows
                         a toggle that asks for logprobs with each reply and shades every
                         token by the model's confidence, with the alternatives on hover

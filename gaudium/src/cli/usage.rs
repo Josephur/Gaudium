@@ -533,8 +533,7 @@ pub(super) fn print_operator_reference() {
          \x20                       the log says why with the numbers: a context is never refused\n\
          \x20                       for parking. More than 0, at most 64. Needs prefix reuse\n\
          \x20                       (--prefix-cache); off for an engine with several lanes. Parks on\n\
-         \x20                       the Qwen3 / Qwen3.5 / Qwen3.8 graph engine, Muse Glimmer Direct,\n\
-         \x20                       Gemma 4 Direct and Qwen4 Direct (whole 4,096-row chunks) and\n\
+         \x20                       Muse Glimmer Direct, Gemma 4 Direct and Qwen4 Direct (whole 4,096-row chunks) and\n\
          \x20                       Qwen3 / Qwen3.8 Direct above 4,096 positions (16,384-row\n\
          \x20                       chunks); the Direct engines copy by eDMA programs prepared\n\
          \x20                       at load (see docs/prefix-park.md). Direct NemoChonk does not\n\
@@ -1115,8 +1114,7 @@ pub(super) fn print_operator_reference() {
          \x20                       the Web UI then offers it in its settings. Requests that do not\n\
          \x20                       ask are unchanged. On Direct every model that drafts shows them,\n\
          \x20                       also with --parallel, except NemoChonk, which refuses the option\n\
-         \x20                       when served alone. Of the graph engines only the Qwen one\n\
-         \x20                       does, for chain DSpine / MTP steps without --parallel\n\
+         \x20                       when served alone\n\
          \x20 --xray                Offer the Web UI's X-ray mode (default: off): the page then shows\n\
          \x20                       a toggle that asks for logprobs with each reply and shades every\n\
          \x20                       token by the model's confidence, with the alternatives on hover\n\

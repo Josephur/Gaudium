@@ -36,8 +36,8 @@ All three are given first, before the mode (like `--no-comm-layer`).
 
 Both size options take a plain value, for every served model, or `<model id>=<value>` for one
 model (given again for another), as `--model-ctx` and `--parallel` do; a model's own value wins
-over the plain one. One command line can so give the graph engine 2.7 GiB of 2,048-row slots
-and a Direct engine at 262,144 positions slots of 100,000 rows:
+over the plain one. One command line can so give most models 2.7 GiB of 2,048-row slots
+and one at 262,144 positions slots of 100,000 rows:
 
 ```
 gaudium --prefix-park-gb 2.7 --prefix-park-rows 2048 \
