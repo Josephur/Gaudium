@@ -915,6 +915,10 @@ impl Selection {
         self.families.iter().any(|f| f.as_ref().is_some_and(|(ids, ..)| !ids.is_empty()))
     }
 
+    pub(in crate::server) fn ids(&self) -> PerFamily<&[String]> {
+        self.families.each_ref().map(|f| f.as_ref().map_or(&[][..], |(ids, ..)| ids.as_slice()))
+    }
+
     pub(in crate::server) fn as_owners(&self) -> PerFamily<Option<DirectAliases<'_>>> {
         self.families.each_ref().map(|f| {
             f.as_ref().map(|(ids, h6, profile)| DirectAliases {
@@ -2221,22 +2225,31 @@ fn run_routed_server_inner(
     if selection.has_any() {
         select_families(
             cfg.models.iter().map(|m| m.id.as_str()),
-            initial_owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids)),
+            selection.ids(),
         )?;
     }
+    // The registry can still bring the Qwen4 alias that takes these selectors. Until then only their
+    // values are checked: binding checks each restored alias, and the check after the restore refuses
+    // selectors that no alias takes.
+    // TODO(rusty-bends-overhaul): a managed start refuses unowned Qwen4 selectors only after its
+    // restore, and always before calibration.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    validate_q4_options(&cfg, initial_owners[1].as_ref(), reader, schedule)?;
+    if managed && initial_owners[1].is_none() {
+        crate::engine::qwen4::direct::Options::choose(reader, schedule, false)?;
+    } else {
+        validate_q4_options(&cfg, initial_owners[1].as_ref(), reader, schedule)?;
+    }
     if managed && cfg.mock_engine.is_none() {
         check_owners(&cfg, &initial_owners)?;
     }
     if cfg.mock_engine.is_some() {
         crate::engine::direct_hbm::assume(crate::engine::direct_hbm::TEST_CARD_BYTES);
     }
+    super::super::registry::restore_with(&mut cfg, Some(&mut selection))?;
     {
         use crate::weight_patch::view;
         view::clear_left(&view::place(cfg.cache_dir.as_deref()));
     }
-    super::super::registry::restore_with(&mut cfg, Some(&mut selection))?;
     if allow_unrouted && !selection.has_any() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(flags) = image_flags {
@@ -2256,7 +2269,7 @@ fn run_routed_server_inner(
     let owners = selection.as_owners();
     select_families(
         cfg.models.iter().map(|m| m.id.as_str()),
-        owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids)),
+        selection.ids(),
     )?;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     validate_q4_options(&cfg, owners[1].as_ref(), reader, schedule)?;

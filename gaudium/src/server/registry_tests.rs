@@ -1082,6 +1082,77 @@ mod direct_binding {
         }
     }
 
+    /// A managed start without a Qwen4 alias on the command line keeps its Qwen4 selectors until the
+    /// registry has bound its models. Wrong values still fail before `pending` is read.
+    #[test]
+    fn managed_q4_selectors_wait_for_the_restored_owner() {
+        const KEY: &str = "GAUDIUM_MODEL_REGISTRY";
+        let reg = std::env::var(KEY).unwrap_or_else(|_| {
+            let name = format!("gaudium-reg-q4-late-owner-{}", std::process::id());
+            std::env::temp_dir().join(name).to_str().unwrap().to_string()
+        });
+        if alone_with(&[(KEY, &reg)]).is_some() {
+            return;
+        }
+        let (root, _, _, _, q3_h6, common_h6, mut cfg) = direct_site("q4-late-owner");
+        let reg = Dir(PathBuf::from(reg));
+        fs::create_dir_all(&reg.0).unwrap();
+        fs::write(reg.0.join("roots"), root.0.join("models").to_str().unwrap()).unwrap();
+        let cache_dir = root.0.join("cache");
+        let stale = crate::weight_patch::view::place(Some(&cache_dir)).join("gaudium-edited-stale");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("in-use"), b"").unwrap();
+        cfg.cache_dir = Some(cache_dir);
+        cfg.vision = false;
+        cfg.kernels_dir = PathBuf::new();
+        let ids = ["first".to_string()];
+        let q4 = root.0.join("models/q4");
+        let late = |lanes: u64| {
+            format!(r#"{{"id":"late","path":"{}","draft":"","context":8192,"parallel":{lanes}}}"#, q4.display())
+        };
+        let (pending, trial) = (reg.0.join("pending"), reg.0.join("trial"));
+        let start = |reader, schedule, line: &str| {
+            let _ = fs::remove_file(&trial);
+            fs::write(&pending, line).unwrap();
+            let defaults = DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() };
+            crate::server::run_routed_server_with_defaults(
+                cfg.clone(), q3_owner(&ids, q3_h6.clone()), defaults, reader, schedule,
+            )
+            .unwrap_err()
+        };
+
+        for (reader, schedule, needle) in [
+            (None, Some("bogus"), "--q4-direct-plan needs"),
+            (Some("bogus"), None, "--q4-direct-g2r1 needs"),
+            (None, Some("token"), "--q4-direct-plan token needs --q4-direct-g2r1 reports"),
+        ] {
+            let err = start(reader, schedule, &late(1));
+            assert!(err.contains(needle), "{reader:?} {schedule:?}: {err}");
+            assert!(pending.exists() && !trial.exists(), "a wrong value must not consume pending");
+        }
+
+        // The restored alias decides by its own lanes.
+        let err = start(Some("reports"), Some("token"), &late(2));
+        assert!(err.contains("Direct alias late") && err.contains("Qwen4 Direct batch"), "{err}");
+        assert!(!pending.exists() && trial.exists() && stale.exists());
+        // One lane takes the pair, so its admission gets as far as reading the missing kernels.
+        let err = start(Some("reports"), Some("token"), &late(1));
+        assert!(err.contains("Direct alias late: read ") && err.contains(".o:"), "{err}");
+        assert!(!pending.exists() && trial.exists());
+
+        // No restored alias takes the pair: the start is refused before calibration. (The mock engine
+        // skips only the weight patches, which the library tests keep for a model that is not here.)
+        cfg.mock_engine = Some(60.0);
+        let _ = fs::remove_file(&trial);
+        fs::write(&pending, "").unwrap();
+        let defaults = DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() };
+        let err = crate::server::run_routed_server_with_defaults(
+            cfg, q3_owner(&ids, q3_h6), defaults, Some("reports"), Some("token"),
+        )
+        .unwrap_err();
+        assert!(err.contains("Qwen4") && err.contains("require"), "{err}");
+    }
+
     /// Finding 1: an accepted deferred alias whose checkpoint changes to an unsupported geometry
     /// (causing both saved load settings and base registration to fail) is removed transactionally
     /// from `cfg` and `Selection` so healthy aliases still start; a new trial with the same
@@ -3974,6 +4045,51 @@ mod direct_binding {
                 );
             }
         }
+    }
+
+    #[test]
+    fn removing_the_last_cli_override_checks_the_load_before_accepting_the_trial() {
+        use crate::engine::direct_hbm::SCAL_POOLS;
+        use crate::server::direct::{plan, scope_selection};
+        use crate::server::registry::restore_from_with_capacity;
+        if alone_with(&[(ALONE_KEY, "last-cli-override")]).is_some() {
+            return;
+        }
+        let (_root, reg, dir, _, h6, _, mut cli) = direct_site("last-cli-override");
+        let ids = ["first".to_string(), "other".to_string()];
+        let mut sel = Selection::from_owners(&q3_owner(&ids, h6), DirectDefaults::default(), None, None);
+        cli.models.push(ModelSpecEntry { id: "other".into(), dir });
+        cli.per_model.push(("other".into(), cli.per_model[0].1.clone()));
+        let bytes = |ctx| {
+            let _scope = scope_selection(&sel);
+            let mut cfg = cli.clone();
+            cfg.per_model[0].1.max_ctx = Some(ctx);
+            plan(&mut cfg, "first", None).unwrap().unwrap().bytes
+        };
+        let (small, large) = (bytes(8192), bytes(32_768));
+        assert!(small < large);
+        let card = SCAL_POOLS + small + (large - small) / 2;
+        cli.per_model[0].1.max_ctx = Some(32_768);
+        let saved = "{\"context\":8192,\"id\":\"first\"}\n";
+        publish(&reg, "active", saved).unwrap();
+        publish(&reg, "pending", "").unwrap();
+
+        let mut cfg = cli.clone();
+        let restore = |cfg: &mut ServerConfig, sel: &mut Selection| {
+            restore_from_with_capacity(cfg, &reg, Some(sel), &|_| Ok(Some(card)))
+        };
+        let error = restore(&mut cfg, &mut sel).unwrap_err();
+        assert!(error.contains("card memory") || error.contains("does not fit"), "{error}");
+        assert_eq!(ctx_of(&cfg, "first"), Some(32_768));
+        assert_eq!(fs::read_to_string(reg.join("active")).unwrap(), saved);
+        assert_eq!(restore(&mut cfg, &mut sel), Ok(false));
+        assert_eq!(ids_of(&cfg), ["first", "other"]);
+        assert_eq!(ctx_of(&cfg, "first"), Some(8192));
+        assert!(ids.iter().all(|id| sel.owner_for(id).is_some()));
+
+        cli.per_model[0].1.max_ctx = Some(8192);
+        publish(&reg, "pending", "").unwrap();
+        assert_eq!(restore(&mut cli, &mut sel), Ok(true));
     }
 
     /// Resetting saved formats (or context) back to defaults removes lines from `pending` without

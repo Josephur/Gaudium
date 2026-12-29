@@ -233,7 +233,6 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
     if check.is_some() && out.is_some() {
         return Err("--check measures a table and writes none: leave --out away".into());
     }
-    turn.begin()?;
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
@@ -241,6 +240,9 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
     let selected = direct.single(|| detected.clone())?;
     if !selected.target.measures_scales() {
         return Err(format!("{} has no FP8 activation scale collector", selected.target.engine.label()));
+    }
+    if let Ok(actual) = &detected {
+        selected.check(*actual)?;
     }
     // Direct Muse Glimmer has a place of its own to look when no directory is named.
     let kernels_dir = match (kernels_dir, selected.target.engine) {
@@ -272,6 +274,9 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
     }
 
     selected.check(detected?)?;
+    // TODO(rusty-bends-overhaul): check calibration selector, checkpoint and table conflicts
+    // before `turn.begin()` installs process-wide options.
+    turn.begin()?;
     // (without texts of the caller: our own)
     let own = if id_files.is_empty() && text_files.is_empty() { gaudium::engine::first_scales::texts() } else { vec![] };
     let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files, own)?;
