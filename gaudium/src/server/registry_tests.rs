@@ -482,6 +482,13 @@ mod direct_binding {
 
         let (root, reg, _, _, q3_h6, common_h6, mut cfg) = direct_site("alias-head");
         let q4_dir = root.0.join("models/q4");
+        // A native FP8 checkpoint defaults to FP8 experts. Restoring BF16 must change that load.
+        let config_file = q4_dir.join("config.json");
+        let config = fs::read_to_string(&config_file).unwrap();
+        let config = config.replacen('{', r#"{"quantization_config":{"quant_method":"fp8"},"#, 1);
+        fs::write(config_file, config).unwrap();
+        let spec = crate::engine::model_spec(&q4_dir).unwrap();
+        assert_eq!(WeightPrecision::Auto.of_checkpoint(&spec), WeightPrecision::HybridMoeFp8);
         let heads = root.0.join("heads");
         let file = heads.join("saved.dfusion");
         fs::create_dir(&heads).unwrap();
@@ -510,18 +517,21 @@ mod direct_binding {
         assert_eq!(sel.owner_for("first"), Some((ModelFamily::Qwen35Dense, q3_h6, None)));
         assert_eq!(sel.owner_for("saved"), Some((ModelFamily::Qwen4Moe, common_h6, None)));
 
-        let load = engine_of(&cfg, "saved");
+        let _selection = crate::server::direct::scope_selection(&sel);
+        let (load, cards) = crate::server::direct::load_as_run(&cfg, "saved").unwrap().unwrap();
+        assert_eq!(cards, 1);
         assert_eq!((load.precision, load.kv_dtype, load.lanes), (WeightPrecision::Bf16, KvDtype::KvBf16, 2));
         assert_eq!(ctx_of(&cfg, "saved"), Some(8192));
         assert_eq!(load.max_ctx, 4096);
         assert!(load.spec.is_none());
+        crate::server::fusion::settle(&mut cfg, true).unwrap();
         let options = cfg.dfusion.as_ref().unwrap();
         assert_eq!(options.model.as_deref(), Some("saved"));
         assert_eq!(options.file, file);
         assert!(options.origin == Origin::Kept);
         assert_eq!(options.off, None);
         let saved = Saved::read(&file, options).unwrap().unwrap();
-        crate::server::fusion::fit(options.clone(), &load, 1).unwrap().check(&saved).unwrap();
+        crate::server::fusion::fit(options.clone(), &load, cards).unwrap().check(&saved).unwrap();
     }
 
     /// Without a common H6 override, a registry trial adding another family fails and rolls back
