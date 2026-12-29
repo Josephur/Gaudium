@@ -115,6 +115,9 @@ fn run_tiers(
         );
         assert!(stats.pinned_restores <= stats.streamed_restores);
     }
+    if disk.is_some_and(|cfg| cfg.ends && cfg.save.is_some()) {
+        prefix.host.as_ref().unwrap().assert_test_write_saved(prompt.len());
+    }
     cluster.close_all().unwrap();
     (report, seen)
 }

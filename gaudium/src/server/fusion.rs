@@ -5,6 +5,30 @@ use super::{
 };
 use crate::{dfusion::{Fit, Options, Origin, Runtime, Saved}, json};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+pub(super) fn spawn_idle_worker(
+    state: &Arc<AppState>,
+    stopping: impl Fn() -> bool + Send + 'static,
+) -> Result<Option<thread::JoinHandle<()>>, String> {
+    if state.dfusion.is_none() {
+        return Ok(None);
+    }
+    let state = Arc::clone(state);
+    thread::Builder::new()
+        .name("gaudium-idle-dfusion".into())
+        .spawn(move || {
+            while !stopping() {
+                if !state.idle_fusion_tick(&stopping) {
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+        })
+        .map(Some)
+        .map_err(|e| format!("start idle DFusion: {e}"))
+}
 
 pub(super) const ENABLE_FIELD: &str = "gaudium_dfusion";
 pub(super) const CATEGORY_FIELD: &str = "gaudium_dfusion_category";
@@ -211,17 +235,23 @@ impl AppState {
             f.interrupt()
         }
     }
-    pub(super) fn idle_fusion_tick(&self, stopping: bool) -> bool {
+    pub(super) fn idle_fusion_tick(&self, stopping: &dyn Fn() -> bool) -> bool {
         let Some((idx, f)) = &self.dfusion else {
             return false;
         };
-        if stopping || !f.ready() {
+        if stopping() {
             return false;
         }
         let Ok(_owner) = self.card_op.try_lock() else {
             return false;
         };
-        let (ours, external) = self.recipe_card_facts();
+        // Retry work a closing connection could not run while the card was busy.
+        // Even a paused DFusion runtime must let prefill and host saves make progress.
+        self.idle_work_locked();
+        if !f.ready() {
+            return false;
+        }
+        let (ours, external) = self.card.as_ref().map_or((true, false), |q| q.fusion_facts());
         let mut engine = {
             let mut slot = self.slot.lock().unwrap();
             let ready = slot.resident_idx == Some(*idx)
@@ -242,7 +272,7 @@ impl AppState {
                 turn,
                 ours,
                 external,
-                stopping || crate::signals::term_requested(),
+                stopping() || crate::signals::term_requested(),
                 f.ready(),
             ) {
                 return false;

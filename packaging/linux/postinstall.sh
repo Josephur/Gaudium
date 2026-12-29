@@ -5,7 +5,8 @@ if [ ! -e /var/lib/gaudium/kernels/libgaudium_tpc.so ]; then
   cat <<'NOTE'
 gaudium: the TPC kernels are not built yet. With the Intel Gaudi SDK installed, run:
   sudo gaudium-build-kernels
-then name a model in /etc/gaudium/gaudium.env and start the server: sudo systemctl enable --now gaudium
+then set GAUDIUM_H6 and the model in /etc/gaudium/gaudium.env and start the server with
+  sudo systemctl enable --now gaudium
 (/usr/share/doc/gaudium/PACKAGES.md)
 NOTE
 fi

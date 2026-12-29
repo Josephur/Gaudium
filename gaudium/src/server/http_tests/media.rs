@@ -732,7 +732,6 @@ mod cases {
             max_ctx: 262_144,
             cache_dir: None,
             no_cache: false,
-            recipe_preparation: RecipePreparation::OnDemand,
             lazy: true,
             mock_engine: None,
             idle_park_secs: 0,
@@ -781,7 +780,6 @@ mod cases {
             ple_tier: None,
             cache_ram_bytes: Some(0),
             parallel: 1,
-            cache_trim: None,
             profile: Vec::new(),
             response_store: ResponseStoreLimits::default(),
             files: Default::default(),
@@ -817,13 +815,10 @@ mod cases {
             vision_plan_of(&cfg, "plain", &dir, 4096),
             Some((4096, 4096 - 128, card))
         );
-        // what a load and the off-card build are configured with
+        // The Direct load keeps the image budget without requesting any graph builds.
         let (q, _) = engine_config_of(&cfg, "ds", &dir, 262_144);
         assert_eq!((q.vision_max_patches, q.vision_max_tokens), (4096, 16_384));
-        assert_eq!(q.vision_precompile, vec![4096]);
-        assert!(
-            q.vision_cache_sizes.contains(&4032) && q.vision_cache_sizes.iter().all(|&n| n <= 4096)
-        );
+        assert!(q.vision_precompile.is_empty());
         let (q, _) = engine_config_of(&cfg, "mtp", &dir, 262_144);
         assert_eq!((q.vision_max_patches, q.vision_max_tokens), (4096, 16_384));
         // what requests may carry
@@ -850,7 +845,7 @@ mod cases {
             vision_plan_of(&cfg, "big", &dir, 262_144),
             Some((8192, 16_384, card))
         );
-        // host-vision per model: native patch cap (65536), no precompiled card ViT recipes
+        // host-vision per model: native patch cap (65536), no card tower
         cfg.per_model.push((
             "host_auto".into(),
             opt(&|o| o.vision_device = Some(host)),
@@ -874,7 +869,6 @@ mod cases {
         assert_eq!(qh.vision_device, host);
         assert_eq!(qh.vision_max_patches, 65_536);
         assert!(qh.vision_precompile.is_empty());
-        assert!(qh.vision_cache_sizes.is_empty());
         let serve_h = vision_serve_of(&cfg, "host_auto", &dir, 262_144)
             .unwrap()
             .unwrap();
@@ -958,7 +952,6 @@ mod cases {
             max_ctx: 524_288,
             cache_dir: None,
             no_cache: false,
-            recipe_preparation: RecipePreparation::OnDemand,
             lazy: true,
             mock_engine: None,
             idle_park_secs: 0,
@@ -1003,7 +996,6 @@ mod cases {
             ple_tier: None,
             cache_ram_bytes: Some(0),
             parallel: 4,
-            cache_trim: None,
             profile: Vec::new(),
             response_store: ResponseStoreLimits::default(),
             files: Default::default(),
@@ -1216,7 +1208,7 @@ mod cases {
         let jobs = vec![job(1, Some(vec![image]), None), job(2, None, Some(vec![clip]))];
         let mut feed = join_lanes(&h.state, 0, jobs, None, &|| false).unwrap();
         // After admission, leave both generations unread until their senders have finished.
-        await_recipe_case("lane session blocked on the reader", || h.state.lanes.sessions() == 0);
+        wait_until("lane session blocked on the reader", || h.state.lanes.sessions() == 0);
         for (i, text) in replies.iter().enumerate() {
             assert!(matches!(feed.recv(), Some((r, LaneOut::Started { .. })) if r == i));
             let ids = h.state.models[0].tokenizer.encode(text, true);
@@ -1338,9 +1330,9 @@ mod cases {
                 // of thread start time or the short collection window.
                 h.state.turns.set_gate(true);
                 let mut left = send_raw(&h.state, PATH, &body(0, seed, steps[0]));
-                await_recipe_case("first image ticket", || images.waiting(id) == 1);
+                wait_until("first image ticket", || images.waiting(id) == 1);
                 let right = send_raw(&h.state, PATH, &body(1, seed + 1, steps[1]));
-                await_recipe_case("second image ticket", || images.waiting(id) == 2);
+                wait_until("second image ticket", || images.waiting(id) == 2);
                 assert_eq!(h.post(PATH, &body(0, 99, 1)).0, 400);
                 assert_eq!(h.post(PATH, &body(0, 99, steps[0])).0, 503);
                 h.state.turns.set_gate(false);
@@ -1361,7 +1353,7 @@ mod cases {
                     read(left, seed, steps[0]);
                 }
                 read(right, seed + 1, steps[1]);
-                await_recipe_case("release image slots", || images.slots() == "[]");
+                wait_until("release image slots", || images.slots() == "[]");
                 let trace = std::mem::take(&mut *probe.events.lock().unwrap());
                 let mut expected = vec![];
                 if interrupt {
