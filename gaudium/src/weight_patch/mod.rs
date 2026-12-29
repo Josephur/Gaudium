@@ -112,10 +112,19 @@ impl Options {
     pub fn validate_aliases(
         &self,
         cfg: &crate::server::ServerConfig,
+        owners: [&[String]; crate::engine::direct_target::FAMILIES.len()],
+    ) -> Result<(), String> {
+        self.validate_restored_aliases(cfg, owners, |_| false)
+    }
+
+    pub(crate) fn validate_restored_aliases(
+        &self,
+        cfg: &crate::server::ServerConfig,
         [q3, q4, mg, g4, ik2, _nc]: [&[String]; crate::engine::direct_target::FAMILIES.len()],
+        skipped: impl Fn(&str) -> bool,
     ) -> Result<(), String> {
         let direct = [q3, q4, mg, g4, ik2].concat();
-        self.validate_server(&cfg.models, &direct, cfg.mock_engine.is_some(), false)
+        self.validate_restored(&cfg.models, &direct, cfg.mock_engine.is_some(), false, skipped)
     }
 
     pub fn validate_server(
@@ -125,16 +134,40 @@ impl Options {
         mock: bool,
         build_only: bool,
     ) -> Result<(), String> {
+        self.validate_restored(models, direct, mock, build_only, |_| false)
+    }
+
+    fn validate_restored(
+        &self,
+        models: &[crate::server::ModelSpecEntry],
+        direct: &[String],
+        mock: bool,
+        build_only: bool,
+        skipped: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
         if self.files.is_empty() && self.live.is_empty() {
             return Ok(());
         }
         if mock || build_only {
             return Err("weight patches require a real weight load".into());
         }
-        for id in self.files.keys().chain(self.live.keys()).flatten() {
-            if !models.iter().any(|m| m.id == *id) {
+        let initial = self.files.iter().filter_map(|(id, patch)| {
+            Some((id.as_deref()?, FLAG, patch))
+        });
+        let live = self.live.iter().filter_map(|(id, patches)| {
+            Some((id.as_deref()?, patches))
+        }).flat_map(|(id, patches)| patches.iter().map(move |patch| (id, LIVE, patch)));
+        for (id, flag, patch) in initial.chain(live) {
+            if models.iter().any(|m| m.id == id) {
+                continue;
+            }
+            if !skipped(id) {
                 return Err(format!("weight patches: unknown model '{id}'"));
             }
+            eprintln!(
+                "[server] WARNING: {flag} '{}' unused for model '{id}' because its registry entry was skipped",
+                patch.name
+            );
         }
         for m in models {
             self.validate_alias(&m.id, &m.dir, direct.contains(&m.id))?;
