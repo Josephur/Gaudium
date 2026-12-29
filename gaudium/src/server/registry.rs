@@ -133,12 +133,24 @@ fn location(base: &Path, raw: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
+#[cfg(test)]
 pub(super) fn add_with(
     cfg: &mut ServerConfig,
     base: &Path,
     v: &JsonValue,
     selection: Option<&mut direct::Selection>,
     admit_now: bool,
+) -> Result<String, String> {
+    add_with_preflight(cfg, base, v, selection, admit_now, None)
+}
+
+fn add_with_preflight(
+    cfg: &mut ServerConfig,
+    base: &Path,
+    v: &JsonValue,
+    selection: Option<&mut direct::Selection>,
+    admit_now: bool,
+    lanes_ready: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<String, String> {
     let id = label(field(v, "id"))?;
     if cfg.models.iter().any(|m| m.id.eq_ignore_ascii_case(id)) {
@@ -165,8 +177,7 @@ pub(super) fn add_with(
         ));
     }
     // The context above is the model's total; `parallel` slots share it (`ctx_budget`).
-    let parallel_asked = v.get("parallel");
-    let slots = match parallel_asked {
+    let slots = match v.get("parallel") {
         None => 1,
         Some(p) => p
             .as_u64()
@@ -201,18 +212,19 @@ pub(super) fn add_with(
         id: id.into(),
         dir: dir.clone(),
     });
-    // Preserve any prior per-model CLI options when registering or restoring an alias.
+    // Preserve any prior per-model CLI options when registering or restoring an alias:
+    // explicit CLI per-model flags take precedence over base registration fields, while
+    // Phase 2 screen overrides (`context`, `formats`) apply on top. Never bake a temporary
+    // CLI override into the serialized registration record (`slots`).
     // TODO(rusty-bends-overhaul): a registered alias merges into its existing per-model options
-    // instead of pushing a shadowed duplicate entry.
-    let recorded_slots = if let Some((_, own)) = cfg.per_model.iter_mut().find(|(k, _)| k == id) {
-        if let Some(d) = draft_model {
-            own.draft_model = Some(d);
+    // with uniform CLI-over-registration precedence, never pushing a shadowed duplicate entry
+    // and never persisting a temporary CLI lane override into the registry record.
+    if let Some((_, own)) = cfg.per_model.iter_mut().find(|(k, _)| k == id) {
+        if own.draft_model.is_none() && !own.own_mtp {
+            own.draft_model = draft_model;
         }
         own.max_ctx.get_or_insert(ctx);
-        if parallel_asked.is_some() || own.parallel.is_none() {
-            own.parallel = Some(slots);
-        }
-        own.parallel.unwrap_or(slots)
+        own.parallel.get_or_insert(slots);
     } else {
         cfg.per_model.push((
             id.into(),
@@ -223,8 +235,7 @@ pub(super) fn add_with(
                 ..Default::default()
             },
         ));
-        slots
-    };
+    }
     if !super::embed_settings_of(cfg, id, &spec).is_ok_and(|(emb, _, _)| emb) {
         super::ctx_budget::CtxBudget::of(cfg, id).per_slot()?;
     }
@@ -232,7 +243,7 @@ pub(super) fn add_with(
         sel.bind_added(cfg, id, &dir)?;
         if cfg.mock_engine.is_none() && admit_now {
             let cap = super::context::capacity(cfg)?;
-            sel.admit_added(cfg, id, &dir, cap)?;
+            sel.admit_added_with_preflight(cfg, id, &dir, cap, lanes_ready)?;
         }
     } else if cfg.mock_engine.is_none() {
         crate::engine::direct_target::DirectTarget::from_spec(&text, &spec)
@@ -240,7 +251,7 @@ pub(super) fn add_with(
         return Err(format!("missing Direct owner for alias '{id}'"));
     }
     Ok(format!(
-        r#"{{"id":{},"path":{},"draft":{},"context":{ctx},"parallel":{recorded_slots}}}"#,
+        r#"{{"id":{},"path":{},"draft":{},"context":{ctx},"parallel":{slots}}}"#,
         jq(id),
         jq(field(v, "path")),
         jq(draft)
@@ -345,19 +356,65 @@ pub(super) fn restore_from_with(
             Load::Formats(v) => models[i].2 = Some((v, !old(line))),
         }
     }
+    struct AddedEntry {
+        id: String,
+        is_new: bool,
+        has_load: bool,
+        prior_per_model: Option<ModelRunOptions>,
+        prior_dfusion: Option<crate::dfusion::Options>,
+    }
+    let rollback_added = |cfg: &mut ServerConfig, sel: Option<&mut direct::Selection>, entry: &AddedEntry| {
+        cfg.models.retain(|m| m.id != entry.id);
+        match &entry.prior_per_model {
+            Some(prior) => {
+                if let Some((_, own)) = cfg.per_model.iter_mut().find(|(k, _)| k == &entry.id) {
+                    *own = prior.clone();
+                }
+            }
+            None => cfg.per_model.retain(|(k, _)| k != &entry.id),
+        }
+        if cfg
+            .dfusion
+            .as_ref()
+            .and_then(|o| o.model.as_deref())
+            == Some(entry.id.as_str())
+        {
+            cfg.dfusion = entry.prior_dfusion.clone();
+        }
+        if let Some(sel_mut) = sel {
+            sel_mut.remove_alias(&entry.id);
+        }
+    };
     let has_load = |id: &str| models.iter().any(|(own, ..)| own == id);
-    let mut deferred_new = Vec::<String>::new();
+    let mut added = Vec::<AddedEntry>::new();
+    // Stage 1A: bind every candidate registry entry before running model-set-dependent
+    // Direct admission so entry order cannot change single- vs multi-model policy.
+    // TODO(rusty-bends-overhaul): registry Direct admission is independent of line order
+    // across additions because all candidate owners bind before policy checks run.
     for line in entries {
         // a refused entry may have changed the configuration before it was refused
         let mut next = cfg.clone();
         let mut next_sel = selection.as_deref().cloned();
-        match apply_with(&mut next, base, line, next_sel.as_mut(), &has_load) {
+        let prior_dfusion = cfg.dfusion.clone();
+        match apply_with(&mut next, base, line, next_sel.as_mut()) {
             Ok(added_id) => {
                 if let Some(o) = next.dfusion.as_mut().filter(|_| line.starts_with(HEAD) && old(line)) {
                     o.origin = Origin::Kept;
                 }
-                if let Some(id) = added_id.filter(|id| !old(line) && has_load(id)) {
-                    deferred_new.push(id);
+                if let Some(id) = added_id {
+                    let prior_per_model = cfg
+                        .per_model
+                        .iter()
+                        .find(|(k, _)| k == &id)
+                        .map(|(_, o)| o.clone());
+                    let has_override = has_load(&id);
+                    added.push(AddedEntry {
+                        id,
+                        is_new: !old(line),
+                        has_load: has_override,
+                        prior_per_model,
+                        prior_dfusion,
+                    });
                 }
                 *cfg = next;
                 if let (Some(sel), Some(updated)) = (selection.as_deref_mut(), next_sel) {
@@ -370,7 +427,59 @@ pub(super) fn restore_from_with(
             Err(e) => return Err(format!("model registry: {e}")),
         }
     }
-    let _active_selection = selection.as_deref().map(direct::scope_selection);
+    // Stage 1B: admit additions without saved load overrides against the complete candidate
+    // model set; if an accepted entry fails and is removed, re-check until fixed point so
+    // model-count-dependent decisions stay independent of record order.
+    let admit_plain_entries = |cfg: &mut ServerConfig,
+                               selection: &mut Option<&mut direct::Selection>,
+                               added: &mut Vec<AddedEntry>|
+     -> Result<(), String> {
+        if cfg.mock_engine.is_some() || selection.is_none() {
+            return Ok(());
+        }
+        let cap = context::capacity(cfg)?;
+        loop {
+            let mut removed = false;
+            let mut i = 0;
+            while i < added.len() {
+                if added[i].has_load {
+                    i += 1;
+                    continue;
+                }
+                let id = added[i].id.clone();
+                let Some(dir) = cfg.models.iter().find(|m| m.id == id).map(|m| m.dir.clone())
+                else {
+                    added.remove(i);
+                    continue;
+                };
+                let verdict = selection
+                    .as_deref()
+                    .expect("checked Some")
+                    .admit_added(cfg, &id, &dir, cap);
+                if let Err(err) = verdict {
+                    if added[i].is_new {
+                        return Err(format!("model registry: {err}"));
+                    }
+                    let entry = added.remove(i);
+                    eprintln!(
+                        "[server] WARNING: skipped a model registry entry: {err} ({})",
+                        entry.id
+                    );
+                    rollback_added(cfg, selection.as_deref_mut(), &entry);
+                    removed = true;
+                    continue;
+                }
+                i += 1;
+            }
+            if !removed {
+                break;
+            }
+        }
+        Ok(())
+    };
+    admit_plain_entries(cfg, &mut selection, &mut added)?;
+    let mut active_selection = selection.as_deref().map(direct::scope_selection);
+    let mut phase2_removed = false;
     for (id, ctx, choice) in models {
         let (new_ctx, new_choice) = (ctx.is_some_and(|c| c.1), choice.as_ref().is_some_and(|c| c.1));
         let (ctx, choice) = (ctx.map(|c| c.0), choice.map(|c| c.0));
@@ -402,16 +511,37 @@ pub(super) fn restore_from_with(
         if choice.is_some() && (lost || none) {
             formats::lost(cfg, &id, e);
         }
-        if none && deferred_new.iter().any(|added| added == &id) && cfg.mock_engine.is_none() {
-            if let (Some(sel), Some(entry)) = (
-                selection.as_deref(),
-                cfg.models.iter().find(|m| m.id == id),
-            ) {
-                let cap = context::capacity(cfg)?;
-                sel.admit_added(cfg, &id, &entry.dir, cap)
-                    .map_err(|err| format!("model registry: {err}"))?;
+        // TODO(rusty-bends-overhaul): a deferred Phase 1 alias whose saved loads were all skipped
+        // must pass fallback Direct admission, or fail a trial / be removed transactionally with
+        // its Selection owner if accepted.
+        if none && cfg.mock_engine.is_none() {
+            if let Some(pos) = added.iter().position(|d| d.id == id && d.has_load) {
+                if let (Some(sel), Some(dir)) = (
+                    selection.as_deref(),
+                    cfg.models.iter().find(|m| m.id == id).map(|m| m.dir.clone()),
+                ) {
+                    let cap = context::capacity(cfg)?;
+                    if let Err(err) = sel.admit_added(cfg, &id, &dir, cap) {
+                        if added[pos].is_new {
+                            return Err(format!("model registry: {err}"));
+                        }
+                        let entry = added.remove(pos);
+                        eprintln!(
+                            "[server] WARNING: skipped a model registry entry: {err} ({})",
+                            entry.id
+                        );
+                        drop(active_selection);
+                        rollback_added(cfg, selection.as_deref_mut(), &entry);
+                        active_selection = selection.as_deref().map(direct::scope_selection);
+                        phase2_removed = true;
+                    }
+                }
             }
         }
+    }
+    drop(active_selection);
+    if phase2_removed && cfg.models.len() <= 1 {
+        admit_plain_entries(cfg, &mut selection, &mut added)?;
     }
     Ok(trial)
 }
@@ -454,12 +584,11 @@ fn apply_with(
     base: &Path,
     line: &str,
     selection: Option<&mut direct::Selection>,
-    has_load: &dyn Fn(&str) -> bool,
 ) -> Result<Option<String>, String> {
     let v = json::parse_json(line).map_err(|_| "Invalid server registry")?;
     if v.get("head").is_none() {
         let id = field(&v, "id").to_string();
-        add_with(cfg, base, &v, selection, !has_load(&id))?;
+        add_with_preflight(cfg, base, &v, selection, false, None)?;
         return Ok(Some(id));
     }
     let id = label(field(&v, "id"))?;
@@ -624,6 +753,24 @@ pub(super) fn handle(
             "Model management is not enabled on this server.",
         );
     };
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let preflight: &dyn Fn() -> Result<(), String> =
+        &crate::engine::qwen4::direct::worker::preflight_lanes;
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let preflight: &dyn Fn() -> Result<(), String> = &|| Ok(());
+    handle_in(state, req, local, stream, action, v, &base, preflight);
+}
+
+pub(super) fn handle_in(
+    state: &AppState,
+    req: &HttpRequest,
+    local: bool,
+    stream: &mut Conn,
+    action: &str,
+    v: &JsonValue,
+    base: &Path,
+    preflight: &dyn Fn() -> Result<(), String>,
+) {
     let allowed = (local || state.cfg.api_key.is_some() || trusted_browser(req, stream))
         && req
             .headers
@@ -719,7 +866,7 @@ pub(super) fn handle(
             refused = 409;
             return Err(e);
         }
-        let mut lines = active(&base)?;
+        let mut lines = active(base)?;
         let record = if action == "register" {
             if lines.lines().count() >= 64 {
                 return Err("Registry is full.".into());
@@ -728,7 +875,7 @@ pub(super) fn handle(
                 Some(direct::Comparison::Aliases(_)) => direct::selection_snapshot(),
                 _ => None,
             };
-            add_with(&mut served.clone(), &base, v, sel.as_mut(), true)?
+            add_with_preflight(&mut served.clone(), base, v, sel.as_mut(), true, Some(preflight))?
         } else if matches!(action, "set_context" | "set_formats") {
             String::new()
         } else {
@@ -766,7 +913,7 @@ pub(super) fn handle(
             let id = &state.models[state.model_named(id).ok_or("Unknown model")?].id;
             let mut next = served.clone();
             if !record.is_empty() {
-                apply_with(&mut next, &base, &record, None, &|_| false)?;
+                apply_with(&mut next, base, &record, None)?;
             }
             let mut kept = Vec::new();
             if sized {
@@ -799,8 +946,8 @@ pub(super) fn handle(
         let chosen = Pick::asked(id, v, by_person(&req.headers, v))?.line();
         // (held until the trial is written, so no request starts in between)
         let _slot = idle().inspect_err(|_| refused = 409)?;
-        publish(&base, CHOSEN, &chosen).map_err(|e| e.to_string())?;
-        publish(&base, "pending", &lines).map_err(|e| e.to_string())?;
+        publish(base, CHOSEN, &chosen).map_err(|e| e.to_string())?;
+        publish(base, "pending", &lines).map_err(|e| e.to_string())?;
         Ok(None)
     })();
     match result {

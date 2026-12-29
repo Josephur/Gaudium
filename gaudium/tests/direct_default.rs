@@ -395,6 +395,174 @@ fn serve_registry_only_startup_routes_persisted_aliases_through_direct() {
 }
 
 #[test]
+fn serve_registry_rejects_two_card_embedding_and_invalid_cards_before_calibration() {
+    let c = Checkpoint::new("reg-cards");
+    let models = c.0.join("models");
+    let reg = c.0.join("registry");
+    let q3 = models.join("q3");
+    let emb = models.join("q3-emb");
+    std::fs::create_dir_all(&q3).unwrap();
+    std::fs::create_dir_all(&emb).unwrap();
+    std::fs::create_dir_all(&reg).unwrap();
+    std::fs::write(reg.join("roots"), models.to_str().unwrap()).unwrap();
+    let q3_cfg = std::fs::read_to_string(c.0.join("config.json")).unwrap();
+    std::fs::write(q3.join("config.json"), &q3_cfg).unwrap();
+    let emb_cfg = q3_cfg
+        .replace("Qwen3ForCausalLM", "Qwen3VLForEmbedding")
+        .replace(r#""model_type":"qwen3""#, r#""model_type":"qwen3vl""#);
+    std::fs::write(emb.join("config.json"), emb_cfg).unwrap();
+    let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
+    for dir in [&q3, &emb] {
+        std::fs::write(dir.join("tokenizer.json"), &tok).unwrap();
+        std::fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    }
+    let h6 = c.0.join("q3.h6");
+    std::fs::write(&h6, b"h6").unwrap();
+
+    let pending = reg.join("pending");
+    let emb_line = format!(
+        r#"{{"id":"emb-reg","path":"{}","draft":"","context":4096}}"#,
+        emb.display()
+    );
+    std::fs::write(&pending, format!("{emb_line}\n")).unwrap();
+    let two_card = c.reject(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &format!("q3={}", q3.display()),
+            "--h6",
+            h6.to_str().unwrap(),
+            "--cards",
+            "01:00.0,02:00.0",
+        ],
+        &[
+            ("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap()),
+            ("GAUDIUM_CARD_LAUNCH", "true {pci}"),
+        ],
+    );
+    assert!(
+        two_card.contains("an embedding model runs on one card, not on the 2 of --cards"),
+        "{two_card}"
+    );
+    assert!(!pending.exists() && reg.join("trial").exists());
+
+    // Invalid per-alias card list is also rejected before calibration or card open.
+    let q3_line = format!(
+        r#"{{"id":"q3-reg","path":"{}","draft":"","context":4096}}"#,
+        q3.display()
+    );
+    std::fs::write(&pending, format!("{q3_line}\n")).unwrap();
+    let bad_cards = c.reject(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &format!("q3={}", q3.display()),
+            "--h6",
+            h6.to_str().unwrap(),
+            "--cards",
+            "q3-reg=not-a-pci",
+        ],
+        &[
+            ("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap()),
+            ("GAUDIUM_CARD_LAUNCH", "true {pci}"),
+        ],
+    );
+    assert!(bad_cards.contains("q3-reg"), "{bad_cards}");
+    assert!(!pending.exists() && reg.join("trial").exists());
+}
+
+#[test]
+fn serve_image_only_cli_startup_evaluates_registry_and_binds_direct_text_aliases() {
+    let c = Checkpoint::new("reg-img-only");
+    let models = c.0.join("models");
+    let reg = c.0.join("registry");
+    let img = models.join("img");
+    let q3 = models.join("q3");
+    std::fs::create_dir_all(&img).unwrap();
+    std::fs::create_dir_all(&q3).unwrap();
+    std::fs::create_dir_all(&reg).unwrap();
+    std::fs::write(img.join("model_index.json"), "{}").unwrap();
+    std::fs::write(reg.join("roots"), models.to_str().unwrap()).unwrap();
+    std::fs::copy(c.0.join("config.json"), q3.join("config.json")).unwrap();
+    let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
+    std::fs::write(q3.join("tokenizer.json"), &tok).unwrap();
+    std::fs::write(q3.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+
+    let reject_img_cli = |args: &[&str], env: &[(&str, &str)]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .env_remove("GAUDIUM_H6")
+            .env_remove("GAUDIUM_MODEL")
+            .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
+            .env_remove("GAUDIUM_QUEUE_CONFIG")
+            .env("GAUDIUM_KERNELS", c.0.join("missing-kernels"))
+            .env("GAUDIUM_MODEL_REGISTRY", &reg)
+            .envs(env.iter().copied())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+
+    let img_arg = format!("pic={}", img.display());
+    let q3_line = format!(
+        r#"{{"id":"reg-q3","path":"{}","draft":"","context":4096}}"#,
+        q3.display()
+    );
+    let pending = reg.join("pending");
+
+    // 1. Image-only CLI startup under a managed registry must evaluate pending trials
+    // instead of returning early through `images::serve`.
+    std::fs::write(&pending, format!("{q3_line}\n")).unwrap();
+    let no_h6 = reject_img_cli(&["--serve", "--lazy", "--model", &img_arg], &[]);
+    assert!(
+        no_h6.contains("Direct needs an H6 file") && no_h6.contains("--q3-direct"),
+        "{no_h6}"
+    );
+    assert!(!pending.exists() && reg.join("trial").exists());
+
+    // 2. Common --h6 override reaches the persisted text alias on image-only CLI startup.
+    let missing_h6 = c.0.join("missing-common.h6");
+    std::fs::write(&pending, format!("{q3_line}\n")).unwrap();
+    let by_flag = reject_img_cli(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &img_arg,
+            "--h6",
+            missing_h6.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(by_flag.contains("--q3-direct-model needs an H6 file"), "{by_flag}");
+
+    // 3. With a valid H6 file, Direct admission evaluates the persisted text alias
+    // (rejecting non-multiple-of-4096 context before any card open).
+    let valid_h6 = c.0.join("valid.h6");
+    std::fs::write(&valid_h6, b"h6").unwrap();
+    let bad_ctx_line = format!(
+        r#"{{"id":"reg-q3","path":"{}","draft":"","context":2048}}"#,
+        q3.display()
+    );
+    std::fs::write(&pending, format!("{bad_ctx_line}\n")).unwrap();
+    let bad_ctx = reject_img_cli(
+        &[
+            "--serve",
+            "--lazy",
+            "--model",
+            &img_arg,
+            "--h6",
+            valid_h6.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(bad_ctx.contains("multiple of 4096"), "{bad_ctx}");
+}
+
+#[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload() {
     const QWEN4_CFG: &str = r#"{
@@ -438,12 +606,15 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
     let models = c.0.join("models");
     let q4 = models.join("q4");
     let q3_fp8 = models.join("q3-fp8");
+    let img = models.join("img");
     let reg = c.0.join("registry");
     let queue_dir = c.0.join("queue");
     std::fs::create_dir_all(&q4).unwrap();
     std::fs::create_dir_all(&q3_fp8).unwrap();
+    std::fs::create_dir_all(&img).unwrap();
     std::fs::create_dir_all(&reg).unwrap();
     std::fs::create_dir_all(&queue_dir).unwrap();
+    std::fs::write(img.join("model_index.json"), "{}").unwrap();
     std::fs::write(reg.join("roots"), models.to_str().unwrap()).unwrap();
     std::fs::write(q4.join("config.json"), QWEN4_CFG).unwrap();
     std::fs::write(q3_fp8.join("config.json"), QWEN3_FP8_CFG).unwrap();
@@ -485,6 +656,7 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
     let q3_arg = format!("q3={}", q3_fp8.display());
     let a_arg = format!("a={}", q4.display());
     let b_arg = format!("b={}", q4.display());
+    let img_arg = format!("pic={}", img.display());
     let queue_tool = c.0.join("unused-queue-tool");
 
     for selector_mode in ["auto-flag", "auto-env", "explicit"] {
@@ -596,8 +768,9 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
     assert!(diag_bogus.contains("--q4-direct-plan needs"), "{diag_bogus}");
 
     // 4. Process-level registry reload: CLI 1-lane Qwen4 + reports+token rejects a pending
-    // multi-lane Qwen4 registry addition and consumes pending -> trial for rollback; without
-    // selectors, the same multi-lane addition passes reader/schedule validation.
+    // multi-lane Qwen4 registry addition (and CLI `--parallel reg-override=2` overriding JSON
+    // `parallel: 1`), while CLI `--parallel reg-override=1` overriding JSON `parallel: 2` passes
+    // as 1-lane, and selector-free startups allow multi-lane reload.
     let batch_pending = format!(
         r#"{{"id":"reg-batch","path":"{}","draft":"","context":8192,"parallel":2}}"#,
         q4.display()
@@ -621,6 +794,53 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
     );
     assert!(!pending.exists() && reg.join("trial").exists());
 
+    // CLI `--parallel reg-override=2` overrides JSON `parallel: 1` and fails closed under reports+token.
+    let one_pending = format!(
+        r#"{{"id":"reg-override","path":"{}","draft":"","context":8192,"parallel":1}}"#,
+        q4.display()
+    );
+    std::fs::write(&pending, format!("{one_pending}\n")).unwrap();
+    let cli_batch_override = run(
+        &[
+            "--serve".into(), "--lazy".into(), "--no-vision".into(),
+            "--max-ctx".into(), "8192".into(), "--parallel".into(), "1".into(),
+            "--parallel".into(), "reg-override=2".into(),
+            "--model".into(), a_arg.clone(),
+            "--h6".into(), valid_h6.to_string_lossy().into(),
+            "--q4-direct-g2r1".into(), "reports".into(),
+            "--q4-direct-plan".into(), "token".into(),
+        ],
+        &[("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
+    );
+    assert!(
+        cli_batch_override.contains("Direct alias reg-override") && cli_batch_override.contains("Qwen4 Direct batch"),
+        "{cli_batch_override}"
+    );
+
+    // CLI `--parallel reg-override=1` overrides JSON `parallel: 2` and passes Qwen4 reader/schedule check.
+    let two_pending = format!(
+        r#"{{"id":"reg-override","path":"{}","draft":"","context":4096,"parallel":2}}"#,
+        q4.display()
+    );
+    std::fs::write(&pending, format!("{two_pending}\n")).unwrap();
+    let cli_single_override = run(
+        &[
+            "--serve".into(), "--lazy".into(), "--no-vision".into(),
+            "--max-ctx".into(), "8192".into(), "--parallel".into(), "1".into(),
+            "--parallel".into(), "reg-override=1".into(),
+            "--model".into(), a_arg.clone(),
+            "--h6".into(), valid_h6.to_string_lossy().into(),
+            "--q4-direct-g2r1".into(), "reports".into(),
+            "--q4-direct-plan".into(), "token".into(),
+        ],
+        &[("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
+    );
+    assert!(
+        cli_single_override.contains("Direct alias reg-override: the card's HBM size is unknown"),
+        "CLI --parallel=1 override should pass reader/schedule validation as 1-lane and reach HBM planning: {cli_single_override}"
+    );
+
+    // Default without selectors allows multi-lane Qwen4 registry addition.
     std::fs::write(&pending, format!("{batch_pending}\n")).unwrap();
     let reg_allow = run(
         &[
@@ -637,5 +857,38 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
     assert!(
         reg_allow.contains("Direct alias reg-batch: the card's HBM size is unknown"),
         "default selectors should pass reader/schedule validation and reach batch HBM planning: {reg_allow}"
+    );
+
+    // 5. Image-only CLI startup under a managed registry: explicit Qwen4 flags fail before
+    // touching `pending`, while selector-free startup binds and admits a persisted multi-lane Qwen4 alias.
+    std::fs::write(&pending, format!("{batch_pending}\n")).unwrap();
+    let img_bad_q4 = run(
+        &[
+            "--serve".into(), "--lazy".into(), "--no-vision".into(),
+            "--max-ctx".into(), "8192".into(),
+            "--model".into(), img_arg.clone(),
+            "--h6".into(), valid_h6.to_string_lossy().into(),
+            "--q4-direct-plan".into(), "bogus".into(),
+        ],
+        &[("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
+    );
+    assert!(
+        img_bad_q4.contains("require a Qwen4 Direct model"),
+        "{img_bad_q4}"
+    );
+    assert!(pending.exists(), "image-only CLI rejection must not consume pending");
+
+    let img_allow_batch = run(
+        &[
+            "--serve".into(), "--lazy".into(), "--no-vision".into(),
+            "--max-ctx".into(), "8192".into(),
+            "--model".into(), img_arg,
+            "--h6".into(), valid_h6.to_string_lossy().into(),
+        ],
+        &[("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
+    );
+    assert!(
+        img_allow_batch.contains("Direct alias reg-batch: the card's HBM size is unknown"),
+        "image-only managed startup should bind and admit persisted multi-lane Qwen4 alias: {img_allow_batch}"
     );
 }

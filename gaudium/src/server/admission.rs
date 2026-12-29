@@ -197,6 +197,26 @@ pub(super) fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (u
     served_lanes_with_opts(cfg, id, spec, &step_opts)
 }
 
+/// Validate `id`'s card count against its embedding and card-queue constraints.
+/// Shared across startup (`run_server_with`, `run_routed_server`) and speculative
+/// registration/load admission (`admit_added`, `plan_as_set_with`).
+// TODO(rusty-bends-overhaul): startup and registry preflight enforce identical card-count
+// and embedding single-card rules before any calibration or card open.
+pub(super) fn check_model_cards(
+    cfg: &ServerConfig,
+    id: &str,
+    spec: &ModelSpec,
+) -> Result<(bool, u64, crate::model_spec::PoolingType, usize), String> {
+    let (is_embedding, embed_batch, pooling) = embed_settings_of(cfg, id, spec)?;
+    let cards = cards_of(cfg, id).map_err(|e| format!("model '{id}': {e}"))?;
+    if cards > 1 && is_embedding {
+        return Err(format!(
+            "model '{id}': an embedding model runs on one card, not on the {cards} of --cards"
+        ));
+    }
+    Ok((is_embedding, embed_batch, pooling, cards))
+}
+
 /// The cards that each hold the whole of Direct model `id` and serve users of their own (`--cards`).
 /// A family split over its cards is one engine.
 // TODO(rusty-bends-overhaul): no model gets more than one card that its route does not load on each.

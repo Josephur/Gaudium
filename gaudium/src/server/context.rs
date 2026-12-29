@@ -137,22 +137,24 @@ struct Checked {
 }
 
 fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<Checked, String> {
-    let mut cfg = cfg.clone();
-    let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
-    crate::nic::options::set_several_models(serves_several_models(&cfg));
-    let direct = direct::admit(&mut cfg, id, hbm).transpose()?.is_some();
-    let ctx = served_max_ctx(&cfg, id, &dir);
-    vision_serve_of(&cfg, id, &dir, ctx)?;
-    if direct || cfg.mock_engine.is_some() {
-        let images_left_out = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.images_left_out.clone());
-        return Ok(Checked { planned: direct, images_left_out });
-    }
-    let (engine, _) = engine_config_of(&cfg, id, &dir, ctx);
-    match crate::engine::launch_check(&engine, hbm) {
-        Ok(Some(crate::engine::LaunchCheck::Refused(why))) => Err(why),
-        // a plan that cannot be made here is reported by the load, as at a start
-        _ => Ok(Checked { planned: false, images_left_out: None }),
-    }
+    crate::nic::options::planned_apart(|| {
+        let mut cfg = cfg.clone();
+        let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
+        crate::nic::options::set_several_models(serves_several_models(&cfg));
+        let direct = direct::admit(&mut cfg, id, hbm).transpose()?.is_some();
+        let ctx = served_max_ctx(&cfg, id, &dir);
+        vision_serve_of(&cfg, id, &dir, ctx)?;
+        if direct || cfg.mock_engine.is_some() {
+            let images_left_out = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.images_left_out.clone());
+            return Ok(Checked { planned: direct, images_left_out });
+        }
+        let (engine, _) = engine_config_of(&cfg, id, &dir, ctx);
+        match crate::engine::launch_check(&engine, hbm) {
+            Ok(Some(crate::engine::LaunchCheck::Refused(why))) => Err(why),
+            // a plan that cannot be made here is reported by the load, as at a start
+            _ => Ok(Checked { planned: false, images_left_out: None }),
+        }
+    })
 }
 
 /// The contexts a model offers, and what is known about them before a load.

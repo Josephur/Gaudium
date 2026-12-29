@@ -1161,8 +1161,10 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         (None, None) | (Some("reports"), Some("token")));
     let managed_registry = gaudium::server::registry_managed();
     let standalone_q3 = cfg.dfusion.is_none() && !managed_registry;
-    let registry_only =
-        managed_registry && cfg.models.is_empty() && cfg.mock_engine.is_none() && !build_cache;
+    let registry_may_add_text = managed_registry
+        && (cfg.models.is_empty() || image_only)
+        && cfg.mock_engine.is_none()
+        && !build_cache;
     if !build_cache && (cfg.mock_engine.is_none() || direct.configured()) {
         let inferred = cfg.models.len() == 1 && !direct.has_override();
         direct.serve(&cfg.models, standalone_q3, diagnostic)?;
@@ -1186,7 +1188,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
     if direct_h6.is_none() && (direct_nic.is_some() || direct_plan.is_some() || direct_reader.is_some()) {
         return Err("Direct-SCAL server options require a Qwen4 Direct model".into());
     }
-    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = if registry_only {
+    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = if registry_may_add_text {
         if stock_nic.is_some() && q3_nic.is_some() {
             return Err("give the Direct NIC profile once: --direct-nic or --q3-direct-nic".into());
         }
@@ -1204,7 +1206,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         if gaudium::nic::options::get().any() || gaudium::prompt_store::config().is_some() {
             return Err("image aliases do not support decoder taps or a prompt store".into());
         }
-    } else if !registry_only {
+    } else if !registry_may_add_text {
         gaudium::observatory::validate_targets(&[
             (direct_h6.is_some(), direct_nic.is_some()),
             (q3_h6.is_some(), q3_nic.is_some()),
@@ -1229,7 +1231,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         if mock_engine.is_some() || build_cache {
             return Err("image serving requires a real Direct owner without recipe or step modes".into());
         }
-        if image_only {
+        if image_only && !managed_registry {
             return gaudium::server::images::serve(cfg, &serve_flags);
         }
     }
@@ -1276,14 +1278,18 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
             direct_plan.as_deref(),
         );
     }
-    if registry_only {
+    if registry_may_add_text {
         let defaults = gaudium::server::DirectDefaults {
             h6: common_h6,
             stock_nic: shared_stock_nic,
             cards: server_cards,
             nemochonk_transport: Some(server_nc_transport),
         };
-        return gaudium::server::run_managed_server_with_defaults(cfg, defaults);
+        return gaudium::server::run_managed_server_with_defaults(
+            cfg,
+            defaults,
+            image_only.then_some(serve_flags.as_slice()),
+        );
     }
     if let Some(h6) = q3_h6 {
         if build_cache || direct_h6.is_some() || !direct_front || !args.first().is_some_and(|a| a == "--serve") {

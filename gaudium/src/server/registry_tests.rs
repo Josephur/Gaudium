@@ -636,7 +636,7 @@ mod direct_binding {
 
     /// Registry reload validates Qwen4 reader/schedule against each alias's effective lane
     /// count across pending trials, accepted active skips (including Phase 2 load entries),
-    /// prior CLI `--parallel <id>=N` overrides, and default selector-free startups.
+    /// CLI-over-registration `--parallel <id>=N` overrides, and default selector-free startups.
     #[test]
     fn q4_registry_reload_enforces_reader_and_schedule_per_alias_parallel_count() {
         let (root, reg, _q3_dir, _mg_dir, _q3_h6, common_h6, mut cfg) = direct_site("q4-reload-opts");
@@ -727,17 +727,37 @@ mod direct_binding {
             Ok(false) => panic!("pending trial must report trial=true"),
         }
 
-        // 3. Prior CLI `--parallel q4-prior=2` preserved during registry merge is enforced by
-        // Qwen4 option validation even when the registry JSON omits `"parallel"`.
+        // 3. CLI-over-registration lane precedence: prior CLI `--parallel q4-prior=2` is enforced
+        // even when the registry JSON omits `"parallel"` or requests `"parallel": 1`, while prior
+        // CLI `--parallel q4-cli-one=1` overrides JSON `"parallel": 2` and passes as 1-lane.
         publish(&reg, "active", "").unwrap();
-        publish(&reg, "pending", &format!("{}\n", add_q4("q4-prior", 8192, None))).unwrap();
-        let mut prior_cfg = cfg.clone();
-        prior_cfg.per_model.push((
-            "q4-prior".into(),
-            ModelRunOptions { parallel: Some(2), ..Default::default() },
+        for json_par in [None, Some(1)] {
+            publish(&reg, "pending", &format!("{}\n", add_q4("q4-prior", 8192, json_par))).unwrap();
+            let mut prior_cfg = cfg.clone();
+            prior_cfg.per_model.push((
+                "q4-prior".into(),
+                ModelRunOptions { parallel: Some(2), ..Default::default() },
+            ));
+            let err = restore_from_with(&mut prior_cfg, &reg, Some(&mut sel_token.clone())).unwrap_err();
+            assert!(
+                err.contains("Direct alias q4-prior") && err.contains("Qwen4 Direct batch"),
+                "{json_par:?} -> {err}"
+            );
+        }
+        publish(&reg, "pending", &format!("{}\n", add_q4("q4-cli-one", 4096, Some(2)))).unwrap();
+        let mut cli_one_cfg = cfg.clone();
+        cli_one_cfg.per_model.push((
+            "q4-cli-one".into(),
+            ModelRunOptions { parallel: Some(1), ..Default::default() },
         ));
-        let err = restore_from_with(&mut prior_cfg, &reg, Some(&mut sel_token.clone())).unwrap_err();
-        assert!(err.contains("Direct alias q4-prior") && err.contains("Qwen4 Direct batch"), "{err}");
+        match restore_from_with(&mut cli_one_cfg, &reg, Some(&mut sel_token.clone())) {
+            Ok(true) => {}
+            Err(err) => assert!(
+                err.contains("direct_embedp_gaudi2.o"),
+                "CLI --parallel=1 override should pass reader/schedule validation as 1-lane: {err}"
+            ),
+            Ok(false) => panic!("pending trial must report trial=true"),
+        }
 
         // 4. Default without selectors accepts both single-lane and multi-lane Qwen4 registry additions.
         let sel_default = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
@@ -1046,6 +1066,556 @@ mod direct_binding {
         {
             let err = crate::server::run_routed_server(cfg, owners(), None, None).unwrap_err();
             assert!(err.contains("activation scales"), "control should reach calibration gate: {err}");
+        }
+    }
+
+    /// Finding 1: an accepted deferred alias whose checkpoint changes to an unsupported geometry
+    /// (causing both saved load settings and base registration to fail) is removed transactionally
+    /// from `cfg` and `Selection` so healthy aliases still start; a new trial with the same
+    /// broken geometry fails and rolls back.
+    #[test]
+    fn stale_accepted_deferred_alias_is_removed_transactionally_without_blocking_restart() {
+        let (root, reg, q3_dir, _mg_dir, q3_h6, common_h6, cfg) = direct_site("stale-accepted");
+        let bad_mg_dir = root.0.join("models/stale-mg");
+        // Unsupported MuseGlimmer geometry passes ModelSpec::validate and DirectTarget,
+        // but fails Direct MuseGlimmer admission (`descriptor`).
+        let orig_mg_cfg = crate::engine::muse_glimmer::tests::glimmer_15_config();
+        let bad_mg_cfg = orig_mg_cfg.replace(r#""intermediate_size": 19968"#, r#""intermediate_size": 16384"#);
+        assert_ne!(bad_mg_cfg, orig_mg_cfg);
+        write_checkpoint(&bad_mg_dir, &bad_mg_cfg);
+
+        let stale_add = add_line("stale-mg", &bad_mg_dir, 8192);
+        let stale_ctx = r#"{"context":16384,"id":"stale-mg"}"#;
+        let stale_fmt = r#"{"formats":{"weights":"fp8","keys":"bf16","values":"fp8","drafter":"none","draft":null},"id":"stale-mg"}"#;
+        let healthy_add = add_line("healthy-q3", &q3_dir, 8192);
+        let active = format!("{stale_add}\n{stale_ctx}\n{stale_fmt}\n{healthy_add}\n");
+        publish(&reg, "active", &active).unwrap();
+
+        let ids = ["first".to_string()];
+        let owners = [
+            Some(DirectAliases { ids: &ids, h6: q3_h6.clone(), profile: None }),
+            None, None, None, None, None,
+        ];
+        let defaults = DirectDefaults {
+            h6: Some(common_h6.clone()),
+            ..Default::default()
+        };
+        let mut sel = Selection::from_owners(&owners, defaults.clone(), None, None);
+        let mut restored = cfg.clone();
+        assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut sel)), Ok(false));
+
+        // Failed accepted alias and its newly created MuseGlimmer family owner are gone.
+        assert_eq!(ids_of(&restored), ["first", "healthy-q3"]);
+        assert!(restored.per_model.iter().all(|(k, _)| k != "stale-mg"));
+        assert_eq!(sel.owner_for("stale-mg"), None);
+        assert!(sel.as_owners()[2].is_none(), "empty MuseGlimmer family slot must be cleared");
+        assert_eq!(sel.owner_for("healthy-q3"), Some((ModelFamily::Qwen35Dense, q3_h6, None)));
+
+        // Resulting config + selection pass full Direct planning cleanly for the healthy aliases.
+        let mut planned_cfg = restored.clone();
+        let final_owners = sel.as_owners();
+        crate::server::direct::prepare(&mut planned_cfg, final_owners.each_ref().map(Option::as_ref)).unwrap();
+        let routes = crate::server::direct::planned_routes(
+            &mut planned_cfg,
+            final_owners,
+            [None, None],
+            None,
+            Some(crate::engine::direct_hbm::TEST_CARD_BYTES),
+        )
+        .unwrap();
+        assert!(routes.contains_key("first") && routes.contains_key("healthy-q3") && !routes.contains_key("stale-mg"));
+
+        // As a NEW trial in `pending`, the same broken alias with deferred saved context must fail.
+        publish(&reg, "active", &format!("{healthy_add}\n")).unwrap();
+        publish(&reg, "pending", &format!("{healthy_add}\n{stale_add}\n{stale_ctx}\n")).unwrap();
+        let mut trial_sel = Selection::from_owners(&owners, defaults, None, None);
+        let err = restore_from_with(&mut cfg.clone(), &reg, Some(&mut trial_sel)).unwrap_err();
+        assert!(err.contains("Muse-Glimmer-1.5-30B"), "{err}");
+    }
+
+    /// Finding 2: registration preflight enforces `cards_of` and the embedding single-card
+    /// restriction before writing `pending` or calibrating.
+    #[test]
+    fn registration_preflight_rejects_invalid_cards_and_multi_card_embedding() {
+        let (root, reg, q3_dir, _mg_dir, q3_h6, _common_h6, cfg) = direct_site("cards-preflight");
+        let emb_dir = root.0.join("models/q3-emb");
+        let emb_cfg = QWEN3_CFG
+            .replace("Qwen3ForCausalLM", "Qwen3VLForEmbedding")
+            .replace(r#""model_type": "qwen3""#, r#""model_type": "qwen3vl""#);
+        write_checkpoint(&emb_dir, &emb_cfg);
+
+        let ids = ["first".to_string()];
+        let owners = [
+            Some(DirectAliases { ids: &ids, h6: q3_h6, profile: None }),
+            None, None, None, None, None,
+        ];
+        let parse = |s: &str| json::parse_json(s).unwrap();
+
+        // Invalid per-alias card lists (malformed or duplicate PCI) are refused at preflight.
+        for bad_cards in ["not-a-pci", "01:00.0,01:00.0"] {
+            let mut c = cfg.clone();
+            c.per_model.push((
+                "bad-cards".into(),
+                ModelRunOptions {
+                    cards: Some(bad_cards.into()),
+                    ..Default::default()
+                },
+            ));
+            let mut sel = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+            let err = add_with(&mut c, &reg, &parse(&add_line("bad-cards", &q3_dir, 8192)), Some(&mut sel), true)
+                .unwrap_err();
+            assert!(err.contains("bad-cards"), "{bad_cards} -> {err}");
+        }
+
+        // Embedding alias under a two-card server default is refused at preflight.
+        let defaults = DirectDefaults {
+            cards: Some("01:00.0,02:00.0".into()),
+            ..Default::default()
+        };
+        let mut sel = Selection::from_owners(&owners, defaults, None, None);
+        let err = add_with(&mut cfg.clone(), &reg, &parse(&add_line("emb-alias", &emb_dir, 8192)), Some(&mut sel), true)
+            .unwrap_err();
+        assert!(
+            err.contains("emb-alias")
+                && (err.contains("runs on one card") || err.contains("GAUDIUM_CARD_LAUNCH")),
+            "{err}"
+        );
+    }
+
+    /// Findings 3 & 5: round-tripping the actual generated registry record preserves a later
+    /// CLI `--parallel alias=2` override, AND registering while a temporary CLI `--parallel alias=2`
+    /// is active serializes the requested `parallel: 1` so removing the CLI override restores 1 lane.
+    #[test]
+    fn generated_registry_record_preserves_later_cli_parallel_override() {
+        let (_root, reg, q3_dir, _mg_dir, q3_h6, _common_h6, cfg) = direct_site("roundtrip-parallel");
+        let ids = ["first".to_string()];
+        let owners = [
+            Some(DirectAliases { ids: &ids, h6: q3_h6, profile: None }),
+            None, None, None, None, None,
+        ];
+        let base_sel = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+        let req = json::parse_json(&add_line("rt-alias", &q3_dir, 16384)).unwrap();
+
+        // Register while a temporary CLI `--parallel rt-alias=2` override is already active:
+        // validation uses effective 2 lanes, but the persisted record still stores requested `parallel: 1`.
+        let mut with_temp_cli = cfg.clone();
+        with_temp_cli.per_model.push((
+            "rt-alias".into(),
+            ModelRunOptions {
+                parallel: Some(2),
+                kv_dtype: Some(crate::verified::KvDtype::KvFp8),
+                ..Default::default()
+            },
+        ));
+        let record = add_with(&mut with_temp_cli, &reg, &req, Some(&mut base_sel.clone()), true).unwrap();
+        assert_eq!(
+            with_temp_cli.per_model.iter().find(|(k, _)| k == "rt-alias").unwrap().1.parallel,
+            Some(2),
+            "temporary CLI override must remain effective during the current check"
+        );
+        assert!(record.contains(r#""parallel":1"#), "temporary CLI override must not be baked into record: {record}");
+        publish(&reg, "active", &format!("{record}\n")).unwrap();
+
+        // Restart WITH CLI `--parallel rt-alias=2` and `--kv-cache rt-alias=fp8`: CLI wins.
+        let mut with_cli = cfg.clone();
+        with_cli.per_model.push((
+            "rt-alias".into(),
+            ModelRunOptions {
+                parallel: Some(2),
+                kv_dtype: Some(crate::verified::KvDtype::KvFp8),
+                ..Default::default()
+            },
+        ));
+        let mut sel = base_sel.clone();
+        assert_eq!(restore_from_with(&mut with_cli, &reg, Some(&mut sel)), Ok(false));
+        let own = &with_cli.per_model.iter().find(|(k, _)| k == "rt-alias").unwrap().1;
+        assert_eq!(own.parallel, Some(2));
+        assert_eq!(own.kv_dtype, Some(crate::verified::KvDtype::KvFp8));
+        assert_eq!(own.max_ctx, Some(16384));
+
+        // Restart AFTER removing the temporary CLI override: reverts to requested `parallel: 1`.
+        let mut without_cli = cfg;
+        let mut sel = base_sel;
+        assert_eq!(restore_from_with(&mut without_cli, &reg, Some(&mut sel)), Ok(false));
+        let own = &without_cli.per_model.iter().find(|(k, _)| k == "rt-alias").unwrap().1;
+        assert_eq!(own.parallel, Some(1));
+        assert_eq!(own.max_ctx, Some(16384));
+    }
+
+    /// Finding 4: a rejected speculative registration never leaves `nic::options::several_models()`
+    /// flipped to `true` on a single-model running server.
+    #[test]
+    fn failed_speculative_registration_restores_several_models_policy() {
+        let (_root, reg, q3_dir, _mg_dir, q3_h6, _common_h6, cfg) = direct_site("several-scope");
+        assert_eq!(cfg.models.len(), 1);
+        let ids = ["first".to_string()];
+        let owners = [
+            Some(DirectAliases { ids: &ids, h6: q3_h6, profile: None }),
+            None, None, None, None, None,
+        ];
+        let base_sel = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+        let bad_req = json::parse_json(&add_line("rejected-second", &q3_dir, 2048)).unwrap();
+
+        crate::nic::options::planned_apart(|| {
+            crate::nic::options::set_several_models(false);
+            assert!(!crate::nic::options::several_models());
+            let mut next = cfg.clone();
+            let mut sel = base_sel.clone();
+            let err = add_with(&mut next, &reg, &bad_req, Some(&mut sel), true).unwrap_err();
+            assert!(err.contains("multiple of 4096"), "{err}");
+            assert!(
+                !crate::nic::options::several_models(),
+                "failed speculative registration must not leak several_models=true"
+            );
+        });
+    }
+
+    fn write_nano_checkpoint(dir: &Path) {
+        let spec = crate::engine::nemochonk::spec::tests::nano_spec_for_tests();
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("params.json"),
+            crate::engine::nemochonk::spec::tests::NANO_PARAMS,
+        )
+        .unwrap();
+        let entries: Vec<String> = spec
+            .all_tensors()
+            .iter()
+            .map(|t| format!(r#"{}:"model.safetensors""#, crate::json::quote_json(&t.name)))
+            .collect();
+        fs::write(
+            dir.join("consolidated.safetensors.index.json"),
+            format!(r#"{{"weight_map":{{{}}}}}"#, entries.join(",")),
+        )
+        .unwrap();
+        fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+        fs::write(
+            dir.join("tokenizer.json"),
+            crate::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]),
+        )
+        .unwrap();
+    }
+
+    /// Registry admission depends on the complete candidate model set, never line order:
+    /// on a registry-only startup with `--ghost-drafts`, `[nemo, gemma]` and `[gemma, nemo]`
+    /// both succeed, while `nemo` alone is refused. Also verifies speculative NemoChonk
+    /// NIC-policy planning never contaminates live `LOAD_NOTES`.
+    #[test]
+    fn registry_admission_is_independent_of_entry_order_and_isolates_load_notes() {
+        let (root, reg, _q3_dir, _mg_dir, _q3_h6, common_h6, mut cfg) = direct_site("order-indep");
+        let nemo_dir = root.0.join("models/nano");
+        write_nano_checkpoint(&nemo_dir);
+        let gemma_dir = root.0.join("models/gemma");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+
+        // Registry-only startup (no CLI models) with --ghost-drafts; give `nano` its own PCI card.
+        cfg.models.clear();
+        cfg.per_model = vec![(
+            "nano".into(),
+            ModelRunOptions {
+                cards: Some("01:00.0".into()),
+                ..Default::default()
+            },
+        )];
+        cfg.ghost_drafts = true;
+        cfg.max_ctx = 65_536;
+
+        let defaults = DirectDefaults {
+            h6: Some(common_h6),
+            nemochonk_transport: Some(crate::engine::nemochonk::cards::transport::TransportConfig::default()),
+            ..Default::default()
+        };
+        let empty_owners: [Option<DirectAliases<'_>>; 6] = Default::default();
+        let nemo_line = add_line("nano", &nemo_dir, 8192);
+        let gemma_line = add_line("gemma", &gemma_dir, 8192);
+
+        // Sole NemoChonk with --ghost-drafts is refused as a single-model trial.
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &format!("{nemo_line}\n")).unwrap();
+        let mut sole_sel = Selection::from_owners(&empty_owners, defaults.clone(), None, None);
+        let err = restore_from_with(&mut cfg.clone(), &reg, Some(&mut sole_sel)).unwrap_err();
+        assert!(err.contains("--ghost-drafts"), "{err}");
+
+        // Both orders ([nano, gemma] and [gemma, nano]) bind all candidates before admission
+        // and keep both aliases cleanly.
+        let notes_before = crate::nic::options::load_notes();
+        for (label, content) in [
+            ("nemo-first", format!("{nemo_line}\n{gemma_line}\n")),
+            ("gemma-first", format!("{gemma_line}\n{nemo_line}\n")),
+        ] {
+            publish(&reg, "active", &content).unwrap();
+            let mut sel = Selection::from_owners(&empty_owners, defaults.clone(), None, None);
+            let mut restored = cfg.clone();
+            assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut sel)), Ok(false), "{label}");
+            let mut got = ids_of(&restored);
+            got.sort();
+            assert_eq!(got, ["gemma", "nano"], "{label}");
+            assert!(sel.owner_for("nano").is_some() && sel.owner_for("gemma").is_some(), "{label}");
+        }
+
+        // Speculative multi-card NemoChonk NIC policy inside `planned_apart` never contaminates
+        // live global `LOAD_NOTES`.
+        crate::nic::options::planned_apart(|| {
+            crate::nic::options::set_several_models(true);
+            let decision = crate::engine::multi_card::nic_policy::check_and_note_process_nic_policy(
+                2,
+                crate::engine::nemochonk::cards::transport::TransportKind::NicRawDb,
+                "nano",
+                true,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(!decision.options_off.is_empty());
+        });
+        assert_eq!(
+            crate::nic::options::load_notes(),
+            notes_before,
+            "speculative NIC policy notes must never leak into live LOAD_NOTES"
+        );
+    }
+
+    /// The real management registration handler (`registry::handle_in`) runs the firmware lane
+    /// preflight callback for multi-lane Qwen4 aliases and staged profile checks before writing
+    /// `pending` or `chosen`.
+    #[test]
+    fn management_handler_runs_qwen4_lane_and_profile_preflight_before_writing_pending() {
+        let (root, reg, q3_dir, _mg_dir, q3_h6, common_h6, _) = direct_site("handler-preflight");
+        let q4_dir = root.0.join("models/q4");
+        let mut e = build_embed_harness(&[("first", false, None)], 65_536, 64, 1, Vec::new(), None);
+        {
+            let state = Arc::get_mut(&mut e.h.state).unwrap();
+            state.cfg.mock_engine = None;
+            state.cfg.max_ctx = 65_536;
+            state.cfg.models = vec![ModelSpecEntry { id: "first".into(), dir: q3_dir.clone() }];
+            state.cfg.per_model = vec![(
+                "first".into(),
+                ModelRunOptions { max_ctx: Some(8192), parallel: Some(1), ..Default::default() },
+            )];
+            state.comparison = Some(crate::server::direct::Comparison::Aliases(BTreeMap::from([(
+                "first".into(),
+                crate::server::direct::Route::DSpine {
+                    h6: q3_h6.clone(),
+                    profile: None,
+                    bytes: 1,
+                    images: false,
+                },
+            )])));
+        }
+
+        let req = crate::server::http_io::HttpRequest {
+            method: "POST".into(),
+            target: "/v1/chat/completions/control".into(),
+            path: "/v1/chat/completions/control".into(),
+            query: HashMap::new(),
+            headers: HashMap::from([
+                ("content-type".into(), "application/json".into()),
+                ("sec-fetch-site".into(), "same-origin".into()),
+            ]),
+            body: Vec::new(),
+            streamed: None,
+        };
+
+        // Case A: Multi-lane Qwen4 alias (`parallel: 2`, `profile: None`) with a failing
+        // offline firmware lane preflight callback must return 400 and leave `pending` absent.
+        let ids = ["first".to_string()];
+        let owners = [
+            Some(DirectAliases { ids: &ids, h6: q3_h6.clone(), profile: None }),
+            None, None, None, None, None,
+        ];
+        let sel = Selection::from_owners(
+            &owners,
+            DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() },
+            None,
+            None,
+        );
+        let _scoped = crate::server::direct::scope_selection(&sel);
+        let q4_req = json::parse_json(&format!(
+            r#"{{"action":"register","id":"q4-lanes","path":"{}","draft":"","context":16384,"parallel":2}}"#,
+            q4_dir.display()
+        ))
+        .unwrap();
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mut conn = crate::server::conn::Conn::memory(Arc::clone(&out));
+        let failing_lanes = || Err("inherited firmware failed lane preflight".to_string());
+        crate::server::registry::handle_in(&e.h.state, &req, true, &mut conn, "register", &q4_req, &reg, &failing_lanes);
+        let reply = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+        assert!(reply.contains("inherited firmware failed lane preflight"), "{reply}");
+        assert!(!reg.join("pending").exists(), "failed preflight must not publish pending");
+        assert!(!reg.join("chosen").exists(), "failed preflight must not publish chosen");
+
+        // Case B: Staged NIC profile check runs during registration preflight and blocks
+        // publishing `pending` when the staged profile directory is invalid.
+        let bad_profile = root.0.join("bad-stock-profile");
+        fs::create_dir_all(&bad_profile).unwrap();
+        let prof_owners = [
+            Some(DirectAliases { ids: &ids, h6: q3_h6, profile: Some(bad_profile) }),
+            None, None, None, None, None,
+        ];
+        let prof_sel = Selection::from_owners(&prof_owners, DirectDefaults::default(), None, None);
+        drop(_scoped);
+        let _scoped2 = crate::server::direct::scope_selection(&prof_sel);
+        let q3_req = json::parse_json(&format!(
+            r#"{{"action":"register","id":"q3-bad-prof","path":"{}","draft":"","context":8192,"parallel":1}}"#,
+            q3_dir.display()
+        ))
+        .unwrap();
+        let out2 = Arc::new(Mutex::new(Vec::new()));
+        let mut conn2 = crate::server::conn::Conn::memory(Arc::clone(&out2));
+        let ok_lanes = || Ok(());
+        crate::server::registry::handle_in(&e.h.state, &req, true, &mut conn2, "register", &q3_req, &reg, &ok_lanes);
+        let reply2 = String::from_utf8(out2.lock().unwrap().clone()).unwrap();
+        assert!(reply2.starts_with("HTTP/1.1 400"), "{reply2}");
+        assert!(!reg.join("pending").exists(), "failed profile preflight must not publish pending");
+    }
+
+    /// The shared management registration handler (`registry::handle_in`) enforces Qwen4
+    /// reader/schedule controls with CLI-over-registration lane precedence before invoking
+    /// the lane preflight callback, publishing `pending`/`chosen`, or mutating scoped policy.
+    #[test]
+    fn management_handler_enforces_q4_controls_before_preflight_and_pending() {
+        let (root, reg, _q3_dir, _mg_dir, _q3_h6, common_h6, _) = direct_site("handler-q4-opts");
+        let q4_dir = root.0.join("models/q4");
+        let mut e = build_embed_harness(&[("q4-one", false, None)], 65_536, 64, 1, Vec::new(), None);
+        {
+            let state = Arc::get_mut(&mut e.h.state).unwrap();
+            state.cfg.mock_engine = None;
+            state.cfg.kernels_dir = PathBuf::new();
+            state.cfg.vision = false;
+            state.cfg.max_ctx = 65_536;
+            state.cfg.models = vec![ModelSpecEntry { id: "q4-one".into(), dir: q4_dir.clone() }];
+            state.cfg.per_model = vec![
+                (
+                    "q4-one".into(),
+                    ModelRunOptions { max_ctx: Some(4096), parallel: Some(1), ..Default::default() },
+                ),
+                (
+                    "q4-cli-batch".into(),
+                    ModelRunOptions { parallel: Some(2), ..Default::default() },
+                ),
+                (
+                    "q4-cli-single".into(),
+                    ModelRunOptions { parallel: Some(1), ..Default::default() },
+                ),
+            ];
+            state.comparison = Some(crate::server::direct::Comparison::Aliases(BTreeMap::from([(
+                "q4-one".into(),
+                crate::server::direct::Route::Qwen4 {
+                    h6: common_h6.clone(),
+                    profile: None,
+                    bytes: 1,
+                },
+            )])));
+        }
+        let req = crate::server::http_io::HttpRequest {
+            method: "POST".into(),
+            target: "/v1/chat/completions/control".into(),
+            path: "/v1/chat/completions/control".into(),
+            query: HashMap::new(),
+            headers: HashMap::from([
+                ("content-type".into(), "application/json".into()),
+                ("sec-fetch-site".into(), "same-origin".into()),
+            ]),
+            body: Vec::new(),
+            streamed: None,
+        };
+        let ids = ["q4-one".to_string()];
+        let owners = [
+            None,
+            Some(DirectAliases { ids: &ids, h6: common_h6, profile: None }),
+            None, None, None, None,
+        ];
+        let sel_token = Selection::from_owners(
+            &owners,
+            DirectDefaults::default(),
+            Some("reports"),
+            Some("token"),
+        );
+
+        let preflight_calls = std::cell::Cell::new(0usize);
+        let counting_preflight = || -> Result<(), String> {
+            preflight_calls.set(preflight_calls.get() + 1);
+            Ok(())
+        };
+
+        // 1. Multi-lane registration (both JSON `parallel: 2` and CLI `--parallel q4-cli-batch=2`
+        // overriding JSON `parallel: 1`) fails closed under explicit reports+token before invoking
+        // the lane preflight callback, publishing pending/chosen, or leaking `several_models`.
+        let _scoped = crate::server::direct::scope_selection(&sel_token);
+        crate::nic::options::planned_apart(|| {
+            crate::nic::options::set_several_models(false);
+            let notes_before = crate::nic::options::load_notes();
+            for (id, json_par) in [("q4-batch", 2), ("q4-cli-batch", 1)] {
+                let body = json::parse_json(&format!(
+                    r#"{{"action":"register","id":"{id}","path":"{}","draft":"","context":8192,"parallel":{json_par}}}"#,
+                    q4_dir.display()
+                ))
+                .unwrap();
+                let out = Arc::new(Mutex::new(Vec::new()));
+                let mut conn = crate::server::conn::Conn::memory(Arc::clone(&out));
+                crate::server::registry::handle_in(
+                    &e.h.state, &req, true, &mut conn, "register", &body, &reg, &counting_preflight,
+                );
+                let reply = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+                assert!(reply.starts_with("HTTP/1.1 400"), "{id}: {reply}");
+                assert!(
+                    reply.contains(&format!("Direct alias {id}")) && reply.contains("Qwen4 Direct batch"),
+                    "{id}: {reply}"
+                );
+                assert_eq!(preflight_calls.get(), 0, "{id} must reject before preflight callback");
+                assert!(!reg.join("pending").exists() && !reg.join("chosen").exists());
+                assert!(!crate::nic::options::several_models());
+                assert_eq!(crate::nic::options::load_notes(), notes_before);
+            }
+        });
+
+        // 2. CLI `--parallel q4-cli-single=1` overriding JSON `parallel: 2` passes Qwen4 reader/schedule
+        // validation as 1-lane (reaching kernel-object planning rather than a batch refusal) with
+        // zero lane-preflight invocations.
+        let cli_single_body = json::parse_json(&format!(
+            r#"{{"action":"register","id":"q4-cli-single","path":"{}","draft":"","context":4096,"parallel":2}}"#,
+            q4_dir.display()
+        ))
+        .unwrap();
+        let out_single = Arc::new(Mutex::new(Vec::new()));
+        let mut conn_single = crate::server::conn::Conn::memory(Arc::clone(&out_single));
+        crate::server::registry::handle_in(
+            &e.h.state, &req, true, &mut conn_single, "register", &cli_single_body, &reg, &counting_preflight,
+        );
+        let reply_single = String::from_utf8(out_single.lock().unwrap().clone()).unwrap();
+        assert!(
+            reply_single.starts_with("HTTP/1.1 200") || reply_single.contains("direct_embedp_gaudi2.o"),
+            "CLI --parallel=1 override should pass reader/schedule validation: {reply_single}"
+        );
+        assert_eq!(preflight_calls.get(), 0, "1-lane Qwen4 must not invoke multi-lane firmware preflight");
+        let _ = fs::remove_file(reg.join("pending"));
+        let _ = fs::remove_file(reg.join("chosen"));
+
+        // 3. Bogus or diagnostic server selection fails before preflight or publishing pending.
+        drop(_scoped);
+        for (reader, schedule, needle) in [
+            (None, Some("bogus"), "--q4-direct-plan needs"),
+            (Some("reports"), Some("windowed"), "(1-lane)"),
+        ] {
+            let bad_sel = Selection::from_owners(&owners, DirectDefaults::default(), reader, schedule);
+            let _bad = crate::server::direct::scope_selection(&bad_sel);
+            let body = json::parse_json(&format!(
+                r#"{{"action":"register","id":"q4-bad","path":"{}","draft":"","context":4096,"parallel":1}}"#,
+                q4_dir.display()
+            ))
+            .unwrap();
+            let out = Arc::new(Mutex::new(Vec::new()));
+            let mut conn = crate::server::conn::Conn::memory(Arc::clone(&out));
+            crate::server::registry::handle_in(
+                &e.h.state, &req, true, &mut conn, "register", &body, &reg, &counting_preflight,
+            );
+            let reply = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+            assert!(reply.starts_with("HTTP/1.1 400") && reply.contains(needle), "{reply}");
+            assert_eq!(preflight_calls.get(), 0);
+            assert!(!reg.join("pending").exists() && !reg.join("chosen").exists());
         }
     }
 }
