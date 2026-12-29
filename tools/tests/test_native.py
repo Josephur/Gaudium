@@ -1,5 +1,6 @@
 """CPU-only tests of native client inputs, compile options and SDK checks."""
 
+import ast
 import fcntl
 import importlib.machinery
 import io
@@ -116,15 +117,25 @@ class ReleaseFeatures(unittest.TestCase):
     def test_cargo_enables_the_same_features_in_every_package(self):
         if not shutil.which("cargo") and not os.environ.get("CI"):
             self.skipTest("needs cargo")
-        tree = subprocess.run(
-            ["cargo", "tree", "--locked", "--offline", "-p", "gaudium", "-e", "normal",
-             "--features", native_features.RELEASE, "--prefix", "none", "-f", "{p}|{f}|"],
-            cwd=native.ENGINE, env={**os.environ, "CARGO_TERM_COLOR": "never"},
-            check=True, capture_output=True, text=True).stdout
-        cargo = {}
-        for line in tree.splitlines():
-            package, features, _ = line.split("|")
-            cargo[package.split()[0]] = sorted(filter(None, features.split(",")))
+
+        def enabled(features):
+            tree = subprocess.run(
+                ["cargo", "tree", "--locked", "--offline", "-e", "normal", "--features", features,
+                 "--prefix", "none", "-f", "{p}|{f}|"],
+                cwd=native.ENGINE, env={**os.environ, "CARGO_TERM_COLOR": "never"},
+                check=True, capture_output=True, text=True).stdout
+            found = {}
+            for line in filter(None, tree.splitlines()):
+                package, features, _ = line.split("|")
+                found[package.split()[0]] = sorted(filter(None, features.split(",")))
+            return found
+
+        cargo = enabled(native_features.RELEASE)
+        # A build that names the features one by one is the same: Cargo gives a name to every package that has it.
+        by_name = enabled(",".join(native_features.read_manifest(
+            native.ENGINE / "Cargo.toml")["features"][native_features.RELEASE]))
+        by_name["gaudium"] = sorted([*by_name["gaudium"], native_features.RELEASE])
+        self.assertEqual(by_name, cargo)
         native_set = native_features.resolve(native.ENGINE)
         self.assertIn("q4-direct-single", native_set["gaudium"])
         # The SDK libraries come prebuilt and have no features to choose.
@@ -497,6 +508,41 @@ class HostCompiler(unittest.TestCase):
             self.assertNotIn(folder, json.dumps(record))
             with self.assertRaisesRegex(identity.IdentityError, "cannot find the C toolchain program"):
                 native.c_toolchain(str(root / "gone"))
+            (root / "my-ld").write_text("#!/bin/sh\n")
+            with self.assertRaisesRegex(identity.IdentityError, "my-ld names no version"):
+                native.c_toolchain(str(root / "cc"))
+
+
+class OneDefinition(unittest.TestCase):
+    """Facts that several tools need are written once, and the driver's digest covers all of the driver."""
+
+    def test_the_processor_level_is_spelled_out(self):
+        # The x86-64-v3 level of the x86-64 psABI beyond the baseline, in the names of /proc/cpuinfo.
+        # OSXSAVE has no name there: `xsave` and the AVX flags stand for it.
+        self.assertEqual(identity.PROCESSOR_FLAGS, {"x86-64-v3": {
+            "cx16", "lahf_lm", "popcnt", "sse4_1", "sse4_2", "ssse3", "avx", "avx2",
+            "bmi1", "bmi2", "f16c", "fma", "abm", "movbe", "xsave"}})
+
+    def test_the_link_name_is_written_once(self):
+        self.assertEqual(identity.NATIVE_LINK, "openrattle-native-unproved")
+        root = TOOLS.parents[1]
+        found = {path.relative_to(root).as_posix() for folder in (TOOLS, root / "packaging")
+                 for path in folder.rglob("*") if path.is_file() and "__pycache__" not in path.parts
+                 and identity.NATIVE_LINK.encode() in path.read_bytes()}
+        self.assertEqual(found, {"tools/rattle/identity.py"})
+
+    def test_the_driver_digest_covers_every_module_of_the_driver(self):
+        wanted, open_files = {"openrattle.pin"}, ["native"]
+        while open_files:
+            name = open_files.pop()
+            wanted.add(name)
+            for node in ast.walk(ast.parse((TOOLS / name).read_text())):
+                modules = [alias.name for alias in node.names] if isinstance(node, ast.Import) else \
+                    [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+                files = {f"{module.partition('.')[0]}.py" for module in modules}
+                open_files += [file for file in files - wanted if (TOOLS / file).is_file()]
+        self.assertGreater(len(wanted), 4)
+        self.assertEqual({path.as_posix() for path in native.driver_snapshot()}, wanted)
 
 
 class CheckedCache(unittest.TestCase):

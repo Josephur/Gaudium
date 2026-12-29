@@ -38,6 +38,9 @@ If the run fails, fix the cause on `main` through a pull request, delete the tag
 `LICENSE`, `THIRD_PARTY_NOTICES.md`, `INSTALL.md` (from `packaging/INSTALL.md.in`),
 `BUILD-INFO.txt` (commit, builder, processor and tool versions), the licence files that the notices
 name under `third_party/`, and `SHA256SUMS`. Only files tracked by git go in, plus the binary.
+The archive names the commit of the checkout, so the script refuses changes that are not committed (also new
+files) in what it packs or what the binary is built from, and a binary whose `--version` names another commit or
+none. Build with `GAUDIUM_BUILD_COMMIT=$(git rev-parse --short=12 HEAD)`.
 
 ### An archive of a native OpenRattle build
 
