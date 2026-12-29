@@ -1,6 +1,6 @@
 //! A count of the heap one thread holds while a metered task runs (the PDF reader).
 //!
-//! The process allocator is the system allocator wrapped by [`Meter`]: every allocation,
+//! The process allocator is the backing heap wrapped by [`Meter`]: every allocation,
 //! reallocation and release made on a thread whose meter is on adds or takes its size from
 //! that thread's count. A thread whose meter is off (every thread, outside a metered task) pays
 //! one thread-local read per allocation and counts nothing.
@@ -27,7 +27,7 @@
 //! kept pass to the enclosing one. A block of the enclosing task released while the inner one
 //! runs lowers the enclosing count, never the inner one.
 //!
-//! The record of the blocks is a table allocated from the system allocator directly; its own
+//! The record of the blocks is a table allocated from the backing heap directly; its own
 //! memory is charged to the task on top when it grows (`meter_table_grew`), so a task of many
 //! small blocks pays for the record of them too. Every slot it reads or writes through a raw
 //! pointer and every capacity it takes are decided by the verified core (`meter_slot`,
@@ -39,12 +39,15 @@
 //! would be credited. Memory mapped outside the allocator (pinned host buffers, mapped weight
 //! files, device memory) is never counted.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::Layout;
 use std::cell::UnsafeCell;
 
 use crate::verified as v;
 
-/// The system allocator, with the per-thread count.
+#[cfg_attr(feature = "openrattle-native", path = "heap_meter/openrattle.rs")]
+mod backend;
+
+/// The backing heap with the per-thread count.
 pub struct Meter;
 
 /// Most metered tasks one thread runs one inside another.
@@ -206,7 +209,7 @@ impl Table {
             let layout = Layout::array::<Slot>(cap).ok()?;
             // SAFETY: a nonzero layout (`meter_grow` is above the old capacity); the slots are
             // zeroed (every `ptr` 0: empty)
-            let slots = unsafe { System.alloc_zeroed(layout) }.cast::<Slot>();
+            let slots = unsafe { backend::table_zeroed(layout) }.cast::<Slot>();
             if slots.is_null() {
                 return None;
             }
@@ -248,7 +251,7 @@ impl Table {
         if self.cap != 0 {
             // SAFETY: allocated by `insert` with this layout
             unsafe {
-                System.dealloc(
+                backend::free_table(
                     self.slots.cast(),
                     Layout::array::<Slot>(self.cap).expect("the table's layout"),
                 )
@@ -348,48 +351,12 @@ fn settle(live: u64, next: Option<u64>) -> u64 {
 fn on(f: impl FnOnce(&mut Local)) {
     let _ = LOCAL.try_with(|l| {
         // SAFETY: only this thread reaches its own `Local`, and nothing `f` does re-enters
-        // the allocator's hooks (the table is allocated from `System` directly)
+        // the allocator's hooks (the table is allocated from the backing allocator directly)
         let l = unsafe { &mut *l.get() };
         if l.depth > 0 {
             f(l);
         }
     });
-}
-
-// SAFETY: every call is passed to `System` unchanged; the count only reads the sizes.
-unsafe impl GlobalAlloc for Meter {
-    #[inline]
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(l) };
-        if !p.is_null() {
-            on(|m| m.allocated(p as usize, l.size()));
-        }
-        p
-    }
-
-    #[inline]
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc_zeroed(l) };
-        if !p.is_null() {
-            on(|m| m.allocated(p as usize, l.size()));
-        }
-        p
-    }
-
-    #[inline]
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        unsafe { System.dealloc(p, l) };
-        on(|m| m.released(p as usize));
-    }
-
-    #[inline]
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
-        let q = unsafe { System.realloc(p, l, new_size) };
-        if !q.is_null() {
-            on(|m| m.reallocated(p as usize, l.size(), q as usize, new_size));
-        }
-        q
-    }
 }
 
 /// The meter of the current thread, on while this lives: [`reading`] gives the heap the thread

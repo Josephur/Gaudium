@@ -11,9 +11,9 @@ edition = "2021"
 description = "Intel Gaudi 2 inference engine built with RustyBends v1 (Verified Core, Rust Shell)"
 license = "MIT"
 
-# Only the native OpenRattle driver links the prompt store assembly.
+# Only OpenRattle enables the native prompt store assembly and planner proof contracts.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattle-native"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattle-native", "proved-bounds"))'] }
 
 [features]
 rapid-family = []
@@ -62,6 +62,13 @@ gaudium-card = { path = "card", features = ["test-support"] }
 [[example]]
 name = "files_rust_and_rattle"
 required-features = ["rattle"]
+
+# The shared Direct planner as a program that answers one request a line: the engine's own planner
+# files behind the words of `rattle/planner/src/protocol.rs`. OpenRattle compiles the same files to
+# a native program (`tools/rattle/planner`).
+[[example]]
+name = "direct_planner"
+path = "rattle/planner/src/main.rs"
 
 [[bin]]
 name = "rapid-family"

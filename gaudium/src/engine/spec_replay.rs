@@ -23,6 +23,7 @@
 //! keep the checkpoint form.
 
 use super::*;
+use crate::graph::GraphBuilder;
 
 pub use crate::engine::shared::wave_names::GDNR_ELF;
 
@@ -316,6 +317,7 @@ pub(crate) fn append_gdn_replay_slots(
 #[cfg(test)]
 mod tests {
     use super::*;
+use crate::graph::GraphBuilder;
 
     fn hybrid_spec() -> ModelSpec {
         let cfg = r#"{

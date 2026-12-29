@@ -36,7 +36,6 @@ mod state;
 mod tensor;
 mod totals;
 #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
-#[path = "spec_rattle.rs"]
 mod rattle;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -131,6 +130,22 @@ fn checked_product(dims: &[u64], what: &str) -> Result<u64, SpecError> {
     Ok(acc)
 }
 
+/// Opaque engine-owned attachment carried on [`NemoChonkSpec`] (for example the load-time V2
+/// expert census) so `model_spec::nemochonk` stays independent of `engine::nemochonk`.
+pub(crate) trait SpecAttachment: std::any::Any + fmt::Debug + Send + Sync {
+    fn as_any(&self) -> &dyn std::any::Any;
+    fn eq_attachment(&self, other: &dyn SpecAttachment) -> bool;
+}
+
+#[derive(Clone, Debug)]
+struct OpaqueAttachment(std::sync::Arc<dyn SpecAttachment>);
+
+impl PartialEq for OpaqueAttachment {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_attachment(other.0.as_ref())
+    }
+}
+
 /// Complete, validated description of a NemoChonk (Mistral 5) checkpoint.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NemoChonkSpec {
@@ -179,11 +194,23 @@ pub struct NemoChonkSpec {
     /// Aligned v7 bytes and active bytes per projection. Filled once before placement.
     pub(crate) lossless_sizes: std::sync::OnceLock<Result<BTreeMap<String, (u64, u64)>, String>>,
     pub(crate) checkpoint_dir: Option<std::path::PathBuf>,
-    pub(crate) v2_census: Option<std::sync::Arc<super::experts::weights::census::Census>>,
+    v2_census: Option<OpaqueAttachment>,
     weight_shards: BTreeMap<String, String>,
 }
 
 impl NemoChonkSpec {
+    pub(crate) fn v2_census_attachment<T: 'static>(&self) -> Option<&T> {
+        self.v2_census
+            .as_ref()
+            .and_then(|slot| slot.0.as_any().downcast_ref::<T>())
+    }
+
+    pub(crate) fn set_v2_census_attachment<T: SpecAttachment>(
+        &mut self,
+        attachment: Option<std::sync::Arc<T>>,
+    ) {
+        self.v2_census = attachment.map(|value| OpaqueAttachment(value));
+    }
     /// Loads and validates `params.json` and the safetensors index (`consolidated.safetensors.index.json`,
     /// falling back to `model.safetensors.index.json`) from a checkpoint directory.
     pub fn from_dir(dir: &Path) -> Result<Self, SpecError> {
