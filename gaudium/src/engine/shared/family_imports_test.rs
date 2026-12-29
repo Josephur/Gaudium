@@ -573,8 +573,16 @@ fn engine_rule(from: &[String], to: &[String]) -> Option<&'static str> {
     {
         return Some("multi-family worker dependency");
     }
-    if planner && device(to) {
-        return Some("device dependency in planning or contracts");
+    if planner {
+        if target.is_some()
+            && matches!(to.get(2..4), Some([direct, worker])
+                if direct == "direct" && matches!(worker.as_str(), "worker" | "batch_worker"))
+        {
+            return Some("worker dependency in planning or contracts");
+        }
+        if device(to) {
+            return Some("device dependency in planning or contracts");
+        }
     }
     if starts(from, "server::images") {
         if target.is_some_and(|f| f != "qwen_image") {
@@ -912,6 +920,50 @@ fn family_and_planning_checks_follow_aliases_and_path_overrides() {
         .any(|ok| e.contains(ok))),
         "{bad:#?}"
     );
+}
+
+#[test]
+fn planners_cannot_import_their_own_direct_workers() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+            mod engine {
+                mod gemma4 {
+                    mod direct {
+                        pub use worker::serve_worker;
+                        mod worker { pub fn serve_worker() {} }
+                        struct Layout;
+                        mod plan {
+                            use super::{serve_worker as dispatch, Layout};
+                        }
+                        mod runtime {
+                            use super::serve_worker;
+                        }
+                    }
+                }
+                mod qwen4 {
+                    mod direct {
+                        mod batch_worker { pub fn serve_worker() {} }
+                        mod planner {
+                            use super::batch_worker::serve_worker;
+                        }
+                    }
+                }
+            }
+            "#,
+        )],
+    );
+    let bad = engine_violations(&tree, false);
+    assert_eq!(bad.len(), 2, "{bad:#?}");
+    for expected in [
+        "[engine::gemma4::direct::plan] -> engine::gemma4::direct::worker::serve_worker",
+        "[engine::qwen4::direct::planner] -> engine::qwen4::direct::batch_worker::serve_worker",
+    ] {
+        let expected = format!("{expected}: worker dependency in planning or contracts");
+        assert!(bad.iter().any(|edge| edge.ends_with(&expected)), "{bad:#?}");
+    }
 }
 
 #[test]
