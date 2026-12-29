@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
@@ -56,7 +57,9 @@ pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) ->
                 if path.is_empty() {
                     return Err("--h6 requires an H6 file".into());
                 }
-                o.h6 = Some(PathBuf::from(path));
+                if o.h6.replace(PathBuf::from(path)).is_some() {
+                    return Err("duplicate --h6".into());
+                }
             }
             "--cache-dir" => o.cache_dir = Some(PathBuf::from(next(&mut i, "--cache-dir")?)),
             "--out" => out = Some(PathBuf::from(next(&mut i, "--out")?)),
@@ -75,16 +78,36 @@ pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) ->
     // The options for `--generate` are read before anything starts. A request for help among
     // them is one for the suite, and no row could run with what their parser refuses.
     let handed_on = super::turn::Turn::forwarded_flags(|turn| super::generate::run_generate(&o.extra, turn));
-    if matches!(handed_on.map_err(|e| format!("after --: {e}"))?, super::turn::Forwarded::Help) {
-        return Ok(true);
-    }
+    let extra_flags = match handed_on.map_err(|e| format!("after --: {e}"))? {
+        super::turn::Forwarded::Help => return Ok(true),
+        super::turn::Forwarded::Flags(flags) => flags,
+    };
     if let Some(msg) = retired {
         return Err(msg.into());
+    }
+    if let Some(h6) = &o.h6 {
+        if gaudium::engine::direct_target::FAMILIES
+            .iter()
+            .any(|t| extra_flags.iter().any(|f| f == t.flag))
+        {
+            return Err("after --: select only one Direct backend and H6 file for this checkpoint".into());
+        }
+        let mut combined = vec!["--h6".to_string(), h6.display().to_string()];
+        combined.extend(o.extra.iter().cloned());
+        super::generate::parse_forwarded_flags(&combined)
+            .map_err(|e| format!("after --: {e}"))?;
+    }
+    if extra_flags.iter().any(|f| f == "--model") {
+        return Err("after --: duplicate --model: vision-suite sets --model per row".into());
+    }
+    if o.kernels.is_some() && extra_flags.iter().any(|f| f == "--kernels") {
+        return Err("after --: duplicate --kernels: given both to --vision-suite and after --".into());
     }
     o.suite = suite
         .filter(|path| !path.as_os_str().is_empty())
         .ok_or_else(|| "--vision-suite <suite.json>".to_string())?;
     o.parse_generate_flags = Some(super::generate::parse_forwarded_flags);
+    o.validate_child_command = Some(super::generate::validate_complete_generate_flags);
     turn.begin()?;
     o.out_dir = out.unwrap_or_else(|| {
         std::env::temp_dir().join(format!("gaudium-vision-suite-{}", process::id()))
@@ -209,6 +232,11 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
         }
         i += 1;
     }
+    turn.command()?;
+    direct.check_single()?;
+    if check.is_some() && out.is_some() {
+        return Err("--check measures a table and writes none: leave --out away".into());
+    }
     turn.begin()?;
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
@@ -226,9 +254,6 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
             return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".to_string())
         }
     };
-    if check.is_some() && out.is_some() {
-        return Err("--check measures a table and writes none: leave --out away".into());
-    }
     let out = out.unwrap_or_else(|| default_fp8_dir(&model_dir).join(ACT_TABLE_FILE));
     let q3_direct = selected.target.engine == DirectEngine::Qwen3;
     let source = (q3_direct && check.is_none())
@@ -595,7 +620,7 @@ pub(super) fn run_trim_cache(args: &[String], turn: &mut super::turn::Turn) -> R
             return Ok(true);
         }
         match args[i].as_str() {
-            "--help" | "-h" | "--trim-cache" => {}
+            "--help" | "-h" | "--trim-cache" | "--dry-run" => {}
             flag @ ("--cache-dir" | "--cache-max-gb" | "--cache-keep-days") => {
                 let _ = next_val(&mut i, flag)?;
             }
@@ -734,6 +759,23 @@ pub(super) fn run_make_cert(args: &[String], turn: &mut super::turn::Turn) -> Re
 
 
 pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
+    let mut stdout = std::io::stdout();
+    run_embed_with(
+        args,
+        turn,
+        &mut stdout,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        |cfg, h6| gaudium::engine::qwen3::direct::load(cfg, h6, None, false),
+    )
+}
+
+pub(super) fn run_embed_with(
+    args: &[String],
+    turn: &mut super::turn::Turn,
+    out: &mut impl Write,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    load_direct: impl FnOnce(&Qwen3Config, &Path) -> Result<Box<dyn GenEngine>, String>,
+) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var("GAUDIUM_MODEL")
         .ok()
         .filter(|s| !s.is_empty())
@@ -822,6 +864,16 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
     if let Some(msg) = retired {
         return Err(msg.into());
     }
+    direct.check_single()?;
+    if direct.configured() && mock_engine {
+        return Err("Direct embeddings have no mock engine".into());
+    }
+    if mock_engine && (precision.converts() || fp8_act.is_some() || fp8_cache.is_some()) {
+        return Err("FP8 embedding weights require a Direct load".into());
+    }
+    if precision == WeightPrecision::Lbf16 {
+        return Err("--precision lbf16 is currently only wired for Direct Muse Glimmer (not embeddings)".into());
+    }
     let task = turn.explicit_task();
     if !task {
         turn.begin()?;
@@ -837,16 +889,6 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
         None if mock_engine => PathBuf::new(),
         None => return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".into()),
     };
-
-    if direct.configured() && mock_engine {
-        return Err("Direct embeddings have no mock engine".into());
-    }
-    if mock_engine && (precision.converts() || fp8_act.is_some() || fp8_cache.is_some()) {
-        return Err("FP8 embedding weights require a Direct load".into());
-    }
-    if precision == WeightPrecision::Lbf16 {
-        return Err("--precision lbf16 is currently only wired for Direct Muse Glimmer (not embeddings)".into());
-    }
 
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
     let spec = text.spec()?;
@@ -888,25 +930,27 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
     }
 
     gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = if mock_engine {
+    let engine: Box<dyn GenEngine> = if mock_engine {
         Box::new(gaudium::engine::mock::MockEngine::load(&cfg, 60.0)?)
     } else {
         let selected = selected.ok_or("missing Direct embedding target")?;
         gaudium::engine::option_support::check_direct_load(&cfg, selected.target.load_kind(true, false)?)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        { gaudium::engine::qwen3::direct::load(&cfg, &selected.h6, None, false)? }
+        { load_direct(&cfg, &selected.h6)? }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         { return Err("Direct requires Linux x86-64".into()); }
     };
-    let report = engine.embed_batch(
-        &items,
-        &gaudium::engine::EmbedOpts {
-            pooling,
-            dimensions: None,
-            normalize: true,
-        },
-        None,
-    )?;
+    let report = super::generate::run_loaded_generation(engine, |engine| {
+        engine.embed_batch(
+            &items,
+            &gaudium::engine::EmbedOpts {
+                pooling,
+                dimensions: None,
+                normalize: true,
+            },
+            None,
+        )
+    })?;
     let model_id = model_dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -918,7 +962,8 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
         report.prompt_tokens,
         false,
     );
-    println!("{json}");
+    // TODO(rusty-bends-overhaul): print embedding JSON only after engine drop and clean teardown.
+    writeln!(out, "{json}").map_err(|e| format!("write embeddings: {e}"))?;
     Ok(())
 }
 

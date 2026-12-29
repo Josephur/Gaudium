@@ -436,9 +436,10 @@ pub(super) fn tapped_params(
     // that readout is the model's own distribution: a greedy row with no penalty, bias or grammar
     // (a sampled row's readout is the sampler's tempered, truncated one)
     let mut nll_tap = None;
-    if p.force_tokens.is_some() && can_score_rows(&p) {
+    if let Some(forced) = p.force_tokens.as_ref().map(Vec::len).filter(|_| can_score_rows(&p)) {
         let logprobs = p.logprobs.get_or_insert_with(|| gaudium::logprobs::LogprobTap::new(top));
         if let Some(rows) = rows {
+            rows.begin(forced as u64);
             logprobs.rows = Some(rows.clone());
         }
         nll_tap = Some(logprobs.clone());
@@ -789,6 +790,16 @@ pub(super) enum Forced {
 pub(super) fn check_score_ids(kind: &str, ids: &[i32], vocab: u64) -> Result<(), String> {
     if let Some((pos, &id)) = ids.iter().enumerate().find(|&(_, &id)| id < 0 || id as u64 >= vocab) {
         return Err(format!("--score-rows: {kind} token ID {id} at position {pos} is outside 0..{vocab}"));
+    }
+    Ok(())
+}
+
+/// `--score-rows` with one reference: `max_new` has to reach its end. (Several each run for their own length.)
+// TODO(rusty-bends-overhaul): an admitted single reference has at most `max_new` tokens.
+pub(super) fn check_score_budget(forced: &[i32], max_new: u64) -> Result<(), String> {
+    let need = forced.len() as u64;
+    if max_new < need {
+        return Err(format!("--score-rows: --max-new {max_new} ends inside the reference of {need} tokens: give at least {need}"));
     }
     Ok(())
 }

@@ -19,6 +19,10 @@ pub struct RowPlan {
     pub after_request_index: Option<usize>,
     /// Whether the child backend accepts `--cache-dir`.
     pub supports_cache_dir: bool,
+    /// Parser-verified opt-in fork status for the row's method (computed from real `--generate`
+    /// option flags when available so flag-shaped values like `--system --tree` cannot relax
+    /// exact identity judging). `None` falls back to [`Method::opt_in`].
+    pub opt_in_forks: Option<bool>,
 }
 
 impl Default for RowPlan {
@@ -27,6 +31,7 @@ impl Default for RowPlan {
             compare_k0: true,
             after_request_index: None,
             supports_cache_dir: true,
+            opt_in_forks: None,
         }
     }
 }
@@ -77,10 +82,11 @@ pub fn judge_with_plan(
     let mut wrong = Vec::new();
     let mut drafts = (0u64, 0u64);
     let mut tpl = Vec::new();
+    let opt_in = plan.opt_in_forks.unwrap_or_else(|| method.opt_in());
     let mut check_identity = |label: &str, r: usize, s: usize| {
         let run = rep.runs.get(&(r, s));
         let outcome = classify(run.and_then(|x| x.identity.as_ref()));
-        let ok = vs_identity_ok(outcome, method.opt_in());
+        let ok = vs_identity_ok(outcome, opt_in);
         ident.1 += 1;
         if ok {
             ident.0 += 1;

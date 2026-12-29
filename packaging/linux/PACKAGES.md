@@ -13,7 +13,7 @@ install the Intel Gaudi driver, firmware and SDK from Intel, then build the kern
 | `/usr/lib/systemd/system/gaudium.service` | The server as a system service (installed, not enabled). |
 | `/etc/gaudium/gaudium.env` | The service's settings; an upgrade keeps your changes. |
 | `/var/lib/gaudium/kernels/` | The built kernels (made by `gaudium-build-kernels`, not by the package). |
-| `/var/cache/gaudium/` | Optional scratch directory (for Direct `--weight-patch` views; Direct compiles no Synapse recipes). |
+| `/var/cache/gaudium/` | Add `--cache-dir /var/cache/gaudium` to `GAUDIUM_SERVE_ARGS` to stage `--weight-patch` views and cache Qwen DSpine tables here. |
 | `/var/log/gaudium/` | The SDK runtime's logs of the service (the server logs to the journal). |
 | `/usr/share/doc/gaudium/` | This file, `INSTALL.md`, `BUILD-INFO.txt`, the licence and `docs/` (`docs/reference.md` is the full `--help`). |
 
@@ -51,10 +51,6 @@ clean drainage, and `gaudium --doctor` / startup preflight detects wedged `D`-st
   verify `/sys/class/accel/accel0/device/iommu_group/type` reports `identity`. Without passthrough,
   Gaudi 2 host-resident PMMU page tables (`hl_mmu_hr_init`) can fail or corrupt memory under
   translated `DMA`/`DMA-FQ` domains.
-- **`/dev/infiniband/uverbs*` vs `--no-comm-layer`:** SynapseAI initializes HCCL/IBV during
-  `synDeviceAcquire` by default. Ensure `/dev/infiniband/uverbs*` is present and accessible (and
-  passed into containers), or add `--no-comm-layer` in `/etc/gaudium/gaudium.env` for single-card
-  serving.
 - **Preflight and OS tuning:** run `gaudium --doctor` (or `gaudium --no-comm-layer --doctor`) to
   verify IOMMU passthrough, `/dev/accel/accel*` holders, `uverbs*` permissions, and NIC
   `pcs_link_toggles`. See `/usr/share/doc/gaudium/docs/host-tuning.md` for recommended production

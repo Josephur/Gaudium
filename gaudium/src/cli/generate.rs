@@ -15,8 +15,8 @@ use gaudium::tokenizer::{
 };
 
 use super::options::{
-    can_score_rows, check_direct_options, check_forced, check_note, check_score_ids, use_builtin_chat_form,
-    logprob_line, parse_sampling, parse_switch, print_insight, prompt_params, sampling_label,
+    can_score_rows, check_direct_options, check_forced, check_note, check_score_budget, check_score_ids,
+    use_builtin_chat_form, logprob_line, parse_sampling, parse_switch, print_insight, prompt_params, sampling_label,
     tapped_params, teacher_nll_from_logprobs, teacher_prefix, write_prompt_ids, CliRequest,
     Forced, Text, MAX_PREFIX_SLOTS,
 };
@@ -28,6 +28,14 @@ pub(super) fn parse_forwarded_flags(args: &[String]) -> Result<Vec<String>, Stri
         super::turn::Forwarded::Help => Ok(Vec::new()),
         super::turn::Forwarded::Flags(flags) => Ok(flags),
     }
+}
+
+/// Validate a complete assembled `--generate ...` child command line through the real
+/// `--generate` parser (including whole-line requirements such as `--dfusion-file`,
+/// `--force-tokens-file` for `--score-rows`, and `--spec` for speculative options) without
+/// running global setup or reading any files.
+pub(super) fn validate_complete_generate_flags(args: &[String]) -> Result<Vec<String>, String> {
+    super::turn::Turn::validate_complete(&["--generate"], |turn| run_generate(args, turn))
 }
 
 pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
@@ -155,11 +163,11 @@ pub(super) fn run_generate_with(
     let mut save_prefill = None;
     let mut resume_prefill = None;
     let mut df_args = gaudium::dfusion::Arguments::default();
+    let mut has_dfusion = false;
     let mut generation_flags = Vec::new();
     let mut force_files: Vec<String> = Vec::new();
     let mut score_rows_path: Option<PathBuf> = None;
     let mut retired: Option<&'static str> = None;
-    let mut expected_score_rows = 0u64;
 
     let mut options = super::arguments::Arguments::new(args, turn.explicit_task());
     while let Some((flag, i)) = options.next() {
@@ -167,6 +175,7 @@ pub(super) fn run_generate_with(
             return Ok(());
         }
         if flag.starts_with("--dfusion-") {
+            has_dfusion = true;
             if flag == "--dfusion-file" {
                 generation_flags.push(flag);
             }
@@ -728,14 +737,15 @@ pub(super) fn run_generate_with(
         }
         options.finish_option()?;
     }
-    // A suite's row can supply additional DFusion options. Validate the whole line
-    // when that row runs.
-    let df_options = if turn.part() {
+    // Options that can never succeed in any command or forwarded suite row are refused before
+    // global setup or reading inputs. On a full line, confirm this parser owns the command first
+    // so another command or `--help` is never pre-empted.
+    let part = turn.part();
+    let df_options = if part {
         if let Some(msg) = retired {
             return Err(msg.into());
         }
         df_args.check_part()?;
-        turn.command_with_flags(&generation_flags)?;
         None
     } else {
         turn.command()?;
@@ -744,6 +754,112 @@ pub(super) fn run_generate_with(
         }
         df_args.finish()?
     };
+    direct.check_single()?;
+    if after_ids_file.is_some() && after_prompt.is_some() {
+        return Err("give --after-ids-file or --after-prompt-file, not both".into());
+    }
+    if resume_prefill.is_some() && (save_prefill.is_some() || save_readout.is_some()) {
+        return Err("restore prefill in a separate run from saving or capturing readout".into());
+    }
+    if save_prefill.is_some() && save_readout.is_some() {
+        return Err("saving prefill requires a separate greedy request without a readout capture".into());
+    }
+    // TODO(rusty-bends-overhaul): `--q4-save-readout` admits only one unforced greedy request
+    // with no extra prompts, repeats, after-prompts, scoring, sampling or speculative modes.
+    if save_readout.is_some() {
+        let wrong_plan = if part {
+            direct_plan.as_deref().is_some_and(|p| p != "token")
+        } else {
+            direct_plan.as_deref() != Some("token")
+        };
+        if wrong_plan
+            || params.temperature != 0.0
+            || !matches!(params.max_new, 1..=128)
+            || !samplings.is_empty()
+            || !force_files.is_empty()
+            || score_rows_path.is_some()
+            || !extra_prompt_ids_raw.is_empty()
+            || !extra_prompt_texts.is_empty()
+            || after_ids_file.is_some()
+            || after_prompt.is_some()
+            || repeat != 1
+            || has_dfusion
+            || spec_method.is_some()
+            || draft_model.is_some()
+        {
+            return Err("--q4-save-readout needs --q4-direct-plan token and one unforced greedy request of 1..128 tokens".into());
+        }
+    }
+    // `--g4-direct-check` runs a fixed single-prompt greedy self-check and never enters the
+    // request loop that consumes forced streams, writes `--score-rows`, or runs extra requests.
+    // TODO(rusty-bends-overhaul): `--g4-direct-check` refuses forced, scored, sampled,
+    // speculative, media or multi-request runs before setup or card access.
+    if g4_check {
+        if !extra_prompt_ids_raw.is_empty() || !extra_prompt_texts.is_empty() {
+            return Err("--g4-direct-check runs one prompt".into());
+        }
+        if !force_files.is_empty()
+            || score_rows_path.is_some()
+            || dump_logprobs.is_some()
+            || after_ids_file.is_some()
+            || after_prompt.is_some()
+            || repeat != 1
+            || !samplings.is_empty()
+            || params.temperature != 0.0
+            || compare_k0
+            || sweep_draft_k
+            || width_sweep
+            || spec_method.is_some()
+            || draft_model.is_some()
+            || has_dfusion
+            || !image_args.is_empty()
+            || !audio_args.is_empty()
+        {
+            return Err("--g4-direct-check runs one unforced greedy text prompt without scoring, repeats, drafters or media".into());
+        }
+    }
+    if let Some(method) = spec_method.as_deref() {
+        if !matches!(method, "dfusion" | "dspine" | "dflash2" | "mtp" | "assistant" | "layerskip" | "oracle") {
+            return Err(format!(
+                "unknown --spec method '{method}' (dspine, dfusion, dflash2, mtp, assistant, layerskip, oracle)"
+            ));
+        }
+        if tree_spec.is_some() && !matches!(method, "mtp" | "oracle") {
+            return Err("--tree needs --spec mtp or --spec oracle".into());
+        }
+        if layer_skip_sched.is_some() && method != "layerskip" {
+            return Err("--layer-skip needs --spec layerskip".into());
+        }
+        if method == "dfusion" && draft_model.is_some() {
+            return Err("--spec dfusion requires --dfusion-file and no --draft-model".into());
+        }
+    }
+    if let Some(tree) = tree_spec.as_deref() {
+        gaudium::tree::parse_tree_spec(tree).map_err(|e| e.to_string())?;
+    }
+    if part {
+        if gdn_verify == Some(gaudium::engine::step_opts::GdnVerify::Mme) {
+            generation_flags.push("--gdn-verify=mme");
+        }
+        turn.command_with_flags(&generation_flags)?;
+    }
+    if spec_method.is_none()
+        && (draft_model.is_some()
+            || !draft_k.is_empty()
+            || !oracle_streams.is_empty()
+            || tree_spec.is_some()
+            || draft_vocab > 0
+            || layer_skip_sched.is_some())
+    {
+        return Err(
+            "--draft-model / --draft-k / --oracle-file / --tree / --draft-vocab / --layer-skip need --spec <method>"
+                .into(),
+        );
+    }
+    if score_rows_path.is_some() && force_files.is_empty() {
+        return Err("--score-rows needs --force-tokens-file".into());
+    }
+    turn.stop_if_validating(&generation_flags)?;
     let task = turn.explicit_task();
     if task {
         if model_dir.is_none() {
@@ -784,12 +900,6 @@ pub(super) fn run_generate_with(
         turn.begin()?;
         Some(read_inputs()?)
     };
-    if score_rows_path.is_some() && force_files.is_empty() {
-        return Err("--score-rows needs --force-tokens-file".into());
-    }
-    if after_ids_file.is_some() && after_prompt.is_some() {
-        return Err("give --after-ids-file or --after-prompt-file, not both".into());
-    }
     let model_dir = model_dir.ok_or("missing --model <dir> (or GAUDIUM_MODEL env var)")?;
     let kernels_dir = kernels_dir.ok_or("missing --kernels <dir> (or GAUDIUM_KERNELS env var)")?;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -849,12 +959,7 @@ pub(super) fn run_generate_with(
             mg_dflash2 = draft_model.clone();
         }
     }
-    if save_readout.is_some()
-        && (!q4 || direct_plan.as_deref() != Some("token")
-            || params.temperature != 0.0 || !matches!(params.max_new, 1..=128)
-            || !samplings.is_empty() || generation_flags.iter().any(|&s| matches!(s,
-                "--force-tokens-file" | "--also-prompt-file" | "--also-prompt-ids-file")))
-    {
+    if save_readout.is_some() && !q4 {
         return Err("--q4-save-readout needs --q4-direct-plan token and one unforced greedy request of 1..128 tokens".into());
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1481,6 +1586,9 @@ pub(super) fn run_generate_with(
         })) {
             check_score_ids("forced", ids, spec.vocab)?;
         }
+        if let Some(ids) = &params.force_tokens {
+            check_score_budget(ids, params.max_new)?;
+        }
     }
     if dump_prompt_ids {
         write_prompt_ids(io::stderr().lock(), &all_prompts, after_ids.as_deref())
@@ -1754,9 +1862,7 @@ pub(super) fn run_generate_with(
                     }
                 },
             )?;
-            if score_rows.is_some() && report.stopped_by_cancel {
-                return Err("--score-rows: generation cancelled".into());
-            }
+            check_scored_to_the_end(score_rows.is_some(), report.stopped_by_cancel)?;
 
             let tail = decoder.flush();
             if !tail.is_empty() {
@@ -1810,11 +1916,8 @@ pub(super) fn run_generate_with(
                 }
                 if let Some(f) = &score_rows {
                     // TODO(rusty-bends-overhaul): the file holds one row per requested reference token, in order.
-                    expected_score_rows += forced.len() as u64;
-                    let rows = f.rows.flush().map_err(|e| format!("write --score-rows: {e}"))?;
-                    if rows != expected_score_rows {
-                        return Err(format!("--score-rows: this engine wrote {rows} rows for {expected_score_rows} requested reference tokens"));
-                    }
+                    let rows = f.rows.finish(report.generated_tokens.len() as u64)
+                        .map_err(|e| format!("--score-rows: {e}"))?;
                     eprintln!("[gaudium] --score-rows: {rows} rows");
                 }
                 if report.teacher_nll_count > 0 {
@@ -1993,7 +2096,7 @@ pub(super) fn run_generate_with(
                 engine.release_vision_embeddings();
             }
         }
-        gaudium::vision::cli::run_extra_requests(
+        let cancelled = gaudium::vision::cli::run_extra_requests(
             engine,
             dfusion.as_ref(),
             vision_in.map(|v| v.images.as_slice()),
@@ -2004,6 +2107,7 @@ pub(super) fn run_generate_with(
             after_ids.as_deref(),
             gaudium::signals::term_flag(),
         )?;
+        check_scored_to_the_end(score_rows.is_some(), cancelled)?;
         if let Some(runtime) = &dfusion {
             runtime.finish_cli(engine)?;
             eprintln!("[DFusion] {}", runtime.status());
@@ -2012,15 +2116,22 @@ pub(super) fn run_generate_with(
     })?;
     // TODO(rusty-bends-overhaul): publish complete reference rows only after a clean Direct close.
     if let (Some(staged), Some(path)) = (score_rows, score_rows_path) {
-        if gaudium::signals::term_requested() {
-            return Err("--score-rows: generation cancelled".into());
-        }
+        check_scored_to_the_end(true, gaudium::signals::term_requested())?;
         staged.publish(&path).map_err(|e| format!("--score-rows {}: {e}", path.display()))?;
     }
     Ok(())
 }
 
-fn run_loaded_generation<T>(
+/// A run that writes `--score-rows` and was cancelled, in whichever request, publishes none.
+// TODO(rusty-bends-overhaul): no score file appears once any request of its run was cancelled.
+fn check_scored_to_the_end(scoring: bool, cancelled: bool) -> Result<(), String> {
+    if scoring && cancelled {
+        return Err("--score-rows: generation cancelled".into());
+    }
+    Ok(())
+}
+
+pub(super) fn run_loaded_generation<T>(
     mut engine: Box<dyn GenEngine>,
     generate: impl FnOnce(&mut dyn GenEngine) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -2054,10 +2165,14 @@ fn close_direct_engine(engine: Box<dyn GenEngine>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::run_loaded_generation;
+    use super::{check_scored_to_the_end, run_loaded_generation};
     use gaudium::engine::{GenEngine, GenParams, GenReport};
+    use gaudium::logprobs::{LogprobTap, StagedRows};
     use gaudium::model_spec::ModelSpec;
-    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+    use gaudium::sampler::SampleParams;
+    use gaudium::vision::cli::run_extra_requests;
+    use std::path::Path;
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 
     struct ClosingEngine {
         status: Option<Arc<Mutex<Option<String>>>>,
@@ -2154,5 +2269,142 @@ mod tests {
             run_loaded_generation(Box::new(engine), |_| Ok(())),
             Err("Direct-SCAL teardown status poisoned".into())
         );
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum End { Whole, Cancelled, Signalled, Failed }
+
+    /// What a follow-up got: its prompt, forced tokens, seed and whether it stops at EOS.
+    type Asked = (Vec<i32>, Option<Vec<i32>>, u64, bool);
+
+    /// Records the requests it gets. Request `at` ends as `end` says.
+    struct FollowUps {
+        asked: Arc<Mutex<Vec<Asked>>>,
+        closed: Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
+        at: usize,
+        end: End,
+    }
+
+    impl GenEngine for FollowUps {
+        fn spec(&self) -> &ModelSpec {
+            unreachable!()
+        }
+
+        fn max_ctx(&self) -> u64 {
+            unreachable!()
+        }
+
+        fn hbm_bytes(&self) -> [u64; 5] {
+            unreachable!()
+        }
+
+        fn generate_cancellable(
+            &mut self,
+            prompt: &[i32],
+            p: &GenParams,
+            _: Option<&AtomicBool>,
+            _: &mut dyn FnMut(i32),
+        ) -> Result<GenReport, String> {
+            assert!(p.logprobs.is_none(), "a follow-up is not scored");
+            let mut asked = self.asked.lock().unwrap();
+            let end = if asked.len() == self.at { self.end } else { End::Whole };
+            asked.push((prompt.to_vec(), p.force_tokens.clone(), p.seed, p.stop_on_eos));
+            match end {
+                End::Failed => return Err("follow-up failed".into()),
+                End::Signalled => self.cancel.store(true, Ordering::Relaxed),
+                _ => {}
+            }
+            Ok(GenReport { stopped_by_cancel: end == End::Cancelled, ..GenReport::default() })
+        }
+    }
+
+    impl Drop for FollowUps {
+        fn drop(&mut self) {
+            self.closed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The end of a command whose first request (prompt 1 2) is done: `--repeat` and `--after-ids-file`
+    /// (prompt 9), then the close and the score file. The one place that names the follow-up call.
+    fn follow_up(
+        settings: &[GenParams],
+        (repeat, after): (usize, Option<&[i32]>),
+        (at, end): (usize, End),
+        scores: Option<&Path>,
+    ) -> (Result<(), String>, Vec<Asked>) {
+        let (asked, closed, cancel) = (Arc::default(), Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+        let engine = FollowUps { asked: Arc::clone(&asked), closed: closed.clone(), cancel: cancel.clone(), at, end };
+        let done = run_loaded_generation(Box::new(engine), |engine| {
+            let staged = scores.map(|p| StagedRows::beside(p).unwrap());
+            if let Some(staged) = &staged {
+                let tap = LogprobTap { rows: Some(staged.rows.clone()), ..LogprobTap::new(0) };
+                staged.rows.begin(1);
+                tap.read_row(&[0, 0x3f80], &SampleParams::default().to_dev(2), 1);
+                staged.rows.finish(1)?;
+            }
+            let cancelled = run_extra_requests(engine, None, None, &[], &[1, 2], settings, repeat, after, &cancel)?;
+            check_scored_to_the_end(staged.is_some(), cancelled)?;
+            Ok(staged)
+        })
+        .and_then(|staged| {
+            let Some(staged) = staged else { return Ok(()) };
+            check_scored_to_the_end(true, cancel.load(Ordering::Relaxed))?;
+            staged.publish(scores.unwrap())
+        });
+        assert!(closed.load(Ordering::Relaxed), "the engine closes however the follow-ups end");
+        let asked = asked.lock().unwrap().clone();
+        (done, asked)
+    }
+
+    fn setting(force: Option<&[i32]>, seed: u64) -> GenParams {
+        GenParams { force_tokens: force.map(<[i32]>::to_vec), seed, stop_on_eos: true, ..GenParams::default() }
+    }
+
+    #[test]
+    fn follow_ups_of_a_forced_or_a_free_request_generate_freely() {
+        let (repeated, after) = (vec![1, 2], vec![9]);
+        for force in [Some(&[7, 6][..]), Some(&[]), None] {
+            let settings = [setting(force, 5), setting(force, 8)];
+            let (done, asked) = follow_up(&settings, (3, Some(&[9])), (0, End::Whole), None);
+            assert_eq!(done, Ok(()));
+            // the first setting for the repeats, every setting for the request after them
+            assert_eq!(asked, [
+                (repeated.clone(), None, 5, true),
+                (repeated.clone(), None, 5, true),
+                (after.clone(), None, 5, true),
+                (after.clone(), None, 8, true),
+            ], "{force:?}");
+            assert_eq!(settings[0].force_tokens.as_deref(), force, "the first request keeps its reference");
+        }
+        assert_eq!(follow_up(&[setting(Some(&[7]), 5)], (1, None), (0, End::Whole), None), (Ok(()), vec![]));
+    }
+
+    #[test]
+    fn a_follow_up_that_is_cancelled_or_fails_ends_the_run_without_a_score_file() {
+        let dir = std::env::temp_dir().join(format!("gaudium-follow-ups-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let scores = dir.join("rows.bin");
+        let files = || std::fs::read_dir(&dir).unwrap().count();
+        let settings = [setting(Some(&[1]), 5), setting(Some(&[1]), 8)];
+        // two repeats, then one request per setting: each of the four ends the run in turn
+        let all = (3, Some(&[9][..]));
+        for at in 0..4 {
+            for (end, why) in [
+                (End::Cancelled, "--score-rows: generation cancelled"),
+                (End::Signalled, "--score-rows: generation cancelled"),
+                (End::Failed, "follow-up failed"),
+            ] {
+                let (done, asked) = follow_up(&settings, all, (at, end), Some(&scores));
+                assert_eq!((done, asked.len(), files()), (Err(why.into()), at + 1, 0), "{end:?} at {at}");
+                // without a score file a cancelled run ends early and well, as it does in the first request
+                let (done, asked) = follow_up(&settings, all, (at, end), None);
+                assert_eq!((done.is_ok(), asked.len()), (end != End::Failed, at + 1), "{end:?} at {at}");
+            }
+        }
+        let (done, asked) = follow_up(&settings, all, (0, End::Whole), Some(&scores));
+        assert_eq!((done, asked.len(), files()), (Ok(()), 4, 1));
+        assert_eq!(std::fs::read(&scores).unwrap(), [0, 0, 0x80, 0x3f], "the forced row alone");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

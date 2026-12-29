@@ -279,6 +279,11 @@ fn help_does_not_wait_for_standard_input() {
         &["--vision-suite", "/dev/stdin", "--", "--sampling", "oops"],
         &["--vision-suite", "/dev/stdin", "--", "--sampling", "oops", "--help"],
         &["--vision-suite", "/dev/stdin", "--", "--sampling", "0.7:x", "-h"],
+        // and incompatible forwarded options fail before reading the suite
+        &["--vision-suite", "/dev/stdin", "--", "--after-ids-file", "a", "--after-prompt-file", "b"],
+        &["--vision-suite", "/dev/stdin", "--", "--h6", "a", "--q3-direct", "b"],
+        &["--vision-suite", "/dev/stdin", "--", "--q4-save-readout", "out", "--q4-direct-plan", "token", "--prompt-ids", "17", "--prompt-ids-file", "second.ids"],
+        &["--vision-suite", "/dev/stdin", "--", "--g4-direct-check", "--force-tokens-file", "a", "--score-rows", "b"],
         // and so does a second suite
         &["--vision-suite", "absent", "--vision-suite", "/dev/stdin"],
         &["--vision-suite", "/dev/stdin", "--vision-suite", "/dev/stdin", "--help"],
@@ -322,6 +327,15 @@ fn help_among_the_options_a_suite_hands_on_is_help_and_their_values_are_not() {
         (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-rank", "65"], "DFusion requires 1 <= rank <= max-rank"),
         (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-max-rank", "16", "--dfusion-rank", "48"], "DFusion requires 1 <= rank <= max-rank"),
         (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-prompts", "same", "--dfusion-eval", "same"], "distinct training and evaluation files"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--after-ids-file", "a", "--after-prompt-file", "b"], "give --after-ids-file or --after-prompt-file, not both"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--h6", "a", "--q3-direct", "b"], "select only one Direct backend"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--build-cache", "--h6", "a"], "--build-cache has been retired"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--build-cache-chunks", "1"], "--build-cache-chunks has been retired"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--q4-save-prefill", "a", "--q4-resume-prefill", "b"], "restore prefill in a separate run"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--q4-save-readout", "out", "--q4-direct-plan", "token", "--prompt-ids", "17", "--prompt-ids-file", "second.ids"], "--q4-save-readout needs --q4-direct-plan token and one unforced greedy request"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--g4-direct-check", "--force-tokens-file", "a", "--score-rows", "b"], "--g4-direct-check runs one unforced greedy text prompt"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--spec", "bogus"], "unknown --spec method 'bogus'"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--spec", "dflash2", "--tree", "4:1-2@2"], "--tree needs --spec mtp or --spec oracle"),
     ] {
         let result = output(args);
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -346,6 +360,8 @@ fn help_among_the_options_a_suite_hands_on_is_help_and_their_values_are_not() {
         &["--vision-suite", "absent", "--", "--dfusion-file", "absent", "--dfusion-rank", "4"],
         &["--vision-suite", "absent", "--", "--dfusion-file", "absent", "--dfusion-max-rank", "64", "--dfusion-rank", "48"],
         &["--vision-suite", "absent", "--", "--dfusion-file", "--help"],
+        &["--vision-suite", "absent", "--", "--h6", "a"],
+        &["--vision-suite", "absent", "--", "--tree", "4:1-2@2"],
     ] {
         let result = output(args);
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -791,6 +807,84 @@ fn task_preflight_refuses_invalid_settings_before_global_setup() {
 }
 
 #[test]
+fn unsupported_request_combinations_are_refused_before_global_setup() {
+    let work = Checkpoint::empty("unsupported-combos");
+    let placement = work.0.join("placement");
+    let readout = work.0.join("readout.bin");
+    let scores = work.0.join("scores.bin");
+    let placement_s = placement.to_str().unwrap();
+    let readout_s = readout.to_str().unwrap();
+    let scores_s = scores.to_str().unwrap();
+    let common = ["--model", "absent", "--kernels", "absent"];
+
+    for mode in ["run", "--generate"] {
+        for (extra, expected) in [
+            (
+                &["--q4-save-readout", readout_s, "--q4-direct-plan", "token", "--prompt-ids", "17", "--prompt-ids-file", "second.ids"][..],
+                "--q4-save-readout needs --q4-direct-plan token and one unforced greedy request",
+            ),
+            (
+                &["--q4-direct", "absent", "--q4-save-readout", readout_s, "--q4-direct-plan", "token", "--prompt-ids", "17", "--prompt-ids-file", "second.ids"],
+                "--q4-save-readout needs --q4-direct-plan token and one unforced greedy request",
+            ),
+            (
+                &["--q4-save-readout", readout_s, "--q4-direct-plan", "token", "--prompt-ids-file", "first.ids", "--prompt-ids-file", "second.ids"],
+                "--q4-save-readout needs --q4-direct-plan token and one unforced greedy request",
+            ),
+            (
+                &["--q4-save-readout", readout_s, "--q4-direct-plan", "token", "--prompt-ids", "17", "--repeat", "2"],
+                "--q4-save-readout needs --q4-direct-plan token and one unforced greedy request",
+            ),
+            (
+                &["--q4-save-readout", readout_s, "--q4-direct-plan", "token", "--prompt-ids", "17", "--after-ids-file", "second.ids"],
+                "--q4-save-readout needs --q4-direct-plan token and one unforced greedy request",
+            ),
+            (
+                &["--g4-direct-check", "--force-tokens-file", "absent", "--score-rows", scores_s],
+                "--g4-direct-check runs one unforced greedy text prompt",
+            ),
+            (
+                &["--g4-direct", "absent", "--g4-direct-check", "--force-tokens-file", "absent", "--score-rows", scores_s],
+                "--g4-direct-check runs one unforced greedy text prompt",
+            ),
+            (
+                &["--g4-direct-check", "--force-tokens-file", "absent"],
+                "--g4-direct-check runs one unforced greedy text prompt",
+            ),
+            (
+                &["--g4-direct-check", "--prompt-ids", "17", "--prompt-ids-file", "second.ids"],
+                "--g4-direct-check runs one prompt",
+            ),
+            (
+                &["--after-ids-file", "a", "--after-prompt-file", "b"],
+                "give --after-ids-file or --after-prompt-file, not both",
+            ),
+            (
+                &["--score-rows", scores_s],
+                "--score-rows needs --force-tokens-file",
+            ),
+            (
+                &["--build-cache-chunks", "1"],
+                "--build-cache-chunks has been retired",
+            ),
+            (
+                &["--h6", "a", "--q3-direct", "b"],
+                "select only one Direct backend",
+            ),
+            (
+                &["--build-cache", "--h6", "a"],
+                "--build-cache has been retired",
+            ),
+        ] {
+            let args = [&["--check-placement", placement_s, mode][..], &common[..], extra].concat();
+            assert_refused(&args, expected);
+            assert!(!placement.exists(), "{args:?} applied global setup");
+            assert!(!readout.exists() && !scores.exists(), "{args:?} created output file");
+        }
+    }
+}
+
+#[test]
 fn inline_prompt_ids_can_be_followed_by_a_file_request() {
     let model = Checkpoint::qwen3("inline-ids");
     assert_refused(
@@ -1174,5 +1268,42 @@ fn assert_mock_models(model: &Checkpoint, mut cmd: Command, expected: &[(&str, u
             entry.get("context_length").and_then(|v| v.as_u64()),
             Some(ctx)
         );
+    }
+}
+
+#[test]
+fn vision_suite_refuses_incomplete_assembled_rows_before_creating_out_dir() {
+    let suite = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vision_suite/suite.json");
+    let work = Checkpoint::empty("vision-incomplete-rows");
+    let out = work.0.join("out");
+    let out_s = out.to_str().unwrap();
+    let suite_s = suite.to_str().unwrap();
+
+    for (forwarded, expected) in [
+        (&["--score-rows", "rows.bin"][..], "--score-rows needs --force-tokens-file"),
+        (&["--dfusion-rank", "4"][..], "DFusion options require --dfusion-file"),
+        (&["--tree", "4:1-2@2"][..], "need --spec <method>"),
+    ] {
+        let mut args = vec![
+            "--vision-suite",
+            suite_s,
+            "--models",
+            "/models",
+            "--kernels",
+            "/k",
+            "--h6",
+            "/h6/coeffs.bin",
+            "--only",
+            "qwen4-35b-a3b-bf16/k0",
+            "--out",
+            out_s,
+            "--",
+        ];
+        args.extend_from_slice(forwarded);
+        let result = output(&args);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("VISION SUITE FAIL") && stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(!out.exists(), "{args:?} created --out before rejecting incomplete row");
     }
 }

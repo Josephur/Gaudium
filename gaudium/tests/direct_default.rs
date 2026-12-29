@@ -229,6 +229,8 @@ fn retired_recipe_modes_and_controls_fail_explicitly_without_falling_back() {
         (&["--embed", "--build-cache"][..], "--build-cache has been retired"),
         (&["--vision-suite", "missing.json", "--build-cache"][..], "--build-cache has been retired"),
         (&["--trim-cache", "--cache-max-gb", "10"][..], "--trim-cache has been retired"),
+        (&["--trim-cache", "--dry-run"][..], "--trim-cache has been retired"),
+        (&["--cache-dir", placement_str, "--trim-cache", "--dry-run", "--cache-max-gb", "10"][..], "--trim-cache has been retired"),
         (&["--check-placement", placement_str, "--generate"][..], "--check-placement has been retired"),
         (&["--mme-buckets-v2", "--generate"][..], "--mme-buckets-v2 has been retired"),
     ] {
@@ -363,6 +365,47 @@ fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_tap
             && !missing_suite.contains("unsupported"),
         "{missing_suite}"
     );
+    // Duplicate/conflicting Direct selectors or suite options across `--vision-suite` and `--`
+    // must fail before opening the suite or creating `--out`, while preserving `--help`.
+    let no_out = c.0.join("vision-must-not-exist");
+    let no_out_str = no_out.to_str().unwrap();
+    for (args, expected) in [
+        (
+            &["--vision-suite", "missing.json", "--h6", "a.bin", "--h6", "b.bin", "--out", no_out_str][..],
+            "duplicate --h6",
+        ),
+        (
+            &["--vision-suite", "missing.json", "--h6", "a.bin", "--out", no_out_str, "--", "--h6", "b.bin"][..],
+            "duplicate --h6",
+        ),
+        (
+            &["--vision-suite", "missing.json", "--h6", "a.bin", "--out", no_out_str, "--", "--q4-direct", "b.bin"][..],
+            "only one Direct backend",
+        ),
+        (
+            &["--vision-suite", "missing.json", "--kernels", "a", "--out", no_out_str, "--", "--kernels", "b"][..],
+            "duplicate --kernels",
+        ),
+        (
+            &["--vision-suite", "missing.json", "--out", no_out_str, "--", "--sampling", "0.7:bad"][..],
+            "invalid --sampling '0.7:bad'",
+        ),
+    ] {
+        let err = c.reject(args, &[]);
+        assert!(err.contains(expected), "{args:?}: {err}");
+        assert!(!no_out.exists(), "{args:?} created {no_out_str}");
+    }
+    for help_args in [
+        &["--vision-suite", "missing.json", "--h6", "a.bin", "--", "--h6", "b.bin", "--help"][..],
+        &["--trim-cache", "--dry-run", "--help"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .args(help_args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{help_args:?}: {out:?}");
+        assert!(!out.stdout.is_empty(), "{help_args:?} printed no usage");
+    }
 }
 
 #[test]
@@ -374,7 +417,6 @@ fn supported_direct_cache_dir_and_no_cache_flags_remain_accepted() {
     for args in [
         &["--generate", "--h6", h6, "--cache-dir", dir, "--no-cache", "--prompt", "hi"][..],
         &["--embed", "hi", "--h6", h6, "--cache-dir", dir, "--no-cache"][..],
-        &["--serve", "--h6", h6, "--cache-dir", dir, "--no-cache"][..],
     ] {
         let msg = c.reject(args, &[]);
         assert!(
@@ -382,6 +424,14 @@ fn supported_direct_cache_dir_and_no_cache_flags_remain_accepted() {
             "{args:?}: {msg}"
         );
     }
+    // The packaged service passes the H6 path in the environment. Both cache
+    // options must reach the same Direct deployment check as a plain startup.
+    let env = &[("GAUDIUM_H6", h6)];
+    let mut args = vec!["--serve", "--model", dir, "--max-ctx", "32768"];
+    let plain = c.reject(&args, env);
+    assert!(plain.contains("needs an H6 file"), "{plain}");
+    args.extend(["--cache-dir", dir, "--no-cache"]);
+    assert_eq!(c.reject(&args, env), plain);
 }
 
 #[test]
@@ -485,6 +535,7 @@ fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_
         only: Vec::new(),
         extra: Vec::new(),
         parse_generate_flags: None,
+        validate_child_command: None,
     };
 
     let mut runnable = 0usize;
@@ -607,6 +658,55 @@ fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_
         child_stderr.contains("tokenizer"),
         "Qwen4 K=0 child should pass CLI admission and fail only at missing tokenizer:\n{child_stderr}"
     );
+
+    // Manifest-sourced malformed `samplings` and duplicate `--h6` must fail before creating `--out`
+    // or spawning any child.
+    let suite_raw = std::fs::read_to_string(&suite_path).unwrap();
+    let bad_sampling_path = root.join("bad-sampling.json");
+    std::fs::write(
+        &bad_sampling_path,
+        suite_raw.replace("\"0.7:20:0.95:0:7\"", "\"0.7:bad\""),
+    )
+    .unwrap();
+    let bad_h6_path = root.join("bad-h6.json");
+    std::fs::write(
+        &bad_h6_path,
+        suite_raw.replace("\"--max-new\", \"48\"", "\"--max-new\", \"48\", \"--h6\", \"/manifest/h6.bin\""),
+    )
+    .unwrap();
+    for img in ["shapes.png", "number.png", "number-960.png"] {
+        std::fs::copy(suite_path.parent().unwrap().join(img), root.join(img)).unwrap();
+    }
+    for (manifest, expected) in [
+        (&bad_sampling_path, "invalid --sampling '0.7:bad'"),
+        (&bad_h6_path, "duplicate --h6"),
+    ] {
+        let must_not_create = root.join("manifest-must-not-create");
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .args([
+                "--vision-suite",
+                manifest.to_str().unwrap(),
+                "--only",
+                "qwen4-35b-a3b-bf16/k0",
+                "--models",
+                models_dir.to_str().unwrap(),
+                "--kernels",
+                root.join("missing-kernels").to_str().unwrap(),
+                "--h6",
+                missing_h6.to_str().unwrap(),
+                "--out",
+                must_not_create.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(expected), "{manifest:?}: {stderr}");
+        assert!(
+            !must_not_create.exists(),
+            "{manifest:?} must not create --out on invalid manifest options"
+        );
+    }
 
     std::fs::remove_dir_all(&root).unwrap();
 }
