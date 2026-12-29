@@ -487,11 +487,14 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
     let mut fixed = cfg.clone();
     (fixed.dfusion, fixed.draft_k) = (None, vec![7, 15]);
     let refused = crate::server::context::check_draft_k(&fixed).unwrap_err();
-    let of = |cfg: &mut ServerConfig, d: &str| cfg.per_model.iter_mut().find(|(k, _)| k == id).unwrap().1.draft_model = Some(d.into());
-    of(&mut fixed, "off");
-    assert_eq!(crate::server::context::check_draft_k(&fixed), Err(refused.clone()));
-    of(&mut fixed, "a-dspine");
-    assert_eq!(crate::server::context::check_draft_k(&fixed), Ok(()));
+    // (another model that drafts with them keeps the change; `off` names no drafter)
+    fixed.models.push(ModelSpecEntry { id: "plain".into(), dir: base.clone() });
+    for (drafter, kept) in [("off", Err(refused.clone())), ("a-dspine", Ok(()))] {
+        let own = ModelRunOptions { draft_model: Some(drafter.into()), ..Default::default() };
+        fixed.per_model.retain(|(k, _)| k != "plain");
+        fixed.per_model.push(("plain".into(), own));
+        assert_eq!(crate::server::context::check_draft_k(&fixed), kept, "{drafter}");
+    }
     assert!(refused.contains("--draft-k") && refused.contains("no other model drafts with it"), "{refused}");
 
     // the screen lists it with the formats to load instead, and it fits them
