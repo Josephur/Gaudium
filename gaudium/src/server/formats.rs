@@ -35,7 +35,7 @@ pub(super) struct Choice {
 pub(crate) struct Started {
     precision: Option<crate::engine::fp8_graph::WeightPrecision>,
     kv: (Option<crate::verified::KvDtype>, Option<bool>, Option<PathBuf>),
-    drafter: (Option<PathBuf>, bool, Option<bool>),
+    drafter: (Option<PathBuf>, bool, Option<bool>, Option<PathBuf>),
     fp8: (Option<PathBuf>, Option<PathBuf>),
 }
 
@@ -44,7 +44,7 @@ impl Started {
         Self {
             precision: o.precision,
             kv: (o.kv_dtype, o.kv_fp8_values, o.kv_scales.clone()),
-            drafter: (o.draft_model.clone(), o.own_mtp, o.draft_fp8),
+            drafter: (o.draft_model.clone(), o.own_mtp, o.draft_fp8, o.draft_beside.clone()),
             fp8: (o.fp8_act.clone(), o.fp8_cache.clone()),
         }
     }
@@ -52,7 +52,7 @@ impl Started {
     fn restore(self, o: &mut ModelRunOptions) {
         o.precision = self.precision;
         (o.kv_dtype, o.kv_fp8_values, o.kv_scales) = self.kv;
-        (o.draft_model, o.own_mtp, o.draft_fp8) = self.drafter;
+        (o.draft_model, o.own_mtp, o.draft_fp8, o.draft_beside) = self.drafter;
         (o.fp8_act, o.fp8_cache) = self.fp8;
     }
 }
@@ -194,11 +194,18 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
         return Err("This model runs on the old engine.".into());
     }
     let mut cfg = started(cfg, id);
-    // (a start that its family's check alone does not take may still be one its plan takes; if neither
-    // loads, apply `choice` in full rather than blocking a supported explicit choice on an unusable default)
+    // (a start that its family's check alone does not take may still be one its plan takes; if
+    // the default is unusable for a missing scale table or neither loads, apply `choice` in full
+    // rather than probing the unusable default or blocking a supported explicit choice)
     let from = judged(&cfg, id)
         .map(|(c, _)| c)
-        .or_else(|_| loaded_as(&cfg, id, None).map(|a| a.choice).map_err(Refusal::text))
+        .or_else(|e| {
+            if missing_scale_table(&e) {
+                Err(e)
+            } else {
+                loaded_as(&cfg, id, None).map(|a| a.choice).map_err(Refusal::text)
+            }
+        })
         .ok();
     if from.as_ref() == Some(choice) {
         return Ok(cfg);
@@ -232,7 +239,24 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
             o.kv_scales = None;
         }
     }
-    if from.as_ref().is_none_or(|f| f.drafter != choice.drafter) {
+    let start_drafter = if o.own_mtp {
+        Drafter::Own
+    } else if let Some(path) = o.draft_model.as_ref().filter(|p| p.as_os_str() != "off") {
+        Drafter::File(path.clone())
+    } else {
+        Drafter::None
+    };
+    let same_drafter = {
+        let base = from.as_ref().map_or(&start_drafter, |f| &f.drafter);
+        *base == choice.drafter
+            || match (base, &choice.drafter) {
+                (Drafter::File(a), Drafter::File(b)) => {
+                    a.canonicalize().ok().is_some_and(|ca| b.canonicalize().ok() == Some(ca))
+                }
+                _ => false,
+            }
+    };
+    if !same_drafter {
         (o.draft_model, o.own_mtp) = match &choice.drafter {
             Drafter::None => (None, false),
             Drafter::Own => (None, true),
@@ -241,6 +265,9 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
         o.draft_fp8 = None;
         // (the second drafter was asked for beside the first one)
         o.draft_beside = None;
+    } else if from.is_none() && choice.drafter == Drafter::None {
+        o.draft_model = None;
+        o.own_mtp = false;
     }
     let mut probe = cfg.clone();
     let probe_own = options_of(&mut probe, id);
@@ -313,20 +340,41 @@ fn loaded_as(cfg: &ServerConfig, id: &str, capacity: Option<u64>) -> Result<Admi
     })
 }
 
+fn same_choice(got: &Choice, kind: Option<Kind>, choice: &Choice) -> Result<(), Refusal> {
+    if *got == *choice {
+        Ok(())
+    } else {
+        Err(Refusal::Other(format!("The engine would load {} instead.", label(got, kind))))
+    }
+}
+
+/// Fast format check on `next` (already produced by [`with`]) that requires no card probe.
+fn check_judged_refusal(next: &ServerConfig, id: &str, choice: &Choice) -> Result<(), Refusal> {
+    match judged(next, id) {
+        Ok((got, kind)) => same_choice(&got, kind, choice),
+        Err(e) if missing_scale_table(&e) => Err(Refusal::Other(e)),
+        Err(_) => Ok(()),
+    }
+}
+
+/// [`check_judged_refusal`] formatted in the owner's words, for callers that reject invalid choices
+/// before probing card capacity.
+pub(super) fn check_judged(next: &ServerConfig, id: &str, choice: &Choice) -> Result<(), String> {
+    check_judged_refusal(next, id, choice).map_err(|e| plain(e.text()))
+}
+
+fn admit_loaded(next: &ServerConfig, id: &str, choice: &Choice, capacity: Option<u64>) -> Result<Admitted, Refusal> {
+    let got = loaded_as(next, id, capacity)?;
+    same_choice(&got.choice, got.kind, choice)?;
+    Ok(got)
+}
+
 /// [`loaded_as`] with `choice`, which must be what the load runs in every part, including drafter format.
 // TODO(rusty-bends-overhaul): an admitted choice matches the resolved load in every part, never silently rewriting drafter format.
 pub(super) fn admit(cfg: &ServerConfig, id: &str, choice: &Choice, capacity: Option<u64>) -> Result<Admitted, Refusal> {
     let next = with(cfg, id, choice).map_err(Refusal::Other)?;
-    let same = |got: &Choice, kind: Option<Kind>| {
-        if *got == *choice { Ok(()) } else { Err(Refusal::Other(format!("The engine would load {} instead.", label(got, kind)))) }
-    };
-    // (what the check of the formats answers by itself needs no plan)
-    if let Ok((got, kind)) = judged(&next, id) {
-        same(&got, kind)?;
-    }
-    let got = loaded_as(&next, id, capacity)?;
-    same(&got.choice, got.kind)?;
-    Ok(got)
+    check_judged_refusal(&next, id, choice)?;
+    admit_loaded(&next, id, choice, capacity)
 }
 
 /// The formats model `id` runs with the options of `cfg`, whatever they need of the card.
@@ -511,7 +559,9 @@ struct Screen<'a> {
     choice: Choice,
     /// The context asked for, over all slots (`None`: the one the model is set to).
     ctx: Option<u64>,
-    capacity: Option<u64>,
+    /// Per-alias resolved stated card DRAM capacity (bytes), keyed by alias id for `self.id` and
+    /// every redirected sibling alias in `self.names`.
+    capacities: HashMap<String, Result<Option<u64>, String>>,
     drafters: Vec<Drafter>,
     /// The served models of this checkpoint, this one first: what each runs, and the weights it was started with.
     names: Vec<(String, Option<Choice>, Option<Weights>)>,
@@ -580,7 +630,14 @@ impl Screen<'_> {
             Some(n) => context::with(self.base, id, n).map_err(Refusal::Other)?.0,
             None => self.base.clone(),
         };
-        crate::engine::quietly(|| admit(&base, id, c, self.capacity))
+        // Resolve against the target alias's own card capacity (never the requesting screen's
+        // alias when `entry_of` redirects to another served alias), failing closed if broken.
+        let capacity = match self.capacities.get(id) {
+            Some(Ok(cap)) => *cap,
+            Some(Err(why)) => return Err(Refusal::Other(format!("Direct alias {id}: {why}"))),
+            None => return Err(Refusal::Other(format!("Direct alias {id}: card capacity was not resolved"))),
+        };
+        crate::engine::quietly(|| admit(&base, id, c, capacity))
     }
 
     /// Tries the choices in turn: the first one a start would take, or why the first of them is not.
@@ -738,23 +795,62 @@ impl Screen<'_> {
 
 /// `make` of every item, side by side: each asks the checks of a start.
 pub(super) fn each<T: Sync, R: Send>(items: &[T], make: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let sel = direct::selection_snapshot();
+    #[cfg(test)]
+    let test_probes = crate::engine::direct_hbm::snapshot_test_probes();
     std::thread::scope(|scope| {
-        let all: Vec<_> = items.iter().map(|item| scope.spawn({ let make = &make; move || make(item) })).collect();
+        let all: Vec<_> = items
+            .iter()
+            .map(|item| {
+                let sel = &sel;
+                #[cfg(test)]
+                let probes = test_probes.clone();
+                scope.spawn({
+                    let make = &make;
+                    move || {
+                        let _sel = sel.as_ref().map(direct::scope_selection);
+                        #[cfg(test)]
+                        if let Some(fixture) = probes {
+                            return crate::engine::direct_hbm::with_test_probes(fixture, || make(item));
+                        }
+                        make(item)
+                    }
+                })
+            })
+            .collect();
         all.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
     })
 }
 
+fn missing_scale_table(why: &str) -> bool {
+    why.contains("activation-scale table") || why.contains("activation scale table")
+}
+
 /// The refusal of a load in the owner's words where it is only a missing file.
 fn plain(why: String) -> String {
-    if why.contains("activation-scale table") || why.contains("activation scale table") {
+    if missing_scale_table(&why) {
         return "FP8 needs a table of scales made for this model, and it is not on this machine.".into();
     }
     why
 }
 
 /// The choices of model `id` for the model screen. `v`: the choice and the context the screen has now, both
-/// optional.
-pub(super) fn describe(base: &ServerConfig, id: &str, v: &JsonValue, capacity: Option<u64>, roots: &[PathBuf]) -> Result<String, String> {
+/// optional. Resolves physical card capacity per alias (including any sibling alias that a choice redirects to).
+pub(super) fn describe(base: &ServerConfig, id: &str, v: &JsonValue, roots: &[PathBuf]) -> Result<String, String> {
+    describe_with_capacity(base, id, v, &context::capacity_for, roots)
+}
+
+/// [`describe`] with an injectable per-alias capacity resolver (`cap_of`).
+// TODO(rusty-bends-overhaul): every alias evaluated by the screen (both `id` and any redirected
+// sibling alias in `names`) is checked against its own resolved card capacity, failing closed on
+// missing or unreadable cards without falling back to another alias's capacity.
+pub(super) fn describe_with_capacity(
+    base: &ServerConfig,
+    id: &str,
+    v: &JsonValue,
+    cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
+    roots: &[PathBuf],
+) -> Result<String, String> {
     let id = &base.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.id;
     if direct::family_of(id).is_none() {
         return Err("This entry runs on the old engine. Its formats are fixed when the server starts.".into());
@@ -763,13 +859,23 @@ pub(super) fn describe(base: &ServerConfig, id: &str, v: &JsonValue, capacity: O
     let set = crate::engine::quietly(|| loaded_as(base, id, None)).map_err(Refusal::text)?;
     let drafters = drafters(base, id, &folders(base, id, roots));
     let asked = v.get("formats").filter(|f| !matches!(f, JsonValue::Null)).map(|f| offered(parse(f)?, &drafters)).transpose()?;
+    let names = names(base, id);
+    let capacities: HashMap<String, Result<Option<u64>, String>> = names
+        .iter()
+        .map(|(alias, _, _)| (alias.clone(), cap_of(base, alias)))
+        .collect();
+    let own_capacity = capacities
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| cap_of(base, id))
+        .map_err(|e| format!("Direct alias {id}: {e}"))?;
     let screen = Screen {
         base, id, shape, own_mtp: match &spec.nemochonk {
             Some(nc) => nc.mtp.is_some(),
             None => shape.family == ModelFamily::Inkling2 || has_mtp_head(&dir_of(base, id)?, shape.family),
         },
         choice: asked.unwrap_or_else(|| set.choice.clone()),
-        ctx: v.get("context").and_then(JsonValue::as_u64), capacity, drafters, names: names(base, id), asked: Default::default(),
+        ctx: v.get("context").and_then(JsonValue::as_u64), capacities, drafters, names, asked: Default::default(),
     };
     let parts = each(&PARTS, |(part, key, label)| {
         let now = match part {
@@ -795,7 +901,7 @@ pub(super) fn describe(base: &ServerConfig, id: &str, v: &JsonValue, capacity: O
     Ok(format!(
         r#"{{"id":{},"formats":{},"set":{},"changed":{},"label":{},"limit":{},"plan":{plan},"untested":{},"parts":[{}]}}"#,
         jq(id), json_of(&screen.choice), json_of(&set.choice), changed(base, id), jq(&label(&screen.choice, kind)),
-        capacity.map_or("null".into(), |n| crate::engine::direct_hbm::limit_of(n).to_string()),
+        own_capacity.map_or("null".into(), |n| crate::engine::direct_hbm::limit_of(n).to_string()),
         untested.map_or("null".into(), jq), parts.join(",")
     ))
 }
@@ -872,23 +978,37 @@ pub(super) fn asked(cfg: &ServerConfig, id: &str, v: &JsonValue, roots: &[PathBu
 /// The registry's line for `choice` ([`asked`]) of model `id`, after the checks of a start: at `cfg`, which has the
 /// context it is loaded with. `None`: the start's own formats, which need no line. With it the configuration.
 pub(super) fn record(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<(Option<String>, ServerConfig), String> {
-    record_with_capacity(cfg, id, choice, context::capacity_for(cfg, id))
+    record_with_capacity(cfg, id, choice, &context::capacity_for)
 }
 
-/// [`record`] with a pre-probed card HBM result so wrong options are reported before an
-/// ambiguous multi-card control-node error, while valid plans still fail closed on it.
-pub(super) fn record_with_capacity(
+/// [`record`] with a capacity prober invoked on the effective configuration (`with(cfg, id, choice)`)
+/// after fast format checks, so wrong options and unusable defaults never trigger a card probe before
+/// effective selection.
+fn record_with_capacity(
     cfg: &ServerConfig,
     id: &str,
     choice: &Choice,
-    cap: Result<Option<u64>, String>,
+    cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
 ) -> Result<(Option<String>, ServerConfig), String> {
-    admit(cfg, id, choice, cap.clone().ok().flatten()).map_err(|e| plain(e.text()))?;
+    let chosen = with(cfg, id, choice)?;
+    check_judged(&chosen, id, choice)?;
+    let cap = cap_of(&chosen, id);
+    let line = record_chosen(&chosen, id, choice, cap.clone().ok().flatten())?;
     // (a wrong option is told first: it needs no card)
     cap?;
-    let next = with(cfg, id, choice)?;
-    let line = changed(&next, id).then(|| format!(r#"{{"formats":{},"id":{}}}"#, json_of(choice), jq(id)));
-    Ok((line, next))
+    Ok((line, chosen))
+}
+
+/// Runs the full load admission and produces the persisted registry line for `chosen` (already
+/// produced by [`with`] and passed [`check_judged`]).
+pub(super) fn record_chosen(
+    chosen: &ServerConfig,
+    id: &str,
+    choice: &Choice,
+    capacity: Option<u64>,
+) -> Result<Option<String>, String> {
+    admit_loaded(chosen, id, choice, capacity).map_err(|e| plain(e.text()))?;
+    Ok(changed(chosen, id).then(|| format!(r#"{{"formats":{},"id":{}}}"#, json_of(choice), jq(id))))
 }
 
 /// Applies a registry line of [`record`] at a start. The checks of the whole configuration follow.

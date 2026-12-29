@@ -1900,12 +1900,15 @@ mod direct_binding {
 
     /// An unusable default (first-load Qwen3.8 with `Fp8All`, no scale table, and a card queue)
     /// must not block an explicit supported BF16 registration or discard an accepted alias with
-    /// a saved BF16 choice and saved context on restore.
+    /// a saved BF16 choice and saved context on restore, and capacity probing must only run on
+    /// the effective BF16 selection (never before fast format rejections or on the unusable default).
     #[test]
     fn an_unusable_default_never_blocks_a_supported_explicit_or_saved_load() {
+        use crate::engine::direct_hbm::TEST_CARD_BYTES;
         use crate::engine::first_scales::needed;
         use crate::engine::fp8_graph::WeightPrecision;
-        use crate::server::registry::register;
+        use crate::server::registry::{register_with_capacity, restore_from_with_capacity};
+        use std::cell::Cell;
         if alone_with(&[(ALONE_KEY, "unusable-default")]).is_some() {
             return;
         }
@@ -1927,22 +1930,69 @@ mod direct_binding {
         // Without overriding the unusable default, queued FP8 is still refused.
         let plain_req = json::parse_json(&base_line).unwrap();
         assert!(add_with(&mut cfg.clone(), &reg, &plain_req, Some(&mut of()), true).unwrap_err().contains("activation-scale table"));
-        // Explicit FP8 under the queue is also still refused.
+        // Explicit FP8 under the queue is refused before probing card capacity.
+        let fp8_probes = Cell::new(0usize);
         let fp8_req = json::parse_json(&base_line.replace('}', &format!(",\"formats\":{fp8}}}"))).unwrap();
-        let fp8_err = register(&cfg, &reg, &fp8_req, Some(&mut of()), fp8_req.get("formats"), &[], &|| Ok(())).unwrap_err();
+        let fp8_err = register_with_capacity(
+            &cfg,
+            &reg,
+            &fp8_req,
+            Some(&mut of()),
+            fp8_req.get("formats"),
+            &[],
+            &|| Ok(()),
+            &|_, _| {
+                fp8_probes.set(fp8_probes.get() + 1);
+                Ok(Some(TEST_CARD_BYTES))
+            },
+        )
+        .unwrap_err();
         assert!(fp8_err.contains("table of scales") || fp8_err.contains("activation-scale table"), "{fp8_err}");
+        assert_eq!(fp8_probes.get(), 0, "missing scale table must reject before probing capacity");
 
-        // Explicit BF16 weights + BF16 K/V overrides the unusable default and persists both lines.
+        // Explicit BF16 weights + BF16 K/V overrides the unusable default, probes capacity ONLY
+        // on the effective BF16 configuration, and persists both lines.
+        let bf16_probes = Cell::new(0usize);
         let bf16_req = json::parse_json(&base_line.replace('}', &format!(",\"formats\":{bf16}}}"))).unwrap();
-        let lines = register(&cfg, &reg, &bf16_req, Some(&mut of()), bf16_req.get("formats"), &[], &|| Ok(())).unwrap();
+        let lines = register_with_capacity(
+            &cfg,
+            &reg,
+            &bf16_req,
+            Some(&mut of()),
+            bf16_req.get("formats"),
+            &[],
+            &|| Ok(()),
+            &|seen, _| {
+                bf16_probes.set(bf16_probes.get() + 1);
+                let own = &seen.per_model.iter().find(|(k, _)| k == "q38").unwrap().1;
+                assert_eq!(own.precision, Some(WeightPrecision::Bf16), "capacity spy must see effective BF16 weights");
+                assert_eq!(own.kv_dtype, Some(crate::verified::KvDtype::KvBf16), "capacity spy must see effective BF16 KV");
+                Ok(Some(TEST_CARD_BYTES))
+            },
+        )
+        .unwrap();
+        assert_eq!(bf16_probes.get(), 1);
         assert_eq!(lines.lines().count(), 2, "must persist explicit BF16 choice over unusable default: {lines}");
 
-        // Active restore with that BF16 choice and a valid saved context preserves the accepted alias.
+        // Active restore with that BF16 choice and a valid saved context preserves the accepted alias
+        // and only probes capacity on the effective BF16 + saved-context configuration.
         let active_with_ctx = format!("{lines}\n{{\"context\":16384,\"id\":\"q38\"}}\n");
         publish(&reg, "active", &active_with_ctx).unwrap();
+        let restore_probes = Cell::new(0usize);
         let mut restored = cfg.clone();
         let mut sel = of();
-        assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut sel)), Ok(false));
+        assert_eq!(
+            restore_from_with_capacity(&mut restored, &reg, Some(&mut sel), &|seen, _| {
+                restore_probes.set(restore_probes.get() + 1);
+                let own = &seen.per_model.iter().find(|(k, _)| k == "q38").unwrap().1;
+                assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+                assert_eq!(own.kv_dtype, Some(crate::verified::KvDtype::KvBf16));
+                assert_eq!(own.max_ctx, Some(16384));
+                Ok(Some(TEST_CARD_BYTES))
+            }),
+            Ok(false)
+        );
+        assert_eq!(restore_probes.get(), 1);
         assert_eq!(ids_of(&restored), ["first", "q38"]);
         assert_eq!(ctx_of(&restored, "q38"), Some(16384));
         assert!(sel.owner_for("q38").is_some());
@@ -1975,7 +2025,12 @@ mod direct_binding {
         use crate::server::direct::measure_first;
         use crate::server::registry::{add_with_capacity, restore_from_with_capacity};
         use std::cell::Cell;
-        if alone_with(&[(ALONE_KEY, "gemma-cal-plan")]).is_some() {
+        if alone_with(&[
+            (ALONE_KEY, "gemma-cal-plan"),
+            (crate::engine::multi_card::seat::LAUNCH, "card-launch --only {pci} --"),
+        ])
+        .is_some()
+        {
             return;
         }
         let (root, reg, _q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("gemma-cal-plan");
@@ -2080,6 +2135,118 @@ mod direct_binding {
         ).unwrap().is_empty());
         assert_eq!(seen_cards.into_inner().as_deref(), Some("01:00.0"));
 
+        // Multi-replica placement with a full-size first card and `mid_card` second:
+        // both replicas fit FP8 serving (min = mid_card), and standalone BF16 calibration runs on
+        // the first card (`seat::program`), so admission and `measure_first` accept it; reversing
+        // the replica order puts `mid_card` first and refuses BF16 calibration before measuring.
+        {
+            use crate::engine::direct_hbm::{with_test_probes, TestFixture};
+            use crate::engine::multi_card::pci::PciAddr;
+            let replica_fixture = TestFixture::from_cards(
+                &[("01:00.0", 0, Some(TEST_CARD_BYTES)), ("02:00.0", 1, Some(mid_card))],
+                Err("this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL".into()),
+            );
+            with_test_probes(replica_fixture, || {
+                let with_cards = |base: &ServerConfig, gemma_cards: &str| {
+                    let mut c = base.clone();
+                    c.per_model.iter_mut().find(|(k, _)| k == "first").unwrap().1.cards =
+                        Some("01:00.0".into());
+                    c.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.cards =
+                        Some(gemma_cards.into());
+                    c
+                };
+                // Full-size first (`01:00.0`), `mid_card` second (`02:00.0`): accepted.
+                let ok_startup = with_cards(&startup_cfg, "01:00.0,02:00.0");
+                assert_eq!(crate::server::context::capacity_for(&ok_startup, "gemma"), Ok(Some(mid_card)));
+                measured.set(0);
+                assert!(measure_first(
+                    &ok_startup,
+                    &owners,
+                    [None, None],
+                    &|| Ok(()),
+                    &crate::server::context::capacity_for,
+                    &|_, _, _| {
+                        measured.set(measured.get() + 1);
+                        Ok(())
+                    },
+                )
+                .unwrap()
+                .is_empty());
+                assert_eq!(measured.get(), 1);
+
+                let ok_reg_cfg = with_cards(&cfg, "01:00.0,02:00.0");
+                add_with_capacity(
+                    &mut ok_reg_cfg.clone(),
+                    &reg,
+                    &gemma_req,
+                    Some(&mut of()),
+                    true,
+                    &crate::server::context::capacity_for,
+                )
+                .unwrap();
+                publish(&reg, "active", "").unwrap();
+                publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
+                assert_eq!(
+                    restore_from_with_capacity(
+                        &mut ok_reg_cfg.clone(),
+                        &reg,
+                        Some(&mut of()),
+                        &crate::server::context::capacity_for,
+                    ),
+                    Ok(true)
+                );
+
+                // Reversed order (`mid_card` first, full-size second): calibration card cannot fit BF16.
+                let rev_startup = with_cards(&startup_cfg, "02:00.0,01:00.0");
+                measured.set(0);
+                let rev_err = measure_first(
+                    &rev_startup,
+                    &owners,
+                    [None, None],
+                    &|| Ok(()),
+                    &crate::server::context::capacity_for,
+                    &|_, _, _| {
+                        measured.set(measured.get() + 1);
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(measured.get(), 0, "must not calibrate when first card cannot fit BF16");
+                assert!(rev_err.contains("gemma") && rev_err.contains("BF16"), "{rev_err}");
+
+                let rev_reg_cfg = with_cards(&cfg, "02:00.0,01:00.0");
+                let rev_add = add_with_capacity(
+                    &mut rev_reg_cfg.clone(),
+                    &reg,
+                    &gemma_req,
+                    Some(&mut of()),
+                    true,
+                    &crate::server::context::capacity_for,
+                )
+                .unwrap_err();
+                assert!(rev_add.contains("BF16") || rev_add.contains("HBM"), "{rev_add}");
+
+                // Missing first card fails closed without falling back to the second card.
+                let miss_startup = with_cards(&startup_cfg, "09:00.0,01:00.0");
+                let miss_pci = PciAddr::parse("09:00.0").unwrap().canonical();
+                measured.set(0);
+                let miss_err = measure_first(
+                    &miss_startup,
+                    &owners,
+                    [None, None],
+                    &|| Ok(()),
+                    &crate::server::context::capacity_for,
+                    &|_, _, _| {
+                        measured.set(measured.get() + 1);
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(measured.get(), 0);
+                assert!(miss_err.contains("gemma") && miss_err.contains(&miss_pci), "{miss_err}");
+            });
+        }
+
         // Once the scale table exists on disk, `mid_card` accepts the FP8 serving load directly.
         let table = table_to_make(&gemma_engine).unwrap();
         let layers = crate::engine::model_spec(&gemma_dir).unwrap().n_layers;
@@ -2163,5 +2330,207 @@ mod direct_binding {
         let own = &restored.per_model.iter().find(|(k, _)| k == "q3-spine").unwrap().1;
         assert_eq!(own.draft_model.as_deref(), Some(spine.as_path()));
         assert_eq!(own.formats_lost, None);
+    }
+
+    /// A first-load Gemma 4 FP8 server with `--observatory` and a valid serving `--direct-nic`
+    /// profile must plan BF16 calibration under standalone child NIC options (neither observatory
+    /// nor `--direct-nic`), never failing calibration preflight with "needs a staged NIC profile".
+    #[test]
+    fn first_load_gemma_calibration_preflight_ignores_serving_observatory_options() {
+        use crate::engine::direct_hbm::{limit_of, SCAL_POOLS, TEST_CARD_BYTES};
+        use crate::engine::first_scales::needed;
+        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::server::direct::measure_first_unpreflighted;
+        use crate::server::registry::{add_with_capacity, restore_from_with_capacity};
+        use std::cell::Cell;
+        if alone_with(&[(ALONE_KEY, "gemma-cal-obs")]).is_some() {
+            return;
+        }
+        crate::nic::options::configure(crate::nic::options::Options {
+            observatory: true,
+            ..Default::default()
+        });
+        assert!(crate::nic::options::get().observatory);
+
+        let (root, reg, _q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("gemma-cal-obs");
+        let nic_profile = root.0.join("gemma-nic");
+        fs::create_dir_all(&nic_profile).unwrap();
+        let gemma_dir = root.0.join("models/gemma-fp8-obs");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+        cfg.per_model.push((
+            "gemma".into(),
+            ModelRunOptions {
+                precision: Some(WeightPrecision::Fp8),
+                max_ctx: Some(8192),
+                parallel: Some(1),
+                ..Default::default()
+            },
+        ));
+        let mut cal_cfg = crate::engine::EngineConfig::new(gemma_dir.clone(), PathBuf::new());
+        cal_cfg.precision = WeightPrecision::Bf16;
+        cal_cfg.fp8_calibrate = true;
+        cal_cfg.prefix_slots = 0;
+        let bf16_cal_bytes = crate::engine::gemma4::direct::calibration_bytes(&cal_cfg, None).unwrap();
+
+        let ids = ["first".to_string()];
+        let g4_ids = ["gemma".to_string()];
+        let defaults = DirectDefaults {
+            h6: Some(common_h6.clone()),
+            stock_nic: Some(nic_profile.clone()),
+            ..Default::default()
+        };
+        let mut q3_owners = q3_owner(&ids, q3_h6.clone());
+        q3_owners[0].as_mut().unwrap().profile = Some(nic_profile.clone());
+        let of = || Selection::from_owners(&q3_owners, defaults.clone(), None, None);
+
+        let mut startup_cfg = cfg.clone();
+        startup_cfg.models.push(ModelSpecEntry { id: "gemma".into(), dir: gemma_dir.clone() });
+        let mut owners = q3_owner(&ids, q3_h6);
+        owners[0].as_mut().unwrap().profile = Some(nic_profile.clone());
+        owners[3] = Some(DirectAliases {
+            ids: &g4_ids,
+            h6: common_h6,
+            profile: Some(nic_profile),
+        });
+        crate::server::direct::prepare(&mut startup_cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+        assert!(needed(&engine_of(&startup_cfg, "gemma")));
+
+        let fp8_bytes = {
+            let sel = Selection::from_owners(&owners, defaults.clone(), None, None);
+            let _scope = crate::server::direct::scope_selection(&sel);
+            crate::server::direct::plan(&mut startup_cfg.clone(), "gemma", None).unwrap().unwrap().bytes
+        };
+        let mid_usable = fp8_bytes + (bf16_cal_bytes - fp8_bytes) / 2;
+        let mid_card = mid_usable + SCAL_POOLS;
+        assert!(fp8_bytes < limit_of(mid_card) && limit_of(mid_card) < bf16_cal_bytes);
+
+        let measured = Cell::new(0);
+        let run_measure = |room: u64| {
+            measured.set(0);
+            measure_first_unpreflighted(
+                &startup_cfg,
+                &owners,
+                [None, None],
+                &|_, _| Ok(Some(room)),
+                &|_, _, _| {
+                    measured.set(measured.get() + 1);
+                    Ok(())
+                },
+            )
+        };
+
+        // Full card with observatory + serving NIC profile: calibration preflight succeeds.
+        assert!(run_measure(TEST_CARD_BYTES).unwrap().is_empty());
+        assert_eq!(measured.get(), 1);
+        let gemma_line = add_line("gemma", &gemma_dir, 8192);
+        let gemma_req = json::parse_json(&gemma_line).unwrap();
+        assert!(add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_, _| Ok(Some(TEST_CARD_BYTES))).is_ok());
+
+        // Mid card still fails specifically on BF16 calibration capacity (never on NIC profile).
+        let mid_err = run_measure(mid_card).unwrap_err();
+        assert_eq!(measured.get(), 0);
+        assert!(mid_err.contains("BF16") && !mid_err.contains("staged NIC profile"), "{mid_err}");
+        let add_mid_err = add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_, _| Ok(Some(mid_card))).unwrap_err();
+        assert!((add_mid_err.contains("BF16") || add_mid_err.contains("HBM")) && !add_mid_err.contains("staged NIC profile"), "{add_mid_err}");
+
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
+        let mut ok_cfg = cfg.clone();
+        let mut ok_sel = of();
+        assert_eq!(restore_from_with_capacity(&mut ok_cfg, &reg, Some(&mut ok_sel), &|_, _| Ok(Some(TEST_CARD_BYTES))), Ok(true));
+        // Serving process observatory option must remain untouched after calibration preflight.
+        assert!(crate::nic::options::get().observatory);
+    }
+
+    /// When a Gemma 4 alias has an unusable queued FP8 default with `--draft-model` and
+    /// `--draft-beside`, applying an explicit or saved BF16 choice with the same primary drafter
+    /// must preserve `--draft-beside`, while changing the primary drafter must clear it.
+    #[test]
+    fn unusable_default_preserves_draft_beside_when_primary_drafter_is_unchanged() {
+        use crate::engine::direct_hbm::TEST_CARD_BYTES;
+        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::server::registry::register_with_capacity;
+        if alone_with(&[(ALONE_KEY, "gemma-draft-beside")]).is_some() {
+            return;
+        }
+        let (root, reg, _q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("gemma-draft-beside");
+        let gemma_dir = root.0.join("models/gemma-dual");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+        let assistant = root.0.join("models/gemma-assistant");
+        write_checkpoint(&assistant, super::super::formats_tests::GEMMA_ASSISTANT);
+        let dflash = root.0.join("models/gemma-dflash2");
+        write_checkpoint(&dflash, crate::engine::gemma4::spec::dflash::tests::CFG_31B);
+
+        cfg.card_queue = Some(crate::server::card_queue::tests::test_config(&root.0));
+        cfg.per_model.push((
+            "gemma".into(),
+            ModelRunOptions {
+                precision: Some(WeightPrecision::Fp8All),
+                draft_model: Some(assistant.clone()),
+                draft_beside: Some(dflash.clone()),
+                parallel: Some(1),
+                ..Default::default()
+            },
+        ));
+        let ids = ["first".to_string()];
+        let defaults = DirectDefaults { h6: Some(common_h6), ..Default::default() };
+        let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), defaults.clone(), None, None);
+
+        let base_line = add_line("gemma", &gemma_dir, 8192);
+        let same_primary = format!(
+            r#"{{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"{}","draft":"bf16"}}"#,
+            assistant.display()
+        );
+        let req = json::parse_json(&base_line.replace('}', &format!(",\"formats\":{same_primary}}}"))).unwrap();
+        let lines = register_with_capacity(
+            &cfg,
+            &reg,
+            &req,
+            Some(&mut of()),
+            req.get("formats"),
+            &[root.0.join("models")],
+            &|| Ok(()),
+            &|seen, _| {
+                let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+                assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+                assert_eq!(own.draft_model.as_deref(), Some(assistant.as_path()));
+                assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()), "effective config must keep draft_beside");
+                Ok(Some(TEST_CARD_BYTES))
+            },
+        )
+        .unwrap();
+        assert_eq!(lines.lines().count(), 2, "{lines}");
+
+        // Active restore with BF16 and the same primary drafter preserves `draft_beside`.
+        publish(&reg, "active", &format!("{lines}\n")).unwrap();
+        let mut restored = cfg.clone();
+        let mut sel = of();
+        assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut sel)), Ok(false));
+        let own = &restored.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+        assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+        assert_eq!(own.draft_model.as_deref(), Some(assistant.as_path()));
+        assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()));
+        assert_eq!(own.formats_lost, None);
+
+        // Changing the primary drafter (e.g. to none or to the block drafter) clears `draft_beside`.
+        for (drafter, draft_fmt, expected_model) in [
+            ("none".to_string(), "null", None),
+            (dflash.display().to_string(), "\"bf16\"", Some(dflash.as_path())),
+        ] {
+            let changed = format!(
+                "{base_line}\n{{\"formats\":{{\"weights\":\"bf16\",\"keys\":\"bf16\",\"values\":\"bf16\",\"drafter\":\"{drafter}\",\"draft\":{draft_fmt}}},\"id\":\"gemma\"}}\n"
+            );
+            publish(&reg, "active", &changed).unwrap();
+            let mut next_cfg = cfg.clone();
+            let mut next_sel = of();
+            assert_eq!(restore_from_with(&mut next_cfg, &reg, Some(&mut next_sel)), Ok(false));
+            let own = &next_cfg.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+            assert_eq!(own.draft_model.as_deref(), expected_model);
+            assert_eq!(own.draft_beside, None, "changing primary drafter must clear draft_beside");
+        }
     }
 }

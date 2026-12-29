@@ -355,9 +355,11 @@ pub(super) fn register_with_capacity(
         crate::nic::options::set_several_models(super::serves_several_models(&next));
         let _scope = direct::scope_selection(selection);
         let choice = formats::asked(&next, id, formats, roots)?;
-        let cap = cap_of(&next, id);
+        let chosen = formats::with(&next, id, &choice)?;
+        formats::check_judged(&chosen, id, &choice)?;
+        let cap = cap_of(&chosen, id);
         let hbm = cap.clone().ok().flatten();
-        let (line, chosen) = formats::record_with_capacity(&next, id, &choice, Ok(hbm))?;
+        let line = formats::record_chosen(&chosen, id, &choice, hbm)?;
         if chosen.mock_engine.is_none() {
             let dir = &chosen.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir;
             selection.admit_added_with_preflight(&chosen, id, dir, hbm, Some(preflight))?;
@@ -1011,7 +1013,7 @@ pub(super) fn handle_in(
         }
         let id = field(v, "id");
         let described = || match choice {
-            _ if action == "load_options" => formats::describe(served, id, v, context::capacity_for(served, id)?, &roots),
+            _ if action == "load_options" => formats::describe(served, id, v, &roots),
             Some(choice) => context::describe(state, &formats::with(served, id, &formats::asked(served, id, choice, &roots)?)?, id),
             None => context::describe(state, served, id),
         };
