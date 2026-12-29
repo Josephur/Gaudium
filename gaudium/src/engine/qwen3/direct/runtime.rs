@@ -4343,12 +4343,16 @@ mod prompt_tests {
         use crate::engine::{
             direct_batch_pick::HostRows,
             direct_batch_worker::BatchLaneAdmit,
-            direct_lanes::{LaneEngine, LaneLoop},
+            direct_lanes::{LaneEngine, LaneLoop, LaneProgress},
+            direct_owner::LaneViews,
             lane_reuse::Kept,
             GenParams,
         };
+        use crate::live_report::LiveReporter;
 
         struct SerialMock {
+            views: LaneViews,
+            live: LiveReporter,
             layout: Layout,
             tiling: Tiling,
             lanes: usize,
@@ -4373,6 +4377,8 @@ mod prompt_tests {
                     pairs: layout.pairs(),
                 };
                 Self {
+                    views: LaneViews::new(lanes as u32),
+                    live: LiveReporter::disabled(),
                     layout,
                     tiling,
                     lanes,
@@ -4476,11 +4482,8 @@ mod prompt_tests {
 
             fn argmax_batch(&mut self) -> Result<Vec<u32>> { Ok(vec![1; self.lanes]) }
             fn logit_rows(&mut self) -> Result<Vec<u8>> { Ok(Vec::new()) }
-            fn lane_admitted(&mut self, _lane: usize, _prompt_len: usize) {}
-            fn lane_drafted(&mut self, _drafts: usize) {}
-            fn lane_advanced(&mut self, _lane: usize, _pos: usize, _elapsed: Duration) {}
+            fn progress(&mut self) -> LaneProgress<'_> { (&mut self.views, &self.live) }
             fn lane_retired(&mut self, _lane: usize) {}
-            fn lanes_stepped(&mut self) {}
             fn lanes_cleared(&mut self) {}
         }
 

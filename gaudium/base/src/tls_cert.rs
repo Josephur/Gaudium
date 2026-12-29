@@ -893,9 +893,8 @@ struct Staged {
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.tmp);
-        }
+        // (a file that took a free name has this one too; one that replaced another has it no more)
+        let _ = fs::remove_file(&self.tmp);
     }
 }
 
@@ -930,13 +929,8 @@ impl Staged {
             }
             self.backup = Some(backup);
         } else {
-            match fs::hard_link(&self.tmp, &self.path) {
-                Ok(()) => fs::remove_file(&self.tmp).map_err(fail)?,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(fail(e)),
-                // a file system without hard links: the name was free a moment ago
-                Err(_) if !exists(&self.path) => fs::rename(&self.tmp, &self.path).map_err(fail)?,
-                Err(e) => return Err(fail(e)),
-            }
+            // (this never replaces a file; on a file system without hard links the run fails)
+            fs::hard_link(&self.tmp, &self.path).map_err(fail)?;
             self.created = true;
         }
         self.committed = true;

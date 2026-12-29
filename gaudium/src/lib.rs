@@ -11,7 +11,7 @@ static ALLOCATOR: heap_meter::Meter = heap_meter::Meter;
 
 pub use gaudium_base::{
     base64, circuit_breaker, fp8, fp8_names, graph, heap_meter, host_clock, hostmem, json,
-    prefix_park, safetensors, signals, tls, tls_cert, verified,
+    own_files, prefix_park, safetensors, signals, tls, tls_cert, verified,
 };
 pub use gaudium_pictures::{audio, image, pdf};
 #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]

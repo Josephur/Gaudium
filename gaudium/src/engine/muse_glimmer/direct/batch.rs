@@ -33,7 +33,7 @@ use super::{
 use crate::engine::fp8_onescale::Fp8Files;
 use crate::{
     dfusion::BatchTeacher,
-    engine::{direct_batch_pick::Lane, direct_image::{image_ids, image_runs, ImageLimits}, direct_lanes::{pool_note, run_with_params, Ask, LaneEngine, LaneKeep, LaneLoop, LaneStage, Refused, StagePairs, Stride, Verified}, direct_files::{self, Files}, direct_host::{self, Copies, HostSide}, direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit}, direct_load::{check_stop, packing::load_threads, Card, WeightFiles}, direct_owner::load_failed, direct_prefix::slot_bytes, direct_refusal::{settled, Ended, Held}, direct_row_list, direct_select::SelectTexts, direct_state::{FileKey, PromptState}, direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText, DOSE_CELL_BYTES}, direct_trace::{self, run_one}, direct_vit::{DirectVit, Tower}, lane_media::{EncoderThread, Fault, LaneEncoder, LaneImages, LaneInputs}, lane_reuse::{Kept, Shelves}, fp8_graph::WeightPrecision, fp8_onescale::sidx, insight::direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, stock, DirectPlan, VerifiedArcs}, EngineConfig},
+    engine::{direct_batch_pick::Lane, direct_image::{image_ids, image_runs, ImageLimits}, direct_lanes::{pool_note, run_with_params, Ask, LaneEngine, LaneKeep, LaneLoop, LaneProgress, LaneStage, Refused, StagePairs, Stride, Verified}, direct_files::{self, Files}, direct_host::{self, Copies, HostSide}, direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit}, direct_load::{check_stop, packing::load_threads, Card, WeightFiles}, direct_owner::load_failed, direct_prefix::slot_bytes, direct_refusal::{settled, Ended, Held}, direct_row_list, direct_select::SelectTexts, direct_state::{FileKey, PromptState}, direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText, DOSE_CELL_BYTES}, direct_trace::{self, run_one}, direct_vit::{DirectVit, Tower}, lane_media::{EncoderThread, Fault, LaneEncoder, LaneImages, LaneInputs}, lane_reuse::{Kept, Shelves}, fp8_graph::WeightPrecision, fp8_onescale::sidx, insight::direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, stock, DirectPlan, VerifiedArcs}, EngineConfig},
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
     tokenizer::Tokenizer,
@@ -2888,17 +2888,10 @@ impl LaneEngine for BatchEngine {
             taps.told(&mut self.session, event, of);
         }
     }
-    fn lane_admitted(&mut self, lane: usize, prompt_len: usize) {
-        self.owner.admit(lane, prompt_len);
-    }
-    fn lane_drafted(&mut self, drafts: usize) {
-        self.owner.drafted(drafts);
-    }
-    fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: std::time::Duration) {
-        self.owner.advanced(lane, pos, elapsed);
+    fn progress(&mut self) -> LaneProgress<'_> {
+        self.owner.progress()
     }
     fn lane_retired(&mut self, lane: usize) {
-        self.owner.retire(lane);
         if let Some(d) = &mut self.drafts {
             d.retired(lane);
         }
@@ -2953,9 +2946,6 @@ impl LaneEngine for BatchEngine {
         } else {
             Ok(false)
         }
-    }
-    fn lanes_stepped(&mut self) {
-        self.owner.completed();
     }
     fn lanes_cleared(&mut self) {
         self.owner.clear();

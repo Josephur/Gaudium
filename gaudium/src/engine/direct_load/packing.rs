@@ -1689,7 +1689,7 @@ mod tests {
             assert_eq!(env_of(&stage_worker), want_os);
 
             let calib = crate::engine::first_scales::calibration_command(
-                Path::new("/bin/gaudium"),
+                Command::new("/bin/gaudium"),
                 &cfg,
                 "--q3-direct",
                 Path::new("/h6"),
