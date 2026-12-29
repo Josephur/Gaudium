@@ -61,7 +61,9 @@ For Gaudi 2 hardware questions, consult **both Gaudi Grimoire MCP and web search
 
 ## 3. Runtime and verification
 
-OpenRattle is the primary host language and compiler. Set `RATTLE_HOME` explicitly to the pinned OpenRattle source checkout with its built compiler and standard library. Check the revision and build identity before use. Never substitute legacy Rattle or rely on a `rattle` found on `PATH`. The tool names under `tools/rattle/` and Cargo feature names are retained for compatibility.
+OpenRattle is the primary host language and compiler. Set `RATTLE_HOME` explicitly to the pinned OpenRattle source checkout with its built compiler and standard library. Never substitute legacy Rattle or rely on a `rattle` found on `PATH`. The tool names under `tools/rattle/` and Cargo feature names are retained for compatibility.
+
+Before building, check the checkout, compiler and standard library against `tools/rattle/openrattle.pin` with `python3 -B tools/rattle/identity.py --mode build`. Stop if a check fails. For a migration branch that predates those files, use the checker and pin from #797 with the same explicit `RATTLE_HOME`. That bootstrap revision is `3d22193931f0e99a0a9a245365735cbd0e3807e6`. Once the files are present on the branch, its pin is authoritative.
 
 Keep OpenRattle modules in `gaudium/rattle/rt/`. Share existing source where OpenRattle can compile it directly. During the migration, keep the Rust engine in `gaudium/src/` and the shared crates in `gaudium/base/src/` and `gaudium/card/src/` working with stable Rust (`~/.cargo/bin` first on `PATH`). Keep device kernels and graph glue in `kernels/` and browser code in `ui/`. Build TPC C and assembly with the device toolchain (`tpc-clang` and Gaudi SDK headers on the SDK host or container).
 
