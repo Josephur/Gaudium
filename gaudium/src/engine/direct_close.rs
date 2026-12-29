@@ -26,11 +26,24 @@ fn joined(before: String, why: &str) -> String {
     if before.contains(why) {
         return before;
     }
-    let mut reasons: Vec<&str> = before.split(THEN).collect();
-    while reasons.last().is_some_and(|r| why.contains(r)) {
-        reasons.pop();
+    // A wrapper of the whole chain adds context without changing the order.
+    if why.strip_suffix(&before).is_some_and(|prefix| !prefix.contains(THEN)) {
+        return why.to_owned();
     }
-    reasons.push(why);
+    let mut reasons: Vec<&str> = before.split(THEN).collect();
+    for reason in why.split(THEN) {
+        if reasons.iter().any(|r| r.contains(reason)) {
+            continue;
+        }
+        // Only the current cause may expand the tail. A later repeat in a nested
+        // report must not move an earlier step behind a new failure.
+        let mut prefix = reason;
+        while let Some((rest, _)) = reasons.last().and_then(|&r| prefix.rsplit_once(r)) {
+            reasons.pop();
+            prefix = rest;
+        }
+        reasons.push(reason);
+    }
     reasons.join(THEN)
 }
 
@@ -586,6 +599,8 @@ mod tests {
         assert_eq!(told(Err("lost"), Err("close: lost")), Err("close: lost".into()));
         assert_eq!(told(Err("lost; then reader"), Err("close: lost")), Err("lost; then reader; then close: lost".into()));
         assert_eq!(told(Err("lost; then reader"), Err("close: lost; then reader")), Err("close: lost; then reader".into()));
+        assert_eq!(told(Err("lost; then reader"), Err("close; then reader")), Err("lost; then reader; then close".into()));
+        assert_eq!(told(Err("lost; then reader"), Err("close; then lost; then reader; then drain")), Err("lost; then reader; then close; then drain".into()));
         // a single error keeps its type
         let typed = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
         assert!(both(Err::<(), _>(typed()), Ok::<_, Boxed>(())).unwrap_err().is::<std::io::Error>());
