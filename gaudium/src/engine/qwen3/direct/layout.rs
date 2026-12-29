@@ -517,6 +517,34 @@ impl Layout {
     pub(super) fn pairs(&self) -> bool {
         !self.kv8 && self.geom.experts == 0
     }
+    /// Whether a completed prompt tile at logical `end` (physical `filled`, width `w`, leaving the
+    /// recurrent state in bank 0 iff `bank0`) reaches a complete, aligned kept boundary in the same
+    /// state as a cold read. `late`: the second tile of a paired launch (`Pair` or `Tall`).
+    /// `image_blocked_pair`: images overlapped the 512-row block ending at `end`, forcing serial
+    /// 256-row tiles on a layout that otherwise pairs the first page.
+    // TODO(rusty-bends-overhaul): a prompt boundary is marked whole only when it lies in bank 0
+    // behind a complete, unpadded, full-width tile at a positive multiple of `kept_rows(self.tall())`
+    // within the served context on an execution path compatible with a cold read (paired,
+    // long/paged, pairing disabled by this layout, or pairing prevented by images in that block).
+    pub(super) fn whole_boundary(
+        &self,
+        end: usize,
+        filled: usize,
+        w: usize,
+        bank0: bool,
+        late: bool,
+        image_blocked_pair: bool,
+    ) -> bool {
+        let boundary = super::reuse::kept_rows(self.tall());
+        let full_width = w == super::step::stagger::ROWS || (self.tall() && w == 512);
+        bank0
+            && end > 0
+            && end == filled
+            && end as u64 <= self.context()
+            && end.is_multiple_of(boundary)
+            && full_width
+            && (late || self.long() || !self.pairs() || image_blocked_pair)
+    }
     // TODO(rusty-bends-overhaul): no step runs an attention section that was not prepared.
     /// Whether the attention of `w` rows only ever runs on pages, so that a load prepares no
     /// one-page program of it. That of 512 rows needs a row loop, which an owner that routes

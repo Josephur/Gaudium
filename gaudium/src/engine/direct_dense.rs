@@ -7,8 +7,47 @@
 //! panel walk, other counts up to 256 the long walk, repeated across up to 32,768 columns for
 //! 16 rows or fewer ([`repeats`]). A product that cannot take its walk is refused, never run on a
 //! slower one. A row's result does not depend on how many rows share the product.
-use g2cf_exec::{arena::Span, packets::dag::Operation};
+use g2cf_exec::{
+    arena::{self, Span, CACHE_LINE},
+    packets::dag::Operation,
+};
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Fp8Matrix, Gemm, LayoutError, MAX_M};
+
+/// Bytes of A, B and C for one product, independent of the order of B's axes.
+// TODO(rusty-bends-overhaul): every returned extent is the exact element count times its byte width.
+pub(crate) fn operand_bytes(m: u32, k: u32, n: u32, input: u32, output: u32) -> Option<[u64; 3]> {
+    let size = |x: u32, y: u32, width: u32| (u64::from(x) * u64::from(y)).checked_mul(u64::from(width));
+    Some([size(m, k, input)?, size(k, n, input)?, size(m, n, output)?])
+}
+
+/// Return the first invalid operand index so each planner can report its shape and buffers.
+// TODO(rusty-bends-overhaul): the aligned, disjoint buffers hold exactly the requested batches.
+pub(crate) fn check_operands(buffers: &[Span; 3], bytes: [u64; 3], batches: u32) -> Result<(), usize> {
+    for (i, &span) in buffers.iter().enumerate() {
+        if !span.address().is_multiple_of(CACHE_LINE)
+            || bytes[i].checked_mul(u64::from(batches)) != Some(span.bytes())
+            || buffers[..i].iter().any(|other| other.overlaps(span))
+        {
+            return Err(i);
+        }
+    }
+    Ok(())
+}
+
+/// A view can use fewer bytes than the distance between consecutive batches.
+// TODO(rusty-bends-overhaul): each view starts at batch * stride without wrap and fits its parent.
+pub(crate) fn operand_batch(
+    buffers: &[Span; 3],
+    batch: u32,
+    strides: [u64; 3],
+    bytes: [u64; 3],
+) -> Result<[Span; 3], arena::Error> {
+    let part = |i: usize| {
+        let offset = strides[i].checked_mul(u64::from(batch)).ok_or(arena::Error::Capacity)?;
+        buffers[i].subspan(offset, bytes[i])
+    };
+    Ok([part(0)?, part(1)?, part(2)?])
+}
 
 /// Widest column group of the repeated long walk.
 const REPEAT_COLUMNS: u32 = 32768;
@@ -232,11 +271,51 @@ pub(crate) fn router_scores(m: u32, k: u32, n: u32, spans: [Span; 3]) -> Result<
     Ok(f32_tiles(m, k, n, BLayout::Kn, [512, n], spans)?.into_iter().map(Operation::Fp32).collect())
 }
 
+/// Exercise the same malformed buffers through each planner's public entry point.
+#[cfg(test)]
+pub(crate) fn assert_invalid_operands(bytes: [u64; 3], batches: u32, reject: impl Fn([Span; 3], usize)) {
+    let mut arena = arena::Arena::hbm(0x1001_6000_8000_0000, 8 << 30).unwrap();
+    let lengths = bytes.map(|n| n * u64::from(batches));
+    // Leave room to move any operand across another's end without touching a third.
+    let padding = *lengths.iter().max().unwrap();
+    let padded = lengths.map(|n| arena.persistent(n + padding, CACHE_LINE).unwrap());
+    let spans = [0, 1, 2].map(|i| padded[i].subspan(0, lengths[i]).unwrap());
+    for (i, n) in lengths.into_iter().enumerate() {
+        let mut bad = spans;
+        for (offset, len) in [(1, n), (0, n - 1), (0, n + 1)] {
+            bad[i] = padded[i].subspan(offset, len).unwrap();
+            reject(bad, i);
+        }
+        for j in 0..i {
+            // An aligned, exact-length view overlapping just the last line of another operand.
+            bad[i] = padded[j].subspan(lengths[j] - CACHE_LINE, n).unwrap();
+            reject(bad, i);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use g2cf_exec::arena::Arena;
     use g2cf_mme_desc::Input;
+
+    #[test]
+    fn operand_extents_and_batch_offsets_never_wrap() {
+        let max = u32::MAX;
+        assert_eq!(operand_bytes(max, max, 1, 1, 2).unwrap()[0], u64::from(max).pow(2));
+        assert_eq!(operand_bytes(max, max, 1, 2, 2), None);
+        assert_eq!(operand_bytes(1, max, max, 2, 2), None);
+        assert_eq!(operand_bytes(max, 1, max, 2, 4), None);
+
+        // Adjacent buffers are valid. A wrapped length or offset would look valid too.
+        let buffers = spans(8, 8, 8);
+        let bytes = [64; 3];
+        assert_eq!(check_operands(&buffers, bytes, 2), Ok(()));
+        assert_eq!(check_operands(&buffers, [64, (1 << 63) + 64, 64], 2), Err(1));
+        assert_eq!(operand_batch(&buffers, 2, [1 << 63; 3], bytes), Err(arena::Error::Capacity));
+        assert_eq!(operand_batch(&buffers, 2, bytes, bytes), Err(arena::Error::Capacity));
+    }
 
     /// The scores of every width of a step, a lane and a prompt tile: one f32 result per row and expert,
     /// each row once, by tiles of up to 512 rows.

@@ -31,7 +31,7 @@ use super::direct_host::{SavedRows, HostSide};
 use super::insight::direct::InPlace;
 use super::qwen3::host_tier::Share;
 use super::qwen3::park_tier::{self, HbmCopyStats, ParkPlan, ParkReport, ParkSite, ParkTier, SlotLayout};
-use super::qwen3::prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats, Reuse};
+use super::qwen3::prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats, Reuse, StopPlan};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::{
@@ -43,6 +43,9 @@ use g2cf_exec::{
 };
 use crate::prompt_store::Fault;
 use std::time::Instant;
+
+#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+mod rattle;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// Asked before every use of the card.
@@ -238,6 +241,381 @@ const PITCHED_ROWS: u64 = 64;
 /// Bytes of one pitched transfer at most: those frame copies move 144 MiB each; parked K/V
 /// chunks move up to 256 MiB (eight 32 MiB rows), so a chunk of 32 caches is four commands.
 const PITCHED_BYTES: u64 = 256 << 20;
+/// Strict upper bound on either side's pitched byte extent (`< 4 GiB`, matching `EdmaTransfer`).
+const STRICT_EXTENT_LIMIT: u64 = 1 << 32;
+
+/// Numeric `[base, base + bytes)` extent of one side's enclosing allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Region {
+    pub(super) base: u64,
+    pub(super) bytes: u64,
+}
+
+/// Numeric `(side 0, side 1)` move request passed to the shared checked transfer planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MovePair {
+    pub(super) addr0: u64,
+    pub(super) bytes0: u64,
+    pub(super) addr1: u64,
+    pub(super) bytes1: u64,
+}
+
+/// Numeric planned transfer returned by the shared checked planner before live `Span::subspan`
+/// validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PlannedTransfer {
+    pub(super) off0: u64,
+    pub(super) len0: u64,
+    pub(super) off1: u64,
+    pub(super) len1: u64,
+    pub(super) rows: u64,
+    pub(super) width: u64,
+    pub(super) pitch0: u64,
+    pub(super) pitch1: u64,
+}
+
+/// Hard-failure reasons from the shared checked numeric planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlanError {
+    SizeMismatchOrEmpty,
+    OutOfRange,
+    Overflow,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlanInto {
+    Ok(usize),
+    BufferTooSmall(u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SideOutcome {
+    Ok { offset: u64, len: u64 },
+    Invalid,
+    Overflow,
+    ExtentLimit,
+    OutOfRange,
+}
+
+fn check_range_in_rust(within: Region, addr: u64, bytes: u64) -> SideOutcome {
+    if bytes == 0 {
+        return SideOutcome::Invalid;
+    }
+    if within.base.checked_add(within.bytes).is_none() {
+        return SideOutcome::Overflow;
+    }
+    let Some(offset) = addr.checked_sub(within.base) else {
+        return SideOutcome::OutOfRange;
+    };
+    if offset > within.bytes || bytes > within.bytes - offset {
+        return SideOutcome::OutOfRange;
+    }
+    SideOutcome::Ok { offset, len: bytes }
+}
+
+fn check_side_in_rust(within: Region, first_addr: u64, rows: u64, width: u64, pitch: u64) -> SideOutcome {
+    if rows == 0 || width == 0 || (rows > 1 && pitch < width) {
+        return SideOutcome::Invalid;
+    }
+    if within.base.checked_add(within.bytes).is_none() {
+        return SideOutcome::Overflow;
+    }
+    let Some(span) = (rows - 1).checked_mul(pitch) else {
+        return SideOutcome::Overflow;
+    };
+    let Some(len) = span.checked_add(width) else {
+        return SideOutcome::Overflow;
+    };
+    if len >= STRICT_EXTENT_LIMIT {
+        return SideOutcome::ExtentLimit;
+    }
+    check_range_in_rust(within, first_addr, len)
+}
+
+fn check_transfer_in_rust(
+    within: [Region; 2],
+    addr: [u64; 2],
+    rows: u64,
+    width: u64,
+    pitch: [u64; 2],
+) -> Option<PlannedTransfer> {
+    if rows == 0 || rows > PITCHED_ROWS || width == 0 || width > LARGEST_COPY || pitch[0] < width || pitch[1] < width {
+        return None;
+    }
+    let payload = rows.checked_mul(width)?;
+    if payload > PITCHED_BYTES {
+        return None;
+    }
+    let contiguous = rows == 1 || (pitch[0] == width && pitch[1] == width);
+    if contiguous && payload > LARGEST_COPY {
+        return None;
+    }
+    let SideOutcome::Ok { offset: off0, len: len0 } = check_side_in_rust(within[0], addr[0], rows, width, pitch[0]) else {
+        return None;
+    };
+    let SideOutcome::Ok { offset: off1, len: len1 } = check_side_in_rust(within[1], addr[1], rows, width, pitch[1]) else {
+        return None;
+    };
+    Some(PlannedTransfer {
+        off0,
+        len0,
+        off1,
+        len1,
+        rows,
+        width,
+        pitch0: pitch[0],
+        pitch1: pitch[1],
+    })
+}
+
+enum StepInRust {
+    StartNew(PlannedTransfer),
+    Extend(PlannedTransfer),
+    SplitLarge {
+        off0: u64,
+        off1: u64,
+        bytes: u64,
+        pieces: u64,
+        #[cfg(test)]
+        last: PlannedTransfer,
+    },
+}
+
+fn step_move_in_rust(
+    within: [Region; 2],
+    prev: Option<PlannedTransfer>,
+    m: MovePair,
+) -> std::result::Result<StepInRust, PlanError> {
+    if m.bytes0 != m.bytes1 || m.bytes0 == 0 {
+        return Err(PlanError::SizeMismatchOrEmpty);
+    }
+    let w = m.bytes0;
+    let off0 = match check_range_in_rust(within[0], m.addr0, w) {
+        SideOutcome::Ok { offset, .. } => offset,
+        SideOutcome::Overflow => return Err(PlanError::Overflow),
+        _ => return Err(PlanError::OutOfRange),
+    };
+    let off1 = match check_range_in_rust(within[1], m.addr1, w) {
+        SideOutcome::Ok { offset, .. } => offset,
+        SideOutcome::Overflow => return Err(PlanError::Overflow),
+        _ => return Err(PlanError::OutOfRange),
+    };
+    if w > LARGEST_COPY {
+        let full = (w - 1) / LARGEST_COPY;
+        let pieces = full + 1;
+        #[cfg(test)]
+        let last = {
+            let prefix = full * LARGEST_COPY;
+            let last_w = w - prefix;
+            PlannedTransfer {
+                off0: off0 + prefix,
+                len0: last_w,
+                off1: off1 + prefix,
+                len1: last_w,
+                rows: 1,
+                width: last_w,
+                pitch0: last_w,
+                pitch1: last_w,
+            }
+        };
+        return Ok(StepInRust::SplitLarge {
+            off0,
+            off1,
+            bytes: w,
+            pieces,
+            #[cfg(test)]
+            last,
+        });
+    }
+    if let Some(t) = prev {
+        if t.width == w && t.rows >= 1 && t.rows < PITCHED_ROWS {
+            let new_rows = t.rows + 1;
+            if let (Some(gap0), Some(gap1)) = (off0.checked_sub(t.off0), off1.checked_sub(t.off1)) {
+                let p0 = if t.rows == 1 { gap0 } else { t.pitch0 };
+                let p1 = if t.rows == 1 { gap1 } else { t.pitch1 };
+                if p0.checked_mul(t.rows) == Some(gap0) && p1.checked_mul(t.rows) == Some(gap1) {
+                    if let (Some(prev_addr0), Some(prev_addr1)) = (
+                        within[0].base.checked_add(t.off0),
+                        within[1].base.checked_add(t.off1),
+                    ) {
+                        if let Some(extended) = check_transfer_in_rust(within, [prev_addr0, prev_addr1], new_rows, w, [p0, p1]) {
+                            return Ok(StepInRust::Extend(extended));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(StepInRust::StartNew(PlannedTransfer {
+        off0,
+        len0: w,
+        off1,
+        len1: w,
+        rows: 1,
+        width: w,
+        pitch0: w,
+        pitch1: w,
+    }))
+}
+
+#[cfg(test)]
+fn plan_into_in_rust(
+    within: [Region; 2],
+    moves: &[MovePair],
+    out: &mut [PlannedTransfer],
+) -> std::result::Result<PlanInto, PlanError> {
+    let mut written = 0usize;
+    let mut needed = 0u64;
+    let mut truncated = false;
+    let mut prev: Option<PlannedTransfer> = None;
+    for &m in moves {
+        match step_move_in_rust(within, prev, m)? {
+            StepInRust::Extend(t) => {
+                prev = Some(t);
+                if !truncated && written > 0 {
+                    out[written - 1] = t;
+                }
+            }
+            StepInRust::StartNew(t) => {
+                needed = needed.checked_add(1).ok_or(PlanError::Overflow)?;
+                prev = Some(t);
+                if !truncated && written < out.len() {
+                    out[written] = t;
+                    written += 1;
+                } else {
+                    truncated = true;
+                }
+            }
+            StepInRust::SplitLarge { off0, off1, bytes, pieces, last } => {
+                needed = needed.checked_add(pieces).ok_or(PlanError::Overflow)?;
+                let room = (out.len() - written) as u64;
+                if !truncated && pieces <= room {
+                    for k in 0..pieces {
+                        let delta = k * LARGEST_COPY;
+                        let w = (bytes - delta).min(LARGEST_COPY);
+                        out[written] = PlannedTransfer {
+                            off0: off0 + delta,
+                            len0: w,
+                            off1: off1 + delta,
+                            len1: w,
+                            rows: 1,
+                            width: w,
+                            pitch0: w,
+                            pitch1: w,
+                        };
+                        written += 1;
+                    }
+                } else {
+                    truncated = true;
+                }
+                prev = Some(last);
+            }
+        }
+    }
+    if truncated {
+        Ok(PlanInto::BufferTooSmall(needed))
+    } else {
+        Ok(PlanInto::Ok(usize::try_from(needed).map_err(|_| PlanError::Overflow)?))
+    }
+}
+
+/// Rust control for the shared checked two-sided prefix transfer planner.
+/// Used directly when `rattle` is disabled, when `GAUDIUM_RATTLE=rust`, in `GAUDIUM_RATTLE=both`
+/// comparison, and after `before_a_card()` closes OpenRattle for a process that opens a card.
+// TODO(rusty-bends-overhaul): every accepted transfer has checked offsets, pitched extents
+// `(rows - 1) * pitch + width < 2^32` inside `within` on both sides, `1 <= rows <= 64`,
+// `rows * width <= 256 MiB`, and contiguous payload `<= 32 MiB`; illegal moves always fail.
+fn plan_in_rust(within: [Region; 2], moves: &[MovePair]) -> std::result::Result<Vec<PlannedTransfer>, PlanError> {
+    let mut out: Vec<PlannedTransfer> = Vec::new();
+    for &m in moves {
+        match step_move_in_rust(within, out.last().copied(), m)? {
+            StepInRust::Extend(t) => {
+                if let Some(last) = out.last_mut() {
+                    *last = t;
+                }
+            }
+            StepInRust::StartNew(t) => out.push(t),
+            StepInRust::SplitLarge { off0, off1, bytes, pieces, .. } => {
+                let count = usize::try_from(pieces).map_err(|_| PlanError::Overflow)?;
+                out.reserve(count);
+                for k in 0..pieces {
+                    let delta = k * LARGEST_COPY;
+                    let w = (bytes - delta).min(LARGEST_COPY);
+                    out.push(PlannedTransfer {
+                        off0: off0 + delta,
+                        len0: w,
+                        off1: off1 + delta,
+                        len1: w,
+                        rows: 1,
+                        width: w,
+                        pitch0: w,
+                        pitch1: w,
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Runs the shared checked numeric planner via OpenRattle before card open (when `rattle` is
+/// enabled on Linux x86_64) and falls back cleanly to the Rust control when `rattle` is disabled,
+/// `GAUDIUM_RATTLE=rust`, or after `before_a_card()`.
+#[cfg_attr(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"), track_caller)]
+pub(super) fn plan_transfers_numeric(
+    within: [Region; 2],
+    moves: &[MovePair],
+) -> std::result::Result<Vec<PlannedTransfer>, PlanError> {
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    {
+        use gaudium_base::both::{self, Part, Same};
+        let bytes = moves.len().saturating_mul(std::mem::size_of::<MovePair>());
+        return both::run(
+            Part::Bounds,
+            bytes,
+            || Same(plan_in_rust(within, moves)),
+            || Same(rattle::plan_in_rattle(within, moves)),
+        )
+        .0;
+    }
+    #[cfg(not(all(feature = "rattle", target_os = "linux", target_arch = "x86_64")))]
+    plan_in_rust(within, moves)
+}
+
+#[cfg_attr(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"), track_caller)]
+fn plan_span_moves(moves: &[(Span, Span)], within: [Region; 2]) -> Result<Vec<PlannedTransfer>> {
+    let map_err = |e: PlanError| -> Box<dyn std::error::Error> {
+        match e {
+            PlanError::SizeMismatchOrEmpty => "a Direct state copy changes size".into(),
+            PlanError::OutOfRange => "a transfer outside its allocation".into(),
+            PlanError::Overflow => "transfer overflow".into(),
+        }
+    };
+    const STACK_MOVES: usize = 64;
+    if moves.len() <= STACK_MOVES {
+        let mut buf = [MovePair { addr0: 0, bytes0: 0, addr1: 0, bytes1: 0 }; STACK_MOVES];
+        for (dst, &(a, b)) in buf[..moves.len()].iter_mut().zip(moves) {
+            *dst = MovePair {
+                addr0: a.address(),
+                bytes0: a.bytes(),
+                addr1: b.address(),
+                bytes1: b.bytes(),
+            };
+        }
+        return plan_transfers_numeric(within, &buf[..moves.len()]).map_err(map_err);
+    }
+    let pairs: Vec<MovePair> = moves
+        .iter()
+        .map(|&(a, b)| MovePair {
+            addr0: a.address(),
+            bytes0: a.bytes(),
+            addr1: b.address(),
+            bytes1: b.bytes(),
+        })
+        .collect();
+    plan_transfers_numeric(within, &pairs).map_err(map_err)
+}
 
 impl Transfer {
     fn contiguous(&self) -> bool {
@@ -270,54 +648,24 @@ impl Transfer {
 // TODO(rusty-bends-overhaul): the transfers copy every byte of every move once and no other
 // byte: each one's rows are exactly a run of consecutive moves (or pieces of one move), and
 // each extent lies inside its allocation.
+#[cfg_attr(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"), track_caller)]
 pub(super) fn transfers(moves: &[(Span, Span)], within: [Span; 2]) -> Result<Vec<Transfer>> {
-    let extent = |side: usize, first: Span, rows: u64, width: u64, pitch: u64| -> Result<Span> {
-        let len = (rows - 1).checked_mul(pitch).and_then(|n| n.checked_add(width)).ok_or("transfer overflow")?;
-        let off = first.address().checked_sub(within[side].address()).ok_or("a transfer outside its allocation")?;
-        Ok(within[side].subspan(off, len)?)
-    };
-    let one = |a: Span, b: Span| -> Result<Transfer> {
-        Ok(Transfer { sides: [extent(0, a, 1, a.bytes(), 0)?, extent(1, b, 1, b.bytes(), 0)?], rows: 1, width: a.bytes(), pitch: [a.bytes(); 2] })
-    };
-    let mut out: Vec<Transfer> = Vec::new();
-    for &(a, b) in moves {
-        if a.bytes() != b.bytes() || a.bytes() == 0 {
-            return Err("a Direct state copy changes size".into());
-        }
-        if a.bytes() > LARGEST_COPY {
-            let mut off = 0;
-            while off < a.bytes() {
-                let n = (a.bytes() - off).min(LARGEST_COPY);
-                out.push(one(a.subspan(off, n)?, b.subspan(off, n)?)?);
-                off += n;
-            }
-            continue;
-        }
-        if let Some(t) = out.last_mut() {
-            let gap = |side: usize, at: Span| -> Option<u64> {
-                let gap = at.address().checked_sub(t.sides[side].address())?;
-                let pitch = if t.rows == 1 { gap } else { t.pitch[side] };
-                (pitch >= t.width && pitch.checked_mul(t.rows) == Some(gap)).then_some(pitch)
-            };
-            if t.width == a.bytes() && t.rows < PITCHED_ROWS && (t.rows + 1) * t.width <= PITCHED_BYTES {
-                if let (Some(p0), Some(p1)) = (gap(0, a), gap(1, b)) {
-                    let rows = t.rows + 1;
-                    let both = [p0, p1] == [t.width; 2];
-                    let fits = |p: u64| (rows - 1) * p + t.width < 1 << 32;
-                    if (!both || rows * t.width <= LARGEST_COPY) && fits(p0) && fits(p1) {
-                        let first = [t.sides[0], t.sides[1]];
-                        *t = Transfer {
-                            sides: [extent(0, first[0], rows, t.width, p0)?, extent(1, first[1], rows, t.width, p1)?],
-                            rows,
-                            width: t.width,
-                            pitch: [p0, p1],
-                        };
-                        continue;
-                    }
-                }
-            }
-        }
-        out.push(one(a, b)?);
+    let regions = [
+        Region { base: within[0].address(), bytes: within[0].bytes() },
+        Region { base: within[1].address(), bytes: within[1].bytes() },
+    ];
+    let planned = plan_span_moves(moves, regions)?;
+    let mut out = Vec::with_capacity(planned.len());
+    for p in planned {
+        out.push(Transfer {
+            sides: [
+                within[0].subspan(p.off0, p.len0)?,
+                within[1].subspan(p.off1, p.len1)?,
+            ],
+            rows: p.rows,
+            width: p.width,
+            pitch: [p.pitch0, p.pitch1],
+        });
     }
     Ok(out)
 }
@@ -1596,10 +1944,16 @@ impl Snapshots {
         Ok(keep)
     }
 
+    /// What [`Self::stopped`] at `rows` will do (retaining an existing authorized slot vs copying
+    /// live state into a new stop slot).
+    pub(super) fn stop_plan(&self, rows: u64) -> StopPlan {
+        self.table.stop_plan(rows)
+    }
+
     /// A cancelled prompt pass, drained after `rows` rows: keep them, and the state behind them,
     /// for the request that asks again. The live state must still be the one at `rows`, unless
-    /// `consistent` is false (then the rows are held and no state behind them is kept). Returns
-    /// the slot the state went into.
+    /// `consistent` is false (then no live state is copied, while an already-held authorized
+    /// boundary keeps its lookahead row). Returns the slot the state went into.
     // TODO(rusty-bends-overhaul): a slot becomes readable only behind its finished copy.
     pub(super) fn stopped(
         &mut self,
@@ -1613,7 +1967,7 @@ impl Snapshots {
         let tiles = rows / self.table.tile().max(1);
         self.table.tiles_done(prompt, images, tiles);
         self.table.prefill_end(prompt, images, rows);
-        let kept = if consistent { self.table.keep_stop(prompt, images) } else { None };
+        let kept = self.table.keep_stop_with(prompt, images, consistent);
         if let Some(index) = kept {
             self.run(session, index, true, guard)?;
             self.table.tiles_done(prompt, images, tiles);
@@ -2271,7 +2625,7 @@ mod tests {
             let tiles = rows as u64 / self.dev.shape.tile;
             self.table.tiles_done(prompt, &[], tiles);
             self.table.prefill_end(prompt, &[], rows as u64);
-            if let Some(slot) = consistent.then(|| self.table.keep_stop(prompt, &[])).flatten() {
+            if let Some(slot) = self.table.keep_stop_with(prompt, &[], consistent) {
                 self.dev.keep(slot);
                 self.table.tiles_done(prompt, &[], tiles);
             }
@@ -2696,5 +3050,713 @@ mod tests {
             assert_eq!(copies[4], if save { (c, d) } else { (d, c) });
         }
         assert!(split_copies(&[[a, c]], true).is_err());
+    }
+
+    #[test]
+    fn bypass_cancel_block_retains_authorized_slots_without_copies_or_draft_work() {
+        let prompt: Vec<i32> = (0..120).map(|i| i * 7 + 1).collect();
+        let mut h = Engine::with(BLOCKS, 3, 0, ROWS);
+
+        // Warm the block-verifier table with a normal pass.
+        assert_eq!(h.request(&prompt, true, 16, None), Some(0));
+        let held = h.table.held_boundaries();
+        assert!(!held.is_empty());
+        let first_slot = held[0] as usize;
+
+        // Warm bypass cancelled right after the target drained `first_slot` rows (consistent=false:
+        // drafter, settle and snapshot copy are all skipped!): the existing authorized slot keeps
+        // its lookahead, and the next normal request resumes at `first_slot` with exact cold state
+        // (verified by `Engine::blocks` against `cold_blocks`).
+        let plan = h.table.plan_from(&prompt, &[], false, false, None);
+        assert!(plan.captures.is_empty());
+        assert_eq!(h.table.stop_plan(first_slot as u64), StopPlan::RetainExisting);
+        let mut pos = 0;
+        while pos < first_slot {
+            let w = next_block(&prompt, pos, BLOCKS.block as usize, None).min(first_slot - pos);
+            target_block(&mut h.dev.rows, &mut h.dev.index, &mut h.dev.live, &prompt, pos, w);
+            // Intentionally leave `h.dev.draft` dirty to prove the existing slot restores it.
+            h.dev.draft = h.noise();
+            pos += w;
+        }
+        let kept_before = (h.dev.kept.clone(), h.dev.kept_draft.clone());
+        h.stop_blocks(&prompt, &plan, first_slot, false);
+        assert_eq!((h.dev.kept.clone(), h.dev.kept_draft.clone()), kept_before, "bypass cancel must not overwrite any slot");
+        assert_eq!(h.request(&prompt, true, 8, None), Some(first_slot as u64));
+
+        // Warm bypass diverging AT `first_slot`: stop_plan is None, consistent=false keeps no
+        // lookahead, and retry reads from row 0.
+        let mut div = prompt[..first_slot].to_vec();
+        div.extend((0..prompt.len() - first_slot).map(|i| 50_000 + i as i32));
+        let plan = h.table.plan_from(&div, &[], false, false, None);
+        assert!(plan.captures.is_empty());
+        assert_eq!(h.table.stop_plan(first_slot as u64), StopPlan::None);
+        let mut pos = 0;
+        while pos < first_slot {
+            let w = next_block(&div, pos, BLOCKS.block as usize, None).min(first_slot - pos);
+            target_block(&mut h.dev.rows, &mut h.dev.index, &mut h.dev.live, &div, pos, w);
+            pos += w;
+        }
+        h.stop_blocks(&div, &plan, first_slot, false);
+        assert_eq!(h.request(&prompt, true, 8, None), Some(0));
+    }
+
+    #[test]
+    fn prefix_transfer_exact_fit_overflow_and_hard_failures() {
+        const BASE0: u64 = 0x1001_6000_8000_0000;
+        const BASE1: u64 = 0x1001_6004_0000_0000;
+        let w0 = Region { base: BASE0, bytes: 4096 };
+        let w1 = Region { base: BASE1, bytes: 8192 };
+
+        // Empty input always succeeds cleanly.
+        assert_eq!(plan_transfers_numeric([w0, w1], &[]).unwrap(), vec![]);
+        assert_eq!(
+            plan_transfers_numeric([Region { base: u64::MAX, bytes: 1 }, w1], &[]).unwrap(),
+            vec![]
+        );
+
+        // Exact fit on both sides (0 bytes remaining on side 0 and side 1).
+        let exact = [MovePair {
+            addr0: BASE0,
+            bytes0: 4096,
+            addr1: BASE1 + 4096,
+            bytes1: 4096,
+        }];
+        assert_eq!(
+            plan_transfers_numeric([w0, w1], &exact).unwrap(),
+            vec![PlannedTransfer {
+                off0: 0,
+                len0: 4096,
+                off1: 4096,
+                len1: 4096,
+                rows: 1,
+                width: 4096,
+                pitch0: 4096,
+                pitch1: 4096,
+            }]
+        );
+
+        // Exact fit of multi-row pitched transfer ending at the last byte of both allocations.
+        let pitched_w0 = Region { base: BASE0, bytes: 3 * 512 + 128 };
+        let pitched_w1 = Region { base: BASE1, bytes: 3 * 256 + 128 };
+        let pitched_exact: Vec<MovePair> = (0..4)
+            .map(|r| MovePair {
+                addr0: BASE0 + r * 512,
+                bytes0: 128,
+                addr1: BASE1 + r * 256,
+                bytes1: 128,
+            })
+            .collect();
+        assert_eq!(
+            plan_transfers_numeric([pitched_w0, pitched_w1], &pitched_exact).unwrap(),
+            vec![PlannedTransfer {
+                off0: 0,
+                len0: 3 * 512 + 128,
+                off1: 0,
+                len1: 3 * 256 + 128,
+                rows: 4,
+                width: 128,
+                pitch0: 512,
+                pitch1: 256,
+            }]
+        );
+
+        // 1 byte past the end on side 0 or side 1 is a hard failure (never split).
+        assert_eq!(
+            plan_transfers_numeric([Region { bytes: pitched_w0.bytes - 1, ..pitched_w0 }, pitched_w1], &pitched_exact),
+            Err(PlanError::OutOfRange)
+        );
+        assert_eq!(
+            plan_transfers_numeric([pitched_w0, Region { bytes: pitched_w1.bytes - 1, ..pitched_w1 }], &pitched_exact),
+            Err(PlanError::OutOfRange)
+        );
+
+        // 1 byte before base on side 0 or side 1 is a hard failure.
+        assert_eq!(
+            plan_transfers_numeric([w0, w1], &[MovePair { addr0: BASE0 - 1, bytes0: 128, addr1: BASE1, bytes1: 128 }]),
+            Err(PlanError::OutOfRange)
+        );
+        assert_eq!(
+            plan_transfers_numeric([w0, w1], &[MovePair { addr0: BASE0, bytes0: 128, addr1: BASE1 - 1, bytes1: 128 }]),
+            Err(PlanError::OutOfRange)
+        );
+
+        // 1 byte past end on single move and oversized (> 32 MiB) move on either side.
+        let big_w0 = Region { base: BASE0, bytes: LARGEST_COPY + 256 };
+        let big_w1 = Region { base: BASE1, bytes: LARGEST_COPY + 256 };
+        assert_eq!(
+            plan_transfers_numeric([big_w0, big_w1], &[MovePair { addr0: BASE0, bytes0: LARGEST_COPY + 257, addr1: BASE1, bytes1: LARGEST_COPY + 257 }]),
+            Err(PlanError::OutOfRange)
+        );
+        assert_eq!(
+            plan_transfers_numeric([big_w0, Region { bytes: LARGEST_COPY + 255, ..big_w1 }], &[MovePair { addr0: BASE0, bytes0: LARGEST_COPY + 256, addr1: BASE1, bytes1: LARGEST_COPY + 256 }]),
+            Err(PlanError::OutOfRange)
+        );
+
+        // Size mismatch and zero-byte moves are hard failures.
+        assert_eq!(
+            plan_transfers_numeric([w0, w1], &[MovePair { addr0: BASE0, bytes0: 128, addr1: BASE1, bytes1: 256 }]),
+            Err(PlanError::SizeMismatchOrEmpty)
+        );
+        assert_eq!(
+            plan_transfers_numeric([w0, w1], &[MovePair { addr0: BASE0, bytes0: 0, addr1: BASE1, bytes1: 0 }]),
+            Err(PlanError::SizeMismatchOrEmpty)
+        );
+
+        // Wrapping enclosing allocations overflow cleanly on either side.
+        let wrap = Region { base: u64::MAX - 64, bytes: 128 };
+        assert_eq!(
+            plan_transfers_numeric([wrap, w1], &[MovePair { addr0: u64::MAX - 64, bytes0: 32, addr1: BASE1, bytes1: 32 }]),
+            Err(PlanError::Overflow)
+        );
+        assert_eq!(
+            plan_transfers_numeric([w0, wrap], &[MovePair { addr0: BASE0, bytes0: 32, addr1: u64::MAX - 64, bytes1: 32 }]),
+            Err(PlanError::Overflow)
+        );
+
+        // Direct checked-side overflow and extent boundaries.
+        let full = Region { base: 0, bytes: u64::MAX };
+        assert_eq!(check_side_in_rust(full, 0, 0, 128, 128), SideOutcome::Invalid);
+        assert_eq!(check_side_in_rust(full, 0, 2, 128, 64), SideOutcome::Invalid);
+        assert_eq!(check_side_in_rust(full, 0, 64, 128, u64::MAX / 32), SideOutcome::Overflow);
+        assert_eq!(check_side_in_rust(full, 0, 2, 128, u64::MAX - 64), SideOutcome::Overflow);
+        assert_eq!(
+            check_side_in_rust(full, 0, 2, 128, STRICT_EXTENT_LIMIT - 129),
+            SideOutcome::Ok { offset: 0, len: STRICT_EXTENT_LIMIT - 1 }
+        );
+        assert_eq!(
+            check_side_in_rust(full, 0, 2, 128, STRICT_EXTENT_LIMIT - 128),
+            SideOutcome::ExtentLimit
+        );
+
+        // Huge move (`u64::MAX` bytes inside full 64-bit region) reports exact split count in O(1)
+        // via `BufferTooSmall` without overflow or allocating gigabytes.
+        let mut empty_out = [];
+        let expected_pieces = (u64::MAX - 1) / LARGEST_COPY + 1;
+        assert_eq!(
+            plan_into_in_rust([full, full], &[MovePair { addr0: 0, bytes0: u64::MAX, addr1: 0, bytes1: u64::MAX }], &mut empty_out),
+            Ok(PlanInto::BufferTooSmall(expected_pieces))
+        );
+        // Two moves near `u64::MAX` split cleanly instead of overflowing `(rows - 1) * pitch + width`.
+        let far_pair = [
+            MovePair { addr0: 0, bytes0: 128, addr1: 0, bytes1: 128 },
+            MovePair { addr0: u64::MAX - 128, bytes0: 128, addr1: 128, bytes1: 128 },
+        ];
+        assert_eq!(plan_transfers_numeric([full, full], &far_pair).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn prefix_transfer_limits_asymmetric_pitches_and_split_vs_reject() {
+        const BASE0: u64 = 0x1001_6000_8000_0000;
+        const BASE1: u64 = 0x1001_6010_0000_0000;
+        const MIB: u64 = 1 << 20;
+        let big = [Region { base: BASE0, bytes: 16 << 30 }, Region { base: BASE1, bytes: 16 << 30 }];
+
+        // Strict 4 GiB extent limit on side 0 (side 1 tiny): (2-1)*p + w == 2^32 - 1 coalesces; 2^32 splits.
+        let at_max_side0 = [
+            MovePair { addr0: BASE0, bytes0: 128, addr1: BASE1, bytes1: 128 },
+            MovePair { addr0: BASE0 + STRICT_EXTENT_LIMIT - 129, bytes0: 128, addr1: BASE1 + 128, bytes1: 128 },
+        ];
+        let coalesced0 = plan_transfers_numeric(big, &at_max_side0).unwrap();
+        assert_eq!(coalesced0.len(), 1);
+        assert_eq!((coalesced0[0].rows, coalesced0[0].len0, coalesced0[0].len1), (2, STRICT_EXTENT_LIMIT - 1, 256));
+
+        let at_4gib_side0 = [
+            MovePair { addr0: BASE0, bytes0: 128, addr1: BASE1, bytes1: 128 },
+            MovePair { addr0: BASE0 + STRICT_EXTENT_LIMIT - 128, bytes0: 128, addr1: BASE1 + 128, bytes1: 128 },
+        ];
+        let split0 = plan_transfers_numeric(big, &at_4gib_side0).unwrap();
+        assert_eq!(split0.len(), 2, "exact 4 GiB extent on side 0 must split cleanly");
+
+        // Symmetric strict 4 GiB extent limit on side 1 (side 0 tiny).
+        let at_max_side1 = [
+            MovePair { addr0: BASE0, bytes0: 128, addr1: BASE1, bytes1: 128 },
+            MovePair { addr0: BASE0 + 128, bytes0: 128, addr1: BASE1 + STRICT_EXTENT_LIMIT - 129, bytes1: 128 },
+        ];
+        let coalesced1 = plan_transfers_numeric(big, &at_max_side1).unwrap();
+        assert_eq!(coalesced1.len(), 1);
+        assert_eq!((coalesced1[0].rows, coalesced1[0].len0, coalesced1[0].len1), (2, 256, STRICT_EXTENT_LIMIT - 1));
+
+        let at_4gib_side1 = [
+            MovePair { addr0: BASE0, bytes0: 128, addr1: BASE1, bytes1: 128 },
+            MovePair { addr0: BASE0 + 128, bytes0: 128, addr1: BASE1 + STRICT_EXTENT_LIMIT - 128, bytes1: 128 },
+        ];
+        assert_eq!(plan_transfers_numeric(big, &at_4gib_side1).unwrap().len(), 2);
+
+        // Multi-row (3 rows) strict 4 GiB boundary: 2 * ((1<<31) - 65) + 128 = 4 GiB - 2 vs 4 GiB.
+        let p_ok = (1u64 << 31) - 65;
+        let p_over = (1u64 << 31) - 64;
+        let three = |p: u64| -> Vec<MovePair> {
+            (0..3).map(|r| MovePair { addr0: BASE0 + r * p, bytes0: 128, addr1: BASE1 + r * 256, bytes1: 128 }).collect()
+        };
+        let t_ok = plan_transfers_numeric(big, &three(p_ok)).unwrap();
+        assert_eq!((t_ok.len(), t_ok[0].rows, t_ok[0].len0), (1, 3, STRICT_EXTENT_LIMIT - 2));
+        let t_over = plan_transfers_numeric(big, &three(p_over)).unwrap();
+        assert_eq!(t_over.iter().map(|t| t.rows).collect::<Vec<_>>(), vec![2, 1]);
+
+        // Exact PITCHED_ROWS = 64 vs 65.
+        let rows65: Vec<MovePair> = (0..65)
+            .map(|r| MovePair { addr0: BASE0 + r * 512, bytes0: 128, addr1: BASE1 + r * 256, bytes1: 128 })
+            .collect();
+        assert_eq!(plan_transfers_numeric(big, &rows65[..64]).unwrap().iter().map(|t| t.rows).collect::<Vec<_>>(), vec![64]);
+        assert_eq!(plan_transfers_numeric(big, &rows65).unwrap().iter().map(|t| t.rows).collect::<Vec<_>>(), vec![64, 1]);
+
+        // Exact PITCHED_BYTES = 256 MiB (32 x 8 MiB) vs 33rd row.
+        let bytes33: Vec<MovePair> = (0..33)
+            .map(|r| MovePair { addr0: BASE0 + r * (16 * MIB), bytes0: 8 * MIB, addr1: BASE1 + r * (8 * MIB), bytes1: 8 * MIB })
+            .collect();
+        assert_eq!(plan_transfers_numeric(big, &bytes33[..32]).unwrap().iter().map(|t| t.rows).collect::<Vec<_>>(), vec![32]);
+        assert_eq!(plan_transfers_numeric(big, &bytes33).unwrap().iter().map(|t| t.rows).collect::<Vec<_>>(), vec![32, 1]);
+
+        // Asymmetric pitches: one side strided, other side contiguous => pitched limit (256 MiB), NOT 32 MiB contiguous limit.
+        let asym_s0_strided: Vec<MovePair> = (0..9)
+            .map(|r| MovePair { addr0: BASE0 + r * (64 * MIB), bytes0: 32 * MIB, addr1: BASE1 + r * (32 * MIB), bytes1: 32 * MIB })
+            .collect();
+        assert_eq!(
+            plan_transfers_numeric(big, &asym_s0_strided).unwrap().iter().map(|t| (t.rows, t.pitch0, t.pitch1)).collect::<Vec<_>>(),
+            vec![(8, 64 * MIB, 32 * MIB), (1, 32 * MIB, 32 * MIB)]
+        );
+        let asym_s1_strided: Vec<MovePair> = (0..9)
+            .map(|r| MovePair { addr0: BASE0 + r * (32 * MIB), bytes0: 32 * MIB, addr1: BASE1 + r * (64 * MIB), bytes1: 32 * MIB })
+            .collect();
+        assert_eq!(
+            plan_transfers_numeric(big, &asym_s1_strided).unwrap().iter().map(|t| (t.rows, t.pitch0, t.pitch1)).collect::<Vec<_>>(),
+            vec![(8, 32 * MIB, 64 * MIB), (1, 32 * MIB, 32 * MIB)]
+        );
+
+        // Both sides contiguous => capped at LARGEST_COPY = 32 MiB (16 x 2 MiB fits; 17th splits).
+        let contig17: Vec<MovePair> = (0..17)
+            .map(|r| MovePair { addr0: BASE0 + r * (2 * MIB), bytes0: 2 * MIB, addr1: BASE1 + r * (2 * MIB), bytes1: 2 * MIB })
+            .collect();
+        assert_eq!(plan_transfers_numeric(big, &contig17[..16]).unwrap().iter().map(|t| t.rows).collect::<Vec<_>>(), vec![16]);
+        assert_eq!(plan_transfers_numeric(big, &contig17).unwrap().iter().map(|t| t.rows).collect::<Vec<_>>(), vec![16, 1]);
+
+        // Oversized move (> 32 MiB) splits cleanly, and a subsequent move matching the tail width
+        // preserves existing coalescing semantics.
+        let split_then_follow = [
+            MovePair { addr0: BASE0, bytes0: LARGEST_COPY + 4096, addr1: BASE1, bytes1: LARGEST_COPY + 4096 },
+            MovePair { addr0: BASE0 + LARGEST_COPY + 8192, bytes0: 4096, addr1: BASE1 + LARGEST_COPY + 4096, bytes1: 4096 },
+        ];
+        let joined = plan_transfers_numeric(big, &split_then_follow).unwrap();
+        assert_eq!(
+            joined.iter().map(|t| (t.rows, t.width, t.pitch0, t.pitch1)).collect::<Vec<_>>(),
+            vec![(1, LARGEST_COPY, LARGEST_COPY, LARGEST_COPY), (2, 4096, 8192, 4096)]
+        );
+
+        // Disjoint/non-rising, pitch < width (overlapping), pitch change, and width change all split (never reject).
+        let non_rising = [
+            MovePair { addr0: BASE0 + 4096, bytes0: 128, addr1: BASE1, bytes1: 128 },
+            MovePair { addr0: BASE0, bytes0: 128, addr1: BASE1 + 128, bytes1: 128 },
+        ];
+        assert_eq!(plan_transfers_numeric(big, &non_rising).unwrap().len(), 2);
+        let overlap_pitch = [
+            MovePair { addr0: BASE0, bytes0: 256, addr1: BASE1, bytes1: 256 },
+            MovePair { addr0: BASE0 + 128, bytes0: 256, addr1: BASE1 + 256, bytes1: 256 },
+        ];
+        assert_eq!(plan_transfers_numeric(big, &overlap_pitch).unwrap().len(), 2);
+        let pitch_change = [
+            MovePair { addr0: BASE0, bytes0: 128, addr1: BASE1, bytes1: 128 },
+            MovePair { addr0: BASE0 + 512, bytes0: 128, addr1: BASE1 + 256, bytes1: 128 },
+            MovePair { addr0: BASE0 + 1280, bytes0: 128, addr1: BASE1 + 512, bytes1: 128 },
+        ];
+        assert_eq!(plan_transfers_numeric(big, &pitch_change).unwrap().iter().map(|t| t.rows).collect::<Vec<_>>(), vec![2, 1]);
+
+        // Contrast: moving the legal split move 1 byte past `within0` turns split into hard failure.
+        let tight = [Region { base: BASE0, bytes: STRICT_EXTENT_LIMIT - 1 }, big[1]];
+        assert_eq!(plan_transfers_numeric(tight, &at_4gib_side0), Err(PlanError::OutOfRange));
+    }
+
+    #[test]
+    fn prefix_transfer_descriptors_programs_and_real_family_staging_layouts() {
+        use crate::engine::direct_lanes::{copy_pages, stage_pieces, StagePairs};
+        use g2cf_exec::packets::{dag::Dag, SyncPool};
+
+        const MIB: u64 = 1 << 20;
+        let commands = Arena::hbm(0x1001_6000_5000_0000, 8 << 20).unwrap().backing();
+        let sync = SyncPool::new(0x1000_007f_fc50_0000, 512, 8, 640, 24).unwrap();
+        let mut hbm = Arena::hbm(0x1001_6001_0000_0000, 16 << 30).unwrap();
+        let slab = hbm.persistent(6 << 30, CACHE_LINE).unwrap();
+        let own = hbm.persistent(6 << 30, CACHE_LINE).unwrap();
+
+        // Real EdmaTransfer + Dag packet validation on asymmetric pitched, contiguous, and 4 GiB-split layouts.
+        let moves = vec![
+            // Asymmetric pitched run (4 rows, side 0 pitch 4 MiB, side 1 pitch 2 MiB, width 1 MiB)
+            (slab.subspan(0, MIB).unwrap(), own.subspan(0, MIB).unwrap()),
+            (slab.subspan(4 * MIB, MIB).unwrap(), own.subspan(2 * MIB, MIB).unwrap()),
+            (slab.subspan(8 * MIB, MIB).unwrap(), own.subspan(4 * MIB, MIB).unwrap()),
+            (slab.subspan(12 * MIB, MIB).unwrap(), own.subspan(6 * MIB, MIB).unwrap()),
+            // Cache-line-aligned strict 4 GiB boundary: 2 rows at 4 GiB - 128 coalesce, 3rd splits.
+            (slab.subspan(16 * MIB, CACHE_LINE).unwrap(), own.subspan(16 * MIB, CACHE_LINE).unwrap()),
+            (
+                slab.subspan(16 * MIB + STRICT_EXTENT_LIMIT - 2 * CACHE_LINE, CACHE_LINE).unwrap(),
+                own.subspan(16 * MIB + 256, CACHE_LINE).unwrap(),
+            ),
+            // Exact 4 GiB apart from the previous move => must split into its own transfer.
+            (
+                slab.subspan(16 * MIB + 512 * MIB, CACHE_LINE).unwrap(),
+                own.subspan(16 * MIB + 512, CACHE_LINE).unwrap(),
+            ),
+            (
+                slab.subspan(16 * MIB + 512 * MIB + STRICT_EXTENT_LIMIT - CACHE_LINE, CACHE_LINE).unwrap(),
+                own.subspan(16 * MIB + 768, CACHE_LINE).unwrap(),
+            ),
+        ];
+        let planned = transfers(&moves, [slab, own]).unwrap();
+        assert_eq!(planned.iter().map(|t| t.rows).collect::<Vec<_>>(), vec![4, 2, 1, 1]);
+        assert_eq!(pages(&planned), 2 * planned.len());
+        assert_eq!(copy_pages(&moves, Some([slab, own])).unwrap(), planned.len());
+
+        // Lower every transfer into real EdmaTransfer + Dag in both save and restore directions.
+        let starts = program_starts(&planned);
+        assert_eq!(starts[0], 0);
+        for save in [true, false] {
+            for (k, &first) in starts.iter().enumerate() {
+                let end = starts.get(k + 1).copied().unwrap_or(planned.len());
+                let nodes: Vec<Node> = planned[first..end]
+                    .iter()
+                    .map(|t| Ok(Node { op: Operation::Edma(t.edma(save)?), after: vec![] }))
+                    .collect::<Result<_>>()
+                    .unwrap();
+                let dag = Dag::new(&nodes, &[slab, own], commands, &[], &sync).unwrap();
+                assert_eq!(dag.increments() as usize, end - first);
+            }
+        }
+
+        // Real family staging patterns (Gemma4 / Inkling2 / Qwen3 / Qwen4: `within: Some(...)`) vs
+        // Muse Glimmer linear fallback (`within: None`).
+        let mut stage_chunks = Vec::new();
+        for c in 0..4u64 {
+            let mut pairs = Vec::new();
+            for layer in 0..16u64 {
+                let off_s = layer * (8 * MIB) + c * (2 * MIB);
+                let off_l = layer * (4 * MIB) + c * MIB;
+                pairs.push((slab.subspan(off_s, MIB).unwrap(), own.subspan(off_l, MIB).unwrap()));
+            }
+            stage_chunks.push(pairs);
+        }
+        let state_form: Vec<(Span, Span)> = (0..48u64)
+            .map(|l| (slab.subspan((512 + 4 * l) * MIB, 3 * MIB).unwrap(), own.subspan((512 + 3 * l) * MIB, 3 * MIB).unwrap()))
+            .collect();
+        let spared: Vec<(Span, Span)> = (0..16u64)
+            .map(|l| (slab.subspan(l * (8 * MIB), 2048).unwrap(), own.subspan((1024 * MIB) + l * 2048, 2048).unwrap()))
+            .collect();
+        let pitched_stage = StagePairs {
+            save: vec![state_form.clone()],
+            load: vec![state_form.clone()],
+            chunks: stage_chunks.clone(),
+            spared: spared.clone(),
+            within: Some([slab, own]),
+        };
+        // 1 transfer for 48-row state (save) + 1 (load) + 2 * (4 chunks * 1 transfer + 1 spared transfer) = 12 pages.
+        assert_eq!(pitched_stage.pages().unwrap(), 12);
+
+        // Muse Glimmer fallback (`within: None`) stays strictly on linear `stage_pieces` without pitched coalescing.
+        let muse_stage = StagePairs {
+            save: vec![state_form.clone()],
+            load: vec![state_form],
+            chunks: stage_chunks,
+            spared,
+            within: None,
+        };
+        assert_eq!(
+            copy_pages(&muse_stage.chunks[0], None).unwrap(),
+            stage_pieces(&muse_stage.chunks[0], true).unwrap().len()
+        );
+        assert_eq!(muse_stage.pages().unwrap(), 48 + 48 + 2 * (4 * 16 + 16));
+    }
+
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn prefix_transfer_differential_rust_vs_openrattle() {
+        use gaudium_base::both::{self, Dice, Part, Same};
+
+        const MIB: u64 = 1 << 20;
+        let mut d = Dice(0x9330_cafe);
+        let mut hits = [0usize; 8];
+
+        let compare_both = |within: [Region; 2], moves: &[MovePair], hits: &mut [usize; 8]| {
+            let rust_res = plan_in_rust(within, moves);
+            let (ans, same) = both::compare(
+                Part::Bounds,
+                moves.len().saturating_mul(std::mem::size_of::<MovePair>()),
+                || Same(rust_res.clone()),
+                || Same(rattle::plan_in_rattle(within, moves)),
+            );
+            assert!(same, "Rust and OpenRattle differed on within={within:?} moves={moves:?}");
+            match &ans.0 {
+                Ok(list) if list.is_empty() => hits[0] += 1,
+                Ok(list) => {
+                    if list.iter().any(|t| t.rows > 1 && !(t.pitch0 == t.width && t.pitch1 == t.width)) {
+                        hits[1] += 1; // coalesced pitched
+                    }
+                    if list.iter().any(|t| t.rows > 1 && t.pitch0 == t.width && t.pitch1 == t.width) {
+                        hits[2] += 1; // coalesced contiguous
+                    }
+                    if list.len() > moves.len() {
+                        hits[3] += 1; // split oversized move
+                    }
+                    if list.len() > 1 && list.len() <= moves.len() {
+                        hits[4] += 1; // split across limit / gap / width
+                    }
+                    for t in list {
+                        assert!(t.rows >= 1 && t.rows <= PITCHED_ROWS);
+                        assert!(t.width >= 1 && t.width <= LARGEST_COPY);
+                        assert!(t.rows * t.width <= PITCHED_BYTES);
+                        assert!(t.pitch0 >= t.width && t.pitch1 >= t.width);
+                        assert!(!(t.rows == 1 || (t.pitch0 == t.width && t.pitch1 == t.width)) || t.rows * t.width <= LARGEST_COPY);
+                        assert_eq!(t.len0, (t.rows - 1) * t.pitch0 + t.width);
+                        assert_eq!(t.len1, (t.rows - 1) * t.pitch1 + t.width);
+                        assert!(t.len0 < STRICT_EXTENT_LIMIT && t.len1 < STRICT_EXTENT_LIMIT);
+                        assert!(t.off0.checked_add(t.len0).is_some_and(|e| e <= within[0].bytes));
+                        assert!(t.off1.checked_add(t.len1).is_some_and(|e| e <= within[1].bytes));
+                    }
+                }
+                Err(PlanError::SizeMismatchOrEmpty) => hits[5] += 1,
+                Err(PlanError::OutOfRange) => hits[6] += 1,
+                Err(PlanError::Overflow) => hits[7] += 1,
+            }
+        };
+
+        // Deterministic boundary & overflow corpus (including exact fit, 1 past, strict 4 GiB, asymmetric pitches, u64::MAX).
+        let base0 = 0x1001_6000_8000_0000u64;
+        let base1 = 0x1001_6010_0000_0000u64;
+        let big = [Region { base: base0, bytes: 16 << 30 }, Region { base: base1, bytes: 16 << 30 }];
+        compare_both(big, &[], &mut hits);
+        compare_both([Region { base: u64::MAX - 32, bytes: 64 }, big[1]], &[MovePair { addr0: u64::MAX - 32, bytes0: 16, addr1: base1, bytes1: 16 }], &mut hits);
+        compare_both([big[0], Region { base: u64::MAX - 32, bytes: 64 }], &[MovePair { addr0: base0, bytes0: 16, addr1: u64::MAX - 32, bytes1: 16 }], &mut hits);
+        compare_both(big, &[MovePair { addr0: base0, bytes0: 128, addr1: base1, bytes1: 128 }, MovePair { addr0: base0 + STRICT_EXTENT_LIMIT - 129, bytes0: 128, addr1: base1 + 128, bytes1: 128 }], &mut hits);
+        compare_both(big, &[MovePair { addr0: base0, bytes0: 128, addr1: base1, bytes1: 128 }, MovePair { addr0: base0 + STRICT_EXTENT_LIMIT - 128, bytes0: 128, addr1: base1 + 128, bytes1: 128 }], &mut hits);
+        compare_both(big, &[MovePair { addr0: base0, bytes0: 128, addr1: base1, bytes1: 128 }, MovePair { addr0: base0 + 128, bytes0: 128, addr1: base1 + STRICT_EXTENT_LIMIT - 129, bytes1: 128 }], &mut hits);
+        compare_both(big, &[MovePair { addr0: base0, bytes0: 128, addr1: base1, bytes1: 128 }, MovePair { addr0: base0 + 128, bytes0: 128, addr1: base1 + STRICT_EXTENT_LIMIT - 128, bytes1: 128 }], &mut hits);
+
+        // Adversarial `plan_into` comparison (exact `BufferTooSmall` on `u64::MAX` move, zero OOM).
+        let full = Region { base: 0, bytes: u64::MAX };
+        let huge = [MovePair { addr0: 0, bytes0: u64::MAX, addr1: 0, bytes1: u64::MAX }];
+        let mut r_out = [];
+        let mut rt_out = [];
+        assert_eq!(
+            plan_into_in_rust([full, full], &huge, &mut r_out),
+            rattle::plan_into_in_rattle([full, full], &huge, &mut rt_out)
+        );
+        // Tight buffer vs exact buffer on multi-piece split.
+        let split_case = [
+            MovePair { addr0: base0, bytes0: 3 * LARGEST_COPY + 4096, addr1: base1, bytes1: 3 * LARGEST_COPY + 4096 },
+            MovePair { addr0: base0 + 4 * LARGEST_COPY, bytes0: 4096, addr1: base1 + 4 * LARGEST_COPY, bytes1: 4096 },
+        ];
+        for cap in [0usize, 1, 3, 4, 5] {
+            let zero = PlannedTransfer { off0: 0, len0: 0, off1: 0, len1: 0, rows: 0, width: 0, pitch0: 0, pitch1: 0 };
+            let mut a = vec![zero; cap];
+            let mut b = vec![zero; cap];
+            let ra = plan_into_in_rust(big, &split_case, &mut a);
+            let rb = rattle::plan_into_in_rattle(big, &split_case, &mut b);
+            assert_eq!(ra, rb, "cap={cap}");
+            if let Ok(PlanInto::Ok(n)) = ra {
+                assert_eq!(&a[..n], &b[..n], "cap={cap}");
+            }
+        }
+
+        // 5,000 seeded randomized scenarios covering exact bounds, overflows, asymmetric pitches,
+        // 4 GiB boundaries, contiguous vs pitched limits, splits, and disjoint/illegal moves.
+        for _ in 0..5_000 {
+            let scenario = d.below(10);
+            let (within, moves) = match scenario {
+                0 => {
+                    // Structured pitched run near row / byte / 4 GiB limits.
+                    let w = [128, 4096, MIB, 8 * MIB, 16 * MIB, 32 * MIB][d.below(6)];
+                    let n = 1 + d.below(70);
+                    let p0 = match d.below(4) {
+                        0 => w,
+                        1 => w + 128 * (1 + d.below(16) as u64),
+                        2 => STRICT_EXTENT_LIMIT.saturating_sub(w + d.below(3) as u64),
+                        _ => (STRICT_EXTENT_LIMIT / 2).saturating_sub(w / 2).saturating_add(d.below(4) as u64),
+                    };
+                    let p1 = match d.below(4) {
+                        0 => w,
+                        1 => w + 256 * (1 + d.below(16) as u64),
+                        2 => STRICT_EXTENT_LIMIT.saturating_sub(w + d.below(3) as u64),
+                        _ => w * 2,
+                    };
+                    let moves: Vec<MovePair> = (0..n as u64)
+                        .map(|r| MovePair {
+                            addr0: base0.saturating_add(r.saturating_mul(p0)),
+                            bytes0: w,
+                            addr1: base1.saturating_add(r.saturating_mul(p1)),
+                            bytes1: w,
+                        })
+                        .collect();
+                    let span0 = (n as u64).saturating_mul(p0).saturating_add(w).min(128 << 30);
+                    let span1 = (n as u64).saturating_mul(p1).saturating_add(w).min(128 << 30);
+                    let slack0 = if d.below(5) == 0 { span0.saturating_sub(1) } else { span0 };
+                    let slack1 = if d.below(5) == 0 { span1.saturating_sub(1) } else { span1 };
+                    ([Region { base: base0, bytes: slack0 }, Region { base: base1, bytes: slack1 }], moves)
+                }
+                1 => {
+                    // Contiguous both-sides run around 32 MiB limit.
+                    let w = [128, 64 * 1024, 2 * MIB, 4 * MIB, 16 * MIB, 32 * MIB][d.below(6)];
+                    let n = 1 + d.below(20);
+                    let moves: Vec<MovePair> = (0..n as u64)
+                        .map(|r| MovePair { addr0: base0 + r * w, bytes0: w, addr1: base1 + r * w, bytes1: w })
+                        .collect();
+                    (big, moves)
+                }
+                2 => {
+                    // Oversized moves (> 32 MiB) mixed with normal moves.
+                    let n = 1 + d.below(4);
+                    let mut off = 0u64;
+                    let mut moves = Vec::new();
+                    for _ in 0..n {
+                        let sz = if d.below(2) == 0 { LARGEST_COPY + 1 + d.below(64 * MIB as usize) as u64 } else { 4096 };
+                        moves.push(MovePair { addr0: base0 + off, bytes0: sz, addr1: base1 + off, bytes1: sz });
+                        off += sz + 4096;
+                    }
+                    (big, moves)
+                }
+                3 => {
+                    // Size mismatch or zero-length moves.
+                    let b0 = if d.below(2) == 0 { 0 } else { 128 * (1 + d.below(8) as u64) };
+                    let b1 = if d.below(2) == 0 { 0 } else { b0 + 128 };
+                    (big, vec![MovePair { addr0: base0, bytes0: b0, addr1: base1, bytes1: b1 }])
+                }
+                4 => {
+                    // Wrapping region overflow.
+                    let r_bad = Region { base: u64::MAX - d.below(1024) as u64, bytes: 1025 + d.below(4096) as u64 };
+                    let within = if d.below(2) == 0 { [r_bad, big[1]] } else { [big[0], r_bad] };
+                    (within, vec![MovePair { addr0: within[0].base, bytes0: 64, addr1: within[1].base, bytes1: 64 }])
+                }
+                5 => (big, vec![]),
+                _ => {
+                    // Disjoint / random offsets, possibly below base or past end.
+                    let n = 1 + d.below(12);
+                    let cap0 = 64 * MIB;
+                    let cap1 = 64 * MIB;
+                    let within = [Region { base: base0, bytes: cap0 }, Region { base: base1, bytes: cap1 }];
+                    let moves: Vec<MovePair> = (0..n)
+                        .map(|_| {
+                            let w = [128, 256, 4096, 65536][d.below(4)];
+                            let a0 = match d.below(6) {
+                                0 => base0.saturating_sub(1 + d.below(256) as u64),
+                                1 => base0 + cap0 - w + 1,
+                                _ => base0 + d.below((cap0 - w) as usize) as u64,
+                            };
+                            let a1 = match d.below(6) {
+                                0 => base1.saturating_sub(1 + d.below(256) as u64),
+                                1 => base1 + cap1 - w + 1,
+                                _ => base1 + d.below((cap1 - w) as usize) as u64,
+                            };
+                            MovePair { addr0: a0, bytes0: w, addr1: a1, bytes1: w }
+                        })
+                        .collect();
+                    (within, moves)
+                }
+            };
+            compare_both(within, &moves, &mut hits);
+        }
+
+        for (idx, count) in hits.iter().enumerate() {
+            assert!(*count >= 25, "branch {idx} exercised only {count} times: {hits:?}");
+        }
+        let report = both::report();
+        let line = report.lines().find(|l| l.contains("Bounds:")).expect("Bounds report line");
+        assert!(line.contains(" 0 differ"), "{line}");
+    }
+
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    const CLOSE_GUARD_CASE: &str = "GAUDIUM_TEST_DIRECT_PREFIX_CLOSE_CASE";
+
+    /// Subprocess helper for `direct_prefix_executes_openrattle_before_card_open_and_falls_back_after`.
+    /// Does nothing unless `GAUDIUM_TEST_DIRECT_PREFIX_CLOSE_CASE` is set.
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn direct_prefix_card_open_guard_child() {
+        use crate::engine::direct_lanes::{copy_pages, StagePairs};
+        use gaudium_base::{before_a_card, both};
+
+        let Ok(mode) = std::env::var(CLOSE_GUARD_CASE) else {
+            return;
+        };
+        let mut hbm = Arena::hbm(0x1001_6001_0000_0000, 1 << 30).unwrap();
+        let slab = hbm.persistent(256 << 20, CACHE_LINE).unwrap();
+        let own = hbm.persistent(256 << 20, CACHE_LINE).unwrap();
+        let moves: Vec<(Span, Span)> = (0..8u64)
+            .map(|r| (slab.subspan(r * (4 << 20), 1 << 20).unwrap(), own.subspan(r * (2 << 20), 1 << 20).unwrap()))
+            .collect();
+        let stage = StagePairs {
+            save: vec![moves.clone()],
+            load: vec![moves.clone()],
+            chunks: vec![moves.clone()],
+            spared: vec![],
+            within: Some([slab, own]),
+        };
+
+        // Before card open: Rattle is open; zero calls recorded behind close.
+        assert!(!both::closed());
+        let pre_transfers = transfers(&moves, [slab, own]).unwrap();
+        let pre_pages = copy_pages(&moves, Some([slab, own])).unwrap();
+        let pre_stage_pages = stage.pages().unwrap();
+        assert_eq!((pre_transfers.len(), pre_pages, pre_stage_pages), (1, 1, 4));
+        assert!(both::calls_behind_the_close().is_empty());
+
+        // Production card-open routing guard closes Rattle for the rest of the process.
+        before_a_card().unwrap();
+        assert!(both::closed());
+
+        // After card open: falls back to Rust control with identical answers and records behind-close calls.
+        let post_transfers = transfers(&moves, [slab, own]).unwrap();
+        let post_pages = copy_pages(&moves, Some([slab, own])).unwrap();
+        let post_stage_pages = stage.pages().unwrap();
+        assert_eq!(post_transfers, pre_transfers);
+        assert_eq!(post_pages, pre_pages);
+        assert_eq!(post_stage_pages, pre_stage_pages);
+
+        let behind = both::calls_behind_the_close();
+        if mode == "rust" {
+            assert!(behind.is_empty(), "GAUDIUM_RATTLE=rust should never hit behind-close: {behind:?}");
+        } else {
+            assert!(
+                behind.iter().any(|(place, calls)| place.contains("Bounds for ") && *calls >= 1),
+                "mode={mode}: expected behind-close Bounds call, got {behind:?}"
+            );
+        }
+        println!("\n{}", both::report());
+        println!("direct-prefix-guard-ok:{mode}");
+    }
+
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn direct_prefix_executes_openrattle_before_card_open_and_falls_back_after() {
+        use std::process::Command;
+
+        for mode in ["rattle", "both", "rust"] {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "engine::direct_prefix::tests::direct_prefix_card_open_guard_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CLOSE_GUARD_CASE, mode)
+                .env("GAUDIUM_RATTLE", mode)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "mode={mode}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+            assert!(stdout.contains(&format!("direct-prefix-guard-ok:{mode}")), "{stdout}");
+            if mode == "both" {
+                assert!(
+                    stdout.lines().any(|l| l.starts_with("Bounds: 6 calls") && l.contains(" 0 differ")),
+                    "mode=both missing Bounds comparison report:\n{stdout}"
+                );
+            }
+            if mode != "rust" {
+                assert!(
+                    stderr.contains("runs in Rust and not in Rattle: this process holds a card"),
+                    "mode={mode} missing card-open fallback notice:\n{stderr}"
+                );
+                assert!(
+                    stdout.contains("with a card, in Rust alone: Bounds for "),
+                    "mode={mode} missing behind-close summary:\n{stdout}"
+                );
+            }
+        }
     }
 }

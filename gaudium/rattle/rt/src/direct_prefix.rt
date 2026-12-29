@@ -1,0 +1,29 @@
+//! Checked two-sided pitched extent, offset, limit, coalescing and split decisions for the
+//! shared Direct prefix transfer planner (`gaudium/src/engine/direct_prefix.rs` and
+//! `gaudium/src/engine/direct_lanes/staging.rs`).
+//!
+//! No FFI function takes a `requires`: Rust calls across with arbitrary `u64` inputs and slices,
+//! and `#![never_panics]` holds across all inputs.
+#![dialect(Rust)]
+
+pub(crate) mod plan;
+
+use plan::{MovePair, PlanSummary, PlannedTransfer, Region};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_direct_prefix_plan(
+    within0_base: u64,
+    within0_bytes: u64,
+    within1_base: u64,
+    within1_bytes: u64,
+    moves: &[MovePair],
+    out: &mut [PlannedTransfer],
+    summary: &mut PlanSummary,
+) {
+    *summary = plan::plan_transfers(
+        Region { base: within0_base, bytes: within0_bytes },
+        Region { base: within1_base, bytes: within1_bytes },
+        moves,
+        out,
+    );
+}

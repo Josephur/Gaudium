@@ -165,16 +165,28 @@ impl Drop for LoadStopClaim {
 /// Sends SIGTERM to `child` once it catches the signal, and returns whether it was sent. Before
 /// that the signal would end it without the clean way out its handler leads to.
 // TODO(rusty-bends-overhaul): only an unreaped child of this process is ever signalled.
+pub fn stop_child(child: &crate::process::Child) -> bool {
+    let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap_or_default();
+    catches(&status, SIGTERM) && terminate(child)
+}
+
+/// The signal goes through the handle of the child's launch, which reaches that child or nobody.
+/// The status above was read by number. A handle that still takes a signal proves that the child
+/// was not reaped when it was read, so no other process had the number then.
+#[cfg(feature = "openrattle-native")]
+fn terminate(child: &crate::process::Child) -> bool {
+    child.terminate().is_ok()
+}
+
+#[cfg(not(feature = "openrattle-native"))]
 #[allow(unsafe_code)]
-pub fn stop_child(child: &std::process::Child) -> bool {
+fn terminate(child: &crate::process::Child) -> bool {
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
-    let pid = child.id();
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     // SAFETY: `kill` takes two integers. The caller owns the child and has not reaped it (it has
     // no other way to lose the pid), so the pid cannot belong to another process.
-    catches(&status, SIGTERM) && unsafe { kill(pid as i32, SIGTERM) } == 0
+    unsafe { kill(child.id() as i32, SIGTERM) == 0 }
 }
 
 /// Whether a process with this `/proc/<pid>/status` has a handler of its own for `sig`.
