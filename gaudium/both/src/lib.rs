@@ -15,10 +15,12 @@ pub mod c_error;
 #[cfg(not(feature = "openrattle-native"))]
 pub mod process {
     #[cfg(target_os = "linux")]
-    pub use crate::queue_waiter::QueueWaiter;
+    pub use crate::{inherit_fd::InheritFd, queue_waiter::QueueWaiter};
     pub use std::process::{Child, Command, ExitStatus, Output, Stdio};
 }
 
+#[cfg(all(target_os = "linux", not(feature = "openrattle-native")))]
+mod inherit_fd;
 #[cfg(all(target_os = "linux", not(feature = "openrattle-native")))]
 mod queue_waiter;
 
