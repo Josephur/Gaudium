@@ -451,6 +451,12 @@ class RapidTest(unittest.TestCase):
         # A clean close after `closing` is an ordinary session. Nothing may follow `closing` but `closed`.
         clean = whole+"RAPID\tclosing\tidle\nRAPID\tclosed\n"
         self.assertTrue(results.parse(clean)["ok"])
+        # A runner that ends well behind a stop or an error must not turn the session into a complete one.
+        for why in ("stop","error"):
+            ended = whole+f"RAPID\tclosing\t{why}\nRAPID\tdrained\nRAPID\tclosed\n"
+            with self.assertRaises(ValueError):results.parse(ended)
+            kept = results.parse(ended,partial=True)
+            self.assertEqual((kept["partial"],kept["ok"],len(kept["rounds"])),(True,False,1))
         with self.assertRaises(ValueError):results.parse(whole+"RAPID\tclosing\tidle\n"+second,partial=True)
         with self.assertRaises(ValueError):results.parse("RAPID\tclosing\tstop\n",partial=True)
 

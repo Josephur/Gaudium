@@ -167,6 +167,14 @@ impl<'a> OwnerEnd<'a> {
         Self { teardown, pending: None, asked }
     }
 
+    /// A Rapid run that a stop cut short is a partial session, also behind a clean close: the owner
+    /// ends with the stop as its error, and the runner never reports `closed`.
+    // TODO(rusty-bends-overhaul): with a Rapid run attached, `close` returns no stop as a success.
+    #[cfg(any(test, feature = "rapid-family"))]
+    fn tell_stops(&mut self) {
+        self.asked = || false;
+    }
+
     fn arm_unwind(&mut self, cause: Option<String>) {
         self.pending = cause;
     }
@@ -2299,6 +2307,21 @@ fn stop_and_repeated_cause_outcomes_preserve_recovery_and_close_preference() {
         assert_eq!(ended.is_ok(), !scal_err);
         assert_eq!(*teardown.lock().unwrap(), expected);
     }
+
+    // The same stop with a Rapid run attached: the runner must see an unfinished session.
+    let teardown = Teardown::default();
+    let mut last = OwnerEnd::with_stop(&teardown, || true);
+    last.tell_stops();
+    let mut closes = None;
+    let ended = last.close(
+        true,
+        Err(stop.into()),
+        HookSession { look: Some(|| {}), end: || Ok(()) },
+        || Ok::<_, &'static str>(()),
+        |failed, retired, closed| closes = Some((failed, retired, closed)),
+    );
+    assert_eq!(ended.unwrap_err().to_string(), stop);
+    assert_eq!(closes, Some((true, true, true)), "the runner may still report a clean drain");
 
     // Repeated cause wrapped by close upgrades the teardown note while still containing the early error.
     let (commands, rx) = mpsc::sync_channel::<Request>(0);
