@@ -267,6 +267,25 @@ pub(crate) fn refused_rows(why: &str) -> Option<usize> {
     why.split_once(READING)?.1.split(' ').next()?.parse().ok()
 }
 
+/// Release every resident program and close the session, preserving errors in operation order.
+// TODO(rusty-bends-overhaul): every program is released once and the session closed once, whatever fails,
+// and Ok only if every step is.
+pub(crate) fn release_and_close<S, P, R: Into<Boxed>, C: Into<Boxed>>(
+    settled: impl IntoIterator<Item = Result<(), String>>,
+    mut session: S,
+    programs: impl IntoIterator<Item = P>,
+    mut release: impl FnMut(&mut S, P) -> Result<(), R>,
+    close: impl FnOnce(S) -> Result<(), C>,
+) -> Result<(), Boxed> {
+    let mut failed: Vec<Boxed> = settled.into_iter().filter_map(|r| Some(r.err()?.into())).collect();
+    failed.extend(programs.into_iter().filter_map(|p| Some(release(&mut session, p).err()?.into())));
+    failed.extend(close(session).err().map(Into::into));
+    if failed.len() < 2 {
+        return failed.pop().map_or(Ok(()), Err);
+    }
+    Err(failed.iter().map(ToString::to_string).collect::<Vec<_>>().join("; then ").into())
+}
+
 /// The server's side of a worker: what ended it, where a request did. A worker that closed cleanly
 /// lets the next request load the model again, but not over and over for an error that stays.
 pub(crate) struct Repeats {

@@ -4,6 +4,7 @@
 //! Where a number does not fit 64 bits the library says so, and these give `None`: the Rust functions they stand for
 //! end the process there, which is left to the caller.
 pub mod circuit_breaker;
+pub mod ctx_budget;
 pub mod prefix_park;
 pub mod snapshot_mem;
 pub mod snapshot_slots;
