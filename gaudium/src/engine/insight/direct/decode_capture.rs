@@ -69,6 +69,10 @@ impl Plan {
         }))
     }
 
+    pub(crate) fn units(&self) -> impl Iterator<Item = usize> + '_ {
+        self.tensors.iter().map(|(_, unit)| *unit as usize)
+    }
+
     pub(crate) fn bind(self, source: &dyn TapSource) -> Result<Capture, String> {
         let width_bytes = u64::from(self.geometry.hidden) * 2;
         if width_bytes == 0 || width_bytes > self.hidden_stride {

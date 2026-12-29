@@ -17,6 +17,7 @@ pub(super) struct DirectFront {
     count: usize,
     taps: usize,
     capture: usize,
+    #[cfg(test)]
     decode_capture: bool,
     store: usize,
     steer: usize,
@@ -77,6 +78,7 @@ impl DirectFront {
         self.capture > 0
     }
 
+    #[cfg(test)]
     pub(super) fn captures_decode(&self) -> bool {
         self.decode_capture
     }
@@ -342,6 +344,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         count: front_count,
         taps: direct_tap_args,
         capture: capture_args,
+        #[cfg(test)]
         decode_capture: capture_args != 0 && !nic_options.captures_prompts_only(),
         store: direct_store_args,
         steer: direct_steer_args,

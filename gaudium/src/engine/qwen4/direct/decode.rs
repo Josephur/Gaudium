@@ -353,6 +353,7 @@ struct Load {
     vision: Option<(VisionSpec, Site)>,
     remote: Option<Arc<crate::engine::shared::worker_remote::Remote>>,
     taps: Option<DirectPlan>,
+    capture: Option<crate::engine::insight::direct::decode_capture::Plan>,
     prefix_slots: u64,
     /// Prompts kept on disk (`--prompt-store`), of a block verifier, and what their key says of
     /// the weights.
@@ -553,6 +554,7 @@ pub(in crate::engine) struct Admitted {
     diagnostic: Option<&'static str>,
     fp8: super::weights::packed::Fp8Source,
     taps: Option<DirectPlan>,
+    capture: Option<crate::engine::insight::direct::decode_capture::Plan>,
     draft: Option<speculative::Config>,
     steer: Option<crate::engine::direct_steer::SteerPlan>,
     site: Option<(VisionSpec, Site)>,
@@ -564,6 +566,20 @@ pub(in crate::engine) struct Admitted {
 /// start runs ahead of the load, and ahead of the calibration that measures its table.
 pub(crate) fn admit_load(cfg: &EngineConfig, options: super::Options, readout: Option<&Path>, profile: bool) -> Reply<()> {
     admit(cfg, Ask { resume: None, options, readout, profile, remote: false }, false).map(drop)
+}
+
+pub(in crate::engine) fn capture_plan(cfg: &EngineConfig, spec: &ModelSpec, options: super::Options) -> Reply<Option<crate::engine::insight::direct::decode_capture::Plan>> {
+    let opts = crate::nic::options::get();
+    if opts.capture_dir.is_none() {
+        return Ok(None);
+    }
+    if options.schedule != Schedule::Token || cfg.fp8_calibrate {
+        return Err("--tap-capture requires the Qwen4 Direct token or block-verifier schedule and a generation load".into());
+    }
+    let bf16 = cfg.precision.of_checkpoint(spec) == WeightPrecision::Bf16
+        && !spec.fp8_quantized && !spec.fp8_weights && !spec.fp8_moe_experts
+        && cfg.kv_fp8_values != Some(true);
+    crate::engine::insight::direct::decode_capture::Plan::selected(&super::super::insight::tap_model(spec), cfg.lanes, bf16)
 }
 
 /// The HBM a load of one lane of `cfg` reserves: the plan of the engine [`admit`] chooses for it, the
@@ -585,6 +601,9 @@ pub(crate) fn serving_bytes(cfg: &EngineConfig, options: super::Options, readout
 // one order, for the load and for the check before it.
 pub(in crate::engine) fn admit(cfg: &EngineConfig, ask: Ask<'_>, settle: bool) -> Reply<Admitted> {
     let Ask { resume, options, readout, profile, remote } = ask;
+    if cfg.fp8_calibrate && crate::nic::options::get().capture_dir.is_some() {
+        return Err("--tap-capture requires a Qwen4 Direct generation load".into());
+    }
     // TODO(rusty-bends-overhaul): a calibration measures an ordinary BF16 load that keeps no prompt.
     let calib = Calibration::of(cfg, !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto))?;
     let measured;
@@ -626,6 +645,7 @@ pub(in crate::engine) fn admit(cfg: &EngineConfig, ask: Ask<'_>, settle: bool) -
         return Err("--q4-direct needs one lane and a context that is a multiple of 4096 up to 1048576".into());
     }
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
+    let capture = capture_plan(cfg, &spec, options)?;
     let taps_here = !remote && profile;
     let diagnostic = options.diagnostic(cfg, readout.is_some(), resume.is_some(), taps_here);
     let fp8 = direct_precision(cfg, &mut spec, diagnostic).map_err(|e| e.to_string())?;
@@ -667,7 +687,7 @@ pub(in crate::engine) fn admit(cfg: &EngineConfig, ask: Ask<'_>, settle: bool) -
     }
     let ple_prefix_reserve = super::super::ple_storage::direct_prefix_reserve(cfg);
     crate::engine::qwen4_ple::plan_direct_ple(cfg)?;
-    Ok(Admitted { cfg: cfg.clone(), spec, resume: resume.map(Path::to_owned), diagnostic, fp8, taps, draft, steer, site, ple_prefix_reserve, calib })
+    Ok(Admitted { cfg: cfg.clone(), spec, resume: resume.map(Path::to_owned), diagnostic, fp8, taps, capture, draft, steer, site, ple_prefix_reserve, calib })
 }
 
 pub(in crate::engine) fn load_with_transport(
@@ -688,7 +708,7 @@ pub(in crate::engine) fn load_with_transport(
     };
     let synchronous = remote.is_some();
     let ask = Ask { resume, options, readout, profile: nic.is_some(), remote: remote.is_some() };
-    let Admitted { cfg, spec, resume, diagnostic, fp8, taps, draft, steer, site, ple_prefix_reserve, calib } = admit(cfg, ask, true)?;
+    let Admitted { cfg, spec, resume, diagnostic, fp8, taps, capture, draft, steer, site, ple_prefix_reserve, calib } = admit(cfg, ask, true)?;
     let cfg = &cfg;
     if let Some(note) = quality_note(&spec) {
         eprintln!("[gaudium] Qwen4 Direct: {note}");
@@ -722,6 +742,7 @@ pub(in crate::engine) fn load_with_transport(
         vision: site,
         remote,
         taps,
+        capture,
         prefix_slots: cfg.prefix_slots,
         store: cfg.prompt_store.clone().map(|store| (store, stored_weights(cfg, &spec))),
         diagnostic,
@@ -987,7 +1008,7 @@ impl super::Options {
         if self.schedule != Schedule::Token {
             return Err("Direct NIC taps require --q4-direct-plan token".into());
         }
-        let plan = DirectPlan::new(super::super::insight::tap_model(spec), max_ctx, 1, probes)?;
+        let plan = DirectPlan::select(super::super::insight::tap_model(spec), max_ctx, crate::engine::insight::direct::Lanes::ONE, probes, true)?;
         crate::engine::insight::direct::stock::require_profile(plan.as_ref(), profile, "--q4-direct-nic")?;
         Ok(plan)
     }
@@ -1522,6 +1543,7 @@ fn run(
         };
         owner.verify_environment(&mut session)?;
         taps = load.taps.map(|p| taps::bind(p, &owner, &mut session, &verified, model_dir)).transpose()?;
+        let mut capture = load.capture.map(|p| taps::bind_capture(p, &owner)).transpose()?;
         eprintln!(
             "[gaudium] Qwen4-35B-A3B BF16 Direct-SCAL ready in {:.3}s, no libSynapse.so",
             start.elapsed().as_secs_f64()
@@ -1545,14 +1567,14 @@ fn run(
                 }
             }
             let ple_before = owner.ple.direct_stats();
-            let done = owner.generate(
-                &mut session,
-                &request,
-                &load.profile,
-                idx as u64,
-                &mut cache,
-                taps.as_mut(),
-            );
+            let done = if let Some(capture) = capture.as_mut() {
+                capture.begin(&request.prompt);
+                let done = owner.generate::<true>(&mut session, &request, &load.profile, idx as u64, &mut cache, taps.as_mut(), Some(capture));
+                capture.end();
+                done
+            } else {
+                owner.generate::<false>(&mut session, &request, &load.profile, idx as u64, &mut cache, taps.as_mut(), None)
+            };
             owner.ple.log_direct_request_delta(&ple_before);
             let finished = taps.as_mut().and_then(Taps::observer)
                 .map_or(Ok(()), |observer| observer.finish().map_err(Into::into));

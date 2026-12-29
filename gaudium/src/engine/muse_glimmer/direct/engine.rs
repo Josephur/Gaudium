@@ -219,7 +219,8 @@ pub(crate) fn plan_report_for_steer(
     steer_layer: Option<usize>,
 ) -> Reply<(crate::engine::mem_report::MemReport, u64)> {
     let formats = formats.into();
-    let retain = taps.map(super::taps::retain);
+    let capture = super::taps::capture_plan(formats, 1)?;
+    let retain = super::taps::retain_for(taps, capture.as_ref());
     let tap_bytes = super::taps::workspace_bytes(taps)?;
     let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx_steer(draft, formats, retain, max_ctx, steer_layer);
     let layout = super::layout::ModelLayout::build_for_ctx_steer(PLAN_BASE, req, draft, formats, retain, max_ctx, steer_layer)
@@ -259,6 +260,9 @@ pub(crate) fn kept_config(cfg: &EngineConfig, profile: bool) -> Reply<EngineConf
 
 /// [`kept_config`] in the `usable` bytes a load may plan (`None`: not known).
 fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Option<u64>) -> Reply<EngineConfig> {
+    if cfg.lanes > 1 && crate::nic::options::get().capture_dir.is_some() {
+        return Err("--tap-capture for Muse Glimmer Direct requires one lane".into());
+    }
     if cfg.park_told.is_some() {
         return Ok(cfg.clone());
     }
@@ -321,7 +325,8 @@ pub(crate) fn park_for(cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPl
     let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
     let max_ctx = cfg.max_ctx.min(u64::from(MAX_CTX)) as u32;
     let (_, base) = plan_report_for_steer(drafter, formats, taps.as_ref(), vit.as_ref(), slots, None, max_ctx, steer_layer)?;
-    let retain = taps.as_ref().map(super::taps::retain);
+    let capture = super::taps::capture_plan(formats, 1)?;
+    let retain = super::taps::retain_for(taps.as_ref(), capture.as_ref());
     let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx_steer(drafter, formats, retain, max_ctx, steer_layer);
     let layout = super::layout::ModelLayout::build_for_ctx_steer(PLAN_BASE, req, drafter, formats, retain, max_ctx, steer_layer)
         .map_err(|e| e.to_string())?;
@@ -378,6 +383,7 @@ struct Load {
     max_ctx: u64,
     probes: Option<PathBuf>,
     nic: Option<PathBuf>,
+    capture: Option<crate::engine::insight::direct::decode_capture::Plan>,
     /// FP8 dense weights: the activation-scale table they are cast with and their cache.
     fp8: Option<crate::engine::fp8_onescale::Fp8Files>,
     /// Lossless compressed BF16 dense weights (`--precision lbf16`), with optional disk cache skip.
@@ -1044,7 +1050,7 @@ fn calibrate_request(
 }
 
 /// One request on the plain `K = 0` loop. An error is a device failure.
-fn serve_k0(
+fn serve_k0<const CAPTURE: bool>(
     resident: &mut ResidentModel,
     kept: &mut Snapshots,
     req: &Request,
@@ -1052,6 +1058,7 @@ fn serve_k0(
     stops: &Stops,
     live: &crate::live_report::LiveReporter,
     lease: &Lease,
+    mut capture: Option<&mut crate::engine::insight::direct::decode_capture::Capture>,
 ) -> Reply<GenReport> {
     let prompt_len = req.prompt.len();
     live.begin_request(prompt_len as u64, "Muse Glimmer Direct-SCAL", "K=0");
@@ -1104,6 +1111,12 @@ fn serve_k0(
         };
         part(Phase::Other);
         generated.push(next_tok as i32);
+        if CAPTURE && step != 0 {
+            if let Some(capture) = capture.as_deref_mut() {
+                let at = crate::engine::insight::direct::Step { lane: 0, pos: pos as usize - 1, width: 1, committed: 1, odd: false };
+                capture.step(&mut resident.session, at, &generated[step - 1..step], &generated[step..], &[])?;
+            }
+        }
         if req.reply.send(Ok(Event::Token(next_tok as i32))).is_err() {
             cancelled = true;
             break;
@@ -1205,7 +1218,7 @@ fn block_method(source: Source, pace: Option<Pace>) -> (&'static str, &'static s
 
 /// One request through the 16-row block verifier.
 #[allow(clippy::too_many_arguments)]
-fn serve_block(
+fn serve_block<const CAPTURE: bool>(
     resident: &mut ResidentModel,
     kept: &mut Snapshots,
     host: Option<&DraftHost>,
@@ -1216,6 +1229,7 @@ fn serve_block(
     stops: &Stops,
     live: &crate::live_report::LiveReporter,
     lease: &Lease,
+    capture: Option<&mut crate::engine::insight::direct::decode_capture::Capture>,
 ) -> std::result::Result<GenReport, Fail> {
     let prompt_len = req.prompt.len();
     let (notes, method) = block_method(source, pace);
@@ -1293,12 +1307,13 @@ fn serve_block(
         Ok(())
     };
     let out = fusion::decode(
-        &mut super::spec::BlockTarget {
+        &mut super::spec::BlockTarget::<CAPTURE> {
             resident,
             host,
             pick: &req.pick,
             tapped: &notify,
             before_step: &mut before_step,
+            capture,
         },
         &mut Wire { reply: &req.reply, shows: req.shows },
         &plan,
@@ -1329,6 +1344,27 @@ fn serve_block(
         Vec::new()
     };
     Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_decode<const CAPTURE: bool>(
+    resident: &mut ResidentModel,
+    kept: &mut Snapshots,
+    req: &Request,
+    embeds: &EmbedRows,
+    stops: &Stops,
+    live: &crate::live_report::LiveReporter,
+    lease: &Lease,
+    mode: Mode,
+    draft: Option<&DraftHost>,
+    capture: Option<&mut crate::engine::insight::direct::decode_capture::Capture>,
+) -> std::result::Result<GenReport, Fail> {
+    match (req.route, mode, draft) {
+        (Route::K0, _, _) => serve_k0::<CAPTURE>(resident, kept, req, embeds, stops, live, lease, capture).map_err(Fail::Device),
+        (Route::Seed(pace), Mode::Seed, _) => serve_block::<CAPTURE>(resident, kept, None, Source::Seed, Some(pace), req, embeds, stops, live, lease, capture),
+        (Route::Assistant(pace), Mode::Assistant, Some(host)) => serve_block::<CAPTURE>(resident, kept, Some(host), Source::Assistant, pace, req, embeds, stops, live, lease, capture),
+        _ => Err(Fail::Host("this Muse Glimmer Direct engine did not load that block verifier".into())),
+    }
 }
 
 fn owner_loop(
@@ -1376,6 +1412,7 @@ fn owner_loop(
         }
         _ => super::spec::DraftLogitScale::default(),
     };
+    let with_block = load.mode.has_block() || load.calib.is_some();
     let mut resident = ResidentModel::open_and_load_mode(
         &load.model_dir,
         &files,
@@ -1383,7 +1420,7 @@ fn owner_loop(
         &load.h6,
         &load.spec,
         max_ctx_u32,
-        load.mode.has_block() || load.calib.is_some(),
+        with_block,
         load.drafter,
         load.calib.is_some(),
         draft_scale,
@@ -1393,6 +1430,7 @@ fn owner_loop(
         load.no_cache,
         Tapping {
             plan,
+            capture: load.capture.as_ref(),
             profile: load.nic.as_deref(),
             lease: Some(&lease),
         },
@@ -1438,6 +1476,10 @@ fn owner_loop(
     if let Err(e) = resident.bind_taps(&load.model_dir, Some(&lease)) {
         return Err(load_failed(direct_refusal::settled(format!("Muse Glimmer Direct taps: {e}"), &mut resident.session), resident.close()));
     }
+    let mut capture = match load.capture.map(|p| super::taps::bind_capture(p, &resident.layout, resident.hbm, with_block, load.max_ctx)).transpose() {
+        Ok(capture) => capture,
+        Err(e) => return Err(load_failed(e, resident.close_with(vision.into_iter().flat_map(Vision::all)))),
+    };
 
     if let Some(group) = &load.group {
         if let Err(e) = super::rotate::join(&mut resident, group) {
@@ -1566,37 +1608,13 @@ fn owner_loop(
         if let Some(relay) = resident.relay.as_ref().filter(|_| req.together.is_some()) {
             relay.asked();
         }
-        let served = match (req.route, load.mode, &draft_host) {
-            (Route::K0, _, _) => {
-                serve_k0(&mut resident, &mut kept, &req, &embeds, &stops, &live, &lease).map_err(Fail::Device)
-            }
-            (Route::Seed(pace), Mode::Seed, _) => serve_block(
-                &mut resident,
-                &mut kept,
-                None,
-                Source::Seed,
-                Some(pace),
-                &req,
-                &embeds,
-                &stops,
-                &live,
-                &lease,
-            ),
-            (Route::Assistant(pace), Mode::Assistant, Some(host)) => serve_block(
-                &mut resident,
-                &mut kept,
-                Some(host),
-                Source::Assistant,
-                pace,
-                &req,
-                &embeds,
-                &stops,
-                &live,
-                &lease,
-            ),
-            _ => Err(Fail::Host(
-                "this Muse Glimmer Direct engine did not load that block verifier".into(),
-            )),
+        let served = if let Some(capture) = capture.as_mut() {
+            capture.begin(&req.prompt.iter().map(|&id| id as i32).collect::<Vec<_>>());
+            let served = serve_decode::<true>(&mut resident, &mut kept, &req, &embeds, &stops, &live, &lease, load.mode, draft_host.as_ref(), Some(capture));
+            capture.end();
+            served
+        } else {
+            serve_decode::<false>(&mut resident, &mut kept, &req, &embeds, &stops, &live, &lease, load.mode, draft_host.as_ref(), None)
         };
         if let Some(relay) = resident.relay.as_ref().filter(|_| req.together.is_some()) {
             relay.over();
@@ -1748,6 +1766,10 @@ fn group_of(cfg: &EngineConfig, tapped: bool) -> Reply<Option<Group>> {
 /// whether it is given a staged NIC profile.
 pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool) -> Reply<()> {
     let spec = descriptor(cfg)?;
+    let capture = super::taps::capture_plan(Formats::of(&spec), cfg.lanes)?;
+    if capture.is_some() && cfg.fp8_calibrate {
+        return Err("--tap-capture requires a Muse Glimmer Direct generation load".into());
+    }
     vision_tower(cfg)?;
     if cfg.lanes > 1 {
         // (it plans the readers of the lanes)
@@ -1755,7 +1777,7 @@ pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool) -> Reply<()> {
     } else {
         Calibration::of(cfg, spec.fp8_weights)?;
         steer_plan_of(cfg)?;
-        group_of(cfg, tap_plan(cfg, profile)?.is_some())?;
+        group_of(cfg, tap_plan(cfg, profile)?.is_some() || capture.is_some())?;
     }
     super::runtime::load_fp8_files(cfg, &spec).map(drop)
 }
@@ -1820,8 +1842,12 @@ pub(super) fn load_owner(
     parent: Option<u32>,
 ) -> Reply<Engine> {
     crate::engine::direct_hbm::check_in_process_placement(cfg)?;
-    crate::engine::direct_hbm::limit_for(cfg)?;
+    let usable = crate::engine::direct_hbm::limit_for(cfg)?;
     let spec = descriptor(cfg)?;
+    let capture = super::taps::capture_plan(Formats::of(&spec), cfg.lanes)?;
+    if capture.is_some() && cfg.fp8_calibrate {
+        return Err("--tap-capture requires a Muse Glimmer Direct generation load".into());
+    }
     if cfg.lanes != 1 {
         return Err("the Direct Muse Glimmer owner serves one lane".into());
     }
@@ -1836,7 +1862,15 @@ pub(super) fn load_owner(
     let fp8 = super::runtime::load_fp8_files(cfg, &spec)?;
     let calib = Calibration::of(cfg, spec.fp8_weights)?;
     let steer = steer_plan_of(cfg)?;
-    let group = group_of(cfg, tapped)?;
+    let group = group_of(cfg, tapped || capture.is_some())?;
+    if capture.is_some() {
+        let bytes = serving_bytes_for(cfg, nic.is_some())?;
+        if bytes > usable {
+            return Err(crate::engine::direct_hbm::no_room(format!(
+                "Muse Glimmer Direct with --tap-capture needs {bytes} bytes of HBM, {usable} are available"
+            )));
+        }
+    }
     let steer_ctrl = steer.as_ref().map(|s| Arc::clone(&s.steering));
     let steer_meta = steer.clone();
     let (prefix_stats, vision_report) = (Told::default(), Told::default());
@@ -1868,6 +1902,7 @@ pub(super) fn load_owner(
         max_ctx: cfg.max_ctx.min(u64::from(MAX_CTX)),
         probes: cfg.probes_file.clone(),
         nic: nic.map(Path::to_path_buf),
+        capture,
         fp8,
         lbf16: spec.lbf16_weights,
         no_cache: cfg.no_cache,
