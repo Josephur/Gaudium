@@ -983,6 +983,8 @@ pub struct StageArenaPlan {
     pub state_bytes: u64,
     pub border_bytes: u64,
     pub scratch_bytes: u64,
+    /// End of the last aligned span, before rounding the whole arena to a page.
+    pub(in crate::engine::nemochonk) layout_hbm_bytes: u64,
     pub total_hbm_bytes: u64,
     /// The formats the weights above were planned in. The stage uploads and runs these.
     pub formats: StageFormats,
@@ -1222,7 +1224,8 @@ impl StageArenaPlan {
         };
         let step_bytes = cur.total_bytes() - step_start;
 
-        let total_hbm_bytes = cur.total_bytes().next_multiple_of(4096);
+        let layout_hbm_bytes = cur.total_bytes();
+        let total_hbm_bytes = layout_hbm_bytes.next_multiple_of(4096);
         if total_hbm_bytes > avail {
             return Err(format!(
                 "stage {} [{}] arena {:.2} GiB (weights {:.2} + state {:.2} + border {:.3} + scratch {:.2} + step work {:.2}) \
@@ -1268,6 +1271,7 @@ impl StageArenaPlan {
             state_bytes,
             border_bytes,
             scratch_bytes,
+            layout_hbm_bytes,
             total_hbm_bytes,
             formats: *formats,
             moe_sram: false,

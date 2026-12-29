@@ -1,5 +1,8 @@
 import base64
+from contextlib import redirect_stderr
+from io import StringIO
 import json
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -82,6 +85,30 @@ class BenignStudy(unittest.TestCase):
         for bad in (rows[:4], np.ones_like(rows), np.full_like(rows, np.nan)):
             with self.assertRaises(ValueError):
                 thinking.fit(bad, "test", 30, None)
+
+    def test_fit_reads_decode_only_capture_of_another_hidden_width(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("fitting a saved capture needs NumPy")
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            header = struct.pack("<8s7I6s2I", b"GDMTAPS1", 2, 1, 1, 2, 2, 1, 6, b"L7_out", 0, 7)
+            request = struct.pack("<3I", 1, 1, 4)
+            step = struct.pack("<5IQ2ifI2H", 2, 0, 0, 1, 1, 1, 4, 4, -0.5, 4, 0x3f80, 0x4000)
+            encoded = header + (request + step * 64) * 5
+            (directory / "taps.bin").write_bytes(encoded)
+            np.testing.assert_array_equal(thinking.samples(directory, 7, None, False), [[1, 2]] * 5)
+            newer = directory / "taps-2.bin"
+            newer.write_bytes(encoded)
+            note = StringIO()
+            with redirect_stderr(note):
+                np.testing.assert_array_equal(thinking.samples(directory, 7, None, False), [[1, 2]] * 5)
+            self.assertIn("Pass a numbered file", note.getvalue())
+            (directory / "taps.bin").write_bytes(b"older file")
+            np.testing.assert_array_equal(thinking.samples(newer, 7, None, False), [[1, 2]] * 5)
+            with self.assertRaisesRegex(ValueError, "prompt rows"):
+                thinking.samples(newer, 7, 0, False)
 
     def test_decisions_and_projection_stay_separate(self):
         meta = dict(model="test", hidden=3840, x_base=131, format="gaudium-patch-1")

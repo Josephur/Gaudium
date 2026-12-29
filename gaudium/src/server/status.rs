@@ -274,11 +274,18 @@ impl AppState {
             fp8_values,
             indexer_kv_dtype: idx_asked.or(m.spec.indexer_kv_dtype),
             drafter: self.planned_drafter(idx).map(|(dir, kind, mut ks)| {
+                let beside = self
+                    .cfg
+                    .per_model
+                    .iter()
+                    .find(|(id, _)| *id == m.id)
+                    .and_then(|(_, o)| o.draft_beside.as_deref());
                 let samples = if self.is_direct(idx) {
                     crate::engine::direct_target::DirectTarget::planned_drafting(
                         m.spec.family,
                         kind,
                         m.card_lanes(),
+                        beside,
                         &mut ks,
                     )
                 } else {

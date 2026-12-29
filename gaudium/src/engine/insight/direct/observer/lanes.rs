@@ -34,7 +34,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         atomic::AtomicUsize,
-        mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError},
+        mpsc::{sync_channel, RecvTimeoutError, SyncSender, TrySendError},
         Arc,
     },
     time::{Duration, Instant},
@@ -282,13 +282,13 @@ impl Watched {
 
 struct Records {
     lanes: Vec<Watched>,
-    tx: SyncSender<Told>,
+    tx: threads::SyncSender<Told>,
     worker: Option<JoinHandle<Result<(), String>>>,
 }
 
 impl Records {
-    fn start(lanes: usize, worker: impl FnOnce(Receiver<Told>) -> Result<(), String> + Send + 'static) -> Result<Self, String> {
-        let (tx, rx) = sync_channel(16 * lanes);
+    fn start(lanes: usize, worker: impl FnOnce(threads::Receiver<Told>) -> Result<(), String> + Send + 'static) -> Result<Self, String> {
+        let (tx, rx) = threads::sync_channel(16 * lanes);
         let worker = threads::spawn_on(std::thread::Builder::new().name("direct-observer".into()), move || worker(rx)).map_err(|e| e.to_string())?;
         Ok(Self { lanes: (0..lanes).map(|_| Watched::of(false, Run::default(), 0)).collect(), tx, worker: Some(worker) })
     }
@@ -928,7 +928,7 @@ impl LaneGather {
     }
 }
 
-fn work(rx: Receiver<Told>, model: &Model, mut link: DirectLink, mut told: (u64, u32), mut output: Output) -> Result<(), String> {
+fn work(rx: threads::Receiver<Told>, model: &Model, mut link: DirectLink, mut told: (u64, u32), mut output: Output) -> Result<(), String> {
     for message in rx {
         match message {
             Told::Step(step, copy, gathered) => {
@@ -1169,7 +1169,7 @@ mod tests {
     use super::*;
     use crate::{engine::direct_trace, nic::cores::played};
     use g2cf_exec::{arena::Arena, runtime::dag::RunReport};
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, sync::mpsc::Receiver};
 
     const HBM: u64 = 0x1001_6000_8000_0000;
     const STRIDE: u64 = fw::OBS_STRIDE as u64;
@@ -1307,7 +1307,7 @@ mod tests {
         if open {
             gate.send(()).unwrap();
         }
-        let worker = move |told: Receiver<Told>| {
+        let worker = move |told: threads::Receiver<Told>| {
             block.recv().unwrap();
             let mut seen = Seen::new();
             for message in told {
@@ -1361,7 +1361,7 @@ mod tests {
     /// each record, and the counts of the model's programs and of the drafter's in it.
     fn listener(lanes: usize) -> (LaneObserver<char>, Receiver<Vec<(usize, u64, [u64; 2])>>) {
         let (tx, rx) = sync_channel(1);
-        let worker = move |told: Receiver<Told>| {
+        let worker = move |told: threads::Receiver<Told>| {
             let mut seen = Vec::new();
             for message in told {
                 match message {
@@ -1510,7 +1510,7 @@ mod tests {
     fn unwatched_steps_skip_copies_and_mid_reply_toggle_recovers_cleanly() {
         let (tx, rx) = sync_channel(1);
         let (step_tx, step_rx) = sync_channel(16);
-        let worker = move |told: Receiver<Told>| {
+        let worker = move |told: threads::Receiver<Told>| {
             let mut seen = Vec::new();
             for message in told {
                 match message {

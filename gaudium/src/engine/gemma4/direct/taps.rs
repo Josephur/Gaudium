@@ -6,6 +6,7 @@ use super::plan::{global_blocks, LaneLayout, Layout, Round, CHUNK};
 use crate::engine::gemma4::ins_rt::tap_model;
 use crate::engine::gemma4::G4Dims;
 use crate::engine::insight::direct::observer::{Model, Source};
+use crate::engine::insight::direct::decode_capture;
 use crate::engine::insight::direct::link::MAX_GROUP;
 use crate::engine::insight::direct::lanes::LaneTaps;
 use crate::engine::insight::direct::{stock, Blocks, DirectPlan, Lanes, TapSource, Taps, VerifiedArcs, View};
@@ -26,12 +27,23 @@ fn model(d: &G4Dims) -> TapModel {
 /// the model's `probes`. `profile`: whether a staged NIC profile was given to it.
 pub(super) fn plan(d: &G4Dims, ctx: u32, lanes: u64, rows: u32, probes: Option<&Path>, profile: bool) -> Result<Option<DirectPlan>, String> {
     let steps = if lanes > 1 { Lanes { count: lanes, rows: lanes * u64::from(rows) } } else { Lanes::ONE };
-    let plan = DirectPlan::for_lanes(model(d), u64::from(ctx), steps, probes)?;
+    let plan = DirectPlan::select(model(d), u64::from(ctx), steps, probes, true)?;
     stock::require_profile(plan.as_ref(), profile, "--direct-nic")?;
     if plan.is_some() && rows as usize > MAX_GROUP {
         return Err(format!("Gemma 4 Direct reads its step taps for up to {} drafts a step, not {}", MAX_GROUP - 1, rows - 1));
     }
     Ok(plan)
+}
+
+pub(super) fn capture_plan(d: &G4Dims, lanes: u64) -> Result<Option<decode_capture::Plan>, String> {
+    if crate::nic::options::get().capture_dir.is_none() {
+        return Ok(None);
+    }
+    decode_capture::Plan::selected(&model(d), lanes, !d.fp8 && !d.kv8)
+}
+
+pub(super) fn bind_capture(plan: decode_capture::Plan, l: &Layout, widths: &[u32], hbm: ResidentBuffer) -> Result<decode_capture::Capture, String> {
+    plan.bind(&Rows { l, hbm, widths })
 }
 
 struct Rows<'a> {

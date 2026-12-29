@@ -57,6 +57,7 @@ pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
         samples: true,
         multi_lane_width: None,
         fixed_widths: &[("dflash2", &DIRECT_DFLASH2_WIDTHS)],
+        beside_widths: None,
     };
 
 use graphs::{
