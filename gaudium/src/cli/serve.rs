@@ -976,6 +976,8 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
         i += 1;
     }
+    // (DFusion's options are checked with the others, before anything starts)
+    let dfusion = df_args.finish()?;
     let direct_front = turn.begin_with_flags(&serve_flags)?;
     if let Some(limit) = stop_limit {
         gaudium::engine::direct_left::set_stop_limit(limit);
@@ -1144,7 +1146,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         recheck_s: 15,
         tool,
     });
-    let dfusion = df_args.finish()?;
     if dfusion.is_some() && (build_cache || mock_engine.is_some()) {
         return Err("DFusion needs a live generation engine".into());
     }

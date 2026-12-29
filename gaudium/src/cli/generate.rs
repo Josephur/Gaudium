@@ -710,11 +710,13 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         i += 1;
     }
     // DFusion's options are checked with the others, before anything starts. What a suite hands
-    // on is a part of a line, and may leave the file to the options of its own rows.
-    if turn.part() {
-        let _ = df_args.set("--dfusion-file", "handed-on".into());
-    }
-    let df_options = df_args.finish()?;
+    // on is a part of a line: its values are checked here, and the line of each run as a whole.
+    let df_options = if turn.part() {
+        df_args.check_part()?;
+        None
+    } else {
+        df_args.finish()?
+    };
     let direct_front = turn.begin_with_flags(&generation_flags)?;
 
     let prompt = prompt.map(Text::read).transpose()?;

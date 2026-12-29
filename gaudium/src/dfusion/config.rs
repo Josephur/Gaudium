@@ -309,7 +309,19 @@ impl Arguments {
         self.values.push((flag.to_owned(), value));
         Ok(())
     }
+    /// The options of a whole line, each value checked and then the line as a whole.
     pub fn finish(self) -> Result<Option<Options>, String> {
+        self.read(true)
+    }
+    /// Checks a part of a line, which the rest of it completes before `finish` reads it: every
+    /// value it gives, and the rules between options as far as its own options decide them. An
+    /// option is given once in a line, so the rest cannot change what the part gives, and a
+    /// rule that reads an option the part leaves out waits for the line. What this refuses,
+    /// `finish` refuses in every line that holds the part.
+    pub fn check_part(self) -> Result<(), String> {
+        self.read(false).map(drop)
+    }
+    fn read(self, whole: bool) -> Result<Option<Options>, String> {
         if self.values.is_empty() {
             return Ok(None);
         }
@@ -456,13 +468,16 @@ impl Arguments {
                 _ => return Err(format!("unknown DFusion option {flag}")),
             }
         }
-        if o.file.file_name().is_none() {
+        let gives = |flag: &str| whole || self.seen.contains(flag);
+        if gives("--dfusion-file") && o.file.file_name().is_none() {
             return Err("DFusion options require --dfusion-file PATH".into());
         }
         if !o.explicit_rank {
             o.rank = o.rank.min(o.max_rank);
         }
-        if o.rank == 0 || o.rank > o.max_rank || o.max_rank > MAX_RANK {
+        // (no line holds a rank above the highest ceiling, whatever ceiling it gives)
+        let ordered = o.rank <= o.max_rank || !gives("--dfusion-max-rank") && o.rank <= MAX_RANK;
+        if o.rank == 0 || !ordered || o.max_rank > MAX_RANK {
             return Err(format!(
                 "DFusion requires 1 <= rank <= max-rank <= {MAX_RANK}"
             ));
@@ -491,7 +506,8 @@ impl Arguments {
                     .into(),
             );
         }
-        if o.sensor.is_none() && (o.power.is_some() || o.energy.is_some()) {
+        // (a sensor the part leaves out may stand in the rest of the line)
+        if whole && o.sensor.is_none() && (o.power.is_some() || o.energy.is_some()) {
             return Err(
                 "DFusion power and energy budgets require --dfusion-sensor mW:PATH or uW:PATH"
                     .into(),
@@ -595,6 +611,71 @@ mod tests {
                 (Adapter::bytes_for(4).unwrap() + kind.extra()) * MAX_MODELS + 2 * MIB + 64 * 1024;
             assert_eq!(small.capacity(kind).unwrap(), 64 * 1024);
             assert_eq!((small.rank, small.max_rank), (4, 4));
+        }
+    }
+    fn part(v: &[(&str, &str)]) -> Result<(), String> {
+        let mut args = Arguments::default();
+        for &(f, s) in v {
+            args.set(f, s.into())?;
+        }
+        args.check_part()
+    }
+    /// The line a part stands in: the options of the rest first, as a suite puts them.
+    fn line(rest: &[(&str, &str)], part: &[(&str, &str)]) -> Result<Options, String> {
+        let mut args = Arguments::default();
+        for &(f, s) in rest.iter().chain(part) {
+            args.set(f, s.into())?;
+        }
+        args.finish().map(Option::unwrap)
+    }
+    #[test]
+    fn a_part_of_a_line_is_checked_on_what_it_gives() {
+        let file = ("--dfusion-file", "somewhere");
+        // what the rest of a line can complete is accepted, and that line is accepted whole
+        for (rest, given) in [
+            (&[file, ("--dfusion-max-rank", "64")][..], &[("--dfusion-rank", "48")][..]),
+            (&[file, ("--dfusion-sensor", "mW:sensor")], &[("--dfusion-power", "30W")]),
+            (&[file, ("--dfusion-sensor", "uW:sensor")], &[("--dfusion-energy", "20Wh"), ("--dfusion-rank", "4")]),
+            (&[file], &[("--dfusion-rank", "4"), ("--dfusion-lr", "0.01")]),
+            (&[file, ("--dfusion-rank", "2")], &[("--dfusion-max-rank", "2")]),
+            (&[file, ("--dfusion-eval", "exams")], &[("--dfusion-prompts", "lessons")]),
+            (&[], &[file, ("--dfusion-max-rank", "64"), ("--dfusion-rank", "64")]),
+        ] {
+            assert_eq!(part(given), Ok(()), "{given:?}");
+            assert!(line(rest, given).is_ok(), "{rest:?} {given:?}");
+        }
+        assert_eq!(part(&[]), Ok(()));
+        // the same parts are refused where the rest of the line leaves them incomplete
+        assert!(line(&[file], &[("--dfusion-rank", "48")]).err().unwrap().contains("1 <= rank <= max-rank"));
+        assert!(line(&[file], &[("--dfusion-power", "30W")]).err().unwrap().contains("--dfusion-sensor"));
+        assert!(line(&[], &[("--dfusion-rank", "4")]).err().unwrap().contains("--dfusion-file PATH"));
+        assert!(line(&[file, ("--dfusion-rank", "4")], &[("--dfusion-max-rank", "2")]).is_err());
+        // what no line can complete is refused in the part, with the words of the whole line
+        for (given, by) in [
+            (&[("--dfusion-rank", "bad")][..], "invalid --dfusion-rank 'bad'"),
+            (&[("--dfusion-rank", "4"), ("--dfusion-lr", "bad")], "invalid --dfusion-lr 'bad'"),
+            (&[("--dfusion-power", "0W")], "invalid --dfusion-power '0W'"),
+            (&[("--dfusion-sensor", "sensor")], "sensor"),
+            (&[("--dfusion-rank", "0")], "1 <= rank <= max-rank"),
+            (&[("--dfusion-rank", "65")], "1 <= rank <= max-rank"),
+            (&[("--dfusion-max-rank", "65")], "1 <= rank <= max-rank"),
+            (&[("--dfusion-max-rank", "0")], "1 <= rank <= max-rank"),
+            (&[("--dfusion-max-rank", "16"), ("--dfusion-rank", "48")], "1 <= rank <= max-rank"),
+            (&[("--dfusion-lr", "5")], "0 < learning rate <= 1"),
+            (&[("--dfusion-interval", "0")], "interval of 1..10000000"),
+            (&[("--dfusion-min-speedup", "0.5")], "speedup ratio >= 1"),
+            (&[("--dfusion-overhead", "5%")], "at most 4%"),
+            (&[("--dfusion-time", "0s")], "positive time budget"),
+            (&[("--dfusion-prompts", "same"), ("--dfusion-eval", "same")], "distinct training and evaluation files"),
+            (&[("--dfusion-max-size", "129MiB")], "128MiB"),
+            (&[("--dfusion-file", "..")], "--dfusion-file PATH"),
+            (&[("--dfusion-rank", "4"), ("--dfusion-rank", "8")], "duplicate --dfusion-rank"),
+            (&[("--dfusion-rank", "")], "empty value for --dfusion-rank"),
+        ] {
+            let refused = part(given).unwrap_err();
+            assert!(refused.contains(by), "{given:?}: {refused}");
+            // (and every line that holds the part is refused with it)
+            assert!(line(&[file, ("--dfusion-sensor", "mW:sensor")], given).is_err(), "{given:?}");
         }
     }
     #[test]
