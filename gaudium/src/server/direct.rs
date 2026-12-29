@@ -8,12 +8,15 @@ mod aliases;
 #[cfg(test)]
 pub(super) use aliases::Route;
 pub(super) use aliases::ONE_QUEUE;
-pub(super) use aliases::{admit, family_of, lanes_widths, plan, settings, load_as_run, Refusal};
+pub(super) use aliases::{admit, family_of, lanes_widths, plan, scope_selection, selection_snapshot, settings, Selection, load_as_run, Refusal};
 #[cfg(test)]
 pub(super) use aliases::select_for_tests;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(super) use aliases::{leave_out_images, planned_routes, prepare, routes_of};
-pub use aliases::{complete_direct_selection, run_alias_server, run_routed_server, DirectAliases};
+pub use aliases::{
+    complete_direct_selection, run_alias_server, run_managed_server_with_defaults, run_routed_server,
+    run_routed_server_with_defaults, DirectAliases, DirectDefaults,
+};
 
 #[cfg(test)]
 thread_local! {

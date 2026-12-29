@@ -91,6 +91,9 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
             return run_routed_server(cfg, owners, None, None);
         }
     }
+    if cfg.mock_engine.is_none() && registry::managed() {
+        return run_managed_server_with_defaults(cfg, DirectDefaults::from_env());
+    }
     let mut cfg = cfg;
     registry::restore(&mut cfg)?;
     run_server_with(cfg, None)

@@ -30,12 +30,10 @@ unsafe extern "C" {
     fn prctl(option: c_int, ...) -> c_int;
     fn getpriority(which: c_int, who: u32) -> c_int;
     fn setpriority(which: c_int, who: u32, priority: c_int) -> c_int;
-    #[cfg(test)]
-    fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
 }
 
 fn done(r: i64) -> io::Result<()> {
-    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    if r < 0 { Err(gaudium_both::c_error::last()) } else { Ok(()) }
 }
 
 /// Closes every handle but the standard ones and `keep`.
@@ -45,16 +43,11 @@ pub(super) fn close_all_but(keep: &OwnedFd) -> io::Result<()> {
     for (from, to) in [(3, keep.wrapping_sub(1)), (keep + 1, u32::MAX)] {
         if from <= to {
             // SAFETY: nothing in this process, which has just started, uses another handle.
-            done(unsafe { syscall(CLOSE_RANGE, from, to, 0u32) })?;
+            // (each argument as wide as the register that the call reads)
+            done(unsafe { syscall(CLOSE_RANGE, c_long::from(from), c_long::from(to), 0 as c_long) })?;
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub(super) fn keep_on_exec(f: &std::fs::File) -> io::Result<()> {
-    // SAFETY: F_SETFD without FD_CLOEXEC on an open handle.
-    done(unsafe { fcntl(f.as_raw_fd(), 2, 0) }.into())
 }
 
 /// The system calls that a decoder needs to compute, take memory, talk over its socket and end.

@@ -6,7 +6,7 @@
 //! last look for the report. A session whose report came late is still taken down in order. One whose
 //! report never came holds the card until this process ends. Either way the card stays closed.
 use super::Result;
-use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::shared::lease::Lease;
 use g2cf_exec::runtime::dag::{DagSession, MME_REPORT_LIMIT};
 use std::time::{Duration, Instant};
 
