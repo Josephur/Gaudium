@@ -1,11 +1,11 @@
-//! Gaudium — Intel Gaudi 2 Inference Engine (RustyBends v1: Verified Core, Rust Shell).
+//! Host inference engine for Intel Gaudi 2.
 //!
-//! All pure domain state machines, accounting, budgets, and bounds are formally verified
-//! in `verified/*.bend` at build time (Bend 2 `--check-only` + Lean `--verdict`) and
-//! emitted as zero-overhead pure Rust into `OUT_DIR/verified.rs`.
+//! The default host build uses the checked-in snapshot for domain state and
+//! accounting. Separate verification targets describe their own coverage.
 
-/// The process allocator: the system allocator, with a per-thread heap count that only a
-/// metered task (the PDF reader) turns on ([`heap_meter`]).
+/// Meter allocations for bounded tasks such as PDF decoding. OpenRattle
+/// requires the allocator to be installed in the executable's crate.
+#[cfg(not(feature = "openrattle-native"))]
 #[global_allocator]
 static ALLOCATOR: heap_meter::Meter = heap_meter::Meter;
 
@@ -105,5 +105,17 @@ fn the_version_names_the_commit_of_a_build_that_was_given_one() {
     assert_eq!(version_of(Some(" 0123abcd\n")), format!("{plain} (0123abcd)"));
     for none in [None, Some(""), Some(" ")] {
         assert_eq!(version_of(none), plain);
+    }
+}
+
+/// Propagate a planner panic where unwinding is supported. The native
+/// aborting runtime has no panic payload to resume after a thread join.
+pub(crate) fn joined<T>(result: std::thread::Result<T>) -> T {
+    match result {
+        Ok(value) => value,
+        #[cfg(not(feature = "openrattle-native"))]
+        Err(payload) => std::panic::resume_unwind(payload),
+        #[cfg(feature = "openrattle-native")]
+        Err(never) => match never {},
     }
 }

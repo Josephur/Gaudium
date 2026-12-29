@@ -4,7 +4,8 @@
 //! command `GAUDIUM_CARD_LAUNCH` names, which shows it that card alone. It knows no model.
 use super::{pci, rotation::{Door, MAX_CARDS}, users::UsersOverCards, Seat};
 use crate::engine::{host_table::Owner, qwen3::Qwen3Config as EngineConfig, GenEngine};
-use std::{path::{Path, PathBuf}, process::Command, sync::atomic::{AtomicU64, Ordering}};
+use gaudium_base::process::Command;
+use std::{path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
 
 /// The command that shows a worker one card: `{pci}` and `{module}` stand for its address and number.
 pub const LAUNCH: &str = "GAUDIUM_CARD_LAUNCH";

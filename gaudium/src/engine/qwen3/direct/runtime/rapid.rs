@@ -315,10 +315,9 @@ impl Resident for Adapter<'_, '_> {
     fn control_pages(&self) -> Option<usize> {
         Some(self.r.s.free_command_pages())
     }
-    fn rebind(&mut self, _: usize, _: usize) -> Reply<()> {
+    fn rebind(&mut self, _: usize, _: usize) -> std::result::Result<(), rapid_family::RebindError> {
         let lease = self.r.lease;
         rapid_family::bind_selected(self.r.s, || Ok(lease.before_program()?))
-            .map_err(|e| e.to_string())
     }
     fn retire(&mut self) -> Reply<()> {
         self.r

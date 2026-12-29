@@ -174,16 +174,16 @@ impl From<&str> for Failed {
 
 impl From<Boxed> for Failed {
     fn from(e: Boxed) -> Self {
-        sorted::<RouteRefusal>(e)
+        sorted(e, |reason| reason.is::<RouteRefusal>())
     }
 }
 
-/// The failure `e` is. `Refusal`: the type by which a session names a refused route word.
+/// Classify the concrete session error before formatting its message.
 // TODO(rusty-bends-overhaul): a failure counts as a refused route word by its type, never by its text.
-fn sorted<Refusal: std::error::Error + 'static>(e: Boxed) -> Failed {
+fn sorted(e: Boxed, refused: impl FnOnce(&Boxed) -> bool) -> Failed {
     match e.downcast::<Failed>() {
         Ok(f) => *f,
-        Err(e) if e.is::<Refusal>() => Failed::route_refused(e),
+        Err(e) if refused(&e) => Failed::route_refused(e),
         Err(e) => e.to_string().into(),
     }
 }
@@ -470,7 +470,8 @@ mod tests {
             }
         }
         impl std::error::Error for Refusal {}
-        let failed = sorted::<Refusal>(Refusal.into());
+        let classify = |e| sorted(e, |reason| reason.is::<Refusal>());
+        let failed = classify(Refusal.into());
         assert!(failed.to_string().contains("not finite") && failed.to_string().ends_with("(MME negotiation fault 4)"));
         assert!(tells_broken_scores(&format!("lane 2: {failed}")) && !tells_broken_scores(&Refusal.to_string()));
         // (however often its place is added)
@@ -484,7 +485,7 @@ mod tests {
         assert_eq!(Failed::from("completion timeout").reading(512).to_string(), "completion timeout");
         // the same text without the type, and another type
         for e in [Boxed::from(Refusal.to_string()), fmt::Error.into()] {
-            assert!(sorted::<Refusal>(e).closed_as_usual().is_err());
+            assert!(classify(e).closed_as_usual().is_err());
         }
         assert!(Failed::from(Boxed::from(Refusal)).closed_as_usual().is_err());
         assert_eq!(Failed::step_refused("routing").closed_as_usual(), Ok(Left::Whole));

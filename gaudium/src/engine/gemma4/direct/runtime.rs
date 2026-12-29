@@ -12,6 +12,7 @@ use super::plan::{self, Acts, Extra, LaneLayout, Layout, Mat, Soft, CHUNK, STEP_
 use super::reuse::{Kept, INTERVAL};
 use super::program::{chunk_runs, coarse, groups, units, chunks_of, Emit, Prog, Unit, RUN};
 use crate::engine::direct_abi::TableTexts;
+use crate::engine::direct_close::release_and_close;
 use crate::engine::direct_calibrate::{Calibration, Site};
 use crate::engine::direct_close::release_and_close;
 use crate::engine::direct_row_list::Lister;
@@ -415,7 +416,9 @@ impl Prepare for OnCard<'_, '_> {
 
     fn make(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<PreparedDag> {
         check_stop()?;
-        let p = prepare(self.session, self.emit, what, f).map_err(|e| format!("prepare {what}: {e}, after {}", self.pages()))?;
+        let p = prepare(self.session, self.emit, what, f).map_err(|e| {
+            crate::engine::direct_prefix::preparation_context(e, |e| format!("prepare {what}: {e}, after {}", self.pages()))
+        })?;
         self.made += 1;
         Ok(p)
     }
@@ -432,7 +435,7 @@ impl Prepare for OnCard<'_, '_> {
                 Ok(Some(p))
             }
             Err(e) if e.downcast_ref() == Some(&PacketError::CommandSpace) => Ok(None),
-            Err(e) => Err(format!("prepare {what}: {e}, after {}", self.pages()).into()),
+            Err(e) => Err(crate::engine::direct_prefix::preparation_context(e, |e| format!("prepare {what}: {e}, after {}", self.pages()))),
         }
     }
 
