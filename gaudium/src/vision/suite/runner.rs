@@ -22,6 +22,8 @@ pub struct SuiteOptions {
     /// Directory relative model paths and `{models}` are resolved in.
     pub models_dir: Option<PathBuf>,
     pub kernels: Option<PathBuf>,
+    /// Optional Direct H6 coefficient file forwarded to each child (`GAUDIUM_H6` is also inherited).
+    pub h6: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     /// Where prompts, child logs and `report.json` go.
     pub out_dir: PathBuf,
@@ -29,9 +31,6 @@ pub struct SuiteOptions {
     pub only: Vec<String>,
     /// Options added to every child (after the suite's own).
     pub extra: Vec<String>,
-    /// Compile every row's recipes into the recipe cache (`--build-cache` children, which never
-    /// open the card) instead of running the rows.
-    pub build_cache: bool,
 }
 
 pub(super) fn selected(only: &[String], model: &str, method: &str) -> bool {
@@ -69,6 +68,9 @@ pub fn child_args(
     if let Some(k) = &opts.kernels {
         a.extend(["--kernels".into(), k.display().to_string()]);
     }
+    if let Some(h6) = &opts.h6 {
+        a.extend(["--h6".into(), h6.display().to_string()]);
+    }
     if let Some(c) = &opts.cache_dir {
         a.extend(["--cache-dir".into(), c.display().to_string()]);
     }
@@ -94,50 +96,14 @@ pub fn child_args(
     Ok(a)
 }
 
-/// Restage the parent's checked copies in each process. Inheriting the
-/// composed SCAL environment alone would skip authentication and leave
-/// recipe selection unaware of the active engines.
-// TODO(rusty-bends-overhaul): Reapply a selected cluster only once per
-// child. A cached recipe and its later live run use the same graph options.
+/// Forward supported Direct front options (NIC taps, steering, capture) to each child row.
 pub(super) fn row_runtime(
-    nic: Option<&Path>,
-    mme: Option<(&Path, bool)>,
     taps: &crate::nic::options::Options,
     model: &str,
     row: usize,
-    wait_us: u64,
-    live: bool,
 ) -> Result<Vec<String>, String> {
-    use crate::{mme, nic, synapse};
+    use crate::nic;
     let mut args = Vec::new();
-    let image = |dir: &Path, name: &str| {
-        dir.join(format!("{name}.bin"))
-            .into_os_string()
-            .into_string()
-            .map_err(|_| "vision-suite firmware path is not UTF-8".to_string())
-    };
-    if let Some(dir) = nic {
-        args.push(synapse::comm_layer::FLAG.into());
-        args.extend([
-            nic::start::FLAG.into(),
-            image(dir, nic::layout::IMAGE_NAME)?,
-        ]);
-    }
-    if let Some((dir, buckets)) = mme {
-        args.extend([
-            mme::start::FLAG.into(),
-            image(dir, mme::layout::IMAGE_NAME)?,
-        ]);
-        if buckets {
-            args.push("--mme-buckets-v2".into());
-        }
-    }
-    if live && wait_us != 0 {
-        args.extend([synapse::wait_poll::FLAG.into(), wait_us.to_string()]);
-    }
-    if live && taps.recorder {
-        args.push(nic::options::RECORDER_FLAG.into());
-    }
     if taps.radar {
         args.push(nic::options::RADAR_FLAG.into());
         if let Some(layer) = taps.radar_layer {
@@ -331,45 +297,11 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
         // `child_args` puts the model after `--generate --model`; taken before any option is
         // put in front of the mode
         let model_path = args[2].clone();
-        let front = row_runtime(
-            crate::nic::start::started().map(|s| s.dir.as_path()),
-            crate::mme::start::started().map(|s| (s.dir.as_path(), s.buckets_requested)),
-            crate::nic::options::get(),
-            &row.name,
-            i + 1,
-            crate::synapse::wait_poll::budget_us(),
-            !opts.build_cache,
-        )?;
-        if opts.build_cache {
-            args[0] = "--build-cache".into();
-        } else {
-            // `--flight-recorder` given to the suite: each row's process records to its own file
-            let fr = crate::synapse::flight_recorder::child_options(&row_dir.join("flight-recorder.bin"));
-            args.splice(0..0, fr);
-            // `--circuit-breaker` given to the suite: each row's process watches its requests
-            args.splice(0..0, crate::circuit_breaker::child_options());
-        }
+        let front = row_runtime(crate::nic::options::get(), &row.name, i + 1)?;
         args.splice(0..0, front);
         eprintln!("[vision-suite] {}/{}: {} / {} ...", i + 1, rows.len(), row.name, method.name);
         let t0 = Instant::now();
         let exit = run_child(&exe, &args, &row_dir)?;
-        if opts.build_cache {
-            let ok = exit == Some(0);
-            eprintln!(
-                "[vision-suite]   build-cache {} in {:.0}s{}",
-                if ok { "done" } else { "FAILED" },
-                t0.elapsed().as_secs_f64(),
-                if ok {
-                    String::new()
-                } else {
-                    format!(" (see {})", row_dir.join("stderr.txt").display())
-                }
-            );
-            if !ok {
-                return Ok(false);
-            }
-            continue;
-        }
         let stderr = std::fs::read_to_string(row_dir.join("stderr.txt")).unwrap_or_default();
         let rep = parse_child_stderr(&stderr);
         // the model's own tokenizer for the answers
@@ -399,9 +331,6 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
         }
         eprintln!("[vision-suite]   {}", table_line(&r));
         results.push(r);
-    }
-    if opts.build_cache {
-        return Ok(!crate::signals::term_requested());
     }
     let all = vs_suite_ok(
         rows.len() as u64,

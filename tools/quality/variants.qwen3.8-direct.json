@@ -1,5 +1,5 @@
 {
- "about": "Quality suite variants for Qwen3.8-27B on its Direct-SCAL engine (tools/quality/quality.py --config ..., docs/quality.md): FP8 against BF16 weights and FP8 against BF16 K/V caches. Run it with a --gaudium wrapper that appends `--spec dfusion --dfusion-file <new file> --q3-direct <H6>` to every --generate command: a seed without a learned head is K = 0. FP8 K/V needs a context of 8192 positions, so all variants are scored there.",
+ "about": "Quality suite variants for Qwen3.8-27B on its Direct-SCAL engine (tools/quality/quality.py --config ... --h6 <H6>, docs/quality.md): FP8 against BF16 weights and FP8 against BF16 K/V caches. Pass --h6 <H6> (or set GAUDIUM_H6) and `-- --spec dfusion --dfusion-file <new file>` when needed: a seed without a learned head is K = 0. FP8 K/V needs a context of 8192 positions, so all variants are scored there.",
  "model": "Qwen3.8-27B",
  "variants": [
   {"name": "bf16", "args": ["--precision", "bf16"]},

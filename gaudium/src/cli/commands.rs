@@ -22,10 +22,7 @@ use gaudium::synapse::device::HpuDevice;
 use gaudium::synapse::ffi::{SynDataType, SynapseApi};
 use gaudium::synapse::graph::GraphBuilder;
 use gaudium::synapse::recipe_cache::RecipeCache;
-use gaudium::synapse::recipe_trim;
 use gaudium::verified::{DevEvent, HbmCat, ReqEvent};
-
-use super::options::parse_amount;
 
 /// `gaudium --vision-suite <suite.json> [options] [-- <generate options>]`.
 pub(super) fn run_vision_suite(args: &[String]) -> Result<bool, String> {
@@ -44,10 +41,17 @@ pub(super) fn run_vision_suite(args: &[String]) -> Result<bool, String> {
             "--vision-suite" => o.suite = PathBuf::from(next(&mut i, "--vision-suite")?),
             "--models" => o.models_dir = Some(PathBuf::from(next(&mut i, "--models")?)),
             "--kernels" => o.kernels = Some(PathBuf::from(next(&mut i, "--kernels")?)),
+            "--h6" => {
+                let path = next(&mut i, "--h6")?;
+                if path.is_empty() {
+                    return Err("--h6 requires an H6 file".into());
+                }
+                o.h6 = Some(PathBuf::from(path));
+            }
             "--cache-dir" => o.cache_dir = Some(PathBuf::from(next(&mut i, "--cache-dir")?)),
             "--out" => out = Some(PathBuf::from(next(&mut i, "--out")?)),
             "--only" => o.only.push(next(&mut i, "--only")?),
-            "--build-cache" => o.build_cache = true,
+            "--build-cache" => return Err(super::direct::RETIRED_BUILD_CACHE.into()),
             "--" => {
                 o.extra = args[i + 1..].to_vec();
                 break;
@@ -522,46 +526,9 @@ pub(super) fn hpu_smoke() -> Result<(), String> {
 }
 
 
-/// `gaudium --trim-cache --cache-max-gb <N> [--cache-dir <dir>] [--cache-keep-days <D>] [--dry-run]`:
-/// `Ok(false)` when a removal failed.
-pub(super) fn run_trim_cache(args: &[String]) -> Result<bool, String> {
-    let mut dir: Option<PathBuf> = None;
-    let mut max_gb: Option<f64> = None;
-    let mut keep_days = recipe_trim::DEFAULT_KEEP_DAYS;
-    let mut dry_run = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
-            *idx += 1;
-            args.get(*idx)
-                .cloned()
-                .ok_or_else(|| format!("missing value for {name}"))
-        };
-        match args[i].as_str() {
-            "--trim-cache" => {}
-            "--cache-dir" => dir = Some(PathBuf::from(next_val(&mut i, "--cache-dir")?)),
-            "--cache-max-gb" => {
-                max_gb = Some(parse_amount(&next_val(&mut i, "--cache-max-gb")?, "--cache-max-gb")?)
-            }
-            "--cache-keep-days" => {
-                keep_days = parse_amount(&next_val(&mut i, "--cache-keep-days")?, "--cache-keep-days")?
-            }
-            "--dry-run" => dry_run = true,
-            other => return Err(format!("unknown --trim-cache flag '{other}'")),
-        }
-        i += 1;
-    }
-    let dir = dir
-        .or_else(|| RecipeCache::from_env().root().map(Path::to_path_buf))
-        .ok_or("missing --cache-dir <dir> (or GAUDIUM_RECIPE_CACHE)")?;
-    let max_gb = max_gb.ok_or("missing --cache-max-gb <N>")?;
-    let opts = recipe_trim::TrimOptions::from_gib_days(max_gb, keep_days, dry_run)?;
-    let rep = recipe_trim::trim(&dir, &opts).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for e in &rep.errors {
-        eprintln!("{e}");
-    }
-    println!("{}", rep.summary(&dir, &opts));
-    Ok(rep.errors.is_empty())
+/// Retired Synapse recipe-cache trim command.
+pub(super) fn run_trim_cache(_args: &[String]) -> Result<bool, String> {
+    Err(super::direct::RETIRED_TRIM_CACHE.into())
 }
 
 /// `gaudium --make-cert <dir> [--cert-names <list>] [--cert-days <N>] [--cert-overwrite]`.
@@ -695,7 +662,6 @@ pub(super) fn run_embed(args: &[String]) -> Result<(), String> {
     let mut pooling: Option<gaudium::model_spec::PoolingType> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut no_cache = false;
-    let mut build_cache = false;
     let mut mock_engine = false;
     let mut verbose = false;
     let mut texts: Vec<String> = Vec::new();
@@ -759,7 +725,7 @@ pub(super) fn run_embed(args: &[String]) -> Result<(), String> {
             "--fp8-cache" => fp8_cache = Some(PathBuf::from(next_val(&mut i, "--fp8-cache")?)),
             "--cache-dir" => cache_dir = Some(PathBuf::from(next_val(&mut i, "--cache-dir")?)),
             "--no-cache" => no_cache = true,
-            "--build-cache" => build_cache = true,
+            "--build-cache" => return Err(super::direct::RETIRED_BUILD_CACHE.into()),
             "--mock-engine" => mock_engine = true,
             "--verbose" | "-v" => verbose = true,
             other => return Err(format!("unknown --embed flag '{other}'")),
@@ -777,7 +743,7 @@ pub(super) fn run_embed(args: &[String]) -> Result<(), String> {
 
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
     let spec = text.spec()?;
-    let selected = if mock_engine || build_cache {
+    let selected = if mock_engine {
         None
     } else {
         let target = DirectTarget::from_spec(&text, &spec)?;
@@ -798,21 +764,18 @@ pub(super) fn run_embed(args: &[String]) -> Result<(), String> {
     cfg.embed_batch = embed_batch;
     cfg.embed_pooling = pooling;
 
-    if direct.configured() && (build_cache || mock_engine) {
-        return Err("Direct embeddings have no recipes to build and no mock engine".into());
+    if direct.configured() && mock_engine {
+        return Err("Direct embeddings have no mock engine".into());
     }
-    if (mock_engine || build_cache) && (precision.converts() || fp8_act.is_some() || fp8_cache.is_some()) {
+    if mock_engine && (precision.converts() || fp8_act.is_some() || fp8_cache.is_some()) {
         return Err("FP8 embedding weights require a Direct load".into());
     }
     if precision == WeightPrecision::Lbf16 {
         return Err("--precision lbf16 is currently only wired for Direct Muse Glimmer (not embeddings)".into());
     }
     (cfg.precision, cfg.fp8_act, cfg.fp8_cache) = (precision, fp8_act, fp8_cache);
-    if build_cache {
-        return gaudium::engine::build_cache(&cfg, &[]);
-    }
     if texts.is_empty() {
-        return Err("provide at least one --embed <text> input (or --build-cache)".into());
+        return Err("provide at least one --embed <text> input".into());
     }
 
     let items: Vec<Vec<i32>> = texts

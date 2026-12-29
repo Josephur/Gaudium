@@ -19,6 +19,22 @@ pub(super) struct Selection {
 
 pub const RETIRED_STEP: &str =
     "--q4-step-prefill has been retired. Use Qwen4 Direct generation or serving";
+pub const RETIRED_BUILD_CACHE: &str =
+    "--build-cache has been retired: Direct engines compile no Synapse recipes. Run --generate, --serve, --embed or --vision-suite directly with --h6 FILE (or GAUDIUM_H6), or inspect checkpoints offline with --inspect-model";
+pub const RETIRED_BUILD_CACHE_CHUNKS: &str =
+    "--build-cache-chunks has been retired: Direct engines compile no Synapse recipes. Run --generate directly with --h6 FILE (or GAUDIUM_H6)";
+pub const RETIRED_BUILD_CACHE_ONLY: &str =
+    "--build-cache-only has been retired: Direct serving compiles no Synapse recipes. Start --serve directly with --h6 FILE (or GAUDIUM_H6)";
+pub const RETIRED_PREPARE_RECIPES: &str =
+    "--prepare-recipes has been retired: Direct serving compiles no deferred Synapse decode recipes. Omit --prepare-recipes";
+pub const RETIRED_TRIM_CACHE: &str =
+    "--trim-cache has been retired: Direct engines compile no Synapse recipe cache. Remove any obsolete *.recipe files manually if an old cache directory remains";
+pub const RETIRED_CACHE_TRIM: &str =
+    "--cache-max-gb, --cache-keep-days and --cache-trim-every have been retired: Direct serving compiles no Synapse recipe cache. Omit them";
+pub const RETIRED_CHECK_PLACEMENT: &str =
+    "--check-placement has been retired: Direct engines compile no Synapse graph recipes. Direct memory layout is validated automatically before opening the card";
+pub const RETIRED_MME_BUCKETS_V2: &str =
+    "--mme-buckets-v2 has been retired: Qwen4 runs on Direct without Wave MME bucket graphs. Pass --h6 FILE or set GAUDIUM_H6";
 
 impl Selection {
     pub fn check(&self, detected: DirectTarget) -> Result<(), String> {

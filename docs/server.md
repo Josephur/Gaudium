@@ -500,8 +500,8 @@ With BF16 experts and `--parallel 16`, a three-token draft uses four rows
 per lane, filling all 64 rows when all sixteen lanes are active.
 
 Under `--serve`, `--draft-k` sets the widths of DSpine drafters. Omit it
-when serving only MTP, DFlash2 or assistant models. Both startup and
-`--serve --build-cache` reject a width list if no served model uses DSpine.
+when serving only MTP, DFlash2 or assistant models. Server startup rejects
+a width list if no served model uses DSpine or a DFusion seed.
 On a mixed server the other drafters keep their engine defaults. To compare
 explicit MTP widths on a model that supports them, use
 `--generate --spec mtp --draft-k` with `--compare-k0`.

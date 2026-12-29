@@ -155,7 +155,7 @@ fn debug_search_path_cannot_override_a_staged_mme_image() {
 }
 
 #[test]
-fn buckets_cannot_silently_use_stock_firmware() {
+fn buckets_flag_is_retired_without_staging_firmware() {
     let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
         .args(["--mme-buckets-v2", "--inspect-model", "missing-model"])
         .output()
@@ -163,7 +163,7 @@ fn buckets_cannot_silently_use_stock_firmware() {
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("--mme-buckets-v2 requires --mme-firmware"),
+        stderr.contains("--mme-buckets-v2 has been retired"),
         "{stderr}"
     );
 }
@@ -450,7 +450,7 @@ fn explicit_alias_refuses_bad_selections_and_unresolved_owners_before_open() {
                 .args(flags)
                 .args([
                     "--model", "second=missing", "--model", "q4-direct=missing",
-                    "--parallel", "2", "--max-ctx", "262144", "--prepare-recipes", "idle",
+                    "--parallel", "2", "--max-ctx", "262144",
                     "--lazy", "--model-ctx", "q4-direct=4096", "--parallel", "q4-direct=1",
                     "--model-vision", "q4-direct=off", "--precision", "q4-direct=bf16",
                     "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token", "--q4-direct-nic",

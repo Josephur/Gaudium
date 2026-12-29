@@ -1,15 +1,13 @@
 //! `--serve` CLI argument parser and server configuration builder.
 
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use gaudium::engine::fp8_graph::WeightPrecision;
 use gaudium::engine::qwen3::KV_CHUNK;
 use gaudium::server::{
     parse_model_arg, run_server, ModelRunOptions, ProxyOptions, ServerConfig,
 };
-use gaudium::synapse::recipe_cache::RecipeCache;
-use gaudium::synapse::recipe_trim;
 
 use super::options::{parse_amount, parse_switch, MAX_PREFIX_SLOTS};
 
@@ -93,9 +91,6 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
     let mut http_head = gaudium::server::HeadLimits::default();
     let mut per_model: Vec<(String, ModelRunOptions)> = Vec::new();
     let mut draft_k: Vec<u64> = Vec::new();
-    let mut build_cache = false;
-    let mut recipe_preparation = gaudium::server::RecipePreparation::default();
-    let mut build_cache_only: Vec<String> = Vec::new();
     let mut vision = true;
     let mut vision_max_patches = gaudium::server::DEFAULT_VISION_MAX_PATCHES;
     let mut vision_max_tokens = gaudium::server::DEFAULT_VISION_MAX_TOKENS;
@@ -117,9 +112,6 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
     let mut switch_hold_secs = 0u64;
     let mut exit_on_card_fault = None;
     let mut max_choices = gaudium::server::DEFAULT_MAX_CHOICES;
-    let mut cache_max_gb: Option<f64> = None;
-    let mut cache_keep_days: Option<f64> = None;
-    let mut cache_trim_every: Option<u64> = None;
     let mut profile: Vec<gaudium::synapse::profiler::ProfileWindow> = Vec::new();
     // `<id>=<path>` options are collected per served model id.
     fn model_opt<'a>(
@@ -529,21 +521,8 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
             }
             "--cache-dir" => cache_dir = Some(PathBuf::from(next_val(&mut i, "--cache-dir")?)),
             "--no-cache" => no_cache = true,
-            "--cache-max-gb" => {
-                cache_max_gb = Some(parse_amount(&next_val(&mut i, "--cache-max-gb")?, "--cache-max-gb")?)
-            }
-            "--cache-keep-days" => {
-                cache_keep_days =
-                    Some(parse_amount(&next_val(&mut i, "--cache-keep-days")?, "--cache-keep-days")?)
-            }
-            "--cache-trim-every" => {
-                let s = next_val(&mut i, "--cache-trim-every")?;
-                cache_trim_every = Some(
-                    s.parse()
-                        .ok()
-                        .filter(|&m: &u64| m > 0)
-                        .ok_or_else(|| format!("invalid --cache-trim-every '{s}' (minutes, > 0)"))?,
-                );
+            "--cache-max-gb" | "--cache-keep-days" | "--cache-trim-every" => {
+                return Err(super::direct::RETIRED_CACHE_TRIM.into())
             }
             "--profile-steps" => {
                 profile.push(gaudium::synapse::profiler::ProfileWindow::parse(&next_val(
@@ -562,12 +541,9 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
                 let s = next_val(&mut i, "--mock-speed")?;
                 mock_speed = Some(gaudium::engine::mock::parse_speed(&s)?);
             }
-            "--build-cache" => build_cache = true,
-            "--prepare-recipes" => recipe_preparation = next_val(&mut i, "--prepare-recipes")?.parse()?,
-            "--build-cache-only" => {
-                build_cache = true;
-                build_cache_only.push(next_val(&mut i, "--build-cache-only")?);
-            }
+            "--build-cache" => return Err(super::direct::RETIRED_BUILD_CACHE.into()),
+            "--prepare-recipes" => return Err(super::direct::RETIRED_PREPARE_RECIPES.into()),
+            "--build-cache-only" => return Err(super::direct::RETIRED_BUILD_CACHE_ONLY.into()),
             "--idle-park" => {
                 let s = next_val(&mut i, "--idle-park")?;
                 idle_park_secs = s
@@ -962,43 +938,11 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         }
     }
 
-    let cache_trim = match cache_max_gb {
-        None => {
-            if cache_keep_days.is_some() || cache_trim_every.is_some() {
-                return Err("--cache-keep-days and --cache-trim-every need --cache-max-gb".into());
-            }
-            None
-        }
-        Some(gb) => {
-            let dir = if no_cache {
-                None
-            } else {
-                cache_dir
-                    .clone()
-                    .or_else(|| RecipeCache::from_env().root().map(Path::to_path_buf))
-            };
-            let dir = dir.ok_or(
-                "--cache-max-gb needs the recipe cache on (--cache-dir or GAUDIUM_RECIPE_CACHE, \
-                 without --no-cache)",
-            )?;
-            let keep = cache_keep_days.unwrap_or(recipe_trim::DEFAULT_KEEP_DAYS);
-            let every = cache_trim_every.unwrap_or(recipe_trim::DEFAULT_TRIM_EVERY_MIN);
-            Some(recipe_trim::ServerTrim {
-                dir,
-                opts: recipe_trim::TrimOptions::from_gib_days(gb, keep, false)?,
-                every: std::time::Duration::from_secs(every.saturating_mul(60)),
-            })
-        }
-    };
-
     let hsts_max_age =
         gaudium::server::hsts_max_age_for(tls_cert.is_some(), port, hsts_max_age)?;
 
     if mock_speed.is_some() && !mock_engine {
         return Err("--mock-speed needs --mock-engine".into());
-    }
-    if mock_engine && build_cache {
-        return Err("--mock-engine compiles nothing: it cannot be combined with --build-cache".into());
     }
     let mock_engine = mock_engine
         .then(|| mock_speed.unwrap_or(gaudium::engine::mock::DEFAULT_TOK_S));
@@ -1090,7 +1034,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         tool,
     });
     let dfusion = df_args.finish()?;
-    if dfusion.is_some() && (build_cache || mock_engine.is_some()) {
+    if dfusion.is_some() && mock_engine.is_some() {
         return Err("DFusion needs a live generation engine".into());
     }
     let mut cfg = ServerConfig {
@@ -1103,7 +1047,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         max_ctx,
         cache_dir,
         no_cache,
-        recipe_preparation,
+        recipe_preparation: gaudium::server::RecipePreparation::OnDemand,
         lazy,
         mock_engine,
         idle_park_secs: if card_queue.is_some() { 0 } else { idle_park_secs },
@@ -1138,7 +1082,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         cache_ram_bytes,
         parallel,
         max_choices,
-        cache_trim,
+        cache_trim: None,
         profile,
         response_store,
         files,
@@ -1152,14 +1096,11 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         switch_hold_secs,
         exit_on_card_fault,
     };
-    if build_cache && direct.configured() {
-        return Err("Direct aliases require --serve without recipe builds".into());
-    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let prompt_commit = gaudium::engine::qwen4::direct::prefill_commit_asked()?;
     let diagnostic = !matches!((direct_reader.as_deref(), direct_plan.as_deref()),
         (None, None) | (Some("reports"), Some("token")));
-    if !build_cache && (cfg.mock_engine.is_none() || direct.configured()) {
+    if cfg.mock_engine.is_none() || direct.configured() {
         let inferred = cfg.models.len() == 1 && !direct.has_override();
         direct.serve(&cfg.models, cfg.dfusion.is_none(), diagnostic)?;
         if inferred {
@@ -1210,8 +1151,8 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         if !direct_front || cfg.dfusion.is_some() {
             return Err("image serving requires stock Direct-SCAL without global runtime overrides".into());
         }
-        if mock_engine.is_some() || build_cache {
-            return Err("image serving requires a real Direct owner without recipe or step modes".into());
+        if mock_engine.is_some() {
+            return Err("image serving requires a real Direct owner without mock mode".into());
         }
         if image_only {
             return gaudium::server::images::serve(cfg, &serve_flags);
@@ -1219,7 +1160,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
     }
     // Weight edits apply only to the five owners which consume a patched view.
     let direct_ids = [q3_models, direct_models, mg_models, g4_models, ik2_models].map(|ids| ids.as_slice()).concat();
-    gaudium::weight_patch::options().validate_server(&cfg.models, &direct_ids, cfg.mock_engine.is_some(), build_cache)?;
+    gaudium::weight_patch::options().validate_server(&cfg.models, &direct_ids, cfg.mock_engine.is_some(), false)?;
     for id in direct.ids.iter().flatten() {
         let idx = match cfg.per_model.iter().position(|(k, _)| k == id) {
             Some(j) => j,
@@ -1236,8 +1177,8 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         }
     }
     if direct.ids.iter().any(|ids| !ids.is_empty()) {
-        if !serve_flags.contains(&"--serve") || build_cache {
-            return Err("Direct aliases require --serve without recipe builds".into());
+        if !serve_flags.contains(&"--serve") {
+            return Err("Direct aliases require --serve".into());
         }
         let h6 = [q3_h6, direct_h6, mg_h6, g4_h6, ik2_h6, nc_h6];
         let profiles = [q3_nic, direct_nic.map(PathBuf::from), mg_nic, g4_nic, ik2_nic, nc_nic];
@@ -1249,7 +1190,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         return gaudium::server::run_routed_server(cfg, owners, direct_reader.as_deref(), direct_plan.as_deref());
     }
     if let Some(h6) = q3_h6 {
-        if build_cache || direct_h6.is_some() || !direct_front || !args.first().is_some_and(|a| a == "--serve") {
+        if direct_h6.is_some() || !direct_front || !args.first().is_some_and(|a| a == "--serve") {
             return Err("--q3-direct requires --serve first, with only optional NIC taps and no other backend".into());
         }
         return gaudium::server::run_dspine_server(cfg, &serve_flags, h6, q3_nic);
@@ -1265,10 +1206,6 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
             cfg, &serve_flags, h6, direct_nic.map(PathBuf::from),
             direct_reader.as_deref(), direct_plan.as_deref(),
         );
-    }
-    // `--serve ... --build-cache`: compile the served models' recipes without the card, then exit
-    if build_cache {
-        return gaudium::server::build_cache(&cfg, &build_cache_only);
     }
     run_server(cfg)
 }

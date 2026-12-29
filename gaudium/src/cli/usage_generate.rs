@@ -1145,8 +1145,6 @@ pub(super) fn print_tail() {
          \x20                         For media requests, only verified replies can train.\n\
          \x20                         Use one file per target, precision and draft backend.\n\
          \x20                         A single served model needs only its Direct H6 flag.\n\
-         \x20                         --build-cache --spec dfusion prepares a dense Qwen3\n\
-         \x20                         recipe verifier offline without a checkpoint.\n\
          \x20 --dfusion-model <id>     Select the served model (required for multiple models).\n\
          \x20 --dfusion-modes <list>   passive,idle,autonomous in any combination, paused to\n\
          \x20                         infer only or disabled to bypass. Default idle.\n\
@@ -1369,26 +1367,11 @@ pub(super) fn print_tail() {
          \x20 --oracle-corrupt <csv> Generated-token indices whose oracle draft is made wrong\n\
          \x20                       (applies to the --oracle-file options that follow it; with\n\
          \x20                       --tree the leaf of that depth carries the true token)\n\
-         \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
-         \x20 --no-cache            Disable on-disk compiled recipe cache\n\
-         \x20 --build-cache         Compile every recipe an engine load with these options uses\n\
-         \x20                       into the recipe cache, print the exact HBM plan and exit,\n\
-         \x20                       WITHOUT opening the card (runs beside a process that owns it).\n\
-         \x20                       A prompt's last prefill tile is padded to a ladder width (8,\n\
-         \x20                       16, 32, 64, 128, 192, 256, 384, 512 ... rows; near the context's\n\
-         \x20                       end it splits into such pieces), and the build compiles every\n\
-         \x20                       width at every chunk count, so a text prompt of any length\n\
-         \x20                       compiles nothing on first use (Qwen3, dense Qwen3.5 / 3.8\n\
-         \x20                       hybrids, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma 4;\n\
-         \x20                       calibration loads run unpadded tails). Gemma 4: also the decode\n\
-         \x20                       steps of every context bucket and what the given images launch\n\
-         \x20                       (image tiles and image sizes); it plans the widest prefill tile\n\
-         \x20 --build-cache-chunks <csv>  With --build-cache on a single-stream mixture-of-experts\n\
-         \x20                       --generate load with --spec: compile the speculative step\n\
-         \x20                       recipes of exactly these KV chunk counts (ceil(position /\n\
-         \x20                       4096)) instead of all of them (use --serve --build-cache to\n\
-         \x20                       precompile --parallel lane recipes); routed-form steps take\n\
-         \x20                       tens of seconds each\n\
+         \x20 --cache-dir <dir>     Staging directory for Direct edited weight views (--weight-patch;\n\
+         \x20                       Direct compiles no Synapse recipes; legacy GAUDIUM_RECIPE_CACHE)\n\
+         \x20 --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)\n\
+         \x20 --build-cache         Retired. Direct engines compile no Synapse recipes.\n\
+         \x20 --build-cache-chunks <csv>  Retired. Direct engines compile no Synapse recipes.\n\
          \x20 --precision <p>       Weight precision: auto (default: FP8 for a checkpoint of FP8 codes,\n\
          \x20                       else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8\n\
          \x20                       (a BF16 checkpoint, Gemma 4 and Qwen4-MoE included, is quantised\n\
@@ -1496,8 +1479,7 @@ pub(super) fn print_tail() {
          \x20                       profile = print the tile loop's host split / per-recipe times,\n\
          \x20                       halfprobe=N = measurement: after the last request, time whole\n\
          \x20                       tile layers, their halves and two halves in one recipe over N\n\
-         \x20                       launches each (with --build-cache: compile them without the\n\
-         \x20                       card and the recipe cache, for the compiler's own dumps)\n\
+         \x20                       launches each\n\
          \x20 --dump-tokens         Print generated token IDs to stderr\n\
          \x20 --force-tokens-file <p> Teacher-force this reference stream (comma/whitespace token IDs)\n\
          \x20                       and report every position where greedy K=0 disagrees, with logits,\n\
@@ -1564,19 +1546,9 @@ pub(super) fn print_tail() {
          \x20                       (default), bf16, fp8 or fp8-all (every matrix of Qwen4)\n\
          \x20 --fp8-act <file>      FP8 activation-scale table of an fp8 load\n\
          \x20 --fp8-cache <dir>     Cache directory for the quantised FP8 matrices\n\
-         \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
-         \x20 --no-cache            Disable on-disk compiled recipe cache\n\
+         \x20 --cache-dir <dir>     Accepted for compatibility (Direct compiles no Synapse recipes)\n\
+         \x20 --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)\n\
          \x20 --verbose             Print HBM, recipe compile, and per-layer diagnostics\n\
-         \n\
-         Cache trim options (--trim-cache; an entry is a <name>-<hash>.recipe file and its .sha256\n\
-         sidecar, removed together; every other file in the directory is left alone and not counted;\n\
-         each cache hit sets the sidecar's modification time, so recency needs no access times):\n\
-         \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
-         \x20 --cache-max-gb <N>    Budget: GiB of cache entries left afterwards (decimals allowed;\n\
-         \x20                       0 = every entry outside the keep window)\n\
-         \x20 --cache-keep-days <D> Entries used within D days stay even over the budget (default: 1;\n\
-         \x20                       an entry dated ahead of the clock counts as just used)\n\
-         \x20 --dry-run             Print what would be freed, remove nothing\n\
          \n\
          Certificate options (--make-cert <dir>: writes ca.crt and ca.key, the authority, when the\n\
          directory has neither of them, and server.crt (the chain) and server.key, signed by it; the\n\
@@ -1602,12 +1574,12 @@ pub(super) fn print_tail() {
          request after the images giving the fresh engine's tokens; exit status 0 = all passed):\n\
          \x20 --models <dir>        Directory of the suite's relative model names and of {{models}}\n\
          \x20 --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)\n\
-         \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
+         \x20 --h6 <file>           Direct H6 coefficient file forwarded to each row (or GAUDIUM_H6)\n\
+         \x20 --cache-dir <dir>     Optional scratch directory for Direct edited weight views\n\
          \x20 --out <dir>           Prompts, each row's command line and logs, report.json\n\
          \x20                       (default: a new directory under the system temp directory)\n\
          \x20 --only <row>          Run only this model, or model/method (repeatable)\n\
-         \x20 --build-cache         Compile every selected row's recipes into the recipe cache\n\
-         \x20                       without the card (--build-cache rows) instead of running them\n\
+         \x20 --build-cache         Retired. Direct vision runs compile no Synapse recipes.\n\
          \x20 -- <options>          Further --generate options for every row\n\
          \n\
          Embed options (gaudium --embed ...; standalone single-batch embeddings to stdout):\n\
@@ -1628,9 +1600,9 @@ pub(super) fn print_tail() {
          \x20                       <model_dir>-gaudium-pc/act_scales_lc.txt)\n\
          \x20 --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)\n\
          \x20 --pooling <p>         Pooling override: last, mean, or cls (default: checkpoint)\n\
-         \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
-         \x20 --no-cache            Disable on-disk compiled recipe cache\n\
-         \x20 --build-cache         Compile embedding recipes into cache without opening the card\n\
+         \x20 --cache-dir <dir>     Accepted for compatibility (Direct compiles no Synapse recipes)\n\
+         \x20 --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)\n\
+         \x20 --build-cache         Retired. Direct embeddings compile no Synapse recipes.\n\
          \x20 --mock-engine         Run without Gaudi 2 hardware (host test engine)\n\
          \x20 --verbose             Print HBM, recipe compile, and batch timing diagnostics"
     );

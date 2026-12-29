@@ -7,7 +7,7 @@ use super::*;
 
 
 #[test]
-fn firmware_images_and_taps_reach_both_build_and_live_rows() {
+fn direct_taps_and_steering_reach_each_live_row() {
     let taps = crate::nic::options::Options {
         recorder: true,
         radar: true,
@@ -19,67 +19,31 @@ fn firmware_images_and_taps_reach_both_build_and_live_rows() {
         capture_tensors: vec!["L3_out".into(), "L7_out".into()],
         ..Default::default()
     };
-    let front = |name, live| {
-        row_runtime(
-            Some(Path::new("nic-copy")),
-            Some((Path::new("mme-copy"), true)),
-            &taps,
-            name,
-            2,
-            123,
-            live,
-        )
-        .unwrap()
-    };
-    let images = [
-        "--no-comm-layer",
-        "--nic-firmware",
-        "nic-copy/eng_gaudium_nic.bin",
-        "--mme-firmware",
-        "mme-copy/eng_g2cf_mme.bin",
-        "--mme-buckets-v2",
-    ];
-    let mut small = images.to_vec();
-    small.extend([
-        "--context-radar",
-        "--context-radar-layer",
-        "3",
-        "--mind-reader",
-        "own",
-        "--tap-capture",
-        "readings/row-2",
-        "--tap-capture-tensors",
-        "L3_out,L7_out",
-    ]);
-    assert_eq!(front("small", false), small);
-    small.splice(
-        images.len()..images.len(),
-        ["--busy-wait", "123", "--flight-recorder-nic"],
+    let small = row_runtime(&taps, "small", 2).unwrap();
+    assert_eq!(
+        small,
+        [
+            "--context-radar",
+            "--context-radar-layer",
+            "3",
+            "--mind-reader",
+            "own",
+            "--tap-capture",
+            "readings/row-2",
+            "--tap-capture-tensors",
+            "L3_out,L7_out",
+        ]
     );
-    assert_eq!(front("small", true), small);
-    let large = front("large", true);
+    let large = row_runtime(&taps, "large", 2).unwrap();
     assert!(large
         .windows(4)
         .any(|a| a == ["--mind-reader", "fallback", "--steer", "direction"]));
 }
 
 #[test]
-fn suite_default_leaves_images_untouched_and_mme_can_run_alone() {
+fn suite_default_emits_no_front_options() {
     let taps = crate::nic::options::Options::default();
-    assert!(row_runtime(None, None, &taps, "small", 1, 0, true)
-        .unwrap()
-        .is_empty());
-    let args = row_runtime(
-        None,
-        Some((Path::new("mme"), false)),
-        &taps,
-        "large",
-        1,
-        0,
-        true,
-    )
-    .unwrap();
-    assert_eq!(args, ["--mme-firmware", "mme/eng_g2cf_mme.bin"]);
+    assert!(row_runtime(&taps, "small", 1).unwrap().is_empty());
 }
 
 fn tracked_suite() -> Suite {
@@ -166,12 +130,14 @@ fn child_command_carries_every_request_and_check() {
     let opts = SuiteOptions {
         models_dir: Some(PathBuf::from("/models")),
         kernels: Some(PathBuf::from("/k")),
+        h6: Some(PathBuf::from("/h6/coeffs.bin")),
         ..Default::default()
     };
     let row = &s.models[0];
     let k = row.methods.iter().find(|k| k.name == "dspine").unwrap();
     let a = child_args(&s, &opts, row, k, Path::new("/out/r")).unwrap();
     assert_eq!(a[..3], ["--generate", "--model", "/models/Qwen3.8-27B"]);
+    assert!(a.windows(2).any(|w| w == ["--h6", "/h6/coeffs.bin"]));
     let pos = |f: &str| a.iter().position(|x| x == f).unwrap();
     assert!(a.iter().any(|x| x == "/models/Qwen3.8-27B-DSpine-b16"));
     assert_eq!(a.iter().filter(|x| *x == "--also-prompt-file").count(), s.cases.len());

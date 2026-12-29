@@ -24,11 +24,9 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
     let mut direct_steer_args = 0;
     let mut edit_args = 0;
     let mut comm_layer_off = false;
-    let mut placement_dir = None;
     let mut busy_wait = None;
     let mut flight = gaudium::synapse::flight_recorder::FrontOptions::default();
     let mut nic_firmware = None;
-    let mut mme_buckets_v2 = false;
     let mut mme_firmware = None;
     let mut patches = gaudium::weight_patch::Options::default();
     let mut nic_options = gaudium::nic::options::FrontOptions::default();
@@ -102,9 +100,8 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
             }
         }
         if args.get(1).is_some_and(|arg| arg == "--mme-buckets-v2") {
-            mme_buckets_v2 = true;
-            args.remove(1);
-            continue;
+            eprintln!("FAIL: {}", super::direct::RETIRED_MME_BUCKETS_V2);
+            process::exit(2);
         }
         match gaudium::mme::start::take_flag(args) {
             Ok(Some(image)) => {
@@ -117,16 +114,9 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
                 process::exit(2);
             }
         }
-        match gaudium::synapse::placement::take_flag(args) {
-            Ok(Some(d)) => {
-                placement_dir = Some(d);
-                continue;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                eprintln!("FAIL: {e}");
-                process::exit(2);
-            }
+        if args.get(1).is_some_and(|arg| arg == gaudium::synapse::placement::FLAG) {
+            eprintln!("FAIL: {}", super::direct::RETIRED_CHECK_PLACEMENT);
+            process::exit(2);
         }
         match flight.take_one(args).and_then(|took| {
             if took {
@@ -167,8 +157,8 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
     let mode = args.get(1).map(String::as_str);
     // Direct never stages compute firmware through the graph runtime. This
     // guard also applies when checkpoint metadata selects every owner.
-    if matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate"))
-        && (mme_firmware.is_some() || mme_buckets_v2 || nic_firmware.is_some())
+    if matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite"))
+        && (mme_firmware.is_some() || nic_firmware.is_some())
     {
         eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
         process::exit(2);
@@ -230,13 +220,6 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
         let budget = gaudium::synapse::wait_poll::configure(asked);
         eprintln!("{}", gaudium::synapse::wait_poll::log_line(asked, budget));
     }
-    if let Some(dir) = placement_dir {
-        // before any mode loads the runtime library, while the process is single-threaded
-        if let Err(e) = gaudium::synapse::placement::configure(dir) {
-            eprintln!("FAIL: {e}");
-            process::exit(2);
-        }
-    }
     let breaker = match breaker.finish() {
         Ok(b) => b,
         Err(e) => {
@@ -287,14 +270,10 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
             process::exit(2);
         }
     }
-    if mme_buckets_v2 && mme_firmware.is_none() {
-        eprintln!("FAIL: --mme-buckets-v2 requires --mme-firmware <image>");
-        process::exit(2);
-    }
     if let Some(image) = mme_firmware {
         // SAFETY: called during single-threaded startup before any worker thread or
         // `libSynapse.so` loads, and after `nic::start::prepare` so both SCAL patches compose.
-        if let Err(e) = unsafe { gaudium::mme::start::prepare_with_buckets(&image, mme_buckets_v2) } {
+        if let Err(e) = unsafe { gaudium::mme::start::prepare(&image) } {
             eprintln!("FAIL: {e}");
             process::exit(2);
         }

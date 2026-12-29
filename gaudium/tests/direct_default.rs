@@ -198,3 +198,78 @@ fn only_a_parsed_profile_authorizes_a_tap() {
         );
     }
 }
+
+#[test]
+fn retired_recipe_modes_and_controls_fail_explicitly_without_falling_back() {
+    let c = Checkpoint::new("retired-recipes");
+    let absent_placement = c.0.join("must-not-be-created");
+    let placement_str = absent_placement.to_str().unwrap();
+    let missing_h6 = c.0.join("missing-h6");
+    let h6 = missing_h6.to_str().unwrap();
+
+    for (args, expected) in [
+        (&["--build-cache"][..], "--build-cache has been retired"),
+        (&["--build-cache", "--h6", h6][..], "--build-cache has been retired"),
+        (&["--generate", "--build-cache", "--h6", h6][..], "--build-cache has been retired"),
+        (&["--generate", "--build-cache-chunks", "1,2"][..], "--build-cache-chunks has been retired"),
+        (&["--serve", "--build-cache"][..], "--build-cache has been retired"),
+        (&["--serve", "--build-cache-only", "m"][..], "--build-cache-only has been retired"),
+        (&["--serve", "--prepare-recipes", "eager"][..], "--prepare-recipes has been retired"),
+        (&["--serve", "--prepare-recipes", "idle"][..], "--prepare-recipes has been retired"),
+        (&["--serve", "--prepare-recipes", "on-demand"][..], "--prepare-recipes has been retired"),
+        (&["--serve", "--cache-max-gb", "10"][..], "--cache-max-gb"),
+        (&["--serve", "--cache-keep-days", "1"][..], "--cache-keep-days"),
+        (&["--serve", "--cache-trim-every", "30"][..], "--cache-trim-every"),
+        (&["--embed", "--build-cache"][..], "--build-cache has been retired"),
+        (&["--vision-suite", "missing.json", "--build-cache"][..], "--build-cache has been retired"),
+        (&["--trim-cache", "--cache-max-gb", "10"][..], "--trim-cache has been retired"),
+        (&["--check-placement", placement_str, "--generate"][..], "--check-placement has been retired"),
+        (&["--mme-buckets-v2", "--generate"][..], "--mme-buckets-v2 has been retired"),
+    ] {
+        let msg = c.reject(args, &[("GAUDIUM_H6", h6)]);
+        assert!(msg.contains(expected), "{args:?}: {msg}");
+    }
+    assert!(
+        !absent_placement.exists(),
+        "retired --check-placement must not create its directory"
+    );
+}
+
+#[test]
+fn vision_suite_rejects_wave_firmware_and_accepts_h6_without_running_recipes() {
+    let c = Checkpoint::new("vision-direct");
+    let fw_err = c.reject(
+        &["--mme-firmware", "missing", "--vision-suite", "missing.json"],
+        &[],
+    );
+    assert!(
+        fw_err.contains("without global runtime options for firmware"),
+        "{fw_err}"
+    );
+    let empty_h6 = c.reject(&["--vision-suite", "missing.json", "--h6", ""], &[]);
+    assert!(empty_h6.contains("--h6 requires an H6 file"), "{empty_h6}");
+    let missing_suite = c.reject(
+        &["--vision-suite", "missing.json", "--h6", "coeffs.bin"],
+        &[],
+    );
+    assert!(!missing_suite.contains("unknown --vision-suite option"), "{missing_suite}");
+}
+
+#[test]
+fn supported_direct_cache_dir_and_no_cache_flags_remain_accepted() {
+    let c = Checkpoint::new("cache-compat");
+    let h6 = c.0.join("missing-h6");
+    let h6 = h6.to_str().unwrap();
+    let dir = c.0.to_str().unwrap();
+    for args in [
+        &["--generate", "--h6", h6, "--cache-dir", dir, "--no-cache", "--prompt", "hi"][..],
+        &["--embed", "hi", "--h6", h6, "--cache-dir", dir, "--no-cache"][..],
+        &["--serve", "--h6", h6, "--cache-dir", dir, "--no-cache"][..],
+    ] {
+        let msg = c.reject(args, &[]);
+        assert!(
+            !msg.contains("retired") && !msg.contains("unknown"),
+            "{args:?}: {msg}"
+        );
+    }
+}

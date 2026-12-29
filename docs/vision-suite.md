@@ -53,13 +53,13 @@ The suite file and its fixed images are in `gaudium/tests/vision_suite/`
 options resolve in the `--models` directory.
 
 ```bash
-# compile every row's recipes into the recipe cache first (no card needed)
+# run the suite directly on the card (one card job; nothing else may hold the card meanwhile;
+# GAUDIUM_H6 may replace --h6)
 gaudium --vision-suite gaudium/tests/vision_suite/suite.json --models <models dir> \
-        --kernels <kernel build dir> --cache-dir <recipe cache> --build-cache
-# then run it (one card job; nothing else may hold the card meanwhile)
-gaudium --vision-suite gaudium/tests/vision_suite/suite.json --models <models dir> \
-        --kernels <kernel build dir> --cache-dir <recipe cache> --out <dir>
+        --kernels <kernel build dir> --h6 <H6 file> --out <dir>
 ```
+
+Direct engines compile no Synapse recipes, so `--build-cache` is retired and refused.
 
 `gaudium/tests/vision_suite/lm_head_fp8.json` is a second suite file with the same cases, for the
 opt-in FP8 readout matrix ([lm-head-fp8.md](lm-head-fp8.md)); it is run the same way and is
@@ -78,31 +78,25 @@ references come from one request at a time (`--write-ref`, best against a `--par
 server), then every case runs beside the other prompts at each concurrency (`--check`). A case
 fails when its stream differs from its reference or its answer lacks the case's expected words.
 
-## Running with G2CFirm
+## Running with Direct taps
 
-Use the same global firmware flags for the cache build and the live run.
-The parent checks and stages its selections, then gives each child the
-original SCAL environment and the paths to the checked copies. Each row
-stages its own images and authenticates the live cores before loading the
-model. Check the row's `stderr.txt` for the expected image digests and
-core capabilities. See the [G2CFirm guide](g2cfirm.md) for the profiles.
+Direct vision rows run on the verified Direct-SCAL deployment selected from each checkpoint's
+metadata (`--h6` or `GAUDIUM_H6`) and never stage global Synapse firmware overrides
+(`--mme-firmware`, `--mme-buckets-v2`, `--nic-firmware`).
 
 For a Qwen4 DFlash2 row, run the following command under an exclusive
 card lease. Use a new output directory for each run.
 
 ```sh
-gaudium --no-comm-layer --nic-firmware "$NIC" --mme-firmware "$MME" \
-  --mme-buckets-v2 --vision-suite gaudium/tests/vision_suite/suite.json \
+gaudium --vision-suite gaudium/tests/vision_suite/suite.json \
   --only qwen4-35b-a3b-bf16/dflash2 --models "$MODELS" --kernels "$KERNELS" \
-  --cache-dir "$CACHE" --out "$RESULTS"
+  --h6 "$H6" --out "$RESULTS"
 ```
 
-Add `--build-cache` for an offline build. For other families, omit the
-Qwen4-only `--mme-buckets-v2`. The live row also inherits the wait budget,
-NIC recorder and circuit breaker selections. Radar, probes, steering and
-tap capture follow the recipe into both modes. Model-specific probes and
-steering files use the suite's model name. Each capture directory gets a
-numbered subdirectory per selected row. Keep all output private.
+Radar, probes, steering and tap capture are forwarded into each live row when configured
+alongside the matching Direct NIC profile (`--direct-nic` / `--q4-direct-nic`). Model-specific
+probes and steering files use the suite's model name. Each capture directory gets a numbered
+subdirectory per selected row. Keep all output private.
 
 ## Adding a model family or a drafter
 
@@ -113,12 +107,6 @@ become `True{}`. The suite file holds Gemma 4 rows for all four sizes (E2B, E4B,
 with BF16 weights, 12B and 31B with FP8 weights and the activation tables beside the
 checkpoints), each with K=0 and the size's `-assistant` drafter; that drafter's case of
 `vis_drafter_ok` is `True{}` on the strength of these rows.
-
-`--build-cache` runs each selected row as a `--build-cache` process instead of a `--generate`
-one. For Gemma 4 that process compiles what a load compiles, the decode steps of every context
-bucket, the full-tile prefill of every chunk count, and what the row's requests launch: their
-last prefill tiles, their image tiles and units, and the image path at their images' sizes. The
-card run that follows then compiles nothing.
 
 ## How the drafters see an image
 

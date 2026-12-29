@@ -220,10 +220,7 @@ Usage:
     and tokenize. Direct GGUF loading and Qwen checkpoint MTP are pending.
 
   gaudium --generate [options]              Run live Gaudi 2 LLM generation
-  gaudium --build-cache [generate options]  Compile every recipe of that configuration into
-                                            the recipe cache and print its exact HBM plan,
-                                            without opening the card (every engine with an
-                                            off-card build; others say so)
+  gaudium --build-cache                     Retired. Direct engines compile no Synapse recipes.
   gaudium --serve [options]                 Start OpenAI HTTP/SSE + Gaudium Web UI server
   gaudium --embed [options]                 Compute embeddings on Gaudi 2 (JSON output)
   gaudium --fp8-calibrate [options]         Measure a model's FP8 activation scales (BF16 graphs)
@@ -241,14 +238,9 @@ Usage:
                                             speculative method of the suite file with its
                                             fixed images (gaudium/tests/vision_suite), one
                                             --generate process per row, one after another
-                                            (this process never opens the card). Each row
-                                            restages the selected MME and NIC firmware
-                                            and rechecks it on live runs. Pass Qwen4-only
-                                            options only to a Qwen4 subset (--only).
-  gaudium --trim-cache --cache-max-gb <N> [options]
-                                            Remove the least recently used recipes of the
-                                            recipe cache until it fits N GiB (host only;
-                                            safe beside a server using the directory)
+                                            (this process never opens the card). Pass --h6
+                                            or set GAUDIUM_H6 for Direct execution.
+  gaudium --trim-cache                      Retired. Direct engines compile no Synapse recipe cache.
   gaudium --make-cert <dir> [options]       Make the server's HTTPS certificate (host only): a
                                             local certificate authority, made once and trusted
                                             once on each device, and a server certificate
@@ -328,15 +320,9 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         own reads (coarser). Tokens and speed stay as they are
                         (docs/flight-recorder.md)
   --check-placement <dir>
-                        Diagnostic, opt-in (default: off). Has the graph compiler write
-                        its record of every graph it compiles into <dir> (sets
-                        DUMP_POST_GRAPHS=<dir> in the process environment), compiles
-                        every recipe (the recipe cache is not read; it is still
-                        written) and refuses a recipe whose compiler workspace tensors
-                        share a byte with a kept tensor (a K/V cache, a ring). The
-                        record of a recipe that passes is deleted, a refused one's
-                        stays. Works with --build-cache (no card); the records are
-                        large (megabytes per recipe)
+                        Retired. Direct engines compile no Synapse graph recipes and
+                        validate Direct memory layout automatically before device open
+                        (historically set DUMP_POST_GRAPHS=<dir>)
   --nic-firmware <image>
                         Opt-in (default: the card's stock NIC firmware). Loads the
                         engine's own firmware (firmware/nic-core, built separately) on
@@ -374,15 +360,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         it) and enables Wave MME routed-MoE scheduling for decode (K=0,
                         batched, and speculative steps) and prefill tiles (BF16 T <= 64,
                         FP8 / hybrid-moe-fp8 T <= 2048); wider BF16 prefill stays on moe_bf16
-  --mme-buckets-v2      Experimental Qwen4-35B-A3B variable-height Wave MME decode for
-                        2 through 16 rows. Requires --mme-firmware. The authenticated
-                        V2 image and both live cores must support CAP_INDIRECT_V2.
-                        Compact runs accept pinned Compact and Reports images with
-                        matching live capabilities on both cores. Wave uses MMIO on
-                        both images. V1 images and prefill keep V1 routing.
-                        With --serve, applies only to Qwen4-35B-A3B models. At least
-                        one must be configured. Other families keep their usual path.
-                        Models on Direct run in workers of their own and ignore it.
+  --mme-buckets-v2      Retired. Direct Qwen4 runs without Wave MME bucket graphs.
   --observatory         Before --serve, publish a bounded Direct step stream to the
                         status API at /gaudium/observatory and /ui/observatory.html.
                         Use one NIC ARC for all layers. Requires the observer image in each
@@ -626,16 +604,12 @@ Serve options:
                         of a model's --parallel slots, each of which gets an equal
                         share in whole chunks of 4096 (--max-ctx 1048576 --parallel 4:
                         262144 per slot); an embedding model's input limit is not split
-  --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
-  --no-cache            Disable on-disk compiled recipe cache
-  --cache-max-gb <N>    Trim the recipe cache to N GiB (decimals allowed) in the
-                        background: once the first model load is done (at start with
-                        --lazy), then every --cache-trim-every minutes, least recently
-                        used recipes first (see --trim-cache; default: never trimmed).
-                        Recipes this server has loaded or compiled are never removed
-  --cache-keep-days <D> With --cache-max-gb: recipes used within D days are kept even
-                        over the budget (default: 1; decimals allowed)
-  --cache-trim-every <M> With --cache-max-gb: minutes between trims (default: 60)
+  --cache-dir <dir>     Staging directory for Direct edited weight views (--weight-patch;
+                        Direct compiles no Synapse recipes; legacy GAUDIUM_RECIPE_CACHE)
+  --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)
+  --cache-max-gb <N>    Retired. Direct serving compiles no Synapse recipe cache.
+  --cache-keep-days <D> Retired. Direct serving compiles no Synapse recipe cache.
+  --cache-trim-every <M> Retired. Direct serving compiles no Synapse recipe cache.
   --profile-steps <A-B[:file]>  Device trace of the batched launches A..B (0-based,
                         counted from the load) of a model served with --parallel
                         lanes: prints each launch's split by node family (a slot's
@@ -656,17 +630,10 @@ Serve options:
                         Sampling settings are accepted, not applied
   --mock-speed <tok/s>  Tokens a second of --mock-engine replies (default: 60; 1 to
                         100000); the prefill takes 20 ms + 4000 prompt tokens a second
-  --build-cache         With --serve: prepare recipes for the configured models and
-                        exit, without opening the card or listening. Use the same
-                        model, kernels, context and drafter options as the server.
-  --build-cache-only <id>  The same for one served model id (repeatable)
+  --build-cache         Retired. Direct serving compiles no Synapse recipes.
+  --build-cache-only <id>  Retired. Direct serving compiles no Synapse recipes.
   --prepare-recipes <on-demand|eager|idle>
-                        Deferred decode recipes: compile on first use (default),
-                        before the model is marked ready (eager), or one recipe
-                        at a time after three quiet seconds (idle). Eager and idle
-                        require a recipe cache. Work yields at recipe boundaries.
-                        If eager preparation stops early, missing recipes remain
-                        on demand. See docs/reference.md.
+                        Retired. Direct serving compiles no deferred Synapse decode recipes.
   --idle-park <secs>    Auto-release Gaudi 2 after N seconds idle (0=off, default: 300)
   --exit-on-card-fault <dir>
                         When a fault closes the card for good, answer the waiting
@@ -943,11 +910,9 @@ Serve options:
                         DFlash2 drafter, dense or routed, text or vision, and
                         uncached or on-card Packed/Hot --moe-cache-mb; pass <id>=off
                         to force one lane).
-                        Host-spilled expert slots stay at one lane. Its batched
-                        steps take minutes each to compile and a load or a
-                        request waits for them: run --serve --build-cache
-                        with the same options first. Several streams gain with K=0
-                        or MTP; with a DFlash2 drafter one lane serves as many tokens
+                        Host-spilled expert slots stay at one lane. Several streams
+                        gain with K=0 or MTP; with a DFlash2 drafter one lane serves
+                        as many tokens
   --model-ctx <id=N>    Context size for model <id> instead of --max-ctx: the total of
                         its --parallel slots, as for --max-ctx. A model
                         whose context no load can run is refused at the start, with
@@ -2464,8 +2429,6 @@ Generate options:
                           For media requests, only verified replies can train.
                           Use one file per target, precision and draft backend.
                           A single served model needs only its Direct H6 flag.
-                          --build-cache --spec dfusion prepares a dense Qwen3
-                          recipe verifier offline without a checkpoint.
   --dfusion-model <id>     Select the served model (required for multiple models).
   --dfusion-modes <list>   passive,idle,autonomous in any combination, paused to
                           infer only or disabled to bypass. Default idle.
@@ -2688,26 +2651,11 @@ Generate options:
   --oracle-corrupt <csv> Generated-token indices whose oracle draft is made wrong
                         (applies to the --oracle-file options that follow it; with
                         --tree the leaf of that depth carries the true token)
-  --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
-  --no-cache            Disable on-disk compiled recipe cache
-  --build-cache         Compile every recipe an engine load with these options uses
-                        into the recipe cache, print the exact HBM plan and exit,
-                        WITHOUT opening the card (runs beside a process that owns it).
-                        A prompt's last prefill tile is padded to a ladder width (8,
-                        16, 32, 64, 128, 192, 256, 384, 512 ... rows; near the context's
-                        end it splits into such pieces), and the build compiles every
-                        width at every chunk count, so a text prompt of any length
-                        compiles nothing on first use (Qwen3, dense Qwen3.5 / 3.8
-                        hybrids, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma 4;
-                        calibration loads run unpadded tails). Gemma 4: also the decode
-                        steps of every context bucket and what the given images launch
-                        (image tiles and image sizes); it plans the widest prefill tile
-  --build-cache-chunks <csv>  With --build-cache on a single-stream mixture-of-experts
-                        --generate load with --spec: compile the speculative step
-                        recipes of exactly these KV chunk counts (ceil(position /
-                        4096)) instead of all of them (use --serve --build-cache to
-                        precompile --parallel lane recipes); routed-form steps take
-                        tens of seconds each
+  --cache-dir <dir>     Staging directory for Direct edited weight views (--weight-patch;
+                        Direct compiles no Synapse recipes; legacy GAUDIUM_RECIPE_CACHE)
+  --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)
+  --build-cache         Retired. Direct engines compile no Synapse recipes.
+  --build-cache-chunks <csv>  Retired. Direct engines compile no Synapse recipes.
   --precision <p>       Weight precision: auto (default: FP8 for a checkpoint of FP8 codes,
                         else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8
                         (a BF16 checkpoint, Gemma 4 and Qwen4-MoE included, is quantised
@@ -2815,8 +2763,7 @@ Generate options:
                         profile = print the tile loop's host split / per-recipe times,
                         halfprobe=N = measurement: after the last request, time whole
                         tile layers, their halves and two halves in one recipe over N
-                        launches each (with --build-cache: compile them without the
-                        card and the recipe cache, for the compiler's own dumps)
+                        launches each
   --dump-tokens         Print generated token IDs to stderr
   --force-tokens-file <p> Teacher-force this reference stream (comma/whitespace token IDs)
                         and report every position where greedy K=0 disagrees, with logits,
@@ -2883,19 +2830,9 @@ lines, the largest |K| and |V| per kv head; FP8 K/V takes its V multipliers from
                         (default), bf16, fp8 or fp8-all (every matrix of Qwen4)
   --fp8-act <file>      FP8 activation-scale table of an fp8 load
   --fp8-cache <dir>     Cache directory for the quantised FP8 matrices
-  --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
-  --no-cache            Disable on-disk compiled recipe cache
+  --cache-dir <dir>     Accepted for compatibility (Direct compiles no Synapse recipes)
+  --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)
   --verbose             Print HBM, recipe compile, and per-layer diagnostics
-
-Cache trim options (--trim-cache; an entry is a <name>-<hash>.recipe file and its .sha256
-sidecar, removed together; every other file in the directory is left alone and not counted;
-each cache hit sets the sidecar's modification time, so recency needs no access times):
-  --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
-  --cache-max-gb <N>    Budget: GiB of cache entries left afterwards (decimals allowed;
-                        0 = every entry outside the keep window)
-  --cache-keep-days <D> Entries used within D days stay even over the budget (default: 1;
-                        an entry dated ahead of the clock counts as just used)
-  --dry-run             Print what would be freed, remove nothing
 
 Certificate options (--make-cert <dir>: writes ca.crt and ca.key, the authority, when the
 directory has neither of them, and server.crt (the chain) and server.key, signed by it; the
@@ -2921,12 +2858,12 @@ each checked for token identity to its K=0 reference, a right answer, and the te
 request after the images giving the fresh engine's tokens; exit status 0 = all passed):
   --models <dir>        Directory of the suite's relative model names and of {models}
   --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)
-  --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
+  --h6 <file>           Direct H6 coefficient file forwarded to each row (or GAUDIUM_H6)
+  --cache-dir <dir>     Optional scratch directory for Direct edited weight views
   --out <dir>           Prompts, each row's command line and logs, report.json
                         (default: a new directory under the system temp directory)
   --only <row>          Run only this model, or model/method (repeatable)
-  --build-cache         Compile every selected row's recipes into the recipe cache
-                        without the card (--build-cache rows) instead of running them
+  --build-cache         Retired. Direct vision runs compile no Synapse recipes.
   -- <options>          Further --generate options for every row
 
 Embed options (gaudium --embed ...; standalone single-batch embeddings to stdout):
@@ -2947,47 +2884,31 @@ Embed options (gaudium --embed ...; standalone single-batch embeddings to stdout
                         <model_dir>-gaudium-pc/act_scales_lc.txt)
   --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)
   --pooling <p>         Pooling override: last, mean, or cls (default: checkpoint)
-  --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
-  --no-cache            Disable on-disk compiled recipe cache
-  --build-cache         Compile embedding recipes into cache without opening the card
+  --cache-dir <dir>     Accepted for compatibility (Direct compiles no Synapse recipes)
+  --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)
+  --build-cache         Retired. Direct embeddings compile no Synapse recipes.
   --mock-engine         Run without Gaudi 2 hardware (host test engine)
   --verbose             Print HBM, recipe compile, and batch timing diagnostics
 ```
 <!-- help:end -->
 
-## Preparing server decode recipes
+## Retired Synapse recipe controls
 
-Pass `--prepare-recipes eager` after `--serve` to prepare the loaded model's deferred
-decode steps before it reports ready. This runs at each model load, including the first
-request with `--lazy`. It skips files with valid checksums and recipes whose cache writer
-lock is busy. A failed recipe is logged and left for first use while later recipes are
-still attempted. Request cancellation, an
-explicit park, or another card-queue member can also end the pass at the next recipe boundary.
-The loaded model can serve any remaining recipes on demand. On server shutdown, the engine
-finishes the current compiler call and releases the card.
+Direct execution compiles no SynapseAI recipes. The legacy recipe-building, deferred recipe
+preparation, recipe-cache trim, and recipe-only graph controls (`--build-cache`,
+`--build-cache-chunks`, `--build-cache-only`, `--prepare-recipes`, `--trim-cache`,
+`--cache-max-gb`, `--cache-keep-days`, `--cache-trim-every`, `--check-placement`, and
+`--mme-buckets-v2`) are retired and return actionable errors rather than silently falling back
+to generation or serving.
 
-`--prepare-recipes idle` starts preparing recipes for the resident model after three quiet
-seconds. Requests, card operations, other card-queue members, host-cache saves, and pending
-turn prefill have priority. Preparation pauses at a recipe boundary and resumes when the
-model is idle again. An arriving request can wait for the current recipe to finish. Once
-admitted, it can compile its own missing recipe even when another process holds the cache
-writer lock. In that case it uses the recipe in memory and leaves cache publication to the
-writer. Idle mode backs off before retrying a busy cache entry. `--prepare-recipes on-demand`
-is the default.
-
-The preparation pass covers plain, sampled, speculative and batched decode recipes as
-supported by the loaded model, including its configured context and draft widths. Prepared
-entries can be evicted by the cache trim. Request-shaped prefill and media graphs can still
-compile on first use, as can batched recipes under `--profile-steps`, which requires fresh
-compilation. Eager and idle require an enabled recipe cache and cannot be combined with
-`--check-placement`.
-
-To prepare recipes without using the card, run `--serve --build-cache` with the same
-model, drafter, context, kernel and cache options. The off-card pass supports Qwen and
-Gemma 4. It cannot see free device memory when choosing a prefill tile or enumerate the
-shapes of future requests. Use `--build-cache-only <id>` to prepare particular models.
-The off-card builder waits up to two seconds for a busy cache writer. If the lock is
-still busy, rerun the command after it is released. Completed recipes stay in the cache.
+For offline preparation and validation on Direct:
+- Use `gaudium --inspect-model <dir>` to validate checkpoint metadata and tensor counts.
+- Use `gaudium --fp8-pack --model <dir> --fp8-cache <dir>` to pre-pack quantized FP8 matrices.
+- Use `tools/gate/gate.py --dry-run` and `tools/quality/quality.py --dry-run` to inspect
+  qualification commands before acquiring the card, then run them live with `--h6 <file>` or
+  `GAUDIUM_H6`.
+- `--cache-dir` and `--no-cache` remain accepted for CLI compatibility (`--cache-dir` also sets
+  the staging directory for Direct `--weight-patch` edited weight views).
 
 ## Variables read only by the tests
 

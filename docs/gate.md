@@ -28,14 +28,15 @@ drafter or table is not on the host (its `requires`) is skipped and says so.
 ## Running it
 
 ```bash
-# compile every selected row's recipes first, without the card (beside anything)
-tools/gate/gate.py --models <models dir> --kernels <kernel build dir> --cache-dir <recipe cache> \
-    --gaudium <gaudium binary> --build-cache [--full]
-# then the card run (nothing else may hold the card)
-tools/gate/gate.py --models <models dir> --kernels <kernel build dir> --cache-dir <recipe cache> \
+# print the exact Direct commands first, without opening the card
+tools/gate/gate.py --models <models dir> --kernels <kernel build dir> --h6 <H6 file> \
+    --gaudium <gaudium binary> --dry-run [--full]
+# then the card run (nothing else may hold the card; GAUDIUM_H6 may replace --h6)
+tools/gate/gate.py --models <models dir> --kernels <kernel build dir> --h6 <H6 file> \
     --gaudium <gaudium binary> [--full] [--only <row name prefix>] [--out <dir>]
 ```
 
+Direct engines compile no Synapse recipes, so `--build-cache` is retired and refused with an error.
 Model names and `{models}` in the rows resolve in `--models`. It prints each row's command and
 verdict, and writes `report.json`, each row's prompts, engine log and output under `--out`
 (default `gate-out/<UTC time>/`). `--list` lists the rows, `--dry-run` prints the commands,

@@ -276,6 +276,36 @@ class GateTests(unittest.TestCase):
         self.assertIn("--compare-k0", out)
         self.assertFalse(os.listdir(self.golden_dir))
 
+    def test_build_cache_is_retired_and_never_runs_rows(self):
+        with self.assertRaises(SystemExit) as cm:
+            self.run_gate("--build-cache")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "out")))
+
+    def test_h6_reaches_generate_vision_and_lanes_and_recipe_cache_env_is_ignored(self):
+        cfg = dict(CFG, rows=[
+            CFG["rows"][0],
+            {"name": "vision/m", "quick": True, "kind": "vision", "only": ["m/ds"]},
+            {"name": "lanes/m", "quick": True, "kind": "lanes", "model": "M", "serve_args": ["--parallel", "2"]},
+        ])
+        with open(self.cfg, "w") as f:
+            json.dump(cfg, f)
+        prev = os.environ.get("GAUDIUM_RECIPE_CACHE")
+        os.environ["GAUDIUM_RECIPE_CACHE"] = "/legacy/recipe-cache"
+        try:
+            rc, out = self.run_gate("--dry-run", "--h6", "/h6/coeffs.bin")
+        finally:
+            if prev is None:
+                os.environ.pop("GAUDIUM_RECIPE_CACHE", None)
+            else:
+                os.environ["GAUDIUM_RECIPE_CACHE"] = prev
+        self.assertEqual(rc, 0, out)
+        cmds = [line for line in out.splitlines() if line.startswith("  $ ")]
+        self.assertEqual(len(cmds), 3, out)
+        for line in cmds:
+            self.assertIn("--h6 /h6/coeffs.bin", line)
+            self.assertNotIn("--cache-dir", line)
+
 
 class ShippedConfig(unittest.TestCase):
     def test_the_tracked_files_are_consistent(self):

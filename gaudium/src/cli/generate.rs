@@ -1,4 +1,4 @@
-//! `--generate` and `--build-cache` CLI command implementation.
+//! `--generate` CLI command implementation.
 
 use std::env;
 use std::io::{self, Write};
@@ -79,8 +79,6 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     let mut samplings: Vec<String> = Vec::new();
     let mut compare_k0 = false;
     let mut sweep_draft_k = false;
-    let mut build_cache = false;
-    let mut build_cache_chunks: Vec<u64> = Vec::new();
     let mut prefill_warm = 0u64;
     let mut request_reset: Option<String> = None;
     let mut prefix_slots = 0u64;
@@ -218,7 +216,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             }
             "--nemochonk-net-fw" => nc_transport.allow_network_firmware = true,
             "--nemochonk-verify-transport" => nc_transport.verify_integrity = true,
-            "--build-cache" => build_cache = true,
+            "--build-cache" => return Err(super::direct::RETIRED_BUILD_CACHE.into()),
             "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
             "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
             "--prompt" => prompt = Some(next_val(&mut i, "--prompt")?),
@@ -306,13 +304,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             "--sample-check" => params.sample_check = true,
             "--compare-k0" => compare_k0 = true,
             "--sweep-draft-k" => sweep_draft_k = true,
-            "--build-cache-chunks" => {
-                build_cache_chunks = next_val(&mut i, "--build-cache-chunks")?
-                    .split(',')
-                    .map(|s| s.trim().parse::<u64>())
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| "invalid --build-cache-chunks".to_string())?;
-            }
+            "--build-cache-chunks" => return Err(super::direct::RETIRED_BUILD_CACHE_CHUNKS.into()),
             "--profile-steps" => {
                 profile_windows.push(gaudium::synapse::profiler::ProfileWindow::parse(
                     &next_val(&mut i, "--profile-steps")?,
@@ -703,32 +695,23 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     }
     let model_dir = model_dir.ok_or("missing --model <dir> (or GAUDIUM_MODEL env var)")?;
     let kernels_dir = kernels_dir.ok_or("missing --kernels <dir> (or GAUDIUM_KERNELS env var)")?;
-    if build_cache && direct.configured() {
-        return Err("Direct has no recipes to build".into());
-    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let prompt_commit = gaudium::engine::qwen4::direct::prefill_commit_asked()?;
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
     let spec = text.spec();
-    let selection = if build_cache {
-        None
-    } else {
-        let selected = direct.single(|| DirectTarget::from_spec(&text, spec.as_ref().map_err(Clone::clone)?))?;
-        generation_flags.push(selected.target.flag);
-        Some(selected)
-    };
-    let direct_generation = selection.is_some();
-    let selected = selection.as_ref().map(|s| s.target.engine);
-    if let Some(engine) = selected.filter(|_| !direct.has_override()) {
-        super::direct::check_controls(engine, direct_front, q4_profile, stock_profile);
+    let selection = direct.single(|| DirectTarget::from_spec(&text, spec.as_ref().map_err(Clone::clone)?))?;
+    generation_flags.push(selection.target.flag);
+    let selected = selection.target.engine;
+    if !direct.has_override() {
+        super::direct::check_controls(selected, direct_front, q4_profile, stock_profile);
     }
-    let q3 = selected == Some(DirectEngine::Qwen3);
-    let q4 = selected == Some(DirectEngine::Qwen4);
-    let muse = selected == Some(DirectEngine::MuseGlimmer);
-    let gemma = selected == Some(DirectEngine::Gemma4);
-    let inkling = selected == Some(DirectEngine::Inkling2);
-    let nemo = selected == Some(DirectEngine::NemoChonk);
-    if direct_generation && !args.first().is_some_and(|a| a == "--generate") {
+    let q3 = selected == DirectEngine::Qwen3;
+    let q4 = selected == DirectEngine::Qwen4;
+    let muse = selected == DirectEngine::MuseGlimmer;
+    let gemma = selected == DirectEngine::Gemma4;
+    let inkling = selected == DirectEngine::Inkling2;
+    let nemo = selected == DirectEngine::NemoChonk;
+    if !args.first().is_some_and(|a| a == "--generate") {
         return Err("Direct requires --generate first without global runtime options except Direct NIC taps".into());
     }
     if !q4 && (save_prefill.is_some() || resume_prefill.is_some()) {
@@ -739,7 +722,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     }
     let df_options = df_args.finish()?;
     if let Some(o) = &df_options {
-        if o.model.is_some() || build_cache || embed_mode {
+        if o.model.is_some() || embed_mode {
             return Err("DFusion needs generation. Use --dfusion-model only with --serve".into());
         }
         if let Some(dir) = &mg_dflash2 {
@@ -812,8 +795,8 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         }
     }
     if q3 {
-        if build_cache || !profile_windows.is_empty() || audio_max_tokens.is_some_and(|n| n != 0) {
-            return Err("Direct Qwen3 does not build recipes, profile Synapse steps or accept audio".into());
+        if !profile_windows.is_empty() || audio_max_tokens.is_some_and(|n| n != 0) {
+            return Err("Direct Qwen3 does not profile Synapse steps or accept audio".into());
         }
     }
     if q4 {
@@ -852,11 +835,9 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     if (spec.is_embedding || embed_mode) && spec.family != gaudium::model_spec::ModelFamily::Qwen3 {
         return Err("Direct embeddings require a dense Qwen3 checkpoint".into());
     }
-    if let Some(chosen) = &selection {
-        chosen.check(DirectTarget::from_spec(&text, &spec)?)?;
-    }
+    selection.check(DirectTarget::from_spec(&text, &spec)?)?;
     let tok = std::sync::Arc::new(text.tokenizer_for(&spec)?);
-    if direct_generation && !gaudium::engine::direct_masks_suppressed(spec.family) {
+    if !gaudium::engine::direct_masks_suppressed(spec.family) {
         let ids = text.suppressed_ids()?;
         if !ids.is_empty() {
             params.penalties.vocab = gaudium::verified::pen_emit_vocab(spec.vocab, tok.vocab_size() as u64);
@@ -1195,27 +1176,17 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     if mtp_gate {
         cfg.step.mtp_gate = true;
     }
-    if draft_vocab_set
-        && (direct_generation
-            || matches!(spec_method.as_deref(), Some("dspine" | "dflash2"))
-            || (spec_method.as_deref() == Some("mtp") && is_qwen4))
-    {
-        // the block drafters' and Qwen4 MTP's readout rows (other MTP heads take their own below)
+    if draft_vocab_set {
+        // the block drafters' and Qwen4 MTP's readout rows
         cfg.step.draft_vocab = Some(draft_vocab);
         draft_vocab = 0;
     }
     if !profile_windows.is_empty() {
-        // The profiler template must be in the environment before the device opens, and node
-        // names reach the trace only from recipes compiled in this process.
-        if !direct_generation {
-            gaudium::synapse::profiler::setup_env();
-            cfg.no_cache = true;
-        }
         cfg.step.profile = profile_windows;
     }
     cfg.prefill = prefill_opts;
     let with_images: Vec<&gaudium::vision::cli::CliImages> = request_images.iter().flatten().collect();
-    if df_options.is_some() && ((!direct_generation && !with_images.is_empty()) || !audio_clips.is_empty()) {
+    if df_options.is_some() && !audio_clips.is_empty() {
         return Err("DFusion supports text generation and Direct host images".into());
     }
     cfg.vision_gelu_bf16 = vision_gelu_bf16;
@@ -1283,7 +1254,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             return Err("--draft-vocab needs --spec mtp, dspine or dflash2".into());
         }
         let method = match method.as_str() {
-            "dfusion" if (df_options.is_some() || build_cache) && draft_model.is_none() => SpecMethod::DFusion,
+            "dfusion" if df_options.is_some() && draft_model.is_none() => SpecMethod::DFusion,
             "dfusion" => return Err("--spec dfusion requires --dfusion-file and no --draft-model".into()),
             "mtp" => SpecMethod::Mtp {
                 reference: if tree.is_some() {
@@ -1355,8 +1326,8 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         );
     }
 
-    // The requests, built on the host before anything is loaded (a malformed one fails here,
-    // also under --build-cache). Every `--prompt-ids-file` after the first is one more request served by the same loaded engine.
+    // The requests, built on the host before anything is loaded. Every `--prompt-ids-file`
+    // after the first is one more request served by the same loaded engine.
     let mut all_prompts: Vec<Vec<i32>> = vec![prompt_ids];
     for csv in &extra_prompt_ids_raw {
         all_prompts.push(parse_ids_csv(csv)?);
@@ -1373,43 +1344,9 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             .map_err(|e| format!("write prompt IDs: {e}"))?;
     }
     if let Some(path) = env::var_os("GAUDIUM_Q4_CAPTURE_W12").or_else(|| env::var_os("GAUDIUM_Q4_CAPTURE_HOT")) {
-        if build_cache || params.max_new < 2 || all_prompts.len() != 1 || Path::new(&path).exists() {
+        if params.max_new < 2 || all_prompts.len() != 1 || Path::new(&path).exists() {
             return Err("Qwen4 capture requires a new path, one prompt and at least two generated tokens".into());
         }
-    }
-
-    // `--build-cache`: compile this configuration's recipes without the card (SynapseAI is
-    // initialized, the device is never acquired), then exit. With `--build-cache-chunks` the
-    // speculative step recipes of exactly those KV chunk counts are compiled (the routed
-    // mixture-of-experts steps take tens of seconds each); without it, every recipe a load of
-    // this configuration uses.
-    if build_cache {
-        if cfg.spec.as_ref().is_some_and(|s| matches!(s.method, SpecMethod::DFusion)) {
-            gaudium::dfusion::check_seed(&cfg)?;
-        }
-        if cfg.weight_patch.is_some() { return Err("--weight-patch requires a weight load".into()); }
-        if !build_cache_chunks.is_empty() {
-            return gaudium::engine::qwen3::build_cache(&cfg, &build_cache_chunks);
-        }
-        // the requests (in `all_prompts` order, then the --after request), for an engine whose
-        // recipes depend on them
-        let none: &[gaudium::vision::PreparedImage] = &[];
-        let requests: Vec<gaudium::engine::BuildRequest> = all_prompts
-            .iter()
-            .enumerate()
-            .map(|(r, p)| gaudium::engine::BuildRequest {
-                prompt: p,
-                images: request_images[r].as_ref().map_or(none, |v| &v.images),
-            })
-            .chain(after_ids.iter().map(|p| gaudium::engine::BuildRequest {
-                prompt: p,
-                images: none,
-            }))
-            .collect();
-        return gaudium::engine::build_cache(&cfg, &requests);
-    }
-    if !build_cache_chunks.is_empty() {
-        return Err("--build-cache-chunks needs --build-cache".into());
     }
 
     // `--mind-reader auto`: a one-shot run reads the probes the server made for this checkpoint
@@ -1424,7 +1361,6 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         cfg.cards = Some(cards);
     }
     cfg.nemochonk_transport = nc_transport;
-    let selection = selection.ok_or("missing Direct target")?;
     let h6 = selection.h6.as_path();
     let engine = selection.target.load_kind(cfg.embed_mode, g4_check)?;
     gaudium::engine::option_support::check_direct_load(&cfg, engine)?;
@@ -1439,7 +1375,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         (cfg, None)
     };
     let dfusion = df_options.map(|opts| {
-        gaudium::dfusion::Runtime::open(opts, &cfg, direct_generation, tok.clone())
+        gaudium::dfusion::Runtime::open(opts, &cfg, true, tok.clone())
     }).transpose()?;
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
     gaudium::signals::install();

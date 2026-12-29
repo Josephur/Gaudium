@@ -55,7 +55,14 @@ The normal serving path remains available.
   activations, token IDs and full-row digests. Neither format contains
   reusable device addresses.
 
-### Wave MME and NIC
+### Wave MME and NIC (retired on live CLI)
+
+Live generation, serving, embeddings, calibration and `--vision-suite` now run on Direct
+(`--h6` / `GAUDIUM_H6`). `--mme-buckets-v2` and `--build-cache` are retired on the CLI.
+The standalone `--mme-selftest` (`--mme-firmware`) and `--nic-selftest` (`--no-comm-layer --nic-firmware`)
+commands remain available for firmware image checks under separate exclusive card leases.
+
+The historical Wave notes below describe the retired SynapseAI MME path:
 
 Pass the standalone MME image with `--mme-firmware`. For Qwen4 Wave
 execution, also pass `--mme-buckets-v2`. On a single-model generation
