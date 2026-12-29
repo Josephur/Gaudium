@@ -219,7 +219,8 @@ impl DirectArgs {
     /// Refuses a routed start whose H6 file or kernels no owner could load, once [`Self::serve`]
     /// has resolved the flags and `GAUDIUM_H6` and before any global option takes effect. The mock
     /// engine loads neither, so there any H6 file does. A standalone server has no alias here: it
-    /// checks its files behind its own options.
+    /// checks its files behind its own options. Loaders join file names onto `kernels`, so an empty
+    /// path is the working directory. It is not rewritten: to the images of a start it means the host.
     // TODO(rusty-bends-overhaul): no routed start with an H6 file its owner would refuse, or
     // without a kernel directory, reaches global setup, registry state or a calibration.
     pub fn check_files(&self, kernels: &Path, mock: bool) -> Result<(), String> {
@@ -230,7 +231,7 @@ impl DirectArgs {
             .filter(|(_, ids)| !ids.is_empty())
             .filter_map(|((target, file), _)| Some((target.alias, file.as_deref()?)))
             .peekable();
-        let no_kernels = routed.peek().is_some() && !mock && !kernels.is_dir();
+        let no_kernels = routed.peek().is_some() && !mock && !kernels.join(".").is_dir();
         let wrong: Vec<_> = routed
             .find_map(|(flag, file)| Some(format!("{flag} needs an H6 file: {} is {}", file.display(), wrong_h6(file, mock)?)))
             .into_iter()

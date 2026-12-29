@@ -1,5 +1,5 @@
-//! A server checks the files and the queue options of its Direct families before anything takes
-//! effect: no global option, no calibration in a child process, no file. Nothing here opens a device.
+//! A server checks the files, the cards and the queue options of its Direct families before anything
+//! takes effect: no global option, no calibration in a child process, no file. Nothing here opens a device.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,7 +14,7 @@ struct Root(PathBuf);
 impl Root {
     fn new(label: &str) -> Self {
         let root = std::env::temp_dir().join(format!("gaudium-serve-h6-{label}-{}", std::process::id()));
-        for dir in ["q3", "q4", "kernels", "directory"] {
+        for dir in ["q3", "q4", "nemo", "kernels", "directory"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         let root = Self(root);
@@ -31,6 +31,7 @@ impl Root {
         for model in ["q3", "q4"] {
             root.write(&format!("{model}/tokenizer.json"), gaudium::tokenizer::test_tokenizer_json(&[]).as_bytes());
         }
+        root.write("nemo/params.json", include_bytes!("data/nemochonk/mini_scaled_params.json"));
         root.write("empty", b"");
         root.write("short", b"h6");
         root.write("altered", &vec![0; H6_BYTES]);
@@ -78,18 +79,27 @@ impl Root {
         )
     }
 
-    fn fails(&self, args: &[&str], env: Option<&str>) -> String {
+    fn fails(&self, args: &[&str], h6: Option<&str>) -> String {
+        self.fails_in(args, &[("GAUDIUM_H6", h6)])
+    }
+
+    /// The error with these variables set, or taken out.
+    fn fails_in(&self, args: &[&str], env: &[(&str, Option<&str>)]) -> String {
         let mut command = Command::new(env!("CARGO_BIN_EXE_gaudium"));
         for name in [
             "GAUDIUM_MODEL", "GAUDIUM_MODEL_REGISTRY", "GAUDIUM_KERNELS", "GAUDIUM_H6", "GAUDIUM_FP8_ACT",
             "GAUDIUM_FP8_CACHE", "GAUDI_CARDLOCK_DIR", "GAUDI_CARD_OWNER", "GAUDIUM_QUEUE_CONFIG", "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT",
+            "GAUDIUM_CARDS", "IG_PCI",
         ] {
             command.env_remove(name);
         }
-        if let Some(h6) = env {
-            command.env("GAUDIUM_H6", h6);
-        }
         command.env("GAUDIUM_CARD_LAUNCH", "true {pci}");
+        for (name, value) in env {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
         let out = command.args(args).current_dir(&self.0).output().unwrap();
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
@@ -202,6 +212,88 @@ fn queue_parking_and_profile_options_that_do_not_fit_end_both_forms_before_any_s
             assert!(stderr.contains(why), "{form} {args:?}: {stderr}");
             assert_eq!(root.files(), before, "{form} {args:?} left something");
         }
+    }
+}
+
+/// `n`, a NemoChonk alias: its cards are ranks of one engine, and the environment may name them.
+#[test]
+fn a_model_split_over_cards_never_starts_with_the_queue_of_one_card() {
+    const TWO: &str = "01:00.0,02:00.0";
+    let root = Root::new("ranks");
+    let before = root.files();
+    let model = format!("n={}", root.at("nemo"));
+    let (file, dir, placement) = (root.at("short"), root.at("directory"), root.at("placement"));
+    for form in ["serve", "--serve"] {
+        let start = [
+            "--no-comm-layer", "--check-placement", &placement, form, "--model", &model, "--mock-engine", "--h6", &file,
+            "--card-queue", "unused-tool", "--card-queue-dir", &dir,
+        ];
+        for (args, env, why) in [
+            (&["--cards", TWO][..], &[][..], "cannot wait in the card queue"),
+            (&["--cards", "n=01:00.0 02:00.0"], &[], "cannot wait in the card queue"),
+            (&["--cards", "n=01:00.0,02:00.0", "--cards", "01:00.0"], &[("GAUDIUM_CARDS", Some("01:00.0"))], "cannot wait in the card queue"),
+            (&[], &[("GAUDIUM_CARDS", Some(TWO)), ("IG_PCI", Some("01:00.0"))], "cannot wait in the card queue"),
+            (&[], &[("IG_PCI", Some("01:00.0 02:00.0"))], "cannot wait in the card queue"),
+            (&[], &[("GAUDIUM_CARDS", Some("01:00.0,01:00.0"))], "duplicate PCI card address"),
+            (&[], &[], "NemoChonk requires --cards"),
+        ] {
+            let stderr = root.fails_in(&[&start[..], args].concat(), env);
+            assert!(stderr.contains("SERVE FAIL: model 'n': ") && stderr.contains(why), "{form} {args:?} {env:?}: {stderr}");
+            assert_eq!(root.files(), before, "{form} {args:?} {env:?} left something");
+        }
+        // the option goes before the environment, and one card may wait: the start gets past its checks
+        let stderr = root.fails_in(&[&start[..], &["--cards", "01:00.0", "--draft-model", "n=other"]].concat(), &[("GAUDIUM_CARDS", Some(TWO))]);
+        assert!(stderr.contains("Direct alias n"), "{form}: {stderr}");
+        std::fs::remove_dir(&placement).expect("the global option took effect");
+    }
+}
+
+#[test]
+fn cards_that_no_load_accepts_end_both_forms_before_any_setup() {
+    const LAUNCH: &str = "GAUDIUM_CARD_LAUNCH";
+    let root = Root::new("cards");
+    let before = root.files();
+    let model = format!("a={}", root.at("q3"));
+    let (file, dir, placement) = (root.at("short"), root.at("directory"), root.at("placement"));
+    let queue = ["--card-queue", "unused-tool", "--card-queue-dir", &dir];
+    for form in ["serve", "--serve"] {
+        for queue in [&queue[..], &[]] {
+            for (cards, launch, why) in [
+                ("bad", Some("true {pci}"), "PCI"),
+                ("a=01:00.0,bad", Some("true {pci}"), "PCI"),
+                ("a=", Some("true {pci}"), "card PCI address list is empty"),
+                ("01:00.0,01:00.0", Some("true {pci}"), "duplicate PCI card address"),
+                ("a=01:00.0", None, "--cards needs GAUDIUM_CARD_LAUNCH"),
+                ("01:00.0", Some("true"), "GAUDIUM_CARD_LAUNCH names no card"),
+            ] {
+                let start = [
+                    "--no-comm-layer", "--check-placement", &placement, form, "--model", &model, "--mock-engine",
+                    "--h6", &file, "--cards", cards,
+                ];
+                let stderr = root.fails_in(&[&start[..], queue].concat(), &[(LAUNCH, launch)]);
+                assert!(stderr.contains("SERVE FAIL: model 'a': ") && stderr.contains(why), "{form} {cards} {launch:?}: {stderr}");
+                assert_eq!(root.files(), before, "{form} {cards} {launch:?} left something");
+            }
+        }
+    }
+}
+
+/// Loaders join file names onto the kernel path, so an empty one has always been the working directory.
+#[test]
+fn an_empty_kernel_path_is_the_working_directory() {
+    let root = Root::new("empty-kernels");
+    let (model, h6) = (format!("a={}", root.at("q3")), root.at("missing"));
+    for form in ["serve", "--serve"] {
+        let start = [form, "--model", &model, "--h6", &h6];
+        let stderr = root.fails_in(&start, &[("GAUDIUM_KERNELS", Some(""))]);
+        assert!(stderr.contains("needs an H6 file") && !stderr.contains("--kernels"), "{form}: {stderr}");
+        let stderr = root.fails_in(&start, &[("GAUDIUM_KERNELS", Some("no-kernels"))]);
+        assert!(stderr.contains("needs an H6 file") && stderr.contains("--kernels no-kernels is not a directory"), "{form}: {stderr}");
+        // an option of the explicit task needs a value
+        let stderr = root.fails(&[&start[..], &["--kernels", ""]].concat(), None);
+        assert_eq!(stderr.contains("missing value for --kernels"), form == "serve", "{form}: {stderr}");
+        assert_eq!(stderr.contains("needs an H6 file"), form == "--serve", "{form}: {stderr}");
+        assert!(!stderr.contains("is not a directory"), "{form}: {stderr}");
     }
 }
 

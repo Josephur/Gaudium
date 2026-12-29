@@ -23,7 +23,7 @@ pub struct DirectAliases<'a> {
 use crate::engine::direct_target::{DirectTarget, FAMILIES};
 
 /// The card queue hands out one card.
-pub(in crate::server) const ONE_QUEUE: &str = "a model on several cards (--cards) cannot wait in the card queue, which grants one card";
+pub(in crate::server) const ONE_QUEUE: &str = "a model on several cards (--cards, GAUDIUM_CARDS or IG_PCI) cannot wait in the card queue, which grants one card";
 
 /// Something of each of [`FAMILIES`].
 pub type PerFamily<T> = [T; FAMILIES.len()];
@@ -1623,9 +1623,21 @@ pub(in crate::server) fn routes_of(
     Ok(routes)
 }
 
-/// What a routed server refuses of its card queue and profile options without reading a file.
+/// The cards a load of an alias of `family` opens with the `--cards` list `asked`: whole copies, or the
+/// ranks of NemoChonk, one engine whose cards the environment may name.
+#[cfg(target_os = "linux")]
+fn cards_opened(family: ModelFamily, asked: Option<&str>) -> Result<usize, String> {
+    if family != ModelFamily::NemoChonk {
+        return crate::engine::multi_card::seat::served(asked);
+    }
+    let list = crate::engine::nemochonk::runtime::engine::resolve_cards_list(asked)?;
+    Ok(crate::engine::nemochonk::cards::pci::parse_pci_list(&list)?.len())
+}
+
+/// What a routed server refuses of its card, card queue and profile options without reading a file.
 /// The CLI asks before its global options take effect. `cards`: those of an alias without its own.
-// TODO(rusty-bends-overhaul): a queue, which grants one card, never holds an alias that loads on several.
+// TODO(rusty-bends-overhaul): every alias names cards its load accepts, and with a queue, which
+// grants one card, opens one.
 pub fn check_routed_options(
     ids: PerFamily<&[String]>,
     per_model: &[(String, crate::server::ModelRunOptions)],
@@ -1640,14 +1652,11 @@ pub fn check_routed_options(
         return Err("Direct routing cannot use profile windows".into());
     }
     #[cfg(target_os = "linux")]
-    if queue.is_some() {
-        // (the stages of NemoChonk are one engine, whose cards its own plan decides)
-        let whole = FAMILIES.iter().zip(ids).filter(|(target, _)| target.family != ModelFamily::NemoChonk);
-        for id in whole.flat_map(|(_, ids)| ids) {
+    for (target, ids) in FAMILIES.iter().zip(ids) {
+        for id in ids {
             let own = per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.cards.as_deref());
-            let Some(list) = own.or(cards) else { continue };
-            // (a list that does not parse, or has no launcher, is refused where it is used)
-            if crate::engine::multi_card::seat::served(Some(list)).is_ok_and(|n| n > 1) {
+            let opened = cards_opened(target.family, own.or(cards)).map_err(|e| format!("model '{id}': {e}"))?;
+            if opened > 1 && queue.is_some() {
                 return Err(format!("model '{id}': {ONE_QUEUE}"));
             }
         }
