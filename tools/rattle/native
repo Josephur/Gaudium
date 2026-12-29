@@ -19,7 +19,12 @@ ENGINE = Path(__file__).resolve().parents[2] / "gaudium"
 # edition for shared sources and the file's dialect for OpenRattle sources.
 SNAPSHOT = ("gaudium_snapshot", "snapshot/src/openrattle.rs")
 FILES = ("gaudium_files", "files/src/lib.rs")
+STREAM_ASM = ENGINE / "card/src/synapse/xfer/stream_x86_64.s"
 PROGRAMS = {
+    "stream-check": [
+        ("gaudium_stream", "card/src/synapse/xfer/stream.rs"),
+        ("gaudium_stream_check", "card/tests/stream_contract.rs"),
+    ],
     "checkpoint": [
         SNAPSHOT,
         FILES,
@@ -42,11 +47,13 @@ def source_hash(crates):
     digest = hashlib.sha256()
     for name, entry in crates:
         root = ENGINE / entry
-        files = [root] if name == "gaudium_tokens" else sorted(
+        files = [root] if name in {"gaudium_tokens", "gaudium_stream", "gaudium_stream_check"} else sorted(
             p for p in root.parent.rglob("*") if p.suffix in {".rs", ".rt"} and p.is_file()
         )
         if name == "gaudium_pictures":
             files.append(ENGINE.parent / "third_party/pdf-core14-metrics/metrics.rs")
+        if name == "gaudium_stream":
+            files.append(STREAM_ASM)
         for path in files:
             digest.update(f"{identity.sha256_file(path)}  {path.relative_to(ENGINE.parent)}\n".encode())
     return digest.hexdigest()
@@ -54,7 +61,7 @@ def source_hash(crates):
 
 def compile_program(crates, tool, work, binary):
     compiler = tool["RATTLE_COMPILER"]
-    interfaces, objects, exports = [], [], []
+    interfaces, objects, exports, assembly = [], [], [], []
 
     def include(path):
         interfaces.extend(["--interface", path.with_suffix(".rti"),
@@ -70,8 +77,10 @@ def compile_program(crates, tool, work, binary):
     for name, entry in crates:
         print(f"OpenRattle {name}", file=sys.stderr)
         args = ["--crate-name", name, "--edition", f"{name}/2021", *interfaces]
-        if name == "gaudium_base":
-            args.extend(["--feature", "gaudium_base/openrattle-native"])
+        if name in {"gaudium_base", "gaudium_stream"}:
+            args.extend(["--feature", f"{name}/openrattle-native"])
+        if name == "gaudium_stream":
+            assembly.append(STREAM_ASM)
         if name == "gaudium_pictures":
             # Core14 metrics are shared data under the repository root.
             args.extend(["--source-folder", f"{name}/{ENGINE.parent}"])
@@ -90,7 +99,7 @@ def compile_program(crates, tool, work, binary):
     name = crates[-1][0]
     imports, image = work / "imports.o", work / "host"
     run(compiler, "imports", "--crate-name", name, "--output", imports, *objects)
-    run(os.environ.get("CC", "cc"), "-fPIE", "-pie", imports, "-lm", "-ldl", "-pthread", "-o", image)
+    run(os.environ.get("CC", "cc"), "-fPIE", "-pie", imports, *assembly, "-lm", "-ldl", "-pthread", "-o", image)
     run(compiler, "link", "--unproved", "--crate-name", name, "--image", image,
         "--output", binary, *objects)
 

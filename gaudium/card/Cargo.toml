@@ -4,6 +4,10 @@ version = "0.0.3"
 edition = "2021"
 license = "MIT"
 
+# The native driver selects the assembly leaf. Cargo uses its intrinsics.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattle-native"))'] }
+
 [features]
 default = []
 rusty-bends = ["gaudium-base/rusty-bends"]
