@@ -126,7 +126,7 @@ mod tests {
         for c in refs.get("clips").unwrap().as_array().unwrap() {
             let len = c.get("len").unwrap().as_u64().unwrap() as usize;
             let seed = c.get("seed").unwrap().as_u64().unwrap();
-            let f = features(&clip(len, seed));
+            let f = features(&clip(len, seed)).unwrap();
             assert_eq!(f.frames as u64, c.get("frames").unwrap().as_u64().unwrap(), "frames of {len}");
             assert_eq!(f.tokens as u64, c.get("tokens").unwrap().as_u64().unwrap(), "tokens of {len}");
             let mel: Vec<f64> = c.get("mel").unwrap().as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
@@ -150,7 +150,7 @@ mod tests {
         for e in counts {
             let p = e.as_array().unwrap();
             let (len, tokens) = (p[0].as_u64().unwrap() as usize, p[1].as_u64().unwrap() as usize);
-            assert_eq!(features(&vec![0.0; len]).tokens, tokens, "{len} samples");
+            assert_eq!(features(&vec![0.0; len]).unwrap().tokens, tokens, "{len} samples");
         }
         let _ = JsonValue::Null;
     }
@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn a_long_clip_is_cut_to_thirty_seconds() {
-        let f = features(&vec![0.0; MAX_SAMPLES + 16_000]);
+        let f = features(&vec![0.0; MAX_SAMPLES + 16_000]).unwrap();
         assert_eq!(f.tokens, 750);
         assert_eq!(f.frames, 2999);
     }
