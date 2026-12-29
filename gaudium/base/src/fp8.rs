@@ -312,13 +312,24 @@ pub fn read_act_sites(path: &Path, check: impl FnOnce(&str) -> io::Result<()>) -
         else {
             continue;
         };
+        let scale = k.parse::<i32>();
+        if site.starts_with('#') || (k != KEPT && scale.is_err()) {
+            continue;
+        }
         let (Ok(amax), Ok(rms)) = (amax.parse::<f32>(), rms.parse::<f32>()) else {
             continue;
         };
+        // TODO(rusty-bends-overhaul): every loaded site's maximum and RMS are finite and nonnegative.
+        if !amax.is_finite() || !rms.is_finite() || amax < 0.0 || rms < 0.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: FP8 site {site} requires a finite, nonnegative maximum and RMS (got {amax}, {rms})", path.display()),
+            ));
+        }
         if k == KEPT {
             kept.insert(site.to_owned());
             map.insert(site.to_owned(), ActScale { k: ActScale::compute_k(amax, ACT_MARGIN), amax, rms });
-        } else if let Ok(k) = k.parse::<i32>() {
+        } else if let Ok(k) = scale {
             map.insert(site.to_owned(), ActScale { k, amax, rms });
         }
     }
@@ -340,7 +351,10 @@ pub fn store_act_scales_with_header(
         let k = if kept.contains(site) { KEPT.into() } else { a.k.to_string() };
         out.push_str(&format!("{site} {k} {} {}\n", a.amax, a.rms));
     }
-    write_atomic(path, out.as_bytes())
+    write_atomic(path, |file| {
+        file.write_all(out.as_bytes())?;
+        file.sync_all()
+    })
 }
 
 /// The table `text` with some of its sites kept in BF16, and how many `keep` names. `keep` is a
@@ -394,8 +408,8 @@ pub fn keep_sites_in_bf16(text: &str, keep: &str) -> Result<(String, usize), Str
 
 /// Writes `path` whole or not at all, through a new file beside it that no other writer has: two loads may
 /// convert the same matrix at the same time, each its codes and its scales.
-// TODO(rusty-bends-overhaul): a file gets the name `path` only with all of `bytes` in it and nothing else.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+// TODO(rusty-bends-overhaul): a file gets the name `path` only after the writer succeeds.
+fn write_atomic(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?.to_string_lossy();
     let (mut file, tmp) = loop {
@@ -407,7 +421,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     };
-    let done = file.write_all(bytes).and_then(|()| fs::rename(&tmp, path));
+    let done = write(&mut file).and_then(|()| fs::rename(&tmp, path));
     if done.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -416,12 +430,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 pub fn cache_store_fp8(dir: &Path, name: &str, w8: &[u8], scale: &[f32]) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    write_atomic(&dir.join(format!("{name}.w8")), w8)?;
+    write_atomic(&dir.join(format!("{name}.w8")), |file| file.write_all(w8))?;
     let mut sbytes = Vec::with_capacity(scale.len() * 4);
     for &s in scale {
         sbytes.extend_from_slice(&s.to_le_bytes());
     }
-    write_atomic(&dir.join(format!("{name}.scale")), &sbytes)
+    write_atomic(&dir.join(format!("{name}.scale")), |file| file.write_all(&sbytes))
 }
 
 /// The codes and scales stored under `name`; `None` when there are none, they have another shape, or
@@ -484,6 +498,34 @@ pub fn cache_map_fp8(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_tables_refuse_invalid_measurements_but_allow_zero() {
+        let path = std::env::temp_dir().join(format!("gaudium-act-values-{}.txt", std::process::id()));
+        let read = |rows| {
+            fs::write(&path, format!("# texts: raw\n{rows}\n")).unwrap();
+            let result = load_act_sites(&path);
+            fs::remove_file(&path).unwrap();
+            result
+        };
+        for k in ["0", "bf16"] {
+            for value in ["NaN", "inf", "-inf", "-0.25"] {
+                for (amax, rms) in [(value, "1"), ("1", value)] {
+                    let error = read(format!("L3_h {k} {amax} {rms}")).unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                    let message = error.to_string();
+                    assert!(message.contains(path.to_str().unwrap()) && message.contains("L3_h"), "{message}");
+                }
+            }
+        }
+        let (scales, kept) = read("L0_h -4 1312 19.5\nL1_h 0 0 0\nL2_h bf16 0 -0".to_string()).unwrap();
+        assert_eq!(scales.len(), 3);
+        assert_eq!(scales["L0_h"], ActScale { k: -4, amax: 1312.0, rms: 19.5 });
+        for site in ["L1_h", "L2_h"] {
+            assert_eq!((scales[site].amax, scales[site].rms), (0.0, 0.0));
+        }
+        assert_eq!(kept, BTreeSet::from(["L2_h".to_string()]));
+    }
 
     #[test]
     fn a_table_can_keep_kinds_and_layers_of_matrices_in_bf16() {
