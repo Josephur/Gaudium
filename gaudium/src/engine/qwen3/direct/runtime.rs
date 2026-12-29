@@ -306,6 +306,11 @@ pub(super) fn skipped_context(ring: u64, prompt: usize) -> usize {
     if ring == 0 || !draft_skip() { 0 } else { prompt.saturating_sub(ring as usize) }
 }
 
+/// A kept prompt on a drafter load must carry the context that a later drafted request reads.
+fn prefill_needs_drafter(layout: &Layout, drafts: bool, keeps_prompt: bool) -> bool {
+    !layout.seed && (drafts || keeps_prompt)
+}
+
 /// Bytes of one row of a rotary table (128 F32 lanes).
 const ROPE_ROW: u64 = 128 * 4;
 
@@ -2986,11 +2991,13 @@ impl Runner<'_> {
         let seeded = seed_k.is_some() && !plain;
         // Only a block drafter keeps a context of its own alongside the prompt.
         let spine = !plain && seed_k.is_none();
+        let prefill_draft = prefill_needs_drafter(self.layout, !plain, self.cache.is_some() && p.cache_prompt);
         // A drafter context pass writes ring slots (position mod ring rows).
         // Every slot of a pass that ends a full ring before the prompt does
         // is written again by a later pass of this prompt, so the final ring
         // and every read of it are unchanged.
-        self.draft_skip = skipped_context(self.draft_ring, prompt);
+        let draft_skip = if prefill_draft { skipped_context(self.draft_ring, prompt) } else { 0 };
+        self.draft_skip = draft_skip;
         use crate::engine::direct_pages::joint::Numbers;
         let label = match (load.model.fp8_weights, self.layout.numbers()) {
             (true, Numbers::Values8) => "FP8 (BF16 keys, FP8 values)",
@@ -3146,7 +3153,7 @@ impl Runner<'_> {
         let mut pos = 0usize;
         let mut odd = false;
         if let Some(cache) = self.cache.as_mut() {
-            let found = cache.begin(self.s, self.lease, &r.prompt, kind, spine, self.layout.seed, &marks)?;
+            let found = cache.begin(self.s, self.lease, &r.prompt, kind, prefill_draft, self.layout.seed, &marks)?;
             // Under a Phase-1 Mode::Auto probe, `verdict_row` MUST execute fresh in a prompt tile
             // (never skipped by prefix reuse or exact-end restore).
             if auto_probe.is_some_and(|(_, vrow)| found.rows > vrow) {
@@ -3182,7 +3189,7 @@ impl Runner<'_> {
             // (one that goes on from rows it has does not start with the others)
             let read = if pos == 0 {
                 self.reading = Some(prompt);
-                rotate::read(self, &mut relay, &r.prompt, spine, who, &cancelled, &progress)
+                rotate::read(self, &mut relay, &r.prompt, prefill_draft, who, &cancelled, &progress)
             } else {
                 Ok(relay.alone(who))
             };
@@ -3331,7 +3338,7 @@ impl Runner<'_> {
             let prefill_start = pos;
             if let Some(rows) = pair {
                 overlap_radar(previous_keys.take(), || {
-                    self.paired_prompt(pos, &r.prompt[pos..pos + rows], spine)
+                    self.paired_prompt(pos, &r.prompt[pos..pos + rows], prefill_draft)
                 })?;
                 // Continue from the second tile's logical input position. The
                 // shared prefill exit still commits it, caches and emits once.
@@ -3340,7 +3347,7 @@ impl Runner<'_> {
                 self.put("cursor", &[pos as u32])?;
             } else if tall_pair {
                 overlap_radar(previous_keys.take(), || {
-                    self.paired_tall(pos, &r.prompt[pos..pos + 1024], spine, None)
+                    self.paired_tall(pos, &r.prompt[pos..pos + 1024], prefill_draft, None)
                 })?;
                 pos += 512;
                 odd = true;
@@ -3388,7 +3395,7 @@ impl Runner<'_> {
                             odd,
                             covered,
                             pos + covered == prompt,
-                            spine,
+                            prefill_draft,
                         )
                     })?
                 };
@@ -3424,14 +3431,14 @@ impl Runner<'_> {
                             odd = false;
                             report.prefix_common = 0;
                             report.reused_tokens = 0;
-                            self.draft_skip = skipped_context(self.draft_ring, prompt);
+                            self.draft_skip = draft_skip;
                             if let Some(cache) = self.cache.as_mut() {
                                 let found = cache.begin(
                                     self.s,
                                     self.lease,
                                     &r.prompt,
                                     p.reuse(),
-                                    spine,
+                                    prefill_draft,
                                     self.layout.seed,
                                     &steered_marks,
                                 )?;
@@ -4055,6 +4062,71 @@ fn ack_and_sync_steer(
 mod prompt_tests {
     use super::super::{graphs, seed_graphs, tests};
     use super::*;
+
+    #[test]
+    fn drafted_request_reuses_a_prefix_kept_at_k_zero() -> Result<()> {
+        use super::super::{engine::Proposals, reuse::{kept_rows, slots, Book, Marks}, Drafter};
+        use crate::engine::qwen3::prefix_cache::PrefixCache;
+        use crate::engine::rope::Positions;
+
+        let context = 12_288;
+        let prompt: Vec<u32> = (0..8192).collect();
+        let marks = Marks::new(Positions::Native, None, &[]);
+        for (model, d) in [tests::model_8b(), tests::model(false)] {
+            let mut block = Drafter::DSpine(d);
+            block.plan(context)?;
+            assert!(block.ring() >= prompt.len() as u64);
+            let source = Proposals::Drafter { draft: "draft".into(), block };
+            let (_, layout) = source.layout_observed(&model, context, true, true, false, None)?;
+            let tiling = Tiling { rows: layout.prompt_rows, early: true, tall: tall_pairs(&layout), recurs: layout.geom.recurs(), pairs: layout.pairs() };
+            let mut book = Book::new(layout.long(), layout.tall(), layout.geom.recurs());
+            let mut table = PrefixCache::new(kept_rows(layout.tall()) as u64, slots(layout.long()), 1, true, 0);
+            for (drafts, keep, expected) in [
+                (false, false, 0),
+                (true, false, 0),
+                (false, true, 0),
+                (false, true, 7168),
+                (true, true, 7168),
+                (true, true, 7168),
+            ] {
+                let prefill_draft = prefill_needs_drafter(&layout, drafts, keep);
+                let start = book.begin(&mut table, &prompt, keep, prefill_draft, layout.seed, &marks)?;
+                assert_eq!(start.rows, expected, "drafts: {drafts}, cache: {keep}");
+                let (mut pos, mut odd) = (start.rows, start.odd);
+                while pos < prompt.len() {
+                    let tile = plan_read_tile(&layout, tiling, pos, prompt.len(), odd, Stride::Free, |_| false);
+                    if book.part_done(&mut table, tile.end, !tile.odd, tile.whole).is_some() {
+                        book.captured(&mut table, tile.end);
+                    }
+                    (pos, odd) = (tile.end, tile.odd);
+                }
+                book.end_saved(&prompt, !odd);
+                book.close(&mut table, true);
+            }
+            assert!(!prefill_needs_drafter(&layout, false, false));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_target_only_load_does_not_prefill_drafter_context() -> Result<()> {
+        use super::super::engine::Proposals;
+
+        for (model, _) in [tests::model_8b(), tests::model(false)] {
+            for source in [Proposals::Plain, Proposals::Seed { width: 7 }] {
+                for context in [4096, 12_288] {
+                    let (_, layout) = source.layout_observed(&model, context, true, true, false, None)?;
+                    assert!(source.target_only() && layout.seed);
+                    for drafts in [false, true] {
+                        for keeps_prompt in [false, true] {
+                            assert!(!prefill_needs_drafter(&layout, drafts, keeps_prompt));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     /// Every buffer the runtime names is in the layouts it runs, for a target with a recurrence
     /// and for one without. The drafter's buffers are only in a drafter's layout.
