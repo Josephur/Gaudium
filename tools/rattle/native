@@ -190,6 +190,7 @@ def check_process_abi(cc):
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/futex.h>
 #include <linux/sched.h>
 #include <poll.h>
 #include <signal.h>
@@ -201,7 +202,8 @@ def check_process_abi(cc):
 #endif
 _Static_assert(SYS_write == 1 && SYS_close == 3 && SYS_poll == 7 && SYS_rt_sigaction == 13 && SYS_rt_sigprocmask == 14, "core syscalls");
 _Static_assert(SYS_dup2 == 33 && SYS_pause == 34 && SYS_getpid == 39 && SYS_clone == 56 && SYS_execve == 59 && SYS_exit == 60 && SYS_fcntl == 72, "child syscalls");
-_Static_assert(SYS_gettid == 186 && SYS_exit_group == 231 && SYS_openat == 257 && SYS_pidfd_send_signal == 424 && SYS_clone3 == 435, "process syscalls");
+_Static_assert(SYS_gettid == 186 && SYS_futex == 202 && SYS_exit_group == 231 && SYS_waitid == 247 && SYS_openat == 257 && SYS_pidfd_send_signal == 424 && SYS_clone3 == 435, "process syscalls");
+_Static_assert(FUTEX_WAIT_PRIVATE == 128 && FUTEX_WAKE_PRIVATE == 129, "futex ops");
 _Static_assert(CLONE_VM == 0x100 && CLONE_PIDFD == 0x1000 && CLONE_VFORK == 0x4000, "clone flags");
 _Static_assert((CLONE_VM | CLONE_PIDFD | CLONE_VFORK | SIGCHLD) == 0x5111, "legacy clone fallback flags");
 _Static_assert(CLONE_CLEAR_SIGHAND == 0x100000000ULL && CLONE_ARGS_SIZE_VER0 == 64, "clone3 layout");
@@ -211,12 +213,12 @@ _Static_assert(offsetof(struct clone_args, exit_signal) == 32 && offsetof(struct
 _Static_assert(offsetof(struct clone_args, stack_size) == 48 && offsetof(struct clone_args, tls) == 56, "clone_args");
 _Static_assert(AT_FDCWD == -100 && O_RDONLY == 0 && O_WRONLY == 1, "openat flags");
 _Static_assert(F_GETFD == 1 && F_SETFD == 2 && FD_CLOEXEC == 1 && F_DUPFD_CLOEXEC == 1030, "descriptor flags");
-_Static_assert(SIG_SETMASK == 2 && SIGINT == 2 && SIGILL == 4 && SIGTRAP == 5 && SIGABRT == 6 && SIGKILL == 9 && SIGPIPE == 13 && SIGTERM == 15 && SIGCHLD == 17 && SIGSTOP == 19, "signals");
+_Static_assert(SIG_BLOCK == 0 && SIG_SETMASK == 2 && SIGHUP == 1 && SIGINT == 2 && SIGQUIT == 3 && SIGILL == 4 && SIGTRAP == 5 && SIGABRT == 6 && SIGKILL == 9 && SIGUSR1 == 10 && SIGUSR2 == 12 && SIGPIPE == 13 && SIGALRM == 14 && SIGTERM == 15 && SIGCHLD == 17 && SIGSTOP == 19, "signals");
 _Static_assert(SA_SIGINFO == 4 && SA_ONSTACK == 0x08000000 && SA_RESTART == 0x10000000, "sigaction flags");
 _Static_assert(EPERM == 1 && ENOENT == 2 && ESRCH == 3 && EINTR == 4 && EIO == 5 && ECHILD == 10 && EACCES == 13 && ENOTDIR == 20 && EINVAL == 22 && ENOSYS == 38, "errors");
 _Static_assert(sizeof(siginfo_t) == 128 && offsetof(siginfo_t, si_code) == 8, "wait information");
 _Static_assert(offsetof(siginfo_t, si_pid) == 16 && offsetof(siginfo_t, si_status) == 24, "wait information");
-_Static_assert(P_PIDFD == 3 && WNOHANG == 1 && WEXITED == 4 && sizeof(id_t) == 4, "wait by handle");
+_Static_assert(P_ALL == 0 && P_PIDFD == 3 && WNOHANG == 1 && WEXITED == 4 && WNOWAIT == 0x01000000 && __WALL == 0x40000000 && (WNOHANG | WEXITED | WNOWAIT | __WALL) == 0x41000005 && sizeof(id_t) == 4, "wait by handle");
 _Static_assert(CLD_EXITED == 1 && CLD_KILLED == 2 && CLD_DUMPED == 3, "wait codes");
 _Static_assert(sizeof(pid_t) == 4 && sizeof(struct pollfd) == 8 && offsetof(struct pollfd, fd) == 0 && offsetof(struct pollfd, events) == 4 && offsetof(struct pollfd, revents) == 6 && POLLIN == 1 && POLLOUT == 4, "process ABI");
 """)

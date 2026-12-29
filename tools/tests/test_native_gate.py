@@ -89,13 +89,13 @@ class NativeGateTests(unittest.TestCase):
         self.assertTrue(all(override is None for _, _, override in trace))
         builds = [args for name, args, _ in trace if name == "native"]
         self.assertEqual([args[0] for args in builds],
-                         ["gaudium", "gaudium", "host-check", "process-check", "stream-check",
-                          "checkpoint", "decoder-check"])
+                         ["gaudium", "gaudium", "host-check", "process-check", "panic-check",
+                          "stream-check", "checkpoint", "decoder-check"])
         self.assertIn("--cache", builds[0])
         self.assertIn("--no-cache", builds[1])
         self.assertEqual([name for name, _, _ in trace if name not in {"native", "identity.py"}],
-                         ["gaudium", "host-check", "process-check", "stream-check", "check-checkpoint",
-                          "decoder-check", "decoder-check"])
+                         ["gaudium", "host-check", "process-check", "panic-check", "stream-check",
+                          "check-checkpoint", "decoder-check", "decoder-check"])
         self.assertEqual(trace[-1][1], ["--engine", str(self.root / "target/gaudium")])
 
     def test_mismatch_stops_the_gate_before_running_binaries(self):

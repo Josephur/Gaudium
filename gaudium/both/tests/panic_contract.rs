@@ -42,9 +42,49 @@ unsafe extern "C" {
     fn munmap(at: *mut std::ffi::c_void, n: usize) -> i32;
     fn abort() -> !;
     fn kill(pid: i32, sig: i32) -> i32;
+    fn getpid() -> i32;
     fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
     fn signal(sig: i32, handler: usize) -> usize;
     fn gettid() -> i32;
+    fn pthread_create(
+        thread: *mut u64,
+        attr: *const std::ffi::c_void,
+        start: extern "C" fn(*mut std::ffi::c_void) -> *mut std::ffi::c_void,
+        arg: *mut std::ffi::c_void,
+    ) -> i32;
+    fn pause() -> i32;
+}
+
+const SYS_TGKILL: std::ffi::c_long = 234;
+
+extern "C" fn foreign_sleep_thread(_: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+    loop {
+        // SAFETY: `pause` takes no arguments.
+        unsafe { pause() };
+    }
+}
+
+fn process_tids() -> Vec<(i32, String)> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir("/proc/self/task").unwrap() {
+        let entry = entry.unwrap();
+        let Ok(tid) = entry.file_name().to_str().unwrap_or("").parse::<i32>() else {
+            continue;
+        };
+        let comm = fs::read_to_string(entry.path().join("comm"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        out.push((tid, comm));
+    }
+    out
+}
+
+fn send_tgkill(tid: i32, sig: i32) {
+    // SAFETY: sends `sig` to thread `tid` in this process.
+    unsafe {
+        assert_eq!(syscall(SYS_TGKILL, getpid(), tid, sig), 0);
+    }
 }
 
 extern "C" fn foreign_handler(_: i32) {}
@@ -214,15 +254,22 @@ fn role_direct_owner(dir: &Path, kind: &str) {
     take_the_handlers();
     signals::reassert();
     panic_guard::only_the_guard_may_stop();
-    if kind == "leave-second" {
-        panic_guard::panic_in_leave_for_test();
+    match kind {
+        "watch-second-open" => panic_guard::panic_in_watch_while_open_for_test(),
+        "watch-second-safe" => {
+            panic_guard::set_limit(SHORT);
+            panic_guard::panic_in_watch_when_safe_for_test();
+        }
+        "leave-second-open" => panic_guard::panic_in_leave_while_open_for_test(),
+        "leave-second-safe" => panic_guard::panic_in_leave_when_safe_for_test(),
+        _ => {}
     }
     let mut card = MockCard::open(dir);
     let queued = Arc::new(AtomicBool::new(false));
     let worker_tid = Arc::new(AtomicU32::new(0));
     let q_clone = Arc::clone(&queued);
     let tid_clone = Arc::clone(&worker_tid);
-    let panic_kind = if kind == "leave-second" {
+    let panic_kind = if kind.contains("-second-") {
         "panic-msg".to_owned()
     } else {
         kind.to_owned()
@@ -251,7 +298,19 @@ fn role_direct_owner(dir: &Path, kind: &str) {
     } else {
         panic!("expected panic_guard::first_hit()");
     }
+    if kind == "leave-second-open" {
+        // Leave card unconfirmed so `leave()` enters with a live open card before `hold_the_process()`.
+        std::mem::forget(card);
+        std::process::exit(1);
+    }
     card.drain_unmap_close(Duration::from_millis(40));
+    if kind == "watch-second-safe" {
+        // Keep main alive past `SHORT` with no card open so `watch` runs `hold_the_process()`
+        // and then triggers its injected second panic with `safe_to_exit == 1`.
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
 }
 
 /// Child role: mock card child worker connected to its parent on fd 0 (stdin).
@@ -337,8 +396,8 @@ fn role_parent_with_worker(dir: &Path, kind: &str) {
         "main-panic" => {
             panic!("mock main thread panic");
         }
-        "watch-second" => {
-            panic_guard::panic_in_handler_for_test();
+        "watch-second-open-child" => {
+            panic_guard::panic_in_watch_while_open_for_test();
             panic!("first panic before handler panic");
         }
         "lock-held" => {
@@ -529,6 +588,211 @@ fn role_external_signal(dir: &Path, kind: &str) {
     card.closed(true);
 }
 
+/// Child role: guard-thread signal resilience, >64 panicked threads, foreign pthreads,
+/// SIGTERM storm and futex wake latency checks.
+fn role_resilience(dir: &Path, kind: &str) {
+    signals::install();
+    panic_guard::install().unwrap();
+    panic_guard::set_limit(Duration::from_secs(3));
+    match kind {
+        "watcher-first" | "watcher-later" => {
+            let mut card = MockCard::open(dir);
+            card.submit();
+            let all = process_tids();
+            let watcher = all
+                .iter()
+                .find(|t| t.1.starts_with("panic-guard"))
+                .map(|t| t.0)
+                .unwrap_or_else(|| {
+                    // SAFETY: `getpid` takes no arguments.
+                    let pid = unsafe { getpid() };
+                    all.iter().map(|t| t.0).filter(|&t| t != pid).min().unwrap()
+                });
+            if kind == "watcher-later" {
+                std::thread::spawn(|| panic!("first panic before watcher signal"));
+                while !signals::term_requested() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            send_tgkill(watcher, 4);
+            std::thread::sleep(Duration::from_millis(600));
+            card.drain_unmap_close(Duration::from_millis(10));
+        }
+        "leave-hold" => {
+            let mut card = MockCard::open(dir);
+            card.submit();
+            std::thread::spawn(|| panic!("first panic before leave-hold"));
+            while !signals::term_requested() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // SAFETY: `gettid` takes no arguments.
+            let me = unsafe { gettid() };
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(250));
+                send_tgkill(me, 4);
+            });
+            std::mem::forget(card);
+            std::process::exit(1);
+        }
+        "process-twice" => {
+            let d = dir.to_path_buf();
+            let owner = std::thread::spawn(move || {
+                let mut card = MockCard::open(&d);
+                card.submit();
+                while !signals::term_requested() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(800));
+                card.drain_unmap_close(Duration::from_millis(10));
+            });
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                for _ in 0..3 {
+                    // SAFETY: signals our own process.
+                    unsafe { kill(getpid(), 4) };
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            });
+            let _ = owner.join();
+            std::process::exit(0);
+        }
+        "many-80" => {
+            let n = 80usize;
+            let mut card = MockCard::open(dir);
+            card.submit();
+            let tracker = panic_guard::ParkTracker::new();
+            let go = AtomicBool::new(false);
+            let go_ref = &go;
+            for _ in 0..n {
+                // SAFETY: `tracker.wait_all()` finishes below before `go` drops.
+                unsafe {
+                    tracker
+                        .spawn(move || {
+                            while !go_ref.load(SeqCst) {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            panic!("bulk panic past 64");
+                        })
+                        .unwrap();
+                }
+            }
+            go.store(true, SeqCst);
+            assert!(tracker.wait_all(), "expected parked threads in many-80");
+            card.drain_unmap_close(Duration::from_millis(10));
+        }
+        "foreign-ill" | "foreign-term" => {
+            let mut card = MockCard::open(dir);
+            card.submit();
+            let before: Vec<i32> = process_tids().iter().map(|t| t.0).collect();
+            let mut th = 0u64;
+            // SAFETY: spawns a raw pthread without OpenRattle TLS.
+            unsafe {
+                assert_eq!(
+                    pthread_create(&mut th, std::ptr::null(), foreign_sleep_thread, std::ptr::null_mut()),
+                    0
+                );
+            }
+            std::thread::sleep(Duration::from_millis(40));
+            let foreign_tid = process_tids()
+                .into_iter()
+                .map(|t| t.0)
+                .find(|t| !before.contains(t))
+                .expect("foreign pthread tid");
+            send_tgkill(foreign_tid, if kind == "foreign-ill" { 4 } else { 15 });
+            let start = Instant::now();
+            while !signals::term_requested() {
+                std::thread::sleep(Duration::from_millis(1));
+                assert!(start.elapsed() < Duration::from_secs(5), "{kind}: stop never arrived");
+            }
+            if kind == "foreign-ill" {
+                let hit = panic_guard::first_hit().expect("first_hit for foreign-ill");
+                assert_eq!(hit.thread, foreign_tid);
+            }
+            card.drain_unmap_close(Duration::from_millis(10));
+        }
+        "storm" => {
+            fn mix(mut x: u64, n: u64) -> (u64, f64) {
+                let mut f = 1.0f64;
+                let mut y = [x; 8];
+                for i in 0..n {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(i);
+                    x ^= x >> 29;
+                    for (k, v) in y.iter_mut().enumerate() {
+                        *v = v.rotate_left(7) ^ x.wrapping_add(k as u64);
+                    }
+                    f = f * 1.0000001 + (x & 7) as f64 * 1e-9;
+                }
+                (y.iter().fold(x, |a, b| a ^ b), f)
+            }
+            let n = 2_000_000u64;
+            let want = mix(7, n);
+            let stop = Arc::new(AtomicBool::new(false));
+            // SAFETY: `gettid` takes no arguments.
+            let (s2, me) = (Arc::clone(&stop), unsafe { gettid() });
+            let sender = std::thread::spawn(move || {
+                let mut k = 0u64;
+                while !s2.load(SeqCst) {
+                    send_tgkill(me, 15);
+                    k += 1;
+                }
+                k
+            });
+            let got = mix(7, n);
+            stop.store(true, SeqCst);
+            let sent = sender.join().unwrap();
+            assert_eq!(got, want, "SIGTERM storm corrupted registers/computation");
+            assert!(sent > 0 && signals::stops_asked() > 0);
+            assert_eq!(signals::stops_from_outside(), 0);
+        }
+        "tracker-fast-wake" => {
+            let lanes = 8usize;
+            let rounds = 200usize;
+            let t_scope = Instant::now();
+            for _ in 0..rounds {
+                let done = AtomicU32::new(0);
+                std::thread::scope(|s| {
+                    for _ in 1..lanes {
+                        s.spawn(|| {
+                            done.fetch_add(1, SeqCst);
+                        });
+                    }
+                });
+                assert_eq!(done.load(SeqCst), (lanes - 1) as u32);
+            }
+            let scope_us = t_scope.elapsed().as_micros() as u64 / rounds as u64;
+
+            let t0 = Instant::now();
+            for _ in 0..rounds {
+                let tracker = panic_guard::ParkTracker::new();
+                let done = AtomicU32::new(0);
+                let done_ref = &done;
+                for _ in 1..lanes {
+                    // SAFETY: `tracker.wait_all()` completes before `done` drops.
+                    unsafe {
+                        tracker
+                            .spawn(move || {
+                                done_ref.fetch_add(1, SeqCst);
+                            })
+                            .unwrap();
+                    }
+                }
+                assert!(!tracker.wait_all());
+                assert_eq!(done.load(SeqCst), (lanes - 1) as u32);
+            }
+            let tracker_us = t0.elapsed().as_micros() as u64 / rounds as u64;
+            // With 1 ms polling sleep each round added ~1,000+ us over std::thread::scope;
+            // futex wake stays close to std::thread::scope even on loaded VMs.
+            assert!(
+                tracker_us < scope_us + 500,
+                "ParkTracker average round took {tracker_us} us vs scope {scope_us} us (expected futex wake)"
+            );
+            append_trace(dir, &format!("SCOPE_US {scope_us} TRACKER_US {tracker_us}"));
+        }
+        other => panic!("unknown resilience kind: {other}"),
+    }
+}
+
 struct CaseDir(PathBuf);
 
 impl CaseDir {
@@ -695,42 +959,181 @@ fn test_unconfirmed_drain_holds_process() {
     println!("  ok unconfirmed drain held process until release (code {EXIT_NOT_IN_ORDER})");
 }
 
+fn test_asm_abi_layout() {
+    panic_guard::verify_asm_abi().unwrap();
+    println!("  ok panic_park_x86_64.S ABI layout matches Rust definitions");
+}
+
 fn test_second_panic_in_handler() {
-    // 1. Second panic inside panic_guard::watch (with child worker attached).
-    let dir = CaseDir::new("watch-second");
-    let (code, err, took) = run_case("parent-worker", "watch-second", dir.path());
-    assert_eq!(code, Some(EXIT_NOT_IN_ORDER), "watch-second: code={code:?}\n{err}");
-    assert!(err.contains("first panic before handler panic"), "watch-second stderr:\n{err}");
+    // 1. Second panic in `watch` while a card is open in this process: must NOT kill early;
+    //    card owner drains and closes cleanly, then `leave` exits EXIT_NOT_IN_ORDER.
+    let dir = CaseDir::new("watch-second-open");
+    let (code, err, took) = run_case("direct-owner", "watch-second-open", dir.path());
+    assert_eq!(code, Some(EXIT_NOT_IN_ORDER), "watch-second-open: code={code:?}\n{err}");
     assert!(
-        err.contains("second panic inside the panic guard ends this process"),
-        "watch-second stderr:\n{err}"
+        err.contains("while a card may be open; holding this process"),
+        "watch-second-open stderr:\n{err}"
     );
-    assert!(took < Duration::from_secs(10), "watch-second took {took:?}");
-    // Wait briefly for the detached child worker to finish draining after parent exit closed its socket.
-    let wait_start = Instant::now();
-    while !read_trace(dir.path()).iter().any(|e| e == "CLOSE_CARD") {
+    assert_clean_card_trace("watch-second-open", dir.path());
+    println!("  ok second panic in watch with open card waited for CLOSE_CARD (code {EXIT_NOT_IN_ORDER}, {took:?})");
+
+    // 2. Second panic in `watch` while a child worker still holds a card (main parked):
+    //    parent MUST stay alive (hold the process) rather than exiting while child holds card.
+    let dir = CaseDir::new("watch-second-open-child");
+    let err_file = File::create(dir.path().join("err")).unwrap();
+    let start = Instant::now();
+    let mut child = Command::new("/proc/self/exe")
+        .env(ROLE_ENV, "parent-worker")
+        .env(DIR_ENV, dir.path())
+        .env(KIND_ENV, "watch-second-open-child")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(err_file))
+        .spawn()
+        .unwrap();
+    loop {
+        let err = fs::read_to_string(dir.path().join("err")).unwrap_or_default();
+        if err.contains("while a card may be open; holding this process") {
+            break;
+        }
         assert!(
-            wait_start.elapsed() < Duration::from_secs(10),
-            "child worker did not close after parent second-panic exit: {:?}",
-            read_trace(dir.path())
+            child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10),
+            "watch-second-open-child exited early or timed out:\n{err}"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_clean_card_trace("watch-second-child", dir.path());
-    println!("  ok second panic in watch ended without looping (code {EXIT_NOT_IN_ORDER}, {took:?})");
+    std::thread::sleep(SHORT);
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "watch-second-open-child exited while child worker still held card"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    // Wait for mock child worker to notice EOF on parent socket and close its mock card cleanly.
+    let wstart = Instant::now();
+    while !read_trace(dir.path()).iter().any(|e| e == "CLOSE_CARD") {
+        assert!(wstart.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    println!("  ok second panic in watch with child worker held parent process");
 
-    // 2. Second panic inside panic_guard::leave (on_exit).
-    let dir = CaseDir::new("leave-second");
-    let (code, err, took) = run_case("direct-owner", "leave-second", dir.path());
-    assert_eq!(code, Some(EXIT_NOT_IN_ORDER), "leave-second: code={code:?}\n{err}");
-    assert!(err.contains("mock worker panic message"), "leave-second stderr:\n{err}");
+    // 3. Second panic in `watch` AFTER `hold_the_process()` confirms no card/child is open:
+    //    must end immediately with EXIT_NOT_IN_ORDER without looping.
+    let dir = CaseDir::new("watch-second-safe");
+    let (code, err, took) = run_case("direct-owner", "watch-second-safe", dir.path());
+    assert_eq!(code, Some(EXIT_NOT_IN_ORDER), "watch-second-safe: code={code:?}\n{err}");
     assert!(
         err.contains("second panic inside the panic guard ends this process"),
-        "leave-second stderr:\n{err}"
+        "watch-second-safe stderr:\n{err}"
     );
-    assert!(took < Duration::from_secs(10), "leave-second took {took:?}");
-    assert_clean_card_trace("leave-second", dir.path());
-    println!("  ok second panic in leave ended without looping (code {EXIT_NOT_IN_ORDER}, {took:?})");
+    assert!(took < Duration::from_secs(10), "watch-second-safe took {took:?}");
+    assert_clean_card_trace("watch-second-safe", dir.path());
+    println!("  ok second panic in watch with no card ended at once (code {EXIT_NOT_IN_ORDER}, {took:?})");
+
+    // 4. Second panic in `leave` while a card is unconfirmed: must park and hold the process.
+    let dir = CaseDir::new("leave-second-open");
+    let err_file = File::create(dir.path().join("err")).unwrap();
+    let start = Instant::now();
+    let mut child = Command::new("/proc/self/exe")
+        .env(ROLE_ENV, "direct-owner")
+        .env(DIR_ENV, dir.path())
+        .env(KIND_ENV, "leave-second-open")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(err_file))
+        .spawn()
+        .unwrap();
+    loop {
+        let err = fs::read_to_string(dir.path().join("err")).unwrap_or_default();
+        if err.contains("while a card may be open; holding this process") {
+            break;
+        }
+        assert!(
+            child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10),
+            "leave-second-open exited early or timed out:\n{err}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(SHORT);
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "leave-second-open exited while card was unconfirmed"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    println!("  ok second panic in leave with unconfirmed card held process");
+
+    // 5. Second panic in `leave` AFTER `hold_the_process()` confirms no card is open:
+    //    must end immediately with EXIT_NOT_IN_ORDER without looping.
+    let dir = CaseDir::new("leave-second-safe");
+    let (code, err, took) = run_case("direct-owner", "leave-second-safe", dir.path());
+    assert_eq!(code, Some(EXIT_NOT_IN_ORDER), "leave-second-safe: code={code:?}\n{err}");
+    assert!(err.contains("mock worker panic message"), "leave-second-safe stderr:\n{err}");
+    assert!(
+        err.contains("second panic inside the panic guard ends this process"),
+        "leave-second-safe stderr:\n{err}"
+    );
+    assert!(took < Duration::from_secs(10), "leave-second-safe took {took:?}");
+    assert_clean_card_trace("leave-second-safe", dir.path());
+    println!("  ok second panic in leave with no card ended at once (code {EXIT_NOT_IN_ORDER}, {took:?})");
+}
+
+fn test_guard_resilience_and_scale() {
+    for (kind, expect_code) in [
+        ("watcher-first", EXIT_CODE),
+        ("watcher-later", EXIT_CODE),
+        ("process-twice", EXIT_NOT_IN_ORDER),
+        ("many-80", EXIT_CODE),
+        ("foreign-ill", EXIT_CODE),
+        ("foreign-term", 0),
+    ] {
+        let dir = CaseDir::new(kind);
+        let (code, err, took) = run_case("resilience", kind, dir.path());
+        assert_eq!(code, Some(expect_code), "{kind}: code={code:?} took={took:?}\n{err}");
+        assert_clean_card_trace(kind, dir.path());
+        println!("  ok resilience {kind} (code {expect_code}, {took:?})");
+    }
+
+    // `leave-hold`: tgkill(leaving, SIGILL) while card is unconfirmed must keep holding.
+    let dir = CaseDir::new("leave-hold");
+    let err_file = File::create(dir.path().join("err")).unwrap();
+    let start = Instant::now();
+    let mut child = Command::new("/proc/self/exe")
+        .env(ROLE_ENV, "resilience")
+        .env(DIR_ENV, dir.path())
+        .env(KIND_ENV, "leave-hold")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(err_file))
+        .spawn()
+        .unwrap();
+    loop {
+        let err = fs::read_to_string(dir.path().join("err")).unwrap_or_default();
+        if err.contains("The process stays until that has ended") {
+            break;
+        }
+        assert!(
+            child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10),
+            "leave-hold exited early or timed out:\n{err}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Wait well past the 250 ms tgkill(leaving, 4) injection; process must stay alive.
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "leave-hold exited when leaving thread received SIGILL"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    println!("  ok resilience leave-hold stayed alive under tgkill(SIGILL)");
+
+    for kind in ["storm", "tracker-fast-wake"] {
+        let dir = CaseDir::new(kind);
+        let (code, err, took) = run_case("resilience", kind, dir.path());
+        assert_eq!(code, Some(0), "{kind}: code={code:?} took={took:?}\n{err}");
+        println!("  ok resilience {kind} ({:?}, {took:?})", read_trace(dir.path()));
+    }
 }
 
 fn test_packing_thread_panics() {
@@ -815,12 +1218,14 @@ fn main() {
             "unconfirmed-hold" => role_unconfirmed_hold(&dir),
             "packing-owner" => role_packing_owner(&dir, &kind),
             "external-signal" => role_external_signal(&dir, &kind),
+            "resilience" => role_resilience(&dir, &kind),
             other => panic!("unknown role: {other}"),
         }
         return;
     }
 
     println!("Running native OpenRattle panic-guard mock-card contract...");
+    test_asm_abi_layout();
     test_worker_thread_panics();
     test_main_thread_panic();
     test_child_worker_panic();
@@ -828,6 +1233,7 @@ fn main() {
     test_unconfirmed_drain_holds_process();
     test_packing_thread_panics();
     test_second_panic_in_handler();
+    test_guard_resilience_and_scale();
     test_external_signals();
     println!("native panic-guard checks passed");
 }

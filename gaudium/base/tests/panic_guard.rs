@@ -69,17 +69,19 @@ fn child() {
     take_the_handlers();
     signals::reassert();
     // (in the case `race` the kind is the limit)
-    let limit = if hangs || how.starts_with("sent") { SHORT } else { Duration::from_secs(20) };
+    let limit = if hangs || how.starts_with("sent") || how == "second-watch-safe" { SHORT } else { Duration::from_secs(20) };
     let (kind, limit) = if how == "race" { (0, Duration::from_micros(200 * kind as u64)) } else { (kind, limit) };
     panic_guard::set_limit(limit);
     // (a server is not alone: there a stop from outside may come too)
     if !how.contains("server") {
         panic_guard::only_the_guard_may_stop();
     }
-    if how == "second-watch" {
-        panic_guard::panic_in_handler_for_test();
-    } else if how == "second-leave" {
-        panic_guard::panic_in_leave_for_test();
+    match how {
+        "second-watch-open" => panic_guard::panic_in_watch_while_open_for_test(),
+        "second-watch-safe" => panic_guard::panic_in_watch_when_safe_for_test(),
+        "second-leave-open" => panic_guard::panic_in_leave_while_open_for_test(),
+        "second-leave-safe" => panic_guard::panic_in_leave_when_safe_for_test(),
+        _ => {}
     }
     let card = panic_guard::opening().unwrap();
     let start = Instant::now();
@@ -124,7 +126,15 @@ fn child() {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        "dropped" => drop(card.take()),
+        "dropped" | "second-leave-open" => drop(card.take()),
+        "second-watch-safe" => {
+            // Close the card, then hang past `SHORT` so `watch` reaches `hold_the_process()` with no card open.
+            card.take().unwrap().closed(true);
+            let _wait = HELD.lock().unwrap();
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
         "+device" | "device" => {
             let f = std::fs::File::open(&device).unwrap();
             std::thread::spawn(move || (until(&freed), drop(f)));
@@ -301,10 +311,12 @@ fn a_card_that_nobody_closed_keeps_the_process() {
 }
 
 /// A second panic inside the panic guard watcher or `leave` exit handler ends the process immediately
-/// with `EXIT_NOT_IN_ORDER` instead of parking or looping forever.
+/// with `EXIT_NOT_IN_ORDER` ONLY when no card can be open; while a card is still open it holds the
+/// process instead of killing it.
 #[test]
 fn a_second_panic_in_the_handler_ends_the_process() {
-    for how in ["second-watch", "second-leave"] {
+    // 1. Safe cases: no card is open (`hold_the_process()` confirmed) -> immediate EXIT_NOT_IN_ORDER.
+    for how in ["second-watch-safe", "second-leave-safe"] {
         let (code, err, out, took) = Case::new(how, 0).end();
         assert_eq!(code, Some(panic_guard::EXIT_NOT_IN_ORDER), "{how}: {err}{out}");
         assert!(
@@ -313,4 +325,30 @@ fn a_second_panic_in_the_handler_ends_the_process() {
         );
         assert!(took < Duration::from_secs(10), "{how}: {took:?}");
     }
+
+    // 2. Second panic in `watch` while card is still open: must NOT kill early; card owner finishes
+    //    and closes the card, and `leave()` then exits with EXIT_NOT_IN_ORDER.
+    let (code, err, out, took) = Case::new("second-watch-open", 0).end();
+    assert_eq!(code, Some(panic_guard::EXIT_NOT_IN_ORDER), "second-watch-open: {err}{out}");
+    assert!(out.contains("the owner is through"), "second-watch-open killed before close: {err}{out}");
+    assert!(
+        err.contains("while a card may be open; holding this process"),
+        "second-watch-open: {err}{out}"
+    );
+    assert!(took < Duration::from_secs(10), "second-watch-open: {took:?}");
+
+    // 3. Second panic in `leave` while card is unconfirmed (`dropped`): must hold the process.
+    let mut run = Case::new("second-leave-open", 0);
+    while !run.read("err").contains("while a card may be open; holding this process") {
+        assert!(
+            run.child.try_wait().unwrap().is_none() && run.start.elapsed() < Duration::from_secs(20),
+            "second-leave-open ended early or timed out: {}",
+            run.read("err")
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(3 * SHORT);
+    assert!(run.child.try_wait().unwrap().is_none(), "second-leave-open exited with an open card");
+    run.child.kill().unwrap();
+    assert_eq!(run.end().0, None);
 }

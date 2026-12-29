@@ -41,6 +41,26 @@ const _: () = {
 };
 
 #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn signal_state_abi() -> (usize, usize, usize, usize) {
+    use std::mem::{offset_of, size_of};
+    (
+        offset_of!(SignalState, term_flag),
+        offset_of!(SignalState, stops),
+        offset_of!(SignalState, from_outside),
+        size_of::<SignalState>(),
+    )
+}
+
+#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+pub(crate) fn arm_state() {
+    // SAFETY: `SIGNAL_STATE` is `'static` with interior-mutable atomics.
+    unsafe {
+        let _ = gaudium_signal_arm((&SIGNAL_STATE as *const SignalState).cast_mut());
+    }
+}
+
+#[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
 static SIGNAL_STATE: SignalState = SignalState {
     term_flag: AtomicBool::new(false),
     stops: AtomicUsize::new(0),
