@@ -139,12 +139,75 @@ class ClientBuild(unittest.TestCase):
                 (root / name).write_bytes(b"original")
             with patch.object(native, "ENGINE", engine):
                 crates = [(native.ENGINE_LIB, "src/lib.rs")]
-                digest = native.source_hash(crates)
+                digest, _ = native.source_snapshot(crates)
+                self.assertEqual(identity.sha256_records(digest.items()),
+                                 identity.sha256_tree(root, [Path(f) for f in files]))
                 for name in files:
                     with self.subTest(name=name):
                         (root / name).write_bytes(b"changed")
-                        self.assertNotEqual(digest, native.source_hash(crates))
+                        self.assertNotEqual(digest, native.source_snapshot(crates)[0])
                         (root / name).write_bytes(b"original")
+
+    def test_unreadable_or_linked_sources_are_never_silently_omitted(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "gaudium/src"
+            source.mkdir(parents=True)
+            file = source / "lib.rs"
+            file.write_text("data")
+            with patch.object(Path, "iterdir", side_effect=PermissionError("unreadable")):
+                with self.assertRaises(PermissionError):
+                    list(native.module_files(source))
+            link = source / "first_scales"
+            link.symlink_to(root, target_is_directory=True)
+            with self.assertRaisesRegex(identity.IdentityError, "unsupported source"):
+                list(native.module_files(source))
+            with self.assertRaisesRegex(identity.IdentityError, "expected input directory"):
+                native.snapshot(root, [link / "gaudium/src/lib.rs"])
+            link.unlink()
+            link.symlink_to(file)
+            with self.assertRaisesRegex(identity.IdentityError, "expected input file"):
+                native.snapshot(root, [link])
+            link.unlink()
+            os.mkfifo(link)
+            with self.assertRaisesRegex(identity.IdentityError, "unsupported source"):
+                list(native.module_files(source))
+
+    def test_assembly_report_uses_the_validated_bytes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            engine = root / "gaudium"
+            source = engine / "src"
+            source.mkdir(parents=True)
+            leaf = source / "leaf.S"
+            leaf.write_bytes(b"original")
+            expected = identity.sha256_file(leaf)
+            original_hash = identity.sha256_file
+            report = dict(source="s", compiler="c", stdlib="l")
+
+            def late_edit(path):
+                if path.name == "gaudium":
+                    leaf.write_bytes(b"next build")
+                return original_hash(path)
+
+            def compile_stub(crates, tool, work, binary, *unused):
+                binary.write_bytes(b"linked")
+
+            with patch.object(native, "ENGINE", engine), \
+                 patch.object(native, "ASSEMBLY", ["src/leaf.S"]), \
+                 patch.dict(native.PROGRAMS, {"gaudium": [("sample", "src/leaf.S")]}), \
+                 patch.object(native, "compile_program", side_effect=compile_stub), \
+                 patch.object(sdk, "stage", return_value=root), \
+                 patch.object(identity, "inspect_toolchain", return_value=(report, {})), \
+                 patch.object(identity, "sha256_file", side_effect=late_edit), \
+                 patch.dict(os.environ, {"CARGO_TARGET_DIR": str(root)}), \
+                 patch.object(sys, "argv", ["native", "gaudium", "--sdk", str(root), "--no-cache"]):
+                native.main()
+            self.assertEqual(leaf.read_bytes(), b"next build")
+            manifest = json.loads((root / "openrattle/gaudium.json").read_text())
+            self.assertEqual(manifest["assembly"], {"src/leaf.S": expected})
+            self.assertEqual(manifest["source_sha256"], identity.sha256_records([
+                (Path("gaudium/src/leaf.S"), expected)]))
 
 
 class CheckedCache(unittest.TestCase):
@@ -248,7 +311,7 @@ class CheckedCache(unittest.TestCase):
                 native.main()
                 self.assertFalse((root / "crates-v1").exists())
             with patch.object(sys, "argv", argv), \
-                 patch.object(native, "driver_hash", side_effect=["before", "after"]):
+                 patch.object(native, "driver_snapshot", side_effect=[{Path("native"): "before"}, {}]):
                 with self.assertRaisesRegex(SystemExit, "changed during compilation"):
                     native.main()
                 self.assertEqual(list(root.rglob("artifacts.json")), [])
@@ -264,15 +327,15 @@ class CheckedCache(unittest.TestCase):
             (self.target / name).parent.mkdir(parents=True, exist_ok=True)
             (self.target / name).write_text("v1")
         with patch.object(native, "ENGINE", engine):
-            before = native.source_hash([library])
-            previous = native.source_hash([cli])
+            before = native.source_snapshot([library])[1]
+            previous = native.source_snapshot([cli])[1]
             for module in ["src/cli/serve.rs", "src/main.rs"]:
                 (engine / module).write_text("v2")
-                self.assertEqual(native.source_hash([library]), before)
-                self.assertNotEqual(native.source_hash([cli]), previous)
-                previous = native.source_hash([cli])
+                self.assertEqual(native.source_snapshot([library])[1], before)
+                self.assertNotEqual(native.source_snapshot([cli])[1], previous)
+                previous = native.source_snapshot([cli])[1]
             (engine / "src/vision/cli/mod.rs").write_text("v2")
-            self.assertNotEqual(native.source_hash([library]), before)
+            self.assertNotEqual(native.source_snapshot([library])[1], before)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,7 +16,8 @@ import identity  # noqa: E402
 import native_cache  # noqa: E402
 import native_sdk  # noqa: E402
 
-ENGINE = Path(__file__).resolve().parents[2] / "gaudium"
+DRIVER = Path(__file__).resolve()
+ENGINE = DRIVER.parents[2] / "gaudium"
 # Dependency order. The last crate is the entry point. Use the original Rust
 # edition for shared sources and the file's dialect for OpenRattle sources.
 SNAPSHOT = ("gaudium_snapshot", "snapshot/src/openrattle.rs")
@@ -69,43 +71,76 @@ PROGRAMS = {
 }
 
 
-def source_hash(crates):
-    # Cover complete module trees, including data read by include_str! and
-    # assembly. Test and tool entry points share directories with other tools.
-    files = set()
-    for name, entry in crates:
-        root = ENGINE / entry
-        if name == "gaudium_tokens" or root.parent.name == "tests":
-            files.add(root)
-        elif name == CLI:
-            files.add(root)
-            files.update(p for p in (root.parent / "cli").rglob("*") if p.is_file())
-            # A flat cli.rs would also affect module resolution.
-            if (root.parent / "cli.rs").is_file():
-                files.add(root.parent / "cli.rs")
+def module_files(directory):
+    # Path.rglob can silently skip unreadable directories and directory links.
+    # Reject links and special files, and propagate every traversal error.
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise identity.IdentityError(f"expected source directory: {directory}")
+    for path in directory.iterdir():
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            yield from module_files(path)
+        elif stat.S_ISREG(mode):
+            yield path
         else:
-            for path in root.parent.rglob("*"):
-                if name == ENGINE_LIB and path.relative_to(root.parent).parts[0] in {
-                    "main.rs", "cli", "cli.rs",
-                }:
+            raise identity.IdentityError(f"unsupported source input: {path}")
+
+
+def crate_files(name, entry):
+    root = ENGINE / entry
+    if name == "gaudium_tokens" or root.parent.name == "tests":
+        yield root
+    else:
+        for path in module_files(root.parent):
+            # The library and executable share src/. Only the top-level
+            # command module belongs to the executable.
+            if name in (ENGINE_LIB, CLI):
+                top = path.relative_to(root.parent).parts[0]
+                if (top in {"main.rs", "cli", "cli.rs"}) != (name == CLI):
                     continue
-                if path.is_file():
-                    files.add(path)
-        if name == "gaudium_pictures":
-            files.add(ENGINE.parent / "third_party/pdf-core14-metrics/metrics.rs")
-        if name == ENGINE_LIB:
-            files.update(ENGINE / path for path in ASSEMBLY)
-            files.add(ENGINE / "Cargo.toml")
-            files.add(ENGINE.parent / "third_party/gguf-iq-grids/grids.rs")
-            files.add(ENGINE.parent / "ui/observatory/replay.json")
-    return identity.sha256_tree(ENGINE.parent, [p.relative_to(ENGINE.parent) for p in files])
+            yield path
+    if name == "gaudium_pictures":
+        yield ENGINE.parent / "third_party/pdf-core14-metrics/metrics.rs"
+    if name == ENGINE_LIB:
+        yield from (ENGINE / path for path in ASSEMBLY)
+        yield ENGINE / "Cargo.toml"
+        yield ENGINE.parent / "third_party/gguf-iq-grids/grids.rs"
+        yield ENGINE.parent / "ui/observatory/replay.json"
 
 
-def driver_hash():
-    here = Path(__file__).resolve()
-    return identity.sha256_tree(here.parent, [
-        Path(here.name), Path("native_cache.py"), Path("native_sdk.py"), Path("identity.py"), Path("openrattle.pin"),
-    ])
+def snapshot(root, paths):
+    """Read each file once, including the individual hashes for the report."""
+    files = {}
+    directories = {root}
+    for path in paths:
+        rel = path.relative_to(root)
+        if rel in files:
+            continue
+        for parent in path.parents:
+            if parent in directories:
+                break
+            if not stat.S_ISDIR(parent.lstat().st_mode):
+                raise identity.IdentityError(f"expected input directory: {parent}")
+            directories.add(parent)
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise identity.IdentityError(f"expected input file: {path}")
+        files[rel] = identity.sha256_file(path)
+    return files
+
+
+def source_snapshot(crates):
+    groups = {name: set(crate_files(name, entry)) for name, entry in crates}
+    files = snapshot(ENGINE.parent, (path for group in groups.values() for path in group))
+    inputs = {}
+    for name, group in groups.items():
+        paths = (path.relative_to(ENGINE.parent) for path in group)
+        inputs[name] = identity.sha256_records((rel, files[rel]) for rel in paths)
+    return files, inputs
+
+
+def driver_snapshot():
+    names = [DRIVER.name, "native_cache.py", "native_sdk.py", "identity.py", "openrattle.pin"]
+    return snapshot(DRIVER.parent, (DRIVER.parent / name for name in names))
 
 
 def check_process_abi(cc):
@@ -243,39 +278,36 @@ def main():
     target = Path(os.environ.get("CARGO_TARGET_DIR", ENGINE / "target")).resolve() / "openrattle"
     target.mkdir(parents=True, exist_ok=True)
     crates = PROGRAMS[args.program]
-    def crate_inputs():
-        return {name: source_hash([(name, entry)]) for name, entry in crates}
-
-    inputs = crate_inputs()
-    driver = driver_hash()
+    sources, inputs = source_snapshot(crates)
+    driver = driver_snapshot()
+    recipe = identity.sha256_records(driver.items())
     with tempfile.TemporaryDirectory(dir=target) as tmp:
         work = Path(tmp)
         sdk = native_sdk.stage(args.sdk, tool, work) if args.sdk is not None else None
         binary = work / ("gaudium" if sdk else f"gaudium-{args.program}")
-        cache = None if args.no_cache else native_cache.CrateCache(target, work, tool, driver)
+        cache = None if args.no_cache else native_cache.CrateCache(target, work, tool, recipe)
         compile_program(crates, tool, work, binary, sdk, cache, inputs)
-        sources = source_hash(crates)
-        if inputs != crate_inputs() or driver != driver_hash():
-            raise SystemExit("source changed during compilation, retry the build")
         current, _ = identity.inspect_toolchain(mode="build")
         if any(current[k] != report[k] for k in ("source", "compiler", "stdlib")):
             raise identity.IdentityError("OpenRattle inputs changed during compilation")
+        if (sources, inputs) != source_snapshot(crates) or driver != driver_snapshot():
+            raise SystemExit("source changed during compilation, retry the build")
         if cache:
             cache.publish()
         info = {
             "program": args.program,
             "processor": "x86-64-v3",
             "link": "openrattle-native-unproved",
-            "source_sha256": sources,
+            "source_sha256": identity.sha256_records(sources.items()),
             "binary_sha256": identity.sha256_file(binary),
-            "driver_sha256": identity.sha256_file(Path(__file__)),
-            "recipe_sha256": driver,
+            "driver_sha256": driver[Path(DRIVER.name)],
+            "recipe_sha256": recipe,
             "toolchain": {key: report[key] for key in ("source", "compiler", "stdlib")},
         }
         if sdk:
             info["sdk"] = {"source_sha256": native_sdk.SOURCE,
                            "artifacts_sha256": native_sdk.ARTIFACTS}
-            info["assembly"] = {path: identity.sha256_file(ENGINE / path) for path in ASSEMBLY}
+            info["assembly"] = {path: sources[Path("gaudium") / path] for path in ASSEMBLY}
             info["build_commit"] = os.environ.get("GAUDIUM_BUILD_COMMIT") or None
         if crates[-1][0] in {CLI, DECODER_CHECK}:
             info["table_bytes"] = TABLE_BYTES
