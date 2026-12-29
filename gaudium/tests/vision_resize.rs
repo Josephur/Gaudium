@@ -192,9 +192,10 @@ fn wide_resize_passes_stay_inside_fenced_slices() {
             let quads = Quads::of(&ax, w);
             let mut pixels = random.bytes(3 * w, w);
             pixels.resize(3 * w + Quads::BEHIND, 0);
-            // (no more of the row than its last window reads: 16 bytes from the fourth pixel of each group on)
-            let reach = quads.lo.iter().max().unwrap() + 12 * quads.each + 4;
-            let mut row = Fenced::holding(&pixels[..reach], at_end);
+            // (no more of the row than its windows read, which is what the row is held against, once)
+            assert_eq!(quads.reach, quads.lo.iter().max().unwrap() + 12 * quads.each + 4);
+            assert!(quads.reach <= pixels.len());
+            let mut row = Fenced::holding(&pixels[..quads.reach], at_end);
             let mut starts = Fenced::new(8 * ow, at_end);
             let mut groups = Fenced::new(8 * quads.w.len(), at_end);
             // SAFETY: both ends of each lie at addresses that 8 divides, and any 8 bytes are a `usize` or a group.
@@ -202,7 +203,7 @@ fn wide_resize_passes_stay_inside_fenced_slices() {
             lo.copy_from_slice(&quads.lo);
             k.copy_from_slice(&quads.w);
             let mut out = Fenced::new(3 * ow, at_end);
-            // SAFETY: the processor has AVX2.
+            // SAFETY: the processor has AVX2, and the row is as long as the windows reach.
             unsafe { row_avx2(lo, k, quads.each, quads.precision, row.bytes(), out.bytes()) };
             let mut plain = vec![0u8; 3 * ow];
             row_across(&pixels[..3 * w], &ax, &mut plain);

@@ -252,6 +252,8 @@ pub(super) mod wide {
         /// Groups of each window.
         pub(crate) each: usize,
         pub(crate) precision: u32,
+        /// Bytes of a row that the windows read: the largest `lo + 12 each + 4`.
+        pub(crate) reach: usize,
     }
 
     impl Quads {
@@ -260,9 +262,12 @@ pub(super) mod wide {
 
         pub(crate) fn of(ax: &AxisWeights, width: usize) -> Self {
             // TODO(rusty-bends-overhaul): every group begins at a pixel of the row, or is dropped here as empty.
+            // TODO(rusty-bends-overhaul): `reach` is at least `lo + 12 each + 4` of every window, and at most
+            // 3 width + BEHIND.
             let each = ax.n.iter().max().map_or(0, |n| n.div_ceil(4));
             let mut w = vec![[0i16; 4]; ax.lo.len() * each];
             let mut lo = Vec::with_capacity(ax.lo.len());
+            let mut reach = 0;
             for x in 0..ax.lo.len() {
                 // a window near the end of the row begins earlier, so that its groups stay on the row
                 let first = ax.lo[x].min(width.saturating_sub(4 * each));
@@ -271,8 +276,9 @@ pub(super) mod wide {
                     w[x * each + at / 4][at % 4] = k;
                 }
                 lo.push(3 * first);
+                reach = reach.max(3 * first + 12 * each + 4);
             }
-            Self { lo, w, each, precision: ax.precision }
+            Self { lo, w, each, precision: ax.precision, reach }
         }
 
         /// `row_across` for a row with [`Self::BEHIND`] bytes behind it.
@@ -280,13 +286,17 @@ pub(super) mod wide {
         /// # Safety
         /// The processor has AVX2.
         pub(crate) unsafe fn row(&self, row: &[u8], out: &mut [u8]) {
-            // SAFETY: as the caller's.
+            assert!(row.len() >= self.reach);
+            // SAFETY: the caller has seen AVX2, and every window ends inside `row`.
             unsafe { row_avx2(&self.lo, &self.w, self.each, self.precision, row, out) }
         }
     }
 
     /// `row_across` for the windows that begin at the bytes `lo` of a row with [`Quads::BEHIND`] bytes behind it,
     /// each with `each` groups of the weights `w`.
+    ///
+    /// # Safety
+    /// The processor has AVX2.
     // TODO(rusty-bends-overhaul): every load lies inside `row`, and the sums are those of `row_across`.
     #[cfg(not(feature = "openrattle-native"))]
     #[target_feature(enable = "avx2")]
@@ -323,15 +333,18 @@ pub(super) mod wide {
         }
     }
 
-    /// The same windows in the assembly leaf.
+    /// The same windows in the assembly leaf, which walks them without a look at `row`'s length.
+    ///
+    /// # Safety
+    /// The processor has AVX2, and every window ends inside `row`: its `lo + 12 each + 4` is at most `row.len()`
+    /// ([`Quads::row`] holds the row against [`Quads::reach`], once).
     // TODO(rusty-bends-overhaul): every load lies inside `row`, `lo` and `w`, every store inside `out`, and the sums are those of `row_across`.
     #[cfg(feature = "openrattle-native")]
     pub(crate) unsafe fn row_avx2(lo: &[usize], w: &[[i16; 4]], each: usize, precision: u32, row: &[u8], out: &mut [u8]) {
         assert!(each != 0 && (1..32).contains(&precision));
         assert!(out.len() == 3 * lo.len() && w.len() == each * lo.len());
-        assert!(lo.iter().all(|&lo| lo <= row.len() && row.len() - lo >= 12 * each + 4));
-        // SAFETY: the caller has seen AVX2. For each window the leaf loads its `lo`, 12 each + 4 bytes of `row`
-        // from there on and `each` groups of weights, and stores three bytes.
+        // SAFETY: the caller has seen AVX2 and that the windows end inside `row`. For each window the leaf loads
+        // its `lo`, 12 each + 4 bytes of `row` from there on and `each` groups of weights, and stores three bytes.
         unsafe { gaudium_vision_resize_row_avx2(row.as_ptr(), lo.as_ptr(), w.as_ptr(), each, precision, out.as_mut_ptr(), lo.len()) };
     }
 }
