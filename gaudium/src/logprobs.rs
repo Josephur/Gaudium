@@ -290,7 +290,7 @@ fn values(each: impl FnOnce(&mut Counts)) -> Vec<(u16, u32)> {
 
 /// The log-probability readout of one row of BF16 logits (`row`: the row's raw little-endian
 /// bytes, `2 * vocab` of them) for the emitted `token`, under the request's device sampler
-/// parameters `dev` (`samp_rt::dev_params`), with `top` alternatives asked for.
+/// parameters `dev` (`shared::sampling::dev_params`), with `top` alternatives asked for.
 pub fn row_logprobs(row: &[u8], dev: &DevSampleParams, token: i32, top: u64) -> TokenLogprob {
     let n = row.len() / 2;
     let mut words = Vec::with_capacity(n);
@@ -824,7 +824,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let tap = LogprobTap { rows: Some(RowFile::create(&path).unwrap()), ..LogprobTap::new(0) };
         assert!(RowFile::create(&path).is_err(), "an existing file is never overwritten");
-        let dev = crate::engine::qwen3::samp_rt::dev_params(&Default::default(), 2);
+        let dev = crate::engine::shared::sampling::dev_params(&Default::default(), 2);
         let rows = [[0x3f80u16, 0], [0, 0x4000]];
         let file = tap.rows.as_ref().unwrap();
         let read = |row: &[u16]| assert_eq!(tap.read_row(row, &dev, 1), row_logprobs_u16(row, &dev, 1, 0));

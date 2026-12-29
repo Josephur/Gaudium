@@ -149,6 +149,7 @@ export function applySteer(seg, member, known) {
       // the prompt's last token: one row, of which the trigger layer's cell is a reading
       const row = Array.isArray(f.dot[0]) ? f.dot[0].map((x) => +x || 0) : [];
       s.prompt = { dot: row, norm: Array.isArray(f.norm[0]) ? f.norm[0].map((x) => +x || 0) : row.map(() => 0), applied, armed: f.armed === true, mode: typeof f.mode === 'string' ? f.mode : 'off', coreUs: +f.core_us || 0, reading: f.reading && Number.isInteger(f.reading.i) && Number.isFinite(+f.reading.x) ? { i: f.reading.i, x: +f.reading.x } : null };
+      s.armed = f.armed === true;
       s.frames += 1; s.sat += f.sat | 0;
       changed = true;
       continue;
@@ -353,13 +354,23 @@ export function statusWord(control, st) {
   return st && st.armed ? 'auto-dim (armed)' : 'auto-dim';
 }
 
+// Empty-state note for MapCard ('map') and TensionCard ('tension'): a prompt-only reply
+// (Direct engines without per-token taps) says so instead of promising rows that never arrive.
+export function emptySteerNote(st, live, kind) {
+  if (st && st.prompt && !st.rows) {
+    return 'This model reports only the reading of the prompt.';
+  }
+  if (kind === 'tension') return live ? 'Waiting for the first tokens.' : 'The next reply is shaded token by token.';
+  return live ? 'Waiting for the first readings.' : 'The next reply fills the map.';
+}
+
 // ---- kept with a finished message ----
 
 // Only the newest STEER_KEEP tokens are kept (what the map and the strip draw), with the layers and calibration the
 // readings are of: a server started later with another patch has other rows, and a saved reply is not read with them.
 export const STEER_KEEP = 400;
 export function steerSnapshot(st, info) {
-  if (!st || !st.rows || !info) return null;
+  if (!st || (!st.rows && !st.prompt) || !info) return null;
   const w = mapWindow(st, STEER_KEEP);
   const r2 = (x) => Math.round(x * 100) / 100;
   const cut = (a, f) => Array.from(a.slice(w.from, w.to), f);

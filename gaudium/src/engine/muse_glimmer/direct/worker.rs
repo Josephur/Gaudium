@@ -734,7 +734,7 @@ fn drive(
     picks: Option<(&GenParams, &mut Control)>,
     on_token: &mut dyn FnMut(i32),
 ) -> io::Result<Ended> {
-    drive_with(link, tap, views, mode, cancel, picks, None, None, on_token)
+    drive_with(link, tap, views, mode, cancel, picks, None, None, None, None, on_token)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -746,7 +746,9 @@ fn drive_with(
     cancel: Option<&AtomicBool>,
     mut picks: Option<(&GenParams, &mut Control)>,
     mut live_steer: Option<(&crate::steer::Steering, u64, Option<bool>)>,
+    steer_ctx: Option<&crate::steer::Steering>,
     steer_req: Option<&crate::steer::Request>,
+    steer_insight: Option<&InsightTap>,
     on_token: &mut dyn FnMut(i32),
 ) -> io::Result<Ended> {
     let Views { insight, mut feed } = views;
@@ -788,12 +790,14 @@ fn drive_with(
                 on_token(id);
             }
             STEER_VERDICT => {
-                let armed = link.code()? != 0;
-                if let Some(req) = steer_req {
-                    req.set_verdict(armed);
+                let verdict = crate::engine::direct_steer::read_steer_verdict(&mut link.read)?;
+                if let Some(st) = steer_ctx {
+                    crate::engine::direct_steer::record_prompt_verdict(st, steer_req, steer_insight, verdict);
+                } else if let Some(req) = steer_req {
+                    req.set_verdict(verdict.armed);
                 }
                 if let Some((_, _, armed_slot)) = &mut live_steer {
-                    *armed_slot = Some(armed);
+                    *armed_slot = Some(verdict.armed);
                 }
             }
             F_ANCHOR | F_PROPOSE | F_COMMITTED | F_SEED_CHAIN | F_SEED_PROGRESS => {
@@ -954,9 +958,13 @@ impl Proxy {
             None => None,
         };
         if !self.tapped {
-            if let Some(tap) = &p.insight {
-                tap.no_readout(crate::engine::direct_steer::NO_READOUT_REASON);
-            }
+            crate::engine::direct_steer::note_untapped_insight(
+                p.insight.as_ref(),
+                steer_init.as_ref().map(|s| crate::engine::direct_steer::ResolvedStart {
+                    start: s.2,
+                    prior_verdict: s.3,
+                }),
+            );
         }
         let p_insight = p.insight.as_ref().filter(|_| self.tapped);
         let pace = p.dfusion.as_ref().map(Pace::of);
@@ -1002,7 +1010,19 @@ impl Proxy {
                     )
                 })
                 .map(|(st, ver, _, prior_verdict)| (st.as_ref(), *ver, *prior_verdict));
-            drive_with(link, p.dfusion.as_ref(), views, mode, cancel, picks, live_steer, p.steer.as_ref(), on_token)
+            drive_with(
+                link,
+                p.dfusion.as_ref(),
+                views,
+                mode,
+                cancel,
+                picks,
+                live_steer,
+                steer_init.as_ref().map(|(st, ..)| st.as_ref()),
+                p.steer.as_ref(),
+                p.insight.as_ref(),
+                on_token,
+            )
         })();
         self.feed.end(match &run {
             Ok(Ended::Done(report, ..)) => Some(report.stopped_by_cancel),
@@ -1497,11 +1517,11 @@ impl Host for LinkHost<'_> {
         self.lists
     }
 
-    fn steer_verdict(&mut self, armed: bool) {
+    fn steer_verdict(&mut self, verdict: crate::engine::direct_steer::AutoVerdict) {
         if let Err(e) = self
             .link
             .tag(STEER_VERDICT)
-            .and_then(|_| self.link.tag(u8::from(armed)))
+            .and_then(|_| crate::engine::direct_steer::write_steer_verdict(&mut self.link.write, &verdict))
             .and_then(|_| self.link.flush())
         {
             self.fail(format!("Muse Glimmer Direct steer verdict link: {e}"));

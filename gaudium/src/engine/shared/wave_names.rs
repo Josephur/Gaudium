@@ -5,12 +5,6 @@ pub fn slot_pfx(j: u64) -> String {
     format!("s{j}_")
 }
 
-/// The name prefixes of a batched step's tensors with `n` slots: none (the tensors every slot's
-/// rows share), then each slot's own.
-pub fn tap_prefixes(n: usize) -> Vec<String> {
-    std::iter::once(String::new()).chain((0..n as u64).map(slot_pfx)).collect()
-}
-
 /// Kernel of the replay recurrence (served by the step glue library).
 pub const GDNR_ELF: &str = "GAUDIUM_GDNR_ELF";
 

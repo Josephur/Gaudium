@@ -600,7 +600,7 @@ impl Weights<'_> {
         packer.ext = Some(&ext);
         // FP8 K/V: the keys and queries take their scales from the layer's norm weights. The
         // values take none (V / 2).
-        packer.kv8 = l.kv8().then_some(&crate::engine::qwen3::kv8::Kv8Tables::Rows);
+        packer.kv8 = l.kv8();
         // TODO(rusty-bends-overhaul): the FP8 key and query scales leave room for the gain of
         // every form of positions a request of this load can take.
         let (rope, ctx) = self.rope;

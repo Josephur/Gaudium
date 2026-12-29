@@ -288,7 +288,7 @@ fn is_here(id: u64) -> bool {
 
 /// Runs `look` for the worker `id` in a thread of its own. Without one, the next look at the list collects it.
 fn collect_later(id: u64, look: impl FnOnce() + Send + 'static) {
-    if let Err(e) = std::thread::Builder::new().name("direct-left".into()).spawn(look) {
+    if let Err(e) = crate::threads::spawn_os(std::thread::Builder::new().name("direct-left".into()), look) {
         if let Some(w) = listed().iter_mut().find(|w| w.id == id) {
             w.watched = false;
             tell(format_args!("[gaudium] Direct worker {} is not looked after: {e}", w.pid));

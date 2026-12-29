@@ -3,7 +3,7 @@
 use crate::{
     engine::{
         listed_pick::{self, Gate},
-        qwen3::{samp_rt, ForkRecord},
+        {qwen3::ForkRecord, shared::sampling},
         GenParams, GenReport,
     },
     grammar::constraint::Constraint,
@@ -27,24 +27,9 @@ impl<'a> Readout<'a> {
     pub fn new(params: &'a GenParams, prompt_len: usize, vocab: u64) -> Self {
         Self {
             params,
-            device: samp_rt::dev_params(params, vocab),
+            device: sampling::dev_params(params, vocab),
             history: params.pen_begin(prompt_len),
             grammar: params.grammar.clone().map(Constraint::begin),
-        }
-    }
-    /// A reader that takes over a request's penalty ledger and grammar where another path left
-    /// them (the Qwen3 engine's prefill picked and committed the first token).
-    pub fn resume(
-        params: &'a GenParams,
-        vocab: u64,
-        history: PenaltyState,
-        grammar: Option<Constraint>,
-    ) -> Self {
-        Self {
-            params,
-            device: samp_rt::dev_params(params, vocab),
-            history,
-            grammar,
         }
     }
     pub fn needs_logits(&self) -> bool {

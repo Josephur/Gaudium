@@ -1,6 +1,5 @@
 //! Global front-option parsing, runtime configuration, and shared CLI option helpers.
 
-use std::env;
 use std::io::{self, Write};
 use std::process;
 
@@ -26,6 +25,7 @@ pub(super) struct DirectFront {
     load: usize,
     mme_buckets_v2: bool,
     check_placement: bool,
+    breaker: bool,
     firmware: bool,
     observatory: bool,
     observatory_trace: bool,
@@ -93,12 +93,14 @@ impl DirectFront {
         self.observatory
     }
 
-    /// What a retired option among them is refused with.
+    /// What a retired option among them, or one no engine serves, is refused with.
     fn retired(&self) -> Option<&'static str> {
         if self.mme_buckets_v2 {
             Some(super::direct::RETIRED_MME_BUCKETS_V2)
         } else if self.check_placement {
             Some(super::direct::RETIRED_CHECK_PLACEMENT)
+        } else if self.breaker {
+            Some(super::direct::UNWATCHED)
         } else {
             None
         }
@@ -161,6 +163,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let mut patches = gaudium::weight_patch::Options::default();
     let mut nic_options = gaudium::nic::options::FrontOptions::default();
     let mut breaker = gaudium::circuit_breaker::FrontOptions::default();
+    let mut watched = false;
     let mut park = gaudium::prefix_park::FrontOptions::default();
     let mut prompts = gaudium::prompt_store::FrontOptions::default();
     loop {
@@ -213,7 +216,10 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             }
         }
         match breaker.take_one(args) {
-            Ok(true) => continue,
+            Ok(true) => {
+                watched = true;
+                continue;
+            }
             Ok(false) => {}
             Err(e) => {
                 eprintln!("FAIL: {e}");
@@ -353,6 +359,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         load: direct_load_args,
         mme_buckets_v2,
         check_placement,
+        breaker: watched,
         firmware: mme_firmware.is_some() || nic_firmware.is_some(),
         observatory,
         observatory_trace,
@@ -383,12 +390,6 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             eprintln!("FAIL: Direct embeddings and calibration require a standalone command without global runtime options except --load-threads");
             process::exit(2);
         }
-        if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
-            && (!cfg!(all(target_os = "linux", target_arch = "x86_64")) || !generation_first)
-        {
-            eprintln!("FAIL: Qwen4 capture requires gaudium run (or --generate) on Linux x86-64");
-            process::exit(2);
-        }
         if matches!(mode, Some("--serve" | "--generate")) {
             super::retired_env::tell();
         }
@@ -416,21 +417,6 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                 eprintln!("FAIL: {e}");
                 process::exit(2);
             }
-        }
-        let breaker = match breaker.finish() {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("FAIL: {e}");
-                process::exit(2);
-            }
-        };
-        if breaker.as_ref().is_some_and(|c| c.nic) && nic_firmware.is_none() {
-            eprintln!(
-                "FAIL: {} needs {} <image> (and --no-comm-layer)",
-                gaudium::circuit_breaker::NIC_FLAG,
-                gaudium::nic::start::FLAG
-            );
-            process::exit(2);
         }
         match nic_options.finish() {
             Ok(mut o) => {
@@ -460,16 +446,12 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                     );
                     process::exit(2);
                 }
-                o.watchdog = breaker.as_ref().is_some_and(|c| c.nic);
                 gaudium::nic::options::configure(o)
             }
             Err(e) => {
                 eprintln!("FAIL: {e}");
                 process::exit(2);
             }
-        }
-        if let Some(cfg) = breaker {
-            gaudium::circuit_breaker::configure(cfg);
         }
         check_tap_files();
         if let Some(image) = nic_firmware {

@@ -420,7 +420,7 @@ enum Event {
     /// The block the next pass verifies, for a request that shows its drafts.
     Verifying(Vec<i32>),
     /// `Mode::Auto` prompt-boundary verdict resolved (`armed`).
-    SteerVerdict(bool),
+    SteerVerdict(direct_steer::AutoVerdict),
 }
 
 struct Request {
@@ -567,15 +567,15 @@ impl Request {
                 self.steer_dose.as_deref(),
             )
             .map_err(|e| format!("Muse Glimmer auto steering probe: {e}"))?;
-            if let Some((armed, mark)) = verdict {
+            if let Some((verdict, mark)) = verdict {
                 let armed_dose = resident.steer_current_dose();
                 match resolve_auto_probe_next(
-                    armed,
+                    verdict.armed,
                     mark,
                     armed_dose,
                     self.steer_dose.as_deref(),
-                    |a| {
-                        let _ = self.reply.send(Ok(Event::SteerVerdict(a)));
+                    |_| {
+                        let _ = self.reply.send(Ok(Event::SteerVerdict(verdict)));
                     },
                 ) {
                     AutoProbeNext::KeepRan => return Ok(ran),
@@ -688,7 +688,7 @@ pub(super) trait Host {
         false
     }
     /// Reports a `Mode::Auto` prompt-boundary verdict back to the caller/parent.
-    fn steer_verdict(&mut self, _armed: bool) {}
+    fn steer_verdict(&mut self, _verdict: direct_steer::AutoVerdict) {}
 }
 
 pub(super) fn image_spec(cfg: &EngineConfig, spec: &ModelSpec) -> Option<VisionSpec> {
@@ -1925,10 +1925,11 @@ pub(super) fn load_owner(
     crate::signals::register_direct()?;
     let (tx, rx) = mpsc::sync_channel(0);
     let (init, started) = mpsc::sync_channel(1);
-    let owner = thread::Builder::new()
-        .name("mg-direct".into())
-        .spawn(move || owner_loop(load, init, rx))
-        .map_err(|e| e.to_string())?;
+    let owner = crate::threads::spawn_os(
+        thread::Builder::new().name("mg-direct".into()),
+        move || owner_loop(load, init, rx),
+    )
+    .map_err(|e| e.to_string())?;
     let Ok((ledger, tapped)) = started.recv() else {
         drop(tx);
         return Err(match owner.join() {
@@ -2036,7 +2037,7 @@ fn pump(
             Ok(Ok(Event::Tapped(rows))) => host.tapped(rows),
             Ok(Ok(Event::Launch(l))) if host_err.is_none() => host.launch(l),
             Ok(Ok(Event::Verifying(block))) if host_err.is_none() => host.verifying(&block),
-            Ok(Ok(Event::SteerVerdict(armed))) => host.steer_verdict(armed),
+            Ok(Ok(Event::SteerVerdict(verdict))) => host.steer_verdict(verdict),
             Ok(Ok(Event::Launch(_) | Event::Verifying(_))) => {}
             Ok(Ok(Event::Pick(row, pos, tx))) => {
                 // A refused pick (a grammar with no way on, a lost link) fails
@@ -2078,13 +2079,17 @@ struct TapHost<'a> {
     on_token: &'a mut dyn FnMut(i32),
     /// The request's picker, for a request that reads its rows.
     picker: Option<(&'a GenParams, crate::engine::direct_batch_pick::Control)>,
+    steer_ctx: Option<Arc<crate::steer::Steering>>,
     steer_req: Option<&'a crate::steer::Request>,
+    steer_insight: Option<&'a InsightTap>,
 }
 
 impl Host for TapHost<'_> {
-    fn steer_verdict(&mut self, armed: bool) {
-        if let Some(req) = self.steer_req {
-            req.set_verdict(armed);
+    fn steer_verdict(&mut self, verdict: direct_steer::AutoVerdict) {
+        if let Some(st) = &self.steer_ctx {
+            direct_steer::record_prompt_verdict(st, self.steer_req, self.steer_insight, verdict);
+        } else if let Some(req) = self.steer_req {
+            req.set_verdict(verdict.armed);
         }
     }
     fn token(&mut self, id: i32) {
@@ -2179,15 +2184,10 @@ impl Engine {
             self.max_ctx,
         )
         .map_err(|e| format!("Direct Muse Glimmer sequence budget: {e:?}"))?;
-        if p.insight.is_some() && !self.tapped {
-            if self.steer.is_some() {
-                if let Some(tap) = &p.insight {
-                    tap.no_readout(direct_steer::NO_READOUT_REASON);
-                }
-            } else {
-                return Err("this Muse Glimmer Direct engine loaded no taps".into());
-            }
+        if p.insight.is_some() && !self.tapped && self.steer.is_none() {
+            return Err("this Muse Glimmer Direct engine loaded no taps".into());
         }
+        let mut steer_start_resolved = None;
         let (steer_dose, steer_snap, steer_auto) = match steer_dose {
             Some(cell) if self.steer_plan.is_some() => {
                 let dose = f32::from_bits(cell.load(Ordering::Acquire) as u32);
@@ -2196,27 +2196,34 @@ impl Engine {
             }
             Some(_) => (None, direct_steer::InitialDose { dose: 0.0, mark: None }, None),
             None => match &self.steer {
-                Some(st) => match direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?.start {
-                    direct_steer::SteerStart::Fixed(d) => {
-                        let cell = Arc::new(AtomicU64::new(u64::from(d.to_bits())));
-                        let mark = self.steer_plan.as_ref().and_then(|p| direct_steer::fixed_dose_mark(p, d));
-                        (Some(cell), direct_steer::InitialDose { dose: d, mark }, None)
+                Some(st) => {
+                    let res = direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?;
+                    steer_start_resolved = Some(res);
+                    match res.start {
+                        direct_steer::SteerStart::Fixed(d) => {
+                            let cell = Arc::new(AtomicU64::new(u64::from(d.to_bits())));
+                            let mark = self.steer_plan.as_ref().and_then(|p| direct_steer::fixed_dose_mark(p, d));
+                            (Some(cell), direct_steer::InitialDose { dose: d, mark }, None)
+                        }
+                        direct_steer::SteerStart::Auto { reading, verdict_row } => {
+                            let cell = Arc::new(AtomicU64::new(u64::from(0.0f32.to_bits())));
+                            (
+                                Some(cell),
+                                direct_steer::InitialDose { dose: 0.0, mark: None },
+                                Some((reading, verdict_row)),
+                            )
+                        }
                     }
-                    direct_steer::SteerStart::Auto { reading, verdict_row } => {
-                        let cell = Arc::new(AtomicU64::new(u64::from(0.0f32.to_bits())));
-                        (
-                            Some(cell),
-                            direct_steer::InitialDose { dose: 0.0, mark: None },
-                            Some((reading, verdict_row)),
-                        )
-                    }
-                },
+                }
                 None if p.steer.is_some() => {
                     return Err("gaudium_steer: this Muse Glimmer Direct engine was started without --steer".into());
                 }
                 None => (None, direct_steer::InitialDose { dose: 0.0, mark: None }, None),
             },
         };
+        if !self.tapped && self.steer.is_some() {
+            direct_steer::note_untapped_insight(p.insight.as_ref(), steer_start_resolved);
+        }
         let route = fusion::route(self.mode, p.non_speculative, p.force_tokens.is_some(), pace);
         fusion::check_width(route, p.spec_k, p.force_draft_k)?;
         let stop = Arc::new(AtomicBool::new(host.cancelled()));
@@ -2321,7 +2328,9 @@ impl GenEngine for Engine {
                 .then(|| crate::engine::direct_batch_pick::Control::new(p, prompt.len()))
                 .flatten()
                 .map(|c| (p, c)),
+            steer_ctx: self.steer.clone(),
             steer_req: p.steer.as_ref(),
+            steer_insight: p.insight.as_ref(),
         };
         let mut report = self.generate_with(prompt, p, pace, None, None, &mut host)?;
         if let Some((_, control)) = host.picker {
@@ -3099,7 +3108,9 @@ mod tests {
             cancel: None,
             on_token: &mut on_token,
             picker: Some((&p, crate::engine::direct_batch_pick::Control::new(&p, 9).unwrap())),
+            steer_ctx: None,
             steer_req: None,
+            steer_insight: None,
         };
         let ended = pump(&events, &stop, false, &mut host);
         owner.join().unwrap();
@@ -3133,7 +3144,9 @@ mod tests {
             cancel: None,
             on_token: &mut on_token,
             picker: Some((&p, crate::engine::direct_batch_pick::Control::new(&p, 9).unwrap())),
+            steer_ctx: None,
             steer_req: None,
+            steer_insight: None,
         };
         assert!(matches!(pump(&events, &AtomicBool::new(false), false, &mut host), Pumped::Done(_)));
         owner.join().unwrap();

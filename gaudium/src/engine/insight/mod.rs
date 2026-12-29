@@ -757,51 +757,6 @@ pub fn first_media(ids: &[i32], img: i32, vid: i32) -> u64 {
     ids.iter().position(|&t| t == img || t == vid).map_or(u64::MAX, |p| p as u64)
 }
 
-/// The tapped tensors of a path whose step tensors carry name prefixes (a batched step's slots):
-/// every `prefix + tensor` that `acts` holds, in the order of `tensors`, then of `prefixes`.
-pub fn path_tensors(tensors: &[String], prefixes: &[String], acts: &BTreeMap<String, u64>) -> Vec<String> {
-    let mut out = Vec::new();
-    for t in tensors {
-        for p in prefixes {
-            let name = format!("{p}{t}");
-            if acts.contains_key(&name) && !out.contains(&name) {
-                out.push(name);
-            }
-        }
-    }
-    out
-}
-
-/// The names an engine whose tapped tensors are compiler intermediates exposes in its step
-/// graphs (`GraphBuilder::expose`): every tapped tensor, and each with the name prefix of a slot
-/// of a batched step (`slot_prefixes`). A graph exposes the ones it has.
-pub fn exposed_names(tensors: &[String], slot_prefixes: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = tensors.to_vec();
-    for p in slot_prefixes {
-        out.extend(tensors.iter().map(|t| format!("{p}{t}")));
-    }
-    out
-}
-
-/// [`Taps::launch`] of a load's taps; without taps, the tensors' own buffers (slot 0) in the
-/// first pair, nothing counted. (An engine that picks a prepared tap launch by `slot` must find
-/// the untapped launch there: no other slot is prepared without taps.)
-pub fn launch_of(t: Option<&mut Taps>, ahead: bool, parity: usize) -> Launch {
-    match t {
-        Some(t) => t.launch(ahead, parity),
-        None => Launch { n: 0, slot: 0, second: false, ahead },
-    }
-}
-
-/// [`Taps::launch_turn`] of a load's taps; without taps, the tensors' own buffers, nothing
-/// counted.
-pub fn launch_turn_of(t: Option<&mut Taps>, ahead: bool) -> Launch {
-    match t {
-        Some(t) => t.launch_turn(ahead),
-        None => Launch { n: 0, slot: 0, second: false, ahead },
-    }
-}
-
 /// Binds the tapped tensors in the pool of a launch of step parity `parity`, in the first or the
 /// second pair of four launches (`second`; always the first where nothing is launched ahead):
 /// buffer `nc_tap_slot` of each.
@@ -931,52 +886,6 @@ pub fn watchdog_rows(row0: u64, width: u64, rows: &[u32]) -> Vec<u64> {
 /// The rows `0..n` (a chain's accepted rows, each at its own position).
 pub fn first_rows(n: usize) -> Vec<u32> {
     (0..n as u32).collect()
-}
-
-/// Of a step's accepted rows (`rows[i]` = the row of the token at position `cursor + i`), how
-/// many hold final keys once the step is collected (`it_final_rows`): the ones up to the first
-/// row that does not lie at its own position (a tree slot, which the next step moves).
-pub fn final_rows(rows: &[u32]) -> u64 {
-    let in_place = rows.iter().enumerate().take_while(|&(i, &r)| r as usize == i).count() as u64;
-    v::it_final_rows(rows.len() as u64, in_place)
-}
-
-/// What a chain step (a verify of drafts, or a single row) gave one lane, for a report: the step
-/// read `tok` at `cursor` and emitted `em` (its accepted drafts, then the bonus token; a negative
-/// value ends the list), of which the loop handed the first `handed` to the client. Its reported
-/// rows are its first `n`, one per token handed over: row 0 read `tok`, row `i` the draft the step
-/// accepted as its token `i - 1`. A token the client never receives (past the request's budget,
-/// after its end-of-text token, or one the circuit breaker stopped at) gives no readout: `handed`
-/// is the loop's own count of the tokens it handed over, so the cut is the hand-out's, not a
-/// second rule.
-pub fn chain_out(cursor: u64, tok: i32, em: &[i32], handed: usize) -> SlotOut {
-    let n = em.iter().take(handed).take_while(|&&t| t >= 0).count();
-    let toks_out = em[..n].to_vec();
-    let mut toks_in = vec![tok];
-    toks_in.extend_from_slice(&toks_out[..n.saturating_sub(1)]);
-    let rows = first_rows(n);
-    let valid = cursor + final_rows(&rows);
-    SlotOut { rows, cursor, valid, toks_in, toks_out }
-}
-
-/// What a lane had before the loop handed a chain step's tokens over: the context position of
-/// the step's first row, the token that row read, and how many tokens the request had handed over
-/// (`had`). A batched loop takes it before its lanes take a launch's tokens and reports the step
-/// after ([`Handing::out`]), so a lane's readouts are those of the tokens it handed over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Handing {
-    pub cursor: u64,
-    pub tok: i32,
-    pub had: usize,
-}
-
-impl Handing {
-    /// What the step that emitted `em` gave the lane, now that its request has handed `now`
-    /// tokens over in all ([`chain_out`]); `None` when the step handed none over.
-    pub fn out(&self, now: usize, em: &[i32]) -> Option<SlotOut> {
-        let handed = now.saturating_sub(self.had);
-        (handed > 0).then(|| chain_out(self.cursor, self.tok, em, handed))
-    }
 }
 
 struct Tap {
@@ -1215,19 +1124,6 @@ impl Taps {
         })
     }
 
-    /// Registers the buffers of another path's step tensors (a verify step's, a batched step's):
-    /// every tapped tensor `prefix + name` that `addr` has with its further buffers.
-    pub fn add_path(&mut self, path: Path, addr: &BTreeMap<String, u64>, prefixes: &[String]) {
-        for t in &self.taps {
-            for p in prefixes {
-                let name = format!("{p}{}", t.name);
-                if let Some(s) = slots(addr, &name) {
-                    self.addrs.insert((path, name), s);
-                }
-            }
-        }
-    }
-
     fn addr(&self, path: Path, name: &str, slot: u64) -> Option<u64> {
         self.addrs.get(&(path, name.to_string())).and_then(|a| a.get(slot as usize).copied())
     }
@@ -1244,30 +1140,12 @@ impl Taps {
         Launch { n, slot: v::nc_tap_slot(parity == 1, second), second, ahead }
     }
 
-    /// Counts a batched launch, before it is submitted: its lanes have state parities of their
-    /// own, so the launch's turn picks the buffer it writes (`it_turn_slot`).
-    pub fn launch_turn(&mut self, ahead: bool) -> Launch {
-        self.switch_kind(true, ahead);
-        let t = self.turn;
-        self.turn = v::nc_turn_next(t);
-        let n = self.launched.fetch_add(1, Ordering::AcqRel);
-        Launch { n, slot: v::it_turn_slot(ahead, t), second: v::nc_launch_second(ahead, t), ahead }
-    }
-
     /// A launch of `turn` / `ahead` (`it_same_kind`): after a launch of another kind, which wrote
     /// the buffers in another order, nothing outstanding counts (`it_kind_gap`).
     fn switch_kind(&mut self, turn: bool, ahead: bool) {
         if let Some((was_turn, was_ahead)) = self.last_kind.replace((turn, ahead)) {
             self.launched.fetch_add(v::it_kind_gap(was_turn, was_ahead, turn, ahead), Ordering::AcqRel);
         }
-    }
-
-    /// A launch that writes tapped tensors without being reported (a one-row prompt, a drafter's
-    /// pass over the trunk's buffers): whatever a reader holds of earlier launches no longer
-    /// counts.
-    pub fn stray(&mut self) {
-        self.launched.fetch_add(tap_slots(), Ordering::AcqRel);
-        self.last_kind = None;
     }
 
     /// The positions the rows of `lane`'s next request have (`engine/rope.rs`), said before
@@ -1340,31 +1218,6 @@ impl Taps {
     pub fn steer_applied(&mut self, lane: usize, dose: f32) {
         if let Some(st) = self.lanes.get_mut(lane) {
             st.steer_applied = Some(dose);
-        }
-    }
-
-    /// Steering: the request of `lane` shows its readings (it has a tap).
-    pub fn steer_reads(&self, lane: usize) -> bool {
-        self.steer.is_some() && self.lanes.get(lane).is_some_and(|st| st.tap.is_some())
-    }
-
-    /// Steering: the prompt boundary of `lane`'s request (`nic::steer::Steerer::prompt`): row
-    /// `row` of the trigger layer's rows at `addr`, before the projection, with the patch's
-    /// prompt reading `reading` (`None`: the trigger layer's own).
-    pub fn steer_prompt(&self, lane: usize, addr: u64, row: u32, reading: Option<usize>) -> Option<nic_steer::PromptRead> {
-        let s = self.steer.as_ref()?;
-        let st = self.lanes.get(lane)?;
-        s.prompt(lane, st.tap.clone(), addr, self.model.hidden_stride, row, reading, st.steer_applied.unwrap_or(0.0))
-    }
-
-    /// The prefill of `lane` starts again from the prompt's first row (steering armed at the
-    /// boundary of a prompt of several tiles): the radar's summaries of the lane are of key rows
-    /// that are written anew.
-    pub fn prefill_restart(&self, lane: usize) {
-        if let (Some(r), Some(st)) = (&self.radar, self.lanes.get(lane)) {
-            if st.tap.is_some() {
-                r.begin(lane, 0, 0);
-            }
         }
     }
 

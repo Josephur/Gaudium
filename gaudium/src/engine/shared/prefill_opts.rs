@@ -1,7 +1,5 @@
 //! The levers of the prompt tiles (`--prefill k=v,..` or `GAUDIUM_PREFILL`).
 
-use crate::engine::shared::config::Qwen3Config;
-use crate::engine::shared::kv::TILE_MAX;
 
 /// Widest prefill tile `--prefill tile=N` accepts across all Qwen engines (Qwen4 up to 2048).
 pub const PREFILL_OPT_TILE_MAX: u64 = 2048;
@@ -140,26 +138,6 @@ impl PrefillOpts {
                     ))
                 }
             }
-        }
-        Ok(o)
-    }
-
-    /// The options of a load: `Qwen3Config::prefill`, else `GAUDIUM_PREFILL`, else the defaults.
-    pub fn from_config(cfg: &Qwen3Config) -> Result<Self, String> {
-        let mut o = match &cfg.prefill {
-            Some(s) => Self::parse(s)?,
-            None => match std::env::var("GAUDIUM_PREFILL") {
-                Ok(s) => Self::parse(&s).map_err(|e| format!("GAUDIUM_PREFILL: {e}"))?,
-                Err(_) => Self::default(),
-            },
-        };
-        // an explicit narrower `Qwen3Config::prefill_tile` still caps the tile, and Qwen3 never
-        // exceeds its own `TILE_MAX`
-        if o.tile > TILE_MAX {
-            o.tile = TILE_MAX;
-        }
-        if cfg.prefill_tile < TILE_MAX && (o.tile == 0 || o.tile > cfg.prefill_tile) {
-            o.tile = cfg.prefill_tile.max(1);
         }
         Ok(o)
     }

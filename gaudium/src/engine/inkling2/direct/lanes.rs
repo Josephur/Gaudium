@@ -532,10 +532,14 @@ impl LaneEngine for Engine {
         self.steer.as_ref().and_then(|st| st.auto_probe_row(lane))
     }
 
-    fn resolve_auto_verdict(&mut self, lane: usize, from_tile: Option<(usize, usize)>) -> Result<bool> {
+    fn resolve_auto_verdict(
+        &mut self,
+        lane: usize,
+        from_tile: Option<(usize, usize)>,
+    ) -> Result<Option<direct_steer::AutoVerdict>> {
         self.check_steer_fault()?;
         let Some((reading, vrow)) = self.steer.as_mut().and_then(|st| st.take_auto_probe(lane)) else {
-            return Ok(false);
+            return Ok(None);
         };
         let rel_row = match from_tile {
             Some((base, end)) if base <= vrow && vrow < end => vrow - base,
@@ -548,10 +552,8 @@ impl LaneEngine for Engine {
             if let Some(st) = &mut self.steer {
                 st.set_started(lane, clean, mark);
             }
-            Ok(true)
-        } else {
-            Ok(false)
         }
+        Ok(Some(verdict))
     }
 
     fn lanes_cleared(&mut self) {

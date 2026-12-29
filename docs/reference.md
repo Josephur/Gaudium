@@ -408,11 +408,10 @@ Usage:
   gaudium --q4-direct-hc <capture> <model> <kernels> <H6>
                                             Replay BF16 hyper-connections with a private
                                             H6 table under a separate stock SCAL lease.
-  GAUDIUM_Q4_CAPTURE_HOT                   Private BF16 rows, KV and FP32 attention data
-                                            for --q4-direct-hot or --q4-direct-hc.
-  GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16
-                                            --generate run with Wave MME and no draft.
-                                            Contains weights and prompt-derived data.
+  GAUDIUM_Q4_CAPTURE_HOT, GAUDIUM_Q4_CAPTURE_W12
+                                            Retired: a start that has one says so and goes
+                                            on. No build records a <capture> of the Qwen4
+                                            replays above any more. They read existing files.
   gaudium --probe-copy [GiB]                Measure copies between the card and host memory
                                             (both directions, through the pinned transfer ring
                                             the host-RAM prefix cache uses; opens the card;
@@ -745,38 +744,13 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         prompt_logits writes <dir>/logits-<n>.bf16 for each request
                         with logprobs: the BF16 logits row of its first token.
                         tools/steer/dimmer.py reads both
-  --circuit-breaker     Opt-in watchdog (default: off). Ends a request whose logits hold a
-                        NaN or an infinity, or whose reply has fallen into a repetition
-                        loop, with an error ("circuit breaker: ..."). Without nudges it
-                        only watches: tokens and every decode loop stay as they are. The
-                        loop detector runs on the host on every reply token; the logits
-                        the host reads (sampled on the host, penalised) are checked
-                        before their token is taken. Qwen3, Qwen4-MoE, Gemma 4 and
-                        Inkling 2 engines, one request at a time and in lanes; other
-                        engines say at load that they are not watched
-                        (docs/circuit-breaker.md)
-  --circuit-breaker-nic Also scan the hidden state the head reads (the last layer's
-                        output) of every decode step for NaNs and infinities on NIC core
-                        ARC 68 (needs --nic-firmware; same loads as --mind-reader). The
-                        decode loop never waits for the core: a trip ends the request at
-                        the next token
-  --circuit-breaker-repeat <N>
-                        Periods a repetition loop repeats before it trips (default: 8;
-                        0 turns loop detection off; at most 1024)
-  --circuit-breaker-span <N>
-                        Tokens a repetition loop spans at least before it trips
-                        (default: 128; at most 1048576)
-  --circuit-breaker-nudges <N>
-                        Nudges a loop gets before the request ends (default: 0). A nudge
-                        samples the following steps hotter (temperature +0.25 per nudge,
-                        at most 2; a penalised request also gets +0.15 repetition
-                        penalty). Changes tokens. With nudges, requests decode in the
-                        plain loop (no pipelined greedy loop, no speculative decoding),
-                        which the start log says; with the on-card sampler, and in a
-                        lane (--parallel above 1), a nudge cannot change the sampling
-                        and only delays the end
-  --circuit-breaker-snapshot <file>
-                        Append one JSON line per trip or nudge to <file>
+  --circuit-breaker     Not available, a start with it is refused: no Direct engine lets it
+                        watch a request for NaNs and repetition loops yet
+                        (docs/circuit-breaker.md). A server ends a reply that repeats
+                        itself without it (--loop-guard)
+  --circuit-breaker-nic, --circuit-breaker-repeat <N>, --circuit-breaker-span <N>,
+  --circuit-breaker-nudges <N>, --circuit-breaker-snapshot <file>
+                        Its settings, refused with it
   --prefix-park-gb <GiB|id=GiB>
                         Prefix parking, opt-in (default: off). An engine with one lane,
                         and several lanes of a Direct engine, keep up to <GiB> of
@@ -1579,9 +1553,9 @@ Live status environment variables:
                         It names the card as well where GAUDIUM_CARD_CONTROL does not
 
 Engine environment variables:
-  GAUDIUM_SPEC_DEFER    1: collect each dense Qwen speculative step before submitting the next
-  GAUDIUM_REQUEST_RESET Device state zeroed before each request: auto (default), dirty
-                        or full (see --request-reset under Generate options)
+  GAUDIUM_SPEC_DEFER, GAUDIUM_REQUEST_RESET  Retired: a start that has one says so and
+                        goes on. A Direct engine orders its steps and clears the state
+                        of a request by itself
   GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:
                         weight bytes that are not in the page cache are read directly)
   GAUDIUM_LOAD_THREADS  Direct load thread count when --load-threads is absent
@@ -1594,10 +1568,8 @@ Engine environment variables:
                         figures, again at every further deadline (default: 60). Report
                         only: the engine goes on waiting. A pinned region of 1 GiB or
                         more, or with a slow piece, gets one [pin] line with its times
-  GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Test hook: <n> plants a NaN in decode step n of
-                        every request (0 = the first) where --circuit-breaker reads it
-                        (the host-read logits row; with --circuit-breaker-nic the row
-                        the NIC core scans, which nothing reads after its step)
+  GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Test hook of --circuit-breaker: no effect while that
+                        is refused
   GAUDIUM_PREFILL_LOGITS_DUMP  Retired: a start that has it says so and goes on. Use
                         --tap-capture <dir> --tap-capture-tensors prompt_logits
   GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a
@@ -1765,18 +1737,10 @@ fingerprints it touches):
                         restored); GAUDIUM_GC_ONLY limits them to recipes whose name
                         starts with one of its `|`-separated prefixes; GAUDIUM_GC_TRACE
                         prints each setting's previous value
-  GAUDIUM_HALFPROBE_GC  Sets of such settings (sets separated by `;`) that --prefill
-                        halfprobe=N times on the tile layers, each against the default
-  GAUDIUM_HALFPROBE_SEQS_LIN / GAUDIUM_HALFPROBE_SEQS_ATTN
-                        `name=order[;name=order..]`: node orders of the two-body
-                        (DeltaNet / attention first half + second half) recipes for
-                        halfprobe to time. An order is `B:node` runs (body F or G up to
-                        and including the node, `*` = the rest) and `B=node` single
-                        nodes, `,`-separated; a leading `~` orders only the named nodes
-  GAUDIUM_HALFPROBE_NCH KV chunks the probe's attention recipes read (default 1; the
-                        prompt must have filled them)
-  GAUDIUM_HALFPROBE_CHUNK  1 = halfprobe also times the DeltaNet chunk GEMMs alone with
-                        f32 and with BF16 operands
+  GAUDIUM_HALFPROBE_CHUNK, GAUDIUM_HALFPROBE_GC, GAUDIUM_HALFPROBE_NCH,
+  GAUDIUM_HALFPROBE_SEQS_ATTN, GAUDIUM_HALFPROBE_SEQS_LIN  Retired: a start that has
+                        one says so and goes on. tools/rapid times the parts of a
+                        Direct prompt tile
 Qwen prefill environment variables:
   GAUDIUM_PREFILL       Prefill levers `k=v,..` when --prefill is not given (see --prefill
                         under Generate options). Changes the compiled tile recipes; with
@@ -2627,9 +2591,7 @@ Generate options:
                         Repeatable. Recipes compile fresh (recipe cache off); a profiled
                         run is not a timing result. Inkling 2 traces its single-lane
                         prefill launches only (pA-B; one launch per application)
-  --prefill-warm <N>    Load the prefill recipes of prompt-tail lengths 1..N with the
-                        engine (compiling them on a recipe-cache miss) instead of inside
-                        the first request of each prompt length (default: 0 = first use)
+  --prefill-warm <N>    Retired. A Direct engine compiles no prefill recipes
   --no-eos              Do not stop early on EOS token
   --image <file>        Image input: JPEG, PNG, GIF (first frame), WebP, BMP or binary
                         PPM, decoded as the server decodes a request's image;
@@ -2997,10 +2959,8 @@ Generate options:
                         into HBM slots when a step routes to them; auto (default) =
                         the first of hot, packed-slots and slots that the cap and
                         the checkpoint allow
-  --request-reset <m>   Device state zeroed before each request: auto (default: the
-                        DeltaNet start state; KV rows past the cursor are masked),
-                        dirty (also the KV rows earlier requests wrote) or full
-                        (or GAUDIUM_REQUEST_RESET; same output in every mode)
+  --request-reset <m>   Retired. A Direct engine clears the state a request starts from
+                        by itself
   --prefix-cache <N>    Prefix reuse between the requests of one run (default: 0 = off,
                         every request prefills its whole prompt): keep the recurrent
                         state at N positions of the previous prompt (see --prefix-cache

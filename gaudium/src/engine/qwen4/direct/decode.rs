@@ -411,7 +411,7 @@ pub(super) fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnos
     if bf16 {
         return Ok(Default::default());
     }
-    let act = super::super::resolve_q4_formats(cfg, spec, true)?;
+    let act = super::super::resolve_q4_formats(cfg, spec)?;
     if spec.fp8_weights && act.is_empty() {
         return Err("Direct Qwen4 FP8 weights need the activation scale table".into());
     }
@@ -774,9 +774,9 @@ pub(in crate::engine) fn load_with_transport(
         calib: calib.clone(),
     };
     let config = spec.clone();
-    let worker = thread::Builder::new()
-        .name("q4-direct".to_owned())
-        .spawn(move || {
+    let worker = crate::threads::spawn_os(
+        thread::Builder::new().name("q4-direct".to_owned()),
+        move || {
             match draft {
                 Some(df) => speculative::run(config, load, df, tx, rx,
                     #[cfg(feature = "rapid-family")]
@@ -785,8 +785,9 @@ pub(in crate::engine) fn load_with_transport(
                 None => run(config, load, tx, rx),
             }
             .map_err(|e| e.to_string())
-        })
-        .map_err(|e| e.to_string())?;
+        },
+    )
+    .map_err(|e| e.to_string())?;
     let Ok((ledger, profile)) = started.recv() else {
         return Err(worker
             .join()
@@ -1179,6 +1180,13 @@ impl super::Options {
             .map_err(|e| e.to_string())
     }
 
+    /// The plan of [`Self::serving_plan`] with no kept position, and its bytes.
+    pub(in crate::engine::qwen4) fn plan_report(self, spec: &ModelSpec) -> std::result::Result<(crate::engine::mem_report::MemReport, u64), String> {
+        let report = self.serving_plan(spec, 0, None).map_err(|e| e.to_string())?;
+        let total = plan_total(&report).map_err(|e| e.to_string())?;
+        Ok((report, total))
+    }
+
     fn decode_plan(self, spec: &ModelSpec) -> Reply<DecodePlan> {
         Ok(if self.schedule == Schedule::Token {
             DecodePlan::token(spec)?
@@ -1286,6 +1294,17 @@ pub(super) fn check_before_open(config: DagConfig) -> std::result::Result<(), St
 }
 
 impl Reader {
+    /// Checks the images [`Self::open`] asks for, without a card. The SDK takes no folder that holds a NIC
+    /// image as well.
+    // TODO(rusty-bends-overhaul): images that pass here pass the SDK's check of [`Self::open`].
+    pub(super) fn preflight(self) -> std::result::Result<(), String> {
+        match self {
+            Self::Compact => g2cf_exec::runtime::dag_compact_preflight(),
+            Self::G2r1Parallel | Self::G2r1Reports => g2cf_exec::runtime::dag_report_preflight(),
+        }
+        .map_err(|e| e.to_string())
+    }
+
     // TODO(rusty-bends-overhaul): The original opener only admits the original
     // Compact digest. Either G2R1 mode requires both report ports on this owner.
     fn open(self, config: DagConfig) -> Result<DagSession> {

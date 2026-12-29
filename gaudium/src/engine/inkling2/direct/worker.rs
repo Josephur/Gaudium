@@ -550,7 +550,7 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
                     self.steer_auto_probe = None;
                     let rel_row = vrow - before_pos;
                     let verdict = self.engine.steer_eval_auto(reading_idx, rel_row)?;
-                    steer_verdicts.push((0, verdict.armed));
+                    steer_verdicts.push((0, verdict));
                     if verdict.armed && verdict.dose != 0.0 {
                         // Armed: discard unsteered probe state and restart prompt from row 0 at
                         // verdict.dose with fixed_dose_mark BEFORE any token pick.

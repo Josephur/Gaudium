@@ -274,163 +274,27 @@ impl PleTier {
             strict: true,
         })
     }
-
-    pub(in crate::engine) fn automatic_hbm(self) -> bool {
-        self == Self::default()
-            || (self.limits[0] == Some(Limit::Auto) && self.limits[1..] != [None, None])
-    }
-
-    pub(in crate::engine) fn automatic_ram(self) -> bool {
-        self == Self::default() || self.limits[1] == Some(Limit::Auto)
-    }
-
-    /// Device capacity explicitly required even before a card is opened.
-    pub(in crate::engine) fn minimum_hbm(self, total: u64) -> u64 {
-        match self.limits[0] {
-            Some(Limit::Auto) if self.limits[1..] == [None, None] => total,
-            Some(Limit::Bytes(bytes)) => bytes.min(total),
-            Some(Limit::Percent(bp)) => (u128::from(total) * u128::from(bp) / 10000) as u64,
-            _ => 0,
-        }
-    }
-
-    /// HBM row bytes and RAM allowance (row bytes and admission metadata combined).
-    /// Checkpoint shards back every cache miss, including unfilled or rejected slots.
-    pub(in crate::engine) fn budgets(
-        self,
-        total: u64,
-        hbm_free: u64,
-        ram_free: u64,
-    ) -> Result<(u64, u64), String> {
-        let auto = self == Self::default();
-        let limits = if auto {
-            [Some(Limit::Auto); 3]
-        } else {
-            self.limits
-        };
-        let required_hbm = self.minimum_hbm(total);
-        if required_hbm > hbm_free {
-            let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
-            return Err(format!(
-                "--ple-tier needs {:.3} GiB HBM, {:.3} GiB free after model and reserves",
-                gib(required_hbm),
-                gib(hbm_free)
-            ));
-        }
-        // RAM-only requests fall back to positioned reads if the complete resident table cannot fit.
-        if limits == [None, Some(Limit::Auto), None] && total > ram_free {
-            return Ok((0, 0));
-        }
-        let mut request = [0u64; 3];
-        let mut left = total;
-        let mut pct_base = total;
-        for (i, cap) in [hbm_free, ram_free, total].into_iter().enumerate() {
-            let want = match limits[i] {
-                None => 0,
-                Some(Limit::Auto) => left,
-                Some(Limit::Bytes(b)) => b,
-                Some(Limit::Percent(bp)) => {
-                    ((u128::from(pct_base) * u128::from(bp)) / 10000) as u64
-                }
-            };
-            let take = want.min(cap).min(left);
-            request[i] = take;
-            left -= take;
-            if limits[i] == Some(Limit::Auto) {
-                // Any percentages after an `auto` tier split what remains after it auto-fits.
-                pct_base = left;
-            }
-        }
-        Ok((request[0], request[1]))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn tier_syntax_and_waterfall() {
+    fn tier_syntax() {
+        use Limit::{Auto, Bytes, Percent};
         let g = 1u64 << 30;
-        for (s, h, r) in [
-            ("auto", 20, 18),
-            ("HBM", 40, 0),
-            ("ram", 0, 40),
-            ("NVME", 0, 0),
-            ("hbm:20%,ram:50%,nvme:30%", 8, 20),
-            ("hbm:8g,ram:16GiB,nvme", 8, 16),
-            ("ram:12g,nvme", 0, 12),
-            ("hbm:auto,ram:8g,nvme", 40, 0),
-            ("hbm:50%,ram:50%", 20, 20),
-            ("ram:2048m,nvme", 0, 2),
+        for (s, limits) in [
+            ("auto", [None, None, None]),
+            ("HBM", [Some(Auto), None, None]),
+            ("ram", [None, Some(Auto), None]),
+            ("NVME", [None, None, Some(Auto)]),
+            ("hbm:20%,ram:50.25%,nvme:29.7%", [Some(Percent(2000)), Some(Percent(5025)), Some(Percent(2970))]),
+            ("hbm:8g,ram:16GiB,nvme", [Some(Bytes(8 * g)), Some(Bytes(16 * g)), Some(Auto)]),
+            ("hbm:auto,ram:80%,nvme:20%", [Some(Auto), Some(Percent(8000)), Some(Percent(2000))]),
+            (" ram:2048m , nvme ", [None, Some(Bytes(2 * g)), Some(Auto)]),
         ] {
-            let caps = if s == "auto" {
-                (20 * g, 18 * g)
-            } else {
-                (40 * g, 40 * g)
-            };
-            assert_eq!(
-                s.parse::<PleTier>()
-                    .unwrap()
-                    .budgets(40 * g, caps.0, caps.1)
-                    .unwrap(),
-                (h * g, r * g),
-                "{s}"
-            );
+            assert_eq!(s.parse::<PleTier>().unwrap().limits, limits, "{s}");
         }
-        // `hbm:auto` fills HBM first, then subsequent `%` or byte caps apply to what remains.
-        assert_eq!(
-            "hbm:auto,ram:80%,nvme:20%"
-                .parse::<PleTier>()
-                .unwrap()
-                .budgets(40 * g, 10 * g, 40 * g)
-                .unwrap(),
-            (10 * g, 24 * g)
-        );
-        assert_eq!(
-            "hbm:auto,ram:80%,nvme:20%"
-                .parse::<PleTier>()
-                .unwrap()
-                .budgets(40 * g, 40 * g, 40 * g)
-                .unwrap(),
-            (40 * g, 0)
-        );
-        assert_eq!(
-            "hbm:auto,ram:80%,nvme:20%"
-                .parse::<PleTier>()
-                .unwrap()
-                .budgets(40 * g, 0, 40 * g)
-                .unwrap(),
-            (0, 32 * g)
-        );
-        assert_eq!(
-            "hbm:auto,ram:8g,nvme"
-                .parse::<PleTier>()
-                .unwrap()
-                .budgets(40 * g, 12 * g, 40 * g)
-                .unwrap(),
-            (12 * g, 8 * g)
-        );
-        assert_eq!(
-            "hbm:auto,nvme"
-                .parse::<PleTier>()
-                .unwrap()
-                .budgets(40 * g, 12 * g, 40 * g)
-                .unwrap(),
-            (12 * g, 0)
-        );
-        assert_eq!(
-            "ram"
-                .parse::<PleTier>()
-                .unwrap()
-                .budgets(40 * g, 0, 39 * g)
-                .unwrap(),
-            (0, 0)
-        );
-        assert!("hbm"
-            .parse::<PleTier>()
-            .unwrap()
-            .budgets(40 * g, 39 * g, 0)
-            .is_err());
         for s in [
             "",
             "hbm,",

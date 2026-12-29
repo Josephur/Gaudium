@@ -425,12 +425,16 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
     let serve = ["--model", df_alias.as_str(), "--kernels", "absent", "--h6", "absent", "--q3-direct-model", "a"];
     let prompt = ["--prompt-file", "absent"];
     let (record, retired) = (["--flight-recorder", path], ["--check-placement", path]);
+    let watched = ["--circuit-breaker-nudges", "1", "--circuit-breaker"];
     for (front, mode, rest, by) in [
         // (only an alias an option names takes a server's other global options)
         (&record[..], "--serve", &serve[..], "--q3-direct-model needs an H6 file"),
         (&retired, "--serve", &serve, "--check-placement has been retired"),
         (&record, "--generate", &prompt, "FAIL: Direct requires --generate first"),
         (&retired, "--generate", &prompt, "--check-placement has been retired"),
+        // the watchdog no Direct engine feeds, with a setting of its own
+        (&watched, "--serve", &serve, "--circuit-breaker is not available"),
+        (&watched, "--generate", &prompt, "--circuit-breaker is not available"),
         (&[], "--generate", &prompt, "GENERATE FAIL: read --prompt-file absent"),
     ] {
         let args = [front, &[mode], &whole[..], rest].concat();

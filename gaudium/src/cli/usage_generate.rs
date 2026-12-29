@@ -37,9 +37,9 @@ pub(super) fn print_tail() {
          \x20                       It names the card as well where GAUDIUM_CARD_CONTROL does not\n\
          \n\
          Engine environment variables:\n\
-         \x20 GAUDIUM_SPEC_DEFER    1: collect each dense Qwen speculative step before submitting the next\n\
-         \x20 GAUDIUM_REQUEST_RESET Device state zeroed before each request: auto (default), dirty\n\
-         \x20                       or full (see --request-reset under Generate options)\n\
+         \x20 GAUDIUM_SPEC_DEFER, GAUDIUM_REQUEST_RESET  Retired: a start that has one says so and\n\
+         \x20                       goes on. A Direct engine orders its steps and clears the state\n\
+         \x20                       of a request by itself\n\
          \x20 GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:\n\
          \x20                       weight bytes that are not in the page cache are read directly)\n\
          \x20 GAUDIUM_LOAD_THREADS  Direct load thread count when --load-threads is absent\n\
@@ -52,10 +52,8 @@ pub(super) fn print_tail() {
          \x20                       figures, again at every further deadline (default: 60). Report\n\
          \x20                       only: the engine goes on waiting. A pinned region of 1 GiB or\n\
          \x20                       more, or with a slow piece, gets one [pin] line with its times\n\
-         \x20 GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Test hook: <n> plants a NaN in decode step n of\n\
-         \x20                       every request (0 = the first) where --circuit-breaker reads it\n\
-         \x20                       (the host-read logits row; with --circuit-breaker-nic the row\n\
-         \x20                       the NIC core scans, which nothing reads after its step)\n\
+         \x20 GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Test hook of --circuit-breaker: no effect while that\n\
+         \x20                       is refused\n\
          \x20 GAUDIUM_PREFILL_LOGITS_DUMP  Retired: a start that has it says so and goes on. Use\n\
          \x20                       --tap-capture <dir> --tap-capture-tensors prompt_logits\n\
          \x20 GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a\n\
@@ -223,18 +221,10 @@ pub(super) fn print_tail() {
          \x20                       restored); GAUDIUM_GC_ONLY limits them to recipes whose name\n\
          \x20                       starts with one of its `|`-separated prefixes; GAUDIUM_GC_TRACE\n\
          \x20                       prints each setting's previous value\n\
-         \x20 GAUDIUM_HALFPROBE_GC  Sets of such settings (sets separated by `;`) that --prefill\n\
-         \x20                       halfprobe=N times on the tile layers, each against the default\n\
-         \x20 GAUDIUM_HALFPROBE_SEQS_LIN / GAUDIUM_HALFPROBE_SEQS_ATTN\n\
-         \x20                       `name=order[;name=order..]`: node orders of the two-body\n\
-         \x20                       (DeltaNet / attention first half + second half) recipes for\n\
-         \x20                       halfprobe to time. An order is `B:node` runs (body F or G up to\n\
-         \x20                       and including the node, `*` = the rest) and `B=node` single\n\
-         \x20                       nodes, `,`-separated; a leading `~` orders only the named nodes\n\
-         \x20 GAUDIUM_HALFPROBE_NCH KV chunks the probe's attention recipes read (default 1; the\n\
-         \x20                       prompt must have filled them)\n\
-         \x20 GAUDIUM_HALFPROBE_CHUNK  1 = halfprobe also times the DeltaNet chunk GEMMs alone with\n\
-         \x20                       f32 and with BF16 operands\n\
+         \x20 GAUDIUM_HALFPROBE_CHUNK, GAUDIUM_HALFPROBE_GC, GAUDIUM_HALFPROBE_NCH,\n\
+         \x20 GAUDIUM_HALFPROBE_SEQS_ATTN, GAUDIUM_HALFPROBE_SEQS_LIN  Retired: a start that has\n\
+         \x20                       one says so and goes on. tools/rapid times the parts of a\n\
+         \x20                       Direct prompt tile\n\
          Qwen prefill environment variables:\n\
          \x20 GAUDIUM_PREFILL       Prefill levers `k=v,..` when --prefill is not given (see --prefill\n\
          \x20                       under Generate options). Changes the compiled tile recipes; with\n\
@@ -1085,9 +1075,7 @@ pub(super) fn print_tail() {
          \x20                       Repeatable. Recipes compile fresh (recipe cache off); a profiled\n\
          \x20                       run is not a timing result. Inkling 2 traces its single-lane\n\
          \x20                       prefill launches only (pA-B; one launch per application)\n\
-         \x20 --prefill-warm <N>    Load the prefill recipes of prompt-tail lengths 1..N with the\n\
-         \x20                       engine (compiling them on a recipe-cache miss) instead of inside\n\
-         \x20                       the first request of each prompt length (default: 0 = first use)\n\
+         \x20 --prefill-warm <N>    Retired. A Direct engine compiles no prefill recipes\n\
          \x20 --no-eos              Do not stop early on EOS token\n\
          \x20 --image <file>        Image input: JPEG, PNG, GIF (first frame), WebP, BMP or binary\n\
          \x20                       PPM, decoded as the server decodes a request's image;\n\
@@ -1455,10 +1443,8 @@ pub(super) fn print_tail() {
          \x20                       into HBM slots when a step routes to them; auto (default) =\n\
          \x20                       the first of hot, packed-slots and slots that the cap and\n\
          \x20                       the checkpoint allow\n\
-         \x20 --request-reset <m>   Device state zeroed before each request: auto (default: the\n\
-         \x20                       DeltaNet start state; KV rows past the cursor are masked),\n\
-         \x20                       dirty (also the KV rows earlier requests wrote) or full\n\
-         \x20                       (or GAUDIUM_REQUEST_RESET; same output in every mode)\n\
+         \x20 --request-reset <m>   Retired. A Direct engine clears the state a request starts from\n\
+         \x20                       by itself\n\
          \x20 --prefix-cache <N>    Prefix reuse between the requests of one run (default: 0 = off,\n\
          \x20                       every request prefills its whole prompt): keep the recurrent\n\
          \x20                       state at N positions of the previous prompt (see --prefix-cache\n\

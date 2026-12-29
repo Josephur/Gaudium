@@ -800,12 +800,12 @@ fn the_prefix_store_gives_way_to_a_models_expert_store_and_never_the_reverse() {
         c.settle();
         (a, b)
     };
-    let store = crate::engine::moe_slots::store_leave;
+    let store = |need| shared.admit_beside("the MoE expert store", need);
     // what the host has left: no entry leaves
-    assert_eq!(store(Some(&shared), 4 * MIB).unwrap().left(), 4 * MIB);
+    assert_eq!(store(4 * MIB).unwrap().left(), 4 * MIB);
     assert_eq!(shared.stats().evictions, 0);
     // more: the entry used least recently leaves for the experts, and the counters say so
-    assert_eq!(store(Some(&shared), 8 * MIB).unwrap().left(), 8 * MIB);
+    assert_eq!(store(8 * MIB).unwrap().left(), 8 * MIB);
     {
         let c = shared.inner.lock().unwrap();
         assert!(!c.contains(a) && c.contains(b));
@@ -813,7 +813,7 @@ fn the_prefix_store_gives_way_to_a_models_expert_store_and_never_the_reverse() {
     assert_eq!(shared.stats().evictions, 1);
     // more than the host has with every entry gone: the load is refused with the numbers,
     // and the entries stay
-    let e = store(Some(&shared), 21 * MIB).unwrap_err();
+    let e = store(21 * MIB).unwrap_err();
     assert!(
         e.contains("the MoE expert store needs") && e.contains("the cache could give back"),
         "{e}"

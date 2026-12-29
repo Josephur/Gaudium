@@ -484,7 +484,7 @@ pub fn install() -> Result<(), String> {
                 return Err(format!("panic guard: {}", crate::c_error::last()));
             }
             let bell = ends[0];
-            std::thread::Builder::new().name("panic-guard".into()).spawn(move || watch(bell)).map_err(|e| format!("panic guard: {e}"))?;
+            crate::threads::spawn_os(std::thread::Builder::new().name("panic-guard".into()), move || watch(bell)).map_err(|e| format!("panic guard: {e}"))?;
             while STATE.watcher_tid.load(SeqCst) == 0 {
                 std::thread::yield_now();
             }
@@ -1242,7 +1242,7 @@ impl ParkTracker {
         };
         let tracker = std::sync::Arc::clone(self);
         let handle = EntryHandle(entry);
-        match builder.spawn(move || {
+        match crate::threads::spawn_os(builder, move || {
             let handle = handle;
             let entry_ptr = handle.0;
             // SAFETY: `entry_ptr` is owned by this thread (1 ref) inside a process-lifetime `ActivePage`.
@@ -1938,7 +1938,8 @@ fn card_taken() -> bool {
 
 /// Why waiting for the program's own way out is for nothing. Only in a process that has taken no card, and takes none any
 /// more: `before_a_card` refuses behind a panic.
-// TODO(rusty-bends-overhaul): Some only where no thread of this process has a card or is about to open one.
+// TODO(rusty-bends-overhaul): Some only where no thread of this process has a card or is about to open one,
+// and for the first thread only when that thread is actually parked (`own != 0`).
 #[allow(unsafe_code)]
 fn no_way_out() -> Option<&'static str> {
     if card_taken() {
@@ -1948,7 +1949,8 @@ fn no_way_out() -> Option<&'static str> {
         return Some("a worker that has taken no card ends at once");
     }
     // SAFETY: no arguments.
-    (STATE.thread.load(SeqCst) == unsafe { getpid() }).then_some("the parked thread is the program's first, which nobody else can end in order")
+    (STATE.own.load(SeqCst) != 0 && STATE.thread.load(SeqCst) == unsafe { getpid() })
+        .then_some("the parked thread is the program's first, which nobody else can end in order")
 }
 
 /// The guard's thread. Behind the panic it takes no lock and no memory, since the parked thread may hold either.

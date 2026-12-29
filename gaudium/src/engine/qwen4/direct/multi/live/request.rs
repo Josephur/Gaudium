@@ -846,9 +846,14 @@ impl Resident<'_, '_> {
                         steer_local_verdict = Some(verdict.armed);
                         auto_probe = None;
                         if let Some(r) = remote {
-                            r.steer_verdict(verdict.armed)?;
-                        } else if let Some(req) = params.steer.as_ref() {
-                            req.set_verdict(verdict.armed);
+                            r.steer_verdict(verdict)?;
+                        } else {
+                            crate::engine::direct_steer::record_prompt_verdict(
+                                &st.plan.steering,
+                                params.steer.as_ref(),
+                                params.insight.as_ref(),
+                                verdict,
+                            );
                         }
                         // Only a served worker can receive an asynchronous live POST /gaudium/patch
                         // override; a local CLI run has no live override and must not taint its own
