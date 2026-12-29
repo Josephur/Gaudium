@@ -344,7 +344,11 @@ def main():
         if (sources, inputs) != source_snapshot(crates) or driver != driver_snapshot():
             raise SystemExit("source changed during compilation, retry the build")
         if cache:
-            cache.publish()
+            try:
+                cache.publish()
+            except OSError as error:
+                # The program is linked and its inputs are checked. Only the next build is slower.
+                print(f"warning: the crate cache was not updated: {error}", file=sys.stderr)
         info = {
             "program": args.program,
             "processor": tool["RATTLE_DEFAULT_PROCESSOR"],

@@ -1,10 +1,12 @@
 """CPU-only tests of native client inputs, compile options and SDK checks."""
 
+import fcntl
 import importlib.machinery
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -519,6 +521,70 @@ class CheckedCache(unittest.TestCase):
                 self.assertFalse(dead.exists())
                 self.assertEqual((live / "object").read_text(), "live")
         self.assertEqual(list(root.iterdir()), [])
+
+    def test_leftovers_of_any_kind_do_not_stop_a_workspace(self):
+        root = self.target / "work-v1"
+        root.mkdir(mode=0o700)
+        (root / "file").write_text("dead")
+        (root / "link").symlink_to(self.target)
+        for name, mode in [("open", 0o755), ("closed", 0)]:
+            (root / name).mkdir()
+            (root / name / "object").write_text("dead")
+            (root / name).chmod(mode)
+        with cache.workspace(self.target) as work:
+            self.assertEqual(list(root.iterdir()), [work])
+        self.assertTrue(self.target.is_dir())
+
+    def test_a_workspace_is_removed_under_the_lock_of_the_root(self):
+        root = self.target / "work-v1"
+        remove = cache.shutil.rmtree
+
+        def check(path, *args, **kwargs):
+            fd = os.open(root, os.O_DIRECTORY)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+            remove(path, *args, **kwargs)
+
+        with patch.object(cache.shutil, "rmtree", side_effect=check) as removed:
+            with cache.workspace(self.target):
+                pass
+        removed.assert_called_once()
+
+    def test_unreadable_or_misplaced_cache_folders_are_replaced(self):
+        self.build()
+        crate = self.target / "crates-v1" / "cli"
+        shutil.rmtree(crate)
+        crate.write_text("not a folder")
+        self.assertEqual(self.build(), (True, False))
+        self.assertEqual(self.build(), (True, True))
+        entry = next(crate.iterdir())
+        for folder in (entry, crate):
+            with self.subTest(folder=folder.name):
+                folder.chmod(0)
+                self.assertEqual(self.build(), (True, False))
+                self.assertEqual(self.build(), (True, True))
+        # An unreadable set that this build does not use must not stop it either.
+        self.build(final="other")
+        entry.chmod(0)
+        self.assertEqual(self.build(final="other"), (True, True))
+
+    def test_a_cache_that_cannot_be_written_does_not_discard_the_program(self):
+        report = dict(source="s", compiler="c", stdlib="l")
+        errors = io.StringIO()
+        with patch.object(identity, "inspect_toolchain", return_value=(report, self.tool)), \
+             patch.object(native, "toolchain_stamp", return_value="same"), \
+             patch.object(native, "compile_program",
+                          side_effect=lambda *args: args[3].write_bytes(b"image")), \
+             patch.object(cache.CrateCache, "publish", side_effect=OSError("disk full")), \
+             patch.dict(os.environ, {"CARGO_TARGET_DIR": str(self.target)}), \
+             patch.object(sys, "argv", ["native", "checkpoint"]), \
+             redirect_stderr(errors):
+            native.main()
+        self.assertIn("warning: the crate cache was not updated: disk full", errors.getvalue())
+        self.assertEqual((self.target / "openrattle" / "gaudium-checkpoint").read_bytes(), b"image")
 
     def test_main_bypasses_cache_and_rejects_changed_inputs(self):
         report = dict(source="s", compiler="c", stdlib="l")
