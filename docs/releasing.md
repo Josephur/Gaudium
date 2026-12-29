@@ -86,6 +86,9 @@ packaging/engine.py use DIR cargo     # the way back
 - Before anything is replaced, the tool checks both files against their digests, starts each with
   `--version`, compares the native one with its build record and compares the processor with the
   level the record names. A refusal leaves the running choice as it was.
+- `engine.json` is written before `DIR/gaudium` is, and `use DIR cargo` also works when that file is lost or
+  damaged: it takes `DIR/engine/cargo/gaudium`, which it starts with `--version`, but cannot compare the digest.
+  `status` compares the running and the staged Cargo executable with their digests.
 - The tool never falls back by itself. A native executable that fails stays the choice until someone
   runs `use DIR cargo` and starts the server again.
 - `use` replaces the file in one step. A running server keeps its own executable until it is

@@ -4,6 +4,8 @@ executables, no compiler, no card, no network."""
 import importlib.util
 import io
 import json
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,7 +21,7 @@ engine = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(engine)
 
 COMMIT = "0123456789ab"
-V3 = " ".join(sorted(engine.PROCESSOR_FLAGS["x86-64-v3"]))
+V3 = " ".join(sorted(engine.identity.PROCESSOR_FLAGS["x86-64-v3"]))
 
 
 class Building(unittest.TestCase):
@@ -32,8 +34,16 @@ class Building(unittest.TestCase):
         self.assertEqual(self.ask("command").stdout, "cargo build --release --locked --features release\n")
 
     def test_the_native_builder_is_the_driver_with_its_options(self):
-        done = self.ask("command", "--builder", "native", "--sdk", "SDK", "--no-cache")
-        self.assertEqual(done.stdout, f"{ROOT}/tools/rattle/native gaudium --sdk SDK --no-cache\n")
+        with tempfile.TemporaryDirectory(prefix="check out ") as folder:
+            root = Path(folder).resolve()
+            for name in ("packaging/engine.py", "tools/rattle/identity.py"):
+                (root / name).parent.mkdir(parents=True)
+                shutil.copy(ROOT / name, root / name)
+            for tool, driver in ((TOOL, ROOT), (root / "packaging/engine.py", root)):
+                done = subprocess.run([sys.executable, "-B", tool, "command", "--builder", "native", "--sdk", "S D",
+                                       "--no-cache"], capture_output=True, text=True, timeout=60)
+                self.assertEqual(shlex.split(done.stdout), [
+                    str(driver / "tools/rattle/native"), "gaudium", "--sdk", "S D", "--no-cache"], done.stderr)
         done = self.ask("command", "--sdk", "SDK")
         self.assertEqual(done.returncode, 1)
         self.assertIn("only the native builder", done.stderr)
@@ -54,6 +64,21 @@ class Building(unittest.TestCase):
                     else:
                         engine.build(builder, [])
                         self.assertEqual(out.getvalue(), f"/target/{folder}/gaudium\n")
+
+
+    def test_a_relative_target_folder_is_the_one_of_the_caller(self):
+        script = "import os, pathlib; t = pathlib.Path(os.environ['CARGO_TARGET_DIR']); (t / 'made').touch()"
+        with tempfile.TemporaryDirectory() as folder, open(engine.os.devnull, "w") as null, \
+             patch.dict(engine.os.environ, {"CARGO_TARGET_DIR": "target of mine"}), \
+             redirect_stdout(io.StringIO()) as out, redirect_stderr(null):
+            self.addCleanup(engine.os.chdir, engine.os.getcwd())
+            engine.os.chdir(folder)
+            Path("target of mine").mkdir()
+            for builder, name in (("cargo", "release"), ("native", "openrattle")):
+                with patch.object(engine, "build_command", return_value=[sys.executable, "-c", script]):
+                    engine.build(builder, [])
+                Path("target of mine/made").unlink()  # it is there, and not below gaudium/
+                self.assertEqual(out.getvalue().splitlines()[-1], f"{Path.cwd()}/target of mine/{name}/gaudium")
 
 
 class Staging(unittest.TestCase):
@@ -85,7 +110,7 @@ class Staging(unittest.TestCase):
 
     def record(self, path, **changes):
         path.with_name("gaudium.json").write_text(json.dumps({
-            "program": "gaudium", "link": engine.LINK, "processor": "x86-64-v3",
+            "program": "gaudium", "link": engine.identity.NATIVE_LINK, "processor": "x86-64-v3",
             "binary_sha256": engine.identity.sha256_file(path), **changes}))
 
     def run_tool(self, *args):
@@ -193,7 +218,66 @@ class Staging(unittest.TestCase):
         self.run_tool("use", self.release, "cargo")
         self.assertIn("engine: cargo", self.run_tool("status", self.release))
         self.refuse("already has a choice", "stage", self.release, "--cargo", self.cargo)
-        self.refuse("No such file", "status", self.root / "cargo")
+        self.refuse("lost or damaged", "status", self.root / "cargo")
+
+    def test_a_first_stage_that_is_killed_leaves_a_way_back(self):
+        real = engine.replace
+        targets = ("engine/cargo/gaudium", "engine/native/gaudium", "engine/native/gaudium.json", "engine.json", "gaudium")
+        for number, last in enumerate(targets):
+            with self.subTest(killed_after=last):
+                shutil.rmtree(self.release)
+                self.release.mkdir()
+                done = []
+
+                def replace(target, write):
+                    real(target, write)
+                    done.append(target.relative_to(self.release).as_posix())
+                    if len(done) == number + 1:
+                        raise KeyboardInterrupt
+
+                with patch.object(engine, "replace", replace), self.assertRaises(KeyboardInterrupt):
+                    self.stage()
+                self.assertEqual(done, list(targets[:number + 1]))
+                with self.assertRaises(engine.Refused):
+                    self.run_tool("status", self.release)
+                if (self.release / "gaudium").exists():
+                    self.assertTrue((self.release / "engine.json").exists())
+                self.run_tool("use", self.release, "cargo")
+                self.assertEqual(self.active(), self.cargo.read_bytes())
+                self.assertIn("engine: cargo", self.run_tool("status", self.release))
+
+    def test_the_way_back_works_without_a_usable_state(self):
+        state = self.release / "engine.json"
+        self.stage()
+        good = json.loads(state.read_text())
+        for damage in (None, "", "{", "[]", "null", "3", '"cargo"', "{}", '{"active": "cargo", "executables": []}',
+                       json.dumps({**good, "active": ["native"]}), json.dumps({**good, "active": "other"}),
+                       json.dumps({**good, "executables": {"native": good["executables"]["native"]}}),
+                       json.dumps({**good, "executables": {**good["executables"], "cargo": "x"}}), "\udcff"):
+            with self.subTest(damage=damage):
+                shutil.rmtree(self.release)
+                self.release.mkdir()
+                self.stage()
+                state.unlink()
+                if damage is not None:
+                    state.write_bytes(damage.encode(errors="surrogateescape"))
+                for command in (("status", self.release), ("use", self.release, "native")):
+                    self.refuse(f"engine.json is lost or damaged .*engine/cargo/gaudium to {self.release}/gaudium", *command)
+                self.run_tool("use", self.release, "cargo")
+                self.assertEqual(self.active(), self.cargo.read_bytes())
+                self.assertIn("engine: cargo", self.run_tool("status", self.release))
+        # Without a state only the executable itself can say what it is.
+        state.unlink()
+        shutil.copy(self.native, self.release / "engine/cargo/gaudium")
+        self.refuse("not a cargo build", "use", self.release, "cargo")
+
+    def test_status_finds_a_damaged_way_back(self):
+        self.stage()
+        back = self.release / "engine/cargo/gaudium"
+        back.write_bytes(back.read_bytes() + b"#")
+        self.refuse("the way back is damaged", "status", self.release)
+        back.unlink()
+        self.refuse("the way back is damaged", "status", self.release)
 
 
 if __name__ == "__main__":
