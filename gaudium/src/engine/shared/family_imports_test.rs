@@ -760,6 +760,74 @@ fn wildcard_exports_cannot_hide_a_family_dependency() {
 }
 
 #[test]
+fn external_globs_and_type_aliases_cannot_hide_runtime_or_family_types() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        mod facade {
+            pub use g2cf_exec::runtime::dag::*;
+            use crate::engine::qwen4::Shape as Family;
+            pub type Layout = Family;
+            pub(crate) type Session = g2cf_exec::runtime::dag::DagSession;
+        }
+        mod engine {
+            mod direct_prompt {
+                use crate::facade::{DagSession, Layout};
+                use crate::facade::Session;
+            }
+        }
+    "#,
+        )],
+    );
+    let bad = engine_violations(&tree, false);
+    assert_eq!(bad.len(), 3, "{bad:#?}");
+    for (line, path) in [
+        (10, "g2cf_exec::runtime::dag::DagSession"),
+        (10, "engine::qwen4::Shape"),
+        (11, "g2cf_exec::runtime::dag::DagSession"),
+    ] {
+        let expected = format!("src/lib.rs:{line} [engine::direct_prompt] -> {path}:");
+        assert!(bad.iter().any(|e| e.starts_with(&expected)), "{bad:#?}");
+    }
+}
+
+#[test]
+fn explicit_reexports_shadow_globs_only_when_enabled() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        mod bridge { pub use crate::engine::qwen4::{Shape, Rows}; }
+        mod facade {
+            pub use crate::bridge::*;
+            pub use crate::neutral::Shape;
+            #[cfg(feature = "demo")]
+            pub use crate::neutral::Rows;
+        }
+        mod engine {
+            mod direct_prompt {
+                use crate::facade::Shape;
+                #[cfg(feature = "demo")]
+                use crate::facade::Rows;
+                #[cfg(not(feature = "demo"))]
+                use crate::facade::Rows;
+            }
+        }
+    "#,
+        )],
+    );
+    assert_eq!(
+        engine_violations(&tree, false),
+        BTreeSet::from([
+            "src/lib.rs:15 [engine::direct_prompt] -> engine::qwen4::Rows: sibling family dependency".to_owned()
+        ])
+    );
+}
+
+#[test]
 fn public_glob_chains_resolve_named_re_exports() {
     let tree = fixture(
         "src/lib.rs",

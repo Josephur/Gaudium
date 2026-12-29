@@ -96,7 +96,7 @@ pub(super) struct Reference {
     scope: Scope,
     features: Features,
     pub(super) path: Module,
-    // Only import declarations introduce a name. In-place paths never qualify for a re-export exception.
+    // Type aliases and in-place paths never qualify for an import re-export exception.
     pub(super) import: Option<(String, bool)>,
 }
 
@@ -106,6 +106,7 @@ pub(super) struct Reference {
 pub(super) struct Features {
     required: BTreeMap<String, bool>,
     conflict: bool,
+    uncertain: bool,
 }
 
 impl Features {
@@ -119,10 +120,21 @@ impl Features {
     fn and(&self, other: &Self) -> Self {
         let mut result = self.clone();
         result.conflict |= other.conflict;
+        result.uncertain |= other.uncertain;
         for (name, &enabled) in &other.required {
             result.require(name.clone(), enabled);
         }
         result
+    }
+
+    /// A conditional binding shadows a glob only where it is known to exist.
+    fn implies(&self, binding: &Self) -> bool {
+        !binding.conflict
+            && !binding.uncertain
+            && binding
+                .required
+                .iter()
+                .all(|(k, v)| self.required.get(k) == Some(v))
     }
 }
 
@@ -243,7 +255,7 @@ struct InlineModule {
     directories: Vec<(PathBuf, Features)>,
 }
 
-fn function_body(signature: &[(Tok, usize)]) -> Option<usize> {
+pub(super) fn function_body(signature: &[(Tok, usize)]) -> Option<usize> {
     let mut groups = 0;
     let mut generics = 0;
     for (i, (token, _)) in signature.iter().enumerate() {
@@ -382,8 +394,8 @@ impl Tree {
                         if let [(Tok::Word(name), _), (Tok::Punct('('), _), args @ .., (Tok::Punct(')'), _)] =
                             attr
                         {
-                            if name == "cfg" {
-                                cfg_features(args, true, &mut item_features);
+                            if name == "cfg" && !cfg_features(args, true, &mut item_features) {
+                                item_features.uncertain = true;
                             }
                         }
                         paths.read_attr(attr, None);
@@ -481,10 +493,25 @@ impl Tree {
                         }
                     }
                 }
-                Tok::Word(w) if w == "use" || (w == "extern" && is(i + 1, "crate")) => {
-                    let mut end = i + if w == "use" { 1 } else { 2 };
+                Tok::Word(w)
+                    if w == "use"
+                        || (w == "extern" && is(i + 1, "crate"))
+                        || (w == "type" && punct(i + 2, '=') && scope().is_empty()) =>
+                {
+                    // A module-level `type Name = path;` forwards the path under Name.
+                    // Reuse the import walker so local aliases and re-exports compose.
+                    let mut end = i + match w.as_str() {
+                        "use" => 1,
+                        "type" => 3,
+                        _ => 2,
+                    };
                     let mut imports = Vec::new();
                     use_tree(&t, &mut end, &[], &mut imports);
+                    if w == "type" {
+                        if let (Tok::Word(name), [alias]) = (&t[i + 1].0, imports.as_mut_slice()) {
+                            alias.name.clone_from(name);
+                        }
+                    }
                     for Import { path, name } in imports {
                         if name != "_" {
                             self.imports
@@ -497,7 +524,7 @@ impl Tree {
                             scope: scope(),
                             features: features(),
                             path,
-                            import: Some((name, public)),
+                            import: (w != "type").then_some((name, public)),
                         });
                     }
                     i = end;
@@ -694,9 +721,12 @@ impl Tree {
                 None => continue,
             };
             // A glob lookup appends a name before it knows where the namespace lives.
-            // Only that namespace can be followed until it resolves to a scanned module.
-            let namespace_end = target.len() - glob_tail;
-            let glob_tail = if self.modules.contains(&target[..namespace_end]) {
+            // Follow SDK and Synapse glob members even outside the source tree.
+            // Other external globs may expose host data alongside local items.
+            let namespace = &target[..target.len() - glob_tail];
+            let glob_tail = if self.modules.contains(namespace)
+                || has_prefix(&target, &["g2cf_exec", "gaudium_card::synapse"])
+            {
                 0
             } else {
                 glob_tail
@@ -704,16 +734,21 @@ impl Tree {
             // A named alias replaces one component. A glob forwards the entire suffix
             // to the re-exported namespace, where a name or another glob can resolve it.
             for j in 0..target.len() - glob_tail {
+                let mut shadowed = false;
                 for (name, suffix, glob) in [
                     (target[j].as_str(), &target[j + 1..], false),
                     ("*", &target[j..], true),
                 ] {
+                    if glob && shadowed {
+                        break;
+                    }
                     if let Some(ids) =
                         self.imports
                             .get(&(target[..j].to_vec(), Scope::new(), name.to_owned()))
                     {
                         for &id in ids {
                             let import = &self.references[id];
+                            shadowed |= !glob && features.implies(&import.features);
                             if !glob || import.import.as_ref().is_some_and(|(_, public)| *public) {
                                 pending.push((
                                     id,

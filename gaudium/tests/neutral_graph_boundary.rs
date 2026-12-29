@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 #[path = "support/ownership_paths.rs"]
 mod ownership_paths;
 use ownership_paths::{
-    disk_tree, fixture, has_prefix, neutral_builder, segments, starts, tokens, Tok, Tree,
+    disk_tree, fixture, function_body, has_prefix, neutral_builder, segments, starts, tokens, Tok,
+    Tree,
 };
 
 fn collect_rs(path: &Path, out: &mut Vec<PathBuf>) {
@@ -35,15 +36,15 @@ const WAVE_HELPERS: [&str; 5] = [
     "mme_wave_rtr_pair",
 ];
 
-fn wave_declarations(source: &str) -> Vec<(&'static str, usize)> {
-    tokens(source)
-        .windows(2)
-        .filter_map(|pair| match pair {
+/// Count bodies with the five reserved helper names, regardless of receiver.
+fn wave_definitions(source: &str) -> Vec<(&'static str, usize)> {
+    let code = tokens(source);
+    code.windows(2)
+        .enumerate()
+        .filter_map(|(i, pair)| match pair {
             [(Tok::Word(keyword), _), (Tok::Word(name), line)] if keyword == "fn" => {
-                WAVE_HELPERS
-                    .into_iter()
-                    .find(|helper| *helper == name)
-                    .map(|helper| (helper, *line))
+                let helper = WAVE_HELPERS.into_iter().find(|helper| *helper == name)?;
+                function_body(&code[i + 2..]).map(|_| (helper, *line))
             }
             _ => None,
         })
@@ -67,8 +68,11 @@ fn wave_helpers_have_one_neutral_owner_across_workspace_sources() {
     for file in files {
         let source = std::fs::read_to_string(&file).unwrap();
         let path = file.strip_prefix(root).unwrap();
-        for (name, line) in wave_declarations(&source) {
-            owners.entry(name).or_default().push((path.to_path_buf(), line));
+        for (name, line) in wave_definitions(&source) {
+            owners
+                .entry(name)
+                .or_default()
+                .push((path.to_path_buf(), line));
         }
     }
     for name in WAVE_HELPERS {
@@ -87,11 +91,18 @@ pub use base::mme_wave_rtr_pair;
 fn build(builder: &mut GraphBuilder) { builder.mme_wave_rtr_pair(); }
 // fn mme_wave_rtr_pair() {}
 const EXAMPLE: &str = r#"fn mme_wave_rtr_pair() {}"#;
+trait Wave {
+    fn mme_wave_rtr_pair(&self);
+    fn mme_wave(&self) -> bool { true }
+}
 impl Wrapper {
     fn /* a second implementation */ r#mme_wave_rtr_pair() {}
 }
 "##;
-    assert_eq!(wave_declarations(source), vec![("mme_wave_rtr_pair", 7)]);
+    assert_eq!(
+        wave_definitions(source),
+        vec![("mme_wave", 8), ("mme_wave_rtr_pair", 11)]
+    );
 }
 
 #[test]
@@ -253,6 +264,7 @@ fn base_graph_owner_and_direct_planners_respect_compile_time_boundary() {
     // 4. Direct planners/lowerings and pure shared graph builders must import neutral `crate::graph`
     //    instead of `synapse::graph`, `synapse::ops`, or `synapse::ffi::SynDataType`.
     let direct_targets = [
+        "src/engine/gemma4/direct",
         "src/engine/inkling2/direct",
         "src/engine/qwen3/direct.rs",
         "src/engine/qwen3/direct",
@@ -300,17 +312,22 @@ fn graph_violations(tree: &Tree, files: &BTreeSet<&str>) -> BTreeSet<String> {
     let mut bad = BTreeSet::new();
     for (index, reference) in tree.references.iter().enumerate() {
         let site = &reference.site;
-        if !files.contains(site.file.as_str())
-            && !neutral_builder(&site.module)
-            && !has_prefix(
+        // Every Direct family must use the neutral builder and ops. Check the
+        // FFI types too in the graph planners and lowerings listed above.
+        let direct = matches!(&site.module[..], [root, _, kind, ..]
+            if root == "engine" && kind == "direct");
+        let check_types = files.contains(site.file.as_str())
+            || neutral_builder(&site.module)
+            || has_prefix(
                 &site.module,
                 &[
+                    "engine::gemma4::direct",
                     "engine::inkling2::direct",
                     "engine::qwen3::direct",
                     "engine::qwen4::direct",
                 ],
-            )
-        {
+            );
+        if !direct && !check_types {
             continue;
         }
         for target in tree.targets(index) {
@@ -323,17 +340,18 @@ fn graph_violations(tree: &Tree, files: &BTreeSet<&str>) -> BTreeSet<String> {
                 .import
                 .as_ref()
                 .is_some_and(|(name, _)| name == "*");
-            if has_prefix(
+            let graph_type = has_prefix(
                 path,
                 &[
-                    "synapse::graph",
-                    "synapse::ops",
                     "synapse::ffi::SynDataType",
                     "synapse::ffi::SynDeviceType",
                     "synapse::ffi::SynTensorType",
                     "synapse::ffi::SynGraphAttribute",
                 ],
-            ) || (glob && (path == ["synapse"] || path == ["synapse", "ffi"]))
+            );
+            if has_prefix(path, &["synapse::graph", "synapse::ops"])
+                || (check_types && graph_type)
+                || (glob && (path == ["synapse"] || path == ["synapse", "ffi"]))
             {
                 bad.insert(
                     site.diagnostic(&path.join("::"), "use neutral graph data and operations"),
@@ -385,5 +403,42 @@ fn graph_imports_follow_aliases_without_rejecting_neutral_data_or_execution_serv
     ] {
         let expected = format!("[{module}] -> synapse::{target}:");
         assert!(bad.iter().any(|edge| edge.contains(&expected)), "{bad:#?}");
+    }
+}
+
+#[test]
+fn direct_graph_checks_follow_external_globs_and_type_aliases() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        mod facade {
+            pub use gaudium_card::synapse::graph::*;
+            pub type Builder = gaudium_card::synapse::graph::GraphBuilder;
+            pub type Data = gaudium_base::graph::DataType;
+        }
+        mod engine {
+            mod shared { mod wave_graph { use crate::facade::GraphBuilder; } }
+            mod gemma4 { mod direct { mod runtime {
+                use crate::facade::{Builder, Data};
+                use gaudium_card::synapse::graph::GraphBuilder;
+            } } }
+            mod other { mod direct { use crate::facade::Builder; } }
+        }
+    "#,
+        )],
+    );
+    let bad = graph_violations(&tree, &BTreeSet::new());
+    assert_eq!(bad.len(), 4, "{bad:#?}");
+    for (line, module) in [
+        (8, "shared::wave_graph"),
+        (10, "gemma4::direct::runtime"),
+        (11, "gemma4::direct::runtime"),
+        (13, "other::direct"),
+    ] {
+        let expected =
+            format!("src/lib.rs:{line} [engine::{module}] -> synapse::graph::GraphBuilder:");
+        assert!(bad.iter().any(|e| e.starts_with(&expected)), "{bad:#?}");
     }
 }
