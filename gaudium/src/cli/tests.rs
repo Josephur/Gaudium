@@ -337,6 +337,40 @@ fn q4_direct_checks_the_score_parent_before_the_model_loader() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
+fn q4_direct_refuses_unwritable_score_rows_folder_before_loading() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = q4_cli_checkpoint("score-ro-parent");
+    let forced = dir.join("forced.txt");
+    std::fs::write(&forced, "7\n").unwrap();
+    let ro = dir.join("readonly");
+    std::fs::create_dir(&ro).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let scores = ro.join("rows.bin");
+
+    // Root bypasses 0555 DAC bits, so only assert when unprivileged.
+    let probe = ro.join(".probe");
+    let unwritable = std::fs::File::create_new(&probe).is_err();
+    let _ = std::fs::remove_file(&probe);
+    if unwritable {
+        let args = [
+            "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
+            "--h6", "unused-h6", "--prompt-ids", "17,19", "--precision", "bf16",
+            "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
+        ].map(str::to_owned);
+        for task in GENERATE_FORMS {
+            let error = generate_with(task, &args, |_, _, _, _, _| {
+                panic!("model loader reached with unwritable --score-rows folder");
+            }).unwrap_err();
+            assert!(error.contains("--score-rows"), "{error}");
+            assert!(!scores.exists());
+        }
+    }
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
 fn q4_direct_rejects_unscorable_settings_and_invalid_ids_before_loading() {
     let dir = q4_cli_checkpoint("score-admission");
     let forced = dir.join("forced.txt");

@@ -54,7 +54,7 @@ fn beside(table: &Path) -> io::Result<OwnFolder> {
     clear_left(dir, MEASURING);
     let own = OwnFolder::new(dir, MEASURING)?;
     // (the finished table gets its name as a link, so a place without links is told before any card time)
-    std::fs::hard_link(own.path().join(LOCK), own.path().join("link"))?;
+    crate::own_files::check_hard_links(&own.path().join(LOCK), &own.path().join("link"))?;
     Ok(own)
 }
 
