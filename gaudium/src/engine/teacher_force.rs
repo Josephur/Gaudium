@@ -12,6 +12,7 @@ use crate::engine::qwen3::Qwen3GenParams as GenParams;
 /// forks and the top-1 agreement teacher forcing reports compare the reference stream with the
 /// greedy token, which a sampled pick is not).
 // TODO(rusty-bends-overhaul): Ok iff force is None, or temperature <= 0 and every id is in 0..vocab_out.
+#[cfg(test)]
 pub fn check_forced_tokens(
     force: Option<&[i32]>,
     vocab_out: u64,

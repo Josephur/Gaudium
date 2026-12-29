@@ -34,11 +34,11 @@
 
 use super::prefix_cache::{shared_rows, ImageId, PrefixCache};
 use super::*;
-use crate::prefix_park::{Config, CopyPath};
+use crate::prefix_park::Config;
 pub use crate::synapse::device::HbmCopyStats;
 use crate::verified::{
     hc_piece_len, hc_ring_floor, hc_save_ok, pc_boundary, pc_grant_checked, pc_request_may_reuse,
-    pk_is_free, pk_kv_bytes, pk_may_plan_layout, pk_may_read, pk_must_park,
+    pk_is_free, pk_may_plan_layout, pk_may_read, pk_must_park,
     pk_park_pick, pk_piece_off, pk_piece_ok,
     pk_restore_from,
     pk_restore_pick, pk_ring_off, pk_ring_use, pk_save_first, pk_slot_better, pk_slot_bytes,
@@ -219,67 +219,6 @@ impl SlotLayout {
         Ok(self.slot_addr(i)? + pk_piece_off(run, t, p.cap_tiles, p.piece))
     }
 
-    /// The `(device, slot)` address pairs and sizes of the K/V rows of tiles `from .. to` in
-    /// slot `i`: per tile, per cache and head, the tile's rows of that head.
-    fn row_pieces(
-        &self,
-        rows: &host_tier::RowLayout,
-        i: usize,
-        from: u64,
-        to: u64,
-    ) -> Result<Vec<(u64, u64, u64)>, String> {
-        let p = &self.plan;
-        let mut out = Vec::new();
-        for t in from..to {
-            let dev = rows.tile_ranges(t)?;
-            if dev.len() as u64 != p.runs {
-                return Err(format!(
-                    "prefix park: a tile has {} device ranges, a slot {} runs",
-                    dev.len(),
-                    p.runs
-                ));
-            }
-            for (run, &(addr, len)) in dev.iter().enumerate() {
-                if len != p.piece {
-                    return Err(format!(
-                        "prefix park: tile {t} of run {run} is {len} bytes, a slot's pieces {}",
-                        p.piece
-                    ));
-                }
-                out.push((addr, self.piece_addr(i, run as u64, t)?, len));
-            }
-        }
-        Ok(out)
-    }
-
-    /// The `(device, slot)` pairs of device ranges laid one after the other from `off` in slot
-    /// `i`, which holds `room` bytes for them.
-    fn span_pieces(
-        &self,
-        i: usize,
-        dev: &[(u64, u64)],
-        off: u64,
-        room: u64,
-        what: &str,
-    ) -> Result<Vec<(u64, u64, u64)>, String> {
-        let slot = self.slot_addr(i)?;
-        let total: u64 = dev.iter().map(|&(_, n)| n).sum();
-        if total != room {
-            return Err(format!(
-                "prefix park: the {what} is {total} bytes on the device, {room} in a slot"
-            ));
-        }
-        let mut at = slot + off;
-        Ok(dev
-            .iter()
-            .map(|&(addr, n)| {
-                let p = (addr, at, n);
-                at += n;
-                p
-            })
-            .collect())
-    }
-
     /// Offset in a slot of the kept state.
     pub fn state_off(&self) -> u64 {
         pk_state_off(self.plan.runs, self.plan.cap_tiles, self.plan.piece)
@@ -320,8 +259,6 @@ pub trait ParkSite {
 pub struct ParkTier {
     layout: SlotLayout,
     entries: Vec<Entry>,
-    /// Copies are asked to go to the network DMA engines.
-    edma: bool,
     ctx_rows: u64,
     tick: u64,
     stats: ParkStats,
@@ -330,6 +267,7 @@ pub struct ParkTier {
 }
 
 /// Ranges that follow each other in both places go as one copy.
+#[cfg(test)]
 fn merge(mut pieces: Vec<(u64, u64, u64)>) -> Vec<(u64, u64, u64)> {
     pieces.sort_unstable();
     let mut merged: Vec<(u64, u64, u64)> = Vec::with_capacity(pieces.len());
@@ -347,11 +285,10 @@ pub(crate) fn images_upto(images: &[ImageId], rows: u64) -> Vec<ImageId> {
 }
 
 impl ParkTier {
-    pub fn new(base: u64, plan: ParkPlan, edma: bool, ctx_rows: u64, verbose: bool) -> Self {
+    pub fn new(base: u64, plan: ParkPlan, _edma: bool, ctx_rows: u64, verbose: bool) -> Self {
         Self {
             layout: SlotLayout { base, plan },
             entries: (0..plan.slots).map(|_| Entry::free()).collect(),
-            edma,
             ctx_rows,
             tick: 0,
             stats: ParkStats {
@@ -677,223 +614,10 @@ impl ParkTier {
     }
 }
 
-/// The device ranges of the drafter's context rings (empty: no drafter that keeps them).
-fn ring_ranges(eng: &Qwen3Engine) -> Vec<(u64, u64)> {
-    match eng.specdec.as_ref() {
-        Some(sd) if sd.context_rows() > 0 => sd.cache_regions(),
-        _ => Vec::new(),
-    }
-}
-
-/// The graph-path engine as a parking site: its rows, kept state and rings, copied with
-/// [`HpuDevice::hbm_copy`].
-struct EngineSite<'a> {
-    eng: &'a mut Qwen3Engine,
-    at: SlotLayout,
-    rows: host_tier::RowLayout,
-    edma: bool,
-}
-
-impl EngineSite<'_> {
-    fn state(&self, kept: usize) -> Result<Vec<(u64, u64)>, String> {
-        self.eng
-            .prefix_slots
-            .get(kept)
-            .map(|m| host_tier::slot_ranges(m, &self.eng.gdn_state))
-            .ok_or_else(|| format!("prefix park: kept slot {kept} has no state buffers"))
-    }
-
-    /// `(device, slot, bytes)` of what one slot holds of tiles `from .. to`, its state for the
-    /// engine's slot `kept`, and its rings when `ring`.
-    fn pieces(
-        &self,
-        slot: usize,
-        from: u64,
-        to: u64,
-        kept: Option<usize>,
-        ring: bool,
-    ) -> Result<Vec<(u64, u64, u64)>, String> {
-        let plan = self.at.plan;
-        let mut pieces = self.at.row_pieces(&self.rows, slot, from, to)?;
-        if let Some(k) = kept {
-            pieces.extend(self.at.span_pieces(slot, &self.state(k)?, self.at.state_off(), plan.state_bytes, "kept state")?);
-        }
-        if ring && plan.ring_bytes > 0 {
-            pieces.extend(self.at.span_pieces(
-                slot,
-                &ring_ranges(self.eng),
-                self.at.ring_off(),
-                plan.ring_bytes,
-                "drafter rings",
-            )?);
-        }
-        Ok(pieces)
-    }
-}
-
-impl ParkSite for EngineSite<'_> {
-    fn table(&self) -> &PrefixCache {
-        &self.eng.prefix
-    }
-
-    fn table_mut(&mut self) -> &mut PrefixCache {
-        &mut self.eng.prefix
-    }
-
-    fn row_tiles(&self) -> u64 {
-        self.rows.tiles()
-    }
-
-    fn park(&mut self, slot: usize, from: u64, to: u64, kept: usize) -> Result<HbmCopyStats, String> {
-        let merged = merge(self.pieces(slot, from, to, Some(kept), true)?);
-        self.eng.dev.hbm_copy(&merged, self.edma).map_err(|e| e.to_string())
-    }
-
-    fn unpark(
-        &mut self,
-        slot: usize,
-        from: u64,
-        to: u64,
-        kept: Option<usize>,
-        ring: bool,
-    ) -> Result<HbmCopyStats, String> {
-        // (device, slot, bytes) as laid out; the copy goes from the slot to the device
-        let pieces = self.pieces(slot, from, to, kept, ring)?;
-        let merged = merge(pieces.into_iter().map(|(d, s, n)| (s, d, n)).collect());
-        self.eng.dev.hbm_copy(&merged, self.edma).map_err(|e| e.to_string())
-    }
-
-    fn rows_replaced(&mut self, tiles: u64) {
-        if let Some(h) = self.eng.host.as_mut() {
-            h.rows_replaced(tiles);
-        }
-    }
-}
-
-/// Builds the tier of a loaded engine on the arena at `base`, and opens the network-engine
-/// transport when it was asked for. `Ok(None)` with a log line: the engine's layout is not the
-/// one the arena was planned for.
-pub(super) fn attach(
-    eng: &mut Qwen3Engine,
-    plan: ParkPlan,
-    base: u64,
-    cfg: &Config,
-) -> Result<Option<ParkTier>, String> {
-    let rows = host_tier::rows_layout(eng, &eng.kv_addr)?;
-    let state: u64 = eng
-        .prefix_slots
-        .first()
-        .map(|m| host_tier::slot_ranges(m, &eng.gdn_state).iter().map(|&(_, n)| n).sum())
-        .unwrap_or(0);
-    let ring: u64 = ring_ranges(eng).iter().map(|&(_, n)| n).sum();
-    let runs = rows.caches.len() as u64 * rows.heads;
-    let piece = hc_piece_len(rows.tile, rows.row_bytes);
-    if runs != plan.runs
-        || piece != plan.piece
-        || rows.tile != plan.tile
-        || state != plan.state_bytes
-        || ring != plan.ring_bytes
-        || eng.prefix_slots.is_empty()
-    {
-        eprintln!(
-            "[gaudium] prefix park: off for this engine: its layout ({runs} runs of {piece}-byte tile rows, state {state}, rings {ring} bytes, {} kept positions) is not the planned one ({} runs of {}, state {}, rings {})",
-            eng.prefix_slots.len(),
-            plan.runs,
-            plan.piece,
-            plan.state_bytes,
-            plan.ring_bytes
-        );
-        return Ok(None);
-    }
-    let mut edma = false;
-    if cfg.copy == CopyPath::Edma {
-        // the trial copies run inside the first slot, which nothing uses yet
-        let trial = crate::synapse::net_edma::TRIAL_BYTES[2] + 4096;
-        let half = (plan.slot_bytes / 2) & !0xfff;
-        if half < trial {
-            eprintln!("[gaudium] prefix park: a slot is too small for the network engines' trial copies; copies go the ordinary way");
-        } else {
-            match eng.dev.enable_net_edma(base, base + half, eng.verbose) {
-                Ok(n) => {
-                    edma = true;
-                    eprintln!(
-                        "[gaudium] prefix park: copies on the idle network engines ({n} completion signals per command)"
-                    );
-                }
-                Err(e) => {
-                    if let Some(why) = eng.dev.net_edma_live_dead() {
-                        return Err(format!(
-                            "prefix park: a trial copy on the network engines may still be running ({why}); the card must be released"
-                        ));
-                    }
-                    eprintln!("[gaudium] prefix park: copies go the ordinary way (network engines: {e})");
-                }
-            }
-        }
-    }
-    let ctx_rows = eng.specdec.as_ref().map_or(0, |sd| sd.context_rows());
-    eprintln!(
-        "[gaudium] prefix park: {} slot(s) of {} rows ({:.2} GiB each: rows {:.2}, state {:.2}, rings {:.2}), copies by {}",
-        plan.slots,
-        plan.slot_rows(),
-        plan.slot_bytes as f64 / (1u64 << 30) as f64,
-        pk_kv_bytes(plan.runs, plan.cap_tiles, plan.piece) as f64 / (1u64 << 30) as f64,
-        plan.state_bytes as f64 / (1u64 << 30) as f64,
-        plan.ring_bytes as f64 / (1u64 << 30) as f64,
-        if edma { "the network engines" } else { "ordinary device copies" },
-    );
-    Ok(Some(ParkTier::new(base, plan, edma, ctx_rows, eng.verbose)))
-}
-
-/// Start of a request, before the host tier ([`ParkTier::begin_request`]).
-pub(super) fn begin_request(
-    eng: &mut Qwen3Engine,
-    prompt: &[i32],
-    wanted: bool,
-    rows_zeroed: bool,
-) -> Result<u64, String> {
-    let Some(mut pk) = eng.park.take() else {
-        return Ok(0);
-    };
-    let res = (|| {
-        if let Some(why) = eng.dev.net_edma_live_dead() {
-            // device memory a copy may still write is not to be read or prefilled over
-            return Err(format!(
-                "prefix park: a copy on the network engines may still be running ({why}); the card must be released before the next request"
-            ));
-        }
-        let images = eng.prefix_images.clone();
-        let rows = host_tier::rows_layout(eng, &eng.kv_addr)?;
-        let mut site = EngineSite { eng: &mut *eng, at: pk.layout(), rows, edma: pk.edma };
-        pk.begin_request(&mut site, prompt, &images, wanted, rows_zeroed)
-    })();
-    eng.park = Some(pk);
-    res
-}
-
-/// After the host tier, when it restored nothing ([`ParkTier::restore_request`]).
-pub(super) fn restore_request(
-    eng: &mut Qwen3Engine,
-    prompt: &[i32],
-    wanted: bool,
-    rows_zeroed: bool,
-) -> Result<Option<(u64, u64)>, String> {
-    let Some(mut pk) = eng.park.take() else {
-        return Ok(None);
-    };
-    let res = (|| {
-        let images = eng.prefix_images.clone();
-        let rows = host_tier::rows_layout(eng, &eng.kv_addr)?;
-        let mut site = EngineSite { eng: &mut *eng, at: pk.layout(), rows, edma: pk.edma };
-        pk.restore_request(&mut site, prompt, &images, wanted, rows_zeroed)
-    })();
-    eng.park = Some(pk);
-    res
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prefix_park::CopyPath;
     use crate::verified::pk_may_plan;
 
     fn geometry() -> ParkGeometry {

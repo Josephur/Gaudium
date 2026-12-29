@@ -43,8 +43,6 @@
 //!   that maps the router's ids to slots (and waits for the host when an expert has none), and the
 //!   prefill reads the slots and a staging tensor of the experts in no slot.
 
-use std::collections::BTreeMap;
-
 use crate::engine::fp8_graph::is_fp8_aux_suffix;
 use crate::engine::qwen3::{add_fused_add_norm, add_linear_bf16, add_linear_bf16_interm};
 use crate::model_spec::{ModelFamily, ModelSpec};
@@ -907,28 +905,6 @@ pub fn prefill_table_block_elems(spec: &ModelSpec, t: u64) -> u64 {
         .and_then(crate::verified::ms_gate_ids)
         .expect("a prefill tile's expert ids overflow");
     GATE_FLAG_LANES + ids
-}
-
-/// Binds layer `l`'s extra weights (see [`is_ext_layer_weight`]) under their generic per-layer
-/// prefill names: `L<l>_<suffix>` -> `L_<suffix>`.
-pub(crate) fn bind_ext_layer_weights(
-    weights_addr: &BTreeMap<String, u64>,
-    l: usize,
-    pool: &mut BTreeMap<String, u64>,
-) {
-    let pfx = format!("L{l}_");
-    // every key of layer l sorts inside [pfx, "L<l>`"): '`' is the byte after '_'
-    let end = format!("L{l}`");
-    let bounds = (
-        std::ops::Bound::Included(pfx.as_str()),
-        std::ops::Bound::Excluded(end.as_str()),
-    );
-    for (name, &addr) in weights_addr.range::<str, _>(bounds) {
-        let suffix = &name[pfx.len()..];
-        if is_ext_layer_weight(suffix) {
-            pool.insert(format!("L_{suffix}"), addr);
-        }
-    }
 }
 
 /// Appends the MoE MLP of one layer after the post-attention norm (`x2` = the residual, `h2` =
@@ -2031,32 +2007,6 @@ pub(crate) mod tests {
                 "missing intermediate L_h2_xq"
             );
         }
-
-        let mut weights = BTreeMap::new();
-        for (i, n) in [
-            "L1_W_router",
-            "L1_W_sgate",
-            "L1_W_gate_scale",
-            "L1_h2_cs",
-            "L1_h2_sa",
-            "L1_W_gate",
-            "L10_W_router",
-            "L1_w_in",
-        ]
-        .iter()
-        .enumerate()
-        {
-            weights.insert((*n).to_string(), 1000 + i as u64);
-        }
-        let mut pool = BTreeMap::new();
-        bind_ext_layer_weights(&weights, 1, &mut pool);
-        assert_eq!(pool.get("L_W_router"), Some(&1000));
-        assert_eq!(pool.get("L_W_sgate"), Some(&1001));
-        assert_eq!(pool.get("L_W_gate_scale"), Some(&1002));
-        assert_eq!(pool.get("L_h2_cs"), Some(&1003));
-        assert_eq!(pool.get("L_h2_sa"), Some(&1004));
-        // plain weights are bound by the engine's own suffix lists; layer 10 is another layer
-        assert_eq!(pool.len(), 5);
     }
 
     #[test]

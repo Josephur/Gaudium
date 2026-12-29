@@ -32,6 +32,7 @@ pub fn chain_emit<E>(ids: &[i32], mut pick: impl FnMut(usize) -> Result<i32, E>)
 /// computed and the tokens the budget leaves), each row's token from `pick(i)`, the shared
 /// per-position pick (`Readout::pick` on row `i`'s logits). An end token ends the step: no row
 /// after it is picked, so the grammar and the penalty ledger never see a token past it.
+#[cfg(test)]
 pub(crate) fn host_chain_emit(
     ids: &[i32],
     is_end: impl Fn(i32) -> bool,
@@ -58,6 +59,7 @@ pub(crate) fn host_chain_emit(
 /// the row the next step resumes from (`a_in`, the host's accepted drafts), its cursor and its
 /// row 0 (the host's last token).
 // TODO(rusty-bends-overhaul): a fix resumes from a row the step computed (a < rows) and moves the cursor by exactly the tokens emitted.
+#[cfg(test)]
 pub(crate) fn host_fix(card: &[i32], host: &[i32], cursor: u64, rows: u64) -> Result<Option<(u64, u64, i32)>, String> {
     let Some(&last) = host.last() else {
         return Err("host pick: a verify step emitted no token".into());

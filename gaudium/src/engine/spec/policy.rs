@@ -89,10 +89,6 @@ impl BranchThreshold {
 /// Kinds of report [`SignalPolicy`] keeps an acceptance record for.
 pub const SIGNAL_CLASSES: usize = 7;
 
-/// The kinds of a step whose walk trusts its whole block, without and with lookup rows after it.
-pub(super) const CLASS_WHOLE_BLOCK: usize = 4;
-pub(super) const CLASS_LOOKUP_TAIL: usize = 6;
-
 /// The kind of a report for a block of `k` drafts: how far the walk trusts its block (classes
 /// 0..=3: up to 1, 3, 7 drafts, more; 4: the whole block), or that lookup rows were laid out
 /// (5: at a cut chain, 6: after a whole block).
@@ -253,11 +249,6 @@ impl SpecRuntime {
     /// [area] Do the widest steps stop before the full context (`--draft-full-rows`)?
     pub fn rows_limited(&self) -> bool {
         !self.step_runs_at(self.widths[0], self.lmax.div_ceil(KV_CHUNK).max(1))
-    }
-    /// Seed verification is dormant for cold start, warmups and K=0 requests.
-    pub(in crate::engine::qwen3) fn available(&self, params: &Qwen3GenParams) -> bool {
-        !matches!(self.cfg.method, SpecMethod::DFusion)
-            || params.dfusion.as_ref().is_some_and(|tap| tap.active)
     }
 
     /// Sampled requests run the speculative loop when this runtime has the sampled step family

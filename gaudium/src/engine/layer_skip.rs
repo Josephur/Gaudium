@@ -24,14 +24,14 @@
 //!   ring. Output tokens are therefore 100% token-identical to `K=0` for greedy and sampled
 //!   requests, text and vision.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
 use super::super::*;
 use crate::verified::{
-    ls_gdn_in_buf, ls_gdn_out_buf, ls_layer_touches_gdn, ls_layer_touches_kv, ls_mode_active,
-    ls_mode_of, ls_mode_runs_attn, ls_mode_runs_mlp, ls_next_draft_k, ls_plan_ok, GdnBuf,
+    ls_layer_touches_gdn, ls_layer_touches_kv, ls_mode_active,
+    ls_mode_of, ls_mode_runs_attn, ls_mode_runs_mlp, ls_plan_ok,
     LayerSkipMode,
 };
 
@@ -822,19 +822,6 @@ pub fn build_pick0_graph(blk: u64, elf_hashes: &[(String, String)]) -> GraphBuil
 // Runtime state & prepared launches
 // ============================================================================
 
-struct DraftStepRecipes {
-    d0: CompiledRecipe,
-    d0_launches: [PreparedLaunch; 2],
-    ds: Option<CompiledRecipe>,
-    /// `ds_launches[vp][d - 1]` for `d in 1..kmax`.
-    ds_launches: [Vec<PreparedLaunch>; 2],
-}
-
-struct PackRecipe {
-    recipe: CompiledRecipe,
-    launches: [PreparedLaunch; 2],
-}
-
 pub struct LayerSkipRt {
     pub cfg: LayerSkipCfg,
     pub blk: u64,
@@ -842,13 +829,6 @@ pub struct LayerSkipRt {
     pub ns: u64,
     pub lmax: u64,
     active_gdn_layers: Vec<usize>,
-    pending_d0: HashMap<(bool, u64), CompiledRecipe>,
-    pending_ds: HashMap<(bool, u64), CompiledRecipe>,
-    pending_pack: HashMap<u64, CompiledRecipe>,
-    pending_pick0: Option<CompiledRecipe>,
-    steps: HashMap<(bool, u64), DraftStepRecipes>,
-    packs: HashMap<u64, PackRecipe>,
-    pick0: Option<PackRecipe>,
 }
 
 impl LayerSkipRt {
@@ -875,9 +855,6 @@ impl LayerSkipRt {
         let kmax = blk.saturating_sub(1);
         let active_gdn_layers = cfg.active_gdn_layers(spec);
         let mut max_ws = 0u64;
-        let mut pending_d0 = HashMap::new();
-        let mut pending_ds = HashMap::new();
-        let mut pending_pack = HashMap::new();
 
         let families: &[bool] = if sampled_steps { &[false, true] } else { &[false] };
         let t0 = Instant::now();
@@ -895,18 +872,12 @@ impl LayerSkipRt {
                     .map_err(|e| format!("compile ls d0 C={nch}: {e}"))?;
                 if r0.from_cache { hits += 1; } else { built += 1; }
                 max_ws = max_ws.max(r0.ws_size);
-                if crate::verified::step_chunk_eager(nch, max_chunks, false, true) {
-                    pending_d0.insert((sampled, nch), r0);
-                }
                 if kmax > 1 {
                     let rs = build_ds_graph(spec, &cfg, lmax, nch, hashes, sampled)
                         .compile(Arc::clone(api), cache, driver_version)
                         .map_err(|e| format!("compile ls ds C={nch}: {e}"))?;
                     if rs.from_cache { hits += 1; } else { built += 1; }
                     max_ws = max_ws.max(rs.ws_size);
-                    if crate::verified::step_chunk_eager(nch, max_chunks, false, true) {
-                        pending_ds.insert((sampled, nch), rs);
-                    }
                 }
             }
         }
@@ -928,7 +899,6 @@ impl LayerSkipRt {
                 .map_err(|e| format!("compile ls pack K={kd}: {e}"))?;
             if r.from_cache { hits += 1; } else { built += 1; }
             max_ws = max_ws.max(r.ws_size);
-            pending_pack.insert(kd, r);
         }
 
         let pick0 = build_pick0_graph(blk, elf_hashes)
@@ -954,13 +924,6 @@ impl LayerSkipRt {
                 ns: blk,
                 lmax,
                 active_gdn_layers,
-                pending_d0,
-                pending_ds,
-                pending_pack,
-                pending_pick0: Some(pick0),
-                steps: HashMap::new(),
-                packs: HashMap::new(),
-                pick0: None,
             },
             max_ws,
         ))
@@ -991,282 +954,6 @@ impl LayerSkipRt {
                 act_specs.insert(format!("ls_L{l}_cs"), cs_bytes);
             }
         }
-    }
-
-    /// Uploads `ls_one = 1` and prepares all eagerly compiled draft/pack launches.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn finish(
-        &mut self,
-        dev: &HpuDevice,
-        stage: &mut PinnedBuf,
-        weights_addr: &BTreeMap<String, u64>,
-        kv_addr: &BTreeMap<String, (u64, u64)>,
-        gdn_state: &BTreeMap<usize, GdnLayerState>,
-        spec_addr: &BTreeMap<String, u64>,
-    ) -> Result<(), String> {
-        dev.upload_h2d_chunked(&1i32.to_le_bytes(), spec_addr["ls_one"], stage)
-            .map_err(|e| format!("upload ls_one: {e}"))?;
-
-        let d0_keys: Vec<(bool, u64)> = self.pending_d0.keys().copied().collect();
-        for key in d0_keys {
-            let d0 = self.pending_d0.remove(&key).unwrap();
-            let ds = self.pending_ds.remove(&key);
-            self.install_draft_chunk(key, d0, ds, dev, weights_addr, kv_addr, gdn_state, spec_addr)?;
-        }
-
-        let pack_keys: Vec<u64> = self.pending_pack.keys().copied().collect();
-        for kd in pack_keys {
-            let mut r = self.pending_pack.remove(&kd).unwrap();
-            r.bind_shared_workspace(dev)
-                .map_err(|e| format!("bind {} ws: {e}", r.name))?;
-            let prep = |vp: usize| -> Result<PreparedLaunch, String> {
-                let mut pool = BTreeMap::new();
-                for j in 0..=kd {
-                    pool.insert(format!("ls_t{j}"), spec_addr[&format!("ls_tok{j}")]);
-                }
-                pool.insert("next_ids".into(), spec_addr[&format!("sp_ids{vp}")]);
-                let exact = select_exact_bindings(&r, &pool)?;
-                r.prepare_launch(&exact)
-                    .map_err(|e| format!("prepare {} (vp={vp}): {e}", r.name))
-            };
-            let launches = [prep(0)?, prep(1)?];
-            self.packs.insert(kd, PackRecipe { recipe: r, launches });
-        }
-
-        if let Some(mut r) = self.pending_pick0.take() {
-            r.bind_shared_workspace(dev)
-                .map_err(|e| format!("bind {} ws: {e}", r.name))?;
-            let prep = |vp: usize| -> Result<PreparedLaunch, String> {
-                let mut pool = BTreeMap::new();
-                pool.insert("tokens".into(), spec_addr[&format!("sp_tok{vp}")]);
-                pool.insert("a_in".into(), spec_addr[&format!("sp_a{vp}")]);
-                pool.insert("next_ids".into(), spec_addr[&format!("sp_ids{vp}")]);
-                let exact = select_exact_bindings(&r, &pool)?;
-                r.prepare_launch(&exact)
-                    .map_err(|e| format!("prepare {} (vp={vp}): {e}", r.name))
-            };
-            let launches = [prep(0)?, prep(1)?];
-            self.pick0 = Some(PackRecipe { recipe: r, launches });
-        }
-
-        Ok(())
-    }
-
-    fn resolve_gdn_buf(
-        buf: GdnBuf,
-        l: usize,
-        st: &GdnLayerState,
-        spec_addr: &BTreeMap<String, u64>,
-    ) -> (u64, u64) {
-        match buf {
-            GdnBuf::GbRing0 => (st.s[0], st.cs[0]),
-            GdnBuf::GbRing1 => (st.s[1], st.cs[1]),
-            GdnBuf::GbScratch => (
-                spec_addr[&format!("ls_L{l}_S")],
-                spec_addr[&format!("ls_L{l}_cs")],
-            ),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_draft_pool(
-        &self,
-        vp: usize,
-        d: u64,
-        weights_addr: &BTreeMap<String, u64>,
-        kv_addr: &BTreeMap<String, (u64, u64)>,
-        gdn_state: &BTreeMap<usize, GdnLayerState>,
-        spec_addr: &BTreeMap<String, u64>,
-    ) -> BTreeMap<String, u64> {
-        let mut pool: BTreeMap<String, u64> = weights_addr.clone();
-        for (k, &(v, _)) in kv_addr {
-            pool.insert(k.clone(), v);
-        }
-        for (k, &v) in spec_addr {
-            pool.insert(k.clone(), v);
-        }
-        // [taps] a tapped tensor of the trunk is written to the drafter's own scratch
-        for (k, &v) in spec_addr {
-            if let Some(t) = k.strip_prefix(DRAFT_TAP_PREFIX) {
-                pool.insert(t.to_string(), v);
-            }
-        }
-        let vp_bool = vp != 0;
-        if d == 0 {
-            pool.insert("tokens".into(), spec_addr[&format!("sp_tok{vp}")]);
-            pool.insert("a_in".into(), spec_addr[&format!("sp_a{vp}")]);
-            pool.insert("cursor".into(), spec_addr[&format!("sp_cur{vp}")]);
-            pool.insert("ls_tok0".into(), spec_addr["ls_tok0"]);
-            pool.insert("ls_tok_out".into(), spec_addr["ls_tok1"]);
-            pool.insert("ls_cur_out".into(), spec_addr["ls_cur0"]);
-        } else {
-            let cur_in = ((d - 1) & 1) as usize;
-            let cur_out = (d & 1) as usize;
-            pool.insert("ids".into(), spec_addr[&format!("ls_tok{d}")]);
-            pool.insert("cursor".into(), spec_addr[&format!("ls_cur{cur_in}")]);
-            pool.insert("ls_tok_out".into(), spec_addr[&format!("ls_tok{}", d + 1)]);
-            pool.insert("ls_cur_out".into(), spec_addr[&format!("ls_cur{cur_out}")]);
-        }
-        // Verified Bend GDN buffer mapping: preserves verified ring, guarantees no S_in/S_out
-        // aliasing, and chains pass d -> pass d + 1.
-        let in_role = ls_gdn_in_buf(vp_bool, d);
-        let out_role = ls_gdn_out_buf(vp_bool, d);
-        for &l in &self.active_gdn_layers {
-            let st = &gdn_state[&l];
-            let (s_in, cs_in) = Self::resolve_gdn_buf(in_role, l, st, spec_addr);
-            let (s_out, cs_out) = Self::resolve_gdn_buf(out_role, l, st, spec_addr);
-            pool.insert(format!("L{l}_S_in"), s_in);
-            pool.insert(format!("L{l}_cs_in"), cs_in);
-            pool.insert(format!("L{l}_S_out"), s_out);
-            pool.insert(format!("L{l}_cs_out"), cs_out);
-        }
-        pool
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn install_draft_chunk(
-        &mut self,
-        key: (bool, u64),
-        mut d0: CompiledRecipe,
-        mut ds: Option<CompiledRecipe>,
-        dev: &HpuDevice,
-        weights_addr: &BTreeMap<String, u64>,
-        kv_addr: &BTreeMap<String, (u64, u64)>,
-        gdn_state: &BTreeMap<usize, GdnLayerState>,
-        spec_addr: &BTreeMap<String, u64>,
-    ) -> Result<(), String> {
-        d0.bind_shared_workspace(dev)
-            .map_err(|e| format!("bind {} ws: {e}", d0.name))?;
-        let prep_d0 = |vp: usize| -> Result<PreparedLaunch, String> {
-            let pool = self.build_draft_pool(vp, 0, weights_addr, kv_addr, gdn_state, spec_addr);
-            let exact = select_exact_bindings(&d0, &pool)?;
-            d0.prepare_launch(&exact)
-                .map_err(|e| format!("prepare {} (vp={vp}): {e}", d0.name))
-        };
-        let d0_launches = [prep_d0(0)?, prep_d0(1)?];
-
-        let mut ds_launches = [Vec::new(), Vec::new()];
-        if let Some(ref mut r) = ds {
-            r.bind_shared_workspace(dev)
-                .map_err(|e| format!("bind {} ws: {e}", r.name))?;
-            for vp in 0..2 {
-                let mut v = Vec::with_capacity(self.kmax.saturating_sub(1) as usize);
-                for d in 1..self.kmax {
-                    let pool =
-                        self.build_draft_pool(vp, d, weights_addr, kv_addr, gdn_state, spec_addr);
-                    let exact = select_exact_bindings(r, &pool)?;
-                    v.push(
-                        r.prepare_launch(&exact)
-                            .map_err(|e| format!("prepare {} (vp={vp}, d={d}): {e}", r.name))?,
-                    );
-                }
-                ds_launches[vp] = v;
-            }
-        }
-        self.steps.insert(
-            key,
-            DraftStepRecipes {
-                d0,
-                d0_launches,
-                ds,
-                ds_launches,
-            },
-        );
-        Ok(())
-    }
-
-    /// Ensures the draft recipes for `(sampled, nch)` are compiled and launchable.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn ensure_chunk(
-        &mut self,
-        spec: &ModelSpec,
-        sampled: bool,
-        nch: u64,
-        elf_hashes: &[(String, String)],
-        samp_elf_hashes: &[(String, String)],
-        dev: &HpuDevice,
-        cache: &RecipeCache,
-        driver_version: &str,
-        weights_addr: &BTreeMap<String, u64>,
-        kv_addr: &BTreeMap<String, (u64, u64)>,
-        gdn_state: &BTreeMap<usize, GdnLayerState>,
-        spec_addr: &BTreeMap<String, u64>,
-    ) -> Result<(), String> {
-        if self.steps.contains_key(&(sampled, nch)) {
-            return Ok(());
-        }
-        let hashes = if sampled { samp_elf_hashes } else { elf_hashes };
-        let d0 = build_d0_graph(
-            spec,
-            &self.cfg,
-            self.lmax,
-            nch,
-            self.blk,
-            self.ns,
-            hashes,
-            sampled,
-        )
-        .compile(Arc::clone(dev.api()), cache, driver_version)
-        .map_err(|e| format!("compile ls d0 C={nch}: {e}"))?;
-        let ds = if self.kmax > 1 {
-            Some(
-                build_ds_graph(spec, &self.cfg, self.lmax, nch, hashes, sampled)
-                    .compile(Arc::clone(dev.api()), cache, driver_version)
-                    .map_err(|e| format!("compile ls ds C={nch}: {e}"))?,
-            )
-        } else {
-            None
-        };
-        self.install_draft_chunk(
-            (sampled, nch),
-            d0,
-            ds,
-            dev,
-            weights_addr,
-            kv_addr,
-            gdn_state,
-            spec_addr,
-        )
-    }
-
-    /// Caps `want_k` via `verified::ls_next_draft_k` so draft writes and the following verify step
-    /// stay within `room` and planned `kmax`.
-    pub fn cap_next_k(&self, room: u64, verify_rows: u64, want_k: u64) -> u64 {
-        ls_next_draft_k(room, verify_rows, want_k, self.kmax)
-    }
-
-    /// Enqueues the `kd` layer-skip draft passes and id pack onto the compute stream for verified
-    /// parity `vp` (writing `[bonus, draft_1, ..., draft_{kd}]` into `sp_ids[vp]`).
-    pub fn enqueue_draft(
-        &self,
-        dev: &HpuDevice,
-        sampled: bool,
-        vp: usize,
-        kd: u64,
-        nch: u64,
-    ) -> Result<(), String> {
-        if kd == 0 {
-            let pk = self.pick0.as_ref().expect("ls pick0 prepared");
-            return pk
-                .recipe
-                .launch_prepared(dev, &pk.launches[vp])
-                .map_err(|e| format!("launch ls pick0 (vp={vp}): {e}"));
-        }
-        let st = &self.steps[&(sampled, nch)];
-        st.d0
-            .launch_prepared(dev, &st.d0_launches[vp])
-            .map_err(|e| format!("launch ls d0 (vp={vp}, C={nch}): {e}"))?;
-        if kd > 1 {
-            let ds = st.ds.as_ref().expect("ls ds prepared");
-            for d in 1..kd {
-                ds.launch_prepared(dev, &st.ds_launches[vp][(d - 1) as usize])
-                    .map_err(|e| format!("launch ls ds (vp={vp}, d={d}, C={nch}): {e}"))?;
-            }
-        }
-        let pk = &self.packs[&kd];
-        pk.recipe
-            .launch_prepared(dev, &pk.launches[vp])
-            .map_err(|e| format!("launch ls pack (vp={vp}, K={kd}): {e}"))
     }
 }
 

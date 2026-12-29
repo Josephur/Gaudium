@@ -15,15 +15,15 @@
 //! that lays caches out per lane allocates either kind from the same graph shapes.
 
 use super::*;
+use std::path::PathBuf;
 use crate::core::kv_cache::{
     check_fp8_load, check_k8v4_load, check_table_heads, default_table_path, kv_dtype_name,
     select_scale_mode, uses_fp8_qk, Kv8Layer, Kv8Load, KvCalibration, KvDecode, KvScaleMode,
     KV8_TABLE_LEN,
 };
-use crate::verified::{
-    kv_batch_off, kv_is_fp8, kv_is_k8v4, kv_layer_dtype, kv_piece_len, kv_range_inside,
-    kv_uses_fp8_qk, KvDtype,
-};
+use crate::verified::{kv_is_fp8, kv_is_k8v4, kv_layer_dtype, kv_uses_fp8_qk, KvDtype};
+#[cfg(test)]
+use crate::verified::kv_batch_off;
 
 /// Layer suffix of a scale table: `L<l>_kv8` (the prefill's generic `L_kv8`).
 pub const KV8_SUFFIX: &str = "kv8";
@@ -477,78 +477,6 @@ pub fn analytical_v_bounds_block_fp8(
     Ok(out)
 }
 
-/// Largest |x| of a run of BF16 values.
-fn bf16_max_abs(b: &[u8]) -> f32 {
-    b.chunks_exact(2)
-        .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]]) & 0x7fff) << 16))
-        .fold(0.0f32, f32::max)
-}
-
-impl Qwen3Engine {
-    /// Calibration load: reads the trunk's caches back for the first `rows` positions (whole
-    /// chunks: a row past them holds an earlier calibration prompt's values or zero) and folds
-    /// the per-head maxima of K and V into the running calibration.
-    pub fn kv_measure(&mut self, rows: u64) -> Result<(), String> {
-        let Some(mut cal) = self.kv_calib.take() else {
-            return Err("not a K/V calibration load".into());
-        };
-        let r = self.kv_measure_into(&mut cal, rows);
-        self.kv_calib = Some(cal);
-        r
-    }
-
-    fn kv_measure_into(&mut self, cal: &mut KvCalibration, rows: u64) -> Result<(), String> {
-        let nkv = self.spec.n_kv_heads as usize;
-        // a calibration load reads BF16 caches (`resolve` refuses compressed K/V on one)
-        let dt = trunk_dtype(&self.spec);
-        if kv_uses_fp8_qk(dt) {
-            return Err("the K/V read-back measures BF16 caches only".into());
-        }
-        // one {head_dim, C} batch of one kv head
-        let head_bytes = (KV_CHUNK * crate::core::kv_cache::row_bytes(1, self.spec.head_dim, dt)) as usize;
-        let chunks = rows.div_ceil(KV_CHUNK).clamp(1, self.max_chunks) as usize;
-        let piece = self.stage_io.len() - self.stage_io.len() % 2;
-        unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
-            .map_err(|e| format!("sync before the K/V read-back: {e}"))?;
-        for l in (0..self.spec.n_layers as usize).filter(|&l| self.spec.is_full_attention_layer(l)) {
-            let mut amax = [vec![0.0f32; nkv], vec![0.0f32; nkv]];
-            for (kind, name) in ["kcache", "vcache"].iter().enumerate() {
-                let (base, bytes) = self.kv_addr[&format!("L{l}_{name}")];
-                for ch in 0..chunks {
-                    for g in 0..nkv {
-                        // the batch's range and each copy of it (`kv_batch_off`: two batches
-                        // never overlap; `kv_range_inside`, `kv_piece_len`: every copy lies
-                        // inside the cache and fits the staging buffer, and moves at least one
-                        // byte while `piece` holds one: `load_or_plan` gives `stage_io` a floor
-                        // of 4096 bytes)
-                        let off = kv_batch_off(ch as u64, g as u64, nkv as u64, head_bytes as u64);
-                        if !kv_range_inside(off, head_bytes as u64, bytes) {
-                            return Err(format!("L{l}_{name}: chunk {ch} lies past the cache"));
-                        }
-                        let mut done = 0usize;
-                        while done < head_bytes {
-                            let n = kv_piece_len(done as u64, head_bytes as u64, piece as u64) as usize;
-                            self.dev
-                                .copy_d2h_pinned_sync(base + off + done as u64, &mut self.stage_io, n)
-                                .map_err(|e| format!("read back L{l}_{name}: {e}"))?;
-                            let m = bf16_max_abs(&self.stage_io.as_slice()[..n]);
-                            amax[kind][g] = amax[kind][g].max(m);
-                            done += n;
-                        }
-                    }
-                }
-            }
-            cal.observe(l, &amax[0], &amax[1]);
-        }
-        Ok(())
-    }
-
-    /// The running K/V calibration of a calibration load (`None`: not one).
-    pub fn kv_calibration(&self) -> Option<KvCalibration> {
-        self.kv_calib.clone()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,15 +675,6 @@ mod tests {
         // the V permutation blocks of the kernels (attn_prep VPERM / VPERM8)
         assert_eq!(crate::verified::kv_vperm_rows(KvDtype::KvBf16), 128);
         assert_eq!(crate::verified::kv_vperm_rows(KvDtype::KvFp8), 256);
-    }
-
-    #[test]
-    fn bf16_maxima() {
-        let v: Vec<u8> = [0x3f80u16, 0xc040, 0x0000, 0x8000]
-            .iter()
-            .flat_map(|x| x.to_le_bytes())
-            .collect();
-        assert_eq!(bf16_max_abs(&v), 3.0); // 1.0, -3.0, +0, -0
     }
 
     /// The read-back's batch offsets follow the cache layout the attention prep writes

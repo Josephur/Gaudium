@@ -245,51 +245,6 @@ pub fn build_conv_graph(spec: &ModelSpec, elf_hashes: &[(String, String)]) -> Gr
     gb
 }
 
-/// The conversion recipe of a loaded engine with its launches for both parities.
-pub(super) struct VmConv {
-    pub recipe: CompiledRecipe,
-    /// `[p]`: reads the blobs of state buffer `p`, writes the matrices of buffer `1 - p`.
-    pub launches: Option<[PreparedLaunch; 2]>,
-}
-
-impl VmConv {
-    pub fn finish(
-        &mut self,
-        dev: &HpuDevice,
-        gdn_state: &BTreeMap<usize, GdnLayerState>,
-    ) -> Result<(), String> {
-        self.recipe
-            .bind_shared_workspace(dev)
-            .map_err(|e| format!("bind {} ws: {e}", self.recipe.name))?;
-        let prep = |p: usize| -> Result<PreparedLaunch, String> {
-            let mut pool: BTreeMap<String, u64> = BTreeMap::new();
-            for (&l, st) in gdn_state {
-                pool.insert(format!("L{l}_S_in"), st.s[p]);
-                pool.insert(format!("L{l}_mS_out"), st.s[1 - p]);
-            }
-            let exact = select_exact_bindings(&self.recipe, &pool)?;
-            self.recipe
-                .prepare_launch(&exact)
-                .map_err(|e| format!("prepare {} (parity {p}): {e}", self.recipe.name))
-        };
-        self.launches = Some([prep(0)?, prep(1)?]);
-        Ok(())
-    }
-
-    /// Converts the prompt's states (blobs in buffer `p`) and waits for it.
-    pub fn launch(&self, dev: &HpuDevice, p: usize) -> Result<(), String> {
-        let launches = self
-            .launches
-            .as_ref()
-            .ok_or("state conversion not prepared")?;
-        self.recipe
-            .launch_prepared(dev, &launches[p])
-            .map_err(|e| format!("launch {}: {e}", self.recipe.name))?;
-        unsafe { dev.sync_stream(dev.compute_stream()) }
-            .map_err(|e| format!("sync {}: {e}", self.recipe.name))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

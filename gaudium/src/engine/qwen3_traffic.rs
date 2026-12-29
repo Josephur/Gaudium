@@ -4,20 +4,26 @@
 //! `live_profile::Traffic`. The reporter caches each result, so a model is built once per step
 //! recipe (chunk count) and once per prefill tile shape.
 
+#[cfg(test)]
 use crate::engine::qwen3::{
-    build_decode_step_graph, build_embed_graph, build_prefill_attn_layer_graph,
-    build_prefill_linear_layer_graph, is_generic_layer_weight, is_weight_or_table, spec, KV_CHUNK,
+    build_embed_graph, build_prefill_attn_layer_graph, build_prefill_linear_layer_graph,
+    is_generic_layer_weight, is_weight_or_table, spec,
 };
+use crate::engine::qwen3::{build_decode_step_graph, KV_CHUNK};
+#[cfg(test)]
 use crate::live_profile::{Traffic, TrafficRules};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::synapse::ffi::SynDataType;
+#[cfg(test)]
 use crate::synapse::graph::GraphBuilder;
 
+#[cfg(test)]
 fn is_weight(name: &str) -> bool {
     is_weight_or_table(name) || is_generic_layer_weight(name)
 }
 
 /// Weights and tables of the trunk and of every device drafter a step recipe may carry.
+#[cfg(test)]
 fn is_step_weight(name: &str) -> bool {
     is_weight(name)
         || spec::dspine::is_drafter_weight(name)
@@ -27,6 +33,7 @@ fn is_step_weight(name: &str) -> bool {
         || spec::mtp::is_mtp_weight(name)
 }
 
+#[cfg(test)]
 fn rules(spec: &ModelSpec, rows: u64, nch: u64) -> TrafficRules {
     TrafficRules {
         rows,
@@ -42,6 +49,7 @@ fn rules(spec: &ModelSpec, rows: u64, nch: u64) -> TrafficRules {
 /// One launch of a speculative step recipe (`gb` = its graph description: `rows` verify rows
 /// over `nch` cache chunks, plus the drafter section when the recipe carries one), or of a
 /// drafter's own recipe (`rows` = its block).
+#[cfg(test)]
 pub(crate) fn spec_graph(spec: &ModelSpec, gb: &GraphBuilder, rows: u64, nch: u64) -> Traffic {
     Traffic::from_graph(gb, rules(spec, rows, nch), &is_step_weight)
 }
@@ -50,6 +58,7 @@ pub(crate) fn spec_graph(spec: &ModelSpec, gb: &GraphBuilder, rows: u64, nch: u6
 /// whose slots run `slot_rows` rows each over `nch` cache chunks of their own lanes: the weights
 /// once for every slot, each slot's caches and states for its lane
 /// ([`Traffic::from_batched_graph`]).
+#[cfg(test)]
 pub(crate) fn lane_step(spec: &ModelSpec, gb: &GraphBuilder, slot_rows: &[u64], nch: u64) -> Traffic {
     let r = rules(spec, 1, nch);
     Traffic::from_batched_graph(gb, slot_rows, r.kv_positions, r.experts_per_row, &|name| {
@@ -106,6 +115,7 @@ pub fn step_dtypes(spec: &ModelSpec) -> Option<StepDtypes> {
 }
 
 /// One launch of the monolithic decode step recipe reading `nch` cache chunks.
+#[cfg(test)]
 pub(crate) fn decode_step(spec: &ModelSpec, lmax: u64, nch: u64) -> Traffic {
     let gb = build_decode_step_graph(spec, lmax, nch, &[]);
     Traffic::from_graph(&gb, rules(spec, 1, nch), &is_weight)
@@ -114,7 +124,7 @@ pub(crate) fn decode_step(spec: &ModelSpec, lmax: u64, nch: u64) -> Traffic {
 /// All launches of one prefill tile of `t` rows: the embedding gather plus one single-layer
 /// launch per layer (full-attention layers read `nch` cache chunks). The final readout launch of
 /// a request is not included.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn prefill_tile(spec: &ModelSpec, lmax: u64, t: u64, nch: u64) -> Traffic {
     let n_lin = spec.n_linear_layers() as u64;
     let n_attn = spec.n_layers.saturating_sub(n_lin);
@@ -125,6 +135,7 @@ pub(crate) fn prefill_tile(spec: &ModelSpec, lmax: u64, t: u64, nch: u64) -> Tra
 
 /// `prefill_tile` for the tile graphs the engine actually launches (`engine/qwen3/prefill.rs`
 /// builds them in the form its levers select).
+#[cfg(test)]
 pub(crate) fn prefill_tile_of(
     spec: &ModelSpec,
     t: u64,

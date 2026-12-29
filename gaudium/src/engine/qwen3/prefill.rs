@@ -1491,19 +1491,6 @@ pub fn build_wave_graph(
     Ok(gb)
 }
 
-/// Device buffers of the wavefront beyond the single-tile loop's: per buffer set the layer
-/// input / output rows, the hand-over rows between a layer's halves, the tile's ids and cursor,
-/// and the drafter's tap rows. Set 0 reuses the single-tile loop's rows, ids, cursor and taps.
-#[derive(Debug, Clone, Default)]
-pub(super) struct WaveBufs {
-    pub x: [[u64; 2]; 2],
-    pub core: [u64; 2],
-    pub ids: [u64; 2],
-    pub cursor: [u64; 2],
-    /// Tap rows of set 1 (set 0 uses the drafter's own).
-    pub taps1: Vec<u64>,
-}
-
 // ============================================================================
 // Scratch plan
 // ============================================================================
@@ -1617,34 +1604,6 @@ pub(super) fn retained_v_storage(graph: &GraphBuilder, layers: u64, committed: u
     (layer_bytes, crate::verified::prefill_v_grant_bytes(request, committed, usable))
 }
 
-/// Per-request timers of the tile loop.
-#[derive(Debug, Default)]
-pub(super) struct TileTimers {
-    pub tiles: u64,
-    pub launches: u64,
-    /// Host time in the ids / cursor uploads, in the launch calls (pools, checks, enqueue) and
-    /// waiting for the tile's last launch.
-    pub upload_ms: f64,
-    pub submit_ms: f64,
-    pub wait_ms: f64,
-    /// Profile runs: device time per recipe class (launch call to its synchronisation).
-    classes: BTreeMap<String, (u64, f64)>,
-}
-
-impl TileTimers {
-    pub(super) fn class(&mut self, name: &str, ms: f64) {
-        match self.classes.get_mut(name) {
-            Some(e) => {
-                e.0 += 1;
-                e.1 += ms;
-            }
-            None => {
-                self.classes.insert(name.to_string(), (1, ms));
-            }
-        }
-    }
-}
-
 /// Tile-recipe state of one loaded engine: the forms, the tile width, the scratch region and
 /// the scratch layout of every compiled tile recipe.
 pub(super) struct TileRt {
@@ -1652,20 +1611,15 @@ pub(super) struct TileRt {
     pub form: TileForm,
     tile: u64,
     elf_tile: Vec<(String, String)>,
-    scratch_base: u64,
     scratch_bytes: u64,
     attn_layout: HashMap<(u64, u64), BTreeMap<String, u64>>,
     lin_layout: HashMap<u64, BTreeMap<String, u64>>,
-    pub timers: TileTimers,
     /// Wavefront: drafter tap count the two-tile loop has to carry (`None`: this load cannot use
     /// the wavefront), its recipes with their scratch layouts, and its buffers.
     wave_taps: Option<usize>,
     /// Wavefront recipes are compiled (the engine holds them, keyed like `wave_layout`).
     wave_on: bool,
     wave_layout: HashMap<WaveKey, BTreeMap<String, u64>>,
-    pub(super) wave_bufs: Option<WaveBufs>,
-    /// Dedicated prepared V tensors, indexed by full attention layer, when the entire set fits.
-    pub(super) vshadows: BTreeMap<usize, u64>,
 }
 
 impl TileRt {
@@ -1683,16 +1637,12 @@ impl TileRt {
             form,
             tile,
             elf_tile: Vec::new(),
-            scratch_base: 0,
             scratch_bytes: 0,
             attn_layout: HashMap::new(),
             lin_layout: HashMap::new(),
-            timers: TileTimers::default(),
             wave_taps: None,
             wave_on: false,
             wave_layout: HashMap::new(),
-            wave_bufs: None,
-            vshadows: BTreeMap::new(),
         }
     }
 
@@ -1756,43 +1706,6 @@ impl TileRt {
         2 * x + 2 * core + a(tile * 4) + 256 + taps * x
     }
 
-    /// Lays the wavefront's buffers out in the region planned for them (`base`, sized by
-    /// [`Self::wave_buf_bytes`] at `tile` rows); set 0 takes the single-tile loop's buffers.
-    pub(super) fn set_wave_addresses(
-        &mut self,
-        spec: &ModelSpec,
-        tile: u64,
-        base: u64,
-        x0: [u64; 2],
-        ids0: u64,
-        cursor0: u64,
-    ) {
-        if base == 0 || !self.wave_on {
-            return;
-        }
-        let a = |n: u64| align_up(n.max(256), 256);
-        let x = a(spec.hidden * tile * 2);
-        let core = a(spec.n_heads * spec.head_dim * tile * 2);
-        let mut at = base;
-        let mut take = |n: u64| {
-            let p = at;
-            at += n;
-            p
-        };
-        let x1 = [take(x), take(x)];
-        let core2 = [take(core), take(core)];
-        let ids1 = take(a(tile * 4));
-        let cursor1 = take(256);
-        let taps1 = (0..self.wave_taps.unwrap_or(0)).map(|_| take(x)).collect();
-        self.wave_bufs = Some(WaveBufs {
-            x: [x0, x1],
-            core: core2,
-            ids: [ids0, ids1],
-            cursor: [cursor0, cursor1],
-            taps1,
-        });
-    }
-
     /// The wavefront recipe keys of a load: the single halves that start and end a wavefront and
     /// the two-body recipes of both layer kinds (one per KV chunk count for the attention half).
     fn wave_keys(spec: &ModelSpec, max_chunks: u64) -> Vec<WaveKey> {
@@ -1810,24 +1723,9 @@ impl TileRt {
         keys
     }
 
-    /// Is the wavefront ready to run (its recipes compiled and its buffers placed)?
-    pub(super) fn wave_ready(&self) -> bool {
-        self.wave_on && self.wave_bufs.is_some()
-    }
-
-    /// Scratch bindings of the wavefront recipe `key`.
-    pub(super) fn wave_pool(&self, key: WaveKey) -> BTreeMap<String, u64> {
-        self.pool_of(self.wave_layout.get(&key))
-    }
-
     /// Rows of a full tile (the widest candidate until [`Self::settle`] chose).
     pub(super) fn tile(&self) -> u64 {
         self.tile
-    }
-
-    /// `(base address, bytes)` of the planned scratch region.
-    pub(super) fn scratch_region(&self) -> (u64, u64) {
-        (self.scratch_base, self.scratch_bytes)
     }
 
     /// Hashes of the kernels the tile forms add to the engine's base set.
@@ -2098,11 +1996,6 @@ impl TileRt {
         Ok((scratch, ws))
     }
 
-    /// Records where the planned scratch for tile recipes was allocated.
-    pub(super) fn set_scratch_base(&mut self, base: u64) {
-        self.scratch_base = base;
-    }
-
     /// Registers the scratch layout of a newly built attention tile recipe; refuses a recipe
     /// whose scratch would not fit the planned region (nothing is allocated after sealing).
     pub(super) fn register_attn(
@@ -2134,63 +2027,6 @@ impl TileRt {
         }
         Ok(())
     }
-
-    fn pool_of(&self, layout: Option<&BTreeMap<String, u64>>) -> BTreeMap<String, u64> {
-        let mut pool = BTreeMap::new();
-        if let Some(l) = layout {
-            for (name, &off) in l {
-                pool.insert(name.clone(), self.scratch_base + off);
-            }
-        }
-        pool
-    }
-
-    /// Scratch bindings of the attention tile recipe `(t, nch)`.
-    pub(super) fn attn_pool(&self, t: u64, nch: u64) -> BTreeMap<String, u64> {
-        self.pool_of(self.attn_layout.get(&(t, nch)))
-    }
-
-    /// Scratch bindings of the DeltaNet tile recipe of `t` rows.
-    pub(super) fn lin_pool(&self, t: u64) -> BTreeMap<String, u64> {
-        self.pool_of(self.lin_layout.get(&t))
-    }
-
-    /// Starts the timers of a request.
-    pub(super) fn begin_request(&mut self) {
-        self.timers = TileTimers::default();
-    }
-
-    /// Prints the timers of the request that just prefilled (`profile` / `stats` only).
-    pub(super) fn report(&self, prompt_tokens: usize, ttft_ms: f64) {
-        if !self.opts.profile && !self.opts.stats {
-            return;
-        }
-        let t = &self.timers;
-        eprintln!(
-            "[prefill] {prompt_tokens} tok, {} tiles of {} rows, {} launches in {ttft_ms:.1} ms: host uploads {:.1} ms, launch calls {:.1} ms, waiting {:.1} ms",
-            t.tiles, self.tile, t.launches, t.upload_ms, t.submit_ms, t.wait_ms
-        );
-        if self.opts.profile {
-            let total: f64 = t.classes.values().map(|e| e.1).sum();
-            for (name, (n, ms)) in &t.classes {
-                eprintln!(
-                    "[prefill]   {name:<24} {n:>6} launches {ms:>10.1} ms  {:>8.3} ms each  {:>5.1} %",
-                    ms / (*n as f64).max(1.0),
-                    100.0 * ms / total.max(1e-9)
-                );
-            }
-        }
-    }
-}
-
-/// A clock for the tile loop's timers.
-pub(super) fn now() -> Instant {
-    Instant::now()
-}
-
-/// Milliseconds since `t0`.
-pub(super) fn ms_since(t0: Instant) -> f64 {
-    t0.elapsed().as_secs_f64() * 1000.0
 }
 
 #[cfg(test)]

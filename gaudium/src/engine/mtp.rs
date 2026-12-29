@@ -42,11 +42,9 @@
 //! step embed generated tokens only. Positions are RoPE positions of the trunk (`cursor`
 //! based), never cache slots.
 
-use std::borrow::Cow;
 
 use super::super::*;
 use super::dspine::{cat_slot_cols, packed_rows, split_slot_cols, StepSlot};
-use super::SpecRuntime;
 use crate::tree::TreeShape;
 
 /// A fine-tune can retain the base model's MTP layer count while shipping only the
@@ -202,16 +200,6 @@ pub fn reclassify(
 // ============================================================================
 // Graph passes
 // ============================================================================
-
-/// The BF16 readout matrix as the packer names it (the checkpoint's `lm_head`, or the tied
-/// embedding table): the host source of a draft vocabulary's rows, whatever the device holds.
-fn lm_weight(spec: &ModelSpec) -> &'static str {
-    if spec.tie_word_embeddings {
-        "embed_table"
-    } else {
-        "W_lm"
-    }
-}
 
 /// Appends the readout of MTP rows `hn {H, T}`. `nvd > 0` reads only `nvd` rows of the
 /// `lm_head` (a copy, `mtp_W_lmd`, of the rows [`draft_vocab_ids`]): drafts are guesses, so a
@@ -1437,11 +1425,7 @@ pub struct Mtp {
     /// Prompt-lookup rows after the drafts of a chain step.
     pub lookup: super::lookup::LookupOpts,
     tree: Option<TreeShape>,
-    /// Ids of the first step (`kd + 1`, or the tree's nodes).
-    n_first: usize,
     ctx: HashMap<(u64, u64), CompiledRecipe>,
-    /// Image form of the context pass (tiles with image rows), compiled on first use.
-    ctxi: HashMap<(u64, u64), CompiledRecipe>,
     first: HashMap<u64, CompiledRecipe>,
     pool: BTreeMap<String, u64>,
 }
@@ -1492,9 +1476,7 @@ impl Mtp {
             nvd,
             lookup: super::lookup::LookupOpts::default(),
             tree: tree.cloned(),
-            n_first: tree.map_or(kd as usize + 1, |s| s.n_nodes()),
             ctx: HashMap::new(),
-            ctxi: HashMap::new(),
             first: HashMap::new(),
             pool: BTreeMap::new(),
         })
@@ -1625,319 +1607,6 @@ impl Mtp {
         self.ctx.insert((prefill_tile, 1), ctx);
         Ok(ws)
     }
-
-    /// Device bytes of one MTP weight / table.
-    fn pack<'a>(
-        name: &str,
-        nvd: u64,
-        spec: &ModelSpec,
-        packer: &WeightPacker<'a>,
-        layer: &WeightPacker<'a>,
-    ) -> Result<Cow<'a, [u8]>, String> {
-        let store = packer.store();
-        // borrowed from the mapping, or produced on read (a GGUF head)
-        let raw = |tensor: &str, shape: &[u64]| -> Result<Cow<'a, [u8]>, String> {
-            let meta = store
-                .get(tensor)
-                .map_err(|e| format!("the checkpoint has no MTP head tensor '{tensor}': {e}"))?;
-            if meta.dtype != "BF16" || meta.shape != shape {
-                return Err(format!(
-                    "MTP tensor '{tensor}': dtype {} shape {:?}, expected BF16 {shape:?}",
-                    meta.dtype, meta.shape
-                ));
-            }
-            store
-                .tensor_data(tensor)
-                .map_err(|e| format!("read '{tensor}': {e}"))
-        };
-        let hid = spec.hidden;
-        match name {
-            "mtp_w_e" => raw("mtp.pre_fc_norm_embedding.weight", &[hid]),
-            "mtp_w_h" => raw("mtp.pre_fc_norm_hidden.weight", &[hid]),
-            "mtp_w_norm" => raw("mtp.norm.weight", &[hid]),
-            "mtp_W_fc_e" | "mtp_W_fc_h" => {
-                // fc.weight [HID, 2 HID] = [W_e | W_h] per output row
-                let src = raw("mtp.fc.weight", &[hid, 2 * hid])?;
-                let half = (hid as usize) * 2;
-                let off = if name == "mtp_W_fc_e" { 0 } else { half };
-                let mut dst = Vec::with_capacity((hid as usize) * half);
-                for row in src.chunks_exact(2 * half) {
-                    dst.extend_from_slice(&row[off..off + half]);
-                }
-                Ok(Cow::Owned(dst))
-            }
-            "mtp_W_lmd" => {
-                // the lm_head rows of the draft vocabulary, in table order
-                let full = packer.pack_weight(lm_weight(spec))?;
-                let row = (hid * 2) as usize;
-                let mut dst = Vec::with_capacity(nvd as usize * row);
-                for id in draft_vocab_ids(spec, nvd) {
-                    let o = id as usize * row;
-                    dst.extend_from_slice(&full[o..o + row]);
-                }
-                Ok(Cow::Owned(dst))
-            }
-            "mtp_dv_ids" => Ok(Cow::Owned(
-                draft_vocab_ids(spec, nvd)
-                    .iter()
-                    .flat_map(|i| i.to_le_bytes())
-                    .collect(),
-            )),
-            "mtp_fpos" => Ok(Cow::Owned(
-                (0..NF as i32).flat_map(|i| i.to_le_bytes()).collect(),
-            )),
-            "mtp_fz_k" | "mtp_fz_v" => Ok(Cow::Owned(vec![
-                0u8;
-                (spec.head_dim * NF * spec.n_kv_heads * 2)
-                    as usize
-            ])),
-            _ => {
-                let what = name
-                    .strip_prefix("M_")
-                    .ok_or_else(|| format!("unknown MTP weight '{name}'"))?;
-                layer.pack_weight(&format!("L0_{what}"))
-            }
-        }
-    }
-
-    /// After the seal: uploads the MTP head and binds its eager recipes.
-    /// `pool` = every address an MTP recipe may bind (target weights + this module's buffers).
-    #[allow(clippy::too_many_arguments)]
-    pub fn finish(
-        &mut self,
-        dev: &HpuDevice,
-        spec: &ModelSpec,
-        packer: &WeightPacker<'_>,
-        stage: &mut PinnedBuf,
-        weight_specs: &BTreeMap<String, u64>,
-        addr: &BTreeMap<String, u64>,
-        pool: BTreeMap<String, u64>,
-        verbose: bool,
-    ) -> Result<(), String> {
-        let t0 = Instant::now();
-        // the MTP layer is one full-attention layer stored as `mtp.layers.0.*`
-        let mut lspec = spec.clone();
-        lspec.text_prefix = "mtp.".into();
-        lspec.layer_types = vec!["full_attention".into()];
-        // The head runs in BF16 in every graph (its matrices are not `L<l>_*` names, so an FP8
-        // trunk leaves them alone): a block-FP8 checkpoint's head matrices are dequantised here.
-        lspec.fp8_weights = false;
-        lspec.fp8_moe_experts = false;
-        // [kv8] and its own cache is BF16 whatever the trunk's is (`kv_layer_dtype`): its V
-        // projection keeps the BF16 row order
-        lspec.kv_dtype = crate::engine::qwen3::kv8::cache_dtype(spec, "M_");
-        let ext =
-            crate::engine::fp8_pack::ExtPacker::new(packer.store(), &lspec, BTreeMap::new(), None);
-        let mut layer = WeightPacker::new(packer.store(), &lspec);
-        layer.ext = Some(&ext);
-        let mut uploaded = 0u64;
-        for (name, &bytes) in weight_specs {
-            if !is_mtp_weight(name) {
-                continue;
-            }
-            let data = Self::pack(name, self.nvd, spec, packer, &layer)?;
-            if data.len() as u64 != bytes {
-                return Err(format!(
-                    "MTP weight '{name}' packed size {} != graph tensor size {bytes}",
-                    data.len()
-                ));
-            }
-            dev.upload_h2d_chunked(&data, addr[name], stage)
-                .map_err(|e| format!("upload MTP weight '{name}': {e}"))?;
-            uploaded += bytes;
-        }
-        if verbose {
-            eprintln!(
-                "[gaudium] mtp: uploaded {:.2} GiB MTP head (tensors mtp.* of the target checkpoint) in {:.2}s",
-                uploaded as f64 / (1u64 << 30) as f64,
-                t0.elapsed().as_secs_f64()
-            );
-        }
-        self.pool = pool;
-        for r in self
-            .first
-            .values_mut()
-            .chain(self.ctx.values_mut())
-            .chain(self.ctxi.values_mut())
-        {
-            r.bind_shared_workspace(dev)
-                .map_err(|e| format!("bind {} ws: {e}", r.name))?;
-        }
-        Ok(())
-    }
-}
-
-/// After the trunk layers of a prefill tile: the MTP layer's K/V rows of the tile.
-pub(super) fn prefill_tile(eng: &mut Qwen3Engine, pos: u64, tile_len: u64) -> Result<(), String> {
-    let nch = chunks_for(pos + tile_len, eng.max_chunks);
-    let x_final = if (eng.spec.n_layers as usize).is_multiple_of(2) {
-        eng.pf_x0
-    } else {
-        eng.pf_x1
-    };
-    // Rows whose next token is an image token: `(emb_row, first_slot, count)` of the image's own
-    // embedding rows (row r embeds token r + 1). Works for both card-vision (D2D) and host-vision (H2D).
-    let image_runs: Vec<(usize, usize, usize)> = match eng.last_prompt_layout() {
-        Some(layout) if eng.vision.is_some() => layout
-            .overlaps_shifted(pos as usize, (pos + tile_len) as usize, 1)
-            .collect(),
-        _ => Vec::new(),
-    };
-    if eng.verbose && !image_runs.is_empty() {
-        let rows: usize = image_runs.iter().map(|r| r.2).sum();
-        eprintln!(
-            "[gaudium] mtp: prefill tile at row {pos} ({tile_len} rows): {rows} rows embed image tokens (image form of the context pass)"
-        );
-    }
-    let Qwen3Engine {
-        specdec,
-        dev,
-        spec,
-        cache,
-        driver_version,
-        stage_io,
-        pf_cursor,
-        embed_recipes,
-        vision,
-        ..
-    } = eng;
-    let rt: &mut SpecRuntime = specdec.as_mut().expect("spec runtime");
-    let SpecRuntime {
-        mtp,
-        prompt,
-        elf_hashes,
-        lmax,
-        ..
-    } = rt;
-    let m = mtp.as_mut().expect("mtp drafter");
-    let image = !image_runs.is_empty();
-    let recipes = if image { &mut m.ctxi } else { &mut m.ctx };
-    if let std::collections::hash_map::Entry::Vacant(slot) = recipes.entry((tile_len, nch)) {
-        let form = if image { "ctxi" } else { "ctx" };
-        let gb = if image {
-            build_ctx_graph_image(spec, tile_len, *lmax, nch, elf_hashes)
-        } else {
-            build_ctx_graph(spec, tile_len, *lmax, nch, elf_hashes)
-        };
-        let mut r = gb
-            .compile(Arc::clone(dev.api()), cache, driver_version)
-            .map_err(|e| format!("compile mtp {form} T={tile_len} C={nch}: {e}"))?;
-        r.bind_shared_workspace(dev)
-            .map_err(|e| format!("bind mtp {form} T={tile_len} C={nch} ws: {e}"))?;
-        slot.insert(r);
-    }
-    // the rows' next tokens; the last prompt position has none yet (the first block redoes it)
-    let n = tile_len as usize;
-    let buf = stage_io.as_mut_slice();
-    for i in 0..n {
-        let id = prompt.get(pos as usize + i + 1).copied().unwrap_or(0);
-        buf[i * 4..i * 4 + 4].copy_from_slice(&id.to_le_bytes());
-    }
-    dev.copy_h2d_pinned_sync(stage_io, n * 4, m.pool["mtp_ctx_ids"])
-        .map_err(|e| format!("mtp ctx ids H2D: {e}"))?;
-    if image {
-        // the rows' embeddings: the trunk's embed recipe of this tile length (the gather the
-        // text form runs inside its recipe), then the image slots' own rows over the pad rows
-        let mc_e = m.pool["mc_e"];
-        let emb_recipe = embed_recipes
-            .get(&tile_len)
-            .ok_or_else(|| format!("mtp ctxi: no embed recipe of {tile_len} rows"))?;
-        let mut emb_pool = BTreeMap::new();
-        emb_pool.insert("embed_table".to_string(), m.pool["embed_table"]);
-        emb_pool.insert("ids".to_string(), m.pool["mtp_ctx_ids"]);
-        emb_pool.insert("x0".to_string(), mc_e);
-        let emb_bind = select_exact_bindings(emb_recipe, &emb_pool)?;
-        emb_recipe
-            .launch_checked(dev, &emb_bind)
-            .map_err(|e| format!("launch mtp ctxi embed T={tile_len}: {e}"))?;
-        if let Some(tower) = vision.as_mut() {
-            tower.splice_tile_runs(dev, &image_runs, pos as usize, 1, mc_e)?;
-        }
-    }
-    let r = if image {
-        &m.ctxi[&(tile_len, nch)]
-    } else {
-        &m.ctx[&(tile_len, nch)]
-    };
-    let mut pool = m.pool.clone();
-    pool.insert("mtp_ctx_x".into(), x_final);
-    pool.insert("ctx_cursor".into(), *pf_cursor);
-    let exact = select_exact_bindings(r, &pool)?;
-    r.launch_checked(dev, &exact)
-        .map_err(|e| format!("launch mtp ctx T={tile_len} C={nch}: {e}"))
-}
-
-/// The first step's ids: `[first_tok, drafts ..]` (a tree: its nodes), drafted from the last
-/// prompt position `prompt_len - 1`. Returns `blk` ids (padded).
-pub(super) fn first_block(
-    eng: &mut Qwen3Engine,
-    first_tok: i32,
-    prompt_len: u64,
-    blk: usize,
-) -> Result<Vec<i32>, String> {
-    let mut ids = vec![first_tok; blk.max(1)];
-    for v in ids.iter_mut().skip(1) {
-        *v = 0;
-    }
-    let Some(&h0) = eng.head_scratch.get("h_final") else {
-        return Ok(ids);
-    };
-    if prompt_len < 2 {
-        // a one-token prompt ran the step recipe, not the prefill head: no hidden row to draft from
-        return Ok(ids);
-    }
-    let nch = chunks_for(prompt_len, eng.max_chunks);
-    let Qwen3Engine {
-        specdec,
-        dev,
-        spec,
-        cache,
-        driver_version,
-        stage_io,
-        ..
-    } = eng;
-    let rt: &mut SpecRuntime = specdec.as_mut().expect("spec runtime");
-    let SpecRuntime {
-        mtp,
-        elf_hashes,
-        lmax,
-        ..
-    } = rt;
-    let m = mtp.as_mut().expect("mtp drafter");
-    if m.needs_first_graph(nch) {
-        let mut r = m.first_graph(spec, *lmax, nch, elf_hashes)
-            .compile(Arc::clone(dev.api()), cache, driver_version)
-            .map_err(|e| format!("compile mtp first block C={nch}: {e}"))?;
-        r.bind_shared_workspace(dev)
-            .map_err(|e| format!("bind mtp first block C={nch} ws: {e}"))?;
-        m.first.insert(nch, r);
-    }
-    let buf = stage_io.as_mut_slice();
-    buf[0..4].copy_from_slice(&first_tok.to_le_bytes());
-    buf[64..68].copy_from_slice(&((prompt_len - 1) as i32).to_le_bytes());
-    dev.copy_h2d_pinned_batch_sync(
-        stage_io,
-        &[(0, 4, m.pool["mtp_tok0"]), (64, 4, m.pool["mtp_cur0"])],
-    )
-    .map_err(|e| format!("mtp first block H2D: {e}"))?;
-    let r = &m.first[&nch];
-    let mut pool = m.pool.clone();
-    pool.insert("mtp_h0".into(), h0);
-    let exact = select_exact_bindings(r, &pool)?;
-    r.launch_checked(dev, &exact)
-        .map_err(|e| format!("launch mtp first block: {e}"))?;
-    unsafe { dev.sync_stream(dev.compute_stream()) }
-        .map_err(|e| format!("sync mtp first block: {e}"))?;
-    let n = m.n_first.min(ids.len());
-    dev.copy_d2h_pinned_sync(m.pool["mtp_first_ids"], stage_io, n * 4)
-        .map_err(|e| format!("mtp first block D2H: {e}"))?;
-    for (dst, &c) in ids
-        .iter_mut()
-        .zip(stage_io.as_slice()[..n * 4].as_chunks::<4>().0)
-    {
-        *dst = i32::from_le_bytes(c);
-    }
-    Ok(ids)
 }
 
 #[cfg(test)]

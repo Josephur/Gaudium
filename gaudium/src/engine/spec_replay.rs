@@ -58,30 +58,6 @@ pub fn buffer_specs(spec: &ModelSpec, ns: u64) -> Vec<(String, u64)> {
     out
 }
 
-/// Adds the replay bindings of a step of parity `p` (reads set `p`, writes set `1 - p`).
-pub(super) fn bind(
-    pool: &mut BTreeMap<String, u64>,
-    addr: &BTreeMap<String, u64>,
-    gdn_state: &BTreeMap<usize, GdnLayerState>,
-    p: usize,
-) {
-    let q = 1 - p;
-    for (&l, st) in gdn_state {
-        pool.insert(format!("L{l}_S_in"), st.s[p]);
-        pool.insert(format!("L{l}_S_base"), st.s[q]);
-        for what in ["rpk", "rpd", "rpg"] {
-            pool.insert(
-                format!("L{l}_{what}_in"),
-                addr[&format!("sp_{what}{p}_L{l}")],
-            );
-            pool.insert(
-                format!("L{l}_{what}_out"),
-                addr[&format!("sp_{what}{q}_L{l}")],
-            );
-        }
-    }
-}
-
 /// Gated DeltaNet layer over `t` verify rows in the replay form (see the module text). `slot` =
 /// the previous step's accepted row, `cursor` = this step's cursor, `ns` = rows of the update
 /// buffers and slots of the conv-state ring.

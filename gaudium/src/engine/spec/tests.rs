@@ -282,8 +282,6 @@ fn a_host_fix_resumes_inside_the_step() {
     assert_eq!(host_fix(&[4], &[3, 5, 6], 10, 4).unwrap(), Some((2, 13, 6)));
     assert!(host_fix(&[4], &[1, 2, 3, 4, 5], 10, 4).is_err());
     assert!(host_fix(&[4], &[], 10, 4).is_err());
-    assert_eq!(host_hist_span(10, 3).unwrap(), (44, 56));
-    assert!(host_hist_span(u64::MAX, 1).is_err());
 }
 
 #[test]

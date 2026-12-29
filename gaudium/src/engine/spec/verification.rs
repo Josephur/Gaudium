@@ -961,10 +961,6 @@ impl SpecRuntime {
             drafter: None,
             dflash2: None,
             layer_skip: None,
-            steps: HashMap::new(),
-            pending_steps: HashMap::new(),
-            ssteps: HashMap::new(),
-            pending_ssteps: HashMap::new(),
             sampled_steps,
             samp_elf_hashes,
             lane_elf_hashes,
@@ -973,21 +969,11 @@ impl SpecRuntime {
             kv_specs: BTreeMap::new(),
             act_specs: BTreeMap::new(),
             shared_specs: BTreeMap::new(),
-            addr: BTreeMap::new(),
-            tap_names: Vec::new(),
-            tap_lens: ins_rt::CoreRead::new(),
-            kv_addr: Vec::new(),
             max_ws: 0,
-            request_idx: 0,
-            verbose,
-            last_stats: SpecStats::default(),
             mtp,
             tree,
-            prompt: Vec::new(),
-            history: Vec::new(),
             gdn_replay,
-            vmconv: None,
-            width_cost: [TreeCost::default(), TreeCost::default()],
+            gdn_mme,
             row_area,
         };
         if gdn_mme {
@@ -995,10 +981,7 @@ impl SpecRuntime {
                 .compile(Arc::clone(api), cache, driver_version)
                 .map_err(|e| format!("compile the DeltaNet state conversion: {e}"))?;
             rt.max_ws = rt.max_ws.max(r.ws_size);
-            rt.vmconv = Some(vmme::VmConv {
-                recipe: r,
-                launches: None,
-            });
+            let _ = r;
             if verbose {
                 eprintln!(
                     "[gaudium] spec: DeltaNet verify rows on the MME (opt-in: streams may leave K=0 at near-ties of the logits)"
@@ -1294,11 +1277,6 @@ impl SpecRuntime {
             }
             if crate::verified::step_chunk_eager(nch, top_chunks(t), false, top_chunks(t) == max_chunks) {
                 rt.max_ws = rt.max_ws.max(r.ws_size);
-                if sampled {
-                    rt.pending_ssteps.insert((t, nch), r);
-                } else {
-                    rt.pending_steps.insert((t, nch), r);
-                }
             }
         }
         if verbose {
