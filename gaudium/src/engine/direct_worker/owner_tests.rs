@@ -391,11 +391,11 @@ fn profile_and_filters_are_process_local() {
     // The isolated worker must make the same prompt plan as its parent.
     for selected in [None, Some(profile)] {
         let key = crate::engine::qwen4::direct::replay::PREFILL_COMMIT_ENV;
-        let child = command(selected);
+        let child = command(selected).unwrap();
         let inherited = child.get_envs().find(|(name, _)| *name == key).and_then(|(_, value)| value);
         assert_eq!(inherited, std::env::var_os(key).as_deref());
     }
-    let plain = command(None);
+    let plain = command(None).unwrap();
     for key in ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"] {
         let selected = plain
             .get_envs()
@@ -403,7 +403,7 @@ fn profile_and_filters_are_process_local() {
             .and_then(|(_, v)| v);
         assert_eq!(selected, std::env::var_os(key).as_deref());
     }
-    let cmd = command(Some(profile));
+    let cmd = command(Some(profile)).unwrap();
     let vars: std::collections::BTreeMap<_, _> = cmd
         .get_envs()
         .map(|(k, v)| (k.to_string_lossy().into_owned(), v.unwrap().to_owned()))

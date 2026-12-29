@@ -68,11 +68,12 @@ fn hello(codec: MediaCodec, most: (u32, u32)) -> Vec<u8> {
     [&most.0.to_le_bytes()[..], &most.1.to_le_bytes(), &memory(most).to_le_bytes(), &[u8::from(codec == MediaCodec::Hevc)]].concat()
 }
 
-/// The program that becomes the decoder: this one, told so by `argument`.
-fn program(argument: &str) -> Command {
-    let mut c = Command::new("/proc/self/exe");
+/// The program that becomes the decoder, told so by `argument`: the one that runs the engine's child
+/// entries, never whichever program happens to hold this library.
+fn program(argument: &str) -> Result<Command, String> {
+    let mut c = gaudium_base::child_program::command()?;
     c.arg(argument);
-    c
+    Ok(c)
 }
 
 /// The server's end of a decoder process, which is gone when this is.
@@ -249,7 +250,7 @@ pub(crate) fn decode_track<T: Clone + Send>(
     stop: &dyn Fn() -> Option<String>,
 ) -> Result<Vec<T>, String> {
     let open = |gone: &dyn Fn() -> bool| -> Result<Box<dyn Pictures>, String> {
-        Ok(Box::new(Decoder::spawn(program(ARGUMENT), track.codec, largest(track), (track.width, track.height), gone)?))
+        Ok(Box::new(Decoder::spawn(program(ARGUMENT)?, track.codec, largest(track), (track.width, track.height), gone)?))
     };
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let workers = processes(memory(largest(track)), HostMemory::read().available(), threads)?;

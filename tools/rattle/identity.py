@@ -36,6 +36,13 @@ HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 FORBIDDEN_LEGACY_COMMIT_PREFIXES = ("3237c1496",)
+# How a native executable is linked. Its record, its package and the choice of the release executable name it.
+NATIVE_LINK = "openrattle-native-unproved"
+# What a processor level needs of /proc/cpuinfo. `abm` is LZCNT. Linux lists the AVX flags only when it
+# saves the YMM state.
+PROCESSOR_FLAGS = {"x86-64-v3": frozenset((
+    "cx16", "lahf_lm", "popcnt", "sse4_1", "sse4_2", "ssse3",
+    "avx", "avx2", "bmi1", "bmi2", "f16c", "fma", "abm", "movbe", "xsave"))}
 STD_EXTENSIONS = ("rti", "rtc", "rtg", "rtb", "rto")
 WRAPPER_FILES = (
     "cargo",
@@ -447,7 +454,7 @@ def detect_host_cpu_features() -> dict[str, Any]:
                 _, _, rhs = line.partition(":")
                 flags.update(rhs.split())
                 break
-    v3_required = ("avx2", "bmi1", "bmi2", "fma")
+    v3_required = PROCESSOR_FLAGS["x86-64-v3"]
     v4_required = (
         "avx512f",
         "avx512bw",

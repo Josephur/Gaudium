@@ -14,6 +14,11 @@ static ALLOCATOR: gaudium::heap_meter::Meter = gaudium::heap_meter::Meter;
 fn main() {
     #[cfg(feature = "openrattle-native")]
     gaudium_base::process::run_queue_waiter();
+    // This program runs every child entry of the engine, and tells one that asks.
+    if gaudium::child_program::answered(&env::args().collect::<Vec<_>>()) {
+        return;
+    }
+    gaudium::child_program::serves_children();
     gaudium::set_build_commit(option_env!("GAUDIUM_BUILD_COMMIT"));
     // A decoder process has nothing of the server's: not its signals, its clock or its options.
     if env::args().nth(1).as_deref() == Some(gaudium::media::soft::process::ARGUMENT) {

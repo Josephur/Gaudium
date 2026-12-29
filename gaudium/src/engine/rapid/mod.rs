@@ -776,6 +776,8 @@ fn command(args: &[String]) -> Result<(), String> {
 }
 
 pub fn run() -> Result<(), String> {
+    // (this runner's own binary starts its card workers from itself)
+    crate::child_program::serves_children();
     // As serving does, ahead of the first thread. Every worker inherits it.
     crate::host_clock::ask();
     let args: Vec<_> = std::env::args().skip(1).collect();
