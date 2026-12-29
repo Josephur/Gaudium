@@ -1,0 +1,11 @@
+# Module ownership checks
+
+The ordinary Rust host suite checks the checked-in module trees for Gaudium, OpenRattle and the Rust wrapper in `gaudium/rattle`. The checks read sources and run without a card or an OpenRattle compiler. Run them from `gaudium/` with `cargo test --locked --lib family_imports_test`.
+
+- The model families, including Qwen Image, can use shared code and their own modules. Family code cannot import a sibling or reach one through a named re-export. `engine::shared` stays below all the families. Qwen Image also stays independent of the text worker hosts.
+- The Direct planning and contract modules named in the check, including Qwen Image configuration and weight planning, can use packet descriptions, shape facts and other host data. Live SDK sessions, device modules and worker entry points belong in execution. Composition modules such as `load_formats` select family implementations. The image HTTP adapter uses the job and session interface exported by Qwen Image and shared telemetry.
+- OpenRattle source and Rust wrappers keep imports within their topic. The model specifications and model text code can share the file layer's JSON parser. The source check rejects imports back into the host and device crates. Each Rust C declaration in the wrapper must bind to one exported OpenRattle symbol from the same topic. The check follows explicit `link_name` attributes. The trial shim has a root wrapper until that wrapper moves into a trial module or the shim is removed.
+
+The check takes module ownership from declarations, including inline modules and literal `#[path]` overrides. It follows qualified paths, import aliases and named re-exports, including leaves of grouped imports. It checks the target of a wildcard import. Review names introduced through wildcard exports and generated source separately. Feature-gated source declarations are also checked. Diagnostics identify the file and line, importing module and target path.
+
+The exceptions in the test name the exact importing module and target and give a removal condition. When an edge disappears, remove its exception with it. The OpenRattle symbol check covers the declarations and their owners. The linked OpenRattle tests check ABI behavior.

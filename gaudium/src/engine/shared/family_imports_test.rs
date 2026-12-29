@@ -1,30 +1,6 @@
-//! No model family names a sibling family, and nothing in `engine::shared` names a family: read off the sources.
-//! A family does not reach a sibling through a module that hosts several of them either ([`HOSTS`]).
-//!
-//! The modules of `engine` are walked from `engine/mod.rs` along their `mod` declarations (`#[path]` included, so
-//! a file with a neutral name belongs to the family that declares it). Every path that starts at `crate` or at
-//! `super`, in a `use` or written in place, is resolved to the module it names.
-
+//! Dependency checks over the checked-in Rust and OpenRattle module trees.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-
-const FAMILIES: [&str; 6] = ["qwen3", "qwen4", "gemma4", "muse_glimmer", "inkling2", "nemochonk"];
-
-/// Modules above the families that run the engines of more than one of them. A family that names one would
-/// reach its sibling through it.
-const HOSTS: [&str; 1] = ["direct_worker"];
-
-/// The sibling imports that are left, each with the reason it is still here: none. A fixed entry fails the test
-/// until it is taken out, so the list only gets shorter.
-const LEFT: [(&str, &str, &str); 0] = [];
-
-/// The names of a host that a family still carries, each with the reason. They are names for callers outside
-/// the engine, never a use by the family itself.
-const HOST_NAMES: [(&str, &str, &str); 1] = [(
-    "qwen4/direct/mod.rs",
-    "engine::direct_worker",
-    "the server starts and checks the worker as `qwen4::direct::worker`; the name goes when those calls name the host",
-)];
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
@@ -76,6 +52,9 @@ fn tokens(src: &str) -> Vec<(Tok, usize)> {
             out.push((Tok::Text(text(start, j)), line));
             line += b[i..j].iter().filter(|&&c| c == b'\n').count();
             i = j + close.len();
+        } else if rest.starts_with(b"r#") && rest.get(2).is_some_and(|&c| word(c)) {
+            // Raw identifiers have the same module name as an ordinary identifier.
+            i += 2;
         } else if c == b'\'' {
             // a character (`'x'`, `'\n'`, `'\u{..}'`) or the tick of a lifetime
             let len = if rest.get(1) == Some(&b'\\') {
@@ -102,191 +81,904 @@ fn tokens(src: &str) -> Vec<(Tok, usize)> {
     out
 }
 
-/// The paths a `use` tree that starts at `t[*i]` names, each as its segments. Leaves `*i` behind the tree.
-fn use_tree(t: &[(Tok, usize)], i: &mut usize, prefix: &[String], out: &mut Vec<Vec<String>>) {
+type Module = Vec<String>;
+type Scope = Vec<usize>;
+
+fn segments(path: &str) -> Module {
+    path.split("::").map(str::to_owned).collect()
+}
+
+fn starts(path: &[String], prefix: &str) -> bool {
+    let mut actual = path.iter().map(String::as_str);
+    prefix.split("::").all(|part| actual.next() == Some(part))
+}
+
+#[derive(Clone, Debug)]
+struct Import {
+    path: Module,
+    name: String,
+}
+
+/// Read the leaves of a use tree, including the name each leaf introduces.
+fn use_tree(t: &[(Tok, usize)], i: &mut usize, prefix: &[String], out: &mut Vec<Import>) {
     let mut path = prefix.to_vec();
-    loop {
-        match t.get(*i).map(|x| &x.0) {
-            Some(Tok::Word(w)) if w == "as" => *i += 2,
-            Some(Tok::Word(w)) => {
-                path.push(w.clone());
-                *i += 1;
+    if t.get(*i).is_some_and(|x| x.0 == Tok::Sep) {
+        *i += 1;
+    }
+    while let Some((Tok::Word(word), _)) = t.get(*i) {
+        path.push(word.clone());
+        *i += 1;
+        if !t.get(*i).is_some_and(|x| x.0 == Tok::Sep) {
+            break;
+        }
+        *i += 1;
+    }
+
+    if t.get(*i).is_some_and(|x| x.0 == Tok::Punct('{')) {
+        *i += 1;
+        while !t.get(*i).is_some_and(|x| x.0 == Tok::Punct('}')) {
+            use_tree(t, i, &path, out);
+            if !t.get(*i).is_some_and(|x| x.0 == Tok::Punct(',')) {
+                // A closing brace ends the group. Stop on unrecognized tokens too.
+                break;
             }
-            Some(Tok::Sep) => *i += 1,
-            Some(Tok::Punct('*')) => *i += 1,
-            Some(Tok::Punct('{')) => {
-                *i += 1;
-                while !matches!(t.get(*i).map(|x| &x.0), Some(Tok::Punct('}')) | None) {
-                    use_tree(t, i, &path, out);
-                    if matches!(t.get(*i).map(|x| &x.0), Some(Tok::Punct(','))) {
-                        *i += 1;
-                    }
-                }
-                *i += 1;
-                return;
-            }
-            _ => break,
+            *i += 1;
+        }
+        *i += usize::from(t.get(*i).is_some_and(|x| x.0 == Tok::Punct('}')));
+        return;
+    }
+
+    let Some(last) = path.last() else { return };
+    let mut name = last.clone();
+    if last == "self" && path.len() > prefix.len() && !prefix.is_empty() {
+        path.pop();
+        name = path.last().unwrap().clone();
+    }
+    if t.get(*i).is_some_and(|x| x.0 == Tok::Punct('*')) {
+        name = "*".to_owned();
+        *i += 1;
+    } else if let [(Tok::Word(as_word), _), (Tok::Word(alias), _), ..] = &t[*i..] {
+        if as_word == "as" {
+            name = alias.clone();
+            *i += 2;
         }
     }
-    out.push(path);
-}
-
-/// The family a module of `engine` belongs to, by the name of its top module.
-fn family(module: &[String]) -> Option<&'static str> {
-    let top = module.get(1)?;
-    FAMILIES.into_iter().find(|f| top == f || top.strip_prefix(f).is_some_and(|rest| rest.starts_with('_')))
-}
-
-/// `path` as written in the module `at`, as the module it names from the crate's root (`None`: not one of ours).
-fn resolved(path: &[String], at: &[String]) -> Option<Vec<String>> {
-    match path.first().map(String::as_str) {
-        Some("crate") => Some(path[1..].to_vec()),
-        Some("self") => Some([at, &path[1..]].concat()),
-        Some("super") => {
-            let ups = path.iter().take_while(|s| *s == "super").count();
-            (ups <= at.len()).then(|| [&at[..at.len() - ups], &path[ups..]].concat())
-        }
-        _ => None,
+    if !path.is_empty() {
+        out.push(Import { path, name });
     }
 }
 
-struct Found {
-    files: usize,
-    in_family: usize,
-    /// (file, module named) and the first line that names it
-    bad: BTreeMap<(String, String), usize>,
+#[derive(Clone, Debug)]
+struct Site {
+    file: String,
+    module: Module,
+    line: usize,
 }
 
-/// Walks the modules of `engine` and collects every path that crosses the rule.
-fn scan() -> Found {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine");
-    let mut queue: VecDeque<(PathBuf, Vec<String>)> = VecDeque::from([(root.join("mod.rs"), vec!["engine".to_string()])]);
-    let mut found = Found { files: 0, in_family: 0, bad: BTreeMap::new() };
-    let mut seen = BTreeSet::new();
-    while let Some((file, module)) = queue.pop_front() {
-        let Ok(src) = std::fs::read_to_string(&file) else { continue };
-        if !seen.insert(file.clone()) {
-            continue;
-        }
-        found.files += 1;
-        found.in_family += usize::from(family(&module).is_some());
-        let name = file.strip_prefix(&root).unwrap().to_str().unwrap().to_string();
-        // where `mod x;` of this file looks: beside a `mod.rs`, else in the directory named after the file
-        let here = file.parent().unwrap().to_path_buf();
-        let below = if file.ends_with("mod.rs") { here.clone() } else { here.join(file.file_stem().unwrap()) };
-        let t = tokens(&src);
-        let (mut at, mut inline, mut depth, mut named, mut i) = (module.clone(), Vec::<usize>::new(), 0usize, None::<String>, 0);
+impl Site {
+    fn diagnostic(&self, target: &str, rule: &str) -> String {
+        format!(
+            "{}:{} [{}] -> {target}: {rule}",
+            self.file,
+            self.line,
+            self.module.join("::")
+        )
+    }
+}
+
+struct Reference {
+    site: Site,
+    scope: Scope,
+    path: Module,
+    // Only import declarations introduce a name. In-place paths never qualify for a re-export exception.
+    import: Option<(String, bool)>,
+}
+
+#[derive(Default)]
+struct Tree {
+    modules: BTreeSet<Module>,
+    references: Vec<Reference>,
+    imports: BTreeMap<(Module, Scope, String), Vec<usize>>,
+    overrides: Vec<(Site, Module, String)>,
+    override_targets: BTreeMap<Module, Vec<Module>>,
+    exports: Vec<(Site, String)>,
+    bindings: Vec<(Site, String)>,
+}
+
+impl Tree {
+    fn visit(&mut self, file: &str, module: Module, src: &str) -> Vec<(Module, Vec<String>)> {
+        self.modules.insert(module.clone());
+        let file_path = Path::new(file);
+        let here = file_path.parent().unwrap();
+        let stem = file_path.file_stem().unwrap().to_str().unwrap();
+        let below = if ["lib", "mod"].contains(&stem) {
+            here.to_path_buf()
+        } else {
+            here.join(stem)
+        };
+        let suffix = file_path.extension().unwrap().to_str().unwrap();
+        let t = tokens(src);
+        let mut children = Vec::new();
+        let mut at = module.clone();
+        let mut braces = Scope::new();
+        let mut inline = Vec::new();
+        let mut foreign = None;
+        let mut path_attr = None;
+        let mut link_name = None;
+        let mut public = false;
+        let mut i = 0;
+
         while i < t.len() {
             let is = |k: usize, w: &str| matches!(t.get(k), Some((Tok::Word(x), _)) if x == w);
-            let line = t[i].1;
+            let punct = |k: usize, c| t.get(k).is_some_and(|x| x.0 == Tok::Punct(c));
+            let scope = || braces[inline.last().map_or(0, |d| d + 1)..].to_vec();
+            let site = || Site {
+                file: file.to_owned(),
+                module: at.clone(),
+                line: t[i].1,
+            };
             match &t[i].0 {
-                Tok::Punct('{') => depth += 1,
+                Tok::Punct('{') => braces.push(i),
                 Tok::Punct('}') => {
-                    depth -= 1;
-                    if inline.last() == Some(&depth) {
+                    braces.pop();
+                    if inline.last() == Some(&braces.len()) {
                         inline.pop();
                         at.pop();
                     }
-                }
-                // #[path = "file.rs"]
-                Tok::Punct('#') if is(i + 2, "path") => {
-                    if let Some((Tok::Text(p), _)) = t.get(i + 4) {
-                        named = Some(p.clone());
+                    if foreign == Some(braces.len()) {
+                        foreign = None;
                     }
                 }
-                Tok::Word(w) if w == "mod" && !matches!(t.get(i.wrapping_sub(1)), Some((Tok::Sep, _))) => {
-                    if let (Some((Tok::Word(child), _)), Some((next, _))) = (t.get(i + 1), t.get(i + 2)) {
-                        let mut path = at.clone();
-                        path.push(child.clone());
-                        if *next == Tok::Punct('{') {
-                            inline.push(depth);
-                            at = path;
-                        } else if *next == Tok::Punct(';') {
-                            let nested = at[module.len()..].iter().fold(below.clone(), |d, m| d.join(m));
-                            match named.take() {
-                                Some(p) => queue.push_back((if inline.is_empty() { here.join(p) } else { nested.join(p) }, path)),
-                                None => {
-                                    queue.push_back((nested.join(format!("{child}.rs")), path.clone()));
-                                    queue.push_back((nested.join(child).join("mod.rs"), path));
-                                }
-                            }
+                Tok::Punct('#')
+                    if punct(i + 1, '[') || (punct(i + 1, '!') && punct(i + 2, '[')) =>
+                {
+                    if let Some((Tok::Text(value), _)) = t.get(i + 4) {
+                        if is(i + 2, "path") {
+                            path_attr = Some(value.clone());
+                        } else if is(i + 2, "link_name") {
+                            link_name = Some(value.clone());
                         }
-                        named = None;
                     }
-                }
-                Tok::Word(w) if w == "use" => {
-                    let (mut paths, mut k) = (Vec::new(), i + 1);
-                    use_tree(&t, &mut k, &[], &mut paths);
-                    for p in paths {
-                        judge(&p, &at, &name, line, &mut found.bad);
+                    // Attributes can contain bracketed arrays. Skip the complete attribute.
+                    let mut depth = 1;
+                    i += if punct(i + 1, '!') { 3 } else { 2 };
+                    while i < t.len() && depth > 0 {
+                        depth += usize::from(punct(i, '['));
+                        depth -= usize::from(punct(i, ']'));
+                        i += 1;
                     }
-                    i = k;
                     continue;
                 }
-                Tok::Word(w) if ["crate", "super", "self"].contains(&w.as_str()) && !matches!(t.get(i.wrapping_sub(1)), Some((Tok::Sep, _))) => {
-                    let mut p = vec![w.clone()];
-                    while let (Some((Tok::Sep, _)), Some((Tok::Word(x), _))) = (t.get(i + 1), t.get(i + 2)) {
-                        p.push(x.clone());
+                Tok::Word(w) if w == "pub" => {
+                    public = true;
+                    if punct(i + 1, '(') {
                         i += 2;
+                        while i < t.len() && !punct(i, ')') {
+                            i += 1;
+                        }
                     }
-                    judge(&p, &at, &name, line, &mut found.bad);
+                    i += 1;
+                    continue;
+                }
+                Tok::Word(w) if w == "mod" => {
+                    if let Some((Tok::Word(child), _)) = t.get(i + 1) {
+                        let mut name = at.clone();
+                        name.push(child.clone());
+                        if punct(i + 2, '{') {
+                            self.modules.insert(name.clone());
+                            inline.push(braces.len());
+                            at = name;
+                        } else if punct(i + 2, ';') {
+                            let nested = at[module.len()..]
+                                .iter()
+                                .fold(below.clone(), |dir, part| dir.join(part));
+                            let candidates = if let Some(path) = path_attr.take() {
+                                let dir = if inline.is_empty() { here } else { &nested };
+                                let file = portable_path(&dir.join(path));
+                                self.overrides.push((site(), name.clone(), file.clone()));
+                                vec![file]
+                            } else {
+                                let mut files = vec![
+                                    portable_path(&nested.join(format!("{child}.{suffix}"))),
+                                    portable_path(
+                                        &nested.join(child).join(format!("mod.{suffix}")),
+                                    ),
+                                ];
+                                if suffix == "rt" {
+                                    files.push(portable_path(&nested.join(format!("{child}.rs"))));
+                                }
+                                files
+                            };
+                            children.push((name, candidates));
+                        }
+                    }
+                    path_attr = None;
+                }
+                Tok::Word(w) if w == "use" || (w == "extern" && is(i + 1, "crate")) => {
+                    let mut end = i + if w == "use" { 1 } else { 2 };
+                    let mut imports = Vec::new();
+                    use_tree(&t, &mut end, &[], &mut imports);
+                    for Import { path, name } in imports {
+                        if name != "_" {
+                            self.imports
+                                .entry((at.clone(), scope(), name.clone()))
+                                .or_default()
+                                .push(self.references.len());
+                        }
+                        self.references.push(Reference {
+                            site: site(),
+                            scope: scope(),
+                            path,
+                            import: Some((name, public)),
+                        });
+                    }
+                    i = end;
+                    public = false;
+                    continue;
+                }
+                Tok::Word(w)
+                    if w == "extern"
+                        && matches!(t.get(i + 1), Some((Tok::Text(abi), _)) if abi == "C") =>
+                {
+                    if punct(i + 2, '{') {
+                        foreign = Some(braces.len());
+                    } else if is(i + 2, "fn") {
+                        if let Some((Tok::Word(name), _)) = t.get(i + 3) {
+                            if public && name.starts_with("gr_") {
+                                self.exports.push((site(), name.clone()));
+                            }
+                        }
+                    }
+                }
+                Tok::Word(w) if w == "fn" && foreign.is_some_and(|d| d + 1 == braces.len()) => {
+                    if let Some((Tok::Word(name), _)) = t.get(i + 1) {
+                        self.bindings
+                            .push((site(), link_name.take().unwrap_or_else(|| name.clone())));
+                    }
+                }
+                Tok::Word(w) if t.get(i + 1).is_some_and(|x| x.0 == Tok::Sep) => {
+                    let mut path = vec![w.clone()];
+                    let mut end = i;
+                    while let (Some((Tok::Sep, _)), Some((Tok::Word(part), _))) =
+                        (t.get(end + 1), t.get(end + 2))
+                    {
+                        path.push(part.clone());
+                        end += 2;
+                    }
+                    if path.len() > 1 {
+                        self.references.push(Reference {
+                            site: site(),
+                            scope: scope(),
+                            path,
+                            import: None,
+                        });
+                        i = end;
+                    }
                 }
                 _ => {}
             }
+            public = false;
             i += 1;
         }
+        children
     }
-    found
+
+    fn walk(root: &str, read: impl Fn(&str) -> Option<String>) -> Self {
+        let mut tree = Self::default();
+        let mut pending = VecDeque::from([(Vec::new(), vec![root.to_owned()])]);
+        while let Some((module, candidates)) = pending.pop_front() {
+            let (file, src) = candidates
+                .iter()
+                .find_map(|f| read(f).map(|s| (f, s)))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "module {} has no source at {candidates:?}",
+                        module.join("::")
+                    )
+                });
+            pending.extend(tree.visit(file, module, &src));
+        }
+        let source_dir = Path::new(root).parent().unwrap();
+        for (_, declared, file) in &tree.overrides {
+            if let Ok(relative) = Path::new(file).strip_prefix(source_dir) {
+                let without_extension = relative.with_extension("");
+                let natural = if without_extension.ends_with("mod") {
+                    without_extension.parent().unwrap()
+                } else {
+                    &without_extension
+                };
+                let module = natural.iter().map(|s| s.to_str().unwrap().to_owned()).collect();
+                tree.override_targets.entry(declared.clone()).or_default().push(module);
+            }
+        }
+        tree
+    }
+
+    /// Resolve a reference and the intermediate paths it names. For example, a re-export of
+    /// a generic type from a sibling still crosses that sibling even if the type lives below it.
+    fn targets(&self, source: usize) -> BTreeSet<Module> {
+        let mut targets = BTreeSet::new();
+        let mut pending = vec![(source, self.references[source].path.clone(), Vec::new())];
+        while let Some((index, path, trail)) = pending.pop() {
+            if trail.contains(&index) {
+                continue;
+            }
+            let r = &self.references[index];
+            let mut trail = trail;
+            trail.push(index);
+            let at = &r.site.module;
+            let target = match path.first().map(String::as_str) {
+                Some("crate") => path[1..].to_vec(),
+                Some("self") => [at.as_slice(), &path[1..]].concat(),
+                Some("super") => {
+                    let ups = path.iter().take_while(|s| *s == "super").count();
+                    let Some(depth) = at.len().checked_sub(ups) else {
+                        continue;
+                    };
+                    [&at[..depth], &path[ups..]].concat()
+                }
+                Some(head) => {
+                    let binding = (0..=r.scope.len()).rev().find_map(|depth| {
+                        self.imports
+                            .get(&(at.clone(), r.scope[..depth].to_vec(), head.to_owned()))
+                            .filter(|ids| ids.iter().any(|id| !trail.contains(id)))
+                    });
+                    if let Some(ids) = binding {
+                        for &id in ids {
+                            pending.push((
+                                id,
+                                [&self.references[id].path, &path[1..]].concat(),
+                                trail.clone(),
+                            ));
+                        }
+                        continue;
+                    }
+                    let child = [at.as_slice(), &path[..1]].concat();
+                    if self.modules.contains(&child) {
+                        [at.as_slice(), &path].concat()
+                    } else {
+                        path
+                    }
+                }
+                None => continue,
+            };
+            // Follow aliases even when they were named through an absolute or parent path.
+            for j in 0..target.len() {
+                if let Some(ids) =
+                    self.imports
+                        .get(&(target[..j].to_vec(), Scope::new(), target[j].clone()))
+                {
+                    for &id in ids {
+                        pending.push((
+                            id,
+                            [&self.references[id].path, &target[j + 1..]].concat(),
+                            trail.clone(),
+                        ));
+                    }
+                }
+            }
+            for j in 1..=target.len() {
+                if let Some(origins) = self.override_targets.get(&target[..j]) {
+                    for origin in origins {
+                        targets.insert([origin.as_slice(), &target[j..]].concat());
+                    }
+                }
+            }
+            targets.insert(target);
+        }
+        targets
+    }
 }
 
-/// Adds `path`, written in the module `at` of `file`, when it leaves a family for a sibling or `shared` for any.
-fn judge(path: &[String], at: &[String], file: &str, line: usize, bad: &mut BTreeMap<(String, String), usize>) {
-    let Some(target) = resolved(path, at).filter(|p| p.first().is_some_and(|s| s == "engine")) else { return };
-    let (from, to) = (family(at), family(&target));
-    let shared = at.get(1).is_some_and(|m| m == "shared");
-    let host = target.get(1).is_some_and(|m| HOSTS.contains(&m.as_str()));
-    if to.is_some() && (shared || from.is_some_and(|f| Some(f) != to)) {
-        bad.entry((file.to_string(), target[..target.len().min(4)].join("::"))).or_insert(line);
-    } else if host && (shared || from.is_some()) {
-        bad.entry((file.to_string(), target[..2].join("::"))).or_insert(line);
+fn portable_path(path: &Path) -> String {
+    use std::path::Component;
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                assert!(clean.pop(), "module path leaves source tree: {path:?}")
+            }
+            Component::CurDir => {}
+            _ => clean.push(part),
+        }
     }
+    clean.to_str().unwrap().to_owned()
 }
 
-/// The rule that lets each family become a crate of its own: a family reaches a sibling only through what both
-/// share, and what they share reaches no family.
-// TODO(rusty-bends-overhaul): the import graph of the families is a forest under `engine::shared`.
+const FAMILIES: &[&str] = &[
+    "qwen3",
+    "qwen4",
+    "qwen_image",
+    "gemma4",
+    "muse_glimmer",
+    "inkling2",
+    "nemochonk",
+];
+
+fn family(path: &[String]) -> Option<&'static str> {
+    if !starts(path, "engine") {
+        return None;
+    }
+    let top = path.get(1)?;
+    FAMILIES
+        .iter()
+        .copied()
+        .find(|f| top == f || top.strip_prefix(f).is_some_and(|s| s.starts_with('_')))
+}
+
+fn has_prefix(path: &[String], prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|p| starts(path, p))
+}
+
+fn device(path: &[String]) -> bool {
+    has_prefix(path, &[
+        "gaudium_card", "g2cf_exec::runtime", "g2cf_exec::scal", "g2cf_exec::pdma",
+        "g2cf_exec::dmabuf", "g2cf_exec::dec", "g2cf_exec::firmware",
+        "engine::direct_owner", "engine::direct_load", "engine::direct_worker",
+        "engine::direct_batch_worker", "engine::qwen_image::direct", "engine::qwen_image::direct_flow",
+    ]) || (family(path).is_some() && path.iter().skip(2).any(|s| s == "device"))
+        // A whole SDK import or glob makes its live API available under a new name.
+        || path == ["g2cf_exec"]
+}
+
+fn planning(path: &[String]) -> bool {
+    has_prefix(
+        path,
+        &[
+            "engine::direct_graph",
+            "engine::direct_abi",
+            "engine::direct_windows",
+            "engine::direct_order",
+            "engine::direct_schedule",
+            "engine::direct_plans",
+            "engine::prefill_shapes",
+            "engine::direct_vit::plan",
+            "engine::qwen4::direct::planner",
+            "engine::gemma4::direct::plan",
+            "engine::inkling2::direct::plan",
+            "engine::nemochonk::experts::direct_kernels::contracts",
+            "engine::nemochonk::experts::direct_kernels::contracts_v2",
+            "engine::nemochonk::experts::direct_kernels::contracts_wave",
+            "engine::qwen_image::config",
+            "engine::qwen_image::weights",
+        ],
+    )
+}
+
+/// These exact interfaces still cross a boundary today. A removed edge must remove its entry.
+#[rustfmt::skip]
+const LEGACY: &[(&str, &str, &[&str], &str)] = &[
+    ("src/engine/direct_graph.rs", "engine::direct_graph", &["g2cf_exec::runtime::dag::DagBinder", "g2cf_exec::runtime::dag::DagSession", "g2cf_exec::runtime::dag::PreparedDag"], "move graph binding and preparation to the executor"),
+    ("src/engine/direct_abi.rs", "engine::direct_abi", &["g2cf_exec::runtime::dag::DagBinder", "g2cf_exec::runtime::dag::DagSession", "g2cf_exec::runtime::dag::StagedKernel"], "move kernel staging out of ABI validation"),
+    ("src/engine/direct_windows.rs", "engine::direct_windows", &["g2cf_exec::runtime::dag::DagSession", "g2cf_exec::runtime::dag::StagedKernel"], "move resident kernel staging to the executor"),
+    ("src/engine/gemma4/direct/plan.rs", "engine::gemma4::direct::plan", &["engine::direct_owner::STOCK_RESERVE"], "pass the stock reserve into the planner"),
+    ("src/engine/qwen4/direct/planner.rs", "engine::qwen4::direct::planner", &["gaudium_card::synapse::ffi::SynDataType", "gaudium_card::synapse::ffi::SynDataType::Bf16", "gaudium_card::synapse::ffi::SynDataType::Float", "gaudium_card::synapse::ffi::SynDataType::Fp8_143", "gaudium_card::synapse::graph::GraphBuilder", "gaudium_card::synapse::graph::NodeId", "gaudium_card::synapse::graph::NodeIoView", "gaudium_card::synapse::graph::TensorId", "gaudium_card::synapse::graph::TensorView"], "pass graph facts to the planner without Synapse types"),
+    ("src/engine/qwen4/direct/planner/rows.rs", "engine::qwen4::direct::planner::rows", &["gaudium_card::synapse::graph::GraphBuilder", "gaudium_card::synapse::graph::GraphBuilder::new", "gaudium_card::synapse::graph::NodeIoView"], "pass row and layout facts without a Synapse graph"),
+    ("src/engine/qwen4/direct/planner/attention.rs", "engine::qwen4::direct::planner::attention", &["gaudium_card::synapse::graph::NodeIoView"], "pass the attention view without a Synapse graph"),
+    ("src/engine/qwen4/direct/planner/storage.rs", "engine::qwen4::direct::planner::storage", &["gaudium_card::synapse::graph::GraphBuilder"], "pass storage facts without a Synapse graph"),
+    ("src/engine/gemma4/direct/plan.rs", "engine::gemma4::direct::plan::tests", &["gaudium_card::synapse::recipe_cache::sha256_hex"], "use a host hash for plan fixtures"),
+    ("src/engine/inkling2/direct/plan.rs", "engine::inkling2::direct::plan", &["engine::direct_owner", "engine::direct_owner::stock_total", "engine::direct_owner::stock_report", "engine::direct_owner::wide_commands", "gaudium_card::synapse::graph::GraphBuilder"], "move stock accounting into planning and pass graph facts into it"),
+];
+
+fn engine_rule(from: &[String], to: &[String]) -> Option<&'static str> {
+    let source = family(from);
+    let target = family(to);
+    let shared = starts(from, "engine::shared");
+    let planner = planning(from);
+    if target.is_some() && source != target && (source.is_some() || shared || planner) {
+        return Some("sibling family dependency");
+    }
+    if ((source.is_some() || shared) && starts(to, "engine::direct_worker"))
+        || ((source == Some("qwen_image") || shared) && starts(to, "engine::direct_batch_worker"))
+    {
+        return Some("multi-family worker dependency");
+    }
+    if planner && device(to) {
+        return Some("device dependency in planning or contracts");
+    }
+    if starts(from, "server::images") {
+        if target.is_some_and(|f| f != "qwen_image") {
+            return Some("image HTTP adapter dependency on a text family");
+        }
+        // These job and lifecycle types are intentionally exported by qwen_image.
+        let image_api = has_prefix(
+            to,
+            &[
+                "engine::qwen_image::direct::ImageJob",
+                "engine::qwen_image::direct::lanes::ImageJob",
+                "engine::qwen_image::direct::Prepared",
+                "engine::qwen_image::direct::ResidentSession",
+                "engine::qwen_image::direct::host",
+                "engine::qwen_image::direct::lanes::host",
+                "gaudium_card::live_report",
+                "gaudium_card::live_profile",
+            ],
+        );
+        if device(to) && !image_api {
+            return Some("device dependency in the image HTTP adapter");
+        }
+    }
+    None
+}
+
+fn engine_violations(tree: &Tree, require_legacy: bool) -> BTreeSet<String> {
+    let mut bad = BTreeSet::new();
+    let mut legacy_seen = BTreeSet::new();
+    let mut worker_name = false;
+    for (index, r) in tree.references.iter().enumerate() {
+        let from = &r.site.module;
+        if family(from).is_none()
+            && !planning(from)
+            && !has_prefix(from, &["engine::shared", "server::images"])
+        {
+            continue;
+        }
+        for target in tree.targets(index) {
+            let Some(rule) = engine_rule(from, &target) else {
+                continue;
+            };
+            let name = target.join("::");
+            if LEGACY.iter().any(|(file, module, allowed, _)| {
+                r.site.file == *file
+                    && from.join("::") == *module
+                    && allowed.contains(&name.as_str())
+                    && r.import.as_ref().is_none_or(|(alias, _)| alias != "*")
+            }) {
+                legacy_seen.insert((r.site.file.as_str(), name));
+            } else if r.site.file == "src/engine/qwen4/direct/mod.rs"
+                && from == &segments("engine::qwen4::direct")
+                && r.path == segments("crate::engine::direct_worker")
+                && name == "engine::direct_worker"
+                && r.import
+                    .as_ref()
+                    .is_some_and(|(alias, public)| *public && alias == "worker")
+            {
+                // Remove when callers start the worker through engine::direct_worker.
+                worker_name = true;
+            } else {
+                bad.insert(r.site.diagnostic(&name, rule));
+            }
+        }
+    }
+    for (site, _, file) in &tree.overrides {
+        if let Some(rest) = file.strip_prefix("src/engine/") {
+            let physical = segments(&format!(
+                "engine::{}",
+                rest.trim_end_matches(".rs").replace('/', "::")
+            ));
+            if let Some(rule) = engine_rule(&site.module, &physical) {
+                bad.insert(site.diagnostic(file, rule));
+            }
+        }
+    }
+    if require_legacy {
+        for &(file, _, paths, removal) in LEGACY {
+            for &path in paths {
+                if !legacy_seen.contains(&(file, path.to_owned())) {
+                    bad.insert(format!(
+                        "{file} -> {path}: remove stale exception ({removal})"
+                    ));
+                }
+            }
+        }
+        if !worker_name {
+            bad.insert("remove the stale Qwen 4 worker re-export exception".to_owned());
+        }
+    }
+    bad
+}
+
+fn rattle_import_violations(tree: &Tree, root: &str) -> BTreeSet<String> {
+    let mut bad = BTreeSet::new();
+    for (index, r) in tree.references.iter().enumerate() {
+        for target in tree.targets(index) {
+            let Some(to) = target.first().map(String::as_str) else {
+                continue;
+            };
+            let from = r.site.module.first().map(String::as_str);
+            let rule = if matches!(to, "gaudium" | "g2cf_exec" | "g2cf_proto" | "g2cf_mme_desc")
+                || to.starts_with("gaudium_")
+            {
+                "OpenRattle and its Rust bindings must stay below the host and device crates"
+            } else if from.is_some_and(|from| from != to) && tree.modules.contains(&target[..1]) {
+                if matches!(from, Some("model_spec" | "model_text" | "nemochonk_spec"))
+                    && starts(&target, "files::json")
+                {
+                    continue;
+                }
+                "OpenRattle topics can depend on their own modules and the shared JSON parser"
+            } else {
+                continue;
+            };
+            bad.insert(r.site.diagnostic(&target.join("::"), rule));
+        }
+    }
+    for (site, _, file) in &tree.overrides {
+        let Some(relative) = file.strip_prefix(root) else {
+            bad.insert(site.diagnostic(file, "OpenRattle path override leaves its source tree"));
+            continue;
+        };
+        let top = relative.split(['/', '.']).next().unwrap();
+        if site.module.first().is_some_and(|from| from != top)
+            && tree.modules.contains(&[top.to_owned()][..])
+        {
+            bad.insert(site.diagnostic(file, "OpenRattle path override enters another topic"));
+        }
+    }
+    bad
+}
+
+fn binding_violations(host: &Tree, rattle: &Tree) -> BTreeSet<String> {
+    let mut bad = BTreeSet::new();
+    let mut exports = BTreeMap::new();
+    for (site, name) in &rattle.exports {
+        if exports.insert(name, site).is_some() {
+            bad.insert(site.diagnostic(name, "duplicate OpenRattle export"));
+        }
+    }
+    let mut bound = BTreeSet::new();
+    for (site, name) in &host.bindings {
+        let Some(export) = exports.get(name) else {
+            bad.insert(site.diagnostic(name, "C binding has no OpenRattle export"));
+            continue;
+        };
+        if !bound.insert(name) {
+            bad.insert(site.diagnostic(name, "duplicate Rust binding for OpenRattle export"));
+        }
+        // The optional trial shim is exposed at the Rust root. Drop the mapping if the
+        // Rust wrapper moves into a trial module or the shim is removed.
+        let trial =
+            name == "gr_trial_panic" && site.module.is_empty() && export.module == ["trial"];
+        if !trial && site.module.first() != export.module.first() {
+            bad.insert(site.diagnostic(
+                name,
+                &format!(
+                    "C binding belongs to {} [{}]",
+                    export.file,
+                    export.module.join("::")
+                ),
+            ));
+        }
+    }
+    for (name, site) in exports {
+        if !bound.contains(name) {
+            bad.insert(site.diagnostic(name, "OpenRattle export has no Rust binding"));
+        }
+    }
+    bad
+}
+
+fn disk_tree(root: &str) -> Tree {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    Tree::walk(root, |f| match std::fs::read_to_string(crate_dir.join(f)) {
+        Ok(src) => Some(src),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => panic!("{f}: {err}"),
+    })
+}
+
 #[test]
 fn no_sibling_model_family_imports() {
-    let found = scan();
-    // the walk reached the engine: every family has files, and the sources are not a handful
-    assert!(found.files > 400 && found.in_family > 250, "{} files, {} in a family", found.files, found.in_family);
-    let left: BTreeSet<(String, String)> = LEFT.iter().chain(&HOST_NAMES).map(|(f, p, _)| (f.to_string(), p.to_string())).collect();
-    let new: Vec<_> = found.bad.iter().filter(|(k, _)| !left.contains(*k)).map(|((f, p), line)| format!("{f}:{line} names {p}")).collect();
-    let fixed: Vec<_> = left.iter().filter(|k| !found.bad.contains_key(*k)).collect();
-    assert!(new.is_empty(), "a model family names a sibling or a host of several, or `shared` names a family: {new:#?}");
-    assert!(fixed.is_empty(), "no longer there, take them out of LEFT or HOST_NAMES: {fixed:#?}");
+    let tree = disk_tree("src/lib.rs");
+    for family in FAMILIES {
+        let name = segments(&format!("engine::{family}"));
+        assert!(tree.modules.contains(&name), "missing family {family}");
+    }
+    assert!(tree.modules.contains(&segments("server::images::lanes")));
+    assert!(tree
+        .modules
+        .contains(&segments("engine::qwen_image::direct::lanes")));
+    let bad = engine_violations(&tree, true);
+    assert!(
+        bad.is_empty(),
+        "architecture violations:\n{}",
+        bad.into_iter().collect::<Vec<_>>().join("\n")
+    );
 }
 
 #[test]
-fn the_reader_resolves_what_the_sources_write() {
-    let m = |s: &str| s.split("::").map(str::to_string).collect::<Vec<_>>();
-    let t = tokens("use crate::engine::{a, qwen3::{self, direct as ds}}; // crate::engine::qwen4\nlet s = \"crate::engine::gemma4\"; super::super::x::y('}', 'a)");
-    let (mut paths, mut i) = (Vec::new(), 1);
-    use_tree(&t, &mut i, &[], &mut paths);
-    assert_eq!(paths, [m("crate::engine::a"), m("crate::engine::qwen3::self"), m("crate::engine::qwen3::direct")]);
-    assert!(!t.iter().any(|(x, _)| matches!(x, Tok::Word(w) if w == "qwen4" || w == "gemma4")));
-    assert_eq!(resolved(&m("super::super::qwen4::x"), &m("engine::qwen3::spec")), Some(m("engine::qwen4::x")));
-    assert_eq!(resolved(&m("super::lease"), &m("engine::shared::park")), Some(m("engine::shared::lease")));
-    assert_eq!((family(&m("engine::qwen4_ple::x")), family(&m("engine::qwen3")), family(&m("engine::spec"))), (Some("qwen4"), Some("qwen3"), None));
-    let mut bad = BTreeMap::new();
-    judge(&m("crate::engine::qwen3::KV_CHUNK"), &m("engine::qwen4::graphs"), "f", 1, &mut bad);
-    judge(&m("super::gemma4::recipes"), &m("engine::inkling2"), "f", 1, &mut bad);
-    judge(&m("crate::engine::qwen3::x"), &m("engine::shared::kv"), "f", 1, &mut bad);
-    judge(&m("crate::core::gemma4::x"), &m("engine::inkling2_packer"), "f", 1, &mut bad);
-    judge(&m("crate::engine::qwen3::x"), &m("engine::qwen3::spec::dspine"), "f", 1, &mut bad);
-    judge(&m("crate::engine::qwen3::x"), &m("engine::lm_head"), "f", 1, &mut bad);
-    assert_eq!(bad.len(), 3, "{bad:?}");
-    judge(&m("crate::engine::direct_worker::start"), &m("engine::qwen4::direct"), "f", 1, &mut bad);
-    judge(&m("crate::engine::direct_worker::start"), &m("engine::mod"), "f", 1, &mut bad);
-    assert_eq!(bad.len(), 4, "{bad:?}");
+fn openrattle_imports_and_bindings_follow_module_ownership() {
+    let host = disk_tree("rattle/src/lib.rs");
+    let rattle = disk_tree("rattle/rt/src/lib.rt");
+    for owner in [
+        "bounds",
+        "files",
+        "gguf",
+        "grammar",
+        "media",
+        "model_spec",
+        "model_text",
+        "nemochonk_spec",
+        "safety",
+        "server_text",
+        "tokenizer",
+        "video",
+    ] {
+        let owner = segments(owner);
+        assert!(
+            host.modules.contains(&owner) && rattle.modules.contains(&owner),
+            "missing OpenRattle owner {owner:?}"
+        );
+    }
+    let mut bad = rattle_import_violations(&host, "rattle/src/");
+    bad.extend(rattle_import_violations(&rattle, "rattle/rt/src/"));
+    bad.extend(binding_violations(&host, &rattle));
+    assert!(
+        bad.is_empty(),
+        "architecture violations:\n{}",
+        bad.into_iter().collect::<Vec<_>>().join("\n")
+    );
+}
+
+fn fixture(root: &str, files: &[(&str, &str)]) -> Tree {
+    Tree::walk(root, |name| {
+        files
+            .iter()
+            .find(|(file, _)| *file == name)
+            .map(|(_, src)| (*src).to_owned())
+    })
+}
+
+#[test]
+fn family_and_planning_checks_follow_aliases_and_path_overrides() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[
+            (
+                "src/lib.rs",
+                r#"
+            pub mod engine;
+            #[path = "engine/qwen3/detail.rs"]
+            mod bridge;
+            pub mod registry {
+                pub use crate::engine::{qwen3 as Text, qwen_image as Picture};
+                pub use g2cf_exec::runtime::dag as Binder;
+            }
+            pub mod server {
+                mod images {
+                    use crate::engine::qwen_image::ResidentSession;
+                    use crate::registry::Binder::DagSession;
+                }
+            }
+        "#,
+            ),
+            (
+                "src/engine.rs",
+                r##"
+            pub mod qwen3 { use crate::registry::Picture::ResidentSession; }
+            pub mod shared { pub use crate::registry::Picture as Hidden; }
+            pub mod direct_plans {
+                fn with_alias() {
+                    use crate::registry as facade;
+                    let _ = facade::Binder::DagSession::prepare();
+                }
+                use g2cf_exec::{arena::Span, packets::dag::Node};
+                // use g2cf_exec::runtime::dag::DagSession;
+                const EXAMPLE: &str = r#"g2cf_exec::scal::Device"#;
+            }
+            pub mod qwen_image;
+        "##,
+            ),
+            (
+                "src/engine/qwen_image/mod.rs",
+                r#"
+            #[path = "neutral.rs"]
+            mod helpers;
+            #[path = "../qwen3/detail.rs"]
+            mod hidden;
+            pub(crate) use direct::ResidentSession;
+            mod direct { pub struct ResidentSession; }
+        "#,
+            ),
+            (
+                "src/engine/qwen_image/neutral.rs",
+                r#"
+            use crate::{self as root};
+            pub use root::registry::{Text::{self as decoder},};
+            use root::bridge::Bypass;
+            use super::direct::ResidentSession;
+        "#,
+            ),
+            ("src/engine/qwen3/detail.rs", ""),
+        ],
+    );
+    let bad = engine_violations(&tree, false);
+    for (at, path) in [
+        ("engine::qwen3", "engine::qwen_image::ResidentSession"),
+        ("engine::shared", "engine::qwen_image"),
+        ("engine::qwen_image::helpers", "engine::qwen3"),
+        ("engine::qwen_image::helpers", "engine::qwen3::detail::Bypass"),
+        ("engine::qwen_image", "src/engine/qwen3/detail.rs"),
+        (
+            "engine::direct_plans",
+            "g2cf_exec::runtime::dag::DagSession::prepare",
+        ),
+        ("server::images", "g2cf_exec::runtime::dag::DagSession"),
+    ] {
+        let expected = format!("[{at}] -> {path}:");
+        assert!(
+            bad.iter().any(|e| e.contains(&expected)),
+            "missing {expected} in {bad:#?}"
+        );
+    }
+    assert!(
+        bad.iter().all(|e| ![
+            "::Span",
+            "::Node",
+            "::scal",
+            "server::images] -> engine::qwen_image"
+        ]
+        .iter()
+        .any(|ok| e.contains(ok))),
+        "{bad:#?}"
+    );
+}
+
+#[test]
+fn openrattle_checks_topic_edges_and_c_symbol_ownership() {
+    let host = fixture(
+        "rattle/src/lib.rs",
+        &[
+            (
+                "rattle/src/lib.rs",
+                r#"
+            pub mod files;
+            pub mod model_spec {
+                use crate::json::Parsed;
+                extern crate gaudium_card as neutral;
+                use neutral::synapse::graph::GraphBuilder;
+                extern "C" {
+                    #[link_name = "gr_jpeg"]
+                    fn layout();
+                    fn gr_missing();
+                }
+            }
+            pub use files::json;
+        "#,
+            ),
+            ("rattle/src/files.rs", "pub mod json {}"),
+        ],
+    );
+    let rattle = fixture(
+        "rattle/rt/src/lib.rt",
+        &[
+            (
+                "rattle/rt/src/lib.rt",
+                r#"
+            mod files;
+            use files::json;
+            mod media;
+            mod model_text {
+                use crate::json::Node;
+                use super::helper::Image as WrongOwner;
+            }
+            mod helper { pub use super::media as Image; }
+        "#,
+            ),
+            ("rattle/rt/src/files.rt", "pub mod json {}"),
+            (
+                "rattle/rt/src/media.rt",
+                r#"pub extern "C" fn gr_jpeg() {}"#,
+            ),
+        ],
+    );
+    let mut bad = rattle_import_violations(&host, "rattle/src/");
+    bad.extend(rattle_import_violations(&rattle, "rattle/rt/src/"));
+    bad.extend(binding_violations(&host, &rattle));
+    for expected in [
+        "[model_spec] -> gaudium_card::synapse::graph::GraphBuilder:",
+        "[model_text] -> media:",
+        "[model_spec] -> gr_jpeg: C binding belongs to rattle/rt/src/media.rt [media]",
+        "[model_spec] -> gr_missing: C binding has no OpenRattle export",
+    ] {
+        assert!(
+            bad.iter().any(|e| e.contains(expected)),
+            "missing {expected} in {bad:#?}"
+        );
+    }
+    assert!(
+        bad.iter().all(|e| !e.contains("files::json")
+            && !e.contains("gr_jpeg: OpenRattle export has no Rust binding")),
+        "{bad:#?}"
+    );
 }
