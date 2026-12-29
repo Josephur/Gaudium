@@ -287,6 +287,7 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
     cfg.verbose = verbose;
     cfg.precision = WeightPrecision::Bf16;
     cfg.fp8_calibrate = true;
+    gaudium::engine::option_support::check_direct_load(&cfg, selected.target.engine)?;
 
     gaudium::signals::install();
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

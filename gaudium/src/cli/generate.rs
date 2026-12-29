@@ -798,6 +798,10 @@ pub(super) fn run_generate_with(
         if !extra_prompt_ids_raw.is_empty() || !extra_prompt_texts.is_empty() {
             return Err("--g4-direct-check runs one prompt".into());
         }
+        gaudium::engine::option_support::check_direct_nic(
+            DirectEngine::Gemma4Check,
+            stock_nic.is_some() || q3_nic.is_some() || direct_nic.is_some(),
+        )?;
         if !force_files.is_empty()
             || score_rows_path.is_some()
             || dump_logprobs.is_some()
@@ -1657,6 +1661,13 @@ pub(super) fn run_generate_with(
     let h6 = selection.h6.as_path();
     let engine = selection.target.load_kind(cfg.embed_mode, g4_check)?;
     gaudium::engine::option_support::check_direct_load(&cfg, engine)?;
+    let has_nic = direct_nic.is_some()
+        || q3_nic.is_some()
+        || mg_nic.is_some()
+        || g4_nic.is_some()
+        || ik2_nic.is_some()
+        || nc_nic.is_some();
+    gaudium::engine::option_support::check_direct_nic(engine, has_nic)?;
     // Check the destination before requesting the device. Publication after
     // generation is exclusive even if another writer arrives first.
     if let Some(p) = &score_rows_path {
