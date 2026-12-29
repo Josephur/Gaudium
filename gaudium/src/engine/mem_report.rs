@@ -686,7 +686,8 @@ mod tests {
         assert_eq!(qwen3_weight_part("L0_W_qkvz"), Some("target-deltanet"));
         assert_eq!(qwen3_weight_part("L63_W_o"), Some("target-out-proj"));
         assert_eq!(qwen3_weight_part("L5_w_in"), Some("target-norms"));
-        assert_eq!(qwen3_weight_part("L5_some_scale"), Some("target-scales"));
+        assert_eq!(qwen3_weight_part("L5_W_up_scale"), Some("target-scales"));
+        assert_eq!(qwen3_weight_part("L5_some_scale"), None);
         assert_eq!(qwen3_weight_part("Lx_W_up"), None);
     }
 

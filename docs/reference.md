@@ -743,38 +743,13 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         prompt_logits writes <dir>/logits-<n>.bf16 for each request
                         with logprobs: the BF16 logits row of its first token.
                         tools/steer/dimmer.py reads both
-  --circuit-breaker     Opt-in watchdog (default: off). Ends a request whose logits hold a
-                        NaN or an infinity, or whose reply has fallen into a repetition
-                        loop, with an error ("circuit breaker: ..."). Without nudges it
-                        only watches: tokens and every decode loop stay as they are. The
-                        loop detector runs on the host on every reply token; the logits
-                        the host reads (sampled on the host, penalised) are checked
-                        before their token is taken. Qwen3, Qwen4-MoE, Gemma 4 and
-                        Inkling 2 engines, one request at a time and in lanes; other
-                        engines say at load that they are not watched
-                        (docs/circuit-breaker.md)
-  --circuit-breaker-nic Also scan the hidden state the head reads (the last layer's
-                        output) of every decode step for NaNs and infinities on NIC core
-                        ARC 68 (needs --nic-firmware; same loads as --mind-reader). The
-                        decode loop never waits for the core: a trip ends the request at
-                        the next token
-  --circuit-breaker-repeat <N>
-                        Periods a repetition loop repeats before it trips (default: 8;
-                        0 turns loop detection off; at most 1024)
-  --circuit-breaker-span <N>
-                        Tokens a repetition loop spans at least before it trips
-                        (default: 128; at most 1048576)
-  --circuit-breaker-nudges <N>
-                        Nudges a loop gets before the request ends (default: 0). A nudge
-                        samples the following steps hotter (temperature +0.25 per nudge,
-                        at most 2; a penalised request also gets +0.15 repetition
-                        penalty). Changes tokens. With nudges, requests decode in the
-                        plain loop (no pipelined greedy loop, no speculative decoding),
-                        which the start log says; with the on-card sampler, and in a
-                        lane (--parallel above 1), a nudge cannot change the sampling
-                        and only delays the end
-  --circuit-breaker-snapshot <file>
-                        Append one JSON line per trip or nudge to <file>
+  --circuit-breaker     Not available, a start with it is refused: no Direct engine lets it
+                        watch a request for NaNs and repetition loops yet
+                        (docs/circuit-breaker.md). A server ends a reply that repeats
+                        itself without it (--loop-guard)
+  --circuit-breaker-nic, --circuit-breaker-repeat <N>, --circuit-breaker-span <N>,
+  --circuit-breaker-nudges <N>, --circuit-breaker-snapshot <file>
+                        Its settings, refused with it
   --prefix-park-gb <GiB|id=GiB>
                         Prefix parking, opt-in (default: off). An engine with one lane,
                         and several lanes of a Direct engine, keep up to <GiB> of
@@ -1592,10 +1567,8 @@ Engine environment variables:
                         figures, again at every further deadline (default: 60). Report
                         only: the engine goes on waiting. A pinned region of 1 GiB or
                         more, or with a slow piece, gets one [pin] line with its times
-  GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Test hook: <n> plants a NaN in decode step n of
-                        every request (0 = the first) where --circuit-breaker reads it
-                        (the host-read logits row; with --circuit-breaker-nic the row
-                        the NIC core scans, which nothing reads after its step)
+  GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Test hook of --circuit-breaker: no effect while that
+                        is refused
   GAUDIUM_PREFILL_LOGITS_DUMP  Retired: a start that has it says so and goes on. Use
                         --tap-capture <dir> --tap-capture-tensors prompt_logits
   GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a

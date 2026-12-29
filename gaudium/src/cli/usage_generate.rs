@@ -52,10 +52,8 @@ pub(super) fn print_tail() {
          \x20                       figures, again at every further deadline (default: 60). Report\n\
          \x20                       only: the engine goes on waiting. A pinned region of 1 GiB or\n\
          \x20                       more, or with a slow piece, gets one [pin] line with its times\n\
-         \x20 GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Test hook: <n> plants a NaN in decode step n of\n\
-         \x20                       every request (0 = the first) where --circuit-breaker reads it\n\
-         \x20                       (the host-read logits row; with --circuit-breaker-nic the row\n\
-         \x20                       the NIC core scans, which nothing reads after its step)\n\
+         \x20 GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Test hook of --circuit-breaker: no effect while that\n\
+         \x20                       is refused\n\
          \x20 GAUDIUM_PREFILL_LOGITS_DUMP  Retired: a start that has it says so and goes on. Use\n\
          \x20                       --tap-capture <dir> --tap-capture-tensors prompt_logits\n\
          \x20 GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a\n\

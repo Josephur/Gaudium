@@ -903,7 +903,7 @@ impl HostTier {
     }
 
     /// [lanes] The device rows of the first `tiles` whole tiles were just replaced by a copy from
-    /// another lane (`lanes_rt::fork_prompt`): no entry is known to equal them any more.
+    /// another lane: no entry is known to equal them any more.
     pub fn rows_replaced(&mut self, tiles: u64) {
         for iv in self.clean.values_mut() {
             *iv = (
@@ -1868,7 +1868,7 @@ pub fn layout_fingerprint(
 }
 
 /// The identity the store stamps entries with: a digest of what decides the bytes of a row or
-/// of a state on this engine (`engine`, [`engine_text`]) and of the layout the copies use
+/// of a state on this engine (`engine`) and of the layout the copies use
 /// (`layout`, [`layout_fingerprint`]).
 pub fn identity_of(engine: &str, layout: &str) -> EngineId {
     digest128(format!("{engine}|layout={layout}").as_bytes())
