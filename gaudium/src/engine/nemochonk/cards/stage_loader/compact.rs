@@ -261,7 +261,7 @@ pub(crate) fn place_compact(
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn session_bytes(arena: &super::StageArenaPlan, vision: u64) -> Result<u64, String> {
     use crate::engine::{
-        direct_experts::routes, direct_owner, nemochonk::cards::direct_stage::BorderBanksLayout,
+        direct_experts::routes, nemochonk::cards::direct_stage::BorderBanksLayout,
     };
     // (both transport buffers are counted, whether or not the load asks for the second)
     let banks = BorderBanksLayout::plan(arena, 2)?.map_or(0, |b| b.total_bytes);
@@ -271,7 +271,7 @@ pub(crate) fn session_bytes(arena: &super::StageArenaPlan, vision: u64) -> Resul
         .and_then(|n| n.checked_add(vision))
         .and_then(|n| n.checked_add(routes::SETUP))
         .ok_or("V2 session overflow")?;
-    direct_owner::stock_total(bytes)
+    crate::engine::shared::session_size::stock_total(bytes)
 }
 
 // TODO(rusty-bends-overhaul): admission charges the greater of the placement and full open budgets, never their sum.
@@ -325,7 +325,6 @@ mod tests {
     fn compact_session_requires_all_banks_and_routes_and_rejects_a_short_card() {
         use crate::engine::{
             direct_experts::routes,
-            direct_owner,
             nemochonk::{
                 cards::{
                     direct_stage::BorderBanksLayout,
@@ -382,7 +381,7 @@ mod tests {
                         + banks
                         + routes::SETUP
                         + 4096
-                        + direct_owner::STOCK_RESERVE
+                        + crate::engine::shared::session_size::STOCK_RESERVE
                 );
                 assert!(session_bytes(&arena, u64::MAX).is_err());
                 let mut stage = st.clone();
