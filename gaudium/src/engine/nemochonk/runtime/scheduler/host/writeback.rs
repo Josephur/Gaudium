@@ -113,6 +113,8 @@ pub(super) struct Writer {
     leases: Mutex<Vec<std::sync::Weak<Lease>>>,
     #[cfg(test)]
     completed: Arc<std::sync::Condvar>,
+    #[cfg(test)]
+    write_error: Arc<Mutex<Option<String>>>,
 }
 
 impl Writer {
@@ -123,6 +125,10 @@ impl Writer {
         let completed = Arc::new(std::sync::Condvar::new());
         #[cfg(test)]
         let notify = completed.clone();
+        #[cfg(test)]
+        let write_error = Arc::new(Mutex::new(None));
+        #[cfg(test)]
+        let observed_error = write_error.clone();
         let worker = std::thread::Builder::new()
             .name("prompt-writer".into())
             .stack_size(256 << 10)
@@ -136,6 +142,10 @@ impl Writer {
                             .persisted.insert(slot.key, path);
                         written
                     });
+                    #[cfg(test)]
+                    if let Err(why) = &result {
+                        *observed_error.lock().unwrap() = Some(format!("{why:?}"));
+                    }
                     let elapsed = start.elapsed().as_secs_f64() * 1000.0;
                     let bytes = source.total;
                     let saves = source.reservation.saves.clone();
@@ -184,6 +194,8 @@ impl Writer {
             saves: Arc::default(),
             #[cfg(test)]
             completed,
+            #[cfg(test)]
+            write_error,
         }
     }
 
@@ -284,6 +296,19 @@ impl Host {
             "prompt writes did not finish within {backstop:?}: {finished:?}"
         );
         finished
+    }
+
+    #[cfg(test)]
+    #[track_caller]
+    pub(crate) fn assert_test_write_saved(&self, rows: usize) {
+        let stats = self.wait_for_test_writes();
+        let writer = self.writer.as_ref().unwrap();
+        let error = writer.write_error.lock().unwrap();
+        assert_eq!(
+            stats.files.saved, 1,
+            "the {rows}-token prompt was not saved: {}; {stats:?}",
+            error.as_deref().unwrap_or("writer returned no error"),
+        );
     }
 
     pub(crate) fn persistence_stats(&self) -> PersistenceStats {
