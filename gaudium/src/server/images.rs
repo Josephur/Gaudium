@@ -47,9 +47,9 @@ impl Worker {
         let grant = card.map(|c| (c.config().owner.clone(), c.config().dir.clone()));
         let (jobs, rx) = mpsc::sync_channel::<Job>(0);
         let (ready, started) = mpsc::sync_channel(0);
-        let thread = thread::Builder::new()
-            .name("image-owner".into())
-            .spawn(move || {
+        let thread = crate::threads::spawn_os(
+            thread::Builder::new().name("image-owner".into()),
+            move || {
                 let watch = Mutex::new(Some(watch));
                 let grant = grant
                     .as_ref()
@@ -78,8 +78,9 @@ impl Worker {
                         Ok(())
                     },
                 )
-            })
-            .map_err(|e| e.to_string())?;
+            },
+        )
+        .map_err(|e| e.to_string())?;
         let worker = Self {
             id: id.to_owned(),
             thread,

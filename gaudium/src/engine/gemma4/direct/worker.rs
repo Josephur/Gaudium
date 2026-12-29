@@ -790,7 +790,7 @@ impl<const CAPTURE: bool> BatchLaneServer for Server<CAPTURE> {
         let Self { resident, mut capture, owner, .. } = self;
         let closed = resident.close().map_err(|e| format!("close Gemma 4 Direct: {e}"));
         if let Some(capture) = capture.as_mut() {
-            capture.end();
+            capture.abort();
         }
         owner.live.set_phase("idle", "closed");
         closed

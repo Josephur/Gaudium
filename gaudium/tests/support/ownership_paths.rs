@@ -919,7 +919,6 @@ pub(super) fn neutral_builder(path: &[String]) -> bool {
                 "engine::direct_fp8",
                 "engine::direct_gdn::graph",
                 "engine::sampler",
-                "engine::shared::gdn_prefill",
                 "engine::shared::wave_graph",
             ],
         )

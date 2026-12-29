@@ -1537,7 +1537,7 @@ mod tests {
                 let ask = crate::prefix_park::Config { bytes: park_slots * p.slot_bytes, ..one };
                 let plan = direct_prefix::park_plan(&ask, &rows, kept_rows(true) as u64, 4096, slots(true), 0, None).unwrap();
                 assert_eq!(plan.slots, park_slots);
-                crate::engine::qwen3::park_tier::ParkTier::new(1 << 40, plan, true, 0, false)
+                crate::engine::qwen3::park_tier::ParkTier::new(1 << 40, plan, 0, false)
             });
             let slot_rows = tier.as_ref().map_or(0, |t| t.layout().plan.slot_rows() as usize);
             Self {

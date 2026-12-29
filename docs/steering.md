@@ -924,6 +924,8 @@ Read those answers and the positive ones before counting any corrected refusals.
 `thinking.py` fits a single candidate from a capture of the five derivation prompts. The decode fit reads
 one layer from `taps.bin` or a numbered capture file. Qwen3 and Gemma 4 Direct can record those BF16 rows
 on one lane. The original Gemma 4 `--prompt-back` fit also uses the archived `rows-<n>.bf16` prompt rows.
+For an older archive without request end records, use `fit --allow-legacy-taps`. The reader warns
+that it cannot check whether all requests in such an archive are complete.
 
 ```sh
 T=tools/steer/thinking.py

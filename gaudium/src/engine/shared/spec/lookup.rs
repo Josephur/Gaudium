@@ -2,11 +2,9 @@
 //! (`dspine::append_lookup_tail`), and the host's own search of the request's tokens.
 //!
 //! The card lays the rows out; a step that verifies them costs the rows whether a match was found
-//! or not. The gated DSpine steps report the match with their step (`spec::GateReport`). A step
-//! without a gate reports nothing, so the host searches the tokens it has read back: while the
-//! request's last tokens occurred before, a copy usually continues for many tokens, and that
-//! signal is one step old at most. It only selects the acceptance record the width policy reads
-//! (`spec::SignalPolicy`): a false signal costs the rows of one step, never a token.
+//! or not. The host's search ([`SuffixLookup`]) reads the tokens it has read back: while the
+//! request's last tokens occurred before, a copy usually continues for many tokens. A wrong
+//! proposal costs the rows of one step, never a token.
 
 use std::collections::HashMap;
 
@@ -48,29 +46,6 @@ pub struct LookupOpts {
 }
 
 impl LookupOpts {
-    /// The options of a run for a drafter whose block has `block` rows: `--draft-lookup` and
-    /// `--draft-lookup-match` (default: the longest the search can count).
-    pub fn of(opts: &crate::engine::step_opts::StepOpts, block: u64) -> Result<Self, String> {
-        let rows = opts.draft_lookup.unwrap_or(0);
-        let max = super::SPEC_MAX_ROWS;
-        if !crate::verified::ds_step_rows_fit(block, rows, max) {
-            return Err(format!(
-                "--draft-lookup {rows}: a step has at most {max} rows: a block of two or more (here {block}) and the lookup rows"
-            ));
-        }
-        if opts.draft_lookup_check {
-            return Err("--draft-lookup-check: checks the DSpine drafter's lookup rows".into());
-        }
-        let asked = opts.draft_lookup_match;
-        if rows == 0 && asked.is_some() {
-            return Err("--draft-lookup-match: needs --draft-lookup".into());
-        }
-        Ok(Self {
-            rows,
-            cap: asked.unwrap_or(LOOKUP_MATCH_MAX),
-        })
-    }
-
     /// The tail of a step whose block has `block` rows (`None` without lookup rows).
     pub fn tail(&self, block: u64) -> Option<LookupTail> {
         (self.rows > 0).then(|| LookupTail {
@@ -187,6 +162,7 @@ impl SuffixIndex {
     }
 
     /// Did the sequence's last 4 tokens occur earlier?
+    #[cfg(test)]
     pub fn seen_before(&self) -> bool {
         self.prev.last().is_some_and(|&l| l != NO_LINK)
     }
@@ -238,35 +214,6 @@ impl SuffixIndex {
     // TODO(rusty-bends-overhaul): a continuation offered for verification is a vocabulary token.
     pub fn text_continuation(&self, m: SuffixMatch, i: usize, vocab: i32) -> Option<i32> {
         Some(self.continuation(m, i)).filter(|&t| (0..vocab).contains(&t))
-    }
-}
-
-/// The request's tokens: does the sequence end in tokens that occurred before? (The gate signal
-/// of a step without a gate.)
-#[derive(Debug, Clone, Default)]
-pub struct HostLookup {
-    index: SuffixIndex,
-}
-
-impl HostLookup {
-    /// Tokens of the shortest match that counts.
-    pub const GRAM: usize = GRAM;
-
-    pub fn new(history: &[i32]) -> Self {
-        Self { index: SuffixIndex::new(history) }
-    }
-
-    pub fn new_with_corpus(corpus: &[i32], history: &[i32]) -> Self {
-        Self { index: SuffixIndex::new_with_corpus(corpus, history) }
-    }
-
-    pub fn push(&mut self, tok: i32) {
-        self.index.push(tok);
-    }
-
-    /// Did the last tokens occur earlier in the request?
-    pub fn matches(&self) -> bool {
-        self.index.seen_before()
     }
 }
 
@@ -463,49 +410,6 @@ pub fn line_stripped_lookup_tokens(
 mod tests {
     use super::*;
 
-    // The host searches as they were before they shared `SuffixIndex`, kept as oracles: the
-    // shared index must give the same answers.
-    #[derive(Debug, Clone, Default)]
-    struct OldHostLookup {
-        seq: Vec<i32>,
-        last: HashMap<[i32; OldHostLookup::GRAM], usize>,
-    }
-
-    impl OldHostLookup {
-        const GRAM: usize = 4;
-
-        fn new(history: &[i32]) -> Self {
-            let mut s = Self::default();
-            for &t in history {
-                s.push(t);
-            }
-            s
-        }
-
-        fn gram(&self, end: usize) -> Option<[i32; Self::GRAM]> {
-            let g: [i32; Self::GRAM] = self.seq.get((end + 1).checked_sub(Self::GRAM)?..=end)?.try_into().ok()?;
-            g.iter().all(|&t| ds_lookup_extends(t < 0, true)).then_some(g)
-        }
-
-        fn push(&mut self, tok: i32) {
-            // the gram that ended the sequence becomes an earlier one
-            if let Some(end) = self.seq.len().checked_sub(1) {
-                if let Some(g) = self.gram(end) {
-                    self.last.insert(g, end);
-                }
-            }
-            self.seq.push(tok);
-        }
-
-        fn matches(&self) -> bool {
-            self.seq
-                .len()
-                .checked_sub(1)
-                .and_then(|end| self.gram(end))
-                .is_some_and(|g| self.last.contains_key(&g))
-        }
-    }
-
     #[derive(Debug, Clone, Default)]
     struct OldSuffixLookup {
         seq: Vec<i32>,
@@ -601,7 +505,6 @@ mod tests {
         }
     }
 
-
     /// A small-alphabet sequence with repeats, images (-1) and occasional out-of-vocab ids.
     fn noisy_sequence(seed: u64, n: usize, alphabet: i32, images: bool) -> Vec<i32> {
         let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -633,19 +536,15 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_index_gives_the_old_host_searches_answers_token_by_token() {
+    fn the_shared_index_gives_the_old_searchs_answers_token_by_token() {
         for seed in 1..=40u64 {
             for (alphabet, images) in [(3, true), (5, false), (11, true), (64, false)] {
                 let seq = noisy_sequence(seed, 700, alphabet, images);
                 let split = (seed as usize * 37) % 300;
-                let (mut h, mut oh) = (HostLookup::new(&seq[..split]), OldHostLookup::new(&seq[..split]));
                 let (mut s, mut os) = (SuffixLookup::new(&seq[..split]), OldSuffixLookup::new(&seq[..split]));
                 for &t in &seq[split..] {
-                    h.push(t);
-                    oh.push(t);
                     s.push(t);
                     os.push(t);
-                    assert_eq!(h.matches(), oh.matches(), "seed {seed}");
                     for (draft, nmin, vocab) in [(1, 4, 64), (3, 5, 64), (7, 8, 64), (15, 4, alphabet - 1)] {
                         assert_eq!(
                             s.propose(draft, nmin, vocab),
@@ -656,27 +555,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn the_host_search_finds_repeated_ends_and_never_an_image_span() {
-        let mut h = HostLookup::new(&[1, 2, 3, 4, 5, 6, 7]);
-        assert!(!h.matches());
-        for t in [2, 3, 4] {
-            h.push(t);
-            assert!(!h.matches());
-        }
-        h.push(5);
-        assert!(h.matches());
-        h.push(9);
-        assert!(!h.matches());
-        // the sequence's own last gram is not a match of itself
-        assert!(!HostLookup::new(&[1, 2, 3, 4]).matches());
-        // image positions (-1) match nothing
-        assert!(!HostLookup::new(&[-1, -1, -1, -1, -1, -1]).matches());
-        assert!(!HostLookup::new(&[7, -1, 8, 9, 7, -1, 8, 9]).matches());
-        // a constant run continues itself
-        assert!(HostLookup::new(&[5, 5, 5, 5, 5]).matches());
     }
 
     #[test]
@@ -695,30 +573,10 @@ mod tests {
     }
 
     #[test]
-    fn the_widest_step_is_the_block_and_its_lookup_rows() {
-        let max = super::super::SPEC_MAX_ROWS;
-        let mut o = crate::engine::step_opts::StepOpts::default();
-        // a block of 8 and as many lookup rows as the step has left: exactly the widest step
-        o.draft_lookup = Some(max - 8);
-        let t = LookupOpts::of(&o, 8).unwrap().tail(8).unwrap();
-        assert_eq!(t.ids, max);
-        // one row more does not fit
-        o.draft_lookup = Some(max - 7);
-        assert!(LookupOpts::of(&o, 8).is_err());
-    }
-
-    #[test]
-    fn lookup_rows_fit_a_step_behind_the_block() {
-        let mut o = crate::engine::step_opts::StepOpts::default();
-        assert_eq!(LookupOpts::of(&o, 8).unwrap().tail(8), None);
-        o.draft_lookup = Some(8);
-        let t = LookupOpts::of(&o, 8).unwrap().tail(8).unwrap();
+    fn lookup_rows_go_behind_the_block() {
+        assert_eq!(LookupOpts::default().tail(8), None);
+        let t = LookupOpts { rows: 8, cap: 16 }.tail(8).unwrap();
         assert_eq!((t.ids, t.cap, t.x), (16, 16, true));
-        o.draft_lookup = Some(25);
-        assert!(LookupOpts::of(&o, 8).is_err());
-        o.draft_lookup = None;
-        o.draft_lookup_match = Some(8);
-        assert!(LookupOpts::of(&o, 8).is_err());
     }
 
     #[test]

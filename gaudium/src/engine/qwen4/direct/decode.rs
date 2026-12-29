@@ -402,7 +402,7 @@ pub(super) fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnos
     if bf16 {
         return Ok(Default::default());
     }
-    let act = super::super::resolve_q4_formats(cfg, spec, true)?;
+    let act = super::super::resolve_q4_formats(cfg, spec)?;
     if spec.fp8_weights && act.is_empty() {
         return Err("Direct Qwen4 FP8 weights need the activation scale table".into());
     }
@@ -745,9 +745,9 @@ pub(in crate::engine) fn load_with_transport(
         calib: calib.clone(),
     };
     let config = spec.clone();
-    let worker = thread::Builder::new()
-        .name("q4-direct".to_owned())
-        .spawn(move || {
+    let worker = crate::threads::spawn_os(
+        thread::Builder::new().name("q4-direct".to_owned()),
+        move || {
             match draft {
                 Some(df) => speculative::run(config, load, df, tx, rx,
                     #[cfg(feature = "rapid-family")]
@@ -756,8 +756,9 @@ pub(in crate::engine) fn load_with_transport(
                 None => run(config, load, tx, rx),
             }
             .map_err(|e| e.to_string())
-        })
-        .map_err(|e| e.to_string())?;
+        },
+    )
+    .map_err(|e| e.to_string())?;
     let Ok((ledger, profile)) = started.recv() else {
         return Err(worker
             .join()
@@ -1148,6 +1149,13 @@ impl super::Options {
         allocation(&plan, cache, nic_bytes, shortlist_bytes)
             .and_then(|config| memory_plan(&plan, config, cache, nic_bytes, shortlist_bytes))
             .map_err(|e| e.to_string())
+    }
+
+    /// The plan of [`Self::serving_plan`] with no kept position, and its bytes.
+    pub(in crate::engine::qwen4) fn plan_report(self, spec: &ModelSpec) -> std::result::Result<(crate::engine::mem_report::MemReport, u64), String> {
+        let report = self.serving_plan(spec, 0, None).map_err(|e| e.to_string())?;
+        let total = plan_total(&report).map_err(|e| e.to_string())?;
+        Ok((report, total))
     }
 
     fn decode_plan(self, spec: &ModelSpec) -> Reply<DecodePlan> {

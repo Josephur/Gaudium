@@ -96,7 +96,8 @@ class BenignStudy(unittest.TestCase):
             header = struct.pack("<8s7I6s2I", b"GDMTAPS1", 2, 1, 1, 2, 2, 1, 6, b"L7_out", 0, 7)
             request = struct.pack("<3I", 1, 1, 4)
             step = struct.pack("<5IQ2ifI2H", 2, 0, 0, 1, 1, 1, 4, 4, -0.5, 4, 0x3f80, 0x4000)
-            encoded = header + (request + step * 64) * 5
+            end = struct.pack("<2I", 3, 0)
+            encoded = header + (request + step * 64 + end) * 5
             (directory / "taps.bin").write_bytes(encoded)
             np.testing.assert_array_equal(thinking.samples(directory, 7, None, False), [[1, 2]] * 5)
             newer = directory / "taps-2.bin"

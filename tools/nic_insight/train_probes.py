@@ -262,6 +262,7 @@ def main():
     ap.add_argument("--layer", type=int, default=None, help="write this layer's probes (default: the layer with the best mean held-out AUC)")
     ap.add_argument("--uncertain-below", type=float, default=0.5, help="'uncertain' = the token that follows had a top-1 probability below this")
     ap.add_argument("--only", default=None, help="train only these probes (comma separated), e.g. to try a label's definition")
+    ap.add_argument("--allow-legacy-taps", action="store_true", help="read old files without request end records")
     ap.add_argument("captures", nargs="+", help="capture directories or exact taps-N.bin files")
     a = ap.parse_args()
     tok = Tokens(a.model)
@@ -269,7 +270,7 @@ def main():
     recs, layers, hidden = [], None, 0
     for d in a.captures:
         source = capture_path(d)
-        cap = Capture(source)
+        cap = Capture(source, allow_legacy=a.allow_legacy_taps)
         assert len(cap.requests) == len(files), f"{d}: {len(cap.requests)} requests, {len(files)} prompts"
         # each layer's output rows under the capture's own tensor name (L<l>_out, or L<l>_R_out
         # for a model whose residual is several streams wide)

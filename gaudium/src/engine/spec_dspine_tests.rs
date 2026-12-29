@@ -13,6 +13,27 @@ use crate::synapse::recipe_cache::Sha256;
 use crate::synapse::upload::ChunkHeads;
 use crate::verified::LookupMode;
 
+/// The configuration of the 27B model's DSpine drafter.
+pub(crate) const DSPINE_27B: &str = r#"{
+  "architectures": ["DFlashDraftModel"], "block_size": 16,
+  "code_bridge_second_pass": {"first_exact": 4, "head_topk": 16, "mode": "serial_table"},
+  "dflash_config": {
+    "draft_block_causal": true, "mask_token_id": 248070,
+    "selected_prefix_code_bridge": {"code_size": 1024, "eps": 1e-06, "kappa": 10.0, "rank": 512},
+    "selected_prefix_decode_mode": "serial",
+    "selected_prefix_feature_layers": [1, 2, 3, 4, 5],
+    "selected_prefix_feature_write_mode": "independent",
+    "selected_prefix_feature_writes": true,
+    "selected_prefix_last_write_refine": {"head_topk": 16, "kind": "exact_sender", "version": 1, "weight": 1.0},
+    "selected_prefix_terminal": false,
+    "target_layer_ids": [1, 16, 31, 46, 61]
+  },
+  "head_dim": 128, "hidden_size": 5120, "intermediate_size": 17408,
+  "num_attention_heads": 32, "num_hidden_layers": 5, "num_key_value_heads": 8,
+  "rms_norm_eps": 1e-06, "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+  "sliding_window": 8192, "vocab_size": 248320
+}"#;
+
 #[test]
 fn the_count_of_layers_is_bounded() {
     // the file lists its writing layers and names the last one, so both follow the count
@@ -38,12 +59,6 @@ fn every_graph_that_writes_a_cache_keeps_it_from_the_compiler() {
             // 16 attention layers write K and V (and the drafter its context caches)
             assert!(assert_partial_caches_kept(&gb) >= 32);
         }
-    }
-    let ctx = build_ctx_graph(&spec, &dc, 512, 8192, &[]);
-    assert!(assert_partial_caches_kept(&ctx) > 0);
-    for coupled in [false, true] {
-        let blk = build_block0_graph(&spec, &dc, 8192, &[], coupled);
-        assert!(assert_partial_caches_kept(&blk) > 0);
     }
     // the decode step and the plain prefill tile
     let step = crate::engine::qwen3::build_decode_step_graph(&spec, 8192, 2, &[]);
@@ -696,110 +711,7 @@ fn a_longer_match_or_a_branch_takes_the_x_lookup_kernels() {
     assert_eq!(names(&tail.outputs), [LOOKUP_HIST_OUT, "next_ids"]);
 }
 
-/// `lookup_twin` of a gated step with a branch threshold of 4 tokens.
-fn twin(seq: &[i32], chain: &[i32], vw: u64, w: usize, mode: LookupMode, ncap: u64) -> LookupTwin {
-    lookup_twin(seq, chain, vw, vw, w, mode, ncap, LOOKUP_NMIN_GATED, 4, 0)
-}
-
 #[test]
-fn the_lookup_twin_appends_what_followed_the_longest_match() {
-    // 1 2 3 4 5 6 7 8 | 9 9 | 2 3 4 5 [6]: the block continues the copy
-    let seq = [1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 2, 3, 4];
-    let chain = [4, 5, 6]; // root 4, drafts 5 6
-    let t = twin(&seq, &chain, 3, 7, LookupMode::LookTail, 4);
-    assert_eq!((t.n, t.p, t.used), (4, 5, true));
-    assert_eq!(t.ids, [4, 5, 6, 7, 8, 9, 9]);
-    assert_eq!(t.valid, 7);
-    // no earlier occurrence: the block's own layout, the last draft repeated
-    let t = twin(&[1, 2, 3, 4], &[4, 50, 60], 3, 6, LookupMode::LookTail, 4);
-    assert_eq!((t.n, t.p, t.used), (0, -1, false));
-    assert_eq!(t.ids, [4, 50, 60, 60, 60, 60]);
-    assert_eq!(t.valid, 3);
-    // a one-token match is not enough after a gated walk, and is without the gate
-    let t = twin(&[0, 7, 1, 2, 3, 9, 4], &[4, 5, 7], 3, 5, LookupMode::LookTail, 4);
-    assert_eq!((t.n, t.used, t.valid), (1, false, 3));
-    let t = lookup_twin(&[0, 7, 1, 2, 3, 9, 4], &[4, 5, 7], 3, 3, 5, LookupMode::LookTail, 4, LOOKUP_NMIN, 4, 0);
-    assert_eq!((t.n, t.used), (1, true));
-    assert_eq!(t.ids, [4, 5, 7, 1, 2]);
-}
-
-#[test]
-fn a_longer_match_beats_a_more_recent_short_one() {
-    // "1 2 3 4 5 6 -> 70 71" far back, "3 4 5 6 -> 80 81" recently: the key ends 1 2 3 4 5 6
-    let mut seq = vec![9, 1, 2, 3, 4, 5, 6, 70, 71, 72, 9, 9, 3, 4, 5, 6, 80, 81, 82, 9, 1, 2, 3];
-    let chain = [3, 4, 5, 6];
-    let short = twin(&seq, &chain, 4, 7, LookupMode::LookTail, 4);
-    assert_eq!((short.n, short.p), (4, 15));
-    assert_eq!(&short.ids[4..], [80, 81, 82]);
-    let long = twin(&seq, &chain, 4, 7, LookupMode::LookTail, 16);
-    // (seven tokens: the 9 before "1 2 3 4 5 6" matches too)
-    assert_eq!((long.n, long.p), (7, 6));
-    assert_eq!(&long.ids[4..], [70, 71, 72]);
-    // a repeat continues itself past the end of the sequence
-    seq = vec![5, 6, 7, 5, 6, 7, 5];
-    let t = twin(&seq, &[5, 6], 2, 8, LookupMode::LookTail, 16);
-    assert_eq!(t.ids, [5, 6, 7, 5, 6, 7, 5, 6]);
-}
-
-#[test]
-fn at_a_cut_chain_the_lookup_rows_start_where_the_mode_says() {
-    // the copy source, then the copy so far; the block's drafts go wrong after the first
-    let seq = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 99, 10, 11, 12, 13, 14];
-    let chain = [14, 15, 77, 78, 79]; // root, one right draft, three wrong ones
-    // the walk kept the root and one draft (2 valid rows of 5)
-    let tail = twin(&seq, &chain, 2, 9, LookupMode::LookTail, 16);
-    assert!(!tail.used);
-    assert_eq!(tail.ids, [14, 15, 77, 78, 79, 79, 79, 79, 79]);
-    assert_eq!(tail.valid, 2);
-    let cut = twin(&seq, &chain, 2, 9, LookupMode::LookCut, 16);
-    assert_eq!((cut.n, cut.p, cut.used), (6, 5, true));
-    assert_eq!(cut.ids, [14, 15, 16, 17, 18, 19, 20, 99, 10]);
-    assert_eq!(cut.valid, 9);
-    let root = twin(&seq, &chain, 2, 9, LookupMode::LookRoot, 16);
-    assert_eq!((root.n, root.p, root.used), (5, 4, true));
-    assert_eq!(root.ids, [14, 15, 16, 17, 18, 19, 20, 99, 10]);
-    assert_eq!(root.valid, 9);
-    // a whole block: every mode lays the rows after it (the key includes the wrong drafts,
-    // which occur nowhere: no rows)
-    for mode in [LookupMode::LookTail, LookupMode::LookCut, LookupMode::LookRoot] {
-        let t = twin(&seq, &chain, 5, 9, mode, 16);
-        assert!(!t.used);
-        assert_eq!(t.valid, 5);
-    }
-    // a short match at a cut chain is not enough (branch minimum 4): the walk's count stands
-    let t = twin(&[1, 2, 3, 14, 30, 2, 3, 14], &chain, 1, 9, LookupMode::LookRoot, 16);
-    assert_eq!((t.n, t.used, t.valid), (3, false, 1));
-    // the rows at a cut chain may be capped
-    let t = lookup_twin(&seq, &chain, 2, 2, 9, LookupMode::LookCut, 16, 2, 4, 3);
-    assert_eq!(t.ids, [14, 15, 16, 17, 18, 18, 18, 18, 18]);
-    assert_eq!(t.valid, 5);
-    // the first step's "every row" count is a whole block
-    let t = twin(&seq, &chain, GATE_ALL_ROWS as u64, 9, LookupMode::LookRoot, 16);
-    assert_eq!(t.valid, 5);
-}
-
-#[test]
-fn the_lookup_twin_never_matches_or_proposes_an_image_position() {
-    // two image spans (-1) followed by the same text: the key may not match across a span
-    let seq = [1, -1, -1, 5, 6, 40, 2, -1, -1, 5, 6];
-    let t = twin(&seq, &[6, 7], 1, 6, LookupMode::LookRoot, 16);
-    // "5 6" matches (2 tokens), never "-1 -1 5 6"
-    assert_eq!((t.n, t.p), (2, 4));
-    assert!(!t.used); // below the branch minimum
-    let t = lookup_twin(&seq, &[6, 7], 1, 1, 6, LookupMode::LookRoot, 16, 2, 2, 0);
-    assert!(t.used);
-    // what followed: 40 2, then an image position: the rows stop there
-    assert_eq!(t.ids, [6, 40, 2, 2, 2, 2]);
-    assert_eq!(t.valid, 3);
-    // a continuation that starts with an image position is not laid out at all
-    let seq = [3, 4, 5, 6, -1, -1, 8, 3, 4, 5, 6];
-    let t = lookup_twin(&seq, &[6, 7], 1, 1, 5, LookupMode::LookRoot, 16, 2, 2, 0);
-    assert_eq!((t.n, t.used), (4, false));
-    assert_eq!(t.ids, [6, 7, 7, 7, 7]);
-    assert_eq!(t.valid, 1);
-}
-
-    #[test]
 fn step_graph_with_drafter_shares_caches_between_context_and_block() {
     let spec = target_27b();
     let dc = DSpineCfg::from_json(CFG_27B).unwrap();

@@ -271,7 +271,6 @@ fn base_graph_owner_and_direct_planners_respect_compile_time_boundary() {
         "src/engine/qwen3/direct",
         "src/engine/qwen4/direct",
         "src/engine/shared/wave_graph.rs",
-        "src/engine/shared/gdn_prefill.rs",
         "src/engine/direct_gdn/graph.rs",
         "src/engine/direct_experts.rs",
         "src/engine/direct_fp8.rs",

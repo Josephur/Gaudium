@@ -121,8 +121,6 @@ pub(super) fn run_generate_with(
     let mut samplings: Vec<String> = Vec::new();
     let mut compare_k0 = false;
     let mut sweep_draft_k = false;
-    let mut prefill_warm = 0u64;
-    let mut request_reset: Option<String> = None;
     let mut prefix_slots = 0u64;
     let mut embed_mode = false;
     let mut embed_batch = gaudium::engine::embed::DEFAULT_EMBED_BATCH;
@@ -374,9 +372,8 @@ pub(super) fn run_generate_with(
                 )?)
             }
             "--prefill-warm" => {
-                prefill_warm = options.value()?
-                    .parse()
-                    .map_err(|_| "invalid --prefill-warm".to_string())?;
+                options.value()?;
+                retired.get_or_insert(super::direct::RETIRED_PREFILL_WARM);
             }
             "--no-eos" => params.stop_on_eos = false,
             "--image" => {
@@ -690,7 +687,10 @@ pub(super) fn run_generate_with(
                     .map_err(|_| format!("invalid --moe-cache-host-mb '{s}' (MiB, 0 = no cap)"))?;
             }
             "--moe-cache-tier" => moe_cache_tier = options.value()?.parse()?,
-            "--request-reset" => request_reset = Some(options.value()?),
+            "--request-reset" => {
+                options.value()?;
+                retired.get_or_insert(super::direct::RETIRED_REQUEST_RESET);
+            }
             "--prefix-cache" => {
                 let s = options.value()?;
                 prefix_slots = s
@@ -1387,8 +1387,6 @@ pub(super) fn run_generate_with(
     cfg.moe_cache_mb = moe_cache_mb;
     cfg.moe_cache_host_mb = moe_cache_host_mb;
     cfg.moe_cache_tier = moe_cache_tier;
-    cfg.prefill_warm_rows = prefill_warm;
-    cfg.request_reset = request_reset;
     cfg.prefix_slots = prefix_slots;
     cfg.prefix_cache_asked = prefix_slots > 0;
     cfg.embed_mode = embed_mode;
@@ -1651,11 +1649,6 @@ pub(super) fn run_generate_with(
     if dump_prompt_ids {
         write_prompt_ids(io::stderr().lock(), &all_prompts, after_ids.as_deref())
             .map_err(|e| format!("write prompt IDs: {e}"))?;
-    }
-    if let Some(path) = env::var_os("GAUDIUM_Q4_CAPTURE_W12").or_else(|| env::var_os("GAUDIUM_Q4_CAPTURE_HOT")) {
-        if params.max_new < 2 || all_prompts.len() != 1 || Path::new(&path).exists() {
-            return Err("Qwen4 capture requires a new path, one prompt and at least two generated tokens".into());
-        }
     }
 
     if let Some(cards) = nc_cards {

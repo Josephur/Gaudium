@@ -64,8 +64,11 @@ def _make_synthetic_taps_bin(
     hidden: int,
     layer_ids: list[int],
     requests: list[list[dict]],
+    include_end: list[bool] | None = None,
 ) -> None:
     """Write a synthetic `GDMTAPS1` binary file for testing `data.py`."""
+    if include_end is None:
+        include_end = [True] * len(requests)
     buf = bytearray()
     buf += MAGIC
     buf += struct.pack("<6I", hidden, 4, 2, 128, 2, len(layer_ids))
@@ -73,7 +76,7 @@ def _make_synthetic_taps_bin(
         name = f"L{l}_out".encode("utf-8")
         buf += struct.pack("<I", len(name)) + name + struct.pack("<2I", 0, l)
 
-    for req_steps in requests:
+    for req_steps, end_mark in zip(requests, include_end):
         # Tag 1: request begins (prompt of 4 tokens)
         buf += struct.pack("<II", 1, 4) + struct.pack("<4i", 1, 2, 3, 4)
         for step in req_steps:
@@ -90,8 +93,9 @@ def _make_synthetic_taps_bin(
                 else:
                     raw = np.ascontiguousarray(arr, dtype="<u2").tobytes()
                     buf += struct.pack("<I", len(raw)) + raw
-        # Tag 3: request ends (0 key dumps)
-        buf += struct.pack("<II", 3, 0)
+        if end_mark:
+            # Tag 3: request ends (0 key dumps)
+            buf += struct.pack("<II", 3, 0)
 
     with open(path, "wb") as fh:
         fh.write(buf)
@@ -221,6 +225,75 @@ class TestDataPrep(unittest.TestCase):
             self.assertEqual(set(tr).intersection(va), set())
             # Request 0's two segments stay together
             self.assertEqual((0 in va), (1 in va))
+
+    def test_refuses_cut_captures_and_reads_old_files_with_allow_legacy(self) -> None:
+        import warnings
+
+        hidden = 8
+        layers = [0, 3]
+        ones = f32_to_bf16_bits(np.ones((4, hidden), dtype=np.float32))
+        req = [
+            {
+                "trows": 4,
+                "nacc": 4,
+                "cursor": 4,
+                "rows": [(10 + i, 11 + i, -0.1) for i in range(4)],
+                "tensors": {0: ones, 3: ones},
+            }
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Cut cleanly between records (no tag 3): refused by default.
+            old_cap = os.path.join(td, "old.bin")
+            _make_synthetic_taps_bin(old_cap, hidden, layers, [req], include_end=[False])
+            with self.assertRaisesRegex(ValueError, "not finished.*cannot be checked for completeness"):
+                read_and_filter_captures([old_cap], tap_layers=[0], last_layer=3, min_segment_len=4)
+
+            # Old file readable with allow_legacy=True and warns clearly.
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                segs, _, stats = read_and_filter_captures(
+                    [old_cap],
+                    tap_layers=[0],
+                    last_layer=3,
+                    min_segment_len=4,
+                    allow_legacy=True,
+                )
+            self.assertEqual(len(segs), 1)
+            self.assertEqual(stats.unfinished_requests, 1)
+            self.assertEqual(stats.legacy_files, [old_cap])
+            self.assertIn("completeness_note", stats.to_dict())
+            self.assertIn("cannot be checked for completeness", str(caught[0].message))
+
+            # 2. Mixed capture (first request ended with tag 3, second did not): always refused.
+            mixed_cap = os.path.join(td, "mixed.bin")
+            _make_synthetic_taps_bin(
+                mixed_cap, hidden, layers, [req, req], include_end=[True, False]
+            )
+            for allow_legacy in (False, True):
+                with self.assertRaisesRegex(ValueError, "cut GDMTAPS1 capture.*not finished"):
+                    read_and_filter_captures(
+                        [mixed_cap],
+                        tap_layers=[0],
+                        last_layer=3,
+                        min_segment_len=4,
+                        allow_legacy=allow_legacy,
+                    )
+
+            # 3. Mid-record truncation: always refused.
+            trunc_cap = os.path.join(td, "trunc.bin")
+            with open(old_cap, "rb") as fh:
+                raw = fh.read()
+            with open(trunc_cap, "wb") as fh:
+                fh.write(raw[:-5])
+            for allow_legacy in (False, True):
+                with self.assertRaisesRegex(ValueError, "truncated GDMTAPS1 capture"):
+                    read_and_filter_captures(
+                        [trunc_cap],
+                        tap_layers=[0],
+                        last_layer=3,
+                        min_segment_len=4,
+                        allow_legacy=allow_legacy,
+                    )
 
 
 class TestFp8Export(unittest.TestCase):
