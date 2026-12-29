@@ -39,7 +39,7 @@ use crate::engine::direct_vit::{
 use crate::engine::multi_card::relay::{Card, Read as CardsRead, Relay, Turn};
 use crate::engine::qwen3::park_tier::ParkPlan;
 use crate::engine::shared::worker_remote::PickReply;
-use crate::engine::shared::lease::Lease;
+use crate::engine::shared::{lease::Lease, session_size};
 use crate::{
     engine::GenReport,
     live_profile::{during, part, Phase},
@@ -47,7 +47,7 @@ use crate::{
     vision::{host_vit::HostVision, kept::KeptImages, VisionReport},
 };
 use g2cf_exec::{
-    runtime::dag::{DagConfig, DagSession, ResidentBuffer, StockCommandPlan},
+    runtime::dag::{DagConfig, DagReservation, DagSession, ResidentBuffer, StockCommandPlan},
     tpc::{Coefficients, H6_BYTES, H6_VERSION},
 };
 use std::sync::mpsc::{Receiver, SyncSender};
@@ -1657,16 +1657,14 @@ fn lane_choice(profile: commands::Profile, groups: u64, plans: Vec<batch::Plan>)
     best.map(|(_, choice, lanes)| (choice, lanes)).ok_or_else(|| format!("the programs of several lanes do not fit: {last}").into())
 }
 
-/// What the owner takes for itself beside the command memory and the H6 coefficients: the setup
-/// pages, and what an owner that routes experts adds.
-// TODO(rusty-bends-overhaul): never less than the SDK allocates for either owner.
-pub(super) fn setup_bytes(l: &Layout, plan: StockCommandPlan) -> u64 {
-    let stock = plan.allocation_bytes() - plan.shared_bytes();
-    stock + if l.geom.experts > 0 { crate::engine::direct_experts::routes::SETUP } else { 0 }
+/// What the open of an owner takes for `hbm_bytes` of its own and the commands of `plan`.
+// (a plan has more commands than the common room only where the owner has more: `lane_choice`, `more`)
+pub(super) fn reserved(l: &Layout, hbm_bytes: u64, plan: StockCommandPlan) -> Result<DagReservation> {
+    let config = DagConfig { hbm_bytes, shared_bytes: plan.shared_bytes() };
+    Ok(session_size::reserved(config, session_size::profile(l.geom.experts > 0, true))?)
 }
 
-// The stock owner reserves two setup pages in addition to the command
-// arena and one H6 coefficient table. All model allocations precede serving.
+// All model allocations precede serving.
 // TODO(rusty-bends-overhaul): account for every byte including page padding.
 pub(super) fn memory(
     l: &Layout,
@@ -1678,22 +1676,12 @@ pub(super) fn memory(
         .checked_add(extra)
         .and_then(|b| b.checked_next_multiple_of(4096))
         .ok_or("Direct NIC size overflow")?;
-    let cfg = DagConfig {
-        hbm_bytes: room,
-        shared_bytes: plan.shared_bytes(),
-    };
-    // (a plan has more commands than the common room only where the owner has more: `lane_choice`, `more`)
-    let cfg = if l.geom.experts > 0 { cfg.validate_compact_wide()? } else { cfg.validate_wide()? };
+    let taken = reserved(l, room, plan)?;
     let state = l
         .state_end
         .checked_sub(l.weight_bytes)
         .and_then(|b| b.checked_sub(l.kv_bytes))
         .ok_or("bad Direct state size")?;
-    let reserved = plan
-        .shared_bytes()
-        .checked_add(setup_bytes(l, plan))
-        .and_then(|b| b.checked_add(H6_BYTES))
-        .ok_or("shared budget overflow")?;
     let scratch = l
         .bytes
         .checked_sub(l.state_end)
@@ -1703,12 +1691,12 @@ pub(super) fn memory(
         l.kv_bytes,
         state,
         scratch,
-        cfg.hbm_bytes - l.bytes + reserved,
+        session_size::bytes(&taken) - l.bytes,
     ];
-    if ledger.iter().sum::<u64>() != room + reserved {
+    if ledger.iter().sum::<u64>() != session_size::bytes(&taken) {
         return Err("Direct HBM accounting mismatch".into());
     }
-    Ok((cfg, ledger))
+    Ok((DagConfig { hbm_bytes: taken.data, shared_bytes: taken.commands }, ledger))
 }
 
 /// What a load is for.
@@ -1829,7 +1817,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     config.hbm_bytes += park.as_ref().map_or(0, ParkPlan::bytes);
     config.hbm_bytes += lanes.as_ref().map_or(0, batch::Plan::total);
     let routed = layout.geom.experts > 0;
-    let mut config = if routed { config.validate_compact_wide()? } else { config.validate_wide()? };
+    session_size::reserved(config, session_size::profile(routed, true))?;
     let quant = fp8_pack::cache_dir_of(cfg);
     let host_caches = super::stream::HostCaches {
         quant: quant.as_deref(),
