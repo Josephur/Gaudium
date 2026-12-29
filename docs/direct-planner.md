@@ -84,7 +84,7 @@ For the files without contracts, the engine's three and the program's own, OpenR
 
 The lists of `order` and `plan` are the planner's own, of operations as the request names them (unexpanded). The planner keeps every conflict that no other kept one implies. It does not hold a list to the 64 predecessors that one packet can name (`direct_order::MAX_WAITS`): 65 independent writers before one reader give a list of 65, and `waits_hold` passes it, since it is about order and not about length. The planner makes chains only for a group that the request names (`GROUPS` of `plan`, or the same edges as control edges of `order`), and the reader then waits for the last 64.
 
-`bound` runs the shared limit-aware reduction (`direct_order::bounded_predecessors`) until every operation's list has at most `MAX_WAITS` predecessors, and `bounded_waits_hold` proves that length bound on every printed list.
+`bound` uses `direct_order::bounded_predecessors` to limit the number of waits. Before printing each list of unexpanded predecessors, the OpenRattle program calls `bounded_waits_hold`. Its proof says that any list the check accepts has at most 64 entries, in strictly increasing order, all earlier than the operation. The comparison tests check that 64 agrees with `direct_order::MAX_WAITS`.
 
 A family applies its own rule to the lists afterwards, and that rule stays where it is:
 
@@ -95,9 +95,9 @@ Anything that takes an answer of this program as a program must do the same.
 
 ## What is not proved
 
-- That the planner computes the right plan. Its files carry no contract. Nothing proves that `predecessors` orders every conflict or keeps only direct edges, that `issue` picks by priority and breaks ties as it does, or that `Plan` makes the fewest tiles.
+- That the planner computes the right plan. Its files carry no contract. Nothing proves that `predecessors` orders every conflict or keeps only direct edges, that `bounded_predecessors` terminates or preserves dependencies during reduction, that `issue` picks by priority and breaks ties as it does, or that `Plan` makes the fewest tiles.
 - That the program applies the checks to the right numbers. `protocol.rs` is ordinary code.
-- That a list of predecessors fits a packet (see above).
+- That the lists from `order` and `plan` fit a packet, or that the waits still fit after a family expands operations into device nodes.
 - That the program ends, or that it fits its stack and memory. The budgets bound the planner's table and its lists. The rest of the memory grows with the length of the line, which has no bound, and the time with the ranges of its operations and with the repeated scans of a long graph (see above). The test runs the program within 384 MiB of address space, of which an OpenRattle program reserves 256 MiB at its start.
 - Anything about the engine as Rust compiles it. The proofs are about OpenRattle's reading of the files. The comparison of answers links the two, on the requests of the test and no others.
 - The compiler itself, the pinned library's own proofs and the Bazel rules are trusted.
