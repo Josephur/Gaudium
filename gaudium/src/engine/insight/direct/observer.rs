@@ -9,6 +9,7 @@ use frame::{Sample, Step};
 use gather::{prepare_gather, reduce_cells, run_dags, FlightGuard};
 
 use super::{fw, options, wire, DagSession, DirectLink, ResidentBuffer, Span};
+use crate::engine::direct_close::both;
 use crate::observatory;
 use g2cf_exec::{
     arena::CACHE_LINE,
@@ -309,8 +310,7 @@ impl SingleGather {
             match prepare_gather(session, sources, staging, 0, row_bytes) {
                 Ok(progs) => banks.push(progs),
                 Err(why) => {
-                    gather::release_dags(session, banks.into_iter().flatten());
-                    eprintln!("[gaudium] Direct observatory gather skipped: {why}");
+                    gather::skip(session, "Direct observatory gather", why, banks.into_iter().flatten())?;
                     return Ok(None);
                 }
             }
@@ -553,6 +553,10 @@ impl Output {
             self.result = put;
         }
     }
+
+    fn closed(self, link: Result<(), String>) -> Result<(), String> {
+        both(self.result, link).map_err(|e| e.to_string())
+    }
 }
 
 enum Message {
@@ -614,8 +618,7 @@ fn run(
             Message::Close => break,
         }
     }
-    link.close()?;
-    output.result
+    output.closed(link.close())
 }
 
 /// What one step of a request did, beside its number and its time.
@@ -791,6 +794,20 @@ impl Drop for Observer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_errors_from_observer_output_and_link() {
+        for (output, link, want) in [
+            (Ok(()), Ok(()), Ok(())),
+            (Err("output write"), Ok(()), Err("output write")),
+            (Ok(()), Err("link close"), Err("link close")),
+            (Err("output write"), Err("link close"), Err("output write; then link close")),
+        ] {
+            let output = Output { file: None, result: output.map_err(str::to_string) };
+            assert_eq!(output.closed(link.map_err(str::to_string)), want.map_err(str::to_string));
+        }
+    }
+
     use g2cf_exec::arena::Arena;
     const HBM: u64 = 0x1001_6000_0000_0000;
 

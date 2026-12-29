@@ -19,7 +19,7 @@ mod taps;
 use super::super::planner::{Commit, RING, WIDTHS};
 use super::batch::WidePrompt;
 use super::*;
-use crate::engine::{direct_close::Failed, direct_experts::reports, shared::lease::STOPPED_BETWEEN_PROGRAMS};
+use crate::engine::{direct_close::{both, Failed}, direct_experts::reports, shared::lease::STOPPED_BETWEEN_PROGRAMS};
 use crate::engine::{direct_trace, direct_vit::{qwen_vl::{Early, Site}, room::{Room, Running}}};
 use crate::engine::insight::direct::{observer::Reports, DirectPlan};
 use crate::{
@@ -1644,6 +1644,7 @@ pub(in crate::engine::qwen4::direct) struct Setup {
     pub(in crate::engine::qwen4::direct) report: MemReport,
 }
 impl Setup {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::engine::qwen4::direct) fn build(
         spec: &ModelSpec,
@@ -1657,7 +1658,23 @@ impl Setup {
         steer: Option<&crate::engine::direct_steer::SteerPlan>,
         batch: Option<WidePrompt>,
     ) -> Result<Self> {
-        let limit = hbm_limit()?;
+        Self::build_within(hbm_limit()?, spec, pins, dir, max_ctx, taps, site, slots, parked, steer, batch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::engine::qwen4::direct) fn build_within(
+        limit: u64,
+        spec: &ModelSpec,
+        pins: &Path,
+        dir: Option<&Path>,
+        max_ctx: u64,
+        taps: Option<&DirectPlan>,
+        site: Option<&Site>,
+        slots: u64,
+        parked: kept::Parked,
+        steer: Option<&crate::engine::direct_steer::SteerPlan>,
+        batch: Option<WidePrompt>,
+    ) -> Result<Self> {
         let steer_layer = steer.map(|s| s.layer);
         let steer_slots = u32::from(steer.is_some());
         let steer_max = |plans: &[RowsPlan], blk: Option<&block::Objects>| -> u64 {
@@ -2438,7 +2455,7 @@ impl<'a, 'b> Resident<'a, 'b> {
             rest.or_else(|e| {
                 let undo = settle::Settle::drop_width(s, t);
                 let pair = s.pairs.pop().ok_or("missing prompt pair")?;
-                super::cleanup::finish(Err(e), "release prompt pair", undo.and(pair.release(s.s)))
+                super::cleanup::finish(Err(e), "release prompt pair", both(undo, pair.release(s.s)))
             })
         });
         let free = s.s.free_command_pages();
@@ -2498,10 +2515,11 @@ impl<'a, 'b> Resident<'a, 'b> {
             }
         }
         if !all {
-            for pair in &mut s.pairs {
-                let drop = pair.fronts.extract_if(.., |f| made.contains(&(pair.plan.rows, f.reach))).flat_map(Front::into_programs);
-                super::cleanup::release_all(drop, |p| s.s.release(p))?;
-            }
+            let gone = s.pairs.iter_mut().flat_map(|pair| {
+                let (rows, made) = (pair.plan.rows, &made);
+                pair.fronts.extract_if(.., move |f| made.contains(&(rows, f.reach)))
+            });
+            super::cleanup::release_all(gone.flat_map(Front::into_programs), |p| s.s.release(p))?;
         }
         let free = s.s.free_command_pages();
         let list: Vec<_> = made.iter().map(|(rows, r)| format!("T{rows} to {}{}", r.until, if r.in_place { " in place" } else if r.behind { " without groups" } else { "" })).collect();

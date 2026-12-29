@@ -140,7 +140,7 @@ impl StageVision {
     }
 
     /// Releases all prepared DAGs and device buffers owned by this vision tower before session close.
-    pub fn release(self, session: &mut DagSession) {
-        self.tower.release(session);
+    pub fn release(self, session: &mut DagSession) -> Result<(), String> {
+        self.tower.release(session).map_err(|e| e.to_string())
     }
 }
