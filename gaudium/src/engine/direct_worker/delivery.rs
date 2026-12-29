@@ -42,7 +42,7 @@ fn while_delivering<T>(
             if deliver()? {
                 return Ok(true);
             }
-            if let Ok(ids) = receive.recv() {
+            if let Ok(ids) = crate::threads::recv(&receive) {
                 preview(&ids).map_err(|e| e.to_string())?;
             }
             Ok(false)

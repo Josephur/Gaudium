@@ -494,9 +494,9 @@ impl Inbox {
         }
     }
 
-    /// Blocks until something arrives.
+    /// Wait until a command arrives, the reader ends, or a native panic stops it.
     fn wait(&mut self) {
-        match self.rx.recv() {
+        match crate::threads::recv(&self.rx) {
             Ok(cmd) => self.file(cmd),
             Err(_) => self.gone = Some("control socket reader ended".into()),
         }

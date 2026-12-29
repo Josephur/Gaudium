@@ -171,7 +171,7 @@ impl Steerer {
                 None
             }
             // (the worker had claimed its answer, which is on its way; or the thread is gone)
-            Err(_) => answer.recv().ok().flatten(),
+            Err(_) => crate::threads::recv(&answer).ok().flatten(),
         }
     }
 
@@ -287,7 +287,7 @@ fn run(steering: Arc<Steering>, setup: SteerSetup, core: Arc<Mutex<CoreLink>>, r
         l.model.ctl(&rule, mode, dose, begin);
         setup.ctl(c, Some(i as u32), mode, dose, begin).is_ok()
     };
-    while let Ok(job) = rx.recv() {
+    while let Ok(job) = crate::threads::recv(&rx) {
         if matches!(job, Job::Quit) {
             return;
         }

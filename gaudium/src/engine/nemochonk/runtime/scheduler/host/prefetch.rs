@@ -117,7 +117,7 @@ fn pipeline(
         let builder = std::thread::Builder::new().name("prefix-copy".into()).stack_size(256 << 10);
         let producer = crate::threads::spawn_scoped_on(builder, scope, move || {
                 for (rank, offset, size, len) in frames(sizes) {
-                    let Ok(Some(mut map)) = empty.recv() else {
+                    let Ok(Some(mut map)) = crate::threads::recv(&empty) else {
                         return;
                     };
                     if cancel.load(Ordering::Relaxed) {

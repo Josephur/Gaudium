@@ -870,7 +870,7 @@ pub(super) fn next_request<T>(requests: &Receiver<T>, idle: impl FnOnce(&mut dyn
         next.is_some() || closed
     })?;
     Ok(match next {
-        None if !closed => requests.recv().ok(),
+        None if !closed => crate::threads::recv(requests).ok(),
         next => next,
     })
 }

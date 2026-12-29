@@ -235,7 +235,7 @@ enum Answer {
 fn read_file(store: &Store, prompt: &[i32], above: u64, tile: u64, to: &SyncSender<Part>, from: &Receiver<Answer>) -> std::result::Result<(), ()> {
     let Some(file) = store.find(prompt, above, tile) else { return Ok(()) };
     to.send(Part::Found { rows: file.rows, other_build: file.other_build }).map_err(drop)?;
-    let Ok(Answer::Take(body)) = from.recv() else { return Err(()) };
+    let Ok(Answer::Take(body)) = crate::threads::recv(from) else { return Err(()) };
     let gone = || Fault::Slow("nobody waits for it any more".into());
     let end = Saved::blocks(file, body, &mut |block, took| {
         to.send(Part::Block(block, took)).map_err(|_| gone())?;

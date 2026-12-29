@@ -484,6 +484,21 @@ fn role_waiting_owner(dir: &Path, kind: &str) {
             assert!(threads::send_to(&parked, &commands, 2).is_err());
             assert_eq!(threads::wait(parked), Err(threads::Parked));
         }
+        "reader" => {
+            let (sender, commands) = std::sync::mpsc::channel();
+            let (mut control, mut socket) = UnixStream::pair().unwrap();
+            // The inbox reader is detached. Its sender stays alive on the parked stack,
+            // and the coordinator keeps the other end of the control socket open.
+            std::thread::spawn(move || {
+                let mut op = [0];
+                socket.read_exact(&mut op).unwrap();
+                assert_eq!(op, [0], "mock card inbox reader panicked");
+                sender.send(op).unwrap();
+            });
+            control.write_all(&[1]).unwrap();
+            assert_eq!(threads::recv(&commands), Err(std::sync::mpsc::RecvError));
+            assert_eq!(commands.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        }
         "drop" => {
             let result = threads::scope_result(|scope| -> Result<(), String> {
                 let job = scope.spawn(|| {
@@ -1700,6 +1715,7 @@ fn test_parked_waits_let_card_owners_drain() {
     for (kind, expect) in [
         ("load", "mock helper panicked during load"),
         ("serve", "mock helper panicked while serving"),
+        ("reader", "mock card inbox reader panicked"),
         ("drop", "mock helper panicked in drop"),
     ] {
         let dir = CaseDir::new(kind);

@@ -374,7 +374,7 @@ impl Card for Piped {
         let mut out = Vec::with_capacity(bytes);
         while out.len() < bytes {
             if self.at == self.buf.len() {
-                (self.buf, self.at) = (self.parts.recv().map_err(|_| "a request needed the card")?, 0);
+                (self.buf, self.at) = (crate::threads::recv(&self.parts).map_err(|_| "a request needed the card")?, 0);
             }
             let n = (bytes - out.len()).min(self.buf.len() - self.at);
             out.extend_from_slice(&self.buf[self.at..self.at + n]);

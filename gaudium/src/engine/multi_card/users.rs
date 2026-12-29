@@ -135,7 +135,17 @@ impl LaneFeed for CardFeed<'_> {
             if desk.closed {
                 return FeedHead::End;
             }
-            desk = self.hall.bell.wait(desk).unwrap_or_else(|e| e.into_inner());
+            #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+            {
+                desk = self.hall.bell.wait(desk).unwrap_or_else(|e| e.into_inner());
+            }
+            #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+            {
+                let Some(awake) = crate::threads::wait_for_signal(&self.hall.bell, desk) else {
+                    return FeedHead::End;
+                };
+                desk = awake;
+            }
         }
     }
 

@@ -65,7 +65,7 @@ pub(crate) fn in_order<T: Sync, R: Send, E: From<String> + Send>(
         for _ in 0..AHEAD.min(items.len()) {
             scope.spawn(|| loop {
                 let Ok(mut n) = next.lock() else { return };
-                let (Ok(()), Some((item, made))) = (n.0.recv(), n.1.next()) else { return };
+                let (Ok(()), Some((item, made))) = (crate::threads::recv(&n.0), n.1.next()) else { return };
                 drop(n);
                 // (nobody waits for it after an error)
                 let _ = made.send(make(item));

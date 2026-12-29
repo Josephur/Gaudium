@@ -1260,7 +1260,8 @@ impl PleIoPool {
                                     }
                                 }
                             }
-                            st = cv.wait(st).unwrap();
+                            let Some(awake) = threads::wait_for_signal(cv, st) else { return };
+                            st = awake;
                         }
                     };
                     // Slot 0 belongs to the caller thread; pool workers take slots 1..=count.

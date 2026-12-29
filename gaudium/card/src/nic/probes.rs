@@ -321,7 +321,7 @@ impl Drop for MindReader {
 fn run(set: Arc<ProbeSet>, setup: ProbeSetup, core: Arc<Mutex<CoreLink>>, rx: Receiver<Job>, launched: Arc<AtomicU64>) {
     // whether the core takes work, as its link said when this thread last held it
     let mut dead = false;
-    while let Ok(job) = rx.recv() {
+    while let Ok(job) = gaudium_both::threads::recv(&rx) {
         let s = match job {
             Job::Quit => return,
             Job::Step(s) => s,

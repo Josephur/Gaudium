@@ -154,8 +154,8 @@ where
     scope.spawn_on(builder, work)
 }
 
-/// Used where the sender belongs to tracked work. A permanently parked sender can no
-/// longer deliver a message, but its copy of the sender remains on its stack.
+/// A permanently parked helper can no longer deliver a message. Its copy of the
+/// sender can stay on its stack, so a native panic also ends the wait.
 pub fn recv<T>(rx: &std::sync::mpsc::Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
     #[cfg(not(all(
         feature = "openrattle-native",
