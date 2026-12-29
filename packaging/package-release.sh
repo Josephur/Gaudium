@@ -22,6 +22,10 @@
 # builds them with their own SDK installation (INSTALL.md says how). `--sdk-version` only names
 # the SDK release this build was tested with.
 #
+# BUILD-INFO.txt names the commit of this checkout, so the archive must be that commit: changes that are not
+# committed are refused, in what is packed and in what the binary is built from, and so is a binary that names
+# another commit or none (build it with GAUDIUM_BUILD_COMMIT).
+#
 # Only files tracked by git go in, and the staged tree is checked before it is packed: the
 # engine is its one binary, and no object file, library, compiled recipe or SDK file is in it.
 set -euo pipefail
@@ -76,6 +80,13 @@ reported=$("$bin" --version)
   || die "$bin reports '$reported', and gaudium/Cargo.toml says $version: rebuild the binary"
 is=cargo; [[ $reported != *OpenRattle* ]] || is=native
 [[ $is == "$builder" ]] || die "$bin reports '$reported', which is a $is build, not the $builder build asked for"
+commit=$(git -C "$root" rev-parse HEAD)
+built_from=$(sed -nE 's/^[^(]*\(([0-9a-f]{12,40})(, .*)?\)$/\1/p' <<< "$reported")
+[[ -n $built_from && $commit == "$built_from"* ]] \
+  || die "$bin reports '$reported', and the checkout is at $commit: build this commit with GAUDIUM_BUILD_COMMIT=${commit::12}"
+changed=$(git -C "$root" status --porcelain --untracked-files=all -- \
+  gaudium kernels ui docs third_party tools/rattle packaging LICENSE THIRD_PARTY_NOTICES.md README.md)
+[[ -z $changed ]] || die "the archive names commit $commit, and these files are not as in it:"$'\n'"$changed"
 
 name="gaudium-$version-linux-x86_64"
 mkdir -p "$out"
@@ -99,8 +110,8 @@ git -C "$root" ls-files -z -- ':(glob)third_party/**/LICENSE*' \
   || die "the kernel sources are missing from the checkout"
 
 # --- facts about this build ---
-commit=$(git -C "$root" rev-parse HEAD)
-epoch=${SOURCE_DATE_EPOCH:-$(git -C "$root" log -1 --format=%ct)}
+committed=$(git -C "$root" log -1 --format=%ct "$commit")
+epoch=${SOURCE_DATE_EPOCH:-$committed} # the date of the packed files
 first_line() { { "$@" 2>/dev/null || true; } | head -n 1; }
 or_unknown() { local v; v=$(cat); echo "${v:-unknown}"; }
 # the newest glibc symbol version the binary asks for: it runs on that glibc or a later one
@@ -117,7 +128,7 @@ fi
 cat > "$stage/BUILD-INFO.txt" <<INFO
 Gaudium $version
 commit            $commit
-commit date       $(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ)
+commit date       $(date -u -d "@$committed" +%Y-%m-%dT%H:%M:%SZ)
 target            linux x86_64 (needs glibc $glibc_min or later)
 processor         $processor
 built on          $os_name
