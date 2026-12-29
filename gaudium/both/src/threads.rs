@@ -117,6 +117,108 @@ impl<T> Wait<T> for ScopedJoinHandle<'_, T> {
     }
 }
 
+/// Encodes a thread name for Linux `PR_SET_NAME`: at most 15 bytes before a guaranteed NUL,
+/// stopping early at any interior NUL byte.
+// TODO(rusty-bends-overhaul): the returned 16-byte buffer always has a NUL terminator at index <= 15.
+#[cfg(any(
+    test,
+    all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )
+))]
+fn comm_bytes(name: &str) -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    let bytes = name.as_bytes();
+    let len = bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(bytes.len())
+        .min(15);
+    buf[..len].copy_from_slice(&bytes[..len]);
+    buf
+}
+
+/// Sets Linux's kernel thread name (`/proc/self/task/<tid>/comm`) from
+/// `std::thread::current().name()`. OpenRattle's `std::thread::Builder::name` stores
+/// the name on the userspace `Thread` without calling `prctl(PR_SET_NAME)`.
+// TODO(rusty-bends-overhaul): the buffer passed to PR_SET_NAME is always 16 bytes, contains no
+// interior NUL before its terminator, and ends with NUL.
+#[cfg(all(
+    feature = "openrattle-native",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[allow(unsafe_code)]
+fn apply_os_name() {
+    const PR_SET_NAME: i32 = 15;
+    unsafe extern "C" {
+        fn prctl(option: i32, ...) -> i32;
+    }
+    let current = thread::current();
+    let Some(name) = current.name() else { return };
+    let buf = comm_bytes(name);
+    // SAFETY: `buf` is a valid, NUL-terminated 16-byte stack buffer for the duration of `prctl`.
+    unsafe {
+        let _ = prctl(PR_SET_NAME, buf.as_ptr() as usize, 0usize, 0usize, 0usize);
+    }
+}
+
+/// Starts an OS thread with `builder`, setting its Linux kernel thread name (`prctl(PR_SET_NAME)`)
+/// inside the new thread in native OpenRattle builds. Card helpers that an owner waits on should
+/// use [`spawn_on`] (which routes through this helper via `ParkTracker::start`); daemon, guard,
+/// and server threads use this helper directly.
+pub fn spawn_os<F, T>(builder: thread::Builder, work: F) -> io::Result<thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    #[cfg(not(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    return builder.spawn(work);
+    #[cfg(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    builder.spawn(move || {
+        apply_os_name();
+        work()
+    })
+}
+
+/// Starts a scoped OS thread on `std::thread::Scope`, setting its Linux kernel thread name
+/// (`prctl(PR_SET_NAME)`) inside the new thread in native OpenRattle builds.
+pub fn spawn_scoped_os<'scope, 'env, F, T>(
+    builder: thread::Builder,
+    scope: &'scope thread::Scope<'scope, 'env>,
+    work: F,
+) -> io::Result<thread::ScopedJoinHandle<'scope, T>>
+where
+    F: FnOnce() -> T + Send + 'env,
+    T: Send + 'env,
+{
+    #[cfg(not(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    return builder.spawn_scoped(scope, work);
+    #[cfg(all(
+        feature = "openrattle-native",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    builder.spawn_scoped(scope, move || {
+        apply_os_name();
+        work()
+    })
+}
+
 pub fn spawn_on<F, T>(builder: thread::Builder, work: F) -> io::Result<JoinHandle<T>>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -641,5 +743,57 @@ mod tests {
             s.spawn(|| panic!("unjoined helper"));
         }))
         .is_err());
+    }
+
+    #[test]
+    fn comm_bytes_truncates_at_15_bytes_and_interior_nul() {
+        assert_eq!(&comm_bytes("panic-guard")[..12], b"panic-guard\0");
+        assert_eq!(comm_bytes("gaudium-idle-park"), *b"gaudium-idle-pa\0");
+        assert_eq!(&comm_bytes("abc\0def")[..4], b"abc\0");
+        assert_eq!(comm_bytes("abc\0def")[15], 0);
+        assert_eq!(comm_bytes(""), [0u8; 16]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn named_threads_set_proc_task_comm() {
+        unsafe extern "C" {
+            fn gettid() -> i32;
+        }
+        let read_comm = || -> String {
+            // SAFETY: `gettid` takes no arguments and returns the calling thread's kernel tid.
+            let tid = unsafe { gettid() };
+            std::fs::read_to_string(format!("/proc/self/task/{tid}/comm"))
+                .unwrap()
+                .trim_end_matches('\n')
+                .to_string()
+        };
+        let got = spawn_os(thread::Builder::new().name("gaudium-idle-park".into()), read_comm)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(got, "gaudium-idle-pa");
+        let got = wait(
+            spawn_on(thread::Builder::new().name("gaudium-live-hb".into()), read_comm).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(got, "gaudium-live-hb");
+        let got = scope(|s| {
+            wait(
+                spawn_scoped_on(thread::Builder::new().name("direct-readouts".into()), s, read_comm)
+                    .unwrap(),
+            )
+            .unwrap()
+        })
+        .unwrap();
+        assert_eq!(got, "direct-readouts");
+        let got = thread::scope(|s| {
+            spawn_scoped_os(thread::Builder::new().name("image-group".into()), s, read_comm)
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        assert_eq!(got, "image-group");
     }
 }
