@@ -1,6 +1,5 @@
 //! The host memory admission decisions of `gaudium_base::hostmem::admission`,
 //! as `rt/src/hostmem/admission.rt` implements and proves them.
-use std::mem::MaybeUninit;
 
 /// Numeric byte counts of one load stage (`keeps`, `scratch`), matching `StageBytes` in
 /// `rt/src/hostmem/admission.rt`. Carries no host string pointers across the border.
@@ -45,11 +44,13 @@ pub fn share(free: u64, table: u64, prompts: u64, named: bool) -> (bool, u64) {
 /// As `gaudium_base::hostmem::peak` over the numeric stage slice in one FFI crossing.
 #[inline]
 pub fn peak(stages: &[StageBytes]) -> Peak {
-    let mut out = MaybeUninit::uninit();
-    // SAFETY: `stages` is valid for `stages.len()` reads during the call and `out` is
-    // writable for one `Peak`. The library retains no pointers and never panics.
-    unsafe {
-        gr_hostmem_peak(stages.as_ptr(), stages.len(), out.as_mut_ptr());
-        out.assume_init()
-    }
+    let mut out = Peak {
+        bytes: 0,
+        stage: 0,
+        found: false,
+    };
+    // SAFETY: OpenRattle takes a typed `&mut Peak`, so `out` is initialized on entry.
+    // The slice stays valid for the call and the library retains neither pointer.
+    unsafe { gr_hostmem_peak(stages.as_ptr(), stages.len(), &mut out) };
+    out
 }
