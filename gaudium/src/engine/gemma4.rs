@@ -81,8 +81,7 @@ pub mod audio;
 // blocks of the sliding layers.
 #[path = "gemma4_units.rs"]
 mod units;
-// The prefill recipes a request launches (picked here for the prefill and for `--build-cache`),
-// and `--build-cache`.
+// The prefill recipes a request launches and the graph of each.
 #[path = "gemma4_recipes.rs"]
 pub(super) mod recipes;
 // Activation steering (`--steer`): the projection after one layer, its dose cell, the prompt
@@ -2375,29 +2374,7 @@ impl Gemma4Engine {
 
     /// Opens the card, validates the model, plans and seals device memory, uploads the weights.
     pub fn load(cfg: &EngineConfig) -> Result<Self, String> {
-        Self::load_or_plan(cfg, None)?
-            .ok_or_else(|| "internal error: the load produced no engine".to_string())
-    }
-
-    /// Fills the recipe cache for `cfg` and prints its device memory plan WITHOUT opening the
-    /// card (graph compilation needs only an initialized SynapseAI): every recipe a load
-    /// compiles, and the ones it compiles on first use (`recipes::build_further`), for the
-    /// configuration and for `requests`. Safe to run while another process owns the card.
-    pub fn build_cache(cfg: &EngineConfig, requests: &[crate::engine::BuildRequest]) -> Result<(), String> {
-        if cfg.no_cache {
-            return Err("--build-cache writes the recipe cache: drop --no-cache".into());
-        }
-        Self::load_or_plan(cfg, Some(requests)).map(|_| ())
-    }
-
-    /// `build`: the requests of a `--build-cache` run; stop after the recipes and the memory plan
-    /// (`Ok(None)`), with no device.
-    fn load_or_plan(
-        cfg: &EngineConfig,
-        build: Option<&[crate::engine::BuildRequest]>,
-    ) -> Result<Option<Self>, String> {
         let t_start = Instant::now();
-        let plan_only = build.is_some();
         let model_name = cfg
             .model_dir
             .file_name()
@@ -2485,14 +2462,12 @@ impl Gemma4Engine {
         }
 
         let (api, driver_version) = graph_shared::load_synapse()?;
-        // `--build-cache`: SynapseAI without a device. Declared before every compiled recipe so
-        // recipes drop before the session closes.
-        let _compile_session = graph_shared::compile_session(&api, plan_only)?;
-        let dev_opt = graph_shared::open_device(&api, cfg, plan_only)?;
-        let live = LiveReporter::for_device(dev_opt.as_ref(), &cfg.model_dir);
-        let (free_hbm, total_hbm) = graph_shared::hbm_info(dev_opt.as_ref())?;
+        // Declared before every compiled recipe so recipes drop before the device.
+        let dev = graph_shared::open_device(&api, cfg)?;
+        let live = LiveReporter::for_device(Some(&dev), &cfg.model_dir);
+        let (free_hbm, total_hbm) = graph_shared::hbm_info(&dev)?;
 
-        let cache = graph_shared::recipe_cache(cfg, plan_only);
+        let cache = graph_shared::recipe_cache(cfg);
 
         // image input: the image path's share of the plan (none without `--vision-max-patches`,
         // a checkpoint without an image path, or a calibration load)
@@ -2577,17 +2552,13 @@ impl Gemma4Engine {
             norm.is_fp8_safe(),
         ));
 
-        // step taps: what the NIC-core features and the capture ask of this load (a plan without
-        // a device plans the buffers as if the cores answered)
+        // step taps: what the NIC-core features and the capture ask of this load
         let tap_model = ins_rt::tap_model(&G4Dims::from_spec(&spec, 1, norm)?);
         let tap_want = crate::engine::insight::want(
             &tap_model,
             max_ctx,
             n_lanes as u64,
-            dev_opt.as_ref().map_or(
-                crate::engine::insight::Cores::all(),
-                crate::engine::insight::Cores::of,
-            ),
+            crate::engine::insight::Cores::of(&dev),
             cfg.probes_file.as_deref(),
             cfg.steer_file.as_ref(),
         )?;
@@ -2678,34 +2649,26 @@ impl Gemma4Engine {
                         single_act_base,
                         fixed_ws_floor,
                     )?;
-                    // `--build-cache`: the widest tile (a load that finds it does not fit settles
-                    // on a narrower one and compiles that width's recipes on the card)
-                    let res = match &dev_opt {
-                        Some(_) => lanes_rt::check_multilane_fit(
-                            &d,
-                            n_lanes,
-                            &p.kv,
-                            &p.rings,
-                            Some(ls_ref),
-                            p.weights_bytes(),
-                            single_act_base,
-                            fixed_ws_floor,
-                            free_hbm,
-                            HBM_HEADROOM_BYTES,
-                        )
-                        .map(|_| ()),
-                        None => Ok(()),
-                    };
+                    let res = lanes_rt::check_multilane_fit(
+                        &d,
+                        n_lanes,
+                        &p.kv,
+                        &p.rings,
+                        Some(ls_ref),
+                        p.weights_bytes(),
+                        single_act_base,
+                        fixed_ws_floor,
+                        free_hbm,
+                        HBM_HEADROOM_BYTES,
+                    )
+                    .map(|_| ());
                     (res, planned.total, planned.act_bytes)
                 } else {
                     let planned = p.total(fixed_ws_floor);
-                    let res = match &dev_opt {
-                        Some(dev) => dev
-                            .check_plan_fits(planned, HBM_HEADROOM_BYTES)
-                            .map(|_| ())
-                            .map_err(|e| format!("{e}")),
-                        None => Ok(()),
-                    };
+                    let res = dev
+                        .check_plan_fits(planned, HBM_HEADROOM_BYTES)
+                        .map(|_| ())
+                        .map_err(|e| format!("{e}"));
                     (res, planned, p.act_bytes())
                 };
                 match fits {
@@ -2942,45 +2905,32 @@ impl Gemma4Engine {
             let (kv_bytes, ring_bytes, act_bytes, planned_total) = if n_lanes > 1 {
                 let lp = lane_plan.as_ref().expect("lane_plan");
                 let single_act_base = plan.act_bytes_without_sp(&lp.specs.sp_lane_specs);
-                let ml = if dev_opt.is_some() {
-                    match lanes_rt::check_multilane_fit(
-                        &dims,
-                        n_lanes,
-                        &plan.kv,
-                        &plan.rings,
-                        Some(&lp.specs),
-                        weights_bytes,
-                        single_act_base,
-                        ws_bytes,
-                        free_hbm,
-                        HBM_HEADROOM_BYTES,
-                    ) {
-                        Ok(ml) => ml,
-                        Err(_) if prefill_tile > G4_MIN_PREFILL_TILE => {
-                            let next_tile = (prefill_tile / 2).max(G4_MIN_PREFILL_TILE);
-                            if cfg.verbose {
-                                eprintln!(
-                                    "[gaudium] gemma4: compiled recipes require {:.2} MiB workspace and overflow HBM with {prefill_tile}-row prefill tile; retrying {next_tile}",
-                                    mib(ws_bytes),
-                                );
-                            }
-                            fixed_ws_floor = fixed_ws_floor.max(align_up(tile_indep_ws, 256));
-                            tile = next_tile;
-                            continue 'tile_fit;
+                let ml = match lanes_rt::check_multilane_fit(
+                    &dims,
+                    n_lanes,
+                    &plan.kv,
+                    &plan.rings,
+                    Some(&lp.specs),
+                    weights_bytes,
+                    single_act_base,
+                    ws_bytes,
+                    free_hbm,
+                    HBM_HEADROOM_BYTES,
+                ) {
+                    Ok(ml) => ml,
+                    Err(_) if prefill_tile > G4_MIN_PREFILL_TILE => {
+                        let next_tile = (prefill_tile / 2).max(G4_MIN_PREFILL_TILE);
+                        if cfg.verbose {
+                            eprintln!(
+                                "[gaudium] gemma4: compiled recipes require {:.2} MiB workspace and overflow HBM with {prefill_tile}-row prefill tile; retrying {next_tile}",
+                                mib(ws_bytes),
+                            );
                         }
-                        Err(e) => return Err(e),
+                        fixed_ws_floor = fixed_ws_floor.max(align_up(tile_indep_ws, 256));
+                        tile = next_tile;
+                        continue 'tile_fit;
                     }
-                } else {
-                    lanes_rt::plan_multilane_bytes(
-                        &dims,
-                        n_lanes,
-                        &plan.kv,
-                        &plan.rings,
-                        Some(&lp.specs),
-                        weights_bytes,
-                        single_act_base,
-                        ws_bytes,
-                    )?
+                    Err(e) => return Err(e),
                 };
                 (ml.kv_bytes, ml.ring_bytes, ml.act_bytes, ml.total)
             } else {
@@ -2988,22 +2938,20 @@ impl Gemma4Engine {
                 let ring_bytes = plan.ring_bytes();
                 let act_bytes = single_act_bytes;
                 let planned_total = plan.total(ws_bytes);
-                if let Some(dev) = &dev_opt {
-                    if let Err(e) = dev.check_plan_fits(planned_total, HBM_HEADROOM_BYTES) {
-                        if prefill_tile > G4_MIN_PREFILL_TILE {
-                            let next_tile = (prefill_tile / 2).max(G4_MIN_PREFILL_TILE);
-                            if cfg.verbose {
-                                eprintln!(
-                                    "[gaudium] gemma4: compiled recipes require {:.2} MiB workspace and overflow HBM with {prefill_tile}-row prefill tile; retrying {next_tile}",
-                                    mib(ws_bytes),
-                                );
-                            }
-                            fixed_ws_floor = fixed_ws_floor.max(align_up(tile_indep_ws, 256));
-                            tile = next_tile;
-                            continue 'tile_fit;
+                if let Err(e) = dev.check_plan_fits(planned_total, HBM_HEADROOM_BYTES) {
+                    if prefill_tile > G4_MIN_PREFILL_TILE {
+                        let next_tile = (prefill_tile / 2).max(G4_MIN_PREFILL_TILE);
+                        if cfg.verbose {
+                            eprintln!(
+                                "[gaudium] gemma4: compiled recipes require {:.2} MiB workspace and overflow HBM with {prefill_tile}-row prefill tile; retrying {next_tile}",
+                                mib(ws_bytes),
+                            );
                         }
-                        return Err(format!("HBM plan check failed: {e}"));
+                        fixed_ws_floor = fixed_ws_floor.max(align_up(tile_indep_ws, 256));
+                        tile = next_tile;
+                        continue 'tile_fit;
                     }
+                    return Err(format!("HBM plan check failed: {e}"));
                 }
                 (kv_bytes, ring_bytes, act_bytes, planned_total)
             };
@@ -3042,46 +2990,9 @@ impl Gemma4Engine {
             lane_plan.as_ref(),
         );
         let mem_report_ok = mem_report.matches_plan(planned_total);
-        let Some(mut dev) = dev_opt else {
-            // `--build-cache`: the plan, and the recipes a load compiles on first use
-            eprintln!(
-                "[gaudium] build-cache: HBM plan {:.2} GiB with {n_lanes} lane(s) and a {prefill_tile}-row prefill tile (weights {:.2}, global KV {:.2}, rings {:.2}, activations {:.2}, workspace {:.2}); the card is not opened, so its free memory is unknown",
-                gib(planned_total),
-                gib(weights_bytes),
-                gib(kv_bytes),
-                gib(ring_bytes),
-                gib(act_bytes),
-                gib(ws_bytes),
-            );
-            if mem_report_ok {
-                mem_report.log_plan();
-            }
-            recipes::build_further(
-                &recipes::BuildCtx {
-                    api: &api,
-                    cache: &cache,
-                    driver: &driver_version,
-                    dims: &dims,
-                    max_ctx,
-                    max_chunks,
-                    tile: prefill_tile,
-                    elf: &elf_hashes,
-                    samp_elf: samp_ready.then_some(samp_elf_hashes.as_slice()),
-                    vision: vision.as_ref().zip(vis_load.as_ref()),
-                    specrt: specrt.as_ref(),
-                    lane_plan: lane_plan.as_ref(),
-                    spec_cfg: specrt.as_ref().map(|rt| rt.cfg()),
-                    ws_bytes,
-                    verbose: cfg.verbose,
-                },
-                build.unwrap_or(&[]),
-            )?;
-            eprintln!(
-                "[gaudium] build-cache: done in {:.1}s",
-                t_start.elapsed().as_secs_f64()
-            );
-            return Ok(None);
-        };
+        // Bound again after the recipes: a load that fails from here on releases the device before
+        // it destroys recipes that may still run on it.
+        let mut dev = dev;
         if cfg.verbose && mem_report_ok {
             mem_report.log_plan();
         }
@@ -3534,7 +3445,7 @@ impl Gemma4Engine {
         }
         engine.live.set_phase("idle", "ready");
         crate::hostmem::trim_allocator_heap();
-        Ok(Some(engine))
+        Ok(engine)
     }
 
     pub fn spec(&self) -> &ModelSpec {

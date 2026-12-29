@@ -409,31 +409,32 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
     // well-formed settings are read as before
     assert_refused(&["--generate", "--sampling", "0.7:40:0.9:0.05:7:1:0", "--invalid-test-argument"], "unknown argument");
     assert_refused(&["--serve", "--stop-limit", "320", "--stop-limit", "5", "--invalid-test-argument"], "unknown --serve flag");
-    // and a whole line of DFusion's options that is in order passes DFusion validation:
-    // without retired front flags it reaches what the run lacks next; with retired
-    // `--check-placement` it hits retirement without creating any directory.
+    // and a whole line of DFusion's options that is in order passes: the run ends at what it
+    // lacks next, a generation refuses the global option it does not take, and a retired one is
+    // refused by its name
     let whole = ["--dfusion-file", "absent", "--dfusion-max-rank", "64", "--dfusion-rank", "48", "--dfusion-sensor", "mW:absent", "--dfusion-power", "30W"];
     // without `--kernels`, `--serve` fails preflight before global setup creates placement state
-    let no_kernels = [&["--check-placement", path, "--serve"][..], &whole[..]].concat();
+    let no_kernels = [&["--flight-recorder", path, "--serve"][..], &whole[..]].concat();
     assert_refused(&no_kernels, "missing --kernels");
     assert!(!dir.exists(), "{no_kernels:?} created {path}");
     let df_model = Checkpoint::qwen3("dfusion-whole");
     let df_alias = format!("a={}", df_model.path());
-    for (mode, rest, by) in [
-        ("--generate", &["--prompt-file", "absent"][..], "GENERATE FAIL: read --prompt-file absent"),
-        ("--serve", &["--model", df_alias.as_str(), "--kernels", "absent", "--h6", "absent"][..], "--q3-direct-model needs an H6 file"),
+    let serve = ["--model", df_alias.as_str(), "--kernels", "absent", "--h6", "absent", "--q3-direct-model", "a"];
+    let prompt = ["--prompt-file", "absent"];
+    let (record, retired) = (["--flight-recorder", path], ["--check-placement", path]);
+    for (front, mode, rest, by) in [
+        // (only an alias an option names takes a server's other global options)
+        (&record[..], "--serve", &serve[..], "--q3-direct-model needs an H6 file"),
+        (&retired, "--serve", &serve, "--check-placement has been retired"),
+        (&record, "--generate", &prompt, "FAIL: Direct requires --generate first"),
+        (&retired, "--generate", &prompt, "--check-placement has been retired"),
+        (&[], "--generate", &prompt, "GENERATE FAIL: read --prompt-file absent"),
     ] {
-        let args = [&[mode][..], &whole[..], rest].concat();
+        let args = [front, &[mode], &whole[..], rest].concat();
         let result = output(&args);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success() && stderr.contains(by), "{args:?}: {:?} {stderr}", result.status);
-        assert!(!stderr.contains("DFusion"), "{args:?}: {stderr}");
-
-        let retired_args = [&["--check-placement", path, mode][..], &whole[..], rest].concat();
-        let retired = output(&retired_args);
-        let retired_err = String::from_utf8_lossy(&retired.stderr);
-        assert_eq!(retired.status.code(), Some(2), "{retired_args:?}: {retired_err}");
-        assert!(retired_err.contains("--check-placement has been retired") && !dir.exists(), "{retired_args:?}: {retired_err}");
+        assert!(!stderr.contains("DFusion") && !dir.exists(), "{args:?}: {stderr}");
     }
 }
 
@@ -450,13 +451,22 @@ fn the_direct_guard_reads_options_and_never_their_values() {
         &["--flight-recorder", path, "--generate", "--q3-direct", "absent", "--system", "--q3-direct-model"],
         &["--flight-recorder", path, "--embed", "--q3-direct", "absent", "--prompt", "hello"],
         &["--flight-recorder", path, "--model", "absent", "--embed", "--q3-direct", "absent"],
-        // (an embedding takes no global option at all)
+        // (every embedding and calibration is Direct, with a selector or without one)
         &["--flight-recorder", path, "--embed", "--prompt", "--q3-direct"],
+        &["--prompt-store", path, "--embed", "--prompt", "hello"],
+        // every family is checked, and only some engines take steering
+        &["--flight-recorder", path, "--generate", "--nemochonk-direct", "absent"],
+        &["--flight-recorder", path, "--serve", "--ik2-direct", "absent"],
+        &["--prompt-store", path, "--steer", "absent", "--generate", "--q4-direct", "absent"],
+        &["--prompt-store", path, "--steer", "absent", "--serve", "--ik2-direct", "absent"],
+        // no Direct load takes firmware of the graph runtime, whichever way its owner is found
+        &["--mme-firmware", "absent", "--flight-recorder", path, "--generate", "--h6", "absent"],
+        &["--mme-firmware", "absent", "--flight-recorder", path, "--ghost-drafts", "--serve"],
     ] {
         let result = output(args);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert_eq!(result.status.code(), Some(2), "{args:?}: {stderr}");
-        assert!(stderr.starts_with("FAIL: Direct") && stderr.contains("without global runtime options"), "{args:?}: {stderr}");
+        assert!(stderr.starts_with("FAIL: Direct ") && stderr.contains("without global runtime options"), "{args:?}: {stderr}");
         assert!(!dir.exists(), "{args:?} created {path}");
     }
     // Retired `--check-placement` is refused without ever creating its directory, even when an
@@ -471,6 +481,74 @@ fn the_direct_guard_reads_options_and_never_their_values() {
         assert!(!result.status.success(), "{args:?}: {stderr}");
         assert!(!dir.exists(), "{args:?} must not create {path}");
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn standalone_direct_accepts_load_threads_and_refuses_other_global_options() {
+    let dir = std::env::temp_dir().join(format!("gaudium-cli-direct-threads-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let model = dir.join("missing-model");
+    let placement = dir.join("placement");
+    let generate = [
+        "--generate", "--q3-direct", "unused-h6", "--model", model.to_str().unwrap(),
+        "--kernels", "unused-kernels", "--prompt", "hi",
+    ];
+
+    let control = output(&generate);
+    assert_eq!(control.status.code(), Some(1), "{control:?}");
+    assert!(String::from_utf8_lossy(&control.stderr).contains("no config.json"), "{control:?}");
+
+    let mut args = vec!["--load-threads", "4"];
+    args.extend(generate);
+    let with_threads = output(&args);
+    assert_eq!(with_threads.status, control.status, "{with_threads:?}");
+    assert_eq!(with_threads.stderr, control.stderr);
+
+    args.splice(2..2, ["--flight-recorder", placement.to_str().unwrap()]);
+    let refused = output(&args);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("FAIL: Direct requires") && stderr.contains("--load-threads"), "{stderr}");
+    assert!(!placement.exists());
+
+    std::fs::remove_dir(&dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn fp8_calibration_validates_options_before_global_setup() {
+    let dir = std::env::temp_dir().join(format!("gaudium-cli-fp8-check-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let placement = dir.join("placement");
+    let table = dir.join("table");
+    let path = table.to_str().unwrap();
+    let front = ["--load-threads", "4", "--check-placement", placement.to_str().unwrap()];
+    let calibrate = ["--fp8-calibrate", "--model", "unused-model", "--kernels", "unused-kernels"];
+
+    let mut args = front.to_vec();
+    args.extend(calibrate);
+    args.extend(["--check", path, "--out", path]);
+    assert_refused(&args, "FP8 CALIBRATE FAIL: --check measures a table and writes none");
+    assert!(!placement.exists() && !table.exists());
+
+    args.extend(["--max-ctx", "invalid"]);
+    assert_refused(&args, "FP8 CALIBRATE FAIL: invalid --max-ctx");
+    assert!(!placement.exists() && !table.exists());
+
+    args.truncate(args.len() - 2);
+    args.push("--help");
+    assert_usage(&output(&args), &args);
+    assert!(!placement.exists() && !table.exists());
+
+    let mut args = front.to_vec();
+    args.extend(["--out", path]);
+    args.extend(calibrate);
+    args.extend(["--check", path]);
+    assert_refused(&args, "FP8 CALIBRATE FAIL: --check measures a table and writes none");
+    assert!(!placement.exists() && !table.exists());
+
+    std::fs::remove_dir(&dir).unwrap();
 }
 
 #[test]
@@ -670,15 +748,8 @@ fn explicit_tasks_refuse_malformed_options_before_model_access() {
     ] {
         assert_refused(args, error);
     }
-    assert_refused(
-        &[
-            "--no-comm-layer",
-            "--generate",
-            "--prompt-file",
-            "--q4-direct",
-        ],
-        "read --prompt-file",
-    );
+    // (the value of an option names no engine)
+    assert_refused(&["--generate", "--prompt-file", "--q4-direct"], "read --prompt-file --q4-direct");
 }
 
 #[test]
@@ -952,8 +1023,8 @@ fn recipe_build_spellings_are_retired_before_reading_inputs() {
     }
 }
 
-/// A missing checkpoint ends every spelling of a generation with no score file, and the task
-/// before a global option takes effect.
+/// A missing checkpoint ends every spelling of a generation with no score file, before a global
+/// option takes effect.
 #[test]
 fn a_missing_checkpoint_publishes_no_score_file() {
     let work = Checkpoint::empty("missing-model");
@@ -974,21 +1045,18 @@ fn a_missing_checkpoint_publishes_no_score_file() {
         "--score-rows",
         scores.to_str().unwrap(),
     ];
-    for mode in ["run", "--generate"] {
-        let args = [&[mode][..], &common].concat();
-        assert_refused(&args, "no config.json or params.json in");
-        assert!(!scores.exists(), "{mode}");
-    }
-    let run_with_front = [&["--flight-recorder", recorder.to_str().unwrap(), "run"][..], &common].concat();
-    assert_refused(&run_with_front, "no config.json or params.json in");
-    assert!(!scores.exists() && !recorder.exists());
-    // Retired `--check-placement` must never create a directory on either spelling.
-    for (mode, expected) in [
-        ("run", "no config.json or params.json in"),
-        ("--generate", "--check-placement has been retired"),
+    let record = ["--flight-recorder", recorder.to_str().unwrap()];
+    let retired = ["--check-placement", placement.to_str().unwrap()];
+    // `run` looks at the checkpoint first. `--generate` cannot, and refuses the option by itself.
+    for (front, mode, by) in [
+        (&record[..], "run", "no config.json or params.json in"),
+        (&record, "--generate", "without global runtime options"),
+        (&retired, "run", "no config.json or params.json in"),
+        (&retired, "--generate", "--check-placement has been retired"),
+        (&[], "--generate", "no config.json or params.json in"),
     ] {
-        let args = [&["--check-placement", placement.to_str().unwrap(), mode][..], &common].concat();
-        assert_refused(&args, expected);
+        assert_refused(&[front, &[mode], &common].concat(), by);
+        assert!(!recorder.exists());
         assert!(!scores.exists() && !placement.exists(), "{mode}");
     }
 }
@@ -1438,7 +1506,7 @@ fn automatic_serving_admits_routed_weight_patches_and_keeps_standalone_guards() 
     for front in [
         &["--weight-patch", absent.to_str().unwrap()][..],
         &["--allow-runtime-patch", absent.to_str().unwrap()],
-        &["--check-placement", placement.to_str().unwrap()],
+        &["--flight-recorder", placement.to_str().unwrap()],
     ] {
         let diag_q4 = output(&[
             front,
@@ -1488,7 +1556,7 @@ fn automatic_serving_admits_routed_weight_patches_and_keeps_standalone_guards() 
         &[
             "--weight-patch",
             absent.to_str().unwrap(),
-            "--check-placement",
+            "--flight-recorder",
             placement.to_str().unwrap(),
             "serve",
             "--model",
@@ -1596,7 +1664,7 @@ fn load_threads_is_allowed_on_direct_embed_and_calibration_while_other_globals_s
         (
             &["--load-threads", "4", "--check-placement", place_s][..],
             &["run", "--model", q3.path(), "--kernels", "absent", "--q3-direct", "absent", "--prompt", "text"][..],
-            "without global runtime options",
+            "--check-placement has been retired",
         ),
         (
             &["--load-threads", "4", "--no-comm-layer"],
@@ -1606,7 +1674,7 @@ fn load_threads_is_allowed_on_direct_embed_and_calibration_while_other_globals_s
         (
             &["--load-threads", "4", "--check-placement", place_s],
             &["--serve", "--model", &named_q3, "--kernels", "absent", "--q3-direct", "absent"],
-            "without global runtime options",
+            "--check-placement has been retired",
         ),
         (
             &["--load-threads", "4", "--weight-patch", edit_s],
@@ -1795,75 +1863,92 @@ fn legacy_routed_selectors_and_legacy_serve_preflight_match_actual_routes() {
     }
 
     // 2. Genuinely standalone routes and missing NIC profiles still fail before global setup
-    //    on BOTH `serve` and `--serve` (no placement dir created, no patch file read).
+    //    on BOTH `serve` and `--serve` (no global option in effect, no patch file read).
     for mode in ["serve", "--serve"] {
         for (front, cmd, expected) in [
             // Standalone Q3 (`--q3-direct` without DFusion on one model)
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s][..],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s][..],
                 &["--q3-direct", "absent", "--model", &named_q3, "--kernels", "absent"][..],
                 "without global runtime options",
             ),
             (
-                &["--allow-runtime-patch", absent_s, "--check-placement", place_s],
+                &["--allow-runtime-patch", absent_s, "--flight-recorder", place_s],
                 &["--q3-direct", "absent", "--model", &named_q3, "--kernels", "absent"],
                 "without global runtime options",
             ),
             // Standalone diagnostic Q4 (both explicit `--q4-direct` and inferred `--h6`)
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s],
                 &["--q4-direct", "absent", "--q4-direct-plan", "windowed", "--model", &named_q4, "--kernels", "absent"],
                 "without global runtime options",
             ),
             (
-                &["--allow-runtime-patch", absent_s, "--check-placement", place_s],
+                &["--allow-runtime-patch", absent_s, "--flight-recorder", place_s],
                 &["--h6", "absent", "--q4-direct-plan", "windowed", "--model", &named_q4, "--kernels", "absent"],
+                "without global runtime options",
+            ),
+            // A routed server takes weight edits, and no other option a Direct owner does not take:
+            // explicit `--g4-direct`, multi-model `--q3-direct` and an inferred single alias
+            (
+                &["--weight-patch", absent_s, "--flight-recorder", place_s],
+                &["--g4-direct", "absent", "--model", &named_g4, "--kernels", "absent"],
+                "without global runtime options",
+            ),
+            (
+                &["--allow-runtime-patch", absent_s, "--flight-recorder", place_s],
+                &["--q3-direct", "absent", "--model", &named_q3, "--model", &named_q3_b, "--kernels", "absent"],
+                "without global runtime options",
+            ),
+            (
+                &["--weight-patch", absent_s, "--flight-recorder", place_s],
+                &["--h6", "absent", "--model", &named_q3, "--kernels", "absent"],
                 "without global runtime options",
             ),
             // Explicit routed `--g4-direct` with taps but no `--direct-nic`
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s, "--context-radar"],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s, "--context-radar"],
                 &["--g4-direct", "absent", "--model", &named_g4, "--kernels", "absent"],
                 "Direct NIC taps require --direct-nic",
             ),
             // Inferred routed alias with taps but no NIC profile (Q3 and Q4)
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s, "--context-radar"],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s, "--context-radar"],
                 &["--h6", "absent", "--model", &named_q3, "--kernels", "absent"],
                 "Direct NIC taps require --direct-nic",
             ),
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s, "--context-radar"],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s, "--context-radar"],
                 &["--h6", "absent", "--model", &named_q4, "--kernels", "absent"],
                 "Direct NIC taps require --q4-direct-nic",
             ),
             // Missing inferred H6 on both `serve` and `--serve`
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s],
                 &["--model", &named_q3, "--kernels", "absent"],
                 "Direct needs an H6 file",
             ),
             // Missing `--kernels` on both `serve` and `--serve`
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s],
                 &["--model", &named_q3],
                 "missing --kernels",
             ),
             // Multi-model `--observatory` missing `--q4-direct-nic`
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s, "--observatory"],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s, "--observatory"],
                 &["--h6", "absent", "--model", &named_q3, "--model", &named_q4_b, "--kernels", "absent", "--direct-nic", q3.path()],
                 "Observatory requires Direct",
             ),
             // `--observatory-trace` incompatible with serving
             (
-                &["--check-placement", place_s, "--observatory-trace", "capture"],
+                &["--flight-recorder", place_s, "--observatory-trace", "capture"],
                 &[],
                 "use --observatory before --serve",
             ),
             // Retired `--mme-buckets-v2` keeps its retirement diagnostic on `serve` / `--serve`
             (
-                &["--check-placement", place_s, "--mme-buckets-v2"],
+                &["--flight-recorder", place_s, "--mme-buckets-v2"],
                 &[],
                 "--mme-buckets-v2 has been retired",
             ),
@@ -2219,12 +2304,20 @@ fn serve_accepts_registry_only_models_and_validates_their_options() {
     let mut cmd = command(&["serve", "--model-ctx", "saved=8192"]);
     cmd.env("GAUDIUM_MODEL_REGISTRY", &registry);
     assert_mock_models(&model, cmd, &[("saved", 8192)]);
+    // An accepted model whose folder is gone is skipped, and its options stop no other model.
+    let lost = format!(r#"{{"id":"lost","path":"{}/absent","draft":"","context":4096}}"#, model.path());
+    model.write("registry/active", format!("{record}\n{stale}\n{lost}\n").as_bytes());
+    for mode in ["serve", "--serve"] {
+        let mut cmd = command(&[mode, "--model-ctx", "saved=8192", "--model-ctx", "lost=4096", "--parallel", "lost=1"]);
+        cmd.env("GAUDIUM_MODEL_REGISTRY", &registry);
+        assert_mock_models(&model, cmd, &[("saved", 8192)]);
+    }
     // An unregistered name must fail after restore, before the listener binds, also one that
     // only a stale record knows.
     let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = reservation.local_addr().unwrap().port().to_string();
-    for name in ["typo", "gone"] {
-        let result = command(&["serve", "--mock-engine", "--model-ctx", &format!("{name}=4096")])
+    for (mode, name) in [("serve", "typo"), ("serve", "gone"), ("--serve", "typo"), ("--serve", "gone")] {
+        let result = command(&[mode, "--mock-engine", "--model-ctx", &format!("{name}=4096")])
             .env("GAUDIUM_MODEL_REGISTRY", &registry)
             .args(["--host", "127.0.0.1", "--port", &port])
             .output()
@@ -2353,4 +2446,94 @@ fn documented_dfusion_invocations_without_explicit_spec_reach_model_open() {
             "{args:?} did not reach checkpoint open: {stderr}"
         );
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn load_threads_defers_setup_validates_repeats_and_keeps_literal_values_data() {
+    let dir = std::env::temp_dir().join(format!("gaudium-cli-load-threads-{}", std::process::id()));
+    let path = dir.to_str().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Genuine help requests with --load-threads succeed without installing global options.
+    for args in [
+        &["--load-threads", "4", "--help"][..],
+        &["--load-threads", "4", "-h"],
+        &["--load-threads", "4", "--load-threads", "8", "--help"],
+        &["--load-threads", "4", "--generate", "--help"],
+        &["--load-threads", "4", "--serve", "--help"],
+        &["--load-threads", "4", "--serve", "--stop-limit", "320", "--stop-limit", "5", "--help"],
+        &["--load-threads", "4", "--check-placement", path, "--serve", "--help"],
+        &["--load-threads", "4", "--vision-suite", "absent", "--", "--help"],
+    ] {
+        assert_usage(&output(args), args);
+        assert!(!dir.exists(), "help created {path} for {args:?}");
+    }
+    let version = output(&["--load-threads", "4", "--version"]);
+    assert!(version.status.success(), "{version:?}");
+    assert!(String::from_utf8_lossy(&version.stdout).starts_with("gaudium "));
+
+    // Invalid and repeated values (including behind valid ones and alongside --stop-limit) are refused.
+    for (args, by) in [
+        (&["--load-threads"][..], "--load-threads needs"),
+        (&["--load-threads", "4"], "unknown or incomplete command"),
+        (&["--load-threads", "0", "--help"], "--load-threads expects 1 to 256"),
+        (&["--load-threads", "257", "--help"], "--load-threads expects 1 to 256"),
+        (&["--load-threads", "oops", "--help"], "--load-threads expects 1 to 256"),
+        (&["--load-threads", "--help", "--generate"], "--load-threads expects 1 to 256"),
+        (&["--load-threads", "4", "--load-threads", "oops", "--help"], "--load-threads expects 1 to 256"),
+        (
+            &["--load-threads", "4", "--check-placement", path, "--serve", "--stop-limit", "320", "--stop-limit", "oops"],
+            "--stop-limit expects",
+        ),
+        (
+            &["--load-threads", "4", "--serve", "--stop-limit", "320", "--stop-limit", "5", "--invalid-test-argument"],
+            "unknown --serve flag",
+        ),
+    ] {
+        let result = output(args);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success() && stderr.contains(by), "{args:?}: {:?} {stderr}", result.status);
+        assert!(result.stdout.is_empty() && !dir.exists(), "{args:?} printed or created {path}");
+    }
+
+    // Literal option-shaped text stays data, never parsed as a front flag.
+    for option in ["--prompt", "--system"] {
+        let control = output(&["--generate", option, "hello", "--invalid-test-argument"]);
+        let actual = output(&["--generate", option, "--load-threads", "--invalid-test-argument"]);
+        assert_eq!(actual.status, control.status, "{option}");
+        assert_eq!(actual.stdout, control.stdout, "{option}");
+        assert_eq!(actual.stderr, control.stderr, "{option}");
+    }
+    assert_refused(&["--tokenize", "absent", "--load-threads"], "TOKENIZE FAIL");
+    let suite_literal = output(&["--vision-suite", "absent", "--", "--prompt", "--load-threads"]);
+    let suite_err = String::from_utf8_lossy(&suite_literal.stderr);
+    assert_eq!(suite_literal.status.code(), Some(2), "{suite_err}");
+    assert!(suite_err.contains("VISION SUITE FAIL") && !suite_err.contains("after --"), "{suite_err}");
+
+    // Real command setup starts cleanly with --load-threads (and repeated valid values), even
+    // when GAUDIUM_LOAD_THREADS in the environment is invalid and in mixed builds with panic guard.
+    for args in [
+        &["--load-threads", "4", "--tokenize", "absent", "hello"][..],
+        &["--load-threads", "4", "--load-threads", "8", "--tokenize", "absent", "hello"],
+    ] {
+        let result = command(args).env("GAUDIUM_LOAD_THREADS", "oops").output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("TOKENIZE FAIL"), "{args:?}: {stderr}");
+    }
+    // The retired option beside it is refused once setup runs, and creates nothing.
+    let retired = output(&["--load-threads", "4", "--check-placement", path, "--tokenize", "absent", "hello"]);
+    let retired_err = String::from_utf8_lossy(&retired.stderr);
+    assert_eq!(retired.status.code(), Some(2), "{retired_err}");
+    assert!(retired_err.contains("--check-placement has been retired") && !dir.exists(), "{retired_err}");
+    // The vision suite hands its load threads on to every row, and takes no other global option
+    // than those of its Direct children.
+    let suite = output(&["--load-threads", "4", "--vision-suite", "absent"]);
+    let suite_err = String::from_utf8_lossy(&suite.stderr);
+    assert!(suite.status.code() == Some(2) && suite_err.starts_with("VISION SUITE FAIL"), "{suite_err}");
+    let refused = output(&["--load-threads", "4", "--flight-recorder", path, "--vision-suite", "absent"]);
+    let refused_err = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "{refused_err}");
+    assert!(refused_err.contains("Direct --vision-suite supports only") && !dir.exists(), "{refused_err}");
 }

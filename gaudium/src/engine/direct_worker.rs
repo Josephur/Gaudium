@@ -26,6 +26,7 @@ use crate::{
 };
 use crate::engine::shared::prefix_cache::PrefixStats;
 use link::*;
+use gaudium_base::process::{Command, Stdio};
 use std::{
     fs::File,
     io::{self, Read, Seek},
@@ -34,7 +35,6 @@ use std::{
         unix::net::UnixStream,
     },
     path::Path,
-    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -47,7 +47,7 @@ pub use owner::{serve_dspine_worker, serve_worker};
 const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERK");
 const H6: &str = "/proc/self/fd/1";
 
-fn command(profile: Option<&Path>) -> Command {
+pub(crate) fn command(profile: Option<&Path>) -> Command {
     // Executing this inode keeps both ends on the same protocol version.
     settings_for(Command::new("/proc/self/exe"), profile, false)
 }
@@ -71,7 +71,13 @@ fn settings_for(command: Command, profile: Option<&Path>, pci_selected: bool) ->
             eprintln!("[direct] {key} is set in the parent only. The isolated Qwen worker ignores it.");
         }
     }
-    let mut cmd = settings_from(command, profile, |key| std::env::var_os(key));
+    let mut cmd = settings_from(command, profile, |key| {
+        if key == crate::engine::direct_load::packing::ENV {
+            crate::engine::direct_load::packing::inherited_env()
+        } else {
+            std::env::var_os(key)
+        }
+    });
     if pci_selected {
         crate::engine::multi_card::seat::clear_parent_card_env(&mut cmd);
     }
@@ -342,7 +348,7 @@ fn spawn(
         return Err(crate::engine::direct_load::STOPPED.into());
     }
     let child = cmd.spawn().map_err(|e| e.to_string())?;
-    direct_left::started(child.id(), std::os::fd::AsFd::as_fd(link.socket()));
+    let child = direct_left::started(child, std::os::fd::AsFd::as_fd(link.socket()));
     // Drop the parent's copies of the child descriptors before waiting.
     drop(cmd);
     let mut worker = Worker {
@@ -439,7 +445,7 @@ enum State {
 struct Worker {
     ds: dspine::Client,
     link: Link,
-    child: Child,
+    child: direct_left::Launched,
     state: State,
     spec: ModelSpec,
     ledger: [u64; 5],

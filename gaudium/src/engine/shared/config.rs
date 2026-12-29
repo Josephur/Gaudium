@@ -46,9 +46,6 @@ pub struct Qwen3Config {
     pub audio_max_tokens: u64,
     /// Patch counts whose tower recipes are compiled at start-up (others on first use).
     pub vision_precompile: Vec<u64>,
-    /// Further patch counts whose tower recipes `build_cache` compiles into the recipe cache
-    /// (image sizes a load compiles on their first use). A load ignores them.
-    pub vision_cache_sizes: Vec<u64>,
     /// Evaluate the tower's GELU with the BF16 kernel (default: in F32).
     pub vision_gelu_bf16: bool,
     /// Where the shared Qwen vision tower runs (`VisCard` default, or `VisHost` on host CPU with
@@ -200,7 +197,6 @@ impl Qwen3Config {
             vision_max_tokens: 0,
             audio_max_tokens: 0,
             vision_precompile: Vec::new(),
-            vision_cache_sizes: Vec::new(),
             vision_gelu_bf16: false,
             vision_device: crate::verified::VisDevice::VisCard,
             vision_host_budget_bytes: 0,

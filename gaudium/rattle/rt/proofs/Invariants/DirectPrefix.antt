@@ -1,0 +1,51 @@
+from RattleGenerated.Prelude use ThisTarget
+mod DirectPrefix ⦃this_target : ThisTarget⦄ where
+from Rattle.gaudium_rt.crate.given use
+    direct_prefix-plan-emit_split_pieces-given,
+    direct_prefix-plan-plan_transfers-given
+from RattleGenerated.Prelude use Some, false, length, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+
+-- `emit_split_pieces`: writes `count` valid 1-row transfers at `start .. start + k`, leaving
+-- `0 .. start` untouched and keeping slice length constant.
+abbrev pub direct_prefix-plan-emit_split_pieces {𝓁} : direct_prefix-plan-emit_split_pieces-given {𝓁, _}
+direct_prefix-plan-emit_split_pieces = record {
+  loop-k = λ now.
+    (length now.out.old ≡ length now.args.out.old) ×
+    (now.k ≤ now.count) ×
+    (now.args.start + now.count ≤ length now.out.old) ×
+    ((at : ℕ) → at < now.args.start → get_elem? now.out.old at ≡ get_elem? now.args.out.old at) ×
+    ((at : ℕ) → (t : _) → now.args.start ≤ at → at < now.args.start + now.k →
+      get_elem? now.out.old at ≡ Some t →
+      (t.rows ≡ 1) × (0 < t.width) × (t.width ≤ 33554432) ×
+      (t.pitch0 ≡ t.width) × (t.pitch1 ≡ t.width) ×
+      (t.len0 ≡ t.width) × (t.len1 ≡ t.width) ×
+      (t.off0 + t.len0 ≤ now.args.within0.bytes) ×
+      (t.off1 + t.len1 ≤ now.args.within1.bytes));
+}
+
+-- `plan_transfers`: tracks exact transfer count `needed`, written prefix `0 .. written`,
+-- truncation vs exact fit, and validity of every emitted transfer in `out[0 .. written]`.
+abbrev pub direct_prefix-plan-plan_transfers {𝓁} : direct_prefix-plan-plan_transfers-given {𝓁, _}
+direct_prefix-plan-plan_transfers = record {
+  loop-i = λ now.
+    (length now.out.old ≡ length now.args.out.old) ×
+    (now.i ≤ length now.moves.now) ×
+    (now.i ≡ 0 → (now.written ≡ 0) × (now.needed ≡ 0) × (now.truncated ≡ false)) ×
+    (now.written ≤ length now.out.old) ×
+    (now.truncated ≡ false → now.needed ≡ now.written) ×
+    (now.truncated ≡ true → length now.out.old < now.needed) ×
+    ((at : ℕ) → (t : _) → at < now.written →
+      get_elem? now.out.old at ≡ Some t →
+      (0 < t.rows) × (t.rows ≤ 64) ×
+      (0 < t.width) × (t.width ≤ 33554432) ×
+      (t.rows * t.width ≤ 268435456) ×
+      (t.width ≤ t.pitch0) × (t.width ≤ t.pitch1) ×
+      (((t.rows ≡ 1) ⊎ ((t.pitch0 ≡ t.width) × (t.pitch1 ≡ t.width))) → t.rows * t.width ≤ 33554432) ×
+      (t.len0 ≡ (t.rows - 1) * t.pitch0 + t.width) ×
+      (t.len0 < 4294967296) ×
+      (t.off0 + t.len0 ≤ now.args.within0.bytes) ×
+      (t.len1 ≡ (t.rows - 1) * t.pitch1 + t.width) ×
+      (t.len1 < 4294967296) ×
+      (t.off1 + t.len1 ≤ now.args.within1.bytes));
+}

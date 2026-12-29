@@ -893,9 +893,8 @@ struct Staged {
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.tmp);
-        }
+        // (a file that took a free name has this one too; one that replaced another has it no more)
+        let _ = fs::remove_file(&self.tmp);
     }
 }
 
@@ -915,6 +914,10 @@ impl Staged {
     /// Puts the file in place: over the old one when replacing (the old one kept aside),
     /// otherwise only if the name is still free.
     fn commit(&mut self) -> Result<(), String> {
+        self.commit_with_link(|from, to| fs::hard_link(from, to))
+    }
+
+    fn commit_with_link(&mut self, link: impl FnOnce(&Path, &Path) -> io::Result<()>) -> Result<(), String> {
         #[cfg(test)]
         if FAIL_COMMIT.with(|f| f.borrow().as_deref() == Some(self.path.as_path())) {
             return Err(format!("{}: refused (test)", self.path.display()));
@@ -930,13 +933,14 @@ impl Staged {
             }
             self.backup = Some(backup);
         } else {
-            match fs::hard_link(&self.tmp, &self.path) {
-                Ok(()) => fs::remove_file(&self.tmp).map_err(fail)?,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(fail(e)),
-                // a file system without hard links: the name was free a moment ago
-                Err(_) if !exists(&self.path) => fs::rename(&self.tmp, &self.path).map_err(fail)?,
-                Err(e) => return Err(fail(e)),
-            }
+            // A hard link publishes the whole file without replacing an existing one.
+            link(&self.tmp, &self.path).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    fail(e)
+                } else {
+                    format!("{}: could not publish with a hard link ({e}). Use a certificate directory on a file system that supports and permits hard links", self.path.display())
+                }
+            })?;
             self.created = true;
         }
         self.committed = true;

@@ -233,7 +233,7 @@ fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String> + Sync) -> Limits 
             let sizes = (1..=tries).map(|i| fits + chunks * i / (tries + 1) * KV_CHUNK);
             let answers: Vec<_> = std::thread::scope(|scope| {
                 let asked: Vec<_> = sizes.map(|n| (n, scope.spawn({ let admit = &admit; move || admit(n) }))).collect();
-                asked.into_iter().map(|(n, t)| (n, t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))).collect()
+                asked.into_iter().map(|(n, t)| (n, crate::joined(t.join()))).collect()
             });
             for (n, answer) in answers {
                 match answer {

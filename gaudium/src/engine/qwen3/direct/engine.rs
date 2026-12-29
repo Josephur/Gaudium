@@ -388,12 +388,6 @@ fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
         model.bf16_sites = crate::engine::fp8_pack::q3_scales(&path, &cfg.model_dir, &super::emitted(&model))
             .map_err(|e| format!("{e} (on the Direct engine: `gaudium --fp8-calibrate --model <dir> --prompt-file <f> --q3-direct <h6>`)"))?
             .1;
-        if model.is_moe() && !model.bf16_sites.is_empty() {
-            return Err(format!("{} keeps feed-forward blocks in BF16, which a model with routed experts cannot do", path.display()));
-        }
-        if let Some(site) = model.bf16_sites.iter().find(|s| !s.ends_with("_h2")) {
-            return Err(format!("{} keeps site {site} in BF16; this engine keeps only whole feed-forward blocks", path.display()));
-        }
     }
     // TODO(rusty-bends-overhaul): no load is planned past the positions its `--rope-scaling` gives.
     RopePlan::new(&model.rope_facts(), cfg.rope_scaling)?.check_ctx(cfg.max_ctx, KV_CHUNK)?;

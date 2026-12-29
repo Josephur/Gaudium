@@ -931,6 +931,7 @@ pub(super) fn run_generate_with(
     let read_first = if task {
         None
     } else {
+        direct.check_inferred_front(turn.front());
         turn.begin()?;
         Some(read_inputs()?)
     };

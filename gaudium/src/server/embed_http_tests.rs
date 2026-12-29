@@ -19,7 +19,7 @@ impl EmbedHarness {
     }
 }
 
-struct TempClean(Vec<PathBuf>);
+pub(super) struct TempClean(pub(super) Vec<PathBuf>);
 
 impl Drop for TempClean {
     fn drop(&mut self) {
