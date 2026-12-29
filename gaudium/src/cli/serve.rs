@@ -161,7 +161,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
         if flag.starts_with("--dfusion-") {
             df_args.set(flag, options.value()?)?;
-            options.finish_option()?;
             continue;
         }
         serve_flags.push(flag);
@@ -619,11 +618,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
             "--exit-on-card-fault" => exit_on_card_fault = Some(options.path()?),
             "--stop-limit" => {
-                use gaudium::engine::direct_left::STOP_RANGE;
-                let raw = options.value()?;
-                let secs = raw.parse().ok().filter(|s| STOP_RANGE.contains(s));
-                let secs = secs.ok_or_else(|| format!("--stop-limit expects {} to {} seconds, got '{raw}'", STOP_RANGE.start(), STOP_RANGE.end()))?;
-                stop_limit = Some(std::time::Duration::from_secs(secs));
+                super::options::note_stop_limit(&mut stop_limit, &options.value()?)?;
             }
             "--switch-hold" => {
                 let raw = options.scoped_value()?;
@@ -979,6 +974,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
         options.finish_option()?;
     }
+    let dfusion = df_args.finish()?;
     if models.is_empty() {
         if let Ok(m) = env::var("GAUDIUM_MODEL") {
             if !m.is_empty() {
@@ -1133,7 +1129,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         (Some(tool), None) => Some(gaudium::server::CardQueueConfig::default_dir(tool)?),
         (_, dir) => dir,
     };
-    let dfusion = df_args.finish()?;
     if dfusion.is_some() && (build_cache || mock_engine.is_some()) {
         return Err("DFusion needs a live generation engine".into());
     }

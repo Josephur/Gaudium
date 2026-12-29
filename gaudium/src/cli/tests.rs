@@ -315,6 +315,23 @@ fn direct_cli_engine_maps_every_standalone_flag() {
     assert_eq!(direct_cli_engine(false, false, false, false, false, false, false, true), Some(DirectEngine::NemoChonk));
 }
 
+#[test]
+fn the_first_stop_limit_holds_and_every_one_is_checked() {
+    use super::options::note_stop_limit;
+    let secs = std::time::Duration::from_secs;
+    let mut held = None;
+    note_stop_limit(&mut held, "320").unwrap();
+    note_stop_limit(&mut held, "5").unwrap();
+    assert_eq!(held, Some(secs(320)), "the limit is set once, by the first");
+    for bad in ["oops", "", "-1", "18446744073709551615"] {
+        assert!(note_stop_limit(&mut held, bad).unwrap_err().contains("--stop-limit expects"), "{bad}");
+    }
+    assert_eq!(held, Some(secs(320)));
+    let mut held = None;
+    note_stop_limit(&mut held, "5").unwrap();
+    assert_eq!(held, Some(secs(5)));
+}
+
 /// A parser of the options `--text <value>` and `--flag`, as the commands write theirs.
 fn toy(args: &[String], turn: &mut super::Turn) -> Result<&'static str, String> {
     let mut i = 0;

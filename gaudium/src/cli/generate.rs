@@ -150,7 +150,6 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         }
         if flag.starts_with("--dfusion-") {
             df_args.set(flag, options.value()?)?;
-            options.finish_option()?;
             continue;
         }
         generation_flags.push(flag);
@@ -734,6 +733,14 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         }
         options.finish_option()?;
     }
+    // A suite's row can supply additional DFusion options. Validate the whole line
+    // when that row runs.
+    let df_options = if turn.part() {
+        df_args.check_part()?;
+        None
+    } else {
+        df_args.finish()?
+    };
     if turn.explicit_task() {
         if model_dir.is_none() {
             return Err("missing --model <checkpoint> (or GAUDIUM_MODEL env var)".into());
@@ -758,7 +765,6 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         return Err("--build-cache-chunks needs --build-cache".into());
     }
 
-    let df_options = df_args.finish()?;
     if let Some(o) = &df_options {
         if o.model.is_some() || build_cache || embed_mode {
             return Err("DFusion needs generation. Use --dfusion-model only with --serve".into());

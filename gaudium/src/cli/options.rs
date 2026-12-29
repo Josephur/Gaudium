@@ -776,6 +776,16 @@ impl Text {
     }
 }
 
+/// `--stop-limit`, as often as it is given: every value is checked, and the first one holds,
+/// as it did when each was set at once and the limit could be set one time.
+pub(super) fn note_stop_limit(held: &mut Option<std::time::Duration>, raw: &str) -> Result<(), String> {
+    use gaudium::engine::direct_left::STOP_RANGE;
+    let secs = raw.parse().ok().filter(|s| STOP_RANGE.contains(s));
+    let secs = secs.ok_or_else(|| format!("--stop-limit expects {} to {} seconds, got '{raw}'", STOP_RANGE.start(), STOP_RANGE.end()))?;
+    held.get_or_insert(std::time::Duration::from_secs(secs));
+    Ok(())
+}
+
 /// What one `--force-tokens-file` names: the tokens a request is forced along. With several, the
 /// n-th belongs to the n-th request.
 #[derive(Clone, Debug, PartialEq)]

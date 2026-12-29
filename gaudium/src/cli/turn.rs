@@ -55,6 +55,8 @@ pub(super) struct Turn<'a> {
     asked: bool,
     /// The parser of this turn read the line to its end, and its name nowhere.
     ended: bool,
+    /// The parser reads forwarded options that a complete command can supplement.
+    part: bool,
     front: DirectFront,
     setup: Option<Setup<'a>>,
 }
@@ -65,7 +67,7 @@ impl<'a> Turn<'a> {
         front: DirectFront,
         setup: impl FnOnce(Option<&str>, &[&str], bool) + 'a,
     ) -> Self {
-        Self { task, names: &[], named: None, help: false, asked: false, ended: false, front, setup: Some(Box::new(setup)) }
+        Self { task, names: &[], named: None, help: false, asked: false, ended: false, part: false, front, setup: Some(Box::new(setup)) }
     }
 
     /// Lets `parser` read the line as the command of `names`. `None`: it read none of them as
@@ -110,6 +112,10 @@ impl<'a> Turn<'a> {
         self.front.allows(flags)
     }
 
+    pub(super) fn part(&self) -> bool {
+        self.part
+    }
+
     /// For a parser after its last option: the global options take effect, and from here the
     /// command may read, write and set up. An error when the line is another command's.
     pub(super) fn begin(&mut self) -> Result<bool, String> {
@@ -130,7 +136,7 @@ impl<'a> Turn<'a> {
     /// them and the usage is printed. An error: the parser refuses them, as it would in every
     /// run they are handed to.
     pub(super) fn forwarded<T>(parser: impl FnOnce(&mut Turn) -> Result<T, String>) -> Result<bool, String> {
-        let mut turn = Turn { task: None, names: &[], named: None, help: false, asked: false, ended: false, front: DirectFront::default(), setup: None };
+        let mut turn = Turn { task: None, names: &[], named: None, help: false, asked: false, ended: false, part: true, front: DirectFront::default(), setup: None };
         // (without a name the parser stops at `begin`, at the latest)
         let result = parser(&mut turn);
         if turn.help {
