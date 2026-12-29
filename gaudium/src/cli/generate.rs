@@ -150,7 +150,7 @@ pub(super) fn run_generate_with(
     let mut generation_flags = Vec::new();
     let mut force_list: Vec<Forced> = Vec::new();
     let mut score_rows_path: Option<PathBuf> = None;
-    let mut scored_rows = 0u64;
+    let mut expected_score_rows = 0u64;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1745,6 +1745,12 @@ pub(super) fn run_generate_with(
         }
         if let Some(forced) = &params.force_tokens {
             let prefix = teacher_prefix(forced, &report.generated_tokens)?;
+            if score_rows.is_some() && prefix.len() != forced.len() {
+                return Err(format!(
+                    "--score-rows: request {prompt_idx} emitted {} of {} requested reference tokens",
+                    prefix.len(), forced.len(),
+                ));
+            }
             if let (Some(tap), Some(_)) = (&nll_tap, dump_logprobs) {
                 let rows = tap.queue.lock().unwrap();
                 rows.iter().take(prefix.len()).enumerate().for_each(|(i, row)| eprintln!("{}", logprob_line(i, row)));
@@ -1773,11 +1779,11 @@ pub(super) fn run_generate_with(
                 );
             }
             if let Some(f) = &score_rows {
-                // TODO(rusty-bends-overhaul): the file holds one row a scored position, in order.
-                scored_rows += report.teacher_nll_count;
+                // TODO(rusty-bends-overhaul): the file holds one row per requested reference token, in order.
+                expected_score_rows += forced.len() as u64;
                 let rows = f.rows.flush().map_err(|e| format!("write --score-rows: {e}"))?;
-                if rows != scored_rows {
-                    return Err(format!("--score-rows: this engine wrote {rows} rows for {scored_rows} scored positions"));
+                if rows != expected_score_rows {
+                    return Err(format!("--score-rows: this engine wrote {rows} rows for {expected_score_rows} requested reference tokens"));
                 }
                 eprintln!("[gaudium] --score-rows: {rows} rows");
             }

@@ -297,6 +297,7 @@ fn q4_direct_rejects_unscorable_settings_and_invalid_ids_before_loading() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn q4_direct_publishes_only_successful_greedy_score_rows() {
+    use gaudium::core::budget::SequenceBudget;
     use gaudium::engine::{GenEngine, GenParams, GenReport};
     use gaudium::model_spec::ModelSpec;
     use gaudium::sampler::SampleParams;
@@ -309,6 +310,7 @@ fn q4_direct_publishes_only_successful_greedy_score_rows() {
     struct Scorer {
         spec: ModelSpec,
         destination: PathBuf,
+        max_ctx: u64,
         outcome: Outcome,
     }
 
@@ -317,7 +319,7 @@ fn q4_direct_publishes_only_successful_greedy_score_rows() {
             &self.spec
         }
         fn max_ctx(&self) -> u64 {
-            4096
+            self.max_ctx
         }
         fn hbm_bytes(&self) -> [u64; 5] {
             [0; 5]
@@ -327,30 +329,39 @@ fn q4_direct_publishes_only_successful_greedy_score_rows() {
         }
         fn generate_cancellable(
             &mut self,
-            _prompt: &[i32],
+            prompt: &[i32],
             params: &GenParams,
             _cancel: Option<&AtomicBool>,
-            emit: &mut dyn FnMut(i32),
+            _emit: &mut dyn FnMut(i32),
         ) -> Result<GenReport, String> {
             assert!(!self.destination.exists());
             assert_eq!(params.temperature, 0.0);
-            assert_eq!(params.force_tokens.as_deref(), Some(&[7][..]));
+            let forced = params.force_tokens.as_deref().unwrap();
+            assert_eq!(forced, [7, 6]);
+            assert_eq!(params.max_new, 2);
             if matches!(self.outcome, Outcome::Empty) {
                 return Ok(GenReport::default());
             }
-            let mut logits = [0; 8];
-            logits[7] = 0x3f80;
+            let budget = SequenceBudget::admit(prompt.len() as u64, Some(params.max_new), self.max_ctx).unwrap();
             let tap = params.logprobs.as_ref().unwrap();
-            tap.push(tap.read_row(&logits, &SampleParams::default().to_dev(8), 7));
-            if matches!(self.outcome, Outcome::Error) {
-                return Err("generation rejected after one row".into());
+            let sampler = SampleParams::default().to_dev(8);
+            let mut generated = Vec::new();
+            for &id in forced.iter().take(budget.max_new() as usize) {
+                let mut logits = [0; 8];
+                logits[id as usize] = 0x3f80;
+                tap.push(tap.read_row(&logits, &sampler, id));
+                generated.push(id);
+                match self.outcome {
+                    Outcome::Error => return Err("generation rejected after one row".into()),
+                    Outcome::Cancel => break,
+                    _ => {}
+                }
             }
             if matches!(self.outcome, Outcome::Collision) {
                 std::fs::write(&self.destination, b"concurrent output").unwrap();
             }
-            emit(7);
             Ok(GenReport {
-                generated_tokens: vec![7],
+                generated_tokens: generated,
                 stopped_by_cancel: matches!(self.outcome, Outcome::Cancel),
                 ..GenReport::default()
             })
@@ -360,38 +371,51 @@ fn q4_direct_publishes_only_successful_greedy_score_rows() {
     let dir = q4_cli_checkpoint("score-publication");
     let spec = gaudium::engine::model_spec(&dir).unwrap();
     let forced = dir.join("forced.txt");
-    std::fs::write(&forced, "7\n").unwrap();
+    std::fs::write(&forced, "7 6\n").unwrap();
     let scores = dir.join("rows.bin");
-    let args = [
-        "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
-        "--q4-direct", "unused-h6", "--prompt-ids", "17,19", "--precision", "bf16",
-        "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
-        "--temperature", "0.7", "--sampling", "0", "--max-new", "1",
-    ].map(str::to_owned);
-    let run = |outcome| super::generate::run_generate_with(&args, true, |_, _, _, _, _| {
-        Ok(Box::new(Scorer { spec: spec.clone(), destination: scores.clone(), outcome }))
-    });
+    let run = |selector, prompt, ctx, outcome| {
+        let args = [
+            "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
+            selector, "unused-h6", "--prompt-ids", prompt, "--precision", "bf16",
+            "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
+            "--temperature", "0.7", "--sampling", "0", "--max-new", "2", "--max-ctx", ctx,
+        ].map(str::to_owned);
+        super::generate::run_generate_with(&args, true, |cfg, _, _, _, _| {
+            Ok(Box::new(Scorer { spec: spec.clone(), destination: scores.clone(), max_ctx: cfg.max_ctx, outcome }))
+        })
+    };
     for (outcome, expected) in [
-        (Outcome::Empty, "no rows were scored"),
+        (Outcome::Empty, "emitted 0 of 2 requested reference tokens"),
         (Outcome::Error, "generation rejected after one row"),
         (Outcome::Cancel, "generation cancelled"),
     ] {
-        let error = run(outcome).unwrap_err();
+        let error = run("--q4-direct", "17,19", "4096", outcome).unwrap_err();
         assert!(error.contains(expected), "{error}");
         assert!(!scores.exists());
     }
-    let error = run(Outcome::Collision).unwrap_err();
+    let error = run("--q4-direct", "17,19", "4096", Outcome::Collision).unwrap_err();
     assert!(error.contains("File exists"), "{error}");
     assert_eq!(std::fs::read(&scores).unwrap(), b"concurrent output");
     std::fs::remove_file(&scores).unwrap();
 
-    run(Outcome::Success).unwrap();
-    let mut expected = [0; 16];
-    expected[14..].copy_from_slice(&0x3f80u16.to_le_bytes());
-    assert_eq!(std::fs::read(&scores).unwrap(), expected);
-    assert!(std::fs::read_dir(&dir).unwrap().all(|e| {
+    let prompt = "17,".repeat(3967);
+    let mut expected = [0; 32];
+    expected[14..16].copy_from_slice(&0x3f80u16.to_le_bytes());
+    expected[28..30].copy_from_slice(&0x3f80u16.to_le_bytes());
+    let assert_no_staged_rows = || assert!(std::fs::read_dir(&dir).unwrap().all(|e| {
         !e.unwrap().file_name().to_string_lossy().starts_with(".gaudium-score-")
     }));
+    for selector in ["--h6", "--q4-direct"] {
+        let error = run(selector, &prompt, "4096", Outcome::Success).unwrap_err();
+        assert!(error.contains("emitted 1 of 2 requested reference tokens"), "{selector}: {error}");
+        assert!(!scores.exists());
+        assert_no_staged_rows();
+
+        run(selector, &prompt, "8192", Outcome::Success).unwrap();
+        assert_eq!(std::fs::read(&scores).unwrap(), expected);
+        assert_no_staged_rows();
+        std::fs::remove_file(&scores).unwrap();
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
