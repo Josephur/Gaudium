@@ -165,7 +165,7 @@ mod fenced {
 #[cfg_attr(test, test)]
 fn wide_resize_passes_stay_inside_fenced_slices() {
     use fenced::Fenced;
-    use resize::wide::{column_avx2, Quads};
+    use resize::wide::{column_avx2, row_avx2, Quads};
     if !cpu::has_avx2() {
         return;
     }
@@ -193,9 +193,15 @@ fn wide_resize_passes_stay_inside_fenced_slices() {
             let pixels = random.bytes(3 * w, w);
             let mut row = Fenced::new(3 * w + Quads::BEHIND, at_end);
             row.bytes()[..3 * w].copy_from_slice(&pixels);
+            let mut starts = Fenced::new(8 * ow, at_end);
+            let mut groups = Fenced::new(8 * quads.w.len(), at_end);
+            // SAFETY: both ends of each lie at addresses that 8 divides, and any 8 bytes are a `usize` or a group.
+            let ((_, lo, _), (_, k, _)) = unsafe { (starts.bytes().align_to_mut::<usize>(), groups.bytes().align_to_mut::<[i16; 4]>()) };
+            lo.copy_from_slice(&quads.lo);
+            k.copy_from_slice(&quads.w);
             let mut out = Fenced::new(3 * ow, at_end);
             // SAFETY: the processor has AVX2.
-            unsafe { quads.row(row.bytes(), out.bytes()) };
+            unsafe { row_avx2(lo, k, quads.each, quads.precision, row.bytes(), out.bytes()) };
             let mut plain = vec![0u8; 3 * ow];
             row_across(&pixels, &ax, &mut plain);
             assert!(out.bytes() == plain, "{w} to {ow} pixels");

@@ -247,11 +247,11 @@ pub(super) mod wide {
     /// The weights of a row in whole groups of four pixels; the ones added are zero.
     pub(crate) struct Quads {
         /// First byte of each window.
-        lo: Vec<usize>,
-        w: Vec<[i16; 4]>,
+        pub(crate) lo: Vec<usize>,
+        pub(crate) w: Vec<[i16; 4]>,
         /// Groups of each window.
-        each: usize,
-        precision: u32,
+        pub(crate) each: usize,
+        pub(crate) precision: u32,
     }
 
     impl Quads {
@@ -276,61 +276,62 @@ pub(super) mod wide {
         }
 
         /// `row_across` for a row with [`Self::BEHIND`] bytes behind it.
-        // TODO(rusty-bends-overhaul): every load lies inside `row`, and the sums are those of `row_across`.
-        #[cfg(not(feature = "openrattle-native"))]
-        #[target_feature(enable = "avx2")]
+        ///
+        /// # Safety
+        /// The processor has AVX2.
         pub(crate) unsafe fn row(&self, row: &[u8], out: &mut [u8]) {
-            use std::arch::x86_64::*;
-            const Z: i8 = -1;
-            let pairs = _mm256_setr_epi8(
-                0, Z, 3, Z, 1, Z, 4, Z, 2, Z, 5, Z, Z, Z, Z, Z, //
-                6, Z, 9, Z, 7, Z, 10, Z, 8, Z, 11, Z, Z, Z, Z, Z,
-            );
-            let spread = _mm256_setr_epi8(
-                0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, //
-                4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7,
-            );
-            let shift = _mm_cvtsi32_si128(self.precision as i32);
-            let half = _mm_set1_epi32(1 << (self.precision - 1));
-            for ((px, &lo), k) in out.chunks_exact_mut(3).zip(&self.lo).zip(self.w.chunks_exact(self.each)) {
-                let from = &row[lo..];
-                assert!(from.len() >= 12 * self.each + 4);
-                let mut sum = _mm256_setzero_si256();
-                for (j, k) in k.iter().enumerate() {
-                    // SAFETY: 12 j + 16 <= 12 each + 4 <= the bytes of `from`; a group of weights is 8 bytes.
-                    let (four, k) = unsafe {
-                        (_mm_loadu_si128(from.as_ptr().add(12 * j).cast()), _mm_loadl_epi64(k.as_ptr().cast()))
-                    };
-                    let four = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(four), pairs);
-                    let k = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(k), spread);
-                    sum = _mm256_add_epi32(sum, _mm256_madd_epi16(four, k));
-                }
-                let sum = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256::<1>(sum));
-                let sum = _mm_sra_epi32(_mm_add_epi32(sum, half), shift);
-                let bytes = _mm_packus_epi16(_mm_packs_epi32(sum, sum), sum);
-                px.copy_from_slice(&_mm_cvtsi128_si32(bytes).to_le_bytes()[..3]);
+            // SAFETY: as the caller's.
+            unsafe { row_avx2(&self.lo, &self.w, self.each, self.precision, row, out) }
+        }
+    }
+
+    /// `row_across` for the windows that begin at the bytes `lo` of a row with [`Quads::BEHIND`] bytes behind it,
+    /// each with `each` groups of the weights `w`.
+    // TODO(rusty-bends-overhaul): every load lies inside `row`, and the sums are those of `row_across`.
+    #[cfg(not(feature = "openrattle-native"))]
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn row_avx2(lo: &[usize], w: &[[i16; 4]], each: usize, precision: u32, row: &[u8], out: &mut [u8]) {
+        use std::arch::x86_64::*;
+        const Z: i8 = -1;
+        let pairs = _mm256_setr_epi8(
+            0, Z, 3, Z, 1, Z, 4, Z, 2, Z, 5, Z, Z, Z, Z, Z, //
+            6, Z, 9, Z, 7, Z, 10, Z, 8, Z, 11, Z, Z, Z, Z, Z,
+        );
+        let spread = _mm256_setr_epi8(
+            0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, //
+            4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7,
+        );
+        let shift = _mm_cvtsi32_si128(precision as i32);
+        let half = _mm_set1_epi32(1 << (precision - 1));
+        for ((px, &lo), k) in out.chunks_exact_mut(3).zip(lo).zip(w.chunks_exact(each)) {
+            let from = &row[lo..];
+            assert!(from.len() >= 12 * each + 4);
+            let mut sum = _mm256_setzero_si256();
+            for (j, k) in k.iter().enumerate() {
+                // SAFETY: 12 j + 16 <= 12 each + 4 <= the bytes of `from`; a group of weights is 8 bytes.
+                let (four, k) = unsafe {
+                    (_mm_loadu_si128(from.as_ptr().add(12 * j).cast()), _mm_loadl_epi64(k.as_ptr().cast()))
+                };
+                let four = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(four), pairs);
+                let k = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(k), spread);
+                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(four, k));
             }
+            let sum = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256::<1>(sum));
+            let sum = _mm_sra_epi32(_mm_add_epi32(sum, half), shift);
+            let bytes = _mm_packus_epi16(_mm_packs_epi32(sum, sum), sum);
+            px.copy_from_slice(&_mm_cvtsi128_si32(bytes).to_le_bytes()[..3]);
         }
-        /// `row_across` for a row with [`Self::BEHIND`] bytes behind it, in the assembly leaf.
-        // TODO(rusty-bends-overhaul): every load lies inside `row`, every store inside `out`, and the sums are those of `row_across`.
-        #[cfg(feature = "openrattle-native")]
-        pub(crate) unsafe fn row(&self, row: &[u8], out: &mut [u8]) {
-            assert!(self.each != 0 && (1..32).contains(&self.precision));
-            assert!(out.len() == 3 * self.lo.len() && self.w.len() == self.each * self.lo.len());
-            assert!(self.lo.iter().all(|&lo| lo <= row.len() && row.len() - lo >= 12 * self.each + 4));
-            // SAFETY: the caller has seen AVX2. For each window the leaf loads 12 each + 4 bytes of `row` from its
-            // `lo` on and `each` groups of weights, and stores three bytes.
-            unsafe {
-                gaudium_vision_resize_row_avx2(
-                    row.as_ptr(),
-                    self.lo.as_ptr(),
-                    self.w.as_ptr(),
-                    self.each,
-                    self.precision,
-                    out.as_mut_ptr(),
-                    self.lo.len(),
-                )
-            };
-        }
+    }
+
+    /// The same windows in the assembly leaf.
+    // TODO(rusty-bends-overhaul): every load lies inside `row`, `lo` and `w`, every store inside `out`, and the sums are those of `row_across`.
+    #[cfg(feature = "openrattle-native")]
+    pub(crate) unsafe fn row_avx2(lo: &[usize], w: &[[i16; 4]], each: usize, precision: u32, row: &[u8], out: &mut [u8]) {
+        assert!(each != 0 && (1..32).contains(&precision));
+        assert!(out.len() == 3 * lo.len() && w.len() == each * lo.len());
+        assert!(lo.iter().all(|&lo| lo <= row.len() && row.len() - lo >= 12 * each + 4));
+        // SAFETY: the caller has seen AVX2. For each window the leaf loads its `lo`, 12 each + 4 bytes of `row`
+        // from there on and `each` groups of weights, and stores three bytes.
+        unsafe { gaudium_vision_resize_row_avx2(row.as_ptr(), lo.as_ptr(), w.as_ptr(), each, precision, out.as_mut_ptr(), lo.len()) };
     }
 }
