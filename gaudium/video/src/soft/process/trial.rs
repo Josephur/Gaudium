@@ -6,9 +6,9 @@ use std::os::fd::AsRawFd;
 
 use super::*;
 
-/// The argument that makes a program a decoder process which does what the next argument names before
-/// its first answer.
-pub const ARGUMENT: &str = "--video-decoder-trial";
+/// Private subcommand of the test executable. The next argument selects the
+/// behavior to exercise before the first decoder response.
+pub const ARGUMENT: &str = "decoder-trial";
 
 unsafe extern "C" {
     fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
