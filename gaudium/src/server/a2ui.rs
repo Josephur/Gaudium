@@ -169,7 +169,7 @@ impl PromptSource {
         match read {
             Some(Ok(text)) if pick.loads() => {
                 st.loads += 1;
-                eprintln!(
+                crate::log_behind!(
                     "[server] a2ui instructions {} from {} ({} bytes)",
                     if st.loads == 1 { "read" } else { "reloaded" },
                     path.display(),
@@ -180,7 +180,7 @@ impl PromptSource {
                 st.error = None;
             }
             Some(Err(e)) if pick.warns() => {
-                eprintln!(
+                crate::log_behind!(
                     "[server] a2ui instructions file {} not used: {e}; still serving {}",
                     path.display(),
                     if st.from_file { "the last good version of the file" } else { "the built-in instructions" }

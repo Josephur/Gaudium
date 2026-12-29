@@ -6,8 +6,13 @@
 //! [`log_behind!`](crate::log_behind!), in their order. Without it they are written at once, so a
 //! process that never asks for the thread behaves as before.
 //!
-//! For lines that tell of a request's times and copies. What a person needs to understand a fault
-//! goes to the log directly: a process that ends hard loses the lines that are still on their way.
+//! For every line written while a request is served: its times, its copies, a saved prompt that is not
+//! read back. What a person needs to understand a fault of the engine, the card or the server goes to
+//! the log directly, because the lines still on their way are lost when the process ends hard (`_exit`,
+//! a signal). A log that takes more than a second for the last ones at the end loses them too. When
+//! more than [`KEPT`] lines wait, new ones are left out and counted. The next written line is followed
+//! by that number, so a log that never takes a line again never shows it.
+//! `tests/request_log.rs` fails for a new direct write in the code that serves requests.
 
 use std::fmt::Arguments;
 use std::fs::File;

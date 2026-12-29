@@ -778,7 +778,7 @@ fn moved(what: &str, rows: u64, body: Body, t0: Instant, path: &Path) -> String 
 
 /// Says that the rows a file brought were read by another build.
 pub(super) fn warn_other_build() {
-    eprintln!("[gaudium] saved prompts: ANOTHER BUILD of this program read that prompt: this run says nothing about how this build reads prompts");
+    crate::log_behind!("[gaudium] saved prompts: ANOTHER BUILD of this program read that prompt: this run says nothing about how this build reads prompts");
 }
 
 /// How the segment of a tile in host memory and a file order the same rows.
@@ -1164,7 +1164,7 @@ impl Files {
             let _ = tx.send(());
         });
         if let Err(e) = started {
-            eprintln!("[gaudium] saved prompts: not looked for: {e}");
+            crate::log_behind!("[gaudium] saved prompts: not looked for: {e}");
             return None;
         }
         Some(Fetch { done, cancel })

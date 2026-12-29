@@ -224,7 +224,7 @@ pub(super) fn end_response(
     }) {
         Ok(kept) => kept,
         Err(e) => {
-            eprintln!("[server] response {req_id} not stored: {e}");
+            crate::log_behind!("[server] response {req_id} not stored: {e}");
             false
         }
     };

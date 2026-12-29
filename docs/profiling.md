@@ -140,10 +140,13 @@ a reply that then took 500 ms or more beyond the reading and writing the engine 
 The three times at the end say where the wait was. Behind the last token it can also be a client that
 reads slowly. A request with several generations (`n`) has no such line.
 
-The lines that tell of a request's times and prompt copies are written by a thread of their own, so a
-log on a busy disk does not hold a reply up. When a write took 500 ms or more the next line says so:
-`[gaudium] log: the line above waited 9700 ms until it was written`. Other lines, faults among them, are
-still written where they occur.
+The lines written while a request is served, those of saved prompts that cannot be read back among them,
+come from a thread of their own, so a log on a busy disk does not hold a reply up. When a write took 500 ms
+or more the next line says so: `[gaudium] log: the line above waited 9700 ms until it was written`. More
+than 4,096 waiting lines are left out, and `[gaudium] log: 12 lines are left out` follows the next written
+line. If the log never takes a line again, that number is lost too. A normal stop waits up to a second for
+the last lines. A process that ends hard loses the ones still waiting. Faults of the engine, the card and
+the server are therefore written where they occur, before anything goes on.
 
 ## Prefill
 

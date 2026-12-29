@@ -50,7 +50,7 @@ pub(super) fn end_of_with_clock(
     let began = now();
     while !thread.is_finished() {
         if now().duration_since(began) >= most {
-            eprintln!("[gaudium] saved prompts: the drive has not answered for {:.0} s; nobody waits for the file it was to take", most.as_secs_f64());
+            crate::log_behind!("[gaudium] saved prompts: the drive has not answered for {:.0} s; nobody waits for the file it was to take", most.as_secs_f64());
             return false;
         }
         wait(Duration::from_millis(2));
@@ -362,12 +362,12 @@ impl Offer {
 
 fn not_restored<T>(rows: Option<u64>, why: String) -> Option<T> {
     let what = rows.map_or("a prompt on disk".into(), |r| format!("{r} rows on disk"));
-    eprintln!("[gaudium] saved prompts: {what} not restored, the prompt is read: {why}");
+    crate::log_behind!("[gaudium] saved prompts: {what} not restored, the prompt is read: {why}");
     None
 }
 
 fn not_looked_for<T>(why: &str) -> Option<T> {
-    eprintln!("[gaudium] saved prompts: a prompt that may be on disk is not looked for, the prompt is read: {why}");
+    crate::log_behind!("[gaudium] saved prompts: a prompt that may be on disk is not looked for, the prompt is read: {why}");
     None
 }
 
