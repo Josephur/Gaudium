@@ -344,11 +344,18 @@ fn works(w: &mut Words) -> Option<Vec<Work>> {
 /// A few operations that many others read make a list for each of those, a quarter of all pairs at
 /// worst, and the planner has no bound of its own. So it is asked about the first operations before
 /// it is asked about all: the lists of a prefix are the same. Beside its control edges an operation
-/// has at most the operations with bytes before it, and none if it has no bytes itself. The edges
-/// that `control` has wrong are left to the last call, which has them all.
+/// has at most the operations with bytes before it, and none if it has no bytes itself.
+///
+/// A wrong edge of `control` goes first: the planner refuses the whole list before it plans, and
+/// names the first of them, however many predecessors there would be.
 // TODO(rusty-bends-overhaul): no call of `predecessors` makes more than EDGES + FRESH predecessors
 // beside the control edges.
 fn listed(w: &mut Words, ops: &[Access], control: &[(usize, usize)]) -> Option<Result<Vec<Vec<usize>>, String>> {
+    for &(before, behind) in control {
+        if before >= behind || behind >= ops.len() {
+            return Some(predecessors(ops, control));
+        }
+    }
     let (mut upto, mut busy) = (0, 0);
     loop {
         let mut fresh = 0;
@@ -369,7 +376,7 @@ fn listed(w: &mut Words, ops: &[Access], control: &[(usize, usize)]) -> Option<R
         } else {
             let mut early = Vec::new();
             for &(before, behind) in control {
-                if before < behind && behind < upto {
+                if behind < upto {
                     early.push((before, behind));
                 }
             }

@@ -24,7 +24,7 @@ use std::process::{Command, Stdio};
 /// The number of requests, and the digests of their lines and of the lines of their answers. A
 /// change of the planner that changes an answer changes the last one: run
 /// `tools/rattle/planner check` on the new code before you write the new numbers here.
-const PINNED: (usize, u64, u64) = (48117, 0x30B26DD78168913D, 0x43E676B06099067D);
+const PINNED: (usize, u64, u64) = (48126, 0x5904D2092BEAC172, 0x78D3E9BD6CD8BAF6);
 
 /// The largest number of the program's words.
 const MOST: u64 = u64::MAX;
@@ -246,6 +246,9 @@ fn fan_in_plan(writers: u64, grouped: bool) -> String {
 /// A request that has an answer, to follow one that has none.
 const KNOWN: (&str, &str) = ("tile 32 90 1 shift 32 76 64 end yes", "tile 32-64 58-76 read 1:17");
 
+/// What is said of a graph whose lists are too long for an answer.
+const LONG: &str = "too large: more than 65536 predecessors";
+
 /// The most operations and edges of a graph request (`OPERATIONS` and `EDGES` of the program's words).
 const OPERATIONS: usize = 8192;
 const EDGES: usize = 65536;
@@ -273,6 +276,27 @@ fn dense(writers: u64, readers: u64) -> [String; 2] {
     let read = |kind: &str| format!("{kind} 1 0 0 {all}").repeat(readers as usize);
     [format!("order {ops}{}{} 0", write(""), read("")), format!("plan critical {ops}{}{} 0 0", write(" 0 0"), read(" 1 9"))]
 }
+
+/// The verbs of a graph whose first operations already have more predecessors than an answer may,
+/// before 1,000 writes that nothing reads, with these control edges: `order` and `plan`.
+fn dense_with(control: &str) -> [String; 2] {
+    let more = |kind: &str| (0..1000).map(|i| format!("{kind} 0 1 {} {}", (1 << 20) + i * 8, (1 << 20) + i * 8 + 8)).collect::<String>();
+    let [order, plan] = dense(256, 257);
+    let order = order.replacen("order 513", "order 1513", 1);
+    let plan = plan.replacen("critical 513", "critical 1513", 1);
+    [
+        format!("{}{} {control}", order.strip_suffix(" 0").unwrap(), more("")),
+        format!("{}{} 0 {control}", plan.strip_suffix(" 0 0").unwrap(), more(" 0 0")),
+    ]
+}
+
+/// Control edges of [`dense_with`]: two wrong ones after a right one, each kind of wrong first, and
+/// what the planner says of them.
+const WRONG_EDGES: [(&str, &str); 3] = [
+    ("3 0 1512 9 7 5 1513", "control edge 9 -> 7 does not go forward inside 1513 operations"),
+    ("3 0 1512 5 1513 9 7", "control edge 5 -> 1513 does not go forward inside 1513 operations"),
+    ("2 1512 1512 9 7", "control edge 1512 -> 1512 does not go forward inside 1513 operations"),
+];
 
 /// `order`: `ops` operations that each read what the last one wrote, with these control edges.
 fn chain(ops: u64, control: &str) -> String {
@@ -307,6 +331,12 @@ fn at_the_bounds_of_the_program(out: &mut Vec<String>) {
         out.extend(dense(writers, readers));
         out.push(KNOWN.0.to_string());
     }
+    // a wrong control edge counts before the length of the answer
+    for (control, _) in WRONG_EDGES {
+        out.extend(dense_with(control));
+    }
+    out.extend(dense_with("1 0 1512"));
+    out.push(KNOWN.0.to_string());
     // a program so long that the planner is asked about it in parts
     out.push(chain(2000, "2 0 1999 7 9"));
     out.push(chain(2000, "2 9 7 0 2000"));
@@ -640,9 +670,18 @@ fn an_answer_past_the_budget_is_refused_and_the_next_request_answered() {
     assert!(plan.starts_with(&format!("plan{lists} order ")) && plan.contains(" at "));
     for (writers, readers) in [(256, 257), (2048, 2048)] {
         for request in dense(writers, readers) {
-            assert_eq!(protocol::answer(&request), "too large: more than 65536 predecessors");
+            assert_eq!(protocol::answer(&request), LONG);
             assert_eq!(protocol::answer(KNOWN.0), KNOWN.1);
         }
+    }
+    // of a wrong control edge the planner's own words come first, as they do for a short answer
+    for (control, why) in WRONG_EDGES {
+        let [order, plan] = dense_with(control).map(|request| protocol::answer(&request));
+        assert_eq!(order, format!("order refused: {why}"));
+        assert_eq!(plan, format!("plan refused: {why}"));
+    }
+    for request in dense_with("1 0 1512") {
+        assert_eq!(protocol::answer(&request), LONG);
     }
     // a long program in parts has the lists of the whole, and its control edges at any place
     let links: String = (1..2000).map(|i| format!(" [{}]", i - 1)).collect();
@@ -775,6 +814,13 @@ fn the_native_planner_answers_as_rust_does() {
         assert_eq!(native.get(k), Some(&rust[k]), "request {k}: {request}");
     }
     assert_eq!(native.len(), rust.len());
+    // The graph that once ended the program: 16,777,216 predecessors, more than [`ROOM`] has space
+    // for. Each verb gets a program of its own, which has to go on to the next line.
+    for request in dense(4096, 4096) {
+        let (said, errors, status) = run(&program, &[request.clone(), KNOWN.0.to_string()]);
+        assert!(status.success() && errors.is_empty(), "{}: {status}: {errors}", &request[..14]);
+        assert_eq!(said, [LONG, KNOWN.1], "{}", &request[..14]);
+    }
     // A panic ends an OpenRattle program by an illegal instruction, and a Rust one with status 101.
     for request in IMPOSSIBLE_LOADS {
         let (said, errors, status) = run(&program, &[request.to_string(), "tile 1 1 0 shift 0 1 1 end no".to_string()]);
