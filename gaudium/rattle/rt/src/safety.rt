@@ -8,6 +8,7 @@
 #![dialect(Rust)]
 
 pub(crate) mod circuit_breaker;
+pub(crate) mod ctx_budget;
 pub(crate) mod prefix_park;
 pub(crate) mod snapshot_mem;
 pub(crate) mod snapshot_slots;
