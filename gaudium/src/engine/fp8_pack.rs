@@ -77,8 +77,11 @@ pub fn e4m3_rne(x: f32) -> u8 {
     (sign | code) as u8
 }
 
-/// The codes of `src * scale`, and the largest magnitude of a row: loops the compiler turns into
-/// eight lanes on a host with AVX2.
+#[cfg(all(any(feature = "openrattle-native", test), target_os = "linux", target_arch = "x86_64"))]
+mod avx2;
+
+/// Cargo vectorizes the loops. Native builds use AVX2 for complete groups of 16
+/// codes where available. Both leave the shorter slice's tail to the same Rust loop.
 mod lanes {
     use super::e4m3_rne;
     use crate::fp8::bf16_to_f32;
@@ -87,6 +90,11 @@ mod lanes {
     wide! {
         /// `out[i] = e4m3_rne(src[i] * scale)`.
         encode(src: &[f32], scale: f32, out: &mut [u8]) {
+            #[cfg(all(any(feature = "openrattle-native", test), target_os = "linux", target_arch = "x86_64"))]
+            let (src, out) = {
+                let n = super::avx2::encode(src, scale, out);
+                (&src[n..], &mut out[n..])
+            };
             for (o, &v) in out.iter_mut().zip(src) {
                 *o = e4m3_rne(v * scale);
             }
@@ -95,6 +103,11 @@ mod lanes {
     wide! {
         /// [`encode`] of BF16 values.
         encode_bf16(src: &[[u8; 2]], scale: f32, out: &mut [u8]) {
+            #[cfg(all(any(feature = "openrattle-native", test), target_os = "linux", target_arch = "x86_64"))]
+            let (src, out) = {
+                let n = super::avx2::encode_bf16(src, scale, out);
+                (&src[n..], &mut out[n..])
+            };
             for (o, &v) in out.iter_mut().zip(src) {
                 *o = e4m3_rne(bf16_to_f32(u16::from_le_bytes(v)) * scale);
             }
@@ -142,6 +155,13 @@ impl Scales<'_> {
             false => bf16_to_f32(u16::from_le_bytes(self.data.as_chunks::<2>().0[i])),
         }
     }
+}
+
+/// Both signs of the checkpoint's E4M3 NaN. Keep this reduction separate
+/// from the scale multiplies so the compiler can test many codes at a time.
+#[inline]
+fn has_nan_code(codes: &[u8]) -> bool {
+    codes.iter().fold(false, |nan, &c| nan | (c & 0x7F == 0x7F))
 }
 
 /// One checkpoint matrix `[rows, cols]`: BF16 values, or FP8 codes with their scales, or a tensor
@@ -266,15 +286,13 @@ impl<'a> Src<'a> {
             Some(sc) => {
                 let q = &self.data[r * self.cols..(r + 1) * self.cols];
                 let first = r / sc.of[0] * sc.cols;
-                let mut nan = false;
                 for (b, (qb, ob)) in q.chunks(sc.of[1]).zip(out.chunks_mut(sc.of[1])).enumerate() {
                     let s = sc.at(first + b);
                     for (o, &c) in ob.iter_mut().zip(qb) {
-                        nan |= (c & 0x7F) == 0x7F;
                         *o = lut[c as usize] * s;
                     }
                 }
-                !nan
+                !has_nan_code(q)
             }
         }
     }
@@ -1076,7 +1094,7 @@ impl<'a> ExtPacker<'a> {
         };
         let parts: Vec<&'a [u8]> = self.packed_sources(l, key)?.iter().map(|s| s.data).collect();
         // the load-time expansion refuses a NaN code (exponent and mantissa all ones); so does this
-        let nan = parts.iter().any(|p| p.chunks(4096).any(|c| c.iter().fold(false, |a, &b| a | (b & 0x7f == 0x7f))));
+        let nan = parts.iter().any(|p| p.chunks(4096).any(has_nan_code));
         if nan {
             return Err(format!("NaN FP8 codes in the checkpoint rows of {name}"));
         }
@@ -1669,7 +1687,10 @@ mod tests {
                 (sign << 31) | (((e + 127) as u32) << 23) | frac,
             ));
         }
-        for v in vals {
+        let mut codes = vec![0; vals.len()];
+        encode(&vals, 1.0, &mut codes);
+        for (v, code) in vals.into_iter().zip(codes) {
+            assert_eq!(code, e4m3_rne(v), "input {:#x}", v.to_bits());
             assert_eq!(
                 e4m3_rne(v),
                 f32_to_e4m3(v),
@@ -1678,6 +1699,62 @@ mod tests {
             );
         }
         assert_eq!(e4m3_rne(f32::NAN) & 0x7F, 0x7F);
+    }
+
+    #[test]
+    fn scaled_encoders_keep_signs_rounding_and_tails() {
+        let words: Vec<_> = (0..=u16::MAX).map(u16::to_le_bytes).collect();
+        let mut x = 0x9e37_79b9u32;
+        let floats: Vec<_> = words.iter().map(|&w| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            f32::from_bits((u16::from_le_bytes(w) as u32) << 16 | (x & 0xffff))
+        }).collect();
+        let mut got = vec![0; words.len()];
+        for scale in [1.0, 0.25, 1024.0, 13.75, f32::MIN_POSITIVE, f32::MAX] {
+            encode_bf16(&words, scale, &mut got);
+            for (&w, &code) in words.iter().zip(&got) {
+                assert_eq!(code, e4m3_rne(bf16_to_f32(u16::from_le_bytes(w)) * scale));
+            }
+            encode(&floats, scale, &mut got);
+            for (&v, &code) in floats.iter().zip(&got) {
+                assert_eq!(code, e4m3_rne(v * scale));
+            }
+        }
+
+        // Different lengths, unaligned starts, every tail and two sentinels.
+        for n in 0..=48 {
+            for (src, dst) in [(n, n + 1), (n + 1, n)] {
+                let mut out = [0xaa; 51];
+                let mut want = out;
+                let start = 0x3bf1 + n;
+                encode_bf16(&words[start..][..src], 3.0, &mut out[1..][..dst]);
+                for i in 0..n {
+                    want[1 + i] = e4m3_rne(bf16_to_f32((start + i) as u16) * 3.0);
+                }
+                assert_eq!(out, want);
+                encode(&floats[start..][..src], 2.5, &mut out[1..][..dst]);
+                for i in 0..n {
+                    want[1 + i] = e4m3_rne(floats[start + i] * 2.5);
+                }
+                assert_eq!(out, want);
+            }
+        }
+    }
+
+    #[test]
+    fn row_decode_rejects_either_nan_even_in_a_partial_block() {
+        let lut = decode_lut();
+        let scales = [0, 0x3f, 0x80, 0x3f];
+        let scale = Some(Scales { data: &scales, f32: false, of: [BLOCK, BLOCK], cols: 2 });
+        let mut data = [0x7e; BLOCK + 1];
+        let mut out = [0.0; BLOCK + 1];
+        for code in 0..=u8::MAX {
+            data[BLOCK] = code;
+            let src = Src { data: &data, scale, lazy: None, cols: data.len() };
+            assert_eq!(src.row_f32(0, &lut, &mut out), !matches!(code, 0x7f | 0xff));
+        }
     }
 
     fn st_bytes(entries: &[(&str, &str, Vec<u64>, Vec<u8>)]) -> Vec<u8> {
