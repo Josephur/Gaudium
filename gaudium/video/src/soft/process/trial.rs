@@ -75,10 +75,46 @@ pub fn a_process_that_hangs_is_ended_and_really_gone() {
     assert!(t.elapsed() < Duration::from_secs(9));
 }
 
+fn grey(y: u8) -> Vec<u8> {
+    nv12_to_rgb8(
+        &[vec![y; 1024], vec![128; 512]].concat(), 32, 32, 32,
+        Colour { matrix: YuvMatrix::Bt601, full: false },
+    ).unwrap()
+}
+
+/// Exercise the actual executable's decoder entry point under the production
+/// memory and syscall limits. The test fixtures stay in the client process.
+pub fn linked_decoder(executable: &str) {
+    use crate::soft::{small_hevc, small_video, CAVLC};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let _turn = turn(&|| false).unwrap();
+    for (track, file) in [small_video([90, 60], &CAVLC), small_hevc([90, 60])] {
+        let pid = AtomicU32::new(0);
+        let open = |gone: &dyn Fn() -> bool| -> Result<Box<dyn Pictures>, String> {
+            let mut child = Command::new(executable);
+            child.arg(super::ARGUMENT);
+            let decoder = Decoder::spawn(child, track.codec, largest(&track), (track.width, track.height), gone)?;
+            pid.store(decoder.child.id(), Ordering::Relaxed);
+            Ok(Box::new(decoder))
+        };
+        let pixels = track::decode_parts_or_in_order(
+            1, &track, &file, &[1, 0], &Ok, &|| None, &open,
+        ).unwrap();
+        let child = pid.load(Ordering::Relaxed);
+        assert_ne!(child, 0);
+        assert!(!is_there(child));
+        assert_eq!(pixels.len(), 2);
+        for (image, level) in pixels.iter().zip([60, 90]) {
+            assert_eq!((image.width, image.height), (32, 32));
+            assert!(image.data == grey(level), "wrong decoded samples");
+        }
+    }
+}
+
 pub fn a_video_is_decoded_in_a_process_of_its_own() {
     use crate::soft::{small_video, CAVLC};
     let (track, mut file) = small_video([90, 60], &CAVLC);
-    let grey = |y: u8| nv12_to_rgb8(&[vec![y; 1024], vec![128; 512]].concat(), 32, 32, 32, Colour { matrix: YuvMatrix::Bt601, full: false }).unwrap();
     let _turn = turn(&|| false).unwrap();
     let all = decode_track(&track, &file, &[1, 0], &Ok, &|| None).unwrap();
     assert_eq!(all.iter().map(|p| (p.width, p.height)).collect::<Vec<_>>(), [(32, 32); 2]);

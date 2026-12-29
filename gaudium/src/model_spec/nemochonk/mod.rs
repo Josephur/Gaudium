@@ -130,6 +130,27 @@ fn checked_product(dims: &[u64], what: &str) -> Result<u64, SpecError> {
     Ok(acc)
 }
 
+type SizeIndex = Result<BTreeMap<String, (u64, u64)>, String>;
+
+/// Keep the lazy index in spec comparisons, including the uninitialized state.
+/// Comparing snapshots never starts a checkpoint scan.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LosslessSizes(std::sync::OnceLock<SizeIndex>);
+
+impl std::ops::Deref for LosslessSizes {
+    type Target = std::sync::OnceLock<SizeIndex>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl PartialEq for LosslessSizes {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
 /// Opaque engine-owned attachment carried on [`NemoChonkSpec`] (for example the load-time V2
 /// expert census) so `model_spec::nemochonk` stays independent of `engine::nemochonk`.
 pub(crate) trait SpecAttachment: std::any::Any + fmt::Debug + Send + Sync {
@@ -192,14 +213,14 @@ pub struct NemoChonkSpec {
     pub shards: Vec<String>,
     pub total_tensor_count: usize,
     /// Aligned v7 bytes and active bytes per projection. Filled once before placement.
-    pub(crate) lossless_sizes: std::sync::OnceLock<Result<BTreeMap<String, (u64, u64)>, String>>,
+    pub(crate) lossless_sizes: LosslessSizes,
     pub(crate) checkpoint_dir: Option<std::path::PathBuf>,
     v2_census: Option<OpaqueAttachment>,
     weight_shards: BTreeMap<String, String>,
 }
 
 impl NemoChonkSpec {
-    pub(crate) fn v2_census_attachment<T: 'static>(&self) -> Option<&T> {
+    pub(crate) fn v2_census_attachment<T: SpecAttachment>(&self) -> Option<&T> {
         self.v2_census
             .as_ref()
             .and_then(|slot| slot.0.as_any().downcast_ref::<T>())

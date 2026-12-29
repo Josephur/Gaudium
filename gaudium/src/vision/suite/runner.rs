@@ -1,6 +1,6 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use gaudium_base::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::json::quote_json;
@@ -167,20 +167,6 @@ pub(super) fn row_runtime(
     Ok(args)
 }
 
-/// Sends SIGTERM (a stop between synced launches; never SIGKILL, which could leave launches
-/// queued on the card).
-#[allow(unsafe_code)]
-fn term_child(pid: u32) {
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    const SIGTERM: i32 = 15;
-    // SAFETY: plain syscall on our own child's pid.
-    unsafe {
-        kill(pid as i32, SIGTERM);
-    }
-}
-
 pub(crate) fn child_command(exe: &Path, args: &[String]) -> Command {
     let mut cmd = Command::new(exe);
     // Undo the parent's patches in reverse order. Each child validates
@@ -216,8 +202,9 @@ fn run_child(exe: &Path, args: &[String], row_dir: &Path) -> Result<Option<i32>,
             Err(e) => return Err(format!("wait for the row's process: {e}")),
         }
         if crate::signals::term_requested() && !forwarded {
-            term_child(child.id());
-            forwarded = true;
+            // Stop between synced launches and wait for the row to drain.
+            // (asked again where it could not be sent)
+            forwarded = crate::signals::terminate_child(&mut child);
         }
         std::thread::sleep(Duration::from_millis(250));
     }
