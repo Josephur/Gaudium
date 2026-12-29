@@ -37,6 +37,11 @@ expected_compiler_label="@rattle//:bootstrapped"
 
 die() { echo "tools/rattle/prove: $*" >&2; exit 2; }
 
+# Never leave a stale passing report from an earlier run if this invocation fails early.
+if [ -n "${RATTLE_PROVE_REPORT:-}" ]; then
+  rm -f "$RATTLE_PROVE_REPORT"
+fi
+
 log_arg=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -97,9 +102,13 @@ mem_mb=${BAZEL_MEMORY_MB:-16000}
 log=${log_arg:-$RATTLE_PROOFS/last.log}
 mkdir -p "$RATTLE_PROOFS/tmp" "$(dirname "$log")"
 export TMPDIR=$RATTLE_PROOFS/tmp
-bep_file="$RATTLE_PROOFS/tmp/prove-bep.$$.json"
-rm -f "$bep_file"
-trap 'rm -f "$bep_file"' EXIT
+bep_file=$(mktemp "$RATTLE_PROOFS/tmp/prove-bep.XXXXXX.json") || die "failed to create temporary BEP file"
+cleanup() {
+  [ -n "${bep_file:-}" ] && rm -f "$bep_file"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 bazel_args=(
   "--override_module=rattle=$RATTLE_HOME"
@@ -131,7 +140,9 @@ r=$?
 elapsed_ms=$((($(date +%s%N) - s) / 1000000))
 echo "exit $r in ${elapsed_ms} ms, log $log"
 
-exec python3 "$here/verdict.py" \
+python3 "$here/verdict.py" \
   "$prove_mode" "$log" "$bep_file" "$r" "$prove_target" "$prove_dir_abs" "$repo_root" \
   "$RATTLE_SOURCE_COMMIT" "$RATTLE_COMPILER_SHA256" "$expected_compiler_label" \
   "${RATTLE_PROVE_REPORT:-}" "$RATTLE_COMPILER_STAMP"
+verdict_rc=$?
+exit "$verdict_rc"

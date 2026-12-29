@@ -2234,6 +2234,226 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertNotEqual(p_lib_logic.returncode, 0)
             self.assertIn("does not match @rattle//bazel:logic.hashes", p_lib_logic.stderr)
 
+    def test_prove_cleans_up_bep_file_and_prevents_stale_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # 1. BEP file is cleaned up on success AND on failure across library, program, and test modes.
+            lib_bin = t / "lib_ws" / "bazel-out" / "k8-fastbuild" / "bin"
+            lib_bin.mkdir(parents=True)
+            typing_f, _ = self._write_bound_pair(lib_bin, "gaudium_rt", 5)
+            lib_events = [
+                {
+                    "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
+                    "completed": {"success": True, "importantOutput": [{"uri": typing_f.as_uri()}]},
+                }
+            ]
+            p_lib_ok, _ = self._run_prove_with_bep(t / "bep_lib_ok", lib_events)
+            self.assertEqual(p_lib_ok.returncode, 0, p_lib_ok.stderr)
+            self.assertEqual(list((t / "bep_lib_ok" / "proofs" / "tmp").glob("prove-bep*")), [])
+
+            p_lib_bazel_fail, _ = self._run_prove_with_bep(
+                t / "bep_lib_bazel_fail", lib_events, bazel_rc=1
+            )
+            self.assertEqual(p_lib_bazel_fail.returncode, 1)
+            self.assertEqual(list((t / "bep_lib_bazel_fail" / "proofs" / "tmp").glob("prove-bep*")), [])
+
+            prog_bin = t / "prog_ws" / "bazel-out" / "k8-fastbuild" / "bin"
+            prog_fx = self._write_proved_program_fixture(
+                prog_bin, target_name="app", crate="app", claims=4
+            )
+            prog_events = [
+                {
+                    "id": {"optionsParsed": {}},
+                    "optionsParsed": {"cmdLine": ["--@rattle//bazel:rattle=@rattle//:bootstrapped"]},
+                },
+                {
+                    "id": {"targetConfigured": {"label": "//:app"}},
+                    "configured": {"targetKind": "_binary rule"},
+                },
+                {
+                    "id": {"targetCompleted": {"label": "//:app"}},
+                    "completed": {
+                        "success": True,
+                        "importantOutput": [{"uri": prog_fx["binary"].as_uri()}],
+                    },
+                },
+            ]
+            p_prog_ok, _ = self._run_prove_with_bep(
+                t / "bep_prog_ok",
+                prog_events,
+                extra_env={"RATTLE_PROVE_TARGET": "//:app", "RATTLE_PROVE_MODE": "program"},
+            )
+            self.assertEqual(p_prog_ok.returncode, 0, p_prog_ok.stderr)
+            self.assertEqual(list((t / "bep_prog_ok" / "proofs" / "tmp").glob("prove-bep*")), [])
+
+            # Verdict rejection (non-zero exit from verdict.py) also deletes the BEP file.
+            p_prog_reject, _ = self._run_prove_with_bep(
+                t / "bep_prog_reject",
+                prog_events,
+                extra_env={"RATTLE_PROVE_TARGET": "//:app", "RATTLE_PROVE_MODE": "library"},
+            )
+            self.assertNotEqual(p_prog_reject.returncode, 0)
+            self.assertEqual(list((t / "bep_prog_reject" / "proofs" / "tmp").glob("prove-bep*")), [])
+
+            # Test mode: BEP cleanup on success AND on failure, plus zero partial evidence on failure.
+            tst_paths, tst_events = self._write_proved_test_fixture(
+                t / "tst_ws", target_name="app_test", crate="app"
+            )
+            p_tst_ok, _ = self._run_prove_with_bep(
+                t / "bep_tst_ok",
+                tst_events,
+                extra_env={"RATTLE_PROVE_TARGET": "//:app_test", "RATTLE_PROVE_MODE": "test"},
+            )
+            self.assertEqual(p_tst_ok.returncode, 0, p_tst_ok.stderr)
+            self.assertEqual(list((t / "bep_tst_ok" / "proofs" / "tmp").glob("prove-bep*")), [])
+
+            tst_fail_paths, tst_fail_events = self._write_proved_test_fixture(
+                t / "tst_fail_ws", target_name="app_test", crate="app", cached_locally=True
+            )
+            self.assertTrue(tst_fail_paths["harness"].is_file())
+            p_tst_fail, rep_tst_fail = self._run_prove_with_bep(
+                t / "bep_tst_fail",
+                tst_fail_events,
+                extra_env={"RATTLE_PROVE_TARGET": "//:app_test", "RATTLE_PROVE_MODE": "test"},
+            )
+            self.assertNotEqual(p_tst_fail.returncode, 0)
+            self.assertEqual(list((t / "bep_tst_fail" / "proofs" / "tmp").glob("prove-bep*")), [])
+            failed_tst_rep = json.loads(rep_tst_fail.read_text(encoding="utf-8"))
+            self.assertEqual(failed_tst_rep["status"], "failed")
+            self.assertIsNone(failed_tst_rep["harness"])
+            self.assertIsNone(failed_tst_rep["io_harness"])
+            self.assertIsNone(failed_tst_rep["tested_crate_theorem"])
+            self.assertIsNone(failed_tst_rep["tested_crate_theorem_sha256"])
+            self.assertIsNone(failed_tst_rep["tests"])
+            self.assertIsNone(failed_tst_rep["logic_hashes_sha256"])
+
+            # Library failure after parse_checked_library_proof (e.g. axioms) also clears verified fields.
+            ax_bin = t / "ax_ws" / "bazel-out" / "k8-fastbuild" / "bin"
+            ax_bin.mkdir(parents=True)
+            ax_typ, _ = self._write_bound_pair(
+                ax_bin, "gaudium_rt", 3, body_extra=b"\n--@ axioms [Prim.Axiom.lem]\n"
+            )
+            ax_events = [
+                {
+                    "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
+                    "completed": {"success": True, "importantOutput": [{"uri": ax_typ.as_uri()}]},
+                }
+            ]
+            p_ax, rep_ax = self._run_prove_with_bep(t / "bep_ax", ax_events)
+            self.assertNotEqual(p_ax.returncode, 0)
+            ax_rep = json.loads(rep_ax.read_text(encoding="utf-8"))
+            self.assertEqual(ax_rep["status"], "failed")
+            self.assertIsNone(ax_rep["theorem"])
+            self.assertIsNone(ax_rep["typing_sha256"])
+            self.assertIsNone(ax_rep["theorem_sha256"])
+
+            # 2. Stale passing RATTLE_PROVE_REPORT is removed if a subsequent run fails before verdict.py.
+            stale_report = t / "shared_report.json"
+            for label, extra_args, extra_env in (
+                ("bad_mode", ["--mode", "bogus"], {}),
+                ("bad_identity", [], {"GAUDIUM_OPENRATTLE_COMMIT": "0" * 40}),
+                ("missing_proofs", [], {"RATTLE_PROOFS": ""}),
+            ):
+                stale_report.write_text('{"status": "passed", "stale": true}\n', encoding="utf-8")
+                proc_stale, _ = self._run_prove_with_bep(
+                    t / f"stale_{label}",
+                    lib_events,
+                    extra_args=extra_args,
+                    extra_env={"RATTLE_PROVE_REPORT": str(stale_report), **extra_env},
+                )
+                self.assertNotEqual(proc_stale.returncode, 0, label)
+                self.assertFalse(
+                    stale_report.exists(),
+                    f"stale passing report survived pre-Bazel failure ({label})",
+                )
+
+            # 3. Anti-stale-artifact BEP guards: --nobuild, failed_actions, buildFinished=false,
+            #    earlier targetCompleted failure, and dangling .unproved symlink.
+            nobuild_events = [
+                {
+                    "id": {"optionsParsed": {}},
+                    "optionsParsed": {
+                        "cmdLine": ["--@rattle//bazel:rattle=@rattle//:bootstrapped", "--nobuild"]
+                    },
+                },
+                prog_events[1],
+                prog_events[2],
+            ]
+            p_nobuild, _ = self._run_prove_with_bep(
+                t / "bep_nobuild",
+                nobuild_events,
+                extra_env={"RATTLE_PROVE_TARGET": "//:app", "RATTLE_PROVE_MODE": "program"},
+            )
+            self.assertNotEqual(p_nobuild.returncode, 0)
+            self.assertIn("refused --nobuild", p_nobuild.stderr)
+
+            failed_act_events = [
+                *prog_events,
+                {
+                    "id": {"action": {}},
+                    "action": {
+                        "type": "RattleTheorem",
+                        "label": "//:app",
+                        "success": False,
+                        "exitCode": 1,
+                    },
+                },
+            ]
+            p_fail_act, _ = self._run_prove_with_bep(
+                t / "bep_fail_act",
+                failed_act_events,
+                extra_env={"RATTLE_PROVE_TARGET": "//:app", "RATTLE_PROVE_MODE": "program"},
+            )
+            self.assertNotEqual(p_fail_act.returncode, 0)
+            self.assertIn("failed action", p_fail_act.stderr)
+
+            unfinished_events = [
+                *prog_events,
+                {
+                    "id": {"buildFinished": {}},
+                    "finished": {"overallSuccess": False, "exitCode": {"code": 1}},
+                },
+            ]
+            p_unfin, _ = self._run_prove_with_bep(
+                t / "bep_unfin",
+                unfinished_events,
+                extra_env={"RATTLE_PROVE_TARGET": "//:app", "RATTLE_PROVE_MODE": "program"},
+            )
+            self.assertNotEqual(p_unfin.returncode, 0)
+            self.assertIn("buildFinished reported unsuccessful", p_unfin.stderr)
+
+            split_completed_events = [
+                prog_events[0],
+                prog_events[1],
+                {
+                    "id": {"targetCompleted": {"label": "//:app"}},
+                    "completed": {"success": False},
+                },
+                prog_events[2],
+            ]
+            p_split, _ = self._run_prove_with_bep(
+                t / "bep_split",
+                split_completed_events,
+                extra_env={"RATTLE_PROVE_TARGET": "//:app", "RATTLE_PROVE_MODE": "program"},
+            )
+            self.assertNotEqual(p_split.returncode, 0)
+            self.assertIn("did not record successful completion", p_split.stderr)
+
+            # Dangling `.unproved` symlink beside proved binary must fail closed.
+            dangling = prog_fx["binary"].with_name("app.unproved")
+            dangling.symlink_to(t / "does_not_exist")
+            try:
+                p_dangle, _ = self._run_prove_with_bep(
+                    t / "bep_dangle",
+                    prog_events,
+                    extra_env={"RATTLE_PROVE_TARGET": "//:app", "RATTLE_PROVE_MODE": "program"},
+                )
+                self.assertNotEqual(p_dangle.returncode, 0)
+                self.assertIn("contradicts", p_dangle.stderr)
+            finally:
+                dangling.unlink(missing_ok=True)
+
 
 class DisassemblyNegativeAndElfTests(unittest.TestCase):
     AVX2_BODY = textwrap.dedent(

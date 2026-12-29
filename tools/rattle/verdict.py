@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shlex
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -134,15 +136,16 @@ def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
         events.append(json.loads(raw))
 
     named_sets: dict[str, dict[str, Any]] = {}
-    target_configured: dict[str, Any] | None = None
-    target_completed: dict[str, Any] | None = None
+    target_configured_events: list[dict[str, Any]] = []
+    target_completed_events: list[dict[str, Any]] = []
     compiler_flags: list[str] = []
     output_group_flags: list[str] = []
     cmd_line_flags: list[str] = []
     failed_actions: list[dict[str, Any]] = []
     executed_actions: list[dict[str, Any]] = []
     test_results: list[dict[str, Any]] = []
-    test_summary: dict[str, Any] | None = None
+    test_summaries: list[dict[str, Any]] = []
+    build_finished: dict[str, Any] | None = None
     want_norm = normalize_label(want_label)
 
     for ev in events:
@@ -162,11 +165,11 @@ def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
         if "targetConfigured" in ev_id and "configured" in ev:
             lbl = normalize_label(ev_id["targetConfigured"].get("label", ""))
             if lbl == want_norm:
-                target_configured = ev["configured"]
+                target_configured_events.append(ev["configured"])
         if "targetCompleted" in ev_id and "completed" in ev:
             lbl = normalize_label(ev_id["targetCompleted"].get("label", ""))
             if lbl == want_norm:
-                target_completed = ev["completed"]
+                target_completed_events.append(ev["completed"])
         if "action" in ev:
             act = ev["action"]
             act_info = {
@@ -210,14 +213,23 @@ def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
                 failed_paths = [
                     p for item in ts.get("failed", []) if (p := uri_to_path(item.get("uri", ""))) is not None
                 ]
-                test_summary = {
-                    "overall_status": ts.get("overallStatus", ""),
-                    "total_run_count": ts.get("totalRunCount", 0),
-                    "run_count": ts.get("runCount", 0),
-                    "attempt_count": ts.get("attemptCount", 0),
-                    "passed": passed_paths,
-                    "failed": failed_paths,
-                }
+                test_summaries.append(
+                    {
+                        "overall_status": ts.get("overallStatus", ""),
+                        "total_run_count": ts.get("totalRunCount", 0),
+                        "run_count": ts.get("runCount", 0),
+                        "attempt_count": ts.get("attemptCount", 0),
+                        "passed": passed_paths,
+                        "failed": failed_paths,
+                    }
+                )
+        if "buildFinished" in ev_id and "finished" in ev:
+            fin = ev["finished"]
+            exit_info = fin.get("exitCode", {})
+            build_finished = {
+                "overall_success": bool(fin.get("overallSuccess", False)),
+                "exit_code": exit_info.get("code") if isinstance(exit_info, dict) else None,
+            }
 
     def collect_fileset(set_id: str, seen: set[str]) -> list[Path]:
         if set_id in seen or set_id not in named_sets:
@@ -236,23 +248,28 @@ def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
         return out
 
     target_files: list[Path] = []
-    if target_completed is not None:
-        for f in target_completed.get("importantOutput", []):
+    for completed in target_completed_events:
+        for f in completed.get("importantOutput", []):
             p = uri_to_path(f.get("uri", ""))
             if p is not None:
                 target_files.append(p)
         seen: set[str] = set()
-        for og in target_completed.get("outputGroup", []):
+        for og in completed.get("outputGroup", []):
             for fs in og.get("fileSets", []):
                 fid = fs.get("id")
                 if fid:
                     target_files.extend(collect_fileset(fid, seen))
 
+    target_kinds = sorted(
+        {cfg["targetKind"] for cfg in target_configured_events if isinstance(cfg.get("targetKind"), str)}
+    )
     return {
-        "target_configured": target_configured is not None,
-        "target_kind": target_configured.get("targetKind") if target_configured else None,
-        "target_completed": target_completed is not None,
-        "target_success": bool(target_completed and target_completed.get("success", False)),
+        "target_configured": bool(target_configured_events),
+        "target_kind": target_kinds[0] if len(target_kinds) == 1 else None,
+        "target_kinds": target_kinds,
+        "target_completed": bool(target_completed_events),
+        "target_success": bool(target_completed_events)
+        and all(bool(ev.get("success", False)) for ev in target_completed_events),
         "target_files": list(dict.fromkeys(target_files)),
         "compiler_flags": compiler_flags,
         "output_group_flags": output_group_flags,
@@ -260,7 +277,9 @@ def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
         "executed_actions": executed_actions,
         "failed_actions": failed_actions,
         "test_results": test_results,
-        "test_summary": test_summary,
+        "test_summary": test_summaries[0] if len(test_summaries) == 1 else None,
+        "test_summaries": test_summaries,
+        "build_finished": build_finished,
     }
 
 
@@ -352,11 +371,12 @@ def check_proof_siblings(binary: Path, binary_sha: str, link_mode: str, proof_st
         return binary.with_name(binary.name + suffix)
 
     for suffix in rule["forbidden_siblings"]:
-        if sibling(suffix).exists():
-            same = sibling(suffix).is_file() and sha256_file(sibling(suffix)) == binary_sha
+        sib = sibling(suffix)
+        if sib.exists() or sib.is_symlink():
+            same = sib.is_file() and sha256_file(sib) == binary_sha
             raise RuntimeError(
                 f"{binary.name} is claimed as {proof_status}, which contradicts the "
-                f"{'matching' if same else 'existing'} sibling {sibling(suffix).name}"
+                f"{'matching' if same else 'existing'} sibling {sib.name}"
             )
 
     evidence: list[str] = []
@@ -374,7 +394,9 @@ def check_proof_siblings(binary: Path, binary_sha: str, link_mode: str, proof_st
         evidence.append(f"{sibling(suffix).name} is byte-identical to {binary.name}")
     if proof_status == "proved_verdict_binary":
         axioms = sibling(".verdict.axioms")
-        if axioms.exists() and (not axioms.is_file() or axioms.read_text(errors="replace").strip()):
+        if (axioms.exists() or axioms.is_symlink()) and (
+            not axioms.is_file() or axioms.read_text(errors="replace").strip()
+        ):
             raise RuntimeError(
                 f"{binary.name} is claimed as {proof_status}, but {axioms.name} lists axioms"
             )
@@ -732,8 +754,11 @@ def check_io_harness(
 def _check_bep_test_execution(
     bep_info: dict[str, Any], target: str, test_list_info: dict[str, Any]
 ) -> dict[str, Any]:
+    summaries = bep_info.get("test_summaries", [])
     summary = bep_info.get("test_summary")
     results = bep_info.get("test_results", [])
+    if len(summaries) > 1:
+        raise RuntimeError(f"{target}: BEP recorded ambiguous multiple testSummary events ({len(summaries)})")
     if summary is None:
         raise RuntimeError(f"{target}: BEP recorded no testSummary (was `bazel test` run?)")
     if summary.get("overall_status") != "PASSED":
@@ -815,15 +840,18 @@ def evaluate_prove_run(
     goals = 0
     errors: list[str] = []
     goal_lines: list[str] = []
-    with log_path.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if m := re.match(r"error: (.*)", line):
-                errors.append(m.group(1)[:200])
-            if re.match(r"\s+goal ", line):
-                goals += 1
-                goal_lines.append("    " + line.strip()[:420])
-
     failure_reasons: list[str] = []
+    if not log_path.is_file():
+        failure_reasons.append(f"missing Bazel log file: {log_path.name}")
+    else:
+        with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if m := re.match(r"error: (.*)", line):
+                    errors.append(m.group(1)[:200])
+                if re.match(r"\s+goal ", line):
+                    goals += 1
+                    goal_lines.append("    " + line.strip()[:420])
+
     compiler_substituted = False
     theorem_summary: dict[str, Any] | None = None
     typing_sha: str | None = None
@@ -868,6 +896,18 @@ def evaluate_prove_run(
     if rc == 0 and bep_info is not None and not failure_reasons:
         if not bep_info["target_success"]:
             failure_reasons.append(f"BEP did not record successful completion of target {target}")
+        if bep_info["failed_actions"]:
+            failure_reasons.append(
+                f"BEP recorded {len(bep_info['failed_actions'])} failed action(s) despite exit 0"
+            )
+        finished = bep_info.get("build_finished")
+        if finished is not None and (
+            not finished["overall_success"]
+            or (finished["exit_code"] is not None and finished["exit_code"] != 0)
+        ):
+            failure_reasons.append(
+                f"BEP buildFinished reported unsuccessful build: {finished}"
+            )
         if bep_info["compiler_flags"]:
             final_compiler_flag = bep_info["compiler_flags"][-1]
             if final_compiler_flag != expected_compiler_label:
@@ -878,16 +918,22 @@ def evaluate_prove_run(
                 )
         if any("code" in og.split(",") for og in bep_info["output_group_flags"]):
             failure_reasons.append("output_groups=code requested (skips proofs)")
+        if any(flag == "--nobuild" or flag == "--build=false" for flag in bep_info["cmd_line_flags"]):
+            failure_reasons.append("refused --nobuild (skips building and proving)")
 
         expected_rule_kind = {
             "library": "_library rule",
             "program": "_binary rule",
             "test": "_crate_test rule",
         }[mode]
-        observed_kind = bep_info.get("target_kind")
-        if observed_kind is not None and observed_kind != expected_rule_kind:
+        observed_kinds = bep_info.get("target_kinds", [])
+        if len(observed_kinds) > 1:
             failure_reasons.append(
-                f"target {target} has Bazel rule kind {observed_kind!r}, "
+                f"target {target} reported conflicting Bazel rule kinds: {observed_kinds}"
+            )
+        elif len(observed_kinds) == 1 and observed_kinds[0] != expected_rule_kind:
+            failure_reasons.append(
+                f"target {target} has Bazel rule kind {observed_kinds[0]!r}, "
                 f"incompatible with mode={mode!r} (expected {expected_rule_kind!r})"
             )
 
@@ -908,10 +954,11 @@ def evaluate_prove_run(
                             f"target {target_name}.theorem beside {target_name}.typing is missing or empty"
                         )
                     else:
-                        typing_sha = sha256_file(typing_file)
-                        theorem_sha = sha256_file(theorem_file)
+                        cand_typing_sha = sha256_file(typing_file)
+                        cand_theorem_sha = sha256_file(theorem_file)
+                        cand_logic_sha: str | None = None
                         try:
-                            theorem_summary = parse_checked_library_proof(
+                            cand_theorem = parse_checked_library_proof(
                                 theorem_file, typing_file, crate_name, expected_stamp=compiler_stamp
                             )
                         except ValueError as exc:
@@ -919,53 +966,58 @@ def evaluate_prove_run(
                                 f"invalid or unbound proof artifacts for {crate_name}: {exc}"
                             )
                         else:
-                            if not theorem_summary["sealed_link_theorem"] or theorem_summary["hole_lists"]:
+                            if not cand_theorem["sealed_link_theorem"] or cand_theorem["hole_lists"]:
                                 failure_reasons.append(
                                     f"missing or incomplete checked link theorem for {crate_name}"
                                 )
-                            if theorem_summary["proved_claims"] == 0:
+                            if cand_theorem["proved_claims"] == 0:
                                 failure_reasons.append(
                                     f"theorem for {crate_name} contains 0 proved "
                                     f"Rattle-{crate_name}-crate-link-claims "
-                                    f"(other crate claims observed: {theorem_summary['other_crate_claims']})"
+                                    f"(other crate claims observed: {cand_theorem['other_crate_claims']})"
                                 )
-                            if theorem_summary["axioms_count"] > 0:
+                            if cand_theorem["axioms_count"] > 0:
                                 failure_reasons.append(
                                     f"unexpected axioms in {crate_name} theorem: "
-                                    f"{theorem_summary['item_axioms'] + theorem_summary['listed_axioms'] + theorem_summary['logic_axioms']}"
+                                    f"{cand_theorem['item_axioms'] + cand_theorem['listed_axioms'] + cand_theorem['logic_axioms']}"
                                 )
                             try:
                                 bin_root = resolve_bazel_bin_root(typing_file, target)
                                 logic_path = bin_root / "external" / "rattle+" / "bazel" / "logic.hashes"
                                 if logic_path.is_file():
                                     logic_info = read_checked_logic_hashes(bin_root)
-                                    logic_hashes_sha = logic_info["sha256"]
-                                    if theorem_summary["logic_sha256"] != logic_hashes_sha:
+                                    cand_logic_sha = logic_info["sha256"]
+                                    if cand_theorem["logic_sha256"] != cand_logic_sha:
                                         failure_reasons.append(
                                             f"logic list of {theorem_file.name} "
-                                            f"(sha256 {theorem_summary['logic_sha256']}) does not match "
-                                            f"{logic_info['source']} (sha256 {logic_hashes_sha})"
+                                            f"(sha256 {cand_theorem['logic_sha256']}) does not match "
+                                            f"{logic_info['source']} (sha256 {cand_logic_sha})"
                                         )
                             except (RuntimeError, ValueError) as exc:
                                 failure_reasons.append(str(exc))
+                            if not failure_reasons:
+                                typing_sha = cand_typing_sha
+                                theorem_sha = cand_theorem_sha
+                                logic_hashes_sha = cand_logic_sha
+                                theorem_summary = cand_theorem
 
             elif mode == "program":
                 try:
                     binary = select_exact_target_file(bep_info["target_files"], target, target_name)
                     bin_root = resolve_bazel_bin_root(binary, target)
                     logic_info = read_checked_logic_hashes(bin_root)
-                    logic_hashes_sha = logic_info["sha256"]
                     checked = check_proved_program_artifacts(
                         binary,
                         target,
                         expected_stamp=compiler_stamp,
-                        expected_logic_sha256=logic_hashes_sha,
+                        expected_logic_sha256=logic_info["sha256"],
                         logic_source=logic_info["source"],
                         crate_name=crate_name,
                     )
                 except (RuntimeError, ValueError) as exc:
                     failure_reasons.append(str(exc))
                 else:
+                    logic_hashes_sha = logic_info["sha256"]
                     binary_name = checked["binary_name"]
                     binary_sha = checked["binary_sha256"]
                     verdict_sha = checked["verdict_sha256"]
@@ -980,23 +1032,22 @@ def evaluate_prove_run(
                     )
                     bin_root = resolve_bazel_bin_root(script_path, target)
                     logic_info = read_checked_logic_hashes(bin_root)
-                    logic_hashes_sha = logic_info["sha256"]
-                    test_script_sha = sha256_file(script_path)
+                    cand_test_script_sha = sha256_file(script_path)
                     paths = parse_rattle_test_script(script_path, target, bin_root)
                     test_list_info = parse_rattle_test_list(paths["test_list"], target)
-                    harness_info = check_proved_program_artifacts(
+                    cand_harness_info = check_proved_program_artifacts(
                         paths["harness"],
                         target,
                         expected_stamp=compiler_stamp,
-                        expected_logic_sha256=logic_hashes_sha,
+                        expected_logic_sha256=logic_info["sha256"],
                         logic_source=logic_info["source"],
                         crate_name=paths["harness"].name,
                     )
-                    io_harness_info = check_io_harness(
+                    cand_io_harness_info = check_io_harness(
                         paths["io_harness"],
                         target,
                         expected_stamp=compiler_stamp,
-                        expected_logic_sha256=logic_hashes_sha,
+                        expected_logic_sha256=logic_info["sha256"],
                         logic_source=logic_info["source"],
                     )
                     test_list_stem = paths["test_list"].name.removesuffix(".test-list")
@@ -1009,15 +1060,23 @@ def evaluate_prove_run(
                         tested_crate_name,
                         target,
                         expected_stamp=compiler_stamp,
-                        expected_logic_sha256=logic_hashes_sha,
+                        expected_logic_sha256=logic_info["sha256"],
                         logic_source=logic_info["source"],
                     )
-                    tested_crate_theorem_sha = sha256_file(linked_theorem_file)
-                    tested_crate_theorem = compact_theorem_summary(linked_theorem)
-                    tests_info = _check_bep_test_execution(bep_info, target, test_list_info)
-                    crate_name = tested_crate_name
+                    cand_linked_sha = sha256_file(linked_theorem_file)
+                    cand_linked_summary = compact_theorem_summary(linked_theorem)
+                    cand_tests_info = _check_bep_test_execution(bep_info, target, test_list_info)
                 except (RuntimeError, ValueError) as exc:
                     failure_reasons.append(str(exc))
+                else:
+                    logic_hashes_sha = logic_info["sha256"]
+                    test_script_sha = cand_test_script_sha
+                    harness_info = cand_harness_info
+                    io_harness_info = cand_io_harness_info
+                    tested_crate_theorem_sha = cand_linked_sha
+                    tested_crate_theorem = cand_linked_summary
+                    tests_info = cand_tests_info
+                    crate_name = tested_crate_name
 
     status = "passed" if not failure_reasons else "failed"
 
@@ -1142,6 +1201,8 @@ def main(argv: list[str] | None = None) -> int:
         compiler_stamp,
     ) = args
     rc = int(rc_str)
+    if report_path:
+        Path(report_path).unlink(missing_ok=True)
     report, output_lines = evaluate_prove_run(
         mode=mode,
         log_path=Path(log_path),
@@ -1163,7 +1224,15 @@ def main(argv: list[str] | None = None) -> int:
     if report_path:
         out = Path(report_path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        payload = json.dumps(report, indent=2, sort_keys=True) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=out.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, out)
+        except Exception:
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
     return 0 if report["status"] == "passed" else (rc if rc != 0 else 1)
 
 
