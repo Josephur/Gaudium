@@ -60,6 +60,66 @@ host_check=$(tools/rattle/native host-check)
 
 Both programs check heap ownership and reallocation across nested scopes, independent per-thread counts, PDF extraction and memory limits, and shutdown signals on Linux x86-64. Run the signal checks in their own process. The native build uses OpenRattle’s heap for allocation and for the meter’s private table. It compiles the media modules without the accelerator SDK. This is an unproved host test. It does not exercise panic recovery, device shutdown or firmware.
 
+## Host subprocess checks
+
+At the project root, set `RATTLE_HOME` as for the checkpoint tool and run the following on Linux x86-64.
+
+```sh
+process_check=$(tools/rattle/native process-check)
+"$process_check"
+```
+
+Run the same child socket, environment, two-pipe capture, error and reaping tests in
+`gaudium/` with `cargo test --locked -p gaudium-both --test process_contract`. Cargo uses
+the Rust process library. The native build checks the Linux ABI against the build host's
+headers and uses a small x86-64 assembly routine for launch. The tests run offline without
+opening a queue or a device.
+
+The native launcher requires Linux 5.4 or later. It uses `clone3` and falls back to `clone`
+when the kernel returns `EINVAL`, `ENOSYS` or `EPERM`. The fallback resets caught signal
+handlers before running the program. Both paths obtain the child PID and its process
+descriptor together. In addition to pipes and redirection copies the parent needs one free
+descriptor. The launch fails with `EMFILE` if that descriptor is unavailable. An executable
+lookup uses the child's `PATH`. A failed attempt releases its process descriptor. Redirecting
+a stream does not leave its owned source open at the original descriptor after exec unless
+the caller grants it with `inherit_fd`. The parent keeps its own descriptor flags.
+
+Signals and waits use the process descriptor so reuse of a numeric PID cannot redirect them.
+`Child::kill` sends SIGKILL and succeeds if the child is already reaped.
+`Child::terminate` sends SIGTERM regardless of the child's handlers and returns `ESRCH`
+after reaping. A wait returns `ECHILD` once another owner has reaped the child.
+The launching thread waits for a queue waiter to arm its parent-death signal and complete
+the exec handoff. The native fixtures exercise a full descriptor table, automatic reaping,
+closed streams, inherited signals, both launch paths and repeated failed lookups.
+
+A child inherits the launching thread's signal mask and starts with the default action for SIGPIPE.
+The native OpenRattle launcher also unblocks SIGTERM and restores its default action for a queue
+waiter. The Cargo launcher arms the waiter's parent-death signal and leaves its signal mask unchanged.
+
+Captured helper output is limited to 16 MiB per stream in the native backend. A read failure or overflow stops and reaps the child. Worker sockets and redirected files do not use these capture buffers. The host link and process operations are outside the proof scope.
+
+## Host transfer checks
+
+Run `cargo test --locked -p gaudium-card --test stream_contract` in `gaudium/` to check the Rust intrinsics. For the native OpenRattle build on Linux x86-64, run the following at the project root.
+
+```sh
+stream_check=$(tools/rattle/native stream-check)
+"$stream_check"
+```
+
+Both builds exercise the same copy routine on disjoint buffers around the 16 KiB cutoff, on all 4,096 source and destination alignments modulo 64, and on large transfers. The native build uses an assembly loop for whole lines. The guard bytes check for writes outside the destination. These are unproved host checks and do not measure DMA or device throughput.
+
+## Isolated video decoder checks
+
+Run `cargo test --locked -p gaudium-video --features test-support --test decoder_process` from `gaudium/`. To run the same checks with native OpenRattle, use the repository root.
+
+```sh
+decoder_check=$(tools/rattle/native decoder-check)
+"$decoder_check"
+```
+
+The decoder runs in a child with a fixed data limit plus its frame budget. OpenRattle counts its generic code tables against this limit at startup. The decoder check reserves 16 MiB for those tables and leaves the sandbox limits intact. It exercises valid and damaged video, cancellation, descriptor isolation and termination on excess memory use. The test-only child commands are confined to this contract. The native link is unproved.
+
 ## Rapid experiment commands
 
 See [Rapid](rapid.md) for examples, safety checks and results. Use `tools/rapid COMMAND --help` for details. `plan` is offline. Only `run` without `--prepare-only` requests a grant.
@@ -372,7 +432,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --load-threads <n>    Threads that read and convert the weights of a Direct model
                         while they are uploaded, 1 to 256 (default: the cores this
                         process may use less one, at most 32). Each takes up to 16 MiB of
-                        host memory. Sets GAUDIUM_LOAD_THREADS
+                        host memory. Overrides GAUDIUM_LOAD_THREADS for the command
+                        and its Direct load workers
   --busy-wait <us>      Opt-in (default: 0, off). The stream and event waits of a step
                         first poll the runtime's query call, which reads the counter
                         the driver maps into the process and never sleeps, for up to
@@ -1430,7 +1491,7 @@ Engine environment variables:
                         or full (see --request-reset under Generate options)
   GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:
                         weight bytes that are not in the page cache are read directly)
-  GAUDIUM_LOAD_THREADS  The same as --load-threads
+  GAUDIUM_LOAD_THREADS  Direct load thread count when --load-threads is absent
   GAUDIUM_RATTLE        Only in a build with the feature rattle (tools/rattle/cargo): the
                         language of the parts that exist in two. rattle (default), rust,
                         or both = run each call in both, compare the answers, use Rust's
@@ -3051,7 +3112,11 @@ or reads it to rewrite a file.
 | `GAUDIUM_TEST_CARDS` | `media::probe::tests::every_open_card_answers_for_itself` (`--ignored`, opens the cards) | The compute nodes of the cards to open, separated by commas (`/dev/accel/accel2,/dev/accel/accel5`): each one's own control node must answer for it, and with several open a question that names none must be refused. Only inside a job that holds these cards. |
 | `GAUDIUM_TEST_TABLE_DIR` | `engine::qwen4_ple::tests::a_card_that_reads_the_one_table` (`--ignored`) | Folder of the small checkpoint whose lookup table is read. Set by the test that starts this one as a process of its own |
 | `GAUDIUM_TEST_PANIC_SERVER` | the tests in `src/server/panic_tests.rs` (feature `rattle-trial`) | Set by the tests themselves for the processes they start: the case, its limits and its folder. |
+| `GAUDIUM_TEST_DIRECT_PREFIX_CLOSE_CASE` | `engine::direct_prefix::tests::direct_prefix_card_open_guard_child` (feature `rattle`) | Set by the test `direct_prefix_executes_openrattle_before_card_open_and_falls_back_after` for the processes it starts: which implementation plans the transfers (`rattle`, `both` or `rust`). |
 | `GAUDIUM_TEST_UP_TO_THE_GRANT` | the tests `a_load_reads_every_header_ahead_of_the_grant` | Set by the test itself for the process it starts: the folder with the damaged weight files. |
+| `GAUDIUM_CALIBRATION_PROGRESS_TEST` | `cli::commands::tests::fp8_calibration_progress_survives_broken_stderr` | Set by the test for its subprocesses to select a working or broken stderr stream. |
+| `GAUDIUM_FIRST_SCALES_BROKEN_STDERR_TEST` | `engine::first_scales::tests::calibration_diagnostics_are_best_effort_when_stderr_breaks` | Set by the test for its subprocess with broken stderr. |
+| `GAUDIUM_FIRST_SCALES_OUTPUT_TEST` | `engine::first_scales::tests::a_measured_table_gets_its_name_only_after_a_run_that_ended_well` | Set by the test for the processes that stand for a calibration: how each ends, and the table's place. |
 | `GAUDIUM_VISION_REF_DIR` | `vision::tests::reference_prompt_records_match_bit_for_bit` (`--ignored`) | A directory of reference prompt records (token ids, image grids, positions, patch rows) that the prompt layout and the image preprocessing must reproduce. |
 | `GAUDIUM_GGUF_REF_DIR` | `gguf::tests::reference_gguf_files_open_and_decode` (`--ignored`) | A directory of published GGUF files (and its `dspark/` subdirectory): every file must open, the Inkling 2 Mini model must have its 744 tensors with architecture `inkling2_loop` and NVFP4 weights, every NVFP4 tensor its per-expert `.scale`, and one row of every type must decode to finite numbers. |
 | `GAUDIUM_INKLING2_GGUF` | `engine::inkling2::gguf_source::tests::gguf_and_checkpoint_pack_the_same_device_tensors`, `tokenizer::gguf::tests::inkling2_gguf_tokenizer_matches_the_checkpoint`, `server::chat::tests::inkling2_gguf_renders_like_the_checkpoint`, `engine::inkling2::vision::gguf_tower::tests::projector_and_checkpoint_pack_the_same_tower` (`--ignored`, with `GAUDIUM_INKLING2_DIR`) | A GGUF file of the same Inkling 2 model as the checkpoint directory `GAUDIUM_INKLING2_DIR`: both must pack byte-identical device tensors, the tokenizer built from the file's metadata must equal the one of `tokenizer.json` (every token, every merge, the fixture cases), and the file's chat template must render the Jinja2 fixture contexts and a set of chat requests to the same prompts and ids as the checkpoint's. The projector file beside it must give the checkpoint's tower geometry, image spec and every tower device tensor byte for byte. |
@@ -3080,7 +3145,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_NEMO_REF_DIR` | `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference` (`--ignored`, needs the card) | Directory holding 32-bit processor reference vision dumps (`vision/<name>_emb.npy`) for the checkpoint named by `GAUDIUM_NEMO_MODEL`. |
 | `GAUDIUM_NEMO_INPUTS_DIR` | `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference` (`--ignored`, needs the card) | Directory holding input `.npy` (CHW f32) and `.png` pictures corresponding to the dumps under `GAUDIUM_NEMO_REF_DIR`. |
 | `GAUDIUM_NEMO_MAX_PATCHES` | `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference` (`--ignored`, needs the card) | Optional patch-count override for the NemoChonk Direct vision card test (`0` or unset defaults to `(max_image_size / patch_size)^2`, 12,100 patches). |
-| `GAUDIUM_DIRECT_PLANNER` | `tests/direct_planner.rs` (`the_native_planner_answers_as_rust_does`, `--ignored`) | A program that speaks the words of the [Direct planner](direct-planner.md): the test gives it its requests within 384 MiB of address space and takes no answer but the one this build gives. `tools/rattle/planner check` builds the program from the engine's planner files with OpenRattle and runs the test. |
+| `GAUDIUM_DIRECT_PLANNER` | `tests/direct_planner.rs` (`the_native_planner_answers_as_rust_does`, `--ignored`) | A program that speaks the words of the [Direct planner](direct-planner.md): the test gives it its requests within 384 MiB of address space and takes no answer but the one this build gives. `tools/rattle/planner check` builds the program from the engine's planner files with OpenRattle and runs the test. The [Rapid client](rapid.md) also accepts this path for offline custom order validation. |
 | `GAUDIUM_UPDATE_KERNEL_SOURCES` | `tests/direct_kernel_sources.rs` | `1` = record the current sources of the pinned Direct kernels in `kernels/tpc/direct_sources.txt`. It takes the rebuilt kernel directory and refuses objects without a pin. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 

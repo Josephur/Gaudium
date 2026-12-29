@@ -1,5 +1,6 @@
 use super::*;
 use crate::engine::direct_host::{LaneRows, Port, PortCopier, SavedRows};
+use crate::{engine::{direct_owner::LaneViews, direct_steer::LaneSteerState}, live_report::LiveReporter};
 use g2cf_exec::arena::Arena;
 
 /// Rows of a tile and of a cache chunk of the host model.
@@ -85,7 +86,9 @@ fn long_tiles_are_halved_only_while_a_lane_writes() {
 /// read of a row that was never written, or that a parked step overwrote, is caught. A
 /// lane's pick hashes the rows it reads, so it depends on its own cache only.
 struct MockCard {
-    telemetry: Option<(crate::engine::direct_owner::LaneViews, crate::live_report::LiveReporter)>,
+    steer: LaneSteerState,
+    views: LaneViews,
+    live: LiveReporter,
     lanes: usize,
     max_ctx: usize,
     tiles: bool,
@@ -192,6 +195,17 @@ const PARKED: u32 = 0xDEAD_0000;
 const PAD: u32 = 0xFFFF_0000;
 
 impl MockCard {
+    fn start_fixed(&mut self, lane: usize, dose: f32, mark: Option<ImageId>) {
+        self.steer.set_started(lane, dose, mark);
+    }
+    fn live_dose(&mut self, lanes: &mut LaneLoop, lane: usize, dose: f32) -> bool {
+        let changed = self.steer.note_live_dose(lane, dose);
+        if changed {
+            lanes.steer_taint(lane);
+        }
+        changed
+    }
+
     /// The scores behind the first `rows` rows of lane `lane`, padded. Of the varied ones every fourth
     /// row has more equal largest scores in one place than a list holds.
     fn row_of(&self, lane: usize, rows: usize) -> Vec<u16> {
@@ -231,7 +245,9 @@ impl MockCard {
 
     fn new(lanes: usize, max_ctx: usize, tiles: bool) -> Self {
         Self {
-            telemetry: None,
+            steer: LaneSteerState::new(lanes),
+            views: LaneViews::new(lanes as u32),
+            live: LiveReporter::disabled(),
             lanes,
             max_ctx,
             tiles,
@@ -372,6 +388,7 @@ impl LaneEngine for MockCard {
         len - usize::from(!self.whole)
     }
     fn lane_starts(&mut self, lane: usize, request: &mut ServerLane) -> Result<()> {
+        assert!(self.uncut[lane].is_empty(), "previous request still owns image rows");
         let mut images: Vec<(usize, usize)> = Vec::new();
         for (row, token) in request.prompt.iter().enumerate().filter(|x| *x.1 >= IMAGE) {
             match images.last_mut() {
@@ -390,7 +407,7 @@ impl LaneEngine for MockCard {
         &self.uncut[lane]
     }
     fn marks(&self, lane: usize) -> Vec<ImageId> {
-        self.uncut[lane].iter().map(|&(start, len)| ImageId { start: start as u64, len: len as u64, rows: 1, cols: 1, pixels: [0; 2] }).collect()
+        self.uncut[lane].iter().map(|&(start, len)| ImageId { start: start as u64, len: len as u64, rows: 1, cols: 1, pixels: [0; 2] }).chain(self.steer.mark(lane)).collect()
     }
     fn prepare_rows(&mut self, lane: usize, from: usize) -> Result<bool> {
         let Some(i) = self.images[lane].iter().position(|&row| row < from + TILE) else { return Ok(false) };
@@ -664,27 +681,23 @@ impl LaneEngine for MockCard {
     fn verified_list(&mut self, lane: usize, row: usize) -> Result<Option<Vec<u8>>> {
         Ok(self.lists.then(|| crate::engine::direct_row_list::list_of(&self.row_of(lane, self.readers.rows[lane].len() + row + 1))))
     }
-    fn lane_admitted(&mut self, lane: usize, prompt_len: usize) {
-        if let Some((views, live)) = &mut self.telemetry { views.admit(live, lane, prompt_len); }
-    }
-    fn lane_drafted(&mut self, drafts: usize) {
-        if let Some((views, _)) = &mut self.telemetry { views.drafted(drafts); }
-    }
-    fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: std::time::Duration) {
-        if let Some((views, live)) = &mut self.telemetry { views.advanced(live, lane, pos, elapsed); }
+    fn progress(&mut self) -> LaneProgress<'_> {
+        (&mut self.views, &self.live)
     }
     fn tile_time(&self, _measured: Duration) -> Duration {
         self.pace
     }
     fn lane_retired(&mut self, lane: usize) {
-        if let Some((views, live)) = &mut self.telemetry { views.retire(live, lane); }
+        self.steer.retire_lane(lane, || Ok(()));
+        self.uncut[lane].clear();
     }
-    fn lanes_stepped(&mut self) {
+    fn release_step(&mut self) {
         self.unread = false;
-        if let Some((views, live)) = &mut self.telemetry { views.completed(live); }
     }
     fn lanes_cleared(&mut self) {
-        if let Some((views, live)) = &mut self.telemetry { views.clear(live); }
+        self.views.clear(&self.live);
+        self.steer.reset_all(|_| Ok(()));
+        self.uncut.iter_mut().for_each(Vec::clear);
     }
     fn spoiled(&mut self) -> Vec<usize> {
         std::mem::take(&mut self.spoiled)
@@ -829,14 +842,102 @@ fn admit(lane: usize, len: usize, salt: u32, max_new: u64) -> BatchLaneAdmit {
 }
 
 #[test]
+fn lane_progress_trace_through_reuse_and_failed_verification() {
+    use crate::live_report::LaunchKind::{First, Prefill, Step};
+    use std::sync::{Arc, Mutex};
+
+    let root = std::env::temp_dir().join(format!("gaudium_lane_trace_{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let live = LiveReporter::in_dir(&root, "engine", "test", "engine", false);
+    let path = live.path().unwrap().to_owned();
+    let profile = live.profile_handle();
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::clone(&trace);
+    profile.set_launch_sink(Some(Box::new(move |e| {
+        events.lock().unwrap().push((e.kind, e.prefill_pos, e.gen_tokens,
+            [e.launch_emitted, e.launch_drafted, e.launch_accepted]));
+    })));
+
+    let mut card = MockCard { whole: true, drafts: 3, kept: 2, keeps: true, live, ..MockCard::new(2, 4096, true) };
+    let mut lanes = LaneLoop::new(&card);
+    let mut long = admit(0, TILE + 6, 1, 100);
+    long.params.cache_prompt = true;
+    let mut short = admit(1, 3, 2, 100);
+    short.prompt[0] = IMAGE as i32;
+    card.start_fixed(0, 0.5, None);
+    card.start_fixed(1, 1.5, None);
+    let mut admits = vec![long, short];
+    // The short prompt starts decoding while the other lane reads a full tile and six rows.
+    for (read, first) in [
+        (Some((1, [3, 0])), [false, true]),
+        (None, [false, true]),
+        (Some((0, [512, 0])), [false, true]),
+        (None, [false, true]),
+        (Some((0, [518, 0])), [true, true]),
+        (None, [true, true]),
+    ] {
+        let r = lanes.step(&mut card, std::mem::take(&mut admits), &[], Default::default()).unwrap();
+        assert_eq!(r.read, read);
+        assert_eq!(card.readers.first, first);
+        assert!(r.dones.is_empty() && r.refused.is_empty());
+    }
+    assert_eq!(card.uncut[1], [(0, 1)]);
+    assert_eq!(card.readers.rows[0].len(), 521);
+    let r = lanes.step(&mut card, vec![admit(1, 2, 3, 100)], &[1], Default::default()).unwrap();
+    assert_eq!(r.dones.len(), 1);
+    assert!(r.dones[0].0 == 1 && r.dones[0].1.stopped_by_cancel);
+    assert_eq!(r.dones[0].1.generated_tokens.len(), 9);
+    assert_eq!(r.read, Some((1, [2, 0])));
+    assert_eq!(card.steer.active_doses(), &[0.5, 0.0]);
+    assert!(card.uncut[1].is_empty());
+    assert_eq!(card.readers.rows[0].len(), 521);
+    assert_eq!(card.readers.rows[1].len(), 2);
+
+    // Lane 0 has already advanced when the other lane fails. As in the Qwen4 worker,
+    // close the live request with the error before the worker clears its lanes.
+    card.broken[1] = Some(3);
+    let failure = lanes.step(&mut card, vec![], &[], Default::default()).err().unwrap();
+    assert!(crate::engine::direct_close::tells_broken_scores(&failure.to_string()));
+    assert!(card.unread, "a failed step must not run the success hook");
+    let (views, live) = card.progress();
+    views.ended(live, "error");
+    lanes.clear(&mut card);
+    assert_eq!(card.steer.active_doses(), &[0.0, 0.0]);
+    assert_eq!(card.readers.reading, [false, false]);
+    let record = crate::json::parse_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(record.get("requests_running").and_then(|v| v.as_u64()), Some(0));
+    assert_eq!(record.get("outcome").and_then(|v| v.as_str()), Some("error"));
+    let summary = profile.request_summary().unwrap();
+    assert_eq!((summary.gen_tokens, summary.launches, summary.drafted, summary.accepted), (18, 4, 18, 10));
+    // Original launch feed: prompt progress, total tokens, and this launch's emitted,
+    // proposed and accepted counts. Only the first lane starts the decode clock.
+    assert_eq!(*trace.lock().unwrap(), [
+        (Prefill, 0, 0, [0; 3]),
+        (Prefill, 0, 0, [0; 3]),
+        (Prefill, 3, 0, [0; 3]),
+        (First, 3, 1, [0; 3]),
+        (Step, 3, 4, [3, 3, 2]),
+        (Prefill, 515, 4, [0; 3]),
+        (Step, 515, 8, [4, 3, 3]),
+        (Prefill, 521, 8, [0; 3]),
+        (Step, 521, 13, [4, 6, 2]),
+        (Prefill, 0, 13, [0; 3]),
+        (Prefill, 2, 13, [0; 3]),
+        (Prefill, 2, 14, [0; 3]),
+        (Step, 2, 18, [4, 6, 3]),
+    ]);
+    drop(card);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn concurrent_client_cancellation_and_slot_reuse_reach_the_live_record() {
-    use crate::{engine::direct_owner::LaneViews, live_report::LiveReporter};
     let root = std::env::temp_dir().join(format!("gaudium_lane_loop_{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let live = LiveReporter::in_dir(&root, "engine", "test", "engine", false);
     let path = live.path().unwrap().to_owned();
     let mut card = MockCard::new(8, 4096, true);
-    card.telemetry = Some((LaneViews::new(8), live));
+    card.live = live;
     let mut lanes = LaneLoop::new(&card);
     let mut step = |start: &[usize], cancel: &[usize], expected: u64| {
         let admits = start.iter().map(|&i| admit(i, 1, i as u32 + 1, 200)).collect();
@@ -3397,61 +3498,6 @@ fn steer_taint_drops_only_the_tainted_lane_across_prefill_cancel_and_decode() {
 ///    or host RAM, while identical marks reuse cleanly.
 #[test]
 fn drafting_lanes_never_publish_or_reuse_mixed_or_mismatched_dose_states() {
-    use crate::engine::direct_steer::LaneSteerState;
-
-    struct DoseDraftCard {
-        inner: MockCard,
-        steer: LaneSteerState,
-    }
-    impl DoseDraftCard {
-        fn start_fixed(&mut self, lane: usize, dose: f32, mark: Option<ImageId>) {
-            self.steer.set_started(lane, dose, mark);
-        }
-        fn live_dose(&mut self, lanes: &mut LaneLoop, lane: usize, dose: f32) -> bool {
-            let changed = self.steer.note_live_dose(lane, dose);
-            if changed {
-                lanes.steer_taint(lane);
-            }
-            changed
-        }
-    }
-    impl LaneEngine for DoseDraftCard {
-        fn lanes(&self) -> usize { self.inner.lanes() }
-        fn max_ctx(&self) -> usize { self.inner.max_ctx() }
-        fn eos_ids(&self) -> &[u32] { self.inner.eos_ids() }
-        fn method(&self) -> &'static str { self.inner.method() }
-        fn drafts(&self) -> bool { self.inner.drafts() }
-        fn verify(&mut self, asks: &[Ask<'_>], parked: &[u32]) -> Result<Vec<Verified>> { self.inner.verify(asks, parked) }
-        fn verified_row(&mut self, lane: usize, row: usize) -> Result<Vec<u8>> { self.inner.verified_row(lane, row) }
-        fn verify_done(&mut self, lane: usize, picked: &[i32], left: usize, params: &GenParams) -> Result<()> { self.inner.verify_done(lane, picked, left, params) }
-        fn round_done(&mut self) -> Result<()> { self.inner.round_done() }
-        fn tile_rows(&self) -> Option<usize> { self.inner.tile_rows() }
-        fn tiled_rows(&self, len: usize) -> usize { self.inner.tiled_rows(len) }
-        fn kept(&self) -> Option<Kept> { self.inner.kept() }
-        fn shelves(&self) -> Shelves { self.inner.shelves() }
-        fn park(&mut self, lane: usize, shelf: usize, rows: usize, state: Option<[usize; 2]>) -> Result<()> { self.inner.park(lane, shelf, rows, state) }
-        fn copies(&mut self, work: Copies) -> Result<()> { self.inner.copies(work) }
-        fn marks(&self, lane: usize) -> Vec<ImageId> { self.steer.mark(lane).into_iter().collect() }
-        fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, stride: Stride, keep: Option<usize>) -> Result<usize> { self.inner.prompt_tile(lane, prompt, base, stride, keep) }
-        fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()> { self.inner.prompt_done(lane, rows) }
-        fn prompt_dropped(&mut self, lane: usize) { self.inner.prompt_dropped(lane); }
-        fn prompt_stopped(&mut self, lane: usize) -> Result<bool> { self.inner.prompt_stopped(lane) }
-        fn keep(&mut self, slot: usize) -> Result<()> { self.inner.keep(slot) }
-        fn resume(&mut self, lane: usize, from: usize, rows: usize, slot: usize) -> Result<()> { self.inner.resume(lane, from, rows, slot) }
-        fn step_parked(&mut self, tok_ids: &[u32], cursors: &[i32], parked: &[u32], need_logits: bool) -> Result<()> { self.inner.step_parked(tok_ids, cursors, parked, need_logits) }
-        fn argmax_batch(&mut self) -> Result<Vec<u32>> { self.inner.argmax_batch() }
-        fn logit_rows(&mut self) -> Result<Vec<u8>> { self.inner.logit_rows() }
-        fn vocab(&self) -> [usize; 2] { self.inner.vocab() }
-        fn lane_admitted(&mut self, lane: usize, prompt_len: usize) { self.inner.lane_admitted(lane, prompt_len); }
-        fn lane_drafted(&mut self, drafts: usize) { self.inner.lane_drafted(drafts); }
-        fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) { self.inner.lane_advanced(lane, pos, elapsed); }
-        fn lanes_stepped(&mut self) { self.inner.lanes_stepped(); }
-        fn lanes_cleared(&mut self) { self.steer.reset_all(|_| Ok(())); self.inner.lanes_cleared(); }
-        fn lane_starts(&mut self, lane: usize, request: &mut ServerLane) -> Result<()> { self.inner.lane_starts(lane, request) }
-        fn lane_retired(&mut self, lane: usize) { self.steer.retire_lane(lane, || Ok(())); self.inner.lane_retired(lane); }
-        fn tell(&mut self, event: LaneEvent<'_>) { self.inner.tell(event); }
-    }
-
     let ids = |len, salt| prompt_of(len, salt).into_iter().map(|t| t as i32).collect::<Vec<i32>>();
     let long_a = ids(10_000, 11);
     let long_b = ids(8_000, 22);
@@ -3459,12 +3505,11 @@ fn drafting_lanes_never_publish_or_reuse_mixed_or_mismatched_dose_states() {
     let dose_m2 = ImageId { start: 0, len: 1, rows: 1, cols: 1, pixels: [0x20, 2] };
 
     // 3 drafting lanes (whole=true, like Qwen4 Direct multi-lane) with kept state slots, 1 shelf, and host RAM.
-    let mut inner = MockCard { kept: 3, apart: 2, whole: true, drafts: 3, shelves: (1, 16_384), ..MockCard::new(3, 40_960, true) };
-    let hosts = inner.hosts(64 << 20);
-    let mut card = DoseDraftCard { inner, steer: LaneSteerState::new(3) };
+    let mut card = MockCard { kept: 3, apart: 2, whole: true, drafts: 3, shelves: (1, 16_384), ..MockCard::new(3, 40_960, true) };
+    let hosts = card.hosts(64 << 20);
     let mut lanes = LaneLoop::new(&card).with_host(hosts);
 
-    let finish_any = |lanes: &mut LaneLoop, card: &mut DoseDraftCard, lane: usize| -> crate::engine::GenReport {
+    let finish_any = |lanes: &mut LaneLoop, card: &mut MockCard, lane: usize| -> crate::engine::GenReport {
         for _ in 0..4000 {
             let r = lanes.step(card, vec![], &[], Default::default()).unwrap();
             if let Some((_, rep)) = r.dones.into_iter().find(|(l, _)| *l == lane) {
@@ -3484,7 +3529,7 @@ fn drafting_lanes_never_publish_or_reuse_mixed_or_mismatched_dose_states() {
     // Neither lane 0 nor lane 2 (nor host/shelves) may reuse any row of that mixed-dose prompt.
     card.start_fixed(0, 0.0, None);
     lanes.step(&mut card, vec![ask(0, &long_a, 4, true)], &[], Default::default()).unwrap();
-    while card.inner.tiles_of[0] < 4 {
+    while card.tiles_of[0] < 4 {
         lanes.step(&mut card, vec![], &[], Default::default()).unwrap();
     }
     // Flip away to 3.5 via note_live_dose (taints lane 0 and clears its mark), then flip back to 0.
@@ -3707,9 +3752,7 @@ fn failed_lane_retire_aborts_cancel_loop_before_other_lanes_submit_device_work()
         fn argmax_batch(&mut self) -> Result<Vec<u32>> { self.inner.argmax_batch() }
         fn logit_rows(&mut self) -> Result<Vec<u8>> { self.inner.logit_rows() }
         fn tell(&mut self, event: LaneEvent<'_>) { self.inner.tell(event); }
-        fn lane_admitted(&mut self, lane: usize, prompt_len: usize) { self.inner.lane_admitted(lane, prompt_len); }
-        fn lane_drafted(&mut self, drafts: usize) { self.inner.lane_drafted(drafts); }
-        fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) { self.inner.lane_advanced(lane, pos, elapsed); }
+        fn progress(&mut self) -> LaneProgress<'_> { self.inner.progress() }
         fn lane_retired(&mut self, lane: usize) {
             self.inner.lane_retired(lane);
             if lane == self.fault_lane {
@@ -3722,7 +3765,7 @@ fn failed_lane_retire_aborts_cancel_loop_before_other_lanes_submit_device_work()
             }
             Ok(())
         }
-        fn lanes_stepped(&mut self) { self.inner.lanes_stepped(); }
+        fn release_step(&mut self) { self.inner.release_step(); }
         fn lanes_cleared(&mut self) { self.inner.lanes_cleared(); }
     }
     let ids = |len, salt| prompt_of(len, salt).into_iter().map(|t| t as i32).collect::<Vec<i32>>();
@@ -3805,10 +3848,8 @@ fn auto_steer_armed_restarts_prefill_while_sibling_decodes() {
         }
         fn argmax_batch(&mut self) -> Result<Vec<u32>> { self.inner.argmax_batch() }
         fn logit_rows(&mut self) -> Result<Vec<u8>> { self.inner.logit_rows() }
-        fn lane_admitted(&mut self, lane: usize, prompt_len: usize) { self.inner.lane_admitted(lane, prompt_len); }
+        fn progress(&mut self) -> LaneProgress<'_> { self.inner.progress() }
         fn lane_starts(&mut self, lane: usize, request: &mut ServerLane) -> Result<()> { self.inner.lane_starts(lane, request) }
-        fn lane_drafted(&mut self, drafts: usize) { self.inner.lane_drafted(drafts); }
-        fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) { self.inner.lane_advanced(lane, pos, elapsed); }
         fn lane_retired(&mut self, lane: usize) {
             self.probe[lane] = None;
             self.armed_mark[lane] = None;
@@ -3826,7 +3867,7 @@ fn auto_steer_armed_restarts_prefill_while_sibling_decodes() {
             Ok(will_arm)
         }
         fn tell(&mut self, event: LaneEvent<'_>) { self.inner.tell(event); }
-        fn lanes_stepped(&mut self) { self.inner.lanes_stepped(); }
+        fn release_step(&mut self) { self.inner.release_step(); }
         fn lanes_cleared(&mut self) { self.inner.lanes_cleared(); }
     }
 
@@ -3963,10 +4004,8 @@ fn auto_steer_with_lane_taps_isolates_events_and_verdicts() {
         }
         fn argmax_batch(&mut self) -> Result<Vec<u32>> { self.inner.argmax_batch() }
         fn logit_rows(&mut self) -> Result<Vec<u8>> { self.inner.logit_rows() }
-        fn lane_admitted(&mut self, lane: usize, prompt_len: usize) { self.inner.lane_admitted(lane, prompt_len); }
+        fn progress(&mut self) -> LaneProgress<'_> { self.inner.progress() }
         fn lane_starts(&mut self, lane: usize, request: &mut ServerLane) -> Result<()> { self.inner.lane_starts(lane, request) }
-        fn lane_drafted(&mut self, drafts: usize) { self.inner.lane_drafted(drafts); }
-        fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) { self.inner.lane_advanced(lane, pos, elapsed); }
         fn lane_retired(&mut self, lane: usize) {
             self.probe[lane] = None;
             self.armed_mark[lane] = None;
@@ -4001,7 +4040,7 @@ fn auto_steer_with_lane_taps_isolates_events_and_verdicts() {
             }
             self.inner.tell(event);
         }
-        fn lanes_stepped(&mut self) { self.inner.lanes_stepped(); }
+        fn release_step(&mut self) { self.inner.release_step(); }
         fn lanes_cleared(&mut self) { self.inner.lanes_cleared(); }
     }
 
@@ -4051,4 +4090,46 @@ fn auto_steer_with_lane_taps_isolates_events_and_verdicts() {
         }
         assert_eq!(card.wrote_reply, [2, 2], "both lanes report exact reply rows (max_new - 1, tiled_all={tiled_all})");
     }
+}
+
+#[test]
+fn staging_reuses_pitched_transfer_plan_and_keeps_muse_linear_fallback() {
+    use g2cf_exec::arena::CACHE_LINE;
+
+    const MIB: u64 = 1 << 20;
+    let mut hbm = Arena::hbm(0x1001_6001_0000_0000, 16 << 30).unwrap();
+    let slab = hbm.persistent(6 << 30, CACHE_LINE).unwrap();
+    let own = hbm.persistent(6 << 30, CACHE_LINE).unwrap();
+    let outside = hbm.persistent(4 * MIB, CACHE_LINE).unwrap();
+
+    // 8 evenly spaced pairs with asymmetric pitches (side 0 pitch 4 MiB, side 1 pitch 2 MiB) -> 1 pitched transfer.
+    let pairs: Vec<(Span, Span)> = (0..8u64)
+        .map(|i| (slab.subspan(i * (4 * MIB), MIB).unwrap(), own.subspan(i * (2 * MIB), MIB).unwrap()))
+        .collect();
+    let pitched = StagePairs {
+        save: vec![pairs.clone()],
+        load: vec![pairs.clone()],
+        chunks: vec![pairs.clone(), pairs.clone()],
+        spared: pairs.clone(),
+        within: Some([slab, own]),
+    };
+    assert_eq!(copy_pages(&pairs, Some([slab, own])).unwrap(), 1);
+    assert_eq!(pitched.pages().unwrap(), 1 + 1 + 2 * (2 + 1));
+
+    // Separate linear fallback (`within: None`, used by Muse Glimmer) keeps one linear copy per pair.
+    let linear = StagePairs { within: None, ..pitched };
+    assert_eq!(copy_pages(&pairs, None).unwrap(), 8);
+    assert_eq!(linear.pages().unwrap(), 8 + 8 + 2 * (16 + 8));
+
+    // Out-of-range move inside a pitched staging list is rejected as a hard failure.
+    let mut bad = pairs.clone();
+    bad.push((outside.subspan(0, MIB).unwrap(), own.subspan(16 * MIB, MIB).unwrap()));
+    assert!(copy_pages(&bad, Some([slab, own])).is_err());
+
+    // Legal move beyond the strict 4 GiB extent splits cleanly rather than failing.
+    let wide = vec![
+        (slab.subspan(0, CACHE_LINE).unwrap(), own.subspan(0, CACHE_LINE).unwrap()),
+        (slab.subspan((1u64 << 32) - CACHE_LINE, CACHE_LINE).unwrap(), own.subspan(CACHE_LINE, CACHE_LINE).unwrap()),
+    ];
+    assert_eq!(copy_pages(&wide, Some([slab, own])).unwrap(), 2);
 }

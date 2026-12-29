@@ -47,24 +47,25 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # What a commit publishes (AGENTS.md section 9): secrets, private addresses and paths, large files, build output.
-  hygiene:
-    name: Repository hygiene
+  # Two short checks in one job, because a hosted job can wait an hour for a runner to do seconds of work.
+  # Each is a step of its own, and a failure of one does not keep the others from running.
+  quick:
+    name: Repository hygiene and terminal harness
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - name: The checks catch what they should
+        id: checkout
+      # What a commit publishes (AGENTS.md section 7): secrets, private addresses and paths, large files, build output.
+      - name: "Repository hygiene: the checks catch what they should"
+        timeout-minutes: 5
         run: tools/hygiene.sh --self-test
-      - name: Tracked files
+      - name: "Repository hygiene: tracked files"
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 5
         run: tools/hygiene.sh
-
-  terminal:
-    name: Terminal harness
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install and test the terminal client
+      - name: "Terminal harness: install and test the terminal client"
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         run: |
           python3 -m venv "$RUNNER_TEMP/gaudium-chat"
           "$RUNNER_TEMP/gaudium-chat/bin/pip" install ./cli
@@ -212,7 +213,7 @@ jobs:
       - name: Tool tests (the bench harness against a fake server and a fake engine)
         run: python3 -m unittest discover -s tools/bench -p 'test_*.py' -v
 
-      - name: Rapid client tests (no card)
+      - name: Rapid client and workflow tests (no card)
         run: python3 -B -m unittest discover -s tools/tests -p 'test_*.py' -v
 
       # the gate itself runs on the card, by hand (docs/gate.md); here only its tests against a fake engine
@@ -335,22 +336,21 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # Takes the archive back out of the artifact store, as the release job does, and checks it:
-  # run on every build so that the hand-over to the release is tested before a tag exists.
-  verify:
-    name: Verify the packaged archive
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
+      # Take the archive back out of the artifact store, as the release job does, and check it there: on every build,
+      # so that the hand-over to the release is tested before a tag exists. In this job, because one of its own waits
+      # for another runner. The directory is new and outside the checkout, and nothing below reads the checkout.
+      - name: An empty directory for the downloaded archive
+        run: mkdir "$RUNNER_TEMP/verify"
       - uses: actions/download-artifact@v8
         with:
-          name: ${{ needs.build.outputs.artifact }}
-          path: dist
+          name: ${{ steps.version.outputs.artifact }}
+          path: ${{ runner.temp }}/verify
       - name: Checksum, contents, and the binary runs
-        working-directory: dist
-        run: |
-          name="${{ needs.build.outputs.artifact }}"
+        working-directory: ${{ runner.temp }}/verify
+        env:
+          ARTIFACT: ${{ steps.version.outputs.artifact }}
+        run: &verify-archive |
+          name="$ARTIFACT"
           sha256sum -c "$name.tar.gz.sha256"
           for f in *.deb *.rpm *.pkg.tar.zst; do sha256sum -c "$f.sha256"; done
           if tar -tzf "$name.tar.gz" | grep -iE '\.(o|elf|so|a|bc|recipe|habana_recipe)$|\.so\.|libsynapse|libtpc_kernels|tpc-clang'; then
@@ -363,6 +363,36 @@ jobs:
           "$name/bin/gaudium" --version
           "$name/bin/gaudium"
           cat RELEASE_NOTES.md
+      # This runner has the SDK installed. Restrict the engine's direct dependencies to glibc and libgcc.
+      - name: The binary needs no library that this job installed
+        working-directory: ${{ runner.temp }}/verify
+        env:
+          ARTIFACT: ${{ steps.version.outputs.artifact }}
+        run: |
+          needed=$(readelf -d "$ARTIFACT/bin/gaudium" | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')
+          test -n "$needed"
+          if grep -vxE 'libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux-x86-64\.so\.2' <<< "$needed"; then
+            echo "::error::the engine needs a library that a plain system may not have"
+            exit 1
+          fi
+
+  # A release is checked once more on a machine that built nothing and has no checkout: the same script (YAML alias).
+  verify:
+    name: Verify the release archive on a fresh runner
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: dist
+      - name: Checksum, contents, and the binary runs
+        working-directory: dist
+        env:
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+        run: *verify-archive
 
   release:
     name: Publish the GitHub Release

@@ -261,7 +261,6 @@ pub(super) fn run_fp8_calibrate_with(
     if check.is_some() && out.is_some() {
         return Err("--check measures a table and writes none: leave --out away".into());
     }
-    turn.begin()?;
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
@@ -269,6 +268,9 @@ pub(super) fn run_fp8_calibrate_with(
     let selected = direct.single(|| detected.clone())?;
     if !selected.target.measures_scales() {
         return Err(format!("{} has no FP8 activation scale collector", selected.target.engine.label()));
+    }
+    if let Ok(actual) = &detected {
+        selected.check(*actual)?;
     }
     // Direct Muse Glimmer has a place of its own to look when no directory is named.
     let kernels_dir = match (kernels_dir, selected.target.engine) {
@@ -299,7 +301,9 @@ pub(super) fn run_fp8_calibrate_with(
         return Err("the --check table has no scales".into());
     }
 
-    selected.check(detected?)?;
+    detected?;
+    // The selector, the checkpoint and the table agree: only now the global options take effect.
+    turn.begin()?;
     // (without texts of the caller: our own)
     let own = if id_files.is_empty() && text_files.is_empty() { gaudium::engine::first_scales::texts() } else { vec![] };
     let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files, own)?;
@@ -328,11 +332,7 @@ pub(super) fn run_fp8_calibrate_with(
                 return Err("cancelled before every prompt was measured: no table written".into());
             }
             rows += ids.len();
-            eprintln!(
-                "[calibrate] {name}: {} prompt tokens, prefill {:.1} ms",
-                ids.len(),
-                report.ttft_ms
-            );
+            report_fp8_calibration_progress(name, ids.len(), report.ttft_ms);
         }
         let measured = engine
             .measured()
@@ -907,9 +907,9 @@ pub(super) fn run_embed_with(
     if precision == WeightPrecision::Lbf16 {
         return Err("--precision lbf16 is currently only wired for Direct Muse Glimmer (not embeddings)".into());
     }
-    let task = turn.explicit_task();
+    let (task, live) = (turn.explicit_task(), !mock_engine);
     if !task {
-        turn.begin()?;
+        turn.begin_as(live)?;
     }
 
     if texts.is_empty() {
@@ -937,7 +937,7 @@ pub(super) fn run_embed_with(
         Some(selected)
     };
     if task {
-        turn.begin()?;
+        turn.begin_as(live)?;
     }
     let tok = text.tokenizer_for(&spec)?;
     let mut cfg = Qwen3Config::new(model_dir.clone(), kernels_dir);
@@ -1054,4 +1054,47 @@ pub(super) fn run_core_self_check() {
         advertised_served_ctx(262_144),
         budget.remaining()
     );
+}
+
+fn report_fp8_calibration_progress(name: &str, prompt_tokens: usize, ttft_ms: f64) {
+    gaudium::engine::direct_left::tell(format_args!(
+        "[calibrate] {name}: {prompt_tokens} prompt tokens, prefill {ttft_ms:.1} ms"
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn fp8_calibration_progress_survives_broken_stderr() {
+        use super::{env, report_fp8_calibration_progress};
+        use std::io::{self, Write};
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        use std::process::{Command, Stdio};
+
+        const CHILD: &str = "GAUDIUM_CALIBRATION_PROGRESS_TEST";
+        match env::var(CHILD).as_deref() {
+            Ok("broken") => {
+                let error = io::stderr().write_all(b"check stderr").unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            }
+            Ok("open") => {}
+            _ => {
+                let mut child = Command::new(env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"]);
+                let normal = child.env(CHILD, "open").output().unwrap();
+                assert!(normal.status.success(), "{normal:?}");
+                assert_eq!(normal.stderr, b"[calibrate] prose: 17 prompt tokens, prefill 2.5 ms\n");
+
+                let (writer, reader) = UnixStream::pair().unwrap();
+                drop(reader);
+                let broken = child.env(CHILD, "broken")
+                    .stderr(Stdio::from(OwnedFd::from(writer)))
+                    .output().unwrap();
+                assert!(broken.status.success() && String::from_utf8_lossy(&broken.stdout).contains("1 passed"), "{broken:?}");
+                return;
+            }
+        }
+        report_fp8_calibration_progress("prose", 17, 2.5);
+    }
 }

@@ -361,9 +361,95 @@ fn a_table_comes_before_prompts_whose_budget_nobody_named() {
     // a named budget stays whole
     assert_eq!(share(74 * GIB, table, 20 * GIB, true), (true, 20 * GIB));
     assert_eq!(share(74 * GIB - 1, table, 20 * GIB, true), (false, 20 * GIB));
-    // no table, no change; and nothing overflows
+    // a table without room or at u64 limits
     assert_eq!(share(1, 0, 20 * GIB, false), (false, 20 * GIB));
     assert_eq!(share(u64::MAX, u64::MAX, u64::MAX, true), (false, u64::MAX));
+}
+
+#[test]
+fn share_preserves_zero_table_named_unnamed_and_overflow_boundaries() {
+    for named in [false, true] {
+        for free in [0, 1, ROOM - 1, ROOM, ROOM + 1, u64::MAX] {
+            for prompts in [0, 1, 20 * GIB, u64::MAX] {
+                assert_eq!(share(free, 0, prompts, named), (false, prompts));
+            }
+        }
+    }
+    assert_eq!(share(ROOM - 1, 1, 0, false), (false, 0));
+    assert_eq!(share(ROOM, 1, 0, false), (false, 0));
+    assert_eq!(share(ROOM + 1, 1, 0, false), (true, 0));
+    assert_eq!(share(ROOM + 1, 1, 5, false), (true, 0));
+    assert_eq!(share(ROOM + 1, 1, 5, true), (false, 5));
+    assert_eq!(share(ROOM + 6, 1, 5, true), (true, 5));
+    assert_eq!(share(ROOM + 5, 1, 5, true), (false, 5));
+    assert_eq!(share(ROOM + 5, 1, 5, false), (true, 4));
+
+    let max_table = u64::MAX - ROOM;
+    assert_eq!(share(u64::MAX, max_table, 0, false), (true, 0));
+    assert_eq!(share(u64::MAX, max_table, 0, true), (true, 0));
+    assert_eq!(share(u64::MAX, max_table, 1, false), (true, 0));
+    assert_eq!(share(u64::MAX, max_table, 1, true), (false, 1));
+    assert_eq!(share(u64::MAX, max_table + 1, 0, false), (false, 0));
+    assert_eq!(share(u64::MAX, max_table + 1, 0, true), (false, 0));
+
+    let max_prompts = u64::MAX - ROOM - 1;
+    assert_eq!(share(u64::MAX, 1, u64::MAX, false), (true, max_prompts));
+    assert_eq!(share(u64::MAX, 1, u64::MAX, true), (false, u64::MAX));
+    assert_eq!(share(u64::MAX, 1, max_prompts, true), (true, max_prompts));
+    assert_eq!(share(u64::MAX, 1, max_prompts + 1, true), (false, max_prompts + 1));
+}
+
+#[test]
+fn peak_preserves_empty_zero_tie_saturation_and_large_list_contracts() {
+    let step = |what, keeps, scratch| Stage { what, keeps, scratch };
+
+    // Empty and all-zero stage lists never select a stage label.
+    assert_eq!(peak(&[]), (0, ""));
+    assert_eq!(peak(&[step("zero", 0, 0)]), (0, ""));
+    assert_eq!(peak(&[step("z0", 0, 0), step("z1", 0, 0), step("z2", 0, 0)]), (0, ""));
+    assert_eq!(peak(&[step("z0", 0, 0), step("real", 0, 1), step("z1", 0, 0)]), (1, "real"));
+
+    // Exact first-on-tie selection across scratch ties, kept ties, and mixed ties.
+    assert_eq!(peak(&[step("first", 0, 100), step("second", 0, 100)]), (100, "first"));
+    assert_eq!(peak(&[step("kept", 500, 0), step("idle", 0, 0)]), (500, "kept"));
+    assert_eq!(
+        peak(&[step("small", 10, 10), step("tie-a", 90, 200), step("tie-b", 200, 0), step("tie-c", 0, 0)]),
+        (300, "tie-a")
+    );
+    let dup = [step("same", 0, 64), step("same", 0, 64)];
+    assert_eq!(peak_index_in_rust(&dup), (64, Some(0)));
+    assert_eq!(peak(&dup), (64, "same"));
+
+    // Maximum and saturated steps, including ties at u64::MAX.
+    assert_eq!(peak(&[step("max-k", u64::MAX, 0)]), (u64::MAX, "max-k"));
+    assert_eq!(peak(&[step("max-s", 0, u64::MAX)]), (u64::MAX, "max-s"));
+    assert_eq!(peak(&[step("max-both", u64::MAX, u64::MAX)]), (u64::MAX, "max-both"));
+    let half_up = (u64::MAX / 2) + 1;
+    assert_eq!(peak(&[step("half-sat", half_up, half_up)]), (u64::MAX, "half-sat"));
+    assert_eq!(
+        peak(&[step("pre", u64::MAX - 10, 0), step("sat-keep", 20, 0), step("after", 1, u64::MAX)]),
+        (u64::MAX, "sat-keep")
+    );
+    assert_eq!(
+        peak(&[step("sat-scratch", 10, u64::MAX - 5), step("later-max", u64::MAX, u64::MAX)]),
+        (u64::MAX, "sat-scratch")
+    );
+
+    // Stage list exceeding the 32-stage stack fast path (exercises the heap fallback).
+    let mut wide: Vec<Stage> = (0..64).map(|_| step("pad", 1, 0)).collect();
+    wide[31] = step("slot-31", 1, 500);
+    wide[32] = step("slot-32", 1, 499); // kept is 33 -> 33 + 499 = 532 == slot-31's 32 + 500
+    assert_eq!(peak(&wide), (532, "slot-31"));
+    wide[40] = step("sat-40", u64::MAX, 0);
+    wide[55] = step("sat-55", u64::MAX, u64::MAX);
+    assert_eq!(peak(&wide), (u64::MAX, "sat-40"));
+
+    // HostMemory::admit_load keeps exact diagnostics on zero and saturated lists.
+    assert_eq!(HostMemory::of_host(0).admit_load(&[step("zero", 0, 0)]), Ok(()));
+    let sat = [step("pre", u64::MAX - 10, 0), step("sat-keep", 20, 0)];
+    let err = HostMemory::of_host(u64::MAX - 1).admit_load(&sat).unwrap_err();
+    assert!(err.contains("this load (sat-keep)"), "{err}");
+    assert_eq!(HostMemory::of_host(u64::MAX).admit_load(&sat), Ok(()));
 }
 
 /// What the kernel shows for a version 1 group without a limit.

@@ -1,4 +1,4 @@
-//! Live opt-in Gaudi 2 scale-up RoCEv2 (`ExchangeSession`) backend on `G2CFirm-SDK@07f01384`.
+//! Live opt-in Gaudi 2 scale-up RoCEv2 (`ExchangeSession`) backend on `G2CFirm-SDK`.
 //!
 //! Wires Gaudium's [`ScaleUpRdmaOps`] / [`ScaleUpRoceTransport`] directly onto
 //! `g2cf_exec::runtime::collective::ExchangeSession` (`PRs #181-#184`: `send_recv` /
@@ -7,7 +7,7 @@
 //! steady-state `-67%` BAR0 audit trim) while preserving every fail-closed pre-open and
 //! teardown invariant (`AGENTS.md §3b`, `§6.3`, `§6.6`).
 //!
-//! # Single-process vs multi-process ownership boundary (`G2CFirm-SDK@07f01384`)
+//! # Single-process vs multi-process ownership boundary (`G2CFirm-SDK`)
 //!
 //! `g2cf_exec::runtime::collective::ExchangeSession` requires **one OS process and one owner
 //! thread** holding all participating `N` (`2..=8`) `DagSession` handles simultaneously
@@ -58,8 +58,8 @@ use std::sync::{
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Pinned immutable `G2CFirm-SDK` revision linked by this live backend.
-pub const LIVE_SDK_REV: &str = "07f01384ec98721469a69234958bf10853327bb0";
+pub use super::LIVE_SDK_REV;
+
 /// Maximum per-peer payload bytes supported in a single `ExchangeStepSpec` (`16 MiB`).
 /// Covers Flash-422B decode borders (`10-40 KiB`) and single-stream `T=1,024` prefill (`10.0 MiB`).
 pub const MAX_LIVE_EXCHANGE_BYTES: u64 = MAX_EXCHANGE_BYTES as u64;
@@ -523,7 +523,7 @@ pub fn build_pure_exchange_graphs<'a>(
     Ok(graphs)
 }
 
-/// Aggregated telemetry from [`ExchangeRunReport`]s returned by `G2CFirm-SDK@07f01384`.
+/// Aggregated telemetry from [`ExchangeRunReport`]s returned by `G2CFirm-SDK`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveExchangeTelemetry {
     pub runs: u64,
