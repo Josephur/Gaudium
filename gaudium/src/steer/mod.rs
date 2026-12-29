@@ -724,7 +724,7 @@ pub fn apply_status_for(family: ModelFamily, direct: bool) -> ApplyStatus {
     const KERNEL: &str = "the projection kernel is not in this engine's decode step yet: steering reads and reports, the tokens are not changed (#369)";
     const DIRECT_ONLY: &str = "the projection kernel is wired on the Direct engine only; this stock engine only reads and reports, so tokens are not changed (#369)";
     match (family, direct) {
-        // Gemma 4 applies the projection on both Direct and stock (`engine/gemma4_steer.rs`).
+        // Gemma 4 runs on Direct only (`engine/gemma4/direct/`), which applies the projection.
         (ModelFamily::Gemma4, _) => ApplyStatus { wired: true, why: "" },
         // Qwen3 / Qwen3.5 / Qwen3.6, Qwen4-MoE, Muse Glimmer, and Inkling 2 apply the projection on Direct only.
         (ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe, true) => ApplyStatus { wired: true, why: "" },

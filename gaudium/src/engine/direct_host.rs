@@ -444,17 +444,17 @@ impl<P: Port> Copier for PortCopier<P> {
         let (t0, mut st, mut done) = (Instant::now(), XferStats::default(), 0);
         let summing = Summing::new(pieces.len());
         let (sums, buffers) = (&summing, &Buffers::of(BUFFER));
-        std::thread::scope(|scope| {
+        crate::threads::scope_result(|scope| {
             let movers: Vec<_> = (0..MOVERS)
                 .map(|_| {
                     let (tx, rx) = sync_channel::<(Vec<u8>, Parts, usize)>(1);
-                    scope.spawn(move || {
+                    let worker = scope.spawn(move || {
                         rx.iter().for_each(|(data, parts, first)| {
                             parts.fill(&data, sums, first);
                             buffers.give(data);
                         })
                     });
-                    tx
+                    (worker, tx)
                 })
                 .collect();
             let mut next = movers.iter().cycle();
@@ -470,8 +470,8 @@ impl<P: Port> Copier for PortCopier<P> {
                             part = rest;
                             if data.len() as u64 == run.bytes {
                                 let (full, parts) = (std::mem::take(&mut data), std::mem::replace(&mut fill, fills.next()));
-                                let to = next.next().expect("there are movers");
-                                sent = std::mem::replace(&mut sent, Ok(())).and(to.send((full, Parts(parts.map_or(Vec::new(), |r| r.parts)), done)));
+                                let (worker, to) = next.next().expect("there are movers");
+                                sent = std::mem::replace(&mut sent, Ok(())).and(crate::threads::send_to(worker, to, (full, Parts(parts.map_or(Vec::new(), |r| r.parts)), done)));
                                 if fill.is_some() {
                                     data = buffers.take();
                                 }
@@ -487,7 +487,7 @@ impl<P: Port> Copier for PortCopier<P> {
                 }
                 done = end;
             }
-            Ok(())
+            Ok::<_, String>(())
         })?;
         st.wall_s = t0.elapsed().as_secs_f64();
         let (sums, s) = summing.done(done);
@@ -501,7 +501,7 @@ impl<P: Port> Copier for PortCopier<P> {
         let (t0, mut st, mut whole) = (Instant::now(), XferStats::default(), true);
         let summing = Summing::new(pieces.len());
         let (sums, buffers) = (&summing, &Buffers::of(TRANSFER));
-        std::thread::scope(|scope| {
+        crate::threads::scope_result(|scope| {
             let mut places = Vec::new();
             let mut shares: Vec<Vec<Parts>> = (0..MOVERS).map(|_| Vec::new()).collect();
             for (i, run) in runs(pieces, TRANSFER).into_iter().enumerate() {
@@ -522,7 +522,7 @@ impl<P: Port> Copier for PortCopier<P> {
                     whole = false;
                     break;
                 }
-                let data = movers[i % MOVERS].recv().map_err(|_| "a copy thread ended")?;
+                let data = crate::threads::recv(&movers[i % MOVERS]).map_err(|_| "a copy thread ended")?;
                 self.0.write(dev, &data)?;
                 buffers.give(data);
                 st.bytes += bytes;
@@ -870,7 +870,7 @@ pub(super) fn next_request<T>(requests: &Receiver<T>, idle: impl FnOnce(&mut dyn
         next.is_some() || closed
     })?;
     Ok(match next {
-        None if !closed => requests.recv().ok(),
+        None if !closed => crate::threads::recv(requests).ok(),
         next => next,
     })
 }

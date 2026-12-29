@@ -316,7 +316,7 @@ impl DirectStageBackend {
                     };
                     if !fits || (full_only && !room_for_full_only(free_before, lanes)) {
                         if let Some(donor) = donor {
-                            donor.release_if_unique(&mut live.session);
+                            settled(Ok(()), donor.release_if_unique(&mut live.session), Ok)?;
                         }
                         // (a later lane goes without; the first lane of the next length may still fit)
                         if lane > 0 {
@@ -346,9 +346,8 @@ impl DirectStageBackend {
                         self.stage_order,
                         donor.as_ref(),
                     );
-                    if let Some(donor) = donor {
-                        donor.release_if_unique(&mut live.session);
-                    }
+                    let returned = donor.map_or(Ok(()), |donor| donor.release_if_unique(&mut live.session));
+                    let built = settled(built, returned, |p| p.map_or(Ok(()), |p| p.release(&mut live.session)));
                     let Some(built) = built.transpose() else { continue };
                     let took = free_before.saturating_sub(live.session.free_command_pages());
                     // Optional programs never reclaim space or displace a mandatory width.
@@ -357,7 +356,7 @@ impl DirectStageBackend {
                         || (masked_pair && !masked_pair_fits(remaining)))
                     {
                         if let Ok(p) = built {
-                            p.release(&mut live.session);
+                            settled(Ok(()), p.release(&mut live.session), Ok)?;
                         }
                         budget_stopped = true;
                         break 'outer;
@@ -401,13 +400,12 @@ impl DirectStageBackend {
                     let live = guard
                         .as_mut()
                         .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
-                    if let Err((uninserted, msg)) = self
+                    let gone = Released::default();
+                    let kept = self
                         .prefill_cache
-                        .try_insert_miss(key, compiled, &[], |old| old.release(&mut live.session))
-                    {
-                        uninserted.release(&mut live.session);
-                        return Err(format!("prewarm prefill_cache insert failed: {msg}"));
-                    }
+                        .try_insert_miss(key, compiled, &[], |old| gone.note(old.release(&mut live.session)))
+                        .map(drop);
+                    inserted("prewarm prefill_cache", kept, &gone, |p| p.release(&mut live.session))?;
                 }
                 compiled_count += 1;
 
@@ -423,7 +421,7 @@ impl DirectStageBackend {
                         };
                         let mp_clone = mp.clone();
                         let fsl_copy = *fsl;
-                        if self
+                        if let Err(e) = self
                             .prewarm_wide_moe_entry(
                                 wm.block_idx,
                                 &mp_clone,
@@ -435,8 +433,11 @@ impl DirectStageBackend {
                                 wm.r_out,
                                 wm.work_base,
                             )
-                            .is_err()
                         {
+                            // (optional, but nothing goes on behind a program that could not be released)
+                            if left_something(&e) {
+                                return Err(e);
+                            }
                             ok_all = false;
                             budget_stopped = true;
                             break;
@@ -526,13 +527,12 @@ impl DirectStageBackend {
                     Err(PrepareError::Full(_)) => break 'outer,
                     Err(e) => return Err(e.message()),
                 };
-                if let Err((uninserted, msg)) = self
+                let gone = Released::default();
+                let kept = self
                     .decode_cache
-                    .try_insert_miss(key, prog, &[], |old| old.release(&mut live.session))
-                {
-                    uninserted.release(&mut live.session);
-                    return Err(format!("prewarm short-reading decode_cache insert failed: {msg}"));
-                }
+                    .try_insert_miss(key, prog, &[], |old| gone.note(old.release(&mut live.session)))
+                    .map(drop);
+                inserted("prewarm short-reading decode_cache", kept, &gone, |p| p.release(&mut live.session))?;
                 compiled += 1;
             }
         }
@@ -697,7 +697,7 @@ impl DirectStageBackend {
         if let Some(p) = self.arena.packed.as_ref().filter(|_| self.arena.formats.lbf16_trunk) {
             dags = p.prepare_wide(&mut live.session, bank_ref, base, &sched, &m_cfg, &mw, [r_block_in, r_post_mixer, r_out], self.stage_order)?;
         } else {
-            for group in sched.prefill_groups(self.prefill_chain) {
+            let built = sched.prefill_groups(self.prefill_chain).try_for_each(|group| {
                 let pi = group.start;
                 let dag = prefill_chain::prepare(
                     self.prefill_options.dag_order,
@@ -710,35 +710,21 @@ impl DirectStageBackend {
                     &mw,
                     [r_block_in, r_post_mixer, r_out],
                 )
-                .map_err(|e| {
-                    for prev in dags.drain(..) {
-                        let _ = live.session.release(prev);
-                    }
-                    format!("prewarm WideMoe blk {block_idx} T={sub_rows} p={pi}: {e}")
-                })?;
-                if let Err(e) = live.session.verify_program(&dag) {
-                    let _ = live.session.release(dag);
-                    for prev in dags.drain(..) {
-                        let _ = live.session.release(prev);
-                    }
-                    return Err(format!("prewarm verify WideMoe blk {block_idx} T={sub_rows} p={pi}: {e}"));
-                }
+                .map_err(|e| format!("prewarm WideMoe blk {block_idx} T={sub_rows} p={pi}: {e}"))?;
                 dags.push(dag);
+                live.session.verify_program(&dags[dags.len() - 1])
+                    .map_err(|e| format!("prewarm verify WideMoe blk {block_idx} T={sub_rows} p={pi}: {e}"))
+            });
+            if let Err(e) = built {
+                return Err(undone(e, release(&mut live.session, dags)));
             }
         }
-        if let Err((uninserted, msg)) = cache_wide_moe(
+        let gone = Released::default();
+        let kept = cache_wide_moe(
             &mut self.wide_moe_cache, &self.prefill_cache, &live.sram_guard, key, dags,
-            |old| {
-                for d in old {
-                    let _ = live.session.release(d);
-                }
-            },
-        ) {
-            for d in uninserted {
-                let _ = live.session.release(d);
-            }
-            return Err(format!("prewarm wide_moe_cache insert failed: {msg}"));
-        }
+            |old| gone.note(release(&mut live.session, old)),
+        );
+        inserted("prewarm wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
         Ok(())
     }
 
@@ -890,7 +876,7 @@ impl DirectStageBackend {
                 return p.prepare_wide(session, bank_ref, base, &sched, &m_cfg, &mw, [r_block_in, r_post_mixer, r_out], self.stage_order);
             }
             let mut dags = Vec::with_capacity(sched.program_count());
-            for group in sched.prefill_groups(self.prefill_chain) {
+            let built = sched.prefill_groups(self.prefill_chain).try_for_each(|group| {
                 let pi = group.start;
                 let dag = prefill_chain::prepare(
                     self.prefill_options.dag_order,
@@ -903,33 +889,22 @@ impl DirectStageBackend {
                     &mw,
                     [r_block_in, r_post_mixer, r_out],
                 )
-                .map_err(|e| {
-                    for prev in dags.drain(..) {
-                        let _ = session.release(prev);
-                    }
-                    format!(
-                        "WideMoe blk {block_idx} T={sub_rows} p={pi}/{}: {e}",
-                        sched.program_count()
-                    )
-                })?;
-                if let Err(e) = session.verify_program(&dag) {
-                    let _ = session.release(dag);
-                    for prev in dags.drain(..) {
-                        let _ = session.release(prev);
-                    }
-                    return Err(format!(
-                        "verify WideMoe blk {block_idx} T={sub_rows} p={pi}: {e}"
-                    ));
-                }
+                .map_err(|e| format!("WideMoe blk {block_idx} T={sub_rows} p={pi}/{}: {e}", sched.program_count()))?;
                 dags.push(dag);
+                session.verify_program(&dags[dags.len() - 1])
+                    .map_err(|e| format!("verify WideMoe blk {block_idx} T={sub_rows} p={pi}: {e}"))
+            });
+            match built {
+                Ok(()) => Ok(dags),
+                Err(e) => Err(undone(e, release(session, dags))),
             }
-            Ok(dags)
         };
 
         // Experts of a second width only take room that other prompt programs give up.
         // TODO(rusty-bends-overhaul): `Beside` releases no expert and no decode program.
         if keep == Keep::Beside {
-            let made = reclaim_prefill_only_for_pool_pin(
+            let gone = Released::default();
+            let made = gone.behind(reclaim_prefill_only_for_pool_pin(
                 &mut self.prefill_cache,
                 &live.sram_guard,
                 &[],
@@ -937,8 +912,8 @@ impl DirectStageBackend {
                 &mut live.session,
                 |s| s.free_command_pages(),
                 beside,
-                |s, old| old.release(s),
-            )?;
+                |s, old| gone.note(old.release(s)),
+            ))?;
             let entries = self.wide_moe_cache.stats().entries;
             if !made.fits_without_touching_pinned_caches || entries >= self.wide_moe_cache.capacity() {
                 keep = Keep::Never;
@@ -956,19 +931,12 @@ impl DirectStageBackend {
                     |session, _| compile_dags(session, self.routes.as_mut()).map_err(PrepareError::released),
                 )?;
                 self.step_profile.prepare_us += t_p0.elapsed().as_secs_f64() * 1e6;
-                if let Err((uninserted, msg)) = cache_wide_moe(
+                let gone = Released::default();
+                let kept = cache_wide_moe(
                     &mut self.wide_moe_cache, &self.prefill_cache, &live.sram_guard, key, dags,
-                    |old| {
-                        for d in old {
-                            let _ = live.session.release(d);
-                        }
-                    },
-                ) {
-                    for d in uninserted {
-                        let _ = live.session.release(d);
-                    }
-                    return Err(format!("wide_moe_cache insert failed: {msg}"));
-                }
+                    |old| gone.note(release(&mut live.session, old)),
+                );
+                inserted("wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
             }
             if pinned_wide.is_none() {
                 let _ = self.wide_moe_cache.pin(key);
@@ -1016,21 +984,14 @@ impl DirectStageBackend {
         );
         let t_p2 = Instant::now();
         let n_dags = dags.len() as u32;
-        let mut rel_res = Ok(());
-        for dag in dags {
-            if let Err(e) = live.session.release(dag) {
-                if rel_res.is_ok() {
-                    rel_res = Err(format!("release uncached WideMoe: {e}"));
-                }
-            }
-        }
+        let rel_res = release(&mut live.session, dags).map_err(|e| format!("release uncached WideMoe: {e}"));
         let t_p3 = Instant::now();
         self.step_profile.prepare_us += (t_p1 - t_p0).as_secs_f64() * 1e6;
         self.step_profile.run_us += (t_p2 - t_p1).as_secs_f64() * 1e6;
         self.step_profile.release_us += (t_p3 - t_p2).as_secs_f64() * 1e6;
         self.step_profile.dag_count += n_dags;
-        run_res?;
-        rel_res.map(|()| None)
+        both(run_res, rel_res).map_err(|e| e.to_string())?;
+        Ok(None)
     }
 
     /// Physical program width. All positions and transport lengths stay logical.
@@ -1098,7 +1059,8 @@ impl DirectStageBackend {
                     let target_free = budget.target_for_build(&mut donor, built_pages.flatten(), live.session.free_command_pages());
                     // Proactively evict ONLY stale/unpinned prefill_cache buckets BEFORE compiling
                     // so wide_moe_cache and decode_cache experience zero evictions.
-                    let chk = reclaim_prefill_only_for_pool_pin(
+                    let gone = Released::default();
+                    let chk = gone.behind(reclaim_prefill_only_for_pool_pin(
                         &mut self.prefill_cache,
                         &live.sram_guard,
                         &[],
@@ -1106,8 +1068,8 @@ impl DirectStageBackend {
                         &mut live.session,
                         |s| s.free_command_pages(),
                         target_free,
-                        |s, old| old.release(s),
-                    )?;
+                        |s, old| gone.note(old.release(s)),
+                    ))?;
                     if self.profile_enabled && chk.evicted_prefill > 0 {
                         write_stage_stderr_line(&format!(
                             "[PROFILE pool_pin stage {}] pre-evicted {} prefill bucket(s) target={} free={} wide={} decode={}\n",
@@ -1127,9 +1089,10 @@ impl DirectStageBackend {
                     &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
                     PrepareMode::of_prompt(self.prefill_options.tiles, true),
                     |session, _| {
+                        let mut returned = Ok(());
                         // A donor is held for one attempt. Making room comes next, and a program
                         // that a donor still holds would keep its pages when its entry goes.
-                        one_attempt(&mut donor, session, |session, donor| compile_cached_prefill_program(
+                        let built = one_attempt(&mut donor, session, |session, donor| compile_cached_prefill_program(
                         session,
                         &mut self.bank,
                         &self.spec,
@@ -1148,13 +1111,12 @@ impl DirectStageBackend {
                         self.prefill_options,
                         self.stage_order,
                         donor,
-                        ), |gone, session| gone.release_if_unique(session)).map_err(PrepareError::released)
+                        ), |gone, session| returned = gone.release_if_unique(session));
+                        built.map_err(|e| PrepareError::released(e).rolled_back(returned))
                     },
                 );
-                if let Some(donor) = donor {
-                    donor.release_if_unique(&mut live.session);
-                }
-                compiled?
+                let returned = donor.map_or(Ok(()), |donor| donor.release_if_unique(&mut live.session));
+                settled(compiled, returned, |p| p.map_or(Ok(()), |p| p.release(&mut live.session)))?
             };
             self.step_profile.prepare_us += t0.elapsed().as_secs_f64() * 1e6;
             let Some(compiled) = compiled else { return Ok(false) };
@@ -1167,13 +1129,12 @@ impl DirectStageBackend {
             let n_dags = compiled.prepared_dag_count();
             let n_steps = compiled.steps.len();
             let n_nodes = compiled.total_nodes;
-            if let Err((uninserted, msg)) = self
+            let gone = Released::default();
+            let kept = self
                 .prefill_cache
-                .try_insert_miss(key, compiled, &[], |old| old.release(&mut live.session))
-            {
-                uninserted.release(&mut live.session);
-                return Err(format!("prefill_cache insert failed: {msg}"));
-            }
+                .try_insert_miss(key, compiled, &[], |old| gone.note(old.release(&mut live.session)))
+                .map(drop);
+            inserted("prefill_cache", kept, &gone, |p| p.release(&mut live.session))?;
             if self.profile_enabled {
                 write_stage_stderr_line(&format!(
                     "[PROFILE prefill_cache stage {}] MISS lane={} T={} ctx_bucket={} par={} cs={} wide_moe={} shared={shared} | dags={} steps={} nodes={} prep={:.2}ms | cmd_pages={} free_pages={} entries={}\n",

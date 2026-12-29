@@ -196,7 +196,7 @@ fn stream(plan: &DecodePlan, token: bool, store: &SafetensorsStore, spec: &Model
     let ext = ExtPacker::new(store, spec, Default::default(), None);
     let mut packer = Qwen4Packer::new(store, spec);
     packer.base.ext = Some(&ext);
-    let (cos, sin) = packer.build_rope_tables(KV_CHUNK as usize);
+    let (cos, sin) = packer.build_rope_tables(KV_CHUNK as usize)?;
     let mut matrices_by_name = BTreeMap::<&str, Vec<&Tile>>::new();
     let mut experts = BTreeMap::new();
     for tile in &plan.tiles {

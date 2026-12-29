@@ -50,6 +50,10 @@ fn probes_of(direct: bool, taps: bool) -> Result<(), &'static str> {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use aliases::check_q4_choice;
+pub use aliases::check_routed_options;
+
 pub(super) enum Comparison {
     Aliases(aliases::Routes),
     Direct(Direct),

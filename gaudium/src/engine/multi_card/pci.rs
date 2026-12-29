@@ -94,6 +94,17 @@ impl fmt::Display for PciAddr {
     }
 }
 
+/// The variable that names the cards of every Direct model without a list of its own.
+pub const CARDS_ENV: &str = "GAUDIUM_CARDS";
+
+/// The cards named for a model: its own list, else that of [`CARDS_ENV`] unless it is blank. The one place
+/// that says so, for what is loaded and what is checked before. `IG_PCI` is no such list: it tells which
+/// cards a job was given, and only NemoChonk, which cannot start without a list, falls back to it.
+// TODO(rusty-bends-overhaul): an own list always wins, and no list means the first card a process sees.
+pub fn named_cards(own: Option<&str>) -> Option<String> {
+    own.map(str::to_owned).or_else(|| std::env::var(CARDS_ENV).ok().filter(|list| !list.trim().is_empty()))
+}
+
 /// Parses a comma-separated list of PCI addresses, preserving caller stage order and rejecting
 /// empty lists or duplicate cards.
 // TODO(rusty-bends-overhaul): every returned PCI address is unique and non-empty.
@@ -142,7 +153,7 @@ impl CardDeviceInfo {
         probe::dram_usage_at(&self.control_node)
     }
 
-    /// Usable Direct-SCAL HBM budget for this specific card (total DRAM minus SCAL fixed pools).
+    /// Combined Direct-SCAL global and shared budget for this specific card.
     pub fn direct_hbm_limit(&self) -> Result<u64, String> {
         let dram = self
             .probe_hw()

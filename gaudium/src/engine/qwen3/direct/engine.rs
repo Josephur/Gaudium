@@ -859,11 +859,23 @@ pub(crate) fn serving_plans(
     nic: bool,
     images: Option<bool>,
 ) -> Reply<Vec<MemReport>> {
-    static PLANS: Plans<Vec<MemReport>> = Plans::new(64);
+    Ok(planned_sessions(cfg, nic, images)?.into_iter().map(|p| p.report).collect())
+}
+
+fn planned_sessions(cfg: &EngineConfig, nic: bool, images: Option<bool>) -> Reply<Vec<runtime::Planned>> {
+    use crate::engine::direct_hbm::{card_dram_for, no_room, placement_of};
+    static PLANS: Plans<Vec<runtime::Planned>> = Plans::new(64);
     let (source, widths, model) = proposals(cfg)?;
     let tower = [cfg.model_dir.join("preprocessor_config.json")];
-    let key = format!("{nic} {images:?} {widths:?} {model:?} {}", made_of(cfg, &tower));
-    PLANS.get(key, || runtime::plans(cfg, &model, &source, nic, images).map_err(|e| e.to_string()))
+    let trace = crate::engine::direct_trace::traced();
+    let key = format!("{nic} {images:?} {widths:?} {model:?} {trace} {}", made_of(cfg, &tower));
+    let plans = PLANS.get(key, || runtime::plans(cfg, &model, &source, nic, images).map_err(|e| e.to_string()))?;
+    if let Some(card) = card_dram_for(placement_of(cfg))? {
+        if let Some(required) = plans.iter().map(|p| p.required_free).max().filter(|&need| need > card) {
+            return Err(no_room(format!("Direct Qwen3 needs {required} bytes with the configured SCAL pools, card has {card}")));
+        }
+    }
+    Ok(plans)
 }
 /// The prefix parking a load of `cfg` plans (`--prefix-park-gb`), as `(slots, rows per slot)`
 /// for its worker (`(0, 0)`: nothing is parked).
@@ -925,8 +937,12 @@ pub(crate) fn with_commands(cfg: EngineConfig, nic: bool) -> Reply<EngineConfig>
     if cfg.lanes > 1 || cfg.more_commands.is_some() || cfg.max_ctx <= KV_CHUNK || matches!(source, Proposals::Embed { .. }) {
         return Ok(cfg);
     }
-    let (total, card) = (largest_plan(&cfg, nic)?, super::reuse::usable_for(&cfg)?);
-    let more = if !holds_more_commands(total, card) { 0 } else {
+    let plans = planned_sessions(&cfg, nic, None)?;
+    let total = plans.iter().map(|p| p.report.total_bytes()).max().ok_or("missing Direct plans")?;
+    let required = plans.iter().map(|p| p.required_free).max().ok_or("missing Direct plans")?;
+    let card = super::reuse::usable_for(&cfg)?;
+    let dram = crate::engine::direct_hbm::card_dram_for(crate::engine::direct_hbm::placement_of(&cfg))?;
+    let more = if !holds_more_commands(total, card) || !holds_more_commands(required, dram) { 0 } else {
         let key = format!("{nic} {widths:?} {model:?} {}", made_of(&cfg, &[]));
         let short = SHORT.get(key, || runtime::short_of_commands(&cfg, &model, &source, nic).map_err(|e| e.to_string()))?;
         if short && !widens {
@@ -949,9 +965,9 @@ pub(crate) fn serving_lanes(cfg: &EngineConfig, nic: bool) -> Reply<(u64, crate:
 // Reserve the largest admissible plan for queue admission. The child
 // reports exactly the allocation actually selected under the lease.
 fn largest_plan(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
-    Ok(serving_plans(cfg, nic, None)?
+    Ok(planned_sessions(cfg, nic, None)?
         .iter()
-        .map(|p| p.total_bytes())
+        .map(|p| p.report.total_bytes())
         .max()
         .ok_or("missing Direct plans")?)
 }

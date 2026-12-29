@@ -423,7 +423,7 @@ fn plans_within(limit: u64, spec: &ModelSpec, lanes: u64, ctx: u64, wide: bool, 
     }
     let mut widths = Widths::new(spec, ctx)?;
     let (own, tiles): (&[u64], &[u64]) = (if drafter.is_some() { &VERIFY } else { &[] }, if wide { &[32, 512] } else { &[32] });
-    widths.ahead(&[RING].iter().chain(own).chain(tiles).map(|&t| (t, false)).collect::<Vec<_>>());
+    widths.ahead(&[RING].iter().chain(own).chain(tiles).map(|&t| (t, false)).collect::<Vec<_>>())?;
     let mut plans = vec![widths.plan((RING, false))?];
     let mut plan = match drafter {
         None => LanePlan::new(RowsPlan::build_batched_ctx(spec, width, ctx)?, &plans[0].layout, lanes as usize, keep)?,
@@ -677,7 +677,7 @@ fn drafter_bytes(cfg: &EngineConfig, spec: &ModelSpec) -> Result<Option<[u64; 3]
     let Some(dir) = drafter_dir(cfg) else { return Ok(None) };
     let widths = [RING, 2, 4, 8].map(|t| (t, false));
     let mut own = Widths::new(spec, cfg.max_ctx)?;
-    own.ahead(&widths);
+    own.ahead(&widths)?;
     let targets = widths.into_iter().map(|w| own.plan(w)).collect::<std::result::Result<Vec<_>, _>>()?;
     let width = super::super::batch::step_width_for_lanes(u32::try_from(cfg.lanes)?)?;
     Ok(Some(speculate::Plans::create(dir, &cfg.kernels_dir, spec, &targets)?.memory_of_lanes(cfg.lanes, &shared_rows(width))))

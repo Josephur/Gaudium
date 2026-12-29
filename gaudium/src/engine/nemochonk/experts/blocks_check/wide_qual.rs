@@ -39,7 +39,7 @@ pub fn run_wide_qual(
     // 7.6 GiB arena holds full 512-expert Flash Block 3 (~5.85 GiB) + T=1..1024 HBM bank
     // scratch (~0.55 GiB) + T=1024 input/output streams (~0.11 GiB), reused sequentially for Nano then Flash.
     let arena_bytes: u64 = 7800 << 20;
-    let config = direct_owner::routed_config(arena_bytes + routes::SETUP, 0)?;
+    let config = direct_owner::routed_config(arena_bytes, 0)?;
     let mut session = if use_sram_b {
         routes::opened(DagSession::open_compact_mme_sram_b(config).map_err(|e| format!("open compact SRAM-B session: {e}"))?)
             .map_err(|e| format!("routes::opened(SRAM-B): {e}"))?

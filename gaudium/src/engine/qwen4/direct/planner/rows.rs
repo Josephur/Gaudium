@@ -664,7 +664,7 @@ impl Steps {
         };
         src.add_model_graph(&plain);
         derived_weights(&plain, &mut src.weights)?;
-        let graphs = in_parallel(&WIDTHS, |&width| step(spec, width, max_ctx));
+        let graphs = in_parallel(&WIDTHS, |&width| step(spec, width, max_ctx))?;
         for g in &graphs {
             src.add_step_graph(g);
         }
@@ -708,10 +708,10 @@ impl Steps {
 }
 
 /// `make` of every item, each on a thread of its own, in the order of `items`.
-pub(in crate::engine::qwen4::direct) fn in_parallel<T: Sync, R: Send>(items: &[T], make: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    std::thread::scope(|scope| {
+pub(in crate::engine::qwen4::direct) fn in_parallel<T: Sync, R: Send>(items: &[T], make: impl Fn(&T) -> R + Sync) -> Result<Vec<R>> {
+    crate::threads::scope_result(|scope| {
         let threads: Vec<_> = items.iter().map(|item| scope.spawn(|| make(item))).collect();
-        threads.into_iter().map(|t| crate::joined(t.join())).collect()
+        threads.into_iter().map(|t| Ok(crate::threads::wait_or_unwind(t)?)).collect()
     })
 }
 
@@ -742,13 +742,14 @@ impl<'s> Widths<'s> {
     /// Plans `forms` side by side, for [`Self::plan`] to hand out, with the bytes of their routes,
     /// which take a whole lowering to count. One nobody asks for costs only its time, and its error
     /// is lost with it (that of its routes comes again when they are asked for).
-    pub(in crate::engine::qwen4::direct) fn ahead(&mut self, forms: &[Form]) {
+    pub(in crate::engine::qwen4::direct) fn ahead(&mut self, forms: &[Form]) -> Result<()> {
         let made = in_parallel(forms, |&form| {
             let plan = self.make(form);
             let _ = plan.as_ref().map(super::super::multi::route_bytes);
             (form, plan)
-        });
+        })?;
         self.made.extend(made);
+        Ok(())
     }
 
     // TODO(rusty-bends-overhaul): a width planned here equals the one planned by itself.

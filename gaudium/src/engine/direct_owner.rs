@@ -108,8 +108,9 @@ pub(super) fn stock_config_with(bytes: u64, more: u64) -> Result<DagConfig, Stri
 /// Every configuration an owner opens with: sized by [`session_size`], and only if the card has the room.
 fn checked_config(bytes: u64, routed: bool, more: u64) -> Result<DagConfig, String> {
     let config = session_size::config(bytes, routed, more)?;
-    let total = session_size::stock_total(bytes)?.checked_add(more).ok_or("Direct HBM reservation overflow")?;
-    super::direct_hbm::check_free(total)?;
+    let profile = session_size::profile(routed, more > 0);
+    let reservation = session_size::reserved(config, profile)?;
+    super::direct_hbm::check_free(&reservation, profile)?;
     Ok(config)
 }
 
@@ -160,8 +161,8 @@ pub(crate) fn own_more_commands(routed: bool) -> Result<u64, String> {
     Ok(if wide.map_err(|e| format!("{}: {e}", root.display()))? { CommandArea::WIDE } else { 0 })
 }
 
-/// As [`stock_config`], for a session that routes experts; `bytes` includes
-/// [`super::direct_experts::routes::SETUP`], and `wide` is [`wide_commands`] of the load, beside them.
+/// As [`stock_config`], for a session that routes experts. The SDK sizes its private storage
+/// beside the caller's data, and `wide` is the load's extra shared command space.
 pub(super) fn routed_config(bytes: u64, wide: u64) -> Result<DagConfig, String> {
     checked_config(bytes, true, wide)
 }
@@ -485,18 +486,45 @@ pub(crate) fn tell_stoppable() {
 
 /// Takes the word of [`tell_stoppable`] off `socket` if that comes next, and leaves anything else there. Whether
 /// the worker behind it is this process's own child: a launcher in between has no such handler.
+// TODO(rusty-bends-overhaul): `take_stoppable` consumes all `STOPPABLE_WORDS` bytes (retrying EINTR)
+// and returns `Some` only when all 5 bytes were removed from the socket.
 #[allow(unsafe_code)]
 fn take_stoppable(socket: &UnixStream) -> Option<bool> {
-    const MSG_PEEK_DONTWAIT: i32 = 2 | 0x40;
-    let (mut words, fd) = ([0u8; STOPPABLE_WORDS], socket.as_raw_fd());
-    // SAFETY: at most the size of the array, twice. (The word is sent at once, so it is there whole or not at all.)
-    unsafe {
-        if recv(fd, words.as_mut_ptr(), words.len(), MSG_PEEK_DONTWAIT) != words.len() as isize || words[0] != STOPPABLE {
-            return None;
+    take_stoppable_with(socket.as_raw_fd(), |fd, buf, flags| {
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+        let n = unsafe { recv(fd, buf.as_mut_ptr(), buf.len(), flags) };
+        if n < 0 {
+            Err(gaudium_base::c_error::last())
+        } else {
+            Ok(n as usize)
         }
-        recv(fd, words.as_mut_ptr(), words.len(), 0);
+    })
+}
+
+fn take_stoppable_with(
+    fd: i32,
+    mut recv_fn: impl FnMut(i32, &mut [u8], i32) -> io::Result<usize>,
+) -> Option<bool> {
+    const MSG_PEEK_DONTWAIT: i32 = 2 | 0x40;
+    const EINTR: i32 = 4;
+    let mut words = [0u8; STOPPABLE_WORDS];
+    loop {
+        match recv_fn(fd, &mut words, MSG_PEEK_DONTWAIT) {
+            Ok(n) if n == words.len() && words[0] == STOPPABLE => break,
+            Err(e) if e.raw_os_error() == Some(EINTR) => continue,
+            _ => return None,
+        }
     }
-    Some(words[1..] == std::process::id().to_le_bytes())
+    let mut read = 0usize;
+    while read < words.len() {
+        match recv_fn(fd, &mut words[read..], 0) {
+            Ok(0) => return None,
+            Ok(n) => read += n,
+            Err(e) if e.raw_os_error() == Some(EINTR) => continue,
+            Err(_) => return None,
+        }
+    }
+    (words[0] == STOPPABLE).then_some(words[1..] == std::process::id().to_le_bytes())
 }
 
 /// Waits for the first answer of a worker that loads: until its socket has something to read or it
@@ -708,6 +736,7 @@ fn apply_stock_config(cmd: &mut Command, path: Option<&Path>) -> Result<(), Stri
 /// receives grant overrides, and any configured `--load-threads` override is
 /// forwarded explicitly so the parent never mutates its own environment.
 pub(crate) fn configure(cmd: &mut Command, grant: Grant<'_>) -> Result<u8, String> {
+    crate::prompt_capture::hand_to(cmd);
     let Some((owner, dir)) = grant else {
         cmd.envs(crate::engine::direct_load::packing::child_env());
         return Ok(OPEN);
@@ -1208,9 +1237,10 @@ mod tests {
         use std::io::{Read, Write};
         let word = |parent: u32| {
             let bytes: String = parent.to_le_bytes().iter().map(|b| format!("\\{b:03o}")).collect();
-            format!("printf '\\245{bytes}' >&0")
+            // (one write, as a worker sends it: bash alone splits its output behind a line break byte)
+            format!("{{ printf '\\245{bytes}' | dd bs=5 iflag=fullblock status=none; }} >&0")
         };
-        let (own, other) = (word(std::process::id()), word(1));
+        let (own, other) = (word(std::process::id()), word(0x000a_0a0a));
         const CATCHES: &str = "n=0; trap 'n=$((n+1))' TERM";
         const COUNTS: &str = "echo ready >&0; read -r _ <&0; echo $n >&0";
         for (script, stopped, said) in [
@@ -1248,6 +1278,86 @@ mod tests {
             await_start(&mut child, &socket, &LoadStop::default());
             child.wait().unwrap();
         }
+    }
+
+    /// Consuming the 5-byte stoppable preamble retries `EINTR`, handles partial reads, verifies
+    /// all 5 bytes were consumed from the socket, and rejects short reads / errors.
+    #[test]
+    #[allow(unsafe_code)]
+    fn take_stoppable_retries_eintr_and_checks_full_preamble_read() {
+        use std::io::{Read, Write};
+        const EINTR: i32 = 4;
+        let real_recv = |fd: i32, buf: &mut [u8], flags: i32| -> io::Result<usize> {
+            // SAFETY: `buf` is valid for `buf.len()` bytes.
+            let n = unsafe { recv(fd, buf.as_mut_ptr(), buf.len(), flags) };
+            if n < 0 { Err(gaudium_base::c_error::last()) } else { Ok(n as usize) }
+        };
+
+        // EINTR on both peek and consuming recv still consumes all 5 bytes and leaves the next byte intact.
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        let mut frame = [STOPPABLE; STOPPABLE_WORDS];
+        frame[1..].copy_from_slice(&std::process::id().to_le_bytes());
+        theirs.write_all(&frame).unwrap();
+        theirs.write_all(&[0x42]).unwrap();
+        let mut peek_eintr = 1usize;
+        let mut consume_eintr = 2usize;
+        let got = take_stoppable_with(ours.as_raw_fd(), |fd, buf, flags| {
+            if flags != 0 && peek_eintr > 0 {
+                peek_eintr -= 1;
+                return Err(io::Error::from_raw_os_error(EINTR));
+            }
+            if flags == 0 && consume_eintr > 0 {
+                consume_eintr -= 1;
+                return Err(io::Error::from_raw_os_error(EINTR));
+            }
+            real_recv(fd, buf, flags)
+        });
+        assert_eq!(got, Some(true));
+        assert_eq!((peek_eintr, consume_eintr), (0, 0));
+        let mut next = [0u8; 1];
+        ours.read_exact(&mut next).unwrap();
+        assert_eq!(next, [0x42], "preamble bytes were left behind in the socket");
+
+        // Partial reads interleaved with EINTR assemble the full 5-byte preamble.
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(&frame).unwrap();
+        theirs.write_all(&[0x77]).unwrap();
+        let mut step = 0usize;
+        let got = take_stoppable_with(ours.as_raw_fd(), |fd, buf, flags| {
+            if flags != 0 {
+                return real_recv(fd, buf, flags);
+            }
+            step += 1;
+            match step {
+                1 => real_recv(fd, &mut buf[..2], 0),
+                2 => Err(io::Error::from_raw_os_error(EINTR)),
+                _ => real_recv(fd, buf, 0),
+            }
+        });
+        assert_eq!(got, Some(true));
+        ours.read_exact(&mut next).unwrap();
+        assert_eq!(next, [0x77]);
+
+        // Short EOF or non-EINTR error during consume returns None instead of pretending success.
+        let got_eof = take_stoppable_with(0, |_fd, buf, flags| {
+            if flags != 0 {
+                buf.copy_from_slice(&frame);
+                Ok(frame.len())
+            } else {
+                Ok(0)
+            }
+        });
+        assert_eq!(got_eof, None);
+
+        let got_err = take_stoppable_with(0, |_fd, buf, flags| {
+            if flags != 0 {
+                buf.copy_from_slice(&frame);
+                Ok(frame.len())
+            } else {
+                Err(io::Error::from_raw_os_error(5))
+            }
+        });
+        assert_eq!(got_err, None);
     }
 
     /// The server notes that the card stays closed while the worker that told the error still lives.

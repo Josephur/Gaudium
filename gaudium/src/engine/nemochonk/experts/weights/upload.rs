@@ -353,7 +353,7 @@ fn scan_expert_pool_live_weights(
     let slices = expert_slices(moe, store, e_cnt)?;
     let per = e_cnt.div_ceil(threads).max(1);
     let mut results: Vec<Option<LiveExpertScan>> = (0..e_cnt).map(|_| None).collect();
-    std::thread::scope(|sc| -> Result<(), String> {
+    crate::threads::scope_result(|sc| -> Result<(), String> {
         let mut handles = Vec::new();
         for (chunk_idx, out_chunk) in results.chunks_mut(per).enumerate() {
             let e0 = chunk_idx * per;
@@ -374,7 +374,7 @@ fn scan_expert_pool_live_weights(
             }));
         }
         for h in handles {
-            h.join()
+            crate::threads::wait(h)
                 .map_err(|_| "MXFP4 live scan thread panicked".to_string())??;
         }
         Ok(())

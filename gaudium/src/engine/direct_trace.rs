@@ -301,6 +301,10 @@ const NOTES: u64 = 4 << 20;
 // TODO(rusty-bends-overhaul): the room of the notes belongs to the session that runs the program.
 pub(crate) fn notes_room() -> u64 {
     ROOM.set(None);
+    notes_bytes()
+}
+
+pub(crate) fn notes_bytes() -> u64 {
     if traced() { NOTES + 4096 } else { 0 }
 }
 

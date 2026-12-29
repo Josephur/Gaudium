@@ -1185,7 +1185,7 @@ impl fusion::Fusion for Wire<'_> {
         self.reply
             .send(Ok(Event::Fusion(call, Some(tx))))
             .map_err(gone)?;
-        rx.recv().map_err(gone)?
+        crate::threads::recv(&rx).map_err(gone)?
     }
 }
 
@@ -3280,7 +3280,7 @@ mod tests {
         const G: u64 = 1 << 30;
         let card96 = TEST_CARD_BYTES;
         let plan_n = |n| plan_report_for(Drafter::Bf16, WeightMode::Bf16, None, None, n, None, MAX_CTX).unwrap().1;
-        let card_small = plan_n(2) + crate::engine::direct_hbm::SCAL_POOLS;
+        let card_small = plan_n(2) + crate::engine::direct_hbm::SCAL_OVERHEAD;
         let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
         let base = |cards: Option<&str>, cap: Option<u64>| {
             let mut c = cfg(1, spec(SpecMethod::DFlash2 { draft_model: PathBuf::from("assistant") }, &[15]));

@@ -687,7 +687,7 @@ pub fn channel_major_merge<T: Copy + Default + Send + Sync>(
     grid_w: usize,
     hidden: usize,
     merge: usize,
-) -> Vec<T> {
+) -> Result<Vec<T>, String> {
     debug_assert_eq!(rows.len(), grid_h * grid_w * hidden);
     debug_assert_eq!(grid_h % merge, 0);
     debug_assert_eq!(grid_w % merge, 0);
@@ -734,7 +734,7 @@ pub fn channel_major_merge<T: Copy + Default + Send + Sync>(
         }
     } else {
         let per = tokens.div_ceil(n_threads);
-        std::thread::scope(|s| {
+        crate::threads::scope(|s| {
             let mut parts = out.chunks_mut(per * merge_in).enumerate();
             let first = parts.next();
             for (ti, chunk) in parts {
@@ -749,9 +749,9 @@ pub fn channel_major_merge<T: Copy + Default + Send + Sync>(
                     fill_tok(local, dst);
                 }
             }
-        });
+        })?;
     }
-    out
+    Ok(out)
 }
 
 // ============================================================================
@@ -821,7 +821,7 @@ fn tensor_f32_vec(store: &SafetensorsStore, spec: &TensorSpec) -> Result<Vec<f32
     Ok(out)
 }
 
-fn rmsnorm_rows_inplace(x: &mut [f32], weight: &[f32], dim: usize, eps: f32) {
+fn rmsnorm_rows_inplace(x: &mut [f32], weight: &[f32], dim: usize, eps: f32) -> Result<(), String> {
     debug_assert_eq!(weight.len(), dim);
     debug_assert_eq!(x.len() % dim, 0);
     let rows = x.len() / dim;
@@ -839,7 +839,7 @@ fn rmsnorm_rows_inplace(x: &mut [f32], weight: &[f32], dim: usize, eps: f32) {
         norm_chunk(x);
     } else {
         let per = rows.div_ceil(n_threads);
-        std::thread::scope(|s| {
+        crate::threads::scope(|s| {
             let mut parts = x.chunks_mut(per * dim);
             let first = parts.next();
             for chunk in parts {
@@ -848,8 +848,9 @@ fn rmsnorm_rows_inplace(x: &mut [f32], weight: &[f32], dim: usize, eps: f32) {
             if let Some(chunk) = first {
                 norm_chunk(chunk);
             }
-        });
+        })?;
     }
+    Ok(())
 }
 
 /// Host stem of the NemoChonk vision tower: `patch_conv` + `ln_pre` + 2-D interleaved RoPE.
@@ -947,7 +948,7 @@ impl Front {
         patch_rows: &[f32],
         n_patches: usize,
         stop: &(dyn Fn() -> bool + Sync),
-    ) -> Vec<f32> {
+    ) -> Result<Vec<f32>, String> {
         debug_assert_eq!(patch_rows.len(), n_patches * self.row_len);
         let mut x = vec![0.0f32; n_patches * self.hidden];
         gemm_bf16_linear(
@@ -958,9 +959,9 @@ impl Front {
             false,
             host_vision_threads(),
             stop,
-        );
-        rmsnorm_rows_inplace(&mut x, &self.ln_pre, self.hidden, self.eps);
-        x
+        )?;
+        rmsnorm_rows_inplace(&mut x, &self.ln_pre, self.hidden, self.eps)?;
+        Ok(x)
     }
 }
 
@@ -1149,22 +1150,22 @@ pub mod card {
             &self,
             img: &PreparedImage,
             stop: &(dyn Fn() -> bool + Sync),
-        ) -> Patches {
+        ) -> Result<Patches, Error> {
             let n = img.n_patches();
             let rows_f32 = decode_prepared_rows_f32(img, PIXTRAL_MEAN, PIXTRAL_STD);
-            let rows = self.front.embed_rows_f32(&rows_f32, n, stop);
+            let rows = self.front.embed_rows_f32(&rows_f32, n, stop)?;
             let (cos, sin) = rope_2d_interleaved(
                 img.grid_h,
                 img.grid_w,
                 self.front.head_dim,
                 self.front.rope_theta,
             );
-            Patches {
+            Ok(Patches {
                 rows,
                 cos,
                 sin,
                 windows: vec![n],
-            }
+            })
         }
 
         fn patches_from_chw(
@@ -1176,7 +1177,7 @@ pub mod card {
         ) -> Result<Patches, String> {
             let (gh, gw, patch_rows) = chw_to_patch_rows_f32(chw, height, width, self.front.patch)?;
             let n = gh * gw;
-            let rows = self.front.embed_rows_f32(&patch_rows, n, stop);
+            let rows = self.front.embed_rows_f32(&patch_rows, n, stop)?;
             let (cos, sin) =
                 rope_2d_interleaved(gh, gw, self.front.head_dim, self.front.rope_theta);
             Ok(Patches {
@@ -1207,7 +1208,7 @@ pub mod card {
                 &sizes,
                 |i| self.patches_from_prepared(images[i], stop),
                 |i, rows| {
-                    channel_major_merge(rows, images[i].grid_h, images[i].grid_w, hidden, merge)
+                    Ok(channel_major_merge(rows, images[i].grid_h, images[i].grid_w, hidden, merge)?)
                 },
                 stop,
             )
@@ -1280,8 +1281,8 @@ pub mod card {
             self.vit.run(
                 session,
                 &sizes,
-                |i| built[i].lock().unwrap().take().expect("image encoded once"),
-                |i, rows| channel_major_merge(rows, grids[i].0, grids[i].1, hidden, m),
+                |i| Ok(built[i].lock().unwrap().take().expect("image encoded once")),
+                |i, rows| Ok(channel_major_merge(rows, grids[i].0, grids[i].1, hidden, m)?),
                 stop,
             )
         }
@@ -1309,7 +1310,7 @@ pub mod card {
             let hidden = self.front.hidden;
             let merge = self.front.merge;
             let prof = self.vit.profile_one(session, &patches, |rows| {
-                channel_major_merge(rows, gh, gw, hidden, merge)
+                channel_major_merge(rows, gh, gw, hidden, merge).unwrap()
             })?;
             Ok((front_ms, prof))
         }
@@ -1448,7 +1449,7 @@ mod tests {
         // Channel-major unfold: ch0=[1,3,5,7], ch1=[2,4,6,8]
         let rows = vec![1u16, 2, 3, 4, 5, 6, 7, 8];
         assert_eq!(
-            channel_major_merge(&rows, 2, 2, 2, 2),
+            channel_major_merge(&rows, 2, 2, 2, 2).unwrap(),
             vec![1, 3, 5, 7, 2, 4, 6, 8]
         );
 

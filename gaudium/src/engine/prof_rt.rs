@@ -1,5 +1,5 @@
 //! Device-trace windows (`--profile-steps`) of an engine's prefill, decode and batched launches,
-//! shared by the engines that trace their launches (Qwen4, Inkling 2).
+//! for the engine that traces its launches (Qwen4).
 
 use crate::synapse::device::HpuDevice;
 use crate::synapse::profiler::{dump_tsv, summarize, Profiler};
@@ -108,66 +108,5 @@ impl ProfRt {
             self.report(dev, launched)?;
         }
         Ok(())
-    }
-}
-
-/// Opens the trace of `--profile-steps` for an engine that traces its prefill launches only
-/// (decode windows are refused, as is a load with lanes): the profiler and its
-/// trace buffer, allocated in tracked HBM before the engine's plan reads the free HBM.
-pub(crate) fn open_prefill_only(
-    dev: &mut HpuDevice,
-    windows: &[crate::synapse::profiler::ProfileWindow],
-    lanes: usize,
-    label: &'static str,
-) -> Result<Option<ProfRt>, String> {
-    if windows.is_empty() {
-        return Ok(None);
-    }
-    prefill_only_windows(windows, lanes, label)?;
-    let prof = Profiler::new(dev.device_id(), windows.to_vec()).map_err(|e| format!("profiler: {e}"))?;
-    let bytes = prof
-        .required_bytes()
-        .map_err(|e| format!("profiler memory query: {e}"))?;
-    if bytes > 0 {
-        let arena = dev
-            .alloc_arena(bytes, crate::verified::HbmCat::CatOther, "profiler_trace_buffer")
-            .map_err(|e| format!("profiler trace buffer ({bytes} bytes): {e}"))?;
-        prof.set_user_buffer(arena.base())
-            .map_err(|e| format!("profiler set buffer: {e}"))?;
-    }
-    Ok(Some(ProfRt::new(prof, label)))
-}
-
-/// The windows an engine that traces only its single-lane prefill can honour.
-fn prefill_only_windows(
-    windows: &[crate::synapse::profiler::ProfileWindow],
-    lanes: usize,
-    label: &'static str,
-) -> Result<(), String> {
-    if let Some(w) = windows.iter().find(|w| !w.prefill) {
-        return Err(format!(
-            "--profile-steps {}-{}: {label} traces its prefill launches only (write p{}-{})",
-            w.first, w.last, w.first, w.last
-        ));
-    }
-    if lanes > 1 {
-        return Err(format!("--profile-steps: {label} traces single-lane prefill only (--parallel 1)"));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::synapse::profiler::ProfileWindow;
-
-    #[test]
-    fn a_prefill_only_engine_refuses_decode_windows_and_lanes() {
-        let p = ProfileWindow::parse("p0-48").unwrap();
-        let d = ProfileWindow::parse("0-3").unwrap();
-        assert!(prefill_only_windows(&[p.clone()], 1, "inkling2").is_ok());
-        let e = prefill_only_windows(&[p.clone(), d], 1, "inkling2").unwrap_err();
-        assert!(e.contains("p0-3"), "{e}");
-        assert!(prefill_only_windows(&[p], 2, "inkling2").unwrap_err().contains("--parallel 1"));
     }
 }
