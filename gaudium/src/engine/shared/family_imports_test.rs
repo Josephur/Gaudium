@@ -59,24 +59,88 @@ fn planning(path: &[String]) -> bool {
                 "engine::nemochonk::experts::direct_kernels::contracts_wave",
                 "engine::qwen_image::config",
                 "engine::qwen_image::weights",
-                "model_spec::nemochonk",
+                "model_spec",
             ],
         )
 }
 
+type Legacy = (
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+    &'static str,
+);
+
 /// These exact interfaces still cross a boundary today. A removed edge must remove its entry.
 #[rustfmt::skip]
-const LEGACY: &[(&str, &str, &[&str], &str)] = &[
+const LEGACY: &[Legacy] = &[
     ("src/engine/direct_graph.rs", "engine::direct_graph", &["g2cf_exec::runtime::dag::DagBinder", "g2cf_exec::runtime::dag::DagSession", "g2cf_exec::runtime::dag::PreparedDag"], "move graph binding and preparation to the executor"),
     ("src/engine/direct_abi.rs", "engine::direct_abi", &["g2cf_exec::runtime::dag::DagBinder", "g2cf_exec::runtime::dag::DagSession", "g2cf_exec::runtime::dag::StagedKernel"], "move kernel staging out of ABI validation"),
     ("src/engine/direct_windows.rs", "engine::direct_windows", &["g2cf_exec::runtime::dag::DagSession", "g2cf_exec::runtime::dag::StagedKernel"], "move resident kernel staging to the executor"),
     ("src/engine/gemma4/direct/plan.rs", "engine::gemma4::direct::plan", &["engine::direct_owner::STOCK_RESERVE"], "pass the stock reserve into the planner"),
     ("src/engine/gemma4/direct/plan.rs", "engine::gemma4::direct::plan::tests", &["gaudium_card::synapse::recipe_cache::sha256_hex"], "use a host hash for plan fixtures"),
     ("src/engine/inkling2/direct/plan.rs", "engine::inkling2::direct::plan", &["engine::direct_owner", "engine::direct_owner::stock_total", "engine::direct_owner::stock_report", "engine::direct_owner::wide_commands"], "move stock accounting into planning"),
+    ("src/model_spec/mod.rs", "model_spec", &["engine::fp8_graph::split_layer_name"], "move layer name parsing below the engine"),
+    ("src/model_spec/mod.rs", "model_spec", &[
+        "engine::rope::RopeFacts", "engine::rope::card_extension", "engine::rope::Rope",
+        "engine::rope::Rope::native", "engine::rope::Rope::yarn",
+    ], "move rotary position facts and construction below the engine"),
+    ("src/model_spec/helpers.rs", "model_spec::helpers", &["engine::rope::Yarn", "engine::rope::Yarn::new"], "share a host Yarn description"),
+    ("src/model_spec/families.rs", "model_spec::families", &["engine::lm_head::LmHeadPrecision::Bf16"], "share the readout precision type"),
+    ("src/model_spec/parse.rs", "model_spec::parse", &[
+        "engine::lm_head::LmHeadPrecision::Bf16", "engine::moe_autoround::AutoRoundConfig::from_config_root",
+    ], "share readout and quantization configuration below the engine"),
+    ("src/model_spec/types.rs", "model_spec::types", &[
+        "engine::lm_head::LmHeadPrecision", "engine::moe_autoround::ArPlan",
+        "engine::moe_autoround::AutoRoundConfig", "engine::rope::Yarn",
+    ], "share readout, quantization and rotary descriptions below the engine"),
+    ("src/model_spec_rattle.rs", "model_spec::rattle", &[
+        "engine::lm_head::LmHeadPrecision::Bf16", "engine::moe_autoround::AutoRoundConfig::from_config_root",
+        "engine::rope::Yarn", "engine::rope::Yarn::new",
+    ], "convert the bridge result to host configuration types"),
+    ("src/model_spec/tests.rs", "model_spec::tests", &[
+        "engine::model_spec", "engine::moe::supported_shape", "engine::moe::wide_inter",
+    ], "move engine integration assertions into engine tests"),
+    ("src/server/outparse/scan.rs", "server::outparse::scan", &[
+        "gaudium_rattle::server_text::outparse::Words", "gaudium_rattle::server_text::outparse::Words::new",
+    ], "encapsulate Words in the outparse bridge"),
+];
+
+// Retire this table when the checkpoint specification moves out of the engine (#868).
+// Both the public cache formats and their definitions in state are resolved targets.
+#[rustfmt::skip]
+const ENGINE_SPEC: &[Legacy] = &[
+    ("src/model_spec/families.rs", "model_spec::families", &[
+        "engine::nemochonk::spec::NemoChonkSpec", "engine::nemochonk::spec::NemoChonkSpec::from_params_json",
+        "engine::nemochonk::spec::IndexerCacheFormat::Bf16", "engine::nemochonk::spec::IndexerCacheFormat::Fp8Group128",
+        "engine::nemochonk::spec::KvCacheFormat::Bf16", "engine::nemochonk::spec::KvCacheFormat::Fp8Group128F32Scale",
+        "engine::nemochonk::spec::KvCacheFormat::Fp8Group128Ue8m0",
+        "engine::nemochonk::spec::state::IndexerCacheFormat::Bf16", "engine::nemochonk::spec::state::IndexerCacheFormat::Fp8Group128",
+        "engine::nemochonk::spec::state::KvCacheFormat::Bf16", "engine::nemochonk::spec::state::KvCacheFormat::Fp8Group128F32Scale",
+        "engine::nemochonk::spec::state::KvCacheFormat::Fp8Group128Ue8m0",
+    ], "read cache formats from the host specification"),
+    ("src/model_spec/types.rs", "model_spec::types", &["engine::nemochonk::spec::NemoChonkSpec"], "store the host specification"),
+    ("src/model_spec/tests.rs", "model_spec::tests", &["engine::nemochonk::spec::tests::NANO_PARAMS"], "use the host specification fixture"),
 ];
 
 fn engine_rule(from: &[String], to: &[String]) -> Option<&'static str> {
-    if starts(from, "model_spec::nemochonk") && starts(to, "engine") {
+    if starts(to, "gaudium_rattle") {
+        let topic = match from.join("::").as_str() {
+            "gguf::rattle" => "gaudium_rattle::gguf",
+            "model_text::rattle_chat" => "gaudium_rattle::model_text",
+            "model_spec::rattle" => "gaudium_rattle::model_spec",
+            "engine::nemochonk::spec::rattle" | "model_spec::nemochonk::rattle" => {
+                "gaudium_rattle::nemochonk_spec"
+            }
+            "server::jinja::rattle" => "gaudium_rattle::server_text::jinja",
+            "server::outparse::rattle" => "gaudium_rattle::server_text::outparse",
+            _ => return Some("raw OpenRattle dependency outside its host bridge"),
+        };
+        if !starts(to, topic) {
+            return Some("OpenRattle bridge depends on a different topic");
+        }
+    }
+    if starts(from, "model_spec") && starts(to, "engine") {
         return Some("checkpoint specification depends on the engine");
     }
     let source = family(from);
@@ -142,6 +206,10 @@ fn engine_rule(from: &[String], to: &[String]) -> Option<&'static str> {
 
 fn engine_violations(tree: &Tree, require_legacy: bool) -> BTreeSet<String> {
     let mut bad = BTreeSet::new();
+    // Never allow the old paths through the engine compatibility re-export.
+    let old_spec = tree.modules.contains(&segments("engine::nemochonk::spec"))
+        && !tree.modules.contains(&segments("model_spec::nemochonk"));
+    let legacy = LEGACY.iter().chain(ENGINE_SPEC.iter().filter(|_| old_spec));
     let mut legacy_seen = BTreeSet::new();
     let mut worker_name = false;
     for (index, r) in tree.references.iter().enumerate() {
@@ -151,13 +219,6 @@ fn engine_violations(tree: &Tree, require_legacy: bool) -> BTreeSet<String> {
             .import
             .as_ref()
             .is_some_and(|(name, public)| *public && name == "*");
-        if !wildcard_export
-            && owner.is_none()
-            && !planning(from)
-            && !has_prefix(from, &["engine::shared", "server::images"])
-        {
-            continue;
-        }
         for target in tree.targets(index) {
             if wildcard_export
                 && (target == ["engine"]
@@ -173,7 +234,7 @@ fn engine_violations(tree: &Tree, require_legacy: bool) -> BTreeSet<String> {
                 continue;
             };
             let name = target.join("::");
-            if LEGACY.iter().any(|(file, module, allowed, _)| {
+            if legacy.clone().any(|(file, module, allowed, _)| {
                 r.site.file == *file
                     && from.join("::") == *module
                     && allowed.contains(&name.as_str())
@@ -207,7 +268,7 @@ fn engine_violations(tree: &Tree, require_legacy: bool) -> BTreeSet<String> {
         }
     }
     if require_legacy {
-        for &(file, _, paths, removal) in LEGACY {
+        for &(file, _, paths, removal) in legacy {
             for &path in paths {
                 if !legacy_seen.contains(&(file, path.to_owned())) {
                     bad.insert(format!(
@@ -314,6 +375,8 @@ fn no_sibling_model_family_imports() {
         "engine::direct_prompt",
         "engine::direct_gdn::graph",
         "engine::shared::wave_graph",
+        "model_spec",
+        "model_spec::parse",
     ] {
         assert!(tree.modules.contains(&segments(module)), "missing {module}");
     }
@@ -504,6 +567,115 @@ fn prompt_and_graph_planners_accept_data_but_reject_family_and_device_aliases() 
 }
 
 #[test]
+fn model_spec_root_and_children_only_keep_named_engine_edges() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[
+            ("src/lib.rs", "mod model_spec;"),
+            (
+                "src/model_spec/mod.rs",
+                r#"
+            use crate::engine::rope::{Rope, Yarn};
+            use g2cf_exec::runtime::dag::DagSession;
+            mod parse;
+        "#,
+            ),
+            (
+                "src/model_spec/parse.rs",
+                r#"
+            use crate::engine::lm_head::LmHeadPrecision::{Bf16, Fp8};
+            use crate::engine::nemochonk::spec::NemoChonkSpec;
+            use gaudium_card::synapse as backend;
+        "#,
+            ),
+        ],
+    );
+    let bad = engine_violations(&tree, false);
+    assert_eq!(bad.len(), 5, "{bad:#?}");
+    for expected in [
+        "[model_spec] -> engine::rope::Yarn: checkpoint specification depends on the engine",
+        "[model_spec] -> g2cf_exec::runtime::dag::DagSession: device dependency in planning or contracts",
+        "[model_spec::parse] -> engine::lm_head::LmHeadPrecision::Fp8: checkpoint specification depends on the engine",
+        "[model_spec::parse] -> engine::nemochonk::spec::NemoChonkSpec: checkpoint specification depends on the engine",
+        "[model_spec::parse] -> gaudium_card::synapse: device dependency in planning or contracts",
+    ] {
+        assert!(bad.iter().any(|e| e.ends_with(expected)), "{bad:#?}");
+    }
+}
+
+#[test]
+fn engine_spec_exceptions_expire_with_the_move_to_model_spec() {
+    for (owner, spec, expected) in [
+        ("pub mod spec {}", "", 0),
+        (
+            "pub use crate::model_spec::nemochonk as spec;",
+            "pub mod nemochonk {}",
+            1,
+        ),
+    ] {
+        let root = format!("mod engine {{ mod nemochonk {{ {owner} }} }} mod model_spec;");
+        let model = format!("mod types; {spec}");
+        let tree = fixture(
+            "src/lib.rs",
+            &[
+                ("src/lib.rs", &root),
+                ("src/model_spec/mod.rs", &model),
+                (
+                    "src/model_spec/types.rs",
+                    "use crate::engine::nemochonk::spec::NemoChonkSpec;",
+                ),
+            ],
+        );
+        let bad = engine_violations(&tree, false);
+        assert_eq!(bad.len(), expected, "{bad:#?}");
+    }
+}
+
+#[test]
+fn host_imports_openrattle_only_through_the_matching_bridge() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        mod model_spec {
+            mod rattle {
+                use gaudium_rattle::model_spec as rt;
+                use gaudium_rattle::media;
+                fn parse(_: rt::Spec) {}
+            }
+        }
+        mod gguf {
+            mod rattle {
+                pub use gaudium_rattle::gguf as raw;
+                pub use gaudium_rattle::gguf::*;
+            }
+        }
+        mod engine {
+            mod direct_prompt {
+                use gaudium_rattle::media;
+                use crate::gguf::rattle::raw::Room;
+                use crate::gguf::rattle::Span;
+            }
+        }
+        mod other { use ::gaudium_rattle::model_spec; }
+    "#,
+        )],
+    );
+    let bad = engine_violations(&tree, false);
+    assert_eq!(bad.len(), 5, "{bad:#?}");
+    for expected in [
+        "[model_spec::rattle] -> gaudium_rattle::media: OpenRattle bridge depends on a different topic",
+        "[engine::direct_prompt] -> gaudium_rattle::media: raw OpenRattle dependency outside its host bridge",
+        "[engine::direct_prompt] -> gaudium_rattle::gguf::Room: raw OpenRattle dependency outside its host bridge",
+        "[engine::direct_prompt] -> gaudium_rattle::gguf::Span: raw OpenRattle dependency outside its host bridge",
+        "[other] -> gaudium_rattle::model_spec: raw OpenRattle dependency outside its host bridge",
+    ] {
+        assert!(bad.iter().any(|e| e.ends_with(expected)), "{bad:#?}");
+    }
+}
+
+#[test]
 fn checkpoint_spec_can_be_reexported_by_the_engine_but_cannot_depend_on_it() {
     let tree = fixture(
         "src/lib.rs",
@@ -513,7 +685,7 @@ fn checkpoint_spec_can_be_reexported_by_the_engine_but_cannot_depend_on_it() {
         mod model_spec {
             pub mod nemochonk {
                 use crate::json::JsonValue;
-                use gaudium_rattle::nemochonk_spec as rt;
+                mod rattle { use gaudium_rattle::nemochonk_spec as rt; }
                 pub struct NemoChonkSpec;
                 mod invalid {
                     use crate::engine::nemochonk::cards as live;
@@ -901,6 +1073,34 @@ fn absolute_sdk_paths_ignore_local_aliases() {
             "src/lib.rs:{line} [engine::direct_prompt] -> g2cf_exec::runtime::dag::{name}:"
         );
         assert!(bad.iter().any(|e| e.starts_with(&edge)), "{bad:#?}");
+    }
+}
+
+#[test]
+fn absolute_sdk_expressions_after_match_and_in_ignore_local_aliases() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        mod engine {
+            mod direct_prompt {
+                use crate::neutral as g2cf_exec;
+                fn check() {
+                    match ::g2cf_exec::runtime::signal_restore_status() { _ => {} }
+                    'scan: for _ in ::g2cf_exec::runtime::signal_restore_status() { break 'scan; }
+                    match g2cf_exec::local() { _ => {} }
+                }
+            }
+        }
+    "#,
+        )],
+    );
+    let bad = engine_violations(&tree, false);
+    assert_eq!(bad.len(), 2, "{bad:#?}");
+    for line in [6, 7] {
+        let edge = format!("src/lib.rs:{line} [engine::direct_prompt] -> g2cf_exec::runtime::signal_restore_status: device dependency in planning or contracts");
+        assert!(bad.contains(&edge), "{bad:#?}");
     }
 }
 

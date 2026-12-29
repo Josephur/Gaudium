@@ -610,7 +610,18 @@ impl Tree {
                     if t.get(i + 1).is_some_and(|x| x.0 == Tok::Sep)
                         && !matches!(
                             w.as_str(),
-                            "return" | "as" | "impl" | "for" | "dyn" | "yield"
+                            "return"
+                                | "as"
+                                | "impl"
+                                | "for"
+                                | "dyn"
+                                | "yield"
+                                | "match"
+                                | "in"
+                                | "if"
+                                | "while"
+                                | "break"
+                                | "let"
                         ) =>
                 {
                     let mut path = vec![w.clone()];
@@ -780,12 +791,14 @@ impl Tree {
                 None => continue,
             };
             // A glob lookup appends a name before it knows where the namespace lives.
-            // Follow SDK and Synapse glob members even outside the source tree.
+            // Follow SDK, Synapse and OpenRattle glob members even outside the source tree.
             // Other external globs may expose host data alongside local items.
             let namespace = &target[..target.len() - glob_tail];
             let glob_tail = if self.modules.contains(namespace)
-                || has_prefix(&target, &["g2cf_exec", "gaudium_card::synapse"])
-            {
+                || has_prefix(
+                    &target,
+                    &["g2cf_exec", "gaudium_card::synapse", "gaudium_rattle"],
+                ) {
                 0
             } else {
                 glob_tail
