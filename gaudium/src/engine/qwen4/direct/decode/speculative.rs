@@ -297,7 +297,7 @@ pub(super) fn run(
     // Retire observers before closing the SDK on all return and unwind paths.
     let mut taps = None;
     let mut serving = false;
-    let mut last = LastReply::default();
+    let mut last = OwnerEnd::new(&load.teardown);
     let outcome = (|| -> Result<()> {
         lease.verify()?;
         let mut on = load.options.reader.configure(&mut session, &lease, load.verbose)?;
@@ -345,7 +345,7 @@ pub(super) fn run(
         }
         let mut left = Left::Whole;
         while let Some(request) = crate::engine::direct_host::next_request(&requests, |stop| owner.idle(stop))? {
-            let admitted = admit_for(
+            let (k, budget) = match admit_for(
                 &request.prompt,
                 &request.params,
                 cfg.max_k(),
@@ -354,12 +354,11 @@ pub(super) fn run(
             ).map_err(Into::into).and_then(|plan| {
                 owner.before_request(&mut on)?;
                 Ok(plan)
-            });
-            let (k, budget) = match admitted {
+            }) {
                 Ok(plan) => plan,
                 Err(e) => {
-                    last.reply = Some(request.reply);
-                    return Err(e);
+                    left = last.fail_request(request.reply, e)?;
+                    break;
                 }
             };
             let ple_before = ple.direct_stats();
@@ -396,7 +395,7 @@ pub(super) fn run(
             }
             if let Some(end) = last.finish_request(
                 request.reply, readouts, |status| live.end_request_with(status),
-                || owner.verify(), &load.teardown,
+                || owner.verify(),
             )? {
                 left = end;
                 break;
@@ -410,17 +409,18 @@ pub(super) fn run(
     }
     ple.log_direct_stats("total");
     live.set_phase("closing", "releasing Direct-SCAL block verifier");
-    let looked = reports::last_look(&mut session);
-    let outcome = outcome.map_err(|e| if serving { e } else { crate::engine::direct_refusal::settled_or_noted(e.to_string(), &mut session, &load.teardown).into() });
-    let retired = taps.map_or(Ok(()), Taps::close);
-    #[cfg(feature = "rapid-family")]
-    let drained_error = rapid.is_some() && outcome.is_err() && retired.is_ok();
-    last.close(outcome, retired, || {
-        let closed = reports::end(session, looked);
-        #[cfg(feature = "rapid-family")]
-        crate::engine::rapid_family::drained(drained_error, closed.is_ok());
-        closed
-    }, &load.teardown)
+    last.close(
+        serving,
+        outcome,
+        session,
+        || taps.map_or(Ok(()), Taps::close),
+        |outcome_err, retired_ok, closed_ok| {
+            #[cfg(feature = "rapid-family")]
+            crate::engine::rapid_family::drained(rapid.is_some() && outcome_err && retired_ok, closed_ok);
+            #[cfg(not(feature = "rapid-family"))]
+            let _ = (outcome_err, retired_ok, closed_ok);
+        },
+    )
 }
 
 #[cfg(test)]
@@ -472,6 +472,160 @@ mod tests {
                     assert_eq!(done.unwrap_err().downcast::<PickRejected>().unwrap().0, WORK);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn verifier_owner_delivers_errors_before_blocked_or_panicking_close() {
+        // Nonfatal NotFinite + VisionReport keeps the owner reusable for the next request.
+        {
+            let (commands, rx) = mpsc::sync_channel::<Request>(0);
+            let teardown = Teardown::default();
+            let note = teardown.clone();
+            let live = crate::live_report::LiveReporter::in_memory("gaudium", "test", "engine");
+            let profile = live.profile_handle();
+            let worker = thread::spawn(move || {
+                let mut last = OwnerEnd::new(&note);
+                let outcome = (|| -> Result<()> {
+                    let first = rx.recv().unwrap();
+                    live.begin_request(1, "K=0", "");
+                    let r1 = finish_readouts(
+                        Err(NotFinite.into()),
+                        || Ok(Some(VisionReport { images: 1, ..Default::default() })),
+                        || Ok(()),
+                    );
+                    assert!(last.finish_request(first.reply, r1, |s| live.end_request_with(s), || Ok(()))?.is_none());
+                    let second = rx.recv().unwrap();
+                    live.begin_request(1, "K=0", "");
+                    let r2 = finish_readouts(
+                        Ok(GenReport { generated_tokens: vec![5], ..Default::default() }),
+                        || Ok(Some(VisionReport { images: 2, ..Default::default() })),
+                        || Ok(()),
+                    );
+                    assert!(last.finish_request(second.reply, r2, |s| live.end_request_with(s), || Ok(()))?.is_none());
+                    assert!(rx.recv().is_err());
+                    Ok(())
+                })();
+                last.close(
+                    true,
+                    outcome,
+                    HookSession { look: Some(|| {}), end: || Ok(()) },
+                    || Ok::<_, &'static str>(()),
+                    |_, _, _| {},
+                )
+                .map_err(|e| e.to_string())
+            });
+            let mut engine = test_verifier_engine(commands, worker, profile, teardown.clone());
+            let rej = engine
+                .generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {})
+                .unwrap_err();
+            assert_eq!(rej, crate::engine::direct_batch_pick::NOT_FINITE);
+            assert!(!engine.is_poisoned());
+            let ok = engine
+                .generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {})
+                .unwrap();
+            assert_eq!(ok.generated_tokens, [5]);
+            assert_eq!(engine.last_vision_report().unwrap().images, 2);
+            drop(engine);
+            assert_eq!(*teardown.lock().unwrap(), None);
+        }
+
+        // NotFinite + vision finalization failure delivers both causes before a blocked close and
+        // preserves the fuller close chain (and after_session flags) once close completes.
+        {
+            let (commands, rx) = mpsc::sync_channel::<Request>(0);
+            let (entered_tx, entered_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let flags = Arc::new(Mutex::new(None));
+            let flags_w = flags.clone();
+            let teardown = Teardown::default();
+            let note = teardown.clone();
+            let live = crate::live_report::LiveReporter::in_memory("gaudium", "test", "engine");
+            let profile = live.profile_handle();
+            let worker = thread::spawn(move || {
+                let mut last = OwnerEnd::new(&note);
+                let outcome = (|| -> Result<()> {
+                    let request = rx.recv().unwrap();
+                    live.begin_request(1, "K=0", "");
+                    let readouts = finish_readouts(
+                        Err(NotFinite.into()),
+                        || Err("vision report failed".into()),
+                        || Ok(()),
+                    );
+                    let _ = last.finish_request(request.reply, readouts, |s| live.end_request_with(s), || Ok(()))?;
+                    Ok(())
+                })();
+                last.close(
+                    true,
+                    outcome,
+                    HookSession {
+                        look: Some(|| {}),
+                        end: move || {
+                            entered_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                            Err("session".into())
+                        },
+                    },
+                    || Ok::<_, &'static str>(()),
+                    move |outcome_err, retired_ok, closed_ok| {
+                        *flags_w.lock().unwrap() = Some((outcome_err, retired_ok, closed_ok));
+                    },
+                )
+                .map_err(|e| e.to_string())
+            });
+            let mut engine = test_verifier_engine(commands, worker, profile, teardown.clone());
+            let expected_early = format!("{}; then vision report failed", crate::engine::direct_batch_pick::NOT_FINITE);
+            let told = engine
+                .generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {})
+                .unwrap_err();
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(told, expected_early);
+            assert!(engine.is_poisoned());
+            assert_eq!(teardown.lock().unwrap().as_deref(), Some(expected_early.as_str()));
+            release_tx.send(()).unwrap();
+            drop(engine);
+            let full = teardown.lock().unwrap().clone().unwrap();
+            assert_eq!(full, format!("{expected_early}; then Direct-SCAL close: session"));
+            assert!(full.contains(&told));
+            assert_eq!(*flags.lock().unwrap(), Some((true, true, false)));
+        }
+
+        // Pre-request admission/before_request error delivers before a panicking close.
+        {
+            let (commands, rx) = mpsc::sync_channel::<Request>(0);
+            let teardown = Teardown::default();
+            let note = teardown.clone();
+            let live = crate::live_report::LiveReporter::in_memory("gaudium", "test", "engine");
+            let profile = live.profile_handle();
+            let worker = thread::spawn(move || {
+                let mut last = OwnerEnd::new(&note);
+                let outcome = (|| -> Result<()> {
+                    let request = rx.recv().unwrap();
+                    let _ = last.fail_request(request.reply, "before_request failed".into())?;
+                    Ok(())
+                })();
+                last.close(
+                    true,
+                    outcome,
+                    HookSession {
+                        look: Some(|| {}),
+                        end: || panic!("verifier session close panic"),
+                    },
+                    || Ok::<_, &'static str>(()),
+                    |_, _, _| {},
+                )
+                .map_err(|e| e.to_string())
+            });
+            let mut engine = test_verifier_engine(commands, worker, profile, teardown.clone());
+            let told = engine
+                .generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {})
+                .unwrap_err();
+            assert_eq!(told, "before_request failed");
+            assert!(engine.is_poisoned());
+            drop(engine);
+            let full = teardown.lock().unwrap().clone().unwrap();
+            assert_eq!(full, "before_request failed; then Direct-SCAL owner panicked");
+            assert!(full.contains(&told));
         }
     }
 
