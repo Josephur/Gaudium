@@ -1,6 +1,6 @@
 # Gaudium contributor instructions
 
-Gaudium is a clean-room Rust inference engine for Intel Gaudi 2 (HL-225). The sibling G2CFirm project owns custom Stage-5 ARC firmware and its shared ABI.
+Gaudium is a clean-room inference engine for Intel Gaudi 2 (HL-225). Use **OpenRattle** for new and migrated host code. Use **assembly where measurements show it is faster**. G2CFirm remains an independent project and owns custom Stage-5 ARC firmware and its shared ABI.
 
 **Before editing**, read the gitignored `AGENTS.local.md` if present. Check the main checkout if your worktree lacks it. Use it for site operations, current serving configuration, model paths and sprint priorities. Keep site details out of tracked files.
 
@@ -16,7 +16,7 @@ Gaudium is a clean-room Rust inference engine for Intel Gaudi 2 (HL-225). The si
 - For model or feature work, follow §3b–3c. A working demo does not complete model support.
 - For performance work, start with §1a. For hardware questions, follow §2.
 - Before opening a card, follow §6 and the local queue rules. After testing, follow §8.
-- RustyBends verification is paused (§3). Run the host checks in §4.
+- Verify critical invariants with OpenRattle (§3). Only RustyBends verification is paused. Run the host checks in §4.
 
 ## 1. Design for Gaudi 2
 
@@ -61,11 +61,17 @@ For Gaudi 2 hardware questions, consult **both Gaudi Grimoire MCP and web search
 
 ## 3. Runtime and verification
 
-Write engine logic in `gaudium/src/` (and shared base/card crates in `gaudium/base/src/` and `gaudium/card/src/`), device kernels and graph glue in `kernels/`, and browser code in `ui/`. Use stable Rust with `~/.cargo/bin` first on PATH. Build kernels with `tpc-clang` and the Gaudi SDK headers on the SDK host or container.
+OpenRattle is the primary host language and compiler. Set `RATTLE_HOME` explicitly to the pinned OpenRattle source checkout with its built compiler and standard library. Check the revision and build identity before use. Never substitute legacy Rattle or rely on a `rattle` found on `PATH`. The tool names under `tools/rattle/` and Cargo feature names are retained for compatibility.
 
-The default build copies `gaudium/snapshot/src/verified_snapshot.rs` into `OUT_DIR/verified.rs`. Keep the opt-in `rusty-bends` feature intact. Unless explicitly asked to resume verification, leave `.bend` files, Lean proofs, `gaudium/rusty-bends.lock` and `rusty-bends-build/` untouched. Skip Lean verdicts and mutation tests.
+Keep OpenRattle modules in `gaudium/rattle/rt/`. Share existing source where OpenRattle can compile it directly. During the migration, keep the Rust engine in `gaudium/src/` and the shared crates in `gaudium/base/src/` and `gaudium/card/src/` working with stable Rust (`~/.cargo/bin` first on `PATH`). Keep device kernels and graph glue in `kernels/` and browser code in `ui/`. Build TPC C and assembly with the device toolchain (`tpc-clang` and Gaudi SDK headers on the SDK host or container).
 
-You may relax a historical cap in the snapshot or replace its caller with a Rust helper. For every edited snapshot function and new safety-critical decision, add a fast Rust test and a one-line invariant. This includes memory accounting, bounds, alignment, slot or cache conservation and device addresses.
+For host or device assembly, keep a reference implementation, test equivalence and guard target features. Confirm which instructions ran. Apply §1a and §5 to the exact workload before promoting a faster path.
+
+Prioritize OpenRattle proofs of bounds, address arithmetic, resource accounting, command validation and state transitions. Record the exact properties checked, assumptions and uncovered boundaries. A whole-binary proof is optional. An unproved link or a passing test supplies no proof. Retain runtime checks at FFI, device and input boundaries.
+
+The default build copies `gaudium/snapshot/src/verified_snapshot.rs` into `OUT_DIR/verified.rs`. Keep the opt-in `rusty-bends` feature intact. Unless explicitly asked to resume RustyBends verification, leave `.bend` files, Lean proofs, `gaudium/rusty-bends.lock` and `rusty-bends-build/` untouched. Skip RustyBends Lean verdicts and RustyBends mutation tests.
+
+You may relax a historical cap in the snapshot or replace its caller with a shared helper. For every edited snapshot function and new safety-critical decision, add a fast Rust test and a one-line invariant. This includes memory accounting, bounds, alignment, slot or cache conservation and device addresses.
 
 ```rust
 // TODO(rusty-bends-overhaul): <invariant to prove>
@@ -110,7 +116,7 @@ Host tests require OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3` and the `openssl` 
 tools/hygiene.sh
 ```
 
-The compiler must print no warning. CI checks every target with `RUSTFLAGS=-Dwarnings`, by default and with the features `q4-direct-single`, `q4-direct-t64-trim`, `rapid-family` and `rapid-stage`. It does not cover the builds with Rattle: run `tools/rattle/cargo check --all-targets --features rattle-trial` when you touch code they use. Delete code that nothing uses, and mark a helper only tests use `#[cfg(test)]`.
+The compiler must print no warning. CI checks every target with `RUSTFLAGS=-Dwarnings`, by default and with the features `q4-direct-single`, `q4-direct-t64-trim`, `rapid-family` and `rapid-stage`. CI does not cover OpenRattle. When changing code in the mixed build, run `tools/rattle/cargo check --locked --all-targets --features rattle-trial` and the affected tests with the same wrapper and feature. For changes to proved code or contracts under `gaudium/rattle/rt/`, also set `RATTLE_PROOFS` to a writable Bazel output directory and run `tools/rattle/prove`. Delete code that nothing uses, and mark a helper only tests use `#[cfg(test)]`.
 
 Rapid's NemoChonk runner is engine code behind the feature `rapid-stage`. Keep each of its entry points in the engine under that feature and beside the served code, never in place of it, so that a build without the feature stays the same. CI runs Rapid's tests. Run `python3 -B -m unittest tools/tests/test_rapid.py` when you change the tool.
 
@@ -176,4 +182,4 @@ After card tests leave the live server running in the configuration specified by
 
 ## 9. PR handoff
 
-For performance changes, reviewers must check the §1a profile against the actual target and return unmatched claims for measurement. Include §4 results, applicable §3c coverage, reasons for specializations, §5 measurements and gaps, new or changed verification invariants and any required G2CFirm image or ABI version. After maintainer approval, squash merge with an explicit subject and body without machine-generated trailers. Then open issues for what is left, remove the worktree and delete the branch.
+For performance changes, reviewers must check the §1a profile against the actual target and return unmatched claims for measurement. Include §4 results, applicable §3c coverage, reasons for specializations, §5 measurements and gaps, new or changed verification invariants and any required G2CFirm image or ABI version. For OpenRattle changes, report the compiler revision, proof scope and any unproved links. For assembly, include selection and equivalence evidence. After maintainer approval, squash merge with an explicit subject and body without machine-generated trailers. Then open issues for what is left, remove the worktree and delete the branch.
