@@ -39,7 +39,7 @@ pub fn serve(how: &str) -> ! {
 
 /// This program as such a process.
 fn trial(how: &str) -> Command {
-    let mut c = program(ARGUMENT);
+    let mut c = program(ARGUMENT).unwrap();
     c.arg(how);
     c
 }
@@ -144,7 +144,7 @@ pub fn a_picture_or_a_packet_above_the_limit_is_refused() {
         (small_hevc([90, 60]), "frame 0: HEVC of 32x32 pixels; the file allows 16x16"),
     ] {
         let open = |gone: &dyn Fn() -> bool| -> Result<Box<dyn Pictures>, String> {
-            Ok(Box::new(Decoder::spawn(program(ARGUMENT), track.codec, (16, 16), (16, 16), gone)?))
+            Ok(Box::new(Decoder::spawn(program(ARGUMENT)?, track.codec, (16, 16), (16, 16), gone)?))
         };
         assert_eq!(track::decode_parts_or_in_order(1, &track, &file, &[0], &Ok, &|| None, &open).unwrap_err(), why);
     }
