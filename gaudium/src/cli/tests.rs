@@ -2169,3 +2169,27 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
         );
     }
 }
+
+#[test]
+fn direct_decode_capture_is_a_front_option_without_nic_requirements() {
+    use gaudium::engine::option_support::DirectEngine;
+
+    let mut args = ["gaudium", "--tap-capture", "out", "--tap-capture-tensors", "L30_out", "--generate"]
+        .into_iter().map(str::to_owned).collect();
+    let (front, _) = super::options::parse_front(&mut args).unwrap();
+    assert_eq!(args, ["gaudium", "--generate"]);
+    assert!(front.captures() && front.captures_decode() && front.standalone() && front.routed());
+    assert!(!front.taps() && !front.load_only());
+    for engine in [DirectEngine::Qwen3, DirectEngine::Gemma4, DirectEngine::NemoChonk] {
+        super::direct::check_controls(engine, &front, false, false);
+    }
+
+    for (tensors, captures_decode) in [("prompt_logits", false), ("prompt_logits,L30_out", true)] {
+        let mut args = ["gaudium", "--tap-capture", "out", "--tap-capture-tensors", tensors, "--serve"]
+            .into_iter().map(str::to_owned).collect();
+        let (front, _) = super::options::parse_front(&mut args).unwrap();
+        assert_eq!(args, ["gaudium", "--serve"]);
+        assert!(front.captures() && front.routed() && !front.taps());
+        assert_eq!(front.captures_decode(), captures_decode);
+    }
+}

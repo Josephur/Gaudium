@@ -16,8 +16,8 @@ pub(super) const MAX_PREFIX_SLOTS: u64 = 4096;
 pub(super) struct DirectFront {
     count: usize,
     taps: usize,
-    /// `--tap-capture` of prompt rows alone, which the host has without a tap.
     capture: usize,
+    decode_capture: bool,
     store: usize,
     steer: usize,
     edit: usize,
@@ -72,9 +72,13 @@ impl DirectFront {
         self.taps > 0
     }
 
-    /// Whether a capture of prompt rows is among them.
+    /// Whether the options ask for prompt rows, decode rows, or both.
     pub(super) fn captures(&self) -> bool {
         self.capture > 0
+    }
+
+    pub(super) fn captures_decode(&self) -> bool {
+        self.decode_capture
     }
 
     /// Whether a prompt-store option is among them.
@@ -337,7 +341,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let front = DirectFront {
         count: front_count,
         taps: direct_tap_args,
-        capture: if nic_options.captures_prompts_only() { capture_args } else { 0 },
+        capture: capture_args,
+        decode_capture: capture_args != 0 && !nic_options.captures_prompts_only(),
         store: direct_store_args,
         steer: direct_steer_args,
         edit: edit_args,

@@ -282,6 +282,10 @@ pub fn check_controls(engine: DirectEngine, front: &DirectFront, q4_profile: boo
     if !front.standalone() || !takes_steering(engine, front) {
         refuse_front(front);
     }
+    if front.captures_decode() && !matches!(engine, DirectEngine::Qwen3 | DirectEngine::Gemma4 | DirectEngine::NemoChonk) {
+        eprintln!("FAIL: {} is unavailable for this Direct engine", gaudium::nic::options::CAPTURE_FLAG);
+        std::process::exit(2);
+    }
     check_tap_profile(engine, front, q4_profile, stock_profile);
 }
 
@@ -329,7 +333,7 @@ fn takes_steering(engine: DirectEngine, front: &DirectFront) -> bool {
 
 fn refuse_front(front: &DirectFront) -> ! {
     front.refuse_retired();
-    eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, a --tap-capture of prompt rows, --steer on Qwen3, Gemma 4 and Muse Glimmer, --prompt-store and --load-threads)");
+    eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --tap-capture, --steer on Qwen3, Gemma 4 and Muse Glimmer, --prompt-store and --load-threads)");
     std::process::exit(2);
 }
 
