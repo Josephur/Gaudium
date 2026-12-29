@@ -15,6 +15,7 @@
 //!   waits ([`Fetch`]) until another has brought it there; then it comes to the card like any other
 //!   prompt of the host memory. The lanes between them only ever wait for the store's lock, which
 //!   both hold for one small copy at a time.
+use crate::threads::{self, JoinHandle};
 use super::direct_host::{covered, extents, named, sum_block, with_copies, HostSide, SavedRows};
 use super::qwen3::host_tier::{idle_long_enough, in_pieces, range_pieces, RowSet};
 use super::qwen3::prefix_cache::{shared_rows, FileStats, ImageId, PrefixCache};
@@ -37,7 +38,6 @@ use std::{
         mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError},
         Arc, Mutex,
     },
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -374,7 +374,7 @@ impl Card for Piped {
         let mut out = Vec::with_capacity(bytes);
         while out.len() < bytes {
             if self.at == self.buf.len() {
-                (self.buf, self.at) = (self.parts.recv().map_err(|_| "a request needed the card")?, 0);
+                (self.buf, self.at) = (crate::threads::recv(&self.parts).map_err(|_| "a request needed the card")?, 0);
             }
             let n = (bytes - out.len()).min(self.buf.len() - self.at);
             out.extend_from_slice(&self.buf[self.at..self.at + n]);
@@ -524,7 +524,7 @@ impl Saver {
             std::thread::sleep(Duration::from_millis(2));
         }
         if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
+            let _ = threads::wait(writer);
         }
         true
     }
@@ -539,7 +539,8 @@ impl Saver {
         let (tx, rx) = sync_channel(1);
         let (rows, key) = (held.rows, name(held.form, &held.ids));
         let (drive, done, tally) = (self.drive.clone(), Arc::clone(&self.done), Arc::clone(&self.tally));
-        let writer = std::thread::Builder::new().name("prompt-write".into()).spawn(move || {
+        let builder = std::thread::Builder::new().name("prompt-write".into());
+        let writer = threads::spawn_on(builder, move || {
             let (t0, Held { form, rows, ids, .. }) = (Instant::now(), held);
             let settle = || done.lock().unwrap_or_else(|e| e.into_inner()).insert(name(form, &ids));
             let store = &drive.stores[form];
@@ -1137,7 +1138,8 @@ impl Files {
         let saver = match save {
             true => {
                 let shelf = Arc::clone(&shelf);
-                Some(std::thread::Builder::new().name("prompt-save".into()).spawn(move || shelf.keep_saving())?)
+                let builder = std::thread::Builder::new().name("prompt-save".into());
+                Some(threads::spawn_on(builder, move || shelf.keep_saving())?)
             }
             false => None,
         };

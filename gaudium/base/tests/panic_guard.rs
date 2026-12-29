@@ -57,6 +57,7 @@ fn until(file: &Path) {
 
 /// Not a test of its own: does nothing without a case. The case is what is wrong, the kind of the panic, and a folder.
 #[test]
+#[allow(unsafe_code)]
 fn child() {
     static QUEUED: AtomicU32 = AtomicU32::new(0);
     static PANICS: AtomicU32 = AtomicU32::new(0);
@@ -69,25 +70,70 @@ fn child() {
     take_the_handlers();
     signals::reassert();
     // (in the case `race` the kind is the limit)
-    let limit = if hangs || how.starts_with("sent") { SHORT } else { Duration::from_secs(20) };
+    let limit = if hangs || how.starts_with("sent") || how == "second-watch-safe" { SHORT } else { Duration::from_secs(20) };
     let (kind, limit) = if how == "race" { (0, Duration::from_micros(200 * kind as u64)) } else { (kind, limit) };
     panic_guard::set_limit(limit);
     // (a server is not alone: there a stop from outside may come too)
     if !how.contains("server") {
         panic_guard::only_the_guard_may_stop();
     }
+    match how {
+        "second-watch-open" => panic_guard::panic_in_watch_while_open_for_test(),
+        "second-watch-safe" => panic_guard::panic_in_watch_when_safe_for_test(),
+        "second-leave-open" => panic_guard::panic_in_leave_while_open_for_test(),
+        "second-leave-safe" => panic_guard::panic_in_leave_when_safe_for_test(),
+        _ => {}
+    }
     let card = panic_guard::opening().unwrap();
     let start = Instant::now();
     // the cases where somebody else sends a signal
     let how_waits = how.starts_with("sent");
-    if how_waits {
+    let mut restart_pipe: Option<(i32, i32, std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<(isize, u8)>)> = None;
+    if how == "sent-ill-restart" || how == "sent-trap-restart" {
+        extern "C" {
+            fn pipe2(fds: *mut i32, flags: i32) -> i32;
+            fn read(fd: i32, buf: *mut std::ffi::c_void, n: usize) -> isize;
+        }
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` has room for 2 file descriptors.
+        assert_eq!(unsafe { pipe2(fds.as_mut_ptr(), 0o2_000_000) }, 0);
+        let (rd, wr) = (fds[0], fds[1]);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_r = std::sync::Arc::clone(&done);
+        let ready = dir.join("ready");
+        let handle = std::thread::spawn(move || {
+            std::fs::write(ready, this_thread().to_string()).unwrap();
+            let mut byte = 0u8;
+            // SAFETY: raw `read(2)` on our own pipe; without SA_RESTART an outside signal breaks it with EINTR.
+            let n = unsafe { read(rd, (&mut byte as *mut u8).cast(), 1) };
+            done_r.store(true, SeqCst);
+            (n, byte)
+        });
+        restart_pipe = Some((rd, wr, done, handle));
+    } else if how_waits {
         std::fs::write(dir.join("ready"), "").unwrap();
     }
+    let ran_after_raise = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran_after_raise_w = std::sync::Arc::clone(&ran_after_raise);
+    let raise_sig: Option<i32> = match how {
+        "raise-ill" => Some(4),
+        "raise-trap" => Some(5),
+        _ => None,
+    };
     std::thread::spawn(move || {
         let _held = hangs.then(|| HELD.lock().unwrap());
         PANICS.store(this_thread(), SeqCst);
         while QUEUED.load(SeqCst) == 0 || how_waits {
             std::thread::yield_now();
+        }
+        if let Some(sig) = raise_sig {
+            extern "C" {
+                fn raise(sig: i32) -> i32;
+            }
+            // SAFETY: intentionally exercises in-process `raise(SIGILL|SIGTRAP)`.
+            unsafe { raise(sig) };
+            ran_after_raise_w.store(true, SeqCst);
+            return;
         }
         gaudium_rattle::trial_panic(kind);
         println!("no panic");
@@ -98,6 +144,32 @@ fn child() {
         QUEUED.store(5, SeqCst);
         std::thread::sleep(Duration::from_millis(1));
         assert!(start.elapsed() < Duration::from_secs(20), "no stop was asked");
+    }
+    if let Some((rd, wr, done, handle)) = restart_pipe {
+        extern "C" {
+            fn write(fd: i32, buf: *const std::ffi::c_void, n: usize) -> isize;
+            fn close(fd: i32) -> i32;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!done.load(SeqCst), "{how}: blocked read(2) broke out after outside signal");
+        let b = b'K';
+        // SAFETY: valid pipe write fd and 1-byte buffer.
+        assert_eq!(unsafe { write(wr, (&b as *const u8).cast(), 1) }, 1);
+        assert_eq!(handle.join().unwrap(), (1, b'K'));
+        // SAFETY: closes our own pipe fds.
+        unsafe {
+            close(rd);
+            close(wr);
+        }
+    }
+    if how == "raise-ill" || how == "raise-trap" {
+        let tid = PANICS.load(SeqCst) as i32;
+        while !panic_guard::is_parked(tid) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{how}: thread never parked");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!ran_after_raise.load(SeqCst), "{how}: thread continued past raise");
     }
     let hit = panic_guard::first_hit();
     println!("hit: {}", hit.map_or("none".into(), |h| format!("{} own {} there {}", h.signal, h.own, h.thread == PANICS.load(SeqCst) as i32)));
@@ -119,7 +191,15 @@ fn child() {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        "dropped" => drop(card.take()),
+        "dropped" | "second-leave-open" => drop(card.take()),
+        "second-watch-safe" => {
+            // Close the card, then hang past `SHORT` so `watch` reaches `hold_the_process()` with no card open.
+            card.take().unwrap().closed(true);
+            let _wait = HELD.lock().unwrap();
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
         "+device" | "device" => {
             let f = std::fs::File::open(&device).unwrap();
             std::thread::spawn(move || (until(&freed), drop(f)));
@@ -246,8 +326,8 @@ fn a_way_out_that_goes_wrong_has_a_code_of_its_own() {
 #[test]
 fn signals_from_outside_are_not_the_guards() {
     for (how, signal, hit, stops, code) in [
-        // (it parks whichever thread got it, here the one that would end the program)
-        ("sent-ill", "ILL", "hit: 4 own false", "guard true outside 0", panic_guard::EXIT_NOT_IN_ORDER),
+        // external SIGILL records the hit, rings the bell, and returns without parking the owner
+        ("sent-ill", "ILL", "hit: 4 own false", "guard true outside 0", panic_guard::EXIT_CODE),
         ("sent-term", "TERM", "hit: none", "guard false outside 1", 0),
         // behind every look at the stops, while the card closes
         ("late-term", "TERM", "hit: 4 own true", "guard true outside 0", panic_guard::EXIT_NOT_IN_ORDER),
@@ -259,6 +339,42 @@ fn signals_from_outside_are_not_the_guards() {
         let (ended, err, out, _) = run.end();
         assert_eq!(ended, Some(code), "{how}: {err}{out}");
         assert!(out.contains(hit) && out.contains(stops), "{how}: {err}{out}");
+        if how == "sent-ill" {
+            assert!(err.contains("(from outside)") && !err.contains("That thread stays parked"), "{how}: {err}");
+        }
+    }
+}
+
+/// An outside SIGILL or SIGTRAP restarts a blocked raw read(2) via SA_RESTART while still draining.
+#[test]
+#[allow(unsafe_code)]
+fn outside_panic_signals_restart_blocked_syscalls() {
+    extern "C" {
+        fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
+    }
+    const SYS_TGKILL: std::ffi::c_long = 234;
+    for (how, sig) in [("sent-ill-restart", 4), ("sent-trap-restart", 5)] {
+        let run = Case::new(how, 0);
+        until(&run.dir.join("ready"));
+        let tid: i32 = std::fs::read_to_string(run.dir.join("ready")).unwrap().trim().parse().unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        // SAFETY: sends outside SIGILL/SIGTRAP directly to child's blocked reader thread.
+        assert_eq!(unsafe { syscall(SYS_TGKILL, run.child.id() as i32, tid, sig) }, 0);
+        let (ended, err, out, _) = run.end();
+        assert_eq!(ended, Some(panic_guard::EXIT_CODE), "{how}: {err}{out}");
+        assert!(out.contains(&format!("hit: {sig} own false")) && out.contains("the owner is through"), "{how}: {out}");
+        assert!(err.contains("(from outside)") && !err.contains("That thread stays parked"), "{how}: {err}");
+    }
+}
+
+/// In-process `raise(SIGILL)` and `raise(SIGTRAP)` park the calling thread and drain in order.
+#[test]
+fn in_process_raise_parks_for_all_panic_signals() {
+    for (how, sig) in [("raise-ill", 4), ("raise-trap", 5)] {
+        let (ended, err, out, _) = Case::new(how, 0).end();
+        assert_eq!(ended, Some(panic_guard::EXIT_CODE), "{how}: {err}{out}");
+        assert!(out.contains(&format!("hit: {sig} own true there true")) && out.contains("the owner is through"), "{how}: {out}");
+        assert!(err.contains("That thread stays parked") && err.contains("went well"), "{how}: {err}");
     }
 }
 
@@ -291,6 +407,49 @@ fn a_card_that_nobody_closed_keeps_the_process() {
     std::thread::sleep(3 * SHORT);
     assert!(run.child.try_wait().unwrap().is_none());
     // (no card is there: the test ends its own process)
+    run.child.kill().unwrap();
+    assert_eq!(run.end().0, None);
+}
+
+/// A second panic inside the panic guard watcher or `leave` exit handler ends the process immediately
+/// with `EXIT_NOT_IN_ORDER` ONLY when no card can be open; while a card is still open it holds the
+/// process instead of killing it.
+#[test]
+fn a_second_panic_in_the_handler_ends_the_process() {
+    // 1. Safe cases: no card is open (`hold_the_process()` confirmed) -> immediate EXIT_NOT_IN_ORDER.
+    for how in ["second-watch-safe", "second-leave-safe"] {
+        let (code, err, out, took) = Case::new(how, 0).end();
+        assert_eq!(code, Some(panic_guard::EXIT_NOT_IN_ORDER), "{how}: {err}{out}");
+        assert!(
+            err.contains("a second panic inside the panic guard ends this process"),
+            "{how}: {err}{out}"
+        );
+        assert!(took < Duration::from_secs(10), "{how}: {took:?}");
+    }
+
+    // 2. Second panic in `watch` while card is still open: must NOT kill early; card owner finishes
+    //    and closes the card, and `leave()` then exits with EXIT_NOT_IN_ORDER.
+    let (code, err, out, took) = Case::new("second-watch-open", 0).end();
+    assert_eq!(code, Some(panic_guard::EXIT_NOT_IN_ORDER), "second-watch-open: {err}{out}");
+    assert!(out.contains("the owner is through"), "second-watch-open killed before close: {err}{out}");
+    assert!(
+        err.contains("while a card may be open; holding this process"),
+        "second-watch-open: {err}{out}"
+    );
+    assert!(took < Duration::from_secs(10), "second-watch-open: {took:?}");
+
+    // 3. Second panic in `leave` while card is unconfirmed (`dropped`): must hold the process.
+    let mut run = Case::new("second-leave-open", 0);
+    while !run.read("err").contains("while a card may be open; holding this process") {
+        assert!(
+            run.child.try_wait().unwrap().is_none() && run.start.elapsed() < Duration::from_secs(20),
+            "second-leave-open ended early or timed out: {}",
+            run.read("err")
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(3 * SHORT);
+    assert!(run.child.try_wait().unwrap().is_none(), "second-leave-open exited with an open card");
     run.child.kill().unwrap();
     assert_eq!(run.end().0, None);
 }

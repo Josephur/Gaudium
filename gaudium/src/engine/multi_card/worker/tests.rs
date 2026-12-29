@@ -454,6 +454,35 @@ fn drafts_of_another_lane_run_while_a_step_waits_for_the_card_before_only_with_t
     assert_eq!(answers_of_a_last_card_whose_step_waits(On, 1, true), ["|", "step", "rollback", "drafts"]);
 }
 
+#[test]
+fn a_service_stop_flag_does_not_abort_card_workers_before_close() {
+    // Runs in a subprocess so setting the process-global stop flag cannot disturb
+    // parallel tests in the same test binary.
+    const PEER: &str = "WORKER_STOP_FLAG_TEST";
+    if std::env::var_os(PEER).is_none() {
+        let name = "engine::multi_card::worker::tests::a_service_stop_flag_does_not_abort_card_workers_before_close";
+        let peer = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(PEER, "1")
+            .output()
+            .unwrap();
+        assert!(
+            peer.status.success() && String::from_utf8_lossy(&peer.stdout).contains("1 passed"),
+            "{peer:?}"
+        );
+        return;
+    }
+    crate::signals::term_flag().store(true, Ordering::SeqCst);
+    assert_eq!(
+        answers_of_a_last_card_whose_step_waits(LaneSpread::On, 0, false),
+        ["drafts", "|", "step"]
+    );
+    assert_eq!(
+        answers_of_a_last_card_whose_step_waits(LaneSpread::Off, 0, true),
+        ["|", "step", "rollback", "drafts"]
+    );
+}
+
 fn spawn_test_cluster(
     pcis: &str,
     fail_rank_step: Option<(usize, u64)>,

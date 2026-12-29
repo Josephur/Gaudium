@@ -17,10 +17,8 @@ use super::pci::PciAddr;
 use crate::engine::direct_hbm::{self, gib, no_room};
 use std::fmt;
 
-/// Default Direct-SCAL session overhead per card (matches `direct_owner::STOCK_RESERVE`:
-/// 64 MiB data headroom + 128 MiB `hbm_shared` command pool + 2 setup pages + H6 buffer).
-pub const DEFAULT_SESSION_RESERVE_BYTES: u64 =
-    (64 << 20) + g2cf_exec::runtime::dag::MAX_STOCK_SHARED_BYTES + 2 * 4096 + g2cf_exec::tpc::H6_BYTES;
+/// Default Direct-SCAL session overhead per card.
+pub const DEFAULT_SESSION_RESERVE_BYTES: u64 = crate::engine::shared::session_size::STOCK_RESERVE;
 
 /// Default SCAL `hbm_shared` command capacity per card (128 MiB stock/compact).
 pub const DEFAULT_COMMAND_POOL_BYTES: u64 = g2cf_exec::runtime::dag::MAX_STOCK_SHARED_BYTES;

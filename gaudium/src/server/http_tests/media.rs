@@ -1412,7 +1412,7 @@ mod cases {
         let vs = crate::vision::test_util::qwen38_vision_spec();
         let mut image = crate::vision::PreparedImage::sized((32, 32), 32, 32, &vs);
         image.pixels = vec![0; image.n_patches() * image.row_len];
-        let clip = crate::audio::features(&[0.0; 1600]);
+        let clip = crate::audio::features(&[0.0; 1600]).unwrap();
         let expected = [
             vec![(image.grid_h, image.grid_w, image.pixels.len())],
             vec![(1, clip.tokens, clip.mel.len())],

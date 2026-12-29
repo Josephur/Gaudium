@@ -20,7 +20,7 @@ use std::sync::{
     mpsc::{channel, Sender},
     Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
 };
-use std::thread::JoinHandle;
+use crate::threads::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// An encoder's soft tokens: BF16 rows as wide as the decoder's.
@@ -733,7 +733,8 @@ impl<T: Send + Sync + 'static> EncoderThread<T> {
                 }
             }
         };
-        let thread = std::thread::Builder::new().name("host encoder".into()).spawn(work).map_err(|e| format!("host encoder thread: {e}"))?;
+        let builder = std::thread::Builder::new().name("host encoder".into());
+        let thread = threads::spawn_on(builder, work).map_err(|e| format!("host encoder thread: {e}"))?;
         Ok(Self { jobs: Some(jobs), desk, lanes: (0..lanes).map(|_| None).collect(), asked: 0, told: 0, thread: Some(thread) })
     }
 
@@ -783,7 +784,7 @@ impl<T> Drop for EncoderThread<T> {
         self.lanes.iter().flatten().for_each(|a| a.stop.store(true, Relaxed));
         self.jobs = None;
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            let _ = threads::wait(thread);
         }
     }
 }
