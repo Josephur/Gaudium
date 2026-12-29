@@ -119,8 +119,9 @@ pub(super) fn check(cfg: &ServerConfig, id: &str) -> Result<Option<String>, Stri
 // TODO(rusty-bends-overhaul): a change that the start would refuse for `--draft-k` is refused before the restart.
 pub(super) fn check_draft_k(cfg: &ServerConfig) -> Result<(), String> {
     let mut cfg = cfg.clone();
-    // (the start knows the families by then, and with them the kind of a drafter)
+    // (the start knows the families by then, and with them the kind of a drafter; `off` names none)
     for (id, own) in &mut cfg.per_model {
+        own.draft_model.take_if(|d| d.as_os_str() == "off");
         own.direct_family = own.direct_family.or_else(|| direct::family_of(id));
     }
     check_draft_k_target(&cfg)
