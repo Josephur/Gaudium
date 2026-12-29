@@ -1061,11 +1061,13 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let prompt_commit = gaudium::engine::qwen4::direct::prefill_commit_asked()?;
     if mock_engine.is_none() || direct.configured() {
+        let named = direct.ids.iter().any(|ids| !ids.is_empty());
         direct.serve(&models, dfusion.is_none(), diagnostic)?;
         // Apply the standalone front-option guard only to routes that actually open a standalone
         // Direct server (`ids` empty). Routed aliases run `run_routed_server`, where server-wide
-        // weight patches and other routed options are validated per alias, while a single routed
-        // alias with NIC taps still requires its parsed profile before setup.
+        // weight patches are validated per alias, while a single routed alias with NIC taps still
+        // requires its parsed profile before setup. A single alias that no option names takes no
+        // other global option than its explicit family selector does.
         // TODO(rusty-bends-overhaul): every standalone Direct server route checks standalone front
         // controls before global setup, and routed aliases skip the standalone-only exclusion.
         for ((target, file), ids) in gaudium::engine::direct_target::FAMILIES
@@ -1076,8 +1078,10 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             if file.is_some() {
                 if ids.is_empty() {
                     super::direct::check_controls(target.engine, turn.front(), q4_profile, stock_profile);
-                } else if models.len() == 1 {
+                } else if models.len() == 1 && named {
                     super::direct::check_tap_profile(target.engine, turn.front(), q4_profile, stock_profile);
+                } else if models.len() == 1 {
+                    super::direct::check_routed_controls(target.engine, turn.front(), 1, q4_profile, stock_profile);
                 }
             }
         }

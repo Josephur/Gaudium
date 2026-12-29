@@ -1,0 +1,10 @@
+-- What the contracts of `src/` are stated with.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from std.List use List, [], ◌∷◌
+
+-- The caches of one shelf together (`src/retention/sizing.rt`): `chunks` chunks of each, of which one has the bytes
+-- that the list gives for its cache.
+abbrev pub on_shelf : (chunks : ℕ) → List ℕ → ℕ
+on_shelf _ [] = 0
+on_shelf chunks (chunk ∷ rest) = chunks * chunk + on_shelf chunks rest

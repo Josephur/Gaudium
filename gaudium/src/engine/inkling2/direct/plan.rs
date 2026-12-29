@@ -701,12 +701,17 @@ fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
         let one = std::mem::take(&mut p.buffers);
         // TODO(rusty-bends-overhaul): each kept position fits every separately aligned ring and history, each shelf all its cache chunks.
         let state = one.iter().filter(|(name, _)| class(d, name) == Class::Ring).try_fold(0, |total, (_, &bytes)| add(total, up(bytes)?))?;
-        let retention = keep.retention(lanes as u64, state, d.chunk)?;
+        // (a shelf holds chunks of every cache of a lane, in the order of their names)
+        let shelved = |name: &str| keep.shelves > 0 && of_lane(d, name) && class(d, name) == Class::Cache;
+        let chunk_bytes: Vec<u64> = one.iter().filter(|(name, _)| shelved(name)).map(|(_, &bytes)| bytes / nch).collect();
+        let retention = keep.retention(lanes as u64, state, d.chunk, &chunk_bytes)?;
+        let mut cache = 0;
         for (name, &bytes) in &one {
             if of_lane(d, name) {
                 p.buffers.extend((0..lanes).map(|j| (Place::Lane(j).name(name), bytes)));
-                if keep.shelves > 0 && class(d, name) == Class::Cache {
-                    let held = retention.cache_bytes(bytes / nch)?;
+                if shelved(name) {
+                    let held = retention.cache_bytes(cache)?;
+                    cache += 1;
                     p.buffers.extend((0..keep.shelves as usize).map(|i| (Place::Shelf(i).name(name), held)));
                 }
             }

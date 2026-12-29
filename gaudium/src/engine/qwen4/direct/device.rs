@@ -6,6 +6,7 @@
 pub(super) mod chain;
 pub(super) mod hot;
 use super::{Memory, BANK_BYTES, EXPERTS, PAGE, PROGRAMS};
+use crate::engine::shared::lease::{error, Exclusive, Lease, STOPPED_BEFORE_OPEN};
 use g2cf_exec::arena::{Arena, Span, SRAM_BYTES};
 use g2cf_exec::packets::{Ccb, Completion, Direction, Job, Transfer};
 use g2cf_exec::scal::{
@@ -21,9 +22,6 @@ const RING: usize = 64 << 10;
 const STAGE: usize = 4 << 20;
 type Result<T> = std::result::Result<T, String>;
 type Lookup = unsafe extern "C" fn(Handle, *const c_char, *mut Handle) -> i32;
-
-use crate::engine::shared::lease::error;
-pub(crate) use crate::engine::shared::lease::{card_untouched, Exclusive, Lease, STOPPED_BEFORE_OPEN, STOPPED_BETWEEN_PROGRAMS};
 
 fn check(call: &str, status: i32) -> Result<()> {
     if status == scal::SCAL_SUCCESS {
