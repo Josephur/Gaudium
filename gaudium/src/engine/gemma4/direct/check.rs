@@ -89,11 +89,7 @@ fn matmul(x: &[Vec<f32>], w: &[u8], n: usize, k: usize) -> Reply<Vec<Vec<f32>>> 
             })
             .collect();
         hs.into_iter().map(|h| {
-            let cols = crate::threads::wait(h);
-            #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
-            let cols = cols.unwrap_or_default();
-            #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
-            let cols = cols?;
+            let cols = crate::threads::wait_or_unwind(h)?;
             Ok::<_, String>(cols)
         }).collect()
     })?;

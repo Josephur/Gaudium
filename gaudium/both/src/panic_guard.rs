@@ -52,19 +52,16 @@ const SA_ONSTACK: i32 = 0x0800_0000;
 const PARKED_TIDS_CAP: usize = 64;
 const ACTIVE_PAGE_CAP: usize = 64;
 const STATE_RUNNING: i32 = 0;
-#[cfg_attr(not(feature = "openrattle-native"), allow(dead_code))]
 const STATE_DONE: i32 = 1;
 const STATE_PARKED: i32 = 2;
 /// Slot reserved by `ParkTracker::spawn`, before the child thread stores its kernel tid and
 /// transitions `STATE_STARTING -> STATE_RUNNING`. Behind a panic, one that stays here for
 /// [`STARTUP_GRACE`] is given up: `look` atomically cancels `STATE_STARTING -> STATE_PARKED` and
 /// drops the unstarted task synchronously.
-#[cfg(feature = "openrattle-native")]
 const STATE_STARTING: i32 = 3;
 
 const SYS_RT_SIGPROCMASK: std::ffi::c_long = 14;
 const SYS_FUTEX: std::ffi::c_long = 202;
-#[cfg(feature = "openrattle-native")]
 const FUTEX_WAIT_PRIVATE: i32 = 128;
 const FUTEX_WAKE_PRIVATE: i32 = 129;
 
@@ -73,9 +70,7 @@ struct ActiveEntry {
     tid: AtomicI32,
     state: AtomicI32,
     wake: AtomicPtr<AtomicU32>,
-    #[cfg_attr(not(feature = "openrattle-native"), allow(dead_code))]
     refs: AtomicU32,
-    #[cfg_attr(not(feature = "openrattle-native"), allow(dead_code))]
     _pad: u32,
 }
 
@@ -85,7 +80,6 @@ struct ActivePage {
     entries: [ActiveEntry; ACTIVE_PAGE_CAP],
 }
 
-#[cfg(feature = "openrattle-native")]
 impl ActivePage {
     fn new() -> Self {
         Self {
@@ -599,14 +593,12 @@ pub fn is_parked(tid: i32) -> bool {
     STATE.parked_tids[..n].iter().any(|slot| slot.load(SeqCst) == tid)
 }
 
-#[cfg(feature = "openrattle-native")]
 #[repr(C)]
 struct Timespec {
     tv_sec: i64,
     tv_nsec: i64,
 }
 
-#[cfg(feature = "openrattle-native")]
 #[allow(unsafe_code)]
 fn futex_wait(word: &AtomicU32, expected: u32) {
     // SAFETY: `word` is an aligned 32-bit atomic in this process; NULL timeout waits until
@@ -624,7 +616,6 @@ fn futex_wait(word: &AtomicU32, expected: u32) {
     }
 }
 
-#[cfg(feature = "openrattle-native")]
 #[allow(unsafe_code)]
 fn futex_wait_timeout(word: &AtomicU32, expected: u32, timeout_ns: i64) {
     let ts = Timespec {
@@ -646,7 +637,6 @@ fn futex_wait_timeout(word: &AtomicU32, expected: u32, timeout_ns: i64) {
     }
 }
 
-#[cfg(feature = "openrattle-native")]
 #[allow(unsafe_code)]
 fn futex_wake_all(word: &AtomicU32) {
     // SAFETY: `word` is an aligned 32-bit atomic in this process.
@@ -669,7 +659,6 @@ fn futex_wake_all(word: &AtomicU32) {
 // TODO(rusty-bends-overhaul): `ActivePage` nodes are only prepended and never freed, so the signal
 // handler can traverse `STATE.active_pages` lock-free; an entry returns to `tid == 0` only after
 // both references drop (worker already set `tid = -1` and waiter already finished inspecting `state`).
-#[cfg(feature = "openrattle-native")]
 #[allow(unsafe_code)]
 fn acquire_entry(wake: *mut AtomicU32) -> *mut ActiveEntry {
     let mut page = STATE.active_pages.load(SeqCst);
@@ -709,7 +698,6 @@ fn acquire_entry(wake: *mut AtomicU32) -> *mut ActiveEntry {
 }
 
 /// Drops one reference to `entry`, recycling it (`tid = 0`) only when both worker and waiter have finished.
-#[cfg(feature = "openrattle-native")]
 #[allow(unsafe_code)]
 fn release_entry(entry: *mut ActiveEntry) {
     // SAFETY: `entry` points into a process-lifetime `ActivePage`.
@@ -721,17 +709,14 @@ fn release_entry(entry: *mut ActiveEntry) {
     }
 }
 
-#[cfg(feature = "openrattle-native")]
 struct EntryHandle(*mut ActiveEntry);
 
 // SAFETY: `ActiveEntry` contains only atomics and lives for the process lifetime.
-#[cfg(feature = "openrattle-native")]
 unsafe impl Send for EntryHandle {}
 
 /// One slot in a [`ParkTracker`], holding the process-lifetime `ActiveEntry` pointer alongside
 /// the unstarted `ErasedTask` pointer until either the child thread transitions
 /// `STATE_STARTING -> STATE_RUNNING` or `look` cancels it during panic teardown.
-#[cfg(feature = "openrattle-native")]
 struct TrackerSlot {
     entry: AtomicPtr<ActiveEntry>,
     task: AtomicPtr<ErasedTask>,
@@ -742,10 +727,8 @@ struct TrackerSlot {
 }
 
 /// The right to read a slot's entry, and to release the slot's reference to it.
-#[cfg(feature = "openrattle-native")]
 struct Looking<'a>(&'a TrackerSlot);
 
-#[cfg(feature = "openrattle-native")]
 impl Drop for Looking<'_> {
     fn drop(&mut self) {
         self.0.looking.store(false, SeqCst);
@@ -753,7 +736,6 @@ impl Drop for Looking<'_> {
 }
 
 /// How far the thread of a slot has come.
-#[cfg(feature = "openrattle-native")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Progress {
     /// No thread, or one whose work has returned.
@@ -768,19 +750,15 @@ enum Progress {
 /// How long behind a panic a thread may still take to begin. The kernel can be late with a healthy
 /// one, whose work then still runs. One that faulted before it stored its tid never begins, and
 /// nothing else tells them apart.
-#[cfg(feature = "openrattle-native")]
 const STARTUP_GRACE: Duration = Duration::from_millis(100);
-#[cfg(feature = "openrattle-native")]
 static STARTUP_GRACE_MS: AtomicU64 = AtomicU64::new(STARTUP_GRACE.as_millis() as u64);
 
 /// Milliseconds on a clock of this process, never 0.
-#[cfg(feature = "openrattle-native")]
 fn guard_clock_ms() -> u64 {
     static BEGAN: OnceLock<Instant> = OnceLock::new();
     BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
-#[cfg(feature = "openrattle-native")]
 impl TrackerSlot {
     const fn new() -> Self {
         Self {
@@ -800,17 +778,17 @@ impl TrackerSlot {
     }
 }
 
-/// Lock-free, unbounded, futex-backed scoped-thread tracker for native OpenRattle: behaves like
-/// `std::thread::scope`, except that any number of spawned threads permanently parked by
-/// `gaudium_panic_park` count as quiescent once `entry.state == STATE_PARKED`, waking waiters
-/// immediately via futex so the owning thread finishes draining and closing its card without
-/// deadlocking on `join`, without fixed thread-count caps, and without 1 ms polling overhead.
+/// Lock-free, unbounded, futex-backed scoped-thread tracker shared by plain Cargo and native
+/// OpenRattle builds on Linux x86-64: behaves like `std::thread::scope`, except that any number of
+/// spawned threads permanently parked by the panic guard (`park` / `gaudium_panic_park`) count as
+/// quiescent once `entry.state == STATE_PARKED`, waking waiters immediately via futex so the owning
+/// thread finishes draining and closing its card without deadlocking on `join`, without fixed
+/// thread-count caps, and without 1 ms polling overhead.
 // TODO(rusty-bends-overhaul): `wait_slots` and `wait_all` return only once every tracked thread
 // (including any spawned concurrently into new or reused slots before the last producer ended or
-// parked) has finished its closure, entered `gaudium_panic_park` (`STATE_PARKED`), or been
+// parked) has finished its closure, entered the park handler (`STATE_PARKED`), or been
 // atomically cancelled before running (`STATE_STARTING -> STATE_PARKED` with task dropped on the
 // waiter thread).
-#[cfg(feature = "openrattle-native")]
 pub struct ParkTracker {
     inline: [TrackerSlot; TRACKER_INLINE],
     buckets: [AtomicPtr<Vec<TrackerSlot>>; TRACKER_BUCKETS],
@@ -822,49 +800,45 @@ pub struct ParkTracker {
     futex_wakes: AtomicU32,
 }
 
-#[cfg(feature = "openrattle-native")]
 const TRACKER_INLINE: usize = 64;
 /// Exponential overflow buckets: bucket `b` holds `TRACKER_INLINE << b` slots (indices
 /// `(64 << b)..(64 << (b + 1))`), giving >67M concurrent slots without locks or fixed small limits.
-#[cfg(feature = "openrattle-native")]
 const TRACKER_BUCKETS: usize = 20;
 /// Non-null, unaligned sentinel stored in a tracker slot after a parked thread has been observed,
 /// so both `wait_slots` and a later `wait_all` observe `any_parked == true` without double-releasing.
-#[cfg(feature = "openrattle-native")]
 const SLOT_PARKED_SENTINEL: *mut ActiveEntry = 1 as *mut ActiveEntry;
 /// Transient sentinel held while `claim_slot` installs `slot.task` and `slot.entry` (never panics).
-#[cfg(feature = "openrattle-native")]
 const SLOT_RESERVING_SENTINEL: *mut ActiveEntry = 2 as *mut ActiveEntry;
 
-#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 static INJECT_PRE_TID_FAULT: AtomicBool = AtomicBool::new(false);
-#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 static BEFORE_TID_ARMED: AtomicBool = AtomicBool::new(false);
-#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 static BEFORE_TID_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
-#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 static COMES_TO: AtomicU8 = AtomicU8::new(0);
-#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 static COMES_TO_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
-#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 static WAIT_ALL_AFTER_LIMIT_ARMED: AtomicBool = AtomicBool::new(false);
-#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 static WAIT_ALL_AFTER_LIMIT_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
-#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 static WAIT_ALL_AFTER_SLOT0_ARMED: AtomicBool = AtomicBool::new(false);
-#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 static WAIT_ALL_AFTER_SLOT0_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
 
 /// For host tests only: forces the next `ParkTracker::spawn` child thread to panic synchronously
 /// before storing its kernel tid into `ActiveEntry`.
-#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 pub fn inject_pre_tid_fault_for_test() {
     INJECT_PRE_TID_FAULT.store(true, SeqCst);
 }
 
 /// For host tests only: the next tracked thread calls `hook` before it stores its kernel tid, as one
 /// the kernel is late with.
-#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 pub fn set_before_tid_hook_for_test(hook: fn()) {
     *BEFORE_TID_HOOK.lock().unwrap() = Some(hook);
     BEFORE_TID_ARMED.store(true, SeqCst);
@@ -873,13 +847,13 @@ pub fn set_before_tid_hook_for_test(hook: fn()) {
 /// For host tests only: the next thread that comes to `at` calls `hook`. A `threads::send_to` that is
 /// about to sleep has seen its queue full at 1, and has also looked at its worker at 2. At 3 a waiter
 /// has loaded the pointer to a slot's entry and not read the entry yet.
-#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 pub fn set_hook_at_for_test(at: u8, hook: fn()) {
     *COMES_TO_HOOK.lock().unwrap() = Some(hook);
     COMES_TO.store(at, SeqCst);
 }
 
-#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn comes_to(at: u8) {
     if COMES_TO.compare_exchange(at, 0, SeqCst, SeqCst).is_ok() {
         let hook = COMES_TO_HOOK.lock().unwrap().take();
@@ -890,14 +864,14 @@ pub(crate) fn comes_to(at: u8) {
 }
 
 /// For host tests only: another [`STARTUP_GRACE`].
-#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 pub fn set_startup_grace_for_test(grace: Duration) {
     STARTUP_GRACE_MS.store(grace.as_millis() as u64, SeqCst);
 }
 
 /// For host tests only: installs a one-shot callback invoked inside `ParkTracker::wait_all`
 /// immediately after reading `used_len`, forcing a concurrent producer spawn + panic order.
-#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 pub fn set_wait_all_after_limit_hook_for_test(hook: Option<fn()>) {
     *WAIT_ALL_AFTER_LIMIT_HOOK.lock().unwrap() = hook;
     WAIT_ALL_AFTER_LIMIT_ARMED.store(hook.is_some(), SeqCst);
@@ -905,13 +879,12 @@ pub fn set_wait_all_after_limit_hook_for_test(hook: Option<fn()>) {
 
 /// For host tests only: installs a one-shot callback invoked inside `ParkTracker::wait_all`
 /// immediately after scanning slot 0, forcing a concurrent producer reuse of slot 0 + panic order.
-#[cfg(all(feature = "openrattle-native", any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 pub fn set_wait_all_after_slot0_hook_for_test(hook: Option<fn()>) {
     *WAIT_ALL_AFTER_SLOT0_HOOK.lock().unwrap() = hook;
     WAIT_ALL_AFTER_SLOT0_ARMED.store(hook.is_some(), SeqCst);
 }
 
-#[cfg(feature = "openrattle-native")]
 struct ErasedTask {
     data: *mut c_void,
     call: unsafe fn(*mut c_void),
@@ -919,10 +892,8 @@ struct ErasedTask {
 }
 
 // SAFETY: `ErasedTask` is constructed only from `F: FnOnce() + Send`.
-#[cfg(feature = "openrattle-native")]
 unsafe impl Send for ErasedTask {}
 
-#[cfg(feature = "openrattle-native")]
 impl ErasedTask {
     #[allow(unsafe_code)]
     fn run(mut self) {
@@ -935,7 +906,6 @@ impl ErasedTask {
     }
 }
 
-#[cfg(feature = "openrattle-native")]
 impl Drop for ErasedTask {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
@@ -949,7 +919,6 @@ impl Drop for ErasedTask {
     }
 }
 
-#[cfg(feature = "openrattle-native")]
 impl Drop for ParkTracker {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
@@ -981,7 +950,6 @@ impl Drop for ParkTracker {
     }
 }
 
-#[cfg(feature = "openrattle-native")]
 impl ParkTracker {
     pub fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
@@ -1246,13 +1214,47 @@ impl ParkTracker {
         let tracker = std::sync::Arc::clone(self);
         let handle = EntryHandle(entry);
         match crate::threads::spawn_os(builder, move || {
+            // Guarantees `STATE_DONE`, futex notification, `tid = -1`, and entry release even if
+            // the worker unwinds in a plain Cargo build; a thread permanently parked by a fault
+            // signal never unwinds and is marked `STATE_PARKED` by the signal handler instead.
+            // TODO(rusty-bends-overhaul): every non-parked worker exit transitions its entry to
+            // STATE_DONE and wakes waiters before dropping its reference.
+            struct Finish<'a> {
+                entry: *mut ActiveEntry,
+                tracker: &'a ParkTracker,
+                idx: usize,
+                started: bool,
+            }
+            impl Drop for Finish<'_> {
+                #[allow(unsafe_code)]
+                fn drop(&mut self) {
+                    // SAFETY: `self.entry` is owned by this thread (1 ref) inside a process-lifetime `ActivePage`.
+                    let e = unsafe { &*self.entry };
+                    if self.started {
+                        e.state.store(STATE_DONE, SeqCst);
+                        self.tracker.notify_change();
+                    } else if e.state.compare_exchange(STATE_STARTING, STATE_DONE, SeqCst, SeqCst).is_ok() {
+                        if let Some(raw) = self.tracker.take_task(self.idx) {
+                            // SAFETY: `STATE_STARTING -> STATE_DONE` won exclusively against `look`.
+                            unsafe { drop(Box::from_raw(raw)) };
+                        }
+                        self.tracker.notify_change();
+                    }
+                    e.tid.store(-1, SeqCst);
+                    release_entry(self.entry);
+                }
+            }
             let handle = handle;
             let entry_ptr = handle.0;
+            let mut finish = Finish { entry: entry_ptr, tracker: &tracker, idx, started: false };
             // SAFETY: `entry_ptr` is owned by this thread (1 ref) inside a process-lifetime `ActivePage`.
             let e = unsafe { &*entry_ptr };
             #[cfg(any(test, feature = "test-support"))]
             if INJECT_PRE_TID_FAULT.swap(false, SeqCst) {
+                #[cfg(feature = "openrattle-native")]
                 panic!("injected pre-tid synchronous fault");
+                #[cfg(not(feature = "openrattle-native"))]
+                std::process::abort();
             }
             #[cfg(any(test, feature = "test-support"))]
             if BEFORE_TID_ARMED.swap(false, SeqCst) {
@@ -1263,15 +1265,12 @@ impl ParkTracker {
             }
             e.tid.store(current_tid(), SeqCst);
             if e.state.compare_exchange(STATE_STARTING, STATE_RUNNING, SeqCst, SeqCst).is_ok() {
+                finish.started = true;
                 if let Some(raw) = tracker.take_task(idx) {
                     // SAFETY: `STATE_STARTING -> STATE_RUNNING` won exclusively against `look`.
                     unsafe { Box::from_raw(raw) }.run();
                 }
-                e.state.store(STATE_DONE, SeqCst);
-                tracker.notify_change();
             }
-            e.tid.store(-1, SeqCst);
-            release_entry(entry_ptr);
         }) {
             Ok(thread) => Ok((idx, thread)),
             Err(e) => {
