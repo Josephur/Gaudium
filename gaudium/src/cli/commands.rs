@@ -869,6 +869,7 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
     let mut q3_h6: Option<PathBuf> = None;
     let mut precision = WeightPrecision::Auto;
     let (mut fp8_act, mut fp8_cache) = (None, None);
+    let mut embed_flags = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -882,6 +883,7 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
         if turn.reads(args, i) {
             return Ok(());
         }
+        embed_flags.push(flag);
         match flag {
             "--help" | "-h" => {}
             "--embed" => {
@@ -938,7 +940,7 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
         i += 1;
     }
-    turn.begin()?;
+    turn.begin_with_flags(&embed_flags)?;
 
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;

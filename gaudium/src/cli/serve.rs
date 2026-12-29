@@ -623,11 +623,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
             "--exit-on-card-fault" => exit_on_card_fault = Some(PathBuf::from(next_val(&mut i, "--exit-on-card-fault")?)),
             "--stop-limit" => {
-                use gaudium::engine::direct_left::STOP_RANGE;
-                let raw = next_val(&mut i, "--stop-limit")?;
-                let secs = raw.parse().ok().filter(|s| STOP_RANGE.contains(s));
-                let secs = secs.ok_or_else(|| format!("--stop-limit expects {} to {} seconds, got '{raw}'", STOP_RANGE.start(), STOP_RANGE.end()))?;
-                stop_limit = Some(std::time::Duration::from_secs(secs));
+                super::options::note_stop_limit(&mut stop_limit, &next_val(&mut i, "--stop-limit")?)?;
             }
             "--switch-hold" => {
                 let raw = next_val(&mut i, "--switch-hold")?;
@@ -980,7 +976,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
         i += 1;
     }
-    let direct_front = turn.begin()?;
+    let direct_front = turn.begin_with_flags(&serve_flags)?;
     if let Some(limit) = stop_limit {
         gaudium::engine::direct_left::set_stop_limit(limit);
     }

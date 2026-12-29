@@ -13,8 +13,9 @@ fn is_help(word: &str) -> bool {
     matches!(word, "--help" | "-h")
 }
 
-/// What takes effect once a command is known: the global options, told the command's name.
-type Setup<'a> = Box<dyn FnOnce(Option<&str>) -> bool + 'a>;
+/// What takes effect once a command is known: the global options, told the command's name
+/// and the options its parser read.
+type Setup<'a> = Box<dyn FnOnce(Option<&str>, &[&str]) -> bool + 'a>;
 
 /// The reading of a line by one command's parser after another.
 pub(super) struct Turn<'a> {
@@ -25,12 +26,14 @@ pub(super) struct Turn<'a> {
     asked: bool,
     /// The parser of this turn read the line to its end, and its name nowhere.
     ended: bool,
+    /// The parser reads what another command hands on: a part of a line, without its name.
+    part: bool,
     setup: Option<Setup<'a>>,
 }
 
 impl<'a> Turn<'a> {
-    pub(super) fn new(setup: impl FnOnce(Option<&str>) -> bool + 'a) -> Self {
-        Self { names: &[], named: None, help: false, asked: false, ended: false, setup: Some(Box::new(setup)) }
+    pub(super) fn new(setup: impl FnOnce(Option<&str>, &[&str]) -> bool + 'a) -> Self {
+        Self { names: &[], named: None, help: false, asked: false, ended: false, part: false, setup: Some(Box::new(setup)) }
     }
 
     /// Lets `parser` read the line as the command of `names`. `None`: it read none of them as
@@ -66,12 +69,23 @@ impl<'a> Turn<'a> {
     /// For a parser after its last option: the global options take effect, and from here the
     /// command may read, write and set up. An error when the line is another command's.
     pub(super) fn begin(&mut self) -> Result<bool, String> {
+        self.begin_with_flags(&[])
+    }
+
+    /// The same for a parser whose options the global ones are judged by: `flags` are the
+    /// options it read, without their values.
+    pub(super) fn begin_with_flags(&mut self, flags: &[&str]) -> Result<bool, String> {
         let Some(name) = self.named else {
             self.ended = true;
             self.asked |= self.help;
             return Err("the arguments do not name this command".into());
         };
-        Ok(self.set_up(Some(name)))
+        Ok(self.set_up(Some(name), flags))
+    }
+
+    /// Whether the parser reads a part of a line, which the rest of it may complete.
+    pub(super) fn part(&self) -> bool {
+        self.part
     }
 
     /// Reads the options another command hands on to `parser`'s command, which stand without
@@ -79,7 +93,7 @@ impl<'a> Turn<'a> {
     /// them and the usage is printed. An error: the parser refuses them, as it would in every
     /// run they are handed to.
     pub(super) fn forwarded<T>(parser: impl FnOnce(&mut Turn) -> Result<T, String>) -> Result<bool, String> {
-        let mut turn = Turn { names: &[], named: None, help: false, asked: false, ended: false, setup: None };
+        let mut turn = Turn { names: &[], named: None, help: false, asked: false, ended: false, part: true, setup: None };
         // (without a name the parser stops at `begin`, at the latest)
         let result = parser(&mut turn);
         if turn.help {
@@ -102,12 +116,12 @@ impl<'a> Turn<'a> {
 
     /// The same for a command that reads its arguments by place: `word` is the first one.
     pub(super) fn begin_by_place(&mut self, word: Option<&str>) -> bool {
-        self.set_up(word)
+        self.set_up(word, &[])
     }
 
-    fn set_up(&mut self, mode: Option<&str>) -> bool {
+    fn set_up(&mut self, mode: Option<&str>, flags: &[&str]) -> bool {
         // (one command begins in a process; a second one finds the options in effect)
-        self.setup.take().is_some_and(|setup| setup(mode))
+        self.setup.take().is_some_and(|setup| setup(mode, flags))
     }
 }
 

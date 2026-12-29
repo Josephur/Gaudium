@@ -294,6 +294,10 @@ fn help_among_the_options_a_suite_hands_on_is_help_and_their_values_are_not() {
         (&["--check-placement", path, "--vision-suite", "absent", "--", "--sampling", "oops"], "invalid --sampling 'oops'"),
         (&["--check-placement", path, "--vision-suite", "absent", "--", "--sampling", "oops", "--help"], "invalid --sampling 'oops'"),
         (&["--check-placement", path, "--vision-suite", "absent", "--", "--sampling", "0.7:40:0.9:0:1:2", "-h"], "invalid --sampling coupled"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-rank", "bad"], "invalid --dfusion-rank 'bad'"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-rank", "4", "--dfusion-lr", "bad"], "invalid --dfusion-lr 'bad'"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-file", "absent", "--dfusion-rank", "0"], "DFusion requires 1 <= rank"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-rank", "4", "--dfusion-rank", "8"], "duplicate --dfusion-rank"),
     ] {
         let result = output(args);
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -309,6 +313,9 @@ fn help_among_the_options_a_suite_hands_on_is_help_and_their_values_are_not() {
         &["--vision-suite", "absent", "--only", "--help"],
         &["--vision-suite", "absent", "--", "--sampling", "0.7:40:0.9", "--sampling", "0"],
         &["--vision-suite", "absent", "--", "--max-new", "48", "--max-new", "256"],
+        // (a rank alone is a part of a line: a row of the suite may name the file)
+        &["--vision-suite", "absent", "--", "--dfusion-rank", "4"],
+        &["--vision-suite", "absent", "--", "--dfusion-file", "absent", "--dfusion-rank", "4"],
     ] {
         let result = output(args);
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -332,6 +339,11 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
         (&["--check-placement", path, "--vision-suite", "absent", "--vision-suite", "absent"], "VISION SUITE FAIL: give --vision-suite once"),
         (&["--check-placement", path, "--vision-suite", "absent", "--out", path, "--vision-suite", "absent", "--help"], "VISION SUITE FAIL: give --vision-suite once"),
         (&["--check-placement", path, "--make-cert", path, "--make-cert", path], "MAKE CERT FAIL: give --make-cert once"),
+        // DFusion's options are checked before the global ones take effect, a whole line as a whole
+        (&["--check-placement", path, "--generate", "--dfusion-rank", "bad"], "GENERATE FAIL: invalid --dfusion-rank 'bad'"),
+        (&["--check-placement", path, "--generate", "--dfusion-rank", "4"], "GENERATE FAIL: DFusion options require --dfusion-file"),
+        // every --stop-limit is checked, also behind the one that holds
+        (&["--check-placement", path, "--serve", "--stop-limit", "320", "--stop-limit", "oops"], "--stop-limit expects"),
     ] {
         let result = output(args);
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -340,6 +352,41 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
     }
     // well-formed settings are read as before
     assert_refused(&["--generate", "--sampling", "0.7:40:0.9:0.05:7:1:0", "--invalid-test-argument"], "unknown argument");
+    assert_refused(&["--serve", "--stop-limit", "320", "--stop-limit", "5", "--invalid-test-argument"], "unknown --serve flag");
+}
+
+#[test]
+fn the_direct_guard_reads_options_and_never_their_values() {
+    let dir = std::env::temp_dir().join(format!("gaudium-cli-direct-{}", std::process::id()));
+    let path = dir.to_str().unwrap();
+    // a Direct engine under a global option that is not its own is refused before that option
+    // takes effect, whatever the values of the other options spell
+    for args in [
+        &["--check-placement", path, "--serve", "--q3-direct", "absent", "--model", "local=absent", "--api-key", "--q3-direct-model"][..],
+        &["--check-placement", path, "--serve", "--q3-direct", "absent", "--host", "--q4-direct-model"],
+        &["--check-placement", path, "--serve", "--q3-direct", "absent", "--model", "local=absent"],
+        &["--check-placement", path, "--generate", "--q3-direct", "absent", "--system", "--q3-direct-model"],
+        &["--check-placement", path, "--embed", "--q3-direct", "absent", "--prompt", "hello"],
+        &["--check-placement", path, "--model", "absent", "--embed", "--q3-direct", "absent"],
+    ] {
+        let result = output(args);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("FAIL: Direct-SCAL requires"), "{args:?}: {stderr}");
+        assert!(!dir.exists(), "{args:?} created {path}");
+    }
+    // and the value of an option names no Direct engine: the global option takes effect
+    for args in [
+        &["--check-placement", path, "--embed", "--prompt", "--q3-direct"][..],
+        &["--check-placement", path, "--generate", "--system", "--q4-direct", "--prompt-file", "absent"],
+    ] {
+        let result = output(args);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(!stderr.contains("Direct-SCAL"), "{args:?}: {stderr}");
+        assert!(dir.is_dir(), "{args:?}: the global option did not take effect");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[test]

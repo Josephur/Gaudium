@@ -60,7 +60,7 @@ pub(crate) fn run() {
         return;
     };
     let rest = &args[1..];
-    let mut turn = Turn::new(|mode| setup(&args, mode));
+    let mut turn = Turn::new(setup);
     if args.len() >= 3 && args[1] == "--vision-suite" {
         match turn.offer(&["--vision-suite"], |turn| run_vision_suite(rest, turn)) {
             Some(Ok(true)) => return,

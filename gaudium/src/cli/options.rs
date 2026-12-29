@@ -14,8 +14,9 @@ pub(super) const MAX_PREFIX_SLOTS: u64 = 4096;
 
 /// Reads the global options without reading a file, creating one or staging firmware. They take
 /// effect in the returned setup, which the command calls with its name once it has read its own
-/// options (`turn.rs`): only its parser tells a request for help from a value.
-pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(&[String], Option<&str>) -> bool> {
+/// options (`turn.rs`): only its parser tells a request for help from a value. It is told the
+/// options that parser read as well, so that the value of one never passes for another.
+pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&str>, &[&str]) -> bool> {
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
@@ -156,28 +157,12 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(&[String
             }
         }
     }
-    // Direct taps use only the independently authenticated deployment.
-    // Reject any other front option before staging a Wave image or controls.
-    // Direct steering supports standalone `--g4-direct`, `--mg-direct` and `--q3-direct`.
-    let direct_steer_ok = args.iter().any(|a| matches!(a.as_str(), "--g4-direct" | "--mg-direct" | "--q3-direct"));
-    let direct_front = args.len()
-        + direct_tap_args
-        + direct_store_args
-        + if direct_steer_ok { direct_steer_args } else { 0 }
-        // (a Direct load under --generate reads the edited weights itself)
-        + if args.get(1).is_some_and(|a| a == "--generate") { edit_args } else { 0 }
-        == original_count;
     if original_count > 1 && args.len() == 1 {
         eprintln!("FAIL: unknown or incomplete command after global options. See --help");
         process::exit(2);
     }
-    if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
-        && (!cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            || !args.get(1).is_some_and(|a| a == "--generate"))
-    {
-        eprintln!("FAIL: Qwen4 capture requires --generate on Linux x86-64");
-        process::exit(2);
-    }
+    let front_count = original_count - args.len();
+    let generation_first = args.get(1).is_some_and(|a| a == "--generate");
     let park = match park.finish() {
         Ok(p) => p,
         Err(e) => {
@@ -203,23 +188,34 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(&[String
         println!("gaudium {}", gaudium::version());
         return None;
     }
-    Some(move |args: &[String], mode: Option<&str>| {
+    Some(move |mode: Option<&str>, flags: &[&str]| {
+        if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
+            && (!cfg!(all(target_os = "linux", target_arch = "x86_64")) || !generation_first)
+        {
+            eprintln!("FAIL: Qwen4 capture requires --generate on Linux x86-64");
+            process::exit(2);
+        }
+        // Direct taps use only the independently authenticated deployment. Each supported
+        // steering backend reads the selected file and a standalone run owns its weight edits.
+        let direct_steer_ok = flags.iter().any(|&flag| matches!(flag, "--g4-direct" | "--mg-direct" | "--q3-direct"));
+        let direct_args = direct_tap_args
+            + direct_store_args
+            + if direct_steer_ok { direct_steer_args } else { 0 }
+            + if generation_first { edit_args } else { 0 };
+        let direct_front = front_count == direct_args;
         // Only an explicitly routed service owns Wave controls as well. Its
         // Direct workers have an independent environment and fresh loader.
         let routed = mode == Some("--serve")
-            && args.iter().any(|a| matches!(a.as_str(), "--q4-direct-model" | "--q3-direct-model" | "--mg-direct-model" | "--g4-direct-model" | "--ik2-direct-model"));
+            && flags.iter().any(|&flag| matches!(flag, "--q4-direct-model" | "--q3-direct-model" | "--mg-direct-model" | "--g4-direct-model" | "--ik2-direct-model"));
         if !routed && matches!(mode, Some("--serve" | "--generate" | "--embed"))
-            && args.windows(2).any(|pair| {
-                matches!(pair[1].as_str(), "--q4-direct" | "--q3-direct" | "--mg-direct")
-                    && !(mode != Some("--serve") && matches!(pair[0].as_str(), "--prompt" | "--system"))
-            })
+            && flags.iter().any(|&flag| matches!(flag, "--q4-direct" | "--q3-direct" | "--mg-direct"))
         {
             if !direct_front {
                 eprintln!("FAIL: Direct-SCAL requires --generate first, or --embed or --serve first, without global runtime options except Direct NIC taps and --prompt-store");
                 process::exit(2);
             }
-            if direct_tap_args > 0 && !args.iter().any(|a| matches!(a.as_str(), "--q4-direct-nic" | "--q3-direct-nic" | "--direct-nic")) {
-                if args.iter().any(|a| a == "--q4-direct") {
+            if direct_tap_args > 0 && !flags.iter().any(|&flag| matches!(flag, "--q4-direct-nic" | "--q3-direct-nic" | "--direct-nic")) {
+                if flags.contains(&"--q4-direct") {
                     eprintln!("FAIL: Direct NIC taps require --q4-direct-nic <dir> and --q4-direct-plan token; or leave out --context-radar, --mind-reader and --observatory");
                 } else {
                     eprintln!("FAIL: Direct NIC taps require --direct-nic <dir>; or leave out --context-radar, --mind-reader and --observatory");
@@ -758,6 +754,16 @@ impl Text {
             Self::File(flag, path) => std::fs::read_to_string(&path).map_err(|e| format!("read {flag} {path}: {e}")),
         }
     }
+}
+
+/// `--stop-limit`, as often as it is given: every value is checked, and the first one holds,
+/// as it did when each was set at once and the limit could be set one time.
+pub(super) fn note_stop_limit(held: &mut Option<std::time::Duration>, raw: &str) -> Result<(), String> {
+    use gaudium::engine::direct_left::STOP_RANGE;
+    let secs = raw.parse().ok().filter(|s| STOP_RANGE.contains(s));
+    let secs = secs.ok_or_else(|| format!("--stop-limit expects {} to {} seconds, got '{raw}'", STOP_RANGE.start(), STOP_RANGE.end()))?;
+    held.get_or_insert(std::time::Duration::from_secs(secs));
+    Ok(())
 }
 
 /// What one `--force-tokens-file` names: the tokens a request is forced along. With several, the

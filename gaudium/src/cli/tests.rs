@@ -43,7 +43,7 @@ fn q3_calibration_check_refuses_a_foreign_table_before_prompts() {
         "--fp8-calibrate", "--model", dir.to_str().unwrap(), "--kernels", "kernels", "--q3-direct", "h6",
         "--check", path.to_str().unwrap(), "--prompt-file", dir.join("missing").to_str().unwrap(),
     ].map(str::to_string);
-    let mut turn = super::Turn::new(|_| true);
+    let mut turn = super::Turn::new(|_, _| true);
     let error = turn.offer(&["--fp8-calibrate"], |turn| super::run_fp8_calibrate(&args, turn)).unwrap().unwrap_err();
     fs::remove_dir_all(dir).unwrap();
     assert!(error.contains("read --check") && error.contains("different checkpoint"), "{error}");
@@ -315,6 +315,23 @@ fn direct_cli_engine_maps_every_standalone_flag() {
     assert_eq!(direct_cli_engine(false, false, false, false, false, false, false, true), Some(DirectEngine::NemoChonk));
 }
 
+#[test]
+fn the_first_stop_limit_holds_and_every_one_is_checked() {
+    use super::options::note_stop_limit;
+    let secs = std::time::Duration::from_secs;
+    let mut held = None;
+    note_stop_limit(&mut held, "320").unwrap();
+    note_stop_limit(&mut held, "5").unwrap();
+    assert_eq!(held, Some(secs(320)), "the limit is set once, by the first");
+    for bad in ["oops", "", "-1", "18446744073709551615"] {
+        assert!(note_stop_limit(&mut held, bad).unwrap_err().contains("--stop-limit expects"), "{bad}");
+    }
+    assert_eq!(held, Some(secs(320)));
+    let mut held = None;
+    note_stop_limit(&mut held, "5").unwrap();
+    assert_eq!(held, Some(secs(5)));
+}
+
 /// A parser of the options `--text <value>` and `--flag`, as the commands write theirs.
 fn toy(args: &[String], turn: &mut super::Turn) -> Result<&'static str, String> {
     let mut i = 0;
@@ -337,7 +354,7 @@ fn a_command_is_named_by_an_option_of_its_own_parser_never_by_a_value() {
     let began = std::cell::Cell::new(0);
     let read = |line: &str| {
         let args: Vec<String> = line.split(' ').map(str::to_string).collect();
-        let mut turn = super::Turn::new(|mode| {
+        let mut turn = super::Turn::new(|mode, _| {
             assert_eq!(mode, Some("--toy"));
             began.set(began.get() + 1);
             true
@@ -375,7 +392,7 @@ fn a_command_read_by_place_is_asked_for_help_anywhere_but_in_its_text() {
 fn a_line_no_parser_took_asks_for_help_only_where_help_is_no_value() {
     let asked = |line: &str, placed: bool| {
         let args: Vec<String> = line.split(' ').map(str::to_string).collect();
-        let mut turn = super::Turn::new(|_| unreachable!("no command begins"));
+        let mut turn = super::Turn::new(|_, _| unreachable!("no command begins"));
         assert_eq!(turn.offer(&["--toy"], |turn| toy(&args[1..], turn)), None, "{line}");
         turn.asked_without_a_parser(&args, placed)
     };

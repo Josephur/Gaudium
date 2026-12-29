@@ -709,7 +709,13 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         }
         i += 1;
     }
-    let direct_front = turn.begin()?;
+    // DFusion's options are checked with the others, before anything starts. What a suite hands
+    // on is a part of a line, and may leave the file to the options of its own rows.
+    if turn.part() {
+        let _ = df_args.set("--dfusion-file", "handed-on".into());
+    }
+    let df_options = df_args.finish()?;
+    let direct_front = turn.begin_with_flags(&generation_flags)?;
 
     let prompt = prompt.map(Text::read).transpose()?;
     let prompt_ids_raw = prompt_ids_raw.map(Text::read).transpose()?;
@@ -731,7 +737,6 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         params.force_tokens = Some(ids.clone());
         force_list.clear();
     }
-    let df_options = df_args.finish()?;
     if let Some(o) = &df_options {
         if o.model.is_some() || build_cache || embed_mode {
             return Err("DFusion needs generation. Use --dfusion-model only with --serve".into());
