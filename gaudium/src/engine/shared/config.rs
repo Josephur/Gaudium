@@ -152,6 +152,11 @@ pub struct Qwen3Config {
     pub cards: Option<String>,
     /// This load is the one on card number `n` of `cards`, each of which holds the whole model.
     pub card_at: Option<crate::engine::multi_card::Seat>,
+    /// Optional explicit usable Direct-SCAL HBM cap in bytes (a user cap such as `--hbm-gib` or
+    /// the parent's resolved minimum budget across an alias's selected cards). Never raises
+    /// capacity above the physical card's own `direct_hbm::limit_of(dram)` and never masks a
+    /// missing or unknown selected card.
+    pub hbm_limit_bytes: Option<u64>,
     /// Multi-card inter-stage transport config for NemoChonk (default: `HostMemory`, network firmware OFF).
     pub nemochonk_transport: crate::engine::multi_card::transport::TransportConfig,
     /// Optional shared slot populated if [`HpuDevice::drop`] fails to confirm clean teardown.
@@ -233,6 +238,7 @@ impl Qwen3Config {
             embed_pooling: None,
             cards: std::env::var("GAUDIUM_CARDS").ok().filter(|s| !s.trim().is_empty()),
             card_at: None,
+            hbm_limit_bytes: None,
             nemochonk_transport: crate::engine::multi_card::transport::TransportConfig::default(),
             teardown_err: None,
             load_stop: crate::signals::LoadStop::default(),

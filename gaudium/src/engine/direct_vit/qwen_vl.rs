@@ -180,8 +180,8 @@ impl QwenVision {
         self.encode(session, loan, images, stop).map_err(|e| Fault::Device(e.to_string()))?.ok_or_else(|| Fault::Request(CANCELLED.into()))
     }
 
-    pub(crate) fn release(self, session: &mut DagSession) {
-        self.vit.release(session);
+    pub(crate) fn release(self, session: &mut DagSession) -> super::Result<()> {
+        self.vit.release(session)
     }
 }
 
@@ -272,9 +272,10 @@ impl Encoder {
         }
     }
 
-    pub(crate) fn release(self, session: &mut DagSession) {
-        if let Encoder::Card(card) = self {
-            card.release(session);
+    pub(crate) fn release(self, session: &mut DagSession) -> super::Result<()> {
+        match self {
+            Encoder::Card(card) => card.release(session),
+            Encoder::Host(_) => Ok(()),
         }
     }
 }
@@ -424,7 +425,7 @@ mod tests {
                     std::fs::write(Path::new(&dir).join(format!("{name}_card.rows")), bytes).unwrap();
                 }
             }
-            card.release(session);
+            card.release(session).unwrap();
         });
         eprintln!("{} shared runs", shared.len());
         assert!(!shared.is_empty() && moved.iter().all(|m| *m == [0; 2]), "{moved:?}");
@@ -468,7 +469,7 @@ mod tests {
             assert!(guests.iter().all(|g| g.encode(session, None, &[&records[0].1], &|| false).is_err()));
             eprintln!("programs of {slots:?} slots");
             assert_eq!(slots.len(), own.vit.sizes.len());
-            guests.into_iter().chain([own]).for_each(|vit| vit.release(session));
+            guests.into_iter().chain([own]).for_each(|vit| vit.release(session).unwrap());
         });
     }
 
@@ -537,7 +538,7 @@ mod tests {
                     worst = worst.max(off[2]);
                 }
             }
-            card.release(session);
+            card.release(session).unwrap();
         });
         assert!(worst < 0.01, "{worst}");
     }
@@ -585,7 +586,7 @@ mod tests {
                 let runs = session.run_sequence_profiled(&layer.each_ref()).unwrap();
                 eprintln!("TIME {n} patches, a layer: {:.2} ms, {} command pages", runs.wall.as_secs_f64() * 1e3, layer.iter().map(|part| part.command_pages()).sum::<usize>());
             }
-            card.release(session);
+            card.release(session).unwrap();
         });
     }
 
@@ -605,7 +606,7 @@ mod tests {
             let got = card.encode(session, None, &run, &|| false).unwrap().unwrap();
             // the same bits in a run of its own and beside others
             assert!(got[0] == got[2] && got[0] == card.encode(session, None, &run[..1], &|| false).unwrap().unwrap()[0]);
-            card.release(session);
+            card.release(session).unwrap();
             let mut host = Encoder::Host(Box::new(HostVision::load(&store, &vs, 0).unwrap()));
             let want = host.encode(session, None, &run[..2], &|| false).unwrap();
             for (i, got) in got.iter().enumerate() {

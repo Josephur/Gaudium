@@ -145,6 +145,9 @@ fn the_greedy_token_is_the_first_largest_score() {
 impl Config {
     pub(crate) fn engine_config(&self) -> Result<super::EngineConfig, String> {
         let mut cfg = super::EngineConfig::new(self.model.clone(), self.kernels.clone());
+        // Single-device Rapid workers validate their own `GAUDI_CARD_PCI` grant (and host
+        // `check` uses `direct_hbm::assume`), so never inherit an unrelated `GAUDIUM_CARDS` list.
+        cfg.cards = None;
         cfg.max_ctx = u64::from(self.context);
         cfg.precision = super::fp8_graph::WeightPrecision::Bf16;
         Ok(cfg)
@@ -2796,5 +2799,74 @@ mod tests {
         check_pages(&mut free, 42).unwrap();
         assert!(check_pages(&mut free, 41).is_err());
         assert!(check_pages(&mut free, 43).is_err());
+    }
+
+    #[test]
+    fn engine_config_clears_inherited_gaudium_cards() {
+        use super::super::direct_hbm::{limit_for, limit_of, with_test_probes, TestFixture, TEST_CARD_BYTES};
+
+        if std::env::var_os("TEST_RAPID_CONFIG_ALONE").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("TEST_RAPID_CONFIG_ALONE", "1")
+                .env("GAUDIUM_CARDS", "02:00.0")
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{out:?}"
+            );
+            return;
+        }
+
+        // Confirm the environment actually carries an unrelated GAUDIUM_CARDS list.
+        let inherited = super::super::EngineConfig::new(PathBuf::from("m"), PathBuf::from("k"));
+        assert_eq!(inherited.cards.as_deref(), Some("02:00.0"));
+
+        let c = Config {
+            session: Session {
+                root: PathBuf::new(),
+                rounds: 0,
+                samples: 0,
+                wait: 0,
+                queue: PathBuf::new(),
+                end: 0,
+            },
+            closing: Default::default(),
+            start: Instant::now(),
+            parent: 0,
+            model: PathBuf::from("m"),
+            kernels: PathBuf::from("k"),
+            h6: PathBuf::new(),
+            context: 4096,
+            pci: String::new(),
+            family: "qwen4".into(),
+            live: crate::live_report::LiveReporter::disabled(),
+            usable: 95 << 30,
+            tokens: Vec::new(),
+            budget: Budget::default(),
+        };
+        let cfg = c.engine_config().unwrap();
+        assert_eq!(cfg.cards, None, "single-device Rapid config must drop inherited GAUDIUM_CARDS");
+
+        // With default card = 48 GiB and inherited GAUDIUM_CARDS card = 96 GiB (or missing),
+        // `direct_hbm::limit_for(&cfg)` (used by Qwen4 Rapid's verifier budget) resolves the
+        // worker's own granted default card rather than the unrelated GAUDIUM_CARDS entry.
+        const G: u64 = 1 << 30;
+        let unequal = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(48 * G)), ("02:00.0", 1, Some(TEST_CARD_BYTES))],
+            Ok(Some(PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(unequal, || {
+            assert_eq!(limit_for(&cfg), Ok(limit_of(48 * G)));
+        });
+
+        let missing_inherited = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(48 * G))],
+            Ok(Some(PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(missing_inherited, || {
+            assert_eq!(limit_for(&cfg), Ok(limit_of(48 * G)));
+        });
     }
 }

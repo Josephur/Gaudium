@@ -8,7 +8,7 @@
 //!
 //! A list takes 3.5 KB, a row of 200,000 scores 400 KB. A row runs on one core, 24 at a time.
 use crate::{
-    engine::{graph_shared::softcap_bf16_keeping_top, direct_abi::{dense, pin, space, TableKernel, TableKernels, TableTexts}, shared::lease::Lease},
+    engine::{graph_shared::softcap_bf16_keeping_top, direct_abi::{dense, pin, space, TableKernel, TableKernels, TableTexts}, direct_prefix, direct_refusal::preparation_failed, shared::lease::Lease},
     fp8::bf16_to_f32,
     logit_row::Near,
     sampler::{
@@ -115,11 +115,7 @@ pub(crate) fn prepared(session: &mut DagSession, table: &TableKernels<'_>, score
         let launch = table.launch(b, 0, &[(rows, &own), (lists, &out)], &words, steps(count))?;
         Ok(vec![Node { op: Operation::Tpc(launch), after: vec![] }])
     })?;
-    if let Err(e) = session.verify_program(&program) {
-        session.release(program)?;
-        return Err(e.into());
-    }
-    Ok(program)
+    direct_prefix::verified(session, program)
 }
 
 /// A program that lists the rows of one buffer, and where in `hbm` it leaves the lists.
@@ -142,11 +138,8 @@ impl Lister {
         for &(hbm, rows, lists) in launches {
             match prepared(session, &table, scores, rows, lists) {
                 Ok(program) => made.push(Listing { program, hbm, lists }),
-                Err(e) => {
-                    // TODO(rusty-bends-overhaul): a list of launches that is not whole leaves no program behind.
-                    made.into_iter().try_for_each(|l| session.release(l.program))?;
-                    return Err(e);
-                }
+                // TODO(rusty-bends-overhaul): a list of launches that is not whole leaves no program behind.
+                Err(e) => return Err(preparation_failed(e, direct_prefix::release(session, made.into_iter().map(|l| l.program)))),
             }
         }
         Ok(Self { launches: made, now: None })

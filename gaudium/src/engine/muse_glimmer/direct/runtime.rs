@@ -26,6 +26,7 @@ use crate::engine::direct_pages::{
     grid::PageGrid,
     row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
 };
+use crate::engine::direct_close::release_and_close;
 use crate::engine::direct_prefix::{each, preparation_context, short_of_pages};
 use crate::engine::direct_refusal::{Ended, Held};
 use crate::engine::direct_row_list;
@@ -1388,35 +1389,15 @@ impl DecodePlan {
         });
     }
 
-    pub(super) fn release(self, session: &mut DagSession) {
-        let _ = session.release(self.embed);
-        let _ = session.release(self.tail_no_readout);
-        let _ = session.release(self.tail_readout);
-        for grp in self.groups {
-            for d in grp {
-                let _ = session.release(d);
-            }
-        }
-        for arr in self.chunk0 {
-            for d in arr {
-                let _ = session.release(d);
-            }
-        }
-        for layer_quads in self.quad_chunks {
-            for d in layer_quads {
-                let _ = session.release(d);
-            }
-        }
-        for layer_singles in self.single_chunks {
-            for d in layer_singles.into_values() {
-                let _ = session.release(d);
-            }
-        }
-        if let Some(arr) = self.staged_pages {
-            for d in arr {
-                let _ = session.release(d);
-            }
-        }
+    /// Every program, to be released.
+    pub(super) fn all(self) -> impl Iterator<Item = PreparedDag> {
+        let Self { embed, tail_no_readout, tail_readout, groups, chunk0, quad_chunks, single_chunks, staged_pages } = self;
+        let layers = groups.into_iter().flatten().chain(chunk0.into_iter().flatten()).chain(quad_chunks.into_iter().flatten());
+        [embed, tail_no_readout, tail_readout]
+            .into_iter()
+            .chain(layers)
+            .chain(single_chunks.into_iter().flat_map(BTreeMap::into_values))
+            .chain(staged_pages.into_iter().flatten())
     }
 }
 
@@ -1435,18 +1416,15 @@ pub(super) struct CalibDags {
 }
 
 impl CalibDags {
-    pub(super) fn release(self, session: &mut DagSession) {
-        for l in self.layers {
-            match l {
-                CalibLayer::Swa(d) => {
-                    let _ = session.release(d);
-                }
-                CalibLayer::Full { pre, post, .. } => {
-                    let _ = session.release(pre);
-                    let _ = session.release(post);
-                }
-            }
-        }
+    /// Every program, to be released.
+    fn all(self) -> impl Iterator<Item = PreparedDag> {
+        self.layers.into_iter().flat_map(|l| {
+            let (first, second) = match l {
+                CalibLayer::Swa(d) => (d, None),
+                CalibLayer::Full { pre, post, .. } => (pre, Some(post)),
+            };
+            std::iter::once(first).chain(second)
+        })
     }
 }
 
@@ -2813,15 +2791,10 @@ pub(super) struct PrefillPairDags {
 }
 
 impl PrefillPairDags {
-    pub(super) fn release(self, session: &mut DagSession) {
-        let _ = session.release(self.embed_pair);
-        let _ = session.release(self.lead_a);
-        let _ = session.release(self.tail_b);
-        for grp in self.groups {
-            for d in grp {
-                let _ = session.release(d);
-            }
-        }
+    /// Every program, to be released.
+    fn all(self) -> impl Iterator<Item = PreparedDag> {
+        let Self { embed_pair, lead_a, tail_b, groups } = self;
+        [embed_pair, lead_a, tail_b].into_iter().chain(groups.into_iter().flatten())
     }
 }
 
@@ -2920,29 +2893,15 @@ pub(super) struct PrefillDags {
 }
 
 impl PrefillDags {
-    pub(super) fn release(self, session: &mut DagSession) {
-        let _ = session.release(self.embed_dag);
-        for grp in self.pf_group_pre {
-            for d in grp {
-                let _ = session.release(d);
-            }
-        }
-        for d in self.pf_post {
-            let _ = session.release(d);
-        }
-        for arr in self.pf_chunk0 {
-            for d in arr {
-                let _ = session.release(d);
-            }
-        }
-        for v in self.pf_full_chunk.into_iter().chain(self.pf_edma_stage) {
-            for d in v {
-                let _ = session.release(d);
-            }
-        }
-        for d in self.pf_pages_staged {
-            let _ = session.release(d);
-        }
+    /// Every program, to be released.
+    pub(super) fn all(self) -> impl Iterator<Item = PreparedDag> {
+        let Self { embed_dag, pf_group_pre, pf_post, pf_chunk0, pf_full_chunk, pf_edma_stage, pf_pages_staged } = self;
+        std::iter::once(embed_dag)
+            .chain(pf_group_pre.into_iter().flatten())
+            .chain(pf_post)
+            .chain(pf_chunk0.into_iter().flatten())
+            .chain(pf_full_chunk.into_iter().chain(pf_edma_stage).flatten())
+            .chain(pf_pages_staged)
     }
 }
 
@@ -5514,29 +5473,27 @@ impl ResidentModel {
         Ok(bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect())
     }
 
-    pub(super) fn close(mut self) -> Result<()> {
+    /// Releases every program and drains and closes the session, also behind a step that failed.
+    pub(super) fn close(self) -> Result<()> {
+        self.close_with([])
+    }
+
+    /// [`Self::close`], which also releases the programs `beside` those of this model.
+    pub(super) fn close_with(self, beside: impl IntoIterator<Item = PreparedDag>) -> Result<()> {
         // Every reader settles before a program or the session is released.
-        let taps = self.taps.take().map(|t| t.close(None));
-        self.t1_plan.release(&mut self.session);
-        let _ = self.session.release(self.readout_dag);
-        if let Some(bp) = self.block_plan.take() {
-            bp.release(&mut self.session);
-        }
-        if let Some(cd) = self.calib_dags.take() {
-            cd.release(&mut self.session);
-        }
-        self.prefill_dags.release(&mut self.session);
-        if let Some(pp) = self.prefill_pair_dags.take() {
-            pp.release(&mut self.session);
-        }
-        if let Some(dd) = self.draft_dags.take() {
-            let _ = self.session.release(dd.ctx_whole);
-            let _ = self.session.release(dd.pf_ctx_whole);
-            let _ = self.session.release(dd.pf_ctx_whole_b);
-            let _ = self.session.release(dd.draft_whole);
-        }
-        self.session.close()?;
-        Ok(taps.transpose()?.map_or((), |_| ()))
+        let taps = self.taps.map_or(Ok(()), |t| t.close(None));
+        let drafts = self.draft_dags.into_iter().flat_map(|d| [d.ctx_whole, d.pf_ctx_whole, d.pf_ctx_whole_b, d.draft_whole]);
+        let programs = self
+            .t1_plan
+            .all()
+            .chain([self.readout_dag])
+            .chain(self.block_plan.into_iter().flat_map(DecodePlan::all))
+            .chain(self.calib_dags.into_iter().flat_map(CalibDags::all))
+            .chain(self.prefill_dags.all())
+            .chain(self.prefill_pair_dags.into_iter().flat_map(PrefillPairDags::all))
+            .chain(drafts)
+            .chain(beside);
+        release_and_close([taps], self.session, programs, DagSession::release, DagSession::close)
     }
 }
 

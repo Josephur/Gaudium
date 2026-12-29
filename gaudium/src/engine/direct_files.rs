@@ -405,14 +405,20 @@ enum Passed {
 /// two tests of `stop`.
 // TODO(rusty-bends-overhaul): a part is copied only after `stop` said no, and at most one part after the
 // last such answer; with `most`, no wait for the writer is longer.
-fn pass_on(from: &mut impl Windows, parts: usize, to: &SyncSender<Vec<u8>>, most: Option<Duration>, stop: &mut dyn FnMut() -> bool) -> std::result::Result<Passed, String> {
+fn pass_on(from: &mut impl Windows, parts: usize, to: &SyncSender<Vec<u8>>, most: Option<Duration>, stop: &mut dyn FnMut() -> bool,
+    #[cfg(test)] time: Option<&crate::prompt_store::TestTime>,
+) -> std::result::Result<Passed, String> {
+    #[cfg(test)]
+    let now = || time.map_or_else(Instant::now, crate::prompt_store::TestTime::now);
+    #[cfg(not(test))]
+    let now = Instant::now;
     for i in 0..parts {
         if stop() {
             return Ok(Passed::GaveWay);
         }
         let mut part = vec![0; from.bytes(i)];
         from.load(i, &mut part)?;
-        let began = Instant::now();
+        let began = now();
         loop {
             match to.try_send(part) {
                 Ok(()) => break,
@@ -422,10 +428,16 @@ fn pass_on(from: &mut impl Windows, parts: usize, to: &SyncSender<Vec<u8>>, most
             if stop() {
                 return Ok(Passed::GaveWay);
             }
-            if most.is_some_and(|most| began.elapsed() >= most) {
+            if most.is_some_and(|most| now().duration_since(began) >= most) {
                 return Ok(Passed::Hung);
             }
-            std::thread::sleep(Duration::from_millis(1));
+            let delay = Duration::from_millis(1);
+            #[cfg(test)]
+            if let Some(time) = time {
+                time.sleep(delay);
+                continue;
+            }
+            std::thread::sleep(delay);
         }
     }
     Ok(Passed::All)
@@ -555,7 +567,11 @@ impl Saver {
                 Err(Fault::Card(_)) => {}
             }
         })?;
-        let passed = pass_on(from, parts, &tx, self.ends.then_some(self.most), stop);
+        let passed = pass_on(
+            from, parts, &tx, self.ends.then_some(self.most), stop,
+            #[cfg(test)]
+            self.test_time(),
+        );
         drop(tx);
         if passed == Ok(Passed::Hung) {
             // (the thread is left alone: it holds copies only, and its file never gets its name)
@@ -572,9 +588,23 @@ impl Saver {
 }
 
 impl Saver {
+    #[cfg(test)]
+    fn test_time(&self) -> Option<&crate::prompt_store::TestTime> {
+        self.drive.stores.first()?.time.as_deref()
+    }
+
     /// The writer, which has all its parts, finishes its file, unless the drive hangs.
     fn end(&mut self) {
-        if self.writer.take().is_some_and(|w| !end_of(w, self.most)) {
+        let Some(writer) = self.writer.take() else { return };
+        #[cfg(test)]
+        let ended = if let Some(time) = self.test_time() {
+            super::restore_or_read::end_of_with_clock(writer, self.most, || time.now(), |nap| time.sleep(nap))
+        } else {
+            end_of(writer, self.most)
+        };
+        #[cfg(not(test))]
+        let ended = end_of(writer, self.most);
+        if !ended {
             self.tally.skipped.fetch_add(1, Relaxed);
         }
     }
@@ -1512,9 +1542,10 @@ mod tests {
         for ends in [false, true] {
             let d = dir(if ends { "hang-ends" } else { "hang" });
             let (cfg, store) = crate::prompt_store::of_test(&d, Some(SaveAt::Last));
+            // The simulated clock starts charging the deadline only when the writer hangs.
+            let store = store.in_test_time();
             let stall = Arc::clone(&store.stall_rest);
             let mut saver = Saver::new(&Config { ends, ..cfg }, vec![store]);
-            // (a busy machine starts the thread and its file well within that; the drive hangs behind the last part)
             saver.most = Duration::from_secs(2);
             *stall.lock().unwrap() = Stall { from: 0, each: Stall::HANGS };
             let tally = at_once(move || {
@@ -1554,6 +1585,7 @@ mod tests {
         use crate::prompt_store::{at_once, Stall, BLOCK};
         let d = dir("hang-parts");
         let (cfg, store) = crate::prompt_store::of_test(&d, Some(SaveAt::Last));
+        let store = store.in_test_time();
         let stall = Arc::clone(&store.stall_rest);
         let mut saver = Saver::new(&Config { ends: true, ..cfg }, vec![store]);
         saver.most = Duration::from_millis(50);
@@ -1672,11 +1704,11 @@ mod tests {
         let (mut from, t0) = (Numbered(0), Instant::now());
         // nobody takes a part: the request comes 20 ms later
         let mut stop = || t0.elapsed() > Duration::from_millis(20);
-        assert_eq!(pass_on(&mut from, 100, &tx, None, &mut stop), Ok(Passed::GaveWay));
+        assert_eq!(pass_on(&mut from, 100, &tx, None, &mut stop, None), Ok(Passed::GaveWay));
         assert_eq!(from.0, 2);
         // the writer has given up
         drop(rx);
-        assert_eq!(pass_on(&mut Numbered(0), 100, &tx, None, &mut || false), Ok(Passed::Refused));
+        assert_eq!(pass_on(&mut Numbered(0), 100, &tx, None, &mut || false, None), Ok(Passed::Refused));
     }
 
     #[test]

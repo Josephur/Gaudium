@@ -128,6 +128,7 @@ pub(crate) fn start_dspine(
     lease: Option<(&str, &Path)>,
     images: bool,
 ) -> Result<Box<dyn GenEngine>, String> {
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     // Without a NIC profile the owner runs on stock engines with no taps.
     match profile {
         Some(profile) => preflight_dspine(h6, profile, crate::engine::model_spec(&cfg.model_dir)?.is_moe())?,
@@ -154,7 +155,11 @@ pub(crate) fn start_dspine(
     let taps = super::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
         .map_err(|e| e.to_string())?;
     // (the prompt tiles and kept positions are decided here, once: the worker plans them as told)
-    let cfg = &ds::with_commands(ds::kept_config(cfg, profile.is_some())?, profile.is_some())?;
+    let mut cfg = ds::with_commands(ds::kept_config(cfg, profile.is_some())?, profile.is_some())?;
+    if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
+        cfg.hbm_limit_bytes = crate::engine::direct_hbm::limit_opt_for(&cfg)?;
+    }
+    let cfg = &cfg;
     let plans = ds::serving_plans(cfg, profile.is_some(), Some(images))?;
     let park = ds::park_told(cfg, profile.is_some())?;
     let steer = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), &model)?
@@ -266,6 +271,7 @@ impl Client {
             }
             None => w.tag(0)?,
         }
+        w.send(cfg.hbm_limit_bytes.unwrap_or(0))?;
         Ok(())
     }
     pub(super) fn steer(&self) -> Option<Arc<crate::steer::Steering>> {
@@ -385,6 +391,9 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     } else {
         None
     };
+    let hbm_cap = w.recv()?;
+    cfg.cards = None;
+    cfg.hbm_limit_bytes = (hbm_cap > 0).then_some(hbm_cap);
     Ok(images)
 }
 
@@ -1985,6 +1994,22 @@ mod tests {
         assert_eq!(round(&dspine).unwrap().park_told, Some((2, 114_688)));
         dspine.park = (2, 0);
         assert!(round(&dspine).is_err());
+        dspine.park = (0, 0);
+        // the resolved HBM cap survives the open frame, and the worker never inherits parent cards
+        for cap in [None, Some(48 << 30)] {
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut w = Link::new(a).unwrap();
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.cards = Some("02:00.0".into());
+            cfg.hbm_limit_bytes = cap;
+            dspine.open(&mut w, &cfg).unwrap();
+            w.flush().unwrap();
+            let mut child = EngineConfig::new("model".into(), "kernels".into());
+            child.cards = Some("01:00.0".into());
+            configure(&mut Link::new(b).unwrap(), &mut child).unwrap();
+            assert_eq!(child.hbm_limit_bytes, cap);
+            assert_eq!(child.cards, None);
+        }
     }
 
     #[test]

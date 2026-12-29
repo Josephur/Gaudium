@@ -33,6 +33,7 @@ use crate::engine::direct_dense;
 use crate::engine::direct_graph::{copies, prepare, rows_of, rows_space, space, Bind, Graph, CORES};
 pub(crate) use crate::engine::direct_graph::{Error, Result};
 use crate::engine::direct_load::{self, check_stop};
+use crate::engine::direct_prefix;
 use crate::engine::direct_trace::{run_drained, run_marked};
 use g2cf_exec::{
     arena::Span,
@@ -536,12 +537,15 @@ impl DirectVit {
         })
     }
 
-    /// Release the programs, before the session closes.
-    pub(crate) fn release(self, session: &mut DagSession) {
+    /// Every program, to be released.
+    pub(crate) fn all(self) -> impl Iterator<Item = PreparedDag> {
         let sizes = self.sizes.into_iter().flat_map(|s| [s.start].into_iter().chain(s.layer).chain(s.adapter));
-        for program in self.fetch.into_iter().chain(self.fetch_set).chain(sizes) {
-            let _ = session.release(program);
-        }
+        self.fetch.into_iter().chain(self.fetch_set).chain(sizes)
+    }
+
+    /// Release the programs, before the session closes.
+    pub(crate) fn release(self, session: &mut DagSession) -> Result<()> {
+        direct_prefix::release(session, self.all())
     }
 
     /// Run the layers on up to [`Tower::slots`] patches of one or more images. Returns every

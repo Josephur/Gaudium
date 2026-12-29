@@ -448,6 +448,7 @@ fn image_report_counts_active_lanes_after_a_cancelled_start() {
     let live = LiveReporter::in_dir(&*root, "engine", "test", "engine", false);
     let mut rounds = Rounds::new(3, &live);
     let check = |running| {
+        live.flush_for_test();
         let text = std::fs::read_to_string(live.path().unwrap()).unwrap();
         let record = crate::json::parse_json(&text).unwrap();
         assert_eq!(record.get("requests_running").unwrap().as_u64(), Some(running), "{text}");

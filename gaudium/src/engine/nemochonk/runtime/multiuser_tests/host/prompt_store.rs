@@ -713,9 +713,15 @@ fn four_rank_combined_restart_matches_cold_at_128k_and_one_million() {
             )
         };
         let cache = || Arc::new(SharedCache::new(64 << 20, 0, false, false));
-        let cold = run(&cache(), &files.0, 0).0;
-        assert_eq!(cold.reused_tokens, 0);
-        assert_eq!(files.files().len(), 1);
+        // This fixture checks the saved content and restart. Let the drive take as
+        // long as it needs, using the existing unpaced prompt-store mode.
+        let save = Config { ends: true, ..files.0.clone() };
+        let cold = run(&cache(), &save, 0).0;
+        assert_eq!(cold.reused_tokens, 0, "cold prompt of {n} tokens reused state");
+        assert_eq!(
+            files.files().len(), 1,
+            "cold four-rank prompt of {n} tokens did not leave one restart file; see the writeback outcome above"
+        );
         let restarted = cache();
         let saved = ((n - 1) / 1024 * 1024) as u64;
         for k in [3, 0] {

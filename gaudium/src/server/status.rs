@@ -335,12 +335,7 @@ impl AppState {
             return v.clone();
         }
         let spec = readout::run_spec(&self.models[idx].spec, facts);
-        // a graph description only; a shape the builders refuse yields no data types
-        let v = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::engine::qwen3_traffic::step_dtypes(&spec)
-        }))
-        .ok()
-        .flatten();
+        let v = crate::engine::qwen3_traffic::step_dtypes(&spec);
         self.dtypes.lock().unwrap().insert(key, v.clone());
         v
     }

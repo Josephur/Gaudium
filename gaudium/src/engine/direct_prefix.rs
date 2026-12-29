@@ -26,6 +26,7 @@
 //! What to keep, where to resume, which parked prompt to evict and when to copy one back are the
 //! shared planner's and the parking tier's decisions, the same as on the graph path; this file
 //! only prepares the copies (at load: nothing is prepared or allocated per request) and runs them.
+use super::direct_close::all;
 use super::direct_files::{self, Disk};
 use super::direct_host::{SavedRows, HostSide};
 use super::direct_refusal::{left_something, preparation_failed};
@@ -136,10 +137,7 @@ impl LiveState for Partly<'_> {
             let mut out = programs(s, &t, save)?;
             match copy(s, &others, save) {
                 Ok(more) => out.extend(more),
-                Err(e) => {
-                    release(s, out)?;
-                    return Err(e);
-                }
+                Err(e) => return Err(preparation_failed(e, release(s, out))),
             }
             Ok(out)
         })
@@ -147,7 +145,8 @@ impl LiveState for Partly<'_> {
 }
 
 /// What `make` prepares in `space` of each of `items`, in order.
-// TODO(rusty-bends-overhaul): a failure first gives back all that was prepared before it.
+// TODO(rusty-bends-overhaul): a failure first gives back all that was prepared before it, each once, also
+// behind one that could not be given back.
 pub(super) fn each<S, I, T>(
     space: &mut S,
     items: impl IntoIterator<Item = I>,
@@ -158,9 +157,7 @@ pub(super) fn each<S, I, T>(
     for item in items {
         match make(space, item) {
             Ok(made) => out.push(made),
-            Err(e) => {
-                return Err(preparation_failed(e, out.into_iter().try_for_each(|made| undo(space, made))));
-            }
+            Err(e) => return Err(preparation_failed(e, all(out.into_iter().map(|made| undo(space, made))))),
         }
     }
     Ok(out)
@@ -216,6 +213,7 @@ pub(super) fn as_many<S, T>(
 /// of pages at all, or a fused program that did not compile into the largest free run the session offered
 /// (the SDK plans into a smaller run and reports the overflow as a packet length; planning changes no
 /// session state). The caller says before such an error how many `pages available)` there were.
+/// Not where the program that found no room left others behind ([`preparation_failed`]).
 // TODO(rusty-bends-overhaul): a failed rollback never permits a shortage fallback.
 pub(super) fn short_of_pages(e: &str) -> bool {
     !left_something(e)
@@ -224,8 +222,25 @@ pub(super) fn short_of_pages(e: &str) -> bool {
             || (e.contains("pages available)") && e.contains("invalid packet length or count")))
 }
 
+/// `made`, where its `check` passed. Nobody else holds it yet, so any other is given back here.
+// TODO(rusty-bends-overhaul): what fails its check is given back once, and a release that fails never hides why.
+fn checked<S, T>(space: &mut S, made: T, check: Result<()>, undo: impl FnOnce(&mut S, T) -> Result<()>) -> Result<T> {
+    match check {
+        Ok(()) => Ok(made),
+        Err(e) => Err(preparation_failed(e, undo(space, made))),
+    }
+}
+
+/// `program`, once the card holds what was planned. Any other is released.
+pub(super) fn verified(session: &mut DagSession, program: PreparedDag) -> Result<PreparedDag> {
+    let check = session.verify_program(&program).map_err(Into::into);
+    checked(session, program, check, |s, p| release(s, [p]))
+}
+
+/// Releases every program, also behind one that fails. (A session that takes no more work says so at each,
+/// before it touches the card, and that is told once.)
 pub(super) fn release(session: &mut DagSession, programs: impl IntoIterator<Item = PreparedDag>) -> Result<()> {
-    programs.into_iter().try_for_each(|p| session.release(p))
+    all(programs.into_iter().map(|p| session.release(p)))
 }
 
 /// The `[save, restore]` programs `make` prepares.
@@ -739,8 +754,7 @@ fn program(session: &mut DagSession, transfers: &[Transfer], save: bool) -> Resu
     let copy = |t: &Transfer| Ok(Node { op: Operation::Edma(t.edma(save)?), after: vec![] });
     let nodes = transfers.iter().map(copy).collect::<Result<Vec<_>>>()?;
     let program = session.prepare(|_| Ok(nodes))?;
-    session.verify_program(&program)?;
-    Ok(program)
+    verified(session, program)
 }
 
 pub(super) fn programs(session: &mut DagSession, transfers: &[Transfer], save: bool) -> Result<Vec<PreparedDag>> {
@@ -1037,8 +1051,7 @@ fn chunk_copies(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> R
                 })
                 .collect::<Result<Vec<_>>>()?;
             let program = session.prepare(|_| Ok(nodes))?;
-            session.verify_program(&program)?;
-            Ok(program)
+            verified(session, program)
         },
         |s, p| release(s, [p]),
     )
@@ -1091,10 +1104,7 @@ impl Parking {
             let slot = at.slot_addr(i)? - arena.address();
             match live.copies(session, arena.subspan(slot + at.state_off(), state_bytes)?) {
                 Ok(state) => Ok((per, state)),
-                Err(e) => {
-                    per.into_iter().try_for_each(|both| give(session, both))?;
-                    Err(e)
-                }
+                Err(e) => Err(preparation_failed(e, all(per.into_iter().map(|both| give(session, both))))),
             }
         })?;
         if let Some(full) = full {
@@ -1319,11 +1329,9 @@ pub(super) fn copy_programs(session: &mut DagSession, copies: &[EdmaTransfer]) -
 fn copy_program(session: &mut DagSession, nodes: Vec<Node>) -> Result<PreparedDag> {
     let program = session.prepare_edma_pipeline_host_clear(|_| Ok(nodes))?;
     if program.uses_compact_mme() || program.edma_workers() == 0 || program.increments() == 0 {
-        session.release(program)?;
-        return Err("invalid Direct prefix transfer".into());
+        return checked(session, program, Err("invalid Direct prefix transfer".into()), |s, p| release(s, [p]));
     }
-    session.verify_program(&program)?;
-    Ok(program)
+    verified(session, program)
 }
 
 fn copy(session: &mut DagSession, pieces: &[[Span; 2]], save: bool) -> Result<Vec<PreparedDag>> {
@@ -2038,6 +2046,23 @@ impl Snapshots {
 mod tests {
     use super::*;
 
+    /// A program that fails its check is given back once, and both errors are told where that fails too.
+    #[test]
+    fn a_program_that_fails_its_check_is_given_back() {
+        for (check, undo, told, gone) in [
+            (Ok(()), Ok(()), Ok(7), 0),
+            (Err("wrong descriptor"), Ok(()), Err("wrong descriptor"), 1),
+            (Err("wrong descriptor"), Err("busy"), Err("wrong descriptor (also failed, release what was prepared: busy)"), 1),
+        ] {
+            let mut gave = 0;
+            let made = checked(&mut gave, 7, check.map_err(Into::into), |gave, _| {
+                *gave += 1;
+                undo.map_err(Into::into)
+            });
+            assert_eq!((made.map_err(|e| e.to_string()), gave), (told.map_err(str::to_owned), gone));
+        }
+    }
+
     #[test]
     fn slots_the_command_space_cannot_hold_are_left_out_and_take_nothing() {
         // a command space of `free` pages; a slot is three programs of two pages
@@ -2065,6 +2090,30 @@ mod tests {
         assert!(short_of_pages(&format!("a lane's own context prep: {full}")));
         assert!(short_of_pages("(812 pages available): invalid packet length or count"));
         assert!(!short_of_pages("invalid packet length or count") && !short_of_pages("the card is lost"));
+        let left = preparation_failed(full, Err("a program is lost")).to_string();
+        assert!(!short_of_pages(&left) && !short_of_pages(&format!("(812 pages available): {left}")), "{left}");
+    }
+
+    /// Everything made before the failure is given back once, whichever of it fails, and a load goes on
+    /// without the slot only where all of it was.
+    #[test]
+    fn cleanup_errors_while_giving_back_keep_the_first_failure() {
+        for failures in 0..1u32 << 3 {
+            let mut gave = Vec::new();
+            let make = |_: &mut Vec<u32>, i| if i < 3 { Ok(i) } else { Err(PacketError::CommandSpace.into()) };
+            let undo = |gave: &mut Vec<u32>, i| {
+                gave.push(i);
+                if failures & (1 << i) == 0 { Ok(()) } else { Err(format!("slot {i} is lost").into()) }
+            };
+            let e = each(&mut gave, 0..5u32, make, undo).unwrap_err();
+            assert_eq!(gave, [0, 1, 2]);
+            let told = e.to_string();
+            assert!(told.starts_with(&PacketError::CommandSpace.to_string()), "{told}");
+            (0..3).for_each(|i| assert_eq!(told.contains(&format!("slot {i} is lost")), failures & (1 << i) != 0, "{told}"));
+            assert_eq!((e.downcast_ref() == Some(&PacketError::CommandSpace), short_of_pages(&told)), (failures == 0, failures == 0));
+            let slots = as_many(&mut gave, 1, |gave, _| each(gave, 0..5u32, make, undo));
+            assert_eq!(slots.is_ok(), failures == 0);
+        }
     }
 
     #[test]

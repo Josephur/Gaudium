@@ -1019,7 +1019,7 @@ impl BatchLaneServer for Server {
             Ok(both) => both,
             Err(e) => {
                 let Engine { mut resident, owner, stage, .. } = engine;
-                stage.into_iter().for_each(|s| s.release(&mut resident.session));
+                resident.stage = stage;
                 let why = direct_owner::load_failed(crate::engine::direct_refusal::settled(format!("Gemma 4 Direct lanes: {e}"), &mut resident.session), resident.close());
                 owner.live.set_phase("idle", "Gemma 4 Direct load failed");
                 return Err(why);
@@ -1039,9 +1039,7 @@ impl BatchLaneServer for Server {
                 resident.lanes.as_ref().map_or(0, |l| l.1.seats.len()),
             );
         }
-        if let Some(s) = stage {
-            s.release(&mut resident.session);
-        }
+        resident.stage = stage;
         let closed = resident.close().map_err(|e| format!("close Gemma 4 Direct: {e}"));
         owner.live.set_phase("idle", "closed");
         closed

@@ -15,7 +15,7 @@ use super::{
     fw,
     gather::{
         align_copy_span, extract_lane_routes, prepare_gather, prepare_shared_routes, reduce_cells,
-        release_dags, run_dags, run_dags_chained, FlightGuard,
+        run_dags, run_dags_chained, skip, FlightGuard,
     },
     wire, Did, DirectLink, Gathered, Kind, Model, Output, Reports, ResidentBuffer, Run, Sample,
     Span, Step, TIMEOUT,
@@ -551,8 +551,7 @@ impl LaneGather {
                     shared.insert(shape, built);
                 }
                 Err(why) => {
-                    release_dags(session, shared.into_values().flat_map(|(p, _)| p));
-                    eprintln!("[gaudium] Direct lane route gather skipped: {why}");
+                    skip(session, "Direct lane route gather", why, shared.into_values().flat_map(|(p, _)| p))?;
                     return Ok(None);
                 }
             }
@@ -562,9 +561,8 @@ impl LaneGather {
             match prepare_gather(session, &views, staging, 0, own_copy) {
                 Ok(progs) => own_programs.push(progs),
                 Err(why) => {
-                    release_dags(session, shared.into_values().flat_map(|(p, _)| p));
-                    release_dags(session, own_programs.into_iter().flatten());
-                    eprintln!("[gaudium] Direct lane route gather skipped: {why}");
+                    let made = shared.into_values().flat_map(|(p, _)| p).chain(own_programs.into_iter().flatten());
+                    skip(session, "Direct lane route gather", why, made)?;
                     return Ok(None);
                 }
             }
@@ -638,8 +636,7 @@ impl LaneGather {
                         shared.insert((shape, place), programs);
                     }
                     Err(why) => {
-                        release_dags(session, shared.into_values().flatten());
-                        eprintln!("[gaudium] Direct lane cell gather skipped: {why}");
+                        skip(session, "Direct lane cell gather", why, shared.into_values().flatten())?;
                         return Ok(None);
                     }
                 }
@@ -664,7 +661,7 @@ impl LaneGather {
                             own.insert((StepPlanes::Own { width, odd }, lane), programs);
                         }
                         Err(why) => {
-                            eprintln!("[gaudium] Direct lane own cell gather skipped: {why}");
+                            skip(session, "Direct lane own cell gather", why, [])?;
                             break;
                         }
                     }
@@ -969,8 +966,7 @@ fn work(rx: Receiver<Told>, model: &Model, mut link: DirectLink, mut told: (u64,
             Told::Close => break,
         }
     }
-    link.close()?;
-    output.result
+    output.closed(link.close())
 }
 
 pub(crate) struct LaneObserver<P = PreparedDag> {

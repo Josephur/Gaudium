@@ -55,6 +55,255 @@ fn q3_calibration_check_refuses_a_foreign_table_before_prompts() {
     assert!(error.contains("read --check") && error.contains("different checkpoint"), "{error}");
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_calibration_writes_and_reports_only_after_a_clean_close() {
+    use gaudium::engine::fp8_graph::ActCalibrator;
+    use gaudium::engine::{GenParams, GenReport};
+    use gaudium::model_spec::ModelSpec;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Work { Whole, Fails, Cancelled, NoSite }
+
+    /// Measures one site of largest value 1. Its drop checks that nothing was written before it.
+    struct Measurer {
+        spec: ModelSpec,
+        work: Work,
+        close_error: Option<&'static str>,
+        teardown: Arc<Mutex<Option<String>>>,
+        closed: Arc<AtomicBool>,
+        out: PathBuf,
+        before: Option<Vec<u8>>,
+    }
+
+    impl Drop for Measurer {
+        fn drop(&mut self) {
+            assert_eq!(fs::read(&self.out).ok(), self.before, "the table was touched before the close");
+            if let Some(e) = self.close_error {
+                *self.teardown.lock().unwrap() = Some(e.into());
+            }
+            self.closed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    impl GenEngine for Measurer {
+        fn spec(&self) -> &ModelSpec {
+            &self.spec
+        }
+        fn max_ctx(&self) -> u64 {
+            4096
+        }
+        fn hbm_bytes(&self) -> [u64; 5] {
+            [0; 5]
+        }
+        fn generate_cancellable(
+            &mut self, _: &[i32], _: &GenParams, _: Option<&AtomicBool>, _: &mut dyn FnMut(i32),
+        ) -> Result<GenReport, String> {
+            match self.work {
+                Work::Fails => Err("prefill failed".into()),
+                work => Ok(GenReport { stopped_by_cancel: work == Work::Cancelled, ..GenReport::default() }),
+            }
+        }
+        fn fp8_calibration(&self) -> Option<ActCalibrator> {
+            let mut all = ActCalibrator::new();
+            if self.work != Work::NoSite {
+                all.observe_bytes("L0_h", &0x3f80u16.to_le_bytes());
+            }
+            Some(all)
+        }
+        fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+            Some(self.teardown.clone())
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Broken { No, Write, Flush }
+
+    /// An output that keeps what it is told, and breaks at the start or once the table is written.
+    struct Told {
+        text: Vec<u8>,
+        broken: Broken,
+        after: bool,
+        out: PathBuf,
+        before: Option<Vec<u8>>,
+    }
+
+    impl Told {
+        fn check(&self, broken: Broken) -> std::io::Result<()> {
+            let written = fs::read(&self.out).ok() != self.before;
+            if self.broken == broken && (written || !self.after) { Err(std::io::ErrorKind::BrokenPipe.into()) } else { Ok(()) }
+        }
+    }
+
+    impl std::io::Write for Told {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.check(Broken::Write)?;
+            self.text.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.check(Broken::Flush)
+        }
+    }
+
+    const CLOSE: &str = "Direct worker did not drain D2H";
+    // (a program that was not given back, behind a clean close and a failed one)
+    const RELEASE: &str = "Direct Muse Glimmer close: release of a program: lost";
+    const RELEASE_AND_CLOSE: &str = "Gemma 4 Direct calibration close: observer 0 timed out; then observer 2 still busy; then D2H did not drain";
+    const POISONED: &str = "Direct-SCAL teardown status poisoned";
+    const MISFIT: &str = "the table does not fit these texts: calibrate again with texts like them";
+    let dir = std::env::temp_dir().join(format!("gaudium-calibrate-close-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("config.json"),
+        r#"{
+            "model_type":"qwen3", "architectures":["Qwen3ForCausalLM"],
+            "hidden_size":1024, "intermediate_size":3072, "vocab_size":512,
+            "num_hidden_layers":2, "num_attention_heads":8,
+            "num_key_value_heads":2, "head_dim":128
+        }"#,
+    )
+    .unwrap();
+    fs::write(dir.join("model.safetensors"), b"test").unwrap();
+    let ids = dir.join("ids.txt");
+    fs::write(&ids, "1,2,3").unwrap();
+    let spec = gaudium::engine::model_spec(&dir).unwrap();
+    let out = dir.join("made").join("act.txt");
+    let run_with = |table: &str, work, close_error, poison: bool, [stdout, stderr]: [Broken; 2], after| {
+        let teardown = Arc::new(Mutex::new(None));
+        if poison {
+            let _ = std::panic::catch_unwind(|| {
+                let _guard = teardown.lock().unwrap();
+                panic!("poison teardown status");
+            });
+        }
+        let args = [
+            "--fp8-calibrate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels", "--q3-direct", "unused-h6",
+            "--prompt-ids-file", ids.to_str().unwrap(), table, out.to_str().unwrap(), "--verbose",
+        ].map(str::to_owned);
+        let closed = Arc::<AtomicBool>::default();
+        let told = |broken| Told { text: vec![], broken, after, out: out.clone(), before: fs::read(&out).ok() };
+        let (mut stdout, mut stderr) = (told(stdout), told(stderr));
+        let mut turn = super::Turn::new(None, Default::default(), |_, _| {});
+        let result = turn.offer(&["--fp8-calibrate"], |turn| {
+            super::commands::run_fp8_calibrate_with(&args, turn, (&mut stdout, &mut stderr), |cfg, _| {
+                assert!(cfg.fp8_calibrate);
+                let engine: Box<dyn GenEngine> = Box::new(Measurer {
+                    spec: spec.clone(), work, close_error, teardown: teardown.clone(), closed: closed.clone(),
+                    out: out.clone(), before: fs::read(&out).ok(),
+                });
+                Ok(Box::new(engine))
+            })
+        }).unwrap();
+        assert!(closed.load(Ordering::Relaxed), "the load closes however the run ends");
+        (result, String::from_utf8(stdout.text).unwrap(), String::from_utf8(stderr.text).unwrap())
+    };
+    let run = |table: &str, work, close_error, poison| {
+        let (result, told, _) = run_with(table, work, close_error, poison, [Broken::No; 2], false);
+        (result, told)
+    };
+
+    // (scales that hold a value of 1, and scales that clip it)
+    let (fits, clips) = (b"L0_h 2 30 1\n".as_slice(), b"L0_h 9 0.1 1\n".as_slice());
+    for before in [None, Some(fits), Some(b"no table".as_slice())] {
+        for (work, close_error, poison, want) in [
+            (Work::Whole, Some(CLOSE), false, CLOSE.to_owned()),
+            (Work::Whole, Some(RELEASE), false, RELEASE.to_owned()),
+            (Work::Whole, Some(RELEASE_AND_CLOSE), false, RELEASE_AND_CLOSE.to_owned()),
+            (Work::Whole, None, true, POISONED.to_owned()),
+            (Work::Fails, None, false, "prefill failed".to_owned()),
+            (Work::Fails, Some(CLOSE), false, format!("prefill failed (teardown: {CLOSE})")),
+            (Work::Cancelled, Some(CLOSE), false, format!("cancelled before every prompt was measured: no table written (teardown: {CLOSE})")),
+            (Work::NoSite, Some(CLOSE), false, format!("calibration measured no site (prompts of one token run no prefill) (teardown: {CLOSE})")),
+        ] {
+            let _ = fs::remove_dir_all(out.parent().unwrap());
+            if let Some(bytes) = before {
+                fs::create_dir(out.parent().unwrap()).unwrap();
+                fs::write(&out, bytes).unwrap();
+            }
+            let (result, told) = run("--out", work, close_error, poison);
+            assert_eq!(result, Err(want));
+            assert_eq!(told, "", "reported despite a failure");
+            assert_eq!(fs::read(&out).ok().as_deref(), before);
+            // no folder for a table that was not made, and no part of one beside an older table
+            assert_eq!(fs::read_dir(out.parent().unwrap()).map_or(0, Iterator::count), usize::from(before.is_some()));
+        }
+        // a clean close writes the table, also over an older one
+        let (result, told) = run("--out", Work::Whole, None, false);
+        assert_eq!(result, Ok(()));
+        assert!(told.contains("FP8 CALIBRATION OK: 1 sites from 1 prompts (3 rows)"), "{told}");
+        assert_eq!(told.contains("0 of 1 sites clip"), before == Some(fits), "{told}");
+        let (made, _) = gaudium::engine::fp8_pack::read_q3_sites(&out, &dir).unwrap();
+        assert_eq!((made.len(), made["L0_h"].amax), (1, 1.0));
+    }
+
+    // Once the table is written, an output that breaks does not make the run fail. Before that it does,
+    // and an older table stays.
+    let broken = "write the calibration report: broken pipe";
+    for how in [Broken::Write, Broken::Flush] {
+        for (outputs, sites, report) in [([how, Broken::No], true, how == Broken::Flush), ([Broken::No, how], how == Broken::Flush, true), ([how, how], how == Broken::Flush, how == Broken::Flush)] {
+            fs::write(&out, fits).unwrap();
+            let (result, told, err) = run_with("--out", Work::Whole, None, false, outputs, true);
+            assert_eq!(result, Ok(()));
+            assert_eq!((told.contains("FP8 CALIBRATION OK"), err.contains("[calibrate] L0_h k=")), (report, sites), "{told}{err}");
+            assert_eq!(err.contains("is written, but not all of its report: broken pipe"), outputs[0] != Broken::No && sites, "{err}");
+            assert_ne!(fs::read(&out).unwrap(), fits);
+            assert_eq!(gaudium::engine::fp8_pack::read_q3_sites(&out, &dir).unwrap().0["L0_h"].amax, 1.0);
+        }
+        for (table, bytes, want) in [("--out", fits, broken), ("--check", fits, broken), ("--check", clips, MISFIT)] {
+            fs::write(&out, bytes).unwrap();
+            let (result, told, _) = run_with(table, Work::Whole, None, false, [how, Broken::No], false);
+            assert_eq!(result, Err(want.to_owned()));
+            assert!(!told.contains("FP8 CALIBRATION OK"), "{told}");
+            assert_eq!(fs::read(&out).unwrap(), bytes);
+        }
+    }
+
+    // a table that cannot be written is a failure, and no success is told (its place is a folder)
+    fs::remove_file(&out).unwrap();
+    fs::create_dir(&out).unwrap();
+    let (result, told) = run("--out", Work::Whole, None, false);
+    assert!(result.is_err_and(|e| e.starts_with(&format!("write {}: ", out.display()))));
+    assert_eq!((told.as_str(), fs::read_dir(out.parent().unwrap()).unwrap().count()), ("", 1));
+    fs::remove_dir(&out).unwrap();
+
+    // --check writes nothing and says that a table fits only after a clean close
+    for (table, close_error, want) in [
+        (fits, None, Ok(())),
+        (fits, Some(CLOSE), Err(CLOSE.to_owned())),
+        (clips, None, Err(MISFIT.to_owned())),
+        (clips, Some(CLOSE), Err(format!("{MISFIT} (teardown: {CLOSE})"))),
+    ] {
+        fs::write(&out, table).unwrap();
+        let (result, told) = run("--check", Work::Whole, close_error, false);
+        assert_eq!(result, want);
+        assert_eq!(told.contains("0 of 1 sites clip"), result.is_ok(), "{told}");
+        assert_eq!(told.contains("1 of 1 sites clip"), table == clips, "{told}");
+        assert_eq!(fs::read(&out).unwrap(), table);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The whole calibration, not only its progress note, goes on where nobody reads the log any more.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_calibration_goes_on_behind_a_broken_stderr() {
+    use std::process::{Command, Stdio};
+    let (log, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(reader);
+    let whole = "cli::tests::a_calibration_writes_and_reports_only_after_a_clean_close";
+    let run = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", whole, "--nocapture"])
+        .stderr(Stdio::from(std::os::fd::OwnedFd::from(log)))
+        .output()
+        .unwrap();
+    assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"), "{run:?}");
+}
+
 #[test]
 fn fp8_calibration_conflicts_return_before_turn_begin() {
     use std::fs;
@@ -1125,6 +1374,194 @@ fn force_tokens_file_refuses_negative_and_oversized_ids() {
     assert!(parse_force_tokens("1,-2,3").unwrap_err().contains("'-2'"));
     assert!(parse_force_tokens("2147483648").is_err());
     assert!(parse_force_tokens("1,x").unwrap_err().contains("'x'"));
+}
+
+#[test]
+fn standalone_generate_rejects_in_process_pci_before_fp8_calibration() {
+    if std::env::var_os("TEST_STANDALONE_GEN_PCI_ALONE").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("TEST_STANDALONE_GEN_PCI_ALONE", "1")
+            .env("GAUDIUM_CARDS", "02:00.0")
+            .env("GAUDIUM_CARD_LAUNCH", "true --only {pci} --")
+            .env_remove("GAUDIUM_FP8_ACT")
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{out:?}"
+        );
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("gaudium-gen-pci-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Minimal Qwen3 checkpoint config + tokenizer, FP8 requested without an activation scale table.
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{
+            "model_type": "qwen3",
+            "hidden_size": 1024,
+            "intermediate_size": 3072,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
+            "vocab_size": 256,
+            "max_position_embeddings": 8192,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0
+        }"#,
+    )
+    .unwrap();
+    let mut vocab = Vec::with_capacity(256);
+    let mut extra = 0u32;
+    for b in 0u32..256 {
+        let cp = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+            b
+        } else {
+            let v = 256 + extra;
+            extra += 1;
+            v
+        };
+        let s = char::from_u32(cp).unwrap().to_string();
+        vocab.push(format!("{}: {b}", gaudium::json::quote_json(&s)));
+    }
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        format!(
+            r#"{{"model": {{"type": "BPE", "vocab": {{{}}}, "merges": []}}, "added_tokens": []}}"#,
+            vocab.join(", ")
+        ),
+    )
+    .unwrap();
+
+    let args = [
+        "--generate",
+        "--model",
+        dir.to_str().unwrap(),
+        "--kernels",
+        dir.to_str().unwrap(),
+        "--q3-direct",
+        "h6",
+        "--precision",
+        "fp8",
+        "--prompt-ids",
+        "0,1",
+    ]
+    .map(str::to_string);
+    let mut turn = super::Turn::new(None, Default::default(), |mode, _| assert_eq!(mode, Some("--generate")));
+    let err = turn.offer(&["--generate"], |turn| super::run_generate(&args, turn)).unwrap().unwrap_err();
+    let fp8_dir_created = dir.join("fp8").exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        err.contains("in-process Direct load cannot honor --cards / GAUDIUM_CARDS")
+            && err.contains("02:00.0"),
+        "expected placement refusal before first_scales::ensure: {err}"
+    );
+    assert!(!fp8_dir_created, "first_scales::ensure must not create fp8/ before placement is checked");
+}
+
+#[test]
+fn standalone_generate_rejects_multi_card_gemma4_before_fp8_calibration() {
+    if std::env::var_os("TEST_STANDALONE_G4_MULTI_PCI_ALONE").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("TEST_STANDALONE_G4_MULTI_PCI_ALONE", "1")
+            .env("GAUDIUM_CARDS", "01:00.0,02:00.0")
+            .env("GAUDIUM_CARD_LAUNCH", "true --only {pci} --")
+            .env_remove("GAUDIUM_FP8_ACT")
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{out:?}"
+        );
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("gaudium-g4-multi-pci-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let types: Vec<&str> = (0..42)
+        .map(|l| if (l + 1) % 6 == 0 { "\"full_attention\"" } else { "\"sliding_attention\"" })
+        .collect();
+    std::fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{
+              "architectures": ["Gemma4ForConditionalGeneration"],
+              "model_type": "gemma4",
+              "tie_word_embeddings": true,
+              "eos_token_id": [1, 106],
+              "text_config": {{
+                "model_type": "gemma4_text",
+                "vocab_size": 262144, "num_hidden_layers": 42,
+                "head_dim": 256, "global_head_dim": 512, "final_logit_softcapping": 30.0,
+                "rms_norm_eps": 1e-06,
+                "layer_types": [{}],
+                "rope_parameters": {{
+                    "sliding_attention": {{"rope_theta": 10000.0, "rope_type": "default"}},
+                    "full_attention": {{"rope_theta": 1000000.0, "rope_type": "proportional", "partial_rotary_factor": 0.25}}
+                }},
+                "hidden_size": 2560, "intermediate_size": 10240, "num_attention_heads": 8,
+                "num_key_value_heads": 2, "num_global_key_value_heads": null, "sliding_window": 512,
+                "attention_k_eq_v": false, "hidden_size_per_layer_input": 256,
+                "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 18,
+                "max_position_embeddings": 131072
+              }}
+            }}"#,
+            types.join(", ")
+        ),
+    )
+    .unwrap();
+    let mut vocab = Vec::with_capacity(256);
+    let mut extra = 0u32;
+    for b in 0u32..256 {
+        let cp = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+            b
+        } else {
+            let v = 256 + extra;
+            extra += 1;
+            v
+        };
+        let s = char::from_u32(cp).unwrap().to_string();
+        vocab.push(format!("{}: {b}", gaudium::json::quote_json(&s)));
+    }
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        format!(
+            r#"{{"model": {{"type": "BPE", "vocab": {{{}}}, "merges": []}}, "added_tokens": []}}"#,
+            vocab.join(", ")
+        ),
+    )
+    .unwrap();
+
+    let args = [
+        "--generate",
+        "--model",
+        dir.to_str().unwrap(),
+        "--kernels",
+        dir.to_str().unwrap(),
+        "--g4-direct",
+        "h6",
+        "--precision",
+        "fp8",
+        "--prompt-ids",
+        "0,1",
+    ]
+    .map(str::to_string);
+    let mut turn = super::Turn::new(None, Default::default(), |mode, _| assert_eq!(mode, Some("--generate")));
+    let err = turn.offer(&["--generate"], |turn| super::run_generate(&args, turn)).unwrap().unwrap_err();
+    let fp8_dir_created = dir.join("fp8").exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        err.contains("single-worker Direct load cannot honor 2 cards")
+            && err.contains("01:00.0,02:00.0"),
+        "expected multi-card single-worker refusal before first_scales::ensure: {err}"
+    );
+    assert!(!fp8_dir_created, "first_scales::ensure must not create fp8/ before placement is checked");
 }
 
 #[test]

@@ -708,7 +708,7 @@ pub(super) mod card {
         direct_vit::{AdapterWeights, DirectVit, Form, LayerWeights, Norm, Patches, Projection, Tower},
         lane_media::Fault,
     };
-    use g2cf_exec::runtime::dag::DagSession;
+    use g2cf_exec::runtime::dag::{DagSession, PreparedDag};
 
     type Error = Box<dyn std::error::Error>;
 
@@ -828,8 +828,9 @@ pub(super) mod card {
             rows.ok_or_else(|| Fault::Request("the request was cancelled during image encoding".into()))
         }
 
-        pub(in super::super) fn release(self, session: &mut DagSession) {
-            self.vit.release(session);
+        /// Every program, to be released.
+        pub(in super::super) fn all(self) -> impl Iterator<Item = PreparedDag> {
+            self.vit.all()
         }
     }
 }
@@ -944,7 +945,7 @@ mod tests {
                 let n = t.whole.len();
                 let vit = card::CardVision::load(session, &kernels, &store, t.clone()).unwrap();
                 let got = vit.encode(session, &run, &|| false).unwrap().unwrap();
-                vit.release(session);
+                crate::engine::direct_prefix::release(session, vit.all()).unwrap();
                 while host.layers.len() < n {
                     host.layers.push(layers.next().unwrap());
                 }

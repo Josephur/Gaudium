@@ -12,7 +12,7 @@ use super::{
     Request,
 };
 use crate::{
-    engine::{qwen3::spec::SpecMethod, EngineConfig, GenEngine, GenParams, GenReport},
+    engine::{qwen3::spec::SpecMethod, EngineConfig, GenEngine, GenParams, GenReport, GenerationCancel},
     json::quote_json,
     model_spec::ModelFamily,
     tokenizer::Tokenizer,
@@ -1105,7 +1105,7 @@ impl Runtime {
         cancel: Option<&AtomicBool>,
         emit: &mut dyn FnMut(i32),
     ) -> Result<GenReport, String> {
-        self.generate_request(engine, ids, params, Request::text(label), cancel, emit)
+        self.generate_request(engine, ids, params, Request::text(label), GenerationCancel::Borrowed(cancel), emit)
     }
 
     /// A generation always pins one active head. The background learner
@@ -1116,7 +1116,7 @@ impl Runtime {
         ids: &[i32],
         params: &GenParams,
         request: Request<'_>,
-        cancel: Option<&AtomicBool>,
+        cancel: GenerationCancel<'_>,
         emit: &mut dyn FnMut(i32),
     ) -> Result<GenReport, String> {
         let Request {
@@ -1131,14 +1131,14 @@ impl Runtime {
         let modes = sh.modes();
         let seed = sh.backend == Backend::Seed;
         if params.non_speculative || params.force_tokens.is_some() {
-            return engine.generate_cancellable(ids, params, cancel, emit);
+            return engine.generate_with_cancel(ids, params, cancel, emit);
         }
         let mut p = params.clone();
         if modes.disabled {
             if seed {
                 p.non_speculative = true;
             }
-            return engine.generate_cancellable(ids, &p, cancel, emit);
+            return engine.generate_with_cancel(ids, &p, cancel, emit);
         }
         if label.is_some_and(|name| !self.has_category(name)) {
             return Err("unknown DFusion category".into());
@@ -1201,7 +1201,7 @@ impl Runtime {
             p.dfusion = Some(tap.clone());
         }
         let started = Instant::now();
-        let r = engine.generate_cancellable(ids, &p, cancel, emit)?;
+        let r = engine.generate_with_cancel(ids, &p, cancel, emit)?;
         let elapsed = started.elapsed();
         if capture && version == sh.version.load(Ordering::Acquire) {
             if seed || (sh.backend == Backend::DFlash2 && r.drafted == 0) {
@@ -1883,7 +1883,7 @@ mod tests {
                     }
                 } else {
                     let report = rt.generate_request(
-                        &mut engine, &prompt, &params, request, None, &mut |_| {},
+                        &mut engine, &prompt, &params, request, GenerationCancel::Borrowed(None), &mut |_| {},
                     ).unwrap();
                     assert_eq!(report.generated_tokens.len(), 12);
                 }
@@ -2115,7 +2115,7 @@ mod tests {
                     &[-1, -2, 257],
                     &p,
                     Request::new(Some("all"), true),
-                    None,
+                    GenerationCancel::Borrowed(None),
                     &mut |_| {},
                 )
                 .unwrap();
@@ -2184,7 +2184,7 @@ mod tests {
                     ..Default::default()
                 },
                 request,
-                None,
+                GenerationCancel::Borrowed(None),
                 &mut |_| {},
             )
             .unwrap();
@@ -2218,7 +2218,7 @@ mod tests {
                     ..Default::default()
                 },
                 Request::new(None, true),
-                None,
+                GenerationCancel::Borrowed(None),
                 &mut |_| {},
             )
             .unwrap();
