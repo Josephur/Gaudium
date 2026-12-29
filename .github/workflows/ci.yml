@@ -363,8 +363,7 @@ jobs:
           "$name/bin/gaudium" --version
           "$name/bin/gaudium"
           cat RELEASE_NOTES.md
-      # This runner has the SDK and other packages installed, so that the binary runs here does not show that it runs
-      # without them. The packages depend on glibc alone: the engine may ask the loader for nothing else.
+      # This runner has the SDK installed. Restrict the engine's direct dependencies to glibc and libgcc.
       - name: The binary needs no library that this job installed
         working-directory: ${{ runner.temp }}/verify
         env:

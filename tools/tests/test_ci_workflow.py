@@ -142,7 +142,7 @@ class WorkflowTests(unittest.TestCase):
                 started = {n for n, r in run_jobs(self.jobs, github).items() if r != "skipped"}
                 self.assertEqual(started, always | ({"verify", "release"} if event == "tag" else set()))
 
-    def test_no_release_before_every_check_passed(self):
+    def test_release_requires_build_tests_and_archive_verification(self):
         self.assertEqual(set(self.jobs["release"]["needs"]), {"build", "tests", "verify"})
         for failed in ("build", "tests", "verify"):
             with self.subTest(failed=failed):
