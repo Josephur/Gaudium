@@ -74,6 +74,11 @@ fn output(own: &OwnFolder) -> PathBuf {
 /// out by a queue this process has no turn of, so nothing is measured and the error says how to do it.
 // TODO(rusty-bends-overhaul): no card is opened while `shared`, and the table is there only after a run that ended well.
 pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String> {
+    ensure_by(cfg, h6, shared, || std::env::current_exe().map(Command::new))
+}
+
+/// [`ensure`] with the program that measures; the arguments of the calibration are added to it.
+fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce() -> io::Result<Command>) -> Result<(), String> {
     // (a model that cannot be read is refused by the checks of the start, in their order and words)
     let Ok(spec) = super::model_spec(&cfg.model_dir) else { return Ok(()) };
     let Some(table) = missing(cfg, &spec) else { return Ok(()) };
@@ -92,7 +97,7 @@ pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String>
     })?;
     eprintln!("[gaudium] first start of {model} with FP8 weights: measuring its activation scales. This loads the model once in BF16 and happens only once");
     let start = std::time::Instant::now();
-    let mut run = Command::new(std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?);
+    let mut run = program().map_err(|e| format!("this program's path: {e}"))?;
     run.arg("--fp8-calibrate").arg("--model").arg(&cfg.model_dir).arg("--kernels").arg(&cfg.kernels_dir).arg(flag).arg(h6).arg("--out").arg(output(&own));
     // (the card's setup of the model's own worker, which a server that also runs others names apart)
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -231,6 +236,12 @@ mod tests {
                 }
                 "nothing" => {}
                 "good" => std::fs::write(&out, scales(1.0)).unwrap(),
+                "asked" => {
+                    let args: Vec<_> = std::env::args().skip_while(|a| a != "--fp8-calibrate").collect();
+                    let model = table.parent().unwrap().with_file_name("M");
+                    assert_eq!(args[..8], ["--fp8-calibrate", "--model", model.to_str().unwrap(), "--kernels", "kernels", "--g4-direct", "h6", "--out"]);
+                    std::fs::write(&out, scales(1.0)).unwrap();
+                }
                 "foreign" => std::fs::write(&out, scales(1.0).replace("L41_m ", "L42_m ")).unwrap(),
                 "late" => {
                     std::fs::write(&out, scales(1.0)).unwrap();
@@ -279,10 +290,15 @@ mod tests {
             assert!(e.contains(why) && e.contains("by hand"), "{what}: {e}");
             assert!(needed(&cfg) && names_beside(&table).is_empty(), "{what}: {:?}", names_beside(&table));
         }
-        // the whole way: this program has no such option, so the calibration fails at once
-        let e = ensure(&cfg, Path::new("h6"), false).unwrap_err();
-        assert!(e.contains("did not finish"), "{e}");
+        // the whole way, from the arguments of the calibration to the table
+        let whole = |what: &str| ensure_by(&cfg, Path::new("h6"), false, || Ok(child(what)));
+        let e = whole("fails").unwrap_err();
+        assert!(e.contains("exit status: 23"), "{e}");
         assert!(needed(&cfg) && names_beside(&table).is_empty());
+        whole("asked").unwrap();
+        assert_eq!((read(), names_beside(&table)), (scales(1.0), vec![TABLE.to_string()]));
+        whole("fails").expect("nothing is measured twice");
+        std::fs::remove_file(&table).unwrap();
 
         // a start is stopped and its calibration goes on: other starts leave its folder alone until it has ended
         let mut start = child("start").spawn().unwrap();
