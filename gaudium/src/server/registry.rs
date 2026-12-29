@@ -1008,6 +1008,33 @@ fn apply_with_deferred(
     Ok(None)
 }
 
+/// Ends the start of a trial that changed a model of `refused`, so that the next start has the accepted settings
+/// back. A model that is refused without a change is only left out.
+pub(super) fn check_refusals(refused: &Refusals) -> Result<(), String> {
+    if refused.is_empty() || !TRIAL.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let dir = root().ok_or("Missing registry")?;
+    let trial = fs::read_to_string(dir.join("trial")).map_err(|e| e.to_string())?;
+    check_changes(&active(&dir)?, &trial, refused)
+}
+
+/// Whether `trial` has the entries of `accepted` for every model of `refused`.
+// TODO(rusty-bends-overhaul): no trial that adds, removes or reorders an entry of a refused model is confirmed.
+pub(super) fn check_changes(accepted: &str, trial: &str, refused: &Refusals) -> Result<(), String> {
+    for (id, why) in refused {
+        // (of each kind the last entry counts, so their order does too; an entry may spell the name in its own case)
+        let of = |lines: &str| -> Vec<String> {
+            let own = |line: &&str| json::parse_json(line).is_ok_and(|v| field(&v, "id").eq_ignore_ascii_case(id));
+            lines.lines().filter(own).map(str::to_string).collect()
+        };
+        if of(accepted) != of(trial) {
+            return Err(format!("model registry: {why}"));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn commit() -> Result<(), String> {
     if TRIAL.swap(false, Ordering::AcqRel) {
         let dir = root().ok_or("Missing registry")?;

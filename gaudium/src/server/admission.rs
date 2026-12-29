@@ -1068,6 +1068,7 @@ pub(super) fn launch_checks_with(
     if refused.len() == cfg.models.len() {
         return Err(refused.into_values().collect::<Vec<_>>().join("\n"));
     }
+    registry::check_refusals(&refused)?;
     for (id, why) in &refused {
         eprintln!("[server] WARNING: model '{id}' is not served, the others are: {why}");
     }

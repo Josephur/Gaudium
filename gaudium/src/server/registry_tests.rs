@@ -2309,6 +2309,57 @@ mod direct_binding {
         [Some(DirectAliases { ids, h6, profile: None }), None, None, None, None, None]
     }
 
+    /// The memory check behind the restore refuses single models. Where the trial changed such a model, the start
+    /// ends, and the next one has its accepted settings.
+    #[test]
+    fn a_trial_is_not_confirmed_when_its_own_model_is_refused() {
+        use crate::server::direct::{Comparison, Route};
+        use crate::server::registry::{commit, restore_with};
+        if alone_with(&[(ALONE_KEY, "refused-trial")]).is_some() {
+            return;
+        }
+        let (base, model, mut cfg) = setup("registry-refused-trial");
+        cfg.max_ctx = 8192;
+        cfg.models.push(ModelSpecEntry { id: "other".into(), dir: model.0.clone() });
+        std::env::set_var("GAUDIUM_MODEL_REGISTRY", &base.0);
+        let saved = "{\"context\":4096,\"id\":\"other\"}\n";
+        publish(&base.0, "active", saved).unwrap();
+        let card = 100 << 30;
+        let start = |pending: &str, too_large: &str| {
+            publish(&base.0, "pending", pending).unwrap();
+            let mut cfg = cfg.clone();
+            restore_with(&mut cfg, None).unwrap();
+            let route = |id: &str| Route::Glimmer { h6: "unused".into(), profile: None, bytes: if id == too_large { card } else { 1 }, beside: None };
+            let routes = Comparison::Aliases(["first", "other"].map(|id| (id.to_string(), route(id))).into());
+            let refused = launch_checks(&cfg, Some(card), Some(&routes))?;
+            commit().unwrap();
+            Ok::<_, String>(refused.into_keys().collect::<Vec<_>>())
+        };
+        let active = || fs::read_to_string(base.0.join("active")).unwrap();
+        let changed = format!("{saved}{{\"context\":8192,\"id\":\"first\"}}\n");
+        let err = start(&changed, "first").unwrap_err();
+        assert!(err.contains("model registry: first needs"), "{err}");
+        assert!(start("", "other").is_err(), "a removed entry is a change too");
+        assert_eq!(active(), saved);
+        assert_eq!(start(&changed, "other").unwrap(), ["other"], "a model the trial did not touch is only left out");
+        assert_eq!(active(), changed);
+    }
+
+    #[test]
+    fn only_the_entries_of_a_refused_model_hold_a_trial_back() {
+        use crate::server::registry::check_changes;
+        let refused = Refusals::from([("first".to_string(), "does not fit".to_string())]);
+        let holds = |old: &str, new: &str| check_changes(old, new, &refused).is_err_and(|e| e.contains("does not fit"));
+        let (small, large) = (r#"{"id":"first","context":4096}"#, r#"{"id":"first","context":8192}"#);
+        let (other, head) = (r#"{"id":"other","context":4096}"#, r#"{"head":"new.dfusion","id":"First"}"#);
+        for (old, new) in [("", small), (small, ""), ("", head), (head, "")] {
+            assert!(holds(old, new), "{old} -> {new}");
+        }
+        assert!(holds(&format!("{small}\n{large}"), &format!("{large}\n{small}")), "the last one counts");
+        assert!(!holds(&format!("not json\n{small}"), &format!("{other}\n{small}")));
+        assert!(!holds(&format!("{small}\n{other}"), small));
+    }
+
     /// A machine without a card, or one whose card is resetting, takes no load that a check of its size could
     /// have refused: neither at a start nor while the server runs.
     #[test]
