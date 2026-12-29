@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod Retention ⦃this_target : ThisTarget⦄ where
+-- The two goals of `retention::sizing::fill` that the default tactic leaves: what a list holds at an entry after a
+-- write. (`retention/proofs/Lib.antt` has the same for the program that is proved by itself.)
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set
+from Rattle.gaudium_rt.crate.needs use
+    retention-sizing-fill-loop-i-preserved-goal,
+    retention-sizing-fill-returns-clause-each-goal
+
+-- The entry that a turn writes is the size of its chunk, and every entry before it stays what it was.
+pub retention-sizing-fill-loop-i-preserved {𝓁} : retention-sizing-fill-loop-i-preserved-goal {𝓁}
+retention-sizing-fill-loop-i-preserved known = λ at chunk size below in_chunks in_caches.
+  elim (at_set known.loop-i.caches known.loop-i.i at known.cache-caches.result in_caches) [
+    | inl written ↦ grind (written.0, written.1)
+    | inr before ↦ known.loop-i.invariant at chunk size (grind (before.0)) in_chunks before.1
+  ]
+
+-- An entry that both lists have is before the place where the loop ends.
+pub retention-sizing-fill-returns-clause-each {𝓁} : retention-sizing-fill-returns-clause-each-goal {𝓁}
+retention-sizing-fill-returns-clause-each known = λ at chunk size in_chunks in_caches.
+  grind (known.loop-i.invariant at chunk size, at_bound known.args.chunk_bytes.now at in_chunks, at_bound known.args.caches.new at in_caches)

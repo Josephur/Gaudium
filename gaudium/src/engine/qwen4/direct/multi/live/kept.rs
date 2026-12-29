@@ -36,7 +36,7 @@ use crate::engine::{
     qwen4::{direct::planner::{Layout, RING}, KV_CHUNK},
 };
 use crate::engine::shared::park::{ParkPlan, ParkReport};
-use crate::engine::shared::prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats, Reuse};
+use crate::engine::shared::prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats, Reuse, StopPlan};
 
 /// Bytes of one kept position of a load whose target state is laid out as `layout`, with
 /// `draft` bytes of drafter state (0: a DFusion seed).
@@ -410,15 +410,27 @@ impl Kept {
         self.snaps.drained(s.s, plan, from as u64, lane.pos as u64, eligible, &|| lease.verify()).map(|_| ())
     }
 
+    /// What stopping a cancelled prompt after `rows` drained rows will do at that boundary
+    /// ([`PrefixCache::stop_plan`]).
+    pub(super) fn stop_plan(&self, rows: usize) -> StopPlan {
+        self.snaps.stop_plan(rows as u64)
+    }
+
+    /// Whether `plan` schedules a capture at `to` for the block `from..to`.
+    pub(super) fn has_planned_capture(&self, plan: &Plan, from: usize, to: usize) -> bool {
+        direct_prefix::block_captures(plan, self.tile() as u64, from as u64, to as u64, true).0.is_some()
+    }
+
     /// The prompt pass was cancelled with the rows up to the lane's cursor drained; `consistent`:
     /// the device state is the one a cold read reaches there (the last block was eligible, or
     /// the pass has run no block).
     pub(super) fn stopped(&mut self, s: &mut Session<'_, '_>, prompt: &[i32], images: &[ImageId], lane: &mut Lane, consistent: bool) -> Result<()> {
         let lease = s.lease;
-        if consistent && self.enabled() {
+        let will_copy = consistent && self.stop_plan(lane.pos) == StopPlan::CopyNew;
+        if will_copy {
             self.stamp(s, lane)?;
         }
-        self.snaps.stopped(s.s, prompt, images, lane.pos as u64, consistent, &|| lease.verify())?;
+        self.snaps.stopped(s.s, prompt, images, lane.pos as u64, will_copy, &|| lease.verify())?;
         self.open = false;
         Ok(())
     }

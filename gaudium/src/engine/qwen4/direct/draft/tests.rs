@@ -398,39 +398,36 @@ fn weights_are_packed_for_the_products_that_read_them() {
     let p = plan(4, 0, false);
     let bf16 = |n: usize, k: usize| -> Vec<u8> {
         (0..n * k)
-            .flat_map(|i| ((i / k * 31 + i % k * 7) as u16 | 0x8000).to_le_bytes())
+            .flat_map(|i| {
+                let bits = match i % 251 {
+                    0 => 0x8000,
+                    1 => 0x7f81,
+                    2 => 0xff80,
+                    _ => (i / k * 31 + i % k * 7) as u16 | 0x8000,
+                };
+                bits.to_le_bytes()
+            })
             .collect()
     };
-    let at = |bytes: &[u8], i: usize| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]);
+    let check = |packed: &[u8], source: &[u8], n, k| {
+        let source = source.as_chunks::<2>().0;
+        assert_eq!(packed.len(), source.len() * 2);
+        assert!(packed.as_chunks::<2>().0.iter().enumerate().all(|(i, bytes)| {
+            *bytes == source[(i % n) * k + i / n]
+        }));
+    };
 
     // N rows of K become K rows of N.
     let (n, k) = (256, 2048);
     let source = bf16(n, k);
     let packed = p.pack("D0_W_k", &source).unwrap();
-    assert_eq!(packed.len(), source.len());
-    for (row, column) in [(0, 0), (1, 0), (0, 1), (255, 2047), (17, 1033)] {
-        assert_eq!(at(&packed, column * n + row), at(&source, row * k + column));
-    }
+    check(&packed, &source, n, k);
 
     // Part i of the folded projection is rows i * 2048.. of its bank.
     let (n, k) = (2048, 10240);
     let source = bf16(n, k);
     let packed = p.pack("df_W_fc", &source).unwrap();
-    for (part, row, column) in [(0, 0, 0), (1, 5, 9), (4, 2047, 2047), (3, 100, 0)] {
-        let block = &packed[part * 2 * 2048 * 2048..];
-        assert_eq!(
-            at(block, column * n + row),
-            at(&source, row * k + part * 2048 + column)
-        );
-    }
-    let mut seen = vec![0u32; 1 << 16];
-    source
-        .chunks_exact(2)
-        .for_each(|x| seen[at(x, 0) as usize] += 1);
-    packed
-        .chunks_exact(2)
-        .for_each(|x| seen[at(x, 0) as usize] -= 1);
-    assert!(seen.iter().all(|&count| count == 0));
+    check(&packed, &source, n, k);
 
     // Everything a product reads is reordered, everything else is not.
     let reordered: Vec<&str> = p.matrices().collect();
