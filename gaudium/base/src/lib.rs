@@ -9,6 +9,7 @@ pub mod card_meter;
 pub mod card_node;
 pub mod circuit_breaker;
 pub mod core;
+pub mod ctx_budget;
 pub mod digest;
 pub mod fp8;
 pub mod fp8_names;
@@ -28,6 +29,8 @@ pub mod wide;
 
 // what lies in the crates below, under the names it always had here
 pub use gaudium_both::{before_a_card, process};
+#[cfg(target_os = "linux")]
+pub use gaudium_both::presence;
 #[cfg(feature = "rattle")]
 pub use gaudium_both::both;
 #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]

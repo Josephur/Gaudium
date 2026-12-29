@@ -8,7 +8,7 @@
 //!
 //! A list takes 3.5 KB, a row of 200,000 scores 400 KB. A row runs on one core, 24 at a time.
 use crate::{
-    engine::{graph_shared::softcap_bf16_keeping_top, direct_abi::{dense, pin, space, Program, Sig, TableKernel, TableKernels, TableTexts}, shared::lease::Lease},
+    engine::{graph_shared::softcap_bf16_keeping_top, direct_abi::{dense, pin, space, TableKernel, TableKernels, TableTexts}, shared::lease::Lease},
     fp8::bf16_to_f32,
     logit_row::Near,
     sampler::{
@@ -22,7 +22,7 @@ use g2cf_exec::{
     runtime::dag::{DagSession, PreparedDag, ResidentBuffer},
     tpc::{
         Element::Bf16,
-        IndexSpace, KernelSpec,
+        IndexSpace,
         Operand::{self, Input, Output},
         Tensor,
     },
@@ -35,7 +35,7 @@ pub(crate) const ROW_LIST_PIN: [u8; 48] = pin("338a10aadb4af5fb90d027481eef2210e
 const KEPT: usize = 6;
 pub(crate) const LANES: usize = 128;
 /// The keys, their vectors, the largest key left out and the smallest key, 128 lanes each.
-const PLANES: usize = 2 * KEPT + 2;
+pub(super) const PLANES: usize = 2 * KEPT + 2;
 /// Bytes of a row's list on the card.
 pub(crate) const LIST_BYTES: u64 = (2 * LANES * PLANES) as u64;
 /// The keys of the largest and the smallest finite BF16 number.
@@ -55,37 +55,22 @@ pub(crate) const fn steps(rows: u32) -> IndexSpace {
     space([rows, 1, 1, 1, 1], [rows.div_ceil(24), 1, 1, 1, 1])
 }
 
-/// The launch for `T` rows of `V` scores.
-struct Shape<const V: u32, const T: u32>;
-
-impl<const V: u32, const T: u32> Shape<V, T> {
-    // TODO(rusty-bends-overhaul): one point a row, whole vectors, and every row's list is a range of its own.
-    const SPACE: IndexSpace = {
-        assert!(lists(V));
-        steps(T)
-    };
-    const SIG: Sig = Sig {
-        ops: OPS,
-        dims: &[&[V, T], &[LANES as u32, PLANES as u32, T]],
-        space: Self::SPACE,
-        scalars: &[V / LANES as u32],
-    };
+/// Fix the row dimensions at the call site. The shared signature builder
+/// binds the descriptor and its validator to the same static tables.
+macro_rules! program {
+    ($scores:expr, $rows:expr) => {{
+        use $crate::engine::direct_row_list as row;
+        // TODO(rusty-bends-overhaul): one point per row, whole vectors and disjoint lists.
+        const _: () = assert!(row::lists($scores));
+        $crate::engine::direct_abi::signature!(
+            row::FILE, row::ROW_LIST_PIN, row::steps($rows),
+            [$scores / row::LANES as u32],
+            row::OPS[0] => [$scores, $rows],
+            row::OPS[1] => [row::LANES as u32, row::PLANES as u32, $rows],
+        )
+    }};
 }
-
-/// The program that lists `T` rows of `V` BF16 scores: the rows (`[T][V]`, whole vectors, what
-/// lies behind the vocabulary finite) and the lists ([`LIST_BYTES`] a row, 16-bit words).
-pub(crate) fn program<const V: u32, const T: u32>() -> Program {
-    Program {
-        file: FILE,
-        spec: KernelSpec {
-            text_sha384: ROW_LIST_PIN,
-            operands: Shape::<V, T>::SIG.ops,
-            scalar_words: 1,
-            validate: |x, p, g| Shape::<V, T>::SIG.validate(x, p, g),
-        },
-        sig: &Shape::<V, T>::SIG,
-    }
-}
+pub(super) use program;
 
 /// The operands of the launch for a number of rows known at run time: their kinds and shapes, and its scalars.
 pub(crate) fn operands(scores: u32, rows: u32) -> (Vec<(Operand, Vec<u32>)>, Vec<u32>) {
@@ -811,8 +796,7 @@ mod tests {
 
     #[test]
     fn the_launch_takes_whole_rows_and_gives_each_row_its_own_list() {
-        fn holds<const V: u32, const T: u32>() -> usize {
-            let p = program::<V, T>();
+        fn holds<const V: u32, const T: u32>(p: crate::engine::direct_abi::Program) -> usize {
             let rows = u64::from(V) * u64::from(T) * 2;
             let lists = LIST_BYTES * u64::from(T);
             let all = Arena::hbm(0x1001_6000_8000_0000, 2 * rows).unwrap().backing();
@@ -826,6 +810,9 @@ mod tests {
             assert_eq!(s.grid[0], T);
             s.grid[0].div_ceil(s.box_size[0]) as usize
         }
-        assert_eq!([holds::<202_240, 1>(), holds::<202_240, 16>(), holds::<262_144, 32>()], [1, 16, 16]);
+        macro_rules! check {
+            ($v:expr, $t:expr) => { holds::<$v, $t>(program!($v, $t)) };
+        }
+        assert_eq!([check!(202_240, 1), check!(202_240, 16), check!(262_144, 32)], [1, 16, 16]);
     }
 }

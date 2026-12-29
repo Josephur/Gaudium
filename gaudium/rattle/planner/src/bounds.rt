@@ -66,6 +66,15 @@ pub fn waits_hold(list: &[usize], at: usize) -> bool
     true
 }
 
+/// Whether the predecessors `list` of the operation `at` stand before it in ascending order and
+/// fit the packet wait bound (`<= 64`, matching `direct_order::MAX_WAITS`).
+#[total]
+pub fn bounded_waits_hold(list: &[usize], at: usize) -> bool
+    ensures { result ≡ true → specs.BoundedWaits list.now at }
+{
+    list.len() <= 64 && waits_hold(list, at)
+}
+
 /// Whether `at` gives each operation of `order` the place where `order` issues it.
 #[total]
 pub fn places_hold(order: &[usize], at: &[usize]) -> bool

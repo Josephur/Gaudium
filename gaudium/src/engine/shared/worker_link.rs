@@ -104,7 +104,7 @@ impl Link {
     }
     /// The next code of the worker `child`, which was `asked` to close or closes. Ends without one as soon as it
     /// has left or told an error, or after the longest wait.
-    pub(in crate::engine) fn last_word(&mut self, child: &mut std::process::Child, asked: std::time::Instant) -> io::Result<u8> {
+    pub(in crate::engine) fn last_word(&mut self, child: &mut gaudium_base::process::Child, asked: std::time::Instant) -> io::Result<u8> {
         use crate::engine::direct_left::{closes, left_or_told};
         let fd = std::os::fd::AsRawFd::as_raw_fd(self.read.get_ref());
         while self.read.buffer().is_empty() && !crate::signals::wait_readable(fd, 20) {

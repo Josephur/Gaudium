@@ -12,6 +12,7 @@ use super::plan::{self, Acts, Extra, LaneLayout, Layout, Mat, Soft, CHUNK, STEP_
 use super::reuse::{Kept, INTERVAL};
 use super::program::{chunk_runs, coarse, groups, units, chunks_of, Emit, Prog, Unit, RUN};
 use crate::engine::direct_abi::TableTexts;
+use crate::engine::direct_close::release_and_close;
 use crate::engine::direct_calibrate::{Calibration, Site};
 use crate::engine::direct_row_list::Lister;
 use super::audio::{AudioTower, DirectAudio};
@@ -414,7 +415,9 @@ impl Prepare for OnCard<'_, '_> {
 
     fn make(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<PreparedDag> {
         check_stop()?;
-        let p = prepare(self.session, self.emit, what, f).map_err(|e| format!("prepare {what}: {e}, after {}", self.pages()))?;
+        let p = prepare(self.session, self.emit, what, f).map_err(|e| {
+            crate::engine::direct_prefix::preparation_context(e, |e| format!("prepare {what}: {e}, after {}", self.pages()))
+        })?;
         self.made += 1;
         Ok(p)
     }
@@ -431,7 +434,7 @@ impl Prepare for OnCard<'_, '_> {
                 Ok(Some(p))
             }
             Err(e) if e.downcast_ref() == Some(&PacketError::CommandSpace) => Ok(None),
-            Err(e) => Err(format!("prepare {what}: {e}, after {}", self.pages()).into()),
+            Err(e) => Err(crate::engine::direct_prefix::preparation_context(e, |e| format!("prepare {what}: {e}, after {}", self.pages()))),
         }
     }
 
@@ -1795,14 +1798,9 @@ impl Resident {
     pub(crate) fn close(mut self) -> Result<()> {
         // The readers settle before a program or the session is released.
         let taps = self.taps.take().map_or(Ok(()), |t| t.close(None));
-        let taps = taps.and(self.lane_taps.take().map_or(Ok(()), LaneTaps::close));
+        let lane_taps = self.lane_taps.take().map_or(Ok(()), LaneTaps::close);
         if let Some(s) = self.stage.take() {
             s.release(&mut self.session);
-        }
-        if let Some(p) = self.progs.take() {
-            for d in p.all() {
-                let _ = self.session.release(d);
-            }
         }
         if let Some(vit) = self.vit.take() {
             vit.release(&mut self.session);
@@ -1810,8 +1808,8 @@ impl Resident {
         if let Some(encoder) = self.hearing.take() {
             encoder.release(&mut self.session);
         }
-        self.session.close()?;
-        Ok(taps?)
+        let programs = self.progs.take().into_iter().flat_map(Programs::all);
+        release_and_close([taps, lane_taps], self.session, programs, DagSession::release, DagSession::close)
     }
 }
 
