@@ -84,7 +84,7 @@ decoder=$(tools/rattle/native decoder-check)
 "$decoder" --engine "$engine"
 ```
 
-This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, inputs, build recipe, executable and decoder table budget. A change to the CLI alone reuses the cached engine library.
+This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build stops when `gaudium/Cargo.toml` names another SDK commit than `tools/rattle/native_sdk.py`. It rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, the C compiler, assembler and linker, the SDK commit, inputs, Cargo features, build recipe, executable and decoder table budget. The features are those of the ordinary release (`release` in `gaudium/Cargo.toml`). A change to the CLI alone reuses the cached engine library.
 
 The decoder check runs the engine's own child entry point under its normal limits and compares decoded H.264 and HEVC pixels. These commands need no accelerator. The executable uses an unproved native link. Proofs for selected decisions do not cover assembly, the complete host image, device execution or firmware. Keep the ordinary release for serving until matched device qualification is complete.
 
@@ -115,6 +115,20 @@ host_check=$(tools/rattle/native host-check)
 
 Both programs check heap ownership and reallocation across nested scopes, independent per-thread counts, PDF extraction and memory limits, and shutdown signals. Run the signal checks in their own process. The native build uses OpenRattle’s heap for allocation and for the meter’s private table. It compiles the media modules without the accelerator SDK. This is an unproved host test. It does not exercise panic recovery, device shutdown or firmware.
 
+## Startup environment check
+
+At the project root, set `RATTLE_HOME` as for the checkpoint tool and run the following on Linux x86-64.
+
+```sh
+environment_check=$(tools/rattle/native environment-check)
+"$environment_check"
+```
+
+For the Rust build use `cargo test --locked -p gaudium-both --test environment_contract` in `gaudium/`.
+Both check that a startup setting is the same for the engine, the C library and a started worker,
+and that a failed group of settings is undone.
+The program loads no vendor library and opens no device. Its native link is unproved.
+
 ## Host subprocess checks
 
 At the project root, set `RATTLE_HOME` and follow the [native build prerequisites](#native-openrattle-prerequisites).
@@ -135,7 +149,8 @@ when the kernel returns `EINVAL`, `ENOSYS` or `EPERM`. The fallback resets caugh
 handlers before running the program. Both paths obtain the child PID and its process
 descriptor together. In addition to pipes and redirection copies the parent needs one free
 descriptor. The launch fails with `EMFILE` if that descriptor is unavailable. An executable
-lookup uses the child's `PATH`. A failed attempt releases its process descriptor. Redirecting
+lookup uses the child's `PATH`, where an empty entry or an empty `PATH` is the current directory,
+as with the Rust process library. A failed attempt releases its process descriptor. Redirecting
 a stream does not leave its owned source open at the original descriptor after exec unless
 the caller grants it with `inherit_fd`. The parent keeps its own descriptor flags.
 
@@ -3169,6 +3184,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_MARKER_MODELS` | `server::http_tests::typed_marker_tests::typed_markers_on_real_checkpoints` (`--ignored`) | Colon-separated model directories: with each one's own tokenizer and chat template, a control marker typed in message data must encode as its plain text, and a prompt without markers as before. |
 | `GAUDIUM_TEST_CARDS` | `media::probe::tests::every_open_card_answers_for_itself` (`--ignored`, opens the cards) | The compute nodes of the cards to open, separated by commas (`/dev/accel/accel2,/dev/accel/accel5`): each one's own control node must answer for it, and with several open a question that names none must be refused. Only inside a job that holds these cards. |
 | `GAUDIUM_TEST_TABLE_DIR` | `engine::qwen4_ple::tests::a_card_that_reads_the_one_table` (`--ignored`) | Folder of the small checkpoint whose lookup table is read. Set by the test that starts this one as a process of its own |
+| `GAUDIUM_TEST_STALLED_EXIT` | `live_report::tests::stalled_exit_child` (in `gaudium-card`) | Set by the parent test to the folder containing the live report and the blocked destination. |
 | `GAUDIUM_TEST_PANIC_SERVER` | the tests in `src/server/panic_tests.rs` (feature `rattle-trial`) | Set by the tests themselves for the processes they start: the case, its limits and its folder. |
 | `GAUDIUM_TEST_DIRECT_PREFIX_CLOSE_CASE` | `engine::direct_prefix::tests::direct_prefix_card_open_guard_child` (feature `rattle`) | Set by the test `direct_prefix_executes_openrattle_before_card_open_and_falls_back_after` for the processes it starts: which implementation plans the transfers (`rattle`, `both` or `rust`). |
 | `GAUDIUM_TEST_RAPID_SIGCHLD` | `a_clean_worker_exit_remains_waitable` in `tests/rapid_child_exits.rs` | The parent test sets this to `default` or `ignored` so the child can check its inherited SIGCHLD disposition before restoring it. |

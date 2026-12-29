@@ -825,7 +825,7 @@ pub(crate) fn with_commands(cfg: EngineConfig, nic: bool) -> Reply<EngineConfig>
     if cfg.lanes > 1 || cfg.more_commands.is_some() || cfg.max_ctx <= KV_CHUNK || matches!(source, Proposals::Embed { .. }) {
         return Ok(cfg);
     }
-    let (total, card) = (largest_plan(&cfg, nic)?, super::reuse::usable());
+    let (total, card) = (largest_plan(&cfg, nic)?, super::reuse::usable_for(&cfg)?);
     let more = if !holds_more_commands(total, card) { 0 } else {
         let key = format!("{nic} {widths:?} {model:?} {}", made_of(&cfg, &[]));
         let short = SHORT.get(key, || runtime::short_of_commands(&cfg, &model, &source, nic).map_err(|e| e.to_string()))?;
@@ -873,7 +873,7 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
         });
     }
     if cfg.lanes > 1 {
-        return lanes_config(cfg, super::reuse::usable().unwrap_or(u64::MAX), |c| largest_plan(c, nic));
+        return lanes_config(cfg, super::reuse::usable_for(cfg)?.unwrap_or(u64::MAX), |c| largest_plan(c, nic));
     }
     let mut cfg = cfg.clone();
     if let Some(store) = &cfg.prompt_store {
@@ -882,6 +882,7 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
         cfg.prefix_slots = cfg.prefix_slots.max(1);
     }
     let cfg = &cfg;
+    let usable_limit = super::reuse::usable_for(cfg)?;
     let fp8 = proposals(cfg)?.2.fp8_weights;
     // (parking is logged by the plan of the load itself, which follows)
     use crate::engine::direct_prefix::quietly;
@@ -898,7 +899,7 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
         made.borrow_mut().insert(key, bytes.clone());
         bytes
     };
-    settle(cfg, fp8, super::reuse::usable, plan, |c| quietly(|| Ok(park_told(c, nic)?.0)))
+    settle(cfg, fp8, || usable_limit, plan, |c| quietly(|| Ok(park_told(c, nic)?.0)))
 }
 
 /// `cfg` for several lanes ([`direct_lanes::lanes_config`]).
@@ -988,14 +989,11 @@ pub(crate) fn load_with_transport(
     images: bool,
     remote: Option<Arc<crate::engine::shared::worker_remote::Remote>>,
 ) -> Reply<Box<dyn GenEngine>> {
+    crate::engine::direct_hbm::check_in_process_placement(cfg)?;
     if cfg.lanes != 1 {
         return Err("this Direct Qwen3 owner runs one lane".into());
     }
-    let mut cfg = kept_config(cfg, nic.is_some())?;
-    let (source, widths, model) = proposals(&cfg)?;
-    // (a worker has what the profile it was started on gives it, which its parent planned)
-    cfg.more_commands = Some(crate::engine::direct_owner::own_more_commands(model.is_moe())?);
-    let cfg = &cfg;
+    let (source, widths, model) = proposals(cfg)?;
     let seed = source.seed().is_some();
     let proposed = match &source {
         Proposals::Drafter { block, .. } => (block.method(), Some(if block.fp8() { SynDataType::Fp8_143 } else { SynDataType::Bf16 })),
@@ -1023,6 +1021,13 @@ pub(crate) fn load_with_transport(
         let not_yet = [(seed, "a DFusion seed"), (nic.is_some(), "readouts"), (steer.is_some(), "steering"), (calib.is_some(), "a calibration"), (model.is_embedding, "embeddings")];
         group.check(&not_yet).map_err(|e| e.to_string())?;
     }
+    // (a wrong option is told first: it needs no card)
+    // TODO(rusty-bends-overhaul): no load reaches the device open before its card has told its size.
+    let mut cfg = kept_config(cfg, nic.is_some())?;
+    crate::engine::direct_hbm::limit_for(&cfg)?;
+    // (a worker has what the profile it was started on gives it, which its parent planned)
+    cfg.more_commands = Some(crate::engine::direct_owner::own_more_commands(model.is_moe())?);
+    let cfg = &cfg;
     let load = Load {
         remote,
         calib: calib.clone(),

@@ -4,11 +4,9 @@
 //! transition, at most once per second during decode, and on a 1-second background heartbeat so
 //! long recipe compiles or weight uploads stay live.
 //!
-//! A reporter created with the heartbeat has one writer thread, and that thread does every file
-//! write after the first: a status change only wakes it. A file write can block in the filesystem
-//! for tens of milliseconds (replacing a file whose previous version is still being written out),
-//! and the thread that reports a change is the one running the request. Who writes is the verified
-//! `live_write_route`.
+//! The first publication, subsequent writes and file cleanup run on the writer thread.
+//! The mailbox keeps one pending publication of the newest state. A slow destination does
+//! not hold the state or mailbox lock, and the engine gives teardown a bounded grace period.
 //!
 //! Device engines also publish to the administrator-installed /etc/gaudium-live directory link.
 //! The optional job copy is configured separately:
@@ -128,7 +126,7 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use std::thread;
 use std::thread::JoinHandle;
@@ -140,8 +138,6 @@ use crate::card_meter::{Counted, Meter};
 #[cfg(test)]
 use crate::live_profile;
 use crate::live_profile::{StepTimeline, Traffic};
-#[cfg(test)]
-use crate::verified::{live_write_route, LiveWrite};
 
 mod lifecycle;
 mod lock;
@@ -159,8 +155,6 @@ pub use request::ProfileHandle;
 use lock::{card_lock_dir_in, card_lock_refusal_in, live_dir_from_env, live_dir_in};
 #[cfg(test)]
 use state::PREFILL_KEY_BIT;
-#[cfg(test)]
-use writer::flush;
 
 /// Process-wide: reporters created without a live directory keep their state in memory.
 static IN_MEMORY: AtomicBool = AtomicBool::new(false);
@@ -487,47 +481,18 @@ struct State {
 }
 
 struct Shared {
-    state: Mutex<State>,
-    /// `false`: an in-memory reporter (no live directory); nothing is written or removed.
-    write_files: bool,
+    state: Arc<Mutex<State>>,
+    writer: Option<Arc<writer::Writer>>,
     sink: Mutex<Option<LaunchSink>>,
     model: Mutex<Option<Box<dyn LaunchModel>>>,
     /// Counts what the card does, where this process opened it. Taken before `state`.
     meter: Mutex<Option<Meter>>,
-    write_lock: Mutex<()>,
-    /// The writer thread's mailbox.
-    wake: (Mutex<Wake>, Condvar),
-    /// The writer thread runs: status changes are handed to it instead of written by the caller.
-    has_writer: AtomicBool,
-    /// The thread that wrote the record last.
-    #[cfg(test)]
-    last_writer: Mutex<Option<thread::ThreadId>>,
-    path: PathBuf,
-    tmp_path: PathBuf,
-    job_copy: Option<(PathBuf, PathBuf)>,
-    lock_dir: Option<PathBuf>,
-    holder_path: Option<PathBuf>,
-    holder_tmp_path: Option<PathBuf>,
-    /// The owner name this process was given (`GAUDI_CARD_OWNER`): the only name that can own a
-    /// holder record (the live record's `owner` field falls back to a default).
-    card_owner: Option<String>,
-    shm_path: Option<PathBuf>,
 }
 
-/// What the writer thread is asked to do.
-#[derive(Debug, Default)]
-struct Wake {
-    /// The reporter is being dropped.
-    stop: bool,
-    /// A forced write is waiting (several requests before the thread runs make one write of the
-    /// newest state).
-    forced: bool,
-}
-
-/// Thread-safe, RAII live-stats writer. Unlinks its status record cleanly when dropped.
+/// Thread-safe live telemetry. The background writer removes its records when retired.
 pub struct LiveReporter {
     shared: Option<Arc<Shared>>,
-    heartbeat: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<()>>,
 }
 
 /// Report completed copies to the stall monitor, and update the visible

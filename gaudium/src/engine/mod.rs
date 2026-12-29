@@ -98,6 +98,7 @@ pub(crate) mod direct_steer;
 mod direct_spare;
 pub(crate) mod direct_beside;
 pub(crate) mod direct_hbm;
+pub use direct_hbm::check_standalone_placement;
 pub(crate) mod direct_plans;
 pub(crate) mod direct_trace;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

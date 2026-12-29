@@ -372,7 +372,10 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         }
         if comm_layer_off {
             // before any mode loads the runtime library, while the process is single-threaded
-            gaudium::synapse::comm_layer::switch_off();
+            if let Err(e) = gaudium::synapse::comm_layer::switch_off() {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
         }
         if let Some(cfg) = flight {
             gaudium::synapse::flight_recorder::configure(cfg);

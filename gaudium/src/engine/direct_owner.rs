@@ -1016,6 +1016,7 @@ impl Owner {
 #[cfg(test)]
 pub(super) fn check_worker_phase(live: &LiveReporter, phase: &str) {
     live.set_phase(phase, "");
+    live.flush_for_test();
     let text = std::fs::read_to_string(live.path().unwrap()).unwrap();
     let record = crate::json::parse_json(&text).unwrap();
     assert_eq!(record.get("source").unwrap().as_str(), Some("engine"));
@@ -1178,6 +1179,7 @@ mod tests {
         check_worker_phase(&live, "ready");
         let mut views = LaneViews::new(8);
         let check = |running: u64, outcome: Option<&str>| {
+            live.flush_for_test();
             let text = std::fs::read_to_string(live.path().unwrap()).unwrap();
             let record = crate::json::parse_json(&text).unwrap();
             assert_eq!(record.get("requests_running").unwrap().as_u64(), Some(running), "{text}");
@@ -1222,7 +1224,7 @@ mod tests {
         check_worker_phase(&live, "closing");
         let path = live.path().unwrap().to_owned();
         drop(live);
-        assert!(!path.exists());
+        LiveReporter::wait_for_removal_for_test(&path);
         std::fs::remove_dir_all(root).unwrap();
     }
 

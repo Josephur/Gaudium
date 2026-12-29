@@ -54,7 +54,10 @@ pub(super) fn planned_drafter_of(
 ) -> Option<(Option<PathBuf>, &'static str, Vec<u64>)> {
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
     let family = own.and_then(|o| o.direct_family);
-    if fusion::selected(cfg, id) && !own.is_some_and(|o| o.own_mtp || o.draft_model.is_some()) {
+    let has_draft = |o: &ModelRunOptions| {
+        o.own_mtp || o.draft_model.as_deref().is_some_and(|d| d.as_os_str() != "off")
+    };
+    if fusion::selected(cfg, id) && !own.is_some_and(has_draft) {
         // Direct batch workers emit K=0 labels. Keep their lane admission
         // and advertised methods independent of the single-lane verifier.
         if family.is_some() && own.and_then(|o| o.parallel).unwrap_or(cfg.parallel) > 1 {
@@ -70,7 +73,7 @@ pub(super) fn planned_drafter_of(
         let form = opts.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
         return Some((None, "mtp", vec![own_mtp_width(dir, form)]));
     }
-    let dir = opts.draft_model.as_ref()?;
+    let dir = opts.draft_model.as_ref().filter(|d| d.as_os_str() != "off")?;
     match family {
         Some(ModelFamily::MuseGlimmer) => return Some((Some(dir.clone()), "dflash2", vec![15])),
         Some(ModelFamily::Qwen4Moe) => return Some((Some(dir.clone()), "dflash2", vec![7])),
@@ -102,6 +105,17 @@ pub(super) fn planned_drafter_of(
         ("dspine", vec![7, 15])
     };
     Some((Some(dir.clone()), kind, draft_k))
+}
+
+/// Validates cross-model drafter settings (`--draft-k`, `--draft-fp8`, `--draft-beside`)
+/// shared by server startup (`run_server_with`, `run_routed_server_inner`, `measure_first`).
+// TODO(rusty-bends-overhaul): invalid drafter settings are rejected by one shared check
+// before any first-load calibration or card open.
+pub(super) fn check_startup_drafters(cfg: &ServerConfig) -> Result<(), String> {
+    check_draft_k_target(cfg)?;
+    check_draft_format(cfg)?;
+    check_second_drafter(cfg)?;
+    Ok(())
 }
 
 /// Check the entire serving configuration even when an offline build
@@ -197,16 +211,57 @@ pub(super) fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (u
     served_lanes_with_opts(cfg, id, spec, &step_opts)
 }
 
-/// The cards that each hold the whole of Direct model `id` and serve users of their own (`--cards`).
+/// Validate `id`'s card count against its embedding and card-queue constraints.
+/// Shared across startup (`run_server_with`, `run_routed_server`) and speculative
+/// registration/load admission (`admit_added`, `plan_as_set_with`).
+// TODO(rusty-bends-overhaul): startup and registry preflight enforce identical card-count
+// and embedding single-card rules before any calibration or card open.
+pub(super) fn check_model_cards(
+    cfg: &ServerConfig,
+    id: &str,
+    spec: &ModelSpec,
+) -> Result<(bool, u64, crate::model_spec::PoolingType, usize), String> {
+    let (is_embedding, embed_batch, pooling) = embed_settings_of(cfg, id, spec)?;
+    let cards = cards_of(cfg, id).map_err(|e| format!("model '{id}': {e}"))?;
+    if cards > 1 && is_embedding {
+        return Err(format!(
+            "model '{id}': an embedding model runs on one card, not on the {cards} of --cards"
+        ));
+    }
+    if cfg.card_queue.is_some() && spec.family == ModelFamily::NemoChonk
+        && stage_cards_of(cfg, id).map_err(|e| format!("model '{id}': {e}"))? > 1
+    {
+        return Err(format!("model '{id}': {}", direct::ONE_QUEUE));
+    }
+    Ok((is_embedding, embed_batch, pooling, cards))
+}
+
+/// The cards that each hold the whole of Direct model `id` and serve users of their own
+/// (`--cards`, or `GAUDIUM_CARDS` when `--cards` is omitted on a Direct non-NemoChonk model).
 /// A family split over its cards is one engine.
-// TODO(rusty-bends-overhaul): no model gets more than one card that its route does not load on each.
+// TODO(rusty-bends-overhaul): no model gets more than one card that its route does not load on each,
+// and an explicit `--cards` always overrides `GAUDIUM_CARDS`.
 pub(super) fn cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
-    let Some(own) = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o) else { return Ok(1) };
-    match (&own.cards, own.direct_family) {
-        (None, _) | (_, Some(ModelFamily::NemoChonk)) => Ok(1),
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let family = own.and_then(|o| o.direct_family).or_else(|| direct::family_of(id));
+    let explicit = own.and_then(|o| o.cards.as_deref());
+    match (explicit, family) {
+        (_, Some(ModelFamily::NemoChonk)) => Ok(1),
         (Some(_), None) => Err("--cards needs a Direct model".into()),
+        (None, None) => Ok(1),
         #[cfg(target_os = "linux")]
-        (Some(list), Some(_)) => {
+        (explicit, Some(_)) => {
+            let env_cards;
+            let list = match explicit {
+                Some(list) => Some(list),
+                None => {
+                    env_cards = std::env::var("GAUDIUM_CARDS")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty());
+                    env_cards.as_deref()
+                }
+            };
+            let Some(list) = list else { return Ok(1) };
             let cards = crate::engine::multi_card::seat::served(Some(list))?;
             if cards > 1 && cfg.card_queue.is_some() {
                 return Err(direct::ONE_QUEUE.into());
@@ -215,7 +270,23 @@ pub(super) fn cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
         }
         #[cfg(not(target_os = "linux"))]
         (Some(_), Some(_)) => Err("--cards needs Linux".into()),
+        #[cfg(not(target_os = "linux"))]
+        (None, Some(_)) => {
+            if std::env::var("GAUDIUM_CARDS").ok().is_some_and(|s| !s.trim().is_empty()) {
+                return Err("--cards needs Linux".into());
+            }
+            Ok(1)
+        }
     }
+}
+
+/// The cards that hold the parts of NemoChonk model `id`, one engine: those of its `--cards`, else those the
+/// environment names. ([`cards_of`] counts engines and says 1.)
+// TODO(rusty-bends-overhaul): this is the number of cards a load of `id` opens.
+pub(super) fn stage_cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.cards.as_deref());
+    let list = crate::engine::nemochonk::runtime::engine::resolve_cards_list(own)?;
+    Ok(crate::engine::nemochonk::cards::pci::parse_pci_list(&list)?.len())
 }
 
 /// Resolved anti-thrash switch hold for model `id`.
@@ -775,6 +846,10 @@ pub(super) fn engine_config_of(
     max_ctx: u64,
 ) -> (Qwen3Config, Option<PathBuf>) {
     let mut qcfg = Qwen3Config::new(dir.to_path_buf(), cfg.kernels_dir.clone());
+    // The constructor inherits the unscoped CLI edit. Planning sees the same tensor shapes
+    // as the edited view, and lifecycle::ensure_loaded_using selects the patches by alias.
+    // TODO(rusty-bends-overhaul): a default patch never reaches a Direct planner as a raw edit.
+    qcfg.weight_patch = None;
     let dir_of_model = dir;
     qcfg.max_ctx = max_ctx;
     qcfg.mixed_bucket_server = serves_several_models(cfg);
@@ -942,12 +1017,30 @@ pub(super) fn engine_config_of(
 /// models and says why; it does not start when no model is left. A graph model whose configuration
 /// cannot be planned here is left to its load, which reports it.
 // TODO(rusty-bends-overhaul): the start fails only when every model is refused.
+#[cfg(test)]
 pub(super) fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection: Option<&direct::Comparison>) -> Result<Refusals, String> {
+    launch_checks_with(cfg, selection, &|_, _| Ok(card_hbm))
+}
+
+/// [`launch_checks`] resolving stated card HBM capacity per text alias (`cap_of`), so disjoint
+/// aliases on different cards are checked against their own placement.
+// TODO(rusty-bends-overhaul): every text alias is checked against its own resolved card capacity,
+// and the start fails only when every model is refused (or a selected card cannot be resolved).
+pub(super) fn launch_checks_with(
+    cfg: &ServerConfig,
+    selection: Option<&direct::Comparison>,
+    cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
+) -> Result<Refusals, String> {
     use crate::engine::LaunchCheck;
     let mut refused = Refusals::new();
     // (the engine decides the NIC-core features as the server it starts in does)
     crate::nic::options::set_several_models(serves_several_models(cfg));
     for entry in &cfg.models {
+        if entry.dir.join("model_index.json").is_file() {
+            continue;
+        }
+        let card_hbm = cap_of(cfg, &entry.id)
+            .map_err(|e| format!("model '{}': {e}", entry.id))?;
         if let Some(direct::Comparison::Aliases(routes)) = selection {
             if let Some(owner) = routes.get(&entry.id) {
                 if let Err(why) = owner.check_memory(&entry.id, card_hbm) {
@@ -975,6 +1068,7 @@ pub(super) fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection
     if refused.len() == cfg.models.len() {
         return Err(refused.into_values().collect::<Vec<_>>().join("\n"));
     }
+    registry::check_refusals(&refused)?;
     for (id, why) in &refused {
         eprintln!("[server] WARNING: model '{id}' is not served, the others are: {why}");
     }
