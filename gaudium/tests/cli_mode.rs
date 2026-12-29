@@ -423,6 +423,74 @@ fn the_direct_guard_reads_options_and_never_their_values() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn standalone_direct_accepts_load_threads_and_refuses_other_global_options() {
+    let dir = std::env::temp_dir().join(format!("gaudium-cli-direct-threads-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let model = dir.join("missing-model");
+    let placement = dir.join("placement");
+    let generate = [
+        "--generate", "--q3-direct", "unused-h6", "--model", model.to_str().unwrap(),
+        "--kernels", "unused-kernels", "--prompt", "hi",
+    ];
+
+    let control = output(&generate);
+    assert_eq!(control.status.code(), Some(1), "{control:?}");
+    assert!(String::from_utf8_lossy(&control.stderr).contains("tokenizer"), "{control:?}");
+
+    let mut args = vec!["--load-threads", "4"];
+    args.extend(generate);
+    let with_threads = output(&args);
+    assert_eq!(with_threads.status, control.status, "{with_threads:?}");
+    assert_eq!(with_threads.stderr, control.stderr);
+
+    args.splice(2..2, ["--check-placement", placement.to_str().unwrap()]);
+    let refused = output(&args);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("FAIL: Direct-SCAL requires"), "{stderr}");
+    assert!(!placement.exists());
+
+    std::fs::remove_dir(&dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn fp8_calibration_validates_options_before_global_setup() {
+    let dir = std::env::temp_dir().join(format!("gaudium-cli-fp8-check-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let placement = dir.join("placement");
+    let table = dir.join("table");
+    let path = table.to_str().unwrap();
+    let front = ["--load-threads", "4", "--check-placement", placement.to_str().unwrap()];
+    let calibrate = ["--fp8-calibrate", "--model", "unused-model", "--kernels", "unused-kernels"];
+
+    let mut args = front.to_vec();
+    args.extend(calibrate);
+    args.extend(["--check", path, "--out", path]);
+    assert_refused(&args, "FP8 CALIBRATE FAIL: --check measures a table and writes none");
+    assert!(!placement.exists() && !table.exists());
+
+    args.extend(["--max-ctx", "invalid"]);
+    assert_refused(&args, "FP8 CALIBRATE FAIL: invalid --max-ctx");
+    assert!(!placement.exists() && !table.exists());
+
+    args.truncate(args.len() - 2);
+    args.push("--help");
+    assert_usage(&output(&args), &args);
+    assert!(!placement.exists() && !table.exists());
+
+    let mut args = front.to_vec();
+    args.extend(["--out", path]);
+    args.extend(calibrate);
+    args.extend(["--check", path]);
+    assert_refused(&args, "FP8 CALIBRATE FAIL: --check measures a table and writes none");
+    assert!(!placement.exists() && !table.exists());
+
+    std::fs::remove_dir(&dir).unwrap();
+}
+
 #[test]
 fn a_missing_mode_does_not_run_the_self_check() {
     for args in [

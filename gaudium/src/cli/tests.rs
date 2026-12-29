@@ -437,7 +437,7 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
     let vec_args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     if let Ok(case) = std::env::var(CASE_VAR) {
         match case.as_str() {
-            "help_leaves_unset" => {
+            "help_and_refusals_leave_unset" => {
                 let mut args = vec_args(&["gaudium", "--load-threads", "4", "--help"]);
                 let setup = super::options::parse_front(&mut args);
                 assert!(setup.is_some());
@@ -491,21 +491,39 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                 assert!(err.contains("--stop-limit expects"), "{err}");
                 assert_eq!(packing::configured(), None);
                 assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
-            }
-            "setup_applies_last_without_env_mutation" => {
-                let mut args = vec_args(&[
-                    "gaudium",
-                    "--load-threads",
-                    "4",
-                    "--load-threads",
-                    "9",
-                    "--generate",
+
+                let mut calibration = vec_args(&[
+                    "gaudium", "--load-threads", "4", "--fp8-calibrate",
+                    "--model", "unused-model", "--kernels", "unused-kernels",
+                    "--check", "unused-table", "--out", "unused-output",
                 ]);
-                let setup = super::options::parse_front(&mut args).unwrap();
-                assert_eq!(args, ["gaudium", "--generate"]);
+                let setup = super::options::parse_front(&mut calibration).unwrap();
+                let mut turn = super::Turn::new(setup);
+                let err = turn
+                    .offer(&["--fp8-calibrate"], |turn| super::run_fp8_calibrate(&calibration[1..], turn))
+                    .unwrap()
+                    .unwrap_err();
+                assert!(err.contains("--check measures a table and writes none"), "{err}");
                 assert_eq!(packing::configured(), None);
                 assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
-                let _ = setup(Some("--generate"), &[]);
+            }
+            "setup_applies_last_without_env_mutation" => {
+                let generate = [
+                    "--generate", "--q3-direct", "unused-h6", "--model", "/dev/null/unused-model",
+                    "--kernels", "unused-kernels", "--prompt", "hi",
+                ];
+                let mut args = vec_args(&["gaudium", "--load-threads", "4", "--load-threads", "9"]);
+                args.extend(generate.map(str::to_string));
+                let setup = super::options::parse_front(&mut args).unwrap();
+                assert_eq!(args[1..], generate);
+                assert_eq!(packing::configured(), None);
+                assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
+                let mut turn = super::Turn::new(setup);
+                let err = turn
+                    .offer(&["--generate"], |turn| super::run_generate(&args[1..], turn))
+                    .unwrap()
+                    .unwrap_err();
+                assert!(err.contains("no tokenizer"), "{err}");
                 assert_eq!(packing::configured(), Some(9));
                 assert_eq!(
                     std::env::var_os(packing::ENV),
@@ -518,7 +536,7 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
         return;
     }
 
-    for case in ["help_leaves_unset", "setup_applies_last_without_env_mutation"] {
+    for case in ["help_and_refusals_leave_unset", "setup_applies_last_without_env_mutation"] {
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", TEST_NAME, "--nocapture"])
             .env_clear()
