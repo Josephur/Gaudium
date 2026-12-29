@@ -359,7 +359,11 @@ pub(super) fn seed_shape(cfg: &EngineConfig) -> Reply<u64> {
         [k @ (7 | 15)] => *k,
         _ => return Err("a Direct Qwen3.8 DFusion seed verifies one width, 7 or 15".into()),
     };
-    if cfg.step.draft_fp8.is_some() {
+    if cfg.step.draft_fp8.is_some()
+        || cfg.step.draft_head_fp8.is_some()
+        || cfg.step.draft_fp8_act.is_some()
+        || cfg.step.draft_fp8_calibrate.is_some()
+    {
         return Err("a Direct Qwen3.8 DFusion seed has no drafter precision".into());
     }
     Ok(width)
@@ -587,7 +591,11 @@ pub(crate) fn plain_descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
 
 fn plain_descriptor_as(cfg: &EngineConfig, scales: Scales) -> Reply<ModelSpec> {
     admit_owner(cfg)?;
-    if cfg.step.draft_fp8.is_some() {
+    if cfg.step.draft_fp8.is_some()
+        || cfg.step.draft_head_fp8.is_some()
+        || cfg.step.draft_fp8_act.is_some()
+        || cfg.step.draft_fp8_calibrate.is_some()
+    {
         return Err("a drafter precision needs a drafter".into());
     }
     let mut model = target(cfg, "K=0", scales)?;
@@ -604,20 +612,40 @@ fn plain_descriptor_as(cfg: &EngineConfig, scales: Scales) -> Reply<ModelSpec> {
     Ok(model)
 }
 
-/// Whether the drafter of an FP8 target runs FP8 weights: as `--draft-fp8` says, else when its
-/// activation table is there. The programs of the sizes measured on the card have an FP8 drafter.
+/// Whether the drafter of an FP8 target runs FP8 weights: as `--draft-fp8` says, else when
+/// `--draft-fp8-act` is requested or its default activation table is there. The programs of the
+/// sizes measured on the card have an FP8 drafter.
 fn drafter_fp8(cfg: &EngineConfig, draft: &Path, model: &ModelSpec) -> bool {
-    let table = crate::engine::qwen3::spec::dspine::act_table_path(draft, &cfg.step);
-    super::commands::measured(model) || cfg.step.draft_fp8.unwrap_or_else(|| table.is_file())
+    let table = crate::engine::shared::drafts::dspine::act_table_path(draft, &cfg.step);
+    super::commands::measured(model)
+        || cfg
+            .step
+            .draft_fp8
+            .unwrap_or_else(|| cfg.step.draft_fp8_act.is_some() || table.is_file())
 }
 
 pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpec, Drafter)> {
     descriptor_as(cfg, Scales::Read)
 }
 
+// TODO(rusty-bends-overhaul): no explicit drafter precision, activation-scale, or calibration flag
+// is silently dropped on Direct Qwen3; unsupported flags and invalid/missing DSpine FP8 tables are
+// refused before target calibration or card acquisition.
 fn descriptor_as(cfg: &EngineConfig, scales: Scales) -> Reply<(&Path, Vec<u64>, ModelSpec, Drafter)> {
     let setup = cfg.spec.as_ref().ok_or("no drafter was named")?;
     let (draft, widths) = admit(cfg, setup)?;
+    if cfg.step.draft_fp8_calibrate.is_some() {
+        return Err(
+            "Direct Qwen3 does not support --draft-fp8-calibrate (drafter FP8 activation calibration); pass an existing --draft-fp8-act table or omit it to use weight-derived scales"
+                .into(),
+        );
+    }
+    if cfg.step.draft_head_fp8.is_some() {
+        return Err(
+            "Direct Qwen3 ties the drafter readout precision to the drafter and does not support --draft-head"
+                .into(),
+        );
+    }
     let bf16 = |model: &ModelSpec, name: &str| {
         if cfg.verbose && model.fp8_weights {
             eprintln!("[gaudium] Direct {name}: the drafter runs BF16 weights beside the FP8 model");
@@ -626,6 +654,12 @@ fn descriptor_as(cfg: &EngineConfig, scales: Scales) -> Reply<(&Path, Vec<u64>, 
     let (model, mut block) = if matches!(setup.method, SpecMethod::DFlash2 { .. }) {
         if cfg.step.draft_lookup.unwrap_or(0) != 0 {
             return Err("Direct Qwen3 does not support prompt-lookup rows beside a DFlash2 drafter yet".into());
+        }
+        if cfg.step.draft_fp8_act.is_some() {
+            return Err(
+                "Direct Qwen3 DFlash2 computes FP8 input scales from weights and does not support --draft-fp8-act"
+                    .into(),
+            );
         }
         let model = target(cfg, "DFlash2", scales)?;
         let opened = DFlash2::open(draft, &model)?;
@@ -641,9 +675,20 @@ fn descriptor_as(cfg: &EngineConfig, scales: Scales) -> Reply<(&Path, Vec<u64>, 
         let model = target(cfg, "DSpine", scales)?;
         let fp8 = model.fp8_weights && drafter_fp8(cfg, draft, &model);
         if !fp8 {
+            if cfg.step.draft_fp8_act.is_some() {
+                return Err(
+                    "--draft-fp8-act requires an FP8 DSpine drafter (this load runs the drafter in BF16)"
+                        .into(),
+                );
+            }
             bf16(&model, "DSpine");
         }
         let mut dc = DSpine::admit_headers(draft, &model)?;
+        if fp8 {
+            // Validate explicit `--draft-fp8-act` (or an existing default table) before target
+            // calibration and card acquisition so missing/incomplete tables never fail late in upload.
+            dc.load_fp8_act_table(draft, &cfg.step, true)?;
+        }
         dc.fp8 = fp8;
         dc.fp8_head = fp8;
         dc.nvd = if fp8 { model.vocab } else { 0 };

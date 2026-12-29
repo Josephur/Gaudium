@@ -139,6 +139,12 @@ fn admit_as(cfg: &EngineConfig, card: Option<u64>, profile: bool, scales: Scales
     if cfg.fp8_calibrate || cfg.kv_calibrate || cfg.kv_scales.is_some() || cfg.weight_patch.is_some() || !cfg.live_patches.is_empty() {
         return Err("Gemma 4 Direct has no K/V calibration or scales or weight patches yet, and measures activation scales with --fp8-calibrate alone".into());
     }
+    if cfg.step.draft_head_fp8.is_some()
+        || cfg.step.draft_fp8_act.is_some()
+        || cfg.step.draft_fp8_calibrate.is_some()
+    {
+        return Err("Gemma 4 Direct does not support --draft-head, --draft-fp8-act or --draft-fp8-calibrate".into());
+    }
     let (max_pos, gen_eos) = crate::engine::gemma4::read_model_limits(cfg);
     let limit = Some(max_pos).filter(|&n| n > 0).or_else(|| crate::engine::model_max_positions(&cfg.model_dir));
     let limit = limit.ok_or("Gemma 4 Direct needs the checkpoint's max_position_embeddings")?;

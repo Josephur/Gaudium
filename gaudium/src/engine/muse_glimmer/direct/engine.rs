@@ -819,6 +819,12 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     let fp8 = wmode.is_fp8();
     Calibration::of(cfg, fp8)?;
     let (_, draft_dir) = mode_of(cfg)?;
+    if cfg.step.draft_head_fp8.is_some()
+        || cfg.step.draft_fp8_act.is_some()
+        || cfg.step.draft_fp8_calibrate.is_some()
+    {
+        return Err("Direct Muse Glimmer does not support --draft-head, --draft-fp8-act or --draft-fp8-calibrate".into());
+    }
     let model = crate::engine::model_spec(&cfg.model_dir)?;
     if model.family != ModelFamily::MuseGlimmer
         || (

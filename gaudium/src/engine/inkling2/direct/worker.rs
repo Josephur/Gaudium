@@ -55,7 +55,16 @@ const PROFILE: WorkerProfile = WorkerProfile {
 // TODO(rusty-bends-overhaul): every count is at least 1, and a drafter that is not the checkpoint's
 // own is refused.
 fn draft_counts(cfg: &EngineConfig) -> Reply<Option<Vec<u64>>> {
-    let Some(SpecConfig { method, draft_k }) = &cfg.spec else { return Ok(None) };
+    let Some(SpecConfig { method, draft_k }) = &cfg.spec else {
+        if cfg.step.draft_fp8.is_some()
+            || cfg.step.draft_head_fp8.is_some()
+            || cfg.step.draft_fp8_act.is_some()
+            || cfg.step.draft_fp8_calibrate.is_some()
+        {
+            return Err("a drafter precision needs a drafter".into());
+        }
+        return Ok(None);
+    };
     let own = match method {
         SpecMethod::Mtp { tree: None, reference, .. } => reference.is_empty(),
         // (how a worker is told)
@@ -65,8 +74,11 @@ fn draft_counts(cfg: &EngineConfig) -> Reply<Option<Vec<u64>>> {
     if !own || draft_k.contains(&0) {
         return Err("Inkling 2 Direct drafts with the checkpoint's own drafter alone: --spec mtp with --draft-k 1 to 7".into());
     }
-    if [cfg.step.draft_fp8, cfg.step.draft_head_fp8].contains(&Some(true)) || cfg.step.draft_fp8_calibrate.is_some() {
-        return Err("Inkling 2 Direct runs its drafter in BF16: --draft-fp8, --draft-head fp8 and --draft-fp8-calibrate are not there yet (#425)".into());
+    if [cfg.step.draft_fp8, cfg.step.draft_head_fp8].contains(&Some(true))
+        || cfg.step.draft_fp8_act.is_some()
+        || cfg.step.draft_fp8_calibrate.is_some()
+    {
+        return Err("Inkling 2 Direct runs its drafter in BF16: --draft-fp8, --draft-head fp8, --draft-fp8-act and --draft-fp8-calibrate are not there yet (#425)".into());
     }
     Ok(Some(draft_k.clone()))
 }

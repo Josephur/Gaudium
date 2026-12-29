@@ -955,6 +955,117 @@ fn write_qwen4_dflash2_with(
     )
 }
 
+const QWEN38_27B_DSPINE_CONFIG: &str = r#"{
+  "architectures": ["DFlashDraftModel"],
+  "block_size": 16,
+  "code_bridge_second_pass": {"first_exact": 4, "head_topk": 16, "mode": "serial_table"},
+  "dflash_config": {
+    "draft_block_causal": true,
+    "mask_token_id": 248070,
+    "selected_prefix_code_bridge": {"code_size": 1024, "eps": 1e-06, "kappa": 10.0, "rank": 512},
+    "selected_prefix_decode_mode": "serial",
+    "selected_prefix_feature_layers": [1, 2, 3, 4, 5],
+    "selected_prefix_feature_write_mode": "independent",
+    "selected_prefix_feature_writes": true,
+    "selected_prefix_last_write_refine": {"head_topk": 16, "kind": "exact_sender", "version": 1, "weight": 1.0},
+    "selected_prefix_terminal": false,
+    "target_layer_ids": [1, 16, 31, 46, 61]
+  },
+  "head_dim": 128,
+  "hidden_size": 5120,
+  "intermediate_size": 17408,
+  "num_attention_heads": 32,
+  "num_hidden_layers": 5,
+  "num_key_value_heads": 8,
+  "rms_norm_eps": 1e-06,
+  "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+  "sliding_window": 8192,
+  "vocab_size": 248320
+}"#;
+
+/// Valid synthetic Qwen3.8-27B DSpine drafter checkpoint (`config.json` + sparse
+/// `model.safetensors` headers without writing payload pages).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn write_qwen38_dspine_sparse(s: &Scratch, name: &str) -> PathBuf {
+    use std::io::Write;
+    let dir = s.checkpoint(name, "config.json", QWEN38_27B_DSPINE_CONFIG);
+    let (hid, inter, vocab, cs, r, nl) = (5120u64, 17408u64, 248320u64, 1024u64, 512u64, 5u64);
+    let b = "selected_prefix_bridge.";
+    let mut tensors: Vec<(String, Vec<u64>)> = vec![
+        ("fc.weight".into(), vec![hid, hid * 5]),
+        ("hidden_norm.weight".into(), vec![hid]),
+        ("norm.weight".into(), vec![hid]),
+        (format!("{b}codebook"), vec![vocab, cs]),
+        (format!("{b}gate.bias"), vec![r]),
+        (format!("{b}gate.weight"), vec![r, cs]),
+        (format!("{b}predecessor_gate.weight"), vec![r, cs]),
+        (format!("{b}prev.weight"), vec![r, cs]),
+        (format!("{b}read_weight"), vec![cs, hid]),
+        (format!("{b}early_read_weights"), vec![nl - 1, cs, hid]),
+        (format!("{b}feature_write_weights"), vec![nl, hid, r]),
+    ];
+    for l in 0..nl {
+        let lp = format!("layers.{l}.");
+        tensors.extend([
+            (format!("{lp}input_layernorm.weight"), vec![hid]),
+            (format!("{lp}post_attention_layernorm.weight"), vec![hid]),
+            (format!("{lp}self_attn.q_proj.weight"), vec![4096, hid]),
+            (format!("{lp}self_attn.k_proj.weight"), vec![1024, hid]),
+            (format!("{lp}self_attn.v_proj.weight"), vec![1024, hid]),
+            (format!("{lp}self_attn.o_proj.weight"), vec![hid, 4096]),
+            (format!("{lp}mlp.gate_proj.weight"), vec![inter, hid]),
+            (format!("{lp}mlp.up_proj.weight"), vec![inter, hid]),
+            (format!("{lp}mlp.down_proj.weight"), vec![hid, inter]),
+            (format!("{lp}self_attn.q_norm.weight"), vec![128]),
+            (format!("{lp}self_attn.k_norm.weight"), vec![128]),
+        ]);
+    }
+    let mut at = 0u64;
+    let rows: Vec<String> = tensors
+        .into_iter()
+        .map(|(key, shape)| {
+            let from = at;
+            at += 2 * shape.iter().product::<u64>();
+            format!(r#""{key}":{{"dtype":"BF16","shape":{shape:?},"data_offsets":[{from},{at}]}}"#)
+        })
+        .collect();
+    let header = format!("{{{}}}", rows.join(","));
+    let mut file = fs::File::create(dir.join("model.safetensors")).unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(header.as_bytes()).unwrap();
+    file.set_len(8 + header.len() as u64 + at).unwrap();
+    dir
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn write_dspine_act_table(s: &Scratch, name: &str, nl: usize, include_head: bool) -> PathBuf {
+    let mut text = String::new();
+    for l in 0..nl {
+        for site in ["xin", "core", "h2", "m"] {
+            text.push_str(&format!("D{l}_{site} 2 30.0 1.0\n"));
+        }
+    }
+    if include_head {
+        text.push_str(&format!("D{nl}_xin 2 30.0 1.0\n"));
+    }
+    let path = s.0.join(name);
+    fs::write(&path, text).unwrap();
+    path
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn write_qwen38_target_act_table(s: &Scratch, name: &str) -> PathBuf {
+    let mut text = String::new();
+    for l in 0..64 {
+        for site in ["h", "core", "h2", "m"] {
+            text.push_str(&format!("L{l}_{site} 2 30.0 1.0\n"));
+        }
+    }
+    let path = s.0.join(name);
+    fs::write(&path, text).unwrap();
+    path
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn write_qwen4_dflash2(s: &Scratch, name: &str) -> PathBuf {
     write_qwen4_dflash2_with(s, name, None, None)
@@ -1155,6 +1266,73 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
     assert!(e.contains("calibration") && e.contains("did not finish"), "q38 valid: {e}");
     let started = children.started();
     assert_eq!(started.len(), 1, "q38 valid: {started:?}");
+    assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q3-direct"), "{started:?}");
+    fs::remove_file(&children.log).unwrap();
+    let _ = fs::remove_file(&children.env_log);
+
+    // Qwen3.8-27B FP8 DSpine must refuse `--draft-fp8-calibrate`, missing `--draft-fp8-act`, and
+    // incomplete `--draft-fp8-act` before starting target calibration, while a valid table passes
+    // admission and starts exactly one `--fp8-calibrate --q3-direct` child.
+    let q38_ds = write_qwen38_dspine_sparse(&s, "q38-ds-valid");
+    let ds_missing_act = s.0.join("missing-dspine-act.txt");
+    let ds_no_head_act = write_dspine_act_table(&s, "ds-no-head.txt", 5, false);
+    let ds_valid_act = write_dspine_act_table(&s, "ds-valid.txt", 5, true);
+    let ds_cal_out = s.0.join("ds-cal-out.txt");
+    for lanes in [1u64, 2] {
+        for (label, mutate, needles) in [
+            (
+                "--draft-fp8-calibrate",
+                Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(ds_cal_out.clone()))
+                    as Box<dyn Fn(&mut EngineConfig)>,
+                &["--draft-fp8-calibrate"][..],
+            ),
+            (
+                "missing --draft-fp8-act",
+                Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(ds_missing_act.clone())),
+                &["dspine FP8 table", "missing-dspine-act.txt"][..],
+            ),
+            (
+                "incomplete --draft-fp8-act (no D5_xin)",
+                Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(ds_no_head_act.clone())),
+                &["dspine FP8 table", "D5_xin"][..],
+            ),
+        ] {
+            let mut bad = EngineConfig::new(q38_dir.clone(), s.0.join("missing-kernels"));
+            bad.lanes = lanes;
+            bad.precision = WeightPrecision::Fp8;
+            bad.spec = Some(SpecConfig {
+                method: SpecMethod::DSpine { draft_model: q38_ds.clone() },
+                draft_k: vec![],
+            });
+            mutate(&mut bad);
+            let err = DirectLoad::with_h6(&h6)
+                .prepare(&bad)
+                .err()
+                .unwrap_or_else(|| panic!("q38 dspine lanes={lanes} {label} must fail prepare"));
+            for needle in needles {
+                assert!(err.contains(needle), "q38 dspine lanes={lanes} {label} missing {needle:?}: {err}");
+            }
+            assert_eq!(
+                children.started(),
+                Vec::<String>::new(),
+                "q38 dspine lanes={lanes} {label} must start no calibration"
+            );
+        }
+    }
+    let mut valid_q38_ds = EngineConfig::new(q38_dir.clone(), s.0.join("missing-kernels"));
+    valid_q38_ds.precision = WeightPrecision::Fp8;
+    valid_q38_ds.spec = Some(SpecConfig {
+        method: SpecMethod::DSpine { draft_model: q38_ds },
+        draft_k: vec![],
+    });
+    valid_q38_ds.step.draft_fp8_act = Some(ds_valid_act);
+    let e = DirectLoad::with_h6(&h6)
+        .open(&valid_q38_ds)
+        .err()
+        .expect("recording child does not produce a scale table");
+    assert!(e.contains("calibration") && e.contains("did not finish"), "q38 dspine valid: {e}");
+    let started = children.started();
+    assert_eq!(started.len(), 1, "q38 dspine valid: {started:?}");
     assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q3-direct"), "{started:?}");
     fs::remove_file(&children.log).unwrap();
     let _ = fs::remove_file(&children.env_log);
@@ -1397,5 +1575,161 @@ fn explicit_drafter_settings_are_not_silently_dropped() {
         mutate(&mut bad);
         let err = DirectLoad::with_h6(&h6).preflight(&bad).unwrap_err();
         assert!(err.contains(flag), "Rust NemoChonk {flag}: {err}");
+    }
+
+    // Qwen3.8-27B DSpine through the REAL CLI parser -> DirectLoad::prepare -> descriptor:
+    // negative tests for unsupported `--draft-fp8-calibrate`, `--draft-head`, missing/incomplete
+    // `--draft-fp8-act`, BF16 + `--draft-fp8-act`, and DFlash2 + `--draft-fp8-act`; plus positive
+    // preservation proving a valid `--draft-fp8-act` passes CLI parsing and admission cleanly.
+    let q38 = s.checkpoint("q38-cli", "config.json", QWEN38_27B_CONFIG);
+    write_tiny_tokenizer(&q38);
+    let q38_ds = write_qwen38_dspine_sparse(&s, "q38-cli-ds");
+    let q38_df = write_dflash2_sparse(
+        &s,
+        "q38-cli-df",
+        QWEN38_27B_DFLASH2_CONFIG,
+        5120,
+        17408,
+        248320,
+        5,
+        32,
+        8,
+        5,
+        None,
+        None,
+    );
+    let ds_missing_act = s.0.join("cli-missing-ds-act.txt");
+    let ds_no_head_act = write_dspine_act_table(&s, "cli-no-head-ds-act.txt", 5, false);
+    let ds_valid_act = write_dspine_act_table(&s, "cli-valid-ds-act.txt", 5, true);
+    let q38_target_act = write_qwen38_target_act_table(&s, "cli-q38-target-act.txt");
+    let ds_cal_out = s.0.join("cli-ds-cal.txt");
+
+    for (label, precision, spec_name, draft_dir, extra_args, extra_env, needles) in [
+        (
+            "dspine --draft-fp8-calibrate",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-fp8-calibrate", ds_cal_out.to_str().unwrap()],
+            vec![],
+            &["--draft-fp8-calibrate"][..],
+        ),
+        (
+            "dspine --draft-head fp8",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-head", "fp8"],
+            vec![],
+            &["--draft-head"][..],
+        ),
+        (
+            "dspine missing --draft-fp8-act",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-fp8-act", ds_missing_act.to_str().unwrap()],
+            vec![],
+            &["dspine FP8 table", "cli-missing-ds-act.txt"][..],
+        ),
+        (
+            "dspine env GAUDIUM_DRAFT_FP8_ACT missing",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec![],
+            vec![("GAUDIUM_DRAFT_FP8_ACT", ds_missing_act.to_str().unwrap())],
+            &["dspine FP8 table", "cli-missing-ds-act.txt"][..],
+        ),
+        (
+            "dspine --draft-fp8-act missing readout site",
+            "fp8",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-fp8-act", ds_no_head_act.to_str().unwrap()],
+            vec![],
+            &["dspine FP8 table", "D5_xin"][..],
+        ),
+        (
+            "bf16 dspine --draft-fp8-act",
+            "bf16",
+            "dspine",
+            &q38_ds,
+            vec!["--draft-fp8-act", ds_valid_act.to_str().unwrap()],
+            vec![],
+            &["--draft-fp8-act", "BF16"][..],
+        ),
+        (
+            "dflash2 --draft-fp8-act",
+            "fp8",
+            "dflash2",
+            &q38_df,
+            vec!["--draft-fp8-act", ds_valid_act.to_str().unwrap()],
+            vec![],
+            &["--draft-fp8-act"][..],
+        ),
+    ] {
+        let mut args = vec![
+            "--generate",
+            "--precision",
+            precision,
+            "--spec",
+            spec_name,
+            "--draft-model",
+            draft_dir.to_str().unwrap(),
+            "--prompt-ids",
+            "0,1",
+            "--h6",
+            h6.to_str().unwrap(),
+        ];
+        if precision == "fp8" {
+            args.extend(["--fp8-act", q38_target_act.to_str().unwrap()]);
+        }
+        args.extend(extra_args);
+        let err = cli_stderr(&q38, &args, &extra_env);
+        for needle in needles {
+            assert!(err.contains(needle), "CLI Qwen3 {label} missing {needle:?}: {err}");
+        }
+    }
+
+    // Positive CLI parser -> admission -> descriptor preservation: both `--draft-fp8-act <valid>`
+    // and `GAUDIUM_DRAFT_FP8_ACT=<valid>` pass admission cleanly and reach target shard opening
+    // (`open safetensors`, ahead of card acquisition) rather than failing on the drafter table.
+    for (label, extra_args, extra_env) in [
+        (
+            "flag --draft-fp8-act",
+            vec!["--draft-fp8-act", ds_valid_act.to_str().unwrap()],
+            vec![],
+        ),
+        (
+            "env GAUDIUM_DRAFT_FP8_ACT",
+            vec![],
+            vec![("GAUDIUM_DRAFT_FP8_ACT", ds_valid_act.to_str().unwrap())],
+        ),
+    ] {
+        let mut args = vec![
+            "--generate",
+            "--precision",
+            "fp8",
+            "--fp8-act",
+            q38_target_act.to_str().unwrap(),
+            "--spec",
+            "dspine",
+            "--draft-model",
+            q38_ds.to_str().unwrap(),
+            "--prompt-ids",
+            "0,1",
+            "--h6",
+            h6.to_str().unwrap(),
+        ];
+        args.extend(extra_args);
+        let err = cli_stderr(&q38, &args, &extra_env);
+        assert!(
+            err.contains("cli-valid-ds-act.txt")
+                && !err.contains("dspine FP8 table")
+                && !err.contains("--draft-fp8-act")
+                && !err.contains("--draft-fp8-calibrate"),
+            "CLI Qwen3 positive {label} did not load and admit valid draft table: {err}"
+        );
     }
 }

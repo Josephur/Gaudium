@@ -716,6 +716,46 @@ impl DSpineCfg {
         }
         Ok(out)
     }
+
+    /// Loads and validates the DSpine FP8 activation-scale table for `draft_dir` and `opts`.
+    /// Returns `Ok(None)` when neither an explicit `--draft-fp8-act` nor a default
+    /// `act_scales_ds.txt` exists (in which case weight-derived scales are used).
+    /// When `require_head` is true (Direct Qwen3 FP8 DSpine), the readout site `D{nl}_xin` must
+    /// also be present.
+    // TODO(rusty-bends-overhaul): every FP8 DSpine activation table validated at admission
+    // satisfies the exact layer-site and readout-head contract required by `DSpine::configure`.
+    pub(crate) fn load_fp8_act_table(
+        &self,
+        draft_dir: &Path,
+        opts: &crate::engine::step_opts::StepOpts,
+        require_head: bool,
+    ) -> Result<Option<(BTreeMap<String, crate::fp8::ActScale>, std::path::PathBuf)>, String> {
+        let table = act_table_path(draft_dir, opts);
+        if !table.is_file() && opts.draft_fp8_act.is_none() {
+            return Ok(None);
+        }
+        let act = crate::fp8::load_act_scales(&table)
+            .map_err(|e| format!("dspine FP8 table {}: {e}", table.display()))?;
+        for l in 0..self.nl {
+            for what in FP8_SITES {
+                let site = fp8_site(l, what);
+                if !act.contains_key(&site) {
+                    return Err(format!(
+                        "dspine FP8 table {} has no scale for site {site}",
+                        table.display()
+                    ));
+                }
+            }
+        }
+        if require_head && !act.contains_key(&fp8_site(self.nl, "xin")) {
+            return Err(format!(
+                "dspine FP8 table {} has no scale for readout site {}",
+                table.display(),
+                fp8_site(self.nl, "xin")
+            ));
+        }
+        Ok(Some((act, table)))
+    }
 }
 
 /// Writes a sparse `model.safetensors` into `dir` matching `dir/config.json`'s DSpine schema.
@@ -2313,23 +2353,10 @@ impl DSpine {
         };
         if want {
             // (without a measured table the weights give the scales)
-            let act = if table.is_file() || opts.draft_fp8_act.is_some() {
-                crate::fp8::load_act_scales(&table)
-                    .map_err(|e| format!("dspine FP8 table {}: {e}", table.display()))?
-            } else {
-                self.scales_of_weights()?
+            let act = match self.cfg.load_fp8_act_table(draft_dir, opts, false)? {
+                Some((act, _)) => act,
+                None => self.scales_of_weights()?,
             };
-            for l in 0..self.cfg.nl {
-                for what in FP8_SITES {
-                    let site = fp8_site(l, what);
-                    if !act.contains_key(&site) {
-                        return Err(format!(
-                            "dspine FP8 table {} has no scale for site {site}",
-                            table.display()
-                        ));
-                    }
-                }
-            }
             // the readout's site is optional: a table calibrated without it keeps a BF16 head.
             // A full-vocabulary FP8 readout is the "subset" of every row (half the bytes of the
             // BF16 `lm_head` per block).
@@ -3492,6 +3519,88 @@ pub(crate) mod tests {
 
         write_test_headers(&dir, None, None);
         DSpine::admit_headers(&dir, &spec).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dspine_load_fp8_act_table_validates_missing_incomplete_and_complete_tables() {
+        let dir = std::env::temp_dir().join(format!("gaudium-dspine-act-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let draft = dir.join("draft");
+        std::fs::create_dir_all(&draft).unwrap();
+        let cfg = DSpineCfg::from_json(CFG_27B).unwrap();
+
+        // Neither explicit path nor default file: falls back to weight-derived scales (`Ok(None)`).
+        let opts = crate::engine::step_opts::StepOpts::default();
+        assert!(cfg.load_fp8_act_table(&draft, &opts, true).unwrap().is_none());
+
+        // Explicit missing path fails immediately.
+        let missing = dir.join("missing.txt");
+        let opts_missing = crate::engine::step_opts::StepOpts {
+            draft_fp8_act: Some(missing.clone()),
+            ..Default::default()
+        };
+        let err = cfg.load_fp8_act_table(&draft, &opts_missing, true).unwrap_err();
+        assert!(err.contains("dspine FP8 table") && err.contains("missing.txt"), "{err}");
+
+        // Table missing a layer site fails for both `require_head = false` and `true`.
+        let mut no_layer_site = String::new();
+        for l in 0..cfg.nl {
+            for site in FP8_SITES {
+                if l == 0 && site == "m" {
+                    continue;
+                }
+                no_layer_site.push_str(&format!("{} 2 30.0 1.0\n", fp8_site(l, site)));
+            }
+        }
+        no_layer_site.push_str(&format!("{} 2 30.0 1.0\n", fp8_site(cfg.nl, "xin")));
+        let bad_layer = dir.join("no-d0-m.txt");
+        std::fs::write(&bad_layer, &no_layer_site).unwrap();
+        let opts_bad = crate::engine::step_opts::StepOpts {
+            draft_fp8_act: Some(bad_layer),
+            ..Default::default()
+        };
+        assert!(cfg.load_fp8_act_table(&draft, &opts_bad, false).unwrap_err().contains("D0_m"));
+        assert!(cfg.load_fp8_act_table(&draft, &opts_bad, true).unwrap_err().contains("D0_m"));
+
+        // Table with all layer sites but missing readout site `D{nl}_xin`: accepted when
+        // `require_head = false` (legacy BF16 head), refused when `require_head = true` (Direct).
+        let mut no_head = String::new();
+        for l in 0..cfg.nl {
+            for site in FP8_SITES {
+                no_head.push_str(&format!("{} 2 30.0 1.0\n", fp8_site(l, site)));
+            }
+        }
+        let no_head_path = dir.join("no-head.txt");
+        std::fs::write(&no_head_path, &no_head).unwrap();
+        let opts_no_head = crate::engine::step_opts::StepOpts {
+            draft_fp8_act: Some(no_head_path),
+            ..Default::default()
+        };
+        assert!(cfg.load_fp8_act_table(&draft, &opts_no_head, false).unwrap().is_some());
+        let err_head = cfg.load_fp8_act_table(&draft, &opts_no_head, true).unwrap_err();
+        assert!(err_head.contains("D5_xin"), "{err_head}");
+
+        // Complete table with layer sites + readout site passes both.
+        let mut full = no_head;
+        full.push_str(&format!("{} 2 30.0 1.0\n", fp8_site(cfg.nl, "xin")));
+        let full_path = dir.join("full.txt");
+        std::fs::write(&full_path, &full).unwrap();
+        let opts_full = crate::engine::step_opts::StepOpts {
+            draft_fp8_act: Some(full_path.clone()),
+            ..Default::default()
+        };
+        let (act, path) = cfg.load_fp8_act_table(&draft, &opts_full, true).unwrap().unwrap();
+        assert_eq!(path, full_path);
+        assert!(act.contains_key("D5_xin"));
+
+        // Corrupt default `<draft>-gaudium-pc/act_scales_ds.txt` also fails early.
+        let def_dir = default_fp8_dir(&draft);
+        std::fs::create_dir_all(&def_dir).unwrap();
+        std::fs::write(def_dir.join(ACT_TABLE_FILE), "D0_xin 2 30.0 1.0\n").unwrap();
+        let err_def = cfg.load_fp8_act_table(&draft, &opts, true).unwrap_err();
+        assert!(err_def.contains("D0_core"), "{err_def}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
