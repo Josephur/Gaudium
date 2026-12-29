@@ -318,6 +318,17 @@ pub fn tap_model(spec: &ModelSpec, kv_dtype: crate::core::kv_cache::KvDtype) -> 
 #[path = "spec.rs"]
 pub mod spec;
 
+/// Draft width verified when several Direct Qwen3 lanes share a step.
+pub(crate) const DIRECT_LANE_WIDTH: u64 = 7;
+
+/// Family-owned Direct drafting facts shared between loaded workers and pre-load server planning.
+pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
+    crate::engine::shared::spec::DirectDrafting {
+        samples: true,
+        multi_lane_width: Some(DIRECT_LANE_WIDTH),
+        fixed_widths: &[],
+    };
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod direct;
 #[cfg(all(feature = "rapid-family", target_os = "linux", target_arch = "x86_64"))]
@@ -3230,7 +3241,7 @@ impl Qwen3Engine {
 
         let t_rope = Instant::now();
         let (rope_c_bytes, rope_s_bytes) =
-            crate::engine::packer::rope_tables(rope_plan.rope(rope::Positions::Native), max_ctx as usize);
+            crate::engine::packer::rope_tables(rope_plan.rope(rope::Positions::Native), max_ctx as usize)?;
         let rope_build_s = t_rope.elapsed().as_secs_f64();
         if let Some(&addr) = weights_addr.get("rope_c") {
             dev.upload_h2d_chunked(&rope_c_bytes, addr, &mut stage_upload)
@@ -3983,7 +3994,6 @@ impl Qwen3Engine {
                 .as_ref()
                 .ok_or("no Qwen speculative decode recipe")?
                 .lazy_step_graph(&self.spec, nch, key, sampled),
-            _ => return Err("invalid Qwen decode recipe key".into()),
         })
     }
 

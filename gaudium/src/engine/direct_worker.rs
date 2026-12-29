@@ -15,6 +15,14 @@ mod fusion;
 pub(super) use crate::vision::preprocess::checked_direct_image as checked_image;
 mod link;
 pub(crate) use dspine::{preflight_dspine, start_dspine};
+#[cfg(test)]
+pub(crate) fn qwen4_spec_info_for_test(
+    cfg: &EngineConfig,
+    model: &ModelSpec,
+    draft: Option<std::path::PathBuf>,
+) -> Result<Option<crate::engine::shared::spec::SpecInfo>, String> {
+    dspine::Client::qwen4(cfg, model, draft, false).map(|c| c.spec_info())
+}
 mod owner;
 use crate::engine::qwen4::direct::{decode, Options};
 use crate::engine::{direct_left, insight::direct::link::Ask};
@@ -178,7 +186,7 @@ fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str
 
 // TODO(rusty-bends-overhaul): Verify all immutable profile inputs and
 // the same H6 object that the child will inherit, before a card open.
-fn coefficients(path: &Path) -> Result<File, String> {
+pub(super) fn coefficients(path: &Path) -> Result<File, String> {
     use g2cf_exec::tpc::{Coefficients, H6_BYTES, H6_VERSION};
     let file = File::open(path).map_err(|e| format!("open Direct H6: {e}"))?;
     if !file

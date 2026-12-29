@@ -288,7 +288,7 @@ fn decode_entries<T: Clone + Send>(
     };
     let workers = workers.min(work.len());
     let (running, me) = (AtomicUsize::new(workers), std::thread::current());
-    std::thread::scope(|s| {
+    gaudium_both::threads::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
                 let _done = Finished(&running, &me);
@@ -309,8 +309,13 @@ fn decode_entries<T: Clone + Send>(
             if let Some(why) = stop() {
                 failed.lock().unwrap().get_or_insert(why);
             }
+            #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+            if gaudium_both::panic_guard::hit().is_some() {
+                failed.lock().unwrap().get_or_insert_with(|| "video decoding stopped during shutdown".into());
+                break;
+            }
         }
-    });
+    })?;
     if let Some(e) = failed.into_inner().unwrap() {
         return Err(e);
     }

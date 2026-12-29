@@ -139,12 +139,14 @@ pub(crate) fn place(
     state: StatePlanOpts,
     formats: &StageFormats,
     beside: Option<BlockWorkspace>,
+    wide: u64,
 ) -> Result<PlacementPlan, String> {
     require_scan(spec, formats)?;
-    if spec.v2_census().is_none() {
-        return plan_placement_in(req, beside, None);
+    if spec.v2_census().is_some() {
+        return place_compact(spec, req, state, formats, formats.v2_compact, beside, wide);
     }
-    place_compact(spec, req, state, formats, formats.v2_compact, beside)
+    let placement = plan_placement_in(req, beside, None)?;
+    charge_open(spec, req, state, formats, beside, wide, placement)
 }
 
 pub(crate) fn decode_placement(
@@ -189,9 +191,10 @@ pub(crate) fn place_compact(
     formats: &StageFormats,
     policy: Mode,
     beside: Option<BlockWorkspace>,
+    wide: u64,
 ) -> Result<PlacementPlan, String> {
-    let mut placement = if policy == Mode::DecodeSpeed {
-        decode_placement(spec, req, formats, beside)?
+    let placement = if policy == Mode::DecodeSpeed {
+        decode_placement(spec, req, formats, beside)
     } else if policy == Mode::Speed {
         let work = super::speed::Work::new(spec, formats, req.drafter.weights != 0)?;
         // The smallest feasible peak may be higher than an even split at long context.
@@ -215,10 +218,22 @@ pub(crate) fn place_compact(
                     work.score(stage)
                 }
             }),
-        )?
+        )
     } else {
-        plan_placement_in(req, beside, None)?
-    };
+        plan_placement_in(req, beside, None)
+    }?;
+    charge_open(spec, req, state, formats, beside, wide, placement)
+}
+
+fn charge_open(
+    spec: &NemoChonkSpec,
+    req: &PlacementRequest,
+    state: StatePlanOpts,
+    formats: &StageFormats,
+    beside: Option<BlockWorkspace>,
+    wide: u64,
+    mut placement: PlacementPlan,
+) -> Result<PlacementPlan, String> {
     for rank in 0..placement.stages.len() {
         let stage = &placement.stages[rank];
         let arena = super::StageArenaPlan::plan_with_formats(
@@ -241,8 +256,8 @@ pub(crate) fn place_compact(
                 .filter(|w| (stage.block_start..stage.block_end).contains(&w.block))
                 .map_or(0, |w| w.bytes);
             let own = vision.checked_add(readers).ok_or("V2 session overflow")?;
-            let needed = session_bytes(&arena, own)?;
-            let extra = charge_session(&mut placement.stages[rank], needed)?;
+            let (needed, banks) = session_bytes(&arena, own, wide, req.border_buffers)?;
+            let extra = charge_session(&mut placement.stages[rank], needed, banks)?;
             placement.total_hbm_bytes = placement
                 .total_hbm_bytes
                 .checked_add(extra)
@@ -250,36 +265,46 @@ pub(crate) fn place_compact(
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
-            let _ = &arena;
-            return Err("compact V2 needs the Direct-SCAL session planner".into());
+            let _ = (&arena, beside, wide);
+            if spec.v2_census().is_some() {
+                return Err("compact V2 needs the Direct-SCAL session planner".into());
+            }
         }
     }
     Ok(placement)
 }
 
-// TODO(rusty-bends-overhaul): every compact session includes the opener's separate transport banks, vision, routes and stock reserve exactly once.
+// TODO(rusty-bends-overhaul): each stage's refined demand bounds its open, including transport
+// banks, vision, readers and the SDK's private storage. A stock open needs less than Compact.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn session_bytes(arena: &super::StageArenaPlan, vision: u64) -> Result<u64, String> {
-    use crate::engine::{
-        direct_experts::routes, nemochonk::cards::direct_stage::BorderBanksLayout,
-    };
-    // (both transport buffers are counted, whether or not the load asks for the second)
-    let banks = BorderBanksLayout::plan(arena, 2)?.map_or(0, |b| b.total_bytes);
+fn session_bytes(
+    arena: &super::StageArenaPlan, beside: u64, wide: u64, border_buffers: u32,
+) -> Result<(u64, u64), String> {
+    use crate::engine::{nemochonk::cards::direct_stage::BorderBanksLayout, shared::session_size};
+    let banks = BorderBanksLayout::plan(arena, border_buffers)?.map_or(0, |b| b.total_bytes);
     let bytes = arena
         .total_hbm_bytes
         .checked_add(banks)
-        .and_then(|n| n.checked_add(vision))
-        .and_then(|n| n.checked_add(routes::SETUP))
-        .ok_or("V2 session overflow")?;
-    crate::engine::shared::session_size::stock_total(bytes)
+        .and_then(|n| n.checked_add(beside))
+        .ok_or("Direct stage session overflow")?;
+    Ok((session_size::bytes(&session_size::routed_reservation(bytes, wide)?), banks))
 }
 
 // TODO(rusty-bends-overhaul): admission charges the greater of the placement and full open budgets, never their sum.
-fn charge_session(stage: &mut CardStagePlan, needed: u64) -> Result<u64, String> {
-    if needed > stage.usable_hbm_bytes {
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn charge_session(stage: &mut CardStagePlan, needed: u64, banks: u64) -> Result<u64, String> {
+    use crate::engine::nemochonk::cards::direct_stage::ASYNC_BORDERS_ENV;
+    let available = stage.usable_hbm_bytes;
+    if needed > available {
+        let missing = needed - available;
+        let transport = if banks > 0 {
+            format!(", including {banks} bytes for {ASYNC_BORDERS_ENV}=1")
+        } else {
+            String::new()
+        };
         return Err(crate::engine::direct_hbm::no_room(format!(
-            "compact V2 stage {} session requires {needed} bytes, available {}",
-            stage.rank, stage.usable_hbm_bytes
+            "Direct stage {} session requires {needed} bytes{transport}, available {available} ({missing} bytes short)",
+            stage.rank
         )));
     }
     let extra = needed.saturating_sub(stage.total_hbm_bytes);
@@ -324,7 +349,6 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn compact_session_requires_all_banks_and_routes_and_rejects_a_short_card() {
         use crate::engine::{
-            direct_experts::routes,
             nemochonk::{
                 cards::{
                     direct_stage::BorderBanksLayout,
@@ -374,25 +398,31 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .total_bytes;
-                let total = session_bytes(&arena, 4096).unwrap();
+                let (total, bank_bytes) = session_bytes(&arena, 4096, 0, 2).unwrap();
+                assert_eq!(bank_bytes, banks);
+                assert_eq!(session_bytes(&arena, 4096, 0, 1).unwrap(), (total - banks, 0));
+                let wide = crate::engine::shared::session_size::MORE_COMMANDS;
+                assert_eq!(session_bytes(&arena, 4096, wide, 2).unwrap(), (total + wide, banks));
                 assert_eq!(
                     total,
                     arena.total_hbm_bytes
                         + banks
-                        + routes::SETUP
+                        + (3 << 20)
                         + 4096
                         + crate::engine::shared::session_size::STOCK_RESERVE
                 );
-                assert!(session_bytes(&arena, u64::MAX).is_err());
+                assert!(session_bytes(&arena, u64::MAX, 0, 2).is_err());
                 let mut stage = st.clone();
                 stage.total_hbm_bytes = total - 141_070_336;
                 stage.usable_hbm_bytes = total - 1;
                 let before = stage.clone();
-                assert!(charge_session(&mut stage, total).is_err());
+                let err = charge_session(&mut stage, total, banks).unwrap_err();
+                assert!(err.contains(&format!("{banks} bytes for GAUDIUM_NEMO_ASYNC_BORDERS=1")));
+                assert!(err.contains("(1 bytes short)"));
                 assert_eq!(stage, before);
                 stage.usable_hbm_bytes = total;
-                assert_eq!(charge_session(&mut stage, total).unwrap(), 141_070_336);
-                assert_eq!(charge_session(&mut stage, total).unwrap(), 0);
+                assert_eq!(charge_session(&mut stage, total, banks).unwrap(), 141_070_336);
+                assert_eq!(charge_session(&mut stage, total, banks).unwrap(), 0);
                 assert!(stage.fits());
                 assert_eq!(stage.headroom_bytes(), 0);
             }

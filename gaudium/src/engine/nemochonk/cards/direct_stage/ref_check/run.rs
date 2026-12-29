@@ -170,7 +170,7 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
         budgets,
         &formats,
     )?;
-    let placement = compact::place(&spec, &req, state_opts, &formats, None)?;
+    let placement = compact::place(&spec, &req, state_opts, &formats, None, 0)?;
     let slot_bytes = (placement.border_token_bytes as usize * border_rows as usize)
         .max(1 << 20)
         .next_multiple_of(4096);
@@ -267,7 +267,7 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
     // Wait for all N workers to load weights and stage kernels.
     let load_t0 = Instant::now();
     if setup_err.is_none() {
-        let reps: Vec<Result<(usize, usize, u64, u64, f64), String>> = std::thread::scope(|sc| {
+        let reps: Vec<Result<(usize, usize, u64, u64, f64), String>> = crate::threads::scope(|sc| {
             let mut joins = Vec::with_capacity(socks.len());
             for (rank, sock) in socks.iter_mut().enumerate() {
                 joins.push(sc.spawn(move || match r_u64(sock) {
@@ -284,9 +284,9 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
             }
             joins
                 .into_iter()
-                .map(|j| j.join().unwrap_or_else(|_| Err("open wait panicked".into())))
+                .map(|j| crate::threads::wait(j).unwrap_or_else(|_| Err("open wait panicked".into())))
                 .collect()
-        });
+        })?;
         for (rank, r) in reps.into_iter().enumerate() {
             match r {
                 Ok((bs, be, up, arena_b, secs)) => {

@@ -106,7 +106,8 @@ pub fn pump_card<I: Send>(
     let (sent_tx, sent_rx) = std::sync::mpsc::channel::<(Option<u64>, I)>();
     let stop = AtomicBool::new(false);
     let write_err = std::sync::Mutex::new(None::<String>);
-    std::thread::scope(|scope| {
+    let mut reported = false;
+    let ran = crate::threads::scope(|scope| {
         let (stop, write_err) = (&stop, &write_err);
         scope.spawn(move || {
             // The mock's reply timeout starts before the write. A 1,024-row tile
@@ -116,7 +117,7 @@ pub fn pump_card<I: Send>(
             let mut out = std::io::BufWriter::new(sock);
             #[cfg(not(test))]
             let mut out = sock;
-            for item in rx {
+            while let Ok(item) = crate::threads::recv(&rx) {
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
@@ -134,14 +135,15 @@ pub fn pump_card<I: Send>(
         });
         let mut open: VecDeque<(Option<u64>, I)> = VecDeque::new();
         let mut input = sock;
-        let failed = |e: String| {
+        let mut failed = |e: String| {
+            reported = true;
             stop.store(true, Ordering::Release);
             let first = write_err.lock().unwrap_or_else(|p| p.into_inner()).take();
             fail(first.unwrap_or(e));
         };
         loop {
             if open.is_empty() {
-                match sent_rx.recv() {
+                match crate::threads::recv(&sent_rx) {
                     Ok(sent) => open.push_back(sent),
                     Err(_) => return,
                 }
@@ -164,6 +166,11 @@ pub fn pump_card<I: Send>(
             }
         }
     });
+    if let Err(e) = ran {
+        if !reported {
+            fail(e.to_string());
+        }
+    }
 }
 
 /// Builds a map of directed `tx` and `rx` shared-memory rings for a linear chain `0 -> 1 -> ... -> N-1`.

@@ -1,0 +1,34 @@
+//! Environment variables that no longer do anything. A server or a generation started with one says so
+//! once, with what replaced it: a tool that waits for its effect would otherwise wait without a word.
+
+/// Each retired variable and what to use now. A line of `--help` names it too.
+const RETIRED: &[(&str, &str)] = &[
+    (
+        "GAUDIUM_PREFILL_LOGITS_DUMP",
+        "start the server with --tap-capture <dir> --tap-capture-tensors prompt_logits and ask each request for logprobs",
+    ),
+    (
+        "GAUDIUM_STEER_ROWS_DUMP",
+        "start the server with --steer <patch> --tap-capture <dir> --tap-capture-tensors steer_prompt and ask each request for steering mode auto",
+    ),
+];
+
+/// The notice of every retired variable that `set` finds.
+// TODO(rusty-bends-overhaul): a retired variable that is set is always named, one that is not never is.
+fn notices(set: impl Fn(&str) -> bool) -> Vec<String> {
+    RETIRED.iter().filter(|(name, _)| set(name)).map(|(name, now)| format!("[gaudium] {name} is retired and has no effect: {now}")).collect()
+}
+
+pub(super) fn tell() {
+    for line in notices(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty())) {
+        eprintln!("{line}");
+    }
+}
+
+#[test]
+fn a_retired_variable_is_named_only_when_it_is_set() {
+    assert!(notices(|_| false).is_empty());
+    assert_eq!(notices(|_| true).len(), RETIRED.len());
+    let one = notices(|name| name == "GAUDIUM_STEER_ROWS_DUMP");
+    assert!(matches!(&one[..], [line] if line.contains("GAUDIUM_STEER_ROWS_DUMP is retired") && line.contains("steer_prompt")), "{one:?}");
+}

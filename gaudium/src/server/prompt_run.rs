@@ -845,7 +845,10 @@ pub(super) fn run_prompt(
     // emits, so a tap follows one stream of tokens): the choices that read generation `r` take
     // their entries from `taps[r]` (both single-stream and in lanes).
     let taps: Vec<Option<crate::logprobs::LogprobTap>> = (0..runs)
-        .map(|_| lp_top.map(crate::logprobs::LogprobTap::new))
+        .map(|_| lp_top.map(|top| crate::logprobs::LogprobTap {
+            first: crate::prompt_capture::FirstRow::asked(),
+            ..crate::logprobs::LogprobTap::new(top)
+        }))
         .collect();
 
     // generation `r` runs with the seed of choice `r` (a greedy request's one generation with the

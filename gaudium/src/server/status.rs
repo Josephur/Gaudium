@@ -274,25 +274,28 @@ impl AppState {
             fp8_values,
             indexer_kv_dtype: idx_asked.or(m.spec.indexer_kv_dtype),
             drafter: self.planned_drafter(idx).map(|(dir, kind, mut ks)| {
-                let is_q4_dflash = m.spec.family == ModelFamily::Qwen4Moe && kind == "dflash2";
-                let is_q4_mtp = m.spec.family == ModelFamily::Qwen4Moe && kind == "mtp";
-                let direct = self.is_direct(idx);
-                if is_q4_dflash {
-                    ks = crate::engine::qwen4::Q4_DEFAULT_WIDTHS.to_vec();
-                } else if is_q4_mtp {
-                    ks = crate::engine::qwen4::Q4_MTP_DEFAULT_WIDTHS.to_vec();
-                } else if direct && m.card_lanes() > 1 && m.spec.family == ModelFamily::Qwen35Dense {
-                    direct::lanes_widths(&mut ks);
-                }
+                let samples = if self.is_direct(idx) {
+                    crate::engine::direct_target::DirectTarget::planned_drafting(
+                        m.spec.family,
+                        kind,
+                        m.card_lanes(),
+                        &mut ks,
+                    )
+                } else {
+                    let is_q4_dflash = m.spec.family == ModelFamily::Qwen4Moe && kind == "dflash2";
+                    let is_q4_mtp = m.spec.family == ModelFamily::Qwen4Moe && kind == "mtp";
+                    if is_q4_dflash {
+                        ks = crate::engine::qwen4::Q4_DEFAULT_WIDTHS.to_vec();
+                    } else if is_q4_mtp {
+                        ks = crate::engine::qwen4::Q4_MTP_DEFAULT_WIDTHS.to_vec();
+                    }
+                    !(is_q4_dflash || is_q4_mtp || kind == "dfusion")
+                };
                 ks.sort_unstable_by(|a, b| b.cmp(a));
                 DrafterFacts {
                     kind: kind.to_string(),
                     draft_k: ks,
-                    samples: if direct {
-                        matches!(m.spec.family, ModelFamily::Qwen35Dense | ModelFamily::Qwen4Moe | ModelFamily::MuseGlimmer | ModelFamily::NemoChonk)
-                    } else {
-                        !(is_q4_dflash || is_q4_mtp || kind == "dfusion")
-                    },
+                    samples,
                     tree: None,
                     matrix: formats::served(&m.id).and_then(|(c, _)| c.draft_fp8).map(|fp8| {
                         use crate::synapse::ffi::SynDataType::{Bf16, Fp8_143};

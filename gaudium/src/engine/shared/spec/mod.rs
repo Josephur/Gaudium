@@ -10,7 +10,7 @@ pub mod stats;
 pub mod width;
 
 pub use chain::{chain_accept, chain_emit};
-pub use info::SpecInfo;
+pub use info::{DirectDrafting, SpecInfo};
 pub use method::{OracleRequest, SpecConfig, SpecMethod, SPEC_MAX_ROWS};
 pub use share::{LaneShare, SharedWidth};
 pub use stats::SpecStats;

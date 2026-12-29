@@ -250,19 +250,9 @@ pub(super) fn cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
         (Some(_), None) => Err("--cards needs a Direct model".into()),
         (None, None) => Ok(1),
         #[cfg(target_os = "linux")]
-        (explicit, Some(_)) => {
-            let env_cards;
-            let list = match explicit {
-                Some(list) => Some(list),
-                None => {
-                    env_cards = std::env::var("GAUDIUM_CARDS")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty());
-                    env_cards.as_deref()
-                }
-            };
-            let Some(list) = list else { return Ok(1) };
-            let cards = crate::engine::multi_card::seat::served(Some(list))?;
+        // (without a list of its own a load takes that of `GAUDIUM_CARDS`)
+        (list, Some(_)) => {
+            let cards = crate::engine::multi_card::seat::copies(list)?;
             if cards > 1 && cfg.card_queue.is_some() {
                 return Err(direct::ONE_QUEUE.into());
             }
@@ -936,9 +926,7 @@ pub(super) fn engine_config_of(
         if let Some(p) = opts.lm_head {
             qcfg.lm_head = p;
         }
-        if let Some(cards) = &opts.cards {
-            qcfg.cards = Some(cards.clone());
-        }
+        qcfg.cards = crate::engine::multi_card::pci::named_cards(opts.cards.as_deref());
         if let Some(tr) = opts.nemochonk_transport {
             qcfg.nemochonk_transport = tr;
         }
@@ -946,7 +934,7 @@ pub(super) fn engine_config_of(
     let drafter_dir = planned_drafter_of(cfg, id).and_then(|(dir, kind, mut draft_k)| {
         use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
         let method = planned_method(kind, dir.clone())?;
-        // Leave Inkling 2's own MTP default empty so `Inkling2Engine::load` resolves
+        // Leave Inkling 2's own MTP default empty so the engine resolves
         // `ikr_mtp_width` identically for both CLI and server.
         if is_inkling2 && matches!(method, SpecMethod::Mtp { .. }) {
             draft_k.clear();

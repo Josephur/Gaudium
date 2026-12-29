@@ -140,7 +140,9 @@ pub(super) fn open_compact_session(
     verified: &VerifiedArcs,
 ) -> std::result::Result<DagSession, String> {
     lease.before_program().map_err(|e| e.to_string())?;
-    crate::engine::direct_hbm::check_free(dcfg.hbm_bytes.saturating_add(dcfg.shared_bytes))?;
+    if !matches!(firmware, Firmware::Staged(_)) {
+        super::super::decode::check_before_open(dcfg)?;
+    }
     use crate::engine::direct_experts::routes::opened;
     let mut session = match firmware {
         Firmware::Staged(root) => super::super::nic_profile::open(&root, super::super::options::Reader::G2r1Reports, dcfg, lease, verified),

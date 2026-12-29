@@ -235,7 +235,7 @@ fn waiter_outcome(poll: io::Result<Option<ExitStatus>>) -> Option<io::Result<Exi
 
 fn ended(waiter: &mut Child) -> Option<io::Result<ExitStatus>> {
     let status = waiter_outcome(waiter.try_wait());
-    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
     if status.is_some() {
         crate::panic_guard::ended(waiter.id());
     }
@@ -531,7 +531,7 @@ impl CardQueue {
             )
         })?;
         // (it ends with this server, so a server that ends behind a panic must not wait for it)
-        #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
         crate::panic_guard::started_a_helper(waiter.id());
         Ok(waiter)
     }

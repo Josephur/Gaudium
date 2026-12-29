@@ -9,11 +9,11 @@ mod aliases;
 pub(super) use aliases::Route;
 pub(super) use aliases::ONE_QUEUE;
 pub(super) use aliases::{
-    admit, family_of, install_selection, lanes_widths, load_as_run, plan, run_managed_server, scales_to_come,
+    admit, family_of, install_selection, load_as_run, plan, run_managed_server, scales_to_come,
     scope_selection, scoped_selection_snapshot, selection_snapshot, settings, Refusal, Selection,
 };
 #[cfg(test)]
-pub(super) use aliases::select_for_tests;
+pub(super) use aliases::{lanes_widths, select_for_tests};
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(super) use aliases::{
     leave_out_images, measure_first, measure_first_unpreflighted, planned_routes, prepare, routes_of,
@@ -49,6 +49,10 @@ fn probes_of(direct: bool, taps: bool) -> Result<(), &'static str> {
         (false, _) => Err("probes are calibrated on the Direct engines"),
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use aliases::check_q4_choice;
+pub use aliases::check_routed_options;
 
 pub(super) enum Comparison {
     Aliases(aliases::Routes),

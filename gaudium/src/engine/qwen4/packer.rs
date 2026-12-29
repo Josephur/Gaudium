@@ -394,7 +394,7 @@ impl<'a> Qwen4Packer<'a> {
     }
 
     /// The `{128, lmax}` F32 RoPE tables of the shared packer.
-    pub fn build_rope_tables(&self, lmax: usize) -> (Vec<u8>, Vec<u8>) {
+    pub fn build_rope_tables(&self, lmax: usize) -> std::result::Result<(Vec<u8>, Vec<u8>), crate::threads::Parked> {
         self.base.build_rope_tables(lmax)
     }
 }
@@ -699,9 +699,9 @@ mod tests {
         assert!(p.pack_weight("L0_bogus").is_err());
         assert!(p.pack_weight("bogus").is_err());
         // RoPE tables are the shared packer's
-        let (c, sn) = p.build_rope_tables(4);
+        let (c, sn) = p.build_rope_tables(4).unwrap();
         assert_eq!((c.len(), sn.len()), (128 * 4 * 4, 128 * 4 * 4));
-        assert_eq!((c.clone(), sn.clone()), p.base.build_rope_tables(4));
+        assert_eq!((c.clone(), sn.clone()), p.base.build_rope_tables(4).unwrap());
         syn.cleanup();
     }
 

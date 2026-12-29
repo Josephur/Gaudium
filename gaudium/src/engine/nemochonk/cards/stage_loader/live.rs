@@ -209,11 +209,8 @@ pub fn serve_load_worker(args: &[String]) -> Result<(), String> {
         let buf = match session.alloc_hbm_aligned(arena.total_hbm_bytes, 4096) {
             Ok(b) => b,
             Err(e) => {
-                let _ = session.close();
-                return Err(format!(
-                    "stage {rank} [{pci}] alloc_hbm_aligned ({} B): {e}",
-                    arena.total_hbm_bytes
-                ));
+                let why = format!("stage {rank} [{pci}] alloc_hbm_aligned ({} B): {e}", arena.total_hbm_bytes);
+                return Err(direct_owner::load_failed(why, session.close()));
             }
         };
         let load = || -> Result<_, String> {
@@ -227,8 +224,7 @@ pub fn serve_load_worker(args: &[String]) -> Result<(), String> {
         let report = match load() {
             Ok(r) => r,
             Err(e) => {
-                let _ = session.close();
-                return Err(e);
+                return Err(direct_owner::load_failed(e, session.close()));
             }
         };
         let hbm_addr = buf.address();

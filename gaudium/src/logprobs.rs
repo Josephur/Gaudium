@@ -57,6 +57,8 @@ pub struct LogprobTap {
     pub queue: Arc<Mutex<VecDeque<TokenLogprob>>>,
     /// Where the raw rows go beside their readout (`--score-rows`).
     pub rows: Option<RowFile>,
+    /// Where the row of the request's first token goes (`--tap-capture-tensors prompt_logits`).
+    pub first: Option<crate::prompt_capture::FirstRow>,
 }
 
 /// The raw logits rows of forced positions, one after another, little-endian BF16. The rows a request
@@ -134,8 +136,17 @@ pub struct StagedRows {
 
 impl StagedRows {
     pub fn beside(destination: &Path) -> std::io::Result<Self> {
+        Self::beside_with(destination, |from, to| std::fs::hard_link(from, to))
+    }
+
+    // TODO(rusty-bends-overhaul): staging refuses folders without hard links before any card run
+    // and removes its temporary file if the link check fails.
+    fn beside_with(
+        destination: &Path,
+        mut link: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
+        let staged = loop {
             let index = NEXT.fetch_add(1, Ordering::Relaxed);
             let name = format!(".gaudium-score-{}-{index}.tmp", std::process::id());
             if destination.file_name().is_some_and(|file| file == name.as_str()) {
@@ -143,7 +154,27 @@ impl StagedRows {
             }
             let path = destination.with_file_name(name);
             match RowFile::create(&path) {
-                Ok(rows) => return Ok(Self { path, rows }),
+                Ok(rows) => break Self { path, rows },
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        // Publication uses hard_link after the engine closes; verify hard links before card time.
+        // Dropping `staged` on error removes the temporary file.
+        loop {
+            let index = NEXT.fetch_add(1, Ordering::Relaxed);
+            let probe_name = format!(".gaudium-score-{}-{index}.link", std::process::id());
+            if destination
+                .file_name()
+                .is_some_and(|file| file == probe_name.as_str())
+            {
+                continue;
+            }
+            let probe = destination.with_file_name(probe_name);
+            match crate::own_files::check_hard_links_with(&staged.path, &probe, |from, to| {
+                link(from, to)
+            }) {
+                Ok(()) => return Ok(staged),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
@@ -180,6 +211,7 @@ impl LogprobTap {
             top,
             queue: Arc::new(Mutex::new(VecDeque::new())),
             rows: None,
+            first: None,
         }
     }
 
@@ -189,6 +221,9 @@ impl LogprobTap {
         if let Some(f) = &self.rows {
             f.write(row.iter().copied());
         }
+        if let Some(first) = &self.first {
+            first.write(row.iter().copied());
+        }
         row_logprobs_u16(row, dev, token, self.top)
     }
 
@@ -197,6 +232,9 @@ impl LogprobTap {
     pub fn read_row_f32(&self, row: &[f32], dev: &DevSampleParams, token: i32) -> TokenLogprob {
         if let Some(f) = &self.rows {
             f.write(row.iter().map(|&v| f32_to_bf16_rne(v)));
+        }
+        if let Some(first) = &self.first {
+            first.write(row.iter().map(|&v| f32_to_bf16_rne(v)));
         }
         row_logprobs_f32(row, dev, token, self.top)
     }
@@ -848,5 +886,45 @@ mod tests {
         let want_bytes: Vec<u8> = row[..5].iter().flat_map(|&v| f32_to_bf16_rne(v).to_le_bytes()).collect();
         assert_eq!(std::fs::read(&path).unwrap(), want_bytes);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn staged_rows_refuses_folder_without_hard_links_and_cleans_temp_file() {
+        let dir = std::env::temp_dir().join(format!("gaudium-staged-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("scores.bin");
+
+        let err = match StagedRows::beside_with(&dest, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "hard links unsupported",
+            ))
+        }) {
+            Ok(_) => panic!("expected hard-link probe failure"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains(&dir.display().to_string()), "{err}");
+        assert!(err.to_string().contains("hard links"), "{err}");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "failed staging must remove temporary file"
+        );
+        assert!(!dest.exists());
+
+        // Normal staging probes hard links cleanly and publishes only the destination file.
+        let staged = StagedRows::beside(&dest).unwrap();
+        staged.rows.begin(1);
+        staged.rows.write([0x3f80u16, 0x4000u16].into_iter());
+        assert_eq!(staged.rows.finish(1), Ok(1));
+        staged.publish(&dest).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, vec!["scores.bin".to_string()]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
