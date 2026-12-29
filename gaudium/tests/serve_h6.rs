@@ -1,0 +1,223 @@
+//! A server checks the files and the queue options of its Direct families before anything takes
+//! effect: no global option, no calibration in a child process, no file. Nothing here opens a device.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Bytes of the real table, which is not distributed.
+const H6_BYTES: usize = 819_200;
+/// What `first_scales` writes before it starts the calibration's process.
+const CALIBRATES: &str = "measuring its activation scales";
+
+struct Root(PathBuf);
+
+impl Root {
+    fn new(label: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("gaudium-serve-h6-{label}-{}", std::process::id()));
+        for dir in ["q3", "q4", "kernels", "directory"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let root = Self(root);
+        root.write(
+            "q3/config.json",
+            br#"{
+            "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3",
+            "hidden_size": 4096, "intermediate_size": 12288, "vocab_size": 151936,
+            "num_hidden_layers": 36, "num_attention_heads": 32, "num_key_value_heads": 8,
+            "head_dim": 128, "max_position_embeddings": 32768
+        }"#,
+        );
+        root.write("q4/config.json", include_bytes!("data/qwen4-moe.json"));
+        for model in ["q3", "q4"] {
+            root.write(&format!("{model}/tokenizer.json"), gaudium::tokenizer::test_tokenizer_json(&[]).as_bytes());
+        }
+        root.write("empty", b"");
+        root.write("short", b"h6");
+        root.write("altered", &vec![0; H6_BYTES]);
+        root.write("long", &vec![0; H6_BYTES + 1]);
+        root
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) {
+        std::fs::write(self.0.join(name), bytes).unwrap();
+    }
+
+    fn at(&self, name: &str) -> String {
+        self.0.join(name).to_str().unwrap().into()
+    }
+
+    /// Everything below the folder, to see that a refused start left nothing.
+    fn files(&self) -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                }
+                out.push(path);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.0, &mut out);
+        out.sort();
+        out
+    }
+
+    /// The error of a server that has two FP8 aliases of one checkpoint, which has no table of
+    /// scales yet, and `--check-placement` with a new folder.
+    fn refused(&self, form: &str, args: &[&str], env: Option<&str>) -> String {
+        let (a, b) = (format!("a={}", self.at("q3")), format!("b={}", self.at("q3")));
+        let (placement, kernels) = (self.at("placement"), self.at("kernels"));
+        self.fails(
+            &[
+                &["--no-comm-layer", "--check-placement", &placement, form, "--model", &a, "--model", &b, "--kernels", &kernels, "--precision", "a=fp8", "--precision", "b=fp8"],
+                args,
+            ]
+            .concat(),
+            env,
+        )
+    }
+
+    fn fails(&self, args: &[&str], env: Option<&str>) -> String {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+        for name in [
+            "GAUDIUM_MODEL", "GAUDIUM_MODEL_REGISTRY", "GAUDIUM_KERNELS", "GAUDIUM_H6", "GAUDIUM_FP8_ACT",
+            "GAUDIUM_FP8_CACHE", "GAUDI_CARDLOCK_DIR", "GAUDI_CARD_OWNER", "GAUDIUM_QUEUE_CONFIG", "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT",
+        ] {
+            command.env_remove(name);
+        }
+        if let Some(h6) = env {
+            command.env("GAUDIUM_H6", h6);
+        }
+        command.env("GAUDIUM_CARD_LAUNCH", "true {pci}");
+        let out = command.args(args).current_dir(&self.0).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(!stderr.contains(CALIBRATES), "{args:?} started a calibration: {stderr}");
+        stderr
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn an_h6_file_no_owner_could_load_ends_both_forms_before_any_setup() {
+    let root = Root::new("unsuitable");
+    let before = root.files();
+    for (name, why) in [
+        ("missing", "is not a file"),
+        ("directory", "is not a file"),
+        ("empty", "is not the coefficient table"),
+        ("short", "is not the coefficient table"),
+        ("altered", "is not the coefficient table"),
+        ("long", "is not the coefficient table"),
+    ] {
+        let file = root.at(name);
+        let mut said = Vec::new();
+        for form in ["serve", "--serve"] {
+            for (args, env) in [
+                (&["--h6", &file][..], None),
+                (&[], Some(file.as_str())),
+                (&["--q3-direct", &file, "--q3-direct-model", "a"], None),
+            ] {
+                let stderr = root.refused(form, args, env);
+                assert!(
+                    stderr.contains(&format!("SERVE FAIL: --q3-direct-model needs an H6 file: {file}")) && stderr.contains(why),
+                    "{form} {args:?}: {stderr}"
+                );
+                assert_eq!(root.files(), before, "{form} {args:?} left something");
+                said.push(stderr);
+            }
+        }
+        assert!(said.windows(2).all(|two| two[0] == two[1]), "{said:?}");
+    }
+}
+
+#[test]
+fn the_file_checked_is_the_one_the_start_resolved() {
+    let root = Root::new("precedence");
+    let [family, flag, env] = ["family", "flag", "env"].map(|name| root.at(name));
+    let q3 = ["--q3-direct", &family, "--q3-direct-model", "a"];
+    for form in ["serve", "--serve"] {
+        for (args, checked) in [
+            (&[][..], &env),
+            (&["--h6", &flag], &flag),
+            (&[&["--h6", &flag][..], &q3].concat(), &family),
+            (&q3, &family),
+        ] {
+            let stderr = root.refused(form, args, Some(&env));
+            assert!(stderr.contains(&format!("needs an H6 file: {checked} ")), "{form} {args:?}: {stderr}");
+        }
+        // each family is told by its own selector
+        let (a, b) = (format!("a={}", root.at("q3")), format!("b={}", root.at("q4")));
+        let start = [form, "--model", &a, "--model", &b, "--kernels", "absent", "--mock-engine"];
+        let stderr = root.fails(&[&start[..], &["--h6", &flag, "--q3-direct", &root.at("short"), "--q3-direct-model", "a"]].concat(), None);
+        assert!(stderr.contains(&format!("--q4-direct-model needs an H6 file: {flag} ")), "{stderr}");
+    }
+}
+
+#[test]
+fn kernels_that_are_not_there_end_both_forms_before_any_setup() {
+    let root = Root::new("kernels");
+    let before = root.files();
+    let (h6, missing) = (root.at("missing"), root.at("no-kernels"));
+    for form in ["serve", "--serve"] {
+        for kernels in [&missing, &h6, &root.at("short")] {
+            // (told beside the H6 file, whose real bytes no test has)
+            let model = format!("a={}", root.at("q3"));
+            let stderr = root.fails(
+                &["--check-placement", &root.at("placement"), form, "--model", &model, "--kernels", kernels, "--h6", &h6],
+                None,
+            );
+            assert!(stderr.contains("needs an H6 file") && stderr.contains(&format!("--kernels {kernels} is not a directory")), "{stderr}");
+            assert_eq!(root.files(), before, "{form}");
+        }
+        let stderr = root.fails(&["--check-placement", &root.at("placement"), form, "--model", "a=q3", "--h6", &h6], None);
+        assert!(stderr.contains("missing --kernels"), "{stderr}");
+        assert_eq!(root.files(), before, "{form}");
+    }
+}
+
+#[test]
+fn queue_parking_and_profile_options_that_do_not_fit_end_both_forms_before_any_setup() {
+    let root = Root::new("queue");
+    let before = root.files();
+    let (file, dir) = (root.at("short"), root.at("directory"));
+    let queue = ["--mock-engine", "--h6", &file, "--card-queue", "unused-tool", "--card-queue-dir"];
+    for form in ["serve", "--serve"] {
+        for (dir, args, why) in [
+            (dir.as_str(), &["--idle-park", "5"][..], "--idle-park and --card-queue do not go together"),
+            (&dir, &["--card-lease", "999"], "takes at most"),
+            ("relative", &[], "a named card owner and absolute queue directory"),
+            (&dir, &["--card-owner", ""], "a named card owner and absolute queue directory"),
+            (&dir, &["--cards", "01:00.0,02:00.0"], "model 'a': a model on several cards"),
+            (&dir, &["--cards", "b=01:00.0,02:00.0"], "model 'b': a model on several cards"),
+            (&dir, &["--profile-steps", "1-1"], "Direct routing cannot use profile windows"),
+        ] {
+            let stderr = root.refused(form, &[&queue[..], &[dir], args].concat(), None);
+            assert!(stderr.contains(why), "{form} {args:?}: {stderr}");
+            assert_eq!(root.files(), before, "{form} {args:?} left something");
+        }
+    }
+}
+
+#[test]
+fn a_start_in_order_still_applies_its_global_options() {
+    let root = Root::new("control");
+    // (the mock engine loads no coefficients, so any file will do, whatever the environment names)
+    let (file, missing) = (root.at("short"), root.at("missing"));
+    for form in ["serve", "--serve"] {
+        // one card may wait in the queue. Lanes with MTP are refused where the aliases are planned
+        let args = [
+            "--mock-engine", "--h6", &file, "--card-queue", "unused-tool", "--card-queue-dir", &root.at("directory"),
+            "--cards", "01:00.0", "--parallel", "2", "--draft-model", "a=mtp",
+        ];
+        let stderr = root.refused(form, &args, Some(&missing));
+        assert!(stderr.contains("Direct alias a"), "{form}: {stderr}");
+        std::fs::remove_dir(root.at("placement")).expect("the global option took effect");
+    }
+}

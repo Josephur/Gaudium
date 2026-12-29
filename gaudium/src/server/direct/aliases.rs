@@ -1623,6 +1623,40 @@ pub(in crate::server) fn routes_of(
     Ok(routes)
 }
 
+/// What a routed server refuses of its card queue and profile options without reading a file.
+/// The CLI asks before its global options take effect. `cards`: those of an alias without its own.
+// TODO(rusty-bends-overhaul): a queue, which grants one card, never holds an alias that loads on several.
+pub fn check_routed_options(
+    ids: PerFamily<&[String]>,
+    per_model: &[(String, crate::server::ModelRunOptions)],
+    cards: Option<&str>,
+    queue: Option<&CardQueueConfig>,
+    profile: &[crate::synapse::profiler::ProfileWindow],
+) -> Result<(), String> {
+    if queue.is_some_and(|g| g.owner.is_empty() || !g.dir.is_absolute()) {
+        return Err("Direct routing requires a named card owner and absolute queue directory".into());
+    }
+    if !profile.is_empty() {
+        return Err("Direct routing cannot use profile windows".into());
+    }
+    #[cfg(target_os = "linux")]
+    if queue.is_some() {
+        // (the stages of NemoChonk are one engine, whose cards its own plan decides)
+        let whole = FAMILIES.iter().zip(ids).filter(|(target, _)| target.family != ModelFamily::NemoChonk);
+        for id in whole.flat_map(|(_, ids)| ids) {
+            let own = per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.cards.as_deref());
+            let Some(list) = own.or(cards) else { continue };
+            // (a list that does not parse, or has no launcher, is refused where it is used)
+            if crate::engine::multi_card::seat::served(Some(list)).is_ok_and(|n| n > 1) {
+                return Err(format!("model '{id}': {ONE_QUEUE}"));
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (ids, per_model, cards);
+    Ok(())
+}
+
 pub fn run_routed_server(
     mut cfg: ServerConfig,
     owners: PerFamily<Option<DirectAliases<'_>>>,
@@ -1651,18 +1685,8 @@ pub fn run_routed_server(
     let managed = super::super::registry::managed();
     super::super::fusion::settle(&mut cfg, managed)?;
     prepare(&mut cfg, owners.each_ref().map(Option::as_ref))?;
-    if cfg
-        .card_queue
-        .as_ref()
-        .is_some_and(|g| g.owner.is_empty() || !g.dir.is_absolute())
-    {
-        return Err(
-            "Direct routing requires a named card owner and absolute queue directory".into(),
-        );
-    }
-    if !cfg.profile.is_empty() {
-        return Err("Direct routing cannot use profile windows".into());
-    }
+    let ids = owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids));
+    check_routed_options(ids, &cfg.per_model, None, cfg.card_queue.as_ref(), &cfg.profile)?;
     let options = crate::nic::options::get();
     let captures = owners.iter().zip(FAMILIES).all(|(owner, target)| {
         owner.is_none() || target.family == ModelFamily::NemoChonk

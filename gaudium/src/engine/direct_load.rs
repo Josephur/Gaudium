@@ -110,6 +110,14 @@ pub(crate) fn load_h6(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Refuses a file whose bytes are not the tables [`load_h6`] takes. Reads no more than their size.
+/// The caller made sure that `path` is a file: opening a pipe would wait for its writer.
+pub fn check_h6(path: &Path) -> std::result::Result<(), String> {
+    super::direct_worker::coefficients(path)
+        .map(drop)
+        .map_err(|e| format!("not the coefficient table this build runs ({e})"))
+}
+
 /// SRAM bytes [`zero_spans`] uses for its zero tile.
 pub(crate) const ZERO_TILE: u64 = 8 << 20;
 

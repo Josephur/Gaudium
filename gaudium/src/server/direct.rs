@@ -42,6 +42,8 @@ fn probes_of(direct: bool, taps: bool) -> Result<(), &'static str> {
     }
 }
 
+pub use aliases::check_routed_options;
+
 pub(super) enum Comparison {
     Aliases(aliases::Routes),
     Direct(Direct),

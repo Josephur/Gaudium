@@ -65,6 +65,7 @@ use crate::vision::VisionSpec;
 mod a2ui;
 mod callback_clock;
 mod card_queue;
+pub use direct::check_routed_options;
 pub use card_queue::{CardLane, CardQueueConfig, Control as CardControl};
 mod anthropic;
 pub mod batches;

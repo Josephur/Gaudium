@@ -399,8 +399,8 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
     // well-formed settings are read as before
     assert_refused(&["--generate", "--sampling", "0.7:40:0.9:0.05:7:1:0", "--invalid-test-argument"], "unknown argument");
     assert_refused(&["--serve", "--stop-limit", "320", "--stop-limit", "5", "--invalid-test-argument"], "unknown --serve flag");
-    // and a whole line of DFusion's options that is in order passes: the global option takes
-    // effect once preflight succeeds, and the run ends at what it lacks next
+    // and a whole line of DFusion's options that is in order passes, and the run ends at what it
+    // lacks next. For `--serve` that is still preflight, so its global option has no effect
     let whole = ["--dfusion-file", "absent", "--dfusion-max-rank", "64", "--dfusion-rank", "48", "--dfusion-sensor", "mW:absent", "--dfusion-power", "30W"];
     // without `--kernels`, `--serve` fails preflight before global setup creates placement state
     let no_kernels = [&["--check-placement", path, "--serve"][..], &whole[..]].concat();
@@ -408,16 +408,18 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
     assert!(!dir.exists(), "{no_kernels:?} created {path}");
     let df_model = Checkpoint::qwen3("dfusion-whole");
     let df_alias = format!("a={}", df_model.path());
-    for (mode, rest, by) in [
-        ("--generate", &["--prompt-file", "absent"][..], "GENERATE FAIL: read --prompt-file absent"),
-        ("--serve", &["--model", df_alias.as_str(), "--kernels", "absent", "--h6", "absent"][..], "--q3-direct-model needs an H6 file"),
+    for (mode, rest, by, begun) in [
+        ("--generate", &["--prompt-file", "absent"][..], "GENERATE FAIL: read --prompt-file absent", true),
+        ("--serve", &["--model", df_alias.as_str(), "--kernels", "absent", "--h6", "absent"][..], "--q3-direct-model needs an H6 file", false),
     ] {
         let args = [&["--check-placement", path, mode][..], &whole[..], rest].concat();
         let result = output(&args);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success() && stderr.contains(by), "{args:?}: {:?} {stderr}", result.status);
-        assert!(!stderr.contains("DFusion") && dir.is_dir(), "{args:?}: {stderr}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!stderr.contains("DFusion") && dir.is_dir() == begun, "{args:?}: {stderr}");
+        if begun {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }
 
@@ -1290,47 +1292,16 @@ fn automatic_serving_admits_routed_weight_patches_and_keeps_standalone_guards() 
         }
     }
 
-    // 2. Routed `weight_patch::validate_server` actually validates automatic single-model aliases.
+    // 2. A missing H6 file ends the start before a patch is read. Past it, automatic single-model
+    //    aliases reach `weight_patch::validate_server` (the mock engine takes any file for H6).
+    //    `routed_weight_patches_are_checked_against_the_served_checkpoints` has what that refuses.
     for mode in ["serve", "--serve"] {
         assert_refused(
-            &[
-                "--weight-patch",
-                bad_tensor.to_str().unwrap(),
-                mode,
-                "--model",
-                &named_q3,
-                "--kernels",
-                "absent",
-                "--h6",
-                "absent",
-            ],
-            "the checkpoint has no tensor 'no_such.weight'",
+            &["--weight-patch", bad_tensor.to_str().unwrap(), mode, "--model", &named_q3, "--kernels", "absent", "--h6", "absent"],
+            "--q3-direct-model needs an H6 file",
         );
         assert_refused(
-            &[
-                "--allow-runtime-patch",
-                &format!("other={edit_s}"),
-                mode,
-                "--model",
-                &named_q3,
-                "--kernels",
-                "absent",
-                "--h6",
-                "absent",
-            ],
-            "weight patches: unknown model 'other'",
-        );
-        assert_refused(
-            &[
-                "--weight-patch",
-                edit_s,
-                mode,
-                "--model",
-                &named_q3,
-                "--mock-engine",
-                "--h6",
-                "absent",
-            ],
+            &["--weight-patch", edit_s, mode, "--model", &named_q3, "--mock-engine", "--h6", "Cargo.toml"],
             "weight patches require a real weight load",
         );
     }
@@ -1439,6 +1410,37 @@ fn automatic_serving_admits_routed_weight_patches_and_keeps_standalone_guards() 
         "Direct needs an H6 file",
     );
     assert!(!placement.exists(), "invalid serve option applied global setup");
+}
+
+/// Asked directly: a server reads its patches behind the H6 file, whose real bytes no test has.
+#[test]
+fn routed_weight_patches_are_checked_against_the_served_checkpoints() {
+    let q3 = Checkpoint::qwen3_bf16("patch-check-q3");
+    let g4 = Checkpoint::gemma4("patch-check-g4");
+    let patch = |name: &str, tensor: &str| {
+        let file = q3.0.join(name);
+        std::fs::write(&file, format!(
+            r#"{{"format":"gaudium-patch-1","name":"{name}","weights":[{{"tensor":"{tensor}","op":"scale","value":1.02}}]}}"#
+        )).unwrap();
+        file.to_str().unwrap().to_owned()
+    };
+    let (good, bad) = (patch("good", "norm.weight"), patch("bad", "no_such.weight"));
+    let mut options = gaudium::weight_patch::Options::default();
+    let mut args = ["gaudium", "--weight-patch", &bad, "--allow-runtime-patch", &format!("other={good}"), "--weight-patch", &format!("fine={good}")]
+        .map(String::from)
+        .to_vec();
+    while options.take_one(&mut args).unwrap() {}
+    options.install(Some("--serve")).unwrap();
+    let check = |served: &[(&str, &Checkpoint)]| {
+        let models: Vec<_> = served.iter().map(|(id, c)| gaudium::server::ModelSpecEntry { id: id.to_string(), dir: c.0.clone() }).collect();
+        let ids: Vec<_> = served.iter().map(|(id, _)| id.to_string()).collect();
+        gaudium::weight_patch::options().validate_server(&models, &ids, false, false)
+    };
+    assert!(check(&[("fine", &q3)]).unwrap_err().contains("weight patches: unknown model 'other'"));
+    for model in [&q3, &g4] {
+        let why = check(&[("fine", &q3), ("other", model)]).unwrap_err();
+        assert!(why.contains("other: ") && why.contains("the checkpoint has no tensor 'no_such.weight'"), "{why}");
+    }
 }
 
 #[test]
@@ -1692,35 +1694,15 @@ fn legacy_routed_selectors_and_legacy_serve_preflight_match_actual_routes() {
             }
         }
     }
-    // Routed validation runs on `serve --g4-direct` and `--serve --g4-direct`.
+    // Routed validation runs on `serve --g4-direct` and `--serve --g4-direct`, behind the H6 file.
     for mode in ["serve", "--serve"] {
         assert_refused(
-            &[
-                "--weight-patch",
-                bad_s,
-                mode,
-                "--g4-direct",
-                "absent",
-                "--model",
-                &named_g4,
-                "--kernels",
-                "absent",
-            ],
-            "the checkpoint has no tensor 'no_such.weight'",
+            &["--weight-patch", bad_s, mode, "--g4-direct", "absent", "--model", &named_g4, "--kernels", "absent"],
+            "--g4-direct-model needs an H6 file",
         );
         assert_refused(
-            &[
-                "--allow-runtime-patch",
-                &format!("other={edit_s}"),
-                mode,
-                "--g4-direct",
-                "absent",
-                "--model",
-                &named_g4,
-                "--kernels",
-                "absent",
-            ],
-            "weight patches: unknown model 'other'",
+            &["--weight-patch", edit_s, mode, "--g4-direct", "Cargo.toml", "--model", &named_g4, "--mock-engine"],
+            "weight patches require a real weight load",
         );
     }
 

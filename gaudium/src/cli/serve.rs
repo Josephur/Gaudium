@@ -1122,7 +1122,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
         }
     }
-    let [q3_h6, direct_h6, mg_h6, g4_h6, ik2_h6, nc_h6] = direct.h6;
+    let [q3_h6, direct_h6, mg_h6, g4_h6, ik2_h6, nc_h6] = direct.h6.clone();
     let [q3_models, direct_models, mg_models, g4_models, ik2_models, nc_models] = &direct.ids;
     // A routed server checks each selected Qwen4 alias itself.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1178,17 +1178,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
         }
     }
-    // TODO(rusty-bends-overhaul): both `serve` and `--serve` run `turn.begin()` only after
-    // option, H6, route, observatory and NIC profile validation succeed.
-    turn.begin()?;
-    if let Some(limit) = stop_limit {
-        gaudium::engine::direct_left::set_stop_limit(limit);
-    }
-    if !profile.is_empty() {
-        // as for --generate: the template before the device opens (the batched lane recipes
-        // compile in the process, the others load from the recipe cache)
-        gaudium::synapse::profiler::setup_env();
-    }
     let card_queue = card_queue_tool.map(|tool| gaudium::server::CardQueueConfig {
         dir: card_queue_dir.clone().unwrap_or_default(),
         owner: card_owner
@@ -1210,6 +1199,23 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         recheck_s: 15,
         tool,
     });
+    // TODO(rusty-bends-overhaul): both `serve` and `--serve` run `turn.begin()` only after
+    // option, queue, H6, kernels, route, observatory and NIC profile validation succeed.
+    if direct.ids.iter().any(|ids| !ids.is_empty()) {
+        gaudium::server::check_routed_options(
+            direct.ids.each_ref().map(Vec::as_slice), &per_model, server_cards.as_deref(), card_queue.as_ref(), &profile,
+        )?;
+    }
+    direct.check_files(&kernels_dir, mock_engine.is_some())?;
+    turn.begin()?;
+    if let Some(limit) = stop_limit {
+        gaudium::engine::direct_left::set_stop_limit(limit);
+    }
+    if !profile.is_empty() {
+        // as for --generate: the template before the device opens (the batched lane recipes
+        // compile in the process, the others load from the recipe cache)
+        gaudium::synapse::profiler::setup_env();
+    }
     let mut cfg = ServerConfig {
         dfusion,
         host,
