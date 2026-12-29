@@ -7,8 +7,7 @@
 //! [`group`] above).
 use crate::engine::direct_abi::{pin, Build, Pinned};
 use crate::model_spec::ModelSpec;
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
+use crate::graph::{DataType as SynDataType, GraphBuilder, TensorId};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::dag::CompactTrain,

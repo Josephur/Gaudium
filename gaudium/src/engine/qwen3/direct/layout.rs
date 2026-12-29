@@ -3,7 +3,7 @@
 use crate::engine::{direct_fp8, direct_pages::joint::{Attend, Numbers}, insight::direct::Blocks};
 use super::geometry::Geometry;
 use super::{Error, Result};
-use crate::synapse::graph::{GraphBuilder, TensorView};
+use crate::graph::{GraphBuilder, TensorView};
 use g2cf_exec::arena::{Span, CACHE_LINE};
 use std::collections::{BTreeMap, BTreeSet};
 

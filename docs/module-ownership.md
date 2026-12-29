@@ -11,3 +11,5 @@ The check takes module ownership from declarations. Literal `#[path]` and `cfg_a
 A facade cannot use a wildcard re-export to expose a different family's namespace. The check follows potential public glob matches conservatively when names overlap. Review unqualified names from private wildcard imports, external glob members and generated source separately. Diagnostics identify the file and line, importing module and target path.
 
 The exceptions in the test name the exact importing module and target and give a removal condition. When an edge disappears, remove its exception with it. The OpenRattle symbol check covers the declarations and their owners. The linked OpenRattle tests check ABI behavior.
+
+The neutral graph boundary check counts Wave helper definitions across the workspace Rust source roots. Each helper has one definition in `gaudium_base::graph`, which the Synapse wrapper reuses.
