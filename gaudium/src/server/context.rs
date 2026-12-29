@@ -114,7 +114,11 @@ pub(super) fn capacity_for(cfg: &ServerConfig, id: &str) -> Result<Option<u64>, 
             }
             Ok(Some(dram))
         }
-        None => crate::engine::direct_hbm::card_dram_for(crate::engine::direct_hbm::Placement::Default),
+        // TODO(rusty-bends-overhaul): live alias admission requires a readable capacity
+        // for the selected card, including the implicit default.
+        None => crate::engine::direct_hbm::card_dram_for(crate::engine::direct_hbm::Placement::Default)?
+            .map(Some)
+            .ok_or_else(|| "the default card's HBM size is unknown (no card found)".into()),
     }
 }
 

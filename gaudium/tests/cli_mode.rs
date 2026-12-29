@@ -2139,7 +2139,8 @@ fn registry_direct_observatory_checks_the_restored_stock_profile() {
     let active = std::fs::read_to_string(model.0.join("registry/active")).unwrap();
     let trial = active.replace("reg-q3", "trial-q3");
     for mode in ["serve", "--serve"] {
-        // A directory passes selection. The start then fails for its unreadable card and keeps the alias.
+        // Preserve the restored stock owner when its card is unreadable. The routed startup
+        // authentication check uses a readable-card fixture in server::http_tests::registry_tests.
         let err = refused_registry_start(&model, &["--observatory", mode, "--direct-nic", model.path()]);
         assert!(err.contains("the driver did not answer on") && !err.contains("skipped"), "{err}");
         model.write("registry/pending", trial.as_bytes());

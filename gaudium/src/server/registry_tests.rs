@@ -1483,6 +1483,56 @@ mod direct_binding {
         [Some(DirectAliases { ids, h6, profile: None }), None, None, None, None, None]
     }
 
+    #[test]
+    fn lazy_start_requires_readable_default_card() {
+        use crate::engine::direct_hbm::{TestFixture, with_test_probes};
+        use std::net::TcpListener;
+
+        let (root, _, _, _, h6, _, mut cfg) = direct_site("review-default-card");
+        let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        cfg.host = "127.0.0.1".into();
+        cfg.port = reservation.local_addr().unwrap().port();
+        cfg.lazy = true;
+        cfg.kernels_dir = root.0.clone();
+        let ids = ["first".into()];
+        let err = with_test_probes(TestFixture::from_cards(&[], Ok(None)), || {
+            crate::server::run_routed_server(cfg.clone(), q3_owner(&ids, h6.clone()), None, None)
+        })
+        .unwrap_err();
+        assert!(err.contains("first") && err.contains("HBM size is unknown"), "{err}");
+
+        let readable = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(crate::engine::direct_hbm::TEST_CARD_BYTES))],
+            Ok(Some("/dev/accel/accel_controlD0".into())),
+        );
+        let err = with_test_probes(readable, || {
+            crate::server::run_routed_server(cfg, q3_owner(&ids, h6), None, None)
+        })
+        .unwrap_err();
+        assert!(err.contains(&format!("bind {}:", reservation.local_addr().unwrap())), "{err}");
+    }
+
+    #[test]
+    fn readable_default_card_leaves_short_h6_authentication_enabled() {
+        use crate::engine::direct_hbm::{TestFixture, with_test_probes};
+
+        let (root, _, _, _, h6, _, mut cfg) = direct_site("short-h6");
+        cfg.lazy = true;
+        cfg.kernels_dir = root.0.clone();
+        let ids = ["first".into()];
+        let mut owners = q3_owner(&ids, h6);
+        owners[0].as_mut().unwrap().profile = Some(root.0.clone());
+        let readable = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(crate::engine::direct_hbm::TEST_CARD_BYTES))],
+            Ok(Some("/dev/accel/accel_controlD0".into())),
+        );
+        let err = with_test_probes(readable, || {
+            crate::server::run_routed_server(cfg, owners, None, None)
+        })
+        .unwrap_err();
+        assert!(err.contains("invalid Direct H6 extent"), "{err}");
+    }
+
     /// A newly chosen DFusion file that its model cannot take ends the trial, also where the kept model has a saved
     /// context, which defers its admission, and another model could be served alone. Nothing of the trial stays.
     #[test]
