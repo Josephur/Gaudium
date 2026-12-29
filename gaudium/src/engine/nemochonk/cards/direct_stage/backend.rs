@@ -9,6 +9,33 @@ use crate::engine::multi_card::worker::{PrefixPart, PrefixData};
 use super::*;
 use crate::engine::multi_card::worker::WorkerCmd;
 
+/// The parts of the caller's HBM arena that belong to this rank.
+fn stage_hbm_report(
+    arena: &StageArenaPlan, vision: u64, transport: u64, readers: u64,
+) -> Result<crate::engine::mem_report::MemReport, String> {
+    use crate::engine::mem_report::MemReport;
+    use crate::verified::HbmCat;
+
+    let mut report = MemReport::new();
+    let summary = arena.lane_state.summary;
+    let kv = u64::from(summary.lanes)
+        * (summary.trunk_kv_bytes_per_lane + summary.trunk_indexer_bytes_per_lane + summary.mtp_bytes_per_lane);
+    let state = arena.state_bytes.checked_sub(kv).ok_or("stage cache exceeds its lane state")?;
+    let step_scratch = arena.step_mem.as_ref().map_or(0, |m| m.scratch.bytes);
+    let step_borders = arena.step_mem.as_ref().map_or(0, |m| m.border_rx.bytes + m.border_tx.bytes);
+
+    report.add(HbmCat::CatWeights, "target-weights", "embeddings, trunk, head and drafter", arena.weight_bytes);
+    report.add(HbmCat::CatKv, "kv-target", "attention, indexer and drafter caches", kv);
+    report.add(HbmCat::CatCheckpoints, "gdp-state", "recurrent and causal convolution state", state);
+    report.add(HbmCat::CatScratch, "prefill-scratch", "prompt tile workspace", arena.scratch_bytes);
+    report.add(HbmCat::CatScratch, "decode-scratch", "writing step workspace", step_scratch);
+    report.add(HbmCat::CatOther, "transport", "arena borders", arena.border_bytes + step_borders);
+    report.add(HbmCat::CatOther, "transport", "separate border banks", transport);
+    report.add(HbmCat::CatOther, "vision", "tower and workspace", vision);
+    report.add(HbmCat::CatOther, "direct-insight", "reader workspace", readers);
+    Ok(report)
+}
+
 impl CardStageBackend for DirectStageBackend {
     #[cfg(feature = "rapid-stage")]
     fn rapid(&mut self, operation: &str) -> Result<(String, Vec<f32>), String> {

@@ -83,6 +83,28 @@ pub(crate) fn stock_report(mut report: MemReport, arena: u64) -> Result<(MemRepo
     Ok((report, total))
 }
 
+/// Completes the itemised report with the open session's arenas and SDK-owned storage.
+/// TODO(rusty-bends-overhaul): this reports each backing allocation once, including unused space
+/// reserved by the caller, and excludes the SDK's contiguity allowance, which is never allocated.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn report_open(
+    mut report: MemReport,
+    config: DagConfig,
+    profile: DagProfile,
+    data: u64,
+    commands: u64,
+) -> Result<MemReport, String> {
+    let reservation = reserved(config, profile)?;
+    if (data, commands) != (reservation.data, reservation.commands) {
+        return Err("live HBM data and command capacities differ from the SDK reservation".into());
+    }
+    let headroom = data.checked_sub(report.total_bytes()).ok_or("live layout exceeds its data arena")?;
+    report.add(HbmCat::CatOther, "session", "data reserve and alignment", headroom);
+    report.add(HbmCat::CatOther, "session", "H6 and private tables", reservation.coefficients + reservation.compact);
+    report.add(HbmCat::CatOther, "session", "commands and setup pages", commands + reservation.setup);
+    Ok(report)
+}
+
 /// `report` of `total` bytes with `more` for commands ([`MORE_COMMANDS`]).
 pub(crate) fn with_more_commands((mut report, total): (MemReport, u64), more: u64) -> (MemReport, u64) {
     if more > 0 {
@@ -97,6 +119,23 @@ mod tests {
     use g2cf_exec::{runtime::dag::CommandFootprint, tpc::H6_BYTES};
 
     const ARENA: u64 = 51 << 30;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn live_reports_keep_the_whole_sdk_reservation() {
+        let nano_data = 65_701_056_512;
+        for (profile, data, expected) in [
+            (DagProfile::Stock, ARENA, ARENA + 134_217_728 + H6_BYTES),
+            (DagProfile::CompactWide, nano_data, 65_939_902_464),
+        ] {
+            let config = DagConfig { hbm_bytes: data, shared_bytes: profile.limits().commands };
+            let mut report = MemReport::new();
+            report.add(HbmCat::CatWeights, "target-weights", "trunk", data / 2);
+            let reported = report_open(report, config, profile, data, config.shared_bytes).unwrap();
+            assert_eq!(reported.total_bytes(), expected);
+            assert!(report_open(MemReport::new(), config, profile, data, config.shared_bytes - 4096).is_err());
+        }
+    }
 
     /// The numbers as they were written out by hand in five places before this module.
     #[test]
