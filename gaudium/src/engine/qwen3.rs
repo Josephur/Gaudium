@@ -115,18 +115,14 @@ pub(crate) fn q3_tile_keys(
     max_chunks: u64,
     pad: bool,
 ) -> std::collections::BTreeSet<(u64, u64)> {
-    crate::engine::prefill_shapes::every_prompt(
-        max_ctx,
-        crate::engine::prefill_shapes::Starts::Zero { cap: tile },
-        |pos, left| {
-            let (rows, t, nch) = q3_tile_at(pos, left, tile, max_ctx, max_chunks, pad);
-            (rows, (t, nch))
-        },
-    )
+    crate::engine::prefill_shapes::every_prompt(max_ctx, tile, |pos, left| {
+        let (rows, t, nch) = q3_tile_at(pos, left, tile, max_ctx, max_chunks, pad);
+        (rows, (t, nch))
+    })
 }
 
 /// The widths below the full tile whose recipes a load takes from the cache at its first chunk
-/// count (`--build-cache` compiles them): the narrower widths of `keys` with padding, every row
+/// count: the narrower widths of `keys` with padding, every row
 /// count 1 .. tile-1 without.
 pub(crate) fn q3_tail_widths(
     keys: &std::collections::BTreeSet<(u64, u64)>,
@@ -139,31 +135,6 @@ pub(crate) fn q3_tail_widths(
         w.into_iter().collect()
     } else {
         (1..tile).collect()
-    }
-}
-
-/// The attention recipes of narrower tiles at later chunk counts that `--build-cache` compiles:
-/// with padding every such key a prompt runs; without it the last chunk count of each width (the
-/// largest workspace one can need; the ones between are compiled on first use).
-// TODO(rusty-bends-overhaul): with pads, every (width, chunks) a prefill launches is the full
-// tile (built at every chunk count by `settle`), a tail width at chunk 1, or in this set.
-pub(crate) fn q3_later_attn_keys(
-    keys: &std::collections::BTreeSet<(u64, u64)>,
-    tile: u64,
-    max_chunks: u64,
-    pads: bool,
-    tails: &[u64],
-) -> Vec<(u64, u64)> {
-    if max_chunks <= 1 {
-        return Vec::new();
-    }
-    if pads {
-        keys.iter()
-            .copied()
-            .filter(|&(t, nch)| t < tile && nch > 1)
-            .collect()
-    } else {
-        tails.iter().map(|&t| (t, max_chunks)).collect()
     }
 }
 
@@ -397,7 +368,6 @@ pub(crate) fn open_weights(
 /// calibration load (of the FP8 weights' activation sites, or of the K/V caches) has one lane.
 /// (The drafters with batched speculative steps: DSpine, DFlash2 and an MTP chain, with the
 /// checkpoint or the replay form of the verify rows.)
-/// The load and the off-card cache build both ask here, so they plan for the same streams.
 pub(crate) fn served_lanes(cfg: &Qwen3Config, spec: &ModelSpec) -> u64 {
     let lane_drafter = crate::engine::lane_drafter(
         cfg.spec.as_ref().map(|sc| sc.method.lane_kind()),
@@ -430,8 +400,8 @@ pub(crate) const MOE_GATE_REGION: &str = "moe_gate_region";
 
 /// [moe] How a load keeps its routed experts under `--moe-cache-mb` (`engine/moe_pack.rs`): an
 /// empty plan when no cap is set or every expert fits under it. The plan depends on the flags
-/// and the model alone (not on the host's free memory), so the off-card cache build makes the
-/// same graphs; the host memory is admitted when the load maps the store.
+/// and the model alone (not on the host's free memory); the host memory is admitted
+/// when the load maps the store.
 fn moe_cache_plan(
     cfg: &Qwen3Config,
     spec: &ModelSpec,
@@ -477,10 +447,6 @@ fn moe_autoround_plan(
     crate::engine::moe_autoround::ArPlan::build(spec, budget, pass_rows, allow_hot)
 }
 
-// [moe hook] recipe pre-compilation without the card
-#[path = "qwen3_build_cache.rs"]
-mod build_cache_rt;
-pub use build_cache_rt::build_cache;
 // [step] device-trace windows of the decode loops
 #[path = "qwen3_halfprobe.rs"]
 mod halfprobe;
@@ -2120,20 +2086,6 @@ impl Qwen3Engine {
     /// Initializes the Gaudi 2 device, validates the model against the verified core, compiles/loads
     /// core recipes, plans & seals HBM arenas (`AllocGuard`), and uploads Safetensors weights.
     pub fn load(cfg: &Qwen3Config) -> Result<Self, String> {
-        Self::load_or_plan(cfg, false)?
-            .ok_or_else(|| "internal error: the load produced no engine".to_string())
-    }
-
-    /// Fills the recipe cache for `cfg` and prints its exact device memory plan WITHOUT opening
-    /// the card (graph compilation needs only an initialized SynapseAI): every recipe a load
-    /// compiles, plus the step and prefill recipes of every KV chunk count that a load only takes
-    /// from the cache. Safe to run while another process owns the card.
-    pub fn build_cache(cfg: &Qwen3Config) -> Result<(), String> {
-        Self::load_or_plan(cfg, true).map(|_| ())
-    }
-
-    /// `plan_only`: stop after the recipes and the memory plan (`Ok(None)`), no device.
-    fn load_or_plan(cfg: &Qwen3Config, plan_only: bool) -> Result<Option<Self>, String> {
         let t_start = Instant::now();
         let model_name = cfg
             .model_dir
@@ -2218,7 +2170,7 @@ impl Qwen3Engine {
         let mut required_elfs: Vec<&'static str> = required_elfs.to_vec();
         moe_cache.apply(&mut spec, &mut required_elfs);
         let moe_plan = moe_cache.slots;
-        if cfg.verbose || plan_only {
+        if cfg.verbose {
             if let Some(line) = moe_cache.describe(&spec) {
                 eprintln!("[gaudium] {line}");
             }
@@ -2232,7 +2184,7 @@ impl Qwen3Engine {
                     required_elfs.push(elf);
                 }
             }
-            if cfg.verbose || plan_only {
+            if cfg.verbose {
                 eprintln!("[gaudium] {}", ar.describe(&spec));
             }
             spec.autoround_plan = Some(ar);
@@ -2258,51 +2210,31 @@ impl Qwen3Engine {
             Arc::new(SynapseApi::load_default().map_err(|e| format!("load libSynapse.so: {e}"))?);
         let driver_version = api.driver_version().unwrap_or_else(|_| "unknown".into());
         let t_open = Instant::now();
-        // Declared before every recipe: recipes are dropped before the session / the device.
-        let _compile_session = if plan_only {
-            Some(
-                crate::synapse::device::CompileSession::open(Arc::clone(&api))
-                    .map_err(|e| format!("initialize SynapseAI (no device): {e}"))?,
-            )
-        } else {
-            None
-        };
-        let dev_opt = if plan_only {
-            None
-        } else {
-            Some(
-                HpuDevice::open_gaudi2_with_teardown(Arc::clone(&api), cfg.teardown_err.clone())
-                    .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
-            )
-        };
-        let live = LiveReporter::for_device(dev_opt.as_ref(), &cfg.model_dir);
-        let (free_hbm, total_hbm) = match &dev_opt {
-            Some(dev) => dev
-                .memory_info()
-                .map_err(|e| format!("query HBM info: {e}"))?,
-            None => (0, 0),
-        };
-        // step taps: what the NIC-core features and the capture ask of this load (a plan without
-        // a device plans the buffers as if the cores answered)
+        // Declared before every recipe: recipes are dropped before the device.
+        let dev = HpuDevice::open_gaudi2_with_teardown(Arc::clone(&api), cfg.teardown_err.clone())
+            .map_err(|e| format!("open Gaudi 2 device: {e}"))?;
+        let live = LiveReporter::for_device(Some(&dev), &cfg.model_dir);
+        let (free_hbm, total_hbm) = dev
+            .memory_info()
+            .map_err(|e| format!("query HBM info: {e}"))?;
+        // step taps: what the NIC-core features and the capture ask of this load
         let tap_model = ins_rt::tap_model(&spec, kv8::trunk_dtype(&spec));
         let tap_want = crate::engine::insight::want(
             &tap_model,
             max_ctx,
             n_lanes as u64,
-            dev_opt.as_ref().map_or(
-                crate::engine::insight::Cores::all(),
-                crate::engine::insight::Cores::of,
-            ),
+            crate::engine::insight::Cores::of(&dev),
             cfg.probes_file.as_deref(),
             cfg.steer_file.as_ref(),
         )?;
         // [step] device traces: the profiler's own device buffer is planned with the rest
-        let prof = match &dev_opt {
-            Some(dev) if !cfg.step.profile.is_empty() => Some(
+        let prof = if cfg.step.profile.is_empty() {
+            None
+        } else {
+            Some(
                 crate::synapse::profiler::Profiler::new(dev.device_id(), cfg.step.profile.clone())
                     .map_err(|e| format!("profiler: {e}"))?,
-            ),
-            _ => None,
+            )
         };
         let prof_bytes = match &prof {
             Some(p) => align_up(
@@ -2320,12 +2252,9 @@ impl Qwen3Engine {
             RecipeCache::at_dir(dir)
         } else {
             RecipeCache::from_env()
-        }.for_offcard_build(plan_only);
+        };
 
-        if cfg.verbose || plan_only {
-            if plan_only {
-                eprintln!("[gaudium] build-cache: SynapseAI initialized without a device; the card is not opened");
-            }
+        if cfg.verbose {
             eprintln!(
                 "[gaudium] device=Gaudi2 driver={} HBM={:.2}/{:.2} GiB family={:?} layers={} (attn={}, lin={}) max_ctx={} ({} chunks)",
                 driver_version,
@@ -2343,14 +2272,14 @@ impl Qwen3Engine {
         // 4. Build graph specs to calculate EXACT HBM layout up front
         let head_gb = build_head_t1_graph(&spec);
         // Eager plain decode-step chunks: decided by the verified core (`step_chunk_eager`),
-        // which guarantees chunk 1, `max_chunks` (exact HBM layout and max workspace), and all
-        // chunks when `plan_only` is set; intermediate chunks load lazily on first use.
+        // which guarantees chunk 1 and `max_chunks` (exact HBM layout and max workspace);
+        // intermediate chunks load lazily on first use.
         let chunk_counts = crate::core::chunks::recipe_chunk_counts(max_chunks);
         let step_eager: Vec<u64> = chunk_counts
             .iter()
             .copied()
             .filter(|&nch| {
-                crate::verified::step_chunk_eager(nch, max_chunks, plan_only, cfg.spec.is_none())
+                crate::verified::step_chunk_eager(nch, max_chunks, false, cfg.spec.is_none())
             })
             .collect();
         let step_gbs: Vec<(u64, GraphBuilder)> = step_eager
@@ -2414,12 +2343,8 @@ impl Qwen3Engine {
                     r.ws_size as f64 / (1024.0 * 1024.0)
                 );
             }
-            // The off-card pass also fills deferred chunks. Their workspaces do not
-            // enlarge the resident plan or the smaller-image validation limit.
-            if crate::verified::step_chunk_eager(nch, max_chunks, false, cfg.spec.is_none()) {
-                max_ws = max_ws.max(r.ws_size);
-                step_recipes.insert(nch, r);
-            }
+            max_ws = max_ws.max(r.ws_size);
+            step_recipes.insert(nch, r);
         }
 
         let mut attn_layer_recipes: HashMap<(u64, u64), CompiledRecipe> = HashMap::new();
@@ -2438,20 +2363,13 @@ impl Qwen3Engine {
         )?;
         max_ws = max_ws.max(moe_rx.max_ws());
         // Sampled recipe families (separate from the greedy ones above, which stay as they are).
-        // Decided by the same verified `step_chunk_eager` rule.
-        let samp_eager: Vec<u64> = chunk_counts
-            .iter()
-            .copied()
-            .filter(|&nch| {
-                crate::verified::step_chunk_eager(nch, max_chunks, false, cfg.spec.is_none())
-            })
-            .collect();
+        // At the same chunk counts as the greedy steps.
         let mut samp = samp_rt::SampRt::prepare(
             &spec,
             &kenv,
             &elf_hashes,
             max_ctx,
-            &samp_eager,
+            &step_eager,
             &api,
             &cache,
             &driver_version,
@@ -2459,15 +2377,6 @@ impl Qwen3Engine {
         )?;
         if let Some(s) = &samp {
             max_ws = max_ws.max(s.max_ws());
-            if plan_only {
-                // The resident load only needs the sizing recipes in memory. Compile the
-                // remaining sampled steps for disk and release each handle here.
-                for &nch in chunk_counts.iter().filter(|nch| !samp_eager.contains(nch)) {
-                    s.step_graph(&spec, max_ctx, nch)
-                        .compile(Arc::clone(&api), &cache, &driver_version)
-                        .map_err(|e| format!("compile sampled decode step (chunks={nch}): {e}"))?;
-                }
-            }
         }
         let mut specdec = match &cfg.spec {
             Some(sc) => Some(spec::SpecRuntime::prepare(
@@ -2499,9 +2408,8 @@ impl Qwen3Engine {
                 &api,
                 &cache,
                 &driver_version,
-                cfg.verbose || plan_only,
+                cfg.verbose,
                 samp.is_some(),
-                plan_only,
                 &step_opts,
                 n_lanes as u64,
             )?),
@@ -2510,13 +2418,6 @@ impl Qwen3Engine {
         if let Some(sd) = &specdec {
             bound_head.merge(sd.bound_head());
             max_ws = max_ws.max(sd.max_ws());
-            if plan_only {
-                for &nch in chunk_counts.iter().filter(|&&nch| sd.needs_draft_graph(nch)) {
-                    sd.draft_graph(&spec, nch).unwrap()
-                        .compile(Arc::clone(&api), &cache, &driver_version)
-                        .map_err(|e| format!("compile drafter first block C={nch}: {e}"))?;
-                }
-            }
         }
         // step taps: the verify steps' tapped tensors get their further buffers too
         if let (Some(sd), Some(w)) = (specdec.as_mut(), &tap_want) {
@@ -2582,8 +2483,7 @@ impl Qwen3Engine {
                 &api,
                 &cache,
                 &driver_version,
-                cfg.verbose || plan_only,
-                plan_only,
+                cfg.verbose,
                 !cfg.step.profile.is_empty(),
             )?;
             max_ws = max_ws.max(p.max_ws);
@@ -2601,7 +2501,7 @@ impl Qwen3Engine {
         bound_head.merge(lane_head.get());
         bound_head.check(&spec)?;
         let recipes_s = t_comp.elapsed().as_secs_f64();
-        if cfg.verbose || plan_only {
+        if cfg.verbose {
             eprintln!(
                 "[gaudium] core recipes ready in {:.2}s (max_ws={:.2} MiB)",
                 t_comp.elapsed().as_secs_f64(),
@@ -2609,24 +2509,6 @@ impl Qwen3Engine {
             );
         }
 
-        if let Some(v) = vision.as_mut() {
-            if plan_only && !cfg.vision_cache_sizes.is_empty() {
-                let t0 = Instant::now();
-                let (hit, compiled, ws) =
-                    v.compile_into_cache(&api, &cache, &driver_version, &cfg.vision_cache_sizes)?;
-                eprintln!(
-                    "[gaudium] vision tower recipes of {} further image sizes: {hit} from the cache, {compiled} compiled ({:.2}s); largest workspace {:.2} MiB",
-                    cfg.vision_cache_sizes.len(),
-                    t0.elapsed().as_secs_f64(),
-                    ws as f64 / (1024.0 * 1024.0)
-                );
-                if ws > max_ws {
-                    return Err(format!(
-                        "a vision tower recipe of a smaller image needs a workspace of {ws} bytes, more than the {max_ws} bytes planned from the largest image"
-                    ));
-                }
-            }
-        }
         let (vis_weights_bytes, vis_act_bytes) = vision.as_ref().map_or((0, 0), |v| {
             (v.hbm_weights_bytes(), v.hbm_act_bytes())
         });
@@ -2679,22 +2561,16 @@ impl Qwen3Engine {
             let spec_shared = fixed_plan.spec_shared;
             let fits = |scratch: u64, ws: u64| {
                 let ws = q3_align256(max_ws.max(ws).max(MIN_SHARED_WORKSPACE_BYTES));
-                match &dev_opt {
-                    Some(dev) => dev
-                        .check_plan_fits(
-                            other
-                                .saturating_add(q3_align256(crate::verified::ds_shared_scratch(
-                                    scratch,
-                                    spec_shared,
-                                )))
-                                .saturating_add(ws),
-                            headroom,
-                        )
-                        .is_ok(),
-                    // plan only (the card is not opened): the widest tile; a load that finds it
-                    // does not fit settles on a narrower one and compiles that width's recipes
-                    None => true,
-                }
+                dev.check_plan_fits(
+                    other
+                        .saturating_add(q3_align256(crate::verified::ds_shared_scratch(
+                            scratch,
+                            spec_shared,
+                        )))
+                        .saturating_add(ws),
+                    headroom,
+                )
+                .is_ok()
             };
             pf.settle(
                 &spec,
@@ -2721,8 +2597,7 @@ impl Qwen3Engine {
         // the context's end), at every chunk count (`q3_tile_keys`); without it, every row count
         // 1 .. tile-1. Those of the first KV chunk (every prompt below one chunk, i.e. most chat
         // requests) are taken from the recipe cache here, on several threads, so a new prompt
-        // length does not load or compile them inside a request. `build_cache` compiles every
-        // tile key a prompt runs (padded), or the first and the last chunk count (unpadded).
+        // length does not load them inside a request. The others compile on first use.
         let pf_pads = q3_tile_pads(cfg.fp8_calibrate || cfg.kv_calibrate);
         let tile_keys = q3_tile_keys(max_ctx, prefill_tile, max_chunks, pf_pads);
         if prefill_tile > 1 {
@@ -2748,24 +2623,11 @@ impl Qwen3Engine {
                 &driver_version,
                 |i| describe(&pf, i),
             );
-            let (mut hits, mut built, mut tail_ws) = (0u64, 0u64, 0u64);
+            let (mut hits, mut tail_ws) = (0u64, 0u64);
             for (i, slot) in loaded.iter_mut().enumerate() {
                 let t = tails[i % n];
-                let r = match std::mem::replace(slot, Ok(None)) {
-                    Ok(Some(r)) => Some(r),
-                    _ if plan_only => Some(
-                        describe(&pf, i)
-                            .compile(Arc::clone(&api), &cache, &driver_version)
-                            .map_err(|e| format!("compile last-tile recipe T={t}: {e}"))?,
-                    ),
-                    _ => None,
-                };
-                let Some(r) = r else { continue };
-                if r.from_cache {
-                    hits += 1;
-                } else {
-                    built += 1;
-                }
+                let Ok(Some(r)) = std::mem::replace(slot, Ok(None)) else { continue };
+                hits += 1;
                 tail_ws = tail_ws.max(r.ws_size);
                 // a tile recipe's scratch tensors get their places in the planned region
                 match i / n {
@@ -2784,101 +2646,17 @@ impl Qwen3Engine {
                     }
                 }
             }
-            // later chunk counts of the last tiles: compiled by `build_cache` only (every key a
-            // padded prefill runs; the last chunk count of each width unpadded, to measure the
-            // largest workspace one can need)
-            let mut far_ws = 0u64;
-            let mut far = 0u64;
-            if plan_only {
-                let later = q3_later_attn_keys(&tile_keys, prefill_tile, max_chunks, pf_pads, &tails);
-                for (t, nch) in later {
-                    let r = pf
-                        .attn_graph(&spec, t, max_ctx, nch, &elf_hashes)
-                        .compile(Arc::clone(&api), &cache, &driver_version)
-                        .map_err(|e| format!("compile last-tile attn T={t} C={nch}: {e}"))?;
-                    far_ws = far_ws.max(r.ws_size);
-                    far += 1;
-                }
-            }
-            max_ws = max_ws.max(tail_ws).max(far_ws);
-            if cfg.verbose || plan_only {
+            max_ws = max_ws.max(tail_ws);
+            if cfg.verbose {
                 eprintln!(
-                    "[gaudium] last-tile recipes ({} widths{}, first chunk): {hits} from the cache, {built} compiled, {} left for first use ({:.2}s); largest workspace {:.2} MiB{}",
+                    "[gaudium] last-tile recipes ({} widths{}, first chunk): {hits} from the cache, {} left for first use ({:.2}s); largest workspace {:.2} MiB",
                     n,
                     if pf_pads { ", padded up the ladder" } else { "" },
-                    (kinds * n) as u64 - hits - built,
+                    (kinds * n) as u64 - hits,
                     t_tail.elapsed().as_secs_f64(),
                     tail_ws as f64 / (1024.0 * 1024.0),
-                    if far > 0 {
-                        format!(
-                            ", {far} at later chunk counts {:.2} MiB",
-                            far_ws as f64 / (1024.0 * 1024.0)
-                        )
-                    } else {
-                        String::new()
-                    }
                 );
             }
-            if plan_only {
-                // unpadded, the attention recipe of a last tile reads the chunks it ends in:
-                // those between the first and the last chunk count are left to their first use
-                let later = if pf_pads {
-                    0
-                } else {
-                    tile_keys
-                        .iter()
-                        .filter(|&&(t, nch)| t < prefill_tile && nch > 1 && nch < max_chunks)
-                        .count()
-                };
-                crate::engine::prefill_shapes::report(
-                    "qwen3",
-                    max_ctx,
-                    tile_keys.len() - later,
-                    &[(
-                        later,
-                        format!(
-                            "attention recipes of last tiles of 1..{prefill_tile} rows at 2..{} chunks (a calibration load's last tiles run unpadded)",
-                            max_chunks.saturating_sub(1),
-                        ),
-                    )],
-                );
-            }
-        }
-        // the drafter's context recipes of every tile a prompt runs (the MTP head's per width and
-        // chunk count; a block drafter's at a tile narrower than the full one)
-        if plan_only {
-            if let Some(sd) = specdec.as_ref() {
-                let image = cfg.vision_plan_patches() > 0;
-                let mut all = tile_keys.clone();
-                all.extend(
-                    crate::core::chunks::recipe_chunk_counts(max_chunks).into_iter().map(|c| (prefill_tile, c)),
-                );
-                let mut n_ctx = 0u64;
-                for &(t, nch) in &all {
-                    for gb in sd.prefill_ctx_graphs(&spec, prefill_tile, t, nch, image) {
-                        let name = gb.recipe_name().to_string();
-                        gb.compile(Arc::clone(&api), &cache, &driver_version)
-                            .map_err(|e| format!("compile {name}: {e}"))?;
-                        n_ctx += 1;
-                    }
-                }
-                if cfg.verbose && n_ctx > 0 {
-                    eprintln!("[gaudium] drafter context recipes of the prefill tiles: {n_ctx}");
-                }
-            }
-        }
-        // [moe hook] the routed-experts recipe of every padded last-tile width
-        if plan_only && pf_pads {
-            let widths: std::collections::BTreeSet<u64> = tile_keys.iter().map(|k| k.0).collect();
-            moe_rt::build_widths(
-                &spec,
-                prefill_tile,
-                &widths,
-                &api,
-                &cache,
-                &driver_version,
-                cfg.verbose,
-            )?;
         }
         let base_plan = fixed_plan.with_prefill_and_ws(raw_pf_scratch_bytes, max_ws, prof_bytes);
         let base_total = base_plan.base_total;
@@ -2905,7 +2683,7 @@ impl Qwen3Engine {
         };
         // [lanes] N lanes of the requested context fit, or the load is refused with the numbers
         // (the context of every lane is planned before anything that gives way to it)
-        if n_lanes > 1 && dev_opt.is_some() {
+        if n_lanes > 1 {
             use crate::core::hbm::usable_hbm_bytes;
             let usable = usable_hbm_bytes(total_hbm, total_hbm.saturating_sub(free_hbm), headroom);
             let shared = crate::verified::ln_plan_shared(base_total, n_lanes as u64, lane_bytes);
@@ -2944,36 +2722,32 @@ impl Qwen3Engine {
         }
         // prefix reuse: the same count of kept positions in every lane
         let lanes_u = n_lanes as u64;
-        let pfx_granted = match &dev_opt {
-            Some(_) => {
-                use crate::core::hbm::{grant_prefix_slots, usable_hbm_bytes};
-                let usable =
-                    usable_hbm_bytes(total_hbm, total_hbm.saturating_sub(free_hbm), headroom);
-                let all = crate::verified::ln_lane_pfx_ask(pfx_wanted, lanes_u);
-                let fit = grant_prefix_slots(all, pfx_slot_bytes, base_total, usable);
-                let granted = crate::core::lanes::prefix_per_lane(
-                    crate::verified::pc_grant_checked(fit, pfx_slot_bytes, base_total, usable),
-                    lanes_u,
+        let pfx_granted = {
+            use crate::core::hbm::{grant_prefix_slots, usable_hbm_bytes};
+            let usable =
+                usable_hbm_bytes(total_hbm, total_hbm.saturating_sub(free_hbm), headroom);
+            let all = crate::verified::ln_lane_pfx_ask(pfx_wanted, lanes_u);
+            let fit = grant_prefix_slots(all, pfx_slot_bytes, base_total, usable);
+            let granted = crate::core::lanes::prefix_per_lane(
+                crate::verified::pc_grant_checked(fit, pfx_slot_bytes, base_total, usable),
+                lanes_u,
+            );
+            if granted < pfx_wanted {
+                let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+                eprintln!(
+                    "[gaudium] prefix reuse: {granted} of {pfx_wanted} kept positions{} fit beside the context ({:.2} GiB each; the rest of the plan takes {:.2} of the {:.2} GiB the card has usable){}",
+                    if n_lanes > 1 { " per lane" } else { "" },
+                    gib(pfx_slot_bytes),
+                    gib(base_total),
+                    gib(usable),
+                    if granted == 0 {
+                        ": every request prefills its whole prompt"
+                    } else {
+                        ""
+                    }
                 );
-                if granted < pfx_wanted {
-                    let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
-                    eprintln!(
-                        "[gaudium] prefix reuse: {granted} of {pfx_wanted} kept positions{} fit beside the context ({:.2} GiB each; the rest of the plan takes {:.2} of the {:.2} GiB the card has usable){}",
-                        if n_lanes > 1 { " per lane" } else { "" },
-                        gib(pfx_slot_bytes),
-                        gib(base_total),
-                        gib(usable),
-                        if granted == 0 {
-                            ": every request prefills its whole prompt"
-                        } else {
-                            ""
-                        }
-                    );
-                }
-                granted
             }
-            // plan only (the card is not opened): what a load asks for
-            None => pfx_wanted,
+            granted
         };
         if let Some(why) = pfx_why_not.filter(|_| cfg.prefix_slots > 0) {
             eprintln!("[gaudium] prefix reuse: off ({why})");
@@ -3016,13 +2790,11 @@ impl Qwen3Engine {
                     lanes_u,
                     pfx_granted,
                     base_total.saturating_add(pfx_bytes_for_park),
-                    dev_opt.as_ref().map(|_| {
-                        crate::core::hbm::usable_hbm_bytes(
-                            total_hbm,
-                            total_hbm.saturating_sub(free_hbm),
-                            headroom,
-                        )
-                    }),
+                    Some(crate::core::hbm::usable_hbm_bytes(
+                        total_hbm,
+                        total_hbm.saturating_sub(free_hbm),
+                        headroom,
+                    )),
                 );
                 match planned {
                     Ok(p) => Some(p),
@@ -3034,11 +2806,9 @@ impl Qwen3Engine {
             }
         };
         let park_bytes = park_plan.as_ref().map_or(0, |p| p.bytes());
-        // A compile-only run has no measurement of available HBM. These optional copies
-        // follow the full device plan, including prefix reuse and parking.
-        let usable = dev_opt.as_ref().map_or(0, |_| {
-            crate::core::hbm::usable_hbm_bytes(total_hbm, total_hbm.saturating_sub(free_hbm), headroom)
-        });
+        // These optional copies follow the full device plan, including prefix reuse and parking.
+        let usable =
+            crate::core::hbm::usable_hbm_bytes(total_hbm, total_hbm.saturating_sub(free_hbm), headroom);
         let hbm_plan = base_plan.finalize(
             &spec,
             &pf,
@@ -3086,7 +2856,7 @@ impl Qwen3Engine {
             park_plan.as_ref(),
             vision.as_ref(),
             specdec.as_ref(),
-            plan_only,
+            false,
             &model_name,
             cfg.spec.as_ref().map(|sc| sc.method_name()),
         );
@@ -3094,7 +2864,7 @@ impl Qwen3Engine {
         // every planned byte is in the report exactly once, or the report is not used
         let mem_report_ok = mem_report.matches_plan(planned_total);
         // The whole plan, before the fit check, so a refused configuration shows where it went.
-        if cfg.verbose || plan_only {
+        if cfg.verbose {
             let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
             eprintln!(
                 "[gaudium] HBM plan: total {:.2} GiB = trunk weights {:.2} + trunk KV {:.2} ({}) + state rings {:.2} ({} slots) + prefix reuse {:.2} ({} kept positions{}) + trunk activations {:.2} + drafter weights {:.2} + drafter caches {:.2} + drafter/verify activations {:.2} + workspace {:.2}{}{}",
@@ -3125,41 +2895,20 @@ impl Qwen3Engine {
                     ),
                     None => String::new(),
                 },
-                if plan_only {
-                    format!(" (card not opened: free HBM unknown, headroom {:.2} GiB)", gib(headroom))
-                } else {
-                    format!(
-                        "; card free {:.2} of {:.2} GiB, headroom {:.2}",
-                        gib(free_hbm),
-                        gib(total_hbm),
-                        gib(headroom)
-                    )
-                }
+                format!(
+                    "; card free {:.2} of {:.2} GiB, headroom {:.2}",
+                    gib(free_hbm),
+                    gib(total_hbm),
+                    gib(headroom)
+                )
             );
             if mem_report_ok {
                 mem_report.log_plan();
             }
         }
-        let Some(mut dev) = dev_opt else {
-            if pf.opts.half_probe > 0 {
-                halfprobe::compile_only(
-                    &spec,
-                    prefill_tile,
-                    max_ctx,
-                    &pf.form,
-                    &elf_hashes,
-                    pf.elf_tile(),
-                    &api,
-                    &driver_version,
-                )?;
-            }
-            eprintln!(
-                "[gaudium] build-cache done in {:.1}s: recipes for max_ctx={} are in the cache; no engine loaded",
-                t_start.elapsed().as_secs_f64(),
-                max_ctx
-            );
-            return Ok(None);
-        };
+        // Bound again after the recipes: a load that fails from here on releases the device before
+        // it destroys recipes that may still run on it.
+        let mut dev = dev;
         dev.check_plan_fits(planned_total, headroom)
             .map_err(|e| format!("HBM plan check failed: {e}"))?;
 
@@ -4006,7 +3755,7 @@ impl Qwen3Engine {
             eng.park = park_tier::attach(&mut eng, pp, base, &pc)?;
         }
         crate::hostmem::trim_allocator_heap();
-        Ok(Some(eng))
+        Ok(eng)
     }
 
     /// Loads (or compiles into the recipe cache) the single-chunk prefill recipes of every
@@ -6702,48 +6451,27 @@ mod tests {
         }
     }
 
-    /// After `--build-cache` (the load's plan-only pass), a prompt of any length launches only
-    /// prefill recipes the pass compiled: every tile of every prompt of up to a few tiles and of
-    /// every prompt that ends near the context's end, on contexts that are and are not a whole
-    /// number of tiles. Each tile ends inside the context and takes the prompt's rows; the
-    /// narrower widths are a handful (not one per row count), and only padding makes that so.
+    /// Every tile of a prompt ends inside the context and takes the prompt's rows, for prompts of
+    /// up to a few tiles and ones that end near the context's end, on contexts that are and are
+    /// not a whole number of tiles. A load looks up each narrower width a prompt runs
+    /// (`q3_tail_widths`): a handful with padding, one per row count without it.
     #[test]
-    fn a_padded_prefill_launches_only_recipes_the_build_cache_prepared() {
-        use std::collections::BTreeSet;
+    fn a_load_looks_up_every_narrow_width_a_prompt_runs() {
         for (max_ctx, tile) in [(KV_CHUNK, 512u64), (3 * KV_CHUNK, 256), (2 * KV_CHUNK, 448), (KV_CHUNK, 64)] {
             let max_chunks = max_ctx / KV_CHUNK;
-            let keys = q3_tile_keys(max_ctx, tile, max_chunks, true);
-            let tails = q3_tail_widths(&keys, tile, true);
-            // `settle`: the full tile at every chunk count; the load: each tail at chunk 1; the
-            // plan-only pass: the tails' later chunk counts; the routed experts at each width
-            let mut attn: BTreeSet<(u64, u64)> =
-                crate::core::chunks::recipe_chunk_counts(max_chunks).into_iter().map(|c| (tile, c)).collect();
-            attn.extend(tails.iter().map(|&t| (t, 1)));
-            attn.extend(q3_later_attn_keys(&keys, tile, max_chunks, true, &tails));
-            let widths: BTreeSet<u64> = keys.iter().map(|k| k.0).collect();
-            let mut routed: BTreeSet<u64> = widths
-                .iter()
-                .map(|&w| crate::engine::moe::routed_prefill_rows(w, tile))
-                .collect();
-            routed.insert(crate::engine::moe::routed_prefill_rows(tile, tile));
+            let tails = q3_tail_widths(&q3_tile_keys(max_ctx, tile, max_chunks, true), tile, true);
             let lens = (1..=3 * tile + 9).chain(max_ctx - 2 * tile..=max_ctx);
             for len in lens {
                 let mut pos = 0u64;
                 while pos < len {
-                    let (rows, t, nch) = q3_tile_at(pos, len - pos, tile, max_ctx, max_chunks, true);
+                    let (rows, t, _) = q3_tile_at(pos, len - pos, tile, max_ctx, max_chunks, true);
                     assert!(rows >= 1 && rows <= t && pos + t <= max_ctx, "len {len} at {pos}: {rows} of {t}");
-                    assert!(attn.contains(&(t, nch)), "len {len} at {pos}: attention T={t} C={nch}");
-                    assert!(t == tile || tails.contains(&t), "len {len} at {pos}: embed / DeltaNet T={t}");
-                    assert!(
-                        routed.contains(&crate::engine::moe::routed_prefill_rows(t.max(rows), tile)),
-                        "len {len}: routed experts of T={t}"
-                    );
+                    assert!(t == tile || tails.contains(&t), "len {len} at {pos}: T={t}");
                     pos += rows;
                 }
                 assert_eq!(pos, len);
             }
             assert!(tails.len() as u64 <= 64 - tile.leading_zeros() as u64 + 2, "{tails:?}");
-            // unpadded, the load would take every row count and leave the middle chunk counts
             assert_eq!(q3_tail_widths(&q3_tile_keys(max_ctx, tile, max_chunks, false), tile, false).len() as u64, tile - 1);
         }
     }

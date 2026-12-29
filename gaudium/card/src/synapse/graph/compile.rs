@@ -146,22 +146,8 @@ impl GraphBuilder {
             return Ok(recipe);
         }
         let writer = if cache.is_enabled() {
-            let lock = if cache.requires_writes() {
-                cache.compile_lock_until(
-                    &fp,
-                    std::time::Instant::now() + std::time::Duration::from_secs(2),
-                    crate::signals::term_requested,
-                )
-            } else {
-                cache.try_compile_lock(&fp)
-            };
-            match lock {
+            match cache.try_compile_lock(&fp) {
                 Ok(lock) => lock,
-                Err(e) if cache.requires_writes() => {
-                    return Err(SynapseError::InvalidArg(format!(
-                        "recipe cache lock for {}: {e}", self.recipe_name
-                    )));
-                }
                 Err(e) => {
                     eprintln!("[gaudium] recipe cache lock for {}: {e}", self.recipe_name);
                     None
@@ -177,21 +163,10 @@ impl GraphBuilder {
                 return Ok(recipe);
             }
         }
-        if writer.is_none() && cache.requires_writes() {
-            let reason = if crate::signals::term_requested() {
-                "off-card build interrupted while waiting for a recipe writer"
-            } else {
-                "recipe cache writer still busy after two seconds; retry the off-card build"
-            };
-            return Err(SynapseError::InvalidArg(format!("{}: {reason}", self.recipe_name)));
-        }
         let recipe = self.compile_graph(api, fp)?;
         if let Some(writer) = writer {
             match self.save_recipe(cache, &writer, &recipe) {
                 Ok(()) => cache.mark_in_use(&self.recipe_name, &recipe.fingerprint),
-                Err(e) if cache.requires_writes() => {
-                    return Err(SynapseError::InvalidArg(format!("save recipe {}: {e}", self.recipe_name)));
-                }
                 Err(e) => eprintln!("[gaudium] save recipe {}: {e}", self.recipe_name),
             }
         }
