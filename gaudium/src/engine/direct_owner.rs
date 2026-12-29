@@ -755,6 +755,9 @@ pub(super) fn acquire(parent: Option<u32>) -> Result<(Exclusive, Lease), String>
     Ok(guard)
 }
 
+/// One borrow of the batch counters and the reporter owned by the worker or its session.
+pub(super) type LaneProgress<'a> = (&'a mut LaneViews, &'a LiveReporter);
+
 /// What each lane of a batch does, for the live report.
 pub(super) struct LaneViews {
     lanes: Vec<LaneView>,
@@ -893,6 +896,10 @@ impl Owner {
             lanes: LaneViews::new(lanes),
             _exclusive: exclusive,
         })
+    }
+
+    pub fn progress(&mut self) -> LaneProgress<'_> {
+        (&mut self.lanes, &self.live)
     }
 
     pub fn admit(&mut self, lane: usize, prompt: usize) {

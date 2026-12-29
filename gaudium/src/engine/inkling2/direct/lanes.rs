@@ -27,7 +27,7 @@ use crate::engine::direct_experts::pieces;
 use crate::engine::direct_files::Files;
 use crate::engine::direct_host::{self, Copies, HostSide};
 use crate::engine::direct_image::ImageLimits;
-use crate::engine::direct_lanes::{Ask, LaneEngine, LaneLoop, LaneStage, Refused, StagePairs, Stride, Verified};
+use crate::engine::direct_lanes::{Ask, LaneEngine, LaneLoop, LaneProgress, LaneStage, Refused, StagePairs, Stride, Verified};
 use crate::engine::direct_state::PromptState;
 use crate::engine::direct_steer::{self, LaneSteerState, SteerStart};
 use crate::engine::inkling2::IkDims;
@@ -41,7 +41,6 @@ use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 use g2cf_exec::arena::Span;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -503,20 +502,11 @@ impl LaneEngine for Engine {
         self.card.tell(event, self.planes);
     }
 
-    fn lane_admitted(&mut self, lane: usize, prompt_len: usize) {
-        self.card.owner.admit(lane, prompt_len);
-    }
-
-    fn lane_drafted(&mut self, drafts: usize) {
-        self.card.owner.drafted(drafts);
-    }
-
-    fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) {
-        self.card.owner.advanced(lane, pos, elapsed);
+    fn progress(&mut self) -> LaneProgress<'_> {
+        self.card.owner.progress()
     }
 
     fn lane_retired(&mut self, lane: usize) {
-        self.card.owner.retire(lane);
         let seat = &mut self.seats[lane];
         seat.drafts = None;
         let (read, wrote) = (std::mem::take(&mut seat.read), std::mem::take(&mut seat.wrote));
@@ -561,10 +551,6 @@ impl LaneEngine for Engine {
         } else {
             Ok(false)
         }
-    }
-
-    fn lanes_stepped(&mut self) {
-        self.card.owner.completed();
     }
 
     fn lanes_cleared(&mut self) {

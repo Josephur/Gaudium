@@ -43,6 +43,7 @@ mod teardown;
 #[cfg(test)]
 mod tests;
 pub(crate) use self::fairness::*;
+pub(super) use super::direct_owner::LaneProgress;
 pub(super) use self::{scheduling::*, staging::*, teardown::*};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -433,16 +434,28 @@ pub(super) trait LaneEngine {
     /// Lane `lane` is done with its request: nothing reads its rows any more.
     fn lane_ended(&mut self, lane: usize) {
         self.tell(LaneEvent::Ends { lane });
+        let (views, live) = self.progress();
+        views.retire(live, lane);
         self.lane_retired(lane);
     }
-    /// Progress reports (the live record of each lane).
-    fn lane_admitted(&mut self, lane: usize, prompt_len: usize);
-    fn lane_drafted(&mut self, drafts: usize);
-    fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration);
+    /// Borrow only for the report. The engine keeps its reporter and the state of the step.
+    fn progress(&mut self) -> LaneProgress<'_>;
+    fn lane_admitted(&mut self, lane: usize, prompt_len: usize) {
+        let (views, live) = self.progress();
+        views.admit(live, lane, prompt_len);
+    }
+    fn lane_drafted(&mut self, drafts: usize) {
+        self.progress().0.drafted(drafts);
+    }
+    fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) {
+        let (views, live) = self.progress();
+        views.advanced(live, lane, pos, elapsed);
+    }
     /// The time a prompt tile took, which was `measured` (a card of a test has its own clock).
     fn tile_time(&self, measured: Duration) -> Duration {
         measured
     }
+    /// Release model state after the readers and the live view have let go of this lane.
     fn lane_retired(&mut self, lane: usize);
     /// Device or state error recorded by a non-fallible hook (e.g. a failed steering dose reset
     /// in `lane_retired`). Checked immediately after retirement before any other lane submits
@@ -464,7 +477,13 @@ pub(super) trait LaneEngine {
         Ok(false)
     }
     /// The call is at its end: nothing the last step or tile left on the card is read any more.
-    fn lanes_stepped(&mut self);
+    fn lanes_stepped(&mut self) {
+        self.release_step();
+        let (views, live) = self.progress();
+        views.completed(live);
+    }
+    /// Before publishing a successful step, release only workspace the drafter no longer needs.
+    fn release_step(&mut self) {}
     fn lanes_cleared(&mut self);
     /// The lanes that since the last call got a row whose scores are not finite, in a step or a prompt tile
     /// and whoever asked for the row.
