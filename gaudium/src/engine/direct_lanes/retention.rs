@@ -9,6 +9,11 @@
 use super::LaneKeep;
 use g2cf_exec::arena::Span;
 
+#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+mod rattle;
+#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+use rattle::sized_in_rattle;
+
 pub(crate) struct Retention {
     /// Index of the first shelf's state, or the end if no shelves were requested.
     pub(crate) lane_places: usize,
@@ -55,16 +60,6 @@ fn sized_in_rust(keep: LaneKeep, lanes: u64, state_bytes: u64, chunk_rows: u64, 
     let shelf = caches.iter().try_fold(0u64, |all, &one| all.checked_add(one?));
     let packed = shelf.and_then(|shelf| shelf.checked_mul(keep.shelves)).and_then(|n| n.checked_add(state));
     Ok(Sized { lane_places: places - keep.shelves, places, caches, packed })
-}
-
-#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
-fn sized_in_rattle(keep: LaneKeep, lanes: u64, state_bytes: u64, chunk_rows: u64, chunk_bytes: &[u64]) -> Result<Sized, Refused> {
-    use gaudium_rattle::retention as rt;
-    match rt::plan(keep.slots, keep.shelves, keep.rows, lanes, state_bytes, chunk_rows, chunk_bytes) {
-        Ok(rt::Sized { lane_places, places, caches, packed }) => Ok(Sized { lane_places, places, caches, packed }),
-        Err(rt::Refused::NoRows) => Err(Refused::NoRows),
-        Err(rt::Refused::TooLarge) => Err(Refused::TooLarge),
-    }
 }
 
 #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
