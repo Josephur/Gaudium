@@ -540,9 +540,34 @@ fn restore_lines(
             Load::Formats(v) => models[i].2 = Some((v, !old(line))),
         }
     }
+    // When a trial removes an accepted `context` or `formats` line (such as resetting saved
+    // formats back to defaults), any refusal of that alias's resulting default load belongs to
+    // the trial rather than a stale accepted entry.
+    // TODO(rusty-bends-overhaul): a trial that removes an accepted format or context override
+    // fails and rolls back to `active` if the resulting load is refused, never dropping the alias.
+    let mut accepted_loads = std::collections::BTreeMap::<String, (bool, bool)>::new();
+    if trial {
+        for (id, load) in accepted.lines().filter_map(load_entry) {
+            let slot = accepted_loads.entry(id).or_default();
+            match load {
+                Load::Context(_) => slot.0 = true,
+                Load::Formats(_) => slot.1 = true,
+            }
+        }
+    }
+    let removed_load_for = |id: &str, has_ctx: bool, has_fmt: bool| -> (bool, bool) {
+        if !trial {
+            return (false, false);
+        }
+        let Some(&(had_ctx, had_fmt)) = accepted_loads.get(id) else {
+            return (false, false);
+        };
+        (had_ctx && !has_ctx, had_fmt && !has_fmt)
+    };
     struct AddedEntry {
         id: String,
         is_new: bool,
+        load_removed: bool,
         has_load: bool,
         load_is_new: bool,
         deferred_draft_err: Option<String>,
@@ -574,7 +599,7 @@ fn restore_lines(
     // Whether a refusal of `entry` is one of what this trial brings, not of a kept model.
     let of_trial = |cfg: &ServerConfig, entry: &AddedEntry| {
         let new_head = cfg.dfusion.as_ref().is_some_and(|o| o.origin == Origin::New) && fusion::selected(cfg, &entry.id);
-        entry.is_new || new_head
+        entry.is_new || entry.load_removed || new_head
     };
     let has_load = |id: &str| models.iter().any(|(own, ..)| own == id);
     let mut kept_dfusion = cfg.dfusion.clone();
@@ -588,19 +613,25 @@ fn restore_lines(
         let mut next = cfg.clone();
         let mut next_sel = selection.as_deref().cloned();
         let prior_dfusion = cfg.dfusion.clone();
-        let defer = json::parse_json(line)
+        let (defer, entry_removed_load) = json::parse_json(line)
             .ok()
             .filter(|v| v.get("head").is_none())
             .map(|v| {
                 let id = field(&v, "id");
                 let saved = models.iter().find(|(own, ..)| own == id);
-                Deferred {
-                    context: saved.is_some_and(|(_, ctx, _)| ctx.is_some()),
-                    supersedes_draft: saved
-                        .and_then(|(_, _, fmt)| fmt.as_ref())
-                        .and_then(|(fmt, _)| formats::parse(fmt).ok())
-                        .map(|c| c.drafter),
-                }
+                let has_ctx = saved.is_some_and(|(_, ctx, _)| ctx.is_some());
+                let has_fmt = saved.is_some_and(|(_, _, fmt)| fmt.is_some());
+                let (rc, rf) = removed_load_for(id, has_ctx, has_fmt);
+                (
+                    Deferred {
+                        context: has_ctx,
+                        supersedes_draft: saved
+                            .and_then(|(_, _, fmt)| fmt.as_ref())
+                            .and_then(|(fmt, _)| formats::parse(fmt).ok())
+                            .map(|c| c.drafter),
+                    },
+                    rc || rf,
+                )
             })
             .unwrap_or_default();
         match apply_with_deferred(&mut next, base, line, next_sel.as_mut(), &defer) {
@@ -619,6 +650,7 @@ fn restore_lines(
                     added.push(AddedEntry {
                         id,
                         is_new: !old(line),
+                        load_removed: entry_removed_load,
                         has_load: has_override,
                         load_is_new: false,
                         deferred_draft_err,
@@ -631,7 +663,7 @@ fn restore_lines(
                     *sel = updated;
                 }
             }
-            Err(e) if old(line) => {
+            Err(e) if old(line) && !entry_removed_load => {
                 eprintln!("[server] WARNING: skipped a model registry entry: {e} ({line})");
             }
             Err(e) => return Err(format!("model registry: {e}")),
@@ -730,20 +762,23 @@ fn restore_lines(
                 return Err(format!("model registry: {e}"));
             }
         }
+        let (rem_ctx, rem_fmt) = removed_load_for(&id, ctx.is_some(), choice.is_some());
+        let trial_load = new_ctx || new_choice || rem_ctx || rem_fmt;
         // One of the two may go, when it is an accepted one. Beside a new one it goes only when it no longer
         // loads by itself: what the owner has just chosen is loaded as chosen or not at all.
-        // Never keep `context_only` if the base/CLI drafter had a deferred validation error that only `formats` superseded.
+        // Never keep `context_only` if the base/CLI drafter had a deferred validation error that only `formats` superseded,
+        // or if the trial removed an accepted context override.
         let has_deferred_draft = added
             .iter()
             .any(|d| d.id == id && d.deferred_draft_err.is_some());
         let alone = |ctx, choice| with_load_cap(cfg, &id, ctx, choice, cap_of).ok();
-        let context_only = || alone(ctx, None).filter(|_| !has_deferred_draft && choice.is_some() && !new_choice && (!new_ctx || formats::apply(cfg, &id, choice.as_ref().unwrap()).is_err()));
-        let formats_only = || alone(None, choice.as_ref()).filter(|_| ctx.is_some() && choice.is_some() && !new_ctx && (!new_choice || context::with(cfg, &id, ctx.unwrap()).is_err()));
+        let context_only = || alone(ctx, None).filter(|_| !has_deferred_draft && !rem_ctx && choice.is_some() && !new_choice && (!new_ctx || formats::apply(cfg, &id, choice.as_ref().unwrap()).is_err()));
+        let formats_only = || alone(None, choice.as_ref()).filter(|_| ctx.is_some() && choice.is_some() && !new_ctx && !rem_fmt && (!new_choice || context::with(cfg, &id, ctx.unwrap()).is_err()));
         let (kept, lost) = match context_only() {
             Some(next) => (Some(next), true),
             None => (formats_only(), false),
         };
-        if kept.is_none() && (new_ctx || new_choice) {
+        if kept.is_none() && trial_load {
             return Err(format!("model registry: {e}"));
         }
         eprintln!("[server] WARNING: skipped what the registry keeps for model {id}: {e}");
