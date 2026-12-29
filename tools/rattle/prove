@@ -25,6 +25,8 @@
 #   test     runs a proved `rattle_test` via `bazel test --nocache_test_results`, checks
 #            the proved harness verdict/theorem, the tested crate's linked theorem, and
 #            the real passed test count (`proof_kind=proved_test_verdict`).
+# A partial result can exit 0 when some artifacts could not be bound to this run.
+# Require status "passed" and the intended verified_proof_kind in the JSON report.
 # None of these modes certifies an unproved mixed-host binary linked by tools/rattle/cargo.
 set -uo pipefail
 

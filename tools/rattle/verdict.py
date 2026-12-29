@@ -2026,33 +2026,27 @@ def evaluate_prove_run(
     elif status == "partial":
         bound_str = ",".join(invocation_bound_artifacts) or "none"
         unbound_str = ",".join(unbound_essential_artifacts) or "none"
+        details = ""
         if mode == "program":
             assert theorem_summary is not None and binary_sha is not None
-            output_lines.append(
-                f"status=partial verification_level={verification_level} verified_proof_kind=none "
-                f"requested_proof_kind={proof_kind} target={normalize_label(target)} crate={crate_name} "
+            details = (
                 f"binary_sha256={binary_sha} claims={theorem_summary['proved_claims']} "
-                f"axioms={theorem_summary['axioms_count']} bound={bound_str} unbound={unbound_str} "
-                f"openrattle={commit[:12]} compiler={compiler_sha[:16]}"
+                f"axioms={theorem_summary['axioms_count']} "
             )
         elif mode == "test":
             assert harness_info is not None and tests_info is not None
-            output_lines.append(
-                f"status=partial verification_level={verification_level} verified_proof_kind=none "
-                f"requested_proof_kind={proof_kind} target={normalize_label(target)} crate={crate_name} "
+            details = (
                 f"passed={tests_info['passed_count']} failed={tests_info['failed_count']} "
                 f"ignored={tests_info['ignored_count']} "
                 f"harness_sha256={harness_info['binary_sha256']} axioms=0 "
-                f"bound={bound_str} unbound={unbound_str} "
-                f"openrattle={commit[:12]} compiler={compiler_sha[:16]}"
             )
-        else:
-            output_lines.append(
-                f"status=partial verification_level={verification_level} verified_proof_kind=none "
-                f"requested_proof_kind={proof_kind} target={normalize_label(target)} crate={crate_name} "
-                f"bound={bound_str} unbound={unbound_str} "
-                f"openrattle={commit[:12]} compiler={compiler_sha[:16]}"
-            )
+        # A search for the complete proof kind must never match a partial result.
+        output_lines.append(
+            f"status=partial verification_level={verification_level} verified_proof_kind=none "
+            f"proof_kind={reported_proof_kind} target={normalize_label(target)} crate={crate_name} "
+            f"{details}bound={bound_str} unbound={unbound_str} "
+            f"openrattle={commit[:12]} compiler={compiler_sha[:16]}"
+        )
 
     return report, output_lines
 

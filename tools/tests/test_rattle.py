@@ -3063,6 +3063,8 @@ class ProveWrapperTests(unittest.TestCase):
                 },
             )
             self.assertEqual(p_partial.returncode, 0, p_partial.stderr)
+            self.assertNotIn("proof_kind=proved_verdict_binary", p_partial.stdout)
+            self.assertIn("proof_kind=partial_proved_verdict_binary", p_partial.stdout.split())
             self.assertIn("status=partial", p_partial.stdout)
             self.assertIn("verified_proof_kind=none", p_partial.stdout)
             self.assertIn("PARTIAL:", p_partial.stderr)
@@ -3161,6 +3163,8 @@ class ProveWrapperTests(unittest.TestCase):
                 },
             )
             self.assertEqual(p_tpart.returncode, 0, p_tpart.stderr)
+            self.assertNotIn("proof_kind=proved_test_verdict", p_tpart.stdout)
+            self.assertIn("proof_kind=partial_proved_test_verdict", p_tpart.stdout.split())
             rep_tpart = json.loads(r_tpart.read_text(encoding="utf-8"))
             self.assertEqual(rep_tpart["status"], "partial")
             self.assertEqual(rep_tpart["proof_kind"], "partial_proved_test_verdict")
