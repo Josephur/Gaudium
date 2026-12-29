@@ -97,8 +97,8 @@ pub const GATE_WORDS: u64 = 4;
 
 /// The gated walk's thresholds on the card, `[pskip, pcut, smin, 0]` (f32): read by the walk
 /// kernel at run time, so one set of step recipes serves every setting. Entry 3 (read by the
-/// gated lookup tail) is the lookup branch's match threshold, which the host moves during a
-/// request (`spec::BranchThreshold`).
+/// gated lookup tail) is the lookup branch's match threshold, which the host may
+/// move during a request.
 pub const GATE_CFG: &str = "ds_gate_cfg";
 
 /// Default of [`DSpineCfg::gate_cut`]: the chain probability above which the walk trusts a draft.
@@ -199,7 +199,7 @@ pub struct DSpineCfg {
     /// Tokens a match needs before lookup rows replace the drafts of a cut chain (the strict
     /// threshold: what a request starts with and returns to when the branch's rows fail).
     pub lookup_branch_min: u64,
-    /// The threshold while the branch's rows are being accepted (`spec::BranchThreshold`); at
+    /// The threshold while the branch's rows are being accepted; at
     /// or above `lookup_branch_min`: one fixed threshold.
     pub lookup_branch_low: u64,
     /// Most lookup rows at a cut chain (0 = as many as the step has rows).
@@ -207,7 +207,7 @@ pub struct DSpineCfg {
     /// Run option (experiment): a gated step is launched after the step before it completed
     /// (its width follows that step's own valid rows).
     pub gate_fresh: bool,
-    /// Debug: the host recomputes every step's lookup rows ([`lookup_twin`]).
+    /// Debug: the host recomputes every step's lookup rows.
     pub lookup_check: bool,
 }
 

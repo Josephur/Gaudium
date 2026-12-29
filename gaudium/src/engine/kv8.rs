@@ -401,19 +401,26 @@ mod tests {
         }
     }
 
-    /// Positions that lengthen q and k take room from the scales: the bound stays below the format's
-    /// largest value, here with a step to the next power of two.
+    /// Positions that lengthen q and k take room from the scales: norm weights that still fit without
+    /// the gain are refused with it, never saturated.
     #[test]
     fn longer_rotated_pairs_take_room_from_the_scales() {
+        use crate::core::kv_cache::{ROWS_GAIN, SCORE_UNIT};
         let s = spec_27b(KvDtype::KvFp8);
         let table = |w: f32, gain: f32| {
             let norm: Vec<u8> = w.to_le_bytes().repeat(256);
-            table_bytes_rows(&s, 3, &norm, &norm, gain).unwrap()
+            table_bytes_rows(&s, 3, &norm, &norm, gain)
         };
-        let first = |b: &[u8]| f32::from_le_bytes([b[16], b[17], b[18], b[19]]);
-        assert_eq!(table(1.0, 1.0).len(), (KV8_TABLE_LEN * 4) as usize);
-        assert_eq!(first(&table(1.0, 1.1386)), first(&table(1.0, 1.0)));
-        assert_eq!(first(&table(1.9, 1.1386)), first(&table(1.9, 1.0)) / 2.0);
+        let plain = table(1.0, 1.0).unwrap();
+        assert_eq!(plain.len(), (KV8_TABLE_LEN * 4) as usize);
+        // the gain lengthens queries and keys alike, so their multipliers stay as they are
+        assert_eq!(table(1.0, 1.1386).unwrap(), plain);
+        // norm weights just inside the largest code: with the gain a query or a key saturates
+        let k = f32::from_le_bytes([plain[16], plain[17], plain[18], plain[19]]);
+        let root = (s.head_dim as f32).sqrt();
+        let near = 0.95 * crate::fp8::FP8_MAX * (1.0 / (k * root)).min(k * ROWS_GAIN / SCORE_UNIT);
+        assert_eq!(table(near, 1.0).unwrap(), plain);
+        assert!(table(near, 1.1386).unwrap_err().contains("layer 3"));
     }
 
     #[test]

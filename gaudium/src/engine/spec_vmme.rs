@@ -26,8 +26,8 @@
 //!
 //! The state lives in the MME's matrix layout `{128, 128, HV, 1}` while a request decodes
 //! (`L<l>_mS_in` -> `L<l>_mS_out`, alternating between the layer's two state buffers, which have
-//! the same size as the row kernel's blobs). The prefill is untouched: one launch of
-//! [`build_conv_graph`] per request converts its blobs.
+//! the same size as the row kernel's blobs). The prefill is untouched: its blobs
+//! are converted once per request.
 //!
 //! A step family is built in this form when its kernel list carries [`VREC_ELF`]; draft trees
 //! keep the checkpoint form.

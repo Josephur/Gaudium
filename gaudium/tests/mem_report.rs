@@ -355,6 +355,7 @@ fn every_model_family_has_an_itemised_mem_report() {
                 let (report, total) =
                     gaudium::engine::muse_glimmer::hbm_plan_report(&spec, 4096, 64).unwrap();
                 assert_complete_report("MuseGlimmer", &report, total);
+                assert!(report.part_bytes("rings") > 0);
                 assert!(report.part_bytes("target-embed") > 0);
                 assert!(report.part_bytes("target-lm-head") > 0);
                 assert!(report.part_bytes("target-attn") > 0);

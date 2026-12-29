@@ -64,7 +64,7 @@ use super::draft_context::{rope_tables, write_slots};
 pub(in crate::engine) const NO_WINDOW: u64 = (u32::MAX / 4) as u64;
 
 /// Device tensors of the block readout's draft vocabulary: the `lm_head` rows and the
-/// row -> token id table (uploaded by [`DFlash2::upload_draft_vocab`], not by the weight loop).
+/// row -> token id table (uploaded apart from the weight loop).
 pub const DV_HEAD: &str = "df_W_lmd";
 pub const DV_IDS: &str = "df_dv_ids";
 

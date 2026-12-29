@@ -42,6 +42,9 @@ pub const RETIRED_REQUEST_RESET: &str =
     "--request-reset has been retired: a Direct engine clears the state a request starts from by itself. Omit it";
 pub const RETIRED_PREFILL_WARM: &str =
     "--prefill-warm has been retired: a Direct engine compiles no prefill recipes. Omit it";
+/// (the detector is there, its watch on a request went with the graph engines)
+pub const UNWATCHED: &str =
+    "--circuit-breaker is not available: no Direct engine lets it watch a request yet. Omit it and its settings. A server ends a reply that repeats itself without it (--loop-guard)";
 
 impl Selection {
     pub fn check(&self, detected: DirectTarget) -> Result<(), String> {
