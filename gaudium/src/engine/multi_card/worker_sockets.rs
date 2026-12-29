@@ -1,7 +1,7 @@
 //! Short, private Unix listener paths for the workers that connect by name.
 
 use std::{
-    os::unix::net::UnixListener,
+    os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
 };
 
@@ -15,10 +15,25 @@ impl WorkerSockets {
     }
 
     pub(crate) fn bind(&self, rank: usize) -> Result<(UnixListener, PathBuf), String> {
-        let path = self.0.join(format!("w{rank}.sock"));
+        let path = self.socket_path(rank);
         let listener =
             UnixListener::bind(&path).map_err(|e| format!("bind {}: {e}", path.display()))?;
         Ok((listener, path))
+    }
+
+    /// Each worker connects once. The accepted stream no longer uses its listener's name.
+    pub(crate) fn accept(
+        &self,
+        listener: &UnixListener,
+        rank: usize,
+    ) -> std::io::Result<UnixStream> {
+        let (stream, _) = listener.accept()?;
+        let _ = std::fs::remove_file(self.socket_path(rank));
+        Ok(stream)
+    }
+
+    fn socket_path(&self, rank: usize) -> PathBuf {
+        self.0.join(format!("w{rank}.sock"))
     }
 }
 
@@ -32,7 +47,8 @@ impl Drop for WorkerSockets {
 mod tests {
     use super::*;
     use std::{
-        os::unix::{fs::PermissionsExt, net::UnixStream},
+        io::{Read, Write},
+        os::unix::fs::PermissionsExt,
         process::Command,
     };
 
@@ -48,8 +64,16 @@ mod tests {
 
             let sockets = WorkerSockets::new()?;
             let (listener, path) = sockets.bind(usize::MAX)?;
-            let _client = UnixStream::connect(path)?;
-            listener.accept()?;
+            let mut client = UnixStream::connect(&path)?;
+            let mut worker = sockets.accept(&listener, usize::MAX)?;
+            assert!(!path.exists());
+            let dir = sockets.0.clone();
+            drop(sockets);
+            assert!(!dir.exists());
+            client.write_all(b"ok")?;
+            let mut reply = [0; 2];
+            worker.read_exact(&mut reply)?;
+            assert_eq!(&reply, b"ok");
             return Ok(());
         }
 
@@ -91,7 +115,7 @@ mod tests {
 
         assert!(bind_twice().is_err());
         assert!(!other_path.as_os_str().is_empty());
-        assert!(!other_path.exists());
+        assert!(!other_path.parent().unwrap().exists());
         assert!(first_path.exists());
         drop(first);
         assert!(!first_path.exists());

@@ -185,8 +185,8 @@ pub fn run_load_check(args: &[String]) -> Result<(), String> {
     let mut socks = Vec::with_capacity(n);
     let mut setup_err: Option<String> = None;
     for (rank, listener) in listeners.into_iter().enumerate() {
-        match listener.accept() {
-            Ok((mut sock, _)) => {
+        match sockets.accept(&listener, rank) {
+            Ok(mut sock) => {
                 crate::engine::direct_left::connected(&mut children[rank], std::os::fd::AsFd::as_fd(&sock));
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(600)));
                 let _ = sock.set_write_timeout(Some(Duration::from_secs(600)));
@@ -229,6 +229,8 @@ pub fn run_load_check(args: &[String]) -> Result<(), String> {
             }
         }
     }
+
+    drop(sockets);
 
     // Wait for ALL N cards to finish parallel streaming upload + HBM readback verification!
     let mut total_uploaded = 0u64;

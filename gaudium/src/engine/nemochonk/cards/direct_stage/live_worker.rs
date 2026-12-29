@@ -629,8 +629,8 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
         )?
         .with_cache_formats(kv_format_tag, indexer_format_tag)
         .with_vision_max_patches(vision_max_patches);
-        match listener.accept() {
-            Ok((mut sock, _)) => {
+        match sockets.accept(&listener, rank) {
+            Ok(mut sock) => {
                 crate::engine::direct_left::connected(&mut child, std::os::fd::AsFd::as_fd(&sock));
                 let _ = sock.set_read_timeout(Some(open_timeout));
                 let _ = sock.set_write_timeout(Some(open_timeout));
@@ -683,6 +683,8 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             }
         }
     }
+
+    drop(sockets);
 
     if let Some(err) = setup_err {
         for r in &rings {

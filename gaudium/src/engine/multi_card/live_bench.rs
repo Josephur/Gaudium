@@ -582,8 +582,8 @@ pub fn run_transport_bench_with_flags(
     let mut socks = Vec::with_capacity(n);
     let mut setup_err: Option<String> = None;
     for (rank, listener) in listeners.into_iter().enumerate() {
-        match listener.accept() {
-            Ok((mut sock, _)) => {
+        match sockets.accept(&listener, rank) {
+            Ok(mut sock) => {
                 crate::engine::direct_left::connected(&mut children[rank], std::os::fd::AsFd::as_fd(&sock));
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(60)));
                 let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
@@ -617,6 +617,8 @@ pub fn run_transport_bench_with_flags(
             }
         }
     }
+
+    drop(sockets);
 
     // Wait for all workers to open their cards and report Ready.
     if setup_err.is_none() {
