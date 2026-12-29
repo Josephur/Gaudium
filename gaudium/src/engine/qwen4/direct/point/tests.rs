@@ -7,7 +7,6 @@ use crate::{
     },
     graph::{ops::u32_params, DataType as SynDataType, TensorId},
 };
-use crate::synapse::graph::GraphBuilder;
 use g2cf_exec::{
     arena::Arena,
     kernel::Kernel,
@@ -23,7 +22,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 // belongs to a separate firmware allocation in place of the graph's rtr_out.
 fn cases() -> BTreeMap<String, (Program, Vec<Tensor>)> {
     let spec = spec_35b();
-    let graph = GraphBuilder::from(graphs::build_q4_direct_decode_step_graph(&spec, 4096, 1));
+    let graph = graphs::build_q4_direct_decode_step_graph(&spec, 4096, 1);
     let plan = DecodePlan::build(&spec).unwrap();
     let model = Arena::hbm(0x1001_6000_0000_0000, plan.storage.bytes()).unwrap();
     let bindings = plan.bind_storage(model.backing()).unwrap();
