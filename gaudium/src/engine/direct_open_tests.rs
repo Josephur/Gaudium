@@ -1338,6 +1338,9 @@ fn a_load_in_this_process_is_checked_on_its_own_images() {
         fs::write(dir.join("images").join(crate::engine::insight::direct::profile::NAME), "nic").unwrap();
         dir
     });
+    // (a check of experts tells the two apart by what is wrong with them)
+    let short = other.join("images/eng_g2cf_mme.bin");
+    fs::write(&short, "mme").unwrap();
     let started_on = |dir: Option<&Path>| match dir {
         Some(dir) => {
             std::env::set_var(NAMES[0], dir.join("config.json"));
@@ -1348,13 +1351,18 @@ fn a_load_in_this_process_is_checked_on_its_own_images() {
     let add_own = format!("Add --direct-nic {}", own.display());
     let on_other = format!("SCAL_CFG_OVERRIDE_PATH={0}/config.json and HABANA_SCAL_BIN_PATH={0}/images", other.display());
     let reports = "on the Reports matrix image";
+    // What is wrong, in the words of the one check that this load's open makes, and what to change.
+    let [stock, stock_nic] = ["set SCAL_CFG_OVERRIDE_PATH to stock-sram.json", "direct benchmark requires stock engine image paths"];
+    let routed = |why| format!("a Direct model with routed experts runs the G2R1 Reports MME image (docs/g2cfirm.md): {why}");
+    let [routed_none, routed_own, routed_other] = ["no private image directory", "No such file or directory (os error 2)", &format!("wrong image size for {}", short.display())].map(routed);
     // (what the start names: nothing, a folder that no option names, and another one than --direct-nic)
+    let dense = [(stock, "stock-sram.json"), (stock_nic, &add_own), ("wrong worker length", &on_other)];
     for (family, json, precision, says) in [
-        ("q3", qwen3_dense_json(false), WeightPrecision::Fp8, ["stock-sram.json", &add_own, &on_other]),
-        ("mg", muse_glimmer_json(), WeightPrecision::Fp8, ["stock-sram.json", &add_own, &on_other]),
-        ("q35moe", qwen35_moe_json().to_string(), WeightPrecision::Fp8, [reports, reports, &on_other]),
-        ("q4", qwen4_moe_json().to_string(), WeightPrecision::Fp8All, [reports, "image alone", ""]),
-        ("g4", gemma4_e4b_json(), WeightPrecision::Fp8, [""; 3]),
+        ("q3", qwen3_dense_json(false), WeightPrecision::Fp8, dense),
+        ("mg", muse_glimmer_json(), WeightPrecision::Fp8, dense),
+        ("q35moe", qwen35_moe_json().to_string(), WeightPrecision::Fp8, [(&*routed_none, reports), (&routed_own, reports), (&routed_other, &on_other)]),
+        ("q4", qwen4_moe_json().to_string(), WeightPrecision::Fp8All, [("no private image directory", reports), ("unexpected Stage 5 configuration", "image alone"), ("", "")]),
+        ("g4", gemma4_e4b_json(), WeightPrecision::Fp8, [("", ""); 3]),
     ] {
         let dir = root.path().join(family);
         fs::create_dir_all(&dir).unwrap();
@@ -1377,7 +1385,8 @@ fn a_load_in_this_process_is_checked_on_its_own_images() {
                     continue;
                 }
                 let e = checked.expect_err(family);
-                assert!(e.contains("so its activation scales are not measured either") && e.contains(says), "{family}: {e}");
+                let (_, said) = e.split_once(", so its activation scales are not measured either: ").unwrap_or_else(|| panic!("{family}: {e}"));
+                assert!(said.starts_with(&format!("{}. ", says.0)) && said.contains(says.1), "{family}, {says:?}: {e}");
             }
         }
     }

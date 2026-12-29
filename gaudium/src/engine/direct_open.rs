@@ -824,10 +824,11 @@ impl DirectPlan {
         }
         let spec = super::model_spec(&self.cfg.model_dir)?;
         let nic = self.nic.as_deref();
-        match self.engine {
+        // (the checks load the runtime library, and this process then waits for the measurement)
+        crate::signals::kept(|| match self.engine {
             DirectEngine::Qwen4 if nic.is_none() => self.resolved_qwen4_options()?.check_images(),
             _ => first_scales::check_images_here(spec.is_moe(), nic),
-        }
+        })
         .map_err(|why| first_scales::load_refused(&self.cfg, &spec, nic, &why))
     }
 
