@@ -294,6 +294,33 @@ pub(crate) fn refused_rows(why: &str) -> Option<usize> {
     why.split_once(READING)?.1.split(' ').next()?.parse().ok()
 }
 
+/// The last steps of a load: releases each of `programs` from `session` and then closes it, also behind a
+/// step that failed. `settled`: how its readers ended, before any program was released. A release that
+/// fails does not make the close fail, so its error is told too: a table is written and the card used
+/// again only behind an `Ok`. A single error comes back as it is, and more as one text that tells each
+/// once, in this order ([`keep_closed`]).
+// TODO(rusty-bends-overhaul): every program is released once and the session closed once, whatever fails,
+// and Ok only if every step is.
+pub(crate) fn release_and_close<S, P, R: Into<Boxed>, C: Into<Boxed>>(
+    settled: impl IntoIterator<Item = Result<(), String>>,
+    mut session: S,
+    programs: impl IntoIterator<Item = P>,
+    mut release: impl FnMut(&mut S, P) -> Result<(), R>,
+    close: impl FnOnce(S) -> Result<(), C>,
+) -> Result<(), Boxed> {
+    let mut failed: Vec<Boxed> = settled.into_iter().filter_map(|r| Some(r.err()?.into())).collect();
+    failed.extend(programs.into_iter().filter_map(|p| Some(release(&mut session, p).err()?.into())));
+    failed.extend(close(session).err().map(Into::into));
+    if failed.len() < 2 {
+        return failed.pop().map_or(Ok(()), Err);
+    }
+    let told = Mutex::default();
+    for e in failed {
+        keep_closed(&told, e.to_string());
+    }
+    Err(told.into_inner().unwrap_or_else(|p| p.into_inner()).unwrap_or_default().into())
+}
+
 /// The server's side of a worker: what ended it, where a request did. A worker that closed cleanly
 /// lets the next request load the model again, but not over and over for an error that stays.
 pub(crate) struct Repeats {
@@ -357,6 +384,47 @@ mod tests {
         let plain = "cancelled".to_string();
         assert_eq!(telling(&[&beside, &plain]), Some(&beside));
         assert_eq!(telling(&[]), None);
+    }
+
+    /// Every program is released and the session closed whichever step fails, and each error is told once.
+    #[test]
+    fn a_failed_release_is_told_beside_a_clean_or_failed_close() {
+        const READER: &str = "reader panicked";
+        const CLOSE: &str = "D2H did not drain";
+        const TAINTED: &str = "DAG session tainted";
+        let some = |e: &str| Some(e.to_owned());
+        for (reader, release, close, told) in [
+            (None, [None; 3], None, None),
+            (None, [None, Some("release 1"), None], None, some("release 1")),
+            (None, [None; 3], Some(CLOSE), some(CLOSE)),
+            (Some(READER), [None; 3], None, some(READER)),
+            (None, [Some("release 0"), None, Some("release 2")], None, some("release 0; then release 2")),
+            (None, [Some("release 0"), None, None], Some(CLOSE), some("release 0; then D2H did not drain")),
+            (Some(READER), [None, None, Some("release 2")], Some(CLOSE), some("reader panicked; then release 2; then D2H did not drain")),
+            // (a session that takes no more work says so at every step)
+            (None, [Some(TAINTED); 3], Some(TAINTED), some(TAINTED)),
+        ] {
+            let ends = |failure: Option<&str>| failure.map_or(Ok(()), |e| Err(e.to_owned()));
+            let mut ran = vec![];
+            let ended = release_and_close(
+                [ends(reader), Ok(())],
+                &mut ran,
+                0..3,
+                |ran, p| {
+                    ran.push(format!("release {p}"));
+                    ends(release[p])
+                },
+                |ran| {
+                    ran.push("close".into());
+                    ends(close)
+                },
+            );
+            assert_eq!(ran, ["release 0", "release 1", "release 2", "close"]);
+            assert_eq!(ended.err().map(|e| e.to_string()), told);
+        }
+        // a single error keeps its type
+        let typed = release_and_close([], (), [()], |_, _| Err(fmt::Error), |_| Ok::<_, String>(()));
+        assert!(typed.unwrap_err().is::<fmt::Error>());
     }
 
     #[test]

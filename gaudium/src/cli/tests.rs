@@ -148,6 +148,9 @@ fn a_calibration_writes_and_reports_only_after_a_clean_close() {
     }
 
     const CLOSE: &str = "Direct worker did not drain D2H";
+    // (a program that was not given back, behind a clean close and a failed one)
+    const RELEASE: &str = "Direct Muse Glimmer close: release of a program: lost";
+    const RELEASE_AND_CLOSE: &str = "Gemma 4 Direct calibration close: release of a program: lost; then D2H did not drain";
     const POISONED: &str = "Direct-SCAL teardown status poisoned";
     const MISFIT: &str = "the table does not fit these texts: calibrate again with texts like them";
     let dir = std::env::temp_dir().join(format!("gaudium-calibrate-close-{}", std::process::id()));
@@ -207,6 +210,8 @@ fn a_calibration_writes_and_reports_only_after_a_clean_close() {
     for before in [None, Some(fits), Some(b"no table".as_slice())] {
         for (work, close_error, poison, want) in [
             (Work::Whole, Some(CLOSE), false, CLOSE.to_owned()),
+            (Work::Whole, Some(RELEASE), false, RELEASE.to_owned()),
+            (Work::Whole, Some(RELEASE_AND_CLOSE), false, RELEASE_AND_CLOSE.to_owned()),
             (Work::Whole, None, true, POISONED.to_owned()),
             (Work::Fails, None, false, "prefill failed".to_owned()),
             (Work::Fails, Some(CLOSE), false, format!("prefill failed (teardown: {CLOSE})")),
