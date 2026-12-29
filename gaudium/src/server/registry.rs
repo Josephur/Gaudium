@@ -285,10 +285,14 @@ fn rename(base: &Path, from: &str, to: &str) -> std::io::Result<()> {
 pub(super) fn restore(cfg: &mut ServerConfig) -> Result<(), String> {
     let Some(base) = root() else { return Ok(()) };
     super::first_load::restore(&base);
+    // Per-alias command options can target entries supplied by this registry. A miss must still
+    // fail before admission or opening a device. Only the command line's names count: the restore
+    // notes a saved record of a model that is no longer registered under a name of its own.
+    // TODO(rusty-bends-overhaul): every alias the command line names is served, and no saved
+    // record alone fails a start.
+    let named: Vec<String> = cfg.per_model.iter().map(|(id, _)| id.clone()).collect();
     TRIAL.store(restore_from(cfg, &base)?, Ordering::Release);
-    // Per-alias command options can target entries supplied by this registry.
-    // A miss must still fail before admission or opening a device.
-    for (id, _) in &cfg.per_model {
+    for id in &named {
         require_model_alias(&cfg.models, id)?;
     }
     // (changes are judged against this for as long as the server runs)

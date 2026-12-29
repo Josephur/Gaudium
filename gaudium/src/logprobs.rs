@@ -19,6 +19,8 @@
 //! `1 / T`) and nothing more.
 
 use std::collections::{BinaryHeap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
@@ -91,6 +93,46 @@ impl RowFile {
         let mut f = self.0.lock().unwrap();
         f.file.flush().map_err(|e| e.to_string())?;
         f.done.as_ref().copied().map_err(|e| e.to_string())
+    }
+}
+
+/// A stream of scored rows awaiting publication under the requested name.
+pub struct StagedRows {
+    path: PathBuf,
+    pub rows: RowFile,
+}
+
+impl StagedRows {
+    pub fn beside(destination: &Path) -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let index = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!(".gaudium-score-{}-{index}.tmp", std::process::id());
+            if destination.file_name().is_some_and(|file| file == name.as_str()) {
+                continue;
+            }
+            let path = destination.with_file_name(name);
+            match RowFile::create(&path) {
+                Ok(rows) => return Ok(Self { path, rows }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Publish a complete, flushed stream. A concurrent writer keeps its file.
+    // TODO(rusty-bends-overhaul): Publication leaves an existing destination intact and makes only flushed rows visible.
+    pub fn publish(self, destination: &Path) -> Result<(), String> {
+        if self.rows.flush()? == 0 {
+            return Err("no rows were scored".into());
+        }
+        std::fs::hard_link(&self.path, destination).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for StagedRows {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
