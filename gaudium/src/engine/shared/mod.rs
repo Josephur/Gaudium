@@ -23,6 +23,7 @@ pub mod spec;
 pub mod tier_report;
 pub mod wave_graph;
 pub mod wave_names;
+pub(super) mod weight_pack;
 pub mod worker_link;
 pub mod worker_remote;
 

@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The retention sizes of `//:gaudium_rt` by themselves, as a program with a verdict of its own. Its `sizing` module is
+# the library's own file, which the build copies beside the root (a module's file is found only there), and its specs
+# are the library's. `proofs/` has the loop invariant under this crate's name.
+genrule(
+    name = "sources",
+    srcs = ["src/main.rt", "//:src/retention/sizing.rt"],
+    outs = ["own/main.rt", "own/sizing.rt"],
+    cmd = "cp $(location src/main.rt) $(RULEDIR)/own/main.rt && cp $(location //:src/retention/sizing.rt) $(RULEDIR)/own/sizing.rt",
+)
+
+rattle_binary(
+    name = "retention_sizing",
+    srcs = ["own/main.rt", "own/sizing.rt"],
+    root = "own/main.rt",
+    specs = ["//:specs/Lib.antt"],
+    deps = ["@rattle//library/std"],
+)

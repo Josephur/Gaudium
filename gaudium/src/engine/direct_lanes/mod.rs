@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 
 mod fairness;
 mod retention;
+#[cfg(test)]
+pub(crate) use retention::mark as retention_mark;
 mod scheduling;
 mod staging;
 mod teardown;

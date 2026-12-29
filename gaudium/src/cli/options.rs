@@ -19,6 +19,7 @@ pub(super) struct DirectFront {
     store: usize,
     steer: usize,
     edit: usize,
+    live_edit: usize,
     load: usize,
     mme_buckets_v2: bool,
     firmware: bool,
@@ -39,6 +40,14 @@ impl DirectFront {
                 + self.steer
                 + self.load
                 + if self.generation_first { self.edit } else { 0 }
+    }
+
+    /// Whether every global option is one a routed Direct server takes: those of a standalone
+    /// owner, and weight edits, which the routed server checks for each alias.
+    // TODO(rusty-bends-overhaul): a routed Direct server refuses every global option its workers
+    // neither take nor check for each alias.
+    pub(super) fn routed(&self) -> bool {
+        self.count == self.taps + self.store + self.steer + self.load + self.edit + self.live_edit
     }
 
     /// Whether every global option is one Direct embeddings and FP8 calibration take
@@ -89,7 +98,8 @@ impl DirectFront {
 
 /// Reads the global options without reading a file, creating one or staging firmware. They take
 /// effect in the returned setup, which the command calls with its name once it has read its own
-/// options (`turn.rs`): only its parser tells a request for help from a value.
+/// options (`turn.rs`): only its parser tells a request for help from a value. The command
+/// checks the returned [`DirectFront`] against those options first, before anything takes effect.
 pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl FnOnce(Option<&str>))> {
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
@@ -99,6 +109,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let mut direct_store_args = 0;
     let mut direct_steer_args = 0;
     let mut edit_args = 0;
+    let mut live_edit_args = 0;
     #[allow(unused_mut)]
     let mut direct_load_args = 0;
     let mut observatory = false;
@@ -106,6 +117,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let mut comm_layer_off = false;
     let mut check_placement = false;
     let mut busy_wait = None;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let mut load_threads = None;
     let mut flight = gaudium::synapse::flight_recorder::FrontOptions::default();
     let mut nic_firmware = None;
     let mut mme_buckets_v2 = false;
@@ -127,6 +140,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         let is_observatory_trace = matches!(args.get(1).map(String::as_str), Some("--observatory-trace"));
         let direct_steer = matches!(args.get(1).map(String::as_str), Some("--steer"));
         let edit = args.get(1).is_some_and(|a| a == gaudium::weight_patch::FLAG);
+        let live_edit = args.get(1).is_some_and(|a| a == gaudium::weight_patch::LIVE);
         match patches.take_one(args).and_then(|taken| {
             if taken {
                 Ok(true)
@@ -141,6 +155,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                     direct_steer_args += before - args.len();
                 } else if edit {
                     edit_args += before - args.len();
+                } else if live_edit {
+                    live_edit_args += before - args.len();
                 }
                 if is_observatory {
                     observatory = true;
@@ -177,11 +193,12 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         match gaudium::engine::direct_load::packing::take_flag(args) {
-            Ok(true) => {
+            Ok(Some(n)) => {
+                load_threads = Some(n);
                 direct_load_args += before - args.len();
                 continue;
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(e) => {
                 eprintln!("FAIL: {e}");
                 process::exit(2);
@@ -289,6 +306,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         store: direct_store_args,
         steer: direct_steer_args,
         edit: edit_args,
+        live_edit: live_edit_args,
         load: direct_load_args,
         mme_buckets_v2,
         firmware: mme_firmware.is_some() || nic_firmware.is_some(),
@@ -296,7 +314,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         observatory_trace,
         generation_first,
     };
-    let standalone_load_only = front.load_only();
+    let load_only = front.load_only();
     let setup = move |mode: Option<&str>| {
         if mme_buckets_v2 {
             eprintln!("FAIL: {}", super::direct::RETIRED_MME_BUCKETS_V2);
@@ -315,13 +333,13 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             process::exit(2);
         }
         if mode == Some("--vision-suite")
-            && front_count != direct_tap_args + direct_steer_args
+            && front_count != direct_tap_args + direct_steer_args + direct_load_args
         {
-            eprintln!("FAIL: Direct --vision-suite supports only Direct tap/steering front options (--context-radar, --context-radar-layer, --mind-reader, --steer); watchdog, wait, recorder and other global runtime controls are unsupported");
+            eprintln!("FAIL: Direct --vision-suite supports only Direct tap/steering front options (--context-radar, --context-radar-layer, --mind-reader, --steer) and --load-threads; watchdog, wait, recorder and other global runtime controls are unsupported");
             process::exit(2);
         }
-        if matches!(mode, Some("--embed" | "--fp8-calibrate")) && !standalone_load_only {
-            eprintln!("FAIL: Direct embeddings and calibration require a standalone command without global runtime options");
+        if matches!(mode, Some("--embed" | "--fp8-calibrate")) && !load_only {
+            eprintln!("FAIL: Direct embeddings and calibration require a standalone command without global runtime options except --load-threads");
             process::exit(2);
         }
         if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
@@ -344,6 +362,13 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         if let Some(asked) = busy_wait {
             let budget = gaudium::synapse::wait_poll::configure(asked);
             eprintln!("{}", gaudium::synapse::wait_poll::log_line(asked, budget));
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(n) = load_threads {
+            if let Err(e) = gaudium::engine::direct_load::packing::configure(n) {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
         }
         let breaker = match breaker.finish() {
             Ok(b) => b,
