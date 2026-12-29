@@ -14,6 +14,8 @@ use std::{
     sync::Mutex,
 };
 
+type Boxed = Box<dyn std::error::Error>;
+
 /// Ends the reason of a load that was refused behind the open of the card and left nothing behind on it.
 const REFUSED: &str = "(this load does not fit the card, which stays free for other loads)";
 /// The same where the SDK's reason fits a program without room and one that we built wrongly: a smaller
@@ -22,6 +24,17 @@ const REFUSED_PROGRAM: &str = "(a program of this load has no room or is built w
 
 /// In the text of an error behind which something was not released either.
 pub(in crate::engine) const ALSO: &str = "also failed, ";
+
+/// Preserve the cause and its type after a clean rollback. A failed rollback keeps both
+/// diagnostics and marks the error so that it cannot be mistaken for a capacity refusal.
+// TODO(rusty-bends-overhaul): only a successful rollback preserves a preparation error's retryable kind.
+pub(in crate::engine) fn preparation_failed(cause: impl Into<Boxed>, undo: Result<(), impl Into<Boxed>>) -> Boxed {
+    let cause = cause.into();
+    match undo {
+        Ok(()) => cause,
+        Err(e) => format!("{cause} ({ALSO}release what was prepared: {})", e.into()).into(),
+    }
+}
 
 /// What a load that ends asks of its session. The tests have one in memory.
 pub(crate) trait Session {

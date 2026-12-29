@@ -28,7 +28,7 @@
 //! only prepares the copies (at load: nothing is prepared or allocated per request) and runs them.
 use super::direct_files::{self, Disk};
 use super::direct_host::{SavedRows, HostSide};
-use super::direct_refusal::{left_something, ALSO};
+use super::direct_refusal::{left_something, preparation_failed};
 use super::insight::direct::InPlace;
 use super::qwen3::host_tier::Share;
 use super::qwen3::park_tier::{self, HbmCopyStats, ParkPlan, ParkReport, ParkSite, ParkTier, SlotLayout};
@@ -184,17 +184,6 @@ pub(super) fn preparation_context(
         }
     }
     Box::new(Context { message: describe(cause.as_ref()), cause })
-}
-
-// TODO(rusty-bends-overhaul): only a successful rollback preserves a preparation error's retryable kind.
-fn preparation_failed(
-    cause: Box<dyn std::error::Error>,
-    rollback: Result<()>,
-) -> Box<dyn std::error::Error> {
-    match rollback {
-        Ok(()) => cause,
-        Err(e) => format!("{cause} ({ALSO}release prepared programs: {e})").into(),
-    }
 }
 
 /// What `make` prepares of the slots `0 .. ask`, as many as the command space has room for, and
