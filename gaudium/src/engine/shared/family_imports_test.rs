@@ -169,25 +169,105 @@ impl Site {
 struct Reference {
     site: Site,
     scope: Scope,
+    features: Features,
     path: Module,
     // Only import declarations introduce a name. In-place paths never qualify for a re-export exception.
     import: Option<(String, bool)>,
 }
 
+/// Keep only feature requirements that follow from an attribute. Unknown predicates
+/// leave the edge possible, so a source change cannot hide a forbidden import.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Features {
+    required: BTreeMap<String, bool>,
+    conflict: bool,
+}
+
+impl Features {
+    fn require(&mut self, name: String, enabled: bool) {
+        self.conflict |= self
+            .required
+            .insert(name, enabled)
+            .is_some_and(|old| old != enabled);
+    }
+
+    fn and(&self, other: &Self) -> Self {
+        let mut result = self.clone();
+        result.conflict |= other.conflict;
+        for (name, &enabled) in &other.required {
+            result.require(name.clone(), enabled);
+        }
+        result
+    }
+}
+
+fn meta_args(tokens: &[(Tok, usize)]) -> impl Iterator<Item = &[(Tok, usize)]> {
+    let mut depth = 0;
+    tokens
+        .split(move |(token, _)| match token {
+            Tok::Punct('(' | '[' | '{') => {
+                depth += 1;
+                false
+            }
+            Tok::Punct(')' | ']' | '}') => {
+                depth -= 1;
+                false
+            }
+            Tok::Punct(',') => depth == 0,
+            _ => false,
+        })
+        .filter(|arg| !arg.is_empty())
+}
+
+/// Return whether this predicate is exactly the conjunction we recorded.
+fn cfg_features(tokens: &[(Tok, usize)], enabled: bool, out: &mut Features) -> bool {
+    match tokens {
+        [(Tok::Word(key), _), (Tok::Punct('='), _), (Tok::Text(name), _)] if key == "feature" => {
+            out.require(name.clone(), enabled);
+            true
+        }
+        [(Tok::Word(name), _), (Tok::Punct('('), _), args @ .., (Tok::Punct(')'), _)]
+            if name == "not" =>
+        {
+            let mut args = meta_args(args);
+            let (Some(arg), None) = (args.next(), args.next()) else {
+                return false;
+            };
+            cfg_features(arg, !enabled, out)
+        }
+        [(Tok::Word(name), _), (Tok::Punct('('), _), args @ .., (Tok::Punct(')'), _)]
+            if (name == "all" && enabled) || (name == "any" && !enabled) =>
+        {
+            let mut exact = true;
+            for arg in meta_args(args) {
+                exact &= cfg_features(arg, enabled, out);
+            }
+            exact
+        }
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 struct ModulePaths {
     fixed: Option<String>,
-    conditional: Vec<String>,
+    conditional: Vec<(String, Features)>,
+    default_features: Features,
 }
 
 impl ModulePaths {
-    fn read_attr(&mut self, attr: &[(Tok, usize)], conditional: bool) {
+    fn read_attr(&mut self, attr: &[(Tok, usize)], predicate: Option<(&Features, bool)>) {
         match attr {
             [(Tok::Word(name), _), (Tok::Punct('='), _), (Tok::Text(path), _)]
                 if name == "path" =>
             {
-                if conditional {
-                    self.conditional.push(path.clone());
+                if let Some((features, exact)) = predicate {
+                    self.conditional.push((path.clone(), features.clone()));
+                    // The complement of a single exact requirement is another requirement.
+                    if exact && !features.conflict && features.required.len() == 1 {
+                        let (name, enabled) = features.required.first_key_value().unwrap();
+                        self.default_features.require(name.clone(), !enabled);
+                    }
                 } else {
                     self.fixed = Some(path.clone());
                 }
@@ -195,33 +275,47 @@ impl ModulePaths {
             [(Tok::Word(name), _), (Tok::Punct('('), _), args @ .., (Tok::Punct(')'), _)]
                 if name == "cfg_attr" =>
             {
-                let mut depth = 0;
-                let args = args.split(|(token, _)| match token {
-                    Tok::Punct('(' | '[' | '{') => {
-                        depth += 1;
-                        false
+                let mut args = meta_args(args);
+                if let Some(condition) = args.next() {
+                    let (mut features, inherited_exact) = predicate
+                        .map(|(features, exact)| (features.clone(), exact))
+                        .unwrap_or((Features::default(), true));
+                    let exact = cfg_features(condition, true, &mut features) && inherited_exact;
+                    for attr in args {
+                        self.read_attr(attr, Some((&features, exact)));
                     }
-                    Tok::Punct(')' | ']' | '}') => {
-                        depth -= 1;
-                        false
-                    }
-                    Tok::Punct(',') => depth == 0,
-                    _ => false,
-                });
-                // The first argument is the predicate. Inspect every following attribute.
-                for attr in args.skip(1) {
-                    self.read_attr(attr, true);
                 }
             }
             _ => {}
         }
     }
+
+    fn overrides<'a>(&'a self, base: &Features) -> impl Iterator<Item = (&'a str, Features)> + 'a {
+        let base = base.clone();
+        self.fixed
+            .iter()
+            .map(|path| (path.as_str(), Features::default()))
+            .chain(
+                self.conditional
+                    .iter()
+                    .map(|(path, gate)| (path.as_str(), gate.clone())),
+            )
+            .map(move |(path, gate)| (path, base.and(&gate)))
+            .filter(|(_, gate)| !gate.conflict)
+    }
 }
 
 struct ModuleSource {
     module: Module,
-    explicit: BTreeSet<String>,
+    explicit: Vec<(String, Features)>,
     defaults: Vec<String>,
+    features: Features,
+}
+
+struct InlineModule {
+    depth: usize,
+    features: Features,
+    directories: Vec<(PathBuf, Features)>,
 }
 
 #[derive(Default)]
@@ -229,8 +323,8 @@ struct Tree {
     modules: BTreeSet<Module>,
     references: Vec<Reference>,
     imports: BTreeMap<(Module, Scope, String), Vec<usize>>,
-    overrides: Vec<(Site, Module, String)>,
-    override_targets: BTreeMap<Module, Vec<Module>>,
+    overrides: Vec<(Site, Module, String, Features)>,
+    override_targets: BTreeMap<Module, Vec<(Module, Features)>>,
     exports: Vec<(Site, String)>,
     bindings: Vec<(Site, String)>,
 }
@@ -242,6 +336,7 @@ impl Tree {
         module: Module,
         src: &str,
         overridden: bool,
+        module_features: Features,
     ) -> Vec<ModuleSource> {
         self.modules.insert(module.clone());
         let file_path = Path::new(file);
@@ -257,9 +352,10 @@ impl Tree {
         let mut children = Vec::new();
         let mut at = module.clone();
         let mut braces = Scope::new();
-        let mut inline = Vec::new();
+        let mut inline = Vec::<InlineModule>::new();
         let mut foreign = None;
         let mut paths = ModulePaths::default();
+        let mut item_features = Features::default();
         let mut link_name = None;
         let mut public = false;
         let mut i = 0;
@@ -267,7 +363,11 @@ impl Tree {
         while i < t.len() {
             let is = |k: usize, w: &str| matches!(t.get(k), Some((Tok::Word(x), _)) if x == w);
             let punct = |k: usize, c| t.get(k).is_some_and(|x| x.0 == Tok::Punct(c));
-            let scope = || braces[inline.last().map_or(0, |d| d + 1)..].to_vec();
+            let scope = || braces[inline.last().map_or(0, |frame| frame.depth + 1)..].to_vec();
+            let inherited = inline
+                .last()
+                .map_or(&module_features, |frame| &frame.features);
+            let features = || inherited.and(&item_features);
             let site = || Site {
                 file: file.to_owned(),
                 module: at.clone(),
@@ -277,7 +377,10 @@ impl Tree {
                 Tok::Punct('{') => braces.push(i),
                 Tok::Punct('}') => {
                     braces.pop();
-                    if inline.last() == Some(&braces.len()) {
+                    if inline
+                        .last()
+                        .is_some_and(|frame| frame.depth == braces.len())
+                    {
                         inline.pop();
                         at.pop();
                     }
@@ -304,7 +407,15 @@ impl Tree {
                         i += 1;
                     }
                     if !inner && depth == 0 {
-                        paths.read_attr(&t[start..i - 1], false);
+                        let attr = &t[start..i - 1];
+                        if let [(Tok::Word(name), _), (Tok::Punct('('), _), args @ .., (Tok::Punct(')'), _)] =
+                            attr
+                        {
+                            if name == "cfg" {
+                                cfg_features(args, true, &mut item_features);
+                            }
+                        }
+                        paths.read_attr(attr, None);
                     }
                     continue;
                 }
@@ -323,43 +434,79 @@ impl Tree {
                     if let Some((Tok::Word(child), _)) = t.get(i + 1) {
                         let mut name = at.clone();
                         name.push(child.clone());
+                        let root = [(below.clone(), module_features.clone())];
+                        let directories = inline
+                            .last()
+                            .map_or(root.as_slice(), |frame| &frame.directories);
                         if punct(i + 2, '{') {
                             self.modules.insert(name.clone());
-                            inline.push(braces.len());
+                            let mut variants = Vec::new();
+                            for (dir, gate) in directories {
+                                let gate = gate.and(&item_features);
+                                if paths.fixed.is_none() {
+                                    variants
+                                        .push((dir.join(child), gate.and(&paths.default_features)));
+                                }
+                                let base = if inline.is_empty() { here } else { dir };
+                                for (path, gate) in paths.overrides(&gate) {
+                                    let path = portable_path(&base.join(path));
+                                    self.overrides.push((
+                                        site(),
+                                        name.clone(),
+                                        path.clone(),
+                                        gate.clone(),
+                                    ));
+                                    variants.push((PathBuf::from(path), gate));
+                                }
+                            }
+                            inline.push(InlineModule {
+                                depth: braces.len(),
+                                features: features(),
+                                directories: variants,
+                            });
                             at = name;
                         } else if punct(i + 2, ';') {
-                            let nested = at[module.len()..]
-                                .iter()
-                                .fold(below.clone(), |dir, part| dir.join(part));
-                            let dir = if inline.is_empty() { here } else { &nested };
-                            let defaults = if paths.fixed.is_none() {
-                                let mut files = vec![
-                                    portable_path(&nested.join(format!("{child}.{suffix}"))),
-                                    portable_path(
-                                        &nested.join(child).join(format!("mod.{suffix}")),
-                                    ),
-                                ];
-                                if suffix == "rt" {
-                                    files.push(portable_path(&nested.join(format!("{child}.rs"))));
+                            for (nested, gate) in directories {
+                                let gate = gate.and(&item_features);
+                                if gate.conflict {
+                                    continue;
                                 }
-                                files
-                            } else {
-                                Vec::new()
-                            };
-                            let explicit: BTreeSet<_> = paths
-                                .fixed
-                                .iter()
-                                .chain(&paths.conditional)
-                                .map(|path| portable_path(&dir.join(path)))
-                                .collect();
-                            for file in &explicit {
-                                self.overrides.push((site(), name.clone(), file.clone()));
+                                let dir = if inline.is_empty() { here } else { nested };
+                                let defaults = if paths.fixed.is_none() {
+                                    let mut files = vec![
+                                        portable_path(&nested.join(format!("{child}.{suffix}"))),
+                                        portable_path(
+                                            &nested.join(child).join(format!("mod.{suffix}")),
+                                        ),
+                                    ];
+                                    if suffix == "rt" {
+                                        files.push(portable_path(
+                                            &nested.join(format!("{child}.rs")),
+                                        ));
+                                    }
+                                    files
+                                } else {
+                                    Vec::new()
+                                };
+                                let explicit: Vec<_> = paths
+                                    .overrides(&gate)
+                                    .map(|(path, gate)| (portable_path(&dir.join(path)), gate))
+                                    .collect();
+                                for (file, gate) in &explicit {
+                                    self.overrides.push((
+                                        site(),
+                                        name.clone(),
+                                        file.clone(),
+                                        gate.clone(),
+                                    ));
+                                }
+                                children.push(ModuleSource {
+                                    module: name.clone(),
+                                    explicit,
+                                    defaults,
+                                    features: gate.and(&paths.default_features),
+                                });
                             }
-                            children.push(ModuleSource {
-                                module: name,
-                                explicit,
-                                defaults,
-                            });
                         }
                     }
                 }
@@ -377,12 +524,14 @@ impl Tree {
                         self.references.push(Reference {
                             site: site(),
                             scope: scope(),
+                            features: features(),
                             path,
                             import: Some((name, public)),
                         });
                     }
                     i = end;
                     paths = ModulePaths::default();
+                    item_features = Features::default();
                     public = false;
                     continue;
                 }
@@ -419,6 +568,7 @@ impl Tree {
                         self.references.push(Reference {
                             site: site(),
                             scope: scope(),
+                            features: features(),
                             path,
                             import: None,
                         });
@@ -428,6 +578,7 @@ impl Tree {
                 _ => {}
             }
             paths = ModulePaths::default();
+            item_features = Features::default();
             public = false;
             i += 1;
         }
@@ -438,35 +589,39 @@ impl Tree {
         let mut tree = Self::default();
         let mut pending = VecDeque::from([ModuleSource {
             module: Vec::new(),
-            explicit: BTreeSet::new(),
+            explicit: Vec::new(),
             defaults: vec![root.to_owned()],
+            features: Features::default(),
         }]);
         while let Some(ModuleSource {
             module,
             explicit,
             defaults,
+            features,
         }) = pending.pop_front()
         {
             // Read all literal overrides and the default if it exists. A module gated by
             // the same predicate as its path override may have no default source at all.
-            let default = defaults.iter().find_map(|f| read(f).map(|s| (f, s)));
+            let default = (!features.conflict)
+                .then(|| defaults.iter().find_map(|f| read(f).map(|s| (f, s))))
+                .flatten();
             assert!(
-                !explicit.is_empty() || default.is_some(),
+                features.conflict || !explicit.is_empty() || default.is_some(),
                 "module {} has no source at {defaults:?}",
                 module.join("::")
             );
-            if let Some((file, src)) = default.filter(|(file, _)| !explicit.contains(*file)) {
-                pending.extend(tree.visit(file, module.clone(), &src, false));
+            if let Some((file, src)) = default {
+                pending.extend(tree.visit(file, module.clone(), &src, false, features));
             }
-            for file in explicit {
+            for (file, features) in explicit {
                 let src = read(&file).unwrap_or_else(|| {
                     panic!("module {} has no source at {file}", module.join("::"))
                 });
-                pending.extend(tree.visit(&file, module.clone(), &src, true));
+                pending.extend(tree.visit(&file, module.clone(), &src, true, features));
             }
         }
         let source_dir = Path::new(root).parent().unwrap();
-        for (_, declared, file) in &tree.overrides {
+        for (_, declared, file, features) in &tree.overrides {
             if let Ok(relative) = Path::new(file).strip_prefix(source_dir) {
                 let without_extension = relative.with_extension("");
                 let natural = if without_extension.ends_with("mod") {
@@ -474,8 +629,14 @@ impl Tree {
                 } else {
                     &without_extension
                 };
-                let module = natural.iter().map(|s| s.to_str().unwrap().to_owned()).collect();
-                tree.override_targets.entry(declared.clone()).or_default().push(module);
+                let module = natural
+                    .iter()
+                    .map(|s| s.to_str().unwrap().to_owned())
+                    .collect();
+                tree.override_targets
+                    .entry(declared.clone())
+                    .or_default()
+                    .push((module, features.clone()));
             }
         }
         tree
@@ -485,12 +646,21 @@ impl Tree {
     /// a generic type from a sibling still crosses that sibling even if the type lives below it.
     fn targets(&self, source: usize) -> BTreeSet<Module> {
         let mut targets = BTreeSet::new();
-        let mut pending = vec![(source, self.references[source].path.clone(), Vec::new())];
-        while let Some((index, path, trail)) = pending.pop() {
+        let mut pending = vec![(
+            source,
+            self.references[source].path.clone(),
+            Vec::new(),
+            Features::default(),
+        )];
+        while let Some((index, path, trail, features)) = pending.pop() {
             if trail.contains(&index) {
                 continue;
             }
             let r = &self.references[index];
+            let features = features.and(&r.features);
+            if features.conflict {
+                continue;
+            }
             let mut trail = trail;
             trail.push(index);
             let at = &r.site.module;
@@ -506,7 +676,10 @@ impl Tree {
                 }
                 Some(head) => {
                     let local = |id: &usize| {
-                        self.references[*id].site.file == r.site.file && !trail.contains(id)
+                        let candidate = &self.references[*id];
+                        candidate.site.file == r.site.file
+                            && !trail.contains(id)
+                            && !features.and(&candidate.features).conflict
                     };
                     let binding = (0..=r.scope.len()).rev().find_map(|depth| {
                         self.imports
@@ -519,6 +692,7 @@ impl Tree {
                                 id,
                                 [&self.references[id].path, &path[1..]].concat(),
                                 trail.clone(),
+                                features.clone(),
                             ));
                         }
                         continue;
@@ -543,14 +717,17 @@ impl Tree {
                             id,
                             [&self.references[id].path, &target[j + 1..]].concat(),
                             trail.clone(),
+                            features.clone(),
                         ));
                     }
                 }
             }
             for j in 1..=target.len() {
                 if let Some(origins) = self.override_targets.get(&target[..j]) {
-                    for origin in origins {
-                        targets.insert([origin.as_slice(), &target[j..]].concat());
+                    for (origin, gate) in origins {
+                        if !features.and(gate).conflict {
+                            targets.insert([origin.as_slice(), &target[j..]].concat());
+                        }
                     }
                 }
             }
@@ -718,13 +895,29 @@ fn engine_violations(tree: &Tree, require_legacy: bool) -> BTreeSet<String> {
     let mut worker_name = false;
     for (index, r) in tree.references.iter().enumerate() {
         let from = &r.site.module;
-        if family(from).is_none()
+        let owner = family(from);
+        let wildcard_export = r
+            .import
+            .as_ref()
+            .is_some_and(|(name, public)| *public && name == "*");
+        if !wildcard_export
+            && owner.is_none()
             && !planning(from)
             && !has_prefix(from, &["engine::shared", "server::images"])
         {
             continue;
         }
         for target in tree.targets(index) {
+            if wildcard_export
+                && (target == ["engine"]
+                    || family(&target).is_some_and(|family| owner != Some(family)))
+            {
+                bad.insert(r.site.diagnostic(
+                    &target.join("::"),
+                    "wildcard re-export crosses model ownership",
+                ));
+                continue;
+            }
             let Some(rule) = engine_rule(from, &target) else {
                 continue;
             };
@@ -751,7 +944,7 @@ fn engine_violations(tree: &Tree, require_legacy: bool) -> BTreeSet<String> {
             }
         }
     }
-    for (site, _, file) in &tree.overrides {
+    for (site, _, file, _) in &tree.overrides {
         if let Some(rest) = file.strip_prefix("src/engine/") {
             let physical = segments(&format!(
                 "engine::{}",
@@ -804,7 +997,7 @@ fn rattle_import_violations(tree: &Tree, root: &str) -> BTreeSet<String> {
             bad.insert(r.site.diagnostic(&target.join("::"), rule));
         }
     }
-    for (site, _, file) in &tree.overrides {
+    for (site, _, file, _) in &tree.overrides {
         let Some(relative) = file.strip_prefix(root) else {
             bad.insert(site.diagnostic(file, "OpenRattle path override leaves its source tree"));
             continue;
@@ -1137,6 +1330,108 @@ fn conditional_module_paths_include_default_and_alternate_sources() {
         let expected = format!("{expected}: device dependency in planning or contracts");
         assert!(bad.contains(&expected), "missing {expected} in {bad:#?}");
     }
+}
+
+#[test]
+fn inline_conditional_path_walks_both_child_directories() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[
+            ("src/lib.rs", "mod engine;"),
+            ("src/engine.rs", "mod qwen3; mod qwen4 {}"),
+            (
+                "src/engine/qwen3.rs",
+                r#"
+            #[cfg_attr(feature = "demo", path = "alt")]
+            mod tests { mod hooks; }
+        "#,
+            ),
+            (
+                "src/engine/qwen3/tests/hooks.rs",
+                "use crate::engine::qwen4::DefaultHook;",
+            ),
+            (
+                "src/engine/alt/hooks.rs",
+                "use crate::engine::qwen4::DemoHook;",
+            ),
+        ],
+    );
+    let bad = engine_violations(&tree, false);
+    assert_eq!(bad.len(), 2, "{bad:#?}");
+    for (file, name) in [
+        ("src/engine/qwen3/tests/hooks.rs", "DefaultHook"),
+        ("src/engine/alt/hooks.rs", "DemoHook"),
+    ] {
+        let expected = format!(
+            "{file}:1 [engine::qwen3::tests::hooks] -> engine::qwen4::{name}: sibling family dependency"
+        );
+        assert!(bad.contains(&expected), "missing {expected} in {bad:#?}");
+    }
+}
+
+#[test]
+fn mutually_exclusive_feature_imports_do_not_mix_aliases() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        mod neutral { pub fn run() {} }
+        mod facade { pub use crate::switch::run as execute; }
+        mod switch {
+            #[cfg(all(feature = "demo", unix))]
+            pub use crate::engine::qwen4::run;
+            #[cfg(not(feature = "demo"))]
+            pub use crate::neutral::run;
+        }
+        mod engine {
+            mod qwen4 { pub fn run() {} }
+            mod qwen3 {
+                #[cfg(not(feature = "demo"))]
+                use crate::facade::execute;
+                #[cfg(feature = "demo")]
+                mod active { use crate::facade::execute; }
+            }
+        }
+    "#,
+        )],
+    );
+    let bad = engine_violations(&tree, false);
+    assert_eq!(bad.len(), 1, "{bad:#?}");
+    assert!(
+        bad.iter().any(|edge| edge
+            .ends_with("[engine::qwen3::active] -> engine::qwen4::run: sibling family dependency")),
+        "{bad:#?}"
+    );
+}
+
+#[test]
+fn wildcard_exports_cannot_hide_a_family_dependency() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        mod facade {
+            use crate::engine::qwen4 as sibling;
+            pub(crate) use sibling::*;
+            pub(crate) use crate::neutral::*;
+        }
+        mod neutral { pub fn shared() {} }
+        mod engine {
+            pub mod qwen4 { pub fn execute() {} }
+            mod qwen3 { use crate::facade::execute; }
+        }
+    "#,
+        )],
+    );
+    let bad = engine_violations(&tree, false);
+    assert_eq!(bad.len(), 1, "{bad:#?}");
+    assert!(
+        bad.iter().any(|edge| edge
+            .ends_with("[facade] -> engine::qwen4: wildcard re-export crosses model ownership")),
+        "{bad:#?}"
+    );
 }
 
 #[test]
