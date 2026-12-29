@@ -46,6 +46,15 @@ impl Bank {
     }
 }
 
+/// Transpose one complete BF16 matrix from N rows of K into K rows of N.
+/// The caller provides exactly `n * k * 2` bytes for the validated shape.
+pub(crate) fn transpose_bf16(src: &[u8], n: usize, k: usize) -> Vec<u8> {
+    debug_assert_eq!(src.len(), n * k * 2);
+    let mut out = vec![0; src.len()];
+    Bank { k, n, count: 1, code: 2 }.rows(src, 0, &mut out);
+    out
+}
+
 /// Writes the K rows from `k0` on that `out` holds. Eight source rows at a time, so a store writes
 /// eight neighbours, and a block of K rows at a time, which the second-level cache holds.
 fn transpose<T: Copy>(src: &[T], out: &mut [T], k: usize, n: usize, k0: usize) {
@@ -96,6 +105,23 @@ impl<'env> Pool<'_, 'env> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_bf16_transpose_preserves_every_byte_in_partial_blocks() {
+        let special = [0x0000u16, 0x8000, 0x0001, 0x807f, 0x7f80, 0xff80, 0x7f81, 0xffc1];
+        for (n, k) in [(3, 2), (9, 131), (17, 129), (1, 5), (0, 3), (3, 0)] {
+            let src: Vec<[u8; 2]> = (0..n * k)
+                .map(|i| special.get(i % 113).copied().unwrap_or(i as u16).to_le_bytes())
+                .collect();
+            let mut expected = Vec::with_capacity(src.len() * 2);
+            for column in 0..k {
+                for row in 0..n {
+                    expected.extend_from_slice(&src[row * k + column]);
+                }
+            }
+            assert_eq!(transpose_bf16(src.as_flattened(), n, k), expected, "{n} x {k}");
+        }
+    }
 
     #[test]
     fn every_value_moves_once_whatever_the_pieces() {

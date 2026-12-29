@@ -512,22 +512,12 @@ fn repack_fc_slabs(raw: &[u8], h: usize, taps: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Transpose a BF16 `[n, k]` matrix into `[k, n]` bytes on the host so the
-/// short GEMM form (`BLayout::Kn`) uploads once without a device round-trip.
-fn transpose_bf16(raw: &[u8], n: usize, k: usize) -> Result<Vec<u8>> {
-    if raw.len() != n * k * 2 {
-        return Err(format!("transpose size mismatch: {} != {}", raw.len(), n * k * 2).into());
+fn check_transpose_size(raw: &[u8], n: usize, k: usize) -> Result<()> {
+    let expected = n * k * 2;
+    if raw.len() != expected {
+        return Err(format!("transpose size mismatch: {} != {expected}", raw.len()).into());
     }
-    let mut out = vec![0u8; raw.len()];
-    for nn in 0..n {
-        for kk in 0..k {
-            let src = (nn * k + kk) * 2;
-            let dst = (kk * n + nn) * 2;
-            out[dst] = raw[src];
-            out[dst + 1] = raw[src + 1];
-        }
-    }
-    Ok(out)
+    Ok(())
 }
 
 fn bf16_slice(bytes: &[u8]) -> Vec<u16> {
@@ -576,11 +566,9 @@ fn conv_base_side_scaled(base_kernel: &[u8], side: usize, scale: f32) -> Vec<u8>
 /// the out-side output columns (`n/2 .. n`) by `out_scale` (`1.0` or an exact power of two
 /// `2^-(ka + kb)` to cancel an upstream FP8 projection with zero extra kernel).
 fn transpose_conv_proj_scaled(raw: &[u8], n: usize, k: usize, out_scale: f32) -> Result<Vec<u8>> {
-    if raw.len() != n * k * 2 {
-        return Err(format!("transpose size mismatch: {} != {}", raw.len(), n * k * 2).into());
-    }
+    check_transpose_size(raw, n, k)?;
     if out_scale == 1.0 {
-        return transpose_bf16(raw, n, k);
+        return Ok(direct_load::transpose_bf16(raw, n, k));
     }
     let half = n / 2;
     let mut out = vec![0u8; raw.len()];
@@ -725,7 +713,9 @@ pub(super) fn upload_draft_weights(
         "candidate_selector.hidden_projection.weight",
         &[u64::from(SELECTOR_RANK), u64::from(HIDDEN)],
     )?;
-    let hp_t = transpose_bf16(hp, SELECTOR_RANK as usize, HIDDEN as usize)?;
+    let (n, k) = (SELECTOR_RANK as usize, HIDDEN as usize);
+    check_transpose_size(hp, n, k)?;
+    let hp_t = direct_load::transpose_bf16(hp, n, k);
     up(session, d.select_w.hidden_proj_t, &hp_t)?;
     drop(hp_t);
 
@@ -1015,7 +1005,7 @@ impl super::fusion::Target for BlockTarget<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::muse_glimmer::direct::runtime::{bf16_bits_to_f32, f32_to_bf16_bits};
+    use crate::engine::muse_glimmer::direct::runtime::f32_to_bf16_bits;
 
     #[test]
     fn repack_fc_slabs_matches_per_tap_slices() {
@@ -1086,6 +1076,20 @@ mod tests {
     }
 
     #[test]
+    fn conv_proj_identity_keeps_special_bits_and_rejects_the_wrong_extent() {
+        let source = [0x8000u16, 0x0001, 0x7f81, 0xff80, 0xffc1, 0x0000].map(u16::to_le_bytes);
+        let expected = [0x8000u16, 0x7f81, 0xffc1, 0x0001, 0xff80, 0x0000].map(u16::to_le_bytes);
+        let raw = source.as_flattened();
+        assert_eq!(transpose_conv_proj_scaled(raw, 3, 2, 1.0).unwrap(), expected.as_flattened());
+        for scale in [1.0, 0.5] {
+            assert_eq!(
+                transpose_conv_proj_scaled(&raw[..10], 3, 2, scale).unwrap_err().to_string(),
+                "transpose size mismatch: 10 != 12"
+            );
+        }
+    }
+
+    #[test]
     fn conv_proj_out_half_scaling_is_exact_and_preserves_in_half() {
         let (n, k) = (8usize, 4usize);
         let mut raw = Vec::with_capacity(n * k * 2);
@@ -1096,18 +1100,21 @@ mod tests {
             }
         }
         let scale = 2f32.powi(-9);
-        let plain = transpose_bf16(&raw, n, k).unwrap();
+        raw[..2].copy_from_slice(&0x8000u16.to_le_bytes());
+        raw[2..4].copy_from_slice(&0x7f81u16.to_le_bytes());
         let scaled = transpose_conv_proj_scaled(&raw, n, k, scale).unwrap();
         for kk in 0..k {
             for nn in 0..n {
-                let off = (kk * n + nn) * 2;
-                let a = bf16_bits_to_f32(u16::from_le_bytes([plain[off], plain[off + 1]]));
-                let b = bf16_bits_to_f32(u16::from_le_bytes([scaled[off], scaled[off + 1]]));
-                if nn < n / 2 {
-                    assert_eq!(a.to_bits(), b.to_bits());
+                let src = (nn * k + kk) * 2;
+                let dst = (kk * n + nn) * 2;
+                let bits = u16::from_le_bytes([raw[src], raw[src + 1]]);
+                let expected = if nn < n / 2 {
+                    bits
                 } else {
-                    assert_eq!(b, a * scale);
-                }
+                    // All scaled inputs are normal, so the exact change is nine exponent steps.
+                    bits - (9 << 7)
+                };
+                assert_eq!(scaled[dst..dst + 2], expected.to_le_bytes());
             }
         }
     }

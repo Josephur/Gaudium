@@ -1,9 +1,10 @@
 //! Replay the actual gate/up → SwiGLU → down data path. Only the slot
 //! permutation is resolved by the capture. Both intermediate rows stay on chip.
 use super::{
-    abi, device, read_capture, rows, tensors, transpose_bf16, ACT, DOWN, EXPERTS, EXPERT_MAGIC, HEADER,
+    abi, device, read_capture, rows, tensors, ACT, DOWN, EXPERTS, EXPERT_MAGIC, HEADER,
     MATRIX, OUT, PAYLOAD, POISON, ROW,
 };
+use crate::engine::direct_load::transpose_bf16;
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE, SRAM_BYTES};
 use g2cf_exec::kernel::Kernel;
 use g2cf_exec::packets::{self, Group, Job, MmeTpcMme, PacketError};
@@ -75,15 +76,15 @@ impl<'a> Reference<'a> {
     }
 
     pub fn weights(&self) -> (Vec<u8>, Vec<u8>) {
-        let transpose = |bytes: &[u8], width, row, out| {
+        let transpose = |bytes: &[u8], width, n, k| {
             bytes
                 .chunks_exact(width)
-                .flat_map(|w| transpose_bf16(w, row, out))
+                .flat_map(|w| transpose_bf16(w, n, k))
                 .collect::<Vec<_>>()
         };
         (
-            transpose(self.w12, MATRIX, ROW, OUT),
-            transpose(self.w3, DOWN, ACT, ROW),
+            transpose(self.w12, MATRIX, OUT / 2, ROW / 2),
+            transpose(self.w3, DOWN, ROW / 2, ACT / 2),
         )
     }
 }
@@ -418,6 +419,29 @@ pub(super) fn tpc_page(page: Span, launch: &g2cf_exec::tpc::Launch) -> Result<(J
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_weights_transpose_each_expert_without_moving_it() {
+        let fixture = |n, k| {
+            let stride = n * k * 2;
+            let mut source = vec![0; 2 * stride];
+            let mut expected = vec![0; source.len()];
+            for (expert, row, column, bits) in
+                [(0, 1, 3, 0x8000u16), (1, n - 1, k - 2, 0x7f81)]
+            {
+                let src_at = expert * stride + (row * k + column) * 2;
+                let dst_at = expert * stride + (column * n + row) * 2;
+                source[src_at..][..2].copy_from_slice(&bits.to_le_bytes());
+                expected[dst_at..][..2].copy_from_slice(&bits.to_le_bytes());
+            }
+            (source, expected)
+        };
+        let (w12, gate_up) = fixture(OUT / 2, ROW / 2);
+        let (w3, down) = fixture(ROW / 2, ACT / 2);
+        let replay = Reference { input: &[], w12: &w12, w3: &w3, outputs: [&[]; 3], combine: &[] };
+        assert_eq!(replay.weights(), (gate_up, down));
+    }
+
     #[test]
     fn checked_chain_binds_both_slots_and_rejects_bad_commands() {
         let mut hbm = Arena::hbm(0x1001_6000_5000_0000, 64 << 20).unwrap();
