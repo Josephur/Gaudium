@@ -112,10 +112,10 @@ impl ProfRt {
 }
 
 /// Opens the trace of `--profile-steps` for an engine that traces its prefill launches only
-/// (decode windows are refused, as is a load without a card or with lanes): the profiler and its
+/// (decode windows are refused, as is a load with lanes): the profiler and its
 /// trace buffer, allocated in tracked HBM before the engine's plan reads the free HBM.
 pub(crate) fn open_prefill_only(
-    dev: Option<&mut HpuDevice>,
+    dev: &mut HpuDevice,
     windows: &[crate::synapse::profiler::ProfileWindow],
     lanes: usize,
     label: &'static str,
@@ -124,9 +124,6 @@ pub(crate) fn open_prefill_only(
         return Ok(None);
     }
     prefill_only_windows(windows, lanes, label)?;
-    let Some(dev) = dev else {
-        return Ok(None);
-    };
     let prof = Profiler::new(dev.device_id(), windows.to_vec()).map_err(|e| format!("profiler: {e}"))?;
     let bytes = prof
         .required_bytes()

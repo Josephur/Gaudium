@@ -241,26 +241,34 @@ impl BatchLaneServer for FakeServer {
     }
 
     fn close(self, left: Left) -> Reply<()> {
-        Err(format!("{left:?} closed after {}", self.clears))
+        if self.clears == 0 {
+            Ok(())
+        } else {
+            Err(format!("{left:?} closed after {}", self.clears))
+        }
     }
 }
 
-/// A server is closed however serving it ended, and the first failure is the one reported.
+/// A server is closed however serving it ended, with both failures reported in order.
 #[test]
-fn an_open_server_is_always_closed() {
+fn cleanup_errors_from_serving_and_closing_the_batch_server() {
     let cfg = EngineConfig::new("m".into(), "k".into());
-    let run = |end: Reply<Left>| {
+    let run = |end: Reply<Left>, close_fails| {
         let o = Opening { cfg: &cfg, h6: Path::new("h6"), lanes: 3, parent: None };
         open_serve_close::<FakeServer>(o, &mut |srv| {
             assert_eq!(srv.hbm_bytes(), [3; 5]);
-            srv.clear_all();
+            if close_fails {
+                srv.clear_all();
+            }
             end.clone()
         })
     };
     for left in [Left::Whole, Left::Refused] {
-        assert_eq!(run(Ok(left)).unwrap_err(), format!("Direct batch close: {left:?} closed after 1"));
+        assert_eq!(run(Ok(left), false), Ok(()));
+        assert_eq!(run(Ok(left), true), Err(format!("Direct batch close: {left:?} closed after 1")));
     }
-    assert_eq!(run(Err("link".into())).unwrap_err(), "link");
+    assert_eq!(run(Err("link lost".into()), false), Err("link lost".into()));
+    assert_eq!(run(Err("link lost".into()), true), Err("link lost; then Direct batch close: Whole closed after 1".into()));
 }
 
 /// A server whose requests run until they are cancelled or reach their length: `quiet` steps
@@ -332,7 +340,7 @@ fn proxy_on(profile: WorkerProfile, link: Link, lanes: usize) -> Proxy {
         profile,
         link,
         // `Drop` waits for a child: one that has already ended.
-        child: std::process::Command::new("true").spawn().unwrap(),
+        child: crate::engine::direct_left::Launched::for_test(std::process::Command::new("true").spawn().unwrap()),
         spec,
         max_ctx: 4096,
         lanes,

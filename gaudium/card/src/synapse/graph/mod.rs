@@ -6,14 +6,6 @@
 //! live in `gaudium_base::graph`. This module adds only Synapse recipe compilation, caching,
 //! fingerprinting, and launch runtime methods on its thin [`GraphBuilder`] wrapper.
 
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PreparedDecodeRecipe {
-    Cached,
-    Built,
-    Contended,
-}
-
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
@@ -38,8 +30,7 @@ pub use gaudium_base::graph::{
     NodeId, NodeIoView, PersistentPlace, SectionId, TensorId, TensorView,
 };
 pub use recipe::{
-    load_cached_parallel, load_cached_parallel_held, recipe_load_threads, CachedRecipe,
-    CompiledRecipe, PreparedLaunch,
+    load_cached_parallel, recipe_load_threads, CachedRecipe, CompiledRecipe, PreparedLaunch,
 };
 
 /// Synapse recipe-compilation wrapper around the neutral [`gaudium_base::graph::GraphBuilder`].

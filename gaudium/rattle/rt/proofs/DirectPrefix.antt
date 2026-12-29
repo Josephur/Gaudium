@@ -1,0 +1,32 @@
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod DirectPrefix ⦃this_target : ThisTarget⦄ where
+-- The two slice-element goals of `direct_prefix::plan::write_slot` that the default tactic
+-- leaves: reading an untouched index or any index after a bounded write to `out`.
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, at_set_other
+from Rattle.gaudium_rt.crate.needs use
+    direct_prefix-plan-write_slot-returns-clause-untouched-goal,
+    direct_prefix-plan-write_slot-returns-clause-at_any-goal
+
+pub direct_prefix-plan-write_slot-returns-clause-untouched {𝓁} :
+    direct_prefix-plan-write_slot-returns-clause-untouched-goal {𝓁}
+direct_prefix-plan-write_slot-returns-clause-untouched known = λ at differs.
+  elim known.if-idx-len.branch [
+    | inl written ↦ grind (written.out-is, known.end-out, at_set_other known.args.out.old known.args.idx at known.args.val differs)
+    | inr kept ↦ grind (kept.out-is, known.end-out)
+  ]
+
+pub direct_prefix-plan-write_slot-returns-clause-at_any {𝓁} :
+    direct_prefix-plan-write_slot-returns-clause-at_any-goal {𝓁}
+direct_prefix-plan-write_slot-returns-clause-at_any known = λ at t found.
+  elim known.if-idx-len.branch [
+    | inl written ↦
+      elim (at_set known.args.out.old known.args.idx at known.args.val (grind (written.out-is, known.end-out, found))) [
+        | inl hit ↦ inl (hit.0, hit.1)
+        | inr miss ↦ inr (miss.0, miss.1)
+      ]
+    | inr kept ↦
+      inr (
+        λ same. grind (same, kept.if-idx-len.is, known.len.ensures.value, at_bound known.args.out.old at {x = t} (grind (kept.out-is, known.end-out, found))),
+        grind (kept.out-is, known.end-out, found)
+      )
+  ]

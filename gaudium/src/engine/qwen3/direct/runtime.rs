@@ -18,7 +18,7 @@ use super::{Ask, Event, Load, Prepared, Request};
 use crate::engine::direct_batch_pick::NO_PICK;
 use crate::engine::direct_batch_worker::Serve;
 use crate::engine::direct_row_list;
-use crate::engine::direct_close::{keep_closed, Failed, Left};
+use crate::engine::direct_close::{both, keep_closed, Failed, Left};
 use crate::engine::direct_experts::reports::{self, Counters};
 use crate::engine::direct_refusal::settled_or_noted;
 use crate::engine::direct_load::check_stop;
@@ -27,6 +27,7 @@ use crate::engine::direct_lanes::Stride;
 use crate::engine::direct_spare::{fill, ByWidth};
 use crate::engine::direct_trace::tally;
 use crate::engine::insight::direct::{
+    lanes::LaneTaps,
     observer::{Observer, Reports},
     DirectPlan, InPlace, Step, Taps, VerifiedArcs,
 };
@@ -2634,25 +2635,17 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                     *prefix = cache.stats();
                 }
             }
-            if let Some(observer) = runner.observer.as_deref_mut() {
-                observer.finish()?;
-            }
-            live.end_request_with(match &result {
-                Ok(Event::Done(r, ..)) if r.stopped_by_cancel => "cancelled",
-                Ok(Event::Done(..)) => "done",
-                _ => "error",
-            });
-            match result {
-                Ok(event) => {
-                    let _ = reply.send(Ok(event));
-                }
-                Err(e) => {
-                    let failed = Failed::from(e);
-                    let failed = runner.reading.map_or(failed.clone(), |rows| failed.reading(rows));
-                    let _ = reply.send(Err(failed.to_string()));
-                    left = failed.closed_as_usual()?;
-                    break;
-                }
+            let finished = runner.observer.as_deref_mut().map_or(Ok(()), Observer::finish);
+            if let Some(end) = answered(
+                result,
+                finished,
+                runner.reading,
+                &load.teardown,
+                |status| live.end_request_with(status),
+                |told| { let _ = reply.send(told); },
+            )? {
+                left = end;
+                break;
             }
         }
         if runner.steer_verified_steps > 0 {
@@ -2671,12 +2664,11 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     let work = work.map_err(|e| if serving { e } else { settled_or_noted(e.to_string(), &mut s, &load.teardown).into() });
     // No command or readout may outlive any of its tensor bindings.
     live.set_phase("closing", format!("retiring Direct {source} hooks"));
-    let retired = hooks.map(nic::Hooks::close).transpose().and(readers.map(|r| Ok(r.close()?)).transpose());
+    let retired = retire_readers(hooks.map_or(Ok(()), nic::Hooks::close), readers.map(LaneTaps::close));
     live.set_phase("closing", format!("releasing Direct {source}"));
-    if let Some(encoder) = encoder.filter(|_| !matches!(work, Ok(Left::Refused))) {
-        encoder.release(&mut s);
-    }
-    let close = reports::end(s, looked);
+    let left = *work.as_ref().unwrap_or(&Left::Whole);
+    let released = left.verified(|| encoder.map_or(Ok(()), |e| e.release(&mut s)));
+    let close = both(released, reports::end(s, looked));
     #[cfg(feature = "rapid-family")]
     if rapid_config.is_some() {
         crate::engine::rapid_family::drained(work.is_err(), retired.is_ok() && close.is_ok());
@@ -2684,14 +2676,166 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     ended(source, retired, close, work, &load.teardown)
 }
 
+/// Ends a request behind the last readouts of its observer: `end` closes it on the dashboard and `send` answers
+/// its client, each once and ahead of every step of a close. `None`: the owner goes on with the next request.
+/// `rows`: how far a prompt was read that failed.
+// TODO(rusty-bends-overhaul): readouts that did not end stop the owner with an error, whatever the request came
+// to, and neither error hides the other. An error that keeps the card closed is noted before anybody is told.
+fn answered(
+    result: Result<Event>,
+    finished: std::result::Result<(), String>,
+    rows: Option<usize>,
+    teardown: &crate::engine::direct_close::Teardown,
+    end: impl FnOnce(&str),
+    send: impl FnOnce(std::result::Result<Event, String>),
+) -> Result<Option<Left>> {
+    end(match (&result, &finished) {
+        (Ok(Event::Done(r, ..)), Ok(())) if r.stopped_by_cancel => "cancelled",
+        (Ok(Event::Done(..)), Ok(())) => "done",
+        _ => "error",
+    });
+    let failed = match result {
+        Ok(event) if finished.is_ok() => {
+            send(Ok(event));
+            return Ok(None);
+        }
+        Ok(Event::Rejected(why)) => Some(Failed::from(why)),
+        Ok(_) => None,
+        Err(e) => {
+            let failed = Failed::from(e);
+            Some(rows.map_or(failed.clone(), |rows| failed.reading(rows)))
+        }
+    };
+    let (why, left) = match (failed, finished) {
+        (Some(failed), Ok(())) => (failed.to_string(), failed.closed_as_usual()),
+        (failed, finished) => {
+            let readouts = finished.err().unwrap_or_default();
+            let why = match failed.map(|f| f.to_string()) {
+                Some(first) if first.contains(&readouts) => first,
+                Some(first) => format!("{first}; then {readouts}"),
+                None => readouts,
+            };
+            (why.clone(), Err(Failed::from(why)))
+        }
+    };
+    if left.is_err() {
+        keep_closed(teardown, why.clone());
+    }
+    send(Err(why));
+    Ok(Some(left?))
+}
+
+/// A request and the end of its readouts, each well or failed: one end on the dashboard and one answer that tells
+/// every error, sent when the note that keeps the card closed is there.
+#[cfg(test)]
+#[test]
+fn a_failed_end_of_the_readouts_keeps_the_error_of_the_request() {
+    use std::cell::RefCell;
+    const READOUTS: &str = "observer worker stopped";
+    let done = |stopped_by_cancel| Ok(Event::Done(Box::new(GenReport { stopped_by_cancel, ..Default::default() }), None, None));
+    let refused = || Err(Failed::step_refused("routing mismatch").into());
+    let again = Failed::step_refused("routing mismatch").to_string();
+    let both = |first: &str| format!("{first}; then {READOUTS}");
+    // (the request, whether its readouts end, the dashboard's word, what the client is told, what keeps the card closed)
+    type Case = (Result<Event>, bool, &'static str, Option<String>, bool);
+    let cases: [Case; 11] = [
+        (done(false), true, "done", None, false),
+        (done(true), true, "cancelled", None, false),
+        (Ok(Event::Rejected("no candidate".into())), true, "error", None, false),
+        (refused(), true, "error", Some(again.clone()), false),
+        (Err("completion timeout".into()), true, "error", Some("completion timeout".into()), true),
+        (done(false), false, "error", Some(READOUTS.into()), true),
+        (done(true), false, "error", Some(READOUTS.into()), true),
+        (Ok(Event::Rejected("no candidate".into())), false, "error", Some(both("no candidate")), true),
+        (refused(), false, "error", Some(both(&again)), true),
+        (Err("completion timeout".into()), false, "error", Some(both("completion timeout")), true),
+        (Err(READOUTS.into()), false, "error", Some(READOUTS.into()), true),
+    ];
+    for (result, ends, status, told, closed) in cases {
+        let teardown = crate::engine::direct_close::Teardown::default();
+        let (ends_told, sent) = (RefCell::new(vec![]), RefCell::new(vec![]));
+        let next = answered(
+            result,
+            if ends { Ok(()) } else { Err(READOUTS.into()) },
+            None,
+            &teardown,
+            |s| ends_told.borrow_mut().push(s.to_owned()),
+            |r| sent.borrow_mut().push((r.err(), teardown.lock().unwrap().clone())),
+        );
+        assert_eq!(*ends_told.borrow(), [status]);
+        let note = told.clone().filter(|_| closed);
+        assert_eq!(*sent.borrow(), [(told.clone(), note.clone())]);
+        match next {
+            Ok(None) => assert!(told.is_none()),
+            Ok(Some(left)) => assert!(!closed && told.is_some() && left == Left::Whole),
+            // (the owner's own end leaves the note as it is, also behind a clean close)
+            Err(e) => {
+                assert!(closed);
+                let run = ended("Qwen3", Ok(()), Ok(()), Err(e), &teardown).unwrap_err();
+                assert_eq!((Some(run.to_string()), teardown.lock().unwrap().clone()), (told, note));
+            }
+        }
+    }
+    // The rows a failed read got to are told too, ahead of the readouts.
+    let teardown = crate::engine::direct_close::Teardown::default();
+    let read = answered(Err("completion timeout".into()), Err(READOUTS.into()), Some(4096), &teardown, |_| (), |_| ());
+    assert_eq!(read.unwrap_err().to_string(), both(&Failed::from("completion timeout").reading(4096).to_string()));
+    // A close that fails behind both keeps both in the note, in their order.
+    let why = teardown.lock().unwrap().clone().unwrap();
+    let run = ended("Qwen3", Ok(()), Err("D2H did not drain".into()), Err(why.clone().into()), &teardown);
+    let left = teardown.lock().unwrap().clone().unwrap();
+    assert_eq!(run.unwrap_err().to_string(), left);
+    assert!(left.starts_with(&why) && left.contains("D2H did not drain"), "{left}");
+}
+
+fn retire_readers(hooks: Result<()>, readers: Option<std::result::Result<(), String>>) -> Result<Option<()>> {
+    let had_readers = readers.is_some();
+    both(hooks, readers.unwrap_or(Ok(()))).map(|()| had_readers.then_some(()))
+}
+
+#[cfg(test)]
+#[test]
+fn cleanup_errors_from_qwen3_nic_and_reader_close() {
+    assert!(matches!(retire_readers(Ok(()), None), Ok(None)));
+    assert!(matches!(retire_readers(Ok(()), Some(Ok(()))), Ok(Some(()))));
+    for (hooks, readers, want) in [
+        (Err("NIC close failed".into()), Some(Ok(())), "NIC close failed"),
+        (Ok(()), Some(Err("reader close failed".into())), "reader close failed"),
+        (Err("NIC close failed".into()), Some(Err("reader close failed".into())), "NIC close failed; then reader close failed"),
+    ] {
+        assert_eq!(retire_readers(hooks, readers).unwrap_err().to_string(), want);
+    }
+}
+
+/// An encoder whose programs were not released is told beside the session, and neither hides the request.
+#[cfg(test)]
+#[test]
+fn cleanup_errors_from_the_qwen3_encoder_and_session() {
+    for (left, tried) in [(Left::Whole, true), (Left::Refused, false)] {
+        let mut asked = false;
+        let released = left.verified(|| {
+            asked = true;
+            Err::<(), Box<dyn std::error::Error>>("encoder release failed".into())
+        });
+        let teardown = crate::engine::direct_close::Teardown::default();
+        let run = ended("Qwen3", Ok(()), both(released, Err::<(), _>("session close failed")), Err("request failed".into()), &teardown);
+        let told = run.unwrap_err().to_string();
+        assert_eq!((asked, told.contains("encoder release failed")), (tried, tried), "{told}");
+        assert!(told.starts_with("request failed") && told.contains("session close failed"), "{told}");
+        assert_eq!(teardown.lock().unwrap().as_ref(), Some(&told));
+    }
+}
+
 /// How an owner ends: where its readers or its session did not close, the card stays closed, whatever
 /// its `work` came to.
 // TODO(rusty-bends-overhaul): no session is left unclosed without a note that keeps the card closed.
 fn ended(source: &str, retired: Result<impl std::fmt::Debug>, close: Result<()>, work: Result<Left>, teardown: &crate::engine::direct_close::Teardown) -> Result<()> {
     if retired.is_err() || close.is_err() {
-        let why = format!(
-            "Direct {source} teardown failed, NIC {retired:?}, owner {close:?}, request {work:?}"
-        );
+        let why = format!("Direct {source} teardown failed, NIC {retired:?}, owner {close:?}");
+        let why = match work {
+            Ok(left) => format!("{why}, request {left:?}"),
+            Err(e) => format!("{e}, {why}"),
+        };
         return Err(keep_closed(teardown, why).into());
     }
     work.map(drop)
@@ -2711,6 +2855,19 @@ fn a_missing_first_report_keeps_the_card_closed() {
         let run = ended("Qwen3", Ok(()), reports::end(s, looked), work, &teardown);
         assert_eq!((run.is_err(), teardown.lock().unwrap().is_some()), (missing, note));
     }
+}
+
+/// A request that failed and a session that did not close are both told, the request's error first and as
+/// its client got it.
+#[cfg(test)]
+#[test]
+fn a_failed_close_keeps_the_error_of_the_request() {
+    const READ: &str = "calibration read: \"L0_h\"\ncompletion timeout";
+    let teardown = crate::engine::direct_close::Teardown::default();
+    let run = ended("Qwen3", Ok(()), Err("D2H did not drain".into()), Err(READ.into()), &teardown);
+    let left = teardown.lock().unwrap().clone().unwrap();
+    assert_eq!(run.unwrap_err().to_string(), left);
+    assert!(left.starts_with(READ) && left.matches("completion timeout").count() == 1 && left.contains("D2H did not drain"), "{left}");
 }
 
 // A linear verify step commits a contiguous prefix. Its last row supplies
@@ -4343,12 +4500,16 @@ mod prompt_tests {
         use crate::engine::{
             direct_batch_pick::HostRows,
             direct_batch_worker::BatchLaneAdmit,
-            direct_lanes::{LaneEngine, LaneLoop},
+            direct_lanes::{LaneEngine, LaneLoop, LaneProgress},
+            direct_owner::LaneViews,
             lane_reuse::Kept,
             GenParams,
         };
+        use crate::live_report::LiveReporter;
 
         struct SerialMock {
+            views: LaneViews,
+            live: LiveReporter,
             layout: Layout,
             tiling: Tiling,
             lanes: usize,
@@ -4373,6 +4534,8 @@ mod prompt_tests {
                     pairs: layout.pairs(),
                 };
                 Self {
+                    views: LaneViews::new(lanes as u32),
+                    live: LiveReporter::disabled(),
                     layout,
                     tiling,
                     lanes,
@@ -4476,11 +4639,8 @@ mod prompt_tests {
 
             fn argmax_batch(&mut self) -> Result<Vec<u32>> { Ok(vec![1; self.lanes]) }
             fn logit_rows(&mut self) -> Result<Vec<u8>> { Ok(Vec::new()) }
-            fn lane_admitted(&mut self, _lane: usize, _prompt_len: usize) {}
-            fn lane_drafted(&mut self, _drafts: usize) {}
-            fn lane_advanced(&mut self, _lane: usize, _pos: usize, _elapsed: Duration) {}
+            fn progress(&mut self) -> LaneProgress<'_> { (&mut self.views, &self.live) }
             fn lane_retired(&mut self, _lane: usize) {}
-            fn lanes_stepped(&mut self) {}
             fn lanes_cleared(&mut self) {}
         }
 

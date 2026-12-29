@@ -36,7 +36,7 @@ mod tests;
 
 use super::{Bindings, DraftPlan, Element, Geometry, Kernel, Operand, FOLD_SUM, WIDTHS};
 use crate::engine::qwen4::direct::{
-    abi::{grid, pin, Signature},
+    abi::{grid, pin, signature, Signature},
     Program,
 };
 use crate::engine::direct_dflash2::CAST;
@@ -79,7 +79,7 @@ const SILU_PIN: [u8; 48] = pin("22a0fb90dda7325eac362797a87549a84d97bf114720cea6
 // program its own validator and keeps descriptors and checks in sync.
 macro_rules! program {
     ($file:expr, $pin:expr, $space:expr, $scalars:expr, $($op:expr => $dims:expr),+ $(,)?) => {{
-        const ABI: Signature = Signature::new(&[$($op),+], &[$(&$dims),+], &$scalars, $space);
+        const ABI: Signature = signature!(&[$($op),+], &[$(&$dims),+], &$scalars, $space);
         ABI.program($file, $pin, |args, scalars, space| {
             ABI.check(args, scalars, space)
         })

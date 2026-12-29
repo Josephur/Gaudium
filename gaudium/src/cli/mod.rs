@@ -5,7 +5,9 @@ use std::io::Write;
 use std::path::Path;
 use std::process;
 
+mod arguments;
 mod commands;
+mod direct;
 mod generate;
 mod options;
 mod serve;
@@ -25,7 +27,7 @@ use commands::{
 use generate::run_generate;
 use options::parse_force_tokens;
 use serve::run_serve;
-use turn::Turn;
+use turn::{Task, Turn};
 
 /// The commands that read their arguments by place, with the fewest and the most arguments
 /// each takes. One that is not named here never runs, nor one with another number of them.
@@ -57,11 +59,20 @@ pub(crate) fn run() {
     if workers::try_dispatch(&args) {
         return;
     }
-    let Some(setup) = options::parse_front(&mut args) else {
+    let Some((front, setup)) = options::parse_front(&mut args) else {
         return;
     };
+    if args.len() == 2 && args[1] == "--help-all" {
+        usage::print_reference();
+        return;
+    }
+    let task = args.get(1).and_then(|word| Task::parse(word));
+    if let Some(task) = task {
+        // Normalize the command word only. The selected parser owns every argument after it.
+        args[1] = task.selector().into();
+    }
     let rest = &args[1..];
-    let mut turn = Turn::new(setup);
+    let mut turn = Turn::new(task, front, setup);
     if args.len() >= 3 && args[1] == "--vision-suite" {
         match turn.offer(&["--vision-suite"], |turn| run_vision_suite(rest, turn)) {
             Some(Ok(true)) => return,
@@ -84,7 +95,7 @@ pub(crate) fn run() {
     }
     if let Some(done) = turn.offer(&["--fp8-calibrate"], |turn| run_fp8_calibrate(rest, turn)) {
         if let Err(e) = done {
-            eprintln!("FP8 CALIBRATE FAIL: {e}");
+            gaudium::engine::direct_left::tell(format_args!("FP8 CALIBRATE FAIL: {e}"));
             process::exit(1);
         }
         return;
@@ -137,17 +148,23 @@ pub(crate) fn run() {
     let mode = args.get(1).map(String::as_str);
     let placed = mode.and_then(|word| BY_PLACE.iter().find(|(name, ..)| *name == word));
     if turn.asked_without_a_parser(&args, placed.is_some()) {
-        usage::print_usage();
+        let help = placed.map_or(usage::print_usage as fn(), |(name, ..)| usage::command_help(name));
+        help();
         return;
     }
-    // (refused before the global options take effect, as is a wrong number of arguments)
-    let fits = placed.is_some_and(|(_, least, most)| (*least..=*most).contains(&(args.len() - 2)));
+    // Check the positional arguments before applying the global options.
+    let fits = placed.is_some_and(|(_, least, most)| (*least..=*most).contains(&(args.len() - 2)))
+        && (mode != Some("--inspect-model") || args.get(2).is_some_and(|path| !path.is_empty()));
     if let Some(word) = mode.filter(|_| !fits) {
-        eprintln!("FAIL: unknown or incomplete command '{word}'. See --help");
+        if matches!(task, Some(Task::Inspect)) {
+            eprintln!("FAIL: inspect requires one checkpoint path. See gaudium inspect --help");
+        } else {
+            eprintln!("FAIL: unknown or incomplete command '{word}'. See --help");
+        }
         process::exit(2);
     }
     turn.begin_by_place(mode);
-    if args.len() == 3 && args[1] == "--inspect-model" {
+    if mode == Some("--inspect-model") {
         if let Err(e) = inspect_model(Path::new(&args[2])) {
             eprintln!("FAIL: {e}");
             process::exit(1);

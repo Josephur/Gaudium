@@ -8,18 +8,17 @@ use super::{Edit, Patch, Selection};
 use crate::engine::fp8_pack::default_fp8_dir;
 use crate::engine::EngineConfig;
 use crate::json::quote_json;
+use crate::own_files::{self, OwnFolder};
 use crate::safetensors::SafetensorsStore;
 use crate::synapse::recipe_cache::Sha256;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 const PREFIX: &str = "gaudium-edited-";
-const LOCK: &str = "in-use";
 const INDEX: &str = "model.safetensors.index.json";
 /// Matrices that are edited at a time.
 const AHEAD: usize = 8;
@@ -46,18 +45,11 @@ pub fn is_edited(model_dir: &Path) -> bool {
 /// The folder of an edited checkpoint. It is gone with this value.
 #[derive(Debug)]
 pub struct View {
-    root: PathBuf,
     dir: PathBuf,
     /// The checkpoint and the digest of the edits.
     of: (PathBuf, String),
-    /// The folder is this process's while the lock is held.
-    _lock: File,
-}
-
-impl Drop for View {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
+    /// What `dir` lies in.
+    _root: OwnFolder,
 }
 
 /// One matrix of an edited tensor: its bytes in the checkpoint and what is done to them.
@@ -171,14 +163,9 @@ impl View {
 
     /// A folder with links to everything in `model` but its index.
     fn folder(model: &Path, place: &Path, digest: String) -> std::io::Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::path::absolute(place)?.join(format!("{PREFIX}{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        fs::create_dir(&root)?;
-        let lock = File::create_new(root.join(LOCK));
-        let lock = lock.and_then(|f| f.try_lock().map(|()| f).map_err(std::io::Error::from));
-        let lock = lock.inspect_err(|_| drop(fs::remove_dir_all(&root)))?;
-        let dir = root.join(model.file_name().unwrap_or("model".as_ref()));
-        let made = Self { root, dir, of: (model.into(), digest), _lock: lock };
+        let root = OwnFolder::new(place, PREFIX)?;
+        let dir = root.path().join(model.file_name().unwrap_or("model".as_ref()));
+        let made = Self { dir, of: (model.into(), digest), _root: root };
         fs::create_dir(&made.dir)?;
         for entry in fs::read_dir(model)? {
             let name = entry?.file_name();
@@ -211,15 +198,8 @@ fn room(need: u64, free: u64) -> Result<(), String> {
 
 /// Removes the folders in `place` whose process ended without doing so. A server does it when it
 /// starts, every process before it makes one.
-// TODO(rusty-bends-overhaul): a folder goes only while this process holds its lock.
 pub fn clear_left(place: &Path) {
-    let Ok(all) = fs::read_dir(place) else { return };
-    for root in all.flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(PREFIX))).map(|e| e.path()) {
-        let lock = File::open(root.join(LOCK)).ok().filter(|f| f.try_lock().is_ok());
-        if lock.is_some() {
-            let _ = fs::remove_dir_all(&root);
-        }
-    }
+    own_files::clear_left(place, PREFIX);
 }
 
 fn digest(edits: &Edits) -> String {

@@ -175,11 +175,15 @@ impl<M: Prepare> Prepare for Pinned<'_, M> {
         };
         let how = match self.spares.get(*at) {
             Some((name, how)) if name == what => *how,
-            _ => return Err(format!("{what} is not spare program {at} of the control's build").into()),
+            _ => return Err(rapid_family::RebindError::Refused(format!("{what} is not spare program {at} of the control's build").into()).into()),
         };
         *at += 1;
         match how {
-            Spare::Made => Ok(Some(self.on.make(what, f).map_err(|e| format!("spare program of the control's build: {e}"))?)),
+            Spare::Made => self.on.make(what, f).map(Some).map_err(|e| {
+                crate::engine::direct_prefix::preparation_context(e, |e| {
+                    format!("spare program of the control's build: {e}")
+                })
+            }),
             Spare::Short => {
                 rapid_family::pass();
                 Ok(None)
@@ -235,14 +239,12 @@ impl Adapter<'_> {
                 &[(r.hbm, r.layout.capped, r.layout.lists)],
             )?;
         } else if let Some(old) = r.progs.take() {
-            old.all()
-                .into_iter()
-                .fold(Ok(()), |done, dag| done.and(r.session.release(dag)))?;
+            crate::engine::direct_prefix::release(&mut r.session, old.all())?;
         }
         rapid_family::check_pages(&mut self.free, r.session.free_command_pages())?;
         Ok(())
     }
-    fn rebuild(&mut self) -> super::Result<()> {
+    fn rebuild(&mut self) -> Result<(), rapid_family::RebindError> {
         let r = &mut self.r;
         let emit = Emit::new(&self.kernels, &r.layout);
         // The control's first build of a round says which spare programs the round has.
@@ -266,11 +268,11 @@ impl Adapter<'_> {
             None,
             &|what| self.owner.live.set_phase("loading", what),
             &mut binder,
-        )?;
+        ).map_err(rapid_family::prepare_error)?;
         let came = binder.follow;
         r.progs = Some(progs);
         if came.is_some_and(|n| n != self.spares.len()) {
-            return Err(format!("this build came to {} of the {} spare programs of the control's", came.unwrap_or(0), self.spares.len()).into());
+            return Err(rapid_family::RebindError::Refused(format!("this build came to {} of the {} spare programs of the control's", came.unwrap_or(0), self.spares.len()).into()));
         }
         let free = r.session.free_command_pages();
         match self.built.filter(|_| follow) {
@@ -353,10 +355,11 @@ impl rapid_family::Resident for Adapter<'_> {
     fn control_pages(&self) -> Option<usize> {
         Some(self.r.session.free_command_pages() + self.mark.pages())
     }
-    fn rebind(&mut self, _: usize, _: usize) -> Result<(), String> {
-        self.rebuild().map_err(|e| e.to_string())?;
+    fn rebind(&mut self, _: usize, _: usize) -> Result<(), rapid_family::RebindError> {
+        self.rebuild()?;
         // (out of the pages a load leaves free of spare programs for the copies of kept positions)
-        self.mark.ready(&mut self.r.session, &self.state).map_err(|e| format!("Gemma 4 marked position: {e}"))
+        self.mark.ready(&mut self.r.session, &self.state)
+            .map_err(|e| rapid_family::prepare_error(crate::engine::direct_prefix::preparation_context(e, |e| format!("Gemma 4 marked position: {e}"))))
     }
     fn reset(&mut self, prefix: &[i32]) -> Result<(), String> {
         self.clear().map_err(|e| e.to_string())?;

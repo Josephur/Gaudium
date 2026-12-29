@@ -75,6 +75,8 @@ gaudium --no-comm-layer --nic-firmware "$NIC" --nic-selftest
 ```
 
 Check the authenticated roles and device health after each exit.
+Live commands refuse these firmware flags. The Wave options `--mme-buckets-v2`,
+`--q4-step-prefill` and `--build-cache` are retired, and each is refused by name.
 The [Wave qualification results](measurements/qwen4-wave-mme/mme-v2.md#exactness-and-limits)
 document the historical bucket path.
 

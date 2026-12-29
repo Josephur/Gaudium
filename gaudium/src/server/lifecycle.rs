@@ -8,19 +8,17 @@ const GAVE_WAY: &str = "the card went to something else meanwhile";
 impl AppState {
     /// Ensures `target_idx` is loaded and resident on Gaudi 2, cleanly parking any previous model.
     pub(super) fn ensure_loaded(&self, target_idx: usize, force_unpark: bool) -> Result<(), String> {
-        self.ensure_loaded_with(target_idx, force_unpark, &|| false, &|| false)
+        self.ensure_loaded_with(target_idx, force_unpark, &|| false)
     }
 
-    /// Waiting for a queue grant and preparing a loaded engine have separate cancellation
-    /// observations. TCP read-side EOF is used by the queue wait only.
+    /// A disconnected client can give up its wait for a queue grant.
     pub(super) fn ensure_loaded_with(
         &self,
         target_idx: usize,
         force_unpark: bool,
         wait_cancelled: &dyn Fn() -> bool,
-        prepare_cancelled: &dyn Fn() -> bool,
     ) -> Result<(), String> {
-        self.ensure_loaded_while(target_idx, force_unpark, wait_cancelled, prepare_cancelled, &|_| true)
+        self.ensure_loaded_while(target_idx, force_unpark, wait_cancelled, &|_| true)
     }
 
     /// `wanted`: asked under the slot lock once the card is this load's, before anything on it is touched. It must
@@ -30,7 +28,6 @@ impl AppState {
         target_idx: usize,
         force_unpark: bool,
         wait_cancelled: &dyn Fn() -> bool,
-        prepare_cancelled: &dyn Fn() -> bool,
         wanted: &dyn Fn(&EngineSlot) -> bool,
     ) -> Result<(), String> {
         // TODO(rusty-bends-overhaul): a refused model never takes the card or stops another one.
@@ -45,8 +42,8 @@ impl AppState {
             } else {
                 cfg
             };
+            let id = &self.models[target_idx].id;
             if let Some(selected) = &self.comparison {
-                let id = &self.models[target_idx].id;
                 match selected {
                     direct::Comparison::Direct(owner) => return owner.load(cfg),
                     direct::Comparison::DSpine {h6,nic,..} => {
@@ -70,17 +67,15 @@ impl AppState {
                             return owner.load(cfg, self.card.as_deref().map(|queue| queue.config()));
                         }
                     }
-                    direct::Comparison::WaveSteps => {}
                 }
             }
             match self.cfg.mock_engine {
                 Some(tok_s) => crate::engine::mock::MockEngine::load(cfg, tok_s)
                     .map(|e| Box::new(e) as Box<dyn GenEngine>),
-                None => load_engine(cfg),
+                None => Err(format!("no Direct owner was prepared for alias '{id}'")),
             }
         };
-        let stopping = &crate::signals::term_requested;
-        self.ensure_loaded_using_with_stop(target_idx, force_unpark, wait_cancelled, prepare_cancelled, stopping, wanted, |cfg| {
+        self.ensure_loaded_using(target_idx, force_unpark, wait_cancelled, wanted, |cfg| {
             // (inside the load: it reads the checkpoint's description, and every request comes by here)
             // a model that makes its own probes (`--mind-reader auto`) makes them at this load, in
             // the model's own chat form, before the first request can reach it
@@ -131,33 +126,11 @@ impl AppState {
         Ok(cfg)
     }
 
-    #[cfg(test)]
     pub(super) fn ensure_loaded_using(
         &self,
         target_idx: usize,
         force_unpark: bool,
         wait_cancelled: &dyn Fn() -> bool,
-        prepare_cancelled: &dyn Fn() -> bool,
-        load: impl FnOnce(&Qwen3Config) -> Result<Box<dyn GenEngine>, String>,
-    ) -> Result<(), String> {
-        self.ensure_loaded_using_with_stop(
-            target_idx,
-            force_unpark,
-            wait_cancelled,
-            prepare_cancelled,
-            &crate::signals::term_requested,
-            &|_| true,
-            load,
-        )
-    }
-
-    pub(super) fn ensure_loaded_using_with_stop(
-        &self,
-        target_idx: usize,
-        force_unpark: bool,
-        wait_cancelled: &dyn Fn() -> bool,
-        prepare_cancelled: &dyn Fn() -> bool,
-        prepare_stopping: &dyn Fn() -> bool,
         wanted: &dyn Fn(&EngineSlot) -> bool,
         load: impl FnOnce(&Qwen3Config) -> Result<Box<dyn GenEngine>, String>,
     ) -> Result<(), String> {
@@ -283,7 +256,6 @@ impl AppState {
             }
             s.admin_parked = false;
             s.resident_idx = Some(target_idx);
-            s.decode_recipes.clear();
             s.idle_due = false;
             self.turn.clear();
             // TODO(rusty-bends-overhaul): change tap selection only after the previous engine drains.
@@ -335,7 +307,6 @@ impl AppState {
         let (mut qcfg, drafter_dir) = engine_config_of(&self.cfg, &m.id, &m.dir, m.max_ctx);
         qcfg.live_patches = crate::weight_patch::options().live_for(&m.id);
         qcfg.weight_patch = crate::weight_patch::options().for_model(Some(&m.id));
-        qcfg.q4_step_prefill = matches!(self.comparison, Some(direct::Comparison::WaveSteps));
         qcfg.host_cache = self.host_cache.clone();
         qcfg.cache_ram_asked = self.cfg.cache_ram_bytes.is_some();
         // Direct PLE comes first before default --cache-ram; reserve only an explicitly named --cache-ram budget.
@@ -374,40 +345,6 @@ impl AppState {
                 };
                 let td = load_td.lock().unwrap().take();
                 return Err(self.finish_failed_load(e, td, "load failed"));
-            }
-        };
-        // A Direct worker has no Synapse recipes. The setting remains
-        // unchanged for every Wave model, including the same checkpoint.
-        let preparation = if self.is_direct(target_idx) {
-            RecipePreparation::OnDemand
-        } else {
-            self.cfg.recipe_preparation
-        };
-        let jobs = match preparation {
-            RecipePreparation::OnDemand => VecDeque::new(),
-            RecipePreparation::Idle => eng.decode_recipes().into_iter().map(Into::into).collect(),
-            RecipePreparation::Eager => {
-                if let Err(e) = self.prepare_eager_recipes(
-                    &*eng,
-                    &m.id,
-                    prepare_cancelled,
-                    prepare_stopping,
-                ) {
-                    let td_handle = eng.teardown_status();
-                    drop(eng);
-                    let td = td_handle
-                        .and_then(|slot| slot.lock().unwrap().take())
-                        .or_else(|| load_td.lock().unwrap().take());
-                    let e = match (&m.vision, e.contains("HBM")) {
-                        (Some(v), true) => format!(
-                            "{e} (this model is loaded with a vision tower for images of {} patches: a smaller --model-vision {}=<patches>, or =off, needs less device memory)",
-                            v.max_patches, m.id
-                        ),
-                        _ => e,
-                    };
-                    return Err(self.finish_failed_load(e, td, "eager recipe preparation"));
-                }
-                VecDeque::new()
             }
         };
         let dt = t0.elapsed().as_secs_f64();
@@ -456,7 +393,6 @@ impl AppState {
             s.weight_selection.view = None;
         }
         s.engine = Some(eng);
-        s.decode_recipes = jobs;
         s.resident_idx = Some(target_idx);
         s.lifecycle = Lifecycle::Ready(target_idx);
         s.switching_for = None;
@@ -578,7 +514,6 @@ impl AppState {
             s.facts = None;
             s.resident_idx = None;
             s.idle_due = false;
-            s.decode_recipes.clear();
             if dec_active {
                 s.active_requests = s.active_requests.saturating_sub(1);
             } else {
@@ -616,8 +551,7 @@ impl AppState {
         }
     }
 
-    /// Hold the operation lock through both higher-priority idle tasks. The idle recipe
-    /// worker retries this same work if a closing connection could not take the lock.
+    /// Run turn prefill and host-cache saves under the card operation lock.
     pub(super) fn idle_work_locked(&self) {
         turn_prefill::run(self);
         if self.host_cache.is_none() {
@@ -739,7 +673,6 @@ impl AppState {
             return Err("cannot release card while a request is active".into());
         }
         s.admin_parked = admin_parked;
-        s.decode_recipes.clear();
         s.idle_due = false;
         self.turn.clear();
         let mut had_engine = false;

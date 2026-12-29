@@ -416,6 +416,10 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let _ = Coefficients::verify(H6_VERSION, &launch.h6_bytes)
         .map_err(|e| format!("verify H6: {e}"))?;
     let requested = parse_pci_list(&launch.raw_pcis)?;
+    // TODO(rusty-bends-overhaul): never forward a single-card queue lease to multiple rank workers.
+    if requested.len() > 1 && grant.is_some() {
+        return Err("a model on several cards (--cards, GAUDIUM_CARDS or IG_PCI) cannot wait in the card queue, which grants one card".into());
+    }
     let resolved = resolve_pci_cards(&requested)?;
     let n = resolved.len();
 
@@ -607,7 +611,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             worker_tiles(launch.lanes, launch.wide_profile.is_some()),
             launch.wide_profile.as_deref(),
         )?;
-        crate::engine::direct_left::started(child.id(), std::os::fd::AsFd::as_fd(&listener));
+        let child = crate::engine::direct_left::started(child, std::os::fd::AsFd::as_fd(&listener));
         listeners.push(listener);
         children.push(child);
     }
@@ -616,7 +620,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let mut launched = Vec::with_capacity(n);
     let mut setup_err: Option<String> = None;
 
-    for (rank, (listener, child)) in listeners.into_iter().zip(children).enumerate() {
+    for (rank, (listener, mut child)) in listeners.into_iter().zip(children).enumerate() {
         let info = &resolved[rank];
         let wspec = WorkerOpenSpec::from_stage(
             &placement,
@@ -632,7 +636,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
         .with_vision_max_patches(vision_max_patches);
         match listener.accept() {
             Ok((mut sock, _)) => {
-                crate::engine::direct_left::connected(child.id(), std::os::fd::AsFd::as_fd(&sock));
+                crate::engine::direct_left::connected(&mut child, std::os::fd::AsFd::as_fd(&sock));
                 let _ = sock.set_read_timeout(Some(open_timeout));
                 let _ = sock.set_write_timeout(Some(open_timeout));
                 let res = (|| -> Result<(), String> {
@@ -677,7 +681,8 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             }
             Err(e) => {
                 setup_err = Some(format!("accept worker rank {rank}: {e}"));
-                let mut child = child;
+                // (the worker may have connected already: it ends once nobody can accept it)
+                drop(listener);
                 let _ = crate::engine::direct_left::wait(&mut child, Instant::now());
                 break;
             }

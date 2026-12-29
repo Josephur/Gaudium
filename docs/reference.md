@@ -1,22 +1,92 @@
 # Gaudium reference: command line and environment
 
-This page lists every command-line flag of the `gaudium` binary and every environment
-variable the engine reads.
+Use `gaudium --help` for the command overview and `gaudium <command> --help` for the
+options and defaults for one task.
 
-The first section is the text `gaudium --help` prints, copied here by a test so that it can be
-read without building the engine. The same test (`gaudium/tests/reference_docs.rs`, part of
-`cargo test`) reads the engine's sources and fails when:
+```sh
+gaudium run --model "$CHECKPOINT" --kernels "$KERNELS" --prompt "Write a short greeting."
+gaudium serve --model "local=$CHECKPOINT" --kernels "$KERNELS" --host 127.0.0.1
+gaudium embed --model "$EMBEDDING_CHECKPOINT" --kernels "$KERNELS" --prompt "First text" --prompt "Second text"
+gaudium inspect "$CHECKPOINT"
+```
 
-- the code compares an argument with a flag that `--help` does not name, or `--help` names a
-  flag the code no longer has;
-- the engine reads an environment variable that `--help` does not name, or `--help` names a
-  `GAUDIUM_*` / `GAUDI_*` variable nothing reads any more;
-- a variable that only tests read is missing from the last section of this page;
-- the copy of the help text below differs from what the binary prints.
+Place global options before the command. Task options accept `--option value` or
+`--option=value`. Use the second form for an option-shaped path, such as
+`--model=--checkpoint`. Text passed through `--prompt` or `--system` may spell a
+command or flag. Task commands reject missing values and repeated single-value
+options. Where an option accepts `id=value`, set it once per alias.
 
-To add a flag or a variable: write its line in `print_usage` (`gaudium/src/main.rs`), then run
-`GAUDIUM_UPDATE_REFERENCE=1 cargo test --test reference_docs` to refresh the copy below, and
-commit both.
+The legacy entry points `--generate`, `--serve`, `--embed` and `--inspect-model`
+remain available for scripts. Direct loads use the existing family-specific
+coefficient selectors, such as `--q3-direct <H6>` or `--g4-direct <H6>`. The common
+`--h6` selector for these task commands is part of the checkpoint-based Direct
+selection change. [Direct selection tracking issue](https://github.com/Josephur/Gaudium/issues/787)
+
+The full reference below is the text `gaudium --help-all` prints. The reference
+test in `gaudium/tests/reference_docs.rs` checks the following.
+
+- The reference covers the flags and environment variables read by the engine.
+- The test-only variables appear in the last section of this page.
+- The full reference matches the output of the binary.
+
+When adding a flag or variable, update the help in `gaudium/src/cli/usage.rs` or
+`usage_generate.rs`. From `gaudium/`, run
+`GAUDIUM_UPDATE_REFERENCE=1 cargo test --locked --test reference_docs` to refresh this page.
+
+## Native OpenRattle prerequisites
+
+Every `tools/rattle/native` target requires Linux **x86-64-v3** to build and run. The processor
+and OS must provide the full feature level, including AVX2, BMI1, BMI2 and FMA with OS support
+for AVX/YMM state. The pinned compiler can use these instructions in ordinary code and in the
+standard library, before any assembly dispatch checks. Those checks still select the
+implementations of individual operations. A native executable can fault with `SIGILL` at
+startup on an incompatible host.
+
+Set `RATTLE_HOME` to the verified checkout's `rattle/` directory with its built compiler and
+standard library. Install Python 3, a system C compiler and linker (`CC` defaults to `cc`),
+and the host libc development files. The `gaudium`, `host-check`, `process-check` and
+`decoder-check` targets also check the Linux process ABI against the build host's headers and
+need Linux 5.4 or later at runtime. The `gaudium` target also needs Python 3.11 or newer and the
+SDK inputs described below.
+[OpenRattle installation and identity](rattle.md#1-required-fork-and-toolchain-identity)
+
+The driver's help and build output show the CPU requirement. When taking a binary to another
+host, check `processor` in its adjacent JSON build record and use a Linux host with that feature
+level and compatible dynamic loader and libraries for the linked executable. On glibc hosts
+where `ld.so --help` lists hardware capability directories, look for `x86-64-v3 (supported,
+searched)`. Check each destination host independently, including for cached builds.
+
+### Native build cache
+
+The native driver keeps the outputs of each crate in `$CARGO_TARGET_DIR/openrattle/crates-v1` (by default `gaudium/target/openrattle/crates-v1`). To reuse them across checkouts, give each checkout its own target directory and the same private folder with `--cache DIR`. The executable then stays with its checkout. Do not share one target directory, because the last build replaces the executable of the others.
+
+A crate is reused only when the processor target, the compiler, the standard library, the SDK, the driver, the options and the sources of this crate and of every crate before it are the same. The compiler reads a private copy of the hashed sources without the caller's environment, so an input missing from the digest stops the build. Each hit is checked after it is copied, and a missing or damaged set is rebuilt. New sets are stored only after the link and a second check of all inputs. A change to the CLI alone reuses the engine library.
+
+The cache holds at most four sets per crate and 2 GiB in total. Each successful build removes the sets used longest ago and what a killed build left. Running builds keep their own copies. Use a folder that only you can write. Checksums detect damage but cannot authenticate a cache from an untrusted builder.
+
+The driver always rechecks the toolchain, runs the applicable host ABI and SDK checks, assembles the host inputs and links the executable. Add `--no-cache` to any `tools/rattle/native` command to bypass both cache reads and writes. Compare the executable and its JSON record with a cached build before using a new recipe.
+
+## Native engine and CLI
+
+Build the three host libraries with the [G2CFirm SDK](https://github.com/Josephur/G2CFirm-SDK) and the same pinned OpenRattle checkout as the engine.
+
+From the project root, set `RATTLE_HOME` to the pinned compiler checkout and `SDK_SOURCE` to the matching SDK checkout. The SDK output directory must be new.
+
+```sh
+work=$(mktemp -d)
+python3 -B "$SDK_SOURCE/scripts/openrattle_sdk.py" "$work/sdk"
+engine=$(tools/rattle/native gaudium --sdk "$work/sdk")
+"$engine" --help
+"$engine"
+checkpoint=$(tools/rattle/native checkpoint)
+tools/rattle/check-checkpoint "$checkpoint" "$engine"
+decoder=$(tools/rattle/native decoder-check)
+"$decoder" --engine "$engine"
+```
+
+This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build stops when `gaudium/Cargo.toml` names another SDK commit than `tools/rattle/native_sdk.py`. It rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, the C compiler, assembler and linker, the SDK commit, inputs, Cargo features, build recipe, executable and decoder table budget. The features are those of the ordinary release (`release` in `gaudium/Cargo.toml`). A change to the CLI alone reuses the cached engine library.
+
+The decoder check runs the engine's own child entry point under its normal limits and compares decoded H.264 and HEVC pixels. These commands need no accelerator. The executable uses an unproved native link. Proofs for selected decisions do not cover assembly, the complete host image, device execution or firmware. Keep the ordinary release for serving until matched device qualification is complete.
 
 ## Native checkpoint tool
 
@@ -43,11 +113,25 @@ host_check=$(tools/rattle/native host-check)
 "$host_check"
 ```
 
-Both programs check heap ownership and reallocation across nested scopes, independent per-thread counts, PDF extraction and memory limits, and shutdown signals on Linux x86-64. Run the signal checks in their own process. The native build uses OpenRattle’s heap for allocation and for the meter’s private table. It compiles the media modules without the accelerator SDK. This is an unproved host test. It does not exercise panic recovery, device shutdown or firmware.
+Both programs check heap ownership and reallocation across nested scopes, independent per-thread counts, PDF extraction and memory limits, and shutdown signals. Run the signal checks in their own process. The native build uses OpenRattle’s heap for allocation and for the meter’s private table. It compiles the media modules without the accelerator SDK. This is an unproved host test. It does not exercise panic recovery, device shutdown or firmware.
+
+## Startup environment check
+
+At the project root, set `RATTLE_HOME` as for the checkpoint tool and run the following on Linux x86-64.
+
+```sh
+environment_check=$(tools/rattle/native environment-check)
+"$environment_check"
+```
+
+For the Rust build use `cargo test --locked -p gaudium-both --test environment_contract` in `gaudium/`.
+Both check that a startup setting is the same for the engine, the C library and a started worker,
+and that a failed group of settings is undone.
+The program loads no vendor library and opens no device. Its native link is unproved.
 
 ## Host subprocess checks
 
-At the project root, set `RATTLE_HOME` as for the checkpoint tool and run the following on Linux x86-64.
+At the project root, set `RATTLE_HOME` and follow the [native build prerequisites](#native-openrattle-prerequisites).
 
 ```sh
 process_check=$(tools/rattle/native process-check)
@@ -65,7 +149,8 @@ when the kernel returns `EINVAL`, `ENOSYS` or `EPERM`. The fallback resets caugh
 handlers before running the program. Both paths obtain the child PID and its process
 descriptor together. In addition to pipes and redirection copies the parent needs one free
 descriptor. The launch fails with `EMFILE` if that descriptor is unavailable. An executable
-lookup uses the child's `PATH`. A failed attempt releases its process descriptor. Redirecting
+lookup uses the child's `PATH`, where an empty entry or an empty `PATH` is the current directory,
+as with the Rust process library. A failed attempt releases its process descriptor. Redirecting
 a stream does not leave its owned source open at the original descriptor after exec unless
 the caller grants it with `inherit_fd`. The parent keeps its own descriptor flags.
 
@@ -78,14 +163,17 @@ the exec handoff. The native fixtures exercise a full descriptor table, automati
 closed streams, inherited signals, both launch paths and repeated failed lookups.
 
 A child inherits the launching thread's signal mask and starts with the default action for SIGPIPE.
-The native OpenRattle launcher also unblocks SIGTERM and restores its default action for a queue
-waiter. The Cargo launcher arms the waiter's parent-death signal and leaves its signal mask unchanged.
+For a queue waiter both launchers also unblock SIGTERM and restore its default action, so that its
+owner's stop and the parent-death signal always end it. Both builds check that a child is asked to
+stop only once it handles SIGTERM and then ends by its own handler, and that direct termination stops
+reaching it once reaped. Whether a child is still there is asked of the kernel through its handle,
+which takes no descriptor and no procfs. A child counts as there until its last thread has ended.
 
 Captured helper output is limited to 16 MiB per stream in the native backend. A read failure or overflow stops and reaps the child. Worker sockets and redirected files do not use these capture buffers. The host link and process operations are outside the proof scope.
 
 ## Host transfer checks
 
-Run `cargo test --locked -p gaudium-card --test stream_contract` in `gaudium/` to check the Rust intrinsics. For the native OpenRattle build on Linux x86-64, run the following at the project root.
+Run `cargo test --locked -p gaudium-card --test stream_contract` in `gaudium/` to check the Rust intrinsics. For the native OpenRattle build, follow the [native build prerequisites](#native-openrattle-prerequisites) and run the following at the project root.
 
 ```sh
 stream_check=$(tools/rattle/native stream-check)
@@ -176,10 +264,74 @@ Partial tiers cache rows on demand. HBM and RAM hold disjoint rows. RAM capacity
 
 The first observation reads the checkpoint. A second verified observation can admit a row to RAM, and a third can promote it to HBM. A tagged repeat check prevents sketch collisions from admitting a first-time row. A full cache accepts a candidate only if its estimate exceeds the Clock victim's estimate. Slots used by the current batch stay pinned through gather. At most 64 promoted rows (16 KiB) upload per step. Warm HBM victims can return to RAM from their original checkpoint bytes. The four-bit counters saturate at 15 and halve after every `8 × max(65536, HBM slots + RAM slots)` observations. Verbose output gives planned bytes, hit counts by source, admission decisions, evictions, promotions and sketch halvings.
 
-## `gaudium --help`
+## `gaudium --help-all`
 
 <!-- help:begin (written by the reference_docs test; do not edit by hand) -->
 ```text
+Gaudium — Intel Gaudi 2 inference
+
+Usage: gaudium [global options] <command> [options]
+  run      Generate text from a local checkpoint
+  serve    Start the HTTP API and Web UI
+  embed    Compute embeddings and print JSON
+  inspect  Inspect a checkpoint on the host
+
+Run gaudium <command> --help for options and defaults.
+Use --help-all for all flags, environment variables and operator tools.
+Use --version to print the version. With no arguments, run the core self-check.
+
+Usage: gaudium run --model <checkpoint> [options]
+
+  --model <path>      Checkpoint directory (GAUDIUM_MODEL)
+  --kernels <dir>     Built kernels (GAUDIUM_KERNELS)
+  --h6 <file>         Direct coefficient file (GAUDIUM_H6)
+  --prompt <text>     Text input (default: "The capital of France is")
+  --prompt-file <file>  Read prompt text from a file
+  --chat              Apply the checkpoint's chat format
+  --system <text>     System message with --chat
+  --max-new <N>       Reply limit (default: 64 tokens)
+  --max-ctx <N>       Context capacity (default: 4096 tokens)
+  --temperature <F>   Sampling temperature (default: 0, greedy)
+  --precision <p>     Model-specific weight format (default: auto)
+
+The checkpoint selects its Direct engine.
+Legacy spelling: --generate. See gaudium --help-all for backend and model options.
+
+Usage: gaudium serve --model <id>=<checkpoint> [options]
+
+  --model <path|id=path>  Checkpoint, optionally named (repeat for more aliases)
+  --kernels <dir>         Built kernels (GAUDIUM_KERNELS)
+  --h6 <file>             Direct coefficient file for every alias (GAUDIUM_H6)
+  --host <addr>           Bind address (GAUDIUM_SERVE_HOST, default 0.0.0.0)
+  --port <N>              HTTP port (GAUDIUM_SERVE_PORT, default 8090)
+  --max-ctx <N>           Default context capacity (4096 tokens)
+  --model-ctx <id>=<N>    Override context for one alias
+  --parallel <N|id=N>     Lanes globally or per alias (default: 1)
+  --precision <id>=<p>    Weight format for one alias (default: auto)
+  --ui-dir <dir>          Web UI directory (GAUDIUM_UI_DIR, default ./ui if present)
+
+Each checkpoint selects its Direct engine.
+Legacy spelling: --serve. See gaudium --help-all for backend and operator options.
+
+Usage: gaudium embed --model <checkpoint> --prompt <text> [options]
+
+  --model <path>      Embedding checkpoint (GAUDIUM_MODEL)
+  --kernels <dir>     Built kernels (GAUDIUM_KERNELS)
+  --h6 <file>         Direct coefficient file (GAUDIUM_H6)
+  --prompt <text>     Input text (repeat to batch several inputs)
+  --max-ctx <N>       Context capacity (default: 4096 tokens)
+  --embed-batch <N>   Packed token budget (default: 512)
+  --pooling <p>       last, mean or cls (default: checkpoint setting)
+
+Legacy spelling: --embed [<text>]. See gaudium --help-all for backend options.
+
+Usage: gaudium inspect <checkpoint>
+
+Print checkpoint metadata and tensor details on the host. Accepts a Safetensors
+checkpoint directory, a GGUF file or a shard of a split GGUF checkpoint.
+
+Legacy spelling: --inspect-model <checkpoint>.
+
 Gaudium — Intel Gaudi 2 Inference Engine (RustyBends v1)
 
 Usage:
@@ -297,11 +449,17 @@ Usage:
                         projections across two image lanes (default off).
                         GAUDIUM_IMAGE_PAIR_MLP=1 pairs compatible transformer
                         MLPs on multiple lanes (default off). See docs/qwen-image.md.
+  Direct execution (Linux x86-64)
+    Generation, serving, embeddings and FP8 calibration select the Direct owner
+    from checkpoint metadata. Name the kernel objects with --kernels DIR or
+    GAUDIUM_KERNELS. Pass --h6 FILE or set GAUDIUM_H6 for the coefficient file.
+    A family selector such as --g4-direct FILE remains a compatible override.
+    The server assigns each text alias separately. An explicit family must match.
+    Use checkpoint directories for inference. GGUF remains available to inspect
+    and tokenize. Direct GGUF loading and Qwen checkpoint MTP are pending.
+
   gaudium --generate [options]              Run live Gaudi 2 LLM generation
-  gaudium --build-cache [generate options]  Compile every recipe of that configuration into
-                                            the recipe cache and print its exact HBM plan,
-                                            without opening the card (every engine with an
-                                            off-card build; others say so)
+  gaudium --build-cache                     Retired. Direct engines compile no Synapse recipes.
   gaudium --serve [options]                 Start OpenAI HTTP/SSE + Gaudium Web UI server
   gaudium --embed [options]                 Compute embeddings on Gaudi 2 (JSON output)
   gaudium --fp8-calibrate [options]         Measure a model's FP8 activation scales (BF16 graphs)
@@ -313,21 +471,15 @@ Usage:
                         Qwen4 takes them all, Direct Gemma 4 h, core and h2 (core in
                         its global layers together), dense Direct Qwen3 h2. A load
                         refuses a table with a kind it cannot keep
-  gaudium --kv-calibrate [options]          Measure the K/V maxima a model's FP8 K/V scale tables
-                                            are made from (BF16 caches, read back per prompt)
+  gaudium --kv-calibrate                    Pending on Direct. No scale table is written.
   gaudium --vision-suite <suite.json> [options] [-- <generate options>]
                                             Vision regression suite: every model and
                                             speculative method of the suite file with its
                                             fixed images (gaudium/tests/vision_suite), one
                                             --generate process per row, one after another
-                                            (this process never opens the card). Each row
-                                            restages the selected MME and NIC firmware
-                                            and rechecks it on live runs. Pass Qwen4-only
-                                            options only to a Qwen4 subset (--only).
-  gaudium --trim-cache --cache-max-gb <N> [options]
-                                            Remove the least recently used recipes of the
-                                            recipe cache until it fits N GiB (host only;
-                                            safe beside a server using the directory)
+                                            (this process never opens the card). Pass --h6
+                                            or set GAUDIUM_H6 for Direct execution.
+  gaudium --trim-cache [--dry-run]          Retired. Direct engines compile no Synapse recipe cache.
   gaudium --make-cert <dir> [options]       Make the server's HTTPS certificate (host only): a
                                             local certificate authority, made once and trusted
                                             once on each device, and a server certificate
@@ -335,7 +487,8 @@ Usage:
   gaudium --fp8-pack --model <dir> --fp8-cache <dir>
                                             Quantise a Gemma 4 or Qwen4-MoE BF16 checkpoint's
                                             matrices into an FP8 cache directory (host only, no card)
-  gaudium --help | -h                       Print this text
+  gaudium --help | -h                       Print the command overview
+  gaudium --help-all                        Print this full reference
   gaudium --version | -V                    Print the version (and the commit of a release build)
 
 Options for every mode (first, before the mode, in any order:
@@ -352,7 +505,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --load-threads <n>    Threads that read and convert the weights of a Direct model
                         while they are uploaded, 1 to 256 (default: the cores this
                         process may use less one, at most 32). Each takes up to 16 MiB of
-                        host memory. Sets GAUDIUM_LOAD_THREADS
+                        host memory. Overrides GAUDIUM_LOAD_THREADS for the command
+                        and its Direct load workers
   --busy-wait <us>      Opt-in (default: 0, off). The stream and event waits of a step
                         first poll the runtime's query call, which reads the counter
                         the driver maps into the process and never sleeps, for up to
@@ -407,15 +561,9 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         own reads (coarser). Tokens and speed stay as they are
                         (docs/flight-recorder.md)
   --check-placement <dir>
-                        Diagnostic, opt-in (default: off). Has the graph compiler write
-                        its record of every graph it compiles into <dir> (sets
-                        DUMP_POST_GRAPHS=<dir> in the process environment), compiles
-                        every recipe (the recipe cache is not read; it is still
-                        written) and refuses a recipe whose compiler workspace tensors
-                        share a byte with a kept tensor (a K/V cache, a ring). The
-                        record of a recipe that passes is deleted, a refused one's
-                        stays. Works with --build-cache (no card); the records are
-                        large (megabytes per recipe)
+                        Retired. Direct engines compile no Synapse graph recipes and
+                        validate Direct memory layout automatically before device open
+                        (historically set DUMP_POST_GRAPHS=<dir>)
   --nic-firmware <image>
                         Opt-in (default: the card's stock NIC firmware). Loads the
                         engine's own firmware (firmware/nic-core, built separately) on
@@ -453,15 +601,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         it) and enables Wave MME routed-MoE scheduling for decode (K=0,
                         batched, and speculative steps) and prefill tiles (BF16 T <= 64,
                         FP8 / hybrid-moe-fp8 T <= 2048); wider BF16 prefill stays on moe_bf16
-  --mme-buckets-v2      Experimental Qwen4-35B-A3B variable-height Wave MME decode for
-                        2 through 16 rows. Requires --mme-firmware. The authenticated
-                        V2 image and both live cores must support CAP_INDIRECT_V2.
-                        Compact runs accept pinned Compact and Reports images with
-                        matching live capabilities on both cores. Wave uses MMIO on
-                        both images. V1 images and prefill keep V1 routing.
-                        With --serve, applies only to Qwen4-35B-A3B models. At least
-                        one must be configured. Other families keep their usual path.
-                        Models on Direct run in workers of their own and ignore it.
+  --mme-buckets-v2      Retired. Direct Qwen4 runs without Wave MME bucket graphs.
   --observatory         Before --serve, publish a bounded Direct step stream to the
                         status API at /gaudium/observatory and /ui/observatory.html.
                         Use one NIC ARC for all layers. Requires the observer image in each
@@ -705,23 +845,19 @@ Serve options:
                         of a model's --parallel slots, each of which gets an equal
                         share in whole chunks of 4096 (--max-ctx 1048576 --parallel 4:
                         262144 per slot); an embedding model's input limit is not split
-  --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
-  --no-cache            Disable on-disk compiled recipe cache
-  --cache-max-gb <N>    Trim the recipe cache to N GiB (decimals allowed) in the
-                        background: once the first model load is done (at start with
-                        --lazy), then every --cache-trim-every minutes, least recently
-                        used recipes first (see --trim-cache; default: never trimmed).
-                        Recipes this server has loaded or compiled are never removed
-  --cache-keep-days <D> With --cache-max-gb: recipes used within D days are kept even
-                        over the budget (default: 1; decimals allowed)
-  --cache-trim-every <M> With --cache-max-gb: minutes between trims (default: 60)
+  --cache-dir <dir>     Stage Direct --weight-patch views here (default temporary folder)
+                        and cache DSpine tables for Qwen. Serving ignores the legacy
+                        GAUDIUM_RECIPE_CACHE setting.
+  --no-cache            Disable Qwen DSpine table caching and Muse LBF16 weight caching.
+                        Edited weight views still use --cache-dir.
+  --cache-max-gb <N>    Retired. Direct serving compiles no Synapse recipe cache.
+  --cache-keep-days <D> Retired. Direct serving compiles no Synapse recipe cache.
+  --cache-trim-every <M> Retired. Direct serving compiles no Synapse recipe cache.
   --profile-steps <A-B[:file]>  Device trace of the batched launches A..B (0-based,
                         counted from the load) of a model served with --parallel
                         lanes: prints each launch's split by node family (a slot's
                         nodes fold together as s#_) and engine; :file also writes the
-                        raw events. Repeatable. The batched recipes compile fresh
-                        (the others load from the recipe cache); a profiled run is
-                        not a timing result
+                        raw events. Repeatable. Exclude profiled runs from timing results.
   --lazy                Start without holding Gaudi 2; load on first chat/start
   --mock-engine         Test tool, never for serving: every model is served by a
                         card-free stand-in engine (the card is never opened, nothing
@@ -735,17 +871,10 @@ Serve options:
                         Sampling settings are accepted, not applied
   --mock-speed <tok/s>  Tokens a second of --mock-engine replies (default: 60; 1 to
                         100000); the prefill takes 20 ms + 4000 prompt tokens a second
-  --build-cache         With --serve: prepare recipes for the configured models and
-                        exit, without opening the card or listening. Use the same
-                        model, kernels, context and drafter options as the server.
-  --build-cache-only <id>  The same for one served model id (repeatable)
-  --prepare-recipes <on-demand|eager|idle>
-                        Deferred decode recipes: compile on first use (default),
-                        before the model is marked ready (eager), or one recipe
-                        at a time after three quiet seconds (idle). Eager and idle
-                        require a recipe cache. Work yields at recipe boundaries.
-                        If eager preparation stops early, missing recipes remain
-                        on demand. See docs/reference.md.
+  --build-cache         Retired. Direct serving compiles no Synapse recipes.
+  --build-cache-only <id>  Retired. Direct serving compiles no Synapse recipes.
+  --prepare-recipes <mode>  Retired. The server rejects all recipe preparation modes.
+                        Idle DFusion runs independently when configured.
   --idle-park <secs>    Auto-release Gaudi 2 after N seconds idle (0=off, default: 300)
   --exit-on-card-fault <dir>
                         When a fault closes the card for good, answer the waiting
@@ -1022,20 +1151,15 @@ Serve options:
                         DFlash2 drafter, dense or routed, text or vision, and
                         uncached or on-card Packed/Hot --moe-cache-mb; pass <id>=off
                         to force one lane).
-                        Host-spilled expert slots stay at one lane. Its batched
-                        steps take minutes each to compile and a load or a
-                        request waits for them: run --serve --build-cache
-                        with the same options first. Several streams gain with K=0
-                        or MTP; with a DFlash2 drafter one lane serves as many tokens
+                        Host-spilled expert slots stay at one lane. Several streams
+                        gain with K=0 or MTP; with a DFlash2 drafter one lane serves
+                        as many tokens
   --model-ctx <id=N>    Context size for model <id> instead of --max-ctx: the total of
                         its --parallel slots, as for --max-ctx. A model
                         whose context no load can run is refused at the start, with
                         the numbers: the server serves its other models and answers
                         requests for this one with the reason, and does not start if
-                        no model is left (a Qwen4-MoE model: one past what its block selection
-                        ranks, or whose memory plan for the served lanes, counted with
-                        the workspace of its recipes already in the recipe cache, is
-                        larger than the card's HBM); the exact plan is checked at load
+                        no model is left. The server checks the exact memory plan at load.
   --embeddings          Force embedding mode for checkpoints without auto-detected
                         embedding metadata (POST /v1/embeddings and /embeddings).
                         A model with a vision tower on a Direct engine also takes
@@ -1358,7 +1482,7 @@ Serve options:
                         the same token. off: no reply is watched. A request sets its
                         own with gaudium_loop_guard (false, true, or
                         {"repeats": R, "tokens": T}); docs/server.md 7.9
-  --verbose             Print server, HBM, and recipe diagnostics
+  --verbose             Print server and HBM diagnostics
   --debug-endpoints     Serve the debug endpoints: GET /gaudium/requests lists the
                         last 64 chat requests (job, reply id, endpoint, model,
                         streamed or not, still running or not, and the newest request
@@ -1440,7 +1564,7 @@ Engine environment variables:
                         or full (see --request-reset under Generate options)
   GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:
                         weight bytes that are not in the page cache are read directly)
-  GAUDIUM_LOAD_THREADS  The same as --load-threads
+  GAUDIUM_LOAD_THREADS  Direct load thread count when --load-threads is absent
   GAUDIUM_RATTLE        Only in a build with the feature rattle (tools/rattle/cargo): the
                         language of the parts that exist in two. rattle (default), rust,
                         or both = run each call in both, compare the answers, use Rust's
@@ -1487,7 +1611,7 @@ Engine environment variables:
                         the NIC image (a --q4-direct-nic profile), for the server
                         workers of Direct models that route experts. Unset:
                         they inherit SCAL_CFG_OVERRIDE_PATH and
-                        HABANA_SCAL_BIN_PATH. Needed beside --mme-buckets-v2.
+                        HABANA_SCAL_BIN_PATH.
                         An --ik2-direct model or Qwen3.6-35B-A3B on several
                         lanes has 224 MiB for commands instead of 128: the
                         server makes it a private
@@ -1605,9 +1729,9 @@ without it):
   ENABLE_EXPERIMENTAL_FLAGS  Set to true (the runtime takes INIT_HCCL_ON_ACQUIRE only with it)
   INIT_HCCL_ON_ACQUIRE  Set to false: the runtime skips its communication layer at the
                         device acquire
-SDK environment variable the engine sets only with --check-placement:
-  DUMP_POST_GRAPHS      Set to the flag's directory: the graph compiler writes its
-                        record of each compiled graph there
+Retired SDK environment variable (formerly set by --check-placement, which is retired):
+  DUMP_POST_GRAPHS      No longer set by the CLI; Direct engines compile no Synapse
+                        graph recipes
 Measurement switches of the graph compiler (not for serving; each is part of the recipe
 fingerprints it touches):
   GAUDIUM_GC_SET        `NAME=value[,NAME=value..]`: graph-compiler settings applied to
@@ -2443,18 +2567,12 @@ Generate options:
                         rows, full logit digests and argmax IDs for --q4-v5-readout.
                         One greedy request with --max-new 1..128. Exclude capture
                         runs from timings. Never publish or commit these files.
-  --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B prompt state from Wave
-                        or Direct-SCAL. Greedy K=0, context 4096. One file per prompt.
-                        Use distinct prompts and exclude captures from timing runs.
-  --q4-step-prefill     Compare Wave to Direct by running each text prompt token through
-                        the full Wave decode graph. BF16 Qwen4-35B-A3B, K=0, context 4096.
-                        --generate can also save the state with --q4-save-prefill.
-                        --serve accepts one text lane without prefix reuse. Both use
-                        --mme-buckets-v2 and are slower than ordinary tiled prefill.
-  --q4-resume-prefill <dir>  Restore matching BF16 text state on Wave MME or Direct-SCAL,
-                        K=0, context 4096. Each engine restores what it saved: they keep
-                        the recurrence in different forms. Use only trusted local files.
-                        Both paths rerun the prediction head. Exclude restores from prefill rates.
+  --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Direct prompt state.
+                        Greedy K=0, context 4096. Use distinct prompts and exclude
+                        captures from timing runs.
+  --q4-resume-prefill <dir>  Restore matching Direct BF16 text state, K=0, context 4096.
+                        Use trusted local files only. Exclude restores from prefill rates.
+  --q4-step-prefill     Retired. Direct uses tiled prefill.
   --max-new <N>         Maximum tokens to generate (default: 64)
   --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)
   --temperature <F>     Sampling temperature; 0 = greedy (default: 0.0)
@@ -2529,7 +2647,9 @@ Generate options:
   --dump-prompt-ids     Print each expanded prompt's IDs to stderr in request order,
                         once per input before repeats and sampler sweeps. The final
                         text-only follow-up has its own AFTER_PROMPT_IDS line.
-  --repeat <N>          Run the same request N times in one process (warm timings)
+  --repeat <N>          Run the first prompt and sampler N times in one process.
+                        Qwen4 accepts repeats for ordinary Direct generation, without
+                        a draft, diagnostics, forced tokens, scores or sample checks.
   --after-ids-file <p>  Then run a text-only request with these prompt token IDs, once
                         per sampler setting (checks that an image request leaves no
                         state behind: its AFTER TOKENS lines must equal the tokens of
@@ -2549,8 +2669,6 @@ Generate options:
                           For media requests, only verified replies can train.
                           Use one file per target, precision and draft backend.
                           A single served model needs only its Direct H6 flag.
-                          --build-cache --spec dfusion prepares a dense Qwen3
-                          recipe verifier offline without a checkpoint.
   --dfusion-model <id>     Select the served model (required for multiple models).
   --dfusion-modes <list>   passive,idle,autonomous in any combination, paused to
                           infer only or disabled to bypass. Default idle.
@@ -2773,26 +2891,11 @@ Generate options:
   --oracle-corrupt <csv> Generated-token indices whose oracle draft is made wrong
                         (applies to the --oracle-file options that follow it; with
                         --tree the leaf of that depth carries the true token)
-  --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
-  --no-cache            Disable on-disk compiled recipe cache
-  --build-cache         Compile every recipe an engine load with these options uses
-                        into the recipe cache, print the exact HBM plan and exit,
-                        WITHOUT opening the card (runs beside a process that owns it).
-                        A prompt's last prefill tile is padded to a ladder width (8,
-                        16, 32, 64, 128, 192, 256, 384, 512 ... rows; near the context's
-                        end it splits into such pieces), and the build compiles every
-                        width at every chunk count, so a text prompt of any length
-                        compiles nothing on first use (Qwen3, dense Qwen3.5 / 3.8
-                        hybrids, Qwen3.5 / 3.6 mixture-of-experts, Inkling 2, Gemma 4;
-                        calibration loads run unpadded tails). Gemma 4: also the decode
-                        steps of every context bucket and what the given images launch
-                        (image tiles and image sizes); it plans the widest prefill tile
-  --build-cache-chunks <csv>  With --build-cache on a single-stream mixture-of-experts
-                        --generate load with --spec: compile the speculative step
-                        recipes of exactly these KV chunk counts (ceil(position /
-                        4096)) instead of all of them (use --serve --build-cache to
-                        precompile --parallel lane recipes); routed-form steps take
-                        tens of seconds each
+  --cache-dir <dir>     Staging directory for Direct edited weight views (--weight-patch;
+                        Direct compiles no Synapse recipes; legacy GAUDIUM_RECIPE_CACHE)
+  --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)
+  --build-cache         Retired. Direct engines compile no Synapse recipes.
+  --build-cache-chunks <csv>  Retired. Direct engines compile no Synapse recipes.
   --precision <p>       Weight precision: auto (default: FP8 for a checkpoint of FP8 codes,
                         else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8
                         (a BF16 checkpoint, Gemma 4 and Qwen4-MoE included, is quantised
@@ -2900,14 +3003,19 @@ Generate options:
                         profile = print the tile loop's host split / per-recipe times,
                         halfprobe=N = measurement: after the last request, time whole
                         tile layers, their halves and two halves in one recipe over N
-                        launches each (with --build-cache: compile them without the
-                        card and the recipe cache, for the compiler's own dumps)
+                        launches each
   --dump-tokens         Print generated token IDs to stderr
   --force-tokens-file <p> Teacher-force this reference stream (comma/whitespace token IDs)
                         and report every position where greedy K=0 disagrees, with logits,
                         and, greedy, the forced tokens' NLL / perplexity (full-row softmax).
                         It belongs to the first prompt and runs past EOS; the prompts
-                        after it generate freely.
+                        after it, its repeats (--repeat) and the text requests of
+                        --after-ids-file and --after-prompt-file generate freely on
+                        backends that support those controls (Qwen4 Direct refuses
+                        --repeat with --force-tokens-file or --score-rows, and does
+                        not support --after-ids-file or --after-prompt-file).
+                        --max-new counts its tokens: a larger one generates on freely
+                        past its end, a smaller one cuts it short.
                         Given several times: the n-th belongs to the n-th request, which
                         runs for its length; '-' leaves a request free, '@<n>' forces the
                         reply request n (from 0) got earlier in the run. Requests count
@@ -2915,7 +3023,10 @@ Generate options:
   --score-rows <file>   Write the full logits row of every position a --force-tokens-file
                         forces to a new file, one after another as little-endian BF16:
                         tools/quality/rows.py compares two such files (KL divergence,
-                        top token, margins). About 0.5 MB a position at 248,320 tokens
+                        top token, margins). About 0.5 MB a position at 248,320 tokens.
+                        Tokens generated past the reference have no row. A --max-new that
+                        ends inside a single reference is refused before the model loads.
+                        A run that ends inside one later, or fails, writes no file
   --dump-logprobs <n>   With --force-tokens-file: print each forced token's log-probability
                         and the <n> likeliest tokens of its row (0 to 20) to stderr, to
                         compare two runs along one stream row by row. Requests that
@@ -2935,8 +3046,8 @@ nine built-in texts: prose, code and short requests in five languages):
   --out <file>          Table to write (default: <model_dir>-gaudium-pc/act_scales_lc.txt)
   --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the
                         longest prompt needs, with the engine's reserve)
-  --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
-  --no-cache            Disable on-disk compiled recipe cache
+  --cache-dir <dir>     Accepted for compatibility (Direct compiles no Synapse recipes)
+  --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)
   --mg-direct <H6>      Calibrate Muse-Glimmer-1.5-30B on its Direct-SCAL engine: BF16
                         16-row passes, every layer's operands read back (no recipes)
   --g4-direct <H6>      Calibrate a Gemma 4 text checkpoint on its Direct-SCAL engine
@@ -2968,19 +3079,9 @@ lines, the largest |K| and |V| per kv head; FP8 K/V takes its V multipliers from
                         (default), bf16, fp8 or fp8-all (every matrix of Qwen4)
   --fp8-act <file>      FP8 activation-scale table of an fp8 load
   --fp8-cache <dir>     Cache directory for the quantised FP8 matrices
-  --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
-  --no-cache            Disable on-disk compiled recipe cache
+  --cache-dir <dir>     Accepted for compatibility (Direct compiles no Synapse recipes)
+  --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)
   --verbose             Print HBM, recipe compile, and per-layer diagnostics
-
-Cache trim options (--trim-cache; an entry is a <name>-<hash>.recipe file and its .sha256
-sidecar, removed together; every other file in the directory is left alone and not counted;
-each cache hit sets the sidecar's modification time, so recency needs no access times):
-  --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
-  --cache-max-gb <N>    Budget: GiB of cache entries left afterwards (decimals allowed;
-                        0 = every entry outside the keep window)
-  --cache-keep-days <D> Entries used within D days stay even over the budget (default: 1;
-                        an entry dated ahead of the clock counts as just used)
-  --dry-run             Print what would be freed, remove nothing
 
 Certificate options (--make-cert <dir>: writes ca.crt and ca.key, the authority, when the
 directory has neither of them, and server.crt (the chain) and server.key, signed by it; the
@@ -3006,12 +3107,12 @@ each checked for token identity to its K=0 reference, a right answer, and the te
 request after the images giving the fresh engine's tokens; exit status 0 = all passed):
   --models <dir>        Directory of the suite's relative model names and of {models}
   --kernels <dir>       Built TPC-C kernels & glue dir (or GAUDIUM_KERNELS)
-  --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
+  --h6 <file>           Direct H6 coefficient file forwarded to each row (or GAUDIUM_H6)
+  --cache-dir <dir>     Optional scratch directory for Direct edited weight views
   --out <dir>           Prompts, each row's command line and logs, report.json
                         (default: a new directory under the system temp directory)
   --only <row>          Run only this model, or model/method (repeatable)
-  --build-cache         Compile every selected row's recipes into the recipe cache
-                        without the card (--build-cache rows) instead of running them
+  --build-cache         Retired. Direct vision runs compile no Synapse recipes.
   -- <options>          Further --generate options for every row
 
 Embed options (gaudium --embed ...; standalone single-batch embeddings to stdout):
@@ -3032,47 +3133,36 @@ Embed options (gaudium --embed ...; standalone single-batch embeddings to stdout
                         <model_dir>-gaudium-pc/act_scales_lc.txt)
   --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)
   --pooling <p>         Pooling override: last, mean, or cls (default: checkpoint)
-  --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
-  --no-cache            Disable on-disk compiled recipe cache
-  --build-cache         Compile embedding recipes into cache without opening the card
+  --cache-dir <dir>     Accepted for compatibility (Direct compiles no Synapse recipes)
+  --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)
+  --build-cache         Retired. Direct embeddings compile no Synapse recipes.
   --mock-engine         Run without Gaudi 2 hardware (host test engine)
   --verbose             Print HBM, recipe compile, and batch timing diagnostics
 ```
 <!-- help:end -->
 
-## Preparing server decode recipes
+## Retired Synapse recipe controls
 
-Pass `--prepare-recipes eager` after `--serve` to prepare the loaded model's deferred
-decode steps before it reports ready. This runs at each model load, including the first
-request with `--lazy`. It skips files with valid checksums and recipes whose cache writer
-lock is busy. A failed recipe is logged and left for first use while later recipes are
-still attempted. Request cancellation, an
-explicit park, or another card-queue member can also end the pass at the next recipe boundary.
-The loaded model can serve any remaining recipes on demand. On server shutdown, the engine
-finishes the current compiler call and releases the card.
+Direct execution compiles no SynapseAI recipes. The legacy recipe-building, deferred recipe
+preparation, recipe-cache trim, and recipe-only graph controls (`--build-cache`,
+`--build-cache-chunks`, `--build-cache-only`, `--prepare-recipes`, `--trim-cache`,
+`--cache-max-gb`, `--cache-keep-days`, `--cache-trim-every`, `--check-placement`, and
+`--mme-buckets-v2`) are retired and return actionable errors rather than silently falling back
+to generation or serving.
 
-`--prepare-recipes idle` starts preparing recipes for the resident model after three quiet
-seconds. Requests, card operations, other card-queue members, host-cache saves, and pending
-turn prefill have priority. Preparation pauses at a recipe boundary and resumes when the
-model is idle again. An arriving request can wait for the current recipe to finish. Once
-admitted, it can compile its own missing recipe even when another process holds the cache
-writer lock. In that case it uses the recipe in memory and leaves cache publication to the
-writer. Idle mode backs off before retrying a busy cache entry. `--prepare-recipes on-demand`
-is the default.
-
-The preparation pass covers plain, sampled, speculative and batched decode recipes as
-supported by the loaded model, including its configured context and draft widths. Prepared
-entries can be evicted by the cache trim. Request-shaped prefill and media graphs can still
-compile on first use, as can batched recipes under `--profile-steps`, which requires fresh
-compilation. Eager and idle require an enabled recipe cache and cannot be combined with
-`--check-placement`.
-
-To prepare recipes without using the card, run `--serve --build-cache` with the same
-model, drafter, context, kernel and cache options. The off-card pass supports Qwen and
-Gemma 4. It cannot see free device memory when choosing a prefill tile or enumerate the
-shapes of future requests. Use `--build-cache-only <id>` to prepare particular models.
-The off-card builder waits up to two seconds for a busy cache writer. If the lock is
-still busy, rerun the command after it is released. Completed recipes stay in the cache.
+For offline preparation and validation on Direct:
+- Use `gaudium --inspect-model <dir>` to validate checkpoint metadata and tensor counts.
+- Use `gaudium --fp8-pack --model <dir> --fp8-cache <dir>` to pre-pack quantized FP8 matrices.
+- Use `tools/gate/gate.py --dry-run` and `tools/quality/quality.py --dry-run` to inspect
+  qualification commands before acquiring the card, then run them live with `--h6 <file>` or
+  `GAUDIUM_H6`.
+- `--cache-dir` sets the staging directory for Direct `--weight-patch` views and can hold
+  Qwen DSpine tables. `--no-cache` disables table caching and Muse LBF16 weight caching.
+  Edited weights still use the staging directory.
+- The server leaves existing recipe files and staging directories alone. Idle DFusion
+  borrows the resident engine only while the server owns the card and no requests or
+  external queue members are waiting. Shutdown interrupts the worker and joins it before
+  releasing the engine and saving DFusion state.
 
 ## Variables read only by the tests
 
@@ -3094,8 +3184,14 @@ or reads it to rewrite a file.
 | `GAUDIUM_MARKER_MODELS` | `server::http_tests::typed_marker_tests::typed_markers_on_real_checkpoints` (`--ignored`) | Colon-separated model directories: with each one's own tokenizer and chat template, a control marker typed in message data must encode as its plain text, and a prompt without markers as before. |
 | `GAUDIUM_TEST_CARDS` | `media::probe::tests::every_open_card_answers_for_itself` (`--ignored`, opens the cards) | The compute nodes of the cards to open, separated by commas (`/dev/accel/accel2,/dev/accel/accel5`): each one's own control node must answer for it, and with several open a question that names none must be refused. Only inside a job that holds these cards. |
 | `GAUDIUM_TEST_TABLE_DIR` | `engine::qwen4_ple::tests::a_card_that_reads_the_one_table` (`--ignored`) | Folder of the small checkpoint whose lookup table is read. Set by the test that starts this one as a process of its own |
+| `GAUDIUM_TEST_STALLED_EXIT` | `live_report::tests::stalled_exit_child` (in `gaudium-card`) | Set by the parent test to the folder containing the live report and the blocked destination. |
 | `GAUDIUM_TEST_PANIC_SERVER` | the tests in `src/server/panic_tests.rs` (feature `rattle-trial`) | Set by the tests themselves for the processes they start: the case, its limits and its folder. |
+| `GAUDIUM_TEST_DIRECT_PREFIX_CLOSE_CASE` | `engine::direct_prefix::tests::direct_prefix_card_open_guard_child` (feature `rattle`) | Set by the test `direct_prefix_executes_openrattle_before_card_open_and_falls_back_after` for the processes it starts: which implementation plans the transfers (`rattle`, `both` or `rust`). |
+| `GAUDIUM_TEST_RAPID_SIGCHLD` | `a_clean_worker_exit_remains_waitable` in `tests/rapid_child_exits.rs` | The parent test sets this to `default` or `ignored` so the child can check its inherited SIGCHLD disposition before restoring it. |
 | `GAUDIUM_TEST_UP_TO_THE_GRANT` | the tests `a_load_reads_every_header_ahead_of_the_grant` | Set by the test itself for the process it starts: the folder with the damaged weight files. |
+| `GAUDIUM_CALIBRATION_PROGRESS_TEST` | `cli::commands::tests::fp8_calibration_progress_survives_broken_stderr` | Set by the test for its subprocesses to select a working or broken stderr stream. |
+| `GAUDIUM_FIRST_SCALES_BROKEN_STDERR_TEST` | `engine::first_scales::tests::calibration_diagnostics_are_best_effort_when_stderr_breaks` | Set by the test for its subprocess with broken stderr. |
+| `GAUDIUM_FIRST_SCALES_OUTPUT_TEST` | `engine::first_scales::tests::a_measured_table_gets_its_name_only_after_a_run_that_ended_well` | Set by the test for the processes that stand for a calibration: how each ends, and the table's place. |
 | `GAUDIUM_VISION_REF_DIR` | `vision::tests::reference_prompt_records_match_bit_for_bit` (`--ignored`) | A directory of reference prompt records (token ids, image grids, positions, patch rows) that the prompt layout and the image preprocessing must reproduce. |
 | `GAUDIUM_GGUF_REF_DIR` | `gguf::tests::reference_gguf_files_open_and_decode` (`--ignored`) | A directory of published GGUF files (and its `dspark/` subdirectory): every file must open, the Inkling 2 Mini model must have its 744 tensors with architecture `inkling2_loop` and NVFP4 weights, every NVFP4 tensor its per-expert `.scale`, and one row of every type must decode to finite numbers. |
 | `GAUDIUM_INKLING2_GGUF` | `engine::inkling2::gguf_source::tests::gguf_and_checkpoint_pack_the_same_device_tensors`, `tokenizer::gguf::tests::inkling2_gguf_tokenizer_matches_the_checkpoint`, `server::chat::tests::inkling2_gguf_renders_like_the_checkpoint`, `engine::inkling2::vision::gguf_tower::tests::projector_and_checkpoint_pack_the_same_tower` (`--ignored`, with `GAUDIUM_INKLING2_DIR`) | A GGUF file of the same Inkling 2 model as the checkpoint directory `GAUDIUM_INKLING2_DIR`: both must pack byte-identical device tensors, the tokenizer built from the file's metadata must equal the one of `tokenizer.json` (every token, every merge, the fixture cases), and the file's chat template must render the Jinja2 fixture contexts and a set of chat requests to the same prompts and ids as the checkpoint's. The projector file beside it must give the checkpoint's tower geometry, image spec and every tower device tensor byte for byte. |
@@ -3124,7 +3220,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_NEMO_REF_DIR` | `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference` (`--ignored`, needs the card) | Directory holding 32-bit processor reference vision dumps (`vision/<name>_emb.npy`) for the checkpoint named by `GAUDIUM_NEMO_MODEL`. |
 | `GAUDIUM_NEMO_INPUTS_DIR` | `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference` (`--ignored`, needs the card) | Directory holding input `.npy` (CHW f32) and `.png` pictures corresponding to the dumps under `GAUDIUM_NEMO_REF_DIR`. |
 | `GAUDIUM_NEMO_MAX_PATCHES` | `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference` (`--ignored`, needs the card) | Optional patch-count override for the NemoChonk Direct vision card test (`0` or unset defaults to `(max_image_size / patch_size)^2`, 12,100 patches). |
-| `GAUDIUM_DIRECT_PLANNER` | `tests/direct_planner.rs` (`the_native_planner_answers_as_rust_does`, `--ignored`) | A program that speaks the words of the [Direct planner](direct-planner.md): the test gives it its requests within 384 MiB of address space and takes no answer but the one this build gives. `tools/rattle/planner check` builds the program from the engine's planner files with OpenRattle and runs the test. |
+| `GAUDIUM_DIRECT_PLANNER` | `tests/direct_planner.rs` (`the_native_planner_answers_as_rust_does`, `--ignored`) | A program that speaks the words of the [Direct planner](direct-planner.md): the test gives it its requests within 384 MiB of address space and takes no answer but the one this build gives. `tools/rattle/planner check` builds the program from the engine's planner files with OpenRattle and runs the test. The [Rapid client](rapid.md) also accepts this path for offline custom order validation. |
 | `GAUDIUM_UPDATE_KERNEL_SOURCES` | `tests/direct_kernel_sources.rs` | `1` = record the current sources of the pinned Direct kernels in `kernels/tpc/direct_sources.txt`. It takes the rebuilt kernel directory and refuses objects without a pin. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 

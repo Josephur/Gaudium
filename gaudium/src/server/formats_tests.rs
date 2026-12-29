@@ -32,7 +32,7 @@ fn block_drafter(hidden: u64, inter: u64, layers: u64, taps: &str) -> String {
 }
 
 /// The drafter made for the 31B Gemma 4, as its `config.json` describes it.
-const GEMMA_ASSISTANT: &str = r#"{"architectures": ["Gemma4AssistantForCausalLM"], "backbone_hidden_size": 5376, "centroid_intermediate_top_k": 32,
+pub(super) const GEMMA_ASSISTANT: &str = r#"{"architectures": ["Gemma4AssistantForCausalLM"], "backbone_hidden_size": 5376, "centroid_intermediate_top_k": 32,
 "model_type": "gemma4_assistant", "num_centroids": 2048, "tie_word_embeddings": true, "use_ordered_embeddings": false,
 "text_config": {"_name_or_path": "", "architectures": null, "attention_bias": false, "attention_k_eq_v": true,
 "chunk_size_feed_forward": 0, "enable_moe_block": false, "final_logit_softcapping": null, "global_head_dim": 512, "head_dim":
@@ -182,7 +182,13 @@ fn the_table_of_formats_is_what_a_server_start_takes() {
         let mut parts = vec![table::weights(&shape, c.weights), table::cache(&shape, c.cache, c.weights)];
         parts.extend(kind.map(|k| table::drafter(&shape, k, own)));
         parts.extend(kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(&shape, k, fp8)));
-        let built = parts.iter().all(|p| *p == Support::Built);
+        let settled = kind.zip(c.draft_fp8).is_some_and(|(k, fp8)| table::draft_format(&shape, k, fp8).is_none());
+        let built = parts.iter().all(|p| *p == Support::Built)
+            && (!settled
+                || formats::with(&site.cfg, &m.id, c)
+                    .ok()
+                    .and_then(|cfg| formats::current(&cfg, &m.id))
+                    .is_some_and(|(got, _)| got.draft_fp8 == c.draft_fp8));
         let start = std::panic::catch_unwind(|| formats::admit(&site.cfg, &m.id, c, None))
             .unwrap_or_else(|_| Err(direct::Refusal::Other("a panic, see above".into())));
         // A start of Inkling 2, or of one slot of Qwen4, reads weights or kernel files, which these checkpoints
@@ -410,28 +416,25 @@ fn an_accepted_line_that_no_longer_loads_does_not_end_a_trial() {
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
+    use super::embed_http_tests::TempClean;
     use crate::dfusion::{Arguments, Origin, Runtime};
     use crate::server::fusion;
     let site = site();
     let id = "formats-glimmer-1";
-    let base = std::env::temp_dir().join(format!("gaudium-formats-dfusion-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
-    // the target and its drafter with the files that name them: the site has descriptions alone
-    let copy = |from: &str| {
-        let to = base.join(from);
-        fs::create_dir_all(&to).unwrap();
-        for file in fs::read_dir(site.dir.join(from)).unwrap().flatten() {
-            fs::copy(file.path(), to.join(file.file_name())).unwrap();
-        }
-        to
-    };
-    let (target, drafter) = (copy("glimmer"), copy("glimmer-dflash2"));
+    let base = site.dir.join("dfusion");
+    fs::create_dir(&base).unwrap();
+    let _cleanup = TempClean(vec![base.clone()]);
+    let target = base.join("glimmer");
+    let drafter = base.join("glimmer-dflash2");
+    fs::create_dir(&target).unwrap();
+    fs::create_dir(&drafter).unwrap();
+    fs::copy(site.dir.join("glimmer/config.json"), target.join("config.json")).unwrap();
     fs::write(target.join("tokenizer.json"), "{}").unwrap();
-    if !target.join("model.safetensors").exists() {
-        fs::write(target.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
-    }
+    fs::write(target.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    crate::engine::muse_glimmer::direct::draft_headers(&drafter);
     let layers = crate::engine::model_spec(&target).unwrap().n_layers;
-    let config = fs::read_to_string(drafter.join("config.json")).unwrap();
+    let original_config = site.dir.join("glimmer-dflash2/config.json");
+    let config = fs::read_to_string(&original_config).unwrap();
     fs::write(drafter.join("config.json"), config.replacen('{', &format!(r#"{{"num_target_layers": {layers},"#), 1)).unwrap();
 
     let mut cfg = site.cfg.clone();
@@ -569,7 +572,7 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
     fs::write(&file, "damaged").unwrap();
     assert!(!settled(&cfg, Origin::Kept).unwrap().0);
     assert!(saved(&cfg, None).is_empty());
-    fs::remove_dir_all(&base).unwrap();
+    assert_eq!(fs::read_to_string(original_config).unwrap(), config);
 }
 
 /// A registry line from a server with configurable output layers must never

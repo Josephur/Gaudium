@@ -111,7 +111,20 @@ fn multi_card_pci_hbm(cfg: &ServerConfig) -> Option<u64> {
 /// Runs the checks of a server start for model `id` as `cfg` has it. Gives why the model would be served
 /// without the images it has by default, if so.
 pub(super) fn check(cfg: &ServerConfig, id: &str) -> Result<Option<String>, String> {
-    check_on(cfg, id, capacity(cfg)?).map(|c| c.images_left_out)
+    check_with(cfg, id, capacity(cfg))
+}
+
+/// [`check`] with a pre-probed card HBM result so wrong options are reported before an
+/// ambiguous multi-card control-node error, while valid options still fail closed on it.
+pub(super) fn check_with(
+    cfg: &ServerConfig,
+    id: &str,
+    cap: Result<Option<u64>, String>,
+) -> Result<Option<String>, String> {
+    let checked = check_on(cfg, id, cap.clone().ok().flatten())?;
+    // (a wrong option is told first: it needs no card)
+    cap?;
+    Ok(checked.images_left_out)
 }
 
 /// Refuses a change that leaves the widths of `--draft-k` without a drafter. `cfg` is the whole configuration of the
@@ -137,22 +150,29 @@ struct Checked {
 }
 
 fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<Checked, String> {
-    let mut cfg = cfg.clone();
-    let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
-    crate::nic::options::set_several_models(serves_several_models(&cfg));
-    let direct = direct::admit(&mut cfg, id, hbm).transpose()?.is_some();
-    let ctx = served_max_ctx(&cfg, id, &dir);
-    vision_serve_of(&cfg, id, &dir, ctx)?;
-    if direct || cfg.mock_engine.is_some() {
-        let images_left_out = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.images_left_out.clone());
-        return Ok(Checked { planned: direct, images_left_out });
-    }
-    let (engine, _) = engine_config_of(&cfg, id, &dir, ctx);
-    match crate::engine::launch_check(&engine, hbm) {
-        Ok(Some(crate::engine::LaunchCheck::Refused(why))) => Err(why),
-        // a plan that cannot be made here is reported by the load, as at a start
-        _ => Ok(Checked { planned: false, images_left_out: None }),
-    }
+    crate::nic::options::planned_apart(|| {
+        let mut cfg = cfg.clone();
+        let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
+        crate::nic::options::set_several_models(serves_several_models(&cfg));
+        let direct = direct::admit(&mut cfg, id, hbm).transpose()?.is_some();
+        if let Ok(spec) = ModelText::open(&dir).and_then(|t| t.spec()) {
+            if !embed_settings_of(&cfg, id, &spec).is_ok_and(|(emb, _, _)| emb) {
+                ctx_budget::CtxBudget::of(&cfg, id).per_slot()?;
+            }
+        }
+        let ctx = served_max_ctx(&cfg, id, &dir);
+        vision_serve_of(&cfg, id, &dir, ctx)?;
+        if direct || cfg.mock_engine.is_some() {
+            let images_left_out = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.images_left_out.clone());
+            return Ok(Checked { planned: direct, images_left_out });
+        }
+        let (engine, _) = engine_config_of(&cfg, id, &dir, ctx);
+        match crate::engine::launch_check(&engine, hbm) {
+            Ok(Some(crate::engine::LaunchCheck::Refused(why))) => Err(why),
+            // a plan that cannot be made here is reported by the load, as at a start
+            _ => Ok(Checked { planned: false, images_left_out: None }),
+        }
+    })
 }
 
 /// The contexts a model offers, and what is known about them before a load.
@@ -194,7 +214,7 @@ fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String> + Sync) -> Limits 
             let sizes = (1..=tries).map(|i| fits + chunks * i / (tries + 1) * KV_CHUNK);
             let answers: Vec<_> = std::thread::scope(|scope| {
                 let asked: Vec<_> = sizes.map(|n| (n, scope.spawn({ let admit = &admit; move || admit(n) }))).collect();
-                asked.into_iter().map(|(n, t)| (n, t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))).collect()
+                asked.into_iter().map(|(n, t)| (n, crate::joined(t.join()))).collect()
             });
             for (n, answer) in answers {
                 match answer {

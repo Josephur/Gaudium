@@ -12,10 +12,8 @@ use g2cf_exec::{
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::os::{fd::AsRawFd, unix::net::UnixStream};
-use std::{
-    io,
-    process::{Child, Command},
-};
+use gaudium_base::process::{Child, Command};
+use std::io;
 
 pub(super) mod command;
 
@@ -495,7 +493,7 @@ pub(super) fn with_more_commands((mut report, total): (MemReport, u64), more: u6
 // TODO(rusty-bends-overhaul): socket loss, cancellation and setup errors
 // never release a grant while the opener could have work in flight.
 pub(super) fn finish_child(
-    child: &mut std::process::Child,
+    worker: &mut super::direct_left::Launched,
     socket: &std::os::unix::net::UnixStream,
     teardown: &Teardown,
     repeats: &mut Repeats,
@@ -503,7 +501,7 @@ pub(super) fn finish_child(
     // Unblock a peer waiting for a frame or a reader. Its own thread
     // closes the session at a synchronous boundary before it exits.
     let _ = socket.shutdown(std::net::Shutdown::Both);
-    let closed = match super::direct_left::wait(child, std::time::Instant::now()) {
+    let closed = match super::direct_left::wait(worker, std::time::Instant::now()) {
         Ok(()) => repeats.closed(),
         Err(why) => Some(format!("Direct worker teardown unconfirmed ({why})")),
     };
@@ -512,19 +510,70 @@ pub(super) fn finish_child(
     }
 }
 
+/// The first word of a worker, ahead of its answer to the load: this byte, no code of an answer, and the number
+/// of its parent.
+const STOPPABLE: u8 = 0xa5;
+const STOPPABLE_WORDS: usize = 5;
+
+unsafe extern "C" {
+    fn send(socket: i32, from: *const u8, len: usize, flags: i32) -> isize;
+    fn recv(socket: i32, to: *mut u8, len: usize, flags: i32) -> isize;
+    fn getppid() -> i32;
+}
+
+/// In a worker whose handler for SIGTERM is in place: tells the server so through the connection, which is its
+/// standard input. A server learns it there without a descriptor or a number to look the worker up by.
+#[allow(unsafe_code)]
+pub(crate) fn tell_stoppable() {
+    const MSG_DONTWAIT_NOSIGNAL: i32 = 0x40 | 0x4000;
+    // SAFETY: `getppid` has no arguments; `send` reads the whole array. An input that is no socket takes nothing,
+    // and the worker then says itself what is wrong with it.
+    unsafe {
+        let mut words = [STOPPABLE; STOPPABLE_WORDS];
+        words[1..].copy_from_slice(&getppid().to_le_bytes());
+        send(0, words.as_ptr(), words.len(), MSG_DONTWAIT_NOSIGNAL);
+    }
+}
+
+/// Takes the word of [`tell_stoppable`] off `socket` if that comes next, and leaves anything else there. Whether
+/// the worker behind it is this process's own child: a launcher in between has no such handler.
+#[allow(unsafe_code)]
+fn take_stoppable(socket: &UnixStream) -> Option<bool> {
+    const MSG_PEEK_DONTWAIT: i32 = 2 | 0x40;
+    let (mut words, fd) = ([0u8; STOPPABLE_WORDS], socket.as_raw_fd());
+    // SAFETY: at most the size of the array, twice. (The word is sent at once, so it is there whole or not at all.)
+    unsafe {
+        if recv(fd, words.as_mut_ptr(), words.len(), MSG_PEEK_DONTWAIT) != words.len() as isize || words[0] != STOPPABLE {
+            return None;
+        }
+        recv(fd, words.as_mut_ptr(), words.len(), 0);
+    }
+    Some(words[1..] == std::process::id().to_le_bytes())
+}
+
 /// Waits for the first answer of a worker that loads: until its socket has something to read or it
-/// has left. A stop asked for meanwhile is passed on to it once; the worker ends its load at the
-/// next boundary, closes the device and answers with the reason.
-// TODO(rusty-bends-overhaul): a stop request reaches a loading worker at most once, and the wait
-// ends only with the worker's answer or its exit.
+/// has left. A stop asked for meanwhile is passed on to it once, as soon as it has said that it can be stopped
+/// ([`tell_stoppable`], which every worker does first); the worker ends its load at the next boundary, closes the
+/// device and answers with the reason. Nothing else is taken for that word: a child that catches the signal may be
+/// a launcher, and ends or passes it on as it likes.
+// TODO(rusty-bends-overhaul): a stop request reaches a loading worker at most once and never before its
+// handler is in place, it reaches no process between the two, and the wait ends only with the worker's answer or
+// its exit.
 pub(super) fn await_start(child: &mut Child, socket: &UnixStream, stop: &LoadStop) {
-    let mut told = false;
-    while !crate::signals::wait_readable(socket.as_raw_fd(), 100) {
-        if !matches!(child.try_wait(), Ok(None)) {
+    let (mut told, mut stoppable) = (false, false);
+    loop {
+        if crate::signals::wait_readable(socket.as_raw_fd(), 100) {
+            match take_stoppable(socket) {
+                Some(own) => stoppable = own,
+                None => return,
+            }
+        } else if super::direct_left::gone(&child.try_wait()) {
+            // (what it said just before it left is still there)
+            take_stoppable(socket);
             return;
         }
-        if !told && stop.asked() {
-            told = crate::signals::stop_child(child);
+        if !told && stoppable && stop.asked() {
+            told = crate::signals::terminate_child(child);
         }
     }
 }
@@ -708,14 +757,17 @@ fn apply_stock_config(cmd: &mut Command, path: Option<&Path>) -> Result<(), Stri
 }
 
 /// Keep the parent's environment immutable. Only an internally queued child
-/// receives overrides, and it must verify the actual parent's ticket.
+/// receives grant overrides, and any configured `--load-threads` override is
+/// forwarded explicitly so the parent never mutates its own environment.
 pub(crate) fn configure(cmd: &mut Command, grant: Grant<'_>) -> Result<u8, String> {
     let Some((owner, dir)) = grant else {
+        cmd.envs(crate::engine::direct_load::packing::child_env());
         return Ok(OPEN);
     };
     if owner.is_empty() || !dir.is_absolute() {
         return Err("invalid Direct queue grant".into());
     }
+    cmd.envs(crate::engine::direct_load::packing::child_env());
     cmd.env("GAUDI_CARD_OWNER", owner)
         .env("GAUDI_CARDLOCK_DIR", dir);
     Ok(OPEN_QUEUED)
@@ -755,17 +807,45 @@ pub(super) fn acquire(parent: Option<u32>) -> Result<(Exclusive, Lease), String>
     Ok(guard)
 }
 
+/// One borrow of the batch counters and the reporter owned by the worker or its session.
+pub(super) type LaneProgress<'a> = (&'a mut LaneViews, &'a LiveReporter);
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LaneReportEvent {
+    ReadersEnded(usize),
+    ViewRetired(usize),
+    StateReleased(usize),
+    StepReleased,
+    StepPublished,
+}
+
 /// What each lane of a batch does, for the live report.
 pub(super) struct LaneViews {
     lanes: Vec<LaneView>,
     /// Of the running step: the tokens it made, the drafts it tried and those it took.
     pending: [u64; 3],
     active: bool,
+    #[cfg(test)]
+    pub(super) trace: Option<Vec<LaneReportEvent>>,
 }
 
 impl LaneViews {
     pub fn new(lanes: u32) -> Self {
-        Self { lanes: vec![LaneView::default(); lanes as usize], pending: [0; 3], active: false }
+        Self {
+            lanes: vec![LaneView::default(); lanes as usize],
+            pending: [0; 3],
+            active: false,
+            #[cfg(test)]
+            trace: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn record(&mut self, event: LaneReportEvent) {
+        if let Some(trace) = &mut self.trace {
+            trace.push(event);
+        }
     }
 
     pub fn admit(&mut self, live: &LiveReporter, lane: usize, prompt: usize) {
@@ -818,6 +898,8 @@ impl LaneViews {
     pub fn retire(&mut self, live: &LiveReporter, lane: usize) {
         self.lanes[lane] = LaneView::default();
         live.lane_view(&self.lanes);
+        #[cfg(test)]
+        self.record(LaneReportEvent::ViewRetired(lane));
     }
 
     fn report_step(&mut self, live: &LiveReporter) {
@@ -836,6 +918,8 @@ impl LaneViews {
             live.end_request();
             self.active = false;
         }
+        #[cfg(test)]
+        self.record(LaneReportEvent::StepPublished);
     }
 
     pub fn clear(&mut self, live: &LiveReporter) {
@@ -895,6 +979,10 @@ impl Owner {
         })
     }
 
+    pub fn progress(&mut self) -> LaneProgress<'_> {
+        (&mut self.lanes, &self.live)
+    }
+
     pub fn admit(&mut self, lane: usize, prompt: usize) {
         self.lanes.admit(&self.live, lane, prompt);
     }
@@ -928,6 +1016,7 @@ impl Owner {
 #[cfg(test)]
 pub(super) fn check_worker_phase(live: &LiveReporter, phase: &str) {
     live.set_phase(phase, "");
+    live.flush_for_test();
     let text = std::fs::read_to_string(live.path().unwrap()).unwrap();
     let record = crate::json::parse_json(&text).unwrap();
     assert_eq!(record.get("source").unwrap().as_str(), Some("engine"));
@@ -1090,6 +1179,7 @@ mod tests {
         check_worker_phase(&live, "ready");
         let mut views = LaneViews::new(8);
         let check = |running: u64, outcome: Option<&str>| {
+            live.flush_for_test();
             let text = std::fs::read_to_string(live.path().unwrap()).unwrap();
             let record = crate::json::parse_json(&text).unwrap();
             assert_eq!(record.get("requests_running").unwrap().as_u64(), Some(running), "{text}");
@@ -1134,7 +1224,7 @@ mod tests {
         check_worker_phase(&live, "closing");
         let path = live.path().unwrap().to_owned();
         drop(live);
-        assert!(!path.exists());
+        LiveReporter::wait_for_removal_for_test(&path);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1174,19 +1264,44 @@ mod tests {
         (child, ours)
     }
 
+    /// Every step waits for the one before it, none for a time. The signals are counted once the wait is over: one
+    /// that was sent during it is there before the line that asks for the count.
     #[test]
-    fn a_stop_reaches_a_loading_worker_once_and_its_answer_ends_the_wait() {
-        use std::io::Read;
-        // Asked before the worker catches the signal: it is told as soon as it does.
-        let (mut child, mut socket) =
-            loading("sleep 0.3; n=0; trap 'n=$((n+1))' TERM; while [ $n = 0 ]; do sleep 0.05; done; for i in 1 2 3 4 5 6; do sleep 0.05; done; echo $n >&0");
-        let stop = LoadStop::default();
-        stop.stop();
-        await_start(&mut child, &socket, &stop);
-        assert!(child.wait().unwrap().success());
-        let mut said = String::new();
-        socket.read_to_string(&mut said).unwrap();
-        assert_eq!(said, "1\n");
+    fn a_stop_reaches_a_worker_that_said_it_can_be_stopped_and_nobody_else() {
+        use std::io::{Read, Write};
+        let word = |parent: u32| {
+            let bytes: String = parent.to_le_bytes().iter().map(|b| format!("\\{b:03o}")).collect();
+            format!("printf '\\245{bytes}' >&0")
+        };
+        let (own, other) = (word(std::process::id()), word(1));
+        const CATCHES: &str = "n=0; trap 'n=$((n+1))' TERM";
+        const COUNTS: &str = "echo ready >&0; read -r _ <&0; echo $n >&0";
+        for (script, stopped, said) in [
+            // it is asked before it catches the signal, and told once however often it says that it does
+            (format!("{CATCHES}; {own}; while [ $n = 0 ]; do :; done; {own}; {COUNTS}"), true, "ready\n1\n"),
+            // a launcher that catches the signal: the word is about another process, or none came yet
+            (format!("{CATCHES}; {other}; {COUNTS}"), true, "ready\n0\n"),
+            (format!("{CATCHES}; {COUNTS}"), true, "ready\n0\n"),
+            (format!("{CATCHES}; {own}; {COUNTS}"), false, "ready\n0\n"),
+        ] {
+            let (mut child, mut socket) = loading(&script);
+            let stop = LoadStop::default();
+            if stopped {
+                stop.stop();
+            }
+            await_start(&mut child, &socket, &stop);
+            socket.write_all(b"\n").unwrap();
+            let mut answer = String::new();
+            socket.read_to_string(&mut answer).unwrap();
+            assert_eq!(answer, said, "{script}");
+            assert!(child.wait().unwrap().success(), "{script}");
+        }
+        // it leaves right behind its word
+        let (mut child, mut socket) = loading(&format!("{own}; exit 0"));
+        await_start(&mut child, &socket, &LoadStop::default());
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer).unwrap();
+        assert!(answer.is_empty() && child.wait().unwrap().success());
     }
 
     #[test]
@@ -1201,7 +1316,8 @@ mod tests {
     /// The server notes that the card stays closed while the worker that told the error still lives.
     #[test]
     fn a_worker_that_stays_behind_its_error_closes_the_card_at_once() {
-        let (mut child, socket) = loading("printf gaudium-fault > /proc/$$/comm; sleep 60; :");
+        let (child, socket) = loading("printf gaudium-fault > /proc/$$/comm; sleep 60; :");
+        let mut child = crate::engine::direct_left::Launched::for_test(child);
         let (teardown, start) = (Teardown::default(), std::time::Instant::now());
         finish_child(&mut child, &socket, &teardown, &mut Repeats::alone());
         assert!(start.elapsed() < std::time::Duration::from_secs(20));
