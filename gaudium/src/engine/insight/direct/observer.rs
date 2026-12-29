@@ -310,8 +310,7 @@ impl SingleGather {
             match prepare_gather(session, sources, staging, 0, row_bytes) {
                 Ok(progs) => banks.push(progs),
                 Err(why) => {
-                    gather::release_dags(session, banks.into_iter().flatten());
-                    eprintln!("[gaudium] Direct observatory gather skipped: {why}");
+                    gather::skip(session, "Direct observatory gather", why, banks.into_iter().flatten())?;
                     return Ok(None);
                 }
             }

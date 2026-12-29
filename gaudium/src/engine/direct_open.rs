@@ -657,33 +657,21 @@ impl DirectPlan {
 
     /// Refuses cards this load would not open. NemoChonk places itself on the cards it is given
     /// (`nemochonk::runtime::engine::place_load`). Every other model runs whole on one card: a
-    /// worker is shown the one card named (`multi_card::seat::program`), a load in this process
-    /// takes the first card the process sees, and a standalone load has no copy per card.
-    /// `in_worker`: whether the load runs in a worker of its own.
+    /// worker is shown the one card named (`multi_card::seat::program`), and a load in this process
+    /// opens the process's own card. `in_worker`: whether the load runs in a worker of its own.
     // TODO(rusty-bends-overhaul): a card named for a load is the card it opens, or the load is refused.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn check_cards(&self, in_worker: bool) -> Result<(), String> {
-        let Some(list) = self.cfg.cards.as_deref() else {
+    pub(super) fn check_cards(&self, in_worker: bool) -> Result<(), String> {
+        use super::direct_hbm::{check_in_process_placement, check_single_worker_placement};
+        if self.engine == DirectEngine::NemoChonk || self.cfg.cards.is_none() {
             return Ok(());
-        };
-        if self.engine == DirectEngine::NemoChonk {
-            return Ok(());
-        }
-        let named = super::multi_card::pci::parse_pci_list(list)?.len();
-        if named > 1 {
-            return Err(format!(
-                "--cards names {named} cards and {} runs whole on one: a standalone load opens one card (`gaudium --serve` runs a copy on each)",
-                self.engine.label()
-            ));
         }
         if !in_worker {
-            return Err(format!(
-                "--cards {list}: this load of {} opens its card in this process, which takes the first card it sees and not the one named. Start it where that card alone is visible, or leave --cards out",
-                self.engine.label()
-            ));
+            return check_in_process_placement(&self.cfg);
         }
+        check_single_worker_placement(&self.cfg)?;
         // (the worker is shown its card by the launcher of this process)
-        super::multi_card::seat::served(Some(list)).map(drop)
+        super::multi_card::seat::served(self.cfg.cards.as_deref()).map(drop)
     }
 
     /// Runs the admission of the owner that would load this plan: the function that owner runs
@@ -1025,6 +1013,16 @@ impl GenEngine for EditedEngine {
     ) -> Result<GenReport, String> {
         self.engine
             .generate_cancellable(prompt_ids, params, cancel, on_token)
+    }
+    fn generate_with_cancel(
+        &mut self,
+        prompt_ids: &[i32],
+        params: &GenParams,
+        cancel: super::GenerationCancel<'_>,
+        on_token: &mut dyn FnMut(i32),
+    ) -> Result<GenReport, String> {
+        self.engine
+            .generate_with_cancel(prompt_ids, params, cancel, on_token)
     }
     fn read_ahead(
         &mut self,

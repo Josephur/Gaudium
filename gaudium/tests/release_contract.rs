@@ -9,7 +9,10 @@ use ownership_tokens::Tok;
 use production_code::{group_end, production};
 
 /// The owners of the shared Direct programs, and the shared parts that hold programs for them.
-const OWNERS: [&str; 8] = ["direct_prefix.rs", "direct_row_list.rs", "direct_vit", "direct_lanes", "gemma4/direct", "inkling2/direct", "muse_glimmer/direct", "muse_glimmer/vision.rs"];
+const OWNERS: [&str; 11] = [
+    "direct_prefix.rs", "direct_row_list.rs", "direct_vit", "direct_lanes", "insight/direct/observer/gather.rs", "gemma4/direct",
+    "inkling2/direct", "muse_glimmer/direct", "muse_glimmer/vision.rs", "qwen3/direct", "qwen4/direct",
+];
 
 fn sources(at: &Path, out: &mut Vec<(String, String)>) {
     if at.is_dir() {

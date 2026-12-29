@@ -110,12 +110,7 @@ pub(crate) fn calibration_command(mut run: Command, cfg: &EngineConfig, flag: &s
 /// out by a queue this process has no turn of, so nothing is measured and the error says how to do it.
 // TODO(rusty-bends-overhaul): no card is opened while `shared`, and the table is there only after a run that ended well.
 pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String> {
-    // A load on a named card measures on that card, shown to the child as it is to the load's worker.
-    #[cfg(target_os = "linux")]
-    let program = || super::multi_card::seat::program(cfg);
-    #[cfg(not(target_os = "linux"))]
-    let program = crate::child_program::command;
-    ensure_by(cfg, h6, shared, program)
+    ensure_by(cfg, h6, shared, || program(cfg))
 }
 
 /// [`ensure`] with the program that measures; the arguments of the calibration are added to it.
@@ -128,12 +123,30 @@ fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce()
     if shared {
         return Err(format!("FP8 weights need a table of activation scales, {}, and this server gets its card from a queue: make the table once with `{by_hand}`", table.display()));
     }
-    // (before minutes of card time: the program that measures is one that runs the calibration, and the
-    // place takes a file)
-    let program = program()?;
     if table.is_symlink() {
         return Err(format!("FP8 weights need a table of activation scales, and {} is a link to a file that is not there: bring the file back or remove the link", table.display()));
     }
+    // Verify a physical card (selected PCI card(s) or default card) exists and reports HBM, and
+    // validate launcher substitutions (`{module}`) for every selected card before creating a probe
+    // file or spawning a calibration child.
+    match cfg.cards.as_deref() {
+        Some(list) => {
+            let (resolved, _) = super::direct_hbm::pci_placement_for(list)?;
+            #[cfg(target_os = "linux")]
+            super::multi_card::seat::check_launch_for(
+                std::env::var(super::multi_card::seat::LAUNCH).ok().as_deref(),
+                &resolved,
+            )?;
+            #[cfg(not(target_os = "linux"))]
+            let _ = resolved;
+        }
+        None => {
+            super::direct_hbm::limit_for(cfg)?;
+        }
+    }
+    // (before minutes of card time: the program that measures is one that runs the calibration, and the
+    // place takes a file)
+    let program = program()?;
     let own = beside(&table).map_err(|e| {
         let dir = table.parent().unwrap_or(&table).display();
         format!("FP8 weights need a table of activation scales and {dir} cannot be written ({e}): make it elsewhere with `{by_hand} --out <file>` and name it with --fp8-act")
@@ -147,6 +160,35 @@ fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce()
     let publication = run_calibration(run, own, &table, &cfg.model_dir, &spec, &by_hand)?;
     tell(format_args!("{}", publication.message(&cfg.model_dir, &table, start.elapsed())));
     Ok(())
+}
+
+/// The program that measures the scales of `cfg`: the one its worker is started from, shown the same card.
+fn program(cfg: &EngineConfig) -> Result<Command, String> {
+    #[cfg(target_os = "linux")]
+    {
+        super::multi_card::seat::program(&on_its_card(cfg)?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if cfg.cards.is_some() {
+            return Err("--cards needs Linux".into());
+        }
+        crate::child_program::command()
+    }
+}
+
+/// `cfg` on the one card its scales are measured on: that of its seat, or the first of an alias that runs a
+/// copy on each of several (the card `aliases.rs` checks the BF16 load of the calibration for).
+#[cfg(target_os = "linux")]
+fn on_its_card(cfg: &EngineConfig) -> Result<EngineConfig, String> {
+    let mut one = cfg.clone();
+    if let Some(list) = cfg.cards.as_deref() {
+        let cards = super::multi_card::pci::parse_pci_list(list)?;
+        let at = cfg.card_at.as_ref().map_or(0, |s| s.at);
+        let card = cards.get(at).ok_or_else(|| format!("no calibration card {at} of {}", cards.len()))?;
+        (one.cards, one.card_at) = (Some(card.canonical()), None);
+    }
+    Ok(one)
 }
 
 /// Runs the calibration `run`, whose `--out` is the [`output`] of `own`, and gives a table that this model's load
@@ -271,7 +313,8 @@ mod tests {
         let text = r#""hidden_size": 2560, "intermediate_size": 10240, "num_attention_heads": 8,
             "num_key_value_heads": 2, "num_global_key_value_heads": null, "sliding_window": 512,
             "attention_k_eq_v": false, "hidden_size_per_layer_input": 256,
-            "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 18"#;
+            "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 18,
+            "max_position_embeddings": 131072"#;
         std::fs::write(model.join("config.json"), super::super::gemma4::tests::spec_json(text, 42, 6)).unwrap();
         let mut cfg = EngineConfig::new(model, "kernels".into());
         cfg.precision = WeightPrecision::Fp8;
@@ -683,5 +726,102 @@ mod tests {
             assert!(e.contains("--fp8-calibrate") && e.contains("--g4-direct") && e.contains("queue"), "{e}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ensure_refuses_missing_pci_card_before_probe_or_spawn() {
+        use super::super::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use super::super::multi_card::pci::PciAddr;
+
+        let (dir, mut cfg) = without_a_table("pci");
+        cfg.precision = WeightPrecision::Fp8All;
+        cfg.cards = Some("09:00.0".into());
+        if fp8_pack::configured_act(&cfg).is_none() {
+            let fixture = TestFixture::from_cards(
+                &[("01:00.0", 0, Some(TEST_CARD_BYTES))],
+                Err("ambiguous default control".into()),
+            );
+            let miss = PciAddr::parse("09:00.0").unwrap().canonical();
+            let err = with_test_probes(fixture, || ensure(&cfg, Path::new("h6"), false)).unwrap_err();
+            assert!(err.contains(&miss) && err.contains("not found"), "{err}");
+
+            // Cardless default host (`cards = None`, `default_control = Ok(None)`): live
+            // calibration refuses before probe creation or spawn, while offline Gemma 4
+            // `calibration_bytes(..., None)` still succeeds.
+            let mut default_cfg = cfg.clone();
+            default_cfg.cards = None;
+            let cardless = TestFixture::from_cards(&[], Ok(None));
+            with_test_probes(cardless, || {
+                let err_ensure = ensure(&default_cfg, Path::new("h6"), false).unwrap_err();
+                assert!(
+                    err_ensure.contains("no card is on this machine"),
+                    "ensure must refuse cardless default host: {err_ensure}"
+                );
+                let mut cal = EngineConfig::new(default_cfg.model_dir.clone(), PathBuf::new());
+                cal.precision = WeightPrecision::Bf16;
+                cal.fp8_calibrate = true;
+                cal.prefix_slots = 0;
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                {
+                    assert!(
+                        super::super::gemma4::direct::calibration_bytes(&cal, None).is_ok(),
+                        "offline calibration_bytes must stay cardless-compatible"
+                    );
+                    let err_cal = super::super::gemma4::direct::calibrate(&cal, Path::new("h6"))
+                        .err()
+                        .expect("live calibrate must refuse cardless host");
+                    assert!(err_cal.contains("no card is on this machine"), "{err_cal}");
+                }
+            });
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn calibration_command_uses_selected_pci_card_and_drops_parent_card_env() {
+        use super::super::multi_card::pci::{CardDeviceInfo, PciAddr};
+
+        let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+        cfg.cards = Some("02:00.0".into());
+        let card_b = PciAddr::parse("02:00.0").unwrap().canonical();
+        let own = || std::env::current_exe().map_err(|e| e.to_string());
+        let resolve = |requested: &[PciAddr]| -> Result<Vec<CardDeviceInfo>, String> {
+            Ok(requested
+                .iter()
+                .map(|pci| CardDeviceInfo {
+                    pci: pci.clone(),
+                    accel_index: 1,
+                    module_id: Some(1),
+                    compute_node: PathBuf::from("/dev/accel/accel1"),
+                    control_node: PathBuf::from("/dev/accel/accel_controlD1"),
+                })
+                .collect())
+        };
+        let command = |cfg: &EngineConfig| {
+            let one = on_its_card(cfg).unwrap();
+            let program = super::super::multi_card::seat::program_with(&one, Some("card-launcher --only {pci} --"), own, &resolve).unwrap();
+            calibration_command(program, cfg, "--g4-direct", Path::new("h6"), Path::new("scales.txt"))
+        };
+        let cmd = command(&cfg);
+        assert_eq!(cmd.get_program(), "card-launcher");
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a| a == &card_b), "expected {card_b} in {args:?}");
+        assert!(args.iter().any(|a| a == "--fp8-calibrate"), "{args:?}");
+        let cards = ["GAUDIUM_CARDS", crate::media::probe::CARD_CONTROL_ENV, crate::media::probe::ACCEL_INDEX_ENV];
+        for &key in cards.iter().chain(super::super::step_opts::DRAFTER_ENV_VARS) {
+            assert!(
+                cmd.get_envs().any(|(k, v)| k == key && v.is_none()),
+                "expected {key} removed from calibration command"
+            );
+        }
+
+        // Server multi-replica alias: calibration intentionally runs on the first selected card.
+        let card_a = PciAddr::parse("01:00.0").unwrap().canonical();
+        let mut multi = cfg.clone();
+        multi.cards = Some("01:00.0,02:00.0".into());
+        let multi_cmd = command(&multi);
+        let multi_args: Vec<String> = multi_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(multi_args.iter().any(|a| a == &card_a), "expected first card {card_a} in {multi_args:?}");
     }
 }

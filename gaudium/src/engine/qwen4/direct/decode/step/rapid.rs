@@ -42,6 +42,7 @@ fn load(c: &Config) -> Result<(ModelSpec, Load, EngineConfig)> {
         ple_tier: Default::default(),
         ple_prefix_reserve: None,
         steer: None,
+        hbm_limit: Some(crate::engine::direct_hbm::limit_for(&cfg)?),
         calib: None,
     };
     Ok((spec, load, cfg))

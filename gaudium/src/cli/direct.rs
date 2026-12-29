@@ -265,6 +265,26 @@ pub fn check_routed_controls(
     }
 }
 
+/// The same for an alias that the registry is still to bring. How many models that makes is not known
+/// here, so steering and weight edits wait for the restored aliases. `alone`: the command line names no
+/// other model that could be the one with the tap profile.
+// TODO(rusty-bends-overhaul): no managed start is refused for a global option that a routed server
+// takes, and one that no Direct owner takes is refused before it has an effect.
+pub fn check_restored_controls(
+    engine: DirectEngine,
+    front: &DirectFront,
+    alone: bool,
+    q4_profile: bool,
+    stock_profile: bool,
+) {
+    if alone {
+        check_tap_profile(engine, front, q4_profile, stock_profile);
+    }
+    if !front.routed() {
+        refuse_front(front);
+    }
+}
+
 fn takes_steering(engine: DirectEngine, front: &DirectFront) -> bool {
     use DirectEngine::*;
     !front.steers() || matches!(engine, Qwen3 | Gemma4 | MuseGlimmer)

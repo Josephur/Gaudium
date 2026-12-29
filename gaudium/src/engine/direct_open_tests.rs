@@ -1113,7 +1113,7 @@ fn a_load_its_owner_refuses_measures_no_scales() {
     let both = || {
         vec![
             refused("lanes", |c, _| c.lanes = 65, "lanes"),
-            refused("cards", |c, _| c.cards = Some("01:00.0,02:00.0".into()), "one card"),
+            refused("cards", |c, _| c.cards = Some("01:00.0,02:00.0".into()), "--cards"),
             refused("own card", |c, _| (c.lanes, c.cards) = (1, Some("01:00.0".into())), "--cards"),
             refused("readout", |c, _| c.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8, "BF16"),
         ]
@@ -1138,7 +1138,7 @@ fn a_load_its_owner_refuses_measures_no_scales() {
     mg.push(refused("width", move |c, _| c.spec = mg5.clone(), "fixed K="));
     let mut g4 = vec![
         refused("lanes", |c, _| c.lanes = 65, "lanes"),
-        refused("cards", |c, _| c.cards = Some("01:00.0,02:00.0".into()), "one card"),
+        refused("cards", |c, _| c.cards = Some("01:00.0,02:00.0".into()), "--cards"),
         refused("readout", |c, _| c.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8, "readout"),
     ];
     g4.push(refused("context", |c, _| c.max_ctx = 4096 << 20, "131072 positions"));
@@ -1172,6 +1172,15 @@ fn a_load_its_owner_refuses_measures_no_scales() {
             assert!(e.contains(why), "{family} {name}: {e}");
             assert!(!table.parent().unwrap().exists(), "{family} {name}: a calibration was begun");
         }
+        // An admitted load begins one, on a card that tells its size and on no other. (The program of the
+        // children is this test program, which knows no --fp8-calibrate.)
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture};
+        let bare = TestFixture::from_cards(&[], Ok(None));
+        let e = with_test_probes(bare, || load.prepare(&cfg).err().expect("prepared without a card"));
+        assert!(e.contains("no card is on this machine"), "{family}: {e}");
+        assert!(!table.parent().unwrap().exists(), "{family}: a calibration was begun without a card");
+        let e = load.prepare(&cfg).err().unwrap_or_else(|| panic!("{family}: prepared without a table"));
+        assert!(e.contains("the FP8 calibration of") && e.contains("did not finish"), "{family}: {e}");
     }
 }
 
@@ -1200,7 +1209,7 @@ fn a_calibrator_is_admitted_like_a_load() {
         let e = load.clone().with_nic(Some(nic.clone())).preflight_calibrator(&cfg).unwrap_err();
         assert!(e.contains("no readers"), "{name}: {e}");
         let one = EngineConfig { cards: Some("01:00.0".into()), ..cfg.clone() };
-        assert!(load.preflight_calibrator(&one).unwrap_err().contains("--cards 01:00.0"), "{name}");
+        assert!(load.preflight_calibrator(&one).unwrap_err().contains("in-process Direct load cannot honor --cards"), "{name}");
         let long = EngineConfig { max_ctx: 4096 << 20, ..cfg.clone() };
         assert!(load.preflight_calibrator(&long).is_err(), "{name}: a context no owner has");
         let bad_batch = EngineConfig { embed_batch: 3, ..cfg.clone() };
@@ -1515,10 +1524,75 @@ fn named_cards_and_draft_widths_are_run_or_refused() {
     // A load in this process cannot choose its card, and no other family runs on two.
     for (name, json) in [("q3", qwen3_dense_json(false)), ("mg", muse_glimmer_json())] {
         let cfg = at(name, json);
-        for (cards, why) in [("01:00.0", "in this process"), ("01:00.0,02:00.0", "names 2 cards"), ("nonsense", "")] {
+        for cards in ["01:00.0", "01:00.0,02:00.0", "nonsense"] {
             let e = load.preflight(&EngineConfig { cards: Some(cards.into()), ..cfg.clone() }).unwrap_err();
-            assert!(e.contains(why), "{name} {cards}: {e}");
+            assert!(e.contains("in-process Direct load cannot honor") && e.contains(cards), "{name} {cards}: {e}");
         }
+    }
+}
+
+/// Every standalone load takes the cards it opens and refuses the others: none in this process, one in a
+/// worker without a seat of its own, and all of them for NemoChonk.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_load_takes_only_the_cards_it_opens() {
+    use DirectEngine::*;
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("GAUDIUM_CARDS", None), ("GAUDIUM_CARD_LAUNCH", Some("true --only {pci} --"))]);
+    let root = TempDir::new("cards-of-a-load");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let dir = root.path().join("q3");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config.json"), qwen3_dense_json(false)).unwrap();
+    let mut plan = DirectLoad::with_h6(&h6)
+        .preflight(&EngineConfig::new(dir, root.path().join("kernels")))
+        .unwrap();
+    let mut told = |engine, lanes, cards: Option<&str>| {
+        (plan.engine, plan.cfg.lanes, plan.cfg.cards) = (engine, lanes, cards.map(str::to_owned));
+        plan.check_cards(plan.in_worker())
+    };
+    let (one, two) = ("02:00.0", "01:00.0,02:00.0");
+    let here = [(Qwen3, 1), (Qwen3Embed, 1), (Gemma4Check, 1), (MuseGlimmer, 1), (Qwen4, 1)];
+    let worker = [(Gemma4, 1), (Inkling2, 1), (Qwen3, 2), (MuseGlimmer, 2), (Qwen4, 2)];
+    for (engine, lanes) in here {
+        for cards in [one, two] {
+            let e = told(engine, lanes, Some(cards)).unwrap_err();
+            assert!(e.contains("in-process Direct load cannot honor") && e.contains(cards), "{engine:?}: {e}");
+        }
+    }
+    for (engine, lanes) in worker {
+        assert_eq!(told(engine, lanes, Some(one)), Ok(()), "{engine:?}");
+        let e = told(engine, lanes, Some(two)).unwrap_err();
+        assert!(e.contains("single-worker Direct load cannot honor 2 cards") && e.contains(two), "{engine:?}: {e}");
+    }
+    for cards in [one, two] {
+        assert_eq!(told(NemoChonk, 1, Some(cards)), Ok(()));
+    }
+    for (engine, lanes) in here.into_iter().chain(worker).chain([(NemoChonk, 1)]) {
+        assert_eq!(told(engine, lanes, None), Ok(()), "{engine:?}");
+    }
+}
+
+/// A load of edited weights answers every question as its engine does. A method of the trait with a
+/// default that [`EditedEngine`] does not forward would compile and lose what the engine does there.
+#[test]
+fn an_edited_engine_forwards_every_method() {
+    fn methods<'a>(source: &'a str, from: &str) -> Vec<&'a str> {
+        let start = source.find(from).unwrap_or_else(|| panic!("no {from}"));
+        let body = &source[start..];
+        let body = &body[..body.find("\n}").unwrap()];
+        body.lines()
+            .filter_map(|l| l.strip_prefix("    fn "))
+            .map(|l| &l[..l.find(['(', '<']).unwrap()])
+            .collect()
+    }
+    let all = methods(include_str!("mod.rs"), "pub trait GenEngine");
+    let edited = include_str!("direct_open.rs");
+    let own = methods(edited, "impl GenEngine for EditedEngine");
+    assert!(all.len() > 30, "{all:?}");
+    for name in &all {
+        assert!(own.contains(name), "{name} is not forwarded");
+        assert!(edited.contains(&format!(".{name}(")), "{name} does not ask the engine");
     }
 }
 

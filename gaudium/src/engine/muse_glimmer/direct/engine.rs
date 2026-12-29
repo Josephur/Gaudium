@@ -253,7 +253,8 @@ pub(crate) fn steer_plan_of(cfg: &EngineConfig) -> Reply<Option<SteerPlan>> {
 /// give way to the context. The process that admits the load decides it once; the worker is told
 /// the count and keeps it.
 pub(crate) fn kept_config(cfg: &EngineConfig, profile: bool) -> Reply<EngineConfig> {
-    kept_beside(cfg, profile, || crate::engine::direct_hbm::limit().ok())
+    let usable = crate::engine::direct_hbm::limit_opt_for(cfg)?;
+    kept_beside(cfg, profile, || usable)
 }
 
 /// [`kept_config`] in the `usable` bytes a load may plan (`None`: not known).
@@ -326,7 +327,7 @@ pub(crate) fn park_for(cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPl
         .map_err(|e| e.to_string())?;
     let usable = match cfg.park_told {
         Some(_) => None,
-        None => crate::engine::direct_hbm::limit().ok(),
+        None => crate::engine::direct_hbm::limit_opt_for(cfg)?,
     };
     prompt::park(&layout, slots, cfg.park_told, ask.as_ref(), base, usable)
         .map_err(|e| format!("Muse Glimmer prefix park: {e}"))
@@ -1818,6 +1819,8 @@ pub(super) fn load_owner(
     nic: Option<&Path>,
     parent: Option<u32>,
 ) -> Reply<Engine> {
+    crate::engine::direct_hbm::check_in_process_placement(cfg)?;
+    crate::engine::direct_hbm::limit_for(cfg)?;
     let spec = descriptor(cfg)?;
     if cfg.lanes != 1 {
         return Err("the Direct Muse Glimmer owner serves one lane".into());
@@ -3268,5 +3271,50 @@ mod tests {
         assert_eq!(check_prefill_complete(32, 64, true).unwrap(), false);
         let short_err = check_prefill_complete(32, 64, false).unwrap_err();
         assert!(short_err.contains("32 of 64"), "unexpected error: {short_err}");
+    }
+
+    #[test]
+    fn glimmer_kept_config_resolves_per_placement_and_caps() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::engine::multi_card::pci::PciAddr;
+        const G: u64 = 1 << 30;
+        let card96 = TEST_CARD_BYTES;
+        let plan_n = |n| plan_report_for(Drafter::Bf16, WeightMode::Bf16, None, None, n, None, MAX_CTX).unwrap().1;
+        let card_small = plan_n(2) + crate::engine::direct_hbm::SCAL_POOLS;
+        let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
+        let base = |cards: Option<&str>, cap: Option<u64>| {
+            let mut c = cfg(1, spec(SpecMethod::DFlash2 { draft_model: PathBuf::from("assistant") }, &[15]));
+            c.max_ctx = u64::from(MAX_CTX);
+            c.prefix_slots = 8;
+            c.cards = cards.map(str::to_owned);
+            c.hbm_limit_bytes = cap;
+            c
+        };
+
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(card96)), ("02:00.0", 1, Some(card_small))],
+            Err(ambiguous.into()),
+        );
+        with_test_probes(fixture, || {
+            assert!(kept_config(&base(None, None), false).unwrap_err().contains(ambiguous));
+            assert_eq!(kept_config(&base(Some("01:00.0"), None), false).unwrap().prefix_slots, 8);
+            assert_eq!(kept_config(&base(Some("02:00.0"), None), false).unwrap().prefix_slots, 2);
+            // Unequal span takes the smaller card's budget.
+            assert_eq!(kept_config(&base(Some("01:00.0,02:00.0"), None), false).unwrap().prefix_slots, 2);
+            // User cap tighter than the 96 GiB card trims kept positions.
+            assert_eq!(kept_config(&base(Some("01:00.0"), Some(plan_n(1))), false).unwrap().prefix_slots, 1);
+            let miss = PciAddr::parse("09:00.0").unwrap().canonical();
+            let err = kept_config(&base(Some("09:00.0"), None), false).unwrap_err();
+            assert!(err.contains(&miss) && err.contains("not found"), "{err}");
+        });
+
+        let single = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(card96))],
+            Ok(Some(PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(single, || {
+            assert_eq!(kept_config(&base(None, None), false).unwrap().prefix_slots, 8);
+            assert_eq!(kept_config(&base(None, Some(40 * G)), false).unwrap().prefix_slots, 0);
+        });
     }
 }

@@ -120,8 +120,8 @@ mod tests {
             "Checkpoint::open(", "HostPle::open(", "setup.files(",
         ];
         const GRANT: [&str; 3] = ["direct_owner::acquire(", "Owner::open(", "Lease::acquire"];
-        const KNOWN: [(&str, &str); 58] = [
-            ("gemma4/direct/calibrate.rs", "calibrate"), ("gemma4/direct/check.rs", "check"), ("gemma4/direct/engine.rs", "admit_as"),
+        const KNOWN: [(&str, &str); 59] = [
+            ("gemma4/direct/calibrate.rs", "calibrate"), ("gemma4/direct/check.rs", "check"), ("gemma4/direct/engine.rs", "admit"),
             ("gemma4/direct/engine.rs", "files"),
             ("inkling2/direct/cli.rs", "run"), ("inkling2/direct/draft.rs", "file"), ("inkling2/direct/runtime.rs", "describe_tiled"),
             // (a check by hand, and what it opens; it is not part of a load)
@@ -140,7 +140,7 @@ mod tests {
             ("qwen4/direct/batch_worker.rs", "admitted"), ("qwen4/direct/decode.rs", "admit"), ("qwen4/direct/decode.rs", "run"),
             ("qwen4/direct/decode.rs", "vision_site"), ("qwen4/direct/decode/speculative.rs", "run"), ("qwen4/direct/draft/store.rs", "open"),
             ("qwen4/direct/group.rs", "tables"), ("qwen4/direct/multi/batch.rs", "add_terminator"), ("qwen4/direct/multi/batch.rs", "open_ple"),
-            ("qwen4/direct/multi/live.rs", "files"), ("qwen4/direct/multi/live/lanes.rs", "image_input"), ("qwen4/direct/multi/live/lanes.rs", "model_spec"),
+            ("qwen4/direct/multi/live.rs", "files"), ("qwen4/direct/multi/live/lanes.rs", "formats"), ("qwen4/direct/multi/live/lanes.rs", "image_input"), ("qwen4/direct/multi/live/lanes.rs", "model_spec"),
             ("qwen4/direct/multi/live/lanes.rs", "report"), ("qwen4/direct/multi/live/lanes.rs", "serve"), ("qwen4/direct/multi/live/lanes.rs", "told"),
             ("qwen4/direct/multi/live/speculate.rs", "admit_drafter"), ("direct_worker.rs", "start"), ("direct_worker/dspine.rs", "qwen4"),
             ("direct_worker/dspine.rs", "start_dspine"), ("direct_worker/owner.rs", "run"),
