@@ -289,7 +289,8 @@ pub(super) fn print_operator_reference() {
          \x20 --load-threads <n>    Threads that read and convert the weights of a Direct model\n\
          \x20                       while they are uploaded, 1 to 256 (default: the cores this\n\
          \x20                       process may use less one, at most 32). Each takes up to 16 MiB of\n\
-         \x20                       host memory. Sets GAUDIUM_LOAD_THREADS\n\
+         \x20                       host memory. Overrides GAUDIUM_LOAD_THREADS for the command\n\
+         \x20                       and its Direct load workers\n\
          \x20 --busy-wait <us>      Opt-in (default: 0, off). The stream and event waits of a step\n\
          \x20                       first poll the runtime's query call, which reads the counter\n\
          \x20                       the driver maps into the process and never sleeps, for up to\n\

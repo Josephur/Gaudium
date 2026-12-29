@@ -6,7 +6,7 @@
 //! card is free again only when both have let go of it, so a worker's owner takes the card back
 //! ([`withdraw`]) before it asks the worker to close.
 
-use std::ffi::{c_int, c_long};
+use std::ffi::c_long;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -131,15 +131,16 @@ fn card_of(pid: u32) -> Result<OwnedFd, String> {
     let name = pid.to_string();
     let found = handles(&name).map_err(|e| format!("files of worker {pid}: {e}"))?;
     let theirs = found.first().ok_or_else(|| format!("worker {pid} has no card open"))?.0;
-    let failed = |what: &str| format!("{what} of worker {pid}: {}", std::io::Error::last_os_error());
+    let failed = |what: &str| format!("{what} of worker {pid}: {}", gaudium_both::c_error::last());
     // SAFETY: plain system calls; each result is checked before it becomes an owned descriptor.
     let ours = unsafe {
-        let process = syscall(SYS_PIDFD_OPEN, pid as c_int, 0 as c_int);
+        // (each argument as wide as the register that the call reads)
+        let process = syscall(SYS_PIDFD_OPEN, c_long::from(pid), 0 as c_long);
         if process < 0 {
             return Err(failed("process handle"));
         }
         let process = OwnedFd::from_raw_fd(process as RawFd);
-        let fd = syscall(SYS_PIDFD_GETFD, process.as_raw_fd(), theirs, 0 as c_int);
+        let fd = syscall(SYS_PIDFD_GETFD, c_long::from(process.as_raw_fd()), c_long::from(theirs), 0 as c_long);
         if fd < 0 {
             return Err(failed("card descriptor"));
         }

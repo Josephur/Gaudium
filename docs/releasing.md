@@ -62,6 +62,8 @@ To build them by hand from an archive: `packaging/build-packages.sh --archive di
 
 Every pull request and every push to `main` builds the same archive and packages, and keeps them
 for 3 days as a workflow artifact of the run, so a release can be inspected before its tag exists.
+The same job then downloads that artifact into an empty directory outside the checkout and verifies
+it. For a tag, a second job repeats the verification on a fresh runner, and the release waits for it.
 
 ## No compiled kernel and no Intel Gaudi SDK file is shipped
 

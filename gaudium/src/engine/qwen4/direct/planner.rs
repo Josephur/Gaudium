@@ -13,6 +13,7 @@ pub(super) use rows::{by_halves, copied, expert_field, Commit, Placed};
 use super::super::{graphs, is_q4_weight_or_table, ModelFamily, ModelSpec, KV_CHUNK};
 use super::resident::{GROUPS, LAYERS, WIDTH};
 use crate::engine::insight::direct::Blocks;
+use crate::engine::shared::weight_pack::transpose_bf16;
 use crate::graph::{DataType as SynDataType, GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
 pub use attention::Attention;
 pub use rows::{
@@ -960,15 +961,15 @@ impl Tile {
     /// bits. For a routed tile, source is one expert selected by the uploader.
     // TODO(rusty-bends-overhaul): Packed N slices preserve every BF16 input bit, including signed zero.
     pub fn pack(&self, source: &[u8], second: Option<&[u8]>) -> Result<Vec<u8>> {
-        let row = self.k as usize * 2;
-        let out = self.n as usize * 2;
-        let size = row * self.n as usize;
+        let (n, k) = (self.n as usize, self.k as usize);
+        let row = k * 2;
+        let size = row * n;
         if self.second.is_some() {
             let second = second.ok_or("missing second matrix")?;
             if source.len() != size / 2 || second.len() != size / 2 || self.column != 0 {
                 return Err("invalid half-width matrices".into());
             }
-            return Ok(super::transpose_bf16(&[source, second].concat(), row, out));
+            return Ok(transpose_bf16(&[source, second].concat(), n, k));
         }
         let want = if self.routed_slot.is_some() {
             size
@@ -985,7 +986,7 @@ impl Tile {
             .get(start..)
             .and_then(|s| s.get(..size))
             .ok_or("weight tile outside matrix")?;
-        Ok(super::transpose_bf16(tile, row, out))
+        Ok(transpose_bf16(tile, n, k))
     }
 
     /// Each output slice has a separately transposed K-by-N weight block.

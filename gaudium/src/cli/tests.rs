@@ -1235,3 +1235,133 @@ fn help_among_handed_on_options_is_read_by_their_parser() {
         assert_eq!(asked(line), Err("unknown --other".into()), "{line}");
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
+    use gaudium::engine::direct_load::packing;
+    use std::ffi::OsString;
+    use std::process::Command;
+    const CASE_VAR: &str = "CLI_LOAD_THREADS_ISOLATED_CASE";
+    const TEST_NAME: &str = "cli::tests::parse_front_defers_load_threads_until_setup_and_keeps_last_value";
+
+    let vec_args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    if let Ok(case) = std::env::var(CASE_VAR) {
+        match case.as_str() {
+            "help_and_refusals_leave_unset" => {
+                let mut args = vec_args(&["gaudium", "--load-threads", "4", "--help"]);
+                let setup = super::options::parse_front(&mut args);
+                assert!(setup.is_some());
+                assert_eq!(args, ["gaudium", "--help"]);
+                assert_eq!(packing::configured(), None);
+                assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
+
+                let mut version_args = vec_args(&["gaudium", "--load-threads", "4", "--version"]);
+                assert!(super::options::parse_front(&mut version_args).is_none());
+                assert_eq!(packing::configured(), None);
+                assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
+
+                // Genuine help behind --serve with repeated --stop-limit never runs setup.
+                let mut serve_args = vec_args(&[
+                    "gaudium",
+                    "--load-threads",
+                    "4",
+                    "--serve",
+                    "--stop-limit",
+                    "320",
+                    "--stop-limit",
+                    "5",
+                    "--help",
+                ]);
+                let (front, setup) = super::options::parse_front(&mut serve_args).unwrap();
+                let mut turn = super::Turn::new(None, front, setup);
+                assert_eq!(
+                    turn.offer(&["--serve"], |turn| super::run_serve(&serve_args[1..], turn)),
+                    Some(Ok(()))
+                );
+                assert_eq!(packing::configured(), None);
+                assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
+
+                // Invalid repeated --stop-limit behind --load-threads fails before setup runs.
+                let mut bad_stop = vec_args(&[
+                    "gaudium",
+                    "--load-threads",
+                    "4",
+                    "--serve",
+                    "--stop-limit",
+                    "320",
+                    "--stop-limit",
+                    "oops",
+                ]);
+                let (front, setup) = super::options::parse_front(&mut bad_stop).unwrap();
+                let mut turn = super::Turn::new(None, front, setup);
+                let err = turn
+                    .offer(&["--serve"], |turn| super::run_serve(&bad_stop[1..], turn))
+                    .unwrap()
+                    .unwrap_err();
+                assert!(err.contains("--stop-limit expects"), "{err}");
+                assert_eq!(packing::configured(), None);
+                assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
+
+                let mut calibration = vec_args(&[
+                    "gaudium", "--load-threads", "4", "--fp8-calibrate",
+                    "--model", "unused-model", "--kernels", "unused-kernels",
+                    "--check", "unused-table", "--out", "unused-output",
+                ]);
+                let (front, setup) = super::options::parse_front(&mut calibration).unwrap();
+                let mut turn = super::Turn::new(None, front, setup);
+                let err = turn
+                    .offer(&["--fp8-calibrate"], |turn| super::run_fp8_calibrate(&calibration[1..], turn))
+                    .unwrap()
+                    .unwrap_err();
+                assert!(err.contains("--check measures a table and writes none"), "{err}");
+                assert_eq!(packing::configured(), None);
+                assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
+            }
+            "setup_applies_last_without_env_mutation" => {
+                let generate = [
+                    "--generate", "--q3-direct", "unused-h6", "--model", "/dev/null/unused-model",
+                    "--kernels", "unused-kernels", "--prompt", "hi",
+                ];
+                let mut args = vec_args(&["gaudium", "--load-threads", "4", "--load-threads", "9"]);
+                args.extend(generate.map(str::to_string));
+                let (front, setup) = super::options::parse_front(&mut args).unwrap();
+                assert_eq!(args[1..], generate);
+                assert_eq!(packing::configured(), None);
+                assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
+                let mut turn = super::Turn::new(None, front, setup);
+                let err = turn
+                    .offer(&["--generate"], |turn| super::run_generate(&args[1..], turn))
+                    .unwrap()
+                    .unwrap_err();
+                assert!(err.contains("no config.json"), "{err}");
+                assert_eq!(packing::configured(), Some(9));
+                assert_eq!(
+                    std::env::var_os(packing::ENV),
+                    Some(OsString::from("17")),
+                    "setup must never mutate the process environment"
+                );
+            }
+            other => panic!("unknown isolated case: {other}"),
+        }
+        return;
+    }
+
+    for case in ["help_and_refusals_leave_unset", "setup_applies_last_without_env_mutation"] {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", TEST_NAME, "--nocapture"])
+            .env_clear()
+            .env(CASE_VAR, case)
+            .env(packing::ENV, "17");
+        if let Some(lib_path) = std::env::var_os("LD_LIBRARY_PATH") {
+            cmd.env("LD_LIBRARY_PATH", lib_path);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "case {case} failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+}

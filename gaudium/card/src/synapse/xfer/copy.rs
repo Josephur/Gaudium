@@ -1,5 +1,5 @@
-//! Device-to-host and host-to-device ring transfer loops (`d2h`/`h2d`), multi-threaded
-//! host copy workers (`run_jobs`), and non-temporal streaming copy (`stream_copy`).
+//! Device-to-host and host-to-device ring transfer loops (`d2h`/`h2d`) and multi-threaded
+//! host copy workers (`run_jobs`).
 
 use std::thread;
 use std::time::Instant;
@@ -459,54 +459,4 @@ pub(super) unsafe fn run_jobs(jobs: &[Job], threads: usize, to_host: bool) {
             s.spawn(move || part.iter().for_each(copy));
         }
     });
-}
-
-/// Copies below this use the plain copy.
-pub(super) const STREAM_MIN_BYTES: usize = 16 * 1024;
-
-/// `copy_nonoverlapping` for a destination that is not read again soon (a ring buffer the DMA
-/// takes, a cache segment that waits for a later request): the bytes are written with
-/// non-temporal stores, so the destination's lines are not first read into the cache. The C
-/// library does the same above a size of several megabytes; the pieces of a K/V tile are
-/// smaller than that, and measured on the Gaudi 2 host a plain copy of 256 KiB pieces ran at
-/// two thirds of the rate of one large copy.
-///
-/// # Safety
-/// As `std::ptr::copy_nonoverlapping`.
-pub unsafe fn stream_copy(src: *const u8, dst: *mut u8, len: usize) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if len >= STREAM_MIN_BYTES {
-            use std::arch::x86_64::{
-                __m128i, _mm_loadu_si128, _mm_prefetch, _mm_sfence, _mm_stream_si128, _MM_HINT_NTA,
-            };
-            // SAFETY: the caller's contract; every access below stays inside `len` bytes.
-            unsafe {
-                // bring the destination to a 64-byte line
-                let head = (64 - (dst as usize & 63)) & 63;
-                std::ptr::copy_nonoverlapping(src, dst, head);
-                let (mut s, mut d) = (src.add(head), dst.add(head));
-                let lines = (len - head) / 64;
-                for _ in 0..lines {
-                    _mm_prefetch(s.add(512) as *const i8, _MM_HINT_NTA);
-                    let a = _mm_loadu_si128(s as *const __m128i);
-                    let b = _mm_loadu_si128(s.add(16) as *const __m128i);
-                    let c = _mm_loadu_si128(s.add(32) as *const __m128i);
-                    let e = _mm_loadu_si128(s.add(48) as *const __m128i);
-                    _mm_stream_si128(d as *mut __m128i, a);
-                    _mm_stream_si128(d.add(16) as *mut __m128i, b);
-                    _mm_stream_si128(d.add(32) as *mut __m128i, c);
-                    _mm_stream_si128(d.add(48) as *mut __m128i, e);
-                    s = s.add(64);
-                    d = d.add(64);
-                }
-                _mm_sfence();
-                let tail = len - head - lines * 64;
-                std::ptr::copy_nonoverlapping(s, d, tail);
-            }
-            return;
-        }
-    }
-    // SAFETY: the caller's contract.
-    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) }
 }

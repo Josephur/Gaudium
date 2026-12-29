@@ -2,6 +2,19 @@ use super::*;
 use std::sync::Arc;
 
 #[test]
+fn transport_reports_the_revision_of_all_three_locked_sdk_crates() {
+    let lock = include_str!("../../../../Cargo.lock");
+    let source = "git+https://github.com/Josephur/G2CFirm-SDK";
+    let pinned = format!(r#"source = "{source}?rev={LIVE_SDK_REV}#{LIVE_SDK_REV}""#);
+    let mut count = 0;
+    for line in lock.lines().filter(|line| line.contains(source)) {
+        assert_eq!(line, pinned);
+        count += 1;
+    }
+    assert_eq!(count, 3);
+}
+
+#[test]
 fn card_span_enforces_first_128m_guard_and_nonzero_bounds() {
     let safe = HBM_BASE + HBM_GUARD_BYTES;
     assert!(CardSpan::checked_hbm(safe, 0, 0, 33_792).is_ok());
@@ -737,14 +750,14 @@ fn scale_up_roce_admission_and_firmware_auth_fail_closed() {
     assert_eq!(rep.hop_ports[1], ([0, 1, 3], [0, 1, 3]));
     assert_eq!(rep.hop_ports[2], ([16, 17, 18], [16, 17, 18]));
 
-    // 7. Multi-process live refusal on SDK 07f01384 surfaces root prerequisite first and never downgrades.
+    // 7. Multi-process live refusal on the linked SDK surfaces root prerequisite first and never downgrades.
     let r_off = live_scale_up_roce_refusal(TransportKind::NicRawDb, false, &mods, 8);
     assert!(r_off.contains("off by default"), "{r_off}");
     let r_uverbs = live_scale_up_roce_refusal(TransportKind::NicRawDb, true, &mods, 0);
     assert!(r_uverbs.contains("uverbs"), "{r_uverbs}");
     let r_sdk = live_scale_up_roce_refusal(TransportKind::NicRawDb, true, &mods, 8);
     assert!(
-        r_sdk.contains("07f01384")
+        r_sdk.contains(&LIVE_SDK_REV[..8])
             && r_sdk.contains("single-process ExchangeSession")
             && r_sdk.contains("never silently downgrading"),
         "{r_sdk}"
