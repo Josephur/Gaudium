@@ -3208,6 +3208,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_UPDATE_KERNEL_SOURCES` | `tests/direct_kernel_sources.rs` | `1` = record the current sources of the pinned Direct kernels in `kernels/tpc/direct_sources.txt`. It takes the rebuilt kernel directory and refuses objects without a pin. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 
+| `GAUDIUM_TEST_WORKER_ALIAS` | `engine::direct_batch_worker::tests::batch_worker_process_receives_each_alias_load` | The parent test selects the `plain` or `compressed` alias for its child process to verify without opening a card. |
 <!-- test-variables:end -->
 
 ## Variables read by the tools

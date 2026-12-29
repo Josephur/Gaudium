@@ -1794,6 +1794,8 @@ fn batch_worker_process_receives_each_alias_load() {
             .args(["--exact", TEST, "--nocapture"])
             .env(CASE, alias)
             .stdin(std::process::Stdio::from(OwnedFd::from(worker)))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn().unwrap();
         let reply = (|| -> io::Result<_> {
             client::send_open_frame(&mut link, PROFILE, direct_owner::OPEN, &cfg, cfg.lanes, false, false, None, None, &spec)?;
@@ -1802,7 +1804,13 @@ fn batch_worker_process_receives_each_alias_load() {
         if reply.is_err() {
             let _ = child.kill();
         }
-        assert!(child.wait().unwrap().success(), "worker failed for {alias}: {reply:?}");
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "worker failed for {alias}: {reply:?}\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(reply.unwrap(), (ERROR, "alias settings received".into()), "{alias}");
     }
 }

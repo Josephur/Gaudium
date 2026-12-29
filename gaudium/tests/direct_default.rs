@@ -1501,7 +1501,13 @@ fn serve_routed_setup_catalog_reports_formats_for_direct_aliases() {
     std::fs::write(&q3_h6, b"q3").unwrap();
     std::fs::write(&q4_h6, b"q4").unwrap();
 
-    for other_h6_flag in ["--q4-direct", "--h6"] {
+    let q3_h6 = q3_h6.to_str().unwrap();
+    let q4_h6 = q4_h6.to_str().unwrap();
+    for owner_args in [
+        &["--q3-direct", q3_h6, "--q4-direct", q4_h6][..],
+        &["--q3-direct", q3_h6, "--h6", q4_h6],
+        &["--h6", q4_h6],
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
@@ -1510,6 +1516,7 @@ fn serve_routed_setup_catalog_reports_formats_for_direct_aliases() {
             .isolated_command()
             .env_remove("GAUDIUM_MODEL")
             .env_remove("GAUDIUM_FP8_ACT")
+            .args(owner_args)
             .args([
                 "--serve",
                 "--lazy",
@@ -1521,10 +1528,6 @@ fn serve_routed_setup_catalog_reports_formats_for_direct_aliases() {
                 "127.0.0.1",
                 "--port",
                 &port.to_string(),
-                "--q3-direct",
-                q3_h6.to_str().unwrap(),
-                other_h6_flag,
-                q4_h6.to_str().unwrap(),
                 "--model",
                 &format!("q3={}", q3.display()),
                 "--model",
