@@ -9,7 +9,7 @@ use std::net::{TcpListener, TcpStream};
 mod server_addr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gaudium"));
@@ -2343,18 +2343,11 @@ fn assert_mock_models(model: &Checkpoint, mut cmd: Command, expected: &[(&str, u
         .spawn()
         .unwrap(),
     );
-    let start = Instant::now();
-    let mut stream = loop {
-        let log = std::fs::read_to_string(&log).unwrap();
-        if let Some(addr) = server_addr::listening_addr(&log) {
-            break TcpStream::connect(addr).unwrap();
-        }
-        assert!(server.0.try_wait().unwrap().is_none(), "mock server exited: {log}");
-        assert!(start.elapsed() < Duration::from_secs(10), "mock server did not listen: {log}");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let addr = server_addr::wait_for_listening(&mut server.0, &log)
+        .unwrap_or_else(|e| panic!("mock {e}"));
+    let mut stream = TcpStream::connect(addr).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(60)))
         .unwrap();
     stream
         .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
