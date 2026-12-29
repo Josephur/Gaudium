@@ -948,50 +948,6 @@ impl GenEngine for inkling2::Inkling2Engine {
     }
 }
 
-impl GenEngine for embed::Qwen3EmbedEngine {
-    fn spec(&self) -> &ModelSpec {
-        embed::Qwen3EmbedEngine::spec(self)
-    }
-    fn max_ctx(&self) -> u64 {
-        embed::Qwen3EmbedEngine::max_ctx(self)
-    }
-    fn hbm_bytes(&self) -> [u64; 5] {
-        embed::Qwen3EmbedEngine::hbm_bytes(self)
-    }
-    fn is_embedding(&self) -> bool {
-        true
-    }
-    fn live_profile(&self) -> Option<crate::live_report::ProfileHandle> {
-        Some(embed::Qwen3EmbedEngine::live_profile(self))
-    }
-    fn is_poisoned(&self) -> bool {
-        embed::Qwen3EmbedEngine::is_poisoned(self)
-    }
-    fn teardown_status(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<String>>>> {
-        embed::Qwen3EmbedEngine::teardown_status(self)
-    }
-    fn before_release(&mut self) {
-        embed::Qwen3EmbedEngine::before_release(self)
-    }
-    fn generate_cancellable(
-        &mut self,
-        _prompt_ids: &[i32],
-        _params: &GenParams,
-        _cancel: Option<&AtomicBool>,
-        _on_token: &mut dyn FnMut(i32),
-    ) -> Result<GenReport, String> {
-        Err("embedding model does not support text generation; use /v1/embeddings or --embed".into())
-    }
-    fn embed_batch(
-        &mut self,
-        inputs: &[Vec<i32>],
-        opts: &EmbedOpts,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<EmbedReport, String> {
-        embed::Qwen3EmbedEngine::embed_batch(self, inputs, opts, cancel)
-    }
-}
-
 /// Most lanes an engine is loaded with (`--parallel`): the batched step graphs carry one
 /// attention and recurrence subgraph per lane.
 pub use crate::core::lanes::MAX_LANES;
@@ -1339,7 +1295,7 @@ pub fn build_cache(cfg: &EngineConfig, requests: &[BuildRequest]) -> Result<(), 
             ));
         }
         check_rope_scaling(cfg, &spec)?;
-        return embed::Qwen3EmbedEngine::build_cache(cfg);
+        return embed::build_cache(cfg);
     }
     if cfg.embed_pooling.is_some() {
         return Err("--pooling requires an embedding model (or --embeddings)".into());
