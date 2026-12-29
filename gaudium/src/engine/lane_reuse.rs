@@ -541,7 +541,8 @@ impl LaneReuse {
         let held = if whole && !stopped && !run.captured.contains(&(rows / tile)) { rows - 1 } else { rows };
         table.tiles_done(&run.prompt, &run.marks, held / tile);
         table.prefill_end(&run.prompt, &run.marks, held);
-        let slot = (stopped && (state || self.kept.state == 0)).then(|| table.keep_stop(&run.prompt, &run.marks)).flatten();
+        let can_copy = state || self.kept.state == 0;
+        let slot = stopped.then(|| table.keep_stop_with(&run.prompt, &run.marks, can_copy)).flatten();
         if slot.is_some() {
             table.tiles_done(&run.prompt, &run.marks, rows / tile);
         }

@@ -787,3 +787,111 @@ fn bypass_requests_schedule_no_captures_or_stop_slots_while_ahead_and_afresh_kee
         assert!(c.held_boundaries().contains(&(2 * T)));
     }
 }
+
+#[test]
+fn stop_plan_and_keep_stop_with_separate_existing_retention_from_live_copy() {
+    let chat = prompt(2093, 1);
+
+    // 1. Fresh bypass: stop_plan is None; neither can_copy=false nor true copies or extends.
+    let mut c = cache(3);
+    assert_eq!(c.plan(&chat, &[], Reuse::Not, false).captures.len(), 0);
+    assert_eq!(c.stop_plan(T), StopPlan::None);
+    c.tiles_done(&chat, &[], 1);
+    c.prefill_end(&chat, &[], T);
+    assert_eq!(c.stop_plan(T), StopPlan::None);
+    assert_eq!(c.keep_stop_with(&chat, &[], false), None);
+    assert_eq!(c.held().0.len() as u64, T);
+    c.request_end(true, T);
+    assert!(c.held_boundaries().is_empty());
+
+    // 2. Warm bypass at already-held authorized boundary (512 < open) with can_copy = false
+    //    (e.g. staging moved to another lane): stop_plan is RetainExisting before and after
+    //    tiles_done+prefill_end, lookahead is preserved with zero slot allocation, and retry
+    //    resumes ONLY at 512 (never at uncopied 1,536 or 2,048).
+    let mut c = cache(3);
+    run(&mut c, &chat, &[], true);
+    assert_eq!(c.held_boundaries(), vec![512, 1536, 2048]);
+    assert_eq!(c.plan(&chat, &[], Reuse::Not, false).captures.len(), 0);
+    assert_eq!(c.stop_plan(T), StopPlan::RetainExisting);
+    assert_eq!(c.stop_plan(2 * T), StopPlan::None, "unheld boundary on bypass must be None");
+    c.tiles_done(&chat, &[], 1);
+    c.prefill_end(&chat, &[], T);
+    assert_eq!(c.stop_plan(T), StopPlan::RetainExisting);
+    assert_eq!(c.keep_stop_with(&chat, &[], false), None);
+    c.request_end(true, T);
+    c.unscored();
+    assert_eq!(c.held().0.len() as u64, T + 1);
+    assert!(c.open().0.is_empty(), "unscored cancelled warm bypass must not export rows");
+    assert_eq!(c.peek(&chat, &[], true, false).resume, T);
+
+    // 3. Warm bypass diverging AT 512 (token or image mark): 512 == open, so stop_plan is None
+    //    and can_copy = false refuses lookahead retention -> 0 reuse.
+    let mut c = cache(3);
+    run(&mut c, &chat, &[], true);
+    let div = [&chat[..T as usize], &prompt(1581, 77)[..]].concat();
+    let _ = c.plan(&div, &[], Reuse::Not, false);
+    assert_eq!(c.stop_plan(T), StopPlan::None);
+    c.tiles_done(&div, &[], 1);
+    c.prefill_end(&div, &[], T);
+    assert_eq!(c.keep_stop_with(&div, &[], false), None);
+    c.request_end(true, T);
+    assert_eq!(c.held().0.len() as u64, T);
+    assert_eq!(c.peek(&chat, &[], true, false).resume, 0);
+    assert_eq!(c.peek(&div, &[], true, false).resume, 0);
+
+    let img = |px| ImageId { start: T, len: 64, rows: 8, cols: 8, pixels: [px, 0] };
+    let mut c = cache(3);
+    run(&mut c, &chat, &[img(1)], true);
+    let _ = c.plan(&chat, &[img(2)], Reuse::Not, false);
+    assert_eq!(c.stop_plan(T), StopPlan::None, "pixel change at boundary must forbid RetainExisting");
+    c.tiles_done(&chat, &[img(2)], 1);
+    c.prefill_end(&chat, &[img(2)], T);
+    assert_eq!(c.keep_stop_with(&chat, &[img(2)], false), None);
+    c.request_end(true, T);
+    assert_eq!(c.peek(&chat, &[img(1)], true, false).resume, 0);
+    assert_eq!(c.peek(&chat, &[img(2)], true, false).resume, 0);
+
+    // 4. Warm bypass cancelled at uncopied/unaligned 256 (below 512) or 768 (below 1,536):
+    //    never asserts uncopied rows valid.
+    let mut c = cache(3);
+    run(&mut c, &chat, &[], true);
+    let _ = c.plan(&chat, &[], Reuse::Not, false);
+    assert_eq!(c.stop_plan(256), StopPlan::None);
+    c.tiles_done(&chat, &[], 0);
+    c.prefill_end(&chat, &[], 256);
+    assert_eq!(c.keep_stop_with(&chat, &[], false), None);
+    c.request_end(true, 256);
+    assert_eq!(c.held().0.len(), 256);
+    assert_eq!(c.peek(&chat, &[], true, false).resume, 0);
+
+    // 5. Normal Reuse::Keep at unplanned boundary 1,024: stop_plan predicts CopyNew BEFORE
+    //    prefill_end (even while planned captures > 1,024 are PcWriting); can_copy = false
+    //    allocates nothing and does not extend lookahead past saved rows; can_copy = true
+    //    allocates a slot and extends lookahead.
+    let mut c = cache(3);
+    let plan = c.plan(&chat, &[], Reuse::Keep, false);
+    assert_eq!(plan.captures.len(), 3);
+    assert_eq!(c.stop_plan(T), StopPlan::RetainExisting, "planned capture at T commits on tiles_done");
+    assert_eq!(c.stop_plan(2 * T), StopPlan::CopyNew, "unplanned 2*T with PcWriting>2*T predicts CopyNew");
+    c.tiles_done(&chat, &[], 2);
+    c.prefill_end(&chat, &[], 2 * T);
+    assert_eq!(c.stop_plan(2 * T), StopPlan::CopyNew);
+    assert_eq!(c.keep_stop_with(&chat, &[], false), None);
+    assert_eq!(c.held().0.len() as u64, 2 * T, "can_copy=false must not extend unheld boundary");
+    let slot = c.keep_stop_with(&chat, &[], true).expect("can_copy=true must allocate stop slot");
+    c.tiles_done(&chat, &[], 2);
+    c.request_end(true, 2 * T);
+    assert_eq!(c.held().0.len() as u64, 2 * T + 1);
+    assert!(c.held_slots().iter().any(|&(k, s)| k == 2 && s == slot));
+    assert_eq!(c.peek(&chat, &[], true, false).resume, 2 * T);
+
+    // 6. Reuse::Afresh / Reuse::Ahead on already-held boundary: stop_plan is RetainExisting
+    //    so callers need no live-state copy; unplanned boundary stays CopyNew.
+    for reuse in [Reuse::Afresh, Reuse::Ahead] {
+        let mut c = cache(3);
+        run(&mut c, &chat, &[], true);
+        let _ = c.plan(&chat, &[], reuse, false);
+        assert_eq!(c.stop_plan(T), StopPlan::RetainExisting);
+        assert_eq!(c.stop_plan(2 * T), StopPlan::CopyNew);
+    }
+}

@@ -294,6 +294,21 @@ impl From<bool> for Reuse {
     }
 }
 
+/// What stopping a cancelled prefill after `rows` saved rows can keep at that boundary.
+///
+/// Distinguishes retaining the lookahead row of an already-held authorized slot (which
+/// requires no live-state copy) from allocating and copying live state into a new stop slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopPlan {
+    /// Nothing to retain or copy at this boundary.
+    None,
+    /// Position `rows` is already held (and authorized under `self.open` when bypassing):
+    /// keep its lookahead row without copying live state.
+    RetainExisting,
+    /// Position `rows` is not yet held and a stop capture will copy live state into a slot.
+    CopyNew,
+}
+
 /// The table of kept positions of one loaded engine, and the prompt they belong to.
 #[derive(Debug)]
 pub struct PrefixCache {
@@ -773,27 +788,35 @@ impl PrefixCache {
     /// gives way, or nothing could be read ahead.)
     // TODO(rusty-bends-overhaul): reading ahead leaves the held prompt the last position it had, where
     // there is more than one slot.
-    fn last_asked(&self) -> Option<usize> {
+    fn last_asked_in(&self, state_of: impl Fn(PcSlot) -> PcSlot) -> Option<usize> {
         if !self.ahead || self.slots.len() < 2 {
             return None;
         }
-        self.held_slots().into_iter().filter(|s| pc_boundary(s.0, self.tile) < self.asked).max().map(|s| s.1)
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let st = state_of(s.state);
+                pc_readable(st).then_some((pc_slot_tiles(st), i))
+            })
+            .filter(|s| pc_boundary(s.0, self.tile) < self.asked)
+            .max()
+            .map(|s| s.1)
     }
 
-    /// Gives position `k` (in tiles), worth `rank`, the slot the verified order picks: an empty
-    /// one, or the held one worth least if that is less than the new position. `resume_slot`:
-    /// the slot the running request starts from, `same_tile`: the tile that reads it writes `k`.
-    fn begin_keep(
-        &mut self,
-        k: u64,
+    /// The slot `begin_keep` would take for a position of `rank`, evaluating each slot through
+    /// `state_of` without mutating the table.
+    fn pick_victim_in(
+        &self,
         rank: u64,
         resume_slot: Option<usize>,
         same_tile: bool,
+        state_of: impl Fn(PcSlot) -> PcSlot,
     ) -> Option<usize> {
         let mut best: Option<(usize, u64, u64)> = None;
-        let needed = self.last_asked();
+        let needed = self.last_asked_in(&state_of);
         for (i, s) in self.slots.iter().enumerate().filter(|s| needed != Some(s.0)) {
-            let class = pc_victim_class(s.state, resume_slot == Some(i), same_tile);
+            let class = pc_victim_class(state_of(s.state), resume_slot == Some(i), same_tile);
             let cost = pc_cost(s.rank, self.seq, s.seq);
             let better = match best {
                 None => true,
@@ -807,6 +830,20 @@ impl PrefixCache {
         if !pc_class_usable(class) || !pc_may_take(pc_cost(rank, self.seq, self.seq), class, cost) {
             return None;
         }
+        Some(i)
+    }
+
+    /// Gives position `k` (in tiles), worth `rank`, the slot the verified order picks: an empty
+    /// one, or the held one worth least if that is less than the new position. `resume_slot`:
+    /// the slot the running request starts from, `same_tile`: the tile that reads it writes `k`.
+    fn begin_keep(
+        &mut self,
+        k: u64,
+        rank: u64,
+        resume_slot: Option<usize>,
+        same_tile: bool,
+    ) -> Option<usize> {
+        let i = self.pick_victim_in(rank, resume_slot, same_tile, |s| s)?;
         debug_assert!(pc_is_free(self.slots[i].state) || pc_readable(self.slots[i].state));
         self.slots[i] = Slot {
             state: pc_begin_write(self.slots[i].state, k),
@@ -816,40 +853,88 @@ impl PrefixCache {
         Some(i)
     }
 
-    /// The slot for the state behind the last tile of a prefill that was cancelled there, so
-    /// that the next request that starts like it goes on from that tile. The positions a request
-    /// keeps otherwise all lie near the end of its prompt, and a long prefill cancelled before
-    /// them would leave its rows on the device with no state to go on from.
+    /// Classifies what stopping a cancelled prefill after `rows` saved rows will do, whether
+    /// queried before or after `tiles_done` and `prefill_end`.
     ///
-    /// Call it after `prefill_end`, with nothing in flight; copy the state into the slot, wait
-    /// for the copy, and report it with `tiles_done`. `None`: that position is held already, it
-    /// is not the end of a whole tile, or everything held is worth more.
+    /// Returns [`StopPlan::RetainExisting`] when `rows` is already held (or will be committed by
+    /// `tiles_done(..., rows / tile)`) and authorized (`!self.bypass || rows < self.open`), so
+    /// only the lookahead row needs to stay held without copying live state.
+    /// Returns [`StopPlan::CopyNew`] when `!self.bypass` and [`Self::keep_stop_with`] with
+    /// `can_copy = true` will allocate a slot to copy live state into.
+    // TODO(rusty-bends-overhaul): `StopPlan::CopyNew` holds iff `keep_stop_with(..., true)`
+    // allocates a slot after `tiles_done` + `prefill_end`, and `StopPlan::RetainExisting` never
+    // allocates a slot or authorizes rows at or past `self.open` on `Reuse::Not`.
+    pub fn stop_plan(&self, rows: u64) -> StopPlan {
+        if !self.supported || rows == 0 || !rows.is_multiple_of(self.tile) {
+            return StopPlan::None;
+        }
+        let k = rows / self.tile;
+        let post = |s: PcSlot| pc_abort(pc_commit_done(s, k));
+        let held = self.slots.iter().any(|s| {
+            let st = post(s.state);
+            pc_readable(st) && pc_slot_tiles(st) == k
+        });
+        if held {
+            return if !self.bypass || rows < self.open {
+                StopPlan::RetainExisting
+            } else {
+                StopPlan::None
+            };
+        }
+        if self.bypass {
+            return StopPlan::None;
+        }
+        if self.pick_victim_in(0, None, false, post).is_some() {
+            StopPlan::CopyNew
+        } else {
+            StopPlan::None
+        }
+    }
+
+    /// Applies the stop decision for a cancelled prefill whose first `self.held.len()` rows are
+    /// saved on the device.
+    ///
+    /// Call after `tiles_done` and `prefill_end`, with nothing in flight:
+    /// - [`StopPlan::RetainExisting`]: keeps the lookahead row (`rows + 1`) for the already-held
+    ///   authorized slot without copying live state or requiring `can_copy`, and returns `None`.
+    /// - [`StopPlan::CopyNew`] with `can_copy = true`: allocates a slot for the caller to copy
+    ///   live state into, keeps the lookahead row, and returns `Some(slot)` (commit with
+    ///   `tiles_done` after the copy finishes).
+    /// - [`StopPlan::CopyNew`] with `can_copy = false` or [`StopPlan::None`]: allocates nothing
+    ///   and leaves `self.held` at the saved rows (`None`).
     ///
     /// The reuse rule asks for a shared row past the position (an MTP head reads the token
     /// behind each row), so the row the prompt goes on with is held with the others.
-    // TODO(rusty-bends-overhaul): the slot is written while no request reads a slot, so
-    // `pc_victim_class` is asked without a resume slot; the one row held past the written ones
-    // is never resumed at, because a resume position is a slot's.
-    pub fn keep_stop(&mut self, prompt: &[i32], images: &[ImageId]) -> Option<usize> {
+    // TODO(rusty-bends-overhaul): no slot is allocated when `can_copy` is false or on `Reuse::Not`,
+    // lookahead is never extended unless the boundary slot is already held and authorized or a
+    // stop slot is allocated, and the one lookahead row past the saved rows is never resumed at
+    // because a resume position is strictly below the shared row cap.
+    pub fn keep_stop_with(
+        &mut self,
+        prompt: &[i32],
+        images: &[ImageId],
+        can_copy: bool,
+    ) -> Option<usize> {
         let rows = self.held.len() as u64;
-        if !self.supported || rows == 0 || !rows.is_multiple_of(self.tile) {
-            return None;
-        }
-        let k = rows / self.tile;
-        let held = self.slots.iter().any(|s| pc_readable(s.state) && pc_slot_tiles(s.state) == k);
-        if self.bypass {
-            // Preserve the lookahead row for an already-held, authorized boundary without
-            // allocating or copying a new slot.
-            if held && rows < self.open {
+        match self.stop_plan(rows) {
+            StopPlan::None => None,
+            StopPlan::RetainExisting => {
                 self.extend_held(prompt, images, rows + 1);
+                None
             }
-            return None;
+            StopPlan::CopyNew if can_copy => {
+                let k = rows / self.tile;
+                let slot = self.begin_keep(k, 0, None, false)?;
+                self.extend_held(prompt, images, rows + 1);
+                Some(slot)
+            }
+            StopPlan::CopyNew => None,
         }
-        self.extend_held(prompt, images, rows + 1);
-        if held {
-            return None;
-        }
-        self.begin_keep(k, 0, None, false)
+    }
+
+    /// [`Self::keep_stop_with`] for a caller whose live state is consistent and owned (`can_copy = true`).
+    pub fn keep_stop(&mut self, prompt: &[i32], images: &[ImageId]) -> Option<usize> {
+        self.keep_stop_with(prompt, images, true)
     }
 
     /// The prefill has finished (synchronised on the device) every tile up to `tiles` whole

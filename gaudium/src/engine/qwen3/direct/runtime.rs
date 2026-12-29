@@ -4355,6 +4355,9 @@ mod prompt_tests {
             odd: Vec<bool>,
             whole: Vec<bool>,
             staged: Option<(usize, usize)>,
+            /// Rows actually saved into each lane's own KV caches (by staging eviction,
+            /// `prompt_stopped`, or `prompt_done`). Every `resume` asserts `rows <= saved_rows[from]`.
+            saved_rows: Vec<usize>,
             tiles_run: usize,
             keep_calls: Vec<usize>,
             resumes: Vec<(usize, usize, usize)>,
@@ -4376,10 +4379,22 @@ mod prompt_tests {
                     odd: vec![false; lanes],
                     whole: vec![false; lanes],
                     staged: None,
+                    saved_rows: vec![0; lanes],
                     tiles_run: 0,
                     keep_calls: Vec::new(),
                     resumes: Vec::new(),
                 }
+            }
+
+            /// Models `LaneStage::stage` / `LaneStage::resume`: if staging holds another lane's
+            /// rows, evict and save them into that lane's own KV caches first.
+            fn stage_for(&mut self, lane: usize, rows: usize) {
+                if let Some((held, saved)) = self.staged {
+                    if held != lane {
+                        self.saved_rows[held] = saved;
+                    }
+                }
+                self.staged = Some((lane, rows));
             }
         }
 
@@ -4399,6 +4414,7 @@ mod prompt_tests {
             }
 
             fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, stride: Stride, _keep: Option<usize>) -> Result<usize> {
+                self.stage_for(lane, base);
                 let plan = plan_read_tile(&self.layout, self.tiling, base, prompt.len(), self.odd[lane], stride, |_| false);
                 assert!(!matches!(plan.next, NextTile::Pair(_)));
                 self.odd[lane] = plan.odd;
@@ -4410,6 +4426,7 @@ mod prompt_tests {
 
             fn prompt_done(&mut self, lane: usize, rows: usize) -> Result<()> {
                 assert_eq!(self.staged, Some((lane, rows)));
+                self.saved_rows[lane] = rows;
                 self.staged = None;
                 Ok(())
             }
@@ -4425,9 +4442,14 @@ mod prompt_tests {
             }
 
             fn resume(&mut self, lane: usize, from: usize, rows: usize, _slot: usize) -> Result<()> {
+                assert!(
+                    rows <= self.saved_rows[from],
+                    "resume asserted uncopied rows valid: rows={rows} > saved_rows[{from}]={}",
+                    self.saved_rows[from]
+                );
                 self.odd[lane] = false;
                 self.whole[lane] = false;
-                self.staged = Some((lane, rows));
+                self.stage_for(lane, rows);
                 self.resumes.push((lane, from, rows));
                 Ok(())
             }
@@ -4441,7 +4463,8 @@ mod prompt_tests {
 
             fn prompt_stopped(&mut self, lane: usize) -> Result<bool> {
                 let owned = self.staged.is_some_and(|(l, _)| l == lane);
-                if owned {
+                if let Some((_, rows)) = self.staged.filter(|&(l, _)| l == lane) {
+                    self.saved_rows[lane] = rows;
                     self.staged = None;
                 }
                 Ok(owned)
@@ -4551,6 +4574,74 @@ mod prompt_tests {
         assert!(r.dones.iter().any(|(l, rep)| *l == 0 && rep.stopped_by_cancel));
         assert_eq!(eng.keep_calls.len(), kept_before, "diverging warm bypass cancel must make 0 keep copies");
         assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, false)), 0);
+
+        // Warm lane 0 + bypass on same prompt to row 512, then lane 1 takes staging (saving lane 0's
+        // KV rows 0..512), then cancel lane 0: 0 new keep copies, yet existing 512 slot keeps its
+        // authorized lookahead and retry resumes at 512 (with saved_rows[0] == 512 verified).
+        let (mut eng, mut lanes) = make_env()?;
+        let short: Vec<i32> = (0..400).map(|i| i * 13 + 301).collect();
+        assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, false)), 0);
+        let kept_before = eng.keep_calls.len();
+        let _ = lanes.step(&mut eng, vec![admit(0, &chat, false, false)], &[], HostRows::default())?; // 0..256
+        let r = lanes.step(&mut eng, vec![], &[], HostRows::default())?; // 256..512
+        assert_eq!(r.read, Some((0, [512, 0])));
+        let r = lanes.step(&mut eng, vec![admit(1, &short, false, false)], &[], HostRows::default())?;
+        assert_eq!(r.read, Some((1, [256, 0])), "lane 1 must take staging before lane 0 cancels");
+        assert_eq!(eng.staged, Some((1, 256)));
+        assert_eq!(eng.saved_rows[0], 512);
+        let r = lanes.step(&mut eng, vec![], &[0], HostRows::default())?;
+        assert!(r.dones.iter().any(|(l, rep)| *l == 0 && rep.stopped_by_cancel));
+        let _ = lanes.step(&mut eng, vec![], &[1], HostRows::default())?;
+        assert_eq!(eng.keep_calls.len(), kept_before, "warm bypass cancel after staging switch must make 0 new copies");
+        assert_eq!(
+            run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, false)),
+            512,
+            "warm bypass cancel after staging switch must reuse 512 rows"
+        );
+
+        // Same staging-switch scenario, but bypass diverges AT row 512 -> 0 new copies and 0 reuse.
+        let kept_before = eng.keep_calls.len();
+        let _ = lanes.step(&mut eng, vec![admit(0, &div, false, false)], &[], HostRows::default())?; // 0..256
+        let r = lanes.step(&mut eng, vec![], &[], HostRows::default())?; // 256..512
+        assert_eq!(r.read, Some((0, [512, 0])));
+        let r = lanes.step(&mut eng, vec![admit(1, &short, false, false)], &[], HostRows::default())?;
+        assert_eq!(r.read, Some((1, [256, 0])));
+        assert_eq!(eng.saved_rows[0], 512);
+        let r = lanes.step(&mut eng, vec![], &[0], HostRows::default())?;
+        assert!(r.dones.iter().any(|(l, rep)| *l == 0 && rep.stopped_by_cancel));
+        let _ = lanes.step(&mut eng, vec![], &[1], HostRows::default())?;
+        assert_eq!(eng.keep_calls.len(), kept_before);
+        assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, false)), 0);
+
+        // Warm lane 0 + bypass on same prompt cancelled at 256 after staging switch (rows 256..512
+        // uncopied!): 0 new copies and 0 reuse (must never assert uncopied rows valid).
+        let kept_before = eng.keep_calls.len();
+        let r = lanes.step(&mut eng, vec![admit(0, &chat, false, false)], &[], HostRows::default())?; // 0..256
+        assert_eq!(r.read, Some((0, [256, 0])));
+        let r = lanes.step(&mut eng, vec![admit(1, &short, false, false)], &[], HostRows::default())?;
+        assert_eq!(r.read, Some((1, [256, 0])));
+        assert_eq!(eng.saved_rows[0], 256);
+        let r = lanes.step(&mut eng, vec![], &[0], HostRows::default())?;
+        assert!(r.dones.iter().any(|(l, rep)| *l == 0 && rep.stopped_by_cancel));
+        let _ = lanes.step(&mut eng, vec![], &[1], HostRows::default())?;
+        assert_eq!(eng.keep_calls.len(), kept_before);
+        assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, false)), 0);
+
+        // Warm lane 0 + bypass on same prompt cancelled at 768 after staging switch (0..768 saved,
+        // 768..1536 uncopied!): retry resumes at 512 only, never 1,536 or 2,048.
+        let kept_before = eng.keep_calls.len();
+        let _ = lanes.step(&mut eng, vec![admit(0, &chat, false, false)], &[], HostRows::default())?; // 0..256
+        let _ = lanes.step(&mut eng, vec![], &[], HostRows::default())?; // 256..512
+        let r = lanes.step(&mut eng, vec![], &[], HostRows::default())?; // 512..768
+        assert_eq!(r.read, Some((0, [768, 0])));
+        let r = lanes.step(&mut eng, vec![admit(1, &short, false, false)], &[], HostRows::default())?;
+        assert_eq!(r.read, Some((1, [256, 0])));
+        assert_eq!(eng.saved_rows[0], 768);
+        let r = lanes.step(&mut eng, vec![], &[0], HostRows::default())?;
+        assert!(r.dones.iter().any(|(l, rep)| *l == 0 && rep.stopped_by_cancel));
+        let _ = lanes.step(&mut eng, vec![], &[1], HostRows::default())?;
+        assert_eq!(eng.keep_calls.len(), kept_before);
+        assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, false)), 512);
 
         // Reuse::Ahead still captures on fresh lane and enables warm hit.
         let (mut eng, mut lanes) = make_env()?;
