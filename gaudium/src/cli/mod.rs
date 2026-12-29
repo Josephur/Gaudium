@@ -26,6 +26,22 @@ use options::parse_force_tokens;
 use serve::run_serve;
 use turn::Turn;
 
+/// The commands that read their arguments by place. One that is not named here never runs.
+const BY_PLACE: [&str; 12] = [
+    "--inspect-model",
+    "--compare-weights",
+    "--tokenize",
+    "--detokenize",
+    "--fp8-keep",
+    "--apply-template",
+    "--doctor",
+    "--hpu-smoke",
+    gaudium::nic::selftest::FLAG,
+    gaudium::mme::selftest::FLAG,
+    "--probe-copy",
+    "--probe-park-copy",
+];
+
 pub(crate) fn run() {
     let mut args: Vec<String> = env::args().collect();
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -116,11 +132,16 @@ pub(crate) fn run() {
         }
     }
     // No parser read its own name. The first word is the command and reads the rest by place.
-    if turn::help_by_place(&args) {
+    let mode = args.get(1).map(String::as_str);
+    let placed = mode.is_some_and(|word| BY_PLACE.contains(&word));
+    if turn.asked_without_a_parser(&args, placed) {
         usage::print_usage();
         return;
     }
-    let mode = args.get(1).map(String::as_str);
+    if let Some(word) = mode.filter(|_| !placed) {
+        eprintln!("FAIL: unknown or incomplete command '{word}'. See --help");
+        process::exit(2);
+    }
     turn.begin_by_place(mode);
     if args.len() == 3 && args[1] == "--inspect-model" {
         if let Err(e) = inspect_model(Path::new(&args[2])) {

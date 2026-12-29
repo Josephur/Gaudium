@@ -370,3 +370,35 @@ fn a_command_read_by_place_is_asked_for_help_anywhere_but_in_its_text() {
         assert!(!asks(line), "{line}");
     }
 }
+
+#[test]
+fn a_line_no_parser_took_asks_for_help_only_where_help_is_no_value() {
+    let asked = |line: &str, placed: bool| {
+        let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+        let mut turn = super::Turn::new(|_| unreachable!("no command begins"));
+        assert_eq!(turn.offer(&["--toy"], |turn| toy(&args[1..], turn)), None, "{line}");
+        turn.asked_without_a_parser(&args, placed)
+    };
+    // the first word, an option of a parser that read the whole line, a command by place
+    for (line, placed) in [("gaudium --help --other", false), ("gaudium --flag --help", false), ("gaudium --text x -h", false), ("gaudium --other dir --help", true)] {
+        assert!(asked(line, placed), "{line}");
+    }
+    // a value, a line the parser could not read to its end, a first word that is no command
+    for line in ["gaudium --text --help", "gaudium --text --help --other", "gaudium --flag --help --other", "gaudium --other --help", "gaudium --flag", "gaudium"] {
+        assert!(!asked(line, false), "{line}");
+    }
+}
+
+#[test]
+fn help_among_handed_on_options_is_read_by_their_parser() {
+    let asked = |line: &str| {
+        let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+        super::Turn::forwarded_help(|turn| toy(&args, turn))
+    };
+    for line in ["--help", "--flag -h", "--text x --help", "--text --help -h"] {
+        assert!(asked(line), "{line}");
+    }
+    for line in ["--flag", "--text --help", "--text -h --flag", "--other --help"] {
+        assert!(!asked(line), "{line}");
+    }
+}

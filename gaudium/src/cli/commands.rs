@@ -60,6 +60,10 @@ pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) ->
         }
         i += 1;
     }
+    // (a request for help among the options for `--generate` is one for the suite: no row runs)
+    if super::turn::Turn::forwarded_help(|turn| super::generate::run_generate(&o.extra, turn)) {
+        return Ok(true);
+    }
     turn.begin()?;
     if o.suite.as_os_str().is_empty() {
         return Err("--vision-suite <suite.json>".into());

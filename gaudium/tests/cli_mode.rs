@@ -98,9 +98,43 @@ fn explicit_modes_and_help_still_select_their_command() {
         &["--probe-copy", "1", "--help"],
         &["--probe-park-copy", "1", "-h"],
         &["--compare-weights", "absent", "absent", "--help"],
-        &["--nonexistent-command", "--help"],
+        // a line without a command that a parser read to its end, and help as an option in it
+        &["--model", "absent", "--help"],
+        &["--chat", "-h"],
+        &["--prompt", "hello", "--help"],
     ] {
         assert_usage(&output(args), args);
+    }
+}
+
+#[test]
+fn a_line_without_a_command_is_refused_whatever_its_values_spell() {
+    let dir = std::env::temp_dir().join(format!("gaudium-cli-none-{}", std::process::id()));
+    let path = dir.to_str().unwrap();
+    for args in [
+        &["--prompt", "hello"][..],
+        &["--prompt", "--help"],
+        &["--prompt", "-h"],
+        &["--system", "--help"],
+        &["--model", "--help"],
+        &["--host", "--help"],
+        // a misspelled command is no command, with a request for help or without
+        &["--prompt", "--help", "--generat"],
+        &["--prompt", "hello", "--help", "--generat"],
+        &["--model", "absent", "--help", "--serv"],
+        &["--nonexistent-command", "--help"],
+        &["--generat", "--prompt", "hello", "-h"],
+        // and it sets nothing up
+        &["--check-placement", path, "--prompt", "--help"],
+        &["--check-placement", path, "--nonexistent-command", "--help"],
+        &["--check-placement", path, "--model", "absent"],
+    ] {
+        let result = output(args);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("unknown or incomplete command"), "{args:?}: {stderr}");
+        assert!(result.stdout.is_empty(), "{args:?} printed");
+        assert!(!dir.exists(), "{args:?} created {path}");
     }
 }
 
@@ -174,15 +208,14 @@ fn help_reads_no_file_an_option_names() {
     assert!(!dir.exists());
 }
 
-#[test]
-fn help_does_not_wait_for_standard_input() {
-    let mut child = command(&["--generate", "--prompt-file", "/dev/stdin", "--help"])
+/// Runs with an open pipe nobody writes to as standard input: a read of it never returns.
+fn status_without_input(args: &[&str]) -> std::process::ExitStatus {
+    let mut child = command(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    // an open pipe nobody writes to: a read of it never returns
     let held = child.stdin.take();
     let start = std::time::Instant::now();
     let status = loop {
@@ -192,12 +225,51 @@ fn help_does_not_wait_for_standard_input() {
         if start.elapsed() > std::time::Duration::from_secs(60) {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("help waited for standard input");
+            panic!("{args:?} waited for standard input");
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     drop(held);
-    assert!(status.success(), "{status:?}");
+    status
+}
+
+#[test]
+fn help_does_not_wait_for_standard_input() {
+    for args in [
+        &["--generate", "--prompt-file", "/dev/stdin", "--help"][..],
+        &["--vision-suite", "/dev/stdin", "--help"],
+        &["--vision-suite", "/dev/stdin", "--", "--help"],
+        &["--vision-suite", "/dev/stdin", "--", "--chat", "-h"],
+    ] {
+        let status = status_without_input(args);
+        assert!(status.success(), "{args:?}: {status:?}");
+    }
+}
+
+#[test]
+fn help_among_the_options_a_suite_hands_on_is_help_and_their_values_are_not() {
+    let dir = std::env::temp_dir().join(format!("gaudium-cli-suite-{}", std::process::id()));
+    let path = dir.to_str().unwrap();
+    for args in [
+        &["--check-placement", path, "--vision-suite", "absent", "--", "--help"][..],
+        &["--check-placement", path, "--vision-suite", "absent", "--", "-h"],
+        &["--check-placement", path, "--vision-suite", "absent", "--out", path, "--", "--chat", "--max-new", "4", "--help"],
+        &["--check-placement", path, "--vision-suite", "absent", "--", "--prompt", "--help", "--help"],
+    ] {
+        assert_usage(&output(args), args);
+        assert!(!dir.exists(), "help created {path} for {args:?}");
+    }
+    // the value of a handed-on option is no request: the suite starts, and its file is missing
+    for args in [
+        &["--vision-suite", "absent", "--", "--prompt", "--help"][..],
+        &["--vision-suite", "absent", "--", "--system", "-h"],
+        &["--vision-suite", "absent", "--only", "--help"],
+    ] {
+        let result = output(args);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("VISION SUITE FAIL") && result.stdout.is_empty(), "{args:?}: {stderr}");
+    }
 }
 
 #[test]
