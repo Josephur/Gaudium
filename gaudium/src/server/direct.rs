@@ -292,6 +292,11 @@ pub fn run_direct_server(
     reader: Option<&str>,
     schedule: Option<&str>,
 ) -> Result<(), String> {
+    if super::registry::managed() {
+        return Err(
+            "--serve --q4-direct diagnostic mode does not support GAUDIUM_MODEL_REGISTRY".into(),
+        );
+    }
     if cfg.max_ctx != KV_CHUNK {
         return Err(format!("a --q4-direct-plan or --q4-direct-g2r1 other than token with reports runs the diagnostic engine that reads one row a step: text at context {KV_CHUNK} only. Leave them out for a longer context"));
     }
@@ -443,6 +448,11 @@ mod tests {
 pub fn run_dspine_server(
     mut cfg: ServerConfig, flags: &[&str], h6: PathBuf, nic: Option<PathBuf>,
 ) -> Result<(), String> {
+    if super::registry::managed() {
+        return Err(
+            "--serve --q3-direct standalone mode does not support GAUDIUM_MODEL_REGISTRY".into(),
+        );
+    }
     if let Some(flag)=flags.iter().find(|flag| !shared(flag) && !matches!(**flag,
         "--q3-direct" | "--q3-direct-nic" | "--prefix-cache" | "--draft-model" | "--draft-k" | "--draft-fp8"
         | "--fp8-act" | "--fp8-cache" | "--cache-dir" | "--vision-host" | "--vision-host-mb"

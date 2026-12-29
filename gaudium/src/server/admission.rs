@@ -54,7 +54,10 @@ pub(super) fn planned_drafter_of(
 ) -> Option<(Option<PathBuf>, &'static str, Vec<u64>)> {
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
     let family = own.and_then(|o| o.direct_family);
-    if fusion::selected(cfg, id) && !own.is_some_and(|o| o.own_mtp || o.draft_model.is_some()) {
+    let has_draft = |o: &ModelRunOptions| {
+        o.own_mtp || o.draft_model.as_deref().is_some_and(|d| d.as_os_str() != "off")
+    };
+    if fusion::selected(cfg, id) && !own.is_some_and(has_draft) {
         // Direct batch workers emit K=0 labels. Keep their lane admission
         // and advertised methods independent of the single-lane verifier.
         if family.is_some() && own.and_then(|o| o.parallel).unwrap_or(cfg.parallel) > 1 {
@@ -70,7 +73,7 @@ pub(super) fn planned_drafter_of(
         let form = opts.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
         return Some((None, "mtp", vec![own_mtp_width(dir, form)]));
     }
-    let dir = opts.draft_model.as_ref()?;
+    let dir = opts.draft_model.as_ref().filter(|d| d.as_os_str() != "off")?;
     match family {
         Some(ModelFamily::MuseGlimmer) => return Some((Some(dir.clone()), "dflash2", vec![15])),
         Some(ModelFamily::Qwen4Moe) => return Some((Some(dir.clone()), "dflash2", vec![7])),

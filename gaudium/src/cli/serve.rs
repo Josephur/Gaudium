@@ -1053,15 +1053,16 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let prompt_commit = gaudium::engine::qwen4::direct::prefill_commit_asked()?;
     let diagnostic = !matches!((direct_reader.as_deref(), direct_plan.as_deref()),
         (None, None) | (Some("reports"), Some("token")));
-    // A managed registry may add text aliases to this start, so one Qwen3 model takes the
+    // A managed registry may add text aliases to this start, so one Qwen3 or Qwen4 model takes the
     // routed server too, and a start without text models leaves their owners to the restore.
     let managed_registry = gaudium::server::registry_managed();
     let standalone_q3 = dfusion.is_none() && !managed_registry;
+    let diagnostic_q4 = diagnostic && !managed_registry;
     let registry_may_add_text =
         managed_registry && (models.is_empty() || image_only) && mock_engine.is_none();
     if mock_engine.is_none() || direct.configured() {
         let inferred = models.len() == 1 && !direct.has_override();
-        direct.serve(&models, standalone_q3, diagnostic)?;
+        direct.serve(&models, standalone_q3, diagnostic_q4)?;
         if inferred {
             for (target, file) in gaudium::engine::direct_target::FAMILIES.into_iter().zip(&direct.h6) {
                 if file.is_some() {
@@ -1082,7 +1083,26 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     if direct_h6.is_none() && (direct_nic.is_some() || direct_plan.is_some() || direct_reader.is_some()) {
         return Err("Direct-SCAL server options require a Qwen4 Direct model".into());
     }
-    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = if registry_may_add_text {
+    // TODO(rusty-bends-overhaul): a managed registry start never bypasses restoration into the
+    // standalone diagnostic Qwen4 path or silently drops pending registry additions.
+    if managed_registry && diagnostic {
+        return Err(
+            "diagnostic --q4-direct-plan and --q4-direct-g2r1 modes do not support GAUDIUM_MODEL_REGISTRY; unset GAUDIUM_MODEL_REGISTRY or use --q4-direct-g2r1 reports --q4-direct-plan token"
+                .into(),
+        );
+    }
+    // When a managed registry can still bind a stock-firmware Direct family (via common H6 or
+    // registry-only/image-only startup), defer `--direct-nic` until restored aliases bind.
+    let stock_selected = q3_h6.is_some()
+        || mg_h6.is_some()
+        || g4_h6.is_some()
+        || ik2_h6.is_some()
+        || nc_h6.is_some();
+    let defer_stock_nic = !stock_selected
+        && managed_registry
+        && mock_engine.is_none()
+        && (registry_may_add_text || common_h6.is_some());
+    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = if defer_stock_nic {
         if stock_nic.is_some() && q3_nic.is_some() {
             return Err("give the Direct NIC profile once: --direct-nic or --q3-direct-nic".into());
         }
