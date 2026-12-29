@@ -1,9 +1,5 @@
-//! Host-side [`GraphBuilder`] construction, tensor/section/node inspection, reordering,
-//! FP8 matrix policy, and dependency-closure pruning.
-
-use crate::synapse::ffi::{
-    SynDataType, SynDeviceType, SynGraphAttribute, SynTensorType, SynapseError,
-};
+//! Host-side [`GraphBuilder`] construction, tensor/section/node inspection, validation,
+//! reordering, FP8 matrix policy, and dependency-closure pruning.
 
 use super::*;
 
@@ -13,7 +9,7 @@ impl GraphBuilder {
         let gc_settings = env_gc_settings(&recipe_name);
         Self {
             recipe_name,
-            device_type: SynDeviceType::Gaudi2,
+            device_type: DeviceType::Gaudi2,
             sections: Vec::new(),
             tensors: Vec::new(),
             nodes: Vec::new(),
@@ -41,7 +37,7 @@ impl GraphBuilder {
     /// Records that this graph cannot be built as asked. Builders that return a plain
     /// `TensorId` call this instead of panicking: a lazily compiled graph runs in the middle of a
     /// request, so the request gets an error instead of the process aborting. Keeps the first
-    /// error; [`Self::compile`], [`Self::load_cached`] and [`Self::checked_node_io_views`] return it.
+    /// error; recipe compilation and [`Self::checked_node_io_views`] return it.
     pub fn fail(&mut self, msg: impl Into<String>) {
         self.build_error.get_or_insert_with(|| msg.into());
     }
@@ -51,20 +47,82 @@ impl GraphBuilder {
         self.build_error.as_deref()
     }
 
-    /// [`Self::node_io_views`] for a consumer that lowers the graph itself (Direct planners):
-    /// refuses a graph whose builder recorded an error.
-    pub fn checked_node_io_views(&self) -> Result<Vec<NodeIoView<'_>>, String> {
+    /// Refuses a graph whose builder recorded an error via [`Self::fail`], formatting the first
+    /// error with the graph's name.
+    pub fn validate_build(&self) -> Result<(), String> {
         match &self.build_error {
             Some(e) => Err(format!("{}: {e}", self.recipe_name)),
-            None => Ok(self.node_io_views()),
+            None => Ok(()),
         }
     }
 
-    pub(super) fn refuse_failed_build(&self) -> Result<(), SynapseError> {
-        match &self.build_error {
-            Some(e) => Err(SynapseError::InvalidArg(format!("{}: {e}", self.recipe_name))),
-            None => Ok(()),
+    /// Pure structural validation of the graph description: no build error, every tensor has a
+    /// legal rank (`1..=GRAPH_DIM_MAX`) and in-bounds section reference, every node references
+    /// declared tensors, and every control dependency or execution order references declared nodes.
+    // TODO(rusty-bends-overhaul): a validated graph has no recorded build error, every tensor rank
+    // is in 1..=GRAPH_DIM_MAX, and every section, tensor, and node index is in bounds.
+    pub fn validate(&self) -> Result<(), String> {
+        self.validate_build()?;
+        let n_sections = self.sections.len();
+        let n_tensors = self.tensors.len();
+        let n_nodes = self.nodes.len();
+        for t in &self.tensors {
+            if t.dims.is_empty() || t.dims.len() > GRAPH_DIM_MAX {
+                return Err(format!("tensor {} invalid rank {}", t.name, t.dims.len()));
+            }
+            if let Some((sid, _)) = t.section {
+                if sid.0 >= n_sections {
+                    return Err(format!(
+                        "{}: tensor {} references out-of-bounds section {}",
+                        self.recipe_name, t.name, sid.0
+                    ));
+                }
+            }
         }
+        for n in &self.nodes {
+            for &id in n.inputs.iter().chain(&n.outputs) {
+                if id.0 >= n_tensors {
+                    return Err(format!(
+                        "{}: node {} references out-of-bounds tensor {}",
+                        self.recipe_name, n.name, id.0
+                    ));
+                }
+            }
+        }
+        for &(a, b) in &self.deps {
+            if a.0 >= n_nodes || b.0 >= n_nodes {
+                return Err(format!(
+                    "{}: dependency ({}, {}) references out-of-bounds node (count {n_nodes})",
+                    self.recipe_name, a.0, b.0
+                ));
+            }
+        }
+        for (blk, bld) in &self.dep_groups {
+            for &n in blk.iter().chain(bld) {
+                if n.0 >= n_nodes {
+                    return Err(format!(
+                        "{}: dependency group references out-of-bounds node {} (count {n_nodes})",
+                        self.recipe_name, n.0
+                    ));
+                }
+            }
+        }
+        for &(n, _, _) in &self.node_exec_orders {
+            if n.0 >= n_nodes {
+                return Err(format!(
+                    "{}: execution order references out-of-bounds node {} (count {n_nodes})",
+                    self.recipe_name, n.0
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::node_io_views`] for a consumer that lowers the graph itself (Direct planners):
+    /// refuses a graph whose builder recorded an error.
+    pub fn checked_node_io_views(&self) -> Result<Vec<NodeIoView<'_>>, String> {
+        self.validate_build()?;
+        Ok(self.node_io_views())
     }
 
     /// Asks the graph compiler to execute the nodes in their creation order (execution group
@@ -120,7 +178,7 @@ impl GraphBuilder {
     /// [fp8] Whether this graph runs matrix `name` (`L3_W_o`) as `fp8_143`.
     // TODO(rusty-bends-overhaul): a matrix is FP8 in the graph iff its packed bytes are.
     pub fn fp8_matrix(&self, name: &str) -> bool {
-        use crate::mme::fp8_names::{is_fp8_matrix, kept_in_bf16};
+        use crate::fp8_names::{is_fp8_matrix, kept_in_bf16};
         self.fp8_weights && is_fp8_matrix(name) && !kept_in_bf16(&self.bf16_sites, name)
     }
 
@@ -132,6 +190,11 @@ impl GraphBuilder {
     /// [mme-wave] Whether this graph lowers routed MoE layers through Wave MME.
     pub fn mme_wave(&self) -> bool {
         self.mme_wave
+    }
+
+    /// Whether this graph created a Wave MME dynamic router tensor chain.
+    pub fn uses_mme_wave_rtr(&self) -> bool {
+        self.mme_rtr_cur.is_some()
     }
 
     /// Returns (creating once per graph) the shared persistent `(rtr_section, meta_section)` used
@@ -168,7 +231,7 @@ impl GraphBuilder {
             None => {
                 let t = self.add_tensor_in_section(
                     "mme_rtr_in",
-                    SynDataType::Int32,
+                    DataType::Int32,
                     &[cap_i32],
                     rtr_sec,
                     0,
@@ -179,7 +242,7 @@ impl GraphBuilder {
         };
         let rtr_out = self.add_tensor_in_section(
             out_name,
-            SynDataType::Int32,
+            DataType::Int32,
             &[cap_i32],
             rtr_sec,
             0,
@@ -221,7 +284,7 @@ impl GraphBuilder {
     }
 
     /// Data type of a tensor declared in this graph.
-    pub fn tensor_dtype(&self, id: TensorId) -> SynDataType {
+    pub fn tensor_dtype(&self, id: TensorId) -> DataType {
         self.tensors[id.0].dtype
     }
 
@@ -381,7 +444,7 @@ impl GraphBuilder {
         }
     }
 
-    pub fn set_graph_attr(&mut self, attr: SynGraphAttribute, value: u64) {
+    pub fn set_graph_attr(&mut self, attr: GraphAttribute, value: u64) {
         self.graph_attrs.push((attr, value));
     }
 
@@ -408,7 +471,7 @@ impl GraphBuilder {
     pub fn add_persistent_tensor(
         &mut self,
         name: impl Into<String>,
-        dtype: SynDataType,
+        dtype: DataType,
         dims: &[u64],
     ) -> TensorId {
         let sec = self.add_persistent_section(false);
@@ -421,7 +484,7 @@ impl GraphBuilder {
     pub fn get_or_add_persistent_tensor(
         &mut self,
         name: impl Into<String>,
-        dtype: SynDataType,
+        dtype: DataType,
         dims: &[u64],
     ) -> TensorId {
         let name_str = name.into();
@@ -440,7 +503,7 @@ impl GraphBuilder {
     }
 
     /// Lists all persistent tensors declared in this graph as `(name, dtype, dims, byte_size)`.
-    pub fn persistent_tensor_specs(&self) -> Vec<(String, SynDataType, Vec<u64>, u64)> {
+    pub fn persistent_tensor_specs(&self) -> Vec<(String, DataType, Vec<u64>, u64)> {
         self.tensors
             .iter()
             .filter(|t| t.section.is_some())
@@ -477,7 +540,7 @@ impl GraphBuilder {
 
     /// Lists all tensors (persistent and intermediate) declared in this graph as
     /// `(name, dtype, dims, byte_size)`.
-    pub fn all_tensor_specs(&self) -> Vec<(String, SynDataType, Vec<u64>, u64)> {
+    pub fn all_tensor_specs(&self) -> Vec<(String, DataType, Vec<u64>, u64)> {
         self.tensors
             .iter()
             .map(|t| {
@@ -496,7 +559,7 @@ impl GraphBuilder {
     pub fn add_tensor_in_section(
         &mut self,
         name: impl Into<String>,
-        dtype: SynDataType,
+        dtype: DataType,
         dims: &[u64],
         section: SectionId,
         byte_offset: u64,
@@ -507,7 +570,7 @@ impl GraphBuilder {
             dtype,
             dims: dims.to_vec(),
             section: Some((section, byte_offset)),
-            tensor_type: SynTensorType::DataTensor,
+            tensor_type: TensorType::DataTensor,
             allow_permutation: false,
             kept: false,
         });
@@ -518,7 +581,7 @@ impl GraphBuilder {
     pub fn add_intermediate(
         &mut self,
         name: impl Into<String>,
-        dtype: SynDataType,
+        dtype: DataType,
         dims: &[u64],
     ) -> TensorId {
         let id = TensorId(self.tensors.len());
@@ -527,7 +590,7 @@ impl GraphBuilder {
             dtype,
             dims: dims.to_vec(),
             section: None,
-            tensor_type: SynTensorType::DataTensor,
+            tensor_type: TensorType::DataTensor,
             allow_permutation: false,
             kept: false,
         });
@@ -570,18 +633,14 @@ impl GraphBuilder {
     }
 
     /// Stable node indices avoid conflating repeated names during offline scheduling.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn node_attributes(&self, id: NodeId) -> &[u8] {
         &self.nodes[id.0].params
     }
 
     /// Dependencies beyond tensor flow and dep_groups. Refuse a requested queue
     /// order until the direct planner also implements that ordering contract.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn direct_dependencies(&self) -> Result<&[(NodeId, NodeId)], String> {
-        if let Some(e) = &self.build_error {
-            return Err(format!("{}: {e}", self.recipe_name));
-        }
+        self.validate_build()?;
         if self.user_exec_group.is_some() || !self.node_exec_orders.is_empty() {
             return Err("direct planning does not support explicit execution groups".into());
         }
@@ -661,7 +720,8 @@ impl GraphBuilder {
     }
 
     /// Read-only view of every node with the names, dims and byte sizes of its tensors, for
-    /// host-side byte / FLOP models (live profiling). Never changes the graph or its fingerprint.
+    /// host-side byte / FLOP models (live profiling) and Direct lowering. Never changes the graph
+    /// or its fingerprint.
     pub fn node_io_views(&self) -> Vec<NodeIoView<'_>> {
         self.nodes.iter().map(|n| self.node_view(n)).collect()
     }
@@ -674,6 +734,52 @@ impl GraphBuilder {
     /// The names of all nodes, in order.
     pub fn node_names(&self) -> impl Iterator<Item = &str> {
         self.nodes.iter().map(|n| n.name.as_str())
+    }
+
+    // --- Read-only structural accessors for downstream graph compilers ---
+
+    pub fn device_type(&self) -> DeviceType {
+        self.device_type
+    }
+
+    pub fn no_pipeline_mgmt(&self) -> bool {
+        self.no_pipeline_mgmt
+    }
+
+    pub fn graph_attrs(&self) -> &[(GraphAttribute, u64)] {
+        &self.graph_attrs
+    }
+
+    pub fn sections(&self) -> &[SectionSpec] {
+        &self.sections
+    }
+
+    pub fn tensors(&self) -> &[TensorSpec] {
+        &self.tensors
+    }
+
+    pub fn nodes(&self) -> &[NodeSpec] {
+        &self.nodes
+    }
+
+    pub fn deps(&self) -> &[(NodeId, NodeId)] {
+        &self.deps
+    }
+
+    pub fn gc_settings(&self) -> &[(String, String)] {
+        &self.gc_settings
+    }
+
+    pub fn kernel_elf_hashes(&self) -> &[(String, String)] {
+        &self.kernel_elf_hashes
+    }
+
+    pub fn user_exec_group(&self) -> Option<u32> {
+        self.user_exec_group
+    }
+
+    pub fn node_exec_orders(&self) -> &[(NodeId, u32, u32)] {
+        &self.node_exec_orders
     }
 
     fn node_view<'a>(&'a self, n: &'a NodeSpec) -> NodeIoView<'a> {

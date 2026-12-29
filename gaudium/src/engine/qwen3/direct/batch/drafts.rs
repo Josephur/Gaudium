@@ -7,7 +7,7 @@ use crate::engine::{
     direct_lanes::stage_programs,
     qwen3::direct::{abi::Slot, layout::{self, Own}, step::{self, Compiled}},
 };
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::GraphBuilder;
 
 /// The rows of a lane in a step that verifies drafts: its last token and the drafts behind it.
 pub(in super::super) const EACH: u32 = 8;

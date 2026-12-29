@@ -3737,7 +3737,7 @@ pub(super) fn lanes_plan(
     cfg: &crate::engine::EngineConfig,
     model: &super::ModelSpec,
     one: &Layout,
-    gs: &[(u32, crate::synapse::graph::GraphBuilder)],
+    gs: &[(u32, crate::graph::GraphBuilder)],
     vs: Option<&crate::vision::VisionSpec>,
     taps: Option<&DirectPlan>,
 ) -> Result<crate::engine::mem_report::MemReport> {

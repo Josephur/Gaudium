@@ -1004,10 +1004,15 @@ mod tests {
     }
 
     #[test]
-    fn batch_close_preserves_both_errors() {
-        let e = finish_command(Err("output".to_owned()), Err("teardown")).unwrap_err();
-        assert!(e.contains("output") && e.contains("teardown"));
-        assert!(finish_command(Ok(()), Err("close")).is_err());
+    fn batch_finish_preserves_run_and_close_results() {
+        let mismatch = "drafted replies differ from the undrafted ones: req_3+draft";
+        assert_eq!(finish_command(Ok(()), Ok::<(), &str>(())), Ok(()));
+        assert_eq!(finish_command(Err(mismatch.to_owned()), Ok::<(), &str>(())), Err(mismatch.to_owned()));
+        assert_eq!(finish_command(Ok(()), Err("teardown")), Err("close Direct batch: teardown".to_owned()));
+        assert_eq!(
+            finish_command(Err(mismatch.to_owned()), Err("teardown")),
+            Err(format!("{mismatch} (close Direct batch: teardown)"))
+        );
     }
     use std::ffi::OsStr;
 

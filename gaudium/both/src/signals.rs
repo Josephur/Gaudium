@@ -54,7 +54,7 @@ const SIGTERM: i32 = 15;
 /// `SIG_IGN` as `signal` takes it.
 const SIG_IGN: usize = 1;
 
-extern "C" {
+unsafe extern "C" {
     /// `signal(2)`; the handler is a function address or `SIG_IGN` / `SIG_DFL`.
     fn signal(sig: i32, handler: usize) -> usize;
 }
@@ -66,8 +66,11 @@ fn set_handlers() {
     #[cfg(not(all(feature = "rattle", target_os = "linux", target_arch = "x86_64")))]
     // SAFETY: the handler only performs async-signal-safe atomic operations.
     unsafe {
-        signal(SIGINT, on_term_signal as extern "C" fn(i32) as usize);
-        signal(SIGTERM, on_term_signal as extern "C" fn(i32) as usize);
+        // The signal ABI takes either a C function address or a sentinel word.
+        // The transmute checks the word and C function pointer sizes at compile time.
+        let handler = std::mem::transmute::<extern "C" fn(i32), usize>(on_term_signal);
+        signal(SIGINT, handler);
+        signal(SIGTERM, handler);
     }
 }
 
@@ -164,7 +167,7 @@ impl Drop for LoadStopClaim {
 // TODO(rusty-bends-overhaul): only an unreaped child of this process is ever signalled.
 #[allow(unsafe_code)]
 pub fn stop_child(child: &std::process::Child) -> bool {
-    extern "C" {
+    unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
     let pid = child.id();
@@ -195,7 +198,7 @@ pub fn wait_readable(fd: i32, timeout_ms: i32) -> bool {
         events: i16,
         revents: i16,
     }
-    extern "C" {
+    unsafe extern "C" {
         fn poll(fds: *mut PollFd, nfds: std::ffi::c_ulong, timeout: i32) -> i32;
     }
     const POLLIN: i16 = 0x001;
@@ -275,7 +278,7 @@ mod tests {
 
     #[allow(unsafe_code)]
     fn libc_dup(fd: i32) -> i32 {
-        extern "C" {
+        unsafe extern "C" {
             fn dup(fd: i32) -> i32;
         }
         // SAFETY: `dup` on a descriptor the caller keeps open
