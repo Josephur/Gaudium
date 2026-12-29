@@ -475,6 +475,7 @@ class ClientBuild(unittest.TestCase):
             source.mkdir(parents=True)
             leaf = source / "leaf.S"
             leaf.write_bytes(b"original")
+            (root / sdk.ADAPTER).write_bytes(b"adapter")
             expected = identity.sha256_file(leaf)
             original_hash = identity.sha256_file
             report = dict(source="s", compiler="c", stdlib="l")
