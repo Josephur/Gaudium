@@ -689,7 +689,7 @@ mod cases {
             cfg
         };
         // (what a start does up to its routes: the scales of an FP8 alias are due, and never measured here)
-        let start = |cfg: &mut ServerConfig, owners: direct::aliases::PerFamily<Option<DirectAliases<'_>>>| {
+        let start = |cfg: &mut ServerConfig, owners: [Option<DirectAliases<'_>>; 6]| {
             direct::prepare(cfg, owners.each_ref().map(Option::as_ref))?;
             direct::measure_first_unpreflighted(cfg, &owners, [None, None], &|_| Ok(None), &|_, _, _| panic!("measured"))?;
             direct::routes_of(cfg, owners, None, None, false).map(drop)
