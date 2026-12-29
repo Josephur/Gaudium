@@ -1004,6 +1004,10 @@ struct Lanes<'a, 'b> {
     planes: StepPlanes,
     /// Per-lane activation steering state (`None` when `--steer` is off: zero overhead).
     steer: Option<crate::engine::direct_steer::LaneSteerState>,
+    /// Shared host-side committed-row reader for per-token steering readouts (`None` when `--steer` is off).
+    host_rows: Option<crate::engine::insight::direct::host_rows::HostRows>,
+    /// Per-token steering readout state (`None` when `--steer` is off).
+    steer_readout: Option<crate::engine::direct_steer::SteerReadout>,
 }
 
 impl<'a, 'b> Lanes<'a, 'b> {
@@ -1082,6 +1086,12 @@ impl<'a, 'b> Lanes<'a, 'b> {
         let fresh = Lane::with_limit(&model.session.ple.cfg, plan.max_ctx() as usize);
         let (pictures, card) = model.vision.take().map(|tower| tower.of_lanes(cfg)).transpose()?.map_or((None, None), |(p, card)| (Some(p), card));
         let steer = model.session.steer.is_some().then(|| crate::engine::direct_steer::LaneSteerState::new(plan.lanes));
+        let host_rows = readouts::bind_host_rows(&model.session, setup, model.spec)?;
+        let steer_readout = model
+            .session
+            .steer
+            .as_ref()
+            .map(|st| crate::engine::direct_steer::SteerReadout::new(&st.plan, plan.lanes));
         let mut listed = Lister::distinct(decoder.pairs().map(|p| Ok(p.bindings.tensor("logits", false)?)).collect::<Result<Vec<_>>>()?);
         let s = &mut model.session;
         let lists = s.s.alloc_hbm(plan.list_bytes())?;
@@ -1106,6 +1116,8 @@ impl<'a, 'b> Lanes<'a, 'b> {
             readers,
             planes: StepPlanes::Shared(1),
             steer,
+            host_rows,
+            steer_readout,
             eos: model.spec.eos_token_ids.iter().filter_map(|&x| u32::try_from(x).ok()).collect(),
             views: LaneViews::new(u32::try_from(plan.lanes)?),
             widths: loaded.into_iter().map(|t| t as usize).collect(),
@@ -1899,6 +1911,9 @@ impl LaneEngine for Lanes<'_, '_> {
         if let Some(p) = &mut self.pictures {
             p.ended(lane);
         }
+        if let Some(ro) = self.steer_readout.as_mut() {
+            ro.clear_all();
+        }
         if let Some(st) = &mut self.steer {
             if let Some(dev) = &mut self.model.session.steer {
                 let (s, lease) = (&mut *self.model.session.s, self.model.session.lease);
@@ -1923,6 +1938,9 @@ impl LaneEngine for Lanes<'_, '_> {
         if let Some(p) = &mut self.pictures {
             p.cleared();
         }
+        if let Some(ro) = self.steer_readout.as_mut() {
+            ro.clear_all();
+        }
         if let Some(st) = &mut self.steer {
             if let Some(dev) = &mut self.model.session.steer {
                 let (s, lease) = (&mut *self.model.session.s, self.model.session.lease);
@@ -1940,19 +1958,28 @@ impl LaneEngine for Lanes<'_, '_> {
     fn lane_starts(&mut self, lane: usize, request: &mut ServerLane<u32>) -> Result<()> {
         self.check_steer_fault()?;
         if let Err(e) = admitted(&request.prompt, &request.params, self.max_ctx()) {
-            if let Some(st) = &mut self.steer {
+            if let Some(ro) = self.steer_readout.as_mut() {
+            ro.clear_all();
+        }
+        if let Some(st) = &mut self.steer {
                 st.clear_pending(lane);
             }
             return Err(e.into());
         }
         let limits = [VOCAB as u64, self.plan.max_ctx()];
         if let Err(e) = self.pictures.as_mut().map_or(Ok(()), |p| p.begin(lane, &request.prompt, limits)) {
-            if let Some(st) = &mut self.steer {
+            if let Some(ro) = self.steer_readout.as_mut() {
+            ro.clear_all();
+        }
+        if let Some(st) = &mut self.steer {
                 st.clear_pending(lane);
             }
             return Err(Refused(e.to_string()).into());
         }
         self.clear_lane(lane)?;
+        if let Some(ro) = self.steer_readout.as_mut() {
+            ro.clear_all();
+        }
         if let Some(st) = &mut self.steer {
             use crate::engine::direct_steer::{fixed_dose_mark, SteerStart};
             let dev = self.model.session.steer.as_mut().ok_or("Qwen4 Direct steering missing device")?;
@@ -2037,6 +2064,9 @@ impl LaneEngine for Lanes<'_, '_> {
         let dev = self.model.session.steer.as_mut().ok_or("Qwen4 Direct steering missing device")?;
         let (s, lease) = (&mut *self.model.session.s, self.model.session.lease);
         let verdict = dev.eval_auto(s, lease, reading, vrow - base)?;
+        if let Some(ro) = self.steer_readout.as_mut() {
+            ro.note_prompt_verdict(lane, &verdict);
+        }
         let st = self.steer.as_mut().expect("steer state checked above");
         if verdict.armed && verdict.dose != 0.0 {
             dev.set_lane_dose(s, lease, lane, verdict.dose)?;
@@ -2051,6 +2081,13 @@ impl LaneEngine for Lanes<'_, '_> {
     fn tell(&mut self, event: LaneEvent<'_>) {
         if let Some(readers) = &mut self.readers {
             readers.told(self.model.session.s, event, self.planes);
+        }
+        if let (Some(ro), Some(rows), Some(st)) = (
+            self.steer_readout.as_mut(),
+            self.host_rows.as_mut(),
+            self.steer.as_ref(),
+        ) {
+            ro.told(self.model.session.s, rows, event, self.planes, st.active_doses());
         }
     }
 }
@@ -2075,19 +2112,27 @@ impl LaneServer for Server<'_, '_> {
         self.engine.check_steer_fault().map_err(|e| e.to_string())
     }
 
-    fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Answered<()> {
+    fn set_steer_dose_next(&mut self, lane: usize, dose: f32, mode: u8) -> Answered<()> {
         self.check_healthy()?;
         let Some(st) = &mut self.engine.steer else { return Ok(()) };
-        st.set_next(lane, dose)
+        st.set_next(lane, dose)?;
+        if let Some(ro) = self.engine.steer_readout.as_mut() {
+            ro.set_next(lane, mode, dose);
+        }
+        Ok(())
     }
 
     fn set_steer_auto_next(&mut self, lane: usize, reading: Option<usize>, verdict_row: usize) -> Answered<()> {
         self.check_healthy()?;
         let Some(st) = &mut self.engine.steer else { return Ok(()) };
-        st.set_next_start(lane, crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row })
+        st.set_next_start(lane, crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row })?;
+        if let Some(ro) = self.engine.steer_readout.as_mut() {
+            ro.set_next(lane, crate::engine::direct_steer::WIRE_MODE_AUTO_UNARMED, 0.0);
+        }
+        Ok(())
     }
 
-    fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> Answered<()> {
+    fn set_steer_dose_live(&mut self, lane: usize, dose: f32, mode: u8) -> Answered<()> {
         self.check_healthy()?;
         let Some(st) = &mut self.engine.steer else { return Ok(()) };
         st.check_lane(lane)?;
@@ -2104,6 +2149,9 @@ impl LaneServer for Server<'_, '_> {
         // Phase-1 auto probe is cancelled cleanly; taint only if the applied dose actually changed.
         if st.note_live_dose(lane, clean) {
             self.lanes.steer_taint(lane);
+        }
+        if let Some(ro) = self.engine.steer_readout.as_mut() {
+            ro.note_live(lane, mode, clean);
         }
         Ok(())
     }

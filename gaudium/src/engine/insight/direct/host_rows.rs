@@ -43,7 +43,6 @@ pub(crate) enum TapPosition {
     Hidden,
     /// Explicit unsteered residual immediately before `gaudium_steer` (when distinct from
     /// `Hidden`).
-    #[cfg(test)]
     PreSteer,
 }
 
@@ -59,7 +58,7 @@ impl TapKey {
         Self { unit, pos: TapPosition::Hidden }
     }
 
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) const fn pre_steer(unit: u64) -> Self {
         Self { unit, pos: TapPosition::PreSteer }
     }
@@ -154,6 +153,20 @@ impl HostRows<ResidentBuffer> {
         stride: u64,
         requested: &[TapKey],
     ) -> Result<Self, String> {
+        Self::bind_union(source, lanes, row_bytes, stride, requested, &[])
+    }
+
+    /// Binds the deduplicated union of `required` keys (which MUST resolve on every step width,
+    /// parity, and shared shape) and `optional` keys (kept when `source` exposes them, bound as
+    /// `None` when not retained in this layout) against `source`.
+    pub(crate) fn bind_union(
+        source: &dyn TapSource,
+        lanes: usize,
+        row_bytes: u64,
+        stride: u64,
+        required: &[TapKey],
+        optional: &[TapKey],
+    ) -> Result<Self, String> {
         if lanes == 0 {
             return Err("host rows: lane count must be non-zero".into());
         }
@@ -161,12 +174,23 @@ impl HostRows<ResidentBuffer> {
             return Err("host rows: invalid stride of a hidden row".into());
         }
         let mut keys = Vec::new();
-        for &key in requested {
+        let mut is_req = Vec::new();
+        for &key in required {
             if key.pos != TapPosition::Hidden {
                 return Err("host rows: TapSource::hidden binds TapPosition::Hidden keys only".into());
             }
             if !keys.contains(&key) {
                 keys.push(key);
+                is_req.push(true);
+            }
+        }
+        for &key in optional {
+            if key.pos != TapPosition::Hidden {
+                return Err("host rows: TapSource::hidden binds TapPosition::Hidden keys only".into());
+            }
+            if !keys.contains(&key) {
+                keys.push(key);
+                is_req.push(false);
             }
         }
         let mut own = BTreeMap::new();
@@ -175,9 +199,11 @@ impl HostRows<ResidentBuffer> {
                 for &odd in source.parities() {
                     let views: Vec<Option<View>> = keys
                         .iter()
-                        .map(|key| {
-                            let view = source.hidden(key.unit, lane, width, odd)?;
-                            Ok(Some(view))
+                        .zip(&is_req)
+                        .map(|(key, &req)| match source.hidden(key.unit, lane, width, odd) {
+                            Ok(view) => Ok(Some(view)),
+                            Err(e) if req => Err(e),
+                            Err(_) => Ok(None),
                         })
                         .collect::<Result<Vec<_>, String>>()?;
                     own.insert((lane, width, odd), views);
@@ -190,15 +216,50 @@ impl HostRows<ResidentBuffer> {
             for shape in source.sets(lane_u32) {
                 let views: Vec<Option<View>> = keys
                     .iter()
-                    .map(|key| {
-                        let view = source.hidden_of_set(key.unit, shape)?;
-                        Ok(Some(view))
+                    .zip(&is_req)
+                    .map(|(key, &req)| match source.hidden_of_set(key.unit, shape) {
+                        Ok(view) => Ok(Some(view)),
+                        Err(e) if req => Err(e),
+                        Err(_) => Ok(None),
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 shared.insert(shape, views);
             }
         }
         Self::bind_with_views(lanes, row_bytes, stride, keys, own, shared)
+    }
+
+    /// Binds one shared [`HostRows`] for whichever of `capture` and `steer` are active on this
+    /// load. Returns `Ok(None)` when neither consumer is configured (zero host/device cost).
+    ///
+    /// Capture units and the steering trigger layer are required; non-trigger layers of the
+    /// steering patch are optional (retained when the family keeps them, `None` -> JSON `null`
+    /// otherwise).
+    pub(crate) fn bind_for_consumers(
+        source: &dyn TapSource,
+        lanes: usize,
+        row_bytes: u64,
+        stride: u64,
+        capture: Option<&super::decode_capture::Plan>,
+        steer: Option<&crate::engine::direct_steer::SteerPlan>,
+    ) -> Result<Option<Self>, String> {
+        if capture.is_none() && steer.is_none() {
+            return Ok(None);
+        }
+        let mut required = Vec::new();
+        let mut optional = Vec::new();
+        if let Some(plan) = capture {
+            required.extend(plan.units().map(|u| TapKey::hidden(u as u64)));
+        }
+        if let Some(st) = steer {
+            required.push(TapKey::hidden(st.layer as u64));
+            for l in &st.steering.patch.layers {
+                if l.layer as usize != st.layer {
+                    optional.push(TapKey::hidden(l.layer));
+                }
+            }
+        }
+        Self::bind_union(source, lanes, row_bytes, stride, &required, &optional).map(Some)
     }
 }
 
@@ -285,6 +346,7 @@ impl<B: BufferSpan> HostRows<B> {
                 let views = self
                     .own
                     .get(&(lane, width, odd))
+                    .or_else(|| self.own.get(&(lane, width, false)))
                     .ok_or("host rows: unbound decode width or parity")?;
                 (views[key_idx], 0u64)
             }

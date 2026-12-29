@@ -388,13 +388,74 @@ pub(crate) fn manual_dose(ctl: &Control) -> std::result::Result<f32, String> {
     }
 }
 
+/// Wire encoding of a request's steering mode (including resumed `Mode::Auto` armed state).
+pub(crate) const WIRE_MODE_OFF: u8 = 0;
+pub(crate) const WIRE_MODE_MANUAL: u8 = 1;
+pub(crate) const WIRE_MODE_AUTO_UNARMED: u8 = 2;
+pub(crate) const WIRE_MODE_AUTO_ARMED: u8 = 3;
+
+/// Maps a resolved steering [`crate::steer::Control`] (and any Run-1 `Mode::Auto` armed verdict)
+/// to its single-byte wire mode code.
+pub(crate) fn wire_mode_of(ctl: &crate::steer::Control, prior_verdict: Option<bool>) -> u8 {
+    if !ctl.enabled {
+        return WIRE_MODE_OFF;
+    }
+    match ctl.mode {
+        Mode::Manual => WIRE_MODE_MANUAL,
+        Mode::Auto => {
+            if prior_verdict.unwrap_or(false) {
+                WIRE_MODE_AUTO_ARMED
+            } else {
+                WIRE_MODE_AUTO_UNARMED
+            }
+        }
+    }
+}
+
+/// Maps the live server control (and any prior `Mode::Auto` verdict) to its wire mode code.
+pub(crate) fn wire_mode_live(st: &Steering, armed: Option<bool>) -> u8 {
+    wire_mode_of(&st.control(), armed)
+}
+
+/// Validates a wire steering mode byte decoded from a Direct worker link.
+pub(crate) fn decode_wire_mode(raw: u8) -> std::io::Result<u8> {
+    if raw <= WIRE_MODE_AUTO_ARMED {
+        Ok(raw)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid steer mode tag {raw}"),
+        ))
+    }
+}
+
+/// Packs `(dose, wire_mode, live_override)` into one atomic `u64` shared between worker link
+/// threads and 1-lane Direct decode loops.
+// TODO(rusty-bends-overhaul): bits 0..32 hold `dose.to_bits()`, bit 32 holds `live_override`,
+// and bits 33..35 hold `wire_mode` in `0..=3`.
+pub(crate) fn pack_dose_cell(dose: f32, wire_mode: u8, live_override: bool) -> u64 {
+    u64::from(dose.to_bits())
+        | (u64::from(live_override) << 32)
+        | (u64::from(wire_mode & 0x3) << 33)
+}
+
+/// Unpacks `(dose, wire_mode, live_override)` from a word written by [`pack_dose_cell`].
+pub(crate) fn unpack_dose_cell(word: u64) -> (f32, u8, bool) {
+    let dose = f32::from_bits(word as u32);
+    let live_override = ((word >> 32) & 1) != 0;
+    let wire_mode = ((word >> 33) & 0x3) as u8;
+    (dose, wire_mode, live_override)
+}
+
 /// Starting steering plan returned by [`resolve_start`], carrying both the initial mode
-/// (`Fixed` or `Auto`) and any prior prompt verdict from an earlier run of the same reply so
-/// callers preserve that verdict across mid-reply live-control toggles (`Auto -> Off -> Auto`).
+/// (`Fixed` or `Auto`), any prior prompt verdict from an earlier run of the same reply so
+/// callers preserve that verdict across mid-reply live-control toggles (`Auto -> Off -> Auto`),
+/// and the single-byte wire mode code for worker readouts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ResolvedStart {
     pub(crate) start: SteerStart,
     pub(crate) prior_verdict: Option<bool>,
+    pub(crate) mode: u8,
 }
 
 /// Resolves a request's starting steering plan (`Fixed` or `Auto`) from live control, optional
@@ -428,19 +489,22 @@ fn resolve_plan(st: &Steering, req: Option<&steer::Request>, prompt: &[i32]) -> 
         None => st.control(),
     };
     let prior_verdict = req.and_then(|r| r.begin_run());
+    let mode = wire_mode_of(&ctl, prior_verdict);
     if !ctl.enabled {
-        return Ok(ResolvedStart { start: SteerStart::Fixed(0.0), prior_verdict });
+        return Ok(ResolvedStart { start: SteerStart::Fixed(0.0), prior_verdict, mode });
     }
     match ctl.mode {
         Mode::Manual => Ok(ResolvedStart {
             start: SteerStart::Fixed(steer::dose_real(steer::dose_fixed(ctl.alpha))),
             prior_verdict,
+            mode,
         }),
         Mode::Auto => {
             if let Some(armed) = prior_verdict {
                 return Ok(ResolvedStart {
                     start: SteerStart::Fixed(steer::verdict_dose(&st.patch.rule, armed)),
                     prior_verdict: Some(armed),
+                    mode,
                 });
             }
             let reading = st.patch.reading_of(prompt);
@@ -448,6 +512,7 @@ fn resolve_plan(st: &Steering, req: Option<&steer::Request>, prompt: &[i32]) -> 
             Ok(ResolvedStart {
                 start: SteerStart::Auto { reading, verdict_row },
                 prior_verdict: None,
+                mode,
             })
         }
     }
@@ -780,29 +845,6 @@ pub(crate) fn record_prompt_verdict(
         )));
     }
 }
-
-/// Records [`NO_READOUT_REASON`] on an untapped Direct load when a streamed request asked for
-/// `gaudium_insight`, unless the request runs a `Mode::Auto` prompt-boundary probe or resumes a
-/// reply that already recorded a `Mode::Auto` prompt verdict on Run 1 (so a resumed run never
-/// appends a contradictory `unavailable` banner after the prompt frame).
-pub(crate) fn note_untapped_insight(
-    tap: Option<&crate::nic::insight::InsightTap>,
-    resolved: Option<ResolvedStart>,
-) {
-    if let Some(t) = tap {
-        let has_prompt_frame = resolved.is_some_and(|r| {
-            matches!(r.start, SteerStart::Auto { .. }) || r.prior_verdict.is_some()
-        });
-        if !has_prompt_frame {
-            t.no_readout(NO_READOUT_REASON);
-        }
-    }
-}
-
-/// Unavailable reason sent to `InsightTap::no_readout` when a streamed request asks for
-/// `gaudium_insight=true` on a steered Direct engine loaded without NIC readouts.
-pub(crate) const NO_READOUT_REASON: &str =
-    "steering readouts are not collected on Direct engines without NIC taps (steering is still applied)";
 
 /// Number of residual units a steering patch may target on `model`:
 /// Inkling 2 targets applications of its looped trunk (`0..n_apps`), while all other families
@@ -1621,6 +1663,370 @@ pub(crate) fn reference_bf16_row(x: &[u16], r: &[f32], dose: f32) -> Vec<u16> {
     out
 }
 
+#[derive(Clone, Default)]
+struct ReadoutLane {
+    next: Option<(u8, f32)>,
+    tap: Option<crate::nic::insight::InsightTap>,
+    insight: bool,
+    active: bool,
+    base: u64,
+    step: u64,
+    emitted: u64,
+    mode: u32,
+    model: crate::nic::twin::SteerLane,
+}
+
+fn apply_wire_mode(
+    mode_slot: &mut u32,
+    model: &mut crate::nic::twin::SteerLane,
+    rule: &crate::nic::twin::SteerRule,
+    wire_mode: u8,
+    dose: f32,
+    begin: bool,
+) {
+    use crate::nic::layout as fw;
+    match wire_mode {
+        WIRE_MODE_MANUAL => {
+            *mode_slot = fw::SM_MANUAL;
+            model.ctl(rule, fw::SM_MANUAL, steer::dose_fixed(f64::from(dose)), begin);
+        }
+        WIRE_MODE_AUTO_UNARMED => {
+            *mode_slot = fw::SM_AUTO;
+            model.ctl(rule, fw::SM_AUTO, 0, begin);
+        }
+        WIRE_MODE_AUTO_ARMED => {
+            *mode_slot = fw::SM_AUTO;
+            model.ctl(rule, fw::SM_AUTO, 0, begin);
+            model.armed = true;
+            model.left = rule.hold;
+            model.alpha = rule.alpha;
+        }
+        _ => {
+            *mode_slot = fw::SM_OFF;
+            model.ctl(rule, fw::SM_OFF, 0, begin);
+        }
+    }
+}
+
+/// Shared per-token host steering readout consumer for Direct engines.
+///
+/// Sits beside `decode_capture::Capture` in a worker's step context, reading committed BF16 rows
+/// through a shared [`crate::engine::insight::direct::host_rows::HostRows`] reader and scoring
+/// them with the exact fixed-point twin arithmetic (`nic::twin::steer_cells` +
+/// `nic::steer::replay`). Layers whose rows are not retained in the layout stay `None` (JSON
+/// `null`) in [`crate::nic::insight::SteerFrame`], never `0.0`.
+///
+/// Requests without `gaudium_insight` perform zero downloads, zero frame allocations, and emit
+/// zero wire frames.
+pub(crate) struct SteerReadout {
+    steering: Arc<Steering>,
+    rule: crate::nic::twin::SteerRule,
+    layer_keys: Vec<crate::engine::insight::direct::host_rows::TapKey>,
+    trigger_idx: usize,
+    lanes: Vec<ReadoutLane>,
+}
+
+impl SteerReadout {
+    pub(crate) fn new(plan: &SteerPlan, lanes: usize) -> Self {
+        use crate::engine::insight::direct::host_rows::TapKey;
+        let patch = &plan.steering.patch;
+        let layer_keys = patch.layers.iter().map(|l| TapKey::hidden(l.layer)).collect();
+        Self {
+            steering: Arc::clone(&plan.steering),
+            rule: patch.rule_fixed(),
+            layer_keys,
+            trigger_idx: patch.trigger,
+            lanes: vec![ReadoutLane::default(); lanes.max(1)],
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_keys(
+        plan: &SteerPlan,
+        lanes: usize,
+        layer_keys: Vec<crate::engine::insight::direct::host_rows::TapKey>,
+    ) -> Self {
+        let mut s = Self::new(plan, lanes);
+        s.layer_keys = layer_keys;
+        s
+    }
+
+    /// Queues the steering mode and initial dose for the next request admitted on `lane`
+    /// (consumed on [`Self::told`] `LaneEvent::Begins`).
+    pub(crate) fn set_next(&mut self, lane: usize, wire_mode: u8, dose: f32) {
+        if let Some(l) = self.lanes.get_mut(lane) {
+            l.next = Some((wire_mode, dose));
+        }
+    }
+
+    /// Begins a request on `lane` directly (used by 1-lane engines).
+    pub(crate) fn begin(
+        &mut self,
+        lane: usize,
+        tap: Option<crate::nic::insight::InsightTap>,
+        wire_mode: u8,
+        dose: f32,
+    ) {
+        let Some(l) = self.lanes.get_mut(lane) else {
+            return;
+        };
+        l.next = None;
+        l.active = true;
+        l.base = tap.as_ref().map_or(0, crate::nic::insight::InsightTap::base);
+        l.insight = tap.is_some();
+        l.tap = tap;
+        l.step = 0;
+        l.emitted = 0;
+        apply_wire_mode(&mut l.mode, &mut l.model, &self.rule, wire_mode, dose, true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_headless(
+        &mut self,
+        lane: usize,
+        insight: bool,
+        base: u64,
+        wire_mode: u8,
+        dose: f32,
+    ) {
+        let Some(l) = self.lanes.get_mut(lane) else {
+            return;
+        };
+        l.next = None;
+        l.active = true;
+        l.base = base;
+        l.insight = insight;
+        l.tap = None;
+        l.step = 0;
+        l.emitted = 0;
+        apply_wire_mode(&mut l.mode, &mut l.model, &self.rule, wire_mode, dose, true);
+    }
+
+    /// Advances `lane`'s twin rule state with the `Mode::Auto` prompt-boundary verdict so step 0
+    /// begins with the exact `armed`, `alpha`, `fired_all`, and `rows_all` state reported by the
+    /// prompt frame.
+    pub(crate) fn note_prompt_verdict(&mut self, lane: usize, verdict: &AutoVerdict) {
+        let Some(l) = self.lanes.get_mut(lane) else {
+            return;
+        };
+        if !l.active {
+            return;
+        }
+        let rule = match verdict.reading {
+            Some(i) if i < self.steering.patch.prompt.len() => {
+                self.rule.with_threshold(self.steering.patch.reads_fixed()[i])
+            }
+            _ => self.rule,
+        };
+        let _ = crate::nic::steer::replay(&mut l.model, &rule, &[verdict.raw_dot]);
+    }
+
+    /// Applies a mid-request live mode/dose change on `lane` without clearing `step`, `emitted`,
+    /// or accumulated `fired_all`/`rows_all`.
+    pub(crate) fn note_live(&mut self, lane: usize, wire_mode: u8, dose: f32) {
+        let Some(l) = self.lanes.get_mut(lane) else {
+            return;
+        };
+        if !l.active {
+            return;
+        }
+        apply_wire_mode(&mut l.mode, &mut l.model, &self.rule, wire_mode, dose, false);
+    }
+
+    /// Ends the active request on `lane` (normal completion, cancel, or refusal).
+    pub(crate) fn end(&mut self, lane: usize) {
+        let Some(l) = self.lanes.get_mut(lane) else {
+            return;
+        };
+        l.next = None;
+        l.tap = None;
+        l.insight = false;
+        l.active = false;
+        l.base = 0;
+        l.step = 0;
+        l.emitted = 0;
+        apply_wire_mode(&mut l.mode, &mut l.model, &self.rule, WIRE_MODE_OFF, 0.0, true);
+    }
+
+    /// Resets every lane's readout state (called on session clear / teardown).
+    pub(crate) fn clear_all(&mut self) {
+        for lane in 0..self.lanes.len() {
+            self.end(lane);
+        }
+    }
+
+    /// Whether `lane` currently has an active request that asked for `gaudium_insight`.
+    #[allow(dead_code)]
+    pub(crate) fn wants_readout(&self, lane: usize) -> bool {
+        self.lanes.get(lane).is_some_and(|l| l.active && l.insight)
+    }
+
+    /// Downloads (through shared `rows`) and scores `committed` rows for `lane`, returning the
+    /// resulting [`crate::nic::insight::SteerFrame`] when `lane` asked for `gaudium_insight`, or
+    /// `Ok(None)` with zero downloads/allocations when it did not.
+    // TODO(rusty-bends-overhaul): reads only `committed` leading rows (`0..committed`); never
+    // reads rejected drafts; leaves unretained non-trigger layers as `None` (JSON `null`);
+    // matches `nic::twin::steer_cells` + `nic::steer::replay` bit-for-bit.
+    pub(crate) fn step_lane_with<B, F>(
+        &mut self,
+        rows: &mut crate::engine::insight::direct::host_rows::HostRows<B>,
+        of: crate::engine::insight::direct::lanes::StepPlanes,
+        lane: usize,
+        committed: usize,
+        applied_dose: f32,
+        download: &mut F,
+    ) -> std::result::Result<Option<crate::nic::insight::SteerFrame>, String>
+    where
+        B: crate::engine::insight::direct::host_rows::BufferSpan,
+        F: FnMut(B, u64, u64) -> std::result::Result<Vec<u8>, String>,
+    {
+        let Some(l) = self.lanes.get_mut(lane) else {
+            return Err(format!("steering readout lane {lane} out of range ({})", self.lanes.len()));
+        };
+        if !l.active || !l.insight || committed == 0 {
+            return Ok(None);
+        }
+        let patch = &self.steering.patch;
+        let hidden = patch.hidden as usize;
+        let need = hidden * 2;
+        let n_layers = patch.layers.len();
+        let mut dot = vec![vec![None; n_layers]; committed];
+        let mut norm = vec![vec![None; n_layers]; committed];
+        let mut trigger_dots: Option<Vec<i32>> = None;
+        let mut saturated = 0u32;
+        for (idx, &key) in self.layer_keys.iter().enumerate() {
+            let Some(bytes) = rows.read_key_with(of, lane, committed, key, &mut *download)? else {
+                if idx == self.trigger_idx {
+                    return Err(format!(
+                        "steering readout trigger layer {} is not retained in HostRows",
+                        key.unit
+                    ));
+                }
+                continue;
+            };
+            if bytes.len() != committed * need {
+                return Err(format!(
+                    "steering readout byte length {} != {} * {need}",
+                    bytes.len(),
+                    committed
+                ));
+            }
+            let slices: Vec<&[u8]> = (0..committed)
+                .map(|r| &bytes[r * need..(r + 1) * need])
+                .collect();
+            let (cells, sat) = crate::nic::twin::steer_cells(
+                &[slices],
+                &patch.layers[idx].dir.weights,
+                hidden,
+                patch.x_base as i32,
+            );
+            saturated = saturated.saturating_add(sat);
+            for (r, row_cells) in cells.iter().enumerate() {
+                dot[r][idx] = Some(patch.reading(idx, row_cells[0].dot));
+                norm[r][idx] = Some(patch.norm(row_cells[0].norm));
+            }
+            if idx == self.trigger_idx {
+                trigger_dots = Some(cells.iter().map(|rc| rc[0].dot).collect());
+            }
+        }
+        let trigger_dots = trigger_dots.ok_or("steering readout trigger layer was not read")?;
+        let alpha_in = l.model.alpha;
+        let (doses, fired) = crate::nic::steer::replay(&mut l.model, &self.rule, &trigger_dots);
+        let step = l.step;
+        let base = l.base;
+        let gen_from = l.base + l.emitted;
+        l.step += 1;
+        l.emitted += committed as u64;
+        Ok(Some(crate::nic::insight::SteerFrame {
+            step,
+            base,
+            gen_from,
+            dot,
+            norm,
+            alpha_in: steer::dose_real(alpha_in),
+            alpha: doses.iter().map(|&d| steer::dose_real(d)).collect(),
+            armed: l.model.armed,
+            fired,
+            fired_all: l.model.fired,
+            rows_all: l.model.rows,
+            mode: crate::nic::steer::mode_word(l.mode),
+            saturated,
+            core_us: 0.0,
+            applied: Some(applied_dose),
+            prompt: false,
+            reading: None,
+        }))
+    }
+
+    /// Runs [`Self::step_lane_with`] against a live `DagSession` and pushes the resulting
+    /// [`crate::nic::insight::SteerFrame`] directly into `lane`'s [`crate::nic::insight::InsightTap`].
+    pub(crate) fn step_lane(
+        &mut self,
+        session: &mut DagSession,
+        rows: &mut crate::engine::insight::direct::host_rows::HostRows,
+        of: crate::engine::insight::direct::lanes::StepPlanes,
+        lane: usize,
+        committed: usize,
+        applied_dose: f32,
+    ) -> std::result::Result<(), String> {
+        let mut dl = |buf, off, len| session.download_range(buf, off, len).map_err(|e| e.to_string());
+        if let Some(frame) = self.step_lane_with(rows, of, lane, committed, applied_dose, &mut dl)? {
+            if let Some(tap) = self.lanes[lane].tap.as_ref() {
+                tap.push(crate::nic::insight::Item::Steer(frame));
+            }
+        }
+        Ok(())
+    }
+
+    /// Handles [`crate::engine::insight::direct::lanes::LaneEvent`] for multi-lane Direct engines,
+    /// isolating per-lane insight streams and reading committed rows only for lanes whose active
+    /// request asked for `gaudium_insight`.
+    pub(crate) fn told(
+        &mut self,
+        session: &mut DagSession,
+        rows: &mut crate::engine::insight::direct::host_rows::HostRows,
+        event: crate::engine::insight::direct::lanes::LaneEvent<'_>,
+        of: crate::engine::insight::direct::lanes::StepPlanes,
+        active_doses: &[f32],
+    ) {
+        use crate::engine::insight::direct::lanes::LaneEvent;
+        match event {
+            LaneEvent::Begins { lane, tap, .. } => {
+                let (wire_mode, dose) = self
+                    .lanes
+                    .get_mut(lane)
+                    .and_then(|l| l.next.take())
+                    .unwrap_or((WIRE_MODE_OFF, 0.0));
+                self.begin(lane, tap.cloned(), wire_mode, dose);
+            }
+            LaneEvent::Wrote(stepped) => {
+                let any = stepped
+                    .iter()
+                    .any(|s| s.reply && s.rows > 0 && self.wants_readout(s.lane));
+                if !any {
+                    return;
+                }
+                rows.begin_step();
+                for s in stepped {
+                    if !s.reply || s.rows == 0 || !self.wants_readout(s.lane) {
+                        continue;
+                    }
+                    let applied = active_doses.get(s.lane).copied().unwrap_or(0.0);
+                    if let Err(e) = self.step_lane(session, rows, of, s.lane, s.rows, applied) {
+                        if let Some(tap) = self.lanes[s.lane].tap.as_ref() {
+                            tap.no_readout(&e);
+                        }
+                    }
+                }
+            }
+            LaneEvent::Ends { lane } => {
+                self.end(lane);
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -2035,12 +2441,12 @@ pub(crate) mod tests {
         let prompt = vec![1, 2, 10, 20, 30];
         assert_eq!(
             resolve_start(&st, Some(&req), &prompt).unwrap(),
-            ResolvedStart { start: SteerStart::Auto { reading: Some(0), verdict_row: 2 }, prior_verdict: None }
+            ResolvedStart { start: SteerStart::Auto { reading: Some(0), verdict_row: 2 }, prior_verdict: None, mode: WIRE_MODE_AUTO_UNARMED }
         );
         req.set_verdict(true);
         // Resumed run (thinking-budget cut) reuses the first run's verdict without re-probing!
         let r2 = resolve_start(&st, Some(&req), &[1, 2, 10, 20, 30, 99, 100]).unwrap();
-        assert_eq!(r2, ResolvedStart { start: SteerStart::Fixed(2.5), prior_verdict: Some(true) });
+        assert_eq!(r2, ResolvedStart { start: SteerStart::Fixed(2.5), prior_verdict: Some(true), mode: WIRE_MODE_AUTO_ARMED });
         // Live dose under Mode::Auto reflects the verdict (and 0.0 if none taken).
         assert_eq!(resolve_live_dose(&st, r2.prior_verdict), 2.5);
         assert_eq!(resolve_live_dose(&st, Some(false)), 0.0);
@@ -2058,12 +2464,12 @@ pub(crate) mod tests {
         let unpinned = steer::Request::new(None);
         assert_eq!(
             resolve_start(&st, Some(&unpinned), &prompt).unwrap(),
-            ResolvedStart { start: SteerStart::Fixed(0.0), prior_verdict: None }
+            ResolvedStart { start: SteerStart::Fixed(0.0), prior_verdict: None, mode: WIRE_MODE_OFF }
         );
         st.set(&Ask { enabled: Some(true), mode: Some(Mode::Auto), alpha: None }).unwrap();
         assert_eq!(
             resolve_start(&st, Some(&unpinned), &[1, 2, 10, 20, 30, 99, 100]).unwrap(),
-            ResolvedStart { start: SteerStart::Fixed(0.0), prior_verdict: Some(false) }
+            ResolvedStart { start: SteerStart::Fixed(0.0), prior_verdict: Some(false), mode: WIRE_MODE_AUTO_UNARMED }
         );
     }
 
@@ -2210,25 +2616,398 @@ pub(crate) mod tests {
         assert_eq!(req_no_tap.begin_run(), None);
         record_prompt_verdict(&st, Some(&req_no_tap), None, v_prompt);
         assert_eq!(req_no_tap.begin_run(), Some(true));
+    }
 
-        // note_untapped_insight suppresses NO_READOUT_REASON for Mode::Auto probes and resumed Auto runs.
-        let t_auto = crate::nic::insight::InsightTap::new();
-        note_untapped_insight(
-            Some(&t_auto),
-            Some(ResolvedStart { start: SteerStart::Auto { reading: None, verdict_row: 3 }, prior_verdict: None }),
+    fn bf16_row_bytes(hidden: usize, stride_bytes: usize, vals: &[(usize, f32)]) -> Vec<u8> {
+        let mut row = vec![0u8; stride_bytes];
+        for &(ch, v) in vals {
+            assert!(ch < hidden);
+            let bits = f32_to_bf16_rne(v).to_le_bytes();
+            row[ch * 2..ch * 2 + 2].copy_from_slice(&bits);
+        }
+        row
+    }
+
+    fn multi_layer_plan(hidden: u64, layers: &[u64], trigger: usize) -> SteerPlan {
+        let make_dir = |ch: usize, thr: f64| {
+            let mut dir = vec![0.0f32; hidden as usize];
+            dir[ch] = 1.0;
+            let (weights, w_unit, quant_cos) = steer::quantise(&dir);
+            Direction {
+                direction: dir,
+                weights,
+                w_unit,
+                quant_cos,
+                threshold: thr,
+                mean_base: 0.0,
+                std_base: 1.0,
+                mean_target: 1.0,
+            }
+        };
+        let patch = SteerPatch {
+            name: "multi-layer-readout".into(),
+            title: "Multi-layer Readout".into(),
+            what: "unit test".into(),
+            base_label: "base".into(),
+            target_label: "target".into(),
+            model: "test".into(),
+            hidden,
+            x_base: 127,
+            layers: layers
+                .iter()
+                .enumerate()
+                .map(|(i, &l)| Layer { layer: l, dir: make_dir(i, 0.5) })
+                .collect(),
+            trigger,
+            prompt: vec![],
+            rule: RuleSpec { alpha: 1.5, release: 0.2, ramp: 0.0, hold: Some(1) },
+            alpha_min: -2.0,
+            alpha_max: 2.0,
+        };
+        let steering = Arc::new(Steering::new(patch));
+        let digest = patch_digest(&steering);
+        SteerPlan {
+            steering,
+            layer: layers[trigger] as usize,
+            hidden,
+            padded_hidden: hidden,
+            lanes: 2,
+            max_rows: 8,
+            digest,
+        }
+    }
+
+    #[test]
+    fn steer_readout_matches_cpu_twin_and_marks_unread_layers_null() {
+        use crate::engine::insight::direct::{
+            host_rows::{HostRows, TapKey},
+            lanes::StepPlanes,
+        };
+        use std::collections::BTreeMap;
+
+        let hidden = 128usize;
+        let row_bytes = (hidden * 2) as u64;
+        let stride = 384u64; // padded stride > row_bytes (like Gemma 4)
+        let plan = multi_layer_plan(hidden as u64, &[4, 10, 18], 1); // trigger = layer 10
+        let patch = &plan.steering.patch;
+
+        let hbm = Arena::hbm(0x1001_6000_0000_0000, 1 << 20).unwrap().backing();
+        let l10_span = hbm.subspan(0x1000, stride * 4).unwrap();
+        let l18_span = hbm.subspan(0x4000, stride * 4).unwrap();
+        let keys = vec![TapKey::hidden(4), TapKey::hidden(10), TapKey::hidden(18)];
+        let mut own = BTreeMap::new();
+        // Layer 4 is NOT retained (`None`), layer 10 (trigger) & layer 18 ARE retained.
+        own.insert((0usize, 4u32, false), vec![None, Some((hbm, l10_span)), Some((hbm, l18_span))]);
+        let mut host_rows = HostRows::bind_with_views(1, row_bytes, stride, keys, own, BTreeMap::new()).unwrap();
+
+        // Backing device memory: 2 committed rows (row 0 triggers rule, row 1 is below release).
+        // Layer 18 has exact 0.0 along its direction (ch 2) and non-zero orthogonal component (ch 10),
+        // proving Some(0.0) stays distinct from layer 4's None (unread).
+        let mut dev = vec![0u8; 0x8000];
+        let l10_r0 = bf16_row_bytes(hidden, stride as usize, &[(1, 1.25), (5, 0.5)]);
+        let l10_r1 = bf16_row_bytes(hidden, stride as usize, &[(1, -0.5), (5, 0.25)]);
+        let l18_r0 = bf16_row_bytes(hidden, stride as usize, &[(2, 0.0), (10, 1.0)]);
+        let l18_r1 = bf16_row_bytes(hidden, stride as usize, &[(2, 0.0), (10, 2.0)]);
+        dev[0x1000..0x1000 + stride as usize].copy_from_slice(&l10_r0);
+        dev[0x1000 + stride as usize..0x1000 + 2 * stride as usize].copy_from_slice(&l10_r1);
+        dev[0x4000..0x4000 + stride as usize].copy_from_slice(&l18_r0);
+        dev[0x4000 + stride as usize..0x4000 + 2 * stride as usize].copy_from_slice(&l18_r1);
+
+        let mut ro = SteerReadout::new(&plan, 1);
+        ro.begin_headless(0, true, 0, WIRE_MODE_AUTO_UNARMED, 0.0);
+        host_rows.begin_step();
+        let mut dl = |_buf: Span, off: u64, len: u64| -> std::result::Result<Vec<u8>, String> {
+            Ok(dev[off as usize..(off + len) as usize].to_vec())
+        };
+        let frame = ro
+            .step_lane_with(&mut host_rows, StepPlanes::Own { width: 4, odd: false }, 0, 2, 0.0, &mut dl)
+            .unwrap()
+            .expect("insight lane must emit SteerFrame");
+
+        // Independent CPU twin recomputation directly from the unpadded BF16 rows.
+        let need = hidden * 2;
+        let (c10, sat10) = crate::nic::twin::steer_cells(
+            &[vec![&l10_r0[..need], &l10_r1[..need]]],
+            &patch.layers[1].dir.weights,
+            hidden,
+            patch.x_base as i32,
         );
-        assert!(t_auto.take_no_readout().is_none());
-        let t_resumed = crate::nic::insight::InsightTap::new();
-        note_untapped_insight(
-            Some(&t_resumed),
-            Some(ResolvedStart { start: SteerStart::Fixed(1.25), prior_verdict: Some(true) }),
+        let (c18, sat18) = crate::nic::twin::steer_cells(
+            &[vec![&l18_r0[..need], &l18_r1[..need]]],
+            &patch.layers[2].dir.weights,
+            hidden,
+            patch.x_base as i32,
         );
-        assert!(t_resumed.take_no_readout().is_none());
-        let t_fixed = crate::nic::insight::InsightTap::new();
-        note_untapped_insight(
-            Some(&t_fixed),
-            Some(ResolvedStart { start: SteerStart::Fixed(1.0), prior_verdict: None }),
+        let mut twin_lane = crate::nic::twin::SteerLane::default();
+        twin_lane.ctl(&patch.rule_fixed(), crate::nic::layout::SM_AUTO, 0, true);
+        let (twin_doses, twin_fired) = crate::nic::steer::replay(
+            &mut twin_lane,
+            &patch.rule_fixed(),
+            &[c10[0][0].dot, c10[1][0].dot],
         );
-        assert_eq!(t_fixed.take_no_readout().as_deref(), Some(NO_READOUT_REASON));
+
+        assert_eq!(frame.step, 0);
+        assert_eq!(frame.base, 0);
+        assert_eq!(frame.gen_from, 0);
+        assert_eq!(frame.mode, "auto");
+        assert_eq!(frame.applied, Some(0.0));
+        assert_eq!(frame.saturated, sat10 + sat18);
+        assert_eq!(frame.armed, twin_lane.armed);
+        assert_eq!(frame.fired, twin_fired);
+        assert_eq!(frame.fired_all, twin_lane.fired);
+        assert_eq!(frame.rows_all, twin_lane.rows);
+        assert_eq!(
+            frame.alpha,
+            twin_doses.iter().map(|&d| steer::dose_real(d)).collect::<Vec<_>>()
+        );
+        for r in 0..2 {
+            assert_eq!(frame.dot[r][0], None, "unretained layer 4 must be None");
+            assert_eq!(frame.norm[r][0], None, "unretained layer 4 must be None");
+            assert_eq!(frame.dot[r][1], Some(patch.reading(1, c10[r][0].dot)));
+            assert_eq!(frame.norm[r][1], Some(patch.norm(c10[r][0].norm)));
+            assert_eq!(frame.dot[r][2], Some(0.0), "real 0.0 reading must stay Some(0.0)");
+            assert_eq!(frame.norm[r][2], Some(patch.norm(c18[r][0].norm)));
+        }
+    }
+
+    #[test]
+    fn steer_readout_shares_download_with_capture_when_same_view_and_separates_distinct_views() {
+        use crate::engine::insight::direct::{
+            decode_capture::Capture,
+            host_rows::{HostRows, TapKey},
+            lanes::StepPlanes,
+            Step,
+        };
+        use std::cell::Cell;
+        use std::collections::BTreeMap;
+
+        let hidden = 128usize;
+        let row_bytes = (hidden * 2) as u64;
+        let plan = multi_layer_plan(hidden as u64, &[10], 0);
+        let hbm = Arena::hbm(0x1001_6000_1000_0000, 1 << 20).unwrap().backing();
+        let same_span = hbm.subspan(0x1000, row_bytes * 4).unwrap();
+        let pre_span = hbm.subspan(0x4000, row_bytes * 4).unwrap();
+
+        let mut dev = vec![0u8; 0x8000];
+        let r_same = bf16_row_bytes(hidden, row_bytes as usize, &[(0, 1.0)]);
+        let r_pre = bf16_row_bytes(hidden, row_bytes as usize, &[(0, -2.0)]);
+        dev[0x1000..0x1000 + row_bytes as usize].copy_from_slice(&r_same);
+        dev[0x4000..0x4000 + row_bytes as usize].copy_from_slice(&r_pre);
+
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Case A: Capture and SteerReadout both bind TapKey::hidden(10) -> exact same slice -> 1 download!
+        let mut own_same = BTreeMap::new();
+        own_same.insert((0usize, 4u32, false), vec![Some((hbm, same_span))]);
+        let mut hr_same = HostRows::bind_with_views(
+            1,
+            row_bytes,
+            row_bytes,
+            vec![TapKey::hidden(10)],
+            own_same,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let buf_shared = SharedBuf::default();
+        let buf_alone = SharedBuf::default();
+        let mut cap_shared = Capture::for_test_hidden(buf_shared.clone(), "L10_out", 10, hidden as u32).unwrap();
+        let mut cap_alone = Capture::for_test_hidden(buf_alone.clone(), "L10_out", 10, hidden as u32).unwrap();
+        cap_shared.begin(&[1]);
+        cap_alone.begin(&[1]);
+        let mut ro = SteerReadout::new(&plan, 1);
+        ro.begin_headless(0, true, 0, WIRE_MODE_MANUAL, 1.0);
+
+        let dl_count = Cell::new(0usize);
+        let mut dl = |_buf: Span, off: u64, len: u64| -> std::result::Result<Vec<u8>, String> {
+            dl_count.set(dl_count.get() + 1);
+            Ok(dev[off as usize..(off + len) as usize].to_vec())
+        };
+        hr_same.begin_step();
+        cap_shared
+            .step_on_rows(&mut hr_same, Step { lane: 0, pos: 5, width: 4, committed: 1, odd: false }, &[11], &[12], &[], &mut dl)
+            .unwrap();
+        let f_same = ro
+            .step_lane_with(&mut hr_same, StepPlanes::Own { width: 4, odd: false }, 0, 1, 1.0, &mut dl)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dl_count.get(), 1, "capture and steering on the same view must download once");
+        assert!(f_same.dot[0][0].unwrap() > 0.5);
+
+        // Verify capture output is byte-identical to capture-only.
+        let mut hr_alone = HostRows::bind_with_views(
+            1,
+            row_bytes,
+            row_bytes,
+            vec![TapKey::hidden(10)],
+            BTreeMap::from([((0usize, 4u32, false), vec![Some((hbm, same_span))])]),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        hr_alone.begin_step();
+        cap_alone
+            .step_on_rows(&mut hr_alone, Step { lane: 0, pos: 5, width: 4, committed: 1, odd: false }, &[11], &[12], &[], &mut dl)
+            .unwrap();
+        cap_shared.end();
+        cap_alone.end();
+        assert_eq!(*buf_shared.0.lock().unwrap(), *buf_alone.0.lock().unwrap());
+
+        // Case B: Distinct TapPosition::PreSteer vs TapPosition::Hidden views -> 2 separate downloads!
+        let mut own_split = BTreeMap::new();
+        own_split.insert((0usize, 4u32, false), vec![Some((hbm, same_span)), Some((hbm, pre_span))]);
+        let mut hr_split = HostRows::bind_with_views(
+            1,
+            row_bytes,
+            row_bytes,
+            vec![TapKey::hidden(10), TapKey::pre_steer(10)],
+            own_split,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let mut cap_split = Capture::for_test_hidden(SharedBuf::default(), "L10_out", 10, hidden as u32).unwrap();
+        cap_split.begin(&[1]);
+        let mut ro_pre = SteerReadout::with_keys(&plan, 1, vec![TapKey::pre_steer(10)]);
+        ro_pre.begin_headless(0, true, 0, WIRE_MODE_MANUAL, 1.0);
+        dl_count.set(0);
+        hr_split.begin_step();
+        cap_split
+            .step_on_rows(&mut hr_split, Step { lane: 0, pos: 5, width: 4, committed: 1, odd: false }, &[11], &[12], &[], &mut dl)
+            .unwrap();
+        let f_pre = ro_pre
+            .step_lane_with(&mut hr_split, StepPlanes::Own { width: 4, odd: false }, 0, 1, 1.0, &mut dl)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dl_count.get(), 2, "distinct pre-steer and capture views must download separately");
+        assert!(f_pre.dot[0][0].unwrap() < -1.0, "steering readout must read its pre-steer row");
+    }
+
+    #[test]
+    fn steer_readout_drafts_cancel_resumed_and_two_lane_isolation() {
+        use crate::engine::insight::direct::{
+            host_rows::{HostRows, TapKey},
+            lanes::StepPlanes,
+        };
+        use std::cell::{Cell, RefCell};
+        use std::collections::BTreeMap;
+
+        let hidden = 128usize;
+        let row_bytes = (hidden * 2) as u64;
+        let plan = multi_layer_plan(hidden as u64, &[10], 0);
+        let hbm = Arena::hbm(0x1001_6000_2000_0000, 1 << 20).unwrap().backing();
+        // Shared step: 2 lanes x 4 rows each = 8 rows total.
+        let shared_span = hbm.subspan(0x1000, row_bytes * 8).unwrap();
+        let mut shared = BTreeMap::new();
+        shared.insert((2u32, 4u32), vec![Some((hbm, shared_span))]);
+        let mut host_rows = HostRows::bind_with_views(
+            2,
+            row_bytes,
+            row_bytes,
+            vec![TapKey::hidden(10)],
+            BTreeMap::new(),
+            shared,
+        )
+        .unwrap();
+
+        let mut dev = vec![0u8; 0x8000];
+        // Lane 0 rows [0..3) are committed drafts; row 3 is a rejected draft poisoned with huge values!
+        for r in 0..3usize {
+            let row = bf16_row_bytes(hidden, row_bytes as usize, &[(0, 1.0 + r as f32 * 0.25)]);
+            let off = 0x1000 + r * row_bytes as usize;
+            dev[off..off + row_bytes as usize].copy_from_slice(&row);
+        }
+        let poisoned = bf16_row_bytes(hidden, row_bytes as usize, &[(0, 9999.0)]);
+        dev[0x1000 + 3 * row_bytes as usize..0x1000 + 4 * row_bytes as usize].copy_from_slice(&poisoned);
+        // Lane 1 rows [4..8): negative readings.
+        for r in 0..2usize {
+            let row = bf16_row_bytes(hidden, row_bytes as usize, &[(0, -1.5)]);
+            let off = 0x1000 + (4 + r) * row_bytes as usize;
+            dev[off..off + row_bytes as usize].copy_from_slice(&row);
+        }
+
+        let slices = RefCell::new(Vec::<(u64, u64)>::new());
+        let dl_count = Cell::new(0usize);
+        let mut dl = |_buf: Span, off: u64, len: u64| -> std::result::Result<Vec<u8>, String> {
+            dl_count.set(dl_count.get() + 1);
+            slices.borrow_mut().push((off, len));
+            Ok(dev[off as usize..(off + len) as usize].to_vec())
+        };
+
+        let mut ro = SteerReadout::new(&plan, 2);
+        // Lane 0: insight ON, Mode::Auto armed after prompt verdict. Lane 1: insight OFF.
+        let tap0 = crate::nic::insight::InsightTap::new();
+        ro.begin(0, Some(tap0.clone()), WIRE_MODE_AUTO_UNARMED, 0.0);
+        ro.note_prompt_verdict(
+            0,
+            &AutoVerdict {
+                armed: true,
+                reading: None,
+                dose: 1.5,
+                raw_dot: plan.steering.patch.rule_fixed().on + 10,
+                threshold: plan.steering.patch.rule_fixed().on,
+                trigger_dot: 1.0,
+                reading_dot: 1.0,
+                norm: 1.0,
+                saturated: 0,
+            },
+        );
+        ro.begin(1, None, WIRE_MODE_MANUAL, 0.5);
+
+        host_rows.begin_step();
+        let f0 = ro
+            .step_lane_with(&mut host_rows, StepPlanes::Shared(4), 0, 3, 1.5, &mut dl)
+            .unwrap()
+            .unwrap();
+        let f1 = ro
+            .step_lane_with(&mut host_rows, StepPlanes::Shared(4), 1, 2, 0.5, &mut dl)
+            .unwrap();
+        assert!(f1.is_none(), "lane without insight must emit no frame");
+        assert_eq!(dl_count.get(), 1, "lane without insight must perform zero downloads");
+        assert_eq!(*slices.borrow(), vec![(0x1000, 3 * row_bytes)], "must read ONLY committed rows [0..3), never rejected row 3");
+        assert_eq!(f0.dot.len(), 3);
+        assert_eq!(f0.gen_from, 0);
+        assert_eq!(f0.rows_all, 4, "1 prompt row + 3 decode rows");
+        assert_eq!(f0.mode, "auto");
+        assert!(f0.armed);
+        assert_eq!(f0.applied, Some(1.5));
+
+        // Cancel lane 0 and verify next request starts cleanly at step 0, gen_from 0.
+        ro.end(0);
+        ro.begin_headless(0, true, 0, WIRE_MODE_MANUAL, 0.75);
+        host_rows.begin_step();
+        let f_after_cancel = ro
+            .step_lane_with(&mut host_rows, StepPlanes::Shared(4), 0, 1, 0.75, &mut dl)
+            .unwrap()
+            .unwrap();
+        assert_eq!((f_after_cancel.step, f_after_cancel.gen_from, f_after_cancel.rows_all), (0, 0, 1));
+        assert_eq!(f_after_cancel.mode, "manual");
+        assert_eq!(f_after_cancel.applied, Some(0.75));
+
+        // Resumed run (base = 17) on lane 0 while lane 1 also has insight ON -> complete lane isolation!
+        let tap0_resumed = crate::nic::insight::InsightTap::new();
+        tap0_resumed.set_base(17);
+        let tap1 = crate::nic::insight::InsightTap::new();
+        ro.begin(0, Some(tap0_resumed), WIRE_MODE_AUTO_ARMED, 1.5);
+        ro.begin(1, Some(tap1), WIRE_MODE_MANUAL, 0.5);
+        host_rows.begin_step();
+        let fr0 = ro
+            .step_lane_with(&mut host_rows, StepPlanes::Shared(4), 0, 2, 1.5, &mut dl)
+            .unwrap()
+            .unwrap();
+        let fr1 = ro
+            .step_lane_with(&mut host_rows, StepPlanes::Shared(4), 1, 2, 0.5, &mut dl)
+            .unwrap()
+            .unwrap();
+        assert_eq!((fr0.base, fr0.gen_from, fr0.mode, fr0.armed, fr0.applied), (17, 17, "auto", true, Some(1.5)));
+        assert_eq!((fr1.base, fr1.gen_from, fr1.mode, fr1.armed, fr1.applied), (0, 0, "manual", false, Some(0.5)));
+        assert!(fr0.dot[0][0].unwrap() > 0.5 && fr1.dot[0][0].unwrap() < -1.0, "two lanes must read disjoint lane slices");
     }
 }

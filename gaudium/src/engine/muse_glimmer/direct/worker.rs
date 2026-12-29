@@ -67,16 +67,16 @@ impl direct_batch_worker::LaneServer for BatchLaneServer {
         self.check_healthy()
     }
 
-    fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Reply<()> {
-        self.set_steer_dose_next(lane, dose)
+    fn set_steer_dose_next(&mut self, lane: usize, dose: f32, mode: u8) -> Reply<()> {
+        self.set_steer_dose_next(lane, dose, mode)
     }
 
     fn set_steer_auto_next(&mut self, lane: usize, reading: Option<usize>, verdict_row: usize) -> Reply<()> {
         self.set_steer_auto_next(lane, reading, verdict_row)
     }
 
-    fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> Reply<()> {
-        self.set_steer_dose_live(lane, dose)
+    fn set_steer_dose_live(&mut self, lane: usize, dose: f32, mode: u8) -> Reply<()> {
+        self.set_steer_dose_live(lane, dose, mode)
     }
 
     fn idle(&mut self, stop: &mut dyn FnMut() -> bool) -> Reply<()> {
@@ -768,8 +768,10 @@ fn drive_with(
             if now != *ver {
                 *ver = now;
                 let dose = crate::engine::direct_steer::resolve_live_dose(st, *armed);
+                let mode = crate::engine::direct_steer::wire_mode_live(st, *armed);
                 link.tag(STEER_DOSE)?;
                 link.send_u32(dose.to_bits())?;
+                link.tag(mode)?;
                 link.flush()?;
             }
         }
@@ -952,23 +954,14 @@ impl Proxy {
             Some(st) => {
                 let ver = st.version();
                 let res = crate::engine::direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?;
-                Some((Arc::clone(st), ver, res.start, res.prior_verdict))
+                Some((Arc::clone(st), ver, res.start, res.mode, res.prior_verdict))
             }
             None if p.steer.is_some() => {
                 return Err("gaudium_steer: this Muse Glimmer Direct worker was started without --steer".into());
             }
             None => None,
         };
-        if !self.tapped {
-            crate::engine::direct_steer::note_untapped_insight(
-                p.insight.as_ref(),
-                steer_init.as_ref().map(|s| crate::engine::direct_steer::ResolvedStart {
-                    start: s.2,
-                    prior_verdict: s.3,
-                }),
-            );
-        }
-        let p_insight = p.insight.as_ref().filter(|_| self.tapped);
+        let p_insight = p.insight.as_ref().filter(|_| self.tapped || self.steer.is_some());
         let pace = p.dfusion.as_ref().map(Pace::of);
         let mode = self.mode;
         // TODO(rusty-bends-overhaul): the request drafts exactly when the child routes it to a verifier.
@@ -978,11 +971,12 @@ impl Proxy {
         let run = (|| -> io::Result<Ended> {
             link.tag(SET_IMAGES)?;
             link.send_images(&images)?;
-            if let Some((_, _, start, _)) = &steer_init {
+            if let Some((_, _, start, wire_mode, _)) = &steer_init {
                 match *start {
                     crate::engine::direct_steer::SteerStart::Fixed(dose) => {
                         link.tag(STEER_DOSE)?;
                         link.send_u32(dose.to_bits())?;
+                        link.tag(*wire_mode)?;
                     }
                     crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => {
                         link.tag(STEER_AUTO)?;
@@ -1011,7 +1005,7 @@ impl Proxy {
                         p.steer.as_ref().and_then(|r| r.ask.as_ref()),
                     )
                 })
-                .map(|(st, ver, _, prior_verdict)| (st.as_ref(), *ver, *prior_verdict));
+                .map(|(st, ver, _, _, prior_verdict)| (st.as_ref(), *ver, *prior_verdict));
             drive_with(
                 link,
                 p.dfusion.as_ref(),
@@ -1312,7 +1306,10 @@ fn serve(link: &mut Link) -> Reply<()> {
     if let Err(e) = ready {
         return Err(format!("Muse Glimmer Direct worker ready: {e}"));
     }
-    let mut next_steer = crate::engine::direct_steer::SteerStart::Fixed(0.0);
+    let mut next_steer = (
+        crate::engine::direct_steer::SteerStart::Fixed(0.0),
+        crate::engine::direct_steer::WIRE_MODE_OFF,
+    );
     loop {
         link.stay_awake(false);
         let code = match link.code() {
@@ -1323,13 +1320,21 @@ fn serve(link: &mut Link) -> Reply<()> {
             CLOSE => break,
             // A cancel that arrived after its request had already ended.
             CANCEL => continue,
-            STEER_DOSE => match link.recv_u32() {
-                Ok(bits) => next_steer = crate::engine::direct_steer::SteerStart::Fixed(f32::from_bits(bits)),
+            STEER_DOSE => match link.recv_u32().and_then(|bits| {
+                let mode = link.code().and_then(crate::engine::direct_steer::decode_wire_mode)?;
+                Ok((bits, mode))
+            }) {
+                Ok((bits, mode)) => {
+                    next_steer = (crate::engine::direct_steer::SteerStart::Fixed(f32::from_bits(bits)), mode);
+                }
                 Err(_) => break,
             },
             STEER_AUTO => match crate::engine::direct_steer::read_steer_auto(link, |l| l.recv_u64()) {
                 Ok((reading, verdict_row)) => {
-                    next_steer = crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row };
+                    next_steer = (
+                        crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row },
+                        crate::engine::direct_steer::WIRE_MODE_AUTO_UNARMED,
+                    );
                 }
                 Err(_) => break,
             },
@@ -1342,11 +1347,14 @@ fn serve(link: &mut Link) -> Reply<()> {
                 }
             }
             GENERATE => {
-                let start = std::mem::replace(
+                let (start, wire_mode) = std::mem::replace(
                     &mut next_steer,
-                    crate::engine::direct_steer::SteerStart::Fixed(0.0),
+                    (
+                        crate::engine::direct_steer::SteerStart::Fixed(0.0),
+                        crate::engine::direct_steer::WIRE_MODE_OFF,
+                    ),
                 );
-                if let Err(e) = serve_one(link, &mut engine, start) {
+                if let Err(e) = serve_one(link, &mut engine, start, wire_mode) {
                     let _ = link.tag(ERROR);
                     let _ = link.send_text(&e);
                     let _ = link.flush();
@@ -1483,11 +1491,18 @@ impl Host for LinkHost<'_> {
                     }
                     Ok(Some(STEER_DOSE)) => {
                         self.link.read.consume(1);
-                        match self.link.recv_u32() {
-                            Ok(bits) => {
+                        match self.link.recv_u32().and_then(|bits| {
+                            let mode = self.link.code().and_then(crate::engine::direct_steer::decode_wire_mode)?;
+                            Ok((bits, mode))
+                        }) {
+                            Ok((bits, mode)) => {
                                 if let Some(cell) = &self.steer_dose {
                                     cell.store(
-                                        super::engine::STEER_LIVE_OVERRIDE | u64::from(bits),
+                                        crate::engine::direct_steer::pack_dose_cell(
+                                            f32::from_bits(bits),
+                                            mode,
+                                            true,
+                                        ),
                                         Ordering::Release,
                                     );
                                 }
@@ -1543,9 +1558,14 @@ impl Host for LinkHost<'_> {
                     CANCEL => self.stop = true,
                     STEER_DOSE => {
                         let bits = self.link.recv_u32()?;
+                        let mode = self.link.code().and_then(crate::engine::direct_steer::decode_wire_mode)?;
                         if let Some(cell) = &self.steer_dose {
                             cell.store(
-                                super::engine::STEER_LIVE_OVERRIDE | u64::from(bits),
+                                crate::engine::direct_steer::pack_dose_cell(
+                                    f32::from_bits(bits),
+                                    mode,
+                                    true,
+                                ),
                                 Ordering::Release,
                             );
                         }
@@ -1583,9 +1603,14 @@ impl Host for LinkHost<'_> {
                     CANCEL => self.stop = true,
                     STEER_DOSE => {
                         let bits = self.link.recv_u32()?;
+                        let mode = self.link.code().and_then(crate::engine::direct_steer::decode_wire_mode)?;
                         if let Some(cell) = &self.steer_dose {
                             cell.store(
-                                super::engine::STEER_LIVE_OVERRIDE | u64::from(bits),
+                                crate::engine::direct_steer::pack_dose_cell(
+                                    f32::from_bits(bits),
+                                    mode,
+                                    true,
+                                ),
                                 Ordering::Release,
                             );
                         }
@@ -1608,7 +1633,12 @@ impl Host for LinkHost<'_> {
     }
 }
 
-fn serve_one(link: &mut Link, engine: &mut Engine, steer_start: crate::engine::direct_steer::SteerStart) -> Reply<()> {
+fn serve_one(
+    link: &mut Link,
+    engine: &mut Engine,
+    steer_start: crate::engine::direct_steer::SteerStart,
+    steer_mode: u8,
+) -> Reply<()> {
     link.stay_awake(true);
     let frame = (|| -> io::Result<_> {
         let n = link.recv_u64()? as usize;
@@ -1647,17 +1677,20 @@ fn serve_one(link: &mut Link, engine: &mut Engine, steer_start: crate::engine::d
     })();
     let (prompt, params, pace, (rows, lists)) =
         frame.map_err(|e| format!("Muse Glimmer Direct worker request: {e}"))?;
-    if params.insight.is_some() && !engine.tapped() {
+    if params.insight.is_some() && !engine.tapped() && engine.steer_digest().is_none() {
         return Err("a readout was requested from a worker without taps".into());
     }
     let (init_dose, steer_auto) = match steer_start {
         crate::engine::direct_steer::SteerStart::Fixed(d) => (d, None),
         crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => (0.0, Some((reading, verdict_row))),
     };
-    let steer_dose = engine
-        .steer_digest()
-        .is_some()
-        .then(|| Arc::new(AtomicU64::new(u64::from(init_dose.to_bits()))));
+    let steer_dose = engine.steer_digest().is_some().then(|| {
+        Arc::new(AtomicU64::new(crate::engine::direct_steer::pack_dose_cell(
+            init_dose,
+            steer_mode,
+            false,
+        )))
+    });
     let mut host = LinkHost {
         link: &mut *link,
         stop: false,

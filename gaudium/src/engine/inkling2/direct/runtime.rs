@@ -2019,19 +2019,75 @@ impl Engine {
         self.readers.step(session, pos, self.width, rows).map_err(|e| format!("step taps: {e}"))
     }
 
-    pub(super) fn bind_capture(&mut self) -> Result<Option<crate::engine::insight::direct::decode_capture::Capture>> {
-        self.model.capture.take().map(|plan| taps::bind_capture(plan, &self.model, &self.bufs, self.hbm).map_err(Into::into)).transpose()
+    pub(super) fn bind_host_rows(
+        &mut self,
+    ) -> Result<(
+        Option<crate::engine::insight::direct::host_rows::HostRows>,
+        Option<crate::engine::insight::direct::decode_capture::Capture>,
+    )> {
+        let plan = self.model.capture.take();
+        let host_rows = taps::bind_host_rows(
+            &self.model,
+            &self.bufs,
+            self.hbm,
+            plan.as_ref(),
+            self.steer_plan(),
+        )?;
+        let capture = plan
+            .map(crate::engine::insight::direct::decode_capture::Plan::open_shared)
+            .transpose()?;
+        Ok((host_rows, capture))
     }
 
-    pub(super) fn capture_step(&mut self, capture: &mut crate::engine::insight::direct::decode_capture::Capture, pos: usize, input: &[i32], output: &[i32]) -> Result<()> {
-        let step = crate::engine::insight::direct::Step { lane: 0, pos, width: self.width, committed: input.len(), odd: false };
-        capture.step(self.session(), step, input, output, &[]).map_err(Into::into)
+    pub(super) fn step_host_rows(
+        &mut self,
+        host_rows: &mut crate::engine::insight::direct::host_rows::HostRows,
+        capture: Option<&mut crate::engine::insight::direct::decode_capture::Capture>,
+        steer_readout: Option<&mut crate::engine::direct_steer::SteerReadout>,
+        pos: usize,
+        input: &[i32],
+        output: &[i32],
+        applied_dose: f32,
+    ) -> Result<()> {
+        let width = self.width;
+        let session = self.session();
+        host_rows.begin_step();
+        if let Some(capture) = capture {
+            let step = crate::engine::insight::direct::Step { lane: 0, pos, width, committed: input.len(), odd: false };
+            capture.step_on_rows(host_rows, step, input, output, &[], |buf, off, len| {
+                session.download_range(buf, off, len).map_err(|e| e.to_string())
+            })?;
+        }
+        if let Some(ro) = steer_readout {
+            ro.step_lane(
+                session,
+                host_rows,
+                StepPlanes::Own { width, odd: false },
+                0,
+                output.len(),
+                applied_dose,
+            )?;
+        }
+        Ok(())
     }
 
     /// What the lane loop says of the lanes, for their readers. `of`: where the last step left its rows.
-    pub(super) fn tell(&mut self, event: LaneEvent<'_>, of: StepPlanes) {
-        if let (Some(taps), Some(session)) = (&mut self.lane_taps, &mut self.session) {
+    pub(super) fn tell(
+        &mut self,
+        event: LaneEvent<'_>,
+        of: StepPlanes,
+        steer_readout: Option<&mut crate::engine::direct_steer::SteerReadout>,
+        host_rows: Option<&mut crate::engine::insight::direct::host_rows::HostRows>,
+        active_doses: &[f32],
+    ) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        if let Some(taps) = &mut self.lane_taps {
             taps.told(session, event, of);
+        }
+        if let (Some(ro), Some(rows)) = (steer_readout, host_rows) {
+            ro.told(session, rows, event, of, active_doses);
         }
     }
 

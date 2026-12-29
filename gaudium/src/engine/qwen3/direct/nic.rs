@@ -49,9 +49,22 @@ pub(super) fn capture_plan(model: &ModelSpec, lanes: u64) -> std::result::Result
         !model.is_embedding && !model.fp8_weights && model.kv_dtype == kv_cache::KvDtype::KvBf16)
 }
 
-pub(super) fn bind_capture(plan: decode_capture::Plan, model: &ModelSpec, layout: &Layout, slab: ResidentBuffer) -> Result<decode_capture::Capture> {
-    let model = tap_model(model, model.kv_dtype);
-    Ok(plan.bind(&Resident(slab, Rows { layout, slab: slab.span(), model: &model }))?)
+pub(super) fn bind_host_rows(
+    model: &ModelSpec,
+    layout: &Layout,
+    slab: ResidentBuffer,
+    capture: Option<&decode_capture::Plan>,
+    steer: Option<&crate::engine::direct_steer::SteerPlan>,
+) -> Result<Option<crate::engine::insight::direct::host_rows::HostRows>> {
+    let m = tap_model(model, model.kv_dtype);
+    Ok(crate::engine::insight::direct::host_rows::HostRows::bind_for_consumers(
+        &Resident(slab, Rows { layout, slab: slab.span(), model: &m }),
+        1,
+        m.hidden * 2,
+        m.hidden_stride,
+        capture,
+        steer,
+    )?)
 }
 
 /// The step tensors of a load, as the taps read them: a row of the key cache holds every head, and a

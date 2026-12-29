@@ -52,7 +52,7 @@ pub(super) const READOUT: u8 = 18;
 pub(super) const UNREAD: u8 = 27;
 pub(super) const RADAR: u8 = 19;
 pub(super) const PROBES: u8 = 20;
-pub(super) const STEER_FRAME: u8 = 31;
+pub(super) const STEER_FRAME: u8 = 34;
 /// Asks for the soft tokens of the last request's clips; the answer has the same tag.
 pub(super) const CLIP_ROWS: u8 = 21;
 /// What the last step of a one-lane request did, behind its tokens.

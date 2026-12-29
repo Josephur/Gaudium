@@ -1192,6 +1192,16 @@ impl Resident {
         self.steer.as_ref().map(|rt| rt.plan.digest)
     }
 
+    /// Loaded steering plan (`None` when `--steer` is off).
+    pub(super) fn steer_plan(&self) -> Option<&crate::engine::direct_steer::SteerPlan> {
+        self.steer.as_ref().map(|rt| &rt.plan)
+    }
+
+    /// Active dose currently written in lane 0's HBM dose cell (`0.0` when `--steer` is off).
+    pub(super) fn steer_current_dose(&self) -> f32 {
+        self.steer.as_ref().map_or(0.0, |rt| rt.current_dose(0))
+    }
+
     /// Writes `lane`'s quantized steering dose to both the plain-round cell and (when drafting)
     /// all `each` drafted-round cells, returning the canonical dose and optional prefix mark.
     pub(super) fn steer_set_lane(&mut self, lane: usize, dose: f32) -> std::result::Result<(f32, Option<crate::engine::shared::prefix_cache::ImageId>), String> {

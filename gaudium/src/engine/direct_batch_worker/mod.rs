@@ -194,8 +194,9 @@ pub(crate) trait LaneServer {
     fn check_healthy(&self) -> Reply<()> {
         Ok(())
     }
-    /// Sets the steering dose to apply to the next request admitted on `lane`.
-    fn set_steer_dose_next(&mut self, _lane: usize, _dose: f32) -> Reply<()> {
+    /// Sets the steering dose and wire mode (`direct_steer::WIRE_MODE_*`) to apply to the next
+    /// request admitted on `lane`.
+    fn set_steer_dose_next(&mut self, _lane: usize, _dose: f32, _mode: u8) -> Reply<()> {
         Ok(())
     }
     /// Queues a Phase-1 `Mode::Auto` prompt-boundary probe for the next request admitted on `lane`.
@@ -207,8 +208,8 @@ pub(crate) trait LaneServer {
     ) -> Reply<()> {
         Err("Mode::Auto steering is not wired on this Direct worker".into())
     }
-    /// Updates `lane`'s steering dose between drained steps of an active request.
-    fn set_steer_dose_live(&mut self, _lane: usize, _dose: f32) -> Reply<()> {
+    /// Updates `lane`'s steering dose and wire mode between drained steps of an active request.
+    fn set_steer_dose_live(&mut self, _lane: usize, _dose: f32, _mode: u8) -> Reply<()> {
         Ok(())
     }
     /// Work for the time between two requests; it ends soon after `stop` says that one waits.

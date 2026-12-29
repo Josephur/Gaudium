@@ -9,6 +9,7 @@ impl Link {
     pub(super) fn cancelled_or_dose(
         &mut self,
         dose: &std::sync::atomic::AtomicU32,
+        mode: &std::sync::atomic::AtomicU8,
         live_override: &std::sync::atomic::AtomicBool,
     ) -> io::Result<bool> {
         match self.code()? {
@@ -16,7 +17,9 @@ impl Link {
             CANCEL => Ok(true),
             super::dspine::GO_DOSE => {
                 let bits = u32::try_from(self.recv()?).map_err(|_| bad("invalid steer dose"))?;
+                let wire_mode = crate::engine::direct_steer::decode_wire_mode(self.code()?)?;
                 dose.store(bits, std::sync::atomic::Ordering::Release);
+                mode.store(wire_mode, std::sync::atomic::Ordering::Release);
                 live_override.store(true, std::sync::atomic::Ordering::Release);
                 Ok(false)
             }

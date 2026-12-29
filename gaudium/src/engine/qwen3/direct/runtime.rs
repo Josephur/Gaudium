@@ -236,6 +236,8 @@ pub(super) struct Runner<'a> {
     calib: Option<Reading>,
     /// Optional 1-lane activation steering runtime (`--steer`).
     steer: Option<crate::engine::direct_steer::SteerRuntime>,
+    /// Per-token host steering readout state (`None` when `--steer` is off).
+    steer_readout: Option<crate::engine::direct_steer::SteerReadout>,
     /// Number of decode steps verified under `GAUDIUM_STEER_VERIFY=1`.
     steer_verified_steps: u64,
     /// Prompt row ranges `[a_start..a_end)` and optional late tile `[b_start..b_end)` of the most
@@ -737,7 +739,11 @@ impl Runner<'_> {
     ) -> Result<(crate::engine::direct_steer::AutoVerdict, Option<crate::engine::qwen3::prefix_cache::ImageId>)> {
         let row = self.read_steer_tile_row(vrow)?;
         let rt = self.steer.as_mut().ok_or("Qwen3 Direct steering runtime missing")?;
-        Ok(rt.eval_auto_verdict(self.s, 0, reading, &row)?)
+        let (verdict, mark) = rt.eval_auto_verdict(self.s, 0, reading, &row)?;
+        if let Some(ro) = self.steer_readout.as_mut() {
+            ro.note_prompt_verdict(0, &verdict);
+        }
+        Ok((verdict, mark))
     }
 
     /// How many of the `rows` rows the request goes on from lay in the caches before it, for the readouts.
@@ -753,7 +759,11 @@ impl Runner<'_> {
 
     /// Applies any live dose update from `cell` between drained steps; if the dose changed,
     /// taints the prefix cache so mixed-dose rows are never stored or reused.
-    fn check_steer_live(&mut self, cell: Option<&std::sync::atomic::AtomicU32>) -> Result<()> {
+    fn check_steer_live(
+        &mut self,
+        cell: Option<&std::sync::atomic::AtomicU32>,
+        mode_cell: Option<&std::sync::atomic::AtomicU8>,
+    ) -> Result<()> {
         let (Some(rt), Some(cell)) = (&mut self.steer, cell) else {
             return Ok(());
         };
@@ -762,6 +772,9 @@ impl Runner<'_> {
             if let Some(cache) = self.cache.as_mut() {
                 cache.taint();
             }
+        }
+        if let (Some(ro), Some(mc)) = (self.steer_readout.as_mut(), mode_cell) {
+            ro.note_live(0, mc.load(std::sync::atomic::Ordering::Acquire), rt.current_dose(0));
         }
         Ok(())
     }
@@ -2490,7 +2503,6 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             Some(h) => (h.observer.as_mut(), Some(&mut h.readouts)),
             None => (None, None),
         };
-        let mut capture = capture.map(|plan| nic::bind_capture(plan, &load.model, &layout, slab)).transpose()?;
         let mut runner = Runner {
             live: &live,
             remote: load.remote.as_deref(),
@@ -2526,6 +2538,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             calib: load.calib.clone().map(|c| Reading { sites, into: c, rows: 0 }),
             first_special,
             steer: None,
+            steer_readout: None,
             steer_verified_steps: 0,
             last_prompt_tiles: (0, 0, None),
             reading: None,
@@ -2565,8 +2578,23 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 "[q3-direct] steering ready: patch='{}' layer={} hidden={}",
                 rt.plan.steering.patch.name, rt.plan.layer, rt.plan.hidden
             );
+            runner.steer_readout = Some(crate::engine::direct_steer::SteerReadout::new(&rt.plan, 1));
             runner.steer = Some(rt);
         }
+        let mut host_rows = if lanes.is_none() {
+            nic::bind_host_rows(
+                &load.model,
+                &layout,
+                slab,
+                capture.as_ref(),
+                runner.steer.as_ref().map(|rt| &rt.plan),
+            )?
+        } else {
+            None
+        };
+        let mut capture = capture
+            .map(crate::engine::insight::direct::decode_capture::Plan::open_shared)
+            .transpose()?;
         if let Some((group, blocks)) = load.group.as_ref().zip(blocks.as_ref()) {
             runner.relay = Some(rotate::join(&layout, slab.span(), group, blocks)?);
         }
@@ -2635,9 +2663,12 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             );
             let encoder = encoder.as_mut().map(|e| (e, &mut kept));
             let mut result = match capture.as_mut() {
-                Some(capture) => runner.request::<true>(&load, encoder, request, taps.as_deref_mut(), Some(capture)),
-                None => runner.request::<false>(&load, encoder, request, taps.as_deref_mut(), None),
+                Some(capture) => runner.request::<true>(&load, encoder, request, taps.as_deref_mut(), host_rows.as_mut(), Some(capture)),
+                None => runner.request::<false>(&load, encoder, request, taps.as_deref_mut(), host_rows.as_mut(), None),
             };
+            if let Some(ro) = runner.steer_readout.as_mut() {
+                ro.end(0);
+            }
             if let Some(relay) = runner.relay.as_ref().filter(|_| together) {
                 relay.over();
             }
@@ -2991,6 +3022,7 @@ impl Runner<'_> {
         encoder: Option<(&mut Encoder, &mut KeptImages)>,
         mut r: Request,
         mut readouts: Option<&mut Taps>,
+        mut host_rows: Option<&mut crate::engine::insight::direct::host_rows::HostRows>,
         mut capture: Option<&mut Capture>,
     ) -> Result<Event> {
         use super::{readout::Readout, spec::WidthPolicy};
@@ -3108,24 +3140,25 @@ impl Runner<'_> {
             Some(_) => None,
             None => r.steer_auto,
         };
-        let (dose_cell, init_dose, steer_mark) = if auto_probe.is_some() {
-            let cell = match load.remote.as_deref() {
-                Some(c) => Some(c.steer_dose_cell()),
-                None => r.steer_dose.as_deref(),
+        let (dose_cell, mode_cell, init_dose, init_mode, steer_mark) = if auto_probe.is_some() {
+            let (cell, mc) = match load.remote.as_deref() {
+                Some(c) => (Some(c.steer_dose_cell()), Some(c.steer_mode_cell())),
+                None => (r.steer_dose.as_deref(), None),
             };
-            (cell, 0.0, None)
+            (cell, mc, 0.0, crate::engine::direct_steer::WIRE_MODE_AUTO_UNARMED, None)
         } else {
             match load.remote.as_deref() {
                 Some(c) if self.steer.is_some() => {
                     let cell = c.steer_dose_cell();
+                    let mc = c.steer_mode_cell();
                     let snap = crate::engine::direct_steer::InitialDose::snapshot(
                         cell,
                         self.steer.as_ref().map(|rt| &rt.plan),
                     );
-                    (Some(cell), snap.dose, snap.mark)
+                    (Some(cell), Some(mc), snap.dose, mc.load(std::sync::atomic::Ordering::Acquire), snap.mark)
                 }
-                Some(_) => (None, 0.0, None),
-                None => (r.steer_dose.as_deref(), r.init_steer_dose, r.steer_mark),
+                Some(_) => (None, None, 0.0, crate::engine::direct_steer::WIRE_MODE_OFF, None),
+                None => (r.steer_dose.as_deref(), None, r.init_steer_dose, r.init_steer_mode, r.steer_mark),
             }
         };
         if let Some(rt) = &mut self.steer {
@@ -3133,6 +3166,9 @@ impl Runner<'_> {
             // TODO(rusty-bends-overhaul): a failed initial steering dose H2D upload is a fatal
             // device error that ends the owner session, never a soft request rejection.
             rt.begin_request(self.s, 0, init_dose, self.images.is_some())?;
+        }
+        if let Some(ro) = self.steer_readout.as_mut() {
+            ro.begin(0, p.insight.clone(), init_mode, init_dose);
         }
         // (cards that read together all start at the first row)
         let together = p.together.filter(|_| self.relay.is_some() && self.images.is_none() && auto_probe.is_none());
@@ -3335,7 +3371,7 @@ impl Runner<'_> {
                         .transpose()?
                         .unwrap_or(false))
                 },
-                || self.check_steer_live(dose_cell),
+                || self.check_steer_live(dose_cell, mode_cell),
             )? {
                 report.stopped_by_cancel = true;
                 break;
@@ -3650,13 +3686,37 @@ impl Runner<'_> {
                     if w > 1 && committed > accept(&ids[..w], &votes)? {
                         return Err("accepted a rejected proposal".into());
                     }
-                    if CAPTURE && committed != 0 {
-                        let capture = capture.as_deref_mut().ok_or("missing Direct decode capture")?;
+                    let wants_steer = self.steer_readout.as_ref().is_some_and(|ro| ro.wants_readout(0));
+                    if (CAPTURE || wants_steer) && committed != 0 {
+                        let hr = host_rows.as_deref_mut().ok_or("missing shared HostRows")?;
                         self.lease.verify()?;
-                        let input = ids[..committed].iter().map(|&id| id as i32).collect::<Vec<_>>();
-                        let output = outputs.iter().map(|choice| choice.token).collect::<Vec<_>>();
-                        let lp = outputs.iter().map(|choice| choice.probabilities.as_ref().map_or(f32::NAN, |p| p.logprob as f32)).collect::<Vec<_>>();
-                        capture.step(self.s, Step { lane: 0, pos, width: t, committed, odd }, &input, &output, &lp)?;
+                        hr.begin_step();
+                        if CAPTURE {
+                            let capture = capture.as_deref_mut().ok_or("missing Direct decode capture")?;
+                            let input = ids[..committed].iter().map(|&id| id as i32).collect::<Vec<_>>();
+                            let output = outputs.iter().map(|choice| choice.token).collect::<Vec<_>>();
+                            let lp = outputs.iter().map(|choice| choice.probabilities.as_ref().map_or(f32::NAN, |p| p.logprob as f32)).collect::<Vec<_>>();
+                            capture.step_on_rows(
+                                hr,
+                                Step { lane: 0, pos, width: t, committed, odd },
+                                &input,
+                                &output,
+                                &lp,
+                                |buf, off, len| self.s.download_range(buf, off, len).map_err(|e| e.to_string()),
+                            )?;
+                        }
+                        if wants_steer {
+                            let applied = self.steer.as_ref().map_or(0.0, |rt| rt.current_dose(0));
+                            let ro = self.steer_readout.as_mut().ok_or("missing Direct steering readout")?;
+                            ro.step_lane(
+                                self.s,
+                                hr,
+                                crate::engine::insight::direct::lanes::StepPlanes::Own { width: t, odd },
+                                0,
+                                committed,
+                                applied,
+                            )?;
+                        }
                     }
                     if let Some(h) = readouts.as_deref_mut() {
                         self.lease.verify()?;

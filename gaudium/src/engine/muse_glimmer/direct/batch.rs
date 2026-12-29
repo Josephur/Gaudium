@@ -220,11 +220,20 @@ impl LaneLoad {
 
     fn layout(&self, base: u64, capacity: u64) -> Result<BatchLayout> {
         let layout = BatchLayout::build_attn(base, capacity, self.lanes, self.max_ctx, self.formats, self.attn()?, self.steer_layer, self.drafter)?;
-        match self.read {
-            Some((retain, _)) => layout.tapped(retain)?,
+        let retain = match (self.read.map(|r| r.0), self.steer_layer) {
+            (Some(mut r), Some(sl)) => {
+                r.outputs |= 1u64 << sl;
+                Some(r)
+            }
+            (Some(r), None) => Some(r),
+            (None, Some(sl)) => Some(Retain { query: None, outputs: 1u64 << sl }),
+            (None, None) => None,
+        };
+        match retain {
+            Some(retain) => layout.tapped(retain)?,
             None => layout,
         }
-        .drafting(self.read.map(|r| r.0))?
+        .drafting(retain)?
         .keeping(self.kept)
     }
 
@@ -1469,6 +1478,10 @@ pub struct BatchEngine {
     /// Optional per-lane activation steering runtime and host state (`--steer`; `None` on the off
     /// path so steering adds zero allocations and zero per-step work when disabled).
     steer: Option<(SteerRuntime, direct_steer::LaneSteerState)>,
+    /// Shared host-side committed-row reader for per-token steering readouts (`None` when `--steer` is off).
+    host_rows: Option<crate::engine::insight::direct::host_rows::HostRows>,
+    /// Per-token steering readout state (`None` when `--steer` is off).
+    steer_readout: Option<direct_steer::SteerReadout>,
     /// The image input (`None`: the lanes read text alone).
     pictures: Option<Pictures>,
     /// The drafted steps (`None`: the lanes do not draft).
@@ -2202,6 +2215,13 @@ impl BatchEngine {
             }
             _ => None,
         };
+        let (host_rows, steer_readout) = match &steer_rt {
+            Some((rt, _)) => (
+                taps::bind_lane_host_rows(&layout, hbm, u64::from(max_ctx), Some(&rt.plan))?,
+                Some(direct_steer::SteerReadout::new(&rt.plan, lanes as usize)),
+            ),
+            None => (None, None),
+        };
         eprintln!("[mg-batch] weights uploaded in {:.2}s", t_up.elapsed().as_secs_f64());
 
         let mut engine = Self {
@@ -2217,6 +2237,8 @@ impl BatchEngine {
             eos_ids,
             prompts,
             steer: steer_rt,
+            host_rows,
+            steer_readout,
             pictures: None,
             drafts,
         };
@@ -2442,12 +2464,16 @@ impl BatchEngine {
         Ok(base + n)
     }
 
-    fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> std::result::Result<(), String> {
+    fn set_steer_dose_next(&mut self, lane: usize, dose: f32, mode: u8) -> std::result::Result<(), String> {
         self.check_steer_fault().map_err(|e| e.to_string())?;
         let Some((_, st)) = &mut self.steer else {
             return Ok(());
         };
-        st.set_next(lane, dose)
+        st.set_next(lane, dose)?;
+        if let Some(ro) = self.steer_readout.as_mut() {
+            ro.set_next(lane, mode, dose);
+        }
+        Ok(())
     }
 
     fn set_steer_auto_next(
@@ -2460,10 +2486,14 @@ impl BatchEngine {
         let Some((_, st)) = &mut self.steer else {
             return Ok(());
         };
-        st.set_next_start(lane, direct_steer::SteerStart::Auto { reading, verdict_row })
+        st.set_next_start(lane, direct_steer::SteerStart::Auto { reading, verdict_row })?;
+        if let Some(ro) = self.steer_readout.as_mut() {
+            ro.set_next(lane, direct_steer::WIRE_MODE_AUTO_UNARMED, 0.0);
+        }
+        Ok(())
     }
 
-    fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> std::result::Result<bool, String> {
+    fn set_steer_dose_live(&mut self, lane: usize, dose: f32, mode: u8) -> std::result::Result<bool, String> {
         self.check_steer_fault().map_err(|e| e.to_string())?;
         let Some((rt, st)) = &mut self.steer else {
             return Ok(false);
@@ -2471,7 +2501,11 @@ impl BatchEngine {
         let _ = rt.update_dose(&mut self.session, lane, dose)?;
         // Always call `note_live_dose` even on 0 -> 0 (e.g. Auto -> Off mid-probe) so any active
         // Phase-1 auto probe is cancelled cleanly; returns true only when active dose changed.
-        Ok(st.note_live_dose(lane, rt.current_dose(lane)))
+        let changed = st.note_live_dose(lane, rt.current_dose(lane));
+        if let Some(ro) = self.steer_readout.as_mut() {
+            ro.note_live(lane, mode, rt.current_dose(lane));
+        }
+        Ok(changed)
     }
 
     /// Lane `lane`'s prompt rows `0..rows` are all read: copy them into its own caches.
@@ -2873,9 +2907,16 @@ impl LaneEngine for BatchEngine {
         BatchEngine::logit_rows(self)
     }
     fn tell(&mut self, event: LaneEvent<'_>) {
+        let of = self.drafts.as_ref().map_or(StepPlanes::Shared(1), Drafts::planes);
         if let Some(taps) = &mut self.taps {
-            let of = self.drafts.as_ref().map_or(StepPlanes::Shared(1), Drafts::planes);
             taps.told(&mut self.session, event, of);
+        }
+        if let (Some(ro), Some(rows), Some((_, st))) = (
+            self.steer_readout.as_mut(),
+            self.host_rows.as_mut(),
+            self.steer.as_ref(),
+        ) {
+            ro.told(&mut self.session, rows, event, of, st.active_doses());
         }
     }
     fn progress(&mut self) -> LaneProgress<'_> {
@@ -2934,6 +2975,9 @@ impl LaneEngine for BatchEngine {
         let raw = self.session.download_range(self.hbm, off, row_bytes)?;
         let (rt, st) = self.steer.as_mut().ok_or("Muse Glimmer batch steering runtime missing")?;
         let (verdict, mark) = rt.eval_auto_verdict(&mut self.session, lane, reading, &raw)?;
+        if let Some(ro) = self.steer_readout.as_mut() {
+            ro.note_prompt_verdict(lane, &verdict);
+        }
         if verdict.armed && verdict.dose != 0.0 {
             st.set_started(lane, rt.current_dose(lane), mark);
         }
@@ -2941,6 +2985,9 @@ impl LaneEngine for BatchEngine {
     }
     fn lanes_cleared(&mut self) {
         self.owner.clear();
+        if let Some(ro) = self.steer_readout.as_mut() {
+            ro.clear_all();
+        }
         if let Some((rt, st)) = &mut self.steer {
             let session = &mut self.session;
             st.reset_all(|lane| rt.retire_lane(session, lane));
@@ -3108,8 +3155,8 @@ impl BatchLaneServer {
         self.lanes.clear(&mut self.engine);
     }
 
-    pub(crate) fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> std::result::Result<(), String> {
-        self.engine.set_steer_dose_next(lane, dose)
+    pub(crate) fn set_steer_dose_next(&mut self, lane: usize, dose: f32, mode: u8) -> std::result::Result<(), String> {
+        self.engine.set_steer_dose_next(lane, dose, mode)
     }
 
     pub(crate) fn set_steer_auto_next(
@@ -3121,8 +3168,8 @@ impl BatchLaneServer {
         self.engine.set_steer_auto_next(lane, reading, verdict_row)
     }
 
-    pub(crate) fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> std::result::Result<(), String> {
-        if self.engine.set_steer_dose_live(lane, dose)? {
+    pub(crate) fn set_steer_dose_live(&mut self, lane: usize, dose: f32, mode: u8) -> std::result::Result<(), String> {
+        if self.engine.set_steer_dose_live(lane, dose, mode)? {
             self.lanes.steer_taint(lane);
         }
         Ok(())
@@ -3375,15 +3422,22 @@ mod tests {
             let (query_row, hidden_row) = plan.row_bytes();
 
             // the planes come behind every other span but the kept prompts', and each layer has its own
+            // (a steered load without NIC taps retains only its trigger layer's plane: 13 KiB/lane)
             assert_eq!((bare.res, bare.q_grouped, bare.lists, bare.layers[51].k_cache), (l.res, l.q_grouped, l.lists, l.layers[51].k_cache));
-            assert_eq!((l.total_bytes - bare.total_bytes, bare.plane_bytes), (l.plane_bytes, 0));
+            let expected_bare_planes = steer_layer.map_or(0, |_| (n * hidden_row).next_multiple_of(4096));
+            assert_eq!(bare.plane_bytes, expected_bare_planes);
+            assert_eq!(l.total_bytes - bare.total_bytes, l.plane_bytes - bare.plane_bytes);
+            if let Some(sl) = steer_layer {
+                assert_eq!(bare.kept_rows(sl, 1).unwrap().bytes(), n * hidden_row);
+            }
             let mut planes: Vec<Span> = (0..N_LAYERS).map(|i| l.kept_rows(i, 1).unwrap()).chain([l.queries(radar)]).collect();
             assert!(planes[..N_LAYERS].iter().all(|p| p.bytes() == n * hidden_row));
             planes.extend(&l.kept);
             planes.sort_by_key(|p| p.address());
             assert!(planes.windows(2).all(|w| w[0].address() + w[0].bytes() <= w[1].address()));
             assert!(planes[0].address() >= l.lists.address() + l.lists.bytes());
-            assert!(bare.kept_rows(probe, 1).is_none() && bare.kept_queries(radar, 1).unwrap().is_none());
+            assert_eq!(bare.kept_rows(probe, 1).is_some(), steer_layer == Some(probe));
+            assert!(bare.kept_queries(radar, 1).unwrap().is_none());
 
             // a layer reads the rows the one before it left, or what steering made of them
             for i in 0..N_LAYERS {
@@ -3412,7 +3466,7 @@ mod tests {
             let (report, total) = load.report().unwrap();
             let readers = taps::workspace_bytes(Some(&plan)).unwrap();
             assert!(report.matches_plan(total) && readers > 0);
-            assert_eq!(total, plain.bytes().unwrap() + l.plane_bytes + readers);
+            assert_eq!(total, plain.bytes().unwrap() + (l.plane_bytes - bare.plane_bytes) + readers);
             assert_eq!((report.part_bytes("tap-planes"), report.part_bytes("nic-taps")), (l.plane_bytes, readers));
         }
     }
@@ -3460,6 +3514,42 @@ mod tests {
         // (nor are there any where a lane's chunks are staged)
         let long = LaneLoad { drafter: Drafter::Fp8, ..LaneLoad::text(2, 344_064, true, LaneKeep::default()) }.planned().unwrap();
         assert!(long.drafts() && long.own(0).is_none());
+    }
+
+    #[test]
+    fn steered_batch_retains_one_trigger_plane_and_unsteered_adds_zero_hbm() {
+        let row_bytes = u64::from(HIDDEN) * 2; // 13,312 B = 13 KiB per lane
+        for lanes in [2u32, 4u32] {
+            let n = u64::from(lanes);
+            // Plain (no drafter): unsteered adds 0 plane_bytes; steered retains trigger layer only (13 KiB/lane).
+            let off_load = LaneLoad::text(lanes, 32_768, false, LaneKeep::default());
+            let on_load = LaneLoad { steer_layer: Some(26), ..off_load.clone() };
+            let off = off_load.planned().unwrap();
+            let on = on_load.planned().unwrap();
+            assert_eq!(off.plane_bytes, 0);
+            assert!(off.kept_rows(26, 1).is_none());
+            assert_eq!(on.plane_bytes, (n * row_bytes).next_multiple_of(4096));
+            assert_eq!(on.kept_rows(26, 1).unwrap().bytes(), n * row_bytes);
+            assert!(on.kept_rows(25, 1).is_none());
+            let (rep, total) = on_load.report().unwrap();
+            assert!(rep.matches_plan(total));
+            assert_eq!(rep.part_bytes("tap-planes"), on.plane_bytes);
+
+            // Drafted: unsteered retains 0 planes; steered retains trigger plane for both plain (13 KiB/lane)
+            // and drafted (208 KiB/lane, total 221 KiB/lane), accounted in MemReport.
+            let off_d_load = LaneLoad { drafter: Drafter::Fp8, ..LaneLoad::text(lanes, 65_536, true, LaneKeep::default()) };
+            let on_d_load = LaneLoad { steer_layer: Some(26), ..off_d_load.clone() };
+            let off_d = off_d_load.planned().unwrap();
+            let on_d = on_d_load.planned().unwrap();
+            assert_eq!(off_d.plane_bytes, 0);
+            assert!(off_d.kept_rows(26, 1).is_none() && off_d.kept_rows(26, ROWS).is_none());
+            assert_eq!(on_d.kept_rows(26, 1).unwrap().bytes(), n * row_bytes);
+            assert_eq!(on_d.kept_rows(26, ROWS).unwrap().bytes(), n * u64::from(ROWS) * row_bytes);
+            assert!(on_d.kept_rows(25, ROWS).is_none());
+            let (rep_d, total_d) = on_d_load.report().unwrap();
+            assert!(rep_d.matches_plan(total_d));
+            assert_eq!(rep_d.part_bytes("tap-planes"), on_d.plane_bytes);
+        }
     }
 
     #[test]
@@ -4303,10 +4393,14 @@ mod tests {
                 assert!(steered.matches_plan(steered_total));
                 assert_eq!(plain.part_bytes("steer-direction"), 0);
                 assert_eq!(plain.part_bytes("steer-workspace"), 0);
+                assert_eq!(plain.part_bytes("tap-planes"), 0);
                 assert!(steered.part_bytes("steer-direction") > 0);
                 assert!(steered.part_bytes("steer-workspace") > 0);
+                assert!(steered.part_bytes("tap-planes") > 0);
                 let delta = steered_total - plain_total;
-                let expected = steered.part_bytes("steer-direction") + steered.part_bytes("steer-workspace");
+                let expected = steered.part_bytes("steer-direction")
+                    + steered.part_bytes("steer-workspace")
+                    + steered.part_bytes("tap-planes");
                 assert!(delta.abs_diff(expected) <= 4096, "lanes={lanes} ctx={ctx} fp8={fp8}: delta={delta} expected={expected}");
                 assert_eq!(steered_total, load_steer.bytes().unwrap());
 

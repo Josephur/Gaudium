@@ -42,8 +42,40 @@ pub(super) fn capture_plan(d: &G4Dims, lanes: u64) -> Result<Option<decode_captu
     decode_capture::Plan::selected(&model(d), lanes, !d.fp8 && !d.kv8)
 }
 
-pub(super) fn bind_capture(plan: decode_capture::Plan, l: &Layout, widths: &[u32], hbm: ResidentBuffer) -> Result<decode_capture::Capture, String> {
-    plan.bind(&Rows { l, hbm, widths })
+pub(super) fn bind_host_rows(
+    l: &Layout,
+    widths: &[u32],
+    hbm: ResidentBuffer,
+    capture: Option<&decode_capture::Plan>,
+    steer: Option<&crate::engine::direct_steer::SteerPlan>,
+) -> Result<Option<crate::engine::insight::direct::host_rows::HostRows>, String> {
+    let m = model(&l.d);
+    crate::engine::insight::direct::host_rows::HostRows::bind_for_consumers(
+        &Rows { l, hbm, widths },
+        1,
+        m.hidden * 2,
+        m.hidden_stride,
+        capture,
+        steer,
+    )
+}
+
+pub(super) fn bind_lane_host_rows(
+    l: &Layout,
+    widths: &[u32],
+    hbm: ResidentBuffer,
+    (own, lanes): (ResidentBuffer, &LaneLayout),
+    steer: Option<&crate::engine::direct_steer::SteerPlan>,
+) -> Result<Option<crate::engine::insight::direct::host_rows::HostRows>, String> {
+    let m = model(&l.d);
+    crate::engine::insight::direct::host_rows::HostRows::bind_for_consumers(
+        &LaneRows { one: Rows { l, hbm, widths }, lanes, own },
+        lanes.seats.len(),
+        m.hidden * 2,
+        m.hidden_stride,
+        None,
+        steer,
+    )
 }
 
 struct Rows<'a> {

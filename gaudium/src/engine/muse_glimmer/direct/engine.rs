@@ -445,6 +445,8 @@ struct Request {
     steer_dose: Option<Arc<AtomicU64>>,
     /// Starting dose snapshotted once with `steer_mark` so `steer_begin` and the cache label agree.
     init_steer_dose: f32,
+    /// Starting steering wire mode (`direct_steer::WIRE_MODE_*`).
+    init_steer_mode: u8,
     /// Synthetic prefix-cache mark when initial dose != 0 so steered/unsteered reuse stays separate.
     steer_mark: Option<ImageId>,
     /// Optional Phase-1 `Mode::Auto` probe `(reading, verdict_row)`.
@@ -1114,8 +1116,12 @@ fn serve_k0<const CAPTURE: bool>(
         generated.push(next_tok as i32);
         if CAPTURE && step != 0 {
             if let Some(capture) = capture.as_deref_mut() {
+                let hr = resident.host_rows.as_mut().ok_or("missing shared HostRows")?;
                 let at = crate::engine::insight::direct::Step { lane: 0, pos: pos as usize - 1, width: 1, committed: 1, odd: false };
-                capture.step(&mut resident.session, at, &generated[step - 1..step], &generated[step..], &[])?;
+                let session = &mut resident.session;
+                capture.step_on_rows(hr, at, &generated[step - 1..step], &generated[step..], &[], |buf, off, len| {
+                    session.download_range(buf, off, len).map_err(|e| e.to_string())
+                })?;
             }
         }
         if req.reply.send(Ok(Event::Token(next_tok as i32))).is_err() {
@@ -1133,9 +1139,9 @@ fn serve_k0<const CAPTURE: bool>(
         }
         if step + 1 < req.max_new {
             if let Some(cell) = &req.steer_dose {
-                let live_dose = f32::from_bits(cell.load(Ordering::Acquire) as u32);
+                let (live_dose, live_mode, _) = direct_steer::unpack_dose_cell(cell.load(Ordering::Acquire));
                 if resident
-                    .steer_update(live_dose)
+                    .steer_update_mode(live_dose, live_mode)
                     .map_err(|e| format!("Muse Glimmer steering update: {e}"))?
                 {
                     // Mid-reply dose change: rows before and after differ, so never reuse them.
@@ -1300,8 +1306,8 @@ fn serve_block<const CAPTURE: bool>(
         // (first what the step writes over of the prompt before this one goes to host memory)
         kept.before_step(&mut res.session, row.into(), &|| lease.verify())?;
         if let Some(cell) = &req.steer_dose {
-            let live_dose = f32::from_bits(cell.load(Ordering::Acquire) as u32);
-            if res.steer_update(live_dose)? {
+            let (live_dose, live_mode, _) = direct_steer::unpack_dose_cell(cell.load(Ordering::Acquire));
+            if res.steer_update_mode(live_dose, live_mode)? {
                 steer_dirty = true;
             }
         }
@@ -1477,7 +1483,10 @@ fn owner_loop(
     if let Err(e) = resident.bind_taps(&load.model_dir, Some(&lease)) {
         return Err(load_failed(direct_refusal::settled(format!("Muse Glimmer Direct taps: {e}"), &mut resident.session), resident.close()));
     }
-    let mut capture = match load.capture.map(|p| super::taps::bind_capture(p, &resident.layout, resident.hbm, with_block, load.max_ctx)).transpose() {
+    if let Err(e) = resident.bind_host_rows(load.capture.as_ref(), with_block, load.max_ctx) {
+        return Err(load_failed(e.to_string(), resident.close_with(vision.into_iter().flat_map(Vision::all))));
+    }
+    let mut capture = match load.capture.map(crate::engine::insight::direct::decode_capture::Plan::open_shared).transpose() {
         Ok(capture) => capture,
         Err(e) => return Err(load_failed(e, resident.close_with(vision.into_iter().flat_map(Vision::all)))),
     };
@@ -1596,7 +1605,7 @@ fn owner_loop(
         };
         // Every request is announced to the taps, also one that asked for
         // no readout: the readers' per-request state starts over.
-        if let Err(e) = resident.tap_begin(req.tap.clone(), prompt_len) {
+        if let Err(e) = resident.tap_begin(req.tap.clone(), prompt_len, req.init_steer_mode, req.init_steer_dose) {
             let e = format!("Direct taps: {e}");
             end_owner(&load.teardown, e.clone());
             let _ = req.reply.send(Err(e));
@@ -2187,29 +2196,33 @@ impl Engine {
         if p.insight.is_some() && !self.tapped && self.steer.is_none() {
             return Err("this Muse Glimmer Direct engine loaded no taps".into());
         }
-        let mut steer_start_resolved = None;
-        let (steer_dose, steer_snap, steer_auto) = match steer_dose {
+        let (steer_dose, steer_snap, steer_mode, steer_auto) = match steer_dose {
             Some(cell) if self.steer_plan.is_some() => {
-                let dose = f32::from_bits(cell.load(Ordering::Acquire) as u32);
+                let (dose, mode, _) = direct_steer::unpack_dose_cell(cell.load(Ordering::Acquire));
                 let mark = self.steer_plan.as_ref().and_then(|p| direct_steer::fixed_dose_mark(p, dose));
-                (Some(cell), direct_steer::InitialDose { dose, mark }, steer_auto)
+                (Some(cell), direct_steer::InitialDose { dose, mark }, mode, steer_auto)
             }
-            Some(_) => (None, direct_steer::InitialDose { dose: 0.0, mark: None }, None),
+            Some(_) => (
+                None,
+                direct_steer::InitialDose { dose: 0.0, mark: None },
+                direct_steer::WIRE_MODE_OFF,
+                None,
+            ),
             None => match &self.steer {
                 Some(st) => {
                     let res = direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?;
-                    steer_start_resolved = Some(res);
                     match res.start {
                         direct_steer::SteerStart::Fixed(d) => {
-                            let cell = Arc::new(AtomicU64::new(u64::from(d.to_bits())));
+                            let cell = Arc::new(AtomicU64::new(direct_steer::pack_dose_cell(d, res.mode, false)));
                             let mark = self.steer_plan.as_ref().and_then(|p| direct_steer::fixed_dose_mark(p, d));
-                            (Some(cell), direct_steer::InitialDose { dose: d, mark }, None)
+                            (Some(cell), direct_steer::InitialDose { dose: d, mark }, res.mode, None)
                         }
                         direct_steer::SteerStart::Auto { reading, verdict_row } => {
-                            let cell = Arc::new(AtomicU64::new(u64::from(0.0f32.to_bits())));
+                            let cell = Arc::new(AtomicU64::new(direct_steer::pack_dose_cell(0.0, res.mode, false)));
                             (
                                 Some(cell),
                                 direct_steer::InitialDose { dose: 0.0, mark: None },
+                                res.mode,
                                 Some((reading, verdict_row)),
                             )
                         }
@@ -2218,12 +2231,14 @@ impl Engine {
                 None if p.steer.is_some() => {
                     return Err("gaudium_steer: this Muse Glimmer Direct engine was started without --steer".into());
                 }
-                None => (None, direct_steer::InitialDose { dose: 0.0, mark: None }, None),
+                None => (
+                    None,
+                    direct_steer::InitialDose { dose: 0.0, mark: None },
+                    direct_steer::WIRE_MODE_OFF,
+                    None,
+                ),
             },
         };
-        if !self.tapped && self.steer.is_some() {
-            direct_steer::note_untapped_insight(p.insight.as_ref(), steer_start_resolved);
-        }
         let route = fusion::route(self.mode, p.non_speculative, p.force_tokens.is_some(), pace);
         fusion::check_width(route, p.spec_k, p.force_draft_k)?;
         let stop = Arc::new(AtomicBool::new(host.cancelled()));
@@ -2242,10 +2257,11 @@ impl Engine {
             force_tokens: p.force_tokens.clone(),
             route,
             pick: super::sample::Choice::new(p, rows.then(|| Picker { pick: row_pick(&reply), lists }))?,
-            tap: p.insight.clone().filter(|_| self.tapped),
+            tap: p.insight.clone().filter(|_| self.tapped || self.steer.is_some()),
             shows: p.ghost.is_some(),
             steer_dose,
             init_steer_dose: steer_snap.dose,
+            init_steer_mode: steer_mode,
             steer_mark: steer_snap.mark,
             steer_auto,
             together: p.together,

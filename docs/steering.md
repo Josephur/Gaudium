@@ -55,6 +55,18 @@ not stored in the prefix cache (card, host RAM, or disk). On Qwen 4 MoE Direct u
 prompt reading before the last token (`back > 0`), prefix reuse and keeping cover all grid positions up to
 the reading row (`<= verdict_row`).
 
+**Per-token readouts on Direct engines:** every steered Direct family (Gemma 4, Qwen 3 / 3.5 / 3.6, Qwen 4 MoE
+block verifier and multi-lane, Muse Glimmer, and Inkling 2) emits per-token `steer` insight frames directly from
+committed unsteered BF16 residual rows after each drained decode step (using the same fixed-point twin
+arithmetic as the NIC patcher, without requiring `--direct-nic`). Requests without `gaudium_insight` perform
+zero device downloads and emit zero frames; when decode tap capture and steering read the same retained layer
+on one lane, they share a single host download per step. Layers of a multi-layer patch whose rows are not
+retained in the active layout serialize as JSON `null` in `dot` and `norm` (distinct from a real `0.0`
+reading). Multi-lane Muse Glimmer retains one extra unsteered trigger-layer plane on steered loads only
+(13 KiB per lane plain, 221 KiB per lane with drafts, accounted in the memory plan and report); all other
+steered Direct families reuse existing retained planes at 0 B extra HBM. Qwen 4's one-lane token schedule
+continues to refuse `--steer`.
+
 **Read and reported only, on the stock graph engines that have step taps without a projection** (stock Qwen 3 family, stock Qwen 4 MoE, and stock Inkling 2: the same loads and graphs as `--mind-reader`): the readings of generated tokens, the rule, the
 control table, the live control and the Web UI's cards. Their decode graphs have no projection, so **their
 tokens are exactly what they are without the flag**. `/props` says so per model (`wired: false` and the

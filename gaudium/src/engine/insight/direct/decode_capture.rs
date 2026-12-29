@@ -86,6 +86,21 @@ impl Plan {
             .collect();
         let rows = HostRows::bind(source, 1, width_bytes, self.hidden_stride, &keys)
             .map_err(|e| format!("{CAPTURE_FLAG}: {e}"))?;
+        self.open_with_rows(keys, Some(rows))
+    }
+
+    /// Opens the capture file without binding a private [`HostRows`] reader, for callers that
+    /// drive [`Capture::step_on_rows`] with a [`HostRows`] shared beside [`SteerReadout`].
+    pub(crate) fn open_shared(self) -> Result<Capture, String> {
+        let keys: Vec<TapKey> = self
+            .tensors
+            .iter()
+            .map(|(_, unit)| TapKey::hidden(u64::from(*unit)))
+            .collect();
+        self.open_with_rows(keys, None)
+    }
+
+    fn open_with_rows(self, keys: Vec<TapKey>, rows: Option<HostRows>) -> Result<Capture, String> {
         let mut path = self.dir;
         let opened = fs::create_dir_all(&path)
             .and_then(|()| tap_file::open_numbered(&path))
@@ -109,7 +124,7 @@ impl Plan {
             request_open: false,
             path,
             keys,
-            rows: Some(rows),
+            rows,
         })
     }
 }
@@ -125,11 +140,16 @@ pub(crate) struct Capture<W: Write = File> {
 impl<W: Write> Capture<W> {
     #[cfg(test)]
     pub(crate) fn for_test(output: W, name: &str, unit: u32) -> io::Result<Self> {
+        Self::for_test_hidden(output, name, unit, 2)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_hidden(output: W, name: &str, unit: u32, hidden: u32) -> io::Result<Self> {
         Ok(Self {
             writer: Some(tap_file::Writer::new(
                 output,
                 tap_file::Geometry {
-                    hidden: 2,
+                    hidden,
                     kv_heads: 1,
                     query_heads_per_kv_head: 1,
                     head_dim: 2,

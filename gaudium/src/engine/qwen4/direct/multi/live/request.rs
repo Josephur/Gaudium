@@ -430,7 +430,9 @@ impl Resident<'_, '_> {
         budget: SequenceBudget,
         remote: Option<&Remote>,
         taps: Option<&mut Taps>,
+        host_rows: Option<&mut crate::engine::insight::direct::host_rows::HostRows>,
         capture: Option<&mut crate::engine::insight::direct::decode_capture::Capture>,
+        mut steer_readout: Option<&mut crate::engine::direct_steer::SteerReadout>,
         cancelled: impl Fn() -> bool + Sync,
         token: impl FnMut(i32) -> std::result::Result<(), String>,
     ) -> Result<GenReport> {
@@ -442,12 +444,15 @@ impl Resident<'_, '_> {
         }
         let done = if let Some(capture) = capture {
             capture.begin(prompt);
-            let done = self.run::<true>(prompt, images, together, params, k, adaptive, budget, remote, taps, Some(capture), cancelled, token);
+            let done = self.run::<true>(prompt, images, together, params, k, adaptive, budget, remote, taps, host_rows, Some(capture), steer_readout.as_deref_mut(), cancelled, token);
             finish_capture(capture, &done);
             done
         } else {
-            self.run::<false>(prompt, images, together, params, k, adaptive, budget, remote, taps, None, cancelled, token)
+            self.run::<false>(prompt, images, together, params, k, adaptive, budget, remote, taps, host_rows, None, steer_readout.as_deref_mut(), cancelled, token)
         };
+        if let Some(ro) = steer_readout {
+            ro.end(0);
+        }
         if let Some(r) = self.session.rotate.as_ref().filter(|_| together.is_some()) {
             r.over();
         }
@@ -475,7 +480,9 @@ impl Resident<'_, '_> {
         mut budget: SequenceBudget,
         remote: Option<&Remote>,
         mut taps: Option<&mut Taps>,
+        mut host_rows: Option<&mut crate::engine::insight::direct::host_rows::HostRows>,
         mut capture: Option<&mut crate::engine::insight::direct::decode_capture::Capture>,
+        mut steer_readout: Option<&mut crate::engine::direct_steer::SteerReadout>,
         cancelled: impl Fn() -> bool + Sync,
         mut token: impl FnMut(i32) -> std::result::Result<(), String>,
     ) -> Result<GenReport> {
@@ -538,6 +545,7 @@ impl Resident<'_, '_> {
         }
         let steer_plan = s.steer.as_ref().map(|st| st.plan.clone());
         let mut active_dose = 0.0f32;
+        let mut active_mode = crate::engine::direct_steer::WIRE_MODE_OFF;
         let mut auto_probe: Option<(Option<usize>, usize)> = None;
         let mut steer_tainted = false;
         let mut steer_local_verdict: Option<bool> = None;
@@ -549,8 +557,10 @@ impl Resident<'_, '_> {
                     }
                     auto_probe = Some((reading, vrow));
                     active_dose = 0.0;
+                    active_mode = crate::engine::direct_steer::WIRE_MODE_AUTO_UNARMED;
                 } else {
                     active_dose = f32::from_bits(r.steer_dose_cell().load(std::sync::atomic::Ordering::Acquire));
+                    active_mode = r.steer_mode_cell().load(std::sync::atomic::Ordering::Acquire);
                 }
             } else {
                 let resolved = crate::engine::direct_steer::resolve_start(
@@ -560,6 +570,7 @@ impl Resident<'_, '_> {
                 )
                 .map_err(PickRejected)?;
                 steer_local_verdict = resolved.prior_verdict;
+                active_mode = resolved.mode;
                 match resolved.start {
                     crate::engine::direct_steer::SteerStart::Fixed(d) => active_dose = d,
                     crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => {
@@ -570,6 +581,9 @@ impl Resident<'_, '_> {
                         active_dose = 0.0;
                     }
                 }
+            }
+            if let Some(ro) = steer_readout.as_deref_mut() {
+                ro.begin(0, params.insight.clone(), active_mode, active_dose);
             }
         }
         let build_marks = |dose: f32| -> Vec<crate::engine::shared::prefix_cache::ImageId> {
@@ -583,17 +597,19 @@ impl Resident<'_, '_> {
             out.extend_from_slice(&image_ids);
             out
         };
-        let read_live_steer = |st: &SteerDevice, cur_dose: f32, local_verdict: Option<bool>| -> (bool, f32) {
+        let read_live_steer = |st: &SteerDevice, cur_dose: f32, cur_mode: u8, local_verdict: Option<bool>| -> (bool, f32, u8) {
             if let Some(r) = remote {
                 let ov = r.steer_live_overridden();
                 let d = f32::from_bits(r.steer_dose_cell().load(std::sync::atomic::Ordering::Acquire));
-                return (ov, if ov { d } else { cur_dose });
+                let m = r.steer_mode_cell().load(std::sync::atomic::Ordering::Acquire);
+                return (ov, if ov { d } else { cur_dose }, if ov { m } else { cur_mode });
             }
             if params.steer.as_ref().is_some_and(|req| req.ask.is_some()) {
-                return (false, cur_dose);
+                return (false, cur_dose, cur_mode);
             }
             let d = crate::engine::direct_steer::resolve_live_dose(&st.plan.steering, local_verdict);
-            (d.to_bits() != cur_dose.to_bits(), d)
+            let m = crate::engine::direct_steer::wire_mode_live(&st.plan.steering, local_verdict);
+            (d.to_bits() != cur_dose.to_bits() || m != cur_mode, d, m)
         };
         // From here on the request ends the kept positions' table: finished, stopped or failed.
         let kept = &mut self.kept;
@@ -740,7 +756,7 @@ impl Resident<'_, '_> {
                 }
                 // Check live steering update before launching the next prompt tile.
                 if let Some(st) = s.steer.as_mut() {
-                    let (ov, next_dose) = read_live_steer(st, active_dose, steer_local_verdict);
+                    let (ov, next_dose, next_mode) = read_live_steer(st, active_dose, active_mode, steer_local_verdict);
                     if ov {
                         auto_probe = None;
                         if next_dose.to_bits() != active_dose.to_bits() {
@@ -748,6 +764,12 @@ impl Resident<'_, '_> {
                             active_dose = next_dose;
                             steer_tainted = true;
                             consistent = false;
+                        }
+                        if next_mode != active_mode {
+                            active_mode = next_mode;
+                        }
+                        if let Some(ro) = steer_readout.as_deref_mut() {
+                            ro.note_live(0, active_mode, active_dose);
                         }
                     }
                 }
@@ -843,6 +865,9 @@ impl Resident<'_, '_> {
                         }
                         let st = s.steer.as_ref().ok_or("auto steering without device state")?;
                         let verdict = st.eval_auto(s.s, s.lease, reading, vrow - from)?;
+                        if let Some(ro) = steer_readout.as_deref_mut() {
+                            ro.note_prompt_verdict(0, &verdict);
+                        }
                         steer_local_verdict = Some(verdict.armed);
                         auto_probe = None;
                         if let Some(r) = remote {
@@ -882,13 +907,19 @@ impl Resident<'_, '_> {
                 // here, BEFORE the next tile or decode step.
                 let ack_cancel = cancelled() || progress(committed)?;
                 if let Some(st) = s.steer.as_mut() {
-                    let (ov, next_dose) = read_live_steer(st, active_dose, steer_local_verdict);
+                    let (ov, next_dose, next_mode) = read_live_steer(st, active_dose, active_mode, steer_local_verdict);
                     if ov {
                         auto_probe = None;
                         if next_dose.to_bits() != active_dose.to_bits() {
                             st.set_dose(s.s, s.lease, next_dose)?;
                             active_dose = next_dose;
                             steer_tainted = true;
+                        }
+                        if next_mode != active_mode {
+                            active_mode = next_mode;
+                        }
+                        if let Some(ro) = steer_readout.as_deref_mut() {
+                            ro.note_live(0, active_mode, active_dose);
                         }
                     }
                 }
@@ -1094,6 +1125,7 @@ impl Resident<'_, '_> {
         let mut active_origin = StepOrigin::Plain;
 
         let mut ready = None;
+        let mut ready_dose: Option<f32> = None;
         while !budget.is_exhausted() && !report.stopped_by_eos && !report.stopped_by_cancel {
             if cancelled() {
                 report.stopped_by_cancel = true;
@@ -1103,14 +1135,22 @@ impl Resident<'_, '_> {
             // `ready` is `Some` under NIC readouts / `host.while_delivering`). Any step in `ready`
             // has already drained, so updating the device dose cell here applies to the next launch.
             if let Some(st) = s.steer.as_mut() {
-                let (ov, next_dose) = read_live_steer(st, active_dose, steer_local_verdict);
-                if ov && next_dose.to_bits() != active_dose.to_bits() {
-                    st.set_dose(s.s, s.lease, next_dose)?;
-                    active_dose = next_dose;
+                let (ov, next_dose, next_mode) = read_live_steer(st, active_dose, active_mode, steer_local_verdict);
+                if ov {
+                    if next_dose.to_bits() != active_dose.to_bits() {
+                        st.set_dose(s.s, s.lease, next_dose)?;
+                        active_dose = next_dose;
+                    }
+                    if next_mode != active_mode {
+                        active_mode = next_mode;
+                    }
+                    if let Some(ro) = steer_readout.as_deref_mut() {
+                        ro.note_live(0, active_mode, active_dose);
+                    }
                 }
             }
-            let mut r = match ready.take() {
-                Some(verified) => verified,
+            let (mut r, step_dose) = match ready.take() {
+                Some(verified) => (verified, ready_dose.take().unwrap_or(active_dose)),
                 None => {
                     part(Phase::Draft);
                     let (inputs, origin) = prepare(
@@ -1128,7 +1168,7 @@ impl Resident<'_, '_> {
                     }
                     part(Phase::Verify);
                     kept.before_step(s, lane.pos)?;
-                    s.step(&mut lane, &next)?
+                    (s.step(&mut lane, &next)?, active_dose)
                 }
             };
             part(Phase::Readout);
@@ -1167,10 +1207,33 @@ impl Resident<'_, '_> {
             }
             let last = report.stopped_by_cancel || report.stopped_by_eos || budget.is_exhausted();
             let ids = &report.generated_tokens[report.generated_tokens.len() - n..];
-            if CAPTURE {
-                if let Some(capture) = capture.as_deref_mut() {
-                    let step = crate::engine::insight::direct::Step { lane: 0, pos: lane.pos, width: t as u32, committed: n, odd: false };
-                    capture.step(s.s, step, &block[..n], ids, &[])?;
+            let wants_steer = steer_readout.as_deref().is_some_and(|ro| ro.wants_readout(0));
+            if CAPTURE || wants_steer {
+                let hr = host_rows.as_deref_mut().ok_or("missing shared HostRows")?;
+                hr.begin_step();
+                if CAPTURE {
+                    if let Some(capture) = capture.as_deref_mut() {
+                        let step = crate::engine::insight::direct::Step { lane: 0, pos: lane.pos, width: t as u32, committed: n, odd: false };
+                        capture.step_on_rows(
+                            hr,
+                            step,
+                            &block[..n],
+                            ids,
+                            &[],
+                            |buf, off, len| s.s.download_range(buf, off, len).map_err(|e| e.to_string()),
+                        )?;
+                    }
+                }
+                if wants_steer {
+                    let ro = steer_readout.as_deref_mut().ok_or("missing Direct steering readout")?;
+                    ro.step_lane(
+                        s.s,
+                        hr,
+                        crate::engine::insight::direct::lanes::StepPlanes::Own { width: t as u32, odd: false },
+                        0,
+                        n,
+                        step_dose,
+                    )?;
                 }
             }
             if let Some(index) = &mut lookup {
@@ -1236,6 +1299,7 @@ impl Resident<'_, '_> {
                 next = inputs;
                 active_origin = origin;
                 ready = Some(verified);
+                ready_dose = Some(active_dose);
             } else {
                 if let Some(host) = remote {
                     report.stopped_by_cancel |= host.block(ids, drafted, insight)?;

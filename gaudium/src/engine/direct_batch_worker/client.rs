@@ -538,7 +538,7 @@ impl GenEngine for Proxy {
                     super::super::direct_steer::SteerStart::Fixed(d) => (d, false),
                     super::super::direct_steer::SteerStart::Auto { .. } => (0.0, true),
                 };
-                Some((Arc::clone(st), ver, res.start, last_dose, res.prior_verdict, probing))
+                Some((Arc::clone(st), ver, res.start, last_dose, res.mode, res.prior_verdict, probing))
             }
             None => None,
         };
@@ -558,12 +558,13 @@ impl GenEngine for Proxy {
         let run = (|| -> io::Result<Reply<GenReport>> {
             let mut steer_state = steer_init;
             let mut steer_live_overridden = false;
-            if let Some((_, _, start, _, _, _)) = &steer_state {
+            if let Some((_, _, start, _, mode, _, _)) = &steer_state {
                 match *start {
                     super::super::direct_steer::SteerStart::Fixed(dose) => {
                         self.link.tag(STEER_DOSE)?;
                         self.link.send_u64(ahead.unwrap_or(0) as u64)?;
                         self.link.send_f32(dose)?;
+                        self.link.tag(*mode)?;
                     }
                     super::super::direct_steer::SteerStart::Auto { reading, verdict_row } => {
                         self.link.tag(STEER_AUTO)?;
@@ -585,14 +586,7 @@ impl GenEngine for Proxy {
                 self.link.tag(u8::from(listed_pick::serves(p, self.spec.vocab)))?;
             }
             let mut p_wire = p.clone();
-            if !self.tapped {
-                super::super::direct_steer::note_untapped_insight(
-                    p.insight.as_ref(),
-                    steer_state.as_ref().map(|s| super::super::direct_steer::ResolvedStart {
-                        start: s.2,
-                        prior_verdict: s.4,
-                    }),
-                );
+            if !self.tapped && self.steer.is_none() {
                 p_wire.insight = None;
             }
             send_request(&mut self.link, prompt, &p_wire, &images, &clips)?;
@@ -628,7 +622,7 @@ impl GenEngine for Proxy {
                     STEER_VERDICT => {
                         let _lane = self.link.recv_u64()?;
                         let verdict = super::super::direct_steer::read_steer_verdict(&mut self.link.read)?;
-                        if let Some((st, _, _, last_dose, armed_slot, probing)) = steer_state.as_mut() {
+                        if let Some((st, _, _, last_dose, last_mode, armed_slot, probing)) = steer_state.as_mut() {
                             super::super::direct_steer::record_prompt_verdict(
                                 st,
                                 p.steer.as_ref(),
@@ -639,6 +633,11 @@ impl GenEngine for Proxy {
                             *probing = false;
                             if !steer_live_overridden {
                                 *last_dose = crate::steer::verdict_dose(&st.patch.rule, verdict.armed);
+                                *last_mode = if verdict.armed {
+                                    super::super::direct_steer::WIRE_MODE_AUTO_ARMED
+                                } else {
+                                    super::super::direct_steer::WIRE_MODE_AUTO_UNARMED
+                                };
                             }
                         } else if let Some(req) = &p.steer {
                             req.set_verdict(verdict.armed);
@@ -648,7 +647,7 @@ impl GenEngine for Proxy {
                         stopped |= cancel.is_some_and(|c| c.load(Ordering::Relaxed));
                         if stopped {
                             self.link.tag(STOP)?;
-                        } else if let Some((st, last_ver, _, last_dose, armed_slot, probing)) = steer_state
+                        } else if let Some((st, last_ver, _, last_dose, last_mode, armed_slot, probing)) = steer_state
                             .as_mut()
                             .filter(|_| super::super::direct_steer::follows_live_control(steer_ask.as_ref()))
                         {
@@ -661,11 +660,14 @@ impl GenEngine for Proxy {
                                     *probing = false;
                                 }
                                 let next_dose = super::super::direct_steer::resolve_live_dose(st, *armed_slot);
-                                if leave_probe || next_dose.to_bits() != last_dose.to_bits() {
+                                let next_mode = super::super::direct_steer::wire_mode_live(st, *armed_slot);
+                                if leave_probe || next_dose.to_bits() != last_dose.to_bits() || next_mode != *last_mode {
                                     *last_dose = next_dose;
+                                    *last_mode = next_mode;
                                     steer_live_overridden = true;
                                     self.link.tag(GO_DOSE)?;
                                     self.link.send_f32(next_dose)?;
+                                    self.link.tag(next_mode)?;
                                 } else {
                                     self.link.tag(GO)?;
                                 }
@@ -769,8 +771,8 @@ impl GenEngine for Proxy {
         // the drafts each lane verified and kept
         let mut drafts = vec![[0u64; 2]; b];
         let mut readouts: Vec<Readouts> = (0..b).map(|_| Readouts::default()).collect();
-        // Per-lane steering state: `(follows_live, last_version, last_dose, armed_verdict, probing)`.
-        let mut lane_steer: Vec<Option<(bool, u64, f32, Option<bool>, bool)>> = vec![None; b];
+        // Per-lane steering state: `(follows_live, last_version, last_dose, last_mode, armed_verdict, probing)`.
+        let mut lane_steer: Vec<Option<(bool, u64, f32, u8, Option<bool>, bool)>> = vec![None; b];
         let mut exclusive_active = false;
 
         let res = (|| -> Reply<()> {
@@ -848,7 +850,7 @@ impl GenEngine for Proxy {
                                                 super::super::direct_steer::SteerStart::Fixed(d) => d,
                                                 super::super::direct_steer::SteerStart::Auto { .. } => 0.0,
                                             };
-                                            Some((super::super::direct_steer::follows_live_control(ask.as_ref()), ver, res.start, last_dose, res.prior_verdict))
+                                            Some((super::super::direct_steer::follows_live_control(ask.as_ref()), ver, res, last_dose))
                                         }
                                         Err(e) => {
                                             end_job(&mut job, Err(e), None, None);
@@ -879,13 +881,10 @@ impl GenEngine for Proxy {
                             lane_steps[free_idx] = LaneSteps::default();
                             drafts[free_idx] = [0; 2];
                             readouts[free_idx] = Readouts::default();
-                            if let Some((follows, ver, start, last_dose, prior_verdict)) = init_steer {
-                                let probing = matches!(start, super::super::direct_steer::SteerStart::Auto { .. });
-                                lane_steer[free_idx] = Some((follows, ver, last_dose, prior_verdict, probing));
-                                admit_steers.push((
-                                    free_idx,
-                                    super::super::direct_steer::ResolvedStart { start, prior_verdict },
-                                ));
+                            if let Some((follows, ver, res, last_dose)) = init_steer {
+                                let probing = matches!(res.start, super::super::direct_steer::SteerStart::Auto { .. });
+                                lane_steer[free_idx] = Some((follows, ver, last_dose, res.mode, res.prior_verdict, probing));
+                                admit_steers.push((free_idx, res));
                             } else {
                                 lane_steer[free_idx] = None;
                             }
@@ -920,14 +919,14 @@ impl GenEngine for Proxy {
                 if !admits.is_empty() {
                     publish_views(&active, &prompt_lens, &generated, &reused, feed);
                 }
-                let mut live_doses: Vec<(usize, f32)> = Vec::new();
+                let mut live_doses: Vec<(usize, f32, u8)> = Vec::new();
                 if let Some(st) = &self.steer {
                     let cur_ver = st.version();
                     for idx in 0..b {
                         if active[idx].is_none() || admits.iter().any(|(i, _, _)| *i == idx) || cancels.contains(&idx) {
                             continue;
                         }
-                        if let Some((true, last_ver, last_dose, armed_slot, probing)) = lane_steer[idx].as_mut() {
+                        if let Some((true, last_ver, last_dose, last_mode, armed_slot, probing)) = lane_steer[idx].as_mut() {
                             if *last_ver != cur_ver {
                                 *last_ver = cur_ver;
                                 let ctl = st.control();
@@ -936,9 +935,11 @@ impl GenEngine for Proxy {
                                     *probing = false;
                                 }
                                 let next_dose = super::super::direct_steer::resolve_live_dose(st, *armed_slot);
-                                if leave_probe || next_dose.to_bits() != last_dose.to_bits() {
+                                let next_mode = super::super::direct_steer::wire_mode_live(st, *armed_slot);
+                                if leave_probe || next_dose.to_bits() != last_dose.to_bits() || next_mode != *last_mode {
                                     *last_dose = next_dose;
-                                    live_doses.push((idx, next_dose));
+                                    *last_mode = next_mode;
+                                    live_doses.push((idx, next_dose, next_mode));
                                 }
                             }
                         }
@@ -951,6 +952,7 @@ impl GenEngine for Proxy {
                                 self.link.tag(STEER_DOSE)?;
                                 self.link.send_u64(idx as u64)?;
                                 self.link.send_f32(dose)?;
+                                self.link.tag(resolved.mode)?;
                             }
                             super::super::direct_steer::SteerStart::Auto { reading, verdict_row } => {
                                 self.link.tag(STEER_AUTO)?;
@@ -959,10 +961,11 @@ impl GenEngine for Proxy {
                             }
                         }
                     }
-                    for &(idx, dose) in &live_doses {
+                    for &(idx, dose, mode) in &live_doses {
                         self.link.tag(STEER_DOSE_LIVE)?;
                         self.link.send_u64(idx as u64)?;
                         self.link.send_f32(dose)?;
+                        self.link.tag(mode)?;
                     }
                     if mask == 0 {
                         self.link.tag(LANE_STEP)?;
@@ -975,16 +978,10 @@ impl GenEngine for Proxy {
                     for (idx, images, clips) in &admits {
                         let job = active[*idx].as_ref().unwrap();
                         self.link.send_u64(*idx as u64)?;
-                        let stripped = if !self.tapped {
-                            if let Some(tap) = &job.params.insight {
-                                let resolved = admit_steers.iter().find(|&&(i, _)| i == *idx).map(|&(_, r)| r);
-                                super::super::direct_steer::note_untapped_insight(Some(tap), resolved);
-                                let mut p = job.params.clone();
-                                p.insight = None;
-                                Some(p)
-                            } else {
-                                None
-                            }
+                        let stripped = if !self.tapped && self.steer.is_none() && job.params.insight.is_some() {
+                            let mut p = job.params.clone();
+                            p.insight = None;
+                            Some(p)
                         } else {
                             None
                         };
@@ -1033,10 +1030,15 @@ impl GenEngine for Proxy {
                                 req.set_verdict(verdict.armed);
                             }
                         }
-                        if let (Some(st), Some(Some((_, _, last_dose, armed_slot, probing)))) = (&self.steer, lane_steer.get_mut(lane)) {
+                        if let (Some(st), Some(Some((_, _, last_dose, last_mode, armed_slot, probing)))) = (&self.steer, lane_steer.get_mut(lane)) {
                             *armed_slot = Some(verdict.armed);
                             *probing = false;
                             *last_dose = crate::steer::verdict_dose(&st.patch.rule, verdict.armed);
+                            *last_mode = if verdict.armed {
+                                super::super::direct_steer::WIRE_MODE_AUTO_ARMED
+                            } else {
+                                super::super::direct_steer::WIRE_MODE_AUTO_UNARMED
+                            };
                         }
                         continue;
                     }

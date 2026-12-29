@@ -103,7 +103,9 @@ pub fn serve_worker() -> Reply<()> {
 /// card grant and the reporter outlive its last drain.
 struct Server<const CAPTURE: bool> {
     resident: Resident,
+    host_rows: Option<crate::engine::insight::direct::host_rows::HostRows>,
     capture: Option<Capture>,
+    steer_readout: Option<crate::engine::direct_steer::SteerReadout>,
     owner: Owner,
     eos: Vec<i32>,
     ctx: usize,
@@ -120,8 +122,8 @@ struct Server<const CAPTURE: bool> {
     drafting: Option<(Drafting, usize)>,
     /// The drafts of the last step.
     drafted: Vec<i32>,
-    /// Initial steering start (fixed dose or `Mode::Auto` probe) sent ahead of the next request.
-    steer_next: crate::engine::direct_steer::SteerStart,
+    /// Initial steering start (fixed dose or `Mode::Auto` probe) and wire mode sent ahead of the next request.
+    steer_next: (crate::engine::direct_steer::SteerStart, u8),
     /// Active Phase-1 `Mode::Auto` probe `(reading, verdict_row)` on lane 0 (`None` once resolved).
     steer_auto_probe: Option<(Option<usize>, usize)>,
 }
@@ -260,6 +262,9 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
         self.resident.tap_end().map_err(|e| format!("Direct taps: {e}"))?;
         if CAPTURE {
             self.capture.as_mut().ok_or("missing Direct decode capture")?.end();
+        }
+        if let Some(ro) = self.steer_readout.as_mut() {
+            ro.end(0);
         }
         self.owner.retire(0);
         let (resume, common) = (lane.auxiliary.plan.resume, lane.auxiliary.plan.lcp);
@@ -430,11 +435,11 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
         std::mem::take(&mut self.drafted)
     }
 
-    fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Reply<()> {
+    fn set_steer_dose_next(&mut self, lane: usize, dose: f32, mode: u8) -> Reply<()> {
         if lane != 0 {
             return Err(format!("Gemma 4 Direct runs one lane, not {lane}"));
         }
-        self.steer_next = crate::engine::direct_steer::SteerStart::Fixed(dose);
+        self.steer_next = (crate::engine::direct_steer::SteerStart::Fixed(dose), mode);
         Ok(())
     }
 
@@ -442,11 +447,14 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
         if lane != 0 {
             return Err(format!("Gemma 4 Direct runs one lane, not {lane}"));
         }
-        self.steer_next = crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row };
+        self.steer_next = (
+            crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row },
+            crate::engine::direct_steer::WIRE_MODE_AUTO_UNARMED,
+        );
         Ok(())
     }
 
-    fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> Reply<()> {
+    fn set_steer_dose_live(&mut self, lane: usize, dose: f32, mode: u8) -> Reply<()> {
         if lane != 0 {
             return Err(format!("Gemma 4 Direct runs one lane, not {lane}"));
         }
@@ -456,11 +464,17 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
             // state so nothing from this request can ever be reused under a fixed-dose mark.
             self.kept.failed();
         }
+        if let Some(ro) = self.steer_readout.as_mut() {
+            ro.note_live(0, mode, self.resident.steer_current_dose());
+        }
         Ok(())
     }
 
     fn clear_all(&mut self) {
         self.steer_auto_probe = None;
+        if let Some(ro) = self.steer_readout.as_mut() {
+            ro.end(0);
+        }
         if let Some(lane) = self.lane.take() {
             if lane.pos < lane.prompt.len() {
                 self.kept.failed();
@@ -510,7 +524,13 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
             let clips = self.audio.as_mut().map(|x| std::mem::take(&mut x.next)).unwrap_or_default();
             let pads = (self.vision.as_ref().map_or([-1; 2], |v| v.spec.pads()), self.audio.as_ref().map(|x| x.input.pad));
             let sizes: (Vec<u64>, Vec<u64>) = (images.iter().map(|i| i.n_tokens() as u64).collect(), clips.iter().map(|c| c.tokens as u64).collect());
-            let start = std::mem::replace(&mut self.steer_next, crate::engine::direct_steer::SteerStart::Fixed(0.0));
+            let (start, wire_mode) = std::mem::replace(
+                &mut self.steer_next,
+                (
+                    crate::engine::direct_steer::SteerStart::Fixed(0.0),
+                    crate::engine::direct_steer::WIRE_MODE_OFF,
+                ),
+            );
             // What the request itself has wrong ends it alone: nothing of it has reached the card.
             let read = || {
                 let prompt = check_request(&a.prompt, &a.params, self.ctx, self.vocab)?;
@@ -575,6 +595,9 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
             self.owner.live.set_cached(plan.resume);
             let placed = self.encode(images, clips, &runs, blocks, encode_resume_for(probe.is_some(), plan.resume as usize))?;
             self.resident.tap_begin(params.insight.clone(), prompt.len()).map_err(|e| format!("Direct taps: {e}"))?;
+            if let Some(ro) = self.steer_readout.as_mut() {
+                ro.begin(0, params.insight.clone(), wire_mode, init_dose);
+            }
             if CAPTURE {
                 self.capture.as_mut().ok_or("missing Direct decode capture")?.begin(&a.prompt);
             }
@@ -599,6 +622,9 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
                 if before_pos <= vrow && vrow < after_pos {
                     self.steer_auto_probe = None;
                     let (verdict, mark) = self.resident.steer_eval_auto_1l(reading_idx, vrow)?;
+                    if let Some(ro) = self.steer_readout.as_mut() {
+                        ro.note_prompt_verdict(0, &verdict);
+                    }
                     steer_verdicts.push((0, verdict));
                     if verdict.armed && verdict.dose != 0.0 {
                         // Armed: discard unsteered probe state and restart prompt from row 0 at
@@ -668,14 +694,38 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
             r.tap_prefilled(lane.prompt.len(), lane.auxiliary.plan.resume);
         }
         let Taken { tokens, eos, full, stopped, own } = taken;
-        if CAPTURE && !reading && !tokens.is_empty() {
-            let capture = self.capture.as_mut().ok_or("missing Direct decode capture")?;
+        let wants_steer = self.steer_readout.as_ref().is_some_and(|ro| ro.wants_readout(0));
+        if (CAPTURE || wants_steer) && !reading && !tokens.is_empty() {
             let committed = tokens.len();
             let width = drafts.len() as u32 + 1;
-            let previous = lane.generated.len().checked_sub(committed + 1).and_then(|i| lane.generated.get(i)).ok_or("decode capture without its input token")?;
-            let inputs = std::iter::once(*previous).chain(drafts.iter().copied()).take(committed).collect::<Vec<_>>();
+            let host_rows = self.host_rows.as_mut().ok_or("missing shared HostRows")?;
             owner.lease.verify()?;
-            capture.step(&mut r.session, Step { lane: 0, pos: at, width, committed, odd: false }, &inputs, &tokens, &[])?;
+            host_rows.begin_step();
+            if CAPTURE {
+                let capture = self.capture.as_mut().ok_or("missing Direct decode capture")?;
+                let previous = lane.generated.len().checked_sub(committed + 1).and_then(|i| lane.generated.get(i)).ok_or("decode capture without its input token")?;
+                let inputs = std::iter::once(*previous).chain(drafts.iter().copied()).take(committed).collect::<Vec<_>>();
+                capture.step_on_rows(
+                    host_rows,
+                    Step { lane: 0, pos: at, width, committed, odd: false },
+                    &inputs,
+                    &tokens,
+                    &[],
+                    |buf, off, len| r.session.download_range(buf, off, len).map_err(|e| e.to_string()),
+                )?;
+            }
+            if wants_steer {
+                let applied = r.steer_current_dose();
+                let ro = self.steer_readout.as_mut().ok_or("missing Direct steering readout")?;
+                ro.step_lane(
+                    &mut r.session,
+                    host_rows,
+                    crate::engine::insight::direct::lanes::StepPlanes::Own { width, odd: false },
+                    0,
+                    committed,
+                    applied,
+                )?;
+            }
         }
         let tokens: Vec<(usize, i32)> = tokens.into_iter().map(|t| (0, t)).collect();
         // The card holds its own argmax; any other choice is written before a plain step.
@@ -769,21 +819,29 @@ impl<const CAPTURE: bool> BatchLaneServer for Server<CAPTURE> {
             report: None,
         });
         let widths: Vec<_> = resident.progs.as_ref().map_or_else(Vec::new, |p| Maker::ALL.map(|m| (m, p.steps.drafts(m))).into_iter().filter(|x| !x.1.is_empty()).collect());
-        let capture = if let Some(plan) = adm.capture.take() {
-            let ks = Maker::ALL.map(|maker| widths.iter().find(|(m, _)| *m == maker)
-                .map_or_else(Vec::new, |(_, ks)| ks.iter().map(|&k| k as u32).collect()));
-            let rows = super::draft::step_rows(&ks);
-            match super::taps::bind_capture(plan, &resident.layout, &rows, resident.hbm) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    let why = direct_owner::load_failed(e, resident.close());
-                    owner.live.set_phase("idle", "Gemma 4 Direct capture failed to open");
-                    return Err(why);
-                }
+        let ks = Maker::ALL.map(|maker| widths.iter().find(|(m, _)| *m == maker)
+            .map_or_else(Vec::new, |(_, ks)| ks.iter().map(|&k| k as u32).collect()));
+        let rows = super::draft::step_rows(&ks);
+        let capture_plan = adm.capture.take();
+        let host_rows = match super::taps::bind_host_rows(&resident.layout, &rows, resident.hbm, capture_plan.as_ref(), resident.steer_plan()) {
+            Ok(hr) => hr,
+            Err(e) => {
+                let why = direct_owner::load_failed(e, resident.close());
+                owner.live.set_phase("idle", "Gemma 4 Direct host row reader failed to bind");
+                return Err(why);
             }
-        } else { None };
+        };
+        let capture = match capture_plan.map(crate::engine::insight::direct::decode_capture::Plan::open_shared).transpose() {
+            Ok(c) => c,
+            Err(e) => {
+                let why = direct_owner::load_failed(e, resident.close());
+                owner.live.set_phase("idle", "Gemma 4 Direct capture failed to open");
+                return Err(why);
+            }
+        };
+        let steer_readout = resident.steer_plan().map(|p| crate::engine::direct_steer::SteerReadout::new(p, 1));
         let audio = adm.audio.map(|input| Audio { input, encoded: Kept::default(), next: Vec::new(), last: Vec::new() });
-        Ok(Self { resident, capture, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, audio, widths, drafting: None, drafted: Vec::new(), steer_next: crate::engine::direct_steer::SteerStart::Fixed(0.0), steer_auto_probe: None })
+        Ok(Self { resident, host_rows, capture, steer_readout, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, audio, widths, drafting: None, drafted: Vec::new(), steer_next: (crate::engine::direct_steer::SteerStart::Fixed(0.0), crate::engine::direct_steer::WIRE_MODE_OFF), steer_auto_probe: None })
     }
 
     fn close(self, _: Left) -> Reply<()> {

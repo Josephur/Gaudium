@@ -4267,6 +4267,10 @@ pub(super) struct ResidentModel {
     later: Option<(Arc<RowPageTexts>, Vec<StagedKernel>, Slots)>,
     /// Optional activation steering runtime (`--steer`).
     steer: Option<SteerRuntime>,
+    /// Shared host-side committed-row reader for decode capture and per-token steering readouts.
+    pub(super) host_rows: Option<crate::engine::insight::direct::host_rows::HostRows>,
+    /// Per-token host steering readout state (`None` when `--steer` is off).
+    steer_readout: Option<direct_steer::SteerReadout>,
     /// The other cards that read this load's prompts with it.
     pub(super) relay: Option<Relay>,
     /// Tokens of this request taken from the list of their row's best scores, and from the whole row.
@@ -4749,6 +4753,8 @@ impl ResidentModel {
             pending_taps,
             later: Some((row_texts.clone(), handles, slots)),
             steer: steer_rt,
+            host_rows: None,
+            steer_readout: None,
             relay: None,
             picked: [0; 2],
         };
@@ -4871,8 +4877,38 @@ impl ResidentModel {
         Ok(())
     }
 
+    /// Binds the shared [`HostRows`] reader and optional [`SteerReadout`] for decode capture and
+    /// per-token steering readouts (`None` when neither consumer is active).
+    pub(super) fn bind_host_rows(
+        &mut self,
+        capture: Option<&crate::engine::insight::direct::decode_capture::Plan>,
+        with_block: bool,
+        max_ctx: u64,
+    ) -> Result<()> {
+        let steer_plan = self.steer.as_ref().map(|rt| &rt.plan);
+        self.host_rows = super::taps::bind_host_rows(
+            &self.layout,
+            self.hbm,
+            with_block,
+            max_ctx,
+            capture,
+            steer_plan,
+        )?;
+        self.steer_readout = steer_plan.map(|p| direct_steer::SteerReadout::new(p, 1));
+        Ok(())
+    }
+
     /// A request starts: `tap` receives its readouts, if it asked for any.
-    pub(super) fn tap_begin(&mut self, tap: Option<InsightTap>, prompt: usize) -> Result<()> {
+    pub(super) fn tap_begin(
+        &mut self,
+        tap: Option<InsightTap>,
+        prompt: usize,
+        wire_mode: u8,
+        init_dose: f32,
+    ) -> Result<()> {
+        if let Some(ro) = &mut self.steer_readout {
+            ro.begin(0, tap.clone(), wire_mode, init_dose);
+        }
         if let Some(taps) = &mut self.taps {
             taps.begin(0, tap, Default::default())?;
             taps.run(prompt);
@@ -4893,6 +4929,22 @@ impl ResidentModel {
     /// the next decode program runs ([`Self::run_beside`]) or when the
     /// request ends.
     pub(super) fn tap_step(&mut self, pos: u32, width: u32, rows: usize) -> Result<()> {
+        if let Some(hr) = self.host_rows.as_mut() {
+            hr.begin_step();
+            if let Some(ro) = self.steer_readout.as_mut() {
+                if ro.wants_readout(0) {
+                    let applied = self.steer.as_ref().map_or(0.0, |s| s.current_dose(0));
+                    ro.step_lane(
+                        &mut self.session,
+                        hr,
+                        crate::engine::insight::direct::lanes::StepPlanes::Own { width, odd: false },
+                        0,
+                        rows,
+                        applied,
+                    )?;
+                }
+            }
+        }
         if let Some(taps) = &mut self.taps {
             let step = Step {
                 lane: 0,
@@ -4908,6 +4960,9 @@ impl ResidentModel {
 
     /// The request ended, however it ended.
     pub(super) fn tap_end(&mut self) -> Result<()> {
+        if let Some(ro) = &mut self.steer_readout {
+            ro.end(0);
+        }
         match &mut self.taps {
             Some(taps) => Ok(taps.end()?),
             None => Ok(()),
@@ -4928,6 +4983,16 @@ impl ResidentModel {
             Some(st) => Ok(st.update_dose(&mut self.session, 0, dose)?),
             None => Ok(false),
         }
+    }
+
+    /// Updates both device dose and readout mode when a live control word arrives.
+    pub(super) fn steer_update_mode(&mut self, dose: f32, wire_mode: u8) -> Result<bool> {
+        let changed = self.steer_update(dose)?;
+        let cur = self.steer_current_dose();
+        if let Some(ro) = &mut self.steer_readout {
+            ro.note_live(0, wire_mode, cur);
+        }
+        Ok(changed)
     }
 
     pub(super) fn steer_is_dirty(&self) -> bool {
@@ -4960,7 +5025,11 @@ impl ResidentModel {
         let off = self.layout.offset(base_span) + (row_in_src as u64) * row_bytes;
         let raw = self.session.download_range(self.hbm, off, row_bytes)?;
         let rt = self.steer.as_mut().ok_or("Muse Glimmer steering runtime missing")?;
-        Ok(rt.eval_auto_verdict(&mut self.session, 0, reading, &raw)?)
+        let (verdict, mark) = rt.eval_auto_verdict(&mut self.session, 0, reading, &raw)?;
+        if let Some(ro) = &mut self.steer_readout {
+            ro.note_prompt_verdict(0, &verdict);
+        }
+        Ok((verdict, mark))
     }
 
     /// When `GAUDIUM_STEER_VERIFY=1`, read back the unsteered input and steered output at the

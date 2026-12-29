@@ -375,6 +375,10 @@ struct Engine {
     /// Per-lane steering host state (`None` when `--steer` is not configured: zero allocations,
     /// zero per-admission writes, and zero per-round diagnostic checks on the off path).
     steer: Option<crate::engine::direct_steer::LaneSteerState>,
+    /// Shared host-side committed-row reader for per-token steering readouts (`None` when `--steer` is off).
+    host_rows: Option<crate::engine::insight::direct::host_rows::HostRows>,
+    /// Per-token steering readout state (`None` when `--steer` is off).
+    steer_readout: Option<crate::engine::direct_steer::SteerReadout>,
 }
 
 impl Engine {
@@ -825,6 +829,13 @@ impl LaneEngine for Engine {
         if let Some(taps) = lane_taps {
             taps.told(session, event, self.planes);
         }
+        if let (Some(ro), Some(rows), Some(st)) = (
+            self.steer_readout.as_mut(),
+            self.host_rows.as_mut(),
+            self.steer.as_ref(),
+        ) {
+            ro.told(session, rows, event, self.planes, st.active_doses());
+        }
     }
 
     fn progress(&mut self) -> LaneProgress<'_> {
@@ -858,6 +869,9 @@ impl LaneEngine for Engine {
             return Ok(None);
         };
         let (verdict, clean, mark) = self.resident.steer_eval_auto_lane(lane, reading, vrow)?;
+        if let Some(ro) = self.steer_readout.as_mut() {
+            ro.note_prompt_verdict(lane, &verdict);
+        }
         if verdict.armed && verdict.dose != 0.0 {
             if let Some(st) = &mut self.steer {
                 st.set_started(lane, clean, mark);
@@ -868,6 +882,9 @@ impl LaneEngine for Engine {
 
     fn lanes_cleared(&mut self) {
         self.owner.clear();
+        if let Some(ro) = self.steer_readout.as_mut() {
+            ro.clear_all();
+        }
         if let Some(st) = &mut self.steer {
             let resident = &mut self.resident;
             st.reset_all(|lane| resident.steer_set_lane(lane, 0.0).map(|_| ()));
@@ -938,12 +955,16 @@ impl LaneServer for Server {
         self.engine.check_steer_fault().map_err(|e| e.to_string())
     }
 
-    fn set_steer_dose_next(&mut self, lane: usize, dose: f32) -> Reply<()> {
+    fn set_steer_dose_next(&mut self, lane: usize, dose: f32, mode: u8) -> Reply<()> {
         self.engine.check_steer_fault().map_err(|e| e.to_string())?;
         let Some(st) = &mut self.engine.steer else {
             return Ok(());
         };
-        st.set_next(lane, dose)
+        st.set_next(lane, dose)?;
+        if let Some(ro) = self.engine.steer_readout.as_mut() {
+            ro.set_next(lane, mode, dose);
+        }
+        Ok(())
     }
 
     fn set_steer_auto_next(&mut self, lane: usize, reading: Option<usize>, verdict_row: usize) -> Reply<()> {
@@ -951,10 +972,14 @@ impl LaneServer for Server {
         let Some(st) = &mut self.engine.steer else {
             return Ok(());
         };
-        st.set_next_start(lane, crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row })
+        st.set_next_start(lane, crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row })?;
+        if let Some(ro) = self.engine.steer_readout.as_mut() {
+            ro.set_next(lane, crate::engine::direct_steer::WIRE_MODE_AUTO_UNARMED, 0.0);
+        }
+        Ok(())
     }
 
-    fn set_steer_dose_live(&mut self, lane: usize, dose: f32) -> Reply<()> {
+    fn set_steer_dose_live(&mut self, lane: usize, dose: f32, mode: u8) -> Reply<()> {
         self.engine.check_steer_fault().map_err(|e| e.to_string())?;
         let Some(st) = &mut self.engine.steer else {
             return Ok(());
@@ -963,6 +988,9 @@ impl LaneServer for Server {
         let (clean, _) = self.engine.resident.steer_set_lane(lane, dose)?;
         if st.note_live_dose(lane, clean) {
             self.lanes.steer_taint(lane);
+        }
+        if let Some(ro) = self.engine.steer_readout.as_mut() {
+            ro.note_live(lane, mode, clean);
         }
         Ok(())
     }
@@ -1001,6 +1029,24 @@ impl BatchLaneServer for Server {
         let widths = draft.first().zip(programs).map_or_else(Vec::new, |((own, _), p)| p.drafts(&own.ks));
         let media = images.map(|(geo, _)| Media::new(cfg, lanes, geo.spec, audio, resident.layout.d.image_blocks));
         let steer = resident.steer_digest().map(|_| crate::engine::direct_steer::LaneSteerState::new(lanes));
+        let (host_rows, steer_readout) = match (resident.steer_plan(), resident.lanes.as_ref()) {
+            (Some(plan), Some((own, lane_layout))) => {
+                let mut rows: Vec<u32> = std::iter::once(STEP_ROWS)
+                    .chain(widths.iter().map(|&k| k as u32 + 1))
+                    .collect();
+                rows.sort_unstable();
+                rows.dedup();
+                match super::taps::bind_lane_host_rows(&resident.layout, &rows, resident.hbm, (*own, lane_layout), Some(plan)) {
+                    Ok(hr) => (hr, Some(crate::engine::direct_steer::SteerReadout::new(plan, lanes))),
+                    Err(e) => {
+                        let why = direct_owner::load_failed(e, resident.close());
+                        owner.live.set_phase("idle", "Gemma 4 Direct load failed");
+                        return Err(why);
+                    }
+                }
+            }
+            _ => (None, None),
+        };
         let mut engine = Engine {
             resident,
             owner,
@@ -1016,6 +1062,8 @@ impl BatchLaneServer for Server {
             round: false,
             planes: StepPlanes::Shared(STEP_ROWS),
             steer,
+            host_rows,
+            steer_readout,
         };
         let (hosts, files) = match engine.saved(cfg, spec.fp8_weights) {
             Ok(both) => both,
