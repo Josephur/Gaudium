@@ -860,9 +860,8 @@ fn global_options_a_direct_load_does_not_take_are_refused_with_every_selector() 
             let args = [&front[..], &[mode, selector, "file"]].concat();
             let msg = c.reject(&args, &[]);
             assert!(msg.contains("without global runtime options"), "{args:?} {msg}");
-            // (`--generate` learns an owner that only the checkpoint names after the global options)
-            let inferred = selector == "--h6" && mode == "--generate";
-            assert_eq!(took_effect(&msg), inferred, "{args:?} {msg}");
+            // (also where only the checkpoint is going to name the owner)
+            assert!(!took_effect(&msg), "{args:?} {msg}");
         }
         // the threads of the weight load are taken by every one of them
         if cfg!(all(target_os = "linux", target_arch = "x86_64")) {

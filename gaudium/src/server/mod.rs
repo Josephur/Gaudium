@@ -109,8 +109,11 @@ mod context;
 mod setup;
 mod formats;
 mod registry;
+pub use direct::{
+    complete_direct_selection, run_alias_server, run_direct_server, run_dspine_server, run_managed_server_with_defaults,
+    run_routed_server, run_routed_server_with_defaults, DirectAliases, DirectDefaults,
+};
 pub use registry::{managed as registry_managed, require_model_alias};
-pub use direct::{complete_direct_selection, run_alias_server, run_direct_server, run_dspine_server, run_routed_server, DirectAliases};
 mod media_lease;
 pub use recipe_prepare::RecipePreparation;
 use recipe_prepare::{
