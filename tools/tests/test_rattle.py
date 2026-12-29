@@ -1006,6 +1006,14 @@ class ProveWrapperTests(unittest.TestCase):
             "logic_hashes": logic_file,
         }
 
+    def _bep_file(self, path: Path, *, include_digest: bool = True, include_length: bool = True) -> dict[str, str]:
+        entry: dict[str, str] = {"name": path.name, "uri": path.as_uri()}
+        if include_digest:
+            entry["digest"] = verify_mod.sha256_file(path)
+        if include_length:
+            entry["length"] = str(path.stat().st_size)
+        return entry
+
     def _bep_cmdline_event(
         self, compiler_label: str | None = "@rattle//:bootstrapped", extra_args: tuple[str, ...] = ()
     ) -> dict:
@@ -1038,6 +1046,8 @@ class ProveWrapperTests(unittest.TestCase):
         result_status: str = "PASSED",
         test_log_digest: str | None = None,
         compiler_label: str | None = "@rattle//:bootstrapped",
+        bind_all_artifacts: bool = True,
+        include_script_digest: bool = True,
     ) -> tuple[dict[str, Path], list[dict], list[str]]:
         bin_root = base / "bazel-out" / "k8-fastbuild" / "bin"
         pkg_dir = bin_root / pkg if pkg else bin_root
@@ -1160,9 +1170,40 @@ class ProveWrapperTests(unittest.TestCase):
                 "id": {"targetCompleted": {"label": target_label}},
                 "completed": {
                     "success": True,
-                    "importantOutput": [{"uri": script.as_uri()}],
+                    "importantOutput": [
+                        self._bep_file(
+                            script,
+                            include_digest=include_script_digest,
+                            include_length=include_script_digest,
+                        )
+                    ],
                 },
             },
+            *(
+                [
+                    {
+                        "id": {"namedSet": {"id": "all_test_artifacts"}},
+                        "namedSetOfFiles": {
+                            "files": [
+                                self._bep_file(test_list),
+                                self._bep_file(harness),
+                                self._bep_file(harness_verdict),
+                                self._bep_file(harness_theorem),
+                                self._bep_file(io_harness),
+                                *(
+                                    [self._bep_file(io_verdict), self._bep_file(io_theorem)]
+                                    if with_io_tests
+                                    else []
+                                ),
+                                self._bep_file(linked_theorem),
+                                self._bep_file(logic_file),
+                            ]
+                        },
+                    }
+                ]
+                if bind_all_artifacts
+                else []
+            ),
             {
                 "id": {"testResult": {"label": target_label, "run": 1, "shard": 1, "attempt": 1}},
                 "testResult": {
@@ -1217,7 +1258,7 @@ class ProveWrapperTests(unittest.TestCase):
                     self._bep_cmdline_event(),
                     {
                         "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
-                        "completed": {"success": True, "importantOutput": [{"uri": typing.as_uri()}]},
+                        "completed": {"success": True, "importantOutput": [self._bep_file(typing)]},
                     },
                 ]
                 destination = base / "shared logs" / "result.log"
@@ -1644,8 +1685,8 @@ class ProveWrapperTests(unittest.TestCase):
                     "id": {"namedSet": {"id": "0"}},
                     "namedSetOfFiles": {
                         "files": [
-                            {"uri": core_typing.as_uri()},
-                            {"uri": gaudium_typing.as_uri()},
+                            self._bep_file(core_typing),
+                            self._bep_file(gaudium_typing),
                         ]
                     },
                 },
@@ -1810,7 +1851,18 @@ class ProveWrapperTests(unittest.TestCase):
             )
             self.assertNotIn("claims=", p_stamp.stdout)
             p_candidate, candidate_report = self._run_prove_with_bep(
-                t / "candidate", events, extra_env={"GAUDIUM_OPENRATTLE_COMPILER_STAMP": other_stamp}
+                t / "candidate",
+                [
+                    events[0],
+                    {
+                        "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
+                        "completed": {
+                            "success": True,
+                            "importantOutput": [self._bep_file(typing_f)],
+                        },
+                    },
+                ],
+                extra_env={"GAUDIUM_OPENRATTLE_COMPILER_STAMP": other_stamp},
             )
             self.assertEqual(p_candidate.returncode, 0, p_candidate.stderr)
             self.assertIn("claims=740 axioms=0", p_candidate.stdout)
@@ -1915,10 +1967,20 @@ class ProveWrapperTests(unittest.TestCase):
                     "configured": {"targetKind": "_binary rule"},
                 },
                 {
+                    "id": {"namedSet": {"id": "prog_all"}},
+                    "namedSetOfFiles": {
+                        "files": [
+                            self._bep_file(fx["binary"]),
+                            self._bep_file(fx["theorem"]),
+                            self._bep_file(fx["logic_hashes"]),
+                        ]
+                    },
+                },
+                {
                     "id": {"targetCompleted": {"label": target}},
                     "completed": {
                         "success": True,
-                        "importantOutput": [{"uri": fx["binary"].as_uri()}],
+                        "importantOutput": [self._bep_file(fx["binary"])],
                     },
                 },
             ]
@@ -1993,10 +2055,20 @@ class ProveWrapperTests(unittest.TestCase):
                     "configured": {"targetKind": "_binary rule"},
                 },
                 {
+                    "id": {"namedSet": {"id": "sub_all"}},
+                    "namedSetOfFiles": {
+                        "files": [
+                            self._bep_file(sub_fx["binary"]),
+                            self._bep_file(sub_fx["theorem"]),
+                            self._bep_file(sub_fx["logic_hashes"]),
+                        ]
+                    },
+                },
+                {
                     "id": {"targetCompleted": {"label": sub_target}},
                     "completed": {
                         "success": True,
-                        "importantOutput": [{"uri": sub_fx["binary"].as_uri()}],
+                        "importantOutput": [self._bep_file(sub_fx["binary"])],
                     },
                 },
             ]
@@ -2438,7 +2510,7 @@ class ProveWrapperTests(unittest.TestCase):
                 self._bep_cmdline_event(),
                 {
                     "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
-                    "completed": {"success": True, "importantOutput": [{"uri": typing_f.as_uri()}]},
+                    "completed": {"success": True, "importantOutput": [self._bep_file(typing_f)]},
                 },
             ]
             p_lib_logic, _ = self._run_prove_with_bep(lib_dir / "run", lib_events)
@@ -2457,7 +2529,7 @@ class ProveWrapperTests(unittest.TestCase):
                 self._bep_cmdline_event(),
                 {
                     "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
-                    "completed": {"success": True, "importantOutput": [{"uri": typing_f.as_uri()}]},
+                    "completed": {"success": True, "importantOutput": [self._bep_file(typing_f)]},
                 },
             ]
             p_lib_ok, _ = self._run_prove_with_bep(t / "bep_lib_ok", lib_events)
@@ -2488,7 +2560,7 @@ class ProveWrapperTests(unittest.TestCase):
                     "id": {"targetCompleted": {"label": "//:app"}},
                     "completed": {
                         "success": True,
-                        "importantOutput": [{"uri": prog_fx["binary"].as_uri()}],
+                        "importantOutput": [self._bep_file(prog_fx["binary"])],
                     },
                 },
             ]
@@ -2869,7 +2941,12 @@ class ProveWrapperTests(unittest.TestCase):
             for key in ("binary", "verdict", "theorem", "logic_hashes"):
                 self.assertEqual(
                     rep_ok["evidence_scope"]["bep_artifact_bindings"][key],
-                    {"bep_digest_verified": True, "bep_length_verified": True},
+                    {
+                        "bep_digest_verified": True,
+                        "bep_length_verified": True,
+                        "invocation_bound": True,
+                        "binding_mechanism": "bep_digest",
+                    },
                 )
 
             # Review repro: replace BOTH executable and `.verdict` with `/bin/true` (different
@@ -2943,7 +3020,9 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertNotEqual(p_conflict.returncode, 0)
             self.assertIn("conflicting BEP digests", p_conflict.stderr)
 
-            # Partial BEP digest coverage reports missing digests truthfully without overstating.
+            # Partial BEP digest coverage on secondary sibling (logic.hashes lacks BEP digest,
+            # while primary binary + byte-identical verdict are bound): MUST emit status='partial',
+            # verified_proof_kind=None, produces_executable=False (NEVER status='passed'!).
             partial_events = [
                 prog_events[0],
                 prog_events[1],
@@ -2970,34 +3049,57 @@ class ProveWrapperTests(unittest.TestCase):
                 },
             )
             self.assertEqual(p_partial.returncode, 0, p_partial.stderr)
+            self.assertIn("status=partial", p_partial.stdout)
+            self.assertIn("verified_proof_kind=none", p_partial.stdout)
+            self.assertIn("PARTIAL:", p_partial.stderr)
             rep_partial = json.loads(r_partial.read_text(encoding="utf-8"))
+            self.assertEqual(rep_partial["status"], "partial")
+            self.assertEqual(rep_partial["verification_level"], "partial_unbound_artifacts")
+            self.assertIsNone(rep_partial["verified_proof_kind"])
+            self.assertFalse(rep_partial["produces_executable"])
+            self.assertFalse(rep_partial["evidence_scope"]["all_essential_artifacts_invocation_bound"])
+            self.assertEqual(rep_partial["evidence_scope"]["unbound_essential_artifacts"], ["logic_hashes"])
+            self.assertEqual(
+                rep_partial["evidence_scope"]["invocation_bound_artifacts"],
+                ["binary", "theorem", "verdict"],
+            )
             self.assertFalse(rep_partial["evidence_scope"]["all_checked_artifacts_bep_digest_bound"])
             self.assertEqual(rep_partial["evidence_scope"]["artifacts_without_bep_digest"], ["logic_hashes"])
+
+            # Missing BEP digest OR length on primary target output MUST FAIL CLOSED (exit 1,
+            # status='failed', verified_proof_kind=None) across library, program, and test modes!
+            no_digest_prog_events = [
+                prog_events[0],
+                prog_events[1],
+                {
+                    "id": {"targetCompleted": {"label": target}},
+                    "completed": {
+                        "success": True,
+                        "importantOutput": [self._bep_file(fx["binary"], include_digest=False)],
+                    },
+                },
+            ]
+            p_nodig_prog, r_nodig_prog = self._run_prove_with_bep(
+                t / "prog_no_digest",
+                no_digest_prog_events,
+                extra_env={
+                    "RATTLE_PROVE_DIR": str(ws),
+                    "RATTLE_PROVE_TARGET": target,
+                    "RATTLE_PROVE_MODE": "program",
+                },
+            )
+            self.assertEqual(p_nodig_prog.returncode, 1)
+            self.assertIn("BEP did not record required digest and length", p_nodig_prog.stderr)
+            rep_nodig_prog = json.loads(r_nodig_prog.read_text(encoding="utf-8"))
+            self.assertEqual(rep_nodig_prog["status"], "failed")
+            self.assertIsNone(rep_nodig_prog["verified_proof_kind"])
 
             # 2. Test mode: BEP binds script, test-list, harness, verdict, theorem, linked-theorem,
             #    logic.hashes; testResult.testActionOutput omits digest (matching real Bazel 9.4.0).
             test_target = "//:direct_planner_test"
-            t_paths, t_events, t_stdout = self._write_proved_test_fixture(
+            t_paths, t_events_bound, t_stdout = self._write_proved_test_fixture(
                 t / "tst_bind", target_name="direct_planner_test", crate="direct_planner"
             )
-            t_events_bound = [
-                *t_events,
-                {
-                    "id": {"namedSet": {"id": "all_test_artifacts"}},
-                    "namedSetOfFiles": {
-                        "files": [
-                            bep_file(t_paths["script"]),
-                            bep_file(t_paths["test_list"]),
-                            bep_file(t_paths["harness"]),
-                            bep_file(t_paths["harness_verdict"]),
-                            bep_file(t_paths["harness_theorem"]),
-                            bep_file(t_paths["io_harness"]),
-                            bep_file(t_paths["linked_theorem"]),
-                            bep_file(t_paths["logic_hashes"]),
-                        ]
-                    },
-                },
-            ]
             p_tok, r_tok = self._run_prove_with_bep(
                 t / "tst_bind_ok",
                 t_events_bound,
@@ -3010,10 +3112,67 @@ class ProveWrapperTests(unittest.TestCase):
             )
             self.assertEqual(p_tok.returncode, 0, p_tok.stderr)
             rep_tok = json.loads(r_tok.read_text(encoding="utf-8"))
+            self.assertEqual(rep_tok["status"], "passed")
+            self.assertEqual(rep_tok["verified_proof_kind"], "proved_test_verdict")
+            self.assertTrue(rep_tok["evidence_scope"]["all_essential_artifacts_invocation_bound"])
+            self.assertEqual(rep_tok["evidence_scope"]["unbound_essential_artifacts"], [])
             self.assertFalse(rep_tok["evidence_scope"]["all_checked_artifacts_bep_digest_bound"])
             self.assertEqual(rep_tok["evidence_scope"]["artifacts_without_bep_digest"], ["test_log"])
+            self.assertEqual(
+                rep_tok["evidence_scope"]["bep_artifact_bindings"]["test_log"]["binding_mechanism"],
+                "invocation_private_test_output",
+            )
             self.assertTrue(rep_tok["evidence_scope"]["bep_artifact_bindings"]["harness"]["bep_digest_verified"])
             self.assertTrue(rep_tok["evidence_scope"]["bep_artifact_bindings"]["test_script"]["bep_digest_verified"])
+
+            # Test mode when BEP omits runfile digests (real Bazel 9.4.0 behavior): reports partial
+            # without a verified verdict; omitting primary script digest fails closed completely.
+            _, t_partial_ev, t_partial_out = self._write_proved_test_fixture(
+                t / "tst_partial",
+                target_name="direct_planner_test",
+                crate="direct_planner",
+                bind_all_artifacts=False,
+            )
+            p_tpart, r_tpart = self._run_prove_with_bep(
+                t / "tst_partial_run",
+                t_partial_ev,
+                stdout_lines=t_partial_out,
+                extra_env={
+                    "RATTLE_PROVE_DIR": str(ws),
+                    "RATTLE_PROVE_TARGET": test_target,
+                    "RATTLE_PROVE_MODE": "test",
+                },
+            )
+            self.assertEqual(p_tpart.returncode, 0, p_tpart.stderr)
+            rep_tpart = json.loads(r_tpart.read_text(encoding="utf-8"))
+            self.assertEqual(rep_tpart["status"], "partial")
+            self.assertIsNone(rep_tpart["verified_proof_kind"])
+            self.assertEqual(
+                rep_tpart["evidence_scope"]["invocation_bound_artifacts"],
+                ["test_log", "test_script"],
+            )
+            self.assertIn("harness", rep_tpart["evidence_scope"]["unbound_essential_artifacts"])
+
+            _, t_nodig_ev, t_nodig_out = self._write_proved_test_fixture(
+                t / "tst_nodig",
+                target_name="direct_planner_test",
+                crate="direct_planner",
+                bind_all_artifacts=False,
+                include_script_digest=False,
+            )
+            p_tnodig, r_tnodig = self._run_prove_with_bep(
+                t / "tst_nodig_run",
+                t_nodig_ev,
+                stdout_lines=t_nodig_out,
+                extra_env={
+                    "RATTLE_PROVE_DIR": str(ws),
+                    "RATTLE_PROVE_TARGET": test_target,
+                    "RATTLE_PROVE_MODE": "test",
+                },
+            )
+            self.assertEqual(p_tnodig.returncode, 1)
+            self.assertIn("BEP did not record required digest and length", p_tnodig.stderr)
+            self.assertEqual(json.loads(r_tnodig.read_text(encoding="utf-8"))["status"], "failed")
 
             # Replacing runner script after BEP emission with a syntactically valid 2-line script
             # fails closed via BEP digest/length binding.
@@ -3099,14 +3258,78 @@ class ProveWrapperTests(unittest.TestCase):
                 self.assertIsNone(rep_mut["verified_proof_kind"], mode_name)
                 self.assertIsNone(rep_mut["evidence_scope"]["bep_artifact_bindings"], mode_name)
 
+            # Library mode with BEP digest ONLY on typing cryptographically binds theorem + logic.hashes
+            # (passes fully), whereas omitting typing's BEP digest fails closed. Also verify `.bzl`
+            # build-definition drift fails closed while `bazel-*` output dirs do not cause false drift.
+            self._write_logic_hashes(lib_bin, PROOF_LOGIC)
+            ws_bzl = t / "ws_bzl"
+            ws_bzl.mkdir()
+            bzl_file = ws_bzl / "defs.bzl"
+            bzl_file.write_text("X = 1\n", encoding="utf-8")
+            bazel_out_hook = (
+                f"(Path({str(ws_bzl)!r}) / 'bazel-out').mkdir(exist_ok=True)\n"
+                f"(Path({str(ws_bzl)!r}) / 'bazel-out' / 'ignored.bzl').write_text('Z = 1\\n', encoding='utf-8')\n"
+            )
+            p_lib_crypt, r_lib_crypt = self._run_prove_with_bep(
+                t / "lib_crypt_ok",
+                lib_events,
+                after_output=bazel_out_hook,
+                extra_env={"RATTLE_PROVE_DIR": str(ws_bzl)},
+            )
+            self.assertEqual(p_lib_crypt.returncode, 0, p_lib_crypt.stderr)
+            rep_lc = json.loads(r_lib_crypt.read_text(encoding="utf-8"))
+            self.assertEqual(rep_lc["status"], "passed")
+            self.assertEqual(rep_lc["verified_proof_kind"], "library_theorem_only")
+            self.assertTrue(rep_lc["workspace_sources_stable"])
+            self.assertTrue(rep_lc["evidence_scope"]["all_essential_artifacts_invocation_bound"])
+            self.assertEqual(
+                rep_lc["evidence_scope"]["bep_artifact_bindings"]["theorem"]["binding_mechanism"],
+                "cryptographically_bound_to_bep_typing",
+            )
+            self.assertEqual(
+                rep_lc["evidence_scope"]["bep_artifact_bindings"]["logic_hashes"]["binding_mechanism"],
+                "cryptographically_bound_to_bep_typing",
+            )
+
+            bzl_mut_hook = f"Path({str(bzl_file)!r}).write_text('X = 2\\n', encoding='utf-8')\n"
+            p_bzl_mut, r_bzl_mut = self._run_prove_with_bep(
+                t / "lib_bzl_mut",
+                lib_events,
+                after_output=bzl_mut_hook,
+                extra_env={"RATTLE_PROVE_DIR": str(ws_bzl)},
+            )
+            self.assertEqual(p_bzl_mut.returncode, 1)
+            self.assertIn("workspace sources changed during proof run", p_bzl_mut.stderr)
+            self.assertFalse(json.loads(r_bzl_mut.read_text(encoding="utf-8"))["workspace_sources_stable"])
+
+            lib_no_dig = [
+                self._bep_cmdline_event(),
+                {
+                    "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
+                    "completed": {
+                        "success": True,
+                        "importantOutput": [self._bep_file(lib_typ, include_digest=False)],
+                    },
+                },
+            ]
+            p_lib_nodig, r_lib_nodig = self._run_prove_with_bep(
+                t / "lib_no_digest", lib_no_dig, extra_env={"RATTLE_PROVE_DIR": str(ws_bzl)}
+            )
+            self.assertEqual(p_lib_nodig.returncode, 1)
+            self.assertIn("BEP did not record required digest and length", p_lib_nodig.stderr)
+            self.assertEqual(json.loads(r_lib_nodig.read_text(encoding="utf-8"))["status"], "failed")
+
     def test_verify_and_prove_clear_stale_reports_on_bad_argv_and_closed_stdout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             verify_bin = str(RATTLE_TOOLS / "verify")
 
-            # 1. Seeded --json-out is removed on malformed argv, unknown options, and missing required flags.
+            # 1. Seeded --json-out is removed on malformed argv, unknown options, early parse errors
+            #    even when `--help` appears later, and missing required flags.
             for label, argv_tail in (
                 ("bad_jobs_type", ["--json-out", "{out}", "--jobs", "oops"]),
+                ("bad_jobs_before_help", ["--jobs", "oops", "--help", "--json-out", "{out}"]),
+                ("bad_mem_before_help", ["--memory-mb", "oops", "--help", "--json-out={out}"]),
                 ("unknown_opt_eq", ["--json-out={out}", "--no-such-flag"]),
                 ("missing_bazel_root", ["--json-out", "{out}"]),
                 ("abbrev_rejected", ["--json-out", "{out}", "--jobs", "2", "--bazel-ro", str(t)]),

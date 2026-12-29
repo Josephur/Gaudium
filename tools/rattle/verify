@@ -925,8 +925,20 @@ def _verify_library_target(
     typing_sha = sha256_file(typing_file)
     theorem_sha = sha256_file(theorem_file)
     bep_bindings = {
-        "typing": check_bep_file_binding(typing_file, bep, f"{target} typing", actual_sha256=typing_sha),
-        "theorem": check_bep_file_binding(theorem_file, bep, f"{target} theorem", actual_sha256=theorem_sha),
+        "typing": check_bep_file_binding(
+            typing_file,
+            bep,
+            f"{target} typing",
+            actual_sha256=typing_sha,
+            require_bep_digest=True,
+        ),
+        "theorem": check_bep_file_binding(
+            theorem_file,
+            bep,
+            f"{target} theorem",
+            actual_sha256=theorem_sha,
+            secondary_binding="cryptographically_bound_to_bep_typing",
+        ),
     }
 
     return {
@@ -1091,13 +1103,18 @@ def run_fixture_suite(
     )
     proved_verdict_record["bep_artifact_bindings"] = {
         "binary": check_bep_file_binding(
-            proved_bin, proved_bep, f"{proved_target} executable", actual_sha256=proved_verdict_record["binary_sha256"]
+            proved_bin,
+            proved_bep,
+            f"{proved_target} executable",
+            actual_sha256=proved_verdict_record["binary_sha256"],
+            require_bep_digest=True,
         ),
         "verdict": check_bep_file_binding(
             proved_bin.with_name(f"{proved_bin.name}.verdict"),
             proved_bep,
             f"{proved_target} verdict",
             actual_sha256=proved_verdict_record["verdict_sha256"],
+            secondary_binding="byte_identical_to_bep_binary",
         ),
         "theorem": check_bep_file_binding(
             proved_bin.with_name(f"{proved_bin.name}.theorem"),
@@ -1137,12 +1154,14 @@ def run_fixture_suite(
             unproved_bep,
             f"{unproved_target} executable",
             actual_sha256=skipped_proof_record["binary_sha256"],
+            require_bep_digest=True,
         ),
         "unproved": check_bep_file_binding(
             unproved_bin.with_name(f"{unproved_bin.name}.unproved"),
             unproved_bep,
             f"{unproved_target} unproved",
             actual_sha256=skipped_proof_record["unproved_artifact_sha256"],
+            secondary_binding="byte_identical_to_bep_binary",
         ),
     }
 
@@ -1263,10 +1282,8 @@ def run_fixture_suite(
 
 
 def _clear_requested_json_out(raw_argv: list[str]) -> None:
-    """Remove any seeded `--json-out` file before argparse runs so malformed argv cannot leave it."""
+    """Remove any seeded `--json-out` file when argument parsing or execution fails."""
     pre_dd = raw_argv[: raw_argv.index("--")] if "--" in raw_argv else raw_argv
-    if "-h" in pre_dd or "--help" in pre_dd:
-        return
     i = 0
     while i < len(pre_dd):
         tok = pre_dd[i]
@@ -1288,9 +1305,6 @@ def _clear_requested_json_out(raw_argv: list[str]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    # Clear any pre-existing --json-out before argument parsing so invalid options,
-    # bad types (e.g. --jobs oops), or missing required flags never leave a stale report.
-    _clear_requested_json_out(raw_argv)
 
     parser = argparse.ArgumentParser(
         description="Verify OpenRattle toolchain identity, link modes, proofs, and ASM vs reference execution.",
@@ -1352,9 +1366,17 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Write the JSON qualification report to this file.",
     )
-    args = parser.parse_args(raw_argv)
+    try:
+        args = parser.parse_args(raw_argv)
+    except SystemExit as exc:
+        # Preserve an existing --json-out only when --help/-h actually succeeded (exit 0);
+        # any parse failure (including `--jobs oops --help --json-out ...`) clears it.
+        if exc.code not in (0, None):
+            _clear_requested_json_out(raw_argv)
+        raise
 
-    # Also unlink resolved target in case argparse accepted another form.
+    # Clear any pre-existing --json-out before running checks or semantic argument validation.
+    _clear_requested_json_out(raw_argv)
     if args.json_out is not None and (args.json_out.is_file() or args.json_out.is_symlink()):
         args.json_out.unlink(missing_ok=True)
 

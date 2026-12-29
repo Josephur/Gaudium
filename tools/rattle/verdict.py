@@ -117,13 +117,27 @@ def sha256_file(path: Path) -> str:
 
 def sha256_workspace_inputs(root: Path, *, include_c: bool = False) -> str:
     h = hashlib.sha256()
-    exts = {".rt", ".rs", ".antt"} | ({".c", ".h"} if include_c else set())
-    names = {"BUILD.bazel", "MODULE.bazel", "BUILD"}
-    files = sorted(
-        p.relative_to(root)
-        for p in root.rglob("*")
-        if p.is_file() and (p.suffix in exts or p.name in names)
-    )
+    exts = {".rt", ".rs", ".antt", ".bzl", ".bazel"} | ({".c", ".h"} if include_c else set())
+    names = {
+        "BUILD.bazel",
+        "MODULE.bazel",
+        "MODULE.bazel.lock",
+        "BUILD",
+        "WORKSPACE",
+        "WORKSPACE.bazel",
+        ".bazelrc",
+        ".bazelversion",
+    }
+    files: list[Path] = []
+    for p in root.rglob("*"):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(root)
+        if any(part == ".git" or part.startswith("bazel-") for part in rel.parts):
+            continue
+        if p.suffix in exts or p.name in names:
+            files.append(rel)
+    files.sort()
     for rel in files:
         digest = sha256_file(root / rel)
         h.update(f"{digest}  {rel.as_posix()}\n".encode("utf-8"))
@@ -244,32 +258,53 @@ def check_bep_file_binding(
     label: str,
     *,
     actual_sha256: str | None = None,
-) -> dict[str, bool]:
+    require_bep_digest: bool = False,
+    secondary_binding: str | None = None,
+) -> dict[str, Any]:
     """Bind an on-disk artifact to any digest/length recorded for it in BEP."""
     if not path.is_file():
         raise RuntimeError(f"{label}: expected artifact {path.name} is missing")
     actual_size = path.stat().st_size
     actual_sha = actual_sha256 if actual_sha256 is not None else sha256_file(path)
     meta = bep_info.get("file_metadata", {}).get(path.resolve())
-    if meta is None:
-        return {"bep_digest_verified": False, "bep_length_verified": False}
-    if meta.get("conflicts"):
-        raise RuntimeError(f"{label}: {'; '.join(meta['conflicts'])}")
-    exp_len = meta.get("length")
-    if exp_len is not None and actual_size != exp_len:
+    exp_len: int | None = None
+    exp_digest: str | None = None
+    if meta is not None:
+        if meta.get("conflicts"):
+            raise RuntimeError(f"{label}: {'; '.join(meta['conflicts'])}")
+        exp_len = meta.get("length")
+        if exp_len is not None and actual_size != exp_len:
+            raise RuntimeError(
+                f"{label}: on-disk {path.name} size {actual_size} does not match BEP length {exp_len} "
+                "(artifact may have been modified after Bazel exited)"
+            )
+        exp_digest = meta.get("digest")
+        if exp_digest is not None and actual_sha != exp_digest:
+            raise RuntimeError(
+                f"{label}: on-disk {path.name} sha256 {actual_sha} does not match BEP digest "
+                f"{exp_digest} (artifact may have been modified after Bazel exited)"
+            )
+    bep_digest_verified = exp_digest is not None
+    bep_length_verified = exp_len is not None
+    if require_bep_digest and (not bep_digest_verified or not bep_length_verified):
         raise RuntimeError(
-            f"{label}: on-disk {path.name} size {actual_size} does not match BEP length {exp_len} "
-            "(artifact may have been modified after Bazel exited)"
+            f"{label}: BEP did not record required digest and length for {path.name}; "
+            "cannot bind primary target output to this Bazel invocation"
         )
-    exp_digest = meta.get("digest")
-    if exp_digest is not None and actual_sha != exp_digest:
-        raise RuntimeError(
-            f"{label}: on-disk {path.name} sha256 {actual_sha} does not match BEP digest "
-            f"{exp_digest} (artifact may have been modified after Bazel exited)"
-        )
+    if bep_digest_verified:
+        binding_mechanism = "bep_digest"
+        invocation_bound = True
+    elif secondary_binding is not None:
+        binding_mechanism = secondary_binding
+        invocation_bound = True
+    else:
+        binding_mechanism = "on_disk_checked_no_bep_digest"
+        invocation_bound = False
     return {
-        "bep_digest_verified": exp_digest is not None,
-        "bep_length_verified": exp_len is not None,
+        "bep_digest_verified": bep_digest_verified,
+        "bep_length_verified": bep_length_verified,
+        "invocation_bound": invocation_bound,
+        "binding_mechanism": binding_mechanism,
     }
 
 
@@ -1153,7 +1188,11 @@ def _check_bep_test_execution(
         expected_test_log_digest=next(iter(expected_digests), None),
     )
     test_log_binding = check_bep_file_binding(
-        log_paths[0], bep_info, f"{target} test.log", actual_sha256=parsed["test_log_sha256"]
+        log_paths[0],
+        bep_info,
+        f"{target} test.log",
+        actual_sha256=parsed["test_log_sha256"],
+        secondary_binding="invocation_private_test_output",
     )
     return {
         "overall_status": summary["overall_status"],
@@ -1224,7 +1263,7 @@ def evaluate_prove_run(
     tested_crate_theorem_sha: str | None = None
     tested_crate_theorem: dict[str, Any] | None = None
     tests_info: dict[str, Any] | None = None
-    bep_artifact_bindings: dict[str, dict[str, bool]] = {}
+    bep_artifact_bindings: dict[str, dict[str, Any]] = {}
 
     try:
         _, target_name = target_pkg_and_name(target)
@@ -1334,18 +1373,20 @@ def evaluate_prove_run(
                                     f"{cand_theorem['item_axioms'] + cand_theorem['listed_axioms'] + cand_theorem['logic_axioms']}"
                                 )
                             try:
-                                cand_bindings: dict[str, dict[str, bool]] = {
+                                cand_bindings: dict[str, dict[str, Any]] = {
                                     "typing": check_bep_file_binding(
                                         typing_file,
                                         bep_info,
                                         f"{target} typing",
                                         actual_sha256=cand_typing_sha,
+                                        require_bep_digest=True,
                                     ),
                                     "theorem": check_bep_file_binding(
                                         theorem_file,
                                         bep_info,
                                         f"{target} theorem",
                                         actual_sha256=cand_theorem_sha,
+                                        secondary_binding="cryptographically_bound_to_bep_typing",
                                     ),
                                 }
                                 bin_root = resolve_bazel_bin_root(typing_file, target)
@@ -1353,17 +1394,19 @@ def evaluate_prove_run(
                                 if logic_path.is_file():
                                     logic_info = read_checked_logic_hashes(bin_root)
                                     cand_logic_sha = logic_info["sha256"]
-                                    cand_bindings["logic_hashes"] = check_bep_file_binding(
-                                        logic_info["path"],
-                                        bep_info,
-                                        f"{target} logic.hashes",
-                                        actual_sha256=cand_logic_sha,
-                                    )
                                     if cand_theorem["logic_sha256"] != cand_logic_sha:
                                         failure_reasons.append(
                                             f"logic list of {theorem_file.name} "
                                             f"(sha256 {cand_theorem['logic_sha256']}) does not match "
                                             f"{logic_info['source']} (sha256 {cand_logic_sha})"
+                                        )
+                                    else:
+                                        cand_bindings["logic_hashes"] = check_bep_file_binding(
+                                            logic_info["path"],
+                                            bep_info,
+                                            f"{target} logic.hashes",
+                                            actual_sha256=cand_logic_sha,
+                                            secondary_binding="cryptographically_bound_to_bep_typing",
                                         )
                             except (RuntimeError, ValueError) as exc:
                                 failure_reasons.append(str(exc))
@@ -1391,10 +1434,18 @@ def evaluate_prove_run(
                     theorem_file = binary.with_name(f"{binary.name}.theorem")
                     cand_bindings = {
                         "binary": check_bep_file_binding(
-                            binary, bep_info, f"{target} executable", actual_sha256=checked["binary_sha256"]
+                            binary,
+                            bep_info,
+                            f"{target} executable",
+                            actual_sha256=checked["binary_sha256"],
+                            require_bep_digest=True,
                         ),
                         "verdict": check_bep_file_binding(
-                            verdict_file, bep_info, f"{target} verdict", actual_sha256=checked["verdict_sha256"]
+                            verdict_file,
+                            bep_info,
+                            f"{target} verdict",
+                            actual_sha256=checked["verdict_sha256"],
+                            secondary_binding="byte_identical_to_bep_binary",
                         ),
                         "theorem": check_bep_file_binding(
                             theorem_file, bep_info, f"{target} theorem", actual_sha256=checked["theorem_sha256"]
@@ -1461,12 +1512,25 @@ def evaluate_prove_run(
                     cand_tests_info = _check_bep_test_execution(
                         bep_info, target, test_list_info, log_path=log_path
                     )
+                    harness_binding = check_bep_file_binding(
+                        paths["harness"],
+                        bep_info,
+                        f"{target} harness",
+                        actual_sha256=cand_harness_info["binary_sha256"],
+                    )
+                    io_harness_binding = check_bep_file_binding(
+                        paths["io_harness"],
+                        bep_info,
+                        f"{target} io_harness",
+                        actual_sha256=cand_io_harness_info["binary_sha256"],
+                    )
                     cand_bindings = {
                         "test_script": check_bep_file_binding(
                             script_path,
                             bep_info,
                             f"{target} test script",
                             actual_sha256=cand_test_script_sha,
+                            require_bep_digest=True,
                         ),
                         "test_list": check_bep_file_binding(
                             paths["test_list"],
@@ -1474,17 +1538,17 @@ def evaluate_prove_run(
                             f"{target} test-list",
                             actual_sha256=test_list_info["test_list_sha256"],
                         ),
-                        "harness": check_bep_file_binding(
-                            paths["harness"],
-                            bep_info,
-                            f"{target} harness",
-                            actual_sha256=cand_harness_info["binary_sha256"],
-                        ),
+                        "harness": harness_binding,
                         "harness_verdict": check_bep_file_binding(
                             paths["harness"].with_name(f"{paths['harness'].name}.verdict"),
                             bep_info,
                             f"{target} harness verdict",
                             actual_sha256=cand_harness_info["verdict_sha256"],
+                            secondary_binding=(
+                                "byte_identical_to_bep_binary"
+                                if harness_binding["bep_digest_verified"]
+                                else None
+                            ),
                         ),
                         "harness_theorem": check_bep_file_binding(
                             paths["harness"].with_name(f"{paths['harness'].name}.theorem"),
@@ -1492,12 +1556,7 @@ def evaluate_prove_run(
                             f"{target} harness theorem",
                             actual_sha256=cand_harness_info["theorem_sha256"],
                         ),
-                        "io_harness": check_bep_file_binding(
-                            paths["io_harness"],
-                            bep_info,
-                            f"{target} io_harness",
-                            actual_sha256=cand_io_harness_info["binary_sha256"],
-                        ),
+                        "io_harness": io_harness_binding,
                         "tested_crate_theorem": check_bep_file_binding(
                             linked_theorem_file,
                             bep_info,
@@ -1518,6 +1577,11 @@ def evaluate_prove_run(
                             bep_info,
                             f"{target} io_harness verdict",
                             actual_sha256=cand_io_harness_info["verdict_sha256"],
+                            secondary_binding=(
+                                "byte_identical_to_bep_binary"
+                                if io_harness_binding["bep_digest_verified"]
+                                else None
+                            ),
                         )
                         cand_bindings["io_harness_theorem"] = check_bep_file_binding(
                             paths["io_harness"].with_name(f"{paths['io_harness'].name}.theorem"),
@@ -1563,7 +1627,31 @@ def evaluate_prove_run(
             tests_info = None
             bep_artifact_bindings = {}
 
-    status = "passed" if not failure_reasons else "failed"
+    checks_ok = not failure_reasons
+    artifacts_without_bep_digest = sorted(
+        name
+        for name, binding in bep_artifact_bindings.items()
+        if not binding["bep_digest_verified"]
+    )
+    invocation_bound_artifacts = sorted(
+        name
+        for name, binding in bep_artifact_bindings.items()
+        if binding["invocation_bound"]
+    )
+    unbound_essential_artifacts = sorted(
+        name
+        for name, binding in bep_artifact_bindings.items()
+        if not binding["invocation_bound"]
+    )
+    if not checks_ok:
+        status = "failed"
+        verification_level = "failed"
+    elif unbound_essential_artifacts:
+        status = "partial"
+        verification_level = "partial_unbound_artifacts"
+    else:
+        status = "passed"
+        verification_level = "verified"
 
     try:
         workspace_rel = prove_dir.resolve().relative_to(repo_root.resolve()).as_posix()
@@ -1580,14 +1668,9 @@ def evaluate_prove_run(
     disk_cache_hits = bep_info.get("disk_cache_hits") if bep_info is not None else None
     runner_counts = bep_info.get("runner_counts") if bep_info is not None else None
 
-    artifacts_without_bep_digest = sorted(
-        name
-        for name, binding in bep_artifact_bindings.items()
-        if not binding["bep_digest_verified"]
-    )
     primary_binding_key = {"library": "typing", "program": "binary", "test": "test_script"}[mode]
     primary_bep_digest_verified = bool(
-        status == "passed"
+        checks_ok
         and bep_artifact_bindings.get(primary_binding_key, {}).get("bep_digest_verified", False)
     )
     report: dict[str, Any] = {
@@ -1598,6 +1681,7 @@ def evaluate_prove_run(
         "proof_kind": proof_kind,
         "requested_proof_kind": proof_kind,
         "verified_proof_kind": proof_kind if status == "passed" else None,
+        "verification_level": verification_level,
         "produces_executable": status == "passed" and mode == "program",
         "certifies_unproved_mixed_host_binary": False,
         "workspace_rel": workspace_rel,
@@ -1621,27 +1705,53 @@ def evaluate_prove_run(
         "workspace_sources_stable": workspace_sources_stable,
         "logic_hashes_sha256": logic_hashes_sha,
         "evidence_scope": {
-            "artifact_validation": "passed" if status == "passed" else "failed",
+            "artifact_validation": (
+                "passed"
+                if status == "passed"
+                else ("partial" if status == "partial" else "failed")
+            ),
             "fresh_action_execution_established": False,
-            "fresh_test_execution_established": status == "passed" and mode == "test",
+            "fresh_test_execution_established": checks_ok and mode == "test",
             "disk_cache_hits_observed": disk_cache_hits,
             "runner_counts": runner_counts,
-            "bep_artifact_bindings": bep_artifact_bindings if status == "passed" else None,
+            "bep_artifact_bindings": bep_artifact_bindings if checks_ok else None,
             "primary_target_output_bep_digest_verified": primary_bep_digest_verified,
+            "all_essential_artifacts_invocation_bound": status == "passed",
+            "invocation_bound_artifacts": invocation_bound_artifacts if checks_ok else None,
+            "unbound_essential_artifacts": unbound_essential_artifacts if checks_ok else None,
             "all_checked_artifacts_bep_digest_bound": (
                 bool(bep_artifact_bindings) and not artifacts_without_bep_digest
-                if status == "passed"
+                if checks_ok
                 else False
             ),
             "artifacts_without_bep_digest": (
-                artifacts_without_bep_digest if status == "passed" else None
+                artifacts_without_bep_digest if checks_ok else None
             ),
+            "workspace_fingerprint_scope": [
+                ".rt",
+                ".rs",
+                ".antt",
+                ".bzl",
+                ".bazel",
+                "BUILD",
+                "BUILD.bazel",
+                "MODULE.bazel",
+                "MODULE.bazel.lock",
+                "WORKSPACE",
+                "WORKSPACE.bazel",
+                ".bazelrc",
+                ".bazelversion",
+            ],
             "note": (
-                "Validates checked proof artifacts, available BEP digests and lengths, compiler "
-                "selection, stamp, logic list, BEP completion, and pre/post workspace source "
-                "stability across the invocation. Shared disk-cache hits reuse verified action "
-                "outputs and do not establish fresh prover execution; this check does not protect "
-                "against adversarial local processes with write access to the workspace or outputs."
+                "Requires BEP digest and length for the primary target output and binds sibling "
+                "artifacts via BEP digests, cryptographic proof links, byte identity, or "
+                "invocation-private test output. Emits status='passed' and verified_proof_kind "
+                "only when every essential artifact is invocation-bound; when secondary siblings "
+                "lack BEP digests, emits status='partial' with verified_proof_kind=null. "
+                "Workspace stability fingerprints sources and Bazel build definitions under "
+                "prove_dir only (not external repositories). Shared disk-cache hits reuse "
+                "verified action outputs and do not establish fresh prover execution; this check "
+                "does not protect against adversarial local processes with write access."
             ),
         },
     }
@@ -1708,6 +1818,37 @@ def evaluate_prove_run(
                 f"openrattle={commit[:12]} compiler={compiler_sha[:16]}"
             )
 
+    elif status == "partial":
+        bound_str = ",".join(invocation_bound_artifacts) or "none"
+        unbound_str = ",".join(unbound_essential_artifacts) or "none"
+        if mode == "program":
+            assert theorem_summary is not None and binary_sha is not None
+            output_lines.append(
+                f"status=partial verification_level={verification_level} verified_proof_kind=none "
+                f"requested_proof_kind={proof_kind} target={normalize_label(target)} crate={crate_name} "
+                f"binary_sha256={binary_sha} claims={theorem_summary['proved_claims']} "
+                f"axioms={theorem_summary['axioms_count']} bound={bound_str} unbound={unbound_str} "
+                f"openrattle={commit[:12]} compiler={compiler_sha[:16]}"
+            )
+        elif mode == "test":
+            assert harness_info is not None and tests_info is not None
+            output_lines.append(
+                f"status=partial verification_level={verification_level} verified_proof_kind=none "
+                f"requested_proof_kind={proof_kind} target={normalize_label(target)} crate={crate_name} "
+                f"passed={tests_info['passed_count']} failed={tests_info['failed_count']} "
+                f"ignored={tests_info['ignored_count']} "
+                f"harness_sha256={harness_info['binary_sha256']} axioms=0 "
+                f"bound={bound_str} unbound={unbound_str} "
+                f"openrattle={commit[:12]} compiler={compiler_sha[:16]}"
+            )
+        else:
+            output_lines.append(
+                f"status=partial verification_level={verification_level} verified_proof_kind=none "
+                f"requested_proof_kind={proof_kind} target={normalize_label(target)} crate={crate_name} "
+                f"bound={bound_str} unbound={unbound_str} "
+                f"openrattle={commit[:12]} compiler={compiler_sha[:16]}"
+            )
+
     return report, output_lines
 
 
@@ -1762,9 +1903,16 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         print(f"tools/rattle/prove: FAIL: cannot write summary to stdout: {exc}", file=sys.stderr)
         return 1
-    if report["status"] != "passed":
+    if report["status"] == "failed":
         for reason in report["failure_reasons"]:
             print(f"tools/rattle/prove: FAIL: {reason}", file=sys.stderr)
+    elif report["status"] == "partial":
+        unbound = report["evidence_scope"].get("unbound_essential_artifacts") or []
+        print(
+            "tools/rattle/prove: PARTIAL: essential artifact(s) checked on disk without BEP digest: "
+            + ", ".join(unbound),
+            file=sys.stderr,
+        )
     if report_path:
         out = Path(report_path)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -1777,7 +1925,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             Path(tmp_name).unlink(missing_ok=True)
             raise
-    return 0 if report["status"] == "passed" else (rc if rc != 0 else 1)
+    return 0 if report["status"] in ("passed", "partial") else (rc if rc != 0 else 1)
 
 
 if __name__ == "__main__":
