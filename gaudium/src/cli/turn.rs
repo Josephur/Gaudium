@@ -142,6 +142,10 @@ impl<'a> Turn<'a> {
         self.part
     }
 
+    pub(super) fn validating(&self) -> bool {
+        self.validate_only
+    }
+
     /// For a parser after its last option: the command's name, with nothing set up. An error
     /// when the line is another command's.
     pub(super) fn command(&mut self) -> Result<&'static str, String> {
