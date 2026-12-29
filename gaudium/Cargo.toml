@@ -11,6 +11,10 @@ edition = "2021"
 description = "Intel Gaudi 2 inference engine built with RustyBends v1 (Verified Core, Rust Shell)"
 license = "MIT"
 
+# Only the native OpenRattle driver links the prompt store assembly.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattle-native"))'] }
+
 [features]
 rapid-family = []
 # The NemoChonk runner of `tools/rapid` and its entry points in the engine. Only the Rapid
