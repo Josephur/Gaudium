@@ -1658,6 +1658,7 @@ pub(super) fn run_generate_with(
     let h6 = selection.h6.as_path();
     let engine = selection.target.load_kind(cfg.embed_mode, g4_check)?;
     gaudium::engine::option_support::check_direct_load(&cfg, engine)?;
+    gaudium::engine::check_standalone_placement(&cfg, engine)?;
     // Check the destination before requesting the device. Publication after
     // generation is exclusive even if another writer arrives first.
     if let Some(p) = &score_rows_path {

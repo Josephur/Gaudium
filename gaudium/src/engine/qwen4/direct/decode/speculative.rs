@@ -130,7 +130,7 @@ impl<'a> Planner<'a> {
     /// What a load of `cfg`, which parks nothing, gets of `--prefix-park-gb` beside its plan:
     /// `(parking slots, rows a slot holds)`, `(0, 0)` for none.
     pub(super) fn park(&self, cfg: &EngineConfig, ask: &crate::prefix_park::Config) -> Reply<(u64, u64)> {
-        let usable = crate::engine::direct_hbm::limit().ok();
+        let usable = crate::engine::direct_hbm::limit_opt_for(cfg)?;
         let p = self.read(cfg, |_, setup| setup.park(ask, usable).map_err(|e| format!("Qwen4 Direct prefix park: {e}").into()))?;
         Ok((p.slots, p.rows))
     }
@@ -147,9 +147,10 @@ pub(super) fn verifier_config(options: super::super::Options, cfg: &EngineConfig
 fn verifier_setup(options: super::super::Options, cfg: &EngineConfig, spec: &ModelSpec, taps: Option<&DirectPlan>) -> Reply<(Option<PathBuf>, Setup)> {
     let plan = verifier_config(options, cfg)?;
     let steer = validate_steer(cfg, spec, false)?;
+    let limit = super::super::multi::hbm_limit_for(cfg)?;
     // The parent validates the very same graphs and reservations as the child.
     let setup =
-        Setup::build(spec, &cfg.kernels_dir, plan.root(), plan.max_ctx, taps, vision_site(cfg, spec)?.as_ref().map(|(_, site)| site), plan.slots, plan.parked, steer.as_ref(), None).map_err(|e| e.to_string())?;
+        Setup::build_within(limit, spec, &cfg.kernels_dir, plan.root(), plan.max_ctx, taps, vision_site(cfg, spec)?.as_ref().map(|(_, site)| site), plan.slots, plan.parked, steer.as_ref(), None).map_err(|e| e.to_string())?;
     Ok((plan.root().map(Path::to_owned), setup))
 }
 
@@ -239,7 +240,11 @@ pub(super) fn run(
     if let Some(group) = &group {
         group.check(&[(matches!(cfg.source, Source::Seed), "a DFusion seed"), (load.taps.is_some(), "readouts"), (load.steer.is_some(), "steering")])?;
     }
-    let mut setup = Setup::build(&spec, &load.kernels, cfg.root(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site), cfg.slots, cfg.parked, load.steer.as_ref(), load.batch)?;
+    let limit = match load.hbm_limit {
+        Some(limit) => limit,
+        None => crate::engine::direct_hbm::limit()?,
+    };
+    let mut setup = Setup::build_within(limit, &spec, &load.kernels, cfg.root(), cfg.max_ctx, load.taps.as_ref(), load.vision.as_ref().map(|(_, site)| site), cfg.slots, cfg.parked, load.steer.as_ref(), load.batch)?;
     let files = setup.files(root)?;
     let json = crate::json::parse_json(&std::fs::read_to_string(root.join("config.json"))?)?;
     let ple = HostPle::open(

@@ -15,7 +15,7 @@ mod completion_http_tests;
 
 /// The `/v1/embeddings` and `/embeddings` endpoints over real sockets.
 #[path = "../embed_http_tests.rs"]
-mod embed_http_tests;
+pub(super) mod embed_http_tests;
 #[path = "../formats_tests.rs"]
 mod formats_tests;
 #[path = "../holo4_tests.rs"]
@@ -56,6 +56,8 @@ mod tool_loop_tests;
 
 mod errors;
 mod harness;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod managed_nic_tests;
 mod media;
 mod models;
 mod nemochonk;
