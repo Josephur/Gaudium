@@ -1,0 +1,6 @@
+# Gaudium K/V calibration: per full-attention layer and kv head, the largest |K| and |V|
+# of the trunk's BF16 caches over the calibration prompts (gaudium --kv-calibrate).
+# model synthetic, 2 prompts, 9 rows, weights Bf16
+# texts: token ids
+layer 3 k 1.6e1 1.2e1 3e0 4e0 v 1e0 8e0 4e0 2e0
+layer 7 k 2e0 2e0 2e0 2e0 v 5e-1 5e-1 5e-1 5e-1

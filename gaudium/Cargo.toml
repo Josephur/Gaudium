@@ -11,10 +11,15 @@ edition = "2021"
 description = "Intel Gaudi 2 inference engine built with RustyBends v1 (Verified Core, Rust Shell)"
 license = "MIT"
 
+# Only OpenRattle enables the native prompt store assembly and planner proof contracts.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattle-native", "proved-bounds"))'] }
+
 [features]
 rapid-family = []
-# The NemoChonk runner of `tools/rapid` and its entry points in the engine. A build with it runs
-# Rapid sessions only: its stage workers start from the Rapid coordinator alone and carry no drafter.
+# The NemoChonk runner of `tools/rapid` and its entry points in the engine. Only the Rapid
+# coordinator starts the runner's stage workers, which carry no drafter. A direct stage
+# open without a Rapid session runs the engine's own programs.
 rapid-stage = []
 # RustyBends (Bend 2 + Lean 4 + law-lock build gate) is temporarily paused by default to
 # accelerate performance R&D. Re-enable anytime with `--features rusty-bends` (or restore
@@ -57,6 +62,13 @@ gaudium-card = { path = "card", features = ["test-support"] }
 [[example]]
 name = "files_rust_and_rattle"
 required-features = ["rattle"]
+
+# The shared Direct planner as a program that answers one request a line: the engine's own planner
+# files behind the words of `rattle/planner/src/protocol.rs`. OpenRattle compiles the same files to
+# a native program (`tools/rattle/planner`).
+[[example]]
+name = "direct_planner"
+path = "rattle/planner/src/main.rs"
 
 [[bin]]
 name = "rapid-family"

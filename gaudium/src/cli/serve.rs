@@ -13,7 +13,7 @@ use gaudium::synapse::recipe_trim;
 
 use super::options::{parse_amount, parse_switch, MAX_PREFIX_SLOTS};
 
-pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
+pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
     let mut step_prefill = false;
     let mut direct_h6 = None;
     let mut direct_nic = None;
@@ -128,6 +128,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
     let mut embeddings = false;
     let mut switch_hold_secs = 0u64;
     let mut exit_on_card_fault = None;
+    let mut stop_limit = None;
     let mut max_choices = gaudium::server::DEFAULT_MAX_CHOICES;
     let mut cache_max_gb: Option<f64> = None;
     let mut cache_keep_days: Option<f64> = None;
@@ -162,6 +163,9 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
                 .cloned()
                 .ok_or_else(|| format!("missing value for {name}"))
         };
+        if turn.reads(args, i) {
+            return Ok(());
+        }
         if flag.starts_with("--dfusion-") {
             df_args.set(flag, next_val(&mut i, flag)?)?;
             i += 1;
@@ -169,6 +173,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         }
         serve_flags.push(flag);
         match flag {
+            "--help" | "-h" => {}
             "--serve" => {}
             "--q3-direct" | "--q3-direct-nic" | "--direct-nic" => {
                 let slot = match flag {
@@ -618,11 +623,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
             }
             "--exit-on-card-fault" => exit_on_card_fault = Some(PathBuf::from(next_val(&mut i, "--exit-on-card-fault")?)),
             "--stop-limit" => {
-                use gaudium::engine::direct_left::{set_stop_limit, STOP_RANGE};
-                let raw = next_val(&mut i, "--stop-limit")?;
-                let secs = raw.parse().ok().filter(|s| STOP_RANGE.contains(s));
-                let secs = secs.ok_or_else(|| format!("--stop-limit expects {} to {} seconds, got '{raw}'", STOP_RANGE.start(), STOP_RANGE.end()))?;
-                set_stop_limit(std::time::Duration::from_secs(secs));
+                super::options::note_stop_limit(&mut stop_limit, &next_val(&mut i, "--stop-limit")?)?;
             }
             "--switch-hold" => {
                 let raw = next_val(&mut i, "--switch-hold")?;
@@ -975,6 +976,22 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         }
         i += 1;
     }
+    // Finish checking the selected generation mode before the front
+    // options create directories or install process-wide settings.
+    let dfusion = df_args.finish()?;
+    if mock_speed.is_some() && !mock_engine {
+        return Err("--mock-speed needs --mock-engine".into());
+    }
+    if mock_engine && build_cache {
+        return Err("--mock-engine compiles nothing: it cannot be combined with --build-cache".into());
+    }
+    if dfusion.is_some() && (build_cache || mock_engine) {
+        return Err("DFusion needs a live generation engine".into());
+    }
+    let direct_front = turn.begin_with_flags(&serve_flags)?;
+    if let Some(limit) = stop_limit {
+        gaudium::engine::direct_left::set_stop_limit(limit);
+    }
 
     if models.is_empty() {
         if let Ok(m) = env::var("GAUDIUM_MODEL") {
@@ -1044,12 +1061,6 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
     let hsts_max_age =
         gaudium::server::hsts_max_age_for(tls_cert.is_some(), port, hsts_max_age)?;
 
-    if mock_speed.is_some() && !mock_engine {
-        return Err("--mock-speed needs --mock-engine".into());
-    }
-    if mock_engine && build_cache {
-        return Err("--mock-engine compiles nothing: it cannot be combined with --build-cache".into());
-    }
     let mock_engine = mock_engine
         .then(|| mock_speed.unwrap_or(gaudium::engine::mock::DEFAULT_TOK_S));
 
@@ -1139,10 +1150,6 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         recheck_s: 15,
         tool,
     });
-    let dfusion = df_args.finish()?;
-    if dfusion.is_some() && (build_cache || mock_engine.is_some()) {
-        return Err("DFusion needs a live generation engine".into());
-    }
     let mut cfg = ServerConfig {
         dfusion,
         host,
