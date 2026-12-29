@@ -34,7 +34,7 @@ fn check(a: &[Tensor], v: &[u32], g: &g2cf_exec::tpc::IndexSpace, slots: u32) ->
 fn kernel(t: u64) -> Result<Program> {
     macro_rules! projection {
         ($n:literal) => {{
-            const ABI: abi::Signature = abi::Signature::new(
+            const ABI: abi::Signature = abi::signature!(
                 &[Input(U32),Input(U32),Output(U32)],
                 &[&[32768],&[40],&[32,40]],&[$n],abi::grid([40,1],2));
             ABI.program(FILE, const {abi::pin("a3949476426769c6a565d58072d6d8de82d149ce91abc3ce6f1fa407b462d51aa783066a3586766bd254a30b1cd58b19")},

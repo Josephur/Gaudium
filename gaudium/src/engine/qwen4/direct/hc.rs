@@ -6,6 +6,7 @@ use super::{
     planner::{DecodePlan, Product, Tile},
     POISON,
 };
+use crate::engine::shared::lease::Lease;
 use crate::graph::{DataType as SynDataType, GraphBuilder, NodeIoView, TensorId};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE, SRAM_BYTES},
@@ -394,7 +395,7 @@ pub(super) fn run(
         .checked_next_multiple_of(4096)
         .and_then(|n| n.checked_add(EXTERNAL))
         .ok_or("model size overflow")?;
-    let (_exclusive, lease) = super::device::Lease::acquire()?;
+    let (_exclusive, lease) = Lease::acquire()?;
     let mut session = DagSession::open(DagConfig {
         hbm_bytes: capacity,
         shared_bytes: 8 << 20,

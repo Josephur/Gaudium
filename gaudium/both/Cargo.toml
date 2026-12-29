@@ -5,6 +5,10 @@ edition = "2021"
 license = "MIT"
 description = "Which language runs a part that exists in Rust and in Rattle, and the way out after a panic. Below every other crate"
 
+# The native OpenRattle driver selects the Linux process implementation.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattle-native"))'] }
+
 [features]
 default = []
 rattle = []
@@ -12,3 +16,8 @@ rattle-trial = ["rattle", "dep:gaudium-rattle", "gaudium-rattle/trial"]
 
 [dependencies]
 gaudium-rattle = { path = "../rattle", optional = true }
+
+# The environment contract must run in its own single-threaded process.
+[[test]]
+name = "environment_contract"
+harness = false

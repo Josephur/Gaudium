@@ -19,7 +19,8 @@ A release is a git tag `vX.Y.Z` on a commit of `main`. Pushing the tag makes the
 3. **The workflow does the rest.** It fails, and publishes nothing, when the tag is not `v`
    followed by the version in `gaudium/Cargo.toml`
    (`packaging/crate-version.sh --check-tag <tag>`), or when the tagged commit is not on
-   `main`. Otherwise it runs the same checks as for a pull request, builds the release binary,
+   `main`. Otherwise it runs the same checks as for a pull request, builds the release binary
+   (`cargo build --release --locked --features release`),
    and creates the release with two files:
 
    - `gaudium-<version>-linux-x86_64.tar.gz`: the archive;
@@ -37,6 +38,14 @@ If the run fails, fix the cause on `main` through a pull request, delete the tag
 `LICENSE`, `THIRD_PARTY_NOTICES.md`, `INSTALL.md` (from `packaging/INSTALL.md.in`),
 `BUILD-INFO.txt` (commit and tool versions) and `SHA256SUMS`. Only files tracked by git go in,
 plus the binary.
+
+## Cargo features of a release
+
+The feature `release` in `gaudium/Cargo.toml` is the only list of the features a release is built
+with. CI builds with `--features release`, and `tools/rattle/native gaudium` reads the same list
+and records the result by package under `features` in its JSON build record. A feature that the
+native build cannot take, for example one that adds an optional package, stops that build with the
+feature's name. `tools/tests/test_native.py` compares the native set with the one Cargo resolves.
 
 ## The Linux packages
 
@@ -62,6 +71,8 @@ To build them by hand from an archive: `packaging/build-packages.sh --archive di
 
 Every pull request and every push to `main` builds the same archive and packages, and keeps them
 for 3 days as a workflow artifact of the run, so a release can be inspected before its tag exists.
+The same job then downloads that artifact into an empty directory outside the checkout and verifies
+it. For a tag, a second job repeats the verification on a fresh runner, and the release waits for it.
 
 ## No compiled kernel and no Intel Gaudi SDK file is shipped
 

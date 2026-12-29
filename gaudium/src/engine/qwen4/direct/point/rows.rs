@@ -8,7 +8,7 @@
 // Entered by the multi-row planner. Until it adopts them only tests call these.
 #![cfg_attr(not(test), allow(dead_code))]
 use super::super::{
-    abi::{grid, Signature},
+    abi::{grid, signature, Signature},
     Program,
 };
 use g2cf_exec::{
@@ -69,7 +69,7 @@ impl Rows {
 // another operand list could bind a tensor to the wrong kernel slot.
 fn derive(
     one: Program,
-    abi: &'static Signature,
+    abi: &Signature,
     validate: g2cf_exec::tpc::ValidateArgs,
 ) -> Option<Program> {
     let rows = abi.program(one.file, one.spec.text_sha384, validate);
@@ -78,7 +78,7 @@ fn derive(
 
 macro_rules! rows {
     ($one:expr, $space:expr, $scalars:expr, $($op:expr => $dims:expr),+ $(,)?) => {{
-        const ABI: Signature = Signature::new(&[$($op),+], &[$(&$dims),+], &$scalars, $space);
+        const ABI: Signature = signature!(&[$($op),+], &[$(&$dims),+], &$scalars, $space);
         derive($one, &ABI, |args, scalars, space| ABI.check(args, scalars, space))
     }};
 }

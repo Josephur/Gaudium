@@ -3,6 +3,11 @@ resolver = "2"
 members = [".", "both", "snapshot", "files", "text", "base", "pictures", "video", "card", "rattle"]
 default-members = [".", "both", "snapshot", "files", "text", "base", "pictures", "video", "card"]
 
+[workspace.dependencies]
+g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "2c6db6b2d8b8880f1fc8826a8a01b718d2c18cb9" }
+g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "2c6db6b2d8b8880f1fc8826a8a01b718d2c18cb9" }
+g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "2c6db6b2d8b8880f1fc8826a8a01b718d2c18cb9" }
+
 [package]
 name = "gaudium"
 default-run = "gaudium"
@@ -11,11 +16,14 @@ edition = "2021"
 description = "Intel Gaudi 2 inference engine built with RustyBends v1 (Verified Core, Rust Shell)"
 license = "MIT"
 
-# Only OpenRattle enables the native prompt store assembly and planner proof contracts.
+# Only OpenRattle selects the native host adapters and the planner proof contracts.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattle-native", "proved-bounds"))'] }
 
 [features]
+# The features of a release, listed here only. `cargo build --release --features release` and
+# `tools/rattle/native gaudium` both read this line, so the two builds cannot differ in features.
+release = ["q4-direct-single", "q4-direct-t64-trim"]
 rapid-family = []
 # The NemoChonk runner of `tools/rapid` and its entry points in the engine. Only the Rapid
 # coordinator starts the runner's stage workers, which carry no drafter. A direct stage
@@ -46,9 +54,9 @@ gaudium-video = { path = "video" }
 gaudium-card = { path = "card" }
 gaudium-rattle = { path = "rattle", optional = true }
 # Pure Rust runtime dependencies only — NEVER add Bend 2 or rusty-bends-build here!
-g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
-g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
-g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
+g2cf-proto.workspace = true
+g2cf-mme-desc.workspace = true
+g2cf-exec.workspace = true
 
 [build-dependencies]
 rusty-bends-build = { path = "../rusty-bends-build", optional = true }
@@ -79,3 +87,8 @@ required-features = ["rapid-family"]
 name = "rapid-stage"
 path = "src/bin/rapid-stage.rs"
 required-features = ["rapid-stage"]
+
+# Exercise the real startup settings before any test harness threads.
+[[test]]
+name = "vendor_environment"
+harness = false

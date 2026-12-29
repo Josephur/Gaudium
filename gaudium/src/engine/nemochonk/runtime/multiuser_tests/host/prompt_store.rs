@@ -713,9 +713,15 @@ fn four_rank_combined_restart_matches_cold_at_128k_and_one_million() {
             )
         };
         let cache = || Arc::new(SharedCache::new(64 << 20, 0, false, false));
-        let cold = run(&cache(), &files.0, 0).0;
-        assert_eq!(cold.reused_tokens, 0);
-        assert_eq!(files.files().len(), 1);
+        // This fixture checks the saved content and restart. Let the drive take as
+        // long as it needs, using the existing unpaced prompt-store mode.
+        let save = Config { ends: true, ..files.0.clone() };
+        let cold = run(&cache(), &save, 0).0;
+        assert_eq!(cold.reused_tokens, 0, "cold prompt of {n} tokens reused state");
+        assert_eq!(
+            files.files().len(), 1,
+            "cold four-rank prompt of {n} tokens did not leave one restart file; see the writeback outcome above"
+        );
         let restarted = cache();
         let saved = ((n - 1) / 1024 * 1024) as u64;
         for k in [3, 0] {
@@ -1044,11 +1050,7 @@ fn concurrent_shared_saves_reserve_each_row_once_even_with_both_slots_full() {
             );
             assert_eq!(busy.coalesced_writes, 2 * (lanes as u64 - 1));
             drop(release);
-            let deadline = std::time::Instant::now() + Duration::from_secs(15);
-            while counts.lock().unwrap().queue_depth > 0 {
-                assert!(std::time::Instant::now() < deadline);
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            prefix.host.as_ref().unwrap().wait_for_test_writes();
             run(&mut cluster, &mut prefix);
             drop(prefix);
             cluster.close_all().unwrap();
@@ -1132,18 +1134,11 @@ fn cancelled_and_evicted_rows_can_be_reserved_again_without_recapture() {
         StageFormats::BF16,
         &cluster,
     );
-    let (counts, stall) = host.test_io();
+    let (_, stall) = host.test_io();
     prefix.host = Some(host);
     let cfg = SchedulerConfig::for_cluster(1, MAX_CTX, 1024, 1)
         .with_builtin_mtp(3, 0)
         .with_adaptive_depth(false);
-    let wait = || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while counts.lock().unwrap().queue_depth > 0 {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    };
     let flag = Arc::new(AtomicBool::new(false));
     let release = Release(stall.clone());
     *stall.lock().unwrap() = Stall {
@@ -1160,16 +1155,15 @@ fn cancelled_and_evicted_rows_can_be_reserved_again_without_recapture() {
     .unwrap();
     flag.store(true, Ordering::Release);
     drop(release);
-    wait();
-    assert_eq!(counts.lock().unwrap().rollbacks, 1);
+    let cancelled = prefix.host.as_ref().unwrap().wait_for_test_writes();
+    assert_eq!(cancelled.rollbacks, 1);
     assert!(files.files().is_empty());
     for (i, token) in [7, 8, 7].into_iter().enumerate() {
         let mut job = snapshot_job(Arc::new(AtomicBool::new(false)));
         job.prompt.fill(token);
         serve_single_with_prefix(&mut cluster, &mut NullDrafter, cfg, job, &mut prefix).unwrap();
-        wait();
+        let s = prefix.host.as_ref().unwrap().wait_for_test_writes();
         assert_eq!(files.files().len(), 1);
-        let s = *counts.lock().unwrap();
         assert_eq!((s.files.saved, s.dropped_writes), (i as u64 + 1, 0));
     }
     assert_eq!(cache.stats().saves, 2);

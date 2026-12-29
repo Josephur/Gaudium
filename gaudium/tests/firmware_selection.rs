@@ -23,6 +23,38 @@ fn a_standalone_direct_owner_takes_a_prompt_store_and_no_other_runtime_option() 
     assert!(run(&store[2..4]).contains("--prompt-save needs --prompt-store"));
 }
 
+/// The mock engine opens no Direct owner, so it keeps the firmware and the other options that
+/// stand before the command. The retired recipe build is refused before any of them takes effect.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn only_a_command_without_a_direct_owner_keeps_its_global_options() {
+    let run = |front: &[&str], command: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .env_remove("GAUDIUM_H6")
+            .args(front)
+            .args(command)
+            .args(["--model", "missing-model", "--kernels", "missing"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let firmware = ["--mme-firmware", "missing-image"];
+    for command in [&["--serve"][..], &["--generate"], &["--embed", "x"]] {
+        assert!(run(&firmware, command).contains("without global runtime options"), "{command:?}");
+        for front in [&firmware[..], &["--no-comm-layer"]] {
+            let retired = run(front, &[command, &["--build-cache"]].concat());
+            assert!(retired.contains("--build-cache has been retired"), "{command:?} {retired}");
+            assert!(!retired.contains("missing-image") && !retired.contains("communication layer off"), "{retired}");
+        }
+    }
+    let mock = ["--embed", "x", "--mock-engine"];
+    let read = run(&firmware, &mock);
+    assert!(read.contains("--mme-firmware: read missing-image"), "{read}");
+    let ran = run(&["--no-comm-layer"], &mock);
+    assert!(!ran.contains("Direct") && ran.contains("communication layer off"), "{ran}");
+}
+
 /// Every Direct family takes `--weight-patch` before `--generate`, as the help says.
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -502,6 +534,34 @@ fn a_worker_never_starts_with_ordinary_standard_input() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Direct worker:"));
+}
+
+/// The server can stop a load from here on, without a look at the worker's status.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_worker_says_first_that_it_can_be_stopped() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    for worker in ["--q4-direct-worker", "--q3-direct-batch-worker", "--mg-direct-worker"] {
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .arg(worker)
+            .stdin(std::os::fd::OwnedFd::from(theirs))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut word = [0u8; 5];
+        ours.read_exact(&mut word).unwrap();
+        assert_eq!((word[0], &word[1..]), (0xa5, &std::process::id().to_le_bytes()[..]), "{worker}");
+        let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
+        let caught = status.lines().find_map(|l| l.strip_prefix("SigCgt:")).unwrap();
+        assert_eq!(u64::from_str_radix(caught.trim(), 16).unwrap() >> 14 & 1, 1, "{worker}: it said so without a handler");
+        // (no code of an open frame: the worker leaves before it looks at a card)
+        let _ = ours.write_all(&[0xff]);
+        drop(ours);
+        assert_eq!(child.wait().unwrap().code(), Some(2), "{worker}");
+    }
 }
 
 #[test]

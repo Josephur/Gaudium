@@ -1,6 +1,6 @@
 //! Scripted device boundary for the HTTP tests. No runtime or weight files.
 use super::*;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 
 pub(crate) fn model(root: &Path, precision: WeightPrecision) -> Result<Model> {
     use crate::vision::test_util::{qwen38_vision_spec, QWEN38_27B_CONFIG};
@@ -37,7 +37,7 @@ pub(crate) fn model(root: &Path, precision: WeightPrecision) -> Result<Model> {
     })
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Event {
     Open(String),
     Pair(usize, [usize; 2], bool, bool),
@@ -48,14 +48,22 @@ pub(crate) enum Event {
 pub(crate) struct Probe {
     pub events: Arc<Mutex<Vec<Event>>>,
     pub interrupt: Arc<AtomicBool>,
+    second_pair: Arc<Mutex<Option<mpsc::Sender<Event>>>>,
 }
 
 impl Probe {
+    pub fn watch_second_pair(&self) -> mpsc::Receiver<Event> {
+        let (tx, rx) = mpsc::channel();
+        *self.second_pair.lock().unwrap() = Some(tx);
+        rx
+    }
+
     pub fn batch(&self, model: &Model, jobs: Vec<ImageJob>) -> Result<()> {
         let mut device = Script {
             model,
             probe: self,
             sigmas: vec![],
+            second_pair: self.second_pair.lock().unwrap().take(),
         };
         model.dispatch_batch(
             &crate::live_report::LiveReporter::disabled(),
@@ -69,6 +77,7 @@ struct Script<'a> {
     model: &'a Model,
     probe: &'a Probe,
     sigmas: Vec<f32>,
+    second_pair: Option<mpsc::Sender<Event>>,
 }
 
 impl BatchOps for Script<'_> {
@@ -91,11 +100,13 @@ impl BatchOps for Script<'_> {
         let n = members.map(|j| j.request.tokens());
         let past = members.map(|j| j.prepared.prompt.ids.len());
         let (bases, mlp) = self.model.paired_layer(n, past);
-        self.probe
-            .events
-            .lock()
-            .unwrap()
-            .push(Event::Pair(step, n, bases.is_some(), mlp));
+        let event = Event::Pair(step, n, bases.is_some(), mlp);
+        self.probe.events.lock().unwrap().push(event.clone());
+        if step == 1 {
+            if let Some(notify) = self.second_pair.take() {
+                let _ = notify.send(event);
+            }
+        }
         if step == 1 && self.probe.interrupt.swap(false, Ordering::AcqRel) {
             let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let cancelled = pair_cancel(members[0], members[1]);

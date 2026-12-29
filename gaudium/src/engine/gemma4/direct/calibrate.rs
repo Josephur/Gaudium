@@ -3,13 +3,15 @@
 //! of the graph path, so a table made by either serves both.
 use super::engine::{admit, card_bytes};
 use super::plan::TILE;
-use super::runtime::{Beside, Resident};
+use super::runtime::{Beside, Resident, Result};
 use crate::engine::direct_calibrate::Calibration;
+use crate::engine::direct_close::{keep_closed, release_and_close, Teardown};
 use crate::engine::direct_load::WeightFiles;
 use crate::engine::direct_owner::Owner;
 use crate::engine::fp8_graph::{ActCalibrator, MeasuresScales, WeightPrecision};
 use crate::engine::{EngineConfig, GenReport};
 use g2cf_exec::runtime::dag::PreparedDag;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -27,6 +29,7 @@ struct Measure {
     cal: Calibration,
     ctx: usize,
     vocab: usize,
+    teardown: Teardown,
 }
 
 /// The HBM bytes [`calibrate`] reserves for `cfg`, checked against `usable` (`direct_hbm::limit_of`).
@@ -59,7 +62,7 @@ pub fn calibrate(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn MeasuresScales>
     let owner = Owner::open(&cfg.model_dir, 1, &adm.report, None)?;
     let beside = Beside { bytes: adm.beside_bytes(), ..Default::default() };
     let res = Resident::open(&adm.spec, &adm.d, &cfg.model_dir, &files, &cfg.kernels_dir, h6, adm.ctx, beside, &owner.live, &owner.lease).map_err(|e| format!("Gemma 4 Direct load: {e}"))?;
-    let mut m = Measure { res: Some(res), own: vec![], owner, cal, ctx: adm.ctx as usize, vocab: adm.d.vocab as usize };
+    let mut m = Measure { res: Some(res), own: vec![], owner, cal, ctx: adm.ctx as usize, vocab: adm.d.vocab as usize, teardown: Teardown::default() };
     let res = m.res.as_mut().ok_or("the load is closed")?;
     let made = res.probes(&cfg.kernels_dir, Resident::observers(&adm.d, res.layout.chunks()));
     let made = made.map_err(|e| format!("Gemma 4 Direct calibration at a context of {} (--max-ctx needs no more than the longest prompt): {e}", adm.ctx))?;
@@ -87,15 +90,72 @@ impl MeasuresScales for Measure {
     fn measured(&self) -> Option<ActCalibrator> {
         Some(self.cal.measured())
     }
+
+    fn teardown_status(&self) -> Option<Teardown> {
+        Some(self.teardown.clone())
+    }
+}
+
+/// Record cleanup failures before attempting to report them during drop.
+// TODO(rusty-bends-overhaul): release every observer and close once. Any failure prevents publication.
+fn end<R, P>(
+    res: R, own: Vec<P>, release: impl FnMut(&mut R, P) -> Result<()>, close: impl FnOnce(R) -> Result<()>,
+    teardown: &Teardown, mut diagnostics: impl Write,
+) {
+    if let Err(e) = release_and_close([], res, own, release, close) {
+        let why = keep_closed(teardown, format!("Gemma 4 Direct calibration close: {e}"));
+        let _ = writeln!(diagnostics, "[gaudium] {why}");
+    }
 }
 
 impl Drop for Measure {
     fn drop(&mut self) {
-        let Some(mut res) = self.res.take() else { return };
-        let released = std::mem::take(&mut self.own).into_iter().try_for_each(|p| res.release(p));
-        if let Err(e) = released.and(res.close()) {
-            eprintln!("[gaudium] Gemma 4 Direct calibration close: {e}");
-        }
+        let Some(res) = self.res.take() else { return };
+        end(res, std::mem::take(&mut self.own), Resident::release, Resident::close, &self.teardown, std::io::stderr());
         self.owner.live.set_phase("idle", "closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_observer_is_released_before_close_even_after_failures() {
+        const FIRST: &str = "observer 0 timed out";
+        const LAST: &str = "observer 2 still busy";
+        const CLOSE: &str = "D2H did not drain";
+        for (release, close, left) in [
+            ([None; 3], None, None),
+            ([Some(FIRST), None, None], None, Some(FIRST.to_owned())),
+            ([None; 3], Some(CLOSE), Some(CLOSE.to_owned())),
+            ([Some(FIRST), None, Some(LAST)], None, Some(format!("{FIRST}; then {LAST}"))),
+            ([Some(FIRST), None, Some(LAST)], Some(CLOSE), Some(format!("{FIRST}; then {LAST}; then {CLOSE}"))),
+            ([Some(FIRST); 3], Some(FIRST), Some(FIRST.to_owned())),
+            // The resident close can repeat a cause and add another one.
+            ([Some(FIRST), None, Some(LAST)], Some("observer 0 timed out; then D2H did not drain"), Some(format!("{FIRST}; then {LAST}; then {CLOSE}"))),
+        ] {
+            let ends = |failure: Option<&str>| failure.map_or(Ok(()), |e| Err(e.into()));
+            let (mut ran, teardown) = (vec![], Teardown::default());
+            // A short write followed by WriteZero must not panic during drop or hide a failure.
+            let mut diagnostics = [0; 1];
+            end(
+                &mut ran,
+                vec![0, 1, 2],
+                |ran, p| {
+                    ran.push(format!("release {p}"));
+                    ends(release[p])
+                },
+                |ran| {
+                    ran.push("close".into());
+                    ends(close)
+                },
+                &teardown,
+                &mut diagnostics[..],
+            );
+            assert_eq!(ran, ["release 0", "release 1", "release 2", "close"]);
+            assert_eq!(diagnostics[0] != 0, left.is_some());
+            assert_eq!(*teardown.lock().unwrap(), left.map(|e| format!("Gemma 4 Direct calibration close: {e}")));
+        }
     }
 }

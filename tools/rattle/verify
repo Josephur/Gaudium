@@ -27,7 +27,6 @@ compares files on disk. It never shows that the compiler ran or that a proof was
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -37,7 +36,6 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
 
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent.parent
@@ -45,8 +43,26 @@ sys.path.insert(0, str(TOOLS_DIR))
 
 import identity  # noqa: E402
 from theorem import parse_checked_library_proof, parse_theorem  # noqa: E402
+from verdict import (  # noqa: E402
+    EXPECTED_COMPILER_LABEL,
+    HEX64_RE,
+    PROVENANCE_RULES,
+    check_bep_compiler_selection,
+    check_bep_file_binding,
+    check_proof_siblings,
+    check_standalone_theorem,
+    normalize_label,
+    parse_bep_file,
+    scan_bazel_log_goals_and_errors,
+    select_exact_target_file,
+    sha256_bytes,
+    sha256_file,
+    sha256_workspace_inputs as _sha256_workspace_inputs,
+    target_pkg_and_name,
+    uri_to_path,
+    verify_bep_compiler_and_groups,
+)
 
-EXPECTED_COMPILER_LABEL = "@rattle//:bootstrapped"
 BIAS_CONST = 0x13572468
 BIAS_CONST_HEX = f"{BIAS_CONST:08x}"
 BIAS_CONST_DEC = str(BIAS_CONST)
@@ -97,7 +113,6 @@ AVX2_ANY_SPEC_RE = re.compile(r"\b(?:vmovd|vpaddd|vzeroupper)\b")
 SCALAR_BIAS_REF_RE = re.compile(
     rf"\b(?:add[lq]?|lea[lq]?)\b.*(?:0x0*{BIAS_CONST_HEX}|{BIAS_CONST_DEC})\b"
 )
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 INSN_PREFIX_WORDS = frozenset({"bnd", "notrack", "lock", "rep", "repz", "repnz", "data16", "addr32"})
 CONTROL_TRANSFER_RE = re.compile(r"(?:j[a-z]+|call[a-z]*|loop[a-z]*)$")
 
@@ -135,36 +150,6 @@ EXPECTED_VS_FOUND_PATTERNS = (
     ),
 )
 
-# Closed allowlist of (link_mode, proof_status) claims. Each names the ELF layouts it allows, the
-# sibling file that must be byte-identical to the executable, and the siblings that contradict it.
-PROVENANCE_RULES: dict[tuple[str, str], dict[str, Any]] = {
-    ("rattle link --unproved --image", "unproved_mixed_host_link"): {
-        "allowed_layouts": {"joined_rattle_image"},
-        "allowed_asm_selections": {"reference_body_only"},
-        "joined_image": True,
-        "identical_sibling": None,
-        "forbidden_siblings": (".verdict", ".verdict.axioms", ".unproved"),
-    },
-    ("rattle build --unproved", "skipped_proof_binary"): {
-        "allowed_layouts": {"no_rattle_sections", "rattle_sections_without_imports"},
-        "allowed_asm_selections": {"reference_body_only"},
-        "joined_image": False,
-        "identical_sibling": ".unproved",
-        "forbidden_siblings": (".verdict", ".verdict.axioms", ".unjoined"),
-    },
-    ("rattle verdict", "proved_verdict_binary"): {
-        "allowed_layouts": {"no_rattle_sections", "rattle_sections_without_imports"},
-        "allowed_asm_selections": {"verified_x86_64_v3_asm", "reference_body_only"},
-        "joined_image": False,
-        "identical_sibling": ".verdict",
-        "forbidden_siblings": (".unproved", ".unjoined"),
-    },
-}
-PROVENANCE_RULES[("rattle build --unproved (proved = False)", "skipped_proof_binary")] = (
-    PROVENANCE_RULES[("rattle build --unproved", "skipped_proof_binary")]
-)
-
-
 def resolve_bazel(rattle_home: Path) -> str:
     if os.environ.get("BAZEL"):
         return os.environ["BAZEL"]
@@ -177,181 +162,8 @@ def resolve_bazel(rattle_home: Path) -> str:
     return found
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def sha256_workspace_inputs(root: Path) -> str:
-    h = hashlib.sha256()
-    exts = {".rt", ".rs", ".antt", ".c", ".h"}
-    names = {"BUILD.bazel", "MODULE.bazel", "BUILD"}
-    files = sorted(
-        p.relative_to(root)
-        for p in root.rglob("*")
-        if p.is_file() and (p.suffix in exts or p.name in names)
-    )
-    for rel in files:
-        digest = sha256_file(root / rel)
-        h.update(f"{digest}  {rel.as_posix()}\n".encode("utf-8"))
-    return h.hexdigest()
-
-
-def normalize_label(label: str) -> str:
-    lbl = label.strip()
-    if lbl.startswith("@@//"):
-        lbl = lbl[2:]
-    elif lbl.startswith("@//"):
-        lbl = lbl[1:]
-    if ":" not in lbl and lbl.startswith("//"):
-        pkg = lbl[2:]
-        if pkg:
-            lbl = f"//{pkg}:{pkg.rsplit('/', 1)[-1]}"
-    return lbl
-
-
-def target_pkg_and_name(label: str) -> tuple[str, str]:
-    norm = normalize_label(label)
-    if not norm.startswith("//") or ":" not in norm:
-        raise ValueError(f"unsupported target label: {label!r}")
-    pkg, name = norm[2:].split(":", 1)
-    return pkg, name
-
-
-def uri_to_path(uri: str) -> Path | None:
-    if not uri:
-        return None
-    if uri.startswith("file://"):
-        return Path(unquote(urlparse(uri).path))
-    if uri.startswith("/"):
-        return Path(uri)
-    return None
-
-
-def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
-    """Parse Bazel --build_event_json_file for exact target outputs, flags, and actions."""
-    events: list[dict[str, Any]] = []
-    for raw in bep_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        raw = raw.strip()
-        if not raw:
-            continue
-        events.append(json.loads(raw))
-
-    named_sets: dict[str, dict[str, Any]] = {}
-    target_completed: dict[str, Any] | None = None
-    compiler_flags: list[str] = []
-    output_group_flags: list[str] = []
-    failed_actions: list[dict[str, Any]] = []
-    executed_actions: list[dict[str, Any]] = []
-    want_norm = normalize_label(want_label)
-
-    for ev in events:
-        ev_id = ev.get("id", {})
-        if "namedSet" in ev_id and "namedSetOfFiles" in ev:
-            named_sets[ev_id["namedSet"]["id"]] = ev["namedSetOfFiles"]
-        if "optionsParsed" in ev:
-            opts = ev["optionsParsed"].get("cmdLine", []) + ev["optionsParsed"].get(
-                "explicitCmdLine", []
-            )
-            for opt in opts:
-                if opt.startswith("--@rattle//bazel:rattle="):
-                    compiler_flags.append(opt.split("=", 1)[1])
-                if opt.startswith("--output_groups="):
-                    output_group_flags.append(opt.split("=", 1)[1])
-        if "targetCompleted" in ev_id and "completed" in ev:
-            lbl = normalize_label(ev_id["targetCompleted"].get("label", ""))
-            if lbl == want_norm:
-                target_completed = ev["completed"]
-        if "action" in ev:
-            act = ev["action"]
-            act_info = {
-                "type": act.get("type", ""),
-                "label": normalize_label(act.get("label", "")),
-                "success": bool(act.get("success", False)),
-                "exit_code": act.get("exitCode", 0),
-                "stderr_uri": act.get("stderr", {}).get("uri", ""),
-                "stdout_uri": act.get("stdout", {}).get("uri", ""),
-            }
-            executed_actions.append(act_info)
-            if not act_info["success"]:
-                failed_actions.append(act_info)
-
-    def collect_fileset(set_id: str, seen: set[str]) -> list[Path]:
-        if set_id in seen or set_id not in named_sets:
-            return []
-        seen.add(set_id)
-        node = named_sets[set_id]
-        out: list[Path] = []
-        for f in node.get("files", []):
-            p = uri_to_path(f.get("uri", ""))
-            if p is not None:
-                out.append(p)
-        for child in node.get("fileSets", []):
-            cid = child.get("id")
-            if cid:
-                out.extend(collect_fileset(cid, seen))
-        return out
-
-    target_files: list[Path] = []
-    if target_completed is not None:
-        for f in target_completed.get("importantOutput", []):
-            p = uri_to_path(f.get("uri", ""))
-            if p is not None:
-                target_files.append(p)
-        seen: set[str] = set()
-        for og in target_completed.get("outputGroup", []):
-            for fs in og.get("fileSets", []):
-                fid = fs.get("id")
-                if fid:
-                    target_files.extend(collect_fileset(fid, seen))
-
-    return {
-        "target_completed": target_completed is not None,
-        "target_success": bool(target_completed and target_completed.get("success", False)),
-        "target_files": list(dict.fromkeys(target_files)),
-        "compiler_flags": compiler_flags,
-        "output_group_flags": output_group_flags,
-        "executed_actions": executed_actions,
-        "failed_actions": failed_actions,
-    }
-
-
-def select_exact_target_file(files: list[Path], target: str, filename: str) -> Path:
-    pkg, _ = target_pkg_and_name(target)
-    matches: list[Path] = []
-    for p in files:
-        if p.name != filename:
-            continue
-        posix = p.as_posix()
-        if "/external/" in posix:
-            continue
-        if pkg:
-            if not posix.endswith(f"/{pkg}/{filename}"):
-                continue
-        else:
-            if not posix.endswith(f"/bin/{filename}"):
-                continue
-        matches.append(p)
-    if len(matches) == 0:
-        raise RuntimeError(f"target {target} produced no non-external {filename} in BEP")
-    if len(matches) > 1:
-        raise RuntimeError(f"ambiguous {filename} outputs for target {target}: {len(matches)}")
-    return matches[0]
-
-
-def verify_bep_compiler_and_groups(bep_info: dict[str, Any], target: str) -> None:
-    if bep_info["compiler_flags"]:
-        final_flag = bep_info["compiler_flags"][-1]
-        if final_flag != EXPECTED_COMPILER_LABEL:
-            raise RuntimeError(
-                f"compiler substitution detected for {target}: "
-                f"expected {EXPECTED_COMPILER_LABEL}, got {final_flag}"
-            )
-    if any("code" in og.split(",") for og in bep_info["output_group_flags"]):
-        raise RuntimeError(f"refused --output_groups=code for {target} (skips proofs)")
+    return _sha256_workspace_inputs(root, include_c=True)
 
 
 def _mnemonic(text: str) -> str:
@@ -534,6 +346,9 @@ def diagnose_negative_failure(
         reasons.append(f"negative fixture did not exit cleanly with build failure 1 (exit {bazel_rc})")
 
     want_norm = normalize_label(expected_target)
+    _, compiler_reasons = check_bep_compiler_selection(bep_info, expected_target)
+    reasons.extend(compiler_reasons)
+
     failed_actions = bep_info.get("failed_actions", [])
     matching_theorem_failures = [
         a
@@ -560,15 +375,22 @@ def diagnose_negative_failure(
             f"unexpected non-theorem action failures observed: {non_theorem_failures}"
         )
 
-    # Read the actual failed action's stderr file when BEP records `stderr_uri`.
-    action_stderr_text = log_text
-    if len(matching_theorem_failures) == 1 and matching_theorem_failures[0].get("stderr_uri"):
-        stderr_path = uri_to_path(matching_theorem_failures[0]["stderr_uri"])
-        if stderr_path is None or not stderr_path.is_file():
-            reasons.append("BEP recorded stderr_uri for failed RattleTheorem action, but file is unreadable")
-            action_stderr_text = ""
+    # Require action-owned stderr from BEP (never fall back to the combined Bazel log).
+    action_stderr_text = ""
+    if len(matching_theorem_failures) == 1:
+        act = matching_theorem_failures[0]
+        if act.get("stderr_uri"):
+            stderr_path = uri_to_path(act["stderr_uri"])
+            if stderr_path is None or not stderr_path.is_file():
+                reasons.append("BEP recorded stderr_uri for failed RattleTheorem action, but file is unreadable")
+            else:
+                action_stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
+        elif act.get("stderr_contents"):
+            action_stderr_text = str(act["stderr_contents"])
         else:
-            action_stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
+            reasons.append(
+                "failed RattleTheorem action in BEP lacks action-owned stderr (refusing combined log fallback)"
+            )
 
     # Scan BOTH the actual action stderr and combined Bazel log for infrastructure/ICE/syntax failures.
     combined_for_infra = f"{action_stderr_text}\n{log_text}"
@@ -658,54 +480,6 @@ def disassemble_binary(binary: Path) -> list[dict[str, Any]]:
         check=True,
     )
     return parse_objdump_functions(proc.stdout)
-
-
-def check_proof_siblings(binary: Path, binary_sha: str, link_mode: str, proof_status: str) -> list[str]:
-    """Hold a proof claim about an executable to the files that the build leaves beside it.
-
-    A Bazel `rattle_binary` publishes a copy of `<name>.verdict` when it was proved and of
-    `<name>.unproved` when its proof was skipped, and `rattle verdict` writes
-    `<name>.verdict.axioms` only when the verdict rests on axioms. A claim needs its own
-    file, byte for byte, and fails closed on any file that belongs to another claim.
-    Returns the evidence that was checked.
-    """
-    rule = PROVENANCE_RULES[(link_mode, proof_status)]
-
-    def sibling(suffix: str) -> Path:
-        return binary.with_name(binary.name + suffix)
-
-    for suffix in rule["forbidden_siblings"]:
-        if sibling(suffix).exists():
-            same = sibling(suffix).is_file() and sha256_file(sibling(suffix)) == binary_sha
-            raise RuntimeError(
-                f"{binary.name} is claimed as {proof_status}, which contradicts the "
-                f"{'matching' if same else 'existing'} sibling {sibling(suffix).name}"
-            )
-
-    evidence: list[str] = []
-    suffix = rule["identical_sibling"]
-    if suffix is not None:
-        if not sibling(suffix).is_file():
-            raise RuntimeError(
-                f"{binary.name} is claimed as {proof_status}, but its evidence "
-                f"{sibling(suffix).name} is missing"
-            )
-        if sha256_file(sibling(suffix)) != binary_sha:
-            raise RuntimeError(
-                f"sibling {sibling(suffix).name} digest does not match {binary.name}"
-            )
-        evidence.append(f"{sibling(suffix).name} is byte-identical to {binary.name}")
-    if proof_status == "proved_verdict_binary":
-        axioms = sibling(".verdict.axioms")
-        if axioms.exists() and (not axioms.is_file() or axioms.read_text(errors="replace").strip()):
-            raise RuntimeError(
-                f"{binary.name} is claimed as {proof_status}, but {axioms.name} lists axioms"
-            )
-        evidence.append(f"{axioms.name} lists no axioms")
-    evidence.extend(
-        f"no {sibling(suffix).name}" for suffix in rule["forbidden_siblings"]
-    )
-    return evidence
 
 
 def validate_executable_provenance(
@@ -1135,7 +909,12 @@ def _verify_library_target(
     )
     if rc != 0 or not bep["target_success"]:
         raise RuntimeError(f"{target} failed (exit {rc}):\n{log[-8000:]}")
-    verify_bep_compiler_and_groups(bep, target)
+    verify_bep_compiler_and_groups(bep, target, expected_rule_kind="_library rule")
+    open_goals, goal_lines, _ = scan_bazel_log_goals_and_errors(log)
+    if open_goals != 0:
+        raise RuntimeError(
+            f"{target} log reported {open_goals} open goal(s): {goal_lines[:5]}"
+        )
 
     typing_file = select_exact_target_file(bep["target_files"], target, f"{crate_name}.typing")
     theorem_file = typing_file.with_suffix(".theorem")
@@ -1150,6 +929,29 @@ def _verify_library_target(
     if not thm["sealed_link_theorem"] or thm["axioms_count"] or thm["hole_lists"]:
         raise RuntimeError(f"{target} theorem check failed: {thm}")
 
+    typing_sha = thm["typing_sha256"]
+    typing_size = thm["typing_size"]
+    theorem_sha = thm["theorem_sha256"]
+    theorem_size = thm["theorem_size"]
+    bep_bindings = {
+        "typing": check_bep_file_binding(
+            typing_file,
+            bep,
+            f"{target} typing",
+            actual_sha256=typing_sha,
+            actual_size=typing_size,
+            require_bep_digest=True,
+        ),
+        "theorem": check_bep_file_binding(
+            theorem_file,
+            bep,
+            f"{target} theorem",
+            actual_sha256=theorem_sha,
+            actual_size=theorem_size,
+            secondary_binding="interface_and_records_bound_to_bep_typing",
+        ),
+    }
+
     return {
         "proof_kind": "library_theorem_only",
         "produces_executable": False,
@@ -1163,8 +965,9 @@ def _verify_library_target(
         "interface_tail_sha256": thm["interface_tail_sha256"],
         "typing_bound_to_theorem": thm["typing_bound_to_theorem"],
         "typing_module_checked": thm["typing_module_checked"],
-        "typing_sha256": sha256_file(typing_file),
-        "theorem_sha256": sha256_file(theorem_file),
+        "typing_sha256": typing_sha,
+        "theorem_sha256": theorem_sha,
+        "bep_artifact_bindings": bep_bindings,
         "open_goals": 0,
         "sealed_link_theorem": thm["sealed_link_theorem"],
         "proved_claims": thm["proved_claims"],
@@ -1173,12 +976,23 @@ def _verify_library_target(
 
 
 def check_fixture_binary(
-    binary: Path, target: str, link_mode: str, proof_status: str, body: str, scratch_dir: Path
+    binary: Path,
+    target: str,
+    link_mode: str,
+    proof_status: str,
+    body: str,
+    scratch_dir: Path,
+    *,
+    bep_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Check one standalone fixture executable: its proof evidence, output and executed body."""
-    binary_sha = sha256_file(binary)
+    binary_raw = binary.read_bytes()
+    binary_sha = sha256_bytes(binary_raw)
+    binary_size = len(binary_raw)
     try:
-        proof_evidence = check_proof_siblings(binary, binary_sha, link_mode, proof_status)
+        proof_evidence = check_proof_siblings(
+            binary, binary_sha, link_mode, proof_status, bep_info=bep_info
+        )
     except RuntimeError as exc:
         raise RuntimeError(f"{target}: {exc}") from None
     output = run_executable(binary)
@@ -1196,6 +1010,7 @@ def check_fixture_binary(
         "compiler_label": EXPECTED_COMPILER_LABEL,
         "link_mode": link_mode,
         "binary_sha256": binary_sha,
+        "binary_size": binary_size,
         "proof_evidence": proof_evidence,
         "observed_elf": {
             "observed_layout": observe_elf_layout(sections),
@@ -1213,10 +1028,17 @@ def check_proved_verdict_binary(
     *,
     expected_stamp: str,
     checked_library: dict[str, Any],
+    bep_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """A proved executable: its matching `.verdict`, an axiom-free theorem, and the x86-64-v3 body."""
     record = check_fixture_binary(
-        proved_bin, target, "rattle verdict", "proved_verdict_binary", "verified_x86_64_v3_asm", scratch_dir
+        proved_bin,
+        target,
+        "rattle verdict",
+        "proved_verdict_binary",
+        "verified_x86_64_v3_asm",
+        scratch_dir,
+        bep_info=bep_info,
     )
     theorem_file = proved_bin.with_name(f"{proved_bin.name}.theorem")
     theorem = check_standalone_theorem(
@@ -1234,48 +1056,18 @@ def check_proved_verdict_binary(
         "logic_sha256": theorem["logic_sha256"],
         "logic_bound_to_checked_library": checked_library["target"],
         "verdict_sha256": record["binary_sha256"],
-        "theorem_sha256": sha256_file(theorem_file),
+        "theorem_sha256": theorem["file_sha256"],
+        "theorem_size": theorem["file_size"],
     }
 
 
-def check_standalone_theorem(
-    theorem_file: Path,
-    crate_name: str,
+def check_skipped_proof_binary(
+    unproved_bin: Path,
     target: str,
+    scratch_dir: Path,
     *,
-    expected_stamp: str,
-    checked_library: dict[str, Any],
+    bep_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """The theorem beside a proved executable: complete, axiom-free and in the checked logic.
-
-    It must carry the accepted compiler's stamp and the logic list of `checked_library`, the
-    record of a library whose theorem and typing were both checked: no checksum covers the
-    logic list of a file, so the standalone theorem alone does not say in which logic it holds.
-    """
-    if not theorem_file.is_file() or theorem_file.stat().st_size == 0:
-        raise RuntimeError(f"{target} missing non-empty .theorem artifact beside executable")
-    try:
-        theorem = parse_theorem(theorem_file, crate_name, expected_stamp=expected_stamp)
-    except ValueError as exc:
-        raise RuntimeError(f"{target}: {exc}") from None
-    if not theorem["sealed_link_theorem"] or theorem["hole_lists"]:
-        raise RuntimeError(f"{target} lacks a complete crate link theorem")
-    if theorem["axioms_count"] > 0:
-        raise RuntimeError(
-            f"{target} unexpectedly contains axioms: "
-            f"{theorem['item_axioms'] + theorem['listed_axioms'] + theorem['logic_axioms']}"
-        )
-    if theorem["logic_sha256"] != checked_library["logic_sha256"]:
-        raise RuntimeError(
-            f"{target}: logic list of {theorem_file.name} (sha256 {theorem['logic_sha256']}) is not "
-            f"the one of the checked library {checked_library['target']} "
-            f"(sha256 {checked_library['logic_sha256']}); the theorem was made in another logic "
-            "or its header was modified"
-        )
-    return theorem
-
-
-def check_skipped_proof_binary(unproved_bin: Path, target: str, scratch_dir: Path) -> dict[str, Any]:
     """A proof-skipped executable: its matching `.unproved`, no verdict, and the reference body."""
     record = check_fixture_binary(
         unproved_bin,
@@ -1284,6 +1076,7 @@ def check_skipped_proof_binary(unproved_bin: Path, target: str, scratch_dir: Pat
         "skipped_proof_binary",
         "reference",
         scratch_dir,
+        bep_info=bep_info,
     )
     return {**record, "unproved_artifact_sha256": record["binary_sha256"]}
 
@@ -1336,15 +1129,71 @@ def run_fixture_suite(
     )
     if proved_rc != 0 or not proved_bep["target_success"]:
         raise RuntimeError(f"{proved_target} failed (exit {proved_rc}):\n{proved_log[-2000:]}")
-    verify_bep_compiler_and_groups(proved_bep, proved_target)
+    verify_bep_compiler_and_groups(proved_bep, proved_target, expected_rule_kind="_binary rule")
+    proved_goals, proved_goal_lines, _ = scan_bazel_log_goals_and_errors(proved_log)
+    if proved_goals != 0:
+        raise RuntimeError(
+            f"{proved_target} log reported {proved_goals} open goal(s): {proved_goal_lines[:5]}"
+        )
 
+    proved_bin = select_exact_target_file(proved_bep["target_files"], proved_target, "asm_probe_proved")
     proved_verdict_record = check_proved_verdict_binary(
-        select_exact_target_file(proved_bep["target_files"], proved_target, "asm_probe_proved"),
+        proved_bin,
         proved_target,
         work_dir,
         expected_stamp=expected_stamp,
         checked_library=library_theorem_record,
+        bep_info=proved_bep,
     )
+    proved_bin_size = proved_verdict_record.pop("binary_size")
+    proved_thm_size = proved_verdict_record.pop("theorem_size")
+    proved_bindings = {
+        "binary": check_bep_file_binding(
+            proved_bin,
+            proved_bep,
+            f"{proved_target} executable",
+            actual_sha256=proved_verdict_record["binary_sha256"],
+            actual_size=proved_bin_size,
+            require_bep_digest=True,
+        ),
+        "verdict": check_bep_file_binding(
+            proved_bin.with_name(f"{proved_bin.name}.verdict"),
+            proved_bep,
+            f"{proved_target} verdict",
+            actual_sha256=proved_verdict_record["verdict_sha256"],
+            actual_size=proved_bin_size,
+            secondary_binding="byte_identical_to_bep_binary",
+        ),
+        "theorem": check_bep_file_binding(
+            proved_bin.with_name(f"{proved_bin.name}.theorem"),
+            proved_bep,
+            f"{proved_target} theorem",
+            actual_sha256=proved_verdict_record["theorem_sha256"],
+            actual_size=proved_thm_size,
+        ),
+    }
+    proved_unbound = sorted(k for k, b in proved_bindings.items() if not b["invocation_bound"])
+    proved_all_bound = not proved_unbound
+    proved_verdict_record["produces_executable"] = proved_all_bound
+    proved_verdict_record["bep_artifact_bindings"] = proved_bindings
+    proved_verdict_record["requested_proof_kind"] = "proved_verdict_binary"
+    proved_verdict_record["verified_proof_kind"] = (
+        "proved_verdict_binary" if proved_all_bound else None
+    )
+    proved_verdict_record["proof_kind"] = (
+        "proved_verdict_binary" if proved_all_bound else "partial_proved_verdict_binary"
+    )
+    proved_verdict_record["verification_level"] = (
+        "verified" if proved_all_bound else "partial_unbound_artifacts"
+    )
+    proved_verdict_record["all_essential_artifacts_invocation_bound"] = proved_all_bound
+    proved_verdict_record["unbound_essential_artifacts"] = proved_unbound
+    if not proved_all_bound:
+        print(
+            f"tools/rattle/verify: PARTIAL: {proved_target} essential artifact(s) checked on disk "
+            f"without BEP digest: {', '.join(proved_unbound)}",
+            file=sys.stderr,
+        )
 
     # 3. Skipped-proof standalone binary (`//:asm_probe_unproved`)
     unproved_target = "//:asm_probe_unproved"
@@ -1360,15 +1209,41 @@ def run_fixture_suite(
     )
     if unproved_rc != 0 or not unproved_bep["target_success"]:
         raise RuntimeError(f"{unproved_target} failed (exit {unproved_rc}):\n{unproved_log[-2000:]}")
-    verify_bep_compiler_and_groups(unproved_bep, unproved_target)
+    verify_bep_compiler_and_groups(unproved_bep, unproved_target, expected_rule_kind="_binary rule")
+    unproved_goals, unproved_goal_lines, _ = scan_bazel_log_goals_and_errors(unproved_log)
+    if unproved_goals != 0:
+        raise RuntimeError(
+            f"{unproved_target} log reported {unproved_goals} open goal(s): {unproved_goal_lines[:5]}"
+        )
 
+    unproved_bin = select_exact_target_file(
+        unproved_bep["target_files"], unproved_target, "asm_probe_unproved"
+    )
     skipped_proof_record = check_skipped_proof_binary(
-        select_exact_target_file(
-            unproved_bep["target_files"], unproved_target, "asm_probe_unproved"
-        ),
+        unproved_bin,
         unproved_target,
         work_dir,
+        bep_info=unproved_bep,
     )
+    unproved_bin_size = skipped_proof_record.pop("binary_size")
+    skipped_proof_record["bep_artifact_bindings"] = {
+        "binary": check_bep_file_binding(
+            unproved_bin,
+            unproved_bep,
+            f"{unproved_target} executable",
+            actual_sha256=skipped_proof_record["binary_sha256"],
+            actual_size=unproved_bin_size,
+            require_bep_digest=True,
+        ),
+        "unproved": check_bep_file_binding(
+            unproved_bin.with_name(f"{unproved_bin.name}.unproved"),
+            unproved_bep,
+            f"{unproved_target} unproved",
+            actual_sha256=skipped_proof_record["unproved_artifact_sha256"],
+            actual_size=unproved_bin_size,
+            secondary_binding="byte_identical_to_bep_binary",
+        ),
+    }
 
     # 4. Mixed-host linked binary via tools/rattle/join-cc
     mixed_host_record = build_and_check_mixed_host(
@@ -1433,6 +1308,9 @@ def run_fixture_suite(
         "summary": {
             "outputs_identical_across_all_three_executables": True,
             "proved_verdict_selects_x86_64_v3_asm": True,
+            "proved_verdict_all_artifacts_invocation_bound": proved_all_bound,
+            "proved_verdict_theorem_invocation_bound": proved_bindings["theorem"]["invocation_bound"],
+            "proved_verdict_fully_verified": proved_all_bound,
             "skipped_proof_executes_reference_body": True,
             "mixed_host_link_executes_reference_body": True,
             "negative_control_passed": True,
@@ -1450,6 +1328,7 @@ def run_fixture_suite(
         # Pin explicitly so caller environment cannot redirect --prove-gaudium-rt.
         prove_env["RATTLE_PROVE_DIR"] = str(REPO_ROOT / "gaudium" / "rattle" / "rt")
         prove_env["RATTLE_PROVE_TARGET"] = "//:gaudium_rt"
+        prove_env["RATTLE_PROVE_MODE"] = "library"
         prove_env["RATTLE_PROOFS"] = str(rt_root)
         prove_env["JOBS"] = str(jobs)
         prove_env["BAZEL_MEMORY_MB"] = str(mem_mb)
@@ -1475,12 +1354,44 @@ def run_fixture_suite(
             raise RuntimeError(f"prove report did not verify default gaudium_rt target: {rt_report}")
         report["distinct_results"]["gaudium_rt_library_theorem"] = rt_report
 
+    fixture_sources_after = sha256_workspace_inputs(fixture_dir)
+    if fixture_sources_after != fixture_sources_sha:
+        raise RuntimeError(
+            "asm_fixture workspace sources changed during verification "
+            f"(before {fixture_sources_sha[:16]}, after {fixture_sources_after[:16]})"
+        )
+
     return report
 
 
+def _clear_requested_json_out(raw_argv: list[str]) -> None:
+    """Remove any seeded `--json-out` file when argument parsing or execution fails."""
+    pre_dd = raw_argv[: raw_argv.index("--")] if "--" in raw_argv else raw_argv
+    i = 0
+    while i < len(pre_dd):
+        tok = pre_dd[i]
+        val: str | None = None
+        if tok == "--json-out" and i + 1 < len(pre_dd) and not pre_dd[i + 1].startswith("-"):
+            val = pre_dd[i + 1]
+            i += 2
+        elif tok.startswith("--json-out="):
+            val = tok.split("=", 1)[1]
+            i += 1
+        else:
+            i += 1
+            continue
+        if val:
+            p = Path(val)
+            if p.is_file() or p.is_symlink():
+                p.unlink(missing_ok=True)
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
     parser = argparse.ArgumentParser(
-        description="Verify OpenRattle toolchain identity, link modes, proofs, and ASM vs reference execution."
+        description="Verify OpenRattle toolchain identity, link modes, proofs, and ASM vs reference execution.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--inspect-binary",
@@ -1538,7 +1449,19 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Write the JSON qualification report to this file.",
     )
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(raw_argv)
+    except SystemExit as exc:
+        # Preserve an existing --json-out only when --help/-h actually succeeded (exit 0);
+        # any parse failure (including `--jobs oops --help --json-out ...`) clears it.
+        if exc.code not in (0, None):
+            _clear_requested_json_out(raw_argv)
+        raise
+
+    # Clear any pre-existing --json-out before running checks or semantic argument validation.
+    _clear_requested_json_out(raw_argv)
+    if args.json_out is not None and (args.json_out.is_file() or args.json_out.is_symlink()):
+        args.json_out.unlink(missing_ok=True)
 
     try:
         if args.inspect_binary is not None:
@@ -1573,11 +1496,32 @@ def main(argv: list[str] | None = None) -> int:
         print(f"tools/rattle/verify: FAIL: {exc}", file=sys.stderr)
         return 1
 
-    text = json.dumps(result, indent=2, sort_keys=True)
+    text = json.dumps(result, indent=2, sort_keys=True) + "\n"
+    # Write and flush stdout BEFORE publishing --json-out so a closed/broken stdout
+    # fails without publishing a passing report.
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as exc:
+        print(f"tools/rattle/verify: FAIL: cannot write report to stdout: {exc}", file=sys.stderr)
+        return 1
+
     if args.json_out is not None:
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(text + "\n", encoding="utf-8")
-    print(text)
+        try:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{args.json_out.name}.", suffix=".tmp", dir=args.json_out.parent
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                os.replace(tmp_name, args.json_out)
+            except Exception:
+                Path(tmp_name).unlink(missing_ok=True)
+                raise
+        except Exception as exc:
+            print(f"tools/rattle/verify: FAIL: cannot write --json-out: {exc}", file=sys.stderr)
+            return 1
     return 0
 
 
