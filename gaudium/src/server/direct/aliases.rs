@@ -953,19 +953,31 @@ impl Selection {
         self.families.each_ref().map(|f| f.as_ref().map_or(&[][..], |(ids, ..)| ids.as_slice()))
     }
 
-    // TODO(rusty-bends-overhaul): only a surviving owner of the requested family can consume its NIC or schedule.
-    pub(in crate::server) fn check_restored_targets(&self) -> Result<(), String> {
+    // TODO(rusty-bends-overhaul): a NIC or schedule has a surviving owner of its
+    // family, or a skipped accepted registration accounts for its warning.
+    pub(in crate::server) fn check_restored_targets<'a>(
+        &self,
+        skipped: impl Fn(bool) -> Option<&'a str>,
+    ) -> Result<(), String> {
         let mut selected = self.families.iter().zip(FAMILIES).filter_map(|(owner, target)| {
             let (ids, ..) = owner.as_ref()?;
             (!ids.is_empty()).then_some(target.family)
         });
-        if (self.defaults.q4_nic.is_some() || self.reader.is_some() || self.schedule.is_some())
+        let q4_flags = [
+            self.defaults.q4_nic.is_some().then_some("--q4-direct-nic"),
+            self.reader.is_some().then_some("--q4-direct-g2r1"),
+            self.schedule.is_some().then_some("--q4-direct-plan"),
+        ];
+        if q4_flags.iter().any(Option::is_some)
             && !selected.clone().any(|family| family == ModelFamily::Qwen4Moe)
         {
-            return Err("Direct-SCAL server options require a Qwen4 Direct model".into());
+            let id = skipped(true).ok_or("Direct-SCAL server options require a Qwen4 Direct model")?;
+            let flags = q4_flags.into_iter().flatten().collect::<Vec<_>>().join(", ");
+            eprintln!("[server] WARNING: {flags} unused because the registry entry for model '{id}' was skipped");
         }
         if self.defaults.stock_nic.is_some() && !selected.any(|family| family != ModelFamily::Qwen4Moe) {
-            return Err("--direct-nic requires a stock-firmware Direct model".into());
+            let id = skipped(false).ok_or("--direct-nic requires a stock-firmware Direct model")?;
+            eprintln!("[server] WARNING: --direct-nic unused because the registry entry for model '{id}' was skipped");
         }
         Ok(())
     }
@@ -2395,6 +2407,13 @@ fn run_routed_server_inner(
         cfg.models.iter().map(|m| m.id.as_str()),
         selection.ids(),
     )?;
+    // Registry restore checked ownership. An option warned as unused cannot
+    // enter route validation or calibration, but stays available for a new alias.
+    let [reader, schedule] = if owners[1].as_ref().is_some_and(|a| !a.ids.is_empty()) {
+        [reader, schedule]
+    } else {
+        [None, None]
+    };
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     validate_q4_options(&cfg, owners[1].as_ref(), reader, schedule)?;
     // Scope `selection` on this thread during startup so a refused start never overwrites

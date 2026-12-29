@@ -996,6 +996,84 @@ fn serve_managed_qwen4_nic_waits_for_a_matching_registry_owner() {
 
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn serve_warns_for_options_and_patches_of_a_skipped_registration() {
+    let c = Checkpoint::new("registry-skipped-options");
+    let reg = c.0.join("registry");
+    let reports = c.0.join("reports");
+    let missing = c.0.join("gone");
+    std::fs::create_dir(&reg).unwrap();
+    std::fs::create_dir(&reports).unwrap();
+    std::fs::write(reg.join("roots"), c.0.to_str().unwrap()).unwrap();
+    let active = reg.join("active");
+    let accepted = format!(r#"{{"id":"gone","path":"{}","context":4096}}"#, missing.display());
+    std::fs::write(&active, &accepted).unwrap();
+
+    let tok = gaudium::tokenizer::test_tokenizer_json(&[("<|endoftext|>", true)]);
+    std::fs::write(c.0.join("tokenizer.json"), &tok).unwrap();
+    std::fs::write(c.0.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    let h6 = c.0.join("common.h6");
+    std::fs::write(&h6, b"h6").unwrap();
+    let patch = c.0.join("edit.json");
+    std::fs::write(&patch, r#"{"format":"gaudium-patch-1","name":"trim","weights":[{"tensor":"norm.weight","op":"zero"}]}"#).unwrap();
+    let stock = format!("stock={}", c.0.display());
+    let gone_patch = format!("gone={}", patch.display());
+    let args = [
+        "--serve", "--lazy", "--model", &stock, "--h6", h6.to_str().unwrap(),
+        "--q4-direct-nic", reports.to_str().unwrap(), "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token",
+    ];
+    let run = |more: &[&str]| c.reject(
+        &[more, &args[..]].concat(),
+        &[("GAUDIUM_MODEL", ""), ("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
+    );
+    let msg = run(&["--weight-patch", &gone_patch, "--allow-runtime-patch", &gone_patch]);
+    assert!(msg.contains("WARNING: --q4-direct-nic, --q4-direct-g2r1, --q4-direct-plan unused"), "{msg}");
+    assert!(msg.contains("registry entry for model 'gone' was skipped"), "{msg}");
+    assert!(msg.contains("WARNING: --weight-patch 'trim' unused for model 'gone'"), "{msg}");
+    assert!(msg.contains("WARNING: --allow-runtime-patch 'trim' unused for model 'gone'"), "{msg}");
+    assert!(msg.contains("Direct alias stock"), "{msg}");
+    assert!(!msg.contains("Qwen4 schedule flags require"), "{msg}");
+
+    let unknown_patch = format!("unknown={}", patch.display());
+    let msg = run(&["--weight-patch", &unknown_patch]);
+    assert!(msg.contains("weight patches: unknown model 'unknown'"), "{msg}");
+
+    let q4 = c.0.join("q4");
+    std::fs::create_dir(&q4).unwrap();
+    let config = include_str!("data/qwen4-moe.json")
+        .replace(r#""num_experts": 16"#, r#""num_experts": 256"#)
+        .replace(r#""num_experts_per_tok": 4"#, r#""num_experts_per_tok": 8"#);
+    std::fs::write(q4.join("config.json"), config).unwrap();
+    std::fs::copy(c.0.join("tokenizer.json"), q4.join("tokenizer.json")).unwrap();
+    std::fs::copy(c.0.join("model.safetensors"), q4.join("model.safetensors")).unwrap();
+    let q4_alias = format!("q4={}", q4.display());
+    let msg = c.reject(
+        &["--serve", "--lazy", "--model", &q4_alias, "--h6", h6.to_str().unwrap(),
+            "--direct-nic", reports.to_str().unwrap()],
+        &[("GAUDIUM_MODEL", ""), ("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
+    );
+    assert!(msg.contains("WARNING: --direct-nic unused because the registry entry for model 'gone' was skipped"), "{msg}");
+
+    // A skipped checkpoint whose metadata still identifies it as stock does
+    // not account for Qwen4's controls.
+    std::fs::create_dir(&missing).unwrap();
+    std::fs::copy(c.0.join("config.json"), missing.join("config.json")).unwrap();
+    let msg = run(&[]);
+    assert!(msg.contains("require a Qwen4 Direct model"), "{msg}");
+    assert!(!msg.contains("--q4-direct-plan unused"), "{msg}");
+
+    // A new entry still rolls back on the same missing checkpoint.
+    std::fs::remove_dir_all(&missing).unwrap();
+    std::fs::write(&active, "").unwrap();
+    let pending = reg.join("pending");
+    std::fs::write(&pending, &accepted).unwrap();
+    let msg = run(&[]);
+    assert!(msg.contains("model registry: Checkpoint path does not exist"), "{msg}");
+    assert!(!pending.exists() && reg.join("trial").exists());
+    assert_eq!(std::fs::read_to_string(&active).unwrap(), "");
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload() {
     const QWEN4_CFG: &str = r#"{
         "architectures": ["Qwen4MoeForConditionalGeneration"],
