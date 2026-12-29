@@ -191,7 +191,6 @@ impl DirectStageBackend {
                     .total_hbm_bytes
                     .saturating_add(vision_hbm)
                     .saturating_add(border_banks_hbm)
-                    .saturating_add(routes::SETUP)
                     .checked_add(bytes).ok_or("reader HBM overflow")?,
                 wide_commands,
             )?;

@@ -304,7 +304,7 @@ fn every_size_up_to_the_models_own_limit_is_offered() {
 #[cfg(test)]
 mod capacity_tests {
     use super::*;
-    use crate::engine::direct_hbm::{with_test_probes, TestFixture, SCAL_POOLS, TEST_CARD_BYTES};
+    use crate::engine::direct_hbm::{with_test_probes, TestFixture, SCAL_OVERHEAD, TEST_CARD_BYTES};
     use std::path::PathBuf;
 
     fn server_cfg(entries: &[(&str, Option<&str>)]) -> ServerConfig {
@@ -403,13 +403,13 @@ mod capacity_tests {
         // reflects driver-reordered sizes on the same control node, and refuses an explicit
         // missing --cards instead of borrowing the default card.
         let single = TestFixture::from_cards(
-            &[("01:00.0", 0, Some(64 * G + SCAL_POOLS))],
+            &[("01:00.0", 0, Some(64 * G + SCAL_OVERHEAD))],
             Ok(Some(PathBuf::from("/dev/accel/accel_controlD0"))),
         );
         with_test_probes(single, || {
             let p_miss = crate::engine::multi_card::pci::PciAddr::parse("09:00.0").unwrap().canonical();
             let cfg = server_cfg(&[("plain", None), ("missing", Some("09:00.0"))]);
-            assert_eq!(capacity_for(&cfg, "plain"), Ok(Some(64 * G + SCAL_POOLS)));
+            assert_eq!(capacity_for(&cfg, "plain"), Ok(Some(64 * G + SCAL_OVERHEAD)));
             assert!(capacity_for(&cfg, "missing").unwrap_err().contains(&p_miss));
         });
         let reordered = TestFixture::from_cards(

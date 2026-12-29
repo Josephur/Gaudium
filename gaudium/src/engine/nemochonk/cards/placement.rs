@@ -1038,7 +1038,6 @@ pub(crate) fn plan_direct(
     formats: &StageFormats,
     tiles: TileOptions,
 ) -> Result<PlacementPlan, String> {
-    use super::stage_loader::StageArenaPlan;
     use crate::engine::nemochonk::runtime::engine::NEMOCHONK_MAX_LANES;
     let lanes = opts.state.lanes as usize;
     if !(1..=NEMOCHONK_MAX_LANES).contains(&lanes) {
@@ -1059,13 +1058,7 @@ pub(crate) fn plan_direct(
         let mut trial = opts;
         trial.state.lanes = width as u64;
         let req = direct_request(spec, trial, cards.clone(), patches, formats, tiles, reserve_chain)?;
-        let plan = super::stage_loader::compact::place(spec, &req, trial.state, formats, beside)?;
-        for stage in &plan.stages {
-            StageArenaPlan::plan_with_formats(
-                spec, &plan, &arena_budget(stage, req.vision.weights)?, trial.state, trial.tile_rows, 2, trial.max_step_rows, formats,
-            )?;
-        }
-        Ok(plan)
+        super::stage_loader::compact::place(spec, &req, trial.state, formats, beside, tiles.wide_commands())
     };
     // TODO(rusty-bends-overhaul): an optional chain can never remove a previously admitted context or lane.
     if auto_chain {
@@ -1701,7 +1694,7 @@ mod tests {
         // Optional chain scratch can be larger than the head difference.
         // Use the full-head minimum after that reservation has been removed.
         let req = direct_request(&spec, opts, cards.clone(), 0, &full, TileOptions::default(), false).unwrap();
-        let minimum = super::super::stage_loader::compact::place(&spec, &req, opts.state, &full, None).unwrap();
+        let minimum = super::super::stage_loader::compact::place(&spec, &req, opts.state, &full, None, 0).unwrap();
         let mut limited = cards.clone();
         limited[0].usable_hbm_bytes = minimum.stages[0].total_hbm_bytes;
         let (_, second, wire) = f.place_with_draft(&spec, s.clone(), layout, false, |f| fit(&limited, f)).unwrap();
@@ -1812,7 +1805,7 @@ mod tests {
             // count the same bytes, with the wide area and without it.
             for (tiles, parent) in [(TileOptions::default(), &common), (wide, &larger)] {
                 let req = direct_request(&spec, opts, cards.clone(), 0, &StageFormats::BF16, tiles, false).unwrap();
-                let own = super::super::stage_loader::compact::place(&spec, &req, opts.state, &StageFormats::BF16, None).unwrap();
+                let own = super::super::stage_loader::compact::place(&spec, &req, opts.state, &StageFormats::BF16, None, tiles.wide_commands()).unwrap();
                 let bytes = |p: &PlacementPlan| p.stages.iter().map(|s| (s.total_hbm_bytes, s.session_reserve_bytes)).collect::<Vec<_>>();
                 assert_eq!(bytes(&own), bytes(parent));
             }
@@ -1870,7 +1863,7 @@ mod tests {
             };
             let placed = |reserve_chain| {
                 let req = direct_request(&spec, opts, cards.clone(), 0, &formats, tiles, reserve_chain).unwrap();
-                super::super::stage_loader::compact::place(&spec, &req, opts.state, &formats, None).unwrap()
+                super::super::stage_loader::compact::place(&spec, &req, opts.state, &formats, None, tiles.wide_commands()).unwrap()
             };
             let bytes = |p: &PlacementPlan| p.stages.iter().map(|s| s.total_hbm_bytes).collect::<Vec<_>>();
             let plan = plan_direct(&spec, opts, cards.clone(), None, 0, &formats, tiles).unwrap();

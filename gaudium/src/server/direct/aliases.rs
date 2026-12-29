@@ -113,7 +113,7 @@ pub(in crate::server) enum Route {
         /// Per-card HBM bytes for each stage `0..N`.
         per_card_bytes: Vec<u64>,
         /// Per-card usable Direct-SCAL HBM budget for each stage `0..N` (from each card's own
-        /// probed DRAM minus `SCAL_POOLS`).
+        /// probed DRAM minus `SCAL_OVERHEAD`).
         per_card_usable: Vec<u64>,
         formats: crate::engine::nemochonk::cards::stage_loader::StageFormats,
         cards: Vec<crate::engine::nemochonk::cards::pci::PciAddr>,
@@ -2954,7 +2954,7 @@ mod tests {
         // pools are not a load's. A plan between the two passed the start and failed its load.
         const G: u64 = 1 << 30;
         let q4_of = |bytes| Route::Qwen4 { h6: "h6".into(), profile: None, bytes };
-        let card = 95 * G + crate::engine::direct_hbm::SCAL_POOLS;
+        let card = 95 * G + crate::engine::direct_hbm::SCAL_OVERHEAD;
         assert!(q4_of(95 * G).check_memory("df", Some(card)).is_ok());
         assert!(q4_of(200 * G).check_memory("df", None).is_ok(), "an unknown card refuses nothing");
         let e = q4_of(95 * G + 1).check_memory("df", Some(card)).unwrap_err();
