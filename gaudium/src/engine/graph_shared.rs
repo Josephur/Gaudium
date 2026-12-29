@@ -14,7 +14,7 @@ use std::time::Instant;
 use crate::core::lanes::LaneTable;
 use crate::engine::{EngineConfig, LaneView};
 use crate::sampler::DevSampleParams;
-use crate::synapse::device::{CompileSession, HpuDevice, PinnedBuf};
+use crate::synapse::device::{HpuDevice, PinnedBuf};
 use crate::synapse::ffi::SynapseApi;
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder};
 use crate::synapse::recipe_cache::RecipeCache;
@@ -164,49 +164,19 @@ pub(crate) fn load_synapse() -> Result<(Arc<SynapseApi>, String), String> {
     Ok((api, driver_version))
 }
 
-/// `--build-cache`: SynapseAI without a device (`None` on the card). The caller binds it before
-/// every compiled recipe so recipes drop before the session closes.
-pub(crate) fn compile_session(
-    api: &Arc<SynapseApi>,
-    plan_only: bool,
-) -> Result<Option<CompileSession>, String> {
-    if !plan_only {
-        return Ok(None);
-    }
-    CompileSession::open(Arc::clone(api))
-        .map(Some)
-        .map_err(|e| format!("initialize SynapseAI (no device): {e}"))
-}
-
-/// Opens the card (none for an off-card cache build).
-pub(crate) fn open_device(
-    api: &Arc<SynapseApi>,
-    cfg: &EngineConfig,
-    plan_only: bool,
-) -> Result<Option<HpuDevice>, String> {
-    if plan_only {
-        eprintln!(
-            "[gaudium] build-cache: SynapseAI initialized without a device; the card is not opened"
-        );
-        return Ok(None);
-    }
+/// Opens the card.
+pub(crate) fn open_device(api: &Arc<SynapseApi>, cfg: &EngineConfig) -> Result<HpuDevice, String> {
     HpuDevice::open_gaudi2_with_teardown(Arc::clone(api), cfg.teardown_err.clone())
-        .map(Some)
         .map_err(|e| format!("open Gaudi 2 device: {e}"))
 }
 
-/// `(free, total)` HBM bytes of the opened card (`(0, 0)` without one).
-pub(crate) fn hbm_info(dev: Option<&HpuDevice>) -> Result<(u64, u64), String> {
-    match dev {
-        Some(dev) => dev
-            .memory_info()
-            .map_err(|e| format!("query HBM info: {e}")),
-        None => Ok((0, 0)),
-    }
+/// `(free, total)` HBM bytes of the opened card.
+pub(crate) fn hbm_info(dev: &HpuDevice) -> Result<(u64, u64), String> {
+    dev.memory_info().map_err(|e| format!("query HBM info: {e}"))
 }
 
 /// The recipe cache a load uses (`--no-cache`, `--cache-dir`, or the environment default).
-pub(crate) fn recipe_cache(cfg: &EngineConfig, plan_only: bool) -> RecipeCache {
+pub(crate) fn recipe_cache(cfg: &EngineConfig) -> RecipeCache {
     if cfg.no_cache {
         RecipeCache::disabled()
     } else if let Some(dir) = &cfg.cache_dir {
@@ -214,7 +184,6 @@ pub(crate) fn recipe_cache(cfg: &EngineConfig, plan_only: bool) -> RecipeCache {
     } else {
         RecipeCache::from_env()
     }
-    .for_offcard_build(plan_only)
 }
 
 /// Compiles (or loads from the cache) `gb` and binds it to the device's shared workspace.

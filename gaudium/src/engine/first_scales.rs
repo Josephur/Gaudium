@@ -39,9 +39,14 @@ fn missing(cfg: &EngineConfig, spec: &ModelSpec) -> Option<PathBuf> {
     (dense && collector && !cfg.fp8_calibrate && fp8_pack::configured_act(cfg).is_none() && !path.exists()).then_some(path)
 }
 
+/// The table [`ensure`] has to make for this load first.
+pub fn table_to_make(cfg: &EngineConfig) -> Option<PathBuf> {
+    missing(cfg, &super::model_spec(&cfg.model_dir).ok()?)
+}
+
 /// Whether [`ensure`] has a table to make for this load first.
 pub fn needed(cfg: &EngineConfig) -> bool {
-    super::model_spec(&cfg.model_dir).is_ok_and(|spec| missing(cfg, &spec).is_some())
+    table_to_make(cfg).is_some()
 }
 
 /// How the folder starts that a calibration writes its table into, beside the table's own place.
@@ -135,7 +140,8 @@ fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce()
 /// Runs the calibration `run`, whose `--out` is the [`output`] of `own`, and gives a table that this model's load
 /// takes the name `table`. One that another start put there meanwhile stays, and this load uses that.
 // TODO(rusty-bends-overhaul): `table` appears only after an exit with success and the check of its load, and a
-// file that has the name is never replaced.
+// file that has the name is never replaced. Success includes a clean teardown: the calibration writes its table
+// and ends with 0 only once its Direct load has closed without an error.
 fn run_calibration(mut run: Command, own: OwnFolder, table: &Path, model: &Path, spec: &ModelSpec, by_hand: &str) -> Result<Publication, String> {
     // Ordinary loaders use eprintln! before measurement. Give them a live reader even if our
     // log goes away, and drain as they run so a full pipe cannot stall calibration.
