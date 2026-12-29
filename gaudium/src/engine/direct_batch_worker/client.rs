@@ -264,7 +264,7 @@ where
         prefix: None,
         homes: LaneHomes::new(lanes as usize),
         ahead: None,
-        tapped: ask.is_some(),
+        tapped: ask.as_ref().is_some_and(|ask| ask.capture.is_none() || ask.has_readers()),
         steer,
         drafter,
         images: Images { limits: ImageLimits::new(profile.short_name, cfg, vision.as_ref()), spec: vision, next: Vec::new(), report: None },

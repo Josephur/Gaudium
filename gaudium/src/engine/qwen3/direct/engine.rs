@@ -573,7 +573,7 @@ fn calibration(cfg: &EngineConfig, model: &ModelSpec) -> Reply<Option<Calibratio
 fn group_of(cfg: &EngineConfig, model: &ModelSpec, nic: bool) -> Reply<Option<crate::engine::multi_card::relay::Group>> {
     let group = crate::engine::multi_card::relay::Group::of_environment().map_err(|e| e.to_string())?;
     if let Some(group) = &group {
-        let not_yet = [(seeded(cfg), "a DFusion seed"), (nic, "readouts"), (cfg.steer_file.is_some(), "steering"), (cfg.fp8_calibrate, "a calibration"), (model.is_embedding, "embeddings")];
+        let not_yet = [(seeded(cfg), "a DFusion seed"), (nic, "readouts"), (cfg.steer_file.is_some(), "steering"), (cfg.fp8_calibrate, "a calibration"), (model.is_embedding, "embeddings"), (crate::nic::options::get().capture_dir.is_some(), "decode capture")];
         group.check(&not_yet).map_err(|e| e.to_string())?;
     }
     Ok(group)
