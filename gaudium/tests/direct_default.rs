@@ -199,6 +199,151 @@ fn only_a_parsed_profile_authorizes_a_tap() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn qwen4_run_options_are_checked_before_loading_the_tokenizer() {
+    let c = Checkpoint::new("q4-run-options");
+    std::fs::write(c.0.join("config.json"), include_str!("data/qwen4-moe.json")).unwrap();
+    for selector in ["--h6", "--q4-direct"] {
+        let message = |flags: &[&str]| {
+            let mut args = vec![
+                "--generate", "--prompt", "sample", "--max-ctx", "4096", selector, "missing",
+            ];
+            args.extend_from_slice(flags);
+            c.reject(&args, &[])
+        };
+        let plain = message(&[]);
+        assert!(plain.contains("no tokenizer"), "{plain}");
+        for kv in ["bf16", "bf16-fp8"] {
+            assert_eq!(message(&["--kv-cache", kv, "--repeat", "2"]), plain);
+            assert_eq!(message(&[
+                "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token",
+                "--kv-cache", kv, "--repeat", "2",
+            ]), plain);
+        }
+        assert!(message(&["--repeat", "0"]).contains("--repeat must be at least 1"));
+        assert!(message(&["--kv-cache", "fp8"]).contains("--kv-cache bf16 or bf16-fp8"));
+        for mode in [
+            &["--q4-save-prefill", "unused"][..],
+            &["--q4-direct-g2r1", "reports"],
+            &["--q4-direct-g2r1", "parallel"],
+            &["--q4-direct-plan", "windowed"],
+            &["--q4-direct-plan", "fused"],
+            &["--q4-direct-plan", "tpc-trains"],
+            &["--q4-direct-plan", "independent"],
+            &["--q4-direct-g2r1", "reports", "--q4-direct-plan", "windowed"],
+        ] {
+            assert_eq!(message(&[mode, &["--kv-cache", "bf16"]].concat()), plain, "{mode:?}");
+            let error = message(&[mode, &["--repeat", "2"]].concat());
+            assert!(error.contains("does not support --repeat"), "{error}");
+            for kv in ["bf16-fp8", "fp8"] {
+                let error = message(&[mode, &["--kv-cache", kv]].concat());
+                assert!(error.contains("diagnostic engine that requires --kv-cache bf16"), "{error}");
+            }
+        }
+        let error = message(&["--repeat", "2", "--q4-direct-plan", "token"]);
+        assert!(error.contains("token needs --q4-direct-g2r1 reports"), "{error}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn qwen4_repeat_and_verification_check_the_resolved_samplers() {
+    let c = Checkpoint::new("q4-sampler-options");
+    std::fs::write(c.0.join("config.json"), include_str!("data/qwen4-moe.json")).unwrap();
+    let draft = ["--spec", "dflash2", "--draft-model", "unused"];
+    let on = "0.7:40:0.95:0:1:0:1";
+    let off = "0.7:40:0.95:0:1:0:0";
+    for selector in ["--h6", "--q4-direct"] {
+        let message = |flags: &[&str]| {
+            let mut args = vec!["--generate", "--prompt", "sample", "--max-ctx", "4096", selector, "missing"];
+            args.extend_from_slice(flags);
+            c.reject(&args, &[])
+        };
+        let plain = message(&[]);
+        for (mode, expected) in [
+            (&["--repeat", "2"][..], "does not support --repeat"),
+            (&draft, "does not support sample checks"),
+        ] {
+            for sampling in [
+                &["--sample-check"][..],
+                &["--sampling", on],
+                &["--sample-check", "--sampling", "0.7"],
+                &["--sampling", off, "--sampling", on],
+            ] {
+                let error = message(&[mode, sampling].concat());
+                assert!(error.contains(expected), "{mode:?} {sampling:?} {error}");
+            }
+            assert_eq!(message(&[mode, &["--sample-check", "--sampling", off]].concat()), plain);
+        }
+        assert_eq!(message(&["--sample-check"]), plain);
+        assert_eq!(message(&["--sampling", on]), plain);
+        assert_eq!(message(&[
+            "--repeat", "2", "--temperature", "-1", "--top-p", "2", "--min-p", "2",
+            "--sampling", "0.7:40:0.95:0:7",
+        ]), plain);
+        for flags in [
+            &["--top-p", "2"][..],
+            &["--sampling", "0.7:40:0.95:0:7", "--sampling", "0.7:40:2:0:7"],
+        ] {
+            let error = message(&[&["--repeat", "2"][..], flags].concat());
+            assert!(error.contains("invalid Direct sampler"), "{error}");
+        }
+        let error = message(&[&draft[..], &["--repeat", "2"]].concat());
+        assert!(error.contains("does not support --repeat"), "{error}");
+        let error = message(&[&draft[..], &["--q4-direct-plan", "fused"]].concat());
+        assert!(error.contains("needs a run without a drafter or DFusion seed"), "{error}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn qwen4_refused_repeat_leaves_the_score_path_available() {
+    let c = Checkpoint::new("q4-repeat-score-rows");
+    std::fs::write(c.0.join("config.json"), include_str!("data/qwen4-moe.json")).unwrap();
+    let forced = c.0.join("forced.txt");
+    std::fs::write(&forced, "7\n").unwrap();
+    let scores = c.0.join("new.bin");
+    for selector in ["--h6", "--q4-direct"] {
+        let args = [
+            "--generate", selector, "missing", "--prompt", "sample",
+            "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
+        ];
+        let error = c.reject(&[&args[..], &["--repeat", "2"]].concat(), &[]);
+        assert!(error.contains("does not support --repeat"), "{error}");
+        assert!(!scores.exists());
+        let retry = c.reject(&args, &[]);
+        assert!(retry.contains("no tokenizer"), "{retry}");
+        assert!(!scores.exists());
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn qwen4_refused_precision_leaves_the_score_path_available() {
+    let c = Checkpoint::new("q4-precision-score-rows");
+    std::fs::write(c.0.join("config.json"), include_str!("data/qwen4-moe.json")).unwrap();
+    std::fs::write(c.0.join("tokenizer.json"), gaudium_text::tokenizer::test_tokenizer_json(&[])).unwrap();
+    let forced = c.0.join("forced.txt");
+    std::fs::write(&forced, "7\n").unwrap();
+    let scores = c.0.join("new.bin");
+    for selector in ["--h6", "--q4-direct"] {
+        let args = [
+            "--generate", selector, "missing", "--prompt-ids", "17,19",
+            "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
+            "--precision", "bf16", "--fp8-act", "table",
+        ];
+        let error = c.reject(&args, &[]);
+        assert!(error.contains("FP8 activation scales, cache or calibration"), "{error}");
+        assert!(!scores.exists());
+        std::fs::write(&scores, "keep").unwrap();
+        let existing = c.reject(&args, &[]);
+        assert!(existing.contains("file already exists"), "{existing}");
+        assert_eq!(std::fs::read(&scores).unwrap(), b"keep");
+        std::fs::remove_file(&scores).unwrap();
+    }
+}
+
 #[test]
 fn global_options_a_direct_load_does_not_take_are_refused_with_every_selector() {
     let c = Checkpoint::new("front");
