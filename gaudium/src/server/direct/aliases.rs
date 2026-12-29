@@ -2362,10 +2362,9 @@ fn run_routed_server_inner(
         cfg.vdec.library &= cfg.models.iter().any(|m| {
             !m.dir.join("model_index.json").is_file() && !routes.contains_key(&m.id)
         });
-        super::super::formats::note_served(&cfg);
-        drop(_startup_selection);
-        install_selection(selection);
-        super::super::run_server_with(cfg, Some(super::Comparison::Aliases(routes)))
+        super::super::shutdown::run_server_with_selection(
+            cfg, Some(super::Comparison::Aliases(routes)), Some(selection),
+        )
     }
 }
 

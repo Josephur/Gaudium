@@ -2239,6 +2239,27 @@ mod direct_binding {
         cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.max_ctx)
     }
 
+    #[test]
+    fn occupied_port_leaves_no_served_format_catalog() {
+        use std::net::TcpListener;
+
+        let (_root, _, _, _, h6, _, mut cfg) = direct_site("occupied-port");
+        let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = reservation.local_addr().unwrap();
+        cfg.host = addr.ip().to_string();
+        cfg.port = addr.port();
+        cfg.lazy = true;
+        cfg.mock_engine = Some(100.0);
+        let id = "occupied-port-q3";
+        cfg.models[0].id = id.into();
+        cfg.per_model[0].0 = id.into();
+        let ids = [id.into()];
+        let err = crate::server::run_routed_server(cfg, q3_owner(&ids, h6), None, None).unwrap_err();
+        assert!(err.contains(&format!("bind {addr}:")), "{err}");
+        assert!(crate::server::formats::served(id).is_none(), "failed start published its formats");
+        assert!(crate::server::direct::family_of(id).is_none(), "failed start published its owner");
+    }
+
     fn q3_owner(ids: &[String], h6: PathBuf) -> [Option<DirectAliases<'_>>; 6] {
         [Some(DirectAliases { ids, h6, profile: None }), None, None, None, None, None]
     }
