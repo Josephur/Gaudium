@@ -159,6 +159,22 @@ mod fenced {
     }
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn wide_row_rejects_one_byte_short_of_the_last_load() {
+    if !cpu::has_avx2() {
+        return;
+    }
+    let windows = resize::wide::Quads::of(&make_weights(17, 4), 17);
+    let pixels = vec![42; windows.reach];
+    // SAFETY: the processor supports AVX2. Quads::row must validate the input
+    // length before handing a slice to the unchecked assembly implementation.
+    unsafe { windows.row(&pixels, &mut [0; 12]) };
+    let short = &pixels[..windows.reach - 1];
+    let result = std::panic::catch_unwind(|| unsafe { windows.row(short, &mut [0; 12]) });
+    assert!(result.is_err());
+}
+
 /// The passes for AVX2 load and store nothing outside their slices: every slice lies against a page
 /// that faults, first with its end and then with its beginning.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
