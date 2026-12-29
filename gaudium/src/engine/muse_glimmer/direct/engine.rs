@@ -2298,25 +2298,36 @@ mod tests {
     use super::super::DRAFT_K;
     use super::*;
 
-    /// An owner thread that ends as `owner_loop` does behind a calibration read that failed.
+    /// An owner thread that ends as `owner_loop` does behind a calibration read. What it leaves is what
+    /// keeps a table from being written.
     #[test]
-    fn a_failed_calibration_and_a_failed_close_are_both_kept_once() {
+    fn a_failed_calibration_release_and_close_are_all_kept_once() {
+        use crate::engine::direct_close::release_and_close;
         use crate::engine::fp8_graph::MeasuresScales;
         const READ: &str = "calibration read: \"L0_h\"\ncompletion timeout";
-        for (close, left) in [
-            (None, READ.to_owned()),
-            (Some("D2H did not drain"), format!("{READ}; then Direct Muse Glimmer close: D2H did not drain")),
+        const RELEASE: &str = "release of a program: lost";
+        const DRAIN: &str = "D2H did not drain";
+        for (read, release, close, left) in [
+            (None, None, None, None),
+            (None, Some(RELEASE), None, Some(format!("Direct Muse Glimmer close: {RELEASE}"))),
+            (None, Some(RELEASE), Some(DRAIN), Some(format!("Direct Muse Glimmer close: {RELEASE}; then {DRAIN}"))),
+            (Some(READ), None, None, Some(READ.to_owned())),
+            (Some(READ), None, Some(DRAIN), Some(format!("{READ}; then Direct Muse Glimmer close: {DRAIN}"))),
+            (Some(READ), Some(RELEASE), Some(DRAIN), Some(format!("{READ}; then Direct Muse Glimmer close: {RELEASE}; then {DRAIN}"))),
             // (a close that fails for the reason the read did tells it once)
-            (Some(READ), format!("Direct Muse Glimmer close: {READ}")),
+            (Some(READ), None, Some(READ), Some(format!("Direct Muse Glimmer close: {READ}"))),
         ] {
             let teardown = Teardown::default();
             let (tx, rx) = mpsc::sync_channel::<Request>(0);
             let noted = teardown.clone();
             let owner = thread::spawn(move || {
                 let req = rx.recv().unwrap();
-                end_owner(&noted, READ);
-                req.reply.send(Err(READ.into())).unwrap();
-                note_close(close.map_or(Ok(()), Err), &noted);
+                if let Some(read) = read {
+                    end_owner(&noted, read);
+                }
+                req.reply.send(read.map_or_else(|| Ok(Event::Rejected("measured".into())), |e| Err(e.into()))).unwrap();
+                let ends = |failure: Option<&'static str>| failure.map_or(Ok(()), Err);
+                note_close(release_and_close([], (), [release, None], |_, p| ends(p), |_| ends(close)), &noted);
                 Ok(())
             });
             let engine: Box<dyn GenEngine> = Box::new(Engine {
@@ -2339,9 +2350,9 @@ mod tests {
                 calib: None,
             });
             let mut load: Box<dyn MeasuresScales> = Box::new(engine);
-            assert_eq!(load.measure(&[1, 2, 3], &AtomicBool::new(false)).err().as_deref(), Some(READ));
+            assert_eq!(load.measure(&[1, 2, 3], &AtomicBool::new(false)).err().as_deref(), read.or(Some("measured")));
             drop(load);
-            assert_eq!(teardown.lock().unwrap().as_deref(), Some(left.as_str()));
+            assert_eq!(*teardown.lock().unwrap(), left);
         }
     }
     use crate::engine::shared::spec::SpecConfig;
