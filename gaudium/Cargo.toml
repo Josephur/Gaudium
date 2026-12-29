@@ -87,3 +87,8 @@ required-features = ["rapid-family"]
 name = "rapid-stage"
 path = "src/bin/rapid-stage.rs"
 required-features = ["rapid-stage"]
+
+# Exercise the real startup settings before any test harness threads.
+[[test]]
+name = "vendor_environment"
+harness = false

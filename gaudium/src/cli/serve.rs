@@ -1158,7 +1158,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     }
     if !profile.is_empty() {
         // Install the profiler template before the device opens.
-        gaudium::synapse::profiler::setup_env();
+        gaudium::synapse::profiler::setup_env()?;
     }
     let card_queue = card_queue_tool.map(|tool| gaudium::server::CardQueueConfig {
         dir: card_queue_dir.clone().unwrap_or_default(),

@@ -115,6 +115,20 @@ host_check=$(tools/rattle/native host-check)
 
 Both programs check heap ownership and reallocation across nested scopes, independent per-thread counts, PDF extraction and memory limits, and shutdown signals. Run the signal checks in their own process. The native build uses OpenRattle’s heap for allocation and for the meter’s private table. It compiles the media modules without the accelerator SDK. This is an unproved host test. It does not exercise panic recovery, device shutdown or firmware.
 
+## Startup environment check
+
+At the project root, set `RATTLE_HOME` as for the checkpoint tool and run the following on Linux x86-64.
+
+```sh
+environment_check=$(tools/rattle/native environment-check)
+"$environment_check"
+```
+
+For the Rust build use `cargo test --locked -p gaudium-both --test environment_contract` in `gaudium/`.
+Both check that a startup setting is the same for the engine, the C library and a started worker,
+and that a failed group of settings is undone.
+The program loads no vendor library and opens no device. Its native link is unproved.
+
 ## Host subprocess checks
 
 At the project root, set `RATTLE_HOME` and follow the [native build prerequisites](#native-openrattle-prerequisites).
