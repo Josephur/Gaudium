@@ -167,13 +167,15 @@ impl Service {
         let _ = io.set_write_timeout(Some(Duration::from_secs(30)));
         thread::scope(|scope| {
             if drive {
-                let driver = thread::Builder::new()
-                    .name("image-group".into())
-                    .spawn_scoped(scope, move || {
+                let driver = crate::threads::spawn_scoped_os(
+                    thread::Builder::new().name("image-group".into()),
+                    scope,
+                    move || {
                         if let Err(e) = self.drive(app, id, m) {
                             eprintln!("[images] {e}")
                         }
-                    });
+                    },
+                );
                 if driver.is_err() {
                     // Closing all senders releases the waiting HTTP threads.
                     self.pending.take(id, m.lanes, Duration::ZERO);

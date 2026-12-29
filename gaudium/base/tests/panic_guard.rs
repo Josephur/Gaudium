@@ -49,8 +49,9 @@ fn this_thread() -> u32 {
     std::fs::read_link("/proc/thread-self").unwrap().file_name().unwrap().to_str().unwrap().parse().unwrap()
 }
 
+/// Waits for a file with content: the other process creates it a moment before it writes the text.
 fn until(file: &Path) {
-    while !file.exists() {
+    while !file.metadata().is_ok_and(|m| m.len() > 0) {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -84,6 +85,53 @@ fn child() {
         "second-leave-safe" => panic_guard::panic_in_leave_when_safe_for_test(),
         _ => {}
     }
+    if how == "parent-child-ext-main" || how == "parent-child-own-main" {
+        use std::io::{Read, Write};
+        use std::os::fd::{AsFd, OwnedFd};
+        use std::os::unix::net::UnixStream;
+        // Parent holds no in-process card (`card_taken() == false`); a child worker holds it.
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let mut worker = Command::new("sh")
+            .args(["-c", "printf R; cat >/dev/null"])
+            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let note = panic_guard::started_a_worker(worker.id(), ours.as_fd());
+        let mut ready = [0u8; 1];
+        worker.stdout.as_mut().unwrap().read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"R");
+        if how == "parent-child-own-main" {
+            // Note: Rust's `#[test]` harness runs `child()` on a worker thread, while the real
+            // process main thread (`tid == getpid()`) waits in the harness. Deliver an own-process
+            // SIGILL (`si_pid == getpid()`) directly to `tid == getpid()` so `no_way_out()` sees
+            // `STATE.own == 1 && STATE.thread == getpid()` and parks the real main thread.
+            extern "C" {
+                fn getpid() -> i32;
+                fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
+            }
+            const SYS_TGKILL: std::ffi::c_long = 234;
+            // SAFETY: delivers in-process SIGILL to our own main thread (`tid == pid`).
+            let pid = unsafe { getpid() };
+            assert_eq!(unsafe { syscall(SYS_TGKILL, pid, pid, 4i32) }, 0);
+            // Keep the child worker open so only the guard's `no_way_out()` + `let_go()` can release it.
+            std::thread::sleep(Duration::from_secs(15));
+            return;
+        }
+        let _ = std::fs::write(dir.join("ready"), "1");
+        while !signals::term_requested() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = ours.write_all(b"");
+        let _ = ours.shutdown(std::net::Shutdown::Both);
+        if let Some(n) = note {
+            panic_guard::worker_ended(n);
+        }
+        assert!(worker.wait().unwrap().success());
+        let hit = panic_guard::first_hit().map(|h| (h.signal, h.own, h.thread));
+        println!("hit: {hit:?} asked: {}", panic_guard::asked_to_stop());
+        return;
+    }
     let card = panic_guard::opening().unwrap();
     let start = Instant::now();
     // the cases where somebody else sends a signal
@@ -111,7 +159,7 @@ fn child() {
         });
         restart_pipe = Some((rd, wr, done, handle));
     } else if how_waits {
-        std::fs::write(dir.join("ready"), "").unwrap();
+        std::fs::write(dir.join("ready"), "1").unwrap();
     }
     let ran_after_raise = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ran_after_raise_w = std::sync::Arc::clone(&ran_after_raise);
@@ -186,7 +234,7 @@ fn child() {
         // the owner looked at the stops and closes its card now. A stop from outside comes before that is through
         "late-term" | "late-term-server" => {
             assert_eq!(signals::stops_from_outside(), 0);
-            std::fs::write(dir.join("ready"), "").unwrap();
+            std::fs::write(dir.join("ready"), "1").unwrap();
             while signals::stops_from_outside() == 0 {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -301,7 +349,7 @@ fn the_process_stays_while_it_may_have_a_card() {
     std::thread::sleep(3 * SHORT);
     for (run, how, ..) in &mut runs {
         assert!(run.child.try_wait().unwrap().is_none(), "{how}: ended with a card: {}", run.read("err"));
-        std::fs::write(run.dir.join("freed"), "").unwrap();
+        std::fs::write(run.dir.join("freed"), "1").unwrap();
     }
     for (run, how, why, hangs) in runs {
         let (code, err, out, _) = run.end();
@@ -376,6 +424,51 @@ fn in_process_raise_parks_for_all_panic_signals() {
         assert!(out.contains(&format!("hit: {sig} own true there true")) && out.contains("the owner is through"), "{how}: {out}");
         assert!(err.contains("That thread stays parked") && err.contains("went well"), "{how}: {err}");
     }
+}
+
+/// Regression for #1099: in a parent process whose child worker holds the card (`card_taken() == false`),
+/// an outside SIGILL on the main thread (`own == 0`) lets the unparked main thread drain the child and
+/// exit `EXIT_CODE` (70) without `NOT IN ORDER` / `Do not kill it`, whereas an own-process SIGILL
+/// (`own == 1`) parks the main thread, lets the guard release the child, and exits `EXIT_NOT_IN_ORDER` (71).
+#[test]
+#[allow(unsafe_code)]
+fn outside_sigill_on_parent_main_thread_with_child_worker_exits_cleanly() {
+    extern "C" {
+        fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
+    }
+    const SYS_TGKILL: std::ffi::c_long = 234;
+    // 1. Outside SIGILL (`own == 0`) on the real main thread (`tid == pid`) -> not parked -> clean exit 70.
+    let run = Case::new("parent-child-ext-main", 0);
+    until(&run.dir.join("ready"));
+    let pid = run.child.id() as i32;
+    std::thread::sleep(Duration::from_millis(20));
+    // SAFETY: sends outside SIGILL directly to the child's real main thread (`tid == pid`).
+    assert_eq!(unsafe { syscall(SYS_TGKILL, pid, pid, 4i32) }, 0);
+    let (ended, err, out, _) = run.end();
+    assert_eq!(ended, Some(panic_guard::EXIT_CODE), "parent-child-ext-main: {err}{out}");
+    assert!(
+        err.contains("(from outside)")
+            && err.contains("went well: no card is open")
+            && !err.contains("NOT IN ORDER")
+            && !err.contains("Do not kill it")
+            && !err.contains("That thread stays parked"),
+        "parent-child-ext-main stderr:\n{err}"
+    );
+    assert!(
+        out.contains(&format!("hit: Some((4, false, {pid})) asked: true")),
+        "parent-child-ext-main stdout:\n{out}"
+    );
+
+    // 2. Own-process SIGILL (`own == 1`) -> main thread IS parked -> immediate NOT IN ORDER + exit 71
+    // (must NOT wait the full 20 s limit before calling `let_go()`).
+    let (ended, err, out, took) = Case::new("parent-child-own-main", 0).end();
+    assert_eq!(ended, Some(panic_guard::EXIT_NOT_IN_ORDER), "parent-child-own-main: {err}{out}");
+    assert!(took < Duration::from_secs(5), "parent-child-own-main waited too long: {took:?}\n{err}");
+    assert!(
+        err.contains("That thread stays parked")
+            && err.contains("NOT IN ORDER: the parked thread is the program's first"),
+        "parent-child-own-main stderr:\n{err}"
+    );
 }
 
 /// The limit is over at about the time the program ends: one of the two settles how it went, never both.

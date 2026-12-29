@@ -366,7 +366,7 @@ impl GenEngine for UsersOverCards {
     fn set_request_images(&mut self, images: Vec<crate::vision::PreparedImage>) -> Result<(), String> {
         self.cards[0].set_request_images(images)
     }
-    fn spec_info(&self) -> Option<crate::engine::qwen3::spec::readout::SpecInfo> {
+    fn spec_info(&self) -> Option<crate::engine::shared::spec::SpecInfo> {
         self.first().spec_info()
     }
     /// Of each card: the constructor takes only cards that hold the same parts in the same formats.

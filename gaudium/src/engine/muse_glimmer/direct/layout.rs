@@ -207,6 +207,14 @@ pub(super) struct BlockScratch {
 pub(super) struct Retain {
     /// The full-attention layer whose query block a reader takes.
     pub(super) query: Option<usize>,
+    /// The layer outputs kept through the end of the step.
+    pub(super) outputs: u64,
+}
+
+impl Retain {
+    pub(super) const fn all(query: Option<usize>) -> Self {
+        Self { query, outputs: (1 << N_LAYERS) - 1 }
+    }
 }
 
 /// Planes of one step program that stay intact from the node that writes
@@ -215,7 +223,7 @@ pub(super) struct Retain {
 /// later, so a reader of the taps is given these instead.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Kept {
-    outputs: [Span; N_LAYERS],
+    outputs: [Option<Span>; N_LAYERS],
     query: Option<(usize, Span)>,
 }
 
@@ -228,9 +236,11 @@ impl Kept {
         if retain.query.is_some_and(|l| l >= N_LAYERS || !is_full_layer(l)) {
             return Err("a query block is kept only for a full-attention layer".into());
         }
-        let mut outputs = [take(rows)?; N_LAYERS];
-        for plane in &mut outputs[1..] {
-            *plane = take(rows)?;
+        let mut outputs = [None; N_LAYERS];
+        for (layer, plane) in outputs.iter_mut().enumerate() {
+            if retain.outputs & (1 << layer) != 0 {
+                *plane = Some(take(rows)?);
+            }
         }
         let query = retain.query.map(|l| Ok::<_, Box<dyn std::error::Error>>((l, take(queries)?))).transpose()?;
         Ok(Self { outputs, query })
@@ -239,18 +249,14 @@ impl Kept {
     // TODO(rusty-bends-overhaul): residual index 2l+2 is layer l's output and
     // layer l+1's input, and no other index maps to a kept plane.
     pub(super) fn residual(kept: &Option<Self>, idx: usize, rotating: [Span; 3]) -> Span {
-        match kept {
-            Some(k) if idx >= 2 && idx % 2 == 0 && (idx - 2) / 2 < N_LAYERS => {
-                k.outputs[(idx - 2) / 2]
-            }
-            _ => rotating[idx % 3],
-        }
+        let plane = kept.as_ref().filter(|_| idx >= 2 && idx % 2 == 0).and_then(|k| k.output((idx - 2) / 2));
+        plane.unwrap_or(rotating[idx % 3])
     }
 
     /// The part `lane` of `lanes` equal ones of every plane.
     pub(super) fn part(&self, lane: u64, lanes: u64) -> Result<Self> {
         let mut part = *self;
-        for plane in part.outputs.iter_mut().chain(part.query.iter_mut().map(|q| &mut q.1)) {
+        for plane in part.outputs.iter_mut().flatten().chain(part.query.iter_mut().map(|q| &mut q.1)) {
             let each = plane.bytes() / lanes;
             *plane = plane.subspan(lane * each, each)?;
         }
@@ -259,7 +265,7 @@ impl Kept {
 
     /// Output rows of `layer`.
     pub(super) fn output(&self, layer: usize) -> Option<Span> {
-        self.outputs.get(layer).copied()
+        self.outputs.get(layer).copied().flatten()
     }
 
     /// The kept query block, if it is `layer`'s.
@@ -273,8 +279,10 @@ impl BlockScratch {
     // TODO(rusty-bends-overhaul): every layer writes its output rows to the plane its readers take.
     pub(super) fn keep(&mut self, kept: Option<Kept>) {
         self.kept = kept;
-        if let (Some((layer, raw, _)), Some(plane)) = (&mut self.steer, kept) {
-            *raw = plane.outputs[*layer];
+        if let Some((layer, raw, _)) = &mut self.steer {
+            if let Some(plane) = kept.and_then(|p| p.output(*layer)) {
+                *raw = plane;
+            }
         }
     }
 
@@ -1613,7 +1621,7 @@ impl ModelLayout {
             Some(retain) => {
                 let block = Kept::take(retain, [bf16_bytes(h * r), bf16_bytes(nkv * m256 * dh)], |bytes| a.alloc(bytes))?;
                 let mut first = block;
-                for plane in &mut first.outputs {
+                for plane in first.outputs.iter_mut().flatten() {
                     *plane = plane.subspan(0, bf16_bytes(h))?;
                 }
                 if let Some((_, q)) = &mut first.query {

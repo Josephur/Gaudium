@@ -501,11 +501,13 @@ prompt boundary before them.
 The reply's token texts come in `gaudium_insight.tokens` as for the mind reader. With steering off the frames
 still come (mode `off`, dose 0): the readings are the baseline.
 
-On Direct engines, per-token steering readout frames are not emitted over the NIC patcher core (the
-projection itself runs on the card). When a request asks for `"gaudium_insight": true` on a Direct load
-without other NIC readouts (`--context-radar`, `--mind-reader`, or `--observatory`), the stream sends
-`"unavailable"` with the reason; when any of those other readouts are active, the stream carries their
-readings and omits per-token steering records.
+On Direct engines, `mode: "auto"` emits the prompt-boundary steering frame (`prompt: true`, `reading`,
+`armed`, `applied`) directly from the host verdict without requiring NIC taps. Per-token decode steering
+readout frames are not yet emitted without a trigger-layer tap (#1109). When a request asks for
+`"gaudium_insight": true` on a Direct load without NIC readouts and does not take a `mode: "auto"`
+prompt verdict (for example in `manual` or `off` mode), the stream sends `"unavailable"` with the reason;
+when other NIC readouts (`--context-radar`, `--mind-reader`, or `--observatory`) are active, the stream
+carries their readings alongside any prompt-boundary steering frame.
 
 `--generate` prints a summary per request (the prompt's reading and the dose the reply begins with, then the
 reply's readings), and with `GAUDIUM_RADAR_DUMP=1` one `STEER-ROW` line per token.
@@ -920,8 +922,17 @@ text. Its review list includes every case without a finished positive judgment.
 Read those answers and the positive ones before counting any corrected refusals.
 
 `thinking.py` fits a single candidate from a capture of the five derivation prompts. The decode fit reads
-one layer from `taps.bin` or a numbered capture file. Qwen3 and Gemma 4 Direct can record those BF16 rows
-on one lane. The original Gemma 4 `--prompt-back` fit also uses the archived `rows-<n>.bf16` prompt rows.
+one layer from `taps.bin` or a numbered capture file. Qwen3, Gemma 4 and Muse Glimmer Direct can record
+`L<layer>_out` with BF16 weights and K/V on one lane. The original Gemma 4 `--prompt-back` fit also uses
+the archived `rows-<n>.bf16` prompt rows. For an older archive without request end records, use
+`fit --allow-legacy-taps`. The reader warns that it cannot check whether the requests are complete.
+
+For other decode studies, Qwen4 Direct records the full residual across its hyper-connection streams
+as `L<layer>_R_out`. It supports capture on the block verifier and token schedules. Inkling 2 Direct
+records `A<application>_out`, using the execution order of the looped applications. Both require one
+lane with BF16 weights and K/V. Muse Glimmer, Qwen4 and Inkling 2 store NaN for the selected-token
+log probability, which their decode capture hooks do not receive. Read these files with
+`tools/nic_insight/taps.py`. Both capture options go before `--generate` or `--serve`.
 
 ```sh
 T=tools/steer/thinking.py

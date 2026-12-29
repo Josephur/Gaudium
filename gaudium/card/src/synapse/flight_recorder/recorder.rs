@@ -97,9 +97,10 @@ pub fn start_for_device() -> Option<FlightRecorder> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = Arc::clone(&stop);
     let sleep = Duration::from_micros(cfg.sleep_us as u64);
-    let spawned = std::thread::Builder::new()
-        .name("gdm-flightrec".into())
-        .spawn(move || poll(rf, block, objs, offsets, sleep, stop2, t0, session));
+    let spawned = gaudium_base::threads::spawn_os(
+        std::thread::Builder::new().name("gdm-flightrec".into()),
+        move || poll(rf, block, objs, offsets, sleep, stop2, t0, session),
+    );
     match spawned {
         Ok(t) => {
             eprintln!(

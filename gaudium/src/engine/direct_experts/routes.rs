@@ -67,6 +67,13 @@ impl Images {
         Ok(Self { nic })
     }
 
+    /// Checks what [`Self::open`] asks of the environment of this process, without a card.
+    // TODO(rusty-bends-overhaul): images that pass here pass every check of [`Self::open`] ahead of the card.
+    pub(crate) fn check_active(&self) -> Result<()> {
+        // (without a profile the environment is all that `checked` read)
+        self.nic.as_deref().map_or(Ok(()), nic_profile::preflight_worker)
+    }
+
     /// Opens the card with the first of `sizes` it has room for. Whoever takes the session starts its
     /// reports ([`super::reports::Counters::begin`]) and closes it by [`super::reports::close`].
     pub(crate) fn open(&self, sizes: &[DagCandidate], lease: &Lease, arcs: &VerifiedArcs) -> Result<DagSession> {

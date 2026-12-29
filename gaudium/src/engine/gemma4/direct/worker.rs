@@ -599,7 +599,7 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
                 if before_pos <= vrow && vrow < after_pos {
                     self.steer_auto_probe = None;
                     let (verdict, mark) = self.resident.steer_eval_auto_1l(reading_idx, vrow)?;
-                    steer_verdicts.push((0, verdict.armed));
+                    steer_verdicts.push((0, verdict));
                     if verdict.armed && verdict.dose != 0.0 {
                         // Armed: discard unsteered probe state and restart prompt from row 0 at
                         // verdict.dose with fixed_dose_mark (may hit steered prefix cache).
@@ -790,7 +790,7 @@ impl<const CAPTURE: bool> BatchLaneServer for Server<CAPTURE> {
         let Self { resident, mut capture, owner, .. } = self;
         let closed = resident.close().map_err(|e| format!("close Gemma 4 Direct: {e}"));
         if let Some(capture) = capture.as_mut() {
-            capture.end();
+            capture.abort();
         }
         owner.live.set_phase("idle", "closed");
         closed

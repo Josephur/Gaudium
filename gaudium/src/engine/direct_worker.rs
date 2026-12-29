@@ -66,8 +66,6 @@ const LOCAL_DIAGNOSTICS: &[&str] = &[
     "GAUDIUM_DIRECT_SKIP",
     "GAUDIUM_DIRECT_OP_PROF",
     "GAUDIUM_DIRECT_PROMPT_ROWS",
-    "GAUDIUM_Q4_CAPTURE_W12",
-    "GAUDIUM_Q4_CAPTURE_HOT",
 ];
 
 /// `command` with the settings of a worker and no others. When `pci_selected` is true (a worker
@@ -284,15 +282,17 @@ pub(crate) fn start(
     if !crate::engine::mme_moe::v2_model(&spec) {
         return Err("Direct worker requires a Qwen4-35B-A3B model".into());
     }
+    decode::capture_plan(cfg, &spec, Options::TOKEN)?;
     decode::resolve_formats(cfg, &mut spec)?;
     crate::engine::qwen4_ple::plan_direct_ple(cfg)?;
     // Decide in the parent so per-alias declines appear in /props. Only
     // the features selected for this model may be configured in the child.
-    let plan = DirectPlan::new(
+    let plan = DirectPlan::select(
         crate::engine::qwen4::insight::tap_model(&spec),
         cfg.max_ctx,
-        1,
+        crate::engine::insight::direct::Lanes::ONE,
         cfg.probes_file.as_deref(),
+        true,
     )?;
     if plan.is_some() && profile.is_none() {
         return Err("Direct NIC observations require --q4-direct-nic".into());
@@ -304,7 +304,8 @@ pub(crate) fn start(
     }
     let cfg = &cfg;
     let client = dspine::Client::qwen4(cfg, &spec, draft, plan.is_some())?;
-    let ask = Ask::selected(plan.as_ref(), cfg.probes_file.as_deref()).map_err(|e| e.to_string())?;
+    let ask = Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
+        .and_then(Ask::with_decode_capture).map_err(|e| e.to_string())?;
     let worker = spawn(cfg, spec, h6, profile, lease, ask, client)?;
     let total = worker.total()?;
     if mem_report.totals() != worker.ledger || !mem_report.matches_plan(total) {

@@ -2656,7 +2656,11 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             }
             let finished = runner.observer.as_deref_mut().map_or(Ok(()), Observer::finish);
             if let Some(capture) = capture.as_mut() {
-                capture.end();
+                if result.is_ok() {
+                    capture.end();
+                } else {
+                    capture.abort();
+                }
             }
             drop(launches);
             if let Some(end) = answered(
@@ -3165,7 +3169,7 @@ impl Runner<'_> {
         let needs_logits =
             !device_sample && remote.map_or_else(|| reader.needs_logits(), |c| c.needs_row());
         if device_sample {
-            let d = crate::engine::qwen3::samp_rt::dev_params(p, load.model.vocab);
+            let d = crate::engine::shared::sampling::dev_params(p, load.model.vocab);
             self.put("samp_f", &d.f.map(f32::to_bits))?;
             self.put("samp_i", &d.i.map(|i| i as u32))?;
             self.put("samp_rsel", &[0])?;
@@ -3425,9 +3429,9 @@ impl Runner<'_> {
                         auto_probe = None;
                         let (verdict, mark) = self.steer_eval_auto_1l(reading_idx, vrow)?;
                         if let Some(c) = remote {
-                            c.steer_verdict(verdict.armed)?;
+                            c.steer_verdict(verdict)?;
                         } else {
-                            let _ = r.reply.send(Ok(Event::SteerVerdict(verdict.armed)));
+                            let _ = r.reply.send(Ok(Event::SteerVerdict(verdict)));
                         }
                         if verdict.armed && verdict.dose != 0.0 {
                             // Armed: mirror dose into live cell, drop unsteered probe state, and

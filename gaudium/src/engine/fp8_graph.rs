@@ -26,7 +26,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
 
-
 use crate::engine::{GenEngine, GenParams, GenReport};
 use crate::fp8::{bf16_to_f32, ActScale};
 use crate::model_spec::ModelSpec;
@@ -632,65 +631,6 @@ impl ActCalibrator {
         res
     }
 
-    /// Folds the last `tail` features of every row of the buffer [`Self::observe`] read last
-    /// (`{features, rows}`) into `site`: a sub-block of a wide activation as a site of its own.
-    pub fn observe_tail_of_last(&mut self, site: &str, features: u64, tail: u64) {
-        let host = std::mem::take(&mut self.host);
-        let (f, tl) = (features as usize * 2, tail as usize * 2);
-        if f > 0 && tl <= f {
-            let mut sub = Vec::with_capacity(host.len() / f * tl);
-            for row in host.chunks_exact(f) {
-                sub.extend_from_slice(&row[f - tl..]);
-            }
-            self.observe_bytes(site, &sub);
-        }
-        self.host = host;
-    }
-
-    /// Folds a single pre-computed absolute maximum `amax` (e.g. from `moe_bf16` with
-    /// `MOE_FLAGS_CALC_AMAX`) into `site`.
-    pub fn observe_amax(&mut self, site: &str, amax: f32) {
-        let a = if amax.is_finite() && amax > 0.0 {
-            amax
-        } else {
-            0.0
-        };
-        let e = self.sites.entry(site.to_owned()).or_default();
-        e.amax = e.amax.max(a);
-        e.k = ActScale::compute_k(e.amax, ACT_MARGIN);
-    }
-
-    /// Reads the per-expert intermediate activation maxima `{ne}` (`f32`) written by `moe_bf16`
-    /// with `MOE_FLAGS_CALC_AMAX` and folds them into `L<layer>_me` (layer-wide maximum fallback)
-    /// and `L<layer>_me<e>` (for each expert routed in this tile with `amax > 0`).
-    pub fn observe_expert_amax(
-        &mut self,
-        dev: &HpuDevice,
-        layer: usize,
-        ne: usize,
-        amax_hbm: u64,
-    ) -> Result<(), String> {
-        let bytes = ne * 4;
-        let mut host = std::mem::take(&mut self.host);
-        host.resize(bytes, 0);
-        let res = dev
-            .copy_d2h_sync(amax_hbm, &mut host[..bytes])
-            .map_err(|e| format!("calibration read of L{layer}_eamax: {e}"));
-        if res.is_ok() {
-            let mut layer_max = 0.0f32;
-            for (e, ch) in host[..bytes].as_chunks::<4>().0.iter().enumerate() {
-                let v = f32::from_le_bytes(*ch);
-                if v.is_finite() && v > 0.0 {
-                    layer_max = layer_max.max(v);
-                    self.observe_amax(&format!("L{layer}_me{e}"), v);
-                }
-            }
-            self.observe_amax(&format!("L{layer}_me"), layer_max);
-        }
-        self.host = host;
-        res
-    }
-
     /// Counts the prompt rows a pass contributed (reported with the table).
     pub fn add_rows(&mut self, rows: u64) {
         self.rows_seen += rows;
@@ -772,34 +712,6 @@ pub(crate) fn site_widths(spec: &ModelSpec, l: usize) -> [(&'static str, u64); 4
         ("m", spec.intermediate)
     };
     [("h", spec.hidden), ("core", core), ("h2", spec.hidden), (down, m)]
-}
-
-/// Reads the four GEMM input sites of prefill layer `l` (`h`, `core`, `h2`, `m`: the first
-/// `rows` rows of the layer recipe's scratch buffers) into the calibrator. The caller has
-/// synchronised the compute stream after the layer's launch.
-pub(crate) fn calibrate_layer(
-    cal: &mut ActCalibrator,
-    dev: &HpuDevice,
-    spec: &ModelSpec,
-    scratch: &BTreeMap<String, u64>,
-    l: usize,
-    rows: u64,
-) -> Result<(), String> {
-    for (site, features) in site_widths(spec, l) {
-        let key = format!("L_{site}");
-        let &addr = scratch
-            .get(&key)
-            .ok_or_else(|| format!("calibration: prefill scratch has no buffer '{key}'"))?;
-        cal.observe(dev, &format!("L{l}_{site}"), addr, features, rows)?;
-        if site == "m" && spec.is_moe() {
-            // the shared expert's block of the wide product: the routed form's down-GEMM site
-            cal.observe_tail_of_last(&format!("L{l}_ms"), features, spec.shared_expert_intermediate);
-        }
-    }
-    if l == 0 {
-        cal.add_rows(rows);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

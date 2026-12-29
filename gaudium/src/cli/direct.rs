@@ -38,6 +38,13 @@ pub const RETIRED_CHECK_PLACEMENT: &str =
     "--check-placement has been retired: Direct engines compile no Synapse graph recipes. Direct memory layout is validated automatically before opening the card";
 pub const RETIRED_MME_BUCKETS_V2: &str =
     "--mme-buckets-v2 has been retired: Qwen4 runs on Direct without Wave MME bucket graphs. Pass --h6 FILE or set GAUDIUM_H6";
+pub const RETIRED_REQUEST_RESET: &str =
+    "--request-reset has been retired: a Direct engine clears the state a request starts from by itself. Omit it";
+pub const RETIRED_PREFILL_WARM: &str =
+    "--prefill-warm has been retired: a Direct engine compiles no prefill recipes. Omit it";
+/// (the detector is there, its watch on a request went with the graph engines)
+pub const UNWATCHED: &str =
+    "--circuit-breaker is not available: no Direct engine lets it watch a request yet. Omit it and its settings. A server ends a reply that repeats itself without it (--loop-guard)";
 
 impl Selection {
     pub fn check(&self, detected: DirectTarget) -> Result<(), String> {
@@ -281,10 +288,6 @@ fn wrong_h6(file: &Path, mock: bool) -> Option<String> {
 pub fn check_controls(engine: DirectEngine, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
     if !front.standalone() || !takes_steering(engine, front) {
         refuse_front(front);
-    }
-    if front.captures_decode() && !matches!(engine, DirectEngine::Qwen3 | DirectEngine::Gemma4 | DirectEngine::NemoChonk) {
-        eprintln!("FAIL: {} is unavailable for this Direct engine", gaudium::nic::options::CAPTURE_FLAG);
-        std::process::exit(2);
     }
     check_tap_profile(engine, front, q4_profile, stock_profile);
 }

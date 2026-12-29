@@ -3825,9 +3825,13 @@ impl LaneEngine for Engine<'_, '_> {
         self.steer.as_ref().and_then(|(_, st)| st.auto_probe_row(lane))
     }
 
-    fn resolve_auto_verdict(&mut self, lane: usize, _from_tile: Option<(usize, usize)>) -> Result<bool> {
+    fn resolve_auto_verdict(
+        &mut self,
+        lane: usize,
+        _from_tile: Option<(usize, usize)>,
+    ) -> Result<Option<crate::engine::direct_steer::AutoVerdict>> {
         let Some((reading, vrow)) = self.steer.as_mut().and_then(|(_, st)| st.take_auto_probe(lane)) else {
-            return Ok(false);
+            return Ok(None);
         };
         let row = self.runner.read_steer_tile_row(vrow)?;
         let (rt, st) = self.steer.as_mut().ok_or("Qwen3 batch steering runtime missing")?;
@@ -3837,10 +3841,8 @@ impl LaneEngine for Engine<'_, '_> {
         })?;
         if verdict.armed && verdict.dose != 0.0 {
             st.set_started(lane, rt.current_dose(lane), mark);
-            Ok(true)
-        } else {
-            Ok(false)
         }
+        Ok(Some(verdict))
     }
 
     fn lanes_cleared(&mut self) {

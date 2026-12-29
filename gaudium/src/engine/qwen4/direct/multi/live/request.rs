@@ -1,7 +1,7 @@
 //! One committed stream. Proposal rows may run ahead of the cursor, but
 //! only the exact accepted prefix can reach the callback or the PLE history.
 use super::super::super::{
-    decode::{NotFinite, PickRejected},
+    decode::{finish_capture, NotFinite, PickRejected},
     shortlist::{ShortlistRow, SHORTLIST_WIDTHS},
     wide_prompt,
 };
@@ -430,6 +430,7 @@ impl Resident<'_, '_> {
         budget: SequenceBudget,
         remote: Option<&Remote>,
         taps: Option<&mut Taps>,
+        capture: Option<&mut crate::engine::insight::direct::decode_capture::Capture>,
         cancelled: impl Fn() -> bool + Sync,
         token: impl FnMut(i32) -> std::result::Result<(), String>,
     ) -> Result<GenReport> {
@@ -439,7 +440,14 @@ impl Resident<'_, '_> {
         if let Some(r) = self.session.rotate.as_ref().filter(|_| together.is_some()) {
             r.asked();
         }
-        let done = self.run(prompt, images, together, params, k, adaptive, budget, remote, taps, cancelled, token);
+        let done = if let Some(capture) = capture {
+            capture.begin(prompt);
+            let done = self.run::<true>(prompt, images, together, params, k, adaptive, budget, remote, taps, Some(capture), cancelled, token);
+            finish_capture(capture, &done);
+            done
+        } else {
+            self.run::<false>(prompt, images, together, params, k, adaptive, budget, remote, taps, None, cancelled, token)
+        };
         if let Some(r) = self.session.rotate.as_ref().filter(|_| together.is_some()) {
             r.over();
         }
@@ -456,7 +464,7 @@ impl Resident<'_, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run(
+    fn run<const CAPTURE: bool>(
         &mut self,
         prompt: &[i32],
         images: &[crate::vision::PreparedImage],
@@ -467,6 +475,7 @@ impl Resident<'_, '_> {
         mut budget: SequenceBudget,
         remote: Option<&Remote>,
         mut taps: Option<&mut Taps>,
+        mut capture: Option<&mut crate::engine::insight::direct::decode_capture::Capture>,
         cancelled: impl Fn() -> bool + Sync,
         mut token: impl FnMut(i32) -> std::result::Result<(), String>,
     ) -> Result<GenReport> {
@@ -837,9 +846,14 @@ impl Resident<'_, '_> {
                         steer_local_verdict = Some(verdict.armed);
                         auto_probe = None;
                         if let Some(r) = remote {
-                            r.steer_verdict(verdict.armed)?;
-                        } else if let Some(req) = params.steer.as_ref() {
-                            req.set_verdict(verdict.armed);
+                            r.steer_verdict(verdict)?;
+                        } else {
+                            crate::engine::direct_steer::record_prompt_verdict(
+                                &st.plan.steering,
+                                params.steer.as_ref(),
+                                params.insight.as_ref(),
+                                verdict,
+                            );
                         }
                         // Only a served worker can receive an asynchronous live POST /gaudium/patch
                         // override; a local CLI run has no live override and must not taint its own
@@ -1153,6 +1167,12 @@ impl Resident<'_, '_> {
             }
             let last = report.stopped_by_cancel || report.stopped_by_eos || budget.is_exhausted();
             let ids = &report.generated_tokens[report.generated_tokens.len() - n..];
+            if CAPTURE {
+                if let Some(capture) = capture.as_deref_mut() {
+                    let step = crate::engine::insight::direct::Step { lane: 0, pos: lane.pos, width: t as u32, committed: n, odd: false };
+                    capture.step(s.s, step, &block[..n], ids, &[])?;
+                }
+            }
             if let Some(index) = &mut lookup {
                 index.observe_step(active_origin, t, n, last)?;
                 index.push_committed(ids)?;

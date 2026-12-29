@@ -1,121 +1,8 @@
-//! Handling shared by the graph engines and their lane runtimes (Qwen3, Qwen4).
-//!
-//! Only model-independent plumbing lives here: the enqueue-ahead gate and step-bucket ladder,
-//! exact binding selection, the staging copies, the soft cap of a logits row, the decode rates of
-//! a report, the `/slots` lane view, and the token hand-over of a lane request.
-//! Attention, recurrence, routing, tensor layout and state movement stay with each model.
-
-use std::collections::BTreeMap;
+//! Small helpers the model families share: the step-bucket ladder, the soft cap of a logits row and the
+//! `/slots` view of the lanes. Attention, recurrence, routing and tensor layout stay with each model.
 
 use crate::core::lanes::LaneTable;
-use crate::engine::{EngineConfig, LaneView};
-use crate::synapse::device::{HpuDevice, PinnedBuf};
-use crate::synapse::graph::CompiledRecipe;
-
-use crate::vision::vit::VisionTower;
-use crate::vision::{PreparedImage, PromptLayout, VisionReport, VisionSpec};
-
-/// Both Qwen graph engines use the same vision tower. Each engine still
-/// owns the position tables and splice rules for its decoder.
-#[derive(Default)]
-pub(super) struct VisionRequestState {
-    pub pending: Vec<PreparedImage>,
-    pub last_report: Option<VisionReport>,
-    pub last_layout: Option<PromptLayout>,
-}
-
-impl VisionRequestState {
-    pub(super) fn clear_published(&mut self) {
-        self.last_report = None;
-        self.last_layout = None;
-    }
-
-    pub(super) fn set_images(
-        &mut self,
-        tower: &VisionTower,
-        images: Vec<PreparedImage>,
-    ) -> Result<(), String> {
-        for (k, img) in images.iter().enumerate() {
-            if img.n_patches() as u64 > tower.max_patches() {
-                return Err(format!(
-                    "image {k} has {} patches; the vision tower was planned for {} (--vision-max-patches)",
-                    img.n_patches(), tower.max_patches()
-                ));
-            }
-        }
-        self.pending = images;
-        Ok(())
-    }
-
-    pub(super) fn read_embeddings(
-        &self,
-        dev: &HpuDevice,
-        tower: Option<&VisionTower>,
-    ) -> Result<Vec<u8>, String> {
-        let (Some(tower), Some(layout)) = (tower, &self.last_layout) else {
-            return Err("no image request has run on this engine".into());
-        };
-        tower.read_embeddings(dev, layout.image_tokens())
-    }
-}
-
-pub(super) fn plan_vision(
-    spec: &crate::model_spec::ModelSpec,
-    cfg: &EngineConfig,
-    validate: impl FnOnce() -> Result<(), String>,
-) -> Result<Option<VisionTower>, String> {
-    let max_patches = cfg.vision_plan_patches();
-    if max_patches == 0 {
-        return Ok(None);
-    }
-    if !spec.has_vision {
-        return Err(
-            "image input was requested but this checkpoint has no vision tower (config.json has no vision_config)".into(),
-        );
-    }
-    validate()?;
-    let mut vs = VisionSpec::from_model_dir(&cfg.model_dir)?;
-    vs.gelu_bf16 = cfg.vision_gelu_bf16;
-    VisionTower::plan_with_device(
-        vs,
-        spec.hidden,
-        max_patches,
-        cfg.vision_max_tokens,
-        &cfg.vision_precompile,
-        cfg.vision_device,
-        cfg.vision_host_budget_bytes,
-    )
-    .map(Some)
-}
-
-// ============================================================================
-// Enqueue-ahead gate and step buckets
-// ============================================================================
-
-/// May a request take the enqueue-ahead `K = 0` loop? Decided by `verified/step_ahead.bend`:
-/// the card must pick each token itself (`step_card_feeds`: greedy, or sampled with the on-card
-/// sampler) and the host must have no turn between steps (`step_host_turn`: teacher forcing,
-/// explicit plain loop, or a host re-check such as `sample_check`).
-pub fn step_ahead_allowed_for(
-    switch: bool,
-    sampled: bool,
-    card_sampler: bool,
-    forced: bool,
-    plain: bool,
-    recheck: bool,
-) -> bool {
-    crate::verified::step_ahead_allowed(
-        switch,
-        crate::verified::step_card_feeds(sampled, card_sampler),
-        crate::verified::step_host_turn(forced, plain, recheck, false),
-    )
-}
-
-/// May a greedy request take the enqueue-ahead loop? Convenience wrapper over
-/// [`step_ahead_allowed_for`].
-pub fn greedy_step_ahead_allowed(switch: bool, forced: bool, plain: bool, recheck: bool) -> bool {
-    step_ahead_allowed_for(switch, false, false, forced, plain, recheck)
-}
+use crate::engine::LaneView;
 
 /// Decode-step bucket (chunks of the global caches a step reads): the smallest rung of the ladder
 /// `1, 2, 3, 4, 6, 8, 12, 16, ...` that holds `need` chunks, capped at `max_chunks`.
@@ -133,68 +20,6 @@ pub fn step_bucket(need: u64, max_chunks: u64) -> u64 {
         }
         p *= 2;
     }
-}
-
-// ============================================================================
-// Bindings
-// ============================================================================
-
-/// The binding list of `recipe`: every tensor it names, at its address in `pool`.
-// TODO(rusty-bends-overhaul): every recipe tensor is bound, and only to an allocated pool buffer.
-pub(crate) fn select_exact_bindings(
-    recipe: &CompiledRecipe,
-    pool: &BTreeMap<String, u64>,
-) -> Result<BTreeMap<String, u64>, String> {
-    let mut exact = BTreeMap::new();
-    for t in recipe.tensors() {
-        let &addr = pool.get(&t.name).ok_or_else(|| {
-            format!(
-                "recipe {} requires persistent tensor '{}' which has no allocated HBM buffer",
-                recipe.name, t.name
-            )
-        })?;
-        exact.insert(t.name.clone(), addr);
-    }
-    Ok(exact)
-}
-
-// ============================================================================
-// Staging copies and the soft cap
-// ============================================================================
-
-pub(super) fn write_i32s(
-    dev: &HpuDevice,
-    stage: &mut PinnedBuf,
-    writes: &[(u64, &[i32])],
-) -> Result<(), String> {
-    let mut transfers = Vec::with_capacity(writes.len());
-    let mut off = 0usize;
-    let buf = stage.as_mut_slice();
-    for &(addr, vals) in writes {
-        for (i, v) in vals.iter().enumerate() {
-            buf[off + i * 4..off + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        transfers.push((off, vals.len() * 4, addr));
-        off += (vals.len() * 4).next_multiple_of(64);
-    }
-    dev.copy_h2d_pinned_batch_sync(stage, &transfers)
-        .map_err(|e| format!("spec H2D: {e}"))
-}
-
-pub(super) fn read_i32s(
-    dev: &HpuDevice,
-    stage: &mut PinnedBuf,
-    addr: u64,
-    n: usize,
-) -> Result<Vec<i32>, String> {
-    dev.copy_d2h_pinned_sync(addr, stage, n * 4)
-        .map_err(|e| format!("spec D2H: {e}"))?;
-    Ok(stage.as_slice()[..n * 4]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| i32::from_le_bytes(c))
-        .collect())
 }
 
 /// Applies a final-logit soft cap `cap * tanh(x / cap)` in f32 to a row of BF16 bit patterns whose
@@ -243,34 +68,6 @@ fn softcap_table(cap: f32) -> std::sync::Arc<[u16]> {
     table
 }
 
-// ============================================================================
-// Reports and lanes
-// ============================================================================
-
-/// Decode rates of a report: `tokens` handed over by `launches` decode launches in `decode_ms`
-/// (all zero without a launch).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct StepRates {
-    pub decode_tok_s: f64,
-    pub ms_per_step: f64,
-    pub tokens_per_launch: f64,
-}
-
-pub(crate) fn step_rates(tokens: u64, launches: u64, decode_ms: f64) -> StepRates {
-    if launches == 0 {
-        return StepRates {
-            decode_tok_s: 0.0,
-            ms_per_step: 0.0,
-            tokens_per_launch: 0.0,
-        };
-    }
-    StepRates {
-        decode_tok_s: tokens as f64 / (decode_ms / 1000.0).max(1e-9),
-        ms_per_step: decode_ms / launches as f64,
-        tokens_per_launch: tokens as f64 / launches as f64,
-    }
-}
-
 /// The request half of one lane's `/slots` row.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct LaneJobView {
@@ -307,78 +104,6 @@ pub(crate) fn lane_views(
         .collect()
 }
 
-/// The request bookkeeping every lane runtime's `Run` shares, expanded inside `impl Run`.
-///
-/// The struct must have the fields `out`, `generated`, `drafted`, `accepted`, `lane_steps`,
-/// `cancel`, `breaker`, `budget`, `cur_tok`, `eos`, `params.stop_on_eos`, `stopped_by_eos` and
-/// `stopped_by_cancel`, and `LaneOut` must be in scope. `lane_run_common!(emit)` also defines the
-/// plain `emit`; a lane with extra per-token work writes its own `emit` from `admit_token` and
-/// `hand_over`. The methods are inherent and statically dispatched, so the decode loops compile
-/// to what the per-model copies did.
-macro_rules! lane_run_common {
-    () => {
-        /// Reports the decode launches whose tokens were handed over since the last call.
-        fn report_steps(&mut self) {
-            $crate::engine::LaneSteps::report(
-                &mut self.lane_steps,
-                self.generated.len() as u64,
-                self.drafted,
-                self.accepted,
-                &mut self.out,
-            );
-        }
-
-        /// Notes a cancellation of the request (or its circuit breaker's end); whether it ends
-        /// is then `Run::done`'s decision.
-        fn observe_cancel(&mut self) {
-            self.stopped_by_cancel |=
-                self.cancel.load(std::sync::atomic::Ordering::Relaxed) || self.broken();
-        }
-
-        /// Has the request's circuit breaker ended it?
-        fn broken(&self) -> bool {
-            self.breaker.as_ref().is_some_and(|b| b.ended())
-        }
-
-        /// Runs `tok` through the circuit breaker's loop detector: `false` (and the request
-        /// stops as a cancelled one does) when the breaker ends the request at this token.
-        #[inline]
-        fn admit_token(&mut self, tok: i32) -> bool {
-            if crate::circuit_breaker::passes(self.breaker.as_deref(), tok) {
-                true
-            } else {
-                self.stopped_by_cancel = true;
-                false
-            }
-        }
-
-        /// Hands one admitted token to the request: budget, history, stream, the next step's
-        /// input, and the end-of-sequence stop.
-        #[inline]
-        fn hand_over(&mut self, tok: i32) {
-            self.budget.record_emitted(1);
-            self.generated.push(tok);
-            (self.out)(LaneOut::Token(tok));
-            self.cur_tok = tok;
-            if self.params.stop_on_eos && self.eos.contains(&tok) {
-                self.stopped_by_eos = true;
-            }
-        }
-    };
-    (emit) => {
-        $crate::engine::graph_shared::lane_run_common!();
-
-        /// Takes one generated token (through the circuit breaker's loop detector first: a
-        /// token it ends the request at is not handed over).
-        fn emit(&mut self, tok: i32) {
-            if self.admit_token(tok) {
-                self.hand_over(tok);
-            }
-        }
-    };
-}
-pub(crate) use lane_run_common;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,45 +133,6 @@ mod tests {
     }
 
     #[test]
-    fn greedy_step_ahead_gate_follows_the_verified_laws() {
-        assert!(greedy_step_ahead_allowed(true, false, false, false));
-        assert!(!greedy_step_ahead_allowed(false, false, false, false));
-        assert!(!greedy_step_ahead_allowed(true, true, false, false));
-        assert!(!greedy_step_ahead_allowed(true, false, true, false));
-        assert!(!greedy_step_ahead_allowed(true, false, false, true));
-    }
-
-    #[test]
-    fn sampled_step_ahead_gate_follows_the_verified_laws() {
-        // greedy: card-fed with or without the on-card sampler
-        assert!(step_ahead_allowed_for(
-            true, false, false, false, false, false
-        ));
-        assert!(step_ahead_allowed_for(
-            true, false, true, false, false, false
-        ));
-        // sampled: allowed iff the on-card sampler serves it and no host turn exists
-        assert!(step_ahead_allowed_for(
-            true, true, true, false, false, false
-        ));
-        assert!(!step_ahead_allowed_for(
-            true, true, false, false, false, false
-        ));
-        assert!(!step_ahead_allowed_for(
-            false, true, true, false, false, false
-        ));
-        assert!(!step_ahead_allowed_for(
-            true, true, true, true, false, false
-        ));
-        assert!(!step_ahead_allowed_for(
-            true, true, true, false, true, false
-        ));
-        assert!(!step_ahead_allowed_for(
-            true, true, true, false, false, true
-        ));
-    }
-
-    #[test]
     fn step_bucket_ladder_is_bounded_and_monotone() {
         for max in [1u64, 2, 3, 5, 8, 33, 64] {
             let mut prev = 0;
@@ -463,31 +149,6 @@ mod tests {
         assert_eq!(step_bucket(5, 64), 6);
         assert_eq!(step_bucket(9, 64), 12);
         assert_eq!(step_bucket(33, 64), 48);
-    }
-
-    #[test]
-    fn step_rates_match_the_report_formulas() {
-        let zero = StepRates {
-            decode_tok_s: 0.0,
-            ms_per_step: 0.0,
-            tokens_per_launch: 0.0,
-        };
-        assert_eq!(step_rates(7, 0, 12.0), zero);
-        let (n, steps, ms) = (37u64, 11u64, 123.456f64);
-        let r = step_rates(n, steps, ms);
-        assert_eq!(
-            r.decode_tok_s.to_bits(),
-            (n as f64 / (ms / 1000.0).max(1e-9)).to_bits()
-        );
-        assert_eq!(r.ms_per_step.to_bits(), (ms / steps as f64).to_bits());
-        assert_eq!(
-            r.tokens_per_launch.to_bits(),
-            (n as f64 / steps as f64).to_bits()
-        );
-        // one token per launch (the `K = 0` loops) is exactly 1.0
-        assert_eq!(step_rates(9, 9, 1.0).tokens_per_launch, 1.0);
-        // a zero-length decode is clamped, not divided by zero
-        assert!(step_rates(3, 1, 0.0).decode_tok_s.is_finite());
     }
 
     #[test]

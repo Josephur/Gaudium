@@ -69,6 +69,10 @@ impl Plan {
         }))
     }
 
+    pub(crate) fn units(&self) -> impl Iterator<Item = usize> + '_ {
+        self.tensors.iter().map(|(_, unit)| *unit as usize)
+    }
+
     pub(crate) fn bind(self, source: &dyn TapSource) -> Result<Capture, String> {
         let width_bytes = u64::from(self.geometry.hidden) * 2;
         if width_bytes == 0 || width_bytes > self.hidden_stride {
@@ -118,6 +122,7 @@ impl Plan {
         };
         Ok(Capture {
             writer,
+            request_open: false,
             path,
             planes,
             row_bytes: width_bytes,
@@ -158,6 +163,7 @@ fn checked(
 
 pub(crate) struct Capture<W: Write = File> {
     writer: Option<tap_file::Writer<W>>,
+    request_open: bool,
     path: PathBuf,
     planes: BTreeMap<(u32, bool), Vec<View>>,
     row_bytes: u64,
@@ -165,8 +171,31 @@ pub(crate) struct Capture<W: Write = File> {
 }
 
 impl<W: Write> Capture<W> {
+    #[cfg(test)]
+    pub(crate) fn for_test(output: W, name: &str, unit: u32) -> io::Result<Self> {
+        Ok(Self {
+            writer: Some(tap_file::Writer::new(
+                output,
+                tap_file::Geometry {
+                    hidden: 2,
+                    kv_heads: 1,
+                    query_heads_per_kv_head: 1,
+                    head_dim: 2,
+                    kv_elem_bytes: 2,
+                },
+                [(name, TapKind::Hidden, unit)].into_iter(),
+            )?),
+            request_open: false,
+            path: "taps.bin".into(),
+            planes: BTreeMap::new(),
+            row_bytes: 4,
+            stride: 4,
+        })
+    }
+
     pub(crate) fn begin(&mut self, prompt: &[i32]) {
         self.write(|file| file.begin_request(prompt));
+        self.request_open = self.writer.is_some();
     }
 
     /// Read the rows only after the step drains and the sampler commits their tokens, before a
@@ -222,13 +251,25 @@ impl<W: Write> Capture<W> {
     }
 
     pub(crate) fn end(&mut self) {
-        self.write(tap_file::Writer::flush);
+        if std::mem::take(&mut self.request_open) {
+            self.write(|file| file.end_request().and_then(|()| file.flush()));
+        }
+    }
+
+    /// Preserve partial data after an interrupted device request. The missing end
+    /// record lets the reader refuse the cut request.
+    pub(crate) fn abort(&mut self) {
+        if std::mem::take(&mut self.request_open) {
+            self.write(tap_file::Writer::flush);
+            self.writer = None;
+        }
     }
 
     fn write(&mut self, write: impl FnOnce(&mut tap_file::Writer<W>) -> io::Result<()>) {
         // File I/O is optional. Device transfer errors above still go through the owner's drain.
         if let Some(Err(error)) = self.writer.as_mut().map(write) {
             self.writer = None;
+            self.request_open = false;
             disabled(&self.path, error);
         }
     }
@@ -240,7 +281,7 @@ impl<W: Write> Capture<W> {
 
 fn disabled(path: &Path, error: io::Error) {
     eprintln!(
-        "[{CAPTURE_FLAG}] stopped writing {}: {error}",
+        "[{CAPTURE_FLAG}] disabled capture at {}: {error}",
         path.display()
     );
 }
@@ -293,9 +334,10 @@ mod tests {
 
     #[test]
     fn a_failed_file_flush_disables_only_capture() -> io::Result<()> {
-        struct FullDisk;
-        impl Write for FullDisk {
+        struct FullDisk<'a>(&'a std::cell::Cell<u32>);
+        impl Write for FullDisk<'_> {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.0.set(self.0.get() + 1);
                 Err(io::Error::other("disk full"))
             }
 
@@ -303,31 +345,49 @@ mod tests {
                 Ok(())
             }
         }
-        let writer = tap_file::Writer::new(
-            FullDisk,
-            tap_file::Geometry {
-                hidden: 2,
-                kv_heads: 1,
-                query_heads_per_kv_head: 1,
-                head_dim: 2,
-                kv_elem_bytes: 2,
-            },
-            [("L0_out", TapKind::Hidden, 0)].into_iter(),
-        )?;
-        let mut capture = Capture {
-            writer: Some(writer),
-            path: "taps.bin".into(),
-            planes: BTreeMap::new(),
-            row_bytes: 4,
-            stride: 4,
-        };
+
+        let attempts = std::cell::Cell::new(0);
+        let mut capture = Capture::for_test(FullDisk(&attempts), "L0_out", 0)?;
         capture.begin(&[7]);
         assert!(capture.writer.is_some());
         capture.end();
         assert!(capture.writer.is_none());
+        let failed = attempts.get();
+        assert!(failed > 0);
         capture.begin(&[8]);
         capture.end();
+        capture.abort();
         assert!(capture.writer.is_none());
+        assert_eq!(attempts.get(), failed);
+        Ok(())
+    }
+
+    #[test]
+    fn a_finished_request_seals_once_and_a_failed_request_stays_cut() -> io::Result<()> {
+        fn records(name: &str, unit: u32, complete: bool) -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            {
+                let mut capture = Capture::for_test(&mut bytes, name, unit)?;
+                capture.end();
+                capture.begin(&[7, 8]);
+                if complete {
+                    capture.end();
+                    capture.end();
+                } else {
+                    capture.abort();
+                    capture.end();
+                    capture.begin(&[9]);
+                    capture.end();
+                }
+            }
+            Ok(bytes)
+        }
+
+        for (name, unit) in [("L30_out", 30), ("L47_out", 47)] {
+            let complete = records(name, unit, true)?;
+            let cut = records(name, unit, false)?;
+            assert_eq!(complete.strip_prefix(cut.as_slice()), Some(&[3, 0, 0, 0, 0, 0, 0, 0][..]));
+        }
         Ok(())
     }
 

@@ -25,17 +25,7 @@ const HBM: u64 = 0x1001_6000_0000_0000;
 // The greedy batched step is the reference for `rows` lanes of one token.
 fn graph(rows: Rows) -> GraphBuilder {
     let lanes = u64::from(rows.get());
-    graphs::build_q4_batched_decode_step_graph_mode(
-        &spec_35b(),
-        4096,
-        1,
-        lanes,
-        true,
-        false,
-        true,
-        &[],
-    )
-    .into()
+    graphs::build_q4_direct_batched_decode_step_graph(&spec_35b(), 4096, 1, lanes).into()
 }
 
 // Bind every operand of the real graph to its own cache-aligned span.
