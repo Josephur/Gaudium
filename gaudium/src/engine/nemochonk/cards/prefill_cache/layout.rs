@@ -1,5 +1,6 @@
 use super::mask::Mask;
 use super::page_budget::DirectOffsets;
+use crate::engine::{direct_close::both, direct_prefix::release};
 use crate::engine::nemochonk::cards::decode_cache::{ExpertClass, MixerFormats};
 use crate::engine::nemochonk::cards::direct_stage::ScratchBump;
 use crate::engine::nemochonk::cards::residual_write::NextRead;
@@ -415,14 +416,9 @@ pub(crate) struct CachedPrefillFixed {
 /// `Arc<PreparedDag>`) is the final owner.
 // TODO(rusty-bends-overhaul): ensures every PreparedDag in a detached donor Arc<CachedPrefillFixed>
 // is released on `session` exactly once when its final Arc owner drops without leaking command pages.
-pub(crate) fn release_fixed_if_unique(fixed: Arc<CachedPrefillFixed>, session: &mut DagSession) {
-    if let Ok(inner) = Arc::try_unwrap(fixed) {
-        for d_arc in inner.dags {
-            if let Ok(d) = Arc::try_unwrap(d_arc) {
-                let _ = session.release(d);
-            }
-        }
-    }
+pub(crate) fn release_fixed_if_unique(fixed: Arc<CachedPrefillFixed>, session: &mut DagSession) -> Result<(), Box<dyn std::error::Error>> {
+    let own = Arc::into_inner(fixed).map_or_else(Vec::new, |inner| inner.dags);
+    release(session, own.into_iter().filter_map(Arc::into_inner))
 }
 
 /// Compiled `GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1` step ready for zero-host-sync sequence expansion.
@@ -559,10 +555,10 @@ impl CachedPrefillProgram {
         }
     }
 
-    pub(crate) fn release(self, session: &mut DagSession) {
-        self.release_with(|dag| {
-            let _ = session.release(dag);
-        });
+    pub(crate) fn release(self, session: &mut DagSession) -> Result<(), Box<dyn std::error::Error>> {
+        let mut ended = Ok(());
+        self.release_with(|dag| ended = both(std::mem::replace(&mut ended, Ok(())), session.release(dag)));
+        ended
     }
 }
 

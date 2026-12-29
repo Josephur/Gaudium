@@ -331,8 +331,7 @@ impl DirectStageBackend {
         let (arena_buf, border_banks_buf, sram_buf, bank, routes, mut report, vision) = match init_res {
             Ok(v) => v,
             Err(e) => {
-                let _ = session.close();
-                return Err(e);
+                return Err(crate::engine::direct_owner::load_failed(e, session.close()));
             }
         };
         let moe_scales_normal = report.moe_scales_normal.clone();
@@ -428,8 +427,7 @@ impl DirectStageBackend {
             match insight::Observations::new(&arena, model_dir, tap_cfg.cloned(), plan, share, &mut session, &arcs) {
                 Ok(o) => Some(Box::new(o)),
                 Err(e) => {
-                    let _ = session.close();
-                    return Err(e);
+                    return Err(crate::engine::direct_owner::load_failed(e, session.close()));
                 }
             }
         } else { None };

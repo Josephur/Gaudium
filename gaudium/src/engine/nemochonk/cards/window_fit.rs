@@ -3,9 +3,11 @@
 //! are checked before transfer and installed kernels stay in the session bank.
 
 use super::decode_cache::MIN_FREE_CMD_PAGES_FOR_COMPILE;
-use crate::engine::direct_refusal::CODE_WINDOW_REFUSALS;
+use crate::engine::direct_close::both;
+use crate::engine::direct_refusal::{left_something, preparation_failed, CODE_WINDOW_REFUSALS};
 use crate::engine::multi_card::{program_cache::ensure_idle_for_eviction, sram_guard::SramFlightGuard};
 use g2cf_exec::packets::PacketError;
+use std::cell::Cell;
 use std::error::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +73,7 @@ impl PrepareError {
     // TODO(rusty-bends-overhaul): a released sequence can retry only the final SDK space error, never an arbitrary validation failure.
     pub(super) fn released(message: String) -> Self {
         let cause = message.rsplit_once(": ").map_or(message.as_str(), |(_, cause)| cause);
-        if !message.starts_with("stage kernel ") && cause == PacketError::CommandSpace.to_string() {
+        if !left_something(&message) && !message.starts_with("stage kernel ") && cause == PacketError::CommandSpace.to_string() {
             Self::Full(message)
         } else {
             Self::from(message)
@@ -89,11 +91,70 @@ impl PrepareError {
         }
     }
 
+    /// This refusal behind the release of all that was prepared before it. Behind one that failed nothing is
+    /// reclaimed or tried again, and both errors are told.
+    // TODO(rusty-bends-overhaul): only a whole release keeps a refusal that permits a retry.
+    pub(super) fn rolled_back(self, undo: Result<(), Box<dyn Error>>) -> Self {
+        match undo {
+            Ok(()) => self,
+            Err(e) => Self::Failed(undone(self.message(), Err(e))),
+        }
+    }
+
     pub(super) fn message(self) -> String {
         match self {
             Self::Multi => "expected one plain program".into(),
             Self::Failed(message) | Self::Full(message) => message,
         }
+    }
+}
+
+/// `why` a step failed, behind the release of what it had prepared.
+pub(super) fn undone(why: String, undo: Result<(), Box<dyn Error>>) -> String {
+    preparation_failed(why, undo).to_string()
+}
+
+/// A `built` step behind the return of what it borrowed from.
+// TODO(rusty-bends-overhaul): Ok only if both are, and no refusal permits a retry behind a failed return.
+pub(super) fn settled<T>(built: Result<T, String>, returned: Result<(), Box<dyn Error>>) -> Result<T, String> {
+    match (built, returned) {
+        (Err(e), returned) => Err(undone(e, returned)),
+        (Ok(_), Err(e)) => Err(e.to_string()),
+        (built, Ok(())) => built,
+    }
+}
+
+/// How the programs that caches gave up were released: a cache hands them to a callback without a result.
+#[derive(Default)]
+pub(super) struct Released(Cell<Option<Box<dyn Error>>>);
+
+impl Released {
+    pub(super) fn note(&self, one: Result<(), Box<dyn Error>>) {
+        if one.is_err() {
+            let before = self.0.take().map_or(Ok(()), Err);
+            self.0.set(both(before, one).err());
+        }
+    }
+
+    pub(super) fn ended(&self) -> Result<(), Box<dyn Error>> {
+        self.0.take().map_or(Ok(()), Err)
+    }
+
+    /// How a step ended that made room by those releases.
+    // TODO(rusty-bends-overhaul): Ok only if the step is and every release that was noted.
+    pub(super) fn behind<T>(&self, step: Result<T, String>) -> Result<T, String> {
+        both(step, self.ended()).map_err(|e| e.to_string())
+    }
+}
+
+/// Ends an insert into the cache `what`, whose evicted programs `gone` tells of: one it refused is given back too.
+// TODO(rusty-bends-overhaul): a refused program is released once, and no release that failed is lost.
+pub(super) fn inserted<V>(
+    what: &str, kept: Result<(), (V, String)>, gone: &Released, give_back: impl FnOnce(V) -> Result<(), Box<dyn Error>>,
+) -> Result<(), String> {
+    match kept {
+        Ok(()) => gone.ended().map_err(|e| e.to_string()),
+        Err((value, why)) => Err(undone(format!("{what} insert failed: {why}"), both(gone.ended(), give_back(value)))),
     }
 }
 
@@ -568,6 +629,79 @@ mod tests {
         assert!(cache.is_pinned(&0), "pinned entry must survive full flush");
         assert!(cache.contains(&1), "spared entry must survive full flush");
         assert_eq!(cache.stats().entries, 2);
+    }
+
+    /// A split head without room frees idle programs and is prepared again, unless a part of it stayed on the card:
+    /// then nothing is reclaimed, nothing is bound again, and both causes are told.
+    #[test]
+    fn a_failed_rollback_is_never_tried_again() {
+        let full = PacketError::CommandSpace.to_string();
+        for (undo, binds, told) in [
+            (None, 2, Ok(Some(2))),
+            (Some("chunk 0 busy"), 1, Err(format!("prepare head chunk 1: {full} (also failed, release what was prepared: chunk 0 busy)"))),
+        ] {
+            let (mut pool, mut reclaimed) = (Pool::new(&[100]), 0);
+            let made = try_single_or_flush(
+                &mut pool,
+                |s| &s.guard,
+                Pool::free,
+                |s| {
+                    s.binds += 1;
+                    if s.binds > 1 {
+                        return Ok(s.binds);
+                    }
+                    let refused = Admission::Single.refused(true, Box::new(PacketError::CommandSpace), "prepare head chunk 1");
+                    Err(refused.rolled_back(undo.map_or(Ok(()), |e| Err(e.into()))))
+                },
+                |s, _| {
+                    reclaimed += 1;
+                    s.runs.push(100);
+                    Ok(true)
+                },
+            );
+            assert_eq!((made, pool.binds, reclaimed), (told, binds, binds - 1));
+        }
+        // The same of a refusal that went through a string.
+        let e = undone(format!("WideMoe p=1/2: {full}"), Ok(()));
+        assert!(matches!(PrepareError::released(e.clone()), PrepareError::Full(_)));
+        for left in ["program 0 busy", &full] {
+            let left = undone(e.clone(), Err(left.into()));
+            assert!(matches!(PrepareError::released(left), PrepareError::Failed(_)));
+        }
+    }
+
+    /// What a cache gave up and could not take is released once each, and no release that failed is lost.
+    #[test]
+    fn an_insert_tells_every_release_that_failed() {
+        let run = |kept: Result<(), (u32, String)>, evicted: &[Option<&str>], give_back: Option<&str>| {
+            let (gone, returned) = (Released::default(), Cell::new(0));
+            evicted.iter().for_each(|e| gone.note(e.map_or(Ok(()), |e| Err(e.into()))));
+            let ended = inserted("mtp_cache", kept, &gone, |v| {
+                returned.set(returned.get() + v);
+                give_back.map_or(Ok(()), |e| Err(e.into()))
+            });
+            (ended, returned.get())
+        };
+        assert_eq!(run(Ok(()), &[None, None], None), (Ok(()), 0));
+        assert_eq!(run(Ok(()), &[Some("a busy"), None, Some("b busy")], None), (Err("a busy; then b busy".into()), 0));
+        let full = || Err((7, "all pinned".to_owned()));
+        assert_eq!(run(full(), &[], None), (Err("mtp_cache insert failed: all pinned".into()), 7));
+        let (told, returned) = run(full(), &[Some("a busy")], Some("c busy"));
+        let told = told.unwrap_err();
+        assert!(told.starts_with("mtp_cache insert failed: all pinned") && left_something(&told), "{told}");
+        assert!(told.contains("a busy") && told.contains("c busy") && returned == 7, "{told}");
+    }
+
+    /// A build is told with the return of what it borrowed from, and a failed return ends both.
+    #[test]
+    fn a_build_counts_only_with_the_return_of_its_donor() {
+        let busy = || Err::<(), Box<dyn Error>>("donor busy".into());
+        assert_eq!(settled(Ok(3), Ok(())), Ok(3));
+        assert_eq!(settled(Ok(3), busy()), Err("donor busy".into()));
+        let full = format!("dag[1/2]: {}", PacketError::CommandSpace);
+        assert_eq!(settled::<u32>(Err(full.clone()), Ok(())), Err(full.clone()));
+        let both = settled::<u32>(Err(full), busy()).unwrap_err();
+        assert!(both.contains("donor busy") && matches!(PrepareError::released(both), PrepareError::Failed(_)));
     }
 
     #[test]

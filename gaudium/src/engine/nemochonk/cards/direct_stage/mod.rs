@@ -74,7 +74,7 @@ use super::prefill_cache::{
     SHORT_TILE_ROWS,
 };
 use super::live_bench::spawn_scoped_card_process;
-use super::window_fit::{try_single_or_flush, Admission, PrepareError, ReclaimMode};
+use super::window_fit::{inserted, settled, try_single_or_flush, undone, Admission, PrepareError, ReclaimMode, Released};
 use crate::engine::multi_card::telemetry::cluster_reporter;
 use super::pci::{parse_pci_list, resolve_pci_cards};
 use super::stage_loader::compact;
@@ -98,7 +98,9 @@ use super::worker::{
     CACHE_FMT_DEFAULT, CACHE_FMT_FP8, CARD_WORKER_FLAG,
 };
 use crate::engine::direct_abi::Pinned;
-use crate::engine::direct_close::Teardown;
+use crate::engine::direct_close::{both, Teardown};
+use crate::engine::direct_prefix::release;
+use crate::engine::direct_refusal::left_something;
 use crate::engine::direct_experts::routes::{self, RouteUser, Routes};
 use crate::engine::direct_f32_rows;
 use crate::engine::direct_row_list;
@@ -879,6 +881,7 @@ fn reclaim_step_pages(
     mtp: &mut PreparedProgramCache<MtpProgramKey, CachedMtpProgram>,
     packed: &mut DecodePackedCache, beside: &[MtpProgramKey], prefill_before_wide: bool,
 ) -> Result<bool, String> {
+    let gone = Released::default();
     // TODO(rusty-bends-overhaul): only idle, unpinned packed programs participate in a refusal retry.
     match mode {
         ReclaimMode::Incremental(target) => {
@@ -887,15 +890,15 @@ fn reclaim_step_pages(
             )? {
                 return Ok(true);
             }
-            packed.make_room_if_idle(&live.sram_guard, &mut live.session,
-                |s| s.free_command_pages() >= target, |s, old| old.release(s))
+            gone.behind(packed.make_room_if_idle(&live.sram_guard, &mut live.session,
+                |s| s.free_command_pages() >= target, |s, old| gone.note(old.release(s))))
         }
         ReclaimMode::Full => {
             let released = release_all_caches_sparing(
                 live, rank, reason, profile_enabled, wide, prefill, decode, mtp, &[], beside,
             )?;
             let before = packed.used_command_pages();
-            packed.make_room_if_idle(&live.sram_guard, &mut live.session, |_| false, |s, old| old.release(s))?;
+            gone.behind(packed.make_room_if_idle(&live.sram_guard, &mut live.session, |_| false, |s, old| gone.note(old.release(s))))?;
             Ok(released || packed.used_command_pages() < before)
         }
         _ => make_all_caches_room(
@@ -924,8 +927,9 @@ fn prepare_stage_program<T>(
 ) -> Result<T, String> {
     // (ahead of a prompt, prompt programs stay and the wide ones go; the pool pin gives up prompts first)
     let mut reclaim = |live: &mut LiveCardSession, request: ReclaimMode| {
+        let gone = Released::default();
         if matches!((&request, &mode), (ReclaimMode::Reading(_), PrepareMode::PinnedPrompt { all: true }))
-            && prefill.release_unpinned_if_idle(&live.sram_guard, &[], |old| old.release(&mut live.session))? > 0
+            && gone.behind(prefill.release_unpinned_if_idle(&live.sram_guard, &[], |old| gone.note(old.release(&mut live.session))))? > 0
         {
             return Ok(true);
         }
@@ -975,20 +979,12 @@ fn release_all_caches_sparing(
     let flight = &live.sram_guard;
     let session = &mut live.session;
     let mut released = 0usize;
-    released += wide_moe_cache.release_unpinned_if_idle(flight, &[], |old| {
-        for d in old {
-            let _ = session.release(d);
-        }
-    })?;
-    released += prefill_cache.release_unpinned_if_idle(flight, spare_prefill, |old| {
-        old.release(session);
-    })?;
-    released += mtp_cache.release_unpinned_if_idle(flight, spare_mtp, |old| {
-        old.release(session);
-    })?;
-    released += decode_cache.release_unpinned_if_idle(flight, &[], |old| {
-        old.release(session);
-    })?;
+    let gone = Released::default();
+    released += wide_moe_cache.release_unpinned_if_idle(flight, &[], |old| gone.note(release(session, old)))?;
+    released += prefill_cache.release_unpinned_if_idle(flight, spare_prefill, |old| gone.note(old.release(session)))?;
+    released += mtp_cache.release_unpinned_if_idle(flight, spare_mtp, |old| gone.note(old.release(session)))?;
+    released += decode_cache.release_unpinned_if_idle(flight, &[], |old| gone.note(old.release(session)))?;
+    gone.ended().map_err(|e| e.to_string())?;
     if profile_enabled && released > 0 {
         write_stage_stderr_line(&format!(
             "[PROFILE evict stage {rank} reason={reason}_full] freed={released} free_pages={} wide={} prefill={} decode={} mtp={}\n",

@@ -162,6 +162,7 @@ struct TestBackend {
     row_bytes: usize,
     fail_on_step: Option<u64>,
     closed_counter: Arc<AtomicUsize>,
+    close_error: Option<&'static str>,
     drained: bool,
     rx_buf: Arc<std::sync::Mutex<Vec<u8>>>,
     tx_buf: Arc<std::sync::Mutex<Vec<u8>>>,
@@ -279,7 +280,34 @@ impl CardStageBackend for TestBackend {
             self.drained = true;
             self.closed_counter.fetch_add(1, Ordering::AcqRel);
         }
-        Ok(())
+        self.close_error.map_or(Ok(()), |e| Err(e.into()))
+    }
+}
+
+/// A worker that cannot tell its parent that it is ready closes its card once, and tells a close that failed too.
+#[test]
+fn a_worker_that_cannot_start_tells_how_its_card_closed() {
+    for close_error in [None, Some("DagSession close: D2H did not drain")] {
+        let (parent, mut child) = UnixStream::pair().unwrap();
+        drop(parent);
+        let pci = parse_pci_list("43:00.0").unwrap().remove(0);
+        let open = test_spec(0, 1, pci, 4096, 4096);
+        let closed_counter = Arc::new(AtomicUsize::new(0));
+        let backend = TestBackend {
+            rank: 0,
+            world_size: 1,
+            row_bytes: 4096,
+            fail_on_step: None,
+            closed_counter: Arc::clone(&closed_counter),
+            close_error,
+            drained: false,
+            rx_buf: Default::default(),
+            tx_buf: Default::default(),
+        };
+        let told = serve_card_worker(&mut child, &open, "test", backend, SingleCardTransport::new()).unwrap_err();
+        assert!(told.contains("send Ready failed"), "{told}");
+        assert_eq!(close_error.is_some_and(|e| told.ends_with(&format!("(close: {e})"))), close_error.is_some(), "{told}");
+        assert_eq!(closed_counter.load(Ordering::Acquire), 1);
     }
 }
 
@@ -336,6 +364,7 @@ fn answers_of_a_last_card_whose_step_waits(spread: LaneSpread, draft_lane: usize
                 row_bytes,
                 fail_on_step: None,
                 closed_counter: Arc::new(AtomicUsize::new(0)),
+                close_error: None,
                 drained: false,
                 rx_buf,
                 tx_buf,
@@ -460,6 +489,7 @@ fn spawn_test_cluster(
                 row_bytes,
                 fail_on_step: fail_step,
                 closed_counter: cc,
+                close_error: None,
                 drained: false,
                 rx_buf,
                 tx_buf,

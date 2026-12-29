@@ -3,7 +3,7 @@
 mod open;
 mod run;
 mod prefix;
-use crate::engine::direct_close::{both, unless_tainted};
+use crate::engine::direct_close::unless_tainted;
 use crate::engine::multi_card::worker::{PrefixPart, PrefixData};
 
 use super::*;
@@ -666,15 +666,19 @@ impl CardStageBackend for DirectStageBackend {
         if let Some(tw) = self.tap_writer.as_mut() {
             let _ = tw.flush();
         }
-        let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
+        let mut guard = match self.shared.lock() {
+            Ok(guard) => guard,
+            Err(_) => return both(closed, Err("SharedCardSession poisoned")).map_err(|e| e.to_string()),
+        };
         if let Some(mut live) = guard.take() {
+            let gone = Released::default();
             if let Some(vision) = self.vision.take() {
-                closed = vision_released(self.arena.rank, closed, vision.release(&mut live.session), write_stage_stderr_line);
+                gone.note(vision.release(&mut live.session).map_err(Into::into));
             }
             // Count actual owner releases so shared prompt DAGs are charged just once.
             let before = live.session.free_command_pages();
             self.prefill_cache
-                .release_all(|prog| prog.release(&mut live.session));
+                .release_all(|prog| gone.note(prog.release(&mut live.session)));
             if self.profile_enabled {
                 let packed = self.decode_packed_cache.stats();
                 let pages = |dags: &[PreparedDag]| dags.iter().map(PreparedDag::command_pages).sum::<usize>();
@@ -689,16 +693,13 @@ impl CardStageBackend for DirectStageBackend {
                 ));
             }
             self.decode_packed_cache
-                .release_all(|prog| prog.release(&mut live.session));
+                .release_all(|prog| gone.note(prog.release(&mut live.session)));
             self.decode_cache
-                .release_all(|prog| prog.release(&mut live.session));
-            self.wide_moe_cache.release_all(|dags| {
-                for d in dags {
-                    let _ = live.session.release(d);
-                }
-            });
+                .release_all(|prog| gone.note(prog.release(&mut live.session)));
+            self.wide_moe_cache.release_all(|dags| gone.note(release(&mut live.session, dags)));
             self.mtp_cache
-                .release_all(|prog| prog.release(&mut live.session));
+                .release_all(|prog| gone.note(prog.release(&mut live.session)));
+            closed = programs_released(self.arena.rank, closed, gone.ended(), write_stage_stderr_line);
             live.sram_guard.mark_all_drained();
             let ended = live.session.close();
             closed = both(closed, ended.map_err(|e| format!("stage {} DagSession close: {e}", self.arena.rank)));
@@ -707,12 +708,12 @@ impl CardStageBackend for DirectStageBackend {
     }
 }
 
-/// `closed`, behind the release of the vision tower of stage `rank`. A session that takes no more work refuses it
-/// and may still close well, so that alone is told and does not make the stage unclean.
-fn vision_released(
-    rank: usize, closed: Result<(), Box<dyn std::error::Error>>, released: Result<(), String>, tell: impl FnOnce(&str),
+/// `closed`, behind the release of the vision tower and the cached programs of stage `rank`. A session that takes no
+/// more work refuses them and may still close well, so that alone is told and does not make the stage unclean.
+fn programs_released(
+    rank: usize, closed: Result<(), Box<dyn std::error::Error>>, released: Result<(), Box<dyn std::error::Error>>, tell: impl FnOnce(&str),
 ) -> Result<(), Box<dyn std::error::Error>> {
-    both(closed, unless_tainted(released, |e| tell(&format!("[nemochonk] stage {rank} did not release its vision tower: {e}\n"))))
+    both(closed, unless_tainted(released, |e| tell(&format!("[nemochonk] stage {rank} did not release its programs: {e}\n"))))
 }
 
 #[cfg(test)]
@@ -738,7 +739,10 @@ mod close_tests {
         ] {
             let of = |e: Option<&str>| e.map_or(Ok(()), |e| Err(e.to_owned()));
             let mut told = String::new();
-            let closed = vision_released(1, of(readers).map_err(Into::into), of(vision), |e| told = e.to_owned());
+            // The tower and three cached programs are refused for one cause, which is told once.
+            let gone = Released::default();
+            (0..4).for_each(|_| gone.note(of(vision).map_err(Into::into)));
+            let closed = programs_released(1, of(readers).map_err(Into::into), gone.ended(), |e| told = e.to_owned());
             let closed = both(closed, of(session));
             assert_eq!(closed.err().map(|e| e.to_string()), ends);
             assert_eq!((!told.is_empty(), told.contains(TAINTED)), (tells, tells), "{told}");

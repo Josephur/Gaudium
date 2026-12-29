@@ -11,6 +11,7 @@ use super::super::transport::{
 use super::wire_cmd::{read_cmd, write_reply};
 use super::{DraftRequest, DraftSampleSpec, Scores, StepOutput, WorkerCmd, WorkerOpenSpec, WorkerReply};
 use async_borders::{AsyncBorders, PendingAsyncTx};
+use crate::engine::{direct_close::both, direct_owner::load_failed};
 use crate::live_report::LiveReporter;
 use std::collections::VecDeque;
 use std::io;
@@ -925,9 +926,7 @@ pub fn serve_card_worker<B: CardStageBackend, T: CardTransport>(
             let e = format!("card {} {e}", spec.pci);
             let _ = write_reply(sock, &WorkerReply::Error(e.clone()));
             transport.abort();
-            let _ = backend.drain_and_close();
-            let _ = transport.close();
-            Err(e)
+            Err(load_failed(e, both(backend.drain_and_close(), transport.close())))
         }
     }
 }
@@ -956,9 +955,8 @@ pub fn serve_card_worker_with<B: CardStageBackend, T: CardTransport>(
         Ok(i) => i,
         Err(e) => {
             transport.abort();
-            let _ = backend.drain_and_close();
-            let _ = transport.close();
-            return Err(format!("card {} {e}", spec.pci));
+            let closed = both(backend.drain_and_close(), transport.close());
+            return Err(load_failed(format!("card {} {e}", spec.pci), closed));
         }
     };
 

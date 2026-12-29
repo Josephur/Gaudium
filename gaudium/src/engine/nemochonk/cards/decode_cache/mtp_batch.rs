@@ -25,6 +25,7 @@ use super::stage_compile::ProbeLauncher;
 use super::stage_plan::{JoinedNodeGroup, PinnedLauncher};
 use crate::engine::direct_abi::Pinned;
 use crate::engine::direct_dense;
+use crate::engine::direct_prefix::release;
 use crate::engine::draft_shortlist::{
     draft_sampler_scratch_bytes, emit_draft_sample_nodes, groups, pinned_draft_rmsnorm_fp8,
     DraftScaleSpans, DRAFT_SAMP_CTRL_BYTES,
@@ -1865,9 +1866,6 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_mtp_batch_program(
                 Ok(nodes)
             })
             .map_err(|e| {
-                for d in dags.drain(..) {
-                    let _ = session.release(d);
-                }
                 admission.refused(
                     bound,
                     e,
@@ -1878,6 +1876,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_mtp_batch_program(
                         key.head_mode
                     ),
                 )
+                .rolled_back(release(session, dags.drain(..)))
             })?;
         dags.push(dag);
     }
