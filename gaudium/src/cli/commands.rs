@@ -224,6 +224,8 @@ pub(super) fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files, own)?;
 
     let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
+    // `--fp8-calibrate` runs the target in BF16 with no drafter; do not inherit ambient drafter env vars.
+    cfg.step.clear_drafter_env();
     cfg.max_ctx = calibration_ctx(max_ctx, &prompts);
     cfg.cache_dir = cache_dir;
     cfg.no_cache = no_cache;

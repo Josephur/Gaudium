@@ -80,7 +80,9 @@ fn site() -> &'static Site {
         let q36_flash = Drafter::File(put("q36-dflash2", &vocab(block_drafter(2048, 6144, 6, "[1, 6, 11, 16, 22, 27, 32, 37]"))));
         let q4_flash = vocab(block_drafter(2048, 6144, 5, "[19, 23, 27, 31, 35]")).replace(r#""is_causal": false"#, r#""is_causal": true"#)
             .replace(r#""num_attention_heads": 32, "num_key_value_heads": 8"#, r#""num_attention_heads": 16, "num_key_value_heads": 2"#).replace("248070", "248077");
-        let q4_flash = Drafter::File(put("q4-dflash2", &q4_flash));
+        let q4_flash = put("q4-dflash2", &q4_flash);
+        crate::engine::qwen4::direct::draft_headers(&q4_flash, None);
+        let q4_flash = Drafter::File(q4_flash);
         let assistant = put("glimmer-dflash2", r#"{"architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "hidden_size": 6656, "intermediate_size": 19968,
             "num_hidden_layers": 5, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "rms_norm_eps": 1e-05, "vocab_size": 202048,
             "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "is_causal": false, "sliding_window": 2048, "use_sliding_window": true,
@@ -99,7 +101,7 @@ fn site() -> &'static Site {
             ("gemma", ModelFamily::Gemma4, vec![(Kind::DFlash2, gemma_flash), (Kind::DSpine, spine.clone()), (Kind::Mtp, gemma_draft)]),
             ("inkling", ModelFamily::Inkling2, vec![(Kind::DFlash2, q38_flash), (Kind::DSpine, spine), (Kind::Mtp, Drafter::Own)]),
         ];
-        for name in ["q3-dspine", "q3-dflash2", "q38-dspine", "q38-dflash2", "q36-dflash2", "q4-dflash2"] {
+        for name in ["q3-dspine", "q3-dflash2", "q38-dspine", "q38-dflash2", "q36-dflash2"] {
             // (weights a reader can open; none is there)
             fs::write(dir.join(name).join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
         }

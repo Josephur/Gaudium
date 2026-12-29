@@ -14,6 +14,17 @@ use crate::synapse::profiler::ProfileWindow;
 /// the lowest token ids (BPE merge order, most frequent first) plus the control-token block.
 pub const DEFAULT_DRAFT_VOCAB: u64 = 98_304;
 
+/// Drafter environment variables read by [`StepOpts::from_env`]. Stripped when spawning a
+/// target-only BF16 calibration child so parent drafter settings never leak into `--fp8-calibrate`.
+pub(crate) const DRAFTER_ENV_VARS: &[&str] = &[
+    "GAUDIUM_DRAFT_FP8",
+    "GAUDIUM_DRAFT_HEAD_FP8",
+    "GAUDIUM_DRAFT_FP8_ACT",
+    "GAUDIUM_DRAFT_VOCAB",
+    "GAUDIUM_DRAFT_RING",
+    "GAUDIUM_MTP_GATE",
+];
+
 /// How a speculative step carries the Gated DeltaNet recurrent state across its verify rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GdnVerify {
@@ -281,6 +292,18 @@ impl StepOpts {
             to.draft_lookup_match = self.draft_lookup_match;
         }
         rows
+    }
+
+    /// Clears drafter fields populated from ambient environment variables for target-only
+    /// `--fp8-calibrate` runs that load no drafter.
+    pub fn clear_drafter_env(&mut self) {
+        self.draft_vocab = None;
+        self.draft_fp8 = None;
+        self.draft_head_fp8 = None;
+        self.draft_fp8_act = None;
+        self.draft_fp8_calibrate = None;
+        self.draft_ring = None;
+        self.mtp_gate = false;
     }
 
     /// Defaults, with the environment's overrides: `GAUDIUM_DRAFT_VOCAB` (rows, 0 = full),

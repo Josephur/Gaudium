@@ -39,6 +39,8 @@ pub use decode::{load, load_with_options, load_with_profile, load_with_readout, 
 pub(crate) use decode::{admit_load, admit_worker, resolve_formats, serving_bytes};
 #[cfg(test)]
 pub(crate) use decode::{add_tower, fp8_request};
+#[cfg(test)]
+pub(crate) use multi::live::draft_headers;
 pub use nic_profile::nic_profile;
 pub use experts::{replay_dag, replay_experts};
 pub use hot::{replay_hc, replay_hot};

@@ -269,10 +269,12 @@ enum Need {
 }
 /// Rows of one drafter context program of a wider prompt tile.
 const SLICE: u64 = 64;
-/// Validates a Qwen4 Direct DFlash2 drafter checkpoint against `spec` and `lmax` before opening
-/// any card or starting first-load FP8 calibration.
+/// Validates a Qwen4 Direct DFlash2 drafter checkpoint against `spec` and `lmax` (geometry and
+/// every required Safetensors header without reading payloads) before opening any card or starting
+/// first-load FP8 calibration.
 // TODO(rusty-bends-overhaul): every admitted Qwen4 Direct DFlash2 load opens a valid drafter
-// checkpoint matching the target's exact geometry before calibration or device acquisition.
+// checkpoint matching the target's exact geometry and required BF16 tensor headers before
+// calibration or device acquisition.
 pub(in crate::engine::qwen4::direct) fn admit_drafter(
     dir: &Path,
     spec: &ModelSpec,
@@ -292,7 +294,42 @@ pub(in crate::engine::qwen4::direct) fn admit_drafter(
     {
         return Err("unexpected draft geometry".into());
     }
+    let sample = ckpt.plan(spec, 8)?;
+    ckpt.check_weights(&sample)?;
     Ok(ckpt)
+}
+
+/// Writes a sparse `model.safetensors` into `dir` containing valid BF16 headers for every tensor
+/// required by Qwen4 Direct's DFlash2 weight slab (derived from the production `DraftPlan` and
+/// `DFlash2Cfg` schema), optionally omitting `skip`.
+#[cfg(test)]
+pub(crate) fn draft_headers(dir: &Path, skip: Option<&str>) {
+    use std::io::Write;
+    let spec = crate::engine::qwen4::tests::spec_35b();
+    let dc = drafter::config(&spec, dir, 4096).unwrap();
+    let plan = super::super::super::draft::DraftPlan::build(
+        &spec,
+        &dc,
+        super::super::super::draft::Geometry { rows: 8, lmax: 4096 },
+    )
+    .unwrap();
+    let names: Vec<&str> = plan.weights().map(|(n, ..)| n).collect();
+    let tensors = dc.required_tensors(names).unwrap();
+    let mut at = 0u64;
+    let rows: Vec<String> = tensors
+        .into_iter()
+        .filter(|(key, _)| skip != Some(key.as_str()))
+        .map(|(key, shape)| {
+            let from = at;
+            at += 2 * shape.iter().product::<u64>();
+            format!(r#""{key}":{{"dtype":"BF16","shape":{shape:?},"data_offsets":[{from},{at}]}}"#)
+        })
+        .collect();
+    let header = format!("{{{}}}", rows.join(","));
+    let mut file = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(header.as_bytes()).unwrap();
+    file.set_len(8 + header.len() as u64 + at).unwrap();
 }
 
 impl Plans {

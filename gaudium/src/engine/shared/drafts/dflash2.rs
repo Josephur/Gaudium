@@ -1162,16 +1162,136 @@ pub(crate) struct Weights<'a> {
     store: &'a SafetensorsStore,
 }
 
+enum WeightSource<'b> {
+    /// Raw BF16 checkpoint tensor of exact `shape`.
+    Raw(String, Vec<u64>),
+    /// RMSNorm / QK-norm BF16 vector `[D_DH]` expanded to F32 lanes.
+    Lane(String),
+    /// Conv base kernel `[2, CONV_TAPS, hid]` unpacked for `side`.
+    ConvBase(String, usize),
+    /// Quantized FP8 copy or row-scale derived from BF16 weight `D{l}_{of}`.
+    Fp8Matrix(usize, &'b str, bool),
+    /// FP8 input scale derived from layer `l` weights and conv base kernels.
+    Fp8InputScale(usize, usize, bool),
+    /// Synthesized on the host (no drafter checkpoint tensor).
+    Host,
+}
+
+impl DFlash2Cfg {
+    /// Maps a compiled slab weight name to its checkpoint tensor rule (shared by preflight header
+    /// checks and weight streaming so both inspect the exact same tensor schema).
+    fn weight_source<'b>(&self, name: &'b str) -> Result<WeightSource<'b>, String> {
+        let (hid, inter, vocab) = (self.hidden, self.intermediate, self.vocab);
+        let raw = |n: String, shape: Vec<u64>| Ok(WeightSource::Raw(n, shape));
+        let sel = "candidate_selector.";
+        match name {
+            "df_W_fc" => return raw("fc.weight".into(), vec![hid, hid * self.taps.len() as u64]),
+            "df_w_hn" => return raw("hidden_norm.weight".into(), vec![hid]),
+            "df_w_final" => return raw("norm.weight".into(), vec![hid]),
+            "df_W_hp" => return raw(format!("{sel}hidden_projection.weight"), vec![RANK, hid]),
+            "df_pred" => return raw(format!("{sel}predecessor_codebook"), vec![vocab, RANK]),
+            "df_succ" => return raw(format!("{sel}successor_codebook"), vec![vocab, RANK]),
+            "df_nofix" | "rope128_c" | "rope128_s" | DV_HEAD | DV_IDS => {
+                return Ok(WeightSource::Host);
+            }
+            _ => {}
+        }
+        if let Some((l, site, inverse)) = fp8_input_scale(name) {
+            return Ok(WeightSource::Fp8InputScale(l, site, inverse));
+        }
+        let Some((l, what)) = drafter_layer_suffix(name) else {
+            return Err(format!("dflash2: no packing rule for '{name}'"));
+        };
+        if let Some((of, scales)) = fp8_matrix_of(what) {
+            return Ok(WeightSource::Fp8Matrix(l, of, scales));
+        }
+        let lp = format!("layers.{l}.");
+        let qd = self.q_dim();
+        let kvd = self.kv_dim();
+        match what {
+            "w_in" => raw(format!("{lp}input_layernorm.weight"), vec![hid]),
+            "w_post" => raw(format!("{lp}post_attention_layernorm.weight"), vec![hid]),
+            "W_q" => raw(format!("{lp}self_attn.q_proj.weight"), vec![qd, hid]),
+            "W_k" => raw(format!("{lp}self_attn.k_proj.weight"), vec![kvd, hid]),
+            "W_v" => raw(format!("{lp}self_attn.v_proj.weight"), vec![kvd, hid]),
+            "W_o" => raw(format!("{lp}self_attn.o_proj.weight"), vec![hid, qd]),
+            "W_gate" => raw(format!("{lp}mlp.gate_proj.weight"), vec![inter, hid]),
+            "W_up" => raw(format!("{lp}mlp.up_proj.weight"), vec![inter, hid]),
+            "W_down" => raw(format!("{lp}mlp.down_proj.weight"), vec![hid, inter]),
+            "W_ac" => raw(
+                format!("{lp}attention_conv.kernel_projection.weight"),
+                vec![self.kp, hid],
+            ),
+            "W_mc" => raw(
+                format!("{lp}mlp_conv.kernel_projection.weight"),
+                vec![self.kp, hid],
+            ),
+            "qn_w" => Ok(WeightSource::Lane(format!("{lp}self_attn.q_norm.weight"))),
+            "kn_w" => Ok(WeightSource::Lane(format!("{lp}self_attn.k_norm.weight"))),
+            "ac_base0" => Ok(WeightSource::ConvBase(format!("{lp}attention_conv.base_kernel"), 0)),
+            "ac_base1" => Ok(WeightSource::ConvBase(format!("{lp}attention_conv.base_kernel"), 1)),
+            "mc_base0" => Ok(WeightSource::ConvBase(format!("{lp}mlp_conv.base_kernel"), 0)),
+            "mc_base1" => Ok(WeightSource::ConvBase(format!("{lp}mlp_conv.base_kernel"), 1)),
+            _ => Err(format!("dflash2: no packing rule for '{name}'")),
+        }
+    }
+
+    /// Visits every BF16 checkpoint `(tensor_name, shape)` required to produce slab weight `name`.
+    pub(crate) fn visit_weight_tensors(
+        &self,
+        name: &str,
+        visit: &mut impl FnMut(&str, &[u64]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        match self.weight_source(name)? {
+            WeightSource::Raw(tensor, shape) => visit(&tensor, &shape),
+            WeightSource::Lane(tensor) => visit(&tensor, &[D_DH]),
+            WeightSource::ConvBase(tensor, _) => visit(&tensor, &[2, CONV_TAPS, self.hidden]),
+            WeightSource::Fp8Matrix(l, of, _) => {
+                self.visit_weight_tensors(&format!("D{l}_{of}"), visit)
+            }
+            WeightSource::Fp8InputScale(l, _, _) => {
+                for w in ["w_in", "w_post", "W_v", "W_gate", "W_up"] {
+                    self.visit_weight_tensors(&format!("D{l}_{w}"), visit)?;
+                }
+                for conv in ["attention_conv", "mlp_conv"] {
+                    visit(&format!("layers.{l}.{conv}.base_kernel"), &[2, CONV_TAPS, self.hidden])?;
+                }
+                Ok(())
+            }
+            WeightSource::Host => Ok(()),
+        }
+    }
+
+    /// Deduplicated BF16 checkpoint `(tensor_name, shape)` pairs required by `names`, in visit order.
+    #[cfg(test)]
+    pub(crate) fn required_tensors<'b>(
+        &self,
+        names: impl IntoIterator<Item = &'b str>,
+    ) -> Result<Vec<(String, Vec<u64>)>, String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for name in names {
+            self.visit_weight_tensors(name, &mut |tensor, shape| {
+                if seen.insert(tensor.to_owned()) {
+                    out.push((tensor.to_owned(), shape.to_vec()));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    }
+}
+
 impl<'a> Weights<'a> {
     pub(crate) fn of(cfg: &'a DFlash2Cfg, store: &'a SafetensorsStore) -> Self {
         Self { cfg, store }
     }
 
-    /// A BF16 drafter tensor of `shape`: borrowed from the mapping, or produced on read (a
-    /// GGUF drafter's tensor).
-    fn need(&self, name: &str, shape: &[u64]) -> Result<Cow<'a, [u8]>, String> {
-        let store = self.store;
-        let meta = store
+    /// Validates that `name` exists in the drafter's Safetensors header as BF16 with exact `shape`,
+    /// without reading any payload bytes.
+    fn need_meta(&self, name: &str, shape: &[u64]) -> Result<(), String> {
+        let meta = self
+            .store
             .get(name)
             .map_err(|e| format!("drafter tensor '{name}': {e}"))?;
         if meta.dtype != "BF16" || meta.shape != shape {
@@ -1180,7 +1300,21 @@ impl<'a> Weights<'a> {
                 meta.dtype, meta.shape
             ));
         }
-        store
+        Ok(())
+    }
+
+    /// Verifies the Safetensors headers for every checkpoint tensor required by slab weight `name`
+    /// without reading payloads.
+    pub(crate) fn check_header(&self, name: &str) -> Result<(), String> {
+        self.cfg
+            .visit_weight_tensors(name, &mut |tensor, shape| self.need_meta(tensor, shape))
+    }
+
+    /// A BF16 drafter tensor of `shape`: borrowed from the mapping, or produced on read (a
+    /// GGUF drafter's tensor).
+    fn need(&self, name: &str, shape: &[u64]) -> Result<Cow<'a, [u8]>, String> {
+        self.need_meta(name, shape)?;
+        self.store
             .tensor_data(name)
             .map_err(|e| format!("drafter tensor '{name}': {e}"))
     }
@@ -1201,86 +1335,55 @@ impl<'a> Weights<'a> {
     /// Device bytes of one drafter weight tensor.
     pub(crate) fn pack(&self, name: &str, lmax: u64) -> Result<Cow<'a, [u8]>, String> {
         let c = self.cfg;
-        let (hid, inter, vocab) = (c.hidden, c.intermediate, c.vocab);
-        let raw = |n: &str, shape: &[u64]| self.need(n, shape);
-        let sel = "candidate_selector.";
-        match name {
-            "df_W_fc" => return raw("fc.weight", &[hid, hid * c.taps.len() as u64]),
-            "df_w_hn" => return raw("hidden_norm.weight", &[hid]),
-            "df_w_final" => return raw("norm.weight", &[hid]),
-            "df_W_hp" => return raw(&format!("{sel}hidden_projection.weight"), &[RANK, hid]),
-            "df_pred" => return raw(&format!("{sel}predecessor_codebook"), &[vocab, RANK]),
-            "df_succ" => return raw(&format!("{sel}successor_codebook"), &[vocab, RANK]),
-            "df_nofix" => {
-                return Ok(Cow::Owned(
+        let (hid, inter) = (c.hidden, c.intermediate);
+        match c.weight_source(name)? {
+            WeightSource::Raw(tensor, shape) => self.need(&tensor, &shape),
+            WeightSource::Lane(tensor) => self
+                .need(&tensor, &[D_DH])
+                .map(|b| Cow::Owned(packer_dflash2::lane_f32(&b))),
+            WeightSource::ConvBase(tensor, side) => self
+                .need(&tensor, &[2, CONV_TAPS, hid])
+                .map(|b| Cow::Owned(packer_dflash2::conv_base(&b, side, hid as usize))),
+            WeightSource::Fp8InputScale(l, site, inverse) => {
+                let s = self.input_scales(l)?[site];
+                Ok(Cow::Owned(if inverse { 1.0 / s } else { s }.to_le_bytes().into()))
+            }
+            WeightSource::Fp8Matrix(l, of, scales) => {
+                let w = self.pack(&format!("D{l}_{of}"), lmax)?;
+                let k = match of {
+                    "W_o" => c.q_dim(),
+                    "W_down" => inter,
+                    _ => hid,
+                } as usize;
+                Ok(Cow::Owned(if scales {
+                    crate::fp8::row_scales_bf16(&w, k)
+                        .iter()
+                        .flat_map(|s| s.to_le_bytes())
+                        .collect()
+                } else {
+                    let w: Vec<u16> = w
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&b| u16::from_le_bytes(b))
+                        .collect();
+                    crate::fp8::quantize_rows_bf16(&w, w.len() / k, k, 4)
+                        .map_err(|e| format!("drafter matrix {name}: {e}"))?
+                        .0
+                }))
+            }
+            WeightSource::Host => match name {
+                "df_nofix" => Ok(Cow::Owned(
                     [-1i32, -1].iter().flat_map(|v| v.to_le_bytes()).collect(),
-                ))
-            }
-            "rope128_c" | "rope128_s" => {
-                let (rc, rs) =
-                    packer_dflash2::rope128_tables(c.rope_theta, (lmax + ROPE_PAD) as usize);
-                let t = if name == "rope128_c" { rc } else { rs };
-                return Ok(Cow::Owned(packer_dflash2::f32_bytes(&t)));
-            }
-            _ => {}
-        }
-        if let Some((l, site, inverse)) = fp8_input_scale(name) {
-            let s = self.input_scales(l)?[site];
-            return Ok(Cow::Owned(if inverse { 1.0 / s } else { s }.to_le_bytes().into()));
-        }
-        let Some((l, what)) = drafter_layer_suffix(name) else {
-            return Err(format!("dflash2: no packing rule for '{name}'"));
-        };
-        if let Some((of, scales)) = fp8_matrix_of(what) {
-            let w = self.pack(&format!("D{l}_{of}"), lmax)?;
-            let k = match of {
-                "W_o" => c.q_dim(),
-                "W_down" => inter,
-                _ => hid,
-            } as usize;
-            return Ok(Cow::Owned(if scales {
-                crate::fp8::row_scales_bf16(&w, k).iter().flat_map(|s| s.to_le_bytes()).collect()
-            } else {
-                let w: Vec<u16> = w.as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect();
-                crate::fp8::quantize_rows_bf16(&w, w.len() / k, k, 4).map_err(|e| format!("drafter matrix {name}: {e}"))?.0
-            }));
-        }
-        let lp = format!("layers.{l}.");
-        let lane = |n: &str| {
-            self.need(n, &[D_DH])
-                .map(|b| Cow::Owned(packer_dflash2::lane_f32(&b)))
-        };
-        let base = |conv: &str, side: usize| {
-            self.need(&format!("{lp}{conv}.base_kernel"), &[2, CONV_TAPS, hid])
-                .map(|b| Cow::Owned(packer_dflash2::conv_base(&b, side, hid as usize)))
-        };
-        let qd = c.q_dim();
-        let kvd = c.kv_dim();
-        match what {
-            "w_in" => raw(&format!("{lp}input_layernorm.weight"), &[hid]),
-            "w_post" => raw(&format!("{lp}post_attention_layernorm.weight"), &[hid]),
-            "W_q" => raw(&format!("{lp}self_attn.q_proj.weight"), &[qd, hid]),
-            "W_k" => raw(&format!("{lp}self_attn.k_proj.weight"), &[kvd, hid]),
-            "W_v" => raw(&format!("{lp}self_attn.v_proj.weight"), &[kvd, hid]),
-            "W_o" => raw(&format!("{lp}self_attn.o_proj.weight"), &[hid, qd]),
-            "W_gate" => raw(&format!("{lp}mlp.gate_proj.weight"), &[inter, hid]),
-            "W_up" => raw(&format!("{lp}mlp.up_proj.weight"), &[inter, hid]),
-            "W_down" => raw(&format!("{lp}mlp.down_proj.weight"), &[hid, inter]),
-            "W_ac" => raw(
-                &format!("{lp}attention_conv.kernel_projection.weight"),
-                &[c.kp, hid],
-            ),
-            "W_mc" => raw(
-                &format!("{lp}mlp_conv.kernel_projection.weight"),
-                &[c.kp, hid],
-            ),
-            "qn_w" => lane(&format!("{lp}self_attn.q_norm.weight")),
-            "kn_w" => lane(&format!("{lp}self_attn.k_norm.weight")),
-            "ac_base0" => base("attention_conv", 0),
-            "ac_base1" => base("attention_conv", 1),
-            "mc_base0" => base("mlp_conv", 0),
-            "mc_base1" => base("mlp_conv", 1),
-            _ => Err(format!("dflash2: no packing rule for '{name}'")),
+                )),
+                "rope128_c" | "rope128_s" => {
+                    let (rc, rs) =
+                        packer_dflash2::rope128_tables(c.rope_theta, (lmax + ROPE_PAD) as usize);
+                    let t = if name == "rope128_c" { rc } else { rs };
+                    Ok(Cow::Owned(packer_dflash2::f32_bytes(&t)))
+                }
+                _ => Err(format!("dflash2: no packing rule for '{name}'")),
+            },
         }
     }
 }

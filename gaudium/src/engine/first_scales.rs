@@ -85,6 +85,12 @@ pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String>
     eprintln!("[gaudium] first start of {model} with FP8 weights: measuring its activation scales. This loads the model once in BF16 and happens only once");
     let start = std::time::Instant::now();
     run.arg("--fp8-calibrate").arg("--model").arg(&cfg.model_dir).arg("--kernels").arg(&cfg.kernels_dir).arg(flag).arg(h6).arg("--out").arg(&table);
+    // First-load calibration runs the target model in BF16 with no drafter, so inherited drafter
+    // environment variables from the parent must not leak into the calibration child.
+    // TODO(rusty-bends-overhaul): the calibration child never inherits parent drafter env vars.
+    for var in super::step_opts::DRAFTER_ENV_VARS {
+        run.env_remove(var);
+    }
     // (the card's setup of the model's own worker, which a server that also runs others names apart)
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let _copy = super::direct_owner::one_lane_environment(&mut run, &spec)?;

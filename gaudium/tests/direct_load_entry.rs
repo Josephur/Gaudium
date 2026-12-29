@@ -83,6 +83,12 @@ fn cli_stderr(model_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
         .env_remove("GAUDIUM_H6")
         .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
         .env_remove("GAUDIUM_QUEUE_CONFIG")
+        .env_remove("GAUDIUM_DRAFT_FP8")
+        .env_remove("GAUDIUM_DRAFT_HEAD_FP8")
+        .env_remove("GAUDIUM_DRAFT_FP8_ACT")
+        .env_remove("GAUDIUM_DRAFT_VOCAB")
+        .env_remove("GAUDIUM_DRAFT_RING")
+        .env_remove("GAUDIUM_MTP_GATE")
         .env("GAUDIUM_MODEL", model_dir)
         .env("GAUDIUM_KERNELS", model_dir.join("missing-kernels"))
         .envs(env.iter().copied())
@@ -99,6 +105,7 @@ fn cli_stderr(model_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
 #[cfg(target_os = "linux")]
 struct Children {
     log: PathBuf,
+    env_log: PathBuf,
 }
 
 #[cfg(target_os = "linux")]
@@ -110,11 +117,15 @@ impl Children {
         let program = PROGRAM.get_or_init(|| {
             let dir = std::env::temp_dir().join(format!("gaudium-direct-entry-child-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
-            let (path, log) = (dir.join("gaudium"), dir.join("started"));
+            let (path, log, env_log) = (dir.join("gaudium"), dir.join("started"), dir.join("started.env"));
             let real = env!("CARGO_BIN_EXE_gaudium");
             fs::write(
                 &path,
-                format!("#!/bin/sh\n[ \"$1\" = --child-contract ] && exec '{real}' \"$@\"\necho \"$@\" >> '{}'\nexit 7\n", log.display()),
+                format!(
+                    "#!/bin/sh\n[ \"$1\" = --child-contract ] && exec '{real}' \"$@\"\necho \"$@\" >> '{}'\nprintf 'GAUDIUM_DRAFT_FP8=%s|GAUDIUM_DRAFT_HEAD_FP8=%s|GAUDIUM_DRAFT_FP8_ACT=%s|GAUDIUM_DRAFT_VOCAB=%s|GAUDIUM_DRAFT_RING=%s|GAUDIUM_MTP_GATE=%s\\n' \"$GAUDIUM_DRAFT_FP8\" \"$GAUDIUM_DRAFT_HEAD_FP8\" \"$GAUDIUM_DRAFT_FP8_ACT\" \"$GAUDIUM_DRAFT_VOCAB\" \"$GAUDIUM_DRAFT_RING\" \"$GAUDIUM_MTP_GATE\" >> '{}'\nexit 7\n",
+                    log.display(),
+                    env_log.display(),
+                ),
             )
             .unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -122,13 +133,20 @@ impl Children {
             path
         });
         let log = program.with_file_name("started");
+        let env_log = program.with_file_name("started.env");
         let _ = fs::remove_file(&log);
-        Self { log }
+        let _ = fs::remove_file(&env_log);
+        Self { log, env_log }
     }
 
     /// The command lines it was started with since [`Self::named`], the contract left out.
     fn started(&self) -> Vec<String> {
         fs::read_to_string(&self.log).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
+
+    /// Recorded drafter environment lines for each child started since [`Self::named`].
+    fn started_env(&self) -> Vec<String> {
+        fs::read_to_string(&self.env_log).unwrap_or_default().lines().map(str::to_owned).collect()
     }
 }
 
@@ -571,6 +589,12 @@ fn client(dir: &Path, h6: &Path, env: &[(&str, &Path)]) -> String {
         .env_remove("GAUDIUM_DIRECT_ROUTED_PROFILE")
         .env_remove("GAUDIUM_FP8_ACT")
         .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
+        .env_remove("GAUDIUM_DRAFT_FP8")
+        .env_remove("GAUDIUM_DRAFT_HEAD_FP8")
+        .env_remove("GAUDIUM_DRAFT_FP8_ACT")
+        .env_remove("GAUDIUM_DRAFT_VOCAB")
+        .env_remove("GAUDIUM_DRAFT_RING")
+        .env_remove("GAUDIUM_MTP_GATE")
         .env("EMBEDDER_MODEL", dir)
         .env("GAUDIUM_H6", h6)
         .envs(env.iter().copied())
@@ -633,6 +657,7 @@ fn an_embedder() {
 #[test]
 fn an_embedder_starts_its_workers_from_the_program_it_names() {
     use std::os::unix::fs::PermissionsExt;
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let s = Scratch::new("embedder");
     let h6 = s.h6();
     let dir = s.checkpoint("q3", "config.json", QWEN3_CONFIG);
@@ -782,16 +807,65 @@ fn an_embedder_starts_its_workers_from_the_program_it_names() {
     }
 }
 
-/// Valid synthetic Qwen4 DFlash2 drafter checkpoint (`config.json` + empty `model.safetensors`).
+/// Valid synthetic Qwen4 DFlash2 drafter checkpoint (`config.json` + sparse `model.safetensors`
+/// headers for every required BF16 slab tensor), optionally omitting `omit`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn write_qwen4_dflash2(s: &Scratch, name: &str) -> PathBuf {
+fn write_qwen4_dflash2_with_omit(s: &Scratch, name: &str, omit: Option<&str>) -> PathBuf {
+    use std::io::Write;
     let dir = s.checkpoint(
         name,
         "config.json",
         r#"{"architectures": ["DFlash2DraftModel"], "is_causal": true, "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 5, "intermediate_size": 6144, "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 128, "rms_norm_eps": 1e-06, "rope_theta": 10000000, "sliding_window": 2048, "use_sliding_window": true, "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248077, "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [19, 23, 27, 31, 35]}}"#,
     );
-    fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    let mut tensors: Vec<(String, Vec<u64>)> = vec![
+        ("fc.weight".into(), vec![2048, 2048 * 5]),
+        ("hidden_norm.weight".into(), vec![2048]),
+        ("norm.weight".into(), vec![2048]),
+        ("candidate_selector.hidden_projection.weight".into(), vec![256, 2048]),
+        ("candidate_selector.predecessor_codebook".into(), vec![248320, 256]),
+        ("candidate_selector.successor_codebook".into(), vec![248320, 256]),
+    ];
+    for l in 0..5 {
+        let lp = format!("layers.{l}.");
+        tensors.extend([
+            (format!("{lp}input_layernorm.weight"), vec![2048]),
+            (format!("{lp}post_attention_layernorm.weight"), vec![2048]),
+            (format!("{lp}self_attn.q_proj.weight"), vec![2048, 2048]),
+            (format!("{lp}self_attn.k_proj.weight"), vec![256, 2048]),
+            (format!("{lp}self_attn.v_proj.weight"), vec![256, 2048]),
+            (format!("{lp}self_attn.o_proj.weight"), vec![2048, 2048]),
+            (format!("{lp}mlp.gate_proj.weight"), vec![6144, 2048]),
+            (format!("{lp}mlp.up_proj.weight"), vec![6144, 2048]),
+            (format!("{lp}mlp.down_proj.weight"), vec![2048, 6144]),
+            (format!("{lp}attention_conv.kernel_projection.weight"), vec![512, 2048]),
+            (format!("{lp}mlp_conv.kernel_projection.weight"), vec![512, 2048]),
+            (format!("{lp}self_attn.q_norm.weight"), vec![128]),
+            (format!("{lp}self_attn.k_norm.weight"), vec![128]),
+            (format!("{lp}attention_conv.base_kernel"), vec![2, 2, 2048]),
+            (format!("{lp}mlp_conv.base_kernel"), vec![2, 2, 2048]),
+        ]);
+    }
+    let mut at = 0u64;
+    let rows: Vec<String> = tensors
+        .into_iter()
+        .filter(|(key, _)| omit != Some(key.as_str()))
+        .map(|(key, shape)| {
+            let from = at;
+            at += 2 * shape.iter().product::<u64>();
+            format!(r#""{key}":{{"dtype":"BF16","shape":{shape:?},"data_offsets":[{from},{at}]}}"#)
+        })
+        .collect();
+    let header = format!("{{{}}}", rows.join(","));
+    let mut file = fs::File::create(dir.join("model.safetensors")).unwrap();
+    file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(header.as_bytes()).unwrap();
+    file.set_len(8 + header.len() as u64 + at).unwrap();
     dir
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn write_qwen4_dflash2(s: &Scratch, name: &str) -> PathBuf {
+    write_qwen4_dflash2_with_omit(s, name, None)
 }
 
 /// A load that has its activation scales measured first starts exactly one calibration, from the named
@@ -836,24 +910,50 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
             assert!(diag.is_err(), "q4 diagnostic FP8 must fail closed");
             assert_eq!(children.started(), Vec::<String>::new(), "q4 diagnostic FP8");
 
-            // Invalid/nonexistent DFlash2 drafter directory (with default draft_k) must be refused
-            // before calibration on both 1-lane and 2-lane Qwen4 loads.
+            // Nonexistent directory, valid metadata with empty header, and valid metadata with a
+            // missing required tensor must all be refused before calibration on 1-lane and 2-lane loads.
+            let missing_tensor_dir = write_qwen4_dflash2_with_omit(
+                &s,
+                "q4-dflash2-missing-qproj",
+                Some("layers.0.self_attn.q_proj.weight"),
+            );
+            let empty_header_dir = s.checkpoint(
+                "q4-dflash2-empty-header",
+                "config.json",
+                &fs::read_to_string(missing_tensor_dir.join("config.json")).unwrap(),
+            );
+            fs::write(
+                empty_header_dir.join("model.safetensors"),
+                [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}'],
+            )
+            .unwrap();
             for lanes in [1u64, 2] {
-                let mut bad_draft = cfg.clone();
-                bad_draft.lanes = lanes;
-                bad_draft.spec = Some(SpecConfig {
-                    method: SpecMethod::DFlash2 { draft_model: s.0.join("missing-dflash2") },
-                    draft_k: vec![],
-                });
-                assert!(
-                    DirectLoad::with_h6(&h6).prepare(&bad_draft).is_err(),
-                    "q4 lanes={lanes} invalid drafter must fail prepare"
-                );
-                assert_eq!(
-                    children.started(),
-                    Vec::<String>::new(),
-                    "q4 lanes={lanes} invalid drafter must start no calibration"
-                );
+                for (label, bad_dir, needle) in [
+                    ("missing dir", s.0.join("missing-dflash2"), "config.json"),
+                    ("empty header", empty_header_dir.clone(), "drafter tensor"),
+                    (
+                        "missing required tensor",
+                        missing_tensor_dir.clone(),
+                        "layers.0.self_attn.q_proj.weight",
+                    ),
+                ] {
+                    let mut bad_draft = cfg.clone();
+                    bad_draft.lanes = lanes;
+                    bad_draft.spec = Some(SpecConfig {
+                        method: SpecMethod::DFlash2 { draft_model: bad_dir },
+                        draft_k: vec![],
+                    });
+                    let err = DirectLoad::with_h6(&h6)
+                        .prepare(&bad_draft)
+                        .err()
+                        .unwrap_or_else(|| panic!("q4 lanes={lanes} {label} must fail prepare"));
+                    assert!(err.contains(needle), "q4 lanes={lanes} {label}: {err}");
+                    assert_eq!(
+                        children.started(),
+                        Vec::<String>::new(),
+                        "q4 lanes={lanes} {label} must start no calibration"
+                    );
+                }
             }
         }
         let e = DirectLoad::with_h6(&h6).open(&cfg).err().expect("the named program measures nothing");
@@ -863,7 +963,86 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
         assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains(calibrates), "{started:?}");
         assert!(started[0].contains(dir.to_str().unwrap()), "{started:?}");
         fs::remove_file(&children.log).unwrap();
+        let _ = fs::remove_file(&children.env_log);
     }
+}
+
+/// Parent drafter environment variables (e.g. `GAUDIUM_DRAFT_FP8=0` with a BF16 Qwen4 DFlash2
+/// drafter) must be stripped from the spawned `--fp8-calibrate` child so the target-only
+/// calibration child does not reject itself with `a drafter precision needs a drafter`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn first_load_calibration_child_does_not_inherit_parent_drafter_env() {
+    use gaudium::engine::fp8_graph::WeightPrecision;
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[
+        ("GAUDIUM_FP8_ACT", None),
+        ("GAUDIUM_CARDS", None),
+        ("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None),
+        ("GAUDIUM_DRAFT_FP8", Some("0")),
+        ("GAUDIUM_DRAFT_HEAD_FP8", Some("bf16")),
+    ]);
+    let children = Children::named();
+    let s = Scratch::new("calib-env");
+    let h6 = s.h6();
+    let q4 = s.checkpoint("q4", "config.json", QWEN4_CONFIG);
+    write_tiny_tokenizer(&q4);
+    let q4_draft = write_qwen4_dflash2(&s, "q4-dflash2");
+
+    for lanes in [1u64, 2] {
+        let mut cfg = EngineConfig::new(q4.clone(), s.0.join("missing-kernels"));
+        assert_eq!(cfg.step.draft_fp8, Some(false));
+        assert_eq!(cfg.step.draft_head_fp8, Some(false));
+        cfg.lanes = lanes;
+        cfg.precision = WeightPrecision::Fp8All;
+        cfg.spec = Some(SpecConfig {
+            method: SpecMethod::DFlash2 { draft_model: q4_draft.clone() },
+            draft_k: vec![],
+        });
+        let e = DirectLoad::with_h6(&h6)
+            .open(&cfg)
+            .err()
+            .expect("recording child does not produce a scale table");
+        assert!(e.contains("calibration") && e.contains("did not finish"), "lanes={lanes}: {e}");
+        let started = children.started();
+        assert_eq!(started.len(), 1, "lanes={lanes}: {started:?}");
+        assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q4-direct"), "{started:?}");
+        let envs = children.started_env();
+        assert_eq!(
+            envs,
+            vec!["GAUDIUM_DRAFT_FP8=|GAUDIUM_DRAFT_HEAD_FP8=|GAUDIUM_DRAFT_FP8_ACT=|GAUDIUM_DRAFT_VOCAB=|GAUDIUM_DRAFT_RING=|GAUDIUM_MTP_GATE="],
+            "lanes={lanes}: calibration child inherited parent drafter env: {envs:?}"
+        );
+        fs::remove_file(&children.log).unwrap();
+        fs::remove_file(&children.env_log).unwrap();
+    }
+
+    // Even direct CLI `--fp8-calibrate` with ambient `GAUDIUM_DRAFT_FP8=0` must not fail with
+    // `a drafter precision needs a drafter`.
+    let out_path = s.0.join("out-act.txt");
+    let cli_err = cli_stderr(
+        &q4,
+        &[
+            "--fp8-calibrate",
+            "--q4-direct",
+            h6.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+        ],
+        &[
+            ("HABANA_VISIBLE_DEVICES", ""),
+            ("GAUDIUM_DRAFT_FP8", "0"),
+            ("GAUDIUM_DRAFT_HEAD_FP8", "bf16"),
+            ("GAUDIUM_DRAFT_FP8_ACT", "/tmp/unused-draft-act.txt"),
+            ("GAUDIUM_DRAFT_VOCAB", "8192"),
+            ("GAUDIUM_DRAFT_RING", "1"),
+            ("GAUDIUM_MTP_GATE", "1"),
+        ],
+    );
+    assert!(
+        !cli_err.contains("a drafter precision needs a drafter"),
+        "direct --fp8-calibrate failed on ambient drafter env: {cli_err}"
+    );
 }
 
 /// Minimal valid ByteLevel BPE `tokenizer.json` for CLI `--generate` tests.
@@ -964,12 +1143,13 @@ fn explicit_drafter_settings_are_not_silently_dropped() {
     let nc = s.checkpoint("nc", "params.json", NEMOCHONK_PARAMS);
     write_nemochonk_index(&nc, NEMOCHONK_PARAMS);
     write_tiny_tokenizer(&nc);
+    let cards = "01:00.0,02:00.0,03:00.0,04:00.0";
     let cli_mtp = cli_stderr(
         &nc,
         &[
             "--generate",
             "--cards",
-            "01:00.0,02:00.0,03:00.0,04:00.0",
+            cards,
             "--spec",
             "mtp",
             "--draft-model",
@@ -982,4 +1162,47 @@ fn explicit_drafter_settings_are_not_silently_dropped() {
         &[],
     );
     assert!(cli_mtp.contains("--spec mtp") && cli_mtp.contains("--draft-model"), "{cli_mtp}");
+
+    // NemoChonk CLI and Rust preflight both refuse explicit MTP drafter precision/calibration flags
+    // with flag-specific errors instead of silently dropping them.
+    let act_path = s.0.join("nc-draft-act.txt");
+    let cal_path = s.0.join("nc-draft-cal.txt");
+    for (flag, extra_args) in [
+        ("--draft-fp8", vec!["--draft-fp8", "on"]),
+        ("--draft-head", vec!["--draft-head", "fp8"]),
+        ("--draft-fp8-act", vec!["--draft-fp8-act", act_path.to_str().unwrap()]),
+        ("--draft-fp8-calibrate", vec!["--draft-fp8-calibrate", cal_path.to_str().unwrap()]),
+    ] {
+        let mut args = vec![
+            "--generate",
+            "--cards",
+            cards,
+            "--spec",
+            "mtp",
+            "--prompt-ids",
+            "0,1",
+            "--h6",
+            h6.to_str().unwrap(),
+        ];
+        args.extend(extra_args);
+        let err = cli_stderr(&nc, &args, &[]);
+        assert!(err.contains(flag), "CLI NemoChonk {flag}: {err}");
+    }
+    let mut nc_base = EngineConfig::new(nc.clone(), s.0.join("missing-kernels"));
+    nc_base.cards = Some(cards.into());
+    nc_base.spec = Some(SpecConfig {
+        method: SpecMethod::Mtp { reference: Vec::new(), tree: None, draft_vocab: 0 },
+        draft_k: vec![],
+    });
+    for (flag, mutate) in [
+        ("--draft-fp8", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
+        ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(true))),
+        ("--draft-fp8-act", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(act_path.clone()))),
+        ("--draft-fp8-calibrate", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(cal_path.clone()))),
+    ] {
+        let mut bad = nc_base.clone();
+        mutate(&mut bad);
+        let err = DirectLoad::with_h6(&h6).preflight(&bad).unwrap_err();
+        assert!(err.contains(flag), "Rust NemoChonk {flag}: {err}");
+    }
 }

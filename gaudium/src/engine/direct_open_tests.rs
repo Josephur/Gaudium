@@ -1299,9 +1299,10 @@ fn the_plan_of_qwen4_lanes_is_the_plan_of_their_worker() {
     assert!(told[2] < told[0], "FP8 values take less: {told:?}");
 }
 
-/// Valid synthetic Qwen4 DFlash2 drafter directory (`config.json` + empty `model.safetensors`).
+/// Valid synthetic Qwen4 DFlash2 drafter directory (`config.json` + sparse `model.safetensors`
+/// headers derived from the production `DraftPlan` schema), optionally omitting one tensor `skip`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn qwen4_dflash2_dir(root: &TempDir, name: &str) -> PathBuf {
+fn qwen4_dflash2_dir_with_skip(root: &TempDir, name: &str, skip: Option<&str>) -> PathBuf {
     let dir = root.path().join(name);
     fs::create_dir_all(&dir).unwrap();
     fs::write(
@@ -1309,8 +1310,13 @@ fn qwen4_dflash2_dir(root: &TempDir, name: &str) -> PathBuf {
         r#"{"architectures": ["DFlash2DraftModel"], "is_causal": true, "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 5, "intermediate_size": 6144, "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 128, "rms_norm_eps": 1e-06, "rope_theta": 10000000, "sliding_window": 2048, "use_sliding_window": true, "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248077, "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [19, 23, 27, 31, 35]}}"#,
     )
     .unwrap();
-    fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
+    crate::engine::qwen4::direct::draft_headers(&dir, skip);
     dir
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn qwen4_dflash2_dir(root: &TempDir, name: &str) -> PathBuf {
+    qwen4_dflash2_dir_with_skip(root, name, None)
 }
 
 /// What a plan tells of a NemoChonk load is the placement its launch makes: in the formats it was
@@ -1580,22 +1586,45 @@ fn qwen4_explicit_drafter_settings_and_missing_drafter_are_refused() {
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("config.json"), qwen4_moe_json()).unwrap();
     let valid_drafter = qwen4_dflash2_dir(&root, "q4-dflash2");
+    let missing_tensor_drafter =
+        qwen4_dflash2_dir_with_skip(&root, "q4-dflash2-missing-tensor", Some("layers.0.self_attn.q_proj.weight"));
+    let empty_header_drafter = root.path().join("q4-dflash2-empty-header");
+    fs::create_dir_all(&empty_header_drafter).unwrap();
+    fs::copy(valid_drafter.join("config.json"), empty_header_drafter.join("config.json")).unwrap();
+    fs::write(
+        empty_header_drafter.join("model.safetensors"),
+        [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}'],
+    )
+    .unwrap();
     let missing_drafter = root.path().join("no-such-drafter");
     let load = DirectLoad::with_h6(&h6);
 
     for lanes in [1u64, 2] {
-        // Missing drafter directory on Fp8All without scales fails preflight/prepare before any scale dir is created.
-        let mut missing = EngineConfig::new(dir.clone(), root.path().join("kernels"));
-        missing.lanes = lanes;
-        missing.precision = WeightPrecision::Fp8All;
-        missing.spec = Some(SpecConfig {
-            method: SpecMethod::DFlash2 { draft_model: missing_drafter.clone() },
-            draft_k: vec![],
-        });
-        let table = crate::engine::fp8_pack::act_path_of(&missing);
-        assert!(load.preflight(&missing).is_err(), "lanes={lanes} missing drafter");
-        assert!(load.prepare(&missing).is_err(), "lanes={lanes} prepare missing drafter");
-        assert!(!table.parent().unwrap().exists(), "lanes={lanes}: calibration must not start");
+        // Missing directory, empty safetensors header, and missing required tensor all fail
+        // preflight/prepare before any scale dir is created.
+        for (label, bad_dir, needle) in [
+            ("missing dir", &missing_drafter, "config.json"),
+            ("empty header", &empty_header_drafter, "drafter tensor"),
+            (
+                "missing required tensor",
+                &missing_tensor_drafter,
+                "layers.0.self_attn.q_proj.weight",
+            ),
+        ] {
+            let mut missing = EngineConfig::new(dir.clone(), root.path().join("kernels"));
+            missing.lanes = lanes;
+            missing.precision = WeightPrecision::Fp8All;
+            missing.spec = Some(SpecConfig {
+                method: SpecMethod::DFlash2 { draft_model: bad_dir.clone() },
+                draft_k: vec![],
+            });
+            let table = crate::engine::fp8_pack::act_path_of(&missing);
+            let e1 = load.preflight(&missing).unwrap_err();
+            assert!(e1.contains(needle), "lanes={lanes} {label} preflight: {e1}");
+            let e2 = load.prepare(&missing).err().unwrap();
+            assert!(e2.contains(needle), "lanes={lanes} {label} prepare: {e2}");
+            assert!(!table.parent().unwrap().exists(), "lanes={lanes} {label}: calibration must not start");
+        }
 
         // Valid drafter with explicit BF16 (`draft_fp8 = Some(false)`) is accepted.
         let mut base = EngineConfig::new(dir.clone(), root.path().join("kernels"));
@@ -1633,5 +1662,33 @@ fn qwen4_explicit_drafter_settings_and_missing_drafter_are_refused() {
         no_drafter.step.draft_fp8 = Some(false);
         let err = load.preflight(&no_drafter).unwrap_err();
         assert!(err.contains("needs a drafter"), "lanes={lanes}: {err}");
+    }
+
+    // NemoChonk refuses every explicit CLI/Rust drafter precision or calibration flag with a
+    // flag-specific preflight error instead of silently dropping them.
+    let nc_dir = root.path().join("nc");
+    nemochonk_checkpoint(&nc_dir, nemochonk_params_json());
+    let mtp = Some(SpecConfig {
+        method: SpecMethod::Mtp { reference: Vec::new(), tree: None, draft_vocab: 0 },
+        draft_k: vec![],
+    });
+    for spec in [None, mtp] {
+        let mut base = EngineConfig::new(nc_dir.clone(), root.path().join("kernels"));
+        base.cards = Some("01:00.0".into());
+        base.spec = spec;
+        for (flag, mutate) in [
+            ("--draft-fp8", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
+            ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(true))),
+            ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(false))),
+            ("--draft-fp8-act", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(root.path().join("draft_act.txt")))),
+            ("--draft-fp8-calibrate", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(root.path().join("draft_cal.txt")))),
+        ] {
+            let mut bad = base.clone();
+            mutate(&mut bad);
+            let err = load.preflight(&bad).unwrap_err();
+            assert!(err.contains(flag), "nc {flag}: {err}");
+            let lf_err = crate::engine::load_formats::loaded(&bad).unwrap_err();
+            assert!(lf_err.contains(flag), "nc loaded {flag}: {lf_err}");
+        }
     }
 }

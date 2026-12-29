@@ -659,8 +659,19 @@ pub fn admitted_formats(cfg: &Qwen3Config, spec: &NemoChonkSpec) -> Result<(Stag
     if cfg.fp8_calibrate || cfg.fp8_act.is_some() || cfg.fp8_cache.is_some() || cfg.kv_calibrate || cfg.kv_scales.is_some() {
         return Err("NemoChonk Direct does not consume external FP8 calibration, scales or caches".into());
     }
+    // TODO(rusty-bends-overhaul): no explicit drafter precision or calibration flag is silently
+    // dropped on NemoChonk Direct.
     if cfg.step.draft_fp8.is_some() {
         return Err("NemoChonk Direct takes no --draft-fp8; GAUDIUM_NEMO_DRAFTER_LAYERS chooses the drafter's format".into());
+    }
+    if cfg.step.draft_head_fp8.is_some() {
+        return Err("NemoChonk Direct takes no --draft-head; GAUDIUM_DRAFT_SHORTLIST_FULL_FP8 chooses the drafter head's format".into());
+    }
+    if cfg.step.draft_fp8_act.is_some() {
+        return Err("NemoChonk Direct takes no --draft-fp8-act; it does not consume external drafter activation scale tables".into());
+    }
+    if cfg.step.draft_fp8_calibrate.is_some() {
+        return Err("NemoChonk Direct takes no --draft-fp8-calibrate; it does not calibrate external drafter activation scales".into());
     }
     formats_for_cards(spec, cfg.precision, cfg.cards.as_deref(), cfg.lanes)
 }
