@@ -1,7 +1,9 @@
 //! The activation scales of a model that starts with FP8 weights and has no table yet: measured once by the
 //! shared calibration (`gaudium --fp8-calibrate`) over texts of our own, and kept beside the checkpoint. A
 //! published FP8 file brings no such scales, so whoever has only that file gets a table made from it.
+use super::direct_target::DirectTarget;
 use super::{direct_left::tell, fp8_graph::WeightPrecision, fp8_pack, EngineConfig, ModelSpec};
+#[cfg(test)]
 use crate::model_spec::ModelFamily;
 use crate::own_files::{clear_left_if, OwnFolder, LOCK};
 use gaudium_base::process::{Command, Stdio};
@@ -33,16 +35,8 @@ pub fn texts() -> Vec<(String, String)> {
 fn missing(cfg: &EngineConfig, spec: &ModelSpec) -> Option<PathBuf> {
     let dense = matches!(cfg.precision.of_checkpoint(spec), WeightPrecision::Fp8 | WeightPrecision::Fp8All);
     let path = fp8_pack::act_path_of(cfg);
-    (dense && spec.family != ModelFamily::Inkling2 && !cfg.fp8_calibrate && fp8_pack::configured_act(cfg).is_none() && !path.exists()).then_some(path)
-}
-
-fn route(family: ModelFamily) -> &'static str {
-    match family {
-        ModelFamily::MuseGlimmer => "--mg-direct",
-        ModelFamily::Gemma4 => "--g4-direct",
-        ModelFamily::Qwen4Moe => "--q4-direct",
-        _ => "--q3-direct",
-    }
+    let collector = DirectTarget::for_model(spec.family).is_ok_and(DirectTarget::measures_scales);
+    (dense && collector && !cfg.fp8_calibrate && fp8_pack::configured_act(cfg).is_none() && !path.exists()).then_some(path)
 }
 
 /// Whether [`ensure`] has a table to make for this load first.
@@ -113,7 +107,7 @@ fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce()
     // (a model that cannot be read is refused by the checks of the start, in their order and words)
     let Ok(spec) = super::model_spec(&cfg.model_dir) else { return Ok(()) };
     let Some(table) = missing(cfg, &spec) else { return Ok(()) };
-    let (flag, model) = (route(spec.family), cfg.model_dir.display());
+    let (flag, model) = (DirectTarget::for_model(spec.family)?.flag, cfg.model_dir.display());
     let by_hand = format!("gaudium --fp8-calibrate --model {model} --kernels {} {flag} <H6>", cfg.kernels_dir.display());
     if shared {
         return Err(format!("FP8 weights need a table of activation scales, {}, and this server gets its card from a queue: make the table once with `{by_hand}`", table.display()));
@@ -642,6 +636,7 @@ mod tests {
             cfg.precision = precision;
             assert_eq!(needs(&cfg, Qwen4Moe, true), needed, "{precision:?}");
             assert!(!needs(&cfg, Inkling2, false));
+            assert!(!needs(&cfg, NemoChonk, false));
         }
         cfg.precision = Fp8;
         cfg.fp8_calibrate = true;

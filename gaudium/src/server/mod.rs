@@ -53,7 +53,7 @@ use crate::core::lifecycle::{can_switch_resident_model, is_backend_card_released
 use crate::core::tool_calls::{finish_reason_name, generation_end, stop_reason_name, GenEnd};
 use crate::core::vision::{drafter_runs_with_vision, planned_image_tokens, MediaLimits};
 use crate::engine::qwen3::{Qwen3Config, Qwen3GenParams, KV_CHUNK};
-use crate::engine::{load_engine, GenEngine, LaneDone, LaneJob, LaneOut};
+use crate::engine::{GenEngine, LaneDone, LaneJob, LaneOut};
 use crate::json::{self, JsonValue};
 use crate::model_spec::{ModelFamily, ModelSpec, SamplerDefaults};
 use crate::model_text::ModelText;
@@ -110,7 +110,11 @@ mod context;
 mod setup;
 mod formats;
 mod registry;
-pub use direct::{run_alias_server, run_direct_server, run_dspine_server, run_routed_server, run_step_server, DirectAliases};
+pub use direct::{
+    complete_direct_selection, run_alias_server, run_direct_server, run_dspine_server, run_managed_server_with_defaults,
+    run_routed_server, run_routed_server_with_defaults, DirectAliases, DirectDefaults,
+};
+pub use registry::managed as registry_managed;
 mod media_lease;
 pub use recipe_prepare::RecipePreparation;
 use recipe_prepare::{

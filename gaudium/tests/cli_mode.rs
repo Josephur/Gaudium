@@ -10,6 +10,7 @@ fn command(args: &[&str]) -> Command {
         .args(args)
         .env_remove("GAUDIUM_MODEL")
         .env_remove("GAUDIUM_KERNELS")
+        .env_remove("GAUDIUM_H6")
         .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT");
     command
 }
@@ -373,19 +374,21 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
     // well-formed settings are read as before
     assert_refused(&["--generate", "--sampling", "0.7:40:0.9:0.05:7:1:0", "--invalid-test-argument"], "unknown argument");
     assert_refused(&["--serve", "--stop-limit", "320", "--stop-limit", "5", "--invalid-test-argument"], "unknown --serve flag");
-    // and a whole line of DFusion's options that is in order passes: the global option takes
-    // effect, and the run ends at what it lacks next
+    // and a whole line of DFusion's options that is in order passes: a server takes the global
+    // option and ends at what it lacks next, a generation refuses that option and ends there without it
     let whole = ["--dfusion-file", "absent", "--dfusion-max-rank", "64", "--dfusion-rank", "48", "--dfusion-sensor", "mW:absent", "--dfusion-power", "30W"];
-    for (mode, rest, by) in [
-        ("--generate", &["--prompt-file", "absent"][..], "GENERATE FAIL: read --prompt-file absent"),
-        ("--serve", &[], "missing --kernels"),
+    let front = ["--check-placement", path];
+    for (front, mode, rest, by) in [
+        (&front[..], "--serve", &[][..], "missing --kernels"),
+        (&front, "--generate", &["--prompt-file", "absent"], "FAIL: Direct requires --generate first"),
+        (&[], "--generate", &["--prompt-file", "absent"], "GENERATE FAIL: read --prompt-file absent"),
     ] {
-        let args = [&["--check-placement", path, mode][..], &whole[..], rest].concat();
+        let args = [front, &[mode], &whole[..], rest].concat();
         let result = output(&args);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success() && stderr.contains(by), "{args:?}: {:?} {stderr}", result.status);
-        assert!(!stderr.contains("DFusion") && dir.is_dir(), "{args:?}: {stderr}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!stderr.contains("DFusion") && dir.is_dir() == (mode == "--serve"), "{args:?}: {stderr}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -402,25 +405,31 @@ fn the_direct_guard_reads_options_and_never_their_values() {
         &["--check-placement", path, "--generate", "--q3-direct", "absent", "--system", "--q3-direct-model"],
         &["--check-placement", path, "--embed", "--q3-direct", "absent", "--prompt", "hello"],
         &["--check-placement", path, "--model", "absent", "--embed", "--q3-direct", "absent"],
+        // (every embedding and calibration is Direct, with a selector or without one)
+        &["--check-placement", path, "--embed", "--prompt", "--q3-direct"],
+        &["--prompt-store", path, "--embed", "--prompt", "hello"],
+        // every family is checked, and only some engines take steering
+        &["--check-placement", path, "--generate", "--nemochonk-direct", "absent"],
+        &["--check-placement", path, "--serve", "--ik2-direct", "absent"],
+        &["--prompt-store", path, "--steer", "absent", "--generate", "--q4-direct", "absent"],
+        &["--prompt-store", path, "--steer", "absent", "--serve", "--ik2-direct", "absent"],
+        // no Direct load takes firmware of the graph runtime, whichever way its owner is found
+        &["--mme-firmware", "absent", "--check-placement", path, "--generate", "--h6", "absent"],
+        &["--mme-firmware", "absent", "--check-placement", path, "--ghost-drafts", "--serve"],
     ] {
         let result = output(args);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert_eq!(result.status.code(), Some(2), "{args:?}: {stderr}");
-        assert!(stderr.contains("FAIL: Direct-SCAL requires"), "{args:?}: {stderr}");
+        assert!(stderr.starts_with("FAIL: Direct ") && stderr.contains("without global runtime options"), "{args:?}: {stderr}");
         assert!(!dir.exists(), "{args:?} created {path}");
     }
-    // and the value of an option names no Direct engine: the global option takes effect
-    for args in [
-        &["--check-placement", path, "--embed", "--prompt", "--q3-direct"][..],
-        &["--check-placement", path, "--generate", "--system", "--q4-direct", "--prompt-file", "absent"],
-    ] {
-        let result = output(args);
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert_eq!(result.status.code(), Some(1), "{args:?}: {stderr}");
-        assert!(!stderr.contains("Direct-SCAL"), "{args:?}: {stderr}");
-        assert!(dir.is_dir(), "{args:?}: the global option did not take effect");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
+    // and the value of an option names no Direct engine: the global option of an offline build takes effect
+    let args = ["--check-placement", path, "--generate", "--build-cache", "--system", "--q4-direct", "--prompt-file", "absent"];
+    let result = output(&args);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.code() == Some(1) && stderr.contains("read --prompt-file"), "{stderr}");
+    assert!(dir.is_dir(), "the global option did not take effect");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -437,7 +446,7 @@ fn standalone_direct_accepts_load_threads_and_refuses_other_global_options() {
 
     let control = output(&generate);
     assert_eq!(control.status.code(), Some(1), "{control:?}");
-    assert!(String::from_utf8_lossy(&control.stderr).contains("tokenizer"), "{control:?}");
+    assert!(String::from_utf8_lossy(&control.stderr).contains("no config.json"), "{control:?}");
 
     let mut args = vec!["--load-threads", "4"];
     args.extend(generate);
@@ -449,7 +458,7 @@ fn standalone_direct_accepts_load_threads_and_refuses_other_global_options() {
     let refused = output(&args);
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert_eq!(refused.status.code(), Some(2), "{stderr}");
-    assert!(stderr.contains("FAIL: Direct-SCAL requires"), "{stderr}");
+    assert!(stderr.contains("FAIL: Direct requires") && stderr.contains("--load-threads"), "{stderr}");
     assert!(!placement.exists());
 
     std::fs::remove_dir(&dir).unwrap();

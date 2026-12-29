@@ -121,6 +121,15 @@ pub(super) fn print_usage() {
          \x20                       projections across two image lanes (default off).\n\
          \x20                       GAUDIUM_IMAGE_PAIR_MLP=1 pairs compatible transformer\n\
          \x20                       MLPs on multiple lanes (default off). See docs/qwen-image.md.\n\
+         \x20 Direct execution (Linux x86-64)\n\
+         \x20   Generation, serving, embeddings and FP8 calibration select the Direct owner\n\
+         \x20   from checkpoint metadata. Name the kernel objects with --kernels DIR or\n\
+         \x20   GAUDIUM_KERNELS. Pass --h6 FILE or set GAUDIUM_H6 for the coefficient file.\n\
+         \x20   A family selector such as --g4-direct FILE remains a compatible override.\n\
+         \x20   The server assigns each text alias separately. An explicit family must match.\n\
+         \x20   Use checkpoint directories for inference. GGUF remains available to inspect\n\
+         \x20   and tokenize. Direct GGUF loading and Qwen checkpoint MTP are pending.\n\
+         \n\
          \x20 gaudium --generate [options]              Run live Gaudi 2 LLM generation\n\
          \x20 gaudium --build-cache [generate options]  Compile every recipe of that configuration into\n\
          \x20                                           the recipe cache and print its exact HBM plan,\n\
@@ -137,8 +146,7 @@ pub(super) fn print_usage() {
          \x20                       Qwen4 takes them all, Direct Gemma 4 h, core and h2 (core in\n\
          \x20                       its global layers together), dense Direct Qwen3 h2. A load\n\
          \x20                       refuses a table with a kind it cannot keep\n\
-         \x20 gaudium --kv-calibrate [options]          Measure the K/V maxima a model's FP8 K/V scale tables\n\
-         \x20                                           are made from (BF16 caches, read back per prompt)\n\
+         \x20 gaudium --kv-calibrate                    Pending on Direct. No scale table is written.\n\
          \x20 gaudium --vision-suite <suite.json> [options] [-- <generate options>]\n\
          \x20                                           Vision regression suite: every model and\n\
          \x20                                           speculative method of the suite file with its\n\

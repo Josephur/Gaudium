@@ -31,7 +31,7 @@ fn root() -> Option<PathBuf> {
 }
 
 /// Whether the model screen of this server can change how its models are loaded.
-pub(super) fn managed() -> bool {
+pub fn managed() -> bool {
     root().is_some()
 }
 
@@ -133,7 +133,11 @@ fn location(base: &Path, raw: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
-fn add(cfg: &mut ServerConfig, base: &Path, v: &JsonValue) -> Result<String, String> {
+/// Adds the model that `v` names. `selection` binds it to its Direct owner; whether that owner takes the load
+/// is asked once every entry is read ([`context::check`]).
+fn add(
+    cfg: &mut ServerConfig, base: &Path, v: &JsonValue, selection: Option<&mut direct::Selection>,
+) -> Result<String, String> {
     let id = label(field(v, "id"))?;
     if cfg.models.iter().any(|m| m.id.eq_ignore_ascii_case(id)) {
         return Err("That model name is already registered.".into());
@@ -203,7 +207,9 @@ fn add(cfg: &mut ServerConfig, base: &Path, v: &JsonValue) -> Result<String, Str
     if !super::embed_settings_of(cfg, id, &spec).is_ok_and(|(emb, _, _)| emb) {
         super::ctx_budget::CtxBudget::of(cfg, id).per_slot()?;
     }
-    if cfg.mock_engine.is_none() {
+    if let Some(selection) = selection {
+        selection.bind_added(cfg, id, &dir)?;
+    } else if cfg.mock_engine.is_none() {
         let (engine, _) = engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir));
         let cap = super::context::capacity(cfg)?;
         if let Some(crate::engine::LaunchCheck::Refused(reason)) =
@@ -259,9 +265,14 @@ fn rename(base: &Path, from: &str, to: &str) -> std::io::Result<()> {
 }
 
 pub(super) fn restore(cfg: &mut ServerConfig) -> Result<(), String> {
+    restore_with(cfg, None)
+}
+
+/// [`restore`] of a server whose text models run on the Direct owners of `selection`.
+pub(super) fn restore_with(cfg: &mut ServerConfig, selection: Option<&mut direct::Selection>) -> Result<(), String> {
     let Some(base) = root() else { return Ok(()) };
     super::first_load::restore(&base);
-    TRIAL.store(restore_from(cfg, &base)?, Ordering::Release);
+    TRIAL.store(restore_from_with(cfg, &base, selection)?, Ordering::Release);
     // (changes are judged against this for as long as the server runs)
     let mut base = cfg.clone();
     fusion::keep(&mut base);
@@ -273,7 +284,17 @@ pub(super) fn restore(cfg: &mut ServerConfig) -> Result<(), String> {
 /// Applies the registry to `cfg`; `true` when it is a trial that [`commit`] must confirm.
 // TODO(rusty-bends-overhaul): `pending` is tried once (it becomes `trial` before it is read),
 // and only a new entry can fail a start: an accepted one that no longer loads is skipped.
+#[cfg(test)]
 pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, String> {
+    restore_from_with(cfg, base, None)
+}
+
+/// [`restore_from`] that also binds every added text model to its Direct owner in `selection`.
+// TODO(rusty-bends-overhaul): behind it every added text model has one Direct owner that takes its load, and an
+// accepted one that no owner takes has left nothing in `cfg` or `selection`.
+pub(super) fn restore_from_with(
+    cfg: &mut ServerConfig, base: &Path, selection: Option<&mut direct::Selection>,
+) -> Result<bool, String> {
     let accepted = active(base)?;
     let trial = base.join("pending").exists();
     let lines = if trial {
@@ -282,18 +303,46 @@ pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, 
     } else {
         accepted.clone()
     };
+    let old = |line: &str| !trial || accepted.lines().any(|l| l == line);
+    let mut left_out = Vec::new();
+    loop {
+        let (mut next, mut bound) = (cfg.clone(), selection.as_deref().cloned());
+        // (without a model that no owner takes, the others are read as if it had never been there)
+        if let Some(line) = read_lines(&mut next, base, &lines, &old, &left_out, bound.as_mut())? {
+            left_out.push(line);
+            continue;
+        }
+        *cfg = next;
+        if let (Some(selection), Some(bound)) = (selection, bound) {
+            *selection = bound;
+        }
+        return Ok(trial);
+    }
+}
+
+/// Applies `lines` without those `left_out`. `Some`: the accepted line of a model that no Direct owner takes.
+fn read_lines(
+    cfg: &mut ServerConfig, base: &Path, lines: &str, old: &dyn Fn(&str) -> bool, left_out: &[String],
+    mut selection: Option<&mut direct::Selection>,
+) -> Result<Option<String>, String> {
     // (the context and the formats of a model are checked together, with the drafter it ends up with)
     let (loads, entries): (Vec<_>, Vec<_>) = lines.lines().partition(|l| load_entry(l).is_some());
-    let old = |line: &str| !trial || accepted.lines().any(|l| l == line);
-    for line in entries {
+    let mut added = Vec::new();
+    for line in entries.into_iter().filter(|l| !left_out.iter().any(|o| o == l)) {
         // a refused entry may have changed the configuration before it was refused
-        let mut next = cfg.clone();
-        match apply(&mut next, base, line) {
+        let (mut next, mut bound) = (cfg.clone(), selection.as_deref().cloned());
+        match apply(&mut next, base, line, bound.as_mut()) {
             Ok(()) => {
                 if let Some(o) = next.dfusion.as_mut().filter(|_| line.starts_with(HEAD) && old(line)) {
                     o.origin = Origin::Kept;
                 }
+                if let Some(m) = next.models.get(cfg.models.len()) {
+                    added.push((m.id.clone(), line));
+                }
                 *cfg = next;
+                if let (Some(selection), Some(bound)) = (selection.as_deref_mut(), bound) {
+                    *selection = bound;
+                }
             }
             Err(e) if old(line) => {
                 eprintln!("[server] WARNING: skipped a model registry entry: {e} ({line})");
@@ -301,6 +350,7 @@ pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, 
             Err(e) => return Err(format!("model registry: {e}")),
         }
     }
+    let _owners = selection.as_deref().map(direct::scope_selection);
     // (of each kind the last line counts, with whether it is new)
     type Kept<T> = Option<(T, bool)>;
     let mut models = Vec::<(String, Kept<u64>, Kept<JsonValue>)>::new();
@@ -346,7 +396,18 @@ pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, 
             formats::lost(cfg, &id, e);
         }
     }
-    Ok(trial)
+    // (with the context and the formats it ends up with)
+    for (id, line) in added.into_iter().filter(|_| selection.is_some()) {
+        match context::check(cfg, &id) {
+            Ok(_) => {}
+            Err(e) if old(line) => {
+                eprintln!("[server] WARNING: skipped a model registry entry: {e} ({line})");
+                return Ok(Some(line.to_string()));
+            }
+            Err(e) => return Err(format!("model registry: {e}")),
+        }
+    }
+    Ok(None)
 }
 
 /// `cfg` with the context and the formats that the registry keeps for model `id`, after the checks of a start.
@@ -382,10 +443,12 @@ fn load_entry(line: &str) -> Option<(String, Load)> {
     Some((field(&v, "id").to_string(), load))
 }
 
-fn apply(cfg: &mut ServerConfig, base: &Path, line: &str) -> Result<(), String> {
+fn apply(
+    cfg: &mut ServerConfig, base: &Path, line: &str, selection: Option<&mut direct::Selection>,
+) -> Result<(), String> {
     let v = json::parse_json(line).map_err(|_| "Invalid server registry")?;
     if v.get("head").is_none() {
-        return add(cfg, base, &v).map(|_| ());
+        return add(cfg, base, &v, selection).map(|_| ());
     }
     let id = label(field(&v, "id"))?;
     let id = cfg
@@ -649,7 +712,17 @@ pub(super) fn handle(
             if lines.lines().count() >= 64 {
                 return Err("Registry is full.".into());
             }
-            add(&mut state.cfg.clone(), &base, v)?
+            // (judged as the next start judges it)
+            let (mut next, mut owners) = (served.clone(), direct::selection_snapshot());
+            let record = add(&mut next, &base, v, owners.as_mut())?;
+            if let Some(owners) = &owners {
+                let _owners = direct::scope_selection(owners);
+                let checked = context::check(&next, id);
+                // (this server goes on with the models it has when the new one is refused)
+                crate::nic::options::set_several_models(serves_several_models(served));
+                checked?;
+            }
+            record
         } else if matches!(action, "set_context" | "set_formats") {
             String::new()
         } else {
@@ -687,7 +760,7 @@ pub(super) fn handle(
             let id = &state.models[state.model_named(id).ok_or("Unknown model")?].id;
             let mut next = served.clone();
             if !record.is_empty() {
-                apply(&mut next, &base, &record)?;
+                apply(&mut next, &base, &record, None)?;
             }
             let mut kept = Vec::new();
             if sized {

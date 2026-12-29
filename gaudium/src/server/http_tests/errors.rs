@@ -187,8 +187,9 @@ mod cases {
     #[test]
     fn a_request_beside_a_failed_one_waits_for_the_next_load() {
         for teardown in [None, Some("injected synDeviceRelease failure".to_string())] {
-            // (its model has no files, so the load itself is what the second request is told of)
-            let (h, told) = (Arc::new(lane_harness(2)), teardown.clone().unwrap_or("no config.json".into()));
+            // This injected engine has no prepared Direct route. A successful
+            // drain must reach a fresh load attempt instead of reusing it.
+            let (h, told) = (Arc::new(lane_harness(2)), teardown.clone().unwrap_or("no Direct owner was prepared for alias 'tags'".into()));
             let (closes, closing) = std::sync::mpsc::channel();
             let (go, gate) = std::sync::mpsc::channel();
             {
@@ -513,7 +514,7 @@ mod cases {
         }
         let mut h = if fault { faulty((kind == "exits").then_some(&dir)) } else { harness() };
         // (as every Direct server, whose failed close is an error of the server)
-        Arc::get_mut(&mut h.state).unwrap().comparison = Some(direct::Comparison::WaveSteps);
+        Arc::get_mut(&mut h.state).unwrap().comparison = Some(direct::Comparison::Aliases(Default::default()));
         let worker = std::process::Command::new("bash")
             .args(["-c", &format!("{}; while [ ! -e '{until}' ]; do sleep 0.05; done; :", if fault { "printf gaudium-fault > /proc/$$/comm" } else { ":" })])
             // (its own output: the test takes the end of the server's for the end of the server)

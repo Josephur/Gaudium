@@ -7,15 +7,15 @@
 //! stays a prompt. A parser only reads the line. What a value names is opened, created or set
 //! up after [`Turn::begin`], which a line that asks for help never reaches.
 
-use super::usage::print_usage;
+use super::{options::DirectFront, usage::print_usage};
 
 fn is_help(word: &str) -> bool {
     matches!(word, "--help" | "-h")
 }
 
-/// What takes effect once a command is known: the global options, told the command's name
-/// and the options its parser read.
-type Setup<'a> = Box<dyn FnOnce(Option<&str>, &[&str]) -> bool + 'a>;
+/// What takes effect once a command is known: the global options, told the command's name and
+/// whether it is live.
+type Setup<'a> = Box<dyn FnOnce(Option<&str>, bool) + 'a>;
 
 /// The reading of a line by one command's parser after another.
 pub(super) struct Turn<'a> {
@@ -28,12 +28,13 @@ pub(super) struct Turn<'a> {
     ended: bool,
     /// The parser reads what another command hands on: a part of a line, without its name.
     part: bool,
+    front: DirectFront,
     setup: Option<Setup<'a>>,
 }
 
 impl<'a> Turn<'a> {
-    pub(super) fn new(setup: impl FnOnce(Option<&str>, &[&str]) -> bool + 'a) -> Self {
-        Self { names: &[], named: None, help: false, asked: false, ended: false, part: false, setup: Some(Box::new(setup)) }
+    pub(super) fn new(front: DirectFront, setup: impl FnOnce(Option<&str>, bool) + 'a) -> Self {
+        Self { names: &[], named: None, help: false, asked: false, ended: false, part: false, front, setup: Some(Box::new(setup)) }
     }
 
     /// Lets `parser` read the line as the command of `names`. `None`: it read none of them as
@@ -76,17 +77,23 @@ impl<'a> Turn<'a> {
         })
     }
 
-    /// The global options take effect, and from here the command may read, write and set up.
-    /// An error when the line is another command's.
-    pub(super) fn begin(&mut self) -> Result<bool, String> {
-        self.begin_with_flags(&[])
+    /// The global options as they were read, before any of them takes effect.
+    pub(super) fn front(&self) -> &DirectFront {
+        &self.front
     }
 
-    /// The same for a parser whose options the global ones are judged by: `flags` are the
-    /// options it read, without their values.
-    pub(super) fn begin_with_flags(&mut self, flags: &[&str]) -> Result<bool, String> {
+    /// The global options take effect, and from here the command may read, write and set up.
+    /// An error when the line is another command's.
+    pub(super) fn begin(&mut self) -> Result<(), String> {
+        self.begin_as(true)
+    }
+
+    /// [`Self::begin`] for a command that can also run offline (a recipe build, the mock
+    /// engine): `live` is false where it opens no Direct owner.
+    pub(super) fn begin_as(&mut self, live: bool) -> Result<(), String> {
         let name = self.command()?;
-        Ok(self.set_up(Some(name), flags))
+        self.set_up(Some(name), live);
+        Ok(())
     }
 
     /// Whether the parser reads a part of a line, which the rest of it may complete.
@@ -99,7 +106,7 @@ impl<'a> Turn<'a> {
     /// them and the usage is printed. An error: the parser refuses them, as it would in every
     /// run they are handed to.
     pub(super) fn forwarded<T>(parser: impl FnOnce(&mut Turn) -> Result<T, String>) -> Result<bool, String> {
-        let mut turn = Turn { names: &[], named: None, help: false, asked: false, ended: false, part: true, setup: None };
+        let mut turn = Turn { names: &[], named: None, help: false, asked: false, ended: false, part: true, front: DirectFront::default(), setup: None };
         // (without a name the parser stops at `begin`, at the latest)
         let result = parser(&mut turn);
         if turn.help {
@@ -120,14 +127,17 @@ impl<'a> Turn<'a> {
         args.get(1).is_some_and(|word| is_help(word)) || self.asked || (placed && help_by_place(args))
     }
 
-    /// The same for a command that reads its arguments by place: `word` is the first one.
-    pub(super) fn begin_by_place(&mut self, word: Option<&str>) -> bool {
-        self.set_up(word, &[])
+    /// What [`Self::begin`] does for a command that reads its arguments by place: `word` is the
+    /// first one.
+    pub(super) fn begin_by_place(&mut self, word: Option<&str>) {
+        self.set_up(word, true);
     }
 
-    fn set_up(&mut self, mode: Option<&str>, flags: &[&str]) -> bool {
+    fn set_up(&mut self, word: Option<&str>, live: bool) {
         // (one command begins in a process; a second one finds the options in effect)
-        self.setup.take().is_some_and(|setup| setup(mode, flags))
+        if let Some(setup) = self.setup.take() {
+            setup(word, live);
+        }
     }
 }
 
