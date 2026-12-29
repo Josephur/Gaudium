@@ -107,6 +107,12 @@ pub fn pump_card<I: Send>(
     std::thread::scope(|scope| {
         let (stop, write_err) = (&stop, &write_err);
         scope.spawn(move || {
+            // The mock's reply timeout starts before the write. A 1,024-row tile
+            // sent one token per syscall fills the socket before the inbox runs.
+            // write_cmd flushes each command, including the last one in a burst.
+            #[cfg(test)]
+            let mut out = std::io::BufWriter::new(sock);
+            #[cfg(not(test))]
             let mut out = sock;
             for item in rx {
                 if stop.load(Ordering::Acquire) {

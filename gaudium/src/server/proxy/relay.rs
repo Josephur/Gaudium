@@ -2,7 +2,7 @@
 //! (`relay`, `write_page`) for [`McpProxy`].
 
 use std::io::{self, Read, Write};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::super::conn::Conn;
 use super::super::jq;
@@ -13,7 +13,7 @@ use super::headers::{
 use super::target::{parse_target, shown_url, Target};
 use super::wire::{
     body_step, chunk, method_name, ms_since, timed_out, write_proxy_error, ChunkState, Framing,
-    Head, Step, Upstream,
+    Head, Instant, Step, Upstream,
 };
 use super::{McpProxy, PAGE_WRITE_PIECE};
 use crate::core::proxy::{self as rule, Gate, Method};

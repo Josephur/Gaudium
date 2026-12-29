@@ -6,10 +6,7 @@ use super::{
     planner::{DecodePlan, Product, Tile},
     POISON,
 };
-use crate::synapse::{
-    ffi::SynDataType,
-    graph::{GraphBuilder, NodeIoView, TensorId},
-};
+use crate::graph::{DataType as SynDataType, GraphBuilder, NodeIoView, TensorId};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE, SRAM_BYTES},
     packets::{

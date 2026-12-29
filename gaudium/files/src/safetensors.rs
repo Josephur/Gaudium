@@ -381,6 +381,7 @@ impl SafetensorsStore {
     }
 
     /// A pipeline component uses the same index and shard format with its own stem.
+    #[cfg_attr(feature = "rattle", track_caller)]
     pub fn open_component(dir: &Path, stem: &str) -> Result<Self, SafetensorsError> {
         // TODO(rusty-bends-overhaul): a component stem names a file in this directory only.
         if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
@@ -389,6 +390,7 @@ impl SafetensorsStore {
         Self::open_stems(dir, &[stem])
     }
 
+    #[cfg_attr(feature = "rattle", track_caller)]
     fn open_stems(dir: &Path, stems: &[&str]) -> Result<Self, SafetensorsError> {
         let dir = dir.to_path_buf();
         let mut store = Self {

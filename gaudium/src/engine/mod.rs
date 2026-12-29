@@ -1862,6 +1862,9 @@ mod lane_drafter_tests {
 mod checkpoint_fixtures;
 
 #[cfg(test)]
+mod neutral_graph_fixtures;
+
+#[cfg(test)]
 mod serial_tests;
 
 #[cfg(test)]

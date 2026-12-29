@@ -19,7 +19,7 @@ use crate::engine::qwen4::{
     Q4Plan, KV_CHUNK,
 };
 use crate::engine::insight::direct::Blocks;
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::GraphBuilder;
 use crate::verified::q4_pair_slot;
 use g2cf_exec::arena::SRAM_BYTES;
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
