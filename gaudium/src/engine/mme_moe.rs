@@ -264,13 +264,6 @@ pub fn mme_wave_fp8_eligible(
     )
 }
 
-// TODO(rusty-bends-overhaul): Only the exact target may use V2 storage. A co-served
-// family may use the ordinary path only if it cannot match the staged window geometry.
-pub(crate) fn bucket_target_allowed(spec: &ModelSpec, mixed: bool) -> bool {
-    v2_model(spec)
-        || (mixed && spec.family != ModelFamily::Qwen4Moe && (spec.n_layers, spec.n_experts) != (40, 256))
-}
-
 pub(crate) fn v2_model(spec: &ModelSpec) -> bool {
     spec.family == ModelFamily::Qwen4Moe
         && (spec.n_layers, spec.hidden, spec.moe_intermediate, spec.n_experts, spec.experts_per_tok)

@@ -356,7 +356,6 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
         || cfg.lanes <= 1 && cfg.prefix_slots > 1
         || cfg.weight_patch.is_some()
         || !cfg.live_patches.is_empty()
-        || cfg.q4_step_prefill
         || cfg.q4_save_prefill.is_some()
         || cfg.q4_resume_prefill.is_some()
     {

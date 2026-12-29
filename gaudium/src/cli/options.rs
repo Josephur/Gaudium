@@ -790,10 +790,6 @@ pub(super) fn check_direct_options(
     let blocks = direct && diagnostic.is_none();
     let save = flags.contains(&"--q4-save-prefill");
     let resume = flags.contains(&"--q4-resume-prefill");
-    let steps = flags.contains(&"--q4-step-prefill");
-    if steps && (direct || resume || flags.contains(&"--prefill")) {
-        return Err("--q4-step-prefill needs a fresh Wave prompt without --prefill".into());
-    }
     if resume && (save || flags.contains(&"--q4-save-readout")) {
         return Err("restore prefill in a separate run from saving or capturing readout".into());
     }
@@ -814,14 +810,12 @@ pub(super) fn check_direct_options(
             "--repeat" if blocks && !verify && !sample_check
                 && !flags.contains(&"--force-tokens-file") && !flags.contains(&"--score-rows") => {}
             "--prefix-cache" if direct && !save && !resume && !flags.contains(&"--q4-save-readout") => {}
-            "--seed" if direct || save || resume || steps => {}
-            "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume || steps) && !save => {}
-            "--cache-dir" | "--no-cache" if (save || resume || steps) && !direct => {}
-            "--ple-tier" if direct || save || resume || steps => {}
-            "--prefill" if save && !direct => {}
+            "--seed" if direct || save || resume => {}
+            "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume) && !save => {}
+            "--cache-dir" | "--no-cache" if (save || resume) && !direct => {}
+            "--ple-tier" if direct || save || resume => {}
             "--q4-save-prefill"
             | "--q4-resume-prefill"
-            | "--q4-step-prefill"
             | "--generate"
             | "--q4-direct"
             | "--model"
@@ -854,7 +848,7 @@ pub(super) fn check_direct_options(
     }
     if !temperature.is_finite()
         || temperature < 0.0
-        || (!direct && !resume && !steps && temperature != 0.0)
+        || (!direct && !resume && temperature != 0.0)
         || !(matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
             || (blocks && fp8))
         || (ctx != KV_CHUNK && !(blocks && ctx.is_multiple_of(KV_CHUNK) && (KV_CHUNK..=1_048_576).contains(&ctx)))

@@ -583,10 +583,6 @@ fn deferred_gguf_qwen_mtp_kv_calibrate_and_retired_step_fail_closed() {
     let mut kv_cal = EngineConfig::new(q3_dir.clone(), root.path().join("kernels"));
     kv_cal.kv_calibrate = true;
     assert!(DirectLoad::with_h6(&h6).preflight(&kv_cal).unwrap_err().contains("#785"));
-
-    let mut step = EngineConfig::new(q3_dir, root.path().join("kernels"));
-    step.q4_step_prefill = true;
-    assert!(DirectLoad::with_h6(&h6).preflight(&step).unwrap_err().contains("retired"));
 }
 
 #[test]
@@ -601,11 +597,7 @@ fn specializations_and_options_are_never_silently_dropped() {
     fs::write(q3_dir.join("config.json"), qwen3_dense_json(false)).unwrap();
     let base_q3 = EngineConfig::new(q3_dir.clone(), root.path().join("kernels"));
 
-    // Wave-only options fail closed.
-    let mut wave_opt = base_q3.clone();
-    wave_opt.prefill = Some("tile=512".into());
-    assert!(DirectLoad::with_h6(&h6).preflight(&wave_opt).unwrap_err().contains("--prefill"));
-
+    // Options no Direct engine has fail closed.
     let mut moe_cache = base_q3.clone();
     moe_cache.moe_cache_mb = 256;
     assert!(DirectLoad::with_h6(&h6).preflight(&moe_cache).unwrap_err().contains("--moe-cache-mb"));
@@ -2487,11 +2479,6 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
     q4_beside.draft_beside = Some(root.path().join("other-drafter"));
     let err = load.preflight(&q4_beside).unwrap_err();
     assert!(err.contains("--draft-beside"), "q4 draft_beside: {err}");
-    let mut q4_step = EngineConfig::new(q4, root.path().join("kernels"));
-    q4_step.lanes = 2;
-    q4_step.q4_step_prefill = true;
-    let err = load.preflight(&q4_step).unwrap_err();
-    assert!(err.contains("--q4-step-prefill"), "q4_step_prefill: {err}");
 }
 
 /// Multi-lane Qwen4 Direct batch workers do not transmit `--profile-steps` and must refuse

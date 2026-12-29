@@ -557,7 +557,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         256; from 1 to 16384); the oldest records are overwritten. The
                         file's whole size is reserved on disk at the start; without the
                         room the recorder stays off and the engine runs on
-  --flight-recorder-nic Opt-in (default: off; needs --nic-firmware). NIC core ARC 47
+  --flight-recorder-nic Opt-in (default: off; needs --nic-firmware, which no Direct
+                        start takes yet: use --flight-recorder). NIC core ARC 47
                         follows the counters of the compute sync manager's 16 signal
                         sets about every 3 us (it only reads them) and keeps one record
                         per launch: start, last progress, reset, the highest MME / TPC /
@@ -572,7 +573,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         validate Direct memory layout automatically before device open
                         (historically set DUMP_POST_GRAPHS=<dir>)
   --nic-firmware <image>
-                        Opt-in (default: the card's stock NIC firmware). Loads the
+                        For --nic-selftest only: serving and generation refuse it, and
+                        a Direct worker takes its NIC image from --direct-nic. Loads the
                         engine's own firmware (firmware/nic-core, built separately) on
                         the card's NIC cores for this process, for the features that
                         compute on those idle cores. Needs --no-comm-layer (the
@@ -589,7 +591,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         next process without the flag gets the stock firmware again.
                         Tokens and speed stay as they are (docs/nic-cores.md)
   --mme-firmware <image>
-                        Opt-in (default: the card's stock eng_mme_cmpt firmware). Loads
+                        For --mme-selftest only: serving and generation refuse it. Loads
                         external MME Engine ARC firmware implementing G2CF_MME_INDIRECT_V1
                         on ARC31 (DCORE0_MME_0) and ARC32 (DCORE2_MME_0) for this process.
                         The image is checked (294,956-byte engine container, all-zero
@@ -602,12 +604,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         existing pool patches; conflicting edits on that cluster are
                         refused). Both live cores must verify before any model loads.
                         Starts in MODE_PASSTHROUGH and restores MODE_PASSTHROUGH
-                        on device teardown. On eligible BF16 and FP8 Qwen4-MoE models
-                        (when libgaudium_mme.so is present and max decode batch <= 64),
-                        requires CAP_WAIT_VIRT_TPC_SOB (refusing older images lacking
-                        it) and enables Wave MME routed-MoE scheduling for decode (K=0,
-                        batched, and speculative steps) and prefill tiles (BF16 T <= 64,
-                        FP8 / hybrid-moe-fp8 T <= 2048); wider BF16 prefill stays on moe_bf16
+                        on device teardown. A Direct worker runs on the images of its
+                        own profile (docs/g2cfirm.md)
   --mme-buckets-v2      Retired. Direct Qwen4 runs without Wave MME bucket graphs.
   --observatory         Before --serve, publish a bounded Direct step stream to the
                         status API at /gaudium/observatory and /ui/observatory.html.
@@ -620,7 +618,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         Before --generate, write the same Direct records as JSON Lines to
                         a new private file. Includes routes or sampled activation peaks.
                         Requires --direct-nic or the Qwen4 token plan with --q4-direct-nic.
-  --context-radar       Off by default. On Wave, use --nic-firmware. On Direct, use
+  --context-radar       Off by default. Needs a staged NIC profile:
                         --direct-nic or --q4-direct-nic. One NIC core keeps
                         a summary of every chunk of the context (the summed keys of one
                         attention layer) and, for each decode step, scores the step's
@@ -649,7 +647,7 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         (on Inkling 2: a global application of the looped trunk;
                         default: the one nearest to four fifths of the depth)
   --mind-reader [auto | <probes file> | <model id>=auto | <model id>=<probes file>]
-                        Off by default. On Wave, use --nic-firmware. On Direct, use
+                        Off by default. Needs a staged NIC profile:
                         --direct-nic or --q4-direct-nic. One NIC core runs
                         the file's linear probes on the hidden state of every generated
                         token (the output rows of the layer the file names). A request
@@ -685,14 +683,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         the temporary folder, while it runs. One default file, optional
                         per-model overrides with --serve. See docs/steering.md.
   --steer <patch file> | <model id>=<patch file>
-                        Opt-in (default: off; needs --nic-firmware). Activation steering
-                        from a patch file (format gaudium-patch-1): per layer one
-                        direction of the hidden state. NIC core ARC 48 reads how far
-                        every generated token's hidden rows point along each direction
-                        (the output rows of up to 16 layers), runs the file's dose rule
-                        on the trigger layer's readings (fire above a threshold, ramp,
-                        hold, release) and keeps each lane's dose in a small control
-                        table in device memory, for the projection
+                        Opt-in (default: off). Activation steering from a patch file
+                        (format gaudium-patch-1): per layer one direction of the hidden
+                        state. A kernel projects the trigger layer's output rows, prompt
+                        and reply, with the lane's dose at every launch:
                         h' = h - dose * (h . r) * r. Steering starts off: it is turned
                         on, set to the rule ("auto") or to a fixed dose ("manual"),
                         and turned off again without a reload, for the server by
@@ -703,15 +697,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         updates affect only requests that did not name one). A request
                         that asks ("gaudium_insight": true) gets the readings and doses
                         on its stream; the Web UI shows them as a layer-by-token map
-                        with the control beside it. Gemma 4 and Muse Glimmer Direct
-                        apply the dose (text prompts; same tokens with a drafter): a
-                        kernel projects the trigger layer's output rows, prompt and
-                        reply, with the lane's dose read from device memory at every
-                        launch; mode auto decides at the
-                        prompt's last token. At dose 0 the tokens are those of a run
-                        without the flag. The other families read and report only
-                        (same loads and graphs as --mind-reader) and their tokens stay
-                        as they are; /props says which per model
+                        with the control beside it. Mode auto decides at the prompt's
+                        last token. At dose 0 the tokens are those of a run without the
+                        flag, and with a drafter they stay those of the same dose
+                        without it. /props says which models apply it
                         (insight.steer.apply). A plain file is for
                         every model; <model id>=<file> (repeatable, one per id) gives a
                         model a patch of its own, and a model with neither is served
@@ -782,10 +771,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --prefix-park-copy <d2d|edma>
                         How parked rows are copied on the card (default: d2d, the
                         runtime's device-to-device copies). edma: the card's idle
-                        network DMA engines, several times faster; experimental, used
-                        only with --no-comm-layer and after trial copies at load were
-                        read back right, else the load says why and copies by d2d;
-                        the Direct engines always copy by their own eDMA programs;
+                        network DMA engines. The Direct engines, which are all there
+                        are, copy by their own eDMA programs and read neither value;
                         needs --prefix-park-gb
   --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request
                         whose prompt starts like one saved in <dir> (absolute; made
@@ -1243,7 +1230,7 @@ Serve options:
                         the background after ready (respecting cgroup/host memory and
                         --cache-ram), with parallel disk reads for uncached rows; HBM
                         tiers are refused before opening the card.
-  --model-ple-tier <id=SPEC>  PLE storage override for one served model (Wave or Direct Qwen4).
+  --model-ple-tier <id=SPEC>  PLE storage override for one served model (Direct Qwen4).
   --model-vision <id=N|off|host[:N]>  The vision tower of model <id> instead of the
                         options above: its largest image in patches on the card, off for
                         text only, or host (optional :N patch cap) to run the image path
@@ -1698,21 +1685,20 @@ Engine environment variables:
                         scale table while a Muse Glimmer --precision fp8 load uploads.
   GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before
                         /usr/lib/habanalabs/libSynapse.so and the loader's search path
-  GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue. When
-                        unset, the engine sets it to that kernel's file in the kernels
-                        directory
+  GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue
+                        libraries, as in the kernel simulator (docs/kernel-sim.md). No
+                        engine loads the glue, a Direct load reads the pinned objects
   GAUDIUM_W4_GLUE_DEBUG Set (any value) = the graph-compiler glue of the MoE W4 kernels
                         prints the tensor shapes of a node it refuses
 Read when the engine is built, not when it runs:
   GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the
                         version (release builds set it; unset = the version alone).
                         A native OpenRattle build also names OpenRattle there
-SDK environment variables the engine reads and completes:
-  GC_KERNEL_PATH        The engine puts its glue libraries first, keeps the entries
-                        already there and adds the SDK's TPC kernel library
-  HABANA_SCAL_BIN_PATH / HABANA_PLUGINS_LIB_PATH
-                        Left as set; when unset, set to the SDK's usual directories if
-                        those exist
+SDK environment variables:
+  GC_KERNEL_PATH        Kernel libraries of the SDK's graph compiler, which only
+                        --hpu-smoke uses. Set it to the SDK's libtpc_kernels.so
+  HABANA_SCAL_BIN_PATH  --nic-firmware and --mme-firmware put their image directory
+                        before what is there
   HABANA_SCAL_DEBUG_BIN_PATH
                         Must be unset for --mme-firmware and Direct-SCAL image checks
 SDK environment variables the engine sets only with --no-comm-layer (left as they are
@@ -1735,10 +1721,8 @@ fingerprints it touches):
                         one says so and goes on. tools/rapid times the parts of a
                         Direct prompt tile
 Qwen prefill environment variables:
-  GAUDIUM_PREFILL       Prefill levers `k=v,..` when --prefill is not given (see --prefill
-                        under Generate options). Changes the compiled tile recipes; with
-                        BF16 weights streams may differ between settings at exact BF16
-                        logit ties, s16 > 0 is not token-identical to s16=0.
+  GAUDIUM_PREFILL       Retired with --prefill: a start that has it says so and goes on.
+                        A Direct engine chooses its prompt tiles by itself
   GAUDIUM_VERIFY_S16    Opt-in half-width (BF16 scores, 128-lane EXP16) decode/verify
                         attention core (1 = enable on BF16 KV layers; default off).
   GAUDIUM_DIRECT_ROW_SPLIT  0 = issue every row-wise step of a 512-row Qwen3.8 Direct
@@ -1831,13 +1815,12 @@ Qwen prefill environment variables:
 
 Inkling 2 environment variables (debugging; none changes a served stream unless noted):
   GAUDIUM_IK_APPS       Load and run only the first N layer applications (kernel checks)
-  GAUDIUM_IK_STEP_PREFILL  1: prefill the prompt one row at a time with the decode step
-  GAUDIUM_IK_DUMP       Directory: after the prompt, every tensor of the one-row decode step and
-                        the head of every K / V state is written there as <name>.bin
-  GAUDIUM_IK_VERIFY_CHECK  N (2..64): after a greedy request its tokens are run again in passes
-                        of N rows and every row's logits are compared with the one-row step's
-  GAUDIUM_IK_MTP_DUMP   Directory: after the first block of the drafter (--spec mtp), every
-                        drafter activation and the head of its context state as <name>.bin
+  GAUDIUM_IK_DUMP       Directory: what --dump writes there with --ik2-direct-batch
+Retired Inkling 2 and Gemma 4 variables (a start that has one says so and goes on):
+  GAUDIUM_IK_STEP_PREFILL  Use --step-prompt with --ik2-direct-batch
+  GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_MTP_DUMP  Use --draft-check with
+                        --ik2-direct-batch
+  GAUDIUM_IKV_DUMP, GAUDIUM_IK_AMAX_BF16, GAUDIUM_G4_NORM  Nothing replaces them
 
 Generate options:
   --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2,
@@ -2689,19 +2672,15 @@ Generate options:
                         it from a drafter GGUF beside the model file or in a dspark/
                         directory there (BF16 before Q8_0 when several match).
                         Chain modes are token-identical to K=0 (sampled: same seed).
-                        layerskip: training-free layer-skip self-drafting (Qwen3 /
-                        Qwen3.5 / Qwen3.8 dense and MoE; zero extra weight HBM)
-  --layer-skip <sched>  Active-layer schedule for --spec layerskip (default: MoE
-                        keep=0.40,first=2,last=2,nomlp; deep dense >=48L
-                        keep=0.62,first=4,last=4; dense <48L keep=0.67,first=4,last=4;
-                        also supports stride=<n>, fullattn, nomlp, noattn,
-                        layers=<list>, or attn=<list>;mlp=<list>)
+                        layerskip and oracle: no Direct engine runs them, the load
+                        refuses
+  --layer-skip <sched>  For --spec layerskip, which no Direct engine runs
   --draft-model <dir>   Drafter checkpoint directory (with --spec dspine / dflash2;
                         assistant: default <model_dir>-assistant); dflash2 also takes
                         the drafter's GGUF file (architecture dflash, any type)
   --draft-k <N[,N..]>   Drafts verified per launch, 1..31 (default: 15; dflash2: 1..7,
                         default 7, on a Qwen4-MoE model 1,3,7; mtp: at most 15,
-                        default 4; assistant: default 4; layerskip: 2 on MoE, 1 dense);
+                        default 4; assistant: default 4);
                         several values let the engine pick a width per step from
                         acceptance (mtp: every step then drafts the widest listed block;
                         --parallel lanes: each lane at the narrowest or the widest
@@ -2955,20 +2934,7 @@ Generate options:
                         every request prefills its whole prompt): keep the recurrent
                         state at N positions of the previous prompt (see --prefix-cache
                         under Server options)
-  --prefill <k=v,..>    Prefill levers of the Qwen engines (default: all on): tile=N rows
-                        per tile (multiple of 64 up to 512; 0 = the widest that fits),
-                        mme=0|1 DeltaNet recurrence as chunked MME GEMMs, rows=0|1|2 its
-                        prep / norm kernels, fastexp=0|1 fast-exp tile softmax, groups=N
-                        attention chunk groups, s16=0|1|2 half-width attention core (BF16
-                        scores; 2: + FP8 P; default 2 with dense FP8 weights, else 0: it
-                        changes the prefill numerics), wave=0|1 full tiles two in flight
-                        (the halves of two tiles' layers share a launch so the MME and
-                        the TPCs overlap; same nodes, same output; needs the mme and
-                        fastexp forms), plain = every lever off, stats /
-                        profile = print the tile loop's host split / per-recipe times,
-                        halfprobe=N = measurement: after the last request, time whole
-                        tile layers, their halves and two halves in one recipe over N
-                        launches each
+  --prefill <k=v,..>    Retired. A Direct engine chooses its prompt tiles by itself
   --dump-tokens         Print generated token IDs to stderr
   --force-tokens-file <p> Teacher-force this reference stream (comma/whitespace token IDs)
                         and report every position where greedy K=0 disagrees, with logits,

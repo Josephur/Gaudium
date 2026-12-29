@@ -342,16 +342,6 @@ pub(super) fn served_lanes_with_opts(
     let draft_kind = method.as_ref().map(|m| m.lane_kind());
     let drafter = crate::engine::lane_drafter(draft_kind, verify);
     let form = own.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
-    let (step_prefill, verify_check, dump_on, mtp_dump_on) = if spec.family == ModelFamily::Inkling2 {
-        (
-            crate::engine::inkling2::step_prefill_from_env(),
-            crate::engine::inkling2::verify_check_from_env(),
-            crate::engine::inkling2::dump_dir_from_env().is_some(),
-            crate::engine::inkling2::mtp_dump_dir_from_env().is_some(),
-        )
-    } else {
-        (false, 0, false, false)
-    };
     let moe = crate::engine::MoeLanes {
         asked: own.moe_lanes,
         routed: planned_moe_routed(spec, form),
@@ -363,10 +353,6 @@ pub(super) fn served_lanes_with_opts(
         ),
         fp8_calibrate: false,
         draft_fp8_calibrate: false,
-        step_prefill,
-        verify_check,
-        dump_on,
-        mtp_dump_on,
         draft_kind,
     };
     let mut engine_ok = crate::engine::lanes_supported(spec, moe, drafter);
@@ -412,18 +398,7 @@ pub(super) fn served_lanes_with_opts(
         ln_lanes_ok(engine_ok, drafter, false),
     ) as usize;
     let why = (parallel > 1 && n <= 1).then_some(
-        if spec.family == ModelFamily::Inkling2
-            && crate::verified::ikl_single_stream_only(
-                false,
-                false,
-                step_prefill,
-                verify_check,
-                dump_on,
-                mtp_dump_on,
-            )
-        {
-            "GAUDIUM_IK_STEP_PREFILL, GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_DUMP, or GAUDIUM_IK_MTP_DUMP requires one lane"
-        } else if engine_ok || (spec.family == ModelFamily::Inkling2 && moe.asked) {
+        if engine_ok || (spec.family == ModelFamily::Inkling2 && moe.asked) {
         "its drafter has no batched steps yet"
     } else if spec.family == ModelFamily::Qwen4Moe {
         if !moe.asked {
@@ -842,7 +817,6 @@ pub(super) fn engine_config_of(
     qcfg.weight_patch = None;
     let dir_of_model = dir;
     qcfg.max_ctx = max_ctx;
-    qcfg.mixed_bucket_server = serves_several_models(cfg);
     qcfg.probes_file = crate::nic::options::get().probes_for(Some(id));
     qcfg.steer_file = crate::nic::options::get().steer_for(Some(id));
     qcfg.park = crate::prefix_park::config_for(Some(id));
@@ -1070,42 +1044,4 @@ pub(super) type Refusals = std::collections::BTreeMap<String, String>;
 /// (`nic::options::set_several_models`).
 pub(super) fn serves_several_models(cfg: &ServerConfig) -> bool {
     cfg.models.len() > 1
-}
-
-// Validate the entire model set before a lazy server start.
-pub(super) fn check_bucket_targets(cfg: &ServerConfig) -> Result<(), String> {
-    if !crate::mme::start::started().is_some_and(|s| s.buckets_requested) {
-        return Ok(());
-    }
-    let ids = bucket_targets(cfg)?;
-    eprintln!("[server] --mme-buckets-v2 targets {}", ids.join(", "));
-    Ok(())
-}
-
-/// Whether a Direct worker process serves `id` (`server/direct/aliases.rs`, `prepare`), never a graph engine.
-// TODO(rusty-bends-overhaul): an alias passes the V2 geometry check unchecked only if no graph engine can load it.
-pub(super) fn is_direct_alias(cfg: &ServerConfig, id: &str) -> bool {
-    cfg.per_model.iter().any(|(own, o)| own == id && o.direct_family.is_some())
-}
-
-pub(super) fn bucket_targets(cfg: &ServerConfig) -> Result<Vec<&str>, String> {
-    use crate::engine::mme_moe::{bucket_target_allowed, v2_model};
-    if cfg.mock_engine.is_some() {
-        return Err("--mme-buckets-v2 cannot run on a mock engine".into());
-    }
-    let mut ids = Vec::new();
-    for m in &cfg.models {
-        let spec = crate::engine::model_spec(&m.dir).map_err(|e| format!("model '{}': {e}", m.id))?;
-        // A Direct worker takes neither this flag nor the graph path's expert windows.
-        if !is_direct_alias(cfg, &m.id) && !bucket_target_allowed(&spec, serves_several_models(cfg)) {
-            return Err(format!("model '{}': incompatible with --mme-buckets-v2", m.id));
-        }
-        if v2_model(&spec) {
-            ids.push(m.id.as_str());
-        }
-    }
-    if ids.is_empty() {
-        return Err("--mme-buckets-v2 requires a served Qwen4-35B-A3B model".into());
-    }
-    Ok(ids)
 }

@@ -24,13 +24,13 @@ With the flag, steering still starts **off**: it is turned on, set and turned of
 and at dose 0 the tokens are those of a run without the flag.
 
 ```
-gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --steer patch.json --serve ...
-gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --steer patch.json --generate ...   # prints a summary per request
+gaudium --steer patch.json --serve --model <dir> ...
+gaudium --steer patch.json --generate --model <dir> ...   # prints a summary per request
 ```
 
 | Option | Meaning |
 |---|---|
-| `--steer <patch file>` | read this patch for every model (needs `--nic-firmware`); taken before the mode |
+| `--steer <patch file>` | read this patch for every model; taken before the mode |
 | `--steer <model id>=<patch file>` | give the model `<model id>` a patch of its own (repeatable, once per id); a model with no file of its own takes the plain file, and with neither it is served without steering and `/props` says why |
 
 Every file named is read at start, so a file that cannot be read fails the start, not the first request. A

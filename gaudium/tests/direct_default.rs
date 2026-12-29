@@ -157,6 +157,7 @@ fn invalid_explicit_choices_cannot_override_the_checkpoint() {
         (&["--generate", "--q4-step-prefill"], "retired"),
         (&["--generate", "--request-reset", "full"], "--request-reset has been retired"),
         (&["--generate", "--prefill-warm", "16"], "--prefill-warm has been retired"),
+        (&["--generate", "--prefill", "tile=512"], "--prefill has been retired"),
     ] {
         let msg = c.reject(args, &[]);
         assert!(msg.contains(why), "{args:?} {msg}");

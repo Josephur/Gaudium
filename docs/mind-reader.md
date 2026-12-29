@@ -9,17 +9,16 @@ Opt-in and off by default. Without the flag nothing changes: no extra buffer, th
 
 For Qwen4 Direct-SCAL, follow the [NIC profile and active readout
 example](g2cfirm.md#nic-discovery-and-readouts-on-direct-scal). It uses
-the Reports token schedule and adds synchronous work. For Wave, use
-the process flags below.
+the Reports token schedule and adds synchronous work.
 
 ```
-gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --mind-reader probes.json --serve ...
-gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --mind-reader probes.json --generate ...   # prints a summary per request
+gaudium --mind-reader probes.json --serve --model <dir> --direct-nic <profile dir> ...
+gaudium --mind-reader probes.json --generate --model <dir> --direct-nic <profile dir> ...   # prints a summary per request
 ```
 
 | Option | Meaning |
 |---|---|
-| `--mind-reader <probes file>` | turn the mind reader on with this file's probes for every model it was made for (needs `--nic-firmware`); taken before the mode |
+| `--mind-reader <probes file>` | turn the mind reader on with this file's probes for every model it was made for (needs `--direct-nic`, or `--q4-direct-nic` for Qwen4); taken before the mode |
 | `--mind-reader <model id>=<probes file>` | give the model `<model id>` probes of its own (repeatable, once per id); a model with no file of its own takes the plain file, and with neither it has the mind reader off and `/props` says why |
 | `--mind-reader` or `--mind-reader auto` | no file: every Direct-SCAL model makes its own probes at its first load and keeps them beside the model ("Automatic probes" below) |
 | `--mind-reader <model id>=auto` | the same for one model (repeatable; other models may name files) |
@@ -30,7 +29,7 @@ server decides which those are from each checkpoint before it plans the model's 
 
 - the file does not fit (another row length, or a layer the model does not have), or it records that it was
   calibrated for another checkpoint or precision: a one-lane Direct-SCAL model makes its own probes at its first
-  load, as with `auto`, and the start log says which model and why. A Wave model runs without the mind reader;
+  load, as with `auto`, and the start log says which model and why;
 - a file made by hand records no checkpoint and is taken wherever it fits;
 - a file named for one model (`<model id>=<file>`) is never replaced. If it does not fit, the mind reader is
   off for that model.

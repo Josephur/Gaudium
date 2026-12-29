@@ -288,49 +288,6 @@ mod cases {
         assert_eq!(crate::server::draft_step_of(&own, "q4").draft_lookup, Some(8));
         assert_eq!(crate::server::draft_step_of(&cfg, "q4").draft_lookup, Some(4));
 
-        // A mixed server validates all models, including those loaded only on demand.
-        let mut mixed = cfg.clone();
-        let embed = dir.join("embed");
-        std::fs::create_dir_all(&embed).unwrap();
-        std::fs::write(
-            embed.join("config.json"),
-            r#"{"architectures":["Qwen3Model"],"model_type":"qwen3","hidden_size":1024,
-                "intermediate_size":3072,"vocab_size":151936,"num_hidden_layers":28,
-                "num_attention_heads":16,"num_key_value_heads":8,"head_dim":128}"#,
-        ).unwrap();
-        mixed.models.push(crate::server::ModelSpecEntry { id: "embed".into(), dir: embed.clone() });
-        assert!(crate::server::bucket_targets(&mixed).is_err());
-        assert!(!engine_config_of(&mixed, "embed", &embed, 8192).0.mixed_bucket_server);
-        mixed.models.push(crate::server::ModelSpecEntry { id: "also-embed".into(), dir: embed.clone() });
-        assert!(crate::server::bucket_targets(&mixed).is_err());
-        mixed.models.push(crate::server::ModelSpecEntry { id: "q4".into(), dir: dir.clone() });
-        assert_eq!(crate::server::bucket_targets(&mixed).unwrap(), ["q4"]);
-        assert!(engine_config_of(&mixed, "embed", &embed, 8192).0.mixed_bucket_server);
-        // Qwen3.6-35B-A3B has the layers and experts of the V2 target: a Direct worker may serve it
-        // beside the target, the graph path may not.
-        let q36 = dir.join("q36");
-        std::fs::create_dir_all(&q36).unwrap();
-        std::fs::write(
-            q36.join("config.json"),
-            r#"{"text_config": {"hidden_size": 2048, "vocab_size": 248320,
-                "num_hidden_layers": 40, "num_attention_heads": 16, "num_key_value_heads": 2,
-                "head_dim": 256, "linear_num_key_heads": 16, "linear_num_value_heads": 32,
-                "linear_conv_kernel_dim": 4, "num_experts": 256, "num_experts_per_tok": 8,
-                "moe_intermediate_size": 512}}"#,
-        ).unwrap();
-        let q36_spec = crate::engine::model_spec(&q36).unwrap();
-        assert_eq!(
-            (q36_spec.family, q36_spec.n_layers, q36_spec.n_experts),
-            (crate::model_spec::ModelFamily::Qwen35Moe, 40, 256)
-        );
-        mixed.models.push(crate::server::ModelSpecEntry { id: "q36".into(), dir: q36 });
-        let refused = "model 'q36': incompatible with --mme-buckets-v2";
-        assert_eq!(crate::server::bucket_targets(&mixed).unwrap_err(), refused);
-        mixed.per_model.push(("q36".into(), Default::default()));
-        assert_eq!(crate::server::bucket_targets(&mixed).unwrap_err(), refused);
-        mixed.per_model.last_mut().unwrap().1.direct_family = Some(crate::model_spec::ModelFamily::Qwen35Dense);
-        assert_eq!(crate::server::bucket_targets(&mixed).unwrap(), ["q4"]);
-
         // With vision_config and vision enabled, Qwen4-MoE plans its vision tower both plain and with DFlash2.
         let vis_cfg_json = r#"{
           "architectures": ["Qwen4MoeForConditionalGeneration"],

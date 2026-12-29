@@ -712,14 +712,6 @@ pub struct MoeLanes {
     pub fp8_calibrate: bool,
     /// Drafter FP8 calibration is enabled (shares single-stream calibration state).
     pub draft_fp8_calibrate: bool,
-    /// `GAUDIUM_IK_STEP_PREFILL=1` debug path requested (runs single-stream step prefill).
-    pub step_prefill: bool,
-    /// `GAUDIUM_IK_VERIFY_CHECK` row width requested (`0` when disabled).
-    pub verify_check: u64,
-    /// `GAUDIUM_IK_DUMP` debug tensor dump directory configured.
-    pub dump_on: bool,
-    /// `GAUDIUM_IK_MTP_DUMP` debug drafter dump directory configured.
-    pub mtp_dump_on: bool,
     /// Configured drafter kind (`None` when K=0).
     pub draft_kind: Option<crate::verified::DraftKind>,
 }
@@ -761,10 +753,11 @@ pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::Lane
             moe.asked,
             moe.fp8_calibrate,
             moe.draft_fp8_calibrate,
-            moe.step_prefill,
-            moe.verify_check,
-            moe.dump_on,
-            moe.mtp_dump_on,
+            // (no step-by-step prompt, no replayed verify rows, no dumps)
+            false,
+            0,
+            false,
+            false,
             moe.draft_kind.is_some(),
             moe.draft_kind.unwrap_or(crate::verified::DraftKind::DkOther),
             d,
@@ -884,15 +877,6 @@ pub fn model_spec(model: &std::path::Path) -> Result<ModelSpec, String> {
     crate::model_text::ModelText::open(model)
         .and_then(|t| t.spec())
         .map_err(|e| format!("load config.json: {e}"))
-}
-
-pub(crate) fn check_bucket_target(cfg: &EngineConfig, spec: &ModelSpec) -> Result<(), String> {
-    if crate::mme::start::started().is_some_and(|s| s.buckets_requested)
-        && !mme_moe::bucket_target_allowed(spec, cfg.mixed_bucket_server)
-    {
-        return Err("--mme-buckets-v2 requires Qwen4-35B-A3B".into());
-    }
-    Ok(())
 }
 
 /// Refuses `--rope-scaling yarn` for a model whose engine has no extended positions.
@@ -1188,22 +1172,6 @@ mod tests {
                 },
                 MoeLanes {
                     draft_fp8_calibrate: true,
-                    ..asked
-                },
-                MoeLanes {
-                    step_prefill: true,
-                    ..asked
-                },
-                MoeLanes {
-                    verify_check: 4,
-                    ..asked
-                },
-                MoeLanes {
-                    dump_on: true,
-                    ..asked
-                },
-                MoeLanes {
-                    mtp_dump_on: true,
                     ..asked
                 },
             ] {

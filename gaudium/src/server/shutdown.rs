@@ -160,7 +160,6 @@ pub(super) fn run_server_with_selection(
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let (cfg, images) = images::split(cfg)?;
     check_startup_drafters(&cfg)?;
-    check_bucket_targets(&cfg)?;
     fault_exit::check(&cfg)?;
     if let Some(dir) = &cfg.exit_on_card_fault {
         crate::engine::direct_restarts::keep_in(dir, cfg.port);

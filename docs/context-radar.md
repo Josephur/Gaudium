@@ -11,17 +11,16 @@ On Direct-SCAL the radar is a feature of the engine, not of a model: see
 [On Direct-SCAL](#on-direct-scal). For Qwen4 Direct, follow the [NIC
 profile and active readout
 example](g2cfirm.md#nic-discovery-and-readouts-on-direct-scal). It uses
-the Reports token schedule and adds synchronous work. For Wave, use
-the process flags below.
+the Reports token schedule and adds synchronous work.
 
 ```
-gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --context-radar --serve ...
-gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --context-radar --generate ...   # prints a summary per request
+gaudium --context-radar --serve --model <dir> --direct-nic <profile dir> ...
+gaudium --context-radar --generate --model <dir> --direct-nic <profile dir> ...   # prints a summary per request
 ```
 
 | Option | Meaning |
 |---|---|
-| `--context-radar` | turn the radar on (needs `--nic-firmware`); taken before the mode |
+| `--context-radar` | turn the radar on (needs `--direct-nic`, or `--q4-direct-nic` for Qwen4); taken before the mode |
 | `--context-radar-layer <l>` | the full-attention layer the radar reads (default: the one nearest four fifths of the depth) |
 
 ## What the scores are, and what they are not

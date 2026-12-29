@@ -40,6 +40,8 @@ pub const RETIRED_MME_BUCKETS_V2: &str =
     "--mme-buckets-v2 has been retired: Qwen4 runs on Direct without Wave MME bucket graphs. Pass --h6 FILE or set GAUDIUM_H6";
 pub const RETIRED_REQUEST_RESET: &str =
     "--request-reset has been retired: a Direct engine clears the state a request starts from by itself. Omit it";
+pub const RETIRED_PREFILL: &str =
+    "--prefill has been retired: a Direct engine chooses its prompt tiles by itself, and tools/rapid times other programs for them (docs/rapid.md). Omit it";
 pub const RETIRED_PREFILL_WARM: &str =
     "--prefill-warm has been retired: a Direct engine compiles no prefill recipes. Omit it";
 /// (the detector is there, its watch on a request went with the graph engines)

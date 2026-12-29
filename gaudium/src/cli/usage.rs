@@ -333,7 +333,8 @@ pub(super) fn print_operator_reference() {
          \x20                       256; from 1 to 16384); the oldest records are overwritten. The\n\
          \x20                       file's whole size is reserved on disk at the start; without the\n\
          \x20                       room the recorder stays off and the engine runs on\n\
-         \x20 --flight-recorder-nic Opt-in (default: off; needs --nic-firmware). NIC core ARC 47\n\
+         \x20 --flight-recorder-nic Opt-in (default: off; needs --nic-firmware, which no Direct\n\
+         \x20                       start takes yet: use --flight-recorder). NIC core ARC 47\n\
          \x20                       follows the counters of the compute sync manager's 16 signal\n\
          \x20                       sets about every 3 us (it only reads them) and keeps one record\n\
          \x20                       per launch: start, last progress, reset, the highest MME / TPC /\n\
@@ -348,7 +349,8 @@ pub(super) fn print_operator_reference() {
          \x20                       validate Direct memory layout automatically before device open\n\
          \x20                       (historically set DUMP_POST_GRAPHS=<dir>)\n\
          \x20 --nic-firmware <image>\n\
-         \x20                       Opt-in (default: the card's stock NIC firmware). Loads the\n\
+         \x20                       For --nic-selftest only: serving and generation refuse it, and\n\
+         \x20                       a Direct worker takes its NIC image from --direct-nic. Loads the\n\
          \x20                       engine's own firmware (firmware/nic-core, built separately) on\n\
          \x20                       the card's NIC cores for this process, for the features that\n\
          \x20                       compute on those idle cores. Needs --no-comm-layer (the\n\
@@ -365,7 +367,7 @@ pub(super) fn print_operator_reference() {
          \x20                       next process without the flag gets the stock firmware again.\n\
          \x20                       Tokens and speed stay as they are (docs/nic-cores.md)\n\
          \x20 --mme-firmware <image>\n\
-         \x20                       Opt-in (default: the card's stock eng_mme_cmpt firmware). Loads\n\
+         \x20                       For --mme-selftest only: serving and generation refuse it. Loads\n\
          \x20                       external MME Engine ARC firmware implementing G2CF_MME_INDIRECT_V1\n\
          \x20                       on ARC31 (DCORE0_MME_0) and ARC32 (DCORE2_MME_0) for this process.\n\
          \x20                       The image is checked (294,956-byte engine container, all-zero\n\
@@ -378,12 +380,8 @@ pub(super) fn print_operator_reference() {
          \x20                       existing pool patches; conflicting edits on that cluster are\n\
          \x20                       refused). Both live cores must verify before any model loads.\n\
          \x20                       Starts in MODE_PASSTHROUGH and restores MODE_PASSTHROUGH\n\
-         \x20                       on device teardown. On eligible BF16 and FP8 Qwen4-MoE models\n\
-         \x20                       (when libgaudium_mme.so is present and max decode batch <= 64),\n\
-         \x20                       requires CAP_WAIT_VIRT_TPC_SOB (refusing older images lacking\n\
-         \x20                       it) and enables Wave MME routed-MoE scheduling for decode (K=0,\n\
-         \x20                       batched, and speculative steps) and prefill tiles (BF16 T <= 64,\n\
-         \x20                       FP8 / hybrid-moe-fp8 T <= 2048); wider BF16 prefill stays on moe_bf16\n\
+         \x20                       on device teardown. A Direct worker runs on the images of its\n\
+         \x20                       own profile (docs/g2cfirm.md)\n\
          \x20 --mme-buckets-v2      Retired. Direct Qwen4 runs without Wave MME bucket graphs.\n\
          \x20 --observatory         Before --serve, publish a bounded Direct step stream to the\n\
          \x20                       status API at /gaudium/observatory and /ui/observatory.html.\n\
@@ -396,7 +394,7 @@ pub(super) fn print_operator_reference() {
          \x20                       Before --generate, write the same Direct records as JSON Lines to\n\
          \x20                       a new private file. Includes routes or sampled activation peaks.\n\
          \x20                       Requires --direct-nic or the Qwen4 token plan with --q4-direct-nic.\n\
-         \x20 --context-radar       Off by default. On Wave, use --nic-firmware. On Direct, use\n\
+         \x20 --context-radar       Off by default. Needs a staged NIC profile:\n\
          \x20                       --direct-nic or --q4-direct-nic. One NIC core keeps\n\
          \x20                       a summary of every chunk of the context (the summed keys of one\n\
          \x20                       attention layer) and, for each decode step, scores the step's\n\
@@ -425,7 +423,7 @@ pub(super) fn print_operator_reference() {
          \x20                       (on Inkling 2: a global application of the looped trunk;\n\
          \x20                       default: the one nearest to four fifths of the depth)\n\
          \x20 --mind-reader [auto | <probes file> | <model id>=auto | <model id>=<probes file>]\n\
-         \x20                       Off by default. On Wave, use --nic-firmware. On Direct, use\n\
+         \x20                       Off by default. Needs a staged NIC profile:\n\
          \x20                       --direct-nic or --q4-direct-nic. One NIC core runs\n\
          \x20                       the file's linear probes on the hidden state of every generated\n\
          \x20                       token (the output rows of the layer the file names). A request\n\
@@ -461,14 +459,10 @@ pub(super) fn print_operator_reference() {
          \x20                       the temporary folder, while it runs. One default file, optional\n\
          \x20                       per-model overrides with --serve. See docs/steering.md.\n\
          \x20 --steer <patch file> | <model id>=<patch file>\n\
-         \x20                       Opt-in (default: off; needs --nic-firmware). Activation steering\n\
-         \x20                       from a patch file (format gaudium-patch-1): per layer one\n\
-         \x20                       direction of the hidden state. NIC core ARC 48 reads how far\n\
-         \x20                       every generated token's hidden rows point along each direction\n\
-         \x20                       (the output rows of up to 16 layers), runs the file's dose rule\n\
-         \x20                       on the trigger layer's readings (fire above a threshold, ramp,\n\
-         \x20                       hold, release) and keeps each lane's dose in a small control\n\
-         \x20                       table in device memory, for the projection\n\
+         \x20                       Opt-in (default: off). Activation steering from a patch file\n\
+         \x20                       (format gaudium-patch-1): per layer one direction of the hidden\n\
+         \x20                       state. A kernel projects the trigger layer's output rows, prompt\n\
+         \x20                       and reply, with the lane's dose at every launch:\n\
          \x20                       h' = h - dose * (h . r) * r. Steering starts off: it is turned\n\
          \x20                       on, set to the rule (\"auto\") or to a fixed dose (\"manual\"),\n\
          \x20                       and turned off again without a reload, for the server by\n\
@@ -479,15 +473,10 @@ pub(super) fn print_operator_reference() {
          \x20                       updates affect only requests that did not name one). A request\n\
          \x20                       that asks (\"gaudium_insight\": true) gets the readings and doses\n\
          \x20                       on its stream; the Web UI shows them as a layer-by-token map\n\
-         \x20                       with the control beside it. Gemma 4 and Muse Glimmer Direct\n\
-         \x20                       apply the dose (text prompts; same tokens with a drafter): a\n\
-         \x20                       kernel projects the trigger layer's output rows, prompt and\n\
-         \x20                       reply, with the lane's dose read from device memory at every\n\
-         \x20                       launch; mode auto decides at the\n\
-         \x20                       prompt's last token. At dose 0 the tokens are those of a run\n\
-         \x20                       without the flag. The other families read and report only\n\
-         \x20                       (same loads and graphs as --mind-reader) and their tokens stay\n\
-         \x20                       as they are; /props says which per model\n\
+         \x20                       with the control beside it. Mode auto decides at the prompt's\n\
+         \x20                       last token. At dose 0 the tokens are those of a run without the\n\
+         \x20                       flag, and with a drafter they stay those of the same dose\n\
+         \x20                       without it. /props says which models apply it\n\
          \x20                       (insight.steer.apply). A plain file is for\n\
          \x20                       every model; <model id>=<file> (repeatable, one per id) gives a\n\
          \x20                       model a patch of its own, and a model with neither is served\n\
@@ -558,10 +547,8 @@ pub(super) fn print_operator_reference() {
          \x20 --prefix-park-copy <d2d|edma>\n\
          \x20                       How parked rows are copied on the card (default: d2d, the\n\
          \x20                       runtime's device-to-device copies). edma: the card's idle\n\
-         \x20                       network DMA engines, several times faster; experimental, used\n\
-         \x20                       only with --no-comm-layer and after trial copies at load were\n\
-         \x20                       read back right, else the load says why and copies by d2d;\n\
-         \x20                       the Direct engines always copy by their own eDMA programs;\n\
+         \x20                       network DMA engines. The Direct engines, which are all there\n\
+         \x20                       are, copy by their own eDMA programs and read neither value;\n\
          \x20                       needs --prefix-park-gb\n\
          \x20 --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request\n\
          \x20                       whose prompt starts like one saved in <dir> (absolute; made\n\
@@ -1019,7 +1006,7 @@ pub(super) fn print_operator_reference() {
          \x20                       the background after ready (respecting cgroup/host memory and\n\
          \x20                       --cache-ram), with parallel disk reads for uncached rows; HBM\n\
          \x20                       tiers are refused before opening the card.\n\
-         \x20 --model-ple-tier <id=SPEC>  PLE storage override for one served model (Wave or Direct Qwen4).\n\
+         \x20 --model-ple-tier <id=SPEC>  PLE storage override for one served model (Direct Qwen4).\n\
          \x20 --model-vision <id=N|off|host[:N]>  The vision tower of model <id> instead of the\n\
          \x20                       options above: its largest image in patches on the card, off for\n\
          \x20                       text only, or host (optional :N patch cap) to run the image path\n\

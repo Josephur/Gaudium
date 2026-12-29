@@ -13,7 +13,7 @@ use super::fp8_graph::{MeasuresScales, WeightPrecision};
 use super::option_support::{check_direct_load, DirectEngine};
 use super::qwen3::spec::SpecMethod;
 use super::{
-    check_bucket_target, check_rope_scaling, EmbedOpts, EmbedReport, EngineConfig, GenEngine,
+    check_rope_scaling, EmbedOpts, EmbedReport, EngineConfig, GenEngine,
     GenParams, GenReport, LaneFeed,
 };
 use crate::model_spec::{ModelFamily, ModelSpec};
@@ -206,11 +206,6 @@ impl DirectLoad {
             return Err(
                 "Direct K/V scale calibration and reload are pending (#785). No scale table was written"
                     .into(),
-            );
-        }
-        if cfg.q4_step_prefill {
-            return Err(
-                "--q4-step-prefill has been retired. Use Qwen4 Direct generation or serving".into(),
             );
         }
         if !cfg.live_patches.is_empty() {
@@ -508,7 +503,6 @@ fn check_embedding_settings(cfg: &EngineConfig, spec: &ModelSpec) -> Result<bool
 /// The options every load of a checkpoint is checked for, a calibration as well, before its owner's own
 /// admission.
 fn check_options(cfg: &EngineConfig, spec: &ModelSpec, engine: DirectEngine) -> Result<(), String> {
-    check_bucket_target(cfg, spec)?;
     if cfg.ple_tier.is_some()
         && spec
             .qwen4

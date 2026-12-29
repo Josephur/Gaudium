@@ -575,9 +575,6 @@ pub(in crate::engine) fn admit(cfg: &EngineConfig, ask: Ask<'_>, settle: bool) -
     } else {
         cfg
     };
-    if cfg.q4_step_prefill {
-        return Err("--q4-step-prefill requires Wave MME".into());
-    }
     if cfg.q4_resume_prefill.is_some() && resume.is_some() {
         return Err("give a single prefill archive to restore".into());
     }
