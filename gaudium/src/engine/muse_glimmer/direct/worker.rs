@@ -184,6 +184,7 @@ const VERIFYING: u8 = 30;
 const STEER_DOSE: u8 = 31;
 const STEER_AUTO: u8 = 32;
 const STEER_VERDICT: u8 = 33;
+const T_STEER: u8 = 34;
 const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERJ");
 /// Longest error text a DFusion refusal may carry.
 const MAX_FAIL_TEXT: usize = 1024;
@@ -666,8 +667,8 @@ struct Readouts {
     steps: u64,
     /// Rows made final by the steps before the current one.
     rows: u64,
-    /// The current step: its rows, and which frame kinds it already sent.
-    current: Option<(usize, bool, bool)>,
+    /// The current step: its rows, and which frame kinds it already sent (radar, probes, steer).
+    current: Option<(usize, bool, bool, bool)>,
 }
 
 impl Readouts {
@@ -683,18 +684,19 @@ impl Readouts {
         {
             return Err(bad("worker step rows outside the reply"));
         }
-        self.current = Some((rows as usize, false, false));
+        self.current = Some((rows as usize, false, false, false));
         Ok(())
     }
 
     fn frame(&mut self, kind: taps::Kind, base: u64) -> io::Result<taps::Expect> {
-        let (rows, radar, probes) = self
+        let (rows, radar, probes, steer) = self
             .current
             .as_mut()
             .ok_or_else(|| bad("worker readout before its step"))?;
         let seen = match kind {
             taps::Kind::Radar => radar,
             taps::Kind::Probes => probes,
+            taps::Kind::Steer => steer,
         };
         if std::mem::replace(seen, true) {
             return Err(bad("repeated worker readout"));
@@ -894,12 +896,12 @@ fn drive_with(
                 }
                 readouts.step(link.recv_u64()?, generated.len())?;
             }
-            T_RADAR | T_PROBES => {
+            T_RADAR | T_PROBES | T_STEER => {
                 let insight = insight.ok_or_else(|| bad("unsolicited worker readout"))?;
-                let kind = if code == T_RADAR {
-                    taps::Kind::Radar
-                } else {
-                    taps::Kind::Probes
+                let kind = match code {
+                    T_RADAR => taps::Kind::Radar,
+                    T_PROBES => taps::Kind::Probes,
+                    _ => taps::Kind::Steer,
                 };
                 let expect = readouts.frame(kind, base)?;
                 insight.push(taps::read_frame(&mut link.read, kind, expect)?);
@@ -1408,6 +1410,7 @@ impl LinkHost<'_> {
         taps::write_items(&mut self.link.write, due, true, |kind| match kind {
             taps::Kind::Radar => T_RADAR,
             taps::Kind::Probes => T_PROBES,
+            taps::Kind::Steer => T_STEER,
         })
     }
 

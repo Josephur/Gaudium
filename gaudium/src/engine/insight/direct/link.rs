@@ -4,7 +4,7 @@
 //! own beyond the message tags it reserves.
 use super::DirectPlan;
 use crate::nic::{
-    insight::{InsightTap, Item, ProbeFrame, RadarFrame},
+    insight::{InsightTap, Item, ProbeFrame, RadarFrame, SteerFrame},
     layout as fw, options,
 };
 use std::{
@@ -230,10 +230,11 @@ pub(crate) fn read_observation(input: &mut impl Read) -> io::Result<Option<Strin
 pub(crate) enum Kind {
     Radar,
     Probes,
+    Steer,
 }
 
 /// Every frame the tap holds, each after the link's own tag for its kind.
-/// `grouped`: a probe frame may carry several rows (one committed block).
+/// `grouped`: a probe or steering frame may carry several rows (one committed block).
 pub(crate) fn write_frames(
     out: &mut impl Write,
     tap: &InsightTap,
@@ -248,6 +249,7 @@ pub(crate) fn step_of(item: &Item) -> Option<u64> {
     match item {
         Item::Radar(r) => Some(r.step),
         Item::Probes(p) => Some(p.step),
+        Item::Steer(s) if !s.prompt => Some(s.step),
         Item::Steer(_) => None,
     }
 }
@@ -257,7 +259,26 @@ pub(crate) fn extent_of(item: &Item) -> Option<(u64, u64, u64)> {
     match item {
         Item::Radar(r) => Some((r.step, r.gen_from, r.gen_to.checked_sub(r.gen_from)?)),
         Item::Probes(p) => Some((p.step, p.gen_from, p.values.len() as u64)),
+        Item::Steer(s) if !s.prompt => Some((s.step, s.gen_from, s.dot.len() as u64)),
         Item::Steer(_) => None,
+    }
+}
+
+fn steer_mode_code(mode: &str) -> io::Result<u8> {
+    match mode {
+        "off" => Ok(0),
+        "auto" => Ok(1),
+        "manual" => Ok(2),
+        _ => Err(bad("invalid Direct steering mode")),
+    }
+}
+
+fn steer_mode_name(code: u8) -> io::Result<&'static str> {
+    match code {
+        0 => Ok("off"),
+        1 => Ok("auto"),
+        2 => Ok("manual"),
+        _ => Err(bad("invalid Direct steering mode")),
     }
 }
 
@@ -314,7 +335,82 @@ pub(crate) fn write_items(
                     out.write_all(&v.to_le_bytes())?;
                 }
             }
-            Item::Steer(_) => return Err(bad("unexpected Direct steering")),
+            Item::Steer(s) => {
+                if s.prompt || s.reading.is_some() {
+                    return Err(bad("prompt steering frame must not cross step readout channel"));
+                }
+                let rows = s.dot.len();
+                let Some(first_row) = s.dot.first() else {
+                    return Err(bad("missing Direct steering row"));
+                };
+                let n_layers = first_row.len();
+                if (!grouped && rows != 1)
+                    || rows > MAX_GROUP
+                    || n_layers == 0
+                    || n_layers > fw::MAX_STEER_LAYERS as usize
+                    || s.norm.len() != rows
+                    || s.alpha.len() != rows
+                    || !s.alpha_in.is_finite()
+                    || !s.core_us.is_finite()
+                    || s.core_us < 0.0
+                    || s.applied.is_some_and(|a| !a.is_finite())
+                    || s.alpha.iter().any(|a| !a.is_finite())
+                {
+                    return Err(bad("invalid Direct steering frame"));
+                }
+                let read_mask: Vec<u8> = first_row.iter().map(|v| u8::from(v.is_some())).collect();
+                for (dr, nr) in s.dot.iter().zip(&s.norm) {
+                    if dr.len() != n_layers || nr.len() != n_layers {
+                        return Err(bad("inconsistent Direct steering layer count"));
+                    }
+                    for l in 0..n_layers {
+                        let expected = read_mask[l] != 0;
+                        match (expected, dr[l], nr[l]) {
+                            (true, Some(d), Some(n)) if d.is_finite() && n.is_finite() => {}
+                            (false, None, None) => {}
+                            _ => return Err(bad("inconsistent Direct steering cell")),
+                        }
+                    }
+                }
+                let mode = steer_mode_code(s.mode)?;
+                out.write_all(&[tag(Kind::Steer)])?;
+                for n in [
+                    s.step,
+                    s.base,
+                    s.gen_from,
+                    (s.core_us as f64).to_bits(),
+                    n_layers as u64,
+                ] {
+                    put(out, n)?;
+                }
+                if grouped {
+                    put(out, rows as u64)?;
+                }
+                out.write_all(&read_mask)?;
+                out.write_all(&s.alpha_in.to_le_bytes())?;
+                match s.applied {
+                    Some(a) => {
+                        out.write_all(&[1])?;
+                        out.write_all(&a.to_le_bytes())?;
+                    }
+                    None => out.write_all(&[0])?,
+                }
+                out.write_all(&[mode, u8::from(s.armed)])?;
+                for n in [s.fired, s.fired_all, s.rows_all, s.saturated] {
+                    out.write_all(&n.to_le_bytes())?;
+                }
+                for &a in &s.alpha {
+                    out.write_all(&a.to_le_bytes())?;
+                }
+                for (dr, nr) in s.dot.iter().zip(&s.norm) {
+                    for l in 0..n_layers {
+                        if let (Some(d), Some(n)) = (dr[l], nr[l]) {
+                            out.write_all(&d.to_le_bytes())?;
+                            out.write_all(&n.to_le_bytes())?;
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -406,6 +502,92 @@ pub(crate) fn read_frame(input: &mut impl Read, kind: Kind, e: Expect) -> io::Re
                 core_us,
             }))
         }
+        Kind::Steer => {
+            if get(input)? != base || get(input)? != expected {
+                return Err(bad("Direct steering offset mismatch"));
+            }
+            let core_us = real(input)? as f32;
+            let n_layers = count(input, fw::MAX_STEER_LAYERS as usize)?;
+            if n_layers == 0 {
+                return Err(bad("empty Direct steering layer count"));
+            }
+            if e.grouped && count(input, MAX_GROUP)? != rows {
+                return Err(bad("Direct steering row count mismatch"));
+            }
+            let mut read_mask = vec![0u8; n_layers];
+            input.read_exact(&mut read_mask)?;
+            if read_mask.iter().any(|&b| b > 1) {
+                return Err(bad("invalid Direct steering read mask"));
+            }
+            let alpha_in = f32::from_le_bytes(word(input)?);
+            if !alpha_in.is_finite() {
+                return Err(bad("nonfinite Direct steering alpha_in"));
+            }
+            let applied = if flag(input)? {
+                let a = f32::from_le_bytes(word(input)?);
+                if !a.is_finite() {
+                    return Err(bad("nonfinite Direct steering applied dose"));
+                }
+                Some(a)
+            } else {
+                None
+            };
+            let mode = steer_mode_name(word::<1>(input)?[0])?;
+            let armed = flag(input)?;
+            let fired = u32::from_le_bytes(word(input)?);
+            let fired_all = u32::from_le_bytes(word(input)?);
+            let rows_all = u32::from_le_bytes(word(input)?);
+            let saturated = u32::from_le_bytes(word(input)?);
+            let mut alpha = Vec::with_capacity(rows);
+            for _ in 0..rows {
+                let a = f32::from_le_bytes(word(input)?);
+                if !a.is_finite() {
+                    return Err(bad("nonfinite Direct steering alpha"));
+                }
+                alpha.push(a);
+            }
+            let mut dot = Vec::with_capacity(rows);
+            let mut norm = Vec::with_capacity(rows);
+            for _ in 0..rows {
+                let mut dr = Vec::with_capacity(n_layers);
+                let mut nr = Vec::with_capacity(n_layers);
+                for &r in &read_mask {
+                    if r != 0 {
+                        let d = f32::from_le_bytes(word(input)?);
+                        let n = f32::from_le_bytes(word(input)?);
+                        if !d.is_finite() || !n.is_finite() {
+                            return Err(bad("nonfinite Direct steering reading"));
+                        }
+                        dr.push(Some(d));
+                        nr.push(Some(n));
+                    } else {
+                        dr.push(None);
+                        nr.push(None);
+                    }
+                }
+                dot.push(dr);
+                norm.push(nr);
+            }
+            Ok(Item::Steer(SteerFrame {
+                step,
+                base,
+                gen_from: expected,
+                dot,
+                norm,
+                alpha_in,
+                alpha,
+                armed,
+                fired,
+                fired_all,
+                rows_all,
+                mode,
+                saturated,
+                core_us,
+                applied,
+                prompt: false,
+                reading: None,
+            }))
+        }
     }
 }
 
@@ -453,13 +635,36 @@ mod tests {
         match kind {
             Kind::Radar => 6,
             Kind::Probes => 7,
+            Kind::Steer => 8,
         }
+    }
+
+    fn steer(rows: usize) -> Item {
+        Item::Steer(SteerFrame {
+            step: 3,
+            base: 100,
+            gen_from: 107,
+            dot: (0..rows).map(|r| vec![None, Some(r as f32 + 1.25), Some(0.0)]).collect(),
+            norm: (0..rows).map(|r| vec![None, Some(20.0 + r as f32), Some(15.0)]).collect(),
+            alpha_in: 0.25,
+            alpha: (0..rows).map(|r| 0.5 + r as f32 * 0.25).collect(),
+            armed: true,
+            fired: 1,
+            fired_all: 4,
+            rows_all: 9,
+            mode: "auto",
+            saturated: 0,
+            core_us: 0.0,
+            applied: Some(1.0),
+            prompt: false,
+            reading: None,
+        })
     }
 
     #[test]
     fn frames_round_trip_and_belong_to_one_drain() {
         let mut wire = Vec::new();
-        write_frames(&mut wire, &tap_with(vec![radar(), probes(2)]), true, tag).unwrap();
+        write_frames(&mut wire, &tap_with(vec![radar(), probes(2), steer(2)]), true, tag).unwrap();
         let mut input = &wire[..];
         assert_eq!(word::<1>(&mut input).unwrap(), [6]);
         match read_frame(&mut input, Kind::Radar, expect(2, true)).unwrap() {
@@ -470,6 +675,16 @@ mod tests {
         match read_frame(&mut input, Kind::Probes, expect(2, true)).unwrap() {
             Item::Probes(p) => assert_eq!(p.values, vec![vec![0., -1.5], vec![1., -1.5]]),
             _ => panic!("probes"),
+        }
+        assert_eq!(word::<1>(&mut input).unwrap(), [8]);
+        match read_frame(&mut input, Kind::Steer, expect(2, true)).unwrap() {
+            Item::Steer(s) => {
+                assert_eq!(s.dot, vec![vec![None, Some(1.25), Some(0.0)], vec![None, Some(2.25), Some(0.0)]]);
+                assert_eq!(s.norm, vec![vec![None, Some(20.0), Some(15.0)], vec![None, Some(21.0), Some(15.0)]]);
+                assert_eq!((s.alpha_in, s.alpha, s.applied, s.mode, s.armed), (0.25, vec![0.5, 0.75], Some(1.0), "auto", true));
+                assert!(!s.prompt);
+            }
+            _ => panic!("steer"),
         }
         assert!(input.is_empty());
         // Another step, offset or row count is another drain's frame.

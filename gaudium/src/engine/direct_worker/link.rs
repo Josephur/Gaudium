@@ -116,7 +116,7 @@ mod shortlist_protocol {
 
     #[test]
     fn a_pending_row_excludes_another_result_or_prefill() {
-        for tag in [SHORTLIST, TOKEN, PREFILL, DONE, RADAR, PROBES] {
+        for tag in [SHORTLIST, TOKEN, PREFILL, DONE, RADAR, PROBES, STEER] {
             let (mut parent, mut worker) = pair();
             worker.respond(tag).unwrap();
             assert!(parent.response(Some(12)).is_err());

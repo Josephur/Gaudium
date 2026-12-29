@@ -719,8 +719,9 @@ pub(crate) fn effective_manual_dose_for(
 ///
 /// Matches the wire contract documented in `docs/steering.md` and emitted by `nic::steer`:
 /// one row of length `patch.layers.len()`, with the trigger layer's `h . r` and `|h|` in
-/// `patch.trigger` (all other cells `0.0`), `applied = Some(verdict.dose)`, `mode = "auto"`,
-/// and `reading = Some((i, verdict.reading_dot))` when a prompt-specific reading decided `armed`.
+/// `patch.trigger` (unread non-trigger layers marked `None`, serialized as JSON `null`),
+/// `applied = Some(verdict.dose)`, `mode = "auto"`, and `reading = Some((i, verdict.reading_dot))`
+/// when a prompt-specific reading decided `armed`.
 // TODO(rusty-bends-overhaul): every prompt-boundary steering frame on Direct has `prompt == true`,
 // `step == 0`, `gen_from == 0`, `dot.len() == 1`, `dot[0].len() == patch.layers.len()`, and
 // `applied == Some(verdict.dose)`.
@@ -730,11 +731,11 @@ pub(crate) fn prompt_steer_frame(
     base: u64,
 ) -> crate::nic::insight::SteerFrame {
     let n_layers = patch.layers.len();
-    let mut dot = vec![0.0f32; n_layers];
-    let mut norm = vec![0.0f32; n_layers];
+    let mut dot = vec![None; n_layers];
+    let mut norm = vec![None; n_layers];
     if patch.trigger < n_layers {
-        dot[patch.trigger] = verdict.trigger_dot;
-        norm[patch.trigger] = verdict.norm;
+        dot[patch.trigger] = Some(verdict.trigger_dot);
+        norm[patch.trigger] = Some(verdict.norm);
     }
     let fired = u32::from(verdict.armed);
     crate::nic::insight::SteerFrame {
@@ -2194,8 +2195,8 @@ pub(crate) mod tests {
             crate::nic::insight::Item::Steer(f) => {
                 assert!(f.prompt);
                 assert_eq!((f.step, f.gen_from, f.mode), (0, 0, "auto"));
-                assert_eq!(f.dot, vec![vec![0.0, 0.75]]);
-                assert_eq!(f.norm, vec![vec![0.0, 15.0]]);
+                assert_eq!(f.dot, vec![vec![None, Some(0.75)]]);
+                assert_eq!(f.norm, vec![vec![None, Some(15.0)]]);
                 assert_eq!(f.applied, Some(1.25));
                 assert_eq!(f.alpha, vec![1.25]);
                 assert_eq!((f.armed, f.fired, f.fired_all, f.rows_all, f.saturated), (true, 1, 1, 1, 1));

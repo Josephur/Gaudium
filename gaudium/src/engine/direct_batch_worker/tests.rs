@@ -2060,7 +2060,7 @@ fn auto_steer_prompt_frame_counts_isolates_lanes_and_handles_cancel_and_resume()
             Item::Steer(f) => {
                 assert!(f.prompt && f.armed && f.mode == "auto");
                 assert_eq!(f.applied, Some(2.5));
-                assert_eq!(f.dot, vec![vec![9.5]]);
+                assert_eq!(f.dot, vec![vec![Some(9.5)]]);
             }
             other => panic!("expected prompt SteerFrame, got {other:?}"),
         }
@@ -2159,8 +2159,8 @@ fn auto_steer_prompt_frame_counts_isolates_lanes_and_handles_cancel_and_resume()
         assert!(tap1.take_no_readout().is_none());
         match (&f0[0], &f1[0]) {
             (Item::Steer(a), Item::Steer(b)) => {
-                assert!(a.prompt && a.armed && a.applied == Some(2.5) && a.dot == vec![vec![9.5]]);
-                assert!(b.prompt && !b.armed && b.applied == Some(0.0) && b.dot == vec![vec![-1.5]]);
+                assert!(a.prompt && a.armed && a.applied == Some(2.5) && a.dot == vec![vec![Some(9.5)]]);
+                assert!(b.prompt && !b.armed && b.applied == Some(0.0) && b.dot == vec![vec![Some(-1.5)]]);
             }
             other => panic!("expected isolated SteerFrames, got {other:?}"),
         }

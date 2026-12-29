@@ -465,6 +465,39 @@ test('a Direct prompt-only steering frame sets statusWord and survives steerSnap
   assert.equal(emptySteerNote(null, false, 'tension'), 'The next reply is shaded token by token.');
 });
 
+test('unread layers stay null and distinct from real 0.0 readings in cells, verdict, and snapshots', () => {
+  const info = steerOffered(props({ apply: { wired: true, why: '' } }));
+  const seg = {};
+  const f = {
+    step: 0, from: 0,
+    dot: [[null, 8.0, 0.0], [null, 4.0, null]],
+    norm: [[null, 20.0, 15.0], [null, 18.0, null]],
+    alpha_in: 0, alpha: [1.0, 1.0], armed: true, fired: 1, fired_all: 1, rows_all: 2,
+    mode: 'auto', sat: 0, core_us: 0, applied: 1.0,
+  };
+  assert.equal(applySteer(seg, { steer: [f] }, ['a', 'b']), true);
+  const st = seg.insight.steer;
+  // Unread layer 0 returns null; real 0.0 on layer 2 returns a cell with pre === 0.
+  assert.equal(cell(st, info, 0, 0), null);
+  assert.equal(cellHeat(cell(st, info, 0, 0), 'pre'), 0);
+  const realZero = cell(st, info, 0, 2);
+  assert.ok(realZero);
+  assert.equal(realZero.pre, 0);
+  assert.equal(realZero.norm, 15);
+  // Trigger layer tension and reply verdict work cleanly while skipping null layers.
+  assert.ok(tension(st, info, 0) > 0.5);
+  const v = verdict(st, info);
+  assert.equal(v.at, 'reply');
+  assert.equal(v.token, 0);
+  assert.equal(v.peakLayer, 15);
+  // Snapshot preserves null instead of coercing to 0.
+  const snap = steerSnapshot(st, info);
+  assert.deepEqual(snap.dot, [[null, 8, 0], [null, 4, null]]);
+  assert.deepEqual(snap.norm, [[null, 20, 15], [null, 18, null]]);
+  assert.equal(cell(snap, snap.info, 0, 0), null);
+  assert.equal(cell(snap, snap.info, 0, 2).pre, 0);
+});
+
 test('live weight changes are model-wide and never turn on token readouts', () => {
   assert.equal(insightWanted({ weight_patch: { available: ['study'] } }, {}), false);
   assert.deepEqual(weightBody('small', 'study', 0.25), { model: 'small', weights: { name: 'study', strength: 0.25 } });

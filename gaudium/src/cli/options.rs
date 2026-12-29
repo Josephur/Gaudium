@@ -690,7 +690,7 @@ pub(super) fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
         let (pframe, sframes): (Vec<_>, Vec<_>) = sframes.into_iter().partition(|f| f.prompt);
         if let Some(f) = pframe.first() {
             let by = f.reading.map(|(i, _)| i);
-            let x = f.reading.map_or_else(|| f.dot.first().and_then(|r| r.get(p.trigger)).copied().unwrap_or(0.0), |(_, x)| x);
+            let x = f.reading.map_or_else(|| f.dot.first().and_then(|r| r.get(p.trigger)).copied().flatten().unwrap_or(0.0), |(_, x)| x);
             eprintln!(
                 "[gaudium] steering: the prompt's {} reads {x:.3} at layer {} (threshold {:.3}; mode {}{}); the reply begins with dose {:.3}",
                 by.and_then(|i| p.prompt.get(i)).map_or("last token".to_string(), |r| format!("token {} before the last ('{}')", r.back, r.name)),
@@ -703,8 +703,17 @@ pub(super) fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
         }
         let rows: usize = sframes.iter().map(|f| f.dot.len()).sum();
         let us: f64 = sframes.iter().map(|f| f64::from(f.core_us)).sum();
-        let over = sframes.iter().flat_map(|f| f.dot.iter()).filter(|r| f64::from(r[p.trigger]) > trig.dir.threshold).count();
-        let top = sframes.iter().flat_map(|f| f.dot.iter()).map(|r| r[p.trigger]).fold(f32::NEG_INFINITY, f32::max);
+        let over = sframes
+            .iter()
+            .flat_map(|f| f.dot.iter())
+            .filter_map(|r| r.get(p.trigger).copied().flatten())
+            .filter(|&d| f64::from(d) > trig.dir.threshold)
+            .count();
+        let top = sframes
+            .iter()
+            .flat_map(|f| f.dot.iter())
+            .filter_map(|r| r.get(p.trigger).copied().flatten())
+            .fold(f32::NEG_INFINITY, f32::max);
         let sat: u64 = sframes.iter().map(|f| u64::from(f.saturated)).sum();
         let stale = tap.stale_of(gaudium::nic::insight::Feature::Steer);
         eprintln!(
@@ -714,12 +723,19 @@ pub(super) fn print_insight(tap: &gaudium::nic::insight::InsightTap) {
             p.layers.len(),
             trig.dir.threshold,
             trig.layer,
-            if rows > 0 { top } else { 0.0 }
+            if top.is_finite() { top } else { 0.0 }
         );
         if std::env::var("GAUDIUM_RADAR_DUMP").is_ok_and(|v| v == "1") {
             for f in &sframes {
                 for (i, row) in f.dot.iter().enumerate() {
-                    let s: Vec<String> = row.iter().zip(&f.norm[i]).map(|(d, n)| format!("{d:.3}/{n:.3}")).collect();
+                    let s: Vec<String> = row
+                        .iter()
+                        .zip(&f.norm[i])
+                        .map(|(d, n)| match (d, n) {
+                            (Some(d), Some(n)) => format!("{d:.3}/{n:.3}"),
+                            _ => "-".to_string(),
+                        })
+                        .collect();
                     let applied = f.applied.map_or(String::new(), |a| format!(" applied {a:.3}"));
                     eprintln!("STEER-ROW {} {} {} dose {:.3}{applied} {}", f.step, f.gen_from + i as u64, f.mode, f.alpha[i], s.join(","));
                 }

@@ -54,8 +54,10 @@ pub struct SteerFrame {
     pub base: u64,
     pub gen_from: u64,
     /// `dot[row][layer]`: the hidden row's `h . r`; `norm[row][layer]`: its length `|h|`.
-    pub dot: Vec<Vec<f32>>,
-    pub norm: Vec<Vec<f32>>,
+    /// `None` marks a layer whose row was not kept/read for this frame (serialized as JSON `null`,
+    /// distinct from a real `Some(0.0)` measurement).
+    pub dot: Vec<Vec<Option<f32>>>,
+    pub norm: Vec<Vec<Option<f32>>>,
     /// The lane's dose before the step's rows, and after each of them (the dose a projection
     /// takes for the token that follows the row).
     pub alpha_in: f32,
@@ -315,8 +317,8 @@ mod tests {
                 step: 0,
                 base: 0,
                 gen_from: from,
-                dot: vec![vec![1.0, 2.0]; n],
-                norm: vec![vec![3.0, 4.0]; n],
+                dot: vec![vec![Some(1.0), Some(2.0)]; n],
+                norm: vec![vec![Some(3.0), Some(4.0)]; n],
                 alpha_in: 0.0,
                 alpha: vec![0.5; n],
                 armed: true,

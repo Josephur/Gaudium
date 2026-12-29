@@ -1388,6 +1388,7 @@ impl Client {
                         let bit = match code {
                             RADAR => 1,
                             PROBES => 2,
+                            STEER => 4,
                             _ => return Err(bad("unknown Direct block frame")),
                         };
                         let Some(tap) = p.insight.as_ref().filter(|_| pos > 0 && seen & bit == 0)

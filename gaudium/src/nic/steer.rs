@@ -255,8 +255,8 @@ pub fn frame(steering: &Steering, s: &StepJob, cells: &[Vec<SteerCell>], alpha_i
         step: s.step,
         base: s.base,
         gen_from: s.gen_from,
-        dot: cells.iter().map(|row| row.iter().enumerate().map(|(l, c)| p.reading(l, c.dot)).collect()).collect(),
-        norm: cells.iter().map(|row| row.iter().map(|c| p.norm(c.norm)).collect()).collect(),
+        dot: cells.iter().map(|row| row.iter().enumerate().map(|(l, c)| Some(p.reading(l, c.dot))).collect()).collect(),
+        norm: cells.iter().map(|row| row.iter().map(|c| Some(p.norm(c.norm))).collect()).collect(),
         alpha_in: dose_real(alpha_in),
         alpha: doses.iter().map(|&d| dose_real(d)).collect(),
         armed: last.armed,
@@ -368,16 +368,17 @@ fn run(steering: Arc<Steering>, setup: SteerSetup, core: Arc<Mutex<CoreLink>>, r
                         let p = &steering.patch;
                         let read = PromptRead { dot: p.prompt_reading(pj.reading, cell.dot), norm: p.norm(cell.norm), armed: step.armed, core_us };
                         if let Some(t) = &pj.tap {
-                            // one row, the trigger layer's reading in its place among the layers
-                            let mut dot = vec![0.0; setup.layers as usize];
-                            let mut norm = vec![0.0; setup.layers as usize];
-                            dot[trigger] = read.dot;
-                            norm[trigger] = read.norm;
+                            // one row, the trigger layer's reading in its place among the layers;
+                            // unread layers stay `None` (JSON `null`) so callers distinguish them from 0.0
+                            let mut dot = vec![None; setup.layers as usize];
+                            let mut norm = vec![None; setup.layers as usize];
+                            dot[trigger] = Some(read.dot);
+                            norm[trigger] = Some(read.norm);
                             if pj.reading.is_some() {
                                 // (the trigger layer's own reading of the row, which says what the
                                 // projection takes out of it: read, not run through the rule)
                                 match setup.step(&mut c, &vec![at; setup.layers as usize], pj.stride, &[0], pj.lane as u32, false) {
-                                    Ok((own, _)) => dot[trigger] = own.cells.first().and_then(|r| r.get(trigger)).map_or(0.0, |c| p.reading(trigger, c.dot)),
+                                    Ok((own, _)) => dot[trigger] = Some(own.cells.first().and_then(|r| r.get(trigger)).map_or(0.0, |c| p.reading(trigger, c.dot))),
                                     Err(_) => dead = !c.may_work(),
                                 }
                             }
@@ -545,10 +546,10 @@ mod tests {
         let f = frame(&s, &job, &cells, 0, &[128, 256], &last, 1, fw::SM_AUTO, 2, 38.5);
         assert_eq!((f.step, f.gen_from, f.base), (7, 12, 0));
         assert_eq!((f.dot.len(), f.dot[0].len(), f.norm[1].len()), (2, 2, 2));
-        assert_eq!(f.dot[0][0], s.patch.reading(0, 1000));
-        assert_eq!(f.dot[0][1], s.patch.reading(1, -500));
+        assert_eq!(f.dot[0][0], Some(s.patch.reading(0, 1000)));
+        assert_eq!(f.dot[0][1], Some(s.patch.reading(1, -500)));
         // sqrt(16 * 16) values of 2^(128 - 134)
-        assert_eq!(f.norm[0][0], 16.0 / 64.0);
+        assert_eq!(f.norm[0][0], Some(16.0 / 64.0));
         assert_eq!((f.alpha_in, f.alpha.clone()), (0.0, vec![0.5, 1.0]));
         assert_eq!((f.armed, f.fired, f.fired_all, f.rows_all, f.mode, f.saturated, f.core_us), (true, 1, 3, 14, "auto", 2, 38.5));
         assert_eq!((mode_word(fw::SM_OFF), mode_word(fw::SM_MANUAL)), ("off", "manual"));

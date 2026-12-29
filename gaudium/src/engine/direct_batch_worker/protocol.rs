@@ -52,6 +52,7 @@ pub(super) const READOUT: u8 = 18;
 pub(super) const UNREAD: u8 = 27;
 pub(super) const RADAR: u8 = 19;
 pub(super) const PROBES: u8 = 20;
+pub(super) const STEER_FRAME: u8 = 31;
 /// Asks for the soft tokens of the last request's clips; the answer has the same tag.
 pub(super) const CLIP_ROWS: u8 = 21;
 /// What the last step of a one-lane request did, behind its tokens.
@@ -84,8 +85,8 @@ pub(super) const AHEAD: u32 = 1;
 /// The parent's side of a request's readouts.
 #[derive(Default)]
 pub(super) struct Readouts {
-    /// The first step a radar and a probe frame may still belong to, and its first reply token.
-    pub(super) next: [(u64, u64); 2],
+    /// The first step a radar, probe, or steering frame may still belong to, and its first reply token.
+    pub(super) next: [(u64, u64); 3],
 }
 
 impl Readouts {
@@ -96,6 +97,7 @@ impl Readouts {
         let (kind, next) = match link.code()? {
             RADAR => (taps::Kind::Radar, &mut self.next[0]),
             PROBES => (taps::Kind::Probes, &mut self.next[1]),
+            STEER_FRAME => (taps::Kind::Steer, &mut self.next[2]),
             _ => return Err(bad("unknown worker readout")),
         };
         let end = offset.checked_add(rows).filter(|&end| rows > 0 && end <= generated as u64);
@@ -138,6 +140,7 @@ pub(super) fn send_readout(link: &mut Link, base: u64, item: Item) -> io::Result
     taps::write_items(&mut link.write, [item], true, |kind| match kind {
         taps::Kind::Radar => RADAR,
         taps::Kind::Probes => PROBES,
+        taps::Kind::Steer => STEER_FRAME,
     })
 }
 
