@@ -77,7 +77,9 @@ The launching thread waits for a queue waiter to arm its parent-death signal and
 the exec handoff. The native fixtures exercise a full descriptor table, automatic reaping,
 closed streams, inherited signals, both launch paths and repeated failed lookups.
 
-A child starts with the blocked signals of the thread that launches it, in both builds, and with the default action for SIGPIPE. Only a queue waiter differs: SIGTERM is open and has its default action there, so that its owner's stop and the parent-death signal always end it.
+A child inherits the launching thread's signal mask and starts with the default action for SIGPIPE.
+The native OpenRattle launcher also unblocks SIGTERM and restores its default action for a queue
+waiter. The Cargo launcher arms the waiter's parent-death signal and leaves its signal mask unchanged.
 
 Captured helper output is limited to 16 MiB per stream in the native backend. A read failure or overflow stops and reaps the child. Worker sockets and redirected files do not use these capture buffers. The host link and process operations are outside the proof scope.
 
@@ -91,6 +93,17 @@ stream_check=$(tools/rattle/native stream-check)
 ```
 
 Both builds exercise the same copy routine on disjoint buffers around the 16 KiB cutoff, on all 4,096 source and destination alignments modulo 64, and on large transfers. The native build uses an assembly loop for whole lines. The guard bytes check for writes outside the destination. These are unproved host checks and do not measure DMA or device throughput.
+
+## Isolated video decoder checks
+
+Run `cargo test --locked -p gaudium-video --features test-support --test decoder_process` from `gaudium/`. To run the same checks with native OpenRattle, use the repository root.
+
+```sh
+decoder_check=$(tools/rattle/native decoder-check)
+"$decoder_check"
+```
+
+The decoder runs in a child with a fixed data limit plus its frame budget. OpenRattle counts its generic code tables against this limit at startup. The decoder check reserves 16 MiB for those tables and leaves the sandbox limits intact. It exercises valid and damaged video, cancellation, descriptor isolation and termination on excess memory use. The test-only child commands are confined to this contract. The native link is unproved.
 
 ## Rapid experiment commands
 

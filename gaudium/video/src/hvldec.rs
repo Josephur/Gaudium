@@ -1378,7 +1378,7 @@ struct VideoSession<O: VideoCodecOps> {
 impl<O: VideoCodecOps> VideoSession<O> {
     fn open(api: Arc<HvldecApi>, opts: HvldecSessionOptions) -> Result<Self, MediaError> {
         let mut param = Box::new(O::Param::default());
-        O::init_param(&mut param, opts);
+        O::init_param(&mut *param, opts);
         let mut dec_cfg = Box::new(O::Cfg::default());
         let mut dec_inst: *mut c_void = std::ptr::null_mut();
 
@@ -1391,7 +1391,7 @@ impl<O: VideoCodecOps> VideoSession<O> {
             )));
         }
 
-        let p_dwl = O::read_dwl_ptr(&param);
+        let p_dwl = O::read_dwl_ptr(&*param);
         // SAFETY: `p_dwl` was just initialized inside `Open` with zero linear allocs so far.
         if let Err(e) = unsafe { configure_dwl_memory_mode(p_dwl, opts.use_host_ram) } {
             // SAFETY: Close already opened instance on error.
