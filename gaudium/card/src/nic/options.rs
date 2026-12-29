@@ -381,33 +381,6 @@ pub fn several_models() -> bool {
         .unwrap_or_else(|| SEVERAL_MODELS.load(Ordering::Relaxed))
 }
 
-#[test]
-fn planned_apart_scopes_several_models_and_load_notes_across_return_and_panic() {
-    let before = load_notes();
-    planned_apart(|| {
-        set_several_models(false);
-        assert!(!several_models());
-        planned_apart(|| {
-            set_several_models(true);
-            assert!(several_models());
-            note_off("--speculative-flag", "speculative reason".into());
-            leave_off("spec-model", &["--speculative-leave"], "speculative leave").unwrap();
-        });
-        assert!(!several_models());
-        let panicked = std::panic::catch_unwind(|| {
-            planned_apart(|| {
-                set_several_models(true);
-                note_off("--panic-flag", "panic reason".into());
-                assert!(several_models());
-                panic!("simulated speculative planner failure");
-            });
-        });
-        assert!(panicked.is_err());
-        assert!(!several_models());
-    });
-    assert_eq!(load_notes(), before);
-}
-
 /// Records that the load running now serves its model without `flag`, which was asked for
 /// (`engine::option_support`): the start log and `/props` say so.
 pub fn note_off(flag: &'static str, why: String) {
@@ -864,6 +837,33 @@ mod tests {
         let (cap_o, _) = take_all(v(&["gaudium", CAPTURE_FLAG, "/tmp/out", CAPTURE_TENSORS_FLAG, "L0_out"])).unwrap();
         let cap = untapped_reason_with(&cap_o, "embedding", "no decode steps", |_flag, _why| Ok(true));
         assert!(cap.is_err());
+    }
+
+    #[test]
+    fn planned_apart_scopes_several_models_and_load_notes_across_return_and_panic() {
+        let before = load_notes();
+        planned_apart(|| {
+            set_several_models(false);
+            assert!(!several_models());
+            planned_apart(|| {
+                set_several_models(true);
+                assert!(several_models());
+                note_off("--speculative-flag", "speculative reason".into());
+                leave_off("spec-model", &["--speculative-leave"], "speculative leave").unwrap();
+            });
+            assert!(!several_models());
+            let panicked = std::panic::catch_unwind(|| {
+                planned_apart(|| {
+                    set_several_models(true);
+                    note_off("--panic-flag", "panic reason".into());
+                    assert!(several_models());
+                    panic!("simulated speculative planner failure");
+                });
+            });
+            assert!(panicked.is_err());
+            assert!(!several_models());
+        });
+        assert_eq!(load_notes(), before);
     }
 }
 

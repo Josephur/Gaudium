@@ -23,13 +23,27 @@ impl Checkpoint {
         Self(dir)
     }
 
-    fn reject(&self, args: &[&str], env: &[(&str, &str)]) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
-            .env_remove("GAUDIUM_H6")
+    /// Build a subprocess command isolated from host device/control-node discovery and
+    /// inherited serving environment variables using a nonexistent fixture path.
+    fn isolated_command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+        cmd.env_remove("GAUDIUM_H6")
             .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
             .env_remove("GAUDIUM_QUEUE_CONFIG")
+            .env_remove("GAUDIUM_MODEL_REGISTRY")
+            .env_remove("GAUDIUM_CARDS")
+            .env_remove("IG_PCI")
+            .env_remove("GAUDIUM_CARD_LAUNCH")
+            .env_remove("GAUDI_CARD_ACCEL_INDEX")
+            .env("GAUDIUM_CARD_CONTROL", self.0.join("missing-card-control"))
+            .env("GAUDIUM_KERNELS", self.0.join("missing-kernels"));
+        cmd
+    }
+
+    fn reject(&self, args: &[&str], env: &[(&str, &str)]) -> String {
+        let out = self
+            .isolated_command()
             .env("GAUDIUM_MODEL", &self.0)
-            .env("GAUDIUM_KERNELS", self.0.join("missing-kernels"))
             .envs(env.iter().copied())
             .args(args)
             .output()
@@ -323,12 +337,9 @@ fn serve_registry_only_startup_routes_persisted_aliases_through_direct() {
     std::fs::write(q3.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
 
     let reject_no_cli_model = |args: &[&str], env: &[(&str, &str)]| -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
-            .env_remove("GAUDIUM_H6")
+        let out = c
+            .isolated_command()
             .env_remove("GAUDIUM_MODEL")
-            .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
-            .env_remove("GAUDIUM_QUEUE_CONFIG")
-            .env("GAUDIUM_KERNELS", c.0.join("missing-kernels"))
             .env("GAUDIUM_MODEL_REGISTRY", &reg)
             .envs(env.iter().copied())
             .args(args)
@@ -491,12 +502,9 @@ fn serve_image_only_cli_startup_evaluates_registry_and_binds_direct_text_aliases
     std::fs::write(q3.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
 
     let reject_img_cli = |args: &[&str], env: &[(&str, &str)]| -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
-            .env_remove("GAUDIUM_H6")
+        let out = c
+            .isolated_command()
             .env_remove("GAUDIUM_MODEL")
-            .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
-            .env_remove("GAUDIUM_QUEUE_CONFIG")
-            .env("GAUDIUM_KERNELS", c.0.join("missing-kernels"))
             .env("GAUDIUM_MODEL_REGISTRY", &reg)
             .envs(env.iter().copied())
             .args(args)
@@ -560,6 +568,46 @@ fn serve_image_only_cli_startup_evaluates_registry_and_binds_direct_text_aliases
         &[],
     );
     assert!(bad_ctx.contains("multiple of 4096"), "{bad_ctx}");
+
+    // 4. Managed image-only startup with an empty pending registry must not probe HBM
+    // (even on a multi-control-node host without GAUDIUM_CARD_CONTROL) and must not
+    // promote `pending` -> `active` when `images::serve` fails before binding its listener.
+    let prior_active = "# prior accepted registry sentinel\n";
+    std::fs::write(reg.join("active"), prior_active).unwrap();
+    std::fs::write(&pending, "").unwrap();
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = occupied.local_addr().unwrap().port().to_string();
+    let out = c
+        .isolated_command()
+        .env_remove("GAUDIUM_MODEL")
+        .env_remove("GAUDIUM_CARD_CONTROL")
+        .env_remove("GAUDIUM_KERNELS")
+        .env("GAUDIUM_MODEL_REGISTRY", &reg)
+        .args([
+            "--serve",
+            "--lazy",
+            "--model",
+            &img_arg,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port,
+        ])
+        .output()
+        .unwrap();
+    drop(occupied);
+    assert!(!out.status.success());
+    let img_err = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        !img_err.contains("GAUDIUM_CARD_CONTROL") && !img_err.contains("this machine has"),
+        "empty managed image-only startup must not probe HBM: {img_err}"
+    );
+    assert!(!pending.exists() && reg.join("trial").exists());
+    assert_eq!(
+        std::fs::read_to_string(reg.join("active")).unwrap(),
+        prior_active,
+        "failed image fallback must not promote pending trial to active"
+    );
 }
 
 #[test]
@@ -628,15 +676,10 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
     std::fs::write(&valid_h6, b"h6").unwrap();
 
     let run = |args: &[String], env: &[(&str, &str)]| -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
-            .env_remove("GAUDIUM_H6")
+        let out = c
+            .isolated_command()
             .env_remove("GAUDIUM_MODEL")
-            .env_remove("GAUDIUM_MODEL_REGISTRY")
-            .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
-            .env_remove("GAUDIUM_QUEUE_CONFIG")
             .env_remove("GAUDIUM_FP8_ACT")
-            .env("GAUDIUM_CARD_CONTROL", c.0.join("no-card"))
-            .env("GAUDIUM_KERNELS", c.0.join("missing-kernels"))
             .envs(env.iter().copied())
             .args(args)
             .output()
@@ -709,7 +752,9 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
                 args.extend(extra.iter().map(|s| s.to_string()));
                 let err = run(&args, &envs);
                 assert!(
-                    err.contains(needle) && !err.contains("activation scales"),
+                    err.contains(needle)
+                        && !err.contains("activation scales")
+                        && !err.contains("--q4-direct-nic"),
                     "{selector_mode} {lane_flags:?} {extra:?}: {err}"
                 );
                 assert!(
@@ -721,12 +766,13 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
     }
 
     // 2. Positive controls without selectors (multi-lane & mixed) and with reports+token (single-lane):
-    // all pass Qwen4 option validation and reach the FP8 Qwen3 calibration check (no card opened).
-    for (lane_flags, extra) in [
-        (vec!["--parallel", "2", "--parallel", "q3=1"], vec![]),
-        (vec!["--parallel", "1", "--parallel", "b=2"], vec![]),
-        (vec!["--parallel", "1"], vec!["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"]),
-        (vec!["--parallel", "2", "--parallel", "q3=1", "--parallel", "a=1", "--parallel", "b=1"], vec!["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"]),
+    // all pass Qwen4 option validation and reach the FP8 Qwen3 calibration gate (pre-calibration
+    // lane firmware preflight on hosts without staged firmware, or `first_scales::ensure`).
+    for (lane_flags, extra, has_q4_batch) in [
+        (vec!["--parallel", "2", "--parallel", "q3=1"], vec![], true),
+        (vec!["--parallel", "1", "--parallel", "b=2"], vec![], true),
+        (vec!["--parallel", "1"], vec!["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"], false),
+        (vec!["--parallel", "2", "--parallel", "q3=1", "--parallel", "a=1", "--parallel", "b=1"], vec!["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"], false),
     ] {
         let mut args: Vec<String> = vec![
             "--serve".into(), "--lazy".into(), "--no-vision".into(),
@@ -741,7 +787,9 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
         args.extend(lane_flags.iter().map(|s| s.to_string()));
         args.extend(extra.iter().map(|s| s.to_string()));
         let err = run(&args, &[]);
-        assert!(err.contains("activation scales"), "{lane_flags:?} {extra:?}: {err}");
+        let reached_gate = err.contains("activation scales")
+            || (has_q4_batch && err.contains("--q4-direct-nic"));
+        assert!(reached_gate, "{lane_flags:?} {extra:?}: {err}");
     }
 
     // 3. Supported standalone single-lane diagnostic path is preserved, and bogus plan fails with
@@ -848,8 +896,8 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
             "--max-ctx".into(), "8192".into(), "--parallel".into(), "1".into(),
             "--card-queue".into(), queue_tool.to_string_lossy().into(),
             "--card-queue-dir".into(), queue_dir.to_string_lossy().into(),
-            "--model".into(), q3_arg,
-            "--model".into(), a_arg,
+            "--model".into(), q3_arg.clone(),
+            "--model".into(), a_arg.clone(),
             "--h6".into(), valid_h6.to_string_lossy().into(),
         ],
         &[("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
@@ -882,7 +930,7 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
         &[
             "--serve".into(), "--lazy".into(), "--no-vision".into(),
             "--max-ctx".into(), "8192".into(),
-            "--model".into(), img_arg,
+            "--model".into(), img_arg.clone(),
             "--h6".into(), valid_h6.to_string_lossy().into(),
         ],
         &[("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
@@ -890,5 +938,111 @@ fn serve_qwen4_routed_reader_and_schedule_validate_before_calibration_and_reload
     assert!(
         img_allow_batch.contains("Direct alias reg-batch: the card's HBM size is unknown"),
         "image-only managed startup should bind and admit persisted multi-lane Qwen4 alias: {img_allow_batch}"
+    );
+
+    // 6. Conflicting legacy selectors with restored registry entries (including without
+    // GAUDIUM_CARD_CONTROL on multi-card hosts) fail closed before consuming `pending`,
+    // probing HBM, or calibrating.
+    let run_no_ctrl = |args: &[String], env: &[(&str, &str)]| -> String {
+        let out = c
+            .isolated_command()
+            .env_remove("GAUDIUM_MODEL")
+            .env_remove("GAUDIUM_FP8_ACT")
+            .env_remove("GAUDIUM_CARD_CONTROL")
+            .envs(env.iter().copied())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    std::fs::write(reg.join("active"), format!("{pending_line}\n")).unwrap();
+    for (label, args, needle) in [
+        (
+            "single-q4-diagnostic-plan-with-registry",
+            vec![
+                "--serve".into(), "--lazy".into(), "--no-vision".into(),
+                "--max-ctx".into(), "4096".into(), "--parallel".into(), "1".into(),
+                "--model".into(), a_arg.clone(),
+                "--q4-direct".into(), valid_h6.to_string_lossy().into(),
+                "--q4-direct-plan".into(), "windowed".into(),
+            ],
+            "(1-lane)",
+        ),
+        (
+            "single-q4-diagnostic-reader-with-registry",
+            vec![
+                "--serve".into(), "--lazy".into(), "--no-vision".into(),
+                "--max-ctx".into(), "4096".into(), "--parallel".into(), "1".into(),
+                "--model".into(), a_arg.clone(),
+                "--q4-direct".into(), valid_h6.to_string_lossy().into(),
+                "--q4-direct-g2r1".into(), "parallel".into(),
+            ],
+            "(1-lane)",
+        ),
+        (
+            "single-q3-with-legacy-q4-selector",
+            vec![
+                "--serve".into(), "--lazy".into(), "--no-vision".into(),
+                "--max-ctx".into(), "4096".into(), "--parallel".into(), "1".into(),
+                "--model".into(), q3_arg.clone(),
+                "--q4-direct".into(), valid_h6.to_string_lossy().into(),
+            ],
+            "conflicts with the checkpoint",
+        ),
+        (
+            "single-q4-with-legacy-q3-selector",
+            vec![
+                "--serve".into(), "--lazy".into(), "--no-vision".into(),
+                "--max-ctx".into(), "4096".into(), "--parallel".into(), "1".into(),
+                "--model".into(), a_arg.clone(),
+                "--q3-direct".into(), valid_h6.to_string_lossy().into(),
+            ],
+            "conflicts with the checkpoint",
+        ),
+        (
+            "image-only-with-legacy-q4-selector",
+            vec![
+                "--serve".into(), "--lazy".into(), "--no-vision".into(),
+                "--max-ctx".into(), "4096".into(),
+                "--model".into(), img_arg,
+                "--q4-direct".into(), valid_h6.to_string_lossy().into(),
+            ],
+            "--q4-direct has no matching text alias",
+        ),
+    ] {
+        std::fs::write(&pending, format!("{batch_pending}\n")).unwrap();
+        let err = run_no_ctrl(&args, &[("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())]);
+        assert!(
+            err.contains(needle)
+                && !err.contains("GAUDIUM_CARD_CONTROL")
+                && !err.contains("this machine has")
+                && !err.contains("activation scales"),
+            "{label}: {err}"
+        );
+        assert!(pending.exists(), "{label} must fail before consuming pending");
+    }
+
+    // Valid 1-lane legacy selector + restored pending 2-lane Qwen4 entry still reports the
+    // Qwen4 batch refusal BEFORE any ambiguous multi-card control-node HBM error.
+    std::fs::write(reg.join("active"), "").unwrap();
+    std::fs::write(&pending, format!("{batch_pending}\n")).unwrap();
+    let batch_before_hbm = run_no_ctrl(
+        &[
+            "--serve".into(), "--lazy".into(), "--no-vision".into(),
+            "--max-ctx".into(), "8192".into(), "--parallel".into(), "1".into(),
+            "--model".into(), a_arg,
+            "--q4-direct".into(), valid_h6.to_string_lossy().into(),
+            "--q4-direct-g2r1".into(), "reports".into(),
+            "--q4-direct-plan".into(), "token".into(),
+        ],
+        &[("GAUDIUM_MODEL_REGISTRY", reg.to_str().unwrap())],
+    );
+    assert!(
+        batch_before_hbm.contains("Direct alias reg-batch")
+            && batch_before_hbm.contains("Qwen4 Direct batch")
+            && !batch_before_hbm.contains("GAUDIUM_CARD_CONTROL")
+            && !batch_before_hbm.contains("this machine has"),
+        "{batch_before_hbm}"
     );
 }

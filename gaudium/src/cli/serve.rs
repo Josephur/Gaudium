@@ -1161,13 +1161,14 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         (None, None) | (Some("reports"), Some("token")));
     let managed_registry = gaudium::server::registry_managed();
     let standalone_q3 = cfg.dfusion.is_none() && !managed_registry;
+    let standalone_q4 = diagnostic && !managed_registry;
     let registry_may_add_text = managed_registry
         && (cfg.models.is_empty() || image_only)
         && cfg.mock_engine.is_none()
         && !build_cache;
     if !build_cache && (cfg.mock_engine.is_none() || direct.configured()) {
         let inferred = cfg.models.len() == 1 && !direct.has_override();
-        direct.serve(&cfg.models, standalone_q3, diagnostic)?;
+        direct.serve(&cfg.models, standalone_q3, standalone_q4)?;
         if inferred {
             for (target, file) in gaudium::engine::direct_target::FAMILIES.into_iter().zip(&direct.h6) {
                 if file.is_some() {

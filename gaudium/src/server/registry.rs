@@ -141,7 +141,19 @@ pub(super) fn add_with(
     selection: Option<&mut direct::Selection>,
     admit_now: bool,
 ) -> Result<String, String> {
-    add_with_preflight(cfg, base, v, selection, admit_now, None)
+    add_with_preflight_cap(cfg, base, v, selection, admit_now, None, &super::context::capacity)
+}
+
+#[cfg(test)]
+pub(super) fn add_with_capacity(
+    cfg: &mut ServerConfig,
+    base: &Path,
+    v: &JsonValue,
+    selection: Option<&mut direct::Selection>,
+    admit_now: bool,
+    cap_of: &dyn Fn(&ServerConfig) -> Result<Option<u64>, String>,
+) -> Result<String, String> {
+    add_with_preflight_cap(cfg, base, v, selection, admit_now, None, cap_of)
 }
 
 fn add_with_preflight(
@@ -151,6 +163,26 @@ fn add_with_preflight(
     selection: Option<&mut direct::Selection>,
     admit_now: bool,
     lanes_ready: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<String, String> {
+    add_with_preflight_cap(
+        cfg,
+        base,
+        v,
+        selection,
+        admit_now,
+        lanes_ready,
+        &super::context::capacity,
+    )
+}
+
+fn add_with_preflight_cap(
+    cfg: &mut ServerConfig,
+    base: &Path,
+    v: &JsonValue,
+    selection: Option<&mut direct::Selection>,
+    admit_now: bool,
+    lanes_ready: Option<&dyn Fn() -> Result<(), String>>,
+    cap_of: &dyn Fn(&ServerConfig) -> Result<Option<u64>, String>,
 ) -> Result<String, String> {
     let id = label(field(v, "id"))?;
     if cfg.models.iter().any(|m| m.id.eq_ignore_ascii_case(id)) {
@@ -242,8 +274,16 @@ fn add_with_preflight(
     if let Some(sel) = selection {
         sel.bind_added(cfg, id, &dir)?;
         if cfg.mock_engine.is_none() && admit_now {
-            let cap = super::context::capacity(cfg)?;
-            sel.admit_added_with_preflight(cfg, id, &dir, cap, lanes_ready)?;
+            let cap = cap_of(cfg);
+            sel.admit_added_with_preflight(
+                cfg,
+                id,
+                &dir,
+                cap.clone().ok().flatten(),
+                lanes_ready,
+            )?;
+            // (a wrong option is told first: it needs no card)
+            cap?;
         }
     } else if cfg.mock_engine.is_none() {
         crate::engine::direct_target::DirectTarget::from_spec(&text, &spec)
@@ -330,7 +370,16 @@ pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, 
 pub(super) fn restore_from_with(
     cfg: &mut ServerConfig,
     base: &Path,
+    selection: Option<&mut direct::Selection>,
+) -> Result<bool, String> {
+    restore_from_with_capacity(cfg, base, selection, &context::capacity)
+}
+
+pub(super) fn restore_from_with_capacity(
+    cfg: &mut ServerConfig,
+    base: &Path,
     mut selection: Option<&mut direct::Selection>,
+    cap_of: &dyn Fn(&ServerConfig) -> Result<Option<u64>, String>,
 ) -> Result<bool, String> {
     let accepted = active(base)?;
     let trial = base.join("pending").exists();
@@ -360,6 +409,7 @@ pub(super) fn restore_from_with(
         id: String,
         is_new: bool,
         has_load: bool,
+        load_is_new: bool,
         prior_per_model: Option<ModelRunOptions>,
         prior_dfusion: Option<crate::dfusion::Options>,
     }
@@ -412,6 +462,7 @@ pub(super) fn restore_from_with(
                         id,
                         is_new: !old(line),
                         has_load: has_override,
+                        load_is_new: false,
                         prior_per_model,
                         prior_dfusion,
                     });
@@ -427,22 +478,31 @@ pub(super) fn restore_from_with(
             Err(e) => return Err(format!("model registry: {e}")),
         }
     }
-    // Stage 1B: admit additions without saved load overrides against the complete candidate
-    // model set; if an accepted entry fails and is removed, re-check until fixed point so
-    // model-count-dependent decisions stay independent of record order.
-    let admit_plain_entries = |cfg: &mut ServerConfig,
-                               selection: &mut Option<&mut direct::Selection>,
-                               added: &mut Vec<AddedEntry>|
+    // Stage 1B (include_loaded = false): admit additions without saved load overrides against
+    // the complete candidate model set. Post-Phase-2 recheck (include_loaded = true): if Phase 2
+    // removed an accepted entry and shrank the model set to <= 1, re-admit every surviving
+    // added entry (including those with saved loads) so model-count-dependent policy stays
+    // independent of record order.
+    let admit_entries = |cfg: &mut ServerConfig,
+                         selection: &mut Option<&mut direct::Selection>,
+                         added: &mut Vec<AddedEntry>,
+                         include_loaded: bool|
      -> Result<(), String> {
-        if cfg.mock_engine.is_some() || selection.is_none() {
+        let eligible = |e: &AddedEntry| include_loaded || !e.has_load;
+        if cfg.mock_engine.is_some()
+            || selection.is_none()
+            || !added.iter().any(eligible)
+        {
             return Ok(());
         }
-        let cap = context::capacity(cfg)?;
+        let mut cap = cap_of(cfg);
+        let hbm = cap.clone().ok().flatten();
+        let mut any_removed = false;
         loop {
             let mut removed = false;
             let mut i = 0;
             while i < added.len() {
-                if added[i].has_load {
+                if !eligible(&added[i]) {
                     i += 1;
                     continue;
                 }
@@ -455,9 +515,12 @@ pub(super) fn restore_from_with(
                 let verdict = selection
                     .as_deref()
                     .expect("checked Some")
-                    .admit_added(cfg, &id, &dir, cap);
+                    .admit_added(cfg, &id, &dir, hbm);
                 if let Err(err) = verdict {
-                    if added[i].is_new {
+                    let new_head = cfg.dfusion.as_ref().is_some_and(|o| {
+                        o.origin == Origin::New && fusion::selected(cfg, &id)
+                    });
+                    if added[i].is_new || new_head || (include_loaded && added[i].load_is_new) {
                         return Err(format!("model registry: {err}"));
                     }
                     let entry = added.remove(i);
@@ -471,28 +534,40 @@ pub(super) fn restore_from_with(
                 }
                 i += 1;
             }
-            if !removed {
+            if removed {
+                any_removed = true;
+            } else {
                 break;
             }
         }
+        if added.iter().any(eligible) {
+            if any_removed && cap.is_err() {
+                cap = cap_of(cfg);
+            }
+            // (a wrong option is told first: it needs no card)
+            cap?;
+        }
         Ok(())
     };
-    admit_plain_entries(cfg, &mut selection, &mut added)?;
+    admit_entries(cfg, &mut selection, &mut added, false)?;
     let mut active_selection = selection.as_deref().map(direct::scope_selection);
     let mut phase2_removed = false;
     for (id, ctx, choice) in models {
         let (new_ctx, new_choice) = (ctx.is_some_and(|c| c.1), choice.as_ref().is_some_and(|c| c.1));
         let (ctx, choice) = (ctx.map(|c| c.0), choice.map(|c| c.0));
-        let e = match with_load(cfg, &id, ctx, choice.as_ref()) {
+        let e = match with_load_cap(cfg, &id, ctx, choice.as_ref(), cap_of) {
             Ok(next) => {
                 *cfg = next;
+                if let Some(entry) = added.iter_mut().find(|d| d.id == id) {
+                    entry.load_is_new |= new_ctx || new_choice;
+                }
                 continue;
             }
             Err(e) => e,
         };
         // One of the two may go, when it is an accepted one. Beside a new one it goes only when it no longer
         // loads by itself: what the owner has just chosen is loaded as chosen or not at all.
-        let alone = |ctx, choice| with_load(cfg, &id, ctx, choice).ok();
+        let alone = |ctx, choice| with_load_cap(cfg, &id, ctx, choice, cap_of).ok();
         let context_only = || alone(ctx, None).filter(|_| choice.is_some() && !new_choice && (!new_ctx || formats::apply(cfg, &id, choice.as_ref().unwrap()).is_err()));
         let formats_only = || alone(None, choice.as_ref()).filter(|_| ctx.is_some() && choice.is_some() && !new_ctx && (!new_choice || context::with(cfg, &id, ctx.unwrap()).is_err()));
         let (kept, lost) = match context_only() {
@@ -507,6 +582,9 @@ pub(super) fn restore_from_with(
         let none = kept.is_none();
         if let Some(next) = kept {
             *cfg = next;
+            if let Some(entry) = added.iter_mut().find(|d| d.id == id) {
+                entry.load_is_new |= (lost && new_ctx) || (!lost && new_choice);
+            }
         }
         if choice.is_some() && (lost || none) {
             formats::lost(cfg, &id, e);
@@ -520,8 +598,10 @@ pub(super) fn restore_from_with(
                     selection.as_deref(),
                     cfg.models.iter().find(|m| m.id == id).map(|m| m.dir.clone()),
                 ) {
-                    let cap = context::capacity(cfg)?;
-                    if let Err(err) = sel.admit_added(cfg, &id, &dir, cap) {
+                    let cap = cap_of(cfg);
+                    if let Err(err) =
+                        sel.admit_added(cfg, &id, &dir, cap.clone().ok().flatten())
+                    {
                         if added[pos].is_new {
                             return Err(format!("model registry: {err}"));
                         }
@@ -534,20 +614,29 @@ pub(super) fn restore_from_with(
                         rollback_added(cfg, selection.as_deref_mut(), &entry);
                         active_selection = selection.as_deref().map(direct::scope_selection);
                         phase2_removed = true;
+                    } else {
+                        // (a wrong option is told first: it needs no card)
+                        cap?;
                     }
                 }
             }
         }
     }
     drop(active_selection);
-    if phase2_removed && cfg.models.len() <= 1 {
-        admit_plain_entries(cfg, &mut selection, &mut added)?;
+    if phase2_removed && !serves_several_models(cfg) {
+        admit_entries(cfg, &mut selection, &mut added, true)?;
     }
     Ok(trial)
 }
 
 /// `cfg` with the context and the formats that the registry keeps for model `id`, after the checks of a start.
-fn with_load(cfg: &ServerConfig, id: &str, ctx: Option<u64>, choice: Option<&JsonValue>) -> Result<ServerConfig, String> {
+fn with_load_cap(
+    cfg: &ServerConfig,
+    id: &str,
+    ctx: Option<u64>,
+    choice: Option<&JsonValue>,
+    cap_of: &dyn Fn(&ServerConfig) -> Result<Option<u64>, String>,
+) -> Result<ServerConfig, String> {
     let mut next = match ctx {
         Some(ctx) => context::with(cfg, id, ctx)?.0,
         None => cfg.clone(),
@@ -556,7 +645,7 @@ fn with_load(cfg: &ServerConfig, id: &str, ctx: Option<u64>, choice: Option<&Jso
         next = formats::apply(&next, id, choice)?;
     }
     // (the start itself says what it leaves out)
-    context::check(&next, id)?;
+    context::check_with(&next, id, cap_of(&next))?;
     Ok(next)
 }
 
