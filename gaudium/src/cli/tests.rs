@@ -460,7 +460,7 @@ fn score_rows_hold_the_forced_positions_whatever_the_generation_budget() {
 
     const FREE: i32 = 3;
     #[derive(Clone, Copy, PartialEq, Debug)]
-    enum Fault { None, RepeatedRow, SkippedRow, CancelInSuffix, ErrorInSuffix, Teardown }
+    enum Fault { None, RepeatedRow, SkippedRow, Truncated, CancelInSuffix, ErrorInSuffix, Teardown }
 
     /// Reads one row for each emitted token, forced or free, as the Direct engines do.
     struct Runner {
@@ -516,6 +516,9 @@ fn score_rows_hold_the_forced_positions_whatever_the_generation_budget() {
                 }
                 emit(id);
                 report.generated_tokens.push(id);
+                if self.fault == Fault::Truncated {
+                    break;
+                }
                 if at == forced.len() {
                     match self.fault {
                         Fault::CancelInSuffix => {
@@ -542,15 +545,18 @@ fn score_rows_hold_the_forced_positions_whatever_the_generation_budget() {
     let (two, three) = (file("two.txt", "7 6\n"), file("three.txt", "5,4,1\n"));
     let also = file("also.ids", "19,17");
     let scores = dir.join("rows.bin");
-    let run = |more: &[&str], fault| {
-        let replies = Arc::new(Mutex::new(Vec::new()));
+    let command = |more: &[&str]| {
         let mut args = [
             "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
             "--q4-direct", "unused-h6", "--prompt-ids", "17,19", "--precision", "bf16",
             "--score-rows", scores.to_str().unwrap(),
         ].map(str::to_owned).to_vec();
         args.extend(more.iter().map(|&s| s.to_owned()));
-        let done = super::generate::run_generate_with(&args, true, |_, _, _, _, _| {
+        args
+    };
+    let run = |more: &[&str], fault| {
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let done = super::generate::run_generate_with(&command(more), true, |_, _, _, _, _| {
             Ok(Box::new(Runner { spec: spec.clone(), fault, replies: replies.clone(), teardown: Arc::default() }))
         });
         let replies = replies.lock().unwrap().clone();
@@ -606,7 +612,8 @@ fn score_rows_hold_the_forced_positions_whatever_the_generation_budget() {
 
     // Nothing is published for a truncated reference, a row read twice or not at all, or a run that did not end well.
     for (budget, fault, expected) in [
-        ("1", Fault::None, "emitted 1 of 2 requested reference tokens"),
+        ("2", Fault::Truncated, "emitted 1 of 2 requested reference tokens"),
+        ("9", Fault::Truncated, "emitted 1 of 2 requested reference tokens"),
         ("2", Fault::RepeatedRow, "read 3 rows for 2 generated tokens"),
         ("3", Fault::RepeatedRow, "read 4 rows for 3 generated tokens"),
         ("3", Fault::SkippedRow, "teacher forcing expected 7 at position 0"),
@@ -618,6 +625,44 @@ fn score_rows_hold_the_forced_positions_whatever_the_generation_budget() {
         assert!(error.contains(expected), "{budget} {fault:?}: {error}");
         assert_unpublished();
     }
+    // A budget that ends inside the only reference is refused before the model loads, under any setting.
+    let (full, over) = (file("full.txt", &"7 ".repeat(64)), file("over.txt", &"7 ".repeat(65)));
+    for (reference, more, budget, need) in [
+        (&two, &["--max-new", "1"][..], 1, 2),
+        (&two, &["--max-new", "0"], 0, 2),
+        (&two, &["--max-new", "1", "--also-prompt-ids-file", &also], 1, 2),
+        (&two, &["--max-new", "1", "--sampling", "0", "--sampling", "0"], 1, 2),
+        (&over, &[], 64, 65),
+    ] {
+        let args = command(&[&["--force-tokens-file", reference.as_str()][..], more].concat());
+        let error = super::generate::run_generate_with(&args, true, |_, _, _, _, _| {
+            panic!("model loader reached with a budget of {budget}");
+        }).unwrap_err();
+        let expected = format!("--score-rows: --max-new {budget} ends inside the reference of {need} tokens");
+        assert!(error.contains(&expected), "{error}");
+        assert_unpublished();
+    }
+    // The default budget holds 64 forced tokens, and a longer reference runs with a budget of its length.
+    // Beside a second reference it needs none.
+    let beside = ["--also-prompt-ids-file", &also, "--force-tokens-file", &over, "--force-tokens-file", &two];
+    for (more, forced) in [
+        (&["--force-tokens-file", full.as_str()][..], vec![7; 64]),
+        (&["--force-tokens-file", &over, "--max-new", "65"], vec![7; 65]),
+        (&beside, [vec![7; 65], vec![7, 6]].concat()),
+    ] {
+        let (done, replies) = run(more, Fault::None);
+        assert_eq!((done, replies.concat()), (Ok(()), forced.clone()));
+        assert_eq!(std::fs::read(&scores).unwrap(), rows(&forced));
+        std::fs::remove_file(&scores).unwrap();
+    }
+    // Without a score file a short budget still runs, and cuts the reference short.
+    let (at, args) = (Arc::new(Mutex::new(Vec::new())), command(&["--force-tokens-file", &two, "--max-new", "1"]));
+    let unscored: Vec<String> = args.iter().filter(|a| *a != "--score-rows" && *a != scores.to_str().unwrap()).cloned().collect();
+    super::generate::run_generate_with(&unscored, true, |_, _, _, _, _| {
+        Ok(Box::new(Runner { spec: spec.clone(), fault: Fault::None, replies: at.clone(), teardown: Arc::default() }))
+    }).unwrap();
+    assert_eq!(*at.lock().unwrap(), [[7]]);
+    assert_unpublished();
     // An existing file is kept, also when there is a suffix.
     std::fs::write(&scores, "keep").unwrap();
     let error = run(&[&one[..], &["--max-new", "3"]].concat(), Fault::None).0.unwrap_err();

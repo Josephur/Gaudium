@@ -2834,8 +2834,9 @@ Generate options:
                         forces to a new file, one after another as little-endian BF16:
                         tools/quality/rows.py compares two such files (KL divergence,
                         top token, margins). About 0.5 MB a position at 248,320 tokens.
-                        Tokens generated past the reference have no row. A run that ends
-                        inside it, or fails, writes no file
+                        Tokens generated past the reference have no row. A --max-new that
+                        ends inside a single reference is refused before the model loads.
+                        A run that ends inside one later, or fails, writes no file
   --dump-logprobs <n>   With --force-tokens-file: print each forced token's log-probability
                         and the <n> likeliest tokens of its row (0 to 20) to stderr, to
                         compare two runs along one stream row by row. Requests that

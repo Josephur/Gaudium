@@ -730,6 +730,16 @@ pub(super) fn check_score_ids(kind: &str, ids: &[i32], vocab: u64) -> Result<(),
     Ok(())
 }
 
+/// `--score-rows` with one reference: `max_new` has to reach its end. (Several each run for their own length.)
+// TODO(rusty-bends-overhaul): an admitted single reference has at most `max_new` tokens.
+pub(super) fn check_score_budget(forced: &[i32], max_new: u64) -> Result<(), String> {
+    let need = forced.len() as u64;
+    if max_new < need {
+        return Err(format!("--score-rows: --max-new {max_new} ends inside the reference of {need} tokens: give at least {need}"));
+    }
+    Ok(())
+}
+
 impl Forced {
     pub(super) fn parse(v: &str) -> Result<Self, String> {
         if v == "-" {

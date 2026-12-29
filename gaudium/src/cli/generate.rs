@@ -15,8 +15,8 @@ use gaudium::tokenizer::{
 };
 
 use super::options::{
-    can_score_rows, check_direct_options, check_forced, check_note, check_score_ids, use_builtin_chat_form,
-    logprob_line, parse_sampling, parse_switch, print_insight, prompt_params, sampling_label,
+    can_score_rows, check_direct_options, check_forced, check_note, check_score_budget, check_score_ids,
+    use_builtin_chat_form, logprob_line, parse_sampling, parse_switch, print_insight, prompt_params, sampling_label,
     tapped_params, teacher_nll_from_logprobs, teacher_prefix, write_prompt_ids, CliRequest,
     Forced, MAX_PREFIX_SLOTS,
 };
@@ -1415,6 +1415,9 @@ pub(super) fn run_generate_with(
             _ => None,
         })) {
             check_score_ids("forced", ids, spec.vocab)?;
+        }
+        if let Some(ids) = &params.force_tokens {
+            check_score_budget(ids, params.max_new)?;
         }
     }
     if dump_prompt_ids {

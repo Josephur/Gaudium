@@ -1515,8 +1515,9 @@ pub(super) fn print_tail() {
          \x20                       forces to a new file, one after another as little-endian BF16:\n\
          \x20                       tools/quality/rows.py compares two such files (KL divergence,\n\
          \x20                       top token, margins). About 0.5 MB a position at 248,320 tokens.\n\
-         \x20                       Tokens generated past the reference have no row. A run that ends\n\
-         \x20                       inside it, or fails, writes no file\n\
+         \x20                       Tokens generated past the reference have no row. A --max-new that\n\
+         \x20                       ends inside a single reference is refused before the model loads.\n\
+         \x20                       A run that ends inside one later, or fails, writes no file\n\
          \x20 --dump-logprobs <n>   With --force-tokens-file: print each forced token's log-probability\n\
          \x20                       and the <n> likeliest tokens of its row (0 to 20) to stderr, to\n\
          \x20                       compare two runs along one stream row by row. Requests that\n\
