@@ -18,23 +18,41 @@ type Boxed = Box<dyn std::error::Error>;
 /// Between two reasons of one [`Teardown`].
 const THEN: &str = "; then ";
 
-/// Notes why the card must stay closed, and returns it. Every reason stays once, in the order they came:
-/// a text that tells more of one takes its place, and one that is told already adds nothing.
+/// The reasons `before` and then `why`, each once: a text that tells more of one takes its place, and one
+/// that is told already adds nothing.
+fn joined(before: String, why: &str) -> String {
+    if before.contains(why) {
+        return before;
+    }
+    let mut reasons: Vec<&str> = before.split(THEN).collect();
+    let place = reasons.iter().position(|r| why.contains(r)).unwrap_or(reasons.len());
+    reasons.retain(|r| !why.contains(r));
+    reasons.insert(place, why);
+    reasons.join(THEN)
+}
+
+/// Notes why the card must stay closed, and returns it. Every reason stays once, in the order they came
+/// ([`joined`]).
 // TODO(rusty-bends-overhaul): no reason to keep a card closed is ever taken back here.
 pub(crate) fn keep_closed(teardown: &Mutex<Option<String>>, why: impl Into<String>) -> String {
     let why = why.into();
     let mut told = teardown.lock().unwrap_or_else(|p| p.into_inner());
     let before = told.take().unwrap_or_default();
-    *told = Some(if before.contains(&why) {
-        before
-    } else {
-        let mut reasons: Vec<&str> = before.split(THEN).collect();
-        let place = reasons.iter().position(|r| why.contains(r)).unwrap_or(reasons.len());
-        reasons.retain(|r| !why.contains(r));
-        reasons.insert(place, &why);
-        reasons.join(THEN)
-    });
+    *told = Some(joined(before, &why));
     why
+}
+
+/// How two steps of a close ended that both ran, the earlier one `first`. A single error comes back as it
+/// is, and two as one text that tells each once, in this order ([`joined`]). `Result::and` would lose the
+/// later one.
+// TODO(rusty-bends-overhaul): Ok only if both steps are, and no error of either is lost.
+pub(crate) fn both<T>(first: Result<T, impl Into<Boxed>>, then: Result<(), impl Into<Boxed>>) -> Result<T, Boxed> {
+    match (first.map_err(Into::into), then.map_err(Into::into)) {
+        (first, Ok(())) => first,
+        (Ok(_), Err(e)) => Err(e),
+        // The later step may itself close several programs. Merge its causes in order.
+        (Err(first), Err(e)) => Err(e.to_string().split(THEN).fold(first.to_string(), joined).into()),
+    }
 }
 
 /// What the last request leaves of the session an owner closes as usual.
@@ -294,14 +312,8 @@ pub(crate) fn release_and_close<S, P, R: Into<Boxed>, C: Into<Boxed>>(
     let mut failed: Vec<Boxed> = settled.into_iter().filter_map(|r| Some(r.err()?.into())).collect();
     failed.extend(programs.into_iter().filter_map(|p| Some(release(&mut session, p).err()?.into())));
     failed.extend(close(session).err().map(Into::into));
-    if failed.len() < 2 {
-        return failed.pop().map_or(Ok(()), Err);
-    }
-    let told = Mutex::default();
-    for e in failed {
-        keep_closed(&told, e.to_string());
-    }
-    Err(told.into_inner().unwrap_or_else(|p| p.into_inner()).unwrap_or_default().into())
+    // Finish closing before formatting any errors.
+    failed.into_iter().fold(Ok(()), |result, e| both(result, Err(e)))
 }
 
 /// The server's side of a worker: what ended it, where a request did. A worker that closed cleanly
@@ -555,6 +567,22 @@ mod tests {
             assert_eq!(keep_closed(&teardown, why), why);
             assert_eq!(teardown.lock().unwrap().as_deref(), Some(told));
         }
+    }
+
+    #[test]
+    fn two_steps_of_a_close_tell_every_error_once() {
+        let told = |first: Result<u32, &str>, then: Result<(), &str>| both(first, then).map_err(|e| e.to_string());
+        assert_eq!(told(Ok(7), Ok(())), Ok(7));
+        assert_eq!(told(Err("release"), Ok(())), Err("release".into()));
+        assert_eq!(told(Ok(7), Err("close")), Err("close".into()));
+        assert_eq!(told(Err("release"), Err("close")), Err("release; then close".into()));
+        // (a cause that both steps give is told once, in the text that tells more)
+        assert_eq!(told(Err("lost"), Err("lost")), Err("lost".into()));
+        assert_eq!(told(Err("lost"), Err("close: lost")), Err("close: lost".into()));
+        // a single error keeps its type
+        let typed = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert!(both(Err::<(), _>(typed()), Ok::<_, Boxed>(())).unwrap_err().is::<std::io::Error>());
+        assert!(both(Ok::<_, Boxed>(()), Err(typed())).unwrap_err().is::<std::io::Error>());
     }
 
     #[test]
