@@ -70,6 +70,13 @@ impl Options {
         Ok(Some(chosen))
     }
 
+    /// Checks, without a card, that the open of a load with these options and without a staged profile takes
+    /// the images this process was started on.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn check_images(self) -> std::result::Result<(), String> {
+        self.reader.preflight()
+    }
+
     /// Only the measured multi-window schedules benefit from pacing the
     /// original command images. Leave the single token program unchanged.
     pub(super) fn streamed(self) -> bool {
