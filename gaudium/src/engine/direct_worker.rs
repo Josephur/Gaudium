@@ -26,7 +26,7 @@ use crate::{
 };
 use crate::engine::shared::prefix_cache::PrefixStats;
 use link::*;
-use gaudium_base::process::{Child, Command, Stdio};
+use gaudium_base::process::{Command, Stdio};
 use std::{
     fs::File,
     io::{self, Read, Seek},
@@ -328,7 +328,7 @@ fn spawn(
         return Err(crate::engine::direct_load::STOPPED.into());
     }
     let child = cmd.spawn().map_err(|e| e.to_string())?;
-    direct_left::started(&child, std::os::fd::AsFd::as_fd(link.socket()));
+    let child = direct_left::started(child, std::os::fd::AsFd::as_fd(link.socket()));
     // Drop the parent's copies of the child descriptors before waiting.
     drop(cmd);
     let mut worker = Worker {
@@ -425,7 +425,7 @@ enum State {
 struct Worker {
     ds: dspine::Client,
     link: Link,
-    child: Child,
+    child: direct_left::Launched,
     state: State,
     spec: ModelSpec,
     ledger: [u64; 5],

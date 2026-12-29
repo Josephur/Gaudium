@@ -493,7 +493,7 @@ pub(super) fn with_more_commands((mut report, total): (MemReport, u64), more: u6
 // TODO(rusty-bends-overhaul): socket loss, cancellation and setup errors
 // never release a grant while the opener could have work in flight.
 pub(super) fn finish_child(
-    child: &mut gaudium_base::process::Child,
+    worker: &mut super::direct_left::Launched,
     socket: &std::os::unix::net::UnixStream,
     teardown: &Teardown,
     repeats: &mut Repeats,
@@ -501,7 +501,7 @@ pub(super) fn finish_child(
     // Unblock a peer waiting for a frame or a reader. Its own thread
     // closes the session at a synchronous boundary before it exits.
     let _ = socket.shutdown(std::net::Shutdown::Both);
-    let closed = match super::direct_left::wait(child, std::time::Instant::now()) {
+    let closed = match super::direct_left::wait(worker, std::time::Instant::now()) {
         Ok(()) => repeats.closed(),
         Err(why) => Some(format!("Direct worker teardown unconfirmed ({why})")),
     };
@@ -552,16 +552,14 @@ fn take_stoppable(socket: &UnixStream) -> Option<bool> {
 }
 
 /// Waits for the first answer of a worker that loads: until its socket has something to read or it
-/// has left. A stop asked for meanwhile is passed on to it once; the worker ends its load at the
-/// next boundary, closes the device and answers with the reason.
-pub(super) fn await_start(child: &mut Child, socket: &UnixStream, stop: &LoadStop) {
-    await_start_by(child, socket, stop, crate::signals::stop_child)
-}
-
-/// The same, where `by_status` stops a worker that has not said that it can be stopped, if it can find that out.
+/// has left. A stop asked for meanwhile is passed on to it once, as soon as it has said that it can be stopped
+/// ([`tell_stoppable`], which every worker does first); the worker ends its load at the next boundary, closes the
+/// device and answers with the reason. Nothing else is taken for that word: a child that catches the signal may be
+/// a launcher, and ends or passes it on as it likes.
 // TODO(rusty-bends-overhaul): a stop request reaches a loading worker at most once and never before its
-// handler is in place, and the wait ends only with the worker's answer or its exit.
-fn await_start_by(child: &mut Child, socket: &UnixStream, stop: &LoadStop, by_status: impl Fn(&mut Child) -> bool) {
+// handler is in place, it reaches no process between the two, and the wait ends only with the worker's answer or
+// its exit.
+pub(super) fn await_start(child: &mut Child, socket: &UnixStream, stop: &LoadStop) {
     let (mut told, mut stoppable) = (false, false);
     loop {
         if crate::signals::wait_readable(socket.as_raw_fd(), 100) {
@@ -569,13 +567,13 @@ fn await_start_by(child: &mut Child, socket: &UnixStream, stop: &LoadStop, by_st
                 Some(own) => stoppable = own,
                 None => return,
             }
-        } else if !matches!(child.try_wait(), Ok(None)) {
+        } else if super::direct_left::gone(&child.try_wait()) {
             // (what it said just before it left is still there)
             take_stoppable(socket);
             return;
         }
-        if !told && stop.asked() {
-            told = if stoppable { crate::signals::terminate_child(child) } else { by_status(child) };
+        if !told && stoppable && stop.asked() {
+            told = crate::signals::terminate_child(child);
         }
     }
 }
@@ -1225,51 +1223,44 @@ mod tests {
         (child, ours)
     }
 
+    /// Every step waits for the one before it, none for a time. The signals are counted once the wait is over: one
+    /// that was sent during it is there before the line that asks for the count.
     #[test]
-    fn a_stop_reaches_a_loading_worker_once_and_its_answer_ends_the_wait() {
-        use std::io::Read;
-        // Asked before the worker catches the signal: it is told as soon as it does.
-        let (mut child, mut socket) =
-            loading("sleep 0.3; n=0; trap 'n=$((n+1))' TERM; while [ $n = 0 ]; do sleep 0.05; done; for i in 1 2 3 4 5 6; do sleep 0.05; done; echo $n >&0");
-        let stop = LoadStop::default();
-        stop.stop();
-        await_start(&mut child, &socket, &stop);
-        assert!(child.wait().unwrap().success());
-        let mut said = String::new();
-        socket.read_to_string(&mut said).unwrap();
-        assert_eq!(said, "1\n");
-    }
-
-    /// The server has no descriptor to read the worker's status with, or does not know its number.
-    #[test]
-    fn a_worker_that_says_it_can_be_stopped_is_stopped_without_its_status() {
-        use std::io::Read;
+    fn a_stop_reaches_a_worker_that_said_it_can_be_stopped_and_nobody_else() {
+        use std::io::{Read, Write};
         let word = |parent: u32| {
             let bytes: String = parent.to_le_bytes().iter().map(|b| format!("\\{b:03o}")).collect();
             format!("printf '\\245{bytes}' >&0")
         };
-        let counts = "n=0; trap 'n=$((n+1))' TERM";
-        let own = word(std::process::id());
-        // (it is asked before the word too, and must not be signalled then: it would end without an answer)
-        for (script, said) in [
-            (format!("sleep 0.3; {counts}; {own}; while [ $n = 0 ]; do sleep 0.05; done; sleep 0.3; echo $n >&0"), "1\n"),
-            // behind a launcher the word is about another process
-            (format!("{}; sleep 0.5; echo 0 >&0", word(1)), "0\n"),
-            // it answers, or leaves, right behind its word
-            (format!("{own}; echo 3 >&0"), "3\n"),
-            (format!("{own}; exit 0"), ""),
+        let (own, other) = (word(std::process::id()), word(1));
+        const CATCHES: &str = "n=0; trap 'n=$((n+1))' TERM";
+        const COUNTS: &str = "echo ready >&0; read -r _ <&0; echo $n >&0";
+        for (script, stopped, said) in [
+            // it is asked before it catches the signal, and told once however often it says that it does
+            (format!("{CATCHES}; {own}; while [ $n = 0 ]; do :; done; {own}; {COUNTS}"), true, "ready\n1\n"),
+            // a launcher that catches the signal: the word is about another process, or none came yet
+            (format!("{CATCHES}; {other}; {COUNTS}"), true, "ready\n0\n"),
+            (format!("{CATCHES}; {COUNTS}"), true, "ready\n0\n"),
+            (format!("{CATCHES}; {own}; {COUNTS}"), false, "ready\n0\n"),
         ] {
             let (mut child, mut socket) = loading(&script);
             let stop = LoadStop::default();
-            if said != "3\n" && !script.ends_with("exit 0") {
+            if stopped {
                 stop.stop();
             }
-            await_start_by(&mut child, &socket, &stop, |_| false);
+            await_start(&mut child, &socket, &stop);
+            socket.write_all(b"\n").unwrap();
             let mut answer = String::new();
             socket.read_to_string(&mut answer).unwrap();
             assert_eq!(answer, said, "{script}");
             assert!(child.wait().unwrap().success(), "{script}");
         }
+        // it leaves right behind its word
+        let (mut child, mut socket) = loading(&format!("{own}; exit 0"));
+        await_start(&mut child, &socket, &LoadStop::default());
+        let mut answer = String::new();
+        socket.read_to_string(&mut answer).unwrap();
+        assert!(answer.is_empty() && child.wait().unwrap().success());
     }
 
     #[test]
@@ -1284,7 +1275,8 @@ mod tests {
     /// The server notes that the card stays closed while the worker that told the error still lives.
     #[test]
     fn a_worker_that_stays_behind_its_error_closes_the_card_at_once() {
-        let (mut child, socket) = loading("printf gaudium-fault > /proc/$$/comm; sleep 60; :");
+        let (child, socket) = loading("printf gaudium-fault > /proc/$$/comm; sleep 60; :");
+        let mut child = crate::engine::direct_left::Launched::for_test(child);
         let (teardown, start) = (Teardown::default(), std::time::Instant::now());
         finish_child(&mut child, &socket, &teardown, &mut Repeats::alone());
         assert!(start.elapsed() < std::time::Duration::from_secs(20));

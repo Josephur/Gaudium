@@ -5,7 +5,7 @@ use super::*;
 pub(super) struct Proxy {
     pub(super) profile: WorkerProfile,
     pub(super) link: Link,
-    pub(super) child: Child,
+    pub(super) child: crate::engine::direct_left::Launched,
     pub(super) spec: ModelSpec,
     pub(super) max_ctx: u64,
     pub(super) lanes: usize,
@@ -161,7 +161,7 @@ where
         .stdout(Stdio::from(h6_file))
         .spawn()
         .map_err(|e| format!("spawn {} worker: {e}", profile.long_name))?;
-    super::super::direct_left::started(&child, std::os::fd::AsFd::as_fd(link.read.get_ref()));
+    let child = super::super::direct_left::started(child, std::os::fd::AsFd::as_fd(link.read.get_ref()));
     drop(cmd);
     let teardown: Teardown = cfg.teardown_err.clone().unwrap_or_default();
     let mut proxy = Proxy {

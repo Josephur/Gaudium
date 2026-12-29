@@ -231,15 +231,22 @@ pub fn stay_down() {
     went_wrong();
 }
 
-/// Notes a process under `pid` with a descriptor of its own.
-fn note(pid: u32, fd: std::os::fd::OwnedFd, kind: u64) {
+/// Notes a process under `pid` with a descriptor of its own. The note names this start alone while it stands: no
+/// other one can have its descriptor.
+fn note(pid: u32, fd: std::os::fd::OwnedFd, kind: u64) -> Option<u64> {
     use std::os::fd::IntoRawFd;
     let word = kind | (fd.into_raw_fd() as u64) << 32 | u64::from(pid);
     if !STARTED.iter().any(|s| s.compare_exchange(0, word, SeqCst, SeqCst).is_ok()) {
         // (it is only not let go then: the process stays for it and says so)
         forget(word);
+        return None;
     }
+    Some(word)
 }
+
+/// The note of a worker, for whoever started it.
+#[derive(Debug)]
+pub struct Note(u64);
 
 fn descriptor(word: u64) -> i32 {
     (word >> 32 & 0x7fff_ffff) as i32
@@ -252,16 +259,16 @@ fn forget(word: u64) {
 }
 
 /// This process started the worker `pid`, which closes its card and ends when `connection` does.
-pub fn started_a_worker(pid: u32, connection: std::os::fd::BorrowedFd<'_>) {
-    if let Ok(own) = connection.try_clone_to_owned() {
-        note(pid, own, 0);
-    }
+pub fn started_a_worker(pid: u32, connection: std::os::fd::BorrowedFd<'_>) -> Option<Note> {
+    note(pid, connection.try_clone_to_owned().ok()?, 0).map(Note)
 }
 
-/// The worker `pid` was started ahead of its connection, which is this one.
-pub fn connected(pid: u32, connection: std::os::fd::BorrowedFd<'_>) {
-    ended(pid);
-    started_a_worker(pid, connection);
+/// This process looks after the end of the worker itself, or has seen it. Its number may be another one's by now.
+// TODO(rusty-bends-overhaul): the end of one worker never takes the note of another one, whatever its number.
+pub fn worker_ended(Note(word): Note) {
+    if STARTED.iter().any(|s| s.compare_exchange(word, 0, SeqCst, SeqCst).is_ok()) {
+        forget(word);
+    }
 }
 
 /// This process started `pid`, not waited for yet, which never has a card and can be ended at any time.
@@ -277,11 +284,11 @@ pub fn started_a_helper(pid: u32) {
     }
 }
 
-/// This process looks after the end of `pid` itself, or has seen it.
+/// This process has seen the end of the helper `pid`.
 pub fn ended(pid: u32) {
     for s in &STARTED {
         let word = s.load(SeqCst);
-        if word != 0 && word as u32 == pid && s.compare_exchange(word, 0, SeqCst, SeqCst).is_ok() {
+        if word & HELPER != 0 && word as u32 == pid && s.compare_exchange(word, 0, SeqCst, SeqCst).is_ok() {
             forget(word);
         }
     }

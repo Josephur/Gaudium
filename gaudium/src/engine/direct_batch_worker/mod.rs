@@ -13,7 +13,7 @@ use crate::{
     model_spec::ModelSpec,
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
-use gaudium_base::process::{Child, Stdio};
+use gaudium_base::process::Stdio;
 use std::{
     fs::File,
     io,

@@ -172,9 +172,9 @@ fn card_worker() -> Result<(), String> {
 fn cluster(case: &Case) -> CardCluster {
     let listener = UnixListener::bind(case.dir.join("sock")).unwrap();
     let child = Command::new(std::env::current_exe().unwrap()).arg(CARD_WORKER).stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
-    crate::engine::direct_left::started(&child, listener.as_fd());
+    let mut child = crate::engine::direct_left::started(child, listener.as_fd());
     let (sock, _) = listener.accept().unwrap();
-    crate::engine::direct_left::connected(child.id(), sock.as_fd());
+    crate::engine::direct_left::connected(&mut child, sock.as_fd());
     let spec = WorkerOpenSpec {
         rank: 0,
         world_size: 1,
