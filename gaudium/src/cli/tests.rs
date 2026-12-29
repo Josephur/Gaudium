@@ -47,7 +47,7 @@ fn q3_calibration_check_refuses_a_foreign_table_before_prompts() {
         "--fp8-calibrate", "--model", dir.to_str().unwrap(), "--kernels", "kernels", "--q3-direct", "h6",
         "--check", path.to_str().unwrap(), "--prompt-file", dir.join("missing").to_str().unwrap(),
     ].map(str::to_string);
-    let mut turn = super::Turn::new(None, Default::default(), |_| {
+    let mut turn = super::Turn::new(None, Default::default(), |_, _| {
         panic!("turn.begin() ran on a foreign --check table");
     });
     let error = turn.offer(&["--fp8-calibrate"], |turn| super::run_fp8_calibrate(&args, turn)).unwrap().unwrap_err();
@@ -86,7 +86,7 @@ fn fp8_calibration_conflicts_return_before_turn_begin() {
         ),
     ] {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-        let mut turn = super::Turn::new(None, Default::default(), |_| {
+        let mut turn = super::Turn::new(None, Default::default(), |_, _| {
             panic!("turn.begin() ran on calibration conflict {args:?}");
         });
         let error = turn
@@ -296,7 +296,7 @@ fn generate_with(
         &Qwen3Config, &Path, Qwen4Options, Option<&Path>, Option<&Path>,
     ) -> Result<Box<dyn GenEngine>, String>,
 ) -> Result<(), String> {
-    let mut turn = super::Turn::new(task, Default::default(), |mode| assert_eq!(mode, Some("--generate")));
+    let mut turn = super::Turn::new(task, Default::default(), |mode, _| assert_eq!(mode, Some("--generate")));
     turn.offer(&["--generate"], |turn| super::generate::run_generate_with(args, turn, load))
         .expect("the line names --generate")
 }
@@ -982,7 +982,7 @@ fn direct_embed_prints_json_only_after_clean_teardown() {
                 });
             }
             let mut out = Vec::new();
-            let mut turn = super::Turn::new(task, Default::default(), |mode| {
+            let mut turn = super::Turn::new(task, Default::default(), |mode, _| {
                 assert_eq!(mode, Some("--embed"));
             });
             let result = turn
@@ -1166,7 +1166,7 @@ fn a_command_is_named_by_an_option_of_its_own_parser_never_by_a_value() {
     let began = std::cell::Cell::new(0);
     let read = |line: &str| {
         let args: Vec<String> = line.split(' ').map(str::to_string).collect();
-        let mut turn = super::Turn::new(None, Default::default(), |mode| {
+        let mut turn = super::Turn::new(None, Default::default(), |mode, _| {
             assert_eq!(mode, Some("--toy"));
             began.set(began.get() + 1);
         });
@@ -1203,7 +1203,7 @@ fn a_command_read_by_place_is_asked_for_help_anywhere_but_in_its_text() {
 fn a_line_no_parser_took_asks_for_help_only_where_help_is_no_value() {
     let asked = |line: &str, placed: bool| {
         let args: Vec<String> = line.split(' ').map(str::to_string).collect();
-        let mut turn = super::Turn::new(None, Default::default(), |_| unreachable!("no command begins"));
+        let mut turn = super::Turn::new(None, Default::default(), |_, _| unreachable!("no command begins"));
         assert_eq!(turn.offer(&["--toy"], |turn| toy(&args[1..], turn)), None, "{line}");
         turn.asked_without_a_parser(&args, placed)
     };

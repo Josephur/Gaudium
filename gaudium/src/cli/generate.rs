@@ -855,7 +855,10 @@ pub(super) fn run_generate_with(
     let read_first = if task {
         None
     } else {
-        turn.begin()?;
+        if !build_cache {
+            direct.check_inferred_front(turn.front());
+        }
+        turn.begin_as(!build_cache)?;
         Some(read_inputs()?)
     };
     let model_dir = model_dir.ok_or("missing --model <dir> (or GAUDIUM_MODEL env var)")?;
@@ -1021,7 +1024,7 @@ pub(super) fn run_generate_with(
     let inputs = match read_first {
         Some(inputs) => inputs,
         None => {
-            turn.begin()?;
+            turn.begin_as(!build_cache)?;
             read_inputs()?
         }
     };

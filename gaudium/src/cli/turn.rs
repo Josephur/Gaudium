@@ -42,8 +42,9 @@ fn is_help(word: &str) -> bool {
     matches!(word, "--help" | "-h")
 }
 
-/// What takes effect once a command is known: the global options, told the command's name.
-type Setup<'a> = Box<dyn FnOnce(Option<&str>) + 'a>;
+/// What takes effect once a command is known: the global options, told the command's name and
+/// whether it is live.
+type Setup<'a> = Box<dyn FnOnce(Option<&str>, bool) + 'a>;
 
 /// The reading of a line by one command's parser after another.
 pub(super) struct Turn<'a> {
@@ -65,7 +66,7 @@ impl<'a> Turn<'a> {
     pub(super) fn new(
         task: Option<Task>,
         front: DirectFront,
-        setup: impl FnOnce(Option<&str>) + 'a,
+        setup: impl FnOnce(Option<&str>, bool) + 'a,
     ) -> Self {
         Self { task, names: &[], named: None, help: false, asked: false, ended: false, part: false, front, setup: Some(Box::new(setup)) }
     }
@@ -129,8 +130,14 @@ impl<'a> Turn<'a> {
     /// The same, and the global options take effect: from here the command may read, write and
     /// set up.
     pub(super) fn begin(&mut self) -> Result<(), String> {
+        self.begin_as(true)
+    }
+
+    /// [`Self::begin`] for a command that can also run offline (a recipe build, the mock
+    /// engine): `live` is false where it opens no Direct owner.
+    pub(super) fn begin_as(&mut self, live: bool) -> Result<(), String> {
         let name = self.command()?;
-        self.begin_by_place(Some(name));
+        self.set_up(Some(name), live);
         Ok(())
     }
 
@@ -163,9 +170,13 @@ impl<'a> Turn<'a> {
     /// What [`Self::begin`] does for a command that reads its arguments by place: `word` is the
     /// first one.
     pub(super) fn begin_by_place(&mut self, word: Option<&str>) {
+        self.set_up(word, true);
+    }
+
+    fn set_up(&mut self, word: Option<&str>, live: bool) {
         // (one command begins in a process; a second one finds the options in effect)
         if let Some(setup) = self.setup.take() {
-            setup(word);
+            setup(word, live);
         }
     }
 }

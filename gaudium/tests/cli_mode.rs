@@ -399,8 +399,9 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
     // well-formed settings are read as before
     assert_refused(&["--generate", "--sampling", "0.7:40:0.9:0.05:7:1:0", "--invalid-test-argument"], "unknown argument");
     assert_refused(&["--serve", "--stop-limit", "320", "--stop-limit", "5", "--invalid-test-argument"], "unknown --serve flag");
-    // and a whole line of DFusion's options that is in order passes: the global option takes
-    // effect once preflight succeeds, and the run ends at what it lacks next
+    // and a whole line of DFusion's options that is in order passes: a server takes the global
+    // option once preflight succeeds and ends at what it lacks next, a generation refuses that
+    // option and ends there without it
     let whole = ["--dfusion-file", "absent", "--dfusion-max-rank", "64", "--dfusion-rank", "48", "--dfusion-sensor", "mW:absent", "--dfusion-power", "30W"];
     // without `--kernels`, `--serve` fails preflight before global setup creates placement state
     let no_kernels = [&["--check-placement", path, "--serve"][..], &whole[..]].concat();
@@ -408,17 +409,19 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
     assert!(!dir.exists(), "{no_kernels:?} created {path}");
     let df_model = Checkpoint::qwen3("dfusion-whole");
     let df_alias = format!("a={}", df_model.path());
-    for (mode, rest, by) in [
-        ("--generate", &["--prompt-file", "absent"][..], "GENERATE FAIL: read --prompt-file absent"),
+    let front = ["--check-placement", path];
+    for (front, mode, rest, by) in [
         // (only an alias an option names takes a server's other global options)
-        ("--serve", &["--model", df_alias.as_str(), "--kernels", "absent", "--h6", "absent", "--q3-direct-model", "a"][..], "--q3-direct-model needs an H6 file"),
+        (&front[..], "--serve", &["--model", df_alias.as_str(), "--kernels", "absent", "--h6", "absent", "--q3-direct-model", "a"][..], "--q3-direct-model needs an H6 file"),
+        (&front, "--generate", &["--prompt-file", "absent"], "FAIL: Direct requires --generate first"),
+        (&[], "--generate", &["--prompt-file", "absent"], "GENERATE FAIL: read --prompt-file absent"),
     ] {
-        let args = [&["--check-placement", path, mode][..], &whole[..], rest].concat();
+        let args = [front, &[mode], &whole[..], rest].concat();
         let result = output(&args);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success() && stderr.contains(by), "{args:?}: {:?} {stderr}", result.status);
-        assert!(!stderr.contains("DFusion") && dir.is_dir(), "{args:?}: {stderr}");
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!stderr.contains("DFusion") && dir.is_dir() == (mode == "--serve"), "{args:?}: {stderr}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -453,8 +456,8 @@ fn the_direct_guard_reads_options_and_never_their_values() {
         assert!(stderr.starts_with("FAIL: Direct ") && stderr.contains("without global runtime options"), "{args:?}: {stderr}");
         assert!(!dir.exists(), "{args:?} created {path}");
     }
-    // and the value of an option names no Direct engine: the global option takes effect
-    let args = ["--check-placement", path, "--generate", "--system", "--q4-direct", "--prompt-file", "absent"];
+    // and the value of an option names no Direct engine: the global option of an offline build takes effect
+    let args = ["--check-placement", path, "--generate", "--build-cache", "--system", "--q4-direct", "--prompt-file", "absent"];
     let result = output(&args);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.code() == Some(1) && stderr.contains("read --prompt-file"), "{stderr}");
@@ -720,10 +723,12 @@ fn explicit_tasks_refuse_malformed_options_before_model_access() {
     ] {
         assert_refused(args, error);
     }
+    // (an offline build takes the global option, and the value of another names no engine)
     assert_refused(
         &[
             "--no-comm-layer",
             "--generate",
+            "--build-cache",
             "--prompt-file",
             "--q4-direct",
         ],
@@ -998,8 +1003,8 @@ fn recipe_build_spellings_reach_generation_input_preflight() {
     }
 }
 
-/// A missing checkpoint ends every spelling of a generation with no score file, and the task
-/// before a global option takes effect.
+/// A missing checkpoint ends every spelling of a generation with no score file, before a global
+/// option takes effect.
 #[test]
 fn a_missing_checkpoint_publishes_no_score_file() {
     let work = Checkpoint::empty("missing-model");
@@ -1007,10 +1012,14 @@ fn a_missing_checkpoint_publishes_no_score_file() {
     let (forced, scores) = (work.0.join("forced.txt"), work.0.join("rows.bin"));
     let placement = work.0.join("placement");
     let absent = work.0.join("absent");
-    for (mode, sets_up) in [("run", false), ("--generate", true)] {
+    let front = ["--check-placement", placement.to_str().unwrap()];
+    // `run` looks at the checkpoint first. `--generate` cannot, and refuses the option by itself.
+    for (front, mode, by) in [
+        (&front[..], "run", "no config.json or params.json in"),
+        (&front, "--generate", "without global runtime options"),
+        (&[], "--generate", "no config.json or params.json in"),
+    ] {
         let args = [
-            "--check-placement",
-            placement.to_str().unwrap(),
             mode,
             "--model",
             absent.to_str().unwrap(),
@@ -1023,9 +1032,8 @@ fn a_missing_checkpoint_publishes_no_score_file() {
             "--score-rows",
             scores.to_str().unwrap(),
         ];
-        assert_refused(&args, "no config.json or params.json in");
-        assert!(!scores.exists(), "{mode}");
-        assert_eq!(placement.is_dir(), sets_up, "{mode}");
+        assert_refused(&[front, &args].concat(), by);
+        assert!(!scores.exists() && !placement.exists(), "{mode}");
     }
 }
 

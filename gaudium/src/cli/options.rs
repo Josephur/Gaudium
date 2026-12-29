@@ -79,8 +79,8 @@ impl DirectFront {
 
     /// Side-effect-free front-option-vs-mode checks so incompatible mode combinations fail
     /// before reading checkpoints, checking required paths, or installing process-wide state.
-    pub(super) fn check_mode(&self, mode: &str) {
-        if matches!(mode, "--serve" | "--generate" | "--embed" | "--fp8-calibrate") && self.firmware {
+    pub(super) fn check_mode(&self, mode: &str, live: bool) {
+        if live && matches!(mode, "--serve" | "--generate" | "--embed" | "--fp8-calibrate") && self.firmware {
             eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
             process::exit(2);
         }
@@ -95,7 +95,8 @@ impl DirectFront {
 /// effect in the returned setup, which the command calls with its name once it has read its own
 /// options (`turn.rs`): only its parser tells a request for help from a value. The command
 /// checks the returned [`DirectFront`] against those options first, before anything takes effect.
-pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl FnOnce(Option<&str>))> {
+/// The setup is also told whether the command is live: an offline one opens no Direct owner.
+pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl FnOnce(Option<&str>, bool))> {
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
@@ -308,16 +309,17 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         generation_first,
     };
     let load_only = front.load_only();
-    let setup = move |mode: Option<&str>| {
+    let setup = move |mode: Option<&str>, live: bool| {
         // Direct never stages compute firmware through the graph runtime. This guard also
-        // applies when checkpoint metadata selects every owner.
-        if matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate"))
+        // applies when checkpoint metadata selects every owner. An offline recipe build keeps
+        // its options until #795 retires it.
+        if live && matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate"))
             && (mme_firmware.is_some() || mme_buckets_v2 || nic_firmware.is_some())
         {
             eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
             process::exit(2);
         }
-        if matches!(mode, Some("--embed" | "--fp8-calibrate")) && !load_only {
+        if live && matches!(mode, Some("--embed" | "--fp8-calibrate")) && !load_only {
             eprintln!("FAIL: Direct embeddings and calibration require a standalone command without global runtime options except --load-threads");
             process::exit(2);
         }

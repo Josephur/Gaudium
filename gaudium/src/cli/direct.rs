@@ -125,6 +125,17 @@ impl DirectArgs {
         Ok(())
     }
 
+    /// Refuse global options that no Direct family takes where the checkpoint is going to name
+    /// the one owner. Its name is not needed for that, so none of them has taken effect. Only
+    /// `--generate` asks here: `run` and a server know the owner before their options take effect.
+    // TODO(rusty-bends-overhaul): an inferred standalone owner never starts behind a global
+    // option it does not take, and such an option creates or changes nothing first.
+    pub fn check_inferred_front(&self, front: &DirectFront) {
+        if !self.has_override() && self.ids.iter().all(Vec::is_empty) && !front.standalone() {
+            refuse_front();
+        }
+    }
+
     pub fn has_override(&self) -> bool {
         self.h6.iter().any(Option::is_some)
     }
@@ -133,7 +144,7 @@ impl DirectArgs {
         self.common.is_some() || self.has_override() || self.ids.iter().any(|ids| !ids.is_empty())
     }
 
-    fn default_h6(&self) -> Option<PathBuf> {
+    pub fn default_h6(&self) -> Option<PathBuf> {
         self.common.clone().or_else(|| {
             std::env::var_os("GAUDIUM_H6")
                 .filter(|p| !p.is_empty())

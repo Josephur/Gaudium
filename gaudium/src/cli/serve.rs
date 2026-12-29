@@ -948,7 +948,8 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     if build_cache && direct.configured() {
         return Err("Direct aliases require --serve without recipe builds".into());
     }
-    turn.front().check_mode("--serve");
+    let live = !build_cache && (!mock_engine || direct.configured());
+    turn.front().check_mode("--serve", live);
     if models.is_empty() {
         if let Ok(m) = env::var("GAUDIUM_MODEL") {
             if !m.is_empty() {
@@ -1100,7 +1101,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     // The checkpoints name every Direct owner that no option does.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let prompt_commit = gaudium::engine::qwen4::direct::prefill_commit_asked()?;
-    if !build_cache && (mock_engine.is_none() || direct.configured()) {
+    if live {
         let named = direct.ids.iter().any(|ids| !ids.is_empty());
         direct.serve(&models, dfusion.is_none(), diagnostic)?;
         // Apply the standalone front-option guard only to routes that actually open a standalone
@@ -1126,6 +1127,13 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
         }
     }
+    // (a text model that only the registry names takes these)
+    let defaults = gaudium::server::DirectDefaults {
+        h6: direct.default_h6(),
+        stock_nic: stock_nic.clone(),
+        cards: server_cards.clone(),
+        nemochonk_transport: Some(server_nc_transport),
+    };
     let [q3_h6, direct_h6, mg_h6, g4_h6, ik2_h6, nc_h6] = direct.h6;
     let [q3_models, direct_models, mg_models, g4_models, ik2_models, nc_models] = &direct.ids;
     // A routed server checks each selected Qwen4 alias itself.
@@ -1184,7 +1192,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     }
     // TODO(rusty-bends-overhaul): both `serve` and `--serve` run `turn.begin()` only after
     // option, H6, route, observatory and NIC profile validation succeed.
-    turn.begin()?;
+    turn.begin_as(live)?;
     if let Some(limit) = stop_limit {
         gaudium::engine::direct_left::set_stop_limit(limit);
     }
@@ -1332,7 +1340,13 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             h6: file.clone(),
             profile: profiles[i].clone(),
         }));
-        return gaudium::server::run_routed_server(cfg, owners, direct_reader.as_deref(), direct_plan.as_deref());
+        return gaudium::server::run_routed_server_with_defaults(
+            cfg,
+            owners,
+            defaults,
+            direct_reader.as_deref(),
+            direct_plan.as_deref(),
+        );
     }
     if let Some(h6) = q3_h6 {
         if build_cache || direct_h6.is_some() || !direct_front || !args.first().is_some_and(|a| a == "--serve") {
@@ -1355,6 +1369,9 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     // `--serve ... --build-cache`: compile the served models' recipes without the card, then exit
     if build_cache {
         return gaudium::server::build_cache(&cfg, &build_cache_only);
+    }
+    if cfg.mock_engine.is_none() && gaudium::server::registry_managed() {
+        return gaudium::server::run_managed_server_with_defaults(cfg, defaults);
     }
     run_server(cfg)
 }
