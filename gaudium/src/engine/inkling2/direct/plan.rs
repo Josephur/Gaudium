@@ -260,7 +260,7 @@ impl Plan {
     /// The memory plan as a session reserves it (the arena, the readers of the step taps, and the SDK's
     /// pools and headroom).
     pub(crate) fn serving_bytes(&self) -> Result<u64, String> {
-        crate::engine::direct_owner::stock_total(add(self.total()?, self.taps.bytes)?)
+        crate::engine::shared::session_size::stock_total(add(self.total()?, self.taps.bytes)?)
     }
 
     /// The plan itemised by category, with the session's reserve and page padding, and the
@@ -310,7 +310,7 @@ impl Plan {
         if self.taps.bytes > 0 {
             r.add(HbmCat::CatScratch, "nic-taps", "radar and probe readers", self.taps.bytes);
         }
-        let (r, total) = crate::engine::direct_owner::stock_report(r, add(add(self.total()?, kept.bytes())?, self.taps.bytes)?)?;
+        let (r, total) = crate::engine::shared::session_size::stock_report(r, add(add(self.total()?, kept.bytes())?, self.taps.bytes)?)?;
         Ok((r, total))
     }
 }

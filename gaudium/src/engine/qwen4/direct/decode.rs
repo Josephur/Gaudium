@@ -9,7 +9,7 @@ pub(super) use speculative::check_drafter_options;
 pub(in crate::engine) mod step;
 mod taps;
 use crate::engine::insight::direct::{DirectPlan, Step as TapStep, Taps, VerifiedArcs};
-use crate::engine::shared::lease::Lease;
+use crate::engine::shared::{lease::Lease, session_size};
 use super::{
     super::{readout, HostPle, KV_CHUNK},
     options::{Reader, Schedule},
@@ -29,7 +29,7 @@ use crate::engine::direct_vit::qwen_vl::{self, Early, Site};
 use crate::verified::VisDevice;
 use g2cf_exec::{
     arena::{Arena, SRAM_BYTES},
-    runtime::dag::{CompactSetupPolicy, DagConfig, DagSession, ResidentBuffer},
+    runtime::dag::{CompactSetupPolicy, DagConfig, DagReservation, DagSession, ResidentBuffer},
     tpc::{Coefficients, H6_BYTES, H6_VERSION},
 };
 use std::{
@@ -933,10 +933,15 @@ struct Model<'a> {
     verbose: bool,
 }
 
-// Pinned SDK DagSession Compact mode reserves three setup pages in shared
-// HBM in addition to user commands. The host DMA staging pool is separate.
-pub(super) const SETUP: u64 = 3 * 4096;
-pub(super) const COMPACT: u64 = 3 << 20;
+/// What the open of this family's sessions takes, all on the Compact matrix image. The host DMA staging pool is separate.
+pub(super) fn reserved(config: DagConfig) -> Result<DagReservation> {
+    Ok(session_size::reserved(config, session_size::profile(true, false))?)
+}
+
+/// The lines of a memory plan for what a session takes beside its data.
+pub(super) fn scal_lines(r: &DagReservation) -> [(&'static str, u64); 4] {
+    [("commands and kernels", r.commands), ("setup pages", r.setup), ("H6 coefficients", r.coefficients), ("Compact tables", r.compact)]
+}
 
 fn allocation(
     plan: &DecodePlan,
@@ -1204,23 +1209,23 @@ fn memory_plan(
     for (part, name, bytes) in [
         ("model", "page padding", padding),
         ("NIC", "Direct readouts", nic_bytes),
-        ("SCAL", "commands and kernels", config.shared_bytes),
-        ("SCAL", "setup pages", SETUP),
-        ("SCAL", "H6 coefficients", H6_BYTES),
-        ("SCAL", "Compact tables", COMPACT),
     ] {
         report.add(CatOther, part, name, bytes);
     }
+    let taken = reserved(config)?;
+    for (name, bytes) in scal_lines(&taken) {
+        report.add(CatOther, "SCAL", name, bytes);
+    }
     report.set_source("SCAL", "Direct-SCAL resident session");
-    let extra = SETUP + H6_BYTES + COMPACT + config.shared_bytes;
-    if !report.matches_plan(config.hbm_bytes + extra)
+    let total = session_size::bytes(&taken);
+    if !report.matches_plan(total)
         || report.totals()
             != [
                 s.weights,
                 s.kv,
                 s.recurrent + cache.total,
                 s.step_io + shortlist_bytes,
-                padding + extra + nic_bytes,
+                padding + total - taken.data + nic_bytes,
             ]
         || !report.unclassified().is_empty()
     {

@@ -1,0 +1,2 @@
+"""Lets tools/rattle/prove ask Bazel for the proof files behind a target."""
+module(name = "gaudium_proof_files")

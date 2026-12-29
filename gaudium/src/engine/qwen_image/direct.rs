@@ -347,7 +347,7 @@ fn plan(
         report.add(HbmCat::CatScratch, "vision", "workspace", scratch);
     }
     let arena = report.total_bytes().next_multiple_of(4096);
-    Ok((direct_owner::stock_report(report, arena)?.0, arena))
+    Ok((crate::engine::shared::session_size::stock_report(report, arena)?.0, arena))
 }
 
 impl Model {
@@ -874,7 +874,7 @@ fn projection_dag() {
             let (report, arena) =
                 plan(&BTreeMap::from([("img_in.weight".into(), m)]), None, 0, 1).unwrap();
             assert_eq!(arena, m.bytes() + 2 * PANEL);
-            assert_eq!(report.total_bytes(), arena + direct_owner::STOCK_RESERVE);
+            assert_eq!(report.total_bytes(), arena + crate::engine::shared::session_size::STOCK_RESERVE);
             assert!(product(m, 1025, [i, w, o]).is_err());
         }
     }
