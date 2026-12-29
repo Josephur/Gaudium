@@ -1,6 +1,6 @@
 //! Upload bytes of the drafter's own weights.
 use super::{DraftPlan, Result};
-use crate::engine::direct_load::transpose_bf16;
+use crate::engine::shared::weight_pack::transpose_bf16;
 use std::borrow::Cow;
 
 impl DraftPlan {

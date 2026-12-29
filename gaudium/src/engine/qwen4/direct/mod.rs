@@ -33,7 +33,7 @@ pub(crate) use crate::engine::direct_worker as worker;
 
 pub(super) use crate::engine::direct_abi::Pinned as Program;
 use crate::engine::direct_experts::rows;
-use crate::engine::direct_load::transpose_bf16;
+use crate::engine::shared::weight_pack::transpose_bf16;
 pub use replay::{prefill_commit_asked, prefill_commit_env};
 pub(crate) use replay::PREFILL_COMMIT_ENV;
 pub use decode::{load, load_with_options, load_with_profile, load_with_readout, validate_sampler};

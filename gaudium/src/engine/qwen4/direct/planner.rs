@@ -12,8 +12,8 @@ pub(super) use rows::DRAINED_SECTIONS;
 pub(super) use rows::{by_halves, copied, expert_field, Commit, Placed};
 use super::super::{graphs, is_q4_weight_or_table, ModelFamily, ModelSpec, KV_CHUNK};
 use super::resident::{GROUPS, LAYERS, WIDTH};
-use crate::engine::direct_load::transpose_bf16;
 use crate::engine::insight::direct::Blocks;
+use crate::engine::shared::weight_pack::transpose_bf16;
 use crate::graph::{DataType as SynDataType, GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
 pub use attention::Attention;
 pub use rows::{

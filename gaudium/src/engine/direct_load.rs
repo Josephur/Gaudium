@@ -18,7 +18,7 @@ pub(crate) mod host;
 mod kn;
 pub mod packing;
 mod weight_files;
-pub(crate) use kn::{Bank, transpose_bf16};
+pub(crate) use super::shared::weight_pack::Bank;
 pub(crate) use packing::{Card, Link, Pool, Source};
 #[cfg(test)]
 pub(crate) use weight_files::up_to_the_grant;

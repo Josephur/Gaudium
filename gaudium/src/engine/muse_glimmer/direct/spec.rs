@@ -32,6 +32,7 @@ use crate::engine::direct_select::{self, SelectKernels};
 use crate::engine::direct_trace;
 use crate::engine::draft_rows::{Lattice, Rows, Verdict};
 use crate::engine::fp8_onescale::{self, sidx};
+use crate::engine::shared::weight_pack::transpose_bf16;
 use crate::live_profile::{part, Phase};
 use crate::safetensors::SafetensorsStore;
 use crate::sampler::DevSampleParams;
@@ -568,7 +569,7 @@ fn conv_base_side_scaled(base_kernel: &[u8], side: usize, scale: f32) -> Vec<u8>
 fn transpose_conv_proj_scaled(raw: &[u8], n: usize, k: usize, out_scale: f32) -> Result<Vec<u8>> {
     check_transpose_size(raw, n, k)?;
     if out_scale == 1.0 {
-        return Ok(direct_load::transpose_bf16(raw, n, k));
+        return Ok(transpose_bf16(raw, n, k));
     }
     let half = n / 2;
     let mut out = vec![0u8; raw.len()];
@@ -715,7 +716,7 @@ pub(super) fn upload_draft_weights(
     )?;
     let (n, k) = (SELECTOR_RANK as usize, HIDDEN as usize);
     check_transpose_size(hp, n, k)?;
-    let hp_t = direct_load::transpose_bf16(hp, n, k);
+    let hp_t = transpose_bf16(hp, n, k);
     up(session, d.select_w.hidden_proj_t, &hp_t)?;
     drop(hp_t);
 

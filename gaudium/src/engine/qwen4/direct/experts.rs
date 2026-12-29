@@ -4,7 +4,7 @@ use super::{
     abi, device, read_capture, rows, tensors, ACT, DOWN, EXPERTS, EXPERT_MAGIC, HEADER,
     MATRIX, OUT, PAYLOAD, POISON, ROW,
 };
-use crate::engine::direct_load::transpose_bf16;
+use crate::engine::shared::weight_pack::transpose_bf16;
 use g2cf_exec::arena::{Arena, Span, CACHE_LINE, SRAM_BYTES};
 use g2cf_exec::kernel::Kernel;
 use g2cf_exec::packets::{self, Group, Job, MmeTpcMme, PacketError};
