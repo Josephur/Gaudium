@@ -11,6 +11,8 @@ pub mod circuit_breaker;
 pub mod core;
 pub mod digest;
 pub mod fp8;
+pub mod fp8_names;
+pub mod graph;
 pub mod heap_meter;
 pub mod host_clock;
 pub mod hostmem;

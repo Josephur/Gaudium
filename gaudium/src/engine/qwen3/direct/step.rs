@@ -26,10 +26,7 @@ use super::{
 };
 use super::{geometry::Geometry, CastShape, DRAFT_PREFIX};
 use crate::engine::{direct_fp8, direct_gdn::{self, graph::{GDN_ONE, GDN_ONE_FP8, GDN_ONE_SIDES, GDN_ONE_SIDES_FP8}}, direct_pages::joint};
-use crate::synapse::{
-    ffi::SynDataType as Ty,
-    graph::{GraphBuilder, NodeId, NodeIoView, TensorId, TensorView},
-};
+use crate::graph::{DataType as Ty, GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
 use g2cf_exec::{
     arena::Span,
     kernel::Kernel,
