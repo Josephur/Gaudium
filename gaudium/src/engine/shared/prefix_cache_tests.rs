@@ -724,6 +724,53 @@ fn bypass_requests_schedule_no_captures_or_stop_slots_while_ahead_and_afresh_kee
     c.request_end(true, T);
     assert!(c.held_boundaries().is_empty());
 
+    // Warm bypass cancelled at an already-held authorized boundary (512 < open): preserves the
+    // lookahead token without allocating a new slot so a normal retry still resumes at 512.
+    let mut c = cache(3);
+    run(&mut c, &chat, &[], true);
+    let warm_cancel = c.plan(&chat, &[], Reuse::Not, false);
+    assert_eq!((warm_cancel.resume, warm_cancel.captures.len()), (0, 0));
+    c.tiles_done(&chat, &[], 1);
+    c.prefill_end(&chat, &[], T);
+    assert_eq!(c.keep_stop(&chat, &[]), None, "warm bypass cancel must not allocate a slot");
+    c.request_end(true, T);
+    assert_eq!(c.held().0.len() as u64, T + 1, "authorized lookahead row must be preserved");
+    assert_eq!(c.plan(&chat, &[], Reuse::Keep, false).resume, T);
+    c.request_end(true, T);
+
+    // Warm bypass diverging AT row 512 (open == 512): row 512 is unauthorized, so cancel at 512
+    // must not extend lookahead or allow reuse.
+    let mut c = cache(3);
+    run(&mut c, &chat, &[], true);
+    let div = [&chat[..T as usize], &prompt(1581, 77)[..]].concat();
+    let div_bypass = c.plan(&div, &[], Reuse::Not, false);
+    assert_eq!((div_bypass.resume, div_bypass.captures.len()), (0, 0));
+    c.tiles_done(&div, &[], 1);
+    c.prefill_end(&div, &[], T);
+    assert_eq!(c.keep_stop(&div, &[]), None);
+    c.request_end(true, T);
+    assert_eq!(c.held().0.len() as u64, T);
+    assert_eq!(c.peek(&chat, &[], true, false).resume, 0);
+    assert_eq!(c.peek(&div, &[], true, false).resume, 0);
+
+    // Reset (rows_zeroed = true) must not clear the running bypass or ahead flag.
+    let mut c = cache(3);
+    run(&mut c, &chat, &[], true);
+    let reset_bypass = c.plan(&chat, &[], Reuse::Not, true);
+    assert_eq!((reset_bypass.resume, reset_bypass.captures.len()), (0, 0));
+    assert!(!c.may_keep(), "rows_zeroed reset must preserve bypass flag");
+    c.tiles_done(&chat, &[], 1);
+    c.prefill_end(&chat, &[], T);
+    assert_eq!(c.keep_stop(&chat, &[]), None, "reset bypass cancel must not allocate a stop slot");
+    c.request_end(true, T);
+    assert!(c.held_boundaries().is_empty());
+    assert!(c.may_keep());
+
+    let mut c = cache(3);
+    run(&mut c, &chat, &[], true);
+    let reset_ahead = c.plan(&chat, &[], Reuse::Ahead, true);
+    assert!(c.reads_ahead() && c.may_keep() && reset_ahead.stops == AHEAD_BLOCK && !reset_ahead.captures.is_empty());
+
     // Reuse::Ahead and Reuse::Afresh retain capture and keep_stop semantics unchanged.
     for reuse in [Reuse::Ahead, Reuse::Afresh] {
         let mut c = cache(3);

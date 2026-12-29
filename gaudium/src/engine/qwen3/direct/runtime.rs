@@ -4524,6 +4524,34 @@ mod prompt_tests {
         assert_eq!(eng.keep_calls.len(), kept_before, "warm bypass must make 0 keep copies");
         assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, false)), 2048);
 
+        // Warm lane + bypass cancelled at 512 with staging owned: 0 new keep copies, yet the
+        // already-held authorized 512 boundary preserves its lookahead and is reused on retry.
+        let kept_before = eng.keep_calls.len();
+        let _ = lanes.step(&mut eng, vec![admit(0, &chat, false, false)], &[], HostRows::default())?; // 0..256
+        let r = lanes.step(&mut eng, vec![], &[], HostRows::default())?; // 256..512
+        assert_eq!(r.read, Some((0, [512, 0])));
+        assert_eq!(eng.staged, Some((0, 512)));
+        let r = lanes.step(&mut eng, vec![], &[0], HostRows::default())?;
+        assert!(r.dones.iter().any(|(l, rep)| *l == 0 && rep.stopped_by_cancel));
+        assert_eq!(eng.keep_calls.len(), kept_before, "warm bypass cancel at 512 must make 0 keep copies");
+        assert_eq!(
+            run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, false)),
+            512,
+            "warm bypass cancel at 512 must preserve authorized lookahead for the 512 slot"
+        );
+
+        // Warm lane + bypass diverging AT row 512 (unauthorized past 512) cancelled at 512:
+        // 0 keep copies and 0 reuse on retry.
+        let kept_before = eng.keep_calls.len();
+        let div = [&chat[..512], &(0..1581).map(|i| 90_000 + i).collect::<Vec<_>>()[..]].concat();
+        let _ = lanes.step(&mut eng, vec![admit(0, &div, false, false)], &[], HostRows::default())?; // 0..256
+        let r = lanes.step(&mut eng, vec![], &[], HostRows::default())?; // 256..512
+        assert_eq!(r.read, Some((0, [512, 0])));
+        let r = lanes.step(&mut eng, vec![], &[0], HostRows::default())?;
+        assert!(r.dones.iter().any(|(l, rep)| *l == 0 && rep.stopped_by_cancel));
+        assert_eq!(eng.keep_calls.len(), kept_before, "diverging warm bypass cancel must make 0 keep copies");
+        assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, false)), 0);
+
         // Reuse::Ahead still captures on fresh lane and enables warm hit.
         let (mut eng, mut lanes) = make_env()?;
         assert_eq!(run_to_done(&mut lanes, &mut eng, admit(0, &chat, true, true)), 0);

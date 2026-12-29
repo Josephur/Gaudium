@@ -627,8 +627,6 @@ impl PrefixCache {
         if reuse == Reuse::Asked {
             self.drop_ahead();
         }
-        self.ahead = ahead;
-        self.bypass = bypass;
         self.seq += 1;
         // (the counters are those of requests)
         self.stats.requests += u64::from(!ahead);
@@ -643,6 +641,8 @@ impl PrefixCache {
             self.stats.last_lcp = 0;
             return Plan::default();
         }
+        self.ahead = ahead;
+        self.bypass = bypass;
         // how far the new prompt is the held one (a cold request still leaves those rows as
         // they are: it writes the same rows again)
         let (lcp, cap) = match restored {
@@ -832,12 +832,21 @@ impl PrefixCache {
     // is never resumed at, because a resume position is a slot's.
     pub fn keep_stop(&mut self, prompt: &[i32], images: &[ImageId]) -> Option<usize> {
         let rows = self.held.len() as u64;
-        if !self.supported || self.bypass || rows == 0 || !rows.is_multiple_of(self.tile) {
+        if !self.supported || rows == 0 || !rows.is_multiple_of(self.tile) {
+            return None;
+        }
+        let k = rows / self.tile;
+        let held = self.slots.iter().any(|s| pc_readable(s.state) && pc_slot_tiles(s.state) == k);
+        if self.bypass {
+            // Preserve the lookahead row for an already-held, authorized boundary without
+            // allocating or copying a new slot.
+            if held && rows < self.open {
+                self.extend_held(prompt, images, rows + 1);
+            }
             return None;
         }
         self.extend_held(prompt, images, rows + 1);
-        let k = rows / self.tile;
-        if self.slots.iter().any(|s| pc_readable(s.state) && pc_slot_tiles(s.state) == k) {
+        if held {
             return None;
         }
         self.begin_keep(k, 0, None, false)
