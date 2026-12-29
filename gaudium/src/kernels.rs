@@ -508,7 +508,7 @@ impl KernelEnv {
             ("HABANA_PLUGINS_LIB_PATH", DEFAULT_PLUGINS_LIB_PATH),
         ] {
             if std::env::var_os(name).is_none() && Path::new(path).is_dir() {
-                settings.push((name, path.as_ref()));
+                settings.push((name, std::ffi::OsStr::new(path)));
             }
         }
 

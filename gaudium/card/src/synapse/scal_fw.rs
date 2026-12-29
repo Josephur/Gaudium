@@ -21,7 +21,7 @@ pub(crate) unsafe fn install(patch: &Path, bins: &str) -> Result<[(&'static str,
     unsafe {
         gaudium_base::environment::install(&[
             (OVERRIDE_ENV, patch.as_os_str()),
-            (BIN_PATH_ENV, bins.as_ref()),
+            (BIN_PATH_ENV, std::ffi::OsStr::new(bins)),
         ])?;
     }
     Ok(previous)

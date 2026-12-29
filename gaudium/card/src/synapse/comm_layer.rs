@@ -55,7 +55,7 @@ pub fn switch_off() -> Result<(), String> {
     let previous =
         SETTINGS.map(|(k, _)| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned()));
     // SAFETY: CLI startup before other environment users or the runtime library.
-    unsafe { gaudium_base::environment::install(&SETTINGS.map(|(k, v)| (k, v.as_ref())))? };
+    unsafe { gaudium_base::environment::install(&SETTINGS.map(|(k, v)| (k, std::ffi::OsStr::new(v))))? };
     for line in log_lines(&previous) {
         eprintln!("{line}");
     }

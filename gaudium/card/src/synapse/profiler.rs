@@ -39,7 +39,7 @@ const OFF_ARG0: usize = 80;
 pub fn setup_env() -> Result<(), String> {
     if std::env::var_os("HABANA_PROFILE").is_none() {
         // SAFETY: called from the single-threaded CLI start-up, before any other thread exists.
-        unsafe { gaudium_base::environment::install(&[("HABANA_PROFILE", TEMPLATE.as_ref())])? };
+        unsafe { gaudium_base::environment::install(&[("HABANA_PROFILE", std::ffi::OsStr::new(TEMPLATE))])? };
     }
     Ok(())
 }
