@@ -8,12 +8,15 @@ mod aliases;
 #[cfg(test)]
 pub(super) use aliases::Route;
 pub(super) use aliases::ONE_QUEUE;
-pub(super) use aliases::{admit, family_of, lanes_widths, plan, settings, load_as_run, Refusal};
+pub(super) use aliases::{admit, family_of, lanes_widths, plan, scope_selection, selection_snapshot, settings, Selection, load_as_run, Refusal};
 #[cfg(test)]
 pub(super) use aliases::select_for_tests;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(super) use aliases::{leave_out_images, planned_routes, prepare, routes_of};
-pub use aliases::{run_alias_server, run_routed_server, DirectAliases};
+pub use aliases::{
+    complete_direct_selection, run_alias_server, run_managed_server_with_defaults, run_routed_server,
+    run_routed_server_with_defaults, DirectAliases, DirectDefaults,
+};
 
 #[cfg(test)]
 thread_local! {
@@ -46,16 +49,14 @@ pub(super) enum Comparison {
     Aliases(aliases::Routes),
     Direct(Direct),
     DSpine { h6: PathBuf, nic: Option<PathBuf>, resident_bytes: u64 },
-    WaveSteps,
 }
 
 impl Comparison {
-    // None delegates to the graph engine. Require each new route to
-    // declare whether the server can score and mask its target rows.
+    // A missing alias has no readout. Each route declares whether the
+    // server can score and mask its target rows.
     pub(super) fn host_readout(&self, id: &str) -> Option<bool> {
         use aliases::Route;
         match self {
-            Self::WaveSteps => None,
             Self::Direct(_) | Self::DSpine { .. } => Some(true),
             Self::Aliases(routes) => routes.get(id).map(|route| match route {
                 Route::Q3Batch { .. } | Route::Q4Batch { .. }
@@ -100,18 +101,17 @@ impl Comparison {
                 Route::Qwen4 { .. } | Route::Q4Batch { .. } | Route::DSpine { .. } | Route::Q3Batch { .. } | Route::Glimmer { .. } | Route::Gemma4 { .. } | Route::Inkling2 { .. } | Route::NemoChonk { .. } => true,
                 Route::Refused(_) => false,
             }),
-            Self::WaveSteps => false,
         }
     }
 
     pub(super) fn direct_alias(&self, id: &str) -> bool {
-        !matches!(self, Self::WaveSteps) && self.selects(id)
+        self.selects(id)
     }
 
     pub(super) fn selects(&self, id: &str) -> bool {
         match self {
             Self::Aliases(routes) => routes.contains_key(id),
-            Self::WaveSteps | Self::Direct(_) | Self::DSpine { .. } => true,
+            Self::Direct(_) | Self::DSpine { .. } => true,
         }
     }
 
@@ -227,10 +227,6 @@ fn allowed(flag: &str) -> bool {
         )
 }
 
-fn allowed_step(flag: &str) -> bool {
-    shared(flag) || matches!(flag, "--q4-step-prefill" | "--cache-dir")
-}
-
 fn check_server(
     cfg: &ServerConfig,
     flags: &[&str],
@@ -280,32 +276,6 @@ fn text_only(cfg: &mut ServerConfig) {
     cfg.cache_ram_bytes = Some(0);
     cfg.prefix_slots = 0;
     cfg.recipe_preparation = super::RecipePreparation::OnDemand;
-}
-
-/// Use the ordinary Wave engine, running its K=0 graph on every prompt row.
-/// Disable all prefix reuse so each request can be compared with Direct-SCAL.
-pub fn run_step_server(mut cfg: ServerConfig, flags: &[&str]) -> Result<(), String> {
-    check_server(&cfg, flags, "--q4-step-prefill", allowed_step)?;
-    if !crate::mme::start::started().is_some_and(|s| s.is_v2() && s.buckets_requested) {
-        return Err("--serve --q4-step-prefill requires --mme-firmware and --mme-buckets-v2".into());
-    }
-    let model = &cfg.models[0];
-    let spec = crate::engine::model_spec(&model.dir)?;
-    if !crate::engine::mme_moe::v2_model(&spec) || spec.fp8_quantized {
-        return Err("--serve --q4-step-prefill requires the Qwen4-35B-A3B BF16 checkpoint".into());
-    }
-    let id = Some(model.id.as_str());
-    let patches = crate::weight_patch::options();
-    let nic = crate::nic::options::get();
-    if patches.for_model(id).is_some()
-        || !patches.live_for(&model.id).is_empty()
-        || nic.probes_for(id).is_some()
-        || nic.steer_for(id).is_some()
-    {
-        return Err("--q4-step-prefill requires unmodified weights and no probes or steering".into());
-    }
-    text_only(&mut cfg);
-    super::run_server_with(cfg, Some(Comparison::WaveSteps))
 }
 
 /// Run a single Qwen4 text server on the diagnostic engine that reads one row a step, for a
@@ -428,28 +398,6 @@ mod tests {
         assert!(routed.verifies_host_picks("draft"));
         assert!(routed.verifies_host_picks("dflash"));
         assert!(!routed.verifies_host_picks("wave"));
-        assert!(!Comparison::WaveSteps.verifies_host_picks("draft"));
-    }
-
-    #[test]
-    fn one_row_wave_uses_its_own_recipes_and_no_direct_controls() {
-        for flag in ["--q4-step-prefill", "--cache-dir"] {
-            assert!(super::allowed_step(flag));
-            assert!(!super::allowed(flag));
-        }
-        for flag in [
-            "--q4-direct",
-            "--q4-direct-g2r1",
-            "--q4-direct-plan",
-            "--q4-direct-nic",
-            "--prefix-cache",
-            "--turn-prefill",
-            "--draft-model",
-            "--build-cache",
-            "--model-vision",
-        ] {
-            assert!(!super::allowed_step(flag));
-        }
     }
 
     #[test]

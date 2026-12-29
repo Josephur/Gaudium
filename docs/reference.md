@@ -355,6 +355,15 @@ Usage:
                         projections across two image lanes (default off).
                         GAUDIUM_IMAGE_PAIR_MLP=1 pairs compatible transformer
                         MLPs on multiple lanes (default off). See docs/qwen-image.md.
+  Direct execution (Linux x86-64)
+    Generation, serving, embeddings and FP8 calibration select the Direct owner
+    from checkpoint metadata. Name the kernel objects with --kernels DIR or
+    GAUDIUM_KERNELS. Pass --h6 FILE or set GAUDIUM_H6 for the coefficient file.
+    A family selector such as --g4-direct FILE remains a compatible override.
+    The server assigns each text alias separately. An explicit family must match.
+    Use checkpoint directories for inference. GGUF remains available to inspect
+    and tokenize. Direct GGUF loading and Qwen checkpoint MTP are pending.
+
   gaudium --generate [options]              Run live Gaudi 2 LLM generation
   gaudium --build-cache [generate options]  Compile every recipe of that configuration into
                                             the recipe cache and print its exact HBM plan,
@@ -371,8 +380,7 @@ Usage:
                         Qwen4 takes them all, Direct Gemma 4 h, core and h2 (core in
                         its global layers together), dense Direct Qwen3 h2. A load
                         refuses a table with a kind it cannot keep
-  gaudium --kv-calibrate [options]          Measure the K/V maxima a model's FP8 K/V scale tables
-                                            are made from (BF16 caches, read back per prompt)
+  gaudium --kv-calibrate                    Pending on Direct. No scale table is written.
   gaudium --vision-suite <suite.json> [options] [-- <generate options>]
                                             Vision regression suite: every model and
                                             speculative method of the suite file with its
@@ -2502,18 +2510,12 @@ Generate options:
                         rows, full logit digests and argmax IDs for --q4-v5-readout.
                         One greedy request with --max-new 1..128. Exclude capture
                         runs from timings. Never publish or commit these files.
-  --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B prompt state from Wave
-                        or Direct-SCAL. Greedy K=0, context 4096. One file per prompt.
-                        Use distinct prompts and exclude captures from timing runs.
-  --q4-step-prefill     Compare Wave to Direct by running each text prompt token through
-                        the full Wave decode graph. BF16 Qwen4-35B-A3B, K=0, context 4096.
-                        --generate can also save the state with --q4-save-prefill.
-                        --serve accepts one text lane without prefix reuse. Both use
-                        --mme-buckets-v2 and are slower than ordinary tiled prefill.
-  --q4-resume-prefill <dir>  Restore matching BF16 text state on Wave MME or Direct-SCAL,
-                        K=0, context 4096. Each engine restores what it saved: they keep
-                        the recurrence in different forms. Use only trusted local files.
-                        Both paths rerun the prediction head. Exclude restores from prefill rates.
+  --q4-save-prefill <new-dir>  Save private BF16 Qwen4-35B-A3B Direct prompt state.
+                        Greedy K=0, context 4096. Use distinct prompts and exclude
+                        captures from timing runs.
+  --q4-resume-prefill <dir>  Restore matching Direct BF16 text state, K=0, context 4096.
+                        Use trusted local files only. Exclude restores from prefill rates.
+  --q4-step-prefill     Retired. Direct uses tiled prefill.
   --max-new <N>         Maximum tokens to generate (default: 64)
   --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096)
   --temperature <F>     Sampling temperature; 0 = greedy (default: 0.0)

@@ -11,19 +11,65 @@ use gaudium::engine::qwen3::{Qwen3GenParams, KV_CHUNK};
 /// and the slot size in checked arithmetic; far more than any card holds).
 pub(super) const MAX_PREFIX_SLOTS: u64 = 4096;
 
+/// The global options as counts of the words they take, for the checks of the Direct owners.
+#[derive(Default)]
+pub(super) struct DirectFront {
+    count: usize,
+    taps: usize,
+    store: usize,
+    steer: usize,
+    edit: usize,
+    load: usize,
+    generation_first: bool,
+}
+
+impl DirectFront {
+    /// Whether every global option is one a standalone Direct owner takes. Only some engines
+    /// consume steering (`direct::check_controls`), and a standalone run owns its weight edits.
+    // TODO(rusty-bends-overhaul): a standalone Direct owner opens the card only when it takes
+    // every global option of the line.
+    pub(super) fn standalone(&self) -> bool {
+        self.count
+            == self.taps
+                + self.store
+                + self.steer
+                + self.load
+                + if self.generation_first { self.edit } else { 0 }
+    }
+
+    /// Whether every global option is one Direct embeddings and FP8 calibration take: the
+    /// threads of the weight load.
+    // TODO(rusty-bends-overhaul): Direct embeddings and calibration refuse every global runtime
+    // option except the thread count of the Direct weight load.
+    pub(super) fn load_only(&self) -> bool {
+        self.count == self.load
+    }
+
+    /// Whether steering is among them.
+    pub(super) fn steers(&self) -> bool {
+        self.steer > 0
+    }
+
+    /// Whether a readout tap is among them.
+    pub(super) fn taps(&self) -> bool {
+        self.taps > 0
+    }
+}
 
 /// Reads the global options without reading a file, creating one or staging firmware. They take
 /// effect in the returned setup, which the command calls with its name once it has read its own
-/// options (`turn.rs`): only its parser tells a request for help from a value. It is told the
-/// options that parser read as well, so that the value of one never passes for another. The
-/// setup owns what it read (`'static`): newer editions otherwise hold `args` borrowed with it.
-pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&str>, &[&str]) -> bool + 'static> {
+/// options (`turn.rs`): only its parser tells a request for help from a value. The command
+/// checks the returned [`DirectFront`] against those options first, before anything takes effect.
+/// The setup is also told whether the command is live: an offline one opens no Direct owner. It
+/// owns what it read (`'static`): newer editions otherwise hold `args` borrowed with it.
+pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl FnOnce(Option<&str>, bool) + 'static)> {
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
     let original_count = args.len();
     let mut direct_tap_args = 0;
-    let mut direct_common_args = 0;
+    let mut direct_store_args = 0;
+    let mut direct_load_args = 0;
     let mut direct_steer_args = 0;
     let mut edit_args = 0;
     let mut comm_layer_off = false;
@@ -90,7 +136,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         match gaudium::engine::direct_load::packing::take_flag(args) {
             Ok(Some(n)) => {
                 load_threads = Some(n);
-                direct_common_args += before - args.len();
+                direct_load_args += before - args.len();
                 continue;
             }
             Ok(None) => {}
@@ -154,7 +200,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         match prompts.take_one(args) {
             Ok(true) => {
                 // (a standalone Direct owner takes these too)
-                direct_common_args += before - args.len();
+                direct_store_args += before - args.len();
                 continue;
             }
             Ok(false) => break,
@@ -168,7 +214,6 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         eprintln!("FAIL: unknown or incomplete command after global options. See --help");
         process::exit(2);
     }
-    let front_count = original_count - args.len();
     let generation_first = args.get(1).is_some_and(|a| a == "--generate");
     let park = match park.finish() {
         Ok(p) => p,
@@ -195,40 +240,35 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         println!("gaudium {}", gaudium::version());
         return None;
     }
-    Some(move |mode: Option<&str>, flags: &[&str]| {
+    let front = DirectFront {
+        count: original_count - args.len(),
+        taps: direct_tap_args,
+        store: direct_store_args,
+        steer: direct_steer_args,
+        edit: edit_args,
+        load: direct_load_args,
+        generation_first,
+    };
+    let load_only = front.load_only();
+    let setup = move |mode: Option<&str>, live: bool| {
+        // Direct never stages compute firmware through the graph runtime. This guard also
+        // applies when checkpoint metadata selects every owner. An offline recipe build keeps
+        // its options until #795 retires it.
+        if live && matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate"))
+            && (mme_firmware.is_some() || mme_buckets_v2 || nic_firmware.is_some())
+        {
+            eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
+            process::exit(2);
+        }
+        if live && matches!(mode, Some("--embed" | "--fp8-calibrate")) && !load_only {
+            eprintln!("FAIL: Direct embeddings and calibration require a standalone command without global runtime options except --load-threads");
+            process::exit(2);
+        }
         if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
             && (!cfg!(all(target_os = "linux", target_arch = "x86_64")) || !generation_first)
         {
             eprintln!("FAIL: Qwen4 capture requires --generate on Linux x86-64");
             process::exit(2);
-        }
-        // Direct taps use only the independently authenticated deployment. Each supported
-        // steering backend reads the selected file and a standalone run owns its weight edits.
-        let direct_steer_ok = flags.iter().any(|&flag| matches!(flag, "--g4-direct" | "--mg-direct" | "--q3-direct"));
-        let direct_args = direct_tap_args
-            + direct_common_args
-            + if direct_steer_ok { direct_steer_args } else { 0 }
-            + if generation_first { edit_args } else { 0 };
-        let direct_front = front_count == direct_args;
-        // Only an explicitly routed service owns Wave controls as well. Its
-        // Direct workers have an independent environment and fresh loader.
-        let routed = mode == Some("--serve")
-            && flags.iter().any(|&flag| matches!(flag, "--q4-direct-model" | "--q3-direct-model" | "--mg-direct-model" | "--g4-direct-model" | "--ik2-direct-model"));
-        if !routed && matches!(mode, Some("--serve" | "--generate" | "--embed"))
-            && flags.iter().any(|&flag| matches!(flag, "--q4-direct" | "--q3-direct" | "--mg-direct"))
-        {
-            if !direct_front {
-                eprintln!("FAIL: Direct-SCAL requires --generate first, or --embed or --serve first, without global runtime options except Direct NIC taps, --prompt-store and --load-threads");
-                process::exit(2);
-            }
-            if direct_tap_args > 0 && !flags.iter().any(|&flag| matches!(flag, "--q4-direct-nic" | "--q3-direct-nic" | "--direct-nic")) {
-                if flags.contains(&"--q4-direct") {
-                    eprintln!("FAIL: Direct NIC taps require --q4-direct-nic <dir> and --q4-direct-plan token; or leave out --context-radar, --mind-reader and --observatory");
-                } else {
-                    eprintln!("FAIL: Direct NIC taps require --direct-nic <dir>; or leave out --context-radar, --mind-reader and --observatory");
-                }
-                process::exit(2);
-            }
         }
         if let Err(e) = patches.install(mode) {
             eprintln!("FAIL: {e}");
@@ -299,28 +339,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         if let Some(cfg) = breaker {
             gaudium::circuit_breaker::configure(cfg);
         }
-        {
-            // every probes file is read at the start: a file the firmware cannot take ends the start,
-            // not a model's load, and a server says which probes each model has before it is loaded
-            let o = gaudium::nic::options::get();
-            for file in o.probes_file.iter().chain(o.probes_by_model.iter().map(|(_, f)| f)) {
-                // (probes a model calibrates itself are made and read at its load)
-                if gaudium::nic::options::probes_auto(file) {
-                    continue;
-                }
-                if let Err(e) = gaudium::nic::probes::load(file) {
-                    eprintln!("FAIL: {}: {e}", gaudium::nic::options::PROBES_FLAG);
-                    process::exit(2);
-                }
-            }
-            // and every steering patch, for the same reasons
-            for file in o.steer_file.iter().chain(o.steer_by_model.iter().map(|(_, f)| f)) {
-                if let Err(e) = gaudium::steer::load(&gaudium::steer::Source::new(file, None)) {
-                    eprintln!("FAIL: {}: {e}", gaudium::nic::options::STEER_FLAG);
-                    process::exit(2);
-                }
-            }
-        }
+        check_tap_files();
         if let Some(image) = nic_firmware {
             // after `--no-comm-layer` took effect, before any mode loads the runtime library
             if let Err(e) = gaudium::nic::start::prepare(&image) {
@@ -347,8 +366,32 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
             cfg.ends = mode != Some("--serve");
             gaudium::prompt_store::configure(cfg);
         }
-        direct_front
-    })
+    };
+    Some((front, setup))
+}
+
+/// Validate local inputs after command parsing, before starting any workers.
+fn check_tap_files() {
+    // every probes file is read at the start: a file the firmware cannot take ends the start,
+    // not a model's load, and a server says which probes each model has before it is loaded
+    let o = gaudium::nic::options::get();
+    for file in o.probes_file.iter().chain(o.probes_by_model.iter().map(|(_, f)| f)) {
+        // (probes a model calibrates itself are made and read at its load)
+        if gaudium::nic::options::probes_auto(file) {
+            continue;
+        }
+        if let Err(e) = gaudium::nic::probes::load(file) {
+            eprintln!("FAIL: {}: {e}", gaudium::nic::options::PROBES_FLAG);
+            process::exit(2);
+        }
+    }
+    // and every steering patch, for the same reasons
+    for file in o.steer_file.iter().chain(o.steer_by_model.iter().map(|(_, f)| f)) {
+        if let Err(e) = gaudium::steer::load(&gaudium::steer::Source::new(file, None)) {
+            eprintln!("FAIL: {}: {e}", gaudium::nic::options::STEER_FLAG);
+            process::exit(2);
+        }
+    }
 }
 
 /// The families whose `--generate --chat` prompt has a built-in form (the others render the
@@ -723,36 +766,6 @@ pub(super) fn write_prompt_ids(
     }
     Ok(())
 }
-
-/// Which standalone Direct engine `--generate` is loading, if any.
-pub(super) fn direct_cli_engine(
-    ik2: bool,
-    g4: bool,
-    g4_check: bool,
-    mg: bool,
-    q3: bool,
-    embed_mode: bool,
-    q4: bool,
-    nc: bool,
-) -> Option<gaudium::engine::option_support::DirectEngine> {
-    use gaudium::engine::option_support::DirectEngine;
-    if nc {
-        Some(DirectEngine::NemoChonk)
-    } else if ik2 {
-        Some(DirectEngine::Inkling2)
-    } else if g4 {
-        Some(if g4_check { DirectEngine::Gemma4Check } else { DirectEngine::Gemma4 })
-    } else if mg {
-        Some(DirectEngine::MuseGlimmer)
-    } else if q3 {
-        Some(if embed_mode { DirectEngine::Qwen3Embed } else { DirectEngine::Qwen3 })
-    } else if q4 {
-        Some(DirectEngine::Qwen4)
-    } else {
-        None
-    }
-}
-
 
 /// Text an option gives: itself, or a file. A parser only notes the file, and the command
 /// reads it after the whole line, so a line that asks for help reads none.

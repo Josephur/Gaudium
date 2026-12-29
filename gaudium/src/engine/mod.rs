@@ -147,6 +147,7 @@ pub mod step_opts;
 pub mod w4;
 pub(crate) mod teacher_force;
 pub mod option_support;
+pub mod direct_target;
 
 mod recipe_prepare;
 #[doc(hidden)]

@@ -3,7 +3,7 @@
 use gaudium::engine::fp8_graph::WeightPrecision;
 use super::commands::calibration_ctx;
 use super::options::{
-    check_direct_options, check_forced, direct_cli_engine, logprob_line, parse_force_tokens,
+    check_direct_options, check_forced, logprob_line, parse_force_tokens,
     prompt_params, tapped_params, teacher_nll_from_logprobs, teacher_prefix, write_prompt_ids,
     Forced,
 };
@@ -43,7 +43,7 @@ fn q3_calibration_check_refuses_a_foreign_table_before_prompts() {
         "--fp8-calibrate", "--model", dir.to_str().unwrap(), "--kernels", "kernels", "--q3-direct", "h6",
         "--check", path.to_str().unwrap(), "--prompt-file", dir.join("missing").to_str().unwrap(),
     ].map(str::to_string);
-    let mut turn = super::Turn::new(|_, _| true);
+    let mut turn = super::Turn::new(Default::default(), |_, _| {});
     let error = turn.offer(&["--fp8-calibrate"], |turn| super::run_fp8_calibrate(&args, turn)).unwrap().unwrap_err();
     fs::remove_dir_all(dir).unwrap();
     assert!(error.contains("read --check") && error.contains("different checkpoint"), "{error}");
@@ -302,20 +302,6 @@ fn force_tokens_file_refuses_negative_and_oversized_ids() {
 }
 
 #[test]
-fn direct_cli_engine_maps_every_standalone_flag() {
-    use gaudium::engine::option_support::DirectEngine;
-    assert_eq!(direct_cli_engine(false, false, false, false, false, false, false, false), None);
-    assert_eq!(direct_cli_engine(true, false, false, false, false, false, false, false), Some(DirectEngine::Inkling2));
-    assert_eq!(direct_cli_engine(false, true, false, false, false, false, false, false), Some(DirectEngine::Gemma4));
-    assert_eq!(direct_cli_engine(false, true, true, false, false, false, false, false), Some(DirectEngine::Gemma4Check));
-    assert_eq!(direct_cli_engine(false, false, false, true, false, false, false, false), Some(DirectEngine::MuseGlimmer));
-    assert_eq!(direct_cli_engine(false, false, false, false, true, false, false, false), Some(DirectEngine::Qwen3));
-    assert_eq!(direct_cli_engine(false, false, false, false, true, true, false, false), Some(DirectEngine::Qwen3Embed));
-    assert_eq!(direct_cli_engine(false, false, false, false, false, false, true, false), Some(DirectEngine::Qwen4));
-    assert_eq!(direct_cli_engine(false, false, false, false, false, false, false, true), Some(DirectEngine::NemoChonk));
-}
-
-#[test]
 fn the_first_stop_limit_holds_and_every_one_is_checked() {
     use super::options::note_stop_limit;
     let secs = std::time::Duration::from_secs;
@@ -354,10 +340,9 @@ fn a_command_is_named_by_an_option_of_its_own_parser_never_by_a_value() {
     let began = std::cell::Cell::new(0);
     let read = |line: &str| {
         let args: Vec<String> = line.split(' ').map(str::to_string).collect();
-        let mut turn = super::Turn::new(|mode, _| {
+        let mut turn = super::Turn::new(Default::default(), |mode, _| {
             assert_eq!(mode, Some("--toy"));
             began.set(began.get() + 1);
-            true
         });
         turn.offer(&["--toy"], |turn| toy(&args, turn))
     };
@@ -392,7 +377,7 @@ fn a_command_read_by_place_is_asked_for_help_anywhere_but_in_its_text() {
 fn a_line_no_parser_took_asks_for_help_only_where_help_is_no_value() {
     let asked = |line: &str, placed: bool| {
         let args: Vec<String> = line.split(' ').map(str::to_string).collect();
-        let mut turn = super::Turn::new(|_, _| unreachable!("no command begins"));
+        let mut turn = super::Turn::new(Default::default(), |_, _| unreachable!("no command begins"));
         assert_eq!(turn.offer(&["--toy"], |turn| toy(&args[1..], turn)), None, "{line}");
         turn.asked_without_a_parser(&args, placed)
     };
@@ -462,8 +447,8 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                     "5",
                     "--help",
                 ]);
-                let setup = super::options::parse_front(&mut serve_args).unwrap();
-                let mut turn = super::Turn::new(setup);
+                let (front, setup) = super::options::parse_front(&mut serve_args).unwrap();
+                let mut turn = super::Turn::new(front, setup);
                 assert_eq!(
                     turn.offer(&["--serve"], |turn| super::run_serve(&serve_args[1..], turn)),
                     Some(Ok(()))
@@ -482,8 +467,8 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                     "--stop-limit",
                     "oops",
                 ]);
-                let setup = super::options::parse_front(&mut bad_stop).unwrap();
-                let mut turn = super::Turn::new(setup);
+                let (front, setup) = super::options::parse_front(&mut bad_stop).unwrap();
+                let mut turn = super::Turn::new(front, setup);
                 let err = turn
                     .offer(&["--serve"], |turn| super::run_serve(&bad_stop[1..], turn))
                     .unwrap()
@@ -497,8 +482,8 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                     "--model", "unused-model", "--kernels", "unused-kernels",
                     "--check", "unused-table", "--out", "unused-output",
                 ]);
-                let setup = super::options::parse_front(&mut calibration).unwrap();
-                let mut turn = super::Turn::new(setup);
+                let (front, setup) = super::options::parse_front(&mut calibration).unwrap();
+                let mut turn = super::Turn::new(front, setup);
                 let err = turn
                     .offer(&["--fp8-calibrate"], |turn| super::run_fp8_calibrate(&calibration[1..], turn))
                     .unwrap()
@@ -514,16 +499,16 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                 ];
                 let mut args = vec_args(&["gaudium", "--load-threads", "4", "--load-threads", "9"]);
                 args.extend(generate.map(str::to_string));
-                let setup = super::options::parse_front(&mut args).unwrap();
+                let (front, setup) = super::options::parse_front(&mut args).unwrap();
                 assert_eq!(args[1..], generate);
                 assert_eq!(packing::configured(), None);
                 assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
-                let mut turn = super::Turn::new(setup);
+                let mut turn = super::Turn::new(front, setup);
                 let err = turn
                     .offer(&["--generate"], |turn| super::run_generate(&args[1..], turn))
                     .unwrap()
                     .unwrap_err();
-                assert!(err.contains("no tokenizer"), "{err}");
+                assert!(err.contains("no config.json"), "{err}");
                 assert_eq!(packing::configured(), Some(9));
                 assert_eq!(
                     std::env::var_os(packing::ENV),

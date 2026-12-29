@@ -14,25 +14,13 @@ use gaudium::synapse::recipe_trim;
 use super::options::{parse_amount, parse_switch, MAX_PREFIX_SLOTS};
 
 pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
-    let mut step_prefill = false;
-    let mut direct_h6 = None;
+    let mut direct = super::direct::DirectArgs::default();
     let mut direct_nic = None;
-    let mut q3_h6: Option<PathBuf> = None;
     let mut q3_nic: Option<PathBuf> = None;
     // One staged profile for every Direct backend on the stock compute firmware.
     let mut stock_nic: Option<PathBuf> = None;
     let mut direct_reader = None;
     let mut direct_plan = None;
-    let mut mg_h6: Option<PathBuf> = None;
-    let mut g4_h6: Option<PathBuf> = None;
-    let mut ik2_h6: Option<PathBuf> = None;
-    let mut nc_h6: Option<PathBuf> = None;
-    let mut q3_models = Vec::new();
-    let mut direct_models = Vec::new();
-    let mut mg_models = Vec::new();
-    let mut g4_models = Vec::new();
-    let mut ik2_models = Vec::new();
-    let mut nc_models = Vec::new();
     let mut server_cards: Option<String> = None;
     let mut server_nc_transport = gaudium::engine::nemochonk::cards::transport::TransportConfig::default();
     let mut df_args = gaudium::dfusion::Arguments::default();
@@ -171,56 +159,28 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             i += 1;
             continue;
         }
+        if direct.parse(flag, true, || next_val(&mut i, flag))? {
+            if flag != "--h6" {
+                serve_flags.push(flag);
+            }
+            i += 1;
+            continue;
+        }
         serve_flags.push(flag);
         match flag {
             "--help" | "-h" => {}
             "--serve" => {}
-            "--q3-direct" | "--q3-direct-nic" | "--direct-nic" => {
+            "--q3-direct-nic" | "--direct-nic" => {
                 let slot = match flag {
-                    "--q3-direct" => &mut q3_h6,
                     "--q3-direct-nic" => &mut q3_nic,
                     _ => &mut stock_nic,
                 };
                 let path = PathBuf::from(next_val(&mut i, flag)?);
-                if path.as_os_str().is_empty() || (flag != "--q3-direct" && !path.is_absolute()) || slot.replace(path).is_some() {
+                if !path.is_absolute() || slot.replace(path).is_some() {
                     return Err(format!("{flag} requires one path and the NIC directory must be absolute"));
                 }
             }
-            "--q4-step-prefill" => {
-                if std::mem::replace(&mut step_prefill, true) {
-                    return Err("duplicate --q4-step-prefill".into());
-                }
-            }
-            "--q3-direct-model" => q3_models.push(next_val(&mut i, flag)?),
-            "--q4-direct-model" => direct_models.push(next_val(&mut i, flag)?),
-            "--mg-direct-model" => mg_models.push(next_val(&mut i, flag)?),
-            "--mg-direct" => {
-                let path = PathBuf::from(next_val(&mut i, flag)?);
-                if path.as_os_str().is_empty() || mg_h6.replace(path).is_some() {
-                    return Err("--mg-direct requires one H6 path".into());
-                }
-            }
-            "--g4-direct-model" => g4_models.push(next_val(&mut i, flag)?),
-            "--g4-direct" => {
-                let path = PathBuf::from(next_val(&mut i, flag)?);
-                if path.as_os_str().is_empty() || g4_h6.replace(path).is_some() {
-                    return Err("--g4-direct requires one H6 path".into());
-                }
-            }
-            "--ik2-direct-model" => ik2_models.push(next_val(&mut i, flag)?),
-            "--ik2-direct" => {
-                let path = PathBuf::from(next_val(&mut i, flag)?);
-                if path.as_os_str().is_empty() || ik2_h6.replace(path).is_some() {
-                    return Err("--ik2-direct requires one H6 path".into());
-                }
-            }
-            "--nemochonk-direct-model" => nc_models.push(next_val(&mut i, flag)?),
-            "--nemochonk-direct" => {
-                let path = PathBuf::from(next_val(&mut i, flag)?);
-                if path.as_os_str().is_empty() || nc_h6.replace(path).is_some() {
-                    return Err("--nemochonk-direct requires one H6 path".into());
-                }
-            }
+            "--q4-step-prefill" => return Err(super::direct::RETIRED_STEP.into()),
             "--cards" => {
                 let raw = next_val(&mut i, flag)?;
                 if let Some((id, list)) = raw.split_once('=') {
@@ -243,9 +203,8 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
             "--nemochonk-net-fw" => server_nc_transport.allow_network_firmware = true,
             "--nemochonk-verify-transport" => server_nc_transport.verify_integrity = true,
-            "--q4-direct" | "--q4-direct-nic" | "--q4-direct-plan" | "--q4-direct-g2r1" => {
+            "--q4-direct-nic" | "--q4-direct-plan" | "--q4-direct-g2r1" => {
                 let slot = match flag {
-                    "--q4-direct" => &mut direct_h6,
                     "--q4-direct-nic" => &mut direct_nic,
                     "--q4-direct-plan" => &mut direct_plan,
                     _ => &mut direct_reader,
@@ -988,11 +947,10 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     if dfusion.is_some() && (build_cache || mock_engine) {
         return Err("DFusion needs a live generation engine".into());
     }
-    let direct_front = turn.begin_with_flags(&serve_flags)?;
-    if let Some(limit) = stop_limit {
-        gaudium::engine::direct_left::set_stop_limit(limit);
-    }
-
+    turn.command()?;
+    let q4_profile = direct_nic.is_some();
+    let stock_profile = stock_nic.is_some() || q3_nic.is_some();
+    direct.check_front(turn.front(), q4_profile, stock_profile);
     if models.is_empty() {
         if let Ok(m) = env::var("GAUDIUM_MODEL") {
             if !m.is_empty() {
@@ -1000,19 +958,16 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
         }
     }
-    // A routed server checks each selected Qwen4 alias itself.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if gaudium::engine::qwen4::direct::prefill_commit_asked()?
-        && direct_h6.is_none()
-    {
-        return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires --q4-direct".into());
+    let live = !build_cache && (!mock_engine || direct.configured());
+    if live && models.len() == 1 && !models[0].dir.join("model_index.json").is_file() {
+        direct.check_inferred_front(turn.front());
     }
-    if direct_h6.is_none() && (!direct_models.is_empty() || direct_nic.is_some() || direct_plan.is_some() || direct_reader.is_some()) {
-        return Err("Direct-SCAL server options require --q4-direct".into());
+    let direct_front = turn.front().standalone();
+    turn.begin_as(live)?;
+    if let Some(limit) = stop_limit {
+        gaudium::engine::direct_left::set_stop_limit(limit);
     }
-    if mg_h6.is_none() && !mg_models.is_empty() {
-        return Err("--mg-direct-model requires --mg-direct".into());
-    }
+
     // With no kernel directory the image-only listener uses the host flow reference.
     let image_service = cfg!(all(target_os = "linux", target_arch = "x86_64"))
         && models.iter().any(|m| m.dir.join("model_index.json").is_file());
@@ -1209,7 +1164,45 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         switch_hold_secs,
         exit_on_card_fault,
     };
-    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = gaudium::observatory::stock_profiles(stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some(), ik2_h6.is_some(), nc_h6.is_some()])?;
+    if build_cache && direct.configured() {
+        return Err("Direct aliases require --serve without recipe builds".into());
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let prompt_commit = gaudium::engine::qwen4::direct::prefill_commit_asked()?;
+    let diagnostic = !matches!((direct_reader.as_deref(), direct_plan.as_deref()),
+        (None, None) | (Some("reports"), Some("token")));
+    if !build_cache && (cfg.mock_engine.is_none() || direct.configured()) {
+        // (an alias named on the command line keeps the options of a routed server)
+        let inferred = cfg.models.len() == 1 && !direct.has_override() && direct.ids.iter().all(Vec::is_empty);
+        direct.serve(&cfg.models, cfg.dfusion.is_none(), diagnostic)?;
+        if inferred {
+            for (target, file) in gaudium::engine::direct_target::FAMILIES.into_iter().zip(&direct.h6) {
+                if file.is_some() {
+                    super::direct::check_controls(target.engine, turn.front(), q4_profile, stock_profile);
+                }
+            }
+        }
+    }
+    // (a text model that only the registry names takes these)
+    let defaults = gaudium::server::DirectDefaults {
+        h6: direct.default_h6(),
+        stock_nic: stock_nic.clone(),
+        cards: server_cards.clone(),
+        nemochonk_transport: Some(server_nc_transport),
+    };
+    let [q3_h6, direct_h6, mg_h6, g4_h6, ik2_h6, nc_h6] = direct.h6;
+    let [q3_models, direct_models, mg_models, g4_models, ik2_models, nc_models] = &direct.ids;
+    // A routed server checks each selected Qwen4 alias itself.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if prompt_commit && direct_h6.is_none() {
+        return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires a Qwen4 Direct model".into());
+    }
+    if direct_h6.is_none() && (direct_nic.is_some() || direct_plan.is_some() || direct_reader.is_some()) {
+        return Err("Direct-SCAL server options require a Qwen4 Direct model".into());
+    }
+    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = gaudium::observatory::stock_profiles(
+        stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some(), ik2_h6.is_some(), nc_h6.is_some()],
+    )?;
     // The image pipeline samples host residuals. It sends no observer commands.
     if image_service {
         if gaudium::nic::options::get().any() || gaudium::prompt_store::config().is_some() {
@@ -1222,6 +1215,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             (mg_h6.is_some(), mg_nic.is_some()),
             (g4_h6.is_some(), g4_nic.is_some()),
             (ik2_h6.is_some(), ik2_nic.is_some()),
+            (nc_h6.is_some(), nc_nic.is_some()),
         ])?;
     }
     match (card_telemetry, card_telemetry_device) {
@@ -1236,48 +1230,17 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         if !direct_front || cfg.dfusion.is_some() {
             return Err("image serving requires stock Direct-SCAL without global runtime overrides".into());
         }
-        if mock_engine.is_some() || build_cache || step_prefill {
+        if mock_engine.is_some() || build_cache {
             return Err("image serving requires a real Direct owner without recipe or step modes".into());
         }
         if image_only {
             return gaudium::server::images::serve(cfg, &serve_flags);
         }
-        if q3_h6.is_some() && q3_models.is_empty() || direct_h6.is_some() && direct_models.is_empty() {
-            return Err("name the Direct chat aliases on a mixed image listener".into());
-        }
     }
-    // The standalone DFusion spelling selects the same isolated owner and
-    // request protocol as an explicitly routed alias, even without NIC taps. So does standalone
-    // Qwen4, except with a schedule or reader of the diagnostic one-row engine.
-    let q4_alias = direct_h6.is_some() && !step_prefill && !build_cache && matches!(
-        (direct_reader.as_deref(), direct_plan.as_deref()), (None, None) | (Some("reports"), Some("token")));
-    if (cfg.dfusion.is_some() || q4_alias) && cfg.models.len() == 1
-        && q3_models.is_empty() && direct_models.is_empty() && mg_models.is_empty()
-    {
-        let id = &cfg.models[0].id;
-        match (q3_h6.is_some(), direct_h6.is_some(), mg_h6.is_some()) {
-            (true, false, false) => q3_models.push(id.clone()),
-            (false, true, false) => direct_models.push(id.clone()),
-            (false, false, true) => mg_models.push(id.clone()),
-            (false, false, false) => {}
-            _ => return Err("select one Direct backend per model".into()),
-        }
-    }
-    let direct_ids = [&q3_models, &direct_models, &mg_models, &g4_models, &ik2_models].map(|ids| ids.as_slice()).concat();
+    // Weight edits apply only to the five owners which consume a patched view.
+    let direct_ids = [q3_models, direct_models, mg_models, g4_models, ik2_models].map(|ids| ids.as_slice()).concat();
     gaudium::weight_patch::options().validate_server(&cfg.models, &direct_ids, cfg.mock_engine.is_some(), build_cache)?;
-    if mg_h6.is_some() && mg_models.is_empty() {
-        return Err("select the Muse Glimmer alias with --mg-direct-model".into());
-    }
-    if g4_h6.is_some() == g4_models.is_empty() && (g4_h6.is_some() || !g4_models.is_empty()) {
-        return Err("Use --g4-direct and --g4-direct-model together for routed service".into());
-    }
-    if ik2_h6.is_some() == ik2_models.is_empty() {
-        return Err("Use --ik2-direct and --ik2-direct-model together for routed service".into());
-    }
-    if nc_h6.is_some() == nc_models.is_empty() && (nc_h6.is_some() || !nc_models.is_empty()) {
-        return Err("Use --nemochonk-direct and --nemochonk-direct-model together for routed service".into());
-    }
-    for id in [&q3_models, &direct_models, &mg_models, &g4_models, &ik2_models, &nc_models].into_iter().flatten() {
+    for id in direct.ids.iter().flatten() {
         let idx = match cfg.per_model.iter().position(|(k, _)| k == id) {
             Some(j) => j,
             None => {
@@ -1292,39 +1255,27 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             cfg.per_model[idx].1.nemochonk_transport = Some(server_nc_transport);
         }
     }
-    if !q3_models.is_empty() || !direct_models.is_empty() || !mg_models.is_empty() || !g4_models.is_empty() || !ik2_models.is_empty() || !nc_models.is_empty() {
-        if !serve_flags.contains(&"--serve") || build_cache || step_prefill {
-            return Err("Direct aliases require --serve without recipe builds or step comparisons".into());
+    if direct.ids.iter().any(|ids| !ids.is_empty()) {
+        if !serve_flags.contains(&"--serve") || build_cache {
+            return Err("Direct aliases require --serve without recipe builds".into());
         }
-        if q3_h6.is_some() == q3_models.is_empty() {
-            return Err("Use --q3-direct and --q3-direct-model together for routed service".into());
-        }
-        if direct_h6.is_some() == direct_models.is_empty() {
-            return Err("Use --q4-direct and --q4-direct-model together for routed service".into());
-        }
-        if mg_h6.is_some() == mg_models.is_empty() {
-            return Err("Use --mg-direct and --mg-direct-model together for routed service".into());
-        }
-        return gaudium::server::run_routed_server(
+        let h6 = [q3_h6, direct_h6, mg_h6, g4_h6, ik2_h6, nc_h6];
+        let profiles = [q3_nic, direct_nic.map(PathBuf::from), mg_nic, g4_nic, ik2_nic, nc_nic];
+        let owners = std::array::from_fn(|i| h6[i].as_ref().map(|file| gaudium::server::DirectAliases {
+            ids: &direct.ids[i],
+            h6: file.clone(),
+            profile: profiles[i].clone(),
+        }));
+        return gaudium::server::run_routed_server_with_defaults(
             cfg,
-            [
-                q3_h6.map(|h6| gaudium::server::DirectAliases { ids: &q3_models, h6, profile: q3_nic }),
-                direct_h6.map(|h6| gaudium::server::DirectAliases {
-                    ids: &direct_models,
-                    h6: PathBuf::from(h6),
-                    profile: direct_nic.map(PathBuf::from),
-                }),
-                mg_h6.map(|h6| gaudium::server::DirectAliases { ids: &mg_models, h6, profile: mg_nic }),
-                g4_h6.map(|h6| gaudium::server::DirectAliases { ids: &g4_models, h6, profile: g4_nic }),
-                ik2_h6.map(|h6| gaudium::server::DirectAliases { ids: &ik2_models, h6, profile: ik2_nic }),
-                nc_h6.map(|h6| gaudium::server::DirectAliases { ids: &nc_models, h6, profile: nc_nic }),
-            ],
+            owners,
+            defaults,
             direct_reader.as_deref(),
             direct_plan.as_deref(),
         );
     }
     if let Some(h6) = q3_h6 {
-        if build_cache || step_prefill || direct_h6.is_some() || !direct_front || !args.first().is_some_and(|a| a == "--serve") {
+        if build_cache || direct_h6.is_some() || !direct_front || !args.first().is_some_and(|a| a == "--serve") {
             return Err("--q3-direct requires --serve first, with only optional NIC taps and no other backend".into());
         }
         return gaudium::server::run_dspine_server(cfg, &serve_flags, h6, q3_nic);
@@ -1337,16 +1288,16 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             return Err("--q4-direct requires --serve without global runtime options except Direct NIC taps".into());
         }
         return gaudium::server::run_direct_server(
-            cfg, &serve_flags, PathBuf::from(h6), direct_nic.map(PathBuf::from),
+            cfg, &serve_flags, h6, direct_nic.map(PathBuf::from),
             direct_reader.as_deref(), direct_plan.as_deref(),
         );
-    }
-    if step_prefill {
-        return gaudium::server::run_step_server(cfg, &serve_flags);
     }
     // `--serve ... --build-cache`: compile the served models' recipes without the card, then exit
     if build_cache {
         return gaudium::server::build_cache(&cfg, &build_cache_only);
+    }
+    if cfg.mock_engine.is_none() && gaudium::server::registry_managed() {
+        return gaudium::server::run_managed_server_with_defaults(cfg, defaults);
     }
     run_server(cfg)
 }
