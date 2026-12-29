@@ -90,9 +90,6 @@ pub struct Qwen3Config {
     /// cache miss) while the engine loads, so the first request of a prompt length does not pay
     /// for them inside its time to first token. 0 = on first use (the default).
     pub prefill_warm_rows: u64,
-    /// Per-request device state reset: `auto` (default), `dirty` or `full`
-    /// (`engine/request_reset.rs`); `None` reads `GAUDIUM_REQUEST_RESET`.
-    pub request_reset: Option<String>,
     /// [step] Step-recipe options: DeltaNet verify state, drafter precision / readout width,
     /// device traces (`engine/step_opts.rs`).
     pub step: crate::engine::step_opts::StepOpts,
@@ -212,7 +209,6 @@ impl Qwen3Config {
             moe_cache_tier: MoeCacheTier::Auto,
             moe_lanes: true,
             prefill_warm_rows: 0,
-            request_reset: None,
             step: crate::engine::step_opts::StepOpts::from_env(),
             prefix_slots: 0,
             prefix_cache_asked: false,

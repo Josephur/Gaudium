@@ -107,28 +107,9 @@ pub fn tap_model(spec: &ModelSpec, kv_fp8: bool) -> Result<crate::engine::insigh
 pub const IK_RO_MAX_NE: u64 = 512;
 pub const IK_RO_MAX_K: u64 = 12;
 
-/// Whether `GAUDIUM_IK_STEP_PREFILL=1` is enabled in the environment.
-pub fn step_prefill_from_env() -> bool {
-    std::env::var("GAUDIUM_IK_STEP_PREFILL").is_ok_and(|v| v == "1")
-}
-
-/// Parses `GAUDIUM_IK_VERIFY_CHECK` (`2..=64`), returning `0` when unset or out of range.
-pub fn verify_check_from_env() -> u64 {
-    std::env::var("GAUDIUM_IK_VERIFY_CHECK")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&t| t > 1 && t <= 64)
-        .unwrap_or(0)
-}
-
 /// Returns `GAUDIUM_IK_DUMP` if set in the environment.
 pub fn dump_dir_from_env() -> Option<std::path::PathBuf> {
     std::env::var_os("GAUDIUM_IK_DUMP").map(std::path::PathBuf::from)
-}
-
-/// Returns `GAUDIUM_IK_MTP_DUMP` if set in the environment.
-pub fn mtp_dump_dir_from_env() -> Option<std::path::PathBuf> {
-    std::env::var_os("GAUDIUM_IK_MTP_DUMP").map(std::path::PathBuf::from)
 }
 
 /// Whether `spec`'s MoE dimensions fit the Inkling 2 routed expert kernels and fit in u64 pools.
@@ -2850,14 +2831,8 @@ pub fn build_cache(
     let apps_cut = std::env::var("GAUDIUM_IK_APPS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok());
-    let step_prefill = step_prefill_from_env();
     let dump_dir = dump_dir_from_env();
-    let mtp_dump_dir = mtp_dump_dir_from_env();
-    let verify_check = verify_check_from_env();
-    let step_rows = verify_check.max(1).max(spec_rows);
-    if mtp_cfg.is_some() && step_prefill {
-        return Err("Inkling 2: the drafter needs the tiled prefill (GAUDIUM_IK_STEP_PREFILL leaves its context unwritten)".into());
-    }
+    let step_rows = 1u64.max(spec_rows);
 
     let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
     if !kenv.gc_kernel_path.contains(INKLING2_GLUE) {
@@ -2920,10 +2895,10 @@ pub fn build_cache(
             cfg.moe_lanes,
             cfg.fp8_calibrate,
             cfg.step.draft_fp8_calibrate.is_some(),
-            step_prefill,
-            verify_check,
+            false,
+            0,
             dump_dir.is_some(),
-            mtp_dump_dir.is_some(),
+            false,
             has_kind,
             draft_kind,
             lane_d,
@@ -2934,12 +2909,12 @@ pub fn build_cache(
         } else if crate::verified::ikl_single_stream_only(
             cfg.fp8_calibrate,
             cfg.step.draft_fp8_calibrate.is_some(),
-            step_prefill,
-            verify_check,
+            false,
+            0,
             dump_dir.is_some(),
-            mtp_dump_dir.is_some(),
+            false,
         ) {
-            "Inkling 2: --parallel > 1 cannot run alongside --fp8-calibrate, --draft-fp8-calibrate, GAUDIUM_IK_STEP_PREFILL, GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_DUMP, or GAUDIUM_IK_MTP_DUMP".into()
+            "Inkling 2: --parallel > 1 cannot run alongside --fp8-calibrate, --draft-fp8-calibrate, or GAUDIUM_IK_DUMP".into()
         } else {
             "Inkling 2: --parallel > 1 only supports K=0 or the MTP block drafter (--spec mtp)".into()
         });
@@ -2954,7 +2929,7 @@ pub fn build_cache(
         &IkDims::from_spec(&spec, IK_MAX_PREFILL_TILE)?,
         gguf.as_deref(),
     )?;
-    let snap_on = cfg.prefix_slots > 0 && !step_prefill && verify_check == 0;
+    let snap_on = cfg.prefix_slots > 0;
     let prefill_tile = crate::verified::ikr_prefill_tile(
         cfg.prefill_tile,
         routed,

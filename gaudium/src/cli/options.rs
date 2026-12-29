@@ -1,6 +1,5 @@
 //! Global front-option parsing, runtime configuration, and shared CLI option helpers.
 
-use std::env;
 use std::io::{self, Write};
 use std::process;
 
@@ -177,13 +176,6 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
         && (!direct_front || direct_steer_args > 0 || direct_tap_args > 0 || direct_store_args > 0)
     {
         eprintln!("FAIL: Direct embeddings and calibration require a standalone command without global runtime options");
-        process::exit(2);
-    }
-    if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
-        && (!cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            || !args.get(1).is_some_and(|a| a == "--generate"))
-    {
-        eprintln!("FAIL: Qwen4 capture requires --generate on Linux x86-64");
         process::exit(2);
     }
     let park = match park.finish() {

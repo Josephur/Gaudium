@@ -281,16 +281,8 @@ pub(super) fn served_lanes_with_opts(
     let draft_kind = method.as_ref().map(|m| m.lane_kind());
     let drafter = crate::engine::lane_drafter(draft_kind, verify);
     let form = own.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
-    let (step_prefill, verify_check, dump_on, mtp_dump_on) = if spec.family == ModelFamily::Inkling2 {
-        (
-            crate::engine::inkling2::step_prefill_from_env(),
-            crate::engine::inkling2::verify_check_from_env(),
-            crate::engine::inkling2::dump_dir_from_env().is_some(),
-            crate::engine::inkling2::mtp_dump_dir_from_env().is_some(),
-        )
-    } else {
-        (false, 0, false, false)
-    };
+    let dump_on = spec.family == ModelFamily::Inkling2
+        && crate::engine::inkling2::dump_dir_from_env().is_some();
     let moe = crate::engine::MoeLanes {
         asked: own.moe_lanes,
         routed: planned_moe_routed(spec, form),
@@ -302,10 +294,10 @@ pub(super) fn served_lanes_with_opts(
         ),
         fp8_calibrate: false,
         draft_fp8_calibrate: false,
-        step_prefill,
-        verify_check,
+        step_prefill: false,
+        verify_check: 0,
         dump_on,
-        mtp_dump_on,
+        mtp_dump_on: false,
         draft_kind,
     };
     let mut engine_ok = crate::engine::lanes_supported(spec, moe, drafter);
@@ -352,16 +344,9 @@ pub(super) fn served_lanes_with_opts(
     ) as usize;
     let why = (parallel > 1 && n <= 1).then_some(
         if spec.family == ModelFamily::Inkling2
-            && crate::verified::ikl_single_stream_only(
-                false,
-                false,
-                step_prefill,
-                verify_check,
-                dump_on,
-                mtp_dump_on,
-            )
+            && crate::verified::ikl_single_stream_only(false, false, false, 0, dump_on, false)
         {
-            "GAUDIUM_IK_STEP_PREFILL, GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_DUMP, or GAUDIUM_IK_MTP_DUMP requires one lane"
+            "GAUDIUM_IK_DUMP requires one lane"
         } else if engine_ok || (spec.family == ModelFamily::Inkling2 && moe.asked) {
         "its drafter has no batched steps yet"
     } else if spec.family == ModelFamily::Qwen4Moe {

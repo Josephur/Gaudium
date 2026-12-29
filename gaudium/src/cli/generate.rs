@@ -82,7 +82,6 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     let mut build_cache = false;
     let mut build_cache_chunks: Vec<u64> = Vec::new();
     let mut prefill_warm = 0u64;
-    let mut request_reset: Option<String> = None;
     let mut prefix_slots = 0u64;
     let mut embed_mode = false;
     let mut embed_batch = gaudium::engine::embed::DEFAULT_EMBED_BATCH;
@@ -640,7 +639,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
                     .map_err(|_| format!("invalid --moe-cache-host-mb '{s}' (MiB, 0 = no cap)"))?;
             }
             "--moe-cache-tier" => moe_cache_tier = next_val(&mut i, "--moe-cache-tier")?.parse()?,
-            "--request-reset" => request_reset = Some(next_val(&mut i, "--request-reset")?),
+            "--request-reset" => return Err(super::direct::RETIRED_REQUEST_RESET.into()),
             "--prefix-cache" => {
                 let s = next_val(&mut i, "--prefix-cache")?;
                 prefix_slots = s
@@ -1121,7 +1120,6 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     cfg.moe_cache_host_mb = moe_cache_host_mb;
     cfg.moe_cache_tier = moe_cache_tier;
     cfg.prefill_warm_rows = prefill_warm;
-    cfg.request_reset = request_reset;
     cfg.prefix_slots = prefix_slots;
     cfg.prefix_cache_asked = prefix_slots > 0;
     cfg.embed_mode = embed_mode;
@@ -1380,11 +1378,6 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     if dump_prompt_ids {
         write_prompt_ids(io::stderr().lock(), &all_prompts, after_ids.as_deref())
             .map_err(|e| format!("write prompt IDs: {e}"))?;
-    }
-    if let Some(path) = env::var_os("GAUDIUM_Q4_CAPTURE_W12").or_else(|| env::var_os("GAUDIUM_Q4_CAPTURE_HOT")) {
-        if build_cache || params.max_new < 2 || all_prompts.len() != 1 || Path::new(&path).exists() {
-            return Err("Qwen4 capture requires a new path, one prompt and at least two generated tokens".into());
-        }
     }
 
     // `--build-cache`: compile this configuration's recipes without the card (SynapseAI is

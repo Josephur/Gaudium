@@ -2719,7 +2719,7 @@ impl Qwen3BaseSpecs {
             let n_spilled = p.spilled_layers().len();
             weight_specs.insert(
                 MOE_GATE_REGION.to_string(),
-                crate::engine::moe_slots::SlotRt::gate_region_bytes(spec, n_spilled),
+                crate::engine::moe_slots::SlotPlan::gate_region_bytes(spec, n_spilled),
             );
             let (_, x) = spec.moe_slots.spill(spec.n_experts).unwrap_or((0, 0));
             // (codes for packed slots)

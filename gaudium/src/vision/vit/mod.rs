@@ -19,7 +19,6 @@
 
 mod graphs;
 mod plan;
-mod runtime;
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +36,3 @@ pub(super) const CHAIN_TENSORS: &[&str] = &["v_x0", "vb_x_in", "vb_x_out", "vm_x
 
 /// Rows of the request RoPE table kept valid past `prompt + max_new` (`rope::ROW_MARGIN`).
 pub const ROPE_ROW_MARGIN: usize = crate::engine::rope::ROW_MARGIN;
-
-/// Host pinned staging buffer for per-image inputs.
-pub(super) const VISION_STAGE_BYTES: usize = 8 * 1024 * 1024;

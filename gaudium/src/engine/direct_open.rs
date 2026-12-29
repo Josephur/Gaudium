@@ -504,12 +504,6 @@ fn check_embedding_settings(cfg: &EngineConfig, spec: &ModelSpec) -> Result<bool
 /// admission.
 fn check_options(cfg: &EngineConfig, spec: &ModelSpec, engine: DirectEngine) -> Result<(), String> {
     check_bucket_target(cfg, spec)?;
-    if (std::env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some()
-        || std::env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
-        && spec.family != ModelFamily::Qwen4Moe
-    {
-        return Err("Direct capture requires Qwen4-35B-A3B".into());
-    }
     if cfg.ple_tier.is_some()
         && spec
             .qwen4

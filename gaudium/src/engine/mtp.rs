@@ -1427,7 +1427,6 @@ pub struct Mtp {
     tree: Option<TreeShape>,
     ctx: HashMap<(u64, u64), CompiledRecipe>,
     first: HashMap<u64, CompiledRecipe>,
-    pool: BTreeMap<String, u64>,
 }
 
 impl Mtp {
@@ -1478,32 +1477,7 @@ impl Mtp {
             tree: tree.cloned(),
             ctx: HashMap::new(),
             first: HashMap::new(),
-            pool: BTreeMap::new(),
         })
-    }
-
-    /// [lanes] Names of the pool entries a lane owns: its K/V cache.
-    pub fn lane_pool_names(&self) -> Vec<String> {
-        self.pool.keys().filter(|n| is_mtp_kv(n)).cloned().collect()
-    }
-
-    /// [lanes] Exchanges the lane-owned pool entries with `lane`.
-    pub fn swap_lane(&mut self, lane: &mut super::dspine::DSpineLane) {
-        for (name, addr) in lane.pool.iter_mut() {
-            if let Some(a) = self.pool.get_mut(name) {
-                std::mem::swap(a, addr);
-            }
-        }
-    }
-
-    /// [lanes] Keeps `rope_c` / `rope_s` in the MTP pool matching the active lane's `weights_addr`.
-    pub fn sync_rope(&mut self, weights: &BTreeMap<String, u64>) {
-        if let Some(&a) = weights.get("rope_c") {
-            self.pool.insert("rope_c".to_string(), a);
-        }
-        if let Some(&a) = weights.get("rope_s") {
-            self.pool.insert("rope_s".to_string(), a);
-        }
     }
 
     /// Graphs whose persistent tensors size this module's device plan.

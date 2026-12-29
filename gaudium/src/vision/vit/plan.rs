@@ -1,13 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
 
-use crate::synapse::device::{HbmArena, HpuDevice, PinnedBuf};
 use crate::synapse::ffi::SynapseApi;
-use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch};
+use crate::synapse::graph::{CompiledRecipe, GraphBuilder};
 use crate::synapse::recipe_cache::RecipeCache;
 use crate::verified::{align_up, vis_hbm_bytes, vis_plan_raise, VisDevice};
-use crate::vision::host_vit::HostVision;
 use crate::vision::VisionSpec;
 
 use super::graphs::{
@@ -76,16 +73,13 @@ impl VisionMemoryPlan {
     }
 }
 
-pub(super) struct RecipeSet {
-    pub(super) patch: CompiledRecipe,
-    pub(super) block: CompiledRecipe,
-    pub(super) merge: CompiledRecipe,
-    pub(super) patch_launch: Option<PreparedLaunch>,
-    pub(super) block_launches: Vec<PreparedLaunch>,
+struct RecipeSet {
+    patch: CompiledRecipe,
+    block: CompiledRecipe,
+    merge: CompiledRecipe,
 }
 
-/// The vision tower of one engine: plan, device buffers, recipes per patch count, and the
-/// request-scoped RoPE row bookkeeping of the decoder's slot-indexed table.
+/// The vision tower plan and offline recipe precompiler.
 pub struct VisionTower {
     pub(super) vs: VisionSpec,
     pub(super) device: VisDevice,
@@ -94,23 +88,6 @@ pub struct VisionTower {
     pub(super) max_tokens: u64,
     pub(super) plan: VisionMemoryPlan,
     pub(super) precompile: Vec<u64>,
-
-    // recipes and pinned memory (dropped before the device by the owning engine's field order)
-    pub(super) sets: HashMap<u64, RecipeSet>,
-    pub(super) stage: Option<PinnedBuf>,
-    pub(super) host: Option<HostVision>,
-
-    pub(super) weights_addr: BTreeMap<String, u64>,
-    pub(super) act_addr: BTreeMap<String, u64>,
-    pub(super) xbuf: [u64; 2],
-    pub(super) emb_addr: u64,
-
-    pub(super) pos_table: Vec<u16>,
-    /// Grid whose position rows and rotary tables are in the device input buffers.
-    pub(super) tables_grid: Option<(usize, usize)>,
-    /// Launches of the previous image may still read the shared input buffers.
-    pub(super) compute_pending: bool,
-    pub(super) compile_ms: f64,
 }
 
 impl VisionTower {
@@ -187,17 +164,6 @@ impl VisionTower {
             max_tokens,
             plan,
             precompile: pre,
-            sets: HashMap::new(),
-            stage: None,
-            host: None,
-            weights_addr: BTreeMap::new(),
-            act_addr: BTreeMap::new(),
-            xbuf: [0; 2],
-            emb_addr: 0,
-            pos_table: Vec::new(),
-            tables_grid: None,
-            compute_pending: false,
-            compile_ms: 0.0,
         })
     }
 
@@ -224,11 +190,6 @@ impl VisionTower {
         vis_hbm_bytes(self.device, self.plan.act_bytes())
     }
 
-    /// Host RAM permanently held by packed tower weights in `VisHost` mode (0 in `VisCard` mode).
-    pub fn host_weights_bytes(&self) -> u64 {
-        self.host.as_ref().map_or(0, HostVision::weights_bytes)
-    }
-
     pub fn spec(&self) -> &VisionSpec {
         &self.vs
     }
@@ -245,13 +206,7 @@ impl VisionTower {
         &self.plan
     }
 
-    /// HBM address of the request's image embeddings `{HID, max_tokens}` BF16, rows in prompt
-    /// order (`ImageSpan::emb_row`). `None` in `VisHost` mode (no HBM buffer is allocated).
-    pub fn embeddings_addr(&self) -> Option<u64> {
-        (!self.is_host()).then_some(self.emb_addr)
-    }
-
-    pub(super) fn compile_set(
+    fn compile_set(
         vs: &VisionSpec,
         n: u64,
         api: &Arc<SynapseApi>,
@@ -266,8 +221,6 @@ impl VisionTower {
             patch: c(build_vit_patch_graph(vs, n))?,
             block: c(build_vit_block_graph(vs, n))?,
             merge: c(build_vit_merge_graph(vs, n))?,
-            patch_launch: None,
-            block_launches: Vec::new(),
         })
     }
 
@@ -285,10 +238,7 @@ impl VisionTower {
         }
         let mut max_ws = 0u64;
         for n in self.precompile.clone() {
-            let t0 = Instant::now();
             let set = Self::compile_set(&self.vs, n, api, cache, driver_version)?;
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            self.compile_ms += ms;
             for r in [&set.patch, &set.block, &set.merge] {
                 max_ws = max_ws.max(r.ws_size);
                 if verbose {
@@ -300,7 +250,6 @@ impl VisionTower {
                     );
                 }
             }
-            self.sets.insert(n, set);
         }
         Ok(max_ws)
     }
@@ -324,7 +273,7 @@ impl VisionTower {
             if n == 0
                 || !n.is_multiple_of(ppt)
                 || n > self.max_patches
-                || self.sets.contains_key(&n)
+                || self.precompile.contains(&n)
             {
                 continue;
             }
@@ -339,111 +288,5 @@ impl VisionTower {
             }
         }
         Ok((hit, compiled, ws))
-    }
-
-    /// Sub-allocates every weight and buffer of the plan from the engine's arenas (pre-seal),
-    /// governed directly by the verified `vis_hbm_bytes` totals (`0` in `VisHost` mode).
-    pub fn allocate(
-        &mut self,
-        weights_arena: &mut HbmArena,
-        act_arena: &mut HbmArena,
-    ) -> Result<(), String> {
-        let w_budget = self.hbm_weights_bytes();
-        let a_budget = self.hbm_act_bytes();
-        if w_budget == 0 && a_budget == 0 {
-            return Ok(());
-        }
-        let dev = self.device;
-        let sub = |arena: &mut HbmArena,
-                   bytes: u64,
-                   used: &mut u64,
-                   budget: u64,
-                   kind: &str|
-         -> Result<u64, String> {
-            let need = vis_hbm_bytes(dev, align256(bytes));
-            if need == 0 {
-                return Ok(0);
-            }
-            let next = used
-                .checked_add(need)
-                .ok_or_else(|| format!("vision {kind} suballoc overflow"))?;
-            if next > budget {
-                return Err(format!(
-                    "vision {kind} suballoc ({next} B) exceeds verified HBM plan ({budget} B)"
-                ));
-            }
-            let (addr, _) = arena
-                .suballoc(need, 256)
-                .map_err(|e| format!("vision arena suballoc: {e}"))?;
-            *used = next;
-            Ok(addr)
-        };
-        let mut w_used = 0u64;
-        for (name, &bytes) in &self.plan.weights {
-            let addr = sub(weights_arena, bytes, &mut w_used, w_budget, "weights")?;
-            self.weights_addr.insert(name.clone(), addr);
-        }
-        let mut a_used = 0u64;
-        for (name, &bytes) in &self.plan.acts {
-            let addr = sub(act_arena, bytes, &mut a_used, a_budget, "activations")?;
-            self.act_addr.insert(name.clone(), addr);
-        }
-        self.xbuf = [
-            sub(act_arena, self.plan.xbuf_bytes, &mut a_used, a_budget, "activations")?,
-            sub(act_arena, self.plan.xbuf_bytes, &mut a_used, a_budget, "activations")?,
-        ];
-        self.emb_addr = sub(act_arena, self.plan.emb_bytes, &mut a_used, a_budget, "activations")?;
-        Ok(())
-    }
-
-    pub(super) fn addr_of(&self, name: &str) -> Result<u64, String> {
-        self.weights_addr
-            .get(name)
-            .or_else(|| self.act_addr.get(name))
-            .copied()
-            .ok_or_else(|| format!("vision tensor '{name}' has no planned HBM buffer"))
-    }
-
-    /// Binds the shared workspace and pre-validates the fixed launches of one recipe set.
-    pub(super) fn finish_set(&self, dev: &HpuDevice, set: &mut RecipeSet) -> Result<(), String> {
-        for r in [&mut set.patch, &mut set.block, &mut set.merge] {
-            r.bind_shared_workspace(dev)
-                .map_err(|e| format!("bind vision recipe workspace: {e}"))?;
-        }
-        let mut pb = BTreeMap::new();
-        for t in set.patch.tensors() {
-            let addr = if t.name == "v_x0" {
-                self.xbuf[0]
-            } else {
-                self.addr_of(&t.name)?
-            };
-            pb.insert(t.name.clone(), addr);
-        }
-        set.patch_launch = Some(
-            set.patch
-                .prepare_launch(&pb)
-                .map_err(|e| format!("prepare vision patch launch: {e}"))?,
-        );
-        set.block_launches.clear();
-        for l in 0..self.vs.depth as usize {
-            let mut bb = BTreeMap::new();
-            for t in set.block.tensors() {
-                let addr = match t.name.as_str() {
-                    "vb_x_in" => self.xbuf[l & 1],
-                    "vb_x_out" => self.xbuf[(l + 1) & 1],
-                    name => match generic_block_weight(name) {
-                        Some(kind) => self.addr_of(&format!("V{l}_{kind}"))?,
-                        None => self.addr_of(name)?,
-                    },
-                };
-                bb.insert(t.name.clone(), addr);
-            }
-            set.block_launches.push(
-                set.block
-                    .prepare_launch(&bb)
-                    .map_err(|e| format!("prepare vision block {l} launch: {e}"))?,
-            );
-        }
-        Ok(())
     }
 }

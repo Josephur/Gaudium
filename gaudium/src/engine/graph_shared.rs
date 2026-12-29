@@ -7,7 +7,6 @@
 //! decode rates of a report, the `/slots` lane view, and the token hand-over of a lane request.
 //! Attention, recurrence, routing, tensor layout and state movement stay with each model.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::core::lanes::LaneTable;
@@ -16,7 +15,6 @@ use crate::engine::{EngineConfig, LaneView};
 use crate::sampler::DevSampleParams;
 use crate::synapse::device::CompileSession;
 use crate::synapse::ffi::SynapseApi;
-use crate::synapse::graph::CompiledRecipe;
 use crate::synapse::recipe_cache::RecipeCache;
 
 use crate::vision::vit::VisionTower;
@@ -146,25 +144,6 @@ pub(crate) fn recipe_cache(cfg: &EngineConfig, plan_only: bool) -> RecipeCache {
         RecipeCache::from_env()
     }
     .for_offcard_build(plan_only)
-}
-
-/// The binding list of `recipe`: every tensor it names, at its address in `pool`.
-// TODO(rusty-bends-overhaul): every recipe tensor is bound, and only to an allocated pool buffer.
-pub(crate) fn select_exact_bindings(
-    recipe: &CompiledRecipe,
-    pool: &BTreeMap<String, u64>,
-) -> Result<BTreeMap<String, u64>, String> {
-    let mut exact = BTreeMap::new();
-    for t in recipe.tensors() {
-        let &addr = pool.get(&t.name).ok_or_else(|| {
-            format!(
-                "recipe {} requires persistent tensor '{}' which has no allocated HBM buffer",
-                recipe.name, t.name
-            )
-        })?;
-        exact.insert(t.name.clone(), addr);
-    }
-    Ok(exact)
 }
 
 // ============================================================================

@@ -20,6 +20,9 @@ pub(super) struct Selection {
 pub const RETIRED_STEP: &str =
     "--q4-step-prefill has been retired. Use Qwen4 Direct generation or serving";
 
+pub const RETIRED_REQUEST_RESET: &str =
+    "--request-reset has been retired. Direct manages per-request state resets automatically";
+
 impl Selection {
     pub fn check(&self, detected: DirectTarget) -> Result<(), String> {
         if detected != self.target {

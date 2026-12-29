@@ -9,7 +9,7 @@
 //! 2. A described family's `TapModel` is refused by `TapModel::check` (tensor names, head shape,
 //!    hidden rows), or a family is both described and listed as pending.
 //! 3. A live engine (`impl GenEngine for ...` under `src/engine/`, excluding `mock.rs` and test
-//!    modules) neither runs the shared taps (`insight::Taps` or `insight::direct::DirectTaps`) nor is listed as pending, or a
+//!    modules) neither runs Direct step taps (`insight::direct::DirectTaps`) nor is listed as pending, or a
 //!    pending engine does not refuse a feature through `options::untapped_engine`.
 
 use std::collections::BTreeSet;
@@ -487,13 +487,13 @@ fn every_live_engine_runs_the_shared_taps_or_is_pending() {
             }
             continue;
         }
-        let tapped = src.contains("insight::Taps");
+        let tapped = src.contains("insight::direct::");
         if pending.contains(module.as_str()) {
-            assert!(!tapped, "live engine `{module}` runs the shared taps: take it off engine::insight::PENDING");
+            assert!(!tapped, "live engine `{module}` runs Direct taps: take it off engine::insight::PENDING");
         } else {
             assert!(
                 tapped,
-                "live engine `{module}` ({}) neither runs the shared step taps (engine::insight::Taps) nor is \
+                "live engine `{module}` ({}) neither runs Direct step taps (engine::insight::direct) nor is \
                  listed in engine::insight::PENDING",
                 src_path.display()
             );

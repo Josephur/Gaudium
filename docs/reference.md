@@ -165,11 +165,6 @@ Usage:
   gaudium --q4-direct-hc <capture> <model> <kernels> <H6>
                                             Replay BF16 hyper-connections with a private
                                             H6 table under a separate stock SCAL lease.
-  GAUDIUM_Q4_CAPTURE_HOT                   Private BF16 rows, KV and FP32 attention data
-                                            for --q4-direct-hot or --q4-direct-hc.
-  GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16
-                                            --generate run with Wave MME and no draft.
-                                            Contains weights and prompt-derived data.
   gaudium --probe-copy [GiB]                Measure copies between the card and host memory
                                             (both directions, through the pinned transfer ring
                                             the host-RAM prefix cache uses; opens the card;
@@ -1360,9 +1355,6 @@ Live status environment variables:
                         It names the card as well where GAUDIUM_CARD_CONTROL does not
 
 Engine environment variables:
-  GAUDIUM_SPEC_DEFER    1: collect each dense Qwen speculative step before submitting the next
-  GAUDIUM_REQUEST_RESET Device state zeroed before each request: auto (default), dirty
-                        or full (see --request-reset under Generate options)
   GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:
                         weight bytes that are not in the page cache are read directly)
   GAUDIUM_LOAD_THREADS  The same as --load-threads
@@ -1379,11 +1371,6 @@ Engine environment variables:
                         every request (0 = the first) where --circuit-breaker reads it
                         (the host-read logits row; with --circuit-breaker-nic the row
                         the NIC core scans, which nothing reads after its step)
-  GAUDIUM_PREFILL_LOGITS_DUMP  A grading tool (Gemma 4): <dir> writes every request's
-                        logits row for the token after the prompt (BF16, one value per
-                        vocabulary entry) to <dir>/logits-<n>.bf16, n counting the
-                        process's requests from 0 (tools/steer/dimmer.py card reads
-                        them for the divergence a steering dose causes)
   GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a
                         request (default: a summary)
   GAUDIUM_CARD_LAUNCH   The command that starts a program with one card in its sight, for
@@ -1404,11 +1391,6 @@ Engine environment variables:
                         request, and GAUDI_CARD_STAGE_RANK (0 writes the reply) and
                         GAUDI_CARD_WORLD_SIZE. Without pictures, kept prompts,
                         readouts and steering (default: one card)
-  GAUDIUM_STEER_ROWS_DUMP  A calibration tool (Gemma 4 with --steer): <dir> writes the
-                        steered layer's rows of the last 16 tokens of every prompt
-                        whose reading is taken (BF16, before the projection) to
-                        <dir>/rows-<n>.bf16, n counting from 0 (tools/steer/dimmer.py
-                        reading makes a prompt reading from them)
   GAUDIUM_STEER_VERIFY  1 = Direct steering diagnostic: read back the unsteered and
                         steered residual rows at the steering layer after each decode
                         step and verify every BF16 element against host arithmetic
@@ -1559,8 +1541,6 @@ fingerprints it touches):
                         nodes, `,`-separated; a leading `~` orders only the named nodes
   GAUDIUM_HALFPROBE_NCH KV chunks the probe's attention recipes read (default 1; the
                         prompt must have filled them)
-  GAUDIUM_HALFPROBE_CHUNK  1 = halfprobe also times the DeltaNet chunk GEMMs alone with
-                        f32 and with BF16 operands
 Qwen prefill environment variables:
   GAUDIUM_PREFILL       Prefill levers `k=v,..` when --prefill is not given (see --prefill
                         under Generate options). Changes the compiled tile recipes; with
@@ -1662,20 +1642,9 @@ Gemma 4 environment variables:
                         differ between settings at exact BF16 logit ties.
 
 Inkling 2 environment variables (debugging; none changes a served stream unless noted):
-  GAUDIUM_IK_AMAX_BF16  1: decode the 4-bit expert matrices with their per-expert scale terms
-                        rounded to BF16 first, as the publisher's reference loader ends up
-                        doing (for comparisons with it; changes the weights slightly)
   GAUDIUM_IK_APPS       Load and run only the first N layer applications (kernel checks)
-  GAUDIUM_IK_STEP_PREFILL  1: prefill the prompt one row at a time with the decode step
   GAUDIUM_IK_DUMP       Directory: after the prompt, every tensor of the one-row decode step and
                         the head of every K / V state is written there as <name>.bin
-  GAUDIUM_IK_VERIFY_CHECK  N (2..64): after a greedy request its tokens are run again in passes
-                        of N rows and every row's logits are compared with the one-row step's
-  GAUDIUM_IKV_DUMP      Directory: the vision tower writes, per image k of the first image
-                        request, img<k>_emb / _pre / _l00 / _l11 / _l22 (sequence rows x 1024)
-                        and img<k>_feat (tokens x 2304) as raw BF16 (it syncs after each one)
-  GAUDIUM_IK_MTP_DUMP   Directory: after the first block of the drafter (--spec mtp), every
-                        drafter activation and the head of its context state as <name>.bin
 
 Generate options:
   --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2,
@@ -2807,10 +2776,7 @@ Generate options:
                         into HBM slots when a step routes to them; auto (default) =
                         the first of hot, packed-slots and slots that the cap and
                         the checkpoint allow
-  --request-reset <m>   Device state zeroed before each request: auto (default: the
-                        DeltaNet start state; KV rows past the cursor are masked),
-                        dirty (also the KV rows earlier requests wrote) or full
-                        (or GAUDIUM_REQUEST_RESET; same output in every mode)
+  --request-reset <m>   Retired. Direct manages per-request state resets automatically.
   --prefix-cache <N>    Prefix reuse between the requests of one run (default: 0 = off,
                         every request prefills its whole prompt): keep the recurrent
                         state at N positions of the previous prompt (see --prefix-cache
