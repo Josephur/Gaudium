@@ -46,6 +46,22 @@ pub fn needed(cfg: &EngineConfig) -> bool {
     super::model_spec(&cfg.model_dir).is_ok_and(|spec| missing(cfg, &spec).is_some())
 }
 
+pub(crate) fn calibration_command(exe: &Path, cfg: &EngineConfig, flag: &str, h6: &Path, table: &Path) -> Command {
+    let mut run = Command::new(exe);
+    run.arg("--fp8-calibrate")
+        .arg("--model")
+        .arg(&cfg.model_dir)
+        .arg("--kernels")
+        .arg(&cfg.kernels_dir)
+        .arg(flag)
+        .arg(h6)
+        .arg("--out")
+        .arg(table);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    run.envs(super::direct_load::packing::child_env());
+    run
+}
+
 /// Makes the table a Direct load of `cfg` is missing, on the card, in a process of its own that has released
 /// the card when this returns. Nothing in this process may have the card open. `shared`: the card is handed
 /// out by a queue this process has no turn of, so nothing is measured and the error says how to do it.
@@ -67,8 +83,8 @@ pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String>
     })?;
     eprintln!("[gaudium] first start of {model} with FP8 weights: measuring its activation scales. This loads the model once in BF16 and happens only once");
     let start = std::time::Instant::now();
-    let mut run = Command::new(std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?);
-    run.arg("--fp8-calibrate").arg("--model").arg(&cfg.model_dir).arg("--kernels").arg(&cfg.kernels_dir).arg(flag).arg(h6).arg("--out").arg(&table);
+    let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
+    let mut run = calibration_command(&exe, cfg, flag, h6, &table);
     // (the card's setup of the model's own worker, which a server that also runs others names apart)
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let _copy = super::direct_owner::one_lane_environment(&mut run, &spec)?;

@@ -25,7 +25,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{channel, Receiver, Sender, TryRecvError},
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -67,12 +67,16 @@ impl Buffer {
     }
 }
 
-/// The flag and the variable for the number of threads that make weights. The flag sets the
-/// variable, which the workers of a server inherit.
+/// The flag and the variable for the number of threads that make weights. The flag stores a
+/// process-local override once a real command begins, and launched workers and recursive child
+/// processes receive [`ENV`] explicitly without mutating the parent process environment.
 pub const FLAG: &str = "--load-threads";
 pub const ENV: &str = "GAUDIUM_LOAD_THREADS";
 /// More threads than this wait for the one that sends.
 const MAX_THREADS: usize = 32;
+/// Explicit bounds accepted by [`FLAG`] and [`ENV`].
+const MIN_CONFIGURED: usize = 1;
+const MAX_CONFIGURED: usize = 256;
 /// Pieces that are finished or on their way beside those the threads work on.
 const SPARE: usize = 4;
 /// Bytes of a pinned buffer. The card reads three at a time.
@@ -80,21 +84,86 @@ const PINNED: usize = 2 << 20;
 /// What a file is read by past the page cache.
 const BLOCK: usize = 4096;
 
-/// Takes `--load-threads <n>` from the front of `args` into the environment.
-pub fn take_flag(args: &mut Vec<String>) -> std::result::Result<bool, String> {
+static CONFIGURED: OnceLock<usize> = OnceLock::new();
+
+/// Takes `--load-threads <n>` from the front of `args` without modifying process state.
+///
+/// Call [`configure`] only once a real command starts.
+pub fn take_flag(args: &mut Vec<String>) -> std::result::Result<Option<usize>, String> {
     if args.get(1).map(String::as_str) != Some(FLAG) {
-        return Ok(false);
+        return Ok(None);
     }
     let n = parse(FLAG, args.get(2).ok_or_else(|| format!("{FLAG} needs a number of threads"))?)?;
-    // SAFETY: called from `main` before it starts a thread.
-    unsafe { std::env::set_var(ENV, n.to_string()) };
     args.drain(1..3);
-    Ok(true)
+    Ok(Some(n))
+}
+
+/// Applies a validated `--load-threads <n>` override once a real command begins.
+///
+/// Never mutates the process environment; child processes inherit [`ENV`] explicitly through
+/// [`child_env`] and [`inherited_env`].
+// TODO(rusty-bends-overhaul): a stored Direct load thread override is always within 1..=256
+// and never mutates the process environment after startup.
+pub fn configure(threads: usize) -> std::result::Result<(), String> {
+    if !(MIN_CONFIGURED..=MAX_CONFIGURED).contains(&threads) {
+        return Err(format!("{FLAG} expects {MIN_CONFIGURED} to {MAX_CONFIGURED} threads, got '{threads}'"));
+    }
+    let _ = CONFIGURED.set(threads);
+    Ok(())
+}
+
+/// Explicit thread override configured in this process via [`configure`], if any.
+pub fn configured() -> Option<usize> {
+    CONFIGURED.get().copied()
+}
+
+/// Explicit [`ENV`] entry to pass to launched workers and recursive child processes when
+/// `--load-threads` was configured in this process. When `None`, child commands inherit any
+/// ordinary [`ENV`] from the parent environment unchanged.
+pub(crate) fn child_env() -> Option<(&'static str, String)> {
+    configured().map(|n| (ENV, n.to_string()))
+}
+
+/// Effective [`ENV`] value for an environment-cleared worker (`direct_worker`), preserving
+/// explicit `--load-threads` precedence over ordinary environment imports.
+pub(crate) fn inherited_env() -> Option<std::ffi::OsString> {
+    inherited_env_with(configured(), std::env::var_os(ENV))
+}
+
+fn inherited_env_with(
+    override_threads: Option<usize>,
+    env_var: Option<std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    override_threads
+        .map(|n| std::ffi::OsString::from(n.to_string()))
+        .or(env_var)
 }
 
 fn parse(what: &str, value: &str) -> std::result::Result<usize, String> {
-    let n = value.trim().parse().ok().filter(|n| (1..=256).contains(n));
-    n.ok_or_else(|| format!("{what} expects 1 to 256 threads, got '{value}'"))
+    let n = value
+        .trim()
+        .parse()
+        .ok()
+        .filter(|n| (MIN_CONFIGURED..=MAX_CONFIGURED).contains(n));
+    n.ok_or_else(|| format!("{what} expects {MIN_CONFIGURED} to {MAX_CONFIGURED} threads, got '{value}'"))
+}
+
+fn resolve_override(
+    override_threads: Option<usize>,
+    env_var: Option<std::ffi::OsString>,
+) -> std::result::Result<Option<usize>, String> {
+    if let Some(n) = override_threads {
+        return Ok(Some(n));
+    }
+    match env_var {
+        Some(v) => {
+            let text = v.to_str().ok_or_else(|| {
+                format!("{ENV} expects {MIN_CONFIGURED} to {MAX_CONFIGURED} threads, got non-UTF-8 value")
+            })?;
+            parse(ENV, text).map(Some)
+        }
+        None => Ok(None),
+    }
 }
 
 /// Threads that make the weights of a load, for [`in_memory`]: a load refuses a number it cannot read.
@@ -129,19 +198,35 @@ pub(crate) fn in_memory(all: impl IntoIterator<Item = [u64; 2]>, threads: usize)
 }
 
 /// Fair thread count for one loader when `world_size` parallel card loaders share the host with
-/// other jobs. Honors `GAUDIUM_LOAD_THREADS` when explicitly set; otherwise caps each loader at
-/// a fair share of its allowed CPUs (at most 12 threads/card, e.g. 48/160 total across 4 cards).
-/// When the process is already restricted by a cgroup/cpuset to a small fraction of the machine
-/// (e.g. a per-card slice), avoids dividing that private slice a second time by `world_size`.
+/// other jobs. Honors `--load-threads` and `GAUDIUM_LOAD_THREADS` when explicitly set; otherwise
+/// caps each loader at a fair share of its allowed CPUs (at most 12 threads/card, e.g. 48/160
+/// total across 4 cards). When the process is already restricted by a cgroup/cpuset to a small
+/// fraction of the machine (e.g. a per-card slice), avoids dividing that private slice a second
+/// time by `world_size`.
 pub(crate) fn fair_threads_for_stages(world_size: usize) -> std::result::Result<usize, String> {
-    match std::env::var(ENV) {
-        Ok(v) => parse(ENV, &v),
-        Err(_) => {
+    fair_threads_for_stages_with(
+        configured(),
+        std::env::var_os(ENV),
+        world_size,
+        || {
             let avail = thread::available_parallelism().map_or(8, |n| n.get());
             let host = host_cpu_count().unwrap_or(avail).max(avail);
-            Ok(fair_thread_budget_with_host(avail, host, world_size))
-        }
+            (avail, host)
+        },
+    )
+}
+
+fn fair_threads_for_stages_with(
+    override_threads: Option<usize>,
+    env_var: Option<std::ffi::OsString>,
+    world_size: usize,
+    cpus: impl FnOnce() -> (usize, usize),
+) -> std::result::Result<usize, String> {
+    if let Some(n) = resolve_override(override_threads, env_var)? {
+        return Ok(n);
     }
+    let (avail, host) = cpus();
+    Ok(fair_thread_budget_with_host(avail, host, world_size))
 }
 
 #[cfg(unix)]
@@ -195,10 +280,20 @@ pub(crate) fn fair_thread_budget_with_host(
 /// Threads that make weights: the number asked for, else one less than the cores this process may
 /// use, as one thread sends.
 fn threads() -> std::result::Result<usize, String> {
-    match std::env::var(ENV) {
-        Ok(v) => parse(ENV, &v),
-        Err(_) => Ok(thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).clamp(1, MAX_THREADS)),
+    threads_with(configured(), std::env::var_os(ENV), || {
+        thread::available_parallelism().map_or(4, |n| n.get())
+    })
+}
+
+fn threads_with(
+    override_threads: Option<usize>,
+    env_var: Option<std::ffi::OsString>,
+    avail: impl FnOnce() -> usize,
+) -> std::result::Result<usize, String> {
+    if let Some(n) = resolve_override(override_threads, env_var)? {
+        return Ok(n);
     }
+    Ok(avail().saturating_sub(1).clamp(1, MAX_THREADS))
 }
 
 /// Bytes a weight is made from, kept until its last piece is.
@@ -1201,12 +1296,273 @@ mod tests {
     #[test]
     fn a_number_of_threads_is_taken_from_the_front_only() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(take_flag(&mut v(&["gaudium", "--generate", FLAG, "3"])), Ok(false));
-        for bad in [&["gaudium", FLAG][..], &["gaudium", FLAG, "0"], &["gaudium", FLAG, "many"]] {
-            assert!(take_flag(&mut v(bad)).is_err(), "{bad:?}");
+        let mut after_mode = v(&["gaudium", "--generate", FLAG, "3"]);
+        assert_eq!(take_flag(&mut after_mode), Ok(None));
+        assert_eq!(after_mode, ["gaudium", "--generate", FLAG, "3"]);
+        for bad in [
+            &["gaudium", FLAG][..],
+            &["gaudium", FLAG, "0"],
+            &["gaudium", FLAG, "257"],
+            &["gaudium", FLAG, "-1"],
+            &["gaudium", FLAG, "many"],
+            &["gaudium", FLAG, "--help"],
+        ] {
+            let mut args = v(bad);
+            assert!(take_flag(&mut args).is_err(), "{bad:?}");
+            assert_eq!(args, bad, "failed take_flag must leave args untouched");
         }
-        assert_eq!(parse(FLAG, "12"), Ok(12));
+        let mut front = v(&["gaudium", FLAG, "4", "--help"]);
+        let env_before = std::env::var_os(ENV);
+        assert_eq!(take_flag(&mut front), Ok(Some(4)));
+        assert_eq!(front, ["gaudium", "--help"]);
+        assert_eq!(configured(), None, "take_flag must not configure process state");
+        assert_eq!(std::env::var_os(ENV), env_before, "take_flag must not mutate process env");
+        for (raw, want) in [("1", 1), (" 12 ", 12), ("32", 32), ("256", 256)] {
+            assert_eq!(parse(FLAG, raw), Ok(want));
+            let mut args = v(&["gaudium", FLAG, raw, "--generate"]);
+            assert_eq!(take_flag(&mut args), Ok(Some(want)));
+            assert_eq!(args, ["gaudium", "--generate"]);
+        }
+        assert!(configure(0).is_err() && configure(257).is_err());
+        assert_eq!(configured(), None);
         assert!((1..=MAX_THREADS).contains(&threads().unwrap()));
+    }
+
+    #[test]
+    fn override_precedence_and_loader_budgets() {
+        use std::ffi::OsString;
+        let os = |s: &str| Some(OsString::from(s));
+        // Explicit CLI override wins over unset, ordinary and invalid environment values.
+        for env_var in [None, os("12"), os("oops"), os("0"), os("257")] {
+            assert_eq!(threads_with(Some(6), env_var.clone(), || 160), Ok(6));
+            assert_eq!(fair_threads_for_stages_with(Some(6), env_var.clone(), 4, || (160, 160)), Ok(6));
+            assert_eq!(inherited_env_with(Some(6), env_var), os("6"));
+        }
+        // Without a CLI override, ordinary environment values apply to single and multi-card loaders.
+        for (raw, want) in [("1", 1), (" 12 ", 12), ("32", 32), ("256", 256)] {
+            assert_eq!(threads_with(None, os(raw), || 160), Ok(want));
+            assert_eq!(fair_threads_for_stages_with(None, os(raw), 4, || (160, 160)), Ok(want));
+            assert_eq!(inherited_env_with(None, os(raw)), os(raw));
+        }
+        for bad in ["", "0", "257", "-2", "oops"] {
+            assert!(threads_with(None, os(bad), || 160).is_err(), "{bad}");
+            assert!(fair_threads_for_stages_with(None, os(bad), 4, || (160, 160)).is_err(), "{bad}");
+        }
+        // Without either setting, default single-card threads stay within 1..=32 and fair-share stays bounded.
+        assert_eq!(threads_with(None, None, || 160), Ok(MAX_THREADS));
+        assert_eq!(threads_with(None, None, || 9), Ok(8));
+        assert_eq!(threads_with(None, None, || 1), Ok(1));
+        assert_eq!(fair_threads_for_stages_with(None, None, 4, || (160, 160)), Ok(12));
+        assert_eq!(fair_threads_for_stages_with(None, None, 4, || (24, 24)), Ok(3));
+        assert_eq!(fair_threads_for_stages_with(None, None, 4, || (12, 160)), Ok(9));
+        assert_eq!(inherited_env_with(None, None), None);
+    }
+
+    #[test]
+    fn configured_threads_reach_workers_and_children_without_mutating_env() {
+        use std::ffi::{OsStr, OsString};
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+        const CASE_VAR: &str = "PACKING_LOAD_THREADS_ISOLATED_CASE";
+        const TEST_NAME: &str = "engine::direct_load::packing::tests::configured_threads_reach_workers_and_children_without_mutating_env";
+
+        let env_of = |cmd: &Command| -> Option<OsString> {
+            cmd.get_envs()
+                .find(|(k, _)| *k == OsStr::new(ENV))
+                .and_then(|(_, v)| v.map(OsStr::to_os_string))
+        };
+        let worker_spec = || crate::engine::multi_card::worker::WorkerOpenSpec {
+            rank: 0,
+            world_size: 2,
+            pci: crate::engine::multi_card::pci::PciAddr::parse("01:00.0").unwrap(),
+            accel_index: 0,
+            module_id: Some(0),
+            block_start: 0,
+            block_end: 23,
+            has_embedding: true,
+            has_vision: false,
+            has_final_head: false,
+            has_drafter: false,
+            max_ctx: 8192,
+            lanes: 2,
+            max_step_rows: 4,
+            tile_rows: 16,
+            border_token_bytes: 4096,
+            planned_hbm_bytes: 64 << 30,
+            transport_kind: crate::engine::multi_card::transport::TransportKind::HostMemory,
+            allow_network_firmware: false,
+            ring_slots: 2,
+            max_slot_bytes: 1 << 20,
+            kv_format_tag: 0,
+            indexer_format_tag: 0,
+            vision_max_patches: 0,
+            model_dir: PathBuf::from("/model"),
+            kernels_dir: PathBuf::from("/kernels"),
+        };
+        let check_all_launchers = |want: Option<&str>, want_direct_worker: Option<&str>| {
+            let want_os = want.map(OsString::from);
+            let want_dw = want_direct_worker.map(OsString::from);
+            assert_eq!(env_of(&crate::engine::direct_worker::command(None)), want_dw);
+            assert_eq!(env_of(&crate::engine::direct_worker::command(Some(Path::new("/mock-profile")))), want_dw);
+
+            let mut owner_open = Command::new("worker");
+            crate::engine::direct_owner::configure(&mut owner_open, None).unwrap();
+            assert_eq!(env_of(&owner_open), want_os);
+
+            let mut owner_queued = Command::new("worker");
+            crate::engine::direct_owner::configure(&mut owner_queued, Some(("alias", Path::new("/queue")))).unwrap();
+            assert_eq!(env_of(&owner_queued), want_os);
+
+            let cfg = crate::engine::EngineConfig::new(PathBuf::from("/model"), PathBuf::from("/kernels"));
+            assert_eq!(env_of(&crate::engine::multi_card::seat::program(&cfg).unwrap()), want_os);
+            let card_pci = crate::engine::multi_card::pci::PciAddr::parse("01:00.0").unwrap().canonical();
+            let multicard = crate::engine::multi_card::seat::launcher_command(
+                "run --only {pci}",
+                &card_pci,
+                Some(0),
+                Path::new("/bin/gaudium"),
+            )
+            .unwrap();
+            assert_eq!(env_of(&multicard), want_os);
+
+            let mut stage_worker = Command::new("worker");
+            crate::engine::multi_card::worker::configure_worker_command_with_flag(
+                &mut stage_worker,
+                "--nc-card-worker",
+                &worker_spec(),
+                "tag",
+                None,
+                None,
+            );
+            assert_eq!(env_of(&stage_worker), want_os);
+
+            let calib = crate::engine::first_scales::calibration_command(
+                Path::new("/bin/gaudium"),
+                &cfg,
+                "--q3-direct",
+                Path::new("/h6"),
+                Path::new("/out/act.txt"),
+            );
+            assert_eq!(env_of(&calib), want_os);
+
+            let suite_row = crate::vision::suite::child_command(
+                Path::new("/bin/gaudium"),
+                &["--generate".to_string()],
+            );
+            assert_eq!(env_of(&suite_row), want_os);
+        };
+
+        if let Ok(case) = std::env::var(CASE_VAR) {
+            match case.as_str() {
+                "configured_unset_env" => {
+                    assert_eq!(std::env::var_os(ENV), None);
+                    assert_eq!(configured(), None);
+                    check_all_launchers(None, None);
+                    configure(5).unwrap();
+                    assert_eq!(std::env::var_os(ENV), None, "configure must not mutate process env");
+                    assert_eq!(configured(), Some(5));
+                    assert_eq!(threads(), Ok(5));
+                    assert_eq!(load_threads(), 5);
+                    assert_eq!(fair_threads_for_stages(4), Ok(5));
+                    assert_eq!(child_env(), Some((ENV, "5".into())));
+                    assert_eq!(inherited_env(), Some(OsString::from("5")));
+                    configure(9).unwrap();
+                    assert_eq!(configured(), Some(5), "OnceLock keeps the first configured value");
+                    check_all_launchers(Some("5"), Some("5"));
+                }
+                "configured_beats_env" => {
+                    assert_eq!(std::env::var_os(ENV), Some(OsString::from("19")));
+                    assert_eq!(threads(), Ok(19));
+                    assert_eq!(load_threads(), 19);
+                    assert_eq!(fair_threads_for_stages(4), Ok(19));
+                    check_all_launchers(None, Some("19"));
+
+                    configure(7).unwrap();
+                    assert_eq!(std::env::var_os(ENV), Some(OsString::from("19")), "parent env stays unchanged");
+                    assert_eq!(threads(), Ok(7));
+                    assert_eq!(load_threads(), 7);
+                    assert_eq!(fair_threads_for_stages(4), Ok(7));
+                    check_all_launchers(Some("7"), Some("7"));
+
+                    // Spawn a real grandchild through direct_owner::configure to verify kernel env inheritance.
+                    let mut grandchild = Command::new(std::env::current_exe().unwrap());
+                    grandchild
+                        .args(["--exact", TEST_NAME, "--nocapture"])
+                        .env(CASE_VAR, "grandchild_observes_7");
+                    crate::engine::direct_owner::configure(&mut grandchild, None).unwrap();
+                    let out = grandchild.output().unwrap();
+                    assert!(
+                        out.status.success(),
+                        "grandchild failed: {}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr),
+                    );
+                }
+                "grandchild_observes_7" => {
+                    assert_eq!(configured(), None);
+                    assert_eq!(std::env::var_os(ENV), Some(OsString::from("7")));
+                    assert_eq!(threads(), Ok(7));
+                    assert_eq!(load_threads(), 7);
+                    assert_eq!(fair_threads_for_stages(4), Ok(7));
+                }
+                "configured_beats_invalid_env" => {
+                    assert_eq!(std::env::var_os(ENV), Some(OsString::from("oops")));
+                    assert!(threads().is_err());
+                    assert!(fair_threads_for_stages(4).is_err());
+                    assert_eq!(load_threads(), MAX_THREADS);
+                    configure(3).unwrap();
+                    assert_eq!(std::env::var_os(ENV), Some(OsString::from("oops")));
+                    assert_eq!(threads(), Ok(3));
+                    assert_eq!(load_threads(), 3);
+                    assert_eq!(fair_threads_for_stages(4), Ok(3));
+                    check_all_launchers(Some("3"), Some("3"));
+                }
+                "env_import_only" => {
+                    assert_eq!(configured(), None);
+                    assert_eq!(std::env::var_os(ENV), Some(OsString::from("6")));
+                    assert_eq!(threads(), Ok(6));
+                    assert_eq!(load_threads(), 6);
+                    assert_eq!(fair_threads_for_stages(4), Ok(6));
+                    assert_eq!(child_env(), None);
+                    assert_eq!(inherited_env(), Some(OsString::from("6")));
+                    check_all_launchers(None, Some("6"));
+                }
+                "default_bounds" => {
+                    assert_eq!(configured(), None);
+                    assert_eq!(std::env::var_os(ENV), None);
+                    assert!((1..=MAX_THREADS).contains(&threads().unwrap()));
+                    assert!((1..=MAX_THREADS).contains(&load_threads()));
+                    assert!((1..=12).contains(&fair_threads_for_stages(4).unwrap()));
+                    check_all_launchers(None, None);
+                }
+                other => panic!("unknown isolated case: {other}"),
+            }
+            return;
+        }
+
+        let run_case = |case: &str, env_value: Option<&str>| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", TEST_NAME, "--nocapture"]).env_clear().env(CASE_VAR, case);
+            if let Some(lib_path) = std::env::var_os("LD_LIBRARY_PATH") {
+                cmd.env("LD_LIBRARY_PATH", lib_path);
+            }
+            if let Some(val) = env_value {
+                cmd.env(ENV, val);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "case {case} failed: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        };
+
+        run_case("configured_unset_env", None);
+        run_case("configured_beats_env", Some("19"));
+        run_case("configured_beats_invalid_env", Some("oops"));
+        run_case("env_import_only", Some("6"));
+        run_case("default_bounds", None);
     }
 
     #[test]

@@ -28,6 +28,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
     let mut comm_layer_off = false;
     let mut placement_dir = None;
     let mut busy_wait = None;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let mut load_threads = None;
     let mut flight = gaudium::synapse::flight_recorder::FrontOptions::default();
     let mut nic_firmware = None;
     let mut mme_buckets_v2 = false;
@@ -85,8 +87,11 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         match gaudium::engine::direct_load::packing::take_flag(args) {
-            Ok(true) => continue,
-            Ok(false) => {}
+            Ok(Some(n)) => {
+                load_threads = Some(n);
+                continue;
+            }
+            Ok(None) => {}
             Err(e) => {
                 eprintln!("FAIL: {e}");
                 process::exit(2);
@@ -237,6 +242,13 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         if let Some(asked) = busy_wait {
             let budget = gaudium::synapse::wait_poll::configure(asked);
             eprintln!("{}", gaudium::synapse::wait_poll::log_line(asked, budget));
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(n) = load_threads {
+            if let Err(e) = gaudium::engine::direct_load::packing::configure(n) {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
         }
         if let Some(dir) = placement_dir {
             // before any mode loads the runtime library, while the process is single-threaded

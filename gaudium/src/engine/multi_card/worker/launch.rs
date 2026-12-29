@@ -80,6 +80,8 @@ pub fn configure_worker_command_with_flag(
         .env("GAUDI_CARD_WORLD_SIZE", spec.world_size.to_string())
         .env("GAUDI_LIVE_TAG", spec.live_tag(base_live_tag))
         .stdin(Stdio::null());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    cmd.envs(crate::engine::direct_load::packing::child_env());
     if let Some(dir) = cardlock_dir {
         cmd.env("GAUDI_CARDLOCK_DIR", dir);
     }

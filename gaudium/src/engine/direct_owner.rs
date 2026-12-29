@@ -708,14 +708,17 @@ fn apply_stock_config(cmd: &mut Command, path: Option<&Path>) -> Result<(), Stri
 }
 
 /// Keep the parent's environment immutable. Only an internally queued child
-/// receives overrides, and it must verify the actual parent's ticket.
+/// receives grant overrides, and any configured `--load-threads` override is
+/// forwarded explicitly so the parent never mutates its own environment.
 pub(crate) fn configure(cmd: &mut Command, grant: Grant<'_>) -> Result<u8, String> {
     let Some((owner, dir)) = grant else {
+        cmd.envs(crate::engine::direct_load::packing::child_env());
         return Ok(OPEN);
     };
     if owner.is_empty() || !dir.is_absolute() {
         return Err("invalid Direct queue grant".into());
     }
+    cmd.envs(crate::engine::direct_load::packing::child_env());
     cmd.env("GAUDI_CARD_OWNER", owner)
         .env("GAUDI_CARDLOCK_DIR", dir);
     Ok(OPEN_QUEUED)
