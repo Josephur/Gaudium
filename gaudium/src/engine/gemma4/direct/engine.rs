@@ -285,14 +285,14 @@ fn plan_fits(base: u64, taps: u64, encoders: EncoderBytes, card: u64) -> Reply<(
     crate::core::hbm::check_hbm_fit(need, card).map(drop).map_err(short)
 }
 
-/// The card-memory size of this host's card, when it reports one.
-pub(super) fn card_bytes() -> Option<u64> {
-    crate::engine::direct_hbm::limit().ok()
+/// The card-memory size of `cfg`'s selected card(s), when known.
+pub(super) fn card_bytes(cfg: &EngineConfig) -> Reply<Option<u64>> {
+    crate::engine::direct_hbm::limit_opt_for(cfg)
 }
 
 /// [`serving_bytes`] of several lanes, and what they have beside their context.
 pub(crate) fn serving_lanes(cfg: &EngineConfig, profile: bool) -> Reply<(u64, crate::engine::direct_beside::Beside)> {
-    let load = admit(cfg, card_bytes(), profile)?;
+    let load = admit(cfg, card_bytes(cfg)?, profile)?;
     let got = EngineConfig { prefix_slots: load.kept.slots, ..cfg.clone() };
     Ok((load.total, crate::engine::direct_beside::Beside::of(cfg, &got, false, &[], &load.report)))
 }
@@ -304,7 +304,7 @@ pub(crate) fn admitted_spec(cfg: &EngineConfig) -> Reply<ModelSpec> {
 
 /// The HBM a load of `cfg` reserves: the plan the owner allocates.
 pub fn serving_bytes(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
-    Ok(admit(cfg, card_bytes(), profile)?.total)
+    Ok(admit(cfg, card_bytes(cfg)?, profile)?.total)
 }
 
 #[cfg(test)]
@@ -403,5 +403,45 @@ mod tests {
         assert!(beside(least + 15 * MIB) == 4 && beside(least + 15 * MIB - 4096) < 4);
         let told = EngineConfig { park: None, park_told: Some(all.parked()), prefix_slots: all.slots, ..cfg.clone() };
         assert_eq!(of(&told, 97_536 * MIB).lanes, all.lanes);
+    }
+
+    #[test]
+    fn gemma4_card_bytes_resolves_per_placement_and_caps() {
+        use crate::engine::direct_hbm::{limit_of, with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::engine::multi_card::pci::PciAddr;
+        const G: u64 = 1 << 30;
+        let card96 = TEST_CARD_BYTES;
+        let card48 = 48 * G;
+        let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
+        let cfg_of = |cards: Option<&str>, cap: Option<u64>| {
+            let mut c = EngineConfig::new("m".into(), "k".into());
+            c.cards = cards.map(str::to_owned);
+            c.hbm_limit_bytes = cap;
+            c
+        };
+
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(card96)), ("02:00.0", 1, Some(card48))],
+            Err(ambiguous.into()),
+        );
+        with_test_probes(fixture, || {
+            assert!(card_bytes(&cfg_of(None, None)).unwrap_err().contains(ambiguous));
+            assert_eq!(card_bytes(&cfg_of(Some("01:00.0"), None)), Ok(Some(limit_of(card96))));
+            assert_eq!(card_bytes(&cfg_of(Some("02:00.0"), None)), Ok(Some(limit_of(card48))));
+            assert_eq!(card_bytes(&cfg_of(Some("01:00.0,02:00.0"), None)), Ok(Some(limit_of(card48))));
+            assert_eq!(card_bytes(&cfg_of(Some("01:00.0"), Some(40 * G))), Ok(Some(40 * G)));
+            let miss = PciAddr::parse("09:00.0").unwrap().canonical();
+            let err = card_bytes(&cfg_of(Some("09:00.0"), None)).unwrap_err();
+            assert!(err.contains(&miss) && err.contains("not found"), "{err}");
+        });
+
+        let single = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(card96))],
+            Ok(Some(std::path::PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(single, || {
+            assert_eq!(card_bytes(&cfg_of(None, None)), Ok(Some(limit_of(card96))));
+            assert_eq!(card_bytes(&cfg_of(None, Some(40 * G))), Ok(Some(40 * G)));
+        });
     }
 }

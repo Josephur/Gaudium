@@ -96,12 +96,17 @@ pub(super) fn lost(cfg: &mut ServerConfig, id: &str, why: String) {
 /// What each Direct model loads, as this server was started.
 static SERVED: std::sync::OnceLock<HashMap<String, (Choice, Option<Kind>)>> = std::sync::OnceLock::new();
 
+/// Collect the served formats of every Direct model in `cfg` under the active selection.
+pub(super) fn collect_served(cfg: &ServerConfig) -> HashMap<String, (Choice, Option<Kind>)> {
+    let ids: Vec<&str> = cfg.models.iter().map(|m| m.id.as_str()).filter(|id| direct::family_of(id).is_some()).collect();
+    let all = each(&ids, |id| Some((id.to_string(), current(cfg, id)?)));
+    all.into_iter().flatten().collect()
+}
+
 /// Notes [`SERVED`] of `cfg`. (Asked at the start, not later: the checks of a load also note which features
 /// a model can take, so they never run beside one.)
 pub(super) fn note_served(cfg: &ServerConfig) {
-    let ids: Vec<&str> = cfg.models.iter().map(|m| m.id.as_str()).filter(|id| direct::family_of(id).is_some()).collect();
-    let all = each(&ids, |id| Some((id.to_string(), current(cfg, id)?)));
-    let _ = SERVED.set(all.into_iter().flatten().collect());
+    let _ = SERVED.set(collect_served(cfg));
 }
 
 /// The formats model `id` loads on this server; `None` for a model of the old engine.
@@ -111,8 +116,12 @@ pub(super) fn served(id: &str) -> Option<&'static (Choice, Option<Kind>)> {
 
 /// The fields of model `id` in the catalog of the model screen.
 pub(super) fn catalog(base: &ServerConfig, id: &str) -> String {
+    catalog_with(base, id, served(id))
+}
+
+pub(super) fn catalog_with(base: &ServerConfig, id: &str, served: Option<&(Choice, Option<Kind>)>) -> String {
     let lost = own(base, id).and_then(|o| o.formats_lost.as_deref());
-    let (set, name) = served(id).map_or(("null".into(), "null".into()), |(c, kind)| (json_of(c), jq(&label(c, *kind))));
+    let (set, name) = served.map_or(("null".into(), "null".into()), |(c, kind)| (json_of(c), jq(&label(c, *kind))));
     format!(r#""formats":{set},"formatsLabel":{name},"formatsChanged":{},"formatsLost":{}"#, changed(base, id), lost.map_or("null".into(), jq))
 }
 
@@ -603,7 +612,9 @@ struct Screen<'a> {
     choice: Choice,
     /// The context asked for, over all slots (`None`: the one the model is set to).
     ctx: Option<u64>,
-    capacity: Option<u64>,
+    /// Per-alias resolved stated card DRAM capacity (bytes), keyed by alias id for `self.id` and
+    /// every redirected sibling alias in `self.names`.
+    capacities: HashMap<String, Result<Option<u64>, String>>,
     drafters: Vec<Drafter>,
     /// The served models of this checkpoint, this one first: what each runs, and the weights it was started with.
     names: Vec<(String, Option<Choice>, Option<Weights>)>,
@@ -672,7 +683,14 @@ impl Screen<'_> {
             Some(n) => context::with(self.base, id, n).map_err(Refusal::Other)?.0,
             None => self.base.clone(),
         };
-        crate::engine::quietly(|| admit(&base, id, c, self.capacity))
+        // Resolve against the target alias's own card capacity (never the requesting screen's
+        // alias when `entry_of` redirects to another served alias), failing closed if broken.
+        let capacity = match self.capacities.get(id) {
+            Some(Ok(cap)) => *cap,
+            Some(Err(why)) => return Err(Refusal::Other(format!("Direct alias {id}: {why}"))),
+            None => return Err(Refusal::Other(format!("Direct alias {id}: card capacity was not resolved"))),
+        };
+        crate::engine::quietly(|| admit(&base, id, c, capacity))
     }
 
     /// Tries the choices in turn: the first one a start would take, or why the first of them is not.
@@ -830,9 +848,30 @@ impl Screen<'_> {
 }
 
 /// `make` of every item, side by side: each asks the checks of a start.
+// TODO(rusty-bends-overhaul): worker threads inherit any thread-local Direct selection scope
+// without mutating process-wide `SELECTION`, preserving nested scopes and concurrent isolation.
 pub(super) fn each<T: Sync, R: Send>(items: &[T], make: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let scoped = direct::scoped_selection_snapshot();
+    #[cfg(test)]
+    let test_probes = crate::engine::direct_hbm::snapshot_test_probes();
     std::thread::scope(|scope| {
-        let all: Vec<_> = items.iter().map(|item| scope.spawn({ let make = &make; move || make(item) })).collect();
+        let all: Vec<_> = items
+            .iter()
+            .map(|item| {
+                let make = &make;
+                let scoped = scoped.clone();
+                #[cfg(test)]
+                let probes = test_probes.clone();
+                scope.spawn(move || {
+                    let _selection = scoped.as_ref().map(direct::scope_selection);
+                    #[cfg(test)]
+                    if let Some(fixture) = probes {
+                        return crate::engine::direct_hbm::with_test_probes(fixture, || make(item));
+                    }
+                    make(item)
+                })
+            })
+            .collect();
         all.into_iter().map(|t| crate::joined(t.join())).collect()
     })
 }
@@ -850,8 +889,22 @@ fn plain(why: String) -> String {
 }
 
 /// The choices of model `id` for the model screen. `v`: the choice and the context the screen has now, both
-/// optional.
-pub(super) fn describe(base: &ServerConfig, id: &str, v: &JsonValue, capacity: Option<u64>, roots: &[PathBuf]) -> Result<String, String> {
+/// optional. Resolves physical card capacity per alias (including any sibling alias that a choice redirects to).
+pub(super) fn describe(base: &ServerConfig, id: &str, v: &JsonValue, roots: &[PathBuf]) -> Result<String, String> {
+    describe_with_capacity(base, id, v, &context::capacity_for, roots)
+}
+
+/// [`describe`] with an injectable per-alias capacity resolver (`cap_of`).
+// TODO(rusty-bends-overhaul): every alias evaluated by the screen (both `id` and any redirected
+// sibling alias in `names`) is checked against its own resolved card capacity, failing closed on
+// missing or unreadable cards without falling back to another alias's capacity.
+pub(super) fn describe_with_capacity(
+    base: &ServerConfig,
+    id: &str,
+    v: &JsonValue,
+    cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
+    roots: &[PathBuf],
+) -> Result<String, String> {
     let id = &base.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.id;
     if direct::family_of(id).is_none() {
         return Err("This entry runs on the old engine. Its formats are fixed when the server starts.".into());
@@ -860,13 +913,23 @@ pub(super) fn describe(base: &ServerConfig, id: &str, v: &JsonValue, capacity: O
     let set = crate::engine::quietly(|| loaded_as(base, id, None)).map_err(Refusal::text)?;
     let drafters = drafters(base, id, &folders(base, id, roots));
     let asked = v.get("formats").filter(|f| !matches!(f, JsonValue::Null)).map(|f| offered(parse(f)?, &drafters)).transpose()?;
+    let names = names(base, id);
+    let capacities: HashMap<String, Result<Option<u64>, String>> = names
+        .iter()
+        .map(|(alias, _, _)| (alias.clone(), cap_of(base, alias)))
+        .collect();
+    let own_capacity = capacities
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| cap_of(base, id))
+        .map_err(|e| format!("Direct alias {id}: {e}"))?;
     let screen = Screen {
         base, id, shape, own_mtp: match &spec.nemochonk {
             Some(nc) => nc.mtp.is_some(),
             None => shape.family == ModelFamily::Inkling2 || has_mtp_head(&dir_of(base, id)?, shape.family),
         },
         choice: asked.unwrap_or_else(|| set.choice.clone()),
-        ctx: v.get("context").and_then(JsonValue::as_u64), capacity, drafters, names: names(base, id), asked: Default::default(),
+        ctx: v.get("context").and_then(JsonValue::as_u64), capacities, drafters, names, asked: Default::default(),
     };
     let parts = each(&PARTS, |(part, key, label)| {
         let now = match part {
@@ -892,7 +955,7 @@ pub(super) fn describe(base: &ServerConfig, id: &str, v: &JsonValue, capacity: O
     Ok(format!(
         r#"{{"id":{},"formats":{},"set":{},"changed":{},"label":{},"limit":{},"plan":{plan},"untested":{},"parts":[{}]}}"#,
         jq(id), json_of(&screen.choice), json_of(&set.choice), changed(base, id), jq(&label(&screen.choice, kind)),
-        capacity.map_or("null".into(), |n| crate::engine::direct_hbm::limit_of(n).to_string()),
+        own_capacity.map_or("null".into(), |n| crate::engine::direct_hbm::limit_of(n).to_string()),
         untested.map_or("null".into(), jq), parts.join(",")
     ))
 }
@@ -978,7 +1041,7 @@ pub(super) fn asked(cfg: &ServerConfig, id: &str, v: &JsonValue, roots: &[PathBu
 /// The registry's line for `choice` ([`asked`]) of model `id`, after the checks of a start: at `cfg`, which has the
 /// context it is loaded with. `None`: the start's own formats, which need no line. With it the configuration.
 pub(super) fn record(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<(Option<String>, ServerConfig), String> {
-    record_with_capacity(cfg, id, choice, &context::capacity)
+    record_with_capacity(cfg, id, choice, &context::capacity_for)
 }
 
 /// [`record`] with a capacity prober invoked on the effective configuration (`with(cfg, id, choice)`)
@@ -988,11 +1051,11 @@ fn record_with_capacity(
     cfg: &ServerConfig,
     id: &str,
     choice: &Choice,
-    cap_of: &dyn Fn(&ServerConfig) -> Result<Option<u64>, String>,
+    cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
 ) -> Result<(Option<String>, ServerConfig), String> {
     let chosen = with(cfg, id, choice)?;
     check_judged(&chosen, id, choice)?;
-    let cap = cap_of(&chosen);
+    let cap = cap_of(&chosen, id);
     let line = record_chosen(&chosen, id, choice, cap.clone().ok().flatten())?;
     // (a wrong option is told first: it needs no card)
     cap?;

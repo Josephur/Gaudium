@@ -1495,9 +1495,9 @@ pub(super) fn run_prompt(
                         None => params,
                     };
                     let rep = images_set.and_then(|()| {
-                        crate::dfusion::generate_request(
-                            dfusion, engine.as_mut(), prompt, params,
-                            fusion_request, Some(&flag), &mut |t| on_token(r, t),
+                        crate::dfusion::generate_request_with_cancel(
+                            dfusion, engine.as_mut(), prompt, params, fusion_request,
+                            crate::engine::GenerationCancel::Shared(&flag), &mut |t| on_token(r, t),
                         )
                     });
                     engine.release_vision_embeddings();

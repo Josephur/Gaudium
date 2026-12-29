@@ -1377,6 +1377,194 @@ fn force_tokens_file_refuses_negative_and_oversized_ids() {
 }
 
 #[test]
+fn standalone_generate_rejects_in_process_pci_before_fp8_calibration() {
+    if std::env::var_os("TEST_STANDALONE_GEN_PCI_ALONE").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("TEST_STANDALONE_GEN_PCI_ALONE", "1")
+            .env("GAUDIUM_CARDS", "02:00.0")
+            .env("GAUDIUM_CARD_LAUNCH", "true --only {pci} --")
+            .env_remove("GAUDIUM_FP8_ACT")
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{out:?}"
+        );
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("gaudium-gen-pci-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Minimal Qwen3 checkpoint config + tokenizer, FP8 requested without an activation scale table.
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{
+            "model_type": "qwen3",
+            "hidden_size": 1024,
+            "intermediate_size": 3072,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
+            "vocab_size": 256,
+            "max_position_embeddings": 8192,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0
+        }"#,
+    )
+    .unwrap();
+    let mut vocab = Vec::with_capacity(256);
+    let mut extra = 0u32;
+    for b in 0u32..256 {
+        let cp = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+            b
+        } else {
+            let v = 256 + extra;
+            extra += 1;
+            v
+        };
+        let s = char::from_u32(cp).unwrap().to_string();
+        vocab.push(format!("{}: {b}", gaudium::json::quote_json(&s)));
+    }
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        format!(
+            r#"{{"model": {{"type": "BPE", "vocab": {{{}}}, "merges": []}}, "added_tokens": []}}"#,
+            vocab.join(", ")
+        ),
+    )
+    .unwrap();
+
+    let args = [
+        "--generate",
+        "--model",
+        dir.to_str().unwrap(),
+        "--kernels",
+        dir.to_str().unwrap(),
+        "--q3-direct",
+        "h6",
+        "--precision",
+        "fp8",
+        "--prompt-ids",
+        "0,1",
+    ]
+    .map(str::to_string);
+    let mut turn = super::Turn::new(None, Default::default(), |mode, _| assert_eq!(mode, Some("--generate")));
+    let err = turn.offer(&["--generate"], |turn| super::run_generate(&args, turn)).unwrap().unwrap_err();
+    let fp8_dir_created = dir.join("fp8").exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        err.contains("in-process Direct load cannot honor --cards / GAUDIUM_CARDS")
+            && err.contains("02:00.0"),
+        "expected placement refusal before first_scales::ensure: {err}"
+    );
+    assert!(!fp8_dir_created, "first_scales::ensure must not create fp8/ before placement is checked");
+}
+
+#[test]
+fn standalone_generate_rejects_multi_card_gemma4_before_fp8_calibration() {
+    if std::env::var_os("TEST_STANDALONE_G4_MULTI_PCI_ALONE").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("TEST_STANDALONE_G4_MULTI_PCI_ALONE", "1")
+            .env("GAUDIUM_CARDS", "01:00.0,02:00.0")
+            .env("GAUDIUM_CARD_LAUNCH", "true --only {pci} --")
+            .env_remove("GAUDIUM_FP8_ACT")
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{out:?}"
+        );
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("gaudium-g4-multi-pci-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let types: Vec<&str> = (0..42)
+        .map(|l| if (l + 1) % 6 == 0 { "\"full_attention\"" } else { "\"sliding_attention\"" })
+        .collect();
+    std::fs::write(
+        dir.join("config.json"),
+        format!(
+            r#"{{
+              "architectures": ["Gemma4ForConditionalGeneration"],
+              "model_type": "gemma4",
+              "tie_word_embeddings": true,
+              "eos_token_id": [1, 106],
+              "text_config": {{
+                "model_type": "gemma4_text",
+                "vocab_size": 262144, "num_hidden_layers": 42,
+                "head_dim": 256, "global_head_dim": 512, "final_logit_softcapping": 30.0,
+                "rms_norm_eps": 1e-06,
+                "layer_types": [{}],
+                "rope_parameters": {{
+                    "sliding_attention": {{"rope_theta": 10000.0, "rope_type": "default"}},
+                    "full_attention": {{"rope_theta": 1000000.0, "rope_type": "proportional", "partial_rotary_factor": 0.25}}
+                }},
+                "hidden_size": 2560, "intermediate_size": 10240, "num_attention_heads": 8,
+                "num_key_value_heads": 2, "num_global_key_value_heads": null, "sliding_window": 512,
+                "attention_k_eq_v": false, "hidden_size_per_layer_input": 256,
+                "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 18,
+                "max_position_embeddings": 131072
+              }}
+            }}"#,
+            types.join(", ")
+        ),
+    )
+    .unwrap();
+    let mut vocab = Vec::with_capacity(256);
+    let mut extra = 0u32;
+    for b in 0u32..256 {
+        let cp = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+            b
+        } else {
+            let v = 256 + extra;
+            extra += 1;
+            v
+        };
+        let s = char::from_u32(cp).unwrap().to_string();
+        vocab.push(format!("{}: {b}", gaudium::json::quote_json(&s)));
+    }
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        format!(
+            r#"{{"model": {{"type": "BPE", "vocab": {{{}}}, "merges": []}}, "added_tokens": []}}"#,
+            vocab.join(", ")
+        ),
+    )
+    .unwrap();
+
+    let args = [
+        "--generate",
+        "--model",
+        dir.to_str().unwrap(),
+        "--kernels",
+        dir.to_str().unwrap(),
+        "--g4-direct",
+        "h6",
+        "--precision",
+        "fp8",
+        "--prompt-ids",
+        "0,1",
+    ]
+    .map(str::to_string);
+    let mut turn = super::Turn::new(None, Default::default(), |mode, _| assert_eq!(mode, Some("--generate")));
+    let err = turn.offer(&["--generate"], |turn| super::run_generate(&args, turn)).unwrap().unwrap_err();
+    let fp8_dir_created = dir.join("fp8").exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        err.contains("single-worker Direct load cannot honor 2 cards")
+            && err.contains("01:00.0,02:00.0"),
+        "expected multi-card single-worker refusal before first_scales::ensure: {err}"
+    );
+    assert!(!fp8_dir_created, "first_scales::ensure must not create fp8/ before placement is checked");
+}
+
+#[test]
 fn the_first_stop_limit_holds_and_every_one_is_checked() {
     use super::options::note_stop_limit;
     let secs = std::time::Duration::from_secs;
