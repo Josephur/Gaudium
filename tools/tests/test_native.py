@@ -20,6 +20,7 @@ TOOLS = Path(__file__).resolve().parents[1] / "rattle"
 sys.path.insert(0, str(TOOLS))
 import identity  # noqa: E402
 import native_cache as cache  # noqa: E402
+import native_features  # noqa: E402
 import native_sdk as sdk  # noqa: E402
 
 loader = importlib.machinery.SourceFileLoader("native", str(TOOLS / "native"))
@@ -94,6 +95,84 @@ class DriverCli(unittest.TestCase):
                     manifest = json.loads(binary.with_suffix(".json").read_text())
                     self.assertEqual(manifest["program"], program)
                     self.assertEqual(manifest["processor"], self.processor)
+                    features = native_features.resolve(native.ENGINE) if program == "gaudium" else None
+                    self.assertEqual(manifest.get("features"), features)
+
+
+class ReleaseFeatures(unittest.TestCase):
+    """The native build takes the features of the ordinary release, all of them or none."""
+
+    def test_cargo_enables_the_same_features_in_every_package(self):
+        if not shutil.which("cargo") and not os.environ.get("CI"):
+            self.skipTest("needs cargo")
+        tree = subprocess.run(
+            ["cargo", "tree", "--locked", "--offline", "-p", "gaudium", "-e", "normal",
+             "--features", native_features.RELEASE, "--prefix", "none", "-f", "{p}|{f}|"],
+            cwd=native.ENGINE, env={**os.environ, "CARGO_TERM_COLOR": "never"},
+            check=True, capture_output=True, text=True).stdout
+        cargo = {}
+        for line in tree.splitlines():
+            package, features, _ = line.split("|")
+            cargo[package.split()[0]] = sorted(filter(None, features.split(",")))
+        native_set = native_features.resolve(native.ENGINE)
+        self.assertIn("q4-direct-single", native_set["gaudium"])
+        # The SDK libraries come prebuilt and have no features to choose.
+        for crate in sdk.CRATES:
+            self.assertEqual(cargo.pop(crate.replace("_", "-")), [])
+        self.assertEqual(native_set, cargo)
+
+    def test_every_crate_of_the_engine_is_compiled_with_its_features(self):
+        features = {package: [f"{package}-only"] for package in native_features.resolve(native.ENGINE)}
+        crates = native.PROGRAMS["gaudium"]
+        with tempfile.TemporaryDirectory() as folder:
+            work, seen = Path(folder), {}
+
+            def record(command, **unused):
+                if command[1] == "bodies":
+                    name = command[3]
+                    seen[name] = {command[i + 1] for i, word in enumerate(command) if word == "--feature"}
+
+            _, inputs = native.source_snapshot(crates)
+            tool = {"RATTLE_COMPILER": "frontend", "RATTLE_STD_CRATES": "std", "RATTLE_LIBRARY": "lib"}
+            with patch.object(subprocess, "run", side_effect=record):
+                native.compile_program(crates, tool, work, work / "gaudium", inputs, work / "sdk",
+                                       features=features)
+        self.assertEqual(set(seen), {name for name, _ in crates})
+        for name, given in seen.items():
+            package = "gaudium" if name == native.CLI else name.replace("_", "-")
+            given.discard(f"{name}/openrattle-native")
+            self.assertEqual(given, {f"{name}/{package}-only"})
+
+    def resolve(self, **features):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "part").mkdir()
+            table = "".join(f"{json.dumps(k)} = {json.dumps(v)}\n" for k, v in features.items())
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "gaudium"\n[dependencies]\n'
+                'part = { path = "part", features = ["always"] }\n'
+                'extra = { path = "extra", optional = true }\nsdk = { git = "x" }\n'
+                "[features]\n" + table)
+            (root / "part/Cargo.toml").write_text(
+                '[package]\nname = "part"\n[features]\nfast = ["deep"]\ndeep = []\nalways = []\n')
+            return native_features.resolve(root)
+
+    def test_features_reach_the_packages_they_name(self):
+        found = self.resolve(release=["one", "part/fast", "extra?/quick"], one=["two"], two=[], other=[])
+        self.assertEqual(found, {"gaudium": ["one", "release", "two"], "part": ["always", "deep", "fast"]})
+
+    def test_a_feature_the_native_build_cannot_take_is_refused_by_name(self):
+        for release, table, reason in [
+            (["mixed"], {"mixed": ["dep:extra"]}, "feature mixed of the release: it needs the package extra"),
+            (["outer"], {"outer": ["mixed"], "mixed": ["extra/quick"]}, "feature outer .* package extra"),
+            (["sdk/fast"], {}, "feature sdk/fast .* package sdk"),
+            (["gone"], {}, "feature gone .* gaudium has no feature gone"),
+            (["part/gone"], {}, "feature part/gone .* part has no feature gone"),
+        ]:
+            with self.subTest(release=release), self.assertRaisesRegex(identity.IdentityError, reason):
+                self.resolve(release=release, **table)
+        with self.assertRaisesRegex(identity.IdentityError, "gaudium has no feature release"):
+            self.resolve()
 
 
 class SdkInputs(unittest.TestCase):
@@ -320,6 +399,7 @@ class ClientBuild(unittest.TestCase):
                 binary.write_bytes(b"linked")
 
             with patch.object(native, "ENGINE", engine), \
+                 patch.object(native_features, "resolve", return_value={}), \
                  patch.object(native, "ASSEMBLY", {"sample": ["src/leaf.S"]}), \
                  patch.dict(native.PROGRAMS, {"gaudium": [("sample", "src/leaf.S")]}), \
                  patch.object(native, "compile_program", side_effect=compile_stub), \
@@ -588,7 +668,7 @@ class CheckedCache(unittest.TestCase):
         report = dict(source="s", compiler="c", stdlib="l")
         argv = ["native", "checkpoint"]
         stamps = iter(["same", "same", "same", "same", "before", "after"])
-        def fake_compile(crates, tool, work, binary, inputs, sdk, store):
+        def fake_compile(crates, tool, work, binary, inputs, sdk, store, features):
             binary.write_bytes(b"image")
             for name, _ in crates:
                 if store:
@@ -667,7 +747,7 @@ class CheckedCache(unittest.TestCase):
         report = dict(source="s", compiler="c", stdlib="l")
         hits = []
 
-        def fake_compile(crates, tool, work, binary, inputs, sdk, store):
+        def fake_compile(crates, tool, work, binary, inputs, sdk, store, features):
             binary.write_bytes(b"image")
             for name, _ in crates:
                 hits.append(store.restore(name, "source", [], None))
