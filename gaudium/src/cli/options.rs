@@ -19,6 +19,11 @@ pub(super) struct DirectFront {
     store: usize,
     steer: usize,
     edit: usize,
+    load: usize,
+    mme_buckets_v2: bool,
+    firmware: bool,
+    observatory: bool,
+    observatory_trace: bool,
     generation_first: bool,
 }
 
@@ -28,7 +33,20 @@ impl DirectFront {
     // TODO(rusty-bends-overhaul): a standalone Direct owner opens the card only when it takes
     // every global option of the line.
     pub(super) fn standalone(&self) -> bool {
-        self.count == self.taps + self.store + self.steer + if self.generation_first { self.edit } else { 0 }
+        self.count
+            == self.taps
+                + self.store
+                + self.steer
+                + self.load
+                + if self.generation_first { self.edit } else { 0 }
+    }
+
+    /// Whether every global option is one Direct embeddings and FP8 calibration take
+    /// (`--load-threads` only).
+    // TODO(rusty-bends-overhaul): Direct embeddings and calibration refuse every global runtime
+    // option except the Direct weight-load thread count.
+    pub(super) fn load_only(&self) -> bool {
+        self.count == self.load
     }
 
     /// Whether steering is among them.
@@ -39,6 +57,33 @@ impl DirectFront {
     /// Whether a readout tap is among them.
     pub(super) fn taps(&self) -> bool {
         self.taps > 0
+    }
+
+    /// Whether a prompt-store option is among them.
+    pub(super) fn has_store(&self) -> bool {
+        self.store > 0
+    }
+
+    /// Whether `--observatory` or `--observatory-trace` is among them.
+    pub(super) fn observatory(&self) -> bool {
+        self.observatory
+    }
+
+    /// Side-effect-free front-option-vs-mode checks so incompatible mode combinations fail
+    /// before reading checkpoints, checking required paths, or installing process-wide state.
+    pub(super) fn check_mode(&self, mode: &str) {
+        if self.mme_buckets_v2 {
+            eprintln!("FAIL: {}", super::direct::RETIRED_MME_BUCKETS_V2);
+            process::exit(2);
+        }
+        if matches!(mode, "--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite") && self.firmware {
+            eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
+            process::exit(2);
+        }
+        if self.observatory && !matches!((mode, self.observatory_trace), ("--serve", false) | ("--generate", true)) {
+            eprintln!("FAIL: use --observatory before --serve or --observatory-trace <file> before --generate");
+            process::exit(2);
+        }
     }
 }
 
@@ -54,6 +99,10 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let mut direct_store_args = 0;
     let mut direct_steer_args = 0;
     let mut edit_args = 0;
+    #[allow(unused_mut)]
+    let mut direct_load_args = 0;
+    let mut observatory = false;
+    let mut observatory_trace = false;
     let mut comm_layer_off = false;
     let mut check_placement = false;
     let mut busy_wait = None;
@@ -74,6 +123,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         let before = args.len();
         let direct_tap = matches!(args.get(1).map(String::as_str),
             Some("--context-radar" | "--context-radar-layer" | "--mind-reader" | "--observatory" | "--observatory-trace"));
+        let is_observatory = matches!(args.get(1).map(String::as_str), Some("--observatory" | "--observatory-trace"));
+        let is_observatory_trace = matches!(args.get(1).map(String::as_str), Some("--observatory-trace"));
         let direct_steer = matches!(args.get(1).map(String::as_str), Some("--steer"));
         let edit = args.get(1).is_some_and(|a| a == gaudium::weight_patch::FLAG);
         match patches.take_one(args).and_then(|taken| {
@@ -90,6 +141,12 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                     direct_steer_args += before - args.len();
                 } else if edit {
                     edit_args += before - args.len();
+                }
+                if is_observatory {
+                    observatory = true;
+                }
+                if is_observatory_trace {
+                    observatory_trace = true;
                 }
                 continue;
             }
@@ -120,7 +177,10 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         match gaudium::engine::direct_load::packing::take_flag(args) {
-            Ok(true) => continue,
+            Ok(true) => {
+                direct_load_args += before - args.len();
+                continue;
+            }
             Ok(false) => {}
             Err(e) => {
                 eprintln!("FAIL: {e}");
@@ -229,9 +289,14 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         store: direct_store_args,
         steer: direct_steer_args,
         edit: edit_args,
+        load: direct_load_args,
+        mme_buckets_v2,
+        firmware: mme_firmware.is_some() || nic_firmware.is_some(),
+        observatory,
+        observatory_trace,
         generation_first,
     };
-    let global_options = front.count > 0;
+    let standalone_load_only = front.load_only();
     let setup = move |mode: Option<&str>| {
         if mme_buckets_v2 {
             eprintln!("FAIL: {}", super::direct::RETIRED_MME_BUCKETS_V2);
@@ -255,7 +320,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             eprintln!("FAIL: Direct --vision-suite supports only Direct tap/steering front options (--context-radar, --context-radar-layer, --mind-reader, --steer); watchdog, wait, recorder and other global runtime controls are unsupported");
             process::exit(2);
         }
-        if matches!(mode, Some("--embed" | "--fp8-calibrate")) && global_options {
+        if matches!(mode, Some("--embed" | "--fp8-calibrate")) && !standalone_load_only {
             eprintln!("FAIL: Direct embeddings and calibration require a standalone command without global runtime options");
             process::exit(2);
         }

@@ -3132,6 +3132,51 @@ mod direct_binding {
         }
     }
 
+    #[test]
+    fn removing_the_last_cli_override_checks_the_load_before_accepting_the_trial() {
+        use crate::engine::direct_hbm::SCAL_POOLS;
+        use crate::server::direct::{plan, scope_selection};
+        use crate::server::registry::restore_from_with_capacity;
+        if alone_with(&[(ALONE_KEY, "last-cli-override")]).is_some() {
+            return;
+        }
+        let (_root, reg, dir, _, h6, _, mut cli) = direct_site("last-cli-override");
+        let ids = ["first".to_string(), "other".to_string()];
+        let mut sel = Selection::from_owners(&q3_owner(&ids, h6), DirectDefaults::default(), None, None);
+        cli.models.push(ModelSpecEntry { id: "other".into(), dir });
+        cli.per_model.push(("other".into(), cli.per_model[0].1.clone()));
+        let bytes = |ctx| {
+            let _scope = scope_selection(&sel);
+            let mut cfg = cli.clone();
+            cfg.per_model[0].1.max_ctx = Some(ctx);
+            plan(&mut cfg, "first", None).unwrap().unwrap().bytes
+        };
+        let (small, large) = (bytes(8192), bytes(32_768));
+        assert!(small < large);
+        let card = SCAL_POOLS + small + (large - small) / 2;
+        cli.per_model[0].1.max_ctx = Some(32_768);
+        let saved = "{\"context\":8192,\"id\":\"first\"}\n";
+        publish(&reg, "active", saved).unwrap();
+        publish(&reg, "pending", "").unwrap();
+
+        let mut cfg = cli.clone();
+        let restore = |cfg: &mut ServerConfig, sel: &mut Selection| {
+            restore_from_with_capacity(cfg, &reg, Some(sel), &|_| Ok(Some(card)))
+        };
+        let error = restore(&mut cfg, &mut sel).unwrap_err();
+        assert!(error.contains("card memory") || error.contains("does not fit"), "{error}");
+        assert_eq!(ctx_of(&cfg, "first"), Some(32_768));
+        assert_eq!(fs::read_to_string(reg.join("active")).unwrap(), saved);
+        assert_eq!(restore(&mut cfg, &mut sel), Ok(false));
+        assert_eq!(ids_of(&cfg), ["first", "other"]);
+        assert_eq!(ctx_of(&cfg, "first"), Some(8192));
+        assert!(ids.iter().all(|id| sel.owner_for(id).is_some()));
+
+        cli.per_model[0].1.max_ctx = Some(8192);
+        publish(&reg, "pending", "").unwrap();
+        assert_eq!(restore(&mut cli, &mut sel), Ok(true));
+    }
+
     /// Resetting saved formats (or context) back to defaults removes lines from `pending` without
     /// adding any new line. A valid reset restores the alias's default precision/drafter cleanly,
     /// while a reset whose resulting default is refused must fail the trial and roll back to
