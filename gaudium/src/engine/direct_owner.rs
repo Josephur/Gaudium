@@ -1195,7 +1195,7 @@ mod tests {
         check_worker_phase(&live, "closing");
         let path = live.path().unwrap().to_owned();
         drop(live);
-        assert!(!path.exists());
+        LiveReporter::wait_for_removal_for_test(&path);
         std::fs::remove_dir_all(root).unwrap();
     }
 

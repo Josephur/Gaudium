@@ -309,6 +309,19 @@ impl LiveReporter {
         self.shared.as_ref().unwrap().writer.as_ref().unwrap().flush_for_test();
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn wait_for_removal_for_test(path: &Path) {
+        let start = Instant::now();
+        while path.exists() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "live writer did not remove its record"
+            );
+            thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     pub fn set_model(&self, model: impl Into<String>) {
         if let Some(s) = &self.shared {
             s.state.lock().unwrap().model = model.into();

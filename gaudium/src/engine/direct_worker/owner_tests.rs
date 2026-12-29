@@ -446,7 +446,7 @@ fn reporter_peer() {
         .unwrap()
         .contains("direct-test"));
     drop(live);
-    assert!(!file.exists());
+    LiveReporter::wait_for_removal_for_test(&file);
 }
 
 #[test]

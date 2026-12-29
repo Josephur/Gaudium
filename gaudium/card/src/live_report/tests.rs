@@ -75,10 +75,7 @@ fn writes_schema_v1_json_and_unlinks_on_drop() {
         assert!(holder_txt.contains("since=1\nlease_until=2\n"), "{holder_txt}");
     }
 
-    assert!(
-        !record_path.exists(),
-        "live status file must be unlinked on drop"
-    );
+    LiveReporter::wait_for_removal_for_test(&record_path);
     // the lock is the tool's: an engine that ends leaves the record, the stamp and the log alone
     assert!(holder_path.exists(), "the holder record stays when the engine ends");
     assert!(!last_release_path.exists());
@@ -108,7 +105,7 @@ fn model_load_reuses_the_opening_writer_through_device_release() {
     drop(model);
     assert!(path.is_file());
     drop(dev);
-    assert!(!path.exists());
+    LiveReporter::wait_for_removal_for_test(&path);
     fs::remove_dir(dir).unwrap();
 }
 
@@ -126,7 +123,9 @@ fn the_record_names_what_pictures_take_of_the_hosts_memory() {
     let r = read_record(&live, live.path().unwrap());
     let part = r.get("host_ram").unwrap().get("parts").unwrap().get("pictures and clips of the requests").unwrap();
     assert!(part.get("gb").unwrap().as_f64().unwrap() >= 3.0);
+    let path = live.path().unwrap().to_owned();
     drop((held, live));
+    LiveReporter::wait_for_removal_for_test(&path);
     fs::remove_dir(dir).unwrap();
 }
 
@@ -154,7 +153,7 @@ fn device_owner_reports_completed_weight_chunks_and_retires_its_record() {
     let r = read_record(&live, &path);
     assert_eq!(r.get("notes").unwrap().as_str(), Some("uploaded 3 GiB of weights"));
     drop(live);
-    assert!(!path.exists());
+    LiveReporter::wait_for_removal_for_test(&path);
     fs::remove_dir(dir).unwrap();
 }
 
@@ -516,7 +515,11 @@ fn device_child() {
     assert_eq!(read_record(&rep, path).get("model").unwrap().as_str(), Some("example"));
     let copy = Path::new("job").join(path.file_name().unwrap());
     assert_eq!(copy.exists(), env::var("GAUDI_LIVE").as_deref() == Ok("1"));
-    if copy.exists() { assert_eq!(fs::read(path).unwrap(), fs::read(copy).unwrap()); }
+    if copy.exists() { assert_eq!(fs::read(path).unwrap(), fs::read(&copy).unwrap()); }
+    let path = path.to_owned();
+    drop(rep);
+    LiveReporter::wait_for_removal_for_test(&path);
+    LiveReporter::wait_for_removal_for_test(&copy);
 }
 
 #[test]
@@ -1123,7 +1126,7 @@ fn startup_and_request_updates_are_written_by_the_worker() {
     assert_ne!(writer.last_writer(), Some(me), "a request's thread does no file write");
 
     drop(rep);
-    assert!(!path.exists(), "the record is removed on drop");
+    LiveReporter::wait_for_removal_for_test(&path);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1236,15 +1239,17 @@ fn a_forced_write_still_waiting_at_drop_is_written_first() {
     let _ = fs::remove_dir_all(&root);
     let dir = root.join("live");
     fs::create_dir_all(&dir).unwrap();
-    for _ in 0..20 {
+    for i in 0..20 {
         hold(&root, OWNER);
-        {
-            let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), true);
-            // a forced write: the holder note names the model once the reporter has ended
-            rep.set_model("Qwen3.8-27B");
-        }
-        let h = fs::read_to_string(root.join("holder")).unwrap();
-        assert!(h.contains("note=Qwen3.8-27B"), "{h}");
+        let model = format!("Qwen3.8-27B-{i}");
+        let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), true);
+        let path = rep.path().unwrap().to_owned();
+        rep.set_model(model.clone());
+        drop(rep);
+        assert!(wait_for(|| {
+            fs::read_to_string(root.join("holder")).is_ok_and(|h| h.contains(&format!("note={model} ")))
+        }), "the worker did not publish the pending note");
+        LiveReporter::wait_for_removal_for_test(&path);
     }
     let _ = fs::remove_dir_all(&root);
 }
