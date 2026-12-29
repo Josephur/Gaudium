@@ -274,10 +274,12 @@ fn a_stop_waits_for_a_download_and_for_no_event_stream() {
         (c, first.to_vec())
     };
     let _events = ask("/gaudium/events");
-    assert_eq!(h.state.fault_exit.answered(Instant::now()), 0);
+    // (what a stop allows its replies counts from here: a loaded machine may take longer than that for a file)
+    let stopped = Instant::now() + WAIT;
+    assert_eq!(h.state.fault_exit.answered(stopped), 0);
     let (mut c, mut got) = ask(&format!("/v1/files/{}/content", s(&file, &["id"])));
     thread::scope(|scope| {
-        let stop = scope.spawn(|| h.state.fault_exit.answered(Instant::now()));
+        let stop = scope.spawn(|| h.state.fault_exit.answered(stopped));
         thread::sleep(Duration::from_millis(100));
         assert!(!stop.is_finished(), "the process would end with half a file sent");
         c.read_to_end(&mut got).unwrap();

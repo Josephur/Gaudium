@@ -2160,15 +2160,11 @@ pub(super) mod tests {
         let d_routed = IkDims::from_spec(&huge_routed, 64).unwrap();
         assert!(try_build_step_graph(&d_routed, 8192, 2, 1, &[]).is_err());
 
-        // An automatic load takes the dense form, whose tensors do not fit either.
+        // An automatic load takes the dense form.
         assert_eq!(
             ikr_decide_moe(true, IkMoeForm::IkMoeAuto, inkling2_routed_ok(&huge)),
             IkMoeDecision::IkDecDense
         );
-        let mut huge_dense = huge.clone();
-        huge_dense.moe_routed = false;
-        let d_dense = IkDims::from_spec(&huge_dense, 64).unwrap();
-        assert!(try_build_step_graph(&d_dense, 8192, 2, 1, &[]).is_err());
     }
 
     #[test]

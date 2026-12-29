@@ -112,7 +112,7 @@ pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64, encoders: EncoderBytes)
     r.add(CatScratch, "step workspace", "activations", b.acts);
     r.add(CatScratch, "step workspace", "global attention", b.attn);
     r.add(CatScratch, "step workspace", "ids and readout", b.io);
-    crate::engine::direct_owner::stock_report(r, l.total().next_multiple_of(4096) + kept.bytes() + taps + encoders.as_flattened().iter().sum::<u64>())
+    crate::engine::shared::session_size::stock_report(r, l.total().next_multiple_of(4096) + kept.bytes() + taps + encoders.as_flattened().iter().sum::<u64>())
 }
 
 /// The memory plan of a load of `ctx` positions that keeps no earlier prompt, with

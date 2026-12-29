@@ -545,67 +545,6 @@ pub fn trunk_weight_part(name: &str) -> &'static str {
     }
 }
 
-/// The part of an Inkling 2 weight or table tensor, or `None` when unrecognized.
-pub fn inkling2_weight_part(name: &str) -> Option<&'static str> {
-    match name {
-        "embed" | "w_embed" => Some("embedding"),
-        "W_head" => Some("lm-head"),
-        "w_final" | "q_fin" | "tau" | "ctl_fin" | "ctl_msg" | "ik_nvfp4_lut" => Some("tables"),
-        _ => {
-            if let Some(sfx) = app_suffix(name) {
-                return match sfx {
-                    "ctl" => Some("tables"),
-                    s if s.ends_with("_cs") || s.ends_with("_sa") => Some("target-scales"),
-                    _ => None,
-                };
-            }
-            match layer_suffix(name) {
-                Some(
-                    "W_qx" | "W_kx" | "W_vx" | "W_sink" | "qsc" | "rsc" | "PROJ" | "kcw" | "vcw"
-                    | "acw",
-                ) => Some("target-attn"),
-                Some("W_o") => Some("target-out-proj"),
-                Some(
-                    "W_router" | "rb" | "W_gate" | "W_up" | "W_down" | "W13_c" | "W13_s"
-                    | "W2_c" | "W2_s" | "mcw",
-                ) => Some("target-moe"),
-                Some("w_q" | "w_k" | "w_v" | "w_mlp" | "q_attn" | "q_mlp" | "q_msg") => {
-                    Some("target-norms")
-                }
-                Some(s) if s.starts_with("W_gd_") || s.starts_with("W_gf_") => {
-                    Some("target-gates")
-                }
-                Some(s)
-                    if crate::engine::fp8_graph::is_fp8_aux_suffix(s)
-                        || s.ends_with("_scale")
-                        || s.ends_with("_cs")
-                        || s.ends_with("_sa") =>
-                {
-                    Some("target-scales")
-                }
-                _ => None,
-            }
-        }
-    }
-}
-
-/// The part of an Inkling 2 global KV cache tensor, or `None` when unrecognized.
-pub fn inkling2_kv_part(name: &str) -> Option<&'static str> {
-    match app_suffix(name) {
-        Some("kcache" | "vcache") => Some("kv-target"),
-        _ => None,
-    }
-}
-
-/// The part of an Inkling 2 bounded ring tensor, or `None` when unrecognized.
-pub fn inkling2_ring_part(name: &str) -> Option<&'static str> {
-    match app_suffix(name) {
-        Some("kring" | "vring") => Some("rings"),
-        Some("kraw" | "vraw" | "araw" | "mraw") => Some("conv-rings"),
-        _ => None,
-    }
-}
-
 /// The part of a shared `VisionTower` weight tensor, or `None` when unrecognized.
 pub fn vision_tower_weight_part(name: &str) -> Option<&'static str> {
     if matches!(
@@ -724,17 +663,6 @@ pub fn qwen4_ckpt_part(name: &str) -> Option<&'static str> {
 /// `"W_up"` of `"L12_W_up"`: the per-layer weight name without its layer index.
 fn layer_suffix(name: &str) -> Option<&str> {
     let rest = name.strip_prefix('L')?;
-    let sep = rest.find('_')?;
-    let (idx, tail) = rest.split_at(sep);
-    if idx.is_empty() || !idx.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    Some(&tail[1..])
-}
-
-/// `"kcache"` of `"A12_kcache"`: the per-application tensor name without its application index.
-fn app_suffix(name: &str) -> Option<&str> {
-    let rest = name.strip_prefix('A')?;
     let sep = rest.find('_')?;
     let (idx, tail) = rest.split_at(sep);
     if idx.is_empty() || !idx.chars().all(|c| c.is_ascii_digit()) {
