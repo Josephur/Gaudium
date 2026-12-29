@@ -299,28 +299,17 @@ pub(crate) fn gdp_step_access(step: &GdpStep) -> Access {
 }
 
 /// Derives transitively-reduced dataflow predecessor lists for a slice of [`GdpStep`]s using
-/// shared [`direct_order::predecessors`], automatically overlapping independent MME `DenseF32`
-/// batches and TPC kernels while keeping every node within [`direct_order::MAX_WAITS`].
+/// shared [`direct_order::bounded_predecessors`], automatically overlapping independent MME
+/// `DenseF32` batches and TPC kernels while keeping every node within [`direct_order::MAX_WAITS`].
+// TODO(rusty-bends-overhaul): prove `gdp_dag_predecessors` preserves every RAW/WAW/WAR dataflow
+// edge over `gdp_step_access` spans (plus explicit `control` edges) and bounds every node's
+// wait list to `<= direct_order::MAX_WAITS` (`64`).
 pub fn gdp_dag_predecessors(
     steps: &[GdpStep],
     control: &[(usize, usize)],
 ) -> Result<Vec<Vec<usize>>> {
     let accesses: Vec<Access> = steps.iter().map(gdp_step_access).collect();
-    let preds = direct_order::predecessors(&accesses, control)?;
-    if preds.iter().all(|p| p.len() <= direct_order::MAX_WAITS) {
-        return Ok(preds);
-    }
-    let mut extra: Vec<(usize, usize)> = control.to_vec();
-    for p in &preds {
-        if p.len() > direct_order::MAX_WAITS {
-            for k in direct_order::MAX_WAITS..p.len() {
-                extra.push((p[k - direct_order::MAX_WAITS], p[k]));
-            }
-        }
-    }
-    extra.sort_unstable();
-    extra.dedup();
-    direct_order::predecessors(&accesses, &extra).map_err(Into::into)
+    direct_order::bounded_predecessors(&accesses, control).map_err(Into::into)
 }
 
 /// A wide-prompt GDP tile of `16 * chunks` tokens lowered to MME `DenseF32Batch::strict()` + TPC.
@@ -2418,5 +2407,92 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 13, "expected all 13 GDP kernels checked, got {:?}", seen);
+    }
+
+    #[test]
+    fn gdp_dag_predecessors_enforces_wait_limit_controls_rejections_and_interlocking_joins() {
+        let arena = Arena::hbm(0x1001_6000_8000_0000, 64 * 1024 * 1024).unwrap();
+        let mat_bytes = 64u64 * 64 * 4;
+        let in_a = arena.backing().subspan(0, mat_bytes).unwrap();
+        let in_b = arena.backing().subspan(mat_bytes, mat_bytes).unwrap();
+        let in_b_wide = arena.backing().subspan(2 * mat_bytes, 140 * mat_bytes).unwrap();
+        let out_pool = arena.backing().subspan(160 * mat_bytes, 140 * mat_bytes).unwrap();
+        let final_out = arena.backing().subspan(320 * mat_bytes, 140 * mat_bytes).unwrap();
+
+        let make_writer = |idx: usize| -> GdpStep {
+            let dst = out_pool.subspan(idx as u64 * mat_bytes, mat_bytes).unwrap();
+            strict_product(1, [64, 64, 64], false, BLayout::Kn, [in_a, in_b, dst]).unwrap()
+        };
+
+        // 1) Exact MAX_WAITS (64) stays unchanged; over-limit (65, 130) repairs to <= MAX_WAITS.
+        for writers in [direct_order::MAX_WAITS, direct_order::MAX_WAITS + 1, 130] {
+            let mut steps: Vec<GdpStep> = (0..writers).map(&make_writer).collect();
+            let a_all = out_pool.subspan(0, writers as u64 * mat_bytes).unwrap();
+            let b_all = in_b_wide.subspan(0, writers as u64 * mat_bytes).unwrap();
+            let c_all = final_out.subspan(0, writers as u64 * mat_bytes).unwrap();
+            steps.push(strict_product(writers as u32, [64, 64, 64], false, BLayout::Kn, [a_all, b_all, c_all]).unwrap());
+
+            let accesses: Vec<Access> = steps.iter().map(gdp_step_access).collect();
+            let got = gdp_dag_predecessors(&steps, &[]).unwrap();
+            assert_eq!(got, direct_order::bounded_predecessors(&accesses, &[]).unwrap());
+            assert!(got.iter().all(|p| p.len() <= direct_order::MAX_WAITS));
+            if writers == direct_order::MAX_WAITS {
+                assert_eq!(got, direct_order::predecessors(&accesses, &[]).unwrap());
+                assert_eq!(got[writers].len(), direct_order::MAX_WAITS);
+            } else {
+                assert_eq!(got[writers].len(), direct_order::MAX_WAITS);
+            }
+        }
+
+        // 2) Valid control edges are preserved; invalid control edges match direct_order errors.
+        let ctrl_steps: Vec<GdpStep> = (0..4).map(&make_writer).collect();
+        let ctrl_preds = gdp_dag_predecessors(&ctrl_steps, &[(0, 2), (2, 3)]).unwrap();
+        assert_eq!(ctrl_preds, vec![vec![], vec![], vec![0], vec![2]]);
+        let accesses: Vec<Access> = ctrl_steps.iter().map(gdp_step_access).collect();
+        for bad in [&[(2, 1)][..], &[(0, 4)][..], &[(1, 1)][..]] {
+            let err = gdp_dag_predecessors(&ctrl_steps, bad).unwrap_err().to_string();
+            assert_eq!(err, direct_order::bounded_predecessors(&accesses, bad).unwrap_err());
+        }
+
+        // 3) Adversarial 2-stage interlocking cascade built from real GdpSteps:
+        //    steps[0..64]   -> out_pool[0..64]
+        //    steps[64..128] -> out_pool[64..128]
+        //    steps[128]     -> reads out_pool[0..64] (64 waits), writes c_out right after out_pool[127]
+        //    steps[129]     -> reads out_pool[64..128] + c_out[0] (65 waits -> repair pushes 128 to 65!)
+        let mut cascade: Vec<GdpStep> = (0..128).map(&make_writer).collect();
+        let buf_a = out_pool.subspan(0, 64 * mat_bytes).unwrap();
+        let b64 = in_b_wide.subspan(0, 64 * mat_bytes).unwrap();
+        let c_out = arena.backing().subspan((160 + 128) * mat_bytes, 64 * mat_bytes).unwrap();
+        cascade.push(strict_product(64, [64, 64, 64], false, BLayout::Kn, [buf_a, b64, c_out]).unwrap());
+        // Contiguous span covering out_pool[64..128] (64 matrices) + first matrix of c_out (1 matrix) = 65 matrices.
+        let buf_b_and_c = arena.backing().subspan((160 + 64) * mat_bytes, 65 * mat_bytes).unwrap();
+        let b65 = in_b_wide.subspan(0, 65 * mat_bytes).unwrap();
+        let fin65 = arena.backing().subspan(400 * mat_bytes, 65 * mat_bytes).unwrap();
+        cascade.push(strict_product(65, [64, 64, 64], false, BLayout::Kn, [buf_b_and_c, b65, fin65]).unwrap());
+
+        let cas_accesses: Vec<Access> = cascade.iter().map(gdp_step_access).collect();
+        let raw = direct_order::predecessors(&cas_accesses, &[]).unwrap();
+        assert_eq!((raw[128].len(), raw[129].len()), (64, 65));
+        let got = gdp_dag_predecessors(&cascade, &[]).unwrap();
+        assert_eq!(got, direct_order::bounded_predecessors(&cas_accesses, &[]).unwrap());
+        assert!(got.iter().all(|p| p.len() <= direct_order::MAX_WAITS));
+        // Every writer 0..128 and step 128 must still reach step 129.
+        let mut reach = vec![vec![false; cascade.len()]; cascade.len()];
+        for (j, list) in got.iter().enumerate() {
+            for &p in list {
+                reach[j][p] = true;
+                for i in 0..p {
+                    if reach[p][i] {
+                        reach[j][i] = true;
+                    }
+                }
+            }
+        }
+        for i in 0..64 {
+            assert!(reach[128][i], "GDP cascade lost dependency {i} -> 128");
+        }
+        for i in 64..=128 {
+            assert!(reach[129][i], "GDP cascade lost dependency {i} -> 129");
+        }
     }
 }
