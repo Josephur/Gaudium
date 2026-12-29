@@ -555,9 +555,9 @@ pub(crate) fn steps_scratch(d: &IkDims, p: &Plan) -> Result<u64, String> {
         }
         Ok::<u64, String>(most)
     };
-    std::thread::scope(|s| {
+    crate::threads::scope_result(|s| {
         let all: Vec<_> = (0..threads).map(|_| s.spawn(&work)).collect();
-        all.into_iter().try_fold(0, |most, t| Ok(most.max(t.join().map_err(|_| "a step could not be planned".to_string())??)))
+        all.into_iter().try_fold(0, |most, t| Ok(most.max(crate::threads::wait(t).map_err(|_| "a step could not be planned".to_string())??)))
     })
 }
 

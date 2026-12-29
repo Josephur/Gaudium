@@ -15,7 +15,7 @@
 use gaudium_both::before_a_card;
 use gaudium_both::panic_guard::{self, EXIT_CODE, EXIT_NOT_IN_ORDER};
 use gaudium_both::process::{Child, Command, Stdio};
-use gaudium_both::signals;
+use gaudium_both::{signals, threads};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
@@ -444,6 +444,73 @@ fn role_unconfirmed_hold(dir: &Path) {
     let freed = dir.join("freed");
     until(&freed, Duration::from_secs(20));
     card.drain_unmap_close(Duration::from_millis(20));
+}
+
+/// The owner takes the same exit after a failed wait as after returning from the work it started.
+fn role_waiting_owner(dir: &Path, kind: &str) {
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("mock helper panicked in drop");
+        }
+    }
+
+    signals::install();
+    panic_guard::install().unwrap();
+    panic_guard::only_the_guard_may_stop();
+    let mut card = MockCard::open(dir);
+    card.submit();
+
+    match kind {
+        "load" => {
+            let mut borrowed = [0u8; 64];
+            let result = threads::scope(|scope| {
+                // An implicit wait still has to keep this load buffer alive.
+                scope.spawn(|| {
+                    borrowed[0] = 7;
+                    panic!("mock helper panicked during load");
+                });
+            });
+            assert_eq!(result, Err(threads::Parked));
+            assert_eq!(borrowed[0], 7);
+        }
+        "serve" => {
+            let (commands, queue) = std::sync::mpsc::sync_channel(1);
+            commands.send(1u32).unwrap();
+            let parked = threads::spawn(move || -> u32 {
+                let _queue = queue;
+                panic!("mock helper panicked while serving")
+            });
+            assert!(threads::send_to(&parked, &commands, 2).is_err());
+            assert_eq!(threads::wait(parked), Err(threads::Parked));
+        }
+        "reader" => {
+            let (sender, commands) = std::sync::mpsc::channel();
+            let (mut control, mut socket) = UnixStream::pair().unwrap();
+            // The inbox reader is detached. Its sender stays alive on the parked stack,
+            // and the coordinator keeps the other end of the control socket open.
+            std::thread::spawn(move || {
+                let mut op = [0];
+                socket.read_exact(&mut op).unwrap();
+                assert_eq!(op, [0], "mock card inbox reader panicked");
+                sender.send(op).unwrap();
+            });
+            control.write_all(&[1]).unwrap();
+            assert_eq!(threads::recv(&commands), Err(std::sync::mpsc::RecvError));
+            assert_eq!(commands.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        }
+        "drop" => {
+            let result = threads::scope_result(|scope| -> Result<(), String> {
+                let job = scope.spawn(|| {
+                    let _local = PanicOnDrop;
+                });
+                threads::wait(job).map_err(|_| "the helper's drop panicked".to_owned())
+            });
+            assert_eq!(result, Err("the helper's drop panicked".into()));
+        }
+        other => panic!("unknown helper panic case: {other}"),
+    }
+    card.drain_unmap_close(Duration::ZERO);
 }
 
 /// Child role: simulates `packing.rs` weight upload on an open `MockCard` using `ParkTracker`
@@ -1644,6 +1711,23 @@ fn test_guard_resilience_and_scale() {
     }
 }
 
+fn test_parked_waits_let_card_owners_drain() {
+    for (kind, expect) in [
+        ("load", "mock helper panicked during load"),
+        ("serve", "mock helper panicked while serving"),
+        ("reader", "mock card inbox reader panicked"),
+        ("drop", "mock helper panicked in drop"),
+    ] {
+        let dir = CaseDir::new(kind);
+        let (code, err, took) = run_case("waiting-owner", kind, dir.path());
+        assert_eq!(code, Some(EXIT_CODE), "{kind}: code={code:?} took={took:?}\n{err}");
+        assert!(err.contains(expect), "{kind}: missing {expect:?} in:\n{err}");
+        assert!(err.contains("went well"), "{kind}: missing orderly verdict in:\n{err}");
+        assert_clean_card_trace(kind, dir.path());
+        println!("  ok parked helper {kind} drained card (code {EXIT_CODE}, {took:?})");
+    }
+}
+
 fn test_packing_thread_panics() {
     for (kind, expect_msg) in [
         ("pack-worker", "mock packing worker panic"),
@@ -1732,6 +1816,7 @@ fn main() {
             "parent-worker" => role_parent_with_worker(&dir, &kind),
             "unconfirmed-hold" => role_unconfirmed_hold(&dir),
             "packing-owner" => role_packing_owner(&dir, &kind),
+            "waiting-owner" => role_waiting_owner(&dir, &kind),
             "external-signal" => role_external_signal(&dir, &kind),
             "resilience" => role_resilience(&dir, &kind),
             other => panic!("unknown role: {other}"),
@@ -1747,6 +1832,7 @@ fn main() {
     test_lock_held_bounded_drain();
     test_unconfirmed_drain_holds_process();
     test_packing_thread_panics();
+    test_parked_waits_let_card_owners_drain();
     test_second_panic_in_handler();
     test_guard_resilience_and_scale();
     test_external_signals();

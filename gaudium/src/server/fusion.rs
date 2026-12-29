@@ -12,20 +12,19 @@ use std::time::Duration;
 pub(super) fn spawn_idle_worker(
     state: &Arc<AppState>,
     stopping: impl Fn() -> bool + Send + 'static,
-) -> Result<Option<thread::JoinHandle<()>>, String> {
+) -> Result<Option<crate::threads::JoinHandle<()>>, String> {
     if state.dfusion.is_none() {
         return Ok(None);
     }
     let state = Arc::clone(state);
-    thread::Builder::new()
-        .name("gaudium-idle-dfusion".into())
-        .spawn(move || {
-            while !stopping() {
-                if !state.idle_fusion_tick(&stopping) {
-                    thread::sleep(Duration::from_millis(200));
-                }
+    let builder = thread::Builder::new().name("gaudium-idle-dfusion".into());
+    crate::threads::spawn_on(builder, move || {
+        while !stopping() {
+            if !state.idle_fusion_tick(&stopping) {
+                thread::sleep(Duration::from_millis(200));
             }
-        })
+        }
+    })
         .map(Some)
         .map_err(|e| format!("start idle DFusion: {e}"))
 }

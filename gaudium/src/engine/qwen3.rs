@@ -3230,7 +3230,7 @@ impl Qwen3Engine {
 
         let t_rope = Instant::now();
         let (rope_c_bytes, rope_s_bytes) =
-            crate::engine::packer::rope_tables(rope_plan.rope(rope::Positions::Native), max_ctx as usize);
+            crate::engine::packer::rope_tables(rope_plan.rope(rope::Positions::Native), max_ctx as usize)?;
         let rope_build_s = t_rope.elapsed().as_secs_f64();
         if let Some(&addr) = weights_addr.get("rope_c") {
             dev.upload_h2d_chunked(&rope_c_bytes, addr, &mut stage_upload)

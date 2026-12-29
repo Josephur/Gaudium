@@ -1087,6 +1087,22 @@ impl ParkTracker {
     where
         F: FnOnce() + Send + 'env,
     {
+        // SAFETY: the caller takes responsibility for the same wait as `start` requires.
+        unsafe { self.start(std::thread::Builder::new(), f) }.map(|(i, _)| i)
+    }
+
+    /// Starts tracked work with custom thread options. The OS handle supplies its thread identity;
+    /// the tracker, rather than that handle, establishes when the work may no longer use borrows.
+    ///
+    /// # Safety
+    /// The same wait requirement as [`Self::spawn`].
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn start<'env, F>(
+        self: &std::sync::Arc<Self>, builder: std::thread::Builder, f: F,
+    ) -> std::io::Result<(usize, std::thread::JoinHandle<()>)>
+    where
+        F: FnOnce() + Send + 'env,
+    {
         unsafe fn run<F: FnOnce()>(ptr: *mut c_void) {
             // SAFETY: `ptr` came from `Box::into_raw(Box::new(f))` in `spawn`.
             let task = unsafe { Box::from_raw(ptr.cast::<F>()) };
@@ -1115,7 +1131,7 @@ impl ParkTracker {
         };
         let tracker = std::sync::Arc::clone(self);
         let handle = EntryHandle(entry);
-        match std::thread::Builder::new().spawn(move || {
+        match builder.spawn(move || {
             let handle = handle;
             let entry_ptr = handle.0;
             // SAFETY: `entry_ptr` is owned by this thread (1 ref) inside a process-lifetime `ActivePage`.
@@ -1136,7 +1152,7 @@ impl ParkTracker {
             e.tid.store(-1, SeqCst);
             release_entry(entry_ptr);
         }) {
-            Ok(_) => Ok(idx),
+            Ok(thread) => Ok((idx, thread)),
             Err(e) => {
                 // SAFETY: `entry` is alive (we hold the child's ref).
                 let e_ref = unsafe { &*entry };
@@ -1183,6 +1199,26 @@ impl ParkTracker {
                 self.wait_until_changed(seq);
             }
         }
+    }
+
+    #[allow(unsafe_code)]
+    pub(crate) fn handle_finished(&self, idx: usize) -> bool {
+        let Some(slot) = self.slot_at(idx) else { return true };
+        let entry = slot.entry.load(SeqCst);
+        // SAFETY: the only handle can still wait for this slot, so it has not been recycled.
+        entry.is_null() || entry == SLOT_PARKED_SENTINEL
+            || matches!(unsafe { (*entry).state.load(SeqCst) }, STATE_DONE | STATE_PARKED)
+    }
+
+    /// The one handle for a scoped or owned helper accounts for its own panic.
+    pub(crate) fn wait_handle(&self, idx: usize) -> bool {
+        let parked = self.wait_slots(&[idx]);
+        if parked {
+            if let Some(slot) = self.slot_at(idx) {
+                let _ = slot.entry.compare_exchange(SLOT_PARKED_SENTINEL, std::ptr::null_mut(), SeqCst, SeqCst);
+            }
+        }
+        parked
     }
 
     /// Waits until every slot ever started on this tracker has either exited cleanly or is

@@ -301,7 +301,7 @@ pub fn upload_stage_weights_with_v2(
         pack_draft_groups(plan, table, spec, &store, draft_threads)
     }).transpose();
 
-    let (loaded, packed_groups) = std::thread::scope(|scope| {
+    let (loaded, packed_groups) = crate::threads::scope(|scope| {
         let packing = concurrent_draft_groups.then(|| scope.spawn(&pack_groups));
         let loaded = direct_load::Card {
             session,
@@ -460,9 +460,9 @@ pub fn upload_stage_weights_with_v2(
             })
         })
         .map_err(|e| e.to_string());
-        let packed = packing.map_or(Ok(None), |p| p.join().unwrap_or_else(|_| Err("packing the draft head panicked".into())));
+        let packed = packing.map_or(Ok(None), |p| crate::threads::wait(p).unwrap_or_else(|_| Err("packing the draft head panicked".into())));
         (loaded, packed)
-    });
+    })?;
     let (pool_out, times) = loaded?;
     let mut uploaded = pool_out.uploaded;
     let moe_v2_plans = pool_out.moe_v2_plans;

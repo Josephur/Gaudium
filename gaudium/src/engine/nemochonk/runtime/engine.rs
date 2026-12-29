@@ -1806,7 +1806,7 @@ impl GenEngine for NemoChonkEngine {
                 if let Some(tok) = ev.as_token() {
                     let (ack, heard) = std::sync::mpsc::sync_channel(1);
                     if tok_tx.send((tok, at_once.then_some(ack))).is_ok() && at_once {
-                        let _ = heard.recv();
+                        let _ = crate::threads::recv(&heard);
                     }
                 } else if let LaneOut::Done(d) = ev {
                     *r_out.lock().unwrap() = Some((d.report, d.vision));
@@ -1837,7 +1837,7 @@ impl GenEngine for NemoChonkEngine {
             _ => None,
         };
 
-        let sched_res = std::thread::scope(|s| {
+        let sched_res = crate::threads::scope_result(|s| {
             let worker = s.spawn(move || {
                 if spec_on {
                     serve_single_with_vision(cluster, drafter, cfg, job, prefix, pace, vision_rt)
@@ -1867,12 +1867,16 @@ impl GenEngine for NemoChonkEngine {
                             }
                         }
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        #[cfg(feature = "openrattle-native")]
+                        if worker.is_finished() {
+                            break;
+                        }
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-            worker
-                .join()
+            crate::threads::wait(worker)
                 .unwrap_or_else(|_| Err("NemoChonk scheduler thread panicked".into()))
         });
 
