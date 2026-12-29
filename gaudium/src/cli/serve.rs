@@ -1073,8 +1073,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         gaudium::engine::direct_left::set_stop_limit(limit);
     }
     if !profile.is_empty() {
-        // as for --generate: the template before the device opens (the batched lane recipes
-        // compile in the process, the others load from the recipe cache)
+        // Install the profiler template before the device opens.
         gaudium::synapse::profiler::setup_env();
     }
     let card_queue = card_queue_tool.map(|tool| gaudium::server::CardQueueConfig {
@@ -1108,7 +1107,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         max_ctx,
         cache_dir,
         no_cache,
-        recipe_preparation: gaudium::server::RecipePreparation::OnDemand,
         lazy,
         mock_engine,
         idle_park_secs: if card_queue.is_some() { 0 } else { idle_park_secs },
@@ -1143,7 +1141,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         cache_ram_bytes,
         parallel,
         max_choices,
-        cache_trim: None,
         profile,
         response_store,
         files,

@@ -1802,10 +1802,6 @@ impl Inkling2Engine {
         Ok(())
     }
 
-    pub(super) fn mtp_has_ctx(&self, rows: u64) -> bool {
-        self.mtp_ref().ctx_recipes.contains_key(&rows)
-    }
-
     pub(super) fn mtp_ctx_graph(&self, rows: u64) -> GraphBuilder {
         let st = self.mtp_ref();
         build_ctx_graph(&st.g, rows, &st.elf_hashes)
@@ -1871,18 +1867,6 @@ impl Inkling2Engine {
     /// the row of the last committed position before the next anchor (`row` of a pass of `rows`).
     pub(super) fn mtp_set_frnn(&mut self, row: u64, rows: u64) {
         self.mtp_mut().fidx = mtp_frnn_row(row, rows);
-    }
-
-    pub(super) fn mtp_block_jobs(&self, nch: u64) -> Vec<crate::engine::DecodeRecipe> {
-        let Some(st) = &self.mtp else { return Vec::new() };
-        let mut jobs = Vec::new();
-        if !st.blk.contains_key(&nch) {
-            jobs.push(crate::engine::DecodeRecipe::InklingDraft(nch, false));
-        }
-        if self.samp_ready && !st.samp_elf_hashes.is_empty() && !st.blk_samp.contains_key(&nch) {
-            jobs.push(crate::engine::DecodeRecipe::InklingDraft(nch, true));
-        }
-        jobs
     }
 
     pub(super) fn mtp_block_graph(&self, nch: u64, sampled: bool) -> GraphBuilder {

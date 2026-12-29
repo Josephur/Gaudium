@@ -4543,41 +4543,6 @@ impl Qwen4Engine {
         }
     }
 
-    pub(super) fn decode_recipes(&self) -> Vec<crate::engine::DecodeRecipe> {
-        self.lanes
-            .as_ref()
-            .map_or_else(Vec::new, |rt| rt.deferred_steps(self.nch))
-    }
-
-    pub(super) fn prepare_decode_recipe(
-        &self,
-        job: &crate::engine::DecodeRecipe,
-    ) -> Result<crate::engine::PreparedDecodeRecipe, String> {
-        let rt = self
-            .lanes
-            .as_ref()
-            .ok_or("qwen4: no deferred batched decode recipes")?;
-        let (rows, nch, sampled) = match job {
-            crate::engine::DecodeRecipe::Lane(rows, nch, sampled) => (rows, *nch, *sampled),
-            _ => return Err("qwen4: unexpected decode recipe kind".into()),
-        };
-        crate::engine::recipe_prepare::prepare(
-            || {
-                rt.describe_deferred(
-                    &self.spec,
-                    self.lmax,
-                    rows,
-                    nch,
-                    sampled,
-                    &self.elf_hashes,
-                )
-            },
-            &self.dev,
-            &self.cache,
-            &self.driver_version,
-        )
-    }
-
     /// Compiles the recipes of tile width `t` (with initial QSA bucket `qsa_nch`) on first use
     /// (into the sealed shared workspace) and prepares per-lane launch descriptors for the
     /// active lane.
@@ -6352,15 +6317,6 @@ impl GenEngine for Qwen4Engine {
         Some(self.dev.device_id())
     }
 
-    fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
-        Qwen4Engine::decode_recipes(self)
-    }
-    fn prepare_decode_recipe(
-        &self,
-        job: &super::DecodeRecipe,
-    ) -> Result<super::PreparedDecodeRecipe, String> {
-        Qwen4Engine::prepare_decode_recipe(self, job)
-    }
     fn lanes(&self) -> usize {
         Qwen4Engine::lanes(self)
     }

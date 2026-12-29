@@ -18,8 +18,7 @@ pub const RECIPE_EXT: &str = ".recipe";
 pub const SHA256_EXT: &str = ".sha256";
 
 /// Entries (`<name>-<hash>`) this process has loaded, looked up or written: a trim run by this
-/// process never removes them (`recipe_trim`), and the server refreshes their recency before
-/// each trim so they still count as recent after a restart.
+/// process never removes them (`recipe_trim`).
 pub fn in_use_registry() -> &'static Mutex<BTreeSet<String>> {
     static IN_USE: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
     IN_USE.get_or_init(|| Mutex::new(BTreeSet::new()))
@@ -36,20 +35,6 @@ fn note_in_use(stem: &str) {
 /// in access times, which `noatime` / `relatime` mounts do not keep.
 fn touch(path: &Path) -> io::Result<()> {
     fs::File::open(path)?.set_modified(SystemTime::now())
-}
-
-/// Refreshes the sidecar time of every entry this process holds that is in `dir` (best effort:
-/// an entry another process removed is skipped).
-pub fn refresh_recency(dir: &Path) {
-    let stems: Vec<String> = in_use_registry()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .iter()
-        .cloned()
-        .collect();
-    for stem in stems {
-        let _ = touch(&dir.join(format!("{stem}{SHA256_EXT}")));
-    }
 }
 
 /// A fixed shard's writer lock. Its staging directory can only be used while this lock lives.
@@ -181,7 +166,7 @@ impl RecipeCache {
         Some(path)
     }
 
-    /// Preparation tests the digest without loading the recipe or protecting it from evictions.
+    /// Check the digest without loading the recipe or protecting it from evictions.
     pub fn contains_verified(&self, name: &str, fp: &str) -> bool {
         self.recipe_path(name, fp)
             .zip(self.meta_path(name, fp))
@@ -204,7 +189,7 @@ impl RecipeCache {
         Self::try_shard(&dir, shard)
     }
 
-    /// The off-card builder can give a live server's writer a short head start.
+    /// The off-card builder can give another writer a short head start.
     /// Each attempt is nonblocking and the deadline bounds its total lock wait.
     pub(in crate::synapse) fn compile_lock_until(
         &self,

@@ -5,14 +5,6 @@
 //! `GraphBuilder` guarantees 100% fingerprint coverage and enforces `synGraphDestroy`
 //! immediately after `synGraphCompile` so compiler IR never leaks host RAM (`AGENTS.md` §8).
 
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PreparedDecodeRecipe {
-    Cached,
-    Built,
-    Contended,
-}
-
 #[cfg(test)]
 use std::collections::BTreeMap;
 #[cfg(test)]
