@@ -481,7 +481,9 @@ pub(crate) fn eval_prompt_verdict(
     let raw_dot = cells[0][0].dot;
     let armed = raw_dot > threshold;
     let dose = steer::verdict_dose(&patch.rule, armed);
-    Ok(AutoVerdict { armed, dose, raw_dot, threshold })
+    let verdict = AutoVerdict { armed, dose, raw_dot, threshold };
+    crate::prompt_capture::steer_prompt(patch, reading, &bf16_row[..need], cells[0][0].norm, &verdict);
+    Ok(verdict)
 }
 
 /// Wire encoding of `Mode::Auto` `(reading, verdict_row)` for `STEER_AUTO` frames.

@@ -1162,7 +1162,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
 
     let direct_front = turn.front().standalone();
     if image_service {
-        if turn.front().taps() || turn.front().steers() || turn.front().has_store() {
+        if turn.front().taps() || turn.front().captures() || turn.front().steers() || turn.front().has_store() {
             return Err("image aliases do not support decoder taps or a prompt store".into());
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

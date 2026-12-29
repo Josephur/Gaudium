@@ -292,7 +292,7 @@ fn takes_steering(engine: DirectEngine, front: &DirectFront) -> bool {
 
 fn refuse_front(front: &DirectFront) -> ! {
     front.refuse_retired();
-    eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --steer on Qwen3, Gemma 4 and Muse Glimmer, --prompt-store and --load-threads)");
+    eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, a --tap-capture of prompt rows, --steer on Qwen3, Gemma 4 and Muse Glimmer, --prompt-store and --load-threads)");
     std::process::exit(2);
 }
 
