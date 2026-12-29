@@ -356,7 +356,7 @@ impl Model<'_> {
         ))
     }
 
-    pub(super) fn generate(
+    pub(super) fn generate<const CAPTURE: bool>(
         &self,
         session: &mut DagSession,
         r: &Request,
@@ -364,6 +364,7 @@ impl Model<'_> {
         request: u64,
         cache: &mut cache::Cache,
         mut taps: Option<&mut Taps>,
+        mut decode_capture: Option<&mut crate::engine::insight::direct::decode_capture::Capture>,
     ) -> Result<GenReport> {
         let mut budget = admit(&r.prompt, &r.params)?;
         if let Some(taps) = taps.as_mut() {
@@ -525,6 +526,13 @@ impl Model<'_> {
             } else {
                 // The first prediction is prefill. A subsequent step reads
                 // generated token i and supplies its row, as on Wave.
+                if CAPTURE {
+                    if let Some(capture) = decode_capture.as_deref_mut() {
+                        let pos = r.prompt.len() + report.generated_tokens.len() - 1;
+                        let anchor = *report.generated_tokens.last().ok_or("Qwen4 capture has no decode anchor")?;
+                        capture.step(session, TapStep { lane: 0, pos, width: 1, committed: 1, odd: false }, &[anchor], &[next], &[])?;
+                    }
+                }
                 if let Some(taps) = taps.as_mut().filter(|_| r.params.insight.is_some()) {
                     self.lease.verify()?;
                     // Input row of the newest generated token: one committed row.

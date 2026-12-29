@@ -184,6 +184,7 @@ impl Layout {
 impl DirectPlan {
     /// Use the shared model and feature decisions ([`super::want`]). The caller
     /// must also enforce the backend's profile, schedule and lease policy.
+    #[cfg(test)]
     pub(crate) fn new(
         model: TapModel,
         max_ctx: u64,

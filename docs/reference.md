@@ -715,15 +715,16 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         another model) writes taps-2.bin, taps-3.bin, ... and leaves
                         the earlier files as they are. One lane (--parallel 1). Slows
                         decode. Give both capture options before --generate or --serve.
-                        Direct Qwen3 and Gemma 4 capture post-layer output rows
-                        (L<l>_out) on one BF16 lane. A file error disables capture
-                        for that load and is logged.
+                        Direct Qwen3, Gemma 4 and Muse Glimmer capture L<l>_out.
+                        Direct Qwen4 captures L<l>_R_out and Inkling 2 captures A<a>_out.
+                        These captures require one lane with BF16 weights and K/V.
+                        A file error disables capture for that load and is logged.
   --tap-capture-tensors <a,b,..>
                         The step tensors to capture, each by the model's own name:
                         L<l>_out (the output rows of layer l; on Qwen4-MoE L<l>_R_out,
                         the layer's residual) and L<l>_qb (the query block of attention
                         layer l); on Inkling 2, A<a>_out and A<a>_qb (application a of
-                        the looped trunk). Direct serves them on NemoChonk only.
+                        the looped trunk). Direct query block capture is available on NemoChonk.
                         Two names are rows of a prompt, which every Direct family has
                         without a tap, on any number of lanes (only before --serve):
                         steer_prompt (needs --steer) writes <dir>/steer-<n>.json for
@@ -3118,6 +3119,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_TEST_DIRECT_PREFIX_CLOSE_CASE` | `engine::direct_prefix::tests::direct_prefix_card_open_guard_child` (feature `rattle`) | Set by the test `direct_prefix_executes_openrattle_before_card_open_and_falls_back_after` for the processes it starts: which implementation plans the transfers (`rattle`, `both` or `rust`). |
 | `GAUDIUM_TEST_RAPID_SIGCHLD` | `a_clean_worker_exit_remains_waitable` in `tests/rapid_child_exits.rs` | The parent test sets this to `default` or `ignored` so the child can check its inherited SIGCHLD disposition before restoring it. |
 | `GAUDIUM_TEST_UP_TO_THE_GRANT` | the tests `a_load_reads_every_header_ahead_of_the_grant` | Set by the test itself for the process it starts: the folder with the damaged weight files. |
+| `GAUDIUM_TEST_LONG_WORKER_TMPDIR` | `engine::multi_card::worker_sockets::tests` | Set by the parent test for the process it starts with a temporary folder whose path is longer than a socket address allows. |
 | `GAUDIUM_TEST_WORKER_ALIAS` | `engine::direct_batch_worker::tests::batch_worker_process_receives_each_alias_load` | The parent test selects the `plain` or `compressed` alias for its child process to verify without opening a card. |
 | `GAUDIUM_CALIBRATION_PROGRESS_TEST` | `cli::commands::tests::fp8_calibration_progress_survives_broken_stderr` | Set by the test for its subprocesses to select a working or broken stderr stream. |
 | `GAUDIUM_FIRST_SCALES_BROKEN_STDERR_TEST` | `engine::first_scales::tests::calibration_diagnostics_are_best_effort_when_stderr_breaks` | Set by the test for its subprocess with broken stderr. |

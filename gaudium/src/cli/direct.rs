@@ -291,10 +291,6 @@ pub fn check_controls(engine: DirectEngine, front: &DirectFront, q4_profile: boo
     if !front.standalone() || !takes_steering(engine, front) {
         refuse_front(front);
     }
-    if front.captures_decode() && !matches!(engine, DirectEngine::Qwen3 | DirectEngine::Gemma4 | DirectEngine::NemoChonk) {
-        eprintln!("FAIL: {} is unavailable for this Direct engine", gaudium::nic::options::CAPTURE_FLAG);
-        std::process::exit(2);
-    }
     check_tap_profile(engine, front, q4_profile, stock_profile);
 }
 
