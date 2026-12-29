@@ -112,6 +112,12 @@ only by the server operator. Supply one absolute model storage directory per lin
 Use only trusted stores. The engine setup response includes registered paths. DFusion uses the
 directory of the launch checkpoint and lists compatible `.dfusion` and `.dfusion-head` files.
 
+Before registering the first alias of a Direct family without a configured owner, pass `--h6 FILE`
+or set `GAUDIUM_H6` in the supervised server's startup configuration. The H6 file must be available
+to the server. If the family already has an owner, the new alias uses that owner's H6 file.
+Support for `--q4-direct-nic` when the registry supplies the only Qwen4 owner is pending.
+[Issue #939](https://github.com/Josephur/Gaudium/issues/939)
+
 For passwordless LAN management, list trusted HTTPS authorities (including nondefault ports) in
 `hosts` and private IPv4 client networks (/24 through /32) in `networks`, one entry per line.
 All clients in those networks can manage models, change learning and trigger restarts.

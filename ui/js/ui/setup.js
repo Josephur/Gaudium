@@ -137,7 +137,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
     read(() => readEngine('management')).then(r => { if (alive) setFolders(r.folders); }).catch(e => { if (alive) { setFolders(null); if (e.status !== 403) setError(e.message); } });
     return () => { alive = false; };
   }, [catalog?.management, revision]);
-  const rows = profiles(engine.models, catalog?.profiles || []);
+  const rows = profiles(engine.models, catalog?.profiles || [], engine.mock);
   const row = rows.find(r => r.id === (id || (pending && job.plan.target) || engine.resident)) || rows.find(r => r.id === engine.resident) || rows[0];
   const family = rows.filter(r => r.name === row.name);
   const disabled = (masks[row.id] ?? row.disabled ?? 0) & row.taps;

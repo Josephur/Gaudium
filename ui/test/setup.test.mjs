@@ -12,10 +12,16 @@ const rows = profiles(ids.map((id,i) => ({ id, precision:i === 3 ? 'fp8' : 'bf16
 test('each variant stays reachable and changing quant resolves the complete registered profile', () => {
   assert.deepEqual([...new Set(rows.map(r => r.name))], ['Base','Other']);
   assert.equal(choose(rows,rows[0],'draft','DFlash2'),rows[1]);
-  assert.equal(choose(rows,rows[1],'backend','Wave'),rows[2]);
+  assert.equal(choose(rows,rows[1],'backend','Server'),rows[2]);
   assert.equal(choose(rows,rows[0],'quant','FP8'),rows[3]);
   assert.equal(choose(rows,rows[3],'name','Other'),rows[4]);
   assert.equal(choose(rows,rows[4],'draft','DFlash2'),undefined);
+});
+test('backend labels follow the engine status and setup catalog', () => {
+  const models = [{ id:'chat' }, { id:'embedding' }, { id:'unlisted' }];
+  const catalog = [{ id:'chat', direct:true }, { id:'embedding', direct:true, embedding:true }];
+  assert.deepEqual(profiles(models, catalog, false).map(r => r.backend), ['Direct', 'Embedding', 'Server']);
+  assert.equal(profiles(models, [{ id:'chat', direct:false }], true)[0].backend, 'Mock');
 });
 test('path selection disambiguates equal quant and backend without accepting unknown paths', () => {
   const options = [rows[0], {...rows[0], id:'second', path:'/second'}];
