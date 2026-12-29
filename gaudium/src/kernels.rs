@@ -443,9 +443,19 @@ pub struct KernelEnv {
     pub present_elfs: BTreeMap<String, PathBuf>,
 }
 
+// A Direct-only server freezes startup too. Only successful graph setup
+// authorizes admission to initialize Synapse to inspect cached recipes.
+static SERVER_GRAPH_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 impl KernelEnv {
+    // TODO(rusty-bends-overhaul): workspace inspection requires graph setup for this kernel directory.
+    pub(crate) fn server_configured_for(dir: &Path) -> bool {
+        SERVER_GRAPH_DIR.get().is_some_and(|ready| ready == dir)
+    }
+
     pub(crate) fn configure_for_server(kernels_dir: &Path, stock_in_process: bool) -> Result<(), String> {
-        Self::configure(kernels_dir, Some(stock_in_process)).map(|_| ())
+        let env = Self::configure(kernels_dir, Some(stock_in_process))?;
+        SERVER_GRAPH_DIR.set(env.kernels_dir).map_err(|_| "server graph already configured".into())
     }
 
     /// Configures process environment variables (`GC_KERNEL_PATH`, `HABANA_*`, `GAUDIUM_*_ELF`)
@@ -658,6 +668,16 @@ mod tests {
 
     #[test]
     fn resolving_graph_kernels_for_admission_leaves_the_environment_untouched() {
+        // In the child all settings already match, so installation never
+        // mutates libc under the test harness. Freezing is process-local.
+        if let Some(dir) = std::env::var_os("GRAPH_SETUP_CHILD") {
+            let dir = PathBuf::from(dir);
+            assert!(!KernelEnv::server_configured_for(&dir));
+            KernelEnv::configure_for_server(&dir, true).unwrap();
+            assert!(KernelEnv::server_configured_for(&dir));
+            assert!(!KernelEnv::server_configured_for(&dir.join("other")));
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("gaudium-resolve-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let glue = dir.join("libgaudium_tpc.so");
@@ -666,7 +686,17 @@ mod tests {
         let resolved = KernelEnv::resolve_from_dir(&dir).unwrap();
         assert!(resolved.gc_kernel_path.starts_with(glue.to_str().unwrap()));
         assert_eq!(std::env::var_os("GC_KERNEL_PATH"), original);
+        assert!(!KernelEnv::server_configured_for(&dir));
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "kernels::tests::resolving_graph_kernels_for_admission_leaves_the_environment_untouched"])
+            .env_clear()
+            .env("GRAPH_SETUP_CHILD", &dir)
+            .env("GC_KERNEL_PATH", resolved.gc_kernel_path)
+            .env("HABANA_PLUGINS_LIB_PATH", "/original")
+            .output().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
     }
 
     #[test]

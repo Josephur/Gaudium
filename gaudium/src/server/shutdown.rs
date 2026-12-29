@@ -497,7 +497,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     // several models, and fails the load of a server of one (`nic::options::decide`)
     crate::nic::options::set_several_models(serves_several_models(&cfg));
     let dfusion = fusion::open(&cfg, &models, comparison.as_ref(), &refused)?;
-    registry::commit()?;
+    registry::commit(&refused)?;
     let state = Arc::new(AppState {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         images,

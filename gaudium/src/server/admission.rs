@@ -976,14 +976,12 @@ pub(super) fn launch_checks(
             }
         }
         let max_ctx = served_max_ctx(cfg, &entry.id, &entry.dir);
-        let (mut qcfg, _) = engine_config_of(cfg, &entry.id, &entry.dir, max_ctx);
+        let (qcfg, _) = engine_config_of(cfg, &entry.id, &entry.dir, max_ctx);
         // Reading cached workspaces initializes Synapse. First check the
         // minimum plan without installing anything in the process.
         let check_cache = card_hbm.is_some() && crate::engine::graph_recipe_cache(&qcfg, false).is_enabled();
-        qcfg.no_cache = true;
         let verdict = crate::engine::launch_check(&qcfg, card_hbm);
         if check_cache && matches!(verdict, Ok(Some(LaunchCheck::Passed(_)))) {
-            qcfg.no_cache = false;
             cached.push((&entry.id, qcfg));
         } else {
             record_launch(&mut refused, &entry.id, verdict);

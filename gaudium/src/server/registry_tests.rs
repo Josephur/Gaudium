@@ -35,6 +35,98 @@ fn ids(cfg: &ServerConfig) -> Vec<&str> {
 }
 
 #[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn registry_and_context_checks_leave_direct_workers_the_original_environment() {
+    use crate::kernels::{all_elf_mappings, KernelEnv};
+    use direct::{Comparison, Route};
+    // Run without inherited ELF overrides or the enclosing test process's other workers.
+    if std::env::var_os("REGISTRY_GRAPH_CHILD").is_none() {
+        let test = "server::http_tests::registry_tests::registry_and_context_checks_leave_direct_workers_the_original_environment";
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env_clear()
+            .env("REGISTRY_GRAPH_CHILD", "1")
+            .env("GC_KERNEL_PATH", "/original")
+            .output().unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        return;
+    }
+    let (base, model, mut cfg) = setup("registry-graph");
+    cfg.mock_engine = None;
+    cfg.no_cache = false;
+    cfg.cache_dir = Some(base.0.join("cache"));
+    cfg.kernels_dir = model.0.clone();
+    // Synthetic Qwen4 metadata without a PLE table. The graph planner
+    // reads the headers and fingerprints the kernels without executing them.
+    crate::engine::qwen4::direct::fp8_request(&model.0);
+    let config = model.0.join("config.json");
+    let text = fs::read_to_string(&config).unwrap().replace(r#""ple_layer_ids": [2]"#, r#""ple_layer_ids": []"#);
+    fs::write(config, text).unwrap();
+    fs::write(model.0.join("model.safetensors"), b"\x02\0\0\0\0\0\0\0{}").unwrap();
+    fs::write(model.0.join("libgaudium_tpc.so"), []).unwrap();
+    let mappings = all_elf_mappings();
+    let environment = || std::env::vars_os().collect::<BTreeMap<_, _>>();
+    let before = environment();
+    let graph = entry("graph", &model.0);
+    let card = context::capacity(&cfg).unwrap();
+    assert!(card.is_some());
+    let route = Route::Q3Batch { h6: "unused".into(), profile: None, bytes: 1, beside: None };
+    let direct = Comparison::Aliases([("first".into(), route)].into());
+
+    // Fail after resolving glue. A bad trial is rejected and a stale
+    // accepted entry is skipped before the Direct owner can calibrate.
+    publish(&base.0, "pending", &graph).unwrap();
+    let why = restore_from(&mut cfg.clone(), &base.0).unwrap_err();
+    assert!(why.contains("required kernel ELF"), "{why}");
+    publish(&base.0, "active", &graph).unwrap();
+    assert_eq!(restore_from(&mut cfg, &base.0), Ok(false));
+    assert_eq!(ids(&cfg), ["first"]);
+    assert!(launch_checks(&cfg, card, Some(&direct), || panic!("Direct needs no glue")).unwrap().is_empty());
+    assert_eq!(environment(), before);
+
+    for (_, file) in &mappings {
+        fs::write(model.0.join(file), []).unwrap();
+    }
+    publish(&base.0, "active", &format!("{graph}\n{{\"id\":\"graph\",\"context\":4096}}")).unwrap();
+    assert_eq!(restore_from(&mut cfg, &base.0), Ok(false));
+    assert_eq!(ids(&cfg), ["first", "graph"]);
+    assert_eq!(cfg.per_model.iter().find(|(id, _)| id == "graph").unwrap().1.max_ctx, Some(4096));
+    assert_eq!(context::check(&cfg, "graph"), Ok(None));
+    assert!(!KernelEnv::server_configured_for(&model.0));
+    assert_eq!(environment(), before);
+
+    // The HBM check still runs before setup. A graph that fits must reach
+    // setup, and a setup error must stop even a lazy server.
+    let refused = launch_checks(&cfg, Some(1 << 30), Some(&direct), || panic!("graph cannot fit")).unwrap();
+    assert!(refused["graph"].contains("short by at least"), "{refused:?}");
+    let why = launch_checks(&cfg, card, Some(&direct), || Err("graph setup failed".into())).unwrap_err();
+    assert_eq!(why, "graph setup failed");
+    assert_eq!(environment(), before);
+}
+
+#[test]
+fn final_workspace_refusal_blocks_only_a_new_registry_change() {
+    use crate::server::registry::commit_trial;
+    let (base, model, _) = setup("registry-workspace");
+    let graph = entry("graph", &model.0);
+    let refused = Refusals::from([("graph".into(), "cached workspace does not fit".into())]);
+    let commit = |trial: &str| {
+        publish(&base.0, "trial", trial).unwrap();
+        commit_trial(&base.0, &refused)
+    };
+    assert!(commit(&graph).unwrap_err().contains("cached workspace"));
+    assert!(!base.0.join("active").exists());
+
+    publish(&base.0, "active", &graph).unwrap();
+    assert!(commit(&format!("{graph}\n{{\"id\":\"graph\",\"context\":8192}}")).is_err());
+    assert_eq!(fs::read_to_string(base.0.join("active")).unwrap(), graph);
+    let other = format!("{graph}\n{{\"id\":\"first\",\"context\":4096}}");
+    commit(&other).unwrap();
+    assert_eq!(fs::read_to_string(base.0.join("active")).unwrap(), other);
+}
+
+#[test]
 fn an_accepted_entry_that_no_longer_loads_never_stops_the_server() {
     let (base, model, cfg) = setup("registry-stale");
     let gone = entry("gone", &model.0.join("deleted"));

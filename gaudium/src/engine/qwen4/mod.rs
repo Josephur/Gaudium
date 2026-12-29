@@ -2704,6 +2704,11 @@ fn cached_workspace_bytes<'a>(
     cfg: &EngineConfig,
     graphs: impl Iterator<Item = &'a GraphBuilder>,
 ) -> u64 {
+    // Registry restoration and context validation also run before graph
+    // setup, including on servers that will only have Direct workers.
+    if !KernelEnv::server_configured_for(&cfg.kernels_dir) {
+        return 0;
+    }
     let cache = recipe_cache_of(cfg);
     if !cache.is_enabled() {
         return 0;
@@ -2890,8 +2895,8 @@ impl Qwen4Engine {
     /// of `cfg` can come to fits `card_hbm_bytes`, the card's whole user HBM (`None`: no card
     /// is visible, so only the context is checked). It takes the steps of a load up to its
     /// memory plan, so it plans what the load plans, and counts the shared workspace of the
-    /// load's recipes that are in the recipe cache already (after a load or a `--build-cache`
-    /// of the same configuration that is the load's own workspace). `Err` is a configuration
+    /// load's cached recipes once the server has configured the graph environment.
+    /// Before setup it checks the minimum workspace. `Err` is a configuration
     /// it could not plan; the load reports that.
     pub fn launch_check(
         cfg: &EngineConfig,
@@ -2993,7 +2998,9 @@ impl Qwen4Engine {
         let mut ple = HostPle::open(&cfg.model_dir, &store, text_cfg, &ple_layers, spec.n_layers)?;
 
         // kernels and their fingerprints, before SynapseAI is loaded
-        let kenv = if launch.is_some() && cfg.no_cache {
+        // A launch check must never install graph defaults, even when a
+        // registry candidate requests the recipe cache and later fails.
+        let kenv = if launch.is_some() {
             KernelEnv::resolve_from_dir(&cfg.kernels_dir)?
         } else {
             KernelEnv::configure_from_dir(&cfg.kernels_dir)?

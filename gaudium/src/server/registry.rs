@@ -406,12 +406,29 @@ fn apply(cfg: &mut ServerConfig, base: &Path, line: &str) -> Result<(), String> 
     Ok(())
 }
 
-pub(super) fn commit() -> Result<(), String> {
+pub(super) fn commit(refused: &Refusals) -> Result<(), String> {
     if TRIAL.swap(false, Ordering::AcqRel) {
         let dir = root().ok_or("Missing registry")?;
-        rename(&dir, "trial", "active").map_err(|e| e.to_string())?;
+        commit_trial(&dir, refused)?;
     }
     Ok(())
+}
+
+// Cached workspace sizes are known only after graph setup. An old entry
+// may stay refused while another model changes, just as in restore_from.
+// TODO(rusty-bends-overhaul): a newly refused registry change never replaces the accepted configuration.
+pub(super) fn commit_trial(dir: &Path, refused: &Refusals) -> Result<(), String> {
+    if !refused.is_empty() {
+        let accepted = active(dir)?;
+        let trial = fs::read_to_string(dir.join("trial")).map_err(|e| e.to_string())?;
+        for line in trial.lines().filter(|line| !accepted.lines().any(|old| old == *line)) {
+            let entry = json::parse_json(line).map_err(|_| "Invalid server registry")?;
+            if let Some(why) = refused.get(field(&entry, "id")) {
+                return Err(format!("model registry: {why}"));
+            }
+        }
+    }
+    rename(dir, "trial", "active").map_err(|e| e.to_string())
 }
 
 /// The saved DFusion files of a model, held against the formats it is set to.
