@@ -722,7 +722,8 @@ mod direct_binding {
 
         // 2. An accepted active multi-lane Qwen4 entry (even with a Phase 2 context line) is
         // skipped cleanly under explicit reports+token without leaking into cfg or selection,
-        // while a valid 1-lane alias binds cleanly (both in mock-engine reload and live bind).
+        // while the options pass for a 1-lane alias. Its plan then reads the kernel objects, on the
+        // mock engine too: without them this entry is skipped as well.
         let active_with_phase2 = format!(
             "{}\n{{\"context\":16384,\"id\":\"q4-batch\"}}\n{}\n",
             add_q4("q4-batch", 8192, Some(2)),
@@ -733,12 +734,14 @@ mod direct_binding {
         mock_cfg.mock_engine = Some(100.0);
         let mut act_sel = sel_token.clone();
         assert_eq!(restore_from_with(&mut mock_cfg, &reg, Some(&mut act_sel)), Ok(false));
-        assert_eq!(ids_of(&mock_cfg), ["q4-one", "q4-single"]);
         assert_eq!(act_sel.owner_for("q4-batch"), None);
-        assert_eq!(
-            act_sel.owner_for("q4-single"),
-            Some((ModelFamily::Qwen4Moe, common_h6.clone(), None))
-        );
+        match act_sel.owner_for("q4-single") {
+            Some(owner) => {
+                assert_eq!(owner, (ModelFamily::Qwen4Moe, common_h6.clone(), None));
+                assert_eq!(ids_of(&mock_cfg), ["q4-one", "q4-single"]);
+            }
+            None => assert_eq!(ids_of(&mock_cfg), ["q4-one"]),
+        }
         // Live (non-mock) reload also skips `q4-batch` cleanly at Phase 1 without leaking it;
         // `q4-single` passes reader/schedule validation (succeeding if kernel objects exist, or
         // reaching kernel-object planning rather than a reader/schedule refusal).
@@ -750,14 +753,17 @@ mod direct_binding {
             Some((ModelFamily::Qwen4Moe, common_h6.clone(), None))
         );
         publish(&reg, "active", "").unwrap();
-        publish(&reg, "pending", &format!("{}\n", add_q4("q4-single", 4096, Some(1)))).unwrap();
-        match restore_from_with(&mut cfg.clone(), &reg, Some(&mut sel_token.clone())) {
-            Ok(true) => {}
-            Err(err) => assert!(
-                err.contains("direct_embedp_gaudi2.o"),
-                "1-lane Qwen4 with reports+token should pass reader/schedule validation: {err}"
-            ),
-            Ok(false) => panic!("pending trial must report trial=true"),
+        for mock_engine in [None, Some(100.0)] {
+            publish(&reg, "pending", &format!("{}\n", add_q4("q4-single", 4096, Some(1)))).unwrap();
+            let mut next = ServerConfig { mock_engine, ..cfg.clone() };
+            match restore_from_with(&mut next, &reg, Some(&mut sel_token.clone())) {
+                Ok(true) => {}
+                Err(err) => assert!(
+                    err.contains("direct_embedp_gaudi2.o"),
+                    "1-lane Qwen4 with reports+token should pass reader/schedule validation: {err}"
+                ),
+                Ok(false) => panic!("pending trial must report trial=true"),
+            }
         }
 
         // 3. CLI-over-registration lane precedence: prior CLI `--parallel q4-prior=2` is enforced
