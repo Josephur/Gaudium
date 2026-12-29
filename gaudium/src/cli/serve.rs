@@ -135,28 +135,26 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         Ok((&mut per_model[idx].1, PathBuf::from(path)))
     }
 
-    let mut i = 0usize;
-    while i < args.len() {
-        let flag = args[i].as_str();
-        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
-            *idx += 1;
-            args.get(*idx)
-                .cloned()
-                .ok_or_else(|| format!("missing value for {name}"))
-        };
+    let mut options = super::arguments::Arguments::new(args, turn.explicit_task());
+    while let Some((flag, i)) = options.next() {
         if turn.reads(args, i) {
             return Ok(());
         }
         if flag.starts_with("--dfusion-") {
-            df_args.set(flag, next_val(&mut i, flag)?)?;
-            i += 1;
+            df_args.set(flag, options.value()?)?;
             continue;
         }
-        if direct.parse(flag, true, || next_val(&mut i, flag))? {
+        if direct.parse(flag, true, || {
+            if gaudium::engine::direct_target::FAMILIES.iter().any(|t| flag == t.alias) {
+                options.alias()
+            } else {
+                options.path().map(|p| p.display().to_string())
+            }
+        })? {
             if flag != "--h6" {
                 serve_flags.push(flag);
             }
-            i += 1;
+            options.finish_option()?;
             continue;
         }
         serve_flags.push(flag);
@@ -168,16 +166,17 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     "--q3-direct-nic" => &mut q3_nic,
                     _ => &mut stock_nic,
                 };
-                let path = PathBuf::from(next_val(&mut i, flag)?);
+                let path = options.path()?;
                 if !path.is_absolute() || slot.replace(path).is_some() {
                     return Err(format!("{flag} requires one path and the NIC directory must be absolute"));
                 }
             }
             "--q4-step-prefill" => {
+                options.repeatable();
                 retired.get_or_insert(super::direct::RETIRED_STEP);
             }
             "--cards" => {
-                let raw = next_val(&mut i, flag)?;
+                let raw = options.scoped_value()?;
                 if let Some((id, list)) = raw.split_once('=') {
                     let idx = match per_model.iter().position(|(k, _)| k == id) {
                         Some(j) => j,
@@ -193,7 +192,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
             "--nemochonk-transport" => {
                 server_nc_transport.kind = gaudium::engine::nemochonk::cards::transport::TransportKind::parse(
-                    &next_val(&mut i, flag)?,
+                    &options.value()?,
                 )?;
             }
             "--nemochonk-net-fw" => server_nc_transport.allow_network_firmware = true,
@@ -204,12 +203,12 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     "--q4-direct-plan" => &mut direct_plan,
                     _ => &mut direct_reader,
                 };
-                if slot.replace(next_val(&mut i, flag)?).is_some() {
+                if slot.replace(options.value()?).is_some() {
                     return Err(format!("duplicate {flag}"));
                 }
             }
             "--draft-model" => {
-                let raw = next_val(&mut i, "--draft-model")?;
+                let raw = options.scoped_value()?;
                 let (opts, path) = model_opt(&mut per_model, &raw, "--draft-model")?;
                 if path.as_os_str() == "mtp" {
                     opts.own_mtp = true;
@@ -218,12 +217,12 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 }
             }
             "--draft-beside" => {
-                let raw = next_val(&mut i, "--draft-beside")?;
+                let raw = options.scoped_value()?;
                 let (opts, path) = model_opt(&mut per_model, &raw, "--draft-beside")?;
                 opts.draft_beside = Some(path);
             }
             "--moe-form" => {
-                let raw = next_val(&mut i, "--moe-form")?;
+                let raw = options.scoped_value()?;
                 let (opts, form) = model_opt(&mut per_model, &raw, "--moe-form")?;
                 opts.moe_form = Some(match form.to_str() {
                     Some("auto") => gaudium::verified::IkMoeForm::IkMoeAuto,
@@ -237,12 +236,12 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 });
             }
             "--draft-fp8" => {
-                let raw = next_val(&mut i, "--draft-fp8")?;
+                let raw = options.scoped_value()?;
                 let (opts, v) = model_opt(&mut per_model, &raw, "--draft-fp8")?;
                 opts.draft_fp8 = Some(parse_switch(&v.to_string_lossy(), "--draft-fp8 <model id>=")?);
             }
             "--moe-lanes" => {
-                let raw = next_val(&mut i, "--moe-lanes")?;
+                let raw = options.scoped_value()?;
                 let (opts, v) = model_opt(&mut per_model, &raw, "--moe-lanes")?;
                 opts.moe_lanes = match v.to_str() {
                     Some("on") => true,
@@ -251,9 +250,8 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 };
             }
             "--moe-cache-mb" | "--moe-cache-host-mb" => {
-                let flag = args[i].clone();
-                let raw = next_val(&mut i, &flag)?;
-                let (opts, mb) = model_opt(&mut per_model, &raw, &flag)?;
+                let raw = options.scoped_value()?;
+                let (opts, mb) = model_opt(&mut per_model, &raw, flag)?;
                 let mb: u64 = mb
                     .to_str()
                     .and_then(|v| v.parse().ok())
@@ -265,12 +263,12 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 }
             }
             "--moe-cache-tier" => {
-                let raw = next_val(&mut i, "--moe-cache-tier")?;
+                let raw = options.scoped_value()?;
                 let (opts, t) = model_opt(&mut per_model, &raw, "--moe-cache-tier")?;
                 opts.moe_cache_tier = t.to_str().unwrap_or_default().parse()?;
             }
             "--precision" => {
-                let raw = next_val(&mut i, "--precision")?;
+                let raw = options.scoped_value()?;
                 let (opts, p) = model_opt(&mut per_model, &raw, "--precision")?;
                 opts.precision =
                     Some(p.to_str().and_then(WeightPrecision::parse).ok_or_else(|| {
@@ -280,7 +278,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     })?);
             }
             "--lm-head" => {
-                let raw = next_val(&mut i, "--lm-head")?;
+                let raw = options.scoped_value()?;
                 let (opts, p) = model_opt(&mut per_model, &raw, "--lm-head")?;
                 opts.lm_head = Some(
                     p.to_str()
@@ -291,7 +289,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 );
             }
             "--model-ctx" => {
-                let raw = next_val(&mut i, "--model-ctx")?;
+                let raw = options.scoped_value()?;
                 let (opts, n) = model_opt(&mut per_model, &raw, "--model-ctx")?;
                 opts.max_ctx = Some(
                     n.to_str()
@@ -304,7 +302,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
             "--embeddings" => embeddings = true,
             "--embed-batch" => {
-                let raw = next_val(&mut i, "--embed-batch")?;
+                let raw = options.scoped_value()?;
                 if raw.contains('=') {
                     let (opts, v) = model_opt(&mut per_model, &raw, "--embed-batch")?;
                     let n = v
@@ -325,7 +323,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 }
             }
             "--pooling" => {
-                let raw = next_val(&mut i, "--pooling")?;
+                let raw = options.scoped_value()?;
                 if raw.contains('=') {
                     let (opts, v) = model_opt(&mut per_model, &raw, "--pooling")?;
                     let p = v.to_str().unwrap_or("");
@@ -343,7 +341,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 }
             }
             "--effort-levels" => {
-                let raw = next_val(&mut i, "--effort-levels")?;
+                let raw = options.scoped_value()?;
                 let (opts, list) = model_opt(&mut per_model, &raw, "--effort-levels")?;
                 opts.effort_levels = Some(
                     gaudium::core::effort::EffortLevels::parse(list.to_str().unwrap_or(""))
@@ -352,7 +350,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
             "--no-vision" => vision = false,
             "--vision-max-patches" => {
-                let s = next_val(&mut i, "--vision-max-patches")?;
+                let s = options.value()?;
                 vision_max_patches = s
                     .parse::<u64>()
                     .ok()
@@ -360,7 +358,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     .ok_or_else(|| format!("invalid --vision-max-patches '{s}'"))?;
             }
             "--vision-max-tokens" => {
-                let s = next_val(&mut i, "--vision-max-tokens")?;
+                let s = options.value()?;
                 vision_max_tokens = s
                     .parse::<u64>()
                     .ok()
@@ -368,7 +366,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     .ok_or_else(|| format!("invalid --vision-max-tokens '{s}'"))?;
             }
             "--audio-max-tokens" => {
-                let s = next_val(&mut i, "--audio-max-tokens")?;
+                let s = options.value()?;
                 audio_max_tokens = s
                     .parse::<u64>()
                     .ok()
@@ -377,19 +375,19 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
             "--vision-host" => vision_host = true,
             "--vision-host-mb" => {
-                let s = next_val(&mut i, "--vision-host-mb")?;
+                let s = options.value()?;
                 vision_host_mb = s
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --vision-host-mb '{s}'"))?;
             }
-            "--ple-tier" => ple_tier = Some(next_val(&mut i, "--ple-tier")?.parse()?),
+            "--ple-tier" => ple_tier = Some(options.value()?.parse()?),
             "--model-ple-tier" => {
-                let raw = next_val(&mut i, "--model-ple-tier")?;
+                let raw = options.scoped_value()?;
                 let (opts, spec) = model_opt(&mut per_model, &raw, "--model-ple-tier")?;
                 opts.ple_tier = Some(spec.to_str().ok_or("invalid PLE storage spec")?.parse()?);
             }
             "--model-vision" => {
-                let raw = next_val(&mut i, "--model-vision")?;
+                let raw = options.scoped_value()?;
                 let (opts, v) = model_opt(&mut per_model, &raw, "--model-vision")?;
                 match v.to_str() {
                     Some("off") => {
@@ -428,30 +426,30 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 }
             }
             "--vdec" => {
-                let s = next_val(&mut i, "--vdec")?;
+                let s = options.value()?;
                 vdec.mode = gaudium::media::parse_vdec_mode(&s)?;
             }
             "--vdec-cpu-hevc" => vdec.cpu_hevc = true,
             "--vdec-pool" => {
-                let s = next_val(&mut i, "--vdec-pool")?;
+                let s = options.value()?;
                 vdec.pool_bytes = gaudium::media::parse_vdec_pool_size(&s)?;
             }
             "--vdec-split" => {
-                let s = next_val(&mut i, "--vdec-split")?;
+                let s = options.value()?;
                 vdec.hbm_bps = gaudium::media::parse_vdec_split(&s)?;
             }
             "--fp8-act" => {
-                let raw = next_val(&mut i, "--fp8-act")?;
+                let raw = options.scoped_value()?;
                 let (opts, path) = model_opt(&mut per_model, &raw, "--fp8-act")?;
                 opts.fp8_act = Some(path);
             }
             "--fp8-cache" => {
-                let raw = next_val(&mut i, "--fp8-cache")?;
+                let raw = options.scoped_value()?;
                 let (opts, path) = model_opt(&mut per_model, &raw, "--fp8-cache")?;
                 opts.fp8_cache = Some(path);
             }
             "--kv-cache" => {
-                let raw = next_val(&mut i, "--kv-cache")?;
+                let raw = options.scoped_value()?;
                 let (opts, d) = model_opt(&mut per_model, &raw, "--kv-cache")?;
                 let (kv_dtype, values) = d
                     .to_str()
@@ -460,7 +458,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 (opts.kv_dtype, opts.kv_fp8_values) = (Some(kv_dtype), values);
             }
             "--indexer-cache" => {
-                let raw = next_val(&mut i, "--indexer-cache")?;
+                let raw = options.scoped_value()?;
                 let (opts, d) = model_opt(&mut per_model, &raw, "--indexer-cache")?;
                 let parsed = match d.to_str() {
                     Some("fp8") => gaudium::verified::KvDtype::KvFp8,
@@ -474,25 +472,25 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 opts.indexer_kv_dtype = Some(parsed);
             }
             "--kv-scales" => {
-                let raw = next_val(&mut i, "--kv-scales")?;
+                let raw = options.scoped_value()?;
                 let (opts, path) = model_opt(&mut per_model, &raw, "--kv-scales")?;
                 opts.kv_scales = Some(path);
             }
             "--rope-scaling" => {
-                let raw = next_val(&mut i, "--rope-scaling")?;
+                let raw = options.scoped_value()?;
                 let (opts, s) = model_opt(&mut per_model, &raw, "--rope-scaling")?;
                 opts.rope_scaling = gaudium::engine::rope::RopeScaling::parse(&s.to_string_lossy())?;
             }
             "--draft-k" => {
-                draft_k = next_val(&mut i, "--draft-k")?
+                draft_k = options.value()?
                     .split(',')
                     .map(|s| s.trim().parse::<u64>())
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| "invalid --draft-k".to_string())?;
             }
             // one model's own lookup rows
-            "--draft-lookup" if args.get(i + 1).is_some_and(|v| v.contains('=')) => {
-                let raw = next_val(&mut i, "--draft-lookup")?;
+            "--draft-lookup" if options.peek_value().is_some_and(|v| v.contains('=')) => {
+                let raw = options.scoped_value()?;
                 let (opts, rows) = model_opt(&mut per_model, &raw, "--draft-lookup")?;
                 let mut own = gaudium::engine::step_opts::StepOpts::default();
                 own.set_draft_option("--draft-lookup", &rows.to_string_lossy())?;
@@ -509,77 +507,78 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             | "--draft-lookup-branch-low"
             | "--draft-full-rows"
             | "--draft-share-scratch") => {
-                let v = next_val(&mut i, f)?;
+                let v = options.value()?;
                 draft_step.set_draft_option(f, &v)?;
             }
-            "--host" => host = next_val(&mut i, "--host")?,
+            "--host" => host = options.value()?,
             "--port" => {
-                let s = next_val(&mut i, "--port")?;
+                let s = options.value()?;
                 port = s.parse().map_err(|_| format!("invalid --port '{s}'"))?;
             }
             "--model" => {
-                let s = next_val(&mut i, "--model")?;
-                models.push(parse_model_arg(&s));
+                let s = options.value()?;
+                if turn.explicit_task() && (s.is_empty() || s.split_once('=').is_some_and(|(id, path)| id.is_empty() || path.is_empty())) {
+                    return Err("--model expects <dir> or <id>=<dir>".into());
+                }
+                let model = parse_model_arg(&s);
+                options.scope(&model.id);
+                models.push(model);
             }
-            "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
-            "--ui-dir" => ui_dir = Some(PathBuf::from(next_val(&mut i, "--ui-dir")?)),
+            "--kernels" => kernels_dir = Some(options.path()?),
+            "--ui-dir" => ui_dir = Some(options.path()?),
             "--max-ctx" => {
-                let s = next_val(&mut i, "--max-ctx")?;
+                let s = options.value()?;
                 max_ctx = s.parse().map_err(|_| format!("invalid --max-ctx '{s}'"))?;
             }
-            "--cache-dir" => cache_dir = Some(PathBuf::from(next_val(&mut i, "--cache-dir")?)),
+            "--cache-dir" => cache_dir = Some(options.path()?),
             "--no-cache" => no_cache = true,
             "--cache-max-gb" | "--cache-keep-days" | "--cache-trim-every" => {
-                if args.get(i + 1).is_some_and(|v| !matches!(v.as_str(), "--help" | "-h")) {
-                    i += 1;
-                }
+                options.repeatable();
+                let _ = options.optional_text();
                 retired.get_or_insert(super::direct::RETIRED_CACHE_TRIM);
             }
             "--profile-steps" => {
-                profile.push(gaudium::synapse::profiler::ProfileWindow::parse(&next_val(
-                    &mut i,
-                    "--profile-steps",
-                )?)?)
+                options.repeatable();
+                profile.push(gaudium::synapse::profiler::ProfileWindow::parse(&options.value()?)?)
             }
             "--lazy" => lazy = true,
             "--turn-prefill" => turn_prefill = true,
             "--loop-guard" => {
-                let s = next_val(&mut i, "--loop-guard")?;
+                let s = options.value()?;
                 loop_guard = gaudium::server::loop_guard::Config::parse_flag(&s)?;
             }
             "--mock-engine" => mock_engine = true,
             "--mock-speed" => {
-                let s = next_val(&mut i, "--mock-speed")?;
+                let s = options.value()?;
                 mock_speed = Some(gaudium::engine::mock::parse_speed(&s)?);
             }
             "--build-cache" => {
+                options.repeatable();
                 retired.get_or_insert(super::direct::RETIRED_BUILD_CACHE);
             }
             "--prepare-recipes" => {
-                if args.get(i + 1).is_some_and(|v| !matches!(v.as_str(), "--help" | "-h")) {
-                    i += 1;
-                }
+                options.repeatable();
+                let _ = options.optional_text();
                 retired.get_or_insert(super::direct::RETIRED_PREPARE_RECIPES);
             }
             "--build-cache-only" => {
-                if args.get(i + 1).is_some_and(|v| !matches!(v.as_str(), "--help" | "-h")) {
-                    i += 1;
-                }
+                options.repeatable();
+                let _ = options.optional_text();
                 retired.get_or_insert(super::direct::RETIRED_BUILD_CACHE_ONLY);
             }
             "--idle-park" => {
-                let s = next_val(&mut i, "--idle-park")?;
+                let s = options.value()?;
                 idle_park_secs = s
                     .parse()
                     .map_err(|_| format!("invalid --idle-park '{s}'"))?;
                 idle_park_given = true;
             }
-            "--exit-on-card-fault" => exit_on_card_fault = Some(PathBuf::from(next_val(&mut i, "--exit-on-card-fault")?)),
+            "--exit-on-card-fault" => exit_on_card_fault = Some(options.path()?),
             "--stop-limit" => {
-                super::options::note_stop_limit(&mut stop_limit, &next_val(&mut i, "--stop-limit")?)?;
+                super::options::note_stop_limit(&mut stop_limit, &options.value()?)?;
             }
             "--switch-hold" => {
-                let raw = next_val(&mut i, "--switch-hold")?;
+                let raw = options.scoped_value()?;
                 let max = gaudium::server::MAX_SWITCH_HOLD_SECS;
                 if raw.contains('=') {
                     let (opts, v) = model_opt(&mut per_model, &raw, "--switch-hold")?;
@@ -602,18 +601,18 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 }
             }
             "--card-queue" => {
-                card_queue_tool = Some(PathBuf::from(next_val(&mut i, "--card-queue")?))
+                card_queue_tool = Some(options.path()?)
             }
             "--card-queue-dir" => {
-                card_queue_dir = Some(PathBuf::from(next_val(&mut i, "--card-queue-dir")?))
+                card_queue_dir = Some(options.path()?)
             }
-            "--card-owner" => card_owner = Some(next_val(&mut i, "--card-owner")?),
+            "--card-owner" => card_owner = Some(options.value()?),
             "--card-lane" => {
-                card_lane = gaudium::server::CardLane::parse(&next_val(&mut i, "--card-lane")?)?
+                card_lane = gaudium::server::CardLane::parse(&options.value()?)?
             }
             f @ ("--card-lease" | "--idle-yield" | "--idle-release" | "--card-fair-wait"
             | "--card-fair-pause" | "--card-fair-max-wait") => {
-                let s = next_val(&mut i, f)?;
+                let s = options.value()?;
                 let v: u64 = s.parse().map_err(|_| format!("invalid {f} '{s}'"))?;
                 match f {
                     "--card-lease" if v == 0 => {
@@ -627,15 +626,15 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     _ => card_fair_pause = v,
                 }
             }
-            "--card-telemetry" => card_telemetry = Some(next_val(&mut i, "--card-telemetry")?),
+            "--card-telemetry" => card_telemetry = Some(options.value()?),
             "--card-telemetry-device" => {
-                let s = next_val(&mut i, "--card-telemetry-device")?;
+                let s = options.value()?;
                 card_telemetry_device = Some(
                     s.parse().map_err(|_| format!("invalid --card-telemetry-device '{s}'"))?,
                 );
             }
             "--prefix-cache" => {
-                let s = next_val(&mut i, "--prefix-cache")?;
+                let s = options.value()?;
                 prefix_slots = s
                     .parse()
                     .ok()
@@ -646,7 +645,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 prefix_cache_asked = true;
             }
             "--parallel" => {
-                let s = next_val(&mut i, "--parallel")?;
+                let s = options.scoped_value()?;
                 if s.contains('=') {
                     let (opts, n) = model_opt(&mut per_model, &s, "--parallel")?;
                     opts.parallel = Some(
@@ -678,7 +677,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 }
             }
             "--max-choices" => {
-                let s = next_val(&mut i, "--max-choices")?;
+                let s = options.value()?;
                 max_choices = s
                     .parse()
                     .ok()
@@ -692,7 +691,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
             "--cache-ram" => {
                 // GiB, whole or decimal ("8", "0.5"); 0 turns the host tier off
-                let s = next_val(&mut i, "--cache-ram")?;
+                let s = options.value()?;
                 let gib: f64 = s
                     .parse()
                     .ok()
@@ -701,13 +700,13 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 cache_ram_bytes = Some((gib * (1u64 << 30) as f64) as u64);
             }
             "--response-store" => {
-                let s = next_val(&mut i, "--response-store")?;
+                let s = options.value()?;
                 response_store.entries = s
                     .parse()
                     .map_err(|_| format!("invalid --response-store '{s}' (responses, 0 = off)"))?;
             }
             "--response-store-mb" => {
-                let s = next_val(&mut i, "--response-store-mb")?;
+                let s = options.value()?;
                 response_store.bytes = s
                     .parse::<u64>()
                     .ok()
@@ -715,19 +714,19 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     .ok_or_else(|| format!("invalid --response-store-mb '{s}' (MiB)"))?;
             }
             "--queue-config" => {
-                queue_config = Some(PathBuf::from(next_val(&mut i, "--queue-config")?))
+                queue_config = Some(options.path()?)
             }
-            "--api-key" => api_key = Some(next_val(&mut i, "--api-key")?),
+            "--api-key" => api_key = Some(options.value()?),
             "--a2ui" => a2ui = true,
             "--ghost-drafts" => ghost_drafts = true,
             "--a2ui-prompt" => {
-                a2ui_prompt = Some(PathBuf::from(next_val(&mut i, "--a2ui-prompt")?))
+                a2ui_prompt = Some(options.path()?)
             }
-            "--tls-cert" => tls_cert = Some(PathBuf::from(next_val(&mut i, "--tls-cert")?)),
-            "--tls-key" => tls_key = Some(PathBuf::from(next_val(&mut i, "--tls-key")?)),
+            "--tls-cert" => tls_cert = Some(options.path()?),
+            "--tls-key" => tls_key = Some(options.path()?),
             "--tls-http" => {
                 use gaudium::core::listener::PlainHttpMode as M;
-                let s = next_val(&mut i, "--tls-http")?;
+                let s = options.value()?;
                 tls_http = match s.as_str() {
                     "redirect" => M::LsHttpRedirect,
                     "allow" => M::LsHttpAllow,
@@ -740,7 +739,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 };
             }
             "--hsts-max-age" => {
-                let s = next_val(&mut i, "--hsts-max-age")?;
+                let s = options.value()?;
                 hsts_max_age = Some(
                     s.parse()
                         .ok()
@@ -751,7 +750,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 );
             }
             "--http-max-header-kb" => {
-                let s = next_val(&mut i, "--http-max-header-kb")?;
+                let s = options.value()?;
                 http_head.bytes = s
                     .parse::<usize>()
                     .ok()
@@ -760,7 +759,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     * 1024;
             }
             "--http-max-headers" => {
-                let s = next_val(&mut i, "--http-max-headers")?;
+                let s = options.value()?;
                 http_head.lines = s
                     .parse()
                     .ok()
@@ -768,32 +767,35 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     .ok_or_else(|| format!("invalid --http-max-headers '{s}' (1 to 10000)"))?;
             }
             "--mcp-proxy" => mcp_proxy.enabled = true,
-            "--mcp-proxy-allow" => mcp_proxy
-                .allow
-                .push(next_val(&mut i, "--mcp-proxy-allow")?),
-            "--mcp-proxy-allow-private" => mcp_proxy
-                .allow_private
-                .push(next_val(&mut i, "--mcp-proxy-allow-private")?),
-            "--server-name" => mcp_proxy
-                .server_names
-                .push(next_val(&mut i, "--server-name")?),
+            "--mcp-proxy-allow" => {
+                options.repeatable();
+                mcp_proxy.allow.push(options.value()?);
+            }
+            "--mcp-proxy-allow-private" => {
+                options.repeatable();
+                mcp_proxy.allow_private.push(options.value()?);
+            }
+            "--server-name" => {
+                options.repeatable();
+                mcp_proxy.server_names.push(options.value()?);
+            }
             "--mcp-proxy-max-mb" => {
-                let s = next_val(&mut i, "--mcp-proxy-max-mb")?;
+                let s = options.value()?;
                 mcp_proxy.max_response_mb = s
                     .parse()
                     .map_err(|_| format!("invalid --mcp-proxy-max-mb '{s}'"))?;
             }
             "--mcp-proxy-timeout" => {
-                let s = next_val(&mut i, "--mcp-proxy-timeout")?;
+                let s = options.value()?;
                 mcp_proxy.idle_timeout_s = s
                     .parse()
                     .map_err(|_| format!("invalid --mcp-proxy-timeout '{s}'"))?;
             }
             "--mcp-proxy-ca" => {
-                mcp_proxy.ca_file = Some(PathBuf::from(next_val(&mut i, "--mcp-proxy-ca")?))
+                mcp_proxy.ca_file = Some(options.path()?)
             }
             "--pdf-max-mb" => {
-                let s = next_val(&mut i, "--pdf-max-mb")?;
+                let s = options.value()?;
                 pdf.max_bytes = s
                     .parse::<u64>()
                     .ok()
@@ -802,7 +804,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     << 20;
             }
             "--pdf-max-pages" => {
-                let s = next_val(&mut i, "--pdf-max-pages")?;
+                let s = options.value()?;
                 pdf.max_pages = s
                     .parse::<u64>()
                     .ok()
@@ -810,7 +812,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     .ok_or_else(|| format!("invalid --pdf-max-pages '{s}' (1 to 1000000)"))?;
             }
             "--pdf-max-inflate-mb" => {
-                let s = next_val(&mut i, "--pdf-max-inflate-mb")?;
+                let s = options.value()?;
                 pdf.max_decoded = s
                     .parse::<u64>()
                     .ok()
@@ -821,7 +823,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     << 20;
             }
             "--pdf-max-heap-mb" => {
-                let s = next_val(&mut i, "--pdf-max-heap-mb")?;
+                let s = options.value()?;
                 pdf.max_heap = s
                     .parse::<u64>()
                     .ok()
@@ -832,7 +834,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     << 20;
             }
             "--pdf-max-docs" => {
-                let s = next_val(&mut i, "--pdf-max-docs")?;
+                let s = options.value()?;
                 pdf.max_docs = s
                     .parse::<u64>()
                     .ok()
@@ -840,7 +842,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     .ok_or_else(|| format!("invalid --pdf-max-docs '{s}' (1 to 100000)"))?;
             }
             "--pdf-max-forms" => {
-                let s = next_val(&mut i, "--pdf-max-forms")?;
+                let s = options.value()?;
                 pdf.max_forms = s
                     .parse::<u64>()
                     .ok()
@@ -848,7 +850,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     .ok_or_else(|| format!("invalid --pdf-max-forms '{s}' (1 to 100000000)"))?;
             }
             "--pdf-max-work" => {
-                let s = next_val(&mut i, "--pdf-max-work")?;
+                let s = options.value()?;
                 pdf.max_work = s
                     .parse::<u64>()
                     .ok()
@@ -858,21 +860,21 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             "--verbose" => verbose = true,
             "--debug-endpoints" => debug_endpoints = true,
             "--xray" => xray = true,
-            "--files-dir" => files_dir = Some(PathBuf::from(next_val(&mut i, "--files-dir")?)),
+            "--files-dir" => files_dir = Some(options.path()?),
             "--files-quota-gb" => {
                 files_quota_gb = Some(parse_amount(
-                    &next_val(&mut i, "--files-quota-gb")?,
+                    &options.value()?,
                     "--files-quota-gb",
                 )?)
             }
             "--files-max-mb" => {
                 files_max_mb = Some(parse_amount(
-                    &next_val(&mut i, "--files-max-mb")?,
+                    &options.value()?,
                     "--files-max-mb",
                 )?)
             }
             "--files-max-count" => {
-                let s = next_val(&mut i, "--files-max-count")?;
+                let s = options.value()?;
                 files_max_count = Some(
                     s.parse()
                         .ok()
@@ -881,7 +883,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 );
             }
             "--files-max-uploads" => {
-                let s = next_val(&mut i, "--files-max-uploads")?;
+                let s = options.value()?;
                 files_max_uploads = Some(
                     s.parse()
                         .ok()
@@ -890,7 +892,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 );
             }
             "--files-min-rate-kb" => {
-                let s = next_val(&mut i, "--files-min-rate-kb")?;
+                let s = options.value()?;
                 files_min_rate_kb = Some(
                     s.parse()
                         .ok()
@@ -900,15 +902,15 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                         })?,
                 );
             }
-            "--batch-dir" => batch_dir = Some(PathBuf::from(next_val(&mut i, "--batch-dir")?)),
+            "--batch-dir" => batch_dir = Some(options.path()?),
             "--batch-quota-gb" => {
-                batch_quota_gb = Some(parse_amount(&next_val(&mut i, "--batch-quota-gb")?, "--batch-quota-gb")?)
+                batch_quota_gb = Some(parse_amount(&options.value()?, "--batch-quota-gb")?)
             }
             "--batch-max-mb" => {
-                batch_max_mb = Some(parse_amount(&next_val(&mut i, "--batch-max-mb")?, "--batch-max-mb")?)
+                batch_max_mb = Some(parse_amount(&options.value()?, "--batch-max-mb")?)
             }
             "--batch-max-requests" => {
-                let s = next_val(&mut i, "--batch-max-requests")?;
+                let s = options.value()?;
                 batch_max_requests = Some(
                     s.parse()
                         .ok()
@@ -917,7 +919,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 );
             }
             "--batch-keep-days" => {
-                let s = next_val(&mut i, "--batch-keep-days")?;
+                let s = options.value()?;
                 batch_keep_days = Some(
                     s.parse()
                         .ok()
@@ -927,26 +929,49 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
             other => return Err(format!("unknown --serve flag '{other}'")),
         }
-        i += 1;
+        options.finish_option()?;
     }
     if let Some(msg) = retired {
         return Err(msg.into());
     }
-    let direct_front = turn.begin_with_flags(&serve_flags)?;
-    if let Some(limit) = stop_limit {
-        gaudium::engine::direct_left::set_stop_limit(limit);
+    // Finish checking the selected generation mode before the front
+    // options create directories or install process-wide settings.
+    let dfusion = df_args.finish()?;
+    if mock_speed.is_some() && !mock_engine {
+        return Err("--mock-speed needs --mock-engine".into());
     }
-
-    let q4_profile = direct_nic.is_some();
-    let stock_profile = stock_nic.is_some() || q3_nic.is_some();
-    direct.check_front(direct_front, q4_profile, stock_profile);
-    super::options::check_tap_files();
+    if dfusion.is_some() && mock_engine {
+        return Err("DFusion needs a live generation engine".into());
+    }
     if models.is_empty() {
         if let Ok(m) = env::var("GAUDIUM_MODEL") {
             if !m.is_empty() {
                 models.push(parse_model_arg(&m));
             }
         }
+    }
+    if turn.explicit_task() {
+        if models.is_empty() {
+            return Err("missing --model <checkpoint> (or GAUDIUM_MODEL env var)".into());
+        }
+        let alias_ids = per_model
+            .iter()
+            .map(|(id, _)| id)
+            .chain(direct.ids.iter().flatten());
+        for id in alias_ids {
+            if !models.iter().any(|model| model.id == *id) {
+                return Err(format!("unknown model alias '{id}'. Register it with --model {id}=<checkpoint>"));
+            }
+        }
+    }
+    let q4_profile = direct_nic.is_some();
+    let stock_profile = stock_nic.is_some() || q3_nic.is_some();
+    let legacy_front = (!turn.explicit_task())
+        .then(|| turn.begin_with_flags(&serve_flags))
+        .transpose()?;
+    if let Some(direct_front) = legacy_front {
+        direct.check_front(direct_front, q4_profile, stock_profile);
+        super::options::check_tap_files();
     }
     // With no kernel directory the image-only listener uses the host flow reference.
     let image_service = cfg!(all(target_os = "linux", target_arch = "x86_64"))
@@ -967,9 +992,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let hsts_max_age =
         gaudium::server::hsts_max_age_for(tls_cert.is_some(), port, hsts_max_age)?;
 
-    if mock_speed.is_some() && !mock_engine {
-        return Err("--mock-speed needs --mock-engine".into());
-    }
     let mock_engine = mock_engine
         .then(|| mock_speed.unwrap_or(gaudium::engine::mock::DEFAULT_TOK_S));
 
@@ -1016,11 +1038,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             .map_or(gaudium::server::file_store::DEFAULT_MIN_RATE_BYTES, |k| k << 10),
     };
 
-    if !profile.is_empty() {
-        // as for --generate: the template before the device opens (the batched lane recipes
-        // compile in the process, the others load from the recipe cache)
-        gaudium::synapse::profiler::setup_env();
-    }
     if card_queue_tool.is_some() && idle_park_given {
         return Err("--idle-park and --card-queue do not go together: with --card-queue the card is given back by --idle-yield and --idle-release".into());
     }
@@ -1038,6 +1055,29 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         (Some(tool), None) => Some(gaudium::server::CardQueueConfig::default_dir(tool)?),
         (_, dir) => dir,
     };
+    let telemetry = match (card_telemetry, card_telemetry_device) {
+        (Some(v), dev) => Some(gaudium::server::telemetry::SourceSpec::parse(&v, dev.unwrap_or(0))?),
+        (None, Some(_)) => return Err("--card-telemetry-device needs --card-telemetry".into()),
+        (None, None) => None,
+    };
+
+    let direct_front = match legacy_front {
+        Some(allowed) => allowed,
+        None => {
+            let allowed = turn.begin_with_flags(&serve_flags)?;
+            direct.check_front(allowed, q4_profile, stock_profile);
+            super::options::check_tap_files();
+            allowed
+        }
+    };
+    if let Some(limit) = stop_limit {
+        gaudium::engine::direct_left::set_stop_limit(limit);
+    }
+    if !profile.is_empty() {
+        // as for --generate: the template before the device opens (the batched lane recipes
+        // compile in the process, the others load from the recipe cache)
+        gaudium::synapse::profiler::setup_env();
+    }
     let card_queue = card_queue_tool.map(|tool| gaudium::server::CardQueueConfig {
         dir: card_queue_dir.clone().unwrap_or_default(),
         owner: card_owner
@@ -1059,10 +1099,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         recheck_s: 15,
         tool,
     });
-    let dfusion = df_args.finish()?;
-    if dfusion.is_some() && mock_engine.is_some() {
-        return Err("DFusion needs a live generation engine".into());
-    }
     let mut cfg = ServerConfig {
         dfusion,
         host,
@@ -1165,12 +1201,8 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             (nc_h6.is_some(), nc_nic.is_some()),
         ])?;
     }
-    match (card_telemetry, card_telemetry_device) {
-        (Some(v), dev) => gaudium::server::telemetry::configure(
-            gaudium::server::telemetry::SourceSpec::parse(&v, dev.unwrap_or(0))?,
-        ),
-        (None, Some(_)) => return Err("--card-telemetry-device needs --card-telemetry".into()),
-        (None, None) => {}
+    if let Some(telemetry) = telemetry {
+        gaudium::server::telemetry::configure(telemetry);
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if image_service {

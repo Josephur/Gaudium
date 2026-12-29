@@ -145,15 +145,8 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
     let mut retired: Option<&'static str> = None;
     let mut scored_rows = 0u64;
 
-    let mut i = 0usize;
-    while i < args.len() {
-        let flag = args[i].as_str();
-        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
-            *idx += 1;
-            args.get(*idx)
-                .cloned()
-                .ok_or_else(|| format!("missing value for {name}"))
-        };
+    let mut options = super::arguments::Arguments::new(args, turn.explicit_task());
+    while let Some((flag, i)) = options.next() {
         if turn.reads(args, i) {
             return Ok(());
         }
@@ -161,15 +154,14 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             if flag == "--dfusion-file" {
                 generation_flags.push(flag);
             }
-            df_args.set(flag, next_val(&mut i, flag)?)?;
-            i += 1;
+            df_args.set(flag, options.value()?)?;
             continue;
         }
-        if direct.parse(flag, false, || next_val(&mut i, flag))? {
+        if direct.parse(flag, false, || options.path().map(|p| p.display().to_string()))? {
             if flag != "--h6" {
                 generation_flags.push(flag);
             }
-            i += 1;
+            options.finish_option()?;
             continue;
         }
         generation_flags.push(flag);
@@ -181,16 +173,17 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                     "--q3-direct-nic" => &mut q3_nic,
                     _ => &mut stock_nic,
                 };
-                let path = PathBuf::from(next_val(&mut i, flag)?);
+                let path = options.path()?;
                 if !path.is_absolute() || slot.replace(path).is_some() {
                     return Err(format!("{flag} requires one path and the NIC directory must be absolute"));
                 }
             }
             "--q4-step-prefill" => {
+                options.repeatable();
                 retired.get_or_insert(super::direct::RETIRED_STEP);
             }
             "--q4-save-prefill" | "--q4-resume-prefill" => {
-                let path = next_val(&mut i, flag)?;
+                let path = options.value()?;
                 let slot = if flag == "--q4-save-prefill" {
                     &mut save_prefill
                 } else {
@@ -206,18 +199,18 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                 } else {
                     &mut direct_plan
                 };
-                if slot.replace(next_val(&mut i, flag)?).is_some() {
+                if slot.replace(options.value()?).is_some() {
                     return Err(format!("duplicate {flag}"));
                 }
             }
             "--q4-direct-nic" => {
-                let path = PathBuf::from(next_val(&mut i, flag)?);
+                let path = options.path()?;
                 if !path.is_absolute() || direct_nic.replace(path).is_some() {
                     return Err("--q4-direct-nic requires one absolute deployment directory".into());
                 }
             }
             "--q4-save-readout" => {
-                let path = next_val(&mut i, flag)?;
+                let path = options.value()?;
                 if path.is_empty() || save_readout.replace(PathBuf::from(path)).is_some() {
                     return Err("--q4-save-readout requires one new file".into());
                 }
@@ -226,29 +219,45 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                 if mg_dflash2.is_some() {
                     return Err("duplicate --mg-dflash2".into());
                 }
-                mg_dflash2 = Some(PathBuf::from(next_val(&mut i, "--mg-dflash2")?));
+                mg_dflash2 = Some(options.path()?);
             }
             "--g4-direct-check" => g4_check = true,
             "--cards" => {
-                nc_cards = Some(next_val(&mut i, "--cards")?);
+                nc_cards = Some(options.value()?);
             }
             "--nemochonk-transport" => {
                 nc_transport.kind = gaudium::engine::nemochonk::cards::transport::TransportKind::parse(
-                    &next_val(&mut i, "--nemochonk-transport")?,
+                    &options.value()?,
                 )?;
             }
             "--nemochonk-net-fw" => nc_transport.allow_network_firmware = true,
             "--nemochonk-verify-transport" => nc_transport.verify_integrity = true,
             "--build-cache" => {
+                options.repeatable();
                 retired.get_or_insert(super::direct::RETIRED_BUILD_CACHE);
             }
-            "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
-            "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
-            "--prompt" => prompt = Some(Text::Given(next_val(&mut i, "--prompt")?)),
-            "--prompt-ids" => prompt_ids_raw = Some(Text::Given(next_val(&mut i, "--prompt-ids")?)),
-            "--prompt-file" => prompt = Some(Text::File("--prompt-file", next_val(&mut i, "--prompt-file")?)),
+            "--model" => model_dir = Some(options.path()?),
+            "--kernels" => kernels_dir = Some(options.path()?),
+            "--prompt" | "--prompt-file" => {
+                if turn.explicit_task() && prompt.is_some() {
+                    return Err("give one of --prompt and --prompt-file, once".into());
+                }
+                prompt = Some(if flag == "--prompt" {
+                    Text::Given(options.text()?)
+                } else {
+                    Text::File("--prompt-file", options.value()?)
+                });
+            }
+            "--prompt-ids" => {
+                let ids = options.value()?;
+                if turn.explicit_task() && matches!(prompt_ids_raw, Some(Text::File(..))) {
+                    return Err("--prompt-ids cannot follow --prompt-ids-file. Put --prompt-ids first to keep both requests".into());
+                }
+                prompt_ids_raw = Some(Text::Given(ids));
+            }
             "--prompt-ids-file" => {
-                let text = Text::File("--prompt-ids-file", next_val(&mut i, "--prompt-ids-file")?);
+                options.repeatable();
+                let text = Text::File("--prompt-ids-file", options.value()?);
                 if prompt_ids_raw.is_some() {
                     extra_prompt_ids_raw.push(text);
                     image_req = CliRequest::Ids(extra_prompt_ids_raw.len() - 1);
@@ -257,89 +266,97 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                 }
             }
             "--also-prompt-file" => {
-                extra_prompt_texts.push(Text::File("--also-prompt-file", next_val(&mut i, "--also-prompt-file")?));
+                options.repeatable();
+                extra_prompt_texts.push(Text::File("--also-prompt-file", options.value()?));
                 image_req = CliRequest::Text(extra_prompt_texts.len() - 1);
             }
             "--also-prompt-ids-file" => {
-                extra_prompt_ids_raw.push(Text::File("--also-prompt-ids-file", next_val(&mut i, "--also-prompt-ids-file")?));
+                options.repeatable();
+                extra_prompt_ids_raw.push(Text::File("--also-prompt-ids-file", options.value()?));
                 image_req = CliRequest::Ids(extra_prompt_ids_raw.len() - 1);
             }
             "--chat" => chat = true,
             "--no-think" => no_think = true,
-            "--system" => system_prompt = Some(next_val(&mut i, "--system")?),
+            "--system" => system_prompt = Some(options.text()?),
             "--max-new" => {
-                params.max_new = next_val(&mut i, "--max-new")?
+                params.max_new = options.value()?
                     .parse()
                     .map_err(|_| "invalid --max-new".to_string())?;
             }
             "--max-ctx" => {
-                max_ctx = next_val(&mut i, "--max-ctx")?
+                max_ctx = options.value()?
                     .parse()
                     .map_err(|_| "invalid --max-ctx".to_string())?;
             }
             "--temperature" => {
-                params.temperature = next_val(&mut i, "--temperature")?
+                params.temperature = options.value()?
                     .parse()
                     .map_err(|_| "invalid --temperature".to_string())?;
             }
             "--top-p" => {
-                params.top_p = next_val(&mut i, "--top-p")?
+                params.top_p = options.value()?
                     .parse()
                     .map_err(|_| "invalid --top-p".to_string())?;
             }
             "--top-k" => {
-                params.top_k = next_val(&mut i, "--top-k")?
+                params.top_k = options.value()?
                     .parse()
                     .map_err(|_| "invalid --top-k".to_string())?;
             }
             "--min-p" => {
-                params.min_p = next_val(&mut i, "--min-p")?
+                params.min_p = options.value()?
                     .parse()
                     .map_err(|_| "invalid --min-p".to_string())?;
             }
             "--seed" => {
-                params.seed = next_val(&mut i, "--seed")?
+                params.seed = options.value()?
                     .parse()
                     .map_err(|_| "invalid --seed".to_string())?;
             }
             "--sampling" => {
-                // (its form is checked here, before anything is read or loaded; the settings
-                // themselves are made once every option that they start from is read)
-                let raw = next_val(&mut i, "--sampling")?;
+                options.repeatable();
+                // Validate the syntax before setup. Apply the settings to the final defaults.
+                let raw = options.value()?;
                 parse_sampling(&raw, &params)?;
                 samplings.push(raw);
             }
             "--coupled" => {
-                params.coupled = parse_switch(&next_val(&mut i, "--coupled")?, "--coupled")?
+                params.coupled = parse_switch(&options.value()?, "--coupled")?
             }
             "--draft-trunc" => {
                 params.draft_trunc =
-                    parse_switch(&next_val(&mut i, "--draft-trunc")?, "--draft-trunc")?
+                    parse_switch(&options.value()?, "--draft-trunc")?
             }
             "--sample-check" => params.sample_check = true,
             "--compare-k0" => compare_k0 = true,
             "--sweep-draft-k" => sweep_draft_k = true,
             "--build-cache-chunks" => {
-                if args.get(i + 1).is_some_and(|v| !matches!(v.as_str(), "--help" | "-h")) {
-                    i += 1;
-                }
+                options.repeatable();
+                let _ = options.optional_text();
                 retired.get_or_insert(super::direct::RETIRED_BUILD_CACHE_CHUNKS);
             }
             "--profile-steps" => {
+                options.repeatable();
                 profile_windows.push(gaudium::synapse::profiler::ProfileWindow::parse(
-                    &next_val(&mut i, "--profile-steps")?,
+                    &options.value()?,
                 )?)
             }
             "--prefill-warm" => {
-                prefill_warm = next_val(&mut i, "--prefill-warm")?
+                prefill_warm = options.value()?
                     .parse()
                     .map_err(|_| "invalid --prefill-warm".to_string())?;
             }
             "--no-eos" => params.stop_on_eos = false,
-            "--image" => image_args.push((image_req, false, next_val(&mut i, "--image")?)),
-            "--image-raw" => image_args.push((image_req, true, next_val(&mut i, "--image-raw")?)),
+            "--image" => {
+                options.repeatable();
+                image_args.push((image_req, false, options.value()?));
+            }
+            "--image-raw" => {
+                options.repeatable();
+                image_args.push((image_req, true, options.value()?));
+            }
             "--vision-max-patches" => {
-                vision_max_patches = next_val(&mut i, "--vision-max-patches")?
+                vision_max_patches = options.value()?
                     .parse()
                     .map_err(|_| "invalid --vision-max-patches".to_string())?;
             }
@@ -347,41 +364,44 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             "--vision-gelu-bf16" => vision_gelu_bf16 = true,
             "--vision-host" => vision_host = true,
             "--vision-host-mb" => {
-                vision_host_mb = next_val(&mut i, "--vision-host-mb")?
+                vision_host_mb = options.value()?
                     .parse()
                     .map_err(|_| "invalid --vision-host-mb".to_string())?;
             }
-            "--dump-vision-emb" => dump_vision_emb = Some(next_val(&mut i, "--dump-vision-emb")?),
-            "--audio" => audio_args.push(next_val(&mut i, "--audio")?),
+            "--dump-vision-emb" => dump_vision_emb = Some(options.value()?),
+            "--audio" => {
+                options.repeatable();
+                audio_args.push(options.value()?);
+            }
             "--audio-max-tokens" => {
                 audio_max_tokens = Some(
-                    next_val(&mut i, "--audio-max-tokens")?
+                    options.value()?
                         .parse::<u64>()
                         .ok()
                         .filter(|&n| n <= gaudium::engine::gemma4::audio::MAX_REQUEST_TOKENS)
                         .ok_or("invalid --audio-max-tokens (0 to 16777216)")?,
                 );
             }
-            "--dump-audio-emb" => dump_audio_emb = Some(next_val(&mut i, "--dump-audio-emb")?),
+            "--dump-audio-emb" => dump_audio_emb = Some(options.value()?),
             "--repeat" => {
-                repeat = next_val(&mut i, "--repeat")?
+                repeat = options.value()?
                     .parse()
                     .map_err(|_| "invalid --repeat".to_string())?;
             }
-            "--after-ids-file" => after_ids_file = Some(next_val(&mut i, "--after-ids-file")?),
-            "--after-prompt-file" => after_prompt = Some(Text::File("--after-prompt-file", next_val(&mut i, "--after-prompt-file")?)),
-            "--spec" => spec_method = Some(next_val(&mut i, "--spec")?),
-            "--layer-skip" => layer_skip_sched = Some(next_val(&mut i, "--layer-skip")?),
+            "--after-ids-file" => after_ids_file = Some(options.value()?),
+            "--after-prompt-file" => after_prompt = Some(Text::File("--after-prompt-file", options.value()?)),
+            "--spec" => spec_method = Some(options.value()?),
+            "--layer-skip" => layer_skip_sched = Some(options.value()?),
             "--k0-first" => compare_k0 = true,
-            "--tree" => tree_spec = Some(next_val(&mut i, "--tree")?),
+            "--tree" => tree_spec = Some(options.value()?),
             "--draft-fp8" => {
                 draft_fp8 = Some(parse_switch(
-                    &next_val(&mut i, "--draft-fp8")?,
+                    &options.value()?,
                     "--draft-fp8",
                 )?)
             }
             "--draft-head" => {
-                let s = next_val(&mut i, "--draft-head")?;
+                let s = options.value()?;
                 draft_head_fp8 = Some(match s.trim().to_ascii_lowercase().as_str() {
                     "bf16" | "0" | "false" | "off" => false,
                     "fp8" | "1" | "true" | "on" => true,
@@ -393,28 +413,28 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                 });
             }
             "--draft-fp8-act" => {
-                draft_fp8_act = Some(PathBuf::from(next_val(&mut i, "--draft-fp8-act")?))
+                draft_fp8_act = Some(options.path()?)
             }
             "--draft-fp8-calibrate" => {
                 draft_fp8_calibrate =
-                    Some(PathBuf::from(next_val(&mut i, "--draft-fp8-calibrate")?))
+                    Some(options.path()?)
             }
             "--width-sweep" => width_sweep = true,
             "--gdn-fast-rows" => {
                 gdn_fast_rows = Some(parse_switch(
-                    &next_val(&mut i, "--gdn-fast-rows")?,
+                    &options.value()?,
                     "--gdn-fast-rows",
                 )?)
             }
             "--mtp-gate" => mtp_gate = true,
             "--draft-ring" => {
                 draft_ring = Some(parse_switch(
-                    &next_val(&mut i, "--draft-ring")?,
+                    &options.value()?,
                     "--draft-ring",
                 )?)
             }
             "--draft-lookup" => {
-                let n: u64 = next_val(&mut i, "--draft-lookup")?
+                let n: u64 = options.value()?
                     .parse()
                     .map_err(|_| "invalid --draft-lookup".to_string())?;
                 if n > 30 {
@@ -423,7 +443,7 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                 draft_lookup = Some(n);
             }
             "--draft-lookup-match" => {
-                let n: u64 = next_val(&mut i, "--draft-lookup-match")?
+                let n: u64 = options.value()?
                     .parse()
                     .map_err(|_| "invalid --draft-lookup-match".to_string())?;
                 if !(2..=16).contains(&n) {
@@ -434,7 +454,7 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             "--draft-lookup-branch" => {
                 use gaudium::verified::LookupMode as M;
                 draft_lookup_branch = Some(
-                    match next_val(&mut i, "--draft-lookup-branch")?.as_str() {
+                    match options.value()?.as_str() {
                         "off" => M::LookTail,
                         "cut" => M::LookCut,
                         "root" => M::LookRoot,
@@ -443,7 +463,7 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                 );
             }
             "--draft-lookup-branch-min" => {
-                let n: u64 = next_val(&mut i, "--draft-lookup-branch-min")?
+                let n: u64 = options.value()?
                     .parse()
                     .map_err(|_| "invalid --draft-lookup-branch-min".to_string())?;
                 if !(1..=16).contains(&n) {
@@ -452,7 +472,7 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                 draft_lookup_branch_min = Some(n);
             }
             "--draft-lookup-branch-low" => {
-                let n: u64 = next_val(&mut i, "--draft-lookup-branch-low")?
+                let n: u64 = options.value()?
                     .parse()
                     .map_err(|_| "invalid --draft-lookup-branch-low".to_string())?;
                 if !(1..=16).contains(&n) {
@@ -461,7 +481,7 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                 draft_lookup_branch_low = Some(n);
             }
             "--draft-lookup-branch-rows" => {
-                let n: u64 = next_val(&mut i, "--draft-lookup-branch-rows")?
+                let n: u64 = options.value()?
                     .parse()
                     .map_err(|_| "invalid --draft-lookup-branch-rows".to_string())?;
                 if n > 31 {
@@ -471,13 +491,13 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             }
             "--draft-gate-fresh" => {
                 draft_gate_fresh = Some(parse_switch(
-                    &next_val(&mut i, "--draft-gate-fresh")?,
+                    &options.value()?,
                     "--draft-gate-fresh",
                 )?)
             }
             "--draft-lookup-check" => draft_lookup_check = true,
             "--draft-block" => {
-                let n: u64 = next_val(&mut i, "--draft-block")?
+                let n: u64 = options.value()?
                     .parse()
                     .map_err(|_| "invalid --draft-block".to_string())?;
                 if !(2..=32).contains(&n) {
@@ -486,7 +506,7 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                 draft_block = Some(n);
             }
             "--draft-gate" => {
-                let p: f32 = next_val(&mut i, "--draft-gate")?
+                let p: f32 = options.value()?
                     .parse()
                     .map_err(|_| "invalid --draft-gate".to_string())?;
                 if !(p > 0.0 && p < 1.0) {
@@ -496,12 +516,12 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             }
             "--draft-gate-width" => {
                 draft_gate_width = Some(parse_switch(
-                    &next_val(&mut i, "--draft-gate-width")?,
+                    &options.value()?,
                     "--draft-gate-width",
                 )?)
             }
             "--draft-gate-cut" => {
-                let p: f32 = next_val(&mut i, "--draft-gate-cut")?
+                let p: f32 = options.value()?
                     .parse()
                     .map_err(|_| "invalid --draft-gate-cut".to_string())?;
                 if !(p > 0.0 && p < 1.0) {
@@ -511,12 +531,12 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             }
             "--draft-share-scratch" => {
                 draft_share_scratch = Some(parse_switch(
-                    &next_val(&mut i, "--draft-share-scratch")?,
+                    &options.value()?,
                     "--draft-share-scratch",
                 )?)
             }
             "--draft-full-rows" => {
-                let n: u64 = next_val(&mut i, "--draft-full-rows")?
+                let n: u64 = options.value()?
                     .parse()
                     .map_err(|_| "invalid --draft-full-rows".to_string())?;
                 if n == 0 || n > 32 {
@@ -525,7 +545,7 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                 draft_full_rows = Some(n);
             }
             "--draft-gate-min" => {
-                let n: u64 = next_val(&mut i, "--draft-gate-min")?
+                let n: u64 = options.value()?
                     .parse()
                     .map_err(|_| "invalid --draft-gate-min".to_string())?;
                 if n > 31 {
@@ -535,19 +555,19 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             }
             "--k0-pipeline" => {
                 k0_pipeline = Some(parse_switch(
-                    &next_val(&mut i, "--k0-pipeline")?,
+                    &options.value()?,
                     "--k0-pipeline",
                 )?)
             }
             "--k0-hold" => {
                 k0_hold = Some(
-                    next_val(&mut i, "--k0-hold")?
+                    options.value()?
                         .parse()
                         .map_err(|_| "invalid --k0-hold (a number of tokens)".to_string())?,
                 )
             }
             "--gdn-verify" => {
-                let v = next_val(&mut i, "--gdn-verify")?;
+                let v = options.value()?;
                 gdn_verify = Some(
                     gaudium::engine::step_opts::GdnVerify::parse(&v)
                         .ok_or_else(|| format!("--gdn-verify '{v}': checkpoint, replay or mme"))?,
@@ -555,66 +575,68 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             }
             "--draft-vocab" => {
                 draft_vocab_set = true;
-                draft_vocab = next_val(&mut i, "--draft-vocab")?
+                draft_vocab = options.value()?
                     .parse()
                     .map_err(|_| "invalid --draft-vocab".to_string())?
             }
             "--draft-model" => {
-                draft_model = Some(PathBuf::from(next_val(&mut i, "--draft-model")?))
+                draft_model = Some(options.path()?)
             }
             "--draft-k" => {
-                draft_k = next_val(&mut i, "--draft-k")?
+                draft_k = options.value()?
                     .split(',')
                     .map(|s| s.trim().parse::<u64>())
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| "invalid --draft-k".to_string())?;
             }
             "--oracle-file" => {
-                oracle_streams.push((Text::File("--oracle-file", next_val(&mut i, "--oracle-file")?), oracle_corrupt.clone()));
+                options.repeatable();
+                oracle_streams.push((Text::File("--oracle-file", options.value()?), oracle_corrupt.clone()));
             }
             "--oracle-corrupt" => {
-                oracle_corrupt = next_val(&mut i, "--oracle-corrupt")?
+                options.repeatable();
+                oracle_corrupt = options.value()?
                     .split(',')
                     .map(|s| s.trim().parse::<usize>())
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| "invalid --oracle-corrupt".to_string())?;
             }
-            "--cache-dir" => cache_dir = Some(PathBuf::from(next_val(&mut i, "--cache-dir")?)),
+            "--cache-dir" => cache_dir = Some(options.path()?),
             "--no-cache" => no_cache = true,
             "--precision" => {
-                let s = next_val(&mut i, "--precision")?;
+                let s = options.value()?;
                 precision = WeightPrecision::parse(&s).ok_or_else(|| {
                     format!("invalid --precision '{s}' (auto, bf16, fp8, fp8-all, hybrid-moe-fp8, lbf16)")
                 })?;
             }
-            "--ple-tier" => ple_tier = Some(next_val(&mut i, "--ple-tier")?.parse()?),
+            "--ple-tier" => ple_tier = Some(options.value()?.parse()?),
             "--lm-head" => {
-                let s = next_val(&mut i, "--lm-head")?;
+                let s = options.value()?;
                 lm_head = gaudium::engine::lm_head::LmHeadPrecision::parse(&s)
                     .ok_or_else(|| format!("invalid --lm-head '{s}' (bf16, fp8, fp8-amax)"))?;
             }
-            "--fp8-act" => fp8_act = Some(PathBuf::from(next_val(&mut i, "--fp8-act")?)),
-            "--fp8-cache" => fp8_cache = Some(PathBuf::from(next_val(&mut i, "--fp8-cache")?)),
+            "--fp8-act" => fp8_act = Some(options.path()?),
+            "--fp8-cache" => fp8_cache = Some(options.path()?),
             "--kv-cache" => {
-                let s = next_val(&mut i, "--kv-cache")?;
+                let s = options.value()?;
                 (kv_dtype, kv_fp8_values) = gaudium::core::kv_cache::parse_kv_cache(&s)
                     .ok_or_else(|| format!("invalid --kv-cache '{s}' (bf16, bf16-fp8, fp8, k8v4)"))?;
                 kv_cache_asked = true;
             }
             "--indexer-cache" => {
-                let s = next_val(&mut i, "--indexer-cache")?;
+                let s = options.value()?;
                 indexer_kv_dtype = Some(match s.as_str() {
                     "fp8" => gaudium::verified::KvDtype::KvFp8,
                     "bf16" => gaudium::verified::KvDtype::KvBf16,
                     _ => return Err(format!("invalid --indexer-cache '{s}' (fp8, bf16)")),
                 });
             }
-            "--kv-scales" => kv_scales = Some(PathBuf::from(next_val(&mut i, "--kv-scales")?)),
+            "--kv-scales" => kv_scales = Some(options.path()?),
             "--rope-scaling" => {
-                rope_scaling = gaudium::engine::rope::RopeScaling::parse(&next_val(&mut i, "--rope-scaling")?)?;
+                rope_scaling = gaudium::engine::rope::RopeScaling::parse(&options.value()?)?;
             }
             "--moe-form" => {
-                moe_form = match next_val(&mut i, "--moe-form")?.as_str() {
+                moe_form = match options.value()?.as_str() {
                     "auto" => gaudium::verified::IkMoeForm::IkMoeAuto,
                     "dense" => gaudium::verified::IkMoeForm::IkMoeDense,
                     "routed" => gaudium::verified::IkMoeForm::IkMoeRouted,
@@ -624,21 +646,21 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                 };
             }
             "--moe-cache-mb" => {
-                let s = next_val(&mut i, "--moe-cache-mb")?;
+                let s = options.value()?;
                 moe_cache_mb = s
                     .parse()
                     .map_err(|_| format!("invalid --moe-cache-mb '{s}' (MiB, 0 = off)"))?;
             }
             "--moe-cache-host-mb" => {
-                let s = next_val(&mut i, "--moe-cache-host-mb")?;
+                let s = options.value()?;
                 moe_cache_host_mb = s
                     .parse()
                     .map_err(|_| format!("invalid --moe-cache-host-mb '{s}' (MiB, 0 = no cap)"))?;
             }
-            "--moe-cache-tier" => moe_cache_tier = next_val(&mut i, "--moe-cache-tier")?.parse()?,
-            "--request-reset" => request_reset = Some(next_val(&mut i, "--request-reset")?),
+            "--moe-cache-tier" => moe_cache_tier = options.value()?.parse()?,
+            "--request-reset" => request_reset = Some(options.value()?),
             "--prefix-cache" => {
-                let s = next_val(&mut i, "--prefix-cache")?;
+                let s = options.value()?;
                 prefix_slots = s
                     .parse()
                     .ok()
@@ -648,14 +670,14 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                     })?;
             }
             "--prefill" => {
-                let s = next_val(&mut i, "--prefill")?;
+                let s = options.value()?;
                 gaudium::engine::qwen3::prefill::PrefillOpts::parse(&s)
                     .map_err(|e| format!("--prefill: {e}"))?;
                 prefill_opts = Some(s);
             }
             "--embeddings" => embed_mode = true,
             "--embed-batch" => {
-                let s = next_val(&mut i, "--embed-batch")?;
+                let s = options.value()?;
                 let raw = s
                     .parse::<u64>()
                     .ok()
@@ -664,7 +686,7 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                 embed_batch = gaudium::engine::embed::normalize_embed_batch(raw)?;
             }
             "--pooling" => {
-                let s = next_val(&mut i, "--pooling")?;
+                let s = options.value()?;
                 embed_pooling = Some(
                     gaudium::model_spec::PoolingType::parse(&s).ok_or_else(|| {
                         format!("invalid --pooling '{s}' (last, mean, cls)")
@@ -673,32 +695,89 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             }
             "--dump-tokens" => dump_tokens = true,
             "--dump-logprobs" => {
-                let v = next_val(&mut i, "--dump-logprobs")?;
+                let v = options.value()?;
                 let top = v.parse().ok().filter(|&n| gaudium::logprobs::top_ok(n));
                 dump_logprobs = Some(top.ok_or_else(|| format!("--dump-logprobs {v}: 0 to {}", gaudium::logprobs::max_top()))?);
             }
-            "--force-tokens-file" => force_files.push(next_val(&mut i, "--force-tokens-file")?),
+            "--force-tokens-file" => {
+                options.repeatable();
+                force_files.push(options.value()?);
+            }
             "--score-rows" => {
-                let v = next_val(&mut i, "--score-rows")?;
-                if score_path.replace(PathBuf::from(v)).is_some() {
+                let v = options.path()?;
+                if score_path.replace(v).is_some() {
                     return Err("give --score-rows once".into());
                 }
             }
             "--verbose" | "-v" => verbose = true,
             other => return Err(format!("unknown argument '{other}'")),
         }
-        i += 1;
+        options.finish_option()?;
     }
     if let Some(msg) = retired {
         return Err(msg.into());
     }
-    // DFusion's options are checked with the others, before anything starts. What a suite hands
-    // on is a part of a line, and may leave the file to the options of its own rows.
-    if turn.part() {
-        let _ = df_args.set("--dfusion-file", "handed-on".into());
+    // A suite's row can supply additional DFusion options. Validate the whole line
+    // when that row runs.
+    let df_options = if turn.part() {
+        df_args.check_part()?;
+        None
+    } else {
+        df_args.finish()?
+    };
+    if turn.explicit_task() {
+        if model_dir.is_none() {
+            return Err("missing --model <checkpoint> (or GAUDIUM_MODEL env var)".into());
+        }
+        if kernels_dir.is_none() {
+            return Err("missing --kernels <dir> (or GAUDIUM_KERNELS env var)".into());
+        }
+        if prompt.is_some() && prompt_ids_raw.is_some() {
+            return Err("choose a text prompt or prompt token IDs".into());
+        }
     }
-    let df_options = df_args.finish()?;
-    let direct_front = turn.begin_with_flags(&generation_flags)?;
+    let legacy_front = (!turn.explicit_task())
+        .then(|| turn.begin_with_flags(&generation_flags))
+        .transpose()?;
+    if score_path.is_some() && force_files.is_empty() {
+        return Err("--score-rows needs --force-tokens-file".into());
+    }
+    if after_ids_file.is_some() && after_prompt.is_some() {
+        return Err("give --after-ids-file or --after-prompt-file, not both".into());
+    }
+    let direct_front = legacy_front.unwrap_or_else(|| turn.allows_direct_front(&generation_flags));
+    if let Some(explicit) = direct.explicit_engine()? {
+        if explicit != DirectEngine::Qwen4 && (save_prefill.is_some() || resume_prefill.is_some()) {
+            return Err("prefill snapshots require Qwen4 Direct".into());
+        }
+        if explicit != DirectEngine::Qwen4 && direct_nic.is_some() {
+            return Err("--q4-direct-nic requires --q4-direct".into());
+        }
+        if explicit != DirectEngine::Qwen4 && (direct_g2r1.is_some() || direct_plan.is_some()) {
+            return Err("--q4-direct-g2r1 and --q4-direct-plan require --q4-direct".into());
+        }
+        if mg_dflash2.is_some() && explicit != DirectEngine::MuseGlimmer {
+            return Err("--mg-dflash2 requires --mg-direct".into());
+        }
+        if g4_check && explicit != DirectEngine::Gemma4 {
+            return Err("--g4-direct-check requires --g4-direct".into());
+        }
+        if !direct_front || !args.first().is_some_and(|a| a == "--generate") {
+            return Err("Direct requires --generate first without global runtime options except supported Direct controls".into());
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if df_options.is_none() && (direct_g2r1.is_some() || direct_plan.is_some()) {
+        let _ = gaudium::engine::qwen4::direct::Options::choose(
+            direct_g2r1.as_deref(),
+            direct_plan.as_deref(),
+            save_readout.is_some() || save_prefill.is_some() || resume_prefill.is_some()
+                || !profile_windows.is_empty() || direct_nic.is_some(),
+        )?;
+    }
+    if legacy_front.is_none() {
+        turn.begin_with_flags(&generation_flags)?;
+    }
 
     let q4_profile = direct_nic.is_some();
     let stock_profile = stock_nic.is_some() || q3_nic.is_some();
@@ -714,9 +793,6 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         .map(|(text, corrupt)| Ok((text.read()?, corrupt)))
         .collect::<Result<Vec<_>, String>>()?;
     let mut force_list = force_files.iter().map(|v| Forced::parse(v)).collect::<Result<Vec<_>, _>>()?;
-    if score_path.is_some() && force_list.is_empty() {
-        return Err("--score-rows needs --force-tokens-file".into());
-    }
     if let [Forced::Ids(ids)] = &force_list[..] {
         params.force_tokens = Some(ids.clone());
         force_list.clear();
@@ -910,9 +986,6 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
     // Image input: prepare on the host first, so the tower is planned for these image sizes.
     // `request_images[r]`: the images of request r (request 0, the further token-ID requests in
     // order, then the further text requests in order: the order of `all_prompts` below).
-    if after_ids_file.is_some() && after_prompt.is_some() {
-        return Err("give --after-ids-file or --after-prompt-file, not both".into());
-    }
     let n_ids = extra_prompt_ids_raw.len();
     let n_requests = 1 + n_ids + extra_prompt_texts.len();
     let mut request_images: Vec<Option<gaudium::vision::cli::CliImages>> = Vec::new();

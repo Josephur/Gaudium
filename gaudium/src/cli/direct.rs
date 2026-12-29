@@ -95,6 +95,24 @@ impl DirectArgs {
         self.common.is_some() || self.has_override() || self.ids.iter().any(|ids| !ids.is_empty())
     }
 
+    /// If the caller passed an explicit family selector, return its engine (or an error when
+    /// conflicting Direct selectors were combined).
+    pub fn explicit_engine(&self) -> Result<Option<DirectEngine>, String> {
+        let mut explicit = FAMILIES
+            .into_iter()
+            .zip(&self.h6)
+            .filter_map(|(target, h6)| h6.as_ref().map(|_| target.engine));
+        let Some(first) = explicit.next() else {
+            return Ok(None);
+        };
+        if explicit.next().is_some() || self.common.is_some() {
+            return Err(
+                "select only one Direct backend and H6 file for this checkpoint".into(),
+            );
+        }
+        Ok(Some(first))
+    }
+
     fn default_h6(&self) -> Option<PathBuf> {
         self.common.clone().or_else(|| {
             std::env::var_os("GAUDIUM_H6")

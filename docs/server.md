@@ -3,7 +3,7 @@
 `gaudium --serve` serves the models it is given over HTTP (and HTTPS, see `mcp-proxy-https.md`): three
 generation APIs (chat completions, Messages, Responses), plain completions, tokenizer routes, the Files
 API, the live event stream the Web UI draws from, and the Web UI itself (`ui.md`). Every flag is in
-`gaudium --help` (copied in `reference.md`). This page describes what goes over the wire; the code is in
+`gaudium --help-all` (copied in `reference.md`). This page describes what goes over the wire; the code is in
 `gaudium/src/server/`.
 
 For the experimental [Direct-SCAL server](g2cfirm.md#serving-qwen4-text),

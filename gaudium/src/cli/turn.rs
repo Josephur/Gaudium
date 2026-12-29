@@ -7,15 +7,43 @@
 //! stays a prompt. A parser only reads the line. What a value names is opened, created or set
 //! up after [`Turn::begin`], which a line that asks for help never reaches.
 
-use super::usage::print_usage;
+use super::{options::DirectFront, usage};
+
+#[derive(Clone, Copy)]
+pub(super) enum Task {
+    Run,
+    Serve,
+    Embed,
+    Inspect,
+}
+
+impl Task {
+    pub(super) fn parse(word: &str) -> Option<Self> {
+        Some(match word {
+            "run" => Self::Run,
+            "serve" => Self::Serve,
+            "embed" => Self::Embed,
+            "inspect" => Self::Inspect,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn selector(self) -> &'static str {
+        match self {
+            Self::Run => "--generate",
+            Self::Serve => "--serve",
+            Self::Embed => "--embed",
+            Self::Inspect => "--inspect-model",
+        }
+    }
+}
 
 fn is_help(word: &str) -> bool {
     matches!(word, "--help" | "-h")
 }
 
-/// What takes effect once a command is known: the global options, told the command's name
-/// and the options its parser read.
-type Setup<'a> = Box<dyn FnOnce(Option<&str>, &[&str]) -> bool + 'a>;
+/// What takes effect once a command is known: the global options, told the command's name.
+type Setup<'a> = Box<dyn FnOnce(Option<&str>, &[&str], bool) + 'a>;
 
 /// Result of parsing options handed on to another command (such as `--vision-suite ... -- ...`).
 pub(super) enum Forwarded {
@@ -25,6 +53,7 @@ pub(super) enum Forwarded {
 
 /// The reading of a line by one command's parser after another.
 pub(super) struct Turn<'a> {
+    task: Option<Task>,
     names: &'static [&'static str],
     named: Option<&'static str>,
     help: bool,
@@ -32,16 +61,22 @@ pub(super) struct Turn<'a> {
     asked: bool,
     /// The parser of this turn read the line to its end, and its name nowhere.
     ended: bool,
-    /// The parser reads what another command hands on: a part of a line, without its name.
+    /// The parser reads forwarded options that a complete command can supplement.
     part: bool,
     /// Option flags read by the parser during a [`Turn::forwarded_flags`] pass.
     forwarded_flags: Vec<String>,
+    front: DirectFront,
     setup: Option<Setup<'a>>,
 }
 
 impl<'a> Turn<'a> {
-    pub(super) fn new(setup: impl FnOnce(Option<&str>, &[&str]) -> bool + 'a) -> Self {
+    pub(super) fn new(
+        task: Option<Task>,
+        front: DirectFront,
+        setup: impl FnOnce(Option<&str>, &[&str], bool) + 'a,
+    ) -> Self {
         Self {
+            task,
             names: &[],
             named: None,
             help: false,
@@ -49,6 +84,7 @@ impl<'a> Turn<'a> {
             ended: false,
             part: false,
             forwarded_flags: Vec::new(),
+            front,
             setup: Some(Box::new(setup)),
         }
     }
@@ -60,6 +96,9 @@ impl<'a> Turn<'a> {
         names: &'static [&'static str],
         parser: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Option<Result<T, String>> {
+        if self.task.is_some_and(|task| !names.contains(&task.selector())) {
+            return None;
+        }
         (self.names, self.named, self.help, self.ended) = (names, None, false, false);
         let result = parser(self);
         self.named.map(|_| result)
@@ -76,11 +115,24 @@ impl<'a> Turn<'a> {
             // (a name that takes a value has none of this spelling: `--make-cert --help`)
             self.help |= args.get(i + 1).is_some_and(|next| is_help(next));
         }
-        let asked = self.named.is_some() && self.help;
-        if asked {
-            print_usage();
+        if let Some(name) = self.named.filter(|_| self.help) {
+            usage::command_help(name)();
+            return true;
         }
-        asked
+        false
+    }
+
+    pub(super) fn explicit_task(&self) -> bool {
+        self.task.is_some()
+    }
+
+    /// Check whether the parsed global options are suitable for standalone Direct.
+    pub(super) fn allows_direct_front(&self, flags: &[&str]) -> bool {
+        self.front.allows(flags)
+    }
+
+    pub(super) fn part(&self) -> bool {
+        self.part
     }
 
     /// For a parser after its last option: the global options take effect, and from here the
@@ -89,8 +141,6 @@ impl<'a> Turn<'a> {
         self.begin_with_flags(&[])
     }
 
-    /// The same for a parser whose options the global ones are judged by: `flags` are the
-    /// options it read, without their values.
     pub(super) fn begin_with_flags(&mut self, flags: &[&str]) -> Result<bool, String> {
         let Some(name) = self.named else {
             if self.part {
@@ -103,11 +153,6 @@ impl<'a> Turn<'a> {
         Ok(self.set_up(Some(name), flags))
     }
 
-    /// Whether the parser reads a part of a line, which the rest of it may complete.
-    pub(super) fn part(&self) -> bool {
-        self.part
-    }
-
     /// Reads the options another command hands on to `parser`'s command, which stand without
     /// its name, before that command starts anything. Returns [`Forwarded::Help`] when help
     /// was requested (printing usage), or [`Forwarded::Flags`] with the exact flags read by
@@ -116,6 +161,7 @@ impl<'a> Turn<'a> {
         parser: impl FnOnce(&mut Turn) -> Result<T, String>,
     ) -> Result<Forwarded, String> {
         let mut turn = Turn {
+            task: None,
             names: &[],
             named: None,
             help: false,
@@ -123,13 +169,14 @@ impl<'a> Turn<'a> {
             ended: false,
             part: true,
             forwarded_flags: Vec::new(),
+            front: DirectFront::default(),
             setup: None,
         };
         // (without a name the parser stops at `begin`, at the latest)
         let result = parser(&mut turn);
         if turn.help {
             // (read as an option before anything the parser refused, as in a line of its own)
-            print_usage();
+            usage::print_operator_reference();
             return Ok(Forwarded::Help);
         }
         match result {
@@ -161,7 +208,11 @@ impl<'a> Turn<'a> {
 
     fn set_up(&mut self, mode: Option<&str>, flags: &[&str]) -> bool {
         // (one command begins in a process; a second one finds the options in effect)
-        self.setup.take().is_some_and(|setup| setup(mode, flags))
+        self.setup.take().is_some_and(|setup| {
+            let direct_front = self.allows_direct_front(flags);
+            setup(mode, flags, direct_front);
+            direct_front
+        })
     }
 }
 

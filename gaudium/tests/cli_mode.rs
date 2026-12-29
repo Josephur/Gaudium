@@ -2,7 +2,11 @@
 //! names another command. Stop at an unknown option before any model load.
 //! A command is named where its own parser reads an option, so options may
 //! stand before it. Help reads no input, writes no file and sets nothing up.
-use std::process::{Command, Stdio};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_gaudium"));
@@ -307,6 +311,12 @@ fn help_among_the_options_a_suite_hands_on_is_help_and_their_values_are_not() {
         (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-rank", "4", "--dfusion-lr", "bad"], "invalid --dfusion-lr 'bad'"),
         (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-file", "absent", "--dfusion-rank", "0"], "DFusion requires 1 <= rank"),
         (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-rank", "4", "--dfusion-rank", "8"], "duplicate --dfusion-rank"),
+        // (a value no run can hold, and a rule its own options decide)
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-power", "0W"], "invalid --dfusion-power '0W'"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-lr", "5"], "0 < learning rate <= 1"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-rank", "65"], "DFusion requires 1 <= rank <= max-rank"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-max-rank", "16", "--dfusion-rank", "48"], "DFusion requires 1 <= rank <= max-rank"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--dfusion-prompts", "same", "--dfusion-eval", "same"], "distinct training and evaluation files"),
     ] {
         let result = output(args);
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -322,9 +332,15 @@ fn help_among_the_options_a_suite_hands_on_is_help_and_their_values_are_not() {
         &["--vision-suite", "absent", "--only", "--help"],
         &["--vision-suite", "absent", "--", "--sampling", "0.7:40:0.9", "--sampling", "0"],
         &["--vision-suite", "absent", "--", "--max-new", "48", "--max-new", "256"],
-        // (a rank alone is a part of a line: a row of the suite may name the file)
+        // (a part of a line: a row of the suite may name the file, a higher ceiling for the
+        // rank or the sensor of a power budget, and the line of each run is checked as a whole)
         &["--vision-suite", "absent", "--", "--dfusion-rank", "4"],
+        &["--vision-suite", "absent", "--", "--dfusion-rank", "48"],
+        &["--vision-suite", "absent", "--", "--dfusion-power", "30W", "--dfusion-energy", "20Wh"],
+        &["--vision-suite", "absent", "--", "--dfusion-max-rank", "2"],
         &["--vision-suite", "absent", "--", "--dfusion-file", "absent", "--dfusion-rank", "4"],
+        &["--vision-suite", "absent", "--", "--dfusion-file", "absent", "--dfusion-max-rank", "64", "--dfusion-rank", "48"],
+        &["--vision-suite", "absent", "--", "--dfusion-file", "--help"],
     ] {
         let result = output(args);
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -351,6 +367,16 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
         // DFusion's options are checked before the global ones take effect, a whole line as a whole
         (&["--check-placement", path, "--generate", "--dfusion-rank", "bad"], "GENERATE FAIL: invalid --dfusion-rank 'bad'"),
         (&["--check-placement", path, "--generate", "--dfusion-rank", "4"], "GENERATE FAIL: DFusion options require --dfusion-file"),
+        (&["--check-placement", path, "--generate", "--dfusion-file", "absent", "--dfusion-rank", "48"], "GENERATE FAIL: DFusion requires 1 <= rank <= max-rank"),
+        (&["--check-placement", path, "--generate", "--dfusion-file", "absent", "--dfusion-power", "30W"], "budgets require --dfusion-sensor"),
+        (&["--check-placement", path, "--serve", "--model", "m=absent", "--kernels", "absent", "--dfusion-rank", "bad"], "invalid --dfusion-rank 'bad'"),
+        (&["--check-placement", path, "--serve", "--model", "m=absent", "--kernels", "absent", "--dfusion-rank", "4"], "DFusion options require --dfusion-file"),
+        (&["--check-placement", path, "--serve", "--dfusion-file", "absent", "--dfusion-max-rank", "16", "--dfusion-rank", "48"], "DFusion requires 1 <= rank <= max-rank"),
+        (&["--check-placement", path, "--serve", "--dfusion-file", "absent", "--dfusion-energy", "20Wh"], "budgets require --dfusion-sensor"),
+        (&["--check-placement", path, "--serve", "--model", "m=absent", "--mock-engine", "--dfusion-file", "head"], "DFusion needs a live generation engine"),
+        (&["--check-placement", path, "--serve", "--build-cache", "--dfusion-file", "head"], "--build-cache has been retired"),
+        (&["--check-placement", path, "serve", "--model=m=absent", "--build-cache", "--dfusion-file=head"], "--build-cache has been retired"),
+        (&["--check-placement", path, "--serve", "--mock-speed", "1"], "--mock-speed needs --mock-engine"),
         // every --stop-limit is checked, also behind the one that holds
         (&["--check-placement", path, "--serve", "--stop-limit", "320", "--stop-limit", "oops"], "--stop-limit expects"),
     ] {
@@ -362,6 +388,26 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
     // well-formed settings are read as before
     assert_refused(&["--generate", "--sampling", "0.7:40:0.9:0.05:7:1:0", "--invalid-test-argument"], "unknown argument");
     assert_refused(&["--serve", "--stop-limit", "320", "--stop-limit", "5", "--invalid-test-argument"], "unknown --serve flag");
+    // and a whole line of DFusion's options that is in order passes DFusion validation:
+    // without retired front flags it reaches what the run lacks next; with retired
+    // `--check-placement` it hits retirement without creating any directory.
+    let whole = ["--dfusion-file", "absent", "--dfusion-max-rank", "64", "--dfusion-rank", "48", "--dfusion-sensor", "mW:absent", "--dfusion-power", "30W"];
+    for (mode, rest, by) in [
+        ("--generate", &["--prompt-file", "absent"][..], "GENERATE FAIL: read --prompt-file absent"),
+        ("--serve", &[], "missing --kernels"),
+    ] {
+        let args = [&[mode][..], &whole[..], rest].concat();
+        let result = output(&args);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success() && stderr.contains(by), "{args:?}: {:?} {stderr}", result.status);
+        assert!(!stderr.contains("DFusion"), "{args:?}: {stderr}");
+
+        let retired_args = [&["--check-placement", path, mode][..], &whole[..], rest].concat();
+        let retired = output(&retired_args);
+        let retired_err = String::from_utf8_lossy(&retired.stderr);
+        assert_eq!(retired.status.code(), Some(2), "{retired_args:?}: {retired_err}");
+        assert!(retired_err.contains("--check-placement has been retired") && !dir.exists(), "{retired_args:?}: {retired_err}");
+    }
 }
 
 #[test]
@@ -392,6 +438,7 @@ fn the_direct_guard_reads_options_and_never_their_values() {
     for args in [
         &["--check-placement", path, "--embed", "--prompt", "--q3-direct"][..],
         &["--check-placement", path, "--generate", "--system", "--q4-direct", "--prompt-file", "absent"],
+        &["--check-placement", path, "run", "--model=absent", "--kernels=absent", "--system=--q4-direct", "--prompt-file=absent"],
     ] {
         let result = output(args);
         let stderr = String::from_utf8_lossy(&result.stderr);
@@ -487,4 +534,485 @@ fn cache_maintenance_is_retired_even_with_options_before_the_command() {
         String::from_utf8_lossy(&result.stderr).contains("--trim-cache has been retired"),
         "{result:?}"
     );
+}
+
+#[test]
+fn task_help_is_focused_and_keeps_the_operator_reference_discoverable() {
+    let top = output(&["--help"]);
+    assert_usage(&top, &["--help"]);
+    let overview = String::from_utf8(top.stdout).unwrap();
+    assert!(overview.contains("--help-all") && !overview.contains("--flight-recorder"));
+    for (task, legacy, own, unrelated) in [
+        ("run", "--generate", "--temperature", "--port"),
+        ("serve", "--serve", "--model-ctx", "--sampling"),
+        ("embed", "--embed", "--pooling", "--port"),
+        ("inspect", "--inspect-model", "GGUF", "--precision"),
+    ] {
+        let args = [task, "--help"];
+        let page = output(&args);
+        assert_usage(&page, &args);
+        assert_eq!(page.stdout, output(&[legacy, "--help"]).stdout);
+        for front in [
+            &["--mind-reader"][..],
+            &["--mind-reader", "auto"],
+            &["--mind-reader", "./serve"],
+            &["--mind-reader", "first=run"],
+        ] {
+            let with_front = [front, &args].concat();
+            let help = output(&with_front);
+            assert_usage(&help, &with_front);
+            assert_eq!(page.stdout, help.stdout, "{with_front:?}");
+        }
+        let text = String::from_utf8(page.stdout).unwrap();
+        assert!(text.starts_with(&format!("Usage: gaudium {task}")));
+        assert!(text.contains(own) && !text.contains(unrelated), "{text}");
+    }
+    assert_eq!(output(&["--mind-reader", "-h"]).stdout, overview.as_bytes());
+    assert_refused(&["--mind-reader", "serve", "--invalid-test-argument"], "unknown --serve flag");
+    let full = output(&["--help-all"]);
+    assert_usage(&full, &["--help-all"]);
+    let full = String::from_utf8(full.stdout).unwrap();
+    assert!(full.contains("--make-cert") && full.contains("--flight-recorder"));
+}
+
+#[test]
+fn explicit_tasks_refuse_malformed_options_before_model_access() {
+    for (args, error) in [
+        (
+            &["run", "--max-new", "--chat"][..],
+            "missing value for --max-new",
+        ),
+        (&["run", "--prompt"], "missing value for --prompt"),
+        (&["run", "--model=x", "--model", "y"], "duplicate --model"),
+        (&["run", "-v", "--verbose"], "duplicate --verbose"),
+        (&["run", "--chat=yes"], "--chat does not take a value"),
+        (
+            &["run", "--prompt", "--serve", "--unknown"],
+            "unknown argument '--unknown'",
+        ),
+        (
+            &["run", "--system", "--help", "--unknown"],
+            "unknown argument '--unknown'",
+        ),
+        (
+            &["run", "--sampling=0.7:x", "--help"],
+            "invalid --sampling '0.7:x'",
+        ),
+        (
+            &["serve", "--model", "a=x", "--model", "a=y"],
+            "duplicate --model for alias 'a'",
+        ),
+        (
+            &["serve", "--model", "a="],
+            "--model expects <dir> or <id>=<dir>",
+        ),
+        (
+            &["serve", "--model-ctx", "a=4096", "--model-ctx=a=8192"],
+            "duplicate --model-ctx for alias 'a'",
+        ),
+        (
+            &["serve", "--model", "a=x", "--model-ctx", "b=4096"],
+            "unknown model alias 'b'",
+        ),
+        (
+            &["serve", "--parallel", "1", "--parallel", "2"],
+            "duplicate --parallel",
+        ),
+        (
+            &["embed", "--pooling", "mean", "--pooling", "last"],
+            "duplicate --pooling",
+        ),
+        (&["inspect"], "inspect requires one checkpoint path"),
+        (
+            &["inspect", "x", "y"],
+            "inspect requires one checkpoint path",
+        ),
+    ] {
+        assert_refused(args, error);
+    }
+    assert_refused(
+        &[
+            "--no-comm-layer",
+            "--generate",
+            "--prompt-file",
+            "--q4-direct",
+        ],
+        "read --prompt-file",
+    );
+}
+
+#[test]
+fn task_preflight_refuses_invalid_settings_before_global_setup() {
+    let recorder =
+        std::env::temp_dir().join(format!("gaudium-cli-preflight-{}", std::process::id()));
+    assert!(!recorder.exists());
+    let model = "--model=absent";
+    let kernels = "--kernels=absent";
+    for (args, error) in [
+        (&["embed", model][..], "provide at least one --prompt"),
+        (&["embed", "--prompt=text"], "missing --model"),
+        (&["embed", model, "--prompt=text"], "missing --kernels"),
+        (
+            &["embed", model, "--mock-engine", "--prompt=text", "--precision=fp8"],
+            "FP8 embedding weights require a Direct load",
+        ),
+        (
+            &["embed", model, "--mock-engine", "--h6=absent", "--prompt=text"],
+            "Direct embeddings have no mock engine",
+        ),
+        (&["serve", model], "missing --kernels"),
+        (
+            &["serve", model, kernels, "--mock-speed=20"],
+            "--mock-speed needs --mock-engine",
+        ),
+        (
+            &["serve", model, "--mock-engine", "--dfusion-file=head"],
+            "DFusion needs a live generation engine",
+        ),
+        (
+            &["serve", model, kernels, "--build-cache", "--dfusion-file=head"],
+            "--build-cache has been retired",
+        ),
+        (
+            &["serve", model, kernels, "--batch-max-requests=3"],
+            "need --batch-dir",
+        ),
+        (
+            &["serve", model, kernels, "--card-telemetry-device=0"],
+            "--card-telemetry-device needs --card-telemetry",
+        ),
+        (
+            &["serve", model, kernels, "--dfusion-rank=4"],
+            "DFusion options require --dfusion-file",
+        ),
+        (
+            &[
+                "serve",
+                model,
+                kernels,
+                "--stop-limit=320",
+                "--stop-limit=5",
+            ],
+            "duplicate --stop-limit",
+        ),
+        (
+            &["run", model, kernels, "--score-rows=absent"],
+            "--score-rows needs --force-tokens-file",
+        ),
+        (
+            &[
+                "run",
+                model,
+                kernels,
+                "--dfusion-file=absent",
+                "--dfusion-rank=no",
+            ],
+            "invalid --dfusion-rank 'no'",
+        ),
+        (
+            &[
+                "run",
+                model,
+                kernels,
+                "--after-prompt-file=absent",
+                "--after-ids-file=absent",
+            ],
+            "give --after-ids-file or --after-prompt-file",
+        ),
+        (
+            &["run", model, kernels, "--build-cache-chunks=1"],
+            "--build-cache-chunks has been retired",
+        ),
+        (
+            &["run", model, kernels, "--q3-direct=absent", "--g4-direct-check"],
+            "--g4-direct-check requires --g4-direct",
+        ),
+        (
+            &["run", model, kernels, "--g4-direct=absent"],
+            "Direct requires --generate first without global runtime options",
+        ),
+        (
+            &["run", model, kernels, "--ik2-direct=absent"],
+            "Direct requires --generate first without global runtime options",
+        ),
+        (
+            &[
+                "run",
+                model,
+                kernels,
+                "--prompt-ids-file=absent",
+                "--prompt-ids=42",
+            ],
+            "Put --prompt-ids first to keep both requests",
+        ),
+        (
+            &["inspect", "absent", "extra"],
+            "inspect requires one checkpoint path",
+        ),
+    ] {
+        let args = [
+            &["--flight-recorder", recorder.to_str().unwrap()][..],
+            args,
+        ]
+        .concat();
+        assert_refused(&args, error);
+        assert!(!recorder.exists(), "{args:?} applied global setup");
+    }
+}
+
+#[test]
+fn inline_prompt_ids_can_be_followed_by_a_file_request() {
+    assert_refused(
+        &[
+            "run",
+            "--model=absent",
+            "--kernels=absent",
+            "--prompt-ids=42",
+            "--prompt-ids-file=absent",
+        ],
+        "read --prompt-ids-file absent",
+    );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn task_run_reaches_the_existing_direct_plan_validator() {
+    let args = [
+        "run",
+        "--model=absent",
+        "--kernels=absent",
+        "--q4-direct=absent",
+        "--q4-direct-plan=token",
+    ];
+    assert_refused(
+        &args,
+        "--q4-direct-plan token needs --q4-direct-g2r1 reports",
+    );
+    let args = [
+        &args[..],
+        &["--q4-direct-g2r1=reports", "--prompt-file=absent"],
+    ]
+    .concat();
+    assert_refused(&args, "read --prompt-file absent");
+}
+
+#[test]
+fn recipe_build_spellings_are_retired_before_reading_inputs() {
+    for request in [
+        &["--build-cache", "--prompt-file", "absent"][..],
+        &[
+            "run",
+            "--model=absent",
+            "--kernels=absent",
+            "--build-cache",
+            "--prompt-file=absent",
+        ],
+    ] {
+        assert_refused(request, "--build-cache has been retired");
+    }
+}
+
+struct Checkpoint(PathBuf);
+
+impl Checkpoint {
+    fn qwen3(label: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("gaudium-cli-{label}-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let checkpoint = Self(root);
+        checkpoint.write(
+            "config.json",
+            br#"{
+            "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3",
+            "hidden_size": 1024, "intermediate_size": 2048, "vocab_size": 512,
+            "num_hidden_layers": 2, "num_attention_heads": 8, "num_key_value_heads": 2,
+            "head_dim": 128, "max_position_embeddings": 32768
+        }"#,
+        );
+        checkpoint.write(
+            "tokenizer.json",
+            gaudium::tokenizer::test_tokenizer_json(&[]).as_bytes(),
+        );
+        let header = br#"{"fixture":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+        let mut weights = (header.len() as u64).to_le_bytes().to_vec();
+        weights.extend(header);
+        weights.extend([0; 4]);
+        checkpoint.write("model.safetensors", &weights);
+        checkpoint
+    }
+
+    fn write(&self, name: &str, value: &[u8]) {
+        std::fs::write(self.0.join(name), value).unwrap();
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for Checkpoint {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn run_uses_the_generation_tokenizer_and_keeps_the_family_assertion() {
+    let model = Checkpoint::qwen3("run");
+    let args = [
+        "--model",
+        model.path(),
+        "--kernels",
+        "absent",
+        "--prompt",
+        "two words",
+        "--dump-prompt-ids",
+        "--q3-direct",
+        "absent",
+        "--kv-scales",
+        "absent",
+    ];
+    for mode in ["run", "--generate"] {
+        let result = output(&[&[mode], args.as_slice()].concat());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("PROMPT_IDS: [116, 119, 111, 32, 119, 111, 114, 100, 115]"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("reads no K/V scale table"), "{stderr}");
+    }
+    assert_refused(
+        &[
+            "run",
+            "--model",
+            model.path(),
+            "--kernels",
+            "absent",
+            "--q4-direct",
+            "absent",
+        ],
+        "conflicts with the checkpoint",
+    );
+}
+
+#[test]
+fn inspect_and_embed_use_the_existing_checkpoint_routes() {
+    let model = Checkpoint::qwen3("checkpoint with spaces");
+    let modern = output(&["inspect", model.path()]);
+    assert!(modern.status.success(), "{modern:?}");
+    assert!(String::from_utf8_lossy(&modern.stdout).contains("tensors=1"));
+    assert_eq!(
+        modern.stdout,
+        output(&["--inspect-model", model.path()]).stdout
+    );
+
+    let modern = output(&[
+        "embed",
+        "--model",
+        model.path(),
+        "--mock-engine",
+        "--prompt",
+        "two words",
+        "--prompt",
+        "--serve",
+    ]);
+    let legacy = output(&[
+        "--embed",
+        "two words",
+        "--model",
+        model.path(),
+        "--mock-engine",
+        "--prompt",
+        "--serve",
+    ]);
+    assert!(
+        modern.status.success() && legacy.status.success(),
+        "{modern:?}\n{legacy:?}"
+    );
+    assert_eq!(modern.stdout, legacy.stdout);
+    let json = String::from_utf8(modern.stdout).unwrap();
+    assert!(
+        json.contains("\"index\":1") && json.contains("\"prompt_tokens\":16"),
+        "{json}"
+    );
+}
+
+struct MockServer(Child);
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn serve_registers_two_aliases_and_applies_each_context_override() {
+    let model = Checkpoint::qwen3("serve");
+    let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = reservation.local_addr().unwrap();
+    drop(reservation);
+    let port = addr.port().to_string();
+    let a = format!("a={}", model.path());
+    let b = format!("b={}", model.path());
+    let mut server = MockServer(
+        command(&[
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port,
+            "--mock-engine",
+            "--lazy",
+            "--model",
+            &a,
+            "--model",
+            &b,
+            "--model-ctx",
+            "a=4096",
+            "--model-ctx=b=8192",
+            "--parallel",
+            "1",
+            "--parallel",
+            "b=1",
+        ])
+        .current_dir(&model.0)
+        .env_remove("GAUDIUM_API_KEY")
+        .env_remove("GAUDIUM_QUEUE_CONFIG")
+        .env_remove("GAUDI_LIVE_DIR")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap(),
+    );
+    let start = Instant::now();
+    let mut stream = loop {
+        if let Ok(stream) = TcpStream::connect(addr) {
+            break stream;
+        }
+        assert!(server.0.try_wait().unwrap().is_none(), "mock server exited");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "mock server did not listen"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 "), "{response}");
+    let parsed = gaudium::json::parse_json(body).unwrap();
+    let models = parsed.get("data").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(models.len(), 2);
+    for (entry, (id, ctx)) in models.iter().zip([("a", 4096), ("b", 8192)]) {
+        assert_eq!(entry.get("id").and_then(|v| v.as_str()), Some(id));
+        assert_eq!(
+            entry.get("context_length").and_then(|v| v.as_u64()),
+            Some(ctx)
+        );
+    }
 }

@@ -11,12 +11,37 @@ use gaudium::engine::qwen3::{Qwen3GenParams, KV_CHUNK};
 /// and the slot size in checked arithmetic; far more than any card holds).
 pub(super) const MAX_PREFIX_SLOTS: u64 = 4096;
 
+/// Parsed global options that a standalone Direct owner can use.
+#[derive(Default)]
+pub(super) struct DirectFront {
+    count: usize,
+    taps: usize,
+    store: usize,
+    steer: usize,
+    edit: usize,
+    generation_first: bool,
+}
+
+impl DirectFront {
+    pub(super) fn allows(&self, flags: &[&str]) -> bool {
+        // Steering is accepted on Qwen3, Gemma 4 and Muse Glimmer (and when `--h6` /
+        // `GAUDIUM_H6` resolves the family from checkpoint metadata); explicit flags for
+        // other families reject it before setup too. A standalone run owns its weight edits.
+        let steer_forbidden = flags.iter().any(|&flag| {
+            matches!(flag, "--q4-direct" | "--ik2-direct" | "--nemochonk-direct")
+        });
+        let direct_args = self.taps
+            + self.store
+            + if !steer_forbidden { self.steer } else { 0 }
+            + if self.generation_first { self.edit } else { 0 };
+        self.count == direct_args
+    }
+}
 
 /// Reads the global options without reading a file, creating one or staging firmware. They take
 /// effect in the returned setup, which the command calls with its name once it has read its own
-/// options (`turn.rs`): only its parser tells a request for help from a value. It is told the
-/// options that parser read as well, so that the value of one never passes for another.
-pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&str>, &[&str]) -> bool> {
+/// options (`turn.rs`): only its parser tells a request for help from a value.
+pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl FnOnce(Option<&str>, &[&str], bool))> {
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
@@ -47,7 +72,13 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
             Some("--context-radar" | "--context-radar-layer" | "--mind-reader" | "--observatory" | "--observatory-trace"));
         let direct_steer = matches!(args.get(1).map(String::as_str), Some("--steer"));
         let edit = args.get(1).is_some_and(|a| a == gaudium::weight_patch::FLAG);
-        match patches.take_one(args).and_then(|taken| if taken { Ok(true) } else { nic_options.take_one(args) }) {
+        match patches.take_one(args).and_then(|taken| {
+            if taken {
+                Ok(true)
+            } else {
+                nic_options.take_one_before(args, |word| word == "-h" || super::Task::parse(word).is_some())
+            }
+        }) {
             Ok(true) => {
                 if direct_tap {
                     direct_tap_args += before - args.len();
@@ -161,8 +192,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         eprintln!("FAIL: unknown or incomplete command after global options. See --help");
         process::exit(2);
     }
-    let front_count = original_count - args.len();
-    let generation_first = args.get(1).is_some_and(|a| a == "--generate");
+    let generation_first = matches!(args.get(1).map(String::as_str), Some("run" | "--generate"));
     let park = match park.finish() {
         Ok(p) => p,
         Err(e) => {
@@ -188,7 +218,16 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         println!("gaudium {}", gaudium::version());
         return None;
     }
-    Some(move |mode: Option<&str>, flags: &[&str]| {
+    let front_count = original_count - args.len();
+    let front = DirectFront {
+        count: front_count,
+        taps: direct_tap_args,
+        store: direct_store_args,
+        steer: direct_steer_args,
+        edit: edit_args,
+        generation_first,
+    };
+    let setup = move |mode: Option<&str>, flags: &[&str], direct_front: bool| {
         if mme_buckets_v2 {
             eprintln!("FAIL: {}", super::direct::RETIRED_MME_BUCKETS_V2);
             process::exit(2);
@@ -211,11 +250,6 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
             eprintln!("FAIL: Direct --vision-suite supports only Direct tap/steering front options (--context-radar, --context-radar-layer, --mind-reader, --steer); watchdog, wait, recorder and other global runtime controls are unsupported");
             process::exit(2);
         }
-        let direct_front = front_count
-            == direct_tap_args
-                + direct_store_args
-                + direct_steer_args
-                + if generation_first { edit_args } else { 0 };
         if matches!(mode, Some("--embed" | "--fp8-calibrate"))
             && (!direct_front || direct_steer_args > 0 || direct_tap_args > 0 || direct_store_args > 0)
         {
@@ -243,7 +277,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
             && (!cfg!(all(target_os = "linux", target_arch = "x86_64")) || !generation_first)
         {
-            eprintln!("FAIL: Qwen4 capture requires --generate on Linux x86-64");
+            eprintln!("FAIL: Qwen4 capture requires gaudium run (or --generate) on Linux x86-64");
             process::exit(2);
         }
         if let Err(e) = patches.install(mode) {
@@ -326,8 +360,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
             cfg.ends = mode != Some("--serve");
             gaudium::prompt_store::configure(cfg);
         }
-        direct_front
-    })
+    };
+    Some((front, setup))
 }
 
 /// Validate local inputs after command parsing, before starting any workers.
