@@ -2411,6 +2411,41 @@ mod direct_binding {
     }
 
     #[test]
+    fn the_start_log_reports_the_context_admitted_per_slot() {
+        use crate::engine::rope::RopeScaling;
+        use crate::server::{ctx_budget::CtxBudget, served_max_ctx};
+
+        let (root, _, q3, _, _, _, mut cfg) = direct_site("served-context-log");
+        fs::write(q3.join("config.json"), QWEN3_CFG.replace("40960", "131072")).unwrap();
+        let q4 = root.0.join("models/q4");
+        cfg.models = vec![
+            ModelSpecEntry { id: "capped".into(), dir: q3.clone() },
+            ModelSpecEntry { id: "full-budget".into(), dir: q4.clone() },
+        ];
+        cfg.per_model = [
+            ("capped", ModelFamily::Qwen3, RopeScaling::Off),
+            ("full-budget", ModelFamily::Qwen4Moe, RopeScaling::Auto),
+        ].into_iter().map(|(id, family, rope_scaling)| (id.into(), ModelRunOptions {
+            max_ctx: Some(1_048_576),
+            parallel: Some(4),
+            direct_family: Some(family),
+            rope_scaling,
+            ..Default::default()
+        })).collect();
+
+        for (id, dir, expected, total) in [
+            ("capped", q3, 131_072, 524_288),
+            ("full-budget", q4, 262_144, 1_048_576),
+        ] {
+            let max_ctx = served_max_ctx(&cfg, id, &dir);
+            assert_eq!(max_ctx, expected, "{id}");
+            let line = CtxBudget::of(&cfg, id).log_line(id, max_ctx).unwrap();
+            assert!(line.contains(&format!("context {total} tokens in total, 4 parallel slots of {max_ctx} tokens each")), "{line}");
+            assert_eq!(line.contains("1048576 tokens configured"), id == "capped");
+        }
+    }
+
+    #[test]
     fn occupied_port_leaves_no_served_format_catalog() {
         use std::net::TcpListener;
 

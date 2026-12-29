@@ -4,6 +4,9 @@
 //! stand before it. Help reads no input, writes no file and sets nothing up.
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+
+#[path = "support/server_addr.rs"]
+mod server_addr;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -2308,30 +2311,26 @@ fn serve_accepts_registry_only_models_and_validates_their_options() {
 }
 
 fn assert_mock_models(model: &Checkpoint, mut cmd: Command, expected: &[(&str, u64)]) {
-    let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let addr = reservation.local_addr().unwrap();
-    drop(reservation);
-    let port = addr.port().to_string();
+    let log = model.0.join("mock-server.log");
     let mut server = MockServer(
-        cmd.args(["--host", "127.0.0.1", "--port", &port, "--mock-engine", "--lazy"])
+        cmd.args(["--host", "127.0.0.1", "--port", "0", "--mock-engine", "--lazy"])
         .current_dir(&model.0)
         .env_remove("GAUDIUM_API_KEY")
         .env_remove("GAUDIUM_QUEUE_CONFIG")
         .env_remove("GAUDI_LIVE_DIR")
         .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
         .spawn()
         .unwrap(),
     );
     let start = Instant::now();
     let mut stream = loop {
-        if let Ok(stream) = TcpStream::connect(addr) {
-            break stream;
+        let log = std::fs::read_to_string(&log).unwrap();
+        if let Some(addr) = server_addr::listening_addr(&log) {
+            break TcpStream::connect(addr).unwrap();
         }
-        assert!(server.0.try_wait().unwrap().is_none(), "mock server exited");
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "mock server did not listen"
-        );
+        assert!(server.0.try_wait().unwrap().is_none(), "mock server exited: {log}");
+        assert!(start.elapsed() < Duration::from_secs(10), "mock server did not listen: {log}");
         std::thread::sleep(Duration::from_millis(20));
     };
     stream
