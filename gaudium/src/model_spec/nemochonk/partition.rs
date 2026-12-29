@@ -5,7 +5,7 @@
 //! `target-head=bf16`, `drafter-layers=bf16`) purely from [`NemoChonkSpec`] geometry with zero
 //! hardcoded model dimensions (`AGENTS.md §3b`).
 //!
-//! Under `GAUDIUM_NEMO_STAGE_BALANCE=fullfp8`, [`crate::engine::nemochonk::cards::placement`]
+//! Under `GAUDIUM_NEMO_STAGE_BALANCE=fullfp8`, `engine::nemochonk::cards::placement`
 //! feeds these byte costs into the minimax stage-cut DP (`multi_card::placement::plan_placement`),
 //! shifting trunk blocks off the final stage so total stage weight + target-head + drafter decode
 //! reads balance across all cards while strictly preserving HBM and command-pool headroom.
@@ -327,7 +327,7 @@ pub fn fullfp8_stage_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::nemochonk::spec::tests::flash_spec_for_tests;
+    use super::super::tests::flash_spec_for_tests;
 
     const GIB: f64 = (1u64 << 30) as f64;
 

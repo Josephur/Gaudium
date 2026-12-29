@@ -4,7 +4,7 @@ use super::{
     experts::{tpc_page, Page, ONE},
     finite, EXPERTS, PAGE, POISON,
 };
-use crate::synapse::ffi::SynDataType;
+use crate::graph::DataType as SynDataType;
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE, SRAM_BYTES},
     packets::PacketError,

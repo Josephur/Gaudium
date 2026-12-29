@@ -14,14 +14,13 @@
 use super::lower::{self, Lowered};
 use super::prompt::Slot;
 use crate::engine::inkling2::{
-    ik_graph, ik_linear,
+    ik_graph_ir, ik_linear,
     mtp::{self, MtpConfig, MtpGeom, MtpPacker, MtpTap, StMtp, MTP_FILE},
     IkDims,
 };
 use crate::engine::shared::spec::WidthPolicy;
+use crate::graph::{DataType as SynDataType, GraphBuilder};
 use crate::safetensors::SafetensorsStore;
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::GraphBuilder;
 use g2cf_exec::arena::Span;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -92,12 +91,12 @@ pub(super) fn block(g: &MtpGeom, nch: u64, rows: u64, lanes: usize) -> Result<Lo
 
 /// The context of `rows` rows.
 pub(super) fn context(g: &MtpGeom, rows: u64) -> Result<Lowered> {
-    lowered(&mtp::build_ctx_graph(g, rows, &[]))
+    lowered(&mtp::build_ctx_graph_ir(g, rows, &[]))
 }
 
 /// The fold of `rows` rows of the unembedding with the recurrent head's output map.
 pub(super) fn fold(g: &MtpGeom, rows: u64) -> Result<Lowered> {
-    let mut gb = ik_graph(format!("g_ikd_fold_T{rows}"), &[]);
+    let mut gb = ik_graph_ir(format!("g_ikd_fold_T{rows}"), &[]);
     let u = gb.add_persistent_tensor("W_head", SynDataType::Bf16, &[g.c.hid, rows]);
     let _ = ik_linear(&mut gb, u, "mtw_howT", g.c.hid, g.c.rank, rows, "mtw_fold");
     lowered(&gb)

@@ -1,0 +1,31 @@
+-- Specification and x86-64-v3 AVX2 body for `sum_bias_u32`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from RattleAssembly.Body use Body
+from RattleAssembly.Notation use
+    Instruction, imm, mov, rax, rcx, rdi, ret, rsi, size32, vmovd, vmovd_out, vpadd, vreg,
+    vzeroupper
+from std.List use List, [], ◌∷◌
+
+abbrev pub bias_const : ℕ
+bias_const = 0x1357_2468
+
+abbrev pub biased_sum : ℕ → ℕ → ℕ
+biased_sum lhs rhs = (lhs + rhs + bias_const) % 2 ^ 32
+
+-- ABI: `lhs` in rdi, `rhs` in rsi, return value in rax.
+abbrev pub sum_bias_code : List Instruction
+sum_bias_code =
+    mov rcx (imm bias_const)
+    ∷ vmovd 0 rdi
+    ∷ vmovd 1 rsi
+    ∷ vmovd 2 rcx
+    ∷ vpadd size32 0 0 (vreg 1)
+    ∷ vpadd size32 0 0 (vreg 2)
+    ∷ vmovd_out rax 0
+    ∷ vzeroupper
+    ∷ ret
+    ∷ []
+
+abbrev pub avx2_sum_bias : Body
+avx2_sum_bias = record { code = sum_bias_code; Claims = Unit }

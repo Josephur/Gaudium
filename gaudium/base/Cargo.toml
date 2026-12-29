@@ -4,6 +4,11 @@ version = "0.0.3"
 edition = "2021"
 license = "MIT"
 
+# Only the native OpenRattle driver sets this condition. Cargo always uses
+# std::alloc::GlobalAlloc, including mixed builds and --all-features.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattle-native"))'] }
+
 [features]
 default = []
 rusty-bends = ["gaudium-snapshot/rusty-bends"]
@@ -19,9 +24,9 @@ gaudium-both = { path = "../both" }
 gaudium-files = { path = "../files" }
 gaudium-snapshot = { path = "../snapshot" }
 gaudium-rattle = { path = "../rattle", optional = true }
-g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
-g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
-g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
+g2cf-proto.workspace = true
+g2cf-mme-desc.workspace = true
+g2cf-exec.workspace = true
 
 [[example]]
 name = "rust_and_rattle"

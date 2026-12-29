@@ -12,6 +12,7 @@ use crate::json::{parse_json, JsonValue};
 
 mod families;
 mod helpers;
+pub mod nemochonk;
 mod parse;
 mod types;
 mod validate;

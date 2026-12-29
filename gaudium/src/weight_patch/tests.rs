@@ -129,7 +129,7 @@ fn live_files_are_opt_in_and_per_model_and_undo_is_explicit() {
     let dir = std::env::temp_dir().join(format!("patch-test-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let mut take = |model: &str, name: &str| {
-        let f = dir.join("test.json");
+        let f = dir.join(format!("{name}.json"));
         std::fs::write(&f,format!(r#"{{"format":"gaudium-patch-1","name":"{name}","weights":[{{"op":"zero","tensor":"x"}}]}}"#)).unwrap();
         let mut args = vec![
             "gaudium".into(),
@@ -141,7 +141,14 @@ fn live_files_are_opt_in_and_per_model_and_undo_is_explicit() {
     };
     assert_eq!(take("", "default"), Ok(true));
     assert_eq!(take("m=", "own"), Ok(true));
-    assert!(take("m=", "own").is_err());
+    assert_eq!(take("m=", "own"), Ok(true));
+    // (taking reads no file: a start that only asks for help has none to find)
+    assert_eq!(take("m=", "absent"), Ok(true));
+    std::fs::remove_file(dir.join("absent.json")).unwrap();
+    assert!(o.live.is_empty());
+    assert!(o.read().unwrap_err().contains("duplicate patch name 'own'"));
+    o.named = vec![(LIVE, None, dir.join("absent.json").display().to_string())];
+    assert!(o.read().unwrap_err().contains("absent.json"));
     std::fs::remove_dir_all(dir).unwrap();
     assert_eq!(o.live_for("m")[0].name, "own");
     assert_eq!(o.live_for("other")[0].name, "default");
@@ -175,5 +182,5 @@ pub(super) fn served() -> Options {
         Arc::new(Patch::parse(&text).unwrap())
     };
     let all = vec![patch("double", "norm.weight"), patch("other", "layers.0.input_layernorm.weight"), patch("absent", "layers.0.nothing.weight")];
-    Options { live: [(Some("edited".into()), all)].into(), files: Default::default() }
+    Options { live: [(Some("edited".into()), all)].into(), ..Default::default() }
 }

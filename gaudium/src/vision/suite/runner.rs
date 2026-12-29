@@ -171,7 +171,7 @@ pub(super) fn row_runtime(
 /// queued on the card).
 #[allow(unsafe_code)]
 fn term_child(pid: u32) {
-    extern "C" {
+    unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
     const SIGTERM: i32 = 15;
@@ -179,6 +179,18 @@ fn term_child(pid: u32) {
     unsafe {
         kill(pid as i32, SIGTERM);
     }
+}
+
+pub(crate) fn child_command(exe: &Path, args: &[String]) -> Command {
+    let mut cmd = Command::new(exe);
+    // Undo the parent's patches in reverse order. Each child validates
+    // its own images and composes each requested override exactly once.
+    crate::mme::start::restore_for_child(&mut cmd);
+    crate::nic::start::restore_for_child(&mut cmd);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    cmd.envs(crate::engine::direct_load::packing::child_env());
+    cmd.args(args);
+    cmd
 }
 
 /// Runs one child to its exit; returns its exit code (`None` when it ended by a signal).
@@ -189,13 +201,8 @@ fn run_child(exe: &Path, args: &[String], row_dir: &Path) -> Result<Option<i32>,
         .map_err(|e| format!("create {}: {e}", row_dir.display()))?;
     std::fs::write(row_dir.join("command.txt"), args.join("\n") + "\n")
         .map_err(|e| format!("write command: {e}"))?;
-    let mut cmd = Command::new(exe);
-    // Undo the parent's patches in reverse order. Each child validates
-    // its own images and composes each requested override exactly once.
-    crate::mme::start::restore_for_child(&mut cmd);
-    crate::nic::start::restore_for_child(&mut cmd);
+    let mut cmd = child_command(exe, args);
     let mut child = cmd
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err))
