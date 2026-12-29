@@ -7,19 +7,35 @@ use std::path::{Path, PathBuf};
 use gaudium::engine::fp8_graph::WeightPrecision;
 use gaudium::engine::qwen3::spec::{OracleRequest, SpecConfig, SpecMethod};
 use gaudium::engine::qwen3::{Qwen3Config, Qwen3GenParams, KV_CHUNK};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use gaudium::engine::qwen4::direct::{self as qwen4_direct, Options as Qwen4Options};
 use gaudium::engine::{direct_target::DirectTarget, option_support::DirectEngine, GenEngine};
 use gaudium::tokenizer::{
     format_gemma4_chat, format_qwen3_chat, gemma4_template_closes_thought, StreamDecoder,
 };
 
 use super::options::{
-    check_direct_options, check_forced, check_note, use_builtin_chat_form,
+    can_score_rows, check_direct_options, check_forced, check_note, check_score_ids, use_builtin_chat_form,
     logprob_line, parse_sampling, parse_switch, print_insight, prompt_params, sampling_label,
     tapped_params, teacher_nll_from_logprobs, teacher_prefix, write_prompt_ids, CliRequest,
     Forced, Text, MAX_PREFIX_SLOTS,
 };
 
 pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
+    run_generate_with(
+        args,
+        turn,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        |cfg, h6, options, readout, nic| qwen4_direct::load_with_profile(cfg, h6, None, options, readout, nic),
+    )
+}
+
+pub(super) fn run_generate_with(
+    args: &[String],
+    turn: &mut super::turn::Turn,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    load_qwen4: impl FnOnce(&Qwen3Config, &Path, Qwen4Options, Option<&Path>, Option<&Path>) -> Result<Box<dyn GenEngine>, String>,
+) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
     // (the files of the prompts, the oracle and the forced tokens are read after the options)
@@ -134,8 +150,8 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
     let mut df_args = gaudium::dfusion::Arguments::default();
     let mut generation_flags = Vec::new();
     let mut force_files: Vec<String> = Vec::new();
-    let mut score_path = None;
-    let mut scored_rows = 0u64;
+    let mut score_rows_path: Option<PathBuf> = None;
+    let mut expected_score_rows = 0u64;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -663,7 +679,7 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             "--force-tokens-file" => force_files.push(next_val(&mut i, "--force-tokens-file")?),
             "--score-rows" => {
                 let v = next_val(&mut i, "--score-rows")?;
-                if score_path.replace(v).is_some() {
+                if score_rows_path.replace(PathBuf::from(v)).is_some() {
                     return Err("give --score-rows once".into());
                 }
             }
@@ -699,12 +715,9 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         .map(|(text, corrupt)| Ok((text.read()?, corrupt)))
         .collect::<Result<Vec<_>, String>>()?;
     let mut force_list = force_files.iter().map(|v| Forced::parse(v)).collect::<Result<Vec<_>, _>>()?;
-    if score_path.is_some() && force_list.is_empty() {
+    if score_rows_path.is_some() && force_list.is_empty() {
         return Err("--score-rows needs --force-tokens-file".into());
     }
-    let score_rows = score_path.map(|v| {
-        gaudium::logprobs::RowFile::create(Path::new(&v)).map_err(|e| format!("--score-rows {v}: {e}"))
-    }).transpose()?;
     if let [Forced::Ids(ids)] = &force_list[..] {
         params.force_tokens = Some(ids.clone());
         force_list.clear();
@@ -823,11 +836,35 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             return Err("Direct Qwen3 does not build recipes, profile Synapse steps or accept audio".into());
         }
     }
+    let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
+    cfg.q4_save_prefill = save_prefill;
+    cfg.q4_resume_prefill = resume_prefill;
+    cfg.step.profile = profile_windows;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let (direct_options, diagnostic) = {
+        let diagnostic = |options: Qwen4Options| options.diagnostic(
+            &cfg, save_readout.is_some(), cfg.q4_resume_prefill.is_some(), direct_nic.is_some(),
+        );
+        let options = Qwen4Options::choose(
+            direct_g2r1.as_deref(), direct_plan.as_deref(), diagnostic(Qwen4Options::TOKEN).is_some(),
+        )?;
+        (options, diagnostic(options))
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let diagnostic = None;
+
+    // Admission and generation use the same resolved sampler settings.
+    let mut settings = if samplings.is_empty() {
+        vec![params.clone()]
+    } else {
+        samplings.iter().map(|raw| parse_sampling(raw, &params)).collect::<Result<Vec<_>, _>>()?
+    };
     if q4 {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err("Qwen4 direct comparisons require Linux x86-64".into());
         }
-        if resume_prefill.is_some() && profile_windows.iter().any(|w| w.prefill) {
+        if cfg.q4_resume_prefill.is_some() && cfg.step.profile.iter().any(|w| w.prefill) {
             return Err("restored prefixes have no prefill steps to profile".into());
         }
         if spec_method.as_deref().is_some_and(|m| !matches!(m, "dflash2" | "dfusion")) {
@@ -836,24 +873,23 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         if !image_args.is_empty() || vision_max_patches > 0 {
             vision_host = true;
         }
-        check_direct_options(&generation_flags, params.temperature, precision, max_ctx)?;
+        let sample_check = settings.iter().any(|p| p.sample_check);
+        check_direct_options(&generation_flags, settings[0].temperature, precision, max_ctx, diagnostic, sample_check)?;
+        let bf16_keys = kv_dtype == gaudium::verified::KvDtype::KvBf16;
+        if let Some(name) = diagnostic.filter(|_| !bf16_keys || kv_fp8_values == Some(true)) {
+            return Err(format!("{name} runs the diagnostic engine that requires --kv-cache bf16"));
+        }
+        if !bf16_keys {
+            return Err("Qwen4 Direct accepts --kv-cache bf16 or bf16-fp8".into());
+        }
+        if repeat == 0 {
+            return Err("--repeat must be at least 1".into());
+        }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            use gaudium::engine::qwen4::direct::validate_sampler;
-            validate_sampler(&params)?;
-            for raw in &samplings {
-                validate_sampler(&parse_sampling(raw, &params)?)?;
-            }
+        for setting in &settings {
+            qwen4_direct::validate_sampler(setting)?;
         }
     }
-
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let direct_options = gaudium::engine::qwen4::direct::Options::choose(
-        direct_g2r1.as_deref(),
-        direct_plan.as_deref(),
-        save_readout.is_some() || save_prefill.is_some() || resume_prefill.is_some()
-            || !profile_windows.is_empty() || direct_nic.is_some(),
-    )?;
 
     let spec = spec?;
     if (spec.is_embedding || embed_mode) && spec.family != gaudium::model_spec::ModelFamily::Qwen3 {
@@ -906,6 +942,10 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             params.extra_eos_ids.push(id);
         }
     }
+    for setting in &mut settings {
+        setting.penalties = params.penalties.clone();
+        setting.extra_eos_ids.clone_from(&params.extra_eos_ids);
+    }
     // Image input: prepare on the host first, so the tower is planned for these image sizes.
     // `request_images[r]`: the images of request r (request 0, the further token-ID requests in
     // order, then the further text requests in order: the order of `all_prompts` below).
@@ -922,7 +962,7 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             .map(|(_, raw, a)| (*raw, a.clone()))
             .collect();
         request_images.push(gaudium::vision::cli::prepare_cli_images(
-            &model_dir,
+            &cfg.model_dir,
             &args,
             vision_max_patches,
         )?);
@@ -946,7 +986,7 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
     let mut audio_clips: Vec<gaudium::audio::ClipFeatures> = Vec::new();
     if !audio_args.is_empty() {
         let tokens = audio_max_tokens.unwrap_or(gaudium::engine::gemma4::audio::DEFAULT_CLIP_TOKENS);
-        let (dims, budget) = gaudium::engine::gemma4::audio::audio_model(&model_dir, tokens)?
+        let (dims, budget) = gaudium::engine::gemma4::audio::audio_model(&cfg.model_dir, tokens)?
             .ok_or("--audio: this model has no audio input")?;
         for path in &audio_args {
             let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
@@ -1070,10 +1110,7 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         );
     }
 
-    let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
     cfg.max_ctx = max_ctx;
-    cfg.q4_save_prefill = save_prefill;
-    cfg.q4_resume_prefill = resume_prefill;
     // the encoder is planned when a clip is given (a request's clips up to the processor's cut)
     cfg.audio_max_tokens = audio_max_tokens.unwrap_or(if audio_clips.is_empty() {
         0
@@ -1211,14 +1248,11 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         cfg.step.draft_vocab = Some(draft_vocab);
         draft_vocab = 0;
     }
-    if !profile_windows.is_empty() {
+    if !cfg.step.profile.is_empty() && !direct_generation {
         // The profiler template must be in the environment before the device opens, and node
         // names reach the trace only from recipes compiled in this process.
-        if !direct_generation {
-            gaudium::synapse::profiler::setup_env();
-            cfg.no_cache = true;
-        }
-        cfg.step.profile = profile_windows;
+        gaudium::synapse::profiler::setup_env();
+        cfg.no_cache = true;
     }
     cfg.prefill = prefill_opts;
     let with_images: Vec<&gaudium::vision::cli::CliImages> = request_images.iter().flatten().collect();
@@ -1375,6 +1409,20 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         let runs = if width_sweep || sweep_draft_k { 2 } else { samplings.len().max(1) };
         check_forced(&force_list, all_prompts.len(), runs)?;
     }
+    if score_rows_path.is_some() {
+        if settings.iter().any(|setting| !can_score_rows(setting)) {
+            return Err("--score-rows requires greedy sampling without penalties, bias or grammar".into());
+        }
+        for ids in all_prompts.iter().chain(after_ids.iter()) {
+            check_score_ids("prompt", ids, spec.vocab)?;
+        }
+        for ids in params.force_tokens.iter().chain(force_list.iter().filter_map(|f| match f {
+            Forced::Ids(ids) => Some(ids),
+            _ => None,
+        })) {
+            check_score_ids("forced", ids, spec.vocab)?;
+        }
+    }
     if dump_prompt_ids {
         write_prompt_ids(io::stderr().lock(), &all_prompts, after_ids.as_deref())
             .map_err(|e| format!("write prompt IDs: {e}"))?;
@@ -1435,6 +1483,21 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
     let h6 = selection.h6.as_path();
     let engine = selection.target.load_kind(cfg.embed_mode, g4_check)?;
     gaudium::engine::option_support::check_direct_load(&cfg, engine)?;
+    // Check the destination before requesting the device. Publication after
+    // generation is exclusive even if another writer arrives first.
+    if let Some(p) = &score_rows_path {
+        let parent = p.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let metadata = std::fs::metadata(parent)
+            .map_err(|e| format!("--score-rows {}: parent {}: {e}", p.display(), parent.display()))?;
+        if !metadata.is_dir() {
+            return Err(format!("--score-rows {}: parent {} is not a directory", p.display(), parent.display()));
+        }
+        match std::fs::symlink_metadata(p) {
+            Ok(_) => return Err(format!("--score-rows {}: file already exists", p.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("--score-rows {}: {e}", p.display())),
+        }
+    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if selection.target.measures_scales() {
         gaudium::engine::first_scales::ensure(&cfg, h6, false)?;
@@ -1473,8 +1536,8 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             gaudium::engine::qwen3::direct::load(&cfg, h6, q3_nic.as_deref(), cfg.vision_max_patches > 0)?,
         DirectEngine::NemoChonk =>
             gaudium::engine::nemochonk::runtime::engine::open_live_with_nic(&cfg, h6, None, nc_nic.as_deref())?,
-        DirectEngine::Qwen4 => gaudium::engine::qwen4::direct::load_with_profile(
-            &cfg, h6, None, direct_options, save_readout.as_deref(), direct_nic.as_deref(),
+        DirectEngine::Qwen4 => load_qwen4(
+            &cfg, h6, direct_options, save_readout.as_deref(), direct_nic.as_deref(),
         )?,
     };
     if let Some(v) = vision_in {
@@ -1482,14 +1545,6 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
     }
     engine.set_request_audio(audio_clips.clone())?;
 
-    // Sampler settings every request runs under (`--sampling`, else the single base setting).
-    let mut settings: Vec<Qwen3GenParams> = Vec::new();
-    for raw in &samplings {
-        settings.push(parse_sampling(raw, &params)?);
-    }
-    if settings.is_empty() {
-        settings.push(params.clone());
-    }
     // `--sweep-draft-k`: every setting once per listed width (fixed), then with the width policy
     if sweep_draft_k {
         let widths: Vec<u64> = cfg.spec.as_ref().map_or(Vec::new(), |s| s.draft_k.clone());
@@ -1506,6 +1561,13 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
             settings.push(p);
         }
     }
+    let score_rows = score_rows_path
+        .as_deref()
+        .map(|p| {
+            gaudium::logprobs::StagedRows::beside(p)
+                .map_err(|e| format!("--score-rows {}: {e}", p.display()))
+        })
+        .transpose()?;
     let multi = all_prompts.len() * settings.len() > 1 || width_sweep;
     let mut replies: Vec<Vec<i32>> = Vec::new();
     // `--compare-k0`: the K=0 stream of a (request, sampler setting); settings that differ only
@@ -1628,7 +1690,9 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         let mut decoder = StreamDecoder::new(&tok);
         let stdout = io::stdout();
         // step taps (`--context-radar`, `--tap-capture`): this run's readout tap
-        let (mut tapped, mut insight_tap, nll_tap) = tapped_params(params, score_rows.as_ref(), dump_logprobs.unwrap_or(0));
+        let (mut tapped, mut insight_tap, nll_tap) = tapped_params(
+            params, score_rows.as_ref().map(|staged| &staged.rows), dump_logprobs.unwrap_or(0),
+        );
         // Direct manual steering runs on TPC without a NIC readout tap unless radar/probes/NIC were requested.
         let o = gaudium::nic::options::get();
         // NemoChonk only exchanges committed layers for an explicitly tapped request.
@@ -1665,6 +1729,9 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                 }
             },
         )?;
+        if score_rows.is_some() && report.stopped_by_cancel {
+            return Err("--score-rows: generation cancelled".into());
+        }
 
         let tail = decoder.flush();
         if !tail.is_empty() {
@@ -1683,6 +1750,12 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         }
         if let Some(forced) = &params.force_tokens {
             let prefix = teacher_prefix(forced, &report.generated_tokens)?;
+            if score_rows.is_some() && prefix.len() != forced.len() {
+                return Err(format!(
+                    "--score-rows: request {prompt_idx} emitted {} of {} requested reference tokens",
+                    prefix.len(), forced.len(),
+                ));
+            }
             if let (Some(tap), Some(_)) = (&nll_tap, dump_logprobs) {
                 let rows = tap.queue.lock().unwrap();
                 rows.iter().take(prefix.len()).enumerate().for_each(|(i, row)| eprintln!("{}", logprob_line(i, row)));
@@ -1711,11 +1784,11 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
                 );
             }
             if let Some(f) = &score_rows {
-                // TODO(rusty-bends-overhaul): the file holds one row a scored position, in order.
-                scored_rows += report.teacher_nll_count;
-                let rows = f.flush().map_err(|e| format!("write --score-rows: {e}"))?;
-                if rows != scored_rows {
-                    return Err(format!("--score-rows: this engine wrote {rows} rows for {scored_rows} scored positions"));
+                // TODO(rusty-bends-overhaul): the file holds one row per requested reference token, in order.
+                expected_score_rows += forced.len() as u64;
+                let rows = f.rows.flush().map_err(|e| format!("write --score-rows: {e}"))?;
+                if rows != expected_score_rows {
+                    return Err(format!("--score-rows: this engine wrote {rows} rows for {expected_score_rows} requested reference tokens"));
                 }
                 eprintln!("[gaudium] --score-rows: {rows} rows");
             }
@@ -1922,6 +1995,12 @@ pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Res
         {
             return Err(err);
         };
+    }
+    if let (Some(staged), Some(path)) = (score_rows, score_rows_path) {
+        if gaudium::signals::term_requested() {
+            return Err("--score-rows: generation cancelled".into());
+        }
+        staged.publish(&path).map_err(|e| format!("--score-rows {}: {e}", path.display()))?;
     }
     Ok(())
 }
