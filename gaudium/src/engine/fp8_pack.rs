@@ -575,7 +575,14 @@ pub fn read_q3_sites(path: &Path, dir: &Path) -> std::io::Result<ActSites> {
 }
 
 pub(crate) fn q3_scales(path: &Path, dir: &Path, spec: &ModelSpec) -> Result<ActSites, String> {
-    checked_table(path, spec, read_q3_sites(path, dir))
+    let (act, kept) = checked_table(path, spec, read_q3_sites(path, dir))?;
+    if spec.is_moe() && !kept.is_empty() {
+        return Err(format!("{} keeps feed-forward blocks in BF16, which a model with routed experts cannot do", path.display()));
+    }
+    if let Some(site) = kept.iter().find(|s| !s.ends_with("_h2")) {
+        return Err(format!("{} keeps site {site} in BF16; this engine keeps only whole feed-forward blocks", path.display()));
+    }
+    Ok((act, kept))
 }
 
 /// The check that a Direct load of the checkpoint in `dir` makes of its table, for one that is to be kept.
@@ -585,11 +592,11 @@ pub(crate) fn check_direct_table(path: &Path, dir: &Path, spec: &ModelSpec) -> R
     // (the Direct engines of the Qwen families run experts routed only)
     let routed = ModelSpec { moe_routed: spec.is_moe(), ..spec.clone() };
     match spec.family {
-        MuseGlimmer | Gemma4 => load_act_table_kept(path, spec),
-        Qwen4Moe => load_act_table_kept(path, &routed),
-        _ => q3_scales(path, dir, &routed),
+        MuseGlimmer => load_act_table(path, spec).map(drop),
+        Gemma4 => load_act_table_kept(path, spec).map(drop),
+        Qwen4Moe => load_act_table_kept(path, &routed).map(drop),
+        _ => q3_scales(path, dir, &routed).map(drop),
     }
-    .map(drop)
 }
 
 fn checked_table(path: &Path, spec: &ModelSpec, table: std::io::Result<ActSites>) -> Result<ActSites, String> {

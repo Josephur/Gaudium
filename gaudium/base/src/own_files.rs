@@ -1,9 +1,17 @@
-//! Files that several processes may make at the same time: a folder that belongs to one of them, and a
-//! name that the first of them gets.
+//! A folder that belongs to one process among several that work in the same place, and to a program it
+//! starts for as long as that runs.
 use std::fs::{self, File, TryLockError};
 use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+unsafe extern "C" {
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+}
+const F_SETFD: i32 = 2;
 
 /// The file in an [`OwnFolder`] that its process holds locked.
 pub const LOCK: &str = "in-use";
@@ -12,12 +20,12 @@ pub const LOCK: &str = "in-use";
 #[derive(Debug)]
 pub struct OwnFolder {
     root: PathBuf,
-    /// The folder is this process's while the lock is held.
-    _lock: File,
+    /// The folder is in use while the lock is held, here or by a program of [`Self::spawn`].
+    lock: File,
 }
 
 impl OwnFolder {
-    /// A new folder in `place` whose name starts with `prefix`.
+    /// A new folder in `place` whose name starts with `prefix`. An error where files cannot be locked.
     // TODO(rusty-bends-overhaul): no two live values, of any processes, have one folder.
     pub fn new(place: &Path, prefix: &str) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -35,14 +43,30 @@ impl OwnFolder {
                 // (between the two lines above another process took it for one that was left)
                 Err(TryLockError::WouldBlock) => continue,
                 Ok(()) if !root.join(LOCK).exists() => continue,
-                // (where files cannot be locked, nobody clears up either)
-                Ok(()) | Err(TryLockError::Error(_)) => return Ok(Self { root, _lock: lock }),
+                Ok(()) => return Ok(Self { root, lock }),
+                Err(TryLockError::Error(e)) => {
+                    let _ = fs::remove_dir_all(&root);
+                    return Err(e);
+                }
             }
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.root
+    }
+
+    /// Starts `run`, which holds the folder too: if this process is stopped, [`clear_left`] spares the folder
+    /// until that program has ended.
+    // TODO(rusty-bends-overhaul): no folder is cleared up while a program started here can still write into it.
+    pub fn spawn(&self, mut run: Command) -> io::Result<Child> {
+        let lock = self.lock.as_raw_fd();
+        // SAFETY: `fcntl` is allowed between fork and exec, and changes the child's descriptor alone. The file is
+        // open here until the child runs its program.
+        unsafe {
+            run.pre_exec(move || if fcntl(lock, F_SETFD, 0) < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
+        }
+        run.spawn()
     }
 }
 
@@ -64,47 +88,9 @@ pub fn clear_left(place: &Path, prefix: &str) {
     }
 }
 
-/// Gives the finished file `made` the name `path` on the same file system, unless something has that name:
-/// then both stay as they are and the error is `AlreadyExists`.
-// TODO(rusty-bends-overhaul): what has the name `path` is never replaced on a file system with hard links.
-pub fn take_free_name(made: &Path, path: &Path) -> io::Result<()> {
-    match fs::hard_link(made, path) {
-        Ok(()) => fs::remove_file(made),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
-        // a file system without hard links: the name was free a moment ago
-        Err(_) if fs::symlink_metadata(path).is_err() => fs::rename(made, path),
-        Err(e) => Err(e),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_name_goes_to_the_first_file_and_a_folder_to_one_owner() {
-        let place = std::env::temp_dir().join(format!("gaudium-own-files-{}", std::process::id()));
-        fs::create_dir_all(&place).unwrap();
-        let (path, folders) = (place.join("table"), [0; 2].map(|_| OwnFolder::new(&place, "own-").unwrap()));
-        assert_ne!(folders[0].path(), folders[1].path());
-        let made = folders.each_ref().map(|f| f.path().join("made"));
-        for (at, file) in made.iter().enumerate() {
-            fs::write(file, at.to_string()).unwrap();
-        }
-        take_free_name(&made[0], &path).unwrap();
-        assert_eq!(take_free_name(&made[1], &path).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-        assert!(!made[0].exists() && made[1].exists());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "0");
-        // a link that leads nowhere has the name too
-        let link = place.join("link");
-        std::os::unix::fs::symlink(place.join("absent"), &link).unwrap();
-        assert_eq!(take_free_name(&made[1], &link).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-        clear_left(&place, "own-");
-        assert!(folders.iter().all(|f| f.path().exists()), "both are in use");
-        drop(folders);
-        assert_eq!(fs::read_dir(&place).unwrap().count(), 2);
-        fs::remove_dir_all(&place).unwrap();
-    }
 
     #[test]
     fn folders_made_while_others_clear_up_stay_until_they_are_dropped() {

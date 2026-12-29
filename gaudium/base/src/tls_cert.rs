@@ -893,9 +893,8 @@ struct Staged {
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.tmp);
-        }
+        // (a file that took a free name has this one too; one that replaced another has it no more)
+        let _ = fs::remove_file(&self.tmp);
     }
 }
 
@@ -930,7 +929,8 @@ impl Staged {
             }
             self.backup = Some(backup);
         } else {
-            crate::own_files::take_free_name(&self.tmp, &self.path).map_err(fail)?;
+            // (this never replaces a file; on a file system without hard links the run fails)
+            fs::hard_link(&self.tmp, &self.path).map_err(fail)?;
             self.created = true;
         }
         self.committed = true;
