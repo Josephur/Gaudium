@@ -492,3 +492,27 @@ fn direct_ffi_types_are_checked_outside_the_original_planners() {
         assert!(bad.iter().any(|e| e.contains(&edge)), "{bad:#?}");
     }
 }
+
+#[test]
+fn shared_sources_outside_the_crate_are_scanned_through_their_path_overrides() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[
+            ("src/lib.rs", "mod gguf;"),
+            (
+                "src/gguf/mod.rs",
+                r#"#[path = "../../../third_party/./grids/unused/../tables.rs"] mod grids;"#,
+            ),
+            (
+                "../third_party/grids/tables.rs",
+                "use gaudium_card::synapse::graph::GraphBuilder;",
+            ),
+        ],
+    );
+    assert!(tree.files.contains("../third_party/grids/tables.rs"));
+    let found = |reference: usize| {
+        tree.targets(reference)
+            .contains(&segments("gaudium_card::synapse::graph::GraphBuilder"))
+    };
+    assert!((0..tree.references.len()).any(found));
+}

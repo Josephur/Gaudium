@@ -81,7 +81,7 @@ fn marked(why: &str) -> bool {
 }
 
 /// Whether `why` tells of a second failure, behind the first.
-fn left_something(why: &str) -> bool {
+pub(super) fn left_something(why: &str) -> bool {
     [ALSO, "(close: ", "Device cleanup failed"].iter().any(|t| why.contains(t))
 }
 

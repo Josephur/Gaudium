@@ -29,7 +29,7 @@
 use super::direct_close::all;
 use super::direct_files::{self, Disk};
 use super::direct_host::{SavedRows, HostSide};
-use super::direct_refusal::{preparation_failed, ALSO};
+use super::direct_refusal::{left_something, preparation_failed};
 use super::insight::direct::InPlace;
 use super::qwen3::host_tier::Share;
 use super::qwen3::park_tier::{self, HbmCopyStats, ParkPlan, ParkReport, ParkSite, ParkTier, SlotLayout};
@@ -163,6 +163,29 @@ pub(super) fn each<S, I, T>(
     Ok(out)
 }
 
+/// Adds diagnostics without hiding the SDK's error kind from callers.
+pub(super) fn preparation_context(
+    cause: Box<dyn std::error::Error>,
+    describe: impl FnOnce(&dyn std::error::Error) -> String,
+) -> Box<dyn std::error::Error> {
+    #[derive(Debug)]
+    struct Context {
+        message: String,
+        cause: Box<dyn std::error::Error>,
+    }
+    impl std::fmt::Display for Context {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.message)
+        }
+    }
+    impl std::error::Error for Context {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self.cause.as_ref())
+        }
+    }
+    Box::new(Context { message: describe(cause.as_ref()), cause })
+}
+
 /// What `make` prepares of the slots `0 .. ask`, as many as the command space has room for, and
 /// how the first one that has no place there failed. `make` gives back what a slot it cannot
 /// finish took.
@@ -191,8 +214,9 @@ pub(super) fn as_many<S, T>(
 /// (the SDK plans into a smaller run and reports the overflow as a packet length; planning changes no
 /// session state). The caller says before such an error how many `pages available)` there were.
 /// Not where the program that found no room left others behind ([`preparation_failed`]).
+// TODO(rusty-bends-overhaul): a failed rollback never permits a shortage fallback.
 pub(super) fn short_of_pages(e: &str) -> bool {
-    !e.contains(ALSO)
+    !left_something(e)
         && (e.contains(&PacketError::CommandSpace.to_string())
             || e.contains("insufficient contiguous Compact MME table pages")
             || (e.contains("pages available)") && e.contains("invalid packet length or count")))
