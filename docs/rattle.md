@@ -76,7 +76,15 @@ Overrides accept comma-separated exact hex digests and still require valid OpenR
 | Library theorem | `tools/rattle/prove` (`rattle_library`) | `rattle contracts` + `theorem` + `typing` | **No** | Library theorem only (`library_theorem_only`) | Proves `Implements` contract; emits no binary |
 | Proved standalone verdict binary | `rattle_binary(proved = True)` | `rattle verdict --processor x86-64-v3` | Yes | **Yes** (`proved_verdict_binary`, 0 axioms) | **Verified `x86-64-v3` machine code** |
 
-Note that ELF section headers alone cannot establish linker mode: standalone `rattle verdict` binaries use ordinary `.text` (no `.rattle.*` sections), and `rattle verdict --image` produces joined `.rattle.*` sections just like `rattle link --unproved --image`. `tools/rattle/verify --inspect-binary` therefore reports observed ELF sections separately from per-executable provenance and requires a matching `output_sha256`, a consistent `(link_mode, proof_status)` / ELF-layout / `asm_selection` combination, and matching `.unjoined` / `.verdict` sibling digests in `--provenance <binary>.rattle-link.json` before reporting a definitive link mode.
+Note that ELF section headers alone cannot establish linker mode: standalone `rattle verdict` binaries use ordinary `.text` (no `.rattle.*` sections), and `rattle verdict --image` produces joined `.rattle.*` sections just like `rattle link --unproved --image`. `tools/rattle/verify --inspect-binary` therefore reports observed ELF sections separately from per-executable provenance. With `--provenance <binary>.rattle-link.json` it requires a matching `output_sha256`, a known `(link_mode, proof_status)` pair, and an ELF layout and `asm_selection` that the pair allows. It then holds the claim to the files that the build leaves beside the executable:
+
+| Claim | Required beside the executable | Contradicts the claim |
+| --- | --- | --- |
+| `rattle verdict`, `proved_verdict_binary` | `<binary>.verdict`, byte-identical | `<binary>.unproved`, `<binary>.unjoined`, a `<binary>.verdict.axioms` that lists axioms |
+| `rattle build --unproved`, `skipped_proof_binary` | `<binary>.unproved`, byte-identical | `<binary>.verdict`, `<binary>.verdict.axioms`, `<binary>.unjoined` |
+| `rattle link --unproved --image`, `unproved_mixed_host_link` | `unjoined_sha256` and `table_space_bytes` in the record; a `<binary>.unjoined`, if present, must match | `<binary>.verdict`, `<binary>.verdict.axioms`, `<binary>.unproved` |
+
+A record alone is never evidence: a proved claim without its `.verdict`, with a `.unproved` copy beside the binary, or with any other pair of mode and status fails closed. The result lists what was checked. It is a consistency check of files on disk, and does not show that the compiler ran or that a proof was checked. Only a build through `tools/rattle/verify` or `tools/rattle/prove` does that.
 
 ### Running Library Proofs (`tools/rattle/prove`)
 
@@ -88,7 +96,13 @@ JOBS=3 \
 tools/rattle/prove
 ```
 
-`tools/rattle/prove` pins `--@rattle//bazel:rattle=@rattle//:bootstrapped` and uses the Bazel build event file to find the requested target’s `<crate>.typing` and sibling `<crate>.theorem`. It validates the OpenRattle proof envelope (compiler stamp, tail-length footer, and head-to-tail checksum) on both artifacts, binds `.theorem` to `.typing` via matching stamp, identical interface tail, and checked `Rattle-<crate>-crate-typing` module, verifies the sealed link theorem, and counts declarations in `Rattle-<crate>-crate-link-claims`, including numbered pieces. It rejects truncated files, unbound typing, holes, axioms and missing target evidence. Reports contain SHA-256 digests of the inputs and artifacts. The count describes link declarations, which can include compiler-generated obligations. It does not count manually authored invariants.
+`tools/rattle/prove` pins `--@rattle//bazel:rattle=@rattle//:bootstrapped` and uses the Bazel build event file to find the requested target’s `<crate>.typing` and sibling `<crate>.theorem`. [`tools/rattle/theorem.py`](../tools/rattle/theorem.py) then checks both files in full:
+
+- **Integrity.** Each file has the compiler stamp, the tail-length footer, the eight-byte checksum over the head's payload (`compiler/encoding/src/file.rt` of the pinned revision), the 16 bytes that tie the head to the interface behind it, and the interface's own SHA-256 over its table and body. A changed, missing or spliced byte in any of these fails closed.
+- **Two distinct artifacts.** `<crate>.theorem` must record the checked modules `Rattle-<crate>-crate-link` and `-link-claims` and no typing check. `<crate>.typing` must also record `Rattle-<crate>-crate-typing`. Neither file is accepted in place of the other, so a copy of one under the other's name fails.
+- **One proof.** The link record must name the hash of the interface that the file carries. The typing check must have read that interface. Both files must have the same stamp, logic list and interface, and the typing file must repeat the theorem's records.
+
+It then verifies the sealed link theorem and counts the declarations of `Rattle-<crate>-crate-link-claims` in that interface, including numbered pieces. It rejects holes, axioms and missing target evidence. Reports contain SHA-256 digests of the inputs and artifacts. The count describes link declarations, which can include compiler-generated obligations. It does not count manually authored invariants. The payload's encoded proof layers are not decoded: the compiler checked them when it wrote the file, and this tool checks that the bytes are the ones it wrote.
 
 ## 4. Isolated Assembly vs. Reference Qualification (`tools/rattle/verify`)
 
@@ -102,12 +116,14 @@ tools/rattle/verify \
   --jobs 3
 ```
 
-`tools/rattle/verify` checks six distinct items using Bazel BEP evidence, reachability-checked disassembly, and mutation diagnosis:
+`tools/rattle/verify` checks six distinct items using Bazel BEP evidence, run-time evidence of the executed body, and mutation diagnosis.
+
+**Which body runs is measured, not read off a disassembly.** A disassembly can show that the assembly body exists and is reachable, but a wrapper may reach it only for inputs that the fixture never passes. So for each of the three executables the tool requires that the fixture's constant `0x1357_2468` is in the file exactly once, in one instruction of one straight-line body. That body must be exactly the spec's nine instructions (`verified_x86_64_v3_asm`) or a scalar `add`/`lea` body with none of the spec's vector instructions (`reference`). It then replaces the constant in a private copy and runs the copy on the same four fixture vectors. The body counts as executed only if all four output lines move to the replaced constant. A body that no vector enters (`unknown_body_not_executed`), that only some enter (`unknown_ambiguous_dispatch`), a second place that holds the constant (`unknown_ambiguous_bias_sites`) and a body of any other shape all fail closed, with the observed outputs in the message. The evidence covers these four vectors and this fixture only.
 
 1. **`library_theorem_only` (`//:asm_probe_lib`)** checks the exact typing artifact and sealed crate link theorem. The assembly-only fixture has zero separate link-claim declarations. The compiler must still check the assembly proof, with zero open goals and zero axioms.
-2. **`proved_verdict_binary` (`//:asm_probe_proved`)**: verifies `.verdict` SHA-256 matches the published binary, `.theorem` and `.verdict.axioms` have zero axioms, disassembly reachable from `main` executes the exact ordered `x86-64-v3` AVX2 sequence (`mov $0x13572468, %ecx` -> `vmovd` x3 -> `vpaddd %ymm` x2 -> `vmovd` -> `vzeroupper` -> `ret`) inside a single reachable function, and runtime outputs match.
-3. **`skipped_proof_binary` (`//:asm_probe_unproved`)**: verifies `.unproved` matches the published binary (no `.verdict`), reachable disassembly has positive scalar reference evidence (no AVX2 spec instructions), and runtime outputs match.
-4. **`unproved_mixed_host_link` (`mixed/host.c` + `tools/rattle/join-cc`)**: builds in a unique subdirectory under `--work-dir` (never overwriting caller directories), passes objects via whitespace-safe `RATTLE_OBJECTS_FILE`, checks per-executable provenance (`<bin>.rattle-link.json`), confirms reachable disassembly executes the scalar reference body, and confirms matching runtime output.
+2. **`proved_verdict_binary` (`//:asm_probe_proved`)**: requires a `.verdict` byte-identical to the published binary and no `.unproved` beside it, zero axioms in `.theorem` and `.verdict.axioms`, matching runtime outputs, and run-time evidence that every fixture vector executes the exact `x86-64-v3` AVX2 body (`mov $0x13572468, %ecx` -> `vmovd` x3 -> `vpaddd %ymm` x2 -> `vmovd` -> `vzeroupper` -> `ret`).
+3. **`skipped_proof_binary` (`//:asm_probe_unproved`)**: requires a `.unproved` byte-identical to the published binary and no `.verdict` beside it, matching runtime outputs, and run-time evidence that every fixture vector executes the scalar reference body.
+4. **`unproved_mixed_host_link` (`mixed/host.c` + `tools/rattle/join-cc`)**: builds in a unique subdirectory under `--work-dir` (never overwriting caller directories), passes objects via whitespace-safe `RATTLE_OBJECTS_FILE`, checks per-executable provenance (`<bin>.rattle-link.json`), confirms matching runtime output, and requires the same run-time evidence that every fixture vector executes the scalar reference body.
 5. **`negative_proof_control` (`//negative/control:neg_control`)**: positive control must pass cleanly.
 6. **`negative_proof_mutation` (`//negative/mismatch:neg_mismatch`)**: identical crate with a 1-bit constant mutation (`0x1357_2468` -> `0x1357_2469`); must fail specifically on a `RattleTheorem` action with proof-obligation diagnostics (syntax errors, missing imports, `RattleContracts` errors, and OOM/signals are rejected).
 
