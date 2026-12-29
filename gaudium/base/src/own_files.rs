@@ -3,15 +3,11 @@
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
-
-unsafe extern "C" {
-    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
-}
-const F_SETFD: i32 = 2;
+use crate::process::{Child, Command};
+#[cfg(not(feature = "openrattle-native"))]
+use crate::process::InheritFd;
 
 /// The file in an [`OwnFolder`] that its process holds locked.
 pub const LOCK: &str = "in-use";
@@ -60,12 +56,8 @@ impl OwnFolder {
     /// until that program has ended.
     // TODO(rusty-bends-overhaul): no folder is cleared up while a program started here can still write into it.
     pub fn spawn(&self, mut run: Command) -> io::Result<Child> {
-        let lock = self.lock.as_raw_fd();
-        // SAFETY: `fcntl` is allowed between fork and exec, and changes the child's descriptor alone. The file is
-        // open here until the child runs its program.
-        unsafe {
-            run.pre_exec(move || if fcntl(lock, F_SETFD, 0) < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
-        }
+        // SAFETY: the file is open here until the child runs its program.
+        unsafe { run.inherit_fd(self.lock.as_raw_fd()) };
         run.spawn()
     }
 }

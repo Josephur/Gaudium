@@ -1527,6 +1527,7 @@ pub(crate) fn run_direct_worker(entry: fn() -> Result<(), String>) -> i32 {
     crate::signals::install();
     #[cfg(feature = "rattle")]
     crate::panic_guard::this_is_a_worker();
+    direct_owner::tell_stoppable();
     let Err(e) = entry() else { return 0 };
     direct_left::tell_fault();
     eprintln!("Direct worker: {e}");

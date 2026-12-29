@@ -18,6 +18,28 @@ To add a flag or a variable: write its line in `print_usage` (`gaudium/src/main.
 `GAUDIUM_UPDATE_REFERENCE=1 cargo test --test reference_docs` to refresh the copy below, and
 commit both.
 
+## Native engine and CLI
+
+Build the three host libraries with the [G2CFirm SDK](https://github.com/Josephur/G2CFirm-SDK) and the same pinned OpenRattle checkout as the engine. Use Linux x86-64-v3, glibc 2.39 or newer, a C compiler and Python 3.11 or newer. The native compiler can emit AVX2 instructions even outside the assembly kernels. The host and operating system must support this instruction set.
+
+From the project root, set `RATTLE_HOME` to the pinned compiler checkout and `SDK_SOURCE` to the matching SDK checkout. The SDK output directory must be new.
+
+```sh
+work=$(mktemp -d)
+python3 -B "$SDK_SOURCE/scripts/openrattle_sdk.py" "$work/sdk"
+engine=$(tools/rattle/native gaudium --sdk "$work/sdk")
+"$engine" --help
+"$engine"
+checkpoint=$(tools/rattle/native checkpoint)
+tools/rattle/check-checkpoint "$checkpoint" "$engine"
+decoder=$(tools/rattle/native decoder-check)
+"$decoder" --engine "$engine"
+```
+
+This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, inputs, build recipe, executable and decoder table budget.
+
+The decoder check runs the engine's own child entry point under its normal limits and compares decoded H.264 and HEVC pixels. These commands need no accelerator. The executable uses an unproved native link. Proofs for selected decisions do not cover assembly, the complete host image, device execution or firmware. Keep the ordinary release for serving until matched device qualification is complete.
+
 ## Native checkpoint tool
 
 With `RATTLE_HOME` pointing to the pinned OpenRattle source checkout, run `tools/rattle/native checkpoint` at the repository root. The last line names the binary. The driver compiles the shared files, text, token-ID parsing and frozen decision sources directly with OpenRattle. It uses the system C linker for the host image and writes a JSON build record beside the executable. Cargo and a device installation are unnecessary for this tool.
@@ -78,8 +100,11 @@ the exec handoff. The native fixtures exercise a full descriptor table, automati
 closed streams, inherited signals, both launch paths and repeated failed lookups.
 
 A child inherits the launching thread's signal mask and starts with the default action for SIGPIPE.
-The native OpenRattle launcher also unblocks SIGTERM and restores its default action for a queue
-waiter. The Cargo launcher arms the waiter's parent-death signal and leaves its signal mask unchanged.
+For a queue waiter both launchers also unblock SIGTERM and restore its default action, so that its
+owner's stop and the parent-death signal always end it. Both builds check that a child is asked to
+stop only once it handles SIGTERM and then ends by its own handler, and that direct termination stops
+reaching it once reaped. Whether a child is still there is asked of the kernel through its handle,
+which takes no descriptor and no procfs. A child counts as there until its last thread has ended.
 
 Captured helper output is limited to 16 MiB per stream in the native backend. A read failure or overflow stops and reaps the child. Worker sockets and redirected files do not use these capture buffers. The host link and process operations are outside the proof scope.
 
@@ -3100,6 +3125,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_TEST_CARDS` | `media::probe::tests::every_open_card_answers_for_itself` (`--ignored`, opens the cards) | The compute nodes of the cards to open, separated by commas (`/dev/accel/accel2,/dev/accel/accel5`): each one's own control node must answer for it, and with several open a question that names none must be refused. Only inside a job that holds these cards. |
 | `GAUDIUM_TEST_TABLE_DIR` | `engine::qwen4_ple::tests::a_card_that_reads_the_one_table` (`--ignored`) | Folder of the small checkpoint whose lookup table is read. Set by the test that starts this one as a process of its own |
 | `GAUDIUM_TEST_PANIC_SERVER` | the tests in `src/server/panic_tests.rs` (feature `rattle-trial`) | Set by the tests themselves for the processes they start: the case, its limits and its folder. |
+| `GAUDIUM_TEST_DIRECT_PREFIX_CLOSE_CASE` | `engine::direct_prefix::tests::direct_prefix_card_open_guard_child` (feature `rattle`) | Set by the test `direct_prefix_executes_openrattle_before_card_open_and_falls_back_after` for the processes it starts: which implementation plans the transfers (`rattle`, `both` or `rust`). |
 | `GAUDIUM_TEST_UP_TO_THE_GRANT` | the tests `a_load_reads_every_header_ahead_of_the_grant` | Set by the test itself for the process it starts: the folder with the damaged weight files. |
 | `GAUDIUM_CALIBRATION_PROGRESS_TEST` | `cli::commands::tests::fp8_calibration_progress_survives_broken_stderr` | Set by the test for its subprocesses to select a working or broken stderr stream. |
 | `GAUDIUM_FIRST_SCALES_BROKEN_STDERR_TEST` | `engine::first_scales::tests::calibration_diagnostics_are_best_effort_when_stderr_breaks` | Set by the test for its subprocess with broken stderr. |
