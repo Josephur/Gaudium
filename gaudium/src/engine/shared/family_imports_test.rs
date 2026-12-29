@@ -147,7 +147,10 @@ fn engine_rule(from: &[String], to: &[String]) -> Option<&'static str> {
     let target = family(to);
     let shared = starts(from, "engine::shared");
     let planner = planning(from);
-    if target.is_some() && source != target && (source.is_some() || shared || planner) {
+    if target.is_some()
+        && source != target
+        && (source.is_some() || shared || planner || starts(to, "engine::qwen4::direct::device"))
+    {
         return Some("sibling family dependency");
     }
     if ((source.is_some() || shared) && starts(to, "engine::direct_worker"))
@@ -453,7 +456,20 @@ fn family_and_planning_checks_follow_aliases_and_path_overrides() {
                 "src/engine.rs",
                 r##"
             pub mod qwen3 { use crate::registry::Picture::ResidentSession; }
-            pub mod shared { pub use crate::registry::Picture as Hidden; }
+            pub mod qwen4 {
+                pub mod direct {
+                    pub mod device { pub use crate::engine::shared::lease::Lease; }
+                }
+            }
+            pub mod shared {
+                pub use crate::registry::Picture as Hidden;
+                pub mod lease { pub struct Lease; }
+            }
+            mod direct_owner {
+                use super::qwen4::direct::device as legacy;
+                use super::shared::lease::Lease;
+                fn hold(_: legacy::Lease, _: Lease) {}
+            }
             pub mod direct_plans {
                 fn with_alias() {
                     use crate::registry as facade;
@@ -493,6 +509,7 @@ fn family_and_planning_checks_follow_aliases_and_path_overrides() {
     for (at, path) in [
         ("engine::qwen3", "engine::qwen_image::ResidentSession"),
         ("engine::shared", "engine::qwen_image"),
+        ("engine::direct_owner", "engine::qwen4::direct::device::Lease"),
         ("engine::qwen_image::helpers", "engine::qwen3"),
         (
             "engine::qwen_image::helpers",
@@ -516,6 +533,7 @@ fn family_and_planning_checks_follow_aliases_and_path_overrides() {
             "::Span",
             "::Node",
             "::scal",
+            "engine::direct_owner] -> engine::shared::lease",
             "server::images] -> engine::qwen_image"
         ]
         .iter()
