@@ -38,23 +38,49 @@ fn words(launch: &str, pci: &str, module: Option<u8>) -> Result<Vec<String>, Str
     Ok(launch.split_whitespace().map(|w| w.replace("{pci}", pci).replace("{module}", &module)).collect())
 }
 
+/// Removes parent card-selection environment variables from a PCI-selected worker or calibration
+/// command so the child uses only the card `GAUDIUM_CARD_LAUNCH` exposes, never the parent's
+/// default card (`GAUDIUM_CARD_CONTROL` / `GAUDI_CARD_ACCEL_INDEX`) or multi-card `GAUDIUM_CARDS`.
+// TODO(rusty-bends-overhaul): a PCI-selected child never inherits the parent's default card node
+// or multi-card list.
+pub fn clear_parent_card_env(cmd: &mut Command) {
+    cmd.env_remove("GAUDIUM_CARDS")
+        .env_remove(crate::media::probe::CARD_CONTROL_ENV)
+        .env_remove(crate::media::probe::ACCEL_INDEX_ENV);
+}
+
 /// This program as a worker for the load `cfg`, on the card it names.
 pub fn program(cfg: &EngineConfig) -> Result<Command, String> {
+    let own = || std::env::current_exe().map_err(|e| format!("this program's file: {e}"));
+    program_with(
+        cfg,
+        std::env::var(LAUNCH).ok().as_deref(),
+        own,
+        &pci::resolve_pci_cards,
+    )
+}
+
+pub(crate) fn program_with(
+    cfg: &EngineConfig,
+    launch: Option<&str>,
+    own_exe: impl FnOnce() -> Result<PathBuf, String>,
+    resolve: &dyn Fn(&[pci::PciAddr]) -> Result<Vec<pci::CardDeviceInfo>, String>,
+) -> Result<Command, String> {
     let Some(list) = cfg.cards.as_deref() else { return Ok(Command::new("/proc/self/exe")) };
-    let of = served(Some(list))?;
+    let of = count(Some(list), launch)?;
     let cards = pci::parse_pci_list(list)?;
     let card = cards.get(cfg.card_at.as_ref().map_or(0, |s| s.at)).ok_or_else(|| format!("no card {:?} of {of}", cfg.card_at))?;
-    let known = pci::resolve_pci_cards(std::slice::from_ref(card))?;
-    let launch = std::env::var(LAUNCH).map_err(|e| format!("{LAUNCH}: {e}"))?;
-    let words = words(&launch, &card.canonical(), known.first().and_then(|c| c.module_id))?;
+    let known = resolve(std::slice::from_ref(card))?;
+    let launch = launch.ok_or_else(|| format!("{LAUNCH} is not set"))?;
+    let words = words(launch, &card.canonical(), known.first().and_then(|c| c.module_id))?;
     let (first, rest) = words.split_first().ok_or_else(|| format!("{LAUNCH} is empty"))?;
     // (the launcher is a program of its own: /proc/self would be it)
-    let own = std::env::current_exe().map_err(|e| format!("this program's file: {e}"))?;
+    let own = own_exe()?;
     if !own.is_file() {
         return Err(format!("{} was replaced since the start; start the server again to use several cards", own.display()));
     }
     let mut cmd = Command::new(first);
-    cmd.env_remove("GAUDIUM_CARDS");
+    clear_parent_card_env(&mut cmd);
     cmd.args(rest).arg(own);
     Ok(cmd)
 }
@@ -103,6 +129,8 @@ pub fn on_each(cfg: &EngineConfig, mut host: Option<Box<dyn Owner>>, load: &(dyn
     let shared_limit = crate::engine::direct_hbm::limit_opt_for(cfg)?;
     let board = BoardFile::new();
     let share = host.as_ref().map_or_else(Default::default, |h| h.share());
+    #[cfg(test)]
+    let test_probes = crate::engine::direct_hbm::snapshot_test_probes();
     let engines: Vec<Result<Box<dyn GenEngine>, String>> = std::thread::scope(|scope| {
         let each: Vec<_> = (0..cards.len())
             .map(|at| {
@@ -111,7 +139,15 @@ pub fn on_each(cfg: &EngineConfig, mut host: Option<Box<dyn Owner>>, load: &(dyn
                     hbm_limit_bytes: shared_limit,
                     ..cfg.clone()
                 };
-                scope.spawn(move || load(&own))
+                #[cfg(test)]
+                let probes = test_probes.clone();
+                scope.spawn(move || {
+                    #[cfg(test)]
+                    if let Some(fixture) = probes {
+                        return crate::engine::direct_hbm::with_test_probes(fixture, || load(&own));
+                    }
+                    load(&own)
+                })
             })
             .collect();
         each.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("its load panicked".into()))).collect()
@@ -183,5 +219,46 @@ mod tests {
         seen.sort();
         assert_eq!(seen, [0, 1, 2]);
         assert_eq!(on_each(&cfg, None, &|_| Ok(super::super::users::tests::echo())).unwrap().lanes(), 3);
+    }
+
+    #[test]
+    fn on_each_propagates_test_probes_and_shared_min_limit_to_worker_threads() {
+        use crate::engine::direct_hbm::{limit_for, limit_of, with_test_probes, TestFixture, TEST_CARD_BYTES};
+        const G: u64 = 1 << 30;
+        let card96 = TEST_CARD_BYTES;
+        let card48 = 48 * G;
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(card96)), ("02:00.0", 1, Some(card48))],
+            Err("this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL".into()),
+        );
+        with_test_probes(fixture, || {
+            let cfg = EngineConfig {
+                cards: Some("01:00.0,02:00.0".into()),
+                ..EngineConfig::new(Default::default(), Default::default())
+            };
+            let seen_limits = std::sync::Mutex::new(Vec::new());
+            let engine = on_each(&cfg, None, &|own| {
+                // Both `own.hbm_limit_bytes` and `direct_hbm::limit_for(own)` inside the spawned
+                // loader thread must see the fixture and agree on the 48 GiB minimum.
+                let probed = limit_for(own)?;
+                seen_limits.lock().unwrap().push((own.hbm_limit_bytes, probed));
+                Ok(super::super::users::tests::echo())
+            })
+            .unwrap();
+            assert_eq!(engine.lanes(), 2);
+            let got = seen_limits.into_inner().unwrap();
+            assert_eq!(got, vec![(Some(limit_of(card48)), limit_of(card48)); 2]);
+
+            // Missing PCI card refuses before any loader thread runs.
+            let missing = EngineConfig {
+                cards: Some("01:00.0,09:00.0".into()),
+                ..EngineConfig::new(Default::default(), Default::default())
+            };
+            let miss_pci = pci::PciAddr::parse("09:00.0").unwrap().canonical();
+            let err = on_each(&missing, None, &|_| panic!("loader must not run on missing card"))
+                .err()
+                .unwrap();
+            assert!(err.contains(&miss_pci) && err.contains("not found"), "{err}");
+        });
     }
 }

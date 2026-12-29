@@ -58,6 +58,10 @@ pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String>
     if shared {
         return Err(format!("FP8 weights need a table of activation scales, {}, and this server gets its card from a queue: make the table once with `{by_hand}`", table.display()));
     }
+    if cfg.cards.is_some() {
+        // Verify selected PCI cards exist and report HBM before creating any probe file or child.
+        super::direct_hbm::card_dram_for(super::direct_hbm::placement_of(cfg))?;
+    }
     // (before minutes of card time: the place takes a file)
     let dir = table.parent().ok_or("a table without a folder")?;
     let probe = dir.join(format!(".writable-{}", std::process::id()));
@@ -66,8 +70,7 @@ pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String>
     })?;
     eprintln!("[gaudium] first start of {model} with FP8 weights: measuring its activation scales. This loads the model once in BF16 and happens only once");
     let start = std::time::Instant::now();
-    let mut run = Command::new(std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?);
-    run.arg("--fp8-calibrate").arg("--model").arg(&cfg.model_dir).arg("--kernels").arg(&cfg.kernels_dir).arg(flag).arg(h6).arg("--out").arg(&table);
+    let mut run = calibration_command(cfg, flag, h6, &table)?;
     // (the card's setup of the model's own worker, which a server that also runs others names apart)
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let _copy = super::direct_owner::one_lane_environment(&mut run, &spec)?;
@@ -77,6 +80,69 @@ pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String>
     }
     eprintln!("[gaudium] activation scales of {model} measured in {:.0} s, kept in {}", start.elapsed().as_secs_f64(), table.display());
     Ok(())
+}
+
+/// Builds the `--fp8-calibrate` child command for `cfg`. When `cfg.cards` names a PCI placement,
+/// routes through `multi_card::seat::program` so the calibration child runs on the alias's own
+/// selected card and does not inherit the parent's default card control variables.
+fn calibration_command(cfg: &EngineConfig, flag: &str, h6: &Path, table: &Path) -> Result<Command, String> {
+    let own = || std::env::current_exe().map_err(|e| format!("this program's path: {e}"));
+    #[cfg(target_os = "linux")]
+    {
+        calibration_command_with(
+            cfg,
+            flag,
+            h6,
+            table,
+            std::env::var(super::multi_card::seat::LAUNCH).ok().as_deref(),
+            own,
+            &super::multi_card::pci::resolve_pci_cards,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if cfg.cards.is_some() {
+            return Err("--cards needs Linux".into());
+        }
+        let mut run = Command::new(own()?);
+        run.arg("--fp8-calibrate")
+            .arg("--model")
+            .arg(&cfg.model_dir)
+            .arg("--kernels")
+            .arg(&cfg.kernels_dir)
+            .arg(flag)
+            .arg(h6)
+            .arg("--out")
+            .arg(table);
+        Ok(run)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn calibration_command_with(
+    cfg: &EngineConfig,
+    flag: &str,
+    h6: &Path,
+    table: &Path,
+    launch: Option<&str>,
+    own_exe: impl FnOnce() -> Result<PathBuf, String>,
+    resolve: &dyn Fn(&[super::multi_card::pci::PciAddr]) -> Result<Vec<super::multi_card::pci::CardDeviceInfo>, String>,
+) -> Result<Command, String> {
+    let mut run = if cfg.cards.is_some() {
+        super::multi_card::seat::program_with(cfg, launch, own_exe, resolve)?
+    } else {
+        Command::new(own_exe()?)
+    };
+    run.arg("--fp8-calibrate")
+        .arg("--model")
+        .arg(&cfg.model_dir)
+        .arg("--kernels")
+        .arg(&cfg.kernels_dir)
+        .arg(flag)
+        .arg(h6)
+        .arg("--out")
+        .arg(table);
+    Ok(run)
 }
 
 #[cfg(test)]
@@ -164,5 +230,81 @@ mod tests {
             assert!(e.contains("--fp8-calibrate") && e.contains("--g4-direct") && e.contains("queue"), "{e}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ensure_refuses_missing_pci_card_before_probe_or_spawn() {
+        use super::super::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use super::super::multi_card::pci::PciAddr;
+
+        let dir = std::env::temp_dir().join(format!("gaudium-first-scales-pci-{}", std::process::id()));
+        let model = dir.join("M");
+        std::fs::create_dir_all(&model).unwrap();
+        let text = r#""hidden_size": 2560, "intermediate_size": 10240, "num_attention_heads": 8,
+            "num_key_value_heads": 2, "num_global_key_value_heads": null, "sliding_window": 512,
+            "attention_k_eq_v": false, "hidden_size_per_layer_input": 256,
+            "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 18"#;
+        std::fs::write(model.join("config.json"), super::super::gemma4::tests::spec_json(text, 42, 6)).unwrap();
+
+        let mut cfg = EngineConfig::new(model, "kernels".into());
+        cfg.precision = WeightPrecision::Fp8All;
+        cfg.cards = Some("09:00.0".into());
+        if fp8_pack::configured_act(&cfg).is_none() {
+            let fixture = TestFixture::from_cards(
+                &[("01:00.0", 0, Some(TEST_CARD_BYTES))],
+                Err("ambiguous default control".into()),
+            );
+            let miss = PciAddr::parse("09:00.0").unwrap().canonical();
+            let err = with_test_probes(fixture, || ensure(&cfg, Path::new("h6"), false)).unwrap_err();
+            assert!(err.contains(&miss) && err.contains("not found"), "{err}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn calibration_command_uses_selected_pci_card_and_drops_parent_card_env() {
+        use super::super::multi_card::pci::{CardDeviceInfo, PciAddr};
+
+        let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+        cfg.cards = Some("02:00.0".into());
+        let card_b = PciAddr::parse("02:00.0").unwrap().canonical();
+        let own = || std::env::current_exe().map_err(|e| e.to_string());
+        let resolve = |requested: &[PciAddr]| -> Result<Vec<CardDeviceInfo>, String> {
+            Ok(requested
+                .iter()
+                .map(|pci| CardDeviceInfo {
+                    pci: pci.clone(),
+                    accel_index: 1,
+                    module_id: Some(1),
+                    compute_node: PathBuf::from("/dev/accel/accel1"),
+                    control_node: PathBuf::from("/dev/accel/accel_controlD1"),
+                })
+                .collect())
+        };
+        let cmd = calibration_command_with(
+            &cfg,
+            "--g4-direct",
+            Path::new("h6"),
+            Path::new("scales.txt"),
+            Some("card-launcher --only {pci} --"),
+            own,
+            &resolve,
+        )
+        .unwrap();
+        assert_eq!(cmd.get_program(), "card-launcher");
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a| a == &card_b), "expected {card_b} in {args:?}");
+        assert!(args.iter().any(|a| a == "--fp8-calibrate"), "{args:?}");
+        for key in [
+            "GAUDIUM_CARDS",
+            crate::media::probe::CARD_CONTROL_ENV,
+            crate::media::probe::ACCEL_INDEX_ENV,
+        ] {
+            assert!(
+                cmd.get_envs().any(|(k, v)| k == key && v.is_none()),
+                "expected {key} removed from calibration command"
+            );
+        }
     }
 }

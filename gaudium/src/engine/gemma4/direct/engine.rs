@@ -404,4 +404,44 @@ mod tests {
         let told = EngineConfig { park: None, park_told: Some(all.parked()), prefix_slots: all.slots, ..cfg.clone() };
         assert_eq!(of(&told, 97_536 * MIB).lanes, all.lanes);
     }
+
+    #[test]
+    fn gemma4_card_bytes_resolves_per_placement_and_caps() {
+        use crate::engine::direct_hbm::{limit_of, with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::engine::multi_card::pci::PciAddr;
+        const G: u64 = 1 << 30;
+        let card96 = TEST_CARD_BYTES;
+        let card48 = 48 * G;
+        let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
+        let cfg_of = |cards: Option<&str>, cap: Option<u64>| {
+            let mut c = EngineConfig::new("m".into(), "k".into());
+            c.cards = cards.map(str::to_owned);
+            c.hbm_limit_bytes = cap;
+            c
+        };
+
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(card96)), ("02:00.0", 1, Some(card48))],
+            Err(ambiguous.into()),
+        );
+        with_test_probes(fixture, || {
+            assert!(card_bytes(&cfg_of(None, None)).unwrap_err().contains(ambiguous));
+            assert_eq!(card_bytes(&cfg_of(Some("01:00.0"), None)), Ok(Some(limit_of(card96))));
+            assert_eq!(card_bytes(&cfg_of(Some("02:00.0"), None)), Ok(Some(limit_of(card48))));
+            assert_eq!(card_bytes(&cfg_of(Some("01:00.0,02:00.0"), None)), Ok(Some(limit_of(card48))));
+            assert_eq!(card_bytes(&cfg_of(Some("01:00.0"), Some(40 * G))), Ok(Some(40 * G)));
+            let miss = PciAddr::parse("09:00.0").unwrap().canonical();
+            let err = card_bytes(&cfg_of(Some("09:00.0"), None)).unwrap_err();
+            assert!(err.contains(&miss) && err.contains("not found"), "{err}");
+        });
+
+        let single = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(card96))],
+            Ok(Some(std::path::PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(single, || {
+            assert_eq!(card_bytes(&cfg_of(None, None)), Ok(Some(limit_of(card96))));
+            assert_eq!(card_bytes(&cfg_of(None, Some(40 * G))), Ok(Some(40 * G)));
+        });
+    }
 }

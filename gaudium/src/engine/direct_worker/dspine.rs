@@ -1992,6 +1992,22 @@ mod tests {
         assert_eq!(round(&dspine).unwrap().park_told, Some((2, 114_688)));
         dspine.park = (2, 0);
         assert!(round(&dspine).is_err());
+        dspine.park = (0, 0);
+        // the resolved HBM cap survives the open frame, and the worker never inherits parent cards
+        for cap in [None, Some(48 << 30)] {
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut w = Link::new(a).unwrap();
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.cards = Some("02:00.0".into());
+            cfg.hbm_limit_bytes = cap;
+            dspine.open(&mut w, &cfg).unwrap();
+            w.flush().unwrap();
+            let mut child = EngineConfig::new("model".into(), "kernels".into());
+            child.cards = Some("01:00.0".into());
+            configure(&mut Link::new(b).unwrap(), &mut child).unwrap();
+            assert_eq!(child.hbm_limit_bytes, cap);
+            assert_eq!(child.cards, None);
+        }
     }
 
     #[test]

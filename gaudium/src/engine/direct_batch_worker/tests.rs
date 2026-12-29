@@ -1717,3 +1717,42 @@ fn steer_auto_wire_round_trip_and_verdict_persists_across_runs() {
         "first run must probe Mode::Auto and resumed run must reuse the armed verdict as fixed dose"
     );
 }
+
+#[test]
+fn batch_open_frame_carries_hbm_limit_and_clears_cards() {
+    const PROFILE: WorkerProfile = WorkerProfile {
+        version: u64::from_le_bytes(*b"HBMCAP01"),
+        worker_arg: "--test-hbm-cap-worker",
+        long_name: "HBM cap test",
+        short_name: "HBM cap",
+        environment: Environment::Inherited,
+        predicted_position: false,
+        dense_conversion: false,
+    };
+    let spec = crate::engine::qwen4::tests::spec_35b();
+    for cap in [None, Some(48u64 << 30)] {
+        let (parent, child) = UnixStream::pair().unwrap();
+        let mut tx = Link::new(parent).unwrap();
+        let mut rx = Link::new(child).unwrap();
+        let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+        cfg.max_ctx = 8192;
+        cfg.lanes = 2;
+        cfg.cards = Some("02:00.0".into());
+        cfg.hbm_limit_bytes = cap;
+        client::send_open_frame(&mut tx, PROFILE, direct_owner::OPEN, &cfg, 2, false, false, None, None, &spec).unwrap();
+
+        let open = rx.code().unwrap();
+        assert_eq!(open, direct_owner::OPEN);
+        let version = rx.recv_u64().unwrap();
+        let mut seen = None;
+        let err = serve_open_in(PROFILE, &mut rx, None, version, |opening, _| {
+            seen = Some((opening.cfg.hbm_limit_bytes, opening.cfg.cards.clone(), opening.lanes));
+            Err("inspected".into())
+        })
+        .unwrap_err();
+        assert_eq!(err, "inspected");
+        assert_eq!(seen, Some((cap, None, 2)));
+        assert_eq!(tx.code().unwrap(), ERROR);
+        assert_eq!(tx.recv_text().unwrap(), "inspected");
+    }
+}

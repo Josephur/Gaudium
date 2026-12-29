@@ -3595,20 +3595,27 @@ mod tests {
 
             // Spanning unequal cards (96 GiB + 48 GiB) plans against the 48 GiB minimum,
             // refusing a 35B BF16 load that cannot fit the smaller card.
-            let span = serving_lanes(&base_cfg(Some("01:00.0,02:00.0"), None), &spec, false);
-            let small = serving_lanes(&base_cfg(Some("02:00.0"), None), &spec, false);
-            assert!(
-                span.as_ref().map_or(true, |(b, _)| *b > limit_of(card48)),
-                "unequal span must not claim to fit 48 GiB: {span:?}"
-            );
-            assert_eq!(span.is_ok(), small.is_ok());
+            let span_err = serving_lanes(&base_cfg(Some("01:00.0,02:00.0"), None), &spec, false)
+                .expect_err("unequal 96+48 GiB span must refuse 35B BF16 load");
+            assert!(crate::engine::direct_hbm::is_no_room(&span_err), "{span_err}");
+            let small_err = serving_lanes(&base_cfg(Some("02:00.0"), None), &spec, false)
+                .expect_err("48 GiB card must refuse 35B BF16 load");
+            assert!(crate::engine::direct_hbm::is_no_room(&small_err), "{small_err}");
 
-            // A tighter user cap on the 96 GiB card is respected too.
-            let capped = serving_lanes(&base_cfg(Some("01:00.0"), Some(40 * G)), &spec, false);
-            assert!(
-                capped.as_ref().map_or(true, |(b, _)| *b > 40 * G),
-                "user cap must tighten planning: {capped:?}"
-            );
+            // A tighter user cap on the 96 GiB card must be enforced (an ignored cap would fit).
+            let cap40_err = serving_lanes(&base_cfg(Some("01:00.0"), Some(40 * G)), &spec, false)
+                .expect_err("40 GiB user cap must refuse 35B BF16 load");
+            assert!(crate::engine::direct_hbm::is_no_room(&cap40_err), "{cap40_err}");
+            let tight_cap = bytes96 - 1;
+            match serving_lanes(&base_cfg(Some("01:00.0"), Some(tight_cap)), &spec, false) {
+                Ok((bytes_capped, _)) => {
+                    assert!(
+                        bytes_capped <= tight_cap,
+                        "tight cap must bound planned bytes: {bytes_capped} > {tight_cap}"
+                    );
+                }
+                Err(e) => assert!(crate::engine::direct_hbm::is_no_room(&e), "{e}"),
+            }
 
             // Missing PCI card and unreadable control node fail closed before device open.
             let p_miss = crate::engine::multi_card::pci::PciAddr::parse("09:00.0").unwrap().canonical();

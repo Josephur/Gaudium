@@ -70,16 +70,26 @@ pub(crate) fn assume(bytes: u64) {
 }
 
 #[cfg(not(test))]
-fn live_dram_at(node: &Path) -> Option<u64> {
+fn live_pci_dram_at(node: &Path) -> Option<u64> {
+    // Never cache PCI lookups by dynamic `/dev/accel/accel_controlDN` path:
+    // accel numbering can shift across driver reloads (`multi_card::pci`).
+    probe::probe_hw_media_at(node).map(|p| p.dram_size_bytes)
+}
+
+#[cfg(not(test))]
+fn live_default_dram_at(node: &Path) -> Option<u64> {
     card_bytes(&CARDS, node, || probe::probe_hw_media_at(node).map(|p| p.dram_size_bytes)).ok()
 }
 
 #[cfg(not(test))]
-fn live_probes() -> Probes<'static> {
+fn live_probes(placement: Placement<'_>) -> Probes<'static> {
     Probes {
         discover: &pci::discover_accel_cards,
         default_control: &probe::control_node,
-        dram_at: &live_dram_at,
+        dram_at: match placement {
+            Placement::Pci(_) => &live_pci_dram_at,
+            Placement::Default => &live_default_dram_at,
+        },
     }
 }
 
@@ -169,6 +179,13 @@ pub(crate) fn has_test_probes() -> bool {
     {
         false
     }
+}
+
+/// Snapshot of the current thread's [`TestFixture`] so scoped worker threads (e.g. `seat::on_each`)
+/// can inherit host-test card fixtures without mutating global state.
+#[cfg(test)]
+pub(crate) fn snapshot_test_probes() -> Option<TestFixture> {
+    TEST_PROBES.with(|cell| cell.borrow().clone())
 }
 
 fn apply_cap(usable: u64, user_cap: Option<u64>) -> u64 {
@@ -282,7 +299,7 @@ pub(crate) fn resolve_pci_cards_dram(requested: &[PciAddr]) -> Result<Vec<(CardD
     }
     #[cfg(not(test))]
     {
-        resolve_pci_cards_dram_with(requested, &live_probes())
+        resolve_pci_cards_dram_with(requested, &live_probes(Placement::Pci("")))
     }
     #[cfg(test)]
     {
@@ -317,7 +334,7 @@ pub(crate) fn card_dram_for(placement: Placement<'_>) -> Result<Option<u64>, Str
             }
             return Ok(Some(bytes));
         }
-        resolve_card_dram_with(placement, &live_probes())
+        resolve_card_dram_with(placement, &live_probes(placement))
     }
 }
 
@@ -344,7 +361,7 @@ pub(crate) fn limit_opt_for(cfg: &EngineConfig) -> Result<Option<u64>, String> {
             }
             return Ok(Some(apply_cap(limit_of(bytes), cfg.hbm_limit_bytes)));
         }
-        resolve_limit_opt_with(placement, cfg.hbm_limit_bytes, &live_probes())
+        resolve_limit_opt_with(placement, cfg.hbm_limit_bytes, &live_probes(placement))
     }
 }
 
@@ -371,7 +388,7 @@ pub(crate) fn limit_for_placement(
             }
             return Ok(apply_cap(limit_of(bytes), user_cap));
         }
-        resolve_limit_with(placement, user_cap, &live_probes())
+        resolve_limit_with(placement, user_cap, &live_probes(placement))
     }
 }
 
@@ -742,5 +759,41 @@ mod tests {
             // Explicit PCI card still succeeds independently of the broken default control.
             assert_eq!(card_dram_for(Placement::Pci("01:00.0")), Ok(Some(card96)));
         });
+    }
+
+    #[test]
+    fn pci_resolution_does_not_cache_by_dynamic_control_node_across_swaps() {
+        const G: u64 = 1 << 30;
+        let card96 = TEST_CARD_BYTES;
+        let card48 = 48 * G;
+        let state = std::cell::RefCell::new(TestFixture::from_cards(
+            &[("01:00.0", 0, Some(card96)), ("02:00.0", 1, Some(card48))],
+            Err("ambiguous".into()),
+        ));
+        let dram_reads = std::cell::Cell::new(0usize);
+        let discover = || Ok(state.borrow().cards.clone());
+        let default_control = || state.borrow().default_control.clone();
+        let dram_at = |node: &Path| {
+            dram_reads.set(dram_reads.get() + 1);
+            state.borrow().dram_by_node.get(node).copied()
+        };
+        let probes = Probes {
+            discover: &discover,
+            default_control: &default_control,
+            dram_at: &dram_at,
+        };
+
+        assert_eq!(resolve_card_dram_with(Placement::Pci("01:00.0"), &probes), Ok(Some(card96)));
+        assert_eq!(resolve_card_dram_with(Placement::Pci("02:00.0"), &probes), Ok(Some(card48)));
+        assert_eq!(dram_reads.get(), 2);
+
+        // Simulate a driver reload swapping accel0 and accel1 between the two PCI addresses.
+        *state.borrow_mut() = TestFixture::from_cards(
+            &[("01:00.0", 1, Some(card96)), ("02:00.0", 0, Some(card48))],
+            Err("ambiguous".into()),
+        );
+        assert_eq!(resolve_card_dram_with(Placement::Pci("01:00.0"), &probes), Ok(Some(card96)));
+        assert_eq!(resolve_card_dram_with(Placement::Pci("02:00.0"), &probes), Ok(Some(card48)));
+        assert_eq!(dram_reads.get(), 4, "PCI lookups must re-read fresh DRAM size after node swap");
     }
 }

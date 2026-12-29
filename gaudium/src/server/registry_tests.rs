@@ -1569,6 +1569,7 @@ mod direct_binding {
         let two = crate::engine::nemochonk::cards::pci::parse_pci_list(TWO).unwrap();
         let route = crate::server::direct::Route::NemoChonk {
             alias: "nano".into(), h6: common_h6.clone(), profile: None, bytes: 1, per_card_bytes: vec![1, 1],
+            per_card_usable: vec![1, 1],
             formats: crate::engine::nemochonk::cards::stage_loader::StageFormats::BF16, cards: two,
             transport: crate::engine::nemochonk::cards::transport::TransportConfig::default().kind, options_off: Vec::new(),
         };
@@ -1635,12 +1636,12 @@ mod direct_binding {
         let request = json::parse_json(&line).unwrap();
         let small = before / 2;
         for (room, fits) in [(card, true), (small, false)] {
-            let got = add_with_capacity(&mut cfg.clone(), &reg, &request, Some(&mut of()), true, &|_| Ok(Some(room)));
+            let got = add_with_capacity(&mut cfg.clone(), &reg, &request, Some(&mut of()), true, &|_, _| Ok(Some(room)));
             assert_eq!(got.is_ok(), fits, "{got:?}");
             assert!(got.err().is_none_or(|e| e.contains("card memory") || e.contains("does not fit")));
         }
         publish(&reg, "pending", &kept("bf16")).unwrap();
-        assert!(restore_from_with_capacity(&mut cfg.clone(), &reg, Some(&mut of()), &|_| Ok(Some(small))).is_err());
+        assert!(restore_from_with_capacity(&mut cfg.clone(), &reg, Some(&mut of()), &|_, _| Ok(Some(small))).is_err());
 
         // a server that gets its card from a queue measures nothing, so there the table is missing
         let mut queued = cfg.clone();
@@ -1718,6 +1719,80 @@ mod direct_binding {
         queued.card_queue = Some(crate::server::card_queue::tests::test_config(&root.0));
         assert!(run(&queued, Ok(()), Ok(Some(card))).unwrap_err().contains("by hand"));
         assert_eq!(*steps.borrow(), ["measure"]);
+    }
+
+    /// An FP8 alias without scales that names a missing PCI card is refused by per-alias capacity
+    /// resolution with zero calibration calls; a valid PCI card passes that alias's own `cards` to
+    /// the calibration callback.
+    #[test]
+    fn measure_first_refuses_missing_pci_card_before_measuring() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::engine::multi_card::pci::PciAddr;
+        use crate::server::direct::measure_first;
+        use std::cell::{Cell, RefCell};
+
+        if alone_with(&[("GAUDIUM_TEST_ALONE", "fp8-pci-start")]).is_some() {
+            return;
+        }
+        let (_root, _reg, q3_dir, _mg_dir, q3_h6, _common_h6, mut cfg) = direct_site("measure-first-pci");
+        cfg.per_model[0].1.cards = Some("01:00.0".into());
+        first_fp8(&mut cfg, "fp8");
+        cfg.models.push(ModelSpecEntry { id: "fp8".into(), dir: q3_dir });
+        cfg.per_model[1].1.max_ctx = Some(8192);
+        cfg.per_model[1].1.cards = Some("09:00.0".into());
+
+        let q3 = ["first".to_string(), "fp8".to_string()];
+        let owners = q3_owner(&q3, q3_h6);
+        crate::server::direct::prepare(&mut cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+        assert!(crate::engine::first_scales::needed(&engine_of(&cfg, "fp8")));
+
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES))],
+            Err("this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL".into()),
+        );
+        let measured = Cell::new(0usize);
+        let seen_cards = RefCell::new(Vec::<Option<String>>::new());
+        let miss = PciAddr::parse("09:00.0").unwrap().canonical();
+
+        with_test_probes(fixture, || {
+            let err = measure_first(
+                &cfg,
+                &owners,
+                [None, None],
+                &|| Ok(()),
+                &crate::server::context::capacity_for,
+                &|c, _, _| {
+                    measured.set(measured.get() + 1);
+                    seen_cards.borrow_mut().push(c.cards.clone());
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("fp8") && err.contains(&miss) && err.contains("not found"),
+                "expected alias + missing PCI error, got: {err}"
+            );
+            assert_eq!(measured.get(), 0, "calibration must never run on a missing PCI card");
+
+            // Switching fp8 to the present 96 GiB card runs calibration once with fp8's own cards.
+            cfg.per_model[1].1.cards = Some("01:00.0".into());
+            let left = measure_first(
+                &cfg,
+                &owners,
+                [None, None],
+                &|| Ok(()),
+                &crate::server::context::capacity_for,
+                &|c, _, _| {
+                    measured.set(measured.get() + 1);
+                    seen_cards.borrow_mut().push(c.cards.clone());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(left.is_empty());
+            assert_eq!(measured.get(), 1);
+            assert_eq!(*seen_cards.borrow(), vec![Some("01:00.0".to_string())]);
+        });
     }
 
     /// The kept drafter of an entry counts only where the command line names no other and no own MTP head; a

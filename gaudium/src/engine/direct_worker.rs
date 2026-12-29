@@ -62,14 +62,26 @@ const LOCAL_DIAGNOSTICS: &[&str] = &[
     "GAUDIUM_Q4_CAPTURE_HOT",
 ];
 
-/// `command` with the settings of a worker and no others.
-fn settings(command: Command, profile: Option<&Path>) -> Command {
+/// `command` with the settings of a worker and no others. When `pci_selected` is true (a worker
+/// placed on a PCI card via `seat::program`), parent default card-selection variables are dropped
+/// so the child uses only the card its launcher exposes.
+fn settings_for(command: Command, profile: Option<&Path>, pci_selected: bool) -> Command {
     for &key in LOCAL_DIAGNOSTICS {
         if std::env::var_os(key).is_some() {
             eprintln!("[direct] {key} is set in the parent only. The isolated Qwen worker ignores it.");
         }
     }
-    settings_from(command, profile, |key| std::env::var_os(key))
+    let mut cmd = settings_from(command, profile, |key| std::env::var_os(key));
+    if pci_selected {
+        crate::engine::multi_card::seat::clear_parent_card_env(&mut cmd);
+    }
+    cmd
+}
+
+/// `command` with the settings of a worker and no others (default card inherited).
+#[cfg(test)]
+fn settings(command: Command, profile: Option<&Path>) -> Command {
+    settings_for(command, profile, false)
 }
 
 fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Command {
@@ -297,7 +309,11 @@ fn spawn(
     // fd 0 is a private full-duplex socket, fd 1 a *read-only* duplicated
     // coefficient file. This supports the launcher's anonymous H6 memfd
     // without copying it to disk. All diagnostics go to the service stderr.
-    let mut cmd = settings(crate::engine::multi_card::seat::program(cfg)?, profile);
+    let mut cmd = settings_for(
+        crate::engine::multi_card::seat::program(cfg)?,
+        profile,
+        cfg.cards.is_some(),
+    );
     // (a load planned with more room for commands opens through a copy of its profile that has it)
     let wide = if cfg.more_commands.unwrap_or(0) > 0 {
         let routed = spec.is_moe();
@@ -562,10 +578,14 @@ fn the_switch_of_the_reports_reaches_the_worker() {
     assert!(command(None).get_envs().any(|(key, value)| key == ENV && value.is_some_and(|v| v == "1")));
 }
 
+#[cfg(test)]
+static CARD_ENV_LOCK: Mutex<()> = Mutex::new(());
+
 /// A worker that does not get these would not know which of several cards is its own.
 #[cfg(test)]
 #[test]
 fn the_card_of_the_server_reaches_the_worker() {
+    let _guard = CARD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // (no other test reads the control node's name: it is put back at once)
     for (key, value) in [(crate::media::probe::ACCEL_INDEX_ENV, "3"), (crate::media::probe::CARD_CONTROL_ENV, "scan:/tmp/none")] {
         let before = std::env::var_os(key);
@@ -577,4 +597,79 @@ fn the_card_of_the_server_reaches_the_worker() {
         }
         assert!(passed, "{key}");
     }
+}
+
+/// A PCI-selected worker (both single-lane Qwen and batch/Glimmer via `seat::program`) must drop
+/// the parent's default card-selection variables so the child never resolves card A when admitted
+/// on card B.
+#[cfg(test)]
+#[test]
+fn a_pci_selected_worker_drops_the_parents_default_card() {
+    use crate::engine::multi_card::{pci::{CardDeviceInfo, PciAddr}, seat};
+    use std::path::PathBuf;
+
+    let _guard = CARD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let vars = [
+        (crate::media::probe::CARD_CONTROL_ENV, "/dev/accel/accel_controlD0"),
+        (crate::media::probe::ACCEL_INDEX_ENV, "0"),
+        ("GAUDIUM_CARDS", "01:00.0"),
+    ];
+    struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for (k, v) in &self.0 {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+    let _restore = Restore(vars.iter().map(|&(k, v)| {
+        let prev = std::env::var_os(k);
+        std::env::set_var(k, v);
+        (k, prev)
+    }).collect());
+
+    let mut cfg = EngineConfig::new("m".into(), "k".into());
+    cfg.cards = Some("02:00.0".into());
+    let card_b = PciAddr::parse("02:00.0").unwrap();
+    let card_b_str = card_b.canonical();
+    let own = || std::env::current_exe().map_err(|e| e.to_string());
+    let resolve = |requested: &[PciAddr]| -> Result<Vec<CardDeviceInfo>, String> {
+        Ok(requested
+            .iter()
+            .map(|pci| CardDeviceInfo {
+                pci: pci.clone(),
+                accel_index: 1,
+                module_id: Some(1),
+                compute_node: PathBuf::from("/dev/accel/accel1"),
+                control_node: PathBuf::from("/dev/accel/accel_controlD1"),
+            })
+            .collect())
+    };
+    let launch = Some("card-launcher --only {pci} --");
+    let batch_cmd = seat::program_with(&cfg, launch, own, &resolve).unwrap();
+    let single_cmd = settings_for(
+        seat::program_with(&cfg, launch, own, &resolve).unwrap(),
+        None,
+        cfg.cards.is_some(),
+    );
+
+    for (label, cmd) in [("batch/glimmer seat::program", &batch_cmd), ("single-lane direct_worker", &single_cmd)] {
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a| a == &card_b_str), "{label}: expected {card_b_str} in {args:?}");
+        for &(key, _) in &vars {
+            let entry = cmd.get_envs().find(|(k, _)| *k == key);
+            assert!(
+                matches!(entry, Some((_, None))),
+                "{label}: expected {key} to be explicitly removed, got {entry:?}"
+            );
+        }
+    }
+
+    // Without --cards, single-lane worker still inherits the parent's default card.
+    let default_cmd = settings_for(Command::new("/proc/self/exe"), None, false);
+    assert!(default_cmd.get_envs().any(|(k, v)| k == crate::media::probe::CARD_CONTROL_ENV && v == Some(std::ffi::OsStr::new("/dev/accel/accel_controlD0"))));
+    assert!(default_cmd.get_envs().any(|(k, v)| k == crate::media::probe::ACCEL_INDEX_ENV && v == Some(std::ffi::OsStr::new("0"))));
 }

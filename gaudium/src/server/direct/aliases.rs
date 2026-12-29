@@ -104,10 +104,13 @@ pub(in crate::server) enum Route {
         alias: String,
         h6: PathBuf,
         profile: Option<PathBuf>,
-        /// Peak HBM bytes across all stages (checked against per-card capacity in `fits`).
+        /// Peak HBM bytes across all stages.
         bytes: u64,
         /// Per-card HBM bytes for each stage `0..N`.
         per_card_bytes: Vec<u64>,
+        /// Per-card usable Direct-SCAL HBM budget for each stage `0..N` (from each card's own
+        /// probed DRAM minus `SCAL_POOLS`).
+        per_card_usable: Vec<u64>,
         formats: crate::engine::nemochonk::cards::stage_loader::StageFormats,
         cards: Vec<crate::engine::nemochonk::cards::pci::PciAddr>,
         transport: crate::engine::nemochonk::cards::transport::TransportKind,
@@ -137,6 +140,31 @@ impl Route {
     // TODO(rusty-bends-overhaul): a plan passes here exactly when `direct_hbm::check_free` lets the
     // load plan it, and a refused plan holds no kept prompt position (`direct_prefix::fit_kept`).
     fn fits(&self, id: &str, capacity: Option<u64>) -> Result<u64, String> {
+        // A split multi-card NemoChonk placement checks each stage against its own card's usable
+        // HBM budget, so a valid placement across unequal cards (e.g. 60 + 20 GiB on 96 + 48 GiB)
+        // is not refused by comparing the largest stage to the smallest card.
+        if let Self::NemoChonk { bytes, per_card_bytes, per_card_usable, cards, .. } = self {
+            if !per_card_bytes.is_empty() && per_card_bytes.len() == per_card_usable.len() {
+                for (i, (&stage_bytes, &stage_usable)) in per_card_bytes.iter().zip(per_card_usable).enumerate() {
+                    let usable = if per_card_bytes.len() == 1 {
+                        capacity
+                            .map(crate::engine::direct_hbm::limit_of)
+                            .map_or(stage_usable, |c| stage_usable.min(c))
+                    } else {
+                        stage_usable
+                    };
+                    if stage_bytes > usable {
+                        use crate::engine::direct_hbm::gib;
+                        let card = cards.get(i).map(|c| format!(" on card {c}")).unwrap_or_default();
+                        return Err(format!(
+                            "{id} stage {i}{card} needs {:.2} GiB of card memory with these settings, {:.0} MiB more than the {:.2} GiB a load may use. Choose a smaller context, or leave out its images or its drafter.",
+                            gib(stage_bytes), ((stage_bytes - usable) as f64 / (1u64 << 20) as f64).ceil(), gib(usable)
+                        ));
+                    }
+                }
+                return Ok(*bytes);
+            }
+        }
         let bytes = match self {
             Self::Refused(why) => return Err(why.clone()),
             Self::Qwen4 { bytes, .. } | Self::Q4Batch { bytes, .. } | Self::DSpine { bytes, .. } | Self::Q3Batch { bytes, .. } | Self::Glimmer { bytes, .. } | Self::Gemma4 { bytes, .. } | Self::Inkling2 { bytes, .. } | Self::NemoChonk { bytes, .. } => *bytes,
@@ -1976,6 +2004,8 @@ pub(in crate::server) fn routes_of(
                 Route::planned(id, plan, |(p, decision, formats)| {
                     let per_card_bytes: Vec<u64> =
                         p.placement.stages.iter().map(|s| s.total_hbm_bytes).collect();
+                    let per_card_usable: Vec<u64> =
+                        p.placement.stages.iter().map(|s| s.usable_hbm_bytes).collect();
                     let bytes = per_card_bytes.iter().copied().max().unwrap_or(0);
                     let route_profile = if decision.nic_cores_available_for_tools {
                         profile.clone()
@@ -1989,6 +2019,7 @@ pub(in crate::server) fn routes_of(
                         profile: route_profile,
                         bytes,
                         per_card_bytes,
+                        per_card_usable,
                         cards: p.cards,
                         transport: p.transport,
                         options_off: {
@@ -2773,5 +2804,66 @@ mod tests {
             c.lanes = 2;
             assert!(validate_dspine(&c).is_err());
         }
+    }
+
+    #[test]
+    fn nemochonk_route_fits_checks_each_stage_against_its_own_card_budget() {
+        use crate::engine::direct_hbm::limit_of;
+        use crate::engine::nemochonk::cards::{
+            pci::PciAddr,
+            stage_loader::StageFormats,
+            transport::TransportConfig,
+        };
+        const G: u64 = 1 << 30;
+        let card96 = 96 * G;
+        let card48 = 48 * G;
+        let c0 = PciAddr::parse("01:00.0").unwrap();
+        let c1 = PciAddr::parse("02:00.0").unwrap();
+        let make_nc = |per_card_bytes: Vec<u64>, per_card_usable: Vec<u64>, cards: Vec<PciAddr>| {
+            let peak = per_card_bytes.iter().copied().max().unwrap_or(0);
+            Route::NemoChonk {
+                alias: "nc".into(),
+                h6: "h6".into(),
+                profile: None,
+                bytes: peak,
+                per_card_bytes,
+                per_card_usable,
+                formats: StageFormats::BF16,
+                cards,
+                transport: TransportConfig::default().kind,
+                options_off: Vec::new(),
+            }
+        };
+
+        // 60 GiB on card 0 (96 GiB) + 20 GiB on card 1 (48 GiB) fits, even though the minimum
+        // scalar card capacity across the two cards is 48 GiB.
+        let fits_unequal = make_nc(
+            vec![60 * G, 20 * G],
+            vec![limit_of(card96), limit_of(card48)],
+            vec![c0.clone(), c1.clone()],
+        );
+        assert_eq!(fits_unequal.fits("nc", Some(card48)), Ok(60 * G));
+        assert!(fits_unequal.check_memory("nc", Some(card48)).is_ok());
+
+        // 60 GiB on card 0 (96 GiB) + 50 GiB on card 1 (48 GiB) exceeds stage 1's card budget.
+        let overflows_stage1 = make_nc(
+            vec![60 * G, 50 * G],
+            vec![limit_of(card96), limit_of(card48)],
+            vec![c0.clone(), c1.clone()],
+        );
+        let err = overflows_stage1.fits("nc", Some(card48)).unwrap_err();
+        assert!(
+            err.contains("nc stage 1") && err.contains(&c1.canonical()),
+            "expected stage 1 card refusal, got: {err}"
+        );
+
+        // Single-card NemoChonk still respects a tighter scalar capacity cap.
+        let single_nc = make_nc(vec![60 * G], vec![limit_of(card96)], vec![c0]);
+        assert!(single_nc.fits("nc", Some(card96)).is_ok());
+        assert!(single_nc.fits("nc", Some(card48)).is_err());
+
+        // Replicated families (whole model copy per card) still enforce the smallest card's budget.
+        let q4_60g = Route::Qwen4 { h6: "h6".into(), profile: None, bytes: 60 * G };
+        assert!(q4_60g.fits("q4", Some(card48)).is_err());
     }
 }
