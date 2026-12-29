@@ -4108,6 +4108,26 @@ mod prompt_tests {
         Ok(())
     }
 
+    #[test]
+    fn a_target_only_load_does_not_prefill_drafter_context() -> Result<()> {
+        use super::super::engine::Proposals;
+
+        for (model, _) in [tests::model_8b(), tests::model(false)] {
+            for source in [Proposals::Plain, Proposals::Seed { width: 7 }] {
+                for context in [4096, 12_288] {
+                    let (_, layout) = source.layout_observed(&model, context, true, true, false, None)?;
+                    assert!(source.target_only() && layout.seed);
+                    for drafts in [false, true] {
+                        for keeps_prompt in [false, true] {
+                            assert!(!prefill_needs_drafter(&layout, drafts, keeps_prompt));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Every buffer the runtime names is in the layouts it runs, for a target with a recurrence
     /// and for one without. The drafter's buffers are only in a drafter's layout.
     #[test]
