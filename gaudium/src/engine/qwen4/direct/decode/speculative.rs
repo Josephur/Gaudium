@@ -299,7 +299,7 @@ pub(super) fn run(
     #[cfg(feature = "rapid-family")] rapid: Option<&crate::engine::rapid_family::Config>,
 ) -> Result<()> {
     let root = &load.model;
-    let group = group_of(&cfg, load.taps.is_some(), load.steer.is_some())?;
+    let group = group_of(&cfg, load.taps.is_some() || load.capture.is_some(), load.steer.is_some())?;
     let limit = match load.hbm_limit {
         Some(limit) => limit,
         None => crate::engine::direct_hbm::limit()?,
@@ -386,6 +386,7 @@ pub(super) fn run(
             .taps
             .map(|plan| owner.bind_taps(plan, &verified, &load.kernels, &load.model))
             .transpose()?;
+        let mut capture = load.capture.map(|p| owner.bind_capture(p)).transpose()?;
         let loaded = owner.add_prompt_widths(&setup)?;
         if let Some(t) = load.batch.and_then(|b| b.rows()) {
             if !loaded.contains(&t) {
@@ -446,6 +447,7 @@ pub(super) fn run(
                     budget,
                     remote,
                     taps.as_mut(),
+                    capture.as_mut(),
                     || request.cancel.load(Ordering::Relaxed) || crate::signals::term_requested(),
                     |id| request.token(id),
                 ),
