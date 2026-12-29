@@ -26,7 +26,7 @@ use crate::engine::{
     direct_host::{self, Copies, HostSide, LaneRows, SavedRows},
     direct_image::ImageLimits,
     direct_dense,
-    direct_lanes::{copy_pages, LaneEngine, LaneKeep, LaneLoop, LanePace, LaneStage, Refused, StagePairs, Stride, Verified, Way, Ask},
+    direct_lanes::{copy_pages, LaneEngine, LaneKeep, LaneLoop, LanePace, LaneProgress, LaneStage, Refused, StagePairs, Stride, Verified, Way, Ask},
     direct_fp8::{self, CastShape},
     direct_load,
     direct_owner::LaneViews,
@@ -3809,20 +3809,11 @@ impl LaneEngine for Engine<'_, '_> {
         self.download(self.lanes.layout.logits_out)
     }
 
-    fn lane_admitted(&mut self, lane: usize, prompt_len: usize) {
-        self.views.admit(self.runner.live, lane, prompt_len);
-    }
-
-    fn lane_drafted(&mut self, drafts: usize) {
-        self.views.drafted(drafts);
-    }
-
-    fn lane_advanced(&mut self, lane: usize, pos: usize, elapsed: Duration) {
-        self.views.advanced(self.runner.live, lane, pos, elapsed);
+    fn progress(&mut self) -> LaneProgress<'_> {
+        (&mut self.views, self.runner.live)
     }
 
     fn lane_retired(&mut self, lane: usize) {
-        self.views.retire(self.runner.live, lane);
         if let Some((rt, st)) = &mut self.steer {
             let s = &mut *self.runner.s;
             st.retire_lane(lane, || rt.retire_lane(s, lane));
@@ -3856,10 +3847,6 @@ impl LaneEngine for Engine<'_, '_> {
         } else {
             Ok(false)
         }
-    }
-
-    fn lanes_stepped(&mut self) {
-        self.views.completed(self.runner.live);
     }
 
     fn lanes_cleared(&mut self) {

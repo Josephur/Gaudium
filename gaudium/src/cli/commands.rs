@@ -870,9 +870,9 @@ pub(super) fn run_embed_with(
     if precision == WeightPrecision::Lbf16 {
         return Err("--precision lbf16 is currently only wired for Direct Muse Glimmer (not embeddings)".into());
     }
-    let task = turn.explicit_task();
+    let (task, live) = (turn.explicit_task(), !mock_engine);
     if !task {
-        turn.begin()?;
+        turn.begin_as(live)?;
     }
 
     if texts.is_empty() {
@@ -900,7 +900,7 @@ pub(super) fn run_embed_with(
         Some(selected)
     };
     if task {
-        turn.begin()?;
+        turn.begin_as(live)?;
     }
     let tok = text.tokenizer_for(&spec)?;
     let mut cfg = Qwen3Config::new(model_dir.clone(), kernels_dir);

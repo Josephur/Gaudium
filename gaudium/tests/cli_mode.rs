@@ -409,32 +409,32 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
     // well-formed settings are read as before
     assert_refused(&["--generate", "--sampling", "0.7:40:0.9:0.05:7:1:0", "--invalid-test-argument"], "unknown argument");
     assert_refused(&["--serve", "--stop-limit", "320", "--stop-limit", "5", "--invalid-test-argument"], "unknown --serve flag");
-    // and a whole line of DFusion's options that is in order passes DFusion validation:
-    // without retired front flags it reaches what the run lacks next; with retired
-    // `--check-placement` it hits retirement without creating any directory.
+    // and a whole line of DFusion's options that is in order passes: the run ends at what it
+    // lacks next, a generation refuses the global option it does not take, and a retired one is
+    // refused by its name
     let whole = ["--dfusion-file", "absent", "--dfusion-max-rank", "64", "--dfusion-rank", "48", "--dfusion-sensor", "mW:absent", "--dfusion-power", "30W"];
     // without `--kernels`, `--serve` fails preflight before global setup creates placement state
-    let no_kernels = [&["--check-placement", path, "--serve"][..], &whole[..]].concat();
+    let no_kernels = [&["--flight-recorder", path, "--serve"][..], &whole[..]].concat();
     assert_refused(&no_kernels, "missing --kernels");
     assert!(!dir.exists(), "{no_kernels:?} created {path}");
     let df_model = Checkpoint::qwen3("dfusion-whole");
     let df_alias = format!("a={}", df_model.path());
-    for (mode, rest, by) in [
-        ("--generate", &["--prompt-file", "absent"][..], "GENERATE FAIL: read --prompt-file absent"),
+    let serve = ["--model", df_alias.as_str(), "--kernels", "absent", "--h6", "absent", "--q3-direct-model", "a"];
+    let prompt = ["--prompt-file", "absent"];
+    let (record, retired) = (["--flight-recorder", path], ["--check-placement", path]);
+    for (front, mode, rest, by) in [
         // (only an alias an option names takes a server's other global options)
-        ("--serve", &["--model", df_alias.as_str(), "--kernels", "absent", "--h6", "absent", "--q3-direct-model", "a"][..], "--q3-direct-model needs an H6 file"),
+        (&record[..], "--serve", &serve[..], "--q3-direct-model needs an H6 file"),
+        (&retired, "--serve", &serve, "--check-placement has been retired"),
+        (&record, "--generate", &prompt, "FAIL: Direct requires --generate first"),
+        (&retired, "--generate", &prompt, "--check-placement has been retired"),
+        (&[], "--generate", &prompt, "GENERATE FAIL: read --prompt-file absent"),
     ] {
-        let args = [&[mode][..], &whole[..], rest].concat();
+        let args = [front, &[mode], &whole[..], rest].concat();
         let result = output(&args);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(!result.status.success() && stderr.contains(by), "{args:?}: {:?} {stderr}", result.status);
-        assert!(!stderr.contains("DFusion"), "{args:?}: {stderr}");
-
-        let retired_args = [&["--check-placement", path, mode][..], &whole[..], rest].concat();
-        let retired = output(&retired_args);
-        let retired_err = String::from_utf8_lossy(&retired.stderr);
-        assert_eq!(retired.status.code(), Some(2), "{retired_args:?}: {retired_err}");
-        assert!(retired_err.contains("--check-placement has been retired") && !dir.exists(), "{retired_args:?}: {retired_err}");
+        assert!(!stderr.contains("DFusion") && !dir.exists(), "{args:?}: {stderr}");
     }
 }
 
@@ -505,7 +505,7 @@ fn standalone_direct_accepts_load_threads_and_refuses_other_global_options() {
     assert_eq!(with_threads.status, control.status, "{with_threads:?}");
     assert_eq!(with_threads.stderr, control.stderr);
 
-    args.splice(2..2, ["--check-placement", placement.to_str().unwrap()]);
+    args.splice(2..2, ["--flight-recorder", placement.to_str().unwrap()]);
     let refused = output(&args);
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert_eq!(refused.status.code(), Some(2), "{stderr}");
@@ -748,10 +748,12 @@ fn explicit_tasks_refuse_malformed_options_before_model_access() {
     ] {
         assert_refused(args, error);
     }
+    // (an offline build takes the global option, and the value of another names no engine)
     assert_refused(
         &[
             "--no-comm-layer",
             "--generate",
+            "--build-cache",
             "--prompt-file",
             "--q4-direct",
         ],
@@ -1030,8 +1032,8 @@ fn recipe_build_spellings_are_retired_before_reading_inputs() {
     }
 }
 
-/// A missing checkpoint ends every spelling of a generation with no score file, and the task
-/// before a global option takes effect.
+/// A missing checkpoint ends every spelling of a generation with no score file, before a global
+/// option takes effect.
 #[test]
 fn a_missing_checkpoint_publishes_no_score_file() {
     let work = Checkpoint::empty("missing-model");
@@ -1052,21 +1054,18 @@ fn a_missing_checkpoint_publishes_no_score_file() {
         "--score-rows",
         scores.to_str().unwrap(),
     ];
-    for mode in ["run", "--generate"] {
-        let args = [&[mode][..], &common].concat();
-        assert_refused(&args, "no config.json or params.json in");
-        assert!(!scores.exists(), "{mode}");
-    }
-    let run_with_front = [&["--flight-recorder", recorder.to_str().unwrap(), "run"][..], &common].concat();
-    assert_refused(&run_with_front, "no config.json or params.json in");
-    assert!(!scores.exists() && !recorder.exists());
-    // Retired `--check-placement` must never create a directory on either spelling.
-    for (mode, expected) in [
-        ("run", "no config.json or params.json in"),
-        ("--generate", "--check-placement has been retired"),
+    let record = ["--flight-recorder", recorder.to_str().unwrap()];
+    let retired = ["--check-placement", placement.to_str().unwrap()];
+    // `run` looks at the checkpoint first. `--generate` cannot, and refuses the option by itself.
+    for (front, mode, by) in [
+        (&record[..], "run", "no config.json or params.json in"),
+        (&record, "--generate", "without global runtime options"),
+        (&retired, "run", "no config.json or params.json in"),
+        (&retired, "--generate", "--check-placement has been retired"),
+        (&[], "--generate", "no config.json or params.json in"),
     ] {
-        let args = [&["--check-placement", placement.to_str().unwrap(), mode][..], &common].concat();
-        assert_refused(&args, expected);
+        assert_refused(&[front, &[mode], &common].concat(), by);
+        assert!(!recorder.exists());
         assert!(!scores.exists() && !placement.exists(), "{mode}");
     }
 }
@@ -1516,7 +1515,7 @@ fn automatic_serving_admits_routed_weight_patches_and_keeps_standalone_guards() 
     for front in [
         &["--weight-patch", absent.to_str().unwrap()][..],
         &["--allow-runtime-patch", absent.to_str().unwrap()],
-        &["--check-placement", placement.to_str().unwrap()],
+        &["--flight-recorder", placement.to_str().unwrap()],
     ] {
         let diag_q4 = output(&[
             front,
@@ -1674,7 +1673,7 @@ fn load_threads_is_allowed_on_direct_embed_and_calibration_while_other_globals_s
         (
             &["--load-threads", "4", "--check-placement", place_s][..],
             &["run", "--model", q3.path(), "--kernels", "absent", "--q3-direct", "absent", "--prompt", "text"][..],
-            "without global runtime options",
+            "--check-placement has been retired",
         ),
         (
             &["--load-threads", "4", "--no-comm-layer"],
@@ -1684,7 +1683,7 @@ fn load_threads_is_allowed_on_direct_embed_and_calibration_while_other_globals_s
         (
             &["--load-threads", "4", "--check-placement", place_s],
             &["--serve", "--model", &named_q3, "--kernels", "absent", "--q3-direct", "absent"],
-            "without global runtime options",
+            "--check-placement has been retired",
         ),
         (
             &["--load-threads", "4", "--weight-patch", edit_s],
@@ -1873,92 +1872,92 @@ fn legacy_routed_selectors_and_legacy_serve_preflight_match_actual_routes() {
     }
 
     // 2. Genuinely standalone routes and missing NIC profiles still fail before global setup
-    //    on BOTH `serve` and `--serve` (no placement dir created, no patch file read).
+    //    on BOTH `serve` and `--serve` (no global option in effect, no patch file read).
     for mode in ["serve", "--serve"] {
         for (front, cmd, expected) in [
             // Standalone Q3 (`--q3-direct` without DFusion on one model)
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s][..],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s][..],
                 &["--q3-direct", "absent", "--model", &named_q3, "--kernels", "absent"][..],
                 "without global runtime options",
             ),
             (
-                &["--allow-runtime-patch", absent_s, "--check-placement", place_s],
+                &["--allow-runtime-patch", absent_s, "--flight-recorder", place_s],
                 &["--q3-direct", "absent", "--model", &named_q3, "--kernels", "absent"],
                 "without global runtime options",
             ),
             // Standalone diagnostic Q4 (both explicit `--q4-direct` and inferred `--h6`)
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s],
                 &["--q4-direct", "absent", "--q4-direct-plan", "windowed", "--model", &named_q4, "--kernels", "absent"],
                 "without global runtime options",
             ),
             (
-                &["--allow-runtime-patch", absent_s, "--check-placement", place_s],
+                &["--allow-runtime-patch", absent_s, "--flight-recorder", place_s],
                 &["--h6", "absent", "--q4-direct-plan", "windowed", "--model", &named_q4, "--kernels", "absent"],
                 "without global runtime options",
             ),
             // A routed server takes weight edits, and no other option a Direct owner does not take:
             // explicit `--g4-direct`, multi-model `--q3-direct` and an inferred single alias
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s],
                 &["--g4-direct", "absent", "--model", &named_g4, "--kernels", "absent"],
                 "without global runtime options",
             ),
             (
-                &["--allow-runtime-patch", absent_s, "--check-placement", place_s],
+                &["--allow-runtime-patch", absent_s, "--flight-recorder", place_s],
                 &["--q3-direct", "absent", "--model", &named_q3, "--model", &named_q3_b, "--kernels", "absent"],
                 "without global runtime options",
             ),
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s],
                 &["--h6", "absent", "--model", &named_q3, "--kernels", "absent"],
                 "without global runtime options",
             ),
             // Explicit routed `--g4-direct` with taps but no `--direct-nic`
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s, "--context-radar"],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s, "--context-radar"],
                 &["--g4-direct", "absent", "--model", &named_g4, "--kernels", "absent"],
                 "Direct NIC taps require --direct-nic",
             ),
             // Inferred routed alias with taps but no NIC profile (Q3 and Q4)
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s, "--context-radar"],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s, "--context-radar"],
                 &["--h6", "absent", "--model", &named_q3, "--kernels", "absent"],
                 "Direct NIC taps require --direct-nic",
             ),
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s, "--context-radar"],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s, "--context-radar"],
                 &["--h6", "absent", "--model", &named_q4, "--kernels", "absent"],
                 "Direct NIC taps require --q4-direct-nic",
             ),
             // Missing inferred H6 on both `serve` and `--serve`
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s],
                 &["--model", &named_q3, "--kernels", "absent"],
                 "Direct needs an H6 file",
             ),
             // Missing `--kernels` on both `serve` and `--serve`
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s],
                 &["--model", &named_q3],
                 "missing --kernels",
             ),
             // Multi-model `--observatory` missing `--q4-direct-nic`
             (
-                &["--weight-patch", absent_s, "--check-placement", place_s, "--observatory"],
+                &["--weight-patch", absent_s, "--flight-recorder", place_s, "--observatory"],
                 &["--h6", "absent", "--model", &named_q3, "--model", &named_q4_b, "--kernels", "absent", "--direct-nic", q3.path()],
                 "Observatory requires Direct",
             ),
             // `--observatory-trace` incompatible with serving
             (
-                &["--check-placement", place_s, "--observatory-trace", "capture"],
+                &["--flight-recorder", place_s, "--observatory-trace", "capture"],
                 &[],
                 "use --observatory before --serve",
             ),
             // Retired `--mme-buckets-v2` keeps its retirement diagnostic on `serve` / `--serve`
             (
-                &["--check-placement", place_s, "--mme-buckets-v2"],
+                &["--flight-recorder", place_s, "--mme-buckets-v2"],
                 &[],
                 "--mme-buckets-v2 has been retired",
             ),
