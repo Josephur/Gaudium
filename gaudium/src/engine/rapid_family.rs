@@ -2266,10 +2266,33 @@ mod tests {
                     assert_eq!(probe.binds, [0, 1]);
                     assert_eq!(probe.resets, samples);
                 }
-                let close = if outcome == "close-fails" {
-                    Err("close failed".into())
-                } else {
-                    Ok(())
+                let close = match outcome {
+                    "close-fails" => Err("close failed".into()),
+                    "release-fails" => {
+                        use super::super::direct_close::release_and_close;
+
+                        let calls = std::cell::RefCell::new(Vec::new());
+                        let closed = release_and_close(
+                            [Ok(()), Ok(())],
+                            &calls,
+                            ["first program", "last program"],
+                            |calls, program| {
+                                calls.borrow_mut().push(program);
+                                if program == "first program" {
+                                    Err("resident program release failed")
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                            |calls| {
+                                calls.borrow_mut().push("SDK close");
+                                Ok::<_, &str>(())
+                            },
+                        );
+                        assert_eq!(*calls.borrow(), ["first program", "last program", "SDK close"]);
+                        closed.map_err(|e| format!("Gemma 4 close: {e}"))
+                    }
+                    _ => Ok(()),
                 };
                 let reason = finish(work, close).unwrap_err();
                 let diagnostic = if control_refused {
@@ -2279,6 +2302,10 @@ mod tests {
                 };
                 assert!(reason.starts_with(&diagnostic));
                 assert_eq!(reason.contains("close failed"), outcome == "close-fails");
+                assert_eq!(
+                    reason.contains("Gemma 4 close: resident program release failed"),
+                    outcome == "release-fails"
+                );
                 eprintln!("{reason}");
             }
             fs::remove_dir_all(c.session.root).unwrap();
@@ -2288,7 +2315,7 @@ mod tests {
         let (_, module) = module_path!().split_once("::").unwrap();
         let test = format!("{module}::rebind_failure_reports_and_drain");
         for path in ["timed", "replay"] {
-            for outcome in ["refused", "captured", "control-refused", "verified-failure", "close-fails"] {
+            for outcome in ["refused", "captured", "control-refused", "verified-failure", "close-fails", "release-fails"] {
                 let case = format!("{path}/{outcome}");
                 let run = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", &test, "--nocapture"])
@@ -2326,7 +2353,7 @@ mod tests {
                     let (_, after_closing) = out.split_once("RAPID\tclosing\terror\n").unwrap();
                     assert_eq!(
                         after_closing.contains("RAPID\tdrained\n"),
-                        outcome != "close-fails"
+                        !matches!(outcome, "close-fails" | "release-fails")
                     );
                 }
             }
