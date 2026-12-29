@@ -231,22 +231,14 @@ impl Command {
         }
         // A target that cannot be started or numbered fails the launch here,
         // before it runs.
-        let (handle, number) = linux::start(&args, &env, &fds, &pass, self.queue_parent.is_some())?;
+        let (handle, pid) = linux::start(&args, &env, &fds, &pass, self.queue_parent.is_some())?;
         drop(input);
         drop(writers);
         let [stdout, stderr] = output;
         // TODO(rusty-bends-overhaul): a launch never signals a target that has started.
-        let (pid, state) = match number {
-            linux::Number::Known(pid) => (pid, State::Running(handle)),
-            // Reaped by somebody else already: nothing is left to own.
-            linux::Number::Reaped => (NO_PROCESS, State::Lost),
-            // The target runs and may hold a device. It stays under its
-            // handle for its owner to end in order, without a number.
-            linux::Number::Untold => (NO_PROCESS, State::Running(handle)),
-        };
         let mut child = Child {
             pid,
-            state,
+            state: State::Running(handle),
             stdin,
             stdout,
             stderr,
@@ -293,11 +285,6 @@ enum State {
     /// Somebody else reaped it. Its status is gone and nothing names it.
     Lost,
 }
-
-/// The number of a child whose own number is not known: it was lost before
-/// the launch returned, or the kernel did not tell it. It is above every
-/// number Linux gives a process, so it can reach none.
-const NO_PROCESS: i32 = i32::MAX;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ExitStatus(i32);

@@ -82,7 +82,70 @@ fn process_contract() {
         .status()
         .unwrap()
         .success());
+    assert!(Command::new("true")
+        .env_clear()
+        .env("PATH", "/no-such-gaudium-a:/no-such-gaudium-b:/bin")
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(
+        Command::new("gaudium-missing-command")
+            .env_clear()
+            .env("PATH", "/no-such-gaudium-a:/no-such-gaudium-b")
+            .status()
+            .err()
+            .unwrap()
+            .raw_os_error(),
+        Some(2)
+    );
     assert!(Command::new("true").env_clear().status().unwrap().success());
+    let mut searched = Command::new("sleep")
+        .env_clear()
+        .env("PATH", "/no-such-gaudium-a:/no-such-gaudium-b:/bin")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    searched.kill().unwrap();
+    assert_eq!(searched.wait().unwrap().code(), None);
+
+    // An earlier EACCES entry survives trailing ENOENT misses, yet a later
+    // valid executable in PATH still succeeds.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct CleanDir(std::path::PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = CleanDir(std::env::temp_dir().join(format!(
+            "gaudium-path-eacces-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let blocked = dir.0.join("true");
+        std::fs::write(&blocked, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let eacces_then_miss = format!("{}:/no-such-gaudium-miss", dir.0.display());
+        let eacces_then_bin = format!("{}:/no-such-gaudium-miss:/bin", dir.0.display());
+        assert_eq!(
+            Command::new("true")
+                .env_clear()
+                .env("PATH", &eacces_then_miss)
+                .status()
+                .err()
+                .unwrap()
+                .raw_os_error(),
+            Some(13)
+        );
+        assert!(Command::new("true")
+            .env_clear()
+            .env("PATH", &eacces_then_bin)
+            .status()
+            .unwrap()
+            .success());
+    }
 
     // A child starts with exactly the blocked signals of the thread that
     // launches it. SIGPIPE, which a Rust program ignores, has its default.
@@ -194,13 +257,25 @@ fn main() {
         first_launch();
         return;
     }
-    if arg.as_deref() == Some("fixture-unnamed") {
-        unnamed();
+    if arg.as_deref() == Some("fixture-no-procfs") {
+        no_procfs_naming();
+        return;
+    }
+    if arg.as_deref() == Some("fixture-concurrent") {
+        concurrent_launches();
+        return;
+    }
+    if arg.as_deref() == Some("fixture-list-fds") {
+        let mut fds = open_fds();
+        fds.sort_unstable();
+        for fd in fds {
+            println!("{fd}");
+        }
         return;
     }
     if arg.as_deref() == Some("fixture-old") {
-        // Everything again as a kernel before Linux 6.13 answers, where
-        // only procfs tells the number of a new child.
+        // Everything again on a kernel without PIDFD_GET_INFO (before Linux 6.13).
+        // Direct clone3 returns both the PID and pidfd atomically in one step.
         forget_handle_numbers();
         process_contract();
         graceful();
@@ -210,7 +285,8 @@ fn main() {
             "fixture-reaped",
             "fixture-first",
             "fixture-signals",
-            "fixture-unnamed",
+            "fixture-no-procfs",
+            "fixture-concurrent",
         ] {
             assert!(Command::new("/proc/self/exe")
                 .arg(case)
@@ -260,6 +336,35 @@ fn main() {
         assert_eq!(gone.terminate().unwrap_err().raw_os_error(), Some(ESRCH));
         gone.kill().unwrap();
         assert_eq!(gone.try_wait().unwrap_err().raw_os_error(), Some(10));
+        // Failed launches and PATH searches under SIGCHLD=SIG_IGN leak zero descriptors.
+        let before = count_open_fds();
+        for _ in 0..20 {
+            assert_eq!(
+                Command::new("/dev/null/missing")
+                    .spawn()
+                    .err()
+                    .unwrap()
+                    .raw_os_error(),
+                Some(20)
+            );
+            assert_eq!(
+                Command::new("gaudium-missing-cmd")
+                    .env_clear()
+                    .env("PATH", "/no-such-a:/no-such-b")
+                    .spawn()
+                    .err()
+                    .unwrap()
+                    .raw_os_error(),
+                Some(2)
+            );
+            let mut auto = Command::new("true")
+                .env_clear()
+                .env("PATH", "/no-such-a:/no-such-b:/bin")
+                .spawn()
+                .unwrap();
+            assert_eq!(auto.wait().unwrap_err().raw_os_error(), Some(10));
+        }
+        assert_eq!(count_open_fds(), before);
         return;
     }
     if arg.as_deref() == Some("fixture-descriptors") {
@@ -312,6 +417,7 @@ fn main() {
         "fixture-descriptors",
         "fixture-first",
         "fixture-signals",
+        "fixture-concurrent",
         "fixture-old",
     ] {
         assert!(Command::new("/proc/self/exe")
@@ -371,6 +477,39 @@ fn main() {
     assert!(!check().status().unwrap().success());
     drop(file);
 
+    // Parent pidfds (both of a running sibling and of the child itself) are
+    // O_CLOEXEC and never leak into a newly launched child.
+    let before_sibling = open_fds();
+    let mut sibling = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let after_sibling = open_fds();
+    let new_fds: Vec<i32> = after_sibling
+        .iter()
+        .copied()
+        .filter(|fd| !before_sibling.contains(fd))
+        .collect();
+    assert_eq!(new_fds.len(), 1);
+    let sibling_pidfd = new_fds[0];
+    const F_GETFD: i32 = 1;
+    const FD_CLOEXEC: i32 = 1;
+    assert_eq!(unsafe { fcntl(sibling_pidfd, F_GETFD) } & FD_CLOEXEC, FD_CLOEXEC);
+    let fds_out = Command::new("/proc/self/exe")
+        .arg("fixture-list-fds")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(fds_out.status.success());
+    let child_fds: Vec<i32> = String::from_utf8_lossy(&fds_out.stdout)
+        .lines()
+        .map(|l| l.trim().parse::<i32>().unwrap())
+        .collect();
+    assert!(child_fds.contains(&0) && child_fds.contains(&1) && child_fds.contains(&2));
+    assert!(!child_fds.contains(&sibling_pidfd));
+    sibling.kill().unwrap();
+    assert_eq!(sibling.wait().unwrap().code(), None);
+    assert_eq!(open_fds(), before_sibling);
+
     // A local echo stands in for a queue tool. No device or queue access.
     let mut waiter = Command::new("/bin/echo");
     waiter.queue_waiter();
@@ -398,6 +537,7 @@ fn main() {
 unsafe extern "C" {
     fn prctl(option: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn waitid(kind: i32, id: u32, info: *mut [i32; 32], options: i32) -> i32;
@@ -522,12 +662,10 @@ fn refuse(call: u32, second: Option<u32>, error: u32) {
     }
 }
 
-/// A launch where only procfs could tell the number of its child and does
-/// not. Found out before the launch, no target starts. A failure after it
-/// cannot take back the start, so the child stays its owner's to end.
+/// Direct clone3 returns both the child's PID and its O_CLOEXEC pidfd without
+/// needing PIDFD_GET_INFO, dup3, or procfs fdinfo.
 #[cfg(not(test))]
-fn unnamed() {
-    const PREAD: u32 = 17;
+fn no_procfs_naming() {
     const DUP3: u32 = 292;
     const EIO: u32 = 5;
     unsafe { alarm(30) };
@@ -537,25 +675,141 @@ fn unnamed() {
 
     refuse(DUP3, None, EIO);
     let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-    assert_eq!(child.id(), i32::MAX as u32);
+    assert!(child.id() > 0 && child.id() <= (1 << 22));
     assert!(!stop_child(&child));
     assert!(child.try_wait().unwrap().is_none());
     child.terminate().unwrap();
     assert_eq!(child.wait().unwrap().to_string(), "signal: 15");
-
-    refuse(PREAD, None, EIO);
-    let used = children_used();
-    let mut lock = Command::new("/proc/self/exe");
+    mark.starts();
+    let mut lock = Command::new("/bin/echo");
     lock.queue_waiter();
-    lock.args(["lock", "fixture-sleeper"]);
-    for mut command in [mark.target(), lock] {
-        let error = command.spawn().err().unwrap();
-        assert_eq!(error.raw_os_error(), Some(EIO as i32));
+    let out = lock.args(["lock", "direct"]).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout.as_slice(), b"lock direct\n");
+    let mut status = 0;
+    assert_eq!(unsafe { waitpid(-1, &mut status, 1) }, -1);
+}
+
+#[cfg(not(test))]
+fn open_fds() -> Vec<i32> {
+    let mut list = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+        if let Some(fd) = entry
+            .unwrap()
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+        {
+            list.push(fd);
+        }
+    }
+    // `read_dir` is closed above, so F_GETFD drops its own temporary dirfd.
+    const F_GETFD: i32 = 1;
+    list.retain(|&fd| unsafe { fcntl(fd, F_GETFD) } >= 0);
+    list
+}
+
+#[cfg(not(test))]
+fn count_open_fds() -> usize {
+    open_fds().len()
+}
+
+/// Concurrent failed launches, successful PATH lookups after misses, and
+/// handle-based cancellation under a tight descriptor limit and distinct
+/// per-thread signal masks.
+#[cfg(not(test))]
+fn concurrent_launches() {
+    use std::sync::{Arc, Barrier};
+    unsafe { alarm(30) };
+    const RLIMIT_NOFILE: i32 = 7;
+    let mut limit = [0u64; 2];
+    assert_eq!(unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) }, 0);
+    // 6 threads * 16 rounds * 2 PATH misses = 192 misses (plus 192 failed launches).
+    // A glibc 2.39 pidfd_spawn leak exhausts 64 descriptors in the first few rounds.
+    limit[0] = limit[1].min(64);
+    assert_eq!(unsafe { setrlimit(RLIMIT_NOFILE, &limit) }, 0);
+
+    let before = count_open_fds();
+    let threads = 6usize;
+    let rounds = 16usize;
+    let start = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for tid in 0..threads {
+        let start = Arc::clone(&start);
+        handles.push(std::thread::spawn(move || {
+            let block_usr1 = tid % 2 == 0;
+            let saved = if block_usr1 {
+                Some(block(&[SIGUSR1]))
+            } else {
+                None
+            };
+            let expected_mask = current_sigmask();
+            start.wait();
+            for round in 0..rounds {
+                assert!(Command::new("true")
+                    .env_clear()
+                    .env("PATH", "/no-such-a:/no-such-b:/bin")
+                    .status()
+                    .unwrap()
+                    .success());
+                assert_eq!(
+                    Command::new("/dev/null/missing")
+                        .spawn()
+                        .err()
+                        .unwrap()
+                        .raw_os_error(),
+                    Some(20)
+                );
+                assert_eq!(
+                    Command::new("gaudium-missing-cmd")
+                        .env_clear()
+                        .env("PATH", "/no-such-a:/no-such-b")
+                        .spawn()
+                        .err()
+                        .unwrap()
+                        .raw_os_error(),
+                    Some(2)
+                );
+                let mut child = Command::new("sleep")
+                    .env_clear()
+                    .env("PATH", "/no-such-a:/no-such-b:/bin")
+                    .arg("30")
+                    .spawn()
+                    .unwrap();
+                assert!(child.id() > 0 && child.id() <= (1 << 22));
+                if (tid + round) % 2 == 0 {
+                    child.terminate().unwrap();
+                    assert_eq!(child.wait().unwrap().to_string(), "signal: 15");
+                } else {
+                    child.kill().unwrap();
+                    assert_eq!(child.wait().unwrap().to_string(), "signal: 9");
+                }
+                assert_eq!(child.terminate().unwrap_err().raw_os_error(), Some(ESRCH));
+            }
+            assert_eq!(current_sigmask(), expected_mask);
+            if let Some(mask) = saved {
+                restore(&mask);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
     }
     let mut status = 0;
     assert_eq!(unsafe { waitpid(-1, &mut status, 1) }, -1);
-    assert_eq!(children_used(), used);
-    assert!(!mark.started());
+    assert_eq!(count_open_fds(), before);
+}
+
+#[cfg(not(test))]
+fn current_sigmask() -> u64 {
+    const SIG_BLOCK: i32 = 0;
+    let mut current = [0u64; 16];
+    // SAFETY: valid sigset_t storage with null new mask reads the current mask.
+    assert_eq!(
+        unsafe { pthread_sigmask(SIG_BLOCK, std::ptr::null(), &mut current) },
+        0
+    );
+    current[0]
 }
 
 /// What all children that this process has waited for have used. Any child
@@ -628,15 +882,10 @@ fn full(fill: &mut Vec<std::fs::File>) {
 #[cfg(not(test))]
 const EMFILE: i32 = 24;
 
-/// The descriptors a launch needs: the handle of its child and, where only
-/// procfs tells the child's number, two more until the child has it.
+/// Every direct clone3 launch needs only one descriptor: the child's pidfd.
 #[cfg(not(test))]
 fn launch_takes() -> usize {
-    if handle_tells_number() {
-        1
-    } else {
-        3
-    }
+    1
 }
 
 /// The first launch of a process finds out how the kernel numbers a child.
@@ -663,13 +912,25 @@ fn first_launch() {
     assert_eq!(unsafe { waitpid(-1, &mut status, 1) }, -1);
 }
 
-/// What children get from a thread that blocks SIGUSR1 and SIGTERM and
-/// ignores SIGTERM. A worker gets all of it, as from the Rust library. A
-/// queue waiter gets it without what would keep SIGTERM from ending it.
+/// What children get from a thread that blocks SIGUSR1 and SIGTERM, ignores
+/// SIGTERM, and installs a custom handler for SIGUSR2. A worker gets the
+/// thread mask and ignored SIGTERM while caught SIGUSR2 resets to SIG_DFL.
+/// A queue waiter also resets and unblocks SIGTERM.
 #[cfg(not(test))]
 fn signals_of_children() {
+    extern "C" fn usr2_handler(_sig: i32) {}
+    const SIGUSR2: u32 = 12;
     unsafe { alarm(30) };
     assert_ne!(unsafe { signal(SIGTERM as i32, SIG_IGN) }, usize::MAX);
+    assert_ne!(
+        unsafe {
+            signal(
+                SIGUSR2 as i32,
+                std::mem::transmute::<extern "C" fn(i32), usize>(usr2_handler),
+            )
+        },
+        usize::MAX
+    );
     let mine = block(&[SIGUSR1, SIGTERM])[0] | bit(SIGUSR1) | bit(SIGTERM);
     let report = |waiter: bool| {
         let mut command = Command::new("/proc/self/exe");
@@ -681,14 +942,34 @@ fn signals_of_children() {
         (
             signal_set(&output.stdout, "SigBlk:"),
             signal_set(&output.stdout, "SigIgn:"),
+            signal_set(&output.stdout, "SigCgt:"),
         )
     };
-    let (blocked, ignored) = report(false);
+    let (blocked, ignored, caught) = report(false);
     assert_eq!(blocked, mine);
     assert!(has(ignored, SIGTERM));
-    let (blocked, ignored) = report(true);
+    assert!(!has(ignored, SIGUSR2));
+    assert!(!has(caught, SIGUSR2));
+    let (blocked, ignored, caught) = report(true);
     assert_eq!(blocked, mine & !bit(SIGTERM));
     assert!(!has(ignored, SIGTERM));
+    assert!(!has(ignored, SIGUSR2));
+    assert!(!has(caught, SIGUSR2));
+    // Non-Rust target (/bin/cat) observes SIGPIPE reset to SIG_DFL as well as
+    // SIGUSR2 reset to SIG_DFL while ignored SIGTERM is preserved.
+    let cat = Command::new("/bin/cat")
+        .arg("/proc/self/status")
+        .output()
+        .unwrap();
+    assert!(cat.status.success());
+    assert_eq!(signal_set(&cat.stdout, "SigBlk:"), mine);
+    assert!(has(signal_set(&cat.stdout, "SigIgn:"), SIGTERM));
+    assert!(!has(signal_set(&cat.stdout, "SigIgn:"), SIGPIPE));
+    assert!(!has(signal_set(&cat.stdout, "SigIgn:"), SIGUSR2));
+    assert!(!has(signal_set(&cat.stdout, "SigCgt:"), SIGUSR2));
+    // Parent's own SIGUSR2 handler must remain intact after child launches.
+    let parent_status = std::fs::read_to_string("/proc/self/status").unwrap();
+    assert!(has(signal_set(parent_status.as_bytes(), "SigCgt:"), SIGUSR2));
 
     // So the owner's stop ends a waiter at once, while the same signal
     // stays pending for a worker until the worker opens its mask.
@@ -834,12 +1115,118 @@ fn descriptors() {
     assert_eq!(refused(Command::new("/dev/null/missing")), Some(20));
     full(&mut fill);
     assert_eq!(fill.len(), filled + 2);
+
+    // Regression for #876: 50 bare-name PATH searches with 2 misses each, 50
+    // failed launches, Stdio::null, invalid inherit_fd, and PATH-search
+    // cancellations all run with only a single free descriptor (zero leaks).
+    free(&mut fill, takes);
+    for _ in 0..50 {
+        assert!(Command::new("true")
+            .env_clear()
+            .env("PATH", "/no-such-gaudium-1:/no-such-gaudium-2:/bin")
+            .status()
+            .unwrap()
+            .success());
+    }
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 2);
+
+    free(&mut fill, takes);
+    for round in 0..50 {
+        let (mut cmd, want) = match round % 3 {
+            0 => (Command::new("/dev/null/missing"), 20),
+            1 => (Command::new("/no-such-gaudium-binary"), 2),
+            _ => {
+                let mut c = Command::new("gaudium-missing-cmd");
+                c.env_clear()
+                    .env("PATH", "/no-such-1:/no-such-2:/no-such-3");
+                (c, 2)
+            }
+        };
+        assert_eq!(cmd.spawn().err().unwrap().raw_os_error(), Some(want));
+    }
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 2);
+
+    free(&mut fill, takes);
+    assert!(Command::new("/bin/true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success());
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 2);
+
+    free(&mut fill, takes);
+    let mut bad_pass = Command::new("/bin/true");
+    // SAFETY: closed descriptor exercised intentionally to verify EBADF cleanup.
+    unsafe { bad_pass.inherit_fd(9999) };
+    assert_eq!(bad_pass.spawn().err().unwrap().raw_os_error(), Some(9));
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 2);
+
+    free(&mut fill, takes);
+    let mut searched = Command::new("sleep")
+        .env_clear()
+        .env("PATH", "/no-such-gaudium-1:/no-such-gaudium-2:/bin")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 1);
+    searched.terminate().unwrap();
+    assert_eq!(searched.wait().unwrap().to_string(), "signal: 15");
+    assert_eq!(searched.terminate().unwrap_err().raw_os_error(), Some(ESRCH));
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 2);
+
     free(&mut fill, takes);
     let mut ended = Command::new("/bin/sleep").arg("30").spawn().unwrap();
     full(&mut fill);
     assert_eq!(fill.len(), filled + 1);
     ended.terminate().unwrap();
     assert_eq!(ended.wait().unwrap().to_string(), "signal: 15");
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 2);
+
+    // Queue waiter renewals, failed waiter execs, and waiter cancellations
+    // return every descriptor as well.
+    free(&mut fill, 4);
+    for _ in 0..10 {
+        let mut fail_waiter = Command::new("/dev/null/missing");
+        fail_waiter.queue_waiter();
+        assert_eq!(
+            fail_waiter.arg("lock").spawn().err().unwrap().raw_os_error(),
+            Some(20)
+        );
+        let mut path_waiter = Command::new("echo");
+        path_waiter.queue_waiter();
+        assert!(path_waiter
+            .env_clear()
+            .env("PATH", "/no-such-gaudium-1:/no-such-gaudium-2:/bin")
+            .args(["lock", "ok"])
+            .stdout(Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+    }
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 2);
+
+    free(&mut fill, 4);
+    let mut cancel_waiter = Command::new("/proc/self/exe");
+    cancel_waiter.queue_waiter();
+    let mut cancel_waiter = cancel_waiter
+        .args(["lock", "fixture-sleeper"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 1);
+    cancel_waiter.terminate().unwrap();
+    assert_eq!(cancel_waiter.wait().unwrap().to_string(), "signal: 15");
     full(&mut fill);
     assert_eq!(fill.len(), filled + 2);
 
