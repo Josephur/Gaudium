@@ -49,6 +49,154 @@ pub fn needed(cfg: &EngineConfig) -> bool {
     table_to_make(cfg).is_some()
 }
 
+/// The context that `gaudium --fp8-calibrate` plans for the built-in first-load texts on `model_dir`.
+/// Falls back to `KV_CHUNK` when no tokenizer is present in offline geometry-only fixtures.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn calibration_ctx(model_dir: &Path) -> u64 {
+    use super::shared::kv::KV_CHUNK as CHUNK;
+    static CTX: super::direct_plans::Plans<u64> = super::direct_plans::Plans::new(16);
+    let canon = model_dir.canonicalize().unwrap_or_else(|_| model_dir.to_path_buf());
+    let tok_meta = std::fs::metadata(canon.join("tokenizer.json"))
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
+    let key = format!("{} {tok_meta:?}", canon.display());
+    CTX.get(key, || {
+        let longest = (|| -> Option<u64> {
+            let model = crate::model_text::ModelText::open(model_dir).ok()?;
+            let tok = model.tokenizer().ok()?;
+            let embeds = super::model_spec(model_dir).ok()?.is_embedding;
+            let mut max_len = 1u64;
+            for (_, text) in texts() {
+                let rows = if embeds {
+                    model.embedding_ids(&tok, &text).ok()?
+                } else {
+                    vec![model.request_ids(&tok, &text).ok()?]
+                };
+                for (ids, _) in rows {
+                    max_len = max_len.max(ids.len() as u64);
+                }
+            }
+            Some(max_len)
+        })()
+        .unwrap_or(1);
+        Ok::<_, ()>(CHUNK
+            .max(crate::core::budget::ctx_for_prompt(longest))
+            .next_multiple_of(CHUNK))
+    })
+    .unwrap_or(CHUNK)
+}
+
+/// Checks the actual one-lane BF16 calibration load that [`ensure`] spawns for `engine`, called `what` in a
+/// refusal, against the `capacity` of its card (bytes of memory, `None`: planned without a card), before a
+/// first load is accepted or a calibration child is started. Runs under standalone child NIC options
+/// (`nic::options::without_options`, `several_models = false`) because the calibration child has none of
+/// the taps of its load.
+// TODO(rusty-bends-overhaul): a first-load FP8 alias whose standalone BF16 calibration load does
+// not fit `capacity` is refused before calibration starts or a trial is accepted, without leaking
+// serving NIC options into calibration preflight.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn check_calibration_plan(engine: &EngineConfig, what: &str, capacity: Option<u64>) -> Result<(), super::direct_hbm::Refusal> {
+    use super::direct_hbm::Refusal;
+    use crate::model_spec::ModelFamily as F;
+    crate::nic::options::planned_apart(|| {
+        crate::nic::options::without_options(|| {
+            crate::nic::options::set_several_models(false);
+            let spec = super::model_spec(&engine.model_dir).map_err(Refusal::Other)?;
+            let mut cal = EngineConfig::new(engine.model_dir.clone(), engine.kernels_dir.clone());
+            cal.max_ctx = calibration_ctx(&engine.model_dir);
+            cal.precision = super::fp8_graph::WeightPrecision::Bf16;
+            cal.fp8_calibrate = true;
+            cal.prefix_slots = 0;
+            cal.prompt_store = None;
+            cal.park = None;
+            cal.probes_file = None;
+            cal.steer_file = None;
+            cal.weight_patch = None;
+            cal.vision_max_patches = 0;
+            cal.audio_max_tokens = 0;
+            cal.spec = None;
+            cal.draft_beside = None;
+            cal.lanes = 1;
+            cal.kv_dtype = crate::verified::KvDtype::KvBf16;
+            cal.kv_fp8_values = None;
+            // `ensure` spawns one standalone calibration child via `seat::program`,
+            // which selects `cards[card_at.map_or(0, |s| s.at)]` (the first card for a multi-replica
+            // alias). Check BF16 calibration against that standalone calibration card's own DRAM
+            // rather than the replica-minimum serving capacity.
+            let (cal_cards, cal_capacity) = match engine.cards.as_deref() {
+                Some(list) => {
+                    let parsed = super::multi_card::pci::parse_pci_list(list)
+                        .map_err(|e| Refusal::Other(format!("{what}: {e}")))?;
+                    let idx = engine.card_at.as_ref().map_or(0, |s| s.at);
+                    let first = parsed.get(idx).ok_or_else(|| {
+                        Refusal::Other(format!("{what}: no calibration card {idx} of {}", parsed.len()))
+                    })?;
+                    let single = first.canonical();
+                    let dram = if capacity.is_some() && parsed.len() > 1 {
+                        super::direct_hbm::card_dram_for(
+                            super::direct_hbm::Placement::Pci(&single),
+                        )
+                        .map_err(|e| Refusal::Other(format!("{what}: {e}")))?
+                    } else {
+                        capacity
+                    };
+                    (Some(single), dram)
+                }
+                None => (None, capacity),
+            };
+            cal.cards = cal_cards;
+            cal.card_at = None;
+            let usable = match (
+                cal_capacity.map(super::direct_hbm::limit_of),
+                engine.hbm_limit_bytes,
+            ) {
+                (Some(c), Some(u)) => Some(c.min(u)),
+                (a, b) => a.or(b),
+            };
+            cal.hbm_limit_bytes = usable;
+            let map_err = |e: String| {
+                if super::direct_hbm::is_no_room(&e) {
+                    Refusal::Room(format!("{what}: first-load FP8 calibration in BF16 does not fit: {e}"))
+                } else {
+                    Refusal::Other(format!("{what}: first-load FP8 calibration: {e}"))
+                }
+            };
+            let bytes = match spec.family {
+                F::Gemma4 => super::gemma4::direct::calibration_bytes(&cal, usable).map_err(map_err)?,
+                F::Qwen3 | F::Qwen35Dense | F::Qwen35Moe => {
+                    super::qwen3::direct::serving_bytes(&cal, false).map_err(map_err)?
+                }
+                F::MuseGlimmer => super::muse_glimmer::direct::serving_bytes_for(&cal, false).map_err(map_err)?,
+                F::Qwen4Moe => {
+                    let measured = EngineConfig {
+                        precision: super::fp8_graph::WeightPrecision::Bf16,
+                        fp8_calibrate: false,
+                        prefix_slots: 0,
+                        ..cal
+                    };
+                    let mut q4_spec = spec;
+                    q4_spec.moe_routed = true;
+                    super::qwen4::direct::resolve_formats(&measured, &mut q4_spec).map_err(map_err)?;
+                    super::qwen4::direct::Options::TOKEN
+                        .verifier_bytes(&q4_spec, &measured, false)
+                        .map_err(map_err)?
+                }
+                _ => return Ok(()),
+            };
+            if let Some(usable) = usable.filter(|&n| n < bytes) {
+                use super::direct_hbm::gib;
+                return Err(Refusal::Room(format!(
+                    "{what} needs {:.2} GiB of card memory to measure its FP8 activation scales in BF16 (first load), {:.0} MiB more than the {:.2} GiB a load may use. Measure the table once with `gaudium --fp8-calibrate` on a larger card and name it with --fp8-act, or load in BF16.",
+                    gib(bytes),
+                    ((bytes - usable) as f64 / (1u64 << 20) as f64).ceil(),
+                    gib(usable),
+                )));
+            }
+            Ok(())
+        })
+    })
+}
+
 /// How the folder starts that a calibration writes its table into, beside the table's own place.
 const MEASURING: &str = ".measuring-scales-";
 

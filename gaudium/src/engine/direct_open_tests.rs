@@ -1184,6 +1184,70 @@ fn a_load_its_owner_refuses_measures_no_scales() {
     }
 }
 
+/// A load that its card does not hold, or whose scales cannot be measured there in BF16, is refused with
+/// the sizes and takes no card time. The prompt positions a load keeps give way before that.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_load_the_card_does_not_hold_measures_no_scales() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[
+        ("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None),
+        ("GAUDIUM_FP8_ACT", None),
+        ("GAUDIUM_CARDS", None),
+    ]);
+    let root = TempDir::new("no-room");
+    let load = DirectLoad::with_h6(root.write("coeff.h6", b"stub-h6"));
+    for (family, json, precision) in [
+        ("q3", qwen3_dense_json(false), WeightPrecision::Fp8),
+        ("q4", qwen4_moe_json().to_string(), WeightPrecision::Fp8All),
+        ("mg", muse_glimmer_json(), WeightPrecision::Fp8),
+        ("g4", gemma4_e4b_json(), WeightPrecision::Fp8),
+    ] {
+        let dir = root.path().join(family);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), json).unwrap();
+        let mut cfg = EngineConfig::new(dir, root.path().join("kernels"));
+        cfg.precision = precision;
+        let begun = crate::engine::fp8_pack::act_path_of(&cfg).parent().unwrap().to_path_buf();
+        let bytes = |cfg: &EngineConfig| {
+            let plan = load.preflight(cfg).unwrap();
+            crate::engine::fp8_pack::with_tables_to_come(crate::engine::first_scales::table_to_make(cfg), || plan.serving_bytes()).unwrap()
+        };
+        let with = |cfg: &EngineConfig, limit| {
+            let cfg = EngineConfig { hbm_limit_bytes: Some(limit), ..cfg.clone() };
+            let e = load.prepare(&cfg).err().unwrap_or_else(|| panic!("{family}: prepared without a table"));
+            assert!(!begun.exists() || e.contains("the FP8 calibration of"), "{family}: {e}");
+            e
+        };
+        if family == "q4" {
+            // (the plan of one lane reads the kernel files, that of several does not)
+            cfg.lanes = 2;
+            let e = with(&cfg, 4 << 30);
+            assert!(e.contains("GiB"), "{e}");
+            assert!(!begun.exists(), "a calibration was begun");
+            continue;
+        }
+        // (Gemma 4 plans its memory against the limit and says itself what is missing)
+        let short = |e: &str| match family {
+            "g4" => e.contains(": 1 short (the load does not fit the card's memory)"),
+            _ => e.contains(" GiB of card memory with these settings, 1 MiB more than the "),
+        };
+        cfg.prefix_slots = 0;
+        let bare = bytes(&cfg);
+        let e = with(&cfg, bare - 1);
+        assert!(short(&e), "{family}: {e}");
+        assert!(!begun.exists(), "{family}: a calibration was begun");
+        // Kept positions are not what such a load is refused for.
+        cfg.prefix_slots = 1;
+        let e = with(&cfg, bare - 1);
+        assert!(short(&e), "{family}: {e}");
+        // It fits in FP8, and the load in BF16 that measures it does not.
+        let e = with(&cfg, bare);
+        assert!(e.contains("BF16") && !e.contains("with these settings"), "{family}: {e}");
+        assert!(!begun.exists(), "{family}: a calibration was begun");
+    }
+}
+
 /// The collector takes the cards, readers and context it is given or refuses them, as a load does.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]

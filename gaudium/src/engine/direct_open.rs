@@ -792,6 +792,7 @@ impl DirectPlan {
         {
             // Minutes of card time follow; re-check owner admission before calibration starts.
             self.admit()?;
+            self.check_room_to_measure()?;
             super::first_scales::ensure(&cfg, &self.h6, false)?;
         }
         let (cfg, view) = if self.engine != DirectEngine::NemoChonk {
@@ -804,6 +805,22 @@ impl DirectPlan {
             cfg,
             view,
         })
+    }
+
+    /// Refuses a load that is larger than its card, or whose scales cannot be measured there, by the
+    /// checks a server start makes. The kept prompt positions of the plan have given way by then.
+    // TODO(rusty-bends-overhaul): no scale is measured for a load that the card does not hold.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn check_room_to_measure(&self) -> Result<(), String> {
+        use super::{direct_hbm, first_scales, fp8_pack};
+        let cfg = &self.cfg;
+        let (what, usable) = (cfg.model_dir.display().to_string(), direct_hbm::limit_for(cfg)?);
+        let tables = first_scales::table_to_make(cfg);
+        // (the load itself says how many prompt positions it keeps)
+        let bytes = super::quietly(|| fp8_pack::with_tables_to_come(tables, || self.serving_bytes()))?;
+        direct_hbm::check_plan(&what, bytes, Some(usable))?;
+        let card = direct_hbm::card_dram_for(direct_hbm::placement_of(cfg))?;
+        first_scales::check_calibration_plan(cfg, &what, card).map_err(direct_hbm::Refusal::text)
     }
 
     fn open_calibrator(self) -> Result<Box<dyn MeasuresScales>, String> {
