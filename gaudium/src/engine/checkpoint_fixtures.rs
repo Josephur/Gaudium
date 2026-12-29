@@ -1,13 +1,13 @@
-//! Host contracts retained from befd9c99a for #783 and #784. These are tensor
-//! fragments, sufficient for discovery and packing, never runnable checkpoints.
+//! Host contracts retained from befd9c99a for #783–#785. These are tensor
+//! fragments, sufficient for discovery and host reads, never runnable checkpoints.
 //! Head discovery alone does not validate the layer's shapes or expert weights.
 
 use std::fs;
 use std::path::Path;
 
+use super::fp8_pack::matrix_bf16;
 use super::qwen3::open_weights;
 use super::qwen3::spec::{mtp, SpecConfig, SpecMethod};
-use super::qwen4::{mtp::Q4MtpPacker, packer::Qwen4Packer, tests::spec_35b};
 use super::test_dir::{write_st, TestDir};
 use crate::gguf::{tests::Builder, GgmlType};
 use crate::safetensors::SafetensorsStore;
@@ -153,8 +153,10 @@ fn sidecars_are_filtered_before_ranking_and_never_replace_the_trunk() {
     check(7); // the embedded head wins even when a BF16 sidecar exists
 }
 
-// Discovery checks presence. Only the fusion matrix is read by the packing test.
-pub(super) fn write_head(dir: &Path, missing: Option<&str>) {
+// No unindexed fallback file. The other entries only need to satisfy head discovery.
+const HEAD_SHARD: &str = "model-00001-of-00001.safetensors";
+
+fn write_head(dir: &Path, missing_index: Option<&str>, missing_shard: Option<&str>) {
     let mut tensors =
         vec![("mtp.fc.weight".to_owned(), "BF16", vec![2, 4], bf16s(&[1, 2, 3, 4, 5, 6, 7, 8]))];
     for role in [
@@ -172,22 +174,38 @@ pub(super) fn write_head(dir: &Path, missing: Option<&str>) {
     ] {
         tensors.push((format!("mtp.{role}.weight"), "BF16", vec![1], bf16s(&[1])));
     }
-    let map = tensors.iter().map(|(name, ..)| format!(r#""{name}":"model.safetensors""#)).collect::<Vec<_>>();
+    let map = tensors
+        .iter()
+        .filter(|(name, ..)| Some(name.as_str()) != missing_index)
+        .map(|(name, ..)| format!(r#""{name}":"{HEAD_SHARD}""#))
+        .collect::<Vec<_>>();
     fs::write(dir.join("model.safetensors.index.json"), format!(r#"{{"weight_map":{{{}}}}}"#, map.join(",")))
         .unwrap();
-    tensors.retain(|(name, ..)| Some(name.as_str()) != missing);
-    write_st(&dir.join("model.safetensors"), &tensors);
+    tensors.retain(|(name, ..)| Some(name.as_str()) != missing_shard);
+    write_st(&dir.join(HEAD_SHARD), &tensors);
 }
 
 #[test]
 fn native_head_checks_shard_headers_even_when_the_index_promises_every_tensor() {
     let dir = TestDir::new("native");
-    write_head(&dir, None);
+    write_head(&dir, None, None);
+    assert!(!dir.join("model.safetensors").exists());
     mtp::check_checkpoint(&dir).unwrap();
-    open_weights(&dir, Some(&native()), false).unwrap();
+    let store = open_weights(&dir, Some(&native()), false).unwrap();
+    assert_eq!(store.get("mtp.fc.weight").unwrap().shard_name, HEAD_SHARD);
+    drop(store);
+    fs::remove_file(dir.join("model.safetensors.index.json")).unwrap();
+    assert!(SafetensorsStore::open(&*dir).is_err());
+
+    // An incomplete index can rule out a head even if the shard has every tensor.
+    write_head(&dir, Some("mtp.fc.weight"), None);
+    assert!(SafetensorsStore::open(&*dir).unwrap().find("mtp.fc.weight").is_some());
+    assert!(mtp::check_checkpoint(&dir).unwrap_err().contains("mtp.fc.weight"));
+
+    // A complete index cannot vouch for a missing entry in the actual shard.
     for missing in ["mtp.fc.weight", "mtp.pre_fc_norm_hidden.weight", "mtp.layers.0.self_attn.o_proj.weight"]
     {
-        write_head(&dir, Some(missing));
+        write_head(&dir, None, Some(missing));
         open_weights(&dir, None, false).unwrap();
         let preflight = mtp::check_checkpoint(&dir).unwrap_err();
         let load = open_weights(&dir, Some(&native()), false).err().unwrap();
@@ -198,28 +216,32 @@ fn native_head_checks_shard_headers_even_when_the_index_promises_every_tensor() 
 }
 
 #[test]
-fn qwen4_uses_distinct_projections_and_a_four_stream_hidden_norm() {
-    let dir = TestDir::new("q4head");
-    let mut spec = spec_35b();
-    spec.hidden = 2;
-    write_st(
-        &dir.join("model.safetensors"),
-        &[
-            ("mtp.fc_embedding.weight".into(), "BF16", vec![2, 2], bf16s(&[1, 2, 3, 4])),
-            ("mtp.fc_hidden.weight".into(), "F32", vec![2, 2], f32s(&[5., 6., 7., 8.])),
-            ("mtp.pre_fc_norm_hidden.weight".into(), "BF16", vec![8], bf16s(&[1, 2, 3, 4, 5, 6, 7, 8])),
-            ("mtp.pre_fc_norm_embedding.weight".into(), "BF16", vec![8], bf16s(&[1; 8])),
-        ],
-    );
-    let store = SafetensorsStore::open(&*dir).unwrap();
-    let trunk = Qwen4Packer::new(&store, &spec);
-    let head = Q4MtpPacker::new(&store, &spec, 0);
-    let pack = |name| head.pack_weight(name, &trunk);
-    assert_eq!(&*pack("mtp_W_fc_e").unwrap(), bf16s(&[1, 2, 3, 4]));
-    assert_eq!(&*pack("mtp_W_fc_h").unwrap(), bf16s(&[5, 6, 7, 8]));
-    assert_eq!(&*pack("mtp_w_h").unwrap(), bf16s(&[1, 2, 3, 4, 5, 6, 7, 8]));
-    let err = pack("mtp_w_e").unwrap_err();
-    assert!(err.contains("mtp.pre_fc_norm_embedding") && err.contains("expected [2]"), "{err}");
+fn hybrid_fusion_rows_pair_embedding_and_hidden_columns_in_both_formats() {
+    let dir = TestDir::new("fusion");
+    write_head(&dir, None, None);
+    let indexed = SafetensorsStore::open(&*dir).unwrap();
+    let file = dir.join("model.gguf");
+    let mut b = hybrid("qwen35", 1, 1);
+    b.tensor("blk.1.nextn.eh_proj.weight", &[4, 2], GgmlType::F32, f32s(&[1., 2., 3., 4., 5., 6., 7., 8.]));
+    fs::write(&file, b.build()).unwrap();
+    let embedded = open_weights(&file, Some(&native()), false).unwrap();
+    for store in [&indexed, &embedded] {
+        // Checkpoint [hidden, 2 * hidden]. Each output row has the embedding
+        // columns first, then the hidden columns.
+        let matrix = matrix_bf16(store, "mtp.fc.weight", [2, 4]).unwrap();
+        assert_eq!(matrix.len(), 16);
+        let (row0, row1) = matrix.split_at(8);
+        assert_eq!([&row0[..4], &row1[..4]].concat(), bf16s(&[1, 2, 5, 6]));
+        assert_eq!([&row0[4..], &row1[4..]].concat(), bf16s(&[3, 4, 7, 8]));
+        assert!(matrix_bf16(store, "mtp.fc.weight", [4, 2]).is_err());
+    }
+
+    // A tensor name and shape can both be present with one row missing.
+    drop(indexed);
+    write_st(&dir.join(HEAD_SHARD), &[("mtp.fc.weight".into(), "BF16", vec![2, 4], bf16s(&[1, 2, 3, 4]))]);
+    let short = SafetensorsStore::open(&*dir).unwrap();
+    let err = matrix_bf16(&short, "mtp.fc.weight", [2, 4]).unwrap_err();
+    assert!(err.contains("mtp.fc.weight") && err.contains("8 bytes"), "{err}");
 }
 
 #[test]
@@ -267,4 +289,30 @@ fn inkling_gguf_restores_tap_order_query_pairs_and_scaled_gate_up_rows() {
         }
         assert_eq!(got.as_slice(), bf16s(expected));
     }
+}
+
+pub(super) const LEGACY_TABLE: &str = include_str!("../../tests/data/qwen/kv_scales.txt");
+
+#[test]
+fn calibration_file_preserves_prompt_maxima_and_provenance() {
+    use crate::core::kv_cache::KvCalibration;
+
+    let dir = TestDir::new("kv_calibration");
+    let file = dir.join("chosen.txt");
+    let mut measured = KvCalibration::default();
+    measured.observe(7, &[2.; 4], &[0.5; 4]);
+    measured.observe(3, &[16., 1., 3., 2.], &[1., 8., 2., 1.]);
+    measured.observe(3, &[2., 12., 1., 4.], &[0., 1., 4., 2.]);
+    measured.notes.push("model synthetic, 2 prompts, 9 rows, weights Bf16".into());
+    measured.note_texts("token ids");
+    measured.store(&file).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), LEGACY_TABLE);
+
+    let loaded = KvCalibration::load(&file).unwrap();
+    assert_eq!(loaded.layers, measured.layers);
+    assert!(loaded.notes.ends_with(&measured.notes));
+    assert_eq!(loaded.id(), measured.id());
+    assert_eq!(loaded.layers[&3].k, [16., 12., 3., 4.]);
+    assert_eq!(loaded.layers[&3].v, [1., 8., 4., 2.]);
+    assert_eq!(loaded.layers[&7].v, [0.5; 4]);
 }

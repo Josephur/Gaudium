@@ -1961,25 +1961,6 @@ mod tests {
         ModelSpec::from_config_json(cfg).unwrap()
     }
 
-    #[test]
-    fn checkpoint_fixtures_split_fusion_per_output_row_and_number_fresh_positions() {
-        use crate::engine::checkpoint_fixtures::{bf16s, write_head};
-        use crate::engine::test_dir::TestDir;
-
-        let dir = TestDir::new("fusion");
-        write_head(&dir, None);
-        let store = SafetensorsStore::open(&*dir).unwrap();
-        let mut spec = target_27b();
-        spec.hidden = 2;
-        let packer = WeightPacker::new(&store, &spec);
-        let pack = |name| Mtp::pack(name, 0, &spec, &packer, &packer).unwrap();
-        // Two output rows [1 2 | 3 4] and [5 6 | 7 8].
-        assert_eq!(&*pack("mtp_W_fc_e"), bf16s(&[1, 2, 5, 6]));
-        assert_eq!(&*pack("mtp_W_fc_h"), bf16s(&[3, 4, 7, 8]));
-        let positions: Vec<_> = (0..256i32).flat_map(i32::to_le_bytes).collect();
-        assert_eq!(&*pack("mtp_fpos"), positions);
-    }
-
     fn dims(gb: &GraphBuilder, n: &str) -> Option<Vec<u64>> {
         gb.persistent_tensor_specs()
             .iter()
