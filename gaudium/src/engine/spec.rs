@@ -577,8 +577,7 @@ impl SpecRuntime {
             })
     }
 
-    /// The step graph `ensure_step_as` compiles on first use of a key (device-less
-    /// pre-compilation of a context's later chunk counts).
+    /// The step graph `ensure_step_as` compiles on first use of a key.
     pub(super) fn lazy_step_graph(
         &self,
         spec: &ModelSpec,
@@ -591,49 +590,6 @@ impl SpecRuntime {
         self.family_step_graph(spec, nch, key, dcfg, df2cfg, sampled)
     }
 
-    /// The drafter's own recipes of KV chunk count `nch` that a request compiles on first use
-    /// (device-less pre-compilation; `image`: the engine takes image input). Empty for drafters
-    /// whose recipes do not depend on it here.
-    pub(super) fn lazy_drafter_graphs(
-        &self,
-        spec: &ModelSpec,
-        prefill_tile: u64,
-        nch: u64,
-        image: bool,
-    ) -> Vec<GraphBuilder> {
-        match &self.mtp {
-            Some(m) => m.lazy_graphs(spec, self.lmax, prefill_tile, nch, image, &self.elf_hashes),
-            None => Vec::new(),
-        }
-    }
-
-    /// The drafter's context recipes a prefill tile `t` rows wide that reads `nch` chunks launches
-    /// (`prefill_tile_hook`): the MTP head's at `(t, nch)` (and its image form), a block drafter's
-    /// at `t` when it is narrower than the full tile (a tile that ends within one full tile of the
-    /// context runs the pass at its own width). `--build-cache` compiles them for every tile key.
-    pub(super) fn prefill_ctx_graphs(
-        &self,
-        spec: &ModelSpec,
-        full_tile: u64,
-        t: u64,
-        nch: u64,
-        image: bool,
-    ) -> Vec<GraphBuilder> {
-        let mut v = Vec::new();
-        if self.mtp.is_some() {
-            v.push(mtp::build_ctx_graph(spec, t, self.lmax, nch, &self.elf_hashes));
-            if image {
-                v.push(mtp::build_ctx_graph_image(spec, t, self.lmax, nch, &self.elf_hashes));
-            }
-        } else if t < full_tile {
-            if let Some(d) = &self.dflash2 {
-                v.push(dflash2::build_ctx_graph(spec, &d.cfg, t, self.lmax, &self.elf_hashes));
-            } else if let Some(d) = &self.drafter {
-                v.push(dspine::build_ctx_graph(spec, &d.cfg, t, self.lmax, &self.elf_hashes));
-            }
-        }
-        v
-    }
     fn step_keys(&self) -> Vec<u64> {
         // An MTP chain with several widths also runs its "widen" steps (`mtp_next_drafts`).
         let mut step_keys: Vec<u64> = self.widths.clone();
@@ -655,40 +611,6 @@ impl SpecRuntime {
         step_keys
     }
 
-    pub(super) fn needs_draft_graph(&self, nch: u64) -> bool {
-        self.mtp.as_ref().is_some_and(|m| m.needs_first_graph(nch))
-    }
-
-    pub(super) fn draft_graph(&self, spec: &ModelSpec, nch: u64) -> Option<GraphBuilder> {
-        self.mtp.as_ref().map(|m| m.first_graph(spec, self.lmax, nch, &self.elf_hashes))
-    }
-
-    /// The verification graphs that a normal load leaves on disk or for first use.
-    pub(super) fn deferred_steps(&self, max_chunks: u64) -> Vec<crate::engine::DecodeRecipe> {
-        let keys = self.step_keys();
-        let families: &[bool] = if self.sampled_steps { &[false, true] } else { &[false] };
-        let mut jobs = Vec::new();
-        for nch in crate::core::chunks::recipe_chunk_counts(max_chunks) {
-            for &key in &keys {
-                for &sampled in families {
-                    let loaded = if sampled { &self.ssteps } else { &self.steps };
-                    if self.step_runs_at(key, nch) && !loaded.contains_key(&(key, nch)) {
-                        jobs.push(crate::engine::DecodeRecipe::Verify(key, nch, sampled));
-                    }
-                }
-            }
-        }
-        jobs
-    }
-
-    /// Keys of the step recipes a load compiled (greedy family) and whether the sampled family
-    /// exists.
-    pub(super) fn loaded_step_keys(&self) -> (Vec<u64>, bool) {
-        let mut keys: Vec<u64> = self.pending_steps.keys().map(|k| k.0).collect();
-        keys.sort_unstable();
-        keys.dedup();
-        (keys, self.sampled_steps)
-    }
     /// Step taps: plans the further buffers of every tapped tensor of the verify steps (before the
     /// plan is summed).
     pub(super) fn add_tap_buffers(&mut self, w: &crate::engine::insight::Want) -> Result<(), String> {

@@ -55,7 +55,14 @@ The normal serving path remains available.
   activations, token IDs and full-row digests. Neither format contains
   reusable device addresses.
 
-### Wave MME and NIC
+### Wave MME and NIC (retired on live CLI)
+
+Live generation, serving, embeddings, calibration and `--vision-suite` now run on Direct
+(`--h6` / `GAUDIUM_H6`). `--mme-buckets-v2` and `--build-cache` are retired on the CLI.
+The standalone `--mme-selftest` (`--mme-firmware`) and `--nic-selftest` (`--no-comm-layer --nic-firmware`)
+commands remain available for firmware image checks under separate exclusive card leases.
+
+The historical Wave notes below describe the retired SynapseAI MME path:
 
 Pass the standalone MME image with `--mme-firmware`. For Qwen4 Wave
 execution, also pass `--mme-buckets-v2`. On a single-model generation
@@ -68,26 +75,12 @@ row. With `--mme-buckets-v2` the BF16 expert path accepts up to 64 rows
 per launch. With a block of eight, the automatic draft widths are 1, 3
 and 7 through eight lanes, then 1 and 3 for nine through sixteen lanes.
 FP8 experts support all three widths through sixteen lanes. An explicit
-width still has to fit the launch. Keep the same lane count, draft
-model and NIC feature flags when preparing the recipe cache offline.
-The NIC watchdog can change which tensors a recipe has to expose.
+width still has to fit the launch. The NIC watchdog can change which
+tensors a recipe has to expose.
 
-For a cold-start check, give each build a new `--cache-dir`. Run the
-server command with `--build-cache` first, then start it with the same
-options and cache directory under its own lease. Check the first request
-with `--verbose` before doing warmups. Separate the load log from the
-prefill breakdown when counting recipes compiled during a request.
-
-- Qwen4 prepares narrow prefill tiles for the first chunk and the largest
-  chunked attention bucket reachable by a prompt. Extra KV positions
-  reserved for drafting do not extend that prompt limit. The PLE gather
-  recipes depend on available memory and can still compile at load.
-- A prompt-free Inkling 2 build prepares padded text tails for the first
-  chunk. For a 128-row tile, these have 8, 16, 32 and 64 rows. A build
-  with explicit prompts uses their tile sizes.
-
-Other attention buckets or unpadded end-of-context shapes can still compile
-on first use. Keep the same weight and KV formats when comparing replies.
+The offline recipe-cache builder was removed. A Wave load compiled the
+recipes it needed and the others on first use. Keep the same weight and
+KV formats when comparing replies.
 Check `kv_cache` on [loaded generation slots](server.md) when testing
 Qwen3.8 with BF16, FP8 or mixed-width caches.
 
@@ -217,24 +210,31 @@ there is no listener.
 
 ### Isolating prefill from decode
 
-Use `--q4-save-prefill` with greedy BF16 text generation on Wave MME or
-Direct. Use `--q4-resume-prefill` in a new process on the same backend.
-Wave and Direct keep the recurrent state in different forms, so neither
-finds an archive of the other.
+Use `--q4-save-prefill` with greedy BF16 Direct text generation, then
+`--q4-resume-prefill` in a new Direct process on the same checkpoint.
 Both need Qwen4-35B-A3B, K = 0, a single lane and context 4,096. Keep the
 checkpoint, prompt IDs and sampling parameters fixed. Save each distinct
-prompt once per directory. Use a separate directory per source backend.
-
-For example, append `--q4-save-prefill "$STATE"` to the Wave command.
-After it releases its lease, restore the same prompt with a fresh lease
-and its usual runtime environment.
+prompt once per directory.
 
 ```sh
-gaudium --mme-firmware "$MME" --mme-buckets-v2 --generate \
+# 1. Save Direct prefill state under one exclusive lease
+gaudium --generate --h6 "$H6" --q4-direct-g2r1 reports --q4-direct-plan token \
+  --model "$MODEL" --kernels "$KERNELS" --precision bf16 --max-ctx 4096 \
+  --chat --no-think --temperature 0 --seed 0 --prompt-file "$PROMPT" \
+  --max-new 128 --dump-tokens --q4-save-prefill "$STATE"
+
+# 2. After lease release, restore and verify identical generation under a fresh lease
+gaudium --generate --h6 "$H6" --q4-direct-g2r1 reports --q4-direct-plan token \
   --model "$MODEL" --kernels "$KERNELS" --precision bf16 --max-ctx 4096 \
   --chat --no-think --temperature 0 --seed 0 --prompt-file "$PROMPT" \
   --max-new 128 --dump-tokens --q4-resume-prefill "$STATE"
 ```
+
+*Historical Wave cross-check (pre-Direct builds prior to #787 / #795 only):*
+Wave and Direct kept recurrent state in different forms, so cross-backend
+comparisons used a pre-Direct build with `--mme-firmware "$MME" --mme-buckets-v2`
+and a separate state directory per backend. `--mme-buckets-v2` is retired on
+current Direct builds.
 
 Only restore trusted, private files. The archive carries the last
 residual, recurrent state and live cache rows. Each backend verifies the
@@ -261,14 +261,16 @@ over the raw logits before applying any masks or forced token. Confirm
 one checked row per generated token and zero mismatches. Keep these
 full-row transfers out of throughput measurements.
 
-### Comparing independent prompts
+### Comparing independent prompts (historical pre-Direct builds)
 
-For a second comparison, process the same text independently on each
-backend. On Wave, add `--q4-step-prefill` to use the entire K = 0
-decode graph for each prompt token. This includes the prediction head.
-The final launch supplies both the residual and the first prediction.
-The ordinary `--prefill tile=1` still uses separate layer recipes and a
-separate readout. It answers a different question.
+*The Wave `--q4-step-prefill` path is retired on current Direct builds; this
+comparison applies only to pre-Direct Wave builds (prior to #787 / #795).*
+
+For a second comparison on a pre-Direct Wave build, add `--q4-step-prefill`
+to use the entire K = 0 decode graph for each prompt token. This includes
+the prediction head. The final launch supplies both the residual and the
+first prediction. The ordinary `--prefill tile=1` still uses separate layer
+recipes and a separate readout. It answers a different question.
 
 Enable `--verbose --sample-check --dump-prompt-ids --dump-tokens` and
 `--q4-save-prefill` on **both** processes. Give each command a different
@@ -333,32 +335,26 @@ finishes the active program before honoring a stop. The stock expert
 replays call SCAL directly through function pointers and restore the
 handlers after those calls. The SDK manages the higher-level sessions.
 
-#### Compare the two HTTP paths
+#### Compare HTTP serving outputs
 
-After the Direct server has closed and released its lease, start a Wave
-server under a new lease with the same model alias, tokenizer and serving
-options. Use a fresh environment without Direct's SCAL overrides. Select
-the same MME image and leave the NICs on stock for the first comparison.
+Start the Direct server under an exclusive lease (with `--prefix-cache 0`
+when checking uncached per-request outputs):
 
 ```sh
-gaudium --no-comm-layer --mme-firmware "$MME" --mme-buckets-v2 \
-  --serve --q4-step-prefill --model "q4=$MODEL" --kernels "$KERNELS" \
-  --max-ctx 4096 --host 127.0.0.1 --port "$PORT" --no-vision
+gaudium --serve --model "q4=$MODEL" --kernels "$KERNELS" --h6 "$H6" \
+  --max-ctx 4096 --prefix-cache 0 --host 127.0.0.1 --port "$PORT" --no-vision
 ```
 
-This diagnostic uses the full Wave decode graph for every prompt token.
-Start the Direct server with `--prefix-cache 0`, so that both start each
-request from scratch. Both serialize queued clients and use one BF16 text
-model with no drafter. The Wave process may use its
-recipe cache. Prefix reuse, steering, probes and weight patches are
-unavailable during the comparison.
+*Historical Wave HTTP comparison (pre-Direct builds prior to #787 / #795 only):*
+Older pre-Direct builds compared Direct against a separate Wave server started
+with `--no-comm-layer --mme-firmware "$MME" --mme-buckets-v2 --serve --q4-step-prefill`
+(both retired on current Direct builds).
 
-Request `gaudium_return_tokens` on both servers. Compare every choice,
+Request `gaudium_return_tokens` on both control and candidate servers. Compare every choice,
 including tools and constrained replies. Check the final stream event
 against its saved response and count the token list once. For seeded
 sampling, repeat a seed after an intervening request. Compare log
-probabilities and the text-only response formats separately. Remove
-`--q4-step-prefill` to restore full-speed tiled Wave prefill.
+probabilities and the text-only response formats separately.
 
 Keep a private directory per run. Save each JSON request as
 `name.request.json` and its reply as `name.json`, using the same name

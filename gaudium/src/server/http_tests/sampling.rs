@@ -1236,10 +1236,10 @@ pub(super) mod cases {
                     let run = sc.spawn(|| h.post("/v1/messages", &body));
                     let id = h.held_request();
                     // (with lanes the engine may write before the request has noted that it runs: a stop refuses it then)
-                    await_recipe_case("the reply runs", || h.state.cancels.lock().unwrap().values().any(|e| e.runs.load(Ordering::SeqCst)));
+                    wait_until("the reply runs", || h.state.cancels.lock().unwrap().values().any(|e| e.runs.load(Ordering::SeqCst)));
                     if stop {
                         stops_replies(&h, 16, || {
-                            await_recipe_case(&what, || h.state.cancels.lock().unwrap().values().any(|e| e.ended_by_stop()));
+                            wait_until(&what, || h.state.cancels.lock().unwrap().values().any(|e| e.ended_by_stop()));
                             h.release();
                             run.join().unwrap()
                         })

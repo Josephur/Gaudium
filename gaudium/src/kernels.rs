@@ -6,6 +6,7 @@
 //! [`crate::synapse::recipe_cache::hash_tpc_elf_normalized`]) for recipe cache fingerprinting.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::synapse::recipe_cache::{elf_text_sha256_hex, hash_tpc_elf_normalized, sha256_hex};
@@ -502,24 +503,6 @@ impl KernelEnv {
         }
         let gc_kernel_path = gc_parts.join(":");
 
-        // SAFETY: Called during single-threaded CLI/engine initialization before Synapse spawns threads.
-        unsafe {
-            // (a later check of the same kernels in a running server writes nothing)
-            if std::env::var("GC_KERNEL_PATH").as_deref() != Ok(gc_kernel_path.as_str()) {
-                std::env::set_var("GC_KERNEL_PATH", &gc_kernel_path);
-            }
-            if std::env::var_os("HABANA_SCAL_BIN_PATH").is_none()
-                && Path::new(DEFAULT_SCAL_BIN_PATH).is_dir()
-            {
-                std::env::set_var("HABANA_SCAL_BIN_PATH", DEFAULT_SCAL_BIN_PATH);
-            }
-            if std::env::var_os("HABANA_PLUGINS_LIB_PATH").is_none()
-                && Path::new(DEFAULT_PLUGINS_LIB_PATH).is_dir()
-            {
-                std::env::set_var("HABANA_PLUGINS_LIB_PATH", DEFAULT_PLUGINS_LIB_PATH);
-            }
-        }
-
         let mut present_elfs = BTreeMap::new();
         for (env_var, filename) in all_elf_mappings() {
             if let Ok(existing) = std::env::var(&env_var) {
@@ -530,12 +513,23 @@ impl KernelEnv {
             }
             let p = kernels_dir.join(&filename);
             if p.is_file() {
-                unsafe {
-                    std::env::set_var(&env_var, &p);
-                }
                 present_elfs.insert(env_var, p);
             }
         }
+
+        let mut settings = vec![("GC_KERNEL_PATH", OsStr::new(&gc_kernel_path))];
+        for (key, dir) in [
+            ("HABANA_SCAL_BIN_PATH", DEFAULT_SCAL_BIN_PATH),
+            ("HABANA_PLUGINS_LIB_PATH", DEFAULT_PLUGINS_LIB_PATH),
+        ] {
+            if std::env::var_os(key).is_none() && Path::new(dir).is_dir() {
+                settings.push((key, OsStr::new(dir)));
+            }
+        }
+        settings.extend(present_elfs.iter().map(|(key, path)| (key.as_str(), path.as_os_str())));
+        // SAFETY: Called during single-threaded CLI/engine initialization before Synapse spawns threads.
+        // (a later check of the same kernels in a running server writes nothing)
+        unsafe { gaudium_base::environment::install(&settings)? };
 
         Ok(Self {
             kernels_dir: kernels_dir.to_path_buf(),

@@ -316,7 +316,7 @@ fn dfusion_keeps_one_admission_across_all_server_tool_rounds() {
             servers(&mcp.url())
         ),
     );
-    await_recipe_case("the first round should wait for the card", || {
+    wait_until("the first round should wait for the card", || {
         h.state.slot.lock().unwrap().waiting[0] != 0
     });
     assert_eq!(h.post(path, r#"{"action":"modes","value":"idle"}"#).0, 200);
@@ -1090,7 +1090,7 @@ fn a_stop_between_the_calls_keeps_a_reply_that_is_whole() {
         let body = format!(r#"{{"max_tokens":4096,{},{MESSAGES_TOOLS},"messages":[{{"role":"user","content":"Time?"}}]}}"#, servers(&mcp.url()));
         let (status, text) = thread::scope(|sc| {
             let run = sc.spawn(|| h.post("/v1/messages", &body));
-            await_recipe_case("the slow call is out", || tools_calls(&mcp).len() == 1);
+            wait_until("the slow call is out", || tools_calls(&mcp).len() == 1);
             let entry = h.state.cancels.lock().unwrap().values().next().cloned().unwrap();
             if stop {
                 assert_eq!(entry.end_by_stop(true), Some(true));
@@ -1338,7 +1338,7 @@ fn a_stop_while_the_tools_are_listed_is_no_fault_of_the_request() {
             servers(&mcp.url().replace("/mcp", "/slow-list"))
         );
         let mut c = send_raw(&h.state, "/v1/messages", &body);
-        await_recipe_case("the tools are listed", || tools_lists(&mcp) == 1);
+        wait_until("the tools are listed", || tools_lists(&mcp) == 1);
         let mut raw = String::new();
         stops_replies(&h, 0, || c.read_to_string(&mut raw).unwrap());
         assert!(raw.contains("the server is stopping") && !raw.contains("invalid_request_error"), "{raw}");

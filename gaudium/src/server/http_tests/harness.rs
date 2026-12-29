@@ -36,11 +36,7 @@ pub(super) mod inner {
         pub last: Option<crate::engine::qwen3::host_tier::TierReport>,
         /// `idle_work` calls, with the number of waiting requests each saw.
         pub idle_waiting: Vec<u64>,
-        pub recipe_attempts: Vec<u64>,
-        pub recipe_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
         pub idle_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
-        pub recipe_jobs: Vec<u64>,
-        pub recipe_results: VecDeque<Result<PreparedDecodeRecipe, String>>,
         pub releases: u64,
         /// The generation stops after this many tokens until the test clears it (`paused` is set
         /// while it waits).
@@ -117,24 +113,6 @@ pub(super) mod inner {
 
         fn prefix_stats(&self) -> Option<crate::engine::qwen3::prefix_cache::PrefixStats> {
             Some(self.prefix)
-        }
-
-        fn decode_recipes(&self) -> Vec<DecodeRecipe> {
-            self.tier.lock().unwrap().recipe_jobs.iter().copied().map(DecodeRecipe::Plain).collect()
-        }
-
-        fn prepare_decode_recipe(&self, job: &DecodeRecipe) -> Result<PreparedDecodeRecipe, String> {
-            let DecodeRecipe::Plain(chunk) = job else { panic!("unexpected test recipe") };
-            let (gate, result) = {
-                let mut tier = self.tier.lock().unwrap();
-                tier.recipe_attempts.push(*chunk);
-                (tier.recipe_gate.take(), tier.recipe_results.pop_front())
-            };
-            if let Some((started, finish)) = gate {
-                started.send(()).unwrap();
-                finish.recv_timeout(Duration::from_secs(5)).unwrap();
-            }
-            result.unwrap_or(Ok(PreparedDecodeRecipe::Built))
         }
 
         fn idle_work(&mut self, waiting: &dyn Fn() -> u64) {
@@ -465,7 +443,6 @@ pub(super) mod inner {
                 max_ctx: 16384,
                 cache_dir: None,
                 no_cache: true,
-                recipe_preparation: RecipePreparation::OnDemand,
                 lazy: true,
                 mock_engine: mock.as_ref().map(|m| m.1),
                 idle_park_secs: 0,
@@ -500,7 +477,6 @@ pub(super) mod inner {
                 ple_tier: None,
                 cache_ram_bytes: Some(0),
                 parallel: 1,
-                cache_trim: None,
                 profile: Vec::new(),
             response_store: ResponseStoreLimits::default(),
                 files: Default::default(),
@@ -550,7 +526,6 @@ pub(super) mod inner {
                 prefix: None,
                 host_tier: None,
                 idle_due: false,
-                decode_recipes: VecDeque::new(),
                 insight_off: vec![None],
                 teardown_failed: None,
             }),
@@ -635,14 +610,7 @@ pub(super) mod inner {
         (h, dir)
     }
 
-
-    pub fn queue_recipes(state: &AppState, chunks: &[u64]) {
-        let mut slot = state.slot.lock().unwrap();
-        slot.last_activity = Instant::now() - RECIPE_IDLE_DWELL;
-        slot.decode_recipes = chunks.iter().copied().map(DecodeRecipe::Plain).map(Into::into).collect();
-    }
-
-    pub fn await_recipe_case(why: &str, predicate: impl Fn() -> bool) {
+    pub fn wait_until(why: &str, predicate: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !predicate() {
             assert!(Instant::now() < deadline, "{why}");
@@ -756,7 +724,6 @@ pub(super) mod inner {
                 prefix: None,
                 host_tier: None,
                 idle_due: false,
-                decode_recipes: VecDeque::new(),
                 insight_off: vec![None],
                 teardown_failed: None,
             }),
@@ -923,7 +890,6 @@ pub(super) mod inner {
                 prefix: None,
                 host_tier: None,
                 idle_due: false,
-                decode_recipes: VecDeque::new(),
                 insight_off: vec![None],
                 teardown_failed: None,
             }),
@@ -1476,7 +1442,6 @@ pub(super) mod inner {
                 prefix: None,
                 host_tier: None,
                 idle_due: false,
-                decode_recipes: VecDeque::new(),
                 insight_off: vec![None],
                 teardown_failed: None,
             }),

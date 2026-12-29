@@ -8,7 +8,7 @@ node ui/e2e/run.mjs --gaudium target/release/gaudium --model-dir <Qwen3.5 / 3.8 
 ```
 
 It starts `gaudium --serve --mock-engine --mock-speed 40` (the card-free stand-in engine, which reads only
-the model's `config.json`, tokenizer, chat template and image settings; see `gaudium --help`), serving the
+the model's `config.json`, tokenizer, chat template and image settings; see `gaudium --help-all`), serving the
 checkpoint as two models (`--model`, default `Qwen3.8-27B`, and `<model>-alt`), on a free
 loopback port with this checkout's `ui/`, and a headless Chromium with a throwaway profile. The browser is
 driven over the DevTools protocol on a pipe (`--remote-debugging-pipe`), so no Node package is needed.

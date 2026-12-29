@@ -80,9 +80,9 @@ load, every recipe reads the one matrix, so its speculative methods are checked 
 
 ## Memory
 
-The plan of a Qwen3.8-27B load with FP8 weights at a 4,096-token context, as the engine prints
-it from an off-card recipe build (`--build-cache`: every recipe compiled by the graph compiler,
-no device opened). These are planned bytes, not a card measurement:
+The plan of a Qwen3.8-27B load with FP8 weights at a 4,096-token context, as recorded from a
+historical Wave off-card recipe build (the legacy `--build-cache` command is retired on Direct,
+where engines compile no Synapse recipes). These are planned bytes, not a card measurement:
 
 | Load | BF16 head | `--lm-head fp8` | Change |
 |---|---:|---:|---:|
@@ -111,7 +111,7 @@ Run these under the lab's card lock.
 | Is every method identical to the FP8 readout's `K = 0`? | `tools/gate/gate.py --config tools/gate/lm_head_fp8.json --full ...` ([gate.md](gate.md)): DSpine (also across two K/V chunks and with prefix reuse), the MTP chain and DFlash2 on Qwen3.8-27B, both row rules; DFlash2 and the MTP chain on the routed Qwen3.6 MoE; lanes with DSpine |
 | Does vision keep working? | `gaudium --vision-suite gaudium/tests/vision_suite/lm_head_fp8.json ...` ([vision-suite.md](vision-suite.md)) |
 | Is it faster, and what does the plan say? | `tools/bench/bench.py generate ... -- --precision fp8 --lm-head fp8` against the same run without `--lm-head` ([bench.md](bench.md)): ms per step at `K = 0` and under each drafter; the memory report the engine logs at load gives the `lm-head` and `drafter` parts |
-| Are the refusals what the table says? | no card needed, and done on real checkpoints: `gaudium --build-cache` with `--lm-head fp8` on a BF16 load, a Gemma 4, a Qwen4 and an Inkling 2 model stops before any recipe is compiled, naming the reason |
+| Are the refusals what the table says? | no card needed, and checked before device open: `gaudium --generate` / `--serve` with `--lm-head fp8` and `--h6` on a BF16 load, a Gemma 4, a Qwen4 or an Inkling 2 model stops before opening the card, naming the reason |
 
 ## Card measurements
 

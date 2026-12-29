@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 
-use super::store::file_sha256;
 use super::*;
 
 
@@ -253,44 +252,51 @@ fn launch_binding_guard_catches_unbound_workspace_and_section_aliasing() {
 }
 
 #[test]
-fn lookup_verified_readonly_skips_in_use_registration() {
-    let dir = std::env::temp_dir().join(format!(
-        "gaudium-ro-cache-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let cache = RecipeCache::at_dir(&dir);
+fn concurrent_recipe_writers_publish_only_complete_entries() {
+    let root = std::env::temp_dir().join(format!("gaudium-publish-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let cache = RecipeCache::at_dir(&root);
     let fp = "0123456789abcdef0123456789abcdef";
+    let other = "fedcba9876543210fedcba9876543210";
+    let writer = cache.test_compile_lock(fp);
 
-    let miss_stem = RecipeCache::stem("ro_miss_recipe", fp);
-    assert!(cache.lookup_verified_readonly("ro_miss_recipe", fp).is_none());
-    assert!(!in_use_registry().lock().unwrap().contains(&miss_stem));
+    // A concurrent writer can lock another shard while this one is in use.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(cache.try_compile_lock(fp).unwrap().is_none());
+            let _other_writer = cache.test_compile_lock(other);
+        }).join().unwrap();
+    });
 
-    let ro_r = cache.recipe_path("ro_hit_recipe", fp).unwrap();
-    let ro_m = cache.meta_path("ro_hit_recipe", fp).unwrap();
-    fs::write(&ro_r, b"recipe-bytes-ro").unwrap();
-    fs::write(&ro_m, format!("{}\n", file_sha256(&ro_r).unwrap())).unwrap();
-    let ro_stem = RecipeCache::stem("ro_hit_recipe", fp);
-    assert_eq!(
-        cache.lookup_verified_readonly("ro_hit_recipe", fp).as_deref(),
-        Some(ro_r.as_path())
-    );
-    assert!(!in_use_registry().lock().unwrap().contains(&ro_stem));
+    // Seed an interrupted publication in this shard. The next publication clears it.
+    let stage = root.join(".compile-locks/01.stage");
+    fs::create_dir(&stage).unwrap();
+    let orphan = stage.join("interrupted");
+    fs::write(&orphan, b"partial").unwrap();
+    cache.publish(&writer, "step", fp, |path| {
+        assert!(!orphan.exists());
+        fs::write(path, b"complete")?;
+        assert!(cache.lookup_verified("step", fp).is_none());
+        Ok(())
+    }).unwrap();
+    assert!(!stage.exists());
 
-    let rw_r = cache.recipe_path("rw_hit_recipe", fp).unwrap();
-    let rw_m = cache.meta_path("rw_hit_recipe", fp).unwrap();
-    fs::write(&rw_r, b"recipe-bytes-rw").unwrap();
-    fs::write(&rw_m, format!("{}\n", file_sha256(&rw_r).unwrap())).unwrap();
-    let rw_stem = RecipeCache::stem("rw_hit_recipe", fp);
-    assert_eq!(
-        cache.lookup_verified("rw_hit_recipe", fp).as_deref(),
-        Some(rw_r.as_path())
-    );
-    assert!(in_use_registry().lock().unwrap().contains(&rw_stem));
+    let published = cache.lookup_verified("step", fp).unwrap();
+    assert_eq!(fs::read(&published).unwrap(), b"complete");
+    assert!(!cache.contains_verified("step", other));
+    let failed = cache.publish(&writer, "step", fp, |path| {
+        fs::write(path, b"partial")?;
+        Err(std::io::Error::other("interrupted serialization"))
+    });
+    assert!(failed.is_err());
+    assert!(!stage.exists());
+    assert!(cache.contains_verified("step", fp));
+    assert_eq!(fs::read(&published).unwrap(), b"complete");
 
-    let _ = fs::remove_dir_all(&dir);
+    fs::write(&published, b"corrupt").unwrap();
+    assert!(!cache.contains_verified("step", fp));
+    drop(writer);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
