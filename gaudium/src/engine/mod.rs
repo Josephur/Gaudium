@@ -200,6 +200,13 @@ pub struct EmbedReport {
     pub batches: usize,
 }
 
+/// The caller reads generation events and may block writing them. Both a lane
+/// worker and a single Direct owner can send without waiting for that reader.
+/// Producers limit the events to the admitted prompt and reply.
+pub(crate) fn generation_events<T>() -> (std::sync::mpsc::Sender<T>, std::sync::mpsc::Receiver<T>) {
+    std::sync::mpsc::channel()
+}
+
 /// One request handed to an engine's lanes (`GenEngine::serve_lanes`).
 pub struct LaneJob {
     /// Caller's id of the request (shown per lane in `/slots`).
@@ -470,7 +477,7 @@ pub fn serve_lanes_serially(
         };
         let report = set.and_then(|()| {
             generate_in_lane(eng, &mut out, |e, on_token| {
-                e.generate_cancellable(&prompt, &params, Some(&cancel), on_token)
+                e.generate_with_cancel(&prompt, &params, GenerationCancel::Shared(&cancel), on_token)
             })
         });
         let done = LaneDone {
@@ -484,6 +491,22 @@ pub fn serve_lanes_serially(
             state: "free",
             ..LaneView::default()
         }]);
+    }
+}
+
+/// A generation stop flag. A Direct owner can read a shared flag even while the
+/// caller's token callback is busy delivering earlier output.
+pub enum GenerationCancel<'a> {
+    Borrowed(Option<&'a AtomicBool>),
+    Shared(&'a Arc<AtomicBool>),
+}
+
+impl GenerationCancel<'_> {
+    fn flag(&self) -> Option<&AtomicBool> {
+        match self {
+            Self::Borrowed(flag) => *flag,
+            Self::Shared(flag) => Some(flag),
+        }
     }
 }
 
@@ -514,6 +537,17 @@ pub trait GenEngine: Send {
         cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
     ) -> Result<GenReport, String>;
+
+    /// Runs generation with a flag that can be shared with the engine's owner.
+    fn generate_with_cancel(
+        &mut self,
+        prompt_ids: &[i32],
+        params: &GenParams,
+        cancel: GenerationCancel<'_>,
+        on_token: &mut dyn FnMut(i32),
+    ) -> Result<GenReport, String> {
+        self.generate_cancellable(prompt_ids, params, cancel.flag(), on_token)
+    }
 
     /// Reads the prompt `ids` ahead, the start of the next turn of the chat whose last prompt was `last`,
     /// for a request that may never come ([`shared::prefix_cache::Reuse::Ahead`]). It gives way behind the

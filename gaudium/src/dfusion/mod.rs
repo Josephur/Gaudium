@@ -125,8 +125,21 @@ pub fn generate_request(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     emit: &mut dyn FnMut(i32),
 ) -> Result<crate::engine::GenReport, String> {
+    use crate::engine::GenerationCancel;
+    generate_request_with_cancel(runtime, engine, ids, params, request, GenerationCancel::Borrowed(cancel), emit)
+}
+
+pub(crate) fn generate_request_with_cancel(
+    runtime: Option<&Runtime>,
+    engine: &mut dyn crate::engine::GenEngine,
+    ids: &[i32],
+    params: &crate::engine::GenParams,
+    request: Request<'_>,
+    cancel: crate::engine::GenerationCancel<'_>,
+    emit: &mut dyn FnMut(i32),
+) -> Result<crate::engine::GenReport, String> {
     match runtime {
         Some(r) => r.generate_request(engine, ids, params, request, cancel, emit),
-        None => engine.generate_cancellable(ids, params, cancel, emit),
+        None => engine.generate_with_cancel(ids, params, cancel, emit),
     }
 }

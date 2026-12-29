@@ -637,7 +637,7 @@ pub(super) fn join_lanes(
     group: Option<&choices::ChoiceGroup>,
     gave_up: &dyn Fn() -> bool,
 ) -> Result<LaneEvents, (String, bool)> {
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, LaneOut)>();
+    let (tx, rx) = crate::engine::generation_events::<(usize, LaneOut)>();
     let flags: Vec<Arc<AtomicBool>> = jobs.iter().map(|j| Arc::clone(&j.cancel)).collect();
     let jobs: Vec<LaneJob> = jobs
         .into_iter()
