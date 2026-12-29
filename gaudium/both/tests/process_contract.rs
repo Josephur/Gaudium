@@ -1,6 +1,6 @@
 //! Process behavior shared by the native and Cargo host builds. CPU-only.
 use gaudium_both::process::{Child, Command, Stdio};
-use gaudium_both::signals::stop_child;
+use gaudium_both::signals::{stop_child, terminate_child};
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -83,6 +83,12 @@ fn process_contract() {
         .unwrap()
         .success());
     assert!(Command::new("true").env_clear().status().unwrap().success());
+    let mut row = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    assert!(terminate_child(&row));
+    assert_eq!(row.wait().unwrap().code(), None);
+    #[cfg(not(test))]
+    assert!(!terminate_child(&row));
+
     let mut sleeper = Command::new("/bin/sleep").arg("30").spawn().unwrap();
     sleeper.kill().unwrap();
     assert_eq!(sleeper.wait().unwrap().code(), None);

@@ -167,26 +167,30 @@ impl Drop for LoadStopClaim {
 // TODO(rusty-bends-overhaul): only an unreaped child of this process is ever signalled.
 pub fn stop_child(child: &crate::process::Child) -> bool {
     let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap_or_default();
-    catches(&status, SIGTERM) && terminate(child)
+    catches(&status, SIGTERM) && terminate_child(child)
 }
 
-/// The signal goes through the handle of the child's launch, which reaches that child or nobody.
-/// The status above was read by number. A handle that still takes a signal proves that the child
-/// was not reaped when it was read, so no other process had the number then.
-#[cfg(feature = "openrattle-native")]
-fn terminate(child: &crate::process::Child) -> bool {
-    child.terminate().is_ok()
-}
-
-#[cfg(not(feature = "openrattle-native"))]
+/// Request termination without waiting for the child to install a handler.
+/// The queue and vision runner call this while they still own the wait.
+/// Use `stop_child` for workers that must advertise a handler first.
+/// TODO(rusty-bends-overhaul): native termination can only reach the original child.
 #[allow(unsafe_code)]
-fn terminate(child: &crate::process::Child) -> bool {
-    unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
+pub fn terminate_child(child: &crate::process::Child) -> bool {
+    #[cfg(feature = "openrattle-native")]
+    {
+        // The launch handle stays bound to this child even if the kernel
+        // reaps it between a status check and this signal.
+        child.terminate().is_ok()
     }
-    // SAFETY: `kill` takes two integers. The caller owns the child and has not reaped it (it has
-    // no other way to lose the pid), so the pid cannot belong to another process.
-    unsafe { kill(child.id() as i32, SIGTERM) == 0 }
+    #[cfg(not(feature = "openrattle-native"))]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        // SAFETY: kill takes two integers. Cargo callers must still own an
+        // unreaped child, as required for the numeric signal on this path.
+        unsafe { kill(child.id() as i32, SIGTERM) == 0 }
+    }
 }
 
 /// Whether a process with this `/proc/<pid>/status` has a handler of its own for `sig`.

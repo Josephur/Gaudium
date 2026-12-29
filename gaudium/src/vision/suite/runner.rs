@@ -167,20 +167,6 @@ pub(super) fn row_runtime(
     Ok(args)
 }
 
-/// Sends SIGTERM (a stop between synced launches; never SIGKILL, which could leave launches
-/// queued on the card).
-#[allow(unsafe_code)]
-fn term_child(pid: u32) {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    const SIGTERM: i32 = 15;
-    // SAFETY: plain syscall on our own child's pid.
-    unsafe {
-        kill(pid as i32, SIGTERM);
-    }
-}
-
 /// Runs one child to its exit; returns its exit code (`None` when it ended by a signal).
 fn run_child(exe: &Path, args: &[String], row_dir: &Path) -> Result<Option<i32>, String> {
     let out = std::fs::File::create(row_dir.join("stdout.txt"))
@@ -209,7 +195,8 @@ fn run_child(exe: &Path, args: &[String], row_dir: &Path) -> Result<Option<i32>,
             Err(e) => return Err(format!("wait for the row's process: {e}")),
         }
         if crate::signals::term_requested() && !forwarded {
-            term_child(child.id());
+            // Stop between synced launches and wait for the row to drain.
+            crate::signals::terminate_child(&child);
             forwarded = true;
         }
         std::thread::sleep(Duration::from_millis(250));

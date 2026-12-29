@@ -183,7 +183,6 @@ const SIGTERM: i32 = 15;
 #[cfg(not(feature = "openrattle-native"))]
 unsafe extern "C" {
     fn prctl(option: i32, ...) -> i32;
-    fn kill(pid: i32, sig: i32) -> i32;
     fn getppid() -> i32;
 }
 
@@ -611,14 +610,7 @@ impl CardQueue {
                 } else if !wants {
                     if g.member.apply(CsEvent::CsEvCancel).leave_queue {
                         if let Some(c) = g.waiter.take() {
-                            #[cfg(feature = "openrattle-native")]
-                            let _ = c.terminate();
-                            #[cfg(not(feature = "openrattle-native"))]
-                            // SAFETY: `kill` signals our own child, whose pid is still ours to
-                            // wait on.
-                            unsafe {
-                                kill(c.id() as i32, SIGTERM);
-                            }
+                            crate::signals::terminate_child(&c);
                             g.leaving = Some(c);
                         }
                     }
