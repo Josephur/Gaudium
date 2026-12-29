@@ -292,6 +292,28 @@ unsafe extern "C" {
     fn getrlimit(resource: i32, limit: *mut [u64; 2]) -> i32;
     fn setrlimit(resource: i32, limit: *const [u64; 2]) -> i32;
     fn alarm(seconds: u32) -> u32;
+    fn getpid() -> i32;
+    fn syscall(number: i64, ...) -> i64;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+}
+
+/// Whether this kernel tells the number of a process from its handle alone,
+/// as Linux 6.13 and later do. Before that only procfs tells it, and
+/// reading procfs takes a descriptor.
+#[cfg(not(test))]
+fn handle_tells_number() -> bool {
+    const PIDFD_OPEN: i64 = 434;
+    const GET_INFO: u64 = 0xC040_FF0B;
+    // SAFETY: a handle of this process, the request's own 64 bytes, and the
+    // handle is closed again.
+    unsafe {
+        let handle = syscall(PIDFD_OPEN, getpid(), 0u32) as i32;
+        assert!(handle >= 0);
+        let mut info = [1u64, 0, 0, 0, 0, 0, 0, 0];
+        let told = ioctl(handle, GET_INFO, info.as_mut_ptr()) == 0;
+        assert_eq!(close(handle), 0);
+        told
+    }
 }
 
 #[cfg(not(test))]
@@ -360,6 +382,7 @@ fn descriptors() {
         .spawn()
         .unwrap();
     let mut plain = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+    let told = handle_tells_number();
 
     let mut limit = [0u64; 2];
     assert_eq!(unsafe { getrlimit(RLIMIT_NOFILE, &mut limit) }, 0);
@@ -404,26 +427,51 @@ fn descriptors() {
     full(&mut fill);
     assert_eq!(fill.len(), filled + 2);
 
-    // One free descriptor is all a launch takes, and its child is known by
-    // its own number.
-    drop(fill.pop());
+    let mut status = 0;
+    let free = |fill: &mut Vec<File>, count: usize| fill.truncate(fill.len() - count);
+    if !told {
+        // With one free descriptor this kernel creates the child and cannot
+        // tell its number. The launch ends that child, reaps it and fails:
+        // no child is left, running or exited, and the descriptor is back.
+        for program in ["/bin/sleep", "/bin/true"] {
+            free(&mut fill, 1);
+            let mut unnamed = Command::new(program);
+            unnamed.arg("30");
+            assert_eq!(refused(unnamed), Some(EMFILE));
+            assert_eq!(unsafe { waitpid(-1, &mut status, 1) }, -1);
+            full(&mut fill);
+            assert_eq!(fill.len(), filled + 2);
+        }
+    }
+    // A launch takes one descriptor, the handle of its child. Where only
+    // procfs tells the child's number, it needs a second one for a moment.
+    let spare = if told { 1 } else { 2 };
+    free(&mut fill, spare);
     let mut last = Command::new("/bin/sh")
         .args(["-c", "exit 3"])
         .spawn()
         .unwrap();
-    assert!(File::open("/dev/null").is_err());
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 1);
     exited_unreaped(&last);
     assert_eq!(last.wait().unwrap().code(), Some(3));
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 2);
     // A launch that fails in the child returns its descriptor as well.
+    free(&mut fill, spare);
     assert_eq!(refused(Command::new("/dev/null/missing")), Some(20));
-    drop(File::open("/dev/null").unwrap());
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 2);
+    free(&mut fill, spare);
     let mut ended = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-    assert!(File::open("/dev/null").is_err());
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 1);
     ended.terminate().unwrap();
     assert_eq!(ended.wait().unwrap().to_string(), "signal: 15");
+    full(&mut fill);
+    assert_eq!(fill.len(), filled + 2);
 
     // No zombie and no live child is left behind.
-    let mut status = 0;
     assert_eq!(unsafe { waitpid(-1, &mut status, 1) }, -1);
     drop(parent);
 }
