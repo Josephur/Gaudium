@@ -855,3 +855,40 @@ fn qwen4_refused_precision_leaves_the_score_path_available() {
         std::fs::remove_file(&scores).unwrap();
     }
 }
+
+#[test]
+fn global_options_a_direct_load_does_not_take_are_refused_with_every_selector() {
+    let c = Checkpoint::new("front");
+    // (the calibration identifies the checkpoint by its weight files first)
+    std::fs::write(c.0.join("model.safetensors"), b"test").unwrap();
+    let placement = c.0.join("placement");
+    let front = ["--check-placement", placement.to_str().unwrap()];
+    for mode in ["--generate", "--serve", "--embed", "--fp8-calibrate"] {
+        for selector in ["--h6", "--q3-direct"] {
+            let args = [&front[..], &[mode, selector, "file"]].concat();
+            let msg = c.reject(&args, &[]);
+            assert!(msg.contains("without global runtime options"), "{args:?} {msg}");
+            // (`--generate` learns an owner that only the checkpoint names after the global options)
+            let inferred = selector == "--h6" && mode == "--generate";
+            assert_eq!(placement.exists(), inferred, "{args:?}");
+            if inferred {
+                std::fs::remove_dir_all(&placement).unwrap();
+            }
+        }
+        // the threads of the weight load are taken by every one of them
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            // (an embedding asks for its text first)
+            let text = if mode == "--embed" { &["--prompt", "hello"][..] } else { &[] };
+            let msg = c.reject(&[&["--load-threads", "4", mode], text].concat(), &[]);
+            assert!(msg.contains("needs an H6 file"), "{mode} {msg}");
+        }
+    }
+    // a selector that does not fit the checkpoint is refused before the options take effect
+    for (flag, why) in [
+        ("--g4-direct", "conflicts with the checkpoint"),
+        ("--ik2-direct", "no FP8 activation scale collector"),
+    ] {
+        let msg = c.reject(&[&front[..], &["--fp8-calibrate", flag, "file"]].concat(), &[]);
+        assert!(msg.contains(why) && !placement.exists(), "{flag} {msg}");
+    }
+}

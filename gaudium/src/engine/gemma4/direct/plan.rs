@@ -1142,9 +1142,11 @@ impl LaneLayout {
         bytes.kv_ring = own.iter().map(|c| c.rings.bytes()).sum();
         bytes.kv_global = own.iter().map(|c| c.global).sum();
         let of = super::reuse::rows(one);
-        let plan = kept.retention(n, one.rings.bytes(), of.chunk_rows)?;
-        let mut cache = |c: &Span| a.take(plan.cache_bytes(c.bytes() / of.chunks)?);
-        let shelves = (0..kept.shelves).map(|_| of.caches.iter().map(&mut cache).collect()).collect::<Result<Vec<Vec<_>>, _>>()?;
+        // (one chunk of every global cache, which only a load with shelves has to have)
+        let chunk_bytes: Vec<u64> = if kept.shelves > 0 { of.caches.iter().map(|c| c.bytes() / of.chunks).collect() } else { Vec::new() };
+        let plan = kept.retention(n, one.rings.bytes(), of.chunk_rows, &chunk_bytes)?;
+        let mut cache = |c: usize| a.take(plan.cache_bytes(c)?);
+        let shelves = (0..kept.shelves).map(|_| (0..chunk_bytes.len()).map(&mut cache).collect()).collect::<Result<Vec<Vec<_>>, _>>()?;
         let kept = plan.states(|bytes| a.take(bytes))?;
         let (positions, parked) = kept.split_at(plan.lane_places);
         bytes.kept = positions.iter().map(|s| s.bytes()).sum();
