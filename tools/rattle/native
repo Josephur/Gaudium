@@ -405,7 +405,8 @@ def main():
         if sdk:
             info["sdk"] = {"commit": native_sdk.COMMIT,
                            "source_sha256": native_sdk.SOURCE,
-                           "artifacts_sha256": native_sdk.ARTIFACTS}
+                           "artifacts_sha256": native_sdk.ARTIFACTS,
+                           "adapter_sha256": identity.sha256_file(sdk / native_sdk.ADAPTER)}
             # What `cargo build --release --features release` enables, by package.
             info["features"] = features
             info["build_commit"] = os.environ.get("GAUDIUM_BUILD_COMMIT") or None
