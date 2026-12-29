@@ -395,11 +395,13 @@ def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
                     output_group_flags,
                     cmd_line_flags,
                 )
-        if "targetConfigured" in ev_id and "configured" in ev:
+        # (an aspect over the target has events of its own under the same label)
+        if "targetConfigured" in ev_id and "configured" in ev and not ev_id["targetConfigured"].get("aspect"):
             lbl = normalize_label(ev_id["targetConfigured"].get("label", ""))
             if lbl == want_norm:
                 target_configured_events.append(ev["configured"])
-        if "targetCompleted" in ev_id and "completed" in ev:
+        # (an aspect over the target has events of its own under the same label)
+        if "targetCompleted" in ev_id and "completed" in ev and not ev_id["targetCompleted"].get("aspect"):
             lbl = normalize_label(ev_id["targetCompleted"].get("label", ""))
             if lbl == want_norm:
                 target_completed_events.append(ev["completed"])
