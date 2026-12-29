@@ -11,6 +11,9 @@ closed on:
   - dirty tracked worktrees (unless GAUDIUM_OPENRATTLE_ALLOW_DIRTY=1),
   - missing or non-matching compiler SHA-256 (unless explicitly matched by
     GAUDIUM_OPENRATTLE_COMPILER_SHA256),
+  - a missing or malformed compiler stamp, which proof artifacts must carry
+    (the pin's `compiler_stamp`, or GAUDIUM_OPENRATTLE_COMPILER_STAMP for a
+    candidate compiler),
   - missing, stale, or non-matching standard library aggregate SHA-256 in
     build mode (unless explicitly matched by GAUDIUM_OPENRATTLE_STDLIB_SHA256).
 """
@@ -29,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 2
+HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 FORBIDDEN_LEGACY_COMMIT_PREFIXES = ("3237c1496",)
@@ -71,6 +75,7 @@ def load_pin(pin_path: Path | None = None) -> dict[str, str]:
         "fork_repo",
         "source_commit",
         "compiler_sha256",
+        "compiler_stamp",
         "stdlib_sha256",
         "std_crates",
         "default_processor",
@@ -82,6 +87,8 @@ def load_pin(pin_path: Path | None = None) -> dict[str, str]:
         raise IdentityError(f"invalid pinned source_commit in {path.name}")
     if not HEX64_RE.match(pin["compiler_sha256"]):
         raise IdentityError(f"invalid pinned compiler_sha256 in {path.name}")
+    if not HEX16_RE.match(pin["compiler_stamp"]):
+        raise IdentityError(f"invalid pinned compiler_stamp in {path.name} (expected 16 hex digits)")
     if pin["stdlib_sha256"] != "pending" and not HEX64_RE.match(pin["stdlib_sha256"]):
         raise IdentityError(
             f"invalid pinned stdlib_sha256 in {path.name} (expected 64-hex SHA-256 or 'pending')"
@@ -242,6 +249,24 @@ def verify_git_identity(
             "GAUDIUM_OPENRATTLE_ALLOW_DIRTY=1 to acknowledge a local compiler/library edit"
         )
     return commit, dirty, override_used
+
+
+def resolve_compiler_stamp(pinned_stamp: str, env: dict[str, str]) -> tuple[str, bool]:
+    """The stamp that the accepted compiler writes into the header of every file it makes.
+
+    It is a fact about one compiler binary, pinned beside that binary's SHA-256. A candidate
+    compiler accepted with GAUDIUM_OPENRATTLE_COMPILER_SHA256 has its own stamp, which
+    GAUDIUM_OPENRATTLE_COMPILER_STAMP names. Proof artifacts with another stamp are refused.
+    """
+    override_raw = env.get("GAUDIUM_OPENRATTLE_COMPILER_STAMP")
+    if override_raw is None:
+        return pinned_stamp, False
+    values = parse_hex_allowlist(
+        "GAUDIUM_OPENRATTLE_COMPILER_STAMP", override_raw, HEX16_RE, "16-hex compiler stamp"
+    )
+    if len(values) != 1:
+        raise IdentityError("GAUDIUM_OPENRATTLE_COMPILER_STAMP takes exactly one compiler stamp")
+    return values[0], True
 
 
 def verify_compiler(
@@ -493,6 +518,7 @@ def inspect_toolchain(
     compiler, compiler_sha, compiler_override, target_list = verify_compiler(
         rattle_home, pin["compiler_sha256"], active_env
     )
+    compiler_stamp, stamp_override = resolve_compiler_stamp(pin["compiler_stamp"], active_env)
     std_crates = [c.strip() for c in pin["std_crates"].split(",") if c.strip()]
     stdlib = verify_stdlib(
         rattle_home,
@@ -536,6 +562,8 @@ def inspect_toolchain(
             "sha256": compiler_sha,
             "pinned_sha256": pin["compiler_sha256"],
             "override_used": compiler_override,
+            "header_stamp": compiler_stamp,
+            "header_stamp_override_used": stamp_override,
             "target_list": target_list,
             "default_processor": pin["default_processor"],
         },
@@ -551,6 +579,7 @@ def inspect_toolchain(
         "RATTLE_STD_CRATES": " ".join(std_crates),
         "RATTLE_SOURCE_COMMIT": commit,
         "RATTLE_COMPILER_SHA256": compiler_sha,
+        "RATTLE_COMPILER_STAMP": compiler_stamp,
         "RATTLE_STDLIB_SHA256": stdlib["stdlib_sha256"] or "",
         "RATTLE_BUILD_CACHE_KEY": build_cache_key,
         "RATTLE_DEFAULT_PROCESSOR": pin["default_processor"],

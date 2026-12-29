@@ -54,7 +54,30 @@ process_check=$(tools/rattle/native process-check)
 "$process_check"
 ```
 
-The same child socket, environment, two-pipe capture, error and reaping tests run through Cargo with `cargo test --locked -p gaudium-both --test process_contract` in `gaudium/`. Cargo uses the Rust process library. The native build uses the host's POSIX spawn and wait functions. Its build checks the required ABI against the host headers. Its tests also check one-shot descriptor inheritance, executable lookup using the child’s PATH and the queue waiter handoff. A local fixture confirms the waiter receives SIGTERM on parent death even when the parent ignores that signal. No queue or device is opened.
+Run the same child socket, environment, two-pipe capture, error and reaping tests in
+`gaudium/` with `cargo test --locked -p gaudium-both --test process_contract`. Cargo uses
+the Rust process library. The native build checks the Linux ABI against the build host's
+headers and uses a small x86-64 assembly routine for launch. The tests run offline without
+opening a queue or a device.
+
+The native launcher requires Linux 5.4 or later. It uses `clone3` and falls back to `clone`
+when the kernel returns `EINVAL`, `ENOSYS` or `EPERM`. The fallback resets caught signal
+handlers before running the program. Both paths obtain the child PID and its process
+descriptor together. In addition to pipes and redirection copies the parent needs one free
+descriptor. The launch fails with `EMFILE` if that descriptor is unavailable. An executable
+lookup uses the child's `PATH`. A failed attempt releases its process descriptor. Redirecting
+a stream does not leave its owned source open at the original descriptor after exec unless
+the caller grants it with `inherit_fd`. The parent keeps its own descriptor flags.
+
+Signals and waits use the process descriptor so reuse of a numeric PID cannot redirect them.
+`Child::kill` sends SIGKILL and succeeds if the child is already reaped.
+`Child::terminate` sends SIGTERM regardless of the child's handlers and returns `ESRCH`
+after reaping. A wait returns `ECHILD` once another owner has reaped the child.
+The launching thread waits for a queue waiter to arm its parent-death signal and complete
+the exec handoff. The native fixtures exercise a full descriptor table, automatic reaping,
+closed streams, inherited signals, both launch paths and repeated failed lookups.
+
+A child starts with the blocked signals of the thread that launches it, in both builds, and with the default action for SIGPIPE. Only a queue waiter differs: SIGTERM is open and has its default action there, so that its owner's stop and the parent-death signal always end it.
 
 Captured helper output is limited to 16 MiB per stream in the native backend. A read failure or overflow stops and reaps the child. Worker sockets and redirected files do not use these capture buffers. The host link and process operations are outside the proof scope.
 

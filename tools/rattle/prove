@@ -78,7 +78,7 @@ echo "exit $r in ${elapsed_ms} ms, log $log"
 
 python3 - "$log" "$bep_file" "$r" "$prove_target" "$prove_dir_abs" "$repo_root" \
   "$RATTLE_SOURCE_COMMIT" "$RATTLE_COMPILER_SHA256" "$expected_compiler_label" \
-  "${RATTLE_PROVE_REPORT:-}" <<'PY'
+  "${RATTLE_PROVE_REPORT:-}" "$RATTLE_COMPILER_STAMP" <<'PY'
 import hashlib
 import json
 import re
@@ -97,7 +97,8 @@ from urllib.parse import unquote, urlparse
     compiler_sha,
     expected_compiler_label,
     report_path,
-) = sys.argv[1:11]
+    compiler_stamp,
+) = sys.argv[1:12]
 rc = int(rc_str)
 prove_dir = Path(prove_dir_str)
 repo_root = Path(repo_root_str)
@@ -220,7 +221,7 @@ def parse_bep(path: Path, want_label: str) -> dict:
     }
 
 sys.path.insert(0, str(repo_root / "tools" / "rattle"))
-from theorem import parse_theorem
+from theorem import parse_checked_library_proof
 
 goals = 0
 errors = []
@@ -311,19 +312,25 @@ if rc == 0 and bep_info is not None:
         else:
             typing_sha = sha256_file(typing_file)
             theorem_sha = sha256_file(theorem_file)
-            theorem_summary = parse_theorem(theorem_file, crate_name)
-            if not theorem_summary["sealed_link_theorem"] or theorem_summary["hole_lists"]:
-                failure_reasons.append(f"missing or incomplete checked link theorem for {crate_name}")
-            if theorem_summary["proved_claims"] == 0:
-                failure_reasons.append(
-                    f"theorem for {crate_name} contains 0 proved Rattle-{crate_name}-crate-link-claims "
-                    f"(other crate claims observed: {theorem_summary['other_crate_claims']})"
+            try:
+                theorem_summary = parse_checked_library_proof(
+                    theorem_file, typing_file, crate_name, expected_stamp=compiler_stamp
                 )
-            if theorem_summary["axioms_count"] > 0:
-                failure_reasons.append(
-                    f"unexpected axioms in {crate_name} theorem: "
-                    f"{theorem_summary['item_axioms'] + theorem_summary['listed_axioms']}"
-                )
+            except ValueError as exc:
+                failure_reasons.append(f"invalid or unbound proof artifacts for {crate_name}: {exc}")
+            else:
+                if not theorem_summary["sealed_link_theorem"] or theorem_summary["hole_lists"]:
+                    failure_reasons.append(f"missing or incomplete checked link theorem for {crate_name}")
+                if theorem_summary["proved_claims"] == 0:
+                    failure_reasons.append(
+                        f"theorem for {crate_name} contains 0 proved Rattle-{crate_name}-crate-link-claims "
+                        f"(other crate claims observed: {theorem_summary['other_crate_claims']})"
+                    )
+                if theorem_summary["axioms_count"] > 0:
+                    failure_reasons.append(
+                        f"unexpected axioms in {crate_name} theorem: "
+                        f"{theorem_summary['item_axioms'] + theorem_summary['listed_axioms'] + theorem_summary['logic_axioms']}"
+                    )
 
 status = "passed" if not failure_reasons else "failed"
 if status == "passed":
@@ -364,6 +371,7 @@ if report_path:
         "failure_reasons": failure_reasons,
         "openrattle_commit": commit,
         "compiler_sha256": compiler_sha,
+        "compiler_stamp": compiler_stamp,
         "workspace_sources_sha256": sha256_workspace_inputs(prove_dir),
         "typing_sha256": typing_sha,
         "theorem_sha256": theorem_sha,
