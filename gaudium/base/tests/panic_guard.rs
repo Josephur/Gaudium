@@ -49,8 +49,9 @@ fn this_thread() -> u32 {
     std::fs::read_link("/proc/thread-self").unwrap().file_name().unwrap().to_str().unwrap().parse().unwrap()
 }
 
+/// Waits for a file with content: the other process creates it a moment before it writes the text.
 fn until(file: &Path) {
-    while !file.exists() {
+    while !file.metadata().is_ok_and(|m| m.len() > 0) {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -117,7 +118,7 @@ fn child() {
             std::thread::sleep(Duration::from_secs(15));
             return;
         }
-        let _ = std::fs::write(dir.join("ready"), "");
+        let _ = std::fs::write(dir.join("ready"), "1");
         while !signals::term_requested() {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -158,7 +159,7 @@ fn child() {
         });
         restart_pipe = Some((rd, wr, done, handle));
     } else if how_waits {
-        std::fs::write(dir.join("ready"), "").unwrap();
+        std::fs::write(dir.join("ready"), "1").unwrap();
     }
     let ran_after_raise = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ran_after_raise_w = std::sync::Arc::clone(&ran_after_raise);
@@ -233,7 +234,7 @@ fn child() {
         // the owner looked at the stops and closes its card now. A stop from outside comes before that is through
         "late-term" | "late-term-server" => {
             assert_eq!(signals::stops_from_outside(), 0);
-            std::fs::write(dir.join("ready"), "").unwrap();
+            std::fs::write(dir.join("ready"), "1").unwrap();
             while signals::stops_from_outside() == 0 {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -348,7 +349,7 @@ fn the_process_stays_while_it_may_have_a_card() {
     std::thread::sleep(3 * SHORT);
     for (run, how, ..) in &mut runs {
         assert!(run.child.try_wait().unwrap().is_none(), "{how}: ended with a card: {}", run.read("err"));
-        std::fs::write(run.dir.join("freed"), "").unwrap();
+        std::fs::write(run.dir.join("freed"), "1").unwrap();
     }
     for (run, how, why, hangs) in runs {
         let (code, err, out, _) = run.end();
