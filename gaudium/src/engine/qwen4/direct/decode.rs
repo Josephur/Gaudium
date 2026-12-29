@@ -116,18 +116,95 @@ impl Request {
         }
         Ok(())
     }
+}
 
-    /// A successful finish leaves the work result for the owner to handle as usual.
-    /// A failed finish is fatal even after a request-local rejection.
-    // TODO(rusty-bends-overhaul): a failed readout finish keeps the card closed before the reply is sent.
-    fn after_readouts<T>(&self, work: Result<GenReport>, finish: Result<T>, teardown: &Teardown) -> Result<(Result<GenReport>, T)> {
-        let error = match finish {
-            Ok(value) => return Ok((work, value)),
-            Err(error) => direct_close::both(work, Err(error)).unwrap_err(),
+/// A failed finish is fatal even after a request-local rejection. Otherwise keep the work error's type.
+fn after_readouts<T>(work: Result<GenReport>, finish: Result<T>) -> Result<(Result<GenReport>, T)> {
+    match finish {
+        Ok(value) => Ok((work, value)),
+        Err(error) => Err(direct_close::both(work, Err(error)).unwrap_err()),
+    }
+}
+
+/// Only a request that retires the owner waits for its close. The caller is still reading events
+/// until the terminal reply, so the owner never waits for the caller to drop the engine.
+#[derive(Default)]
+struct LastReply {
+    reply: Option<SyncSender<Reply<Event>>>,
+    refused: Option<String>,
+}
+
+impl LastReply {
+    // TODO(rusty-bends-overhaul): end each request once, including a failed flush, before replying or closing.
+    fn finish_request(
+        &mut self,
+        reply: SyncSender<Reply<Event>>,
+        readouts: Result<(Result<GenReport>, Option<VisionReport>)>,
+        end: impl FnOnce(&str),
+        verify: impl FnOnce() -> Result<()>,
+        teardown: &Teardown,
+    ) -> Result<Option<Left>> {
+        end(match &readouts {
+            Ok((Ok(r), _)) if r.stopped_by_cancel => "cancelled",
+            Ok((Ok(_), _)) => "done",
+            _ => "error",
+        });
+        let (done, vision) = match readouts {
+            Ok(done) => done,
+            Err(error) => {
+                direct_close::keep_closed(teardown, error.to_string());
+                self.reply = Some(reply);
+                return Err(error);
+            }
         };
-        let why = direct_close::keep_closed(teardown, error.to_string());
-        let _ = self.reply.send(Err(why));
-        Err(error)
+        match done {
+            Ok(report) => {
+                if let Some(v) = vision {
+                    let _ = reply.send(Ok(Event::Vision(v)));
+                }
+                let _ = reply.send(Ok(Event::Complete(Box::new(report))));
+            }
+            Err(e) if ends_alone(&*e) => {
+                // A rejected host pick can leave the owner running only after verification.
+                if let Err(check) = verify() {
+                    self.reply = Some(reply);
+                    return direct_close::both(Err(e), Err(check));
+                }
+                let _ = reply.send(Ok(Event::Rejected(e.to_string())));
+            }
+            Err(e) => {
+                self.reply = Some(reply);
+                let failed = Failed::from(e);
+                let why = failed.to_string();
+                let left = failed.closed_as_usual()?;
+                self.refused = Some(why);
+                return Ok(Some(left));
+            }
+        }
+        Ok(None)
+    }
+
+    // TODO(rusty-bends-overhaul): a refusal permits reload only after verification and both closes succeed.
+    fn close(
+        self,
+        outcome: Result<()>,
+        retired: std::result::Result<(), impl std::fmt::Display>,
+        close_session: impl FnOnce() -> Result<()>,
+        teardown: &Teardown,
+    ) -> Result<()> {
+        let recoverable = self.refused.is_some() && outcome.is_ok() && retired.is_ok();
+        let outcome = match self.refused {
+            Some(why) => direct_close::both(Err(why), outcome),
+            None => outcome,
+        };
+        let outcome = closed_behind(outcome, "Direct NIC", retired, teardown);
+        let closed = close_session();
+        let recovered = recoverable && closed.is_ok();
+        let outcome = closed_behind(outcome, "Direct-SCAL", closed, teardown);
+        if let (Some(reply), Err(e)) = (self.reply, &outcome) {
+            let _ = reply.send(Err(e.to_string()));
+        }
+        if recovered { Ok(()) } else { outcome }
     }
 }
 
@@ -1072,6 +1149,7 @@ fn run(
     // before the SDK closes on any early return or unwind.
     let mut taps = None;
     let mut serving = false;
+    let mut last = LastReply::default();
     let outcome = (|| -> Result<()> {
         lease.verify()?;
         let mut on = load.options.reader.configure(&mut session, &lease, load.verbose)?;
@@ -1211,7 +1289,10 @@ fn run(
         for (idx, request) in requests.into_iter().enumerate() {
             // (a schedule that streams its programs needs the reports)
             if !load.options.streamed() {
-                on.before_step(&mut session)?;
+                if let Err(e) = on.before_step(&mut session) {
+                    last.reply = Some(request.reply);
+                    return Err(e);
+                }
             }
             let ple_before = owner.ple.direct_stats();
             let done = owner.generate(
@@ -1225,33 +1306,19 @@ fn run(
             owner.ple.log_direct_request_delta(&ple_before);
             let finished = taps.as_mut().and_then(Taps::observer)
                 .map_or(Ok(()), |observer| observer.finish().map_err(Into::into));
-            let (done, ()) = request.after_readouts(done, finished, &load.teardown)?;
-            cache.end(&request.prompt, &done);
-            if let Some(stats) = cache.stats() {
-                *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
-            }
-            live.end_request_with(match &done {
-                Ok(r) if r.stopped_by_cancel => "cancelled",
-                Ok(_) => "done",
-                Err(_) => "error",
+            let readouts = after_readouts(done, finished).map(|(done, ())| {
+                cache.end(&request.prompt, &done);
+                if let Some(stats) = cache.stats() {
+                    *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
+                }
+                (done, None)
             });
-            match done {
-                Ok(report) => {
-                    let _ = request.reply.send(Ok(Event::Complete(Box::new(report))));
-                }
-                Err(err) => {
-                    // TODO(rusty-bends-overhaul): A host-only failure leaves
-                    // no pending work. The next request resets all state.
-                    if ends_alone(&*err) {
-                        owner.verify_environment(&mut session)?;
-                        let _ = request.reply.send(Ok(Event::Rejected(err.to_string())));
-                        continue;
-                    }
-                    let failed = Failed::from(err);
-                    let _ = request.reply.send(Err(failed.to_string()));
-                    left = failed.closed_as_usual()?;
-                    break;
-                }
+            if let Some(end) = last.finish_request(
+                request.reply, readouts, |status| live.end_request_with(status),
+                || owner.verify_environment(&mut session), &load.teardown,
+            )? {
+                left = end;
+                break;
             }
         }
         left.verified(|| {
@@ -1264,24 +1331,32 @@ fn run(
     let looked = reports::last_look(&mut session);
     let outcome = outcome.map_err(|e| if serving { e } else { crate::engine::direct_refusal::settled_or_noted(e.to_string(), &mut session, &load.teardown).into() });
     let retired = taps.map_or(Ok(()), |t| t.close(None));
-    let outcome = closed_behind(outcome, "Direct NIC", retired, &load.teardown);
     // The load can fail before there is an Engine to drop. In either
     // case the server must suppress further card acquisition on failure.
-    closed_behind(outcome, "Direct-SCAL", reports::end(session, looked), &load.teardown)
+    last.close(outcome, retired, || reports::end(session, looked), &load.teardown)
 }
 
 #[cfg(test)]
-fn request_for_readout_test() -> (Request, Receiver<Reply<Event>>) {
-    let (reply, events) = mpsc::sync_channel(1);
-    let request = Request {
-        prompt: vec![1],
-        images: Vec::new(),
-        params: GenParams::default(),
-        cancel: Arc::default(),
-        reply,
-        delivered: None,
-    };
-    (request, events)
+#[test]
+fn a_reusable_request_finishes_live_and_replies_without_closing() {
+    let mut last = LastReply::default();
+    let teardown = Teardown::default();
+    for status in ["error", "done", "cancelled"] {
+        let (reply, events) = mpsc::sync_channel(1);
+        let done = match status {
+            "error" => Err(PickRejected("no candidate".into()).into()),
+            _ => Ok(GenReport { stopped_by_cancel: status == "cancelled", ..Default::default() }),
+        };
+        let mut ended = None;
+        let next = last.finish_request(reply, after_readouts(done, Ok(None)), |s| ended = Some(s.to_string()), || Ok(()), &teardown).unwrap();
+        assert_eq!(ended.as_deref(), Some(status));
+        assert!(next.is_none() && last.reply.is_none() && teardown.lock().unwrap().is_none());
+        match events.try_recv().unwrap().unwrap() {
+            Event::Rejected(e) => assert_eq!((status, e.as_str()), ("error", "no candidate")),
+            Event::Complete(r) => assert_eq!(status, if r.stopped_by_cancel { "cancelled" } else { "done" }),
+            _ => panic!("unexpected reply"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1294,27 +1369,22 @@ fn diagnostic_request_readouts_preserve_results_and_report_fatal_failures() {
         (Some("host pick rejected"), Some("observer worker stopped"), Some("host pick rejected; then observer worker stopped")),
         (Some("observer worker stopped"), Some("observer worker stopped"), Some("observer worker stopped")),
     ] {
-        let (request, events) = request_for_readout_test();
-        let teardown = Teardown::default();
         let done = match work {
             Some(why) => Err(PickRejected(why.into()).into()),
             None => Ok(GenReport { generated_tokens: vec![7], ..GenReport::default() }),
         };
         let finished = finish.map_or(Ok(()), |why| Err(std::io::Error::other(why).into()));
-        let outcome = request.after_readouts(done, finished, &teardown);
-        assert_eq!(teardown.lock().unwrap().as_deref(), expected);
+        let outcome = after_readouts(done, finished);
         if let Some(expected) = expected {
             let error = outcome.unwrap_err();
             assert_eq!(error.to_string(), expected);
             assert_eq!(error.is::<std::io::Error>(), work.is_none());
-            assert!(matches!(events.try_recv(), Ok(Err(why)) if why == expected));
         } else {
             let (done, ()) = outcome.unwrap();
             match work {
                 Some(why) => assert_eq!(done.unwrap_err().downcast::<PickRejected>().unwrap().0, why),
                 None => assert_eq!(done.unwrap().generated_tokens, [7]),
             }
-            assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
         }
     }
 }
@@ -1540,20 +1610,44 @@ fn a_host_rejection_keeps_the_owner_but_a_device_failure_retires_it() {
 #[cfg(test)]
 #[test]
 fn only_a_refused_step_on_a_whole_session_lets_the_model_load_again() {
-    type Why = fn() -> Box<dyn std::error::Error>;
-    let refused: Why = || Failed::step_refused("T128 step routing 34/606/76 expected stock=76").into();
-    let token: Why = || "invalid direct token -1".into();
-    let picker: Why = || PickRejected("no token".into()).into();
-    for (why, lost, back) in [(refused, None, true), (refused, Some("DAG session tainted"), false), (token, None, false), (picker, None, false)] {
+    let refused = || Failed::step_refused("routing mismatch");
+    for (work, flush, verify, nic, scal, back) in [
+        ("routing", false, false, false, false, true),
+        ("routing", false, true, false, false, false),
+        ("routing", false, false, true, true, false),
+        ("routing", true, false, true, true, false),
+        ("device", false, false, false, false, false),
+        ("host", false, true, false, true, false),
+        ("host", true, false, true, true, false),
+        ("success", true, false, false, false, false),
+    ] {
         let (commands, rx) = mpsc::sync_channel::<Request>(0);
+        let teardown = Teardown::default();
+        let note = teardown.clone();
+        let live = crate::live_report::LiveReporter::in_memory("gaudium", "test", "engine");
+        let profile = live.profile_handle();
         let worker = thread::spawn(move || {
             let request = rx.recv().unwrap();
-            let why = why();
-            request.reply.send(Err(why.to_string())).unwrap();
-            let _ = Failed::from(why).closed_as_usual()?;
-            lost.map_or(Ok(()), |e| Err(e.into()))
+            live.begin_request(1, "K=0", "");
+            let done = match work {
+                "routing" => Err(refused().into()),
+                "host" => Err(PickRejected("host".into()).into()),
+                "device" => Err("device".into()),
+                _ => Ok(GenReport::default()),
+            };
+            let finished = if flush { Err("flush".into()) } else { Ok(None) };
+            let mut last = LastReply::default();
+            let check = || if verify { Err("verification".into()) } else { Ok(()) };
+            let outcome = last.finish_request(request.reply, after_readouts(done, finished), |status| {
+                assert_eq!(status, "error");
+                live.end_request_with(status);
+            }, check, &note).and_then(|left| left.unwrap().verified(check));
+            assert_eq!(note.lock().unwrap().is_some(), flush);
+            last.close(outcome, if nic { Err("mailbox") } else { Ok(()) }, || {
+                assert_eq!(note.lock().unwrap().is_some(), flush || nic);
+                if scal { Err("session".into()) } else { Ok(()) }
+            }, &note).map_err(|e| e.to_string())
         });
-        let teardown = Teardown::default();
         let mut engine = Engine {
             remote: false,
             tapped: false,
@@ -1568,18 +1662,29 @@ fn only_a_refused_step_on_a_whole_session_lets_the_model_load_again() {
             spec: crate::engine::qwen4::tests::spec_35b(),
             steer: None,
             ledger: [0; 5],
-            profile: crate::live_report::LiveReporter::disabled().profile_handle(),
+            profile,
             requests: Some(commands),
             worker: Some(worker),
             teardown: teardown.clone(),
             calib: None,
         };
+        let expected = [
+            match work {
+                "routing" => Some(refused().to_string()),
+                "success" => None,
+                _ => Some(work.to_owned()),
+            },
+            flush.then(|| "flush".to_owned()),
+            verify.then(|| "verification".to_owned()),
+            nic.then(|| "Direct NIC close: mailbox".to_owned()),
+            scal.then(|| "Direct-SCAL close: session".to_owned()),
+        ].into_iter().flatten().collect::<Vec<_>>().join("; then ");
         let told = engine.generate_cancellable(&[1], &GenParams::default(), None, &mut |_| {});
-        // (this owner serves nothing more either way: what it keeps may not be what the step left)
-        assert!(told.is_err_and(|e| e == why().to_string()) && engine.is_poisoned());
+        assert_eq!(told.unwrap_err(), expected);
+        assert!(engine.is_poisoned());
+        assert_eq!(engine.profile.request_summary().unwrap().phase, "idle");
         drop(engine);
-        let closed = teardown.lock().unwrap().clone();
-        assert_eq!(closed.is_none(), back, "{closed:?}");
+        assert_eq!(*teardown.lock().unwrap(), (!back).then_some(expected));
     }
 }
 

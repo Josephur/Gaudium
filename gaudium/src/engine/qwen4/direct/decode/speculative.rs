@@ -213,9 +213,7 @@ pub(super) fn admit_for(
 }
 
 fn finish_readouts(
-    request: &Request,
     done: Result<GenReport>,
-    teardown: &Teardown,
     finish_vision: impl FnOnce() -> Result<Option<VisionReport>>,
     finish_taps: impl FnOnce() -> Result<()>,
 ) -> Result<(Result<GenReport>, Option<VisionReport>)> {
@@ -225,7 +223,7 @@ fn finish_readouts(
         finish_taps()?;
         Ok(vision)
     });
-    request.after_readouts(done, finished, teardown)
+    after_readouts(done, finished)
 }
 
 pub(super) fn run(
@@ -299,6 +297,7 @@ pub(super) fn run(
     // Retire observers before closing the SDK on all return and unwind paths.
     let mut taps = None;
     let mut serving = false;
+    let mut last = LastReply::default();
     let outcome = (|| -> Result<()> {
         lease.verify()?;
         let mut on = load.options.reader.configure(&mut session, &lease, load.verbose)?;
@@ -346,14 +345,23 @@ pub(super) fn run(
         }
         let mut left = Left::Whole;
         while let Some(request) = crate::engine::direct_host::next_request(&requests, |stop| owner.idle(stop))? {
-            let (k, budget) = admit_for(
+            let admitted = admit_for(
                 &request.prompt,
                 &request.params,
                 cfg.max_k(),
                 remote.is_some(),
                 cfg.max_ctx,
-            )?;
-            owner.before_request(&mut on)?;
+            ).map_err(Into::into).and_then(|plan| {
+                owner.before_request(&mut on)?;
+                Ok(plan)
+            });
+            let (k, budget) = match admitted {
+                Ok(plan) => plan,
+                Err(e) => {
+                    last.reply = Some(request.reply);
+                    return Err(e);
+                }
+            };
             let ple_before = ple.direct_stats();
             let done = match &load.calib {
                 // (a calibration load reads its prompts and generates nothing)
@@ -378,39 +386,20 @@ pub(super) fn run(
             if let Some(stats) = owner.prefix_stats() {
                 *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
             }
-            let (done, vision) = finish_readouts(
-                &request,
+            let mut readouts = finish_readouts(
                 done,
-                &load.teardown,
                 || owner.finish_vision(),
                 || taps.as_mut().map_or(Ok(()), Taps::finish),
-            )?;
-            live.end_request_with(match &done {
-                Ok(r) if r.stopped_by_cancel => "cancelled",
-                Ok(_) => "done",
-                Err(_) => "error",
-            });
-            match done {
-                Ok(mut report) => {
-                    report.park = owner.park_last();
-                    if let Some(v) = vision {
-                        let _ = request.reply.send(Ok(Event::Vision(v)));
-                    }
-                    let _ = request.reply.send(Ok(Event::Complete(Box::new(report))));
-                }
-                Err(e) => {
-                    if ends_alone(&*e) {
-                        // A rejected host pick follows a complete drain. The
-                        // next request starts with fresh state, even after EOS.
-                        owner.verify()?;
-                        let _ = request.reply.send(Ok(Event::Rejected(e.to_string())));
-                        continue;
-                    }
-                    let failed = Failed::from(e);
-                    let _ = request.reply.send(Err(failed.to_string()));
-                    left = failed.closed_as_usual()?;
-                    break;
-                }
+            );
+            if let Ok((Ok(report), _)) = &mut readouts {
+                report.park = owner.park_last();
+            }
+            if let Some(end) = last.finish_request(
+                request.reply, readouts, |status| live.end_request_with(status),
+                || owner.verify(), &load.teardown,
+            )? {
+                left = end;
+                break;
             }
         }
         left.verified(|| owner.verify())
@@ -426,11 +415,12 @@ pub(super) fn run(
     let retired = taps.map_or(Ok(()), Taps::close);
     #[cfg(feature = "rapid-family")]
     let drained_error = rapid.is_some() && outcome.is_err() && retired.is_ok();
-    let outcome = super::closed_behind(outcome, "Direct NIC", retired, &load.teardown);
-    let closed = reports::end(session, looked);
-    #[cfg(feature = "rapid-family")]
-    crate::engine::rapid_family::drained(drained_error, closed.is_ok());
-    super::closed_behind(outcome, "Direct-SCAL", closed, &load.teardown)
+    last.close(outcome, retired, || {
+        let closed = reports::end(session, looked);
+        #[cfg(feature = "rapid-family")]
+        crate::engine::rapid_family::drained(drained_error, closed.is_ok());
+        closed
+    }, &load.teardown)
 }
 
 #[cfg(test)]
@@ -456,11 +446,9 @@ mod tests {
             (reject(WORK), Some(VISION), Some(TAPS), &["vision"], Some("host pick rejected; then vision report failed")),
             (Err(Failed::from("device failed").into()), None, Some(TAPS), &["taps"], Some("device failed; then observer worker stopped")),
         ] {
-            let (request, events) = request_for_readout_test();
-            let teardown = Teardown::default();
             let order = RefCell::new(Vec::new());
             let work_succeeded = work.is_ok();
-            let outcome = finish_readouts(&request, work, &teardown, || {
+            let outcome = finish_readouts(work, || {
                 order.borrow_mut().push("vision");
                 vision.map_or_else(
                     || Ok(Some(VisionReport { images: 2, ..VisionReport::default() })),
@@ -471,12 +459,10 @@ mod tests {
                 taps.map_or(Ok(()), |why| Err(std::io::Error::other(why).into()))
             });
             assert_eq!(order.into_inner(), expected_order);
-            assert_eq!(teardown.lock().unwrap().as_deref(), expected);
             if let Some(expected) = expected {
                 let error = outcome.unwrap_err();
                 assert_eq!(error.to_string(), expected);
                 assert_eq!(error.is::<std::io::Error>(), work_succeeded);
-                assert!(matches!(events.try_recv(), Ok(Err(why)) if why == expected));
             } else {
                 let (done, vision) = outcome.unwrap();
                 assert_eq!(vision.unwrap().images, 2);
@@ -485,7 +471,6 @@ mod tests {
                 } else {
                     assert_eq!(done.unwrap_err().downcast::<PickRejected>().unwrap().0, WORK);
                 }
-                assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
             }
         }
     }
