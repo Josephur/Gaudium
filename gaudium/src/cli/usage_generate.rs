@@ -1125,7 +1125,9 @@ pub(super) fn print_tail() {
          \x20 --dump-prompt-ids     Print each expanded prompt's IDs to stderr in request order,\n\
          \x20                       once per input before repeats and sampler sweeps. The final\n\
          \x20                       text-only follow-up has its own AFTER_PROMPT_IDS line.\n\
-         \x20 --repeat <N>          Run the same request N times in one process (warm timings)\n\
+         \x20 --repeat <N>          Run the first prompt and sampler N times in one process.\n\
+         \x20                       Qwen4 accepts repeats for ordinary Direct generation, without\n\
+         \x20                       a draft, diagnostics, forced tokens, scores or sample checks.\n\
          \x20 --after-ids-file <p>  Then run a text-only request with these prompt token IDs, once\n\
          \x20                       per sampler setting (checks that an image request leaves no\n\
          \x20                       state behind: its AFTER TOKENS lines must equal the tokens of\n\

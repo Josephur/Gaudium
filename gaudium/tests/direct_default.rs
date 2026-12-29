@@ -198,3 +198,35 @@ fn only_a_parsed_profile_authorizes_a_tap() {
         );
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn qwen4_run_options_are_checked_before_loading_the_tokenizer() {
+    let c = Checkpoint::new("q4-run-options");
+    std::fs::write(c.0.join("config.json"), include_str!("data/qwen4-moe.json")).unwrap();
+    for selector in ["--h6", "--q4-direct"] {
+        let message = |flags: &[&str]| {
+            let mut args = vec![
+                "--generate", "--prompt", "sample", "--max-ctx", "4096", selector, "missing",
+            ];
+            args.extend_from_slice(flags);
+            c.reject(&args, &[])
+        };
+        let plain = message(&[]);
+        assert!(plain.contains("no tokenizer"), "{plain}");
+        for kv in ["bf16", "bf16-fp8"] {
+            assert_eq!(message(&["--kv-cache", kv, "--repeat", "2"]), plain);
+        }
+        assert!(message(&["--repeat", "0"]).contains("--repeat must be at least 1"));
+        assert!(message(&["--kv-cache", "fp8"]).contains("--kv-cache bf16 or bf16-fp8"));
+        for mode in [
+            &["--q4-save-prefill", "unused"][..],
+            &["--spec", "dflash2", "--draft-model", "unused"],
+        ] {
+            let mut flags = vec!["--repeat", "2"];
+            flags.extend_from_slice(mode);
+            let error = message(&flags);
+            assert!(error.contains("does not support --repeat"), "{error}");
+        }
+    }
+}

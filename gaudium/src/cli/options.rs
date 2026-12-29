@@ -638,7 +638,12 @@ pub(super) fn check_direct_options(
             "--image" | "--image-raw" | "--vision-host" | "--vision-host-mb"
             | "--vision-max-patches" if blocks => {}
             "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
-            "--fp8-act" | "--fp8-cache" if blocks => {}
+            "--fp8-act" | "--fp8-cache" | "--kv-cache" if blocks => {}
+            // A repeat replays the first prompt and sampler. The separate
+            // capture, forced-token and verification paths have their own state.
+            "--repeat" if blocks && !verify && !flags.iter().any(|name| {
+                matches!(*name, "--force-tokens-file" | "--score-rows" | "--sample-check")
+            }) => {}
             "--prefix-cache" if direct && !save && !resume && !flags.contains(&"--q4-save-readout") => {}
             "--seed" if direct || save || resume || steps => {}
             "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume || steps) && !save => {}

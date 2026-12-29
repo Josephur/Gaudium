@@ -2444,7 +2444,9 @@ Generate options:
   --dump-prompt-ids     Print each expanded prompt's IDs to stderr in request order,
                         once per input before repeats and sampler sweeps. The final
                         text-only follow-up has its own AFTER_PROMPT_IDS line.
-  --repeat <N>          Run the same request N times in one process (warm timings)
+  --repeat <N>          Run the first prompt and sampler N times in one process.
+                        Qwen4 accepts repeats for ordinary Direct generation, without
+                        a draft, diagnostics, forced tokens, scores or sample checks.
   --after-ids-file <p>  Then run a text-only request with these prompt token IDs, once
                         per sampler setting (checks that an image request leaves no
                         state behind: its AFTER TOKENS lines must equal the tokens of

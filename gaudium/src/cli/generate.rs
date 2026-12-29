@@ -830,6 +830,12 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             vision_host = true;
         }
         check_direct_options(&generation_flags, params.temperature, precision, max_ctx)?;
+        if kv_dtype != gaudium::verified::KvDtype::KvBf16 {
+            return Err("Qwen4 Direct accepts --kv-cache bf16 or bf16-fp8".into());
+        }
+        if repeat == 0 {
+            return Err("--repeat must be at least 1".into());
+        }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             use gaudium::engine::qwen4::direct::validate_sampler;
