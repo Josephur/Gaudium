@@ -28,7 +28,7 @@ pub mod wide;
 // what lies in the crates below, under the names it always had here
 pub use gaudium_both::{before_a_card, process};
 #[cfg(target_os = "linux")]
-pub use gaudium_both::presence;
+pub use gaudium_both::{c_error, presence};
 #[cfg(feature = "rattle")]
 pub use gaudium_both::both;
 #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
