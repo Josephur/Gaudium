@@ -62,7 +62,7 @@ impl Control {
         noise: u32,
     ) -> Result<(i32, Option<f32>), String> {
         self.picker
-            .pick_checked_row_with_logprob(p, row, self.prompt, pos, noise, &mut self.forks, true)
+            .pick_checked_row_with_logprob(p, row, self.prompt, pos, noise, &mut self.forks)
     }
 
     /// The token [`Self::pick_row`] picks from the row, taken from the list of its best scores. None: the list
@@ -76,10 +76,36 @@ impl Control {
     }
 
     /// Answers a row, or its list (`tag`), with the pick; whether there was one: behind a list that does not decide it
-    /// comes the row.
+    /// comes the row. Ordinary path for capture-off connections (does not inspect `ROW_LOGPROB`).
     // TODO(rusty-bends-overhaul): accept one complete row per output token;
     // the history index and random draw index differ by the model's offset.
     pub fn answer(
+        &mut self,
+        link: &mut Link,
+        tag: u8,
+        p: &GenParams,
+        vocab: u64,
+        position: u64,
+        predicted: bool,
+    ) -> io::Result<bool> {
+        self.answer_mode::<false>(link, tag, p, vocab, position, predicted)
+    }
+
+    /// Capture-on variant of [`Self::answer`]: also handles [`ROW_LOGPROB`] by appending the
+    /// unmasked selected-token log-probability (`f32::NAN` when a request mask was active).
+    pub fn answer_with_logprob(
+        &mut self,
+        link: &mut Link,
+        tag: u8,
+        p: &GenParams,
+        vocab: u64,
+        position: u64,
+        predicted: bool,
+    ) -> io::Result<bool> {
+        self.answer_mode::<true>(link, tag, p, vocab, position, predicted)
+    }
+
+    fn answer_mode<const ACCEPT_LOGPROB: bool>(
         &mut self,
         link: &mut Link,
         tag: u8,
@@ -107,7 +133,7 @@ impl Control {
                 .map(|t| t.map(|tok| (tok, None)))
         } else {
             let mut row = link.recv_bf16(n)?;
-            if tag == ROW_LOGPROB {
+            if ACCEPT_LOGPROB && tag == ROW_LOGPROB {
                 self.pick_row_with_logprob(p, &mut row, pos, noise).map(Some)
             } else {
                 self.pick_row(p, &mut row, pos, noise)
@@ -118,7 +144,7 @@ impl Control {
         match picked {
             Ok(Some((tok, lp))) => {
                 link.send_i32(tok)?;
-                if tag == ROW_LOGPROB {
+                if ACCEPT_LOGPROB && tag == ROW_LOGPROB {
                     link.send_f32(lp.unwrap_or(f32::NAN))?;
                 }
             }
@@ -157,7 +183,12 @@ impl HostRows<'_> {
 
     /// The parent's pick from the list of a row's best scores. None: it needs the row.
     // TODO(rusty-bends-overhaul): behind a list that does not decide a token comes its row, before any other message.
-    fn pick_list(&mut self, lane: usize, list: &[u8], vocab: usize) -> io::Result<Option<Result<i32, Stopped>>> {
+    fn pick_list_mode<const CAPTURE_LP: bool>(
+        &mut self,
+        lane: usize,
+        list: &[u8],
+        vocab: usize,
+    ) -> io::Result<Option<Result<i32, Stopped>>> {
         let w = self.link.as_deref_mut().ok_or_else(|| bad("missing host link"))?;
         w.tag(LIST)?;
         w.send_u64(lane as u64)?;
@@ -170,8 +201,10 @@ impl HostRows<'_> {
             t if (t as usize) < vocab => {
                 // `listed_pick::serves` only holds for masked (`p.host_picked()`) requests, so
                 // GDMTAPS1 records NaN rather than mixing masked rows with unmasked rows.
-                if let Some(lps) = self.logprobs.as_deref_mut() {
-                    lps.push(f32::NAN);
+                if CAPTURE_LP {
+                    if let Some(lps) = self.logprobs.as_deref_mut() {
+                        lps.push(f32::NAN);
+                    }
                 }
                 Ok(Some(Ok(t)))
             }
@@ -202,8 +235,34 @@ impl HostRows<'_> {
         self.pick_row(lane, lane, raw, vocab, stride)
     }
 
-    /// The row of a lane inside a transfer that need not start at lane zero.
+    /// The row of a lane inside a transfer that need not start at lane zero (ordinary capture-off path).
+    #[cfg(test)]
     pub(super) fn pick_row(
+        &mut self,
+        lane: usize,
+        row: usize,
+        raw: &[u8],
+        vocab: usize,
+        stride: usize,
+    ) -> io::Result<Option<i32>> {
+        self.pick_row_mode::<false>(lane, row, raw, vocab, stride)
+    }
+
+    /// Capture-on variant of [`Self::pick_row`]: sends [`ROW_LOGPROB`] and records the parent's
+    /// unmasked selected-token log-probability into `self.logprobs`.
+    #[cfg(test)]
+    pub(super) fn pick_row_with_logprob(
+        &mut self,
+        lane: usize,
+        row: usize,
+        raw: &[u8],
+        vocab: usize,
+        stride: usize,
+    ) -> io::Result<Option<i32>> {
+        self.pick_row_mode::<true>(lane, row, raw, vocab, stride)
+    }
+
+    fn pick_row_mode<const CAPTURE_LP: bool>(
         &mut self,
         lane: usize,
         row: usize,
@@ -226,12 +285,11 @@ impl HostRows<'_> {
             .and_then(|r| r.get(..bytes))
             .filter(|_| self.needs(lane))
             .ok_or_else(|| bad("invalid host batch row"))?;
-        let want_lp = self.logprobs.is_some();
         let w = self
             .link
             .as_deref_mut()
             .ok_or_else(|| bad("missing host link"))?;
-        w.tag(if want_lp { ROW_LOGPROB } else { ROW })?;
+        w.tag(if CAPTURE_LP { ROW_LOGPROB } else { ROW })?;
         w.send_u64(lane as u64)?;
         w.send_u64(vocab as u64)?;
         w.write.write_all(row)?;
@@ -239,8 +297,11 @@ impl HostRows<'_> {
         match w.recv_pick()? {
             REFUSED => Ok(None),
             t if (t as usize) < vocab => {
-                if let Some(lps) = self.logprobs.as_deref_mut() {
-                    lps.push(w.recv_f32()?);
+                if CAPTURE_LP {
+                    let lp = w.recv_f32()?;
+                    if let Some(lps) = self.logprobs.as_deref_mut() {
+                        lps.push(lp);
+                    }
                 }
                 Ok(Some(t))
             }
@@ -462,6 +523,10 @@ impl Picks {
 
     /// [`Self::listed`] of lists whose first is of lane `first`.
     fn listed_from(&mut self, first: usize, lists: &[u8], vocab: usize, named: bool, host: &mut HostRows<'_>, picked: &mut [i32]) -> Result<Listed, Failed> {
+        self.listed_from_mode::<false>(first, lists, vocab, named, host, picked)
+    }
+
+    fn listed_from_mode<const CAPTURE_LP: bool>(&mut self, first: usize, lists: &[u8], vocab: usize, named: bool, host: &mut HostRows<'_>, picked: &mut [i32]) -> Result<Listed, Failed> {
         let list = |lane: usize| direct_row_list::of_row(lists, lane.checked_sub(first).ok_or("a list before the first lane's")?);
         let largest = if named { vec![] } else { std::mem::take(&mut self.greedy) }.into_iter().map(Draw::largest);
         let draws: Vec<Draw> = largest.chain(std::mem::take(&mut self.samples)).collect();
@@ -477,7 +542,7 @@ impl Picks {
             }
         }
         for lane in std::mem::take(&mut self.hosted_lists) {
-            match host.pick_list(lane, list(lane)?, vocab).map_err(lost)? {
+            match host.pick_list_mode::<CAPTURE_LP>(lane, list(lane)?, vocab).map_err(lost)? {
                 Some(Ok(token)) => {
                     picked[lane] = token;
                     out.decided.push(lane);
@@ -521,6 +586,18 @@ impl Picks {
         host: &mut HostRows<'_>,
         picked: &mut [i32],
     ) -> Result<Vec<(usize, Stopped)>, Failed> {
+        self.resolve_from_mode::<false>(first, raw, stride, vocab, host, picked)
+    }
+
+    fn resolve_from_mode<const CAPTURE_LP: bool>(
+        self,
+        first: usize,
+        raw: &[u8],
+        stride: usize,
+        vocab: usize,
+        host: &mut HostRows<'_>,
+        picked: &mut [i32],
+    ) -> Result<Vec<(usize, Stopped)>, Failed> {
         if self.rows().any(|lane| lane < first) {
             return Err("Direct batch row before its transfer".into());
         }
@@ -544,7 +621,7 @@ impl Picks {
                 continue;
             }
             match host
-                .pick_row(lane, lane - first, raw, vocab, stride)
+                .pick_row_mode::<CAPTURE_LP>(lane, lane - first, raw, vocab, stride)
                 .map_err(lost)?
             {
                 Some(token) => picked[lane] = token,
@@ -661,6 +738,22 @@ impl Taken {
 // TODO(rusty-bends-overhaul): row i's token is taken only when the tokens of the rows before it are
 // the drafts the rows embed, so each token follows from the ones handed out.
 pub(super) fn take_rows<T, A>(i: usize, lane: &mut Lane<T, A>, step: Block<'_>, rows: &mut dyn StepRows, host: &mut HostRows<'_>) -> Result<Taken, Failed> {
+    take_rows_mode::<false, T, A>(i, lane, step, rows, host)
+}
+
+/// Capture-on variant of [`take_rows`]: asks the parent for unmasked selected-token log-probabilities
+/// via [`ROW_LOGPROB`] (or records `f32::NAN` on masked shortlist picks) into `host.logprobs`.
+pub(super) fn take_rows_with_capture_logprobs<T, A>(
+    i: usize,
+    lane: &mut Lane<T, A>,
+    step: Block<'_>,
+    rows: &mut dyn StepRows,
+    host: &mut HostRows<'_>,
+) -> Result<Taken, Failed> {
+    take_rows_mode::<true, T, A>(i, lane, step, rows, host)
+}
+
+fn take_rows_mode<const CAPTURE_LP: bool, T, A>(i: usize, lane: &mut Lane<T, A>, step: Block<'_>, rows: &mut dyn StepRows, host: &mut HostRows<'_>) -> Result<Taken, Failed> {
     let mut out = Taken::default();
     for row in 0..=step.drafts.len() {
         let forced = lane.params.force_tokens.as_ref().and_then(|f| f.get(lane.generated.len())).copied();
@@ -676,7 +769,7 @@ pub(super) fn take_rows<T, A>(i: usize, lane: &mut Lane<T, A>, step: Block<'_>, 
             }
         }
         if let Some(list) = if picks.lists(true) { rows.list(row)? } else { None } {
-            out.stopped = picks.listed_from(i, &list, step.vocab, true, host, &mut picked)?.stopped.pop().map(|(_, why)| why);
+            out.stopped = picks.listed_from_mode::<CAPTURE_LP>(i, &list, step.vocab, true, host, &mut picked)?.stopped.pop().map(|(_, why)| why);
             if out.stopped.is_some() {
                 break;
             }
@@ -684,7 +777,7 @@ pub(super) fn take_rows<T, A>(i: usize, lane: &mut Lane<T, A>, step: Block<'_>, 
         }
         if picks.needs_rows() {
             lane.rows[1] += 1;
-            out.stopped = picks.resolve_from(i, &rows.logits(row)?, step.vocab, step.vocab, host, &mut picked)?.pop().map(|(_, why)| why);
+            out.stopped = picks.resolve_from_mode::<CAPTURE_LP>(i, &rows.logits(row)?, step.vocab, step.vocab, host, &mut picked)?.pop().map(|(_, why)| why);
             if out.stopped.is_some() {
                 break;
             }
@@ -1085,12 +1178,12 @@ mod tests {
                 assert_eq!(tag, LIST);
                 assert_eq!(parent.recv_u64().unwrap(), 0);
                 let mut ctrl = Control::new(&p_parent, 2).unwrap();
-                assert!(ctrl.answer(&mut parent, tag, &p_parent, V as u64, 2, false).unwrap());
+                assert!(ctrl.answer_with_logprob(&mut parent, tag, &p_parent, V as u64, 2, false).unwrap());
             });
             let mut child_link = Link::new(b).unwrap();
             let mut lps = Vec::new();
             let mut host = HostRows { mask: 1, lists: 1, link: Some(&mut child_link), logprobs: Some(&mut lps) };
-            assert_eq!(host.pick_list(0, &list, V).unwrap(), Some(Ok(1)));
+            assert_eq!(host.pick_list_mode::<true>(0, &list, V).unwrap(), Some(Ok(1)));
             srv.join().unwrap();
             assert_eq!(lps.len(), 1);
             assert!(lps[0].is_nan(), "masked LIST pick must record NaN");
@@ -1117,12 +1210,12 @@ mod tests {
                 assert_eq!(tag, ROW_LOGPROB);
                 assert_eq!(parent.recv_u64().unwrap(), 0);
                 let mut ctrl = Control::new(&p_parent, 2).unwrap();
-                assert!(ctrl.answer(&mut parent, tag, &p_parent, 3, 2, false).unwrap());
+                assert!(ctrl.answer_with_logprob(&mut parent, tag, &p_parent, 3, 2, false).unwrap());
             });
             let mut child_link = Link::new(b).unwrap();
             let mut lps = Vec::new();
             let mut host = HostRows { mask: 1, lists: 0, link: Some(&mut child_link), logprobs: Some(&mut lps) };
-            assert_eq!(host.pick_row(0, 0, &raw, 3, 3).unwrap(), Some(1));
+            assert_eq!(host.pick_row_with_logprob(0, 0, &raw, 3, 3).unwrap(), Some(1));
             srv.join().unwrap();
             assert!(tap_m.pop().unwrap().logprob.is_finite());
             assert_eq!(lps.len(), 1);

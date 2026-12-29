@@ -86,15 +86,13 @@ impl Picker {
         noise: u32,
         forks: &mut Vec<ForkRecord>,
     ) -> Result<i32, String> {
-        self.pick_checked_row_with_logprob(p, row, prompt, pos, noise, forks, false)
+        self.pick_checked_row_mode::<false>(p, row, prompt, pos, noise, forks)
             .map(|(token, _)| token)
     }
 
-    /// [`Self::pick_checked_row`], optionally returning the unmasked selected-token log-probability
-    /// for GDMTAPS1 decode capture (`None` when not requested or when `p.host_picked()` applied a
-    /// penalty, bias, or grammar mask, so masked rows are never mixed with unmasked rows).
-    // TODO(rusty-bends-overhaul): API `p.logprobs` still receives the post-mask entry while the
-    // capture logprob is returned only for unmasked rows (`!p.host_picked()`).
+    /// [`Self::pick_checked_row`], also returning the unmasked selected-token log-probability
+    /// for GDMTAPS1 decode capture (`None` when `p.host_picked()` applied a penalty, bias, or
+    /// grammar mask, so masked rows are never mixed with unmasked rows).
     pub(crate) fn pick_checked_row_with_logprob(
         &mut self,
         p: &GenParams,
@@ -103,7 +101,21 @@ impl Picker {
         pos: u32,
         noise: u32,
         forks: &mut Vec<ForkRecord>,
-        need_unmasked_lp: bool,
+    ) -> Result<(i32, Option<f32>), String> {
+        self.pick_checked_row_mode::<true>(p, row, prompt, pos, noise, forks)
+    }
+
+    // TODO(rusty-bends-overhaul): API `p.logprobs` still receives the post-mask entry while the
+    // capture logprob is returned only for unmasked rows (`!p.host_picked()`); `NEED_UNMASKED_LP = false`
+    // folds out all capture work on ordinary rows.
+    fn pick_checked_row_mode<const NEED_UNMASKED_LP: bool>(
+        &mut self,
+        p: &GenParams,
+        row: &mut [u16],
+        prompt: usize,
+        pos: u32,
+        noise: u32,
+        forks: &mut Vec<ForkRecord>,
     ) -> Result<(i32, Option<f32>), String> {
         if !crate::logit_row::finite(row) {
             return Err("nonfinite logit row".to_owned());
@@ -118,11 +130,11 @@ impl Picker {
         if let Some(tap) = &p.logprobs {
             let dev = dev_params(p, row.len() as u64);
             let entry = tap.read_row(row, &dev, token);
-            if need_unmasked_lp && !p.host_picked() {
+            if NEED_UNMASKED_LP && !p.host_picked() {
                 unmasked_lp = Some(entry.logprob as f32);
             }
             tap.push(entry);
-        } else if need_unmasked_lp && !p.host_picked() {
+        } else if NEED_UNMASKED_LP && !p.host_picked() {
             let dev = dev_params(p, row.len() as u64);
             unmasked_lp =
                 Some(crate::logprobs::row_logprobs_u16(row, &dev, token, 0).logprob as f32);
