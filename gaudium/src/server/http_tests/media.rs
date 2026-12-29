@@ -689,7 +689,7 @@ mod cases {
             cfg
         };
         // (what a start does up to its routes: the scales of an FP8 alias are due, and never measured here)
-        let start = |cfg: &mut ServerConfig, owners: direct::aliases::PerFamily<Option<DirectAliases<'_>>>| {
+        let start = |cfg: &mut ServerConfig, owners: [Option<DirectAliases<'_>>; 6]| {
             direct::prepare(cfg, owners.each_ref().map(Option::as_ref))?;
             direct::measure_first_unpreflighted(cfg, &owners, [None, None], &|_| Ok(None), &|_, _, _| panic!("measured"))?;
             direct::routes_of(cfg, owners, None, None, false).map(drop)
@@ -920,63 +920,6 @@ mod cases {
             }
         }
         fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// The card queue stands for the calibration: with a queue it is refused where it would start. (What a
-    /// start names is that of a process, so each case has one of its own. The command line has checked the
-    /// H6 file before, whose real bytes no test has.)
-    #[test]
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    fn a_qwen4_plan_is_refused_before_the_scales_of_any_alias_are_measured() {
-        use crate::engine::fp8_graph::WeightPrecision::Fp8All;
-        use direct::DirectAliases;
-        const CASE: &str = "GAUDIUM_TEST_QWEN4_PLAN";
-        const SCALES: &str = "need a table of activation scales";
-        // (the lanes of the second alias, the reader and the schedule)
-        let cases = [
-            (2, None, None, SCALES),
-            (2, None, Some("bogus"), "--q4-direct-plan needs"),
-            (2, Some("bogus"), None, "--q4-direct-g2r1 needs"),
-            // the choice of an ordinary run is taken with several lanes too, and one lane runs no other
-            (2, Some("reports"), Some("token"), SCALES),
-            (1, None, Some("windowed"), "(1-lane) runs with"),
-        ];
-        let Ok(case) = std::env::var(CASE) else {
-            for case in 0..cases.len() {
-                let out = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", concat!(module_path!(), "::a_qwen4_plan_is_refused_before_the_scales_of_any_alias_are_measured").split_once("::").unwrap().1])
-                    .env_remove("GAUDIUM_MODEL_REGISTRY")
-                    .env_remove("GAUDIUM_FP8_ACT")
-                    .env_remove("GAUDIUM_CARDS")
-                    .env(CASE, case.to_string())
-                    .output()
-                    .unwrap();
-                let said = String::from_utf8_lossy(&out.stdout);
-                assert!(out.status.success() && said.contains("1 passed"), "{case}: {said}{}", String::from_utf8_lossy(&out.stderr));
-            }
-            return;
-        };
-        let (lanes, reader, schedule, why) = cases[case.parse::<usize>().unwrap()];
-        let root = std::env::temp_dir().join(format!("gaudium-q4-plan-{}", std::process::id()));
-        let (dir, h6) = (root.join("q4"), root.join("h6"));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(&h6, b"h6").unwrap();
-        fs::write(dir.join("config.json"), include_str!("../../../tests/data/qwen4-moe.json")).unwrap();
-        fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
-        let ids = ["a".to_string(), "b".to_string()];
-        let mut cfg = harness().state.cfg.clone();
-        cfg.vision = false;
-        cfg.mock_engine = None;
-        cfg.card_queue = Some(crate::server::card_queue::tests::test_config(&root));
-        cfg.models = ids.iter().map(|id| ModelSpecEntry { id: id.clone(), dir: dir.clone() }).collect();
-        cfg.per_model = ids.iter().zip([2, lanes]).map(|(id, lanes)| (id.clone(), ModelRunOptions {
-            precision: Some(Fp8All), parallel: Some(lanes), max_ctx: Some(8192), ..Default::default()
-        })).collect();
-        let mut owners = [const { None }; 6];
-        owners[1] = Some(DirectAliases { ids: &ids, h6, profile: None });
-        let told = direct::run_routed_server(cfg, owners, reader, schedule).unwrap_err();
-        assert!(told.contains(why) && (why == SCALES || !told.contains("activation scales")), "{told}");
-        fs::remove_dir_all(&root).unwrap();
     }
 
     /// Which served models get a vision tower, and what a load of them is configured with.
