@@ -1338,6 +1338,7 @@ fn a_blocked_writer_does_not_hold_the_process_open() {
         panic!("the child waited for the blocked writer");
     }
     // A nested libtest result would also be counted by the sharded suite.
+    let pid = child.id();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
     // The writer could be killed by process exit before it has a chance to unlink.
@@ -1345,7 +1346,7 @@ fn a_blocked_writer_does_not_hold_the_process_open() {
     for record in fs::read_dir(dir).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "json")) {
         let raw = fs::read_to_string(record.path()).unwrap();
         let json = json::parse_json(&raw).unwrap();
-        assert_eq!(json.get("pid").and_then(|v| v.as_u64()), Some(u64::from(child.id())));
+        assert_eq!(json.get("pid").and_then(|v| v.as_u64()), Some(u64::from(pid)));
     }
     fs::remove_dir_all(root).unwrap();
 }
