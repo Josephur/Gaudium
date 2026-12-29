@@ -18,8 +18,12 @@ One engine load serves, in this order:
 3. the text request again.
 
 Every request runs under every sampler setting of the suite file (greedy, and sampled with a fixed
-seed), each run right after its K=0 reference on the same engine (`--compare-k0`). The row passes
-when all of these hold:
+seed). Drafted rows and backends that accept `--compare-k0` on K=0 run each request right after its
+K=0 reference on the same engine (`--compare-k0`). Qwen4 Direct omits `--compare-k0` on its plain
+`k0` row (the CLI admits `--compare-k0` only alongside drafting/DFusion) and sends the trailing
+text-after-images check as an extra `--also-prompt-file` rather than `--after-prompt-file`,
+keeping the same semantic and no-state-left-behind invariants. The row passes when all of these
+hold:
 
 - **identity**: every run is token-identical to its K=0 reference. An opt-in method (marked
   `"opt_in_forks"` in the suite file AND selecting an opt-in form in its own options: a draft
@@ -65,6 +69,12 @@ Direct engines compile no Synapse recipes, so `--build-cache` is retired and ref
 opt-in FP8 readout matrix ([lm-head-fp8.md](lm-head-fp8.md)); it is run the same way and is
 not part of the gate's vision rows.
 
+Rows whose backend method is not yet ported to Direct carry a `"deferred"` reason in the suite
+file (for example Qwen checkpoint MTP pending `#784` and the retired Wave `--mtp-gate` flag). The
+runner reports deferred rows visibly in the table and `report.json` instead of spawning
+guaranteed-failing child processes; selecting only deferred rows with `--only` exits with an
+actionable error before creating `--out`.
+
 It prints one line per row (identity runs passed, answers right, after-request, draft acceptance,
 tokens per launch, time) followed by every failure, and writes `report.json` and each row's
 command line, prompts and logs under `--out`. The exit status is 0 only when every row passed.
@@ -85,7 +95,7 @@ metadata (`--h6` or `GAUDIUM_H6`) and never stage global Synapse firmware overri
 (`--mme-firmware`, `--mme-buckets-v2`, `--nic-firmware`).
 
 For a Qwen4 DFlash2 row, run the following command under an exclusive
-card lease. Use a new output directory for each run.
+card lease without NIC tap flags. Use a new output directory for each run.
 
 ```sh
 gaudium --vision-suite gaudium/tests/vision_suite/suite.json \
@@ -93,9 +103,14 @@ gaudium --vision-suite gaudium/tests/vision_suite/suite.json \
   --h6 "$H6" --out "$RESULTS"
 ```
 
-Radar, probes and steering are forwarded into each live row when configured
-alongside the matching Direct NIC profile (`--direct-nic` / `--q4-direct-nic`). Model-specific
-probes and steering files use the suite's model name. Keep all output private.
+Qwen4 Direct vision rows do not accept `--q4-direct-nic`, radar, probes or steering:
+`--q4-direct-nic` selects the diagnostic BF16 text-only engine at 4096 context, which is
+incompatible with images and with standalone Qwen4 DFlash2 block verification.
+
+On supported Direct vision families (such as Qwen3 and Gemma 4), radar, probes and steering are
+forwarded into each live row when configured alongside `-- --direct-nic <dir>` (or
+`-- --q3-direct-nic <dir>` for Qwen3). Model-specific probes and steering files use the suite's
+model name. Keep all output private.
 
 ## Adding a model family or a drafter
 

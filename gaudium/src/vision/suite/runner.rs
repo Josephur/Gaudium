@@ -3,10 +3,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::engine::direct_target::{DirectTarget, FAMILIES};
+use crate::engine::option_support::DirectEngine;
 use crate::json::quote_json;
 use crate::verified::{vs_row_verdict, vs_suite_ok};
 
-use super::judge::{judge, RowResult};
+use super::judge::{judge_with_plan, RowPlan, RowResult};
 use super::manifest::{Method, ModelRow, Suite};
 use super::parse::parse_child_stderr;
 use super::SETTLE;
@@ -40,14 +42,67 @@ pub(super) fn selected(only: &[String], model: &str, method: &str) -> bool {
             .any(|o| o == model || *o == format!("{model}/{method}"))
 }
 
-/// The child's command line for one row (prompt files already written to `row_dir`).
-pub fn child_args(
+/// Resolved child command and backend plan for one runnable vision-suite row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildCommand {
+    pub model_path: PathBuf,
+    pub engine: Option<DirectEngine>,
+    pub plan: RowPlan,
+    pub args: Vec<String>,
+}
+
+fn detect_row_engine(
+    model_path: &Path,
+    row: &ModelRow,
+    combined_args: &[String],
+) -> Result<Option<DirectEngine>, String> {
+    if model_path.exists() {
+        let text = crate::model_text::ModelText::open(model_path)?;
+        let target = DirectTarget::checkpoint(&text)?;
+        return Ok(Some(target.engine));
+    }
+    for target in FAMILIES {
+        if combined_args.iter().any(|a| a == target.flag) {
+            return Ok(Some(target.engine));
+        }
+    }
+    if row.model.to_ascii_lowercase().starts_with("qwen4") {
+        return Ok(Some(DirectEngine::Qwen4));
+    }
+    Ok(None)
+}
+
+fn plan_for_engine(
+    engine: Option<DirectEngine>,
+    suite: &Suite,
+    combined_args: &[String],
+) -> Result<RowPlan, String> {
+    if engine == Some(DirectEngine::Qwen4) {
+        if combined_args.iter().any(|a| a == "--q4-direct-nic") {
+            return Err(
+                "Direct Qwen4 vision rows do not accept --q4-direct-nic (diagnostic NIC profile is BF16 text-only at 4096 context and unsupported with images or standalone DFlash2 verification)".into(),
+            );
+        }
+        let verify = combined_args
+            .iter()
+            .any(|a| a == "--spec" || a == "--dfusion-file");
+        return Ok(RowPlan {
+            compare_k0: verify,
+            after_request_index: Some(suite.n_requests()),
+            supports_cache_dir: false,
+        });
+    }
+    Ok(RowPlan::default())
+}
+
+/// Builds the backend-aware child command and judging plan for one runnable row.
+pub fn child_command(
     suite: &Suite,
     opts: &SuiteOptions,
     row: &ModelRow,
     method: &Method,
     row_dir: &Path,
-) -> Result<Vec<String>, String> {
+) -> Result<ChildCommand, String> {
     let models = opts.models_dir.as_ref().map(|p| p.display().to_string());
     let subst = |a: &String| -> Result<String, String> {
         match (&models, a.contains("{models}")) {
@@ -64,6 +119,15 @@ pub fn child_args(
             None => return Err(format!("model '{}' is relative: give --models <dir>", row.model)),
         }
     };
+    let mut row_extra = Vec::new();
+    for x in suite.args.iter().chain(&row.args).chain(&method.args) {
+        row_extra.push(subst(x)?);
+    }
+    row_extra.extend(opts.extra.iter().cloned());
+    let model_path = PathBuf::from(&model);
+    let engine = detect_row_engine(&model_path, row, &row_extra)?;
+    let plan = plan_for_engine(engine, suite, &row_extra)?;
+
     let mut a = vec!["--generate".to_string(), "--model".into(), model];
     if let Some(k) = &opts.kernels {
         a.extend(["--kernels".into(), k.display().to_string()]);
@@ -71,13 +135,12 @@ pub fn child_args(
     if let Some(h6) = &opts.h6 {
         a.extend(["--h6".into(), h6.display().to_string()]);
     }
-    if let Some(c) = &opts.cache_dir {
-        a.extend(["--cache-dir".into(), c.display().to_string()]);
+    if plan.supports_cache_dir {
+        if let Some(c) = &opts.cache_dir {
+            a.extend(["--cache-dir".into(), c.display().to_string()]);
+        }
     }
-    for x in suite.args.iter().chain(&row.args).chain(&method.args) {
-        a.push(subst(x)?);
-    }
-    a.extend(opts.extra.iter().cloned());
+    a.extend(row_extra);
     let text = row_dir.join("text.txt");
     a.extend(["--prompt-file".into(), text.display().to_string()]);
     for (i, c) in suite.cases.iter().enumerate() {
@@ -88,20 +151,53 @@ pub fn child_args(
             a.extend(["--image".into(), suite.image_path(img).display().to_string()]);
         }
     }
-    a.extend(["--after-prompt-file".into(), text.display().to_string()]);
-    a.extend(["--compare-k0".into(), "--dump-tokens".into()]);
+    if plan.after_request_index.is_some() {
+        a.extend(["--also-prompt-file".into(), text.display().to_string()]);
+    } else {
+        a.extend(["--after-prompt-file".into(), text.display().to_string()]);
+    }
+    if plan.compare_k0 {
+        a.push("--compare-k0".into());
+    }
+    a.push("--dump-tokens".into());
     for s in &suite.samplings {
         a.extend(["--sampling".into(), s.clone()]);
     }
-    Ok(a)
+    Ok(ChildCommand {
+        model_path,
+        engine,
+        plan,
+        args: a,
+    })
+}
+
+/// The child's command line for one row (prompt files already written to `row_dir`).
+pub fn child_args(
+    suite: &Suite,
+    opts: &SuiteOptions,
+    row: &ModelRow,
+    method: &Method,
+    row_dir: &Path,
+) -> Result<Vec<String>, String> {
+    child_command(suite, opts, row, method, row_dir).map(|cmd| cmd.args)
 }
 
 /// Forward supported Direct front options (NIC taps and steering) to each child row.
 pub(super) fn row_runtime(
     taps: &crate::nic::options::Options,
     model: &str,
+    engine: Option<DirectEngine>,
 ) -> Result<Vec<String>, String> {
     use crate::nic;
+    let probes = taps.probes_for(Some(model));
+    let steer = taps.steer_for(Some(model)).map(|s| s.path);
+    if engine == Some(DirectEngine::Qwen4)
+        && (taps.radar || taps.observatory || probes.is_some() || steer.is_some())
+    {
+        return Err(
+            "Direct Qwen4 vision rows do not support NIC taps or steering (--q4-direct-nic is BF16 text-only at 4096 context and unsupported with images or standalone DFlash2 verification)".into(),
+        );
+    }
     let mut args = Vec::new();
     if taps.radar {
         args.push(nic::options::RADAR_FLAG.into());
@@ -110,11 +206,8 @@ pub(super) fn row_runtime(
         }
     }
     for (flag, path) in [
-        (nic::options::PROBES_FLAG, taps.probes_for(Some(model))),
-        (
-            nic::options::STEER_FLAG,
-            taps.steer_for(Some(model)).map(|s| s.path),
-        ),
+        (nic::options::PROBES_FLAG, probes),
+        (nic::options::STEER_FLAG, steer),
     ] {
         if let Some(path) = path {
             args.extend([flag.into(), path.display().to_string()]);
@@ -217,11 +310,16 @@ pub fn table_line(r: &RowResult) -> String {
             r.tokens_per_launch.iter().sum::<f64>() / r.tokens_per_launch.len() as f64
         )
     };
+    let ident = if r.identity.1 > 0 {
+        format!("{}/{}", r.identity.0, r.identity.1)
+    } else {
+        "-".into()
+    };
     format!(
         "{:<22} {:<10} {:>7} {:>7} {:>5} {:>7} {:>6} {:>6.0}s  {}",
         r.model,
         r.method,
-        format!("{}/{}", r.identity.0, r.identity.1),
+        ident,
         format!("{}/{}", r.semantic.0, r.semantic.1),
         if r.after_ok { "ok" } else { "FAIL" },
         acc,
@@ -232,7 +330,7 @@ pub fn table_line(r: &RowResult) -> String {
 }
 
 /// Runs the selected rows one after another and prints the result table. Returns whether
-/// every row passed.
+/// every runnable row passed.
 pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
     let suite = Suite::load(&opts.suite)?;
     for c in &suite.cases {
@@ -245,28 +343,67 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
             }
         }
     }
-    let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
-    std::fs::create_dir_all(&opts.out_dir)
-        .map_err(|e| format!("create {}: {e}", opts.out_dir.display()))?;
-    crate::signals::install();
-    let rows: Vec<(&ModelRow, &Method)> = suite
+    let matched: Vec<(&ModelRow, &Method)> = suite
         .models
         .iter()
         .flat_map(|m| m.methods.iter().map(move |k| (m, k)))
         .filter(|(m, k)| selected(&opts.only, &m.name, &k.name))
         .collect();
-    if rows.is_empty() {
+    if matched.is_empty() {
         return Err("no row of the suite file matches --only".into());
     }
+    let (deferred, rows): (Vec<_>, Vec<_>) =
+        matched.into_iter().partition(|(_, k)| k.is_deferred());
+    if rows.is_empty() {
+        let details: Vec<String> = deferred
+            .iter()
+            .map(|(m, k)| {
+                format!(
+                    "{}/{}: {}",
+                    m.name,
+                    k.name,
+                    k.deferred.as_deref().unwrap_or("deferred")
+                )
+            })
+            .collect();
+        return Err(format!(
+            "every selected vision-suite row is deferred on Direct: {}",
+            details.join("; ")
+        ));
+    }
+    // Validate every runnable row's command and Direct front options before creating `--out`
+    // or starting any child process.
+    let taps = crate::nic::options::get();
+    let mut planned = Vec::with_capacity(rows.len());
+    for &(row, method) in &rows {
+        let row_dir = opts.out_dir.join(format!("{}--{}", row.name, method.name));
+        let mut cmd = child_command(&suite, opts, row, method, &row_dir)?;
+        let front = row_runtime(taps, &row.name, cmd.engine)?;
+        cmd.args.splice(0..0, front);
+        planned.push((row, method, row_dir, cmd));
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
+    std::fs::create_dir_all(&opts.out_dir)
+        .map_err(|e| format!("create {}: {e}", opts.out_dir.display()))?;
+    crate::signals::install();
     eprintln!(
-        "[vision-suite] {} row(s), {} image case(s) + a text request, {} sampler setting(s); logs in {}",
-        rows.len(),
+        "[vision-suite] {} runnable row(s) ({} deferred), {} image case(s) + a text request, {} sampler setting(s); logs in {}",
+        planned.len(),
+        deferred.len(),
         suite.cases.len(),
         suite.samplings.len(),
         opts.out_dir.display()
     );
+    for (row, method) in &deferred {
+        eprintln!(
+            "[vision-suite] DEFERRED: {} / {}: {}",
+            row.name,
+            method.name,
+            method.deferred.as_deref().unwrap_or("")
+        );
+    }
     let mut results: Vec<RowResult> = Vec::new();
-    for (i, (row, method)) in rows.iter().enumerate() {
+    for (i, (row, method, row_dir, cmd)) in planned.iter().enumerate() {
         if crate::signals::term_requested() {
             eprintln!("[vision-suite] stop requested: the remaining rows are not run");
             break;
@@ -274,8 +411,7 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
         if i > 0 {
             std::thread::sleep(SETTLE);
         }
-        let row_dir = opts.out_dir.join(format!("{}--{}", row.name, method.name));
-        std::fs::create_dir_all(&row_dir)
+        std::fs::create_dir_all(row_dir)
             .map_err(|e| format!("create {}: {e}", row_dir.display()))?;
         std::fs::write(row_dir.join("text.txt"), &suite.text_prompt)
             .map_err(|e| format!("write prompt: {e}"))?;
@@ -283,27 +419,26 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
             std::fs::write(row_dir.join(format!("case{ci}-{}.txt", c.name)), &c.prompt)
                 .map_err(|e| format!("write prompt: {e}"))?;
         }
-        let mut args = child_args(&suite, opts, row, method, &row_dir)?;
-        // `child_args` puts the model after `--generate --model`; taken before any option is
-        // put in front of the mode
-        let model_path = args[2].clone();
-        let front = row_runtime(crate::nic::options::get(), &row.name)?;
-        args.splice(0..0, front);
-        eprintln!("[vision-suite] {}/{}: {} / {} ...", i + 1, rows.len(), row.name, method.name);
+        eprintln!(
+            "[vision-suite] {}/{}: {} / {} ...",
+            i + 1,
+            planned.len(),
+            row.name,
+            method.name
+        );
         let t0 = Instant::now();
-        let exit = run_child(&exe, &args, &row_dir)?;
+        let exit = run_child(&exe, &cmd.args, row_dir)?;
         let stderr = std::fs::read_to_string(row_dir.join("stderr.txt")).unwrap_or_default();
         let rep = parse_child_stderr(&stderr);
         // the model's own tokenizer for the answers
-        let tok = crate::model_text::ModelText::open(Path::new(&model_path))
-            .and_then(|t| t.tokenizer());
+        let tok = crate::model_text::ModelText::open(&cmd.model_path).and_then(|t| t.tokenizer());
         let decode = |ids: &[i32]| -> String {
             match &tok {
                 Ok(t) => t.decode(ids, true),
                 Err(_) => String::new(),
             }
         };
-        let mut r = judge(&suite, method, &rep, &decode);
+        let mut r = judge_with_plan(&suite, method, &rep, cmd.plan, &decode);
         r.model = row.name.clone();
         r.exit = exit;
         r.seconds = t0.elapsed().as_secs_f64();
@@ -323,7 +458,7 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
         results.push(r);
     }
     let all = vs_suite_ok(
-        rows.len() as u64,
+        planned.len() as u64,
         results.len() as u64,
         results.iter().all(|r| r.pass),
     );
@@ -342,16 +477,48 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
             let _ = writeln!(out, "    answer: {w}");
         }
     }
+    for (row, method) in &deferred {
+        let _ = writeln!(
+            out,
+            "{:<22} {:<10} {:>7} {:>7} {:>5} {:>7} {:>6} {:>7}  DEFERRED ({})",
+            row.name,
+            method.name,
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            "-",
+            method.deferred.as_deref().unwrap_or("")
+        );
+    }
     let _ = writeln!(
         out,
-        "vision suite: {}",
-        if all { "PASS" } else { "FAIL" }
+        "vision suite: {}{}",
+        if all { "PASS" } else { "FAIL" },
+        if deferred.is_empty() {
+            String::new()
+        } else {
+            format!(" ({} deferred)", deferred.len())
+        }
     );
+    let deferred_json: Vec<String> = deferred
+        .iter()
+        .map(|(row, method)| {
+            format!(
+                "{{\"model\":{},\"method\":{},\"reason\":{}}}",
+                quote_json(&row.name),
+                quote_json(&method.name),
+                quote_json(method.deferred.as_deref().unwrap_or(""))
+            )
+        })
+        .collect();
     let report = format!(
-        "{{\"suite\":{},\"pass\":{},\"rows\":[{}]}}\n",
+        "{{\"suite\":{},\"pass\":{},\"rows\":[{}],\"deferred\":[{}]}}\n",
         quote_json(&opts.suite.display().to_string()),
         all,
-        results.iter().map(row_json).collect::<Vec<_>>().join(",")
+        results.iter().map(row_json).collect::<Vec<_>>().join(","),
+        deferred_json.join(",")
     );
     std::fs::write(opts.out_dir.join("report.json"), report)
         .map_err(|e| format!("write report.json: {e}"))?;

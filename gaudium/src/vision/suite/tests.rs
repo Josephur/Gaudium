@@ -2,8 +2,11 @@ use std::path::{Path, PathBuf};
 
 use crate::verified::{vs_method_opt_in, vs_row_verdict, vs_suite_ok, VsIdentity};
 
+use gaudium_engine_alias::DirectEngine;
 use super::runner::{row_runtime, selected};
 use super::*;
+
+use crate::engine::option_support as gaudium_engine_alias;
 
 
 #[test]
@@ -17,7 +20,7 @@ fn direct_taps_and_steering_reach_each_live_row() {
         steer_by_model: vec![("large".into(), "direction".into())],
         ..Default::default()
     };
-    let small = row_runtime(&taps, "small").unwrap();
+    let small = row_runtime(&taps, "small", Some(DirectEngine::Qwen3)).unwrap();
     assert_eq!(
         small,
         [
@@ -28,16 +31,20 @@ fn direct_taps_and_steering_reach_each_live_row() {
             "own",
         ]
     );
-    let large = row_runtime(&taps, "large").unwrap();
+    let large = row_runtime(&taps, "large", Some(DirectEngine::Gemma4)).unwrap();
     assert!(large
         .windows(4)
         .any(|a| a == ["--mind-reader", "fallback", "--steer", "direction"]));
+    // Qwen4 Direct vision rows reject NIC taps and steering upfront.
+    let q4_err = row_runtime(&taps, "qwen4-35b-a3b-bf16", Some(DirectEngine::Qwen4)).unwrap_err();
+    assert!(q4_err.contains("--q4-direct-nic"), "{q4_err}");
 }
 
 #[test]
 fn suite_default_emits_no_front_options() {
     let taps = crate::nic::options::Options::default();
-    assert!(row_runtime(&taps, "small").unwrap().is_empty());
+    assert!(row_runtime(&taps, "small", Some(DirectEngine::Qwen3)).unwrap().is_empty());
+    assert!(row_runtime(&taps, "qwen4-35b-a3b-bf16", Some(DirectEngine::Qwen4)).unwrap().is_empty());
 }
 
 fn tracked_suite() -> Suite {
@@ -77,10 +84,21 @@ fn tracked_suite_file_is_complete() {
         for want in wants {
             assert!(names.contains(want), "{}: {want}", m.name);
         }
-        // only the draft tree may fork (opt-in)
+        // only the draft tree may fork (opt-in); Qwen MTP and Wave --mtp-gate rows are visibly deferred (#784)
         for k in &m.methods {
             assert_eq!(k.opt_in(), k.name == "mtp-tree", "{}", k.name);
-            if m.model == "Qwen4-35B-A3B" {
+            let expect_deferred = matches!(k.name.as_str(), "mtp-chain" | "mtp-tree" | "mtp" | "df2-mtpg");
+            assert_eq!(k.is_deferred(), expect_deferred, "{}/{}", m.name, k.name);
+            if expect_deferred {
+                assert!(
+                    k.deferred.as_deref().is_some_and(|why| why.contains("#784")),
+                    "{}/{}: {:?}",
+                    m.name,
+                    k.name,
+                    k.deferred
+                );
+            }
+            if m.model == "Qwen4-35B-A3B" && !k.is_deferred() {
                 // The BF16 Wave shapes answer needs 222 tokens including EOS.
                 let opts = SuiteOptions {
                     models_dir: Some(PathBuf::from("/models")),
@@ -150,6 +168,137 @@ fn child_command_carries_every_request_and_check() {
     // a relative model or {models} without a models directory is refused
     let none = SuiteOptions::default();
     assert!(child_args(&s, &none, row, k, Path::new("/out/r")).is_err());
+}
+
+#[test]
+fn qwen4_child_command_matches_direct_cli_capabilities() {
+    let s = tracked_suite();
+    let opts = SuiteOptions {
+        models_dir: Some(PathBuf::from("/models")),
+        kernels: Some(PathBuf::from("/k")),
+        h6: Some(PathBuf::from("/h6/coeffs.bin")),
+        cache_dir: Some(PathBuf::from("/cache")),
+        ..Default::default()
+    };
+    let q4 = s.models.iter().find(|m| m.name == "qwen4-35b-a3b-bf16").unwrap();
+
+    // K=0: trailing text check uses --also-prompt-file, omits --after-prompt-file, --compare-k0, and --cache-dir
+    let k0 = q4.methods.iter().find(|k| k.name == "k0").unwrap();
+    let c0 = child_command(&s, &opts, q4, k0, Path::new("/out/q4-k0")).unwrap();
+    assert_eq!(c0.engine, Some(DirectEngine::Qwen4));
+    assert_eq!(
+        c0.plan,
+        RowPlan {
+            compare_k0: false,
+            after_request_index: Some(s.n_requests()),
+            supports_cache_dir: false,
+        }
+    );
+    assert!(!c0.args.contains(&"--after-prompt-file".to_string()));
+    assert!(!c0.args.contains(&"--compare-k0".to_string()));
+    assert!(!c0.args.contains(&"--cache-dir".to_string()));
+    assert_eq!(
+        c0.args.iter().filter(|x| *x == "--also-prompt-file").count(),
+        s.cases.len() + 1
+    );
+    assert_eq!(
+        c0.args.windows(2).rfind(|w| w[0] == "--also-prompt-file").unwrap()[1],
+        "/out/q4-k0/text.txt"
+    );
+
+    // DFlash2: trailing text check uses --also-prompt-file, keeps --compare-k0, omits --after-prompt-file and --cache-dir
+    let df2 = q4.methods.iter().find(|k| k.name == "dflash2").unwrap();
+    let c1 = child_command(&s, &opts, q4, df2, Path::new("/out/q4-df2")).unwrap();
+    assert_eq!(c1.engine, Some(DirectEngine::Qwen4));
+    assert_eq!(
+        c1.plan,
+        RowPlan {
+            compare_k0: true,
+            after_request_index: Some(s.n_requests()),
+            supports_cache_dir: false,
+        }
+    );
+    assert!(!c1.args.contains(&"--after-prompt-file".to_string()));
+    assert!(c1.args.contains(&"--compare-k0".to_string()));
+    assert!(!c1.args.contains(&"--cache-dir".to_string()));
+    assert_eq!(
+        c1.args.iter().filter(|x| *x == "--also-prompt-file").count(),
+        s.cases.len() + 1
+    );
+
+    // Extra --q4-direct-nic is refused for Qwen4 vision rows.
+    let mut bad_opts = opts.clone();
+    bad_opts.extra = vec!["--q4-direct-nic".into(), "/nic".into()];
+    let err = child_command(&s, &bad_opts, q4, df2, Path::new("/out/q4-df2")).unwrap_err();
+    assert!(err.contains("--q4-direct-nic"), "{err}");
+}
+
+#[test]
+fn judge_supports_qwen4_k0_and_also_prompt_after_check() {
+    let mut s = tracked_suite();
+    s.cases.truncate(1);
+    s.samplings = vec!["0".into(), "0.7:20:0.95:0:7".into()];
+    s.text_expect = vec![vec!["paris".into()]];
+    s.cases[0].expect = vec![vec!["red".into()], vec!["circle".into(), "disc".into()]];
+    let k0 = Method {
+        name: "k0".into(),
+        args: Vec::new(),
+        opt_in_forks: false,
+        deferred: None,
+    };
+    let decode = |ids: &[i32]| -> String {
+        match ids.first() {
+            Some(1) => "Paris.".into(),
+            Some(5) => "A red disc.".into(),
+            _ => "Lyon".into(),
+        }
+    };
+    let stderr = "\
+[gaudium] request 0: prompt_tokens=20 sampling: greedy
+TOKENS: [1, 2, 3]
+[gaudium] request 0: prompt_tokens=20 sampling: T=0.7 seed 7
+TOKENS: [1, 2, 4]
+[gaudium] request 1: prompt_tokens=300 sampling: greedy
+TOKENS: [5, 6]
+[gaudium] request 1: prompt_tokens=300 sampling: T=0.7 seed 7
+TOKENS: [5, 8]
+[gaudium] request 2: prompt_tokens=20 sampling: greedy
+TOKENS: [1, 2, 3]
+[gaudium] request 2: prompt_tokens=20 sampling: T=0.7 seed 7
+TOKENS: [1, 2, 4]
+";
+    let mut rep = parse_child_stderr(stderr);
+    let plan = RowPlan {
+        compare_k0: false,
+        after_request_index: Some(s.n_requests()),
+        supports_cache_dir: false,
+    };
+    let r = judge_with_plan(&s, &k0, &rep, plan, &decode);
+    assert!(r.pass && r.identity_ok && r.after_ok, "{r:?}");
+    assert_eq!(r.identity, (0, 0));
+    assert_eq!(r.semantic, (4, 4));
+    assert!(table_line(&r).contains("      -"));
+
+    // State left behind in the trailing --also-prompt-file fails after_ok.
+    rep.runs.get_mut(&(2, 1)).unwrap().tokens = Some(vec![1, 2, 9]);
+    let bad_after = judge_with_plan(&s, &k0, &rep, plan, &decode);
+    assert!(!bad_after.pass && !bad_after.after_ok, "{bad_after:?}");
+
+    // With compare_k0=true (Qwen4 DFlash2), missing identity reports fail.
+    rep.runs.get_mut(&(2, 1)).unwrap().tokens = Some(vec![1, 2, 4]);
+    let df2_plan = RowPlan {
+        compare_k0: true,
+        after_request_index: Some(s.n_requests()),
+        supports_cache_dir: false,
+    };
+    assert!(!judge_with_plan(&s, &k0, &rep, df2_plan, &decode).pass);
+    for r_idx in 0..=2 {
+        for s_idx in 0..2 {
+            rep.runs.get_mut(&(r_idx, s_idx)).unwrap().identity = Some(IdentityLine::Identical);
+        }
+    }
+    let ok_df2 = judge_with_plan(&s, &k0, &rep, df2_plan, &decode);
+    assert!(ok_df2.pass && ok_df2.identity == (6, 6) && ok_df2.after_ok, "{ok_df2:?}");
 }
 
 const STDERR: &str = "\
@@ -247,6 +396,7 @@ fn a_row_needs_identity_answers_and_a_clean_after_request() {
         name: "dspine".into(),
         args: Vec::new(),
         opt_in_forks: false,
+        deferred: None,
     };
     let tree = Method {
         opt_in_forks: true,

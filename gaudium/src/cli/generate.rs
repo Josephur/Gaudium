@@ -131,7 +131,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     let mut df_args = gaudium::dfusion::Arguments::default();
     let mut generation_flags = Vec::new();
     let mut force_list: Vec<Forced> = Vec::new();
-    let mut score_rows: Option<gaudium::logprobs::RowFile> = None;
+    let mut score_rows_path: Option<PathBuf> = None;
     let mut scored_rows = 0u64;
 
     let mut i = 0usize;
@@ -673,8 +673,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
                 force_list.push(forced);
             }
             "--score-rows" => {
-                let v = next_val(&mut i, "--score-rows")?;
-                score_rows = Some(gaudium::logprobs::RowFile::create(Path::new(&v)).map_err(|e| format!("--score-rows {v}: {e}"))?);
+                score_rows_path = Some(PathBuf::from(next_val(&mut i, "--score-rows")?));
             }
             "--verbose" | "-v" => verbose = true,
             other => return Err(format!("unknown argument '{other}'")),
@@ -686,7 +685,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     let stock_profile = stock_nic.is_some() || q3_nic.is_some();
     direct.check_front(direct_front, q4_profile, stock_profile);
     super::options::check_tap_files();
-    if score_rows.is_some() && force_list.is_empty() {
+    if score_rows_path.is_some() && force_list.is_empty() {
         return Err("--score-rows needs --force-tokens-file".into());
     }
     if let [Forced::Ids(ids)] = &force_list[..] {
@@ -1364,6 +1363,20 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     let h6 = selection.h6.as_path();
     let engine = selection.target.load_kind(cfg.embed_mode, g4_check)?;
     gaudium::engine::option_support::check_direct_load(&cfg, engine)?;
+    if let Some(p) = &score_rows_path {
+        if p.exists() {
+            return Err(format!("--score-rows {}: file already exists", p.display()));
+        }
+        if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            if !parent.is_dir() {
+                return Err(format!(
+                    "--score-rows {}: parent directory {} does not exist",
+                    p.display(),
+                    parent.display()
+                ));
+            }
+        }
+    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if selection.target.measures_scales() {
         gaudium::engine::first_scales::ensure(&cfg, h6, false)?;
@@ -1435,6 +1448,13 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             settings.push(p);
         }
     }
+    let score_rows = score_rows_path
+        .as_deref()
+        .map(|p| {
+            gaudium::logprobs::RowFile::create(p)
+                .map_err(|e| format!("--score-rows {}: {e}", p.display()))
+        })
+        .transpose()?;
     let multi = all_prompts.len() * settings.len() > 1 || width_sweep;
     let mut replies: Vec<Vec<i32>> = Vec::new();
     // `--compare-k0`: the K=0 stream of a (request, sampler setting); settings that differ only

@@ -11,6 +11,313 @@ use gaudium::engine::qwen3::{Qwen3GenParams, KV_CHUNK};
 /// and the slot size in checked arithmetic; far more than any card holds).
 pub(super) const MAX_PREFIX_SLOTS: u64 = 4096;
 
+#[derive(Debug, Default)]
+struct CommandScan<'a> {
+    help: bool,
+    mode: Option<&'a str>,
+    retired_mode: Option<(i32, &'static str, &'static str)>,
+    retired_flag: Option<(i32, &'static str, &'static str)>,
+}
+
+fn flag_takes_value(flag: &str) -> bool {
+    if flag.starts_with("--dfusion-")
+        || gaudium::engine::direct_target::FAMILIES
+            .iter()
+            .any(|t| flag == t.flag || flag == t.alias)
+    {
+        return true;
+    }
+    matches!(
+        flag,
+        "--model"
+            | "--models"
+            | "--kernels"
+            | "--h6"
+            | "--cache-dir"
+            | "--out"
+            | "--only"
+            | "--check"
+            | "--prompt"
+            | "--system"
+            | "--prompt-file"
+            | "--prompt-ids"
+            | "--prompt-ids-file"
+            | "--also-prompt-file"
+            | "--also-prompt-ids-file"
+            | "--after-prompt-file"
+            | "--after-ids-file"
+            | "--force-tokens-file"
+            | "--score-rows"
+            | "--direct-nic"
+            | "--q3-direct-nic"
+            | "--q4-direct-nic"
+            | "--q4-direct-g2r1"
+            | "--q4-direct-plan"
+            | "--q4-save-prefill"
+            | "--q4-resume-prefill"
+            | "--q4-save-readout"
+            | "--mg-dflash2"
+            | "--cards"
+            | "--nemochonk-transport"
+            | "--precision"
+            | "--ple-tier"
+            | "--lm-head"
+            | "--fp8-act"
+            | "--fp8-cache"
+            | "--kv-cache"
+            | "--indexer-cache"
+            | "--kv-scales"
+            | "--rope-scaling"
+            | "--moe-form"
+            | "--moe-cache-mb"
+            | "--moe-cache-host-mb"
+            | "--moe-cache-tier"
+            | "--request-reset"
+            | "--prefix-cache"
+            | "--prefill"
+            | "--embed-batch"
+            | "--pooling"
+            | "--dump-logprobs"
+            | "--max-ctx"
+            | "--max-new"
+            | "--temperature"
+            | "--top-p"
+            | "--top-k"
+            | "--min-p"
+            | "--seed"
+            | "--sampling"
+            | "--coupled"
+            | "--draft-trunc"
+            | "--profile-steps"
+            | "--prefill-warm"
+            | "--image"
+            | "--image-raw"
+            | "--vision-max-patches"
+            | "--vision-host-mb"
+            | "--dump-vision-emb"
+            | "--audio"
+            | "--audio-max-tokens"
+            | "--dump-audio-emb"
+            | "--repeat"
+            | "--spec"
+            | "--layer-skip"
+            | "--tree"
+            | "--draft-model"
+            | "--draft-k"
+            | "--draft-fp8"
+            | "--draft-head"
+            | "--draft-fp8-act"
+            | "--draft-fp8-calibrate"
+            | "--draft-vocab"
+            | "--draft-ring"
+            | "--draft-gate"
+            | "--draft-gate-min"
+            | "--draft-gate-cut"
+            | "--draft-full-rows"
+            | "--draft-share-scratch"
+            | "--draft-gate-width"
+            | "--draft-block"
+            | "--draft-lookup"
+            | "--draft-lookup-match"
+            | "--draft-lookup-branch"
+            | "--draft-lookup-branch-min"
+            | "--draft-lookup-branch-rows"
+            | "--draft-lookup-branch-low"
+            | "--draft-gate-fresh"
+            | "--gdn-verify"
+            | "--gdn-fast-rows"
+            | "--k0-pipeline"
+            | "--k0-hold"
+            | "--oracle-file"
+            | "--oracle-corrupt"
+            | "--host"
+            | "--port"
+            | "--parallel"
+            | "--model-ctx"
+            | "--model-vision"
+            | "--tls-cert"
+            | "--tls-key"
+            | "--cert-names"
+            | "--cert-days"
+            | "--api-key"
+            | "--build-cache-chunks"
+            | "--build-cache-only"
+            | "--prepare-recipes"
+            | "--cache-max-gb"
+            | "--cache-keep-days"
+            | "--cache-trim-every"
+            | "--check-placement"
+    )
+}
+
+/// Resolves the command mode and detects retired flags anywhere in the command arguments
+/// without consuming or mutating `args`, skipping values of known value-taking options so
+/// prompt text or file paths are never mistaken for flags.
+fn scan_command(rest: &[String]) -> CommandScan<'_> {
+    let mut scan = CommandScan::default();
+    if let Some(first) = rest.first().map(String::as_str) {
+        if matches!(
+            first,
+            "--inspect-model"
+                | "--compare-weights"
+                | "--tokenize"
+                | "--detokenize"
+                | "--fp8-keep"
+                | "--apply-template"
+                | "--doctor"
+                | "--hpu-smoke"
+                | "--probe-copy"
+                | "--probe-park-copy"
+        ) || first == gaudium::nic::selftest::FLAG
+            || first == gaudium::mme::selftest::FLAG
+        {
+            scan.mode = Some(first);
+            return scan;
+        }
+    }
+
+    let is_vision_suite = rest.first().is_some_and(|a| a == "--vision-suite");
+    let mut has_fp8_pack = false;
+    let mut has_fp8_cal = false;
+    let mut has_kv_cal = false;
+    let mut has_make_cert = false;
+    let mut has_trim_cache = false;
+    let mut has_embed = false;
+    let mut has_generate = false;
+    let mut has_build_cache = false;
+    let mut has_serve = false;
+
+    let mut i = 0usize;
+    while i < rest.len() {
+        let a = rest[i].as_str();
+        if a == "--" {
+            if is_vision_suite {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        match a {
+            "--help" | "-h" => scan.help = true,
+            "--vision-suite" if i == 0 => {
+                i += 1;
+            }
+            "--make-cert" => {
+                has_make_cert = true;
+                i += 1;
+            }
+            "--fp8-pack" => has_fp8_pack = true,
+            "--fp8-calibrate" => has_fp8_cal = true,
+            "--kv-calibrate" => has_kv_cal = true,
+            "--trim-cache" => {
+                has_trim_cache = true;
+                scan.retired_mode
+                    .get_or_insert((2, "TRIM CACHE FAIL", super::direct::RETIRED_TRIM_CACHE));
+            }
+            "--build-cache" => {
+                has_build_cache = true;
+                scan.retired_mode
+                    .get_or_insert((1, "GENERATE FAIL", super::direct::RETIRED_BUILD_CACHE));
+            }
+            "--embed" => {
+                has_embed = true;
+                if rest.get(i + 1).is_some_and(|next| !next.starts_with('-')) {
+                    i += 1;
+                }
+            }
+            "--generate" => has_generate = true,
+            "--serve" => has_serve = true,
+            "--build-cache-chunks" => {
+                scan.retired_flag.get_or_insert((
+                    1,
+                    "GENERATE FAIL",
+                    super::direct::RETIRED_BUILD_CACHE_CHUNKS,
+                ));
+                i += 1;
+            }
+            "--build-cache-only" => {
+                scan.retired_flag.get_or_insert((
+                    1,
+                    "SERVE FAIL",
+                    super::direct::RETIRED_BUILD_CACHE_ONLY,
+                ));
+                i += 1;
+            }
+            "--prepare-recipes" => {
+                scan.retired_flag.get_or_insert((
+                    1,
+                    "SERVE FAIL",
+                    super::direct::RETIRED_PREPARE_RECIPES,
+                ));
+                i += 1;
+            }
+            "--cache-max-gb" | "--cache-keep-days" | "--cache-trim-every" => {
+                scan.retired_flag.get_or_insert((
+                    1,
+                    "SERVE FAIL",
+                    super::direct::RETIRED_CACHE_TRIM,
+                ));
+                i += 1;
+            }
+            "--mme-buckets-v2" => {
+                scan.retired_flag
+                    .get_or_insert((2, "FAIL", super::direct::RETIRED_MME_BUCKETS_V2));
+            }
+            "--q4-step-prefill" => {
+                scan.retired_flag
+                    .get_or_insert((1, "FAIL", super::direct::RETIRED_STEP));
+            }
+            other if other == gaudium::synapse::placement::FLAG => {
+                scan.retired_flag
+                    .get_or_insert((2, "FAIL", super::direct::RETIRED_CHECK_PLACEMENT));
+                i += 1;
+            }
+            other if flag_takes_value(other) => {
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    // Match cli/mod.rs dispatch precedence.
+    scan.mode = if is_vision_suite {
+        Some("--vision-suite")
+    } else if has_fp8_pack {
+        Some("--fp8-pack")
+    } else if has_fp8_cal {
+        Some("--fp8-calibrate")
+    } else if has_kv_cal {
+        Some("--kv-calibrate")
+    } else if has_make_cert {
+        Some("--make-cert")
+    } else if has_trim_cache {
+        Some("--trim-cache")
+    } else if !has_serve && !has_generate && has_embed {
+        Some("--embed")
+    } else if !has_serve && (has_generate || has_build_cache) {
+        Some("--generate")
+    } else if has_serve {
+        Some("--serve")
+    } else {
+        rest.first().map(String::as_str)
+    };
+    if let Some((code, prefix, msg)) = scan.retired_mode.as_mut() {
+        if *msg == super::direct::RETIRED_BUILD_CACHE {
+            match scan.mode {
+                Some("--vision-suite") => {
+                    *code = 2;
+                    *prefix = "VISION SUITE FAIL";
+                }
+                Some("--serve") => *prefix = "SERVE FAIL",
+                Some("--embed") => *prefix = "EMBED FAIL",
+                _ => {}
+            }
+        }
+    }
+    scan
+}
+
 
 /// Parses global front options before the mode flag and configures single-threaded runtime
 /// settings. Returns `None` if `--help` or `--version` was already handled, else `Some(direct_front)`.
@@ -145,8 +452,8 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
             }
         }
     }
-    // Only the mode parser knows which words are flags and which are values.
-    // Check family-specific controls after that parser has consumed each value.
+    // Resolve the command and validate retired flags and Direct front-option rules
+    // before any runtime configuration or firmware staging side effects.
     let direct_front = args.len()
         + direct_tap_args
         + direct_store_args
@@ -154,19 +461,20 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
         // (a Direct load under --generate reads the edited weights itself)
         + if args.get(1).is_some_and(|a| a == "--generate") { edit_args } else { 0 }
         == original_count;
-    let mode = args.get(1).map(String::as_str);
-    // Reject retired standalone cache modes before any front-option side effects
-    // (firmware staging, patch installation, flight recorder, or wait-poll config).
-    if !args.iter().any(|a| a == "--help" || a == "-h") {
-        if mode == Some("--build-cache") {
-            eprintln!("GENERATE FAIL: {}", super::direct::RETIRED_BUILD_CACHE);
-            process::exit(1);
-        }
-        if mode == Some("--trim-cache") {
-            eprintln!("TRIM CACHE FAIL: {}", super::direct::RETIRED_TRIM_CACHE);
-            process::exit(2);
-        }
+    let scan = scan_command(&args[1..]);
+    if scan.help {
+        super::usage::print_usage();
+        return None;
     }
+    if args.len() == 2 && (args[1] == "--version" || args[1] == "-V") {
+        println!("gaudium {}", gaudium::version());
+        return None;
+    }
+    if let Some((code, prefix, msg)) = scan.retired_mode.or(scan.retired_flag) {
+        eprintln!("{prefix}: {msg}");
+        process::exit(code);
+    }
+    let mode = scan.mode;
     // Direct never stages compute firmware through the graph runtime. This
     // guard also applies when checkpoint metadata selects every owner.
     if matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite"))
@@ -189,7 +497,7 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
     }
     if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
         && (!cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            || !args.get(1).is_some_and(|a| a == "--generate"))
+            || mode != Some("--generate"))
     {
         eprintln!("FAIL: Qwen4 capture requires --generate on Linux x86-64");
         process::exit(2);
@@ -215,14 +523,6 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
             process::exit(2);
         }
     };
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        super::usage::print_usage();
-        return None;
-    }
-    if args.len() == 2 && (args[1] == "--version" || args[1] == "-V") {
-        println!("gaudium {}", gaudium::version());
-        return None;
-    }
     if let Err(e) = patches.install(args.get(1).map(String::as_str)) {
         eprintln!("FAIL: {e}");
         process::exit(2);

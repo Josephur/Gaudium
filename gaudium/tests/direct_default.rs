@@ -243,7 +243,11 @@ fn retired_recipe_modes_and_controls_fail_explicitly_without_falling_back() {
         (&["--nic-firmware", "missing", "--build-cache"][..], "--build-cache has been retired"),
         (&["--flight-recorder", fr_str, "--build-cache"][..], "--build-cache has been retired"),
         (&["--mme-firmware", "missing", "--trim-cache", "--cache-max-gb", "10"][..], "--trim-cache has been retired"),
+        (&["--mme-firmware", "missing", "--cache-dir", fr_str, "--trim-cache", "--cache-max-gb", "10"][..], "--trim-cache has been retired"),
+        (&["--mme-firmware", "missing", "--cache-dir", fr_str, "--cache-max-gb", "10", "--trim-cache"][..], "--trim-cache has been retired"),
+        (&["--mme-firmware", "missing", "--cache-dir", fr_str, "--build-cache"][..], "--build-cache has been retired"),
         (&["--nic-firmware", "missing", "--trim-cache"][..], "--trim-cache has been retired"),
+        (&["--vision-suite", "missing.json", "--", "--build-cache"][..], "--build-cache has been retired"),
     ] {
         let msg = c.reject(args, &[("GAUDIUM_H6", h6)]);
         assert!(msg.contains(expected), "{args:?}: {msg}");
@@ -251,6 +255,29 @@ fn retired_recipe_modes_and_controls_fail_explicitly_without_falling_back() {
     assert!(
         !absent_fr.exists(),
         "retired standalone mode must not create flight-recorder files"
+    );
+
+    // `--score-rows` must not create its output file before CLI validation succeeds.
+    let absent_rows = c.0.join("must-not-create-score-rows.bin");
+    let rows_str = absent_rows.to_str().unwrap();
+    for (args, expected) in [
+        (&["--generate", "--score-rows", rows_str, "--build-cache"][..], "--build-cache has been retired"),
+        (&["--generate", "--score-rows", rows_str, "--unknown-flag"][..], "unknown argument '--unknown-flag'"),
+        (&["--generate", "--score-rows", rows_str, "--h6", h6][..], "--score-rows needs --force-tokens-file"),
+    ] {
+        let msg = c.reject(args, &[("GAUDIUM_H6", h6)]);
+        assert!(msg.contains(expected), "{args:?}: {msg}");
+        assert!(
+            !absent_rows.exists(),
+            "{args:?} must not create --score-rows output file"
+        );
+    }
+
+    // Prompt text that looks like a retired flag must not be rejected as a retired flag.
+    let prompt_like_flag = c.reject(&["--generate", "--prompt", "--build-cache", "--h6", h6], &[]);
+    assert!(
+        !prompt_like_flag.contains("has been retired") && prompt_like_flag.contains("no tokenizer"),
+        "{prompt_like_flag}"
     );
 }
 
@@ -338,4 +365,185 @@ fn supported_direct_cache_dir_and_no_cache_flags_remain_accepted() {
             "{args:?}: {msg}"
         );
     }
+}
+
+#[test]
+fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_cleanly() {
+    use gaudium::vision::suite::{child_command, Suite, SuiteOptions};
+
+    let suite_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/vision_suite/suite.json");
+    let suite = Suite::load(&suite_path).unwrap();
+
+    let root = std::env::temp_dir().join(format!("direct-vision-admit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let models_dir = root.join("models");
+    let row_dir = root.join("row");
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::create_dir_all(&row_dir).unwrap();
+
+    let q38_cfg = r#"{
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5",
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "hidden_size": 5120, "intermediate_size": 17408, "vocab_size": 248320,
+            "num_hidden_layers": 64, "num_attention_heads": 24, "num_key_value_heads": 4,
+            "head_dim": 256, "full_attention_interval": 4,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_conv_kernel_dim": 4
+        },
+        "vision_config": {"depth": 27}
+    }"#;
+    let q36_cfg = r#"{
+        "architectures": ["Qwen3_5MoeForConditionalGeneration"],
+        "model_type": "qwen3_5_moe",
+        "quantization_config": {"quant_method": "fp8"},
+        "text_config": {
+            "model_type": "qwen3_5_moe_text",
+            "hidden_size": 2048, "intermediate_size": 512, "vocab_size": 248320,
+            "num_hidden_layers": 40, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "head_dim": 256, "full_attention_interval": 4,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 32, "linear_conv_kernel_dim": 4,
+            "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 512
+        },
+        "vision_config": {"depth": 27}
+    }"#;
+    let q4_cfg = r#"{
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 2048, "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512, "vocab_size": 248320,
+            "num_hidden_layers": 40, "num_attention_heads": 16, "num_key_value_heads": 2,
+            "head_dim": 256, "full_attention_interval": 4,
+            "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 256, "num_experts_per_tok": 8
+        },
+        "vision_config": {"depth": 27}
+    }"#;
+    let g4_cfg = r#"{
+        "architectures": ["Gemma4ForConditionalGeneration"],
+        "model_type": "gemma4",
+        "text_config": {
+            "model_type": "gemma4_text",
+            "hidden_size": 5376, "intermediate_size": 21504, "vocab_size": 262144,
+            "num_hidden_layers": 60, "num_attention_heads": 32, "num_key_value_heads": 16,
+            "head_dim": 256, "global_head_dim": 512, "num_global_key_value_heads": 4,
+            "sliding_window": 1024, "attention_k_eq_v": true,
+            "rope_parameters": {
+                "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+                "full_attention": {"rope_theta": 1000000.0, "rope_type": "proportional", "partial_rotary_factor": 0.25}
+            }
+        }
+    }"#;
+    for (dir_name, cfg) in [
+        ("Qwen3.8-27B", q38_cfg),
+        ("Qwen3.6-35B-A3B-FP8", q36_cfg),
+        ("Qwen4-35B-A3B", q4_cfg),
+        ("gemma-4-E2B-it", g4_cfg),
+        ("gemma-4-E4B-it", g4_cfg),
+        ("gemma-4-12B-it", g4_cfg),
+        ("gemma-4-31B-it", g4_cfg),
+    ] {
+        let d = models_dir.join(dir_name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("config.json"), cfg).unwrap();
+    }
+    std::fs::write(row_dir.join("text.txt"), &suite.text_prompt).unwrap();
+    for (ci, c) in suite.cases.iter().enumerate() {
+        std::fs::write(row_dir.join(format!("case{ci}-{}.txt", c.name)), &c.prompt).unwrap();
+    }
+
+    let missing_h6 = root.join("missing-h6");
+    let opts = SuiteOptions {
+        suite: suite_path.clone(),
+        models_dir: Some(models_dir.clone()),
+        kernels: Some(root.join("missing-kernels")),
+        h6: Some(missing_h6.clone()),
+        cache_dir: Some(root.join("unused-cache")),
+        out_dir: root.join("out"),
+        only: Vec::new(),
+        extra: Vec::new(),
+    };
+
+    let mut runnable = 0usize;
+    let mut deferred = 0usize;
+    for row in &suite.models {
+        for method in &row.methods {
+            if method.is_deferred() {
+                deferred += 1;
+                continue;
+            }
+            runnable += 1;
+            let cmd = child_command(&suite, &opts, row, method, &row_dir).unwrap();
+            let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+                .env_remove("GAUDIUM_H6")
+                .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
+                .env_remove("GAUDIUM_QUEUE_CONFIG")
+                .args(&cmd.args)
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "{}/{}", row.name, method.name);
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert!(
+                stderr.contains("tokenizer"),
+                "{}/{} failed before tokenizer load (CLI admission rejected): {stderr}\nargs={:?}",
+                row.name,
+                method.name,
+                cmd.args
+            );
+        }
+    }
+    assert!(runnable >= 20, "expected all runnable shipped rows, got {runnable}");
+    assert!(deferred >= 7, "expected visible deferred Qwen MTP rows, got {deferred}");
+
+    // Selecting only a deferred row must fail cleanly with its reason and never create `--out`.
+    let deferred_out = root.join("deferred-out");
+    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        .args([
+            "--vision-suite",
+            suite_path.to_str().unwrap(),
+            "--only",
+            "qwen4-35b-a3b-bf16/mtp",
+            "--models",
+            models_dir.to_str().unwrap(),
+            "--h6",
+            missing_h6.to_str().unwrap(),
+            "--out",
+            deferred_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("deferred") && stderr.contains("#784"), "{stderr}");
+    assert!(!deferred_out.exists(), "deferred-only run must not create --out");
+
+    // Configuring NIC taps for a Qwen4 vision row must fail before creating `--out`.
+    let tap_out = root.join("q4-tap-out");
+    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        .args([
+            "--context-radar",
+            "--vision-suite",
+            suite_path.to_str().unwrap(),
+            "--only",
+            "qwen4-35b-a3b-bf16/dflash2",
+            "--models",
+            models_dir.to_str().unwrap(),
+            "--h6",
+            missing_h6.to_str().unwrap(),
+            "--out",
+            tap_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("--q4-direct-nic"), "{stderr}");
+    assert!(!tap_out.exists(), "rejected Qwen4 tap run must not create --out");
+
+    std::fs::remove_dir_all(&root).unwrap();
 }

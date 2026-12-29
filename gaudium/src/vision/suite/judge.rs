@@ -7,6 +7,30 @@ use super::parse::{answer_ok, classify, ChildReport, IdentityLine};
 // Verdict of one row
 // ============================================================================
 
+/// Backend-specific command shape and judging rules for one vision-suite row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowPlan {
+    /// Whether the child command includes `--compare-k0` (false on Qwen4 Direct K=0,
+    /// whose CLI admits `--compare-k0` only alongside drafting or DFusion).
+    pub compare_k0: bool,
+    /// When `Some(idx)`, the trailing text-after-images check is emitted as an extra
+    /// `--also-prompt-file` at request index `idx` instead of `--after-prompt-file`
+    /// (used for Qwen4 Direct, whose CLI rejects `--after-prompt-file`).
+    pub after_request_index: Option<usize>,
+    /// Whether the child backend accepts `--cache-dir`.
+    pub supports_cache_dir: bool,
+}
+
+impl Default for RowPlan {
+    fn default() -> Self {
+        Self {
+            compare_k0: true,
+            after_request_index: None,
+            supports_cache_dir: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowResult {
     pub model: String,
@@ -26,11 +50,23 @@ pub struct RowResult {
     pub seconds: f64,
 }
 
-/// Judges one child's report. `decode` turns token ids into text (the model's tokenizer).
+/// Judges one child's report under the default row plan (`--compare-k0` and `--after-prompt-file`).
+/// `decode` turns token ids into text (the model's tokenizer).
 pub fn judge(
     suite: &Suite,
     method: &Method,
     rep: &ChildReport,
+    decode: &dyn Fn(&[i32]) -> String,
+) -> RowResult {
+    judge_with_plan(suite, method, rep, RowPlan::default(), decode)
+}
+
+/// Judges one child's report under a backend-specific [`RowPlan`].
+pub fn judge_with_plan(
+    suite: &Suite,
+    method: &Method,
+    rep: &ChildReport,
+    plan: RowPlan,
     decode: &dyn Fn(&[i32]) -> String,
 ) -> RowResult {
     let ns = suite.samplings.len();
@@ -41,6 +77,38 @@ pub fn judge(
     let mut wrong = Vec::new();
     let mut drafts = (0u64, 0u64);
     let mut tpl = Vec::new();
+    let mut check_identity = |label: &str, r: usize, s: usize| {
+        let run = rep.runs.get(&(r, s));
+        let outcome = classify(run.and_then(|x| x.identity.as_ref()));
+        let ok = vs_identity_ok(outcome, method.opt_in());
+        ident.1 += 1;
+        if ok {
+            ident.0 += 1;
+        }
+        identity_ok &= ok;
+        match (outcome, run.and_then(|x| x.identity.as_ref())) {
+            (VsIdentity::VsSame, _) => {}
+            (o, Some(IdentityLine::Diverged { index, traces, replayed })) => {
+                forks.push(format!(
+                    "{label} / sampling {s}: fork at token {index}; {} traced position(s){}{} ({})",
+                    traces.len(),
+                    traces
+                        .iter()
+                        .map(|(p, a, b)| format!(", token {p}: K=0 logit {a:.4} vs {b:.4}"))
+                        .collect::<String>(),
+                    if *replayed { "" } else { "; the replay did not complete" },
+                    match o {
+                        VsIdentity::VsTracedTie => "traced tie",
+                        _ => "not a traced tie",
+                    }
+                ))
+            }
+            (_, Some(IdentityLine::LengthDiffers)) => {
+                forks.push(format!("{label} / sampling {s}: length differs from K=0"))
+            }
+            _ => forks.push(format!("{label} / sampling {s}: no identity report")),
+        }
+    };
     for r in 0..suite.n_requests() {
         let (label, exp) = match r {
             0 => ("text".to_string(), &suite.text_expect),
@@ -48,34 +116,8 @@ pub fn judge(
         };
         for s in 0..ns {
             let run = rep.runs.get(&(r, s));
-            let outcome = classify(run.and_then(|x| x.identity.as_ref()));
-            let ok = vs_identity_ok(outcome, method.opt_in());
-            ident.1 += 1;
-            if ok {
-                ident.0 += 1;
-            }
-            identity_ok &= ok;
-            match (outcome, run.and_then(|x| x.identity.as_ref())) {
-                (VsIdentity::VsSame, _) => {}
-                (o, Some(IdentityLine::Diverged { index, traces, replayed })) => {
-                    forks.push(format!(
-                        "{label} / sampling {s}: fork at token {index}; {} traced position(s){}{} ({})",
-                        traces.len(),
-                        traces
-                            .iter()
-                            .map(|(p, a, b)| format!(", token {p}: K=0 logit {a:.4} vs {b:.4}"))
-                            .collect::<String>(),
-                        if *replayed { "" } else { "; the replay did not complete" },
-                        match o {
-                            VsIdentity::VsTracedTie => "traced tie",
-                            _ => "not a traced tie",
-                        }
-                    ))
-                }
-                (_, Some(IdentityLine::LengthDiffers)) => {
-                    forks.push(format!("{label} / sampling {s}: length differs from K=0"))
-                }
-                _ => forks.push(format!("{label} / sampling {s}: no identity report")),
+            if plan.compare_k0 {
+                check_identity(&label, r, s);
             }
             sem.1 += 1;
             match run.and_then(|x| x.tokens.as_deref()) {
@@ -104,13 +146,33 @@ pub fn judge(
         }
     }
     // the text request after the images: under every setting, the fresh engine's tokens
-    let after_ok = rep.after.len() == ns
-        && (0..ns).all(|s| {
-            rep.runs
-                .get(&(0, s))
-                .and_then(|x| x.tokens.as_ref())
-                .is_some_and(|t| *t == rep.after[s])
-        });
+    let after_ok = match plan.after_request_index {
+        Some(after_idx) => {
+            if plan.compare_k0 {
+                for s in 0..ns {
+                    check_identity("text after image", after_idx, s);
+                }
+            }
+            (0..ns).all(|s| {
+                match (
+                    rep.runs.get(&(0, s)).and_then(|x| x.tokens.as_ref()),
+                    rep.runs.get(&(after_idx, s)).and_then(|x| x.tokens.as_ref()),
+                ) {
+                    (Some(before), Some(after)) => before == after,
+                    _ => false,
+                }
+            })
+        }
+        None => {
+            rep.after.len() == ns
+                && (0..ns).all(|s| {
+                    rep.runs
+                        .get(&(0, s))
+                        .and_then(|x| x.tokens.as_ref())
+                        .is_some_and(|t| *t == rep.after[s])
+                })
+        }
+    };
     let semantic_ok = sem.0 == sem.1;
     RowResult {
         model: String::new(),
