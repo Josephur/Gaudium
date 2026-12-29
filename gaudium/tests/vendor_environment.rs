@@ -12,6 +12,7 @@ fn main() {
             .arg("startup")
             .current_dir(&dir)
             .env_clear()
+            .env(packing::ENV, "3")
             .env("GC_KERNEL_PATH", "/existing")
             .env("HABANA_SCAL_BIN_PATH", "/images")
             .env("HABANA_PLUGINS_LIB_PATH", "/plugins")
@@ -26,7 +27,12 @@ fn main() {
 
     let dir = env::current_dir().unwrap();
     let mut args = vec!["gaudium".into(), packing::FLAG.into(), "7".into()];
-    assert!(packing::take_flag(&mut args).unwrap());
+    let threads = packing::take_flag(&mut args).unwrap().unwrap();
+    assert_eq!(threads, 7);
+    assert_eq!(packing::configured(), None);
+    packing::configure(threads).unwrap();
+    assert_eq!(packing::configured(), Some(7));
+    assert_eq!(env::var(packing::ENV).unwrap(), "3");
     comm_layer::switch_off().unwrap();
     profiler::setup_env().unwrap();
     placement::configure(dir.clone()).unwrap();
@@ -45,7 +51,8 @@ fn main() {
     assert!(child.status.success());
     let env = String::from_utf8(child.stdout).unwrap();
     for (key, value) in comm_layer::SETTINGS.into_iter().chain([
-        (packing::ENV, "7"),
+        // An ordinary child inherits the original value. Only workers get the CLI override.
+        (packing::ENV, "3"),
         (placement::DUMP_VAR, dir.to_str().unwrap()),
         ("HABANA_PROFILE", profiler::TEMPLATE),
         ("GC_KERNEL_PATH", &kernels.gc_kernel_path),

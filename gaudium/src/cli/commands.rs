@@ -195,7 +195,7 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
         }
         i += 1;
     }
-    turn.begin()?;
+    turn.command()?;
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     // Direct Muse Glimmer has a place of its own to look when no directory is named.
@@ -230,6 +230,8 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
         return Err("the --check table has no scales".into());
     }
 
+    // Validate the requested table before installing process-wide options.
+    turn.begin()?;
     // (without texts of the caller: our own)
     let own = if id_files.is_empty() && text_files.is_empty() { gaudium::engine::first_scales::texts() } else { vec![] };
     let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files, own)?;
