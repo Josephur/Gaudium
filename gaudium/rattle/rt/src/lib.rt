@@ -15,6 +15,7 @@ mod media;
 mod model_spec;
 mod model_text;
 mod nemochonk_spec;
+mod retention;
 mod safety;
 mod server_text;
 mod tokenizer;

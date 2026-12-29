@@ -12,6 +12,7 @@ pub mod media;
 pub mod model_spec;
 pub mod model_text;
 pub mod nemochonk_spec;
+pub mod retention;
 pub mod safety;
 pub mod server_text;
 pub mod tokenizer;
