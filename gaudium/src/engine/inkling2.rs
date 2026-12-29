@@ -45,7 +45,7 @@ use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::{GraphBuilder, TensorId};
 use crate::synapse::ops::u32_params;
 
-pub use crate::engine::graph_shared::{greedy_step_ahead_allowed, step_ahead_allowed_for, step_bucket};
+pub use crate::engine::graph_shared::step_bucket;
 use crate::verified::{
     align_up, ik_bias_off, ik_bias_width, ik_gate_off, ik_heads_width, ik_kx_width, ik_qx_width,
     ik_rel_off, ik_tile_last_row,

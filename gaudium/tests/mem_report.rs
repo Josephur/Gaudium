@@ -22,8 +22,6 @@ use gaudium::engine::qwen3;
 use gaudium::engine::qwen4;
 use gaudium::json::parse_json;
 use gaudium::model_spec::{ModelFamily, ModelSpec};
-use gaudium::vision::vit::VisionTower;
-use gaudium::vision::VisionSpec;
 
 const CAT_KEYS: [&str; 5] = ["weights_gb", "kv_gb", "state_gb", "scratch_gb", "other_gb"];
 
@@ -129,6 +127,7 @@ fn qwen3_moe_spec() -> ModelSpec {
     .unwrap()
 }
 
+/// The released size: Direct has kernels for no other hybrid dense one.
 fn qwen35_dense_spec() -> ModelSpec {
     ModelSpec::from_config_json(
         r#"{
@@ -137,7 +136,7 @@ fn qwen35_dense_spec() -> ModelSpec {
                 "model_type": "qwen3_5_text",
                 "hidden_size": 5120,
                 "intermediate_size": 17408,
-                "num_hidden_layers": 4,
+                "num_hidden_layers": 64,
                 "num_attention_heads": 24,
                 "num_key_value_heads": 4,
                 "head_dim": 256,
@@ -188,43 +187,6 @@ fn qwen35_moe_spec() -> ModelSpec {
 
 fn qwen4_moe_spec() -> ModelSpec {
     ModelSpec::from_config_json(include_str!("data/qwen4-35b.json")).unwrap()
-}
-
-fn qwen4_vision_tower(hidden: u64) -> VisionTower {
-    let cfg = format!(
-        r#"{{
-      "architectures": ["Qwen4MoeForConditionalGeneration"],
-      "model_type": "qwen4_moe",
-      "image_token_id": 248056,
-      "video_token_id": 248057,
-      "vision_start_token_id": 248053,
-      "vision_end_token_id": 248054,
-      "text_config": {{
-        "rope_parameters": {{
-          "mrope_interleaved": true,
-          "mrope_section": [11, 11, 10],
-          "partial_rotary_factor": 0.25,
-          "rope_theta": 10000000
-        }}
-      }},
-      "vision_config": {{
-        "deepstack_visual_indexes": [],
-        "depth": 2,
-        "hidden_act": "gelu_pytorch_tanh",
-        "hidden_size": 1152,
-        "in_channels": 3,
-        "intermediate_size": 4304,
-        "num_heads": 16,
-        "num_position_embeddings": 2304,
-        "out_hidden_size": {hidden},
-        "patch_size": 16,
-        "spatial_merge_size": 2,
-        "temporal_patch_size": 2
-      }}
-    }}"#
-    );
-    let vs = VisionSpec::from_json(&cfg, None).unwrap();
-    VisionTower::plan(vs, hidden, 1024, 2048, &[1024]).unwrap()
 }
 
 fn gemma4_spec(ple: bool, fp8: bool) -> ModelSpec {
@@ -306,128 +268,41 @@ fn every_model_family_has_an_itemised_mem_report() {
             ModelFamily::Qwen3 => {
                 let spec = qwen3_dense_spec();
                 assert_eq!(spec.family, family);
-                let (report, total) = qwen3::hbm_plan_report(&spec, 4096, 64).unwrap();
+                let (report, total) = qwen3::hbm_plan_report(&spec, 4096).unwrap();
                 assert_complete_report("Qwen3", &report, total);
-                assert!(report.part_bytes("target-mlp") > 0);
-                assert!(report.part_bytes("kv-target") > 0);
-                assert!(report.part_bytes("arena") > 0);
+                for part in ["target weights", "target KV", "step workspace"] {
+                    assert!(report.part_bytes(part) > 0, "{part}");
+                }
+                assert_eq!(report.part_bytes("recurrent and replay state"), 0);
             }
             ModelFamily::Qwen3Moe => {
                 let mut spec = qwen3_moe_spec();
                 assert_eq!(spec.family, family);
                 spec.moe_routed = true;
-                let (report, total) = qwen3::hbm_plan_report(&spec, 4096, 64).unwrap();
-                assert_complete_report("Qwen3Moe", &report, total);
-                assert!(report.part_bytes("target-moe") > 0);
-                assert!(report.part_bytes("arena") > 0);
+                let refused = qwen3::hbm_plan_report(&spec, 4096).err().unwrap();
+                assert!(refused.contains("Qwen3Moe"), "{refused}");
             }
             ModelFamily::Qwen35Dense => {
                 let mut spec = qwen35_dense_spec();
                 assert_eq!(spec.family, family);
-                let (report, total) = qwen3::hbm_plan_report(&spec, 4096, 64).unwrap();
+                let (report, total) = qwen3::hbm_plan_report(&spec, 4096).unwrap();
                 assert_complete_report("Qwen35Dense BF16", &report, total);
-                assert!(report.part_bytes("target-deltanet") > 0);
-                assert!(report.part_bytes("rings") > 0);
-                assert!(report.part_bytes("arena") > 0);
-                assert!(report.part_bytes("prefill") > 0);
+                assert!(report.part_bytes("recurrent and replay state") > 0);
                 spec.fp8_weights = true;
-                let (report_fp8, total_fp8) = qwen3::hbm_plan_report(&spec, 4096, 64).unwrap();
+                let (report_fp8, total_fp8) = qwen3::hbm_plan_report(&spec, 4096).unwrap();
                 assert_complete_report("Qwen35Dense FP8", &report_fp8, total_fp8);
-                assert!(report_fp8.part_bytes("target-scales") > 0);
-                assert!(report_fp8.part_bytes("arena") > 0);
-
-                // Multi-lane vision: extra lanes account for batched step activations/IO plus
-                // per-lane decoder M-RoPE tables (`rope_c` + `rope_s`) under `"lanes"`.
-                let spec_vl = qwen35_dense_spec();
-                let tower = qwen4_vision_tower(spec_vl.hidden);
-                let (report_vl, total_vl) =
-                    qwen3::hbm_plan_report_vision_lanes(&spec_vl, 4096, 64, &tower, 4).unwrap();
-                assert_complete_report("Qwen35Dense vision lanes", &report_vl, total_vl);
-                assert!(report_vl.part_bytes("vision") > 0);
-                let each_rope = gaudium::verified::ln_lane_buf_bytes(128 * 4096 * 4);
-                let rope_tables = 3 * 2 * each_rope;
-                assert!(
-                    report_vl.part_bytes("lanes") > rope_tables,
-                    "expected lanes part ({}) to cover batched acts plus {rope_tables} of per-lane RoPE tables",
-                    report_vl.part_bytes("lanes")
-                );
-                let live =
-                    gaudium::live_report::LiveReporter::in_memory("gaudium-rust", "v0.1", "engine");
-                report_vl.log_plan();
-                report_vl.publish_live(&live);
+                // FP8 codes and their scales take less than BF16, and more than half of it
+                let [bf16, fp8] = [&report, &report_fp8].map(|r| r.part_bytes("target weights"));
+                assert!(fp8 < bf16 && 2 * fp8 > bf16, "{fp8} {bf16}");
             }
             ModelFamily::Qwen35Moe => {
                 let mut spec = qwen35_moe_spec();
                 assert_eq!(spec.family, family);
                 spec.moe_routed = true;
-                let (report, total) = qwen3::hbm_plan_report(&spec, 4096, 64).unwrap();
+                let (report, total) = qwen3::hbm_plan_report(&spec, 4096).unwrap();
                 assert_complete_report("Qwen35Moe", &report, total);
-                assert!(report.part_bytes("target-moe") > 0);
-                assert!(report.part_bytes("rings") > 0);
-                assert!(report.part_bytes("arena") > 0);
-
-                // Mixed-precision AutoRound sub-4-bit (2/3/4-bit) routed experts, including
-                // packed codes (`AQ12`/`AQ3`), group scales (`AS12`/`AS3`), zero points
-                // (`AZ12`/`AZ3`), BF16 prefill staging (`MS_EW12`/`MS_EW3`), and hot BF16 slots.
-                let mut ar_spec = ModelSpec::from_config_json(
-                    r#"{
-                        "model_type": "qwen3_5_moe",
-                        "quantization_config": {
-                            "quant_method": "auto-round",
-                            "bits": 3,
-                            "group_size": 64,
-                            "sym": true,
-                            "extra_config": {
-                                "layers.0": {"bits": 4, "group_size": 64},
-                                "layers.1.mlp.experts.gate_proj": {"bits": 2, "group_size": 32},
-                                "layers.1.mlp.experts.up_proj": {"bits": 2, "group_size": 32},
-                                "layers.2": {"bits": 2, "group_size": 32},
-                                "layers.3": {"bits": 4, "group_size": 64}
-                            }
-                        },
-                        "text_config": {
-                            "model_type": "qwen3_5_moe_text",
-                            "hidden_size": 2048,
-                            "moe_intermediate_size": 512,
-                            "shared_expert_intermediate_size": 512,
-                            "num_experts": 256,
-                            "num_experts_per_tok": 8,
-                            "num_hidden_layers": 4,
-                            "num_attention_heads": 16,
-                            "num_key_value_heads": 2,
-                            "head_dim": 256,
-                            "vocab_size": 248320,
-                            "rms_norm_eps": 1e-6,
-                            "linear_num_key_heads": 16,
-                            "linear_num_value_heads": 32,
-                            "linear_key_head_dim": 128,
-                            "linear_value_head_dim": 128,
-                            "linear_conv_kernel_dim": 4,
-                            "full_attention_interval": 4,
-                            "rope_parameters": { "rope_theta": 10000000.0, "partial_rotary_factor": 0.25 }
-                        }
-                    }"#,
-                )
-                .unwrap();
-                ar_spec.moe_routed = true;
-                let ar_plan = gaudium::engine::moe_autoround::ArPlan::build(
-                    &ar_spec,
-                    4u64 << 30,
-                    1,
-                    true,
-                )
-                .unwrap()
-                .expect("AutoRound plan expected");
-                assert!(ar_plan.hot > 0, "expected hot slots under 4 GiB budget for 4 layers");
-                ar_spec.autoround_plan = Some(ar_plan);
-                let (ar_report, ar_total) = qwen3::hbm_plan_report(&ar_spec, 4096, 64).unwrap();
-                assert_complete_report("Qwen35Moe AutoRound", &ar_report, ar_total);
-                assert!(ar_report.part_bytes("target-moe") > 0);
-                assert!(ar_report.part_bytes("target-scales") > 0);
-                assert!(
-                    ar_report.part_bytes("target-moe") < report.part_bytes("target-moe"),
-                    "mixed-bit AutoRound should shrink target-moe HBM vs BF16"
-                );
+                let experts = spec.n_layers as u64 * spec.n_experts * 3 * spec.hidden * spec.moe_intermediate * 2;
+                assert!(report.part_bytes("target weights") > experts, "the routed experts are weights of the plan");
             }
             ModelFamily::Qwen4Moe => {
                 let mut spec = qwen4_moe_spec();
@@ -484,7 +359,6 @@ fn every_model_family_has_an_itemised_mem_report() {
                 assert!(report.part_bytes("target-lm-head") > 0);
                 assert!(report.part_bytes("target-attn") > 0);
                 assert!(report.part_bytes("target-mlp") > 0);
-                assert!(report.part_bytes("rings") > 0);
                 assert!(report.part_bytes("kv-target") > 0);
                 assert!(report.part_bytes("prefill-scratch") > 0);
             }

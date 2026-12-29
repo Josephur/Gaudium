@@ -36,17 +36,10 @@ use super::*;
 
 /// Kernels of the MME verify rows (all served by the base glue library).
 pub const VREC_ELF: &str = "GAUDIUM_VREC_ELF";
-pub const VCOMMIT_ELF: &str = "GAUDIUM_VCOMMIT_ELF";
-pub const RELAY_ELF: &str = "GAUDIUM_RELAY_ELF";
 
 /// Is the step family with these kernels built with the MME verify rows?
 pub fn enabled(elf_hashes: &[(String, String)]) -> bool {
     elf_hashes.iter().any(|(k, _)| k == VREC_ELF)
-}
-
-/// Step tensors of this form bound by step parity (never by their own name).
-pub fn is_parity_name(name: &str) -> bool {
-    name.ends_with("_mS_in") || name.ends_with("_mS_out")
 }
 
 /// What a layer's commit needs from its verify rows.
@@ -215,81 +208,6 @@ pub(super) fn append_commits(
     }
 }
 
-/// The prefill's state blobs -> the matrix states the first step reads (`g_spec_vmconv`).
-pub fn build_conv_graph(spec: &ModelSpec, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    let mut gb = GraphBuilder::new("g_spec_vmconv");
-    for (k, h) in elf_hashes {
-        gb.record_kernel_elf_hash(k, h);
-    }
-    let (hv, dl_dim) = (spec.gdn_v_heads, spec.gdn_v_dim);
-    for l in 0..spec.n_layers as usize {
-        if spec.is_full_attention_layer(l) {
-            continue;
-        }
-        let blob =
-            gb.add_persistent_tensor(format!("L{l}_S_in"), SynDataType::Float, &[64, 256, hv]);
-        let m = gb.add_persistent_tensor(
-            format!("L{l}_mS_out"),
-            SynDataType::Float,
-            &[dl_dim, dl_dim, hv, 1],
-        );
-        gb.add_node(
-            "gaudium_gdn_relayout",
-            format!("L{l}_vmc_relay"),
-            &[blob],
-            &[m],
-            // mode 0: blob -> matrix
-            &u32_params(&[0u32]),
-        );
-    }
-    gb
-}
-
-/// The conversion recipe of a loaded engine with its launches for both parities.
-pub(super) struct VmConv {
-    pub recipe: CompiledRecipe,
-    /// `[p]`: reads the blobs of state buffer `p`, writes the matrices of buffer `1 - p`.
-    pub launches: Option<[PreparedLaunch; 2]>,
-}
-
-impl VmConv {
-    pub fn finish(
-        &mut self,
-        dev: &HpuDevice,
-        gdn_state: &BTreeMap<usize, GdnLayerState>,
-    ) -> Result<(), String> {
-        self.recipe
-            .bind_shared_workspace(dev)
-            .map_err(|e| format!("bind {} ws: {e}", self.recipe.name))?;
-        let prep = |p: usize| -> Result<PreparedLaunch, String> {
-            let mut pool: BTreeMap<String, u64> = BTreeMap::new();
-            for (&l, st) in gdn_state {
-                pool.insert(format!("L{l}_S_in"), st.s[p]);
-                pool.insert(format!("L{l}_mS_out"), st.s[1 - p]);
-            }
-            let exact = select_exact_bindings(&self.recipe, &pool)?;
-            self.recipe
-                .prepare_launch(&exact)
-                .map_err(|e| format!("prepare {} (parity {p}): {e}", self.recipe.name))
-        };
-        self.launches = Some([prep(0)?, prep(1)?]);
-        Ok(())
-    }
-
-    /// Converts the prompt's states (blobs in buffer `p`) and waits for it.
-    pub fn launch(&self, dev: &HpuDevice, p: usize) -> Result<(), String> {
-        let launches = self
-            .launches
-            .as_ref()
-            .ok_or("state conversion not prepared")?;
-        self.recipe
-            .launch_prepared(dev, &launches[p])
-            .map_err(|e| format!("launch {}: {e}", self.recipe.name))?;
-        unsafe { dev.sync_stream(dev.compute_stream()) }
-            .map_err(|e| format!("sync {}: {e}", self.recipe.name))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,18 +281,5 @@ mod tests {
         // the commit reads the accept's row
         let vc = nodes.iter().find(|n| n.name == "L0_gdn_vcommit").unwrap();
         assert_eq!(vc.inputs[2].name, "a_out");
-        assert!(is_parity_name("L7_mS_in") && is_parity_name("L7_mS_out"));
-        assert!(!is_parity_name("L7_mSd") && !is_parity_name("L7_S_in"));
-    }
-
-    #[test]
-    fn conversion_graph_relays_every_linear_layer() {
-        let spec = hybrid_spec();
-        let g = build_conv_graph(&spec, &[]);
-        let nodes = g.node_io_views();
-        assert_eq!(nodes.len(), 48);
-        assert!(nodes.iter().all(|n| n.guid == "gaudium_gdn_relayout"));
-        assert_eq!(nodes[0].inputs[0].dims, &[64, 256, 48]);
-        assert_eq!(nodes[0].outputs[0].dims, &[128, 128, 48, 1]);
     }
 }

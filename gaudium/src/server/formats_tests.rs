@@ -816,7 +816,7 @@ fn the_scales_of_a_name_that_runs_bf16_now_are_still_found() {
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn holo4_aliases_plan_native_context_and_separate_formats() {
-    use crate::engine::{fp8_pack, qwen3};
+    use crate::engine::qwen3;
     let site = site();
     for name in ["q38", "q36"] {
         let dir = site.dir.join(name);
@@ -827,9 +827,6 @@ fn holo4_aliases_plan_native_context_and_separate_formats() {
             cfg.vision_max_patches = 4096;
             cfg.vision_max_tokens = 1024;
             cfg.prefix_slots = 1;
-            let mut spec = crate::engine::model_spec(&dir).unwrap();
-            fp8_pack::resolve_precision(&cfg, &mut spec).unwrap();
-            assert_eq!(spec.fp8_weights, weights == Weights::Fp8);
             let loaded = table::loaded(&cfg).unwrap();
             assert_eq!((loaded.weights, loaded.drafter), (weights, None));
             let bytes = qwen3::direct::serving_bytes(&cfg, false).unwrap();
@@ -861,12 +858,9 @@ fn holo4_calibration_follows_the_checkpoint_across_lane_counts() {
             cfg.lanes = lanes;
             assert_eq!(table::loaded(&cfg).unwrap().weights, Weights::Fp8);
         }
-        let graph = || fp8_pack::resolve_precision(&cfg, &mut crate::engine::model_spec(&dir).unwrap());
-        assert_eq!(graph().unwrap(), scales);
 
         // Same model geometry, different weights. Neither admission path may silently switch to BF16.
         fs::write(&shard, b"\x02\0\0\0\0\0\0\0{}b").unwrap();
-        assert!(graph().unwrap_err().contains("different checkpoint"));
         assert!(source.store(&dir, &path, &scales, &kept, "token ids").is_err());
         for lanes in [1, 4] {
             cfg.lanes = lanes;

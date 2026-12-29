@@ -3,8 +3,7 @@
 //!
 //! Written once for every engine that resumes prefills from kept positions: an engine describes
 //! what its lanes hold ([`LaneLayout`]) and gets a share of the tier per lane from [`build`]. It
-//! is a child module of `engine::qwen3` (declared there with `#[path]`), whose own glue is at
-//! the end of the file; the Qwen4 engine's is `engine/qwen4/host.rs`.
+//! is a child module of `engine::qwen3` (declared there with `#[path]`).
 //!
 //! The device tier (`prefix_cache.rs`) resumes a prefill from state the card still holds. This
 //! tier keeps a copy of that state in host memory and puts it back when the card has lost it:
@@ -46,7 +45,7 @@ use super::*;
 use save_behind::Behind;
 pub(crate) use save_behind::{Goal, Share};
 use crate::cache_ram::{digest128, EngineId, HostCache, SharedCache};
-use crate::synapse::xfer::{Piece, XferRing, XferStats};
+use crate::synapse::xfer::{Piece, XferStats};
 use crate::verified::{
     hc_cache_span, hc_cache_tiles, hc_calibrate_bytes, hc_clean_hi, hc_clean_join_hi,
     hc_clean_join_lo, hc_clean_lo, hc_copy_wins, hc_layout, hc_loses_unsaved, hc_must_flush,
@@ -89,14 +88,12 @@ const CALIBRATE_BYTES: u64 = 128 * 1024 * 1024;
 pub fn first_copies_bytes() -> u64 {
     crate::hostmem::AnonMap::mapped_len(CALIBRATE_BYTES)
 }
+
 /// Rows of a BF16 K/V block: the engine writes cache rows in blocks of this many, so a tile
 /// whose rows are to be one range per head is a whole number of them. A cache of another dtype
 /// has its own block (`kv_vperm_rows`, [`RowLayout::with_block`]).
+#[cfg(test)]
 const KV_BLOCK_ROWS: u64 = 128;
-
-/// Why an engine that resumes no prefill has no tier.
-pub(crate) const NO_REUSE: &str =
-    "it keeps no position to resume a prefill from (prefix reuse is off)";
 
 /// How long the card is left idle after a response before the save starts: a request that
 /// arrives inside it (a client that answers a tool call at once) never waits for a copy.
@@ -225,40 +222,6 @@ pub trait Copier {
     fn to_device(&mut self, pieces: &[Piece], stop: &mut dyn FnMut() -> bool) -> Result<(bool, XferStats, Sums), String>;
 }
 
-/// The transfer ring of a loaded engine as a [`Copier`].
-pub(crate) struct RingCopier<'a> {
-    pub ring: &'a mut XferRing,
-    pub dev: &'a HpuDevice,
-}
-
-impl Copier for RingCopier<'_> {
-    fn to_host(
-        &mut self,
-        pieces: &[Piece],
-        stop: &mut dyn FnMut() -> bool,
-    ) -> Result<(usize, XferStats, Sums), String> {
-        // a save reads rows the compute stream wrote: nothing may still be queued on it
-        // SAFETY: the stream belongs to `dev`.
-        unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
-            .map_err(|e| format!("host tier: sync before a save: {e}"))?;
-        // SAFETY: the pieces come from `HostTier`: host ranges inside live segments of the
-        // store (held under its lock), device ranges inside this engine's planned buffers,
-        // which no launch writes between requests.
-        unsafe { self.ring.d2h(self.dev, pieces, stop) }
-            .map(|(done, st)| (done, st, Sums::new()))
-            .map_err(|e| format!("host tier: copy to host: {e}"))
-    }
-
-    // (one call of the ring: it is not cut short)
-    fn to_device(&mut self, pieces: &[Piece], _: &mut dyn FnMut() -> bool) -> Result<(bool, XferStats, Sums), String> {
-        // SAFETY: as above; nothing reads the device ranges until the request's prefill, which
-        // is enqueued after this returns.
-        unsafe { self.ring.h2d(self.dev, pieces) }
-            .map(|st| (true, st, Sums::new()))
-            .map_err(|e| format!("host tier: copy to the device: {e}"))
-    }
-}
-
 /// Where the K/V rows of a prompt lie on the device: every attention layer's key and value
 /// cache is `chunks` chunks of `chunk_rows` rows, and inside a chunk each of `heads` heads
 /// holds its rows one after the other (`row_bytes` each). Every size and offset of it is the
@@ -281,6 +244,7 @@ pub struct RowLayout {
 
 impl RowLayout {
     /// The layout of BF16 caches of `cache_bytes` each ([`Self::with_block`] with the BF16 block).
+    #[cfg(test)]
     pub fn new(
         caches: Vec<u64>,
         cache_bytes: u64,
@@ -859,6 +823,7 @@ impl HostTier {
     }
 
     /// What the tier did for the last request.
+    #[cfg(test)]
     pub fn last(&self) -> TierReport {
         self.last
     }
@@ -929,6 +894,7 @@ impl HostTier {
 
     /// The position a saved prompt lets a request resume at (0: none does), whatever the copy
     /// costs. Changes nothing.
+    #[cfg(test)]
     pub fn offer(&self, prompt: &[i32], images: &[ImageId], wanted: bool) -> u64 {
         let store = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
         store
@@ -1908,112 +1874,6 @@ pub fn identity_of(engine: &str, layout: &str) -> EngineId {
     digest128(format!("{engine}|layout={layout}").as_bytes())
 }
 
-/// Names, sizes and modification times of the files of `dir` (`all`), or of its weight and
-/// configuration files only.
-pub(crate) fn files_of(dir: &std::path::Path, all: bool) -> String {
-    let mut v: Vec<String> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let keep = all
-                || name.ends_with(".safetensors")
-                || name.ends_with(".json")
-                || name.ends_with(".txt");
-            let md = e.metadata().ok()?;
-            if !md.is_file() {
-                return None;
-            }
-            let mtime = md
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
-            keep.then(|| format!("{name}:{}:{mtime}", md.len()))
-        })
-        .collect();
-    v.sort();
-    v.join(",")
-}
-
-/// The FP8 files of a DSpine drafter in `draft_dir`, as a load finds them: its activation-scale
-/// table (the one the run options name, else the one in its default FP8 directory) by its
-/// content, and the files of that table's directory, which is where the drafter keeps its
-/// quantised matrices, by name, size and modification time. A drafter only proposes tokens, so
-/// none of this can change an answer; it decides what the saved context rings hold.
-pub(super) fn drafter_fp8_text(
-    draft_dir: &std::path::Path,
-    step: &crate::engine::step_opts::StepOpts,
-) -> String {
-    let table = spec::dspine::act_table_path(draft_dir, step);
-    let content = match std::fs::read(&table) {
-        Ok(bytes) => {
-            let d = digest128(&bytes);
-            format!("{}:{:016x}{:016x}", bytes.len(), d[0], d[1])
-        }
-        Err(_) => "absent".into(),
-    };
-    format!(
-        "table={content}|files={}",
-        table.parent().map_or(String::new(), |d| files_of(d, true))
-    )
-}
-
-/// Everything that decides the bytes of a row or of a state on a loaded engine, as text: the
-/// model's files, the precisions, the context and the tile, the kernels, the drafter, the
-/// vision tower.
-///
-/// Every input is named as the load resolved it, never only as the setting that may name it:
-/// the FP8 activation-scale table and the cached FP8 matrices come from the load itself
-/// (`Qwen3Engine::fp8_id`: the table as parsed, the cache files as used), wherever the
-/// setting, an environment variable or the default place pointed; the prefill levers are the
-/// resolved ones; the drafter's FP8 files are read where its load reads them.
-pub(super) fn engine_text(cfg: &Qwen3Config, eng: &Qwen3Engine) -> String {
-    let drafter = cfg.spec.as_ref().map(|sc| {
-        let dir = match &sc.method {
-            spec::SpecMethod::DSpine { draft_model } => format!(
-                "{}|fp8={}",
-                files_of(draft_model, false),
-                drafter_fp8_text(draft_model, &cfg.step)
-            ),
-            spec::SpecMethod::DFlash2 { draft_model }
-            | spec::SpecMethod::Assistant { draft_model } => files_of(draft_model, false),
-            _ => String::new(),
-        };
-        format!("{sc:?}|{dir}")
-    });
-    format!(
-        "model={}|files={}|spec={:?}|ctx={}|tile={}|prefill={:?}|precision={:?}|fp8={}|kv8={}|moe_form={:?}|moe_routed={}|reset={:?}|step={:?}|kernels={:?}|kernel_files={}|driver={}|drafter={:?}|ctx_rows={}|vision={}/{}/{}/{:?}",
-        cfg.model_dir.display(),
-        files_of(&cfg.model_dir, false),
-        eng.spec,
-        eng.max_ctx,
-        eng.prefill_tile,
-        // the levers as resolved (`--prefill`, else `GAUDIUM_PREFILL`, else the defaults)
-        eng.pf.opts,
-        cfg.precision,
-        eng.fp8_id,
-        // [kv8] the K/V dtype is in `spec`; the scale tables' calibration here
-        eng.kv8_id,
-        cfg.moe_form,
-        cfg.moe_routed,
-        cfg.request_reset,
-        cfg.step,
-        eng.elf_hashes,
-        // every kernel and glue file a recipe may be built from (the tower's and the
-        // drafter's too): a rebuilt kernel is another engine
-        files_of(&cfg.kernels_dir, true),
-        eng.driver_version,
-        drafter,
-        eng.prefix.ctx_rows(),
-        cfg.vision_max_patches,
-        cfg.vision_max_tokens,
-        cfg.vision_gelu_bf16,
-        cfg.vision_device,
-    )
-}
-
 /// What the tier copies of one lane.
 pub(crate) struct LaneLayout {
     /// The K/V caches' names, in the order of their rows in a segment.
@@ -2036,128 +1896,6 @@ impl LaneLayout {
     }
 }
 
-/// The tier of a loaded engine: each lane's share of it, in lane order, and the transfer ring
-/// their copies go through. `engine`: what decides the bytes of a row or of a state
-/// ([`engine_text`]). One line says what it is, or why this engine has none (`None`).
-pub(crate) fn build(
-    cache: &Arc<SharedCache>,
-    dev: &HpuDevice,
-    engine: &str,
-    lanes: Result<Vec<LaneLayout>, String>,
-    verbose: bool,
-) -> Option<(Vec<HostTier>, XferRing)> {
-    let off = |why: &str| eprintln!("[cache-ram] off for this engine: {why}");
-    // the identity never holds a device address (`layout_fingerprint`); every lane's share has
-    // its own addresses and the same layout, so an entry one lane saved is restored into any
-    let layout = lanes.and_then(|lanes| {
-        let first = lanes.first().ok_or("it has no lane")?.fingerprint();
-        match lanes.iter().position(|l| l.fingerprint() != first) {
-            Some(i) => Err(format!("lane {i}'s device layout differs from lane 0's")),
-            None => Ok((lanes, first)),
-        }
-    });
-    let (lanes, layout) = match layout {
-        Ok(l) => l,
-        Err(why) => {
-            off(&why);
-            return None;
-        }
-    };
-    let id = identity_of(engine, &layout);
-    // The ring: a few buffers of untouched memory, each mapped for the device on its own (the
-    // one pinned host memory of the tier, planned when the server started). An engine that
-    // cannot get it serves without the tier: no model fails to load for lack of a cache.
-    //
-    // Its memory is asked for now, against what the host and the control groups of the
-    // process have left at this moment (the plan at start was made before any model was
-    // loaded): the store's entries leave first when that is short, and a ring that still
-    // does not fit is refused, with the numbers, before a page of it exists.
-    let ring_leave = cache.admit_beside(
-        "its pinned transfer ring",
-        XferRing::planned_bytes(
-            crate::synapse::xfer::RING_BUFS,
-            crate::synapse::xfer::RING_BUF_BYTES,
-        ),
-    );
-    let ring_leave = match ring_leave {
-        Ok(leave) => leave,
-        Err(e) => {
-            off(&format!("{e} ({})", crate::hostmem::HostMemory::read().describe()));
-            return None;
-        }
-    };
-    let t0 = Instant::now();
-    let mut xfer = match XferRing::new(
-        dev,
-        crate::synapse::xfer::RING_BUFS,
-        crate::synapse::xfer::RING_BUF_BYTES,
-        crate::synapse::xfer::RingKind::MappedHuge,
-        crate::synapse::xfer::COPY_THREADS,
-        ring_leave,
-    ) {
-        Ok(x) => x.with_save_threads(crate::synapse::xfer::SAVE_THREADS),
-        Err(e) => {
-            off(&format!("the pinned transfer ring could not be mapped ({e})"));
-            return None;
-        }
-    };
-    let ring_ms = t0.elapsed().as_secs_f64() * 1e3;
-    let mut shares: Vec<HostTier> = Vec::with_capacity(lanes.len());
-    for l in lanes {
-        let tier = HostTier::new(Arc::clone(cache), id, l.rows, l.slots, l.ring, verbose);
-        let tier = match shares.first() {
-            None => {
-                let mut tier = tier;
-                if let Err(e) = tier.calibrate(&mut RingCopier { ring: &mut xfer, dev }) {
-                    off(&format!(
-                        "its first copies through the transfer ring could not be made: {e} ({})",
-                        crate::hostmem::HostMemory::read().describe()
-                    ));
-                    return None;
-                }
-                tier
-            }
-            Some(first) => {
-                let mut tier = tier.sharing_writes_of(first);
-                tier.set_rates(first.rates);
-                tier
-            }
-        };
-        shares.push(tier);
-    }
-    if verbose {
-        let tier = &shares[0];
-        let st = cache.stats();
-        let (per_row, per_state) = tier.bytes_per_row_and_state();
-        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-        eprintln!(
-            "[cache-ram] on: budget {:.2} GiB ({:.2} GiB held in {} entr{}); {:.1} KiB per saved row + {:.1} MiB per kept position{}; transfer ring {} MiB pinned in {:.1} ms; measured {:.2} GiB/s to host, {:.2} GiB/s to the device",
-            gib(st.budget_bytes),
-            gib(st.held_bytes),
-            st.entries,
-            if st.entries == 1 { "y" } else { "ies" },
-            per_row as f64 / 1024.0,
-            per_state as f64 / (1u64 << 20) as f64,
-            if tier.ring_bytes > 0 {
-                format!(" + {:.1} MiB of drafter rings", tier.ring_bytes as f64 / (1u64 << 20) as f64)
-            } else {
-                String::new()
-            },
-            xfer.pinned_bytes() >> 20,
-            ring_ms,
-            gib(tier.rates.to_host),
-            gib(tier.rates.to_device),
-        );
-        if shares.len() > 1 {
-            eprintln!(
-                "[cache-ram] every one of the {} lanes saves and restores through the tier",
-                shares.len()
-            );
-        }
-    }
-    Some((shares, xfer))
-}
-
 /// Whether the card stays without a request for [`IDLE_GRACE`] (`stop`: one waits). A client that
 /// sends its next request as soon as it has the answer (a tool loop) must not find the card inside
 /// a copy: a save starts only once the card has been idle for a moment, and a request that arrives
@@ -2171,242 +1909,6 @@ pub(crate) fn idle_long_enough(stop: &mut dyn FnMut() -> bool) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     true
-}
-
-/// Builds the tier of a loaded engine and its transfer ring, when the configuration has a
-/// store, the engine reuses prefixes and its buffers can be copied tile by tile.
-pub(super) fn attach(eng: &mut Qwen3Engine, cfg: &Qwen3Config) -> Result<(), String> {
-    let Some(cache) = cfg.host_cache.clone() else {
-        return Ok(());
-    };
-    if !eng.prefix.enabled() {
-        if cfg.verbose {
-            eprintln!("[cache-ram] off for this engine: {NO_REUSE}");
-        }
-        return Ok(());
-    }
-    if eng.specdec.as_ref().is_some_and(|sd| !sd.copied_rows_ok()) {
-        eprintln!("[cache-ram] off for this engine: a copy of a prompt's rows leaves this drafter's context behind");
-        return Ok(());
-    }
-    // [lanes] every lane's share of the tier has its own device addresses
-    let n_lanes = eng.lanes.as_ref().map_or(1, |rt| rt.lanes());
-    let mut layouts = Vec::with_capacity(n_lanes);
-    for lane in 0..n_lanes {
-        if n_lanes > 1 {
-            super::lanes_rt::activate(eng, lane);
-        }
-        layouts.push(layout_of_active(eng));
-    }
-    let layouts = layouts.into_iter().collect::<Result<Vec<_>, String>>();
-    let built = build(&cache, &eng.dev, &engine_text(cfg, eng), layouts, cfg.verbose);
-    if let Some((shares, xfer)) = built {
-        eng.xfer = Some(xfer);
-        for (lane, share) in shares.into_iter().enumerate() {
-            if n_lanes > 1 {
-                super::lanes_rt::activate(eng, lane);
-            }
-            eng.host = Some(share);
-        }
-    }
-    if n_lanes > 1 {
-        super::lanes_rt::activate(eng, 0);
-    }
-    Ok(())
-}
-
-/// The rows of the trunk K/V caches `kv_addr` (one lane's: name -> (address, bytes)) as the
-/// engine lays them out: one size, chunk-major, `n_kv_heads` heads of rows in the caches' dtype.
-pub(super) fn rows_layout(
-    eng: &Qwen3Engine,
-    kv_addr: &BTreeMap<String, (u64, u64)>,
-) -> Result<RowLayout, String> {
-    let caches: Vec<u64> = kv_addr.values().map(|&(a, _)| a).collect();
-    let cache_bytes = kv_addr.values().next().map_or(0, |&(_, b)| b);
-    if kv_addr.values().any(|&(_, b)| b != cache_bytes) {
-        return Err("its K/V caches differ in size".into());
-    }
-    // [kv8] one head's row of one position in the caches' own dtype, and its V block
-    let kv_dt = super::kv8::trunk_dtype(&eng.spec);
-    RowLayout::with_block(
-        caches,
-        cache_bytes,
-        eng.max_chunks,
-        KV_CHUNK,
-        eng.spec.n_kv_heads,
-        crate::core::kv_cache::row_bytes(1, eng.spec.head_dim, kv_dt),
-        eng.prefill_tile,
-        crate::verified::kv_vperm_rows(kv_dt),
-    )
-}
-
-/// Per-buffer-kind row layouts of `kv_addr` for asymmetric KV caches (`k8v4` has separate K,
-/// packed V code, and V scale row sizes; BF16 and FP8 return a single layout).
-pub(super) fn rows_layouts(
-    eng: &Qwen3Engine,
-    kv_addr: &BTreeMap<String, (u64, u64)>,
-) -> Result<Vec<RowLayout>, String> {
-    let kv_dt = super::kv8::trunk_dtype(&eng.spec);
-    if !crate::verified::kv_is_k8v4(kv_dt) {
-        return Ok(vec![rows_layout(eng, kv_addr)?]);
-    }
-    crate::core::kv_cache::check_k8v4_pack(eng.spec.head_dim, KV_CHUNK)?;
-    let block = crate::verified::kv_vperm_rows(kv_dt);
-    let specs: [(&str, u64); 3] = [
-        (
-            "_kcache",
-            crate::core::kv_cache::k_row_bytes(1, eng.spec.head_dim, kv_dt),
-        ),
-        (
-            "_vcache",
-            crate::core::kv_cache::v_code_row_bytes(1, eng.spec.head_dim, kv_dt),
-        ),
-        (
-            "_vscale",
-            crate::core::kv_cache::v_scale_row_bytes(1, eng.spec.head_dim, kv_dt),
-        ),
-    ];
-    let mut out = Vec::with_capacity(3);
-    for (suffix, row_b) in specs {
-        let mut caches = Vec::new();
-        let mut cache_bytes = 0u64;
-        for (name, &(addr, bytes)) in kv_addr {
-            if name.ends_with(suffix) {
-                if caches.is_empty() {
-                    cache_bytes = bytes;
-                } else if bytes != cache_bytes {
-                    return Err(format!("its {suffix} caches differ in size"));
-                }
-                caches.push(addr);
-            }
-        }
-        if caches.is_empty() {
-            return Err(format!("missing {suffix} caches for k8v4 layout"));
-        }
-        out.push(RowLayout::with_block(
-            caches,
-            cache_bytes,
-            eng.max_chunks,
-            KV_CHUNK,
-            eng.spec.n_kv_heads,
-            row_b,
-            eng.prefill_tile,
-            block,
-        )?);
-    }
-    Ok(out)
-}
-
-/// The device ranges of one kept-position slot: the recurrent and conv state of every Gated
-/// DeltaNet layer, in layer order (`gdn_state` gives their sizes).
-pub(super) fn slot_ranges(
-    slot: &super::prefix_slots::SlotAddrs,
-    gdn_state: &BTreeMap<usize, GdnLayerState>,
-) -> Vec<(u64, u64)> {
-    slot.iter()
-        .flat_map(|(l, &(s, cs))| {
-            let st = &gdn_state[l];
-            [(s, st.s_bytes), (cs, st.cs_bytes)]
-        })
-        .collect()
-}
-
-/// What the host tier copies of the active lane: the trunk K/V caches' rows, the kept positions'
-/// states and the drafter's context rings.
-fn layout_of_active(eng: &Qwen3Engine) -> Result<LaneLayout, String> {
-    let names: Vec<String> = eng.kv_addr.keys().cloned().collect();
-    let rows = rows_layout(eng, &eng.kv_addr)?.into();
-    let slots = eng
-        .prefix_slots
-        .iter()
-        .map(|m| slot_ranges(m, &eng.gdn_state))
-        .collect();
-    let ring = match eng.specdec.as_ref() {
-        Some(sd) if sd.context_rows() > 0 => sd.cache_regions(),
-        _ => Vec::new(),
-    };
-    Ok(LaneLayout { names, rows, slots, ring })
-}
-
-/// The end of the engine's request on the active lane: what it wrote no longer equals anything
-/// saved; what it left is to be saved (after the response: `idle_work`). Returns the tier's report
-/// of the request.
-pub(super) fn end_request(
-    eng: &mut Qwen3Engine,
-    res: &Result<Qwen3GenReport, String>,
-    reused: u64,
-    written_end: u64,
-) -> Option<TierReport> {
-    let tier = eng.host.as_mut()?;
-    let (prefilled, secs) = res.as_ref().map_or((0, 0.0), |r| {
-        (
-            (r.prompt_tokens as u64).saturating_sub(reused),
-            // the restore is inside the prefill clock, not part of the prefill itself
-            (r.ttft_ms - tier.last().restore_ms - tier.last().save_ms).max(0.0) / 1e3,
-        )
-    });
-    let cancelled = res.as_ref().is_ok_and(|r| r.stopped_by_cancel);
-    if eng.prefix.reads_ahead() {
-        tier.end_ahead(res.is_ok(), reused, written_end);
-        return Some(tier.last());
-    }
-    tier.end_request(
-        res.is_ok(),
-        reused,
-        written_end,
-        if cancelled { 0 } else { prefilled },
-        secs,
-    );
-    Some(tier.last())
-}
-
-/// [`HostTier::begin_request`] for the engine's request.
-pub(super) fn begin_request(
-    eng: &mut Qwen3Engine,
-    prompt: &[i32],
-    wanted: bool,
-    rows_zeroed: bool,
-) -> Result<Option<(u64, u64)>, String> {
-    let Qwen3Engine {
-        host,
-        xfer,
-        prefix,
-        prefix_images,
-        dev,
-        ..
-    } = eng;
-    let (Some(tier), Some(ring)) = (host.as_mut(), xfer.as_mut()) else {
-        return Ok(None);
-    };
-    tier.begin_request(
-        prefix,
-        &mut RingCopier { ring, dev },
-        prompt,
-        prefix_images,
-        wanted,
-        rows_zeroed,
-    )
-}
-
-/// The save between requests (`stop`: a request waits) and before the card is released.
-pub(super) fn save(
-    eng: &mut Qwen3Engine,
-    stop: &mut dyn FnMut() -> bool,
-) -> Result<SaveReport, String> {
-    let Qwen3Engine {
-        host,
-        xfer,
-        prefix,
-        dev,
-        ..
-    } = eng;
-    let (Some(tier), Some(ring)) = (host.as_mut(), xfer.as_mut()) else {
-        return Ok(SaveReport {
-            complete: true,
-            ..SaveReport::default()
-        });
-    };
-    tier.save(prefix, &mut RingCopier { ring, dev }, stop)
 }
 
 #[cfg(test)]
@@ -4614,123 +4116,6 @@ mod tests {
         assert_eq!((r3.dev.down, r3.dev.up), (0, 0));
         // what a server plans for these copies beside its store
         assert_eq!(first_copies_bytes(), 128 * MIB);
-    }
-
-    #[test]
-    fn the_identity_follows_the_fp8_table_a_load_reads_wherever_it_is_found() {
-        use crate::engine::fp8_pack::{
-            act_path_with, act_table_id, default_fp8_dir, ACT_TABLE_FILE,
-        };
-        let root = std::env::temp_dir().join(format!("gaudium-fp8-id-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let model = root.join("models").join("M");
-        let default_place = default_fp8_dir(&model).join(ACT_TABLE_FILE);
-        let by_env = root.join("from-env").join("scales.txt");
-        let by_setting = root.join("from-setting").join("scales.txt");
-        let write = |path: &std::path::Path, k: i32| {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(
-                path,
-                format!("L0_h {k} 12.5 1.25\nL0_core 2 7 0.5\nL0_h2 3 12 1\nL0_m 1 3 0.25\n"),
-            )
-            .unwrap();
-        };
-        for p in [&default_place, &by_env, &by_setting] {
-            write(p, 3);
-        }
-        // the identity of the engine a load gives, from the table that load reads: resolved as
-        // the load resolves it, parsed as the load parses it
-        let id = |cfg: &Qwen3Config, env: &dyn Fn(&str) -> Option<PathBuf>| {
-            let path = act_path_with(cfg, env);
-            let act = crate::fp8::load_act_scales(&path).unwrap();
-            (
-                path,
-                identity_of(
-                    &format!("the engine|fp8=table={}", act_table_id(&act)),
-                    "the layout",
-                ),
-            )
-        };
-        let no_env = |_: &str| -> Option<PathBuf> { None };
-        let env = {
-            let by_env = by_env.clone();
-            move |name: &str| (name == "GAUDIUM_FP8_ACT").then(|| by_env.clone())
-        };
-        let plain = Qwen3Config::new(model.clone(), root.join("kernels"));
-        let mut set = plain.clone();
-        set.fp8_act = Some(by_setting.clone());
-        // (configuration, environment, the file that load reads, the two it does not)
-        type Env<'a> = &'a dyn Fn(&str) -> Option<PathBuf>;
-        type Case<'a> = (&'a Qwen3Config, Env<'a>, &'a PathBuf, [&'a PathBuf; 2]);
-        let cases: [Case; 3] = [
-            (&set, &env, &by_setting, [&by_env, &default_place]),
-            (&plain, &env, &by_env, [&by_setting, &default_place]),
-            (&plain, &no_env, &default_place, [&by_setting, &by_env]),
-        ];
-        for (cfg, env, read, others) in cases {
-            for p in [&default_place, &by_env, &by_setting] {
-                write(p, 3);
-            }
-            let (path, before) = id(cfg, env);
-            assert_eq!(&path, read);
-            // a table that the load does not read changes nothing
-            for other in others {
-                write(other, 5);
-            }
-            assert_eq!(id(cfg, env).1, before, "{}", read.display());
-            // the one it reads, with another scale: another engine
-            write(read, 4);
-            assert_ne!(id(cfg, env).1, before, "{}", read.display());
-            // the same scales again: the same engine, whenever the file was written
-            write(read, 3);
-            assert_eq!(id(cfg, env).1, before, "{}", read.display());
-        }
-        // the same scales give one identity wherever the table lies; a BF16 load names none
-        for p in [&default_place, &by_env, &by_setting] {
-            write(p, 3);
-        }
-        assert_eq!(id(&set, &env).1, id(&plain, &no_env).1);
-        assert_eq!(act_table_id(&std::collections::BTreeMap::new()), "none");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn the_identity_follows_the_drafter_s_fp8_files() {
-        use crate::engine::step_opts::StepOpts;
-        let root = std::env::temp_dir().join(format!("gaudium-drafter-id-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let draft = root.join("Drafter-b16");
-        let fp8_dir = spec::dspine::default_fp8_dir(&draft);
-        std::fs::create_dir_all(&draft).unwrap();
-        std::fs::create_dir_all(&fp8_dir).unwrap();
-        let table = fp8_dir.join(spec::dspine::ACT_TABLE_FILE);
-        let opts = StepOpts::default();
-        // no table: named as absent
-        let none = drafter_fp8_text(&draft, &opts);
-        assert!(none.starts_with("table=absent|"), "{none}");
-        std::fs::write(&table, "ds_L0_x 3 12 1\n").unwrap();
-        let first = drafter_fp8_text(&draft, &opts);
-        assert_ne!(first, none);
-        // another scale in the table, or another cached matrix beside it: another text
-        std::fs::write(&table, "ds_L0_x 4 12 1\n").unwrap();
-        let second = drafter_fp8_text(&draft, &opts);
-        assert_ne!(second, first);
-        std::fs::write(fp8_dir.join("W-0123.w8"), [1u8, 2, 3]).unwrap();
-        let third = drafter_fp8_text(&draft, &opts);
-        assert_ne!(third, second);
-        // a table the run options name is the one that counts
-        let elsewhere = root.join("elsewhere").join("ds.txt");
-        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
-        std::fs::write(&elsewhere, "ds_L0_x 3 12 1\n").unwrap();
-        let named = StepOpts {
-            draft_fp8_act: Some(elsewhere.clone()),
-            ..StepOpts::default()
-        };
-        let by_option = drafter_fp8_text(&draft, &named);
-        assert_ne!(by_option, third);
-        std::fs::write(&table, "ds_L0_x 9 12 1\n").unwrap();
-        assert_eq!(drafter_fp8_text(&draft, &named), by_option);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -291,27 +291,6 @@ enum Layout<'a> {
     Blocks { srcs: Vec<Src<'a>> },
 }
 
-/// Use the very same block boundaries and scale tensor as the matrix packer. In particular,
-/// a partial final block does not shrink all preceding blocks.
-// TODO(rusty-bends-overhaul): every value in a KV bound uses the scale of its checkpoint block.
-pub(crate) fn fp8_value_bounds(
-    store: &SafetensorsStore,
-    name: &str,
-    input_norm: &[f32],
-    heads: u64,
-    width: u64,
-) -> Result<Vec<f32>, String> {
-    let rows = heads.checked_mul(width).ok_or("V projection row count overflow")?;
-    let src = Src::of(store, name, None, rows, input_norm.len() as u64)?;
-    let scales = src.scale.ok_or_else(|| format!("expected FP8 scales for '{name}'"))?;
-    let [br, bc] = scales.of;
-    let count = scales.data.len() / if scales.f32 { 4 } else { 2 };
-    let values: Vec<_> = (0..count).map(|i| scales.at(i)).collect();
-    crate::engine::qwen3::kv8::analytical_v_bounds_block_fp8(
-        input_norm, src.data, &values, heads, width, br, bc,
-    )
-}
-
 struct MatPlan<'a> {
     n: usize,
     k: usize,
@@ -491,9 +470,6 @@ pub struct ExtPacker<'a> {
     maps: RefCell<Vec<crate::safetensors::MappedShard>>,
     /// The cache directory holds a matrix of other weights: this load adds nothing to it.
     foreign_cache: Cell<bool>,
-    /// The cache files this load took a matrix from, or wrote one into: name, size and
-    /// modification time of each, as they were when the load used them.
-    cache_used: RefCell<std::collections::BTreeSet<String>>,
 }
 
 /// The four GEMM input sites of a decoder layer.
@@ -736,7 +712,6 @@ impl<'a> ExtPacker<'a> {
             stats: RefCell::new(PackStats::default()),
             maps: RefCell::new(Vec::new()),
             foreign_cache: Cell::new(false),
-            cache_used: RefCell::new(std::collections::BTreeSet::new()),
         }
     }
 
@@ -750,59 +725,6 @@ impl<'a> ExtPacker<'a> {
 
     pub fn stats(&self) -> PackStats {
         *self.stats.borrow()
-    }
-
-    /// Notes the two cache files of matrix `name` as this load used them.
-    fn note_cache_files(&self, dir: &Path, name: &str) {
-        for ext in ["w8", "scale"] {
-            let file = format!("{name}.{ext}");
-            let md = std::fs::metadata(dir.join(&file)).ok();
-            let mtime = md
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_nanos());
-            self.cache_used.borrow_mut().insert(format!(
-                "{file}:{}:{mtime}",
-                md.as_ref().map_or(0, |m| m.len())
-            ));
-        }
-    }
-
-    /// What this load's FP8 matrices came from, for the identity of the engine it loads: the
-    /// number of cache files it used and a digest of their names, sizes and modification
-    /// times (`none` for a load without a cache directory, whose matrices are quantised from
-    /// the checkpoint every time). A cached matrix is uploaded as it is found, so another file
-    /// under the same name is another engine.
-    pub fn cache_files_id(&self) -> String {
-        let used = self.cache_used.borrow();
-        if used.is_empty() {
-            return "none".into();
-        }
-        let text: Vec<&str> = used.iter().map(String::as_str).collect();
-        let d = crate::cache_ram::digest128(text.join(",").as_bytes());
-        format!("{}:{:016x}{:016x}", used.len(), d[0], d[1])
-    }
-
-    /// One line on what this load packed (verbose loads).
-    pub fn log_summary(&self, verbose: bool) {
-        let st = self.stats();
-        if !verbose || (st.fp8_matrices == 0 && st.dequantised_matrices == 0) {
-            return;
-        }
-        eprintln!(
-            "[gaudium] weight packer: {} FP8 matrices ({:.2} G codes, {} from the cache{}), {} block-FP8 matrices dequantised to BF16; {:.1} s of host packing on {} threads",
-            st.fp8_matrices,
-            st.fp8_codes as f64 / 1e9,
-            st.fp8_from_cache,
-            match &self.cache_dir {
-                Some(d) => format!(" {}", d.display()),
-                None => String::new(),
-            },
-            st.dequantised_matrices,
-            st.pack_seconds,
-            self.threads
-        );
     }
 
     fn src(&self, full: &str, rows: u64, cols: u64) -> Result<Src<'a>, String> {
@@ -1217,7 +1139,6 @@ impl<'a> ExtPacker<'a> {
                     st.fp8_codes += (plan.n * plan.k) as u64;
                     let (ptr, len) = (map.as_bytes().as_ptr(), map.as_bytes().len());
                     self.maps.borrow_mut().push(map);
-                    self.note_cache_files(dir, name);
                     // SAFETY: the mapping's address does not move with the `Vec`, `maps` is
                     // append-only, and it is unmapped only when `self` is dropped, which the
                     // `&'a self` borrow puts after every use of the returned slice.
@@ -1233,7 +1154,6 @@ impl<'a> ExtPacker<'a> {
             cache_store_fp8(dir, name, &w8, &scale)
                 .map_err(|e| format!("write FP8 cache entry {name} in {}: {e}", dir.display()))?;
             // the files a later load will find: this load and that one are the same engine
-            self.note_cache_files(dir, name);
         }
         let mut st = self.stats.borrow_mut();
         st.fp8_matrices += 1;
@@ -1627,112 +1547,6 @@ pub fn cache_dir_of(cfg: &Qwen3Config) -> Option<PathBuf> {
     cfg.fp8_cache
         .clone()
         .or_else(|| env_path("GAUDIUM_FP8_CACHE"))
-}
-
-/// The activation-scale table a load parsed, for the identity of the engine it loads: the
-/// number of sites and a digest of every site's entry (`none` for the empty table of a BF16
-/// load). It is taken from the table in memory, the one the graphs are built with, so it is
-/// the same wherever the file was found (the setting, `GAUDIUM_FP8_ACT`, the default place),
-/// and another one as soon as a scale differs.
-pub fn act_table_id(act: &BTreeMap<String, ActScale>) -> String {
-    if act.is_empty() {
-        return "none".into();
-    }
-    let mut text = String::new();
-    for (site, a) in act {
-        text.push_str(&format!(
-            "{site} {} {:08x} {:08x}\n",
-            a.k,
-            a.amax.to_bits(),
-            a.rms.to_bits()
-        ));
-    }
-    let d = crate::cache_ram::digest128(text.as_bytes());
-    format!("{}:{:016x}{:016x}", act.len(), d[0], d[1])
-}
-
-/// Resolves the run precision of a load into `spec.fp8_weights` and returns the calibration
-/// table of an FP8 load (empty for BF16 graphs). Runs before the device is opened, so a missing
-/// or foreign table costs no card time.
-pub(crate) fn resolve_precision(
-    cfg: &Qwen3Config,
-    spec: &mut ModelSpec,
-) -> Result<BTreeMap<String, ActScale>, String> {
-    // TODO(rusty-bends-overhaul): lift hybrid-moe-fp8 family admission into a verified precision policy
-    let fp8 = cfg
-        .precision
-        .dense_fp8(spec.fp8_quantized && !cfg.fp8_calibrate)
-        .ok_or_else(|| match cfg.precision {
-            crate::engine::fp8_graph::WeightPrecision::Lbf16 => format!(
-                "--precision lbf16 is currently only wired for Direct Muse Glimmer (not {:?}); use auto, bf16, or fp8",
-                spec.family
-            ),
-            _ => format!(
-                "--precision hybrid-moe-fp8 is currently only wired for Qwen4-MoE (not {:?}); use auto, bf16, or fp8",
-                spec.family
-            ),
-        })?;
-    if fp8 && cfg.fp8_calibrate {
-        return Err(
-            "an FP8 calibration pass measures the BF16 graphs: run it with precision bf16 or auto"
-                .into(),
-        );
-    }
-    spec.fp8_weights = fp8;
-    // the readout matrix's precision follows from the trunk's (a refusal costs no card time)
-    crate::engine::lm_head::resolve(cfg.lm_head, spec, cfg.verbose)?;
-    if cfg.moe_routed && !spec.is_moe() {
-        return Err("the routed MoE form needs a mixture-of-experts model".into());
-    }
-    // a calibration pass always measures the dense-masked graphs: its table serves both forms;
-    // mixed-precision AutoRound MoE checkpoints always run routed so experts stay sub-4-bit in HBM
-    spec.moe_routed =
-        (cfg.moe_routed || (spec.is_moe() && spec.autoround.is_some())) && !cfg.fp8_calibrate;
-    if cfg.verbose && spec.is_moe() {
-        eprintln!(
-            "[gaudium] MoE form: {}",
-            if spec.autoround.is_some() && spec.moe_routed {
-                "routed (mixed-precision AutoRound sub-4-bit experts expanded on-card; shared expert dense)"
-            } else if spec.moe_routed {
-                "routed (stacked BF16 experts through the vendor expert-select node; shared expert dense)"
-            } else {
-                "dense-masked (one wide MLP per layer: every expert block computed, router mask applied)"
-            }
-        );
-    }
-    if !fp8 {
-        if cfg.verbose {
-            eprintln!(
-                "[gaudium] precision: BF16 weights{}{}",
-                if spec.fp8_quantized {
-                    " (block-FP8 checkpoint dequantised at load)"
-                } else {
-                    ""
-                },
-                if cfg.fp8_calibrate {
-                    ", FP8 CALIBRATION pass"
-                } else {
-                    ""
-                }
-            );
-        }
-        return Ok(BTreeMap::new());
-    }
-    let path = act_path_of(cfg);
-    let act = without_kept(&path, q3_scales(&path, &cfg.model_dir, spec)?)?;
-    if cfg.verbose {
-        eprintln!(
-            "[gaudium] precision: FP8 weights per output channel{}, {} activation sites from {}",
-            if spec.fp8_quantized {
-                " (block-FP8 checkpoint requantised)"
-            } else {
-                " (BF16 checkpoint quantised)"
-            },
-            act.len(),
-            path.display()
-        );
-    }
-    Ok(act)
 }
 
 /// Default directory of a model's FP8 load files: `<model_dir>-gaudium-pc` next to the model.
@@ -2244,27 +2058,8 @@ mod tests {
         assert_eq!(w8b.as_ref(), w8.as_ref());
         assert_eq!(sc2.as_ref(), sc.as_ref());
         assert_eq!(p8b.stats().fp8_from_cache, 2);
-        // The load that wrote the cache and the load that read it used the same files: one
-        // identity. A packer without a cache has none to name.
-        let id = p8.cache_files_id();
-        assert!(id.starts_with("2:"), "{id}");
-        assert_eq!(p8b.cache_files_id(), id);
-        let plain = ExtPacker::new(&store, &spec8, BTreeMap::new(), None);
-        assert_eq!(plain.cache_files_id(), "none");
-        // A cached matrix is uploaded as it is found. One that was replaced (same name, same
-        // size, other codes) gives the load that uses it another identity.
         drop((w8b, sc2));
         drop(p8b);
-        let codes = cache.join("L0_W_down.w8");
-        let mut other = fs::read(&codes).unwrap();
-        other[0] ^= 0x55;
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        fs::write(&codes, &other).unwrap();
-        let p8c = ExtPacker::new(&store, &spec8, act.clone(), Some(cache.clone()));
-        let w8c = p8c.pack("L0_W_down", true).unwrap().unwrap();
-        assert_eq!(w8c.as_ref(), &other[..]);
-        assert_ne!(p8c.cache_files_id(), id);
-        drop(w8c);
         // Pre-folded effective scale `L0_W_gate_eff`: `sa(L0_h2) * sb[n]` in 128-lane `lane256`
         // order, computed in RAM with zero on-disk cache format change.
         let p8_eff = ExtPacker::new(&store, &spec8, act.clone(), Some(cache.clone()));
@@ -2456,7 +2251,7 @@ mod tests {
             let (a, b) = (fresh.pack(name, true).unwrap().unwrap(), shared.pack(name, true).unwrap().unwrap());
             assert!(a == b && a != p2.pack(name, true).unwrap().unwrap(), "{name}");
         }
-        assert_eq!((shared.stats().fp8_from_cache, shared.cache_files_id().as_str()), (0, "none"));
+        assert_eq!(shared.stats().fp8_from_cache, 0);
         assert!(files() == before);
         // A layer the table keeps in BF16 gets its experts dequantised, one after the other.
         let kept = ModelSpec { bf16_sites: BTreeSet::from(["L0_me".to_string()]), ..own.clone() };
@@ -2653,33 +2448,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn resolve_precision_refuses_the_formats_of_qwen4_on_all_unwired_families() {
-        use crate::model_spec::ModelFamily;
-        let mut cfg = Qwen3Config::new(PathBuf::new(), PathBuf::new());
-        for (precision, word) in [
-            (crate::engine::fp8_graph::WeightPrecision::HybridMoeFp8, "hybrid-moe-fp8"),
-        ] {
-            cfg.precision = precision;
-            for family in [
-                ModelFamily::Qwen3,
-                ModelFamily::Qwen3Moe,
-                ModelFamily::Qwen35Dense,
-                ModelFamily::Qwen35Moe,
-                ModelFamily::Gemma4,
-                ModelFamily::Gemma4Assistant,
-            ] {
-                let mut spec = tiny_moe_spec();
-                spec.family = family;
-                let err = resolve_precision(&cfg, &mut spec).unwrap_err();
-                assert!(
-                    err.contains(word) && err.contains(&format!("{family:?}")),
-                    "{family:?}: {err}"
-                );
-            }
-        }
-    }
-
     /// The forms publishers write an FP8 matrix in: its scales by either name, one a block or one a row.
     #[test]
     fn every_form_of_a_published_fp8_matrix_reads_as_its_values() {
@@ -2713,12 +2481,6 @@ mod tests {
         for (name, of) in [("block", [128, 128]), ("inv", [128, 128]), ("row", [1, cols])] {
             let full = format!("{name}.weight");
             check_matrices(&store, [(full.clone(), size)]).unwrap();
-            let norm = vec![1.0; cols];
-            let expected = crate::engine::qwen3::kv8::analytical_v_bounds_block_fp8(
-                &norm, &codes, &scale[..rows.div_ceil(of[0]) * cols.div_ceil(of[1])],
-                2, 100, of[0], of[1],
-            ).unwrap();
-            assert_eq!(fp8_value_bounds(&store, &full, &norm, 2, 100).unwrap(), expected);
             let made = matrix_bf16(&store, &full, size).unwrap();
             assert!(matches!(made, Cow::Owned(_)));
             for (i, &v) in made.as_chunks::<2>().0.iter().enumerate() {

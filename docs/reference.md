@@ -1574,9 +1574,9 @@ Live status environment variables:
                         It names the card as well where GAUDIUM_CARD_CONTROL does not
 
 Engine environment variables:
-  GAUDIUM_SPEC_DEFER    1: collect each dense Qwen speculative step before submitting the next
-  GAUDIUM_REQUEST_RESET Device state zeroed before each request: auto (default), dirty
-                        or full (see --request-reset under Generate options)
+  GAUDIUM_SPEC_DEFER, GAUDIUM_REQUEST_RESET  Retired: a start that has one says so and
+                        goes on. A Direct engine orders its steps and clears the state
+                        of a request by itself
   GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:
                         weight bytes that are not in the page cache are read directly)
   GAUDIUM_LOAD_THREADS  Direct load thread count when --load-threads is absent
@@ -1760,18 +1760,10 @@ fingerprints it touches):
                         restored); GAUDIUM_GC_ONLY limits them to recipes whose name
                         starts with one of its `|`-separated prefixes; GAUDIUM_GC_TRACE
                         prints each setting's previous value
-  GAUDIUM_HALFPROBE_GC  Sets of such settings (sets separated by `;`) that --prefill
-                        halfprobe=N times on the tile layers, each against the default
-  GAUDIUM_HALFPROBE_SEQS_LIN / GAUDIUM_HALFPROBE_SEQS_ATTN
-                        `name=order[;name=order..]`: node orders of the two-body
-                        (DeltaNet / attention first half + second half) recipes for
-                        halfprobe to time. An order is `B:node` runs (body F or G up to
-                        and including the node, `*` = the rest) and `B=node` single
-                        nodes, `,`-separated; a leading `~` orders only the named nodes
-  GAUDIUM_HALFPROBE_NCH KV chunks the probe's attention recipes read (default 1; the
-                        prompt must have filled them)
-  GAUDIUM_HALFPROBE_CHUNK  1 = halfprobe also times the DeltaNet chunk GEMMs alone with
-                        f32 and with BF16 operands
+  GAUDIUM_HALFPROBE_CHUNK, GAUDIUM_HALFPROBE_GC, GAUDIUM_HALFPROBE_NCH,
+  GAUDIUM_HALFPROBE_SEQS_ATTN, GAUDIUM_HALFPROBE_SEQS_LIN  Retired: a start that has
+                        one says so and goes on. tools/rapid times the parts of a
+                        Direct prompt tile
 Qwen prefill environment variables:
   GAUDIUM_PREFILL       Prefill levers `k=v,..` when --prefill is not given (see --prefill
                         under Generate options). Changes the compiled tile recipes; with
@@ -2622,9 +2614,7 @@ Generate options:
                         Repeatable. Recipes compile fresh (recipe cache off); a profiled
                         run is not a timing result. Inkling 2 traces its single-lane
                         prefill launches only (pA-B; one launch per application)
-  --prefill-warm <N>    Load the prefill recipes of prompt-tail lengths 1..N with the
-                        engine (compiling them on a recipe-cache miss) instead of inside
-                        the first request of each prompt length (default: 0 = first use)
+  --prefill-warm <N>    Retired. A Direct engine compiles no prefill recipes
   --no-eos              Do not stop early on EOS token
   --image <file>        Image input: JPEG, PNG, GIF (first frame), WebP, BMP or binary
                         PPM, decoded as the server decodes a request's image;
@@ -2992,10 +2982,8 @@ Generate options:
                         into HBM slots when a step routes to them; auto (default) =
                         the first of hot, packed-slots and slots that the cap and
                         the checkpoint allow
-  --request-reset <m>   Device state zeroed before each request: auto (default: the
-                        DeltaNet start state; KV rows past the cursor are masked),
-                        dirty (also the KV rows earlier requests wrote) or full
-                        (or GAUDIUM_REQUEST_RESET; same output in every mode)
+  --request-reset <m>   Retired. A Direct engine clears the state a request starts from
+                        by itself
   --prefix-cache <N>    Prefix reuse between the requests of one run (default: 0 = off,
                         every request prefills its whole prompt): keep the recurrent
                         state at N positions of the previous prompt (see --prefix-cache

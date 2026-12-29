@@ -239,7 +239,8 @@ fn mean_row(raw: &[u8], dim: usize, threads: usize) -> Result<Vec<f32>, String> 
 /// Sorts the rows of a BF16 matrix into `groups` groups of similar direction (away from the mean row). The same matrix gives
 /// the same groups on every host.
 // TODO(rusty-bends-overhaul): every row gets one group below `groups`; the result depends on `raw` and `groups` alone.
-pub fn group_rows(raw: &[u8], dim: usize, mean: &[f32], groups: usize) -> Result<Vec<u32>, String> {
+#[cfg(test)]
+fn group_rows(raw: &[u8], dim: usize, mean: &[f32], groups: usize) -> Result<Vec<u32>, String> {
     group_rows_with_threads(raw, dim, mean, groups, host_vision_threads().min(16))
 }
 
