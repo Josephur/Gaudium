@@ -56,11 +56,8 @@ pub(super) fn print_tail() {
          \x20                       every request (0 = the first) where --circuit-breaker reads it\n\
          \x20                       (the host-read logits row; with --circuit-breaker-nic the row\n\
          \x20                       the NIC core scans, which nothing reads after its step)\n\
-         \x20 GAUDIUM_PREFILL_LOGITS_DUMP  A grading tool (Gemma 4): <dir> writes every request's\n\
-         \x20                       logits row for the token after the prompt (BF16, one value per\n\
-         \x20                       vocabulary entry) to <dir>/logits-<n>.bf16, n counting the\n\
-         \x20                       process's requests from 0 (tools/steer/dimmer.py card reads\n\
-         \x20                       them for the divergence a steering dose causes)\n\
+         \x20 GAUDIUM_PREFILL_LOGITS_DUMP  Retired: a start that has it says so and goes on. Use\n\
+         \x20                       --tap-capture <dir> --tap-capture-tensors prompt_logits\n\
          \x20 GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a\n\
          \x20                       request (default: a summary)\n\
          \x20 GAUDIUM_CARD_LAUNCH   The command that starts a program with one card in its sight, for\n\
@@ -81,11 +78,10 @@ pub(super) fn print_tail() {
          \x20                       request, and GAUDI_CARD_STAGE_RANK (0 writes the reply) and\n\
          \x20                       GAUDI_CARD_WORLD_SIZE. Without pictures, kept prompts,\n\
          \x20                       readouts and steering (default: one card)\n\
-         \x20 GAUDIUM_STEER_ROWS_DUMP  A calibration tool (Gemma 4 with --steer): <dir> writes the\n\
-         \x20                       steered layer's rows of the last 16 tokens of every prompt\n\
-         \x20                       whose reading is taken (BF16, before the projection) to\n\
-         \x20                       <dir>/rows-<n>.bf16, n counting from 0 (tools/steer/dimmer.py\n\
-         \x20                       reading makes a prompt reading from them)\n\
+         \x20 GAUDIUM_STEER_PROMPT_DIR  Not a setting: a server with --tap-capture-tensors\n\
+         \x20                       steer_prompt gives its Direct workers the directory with it\n\
+         \x20 GAUDIUM_STEER_ROWS_DUMP  Retired: a start that has it says so and goes on. Use\n\
+         \x20                       --tap-capture <dir> --tap-capture-tensors steer_prompt\n\
          \x20 GAUDIUM_STEER_VERIFY  1 = Direct steering diagnostic: read back the unsteered and\n\
          \x20                       steered residual rows at the steering layer after each decode\n\
          \x20                       step and verify every BF16 element against host arithmetic\n\

@@ -735,6 +735,7 @@ fn apply_stock_config(cmd: &mut Command, path: Option<&Path>) -> Result<(), Stri
 /// receives grant overrides, and any configured `--load-threads` override is
 /// forwarded explicitly so the parent never mutates its own environment.
 pub(crate) fn configure(cmd: &mut Command, grant: Grant<'_>) -> Result<u8, String> {
+    crate::prompt_capture::hand_to(cmd);
     let Some((owner, dir)) = grant else {
         cmd.envs(crate::engine::direct_load::packing::child_env());
         return Ok(OPEN);

@@ -68,6 +68,7 @@ pub mod model_text;
 pub mod moe_cache;
 pub mod nic;
 pub mod observatory;
+pub mod prompt_capture;
 pub mod prompt_store;
 pub mod proto;
 pub mod sampler;

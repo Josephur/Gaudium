@@ -504,7 +504,15 @@ pub(super) fn print_operator_reference() {
          \x20                       L<l>_out (the output rows of layer l; on Qwen4-MoE L<l>_R_out,\n\
          \x20                       the layer's residual) and L<l>_qb (the query block of attention\n\
          \x20                       layer l); on Inkling 2, A<a>_out and A<a>_qb (application a of\n\
-         \x20                       the looped trunk)\n\
+         \x20                       the looped trunk). Direct serves them on NemoChonk only.\n\
+         \x20                       Two names are rows of a prompt, which every Direct family has\n\
+         \x20                       without a tap, on any number of lanes (only before --serve):\n\
+         \x20                       steer_prompt (needs --steer) writes <dir>/steer-<n>.json for\n\
+         \x20                       each prompt that steering mode auto reads: the trigger layer's\n\
+         \x20                       BF16 row before the projection, its reading and the threshold.\n\
+         \x20                       prompt_logits writes <dir>/logits-<n>.bf16 for each request\n\
+         \x20                       with logprobs: the BF16 logits row of its first token.\n\
+         \x20                       tools/steer/dimmer.py reads both\n\
          \x20 --circuit-breaker     Opt-in watchdog (default: off). Ends a request whose logits hold a\n\
          \x20                       NaN or an infinity, or whose reply has fallen into a repetition\n\
          \x20                       loop, with an error (\"circuit breaker: ...\"). Without nudges it\n\
