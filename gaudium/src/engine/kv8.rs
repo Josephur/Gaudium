@@ -583,6 +583,99 @@ mod tests {
         s
     }
 
+    const LEGACY_TABLE: &str = include_str!("../../tests/data/qwen/kv_scales.txt");
+
+    fn calibration_load(dir: &std::path::Path) -> (Qwen3Config, ModelSpec) {
+        let mut cfg = Qwen3Config::new(dir.join("synthetic"), PathBuf::new());
+        cfg.kv_dtype = KvDtype::KvFp8;
+        let mut s = spec_27b(KvDtype::KvBf16);
+        s.n_layers = 8;
+        s.layer_types.truncate(8); // full attention only at layers 3 and 7
+        (cfg, s)
+    }
+
+    #[test]
+    fn checkpoint_fixtures_reload_the_explicit_table_and_pack_all_32_words() {
+        use crate::engine::test_dir::{write_st, TestDir};
+
+        let dir = TestDir::new("kv_calibration");
+        let (mut cfg, mut s) = calibration_load(&dir);
+        let file = dir.join("chosen.txt");
+        let mut measured = KvCalibration::default();
+        measured.observe(7, &[2.; 4], &[0.5; 4]);
+        measured.observe(3, &[16., 1., 3., 2.], &[1., 8., 2., 1.]);
+        measured.observe(3, &[2., 12., 1., 4.], &[0., 1., 4., 2.]);
+        measured.notes.push("model synthetic, 2 prompts, 9 rows, weights Bf16".into());
+        measured.note_texts("token ids");
+        measured.store(&file).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), LEGACY_TABLE);
+
+        // An unmarked legacy default has different maxima. Explicit selection
+        // must override it, and "auto" must bypass both files.
+        let default = default_table_path(&cfg.model_dir);
+        std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+        std::fs::write(&default, "layer 3 k 1 1 1 1 v 1 1 1 1\nlayer 7 k 1 1 1 1 v 1 1 1 1\n").unwrap();
+        let fallback = resolve(&cfg, &mut s).unwrap().unwrap();
+        assert!(matches!(&fallback, Kv8Tables::Calibrated { path, .. } if path == &default));
+        cfg.kv_scales = Some("auto".into());
+        assert!(matches!(resolve(&cfg, &mut s), Ok(Some(Kv8Tables::Analytical))));
+        cfg.kv_scales = Some(file.clone());
+        let source = resolve(&cfg, &mut s).unwrap().unwrap();
+        assert_eq!(s.kv_dtype, KvDtype::KvFp8);
+        let Kv8Tables::Calibrated { cal, path } = &source else { panic!("{source:?}") };
+        assert_eq!(path, &file);
+        assert_eq!(cal.layers, measured.layers);
+        assert!(cal.notes.ends_with(&measured.notes));
+        assert_eq!(source.id(), measured.id());
+        assert_ne!(source.id(), fallback.id());
+
+        let norm = |role: &str, value: f32| {
+            let mut values = [0f32; 256];
+            values[173] = value;
+            let name = format!("model.language_model.layers.3.self_attn.{role}_norm.weight");
+            (name, "F32", vec![256], values.into_iter().flat_map(f32::to_le_bytes).collect())
+        };
+        write_st(&dir.join("model.safetensors"), &[norm("q", 1.), norm("k", -5.)]);
+        let store = SafetensorsStore::open(&*dir).unwrap();
+        let mut packer = WeightPacker::new(&store, &s);
+        packer.kv8 = Some(&source);
+        packer.rope_gain = 2.;
+        // Norms include +1. With gain 2 the Q bound is 4 and the K bound
+        // is 8 * sqrt(256). Only V uses the observed maximum (8 across heads).
+        let words: [f32; 32] = [
+            1., 1., 1., 1., 0.5, 0.5, 0.5, 0.5, 8., 8., 8., 8., 128., 128., 128., 128.,
+            0.125, 1024., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.,
+        ];
+        let expected: Vec<_> = words.into_iter().flat_map(f32::to_le_bytes).collect();
+        assert_eq!(&*packer.pack_weight("L3_kv8").unwrap(), expected);
+    }
+
+    #[test]
+    fn checkpoint_fixtures_bad_explicit_scales_never_use_a_valid_default() {
+        use crate::engine::test_dir::TestDir;
+
+        let dir = TestDir::new("kv_errors");
+        let (mut cfg, mut s) = calibration_load(&dir);
+        let default = default_table_path(&cfg.model_dir);
+        std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+        std::fs::write(default, LEGACY_TABLE).unwrap();
+        let file = dir.join("explicit.txt");
+        cfg.kv_scales = Some(file.clone());
+        for (text, why) in [
+            (None, "no K/V scale table"),
+            (Some("layer 3 k 1 2 3 4 v 1 2 3 4"), "no layer 7"),
+            (Some("layer 3 k 1 2 v 3 4"), "lists 2 kv heads"),
+            (Some("# calibration\nlayer 3 k 1 v NaN"), "line 2"),
+        ] {
+            if let Some(text) = text {
+                std::fs::write(&file, text).unwrap();
+            }
+            let err = resolve(&cfg, &mut s).unwrap_err();
+            assert!(err.contains("explicit.txt") && err.contains(why), "{err}");
+            assert_eq!(s.kv_dtype, KvDtype::KvBf16);
+        }
+    }
+
     fn tensor(gb: &GraphBuilder, name: &str) -> Option<(SynDataType, Vec<u64>, u64)> {
         gb.persistent_tensor_specs()
             .into_iter()
