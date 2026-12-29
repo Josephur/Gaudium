@@ -111,6 +111,16 @@ impl RebindError {
     }
 }
 
+impl std::fmt::Display for RebindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(e) | Self::Fatal(e) => std::fmt::Display::fmt(e, f),
+        }
+    }
+}
+
+impl std::error::Error for RebindError {}
+
 /// The greedy token of one row of scores: the first position of the largest score.
 // TODO(rusty-bends-overhaul): the result indexes the row, or is -1 for a row without a comparable score.
 pub(crate) fn greedy(scores: &[f32]) -> i32 {
@@ -177,10 +187,34 @@ struct Graph {
     order: Vec<usize>,
 }
 
+type Catalog = BTreeMap<String, (usize, String)>;
+
+/// Reconstructs the work described by the control's graph catalog.
+fn read_shape(shape: &str) -> CardResult<Vec<plan::Work>> {
+    shape
+        .split(';')
+        .map(|node| {
+            let mut parts = node.split(',');
+            let (kind, bytes) = parts.next().unwrap_or_default().split_at_checked(1)
+                .ok_or("missing recorded Rapid operation")?;
+            let matrix = match kind {
+                "M" => true,
+                "V" => false,
+                _ => return Err("invalid recorded Rapid operation".into()),
+            };
+            Ok(plan::Work {
+                matrix,
+                bytes: bytes.parse()?,
+                after: parts.map(str::parse).collect::<Result<_, _>>()?,
+            })
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct Evidence {
     hits: BTreeSet<String>,
-    catalog: BTreeMap<String, (usize, String)>,
+    catalog: Catalog,
     encoded: Vec<u8>,
     nodes: usize,
     moved: usize,
@@ -573,11 +607,22 @@ fn place(
     Ok(())
 }
 // TODO(rusty-bends-overhaul): only SDK planning errors that leave pages and device images untouched permit a capacity refusal.
-fn prepare_error(e: Box<dyn std::error::Error>) -> RebindError {
-    match e.downcast_ref::<PacketError>() {
-        Some(PacketError::CommandSpace | PacketError::CompactTableSpace) => RebindError::Refused(e),
-        _ => RebindError::Fatal(e),
+pub(super) fn prepare_error(e: Box<dyn std::error::Error>) -> RebindError {
+    let e = match e.downcast::<RebindError>() {
+        Ok(e) => return *e,
+        Err(e) => e,
+    };
+    let mut source = Some(e.as_ref());
+    while let Some(cause) = source {
+        if matches!(
+            cause.downcast_ref::<PacketError>(),
+            Some(PacketError::CommandSpace | PacketError::CompactTableSpace)
+        ) {
+            return RebindError::Refused(e);
+        }
+        source = cause.source();
     }
+    RebindError::Fatal(e)
 }
 // A candidate's program leaves the card: its image is still the one that ran.
 fn leave(s: &mut DagSession, dag: PreparedDag) -> CardResult<()> {
@@ -863,6 +908,7 @@ struct Round<'a> {
     seq: u64,
     reference: Option<Vec<u32>>,
     control: Option<String>,
+    graphs: Catalog,
     // The control's free command pages, by what it ran: [0] a timed round or the whole fill of a
     // replay, [1] its short walks (the windows or the first blocks). A load that makes its
     // programs as a request needs them holds more of them after the whole fill.
@@ -880,7 +926,7 @@ struct Round<'a> {
 /// fill cannot tell: it submits the programs of every depth, in another order.
 struct Twin {
     used: BTreeSet<usize>,
-    graphs: BTreeSet<String>,
+    graphs: Catalog,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -992,6 +1038,9 @@ impl Round<'_> {
         let control = part != Part::Candidate;
         c.live.set_phase("prefill", format!("Rapid replay {id}"));
         let orders = c.session.orders(n, t)?;
+        if !self.rebound(id, control, self.check_orders(&orders))? {
+            return Ok(("refused".into(), 0, None));
+        }
         let start = Instant::now();
         a.retire()?;
         ACTIVE.set(Some(Binding {
@@ -1031,7 +1080,7 @@ impl Round<'_> {
                 return Err(e);
             }
         };
-        let evidence = ACTIVE.with_borrow_mut(|a| a.as_mut().unwrap().evidence());
+        let mut evidence = ACTIVE.with_borrow_mut(|a| a.as_mut().unwrap().evidence());
         let binding = ACTIVE.take().unwrap();
         let sig = hash(&evidence.encoded);
         let mut status = "ok".to_string();
@@ -1067,7 +1116,7 @@ impl Round<'_> {
         let aimed = binding
             .orders
             .keys()
-            .filter(|graph| self.twin.as_ref().map_or(true, |t| t.graphs.contains(*graph)))
+            .filter(|graph| self.twin.as_ref().map_or(true, |t| t.graphs.contains_key(*graph)))
             .count();
         if control {
             if let Some(free) = a.control_pages() {
@@ -1082,7 +1131,7 @@ impl Round<'_> {
                 self.seen.insert(sig.clone(), id.clone());
                 self.twin = Some(Twin {
                     used: binding.used.clone(),
-                    graphs: evidence.catalog.keys().cloned().collect(),
+                    graphs: std::mem::take(&mut evidence.catalog),
                 });
             } else {
                 let known = if part == Part::Record {
@@ -1118,6 +1167,7 @@ impl Round<'_> {
                 group::record_bytes(&w, replay),
             )
             .map_err(|e| e.to_string())?;
+            self.graphs = evidence.catalog;
         }
         self.seq += 1;
         let (g, nodes, m) = (evidence.graphs, evidence.nodes, evidence.moved);
@@ -1153,6 +1203,19 @@ impl Round<'_> {
 // TODO(rusty-bends-overhaul): a candidate is compared only when it submitted the programs the control submitted.
 const OTHER_PROGRAMS: &str = "with this candidate the load ran other programs than with the control, so nothing of it is compared";
 impl Round<'_> {
+    // TODO(rusty-bends-overhaul): a captured order that violates a control graph's dependencies is refused before any candidate work.
+    fn check_orders(&self, orders: &plan::Orders) -> Result<(), RebindError> {
+        let graphs = self.twin.as_ref().map_or(&self.graphs, |twin| &twin.graphs);
+        for (key, order) in orders {
+            if let Some((_, shape)) = graphs.get(key) {
+                let work = read_shape(shape).map_err(RebindError::Fatal)?;
+                plan::mapping(order, &work)
+                    .map_err(|e| RebindError::Refused(format!("captured order for {key}: {e}").into()))?;
+            }
+        }
+        Ok(())
+    }
+
     // TODO(rusty-bends-overhaul): a failed rebind clears the active binding, and only a candidate refusal reaches another arm.
     fn rebound(
         &mut self,
@@ -1210,6 +1273,9 @@ impl Round<'_> {
         let phase = if decode { "decode" } else { "prefill" };
         c.live.set_phase(phase, format!("Rapid {id}"));
         let orders = c.session.orders(n, t)?;
+        if !self.rebound(id, control, self.check_orders(&orders))? {
+            return Ok(());
+        }
         let start = Instant::now();
         a.retire()?;
         ACTIVE.set(Some(Binding {
@@ -1328,6 +1394,7 @@ impl Round<'_> {
                     .collect();
                 fs::write(c.session.root.join(format!("graphs-{n:03}.tsv")), data)
                     .map_err(|e| e.to_string())?;
+                self.graphs = b.catalog;
             }
         }
         if status == "ok" {
@@ -1445,6 +1512,7 @@ impl<A: Resident> group::Rounds for Loaded<'_, A> {
             seq: self.seq,
             reference: None,
             control: None,
+            graphs: Default::default(),
             pages: [None; 2],
             seen: BTreeMap::new(),
             selected: BTreeSet::new(),
@@ -1723,6 +1791,23 @@ mod tests {
                 RebindError::Fatal(cause) if cause.to_string() == error
             ));
         }
+    }
+
+    #[test]
+    fn preparation_rollback_failure_keeps_both_causes_and_stops() {
+        let error = super::super::direct_prefix::each(
+            &mut (),
+            [false, true],
+            |_, full| {
+                if full { Err(PacketError::CommandSpace.into()) } else { Ok(()) }
+            },
+            |_, ()| Err("program release failed".into()),
+        ).unwrap_err();
+        assert!(matches!(
+            prepare_error(error),
+            RebindError::Fatal(cause) if cause.to_string().contains(&PacketError::CommandSpace.to_string())
+                && cause.to_string().contains("program release failed")
+        ));
     }
 
     #[test]
@@ -2076,11 +2161,12 @@ mod tests {
     #[test]
     fn rebind_failure_reports_and_drain() {
         // Capture the actual runner protocol lines from a host-only Resident.
-        const CASE: &str = "GAUDIUM_TEST_RAPID_REBIND_CASE";
+        const CASE: &str = "RUST_TEST_RAPID_REBIND_CASE";
         const CHECK: &str = "DAG command image changed after execution";
+        const SHAPE: &str = "M0;M0,0";
         if let Ok(case) = std::env::var(CASE) {
             struct Probe {
-                error: Option<RebindError>,
+                error: Option<(i32, RebindError)>,
                 binds: Vec<i32>,
                 resets: usize,
             }
@@ -2093,12 +2179,17 @@ mod tests {
                 fn rebind(&mut self, _: usize, _: usize) -> Result<(), RebindError> {
                     let mode = ACTIVE.with_borrow_mut(|a| {
                         let a = a.as_mut().unwrap();
-                        a.issued.push(graph("ready"));
+                        assert!(a.orders.is_empty(), "invalid order reached rebind");
+                        a.issued.push(Graph {
+                            key: hash(SHAPE.as_bytes()),
+                            shape: SHAPE.into(),
+                            order: vec![0, 1],
+                        });
                         a.weights.0[0]
                     });
                     self.binds.push(mode);
-                    if mode == 1 {
-                        return Err(self.error.take().unwrap());
+                    if self.error.as_ref().is_some_and(|(at, _)| mode == *at) {
+                        return Err(self.error.take().unwrap().1);
                     }
                     Ok(())
                 }
@@ -2127,36 +2218,66 @@ mod tests {
                     format!("{id}\tprefill\t0\t32\t32\t0\t0\t0\t{mode},0,0,0,0,0\t-\t-")
                 }
             };
-            let c = replay_config(&[&line("blocked", 1), &line("next", 2)]);
             let refused = outcome == "refused";
-            let error = if refused {
-                prepare_error(PacketError::CommandSpace.into())
+            let captured = outcome == "captured";
+            let control_refused = outcome == "control-refused";
+            let mut blocked = line("blocked", i32::from(!captured));
+            let order_file = format!("{}\t1,0\n", hash(SHAPE.as_bytes()));
+            let pin = hash(order_file.as_bytes());
+            if captured {
+                if replay {
+                    blocked = blocked.replace("-\t2:0", &format!("{pin}\t2:0"));
+                } else {
+                    blocked.push_str(&format!("\t{pin}"));
+                }
+            }
+            let c = replay_config(&[&blocked, &line("next", 2)]);
+            if captured {
+                fs::write(c.session.dir(1).join(format!("{pin}.order")), order_file).unwrap();
+            }
+            use super::super::direct_prefix::preparation_context;
+            let error = if refused || control_refused {
+                PacketError::CommandSpace.into()
             } else {
-                RebindError::Fatal(CHECK.into())
+                CHECK.into()
             };
             let mut probe = Probe {
-                error: Some(error),
+                error: Some((
+                    i32::from(!control_refused),
+                    prepare_error(preparation_context(error, |e| format!("prepare fixture: {e}"))),
+                )),
                 binds: vec![],
                 resets: 0,
             };
             let work = screen(&c, &mut probe);
             assert!(ACTIVE.with_borrow(Option::is_none));
             let samples = if replay { 1 } else { c.session.samples + 1 };
-            if refused {
-                assert_eq!(probe.binds, [0, 1, 0, 2, 0]);
+            if refused || captured {
+                let expected: &[i32] = if captured { &[0, 0, 2, 0] } else { &[0, 1, 0, 2, 0] };
+                assert_eq!(probe.binds, expected);
                 // A timed candidate equivalent to the control stops after its duplicate warmup.
                 assert_eq!(probe.resets, 3 * samples + 1);
                 assert_eq!(finish(work, Ok(())), Ok(()));
             } else {
-                assert_eq!(probe.binds, [0, 1]);
-                assert_eq!(probe.resets, samples);
+                if control_refused {
+                    assert_eq!(probe.binds, [0]);
+                    assert_eq!(probe.resets, 0);
+                } else {
+                    assert_eq!(probe.binds, [0, 1]);
+                    assert_eq!(probe.resets, samples);
+                }
                 let close = if outcome == "close-fails" {
                     Err("close failed".into())
                 } else {
                     Ok(())
                 };
                 let reason = finish(work, close).unwrap_err();
-                assert!(reason.starts_with(&format!("Rapid round 1 blocked rebind: {CHECK}")));
+                let diagnostic = if control_refused {
+                    format!("Rapid round 1 control rebind: prepare fixture: {}", PacketError::CommandSpace)
+                } else {
+                    format!("Rapid round 1 blocked rebind: prepare fixture: {CHECK}")
+                };
+                assert!(reason.starts_with(&diagnostic));
                 assert_eq!(reason.contains("close failed"), outcome == "close-fails");
                 eprintln!("{reason}");
             }
@@ -2167,7 +2288,7 @@ mod tests {
         let (_, module) = module_path!().split_once("::").unwrap();
         let test = format!("{module}::rebind_failure_reports_and_drain");
         for path in ["timed", "replay"] {
-            for outcome in ["refused", "verified-failure", "close-fails"] {
+            for outcome in ["refused", "captured", "control-refused", "verified-failure", "close-fails"] {
                 let case = format!("{path}/{outcome}");
                 let run = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", &test, "--nocapture"])
@@ -2178,7 +2299,7 @@ mod tests {
                 let err = String::from_utf8(run.stderr).unwrap();
                 assert!(run.status.success(), "{case}: {out}\n{err}");
                 assert!(out.contains("test result: ok. 1 passed"), "{case}: {out}");
-                let refused = outcome == "refused";
+                let refused = matches!(outcome, "refused" | "captured");
                 assert_eq!(
                     out.contains("RAPID\tarm\t1\tblocked\trefused\t0\t0\t0\t0\t0\t-\t"),
                     refused
@@ -2186,19 +2307,26 @@ mod tests {
                 assert_eq!(out.contains("RAPID\tarm\t1\tnext\t"), refused);
                 assert_eq!(out.contains("RAPID\tcomplete\t1\t"), refused);
                 if refused {
-                    assert!(out.contains(&format!(
-                        "RAPID\treason\t1\tblocked\t{}",
-                        PacketError::CommandSpace
-                    )));
+                    assert!(out.contains("RAPID\treason\t1\tblocked\t"));
+                    if outcome == "captured" {
+                        assert!(out.contains("invalid issue at 0, source 1"));
+                    } else {
+                        assert!(out.contains(&PacketError::CommandSpace.to_string()));
+                    }
                     assert!(out.contains("RAPID\tclosing\tdone\n"));
                     assert!(!out.contains("RAPID\tdrained\n"));
                 } else {
                     assert!(!out.contains("RAPID\tarm\t1\tblocked\t"));
-                    assert!(err.contains(CHECK));
+                    if outcome == "control-refused" {
+                        assert!(!out.contains("RAPID\tarm\t1\tcontrol\t"));
+                        assert!(err.contains(&PacketError::CommandSpace.to_string()));
+                    } else {
+                        assert!(err.contains(CHECK));
+                    }
                     let (_, after_closing) = out.split_once("RAPID\tclosing\terror\n").unwrap();
                     assert_eq!(
                         after_closing.contains("RAPID\tdrained\n"),
-                        outcome == "verified-failure"
+                        outcome != "close-fails"
                     );
                 }
             }
@@ -2250,6 +2378,7 @@ mod tests {
                 seq: 0,
                 reference: None,
                 control: None,
+                graphs: Default::default(),
                 pages: [None; 2],
                 selected: Default::default(),
                 seen: Default::default(),
@@ -2318,6 +2447,7 @@ mod tests {
             seq: 0,
             reference: None,
             control: None,
+            graphs: Default::default(),
             pages: [None; 2],
             selected: Default::default(),
             seen: Default::default(),
@@ -2388,6 +2518,7 @@ mod tests {
             seq: 0,
             reference: None,
             control: None,
+            graphs: Default::default(),
             pages: [None; 2],
             selected: Default::default(),
             seen: Default::default(),
@@ -2447,6 +2578,7 @@ mod tests {
             seq: 0,
             reference: None,
             control: None,
+            graphs: Default::default(),
             pages: [None; 2],
             selected: Default::default(),
             seen: Default::default(),
@@ -2496,6 +2628,7 @@ mod tests {
             seq: 7,
             reference: None,
             control: None,
+            graphs: Default::default(),
             pages: [None; 2],
             selected: Default::default(),
             seen: Default::default(),

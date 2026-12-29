@@ -155,12 +155,45 @@ pub(super) fn each<S, I, T>(
         match make(space, item) {
             Ok(made) => out.push(made),
             Err(e) => {
-                out.into_iter().try_for_each(|made| undo(space, made))?;
-                return Err(e);
+                return Err(preparation_failed(e, out.into_iter().try_for_each(|made| undo(space, made))));
             }
         }
     }
     Ok(out)
+}
+
+/// Adds diagnostics without hiding the SDK's error kind from callers.
+pub(super) fn preparation_context(
+    cause: Box<dyn std::error::Error>,
+    describe: impl FnOnce(&dyn std::error::Error) -> String,
+) -> Box<dyn std::error::Error> {
+    #[derive(Debug)]
+    struct Context {
+        message: String,
+        cause: Box<dyn std::error::Error>,
+    }
+    impl std::fmt::Display for Context {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.message)
+        }
+    }
+    impl std::error::Error for Context {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self.cause.as_ref())
+        }
+    }
+    Box::new(Context { message: describe(cause.as_ref()), cause })
+}
+
+// TODO(rusty-bends-overhaul): only a successful rollback preserves a preparation error's retryable kind.
+fn preparation_failed(
+    cause: Box<dyn std::error::Error>,
+    rollback: Result<()>,
+) -> Box<dyn std::error::Error> {
+    match rollback {
+        Ok(()) => cause,
+        Err(e) => format!("{cause} (also failed to release prepared programs: {e})").into(),
+    }
 }
 
 /// What `make` prepares of the slots `0 .. ask`, as many as the command space has room for, and
@@ -208,10 +241,7 @@ pub(super) fn both_ways(
     let save = make(session, true)?;
     match make(session, false) {
         Ok(restore) => Ok([save, restore]),
-        Err(e) => {
-            release(session, save)?;
-            Err(e)
-        }
+        Err(e) => Err(preparation_failed(e, release(session, save))),
     }
 }
 

@@ -414,7 +414,9 @@ impl Prepare for OnCard<'_, '_> {
 
     fn make(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<PreparedDag> {
         check_stop()?;
-        let p = prepare(self.session, self.emit, what, f).map_err(|e| format!("prepare {what}: {e}, after {}", self.pages()))?;
+        let p = prepare(self.session, self.emit, what, f).map_err(|e| {
+            crate::engine::direct_prefix::preparation_context(e, |e| format!("prepare {what}: {e}, after {}", self.pages()))
+        })?;
         self.made += 1;
         Ok(p)
     }
@@ -431,7 +433,7 @@ impl Prepare for OnCard<'_, '_> {
                 Ok(Some(p))
             }
             Err(e) if e.downcast_ref() == Some(&PacketError::CommandSpace) => Ok(None),
-            Err(e) => Err(format!("prepare {what}: {e}, after {}", self.pages()).into()),
+            Err(e) => Err(crate::engine::direct_prefix::preparation_context(e, |e| format!("prepare {what}: {e}, after {}", self.pages()))),
         }
     }
 

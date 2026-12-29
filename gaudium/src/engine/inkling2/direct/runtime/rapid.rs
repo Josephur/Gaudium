@@ -184,11 +184,11 @@ impl rapid_family::Resident for Adapter {
     fn rebind(&mut self, _: usize, _: usize) -> std::result::Result<(), rapid_family::RebindError> {
         // The programs of a load are made as a request needs them and fill the command pages: the
         // copies of a marked position come first, as those of a kept position do in serving.
-        self.e.owner.lease.before_program().map_err(|e| rapid_family::RebindError::Refused(e.into()))?;
+        self.e.owner.lease.before_program().map_err(|e| rapid_family::RebindError::Fatal(e.into()))?;
         let session = self.e.session.as_mut()
-            .ok_or_else(|| rapid_family::RebindError::Refused("Inkling 2 session closed".into()))?;
+            .ok_or_else(|| rapid_family::RebindError::Fatal("Inkling 2 session closed".into()))?;
         self.mark.ready(session, &self.state)
-            .map_err(|e| rapid_family::RebindError::Refused(format!("Inkling 2 marked position: {e}").into()))
+            .map_err(|e| rapid_family::prepare_error(crate::engine::direct_prefix::preparation_context(e, |e| format!("Inkling 2 marked position: {e}"))))
     }
     fn retire(&mut self) -> Result<()> {
         let e = &mut self.e;

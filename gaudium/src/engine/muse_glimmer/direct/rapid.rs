@@ -357,9 +357,9 @@ impl<F: FnMut(&mut ResidentModel, bool) -> CardResult<()>> Resident for Adapter<
     fn rebind(&mut self, prefix: usize, rows: usize) -> Result<(), rapid_family::RebindError> {
         // A timed decode round follows a prefix: a replay names the decode step by its one row.
         let decode = prefix != 0 || (rapid_family::replaying() && rows == 1);
-        (self.rebuild)(&mut self.model, decode).map_err(rapid_family::RebindError::Refused)?;
+        (self.rebuild)(&mut self.model, decode).map_err(rapid_family::prepare_error)?;
         self.mark.ready(&mut self.model.session, &self.state)
-            .map_err(|e| rapid_family::RebindError::Refused(format!("Muse marked position: {e}").into()))
+            .map_err(|e| rapid_family::prepare_error(crate::engine::direct_prefix::preparation_context(e, |e| format!("Muse marked position: {e}"))))
     }
 
     fn reset(&mut self, prefix: &[i32]) -> Result<(), String> {
