@@ -443,4 +443,20 @@ fn a_run_that_fails_while_putting_files_in_place_leaves_the_directory_as_it_was(
     drop(runs);
     assert_eq!(fs::read_to_string(&path).unwrap(), "1");
     assert_eq!(names_in(&t.0), [SERVER_KEY]);
+
+    // a file that is in place counts, and can be undone, also when its other name cannot be removed
+    let (path, held) = (t.0.join(SERVER_CERT), t.0.join("held"));
+    fs::create_dir(&held).unwrap();
+    let tmp = held.join("tmp");
+    fs::write(&tmp, "whole").unwrap();
+    fs::set_permissions(&held, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut run = Staged { tmp, path: path.clone(), replace: false, committed: false, created: false, backup: None };
+    let done = run.commit();
+    let kept = fs::read_to_string(&path);
+    run.undo();
+    drop(run);
+    fs::set_permissions(&held, fs::Permissions::from_mode(0o755)).unwrap();
+    done.unwrap();
+    assert_eq!(kept.unwrap(), "whole");
+    assert!(!path.exists());
 }

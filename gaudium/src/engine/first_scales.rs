@@ -232,13 +232,14 @@ mod tests {
     fn a_measured_table_gets_its_name_only_after_a_run_that_ended_well() {
         const CHILD: &str = "GAUDIUM_FIRST_SCALES_OUTPUT_TEST";
         const TABLE: &str = fp8_pack::ACT_TABLE_FILE;
+        use std::os::unix::fs::PermissionsExt;
         if let Ok(mode) = std::env::var(CHILD) {
-            let (what, table) = mode.split_once(' ').unwrap();
+            let (what, table) = mode.split_once(": ").unwrap();
             let table = Path::new(table);
             if what == "start" {
                 // (a start that is stopped while its calibration runs)
                 let (own, model) = (beside(table).unwrap(), table.with_file_name("M"));
-                let mut run = this_test(CHILD, &format!("outlives {}", table.display()));
+                let mut run = this_test(CHILD, &format!("outlives: {}", table.display()));
                 run.arg("--out").arg(output(&own));
                 let _ = run_calibration(run, own, table, &model, &super::super::gemma4::tests::e4b(), "by hand");
                 panic!("it was not stopped");
@@ -267,6 +268,16 @@ mod tests {
                     std::fs::write(&out, scales(1.0)).unwrap();
                     std::fs::write(table, "of someone else").unwrap();
                 }
+                // (its folder cannot be removed any more)
+                "stuck" => {
+                    std::fs::write(&out, scales(1.0)).unwrap();
+                    std::fs::set_permissions(out.parent().unwrap(), std::fs::Permissions::from_mode(0o555)).unwrap();
+                }
+                // (meanwhile the calibration of a start that was stopped ends, which leaves its folder)
+                "beside another" => {
+                    std::mem::forget(OwnFolder::new(table.parent().unwrap(), MEASURING).unwrap());
+                    std::fs::write(&out, scales(1.0)).unwrap();
+                }
                 // (each of two calibrations has written before either ends)
                 "3.0" | "4.0" => {
                     std::fs::write(&out, scales(what.parse().unwrap())).unwrap();
@@ -293,7 +304,7 @@ mod tests {
         let spec = super::super::model_spec(&cfg.model_dir).unwrap();
         let table = missing(&cfg, &spec).unwrap();
         let child = |what: &str| {
-            let mut cmd = this_test(CHILD, &format!("{what} {}", table.display()));
+            let mut cmd = this_test(CHILD, &format!("{what}: {}", table.display()));
             // Keep nested test summaries out of the outer harness's result count.
             cmd.stdout(Stdio::null());
             cmd
@@ -356,6 +367,20 @@ mod tests {
             assert_eq!(read(), kept.unwrap_or_else(|text| text), "{what}");
             assert_eq!(names_beside(&table), [TABLE]);
         }
+
+        // a published table is a success, whatever becomes of the folder it was written in
+        std::fs::remove_file(&table).unwrap();
+        run("stuck").unwrap();
+        assert_eq!(read(), scales(1.0));
+        for name in names_beside(&table).iter().filter(|name| *name != TABLE) {
+            std::fs::set_permissions(table.with_file_name(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        clear_left(table.parent().unwrap(), MEASURING);
+        assert_eq!(names_beside(&table), [TABLE]);
+        // no later start measures, so this one also removes what was left while it ran
+        std::fs::remove_file(&table).unwrap();
+        run("beside another").unwrap();
+        assert_eq!((read(), names_beside(&table)), (scales(1.0), vec![TABLE.to_string()]));
 
         // the next load finds the table of a good run and measures nothing
         std::fs::remove_file(&table).unwrap();
@@ -436,6 +461,11 @@ mod tests {
                 std::fs::remove_file(&table).unwrap();
                 attempt("legacy").unwrap();
                 assert!(std::fs::read_to_string(&table).unwrap().starts_with("L0_h 2 30 2.5"));
+                std::fs::remove_dir_all(dir).unwrap();
+                // the whole way, with the notices before and after the measuring
+                let (dir, cfg) = without_a_table("log");
+                ensure_by(&cfg, Path::new("h6"), false, || Ok(subprocess("success"))).unwrap();
+                assert!(!needed(&cfg));
                 std::fs::remove_dir_all(dir).unwrap();
                 return;
             }
