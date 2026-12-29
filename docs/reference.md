@@ -18,6 +18,22 @@ To add a flag or a variable: write its line in `print_usage` (`gaudium/src/main.
 `GAUDIUM_UPDATE_REFERENCE=1 cargo test --test reference_docs` to refresh the copy below, and
 commit both.
 
+## Native checkpoint tool
+
+With `RATTLE_HOME` pointing to the pinned OpenRattle source checkout, run `tools/rattle/native checkpoint` at the repository root. The last line names the binary. The driver compiles the shared files, text, token-ID parsing and frozen decision sources directly with OpenRattle. It uses the system C linker for the host image and writes a JSON build record beside the executable. Cargo and a device installation are unnecessary for this tool.
+
+```sh
+checkpoint=$(tools/rattle/native checkpoint)
+"$checkpoint" inspect /path/to/checkpoint
+"$checkpoint" inspect /path/to/shard.safetensors
+"$checkpoint" tokenize /path/to/checkpoint 'A short prompt'
+"$checkpoint" detokenize /path/to/checkpoint '42, 93'
+```
+
+`inspect` lists SafeTensors names, types, shapes and byte counts in name order. It reads headers and checks file identity. Payload contents, architecture support, memory admission and generation are outside its scope. `tokenize` and `detokenize` accept directory tokenizers and also accept the spellings `--tokenize` and `--detokenize`. Use the main engine for GGUF metadata and full model inspection.
+
+This host image is linked with `--unproved`. To compare tokenization with a Cargo-built engine and check indexed, malformed and truncated SafeTensors files, run `tools/rattle/check-checkpoint "$checkpoint" /path/to/gaudium`. The comparison creates synthetic files locally and needs no checkpoint or accelerator.
+
 ## Rapid experiment commands
 
 See [Rapid](rapid.md) for examples, safety checks and results. Use `tools/rapid COMMAND --help` for details. `plan` is offline. Only `run` without `--prepare-only` requests a grant.
