@@ -199,9 +199,10 @@ impl LaneStage {
             let p = pairs(lanes + i)?;
             let mut lists: Vec<(&[(Span, Span)], Option<[Span; 2]>)> = p.chunks.iter().map(|c| (c.as_slice(), p.within)).collect();
             lists.extend(of_shelves[i * forms..][..forms].iter().map(|s| (s.as_slice(), within)));
+            // (all planned before the first program is prepared: a refused plan leaves none to give back)
+            let plans: Vec<StagePlan<'_>> = lists.into_iter().map(|(list, within)| StagePlan::new(list, within)).collect::<Result<_>>()?;
             let mut done = Vec::new();
-            for (list, within) in lists {
-                let plan = StagePlan::new(list, within)?;
+            for plan in &plans {
                 match plan.prepare_both(session) {
                     Ok(both) => done.push(both),
                     Err(e) => {

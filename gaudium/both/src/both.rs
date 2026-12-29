@@ -44,12 +44,14 @@ pub enum Part {
     Media,
     /// Chat templates and the replies of a model.
     ServerText,
+    /// The sizes of what the lanes of a Direct load keep of their prompts.
+    Retention,
 }
 
-const PARTS: [Part; 14] = [
+const PARTS: [Part; 15] = [
     Part::Json, Part::Base64Encode, Part::Base64Decode, Part::SafetensorsHeader, Part::Gguf, Part::ModelSpec,
     Part::Bounds, Part::SafetyCore, Part::Tokenizer, Part::Grammar, Part::ModelText, Part::VideoContainer,
-    Part::Media, Part::ServerText,
+    Part::Media, Part::ServerText, Part::Retention,
 ];
 
 #[derive(Default)]

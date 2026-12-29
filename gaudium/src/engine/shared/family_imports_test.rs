@@ -126,13 +126,14 @@ const ENGINE_SPEC: &[Legacy] = &[
 fn engine_rule(from: &[String], to: &[String]) -> Option<&'static str> {
     if starts(to, "gaudium_rattle") {
         let topic = match from.join("::").as_str() {
-            "engine::direct_prefix::rattle" => "gaudium_rattle::direct_prefix",
             "gguf::rattle" => "gaudium_rattle::gguf",
             "model_text::rattle_chat" => "gaudium_rattle::model_text",
             "model_spec::rattle" => "gaudium_rattle::model_spec",
             "engine::nemochonk::spec::rattle" | "model_spec::nemochonk::rattle" => {
                 "gaudium_rattle::nemochonk_spec"
             }
+            "engine::direct_lanes::retention::rattle" => "gaudium_rattle::retention",
+            "engine::direct_prefix::rattle" => "gaudium_rattle::direct_prefix",
             "server::jinja::rattle" => "gaudium_rattle::server_text::jinja",
             "server::outparse::rattle" => "gaudium_rattle::server_text::outparse",
             _ => return Some("raw OpenRattle dependency outside its host bridge"),
@@ -733,6 +734,53 @@ fn direct_prefix_reaches_openrattle_only_through_its_own_bridge() {
         format!("[engine::direct_lanes::staging] -> gaudium_rattle::direct_prefix::plan: {raw}"),
         format!("[engine::gemma4] -> gaudium_rattle::direct_prefix::plan: {raw}"),
     ];
+    assert_eq!(bad.len(), expected.len(), "{bad:#?}");
+    for expected in &expected {
+        assert!(bad.iter().any(|e| e.ends_with(expected.as_str())), "{expected}: {bad:#?}");
+    }
+}
+
+#[test]
+fn lane_retention_reaches_openrattle_only_through_its_own_bridge() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        mod engine {
+            mod direct_lanes {
+                use gaudium_rattle::retention::plan;
+                mod retention {
+                    mod rattle {
+                        use gaudium_rattle::retention as rt;
+                        use gaudium_rattle::model_spec::Spec;
+                        pub use gaudium_rattle::retention::Refused as Raw;
+                        pub fn sized(_: rt::Sized) { rt::plan(); }
+                    }
+                    use rattle::sized;
+                    use rattle::Raw;
+                    use gaudium_rattle::retention::Sized;
+                }
+                mod staging {
+                    mod rattle { use gaudium_rattle::retention::plan; }
+                }
+            }
+            mod gemma4 { use gaudium_rattle::retention::plan; }
+        }
+    "#,
+        )],
+    );
+    let bad = engine_violations(&tree, false);
+    let raw = "raw OpenRattle dependency outside its host bridge";
+    let expected = [
+        "[engine::direct_lanes::retention::rattle] -> gaudium_rattle::model_spec::Spec: OpenRattle bridge depends on a different topic".to_string(),
+        format!("[engine::direct_lanes] -> gaudium_rattle::retention::plan: {raw}"),
+        format!("[engine::direct_lanes::retention] -> gaudium_rattle::retention::Refused: {raw}"),
+        format!("[engine::direct_lanes::retention] -> gaudium_rattle::retention::Sized: {raw}"),
+        format!("[engine::direct_lanes::staging::rattle] -> gaudium_rattle::retention::plan: {raw}"),
+        format!("[engine::gemma4] -> gaudium_rattle::retention::plan: {raw}"),
+    ];
+    // the bridge's own topic and the parent's use of its converted answer are not among them
     assert_eq!(bad.len(), expected.len(), "{bad:#?}");
     for expected in &expected {
         assert!(bad.iter().any(|e| e.ends_with(expected.as_str())), "{expected}: {bad:#?}");

@@ -195,7 +195,7 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
         }
         i += 1;
     }
-    turn.begin()?;
+    turn.command()?;
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     // Direct Muse Glimmer has a place of its own to look when no directory is named.
@@ -209,6 +209,7 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
     if check.is_some() && out.is_some() {
         return Err("--check measures a table and writes none: leave --out away".into());
     }
+    turn.begin()?;
     let out = out.unwrap_or_else(|| default_fp8_dir(&model_dir).join(ACT_TABLE_FILE));
     let q3_direct = direct.as_ref().is_some_and(|(flag, _)| flag == "--q3-direct");
     let source = (q3_direct && check.is_none())
@@ -268,11 +269,7 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
             return Err("cancelled before every prompt was measured: no table written".into());
         }
         rows += ids.len();
-        eprintln!(
-            "[calibrate] {name}: {} prompt tokens, prefill {:.1} ms",
-            ids.len(),
-            report.ttft_ms
-        );
+        report_fp8_calibration_progress(name, ids.len(), report.ttft_ms);
     }
     let measured = engine
         .measured()
@@ -304,7 +301,7 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
     }.map_err(|e| format!("write {}: {e}", out.display()))?;
     if verbose {
         for (site, a) in &table {
-            eprintln!("[calibrate] {site} k={} amax={} rms={} lost={:.4}", a.k, a.amax, a.rms, measured.lost(site));
+            gaudium::engine::direct_left::tell(format_args!("[calibrate] {site} k={} amax={} rms={} lost={:.4}", a.k, a.amax, a.rms, measured.lost(site)));
         }
     }
     for site in &kept {
@@ -1083,4 +1080,47 @@ pub(super) fn run_core_self_check() {
         advertised_served_ctx(262_144),
         budget.remaining()
     );
+}
+
+fn report_fp8_calibration_progress(name: &str, prompt_tokens: usize, ttft_ms: f64) {
+    gaudium::engine::direct_left::tell(format_args!(
+        "[calibrate] {name}: {prompt_tokens} prompt tokens, prefill {ttft_ms:.1} ms"
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn fp8_calibration_progress_survives_broken_stderr() {
+        use super::{env, report_fp8_calibration_progress};
+        use std::io::{self, Write};
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        use std::process::{Command, Stdio};
+
+        const CHILD: &str = "GAUDIUM_CALIBRATION_PROGRESS_TEST";
+        match env::var(CHILD).as_deref() {
+            Ok("broken") => {
+                let error = io::stderr().write_all(b"check stderr").unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            }
+            Ok("open") => {}
+            _ => {
+                let mut child = Command::new(env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap(), "--nocapture"]);
+                let normal = child.env(CHILD, "open").output().unwrap();
+                assert!(normal.status.success(), "{normal:?}");
+                assert_eq!(normal.stderr, b"[calibrate] prose: 17 prompt tokens, prefill 2.5 ms\n");
+
+                let (writer, reader) = UnixStream::pair().unwrap();
+                drop(reader);
+                let broken = child.env(CHILD, "broken")
+                    .stderr(Stdio::from(OwnedFd::from(writer)))
+                    .output().unwrap();
+                assert!(broken.status.success() && String::from_utf8_lossy(&broken.stdout).contains("1 passed"), "{broken:?}");
+                return;
+            }
+        }
+        report_fp8_calibration_progress("prose", 17, 2.5);
+    }
 }
