@@ -12,6 +12,7 @@ use super::super::vision::{
 use super::layout::{Drafter, Formats, WeightMode};
 use crate::engine::direct_close::{end_owner, keep_closed, owner_ended, Failed, Teardown};
 use crate::engine::direct_feed::Launch;
+use crate::engine::insight::direct::decode_capture::Capture;
 use crate::engine::direct_load::{packing::load_threads, WeightFiles};
 use super::runtime::EmbedRows;
 use super::{
@@ -219,7 +220,8 @@ pub(crate) fn plan_report_for_steer(
     steer_layer: Option<usize>,
 ) -> Reply<(crate::engine::mem_report::MemReport, u64)> {
     let formats = formats.into();
-    let retain = taps.map(super::taps::retain);
+    let capture = super::taps::capture_plan(formats, 1)?;
+    let retain = super::taps::retain_for(taps, capture.as_ref());
     let tap_bytes = super::taps::workspace_bytes(taps)?;
     let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx_steer(draft, formats, retain, max_ctx, steer_layer);
     let layout = super::layout::ModelLayout::build_for_ctx_steer(PLAN_BASE, req, draft, formats, retain, max_ctx, steer_layer)
@@ -259,6 +261,9 @@ pub(crate) fn kept_config(cfg: &EngineConfig, profile: bool) -> Reply<EngineConf
 
 /// [`kept_config`] in the `usable` bytes a load may plan (`None`: not known).
 fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Option<u64>) -> Reply<EngineConfig> {
+    if cfg.lanes > 1 && crate::nic::options::get().capture_dir.is_some() {
+        return Err("--tap-capture for Muse Glimmer Direct requires one lane".into());
+    }
     if cfg.park_told.is_some() {
         return Ok(cfg.clone());
     }
@@ -321,7 +326,8 @@ pub(crate) fn park_for(cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPl
     let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
     let max_ctx = cfg.max_ctx.min(u64::from(MAX_CTX)) as u32;
     let (_, base) = plan_report_for_steer(drafter, formats, taps.as_ref(), vit.as_ref(), slots, None, max_ctx, steer_layer)?;
-    let retain = taps.as_ref().map(super::taps::retain);
+    let capture = super::taps::capture_plan(formats, 1)?;
+    let retain = super::taps::retain_for(taps.as_ref(), capture.as_ref());
     let req = super::layout::ModelLayout::required_hbm_bytes_for_ctx_steer(drafter, formats, retain, max_ctx, steer_layer);
     let layout = super::layout::ModelLayout::build_for_ctx_steer(PLAN_BASE, req, drafter, formats, retain, max_ctx, steer_layer)
         .map_err(|e| e.to_string())?;
@@ -378,6 +384,7 @@ struct Load {
     max_ctx: u64,
     probes: Option<PathBuf>,
     nic: Option<PathBuf>,
+    capture: Option<crate::engine::insight::direct::decode_capture::Plan>,
     /// FP8 dense weights: the activation-scale table they are cast with and their cache.
     fp8: Option<crate::engine::fp8_onescale::Fp8Files>,
     /// Lossless compressed BF16 dense weights (`--precision lbf16`), with optional disk cache skip.
@@ -413,7 +420,7 @@ enum Event {
     /// The block the next pass verifies, for a request that shows its drafts.
     Verifying(Vec<i32>),
     /// `Mode::Auto` prompt-boundary verdict resolved (`armed`).
-    SteerVerdict(bool),
+    SteerVerdict(direct_steer::AutoVerdict),
 }
 
 struct Request {
@@ -560,15 +567,15 @@ impl Request {
                 self.steer_dose.as_deref(),
             )
             .map_err(|e| format!("Muse Glimmer auto steering probe: {e}"))?;
-            if let Some((armed, mark)) = verdict {
+            if let Some((verdict, mark)) = verdict {
                 let armed_dose = resident.steer_current_dose();
                 match resolve_auto_probe_next(
-                    armed,
+                    verdict.armed,
                     mark,
                     armed_dose,
                     self.steer_dose.as_deref(),
-                    |a| {
-                        let _ = self.reply.send(Ok(Event::SteerVerdict(a)));
+                    |_| {
+                        let _ = self.reply.send(Ok(Event::SteerVerdict(verdict)));
                     },
                 ) {
                     AutoProbeNext::KeepRan => return Ok(ran),
@@ -681,7 +688,7 @@ pub(super) trait Host {
         false
     }
     /// Reports a `Mode::Auto` prompt-boundary verdict back to the caller/parent.
-    fn steer_verdict(&mut self, _armed: bool) {}
+    fn steer_verdict(&mut self, _verdict: direct_steer::AutoVerdict) {}
 }
 
 pub(super) fn image_spec(cfg: &EngineConfig, spec: &ModelSpec) -> Option<VisionSpec> {
@@ -1044,7 +1051,7 @@ fn calibrate_request(
 }
 
 /// One request on the plain `K = 0` loop. An error is a device failure.
-fn serve_k0(
+fn serve_k0<const CAPTURE: bool>(
     resident: &mut ResidentModel,
     kept: &mut Snapshots,
     req: &Request,
@@ -1052,6 +1059,7 @@ fn serve_k0(
     stops: &Stops,
     live: &crate::live_report::LiveReporter,
     lease: &Lease,
+    mut capture: Option<&mut crate::engine::insight::direct::decode_capture::Capture>,
 ) -> Reply<GenReport> {
     let prompt_len = req.prompt.len();
     live.begin_request(prompt_len as u64, "Muse Glimmer Direct-SCAL", "K=0");
@@ -1104,6 +1112,12 @@ fn serve_k0(
         };
         part(Phase::Other);
         generated.push(next_tok as i32);
+        if CAPTURE && step != 0 {
+            if let Some(capture) = capture.as_deref_mut() {
+                let at = crate::engine::insight::direct::Step { lane: 0, pos: pos as usize - 1, width: 1, committed: 1, odd: false };
+                capture.step(&mut resident.session, at, &generated[step - 1..step], &generated[step..], &[])?;
+            }
+        }
         if req.reply.send(Ok(Event::Token(next_tok as i32))).is_err() {
             cancelled = true;
             break;
@@ -1205,7 +1219,7 @@ fn block_method(source: Source, pace: Option<Pace>) -> (&'static str, &'static s
 
 /// One request through the 16-row block verifier.
 #[allow(clippy::too_many_arguments)]
-fn serve_block(
+fn serve_block<const CAPTURE: bool>(
     resident: &mut ResidentModel,
     kept: &mut Snapshots,
     host: Option<&DraftHost>,
@@ -1216,6 +1230,7 @@ fn serve_block(
     stops: &Stops,
     live: &crate::live_report::LiveReporter,
     lease: &Lease,
+    capture: Option<&mut crate::engine::insight::direct::decode_capture::Capture>,
 ) -> std::result::Result<GenReport, Fail> {
     let prompt_len = req.prompt.len();
     let (notes, method) = block_method(source, pace);
@@ -1293,12 +1308,13 @@ fn serve_block(
         Ok(())
     };
     let out = fusion::decode(
-        &mut super::spec::BlockTarget {
+        &mut super::spec::BlockTarget::<CAPTURE> {
             resident,
             host,
             pick: &req.pick,
             tapped: &notify,
             before_step: &mut before_step,
+            capture,
         },
         &mut Wire { reply: &req.reply, shows: req.shows },
         &plan,
@@ -1329,6 +1345,27 @@ fn serve_block(
         Vec::new()
     };
     Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_decode<const CAPTURE: bool>(
+    resident: &mut ResidentModel,
+    kept: &mut Snapshots,
+    req: &Request,
+    embeds: &EmbedRows,
+    stops: &Stops,
+    live: &crate::live_report::LiveReporter,
+    lease: &Lease,
+    mode: Mode,
+    draft: Option<&DraftHost>,
+    capture: Option<&mut crate::engine::insight::direct::decode_capture::Capture>,
+) -> std::result::Result<GenReport, Fail> {
+    match (req.route, mode, draft) {
+        (Route::K0, _, _) => serve_k0::<CAPTURE>(resident, kept, req, embeds, stops, live, lease, capture).map_err(Fail::Device),
+        (Route::Seed(pace), Mode::Seed, _) => serve_block::<CAPTURE>(resident, kept, None, Source::Seed, Some(pace), req, embeds, stops, live, lease, capture),
+        (Route::Assistant(pace), Mode::Assistant, Some(host)) => serve_block::<CAPTURE>(resident, kept, Some(host), Source::Assistant, pace, req, embeds, stops, live, lease, capture),
+        _ => Err(Fail::Host("this Muse Glimmer Direct engine did not load that block verifier".into())),
+    }
 }
 
 fn owner_loop(
@@ -1376,6 +1413,7 @@ fn owner_loop(
         }
         _ => super::spec::DraftLogitScale::default(),
     };
+    let with_block = load.mode.has_block() || load.calib.is_some();
     let mut resident = ResidentModel::open_and_load_mode(
         &load.model_dir,
         &files,
@@ -1383,7 +1421,7 @@ fn owner_loop(
         &load.h6,
         &load.spec,
         max_ctx_u32,
-        load.mode.has_block() || load.calib.is_some(),
+        with_block,
         load.drafter,
         load.calib.is_some(),
         draft_scale,
@@ -1393,6 +1431,7 @@ fn owner_loop(
         load.no_cache,
         Tapping {
             plan,
+            capture: load.capture.as_ref(),
             profile: load.nic.as_deref(),
             lease: Some(&lease),
         },
@@ -1438,6 +1477,10 @@ fn owner_loop(
     if let Err(e) = resident.bind_taps(&load.model_dir, Some(&lease)) {
         return Err(load_failed(direct_refusal::settled(format!("Muse Glimmer Direct taps: {e}"), &mut resident.session), resident.close()));
     }
+    let mut capture = match load.capture.map(|p| super::taps::bind_capture(p, &resident.layout, resident.hbm, with_block, load.max_ctx)).transpose() {
+        Ok(capture) => capture,
+        Err(e) => return Err(load_failed(e, resident.close_with(vision.into_iter().flat_map(Vision::all)))),
+    };
 
     if let Some(group) = &load.group {
         if let Err(e) = super::rotate::join(&mut resident, group) {
@@ -1566,37 +1609,11 @@ fn owner_loop(
         if let Some(relay) = resident.relay.as_ref().filter(|_| req.together.is_some()) {
             relay.asked();
         }
-        let served = match (req.route, load.mode, &draft_host) {
-            (Route::K0, _, _) => {
-                serve_k0(&mut resident, &mut kept, &req, &embeds, &stops, &live, &lease).map_err(Fail::Device)
-            }
-            (Route::Seed(pace), Mode::Seed, _) => serve_block(
-                &mut resident,
-                &mut kept,
-                None,
-                Source::Seed,
-                Some(pace),
-                &req,
-                &embeds,
-                &stops,
-                &live,
-                &lease,
-            ),
-            (Route::Assistant(pace), Mode::Assistant, Some(host)) => serve_block(
-                &mut resident,
-                &mut kept,
-                Some(host),
-                Source::Assistant,
-                pace,
-                &req,
-                &embeds,
-                &stops,
-                &live,
-                &lease,
-            ),
-            _ => Err(Fail::Host(
-                "this Muse Glimmer Direct engine did not load that block verifier".into(),
-            )),
+        let served = if let Some(capture) = capture.as_mut() {
+            capture.begin(&req.prompt.iter().map(|&id| id as i32).collect::<Vec<_>>());
+            serve_decode::<true>(&mut resident, &mut kept, &req, &embeds, &stops, &live, &lease, load.mode, draft_host.as_ref(), Some(capture))
+        } else {
+            serve_decode::<false>(&mut resident, &mut kept, &req, &embeds, &stops, &live, &lease, load.mode, draft_host.as_ref(), None)
         };
         if let Some(relay) = resident.relay.as_ref().filter(|_| req.together.is_some()) {
             relay.over();
@@ -1610,6 +1627,9 @@ fn owner_loop(
             (Err(Fail::Device(e)), Ok(_)) if req.pick.unreadable() => Err(Fail::Refused(e)),
             (served, _) => served,
         };
+        if let Some(capture) = capture.as_mut() {
+            finish_capture(capture, &served);
+        }
         match served {
             Ok(mut report) => {
                 if report.stopped_by_cancel {
@@ -1661,6 +1681,16 @@ fn owner_loop(
     live.set_phase("closing", "releasing Muse Glimmer Direct");
     note_close(resident.close_with(vision.into_iter().flat_map(Vision::all)), &load.teardown);
     Ok(())
+}
+
+fn finish_capture<W: std::io::Write>(
+    capture: &mut Capture<W>,
+    served: &std::result::Result<GenReport, Fail>,
+) {
+    match served {
+        Ok(_) | Err(Fail::Host(_)) => capture.end(),
+        Err(Fail::Device(_) | Fail::Refused(_)) => capture.abort(),
+    }
 }
 
 /// Notes a session that did not close, beside what a request may have left before it.
@@ -1748,6 +1778,10 @@ fn group_of(cfg: &EngineConfig, tapped: bool) -> Reply<Option<Group>> {
 /// whether it is given a staged NIC profile.
 pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool) -> Reply<()> {
     let spec = descriptor(cfg)?;
+    let capture = super::taps::capture_plan(Formats::of(&spec), cfg.lanes)?;
+    if capture.is_some() && cfg.fp8_calibrate {
+        return Err("--tap-capture requires a Muse Glimmer Direct generation load".into());
+    }
     vision_tower(cfg)?;
     if cfg.lanes > 1 {
         // (it plans the readers of the lanes)
@@ -1755,7 +1789,7 @@ pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool) -> Reply<()> {
     } else {
         Calibration::of(cfg, spec.fp8_weights)?;
         steer_plan_of(cfg)?;
-        group_of(cfg, tap_plan(cfg, profile)?.is_some())?;
+        group_of(cfg, tap_plan(cfg, profile)?.is_some() || capture.is_some())?;
     }
     super::runtime::load_fp8_files(cfg, &spec).map(drop)
 }
@@ -1820,8 +1854,12 @@ pub(super) fn load_owner(
     parent: Option<u32>,
 ) -> Reply<Engine> {
     crate::engine::direct_hbm::check_in_process_placement(cfg)?;
-    crate::engine::direct_hbm::limit_for(cfg)?;
+    let usable = crate::engine::direct_hbm::limit_for(cfg)?;
     let spec = descriptor(cfg)?;
+    let capture = super::taps::capture_plan(Formats::of(&spec), cfg.lanes)?;
+    if capture.is_some() && cfg.fp8_calibrate {
+        return Err("--tap-capture requires a Muse Glimmer Direct generation load".into());
+    }
     if cfg.lanes != 1 {
         return Err("the Direct Muse Glimmer owner serves one lane".into());
     }
@@ -1836,7 +1874,15 @@ pub(super) fn load_owner(
     let fp8 = super::runtime::load_fp8_files(cfg, &spec)?;
     let calib = Calibration::of(cfg, spec.fp8_weights)?;
     let steer = steer_plan_of(cfg)?;
-    let group = group_of(cfg, tapped)?;
+    let group = group_of(cfg, tapped || capture.is_some())?;
+    if capture.is_some() {
+        let bytes = serving_bytes_for(cfg, nic.is_some())?;
+        if bytes > usable {
+            return Err(crate::engine::direct_hbm::no_room(format!(
+                "Muse Glimmer Direct with --tap-capture needs {bytes} bytes of HBM, {usable} are available"
+            )));
+        }
+    }
     let steer_ctrl = steer.as_ref().map(|s| Arc::clone(&s.steering));
     let steer_meta = steer.clone();
     let (prefix_stats, vision_report) = (Told::default(), Told::default());
@@ -1868,6 +1914,7 @@ pub(super) fn load_owner(
         max_ctx: cfg.max_ctx.min(u64::from(MAX_CTX)),
         probes: cfg.probes_file.clone(),
         nic: nic.map(Path::to_path_buf),
+        capture,
         fp8,
         lbf16: spec.lbf16_weights,
         no_cache: cfg.no_cache,
@@ -1990,7 +2037,7 @@ fn pump(
             Ok(Ok(Event::Tapped(rows))) => host.tapped(rows),
             Ok(Ok(Event::Launch(l))) if host_err.is_none() => host.launch(l),
             Ok(Ok(Event::Verifying(block))) if host_err.is_none() => host.verifying(&block),
-            Ok(Ok(Event::SteerVerdict(armed))) => host.steer_verdict(armed),
+            Ok(Ok(Event::SteerVerdict(verdict))) => host.steer_verdict(verdict),
             Ok(Ok(Event::Launch(_) | Event::Verifying(_))) => {}
             Ok(Ok(Event::Pick(row, pos, tx))) => {
                 // A refused pick (a grammar with no way on, a lost link) fails
@@ -2032,13 +2079,17 @@ struct TapHost<'a> {
     on_token: &'a mut dyn FnMut(i32),
     /// The request's picker, for a request that reads its rows.
     picker: Option<(&'a GenParams, crate::engine::direct_batch_pick::Control)>,
+    steer_ctx: Option<Arc<crate::steer::Steering>>,
     steer_req: Option<&'a crate::steer::Request>,
+    steer_insight: Option<&'a InsightTap>,
 }
 
 impl Host for TapHost<'_> {
-    fn steer_verdict(&mut self, armed: bool) {
-        if let Some(req) = self.steer_req {
-            req.set_verdict(armed);
+    fn steer_verdict(&mut self, verdict: direct_steer::AutoVerdict) {
+        if let Some(st) = &self.steer_ctx {
+            direct_steer::record_prompt_verdict(st, self.steer_req, self.steer_insight, verdict);
+        } else if let Some(req) = self.steer_req {
+            req.set_verdict(verdict.armed);
         }
     }
     fn token(&mut self, id: i32) {
@@ -2133,15 +2184,10 @@ impl Engine {
             self.max_ctx,
         )
         .map_err(|e| format!("Direct Muse Glimmer sequence budget: {e:?}"))?;
-        if p.insight.is_some() && !self.tapped {
-            if self.steer.is_some() {
-                if let Some(tap) = &p.insight {
-                    tap.no_readout(direct_steer::NO_READOUT_REASON);
-                }
-            } else {
-                return Err("this Muse Glimmer Direct engine loaded no taps".into());
-            }
+        if p.insight.is_some() && !self.tapped && self.steer.is_none() {
+            return Err("this Muse Glimmer Direct engine loaded no taps".into());
         }
+        let mut steer_start_resolved = None;
         let (steer_dose, steer_snap, steer_auto) = match steer_dose {
             Some(cell) if self.steer_plan.is_some() => {
                 let dose = f32::from_bits(cell.load(Ordering::Acquire) as u32);
@@ -2150,27 +2196,34 @@ impl Engine {
             }
             Some(_) => (None, direct_steer::InitialDose { dose: 0.0, mark: None }, None),
             None => match &self.steer {
-                Some(st) => match direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?.start {
-                    direct_steer::SteerStart::Fixed(d) => {
-                        let cell = Arc::new(AtomicU64::new(u64::from(d.to_bits())));
-                        let mark = self.steer_plan.as_ref().and_then(|p| direct_steer::fixed_dose_mark(p, d));
-                        (Some(cell), direct_steer::InitialDose { dose: d, mark }, None)
+                Some(st) => {
+                    let res = direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?;
+                    steer_start_resolved = Some(res);
+                    match res.start {
+                        direct_steer::SteerStart::Fixed(d) => {
+                            let cell = Arc::new(AtomicU64::new(u64::from(d.to_bits())));
+                            let mark = self.steer_plan.as_ref().and_then(|p| direct_steer::fixed_dose_mark(p, d));
+                            (Some(cell), direct_steer::InitialDose { dose: d, mark }, None)
+                        }
+                        direct_steer::SteerStart::Auto { reading, verdict_row } => {
+                            let cell = Arc::new(AtomicU64::new(u64::from(0.0f32.to_bits())));
+                            (
+                                Some(cell),
+                                direct_steer::InitialDose { dose: 0.0, mark: None },
+                                Some((reading, verdict_row)),
+                            )
+                        }
                     }
-                    direct_steer::SteerStart::Auto { reading, verdict_row } => {
-                        let cell = Arc::new(AtomicU64::new(u64::from(0.0f32.to_bits())));
-                        (
-                            Some(cell),
-                            direct_steer::InitialDose { dose: 0.0, mark: None },
-                            Some((reading, verdict_row)),
-                        )
-                    }
-                },
+                }
                 None if p.steer.is_some() => {
                     return Err("gaudium_steer: this Muse Glimmer Direct engine was started without --steer".into());
                 }
                 None => (None, direct_steer::InitialDose { dose: 0.0, mark: None }, None),
             },
         };
+        if !self.tapped && self.steer.is_some() {
+            direct_steer::note_untapped_insight(p.insight.as_ref(), steer_start_resolved);
+        }
         let route = fusion::route(self.mode, p.non_speculative, p.force_tokens.is_some(), pace);
         fusion::check_width(route, p.spec_k, p.force_draft_k)?;
         let stop = Arc::new(AtomicBool::new(host.cancelled()));
@@ -2275,7 +2328,9 @@ impl GenEngine for Engine {
                 .then(|| crate::engine::direct_batch_pick::Control::new(p, prompt.len()))
                 .flatten()
                 .map(|c| (p, c)),
+            steer_ctx: self.steer.clone(),
             steer_req: p.steer.as_ref(),
+            steer_insight: p.insight.as_ref(),
         };
         let mut report = self.generate_with(prompt, p, pace, None, None, &mut host)?;
         if let Some((_, control)) = host.picker {
@@ -2287,6 +2342,25 @@ impl GenEngine for Engine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_host_rejection_leaves_the_next_request_in_the_capture() -> std::io::Result<()> {
+        let mut bytes = Vec::new();
+        {
+            let mut capture = super::Capture::for_test(&mut bytes, "L51_out", 51)?;
+            capture.begin(&[7]);
+            super::finish_capture(&mut capture, &Err(super::Fail::Host("no token".into())));
+            capture.begin(&[8]);
+            super::finish_capture(&mut capture, &Ok(super::GenReport::default()));
+        }
+        // Each prompt (tag 1, one token) has an end record (tag 3, zero steps).
+        let requests: Vec<_> = [1_u32, 1, 7, 3, 0, 1, 1, 8, 3, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert!(bytes.ends_with(&requests));
+        Ok(())
+    }
+
     #[test]
     fn a_request_is_admitted_against_the_configured_context_not_the_allocation() {
         use super::super::layout::ModelLayout;
@@ -3034,7 +3108,9 @@ mod tests {
             cancel: None,
             on_token: &mut on_token,
             picker: Some((&p, crate::engine::direct_batch_pick::Control::new(&p, 9).unwrap())),
+            steer_ctx: None,
             steer_req: None,
+            steer_insight: None,
         };
         let ended = pump(&events, &stop, false, &mut host);
         owner.join().unwrap();
@@ -3068,7 +3144,9 @@ mod tests {
             cancel: None,
             on_token: &mut on_token,
             picker: Some((&p, crate::engine::direct_batch_pick::Control::new(&p, 9).unwrap())),
+            steer_ctx: None,
             steer_req: None,
+            steer_insight: None,
         };
         assert!(matches!(pump(&events, &AtomicBool::new(false), false, &mut host), Pumped::Done(_)));
         owner.join().unwrap();

@@ -244,7 +244,7 @@ fn positions_far_behind_the_end_fall_on_whole_wide_blocks() {
     }
 }
 
-/// A lane fork (`lanes_rt::fork_prompt`) adopts the copied rows and plans with the rows the
+/// A lane fork adopts the copied rows and plans with the rows the
 /// prompt shares with the source lane's whole held prompt: the request resumes at the copied
 /// rows. Shared rows taken against the copied rows alone end where they do, and the resume
 /// rule (a shared row past the resume point) then resumes nowhere.

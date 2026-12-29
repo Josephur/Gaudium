@@ -2,7 +2,7 @@
 //! through each drain. Other schedules recycle them before the head.
 use super::*;
 use crate::engine::insight::direct::observer::{Model as Observed, Source};
-use crate::engine::insight::direct::{Blocks, TapSource, Taps, View};
+use crate::engine::insight::direct::{Blocks, TapSource, Taps, View, decode_capture};
 use crate::engine::insight::TapModel;
 use g2cf_exec::arena::Span;
 
@@ -94,6 +94,14 @@ pub(super) fn bind(
         model: &described,
     };
     Ok(Taps::bind(plan, &rows, session, verified, source)?)
+}
+
+pub(super) fn bind_capture(plan: decode_capture::Plan, owner: &Model<'_>) -> Result<decode_capture::Capture> {
+    if !owner.programs.token() {
+        return Err("Qwen4 capture needs the token schedule's retained rows".into());
+    }
+    let model = super::super::super::insight::tap_model(owner.spec);
+    Ok(plan.bind(&Rows { owner, model: &model })?)
 }
 
 #[cfg(test)]

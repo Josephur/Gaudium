@@ -49,8 +49,8 @@ L3_kv8 = bytes.fromhex("""
 """)
 ```
 
-These layouts belong to Wave. Direct uses a different scale layout for
-`Kv8Tables::Rows`. The fixtures establish no Direct support or performance
+These layouts belong to the removed graph engine. Direct uses a different
+scale layout. The fixtures establish no Direct support or performance
 result. Live runs are still needed for calibration readbacks, worker use of
 scales, prompt and media handling, accepted draft positions, cache recovery
 and held-out greedy and seeded token comparisons against K=0.

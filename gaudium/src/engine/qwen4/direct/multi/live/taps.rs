@@ -209,6 +209,21 @@ pub(in crate::engine::qwen4::direct) struct Taps {
 }
 
 impl Resident<'_, '_> {
+    pub(in crate::engine::qwen4::direct) fn bind_capture(
+        &mut self,
+        plan: crate::engine::insight::direct::decode_capture::Plan,
+    ) -> Result<crate::engine::insight::direct::decode_capture::Capture> {
+        let s = &self.session;
+        let model = crate::engine::qwen4::insight::tap_model(self.spec);
+        let source = Rows {
+            pairs: &s.pairs,
+            buf: s.buf,
+            model: &model,
+            steer: s.steer.as_ref().map(|st| (st.arena.layer, st.buf, st.arena.input)),
+        };
+        Ok(plan.bind(&source)?)
+    }
+
     pub(in crate::engine::qwen4::direct) fn bind_taps(
         &mut self,
         plan: DirectPlan,
@@ -352,6 +367,29 @@ impl Taps {
 mod tests {
     use super::*;
     use crate::engine::{insight::direct::DirectPlan, qwen4::{insight::tap_model, tests::spec_35b}};
+
+    #[test]
+    fn capture_views_are_disjoint_in_live_verifier_widths() -> Result<()> {
+        let spec = spec_35b();
+        let m = tap_model(&spec);
+        for ctx in [4096, 1_048_576] {
+            let mut widths = Widths::new(&spec, ctx)?;
+            for t in WIDTHS {
+                let mut backing = Arena::hbm(0x1001_6000_0000_0000, 256 << 30)?;
+                let p = widths.plan((t, false))?;
+                let model = backing.persistent(p.layout.bytes(), 4096)?;
+                let scratch = backing.persistent(p.scratch_bytes, 4096)?;
+                let b = p.bind(model, scratch)?;
+                let planes = (0..m.units).map(|i| stable(&b, &(m.hidden_name)(i))).collect::<Result<Vec<_>>>()?;
+                for (i, &plane) in planes.iter().enumerate() {
+                    assert!(scratch.contains(plane) && plane.bytes() == t * m.hidden_stride);
+                    assert!(planes[..i].iter().all(|prior| !prior.overlaps(plane)));
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn readout_planes_and_routes_survive_the_complete_replay_until_drain() -> Result<()> {
         let spec = spec_35b();

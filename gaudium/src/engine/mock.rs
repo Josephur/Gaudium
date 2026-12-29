@@ -172,9 +172,12 @@ impl MockEngine {
                     let row = numbers::hidden(&prompt[..end], st.patch.hidden as usize);
                     let bytes: Vec<u8> = row.iter().flat_map(|&v| crate::fp8::f32_to_bf16_rne(v).to_le_bytes()).collect();
                     let verdict = eval_prompt_verdict(&st.patch, reading, &bytes)?;
-                    if let Some(req) = &params.steer {
-                        req.set_verdict(verdict.armed);
-                    }
+                    super::direct_steer::record_prompt_verdict(
+                        st,
+                        params.steer.as_ref(),
+                        params.insight.as_ref(),
+                        verdict,
+                    );
                     Ok(verdict.dose)
                 }
             };

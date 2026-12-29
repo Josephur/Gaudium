@@ -19,6 +19,7 @@ pub(crate) fn build_step_graph_ir(
 
 /// The speculative step recipe with this drafter: the verify + accept graph of the core, then the
 /// drafter section on the step's own tensors (taps = the verify rows' layer outputs).
+#[cfg(test)]
 pub fn build_step_graph(
     spec: &ModelSpec,
     dc: &DFlash2Cfg,
@@ -34,6 +35,7 @@ pub fn build_step_graph(
 /// [`build_step_graph`], or (`sampled`) the step of a sampled request: the verify rows sample on
 /// the card at their own positions (`g_spec_df2s_*`); the drafts stay the drafter's greedy walk.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn build_step_graph_as(
     spec: &ModelSpec,
     dc: &DFlash2Cfg,
