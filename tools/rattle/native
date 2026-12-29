@@ -253,7 +253,6 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, fe
     host_objects = [Path("gaudium") / path for path in assembly_inputs(crates)]
     if sdk is not None:
         host_objects.insert(0, sdk / native_sdk.ADAPTER)
-        version = native_features.read_manifest(ENGINE / "Cargo.toml")["package"]["version"]
 
     def include(path):
         interfaces.extend(["--interface", path.with_suffix(".rti"),
@@ -292,9 +291,12 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, fe
         if name == "gaudium_video" and crates[-1][0] == DECODER_CHECK:
             # Only the contract can spawn intentionally misbehaving decoders.
             args.extend(["--feature", f"{name}/test-support"])
+        # The base crate names the version in the contract of its child program.
+        if sdk is not None or name == "gaudium_base":
+            version = native_features.read_manifest(ENGINE / "Cargo.toml")["package"]["version"]
+            args.extend(["--env", f"{name}/CARGO_PKG_VERSION={version}"])
         if sdk is not None:
-            args.extend(["--env", f"{name}/CARGO_PKG_VERSION={version}",
-                         "--env", f"{name}/CARGO_MANIFEST_DIR=./gaudium"])
+            args.extend(["--env", f"{name}/CARGO_MANIFEST_DIR=./gaudium"])
         if name == CLI and os.environ.get("GAUDIUM_BUILD_COMMIT"):
             args.extend(["--env", f"{name}/GAUDIUM_BUILD_COMMIT={os.environ['GAUDIUM_BUILD_COMMIT']}"])
         base = work / name
