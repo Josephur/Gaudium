@@ -80,9 +80,9 @@ load, every recipe reads the one matrix, so its speculative methods are checked 
 
 ## Memory
 
-The plan of a Qwen3.8-27B load with FP8 weights at a 4,096-token context, as the engine prints
-it from an off-card recipe build (`--build-cache`: every recipe compiled by the graph compiler,
-no device opened). These are planned bytes, not a card measurement:
+The plan of a Qwen3.8-27B load with FP8 weights at a 4,096-token context, as recorded from a
+historical Wave off-card recipe build (the legacy `--build-cache` command is retired on Direct,
+where engines compile no Synapse recipes). These are planned bytes, not a card measurement:
 
 | Load | BF16 head | `--lm-head fp8` | Change |
 |---|---:|---:|---:|

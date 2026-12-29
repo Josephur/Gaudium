@@ -13,6 +13,7 @@ fn command(args: &[&str]) -> Command {
     command
         .args(args)
         .env_remove("GAUDIUM_MODEL")
+        .env_remove("GAUDIUM_MODEL_REGISTRY")
         .env_remove("GAUDIUM_KERNELS")
         .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT");
     command
@@ -948,33 +949,57 @@ impl Drop for MockServer {
 #[test]
 fn serve_registers_two_aliases_and_applies_each_context_override() {
     let model = Checkpoint::qwen3("serve");
+    let a = format!("a={}", model.path());
+    let b = format!("b={}", model.path());
+    let cmd = command(&[
+        "serve",
+        "--model",
+        &a,
+        "--model",
+        &b,
+        "--model-ctx",
+        "a=4096",
+        "--model-ctx=b=8192",
+        "--parallel",
+        "1",
+        "--parallel",
+        "b=1",
+    ]);
+    assert_mock_models(&model, cmd, &[("a", 4096), ("b", 8192)]);
+}
+
+#[test]
+fn serve_accepts_registry_only_models_and_validates_their_options() {
+    let model = Checkpoint::qwen3("saved-alias");
+    let registry = model.0.join("registry");
+    std::fs::create_dir(&registry).unwrap();
+    model.write("registry/roots", model.0.parent().unwrap().to_str().unwrap().as_bytes());
+    let record = format!(r#"{{"id":"saved","path":"{}","draft":"","context":4096}}"#, model.path());
+    model.write("registry/active", record.as_bytes());
+    for mode in ["serve", "--serve"] {
+        let mut cmd = command(&[mode, "--model-ctx", "saved=8192"]);
+        cmd.env("GAUDIUM_MODEL_REGISTRY", &registry);
+        assert_mock_models(&model, cmd, &[("saved", 8192)]);
+    }
+    // An unregistered name must fail after restore, before the listener binds.
+    let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = reservation.local_addr().unwrap().port().to_string();
+    let result = command(&["serve", "--mock-engine", "--model-ctx", "typo=4096"])
+        .env("GAUDIUM_MODEL_REGISTRY", &registry)
+        .args(["--host", "127.0.0.1", "--port", &port])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success() && error.contains("unknown model alias 'typo'"), "{error}");
+}
+
+fn assert_mock_models(model: &Checkpoint, mut cmd: Command, expected: &[(&str, u64)]) {
     let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = reservation.local_addr().unwrap();
     drop(reservation);
     let port = addr.port().to_string();
-    let a = format!("a={}", model.path());
-    let b = format!("b={}", model.path());
     let mut server = MockServer(
-        command(&[
-            "serve",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port,
-            "--mock-engine",
-            "--lazy",
-            "--model",
-            &a,
-            "--model",
-            &b,
-            "--model-ctx",
-            "a=4096",
-            "--model-ctx=b=8192",
-            "--parallel",
-            "1",
-            "--parallel",
-            "b=1",
-        ])
+        cmd.args(["--host", "127.0.0.1", "--port", &port, "--mock-engine", "--lazy"])
         .current_dir(&model.0)
         .env_remove("GAUDIUM_API_KEY")
         .env_remove("GAUDIUM_QUEUE_CONFIG")
@@ -1007,8 +1032,8 @@ fn serve_registers_two_aliases_and_applies_each_context_override() {
     assert!(headers.starts_with("HTTP/1.1 200 "), "{response}");
     let parsed = gaudium::json::parse_json(body).unwrap();
     let models = parsed.get("data").and_then(|v| v.as_array()).unwrap();
-    assert_eq!(models.len(), 2);
-    for (entry, (id, ctx)) in models.iter().zip([("a", 4096), ("b", 8192)]) {
+    assert_eq!(models.len(), expected.len());
+    for (entry, &(id, ctx)) in models.iter().zip(expected) {
         assert_eq!(entry.get("id").and_then(|v| v.as_str()), Some(id));
         assert_eq!(
             entry.get("context_length").and_then(|v| v.as_u64()),

@@ -31,8 +31,17 @@ fn root() -> Option<PathBuf> {
 }
 
 /// Whether the model screen of this server can change how its models are loaded.
-pub(super) fn managed() -> bool {
+pub fn managed() -> bool {
     root().is_some()
+}
+
+/// Resolve a named option against the models available after registration.
+pub fn require_model_alias(models: &[ModelSpecEntry], id: &str) -> Result<(), String> {
+    if models.iter().any(|model| model.id == id) {
+        Ok(())
+    } else {
+        Err(format!("unknown model alias '{id}'. Register it with --model {id}=<checkpoint>"))
+    }
 }
 
 // Only opt-in sites can manage from the LAN. Never use forwarded client
@@ -191,15 +200,30 @@ fn add(cfg: &mut ServerConfig, base: &Path, v: &JsonValue) -> Result<String, Str
         id: id.into(),
         dir: dir.clone(),
     });
-    cfg.per_model.push((
-        id.into(),
-        ModelRunOptions {
-            draft_model,
-            max_ctx: Some(ctx),
-            parallel: Some(slots),
-            ..Default::default()
-        },
-    ));
+    // Preserve any prior per-model CLI options when registering or restoring an alias:
+    // explicit CLI per-model flags take precedence over base registration fields, while
+    // Phase 2 screen overrides (`context`, `formats`) apply on top. Never bake a temporary
+    // CLI override into the serialized registration record (`slots`).
+    // TODO(rusty-bends-overhaul): a registered alias merges into its existing per-model options
+    // with uniform CLI-over-registration precedence, never pushing a shadowed duplicate entry
+    // and never persisting a temporary CLI lane override into the registry record.
+    if let Some((_, own)) = cfg.per_model.iter_mut().find(|(k, _)| k == id) {
+        if own.draft_model.is_none() && !own.own_mtp {
+            own.draft_model = draft_model;
+        }
+        own.max_ctx.get_or_insert(ctx);
+        own.parallel.get_or_insert(slots);
+    } else {
+        cfg.per_model.push((
+            id.into(),
+            ModelRunOptions {
+                draft_model,
+                max_ctx: Some(ctx),
+                parallel: Some(slots),
+                ..Default::default()
+            },
+        ));
+    }
     if !super::embed_settings_of(cfg, id, &spec).is_ok_and(|(emb, _, _)| emb) {
         super::ctx_budget::CtxBudget::of(cfg, id).per_slot()?;
     }
@@ -262,6 +286,11 @@ pub(super) fn restore(cfg: &mut ServerConfig) -> Result<(), String> {
     let Some(base) = root() else { return Ok(()) };
     super::first_load::restore(&base);
     TRIAL.store(restore_from(cfg, &base)?, Ordering::Release);
+    // Per-alias command options can target entries supplied by this registry.
+    // A miss must still fail before admission or opening a device.
+    for (id, _) in &cfg.per_model {
+        require_model_alias(&cfg.models, id)?;
+    }
     // (changes are judged against this for as long as the server runs)
     let mut base = cfg.clone();
     fusion::keep(&mut base);
