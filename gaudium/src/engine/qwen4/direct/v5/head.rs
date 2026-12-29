@@ -1,13 +1,12 @@
 //! A separate V5 readout session. One bank holds one vocabulary slice.
 //! Check every BF16 logit before running the pinned argmax on the full row.
-use super::super::{
-    device::Lease, experts::ONE, finite, point, save_private, HEADER, POISON,
-};
+use super::super::{experts::ONE, finite, point, save_private, HEADER, POISON};
 use super::{
     kernel, sched, CompiledProgram, Feedback, MmeStage, ProgramLayout, ProgramOptions,
     ProgramOwner, ProgramRequest, Result, StepStage, StreamAction, TpcKernelDef, TpcStage,
 };
 use crate::engine::direct_load::Bank;
+use crate::engine::shared::lease::Lease;
 use crate::safetensors::SafetensorsStore;
 use crate::synapse::recipe_cache::{sha256_hex, Sha256};
 use g2cf_exec::{

@@ -5,7 +5,7 @@
 //!   (`AGENTS.md §6.3`), pre-open admission & fail-closed refusal (`AGENTS.md §3b`), and
 //!   3-port striped `g2cf_proto::network::wqe` encoding.
 //! - [`live`] (Linux x86_64): opt-in single-process live [`ScaleUpRdmaOps`] backend wired to
-//!   `G2CFirm-SDK@07f01384`'s `ExchangeSession` (`send_recv` / `send_recv_matrix` up to 16 MiB,
+//!   `G2CFirm-SDK`'s `ExchangeSession` (`send_recv` / `send_recv_matrix` up to 16 MiB,
 //!   `ExchangeWaiter::ComputeEdma(0)`, and `ExchangeRunReport` telemetry).
 //! - `mock` (`#[cfg(test)]`): deterministic 4-card HLS2 direct-HBM WQE/CQE fabric simulator.
 
@@ -17,13 +17,16 @@ pub mod qual;
 pub mod mock;
 mod topology;
 
+/// Pinned immutable `G2CFirm-SDK` revision linked by this live backend.
+pub const LIVE_SDK_REV: &str = "2c6db6b2d8b8880f1fc8826a8a01b718d2c18cb9";
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use live::{
     build_border_exchange_plan, build_pure_exchange_graphs, build_pure_exchange_nodes,
     build_send_recv_matrix_step, build_send_recv_step, checked_exchange_span,
     verify_joined_scal_override, BorderTransfer, ExchangeSessionExecutor, LiveExchangeDriver, LiveExchangeTelemetry, LiveRoceConfig,
     LiveScaleUpHub, LiveScaleUpRdmaOps, LiveSdkExchangeExecutor,
-    DEFAULT_LIVE_STRIPE_CUTOFF_BYTES, LIVE_SDK_REV, MAX_LIVE_EXCHANGE_BYTES,
+    DEFAULT_LIVE_STRIPE_CUTOFF_BYTES, MAX_LIVE_EXCHANGE_BYTES,
     MAX_LIVE_RESIDENT_SLOTS, PINNED_NIC_PROG_CAP, PINNED_NIC_PROG_MAGIC, PINNED_NIC_PROG_SHA256,
     PINNED_NIC_WTD_CAP, PINNED_NIC_WTD_MAGIC,
 };

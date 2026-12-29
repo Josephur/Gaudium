@@ -36,7 +36,7 @@ decoder=$(tools/rattle/native decoder-check)
 "$decoder" --engine "$engine"
 ```
 
-This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, inputs, build recipe, executable and decoder table budget.
+This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, inputs, build recipe, executable and decoder table budget.
 
 The native driver keeps up to four sets of intermediates per crate in `$CARGO_TARGET_DIR/openrattle/crates-v1` (by default `gaudium/target/openrattle/crates-v1`). Use a private, trusted target directory. Builds with the same compiler, libraries, recipe, settings and sources can share it across checkouts. A change to the CLI alone reuses the engine library. Each hit checks the contents of the private copy, and a missing or damaged set is rebuilt. Checksums detect damage but cannot authenticate a cache from an untrusted builder.
 
@@ -103,9 +103,22 @@ The launching thread waits for a queue waiter to arm its parent-death signal and
 the exec handoff. The native fixtures exercise a full descriptor table, automatic reaping,
 closed streams, inherited signals, both launch paths and repeated failed lookups.
 
-A child starts with the blocked signals of the thread that launches it, in both builds, and with the default action for SIGPIPE. Only a queue waiter differs: SIGTERM is open and has its default action there, so that its owner's stop and the parent-death signal always end it.
+A child inherits the launching thread's signal mask and starts with the default action for SIGPIPE.
+The native OpenRattle launcher also unblocks SIGTERM and restores its default action for a queue
+waiter. The Cargo launcher arms the waiter's parent-death signal and leaves its signal mask unchanged.
 
 Captured helper output is limited to 16 MiB per stream in the native backend. A read failure or overflow stops and reaps the child. Worker sockets and redirected files do not use these capture buffers. The host link and process operations are outside the proof scope.
+
+## Host transfer checks
+
+Run `cargo test --locked -p gaudium-card --test stream_contract` in `gaudium/` to check the Rust intrinsics. For the native OpenRattle build on Linux x86-64, run the following at the project root.
+
+```sh
+stream_check=$(tools/rattle/native stream-check)
+"$stream_check"
+```
+
+Both builds exercise the same copy routine on disjoint buffers around the 16 KiB cutoff, on all 4,096 source and destination alignments modulo 64, and on large transfers. The native build uses an assembly loop for whole lines. The guard bytes check for writes outside the destination. These are unproved host checks and do not measure DMA or device throughput.
 
 ## Isolated video decoder checks
 
@@ -3128,7 +3141,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_VIT_PATCHES` | `engine::direct_vit::qwen_vl::tests::card_times_of_a_picture` (`--ignored`) | The largest picture, in patches, the timed encoder has programs for; 8,192 without it |
 | `GAUDIUM_VIT_REFS` | `card_tower_matches_a_reference` of `engine::gemma4::direct::image::tests` and `engine::inkling2::direct::image::tests` (`--ignored`) | Gemma 4: the output directory of `tests/data/vision/gemma4/make_gemma4_refs.py` for that checkpoint. The test leaves its own soft tokens beside them (`<stem>.got.bf16`, for `cmp_soft.py`). Inkling 2: a directory of pictures `<stem>.png`, each with `<stem>.tower.f32`, the rows a 32-bit run of the original vision tower makes of it. |
 | `GAUDIUM_VIT_IMAGE` | the `card_encoder_matches_the_host` tests of `engine::direct_vit::qwen_vl` and `engine::muse_glimmer::vision` (`--ignored`) | The PPM image those checks shrink to two sizes and encode. |
-| `GAUDIUM_NEMOCHONK_DIR` | `engine::nemochonk::spec::tests::checkpoint_dir_from_env_validates_every_tensor_and_byte` (`--ignored`) | A NemoChonk checkpoint directory (`params.json` and `consolidated.safetensors.index.json`) verified against the tensor and byte catalog of `spec.rs`. |
+| `GAUDIUM_NEMOCHONK_DIR` | `model_spec::nemochonk::tests::checkpoint_dir_from_env_validates_every_tensor_and_byte` (`--ignored`) | A NemoChonk checkpoint directory (`params.json` and `consolidated.safetensors.index.json`) verified against the tensor and byte catalog of `model_spec/nemochonk/`. |
 | `GAUDIUM_NEMO_REF` | `engine::nemochonk::sparse::card_tests::card_dsa_real_nano_block3_against_n1_ref` (`--ignored`, needs the card) | Directory containing per-block 32-bit reference `.npy` dumps for a prompt (`prefill_block_*`, `decode_00_block_*`) compared against real on-card Sparse MQA execution. |
 | `GAUDIUM_PCI` | `engine::nemochonk::cards::prefill_cache::tests` (`--ignored`, needs the card) | Target card PCI address (`domain:bus:device.function`) for ignored cached-prefill single-card tests. |
 | `GAUDIUM_TEKKEN_JSON` | `tokenizer::tekken::tests::real_tekken_json_loads_and_roundtrips`, `server::chat::tests::real_tekken_matches_reference_corpus_token_for_token` (`--ignored`) | Path to a real Tekken v15 `tekken.json` tokenizer file verified for exact roundtrip and cross-checked token for token against a reference corpus. |
@@ -3137,6 +3150,7 @@ or reads it to rewrite a file.
 | `GAUDIUM_NEMO_REF_DIR` | `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference` (`--ignored`, needs the card) | Directory holding 32-bit processor reference vision dumps (`vision/<name>_emb.npy`) for the checkpoint named by `GAUDIUM_NEMO_MODEL`. |
 | `GAUDIUM_NEMO_INPUTS_DIR` | `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference` (`--ignored`, needs the card) | Directory holding input `.npy` (CHW f32) and `.png` pictures corresponding to the dumps under `GAUDIUM_NEMO_REF_DIR`. |
 | `GAUDIUM_NEMO_MAX_PATCHES` | `engine::nemochonk::vision::tests::card_vision_matches_32bit_reference` (`--ignored`, needs the card) | Optional patch-count override for the NemoChonk Direct vision card test (`0` or unset defaults to `(max_image_size / patch_size)^2`, 12,100 patches). |
+| `GAUDIUM_DIRECT_PLANNER` | `tests/direct_planner.rs` (`the_native_planner_answers_as_rust_does`, `--ignored`) | A program that speaks the words of the [Direct planner](direct-planner.md): the test gives it its requests within 384 MiB of address space and takes no answer but the one this build gives. `tools/rattle/planner check` builds the program from the engine's planner files with OpenRattle and runs the test. |
 | `GAUDIUM_UPDATE_KERNEL_SOURCES` | `tests/direct_kernel_sources.rs` | `1` = record the current sources of the pinned Direct kernels in `kernels/tpc/direct_sources.txt`. It takes the rebuilt kernel directory and refuses objects without a pin. |
 | `GAUDIUM_UPDATE_REFERENCE` | `tests/reference_docs.rs` | `1` = rewrite the copy of the help text on this page from the binary instead of failing when it differs. |
 

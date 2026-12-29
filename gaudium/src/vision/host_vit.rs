@@ -1518,17 +1518,6 @@ fn microkernel_6x16_f32_scalar(
     }
 }
 
-fn has_avx2_fma() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
-}
-
 /// Computes `y[m, n] = (add_to_y ? y[m, n] : 0) + a[m, k] @ w^T + bias[n]` across `threads`
 /// workers using dynamic `(m_tile, n_tile)` work stealing.
 pub(crate) fn gemm_bf16_linear(
@@ -1549,7 +1538,7 @@ pub(crate) fn gemm_bf16_linear(
         return;
     }
 
-    let use_avx2 = has_avx2_fma();
+    let use_avx2 = super::cpu::has_avx2_fma();
     let m_tiles = m_rows.div_ceil(MC_TILE);
     let panels_per_ntile = (NC_TILE / NR).max(1);
     let n_tiles = n_panels.div_ceil(panels_per_ntile);
@@ -1721,7 +1710,7 @@ pub(crate) fn attention_rows(
         return;
     }
     let h = nh * dh;
-    let use_avx2 = has_avx2_fma();
+    let use_avx2 = super::cpu::has_avx2_fma();
     let q_tiles = n.div_ceil(ATTN_BQ);
     let total_jobs = nh * q_tiles;
     let workers = threads.min(total_jobs).max(1);

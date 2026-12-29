@@ -24,19 +24,26 @@ SNAPSHOT = ("gaudium_snapshot", "snapshot/src/openrattle.rs")
 FILES = ("gaudium_files", "files/src/lib.rs")
 BOTH = ("gaudium_both", "both/src/lib.rs")
 PROCESS_ASM = "both/src/process/spawn_x86_64.S"
+STREAM_ASM = "card/src/synapse/xfer/stream_x86_64.s"
 TEXT = ("gaudium_text", "text/src/lib.rs")
 PICTURES = ("gaudium_pictures", "pictures/src/lib.rs")
 VIDEO = ("gaudium_video", "video/src/lib.rs")
 ENGINE_LIB = "gaudium"
 CLI = "gaudium_cli"
-ASSEMBLY = (
-    "card/src/synapse/xfer/stream_x86_64.s",
-    "src/prompt_store/crc_x86_64.S",
-    "src/engine/w4/pack/tile_x86_64.S",
-    "src/vision/cpu_x86_64.S",
-    "src/vision/resize_x86_64.S",
-    "src/vision/host_vit/microkernel_x86_64.S",
-)
+# Each leaf is listed under the crate that declares its symbols. The link,
+# source digest and manifest all derive their assembly from this table.
+ASSEMBLY = {
+    BOTH[0]: (PROCESS_ASM,),
+    "gaudium_card": (STREAM_ASM,),
+    "gaudium_stream": (STREAM_ASM,),
+    ENGINE_LIB: (
+        "src/prompt_store/crc_x86_64.S",
+        "src/engine/w4/pack/tile_x86_64.S",
+        "src/vision/cpu_x86_64.S",
+        "src/vision/resize_x86_64.S",
+        "src/vision/host_vit/microkernel_x86_64.S",
+    ),
+}
 TABLE_BYTES = 16 << 20
 MEDIA = [
     SNAPSHOT,
@@ -56,6 +63,10 @@ PROGRAMS = {
         (CLI, "src/main.rs"),
     ],
     "process-check": [BOTH, ("gaudium_process_check", "both/tests/process_contract.rs")],
+    "stream-check": [
+        ("gaudium_stream", "card/src/synapse/xfer/stream.rs"),
+        ("gaudium_stream_check", "card/tests/stream_contract.rs"),
+    ],
     "checkpoint": [
         SNAPSHOT,
         FILES,
@@ -89,7 +100,7 @@ def module_files(directory):
 
 def crate_files(name, entry):
     root = ENGINE / entry
-    if name == "gaudium_tokens" or root.parent.name == "tests":
+    if name in {"gaudium_tokens", "gaudium_stream"} or root.parent.name == "tests":
         yield root
     else:
         for path in module_files(root.parent):
@@ -100,10 +111,10 @@ def crate_files(name, entry):
                 if (top in {"main.rs", "cli", "cli.rs"}) != (name == CLI):
                     continue
             yield path
+    yield from (ENGINE / path for path in ASSEMBLY.get(name, ()))
     if name == "gaudium_pictures":
         yield ENGINE.parent / "third_party/pdf-core14-metrics/metrics.rs"
     if name == ENGINE_LIB:
-        yield from (ENGINE / path for path in ASSEMBLY)
         yield ENGINE / "Cargo.toml"
         yield ENGINE.parent / "third_party/gguf-iq-grids/grids.rs"
         yield ENGINE.parent / "ui/observatory/replay.json"
@@ -183,10 +194,8 @@ _Static_assert(sizeof(pid_t) == 4 && sizeof(struct pollfd) == 8 && POLLIN == 1, 
 """)
 
 
-def assembly_inputs(crates, sdk):
-    # The standalone host contracts need the process leaf even without an SDK.
-    process = (PROCESS_ASM,) if BOTH in crates else ()
-    return process + (tuple(ASSEMBLY) if sdk is not None else ())
+def assembly_inputs(crates):
+    return [path for name, _ in crates for path in ASSEMBLY.get(name, ())]
 
 
 def compile_program(crates, tool, work, binary, sdk=None, cache=None, inputs=None):
@@ -195,7 +204,7 @@ def compile_program(crates, tool, work, binary, sdk=None, cache=None, inputs=Non
     if BOTH in crates:
         check_process_abi(cc)
     interfaces, objects, exports = [], [], []
-    host_objects = [Path("gaudium") / path for path in assembly_inputs(crates, sdk)]
+    host_objects = [Path("gaudium") / path for path in assembly_inputs(crates)]
     if sdk is not None:
         host_objects.insert(0, sdk / native_sdk.ADAPTER)
         try:
@@ -227,7 +236,7 @@ def compile_program(crates, tool, work, binary, sdk=None, cache=None, inputs=Non
         # source folder as written, and embeds input paths in the object.
         args.extend(["--source-folder", f"{name}/."])
         entry = f"./gaudium/{entry}"
-        if name in {"gaudium_base", "gaudium_both", "gaudium_card", ENGINE_LIB, CLI}:
+        if name in {"gaudium_base", "gaudium_both", "gaudium_card", "gaudium_stream", ENGINE_LIB, CLI}:
             args.extend(["--feature", f"{name}/openrattle-native"])
         if name == "gaudium_video" and crates[-1][0] == DECODER_CHECK:
             # Only the contract can spawn intentionally misbehaving decoders.
@@ -309,7 +318,7 @@ def main():
             info["sdk"] = {"source_sha256": native_sdk.SOURCE,
                            "artifacts_sha256": native_sdk.ARTIFACTS}
             info["build_commit"] = os.environ.get("GAUDIUM_BUILD_COMMIT") or None
-        assembly = assembly_inputs(crates, sdk)
+        assembly = assembly_inputs(crates)
         if assembly:
             info["assembly"] = {path: sources[Path("gaudium") / path] for path in assembly}
         if crates[-1][0] in {CLI, DECODER_CHECK}:

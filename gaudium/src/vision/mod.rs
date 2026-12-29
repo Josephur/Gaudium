@@ -27,6 +27,7 @@ use crate::json::{parse_json, JsonValue};
 use crate::model_spec::checked_layers;
 
 pub mod cli;
+pub(crate) mod cpu;
 pub use gaudium_pictures::image::decode;
 pub mod host_vit;
 pub(crate) mod kept;
@@ -34,6 +35,7 @@ pub mod media;
 pub mod mrope;
 pub mod packer;
 pub mod preprocess;
+mod resize;
 pub mod suite;
 pub mod vit;
 

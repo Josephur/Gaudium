@@ -5,10 +5,8 @@ use super::{
     super::{Addrs, Q4Plan, Qwen4Engine, KV_CHUNK},
     resident::Result,
 };
-use crate::synapse::{
-    graph::GraphBuilder,
-    recipe_cache::{sha256_hex, Sha256},
-};
+use crate::graph::GraphBuilder;
+use crate::synapse::recipe_cache::{sha256_hex, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder, File, OpenOptions},
@@ -223,7 +221,7 @@ impl WavePrefill {
 // TODO(rusty-bends-overhaul): The exposed output is exactly the final BF16
 // residual, with its own persistent allocation. The step computes the head too.
 fn check_step_residual(graph: &GraphBuilder, plan: &Q4Plan) -> Result<()> {
-    use crate::synapse::ffi::SynDataType;
+    use crate::graph::DataType as SynDataType;
     let mut specs = graph
         .persistent_tensor_specs()
         .into_iter()
