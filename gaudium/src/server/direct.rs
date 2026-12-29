@@ -528,7 +528,7 @@ mod tests {
             assert!(crate::engine::qwen4::direct::load_with_profile(&eng, &h6, None, Default::default(), None, None).err().unwrap().contains("GAUDIUM_CARDS"));
             assert!(crate::engine::muse_glimmer::direct::load(&eng, &h6, None).err().unwrap().contains("GAUDIUM_CARDS"));
             eng.fp8_calibrate = true;
-            assert!(crate::engine::gemma4::direct::calibrate(&eng, Path::new("h6")).err().unwrap().contains("GAUDIUM_CARDS"));
+            assert!(crate::engine::gemma4::direct::calibrate(&eng, Path::new("h6"), None).err().unwrap().contains("GAUDIUM_CARDS"));
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

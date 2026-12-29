@@ -159,11 +159,15 @@ pub(super) fn print_operator_reference() {
          \x20                                           Compare one resident expert graph with four\n\
          \x20                                           stages using the same BF16 expert capture.\n\
          \x20 gaudium --q4-nic-profile stage <mme-image> <nic-image> <new-dir>\n\
-         \x20                         preflight <dir> | preflight-lanes | probe <dir> <H6>\n\
+         \x20                         preflight <dir> | preflight-lanes |\n\
+         \x20                         preflight-own <stock|reports> | probe <dir> <H6>\n\
          \x20                       Stage a private stock-scheduler profile or verify its\n\
          \x20                       process-local SCAL settings offline. preflight-lanes\n\
          \x20                       checks the firmware several Qwen4 lanes would open with\n\
-         \x20                       when no --q4-direct-nic is given. Only probe opens\n\
+         \x20                       when no --q4-direct-nic is given, preflight-own the\n\
+         \x20                       images the program was started on, as the measuring of\n\
+         \x20                       FP8 scales opens them: a stock matrix engine or, for\n\
+         \x20                       models with routed experts, Reports. Only probe opens\n\
          \x20                       the leased card for NIC discovery and segmented HBM.\n\
          \x20 gaudium --q4-v5-experts <hbm|sram> <capture> <kernels>\n\
          \x20                                           Check one BF16 expert layer and its sum on\n\
