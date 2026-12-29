@@ -1,6 +1,6 @@
 //! Native Linux subprocesses. The pinned OpenRattle library can build commands,
-//! but does not yet start them on Linux. Keep all code in the parent. The
-//! platform's spawn implementation applies the descriptor actions in the child.
+//! but does not yet start them on Linux. The parent prepares the launch.
+//! Only the Linux assembly routine runs between cloning and exec in the child.
 //!
 //! Every launch returns the kernel's handle to its child together with the
 //! child. Signals and waits go through that handle, so they need no new
@@ -407,9 +407,9 @@ fn await_exec(pipe: io::PipeReader) -> io::Result<()> {
     }
 }
 
-// posix_spawn cannot install a Linux parent-death signal. Only a queue
-// waiter re-enters the current image under this private argv[0]. It arms
-// the signal before replacing itself with the queue tool, retaining the PID.
+// Only a queue waiter re-enters the current image under this private
+// argv[0]. It arms the parent-death signal before replacing itself with
+// the queue tool, retaining the PID.
 const WAITER: &str = "gaudium/queue-waiter";
 
 /// Call before starting the normal engine, registering handlers or opening
