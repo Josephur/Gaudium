@@ -5,12 +5,13 @@ use super::engine::{admit, card_bytes};
 use super::plan::TILE;
 use super::runtime::{Beside, Resident, Result};
 use crate::engine::direct_calibrate::Calibration;
-use crate::engine::direct_close::{both, keep_closed, Teardown};
+use crate::engine::direct_close::{keep_closed, release_and_close, Teardown};
 use crate::engine::direct_load::WeightFiles;
 use crate::engine::direct_owner::Owner;
 use crate::engine::fp8_graph::{ActCalibrator, MeasuresScales, WeightPrecision};
 use crate::engine::{EngineConfig, GenReport};
 use g2cf_exec::runtime::dag::PreparedDag;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -77,20 +78,22 @@ impl MeasuresScales for Measure {
     }
 }
 
-/// Releases the programs `own` of `res` and then closes it, also behind a release that failed. Whatever
-/// failed is noted in `teardown`.
-// TODO(rusty-bends-overhaul): the close always runs, and `teardown` stays empty only if nothing failed.
-fn end<R, P>(mut res: R, own: Vec<P>, mut release: impl FnMut(&mut R, P) -> Result<()>, close: impl FnOnce(R) -> Result<()>, teardown: &Teardown) {
-    let released = own.into_iter().try_for_each(|p| release(&mut res, p));
-    if let Err(e) = both(released, close(res)) {
-        eprintln!("[gaudium] {}", keep_closed(teardown, format!("Gemma 4 Direct calibration close: {e}")));
+/// Record cleanup failures before attempting to report them during drop.
+// TODO(rusty-bends-overhaul): release every observer and close once. Any failure prevents publication.
+fn end<R, P>(
+    res: R, own: Vec<P>, release: impl FnMut(&mut R, P) -> Result<()>, close: impl FnOnce(R) -> Result<()>,
+    teardown: &Teardown, mut diagnostics: impl Write,
+) {
+    if let Err(e) = release_and_close([], res, own, release, close) {
+        let why = keep_closed(teardown, format!("Gemma 4 Direct calibration close: {e}"));
+        let _ = writeln!(diagnostics, "[gaudium] {why}");
     }
 }
 
 impl Drop for Measure {
     fn drop(&mut self) {
         let Some(res) = self.res.take() else { return };
-        end(res, std::mem::take(&mut self.own), Resident::release, Resident::close, &self.teardown);
+        end(res, std::mem::take(&mut self.own), Resident::release, Resident::close, &self.teardown, std::io::stderr());
         self.owner.live.set_phase("idle", "closed");
     }
 }
@@ -99,33 +102,41 @@ impl Drop for Measure {
 mod tests {
     use super::*;
 
-    /// Both steps run whichever fails, and the note that keeps a table from being written holds each error.
     #[test]
-    fn a_failed_release_and_a_failed_close_are_both_told_once() {
-        const RELEASE: &str = "release of program 1: completion timeout";
+    fn every_observer_is_released_before_close_even_after_failures() {
+        const FIRST: &str = "observer 0 timed out";
+        const LAST: &str = "observer 2 still busy";
         const CLOSE: &str = "D2H did not drain";
         for (release, close, left) in [
-            (None, None, None),
-            (Some(RELEASE), None, Some(RELEASE.to_owned())),
-            (None, Some(CLOSE), Some(CLOSE.to_owned())),
-            (Some(RELEASE), Some(CLOSE), Some(format!("{RELEASE}; then {CLOSE}"))),
+            ([None; 3], None, None),
+            ([Some(FIRST), None, None], None, Some(FIRST.to_owned())),
+            ([None; 3], Some(CLOSE), Some(CLOSE.to_owned())),
+            ([Some(FIRST), None, Some(LAST)], None, Some(format!("{FIRST}; then {LAST}"))),
+            ([Some(FIRST), None, Some(LAST)], Some(CLOSE), Some(format!("{FIRST}; then {LAST}; then {CLOSE}"))),
+            ([Some(FIRST); 3], Some(FIRST), Some(FIRST.to_owned())),
+            // The resident close can repeat a cause and add another one.
+            ([Some(FIRST), None, Some(LAST)], Some("observer 0 timed out; then D2H did not drain"), Some(format!("{FIRST}; then {LAST}; then {CLOSE}"))),
         ] {
             let ends = |failure: Option<&str>| failure.map_or(Ok(()), |e| Err(e.into()));
             let (mut ran, teardown) = (vec![], Teardown::default());
+            // A short write followed by WriteZero must not panic during drop or hide a failure.
+            let mut diagnostics = [0; 1];
             end(
                 &mut ran,
-                vec![0, 1],
+                vec![0, 1, 2],
                 |ran, p| {
                     ran.push(format!("release {p}"));
-                    ends(release.filter(|_| p == 1))
+                    ends(release[p])
                 },
                 |ran| {
                     ran.push("close".into());
                     ends(close)
                 },
                 &teardown,
+                &mut diagnostics[..],
             );
-            assert_eq!(ran, ["release 0", "release 1", "close"]);
+            assert_eq!(ran, ["release 0", "release 1", "release 2", "close"]);
+            assert_eq!(diagnostics[0] != 0, left.is_some());
             assert_eq!(*teardown.lock().unwrap(), left.map(|e| format!("Gemma 4 Direct calibration close: {e}")));
         }
     }

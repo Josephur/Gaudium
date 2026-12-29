@@ -13,6 +13,7 @@ use super::reuse::{Kept, INTERVAL};
 use super::program::{chunk_runs, coarse, groups, units, chunks_of, Emit, Prog, Unit, RUN};
 use crate::engine::direct_abi::TableTexts;
 use crate::engine::direct_calibrate::{Calibration, Site};
+use crate::engine::direct_close::release_and_close;
 use crate::engine::direct_row_list::Lister;
 use super::audio::{AudioTower, DirectAudio};
 use crate::engine::direct_spare::{saving_order, sizes, ByWidth, LeftOut};
@@ -1786,18 +1787,13 @@ impl Resident {
         Ok(self.session.release(p)?)
     }
 
-    /// Releases every program and drains and closes the session.
+    /// Releases every program and drains and closes the session, also behind a step that failed.
     pub(crate) fn close(mut self) -> Result<()> {
         // The readers settle before a program or the session is released.
         let taps = self.taps.take().map_or(Ok(()), |t| t.close(None));
-        let taps = taps.and(self.lane_taps.take().map_or(Ok(()), LaneTaps::close));
+        let lane_taps = self.lane_taps.take().map_or(Ok(()), LaneTaps::close);
         if let Some(s) = self.stage.take() {
             s.release(&mut self.session);
-        }
-        if let Some(p) = self.progs.take() {
-            for d in p.all() {
-                let _ = self.session.release(d);
-            }
         }
         if let Some(vit) = self.vit.take() {
             vit.release(&mut self.session);
@@ -1805,8 +1801,8 @@ impl Resident {
         if let Some(encoder) = self.hearing.take() {
             encoder.release(&mut self.session);
         }
-        self.session.close()?;
-        Ok(taps?)
+        let programs = self.progs.take().into_iter().flat_map(Programs::all);
+        release_and_close([taps, lane_taps], self.session, programs, DagSession::release, DagSession::close)
     }
 }
 

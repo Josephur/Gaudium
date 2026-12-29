@@ -2397,7 +2397,9 @@ impl BatchEngine {
         }
         let _ = self.session.release(self.readout_dag);
         if let Some(p) = self.prompts.take() {
-            p.dags.release(&mut self.session);
+            for d in p.dags.all() {
+                let _ = self.session.release(d);
+            }
             p.stage.release(&mut self.session);
         }
         if let Some(d) = self.drafts.take() {
