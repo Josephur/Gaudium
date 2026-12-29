@@ -1,5 +1,6 @@
 """Local, checked OpenRattle intermediates. Never reuse the host link."""
 
+from collections import Counter
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -12,6 +13,10 @@ import tempfile
 
 import identity
 
+RECORD = "artifacts.json"
+VARIANTS = 4  # of one crate
+MAX_BYTES = 2 << 30  # of the whole cache
+
 
 def digest(*inputs):
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
@@ -21,30 +26,69 @@ def outputs(name):
     return [Path(f"{name}.{ext}") for ext in identity.STD_EXTENSIONS]
 
 
+def is_folder(path):
+    try:
+        return stat.S_ISDIR(path.lstat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def discard(path):
+    if is_folder(path):
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
 @contextmanager
-def locked(path):
-    """Serialize restores, replacements and eviction for one crate."""
-    path.mkdir(mode=0o700, exist_ok=True)
+def locked(path, mode=fcntl.LOCK_EX):
+    """Hold the lock of a folder that only this user can enter."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
         if info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise PermissionError(f"expected a private cache directory at {path}")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+            raise PermissionError(f"expected a private folder at {path}")
+        fcntl.flock(fd, mode)
         yield
     finally:
         os.close(fd)
 
 
-def regular(path):
-    return stat.S_ISREG(path.lstat().st_mode)
+@contextmanager
+def workspace(target):
+    """A private build folder, locked while its build lives.
+
+    A killed build cannot remove its folder. The next build does, and leaves
+    the folders of running builds alone.
+    """
+    root = target / "work-v1"
+    with locked(root):
+        for path in root.iterdir():
+            try:
+                with locked(path, fcntl.LOCK_EX | fcntl.LOCK_NB):
+                    shutil.rmtree(path, ignore_errors=True)
+            except BlockingIOError:
+                pass
+        work = Path(tempfile.mkdtemp(dir=root))
+        fd = os.open(work, os.O_DIRECTORY)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        yield work
+    finally:
+        shutil.rmtree(work)
+        os.close(fd)
 
 
 class CrateCache:
-    """Keep four variants of each crate in the builder's own target tree."""
+    """Crate outputs by key, for every checkout that names the same folder.
 
-    def __init__(self, target, work, tool, recipe):
-        self.root = target / "crates-v1"
+    One lock covers the cache. Builders copy entries out under a shared lock,
+    and only an exclusive lock replaces or evicts them.
+    """
+
+    def __init__(self, folder, work, tool, recipe):
+        self.root = folder / "crates-v1"
         with locked(self.root):
             pass
         self.work = work
@@ -57,57 +101,72 @@ class CrateCache:
         # Every preceding crate is passed to this invocation, including its
         # codegen exports. Include their keys even if the public ABI is stable.
         self.chain = digest(self.chain, name, source, flags, sdk)
-        parent = self.root / name
-        entry = parent / self.chain
-        with locked(parent):
+        entry = self.root / name / self.chain
+        with locked(self.root, fcntl.LOCK_SH):
             try:
-                if stat.S_ISDIR(entry.lstat().st_mode) and self._copy(entry, name):
+                if is_folder(entry.parent) and is_folder(entry) and self._copy(entry, name):
+                    os.utime(entry)  # eviction removes the entries used longest ago
                     return True
-            except (OSError, ValueError, identity.IdentityError):
+            except (OSError, identity.IdentityError):
                 # A partial or corrupt entry is a miss. Nothing from it has
                 # been passed to the compiler.
                 pass
         self.pending.append((entry, name))
         return False
 
+    @staticmethod
+    def _record(folder, key, name):
+        return json.dumps({"key": key, "sha256": identity.sha256_tree(folder, outputs(name))}).encode()
+
     def _copy(self, entry, name):
-        record = entry / "artifacts.json"
-        if not regular(record) or record.stat().st_size > 4096:
-            return False
-        manifest = json.loads(record.read_bytes())
-        if not isinstance(manifest, dict) or manifest.get("key") != entry.name:
-            return False
-        files = outputs(name)
         with tempfile.TemporaryDirectory(dir=self.work) as temp:
             stage = Path(temp)
-            for path in files:
-                if not regular(entry / path):
+            for path in [RECORD, *outputs(name)]:
+                if not stat.S_ISREG((entry / path).lstat().st_mode):
                     return False
                 shutil.copyfile(entry / path, stage / path)
-            if identity.sha256_tree(stage, files) != manifest.get("sha256"):
+            # Check the private copy, which is what the compiler reads.
+            if (stage / RECORD).read_bytes() != self._record(stage, entry.name, name):
                 return False
-            for path in files:
+            for path in outputs(name):
                 (stage / path).replace(self.work / path)
         return True
 
     def publish(self):
         """Consume intermediates only after linking and input revalidation."""
-        for entry, name in self.pending:
-            parent = entry.parent
-            with locked(parent), tempfile.TemporaryDirectory(dir=parent) as temp:
-                stage = Path(temp) / "new"
-                stage.mkdir()
-                files = outputs(name)
-                for path in files:
-                    (self.work / path).replace(stage / path)
-                record = {"key": entry.name, "sha256": identity.sha256_tree(stage, files)}
-                (stage / "artifacts.json").write_text(json.dumps(record))
-                if entry.exists() or entry.is_symlink():
-                    entry.replace(Path(temp) / "previous")
-                stage.replace(entry)
-                variants = [p for p in parent.iterdir() if p != entry
-                            and identity.HEX64_RE.fullmatch(p.name)
-                            and stat.S_ISDIR(p.lstat().st_mode)]
-                for stale in sorted(variants, key=lambda p: p.stat().st_mtime_ns, reverse=True)[3:]:
-                    shutil.rmtree(stale)
+        with locked(self.root):
+            for entry, name in self.pending:
+                with tempfile.TemporaryDirectory(dir=self.root, prefix=".new-") as temp:
+                    stage = Path(temp) / "new"
+                    stage.mkdir()
+                    for path in outputs(name):
+                        shutil.move(self.work / path, stage / path)
+                    (stage / RECORD).write_bytes(self._record(stage, entry.name, name))
+                    if entry.parent.is_symlink():
+                        entry.parent.unlink()
+                    entry.parent.mkdir(exist_ok=True)
+                    if entry.exists() or entry.is_symlink():
+                        entry.replace(Path(temp) / "previous")
+                    stage.replace(entry)
+            self._evict()
         self.pending.clear()
+
+    def _evict(self):
+        """Keep the entries used last, within both limits, and nothing else."""
+        entries = [entry for crate in self.root.iterdir() if is_folder(crate)
+                   for entry in crate.iterdir()]
+        entries.sort(key=lambda path: path.lstat().st_mtime_ns, reverse=True)
+        kept, total = Counter(), 0
+        for entry in entries:
+            size = MAX_BYTES + 1
+            if is_folder(entry) and identity.HEX64_RE.fullmatch(entry.name):
+                size = sum(path.lstat().st_size for path in entry.iterdir())
+            if kept[entry.parent] == VARIANTS or total + size > MAX_BYTES:
+                discard(entry)
+            else:
+                kept[entry.parent] += 1
+                total += size
+        # No other build holds the lock, so a stage left here has no owner.
+        for crate in self.root.iterdir():
+            if crate not in kept:
+                discard(crate)
