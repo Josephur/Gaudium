@@ -5,11 +5,7 @@ use crate::{
         graphs,
         tests::spec_35b,
     },
-    synapse::{
-        ffi::SynDataType,
-        graph::{GraphBuilder, TensorId},
-        ops::u32_params,
-    },
+    graph::{ops::u32_params, DataType as SynDataType, GraphBuilder, TensorId},
 };
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE, SRAM_BYTES},
@@ -39,6 +35,7 @@ fn graph(rows: Rows) -> GraphBuilder {
         true,
         &[],
     )
+    .into()
 }
 
 // Bind every operand of the real graph to its own cache-aligned span.

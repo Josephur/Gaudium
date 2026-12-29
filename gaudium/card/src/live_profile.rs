@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::card_meter::Counted;
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::GraphBuilder;
 
 mod parts;
 #[cfg(test)]

@@ -161,7 +161,7 @@ fn the_first_model_follows_a_remembered_one_that_failed_by_itself_and_nothing_el
     let e = build_embed_harness(&[("first", false, None), ("last", false, None)], 4096, 64, 1, Vec::new(), None);
     let state = &e.h.state;
     let never = || false;
-    let fail = || state.ensure_loaded_using(1, true, &never, &never, |_| Err("broken".into())).unwrap_err();
+    let fail = || state.ensure_loaded_using(1, true, &never, &|_| true, |_| Err("broken".into())).unwrap_err();
     let after = || state.after_failure(1);
     let next = || {
         let After::Load(idx, number) = after() else { panic!("the first model is not asked for") };
@@ -188,7 +188,7 @@ fn the_first_model_follows_a_remembered_one_that_failed_by_itself_and_nothing_el
     let (running, runs) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         let load = scope.spawn(move || {
-            let ended = state.ensure_loaded_using(1, true, &never, &never, |cfg| {
+            let ended = state.ensure_loaded_using(1, true, &never, &|_| true, |cfg| {
                 running.send(()).unwrap();
                 while !cfg.load_stop.asked() {
                     std::thread::sleep(std::time::Duration::from_millis(1));
@@ -212,7 +212,7 @@ fn the_first_model_follows_a_remembered_one_that_failed_by_itself_and_nothing_el
 fn a_load_of_the_start_gives_way_to_what_is_asked_after_it() {
     let harness = || build_embed_harness(&[("first", false, None), ("last", false, None)], 4096, 64, 1, Vec::new(), None);
     let person = |model: &str| Pick { model: model.into(), disabled: 0, client: String::new(), person: true };
-    let broken = |state: &AppState| state.ensure_loaded_using(1, true, &|| false, &|| false, |_| Err("broken".into())).unwrap_err();
+    let broken = |state: &AppState| state.ensure_loaded_using(1, true, &|| false, &|_| true, |_| Err("broken".into())).unwrap_err();
     // `meanwhile` runs while the load has to wait for the card
     let run = |state: &AppState, ask: Ask, meanwhile: &dyn Fn()| {
         std::thread::scope(|scope| {
@@ -2664,12 +2664,15 @@ mod direct_binding {
 
     /// An unusable default (first-load Qwen3.8 with `Fp8All`, no scale table, and a card queue)
     /// must not block an explicit supported BF16 registration or discard an accepted alias with
-    /// a saved BF16 choice and saved context on restore.
+    /// a saved BF16 choice and saved context on restore, and capacity probing must only run on
+    /// the effective BF16 selection (never before fast format rejections or on the unusable default).
     #[test]
     fn an_unusable_default_never_blocks_a_supported_explicit_or_saved_load() {
+        use crate::engine::direct_hbm::TEST_CARD_BYTES;
         use crate::engine::first_scales::needed;
         use crate::engine::fp8_graph::WeightPrecision;
-        use crate::server::registry::register;
+        use crate::server::registry::{register_with_capacity, restore_from_with_capacity};
+        use std::cell::Cell;
         if alone_with(&[(ALONE_KEY, "unusable-default")]).is_some() {
             return;
         }
@@ -2691,22 +2694,69 @@ mod direct_binding {
         // Without overriding the unusable default, queued FP8 is still refused.
         let plain_req = json::parse_json(&base_line).unwrap();
         assert!(add_with(&mut cfg.clone(), &reg, &plain_req, Some(&mut of()), true).unwrap_err().contains("activation-scale table"));
-        // Explicit FP8 under the queue is also still refused.
+        // Explicit FP8 under the queue is refused before probing card capacity.
+        let fp8_probes = Cell::new(0usize);
         let fp8_req = json::parse_json(&base_line.replace('}', &format!(",\"formats\":{fp8}}}"))).unwrap();
-        let fp8_err = register(&cfg, &reg, &fp8_req, Some(&mut of()), fp8_req.get("formats"), &[], &|| Ok(())).unwrap_err();
+        let fp8_err = register_with_capacity(
+            &cfg,
+            &reg,
+            &fp8_req,
+            Some(&mut of()),
+            fp8_req.get("formats"),
+            &[],
+            &|| Ok(()),
+            &|_| {
+                fp8_probes.set(fp8_probes.get() + 1);
+                Ok(Some(TEST_CARD_BYTES))
+            },
+        )
+        .unwrap_err();
         assert!(fp8_err.contains("table of scales") || fp8_err.contains("activation-scale table"), "{fp8_err}");
+        assert_eq!(fp8_probes.get(), 0, "missing scale table must reject before probing capacity");
 
-        // Explicit BF16 weights + BF16 K/V overrides the unusable default and persists both lines.
+        // Explicit BF16 weights + BF16 K/V overrides the unusable default, probes capacity ONLY
+        // on the effective BF16 configuration, and persists both lines.
+        let bf16_probes = Cell::new(0usize);
         let bf16_req = json::parse_json(&base_line.replace('}', &format!(",\"formats\":{bf16}}}"))).unwrap();
-        let lines = register(&cfg, &reg, &bf16_req, Some(&mut of()), bf16_req.get("formats"), &[], &|| Ok(())).unwrap();
+        let lines = register_with_capacity(
+            &cfg,
+            &reg,
+            &bf16_req,
+            Some(&mut of()),
+            bf16_req.get("formats"),
+            &[],
+            &|| Ok(()),
+            &|seen| {
+                bf16_probes.set(bf16_probes.get() + 1);
+                let own = &seen.per_model.iter().find(|(k, _)| k == "q38").unwrap().1;
+                assert_eq!(own.precision, Some(WeightPrecision::Bf16), "capacity spy must see effective BF16 weights");
+                assert_eq!(own.kv_dtype, Some(crate::verified::KvDtype::KvBf16), "capacity spy must see effective BF16 KV");
+                Ok(Some(TEST_CARD_BYTES))
+            },
+        )
+        .unwrap();
+        assert_eq!(bf16_probes.get(), 1);
         assert_eq!(lines.lines().count(), 2, "must persist explicit BF16 choice over unusable default: {lines}");
 
-        // Active restore with that BF16 choice and a valid saved context preserves the accepted alias.
+        // Active restore with that BF16 choice and a valid saved context preserves the accepted alias
+        // and only probes capacity on the effective BF16 + saved-context configuration.
         let active_with_ctx = format!("{lines}\n{{\"context\":16384,\"id\":\"q38\"}}\n");
         publish(&reg, "active", &active_with_ctx).unwrap();
+        let restore_probes = Cell::new(0usize);
         let mut restored = cfg.clone();
         let mut sel = of();
-        assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut sel)), Ok(false));
+        assert_eq!(
+            restore_from_with_capacity(&mut restored, &reg, Some(&mut sel), &|seen| {
+                restore_probes.set(restore_probes.get() + 1);
+                let own = &seen.per_model.iter().find(|(k, _)| k == "q38").unwrap().1;
+                assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+                assert_eq!(own.kv_dtype, Some(crate::verified::KvDtype::KvBf16));
+                assert_eq!(own.max_ctx, Some(16384));
+                Ok(Some(TEST_CARD_BYTES))
+            }),
+            Ok(false)
+        );
+        assert_eq!(restore_probes.get(), 1);
         assert_eq!(ids_of(&restored), ["first", "q38"]);
         assert_eq!(ctx_of(&restored, "q38"), Some(16384));
         assert!(sel.owner_for("q38").is_some());
@@ -2927,5 +2977,654 @@ mod direct_binding {
         let own = &restored.per_model.iter().find(|(k, _)| k == "q3-spine").unwrap().1;
         assert_eq!(own.draft_model.as_deref(), Some(spine.as_path()));
         assert_eq!(own.formats_lost, None);
+    }
+
+    /// A first-load Gemma 4 FP8 server with `--observatory` and a valid serving `--direct-nic`
+    /// profile must plan BF16 calibration under standalone child NIC options (neither observatory
+    /// nor `--direct-nic`), never failing calibration preflight with "needs a staged NIC profile".
+    #[test]
+    fn first_load_gemma_calibration_preflight_ignores_serving_observatory_options() {
+        use crate::engine::direct_hbm::{limit_of, SCAL_POOLS, TEST_CARD_BYTES};
+        use crate::engine::first_scales::needed;
+        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::server::direct::measure_first_unpreflighted;
+        use crate::server::registry::{add_with_capacity, restore_from_with_capacity};
+        use std::cell::Cell;
+        if alone_with(&[(ALONE_KEY, "gemma-cal-obs")]).is_some() {
+            return;
+        }
+        crate::nic::options::configure(crate::nic::options::Options {
+            observatory: true,
+            ..Default::default()
+        });
+        assert!(crate::nic::options::get().observatory);
+
+        let (root, reg, _q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("gemma-cal-obs");
+        let nic_profile = root.0.join("gemma-nic");
+        fs::create_dir_all(&nic_profile).unwrap();
+        let gemma_dir = root.0.join("models/gemma-fp8-obs");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+        cfg.per_model.push((
+            "gemma".into(),
+            ModelRunOptions {
+                precision: Some(WeightPrecision::Fp8),
+                max_ctx: Some(8192),
+                parallel: Some(1),
+                ..Default::default()
+            },
+        ));
+        let mut cal_cfg = crate::engine::EngineConfig::new(gemma_dir.clone(), PathBuf::new());
+        cal_cfg.precision = WeightPrecision::Bf16;
+        cal_cfg.fp8_calibrate = true;
+        cal_cfg.prefix_slots = 0;
+        let bf16_cal_bytes = crate::engine::gemma4::direct::calibration_bytes(&cal_cfg, None).unwrap();
+
+        let ids = ["first".to_string()];
+        let g4_ids = ["gemma".to_string()];
+        let defaults = DirectDefaults {
+            h6: Some(common_h6.clone()),
+            stock_nic: Some(nic_profile.clone()),
+            ..Default::default()
+        };
+        let mut q3_owners = q3_owner(&ids, q3_h6.clone());
+        q3_owners[0].as_mut().unwrap().profile = Some(nic_profile.clone());
+        let of = || Selection::from_owners(&q3_owners, defaults.clone(), None, None);
+
+        let mut startup_cfg = cfg.clone();
+        startup_cfg.models.push(ModelSpecEntry { id: "gemma".into(), dir: gemma_dir.clone() });
+        let mut owners = q3_owner(&ids, q3_h6);
+        owners[0].as_mut().unwrap().profile = Some(nic_profile.clone());
+        owners[3] = Some(DirectAliases {
+            ids: &g4_ids,
+            h6: common_h6,
+            profile: Some(nic_profile),
+        });
+        crate::server::direct::prepare(&mut startup_cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+        assert!(needed(&engine_of(&startup_cfg, "gemma")));
+
+        let fp8_bytes = {
+            let sel = Selection::from_owners(&owners, defaults.clone(), None, None);
+            let _scope = crate::server::direct::scope_selection(&sel);
+            crate::server::direct::plan(&mut startup_cfg.clone(), "gemma", None).unwrap().unwrap().bytes
+        };
+        let mid_usable = fp8_bytes + (bf16_cal_bytes - fp8_bytes) / 2;
+        let mid_card = mid_usable + SCAL_POOLS;
+        assert!(fp8_bytes < limit_of(mid_card) && limit_of(mid_card) < bf16_cal_bytes);
+
+        let measured = Cell::new(0);
+        let run_measure = |room: u64| {
+            measured.set(0);
+            measure_first_unpreflighted(
+                &startup_cfg,
+                &owners,
+                [None, None],
+                &|_| Ok(Some(room)),
+                &|_, _, _| {
+                    measured.set(measured.get() + 1);
+                    Ok(())
+                },
+            )
+        };
+
+        // Full card with observatory + serving NIC profile: calibration preflight succeeds.
+        assert!(run_measure(TEST_CARD_BYTES).unwrap().is_empty());
+        assert_eq!(measured.get(), 1);
+        let gemma_line = add_line("gemma", &gemma_dir, 8192);
+        let gemma_req = json::parse_json(&gemma_line).unwrap();
+        assert!(add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_| Ok(Some(TEST_CARD_BYTES))).is_ok());
+
+        // Mid card still fails specifically on BF16 calibration capacity (never on NIC profile).
+        let mid_err = run_measure(mid_card).unwrap_err();
+        assert_eq!(measured.get(), 0);
+        assert!(mid_err.contains("BF16") && !mid_err.contains("staged NIC profile"), "{mid_err}");
+        let add_mid_err = add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_| Ok(Some(mid_card))).unwrap_err();
+        assert!((add_mid_err.contains("BF16") || add_mid_err.contains("HBM")) && !add_mid_err.contains("staged NIC profile"), "{add_mid_err}");
+
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
+        let mut ok_cfg = cfg.clone();
+        let mut ok_sel = of();
+        assert_eq!(restore_from_with_capacity(&mut ok_cfg, &reg, Some(&mut ok_sel), &|_| Ok(Some(TEST_CARD_BYTES))), Ok(true));
+        // Serving process observatory option must remain untouched after calibration preflight.
+        assert!(crate::nic::options::get().observatory);
+    }
+
+    /// When a Gemma 4 alias has an unusable queued FP8 default with `--draft-model` and
+    /// `--draft-beside`, applying an explicit or saved BF16 choice with the same primary drafter
+    /// must preserve `--draft-beside`, while changing the primary drafter must clear it.
+    #[test]
+    fn unusable_default_preserves_draft_beside_when_primary_drafter_is_unchanged() {
+        use crate::engine::direct_hbm::TEST_CARD_BYTES;
+        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::server::registry::register_with_capacity;
+        if alone_with(&[(ALONE_KEY, "gemma-draft-beside")]).is_some() {
+            return;
+        }
+        let (root, reg, _q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("gemma-draft-beside");
+        let gemma_dir = root.0.join("models/gemma-dual");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+        let assistant = root.0.join("models/gemma-assistant");
+        write_checkpoint(&assistant, super::super::formats_tests::GEMMA_ASSISTANT);
+        let dflash = root.0.join("models/gemma-dflash2");
+        write_checkpoint(&dflash, crate::engine::gemma4::spec::dflash::tests::CFG_31B);
+
+        cfg.card_queue = Some(crate::server::card_queue::tests::test_config(&root.0));
+        cfg.per_model.push((
+            "gemma".into(),
+            ModelRunOptions {
+                precision: Some(WeightPrecision::Fp8All),
+                draft_model: Some(assistant.clone()),
+                draft_beside: Some(dflash.clone()),
+                parallel: Some(1),
+                ..Default::default()
+            },
+        ));
+        let ids = ["first".to_string()];
+        let defaults = DirectDefaults { h6: Some(common_h6), ..Default::default() };
+        let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), defaults.clone(), None, None);
+
+        let base_line = add_line("gemma", &gemma_dir, 8192);
+        let same_primary = format!(
+            r#"{{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"{}","draft":"bf16"}}"#,
+            assistant.display()
+        );
+        let req = json::parse_json(&base_line.replace('}', &format!(",\"formats\":{same_primary}}}"))).unwrap();
+        let lines = register_with_capacity(
+            &cfg,
+            &reg,
+            &req,
+            Some(&mut of()),
+            req.get("formats"),
+            &[root.0.join("models")],
+            &|| Ok(()),
+            &|seen| {
+                let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+                assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+                assert_eq!(own.draft_model.as_deref(), Some(assistant.as_path()));
+                assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()), "effective config must keep draft_beside");
+                Ok(Some(TEST_CARD_BYTES))
+            },
+        )
+        .unwrap();
+        assert_eq!(lines.lines().count(), 2, "{lines}");
+
+        // Active restore with BF16 and the same primary drafter preserves `draft_beside`.
+        publish(&reg, "active", &format!("{lines}\n")).unwrap();
+        let mut restored = cfg.clone();
+        let mut sel = of();
+        assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut sel)), Ok(false));
+        let own = &restored.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+        assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+        assert_eq!(own.draft_model.as_deref(), Some(assistant.as_path()));
+        assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()));
+        assert_eq!(own.formats_lost, None);
+
+        // Changing the primary drafter (e.g. to none or to the block drafter) clears `draft_beside`.
+        for (drafter, draft_fmt, expected_model) in [
+            ("none".to_string(), "null", None),
+            (dflash.display().to_string(), "\"bf16\"", Some(dflash.as_path())),
+        ] {
+            let changed = format!(
+                "{base_line}\n{{\"formats\":{{\"weights\":\"bf16\",\"keys\":\"bf16\",\"values\":\"bf16\",\"drafter\":\"{drafter}\",\"draft\":{draft_fmt}}},\"id\":\"gemma\"}}\n"
+            );
+            publish(&reg, "active", &changed).unwrap();
+            let mut next_cfg = cfg.clone();
+            let mut next_sel = of();
+            assert_eq!(restore_from_with(&mut next_cfg, &reg, Some(&mut next_sel)), Ok(false));
+            let own = &next_cfg.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+            assert_eq!(own.draft_model.as_deref(), expected_model);
+            assert_eq!(own.draft_beside, None, "changing primary drafter must clear draft_beside");
+        }
+
+        // Canonical path equivalence: `--draft-model` via symlink while saved/requested BF16 choice
+        // names the real assistant directory (and vice versa) must admit and preserve `draft_beside`,
+        // while a genuinely different assistant directory must switch `draft_model` and clear `draft_beside`.
+        #[cfg(unix)]
+        {
+            let link_assistant = root.0.join("models/current-assistant");
+            std::os::unix::fs::symlink(&assistant, &link_assistant).unwrap();
+            let other_assistant = root.0.join("models/other-assistant");
+            write_checkpoint(&other_assistant, super::super::formats_tests::GEMMA_ASSISTANT);
+
+            let mut link_cfg = cfg.clone();
+            link_cfg.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.draft_model =
+                Some(link_assistant.clone());
+
+            // 1. Restore saved BF16 naming the real directory when `--draft-model` is a symlink.
+            let saved_real = format!(
+                "{base_line}\n{{\"formats\":{same_primary},\"id\":\"gemma\"}}\n"
+            );
+            publish(&reg, "active", &saved_real).unwrap();
+            let mut restored_link = link_cfg.clone();
+            let mut sel_link = of();
+            assert_eq!(restore_from_with(&mut restored_link, &reg, Some(&mut sel_link)), Ok(false));
+            let own = &restored_link.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+            assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+            assert_eq!(own.draft_model.as_deref(), Some(link_assistant.as_path()));
+            assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()));
+            assert_eq!(own.formats_lost, None);
+
+            // 2. Live registration naming the real directory when `--draft-model` is a symlink.
+            let link_lines = register_with_capacity(
+                &link_cfg,
+                &reg,
+                &req,
+                Some(&mut of()),
+                req.get("formats"),
+                &[root.0.join("models")],
+                &|| Ok(()),
+                &|seen| {
+                    let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+                    assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+                    assert_eq!(own.draft_model.as_deref(), Some(link_assistant.as_path()));
+                    assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()));
+                    Ok(Some(TEST_CARD_BYTES))
+                },
+            )
+            .unwrap();
+            assert_eq!(link_lines.lines().count(), 2, "{link_lines}");
+
+            // 3. Reverse direction: `--draft-model` is the real directory, saved BF16 names the symlink.
+            let saved_link = format!(
+                "{base_line}\n{{\"formats\":{{\"weights\":\"bf16\",\"keys\":\"bf16\",\"values\":\"bf16\",\"drafter\":\"{}\",\"draft\":\"bf16\"}},\"id\":\"gemma\"}}\n",
+                link_assistant.display()
+            );
+            publish(&reg, "active", &saved_link).unwrap();
+            let mut restored_real = cfg.clone();
+            let mut sel_real = of();
+            assert_eq!(restore_from_with(&mut restored_real, &reg, Some(&mut sel_real)), Ok(false));
+            let own = &restored_real.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+            assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+            assert_eq!(own.draft_model.as_deref(), Some(assistant.as_path()));
+            assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()));
+            assert_eq!(own.formats_lost, None);
+
+            // 4. Usable BF16 default with symlink `--draft-model`: choosing the real directory leaves
+            // the start options untouched (`changed == false`) and preserves `draft_beside`.
+            let mut usable_link_cfg = link_cfg.clone();
+            usable_link_cfg.card_queue = None;
+            usable_link_cfg.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.precision =
+                Some(WeightPrecision::Bf16);
+            let same_lines = register_with_capacity(
+                &usable_link_cfg,
+                &reg,
+                &req,
+                Some(&mut of()),
+                req.get("formats"),
+                &[root.0.join("models")],
+                &|| Ok(()),
+                &|seen| {
+                    let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+                    assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()));
+                    Ok(Some(TEST_CARD_BYTES))
+                },
+            )
+            .unwrap();
+            assert_eq!(same_lines.lines().count(), 1, "equivalent default path needs no extra format line: {same_lines}");
+
+            // 5. Genuinely different assistant directory (`other-assistant`): switches `draft_model`
+            // and clears `draft_beside`; an unoffered directory outside `roots` is refused.
+            let outside_assistant = root.0.join("elsewhere/outside-assistant");
+            write_checkpoint(&outside_assistant, super::super::formats_tests::GEMMA_ASSISTANT);
+            let outside_req = json::parse_json(&base_line.replace(
+                '}',
+                &format!(
+                    r#","formats":{{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"{}","draft":"bf16"}}}}"#,
+                    outside_assistant.display()
+                ),
+            ))
+            .unwrap();
+            assert!(
+                register_with_capacity(
+                    &link_cfg,
+                    &reg,
+                    &outside_req,
+                    Some(&mut of()),
+                    outside_req.get("formats"),
+                    &[root.0.join("models")],
+                    &|| Ok(()),
+                    &|_| Ok(Some(TEST_CARD_BYTES)),
+                )
+                .unwrap_err()
+                .contains("not one of this model's")
+            );
+            let saved_other = format!(
+                "{base_line}\n{{\"formats\":{{\"weights\":\"bf16\",\"keys\":\"bf16\",\"values\":\"bf16\",\"drafter\":\"{}\",\"draft\":\"bf16\"}},\"id\":\"gemma\"}}\n",
+                other_assistant.display()
+            );
+            publish(&reg, "active", &saved_other).unwrap();
+            let mut restored_other = link_cfg;
+            let mut sel_other = of();
+            assert_eq!(restore_from_with(&mut restored_other, &reg, Some(&mut sel_other)), Ok(false));
+            let own = &restored_other.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+            assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+            assert_eq!(own.draft_model.as_deref(), Some(other_assistant.as_path()));
+            assert_eq!(own.draft_beside, None, "genuinely different assistant directory must clear draft_beside");
+            assert_eq!(own.formats_lost, None);
+        }
+    }
+
+    /// Invalid startup drafter settings (`--draft-fp8` without a drafter, `--draft-beside` without
+    /// a primary drafter, or `--draft-k` without DSpine/DFusion) must be rejected by shared startup
+    /// validation BEFORE `measure_first` probes capacity or invokes calibration, and before routed
+    /// startup opens any card.
+    #[test]
+    fn first_load_calibration_rejects_invalid_drafter_settings_before_calibrating() {
+        use crate::engine::direct_hbm::TEST_CARD_BYTES;
+        use crate::engine::first_scales::needed;
+        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::server::direct::{measure_first, run_routed_server};
+        use std::cell::Cell;
+        if alone_with(&[(ALONE_KEY, "bad-draft-before-cal")]).is_some() {
+            return;
+        }
+        let (root, _reg, _q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("bad-draft-before-cal");
+        let gemma_dir = root.0.join("models/gemma-fp8-draft");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+        let dflash = root.0.join("models/gemma-dflash2");
+        write_checkpoint(&dflash, crate::engine::gemma4::spec::dflash::tests::CFG_31B);
+
+        cfg.models.push(ModelSpecEntry { id: "gemma".into(), dir: gemma_dir.clone() });
+        cfg.per_model.push((
+            "gemma".into(),
+            ModelRunOptions {
+                precision: Some(WeightPrecision::Fp8),
+                max_ctx: Some(8192),
+                parallel: Some(1),
+                ..Default::default()
+            },
+        ));
+        let ids = ["first".to_string()];
+        let g4_ids = ["gemma".to_string()];
+        let mut owners = q3_owner(&ids, q3_h6);
+        owners[3] = Some(DirectAliases { ids: &g4_ids, h6: common_h6, profile: None });
+        let mut prepared = cfg.clone();
+        crate::server::direct::prepare(&mut prepared, owners.each_ref().map(Option::as_ref)).unwrap();
+        assert!(needed(&engine_of(&prepared, "gemma")));
+
+        let (card_probes, lane_checks, measured) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        let run = |c: &ServerConfig| {
+            card_probes.set(0);
+            lane_checks.set(0);
+            measured.set(0);
+            measure_first(
+                c,
+                &owners,
+                [None, None],
+                &|| {
+                    lane_checks.set(lane_checks.get() + 1);
+                    Ok(())
+                },
+                &|_| {
+                    card_probes.set(card_probes.get() + 1);
+                    Ok(Some(TEST_CARD_BYTES))
+                },
+                &|_, _, _| {
+                    measured.set(measured.get() + 1);
+                    Ok(())
+                },
+            )
+        };
+
+        // 1. `--draft-fp8 gemma=on` with no drafter: rejected before capacity probe or calibration.
+        let mut bad_fp8 = prepared.clone();
+        bad_fp8.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.draft_fp8 = Some(true);
+        let err = run(&bad_fp8).unwrap_err();
+        assert!(err.contains("--draft-fp8 gemma"), "{err}");
+        assert_eq!((card_probes.get(), lane_checks.get(), measured.get()), (0, 0, 0));
+
+        // Routed startup rejects the same un-prepared config before card open / calibration.
+        let mut routed_bad_fp8 = cfg.clone();
+        routed_bad_fp8.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.draft_fp8 = Some(true);
+        let routed_err = run_routed_server(routed_bad_fp8, owners.clone(), None, None).unwrap_err();
+        assert!(routed_err.contains("--draft-fp8 gemma"), "{routed_err}");
+
+        // 2. `--draft-beside` without a primary drafter: rejected before capacity probe or calibration.
+        let mut bad_beside = prepared.clone();
+        bad_beside.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.draft_beside = Some(dflash);
+        let err_beside = run(&bad_beside).unwrap_err();
+        assert!(err_beside.contains("--draft-beside gemma"), "{err_beside}");
+        assert_eq!((card_probes.get(), lane_checks.get(), measured.get()), (0, 0, 0));
+
+        // 3. `--draft-k` without DSpine/DFusion: rejected before capacity probe or calibration.
+        let mut bad_k = prepared.clone();
+        bad_k.draft_k = vec![7];
+        let err_k = run(&bad_k).unwrap_err();
+        assert!(err_k.contains("--draft-k"), "{err_k}");
+        assert_eq!((card_probes.get(), lane_checks.get(), measured.get()), (0, 0, 0));
+
+        // 4. Valid config (no invalid drafter flags) proceeds to calibration normally.
+        assert!(run(&prepared).unwrap().is_empty());
+        assert_eq!(measured.get(), 1);
+    }
+
+    /// Relative `--draft-model` spellings (such as `./gemma-assistant` or a relative symlink) must
+    /// persist as absolute paths when an equivalent absolute path is submitted with changed weights,
+    /// round-tripping cleanly through `formats::parse` and `restore_from_with` while preserving
+    /// `draft_beside` and still rejecting unoffered directories or clearing `draft_beside` on a
+    /// genuinely different assistant.
+    #[test]
+    fn relative_drafter_path_round_trips_through_registry_and_preserves_draft_beside() {
+        use crate::engine::direct_hbm::TEST_CARD_BYTES;
+        use crate::engine::first_scales::table_to_make;
+        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::server::registry::register_with_capacity;
+        if alone_with(&[(ALONE_KEY, "rel-draft-roundtrip")]).is_some() {
+            return;
+        }
+        struct RestoreCwd(PathBuf);
+        impl Drop for RestoreCwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let orig_cwd = std::env::current_dir().unwrap();
+        let (root, reg, _q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("rel-draft-roundtrip");
+        let models_dir = root.0.join("models");
+        let gemma_dir = models_dir.join("gemma-rel");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+        let assistant = models_dir.join("gemma-assistant");
+        write_checkpoint(&assistant, super::super::formats_tests::GEMMA_ASSISTANT);
+        let other_assistant = models_dir.join("other-assistant");
+        write_checkpoint(&other_assistant, super::super::formats_tests::GEMMA_ASSISTANT);
+        let outside_assistant = root.0.join("elsewhere/outside-assistant");
+        write_checkpoint(&outside_assistant, super::super::formats_tests::GEMMA_ASSISTANT);
+        let dflash = models_dir.join("gemma-dflash2");
+        write_checkpoint(&dflash, crate::engine::gemma4::spec::dflash::tests::CFG_31B);
+        let _cwd_guard = RestoreCwd(orig_cwd);
+        std::env::set_current_dir(&models_dir).unwrap();
+
+        let rel_assistant = PathBuf::from("./gemma-assistant");
+        let abs_assistant = assistant.canonicalize().unwrap();
+        cfg.card_queue = Some(crate::server::card_queue::tests::test_config(&root.0));
+        cfg.per_model.push((
+            "gemma".into(),
+            ModelRunOptions {
+                precision: Some(WeightPrecision::Fp8All),
+                draft_model: Some(rel_assistant.clone()),
+                draft_beside: Some(dflash.clone()),
+                parallel: Some(1),
+                ..Default::default()
+            },
+        ));
+        let ids = ["first".to_string()];
+        let defaults = DirectDefaults { h6: Some(common_h6), ..Default::default() };
+        let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), defaults.clone(), None, None);
+
+        let base_line = add_line("gemma", &gemma_dir, 8192);
+        let bf16_abs = format!(
+            r#"{{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"{}","draft":"bf16"}}"#,
+            abs_assistant.display()
+        );
+        let req = json::parse_json(&base_line.replace('}', &format!(",\"formats\":{bf16_abs}}}"))).unwrap();
+
+        // 1. Live registration against `--draft-model gemma=./gemma-assistant` persists an absolute
+        // drafter path (never `./gemma-assistant`), preserves `draft_beside`, and round-trips through restore.
+        let lines = register_with_capacity(
+            &cfg,
+            &reg,
+            &req,
+            Some(&mut of()),
+            req.get("formats"),
+            &[models_dir.clone()],
+            &|| Ok(()),
+            &|seen| {
+                let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+                assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+                assert_eq!(own.draft_model.as_deref(), Some(rel_assistant.as_path()));
+                assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()));
+                Ok(Some(TEST_CARD_BYTES))
+            },
+        )
+        .unwrap();
+        assert_eq!(lines.lines().count(), 2, "{lines}");
+        let fmt_line = lines.lines().nth(1).unwrap();
+        assert!(!fmt_line.contains("./gemma-assistant"), "persisted format line must be absolute: {fmt_line}");
+        assert!(fmt_line.contains(&abs_assistant.display().to_string()), "{fmt_line}");
+
+        publish(&reg, "active", &format!("{lines}\n")).unwrap();
+        let mut restored = cfg.clone();
+        let mut sel = of();
+        assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut sel)), Ok(false));
+        let own = &restored.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+        assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+        assert_eq!(own.draft_model.as_deref(), Some(rel_assistant.as_path()));
+        assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()));
+        assert_eq!(own.formats_lost, None);
+
+        // 2. Usable BF16 default with `--draft-model gemma=./gemma-assistant`, changing weights to FP8
+        // (with a scale table on disk) also persists an absolute path and round-trips cleanly.
+        let mut probe_engine = crate::engine::EngineConfig::new(gemma_dir.clone(), PathBuf::new());
+        probe_engine.precision = WeightPrecision::Fp8All;
+        let table = table_to_make(&probe_engine).unwrap();
+        let layers = crate::engine::model_spec(&gemma_dir).unwrap().n_layers;
+        let sites: String = (0..layers).flat_map(|l| ["h", "core", "h2", "m"].map(|s| format!("L{l}_{s} 2 30.0 1.0\n"))).collect();
+        fs::create_dir_all(table.parent().unwrap()).unwrap();
+        fs::write(&table, sites).unwrap();
+
+        let mut bf16_default_cfg = cfg.clone();
+        bf16_default_cfg.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.precision =
+            Some(WeightPrecision::Bf16);
+        let fp8_abs = format!(
+            r#"{{"weights":"fp8","keys":"bf16","values":"bf16","drafter":"{}","draft":"bf16"}}"#,
+            abs_assistant.display()
+        );
+        let fp8_req = json::parse_json(&base_line.replace('}', &format!(",\"formats\":{fp8_abs}}}"))).unwrap();
+        let fp8_lines = register_with_capacity(
+            &bf16_default_cfg,
+            &reg,
+            &fp8_req,
+            Some(&mut of()),
+            fp8_req.get("formats"),
+            &[models_dir.clone()],
+            &|| Ok(()),
+            &|_| Ok(Some(TEST_CARD_BYTES)),
+        )
+        .unwrap();
+        assert_eq!(fp8_lines.lines().count(), 2, "{fp8_lines}");
+        assert!(!fp8_lines.contains("./gemma-assistant"), "{fp8_lines}");
+        publish(&reg, "active", &format!("{fp8_lines}\n")).unwrap();
+        let mut restored_fp8 = bf16_default_cfg;
+        let mut sel_fp8 = of();
+        assert_eq!(restore_from_with(&mut restored_fp8, &reg, Some(&mut sel_fp8)), Ok(false));
+        let own_fp8 = &restored_fp8.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+        assert_eq!(own_fp8.precision, Some(WeightPrecision::Fp8All));
+        assert_eq!(own_fp8.draft_model.as_deref(), Some(rel_assistant.as_path()));
+        assert_eq!(own_fp8.draft_beside.as_deref(), Some(dflash.as_path()));
+        assert_eq!(own_fp8.formats_lost, None);
+
+        // 3. Relative symlink `--draft-model gemma=./current-assistant` -> `gemma-assistant` also
+        // persists an absolute path, preserves `draft_beside`, rejects unoffered directories, and
+        // clears `draft_beside` for a genuinely different assistant.
+        #[cfg(unix)]
+        {
+            let link_path = models_dir.join("current-assistant");
+            std::os::unix::fs::symlink(&assistant, &link_path).unwrap();
+            let rel_link = PathBuf::from("./current-assistant");
+            let mut rel_link_cfg = cfg.clone();
+            rel_link_cfg.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.draft_model =
+                Some(rel_link.clone());
+
+            let link_lines = register_with_capacity(
+                &rel_link_cfg,
+                &reg,
+                &req,
+                Some(&mut of()),
+                req.get("formats"),
+                &[models_dir.clone()],
+                &|| Ok(()),
+                &|_| Ok(Some(TEST_CARD_BYTES)),
+            )
+            .unwrap();
+            assert_eq!(link_lines.lines().count(), 2, "{link_lines}");
+            assert!(!link_lines.contains("./current-assistant"), "{link_lines}");
+            publish(&reg, "active", &format!("{link_lines}\n")).unwrap();
+            let mut restored_link = rel_link_cfg.clone();
+            let mut sel_link = of();
+            assert_eq!(restore_from_with(&mut restored_link, &reg, Some(&mut sel_link)), Ok(false));
+            let own_link = &restored_link.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+            assert_eq!(own_link.draft_model.as_deref(), Some(rel_link.as_path()));
+            assert_eq!(own_link.draft_beside.as_deref(), Some(dflash.as_path()));
+
+            // Unoffered directory outside `roots` is refused.
+            let outside_req = json::parse_json(&base_line.replace(
+                '}',
+                &format!(
+                    r#","formats":{{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"{}","draft":"bf16"}}}}"#,
+                    outside_assistant.display()
+                ),
+            ))
+            .unwrap();
+            assert!(
+                register_with_capacity(
+                    &rel_link_cfg,
+                    &reg,
+                    &outside_req,
+                    Some(&mut of()),
+                    outside_req.get("formats"),
+                    &[models_dir.clone()],
+                    &|| Ok(()),
+                    &|_| Ok(Some(TEST_CARD_BYTES)),
+                )
+                .unwrap_err()
+                .contains("not one of this model's")
+            );
+
+            // Genuinely different assistant clears `draft_beside`.
+            let other_req = json::parse_json(&base_line.replace(
+                '}',
+                &format!(
+                    r#","formats":{{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"{}","draft":"bf16"}}}}"#,
+                    other_assistant.display()
+                ),
+            ))
+            .unwrap();
+            let other_lines = register_with_capacity(
+                &rel_link_cfg,
+                &reg,
+                &other_req,
+                Some(&mut of()),
+                other_req.get("formats"),
+                &[models_dir],
+                &|| Ok(()),
+                &|_| Ok(Some(TEST_CARD_BYTES)),
+            )
+            .unwrap();
+            publish(&reg, "active", &format!("{other_lines}\n")).unwrap();
+            let mut restored_other = rel_link_cfg;
+            let mut sel_other = of();
+            assert_eq!(restore_from_with(&mut restored_other, &reg, Some(&mut sel_other)), Ok(false));
+            let own_other = &restored_other.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
+            assert_eq!(own_other.draft_model.as_deref(), Some(other_assistant.as_path()));
+            assert_eq!(own_other.draft_beside, None);
+        }
     }
 }

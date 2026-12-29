@@ -35,8 +35,8 @@
         {"name": "k0", "args": []},
         {"name": "dspine", "args": ["--spec", "dspine", "--draft-model", "{models}/Qwen3.8-27B-DSpine-b16", "--draft-k", "7,15"]},
         {"name": "dflash2", "args": ["--spec", "dflash2", "--draft-model", "{models}/Qwen3.8-27B-DFlash2"]},
-        {"name": "mtp-chain", "args": ["--spec", "mtp", "--draft-k", "4"]},
-        {"name": "mtp-tree", "args": ["--spec", "mtp", "--tree", "4:1-2@2"], "opt_in_forks": true}
+        {"name": "mtp-chain", "args": ["--spec", "mtp", "--draft-k", "4"], "deferred": "Direct checkpoint MTP for Qwen is pending (#784)"},
+        {"name": "mtp-tree", "args": ["--spec", "mtp", "--tree", "4:1-2@2"], "opt_in_forks": true, "deferred": "Direct checkpoint MTP for Qwen is pending (#784)"}
       ]
     },
     {
@@ -47,8 +47,8 @@
         {"name": "k0", "args": []},
         {"name": "dspine", "args": ["--spec", "dspine", "--draft-model", "{models}/Qwen3.8-27B-DSpine-b16", "--draft-k", "7,15"]},
         {"name": "dflash2", "args": ["--spec", "dflash2", "--draft-model", "{models}/Qwen3.8-27B-DFlash2"]},
-        {"name": "mtp-chain", "args": ["--spec", "mtp", "--draft-k", "4"]},
-        {"name": "mtp-tree", "args": ["--spec", "mtp", "--tree", "4:1-2@2"], "opt_in_forks": true}
+        {"name": "mtp-chain", "args": ["--spec", "mtp", "--draft-k", "4"], "deferred": "Direct checkpoint MTP for Qwen is pending (#784)"},
+        {"name": "mtp-tree", "args": ["--spec", "mtp", "--tree", "4:1-2@2"], "opt_in_forks": true, "deferred": "Direct checkpoint MTP for Qwen is pending (#784)"}
       ]
     },
     {
@@ -59,7 +59,7 @@
       "methods": [
         {"name": "k0", "args": []},
         {"name": "dflash2", "args": ["--spec", "dflash2", "--draft-model", "{models}/Qwen3.6-35B-A3B-DFlash2"]},
-        {"name": "mtp-chain", "args": ["--spec", "mtp", "--draft-k", "3"]}
+        {"name": "mtp-chain", "args": ["--spec", "mtp", "--draft-k", "3"], "deferred": "Direct checkpoint MTP for Qwen is pending (#784)"}
       ]
     },
     {
@@ -69,8 +69,8 @@
       "methods": [
         {"name": "k0", "args": []},
         {"name": "dflash2", "args": ["--spec", "dflash2", "--draft-model", "{models}/Qwen4-35B-A3B-Dflash2"]},
-        {"name": "mtp", "args": ["--spec", "mtp"]},
-        {"name": "df2-mtpg", "args": ["--spec", "dflash2", "--draft-model", "{models}/Qwen4-35B-A3B-Dflash2", "--mtp-gate"]}
+        {"name": "mtp", "args": ["--spec", "mtp"], "deferred": "Direct checkpoint MTP for Qwen is pending (#784)"},
+        {"name": "df2-mtpg", "args": ["--spec", "dflash2", "--draft-model", "{models}/Qwen4-35B-A3B-Dflash2", "--mtp-gate"], "deferred": "Wave --mtp-gate is retired on Direct; use dflash2 (Direct Qwen4 MTP is tracked in #784)"}
       ]
     },
     {

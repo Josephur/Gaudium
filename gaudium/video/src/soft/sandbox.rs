@@ -24,7 +24,7 @@ struct Filter {
     steps: *const Step,
 }
 
-extern "C" {
+unsafe extern "C" {
     fn syscall(number: c_long, ...) -> c_long;
     fn setrlimit(resource: c_int, limit: *const Limit) -> c_int;
     fn prctl(option: c_int, ...) -> c_int;

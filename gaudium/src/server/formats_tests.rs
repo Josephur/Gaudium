@@ -32,7 +32,7 @@ fn block_drafter(hidden: u64, inter: u64, layers: u64, taps: &str) -> String {
 }
 
 /// The drafter made for the 31B Gemma 4, as its `config.json` describes it.
-const GEMMA_ASSISTANT: &str = r#"{"architectures": ["Gemma4AssistantForCausalLM"], "backbone_hidden_size": 5376, "centroid_intermediate_top_k": 32,
+pub(super) const GEMMA_ASSISTANT: &str = r#"{"architectures": ["Gemma4AssistantForCausalLM"], "backbone_hidden_size": 5376, "centroid_intermediate_top_k": 32,
 "model_type": "gemma4_assistant", "num_centroids": 2048, "tie_word_embeddings": true, "use_ordered_embeddings": false,
 "text_config": {"_name_or_path": "", "architectures": null, "attention_bias": false, "attention_k_eq_v": true,
 "chunk_size_feed_forward": 0, "enable_moe_block": false, "final_logit_softcapping": null, "global_head_dim": 512, "head_dim":

@@ -35,6 +35,15 @@ pub fn managed() -> bool {
     root().is_some()
 }
 
+/// Resolve a named option against the models available after registration.
+pub fn require_model_alias(models: &[ModelSpecEntry], id: &str) -> Result<(), String> {
+    if models.iter().any(|model| model.id == id) {
+        Ok(())
+    } else {
+        Err(format!("unknown model alias '{id}'. Register it with --model {id}=<checkpoint>"))
+    }
+}
+
 // Only opt-in sites can manage from the LAN. Never use forwarded client
 // addresses or treat a browser header as proof of a trusted network.
 fn trusted_peer(peer: std::net::Ipv4Addr, rules: &str) -> bool {
@@ -355,9 +364,11 @@ pub(super) fn register_with_capacity(
         crate::nic::options::set_several_models(super::serves_several_models(&next));
         let _scope = direct::scope_selection(selection);
         let choice = formats::asked(&next, id, formats, roots)?;
-        let cap = cap_of(&next);
+        let chosen = formats::with(&next, id, &choice)?;
+        formats::check_judged(&chosen, id, &choice)?;
+        let cap = cap_of(&chosen);
         let hbm = cap.clone().ok().flatten();
-        let (line, chosen) = formats::record_with_capacity(&next, id, &choice, Ok(hbm))?;
+        let line = formats::record_chosen(&chosen, id, &choice, hbm)?;
         if chosen.mock_engine.is_none() {
             let dir = &chosen.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir;
             selection.admit_added_with_preflight(&chosen, id, dir, hbm, Some(preflight))?;
@@ -417,7 +428,17 @@ pub(super) fn restore_with(
 ) -> Result<(), String> {
     let Some(base) = root() else { return Ok(()) };
     super::first_load::restore(&base);
-    TRIAL.store(restore_from_with(cfg, &base, selection)?, Ordering::Release);
+    // Per-alias command options can target entries supplied by this registry. A miss must still
+    // fail before calibration or opening a device. Only the command line's names count: the restore
+    // notes a saved record of a model that is no longer registered under a name of its own.
+    // TODO(rusty-bends-overhaul): every alias the command line names is served, no saved record
+    // alone fails a start, and a start refused here arms no trial for `commit`.
+    let named: Vec<String> = cfg.per_model.iter().map(|(id, _)| id.clone()).collect();
+    let trial = restore_from_with(cfg, &base, selection)?;
+    for id in &named {
+        require_model_alias(&cfg.models, id)?;
+    }
+    TRIAL.store(trial, Ordering::Release);
     // (changes are judged against this for as long as the server runs)
     let mut base = cfg.clone();
     fusion::keep(&mut base);

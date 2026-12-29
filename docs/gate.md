@@ -17,25 +17,30 @@ The rows are in `tools/gate/gate.json`; each row is one engine process, one afte
 | `vision` | `gaudium --vision-suite gaudium/tests/vision_suite/suite.json` for the row's suite rows ([docs/vision-suite.md](vision-suite.md)) | the suite passes |
 | `lanes` | a `gaudium --serve --parallel N` on a free local port, then `tools/lanes_check.py`: references one request at a time, then the same requests side by side | every concurrent stream equals its reference |
 
-The default **quick** set (a few minutes once the recipes are cached): Qwen3-8B with DSpine,
+The default **quick** set (a few minutes): Qwen3-8B with DSpine,
 Qwen3.8-27B with FP8 weights and DSpine (with prefix reuse between its requests: one prompt
 starts like the one before it), and the vision suite's row of that served configuration.
-**`--full`** adds Qwen3.8-27B BF16 with DSpine, the MTP chain and DFlash2, the FP8 K/V cache
+**`--full`** adds Qwen3.8-27B BF16 with DSpine and DFlash2, the FP8 K/V cache
 with DSpine, a `--sample-check` row (the card's sampling replayed bit for bit on the host),
 Gemma 4 E2B with its assistant drafter, the whole vision suite, and lanes. A row whose
-drafter or table is not on the host (its `requires`) is skipped and says so.
+drafter or table is not on the host (its `requires`) is skipped and says so. Rows whose method
+is not yet ported to Direct (such as the Qwen3.8-27B MTP chain pending Direct checkpoint MTP,
+`#784`) carry a `"deferred"` reason and are reported visibly as `DEFERRED` during `--full`
+rather than spawning a guaranteed-failing process; selecting only deferred rows with `--only`
+exits with an actionable error before creating `--out`.
 
 ## Running it
 
 ```bash
-# compile every selected row's recipes first, without the card (beside anything)
-tools/gate/gate.py --models <models dir> --kernels <kernel build dir> --cache-dir <recipe cache> \
-    --gaudium <gaudium binary> --build-cache [--full]
-# then the card run (nothing else may hold the card)
-tools/gate/gate.py --models <models dir> --kernels <kernel build dir> --cache-dir <recipe cache> \
+# print the exact Direct commands first, without opening the card
+tools/gate/gate.py --models <models dir> --kernels <kernel build dir> --h6 <H6 file> \
+    --gaudium <gaudium binary> --dry-run [--full]
+# then the card run (nothing else may hold the card; GAUDIUM_H6 may replace --h6)
+tools/gate/gate.py --models <models dir> --kernels <kernel build dir> --h6 <H6 file> \
     --gaudium <gaudium binary> [--full] [--only <row name prefix>] [--out <dir>]
 ```
 
+Direct engines compile no Synapse recipes, so `--build-cache` is retired and refused with an error.
 Model names and `{models}` in the rows resolve in `--models`. It prints each row's command and
 verdict, and writes `report.json`, each row's prompts, engine log and output under `--out`
 (default `gate-out/<UTC time>/`). `--list` lists the rows, `--dry-run` prints the commands,
@@ -47,8 +52,9 @@ it never sends SIGKILL, and if the engine is still running 300 s later the gate 
 ## Sweep of the opt-in FP8 readout matrix
 
 `tools/gate/lm_head_fp8.json` holds, in the same row format, the exactness rows of
-`--lm-head fp8` / `fp8-amax` ([lm-head-fp8.md](lm-head-fp8.md)): DSpine, the MTP chain and
-DFlash2 on Qwen3.8-27B, DFlash2 and the MTP chain on the routed Qwen3.6 MoE, and lanes. It is
+`--lm-head fp8` / `fp8-amax` ([lm-head-fp8.md](lm-head-fp8.md)): DSpine and
+DFlash2 on Qwen3.8-27B, DFlash2 on the routed Qwen3.6 MoE, and lanes (with the Qwen MTP chain
+rows marked deferred pending `#784`). It is
 not part of the standing gate: run it with `--config tools/gate/lm_head_fp8.json`. The sweep checks against its committed
 FP8-head golden streams and against the `K=0` reference of every run.
 

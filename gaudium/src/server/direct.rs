@@ -15,7 +15,9 @@ pub(super) use aliases::{
 #[cfg(test)]
 pub(super) use aliases::select_for_tests;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-pub(super) use aliases::{leave_out_images, measure_first, planned_routes, prepare, routes_of};
+pub(super) use aliases::{
+    leave_out_images, measure_first, measure_first_unpreflighted, planned_routes, prepare, routes_of,
+};
 pub use aliases::{
     complete_direct_selection, run_alias_server, run_managed_server_with_defaults,
     run_routed_server, run_routed_server_with_defaults, DirectAliases, DirectDefaults,
@@ -161,7 +163,7 @@ impl Direct {
     }
 }
 
-// Keep endpoint options shared. A hardware, model or recipe switch needs
+// Keep endpoint options shared. A hardware or model switch needs
 // explicit support before either comparison process may accept it.
 fn shared(flag: &str) -> bool {
     matches!(
@@ -278,7 +280,6 @@ fn text_only(cfg: &mut ServerConfig) {
     cfg.vdec.hbm_bps = 0;
     cfg.cache_ram_bytes = Some(0);
     cfg.prefix_slots = 0;
-    cfg.recipe_preparation = super::RecipePreparation::OnDemand;
 }
 
 /// Run a single Qwen4 text server on the diagnostic engine that reads one row a step, for a
@@ -464,7 +465,6 @@ pub fn run_dspine_server(
     cfg.vdec.library=false;
     cfg.vdec.hbm_bps=0;
     cfg.prefix_slots=cfg.prefix_slots.min(1);
-    cfg.recipe_preparation=super::RecipePreparation::OnDemand;
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
     let taps=aliases::takes_taps(&cfg, &model.id);
     #[cfg(all(target_os="linux",target_arch="x86_64"))]

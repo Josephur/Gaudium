@@ -276,6 +276,61 @@ class GateTests(unittest.TestCase):
         self.assertIn("--compare-k0", out)
         self.assertFalse(os.listdir(self.golden_dir))
 
+    def test_build_cache_is_retired_and_never_runs_rows(self):
+        with self.assertRaises(SystemExit) as cm:
+            self.run_gate("--build-cache")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "out")))
+
+    def test_h6_reaches_generate_vision_and_lanes_and_recipe_cache_env_is_ignored(self):
+        cfg = dict(CFG, rows=[
+            CFG["rows"][0],
+            {"name": "vision/m", "quick": True, "kind": "vision", "only": ["m/ds"]},
+            {"name": "lanes/m", "quick": True, "kind": "lanes", "model": "M", "serve_args": ["--parallel", "2"]},
+        ])
+        with open(self.cfg, "w") as f:
+            json.dump(cfg, f)
+        prev = os.environ.get("GAUDIUM_RECIPE_CACHE")
+        os.environ["GAUDIUM_RECIPE_CACHE"] = "/legacy/recipe-cache"
+        try:
+            rc, out = self.run_gate("--dry-run", "--h6", "/h6/coeffs.bin")
+        finally:
+            if prev is None:
+                os.environ.pop("GAUDIUM_RECIPE_CACHE", None)
+            else:
+                os.environ["GAUDIUM_RECIPE_CACHE"] = prev
+        self.assertEqual(rc, 0, out)
+        cmds = [line for line in out.splitlines() if line.startswith("  $ ")]
+        self.assertEqual(len(cmds), 3, out)
+        for line in cmds:
+            self.assertIn("--h6 /h6/coeffs.bin", line)
+            self.assertNotIn("--cache-dir", line)
+
+    def test_deferred_row_is_reported_in_full_and_refused_alone_without_creating_out(self):
+        cfg = dict(CFG, rows=[
+            CFG["rows"][0],
+            dict(CFG["rows"][0], name="m/mtp-chain", quick=False, args=["--spec", "mtp"], deferred="Direct checkpoint MTP for Qwen is pending (#784)"),
+        ])
+        with open(self.cfg, "w") as f:
+            json.dump(cfg, f)
+        rc, out = self.run_gate("--dry-run", "--full")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("-> DEFERRED", out)
+        self.assertIn("#784", out)
+        self.assertNotIn("--spec mtp", out)
+        # Selecting only the deferred row fails cleanly before creating --out.
+        out_only = os.path.join(self.tmp, "deferred-only-out")
+        buf = io.StringIO()
+        with self.assertRaises(SystemExit) as cm, redirect_stdout(buf), redirect_stderr(buf):
+            gate.main([
+                "--config", self.cfg, "--ties", self.ties, "--models", self.tmp,
+                "--kernels", self.tmp, "--gaudium", self.eng, "--out", out_only,
+                "--only", "m/mtp-chain",
+            ])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("#784", buf.getvalue())
+        self.assertFalse(os.path.exists(out_only))
+
 
 class ShippedConfig(unittest.TestCase):
     def test_the_tracked_files_are_consistent(self):
@@ -294,6 +349,9 @@ class ShippedConfig(unittest.TestCase):
                     self.assertIn("golden", r)
                     for a in r["args"]:
                         self.assertFalse(a.startswith("/"), f"{r['name']}: a site path in a tracked row ({a}); use {{models}}")
+                    if "--spec" in r["args"] and r["args"][r["args"].index("--spec") + 1] == "mtp":
+                        self.assertTrue(r.get("deferred"), f"{name} {r['name']}: Qwen MTP row must be marked deferred (#784)")
+                        self.assertIn("#784", r["deferred"])
             self.assertIn("--compare-k0", cfg["args"])
             self.assertIn("--dump-tokens", cfg["args"])
         sweep = load_json((os.path.join(here, "lm_head_fp8.json")))

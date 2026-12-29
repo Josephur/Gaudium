@@ -34,6 +34,7 @@ use crate::live_report::LiveReporter;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::safetensors::SafetensorsStore;
 use crate::sampler::sample_row;
+use crate::graph::GraphBuilder as NeutralGraph;
 use crate::synapse::device::{HbmArena, HpuDevice, PinnedBuf};
 use crate::synapse::ffi::{SynDataType, SynapseApi};
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch, TensorId};
@@ -530,7 +531,7 @@ const QWEN35_27B_ELFS: &[&str] = &[
 
 /// Helper: plain `Qwen3RMSNorm` (`!norm_plus1`) or zero-centered (`norm_plus1`) using Synapse built-ins.
 fn add_rmsnorm(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x: TensorId,
     w_name: &str,
@@ -563,7 +564,7 @@ fn add_rmsnorm(
 /// Helper: fused residual add + RMSNorm (`gaudium_fused_add_norm`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn add_fused_add_norm(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     a: TensorId,
     b: TensorId,
@@ -577,7 +578,7 @@ pub(crate) fn add_fused_add_norm(
 
 #[allow(clippy::too_many_arguments)]
 fn add_fused_add_norm_as(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     a: TensorId,
     b: TensorId,
@@ -617,7 +618,7 @@ fn add_fused_add_norm_as(
 
 /// Plans `gaudium_fused_add_norm_fp8` (unfused, 2-output FP8-only, or 3-output BF16+FP8).
 pub(crate) fn plan_fp8_add_norm(
-    gb: &GraphBuilder,
+    gb: &NeutralGraph,
     spec: &ModelSpec,
     fused_anorm: bool,
     consumer_fp8: bool,
@@ -638,7 +639,7 @@ pub(crate) fn plan_fp8_add_norm(
 
 /// Whether the graph + model support `gaudium_gdn_post_fp8` (default 27B GDN shape, SiLU gate, FP8).
 pub(crate) fn can_fuse_gdn_post_fp8(
-    gb: &GraphBuilder,
+    gb: &NeutralGraph,
     spec: &ModelSpec,
     spfx: &str,
     wpfx: &str,
@@ -663,7 +664,7 @@ pub(crate) fn can_fuse_gdn_post_fp8(
 
 /// Whether the graph + model support `gaudium_attn_post_f32_fp8` (default 27B attention shape, FP8).
 pub(crate) fn can_fuse_attn_post_fp8(
-    gb: &GraphBuilder,
+    gb: &NeutralGraph,
     spec: &ModelSpec,
     slot_count: usize,
     spfx: &str,
@@ -691,7 +692,7 @@ pub(crate) fn can_fuse_attn_post_fp8(
 /// returns `(sum, y_xq)`.
 #[allow(clippy::too_many_arguments)]
 fn add_fused_add_norm_fp8(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x: TensorId,
     res: TensorId,
@@ -739,7 +740,7 @@ pub(crate) use crate::engine::shared::wave_graph::{add_linear_bf16, add_linear_b
 /// Shared post-attention residual + norm + SwiGLU MLP + tail residual (+ optional fused next norm).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_post_and_mlp(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x: TensorId,
     attn: TensorId,
@@ -809,7 +810,7 @@ pub(crate) fn append_post_and_mlp(
 /// sub-block (used by `LayerSkipMode::LsAttnOnly` in layer-skip self-drafting).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_residual_next_norm(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x: TensorId,
     delta: TensorId,
@@ -876,7 +877,7 @@ pub(crate) fn append_residual_next_norm(
 /// SwiGLU MLP (dense or MoE) + tail residual (+ optional fused next norm), starting from `(x2, h2)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_mlp_body(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x2: TensorId,
     h2: TensorId,
@@ -1020,7 +1021,7 @@ pub(crate) fn append_mlp_body(
 /// Appends one full-attention layer (`DH = 128` plain Qwen3 OR `DH = 256` gated Qwen3.5/3.8).
 #[allow(clippy::too_many_arguments)]
 fn append_attn_layer(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x: TensorId,
     h_pre: Option<TensorId>,
@@ -1055,7 +1056,7 @@ fn append_attn_layer(
 /// The input norm (unless fused into the previous layer: `h_pre`) and the q / K / V projections
 /// of a full-attention layer over `t` rows: `(qg {qg_dim, t}, k {kv_dim, t}, v {kv_dim, t})`.
 pub(crate) fn append_attn_proj(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x: TensorId,
     h_pre: Option<TensorId>,
@@ -1107,7 +1108,7 @@ pub(crate) fn append_attn_proj(
 /// prefix for one stream, one prefix per lane in a batched step.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_attn_core(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     qg: TensorId,
     k: TensorId,
@@ -1154,7 +1155,7 @@ pub(crate) struct AttnSlot {
 /// stage can run beside another's vector stage. One slot is [`append_attn_core`]'s graph.
 /// Returns each slot's `core {nh * dh, t}`.
 pub(crate) fn append_attn_core_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     slots: &[AttnSlot],
     wpfx: &str,
@@ -1539,7 +1540,7 @@ pub(crate) fn append_attn_core_slots(
 /// Appends one Gated DeltaNet (`linear_attention`) layer (`Qwen3.5/3.8`).
 #[allow(clippy::too_many_arguments)]
 fn append_linear_layer(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x: TensorId,
     h_pre: Option<TensorId>,
@@ -1571,7 +1572,7 @@ fn append_linear_layer(
 /// The input norm (unless fused into the previous layer: `h_pre`) and the input projections of a
 /// Gated DeltaNet layer over `t` rows: `(qkvz {qkvz_dim, t}, ba {ba_dim, t})`.
 pub(crate) fn append_linear_proj(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     x: TensorId,
     h_pre: Option<TensorId>,
@@ -1611,7 +1612,7 @@ pub(crate) fn append_linear_proj(
 /// unnormalised rows lets a K=0 slot join the replay slots for their common projection.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_gdn_recurrence(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     qkvz: TensorId,
     ba: TensorId,
@@ -1689,7 +1690,7 @@ pub(crate) fn append_gdn_recurrence(
 /// for one stream, one prefix per lane in a batched step.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_gdn_core(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     spec: &ModelSpec,
     qkvz: TensorId,
     ba: TensorId,
@@ -1831,6 +1832,16 @@ pub fn build_prefill_linear_layer_graph(
     gb
 }
 
+/// Neutral monolithic `n_layers`-deep decode step graph `g_qwen_step_C{nch}` (`T = 1`).
+pub(crate) fn build_decode_step_graph_ir(
+    spec: &ModelSpec,
+    lmax: u64,
+    nch: u64,
+    elf_hashes: &[(String, String)],
+) -> NeutralGraph {
+    build_decode_step_graph_as_ir(spec, lmax, nch, elf_hashes, false)
+}
+
 /// Builds the monolithic `n_layers`-deep decode step graph `g_qwen_step_C{nch}` (`T = 1`)
 /// supporting both pure full-attention (`Qwen3-8B`) and hybrid GDN + attention (`Qwen3.8-27B`).
 pub fn build_decode_step_graph(
@@ -1839,7 +1850,7 @@ pub fn build_decode_step_graph(
     nch: u64,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    build_decode_step_graph_as(spec, lmax, nch, elf_hashes, false)
+    build_decode_step_graph_as_ir(spec, lmax, nch, elf_hashes, false).into()
 }
 
 /// The decode step of a sampled request (`g_qwen_sstep_C{nch}`): the same trunk, the on-card
@@ -1851,17 +1862,17 @@ pub fn build_sampled_decode_step_graph(
     nch: u64,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    build_decode_step_graph_as(spec, lmax, nch, elf_hashes, true)
+    build_decode_step_graph_as_ir(spec, lmax, nch, elf_hashes, true).into()
 }
 
-fn build_decode_step_graph_as(
+fn build_decode_step_graph_as_ir(
     spec: &ModelSpec,
     lmax: u64,
     nch: u64,
     elf_hashes: &[(String, String)],
     sampled: bool,
-) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(if sampled {
+) -> NeutralGraph {
+    let mut gb = NeutralGraph::new(if sampled {
         format!("g_qwen_sstep_C{nch}")
     } else {
         format!("g_qwen_step_C{nch}")
@@ -4212,70 +4223,17 @@ impl Qwen3Engine {
         }
     }
 
-    pub(super) fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
-        use super::DecodeRecipe::*;
-        let mut jobs = Vec::new();
-        let counts = crate::core::chunks::recipe_chunk_counts(self.max_chunks);
-        for &nch in &counts {
-            if !self.step_recipes.contains_key(&nch) {
-                jobs.push(Plain(nch));
-            }
-            if self.samp.as_ref().is_some_and(|rt| !rt.has_step(nch)) {
-                jobs.push(Sampled(nch));
-            }
-        }
-        if let Some(rt) = &self.specdec {
-            jobs.extend(rt.deferred_steps(self.max_chunks));
-            jobs.extend(counts.iter().copied().filter(|&nch| rt.needs_draft_graph(nch)).map(QwenDraft));
-        }
-        if let Some(rt) = &self.lanes {
-            jobs.extend(rt.deferred_steps(self.max_chunks));
-        }
-        jobs.sort_by_key(|job| match job {
-            Plain(nch) | Sampled(nch) | Verify(_, nch, _) | Lane(_, nch, _) | LaneK0(_, nch, _) | QwenDraft(nch) => *nch,
-            _ => unreachable!("a Qwen decode recipe"),
-        });
-        jobs
-    }
-
-    pub(super) fn prepare_decode_recipe(
-        &self,
-        job: &super::DecodeRecipe,
-    ) -> Result<super::PreparedDecodeRecipe, String> {
-        super::recipe_prepare::prepare(
-            || self.describe_decode_recipe(job),
-            &self.dev,
-            &self.cache,
-            &self.driver_version,
-        )
-    }
-
     fn describe_decode_recipe(&self, job: &super::DecodeRecipe) -> Result<GraphBuilder, String> {
         use super::DecodeRecipe::*;
         Ok(match *job {
             Plain(nch) => build_decode_step_graph(&self.spec, self.max_ctx, nch, &self.elf_hashes),
             Sampled(nch) => self.samp.as_ref().ok_or("no Qwen sampled decode recipe")?
                 .step_graph(&self.spec, self.max_ctx, nch),
-            QwenDraft(nch) => self.specdec.as_ref().and_then(|rt| rt.draft_graph(&self.spec, nch))
-                .ok_or("no Qwen first-block drafter recipe")?,
             Verify(key, nch, sampled) => self
                 .specdec
                 .as_ref()
                 .ok_or("no Qwen speculative decode recipe")?
                 .lazy_step_graph(&self.spec, nch, key, sampled),
-            Lane(ref rows, nch, sampled) => self
-                .lanes
-                .as_ref()
-                .ok_or("no Qwen batched decode recipe")?
-                .family
-                .graph(&self.spec, self.max_ctx, &(rows.clone(), nch, sampled)),
-            LaneK0(ref rows, nch, sampled) => self
-                .lanes
-                .as_ref()
-                .and_then(|rt| rt.k0_family.as_ref().map(|f| (rt, f)))
-                .ok_or("no Qwen K=0 fallback batched decode recipe")?
-                .1
-                .graph(&self.spec, self.max_ctx, &(rows.clone(), nch, sampled)),
             _ => return Err("invalid Qwen decode recipe key".into()),
         })
     }
@@ -5981,8 +5939,8 @@ struct Qwen3BaseSpecs {
 impl Qwen3BaseSpecs {
     fn collect(
         spec: &ModelSpec,
-        head_gb: &GraphBuilder,
-        step_gb: &GraphBuilder,
+        head_gb: &NeutralGraph,
+        step_gb: &NeutralGraph,
         moe_plan: Option<&crate::engine::moe_slots::SlotPlan>,
         moe_pack: Option<&crate::engine::moe_pack::PackPlan>,
         super_tile: u64,

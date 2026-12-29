@@ -403,8 +403,8 @@ impl CardQueue {
         self.lock().member.has_turn()
     }
 
-    /// Ownership and external waiters in one queue snapshot for recipe preparation.
-    pub(super) fn recipe_facts(&self) -> (bool, bool) {
+    /// Ownership and external waiters in one queue snapshot for idle DFusion.
+    pub(super) fn fusion_facts(&self) -> (bool, bool) {
         {
             let g = self.lock();
             if !g.member.has_turn() || g.lost {
