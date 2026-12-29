@@ -1315,6 +1315,7 @@ fn an_owner_tells_a_repeated_cause_with_its_step_and_in_order() {
         let ends = |e: Option<&str>| e.map_or(Ok(()), |e| Err(e.to_owned()));
         let outcome = closed_behind(Err(work.into()), "Direct NIC", ends(nic), &teardown);
         let outcome = closed_behind(outcome, "Direct-SCAL", ends(session), &teardown).unwrap_err().to_string();
+        direct_close::owner_ended(Ok(Err(outcome.clone())), "Direct-SCAL", &teardown);
         assert_eq!(teardown.lock().unwrap().as_deref(), Some(outcome.as_str()));
         outcome
     };
@@ -1328,6 +1329,10 @@ fn an_owner_tells_a_repeated_cause_with_its_step_and_in_order() {
     assert_eq!(close(LOST, Some(NIC), Some(LOST)), "completion timeout; then Direct NIC close: mailbox did not settle; then Direct-SCAL close: completion timeout");
     assert_eq!(close(LOST, Some(NIC), Some(NIC)), "completion timeout; then Direct NIC close: mailbox did not settle; then Direct-SCAL close: mailbox did not settle");
     assert_eq!(close(LOST, Some(NIC), None), "completion timeout; then Direct NIC close: mailbox did not settle");
+    assert_eq!(
+        close(LOST, Some(NIC), Some("queue not drained; then Direct NIC close: mailbox did not settle")),
+        "completion timeout; then Direct NIC close: mailbox did not settle; then Direct-SCAL close: queue not drained"
+    );
 }
 
 #[cfg(test)]
