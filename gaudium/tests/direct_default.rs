@@ -233,26 +233,92 @@ fn retired_recipe_modes_and_controls_fail_explicitly_without_falling_back() {
         !absent_placement.exists(),
         "retired --check-placement must not create its directory"
     );
+
+    // Combined front-option + retired standalone mode must hit the actionable
+    // retirement error before firmware staging or flight-recorder side effects.
+    let absent_fr = c.0.join("must-not-exist.fr");
+    let fr_str = absent_fr.to_str().unwrap();
+    for (args, expected) in [
+        (&["--mme-firmware", "missing", "--build-cache"][..], "--build-cache has been retired"),
+        (&["--nic-firmware", "missing", "--build-cache"][..], "--build-cache has been retired"),
+        (&["--flight-recorder", fr_str, "--build-cache"][..], "--build-cache has been retired"),
+        (&["--mme-firmware", "missing", "--trim-cache", "--cache-max-gb", "10"][..], "--trim-cache has been retired"),
+        (&["--nic-firmware", "missing", "--trim-cache"][..], "--trim-cache has been retired"),
+    ] {
+        let msg = c.reject(args, &[("GAUDIUM_H6", h6)]);
+        assert!(msg.contains(expected), "{args:?}: {msg}");
+    }
+    assert!(
+        !absent_fr.exists(),
+        "retired standalone mode must not create flight-recorder files"
+    );
 }
 
 #[test]
-fn vision_suite_rejects_wave_firmware_and_accepts_h6_without_running_recipes() {
+fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_taps() {
     let c = Checkpoint::new("vision-direct");
-    let fw_err = c.reject(
-        &["--mme-firmware", "missing", "--vision-suite", "missing.json"],
-        &[],
-    );
+    let absent_fr = c.0.join("vision-no-fr.bin");
+    let fr_str = absent_fr.to_str().unwrap();
+    for (args, expected) in [
+        (
+            &["--mme-firmware", "missing", "--vision-suite", "missing.json"][..],
+            "without global runtime options for firmware",
+        ),
+        (
+            &["--nic-firmware", "missing", "--vision-suite", "missing.json"][..],
+            "without global runtime options for firmware",
+        ),
+        (
+            &["--circuit-breaker", "--vision-suite", "missing.json"][..],
+            "watchdog, wait, recorder and other global runtime controls are unsupported",
+        ),
+        (
+            &["--busy-wait", "100", "--vision-suite", "missing.json"][..],
+            "watchdog, wait, recorder and other global runtime controls are unsupported",
+        ),
+        (
+            &["--flight-recorder", fr_str, "--vision-suite", "missing.json"][..],
+            "watchdog, wait, recorder and other global runtime controls are unsupported",
+        ),
+        (
+            &["--flight-recorder-nic", "--vision-suite", "missing.json"][..],
+            "watchdog, wait, recorder and other global runtime controls are unsupported",
+        ),
+        (
+            &["--no-comm-layer", "--vision-suite", "missing.json"][..],
+            "watchdog, wait, recorder and other global runtime controls are unsupported",
+        ),
+        (
+            &["--prefix-park-gb", "1", "--vision-suite", "missing.json"][..],
+            "watchdog, wait, recorder and other global runtime controls are unsupported",
+        ),
+        (
+            &["--prompt-store", fr_str, "--vision-suite", "missing.json"][..],
+            "watchdog, wait, recorder and other global runtime controls are unsupported",
+        ),
+        (
+            &["--tap-capture", fr_str, "--tap-capture-tensors", "L0_out", "--vision-suite", "missing.json"][..],
+            "watchdog, wait, recorder and other global runtime controls are unsupported",
+        ),
+    ] {
+        let err = c.reject(args, &[]);
+        assert!(err.contains(expected), "{args:?}: {err}");
+    }
     assert!(
-        fw_err.contains("without global runtime options for firmware"),
-        "{fw_err}"
+        !absent_fr.exists(),
+        "rejected --vision-suite front controls must not create files"
     );
     let empty_h6 = c.reject(&["--vision-suite", "missing.json", "--h6", ""], &[]);
     assert!(empty_h6.contains("--h6 requires an H6 file"), "{empty_h6}");
     let missing_suite = c.reject(
-        &["--vision-suite", "missing.json", "--h6", "coeffs.bin"],
+        &["--context-radar", "--vision-suite", "missing.json", "--h6", "coeffs.bin"],
         &[],
     );
-    assert!(!missing_suite.contains("unknown --vision-suite option"), "{missing_suite}");
+    assert!(
+        !missing_suite.contains("unknown --vision-suite option")
+            && !missing_suite.contains("unsupported"),
+        "{missing_suite}"
+    );
 }
 
 #[test]

@@ -155,12 +155,30 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
         + if args.get(1).is_some_and(|a| a == "--generate") { edit_args } else { 0 }
         == original_count;
     let mode = args.get(1).map(String::as_str);
+    // Reject retired standalone cache modes before any front-option side effects
+    // (firmware staging, patch installation, flight recorder, or wait-poll config).
+    if !args.iter().any(|a| a == "--help" || a == "-h") {
+        if mode == Some("--build-cache") {
+            eprintln!("GENERATE FAIL: {}", super::direct::RETIRED_BUILD_CACHE);
+            process::exit(1);
+        }
+        if mode == Some("--trim-cache") {
+            eprintln!("TRIM CACHE FAIL: {}", super::direct::RETIRED_TRIM_CACHE);
+            process::exit(2);
+        }
+    }
     // Direct never stages compute firmware through the graph runtime. This
     // guard also applies when checkpoint metadata selects every owner.
     if matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite"))
         && (mme_firmware.is_some() || nic_firmware.is_some())
     {
         eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
+        process::exit(2);
+    }
+    if mode == Some("--vision-suite")
+        && args.len() + direct_tap_args + direct_steer_args != original_count
+    {
+        eprintln!("FAIL: Direct --vision-suite supports only Direct tap/steering front options (--context-radar, --context-radar-layer, --mind-reader, --steer); watchdog, wait, recorder and other global runtime controls are unsupported");
         process::exit(2);
     }
     if matches!(mode, Some("--embed" | "--fp8-calibrate"))

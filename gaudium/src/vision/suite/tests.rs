@@ -15,11 +15,9 @@ fn direct_taps_and_steering_reach_each_live_row() {
         probes_file: Some("fallback".into()),
         probes_by_model: vec![("small".into(), "own".into())],
         steer_by_model: vec![("large".into(), "direction".into())],
-        capture_dir: Some("readings".into()),
-        capture_tensors: vec!["L3_out".into(), "L7_out".into()],
         ..Default::default()
     };
-    let small = row_runtime(&taps, "small", 2).unwrap();
+    let small = row_runtime(&taps, "small").unwrap();
     assert_eq!(
         small,
         [
@@ -28,13 +26,9 @@ fn direct_taps_and_steering_reach_each_live_row() {
             "3",
             "--mind-reader",
             "own",
-            "--tap-capture",
-            "readings/row-2",
-            "--tap-capture-tensors",
-            "L3_out,L7_out",
         ]
     );
-    let large = row_runtime(&taps, "large", 2).unwrap();
+    let large = row_runtime(&taps, "large").unwrap();
     assert!(large
         .windows(4)
         .any(|a| a == ["--mind-reader", "fallback", "--steer", "direction"]));
@@ -43,7 +37,7 @@ fn direct_taps_and_steering_reach_each_live_row() {
 #[test]
 fn suite_default_emits_no_front_options() {
     let taps = crate::nic::options::Options::default();
-    assert!(row_runtime(&taps, "small", 1).unwrap().is_empty());
+    assert!(row_runtime(&taps, "small").unwrap().is_empty());
 }
 
 fn tracked_suite() -> Suite {

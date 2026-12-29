@@ -1373,7 +1373,7 @@ Engine environment variables:
                         the NIC image (a --q4-direct-nic profile), for the server
                         workers of Direct models that route experts. Unset:
                         they inherit SCAL_CFG_OVERRIDE_PATH and
-                        HABANA_SCAL_BIN_PATH. Needed beside --mme-buckets-v2.
+                        HABANA_SCAL_BIN_PATH.
                         An --ik2-direct model or Qwen3.6-35B-A3B on several
                         lanes has 224 MiB for commands instead of 128: the
                         server makes it a private
@@ -1491,9 +1491,9 @@ without it):
   ENABLE_EXPERIMENTAL_FLAGS  Set to true (the runtime takes INIT_HCCL_ON_ACQUIRE only with it)
   INIT_HCCL_ON_ACQUIRE  Set to false: the runtime skips its communication layer at the
                         device acquire
-SDK environment variable the engine sets only with --check-placement:
-  DUMP_POST_GRAPHS      Set to the flag's directory: the graph compiler writes its
-                        record of each compiled graph there
+Retired SDK environment variable (formerly set by --check-placement, which is retired):
+  DUMP_POST_GRAPHS      No longer set by the CLI; Direct engines compile no Synapse
+                        graph recipes
 Measurement switches of the graph compiler (not for serving; each is part of the recipe
 fingerprints it touches):
   GAUDIUM_GC_SET        `NAME=value[,NAME=value..]`: graph-compiler settings applied to
@@ -2797,8 +2797,8 @@ nine built-in texts: prose, code and short requests in five languages):
   --out <file>          Table to write (default: <model_dir>-gaudium-pc/act_scales_lc.txt)
   --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the
                         longest prompt needs, with the engine's reserve)
-  --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)
-  --no-cache            Disable on-disk compiled recipe cache
+  --cache-dir <dir>     Accepted for compatibility (Direct compiles no Synapse recipes)
+  --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)
   --mg-direct <H6>      Calibrate Muse-Glimmer-1.5-30B on its Direct-SCAL engine: BF16
                         16-row passes, every layer's operands read back (no recipes)
   --g4-direct <H6>      Calibrate a Gemma 4 text checkpoint on its Direct-SCAL engine

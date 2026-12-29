@@ -93,10 +93,9 @@ gaudium --vision-suite gaudium/tests/vision_suite/suite.json \
   --h6 "$H6" --out "$RESULTS"
 ```
 
-Radar, probes, steering and tap capture are forwarded into each live row when configured
+Radar, probes and steering are forwarded into each live row when configured
 alongside the matching Direct NIC profile (`--direct-nic` / `--q4-direct-nic`). Model-specific
-probes and steering files use the suite's model name. Each capture directory gets a numbered
-subdirectory per selected row. Keep all output private.
+probes and steering files use the suite's model name. Keep all output private.
 
 ## Adding a model family or a drafter
 

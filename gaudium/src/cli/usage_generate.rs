@@ -89,7 +89,7 @@ pub(super) fn print_tail() {
          \x20                       the NIC image (a --q4-direct-nic profile), for the server\n\
          \x20                       workers of Direct models that route experts. Unset:\n\
          \x20                       they inherit SCAL_CFG_OVERRIDE_PATH and\n\
-         \x20                       HABANA_SCAL_BIN_PATH. Needed beside --mme-buckets-v2.\n\
+         \x20                       HABANA_SCAL_BIN_PATH.\n\
          \x20                       An --ik2-direct model or Qwen3.6-35B-A3B on several\n\
          \x20                       lanes has 224 MiB for commands instead of 128: the\n\
          \x20                       server makes it a private\n\
@@ -207,9 +207,9 @@ pub(super) fn print_tail() {
          \x20 ENABLE_EXPERIMENTAL_FLAGS  Set to true (the runtime takes INIT_HCCL_ON_ACQUIRE only with it)\n\
          \x20 INIT_HCCL_ON_ACQUIRE  Set to false: the runtime skips its communication layer at the\n\
          \x20                       device acquire\n\
-         SDK environment variable the engine sets only with --check-placement:\n\
-         \x20 DUMP_POST_GRAPHS      Set to the flag's directory: the graph compiler writes its\n\
-         \x20                       record of each compiled graph there\n\
+         Retired SDK environment variable (formerly set by --check-placement, which is retired):\n\
+         \x20 DUMP_POST_GRAPHS      No longer set by the CLI; Direct engines compile no Synapse\n\
+         \x20                       graph recipes\n\
          Measurement switches of the graph compiler (not for serving; each is part of the recipe\n\
          fingerprints it touches):\n\
          \x20 GAUDIUM_GC_SET        `NAME=value[,NAME=value..]`: graph-compiler settings applied to\n\
@@ -1513,8 +1513,8 @@ pub(super) fn print_tail() {
          \x20 --out <file>          Table to write (default: <model_dir>-gaudium-pc/act_scales_lc.txt)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the\n\
          \x20                       longest prompt needs, with the engine's reserve)\n\
-         \x20 --cache-dir <dir>     Recipe cache directory (or GAUDIUM_RECIPE_CACHE)\n\
-         \x20 --no-cache            Disable on-disk compiled recipe cache\n\
+         \x20 --cache-dir <dir>     Accepted for compatibility (Direct compiles no Synapse recipes)\n\
+         \x20 --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)\n\
          \x20 --mg-direct <H6>      Calibrate Muse-Glimmer-1.5-30B on its Direct-SCAL engine: BF16\n\
          \x20                       16-row passes, every layer's operands read back (no recipes)\n\
          \x20 --g4-direct <H6>      Calibrate a Gemma 4 text checkpoint on its Direct-SCAL engine\n\

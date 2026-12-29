@@ -96,11 +96,10 @@ pub fn child_args(
     Ok(a)
 }
 
-/// Forward supported Direct front options (NIC taps, steering, capture) to each child row.
+/// Forward supported Direct front options (NIC taps and steering) to each child row.
 pub(super) fn row_runtime(
     taps: &crate::nic::options::Options,
     model: &str,
-    row: usize,
 ) -> Result<Vec<String>, String> {
     use crate::nic;
     let mut args = Vec::new();
@@ -120,15 +119,6 @@ pub(super) fn row_runtime(
         if let Some(path) = path {
             args.extend([flag.into(), path.display().to_string()]);
         }
-    }
-    if let Some(dir) = &taps.capture_dir {
-        let path = dir.join(format!("row-{row}"));
-        args.extend([
-            nic::options::CAPTURE_FLAG.into(),
-            path.display().to_string(),
-            nic::options::CAPTURE_TENSORS_FLAG.into(),
-            taps.capture_tensors.join(","),
-        ]);
     }
     Ok(args)
 }
@@ -297,7 +287,7 @@ pub fn run(opts: &SuiteOptions) -> Result<bool, String> {
         // `child_args` puts the model after `--generate --model`; taken before any option is
         // put in front of the mode
         let model_path = args[2].clone();
-        let front = row_runtime(crate::nic::options::get(), &row.name, i + 1)?;
+        let front = row_runtime(crate::nic::options::get(), &row.name)?;
         args.splice(0..0, front);
         eprintln!("[vision-suite] {}/{}: {} / {} ...", i + 1, rows.len(), row.name, method.name);
         let t0 = Instant::now();
