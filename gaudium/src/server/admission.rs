@@ -5,10 +5,10 @@ use super::*;
 /// The host-RAM tier's store of a server with this configuration (`None`: off): its budget
 /// from `--cache-ram`, or the default share of the host memory available now, checked against
 /// what the host and its control groups can give beside what a loaded engine takes for its
-/// copies (the pinned transfer ring, and the buffer of its first copies at each load). A
-/// budget that was asked for and cannot be honoured is an error with the numbers. This is the
-/// plan; each of those allocations is asked for again when it is made
-/// (`hostmem::Admitted`).
+/// copies (the pinned transfer ring, the buffers it keeps between two copies, and the buffer of
+/// its first copies at each load). A budget that was asked for and cannot be honoured is an
+/// error with the numbers. This is the plan; the ring, the first copies and the store are asked
+/// for again when they are made (`hostmem::Admitted`).
 pub(super) fn host_cache_of(cfg: &ServerConfig) -> Result<Option<Arc<crate::cache_ram::SharedCache>>, String> {
     use crate::synapse::xfer::{XferRing, RING_BUFS, RING_BUF_BYTES};
     if cfg.prefix_slots == 0 {
@@ -19,18 +19,20 @@ pub(super) fn host_cache_of(cfg: &ServerConfig) -> Result<Option<Arc<crate::cach
     }
     let ring = XferRing::planned_bytes(RING_BUFS, RING_BUF_BYTES);
     let first_copies = crate::engine::qwen3::host_tier::first_copies_bytes();
+    let kept = crate::engine::direct_host::KEPT_BYTES;
     let mem = crate::hostmem::HostMemory::read();
     let (budget, how) =
-        crate::cache_ram::resolve_budget(cfg.cache_ram_bytes, ring + first_copies, &mem)?;
+        crate::cache_ram::resolve_budget(cfg.cache_ram_bytes, ring + kept + first_copies, &mem)?;
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     if budget == 0 {
         eprintln!("[server] cache-ram: {how}");
         return Ok(None);
     }
     eprintln!(
-        "[server] cache-ram: {:.2} GiB of host memory for prefixes the card no longer holds ({how}); taken as prefixes are saved, plus {} MiB of pinned transfer buffers while a model is loaded and {} MiB for the first copies at each load",
+        "[server] cache-ram: {:.2} GiB of host memory for prefixes the card no longer holds ({how}); taken as prefixes are saved, plus {} MiB of pinned transfer buffers and {} MiB of ordinary ones while a model is loaded and {} MiB for the first copies at each load",
         gib(budget),
         ring >> 20,
+        kept >> 20,
         first_copies >> 20,
     );
     // a budget the operator named stays theirs when a limit stops being readable later
