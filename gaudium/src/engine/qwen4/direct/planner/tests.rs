@@ -251,13 +251,15 @@ fn paired_and_wide_packing_preserve_bf16_bits_and_column_order() {
     let mut a = vec![0; half];
     let mut b = vec![0; half];
     a[half - 2..].copy_from_slice(&0x8000u16.to_le_bytes());
-    b[..2].copy_from_slice(&0xbf80u16.to_le_bytes());
+    b[..2].copy_from_slice(&0x7f81u16.to_le_bytes());
     assert!(t.pack(&a, None).is_err());
     assert!(t.pack(&a, Some(&b[2..])).is_err());
     let packed = t.pack(&a, Some(&b)).unwrap();
     let left = ((K - 1) * N + N / 2 - 1) as usize * 2;
-    assert_eq!(&packed[left..left + 2], &a[half - 2..]);
-    assert_eq!(&packed[N as usize..N as usize + 2], &b[..2]);
+    let mut expected = vec![0; 2 * half];
+    expected[left..left + 2].copy_from_slice(&a[half - 2..]);
+    expected[N as usize..N as usize + 2].copy_from_slice(&b[..2]);
+    assert_eq!(packed, expected);
     assert!(t.output.contains(p.activations["L0_gate"].span));
     assert!(t.output.contains(p.activations["L0_up"].span));
     let wide: Vec<_> = p
@@ -267,9 +269,15 @@ fn paired_and_wide_packing_preserve_bf16_bits_and_column_order() {
         .collect();
     assert_eq!(wide.len(), 3);
     let mut rows = vec![0; 12 * 2 * half];
-    rows[8 * 2 * half..][..2].copy_from_slice(&b[..2]);
-    assert_eq!(&wide[2].pack(&rows, None).unwrap()[..2], &b[..2]);
+    let tile_bytes = 4 * 2 * half;
+    let bits = [0x0001u16, 0xff80, 0xffc1];
+    for (j, bits) in bits.into_iter().enumerate() {
+        rows[j * tile_bytes + 2..][..2].copy_from_slice(&bits.to_le_bytes());
+    }
     for (j, item) in wide.iter().enumerate() {
+        let mut expected = vec![0; tile_bytes];
+        expected[8192..8194].copy_from_slice(&bits[j].to_le_bytes());
+        assert_eq!(item.pack(&rows, None).unwrap(), expected);
         assert_eq!(
             item.output,
             p.activations["L0_qkvz"]
@@ -351,8 +359,10 @@ fn down_weight_packing_preserves_bf16_and_rejects_wrong_expert_extent() {
     w[1024..1026].copy_from_slice(&0x8000u16.to_le_bytes());
     w[2..4].copy_from_slice(&0xbf80u16.to_le_bytes());
     let packed = down.pack(&w, None).unwrap();
-    assert_eq!(packed[2..4], 0x8000u16.to_le_bytes());
-    assert_eq!(packed[4096..4098], 0xbf80u16.to_le_bytes());
+    let mut expected = vec![0; w.len()];
+    expected[2..4].copy_from_slice(&0x8000u16.to_le_bytes());
+    expected[4096..4098].copy_from_slice(&0xbf80u16.to_le_bytes());
+    assert_eq!(packed, expected);
     assert!(down.pack(&w[2..], None).is_err());
     assert!(down.pack(&w, Some(&w)).is_err());
 }

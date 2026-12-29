@@ -69,6 +69,22 @@ fn output(own: &OwnFolder) -> PathBuf {
     own.path().join(fp8_pack::ACT_TABLE_FILE)
 }
 
+/// The calibration of `cfg` by the program `run`, which writes `table`.
+pub(crate) fn calibration_command(mut run: Command, cfg: &EngineConfig, flag: &str, h6: &Path, table: &Path) -> Command {
+    run.arg("--fp8-calibrate")
+        .arg("--model")
+        .arg(&cfg.model_dir)
+        .arg("--kernels")
+        .arg(&cfg.kernels_dir)
+        .arg(flag)
+        .arg(h6)
+        .arg("--out")
+        .arg(table);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    run.envs(super::direct_load::packing::child_env());
+    run
+}
+
 /// Makes the table a Direct load of `cfg` is missing, on the card, in a process of its own that has released
 /// the card when this returns. Nothing in this process may have the card open. `shared`: the card is handed
 /// out by a queue this process has no turn of, so nothing is measured and the error says how to do it.
@@ -95,10 +111,10 @@ fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce()
         let dir = table.parent().unwrap_or(&table).display();
         format!("FP8 weights need a table of activation scales and {dir} cannot be written ({e}): make it elsewhere with `{by_hand} --out <file>` and name it with --fp8-act")
     })?;
-    eprintln!("[gaudium] first start of {model} with FP8 weights: measuring its activation scales. This loads the model once in BF16 and happens only once");
+    tell(format_args!("[gaudium] first start of {model} with FP8 weights: measuring its activation scales. This loads the model once in BF16 and happens only once"));
     let start = std::time::Instant::now();
-    let mut run = program().map_err(|e| format!("this program's path: {e}"))?;
-    run.arg("--fp8-calibrate").arg("--model").arg(&cfg.model_dir).arg("--kernels").arg(&cfg.kernels_dir).arg(flag).arg(h6).arg("--out").arg(output(&own));
+    let program = program().map_err(|e| format!("this program's path: {e}"))?;
+    let mut run = calibration_command(program, cfg, flag, h6, &output(&own));
     // (the card's setup of the model's own worker, which a server that also runs others names apart)
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let _copy = super::direct_owner::one_lane_environment(&mut run, &spec)?;
@@ -276,7 +292,12 @@ mod tests {
         }
         let spec = super::super::model_spec(&cfg.model_dir).unwrap();
         let table = missing(&cfg, &spec).unwrap();
-        let child = |what: &str| this_test(CHILD, &format!("{what} {}", table.display()));
+        let child = |what: &str| {
+            let mut cmd = this_test(CHILD, &format!("{what} {}", table.display()));
+            // Keep nested test summaries out of the outer harness's result count.
+            cmd.stdout(Stdio::null());
+            cmd
+        };
         let measure = |mut child: Command| {
             let own = beside(&table).unwrap();
             child.arg("--out").arg(output(&own));
