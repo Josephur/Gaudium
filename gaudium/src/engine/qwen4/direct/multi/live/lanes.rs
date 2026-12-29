@@ -502,6 +502,11 @@ fn model_spec(cfg: &EngineConfig) -> Answered<(ModelSpec, packed::Fp8Source)> {
     Ok((spec, fp8))
 }
 
+/// Refuses the weight formats the lanes of `cfg` do not run, as their load does ([`model_spec`]).
+pub(crate) fn formats(cfg: &EngineConfig) -> Answered<()> {
+    model_spec(cfg).map(drop)
+}
+
 /// Rows of the steps of a lane that drafts, and the drafts they verify.
 const VERIFY: [u64; 4] = [1, 2, 4, 8];
 /// The same steps in the order they are loaded while the command pages last ([`order`]). Beside eight
@@ -2202,8 +2207,7 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
         let served = serve(&mut server);
         // (their cores let go of the card's memory before it goes)
         let readers = server.engine.readers.take().map_or(Ok(()), LaneTaps::close);
-        let left = served?;
-        readers?;
+        let left = both(served, readers)?;
         left.verified(|| server.engine.model.session.verify())
     })();
     ple.log_direct_stats("total");

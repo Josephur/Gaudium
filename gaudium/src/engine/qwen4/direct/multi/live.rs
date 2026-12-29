@@ -15,11 +15,14 @@ pub(super) mod reset;
 mod rotate;
 pub(super) mod settle;
 mod speculate;
+pub(in crate::engine::qwen4::direct) use speculate::admit_drafter;
+#[cfg(test)]
+pub(crate) use speculate::{draft_headers, draft_headers_with};
 mod taps;
 use super::super::planner::{Commit, RING, WIDTHS};
 use super::batch::WidePrompt;
 use super::*;
-use crate::engine::{direct_close::Failed, direct_experts::reports, shared::lease::STOPPED_BETWEEN_PROGRAMS};
+use crate::engine::{direct_close::{both, Failed}, direct_experts::reports, shared::lease::STOPPED_BETWEEN_PROGRAMS};
 use crate::engine::{direct_trace, direct_vit::{qwen_vl::{Early, Site}, room::{Room, Running}}};
 use crate::engine::insight::direct::{observer::Reports, DirectPlan};
 use crate::{
@@ -2455,7 +2458,7 @@ impl<'a, 'b> Resident<'a, 'b> {
             rest.or_else(|e| {
                 let undo = settle::Settle::drop_width(s, t);
                 let pair = s.pairs.pop().ok_or("missing prompt pair")?;
-                super::cleanup::finish(Err(e), "release prompt pair", undo.and(pair.release(s.s)))
+                super::cleanup::finish(Err(e), "release prompt pair", both(undo, pair.release(s.s)))
             })
         });
         let free = s.s.free_command_pages();
@@ -2515,10 +2518,11 @@ impl<'a, 'b> Resident<'a, 'b> {
             }
         }
         if !all {
-            for pair in &mut s.pairs {
-                let drop = pair.fronts.extract_if(.., |f| made.contains(&(pair.plan.rows, f.reach))).flat_map(Front::into_programs);
-                super::cleanup::release_all(drop, |p| s.s.release(p))?;
-            }
+            let gone = s.pairs.iter_mut().flat_map(|pair| {
+                let (rows, made) = (pair.plan.rows, &made);
+                pair.fronts.extract_if(.., move |f| made.contains(&(rows, f.reach)))
+            });
+            super::cleanup::release_all(gone.flat_map(Front::into_programs), |p| s.s.release(p))?;
         }
         let free = s.s.free_command_pages();
         let list: Vec<_> = made.iter().map(|(rows, r)| format!("T{rows} to {}{}", r.until, if r.in_place { " in place" } else if r.behind { " without groups" } else { "" })).collect();

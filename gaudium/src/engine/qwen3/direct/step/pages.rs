@@ -6,6 +6,7 @@
 //! attention in them (`step::whole`), whose areas are cut here.
 use super::*;
 pub(super) use crate::engine::direct_pages::grid::part;
+use crate::engine::{direct_close::all, direct_refusal::preparation_failed};
 use crate::engine::direct_pages::{
     grid::{opt_out, PageGrid},
     joint::{Attend, Heads, Numbers, Slots, PAGE},
@@ -773,14 +774,19 @@ impl ShortGroups {
         for group in self.0 {
             let mut staged = Vec::with_capacity(group.len());
             for (key, section) in group {
-                let attempt = prepare(state, section);
-                let Ok(Some(program)) = attempt else {
-                    for (_, p) in staged.into_iter().rev() {
-                        release(state, p)?;
+                let without = match prepare(state, section) {
+                    Ok(Some(program)) => {
+                        staged.push((key, program));
+                        continue;
                     }
-                    return attempt.map(|_| count);
+                    Ok(None) => Ok(count),
+                    Err(e) => Err(e),
                 };
-                staged.push((key, program));
+                let undo = all(staged.into_iter().rev().map(|(_, p)| release(state, p)));
+                return match without {
+                    Ok(count) => undo.map(|()| count),
+                    Err(e) => Err(preparation_failed(e, undo)),
+                };
             }
             bank.jobs.extend(staged);
             count += 1;
@@ -1346,6 +1352,38 @@ mod tests {
                 assert_eq!(seen[g as usize], format!("paged T512 P{tail}"));
                 assert_eq!(seen.last().unwrap(), &format!("reduce T512 C{}", g * N + tail));
             }
+        }
+        Ok(())
+    }
+
+    /// A group that ends early gives back every program it made, also behind one that fails, and tells each error.
+    #[test]
+    fn an_incomplete_group_gives_back_all_it_made() -> Result<()> {
+        use crate::engine::qwen3::direct::{program_context, seed_graphs, tests as models};
+        let gs = seed_graphs(&models::model_8b().0, program_context(2 * GROUP_ROWS));
+        let l = Layout::plan_seed_ctx(&gs, true, 2 * GROUP_ROWS, false)?;
+        const SHORT: &str = "invalid section";
+        for (broken, busy, told) in [
+            (false, false, Ok(0)),
+            (false, true, Err("2 busy; then 1 busy; then 0 busy".to_owned())),
+            (true, false, Err(SHORT.to_owned())),
+            (true, true, Err(format!("{SHORT} (also failed, release what was prepared: 2 busy; then 1 busy; then 0 busy)"))),
+        ] {
+            let (Bank { census, offset, grid, forms, .. }, short, _) = short_plan(&l)?;
+            let (mut bank, mut state) = (Bank { jobs: BTreeMap::new(), census, offset, grid, forms }, (0, vec![]));
+            let filled = short.fill(&mut bank, &mut state, |(made, _), _| {
+                if *made == 3 {
+                    return if broken { Err(SHORT.into()) } else { Ok(None) };
+                }
+                *made += 1;
+                Ok(Some(*made - 1))
+            }, |(_, gave), p: i32| {
+                gave.push(p);
+                if busy { Err(format!("{p} busy").into()) } else { Ok(()) }
+            });
+            assert_eq!(filled.map_err(|e| e.to_string()), told);
+            assert_eq!(state.1, [2, 1, 0]);
+            assert!(bank.jobs.is_empty());
         }
         Ok(())
     }

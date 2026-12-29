@@ -66,6 +66,15 @@ pub(super) fn print_tail() {
          \x20 GAUDIUM_CARD_LAUNCH   The command that starts a program with one card in its sight, for\n\
          \x20                       --cards: {{pci}} and {{module}} in it stand for the card's address\n\
          \x20                       and module number, and the program follows it (no default)\n\
+         \x20 GAUDIUM_CHILD_PROGRAM  For a program that links Gaudium as a library: the absolute path\n\
+         \x20                       of the gaudium program of the same build, which runs that\n\
+         \x20                       program's workers, FP8 calibration and video decoder in processes\n\
+         \x20                       of their own. A load that needs one and has no such program is\n\
+         \x20                       refused before anything starts. gaudium itself runs them and\n\
+         \x20                       reads no such variable (no default)\n\
+         \x20 GAUDIUM_CHILD_CONTRACT_PROBE  Not a setting: Gaudium sets it for the one process it\n\
+         \x20                       asks with --child-contract, so a program that is not gaudium and\n\
+         \x20                       loads a model there is refused instead of asking itself again\n\
          \x20 GAUDIUM_CARD_BOARD    A file in host memory, new for every start, over which 2 to 8\n\
          \x20                       processes on a card each read the prompt of --generate\n\
          \x20                       --q4-direct together, block by block in turn. All get the same\n\
@@ -191,7 +200,8 @@ pub(super) fn print_tail() {
          \x20                       prints the tensor shapes of a node it refuses\n\
          Read when the engine is built, not when it runs:\n\
          \x20 GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the\n\
-         \x20                       version (release builds set it; unset = the version alone)\n\
+         \x20                       version (release builds set it; unset = the version alone).\n\
+         \x20                       A native OpenRattle build also names OpenRattle there\n\
          SDK environment variables the engine reads and completes:\n\
          \x20 GC_KERNEL_PATH        The engine puts its glue libraries first, keeps the entries\n\
          \x20                       already there and adds the SDK's TPC kernel library\n\
