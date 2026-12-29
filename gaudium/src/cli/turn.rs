@@ -181,8 +181,8 @@ impl<'a> Turn<'a> {
         self.begin_as(true)
     }
 
-    /// [`Self::begin`] for a command that can also run offline (the mock
-    /// engine): `live` is false where it opens no Direct owner.
+    /// [`Self::begin`] for a command that can also run offline (the mock engine): `live` is
+    /// false where it opens no Direct owner.
     pub(super) fn begin_as(&mut self, live: bool) -> Result<(), String> {
         let name = self.command()?;
         self.set_up(Some(name), live);
