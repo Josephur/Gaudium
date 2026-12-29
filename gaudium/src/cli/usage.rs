@@ -255,7 +255,7 @@ pub(super) fn print_operator_reference() {
          \x20                                           --generate process per row, one after another\n\
          \x20                                           (this process never opens the card). Pass --h6\n\
          \x20                                           or set GAUDIUM_H6 for Direct execution.\n\
-         \x20 gaudium --trim-cache                      Retired. Direct engines compile no Synapse recipe cache.\n\
+         \x20 gaudium --trim-cache [--dry-run]          Retired. Direct engines compile no Synapse recipe cache.\n\
          \x20 gaudium --make-cert <dir> [options]       Make the server's HTTPS certificate (host only): a\n\
          \x20                                           local certificate authority, made once and trusted\n\
          \x20                                           once on each device, and a server certificate\n\

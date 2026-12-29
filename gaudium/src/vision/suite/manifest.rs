@@ -46,6 +46,15 @@ impl Method {
             .any(|w| w[0] == "--gdn-verify" && w[1] == "mme");
         vs_method_opt_in(self.opt_in_forks, tree || mme)
     }
+
+    /// Like [`Method::opt_in`], but uses the option flags extracted by the real `--generate`
+    /// parser so option values that look like flags (e.g. `--system --tree`) cannot relax
+    /// identity judging.
+    pub fn opt_in_with_flags(&self, parsed_flags: &[String]) -> bool {
+        let tree = parsed_flags.iter().any(|a| a == "--tree");
+        let mme = parsed_flags.iter().any(|a| a == "--gdn-verify=mme");
+        vs_method_opt_in(self.opt_in_forks, tree || mme)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

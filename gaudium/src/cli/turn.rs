@@ -63,7 +63,11 @@ pub(super) struct Turn<'a> {
     ended: bool,
     /// The parser reads forwarded options that a complete command can supplement.
     part: bool,
-    /// Option flags read by the parser during a [`Turn::forwarded_flags`] pass.
+    /// The parser validates a complete command line up to [`Turn::stop_if_validating`]
+    /// without printing help, running global setup, or reading input files.
+    validate_only: bool,
+    /// Option flags read by the parser during a [`Turn::forwarded_flags`] or
+    /// [`Turn::validate_complete`] pass.
     forwarded_flags: Vec<String>,
     front: DirectFront,
     setup: Option<Setup<'a>>,
@@ -83,6 +87,7 @@ impl<'a> Turn<'a> {
             asked: false,
             ended: false,
             part: false,
+            validate_only: false,
             forwarded_flags: Vec::new(),
             front,
             setup: Some(Box::new(setup)),
@@ -116,7 +121,9 @@ impl<'a> Turn<'a> {
             self.help |= args.get(i + 1).is_some_and(|next| is_help(next));
         }
         if let Some(name) = self.named.filter(|_| self.help) {
-            usage::command_help(name)();
+            if !self.validate_only {
+                usage::command_help(name)();
+            }
             return true;
         }
         false
@@ -152,6 +159,17 @@ impl<'a> Turn<'a> {
         })
     }
 
+    /// Stops a [`Turn::validate_complete`] pass after every static command-line check has
+    /// succeeded, before global front checks, global setup, or file reads.
+    pub(super) fn stop_if_validating(&mut self, flags: &[&str]) -> Result<(), String> {
+        if self.validate_only {
+            self.forwarded_flags = flags.iter().map(|s| (*s).to_string()).collect();
+            self.ended = true;
+            return Err("complete command validated".into());
+        }
+        Ok(())
+    }
+
     /// The same, and the global options take effect: from here the command may read, write and
     /// set up.
     pub(super) fn begin(&mut self) -> Result<(), String> {
@@ -175,6 +193,7 @@ impl<'a> Turn<'a> {
             asked: false,
             ended: false,
             part: true,
+            validate_only: false,
             forwarded_flags: Vec::new(),
             front: DirectFront::default(),
             setup: None,
@@ -189,6 +208,36 @@ impl<'a> Turn<'a> {
         match result {
             Err(refused) if !turn.ended => Err(refused),
             _ => Ok(Forwarded::Flags(turn.forwarded_flags)),
+        }
+    }
+
+    /// Validates a complete command line (including its command name, such as `--generate ...`)
+    /// through `parser` up to [`Turn::stop_if_validating`] without printing help, running global
+    /// setup, or reading input files.
+    pub(super) fn validate_complete<T>(
+        names: &'static [&'static str],
+        parser: impl FnOnce(&mut Turn) -> Result<T, String>,
+    ) -> Result<Vec<String>, String> {
+        let mut turn = Turn {
+            task: None,
+            names,
+            named: None,
+            help: false,
+            asked: false,
+            ended: false,
+            part: false,
+            validate_only: true,
+            forwarded_flags: Vec::new(),
+            front: DirectFront::default(),
+            setup: None,
+        };
+        let result = parser(&mut turn);
+        if turn.help {
+            return Err("assembled command must not contain --help or -h".into());
+        }
+        match result {
+            Err(refused) if !turn.ended => Err(refused),
+            _ => Ok(turn.forwarded_flags),
         }
     }
 

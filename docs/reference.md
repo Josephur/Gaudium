@@ -319,7 +319,7 @@ Usage:
                                             --generate process per row, one after another
                                             (this process never opens the card). Pass --h6
                                             or set GAUDIUM_H6 for Direct execution.
-  gaudium --trim-cache                      Retired. Direct engines compile no Synapse recipe cache.
+  gaudium --trim-cache [--dry-run]          Retired. Direct engines compile no Synapse recipe cache.
   gaudium --make-cert <dir> [options]       Make the server's HTTPS certificate (host only): a
                                             local certificate authority, made once and trusted
                                             once on each device, and a server certificate
@@ -2848,7 +2848,13 @@ Generate options:
                         and report every position where greedy K=0 disagrees, with logits,
                         and, greedy, the forced tokens' NLL / perplexity (full-row softmax).
                         It belongs to the first prompt and runs past EOS; the prompts
-                        after it generate freely.
+                        after it, its repeats (--repeat) and the text requests of
+                        --after-ids-file and --after-prompt-file generate freely on
+                        backends that support those controls (Qwen4 Direct refuses
+                        --repeat with --force-tokens-file or --score-rows, and does
+                        not support --after-ids-file or --after-prompt-file).
+                        --max-new counts its tokens: a larger one generates on freely
+                        past its end, a smaller one cuts it short.
                         Given several times: the n-th belongs to the n-th request, which
                         runs for its length; '-' leaves a request free, '@<n>' forces the
                         reply request n (from 0) got earlier in the run. Requests count
@@ -2856,7 +2862,10 @@ Generate options:
   --score-rows <file>   Write the full logits row of every position a --force-tokens-file
                         forces to a new file, one after another as little-endian BF16:
                         tools/quality/rows.py compares two such files (KL divergence,
-                        top token, margins). About 0.5 MB a position at 248,320 tokens
+                        top token, margins). About 0.5 MB a position at 248,320 tokens.
+                        Tokens generated past the reference have no row. A --max-new that
+                        ends inside a single reference is refused before the model loads.
+                        A run that ends inside one later, or fails, writes no file
   --dump-logprobs <n>   With --force-tokens-file: print each forced token's log-probability
                         and the <n> likeliest tokens of its row (0 to 20) to stderr, to
                         compare two runs along one stream row by row. Requests that
