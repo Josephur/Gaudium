@@ -1210,15 +1210,163 @@ fn a_load_its_owner_refuses_measures_no_scales() {
             assert!(e.contains(why), "{family} {name}: {e}");
             assert!(!table.parent().unwrap().exists(), "{family} {name}: a calibration was begun");
         }
-        // An admitted load begins one, on a card that tells its size and on no other. (The program of the
-        // children is this test program, which knows no --fp8-calibrate.)
+        // An admitted load begins one on a card that tells its size and on no other, and only on images that
+        // were checked. (The program of the children is this test program, which checks none.)
         use crate::engine::direct_hbm::{with_test_probes, TestFixture};
         let bare = TestFixture::from_cards(&[], Ok(None));
         let e = with_test_probes(bare, || load.prepare(&cfg).err().expect("prepared without a card"));
         assert!(e.contains("no card is on this machine"), "{family}: {e}");
         assert!(!table.parent().unwrap().exists(), "{family}: a calibration was begun without a card");
         let e = load.prepare(&cfg).err().unwrap_or_else(|| panic!("{family}: prepared without a table"));
-        assert!(e.contains("the FP8 calibration of") && e.contains("did not finish"), "{family}: {e}");
+        // (the one-lane plan of Qwen4 reads the kernel files, which are not here)
+        let why = if family == "q4" { "direct_embedp_gaudi2.o" } else { "the firmware images this program was started on" };
+        assert!(e.contains(why), "{family}: {e}");
+        let nic = root.path().join("nic");
+        fs::create_dir_all(&nic).unwrap();
+        let e = load.with_nic(Some(nic.clone())).prepare(&cfg).err().unwrap_or_else(|| panic!("{family}: prepared on no profile"));
+        let on_nic = format!("on the profile {}", nic.display());
+        // (and outside --serve it takes a profile for BF16 only)
+        assert!(e.contains(if family == "q4" { "--q4-direct-nic" } else { &on_nic }), "{family}: {e}");
+        let images = |nic| crate::engine::first_scales::check_images(&cfg, nic).unwrap_err();
+        let option = if family == "q4" { "Add --q4-direct-nic <" } else { "Add --direct-nic <" };
+        assert!(images(None).contains(option) && images(Some(nic.as_path())).contains(&on_nic), "{family}");
+        assert!(!table.parent().unwrap().exists(), "{family}: a calibration was begun on images nobody checked");
+    }
+}
+
+/// The process that measures the scales is started on the images of the load's own worker: its staged
+/// profile, else what a worker of the family has without one.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn scales_are_measured_on_the_images_of_the_worker() {
+    const ALONE: &str = "TEST_IMAGES_OF_A_CALIBRATION";
+    const NAMES: [&str; 3] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH", "HABANA_SCAL_DEBUG_BIN_PATH"];
+    if std::env::var_os(ALONE).is_none() {
+        // (what names images holds for the whole process)
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .envs([(ALONE, "1"), (NAMES[0], "/server/config.json"), (NAMES[1], "/server/images"), (NAMES[2], "/server/debug")])
+            .env_remove("GAUDIUM_FP8_ACT")
+            .env_remove("GAUDIUM_CARDS")
+            .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
+            .env_remove("GAUDIUM_DIRECT_STOCK_CONFIG")
+            .env_remove("GAUDIUM_DIRECT_ROUTED_PROFILE")
+            .output()
+            .unwrap();
+        assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"), "{run:?}");
+        return;
+    }
+    let root = TempDir::new("images");
+    let stock = root.write("stock-sram.json", b"{}").display().to_string();
+    let routed = root.path().join("routed");
+    fs::create_dir_all(routed.join("images")).unwrap();
+    fs::write(routed.join("config.json"), "{}").unwrap();
+    let seen = root.path().join("seen");
+    let of = |dir: &str| vec![format!("{dir}/config.json"), format!("{dir}/images"), "-".into()];
+    let server = vec!["/server/config.json".to_string(), "/server/images".into(), "/server/debug".into()];
+    for (family, json, precision) in [
+        ("q3", qwen3_dense_json(false), WeightPrecision::Fp8),
+        ("q35", qwen35_dense_json().to_string(), WeightPrecision::Fp8),
+        ("q35moe", qwen35_moe_json().to_string(), WeightPrecision::Fp8),
+        ("q4", qwen4_moe_json().to_string(), WeightPrecision::Fp8All),
+        ("mg", muse_glimmer_json(), WeightPrecision::Fp8),
+        ("g4", gemma4_e4b_json(), WeightPrecision::Fp8),
+    ] {
+        let dir = root.path().join(family);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), json).unwrap();
+        let mut cfg = EngineConfig::new(dir, root.path().join("kernels"));
+        cfg.precision = precision;
+        let started_on = |nic: Option<&Path>| -> Vec<String> {
+            let _ = fs::remove_file(&seen);
+            let e = crate::engine::first_scales::ensure_by(&cfg, Path::new("h6"), nic, false, || {
+                let mut run = gaudium_base::process::Command::new("/bin/sh");
+                let [a, b, c] = NAMES.map(|name| format!("${{{name}--}}"));
+                run.arg("-c").arg(format!("printf '%s\\n' \"{a}\" \"{b}\" \"{c}\" > '{}'; exit 3", seen.display()));
+                Ok(run)
+            })
+            .unwrap_err();
+            assert!(e.contains("exit status: 3"), "{family}: {e}");
+            fs::read_to_string(&seen).unwrap().lines().map(str::to_owned).collect()
+        };
+        // A staged profile is the only selection its process sees, whatever else is named.
+        assert_eq!(started_on(Some(Path::new("/staged"))), of("/staged"), "{family}");
+        assert_eq!(started_on(None), server, "{family}");
+        std::env::set_var("GAUDIUM_DIRECT_STOCK_CONFIG", &stock);
+        std::env::set_var("GAUDIUM_DIRECT_ROUTED_PROFILE", &routed);
+        assert_eq!(started_on(Some(Path::new("/staged"))), of("/staged"), "{family}");
+        let own = match family {
+            "q4" => server.clone(),
+            "q35moe" => of(routed.to_str().unwrap()),
+            _ => vec![stock.clone(), "-".into(), "/server/debug".into()],
+        };
+        assert_eq!(started_on(None), own, "{family}");
+        std::env::remove_var("GAUDIUM_DIRECT_STOCK_CONFIG");
+        std::env::remove_var("GAUDIUM_DIRECT_ROUTED_PROFILE");
+    }
+}
+
+/// A load that its card does not hold, or whose scales cannot be measured there in BF16, is refused with
+/// the sizes and takes no card time. The prompt positions a load keeps give way before that.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_load_the_card_does_not_hold_measures_no_scales() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[
+        ("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None),
+        ("GAUDIUM_FP8_ACT", None),
+        ("GAUDIUM_CARDS", None),
+    ]);
+    let root = TempDir::new("no-room");
+    let load = DirectLoad::with_h6(root.write("coeff.h6", b"stub-h6"));
+    for (family, json, precision) in [
+        ("q3", qwen3_dense_json(false), WeightPrecision::Fp8),
+        ("q4", qwen4_moe_json().to_string(), WeightPrecision::Fp8All),
+        ("mg", muse_glimmer_json(), WeightPrecision::Fp8),
+        ("g4", gemma4_e4b_json(), WeightPrecision::Fp8),
+    ] {
+        let dir = root.path().join(family);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), json).unwrap();
+        let mut cfg = EngineConfig::new(dir, root.path().join("kernels"));
+        cfg.precision = precision;
+        let begun = crate::engine::fp8_pack::act_path_of(&cfg).parent().unwrap().to_path_buf();
+        let bytes = |cfg: &EngineConfig| {
+            let plan = load.preflight(cfg).unwrap();
+            crate::engine::fp8_pack::with_tables_to_come(crate::engine::first_scales::table_to_make(cfg), || plan.serving_bytes()).unwrap()
+        };
+        let with = |cfg: &EngineConfig, limit| {
+            let cfg = EngineConfig { hbm_limit_bytes: Some(limit), ..cfg.clone() };
+            let e = load.prepare(&cfg).err().unwrap_or_else(|| panic!("{family}: prepared without a table"));
+            assert!(!begun.exists() || e.contains("the FP8 calibration of"), "{family}: {e}");
+            e
+        };
+        if family == "q4" {
+            // (the plan of one lane reads the kernel files, that of several does not)
+            cfg.lanes = 2;
+            let e = with(&cfg, 4 << 30);
+            assert!(e.contains("GiB"), "{e}");
+            assert!(!begun.exists(), "a calibration was begun");
+            continue;
+        }
+        // (Gemma 4 plans its memory against the limit and says itself what is missing)
+        let short = |e: &str| match family {
+            "g4" => e.contains(": 1 short (the load does not fit the card's memory)"),
+            _ => e.contains(" GiB of card memory with these settings, 1 MiB more than the "),
+        };
+        cfg.prefix_slots = 0;
+        let bare = bytes(&cfg);
+        let e = with(&cfg, bare - 1);
+        assert!(short(&e), "{family}: {e}");
+        assert!(!begun.exists(), "{family}: a calibration was begun");
+        // Kept positions are not what such a load is refused for.
+        cfg.prefix_slots = 1;
+        let e = with(&cfg, bare - 1);
+        assert!(short(&e), "{family}: {e}");
+        // It fits in FP8, and the load in BF16 that measures it does not.
+        let e = with(&cfg, bare);
+        assert!(e.contains("BF16") && !e.contains("with these settings"), "{family}: {e}");
+        assert!(!begun.exists(), "{family}: a calibration was begun");
     }
 }
 
@@ -1393,6 +1541,7 @@ fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
         })
     };
     let four = "01:00.0,02:00.0,03:00.0,04:00.0";
+    let border_buffers = crate::engine::nemochonk::cards::direct_stage::border_buffers_from_env().unwrap();
     for lookup_env in [Some("0"), None] {
         let _env = EnvGuard::set(&[
             ("GAUDIUM_CARDS", None),
@@ -1409,7 +1558,7 @@ fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
                     (cfg.cards, cfg.precision, cfg.spec) = (Some(cards.into()), precision, spec);
                     cfg.max_ctx = 32_768;
                     let drafts = cfg.spec.is_some();
-                    let what = format!("{name}, lookup={lookup_env:?}, {precision:?}, drafts {drafts}");
+                    let what = format!("{name}, lookup={lookup_env:?}, {border_buffers} transport banks, {precision:?}, drafts {drafts}");
                     let bytes = DirectLoad::with_h6(&h6)
                         .preflight(&cfg)
                         .and_then(|p| p.serving_bytes_for_dram(dram))
@@ -1444,7 +1593,7 @@ fn the_plan_of_nemochonk_is_the_placement_of_its_launch() {
                             include_vision: false,
                             include_mtp: launch.include_mtp,
                             kernel_code_bytes_per_card: 16 << 20,
-                            border_buffers: 2,
+                            border_buffers,
                         },
                         budgets(),
                         launch.readers,

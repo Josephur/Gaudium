@@ -2,41 +2,6 @@ use super::*;
 use crate::engine::qwen4::{direct::planner::DecodePlan, tests::spec_35b};
 
 #[test]
-fn step_prefill_requires_one_persistent_final_row_in_the_wave_plan() -> Result<()> {
-    use crate::engine::qwen4::{EngineConfig, Q4LoadGraphs, Q4LoadMode};
-    let spec = spec_35b();
-    let mut graphs = Q4LoadGraphs::build(
-        &spec,
-        &[2],
-        Some((&[2], 2048)),
-        64,
-        4096,
-        1,
-        true,
-        false,
-        false,
-        false,
-        true,
-        Q4LoadMode::Plain,
-        &[],
-        &[RESIDUAL.into()],
-    )?;
-    let mut cfg = EngineConfig::new(PathBuf::new(), PathBuf::new());
-    cfg.q4_step_prefill = true;
-    let open = |cfg: &EngineConfig| WavePrefill::open(cfg, &graphs.step_g, &graphs.plan);
-    assert!(matches!(open(&cfg)?, WavePrefill::Steps(None)));
-    cfg.q4_resume_prefill = Some(PathBuf::new());
-    assert!(open(&cfg).is_err());
-    cfg.q4_resume_prefill = None;
-    cfg.prefill = Some("tile=1".into());
-    assert!(open(&cfg).is_err());
-    assert!(check_step_residual(&graphs.head_g, &graphs.plan).is_err());
-    *graphs.plan.scratch.get_mut(RESIDUAL).unwrap() -= 1;
-    assert!(check_step_residual(&graphs.step_g, &graphs.plan).is_err());
-    Ok(())
-}
-
-#[test]
 fn only_live_rows_are_transferred_in_logical_order() {
     let mut v: Vec<_> = (0..4096).map(v_row).collect();
     v.sort_unstable();
@@ -92,56 +57,6 @@ fn only_live_rows_are_transferred_in_logical_order() {
 
 fn private_dir(test: &str) -> PathBuf {
     std::env::temp_dir().join(format!("gaudium-q4-prefix-{test}-{}", std::process::id()))
-}
-
-#[test]
-fn wave_restore_validates_capacity_parity_and_exclusive_destinations() -> Result<()> {
-    let dir = private_dir("wave");
-    fs::create_dir(&dir)?;
-    fs::write(dir.join("config.json"), b"{}")?;
-    let graph = crate::engine::qwen4::graphs::build_q4_decode_step_graph_mode(&spec_35b(), 4096, 1, true, true, &[]);
-    let archive = Archive::open(&dir.join("saved"), &dir, &graph, true)?;
-    let mut plan = Q4Plan::default();
-    plan.add_model_graph(&graph);
-    assert!(archive.check_wave_plan(&plan).is_err());
-    plan.scratch.insert("R_in".into(), LAST_BYTES as u64);
-    archive.check_wave_plan(&plan)?;
-    let mut small = plan.clone();
-    *small.kv.values_mut().next().unwrap() -= 1;
-    assert!(archive.check_wave_plan(&small).is_err());
-    let mut small = plan.clone();
-    *small.pairs.values_mut().next().unwrap() -= 1;
-    assert!(archive.check_wave_plan(&small).is_err());
-
-    let mut next = 0x1000_0000_0000u64;
-    let mut addrs = Addrs::assign(&plan, &mut |_, bytes| {
-        let base = next;
-        next += bytes.next_multiple_of(128);
-        Ok(base)
-    })?;
-    let even = archive.wave_targets(&addrs, false)?;
-    let odd = archive.wave_targets(&addrs, true)?;
-    assert_eq!((even.len(), archive.magic), (102, MAGIC));
-    assert_eq!(even[RESIDUAL], addrs.scratch("R_in")?);
-    assert_eq!(even[RESIDUAL], odd[RESIDUAL]);
-    for (name, pair) in &addrs.pairs {
-        let key = format!("{name}_in");
-        assert_eq!(even[key.as_str()], pair[0]);
-        assert_eq!(odd[key.as_str()], pair[1]);
-    }
-    for name in addrs.kv.keys() {
-        assert_eq!(even[name.as_str()], odd[name.as_str()]);
-    }
-    let a = addrs.pairs.values().next().unwrap()[0];
-    for bad in [a, 0, a + 3, u64::MAX - 127] {
-        addrs.scratch.insert("R_in".into(), bad);
-        assert!(archive.wave_targets(&addrs, false).is_err());
-        assert!(archive.wave_targets(&addrs, true).is_err());
-    }
-    addrs.scratch.remove("R_in");
-    assert!(archive.wave_targets(&addrs, false).is_err());
-    fs::remove_dir_all(dir)?;
-    Ok(())
 }
 
 #[test]

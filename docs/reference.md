@@ -383,11 +383,15 @@ Usage:
                                             Compare one resident expert graph with four
                                             stages using the same BF16 expert capture.
   gaudium --q4-nic-profile stage <mme-image> <nic-image> <new-dir>
-                          preflight <dir> | preflight-lanes | probe <dir> <H6>
+                          preflight <dir> | preflight-lanes |
+                          preflight-own <stock|reports> | probe <dir> <H6>
                         Stage a private stock-scheduler profile or verify its
                         process-local SCAL settings offline. preflight-lanes
                         checks the firmware several Qwen4 lanes would open with
-                        when no --q4-direct-nic is given. Only probe opens
+                        when no --q4-direct-nic is given, preflight-own the
+                        images the program was started on, as the measuring of
+                        FP8 scales opens them: a stock matrix engine or, for
+                        models with routed experts, Reports. Only probe opens
                         the leased card for NIC discovery and segmented HBM.
   gaudium --q4-v5-experts <hbm|sram> <capture> <kernels>
                                             Check one BF16 expert layer and its sum on
@@ -404,11 +408,10 @@ Usage:
   gaudium --q4-direct-hc <capture> <model> <kernels> <H6>
                                             Replay BF16 hyper-connections with a private
                                             H6 table under a separate stock SCAL lease.
-  GAUDIUM_Q4_CAPTURE_HOT                   Private BF16 rows, KV and FP32 attention data
-                                            for --q4-direct-hot or --q4-direct-hc.
-  GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16
-                                            --generate run with Wave MME and no draft.
-                                            Contains weights and prompt-derived data.
+  GAUDIUM_Q4_CAPTURE_HOT, GAUDIUM_Q4_CAPTURE_W12
+                                            Retired: a start that has one says so and goes
+                                            on. No build records a <capture> of the Qwen4
+                                            replays above any more. They read existing files.
   gaudium --probe-copy [GiB]                Measure copies between the card and host memory
                                             (both directions, through the pinned transfer ring
                                             the host-RAM prefix cache uses; opens the card;
@@ -722,7 +725,10 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         loads an engine again (a server after an idle release or with
                         another model) writes taps-2.bin, taps-3.bin, ... and leaves
                         the earlier files as they are. One lane (--parallel 1). Slows
-                        decode
+                        decode. Give both capture options before --generate or --serve.
+                        Direct Qwen3 and Gemma 4 capture post-layer output rows
+                        (L<l>_out) on one BF16 lane. A file error disables capture
+                        for that load and is logged.
   --tap-capture-tensors <a,b,..>
                         The step tensors to capture, each by the model's own name:
                         L<l>_out (the output rows of layer l; on Qwen4-MoE L<l>_R_out,
@@ -1865,18 +1871,12 @@ Qwen prefill environment variables:
                         Keep narrow tiles for cache stops, images and steering.
 
 Inkling 2 environment variables (debugging; none changes a served stream unless noted):
-  GAUDIUM_IK_AMAX_BF16  1: decode the 4-bit expert matrices with their per-expert scale terms
-                        rounded to BF16 first, as the publisher's reference loader ends up
-                        doing (for comparisons with it; changes the weights slightly)
   GAUDIUM_IK_APPS       Load and run only the first N layer applications (kernel checks)
   GAUDIUM_IK_STEP_PREFILL  1: prefill the prompt one row at a time with the decode step
   GAUDIUM_IK_DUMP       Directory: after the prompt, every tensor of the one-row decode step and
                         the head of every K / V state is written there as <name>.bin
   GAUDIUM_IK_VERIFY_CHECK  N (2..64): after a greedy request its tokens are run again in passes
                         of N rows and every row's logits are compared with the one-row step's
-  GAUDIUM_IKV_DUMP      Directory: the vision tower writes, per image k of the first image
-                        request, img<k>_emb / _pre / _l00 / _l11 / _l22 (sequence rows x 1024)
-                        and img<k>_feat (tokens x 2304) as raw BF16 (it syncs after each one)
   GAUDIUM_IK_MTP_DUMP   Directory: after the first block of the drafter (--spec mtp), every
                         drafter activation and the head of its context state as <name>.bin
 

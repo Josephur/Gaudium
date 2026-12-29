@@ -9,6 +9,92 @@ use crate::engine::multi_card::worker::{PrefixPart, PrefixData};
 use super::*;
 use crate::engine::multi_card::worker::WorkerCmd;
 
+/// The parts of the caller's HBM arena that belong to this rank.
+fn stage_hbm_report(
+    arena: &StageArenaPlan, vision: u64, transport: u64, readers: u64,
+) -> Result<crate::engine::mem_report::MemReport, String> {
+    use crate::engine::mem_report::MemReport;
+    use crate::verified::HbmCat;
+
+    let mut report = MemReport::new();
+    let summary = arena.lane_state.summary;
+    let kv = u64::from(summary.lanes)
+        * (summary.trunk_kv_bytes_per_lane + summary.trunk_indexer_bytes_per_lane + summary.mtp_bytes_per_lane);
+    let state = arena.state_bytes.checked_sub(kv).ok_or("stage cache exceeds its lane state")?;
+    let kept_scores = arena.kept_scores.map_or(0, |span| span.bytes);
+    let (step_scratch, step_rx, step_tx) = arena.step_mem.as_ref().map_or((0, 0, 0), |m| {
+        (m.scratch.bytes, m.border_rx.bytes, m.border_tx.bytes)
+    });
+
+    report.add(HbmCat::CatWeights, "target-weights", "embeddings, trunk, head and drafter", arena.weight_bytes);
+    report.add(HbmCat::CatKv, "kv-target", "attention, indexer and drafter caches", kv);
+    report.add(HbmCat::CatCheckpoints, "gdp-state", "recurrent and causal convolution state", state);
+    report.add(HbmCat::CatScratch, "prefill-scratch", "prompt tile workspace", arena.scratch_bytes);
+    report.add(HbmCat::CatScratch, "decode-scratch", "writing step workspace", step_scratch);
+    report.add(HbmCat::CatScratch, "kept-scores", "retained writing scores", kept_scores);
+    report.add(HbmCat::CatOther, "transport", "arena borders", arena.border_bytes + step_rx + step_tx);
+    // The earlier arena sections already include their alignment from the layout cursor.
+    let line_padding: u64 = [kept_scores, step_scratch, step_rx, step_tx]
+        .into_iter().map(|bytes| bytes.next_multiple_of(CACHE_LINE) - bytes).sum();
+    // TODO(rusty-bends-overhaul): no unnamed HBM span counts as arena alignment or SDK headroom.
+    if report.total_bytes() + line_padding != arena.layout_hbm_bytes {
+        return Err("stage HBM report does not enumerate the arena layout".into());
+    }
+    let page_padding = arena.total_hbm_bytes - arena.layout_hbm_bytes;
+    report.add(HbmCat::CatOther, "session", "arena alignment", line_padding + page_padding);
+    report.add(HbmCat::CatOther, "transport", "separate border banks", transport);
+    report.add(HbmCat::CatOther, "vision", "tower and workspace", vision);
+    report.add(HbmCat::CatOther, "direct-insight", "reader workspace", readers);
+    Ok(report)
+}
+
+#[test]
+fn every_nano_and_flash_rank_accounts_for_its_aligned_arena() {
+    use crate::engine::nemochonk::{
+        cards::{pci::parse_pci_list, placement::{plan_placement, CardBudget, PlacementRequest, SpecPlacementOpts}},
+        spec::tests::{flash_spec_for_tests, nano_spec_for_tests},
+    };
+
+    let nano = nano_spec_for_tests();
+    let flash = flash_spec_for_tests();
+    let one = "01:00.0";
+    let two = "01:00.0,02:00.0";
+    let four = "01:00.0,02:00.0,03:00.0,04:00.0";
+    for (spec, list) in [(&nano, one), (&nano, two), (&flash, four)] {
+        let cards: Vec<_> = parse_pci_list(list).unwrap().into_iter().map(CardBudget::test_hl225).collect();
+        for lanes in [1, 2] {
+            let state = spec.default_state_opts(8192, lanes);
+            for target_head in [DensePrecision::Bf16, DensePrecision::Fp8] {
+                let formats = StageFormats { target_head, ..StageFormats::BF16 };
+                let req = PlacementRequest::from_spec_with_formats(
+                    spec,
+                    SpecPlacementOpts {
+                        state, max_step_rows: 8, tile_rows: 1024, prefix_slots: 0,
+                        include_vision: false, include_mtp: true,
+                        kernel_code_bytes_per_card: 16 << 20, border_buffers: 2,
+                    },
+                    cards.clone(),
+                    &formats,
+                ).unwrap();
+                let plan = plan_placement(&req).unwrap();
+                for stage in &plan.stages {
+                    let mut arena = StageArenaPlan::plan_with_formats(
+                        spec, &plan, stage, state, 1024, 2, 8, &formats,
+                    ).unwrap();
+                    let report = stage_hbm_report(&arena, 0, 0, 0).unwrap();
+                    assert_eq!(report.total_bytes(), arena.total_hbm_bytes, "{list} rank {}", stage.rank);
+                    if target_head == DensePrecision::Fp8 && stage.has_final_head {
+                        assert!(arena.kept_scores.is_some());
+                        assert!(report.detail_json().contains("kept-scores"));
+                    }
+                    arena.layout_hbm_bytes += CACHE_LINE;
+                    assert!(stage_hbm_report(&arena, 0, 0, 0).is_err(), "an unnamed span was counted as padding");
+                }
+            }
+        }
+    }
+}
+
 impl CardStageBackend for DirectStageBackend {
     #[cfg(feature = "rapid-stage")]
     fn rapid(&mut self, operation: &str) -> Result<(String, Vec<f32>), String> {
@@ -663,9 +749,7 @@ impl CardStageBackend for DirectStageBackend {
             write_stage_stderr_line(&line);
         }
         let mut closed = self.observations.take().map_or(Ok(()), |o| o.close().map_err(Into::into));
-        if let Some(tw) = self.tap_writer.as_mut() {
-            let _ = tw.flush();
-        }
+        closed = finish_stage_tap_writer(closed, self.tap_writer.as_mut());
         let mut guard = match self.shared.lock() {
             Ok(guard) => guard,
             Err(_) => return both(closed, Err("SharedCardSession poisoned")).map_err(|e| e.to_string()),
@@ -708,6 +792,23 @@ impl CardStageBackend for DirectStageBackend {
     }
 }
 
+/// `closed`, behind finishing and flushing the stage's uncommitted tap capture writer (if any).
+/// Any end-record or flush failure is preserved alongside other stage close errors.
+fn finish_stage_tap_writer(
+    closed: Result<(), Box<dyn std::error::Error>>,
+    writer: Option<&mut TapCaptureWriter>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(tw) = writer else {
+        return closed;
+    };
+    let ended = if tw.steps_recorded() > 0 {
+        tw.end_request().and_then(|()| tw.flush())
+    } else {
+        tw.flush()
+    };
+    both(closed, ended)
+}
+
 /// `closed`, behind the release of the vision tower and the cached programs of stage `rank`. A session that takes no
 /// more work refuses them and may still close well, so that alone is told and does not make the stage unclean.
 fn programs_released(
@@ -747,5 +848,72 @@ mod close_tests {
             assert_eq!(closed.err().map(|e| e.to_string()), ends);
             assert_eq!((!told.is_empty(), told.contains(TAINTED)), (tells, tells), "{told}");
         }
+    }
+
+    /// `drain_and_close` must write tag 3 (when steps were recorded) and return any tap flush
+    /// failure alone or alongside an earlier close error (#1086).
+    #[test]
+    fn drain_and_close_propagates_tap_writer_flush_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "gaudium-nc-close-tap-{}-{}",
+            std::process::id(),
+            crate::observatory::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Clean close with recorded step writes tag 3 (0 key dumps) and flushes.
+        let cfg = TapCaptureConfig {
+            dir: dir.join("ok"),
+            block_indices: vec![0],
+            hidden_dim: 2,
+            n_kv_heads: 1,
+            gq: 16,
+            head_dim: 256,
+            kv_elem_bytes: 2,
+        };
+        let mut ok_writer = TapCaptureWriter::open_for_stage(&cfg, 0, 1, 0, 1).unwrap().unwrap();
+        let row = [1u8; 4];
+        let mut map = BTreeMap::new();
+        map.insert(0usize, row.as_slice());
+        ok_writer
+            .record_step(
+                &TapStepMeta {
+                    path_code: 0,
+                    slot: 0,
+                    total_rows: 1,
+                    cursor: 0,
+                    toks_in: &[5],
+                    toks_out: &[6],
+                    top1: &[-0.1],
+                },
+                &map,
+            )
+            .unwrap();
+        finish_stage_tap_writer(Ok(()), Some(&mut ok_writer)).unwrap();
+        let raw = std::fs::read(ok_writer.path()).unwrap();
+        assert_eq!(&raw[raw.len() - 8..], b"\x03\0\0\0\0\0\0\0");
+
+        // 2. Failing flush (read-only File fails flush with EBADF) is returned alone and combined.
+        let ro_path = dir.join("readonly.bin");
+        std::fs::write(&ro_path, b"").unwrap();
+        let ro = std::fs::File::open(&ro_path).unwrap();
+        let mut bad_writer = TapCaptureWriter::open_with_file_for_test(ro_path.clone(), ro).unwrap();
+        let err = finish_stage_tap_writer(Ok(()), Some(&mut bad_writer)).unwrap_err();
+        assert!(err.to_string().contains("tap capture flush"), "{err}");
+
+        let ro2 = std::fs::File::open(&ro_path).unwrap();
+        let mut bad_writer2 = TapCaptureWriter::open_with_file_for_test(ro_path, ro2).unwrap();
+        let combined = finish_stage_tap_writer(
+            Err("earlier reader error".into()),
+            Some(&mut bad_writer2),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            combined.contains("earlier reader error") && combined.contains("tap capture flush"),
+            "{combined}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

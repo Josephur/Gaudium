@@ -542,7 +542,9 @@ pub(in crate::engine) fn open(
 ) -> Result<DagSession> {
     let profile = Profile::from_dir(root)?;
     check_reader(reader, profile.mme)?;
-    crate::engine::direct_hbm::check_free(config.hbm_bytes.saturating_add(config.shared_bytes))?;
+    let pool = super::session_size::profile(true, profile.plan.wide_shared());
+    let reservation = super::session_size::reserved(config, pool)?;
+    crate::engine::direct_hbm::check_free(&reservation, pool)?;
     profile.open(root, config, None, lease, verified)
 }
 

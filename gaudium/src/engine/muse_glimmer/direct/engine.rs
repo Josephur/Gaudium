@@ -1878,10 +1878,11 @@ pub(super) fn load_owner(
     crate::signals::register_direct()?;
     let (tx, rx) = mpsc::sync_channel(0);
     let (init, started) = mpsc::sync_channel(1);
-    let owner = thread::Builder::new()
-        .name("mg-direct".into())
-        .spawn(move || owner_loop(load, init, rx))
-        .map_err(|e| e.to_string())?;
+    let owner = crate::threads::spawn_os(
+        thread::Builder::new().name("mg-direct".into()),
+        move || owner_loop(load, init, rx),
+    )
+    .map_err(|e| e.to_string())?;
     let Ok((ledger, tapped)) = started.recv() else {
         drop(tx);
         return Err(match owner.join() {
@@ -3280,7 +3281,7 @@ mod tests {
         const G: u64 = 1 << 30;
         let card96 = TEST_CARD_BYTES;
         let plan_n = |n| plan_report_for(Drafter::Bf16, WeightMode::Bf16, None, None, n, None, MAX_CTX).unwrap().1;
-        let card_small = plan_n(2) + crate::engine::direct_hbm::SCAL_POOLS;
+        let card_small = plan_n(2) + crate::engine::direct_hbm::SCAL_OVERHEAD;
         let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
         let base = |cards: Option<&str>, cap: Option<u64>| {
             let mut c = cfg(1, spec(SpecMethod::DFlash2 { draft_model: PathBuf::from("assistant") }, &[15]));

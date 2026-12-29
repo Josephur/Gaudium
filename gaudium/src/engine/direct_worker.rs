@@ -15,6 +15,14 @@ mod fusion;
 pub(super) use crate::vision::preprocess::checked_direct_image as checked_image;
 mod link;
 pub(crate) use dspine::{preflight_dspine, start_dspine};
+#[cfg(test)]
+pub(crate) fn qwen4_spec_info_for_test(
+    cfg: &EngineConfig,
+    model: &ModelSpec,
+    draft: Option<std::path::PathBuf>,
+) -> Result<Option<crate::engine::shared::spec::SpecInfo>, String> {
+    dspine::Client::qwen4(cfg, model, draft, false).map(|c| c.spec_info())
+}
 mod owner;
 use crate::engine::qwen4::direct::{decode, Options};
 use crate::engine::{direct_left, insight::direct::link::Ask};
@@ -58,8 +66,6 @@ const LOCAL_DIAGNOSTICS: &[&str] = &[
     "GAUDIUM_DIRECT_SKIP",
     "GAUDIUM_DIRECT_OP_PROF",
     "GAUDIUM_DIRECT_PROMPT_ROWS",
-    "GAUDIUM_Q4_CAPTURE_W12",
-    "GAUDIUM_Q4_CAPTURE_HOT",
 ];
 
 /// `command` with the settings of a worker and no others. When `pci_selected` is true (a worker
@@ -231,8 +237,29 @@ fn lanes_verdict(passed: bool, said: &str) -> Result<(), String> {
     if passed {
         return Ok(());
     }
-    let why = said.lines().rev().find_map(|l| l.strip_prefix("NIC PROFILE FAIL: "));
-    Err(why.unwrap_or("several Qwen4 lanes need --q4-direct-nic <profile directory>: the check of the inherited firmware failed").into())
+    Err(profile_refusal(said).unwrap_or("several Qwen4 lanes need --q4-direct-nic <profile directory>: the check of the inherited firmware failed").into())
+}
+
+/// Why a `--q4-nic-profile` command that `said` this failed, if it tells.
+fn profile_refusal(said: &str) -> Option<&str> {
+    said.lines().rev().find_map(|l| l.strip_prefix("NIC PROFILE FAIL: "))
+}
+
+/// Checks, in a process of its own and without a card, that the images one lane of `spec` is started on
+/// (`direct_owner::one_lane_environment` with `nic`) are those its load opens.
+pub(crate) fn preflight_one_lane(spec: &ModelSpec, nic: Option<&Path>) -> Result<(), String> {
+    let mut run = crate::child_program::command()?;
+    let _copy = crate::engine::direct_owner::one_lane_environment(&mut run, spec, nic)?;
+    let ran = run
+        .args(["--q4-nic-profile", "preflight-own", if spec.is_moe() { "reports" } else { "stock" }])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if ran.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&ran.stderr);
+    Err(profile_refusal(&said).map_or_else(|| format!("their check failed ({})", ran.status), str::to_owned))
 }
 
 #[test]

@@ -683,21 +683,6 @@ fn checked_table(path: &Path, spec: &ModelSpec, table: std::io::Result<ActSites>
     Ok((act, kept))
 }
 
-/// Refuses a Qwen4 table without the sites of the routed experts (`L<l>_h2` and `L<l>_me`), for an
-/// engine that gives them scales from the table. The Direct engine scales their rows as they run.
-pub fn require_expert_sites(act: &BTreeMap<String, ActScale>, spec: &ModelSpec, path: &Path) -> Result<(), String> {
-    let missing = (0..spec.n_layers).flat_map(|l| ["h2", "me"].map(|s| format!("L{l}_{s}"))).find(|site| !act.contains_key(site));
-    missing.map_or(Ok(()), |site| {
-        Err(format!(
-            "{} is not a Qwen4 routed-FP8 activation-scale table: site {site} is missing ({} sites, {} layers). \
-             Re-run `gaudium --fp8-calibrate` on the graph engine to record per-expert intermediate maxima.",
-            path.display(),
-            act.len(),
-            spec.n_layers
-        ))
-    })
-}
-
 /// Loads a Qwen4 hybrid-MoE calibration table and verifies that no foreign layer `>= spec.n_layers`
 /// appears. Accepts both full `--fp8-calibrate` tables and minimal routed-MoE tables. With the sites
 /// of the experts it keeps in BF16; the dense matrices are BF16 whatever the table says of them.

@@ -316,7 +316,7 @@ fn admit<'a>(cfg: &'a EngineConfig, setup: &'a SpecConfig) -> Reply<(&'a Path, V
         _ => return Err("Direct Qwen3 requires a DSpine or DFlash2 drafter or a DFusion seed".into()),
     };
     // (several lanes verify the drafts of all in one step of one width)
-    let of_block = if cfg.lanes > 1 { &[7] } else { of_block };
+    let of_block = if cfg.lanes > 1 { &[crate::engine::qwen3::DIRECT_LANE_WIDTH] } else { of_block };
     let mut widths = setup.draft_k.clone();
     if widths.is_empty() {
         widths = of_block.to_vec()
@@ -573,7 +573,7 @@ fn calibration(cfg: &EngineConfig, model: &ModelSpec) -> Reply<Option<Calibratio
 fn group_of(cfg: &EngineConfig, model: &ModelSpec, nic: bool) -> Reply<Option<crate::engine::multi_card::relay::Group>> {
     let group = crate::engine::multi_card::relay::Group::of_environment().map_err(|e| e.to_string())?;
     if let Some(group) = &group {
-        let not_yet = [(seeded(cfg), "a DFusion seed"), (nic, "readouts"), (cfg.steer_file.is_some(), "steering"), (cfg.fp8_calibrate, "a calibration"), (model.is_embedding, "embeddings")];
+        let not_yet = [(seeded(cfg), "a DFusion seed"), (nic, "readouts"), (cfg.steer_file.is_some(), "steering"), (cfg.fp8_calibrate, "a calibration"), (model.is_embedding, "embeddings"), (crate::nic::options::get().capture_dir.is_some(), "decode capture")];
         group.check(&not_yet).map_err(|e| e.to_string())?;
     }
     Ok(group)
@@ -859,11 +859,23 @@ pub(crate) fn serving_plans(
     nic: bool,
     images: Option<bool>,
 ) -> Reply<Vec<MemReport>> {
-    static PLANS: Plans<Vec<MemReport>> = Plans::new(64);
+    Ok(planned_sessions(cfg, nic, images)?.into_iter().map(|p| p.report).collect())
+}
+
+fn planned_sessions(cfg: &EngineConfig, nic: bool, images: Option<bool>) -> Reply<Vec<runtime::Planned>> {
+    use crate::engine::direct_hbm::{card_dram_for, no_room, placement_of};
+    static PLANS: Plans<Vec<runtime::Planned>> = Plans::new(64);
     let (source, widths, model) = proposals(cfg)?;
     let tower = [cfg.model_dir.join("preprocessor_config.json")];
-    let key = format!("{nic} {images:?} {widths:?} {model:?} {}", made_of(cfg, &tower));
-    PLANS.get(key, || runtime::plans(cfg, &model, &source, nic, images).map_err(|e| e.to_string()))
+    let trace = crate::engine::direct_trace::traced();
+    let key = format!("{nic} {images:?} {widths:?} {model:?} {trace} {}", made_of(cfg, &tower));
+    let plans = PLANS.get(key, || runtime::plans(cfg, &model, &source, nic, images).map_err(|e| e.to_string()))?;
+    if let Some(card) = card_dram_for(placement_of(cfg))? {
+        if let Some(required) = plans.iter().map(|p| p.required_free).max().filter(|&need| need > card) {
+            return Err(no_room(format!("Direct Qwen3 needs {required} bytes with the configured SCAL pools, card has {card}")));
+        }
+    }
+    Ok(plans)
 }
 /// The prefix parking a load of `cfg` plans (`--prefix-park-gb`), as `(slots, rows per slot)`
 /// for its worker (`(0, 0)`: nothing is parked).
@@ -877,16 +889,32 @@ pub(crate) fn park_told(cfg: &EngineConfig, nic: bool) -> Reply<(u64, u64)> {
     let park = runtime::park_plan(cfg, &model, &source, nic).map_err(|e| e.to_string())?;
     Ok(park.map_or((0, 0), |p| (p.slots, p.slot_rows())))
 }
+fn block_spec_info(method: &'static str, draft_k: Vec<u64>, fp8: bool) -> SpecInfo {
+    SpecInfo {
+        method,
+        draft_k,
+        samples: crate::engine::qwen3::DIRECT_DRAFTING.samples,
+        tree: None,
+        drafter_matrix: Some(if fp8 { SynDataType::Fp8_143 } else { SynDataType::Bf16 }),
+    }
+}
+
 /// How a load of `cfg` drafts (`None`: it has no drafter).
 pub(super) fn drafting(cfg: &EngineConfig) -> Reply<Option<SpecInfo>> {
     let (source, draft_k, _) = proposals(cfg)?;
-    Ok(source.drafter().map(|d| SpecInfo {
-        method: d.method(),
-        draft_k,
-        samples: true,
-        tree: None,
-        drafter_matrix: Some(if d.fp8() { SynDataType::Fp8_143 } else { SynDataType::Bf16 }),
-    }))
+    Ok(source.drafter().map(|d| block_spec_info(d.method(), draft_k, d.fp8())))
+}
+
+#[cfg(test)]
+pub(crate) fn loaded_spec_info_for_test(cfg: &EngineConfig) -> Reply<Option<SpecInfo>> {
+    let Some(setup) = cfg.spec.as_ref() else { return Ok(None) };
+    let (_, draft_k) = admit(cfg, setup)?;
+    let method = match &setup.method {
+        SpecMethod::DSpine { .. } => "dspine",
+        SpecMethod::DFlash2 { .. } => "dflash2",
+        _ => return Err("Direct Qwen3 requires a DSpine or DFlash2 drafter or a DFusion seed".into()),
+    };
+    Ok(Some(block_spec_info(method, draft_k, false)))
 }
 
 /// The step taps of a load of `cfg`, with the staged images (`nic`) or without them.
@@ -909,8 +937,12 @@ pub(crate) fn with_commands(cfg: EngineConfig, nic: bool) -> Reply<EngineConfig>
     if cfg.lanes > 1 || cfg.more_commands.is_some() || cfg.max_ctx <= KV_CHUNK || matches!(source, Proposals::Embed { .. }) {
         return Ok(cfg);
     }
-    let (total, card) = (largest_plan(&cfg, nic)?, super::reuse::usable_for(&cfg)?);
-    let more = if !holds_more_commands(total, card) { 0 } else {
+    let plans = planned_sessions(&cfg, nic, None)?;
+    let total = plans.iter().map(|p| p.report.total_bytes()).max().ok_or("missing Direct plans")?;
+    let required = plans.iter().map(|p| p.required_free).max().ok_or("missing Direct plans")?;
+    let card = super::reuse::usable_for(&cfg)?;
+    let dram = crate::engine::direct_hbm::card_dram_for(crate::engine::direct_hbm::placement_of(&cfg))?;
+    let more = if !holds_more_commands(total, card) || !holds_more_commands(required, dram) { 0 } else {
         let key = format!("{nic} {widths:?} {model:?} {}", made_of(&cfg, &[]));
         let short = SHORT.get(key, || runtime::short_of_commands(&cfg, &model, &source, nic).map_err(|e| e.to_string()))?;
         if short && !widens {
@@ -933,9 +965,9 @@ pub(crate) fn serving_lanes(cfg: &EngineConfig, nic: bool) -> Reply<(u64, crate:
 // Reserve the largest admissible plan for queue admission. The child
 // reports exactly the allocation actually selected under the lease.
 fn largest_plan(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
-    Ok(serving_plans(cfg, nic, None)?
+    Ok(planned_sessions(cfg, nic, None)?
         .iter()
-        .map(|p| p.total_bytes())
+        .map(|p| p.report.total_bytes())
         .max()
         .ok_or("missing Direct plans")?)
 }
@@ -1125,10 +1157,11 @@ pub(crate) fn load_with_transport(
     crate::signals::register_direct()?;
     let (tx, rx) = mpsc::sync_channel(0);
     let (init, started) = mpsc::sync_channel(1);
-    let owner = thread::Builder::new()
-        .name("qwen3-direct".into())
-        .spawn(move || runtime::run(load, runtime::Work::Requests { started: init, requests: rx }).map_err(|e| e.to_string()))
-        .map_err(|e| e.to_string())?;
+    let owner = crate::threads::spawn_os(
+        thread::Builder::new().name("qwen3-direct".into()),
+        move || runtime::run(load, runtime::Work::Requests { started: init, requests: rx }).map_err(|e| e.to_string()),
+    )
+    .map_err(|e| e.to_string())?;
     let Ok(ready) = started.recv() else {
         drop(tx);
         return Err(match owner.join() {
@@ -1360,7 +1393,7 @@ impl GenEngine for Engine {
         (!self.widths.is_empty()).then(|| SpecInfo {
             method: self.proposed.0,
             draft_k: self.widths.clone(),
-            samples: true,
+            samples: crate::engine::qwen3::DIRECT_DRAFTING.samples,
             tree: None,
             drafter_matrix: self.proposed.1,
         })

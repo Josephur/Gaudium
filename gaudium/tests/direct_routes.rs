@@ -116,19 +116,16 @@ impl Server {
     }
 
     /// Waits until the server answers (`true`) or has ended (`false`).
+    /// A hang timeout or unreadable log panics instead of being mistaken for a refusal.
     fn up(&mut self) -> bool {
-        let end = Instant::now() + Duration::from_secs(120);
-        while Instant::now() < end {
-            if self.child.try_wait().unwrap().is_some() {
-                return false;
-            }
-            if let Some(addr) = server_addr::listening_addr(&self.log()) {
+        match server_addr::wait_for_listening(&mut self.child, &self.log) {
+            Ok(addr) => {
                 self.addr = Some(addr);
-                return true;
+                true
             }
-            std::thread::sleep(Duration::from_millis(50));
+            Err(server_addr::WaitError::Exited(_)) => false,
+            Err(other) => panic!("{other}"),
         }
-        panic!("neither up nor ended: {}", self.log());
     }
 
     fn ask(&self, path: &str, body: Option<&str>) -> JsonValue {

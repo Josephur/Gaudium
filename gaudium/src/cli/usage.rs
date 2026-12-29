@@ -159,11 +159,15 @@ pub(super) fn print_operator_reference() {
          \x20                                           Compare one resident expert graph with four\n\
          \x20                                           stages using the same BF16 expert capture.\n\
          \x20 gaudium --q4-nic-profile stage <mme-image> <nic-image> <new-dir>\n\
-         \x20                         preflight <dir> | preflight-lanes | probe <dir> <H6>\n\
+         \x20                         preflight <dir> | preflight-lanes |\n\
+         \x20                         preflight-own <stock|reports> | probe <dir> <H6>\n\
          \x20                       Stage a private stock-scheduler profile or verify its\n\
          \x20                       process-local SCAL settings offline. preflight-lanes\n\
          \x20                       checks the firmware several Qwen4 lanes would open with\n\
-         \x20                       when no --q4-direct-nic is given. Only probe opens\n\
+         \x20                       when no --q4-direct-nic is given, preflight-own the\n\
+         \x20                       images the program was started on, as the measuring of\n\
+         \x20                       FP8 scales opens them: a stock matrix engine or, for\n\
+         \x20                       models with routed experts, Reports. Only probe opens\n\
          \x20                       the leased card for NIC discovery and segmented HBM.\n\
          \x20 gaudium --q4-v5-experts <hbm|sram> <capture> <kernels>\n\
          \x20                                           Check one BF16 expert layer and its sum on\n\
@@ -180,11 +184,10 @@ pub(super) fn print_operator_reference() {
          \x20 gaudium --q4-direct-hc <capture> <model> <kernels> <H6>\n\
          \x20                                           Replay BF16 hyper-connections with a private\n\
          \x20                                           H6 table under a separate stock SCAL lease.\n\
-         \x20 GAUDIUM_Q4_CAPTURE_HOT                   Private BF16 rows, KV and FP32 attention data\n\
-         \x20                                           for --q4-direct-hot or --q4-direct-hc.\n\
-         \x20 GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16\n\
-         \x20                                           --generate run with Wave MME and no draft.\n\
-         \x20                                           Contains weights and prompt-derived data.\n\
+         \x20 GAUDIUM_Q4_CAPTURE_HOT, GAUDIUM_Q4_CAPTURE_W12\n\
+         \x20                                           Retired: a start that has one says so and goes\n\
+         \x20                                           on. No build records a <capture> of the Qwen4\n\
+         \x20                                           replays above any more. They read existing files.\n\
          \x20 gaudium --probe-copy [GiB]                Measure copies between the card and host memory\n\
          \x20                                           (both directions, through the pinned transfer ring\n\
          \x20                                           the host-RAM prefix cache uses; opens the card;\n\
@@ -498,7 +501,10 @@ pub(super) fn print_operator_reference() {
          \x20                       loads an engine again (a server after an idle release or with\n\
          \x20                       another model) writes taps-2.bin, taps-3.bin, ... and leaves\n\
          \x20                       the earlier files as they are. One lane (--parallel 1). Slows\n\
-         \x20                       decode\n\
+         \x20                       decode. Give both capture options before --generate or --serve.\n\
+         \x20                       Direct Qwen3 and Gemma 4 capture post-layer output rows\n\
+         \x20                       (L<l>_out) on one BF16 lane. A file error disables capture\n\
+         \x20                       for that load and is logged.\n\
          \x20 --tap-capture-tensors <a,b,..>\n\
          \x20                       The step tensors to capture, each by the model's own name:\n\
          \x20                       L<l>_out (the output rows of layer l; on Qwen4-MoE L<l>_R_out,\n\

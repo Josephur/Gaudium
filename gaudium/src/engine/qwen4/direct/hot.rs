@@ -66,6 +66,7 @@ pub(super) struct Schema {
 
 impl Schema {
     // TODO(rusty-bends-overhaul): Replay only complete one-tile products, with input/output inside the live scratch slab.
+    #[cfg(test)]
     pub fn new(spec: &ModelSpec) -> Result<Self> {
         Self::for_version(spec, MAGIC)
     }

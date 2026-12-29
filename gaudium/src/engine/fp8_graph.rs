@@ -26,7 +26,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
 
-
 use crate::engine::{GenEngine, GenParams, GenReport};
 use crate::fp8::{bf16_to_f32, ActScale};
 use crate::model_spec::ModelSpec;
@@ -645,50 +644,6 @@ impl ActCalibrator {
             self.observe_bytes(site, &sub);
         }
         self.host = host;
-    }
-
-    /// Folds a single pre-computed absolute maximum `amax` (e.g. from `moe_bf16` with
-    /// `MOE_FLAGS_CALC_AMAX`) into `site`.
-    pub fn observe_amax(&mut self, site: &str, amax: f32) {
-        let a = if amax.is_finite() && amax > 0.0 {
-            amax
-        } else {
-            0.0
-        };
-        let e = self.sites.entry(site.to_owned()).or_default();
-        e.amax = e.amax.max(a);
-        e.k = ActScale::compute_k(e.amax, ACT_MARGIN);
-    }
-
-    /// Reads the per-expert intermediate activation maxima `{ne}` (`f32`) written by `moe_bf16`
-    /// with `MOE_FLAGS_CALC_AMAX` and folds them into `L<layer>_me` (layer-wide maximum fallback)
-    /// and `L<layer>_me<e>` (for each expert routed in this tile with `amax > 0`).
-    pub fn observe_expert_amax(
-        &mut self,
-        dev: &HpuDevice,
-        layer: usize,
-        ne: usize,
-        amax_hbm: u64,
-    ) -> Result<(), String> {
-        let bytes = ne * 4;
-        let mut host = std::mem::take(&mut self.host);
-        host.resize(bytes, 0);
-        let res = dev
-            .copy_d2h_sync(amax_hbm, &mut host[..bytes])
-            .map_err(|e| format!("calibration read of L{layer}_eamax: {e}"));
-        if res.is_ok() {
-            let mut layer_max = 0.0f32;
-            for (e, ch) in host[..bytes].as_chunks::<4>().0.iter().enumerate() {
-                let v = f32::from_le_bytes(*ch);
-                if v.is_finite() && v > 0.0 {
-                    layer_max = layer_max.max(v);
-                    self.observe_amax(&format!("L{layer}_me{e}"), v);
-                }
-            }
-            self.observe_amax(&format!("L{layer}_me"), layer_max);
-        }
-        self.host = host;
-        res
     }
 
     /// Counts the prompt rows a pass contributed (reported with the table).

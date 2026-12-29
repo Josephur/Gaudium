@@ -487,7 +487,7 @@ impl<P: Port> Copier for PortCopier<P> {
         crate::threads::scope_result(|scope| {
             let movers: Vec<_> = (0..MOVERS)
                 .map(|_| {
-                    let (tx, rx) = sync_channel::<(Vec<u8>, Parts, usize)>(1);
+                    let (tx, rx) = crate::threads::sync_channel::<(Vec<u8>, Parts, usize)>(1);
                     let worker = scope.spawn(move || {
                         rx.iter().for_each(|(data, parts, first)| {
                             parts.fill(&data, sums, first);

@@ -545,67 +545,6 @@ pub fn trunk_weight_part(name: &str) -> &'static str {
     }
 }
 
-/// The part of an Inkling 2 weight or table tensor, or `None` when unrecognized.
-pub fn inkling2_weight_part(name: &str) -> Option<&'static str> {
-    match name {
-        "embed" | "w_embed" => Some("embedding"),
-        "W_head" => Some("lm-head"),
-        "w_final" | "q_fin" | "tau" | "ctl_fin" | "ctl_msg" | "ik_nvfp4_lut" => Some("tables"),
-        _ => {
-            if let Some(sfx) = app_suffix(name) {
-                return match sfx {
-                    "ctl" => Some("tables"),
-                    s if s.ends_with("_cs") || s.ends_with("_sa") => Some("target-scales"),
-                    _ => None,
-                };
-            }
-            match layer_suffix(name) {
-                Some(
-                    "W_qx" | "W_kx" | "W_vx" | "W_sink" | "qsc" | "rsc" | "PROJ" | "kcw" | "vcw"
-                    | "acw",
-                ) => Some("target-attn"),
-                Some("W_o") => Some("target-out-proj"),
-                Some(
-                    "W_router" | "rb" | "W_gate" | "W_up" | "W_down" | "W13_c" | "W13_s"
-                    | "W2_c" | "W2_s" | "mcw",
-                ) => Some("target-moe"),
-                Some("w_q" | "w_k" | "w_v" | "w_mlp" | "q_attn" | "q_mlp" | "q_msg") => {
-                    Some("target-norms")
-                }
-                Some(s) if s.starts_with("W_gd_") || s.starts_with("W_gf_") => {
-                    Some("target-gates")
-                }
-                Some(s)
-                    if crate::engine::fp8_graph::is_fp8_aux_suffix(s)
-                        || s.ends_with("_scale")
-                        || s.ends_with("_cs")
-                        || s.ends_with("_sa") =>
-                {
-                    Some("target-scales")
-                }
-                _ => None,
-            }
-        }
-    }
-}
-
-/// The part of an Inkling 2 global KV cache tensor, or `None` when unrecognized.
-pub fn inkling2_kv_part(name: &str) -> Option<&'static str> {
-    match app_suffix(name) {
-        Some("kcache" | "vcache") => Some("kv-target"),
-        _ => None,
-    }
-}
-
-/// The part of an Inkling 2 bounded ring tensor, or `None` when unrecognized.
-pub fn inkling2_ring_part(name: &str) -> Option<&'static str> {
-    match app_suffix(name) {
-        Some("kring" | "vring") => Some("rings"),
-        Some("kraw" | "vraw" | "araw" | "mraw") => Some("conv-rings"),
-        _ => None,
-    }
-}
-
 /// The part of a shared `VisionTower` weight tensor, or `None` when unrecognized.
 pub fn vision_tower_weight_part(name: &str) -> Option<&'static str> {
     if matches!(
@@ -720,61 +659,10 @@ pub fn qwen4_ckpt_part(name: &str) -> Option<&'static str> {
 
 /// Category and part of a Qwen4-MoE scratch / activation buffer (`Q4Plan::scratch`), or `None`
 /// when unrecognized.
-pub fn qwen4_scratch_cat_part(name: &str, has_spec: bool) -> Option<(HbmCat, &'static str)> {
-    if name.starts_with("L_") {
-        return Some((HbmCat::CatScratch, "prefill-scratch"));
-    }
-    if matches!(
-        name,
-        "R_in" | "R_out" | "x0" | "pf_ids" | "pf_cursor" | "ctx_cursor"
-    ) || layer_suffix(name) == Some("ple_emb")
-    {
-        return Some((HbmCat::CatOther, "prefill"));
-    }
-    if matches!(
-        name,
-        "mtp_ctx_ids" | "mtp_tok0" | "mtp_cur0" | "mtp_cur_big" | "mtp_first_ids" | "mtp_gate_id"
-    ) {
-        return Some((HbmCat::CatOther, "mtp"));
-    }
-    if has_spec
-        && (name.starts_with("df_")
-            || name.starts_with("blk_")
-            || (name.starts_with('D')
-                && name[1..].starts_with(|c: char| c.is_ascii_digit())))
-    {
-        return Some((HbmCat::CatOther, "drafter"));
-    }
-    if name == crate::engine::mme_moe::MME_WAVE_CTRL_BUF {
-        return Some((HbmCat::CatOther, "mme-wave"));
-    }
-    if matches!(
-        name,
-        "ids" | "cursor" | "tokens" | "logits" | "a_in" | "a_out" | "cursor_out" | "emitted"
-            | "next_ids"
-    ) {
-        return Some((
-            HbmCat::CatOther,
-            if has_spec { "verify" } else { "activations" },
-        ));
-    }
-    None
-}
 
 /// `"W_up"` of `"L12_W_up"`: the per-layer weight name without its layer index.
 fn layer_suffix(name: &str) -> Option<&str> {
     let rest = name.strip_prefix('L')?;
-    let sep = rest.find('_')?;
-    let (idx, tail) = rest.split_at(sep);
-    if idx.is_empty() || !idx.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    Some(&tail[1..])
-}
-
-/// `"kcache"` of `"A12_kcache"`: the per-application tensor name without its application index.
-fn app_suffix(name: &str) -> Option<&str> {
-    let rest = name.strip_prefix('A')?;
     let sep = rest.find('_')?;
     let (idx, tail) = rest.split_at(sep);
     if idx.is_empty() || !idx.chars().all(|c| c.is_ascii_digit()) {
@@ -1006,24 +894,6 @@ mod tests {
         assert_eq!(qwen4_kv_part("M_ikcache"), Some("kv-mtp"));
         assert_eq!(qwen4_kv_part("M_ibcache"), Some("kv-mtp"));
         assert_eq!(qwen4_kv_part("M_mystery"), None);
-
-        assert_eq!(
-            qwen4_scratch_cat_part("mtp_gate_id", true),
-            Some((HbmCat::CatOther, "mtp"))
-        );
-        assert_eq!(
-            qwen4_scratch_cat_part("mtp_ctx_ids", true),
-            Some((HbmCat::CatOther, "mtp"))
-        );
-        assert_eq!(
-            qwen4_scratch_cat_part("blk_drafts", true),
-            Some((HbmCat::CatOther, "drafter"))
-        );
-        assert_eq!(
-            qwen4_scratch_cat_part("x0", false),
-            Some((HbmCat::CatOther, "prefill"))
-        );
-        assert_eq!(qwen4_scratch_cat_part("mystery_scratch", true), None);
 
         assert_eq!(vision_tower_weight_part("V_patch_W"), Some("vision"));
         assert_eq!(vision_tower_weight_part("V0_fc1_W"), Some("vision"));

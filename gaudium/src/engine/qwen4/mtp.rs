@@ -94,28 +94,6 @@ pub(crate) fn is_q4_mtp_weight(name: &str) -> bool {
         .is_some_and(|s| is_q4_weight_or_table(&format!("L0_{s}")))
 }
 
-/// Additional kernel ELFs required beyond [`super::graphs::qwen4_required_elfs_with`] for Qwen4 MTP.
-/// `has_rec` is true whenever `kd >= 2` (recursive fresh-window QSA passes).
-pub fn q4_mtp_required_elfs(spec: &ModelSpec, has_rec: bool) -> Vec<&'static str> {
-    let mut elfs = vec!["GAUDIUM_ACCEPTT_ELF", "GAUDIUM_SEL_ELF"];
-    if has_rec {
-        let aprepf = if spec.n_kv_heads == 2 && spec.n_heads == 16 {
-            "GAUDIUM_APREPF_G2Q8_ELF"
-        } else {
-            "GAUDIUM_APREPF_ELF"
-        };
-        elfs.extend_from_slice(&[
-            aprepf,
-            "GAUDIUM_QSAPREPF_ELF",
-            "GAUDIUM_QSASEL_ELF",
-            "GAUDIUM_ASOFTCQ_ELF",
-            "GAUDIUM_ASOFTF_ELF",
-            "GAUDIUM_ACOMBF_ELF",
-        ]);
-    }
-    elfs
-}
-
 /// Validated Qwen4 MTP configuration resolved before touching the card.
 #[derive(Debug, Clone)]
 pub struct Q4MtpCfg {
@@ -135,11 +113,11 @@ impl Q4MtpCfg {
         let q4 = spec
             .qwen4
             .as_ref()
-            .ok_or_else(|| "Qwen4Engine --spec mtp: missing Qwen4Spec".to_owned())?;
+            .ok_or_else(|| "Qwen4-MoE --spec mtp: missing Qwen4Spec".to_owned())?;
         validate_q4_mtp_layers(q4.mtp_num_hidden_layers, Q4_MTP_MAX_LAYERS)?;
         if (q4.mtp_rope_theta - spec.rope_theta).abs() > 1e-6 * spec.rope_theta.abs().max(1.0) {
             return Err(format!(
-                "Qwen4Engine --spec mtp: MTP rope_theta ({}) differs from trunk rope_theta ({})",
+                "Qwen4-MoE --spec mtp: MTP rope_theta ({}) differs from trunk rope_theta ({})",
                 q4.mtp_rope_theta, spec.rope_theta
             ));
         }
@@ -157,9 +135,9 @@ impl Q4MtpCfg {
         widths.dedup();
         let kd = *widths
             .last()
-            .ok_or_else(|| "Qwen4Engine --spec mtp: no verify width configured".to_owned())?;
+            .ok_or_else(|| "Qwen4-MoE --spec mtp: no verify width configured".to_owned())?;
         let slack_rows = q4_mtp_slack_rows_checked(kd)
-            .ok_or_else(|| format!("Qwen4Engine --spec mtp: position slack overflow for K={kd}"))?;
+            .ok_or_else(|| format!("Qwen4-MoE --spec mtp: position slack overflow for K={kd}"))?;
         // Normalize full-vocab nvd to 0 so the graph shares `W_lm` without copying it.
         let nvd = if nvd == spec.vocab { 0 } else { nvd };
         Ok(Self {
