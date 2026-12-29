@@ -22,7 +22,7 @@ def samples(directory, layer, back, warmup):
     import taps
 
     count = len(benign.SPLITS["derive"]) + len(benign.SPLITS["base"])
-    source = directory / "taps.bin" if directory.is_dir() else directory
+    source = taps.capture_path(directory)
     directory = source.parent
     capture = taps.Capture(source)
     requests = capture.requests[int(warmup):]

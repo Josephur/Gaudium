@@ -1,4 +1,6 @@
 import base64
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 import struct
 import tempfile
@@ -99,6 +101,10 @@ class BenignStudy(unittest.TestCase):
             np.testing.assert_array_equal(thinking.samples(directory, 7, None, False), [[1, 2]] * 5)
             newer = directory / "taps-2.bin"
             newer.write_bytes(encoded)
+            note = StringIO()
+            with redirect_stderr(note):
+                np.testing.assert_array_equal(thinking.samples(directory, 7, None, False), [[1, 2]] * 5)
+            self.assertIn("Pass a numbered file", note.getvalue())
             (directory / "taps.bin").write_bytes(b"older file")
             np.testing.assert_array_equal(thinking.samples(newer, 7, None, False), [[1, 2]] * 5)
             with self.assertRaisesRegex(ValueError, "prompt rows"):

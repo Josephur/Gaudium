@@ -37,7 +37,7 @@ import zlib
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from taps import Capture, Tokens, dec16
+from taps import Capture, Tokens, capture_path, dec16
 
 MISSING_UNCERTAINTY = "capture has no selected-token log-probabilities"
 
@@ -268,7 +268,7 @@ def main():
     files = sorted(glob.glob(f"{a.prompts}/probes/*.txt"))
     recs, layers, hidden = [], None, 0
     for d in a.captures:
-        source = os.path.join(d, "taps.bin") if os.path.isdir(d) else d
+        source = capture_path(d)
         cap = Capture(source)
         assert len(cap.requests) == len(files), f"{d}: {len(cap.requests)} requests, {len(files)} prompts"
         # each layer's output rows under the capture's own tensor name (L<l>_out, or L<l>_R_out
@@ -276,7 +276,7 @@ def main():
         hidden_name = {l: name for name, kind, l in cap.tensors if kind == 0}
         layers = sorted(hidden_name)
         hidden = cap.hidden
-        recs += rows_of(cap, tok, files, with_think="think" in os.path.basename(os.path.dirname(source)), unsure_below=a.uncertain_below)
+        recs += rows_of(cap, tok, files, with_think="think" in source.parent.name, unsure_below=a.uncertain_below)
     names = [n for n in TITLES if a.only is None or n in a.only.split(",")]
     if names == ["uncertain"] and not any("uncertain" in r["labels"] for r in recs):
         ap.error(f"cannot train the uncertainty probe: {MISSING_UNCERTAINTY}")

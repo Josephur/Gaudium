@@ -18,8 +18,20 @@ File layout (little endian):
 """
 import json
 import struct
+import sys
+from pathlib import Path
 
 import numpy as np
+
+
+def capture_path(location):
+    """Keep the original directory shorthand and allow choosing a numbered capture."""
+    path = Path(location)
+    if not path.is_dir():
+        return path
+    if any(path.glob("taps-[0-9]*.bin")):
+        print(f"{path}: reading taps.bin. Pass a numbered file to select another capture.", file=sys.stderr)
+    return path / "taps.bin"
 
 
 def bf16_to_f32(raw):
