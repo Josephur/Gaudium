@@ -323,13 +323,22 @@ fn q4_direct_publishes_only_successful_greedy_score_rows() {
     use std::sync::{atomic::AtomicBool, Arc, Mutex};
 
     #[derive(Clone, Copy)]
-    enum Outcome { Empty, Error, Cancel, Collision, Success }
+    enum Outcome { Empty, Error, Cancel, Collision, TeardownError, Success }
 
     struct Scorer {
         spec: ModelSpec,
         destination: PathBuf,
         max_ctx: u64,
         outcome: Outcome,
+        teardown: Arc<Mutex<Option<String>>>,
+    }
+
+    impl Drop for Scorer {
+        fn drop(&mut self) {
+            if matches!(self.outcome, Outcome::TeardownError) {
+                *self.teardown.lock().unwrap() = Some("Direct worker failed to close".into());
+            }
+        }
     }
 
     impl GenEngine for Scorer {
@@ -343,7 +352,7 @@ fn q4_direct_publishes_only_successful_greedy_score_rows() {
             [0; 5]
         }
         fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
-            Some(Arc::default())
+            Some(self.teardown.clone())
         }
         fn generate_cancellable(
             &mut self,
@@ -399,7 +408,13 @@ fn q4_direct_publishes_only_successful_greedy_score_rows() {
             "--temperature", "0.7", "--sampling", "0", "--max-new", "2", "--max-ctx", ctx,
         ].map(str::to_owned);
         generate_with(&args, |cfg, _, _, _, _| {
-            Ok(Box::new(Scorer { spec: spec.clone(), destination: scores.clone(), max_ctx: cfg.max_ctx, outcome }))
+            Ok(Box::new(Scorer {
+                spec: spec.clone(),
+                destination: scores.clone(),
+                max_ctx: cfg.max_ctx,
+                outcome,
+                teardown: Arc::default(),
+            }))
         })
     };
     for (outcome, expected) in [
@@ -426,6 +441,20 @@ fn q4_direct_publishes_only_successful_greedy_score_rows() {
     for selector in ["--h6", "--q4-direct"] {
         let error = run(selector, &prompt, "4096", Outcome::Success).unwrap_err();
         assert!(error.contains("emitted 1 of 2 requested reference tokens"), "{selector}: {error}");
+        assert!(!scores.exists());
+        assert_no_staged_rows();
+
+        let error = run(selector, &prompt, "4096", Outcome::TeardownError).unwrap_err();
+        assert_eq!(
+            error,
+            "--score-rows: request 0 emitted 1 of 2 requested reference tokens (teardown: Direct worker failed to close)",
+            "{selector}"
+        );
+        assert!(!scores.exists());
+        assert_no_staged_rows();
+
+        let error = run(selector, &prompt, "8192", Outcome::TeardownError).unwrap_err();
+        assert_eq!(error, "Direct worker failed to close", "{selector}");
         assert!(!scores.exists());
         assert_no_staged_rows();
 
