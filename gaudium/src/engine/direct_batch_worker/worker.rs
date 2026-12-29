@@ -301,10 +301,10 @@ pub(super) fn serve_session(
                 )?;
                 let send = (|| -> io::Result<()> {
                     taps::write_observations(&mut link.write, OBSERVATION)?;
-                    for &(lane, armed) in &step.steer_verdicts {
+                    for &(lane, verdict) in &step.steer_verdicts {
                         link.tag(STEER_VERDICT)?;
                         link.send_u64(lane as u64)?;
-                        link.tag(u8::from(armed))?;
+                        super::super::direct_steer::write_steer_verdict(&mut link.write, &verdict)?;
                     }
                     if let Some((lane, words)) = step.read {
                         link.tag(LANE_READ)?;
@@ -421,10 +421,10 @@ pub(super) fn serve_one(
         if shows && !drafts.is_empty() {
             HostRows { link: Some(link), ..HostRows::default() }.show_drafts(0, &drafts).map_err(Failed::link)?;
         }
-        for &(lane, armed) in &step.steer_verdicts {
+        for &(lane, verdict) in &step.steer_verdicts {
             link.tag(STEER_VERDICT)
                 .and_then(|_| link.send_u64(lane as u64))
-                .and_then(|_| link.tag(u8::from(armed)))
+                .and_then(|_| super::super::direct_steer::write_steer_verdict(&mut link.write, &verdict))
                 .map_err(Failed::link)?;
         }
         for &(_, tok) in &step.tokens {

@@ -178,7 +178,7 @@ pub(super) fn run_auto_probe(
     reading: Option<usize>,
     verdict_row: usize,
     steer_dose: Option<&std::sync::atomic::AtomicU64>,
-) -> Result<(Ran, Option<(bool, Option<crate::engine::shared::prefix_cache::ImageId>)>)> {
+) -> Result<(Ran, Option<(crate::engine::direct_steer::AutoVerdict, Option<crate::engine::shared::prefix_cache::ImageId>)>)> {
     run_inner(resident, kept, p, reuse, false, live, guard, Some((reading, verdict_row)), steer_dose)
 }
 
@@ -193,7 +193,7 @@ fn run_inner(
     guard: &dyn Fn() -> std::result::Result<(), String>,
     auto_probe: Option<(Option<usize>, usize)>,
     steer_dose: Option<&std::sync::atomic::AtomicU64>,
-) -> Result<(Ran, Option<(bool, Option<crate::engine::shared::prefix_cache::ImageId>)>)> {
+) -> Result<(Ran, Option<(crate::engine::direct_steer::AutoVerdict, Option<crate::engine::shared::prefix_cache::ImageId>)>)> {
     let ids: Vec<i32> = p.ids.iter().map(|&t| t as i32).collect();
     let mut images = p.embeds.images.clone();
     if let Some(m) = p.steer_mark {
@@ -232,7 +232,7 @@ fn run_inner(
             }
         }
     }
-    let mut verdict_out: Option<(bool, Option<crate::engine::shared::prefix_cache::ImageId>)> = None;
+    let mut verdict_out: Option<(crate::engine::direct_steer::AutoVerdict, Option<crate::engine::shared::prefix_cache::ImageId>)> = None;
     let mut armed_restart = false;
     let mut live_tainted = tainted;
     let (first, rows) = pass(
@@ -267,7 +267,7 @@ fn run_inner(
                 }
             }
             let restart = v.armed && v.dose != 0.0;
-            verdict_out = Some((v.armed, mark));
+            verdict_out = Some((v, mark));
             armed_restart = restart;
             Ok(restart)
         },

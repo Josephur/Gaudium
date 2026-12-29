@@ -31,50 +31,17 @@ use std::borrow::Cow;
 use std::path::Path;
 
 use super::dspine::{append_fp8_linear, cat_slot_cols, fp8_matrix_of, fp8_site, packed_rows, split_slot_cols, CtxSlot, StepSlot};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
-use std::time::Instant;
 
-use crate::engine::graph_shared::select_exact_bindings;
-use crate::engine::packer::WeightPacker;
 use crate::engine::shared::wave_graph::add_linear_bf16_interm;
 use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
 use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder as NeutralGraph, TensorId};
-use crate::synapse::device::{HpuDevice, PinnedBuf};
-use crate::synapse::ffi::SynapseApi;
-use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch};
-use crate::synapse::recipe_cache::RecipeCache;
 use crate::json::{parse_json, JsonValue};
 use crate::model_spec::checked_layers;
 use crate::verified::{ds_ctx_rows, ds_ring_pick};
 
 #[path = "packer_dflash2.rs"]
 pub(crate) mod packer_dflash2;
-
-/// Kernel ELFs of the drafter passes.
-pub const DFLASH2_ELFS: &[&str] = &[
-    "GAUDIUM_DFCONV_ELF",
-    "GAUDIUM_DFAPREP_ELF",
-    "GAUDIUM_DFCTX_ELF",
-    "GAUDIUM_DFSOFT_ELF",
-    "GAUDIUM_DFPOST_ELF",
-    "GAUDIUM_DFTOPK1_ELF",
-    "GAUDIUM_DFTOPK2_ELF",
-    "GAUDIUM_DFSCORE_ELF",
-    "GAUDIUM_DFWALK_ELF",
-    "GAUDIUM_DFIDS_ELF",
-    "GAUDIUM_DFNEXT_ELF",
-];
-
-/// Kernel ELFs of the ring form of the context caches ([`DFlash2Cfg::ring`]): the ring write it
-/// shares with the other block drafter (step glue library) and its own block softmax
-/// (speculation glue library).
-pub const DFLASH2_RING_ELFS: &[&str] = &["GAUDIUM_DSCTXR_ELF", "GAUDIUM_DFSOFTR_ELF"];
-
-/// Kernel ELFs of the batched steps of several lanes: the convolution over blocks side by side
-/// (speculation glue library).
-pub const DFLASH2_LANE_ELFS: &[&str] = &["GAUDIUM_DFCONVB_ELF"];
 
 /// Drafter attention head dim fixed by the block-attention kernels (128).
 /// Head counts (`n_heads`, `n_kv_heads`) come from `config.json` and are validated via
@@ -92,12 +59,12 @@ const CONV_GROUP: u64 = 16;
 const CONV_TAPS: u64 = 2;
 /// Rows the RoPE tables carry past the context so a block starting near its end stays in range.
 pub use super::draft_context::ROPE_PAD;
-use super::draft_context::{context_inputs, context_inputs_graph, rope_tables, write_slots};
+use super::draft_context::{rope_tables, write_slots};
 /// Window value of a checkpoint without a sliding window (no context key is ever below it).
 pub(in crate::engine) const NO_WINDOW: u64 = (u32::MAX / 4) as u64;
 
 /// Device tensors of the block readout's draft vocabulary: the `lm_head` rows and the
-/// row -> token id table (uploaded by [`DFlash2::upload_draft_vocab`], not by the weight loop).
+/// row -> token id table (uploaded apart from the weight loop).
 pub const DV_HEAD: &str = "df_W_lmd";
 pub const DV_IDS: &str = "df_dv_ids";
 
@@ -155,24 +122,8 @@ impl DFlash2Cfg {
         crate::core::qwen4::attn_group(self.n_heads, self.n_kv_heads)
     }
 
-    /// Extra kernel ELFs required beyond [`DFLASH2_ELFS`] for this drafter's head geometry or
-    /// causal block softmax.
-    pub fn extra_elfs(&self) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        if self.n_heads == 16 && self.n_kv_heads == 2 {
-            out.push("GAUDIUM_DFAPREP_G2Q8_ELF");
-            out.push("GAUDIUM_DFPOST_G2Q8_ELF");
-        }
-        if self.is_causal {
-            out.push("GAUDIUM_DSSOFT_ELF");
-            if self.ring > 0 {
-                out.push("GAUDIUM_DSSOFTR_ELF");
-            }
-        }
-        out
-    }
-
     /// Ids a step hands to the next one: the block's, then the lookup rows.
+    #[cfg(test)]
     pub fn step_ids(&self) -> u64 {
         crate::verified::ds_step_ids(self.block, self.lookup.rows)
     }
@@ -846,30 +797,6 @@ pub struct BlockOut {
     pub alts2: TensorId,
 }
 
-/// The block `[anchor, mask x (block - 1)]` at positions `cur_blk + t` -> `block - 1` drafts.
-#[allow(clippy::too_many_arguments)]
-pub fn append_block_pass(
-    gb: &mut NeutralGraph,
-    spec: &ModelSpec,
-    dc: &DFlash2Cfg,
-    ids_blk: TensorId,
-    cur_blk: TensorId,
-    fix: TensorId,
-    rope_c: TensorId,
-    rope_s: TensorId,
-    lmax: u64,
-) -> BlockOut {
-    let slot = BlkSlot {
-        pfx: String::new(),
-        ids_blk,
-        cur_blk,
-        fix,
-    };
-    append_block_pass_slots(gb, spec, dc, &[slot], rope_c, rope_s, lmax)
-        .pop()
-        .expect("one slot drafts one block")
-}
-
 /// The blocks of several slots in one launch, side by side (`block` rows each): the embedding,
 /// the layers' matrices, the readout and the top-16 run once over every slot's rows; each slot
 /// scores and walks its own lattice. One block's drafts per slot.
@@ -1063,67 +990,6 @@ pub fn append_step_drafter_slots(
     }
 }
 
-/// Neutral drafter context graph for a prefill tile of `t` rows.
-pub fn build_ctx_graph_ir(
-    spec: &ModelSpec,
-    dc: &DFlash2Cfg,
-    t: u64,
-    lmax: u64,
-    elf_hashes: &[(String, String)],
-) -> NeutralGraph {
-    context_inputs_graph(
-        format!("g_spec_df2ctx_T{t}"), spec.hidden, dc.taps.len(), t, lmax, elf_hashes,
-        |gb, hs, cursor, depth, nofix, rc, rs| {
-            append_ctx_pass(gb, dc, hs, t, cursor, depth, nofix, rc, rs, lmax);
-        },
-    )
-}
-
-/// Drafter context for a prefill tile of `t` rows (`df_tap{i}` = the tile's tap outputs).
-pub fn build_ctx_graph(
-    spec: &ModelSpec,
-    dc: &DFlash2Cfg,
-    t: u64,
-    lmax: u64,
-    elf_hashes: &[(String, String)],
-) -> GraphBuilder {
-    context_inputs(
-        format!("g_spec_df2ctx_T{t}"), spec.hidden, dc.taps.len(), t, lmax, elf_hashes,
-        |gb, hs, cursor, depth, nofix, rc, rs| {
-            append_ctx_pass(gb, dc, hs, t, cursor, depth, nofix, rc, rs, lmax);
-        },
-    )
-}
-
-/// Neutral first draft block graph after prefill (anchor = the prefill's token at position `P`).
-pub fn build_block0_graph_ir(
-    spec: &ModelSpec,
-    dc: &DFlash2Cfg,
-    lmax: u64,
-    elf_hashes: &[(String, String)],
-) -> NeutralGraph {
-    let mut gb = NeutralGraph::new("g_spec_df2blk0");
-    for (k, h) in elf_hashes {
-        gb.record_kernel_elf_hash(k, h);
-    }
-    let ids_blk = gb.add_persistent_tensor("df_ids_pre", SynDataType::Int32, &[dc.block]);
-    let cur_blk = gb.add_persistent_tensor("df_cur_pre", SynDataType::Int32, &[1]);
-    let nofix = gb.get_or_add_persistent_tensor("df_nofix", SynDataType::Int32, &[2]);
-    let (rc, rs) = rope_tables(&mut gb, lmax);
-    let _ = append_block_pass(&mut gb, spec, dc, ids_blk, cur_blk, nofix, rc, rs, lmax);
-    gb
-}
-
-/// The first draft block after the prefill (anchor = the prefill's token at position `P`).
-pub fn build_block0_graph(
-    spec: &ModelSpec,
-    dc: &DFlash2Cfg,
-    lmax: u64,
-    elf_hashes: &[(String, String)],
-) -> GraphBuilder {
-    build_block0_graph_ir(spec, dc, lmax, elf_hashes).into()
-}
-
 // ============================================================================
 // Loaded drafter
 // ============================================================================
@@ -1132,16 +998,6 @@ pub fn build_block0_graph(
 pub struct DFlash2 {
     pub cfg: DFlash2Cfg,
     store: Option<SafetensorsStore>,
-    ctx_recipes: HashMap<u64, CompiledRecipe>,
-    blk0: Option<CompiledRecipe>,
-    blk0_launch: Option<PreparedLaunch>,
-    pool: BTreeMap<String, u64>,
-    /// Rows of the eagerly compiled context recipe (the engine's prefill tile).
-    full_tile: u64,
-    /// First valid ring position the card holds (`df_nofix[0]`, ring form; -1 = no bound).
-    ctx_floor: i32,
-    /// [lanes] The pool's lane-owned entries change owner between launches.
-    lanes_on: bool,
 }
 
 impl DFlash2Cfg {
@@ -1538,13 +1394,6 @@ impl DFlash2 {
         Self {
             cfg,
             store: Some(store),
-            ctx_recipes: HashMap::new(),
-            blk0: None,
-            blk0_launch: None,
-            pool: BTreeMap::new(),
-            full_tile: 0,
-            ctx_floor: -1,
-            lanes_on: false,
         }
     }
 
@@ -1563,11 +1412,6 @@ impl DFlash2 {
         self.store
             .as_ref()
             .ok_or_else(|| "dflash2: weight store already closed".to_string())
-    }
-
-    /// Releases the mapped checkpoint files once all weights have been uploaded to the device.
-    fn close_store(&mut self) {
-        self.store = None;
     }
 
     /// What the weights are made from.
@@ -1592,320 +1436,10 @@ impl DFlash2 {
         self.weights()?.pack(name, lmax)
     }
 
-    /// Compiles the recipes whose workspace must be known before the allocation seal.
-    #[allow(clippy::too_many_arguments)]
-    pub fn compile_eager(
-        &mut self,
-        spec: &ModelSpec,
-        lmax: u64,
-        prefill_tile: u64,
-        elf_hashes: &[(String, String)],
-        api: &Arc<SynapseApi>,
-        cache: &RecipeCache,
-        driver_version: &str,
-        verbose: bool,
-    ) -> Result<u64, String> {
-        let blk0 = build_block0_graph(spec, &self.cfg, lmax, elf_hashes)
-            .compile(Arc::clone(api), cache, driver_version)
-            .map_err(|e| format!("compile dflash2 block0: {e}"))?;
-        let ctx = build_ctx_graph(spec, &self.cfg, prefill_tile, lmax, elf_hashes)
-            .compile(Arc::clone(api), cache, driver_version)
-            .map_err(|e| format!("compile dflash2 ctx T={prefill_tile}: {e}"))?;
-        if verbose {
-            for r in [&blk0, &ctx] {
-                eprintln!(
-                    "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
-                    r.name,
-                    r.from_cache,
-                    r.ws_size as f64 / (1024.0 * 1024.0)
-                );
-            }
-        }
-        let ws = blk0.ws_size.max(ctx.ws_size);
-        self.blk0 = Some(blk0);
-        self.ctx_recipes.insert(prefill_tile, ctx);
-        self.full_tile = prefill_tile;
-        Ok(ws)
-    }
-
-    /// After the seal: uploads the draft vocabulary of the block readout (the `lm_head` rows of
-    /// [`super::draft_vocab::draft_vocab_ids`] and the row -> token id table), when one is set.
-    pub fn upload_draft_vocab(
-        &self,
-        dev: &HpuDevice,
-        spec: &ModelSpec,
-        packer: &WeightPacker<'_>,
-        stage: &mut PinnedBuf,
-        addr: &BTreeMap<String, u64>,
-    ) -> Result<(), String> {
-        if self.cfg.nvd == 0 {
-            return Ok(());
-        }
-        let full = packer.pack_weight(if spec.tie_word_embeddings {
-            "embed_table"
-        } else {
-            "W_lm"
-        })?;
-        self.upload_draft_vocab_from(dev, spec, &full, stage, addr)
-    }
-
-    /// [`Self::upload_draft_vocab`] from pre-packed BF16 `lm_head` bytes (`[vocab, hidden]`).
-    pub fn upload_draft_vocab_from(
-        &self,
-        dev: &HpuDevice,
-        spec: &ModelSpec,
-        full: &[u8],
-        stage: &mut PinnedBuf,
-        addr: &BTreeMap<String, u64>,
-    ) -> Result<(), String> {
-        if self.cfg.nvd == 0 {
-            return Ok(());
-        }
-        let rows = self.cfg.draft_vocab_rows(spec, full)?;
-        dev.upload_h2d_chunked(&rows, addr[DV_HEAD], stage)
-            .map_err(|e| format!("upload {DV_HEAD}: {e}"))?;
-        dev.upload_h2d_chunked(&self.cfg.draft_vocab_table(spec), addr[DV_IDS], stage)
-            .map_err(|e| format!("upload {DV_IDS}: {e}"))
-    }
-
-    /// After the seal: uploads the drafter weights and prepares its launches.
-    /// `pool` = every address a drafter recipe may bind (target weights + this module's buffers).
-    #[allow(clippy::too_many_arguments)]
-    pub fn finish(
-        &mut self,
-        dev: &HpuDevice,
-        spec: &ModelSpec,
-        stage: &mut PinnedBuf,
-        weight_specs: &BTreeMap<String, u64>,
-        addr: &BTreeMap<String, u64>,
-        pool: &BTreeMap<String, u64>,
-        lmax: u64,
-        verbose: bool,
-    ) -> Result<(), String> {
-        let t0 = Instant::now();
-        let mut uploaded = 0u64;
-        for (name, &bytes) in weight_specs {
-            if !is_drafter_weight(name) {
-                continue;
-            }
-            let data = self.pack(name, lmax)?;
-            if data.len() as u64 != bytes {
-                return Err(format!(
-                    "drafter weight '{name}' packed size {} != graph tensor size {bytes}",
-                    data.len()
-                ));
-            }
-            dev.upload_h2d_chunked(&data, addr[name], stage)
-                .map_err(|e| format!("upload drafter weight '{name}': {e}"))?;
-            uploaded += bytes;
-        }
-        self.close_store();
-        if verbose {
-            eprintln!(
-                "[gaudium] dflash2: uploaded {:.2} GiB drafter weights + tables in {:.2}s",
-                uploaded as f64 / (1u64 << 30) as f64,
-                t0.elapsed().as_secs_f64()
-            );
-        }
-        self.pool = pool.clone();
-        // The tap buffers start as zeros: a full-tile context pass over a short tile must only
-        // ever read finite rows (see `launch_ctx`).
-        let tap_bytes = (spec.hidden * self.full_tile * 2) as usize;
-        let zeros = vec![0u8; tap_bytes];
-        for i in 0..self.cfg.taps.len() {
-            dev.upload_h2d_chunked(&zeros, addr[&format!("df_tap{i}")], stage)
-                .map_err(|e| format!("zero drafter tap {i}: {e}"))?;
-        }
-        let mut blk0 = self.blk0.take().expect("block0 compiled before the seal");
-        blk0.bind_shared_workspace(dev)
-            .map_err(|e| format!("bind dflash2 block0 ws: {e}"))?;
-        let exact = select_exact_bindings(&blk0, &self.pool)?;
-        self.blk0_launch = Some(
-            blk0.prepare_launch(&exact)
-                .map_err(|e| format!("prepare dflash2 block0: {e}"))?,
-        );
-        self.blk0 = Some(blk0);
-        for r in self.ctx_recipes.values_mut() {
-            r.bind_shared_workspace(dev)
-                .map_err(|e| format!("bind dflash2 ctx ws: {e}"))?;
-        }
-        Ok(())
-    }
-
-    /// Prefill routing of the target-layer taps: a tapped layer writes its output to the tap
-    /// buffer and the next layer reads it from there.
-    pub fn prefill_io(
-        &self,
-        addr: &BTreeMap<String, u64>,
-        l: usize,
-        xin: u64,
-        xout: u64,
-    ) -> (u64, u64) {
-        let tap = |layer: usize| {
-            self.cfg
-                .taps
-                .iter()
-                .position(|&t| t == layer)
-                .map(|i| addr[&format!("df_tap{i}")])
-        };
-        let xin = if l > 0 {
-            tap(l - 1).unwrap_or(xin)
-        } else {
-            xin
-        };
-        (xin, tap(l).unwrap_or(xout))
-    }
-
-    /// Launches the context pass for the prefill tile of `tile_len` rows at position `pos` (taps
-    /// already in place).
-    ///
-    /// A short last tile runs through the full-tile recipe when its rows fit below the context
-    /// end: the rows past `tile_len` are older tap rows, kept finite (`zero_padded_taps`), and the slots they write
-    /// lie at positions the prompt has not reached, which the block attention masks and the decode
-    /// steps overwrite before they become visible (a ring holds a whole pass beside its window,
-    /// so those slots are never inside one). That keeps one context recipe per engine instead of
-    /// one per prompt length.
-    ///
-    /// `over` (tensor name -> address) replaces the pass's own buffers: the tap rows and cursor
-    /// of a tile that the two-tile prefill loop keeps on its second buffer set.
-    #[allow(clippy::too_many_arguments)]
-    pub fn launch_ctx(
-        &mut self,
-        dev: &HpuDevice,
-        spec: &ModelSpec,
-        cache: &RecipeCache,
-        driver_version: &str,
-        elf_hashes: &[(String, String)],
-        lmax: u64,
-        pos: u64,
-        tile_len: u64,
-        over: Option<&BTreeMap<String, u64>>,
-    ) -> Result<(), String> {
-        let tile_len = if pos + self.full_tile <= lmax {
-            self.full_tile
-        } else {
-            tile_len
-        };
-        super::draft_context::launch(
-            "dflash2", dev, cache, driver_version, &mut self.ctx_recipes, &self.pool,
-            over, tile_len, |t| build_ctx_graph(spec, &self.cfg, t, lmax, elf_hashes),
-        )
-    }
-
-    /// Sets the first position whose context ring row is valid for the request that follows
-    /// (`gaudium_df_softr` reads it as `lim[0]`; a position below it is never attended). Only the
-    /// ring form has this bound: the linear kernels read the same tensor as a tree fix-up pair
-    /// that must stay `(-1, -1)`. The value is uploaded when it changes.
-    pub fn set_context_floor(
-        &mut self,
-        dev: &HpuDevice,
-        stage_io: &mut PinnedBuf,
-        floor: u64,
-    ) -> Result<(), String> {
-        if self.cfg.ring == 0 {
-            return Ok(());
-        }
-        super::draft_context::set_floor(
-            "dflash2", dev, stage_io, &self.pool, &mut self.ctx_floor, floor,
-        )
-    }
-
-    /// [lanes] Names of the pool entries a lane owns: its context caches and context bound.
-    pub fn lane_pool_names(&self) -> Vec<String> {
-        let mut v: Vec<String> = self
-            .pool
-            .keys()
-            .filter(|n| is_drafter_kv(n))
-            .cloned()
-            .collect();
-        v.push("df_nofix".to_string());
-        v
-    }
-
-    /// Address of a named pool tensor (`df_nofix`, `D*_kcache`, etc.) for the currently active lane.
-    pub fn pool_addr(&self, name: &str) -> Option<u64> {
-        self.pool.get(name).copied()
-    }
-
-    /// [lanes] Exchanges the lane-owned pool entries and the cached context bound with `lane`
-    /// (the active lane's values go into `lane`, `lane`'s become the drafter's).
-    pub fn swap_lane(&mut self, lane: &mut super::dspine::DSpineLane) {
-        self.lanes_on = true;
-        lane.exchange(&mut self.pool, &mut self.ctx_floor);
-    }
-
     /// A drafter over tensors held in memory, for host tests of its packing.
     #[cfg(test)]
     pub(crate) fn for_test_store(cfg: DFlash2Cfg, store: SafetensorsStore) -> Self {
-        Self {
-            store: Some(store),
-            ..Self::for_test_pool(cfg, BTreeMap::new(), -1)
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test_pool(
-        cfg: DFlash2Cfg,
-        pool: BTreeMap<String, u64>,
-        ctx_floor: i32,
-    ) -> Self {
-        Self {
-            cfg,
-            store: None,
-            ctx_recipes: HashMap::new(),
-            blk0: None,
-            blk0_launch: None,
-            pool,
-            full_tile: 0,
-            ctx_floor,
-            lanes_on: false,
-        }
-    }
-
-    /// Drafts the first block: anchor `t0` at position `cur`. Returns `block - 1` drafts.
-    pub fn launch_block0(
-        &mut self,
-        dev: &HpuDevice,
-        stage_io: &mut PinnedBuf,
-        t0: i32,
-        cur: i32,
-    ) -> Result<Vec<i32>, String> {
-        let blk = self.cfg.block as usize;
-        let buf = stage_io.as_mut_slice();
-        for j in 0..blk {
-            let v = if j == 0 { t0 } else { self.cfg.mask_id };
-            buf[j * 4..j * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        let cur_off = (blk * 4).next_multiple_of(64);
-        buf[cur_off..cur_off + 4].copy_from_slice(&cur.to_le_bytes());
-        dev.copy_h2d_pinned_batch_sync(
-            stage_io,
-            &[
-                (0, blk * 4, self.pool["df_ids_pre"]),
-                (cur_off, 4, self.pool["df_cur_pre"]),
-            ],
-        )
-        .map_err(|e| format!("dflash2 block0 H2D: {e}"))?;
-        let r = self.blk0.as_ref().expect("block0 recipe");
-        if self.lanes_on {
-            // the active lane's context caches (its addresses are the pool's current ones)
-            let exact = select_exact_bindings(r, &self.pool)?;
-            r.launch_checked(dev, &exact)
-        } else {
-            r.launch_prepared(dev, self.blk0_launch.as_ref().expect("block0 launch"))
-        }
-        .map_err(|e| format!("launch dflash2 block0: {e}"))?;
-        unsafe { dev.sync_stream(dev.compute_stream()) }
-            .map_err(|e| format!("sync dflash2 block0: {e}"))?;
-        let n = blk - 1;
-        dev.copy_d2h_pinned_sync(self.pool["blk_drafts"], stage_io, n * 4)
-            .map_err(|e| format!("dflash2 block0 D2H: {e}"))?;
-        Ok(stage_io.as_slice()[..n * 4]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| i32::from_le_bytes(c))
-            .collect())
+        Self { cfg, store: Some(store) }
     }
 }
 
@@ -1915,6 +1449,7 @@ pub(crate) mod tests {
     use crate::safetensors::LazyRows;
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     pub const CFG_27B: &str = r#"{
       "architectures": ["DFlash2DraftModel"], "is_causal": false,

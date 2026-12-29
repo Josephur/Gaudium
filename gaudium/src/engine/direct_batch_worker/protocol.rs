@@ -30,9 +30,9 @@ pub struct BatchLaneStepResult {
     pub drafted: Vec<(usize, u64)>,
     /// The requests that ended because their lane cannot serve them, with the reason.
     pub refused: Vec<(usize, String)>,
-    /// `Mode::Auto` prompt-boundary verdicts `(lane, armed)` resolved during this step so the
-    /// parent can persist `steer::Request::set_verdict(armed)` across resumed runs.
-    pub steer_verdicts: Vec<(usize, bool)>,
+    /// `Mode::Auto` prompt-boundary verdicts `(lane, verdict)` resolved during this step so the
+    /// parent can persist `steer::Request::set_verdict(verdict.armed)` and emit the prompt frame.
+    pub(crate) steer_verdicts: Vec<(usize, super::super::direct_steer::AutoVerdict)>,
     /// The lane that read on in its prompt: the tokens of it in the context, and how many of them
     /// come from a held prefix.
     pub read: Option<(usize, [u64; 2])>,
@@ -68,7 +68,7 @@ pub(super) const STEER_DOSE_LIVE: u8 = 26;
 /// Parent to child, ahead of a request: lane index, reading index (`u64::MAX` for trigger), and
 /// prompt verdict row for a Phase-1 `Mode::Auto` probe.
 pub(super) const STEER_AUTO: u8 = 28;
-/// Child to parent: `Mode::Auto` verdict resolved on a lane (`lane: u64`, `armed: u8`).
+/// Child to parent: `Mode::Auto` verdict resolved on a lane (`lane: u64`, sized `AutoVerdict`).
 pub(super) const STEER_VERDICT: u8 = 29;
 /// Child to parent, ahead of a lane step's result: the lane that read on in its prompt, the tokens of it
 /// in the context, and how many of them come from a held prefix.

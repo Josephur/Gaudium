@@ -620,7 +620,7 @@ context ends it. The server watches every reply for this and cuts it. The guard 
 The rules are verified (`gaudium/verified/loop_guard.bend`: when a run of repeats counts and trips, and
 that a cut is final; `gen_end_guarded` in `tool_calls.bend`: how a cut reply ends). The thresholds use
 the same rule as the circuit breaker's loop detector (`cb_loop_need`, `circuit-breaker.md`), which is a
-separate, opt-in engine feature: it ends a request with an error, and can nudge the sampler first.
+separate engine feature, not available on the Direct engines yet.
 
 ## 8. Models and the engine
 

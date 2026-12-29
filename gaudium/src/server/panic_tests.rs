@@ -476,8 +476,8 @@ fn a_panic_in_a_worker_ends_that_worker_in_order() {
                 let shown = |run: &mut Run| {
                     let health = run.get("/health");
                     assert!(health.contains(" 503 ") && health.contains(r#""reason":"worker_failed""#), "{how}: {health}");
-                    let models = run.get("/v1/models");
-                    assert!(models.contains(r#""failed""#) && !models.contains(r#""loaded""#), "{how}: {models}");
+                    let engine = run.get("/gaudium/engine");
+                    assert!(engine.contains(r#""state":"failed""#) && !engine.contains(r#""state":"ready""#), "{how}: {engine}");
                 };
                 shown(&mut run);
                 assert!(!run.dir.join("drained").exists(), "{how}: too late to see it");

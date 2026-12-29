@@ -2,7 +2,7 @@
 // verdict, the layer-by-token map and the token strip. The numbers come from lib/steer.js.
 import { html, cx } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { layersLabel, cell, cellHeat, VIEWS, mapWindow, topMoved, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, doseOf, doseMark, statusWord, resolveChatSteer, MAP_TOKENS } from '../lib/steer.js';
+import { layersLabel, cell, cellHeat, VIEWS, mapWindow, topMoved, mapGrid, mapAt, verdict, tension, coreUsPerToken, clampDose, doseLabel, doseOf, doseMark, statusWord, emptySteerNote, resolveChatSteer, MAP_TOKENS } from '../lib/steer.js';
 import { tokenLabel } from '../lib/insight.js';
 import { fmtInt } from '../lib/stats.js';
 
@@ -144,7 +144,7 @@ export function MapCard({ info, st, live, view, onView, themeKey }) {
     </div>
     ${w.to > w.from ? html`<${SteerMap} info=${info} st=${st} view=${cur.id} themeKey=${themeKey} />
       <div class="insight-note">${cur.legend}. ${info.layers.length} ${info.layers.length === 1 ? 'layer' : 'layers'} by the newest ${Math.min(MAP_TOKENS, w.to - w.from)} of ${fmtInt(w.to + ((st && st.dropped) || 0))} reply tokens; a cell’s dose is the one ${info.apply.wired ? 'its token’s step ran with, and a reading is taken before the projection' : 'in force when its token was computed'}.</div>`
-      : html`<div class="insight-note">${live ? 'Waiting for the first readings.' : 'The next reply fills the map.'}</div>`}
+      : html`<div class="insight-note">${emptySteerNote(st, live, 'map')}</div>`}
   </section>`;
 }
 
@@ -167,7 +167,7 @@ export function TensionCard({ info, st, live }) {
     <h3>Token tension</h3>
     ${spans.length ? html`<div class="tok-strip" aria-label="The reply's tokens shaded by their pull toward the target set">${w.from > 0 || (st && st.dropped) ? html`<span class="tok none">… </span>` : null}${spans}</div>
       <div class="insight-note">A token is shaded by its trigger-layer reading, from the “${info.baseLabel}” mean (clear) to the “${info.targetLabel}” mean (full). An underline marks a token computed under a dose, stronger for a larger dose.</div>`
-      : html`<div class="insight-note">${live ? 'Waiting for the first tokens.' : 'The next reply is shaded token by token.'}</div>`}
+      : html`<div class="insight-note">${emptySteerNote(st, live, 'tension')}</div>`}
   </section>`;
 }
 

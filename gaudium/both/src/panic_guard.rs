@@ -256,12 +256,13 @@ struct AsmAbiLayout {
 }
 
 /// glibc's `struct sigaction` on x86-64.
+#[derive(Clone, Copy)]
 #[repr(C)]
-struct Action {
-    handler: usize,
-    mask: [u64; 16],
-    flags: i32,
-    restorer: usize,
+pub(crate) struct Action {
+    pub(crate) handler: usize,
+    pub(crate) mask: [u64; 16],
+    pub(crate) flags: i32,
+    pub(crate) restorer: usize,
 }
 
 #[repr(C)]
@@ -333,7 +334,7 @@ pub fn verify_asm_abi() -> Result<(), String> {
 }
 
 unsafe extern "C" {
-    fn sigaction(signal: i32, new: *const Action, old: *mut Action) -> i32;
+    pub(crate) fn sigaction(signal: i32, new: *const Action, old: *mut Action) -> i32;
     #[cfg(not(feature = "openrattle-native"))]
     fn pause() -> i32;
     fn gettid() -> i32;

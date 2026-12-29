@@ -365,3 +365,84 @@ fn a_fault_signal_ends_the_program_in_order() {
         }
     });
 }
+
+/// A Direct server with `--steer` emits the `Mode::Auto` prompt-boundary steering frame on
+/// `"gaudium_insight": true` SSE streams, omits `gaudium_insight` when not requested, and emits
+/// no steering frame when steering is disabled for a request (#1066).
+#[test]
+fn mock_direct_server_emits_prompt_steer_frame_and_isolates_requests() {
+    let site = Site::new("steer-sse");
+    let (dir, h6) = (site.model("q3", QWEN3), site.at("h6"));
+    let direction: Vec<u8> = (0..4096).flat_map(|_| (1.0f32 / 64.0).to_le_bytes()).collect();
+    let patch = site.at("patch.json");
+    // Threshold far below any plausible projection so Mode::Auto deterministically arms at alpha=1.0.
+    std::fs::write(&patch, format!(
+        r#"{{"format":"gaudium-patch-1","name":"sse-test","model":"m","hidden":4096,"x_base":128,"steer":{{"layers":[{{"layer":1,
+        "direction":"{}","mean_base":-10,"std_base":1,"mean_target":10,"threshold":-100.0}}],"trigger_layer":1,"alpha_range":[-1,2],
+        "rule":{{"alpha":1.0,"release":-100.0,"ramp":0,"hold":"request"}}}}}}"#,
+        gaudium::vision::media::base64_encode(&direction))).unwrap();
+    let alias = format!("m={dir}");
+    let mut server = site.serve_behind(
+        &["--steer", &patch], false,
+        &["--mock-engine", "--mock-speed", "100000", "--q3-direct", &h6, "--q3-direct-model", "m", "--model", &alias, "--max-ctx", "8192", "--parallel", "1"],
+    );
+    assert!(server.up(), "{}", server.log());
+
+    let sse_events = |body: &str| -> Vec<JsonValue> {
+        let (ok, raw) = server.send("/v1/chat/completions", Some(body));
+        assert!(ok, "SSE request failed: {raw}\n{}", server.log());
+        raw.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| parse_json(data).unwrap_or_else(|e| panic!("bad SSE json {e:?}: {data}")))
+            .collect()
+    };
+
+    // 1. Mode::Auto + gaudium_insight: true -> receives exactly one prompt:true frame, armed=true, applied=1.0.
+    let auto_events = sse_events(
+        r#"{"model":"m","messages":[{"role":"user","content":"hello world"}],"stream":true,"max_tokens":4,"gaudium_insight":true,"gaudium_steer":{"enabled":true,"mode":"auto"}}"#,
+    );
+    let mut steer_frames = Vec::new();
+    let mut saw_unavailable = false;
+    for ev in &auto_events {
+        if let Some(ins) = ev.get("gaudium_insight") {
+            if ins.get("unavailable").is_some() {
+                saw_unavailable = true;
+            }
+            if let Some(arr) = ins.get("steer").and_then(JsonValue::as_array) {
+                steer_frames.extend(arr.iter().cloned());
+            }
+        }
+    }
+    assert!(!saw_unavailable, "Mode::Auto prompt frame should not report unavailable: {auto_events:?}");
+    assert_eq!(steer_frames.len(), 1, "expected exactly 1 prompt steering frame: {steer_frames:?}");
+    let f = &steer_frames[0];
+    assert_eq!(f.get("prompt").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(f.get("armed").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(f.get("mode").and_then(JsonValue::as_str), Some("auto"));
+    assert_eq!(f.get("applied").and_then(JsonValue::as_f64), Some(1.0));
+    assert_eq!(f.get("dot").and_then(JsonValue::as_array).map(|a| a.len()), Some(1));
+    assert_eq!(f.get("norm").and_then(JsonValue::as_array).map(|a| a.len()), Some(1));
+
+    // 2. gaudium_insight: false -> zero gaudium_insight chunks on the stream.
+    let no_ins_events = sse_events(
+        r#"{"model":"m","messages":[{"role":"user","content":"hello world"}],"stream":true,"max_tokens":4,"gaudium_insight":false,"gaudium_steer":{"enabled":true,"mode":"auto"}}"#,
+    );
+    assert!(
+        no_ins_events.iter().all(|ev| ev.get("gaudium_insight").is_none()),
+        "request without gaudium_insight must emit no insight frames: {no_ins_events:?}"
+    );
+
+    // 3. Steering disabled + gaudium_insight: true -> zero steering frames emitted.
+    let off_events = sse_events(
+        r#"{"model":"m","messages":[{"role":"user","content":"hello world"}],"stream":true,"max_tokens":4,"gaudium_insight":true,"gaudium_steer":{"enabled":false}}"#,
+    );
+    assert!(
+        off_events
+            .iter()
+            .filter_map(|ev| ev.get("gaudium_insight").and_then(|i| i.get("steer")))
+            .next()
+            .is_none(),
+        "request with steering disabled must emit no steering frames: {off_events:?}"
+    );
+}
