@@ -53,6 +53,9 @@ fn each_live_mode_needs_a_direct_deployment_and_never_falls_back() {
         &["--serve", "--lazy"],
         &["--embed", "hello"],
         &["--fp8-calibrate"],
+        &["run", "--prompt", "--q4-direct"],
+        &["serve", "--lazy"],
+        &["embed", "--prompt", "hello"],
     ] {
         for env in [&[][..], &[("GAUDIUM_H6", "")]] {
             let why = c.reject(args, env);
@@ -69,12 +72,13 @@ fn common_path_and_family_flag_agree_on_the_same_checkpoint() {
     let c = Checkpoint::new("selection");
     let missing = c.0.join("missing-h6");
     let h6 = missing.to_str().unwrap();
-    for mode in ["--generate", "--embed", "--serve"] {
+    for mode in ["--generate", "--embed", "--serve", "run", "embed", "serve"] {
         let mut args = vec![mode];
-        if mode == "--generate" {
-            args.extend(["--prompt", "text"]);
-        } else if mode == "--embed" {
+        let serves = mode.ends_with("serve");
+        if mode == "--embed" {
             args.push("text");
+        } else if !serves {
+            args.extend(["--prompt", "text"]);
         }
         let automatic = c.reject(&args, &[("GAUDIUM_H6", h6)]);
         args.extend(["--h6", h6]);
@@ -82,7 +86,7 @@ fn common_path_and_family_flag_agree_on_the_same_checkpoint() {
         assert_eq!(automatic, common, "{mode}");
         let n = args.len();
         args[n - 2] = "--q3-direct";
-        if mode == "--serve" {
+        if serves {
             args.extend([
                 "--q3-direct-model",
                 c.0.file_name().unwrap().to_str().unwrap(),
@@ -90,7 +94,7 @@ fn common_path_and_family_flag_agree_on_the_same_checkpoint() {
         }
         assert_eq!(common, c.reject(&args, &[]), "{mode}");
         assert!(
-            common.contains(if mode == "--serve" {
+            common.contains(if serves {
                 "needs an H6 file"
             } else {
                 "tokenizer"
@@ -361,7 +365,9 @@ fn global_options_a_direct_load_does_not_take_are_refused_with_every_selector() 
         }
         // the threads of the weight load are taken by every one of them
         if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            let msg = c.reject(&["--load-threads", "4", mode], &[]);
+            // (an embedding asks for its text first)
+            let text = if mode == "--embed" { &["--prompt", "hello"][..] } else { &[] };
+            let msg = c.reject(&[&["--load-threads", "4", mode], text].concat(), &[]);
             assert!(msg.contains("needs an H6 file"), "{mode} {msg}");
         }
     }

@@ -1,22 +1,37 @@
 # Gaudium reference: command line and environment
 
-This page lists every command-line flag of the `gaudium` binary and every environment
-variable the engine reads.
+Use `gaudium --help` for the command overview and `gaudium <command> --help` for the
+options and defaults for one task.
 
-The first section is the text `gaudium --help` prints, copied here by a test so that it can be
-read without building the engine. The same test (`gaudium/tests/reference_docs.rs`, part of
-`cargo test`) reads the engine's sources and fails when:
+```sh
+gaudium run --model "$CHECKPOINT" --kernels "$KERNELS" --prompt "Write a short greeting."
+gaudium serve --model "local=$CHECKPOINT" --kernels "$KERNELS" --host 127.0.0.1
+gaudium embed --model "$EMBEDDING_CHECKPOINT" --kernels "$KERNELS" --prompt "First text" --prompt "Second text"
+gaudium inspect "$CHECKPOINT"
+```
 
-- the code compares an argument with a flag that `--help` does not name, or `--help` names a
-  flag the code no longer has;
-- the engine reads an environment variable that `--help` does not name, or `--help` names a
-  `GAUDIUM_*` / `GAUDI_*` variable nothing reads any more;
-- a variable that only tests read is missing from the last section of this page;
-- the copy of the help text below differs from what the binary prints.
+Place global options before the command. Task options accept `--option value` or
+`--option=value`. Use the second form for an option-shaped path, such as
+`--model=--checkpoint`. Text passed through `--prompt` or `--system` may spell a
+command or flag. Task commands reject missing values and repeated single-value
+options. Where an option accepts `id=value`, set it once per alias.
 
-To add a flag or a variable: write its line in `print_usage` (`gaudium/src/main.rs`), then run
-`GAUDIUM_UPDATE_REFERENCE=1 cargo test --test reference_docs` to refresh the copy below, and
-commit both.
+The legacy entry points `--generate`, `--serve`, `--embed` and `--inspect-model`
+remain available for scripts. Direct loads use the existing family-specific
+coefficient selectors, such as `--q3-direct <H6>` or `--g4-direct <H6>`. The common
+`--h6` selector for these task commands is part of the checkpoint-based Direct
+selection change. [Direct selection tracking issue](https://github.com/Josephur/Gaudium/issues/787)
+
+The full reference below is the text `gaudium --help-all` prints. The reference
+test in `gaudium/tests/reference_docs.rs` checks the following.
+
+- The reference covers the flags and environment variables read by the engine.
+- The test-only variables appear in the last section of this page.
+- The full reference matches the output of the binary.
+
+When adding a flag or variable, update the help in `gaudium/src/cli/usage.rs` or
+`usage_generate.rs`. From `gaudium/`, run
+`GAUDIUM_UPDATE_REFERENCE=1 cargo test --locked --test reference_docs` to refresh this page.
 
 ## Native OpenRattle prerequisites
 
@@ -234,10 +249,74 @@ Partial tiers cache rows on demand. HBM and RAM hold disjoint rows. RAM capacity
 
 The first observation reads the checkpoint. A second verified observation can admit a row to RAM, and a third can promote it to HBM. A tagged repeat check prevents sketch collisions from admitting a first-time row. A full cache accepts a candidate only if its estimate exceeds the Clock victim's estimate. Slots used by the current batch stay pinned through gather. At most 64 promoted rows (16 KiB) upload per step. Warm HBM victims can return to RAM from their original checkpoint bytes. The four-bit counters saturate at 15 and halve after every `8 × max(65536, HBM slots + RAM slots)` observations. Verbose output gives planned bytes, hit counts by source, admission decisions, evictions, promotions and sketch halvings.
 
-## `gaudium --help`
+## `gaudium --help-all`
 
 <!-- help:begin (written by the reference_docs test; do not edit by hand) -->
 ```text
+Gaudium — Intel Gaudi 2 inference
+
+Usage: gaudium [global options] <command> [options]
+  run      Generate text from a local checkpoint
+  serve    Start the HTTP API and Web UI
+  embed    Compute embeddings and print JSON
+  inspect  Inspect a checkpoint on the host
+
+Run gaudium <command> --help for options and defaults.
+Use --help-all for all flags, environment variables and operator tools.
+Use --version to print the version. With no arguments, run the core self-check.
+
+Usage: gaudium run --model <checkpoint> [options]
+
+  --model <path>      Checkpoint directory (GAUDIUM_MODEL)
+  --kernels <dir>     Built kernels (GAUDIUM_KERNELS)
+  --h6 <file>         Direct coefficient file (GAUDIUM_H6)
+  --prompt <text>     Text input (default: "The capital of France is")
+  --prompt-file <file>  Read prompt text from a file
+  --chat              Apply the checkpoint's chat format
+  --system <text>     System message with --chat
+  --max-new <N>       Reply limit (default: 64 tokens)
+  --max-ctx <N>       Context capacity (default: 4096 tokens)
+  --temperature <F>   Sampling temperature (default: 0, greedy)
+  --precision <p>     Model-specific weight format (default: auto)
+
+The checkpoint selects its Direct engine.
+Legacy spelling: --generate. See gaudium --help-all for backend and model options.
+
+Usage: gaudium serve --model <id>=<checkpoint> [options]
+
+  --model <path|id=path>  Checkpoint, optionally named (repeat for more aliases)
+  --kernels <dir>         Built kernels (GAUDIUM_KERNELS)
+  --h6 <file>             Direct coefficient file for every alias (GAUDIUM_H6)
+  --host <addr>           Bind address (GAUDIUM_SERVE_HOST, default 0.0.0.0)
+  --port <N>              HTTP port (GAUDIUM_SERVE_PORT, default 8090)
+  --max-ctx <N>           Default context capacity (4096 tokens)
+  --model-ctx <id>=<N>    Override context for one alias
+  --parallel <N|id=N>     Lanes globally or per alias (default: 1)
+  --precision <id>=<p>    Weight format for one alias (default: auto)
+  --ui-dir <dir>          Web UI directory (GAUDIUM_UI_DIR, default ./ui if present)
+
+Each checkpoint selects its Direct engine.
+Legacy spelling: --serve. See gaudium --help-all for backend and operator options.
+
+Usage: gaudium embed --model <checkpoint> --prompt <text> [options]
+
+  --model <path>      Embedding checkpoint (GAUDIUM_MODEL)
+  --kernels <dir>     Built kernels (GAUDIUM_KERNELS)
+  --h6 <file>         Direct coefficient file (GAUDIUM_H6)
+  --prompt <text>     Input text (repeat to batch several inputs)
+  --max-ctx <N>       Context capacity (default: 4096 tokens)
+  --embed-batch <N>   Packed token budget (default: 512)
+  --pooling <p>       last, mean or cls (default: checkpoint setting)
+
+Legacy spelling: --embed [<text>]. See gaudium --help-all for backend options.
+
+Usage: gaudium inspect <checkpoint>
+
+Print checkpoint metadata and tensor details on the host. Accepts a Safetensors
+checkpoint directory, a GGUF file or a shard of a split GGUF checkpoint.
+
+Legacy spelling: --inspect-model <checkpoint>.
+
 Gaudium — Intel Gaudi 2 Inference Engine (RustyBends v1)
 
 Usage:
@@ -401,7 +480,8 @@ Usage:
   gaudium --fp8-pack --model <dir> --fp8-cache <dir>
                                             Quantise a Gemma 4 or Qwen4-MoE BF16 checkpoint's
                                             matrices into an FP8 cache directory (host only, no card)
-  gaudium --help | -h                       Print this text
+  gaudium --help | -h                       Print the command overview
+  gaudium --help-all                        Print this full reference
   gaudium --version | -V                    Print the version (and the commit of a release build)
 
 Options for every mode (first, before the mode, in any order:
@@ -2970,7 +3050,10 @@ Generate options:
                         and report every position where greedy K=0 disagrees, with logits,
                         and, greedy, the forced tokens' NLL / perplexity (full-row softmax).
                         It belongs to the first prompt and runs past EOS; the prompts
-                        after it generate freely.
+                        after it, its repeats (--repeat) and the text requests of
+                        --after-ids-file and --after-prompt-file generate freely.
+                        --max-new counts its tokens: a larger one generates on freely
+                        past its end, a smaller one cuts it short.
                         Given several times: the n-th belongs to the n-th request, which
                         runs for its length; '-' leaves a request free, '@<n>' forces the
                         reply request n (from 0) got earlier in the run. Requests count
@@ -2978,7 +3061,10 @@ Generate options:
   --score-rows <file>   Write the full logits row of every position a --force-tokens-file
                         forces to a new file, one after another as little-endian BF16:
                         tools/quality/rows.py compares two such files (KL divergence,
-                        top token, margins). About 0.5 MB a position at 248,320 tokens
+                        top token, margins). About 0.5 MB a position at 248,320 tokens.
+                        Tokens generated past the reference have no row. A --max-new that
+                        ends inside a single reference is refused before the model loads.
+                        A run that ends inside one later, or fails, writes no file
   --dump-logprobs <n>   With --force-tokens-file: print each forced token's log-probability
                         and the <n> likeliest tokens of its row (0 to 20) to stderr, to
                         compare two runs along one stream row by row. Requests that

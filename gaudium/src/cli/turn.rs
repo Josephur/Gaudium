@@ -7,7 +7,36 @@
 //! stays a prompt. A parser only reads the line. What a value names is opened, created or set
 //! up after [`Turn::begin`], which a line that asks for help never reaches.
 
-use super::{options::DirectFront, usage::print_usage};
+use super::{options::DirectFront, usage};
+
+#[derive(Clone, Copy)]
+pub(super) enum Task {
+    Run,
+    Serve,
+    Embed,
+    Inspect,
+}
+
+impl Task {
+    pub(super) fn parse(word: &str) -> Option<Self> {
+        Some(match word {
+            "run" => Self::Run,
+            "serve" => Self::Serve,
+            "embed" => Self::Embed,
+            "inspect" => Self::Inspect,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn selector(self) -> &'static str {
+        match self {
+            Self::Run => "--generate",
+            Self::Serve => "--serve",
+            Self::Embed => "--embed",
+            Self::Inspect => "--inspect-model",
+        }
+    }
+}
 
 fn is_help(word: &str) -> bool {
     matches!(word, "--help" | "-h")
@@ -19,6 +48,7 @@ type Setup<'a> = Box<dyn FnOnce(Option<&str>, bool) + 'a>;
 
 /// The reading of a line by one command's parser after another.
 pub(super) struct Turn<'a> {
+    task: Option<Task>,
     names: &'static [&'static str],
     named: Option<&'static str>,
     help: bool,
@@ -26,15 +56,19 @@ pub(super) struct Turn<'a> {
     asked: bool,
     /// The parser of this turn read the line to its end, and its name nowhere.
     ended: bool,
-    /// The parser reads what another command hands on: a part of a line, without its name.
+    /// The parser reads forwarded options that a complete command can supplement.
     part: bool,
     front: DirectFront,
     setup: Option<Setup<'a>>,
 }
 
 impl<'a> Turn<'a> {
-    pub(super) fn new(front: DirectFront, setup: impl FnOnce(Option<&str>, bool) + 'a) -> Self {
-        Self { names: &[], named: None, help: false, asked: false, ended: false, part: false, front, setup: Some(Box::new(setup)) }
+    pub(super) fn new(
+        task: Option<Task>,
+        front: DirectFront,
+        setup: impl FnOnce(Option<&str>, bool) + 'a,
+    ) -> Self {
+        Self { task, names: &[], named: None, help: false, asked: false, ended: false, part: false, front, setup: Some(Box::new(setup)) }
     }
 
     /// Lets `parser` read the line as the command of `names`. `None`: it read none of them as
@@ -44,6 +78,9 @@ impl<'a> Turn<'a> {
         names: &'static [&'static str],
         parser: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Option<Result<T, String>> {
+        if self.task.is_some_and(|task| !names.contains(&task.selector())) {
+            return None;
+        }
         (self.names, self.named, self.help, self.ended) = (names, None, false, false);
         let result = parser(self);
         self.named.map(|_| result)
@@ -60,11 +97,24 @@ impl<'a> Turn<'a> {
             // (a name that takes a value has none of this spelling: `--make-cert --help`)
             self.help |= args.get(i + 1).is_some_and(|next| is_help(next));
         }
-        let asked = self.named.is_some() && self.help;
-        if asked {
-            print_usage();
+        if let Some(name) = self.named.filter(|_| self.help) {
+            usage::command_help(name)();
+            return true;
         }
-        asked
+        false
+    }
+
+    pub(super) fn explicit_task(&self) -> bool {
+        self.task.is_some()
+    }
+
+    /// The global options as they were read, before any of them takes effect.
+    pub(super) fn front(&self) -> &DirectFront {
+        &self.front
+    }
+
+    pub(super) fn part(&self) -> bool {
+        self.part
     }
 
     /// For a parser after its last option: the command's name, with nothing set up. An error
@@ -77,13 +127,8 @@ impl<'a> Turn<'a> {
         })
     }
 
-    /// The global options as they were read, before any of them takes effect.
-    pub(super) fn front(&self) -> &DirectFront {
-        &self.front
-    }
-
-    /// The global options take effect, and from here the command may read, write and set up.
-    /// An error when the line is another command's.
+    /// The same, and the global options take effect: from here the command may read, write and
+    /// set up.
     pub(super) fn begin(&mut self) -> Result<(), String> {
         self.begin_as(true)
     }
@@ -96,22 +141,17 @@ impl<'a> Turn<'a> {
         Ok(())
     }
 
-    /// Whether the parser reads a part of a line, which the rest of it may complete.
-    pub(super) fn part(&self) -> bool {
-        self.part
-    }
-
     /// Reads the options another command hands on to `parser`'s command, which stand without
     /// its name, before that command starts anything. `Ok(true)`: a request for help is among
     /// them and the usage is printed. An error: the parser refuses them, as it would in every
     /// run they are handed to.
     pub(super) fn forwarded<T>(parser: impl FnOnce(&mut Turn) -> Result<T, String>) -> Result<bool, String> {
-        let mut turn = Turn { names: &[], named: None, help: false, asked: false, ended: false, part: true, front: DirectFront::default(), setup: None };
+        let mut turn = Turn { task: None, names: &[], named: None, help: false, asked: false, ended: false, part: true, front: DirectFront::default(), setup: None };
         // (without a name the parser stops at `begin`, at the latest)
         let result = parser(&mut turn);
         if turn.help {
             // (read as an option before anything the parser refused, as in a line of its own)
-            print_usage();
+            usage::print_operator_reference();
             return Ok(true);
         }
         match result {
