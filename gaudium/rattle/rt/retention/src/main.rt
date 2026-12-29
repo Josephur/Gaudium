@@ -1,0 +1,34 @@
+//! The retention sizes of Gaudium's Rattle library, proved by themselves: `sizing` is the library's own file.
+//! The program sizes the worked example of four lanes and answers 0 if every number is the expected one.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+#![never_panics]
+
+// (`../BUILD.bazel` puts `gaudium/rattle/rt/src/retention/sizing.rt` beside this file)
+mod sizing;
+
+use sizing::{plan, Size};
+
+/// Four lanes with two positions each and three shelves of 513 rows in chunks of 512: 11 state copies of 128 bytes,
+/// and on each shelf two chunks of 1,024 bytes of one cache and two of 512 of the other. 10,624 bytes in all.
+/// 0 if every number is that; the proof says that it is, and that nothing here panics.
+fn main() -> u8
+    ensures { result ≡ 0 }
+{
+    let mut caches = [Size { ok: false, bytes: 0 }; 2];
+    let all = plan(2, 3, 513, 4, 128, 512, &[1024, 512], &mut caches);
+    if all.at.code != 0 || all.at.lanes != 8 || all.at.all != 11 || all.at.state != 1408 || all.at.chunks != 2 {
+        return 1;
+    }
+    if !all.packed.ok || all.packed.bytes != 10624 {
+        return 2;
+    }
+    let (first, second) = (caches[0], caches[1]);
+    if !first.ok || first.bytes != 2048 {
+        return 3;
+    }
+    if !second.ok || second.bytes != 1024 {
+        return 4;
+    }
+    0
+}

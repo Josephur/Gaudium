@@ -362,7 +362,8 @@ def replacements(item):
     return []
 
 
-def record(item, phase, rows, prefix, base, objects, cards, control=None, direct=False, generate=None):
+def record(item, phase, rows, prefix, base, objects, cards, control=None, direct=False, generate=None,
+           check_order=None):
     exact(item, ("id", "tile", "pipeline", "chain", "time", "priority", "kernel", "kernels", "orders"))
     name = item.get("id", "")
     if not isinstance(name, str) or not NAME.fullmatch(name) or name == "control":
@@ -391,7 +392,7 @@ def record(item, phase, rows, prefix, base, objects, cards, control=None, direct
             raise ValueError("a captured schedule needs the control it was captured from. Remove time, chain, tile and pipeline")
         if any(weights):
             raise ValueError("choose explicit orders or priority weights for each candidate")
-        order_pin, blob = orders.read(item["orders"], base)
+        order_pin, blob = orders.read(item["orders"], base, check_order)
         objects[order_pin + ".order"] = blob
     changes = {}
     for k in replacements(item):
@@ -415,25 +416,27 @@ def record(item, phase, rows, prefix, base, objects, cards, control=None, direct
     return "\t".join(map(str, parts))
 
 
-def compile_batch(items, phase, rows, prefix, base, context, cards=1, control=None, direct=False, generate=None):
+def compile_batch(items, phase, rows, prefix, base, context, cards=1, control=None, direct=False, generate=None,
+                  check_order=None):
     validate_work(phase, rows, prefix, context, generate)
     if not isinstance(items, list) or not 1 <= len(items) <= LIMIT:
         raise ValueError(f"expected a JSON list of 1..{LIMIT} variants")
-    records, names, seen, objects = [], set(), {}, {}
-    for index,item in enumerate(items,1):
-        label = item.get("id") if isinstance(item,dict) else None
-        try:
-            line = record(item, phase, rows, prefix, base, objects, cards, control, direct, generate)
-        except (ValueError,OSError) as exc:
-            raise ValueError(f"{phase} variant {index} ({label or 'missing id'}): {exc}") from exc
-        name, body = line.split("\t", 1)
-        if name in names:
-            raise ValueError(f"repeated id {name}")
-        if body in seen:
-            raise ValueError(f"{name} duplicates {seen[body]}. Change the schedule or machine code")
-        names.add(name)
-        seen[body] = name
-        records.append(line)
+    with orders.validation(check_order) as check:
+        records, names, seen, objects = [], set(), {}, {}
+        for index,item in enumerate(items,1):
+            label = item.get("id") if isinstance(item,dict) else None
+            try:
+                line = record(item, phase, rows, prefix, base, objects, cards, control, direct, generate, check)
+            except (ValueError,OSError) as exc:
+                raise ValueError(f"{phase} variant {index} ({label or 'missing id'}): {exc}") from exc
+            name, body = line.split("\t", 1)
+            if name in names:
+                raise ValueError(f"repeated id {name}")
+            if body in seen:
+                raise ValueError(f"{name} duplicates {seen[body]}. Change the schedule or machine code")
+            names.add(name)
+            seen[body] = name
+            records.append(line)
     return records, objects
 
 
@@ -491,6 +494,13 @@ def prepare(args, folder):
     if replay is not None and (args.rows is not None or args.prefix is not None or args.samples is not None or served):
         raise ValueError("a replay reads the stream from position zero, once per candidate, against the engine's own program. "
                          "Remove --rows, --prefix, --samples and --baseline")
+    with orders.validation() as check:
+        rounds, archive = _rounds(args, model, served, replay, check)
+    _save(args, folder, rounds)
+    return archive
+
+
+def _rounds(args, model, served, replay, check):
     rounds, archive, distinct = [], [], set()
     phases = ("prefill", "decode") if args.phase == "both" else (args.phase,)
     for phase in phases:
@@ -536,7 +546,8 @@ def prepare(args, folder):
                 raise ValueError("use prefill from zero or a single decode row after a positive prefix")
             for item in items:
                 exact(item, ("id","priority","orders"))
-        records, objects = compile_batch(items, phase, rows, prefix, base, args.context, args.cards, served.get(phase), model in DIRECT, generate)
+        records, objects = compile_batch(items, phase, rows, prefix, base, args.context, args.cards,
+                                         served.get(phase), model in DIRECT, generate, check)
         control = control_line(served.get(phase), phase, rows, prefix, args.cards)
         kind = phase if generate is None else "replay-" + phase
         count_images(distinct,records)
@@ -560,6 +571,10 @@ def prepare(args, folder):
             # A replay runs once per arm and has no sample count.
             samples = None if generate is not None else args.samples or SAMPLES[phase]
             rounds.append((list(reversed(records)) if repeat % 2 else records, objects, samples, control, settings))
+    return rounds, archive
+
+
+def _save(args, folder, rounds):
     if folder.exists():
         raise ValueError(f"{folder} already exists. Choose a new --out to keep the earlier run")
     folder.mkdir(parents=True, exist_ok=False)
@@ -579,7 +594,6 @@ def prepare(args, folder):
         for pin, blob in objects.items():
             (dest / pin).write_bytes(blob)
     (folder / "session").write_text(f"rapid2 {len(rounds)} {args.samples or SAMPLES['prefill']} {args.wait} {args.reserve_mib} {args.context} {args.kv} {args.cards}\n")
-    return archive
 
 
 def replay_reach(model, rows):
