@@ -83,7 +83,7 @@ pub(crate) fn run() {
     }
     if let Some(done) = turn.offer(&["--fp8-calibrate"], |turn| run_fp8_calibrate(rest, turn)) {
         if let Err(e) = done {
-            eprintln!("FP8 CALIBRATE FAIL: {e}");
+            gaudium::engine::direct_left::tell(format_args!("FP8 CALIBRATE FAIL: {e}"));
             process::exit(1);
         }
         return;

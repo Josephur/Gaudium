@@ -181,7 +181,7 @@ fn term_child(pid: u32) {
     }
 }
 
-pub(crate) fn row_process(exe: &Path, args: &[String]) -> Command {
+pub(crate) fn child_command(exe: &Path, args: &[String]) -> Command {
     let mut cmd = Command::new(exe);
     // Undo the parent's patches in reverse order. Each child validates
     // its own images and composes each requested override exactly once.
@@ -201,7 +201,7 @@ fn run_child(exe: &Path, args: &[String], row_dir: &Path) -> Result<Option<i32>,
         .map_err(|e| format!("create {}: {e}", row_dir.display()))?;
     std::fs::write(row_dir.join("command.txt"), args.join("\n") + "\n")
         .map_err(|e| format!("write command: {e}"))?;
-    let mut cmd = row_process(exe, args);
+    let mut cmd = child_command(exe, args);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))

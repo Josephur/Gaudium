@@ -22,11 +22,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<super::Turn<'static>
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
     let original_count = args.len();
     let mut direct_tap_args = 0;
-    let mut direct_store_args = 0;
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let mut direct_load_args = 0;
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let direct_load_args = 0;
+    let mut direct_common_args = 0;
     let mut direct_steer_args = 0;
     let mut edit_args = 0;
     let mut comm_layer_off = false;
@@ -93,7 +89,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<super::Turn<'static>
         match gaudium::engine::direct_load::packing::take_flag(args) {
             Ok(Some(n)) => {
                 load_threads = Some(n);
-                direct_load_args += before - args.len();
+                direct_common_args += before - args.len();
                 continue;
             }
             Ok(None) => {}
@@ -157,7 +153,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<super::Turn<'static>
         match prompts.take_one(args) {
             Ok(true) => {
                 // (a standalone Direct owner takes these too)
-                direct_store_args += before - args.len();
+                direct_common_args += before - args.len();
                 continue;
             }
             Ok(false) => break,
@@ -211,8 +207,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<super::Turn<'static>
         // steering backend reads the selected file and a standalone run owns its weight edits.
         let direct_steer_ok = flags.iter().any(|&flag| matches!(flag, "--g4-direct" | "--mg-direct" | "--q3-direct"));
         let direct_args = direct_tap_args
-            + direct_store_args
-            + direct_load_args
+            + direct_common_args
             + if direct_steer_ok { direct_steer_args } else { 0 }
             + if generation_first { edit_args } else { 0 };
         let direct_front = front_count == direct_args;
