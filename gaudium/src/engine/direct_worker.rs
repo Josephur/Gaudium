@@ -548,30 +548,30 @@ impl GenEngine for Worker {
     }
 }
 
-/// A setting that stays behind would compare a switched-off run with itself.
+/// Exercise the actual allowlist and profile selection in a child, without
+/// changing the test runner's process-wide settings.
 #[cfg(test)]
 #[test]
-fn the_switch_of_the_reports_reaches_the_worker() {
-    use crate::engine::direct_experts::reports::ENV;
-    assert_eq!(ENV, "GAUDIUM_DIRECT_MME_REPORTS");
-    // (what a server without the setting does as well)
-    std::env::set_var(ENV, "1");
-    assert!(command(None).get_envs().any(|(key, value)| key == ENV && value.is_some_and(|v| v == "1")));
-}
-
-/// A worker that does not get these would not know which of several cards is its own.
-#[cfg(test)]
-#[test]
-fn the_card_of_the_server_reaches_the_worker() {
-    // (no other test reads the control node's name: it is put back at once)
-    for (key, value) in [(crate::media::probe::ACCEL_INDEX_ENV, "3"), (crate::media::probe::CARD_CONTROL_ENV, "scan:/tmp/none")] {
-        let before = std::env::var_os(key);
-        std::env::set_var(key, value);
-        let passed = command(None).get_envs().any(|(k, v)| k == key && v.is_some_and(|v| v == value));
-        match before {
-            Some(v) => std::env::set_var(key, v),
-            None => std::env::remove_var(key),
-        }
-        assert!(passed, "{key}");
+fn report_settings_and_the_selected_card_reach_the_worker() {
+    use crate::engine::{direct_experts::reports, direct_load::packing};
+    use crate::media::probe::{ACCEL_INDEX_ENV, CARD_CONTROL_ENV};
+    let settings = [
+        (reports::ENV, "1"),
+        (packing::ENV, "7"),
+        (ACCEL_INDEX_ENV, "3"),
+        (CARD_CONTROL_ENV, "scan:/tmp/none"),
+    ];
+    let mut child = settings_from(Command::new("/usr/bin/env"), Some(Path::new("/profile")), |key| {
+        settings.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).into())
+    });
+    let out = child.output().unwrap();
+    assert!(out.status.success());
+    let env = String::from_utf8(out.stdout).unwrap();
+    for (key, value) in settings.into_iter().chain([
+        ("SCAL_CFG_OVERRIDE_PATH", "/profile/config.json"),
+        ("HABANA_SCAL_BIN_PATH", "/profile/images"),
+    ]) {
+        let pair = format!("{key}={value}");
+        assert!(env.lines().any(|line| line == pair), "{key}");
     }
 }

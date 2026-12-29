@@ -6,6 +6,7 @@
 pub mod both;
 #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
 pub mod panic_guard;
+pub mod environment;
 pub mod signals;
 #[cfg(target_os = "linux")]
 pub mod c_error;

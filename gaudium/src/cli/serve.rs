@@ -1099,7 +1099,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
     if !profile.is_empty() {
         // as for --generate: the template before the device opens (the batched lane recipes
         // compile in the process, the others load from the recipe cache)
-        gaudium::synapse::profiler::setup_env();
+        gaudium::synapse::profiler::setup_env()?;
     }
     if card_queue_tool.is_some() && idle_park_given {
         return Err("--idle-park and --card-queue do not go together: with --card-queue the card is given back by --idle-yield and --idle-release".into());

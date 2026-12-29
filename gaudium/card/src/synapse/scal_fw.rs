@@ -12,6 +12,21 @@ use crate::json::{parse_json, JsonValue};
 /// Runtime variables read and updated before `libSynapse.so` loads.
 pub const OVERRIDE_ENV: &str = "SCAL_CFG_OVERRIDE_PATH";
 pub const BIN_PATH_ENV: &str = "HABANA_SCAL_BIN_PATH";
+
+/// Install the patch and image search path as one change. Child launchers
+/// undo MME then NIC by applying the returned values to their Command.
+pub(crate) unsafe fn install(patch: &Path, bins: &str) -> Result<[(&'static str, Option<std::ffi::OsString>); 2], String> {
+    let previous = [OVERRIDE_ENV, BIN_PATH_ENV].map(|k| (k, std::env::var_os(k)));
+    // SAFETY: both callers stage firmware during exclusive CLI startup.
+    unsafe {
+        gaudium_base::environment::install(&[
+            (OVERRIDE_ENV, patch.as_os_str()),
+            (BIN_PATH_ENV, bins.as_ref()),
+        ])?;
+    }
+    Ok(previous)
+}
+
 /// Optional override directory of stock engine firmware images.
 pub const STOCK_ENV: &str = "ENGINES_FW_RELEASE_BUILD";
 /// Default installed directory of stock engine firmware images.

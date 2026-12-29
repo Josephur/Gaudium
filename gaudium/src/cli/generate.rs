@@ -1261,7 +1261,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         // The profiler template must be in the environment before the device opens, and node
         // names reach the trace only from recipes compiled in this process.
         if !direct_generation {
-            gaudium::synapse::profiler::setup_env();
+            gaudium::synapse::profiler::setup_env()?;
             cfg.no_cache = true;
         }
         cfg.step.profile = profile_windows;

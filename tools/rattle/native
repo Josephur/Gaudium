@@ -21,6 +21,7 @@ SNAPSHOT = ("gaudium_snapshot", "snapshot/src/openrattle.rs")
 FILES = ("gaudium_files", "files/src/lib.rs")
 BOTH = ("gaudium_both", "both/src/lib.rs")
 PROGRAMS = {
+    "environment-check": [BOTH, ("gaudium_environment_check", "both/tests/environment_contract.rs")],
     "process-check": [BOTH, ("gaudium_process_check", "both/tests/process_contract.rs")],
     "checkpoint": [
         SNAPSHOT,

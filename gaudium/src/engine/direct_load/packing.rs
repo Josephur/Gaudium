@@ -87,7 +87,7 @@ pub fn take_flag(args: &mut Vec<String>) -> std::result::Result<bool, String> {
     }
     let n = parse(FLAG, args.get(2).ok_or_else(|| format!("{FLAG} needs a number of threads"))?)?;
     // SAFETY: called from `main` before it starts a thread.
-    unsafe { std::env::set_var(ENV, n.to_string()) };
+    unsafe { gaudium_base::environment::install(&[(ENV, n.to_string().as_ref())])? };
     args.drain(1..3);
     Ok(true)
 }

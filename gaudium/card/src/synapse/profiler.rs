@@ -36,11 +36,12 @@ const OFF_ARG0: usize = 80;
 
 /// Puts the profiler template into the environment unless one is set already. Must run before
 /// the device is opened.
-pub fn setup_env() {
+pub fn setup_env() -> Result<(), String> {
     if std::env::var_os("HABANA_PROFILE").is_none() {
         // SAFETY: called from the single-threaded CLI start-up, before any other thread exists.
-        unsafe { std::env::set_var("HABANA_PROFILE", TEMPLATE) };
+        unsafe { gaudium_base::environment::install(&[("HABANA_PROFILE", TEMPLATE.as_ref())])? };
     }
+    Ok(())
 }
 
 /// Launches `[first, last]` (0-based) of request number `request` (0-based count of the engine's

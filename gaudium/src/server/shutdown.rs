@@ -164,6 +164,14 @@ pub(super) fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comp
     if let Some(p) = &cfg.a2ui_prompt {
         a2ui::use_prompt_file(p.clone());
     }
+    // Even a lazy graph load must find its environment ready before the
+    // first service thread. Direct workers receive their own SCAL settings.
+    if cfg.mock_engine.is_none() && cfg.models.iter().any(|entry| {
+        !comparison.as_ref().is_some_and(|c| c.direct_alias(&entry.id))
+    }) {
+        crate::kernels::KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
+        gaudium_base::environment::freeze();
+    }
     let media_rt = match crate::media::MediaRuntime::init(&cfg.vdec, Some(0), 32) {
         Ok(rt) => {
             eprintln!("[server] vdec: {}", rt.status_summary());
