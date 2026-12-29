@@ -930,13 +930,7 @@ impl Staged {
             }
             self.backup = Some(backup);
         } else {
-            match fs::hard_link(&self.tmp, &self.path) {
-                Ok(()) => fs::remove_file(&self.tmp).map_err(fail)?,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(fail(e)),
-                // a file system without hard links: the name was free a moment ago
-                Err(_) if !exists(&self.path) => fs::rename(&self.tmp, &self.path).map_err(fail)?,
-                Err(e) => return Err(fail(e)),
-            }
+            crate::own_files::take_free_name(&self.tmp, &self.path).map_err(fail)?;
             self.created = true;
         }
         self.committed = true;

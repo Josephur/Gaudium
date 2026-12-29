@@ -578,6 +578,20 @@ pub(crate) fn q3_scales(path: &Path, dir: &Path, spec: &ModelSpec) -> Result<Act
     checked_table(path, spec, read_q3_sites(path, dir))
 }
 
+/// The check that a Direct load of the checkpoint in `dir` makes of its table, for one that is to be kept.
+// TODO(rusty-bends-overhaul): a table passes exactly if the loader of its family takes its sites.
+pub(crate) fn check_direct_table(path: &Path, dir: &Path, spec: &ModelSpec) -> Result<(), String> {
+    use crate::model_spec::ModelFamily::{Gemma4, MuseGlimmer, Qwen4Moe};
+    // (the Direct engines of the Qwen families run experts routed only)
+    let routed = ModelSpec { moe_routed: spec.is_moe(), ..spec.clone() };
+    match spec.family {
+        MuseGlimmer | Gemma4 => load_act_table_kept(path, spec),
+        Qwen4Moe => load_act_table_kept(path, &routed),
+        _ => q3_scales(path, dir, &routed),
+    }
+    .map(drop)
+}
+
 fn checked_table(path: &Path, spec: &ModelSpec, table: std::io::Result<ActSites>) -> Result<ActSites, String> {
     let (act, sites) = table.map_err(|e| {
         format!(
