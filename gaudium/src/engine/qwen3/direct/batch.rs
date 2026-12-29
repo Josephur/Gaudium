@@ -21,6 +21,7 @@ use crate::engine::direct_gdn::graph::{GDN_ONE, GDN_ONE_FP8};
 use crate::engine::{
     direct_batch_pick::{HostRows, Lane},
     direct_batch_worker::{request_widths, BatchLaneAdmit, LaneServer, Reply, Stepped},
+    direct_close::all,
     direct_files::{Contents, Files},
     direct_lane_drafts::{self, LINE},
     direct_row_list::{self, Lister},
@@ -31,6 +32,7 @@ use crate::engine::{
     direct_fp8::{self, CastShape},
     direct_load,
     direct_owner::LaneViews,
+    direct_prefix::release,
     direct_pages::joint::{self, Attend, Slots as Places, Step},
     direct_trace::{run_drafter, run_one, run_reported},
     direct_vit::qwen_vl::QwenVision,
@@ -2518,9 +2520,7 @@ impl Steps {
             for p in step_calls(layout, kernels, parity, slots, pages)? {
                 direct_load::check_stop()?;
                 let Some(made) = p.spare(session, ready)? else {
-                    for c in self.parts.drain(from..) {
-                        session.release(c.program)?;
-                    }
+                    release(session, self.parts.drain(from..).map(|c| c.program))?;
                     return Ok(false);
                 };
                 step.push(self.parts.len());
@@ -2540,10 +2540,7 @@ impl Steps {
         if self.steps.iter().flat_map(|(_, both)| both).flatten().any(|&part| part >= from) {
             return Err("a step in use was given back".into());
         }
-        for c in self.parts.drain(from..) {
-            session.release(c.program)?;
-        }
-        Ok(())
+        release(session, self.parts.drain(from..).map(|c| c.program))
     }
 
     /// Runs the step for lanes whose last rows are at `last` (lanes without output may be left out: what
@@ -2678,7 +2675,7 @@ impl Lanes {
                 made = lane + 1;
             }
             if made < alone.len() || session.free_command_pages() < SPARE_PAGES {
-                alone[..made].iter_mut().try_for_each(|steps| steps.give_back(session, pages))?;
+                all(alone[..made].iter_mut().map(|steps| steps.give_back(session, pages)))?;
                 if session.free_command_pages() != from {
                     return Err("a step without room kept command pages".into());
                 }
