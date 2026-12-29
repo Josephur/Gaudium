@@ -444,11 +444,11 @@ pub struct KernelEnv {
 }
 
 // A Direct-only server freezes startup too. Only successful graph setup
-// authorizes admission to initialize Synapse to inspect cached recipes.
+// lets an isolated workspace probe inherit the parent's graph settings.
 static SERVER_GRAPH_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 impl KernelEnv {
-    // TODO(rusty-bends-overhaul): workspace inspection requires graph setup for this kernel directory.
+    // TODO(rusty-bends-overhaul): only graph settings for the same directory can be inherited by a workspace probe.
     pub(crate) fn server_configured_for(dir: &Path) -> bool {
         SERVER_GRAPH_DIR.get().is_some_and(|ready| ready == dir)
     }
@@ -469,16 +469,8 @@ impl KernelEnv {
 
     fn configure(kernels_dir: &Path, server_stock: Option<bool>) -> Result<Self, String> {
         let env = Self::resolve_from_dir(kernels_dir)?;
-        let mut settings = vec![("GC_KERNEL_PATH", std::ffi::OsStr::new(&env.gc_kernel_path))];
         let images = ScalImages::for_graph(DEFAULT_SCAL_BIN_PATH, server_stock.unwrap_or(false));
-        if let Some(setting) = images.graph_default() {
-            settings.push(setting);
-        }
-        if std::env::var_os("HABANA_PLUGINS_LIB_PATH").is_none() && Path::new(DEFAULT_PLUGINS_LIB_PATH).is_dir() {
-            settings.push(("HABANA_PLUGINS_LIB_PATH", std::ffi::OsStr::new(DEFAULT_PLUGINS_LIB_PATH)));
-        }
-
-        settings.extend(env.present_elfs.iter().map(|(k, v)| (k.as_str(), v.as_os_str())));
+        let settings = env.settings(images);
         let before = server_stock.map(|_| images.before_graph(&settings));
         // SAFETY: exclusive startup before loading Synapse. Server loads
         // after startup can only confirm the frozen settings.
@@ -488,6 +480,28 @@ impl KernelEnv {
         }
 
         Ok(env)
+    }
+
+    fn settings(&self, images: ScalImages) -> Vec<(&str, &std::ffi::OsStr)> {
+        let mut settings = vec![("GC_KERNEL_PATH", std::ffi::OsStr::new(&self.gc_kernel_path))];
+        if let Some(setting) = images.graph_default() {
+            settings.push(setting);
+        }
+        if std::env::var_os("HABANA_PLUGINS_LIB_PATH").is_none() && Path::new(DEFAULT_PLUGINS_LIB_PATH).is_dir() {
+            settings.push(("HABANA_PLUGINS_LIB_PATH", std::ffi::OsStr::new(DEFAULT_PLUGINS_LIB_PATH)));
+        }
+
+        settings.extend(self.present_elfs.iter().map(|(k, v)| (k.as_str(), v.as_os_str())));
+        settings
+    }
+
+    /// A probe on a Direct-only server also needs the resolved graph settings.
+    /// An existing graph server already has its exact selection, including
+    /// the case where an in-process stock image opener prevented inference.
+    pub(crate) fn configure_probe(&self, cmd: &mut gaudium_base::process::Command) {
+        if !Self::server_configured_for(&self.kernels_dir) {
+            cmd.envs(self.settings(ScalImages::for_probe(DEFAULT_SCAL_BIN_PATH)));
+        }
     }
 
     /// Admission can inspect kernels and fingerprint graphs without changing

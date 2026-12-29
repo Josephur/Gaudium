@@ -408,10 +408,30 @@ impl GraphBuilder {
         fp: &str,
         hold: bool,
     ) -> Result<Option<CompiledRecipe>, SynapseError> {
+        Self::load_named(api, cache, self.recipe_name(), fp, hold)
+    }
+
+    /// Inspect a fingerprint supplied by the graph planner without compiling,
+    /// pinning the recipe or changing its recency.
+    pub fn cached_workspace(
+        api: &Arc<SynapseApi>,
+        cache: &RecipeCache,
+        name: &str,
+        fp: &str,
+    ) -> Result<Option<u64>, SynapseError> {
+        Self::load_named(api, cache, name, fp, false).map(|recipe| recipe.map(|r| r.ws_size))
+    }
+
+    fn load_named(
+        api: &Arc<SynapseApi>,
+        cache: &RecipeCache,
+        recipe_name: &str,
+        fp: &str,
+        hold: bool,
+    ) -> Result<Option<CompiledRecipe>, SynapseError> {
         if placement::dir().is_some() {
             return Ok(None);
         }
-        let recipe_name = self.recipe_name();
         let Some(cached_path) = (if hold {
             cache.lookup_verified(recipe_name, fp)
         } else {

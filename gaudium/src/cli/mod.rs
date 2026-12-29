@@ -57,11 +57,10 @@ pub(crate) fn run() {
     if workers::try_dispatch(&args) {
         return;
     }
-    let Some(setup) = options::parse_front(&mut args) else {
+    let Some(mut turn) = options::parse_front(&mut args) else {
         return;
     };
     let rest = &args[1..];
-    let mut turn = Turn::new(setup);
     if args.len() >= 3 && args[1] == "--vision-suite" {
         match turn.offer(&["--vision-suite"], |turn| run_vision_suite(rest, turn)) {
             Some(Ok(true)) => return,

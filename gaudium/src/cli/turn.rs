@@ -13,9 +13,8 @@ fn is_help(word: &str) -> bool {
     matches!(word, "--help" | "-h")
 }
 
-/// What takes effect once a command is known: the global options, told the command's name
-/// and the options its parser read.
-type Setup<'a> = Box<dyn FnOnce(Option<&str>, &[&str]) -> bool + 'a>;
+/// Check global options against the command name and the flags its parser read.
+type Check<'a> = Box<dyn FnOnce(Option<&str>, &[&str]) -> bool + 'a>;
 
 /// The reading of a line by one command's parser after another.
 pub(super) struct Turn<'a> {
@@ -28,12 +27,25 @@ pub(super) struct Turn<'a> {
     ended: bool,
     /// The parser reads what another command hands on: a part of a line, without its name.
     part: bool,
-    setup: Option<Setup<'a>>,
+    check: Option<Check<'a>>,
+    install: Option<Box<dyn FnOnce(Option<&str>) + 'a>>,
 }
 
 impl<'a> Turn<'a> {
-    pub(super) fn new(setup: impl FnOnce(Option<&str>, &[&str]) -> bool + 'a) -> Self {
-        Self { names: &[], named: None, help: false, asked: false, ended: false, part: false, setup: Some(Box::new(setup)) }
+    pub(super) fn new(check: impl FnOnce(Option<&str>, &[&str]) -> bool + 'a) -> Self {
+        Self { names: &[], named: None, help: false, asked: false, ended: false, part: false, check: Some(Box::new(check)), install: None }
+    }
+
+    pub(super) fn with_install(mut self, install: impl FnOnce(Option<&str>) + 'a) -> Self {
+        self.install = Some(Box::new(install));
+        self
+    }
+
+    /// Serve can reject incompatible front options before resolving paths,
+    /// while leaving installation until its own checks have passed.
+    pub(super) fn check_with_flags(&mut self, flags: &[&str]) -> Result<bool, String> {
+        let name = self.command()?;
+        Ok(self.check.take().is_some_and(|check| check(Some(name), flags)))
     }
 
     /// Lets `parser` read the line as the command of `names`. `None`: it read none of them as
@@ -99,7 +111,7 @@ impl<'a> Turn<'a> {
     /// them and the usage is printed. An error: the parser refuses them, as it would in every
     /// run they are handed to.
     pub(super) fn forwarded<T>(parser: impl FnOnce(&mut Turn) -> Result<T, String>) -> Result<bool, String> {
-        let mut turn = Turn { names: &[], named: None, help: false, asked: false, ended: false, part: true, setup: None };
+        let mut turn = Turn { names: &[], named: None, help: false, asked: false, ended: false, part: true, check: None, install: None };
         // (without a name the parser stops at `begin`, at the latest)
         let result = parser(&mut turn);
         if turn.help {
@@ -127,7 +139,11 @@ impl<'a> Turn<'a> {
 
     fn set_up(&mut self, mode: Option<&str>, flags: &[&str]) -> bool {
         // (one command begins in a process; a second one finds the options in effect)
-        self.setup.take().is_some_and(|setup| setup(mode, flags))
+        let direct = self.check.take().is_some_and(|check| check(mode, flags));
+        if let Some(install) = self.install.take() {
+            install(mode);
+        }
+        direct
     }
 }
 

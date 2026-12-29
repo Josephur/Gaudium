@@ -462,8 +462,7 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                     "5",
                     "--help",
                 ]);
-                let setup = super::options::parse_front(&mut serve_args).unwrap();
-                let mut turn = super::Turn::new(setup);
+                let mut turn = super::options::parse_front(&mut serve_args).unwrap();
                 assert_eq!(
                     turn.offer(&["--serve"], |turn| super::run_serve(&serve_args[1..], turn)),
                     Some(Ok(()))
@@ -482,8 +481,7 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                     "--stop-limit",
                     "oops",
                 ]);
-                let setup = super::options::parse_front(&mut bad_stop).unwrap();
-                let mut turn = super::Turn::new(setup);
+                let mut turn = super::options::parse_front(&mut bad_stop).unwrap();
                 let err = turn
                     .offer(&["--serve"], |turn| super::run_serve(&bad_stop[1..], turn))
                     .unwrap()
@@ -498,8 +496,7 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                 ] {
                     let mut args = vec_args(&["gaudium", "--load-threads", "4", "--serve", "--model", "m=absent", "--profile-steps", "0-1"]);
                     args.extend(vec_args(extra));
-                    let setup = super::options::parse_front(&mut args).unwrap();
-                    let mut turn = super::Turn::new(setup);
+                    let mut turn = super::options::parse_front(&mut args).unwrap();
                     let err = turn.offer(&["--serve"], |turn| super::run_serve(&args[1..], turn)).unwrap().unwrap_err();
                     assert!(err.contains(reason), "{err}");
                     assert_eq!(packing::configured(), None);
@@ -511,8 +508,7 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                     "--model", "unused-model", "--kernels", "unused-kernels",
                     "--check", "unused-table", "--out", "unused-output",
                 ]);
-                let setup = super::options::parse_front(&mut calibration).unwrap();
-                let mut turn = super::Turn::new(setup);
+                let mut turn = super::options::parse_front(&mut calibration).unwrap();
                 let err = turn
                     .offer(&["--fp8-calibrate"], |turn| super::run_fp8_calibrate(&calibration[1..], turn))
                     .unwrap()
@@ -528,11 +524,10 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                 ];
                 let mut args = vec_args(&["gaudium", "--load-threads", "4", "--load-threads", "9"]);
                 args.extend(generate.map(str::to_string));
-                let setup = super::options::parse_front(&mut args).unwrap();
+                let mut turn = super::options::parse_front(&mut args).unwrap();
                 assert_eq!(args[1..], generate);
                 assert_eq!(packing::configured(), None);
                 assert_eq!(std::env::var_os(packing::ENV), Some(OsString::from("17")));
-                let mut turn = super::Turn::new(setup);
                 let err = turn
                     .offer(&["--generate"], |turn| super::run_generate(&args[1..], turn))
                     .unwrap()

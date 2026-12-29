@@ -993,14 +993,20 @@ pub(super) fn launch_checks(
     if refused.len() == cfg.models.len() {
         return Err(refused.into_values().collect::<Vec<_>>().join("\n"));
     }
-    // The minimum plan is read-only. Cached workspace sizes need Synapse
-    // and are checked by the load, after admission has finished.
+    // Refuse a changed trial before installing any graph settings.
     registry::check_refusals(&refused)?;
     // TODO(rusty-bends-overhaul): only a graph alias still eligible for a load requires glue.
-    if cfg.models.iter().any(|entry| {
-        !refused.contains_key(&entry.id) && !selection.is_some_and(|c| c.direct_alias(&entry.id))
-    }) {
-        prepare_graph()?;
+    let graph = |entry: &ModelSpecEntry| !selection.is_some_and(|c| c.direct_alias(&entry.id));
+    if cfg.models.iter().any(|entry| graph(entry) && !refused.contains_key(&entry.id)) {
+        if let Err(error) = prepare_graph() {
+            for entry in cfg.models.iter().filter(|entry| graph(entry)) {
+                refused.entry(entry.id.clone()).or_insert_with(|| format!("model '{}': {error}", entry.id));
+            }
+            registry::check_refusals(&refused)?;
+            if refused.len() == cfg.models.len() {
+                return Err(refused.into_values().collect::<Vec<_>>().join("\n"));
+            }
+        }
     }
     for (id, why) in &refused {
         eprintln!("[server] WARNING: model '{id}' is not served, the others are: {why}");

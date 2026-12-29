@@ -74,6 +74,8 @@ use crate::engine::qwen4_ple_cache::Batch as PleBatch;
 mod readout;
 pub mod ref_twin;
 mod vision;
+#[doc(hidden)]
+pub mod workspace;
 
 pub(crate) use mtp::Q4_MTP_DEFAULT_WIDTHS;
 
@@ -2696,43 +2698,6 @@ fn recipe_cache_of(cfg: &EngineConfig) -> RecipeCache {
     }
 }
 
-/// The largest workspace among those of `graphs` whose recipe is in the recipe cache already,
-/// read without the card and without compiling anything. 0 when none is cached, when the load
-/// runs without a cache, or when the SynapseAI library cannot be used here. A load takes these
-/// same recipes from the cache, so its shared workspace is at least this large.
-fn cached_workspace_bytes<'a>(
-    cfg: &EngineConfig,
-    graphs: impl Iterator<Item = &'a GraphBuilder>,
-) -> u64 {
-    // Registry restoration and context validation also run before graph
-    // setup, including on servers that will only have Direct workers.
-    if !KernelEnv::server_configured_for(&cfg.kernels_dir) {
-        return 0;
-    }
-    let cache = recipe_cache_of(cfg);
-    if !cache.is_enabled() {
-        return 0;
-    }
-    let Ok(api) = SynapseApi::load_default() else {
-        return 0;
-    };
-    let api = Arc::new(api);
-    let driver_version = api.driver_version().unwrap_or_else(|_| "unknown".into());
-    // declared before every recipe: recipes drop before the session
-    let Ok(_session) = CompileSession::open(Arc::clone(&api)) else {
-        return 0;
-    };
-    graphs
-        .filter_map(|g| {
-            g.load_cached_with_hold(&api, &cache, &driver_version, false)
-                .ok()
-                .flatten()
-        })
-        .map(|r| r.ws_size)
-        .max()
-        .unwrap_or(0)
-}
-
 /// The start check's memory verdict (`verified::q4_launch_plan_fits`): the smallest plan a load
 /// can come to (the load's own weights, caches, state and activations, no lane buffers, and a
 /// shared workspace of `ws_cached` bytes: the largest among the load's recipes found in the
@@ -2895,8 +2860,7 @@ impl Qwen4Engine {
     /// of `cfg` can come to fits `card_hbm_bytes`, the card's whole user HBM (`None`: no card
     /// is visible, so only the context is checked). It takes the steps of a load up to its
     /// memory plan, so it plans what the load plans, and counts the shared workspace of the
-    /// load's cached recipes once the server has configured the graph environment.
-    /// Before setup it checks the minimum workspace. `Err` is a configuration
+    /// load's cached recipes in an isolated host process. `Err` is a configuration
     /// it could not plan; the load reports that.
     pub fn launch_check(
         cfg: &EngineConfig,
@@ -3336,13 +3300,19 @@ impl Qwen4Engine {
                     &elf_hashes,
                 )
             });
-            let ws_cached = cached_workspace_bytes(
-                cfg,
+            let ws_cached = match workspace::inspect(
+                &recipe_cache_of(cfg),
+                &kenv,
                 [head_g, step_g]
                     .into_iter()
                     .chain(tile_g.graphs())
                     .chain(g_qsa_max.as_ref()),
-            );
+            ) {
+                Ok(bytes) => bytes,
+                Err(e) => return Ok(Q4Done::Launch(crate::engine::LaunchCheck::Refused(
+                    format!("cannot inspect cached recipe workspace: {e}"),
+                ))),
+            };
             return launch_verdict(
                 plan,
                 vision.as_ref(),

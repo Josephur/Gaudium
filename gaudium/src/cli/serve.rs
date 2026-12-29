@@ -988,7 +988,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     if dfusion.is_some() && (build_cache || mock_engine) {
         return Err("DFusion needs a live generation engine".into());
     }
-    turn.command()?;
+    let direct_front = turn.check_with_flags(&serve_flags)?;
 
     if models.is_empty() {
         if let Ok(m) = env::var("GAUDIUM_MODEL") {
@@ -1123,7 +1123,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     };
     // TODO(rusty-bends-overhaul): reject missing kernels and incompatible queue options
     // before applying global settings or installing the profiler template.
-    let direct_front = turn.begin_with_flags(&serve_flags)?;
+    turn.begin()?;
     if let Some(limit) = stop_limit {
         gaudium::engine::direct_left::set_stop_limit(limit);
     }

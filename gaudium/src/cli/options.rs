@@ -16,7 +16,7 @@ pub(super) const MAX_PREFIX_SLOTS: u64 = 4096;
 /// effect in the returned setup, which the command calls with its name once it has read its own
 /// options (`turn.rs`): only its parser tells a request for help from a value. It is told the
 /// options that parser read as well, so that the value of one never passes for another.
-pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&str>, &[&str]) -> bool> {
+pub(super) fn parse_front(args: &mut Vec<String>) -> Option<super::Turn<'static>> {
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
@@ -198,7 +198,9 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         println!("gaudium {}", gaudium::version());
         return None;
     }
-    Some(move |mode: Option<&str>, flags: &[&str]| {
+    let nic_options = nic_options.finish();
+    let observatory = nic_options.as_ref().ok().filter(|o| o.observatory).map(|o| o.trace.is_some());
+    let turn = super::Turn::new(move |mode: Option<&str>, flags: &[&str]| {
         if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
             && (!cfg!(all(target_os = "linux", target_arch = "x86_64")) || !generation_first)
         {
@@ -234,6 +236,13 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
                 process::exit(2);
             }
         }
+        if observatory.is_some_and(|trace| !matches!((mode, trace), (Some("--serve"), false) | (Some("--generate"), true))) {
+            eprintln!("FAIL: use --observatory before --serve or --observatory-trace <file> before --generate");
+            process::exit(2);
+        }
+        direct_front
+    });
+    Some(turn.with_install(move |mode| {
         if let Err(e) = patches.install(mode) {
             eprintln!("FAIL: {e}");
             process::exit(2);
@@ -281,12 +290,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
             );
             process::exit(2);
         }
-        match nic_options.finish() {
+        match nic_options {
             Ok(mut o) => {
-                if o.observatory && !matches!((mode, o.trace.is_some()), (Some("--serve"), false) | (Some("--generate"), true)) {
-                    eprintln!("FAIL: use --observatory before --serve or --observatory-trace <file> before --generate");
-                    process::exit(2);
-                }
                 if o.recorder && nic_firmware.is_none() {
                     eprintln!(
                         "FAIL: {} needs {} <image> (and --no-comm-layer)",
@@ -354,8 +359,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
             cfg.ends = mode != Some("--serve");
             gaudium::prompt_store::configure(cfg);
         }
-        direct_front
-    })
+    }))
 }
 
 /// The families whose `--generate --chat` prompt has a built-in form (the others render the

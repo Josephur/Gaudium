@@ -1262,12 +1262,15 @@ mod cases {
         alone.models.truncate(1);
         assert_eq!(check(&alone).unwrap_err(), refused["graph"]);
 
-        // The same checkpoint without MTP can load as a graph. Even on a
-        // lazy server, the missing glue must stop startup.
+        // Missing glue refuses only graph aliases. A graph-only server
+        // still has to refuse the start, including when lazy.
         cfg.per_model.clear();
         assert!(cfg.lazy);
-        let error = check(&cfg).unwrap_err();
-        assert!(error.contains("missing Synapse GC glue library"), "{error}");
+        let refused = check(&cfg).unwrap();
+        assert_eq!(refused.keys().collect::<Vec<_>>(), ["graph"]);
+        assert!(refused["graph"].contains("missing Synapse GC glue library"), "{refused:?}");
+        cfg.models.truncate(1);
+        assert_eq!(check(&cfg).unwrap_err(), refused["graph"]);
         fs::remove_dir_all(dir).unwrap();
     }
 

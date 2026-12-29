@@ -406,6 +406,24 @@ fn apply(cfg: &mut ServerConfig, base: &Path, line: &str) -> Result<(), String> 
     Ok(())
 }
 
+/// A removed setting or a head-only trial has no new load row for
+/// `with_load`. Check the resulting graph aliases before a Direct owner
+/// can start calibration. Unchanged, unavailable aliases stay local.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+// TODO(rusty-bends-overhaul): no calibration precedes a refused graph trial.
+pub(super) fn before_calibration(cfg: &ServerConfig) -> Result<(), String> {
+    if !TRIAL.load(Ordering::Acquire) || cfg.mock_engine.is_some() {
+        return Ok(());
+    }
+    let mut refused = Refusals::new();
+    for entry in cfg.models.iter().filter(|entry| direct::family_of(&entry.id).is_none()) {
+        if let Err(why) = context::check(cfg, &entry.id) {
+            refused.insert(entry.id.clone(), why);
+        }
+    }
+    check_refusals(&refused)
+}
+
 /// Check the trial before installing any graph defaults. Publication still
 /// waits for the listener and the other services to be ready.
 pub(super) fn check_refusals(refused: &Refusals) -> Result<(), String> {
@@ -426,8 +444,9 @@ pub(super) fn check_changes(accepted: &str, trial: &str, refused: &Refusals) -> 
         for line in lines.lines() {
             let Ok(entry) = json::parse_json(line) else { continue };
             let id = field(&entry, "id");
-            if refused.contains_key(id) {
-                rows.entry(id.to_owned()).or_default().push(line);
+            // DFusion head rows retain the spelling supplied by the client.
+            if let Some(alias) = refused.keys().find(|alias| alias.eq_ignore_ascii_case(id)) {
+                rows.entry(alias.clone()).or_default().push(line);
             }
         }
         rows

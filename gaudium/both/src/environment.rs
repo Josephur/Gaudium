@@ -28,9 +28,17 @@ impl ScalImages {
         if let Some(server) = FROZEN.lock().unwrap().as_ref() {
             return server.images;
         }
-        let infer = !stock_in_process
-            && std::env::var_os(Self::KEY).is_none()
-            && std::path::Path::new(default).is_dir();
+        if stock_in_process {
+            Self(None)
+        } else {
+            Self::for_probe(default)
+        }
+    }
+
+    /// A separate graph process has no stock opener, even if its parent
+    /// froze startup with only Direct aliases.
+    pub fn for_probe(default: &'static str) -> Self {
+        let infer = std::env::var_os(Self::KEY).is_none() && std::path::Path::new(default).is_dir();
         Self(infer.then_some(default))
     }
 

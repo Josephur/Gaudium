@@ -413,7 +413,7 @@ fn the_direct_guard_reads_options_and_never_their_values() {
     // a Direct engine under a global option that is not its own is refused before that option
     // takes effect, whatever the values of the other options spell
     for args in [
-        &["--check-placement", path, "--serve", "--kernels", "absent", "--q3-direct", "absent", "--model", "local=absent", "--api-key", "--q3-direct-model"][..],
+        &["--check-placement", path, "--serve", "--q3-direct", "absent", "--model", "local=absent", "--api-key", "--q3-direct-model"][..],
         &["--check-placement", path, "--serve", "--kernels", "absent", "--q3-direct", "absent", "--host", "--q4-direct-model"],
         &["--check-placement", path, "--serve", "--kernels", "absent", "--q3-direct", "absent", "--model", "local=absent"],
         &["--check-placement", path, "--generate", "--q3-direct", "absent", "--system", "--q3-direct-model"],
@@ -676,4 +676,23 @@ fn load_threads_defers_setup_validates_repeats_and_keeps_literal_values_data() {
     assert_eq!(started.status.code(), Some(1), "{started_err}");
     assert!(started_err.contains("TOKENIZE FAIL") && dir.is_dir(), "{started_err}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Exercise the actual command entry and socket, including the CPU-host
+/// case. A loadable library without synInitialize stops library discovery
+/// before any SDK installation on this machine can be used.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn workspace_probe_reports_unavailable_synapse_before_cli_setup() {
+    use std::{io::Read, os::{fd::OwnedFd, unix::net::UnixStream}};
+    let (mut parent, child) = UnixStream::pair().unwrap();
+    let result = command(&[gaudium::engine::qwen4::workspace::WORKER])
+        .env("GAUDIUM_RECIPE_CACHE", ".")
+        .env("GAUDIUM_SYNAPSE_LIB", "libc.so.6")
+        .stdin(Stdio::from(OwnedFd::from(child)))
+        .output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let mut reply = Vec::new();
+    parent.read_to_end(&mut reply).unwrap();
+    assert_eq!(reply, [0]);
 }

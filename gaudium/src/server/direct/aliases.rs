@@ -1651,6 +1651,7 @@ pub fn run_routed_server(
                 )?;
             }
         }
+        super::super::registry::before_calibration(&cfg)?;
         // (before the first plan, which reads the tables; the mock engine has no card to measure on)
         for family in owners.iter().flatten().filter(|_| cfg.mock_engine.is_none()) {
             for id in family.ids {

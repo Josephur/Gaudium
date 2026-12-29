@@ -8,6 +8,13 @@ use std::path::Path;
 use std::process;
 
 pub(super) fn try_dispatch(args: &[String]) -> bool {
+    if args.len() == 2 && args[1] == gaudium::engine::qwen4::workspace::WORKER {
+        if let Err(e) = gaudium::engine::qwen4::workspace::serve() {
+            eprintln!("recipe workspace probe: {e}");
+            process::exit(1);
+        }
+        return true;
+    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Some(code) = args.get(1).filter(|_| args.len() == 2).and_then(|a| gaudium::engine::serve_direct_worker(a)) {
         if code != 0 {

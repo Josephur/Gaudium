@@ -112,17 +112,51 @@ fn registry_and_context_checks_leave_direct_workers_the_original_environment() {
     assert!(!KernelEnv::server_configured_for(&model.0));
     assert_eq!(environment(), before);
 
+    // Only the cached workspace makes this alias too large. The isolated
+    // probe sees the resolved graph settings, with no changes to the parent.
+    let cache = cfg.cache_dir.as_ref().unwrap();
+    fs::create_dir_all(cache).unwrap();
+    let fixture = cache.join("test-workspace");
+    fs::write(&fixture, []).unwrap();
+    let trial = r#"{"id":"graph","context":4096}"#;
+    publish(&registry, "pending", trial).unwrap();
+    let why = restore_from(&mut cfg.clone(), &registry).unwrap_err();
+    assert!(why.contains("cached recipes"), "{why}");
+    let why = crate::server::registry::before_calibration(&cfg).unwrap_err();
+    assert!(why.contains("cached recipes"), "{why}");
+    let why = launch_checks(&cfg, card, Some(&direct), || panic!("cached workspace cannot fit")).unwrap_err();
+    assert!(why.contains("cached recipes"), "{why}");
+    assert_eq!(fs::read_to_string(registry.join("active")).unwrap(), saved);
+    publish(&registry, "trial", "").unwrap();
+    let refused = launch_checks(&cfg, card, Some(&direct), || panic!("no eligible graph")).unwrap();
+    assert!(refused["graph"].contains("cached recipes"));
+    let mut alone = cfg.clone();
+    alone.models.remove(0);
+    let why = launch_checks(&alone, card, None, || panic!("graph cannot fit")).unwrap_err();
+    assert!(why.contains("cached recipes"), "{why}");
+    // Context requests on an already-running Direct-only server still
+    // have to inspect recipes without modifying the frozen parent.
+    gaudium_base::environment::finish_server_startup().unwrap();
+    assert!(context::check(&cfg, "graph").unwrap_err().contains("cached recipes"));
+    assert_eq!(environment(), before);
+    fs::remove_file(fixture).unwrap();
+    fs::remove_dir(cache).unwrap();
+
     let why = launch_checks(&cfg, card, Some(&route(u64::MAX)), || panic!("a refused trial cannot install graph defaults")).unwrap_err();
     assert!(why.contains("model registry: first needs"), "{why}");
     assert_eq!(fs::read_to_string(registry.join("active")).unwrap(), saved);
     assert_eq!(environment(), before);
 
-    // The HBM check still runs before setup. A graph that fits must reach
-    // setup, and a setup error must stop even a lazy server.
+    // Graph setup failures leave unrelated, unchanged aliases available.
     let refused = launch_checks(&cfg, Some(1 << 30), Some(&direct), || panic!("graph cannot fit")).unwrap();
     assert!(refused["graph"].contains("short by at least"), "{refused:?}");
+    let refused = launch_checks(&cfg, card, Some(&direct), || Err("graph setup failed".into())).unwrap();
+    assert_eq!(refused["graph"], "model 'graph': graph setup failed");
+    assert!(!refused.contains_key("first"));
+    publish(&registry, "trial", r#"{"id":"graph","context":4096}"#).unwrap();
     let why = launch_checks(&cfg, card, Some(&direct), || Err("graph setup failed".into())).unwrap_err();
-    assert_eq!(why, "graph setup failed");
+    assert!(why.contains("model registry: model 'graph': graph setup failed"), "{why}");
+    assert_eq!(fs::read_to_string(registry.join("active")).unwrap(), saved);
     assert_eq!(environment(), before);
 }
 
@@ -136,6 +170,9 @@ fn a_refused_alias_blocks_additions_removals_and_reordered_overrides_only_for_th
     let check = |old: &str, trial: &str| check_changes(old, trial, &refused);
     assert!(check("", first).unwrap_err().contains("does not fit"));
     assert!(check(first, "").is_err());
+    let head = r#"{"head":"new.dfusion","id":"First"}"#;
+    assert!(check("", head).is_err());
+    assert!(check(head, "").is_err());
     assert!(check(&format!("{first}\n{second}"), first).is_err());
     assert!(check(&format!("{first}\n{second}"), &format!("{second}\n{first}")).is_err());
     assert_eq!(check(&format!("stale\n{first}"), &format!("{other}\n{first}")), Ok(()));
