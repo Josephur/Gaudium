@@ -2,10 +2,11 @@
 
 Use `gaudium run` for generation and `gaudium serve` for the HTTP API.
 The legacy spellings `--generate` and `--serve` still work. For supported
-text checkpoints, metadata selects the Direct engine. Supply verified H6
-coefficients with `--h6 FILE` or `GAUDIUM_H6`. The family-specific selectors
-below can override the coefficient path for a family. See the
-[CLI and environment reference](reference.md) for supported options.
+text checkpoints, metadata selects the Direct engine. For `run` and
+`--fp8-calibrate`, supply verified H6 coefficients with either `--h6 FILE`
+or one family selector below. Both take precedence over `GAUDIUM_H6`.
+With `serve`, `--h6 FILE` or `GAUDIUM_H6` provides the default for families
+without an explicit selector. See the [CLI and environment reference](reference.md).
 For Qwen, use a supported checkpoint directory and a supported external
 drafter or K=0. Direct GGUF loading and Qwen checkpoint MTP are pending.
 
@@ -429,7 +430,10 @@ for stock compute workers that share a server with Qwen4. For workers
 that route experts with a separate image, set
 `GAUDIUM_DIRECT_ROUTED_PROFILE` to the matching profile directory.
 The parent passes those settings to the corresponding children.
-Add staged NIC profiles only for the aliases that need readouts.
+NIC profiles are shared by backend. Use `--q4-direct-nic` for Qwen4 and
+`--direct-nic` for the other Direct backends. Routed workers use the NIC
+image in `GAUDIUM_DIRECT_ROUTED_PROFILE`. With `--observatory`, supply a
+matching staged observer profile for every selected Direct backend.
 
 A Qwen4 alias also takes `--precision q4=fp8` or `--precision q4=fp8-all`, with
 `--fp8-cache q4=<dir>` for the converted codes. For Qwen4 `fp8` converts
@@ -456,9 +460,10 @@ picks another next token at 6.1 % of the positions, `fp8-all` at 7.2 %. It takes
 30.1 GiB less card memory than BF16, `fp8-all` 33.4 GiB less. See the
 [measurements](measurements/qwen4-direct-token/precision.md#fp8-on-1910-published-tasks).
 
-Qwen4 also takes larger contexts in multiples of 4096. To serve images,
-replace `--no-vision` with `--model-vision q4=4096` for up to 4096 patches
-on the card or `--model-vision q4=host` for host encoding.
+Qwen4 also takes larger contexts in multiples of 4096. To enable images
+on `q4` while keeping `q4-draft` text-only, keep `--no-vision` and add
+`--model-vision q4=4096` for up to 4096 patches on the card or
+`--model-vision q4=host` for host encoding.
 Check the [memory plan](measurements/dfusion/direct.md#startup-and-checkpoint-compatibility)
 before selecting the maximum.
 
