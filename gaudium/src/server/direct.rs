@@ -13,7 +13,7 @@ pub(super) use aliases::{
     scope_selection, scoped_selection_snapshot, selection_snapshot, settings, Refusal, Selection,
 };
 #[cfg(test)]
-pub(super) use aliases::select_for_tests;
+pub(super) use aliases::{lanes_widths, select_for_tests};
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(super) use aliases::{
     leave_out_images, measure_first, measure_first_unpreflighted, planned_routes, prepare, routes_of,

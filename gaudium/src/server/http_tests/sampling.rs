@@ -1261,12 +1261,14 @@ pub(super) mod cases {
 
     /// Planned drafting labels for an unloaded Direct model must match the labels announced by
     /// its loaded engine for every Direct family, on one lane and on two (#1047).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn planned_direct_drafting_labels_match_loaded_engine_for_every_family_one_and_two_lanes() {
         use crate::engine::direct_target::{DirectTarget, FAMILIES};
-        use crate::engine::gemma4::spec::ASSISTANT_ALONE;
-        use crate::engine::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH;
-        use crate::engine::shared::spec::SpecInfo;
+        use crate::engine::gemma4::spec::{G4Assist, G4Drafter, G4SpecCfg};
+        use crate::engine::nemochonk::runtime::drafter::{DrafterKind, DEFAULT_MTP_DEPTH};
+        use crate::engine::shared::spec::{SpecConfig, SpecMethod};
+        use crate::engine::EngineConfig;
         use crate::model_spec::ModelFamily as F;
 
         // `DFlash2Cfg::names_itself` inspects `config.json` to distinguish a Qwen3 Direct
@@ -1286,80 +1288,36 @@ pub(super) mod cases {
         )
         .unwrap();
 
+        let assist_json = r#"{
+            "model_type": "gemma4_assistant", "backbone_hidden_size": 3840, "use_ordered_embeddings": false,
+            "text_config": {
+                "hidden_size": 1024, "intermediate_size": 8192, "num_attention_heads": 16, "vocab_size": 262144,
+                "num_hidden_layers": 4, "num_kv_shared_layers": 4, "hidden_size_per_layer_input": 0,
+                "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                "num_key_value_heads": 8, "head_dim": 256, "num_global_key_value_heads": 2, "global_head_dim": 512,
+                "sliding_window": 1024, "hidden_activation": "gelu_pytorch_tanh", "final_logit_softcapping": null
+            }
+        }"#;
+        let g4_assist = || G4Assist::from_config_json(std::path::Path::new("/assist"), assist_json).unwrap();
+
         // Every Direct family (all 9 text ModelFamily variants across all 6 DirectTarget owners),
-        // with the drafter configuration and the exact SpecInfo each family's loaded worker
-        // announces on 1 lane and on 2 lanes.
+        // comparing unloaded pre-load planning against the SpecInfo produced by each family's
+        // loaded engine code on 1 lane and on 2 lanes.
         struct Case {
             family: F,
             draft_model: Option<PathBuf>,
             own_mtp: bool,
-            loaded_1: (&'static str, Vec<u64>, bool),
-            loaded_2: (&'static str, Vec<u64>, bool),
         }
         let cases = [
-            Case {
-                family: F::Qwen3,
-                draft_model: Some(PathBuf::from("test-dspine")),
-                own_mtp: false,
-                loaded_1: ("dspine", vec![15, 7], true),
-                loaded_2: ("dspine", vec![7], true),
-            },
-            Case {
-                family: F::Qwen3Moe,
-                draft_model: Some(PathBuf::from("test-dspine")),
-                own_mtp: false,
-                loaded_1: ("dspine", vec![15, 7], true),
-                loaded_2: ("dspine", vec![7], true),
-            },
-            Case {
-                family: F::Qwen35Dense,
-                draft_model: Some(PathBuf::from("test-dspine")),
-                own_mtp: false,
-                loaded_1: ("dspine", vec![15, 7], true),
-                loaded_2: ("dspine", vec![7], true),
-            },
-            Case {
-                family: F::Qwen35Moe,
-                draft_model: Some(dflash_dir.clone()),
-                own_mtp: false,
-                loaded_1: ("dflash2", vec![7], true),
-                loaded_2: ("dflash2", vec![7], true),
-            },
-            Case {
-                family: F::Qwen4Moe,
-                draft_model: Some(PathBuf::from("test-dflash2")),
-                own_mtp: false,
-                loaded_1: ("dflash2", vec![7, 3, 1], true),
-                loaded_2: ("dflash2", vec![1, 3, 7], true),
-            },
-            Case {
-                family: F::MuseGlimmer,
-                draft_model: Some(PathBuf::from("test-dflash2")),
-                own_mtp: false,
-                loaded_1: ("dflash2", vec![15], true),
-                loaded_2: ("dflash2", vec![15], true),
-            },
-            Case {
-                family: F::Gemma4,
-                draft_model: Some(PathBuf::from("test-assistant")),
-                own_mtp: false,
-                loaded_1: ("mtp", ASSISTANT_ALONE.to_vec(), true),
-                loaded_2: ("mtp", vec![4], true),
-            },
-            Case {
-                family: F::Inkling2,
-                draft_model: None,
-                own_mtp: true,
-                loaded_1: ("mtp", vec![7, 3, 1], true),
-                loaded_2: ("mtp", vec![7, 3, 1], true),
-            },
-            Case {
-                family: F::NemoChonk,
-                draft_model: None,
-                own_mtp: true,
-                loaded_1: ("mtp", vec![DEFAULT_MTP_DEPTH as u64], true),
-                loaded_2: ("mtp", vec![DEFAULT_MTP_DEPTH as u64], true),
-            },
+            Case { family: F::Qwen3, draft_model: Some(PathBuf::from("test-dspine")), own_mtp: false },
+            Case { family: F::Qwen3Moe, draft_model: Some(PathBuf::from("test-dspine")), own_mtp: false },
+            Case { family: F::Qwen35Dense, draft_model: Some(PathBuf::from("test-dspine")), own_mtp: false },
+            Case { family: F::Qwen35Moe, draft_model: Some(dflash_dir.clone()), own_mtp: false },
+            Case { family: F::Qwen4Moe, draft_model: Some(PathBuf::from("test-dflash2")), own_mtp: false },
+            Case { family: F::MuseGlimmer, draft_model: Some(PathBuf::from("test-dflash2")), own_mtp: false },
+            Case { family: F::Gemma4, draft_model: Some(PathBuf::from("test-assistant")), own_mtp: false },
+            Case { family: F::Inkling2, draft_model: None, own_mtp: true },
+            Case { family: F::NemoChonk, draft_model: None, own_mtp: true },
         ];
 
         // Cover every DirectTarget owner so a new Direct family cannot skip this check.
@@ -1373,7 +1331,7 @@ pub(super) mod cases {
 
         for case in &cases {
             let owner = DirectTarget::for_model(case.family).unwrap().family;
-            for (lanes, (method, draft_k, samples)) in [(1usize, &case.loaded_1), (2usize, &case.loaded_2)] {
+            for lanes in [1usize, 2usize] {
                 let mut h = harness();
                 let state = Arc::get_mut(&mut h.state).unwrap();
                 state.models[0].spec.family = case.family;
@@ -1401,12 +1359,61 @@ pub(super) mod cases {
                 assert!(!planned.from_engine, "{:?} lanes={lanes}", case.family);
                 let planned_set = readout::method_set(planned.drafter.as_ref());
 
-                let loaded_info = SpecInfo {
-                    method,
-                    draft_k: draft_k.clone(),
-                    samples: *samples,
-                    tree: None,
-                    drafter_matrix: None,
+                // Build the loaded engine's SpecInfo through each family's own engine code.
+                let loaded_info = match case.family {
+                    F::Qwen3 | F::Qwen3Moe | F::Qwen35Dense | F::Qwen35Moe => {
+                        let draft = case.draft_model.clone().unwrap();
+                        let (method, mut draft_k) = if case.family == F::Qwen35Moe {
+                            (SpecMethod::DFlash2 { draft_model: draft }, vec![7])
+                        } else {
+                            (SpecMethod::DSpine { draft_model: draft }, vec![15, 7])
+                        };
+                        if lanes > 1 {
+                            direct::lanes_widths(&mut draft_k);
+                        }
+                        let mut cfg = EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
+                        cfg.max_ctx = 8192;
+                        cfg.lanes = lanes as u64;
+                        cfg.spec = Some(SpecConfig { method, draft_k });
+                        crate::engine::qwen3::direct::loaded_spec_info_for_test(&cfg)
+                            .unwrap()
+                            .unwrap()
+                    }
+                    F::Qwen4Moe => {
+                        let draft = case.draft_model.clone().unwrap();
+                        let mut spec = SpecConfig {
+                            method: SpecMethod::DFlash2 { draft_model: draft.clone() },
+                            draft_k: vec![],
+                        };
+                        if lanes == 1 {
+                            let mut cfg = EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
+                            cfg.spec = Some(spec);
+                            crate::engine::direct_worker::qwen4_spec_info_for_test(
+                                &cfg,
+                                &state.models[0].spec,
+                                Some(draft),
+                            )
+                            .unwrap()
+                            .unwrap()
+                        } else {
+                            crate::engine::qwen4::direct::batch_worker::drafter_spec_info(&mut spec)
+                        }
+                    }
+                    F::MuseGlimmer => crate::engine::muse_glimmer::direct::assistant_spec_info_for_test().unwrap(),
+                    F::Gemma4 => {
+                        let (_, _, draft_k) =
+                            crate::server::admission::planned_drafter_of(&state.cfg, &state.models[0].id).unwrap();
+                        G4SpecCfg::new(G4Drafter::Assist(g4_assist()), &draft_k)
+                            .unwrap()
+                            .info()
+                    }
+                    F::Inkling2 => crate::engine::inkling2::direct::default_spec_info_for_test().unwrap(),
+                    F::NemoChonk => crate::engine::nemochonk::runtime::engine::build_spec_info(
+                        DrafterKind::BuiltInMtp { depth: DEFAULT_MTP_DEPTH },
+                        DEFAULT_MTP_DEPTH,
+                    )
+                    .unwrap(),
+                    F::Gemma4Assistant => unreachable!(),
                 };
                 let loaded_drafter = DrafterFacts::from_engine(&loaded_info, None);
                 let loaded_set = readout::method_set(Some(&loaded_drafter));

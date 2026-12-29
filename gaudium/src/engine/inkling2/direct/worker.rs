@@ -786,6 +786,16 @@ impl BatchLaneServer for Server {
     }
 }
 
+pub(super) fn drafter_spec_info(counts: Vec<u64>) -> Option<SpecInfo> {
+    (!counts.is_empty()).then_some(SpecInfo {
+        method: METHODS[1],
+        draft_k: counts,
+        samples: crate::engine::inkling2::DIRECT_DRAFTING.samples,
+        tree: None,
+        drafter_matrix: Some(SynDataType::Bf16),
+    })
+}
+
 /// Starts the worker `cfg` describes, after the parent planned the load: a configuration Direct
 /// does not serve is refused here, before the card. `nic`: the folder of its images, where that holds the
 /// readers of the step taps too.
@@ -809,7 +819,7 @@ pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>
     } else {
         (kept.slots, Some(kept.park.map_or((0, 0), |p| (p.slots, p.slot_rows()))))
     };
-    let drafter = (!counts.is_empty()).then_some(SpecInfo { method: METHODS[1], draft_k: counts, samples: crate::engine::inkling2::DIRECT_DRAFTING.samples, tree: None, drafter_matrix: Some(SynDataType::Bf16) });
+    let drafter = drafter_spec_info(counts);
     // (the images of the routed environment are the staged ones already)
     let features = Features { taps: ask, lanes_taps: true, drafter, vision: options.images.map(|i| i.spec), lanes_draft: true, lanes_media: true, ..Default::default() };
     direct_batch_worker::start_featured(PROFILE, &cfg, h6, features, grant, |_, _| Ok((model.spec, report, total)))
