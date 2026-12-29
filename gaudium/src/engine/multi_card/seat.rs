@@ -30,6 +30,17 @@ pub fn served(list: Option<&str>) -> Result<usize, String> {
     count(list, std::env::var(LAUNCH).ok().as_deref())
 }
 
+/// [`served`] for a model with the `--cards` list `own`, or none, before its load resolves the same.
+pub fn copies(own: Option<&str>) -> Result<usize, String> {
+    served(pci::named_cards(own).as_deref()).map_err(|e| match own {
+        Some(_) => e,
+        None => format!(
+            "{e}. The cards are those of {}, which every Direct model without a list of its own takes. To place one model alone, name its cards with --cards <id>=<pci> instead",
+            pci::CARDS_ENV
+        ),
+    })
+}
+
 /// `launch` for a card, its words split at blanks.
 fn words(launch: &str, pci: &str, module: Option<u8>) -> Result<Vec<String>, String> {
     if launch.contains("{module}") && module.is_none() {
@@ -168,7 +179,7 @@ pub fn on_each(cfg: &EngineConfig, mut host: Option<Box<dyn Owner>>, load: &(dyn
     let share = host.as_ref().map_or_else(Default::default, |h| h.share());
     #[cfg(test)]
     let test_probes = crate::engine::direct_hbm::snapshot_test_probes();
-    let engines: Vec<Result<Box<dyn GenEngine>, String>> = std::thread::scope(|scope| {
+    let engines: Vec<Result<Box<dyn GenEngine>, String>> = crate::threads::scope(|scope| {
         let each: Vec<_> = (0..cards.len())
             .map(|at| {
                 let own = EngineConfig {
@@ -187,8 +198,8 @@ pub fn on_each(cfg: &EngineConfig, mut host: Option<Box<dyn Owner>>, load: &(dyn
                 })
             })
             .collect();
-        each.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("its load panicked".into()))).collect()
-    });
+        each.into_iter().map(|t| crate::threads::wait(t).unwrap_or_else(|_| Err("its load panicked".into()))).collect()
+    })?;
     let engines = engines.into_iter().zip(&cards).map(|(e, card)| e.map_err(|e| format!("card {card}: {e}"))).collect::<Result<Vec<_>, _>>()?;
     let mut all = UsersOverCards::new(engines)?;
     if let Some(mut host) = host.take() {

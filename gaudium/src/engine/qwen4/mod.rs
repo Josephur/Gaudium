@@ -3654,7 +3654,7 @@ impl Qwen4Engine {
             } else {
                 None
             };
-            let (rope_c, rope_s) = q4p.build_rope_tables(lmax as usize);
+            let (rope_c, rope_s) = q4p.build_rope_tables(lmax as usize)?;
             let mut uploaded = 0u64;
             for (name, &want) in &plan.weights {
                 let addr = addrs.weights[name];

@@ -5,6 +5,7 @@ mod frame;
 pub(crate) mod gather;
 pub(crate) mod lanes;
 pub(crate) use frame::Reports;
+use crate::threads::{self, JoinHandle};
 use frame::{Sample, Step};
 use gather::{prepare_gather, reduce_cells, run_dags, FlightGuard};
 
@@ -22,10 +23,9 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
+        mpsc::{sync_channel, SyncSender, TrySendError},
         Arc,
     },
-    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -567,7 +567,7 @@ enum Message {
 }
 
 fn run(
-    rx: Receiver<Message>,
+    rx: threads::Receiver<Message>,
     generation: Arc<Generation>,
     model: Model,
     bound: u32,
@@ -685,8 +685,9 @@ impl Run {
     }
 }
 
+
 pub(crate) struct Observer {
-    tx: SyncSender<Message>,
+    tx: threads::SyncSender<Message>,
     worker: Option<JoinHandle<Result<(), String>>>,
     generation: Arc<Generation>,
     gather: Option<SingleGather>,
@@ -695,14 +696,14 @@ pub(crate) struct Observer {
 
 impl Observer {
     fn start(
-        worker: impl FnOnce(Receiver<Message>, Arc<Generation>) -> Result<(), String> + Send + 'static,
+        worker: impl FnOnce(threads::Receiver<Message>, Arc<Generation>) -> Result<(), String> + Send + 'static,
     ) -> Result<Self, String> {
-        let (tx, rx) = sync_channel(16);
+        let (tx, rx) = threads::sync_channel(16);
         let generation = Arc::new(Generation::default());
         let current = generation.clone();
-        let handle = thread::Builder::new()
-            .name("direct-observer".into())
-            .spawn(move || worker(rx, current))
+        let handle = threads::spawn_on(
+            std::thread::Builder::new().name("direct-observer".into()), move || worker(rx, current),
+        )
             .map_err(|e| e.to_string())?;
         Ok(Self {
             tx,
@@ -764,22 +765,21 @@ impl Observer {
 
     /// Wait only at a request boundary, before handing off the last records.
     pub(crate) fn finish(&mut self) -> Result<(), String> {
+        let worker = self.worker.as_ref().ok_or("observer worker stopped")?;
         if let Some(step) = self.run.tail.take() {
-            self.tx
-                .send(Message::Commit(step))
+            threads::send_to(worker, &self.tx, Message::Commit(step))
                 .map_err(|_| "observer worker stopped")?;
         }
         let (tx, rx) = sync_channel(1);
-        self.tx
-            .send(Message::Flush(tx))
+        threads::send_to(worker, &self.tx, Message::Flush(tx))
             .map_err(|_| "observer worker stopped")?;
-        rx.recv().map_err(|_| "observer worker did not flush")?
+        threads::recv(&rx).map_err(|_| "observer worker did not flush")?
     }
 
     pub(super) fn close(&mut self) -> Result<(), String> {
         if let Some(worker) = self.worker.take() {
-            let _ = self.tx.send(Message::Close);
-            worker.join().map_err(|_| "observer worker panicked")??;
+            let _ = threads::send_to(&worker, &self.tx, Message::Close);
+            threads::wait(worker).map_err(|_| "observer worker panicked")??;
         }
         Ok(())
     }

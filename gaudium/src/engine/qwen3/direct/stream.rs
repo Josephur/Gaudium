@@ -605,7 +605,7 @@ impl Weights<'_> {
         // every form of positions a request of this load can take.
         let (rope, ctx) = self.rope;
         packer.rope_gain = rope.gain(ctx);
-        let ropes = crate::engine::packer::rope_tables(rope.rope(crate::engine::rope::Positions::Native), l.program() as usize);
+        let ropes = crate::engine::packer::rope_tables(rope.rope(crate::engine::rope::Positions::Native), l.program() as usize)?;
         link.pool(|pool| {
             let mut up = Uploader {
                 pool,

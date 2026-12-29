@@ -3,11 +3,97 @@
 mod open;
 mod run;
 mod prefix;
-use crate::engine::direct_close::{both, unless_tainted};
+use crate::engine::direct_close::unless_tainted;
 use crate::engine::multi_card::worker::{PrefixPart, PrefixData};
 
 use super::*;
 use crate::engine::multi_card::worker::WorkerCmd;
+
+/// The parts of the caller's HBM arena that belong to this rank.
+fn stage_hbm_report(
+    arena: &StageArenaPlan, vision: u64, transport: u64, readers: u64,
+) -> Result<crate::engine::mem_report::MemReport, String> {
+    use crate::engine::mem_report::MemReport;
+    use crate::verified::HbmCat;
+
+    let mut report = MemReport::new();
+    let summary = arena.lane_state.summary;
+    let kv = u64::from(summary.lanes)
+        * (summary.trunk_kv_bytes_per_lane + summary.trunk_indexer_bytes_per_lane + summary.mtp_bytes_per_lane);
+    let state = arena.state_bytes.checked_sub(kv).ok_or("stage cache exceeds its lane state")?;
+    let kept_scores = arena.kept_scores.map_or(0, |span| span.bytes);
+    let (step_scratch, step_rx, step_tx) = arena.step_mem.as_ref().map_or((0, 0, 0), |m| {
+        (m.scratch.bytes, m.border_rx.bytes, m.border_tx.bytes)
+    });
+
+    report.add(HbmCat::CatWeights, "target-weights", "embeddings, trunk, head and drafter", arena.weight_bytes);
+    report.add(HbmCat::CatKv, "kv-target", "attention, indexer and drafter caches", kv);
+    report.add(HbmCat::CatCheckpoints, "gdp-state", "recurrent and causal convolution state", state);
+    report.add(HbmCat::CatScratch, "prefill-scratch", "prompt tile workspace", arena.scratch_bytes);
+    report.add(HbmCat::CatScratch, "decode-scratch", "writing step workspace", step_scratch);
+    report.add(HbmCat::CatScratch, "kept-scores", "retained writing scores", kept_scores);
+    report.add(HbmCat::CatOther, "transport", "arena borders", arena.border_bytes + step_rx + step_tx);
+    // The earlier arena sections already include their alignment from the layout cursor.
+    let line_padding: u64 = [kept_scores, step_scratch, step_rx, step_tx]
+        .into_iter().map(|bytes| bytes.next_multiple_of(CACHE_LINE) - bytes).sum();
+    // TODO(rusty-bends-overhaul): no unnamed HBM span counts as arena alignment or SDK headroom.
+    if report.total_bytes() + line_padding != arena.layout_hbm_bytes {
+        return Err("stage HBM report does not enumerate the arena layout".into());
+    }
+    let page_padding = arena.total_hbm_bytes - arena.layout_hbm_bytes;
+    report.add(HbmCat::CatOther, "session", "arena alignment", line_padding + page_padding);
+    report.add(HbmCat::CatOther, "transport", "separate border banks", transport);
+    report.add(HbmCat::CatOther, "vision", "tower and workspace", vision);
+    report.add(HbmCat::CatOther, "direct-insight", "reader workspace", readers);
+    Ok(report)
+}
+
+#[test]
+fn every_nano_and_flash_rank_accounts_for_its_aligned_arena() {
+    use crate::engine::nemochonk::{
+        cards::{pci::parse_pci_list, placement::{plan_placement, CardBudget, PlacementRequest, SpecPlacementOpts}},
+        spec::tests::{flash_spec_for_tests, nano_spec_for_tests},
+    };
+
+    let nano = nano_spec_for_tests();
+    let flash = flash_spec_for_tests();
+    let one = "01:00.0";
+    let two = "01:00.0,02:00.0";
+    let four = "01:00.0,02:00.0,03:00.0,04:00.0";
+    for (spec, list) in [(&nano, one), (&nano, two), (&flash, four)] {
+        let cards: Vec<_> = parse_pci_list(list).unwrap().into_iter().map(CardBudget::test_hl225).collect();
+        for lanes in [1, 2] {
+            let state = spec.default_state_opts(8192, lanes);
+            for target_head in [DensePrecision::Bf16, DensePrecision::Fp8] {
+                let formats = StageFormats { target_head, ..StageFormats::BF16 };
+                let req = PlacementRequest::from_spec_with_formats(
+                    spec,
+                    SpecPlacementOpts {
+                        state, max_step_rows: 8, tile_rows: 1024, prefix_slots: 0,
+                        include_vision: false, include_mtp: true,
+                        kernel_code_bytes_per_card: 16 << 20, border_buffers: 2,
+                    },
+                    cards.clone(),
+                    &formats,
+                ).unwrap();
+                let plan = plan_placement(&req).unwrap();
+                for stage in &plan.stages {
+                    let mut arena = StageArenaPlan::plan_with_formats(
+                        spec, &plan, stage, state, 1024, 2, 8, &formats,
+                    ).unwrap();
+                    let report = stage_hbm_report(&arena, 0, 0, 0).unwrap();
+                    assert_eq!(report.total_bytes(), arena.total_hbm_bytes, "{list} rank {}", stage.rank);
+                    if target_head == DensePrecision::Fp8 && stage.has_final_head {
+                        assert!(arena.kept_scores.is_some());
+                        assert!(report.detail_json().contains("kept-scores"));
+                    }
+                    arena.layout_hbm_bytes += CACHE_LINE;
+                    assert!(stage_hbm_report(&arena, 0, 0, 0).is_err(), "an unnamed span was counted as padding");
+                }
+            }
+        }
+    }
+}
 
 impl CardStageBackend for DirectStageBackend {
     #[cfg(feature = "rapid-stage")]
@@ -332,11 +418,11 @@ impl CardStageBackend for DirectStageBackend {
         Ok((res.argmax_tokens.last().copied(), logits))
     }
 
-    fn prepare_ahead(&mut self, cmd: &WorkerCmd) {
-        if self.prepares_ahead {
-            // The run of `cmd` prepares again whatever failed here, and reports it.
-            let _ = self.prepare_waiting(cmd);
+    fn prepare_ahead(&mut self, cmd: &WorkerCmd) -> Result<(), String> {
+        if !self.prepares_ahead {
+            return Ok(());
         }
+        ahead::told(self.prepare_waiting(cmd))
     }
 
     fn mtp_draft_batch(&mut self, requests: &[super::super::worker::DraftRequest]) -> Result<Vec<Vec<i32>>, String> {
@@ -666,15 +752,19 @@ impl CardStageBackend for DirectStageBackend {
         if let Some(tw) = self.tap_writer.as_mut() {
             let _ = tw.flush();
         }
-        let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
+        let mut guard = match self.shared.lock() {
+            Ok(guard) => guard,
+            Err(_) => return both(closed, Err("SharedCardSession poisoned")).map_err(|e| e.to_string()),
+        };
         if let Some(mut live) = guard.take() {
+            let gone = Released::default();
             if let Some(vision) = self.vision.take() {
-                closed = vision_released(self.arena.rank, closed, vision.release(&mut live.session), write_stage_stderr_line);
+                gone.note(vision.release(&mut live.session).map_err(Into::into));
             }
             // Count actual owner releases so shared prompt DAGs are charged just once.
             let before = live.session.free_command_pages();
             self.prefill_cache
-                .release_all(|prog| prog.release(&mut live.session));
+                .release_all(|prog| gone.note(prog.release(&mut live.session)));
             if self.profile_enabled {
                 let packed = self.decode_packed_cache.stats();
                 let pages = |dags: &[PreparedDag]| dags.iter().map(PreparedDag::command_pages).sum::<usize>();
@@ -689,16 +779,13 @@ impl CardStageBackend for DirectStageBackend {
                 ));
             }
             self.decode_packed_cache
-                .release_all(|prog| prog.release(&mut live.session));
+                .release_all(|prog| gone.note(prog.release(&mut live.session)));
             self.decode_cache
-                .release_all(|prog| prog.release(&mut live.session));
-            self.wide_moe_cache.release_all(|dags| {
-                for d in dags {
-                    let _ = live.session.release(d);
-                }
-            });
+                .release_all(|prog| gone.note(prog.release(&mut live.session)));
+            self.wide_moe_cache.release_all(|dags| gone.note(release(&mut live.session, dags)));
             self.mtp_cache
-                .release_all(|prog| prog.release(&mut live.session));
+                .release_all(|prog| gone.note(prog.release(&mut live.session)));
+            closed = programs_released(self.arena.rank, closed, gone.ended(), write_stage_stderr_line);
             live.sram_guard.mark_all_drained();
             let ended = live.session.close();
             closed = both(closed, ended.map_err(|e| format!("stage {} DagSession close: {e}", self.arena.rank)));
@@ -707,12 +794,12 @@ impl CardStageBackend for DirectStageBackend {
     }
 }
 
-/// `closed`, behind the release of the vision tower of stage `rank`. A session that takes no more work refuses it
-/// and may still close well, so that alone is told and does not make the stage unclean.
-fn vision_released(
-    rank: usize, closed: Result<(), Box<dyn std::error::Error>>, released: Result<(), String>, tell: impl FnOnce(&str),
+/// `closed`, behind the release of the vision tower and the cached programs of stage `rank`. A session that takes no
+/// more work refuses them and may still close well, so that alone is told and does not make the stage unclean.
+fn programs_released(
+    rank: usize, closed: Result<(), Box<dyn std::error::Error>>, released: Result<(), Box<dyn std::error::Error>>, tell: impl FnOnce(&str),
 ) -> Result<(), Box<dyn std::error::Error>> {
-    both(closed, unless_tainted(released, |e| tell(&format!("[nemochonk] stage {rank} did not release its vision tower: {e}\n"))))
+    both(closed, unless_tainted(released, |e| tell(&format!("[nemochonk] stage {rank} did not release its programs: {e}\n"))))
 }
 
 #[cfg(test)]
@@ -738,7 +825,10 @@ mod close_tests {
         ] {
             let of = |e: Option<&str>| e.map_or(Ok(()), |e| Err(e.to_owned()));
             let mut told = String::new();
-            let closed = vision_released(1, of(readers).map_err(Into::into), of(vision), |e| told = e.to_owned());
+            // The tower and three cached programs are refused for one cause, which is told once.
+            let gone = Released::default();
+            (0..4).for_each(|_| gone.note(of(vision).map_err(Into::into)));
+            let closed = programs_released(1, of(readers).map_err(Into::into), gone.ended(), |e| told = e.to_owned());
             let closed = both(closed, of(session));
             assert_eq!(closed.err().map(|e| e.to_string()), ends);
             assert_eq!((!told.is_empty(), told.contains(TAINTED)), (tells, tells), "{told}");

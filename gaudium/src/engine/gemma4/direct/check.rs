@@ -69,8 +69,7 @@ fn matmul(x: &[Vec<f32>], w: &[u8], n: usize, k: usize) -> Reply<Vec<Vec<f32>>> 
     }
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(32);
     let per = n.div_ceil(threads);
-    let mut cols: Vec<Vec<Vec<f32>>> = Vec::new();
-    std::thread::scope(|s| {
+    let cols: Vec<Vec<Vec<f32>>> = crate::threads::scope_result(|s| {
         let hs: Vec<_> = (0..threads)
             .map(|t| {
                 let (j0, j1) = (t * per, ((t + 1) * per).min(n));
@@ -89,8 +88,15 @@ fn matmul(x: &[Vec<f32>], w: &[u8], n: usize, k: usize) -> Reply<Vec<Vec<f32>>> 
                 })
             })
             .collect();
-        cols = hs.into_iter().map(|h| h.join().unwrap_or_default()).collect();
-    });
+        hs.into_iter().map(|h| {
+            let cols = crate::threads::wait(h);
+            #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+            let cols = cols.unwrap_or_default();
+            #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+            let cols = cols?;
+            Ok::<_, String>(cols)
+        }).collect()
+    })?;
     Ok((0..x.len()).map(|t| cols.iter().flat_map(|c| c[t].iter().copied()).collect()).collect())
 }
 

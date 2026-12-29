@@ -13,7 +13,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use gaudium_base::threads::{self, JoinHandle};
 
 use super::cores::CoreLink;
 use super::layout as fw;
@@ -70,9 +70,9 @@ impl Watchdog {
     pub fn start(setup: WatchdogSetup, core: Arc<Mutex<CoreLink>>, launched: Arc<AtomicU64>) -> Result<Self, String> {
         super::cores::configure_at_start(&core, "the circuit breaker's NaN scan", |c| setup.configure(c))?;
         let (tx, rx) = channel();
-        let thread = std::thread::Builder::new()
-            .name("gdm-watchdog".into())
-            .spawn(move || run(setup, core, rx, launched))
+        let builder = std::thread::Builder::new()
+            .name("gdm-watchdog".into());
+        let thread = threads::spawn_on(builder, move || run(setup, core, rx, launched))
             .map_err(|e| format!("start the watchdog thread: {e}"))?;
         Ok(Self { tx, thread: Some(thread) })
     }
@@ -96,7 +96,7 @@ impl Drop for Watchdog {
     fn drop(&mut self) {
         let _ = self.tx.send(Job::Quit);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            let _ = threads::wait(t);
         }
     }
 }
@@ -105,7 +105,7 @@ fn run(setup: WatchdogSetup, core: Arc<Mutex<CoreLink>>, rx: Receiver<Job>, laun
     let mut counts: std::collections::BTreeMap<usize, Counts> = std::collections::BTreeMap::new();
     // whether the core takes work, as its link said when this thread last held it
     let mut dead = false;
-    while let Ok(job) = rx.recv() {
+    while let Ok(job) = threads::recv(&rx) {
         let s = match job {
             Job::Begin(lane) => {
                 counts.insert(lane, Counts::default());

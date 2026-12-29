@@ -1175,7 +1175,7 @@ mod cases {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn a_qwen4_start_is_admitted_by_its_direct_plan_without_a_recipe_cache() {
-        use crate::engine::direct_hbm::{SCAL_POOLS, TEST_CARD_BYTES};
+        use crate::engine::direct_hbm::{SCAL_OVERHEAD, TEST_CARD_BYTES};
         use direct::{Comparison, DirectAliases, DirectDefaults, Route, Selection};
         let dir = std::env::temp_dir().join(format!("gaudium-q4-start-{}", std::process::id()));
         let request = crate::engine::qwen4::direct::fp8_request(&dir);
@@ -1200,19 +1200,19 @@ mod cases {
         // to the byte the plan of the Direct owner, and what a load leaves to SCAL
         let routes = Comparison::Aliases(routes);
         let of = |card| launch_checks(&started, Some(card), Some(&routes));
-        for card in [TEST_CARD_BYTES, large + SCAL_POOLS] {
+        for card in [TEST_CARD_BYTES, large + SCAL_OVERHEAD] {
             assert!(of(card).unwrap().is_empty());
         }
-        let refused = of(small + SCAL_POOLS).unwrap();
+        let refused = of(small + SCAL_OVERHEAD).unwrap();
         assert_eq!(refused.keys().collect::<Vec<_>>(), ["large"]);
         assert!(refused["large"].starts_with("large needs"), "{refused:?}");
-        let e = of(small + SCAL_POOLS - 1).unwrap_err();
+        let e = of(small + SCAL_OVERHEAD - 1).unwrap_err();
         assert!(e.contains("fits needs") && e.lines().count() == 2, "{e}");
 
         // the model screen asks the same owner
         let selection = Selection::from_owners(&owners(), DirectDefaults::default(), None, None);
         let scope = direct::scope_selection(&selection);
-        let screen = |id| context::check_with(&cfg, id, Ok(Some(small + SCAL_POOLS)));
+        let screen = |id| context::check_with(&cfg, id, Ok(Some(small + SCAL_OVERHEAD)));
         assert_eq!(screen("fits"), Ok(None));
         assert_eq!(screen("large").unwrap_err(), refused["large"]);
         drop(scope);
@@ -1226,7 +1226,7 @@ mod cases {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn images_by_default_give_way_and_images_asked_for_are_refused_with_the_numbers() {
-        use crate::engine::direct_hbm::SCAL_POOLS;
+        use crate::engine::direct_hbm::SCAL_OVERHEAD;
         use crate::verified::VisDevice::VisCard;
         use direct::{DirectAliases, Route};
         let dir = std::env::temp_dir().join(format!("gaudium-left-out-{}", std::process::id()));
@@ -1266,7 +1266,7 @@ mod cases {
         assert_eq!((told, own(&all), seen(&all)), (Ok(()), (None, Some(VisCard), Some(4), Some(4 * 4096), None), true));
         let (off, least, told) = start(small(Some(0)), None);
         assert!(told.is_ok() && own(&off).4.is_none() && least < most);
-        let [room, text, neither] = [most, least, least - 1].map(|bytes| Some(bytes + SCAL_POOLS));
+        let [room, text, neither] = [most, least, least - 1].map(|bytes| Some(bytes + SCAL_OVERHEAD));
         assert!(own(&start(small(None), room).0).4.is_none());
         checks.set(0);
         let (left, bytes, told) = start(small(None), text);

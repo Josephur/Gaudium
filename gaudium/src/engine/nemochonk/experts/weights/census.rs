@@ -179,7 +179,7 @@ fn generate(
     let workers = threads.min(4).min(plans.len()).max(1);
     let mut out = Vec::from(*VERSION);
     out.extend(key);
-    std::thread::scope(|s| -> Result<(), String> {
+    crate::threads::scope_result(|s| -> Result<(), String> {
         let mut jobs = Vec::new();
         for chunk in plans.chunks(plans.len().div_ceil(workers).max(1)) {
             let store = &store;
@@ -201,7 +201,7 @@ fn generate(
             }));
         }
         for job in jobs {
-            out.extend(job.join().map_err(|_| "V2 scan thread panicked")??);
+            out.extend(crate::threads::wait(job).map_err(|_| "V2 scan thread panicked")??);
         }
         Ok(())
     })?;
@@ -532,7 +532,7 @@ mod tests {
             {
                 use crate::engine::nemochonk::cards::stage_loader::{compact, speed};
                 let work = speed::Work::new(&spec, &formats, true).unwrap();
-                let run = |r, policy| compact::place_compact(&spec, r, state, &formats, policy, None);
+                let run = |r, policy| compact::place_compact(&spec, r, state, &formats, policy, None, 0);
                 let capacity = run(&req, compact::Mode::Capacity).unwrap();
                 let speed = run(&req, compact::Mode::Speed).unwrap();
                 let peak =

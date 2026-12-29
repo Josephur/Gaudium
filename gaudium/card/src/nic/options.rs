@@ -12,7 +12,7 @@
 //! | `--steer <patch file>` | a NIC core reads how far every generated token's hidden rows point along the file's directions and runs its dose rule, for every model the file fits |
 //! | `--steer <model id>=<patch file>` | the patch of one model (repeatable; before or beside the file for every model) |
 //! | `--tap-capture <dir>` | write the tapped step tensors of every decode step to `<dir>/taps.bin` (a tool for choosing layers and training probes; needs no firmware) |
-//! | `--tap-capture-tensors <a,b,..>` | the step tensors to capture (`L<l>_out`: a layer's output rows; `L<l>_qb`: an attention layer's query block; `A<a>_out` / `A<a>_qb`: the same of application `a` of a looped trunk) |
+//! | `--tap-capture-tensors <a,b,..>` | the step tensors to capture (`L<l>_out`: a layer's output rows; `L<l>_qb`: an attention layer's query block; `A<a>_out` / `A<a>_qb`: the same of application `a` of a looped trunk). `steer_prompt` and `prompt_logits` name rows of the prompt instead ([`PromptCapture`]) |
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +35,10 @@ pub fn probes_auto(path: &std::path::Path) -> bool {
 }
 pub const CAPTURE_FLAG: &str = "--tap-capture";
 pub const CAPTURE_TENSORS_FLAG: &str = "--tap-capture-tensors";
+/// The tensors of `--tap-capture-tensors` that belong to a prompt and not to a decode step: the hidden
+/// row steering mode auto reads of it, and the logits row of the reply's first token.
+pub const STEER_PROMPT: &str = "steer_prompt";
+pub const PROMPT_LOGITS: &str = "prompt_logits";
 pub const RECORDER_FLAG: &str = "--flight-recorder-nic";
 pub const STEER_FLAG: &str = "--steer";
 
@@ -46,6 +50,17 @@ pub fn capture_file_name(load: u64) -> String {
         0 => "taps.bin".to_string(),
         n => format!("taps-{}.bin", n + 1),
     }
+}
+
+/// The rows of each prompt a server writes into the directory of `--tap-capture`. The host has them
+/// anyway, so no engine taps a step for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptCapture {
+    pub dir: PathBuf,
+    /// [`STEER_PROMPT`]
+    pub steer: bool,
+    /// [`PROMPT_LOGITS`]
+    pub logits: bool,
 }
 
 /// What the options asked for.
@@ -66,6 +81,8 @@ pub struct Options {
     pub steer_by_model: Vec<(String, PathBuf)>,
     pub capture_dir: Option<PathBuf>,
     pub capture_tensors: Vec<String>,
+    /// The prompt rows of the capture. `capture_dir` is unset where no step tensor is asked for.
+    pub prompt_capture: Option<PromptCapture>,
     /// The circuit breaker's scan on a NIC core (`--circuit-breaker-nic`; set by `main` from the
     /// breaker's options).
     pub watchdog: bool,
@@ -217,9 +234,17 @@ pub struct FrontOptions {
     o: Options,
     layer_given: bool,
     tensors_given: bool,
+    steer_prompt: bool,
+    prompt_logits: bool,
 }
 
 impl FrontOptions {
+    /// Whether the capture taken so far is of prompt rows alone, which asks nothing of an engine.
+    // TODO(rusty-bends-overhaul): false as soon as one step tensor is named.
+    pub fn captures_prompts_only(&self) -> bool {
+        (self.steer_prompt || self.prompt_logits) && self.o.capture_tensors.is_empty()
+    }
+
     /// Takes one option (and its value) from `args[1..]`, and returns whether it took one.
     /// Later arguments are never looked at.
     pub fn take_one(&mut self, args: &mut Vec<String>) -> Result<bool, String> {
@@ -314,8 +339,16 @@ impl FrontOptions {
             CAPTURE_FLAG => self.o.capture_dir = Some(PathBuf::from(value)),
             _ => {
                 for t in value.split(',') {
+                    match t {
+                        STEER_PROMPT => self.steer_prompt = true,
+                        PROMPT_LOGITS => self.prompt_logits = true,
+                        _ => {}
+                    }
+                    if matches!(t, STEER_PROMPT | PROMPT_LOGITS) {
+                        continue;
+                    }
                     if parse_tensor(t).is_none() {
-                        return Err(format!("{CAPTURE_TENSORS_FLAG}: '{t}' is not L<layer>_out, L<layer>_R_out, L<layer>_qb, A<application>_out or A<application>_qb"));
+                        return Err(format!("{CAPTURE_TENSORS_FLAG}: '{t}' is not L<layer>_out, L<layer>_R_out, L<layer>_qb, A<application>_out, A<application>_qb, {STEER_PROMPT} or {PROMPT_LOGITS}"));
                     }
                     if !self.o.capture_tensors.iter().any(|x| x == t) {
                         self.o.capture_tensors.push(t.to_string());
@@ -329,12 +362,22 @@ impl FrontOptions {
     }
 
     /// The options, or why they do not go together.
-    pub fn finish(self) -> Result<Options, String> {
+    // TODO(rusty-bends-overhaul): a capture directory is left to the step taps exactly when a step
+    // tensor is named, and to the prompt rows exactly when one of theirs is.
+    pub fn finish(mut self) -> Result<Options, String> {
         if self.layer_given && !self.o.radar {
             return Err(format!("{RADAR_LAYER_FLAG} needs {RADAR_FLAG}"));
         }
         if self.tensors_given != self.o.capture_dir.is_some() {
             return Err(format!("{CAPTURE_FLAG} <dir> and {CAPTURE_TENSORS_FLAG} <list> go together"));
+        }
+        if self.steer_prompt && !self.o.asks_steer() {
+            return Err(format!("{CAPTURE_TENSORS_FLAG} {STEER_PROMPT} needs {STEER_FLAG}"));
+        }
+        if self.steer_prompt || self.prompt_logits {
+            let only = self.captures_prompts_only();
+            let dir = if only { self.o.capture_dir.take() } else { self.o.capture_dir.clone() };
+            self.o.prompt_capture = dir.map(|dir| PromptCapture { dir, steer: self.steer_prompt, logits: self.prompt_logits });
         }
         Ok(self.o)
     }
@@ -690,6 +733,25 @@ mod tests {
         assert!(take_all(v(&["gaudium", RADAR_LAYER_FLAG, "3"])).is_err());
         assert!(take_all(v(&["gaudium", RADAR_FLAG, RADAR_LAYER_FLAG, "x"])).is_err());
         assert!(take_all(v(&["gaudium", RADAR_LAYER_FLAG])).is_err());
+    }
+
+    #[test]
+    fn a_capture_of_prompt_rows_asks_no_engine_for_step_taps() {
+        let both = format!("{STEER_PROMPT},{PROMPT_LOGITS}");
+        let (o, rest) = take_all(v(&["gaudium", STEER_FLAG, "/p", CAPTURE_FLAG, "/x", CAPTURE_TENSORS_FLAG, &both, "--serve"])).unwrap();
+        assert_eq!(o.prompt_capture, Some(PromptCapture { dir: "/x".into(), steer: true, logits: true }));
+        assert_eq!((o.capture_dir, o.capture_tensors, rest.len()), (None, vec![], 2));
+        let (o, _) = take_all(v(&["gaudium", CAPTURE_TENSORS_FLAG, PROMPT_LOGITS, CAPTURE_FLAG, "/x"])).unwrap();
+        assert!(!o.any() && o.prompt_capture.is_some_and(|c| c.logits && !c.steer));
+        // beside a step tensor both parts have the directory
+        let (o, _) = take_all(v(&["gaudium", CAPTURE_FLAG, "/x", CAPTURE_TENSORS_FLAG, "prompt_logits,L4_out"])).unwrap();
+        assert_eq!((o.capture_dir, o.capture_tensors), (Some("/x".into()), v(&["L4_out"])));
+        assert!(o.prompt_capture.is_some());
+        let (o, _) = take_all(v(&["gaudium", CAPTURE_FLAG, "/x", CAPTURE_TENSORS_FLAG, "L4_out"])).unwrap();
+        assert_eq!(o.prompt_capture, None);
+        // the row of a steering reading needs a patch, and either name a directory
+        assert!(take_all(v(&["gaudium", CAPTURE_FLAG, "/x", CAPTURE_TENSORS_FLAG, STEER_PROMPT])).unwrap_err().contains(STEER_FLAG));
+        assert!(take_all(v(&["gaudium", CAPTURE_TENSORS_FLAG, PROMPT_LOGITS])).is_err());
     }
 
     #[test]

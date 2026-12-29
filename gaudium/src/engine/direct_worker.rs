@@ -186,7 +186,7 @@ fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str
 
 // TODO(rusty-bends-overhaul): Verify all immutable profile inputs and
 // the same H6 object that the child will inherit, before a card open.
-fn coefficients(path: &Path) -> Result<File, String> {
+pub(super) fn coefficients(path: &Path) -> Result<File, String> {
     use g2cf_exec::tpc::{Coefficients, H6_BYTES, H6_VERSION};
     let file = File::open(path).map_err(|e| format!("open Direct H6: {e}"))?;
     if !file
@@ -239,8 +239,29 @@ fn lanes_verdict(passed: bool, said: &str) -> Result<(), String> {
     if passed {
         return Ok(());
     }
-    let why = said.lines().rev().find_map(|l| l.strip_prefix("NIC PROFILE FAIL: "));
-    Err(why.unwrap_or("several Qwen4 lanes need --q4-direct-nic <profile directory>: the check of the inherited firmware failed").into())
+    Err(profile_refusal(said).unwrap_or("several Qwen4 lanes need --q4-direct-nic <profile directory>: the check of the inherited firmware failed").into())
+}
+
+/// Why a `--q4-nic-profile` command that `said` this failed, if it tells.
+fn profile_refusal(said: &str) -> Option<&str> {
+    said.lines().rev().find_map(|l| l.strip_prefix("NIC PROFILE FAIL: "))
+}
+
+/// Checks, in a process of its own and without a card, that the images one lane of `spec` is started on
+/// (`direct_owner::one_lane_environment` with `nic`) are those its load opens.
+pub(crate) fn preflight_one_lane(spec: &ModelSpec, nic: Option<&Path>) -> Result<(), String> {
+    let mut run = crate::child_program::command()?;
+    let _copy = crate::engine::direct_owner::one_lane_environment(&mut run, spec, nic)?;
+    let ran = run
+        .args(["--q4-nic-profile", "preflight-own", if spec.is_moe() { "reports" } else { "stock" }])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if ran.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&ran.stderr);
+    Err(profile_refusal(&said).map_or_else(|| format!("their check failed ({})", ran.status), str::to_owned))
 }
 
 #[test]

@@ -586,6 +586,40 @@ fn q4_direct_checks_the_score_parent_before_the_model_loader() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
+fn q4_direct_refuses_unwritable_score_rows_folder_before_loading() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = q4_cli_checkpoint("score-ro-parent");
+    let forced = dir.join("forced.txt");
+    std::fs::write(&forced, "7\n").unwrap();
+    let ro = dir.join("readonly");
+    std::fs::create_dir(&ro).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let scores = ro.join("rows.bin");
+
+    // Root bypasses 0555 DAC bits, so only assert when unprivileged.
+    let probe = ro.join(".probe");
+    let unwritable = std::fs::File::create_new(&probe).is_err();
+    let _ = std::fs::remove_file(&probe);
+    if unwritable {
+        let args = [
+            "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
+            "--h6", "unused-h6", "--prompt-ids", "17,19", "--precision", "bf16",
+            "--force-tokens-file", forced.to_str().unwrap(), "--score-rows", scores.to_str().unwrap(),
+        ].map(str::to_owned);
+        for task in GENERATE_FORMS {
+            let error = generate_with(task, &args, |_, _| {
+                panic!("model loader reached with unwritable --score-rows folder");
+            }).unwrap_err();
+            assert!(error.contains("--score-rows"), "{error}");
+            assert!(!scores.exists());
+        }
+    }
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
 fn q4_direct_rejects_unscorable_settings_and_invalid_ids_before_loading() {
     let dir = q4_cli_checkpoint("score-admission");
     let forced = dir.join("forced.txt");
@@ -1288,26 +1322,26 @@ fn entry(lp: f64) -> TokenLogprob {
 fn a_teacher_forced_run_always_scores_from_the_requests_own_tap() {
     // no tap asked for: the run gets one, and the engine's entries reach the NLL
     let mut p = Qwen3GenParams::default();
-    assert!(tapped_params(&p, None, 3).2.is_none(), "an unforced run gets no NLL tap");
+    assert!(tapped_params(&p, None, 3, false).2.is_none(), "an unforced run gets no NLL tap");
     p.force_tokens = Some(vec![1, 2]);
-    let (q, _, nll) = tapped_params(&p, None, 3);
+    let (q, _, nll) = tapped_params(&p, None, 3, false);
     assert_eq!(q.logprobs.as_ref().unwrap().top, 3);
     q.logprobs.as_ref().unwrap().push(entry(-0.5));
     assert_eq!(nll.unwrap().pop().map(|e| e.logprob), Some(-0.5));
     // a tap another feature asked for (a capture) is the one scored, not replaced
     let other = LogprobTap::new(1);
     p.logprobs = Some(other.clone());
-    let (q, _, nll) = tapped_params(&p, None, 3);
+    let (q, _, nll) = tapped_params(&p, None, 3, false);
     assert_eq!(q.logprobs.as_ref().unwrap().top, 1);
     other.push(entry(-2.0));
     assert_eq!(nll.unwrap().pop().map(|e| e.logprob), Some(-2.0));
     // a sampled or penalised row's readout is not the model's own distribution: no NLL
     let mut s = p.clone();
     s.temperature = 0.7;
-    assert!(tapped_params(&s, None, 3).2.is_none(), "a sampled run is not scored");
+    assert!(tapped_params(&s, None, 3, false).2.is_none(), "a sampled run is not scored");
     let mut r = p.clone();
     r.penalties.repetition = 1.1;
-    assert!(tapped_params(&r, None, 3).2.is_none(), "a penalised run is not scored");
+    assert!(tapped_params(&r, None, 3, false).2.is_none(), "a penalised run is not scored");
 }
 
 #[test]
@@ -2133,5 +2167,29 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
         );
+    }
+}
+
+#[test]
+fn direct_decode_capture_is_a_front_option_without_nic_requirements() {
+    use gaudium::engine::option_support::DirectEngine;
+
+    let mut args = ["gaudium", "--tap-capture", "out", "--tap-capture-tensors", "L30_out", "--generate"]
+        .into_iter().map(str::to_owned).collect();
+    let (front, _) = super::options::parse_front(&mut args).unwrap();
+    assert_eq!(args, ["gaudium", "--generate"]);
+    assert!(front.captures() && front.captures_decode() && front.standalone() && front.routed());
+    assert!(!front.taps() && !front.load_only());
+    for engine in [DirectEngine::Qwen3, DirectEngine::Gemma4, DirectEngine::NemoChonk] {
+        super::direct::check_controls(engine, &front, false, false);
+    }
+
+    for (tensors, captures_decode) in [("prompt_logits", false), ("prompt_logits,L30_out", true)] {
+        let mut args = ["gaudium", "--tap-capture", "out", "--tap-capture-tensors", tensors, "--serve"]
+            .into_iter().map(str::to_owned).collect();
+        let (front, _) = super::options::parse_front(&mut args).unwrap();
+        assert_eq!(args, ["gaudium", "--serve"]);
+        assert!(front.captures() && front.routed() && !front.taps());
+        assert_eq!(front.captures_decode(), captures_decode);
     }
 }

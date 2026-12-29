@@ -315,12 +315,15 @@ impl<'d> H2dStreamer<'d> {
             let t0 = Instant::now();
             let threads = self.threads;
             let dst = &mut self.ring[self.cur].as_mut_slice()[fill..fill + n];
-            if read_file_parallel(file, file_off + at as u64, dst, threads) {
+            if read_file_parallel(file, file_off + at as u64, dst, threads)
+                .map_err(|e| SynapseError::InvalidArg(e.to_string()))?
+            {
                 self.stats.direct_s += t0.elapsed().as_secs_f64();
                 self.stats.direct_bytes += n as u64;
             } else {
                 // the read failed: this piece comes from the mapping, and so does the rest
-                copy_parallel(&src[at..at + n], dst, threads);
+                copy_parallel(&src[at..at + n], dst, threads)
+                    .map_err(|e| SynapseError::InvalidArg(e.to_string()))?;
                 self.stats.copy_s += t0.elapsed().as_secs_f64();
                 self.direct = false;
             }
@@ -363,7 +366,8 @@ impl<'d> H2dStreamer<'d> {
             let t0 = Instant::now();
             let fill = self.fill;
             let dst = &mut self.ring[self.cur].as_mut_slice()[fill..fill + n];
-            copy_parallel(&src[off..off + n], dst, self.threads);
+            copy_parallel(&src[off..off + n], dst, self.threads)
+                .map_err(|e| SynapseError::InvalidArg(e.to_string()))?;
             self.stats.copy_s += t0.elapsed().as_secs_f64();
             if let Some(tap) = self.tap.as_mut() {
                 tap.feed(src[off..].as_ptr(), dst);

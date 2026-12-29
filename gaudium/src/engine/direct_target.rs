@@ -203,6 +203,116 @@ mod tests {
     use DirectEngine as E;
     use ModelFamily::*;
 
+    /// Card opens cannot run in a host suite. Check the publication at each real Direct
+    /// owner boundary, with one row for every family the server can route to.
+    #[test]
+    fn every_direct_family_publishes_hbm_before_it_can_serve() {
+        type Publication = (&'static str, &'static str, &'static str, &'static str);
+        let owners: [(E, &[Publication]); FAMILIES.len()] = [
+            (E::Qwen3, &[
+                (
+                    include_str!("qwen3/direct/runtime.rs"),
+                    "let mut s = match",
+                    "super::engine::publish(&report, &live)",
+                    "s.install_h6",
+                ),
+                (
+                    include_str!("qwen3/direct/engine.rs"),
+                    "pub(super) fn publish",
+                    "report.publish_live(live)",
+                    "pub fn load(",
+                ),
+                (
+                    include_str!("direct_worker/dspine.rs"),
+                    "let worker = spawn(cfg, model",
+                    "expected.publish_live(&worker.live)",
+                    "Ok(Box::new(worker))",
+                ),
+            ]),
+            (E::Qwen4, &[
+                (
+                    include_str!("qwen4/direct/decode.rs"),
+                    r#"live.set_phase("loading", "preparing Direct-SCAL programs")"#,
+                    "mem_report.publish_live(&live)",
+                    "session.hbm_max_alloc()",
+                ),
+                (
+                    include_str!("qwen4/direct/decode/speculative.rs"),
+                    "setup.report.log_plan()",
+                    "setup.report.publish_live(&live)",
+                    "session.install_h6",
+                ),
+                (
+                    include_str!("qwen4/direct/multi/live/lanes.rs"),
+                    r#"live.set_phase("loading", "opening Direct-SCAL lanes")"#,
+                    "setup.report.publish_live(&live)",
+                    "open_compact_session(",
+                ),
+            ]),
+            (E::MuseGlimmer, &[
+                (
+                    include_str!("muse_glimmer/direct/engine.rs"),
+                    "mem_report.log_plan()",
+                    "mem_report.publish_live(&live)",
+                    r#"live.set_phase("idle", "ready")"#,
+                ),
+                (
+                    include_str!("muse_glimmer/direct/batch.rs"),
+                    "let (report, _) = report_of(&planned",
+                    "Owner::open(model_dir, lanes, &report, parent)",
+                    "let session = match profile",
+                ),
+            ]),
+            (E::Gemma4, &[
+                (
+                    include_str!("gemma4/direct/worker.rs"),
+                    "let files = adm.files(cfg)?",
+                    "Owner::open(&cfg.model_dir, cfg.lanes.max(1) as u32, &adm.report, parent)",
+                    "let plan = adm.taps.take()",
+                ),
+            ]),
+            (E::Inkling2, &[
+                (
+                    include_str!("inkling2/direct/runtime.rs"),
+                    "let (report, _) = model.plan.mem_report",
+                    "Owner::open(&o.model_dir, u32::try_from(o.lanes).map_err(s)?, &report, o.parent)",
+                    "let lease = &owner.lease",
+                ),
+            ]),
+            (E::NemoChonk, &[
+                (
+                    include_str!("nemochonk/cards/direct_stage/live_worker.rs"),
+                    "LiveReporter::for_active_device",
+                    "DirectStageBackend::open_stage(",
+                    "serve_card_worker(",
+                ),
+                (
+                    include_str!("nemochonk/cards/direct_stage/backend/open.rs"),
+                    "let (mut session, has_compact_mme, session_config)",
+                    "report.publish_live(&live)",
+                    "let init_res",
+                ),
+            ]),
+        ];
+        let publishes_before = |(source, start, report, end): Publication| {
+            source.split_once(start).and_then(|(_, rest)| rest.split_once(end))
+                .is_some_and(|(opening, _)| opening.contains(report))
+        };
+        for (target, (engine, paths)) in FAMILIES.into_iter().zip(owners) {
+            assert_eq!(target.engine, engine, "Direct HBM publication table");
+            assert!(!paths.is_empty(), "{engine:?} has no HBM publication boundary");
+            for &path in paths {
+                assert!(publishes_before(path), "{engine:?} stopped reporting at {}", path.2);
+            }
+        }
+        assert!(publishes_before((
+            include_str!("direct_owner.rs"),
+            r#"live.set_phase("loading", "opening Direct batch")"#,
+            "report.publish_live(&live)",
+            "Ok(Self {",
+        )), "shared batch owner stopped publishing its HBM report");
+    }
+
     #[test]
     fn every_text_family_has_one_owner_and_a_matching_legacy_selector() {
         for (models, engine, flag) in [

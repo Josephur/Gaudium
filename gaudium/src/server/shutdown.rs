@@ -738,11 +738,11 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
 
 /// The end of a server that was asked to stop, or leaves. It says how it is until then, and ends by its
 /// limit whatever hangs.
-pub(super) fn shut_down(state: &Arc<AppState>, listener: &TcpListener, fusion_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
+pub(super) fn shut_down(state: &Arc<AppState>, listener: &TcpListener, fusion_worker: Option<crate::threads::JoinHandle<()>>) -> Result<(), String> {
     let stopped = state.fault_exit.stop();
     let deadline = fault_exit::Deadline::new(state, stopped);
     let ends = AtomicBool::new(false);
-    thread::scope(|s| {
+    crate::threads::scope_result(|s| {
         s.spawn(|| accept_while(state, listener, || !ends.load(Ordering::Acquire)));
         s.spawn(|| fault_exit::end_replies(state, stopped, &ends));
         // (also behind a panic, which would else wait for that thread for good)
@@ -775,7 +775,7 @@ pub(super) fn shut_down(state: &Arc<AppState>, listener: &TcpListener, fusion_wo
 
 /// Closes the engine and whatever else the server runs. A panic in it, or a request that a panic ended,
 /// leaves no engine open: its worker would never be asked to close the card.
-pub(super) fn close_all(state: &Arc<AppState>, fusion_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
+pub(super) fn close_all(state: &Arc<AppState>, fusion_worker: Option<crate::threads::JoinHandle<()>>) -> Result<(), String> {
     use std::panic::{catch_unwind, AssertUnwindSafe};
     let failed = |_| Err("the shutdown failed with a panic".to_string());
     let released = catch_unwind(AssertUnwindSafe(|| close_in_order(state, fusion_worker))).unwrap_or_else(failed);
@@ -798,7 +798,7 @@ pub(super) fn close_all(state: &Arc<AppState>, fusion_worker: Option<thread::Joi
     released
 }
 
-pub(super) fn close_in_order(state: &Arc<AppState>, fusion_worker: Option<thread::JoinHandle<()>>) -> Result<(), String> {
+pub(super) fn close_in_order(state: &Arc<AppState>, fusion_worker: Option<crate::threads::JoinHandle<()>>) -> Result<(), String> {
     state.fault_exit.begin();
     // Graceful shutdown on SIGINT / SIGTERM: close SSE streams and release card + cardlock!
     // Interrupt any lesson or turn prefill before joining the DFusion worker.
@@ -809,7 +809,7 @@ pub(super) fn close_in_order(state: &Arc<AppState>, fusion_worker: Option<thread
         cq.stop();
     }
     if let Some(worker) = fusion_worker {
-        let _ = worker.join();
+        let _ = crate::threads::wait(worker);
     }
     let released = state.park(false, "server shutdown");
     if let Some((_, runtime)) = &state.dfusion {

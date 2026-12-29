@@ -691,7 +691,7 @@ mod cases {
         // (what a start does up to its routes: the scales of an FP8 alias are due, and never measured here)
         let start = |cfg: &mut ServerConfig, owners: [Option<DirectAliases<'_>>; 6]| {
             direct::prepare(cfg, owners.each_ref().map(Option::as_ref))?;
-            direct::measure_first_unpreflighted(cfg, &owners, [None, None], &|_, _| Ok(None), &|_, _, _| panic!("measured"))?;
+            direct::measure_first_unpreflighted(cfg, &owners, [None, None], &|_, _| Ok(None), &|_, _, _, _| panic!("measured"))?;
             direct::routes_of(cfg, owners, None, None, false).map(drop)
         };
         let check_q3 = |cfg: &mut ServerConfig| {
@@ -1412,7 +1412,7 @@ mod cases {
         let vs = crate::vision::test_util::qwen38_vision_spec();
         let mut image = crate::vision::PreparedImage::sized((32, 32), 32, 32, &vs);
         image.pixels = vec![0; image.n_patches() * image.row_len];
-        let clip = crate::audio::features(&[0.0; 1600]);
+        let clip = crate::audio::features(&[0.0; 1600]).unwrap();
         let expected = [
             vec![(image.grid_h, image.grid_w, image.pixels.len())],
             vec![(1, clip.tokens, clip.mel.len())],
