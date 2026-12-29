@@ -1,11 +1,12 @@
 //! What ends the process in order when a fault signal reaches it, in every build for Linux on x86-64.
 //!
-//! A panic of code compiled with OpenRattle (`rattle` or `openrattle-native`) does not unwind: it raises a signal on its
-//! thread, SIGILL for a panic, a bad index, an overflow or a division by zero, SIGTRAP for a full stack or OOM, SIGABRT
-//! for a panic or abort of C/Rust code below it. In a build of Rust alone the same signals come from `abort()`, from an
-//! instruction that this processor does not have, or from outside. All of them are called a panic here. By default the process then dies at once, with work on the card still running. Here the
-//! handler parks that thread for good, so what it has lent out stays valid, and an ordinary thread asks the
-//! process to stop as SIGTERM does: the owner of the card finishes its step, drains and closes.
+//! A panic of code compiled with OpenRattle (`rattle` or `openrattle-native`) does not unwind: it raises a signal on
+//! its thread, SIGILL for a panic, a bad index, an overflow or a division by zero, SIGTRAP for a full stack or OOM,
+//! SIGABRT for a panic or abort of C/Rust code below it. In a build of Rust alone the same signals come from
+//! `abort()`, from an instruction that this processor does not have, or from outside. All of them are called a panic
+//! here. By default the process then dies at once, with work on the card still running. Here the handler parks that
+//! thread for good, so what it has lent out stays valid, and an ordinary thread asks the process to stop as SIGTERM
+//! does: the owner of the card finishes its step, drains and closes.
 //!
 //! The process then ends with [`EXIT_CODE`] if all of that went well, and with [`EXIT_NOT_IN_ORDER`] if anything
 //! did not: the way out failed or took longer than [`LIMIT`], or a card's close failed or was not confirmed. It never
