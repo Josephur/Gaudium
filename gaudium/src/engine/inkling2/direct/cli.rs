@@ -68,16 +68,17 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     let max_ctx = batch.max_ctx;
     let (cfg, h6) = batch.config()?;
+    let cap = hbm_gib
+        .map(|n| n.checked_mul(1 << 30).ok_or("--hbm-gib overflows"))
+        .transpose()?;
+    let hbm_budget = resolve_diagnostic_hbm(&cfg, cap, plan_only)?;
     let o = Options {
         model_dir: cfg.model_dir,
         kernels_dir: cfg.kernels_dir,
         h6: h6.into(),
         precision: batch.precision,
         max_ctx,
-        hbm_budget: match hbm_gib {
-            Some(n) => n.checked_mul(1 << 30).ok_or("--hbm-gib overflows")?,
-            None => crate::engine::direct_hbm::limit().map_err(|e| format!("{e}; --hbm-gib <n> plans without it"))?,
-        },
+        hbm_budget,
         draft: drafting,
         lanes: 1,
         keep: Default::default(),
@@ -349,9 +350,43 @@ fn run_and_close<E>(
     finish_command(run, close(engine))
 }
 
+/// Resolves the HBM budget for diagnostic Inkling 2 Direct runs.
+///
+/// Live diagnostic runs (`!plan_only`) open this process's default card in-process, so they
+/// refuse PCI placement (`cfg.cards`) before planning and require a physical card probe
+/// (tightened by `--hbm-gib` if provided). Offline `--plan-only` runs preserve `--hbm-gib <n>`
+/// without a card and continue to resolve `cfg.cards` when named.
+// TODO(rusty-bends-overhaul): a live diagnostic Inkling 2 run never plans against `cfg.cards`
+// while opening the process's default card, and `--plan-only --hbm-gib <n>` works without a card.
+fn resolve_diagnostic_hbm(
+    cfg: &crate::engine::EngineConfig,
+    cap: Option<u64>,
+    plan_only: bool,
+) -> Result<u64, String> {
+    if !plan_only {
+        crate::engine::direct_hbm::check_in_process_placement(cfg)?;
+    }
+    if plan_only && cap.is_some() && cfg.cards.is_none() {
+        return Ok(cap.expect("checked Some"));
+    }
+    let mut sized = cfg.clone();
+    sized.hbm_limit_bytes = cap;
+    crate::engine::direct_hbm::limit_for(&sized).map_err(|e| {
+        if cap.is_none() {
+            format!("{e}; --hbm-gib <n> plans without it")
+        } else {
+            e
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::{
+        direct_hbm::{limit_of, with_test_probes, TestFixture, TEST_CARD_BYTES},
+        EngineConfig,
+    };
     use std::io::{ErrorKind, Write};
     use std::path::Path;
 
@@ -386,5 +421,54 @@ mod tests {
             ))
         );
         assert_eq!(closes, 1);
+    }
+
+    #[test]
+    fn diagnostic_hbm_refuses_live_pci_and_preserves_offline_plan_only() {
+        const G: u64 = 1 << 30;
+        let unequal = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES)), ("02:00.0", 1, Some(48 * G))],
+            Ok(Some(PathBuf::from("/dev/accel/accel_controlD0"))),
+        );
+        with_test_probes(unequal, || {
+            let mut pci = EngineConfig::new("model".into(), "kernels".into());
+            pci.cards = Some("02:00.0".into());
+
+            // Live diagnostic load opens in-process and must refuse PCI placement before planning.
+            let err = resolve_diagnostic_hbm(&pci, None, false).unwrap_err();
+            assert!(err.contains("GAUDIUM_CARDS") && err.contains("02:00.0"), "{err}");
+
+            // Offline `--plan-only` still resolves named PCI placement.
+            assert_eq!(resolve_diagnostic_hbm(&pci, None, true), Ok(limit_of(48 * G)));
+
+            // Live diagnostic load without PCI resolves the default card and honors `--hbm-gib`.
+            let mut default_cfg = EngineConfig::new("model".into(), "kernels".into());
+            default_cfg.cards = None;
+            assert_eq!(resolve_diagnostic_hbm(&default_cfg, None, false), Ok(limit_of(TEST_CARD_BYTES)));
+            assert_eq!(resolve_diagnostic_hbm(&default_cfg, Some(40 * G), false), Ok(40 * G));
+        });
+
+        let cardless = TestFixture::from_cards(&[], Ok(None));
+        with_test_probes(cardless, || {
+            let mut default_cfg = EngineConfig::new("model".into(), "kernels".into());
+            default_cfg.cards = None;
+
+            // Live diagnostic load requires a physical card even when `--hbm-gib` is given.
+            let live_err = resolve_diagnostic_hbm(&default_cfg, Some(48 * G), false).unwrap_err();
+            assert!(live_err.contains("no card is on this machine"), "{live_err}");
+
+            // Offline `--plan-only --hbm-gib <n>` works without a card.
+            assert_eq!(resolve_diagnostic_hbm(&default_cfg, Some(48 * G), true), Ok(48 * G));
+
+            // Offline `--plan-only` without `--hbm-gib` tells how to plan without a card.
+            let hint_err = resolve_diagnostic_hbm(&default_cfg, None, true).unwrap_err();
+            assert!(hint_err.contains("--hbm-gib <n> plans without it"), "{hint_err}");
+
+            // `--hbm-gib` never masks a missing named PCI card even in `--plan-only`.
+            let mut missing_pci = default_cfg.clone();
+            missing_pci.cards = Some("09:00.0".into());
+            let miss_err = resolve_diagnostic_hbm(&missing_pci, Some(48 * G), true).unwrap_err();
+            assert!(miss_err.contains("not found"), "{miss_err}");
+        });
     }
 }

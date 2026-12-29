@@ -1098,6 +1098,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let defaults = gaudium::server::DirectDefaults {
         h6: direct.default_h6(),
         stock_nic: stock_nic.clone(),
+        q4_nic: direct_nic.clone().map(PathBuf::from),
         cards: server_cards.clone(),
         nemochonk_transport: Some(server_nc_transport),
     };
@@ -1108,15 +1109,30 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     if prompt_commit && direct_h6.is_none() {
         return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires a Qwen4 Direct model".into());
     }
-    if direct_h6.is_none() && (direct_nic.is_some() || direct_plan.is_some() || direct_reader.is_some()) {
-        return Err("Direct-SCAL server options require a Qwen4 Direct model".into());
-    }
     // TODO(rusty-bends-overhaul): a managed registry start never bypasses restoration into the
     // standalone diagnostic Qwen4 path or silently drops pending registry additions.
     if managed_registry && diagnostic {
+        // A routed alias says first which value, lane count or schedule it refuses.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        for id in &direct.ids[1] {
+            let lanes = per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.parallel).unwrap_or(parallel);
+            gaudium::engine::qwen4::direct::Options::routed(direct_reader.as_deref(), direct_plan.as_deref(), lanes)
+                .map_err(|e| format!("Direct alias {id}: {e} (diagnostic --q4-direct-plan and --q4-direct-g2r1 modes do not support GAUDIUM_MODEL_REGISTRY)"))?;
+        }
         return Err(
             "diagnostic --q4-direct-plan and --q4-direct-g2r1 modes do not support GAUDIUM_MODEL_REGISTRY; unset GAUDIUM_MODEL_REGISTRY or use --q4-direct-g2r1 reports --q4-direct-plan token"
                 .into(),
+        );
+    }
+    // A restored Qwen4 owner needs the common H6, even when another family
+    // already has an explicit deployment on the command line.
+    let q4_options = q4_profile || direct_plan.is_some() || direct_reader.is_some();
+    if direct_h6.is_none() && q4_options {
+        if !managed_registry || mock_engine.is_some() || defaults.h6.is_none() {
+            return Err("Direct-SCAL server options require a Qwen4 Direct model".into());
+        }
+        super::direct::check_restored_controls(
+            gaudium::engine::option_support::DirectEngine::Qwen4, turn.front(), models.is_empty(), q4_profile, stock_profile,
         );
     }
     // When a managed registry can still bind a stock-firmware Direct family (via common H6 or
@@ -1160,7 +1176,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
     } else if !registry_may_add_text && turn.front().observatory() {
         let targets = [
-            (direct_h6.is_some(), direct_nic.is_some()),
+            (direct_h6.is_some(), direct_h6.is_some() && q4_profile),
             (q3_h6.is_some(), q3_nic.is_some()),
             (mg_h6.is_some(), mg_nic.is_some()),
             (g4_h6.is_some(), g4_nic.is_some()),
@@ -1213,6 +1229,8 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         gaudium::server::check_routed_options(
             direct.ids.each_ref().map(Vec::as_slice), &per_model, server_cards.as_deref(), card_queue.as_ref(), &profile,
         )?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        gaudium::server::check_q4_choice(&direct.ids[1], &per_model, parallel, direct_reader.as_deref(), direct_plan.as_deref())?;
     }
     direct.check_files(&kernels_dir, mock_engine.is_some())?;
     turn.begin_as(live)?;
@@ -1287,7 +1305,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
     } else if !registry_may_add_text {
         gaudium::observatory::validate_targets(&[
-            (direct_h6.is_some(), direct_nic.is_some()),
+            (direct_h6.is_some(), direct_h6.is_some() && q4_profile),
             (q3_h6.is_some(), q3_nic.is_some()),
             (mg_h6.is_some(), mg_nic.is_some()),
             (g4_h6.is_some(), g4_nic.is_some()),
@@ -1329,12 +1347,21 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             cfg.per_model[idx].1.nemochonk_transport = Some(server_nc_transport);
         }
     }
-    if direct.ids.iter().any(|ids| !ids.is_empty()) {
+    if registry_may_add_text || direct.ids.iter().any(|ids| !ids.is_empty()) {
+        // With Qwen4 options the routed entry point must keep the reader and
+        // schedule even if the registry supplies every text alias.
+        if registry_may_add_text && !q4_options {
+            return gaudium::server::run_managed_server_with_defaults(
+                cfg,
+                defaults,
+                image_only.then_some(serve_flags.as_slice()),
+            );
+        }
         if !serve_flags.contains(&"--serve") {
             return Err("Direct aliases require --serve".into());
         }
         let h6 = [q3_h6, direct_h6, mg_h6, g4_h6, ik2_h6, nc_h6];
-        let profiles = [q3_nic, direct_nic.map(PathBuf::from), mg_nic, g4_nic, ik2_nic, nc_nic];
+        let profiles = [q3_nic, defaults.q4_nic.clone(), mg_nic, g4_nic, ik2_nic, nc_nic];
         let owners = std::array::from_fn(|i| h6[i].as_ref().map(|file| gaudium::server::DirectAliases {
             ids: &direct.ids[i],
             h6: file.clone(),
@@ -1346,13 +1373,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             defaults,
             direct_reader.as_deref(),
             direct_plan.as_deref(),
-        );
-    }
-    if registry_may_add_text {
-        return gaudium::server::run_managed_server_with_defaults(
-            cfg,
-            defaults,
-            image_only.then_some(serve_flags.as_slice()),
         );
     }
     if let Some(h6) = q3_h6 {

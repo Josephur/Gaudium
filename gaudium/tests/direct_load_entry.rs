@@ -148,6 +148,19 @@ impl Children {
         }
     }
 
+    /// Whether an admitted load that ended with `why` started its calibration, which it does on a machine
+    /// whose card tells its size. On any other it is refused for the card, and nothing is started.
+    fn calibrated(&self, what: &str, why: &str) -> bool {
+        let n = self.started().len();
+        if why.contains("HBM size") || why.contains("GAUDIUM_CARD_CONTROL") {
+            assert_eq!(n, 0, "{what}: {why}");
+            return false;
+        }
+        assert!(why.contains("calibration") && why.contains("did not finish"), "{what}: {why}");
+        assert_eq!(n, 1, "{what}: {:?}", self.started());
+        true
+    }
+
     /// The command lines it was started with since [`Self::named`], the contract left out.
     fn started(&self) -> Vec<String> {
         fs::read_to_string(&self.log).unwrap_or_default().lines().map(str::to_owned).collect()
@@ -825,6 +838,11 @@ fn an_embedder_starts_its_workers_from_the_program_it_names() {
             assert!(said.contains("OPEN_ERR"), "{said}");
             assert_eq!(runs(), 1);
             let logged = fs::read_to_string(&launch_log).unwrap_or_default();
+            // (a card whose driver does not answer is refused before its launcher runs)
+            if said.contains("HBM size unknown") {
+                assert_eq!(logged, "", "{said}");
+                return;
+            }
             let expected = match info.module_id {
                 Some(m) => format!("{pci_str} {m} -- {} --q3-direct-batch-worker", wrapper.display()),
                 None => format!("{pci_str} -- {} --q3-direct-batch-worker", wrapper.display()),
@@ -1202,9 +1220,10 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
             }
         }
         let e = DirectLoad::with_h6(&h6).open(&cfg).err().expect("the named program measures nothing");
-        assert!(e.contains("calibration") && e.contains("did not finish"), "{name}: {e}");
+        if !children.calibrated(name, &e) {
+            continue;
+        }
         let started = children.started();
-        assert_eq!(started.len(), 1, "{name}: {started:?}");
         assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains(calibrates), "{started:?}");
         assert!(started[0].contains(dir.to_str().unwrap()), "{started:?}");
         fs::remove_file(&children.log).unwrap();
@@ -1290,12 +1309,12 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
         .open(&valid_q38)
         .err()
         .expect("recording child does not produce a scale table");
-    assert!(e.contains("calibration") && e.contains("did not finish"), "q38 valid: {e}");
-    let started = children.started();
-    assert_eq!(started.len(), 1, "q38 valid: {started:?}");
-    assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q3-direct"), "{started:?}");
-    fs::remove_file(&children.log).unwrap();
-    let _ = fs::remove_file(&children.env_log);
+    if children.calibrated("q38 valid", &e) {
+        let started = children.started();
+        assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q3-direct"), "{started:?}");
+        fs::remove_file(&children.log).unwrap();
+        let _ = fs::remove_file(&children.env_log);
+    }
 
     // Qwen3.8-27B FP8 DSpine must refuse `--draft-fp8-calibrate`, missing `--draft-fp8-act`, and
     // incomplete `--draft-fp8-act` before starting target calibration, while a valid table passes
@@ -1394,12 +1413,12 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
         .open(&valid_q38_ds)
         .err()
         .expect("recording child does not produce a scale table");
-    assert!(e.contains("calibration") && e.contains("did not finish"), "q38 dspine valid: {e}");
-    let started = children.started();
-    assert_eq!(started.len(), 1, "q38 dspine valid: {started:?}");
-    assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q3-direct"), "{started:?}");
-    fs::remove_file(&children.log).unwrap();
-    let _ = fs::remove_file(&children.env_log);
+    if children.calibrated("q38 dspine valid", &e) {
+        let started = children.started();
+        assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q3-direct"), "{started:?}");
+        fs::remove_file(&children.log).unwrap();
+        let _ = fs::remove_file(&children.env_log);
+    }
 
     // Gemma 4 and Muse Glimmer K=0 FP8 loads with unused `draft_fp8 = Some(...)`, multi-lane
     // Qwen4 FP8All with `--profile-steps`, and default 1-lane Qwen3 with `gdn_verify = Mme`
@@ -1535,9 +1554,10 @@ fn first_load_calibration_child_does_not_inherit_parent_drafter_env() {
             .open(&cfg)
             .err()
             .expect("recording child does not produce a scale table");
-        assert!(e.contains("calibration") && e.contains("did not finish"), "lanes={lanes}: {e}");
+        if !children.calibrated(&format!("lanes={lanes}"), &e) {
+            continue;
+        }
         let started = children.started();
-        assert_eq!(started.len(), 1, "lanes={lanes}: {started:?}");
         assert!(started[0].starts_with("--fp8-calibrate") && started[0].contains("--q4-direct"), "{started:?}");
         let envs = children.started_env();
         assert_eq!(

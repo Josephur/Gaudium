@@ -236,18 +236,23 @@ pub(super) fn check_model_cards(
     Ok((is_embedding, embed_batch, pooling, cards))
 }
 
-/// The cards that each hold the whole of Direct model `id` and serve users of their own (`--cards`).
+/// The cards that each hold the whole of Direct model `id` and serve users of their own
+/// (`--cards`, or `GAUDIUM_CARDS` when `--cards` is omitted on a Direct non-NemoChonk model).
 /// A family split over its cards is one engine.
-// TODO(rusty-bends-overhaul): no model gets more than one card that its route does not load on each.
+// TODO(rusty-bends-overhaul): no model gets more than one card that its route does not load on each,
+// and an explicit `--cards` always overrides `GAUDIUM_CARDS`.
 pub(super) fn cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
-    let Some(own) = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o) else { return Ok(1) };
-    match (&own.cards, own.direct_family) {
-        (None, None) | (_, Some(ModelFamily::NemoChonk)) => Ok(1),
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let family = own.and_then(|o| o.direct_family).or_else(|| direct::family_of(id));
+    let explicit = own.and_then(|o| o.cards.as_deref());
+    match (explicit, family) {
+        (_, Some(ModelFamily::NemoChonk)) => Ok(1),
         (Some(_), None) => Err("--cards needs a Direct model".into()),
-        // (without a list of its own a load takes that of `GAUDIUM_CARDS`)
+        (None, None) => Ok(1),
         #[cfg(target_os = "linux")]
+        // (without a list of its own a load takes that of `GAUDIUM_CARDS`)
         (list, Some(_)) => {
-            let cards = crate::engine::multi_card::seat::copies(list.as_deref())?;
+            let cards = crate::engine::multi_card::seat::copies(list)?;
             if cards > 1 && cfg.card_queue.is_some() {
                 return Err(direct::ONE_QUEUE.into());
             }
@@ -257,6 +262,13 @@ pub(super) fn cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
         (None, Some(_)) => Ok(1),
         #[cfg(not(target_os = "linux"))]
         (Some(_), Some(_)) => Err("--cards needs Linux".into()),
+        #[cfg(not(target_os = "linux"))]
+        (None, Some(_)) => {
+            if std::env::var("GAUDIUM_CARDS").ok().is_some_and(|s| !s.trim().is_empty()) {
+                return Err("--cards needs Linux".into());
+            }
+            Ok(1)
+        }
     }
 }
 
@@ -995,12 +1007,30 @@ pub(super) fn engine_config_of(
 /// models and says why; it does not start when no model is left. A graph model whose configuration
 /// cannot be planned here is left to its load, which reports it.
 // TODO(rusty-bends-overhaul): the start fails only when every model is refused.
+#[cfg(test)]
 pub(super) fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection: Option<&direct::Comparison>) -> Result<Refusals, String> {
+    launch_checks_with(cfg, selection, &|_, _| Ok(card_hbm))
+}
+
+/// [`launch_checks`] resolving stated card HBM capacity per text alias (`cap_of`), so disjoint
+/// aliases on different cards are checked against their own placement.
+// TODO(rusty-bends-overhaul): every text alias is checked against its own resolved card capacity,
+// and the start fails only when every model is refused (or a selected card cannot be resolved).
+pub(super) fn launch_checks_with(
+    cfg: &ServerConfig,
+    selection: Option<&direct::Comparison>,
+    cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
+) -> Result<Refusals, String> {
     use crate::engine::LaunchCheck;
     let mut refused = Refusals::new();
     // (the engine decides the NIC-core features as the server it starts in does)
     crate::nic::options::set_several_models(serves_several_models(cfg));
     for entry in &cfg.models {
+        if entry.dir.join("model_index.json").is_file() {
+            continue;
+        }
+        let card_hbm = cap_of(cfg, &entry.id)
+            .map_err(|e| format!("model '{}': {e}", entry.id))?;
         if let Some(direct::Comparison::Aliases(routes)) = selection {
             if let Some(owner) = routes.get(&entry.id) {
                 if let Err(why) = owner.check_memory(&entry.id, card_hbm) {
@@ -1028,6 +1058,7 @@ pub(super) fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection
     if refused.len() == cfg.models.len() {
         return Err(refused.into_values().collect::<Vec<_>>().join("\n"));
     }
+    registry::check_refusals(&refused)?;
     for (id, why) in &refused {
         eprintln!("[server] WARNING: model '{id}' is not served, the others are: {why}");
     }

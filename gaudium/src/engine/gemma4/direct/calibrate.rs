@@ -1,11 +1,11 @@
 //! `--fp8-calibrate --g4-direct`: the activation scales of an FP8 load, measured over prompts read
 //! with the BF16 matrices ([`crate::engine::direct_calibrate`]). The sites and the table are those
 //! of the graph path, so a table made by either serves both.
-use super::engine::{admit, card_bytes, Admitted};
+use super::engine::{admit, Admitted};
 use super::plan::TILE;
 use super::runtime::{Beside, Resident, Result};
 use crate::engine::direct_calibrate::Calibration;
-use crate::engine::direct_close::{keep_closed, release_and_close, Teardown};
+use crate::engine::direct_close::{both, keep_closed, release_and_close, Teardown};
 use crate::engine::direct_load::WeightFiles;
 use crate::engine::direct_owner::Owner;
 use crate::engine::fp8_graph::{ActCalibrator, MeasuresScales, WeightPrecision};
@@ -51,22 +51,24 @@ pub(crate) fn calibration_bytes(cfg: &EngineConfig, usable: Option<u64>) -> Repl
 }
 
 /// The calibration `cfg` asks for, the load it measures and what that load is: its refusal, before a card
-/// is asked for.
-fn admitted(cfg: &EngineConfig) -> Reply<(Calibration, EngineConfig, Admitted)> {
+/// is asked for. `card`: the bytes it may plan, where they are known.
+fn admitted(cfg: &EngineConfig, card: Option<u64>) -> Reply<(Calibration, EngineConfig, Admitted)> {
     let cal = Calibration::of(cfg, false)?.ok_or("a calibration load without --fp8-calibrate")?;
     let cfg = EngineConfig { precision: WeightPrecision::Bf16, fp8_calibrate: false, prefix_slots: 0, ..cfg.clone() };
-    let adm = admit(&cfg, card_bytes(), false)?;
+    let adm = admit(&cfg, card, false)?;
     Ok((cal, cfg, adm))
 }
 
 /// What [`calibrate`] refuses of `cfg` before it asks for the card.
 pub(crate) fn admit_calibration(cfg: &EngineConfig) -> Reply<()> {
-    admitted(cfg).map(drop)
+    admitted(cfg, crate::engine::direct_hbm::limit_if_told(cfg)).map(drop)
 }
 
 /// Opens the calibration load `cfg` asks for.
 pub fn calibrate(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn MeasuresScales>> {
-    let (cal, cfg, adm) = admitted(cfg)?;
+    crate::engine::direct_hbm::check_in_process_placement(cfg)?;
+    let card = crate::engine::direct_hbm::limit_for(cfg)?;
+    let (cal, cfg, adm) = admitted(cfg, Some(card))?;
     adm.check_host([])?;
     crate::signals::register_direct()?;
     let files = WeightFiles::open(&cfg.model_dir, [])?;
@@ -76,8 +78,14 @@ pub fn calibrate(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn MeasuresScales>
     let mut m = Measure { res: Some(res), own: vec![], owner, cal, ctx: adm.ctx as usize, vocab: adm.d.vocab as usize, teardown: Teardown::default() };
     let res = m.res.as_mut().ok_or("the load is closed")?;
     let made = res.probes(&cfg.kernels_dir, Resident::observers(&adm.d, res.layout.chunks()));
-    let made = made.map_err(|e| format!("Gemma 4 Direct calibration at a context of {} (--max-ctx needs no more than the longest prompt): {e}", adm.ctx))?;
-    m.own = made.into_iter().map(|(p, _)| p).collect();
+    match made {
+        Ok(made) => m.own = made.into_iter().map(|(p, _)| p).collect(),
+        Err(e) => {
+            let why = format!("Gemma 4 Direct calibration at a context of {} (--max-ctx needs no more than the longest prompt): {e}", adm.ctx);
+            let teardown = m.teardown.clone();
+            return Err(closed_behind(why, m, &teardown));
+        }
+    }
     m.owner.live.set_phase("idle", "ready");
     Ok(Box::new(m))
 }
@@ -107,6 +115,15 @@ impl MeasuresScales for Measure {
     }
 }
 
+/// The error `why` of a `load` that ends before anybody else can read its `teardown`: closes the load, and
+/// tells a close that failed behind it.
+// TODO(rusty-bends-overhaul): the load is closed before this returns, and a failed close never hides `why`.
+fn closed_behind(why: String, load: impl Sized, teardown: &Teardown) -> String {
+    drop(load);
+    let close = teardown.lock().unwrap_or_else(|p| p.into_inner()).take().map_or(Ok(()), Err);
+    both(Err::<(), _>(why), close).unwrap_err().to_string()
+}
+
 /// Record cleanup failures before attempting to report them during drop.
 // TODO(rusty-bends-overhaul): release every observer and close once. Any failure prevents publication.
 fn end<R, P>(
@@ -130,6 +147,7 @@ impl Drop for Measure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn every_observer_is_released_before_close_even_after_failures() {
@@ -167,6 +185,30 @@ mod tests {
             assert_eq!(ran, ["release 0", "release 1", "release 2", "close"]);
             assert_eq!(diagnostics[0] != 0, left.is_some());
             assert_eq!(*teardown.lock().unwrap(), left.map(|e| format!("Gemma 4 Direct calibration close: {e}")));
+        }
+    }
+
+    /// Probes that cannot be made end the load: their error comes first, and behind it a close that failed.
+    #[test]
+    fn failed_probes_and_a_failed_close_are_both_told() {
+        struct Load<'a>(&'a Cell<u32>, Option<&'static str>, Teardown);
+        impl Drop for Load<'_> {
+            fn drop(&mut self) {
+                let close = |ran: &Cell<u32>| {
+                    ran.set(ran.get() + 1);
+                    self.1.map_or(Ok(()), |e| Err(e.into()))
+                };
+                end(self.0, Vec::<()>::new(), |_, _| Ok(()), close, &self.2, std::io::sink());
+            }
+        }
+        const PROBES: &str = "insufficient free shared HBM command pages";
+        for (close, told) in [
+            (None, PROBES.to_owned()),
+            (Some("D2H did not drain"), format!("{PROBES}; then Gemma 4 Direct calibration close: D2H did not drain")),
+        ] {
+            let (closed, teardown) = (Cell::new(0), Teardown::default());
+            assert_eq!(closed_behind(PROBES.into(), Load(&closed, close, teardown.clone()), &teardown), told);
+            assert_eq!(closed.get(), 1);
         }
     }
 }

@@ -606,7 +606,7 @@ mod direct_binding {
         for formats in [None, Some(&formats)] {
             let result = crate::server::registry::register_with_capacity(
                 &cfg, &reg, &request, Some(&mut selection.clone()), formats, &[], &|| Ok(()),
-                &|_| Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES)),
+                &|_, _| Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES)),
             );
             let err = result.unwrap_err();
             assert!(err.contains("new: weight patch 'inherited': the checkpoint has no tensor 'missing.weight'"), "{err}");
@@ -720,6 +720,528 @@ mod direct_binding {
         ];
         let err = crate::server::run_routed_server(one, q4_owners, None, None).unwrap_err();
         assert!(err.contains("conflicts with the checkpoint") && err.contains("--q3-direct"), "{err}");
+    }
+
+    /// Registry reload validates Qwen4 reader/schedule against each alias's effective lane
+    /// count across pending trials, accepted active skips (including Phase 2 load entries),
+    /// CLI-over-registration `--parallel <id>=N` overrides, and default selector-free startups.
+    #[test]
+    fn q4_registry_reload_enforces_reader_and_schedule_per_alias_parallel_count() {
+        let (root, reg, _q3_dir, _mg_dir, _q3_h6, common_h6, mut cfg) = direct_site("q4-reload-opts");
+        let q4_dir = root.0.join("models/q4");
+        cfg.kernels_dir = PathBuf::new();
+        cfg.vision = false;
+        cfg.models = vec![ModelSpecEntry { id: "q4-one".into(), dir: q4_dir.clone() }];
+        cfg.per_model = vec![(
+            "q4-one".into(),
+            ModelRunOptions {
+                max_ctx: Some(4096),
+                parallel: Some(1),
+                ..Default::default()
+            },
+        )];
+        let ids = ["q4-one".to_string()];
+        let owners = [
+            None,
+            Some(DirectAliases { ids: &ids, h6: common_h6.clone(), profile: None }),
+            None, None, None, None,
+        ];
+        let add_q4 = |id: &str, ctx: u64, par: Option<u64>| match par {
+            Some(n) => format!(
+                r#"{{"id":"{id}","path":"{}","draft":"","context":{ctx},"parallel":{n}}}"#,
+                q4_dir.display()
+            ),
+            None => format!(
+                r#"{{"id":"{id}","path":"{}","draft":"","context":{ctx}}}"#,
+                q4_dir.display()
+            ),
+        };
+
+        // 1. Explicit reports+token on a 1-lane server rejects a pending multi-lane Qwen4 trial
+        // and rolls back to active on the next start.
+        let sel_token = Selection::from_owners(
+            &owners,
+            DirectDefaults::default(),
+            Some("reports"),
+            Some("token"),
+        );
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &format!("{}\n", add_q4("q4-batch", 8192, Some(2)))).unwrap();
+        let err = restore_from_with(&mut cfg.clone(), &reg, Some(&mut sel_token.clone())).unwrap_err();
+        assert!(err.contains("Direct alias q4-batch") && err.contains("Qwen4 Direct batch"), "{err}");
+        let mut rolled_cfg = cfg.clone();
+        let mut rolled_sel = sel_token.clone();
+        assert_eq!(restore_from_with(&mut rolled_cfg, &reg, Some(&mut rolled_sel)), Ok(false));
+        assert_eq!(ids_of(&rolled_cfg), ["q4-one"]);
+        assert_eq!(rolled_sel.owner_for("q4-batch"), None);
+
+        // 2. An accepted active multi-lane Qwen4 entry (even with a Phase 2 context line) is
+        // skipped cleanly under explicit reports+token without leaking into cfg or selection,
+        // while the options pass for a 1-lane alias. Its plan then reads the kernel objects, on the
+        // mock engine too: without them this entry is skipped as well.
+        let active_with_phase2 = format!(
+            "{}\n{{\"context\":16384,\"id\":\"q4-batch\"}}\n{}\n",
+            add_q4("q4-batch", 8192, Some(2)),
+            add_q4("q4-single", 4096, Some(1)),
+        );
+        publish(&reg, "active", &active_with_phase2).unwrap();
+        let mut mock_cfg = cfg.clone();
+        mock_cfg.mock_engine = Some(100.0);
+        let mut act_sel = sel_token.clone();
+        assert_eq!(restore_from_with(&mut mock_cfg, &reg, Some(&mut act_sel)), Ok(false));
+        assert_eq!(act_sel.owner_for("q4-batch"), None);
+        match act_sel.owner_for("q4-single") {
+            Some(owner) => {
+                assert_eq!(owner, (ModelFamily::Qwen4Moe, common_h6.clone(), None));
+                assert_eq!(ids_of(&mock_cfg), ["q4-one", "q4-single"]);
+            }
+            None => assert_eq!(ids_of(&mock_cfg), ["q4-one"]),
+        }
+        // Live (non-mock) reload also skips `q4-batch` cleanly at Phase 1 without leaking it;
+        // `q4-single` passes reader/schedule validation (succeeding if kernel objects exist, or
+        // reaching kernel-object planning rather than a reader/schedule refusal).
+        let mut live_sel = sel_token.clone();
+        let mut live_cfg = cfg.clone();
+        live_sel.bind_added(&mut live_cfg, "q4-single", &q4_dir).unwrap();
+        assert_eq!(
+            live_sel.owner_for("q4-single"),
+            Some((ModelFamily::Qwen4Moe, common_h6.clone(), None))
+        );
+        publish(&reg, "active", "").unwrap();
+        for mock_engine in [None, Some(100.0)] {
+            publish(&reg, "pending", &format!("{}\n", add_q4("q4-single", 4096, Some(1)))).unwrap();
+            let mut next = ServerConfig { mock_engine, ..cfg.clone() };
+            match restore_from_with(&mut next, &reg, Some(&mut sel_token.clone())) {
+                Ok(true) => {}
+                Err(err) => assert!(
+                    err.contains("direct_embedp_gaudi2.o"),
+                    "1-lane Qwen4 with reports+token should pass reader/schedule validation: {err}"
+                ),
+                Ok(false) => panic!("pending trial must report trial=true"),
+            }
+        }
+
+        // 3. CLI-over-registration lane precedence: prior CLI `--parallel q4-prior=2` is enforced
+        // even when the registry JSON omits `"parallel"` or requests `"parallel": 1`, while prior
+        // CLI `--parallel q4-cli-one=1` overrides JSON `"parallel": 2` and passes as 1-lane.
+        publish(&reg, "active", "").unwrap();
+        for json_par in [None, Some(1)] {
+            publish(&reg, "pending", &format!("{}\n", add_q4("q4-prior", 8192, json_par))).unwrap();
+            let mut prior_cfg = cfg.clone();
+            prior_cfg.per_model.push((
+                "q4-prior".into(),
+                ModelRunOptions { parallel: Some(2), ..Default::default() },
+            ));
+            let err = restore_from_with(&mut prior_cfg, &reg, Some(&mut sel_token.clone())).unwrap_err();
+            assert!(
+                err.contains("Direct alias q4-prior") && err.contains("Qwen4 Direct batch"),
+                "{json_par:?} -> {err}"
+            );
+        }
+        publish(&reg, "pending", &format!("{}\n", add_q4("q4-cli-one", 4096, Some(2)))).unwrap();
+        let mut cli_one_cfg = cfg.clone();
+        cli_one_cfg.per_model.push((
+            "q4-cli-one".into(),
+            ModelRunOptions { parallel: Some(1), ..Default::default() },
+        ));
+        match restore_from_with(&mut cli_one_cfg, &reg, Some(&mut sel_token.clone())) {
+            Ok(true) => {}
+            Err(err) => assert!(
+                err.contains("direct_embedp_gaudi2.o"),
+                "CLI --parallel=1 override should pass reader/schedule validation as 1-lane: {err}"
+            ),
+            Ok(false) => panic!("pending trial must report trial=true"),
+        }
+
+        // 4. Default without selectors accepts both single-lane and multi-lane Qwen4 registry additions.
+        let sel_default = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+        publish(&reg, "pending", &format!("{}\n", add_q4("q4-batch", 16_384, Some(2)))).unwrap();
+        let mut ok_cfg = cfg.clone();
+        let mut ok_sel = sel_default.clone();
+        assert_eq!(restore_from_with(&mut ok_cfg, &reg, Some(&mut ok_sel)), Ok(true));
+        assert_eq!(ids_of(&ok_cfg), ["q4-one", "q4-batch"]);
+        assert_eq!(
+            ok_sel.owner_for("q4-batch"),
+            Some((ModelFamily::Qwen4Moe, common_h6.clone(), None))
+        );
+
+        // 5. Direct reload with bogus or diagnostic selectors rejects added Qwen4 aliases (1-lane
+        // or 2-lane) and Phase 2 context updates on existing multi-lane Qwen4 aliases.
+        for (reader, schedule, needle) in [
+            (None, Some("bogus"), "--q4-direct-plan needs"),
+            (Some("reports"), Some("windowed"), "(1-lane)"),
+        ] {
+            let bad_sel = Selection::from_owners(&owners, DirectDefaults::default(), reader, schedule);
+            publish(&reg, "pending", &format!("{}\n", add_q4("q4-added", 4096, Some(1)))).unwrap();
+            let err = restore_from_with(&mut cfg.clone(), &reg, Some(&mut bad_sel.clone())).unwrap_err();
+            assert!(err.contains(needle), "{reader:?} {schedule:?} -> {err}");
+        }
+        let mut batch_cfg = cfg;
+        batch_cfg.per_model[0].1.parallel = Some(2);
+        batch_cfg.per_model[0].1.max_ctx = Some(8192);
+        let bad_batch_sel = Selection::from_owners(&owners, DirectDefaults::default(), None, Some("bogus"));
+        publish(&reg, "pending", "{\"context\":16384,\"id\":\"q4-one\"}\n").unwrap();
+        let err = restore_from_with(&mut batch_cfg, &reg, Some(&mut bad_batch_sel.clone())).unwrap_err();
+        assert!(err.contains("--q4-direct-plan needs"), "{err}");
+    }
+
+    /// `routes_of` directly validates Qwen4 reader/schedule across multi-lane, mixed-lane,
+    /// single-lane, mixed-family, membership, and empty/absent Qwen4 owner cases.
+    #[test]
+    fn routes_of_validates_q4_reader_and_schedule_across_lane_counts_and_membership() {
+        use crate::server::direct::{routes_of, Route};
+        let (root, _reg, q3_dir, _mg_dir, _q3_h6, h6, mut base) = direct_site("q4-routes-opts");
+        let q4_dir = root.0.join("models/q4");
+        base.kernels_dir = PathBuf::new();
+        base.vision = false;
+        base.parallel = 1;
+        base.models = vec![
+            ModelSpecEntry { id: "a".into(), dir: q4_dir.clone() },
+            ModelSpecEntry { id: "b".into(), dir: q4_dir.clone() },
+        ];
+        let ids = vec!["a".to_string(), "b".to_string()];
+        let q4_owners = || [None, Some(DirectAliases { ids: &ids, h6: h6.clone(), profile: None }), None, None, None, None];
+
+        // 1. Both multi-lane (server default --parallel 2 and per-alias overrides):
+        // default (None, None) plans Q4Batch routes; any explicit selector or bogus value fails closed.
+        for cfg in [
+            ServerConfig {
+                parallel: 2,
+                per_model: vec![
+                    ("a".into(), ModelRunOptions { max_ctx: Some(8192), ..Default::default() }),
+                    ("b".into(), ModelRunOptions { max_ctx: Some(8192), ..Default::default() }),
+                ],
+                ..base.clone()
+            },
+            ServerConfig {
+                parallel: 1,
+                per_model: vec![
+                    ("a".into(), ModelRunOptions { max_ctx: Some(8192), parallel: Some(2), ..Default::default() }),
+                    ("b".into(), ModelRunOptions { max_ctx: Some(8192), parallel: Some(2), ..Default::default() }),
+                ],
+                ..base.clone()
+            },
+        ] {
+            let routes = routes_of(&cfg, q4_owners(), None, None, false).unwrap();
+            assert!(matches!(routes.get("a"), Some(Route::Q4Batch { .. })));
+            assert!(matches!(routes.get("b"), Some(Route::Q4Batch { .. })));
+            for (reader, schedule, needle) in [
+                (None, Some("bogus"), "--q4-direct-plan needs"),
+                (Some("bogus"), None, "--q4-direct-g2r1 needs"),
+                (None, Some("token"), "--q4-direct-plan token needs --q4-direct-g2r1 reports"),
+                (Some("parallel"), Some("token"), "--q4-direct-plan token needs --q4-direct-g2r1 reports"),
+                (Some("reports"), None, "Qwen4 Direct batch"),
+                (Some("parallel"), None, "Qwen4 Direct batch"),
+                (Some("reports"), Some("windowed"), "Qwen4 Direct batch"),
+                (None, Some("fused"), "Qwen4 Direct batch"),
+                (Some("reports"), Some("token"), "Qwen4 Direct batch"),
+            ] {
+                let err = routes_of(&cfg, q4_owners(), reader, schedule, false)
+                    .err()
+                    .unwrap_or_else(|| panic!("expected err for {reader:?} {schedule:?}"));
+                assert!(err.contains(needle), "{reader:?} {schedule:?} -> {err}");
+            }
+        }
+
+        // Helper: 1-lane Qwen4 `verifier_bytes` reads kernel objects after passing option,
+        // geometry, and format validation; without built objects it stops at the object read.
+        let assert_passed_q4_options = |res: Result<std::collections::BTreeMap<String, Route>, String>, check: &dyn Fn(&std::collections::BTreeMap<String, Route>)| {
+            match res {
+                Ok(routes) => check(&routes),
+                Err(err) => assert!(
+                    err.contains("direct_embedp_gaudi2.o"),
+                    "expected Qwen4 reader/schedule validation to pass, got: {err}"
+                ),
+            }
+        };
+
+        // 2. Mixed lane counts (a=1, b=2 via server default 1 + b=2 or server default 2 + a=1):
+        for cfg in [
+            ServerConfig {
+                parallel: 1,
+                per_model: vec![
+                    ("a".into(), ModelRunOptions { max_ctx: Some(4096), ..Default::default() }),
+                    ("b".into(), ModelRunOptions { max_ctx: Some(8192), parallel: Some(2), ..Default::default() }),
+                ],
+                ..base.clone()
+            },
+            ServerConfig {
+                parallel: 2,
+                per_model: vec![
+                    ("a".into(), ModelRunOptions { max_ctx: Some(4096), parallel: Some(1), ..Default::default() }),
+                    ("b".into(), ModelRunOptions { max_ctx: Some(8192), ..Default::default() }),
+                ],
+                ..base.clone()
+            },
+        ] {
+            assert_passed_q4_options(routes_of(&cfg, q4_owners(), None, None, false), &|routes| {
+                assert!(matches!(routes.get("a"), Some(Route::Qwen4 { .. })));
+                assert!(matches!(routes.get("b"), Some(Route::Q4Batch { .. })));
+            });
+            let err = routes_of(&cfg, q4_owners(), Some("reports"), Some("token"), false)
+                .err()
+                .unwrap();
+            assert!(err.contains("Direct alias b") && err.contains("Qwen4 Direct batch"), "{err}");
+            let err = routes_of(&cfg, q4_owners(), None, Some("bogus"), false).err().unwrap();
+            assert!(err.contains("--q4-direct-plan needs"), "{err}");
+        }
+
+        // 3. Single-lane Qwen4 aliases (including per-alias override under --parallel 2):
+        for cfg in [
+            ServerConfig {
+                parallel: 1,
+                per_model: vec![
+                    ("a".into(), ModelRunOptions { max_ctx: Some(4096), ..Default::default() }),
+                    ("b".into(), ModelRunOptions { max_ctx: Some(4096), ..Default::default() }),
+                ],
+                ..base.clone()
+            },
+            ServerConfig {
+                parallel: 2,
+                per_model: vec![
+                    ("a".into(), ModelRunOptions { max_ctx: Some(4096), parallel: Some(1), ..Default::default() }),
+                    ("b".into(), ModelRunOptions { max_ctx: Some(4096), parallel: Some(1), ..Default::default() }),
+                ],
+                ..base.clone()
+            },
+        ] {
+            for (reader, schedule) in [(None, None), (Some("reports"), Some("token"))] {
+                assert_passed_q4_options(routes_of(&cfg, q4_owners(), reader, schedule, false), &|routes| {
+                    assert!(matches!(routes.get("a"), Some(Route::Qwen4 { .. })));
+                    assert!(matches!(routes.get("b"), Some(Route::Qwen4 { .. })));
+                });
+            }
+            for (reader, schedule) in [(Some("reports"), Some("windowed")), (Some("parallel"), None), (Some("reports"), None)] {
+                let err = routes_of(&cfg, q4_owners(), reader, schedule, false).err().unwrap();
+                assert!(err.contains("(1-lane)"), "{reader:?} {schedule:?} -> {err}");
+            }
+        }
+
+        // 4. Multi-lane non-Qwen4 alias beside single-lane Qwen4 alias preserves reports+token.
+        let mut mixed_fam = base.clone();
+        mixed_fam.parallel = 2;
+        mixed_fam.models = vec![
+            ModelSpecEntry { id: "q3".into(), dir: q3_dir },
+            ModelSpecEntry { id: "a".into(), dir: q4_dir },
+        ];
+        mixed_fam.per_model = vec![
+            ("q3".into(), ModelRunOptions { max_ctx: Some(16_384), ..Default::default() }),
+            ("a".into(), ModelRunOptions { max_ctx: Some(4096), parallel: Some(1), ..Default::default() }),
+        ];
+        let q3_ids = vec!["q3".to_string()];
+        let q4_one = vec!["a".to_string()];
+        assert_passed_q4_options(
+            routes_of(
+                &mixed_fam,
+                [
+                    Some(DirectAliases { ids: &q3_ids, h6: h6.clone(), profile: None }),
+                    Some(DirectAliases { ids: &q4_one, h6: h6.clone(), profile: None }),
+                    None, None, None, None,
+                ],
+                Some("reports"),
+                Some("token"),
+                false,
+            ),
+            &|routes| {
+                assert!(matches!(routes.get("q3"), Some(Route::Q3Batch { .. })));
+                assert!(matches!(routes.get("a"), Some(Route::Qwen4 { .. })));
+            },
+        );
+
+        // 5. Direct membership check and empty/absent Qwen4 owner checks on `routes_of`.
+        let ghost = vec!["ghost".to_string()];
+        let err = routes_of(
+            &base,
+            [None, Some(DirectAliases { ids: &ghost, h6: h6.clone(), profile: None }), None, None, None, None],
+            None,
+            None,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("missing Direct alias"), "{err}");
+        let empty: Vec<String> = Vec::new();
+        for owners in [
+            [None, None, None, None, None, None],
+            [None, Some(DirectAliases { ids: &empty, h6, profile: None }), None, None, None, None],
+        ] {
+            let err = routes_of(&base, owners, Some("reports"), Some("token"), false).err().unwrap();
+            assert!(err.contains("Qwen4 schedule flags require --q4-direct-model"), "{err}");
+        }
+    }
+
+    /// `run_routed_server` rejects unsupported Qwen4 reader/schedule settings before
+    /// `first_scales::ensure` calibration or filesystem side effects (`view::clear_left`).
+    #[test]
+    fn run_routed_server_rejects_q4_options_before_calibration_or_side_effects() {
+        let (root, _reg, _q3_dir, _mg_dir, _q3_h6, h6, mut cfg) = direct_site("q4-precal");
+        let q4_dir = root.0.join("models/q4");
+        let q3_fp8 = root.0.join("models/q3-fp8");
+        let queue_dir = root.0.join("queue");
+        let cache_dir = root.0.join("cache");
+        fs::create_dir_all(&queue_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        write_checkpoint(
+            &q3_fp8,
+            r#"{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","quantization_config":{"quant_method":"fp8"},"hidden_size":4096,"intermediate_size":12288,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"vocab_size":151936}"#,
+        );
+        // Stale weight-patch marker proves `view::clear_left` does not run on rejected options
+        // (and IS cleared when the positive control passes option preflight).
+        let view_dir = crate::weight_patch::view::place(Some(&cache_dir));
+        let stale = view_dir.join("gaudium-edited-stale");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("in-use"), b"").unwrap();
+
+        cfg.vision = false;
+        cfg.parallel = 1;
+        cfg.cache_dir = Some(cache_dir);
+        cfg.card_queue = Some(CardQueueConfig {
+            dir: queue_dir,
+            owner: "test/owner".into(),
+            lease_min: 10,
+            lane: CardLane::User,
+            limits: crate::core::card_share::IdleLimits {
+                yield_s: 60,
+                pause_s: 30,
+                fair_s: 30,
+                release_s: 120,
+                max_wait_s: 120,
+            },
+            control: CardControl::Scan(root.0.join("unused-scan")),
+            beat_s: 30,
+            release_wait_s: 60,
+            recheck_s: 15,
+            tool: root.0.join("unused-queue-tool"),
+        });
+        cfg.models = vec![
+            ModelSpecEntry { id: "q3".into(), dir: q3_fp8 },
+            ModelSpecEntry { id: "a".into(), dir: q4_dir.clone() },
+            ModelSpecEntry { id: "b".into(), dir: q4_dir },
+        ];
+        cfg.per_model = vec![
+            ("q3".into(), ModelRunOptions { max_ctx: Some(4096), parallel: Some(1), ..Default::default() }),
+            ("a".into(), ModelRunOptions { max_ctx: Some(8192), parallel: Some(2), ..Default::default() }),
+            ("b".into(), ModelRunOptions { max_ctx: Some(8192), parallel: Some(2), ..Default::default() }),
+        ];
+        let q3_ids = vec!["q3".to_string()];
+        let q4_ids = vec!["a".to_string(), "b".to_string()];
+        let owners = || [
+            Some(DirectAliases { ids: &q3_ids, h6: h6.clone(), profile: None }),
+            Some(DirectAliases { ids: &q4_ids, h6: h6.clone(), profile: None }),
+            None, None, None, None,
+        ];
+
+        for (reader, schedule, needle) in [
+            (None, Some("bogus"), "--q4-direct-plan needs"),
+            (Some("bogus"), None, "--q4-direct-g2r1 needs"),
+            (None, Some("token"), "--q4-direct-plan token needs --q4-direct-g2r1 reports"),
+            (Some("reports"), Some("windowed"), "Qwen4 Direct batch"),
+            (Some("parallel"), None, "Qwen4 Direct batch"),
+            (Some("reports"), Some("token"), "Qwen4 Direct batch"),
+        ] {
+            let err = crate::server::run_routed_server(cfg.clone(), owners(), reader, schedule).unwrap_err();
+            assert!(err.contains(needle), "{reader:?} {schedule:?} -> {err}");
+            assert!(
+                !err.contains("activation scales") && !err.contains("--q4-direct-nic"),
+                "must fail before pre-calibration preflight and first_scales::ensure: {err}"
+            );
+            assert!(stale.exists(), "must fail before view::clear_left side effect");
+        }
+
+        // Mixed lanes (a=1, b=2) with explicit reports+token also fails before calibration.
+        let mut mixed = cfg.clone();
+        mixed.per_model[1].1.parallel = Some(1);
+        let err = crate::server::run_routed_server(mixed, owners(), Some("reports"), Some("token")).unwrap_err();
+        assert!(err.contains("Direct alias b") && err.contains("Qwen4 Direct batch"), "{err}");
+        assert!(!err.contains("activation scales") && !err.contains("--q4-direct-nic"), "{err}");
+        assert!(stale.exists());
+
+        // Control: default (None, None) passes Qwen4 option validation and reaches the
+        // calibration gate (`preflight_alias_firmware` -> `first_scales::ensure`).
+        if crate::engine::fp8_pack::configured_act(&crate::engine::EngineConfig::new(
+            cfg.models[0].dir.clone(),
+            cfg.kernels_dir.clone(),
+        ))
+        .is_none()
+        {
+            let err = crate::server::run_routed_server(cfg, owners(), None, None).unwrap_err();
+            assert!(!stale.exists(), "control should pass preflight and run view::clear_left");
+            assert!(
+                err.contains("activation scales") || err.contains("--q4-direct-nic"),
+                "control should reach calibration gate: {err}"
+            );
+        }
+    }
+
+    /// A managed start without a Qwen4 alias on the command line keeps its Qwen4 selectors until the
+    /// registry has bound its models. Wrong values still fail before `pending` is read.
+    #[test]
+    fn managed_q4_selectors_wait_for_the_restored_owner() {
+        const KEY: &str = "GAUDIUM_MODEL_REGISTRY";
+        let reg = std::env::var(KEY).unwrap_or_else(|_| {
+            let name = format!("gaudium-reg-q4-late-owner-{}", std::process::id());
+            std::env::temp_dir().join(name).to_str().unwrap().to_string()
+        });
+        if alone_with(&[(KEY, &reg)]).is_some() {
+            return;
+        }
+        let (root, _, _, _, q3_h6, common_h6, mut cfg) = direct_site("q4-late-owner");
+        let reg = Dir(PathBuf::from(reg));
+        fs::create_dir_all(&reg.0).unwrap();
+        fs::write(reg.0.join("roots"), root.0.join("models").to_str().unwrap()).unwrap();
+        let cache_dir = root.0.join("cache");
+        let stale = crate::weight_patch::view::place(Some(&cache_dir)).join("gaudium-edited-stale");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("in-use"), b"").unwrap();
+        cfg.cache_dir = Some(cache_dir);
+        cfg.vision = false;
+        cfg.kernels_dir = PathBuf::new();
+        let ids = ["first".to_string()];
+        let q4 = root.0.join("models/q4");
+        let late = |lanes: u64| {
+            format!(r#"{{"id":"late","path":"{}","draft":"","context":8192,"parallel":{lanes}}}"#, q4.display())
+        };
+        let (pending, trial) = (reg.0.join("pending"), reg.0.join("trial"));
+        let start = |reader, schedule, line: &str| {
+            let _ = fs::remove_file(&trial);
+            fs::write(&pending, line).unwrap();
+            let defaults = DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() };
+            crate::server::run_routed_server_with_defaults(
+                cfg.clone(), q3_owner(&ids, q3_h6.clone()), defaults, reader, schedule,
+            )
+            .unwrap_err()
+        };
+
+        for (reader, schedule, needle) in [
+            (None, Some("bogus"), "--q4-direct-plan needs"),
+            (Some("bogus"), None, "--q4-direct-g2r1 needs"),
+            (None, Some("token"), "--q4-direct-plan token needs --q4-direct-g2r1 reports"),
+        ] {
+            let err = start(reader, schedule, &late(1));
+            assert!(err.contains(needle), "{reader:?} {schedule:?}: {err}");
+            assert!(pending.exists() && !trial.exists(), "a wrong value must not consume pending");
+        }
+
+        // The restored alias decides by its own lanes.
+        let err = start(Some("reports"), Some("token"), &late(2));
+        assert!(err.contains("Direct alias late") && err.contains("Qwen4 Direct batch"), "{err}");
+        assert!(!pending.exists() && trial.exists() && stale.exists());
+        // One lane takes the pair, so its admission gets as far as reading the missing kernels.
+        let err = start(Some("reports"), Some("token"), &late(1));
+        assert!(err.contains("Direct alias late: read ") && err.contains(".o:"), "{err}");
+        assert!(!pending.exists() && trial.exists());
+
+        // No restored alias takes the pair: the start is refused before calibration. (The mock engine
+        // skips only the weight patches, which the library tests keep for a model that is not here.)
+        cfg.mock_engine = Some(60.0);
+        let _ = fs::remove_file(&trial);
+        fs::write(&pending, "").unwrap();
+        let defaults = DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() };
+        let err = crate::server::run_routed_server_with_defaults(
+            cfg, q3_owner(&ids, q3_h6), defaults, Some("reports"), Some("token"),
+        )
+        .unwrap_err();
+        assert!(err.contains("Qwen4") && err.contains("require"), "{err}");
     }
 
     /// Finding 1: an accepted deferred alias whose checkpoint changes to an unsupported geometry
@@ -1252,6 +1774,170 @@ mod direct_binding {
         assert_eq!(own.kv_fp8_values, Some(false));
     }
 
+    /// The shared management registration handler (`registry::handle_in`) enforces Qwen4
+    /// reader/schedule controls with CLI-over-registration lane precedence before invoking
+    /// the lane preflight callback, publishing `pending`/`chosen`, or mutating scoped policy.
+    #[test]
+    fn management_handler_enforces_q4_controls_before_preflight_and_pending() {
+        let (root, reg, _q3_dir, _mg_dir, _q3_h6, common_h6, _) = direct_site("handler-q4-opts");
+        let q4_dir = root.0.join("models/q4");
+        let q4_fp8_dir = root.0.join("models/q4-fp8-first");
+        crate::engine::qwen4::direct::fp8_request(&q4_fp8_dir);
+        let _ = fs::remove_file(q4_fp8_dir.join("act.txt"));
+        fs::copy(q4_dir.join("tokenizer.json"), q4_fp8_dir.join("tokenizer.json")).unwrap();
+        fs::copy(q4_dir.join("model.safetensors"), q4_fp8_dir.join("model.safetensors")).unwrap();
+        let mut e = build_embed_harness(&[("q4-one", false, None)], 65_536, 64, 1, Vec::new(), None);
+        {
+            let state = Arc::get_mut(&mut e.h.state).unwrap();
+            state.cfg.mock_engine = None;
+            state.cfg.kernels_dir = PathBuf::new();
+            state.cfg.vision = false;
+            state.cfg.max_ctx = 65_536;
+            state.cfg.models = vec![ModelSpecEntry { id: "q4-one".into(), dir: q4_dir.clone() }];
+            state.cfg.per_model = vec![
+                (
+                    "q4-one".into(),
+                    ModelRunOptions { max_ctx: Some(4096), parallel: Some(1), ..Default::default() },
+                ),
+                (
+                    "q4-cli-batch".into(),
+                    ModelRunOptions { parallel: Some(2), ..Default::default() },
+                ),
+                (
+                    "q4-cli-single".into(),
+                    ModelRunOptions { parallel: Some(1), ..Default::default() },
+                ),
+                (
+                    "q4-fp8-batch".into(),
+                    ModelRunOptions {
+                        precision: Some(crate::engine::fp8_graph::WeightPrecision::Fp8),
+                        ..Default::default()
+                    },
+                ),
+            ];
+            state.comparison = Some(crate::server::direct::Comparison::Aliases(BTreeMap::from([(
+                "q4-one".into(),
+                crate::server::direct::Route::Qwen4 {
+                    h6: common_h6.clone(),
+                    profile: None,
+                    bytes: 1,
+                },
+            )])));
+        }
+        let req = crate::server::http_io::HttpRequest {
+            method: "POST".into(),
+            target: "/v1/chat/completions/control".into(),
+            path: "/v1/chat/completions/control".into(),
+            query: HashMap::new(),
+            headers: HashMap::from([
+                ("content-type".into(), "application/json".into()),
+                ("sec-fetch-site".into(), "same-origin".into()),
+            ]),
+            body: Vec::new(),
+            streamed: None,
+        };
+        let ids = ["q4-one".to_string()];
+        let owners = [
+            None,
+            Some(DirectAliases { ids: &ids, h6: common_h6, profile: None }),
+            None, None, None, None,
+        ];
+        let sel_token = Selection::from_owners(
+            &owners,
+            DirectDefaults::default(),
+            Some("reports"),
+            Some("token"),
+        );
+
+        let preflight_calls = std::cell::Cell::new(0usize);
+        let counting_preflight = || -> Result<(), String> {
+            preflight_calls.set(preflight_calls.get() + 1);
+            Ok(())
+        };
+
+        // 1. Multi-lane registration (JSON `parallel: 2`, CLI `--parallel q4-cli-batch=2`
+        // overriding JSON `parallel: 1`, and first-load FP8 2-lane) fails closed under explicit
+        // reports+token before invoking the lane preflight callback, publishing pending/chosen,
+        // or leaking `several_models`.
+        let _scoped = crate::server::direct::scope_selection(&sel_token);
+        crate::nic::options::planned_apart(|| {
+            crate::nic::options::set_several_models(false);
+            let notes_before = crate::nic::options::load_notes();
+            for (id, dir, json_par) in [
+                ("q4-batch", &q4_dir, 2),
+                ("q4-cli-batch", &q4_dir, 1),
+                ("q4-fp8-batch", &q4_fp8_dir, 2),
+            ] {
+                let body = json::parse_json(&format!(
+                    r#"{{"action":"register","id":"{id}","path":"{}","draft":"","context":8192,"parallel":{json_par}}}"#,
+                    dir.display()
+                ))
+                .unwrap();
+                let out = Arc::new(Mutex::new(Vec::new()));
+                let mut conn = crate::server::conn::Conn::memory(Arc::clone(&out));
+                crate::server::registry::handle_in(
+                    &e.h.state, &req, true, &mut conn, "register", &body, &reg, &counting_preflight,
+                );
+                let reply = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+                assert!(reply.starts_with("HTTP/1.1 400"), "{id}: {reply}");
+                assert!(
+                    reply.contains(&format!("Direct alias {id}")) && reply.contains("Qwen4 Direct batch"),
+                    "{id}: {reply}"
+                );
+                assert_eq!(preflight_calls.get(), 0, "{id} must reject before preflight callback");
+                assert!(!reg.join("pending").exists() && !reg.join("chosen").exists());
+                assert!(!crate::nic::options::several_models());
+                assert_eq!(crate::nic::options::load_notes(), notes_before);
+            }
+        });
+
+        // 2. CLI `--parallel q4-cli-single=1` overriding JSON `parallel: 2` passes Qwen4 reader/schedule
+        // validation as 1-lane (reaching kernel-object planning rather than a batch refusal) with
+        // zero lane-preflight invocations.
+        let cli_single_body = json::parse_json(&format!(
+            r#"{{"action":"register","id":"q4-cli-single","path":"{}","draft":"","context":4096,"parallel":2}}"#,
+            q4_dir.display()
+        ))
+        .unwrap();
+        let out_single = Arc::new(Mutex::new(Vec::new()));
+        let mut conn_single = crate::server::conn::Conn::memory(Arc::clone(&out_single));
+        crate::server::registry::handle_in(
+            &e.h.state, &req, true, &mut conn_single, "register", &cli_single_body, &reg, &counting_preflight,
+        );
+        let reply_single = String::from_utf8(out_single.lock().unwrap().clone()).unwrap();
+        assert!(
+            reply_single.starts_with("HTTP/1.1 200") || reply_single.contains("direct_embedp_gaudi2.o"),
+            "CLI --parallel=1 override should pass reader/schedule validation: {reply_single}"
+        );
+        assert_eq!(preflight_calls.get(), 0, "1-lane Qwen4 must not invoke multi-lane firmware preflight");
+        let _ = fs::remove_file(reg.join("pending"));
+        let _ = fs::remove_file(reg.join("chosen"));
+
+        // 3. Bogus or diagnostic server selection fails before preflight or publishing pending.
+        drop(_scoped);
+        for (reader, schedule, needle) in [
+            (None, Some("bogus"), "--q4-direct-plan needs"),
+            (Some("reports"), Some("windowed"), "(1-lane)"),
+        ] {
+            let bad_sel = Selection::from_owners(&owners, DirectDefaults::default(), reader, schedule);
+            let _bad = crate::server::direct::scope_selection(&bad_sel);
+            let body = json::parse_json(&format!(
+                r#"{{"action":"register","id":"q4-bad","path":"{}","draft":"","context":4096,"parallel":1}}"#,
+                q4_dir.display()
+            ))
+            .unwrap();
+            let out = Arc::new(Mutex::new(Vec::new()));
+            let mut conn = crate::server::conn::Conn::memory(Arc::clone(&out));
+            crate::server::registry::handle_in(
+                &e.h.state, &req, true, &mut conn, "register", &body, &reg, &counting_preflight,
+            );
+            let reply = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+            assert!(reply.starts_with("HTTP/1.1 400") && reply.contains(needle), "{reply}");
+            assert_eq!(preflight_calls.get(), 0);
+            assert!(!reg.join("pending").exists() && !reg.join("chosen").exists());
+        }
+    }
+
     /// Saved context overrides must not make `--ghost-drafts` admission order-dependent when
     /// another accepted alias fails Phase 2 and is removed, shrinking the server to one model.
     #[test]
@@ -1387,6 +2073,7 @@ mod direct_binding {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let (root, reg, q3_dir, _mg_dir, _q3_h6, common_h6, mut base) = direct_site("multi-ctrl");
+        let q4_dir = root.0.join("models/q4");
         let emb_dir = root.0.join("models/q3-emb");
         let emb_cfg = QWEN3_CFG
             .replace("Qwen3ForCausalLM", "Qwen3VLForEmbedding")
@@ -1396,7 +2083,7 @@ mod direct_binding {
 
         let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
         let probes = AtomicUsize::new(0);
-        let err_cap = |_cfg: &ServerConfig| -> Result<Option<u64>, String> {
+        let err_cap = |_cfg: &ServerConfig, _id: &str| -> Result<Option<u64>, String> {
             probes.fetch_add(1, Ordering::Relaxed);
             Err(ambiguous.into())
         };
@@ -1467,6 +2154,20 @@ mod direct_binding {
             .unwrap_err();
         assert!(err.contains(ambiguous), "{err}");
 
+        // 4b. An accepted entry is no worse for it: the start fails, and neither the alias nor its saved
+        // context is skipped. The next start with a readable card has both.
+        let saved_ctx = r#"{"context":8192,"id":"reg-q3"}"#;
+        for lines in [valid_line.clone(), format!("{valid_line}\n{saved_ctx}")] {
+            publish(&reg, "active", &format!("{lines}\n")).unwrap();
+            let mut kept = base.clone();
+            let mut kept_sel = Selection::from_owners(&empty_owners, defaults.clone(), None, None);
+            let err = restore_from_with_capacity(&mut kept, &reg, Some(&mut kept_sel), &err_cap).unwrap_err();
+            assert!(err.contains("Direct alias reg-q3: ") && err.contains(ambiguous), "{err}");
+            assert!(kept.models.is_empty() && kept_sel.owner_for("reg-q3").is_none());
+            assert_eq!(restore_from_with(&mut kept, &reg, Some(&mut kept_sel)), Ok(false));
+            assert_eq!(ids_of(&kept), ["reg-q3"]);
+        }
+
         // 5. Live registration (`add_with_capacity`): wrong option first, valid plan still rejects.
         let emb_req = json::parse_json(&emb_line).unwrap();
         let mut reg_sel = Selection::from_owners(&empty_owners, two_card_defaults, None, None);
@@ -1513,7 +2214,7 @@ mod direct_binding {
                 ..Default::default()
             },
         ));
-        let mut p2_sel = Selection::from_owners(&empty_owners, defaults, None, None);
+        let mut p2_sel = Selection::from_owners(&empty_owners, defaults.clone(), None, None);
         p2_sel.bind_added(&mut phase2_cfg, "reg-q3", &q3_dir).unwrap();
         let _scoped = crate::server::direct::scope_selection(&p2_sel);
         let bad_p2 = crate::server::context::check_with(&phase2_cfg, "reg-q3", Err(ambiguous.into()))
@@ -1523,6 +2224,100 @@ mod direct_binding {
         let ok_p2 = crate::server::context::check_with(&phase2_cfg, "reg-q3", Err(ambiguous.into()))
             .unwrap_err();
         assert!(ok_p2.contains(ambiguous), "{ok_p2}");
+        drop(_scoped);
+
+        // 7. Qwen4 preflight runs BEFORE ambiguous card-control HBM probing in restore, live
+        // registration, and Phase 2 checks, while valid multi-lane Qwen4 still fails closed on it.
+        let q4_batch_line = format!(
+            r#"{{"id":"reg-q4-batch","path":"{}","draft":"","context":8192,"parallel":2}}"#,
+            q4_dir.display()
+        );
+        let q4_batch_req = json::parse_json(&q4_batch_line).unwrap();
+        let mut q4_base = base.clone();
+        q4_base.vision = false;
+        q4_base.kernels_dir = PathBuf::new();
+
+        // Pending & live 2-lane Qwen4 under explicit reports+token fail in bind_added with 0 probes.
+        let probes_before = probes.load(Ordering::Relaxed);
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &format!("{q4_batch_line}\n")).unwrap();
+        let mut q4_tok_sel =
+            Selection::from_owners(&empty_owners, defaults.clone(), Some("reports"), Some("token"));
+        let err = restore_from_with_capacity(&mut q4_base.clone(), &reg, Some(&mut q4_tok_sel), &err_cap)
+            .unwrap_err();
+        assert!(err.contains("Direct alias reg-q4-batch") && err.contains("Qwen4 Direct batch"), "{err}");
+        let mut q4_live_tok_sel =
+            Selection::from_owners(&empty_owners, defaults.clone(), Some("reports"), Some("token"));
+        let err = add_with_capacity(
+            &mut q4_base.clone(),
+            &reg,
+            &q4_batch_req,
+            Some(&mut q4_live_tok_sel),
+            true,
+            &err_cap,
+        )
+        .unwrap_err();
+        assert!(err.contains("Direct alias reg-q4-batch") && err.contains("Qwen4 Direct batch"), "{err}");
+        // Accepted active 2-lane Qwen4 skipped under reports+token also performs 0 HBM probes.
+        publish(&reg, "active", &format!("{q4_batch_line}\n")).unwrap();
+        let mut q4_skip_cfg = q4_base.clone();
+        let mut q4_skip_sel =
+            Selection::from_owners(&empty_owners, defaults.clone(), Some("reports"), Some("token"));
+        assert_eq!(
+            restore_from_with_capacity(&mut q4_skip_cfg, &reg, Some(&mut q4_skip_sel), &err_cap),
+            Ok(false)
+        );
+        assert!(q4_skip_cfg.models.is_empty());
+        assert_eq!(
+            probes.load(Ordering::Relaxed),
+            probes_before,
+            "rejected/skipped Qwen4 reader/schedule must never probe card capacity"
+        );
+
+        // Valid selector-free 2-lane Qwen4 pending & live registrations still fail closed on ambiguous HBM.
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &format!("{q4_batch_line}\n")).unwrap();
+        let mut q4_ok_sel = Selection::from_owners(&empty_owners, defaults.clone(), None, None);
+        let err = restore_from_with_capacity(&mut q4_base.clone(), &reg, Some(&mut q4_ok_sel), &err_cap)
+            .unwrap_err();
+        assert!(err.contains(ambiguous), "{err}");
+        let mut q4_live_ok_sel = Selection::from_owners(&empty_owners, defaults, None, None);
+        let err = add_with_capacity(
+            &mut q4_base.clone(),
+            &reg,
+            &q4_batch_req,
+            Some(&mut q4_live_ok_sel),
+            true,
+            &err_cap,
+        )
+        .unwrap_err();
+        assert!(err.contains(ambiguous), "{err}");
+
+        // Phase 2 `context::check_with` reports bogus Qwen4 plan BEFORE ambiguous HBM.
+        let mut q4_p2_cfg = q4_base;
+        q4_p2_cfg.models.push(ModelSpecEntry {
+            id: "q4-existing".into(),
+            dir: q4_dir,
+        });
+        q4_p2_cfg.per_model.push((
+            "q4-existing".into(),
+            ModelRunOptions {
+                max_ctx: Some(8192),
+                parallel: Some(2),
+                ..Default::default()
+            },
+        ));
+        let q4_ids = ["q4-existing".to_string()];
+        let q4_owners = [
+            None,
+            Some(DirectAliases { ids: &q4_ids, h6: common_h6, profile: None }),
+            None, None, None, None,
+        ];
+        let q4_bad_p2_sel = Selection::from_owners(&q4_owners, DirectDefaults::default(), None, Some("bogus"));
+        let _scoped_q4 = crate::server::direct::scope_selection(&q4_bad_p2_sel);
+        let err = crate::server::context::check_with(&q4_p2_cfg, "q4-existing", Err(ambiguous.into()))
+            .unwrap_err();
+        assert!(err.contains("--q4-direct-plan needs"), "{err}");
     }
 
     /// Non-`GAUDIUM_*` marker for isolated child re-execution in host tests.
@@ -1536,6 +2331,7 @@ mod direct_binding {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .env_remove("GAUDIUM_FP8_ACT")
             .env_remove("GAUDIUM_CARDS")
+            .env_remove(crate::engine::multi_card::seat::LAUNCH)
             .env_remove("IG_PCI")
             .envs(vars.iter().copied())
             .args(["--exact", std::thread::current().name().unwrap()])
@@ -1549,8 +2345,223 @@ mod direct_binding {
         cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.max_ctx)
     }
 
+    #[test]
+    fn occupied_port_leaves_no_served_format_catalog() {
+        use std::net::TcpListener;
+
+        let (_root, _, _, _, h6, _, mut cfg) = direct_site("occupied-port");
+        let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = reservation.local_addr().unwrap();
+        cfg.host = addr.ip().to_string();
+        cfg.port = addr.port();
+        cfg.lazy = true;
+        cfg.mock_engine = Some(100.0);
+        let id = "occupied-port-q3";
+        cfg.models[0].id = id.into();
+        cfg.per_model[0].0 = id.into();
+        let ids = [id.into()];
+        let err = crate::server::run_routed_server(cfg, q3_owner(&ids, h6), None, None).unwrap_err();
+        assert!(err.contains(&format!("bind {addr}:")), "{err}");
+        assert!(crate::server::formats::served(id).is_none(), "failed start published its formats");
+        assert!(crate::server::direct::family_of(id).is_none(), "failed start published its owner");
+    }
+
     fn q3_owner(ids: &[String], h6: PathBuf) -> [Option<DirectAliases<'_>>; 6] {
         [Some(DirectAliases { ids, h6, profile: None }), None, None, None, None, None]
+    }
+
+    /// The memory check behind the restore refuses single models. Where the trial changed such a model, the start
+    /// ends, and the next one has its accepted settings.
+    #[test]
+    fn a_trial_is_not_confirmed_when_its_own_model_is_refused() {
+        use crate::server::direct::{Comparison, Route};
+        use crate::server::registry::{commit, restore_with};
+        if alone_with(&[(ALONE_KEY, "refused-trial")]).is_some() {
+            return;
+        }
+        let (base, model, mut cfg) = setup("registry-refused-trial");
+        cfg.max_ctx = 8192;
+        cfg.models.push(ModelSpecEntry { id: "other".into(), dir: model.0.clone() });
+        std::env::set_var("GAUDIUM_MODEL_REGISTRY", &base.0);
+        let saved = "{\"context\":4096,\"id\":\"other\"}\n";
+        publish(&base.0, "active", saved).unwrap();
+        let card = 100 << 30;
+        let start = |pending: &str, too_large: &str| {
+            publish(&base.0, "pending", pending).unwrap();
+            let mut cfg = cfg.clone();
+            restore_with(&mut cfg, None).unwrap();
+            let route = |id: &str| Route::Glimmer { h6: "unused".into(), profile: None, bytes: if id == too_large { card } else { 1 }, beside: None };
+            let routes = Comparison::Aliases(["first", "other"].map(|id| (id.to_string(), route(id))).into());
+            let refused = launch_checks(&cfg, Some(card), Some(&routes))?;
+            commit().unwrap();
+            Ok::<_, String>(refused.into_keys().collect::<Vec<_>>())
+        };
+        let active = || fs::read_to_string(base.0.join("active")).unwrap();
+        let changed = format!("{saved}{{\"context\":8192,\"id\":\"first\"}}\n");
+        let err = start(&changed, "first").unwrap_err();
+        assert!(err.contains("model registry: first needs"), "{err}");
+        assert!(start("", "other").is_err(), "a removed entry is a change too");
+        assert_eq!(active(), saved);
+        assert_eq!(start(&changed, "other").unwrap(), ["other"], "a model the trial did not touch is only left out");
+        assert_eq!(active(), changed);
+    }
+
+    #[test]
+    fn only_the_entries_of_a_refused_model_hold_a_trial_back() {
+        use crate::server::registry::check_changes;
+        let refused = Refusals::from([("first".to_string(), "does not fit".to_string())]);
+        let holds = |old: &str, new: &str| check_changes(old, new, &refused).is_err_and(|e| e.contains("does not fit"));
+        let (small, large) = (r#"{"id":"first","context":4096}"#, r#"{"id":"first","context":8192}"#);
+        let (other, head) = (r#"{"id":"other","context":4096}"#, r#"{"head":"new.dfusion","id":"First"}"#);
+        for (old, new) in [("", small), (small, ""), ("", head), (head, "")] {
+            assert!(holds(old, new), "{old} -> {new}");
+        }
+        assert!(holds(&format!("{small}\n{large}"), &format!("{large}\n{small}")), "the last one counts");
+        assert!(!holds(&format!("not json\n{small}"), &format!("{other}\n{small}")));
+        assert!(!holds(&format!("{small}\n{other}"), small));
+    }
+
+    /// A machine without a card, or one whose card is resetting, takes no load that a check of its size could
+    /// have refused: neither at a start nor while the server runs.
+    #[test]
+    fn no_live_check_passes_without_a_readable_default_card() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, NO_CARD, TEST_CARD_BYTES};
+        use crate::server::{context, direct, formats, registry::register};
+        type Check<'a> = (&'a str, Box<dyn Fn() -> Result<(), String> + 'a>);
+
+        if alone_with(&[(ALONE_KEY, "no-default-card")]).is_some() {
+            return;
+        }
+        let (root, reg, q3_dir, _, h6, _, mut cfg) = direct_site("no-default-card");
+        cfg.kernels_dir = root.0.clone();
+        let cfg = cfg;
+        let ids = ["first".to_string()];
+        let of = || Selection::from_owners(&q3_owner(&ids, h6.clone()), DirectDefaults::default(), None, None);
+        let line = add_line("new", &q3_dir, 8192);
+        let request = json::parse_json(&line).unwrap();
+        let fp8 = json::parse_json(r#"{"weights":"fp8","keys":"bf16","values":"bf16","drafter":"none","draft":null}"#).unwrap();
+        let state = build_embed_harness(&[("first", false, None)], 65_536, 64, 1, Vec::new(), None).h.state;
+        let absent = || TestFixture::from_cards(&[], Ok(None));
+        let readable = || TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES))],
+            Ok(Some("/dev/accel/accel_controlD0".into())),
+        );
+        let scoped = |check: &dyn Fn() -> Result<(), String>| {
+            let selection = of();
+            let _scope = direct::scope_selection(&selection);
+            check()
+        };
+        let add = |formats| register(&cfg, &reg, &request, Some(&mut of()), formats, &[], &|| Ok(())).map(drop);
+        let checks: [Check; 6] = [
+            ("registration", Box::new(|| add(None))),
+            ("registration with formats", Box::new(|| add(Some(&fp8)))),
+            ("change of context", Box::new(|| scoped(&|| context::check(&context::with(&cfg, "first", 16_384)?.0, "first").map(drop)))),
+            ("change of formats", Box::new(|| scoped(&|| formats::record(&cfg, "first", &formats::asked(&cfg, "first", &fp8, &[])?).map(drop)))),
+            ("context screen", Box::new(|| scoped(&|| context::describe(&state, &cfg, "first").map(drop)))),
+            ("formats screen", Box::new(|| scoped(&|| formats::describe(&cfg, "first", &fp8, &[]).map(drop)))),
+        ];
+        for (what, check) in &checks {
+            // (it passes with a card, so nothing else refuses it without one)
+            with_test_probes(readable(), check).unwrap_or_else(|e| panic!("{what} with a card: {e}"));
+            let err = with_test_probes(absent(), check).expect_err(what);
+            assert!(err.contains(NO_CARD), "{what}: {err}");
+        }
+
+        // A restore fails as a whole and keeps the accepted entry for the next start.
+        publish(&reg, "active", &format!("{line}\n")).unwrap();
+        let (mut restored, mut selection) = (cfg.clone(), of());
+        let err = with_test_probes(absent(), || restore_from_with(&mut restored, &reg, Some(&mut selection))).unwrap_err();
+        assert!(err.contains("Direct alias new") && err.contains(NO_CARD), "{err}");
+        assert_eq!(ids_of(&restored), ["first"]);
+        assert!(selection.owner_for("new").is_none());
+        assert_eq!(with_test_probes(readable(), || restore_from_with(&mut restored, &reg, Some(&mut selection))), Ok(false));
+        assert_eq!(ids_of(&restored), ["first", "new"]);
+
+        // A standalone server reaches its listener with a card only.
+        let reservation = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut alone = cfg.clone();
+        alone.host = "127.0.0.1".into();
+        alone.port = reservation.local_addr().unwrap().port();
+        alone.lazy = true;
+        alone.per_model.clear();
+        alone.max_ctx = 4096;
+        alone.parallel = 1;
+        let mut q4 = alone.clone();
+        q4.models = vec![ModelSpecEntry { id: "q4".into(), dir: root.0.join("models/q4") }];
+        let starts: [Check; 2] = [
+            ("--q3-direct", Box::new(|| direct::run_dspine_server(alone.clone(), &["--q3-direct"], h6.clone(), None))),
+            ("--q4-direct", Box::new(|| direct::run_direct_server(q4.clone(), &["--q4-direct"], h6.clone(), None, None, None))),
+        ];
+        for (what, start) in &starts {
+            let err = with_test_probes(absent(), start).unwrap_err();
+            assert!(err.contains(NO_CARD), "{what}: {err}");
+            let err = with_test_probes(readable(), start).unwrap_err();
+            assert!(err.contains("bind 127.0.0.1:"), "{what} with a card: {err}");
+        }
+    }
+
+    #[test]
+    fn lazy_start_requires_readable_default_card() {
+        use crate::engine::direct_hbm::{TestFixture, with_test_probes};
+        use std::net::TcpListener;
+
+        let (root, _, _, _, h6, _, mut cfg) = direct_site("review-default-card");
+        let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        cfg.host = "127.0.0.1".into();
+        cfg.port = reservation.local_addr().unwrap().port();
+        cfg.lazy = true;
+        cfg.kernels_dir = root.0.clone();
+        let ids = ["first".into()];
+        let err = with_test_probes(TestFixture::from_cards(&[], Ok(None)), || {
+            crate::server::run_routed_server(cfg.clone(), q3_owner(&ids, h6.clone()), None, None)
+        })
+        .unwrap_err();
+        assert!(err.contains("first") && err.contains("HBM size is unknown"), "{err}");
+
+        let readable = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(crate::engine::direct_hbm::TEST_CARD_BYTES))],
+            Ok(Some("/dev/accel/accel_controlD0".into())),
+        );
+        let err = with_test_probes(readable, || {
+            crate::server::run_routed_server(cfg, q3_owner(&ids, h6), None, None)
+        })
+        .unwrap_err();
+        assert!(err.contains(&format!("bind {}:", reservation.local_addr().unwrap())), "{err}");
+    }
+
+    #[test]
+    fn restored_stock_profile_authenticates_short_h6_with_readable_card() {
+        use crate::engine::direct_hbm::{TestFixture, with_test_probes};
+
+        let (root, reg, q3_dir, _, h6, _, mut cfg) = direct_site("short-h6");
+        publish(&reg, "active", &add_line("saved", &q3_dir, 4096)).unwrap();
+        cfg.models.clear();
+        cfg.per_model.clear();
+        cfg.lazy = true;
+        cfg.kernels_dir = root.0.clone();
+        let defaults = DirectDefaults {
+            h6: Some(h6),
+            stock_nic: Some(root.0.clone()),
+            ..Default::default()
+        };
+        let run = |card| with_test_probes(card, || {
+            let mut cfg = cfg.clone();
+            let mut selection = Selection::from_owners(&Default::default(), defaults.clone(), None, None);
+            restore_from_with(&mut cfg, &reg, Some(&mut selection))?;
+            crate::server::run_routed_server(cfg, selection.as_owners(), None, None)
+        });
+
+        let node = || Ok(Some("/dev/accel/accel_controlD0".into()));
+        let unreadable = TestFixture::from_cards(&[], node());
+        let err = run(unreadable).unwrap_err();
+        assert!(err.contains("saved") && err.contains("the driver did not answer"), "{err}");
+
+        let readable = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(crate::engine::direct_hbm::TEST_CARD_BYTES))],
+            node(),
+        );
+        let err = run(readable).unwrap_err();
+        assert!(err.contains("invalid Direct H6 extent"), "{err}");
     }
 
     /// A newly chosen DFusion file that its model cannot take ends the trial, also where the kept model has a saved
@@ -1657,6 +2668,7 @@ mod direct_binding {
         let two = crate::engine::nemochonk::cards::pci::parse_pci_list(TWO).unwrap();
         let route = crate::server::direct::Route::NemoChonk {
             alias: "nano".into(), h6: common_h6.clone(), profile: None, bytes: 1, per_card_bytes: vec![1, 1],
+            per_card_usable: vec![1, 1],
             formats: crate::engine::nemochonk::cards::stage_loader::StageFormats::BF16, cards: two,
             transport: crate::engine::nemochonk::cards::transport::TransportConfig::default().kind, options_off: Vec::new(),
         };
@@ -1672,6 +2684,146 @@ mod direct_binding {
             crate::engine::nemochonk::runtime::engine::open_live_for_alias(&engine, &common_h6, Some((queue.owner.as_str(), queue.dir.as_path())), None, "nano"),
             Err(e) if e == ONE_QUEUE
         ));
+    }
+
+    /// Environment-selected replicas (`GAUDIUM_CARDS`) on non-NemoChonk Direct aliases must be
+    /// enforced during early admission (`cards_of`, `check_model_cards`, `add_with_capacity`,
+    /// `restore_from_with_capacity`) — refusing multi-card queues, multi-card embeddings, and
+    /// missing launchers — while an explicit per-alias `--cards` overrides `GAUDIUM_CARDS`.
+    #[test]
+    fn env_selected_replicas_enforce_early_admission_and_respect_explicit_overrides() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::engine::multi_card::seat::LAUNCH;
+        use crate::server::{
+            card_queue::tests::test_config,
+            cards_of, check_model_cards,
+            direct::ONE_QUEUE,
+            registry::{add_with_capacity, restore_from_with_capacity},
+        };
+        const TWO: &str = "01:00.0,02:00.0";
+        const LAUNCHER: &str = "card-launch --only {pci} --";
+        if std::env::var_os(ALONE_KEY).is_none() {
+            assert!(alone_with(&[(ALONE_KEY, "env-replicas-launched"), ("GAUDIUM_CARDS", TWO), (LAUNCH, LAUNCHER)]).is_some());
+            assert!(alone_with(&[(ALONE_KEY, "env-replicas-nolaunch"), ("GAUDIUM_CARDS", TWO)]).is_some());
+            return;
+        }
+        let mode = std::env::var(ALONE_KEY).unwrap();
+        let (root, reg, _q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site(&mode);
+        let gemma_dir = root.0.join("models/gemma-env");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+        let spec = crate::engine::model_spec(&gemma_dir).unwrap();
+        let queue = test_config(&root.0);
+        cfg.models.push(ModelSpecEntry { id: "gemma".into(), dir: gemma_dir.clone() });
+        cfg.per_model.push((
+            "gemma".into(),
+            ModelRunOptions {
+                direct_family: Some(ModelFamily::Gemma4),
+                max_ctx: Some(8192),
+                parallel: Some(1),
+                ..Default::default()
+            },
+        ));
+        cfg.per_model[0].1.cards = Some("01:00.0".into());
+
+        if mode == "env-replicas-nolaunch" {
+            let err = check_model_cards(&cfg, "gemma", &spec).unwrap_err();
+            assert!(err.contains(LAUNCH), "missing launcher for GAUDIUM_CARDS must fail early: {err}");
+            return;
+        }
+
+        // 1. With one-card queue and NO explicit `--cards` on Gemma, `GAUDIUM_CARDS=01:00.0,02:00.0`
+        //    is refused at early admission (cards_of, check_model_cards, add, restore).
+        let mut queued = cfg.clone();
+        queued.card_queue = Some(queue);
+        assert!(cards_of(&queued, "gemma").unwrap_err().contains(ONE_QUEUE));
+        assert!(check_model_cards(&queued, "gemma", &spec).unwrap_err().contains(ONE_QUEUE));
+
+        let ids = ["first".to_string()];
+        let defaults = DirectDefaults { h6: Some(common_h6), ..Default::default() };
+        let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), defaults.clone(), None, None);
+        let gemma_line = add_line("gemma", &gemma_dir, 8192);
+        let gemma_req = json::parse_json(&gemma_line).unwrap();
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES)), ("02:00.0", 1, Some(TEST_CARD_BYTES))],
+            Err("this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL".into()),
+        );
+        with_test_probes(fixture, || {
+            let mut reg_base = queued.clone();
+            reg_base.models.retain(|m| m.id != "gemma");
+            reg_base.per_model.retain(|(k, _)| k != "gemma");
+            let add_err = add_with_capacity(
+                &mut reg_base.clone(),
+                &reg,
+                &gemma_req,
+                Some(&mut of()),
+                true,
+                &crate::server::context::capacity_for,
+            )
+            .unwrap_err();
+            assert!(add_err.contains(ONE_QUEUE), "add must reject env replicas under queue: {add_err}");
+
+            publish(&reg, "active", "").unwrap();
+            publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
+            let restore_err = restore_from_with_capacity(
+                &mut reg_base.clone(),
+                &reg,
+                Some(&mut of()),
+                &crate::server::context::capacity_for,
+            )
+            .unwrap_err();
+            assert!(restore_err.contains(ONE_QUEUE), "restore must reject env replicas under queue: {restore_err}");
+
+            // 2. Explicit single-card `--cards 01:00.0` overrides `GAUDIUM_CARDS=01:00.0,02:00.0`
+            //    and passes early admission even under the one-card queue.
+            let mut overridden = queued.clone();
+            overridden.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.cards =
+                Some("01:00.0".into());
+            assert_eq!(cards_of(&overridden, "gemma"), Ok(1));
+            assert_eq!(check_model_cards(&overridden, "gemma", &spec).unwrap().3, 1);
+
+            let mut reg_override = reg_base.clone();
+            reg_override.per_model.push((
+                "gemma".into(),
+                ModelRunOptions { cards: Some("01:00.0".into()), ..Default::default() },
+            ));
+            add_with_capacity(
+                &mut reg_override.clone(),
+                &reg,
+                &gemma_req,
+                Some(&mut of()),
+                true,
+                &crate::server::context::capacity_for,
+            )
+            .unwrap();
+            publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
+            assert_eq!(
+                restore_from_with_capacity(
+                    &mut reg_override.clone(),
+                    &reg,
+                    Some(&mut of()),
+                    &crate::server::context::capacity_for,
+                ),
+                Ok(true)
+            );
+        });
+
+        // 3. Without a card queue, `cards_of` counts both env replicas, refuses multi-card
+        //    embedding aliases, allows explicit single-card override, and fails closed on empty `--cards`.
+        assert_eq!(cards_of(&cfg, "gemma"), Ok(2));
+        let mut emb_cfg = cfg.clone();
+        emb_cfg.embeddings = true;
+        let emb_err = check_model_cards(&emb_cfg, "gemma", &spec).unwrap_err();
+        assert!(emb_err.contains("an embedding model runs on one card"), "{emb_err}");
+        emb_cfg.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.cards =
+            Some("01:00.0".into());
+        assert_eq!(check_model_cards(&emb_cfg, "gemma", &spec).unwrap().3, 1);
+
+        let mut empty_override = cfg.clone();
+        empty_override.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.cards =
+            Some(String::new());
+        assert!(cards_of(&empty_override, "gemma").unwrap_err().contains("empty"));
     }
 
     /// Qwen3 with every dense matrix in FP8 and no table of scales, which a start measures first.
@@ -1723,12 +2875,12 @@ mod direct_binding {
         let request = json::parse_json(&line).unwrap();
         let small = before / 2;
         for (room, fits) in [(card, true), (small, false)] {
-            let got = add_with_capacity(&mut cfg.clone(), &reg, &request, Some(&mut of()), true, &|_| Ok(Some(room)));
+            let got = add_with_capacity(&mut cfg.clone(), &reg, &request, Some(&mut of()), true, &|_, _| Ok(Some(room)));
             assert_eq!(got.is_ok(), fits, "{got:?}");
             assert!(got.err().is_none_or(|e| e.contains("card memory") || e.contains("does not fit")));
         }
         publish(&reg, "pending", &kept("bf16")).unwrap();
-        assert!(restore_from_with_capacity(&mut cfg.clone(), &reg, Some(&mut of()), &|_| Ok(Some(small))).is_err());
+        assert!(restore_from_with_capacity(&mut cfg.clone(), &reg, Some(&mut of()), &|_, _| Ok(Some(small))).is_err());
 
         // a server that gets its card from a queue measures nothing, so there the table is missing
         let mut queued = cfg.clone();
@@ -1771,7 +2923,12 @@ mod direct_binding {
             steps.borrow_mut().clear();
             measured.set(0);
             measure_first(cfg, &owners, [None, None], &|| { steps.borrow_mut().push("firmware"); lanes.clone() },
-                &|_| { steps.borrow_mut().push("card"); room.clone() },
+                &|_, _| {
+                    if steps.borrow().last() != Some(&"card") {
+                        steps.borrow_mut().push("card");
+                    }
+                    room.clone()
+                },
                 &|_, _, shared| {
                     steps.borrow_mut().push("measure");
                     measured.set(measured.get() + 1);
@@ -1782,7 +2939,7 @@ mod direct_binding {
         assert_eq!(*steps.borrow(), ["card", "firmware", "measure"]);
         assert!(run(&cfg, Err("bad firmware".into()), Ok(Some(card))).unwrap_err().contains("bad firmware"));
         assert_eq!(measured.get(), 0);
-        assert_eq!(run(&cfg, Ok(()), Err("8 cards".into())).unwrap_err(), "8 cards");
+        assert!(run(&cfg, Ok(()), Err("8 cards".into())).unwrap_err().contains("8 cards"));
         assert_eq!(measured.get(), 0);
         // another alias with an option no start takes
         let mut wrong = cfg.clone();
@@ -1801,6 +2958,80 @@ mod direct_binding {
         queued.card_queue = Some(crate::server::card_queue::tests::test_config(&root.0));
         assert!(run(&queued, Ok(()), Ok(Some(card))).unwrap_err().contains("by hand"));
         assert_eq!(*steps.borrow(), ["measure"]);
+    }
+
+    /// An FP8 alias without scales that names a missing PCI card is refused by per-alias capacity
+    /// resolution with zero calibration calls; a valid PCI card passes that alias's own `cards` to
+    /// the calibration callback.
+    #[test]
+    fn measure_first_refuses_missing_pci_card_before_measuring() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::engine::multi_card::pci::PciAddr;
+        use crate::server::direct::measure_first;
+        use std::cell::{Cell, RefCell};
+
+        if alone_with(&[(ALONE_KEY, "fp8-pci-start")]).is_some() {
+            return;
+        }
+        let (_root, _reg, q3_dir, _mg_dir, q3_h6, _common_h6, mut cfg) = direct_site("measure-first-pci");
+        cfg.per_model[0].1.cards = Some("01:00.0".into());
+        first_fp8(&mut cfg, "fp8");
+        cfg.models.push(ModelSpecEntry { id: "fp8".into(), dir: q3_dir });
+        cfg.per_model[1].1.max_ctx = Some(8192);
+        cfg.per_model[1].1.cards = Some("09:00.0".into());
+
+        let q3 = ["first".to_string(), "fp8".to_string()];
+        let owners = q3_owner(&q3, q3_h6);
+        crate::server::direct::prepare(&mut cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+        assert!(crate::engine::first_scales::needed(&engine_of(&cfg, "fp8")));
+
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES))],
+            Err("this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL".into()),
+        );
+        let measured = Cell::new(0usize);
+        let seen_cards = RefCell::new(Vec::<Option<String>>::new());
+        let miss = PciAddr::parse("09:00.0").unwrap().canonical();
+
+        with_test_probes(fixture, || {
+            let err = measure_first(
+                &cfg,
+                &owners,
+                [None, None],
+                &|| Ok(()),
+                &crate::server::context::capacity_for,
+                &|c, _, _| {
+                    measured.set(measured.get() + 1);
+                    seen_cards.borrow_mut().push(c.cards.clone());
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("fp8") && err.contains(&miss) && err.contains("not found"),
+                "expected alias + missing PCI error, got: {err}"
+            );
+            assert_eq!(measured.get(), 0, "calibration must never run on a missing PCI card");
+
+            // Switching fp8 to the present 96 GiB card runs calibration once with fp8's own cards.
+            cfg.per_model[1].1.cards = Some("01:00.0".into());
+            let left = measure_first(
+                &cfg,
+                &owners,
+                [None, None],
+                &|| Ok(()),
+                &crate::server::context::capacity_for,
+                &|c, _, _| {
+                    measured.set(measured.get() + 1);
+                    seen_cards.borrow_mut().push(c.cards.clone());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(left.is_empty());
+            assert_eq!(measured.get(), 1);
+            assert_eq!(*seen_cards.borrow(), vec![Some("01:00.0".to_string())]);
+        });
     }
 
     /// The kept drafter of an entry counts only where the command line names no other and no own MTP head; a
@@ -1881,7 +3112,7 @@ mod direct_binding {
         // Ambiguous multi-card capacity reports format and preflight errors first, still fails
         // closed on valid formats, and never leaks `several_models` policy on speculative registration.
         let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
-        let err_cap = |_: &ServerConfig| -> Result<Option<u64>, String> { Err(ambiguous.into()) };
+        let err_cap = |_: &ServerConfig, _: &str| -> Result<Option<u64>, String> { Err(ambiguous.into()) };
         crate::nic::options::planned_apart(|| {
             crate::nic::options::set_several_models(false);
             let k8v4 = r#"{"weights":"fp8","keys":"fp8","values":"int4","drafter":"none","draft":null}"#;
@@ -1901,6 +3132,146 @@ mod direct_binding {
         let v = json::parse_json(&add_line("new", &q3_dir, 8192)).unwrap();
         let chosen = json::parse_json(&formats("fp8", "none")).unwrap();
         assert!(register(&mock, &reg, &v, None, Some(&chosen), &[], &|| Ok(())).unwrap_err().contains("Direct model"));
+    }
+
+    /// Startup catalog collection (`formats::collect_served` / `formats::each`) propagates the
+    /// thread-local scoped Direct selection to its worker threads, preserves nested scopes and
+    /// concurrent thread isolation, and rolls back cleanly without latching global `SELECTION`
+    /// or `SERVED` when `run_routed_server` fails.
+    #[test]
+    fn scoped_catalog_collection_propagates_selection_across_workers_nested_scopes_and_failed_startup() {
+        let (root, _reg, q3_dir, _mg_dir, q3_h6, common_h6, mut base) = direct_site("catalog-scope");
+        let q4_dir = root.0.join("models/q4");
+        base.kernels_dir = PathBuf::new();
+        base.vision = false;
+        base.parallel = 1;
+        base.models = vec![
+            ModelSpecEntry { id: "cat-q3".into(), dir: q3_dir.clone() },
+            ModelSpecEntry { id: "cat-q4".into(), dir: q4_dir.clone() },
+        ];
+        base.per_model = vec![
+            ("cat-q3".into(), ModelRunOptions { max_ctx: Some(4096), parallel: Some(1), ..Default::default() }),
+            ("cat-q4".into(), ModelRunOptions { max_ctx: Some(8192), parallel: Some(2), ..Default::default() }),
+        ];
+
+        let q3_ids = ["cat-q3".to_string()];
+        let q4_ids = ["cat-q4".to_string()];
+        let owners_both = [
+            Some(DirectAliases { ids: &q3_ids, h6: q3_h6.clone(), profile: None }),
+            Some(DirectAliases { ids: &q4_ids, h6: common_h6.clone(), profile: None }),
+            None, None, None, None,
+        ];
+        let owners_q3 = [
+            Some(DirectAliases { ids: &q3_ids, h6: q3_h6.clone(), profile: None }),
+            None, None, None, None, None,
+        ];
+        let owners_q4 = [
+            None,
+            Some(DirectAliases { ids: &q4_ids, h6: common_h6.clone(), profile: None }),
+            None, None, None, None,
+        ];
+        let sel_both = Selection::from_owners(&owners_both, DirectDefaults::default(), None, None);
+        let sel_q3 = Selection::from_owners(&owners_q3, DirectDefaults::default(), None, None);
+        let sel_q4 = Selection::from_owners(&owners_q4, DirectDefaults::default(), None, None);
+
+        let check_catalog_entry = |cfg: &ServerConfig, served: &HashMap<String, (crate::server::formats::Choice, Option<crate::engine::load_formats::Kind>)>, id: &str| {
+            let entry = served.get(id).unwrap_or_else(|| panic!("missing served formats for {id}"));
+            let fields = crate::server::formats::catalog_with(cfg, id, Some(entry));
+            let parsed = json::parse_json(&format!("{{{fields}}}")).unwrap();
+            assert!(
+                !matches!(parsed.get("formats"), None | Some(JsonValue::Null)),
+                "{id} catalog formats must not be null: {fields}"
+            );
+            assert!(
+                parsed.get("formatsLabel").and_then(JsonValue::as_str).is_some_and(|s| !s.is_empty()),
+                "{id} catalog formatsLabel must be a non-empty string: {fields}"
+            );
+        };
+
+        // 1. Scoped selection on startup thread propagates into `formats::each` worker threads
+        // for both aliases, with nested scopes restoring the outer scope on drop.
+        {
+            let _outer = crate::server::direct::scope_selection(&sel_both);
+            let both = crate::server::formats::collect_served(&base);
+            assert_eq!(both.len(), 2, "both Direct aliases must resolve through worker threads");
+            check_catalog_entry(&base, &both, "cat-q3");
+            check_catalog_entry(&base, &both, "cat-q4");
+
+            {
+                let _inner = crate::server::direct::scope_selection(&sel_q4);
+                let only_q4 = crate::server::formats::collect_served(&base);
+                assert!(only_q4.contains_key("cat-q4") && !only_q4.contains_key("cat-q3"));
+                check_catalog_entry(&base, &only_q4, "cat-q4");
+            }
+
+            let restored_outer = crate::server::formats::collect_served(&base);
+            assert!(restored_outer.contains_key("cat-q3") && restored_outer.contains_key("cat-q4"));
+        }
+        assert!(
+            crate::server::direct::scoped_selection_snapshot().is_none(),
+            "dropping nested guards must clear thread-local scoped selection"
+        );
+
+        // 2. Concurrent threads with distinct scoped selections isolate their spawned workers
+        // across `formats::each` without cross-talk or mutating process-wide `SELECTION`.
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for (sel, expected, absent) in [
+                (&sel_q3, "cat-q3", "cat-q4"),
+                (&sel_q4, "cat-q4", "cat-q3"),
+                (&sel_q3, "cat-q3", "cat-q4"),
+                (&sel_q4, "cat-q4", "cat-q3"),
+            ] {
+                let base = &base;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let _guard = crate::server::direct::scope_selection(sel);
+                    for _ in 0..3 {
+                        barrier.wait();
+                        let got = crate::server::formats::collect_served(base);
+                        assert!(
+                            got.contains_key(expected) && !got.contains_key(absent),
+                            "worker saw wrong scoped selection: expected {expected}, absent {absent}, got {:?}",
+                            got.keys().collect::<Vec<_>>()
+                        );
+                        check_catalog_entry(base, &got, expected);
+                    }
+                });
+            }
+        });
+
+        // 3. Failed `run_routed_server` startup (failing at `planned_routes` after entering
+        // `_startup_selection`) restores any outer thread-local scope and never latches
+        // `SELECTION` or `SERVED` with the failed alias.
+        let mut fail_cfg = base;
+        fail_cfg.mock_engine = Some(100.0);
+        fail_cfg.models = vec![ModelSpecEntry { id: "failed-startup-q3".into(), dir: q3_dir }];
+        fail_cfg.per_model = vec![(
+            "failed-startup-q3".into(),
+            ModelRunOptions { max_ctx: Some(2048), parallel: Some(1), ..Default::default() },
+        )];
+        let fail_ids = ["failed-startup-q3".to_string()];
+        let fail_owners = [
+            Some(DirectAliases { ids: &fail_ids, h6: q3_h6, profile: None }),
+            None, None, None, None, None,
+        ];
+        {
+            let _outer = crate::server::direct::scope_selection(&sel_q3);
+            let err = crate::server::run_routed_server(fail_cfg, fail_owners, None, None).unwrap_err();
+            assert!(err.contains("multiple of 4096"), "{err}");
+            assert_eq!(
+                crate::server::direct::family_of("cat-q3"),
+                Some(ModelFamily::Qwen35Dense),
+                "outer thread-local scope must survive failed startup"
+            );
+            assert_eq!(crate::server::direct::family_of("failed-startup-q3"), None);
+        }
+        assert!(crate::server::direct::scoped_selection_snapshot().is_none());
+        assert_eq!(crate::server::direct::family_of("failed-startup-q3"), None);
+        assert!(
+            crate::server::formats::served("failed-startup-q3").is_none(),
+            "failed startup must not latch SERVED"
+        );
     }
 
     /// An unusable default (first-load Qwen3.8 with `Fp8All`, no scale table, and a card queue)
@@ -1946,7 +3317,7 @@ mod direct_binding {
             fp8_req.get("formats"),
             &[],
             &|| Ok(()),
-            &|_| {
+            &|_, _| {
                 fp8_probes.set(fp8_probes.get() + 1);
                 Ok(Some(TEST_CARD_BYTES))
             },
@@ -1967,7 +3338,7 @@ mod direct_binding {
             bf16_req.get("formats"),
             &[],
             &|| Ok(()),
-            &|seen| {
+            &|seen, _| {
                 bf16_probes.set(bf16_probes.get() + 1);
                 let own = &seen.per_model.iter().find(|(k, _)| k == "q38").unwrap().1;
                 assert_eq!(own.precision, Some(WeightPrecision::Bf16), "capacity spy must see effective BF16 weights");
@@ -1987,7 +3358,7 @@ mod direct_binding {
         let mut restored = cfg.clone();
         let mut sel = of();
         assert_eq!(
-            restore_from_with_capacity(&mut restored, &reg, Some(&mut sel), &|seen| {
+            restore_from_with_capacity(&mut restored, &reg, Some(&mut sel), &|seen, _| {
                 restore_probes.set(restore_probes.get() + 1);
                 let own = &seen.per_model.iter().find(|(k, _)| k == "q38").unwrap().1;
                 assert_eq!(own.precision, Some(WeightPrecision::Bf16));
@@ -2030,7 +3401,12 @@ mod direct_binding {
         use crate::server::direct::measure_first;
         use crate::server::registry::{add_with_capacity, restore_from_with_capacity};
         use std::cell::Cell;
-        if alone_with(&[(ALONE_KEY, "gemma-cal-plan")]).is_some() {
+        if alone_with(&[
+            (ALONE_KEY, "gemma-cal-plan"),
+            (crate::engine::multi_card::seat::LAUNCH, "card-launch --only {pci} --"),
+        ])
+        .is_some()
+        {
             return;
         }
         let (root, reg, _q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("gemma-cal-plan");
@@ -2088,7 +3464,7 @@ mod direct_binding {
                 &owners,
                 [None, None],
                 &|| Ok(()),
-                &|_| Ok(Some(room)),
+                &|_, _| Ok(Some(room)),
                 &|_, _, _| {
                     measured.set(measured.get() + 1);
                     Ok(())
@@ -2103,14 +3479,14 @@ mod direct_binding {
         // Live registration and pending restore at `mid_card` also reject before publishing/accepting.
         let gemma_line = add_line("gemma", &gemma_dir, 8192);
         let gemma_req = json::parse_json(&gemma_line).unwrap();
-        let add_err = add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_| Ok(Some(mid_card))).unwrap_err();
+        let add_err = add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_, _| Ok(Some(mid_card))).unwrap_err();
         assert!(add_err.contains("BF16") || add_err.contains("HBM"), "{add_err}");
 
         publish(&reg, "active", "").unwrap();
         publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
         let mut trial_cfg = cfg.clone();
         let mut trial_sel = of();
-        let restore_err = restore_from_with_capacity(&mut trial_cfg, &reg, Some(&mut trial_sel), &|_| Ok(Some(mid_card))).unwrap_err();
+        let restore_err = restore_from_with_capacity(&mut trial_cfg, &reg, Some(&mut trial_sel), &|_, _| Ok(Some(mid_card))).unwrap_err();
         assert!(restore_err.contains("BF16") || restore_err.contains("HBM"), "{restore_err}");
         assert_eq!(ids_of(&trial_cfg), ["first"], "failed trial must preserve prior config");
         assert!(trial_sel.owner_for("gemma").is_none());
@@ -2127,13 +3503,158 @@ mod direct_binding {
             &owners,
             [None, None],
             &|| Ok(()),
-            &|_| Ok(Some(TEST_CARD_BYTES)),
+            &|_, _| Ok(Some(TEST_CARD_BYTES)),
             &|engine, _, _| {
                 *seen_cards.borrow_mut() = engine.cards.clone();
                 Ok(())
             },
         ).unwrap().is_empty());
         assert_eq!(seen_cards.into_inner().as_deref(), Some("01:00.0"));
+
+        // Multi-replica placement with a full-size first card and `mid_card` second:
+        // both replicas fit FP8 serving (min = mid_card), and standalone BF16 calibration runs on
+        // the first card (`seat::program`), so admission and `measure_first` accept it; reversing
+        // the replica order puts `mid_card` first and refuses BF16 calibration before measuring.
+        {
+            use crate::engine::direct_hbm::{with_test_probes, TestFixture};
+            use crate::engine::multi_card::pci::PciAddr;
+            let replica_fixture = TestFixture::from_cards(
+                &[("01:00.0", 0, Some(TEST_CARD_BYTES)), ("02:00.0", 1, Some(mid_card))],
+                Err("this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL".into()),
+            );
+            with_test_probes(replica_fixture, || {
+                let with_cards = |base: &ServerConfig, gemma_cards: &str| {
+                    let mut c = base.clone();
+                    c.per_model.iter_mut().find(|(k, _)| k == "first").unwrap().1.cards =
+                        Some("01:00.0".into());
+                    c.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.cards =
+                        Some(gemma_cards.into());
+                    c
+                };
+                // Full-size first (`01:00.0`), `mid_card` second (`02:00.0`): accepted.
+                let ok_startup = with_cards(&startup_cfg, "01:00.0,02:00.0");
+                assert_eq!(crate::server::context::capacity_for(&ok_startup, "gemma"), Ok(Some(mid_card)));
+                measured.set(0);
+                assert!(measure_first(
+                    &ok_startup,
+                    &owners,
+                    [None, None],
+                    &|| Ok(()),
+                    &crate::server::context::capacity_for,
+                    &|_, _, _| {
+                        measured.set(measured.get() + 1);
+                        Ok(())
+                    },
+                )
+                .unwrap()
+                .is_empty());
+                assert_eq!(measured.get(), 1);
+
+                let ok_reg_cfg = with_cards(&cfg, "01:00.0,02:00.0");
+                add_with_capacity(
+                    &mut ok_reg_cfg.clone(),
+                    &reg,
+                    &gemma_req,
+                    Some(&mut of()),
+                    true,
+                    &crate::server::context::capacity_for,
+                )
+                .unwrap();
+                publish(&reg, "active", "").unwrap();
+                publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
+                assert_eq!(
+                    restore_from_with_capacity(
+                        &mut ok_reg_cfg.clone(),
+                        &reg,
+                        Some(&mut of()),
+                        &crate::server::context::capacity_for,
+                    ),
+                    Ok(true)
+                );
+
+                // Reversed order (`mid_card` first, full-size second): calibration card cannot fit BF16.
+                let rev_startup = with_cards(&startup_cfg, "02:00.0,01:00.0");
+                measured.set(0);
+                let rev_err = measure_first(
+                    &rev_startup,
+                    &owners,
+                    [None, None],
+                    &|| Ok(()),
+                    &crate::server::context::capacity_for,
+                    &|_, _, _| {
+                        measured.set(measured.get() + 1);
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(measured.get(), 0, "must not calibrate when first card cannot fit BF16");
+                assert!(rev_err.contains("gemma") && rev_err.contains("BF16"), "{rev_err}");
+
+                let rev_reg_cfg = with_cards(&cfg, "02:00.0,01:00.0");
+                let rev_add = add_with_capacity(
+                    &mut rev_reg_cfg.clone(),
+                    &reg,
+                    &gemma_req,
+                    Some(&mut of()),
+                    true,
+                    &crate::server::context::capacity_for,
+                )
+                .unwrap_err();
+                assert!(rev_add.contains("BF16") || rev_add.contains("HBM"), "{rev_add}");
+
+                // Missing first card fails closed without falling back to the second card.
+                let miss_startup = with_cards(&startup_cfg, "09:00.0,01:00.0");
+                let miss_pci = PciAddr::parse("09:00.0").unwrap().canonical();
+                measured.set(0);
+                let miss_err = measure_first(
+                    &miss_startup,
+                    &owners,
+                    [None, None],
+                    &|| Ok(()),
+                    &crate::server::context::capacity_for,
+                    &|_, _, _| {
+                        measured.set(measured.get() + 1);
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(measured.get(), 0);
+                assert!(miss_err.contains("gemma") && miss_err.contains(&miss_pci), "{miss_err}");
+            });
+        }
+
+        // Cardless default host (`TestFixture::from_cards(&[], Ok(None))`, no named cards):
+        // live `measure_first` refuses before invoking calibration, while offline planning with
+        // optional `None` capacity still succeeds.
+        {
+            use crate::engine::direct_hbm::{with_test_probes, TestFixture};
+            let cardless = TestFixture::from_cards(&[], Ok(None));
+            with_test_probes(cardless, || {
+                measured.set(0);
+                let err = measure_first(
+                    &startup_cfg,
+                    &owners,
+                    [None, None],
+                    &|| Ok(()),
+                    &crate::server::context::capacity_for,
+                    &|_, _, _| {
+                        measured.set(measured.get() + 1);
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(measured.get(), 0, "must never calibrate on a cardless default host");
+                assert!(
+                    err.contains("gemma") && err.contains("no card is on this machine"),
+                    "expected alias + cardless error, got: {err}"
+                );
+
+                // Offline planning still accepts optional `None` capacity on the same cardless host.
+                let sel = Selection::from_owners(&owners, defaults.clone(), None, None);
+                let _scope = crate::server::direct::scope_selection(&sel);
+                assert!(crate::server::direct::plan(&mut startup_cfg.clone(), "gemma", None).unwrap().is_ok());
+            });
+        }
 
         // Once the scale table exists on disk, `mid_card` accepts the FP8 serving load directly.
         let table = table_to_make(&gemma_engine).unwrap();
@@ -2142,9 +3663,9 @@ mod direct_binding {
         fs::create_dir_all(table.parent().unwrap()).unwrap();
         fs::write(&table, sites).unwrap();
         assert!(!needed(&engine_of(&startup_cfg, "gemma")));
-        assert!(add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_| Ok(Some(mid_card))).is_ok());
+        assert!(add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_, _| Ok(Some(mid_card))).is_ok());
         publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
-        assert_eq!(restore_from_with_capacity(&mut cfg, &reg, Some(&mut of()), &|_| Ok(Some(mid_card))), Ok(true));
+        assert_eq!(restore_from_with_capacity(&mut cfg, &reg, Some(&mut of()), &|_, _| Ok(Some(mid_card))), Ok(true));
     }
 
     /// An explicit drafter format (`formats.draft`) must match the format the engine resolves;
@@ -2301,7 +3822,7 @@ mod direct_binding {
                 &startup_cfg,
                 &owners,
                 [None, None],
-                &|_| Ok(Some(room)),
+                &|_, _| Ok(Some(room)),
                 &|_, _, _| {
                     measured.set(measured.get() + 1);
                     Ok(())
@@ -2314,20 +3835,20 @@ mod direct_binding {
         assert_eq!(measured.get(), 1);
         let gemma_line = add_line("gemma", &gemma_dir, 8192);
         let gemma_req = json::parse_json(&gemma_line).unwrap();
-        assert!(add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_| Ok(Some(TEST_CARD_BYTES))).is_ok());
+        assert!(add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_, _| Ok(Some(TEST_CARD_BYTES))).is_ok());
 
         // Mid card still fails specifically on BF16 calibration capacity (never on NIC profile).
         let mid_err = run_measure(mid_card).unwrap_err();
         assert_eq!(measured.get(), 0);
         assert!(mid_err.contains("BF16") && !mid_err.contains("staged NIC profile"), "{mid_err}");
-        let add_mid_err = add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_| Ok(Some(mid_card))).unwrap_err();
+        let add_mid_err = add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_, _| Ok(Some(mid_card))).unwrap_err();
         assert!((add_mid_err.contains("BF16") || add_mid_err.contains("HBM")) && !add_mid_err.contains("staged NIC profile"), "{add_mid_err}");
 
         publish(&reg, "active", "").unwrap();
         publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
         let mut ok_cfg = cfg.clone();
         let mut ok_sel = of();
-        assert_eq!(restore_from_with_capacity(&mut ok_cfg, &reg, Some(&mut ok_sel), &|_| Ok(Some(TEST_CARD_BYTES))), Ok(true));
+        assert_eq!(restore_from_with_capacity(&mut ok_cfg, &reg, Some(&mut ok_sel), &|_, _| Ok(Some(TEST_CARD_BYTES))), Ok(true));
         // Serving process observatory option must remain untouched after calibration preflight.
         assert!(crate::nic::options::get().observatory);
     }
@@ -2382,7 +3903,7 @@ mod direct_binding {
             req.get("formats"),
             &[root.0.join("models")],
             &|| Ok(()),
-            &|seen| {
+            &|seen, _| {
                 let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
                 assert_eq!(own.precision, Some(WeightPrecision::Bf16));
                 assert_eq!(own.draft_model.as_deref(), Some(assistant.as_path()));
@@ -2458,7 +3979,7 @@ mod direct_binding {
                 req.get("formats"),
                 &[root.0.join("models")],
                 &|| Ok(()),
-                &|seen| {
+                &|seen, _| {
                     let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
                     assert_eq!(own.precision, Some(WeightPrecision::Bf16));
                     assert_eq!(own.draft_model.as_deref(), Some(link_assistant.as_path()));
@@ -2498,7 +4019,7 @@ mod direct_binding {
                 req.get("formats"),
                 &[root.0.join("models")],
                 &|| Ok(()),
-                &|seen| {
+                &|seen, _| {
                     let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
                     assert_eq!(own.draft_beside.as_deref(), Some(dflash.as_path()));
                     Ok(Some(TEST_CARD_BYTES))
@@ -2528,7 +4049,7 @@ mod direct_binding {
                     outside_req.get("formats"),
                     &[root.0.join("models")],
                     &|| Ok(()),
-                    &|_| Ok(Some(TEST_CARD_BYTES)),
+                    &|_, _| Ok(Some(TEST_CARD_BYTES)),
                 )
                 .unwrap_err()
                 .contains("not one of this model's")
@@ -2602,7 +4123,7 @@ mod direct_binding {
                     lane_checks.set(lane_checks.get() + 1);
                     Ok(())
                 },
-                &|_| {
+                &|_, _| {
                     card_probes.set(card_probes.get() + 1);
                     Ok(Some(TEST_CARD_BYTES))
                 },
@@ -2717,7 +4238,7 @@ mod direct_binding {
             req.get("formats"),
             &[models_dir.clone()],
             &|| Ok(()),
-            &|seen| {
+            &|seen, _| {
                 let own = &seen.per_model.iter().find(|(k, _)| k == "gemma").unwrap().1;
                 assert_eq!(own.precision, Some(WeightPrecision::Bf16));
                 assert_eq!(own.draft_model.as_deref(), Some(rel_assistant.as_path()));
@@ -2767,7 +4288,7 @@ mod direct_binding {
             fp8_req.get("formats"),
             &[models_dir.clone()],
             &|| Ok(()),
-            &|_| Ok(Some(TEST_CARD_BYTES)),
+            &|_, _| Ok(Some(TEST_CARD_BYTES)),
         )
         .unwrap();
         assert_eq!(fp8_lines.lines().count(), 2, "{fp8_lines}");
@@ -2802,7 +4323,7 @@ mod direct_binding {
                 req.get("formats"),
                 &[models_dir.clone()],
                 &|| Ok(()),
-                &|_| Ok(Some(TEST_CARD_BYTES)),
+                &|_, _| Ok(Some(TEST_CARD_BYTES)),
             )
             .unwrap();
             assert_eq!(link_lines.lines().count(), 2, "{link_lines}");
@@ -2833,7 +4354,7 @@ mod direct_binding {
                     outside_req.get("formats"),
                     &[models_dir.clone()],
                     &|| Ok(()),
-                    &|_| Ok(Some(TEST_CARD_BYTES)),
+                    &|_, _| Ok(Some(TEST_CARD_BYTES)),
                 )
                 .unwrap_err()
                 .contains("not one of this model's")
@@ -2856,7 +4377,7 @@ mod direct_binding {
                 other_req.get("formats"),
                 &[models_dir],
                 &|| Ok(()),
-                &|_| Ok(Some(TEST_CARD_BYTES)),
+                &|_, _| Ok(Some(TEST_CARD_BYTES)),
             )
             .unwrap();
             publish(&reg, "active", &format!("{other_lines}\n")).unwrap();
@@ -2867,6 +4388,134 @@ mod direct_binding {
             assert_eq!(own_other.draft_model.as_deref(), Some(other_assistant.as_path()));
             assert_eq!(own_other.draft_beside, None);
         }
+    }
+
+    /// When `GAUDIUM_CARD_LAUNCH` uses `{module}` and any selected PCI card (e.g. the second
+    /// replica) reports `module_id = None`, preflight must fail closed before any other alias
+    /// calibrates, before registry admission accepts, and before `seat::on_each` spawns any
+    /// replica loader thread.
+    #[test]
+    fn missing_launcher_module_id_is_rejected_during_preflight_before_calibration_or_replica_start() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::engine::multi_card::{pci::PciAddr, seat};
+        use crate::server::direct::measure_first;
+        use crate::server::registry::{add_with_capacity, restore_from_with_capacity};
+        use std::cell::Cell;
+
+        if alone_with(&[
+            (ALONE_KEY, "missing-module-preflight"),
+            (seat::LAUNCH, "launcher --module {module} --"),
+        ])
+        .is_some()
+        {
+            return;
+        }
+        let (root, reg, q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("missing-module");
+        let gemma_dir = root.0.join("models/gemma-mod");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+
+        // Alias `fp8` (first-load FP8 on valid card `01:00.0`) + alias `gemma` on `01:00.0,02:00.0`
+        // where `02:00.0` has readable HBM but `module_id = None`.
+        cfg.per_model[0].1.cards = Some("01:00.0".into());
+        first_fp8(&mut cfg, "fp8");
+        cfg.models.push(ModelSpecEntry { id: "fp8".into(), dir: q3_dir });
+        cfg.per_model[1].1.max_ctx = Some(8192);
+        cfg.per_model[1].1.cards = Some("01:00.0".into());
+
+        let mut startup_cfg = cfg.clone();
+        startup_cfg.models.push(ModelSpecEntry { id: "gemma".into(), dir: gemma_dir.clone() });
+        startup_cfg.per_model.push((
+            "gemma".into(),
+            ModelRunOptions {
+                max_ctx: Some(8192),
+                parallel: Some(1),
+                cards: Some("01:00.0,02:00.0".into()),
+                ..Default::default()
+            },
+        ));
+        let q3_ids = ["first".to_string(), "fp8".to_string()];
+        let g4_ids = ["gemma".to_string()];
+        let mut owners = q3_owner(&q3_ids, q3_h6.clone());
+        owners[3] = Some(DirectAliases { ids: &g4_ids, h6: common_h6.clone(), profile: None });
+        crate::server::direct::prepare(&mut startup_cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+        assert!(crate::engine::first_scales::needed(&engine_of(&startup_cfg, "fp8")));
+
+        let fixture = TestFixture::from_cards(
+            &[("01:00.0", 0, Some(TEST_CARD_BYTES)), ("02:00.0", 1, Some(TEST_CARD_BYTES))],
+            Err("this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL".into()),
+        )
+        .with_module_id("02:00.0", None);
+        let card2 = PciAddr::parse("02:00.0").unwrap().canonical();
+
+        with_test_probes(fixture, || {
+            // 1. `measure_first` rejects `gemma`'s missing module_id BEFORE `fp8` calibrates.
+            let measured = Cell::new(0usize);
+            let err = measure_first(
+                &startup_cfg,
+                &owners,
+                [None, None],
+                &|| Ok(()),
+                &crate::server::context::capacity_for,
+                &|_, _, _| {
+                    measured.set(measured.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(measured.get(), 0, "another alias must not calibrate when a replica lacks module_id");
+            assert!(
+                err.contains("gemma") && err.contains(&card2) && err.contains("no module number"),
+                "expected alias + card + missing module error, got: {err}"
+            );
+
+            // 2. Registry preflight (`add_with_capacity` and `restore_from_with_capacity`)
+            //    rejects the alias before accepting or publishing.
+            let defaults = DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() };
+            let of = || Selection::from_owners(&q3_owner(&q3_ids, q3_h6.clone()), defaults.clone(), None, None);
+            let gemma_line = add_line("gemma", &gemma_dir, 8192);
+            let gemma_req = json::parse_json(&gemma_line).unwrap();
+            let mut reg_cfg = cfg.clone();
+            reg_cfg.per_model.push((
+                "gemma".into(),
+                ModelRunOptions { cards: Some("01:00.0,02:00.0".into()), ..Default::default() },
+            ));
+            let add_err = add_with_capacity(
+                &mut reg_cfg.clone(),
+                &reg,
+                &gemma_req,
+                Some(&mut of()),
+                true,
+                &crate::server::context::capacity_for,
+            )
+            .unwrap_err();
+            assert!(add_err.contains(&card2) && add_err.contains("no module number"), "{add_err}");
+
+            publish(&reg, "active", "").unwrap();
+            publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
+            let restore_err = restore_from_with_capacity(
+                &mut reg_cfg.clone(),
+                &reg,
+                Some(&mut of()),
+                &crate::server::context::capacity_for,
+            )
+            .unwrap_err();
+            assert!(restore_err.contains(&card2) && restore_err.contains("no module number"), "{restore_err}");
+
+            // 3. `seat::on_each` rejects before spawning ANY replica loader thread.
+            let mut seat_cfg = crate::engine::EngineConfig::new(gemma_dir.clone(), PathBuf::new());
+            seat_cfg.cards = Some("01:00.0,02:00.0".into());
+            let spawned = std::sync::atomic::AtomicUsize::new(0);
+            let seat_err = seat::on_each(&seat_cfg, None, &|_| {
+                spawned.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err("should not run".into())
+            })
+            .err()
+            .unwrap();
+            assert_eq!(spawned.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(seat_err.contains(&card2) && seat_err.contains("no module number"), "{seat_err}");
+        });
     }
 
     /// Finding 1: a base registration line with 4096 context must not be rejected in Stage 1A
@@ -3040,11 +4689,11 @@ mod direct_binding {
                 re_line.as_deref().is_some_and(|l| l.contains(r#""drafter":"none""#)),
                 "re-saving none must keep the formats override instead of exposing stale draft A: {re_line:?}"
             );
-            let screen = formats::describe(
+            let screen = formats::describe_with_capacity(
                 &restored_none,
                 "q3-b",
                 &json::parse_json("{}").unwrap(),
-                Some(crate::engine::direct_hbm::TEST_CARD_BYTES),
+                &|_, _| Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES)),
                 &[models_dir.clone()],
             )
             .unwrap();
@@ -3168,11 +4817,11 @@ mod direct_binding {
                 // Pre-prepare BASE (used by the model screen) reports K=0 and returns to default on `Own`.
                 {
                     let _scope = crate::server::direct::scope_selection(&sel);
-                    let screen = formats::describe(
+                    let screen = formats::describe_with_capacity(
                         &restored,
                         "nano",
                         &json::parse_json("{}").unwrap(),
-                        Some(crate::engine::direct_hbm::TEST_CARD_BYTES),
+                        &|_, _| Ok(Some(crate::engine::direct_hbm::TEST_CARD_BYTES)),
                         &[],
                     )
                     .unwrap();
@@ -3246,7 +4895,10 @@ mod direct_binding {
 
         let mut cfg = cli.clone();
         let restore = |cfg: &mut ServerConfig, sel: &mut Selection| {
-            restore_from_with_capacity(cfg, &reg, Some(sel), &|_| Ok(Some(card)))
+            // (the other alias has a roomy card of its own, which must not admit this one)
+            restore_from_with_capacity(cfg, &reg, Some(sel), &|_, id| {
+                Ok(Some(if id == "first" { card } else { crate::engine::direct_hbm::TEST_CARD_BYTES }))
+            })
         };
         let error = restore(&mut cfg, &mut sel).unwrap_err();
         assert!(error.contains("card memory") || error.contains("does not fit"), "{error}");

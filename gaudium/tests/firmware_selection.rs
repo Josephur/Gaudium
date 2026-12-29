@@ -406,28 +406,30 @@ fn prompt_commit_checks_parsed_selectors_and_limits_no_lazy_alias() {
         ]),
         "no config.json or params.json in absent",
     );
-    for (extra, expected) in [
+    for (extra, selectors, expected) in [
         // The switch applies to every Direct Qwen4 alias and stops none: each selection reaches the
-        // deliberately absent checkpoint. Lanes read their prompts in the same tiles. (The mock engine
-        // takes any file for H6. Without one the start ends before it reads the switch.)
-        (vec!["--parallel", "a=2", "--parallel", "b=2"], "applies to: a, b\n"),
-        (vec!["--parallel", "b=2"], "applies to: a, b\n"),
+        // deliberately absent checkpoint. Lanes read their prompts in the same tiles (without
+        // single-lane reader/plan selectors, which the multi-lane batch worker does not consume). The
+        // mock engine takes any file for H6. Without one the start ends before it reads the switch.
+        (vec!["--parallel", "a=2", "--parallel", "b=2"], false, "applies to: a, b\n"),
+        (vec!["--parallel", "b=2"], false, "applies to: a, b\n"),
         // A one-lane alias takes it with or without a drafter, at any context: its verifier plans
         // the same prompt tiles.
-        (vec!["--draft-model", "a=d", "--model-ctx", "b=1048576"], "applies to: a, b\n"),
-        (vec!["--draft-model", "a=d", "--draft-model", "b=d", "--model-ctx", "a=1048576"], "applies to: a, b\n"),
-        (vec!["--draft-model", "b=d"], "needs an H6 file"),
+        (vec!["--draft-model", "a=d", "--model-ctx", "b=1048576"], true, "applies to: a, b\n"),
+        (vec!["--draft-model", "a=d", "--draft-model", "b=d", "--model-ctx", "a=1048576"], true, "applies to: a, b\n"),
+        (vec!["--draft-model", "b=d"], true, "needs an H6 file"),
     ] {
         let h6 = if expected.contains("H6") { &["absent-h6"][..] } else { &["Cargo.toml", "--mock-engine"] };
-        reject(
-            command().args([
-                "--serve", "--lazy", "--model", "a=missing",
-                "--model", "b=missing", "--parallel", "1", "--max-ctx", "4096",
-                "--q4-direct-model", "a", "--q4-direct-model", "b",
-                "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token", "--kernels", "absent", "--q4-direct",
-            ]).args(h6).args(extra),
-            expected,
-        );
+        let mut cmd = command();
+        cmd.args([
+            "--serve", "--lazy", "--model", "a=missing",
+            "--model", "b=missing", "--parallel", "1", "--max-ctx", "4096",
+            "--q4-direct-model", "a", "--q4-direct-model", "b", "--kernels", "absent", "--q4-direct",
+        ]).args(h6);
+        if selectors {
+            cmd.args(["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"]);
+        }
+        reject(cmd.args(extra), expected);
     }
 }
 
@@ -471,12 +473,14 @@ fn prompt_commit_by_default_stops_no_other_start() {
 fn explicit_alias_refuses_bad_selections_and_unresolved_owners_before_open() {
     let profile = std::env::current_dir().unwrap();
     for flags in [["--ghost-drafts", "--serve"], ["--serve", "--ghost-drafts"]] {
-        for (ids, why) in [
-            (vec!["q4-direct"], "model 'second': no config.json or params.json in missing"),
-            (vec!["missing"], "unknown or repeated"),
-            (vec!["q4-direct", "q4-direct"], "unknown or repeated"),
-            // An all-Direct service must reach the same H6 check.
-            (vec!["second", "q4-direct"], "needs an H6 file"),
+        for (ids, selectors, why) in [
+            (vec!["q4-direct"], true, "model 'second': no config.json or params.json in missing"),
+            (vec!["missing"], true, "unknown or repeated"),
+            (vec!["q4-direct", "q4-direct"], true, "unknown or repeated"),
+            // An all-Direct service with a multi-lane alias fails closed when explicit
+            // single-lane reader/plan flags are supplied, and reaches the H6 check without them.
+            (vec!["second", "q4-direct"], true, "Qwen4 Direct batch"),
+            (vec!["second", "q4-direct"], false, "needs an H6 file"),
         ] {
             let mut command = Command::new(env!("CARGO_BIN_EXE_gaudium"));
             command
@@ -487,9 +491,12 @@ fn explicit_alias_refuses_bad_selections_and_unresolved_owners_before_open() {
                     "--parallel", "2", "--max-ctx", "262144",
                     "--lazy", "--model-ctx", "q4-direct=4096", "--parallel", "q4-direct=1",
                     "--model-vision", "q4-direct=off", "--precision", "q4-direct=bf16",
-                    "--q4-direct-g2r1", "reports", "--q4-direct-plan", "token", "--q4-direct-nic",
+                    "--q4-direct-nic",
                 ])
                 .arg(&profile);
+            if selectors {
+                command.args(["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"]);
+            }
             for id in ids {
                 command.args(["--q4-direct-model", id]);
             }

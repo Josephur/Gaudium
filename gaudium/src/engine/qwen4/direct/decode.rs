@@ -378,6 +378,8 @@ struct Load {
     ple_prefix_reserve: Option<u64>,
     /// Optional single-lane activation steering plan (`None` when `--steer` is off).
     steer: Option<crate::engine::direct_steer::SteerPlan>,
+    /// Resolved usable Direct-SCAL HBM budget (bytes) for the block verifier load.
+    hbm_limit: Option<u64>,
     /// An FP8 calibration load reads its prompts and generates nothing.
     calib: Option<Calibration>,
 }
@@ -671,6 +673,7 @@ pub(in crate::engine) fn load_with_transport(
     nic: Option<&Path>,
     client: Client,
 ) -> Reply<Box<dyn GenEngine>> {
+    crate::engine::direct_hbm::check_in_process_placement(cfg)?;
     let (remote, batch) = match client {
         Client::Local => (None, None),
         Client::Worker(remote) => (Some(remote), None),
@@ -704,6 +707,9 @@ pub(in crate::engine) fn load_with_transport(
         Some(Firmware::Reports) => None,
         None => nic.map(Path::to_owned),
     };
+    // TODO(rusty-bends-overhaul): no load opens a card whose size could not be read, also without a drafter.
+    let limit = crate::engine::direct_hbm::limit_for(cfg)?;
+    let hbm_limit = draft.is_some().then_some(limit);
     let load = Load {
         batch,
         vision: site,
@@ -728,6 +734,7 @@ pub(in crate::engine) fn load_with_transport(
         ple_tier: cfg.ple_tier.unwrap_or_default(),
         ple_prefix_reserve,
         steer,
+        hbm_limit,
         calib: calib.clone(),
     };
     let config = spec.clone();
@@ -1082,7 +1089,8 @@ impl super::Options {
             cfg.prefix_slots = cfg.prefix_slots.max(1);
         }
         let cfg = &cfg;
-        let usable = || crate::engine::direct_hbm::limit().ok();
+        let usable_limit = crate::engine::direct_hbm::limit_opt_for(cfg)?;
+        let usable = || usable_limit;
         let with = |n: u64| EngineConfig { prefix_slots: n, ..cfg.clone() };
         let slots = crate::engine::direct_prefix::fit_kept("Qwen4 Direct", prefix_slots(cfg), usable, |n| {
             plan_total(&planner.plan(&with(n))?.1)
