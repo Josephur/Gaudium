@@ -144,3 +144,109 @@ fn q4_batch_installs_standalone_stop_handling_before_parsing() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
+
+/// Without the panic guard: a thread that the runtime's logger gets hold of never comes back from its handler.
+#[cfg(not(any(feature = "rattle", feature = "openrattle-native")))]
+mod fault_signals {
+    use super::*;
+    use std::ffi::c_void;
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::{Duration, Instant};
+
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+        fn raise(sig: i32) -> i32;
+        fn dlopen(file: *const std::ffi::c_char, flags: i32) -> *mut c_void;
+    }
+
+    extern "C" fn never_returns(_: i32) {
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    const CHILD: &str = "TEST_FAULT_SIGNAL_CHILD";
+    /// A file: the runtime's own logger, loaded instead of the stand-in above.
+    const LOGGER: &str = "GAUDIUM_TEST_LOGGER_LIBRARY";
+
+    #[test]
+    fn fault_signal_peer() {
+        let Ok(what) = std::env::var(CHILD) else { return };
+        let (what, number) = what.split_once(' ').map(|(w, n)| (w.to_owned(), n.parse::<i32>().unwrap())).unwrap();
+        signals::register_direct().unwrap();
+        if what != "not-installed" {
+            signals::install();
+        }
+        match std::env::var(LOGGER) {
+            Ok(file) => {
+                let file = std::ffi::CString::new(file).unwrap();
+                // SAFETY: a library whose constructor may run in this process of the test's own.
+                assert!(!unsafe { dlopen(file.as_ptr(), 0x102) }.is_null());
+            }
+            // SAFETY: a handler that touches nothing.
+            Err(_) => [4, 6].into_iter().for_each(|n| {
+                unsafe { signal(n, never_returns as extern "C" fn(i32) as usize) };
+            }),
+        }
+        // (the SDK's hook, whether the library is there or not)
+        drop(g2cf_exec::scal::Api::load());
+        // on a thread of Rust, which has a small signal stack
+        let hit = std::thread::spawn(move || match (&*what, number) {
+            // SAFETY: an instruction that faults ends this process.
+            ("own", 4) => unsafe { std::arch::asm!("ud2") },
+            ("own", _) => std::process::abort(),
+            // SAFETY: the signal ends this process.
+            ("raise" | "not-installed", _) => unsafe {
+                raise(number);
+            },
+            _ => {
+                let sent = Command::new("kill").args([format!("-{number}"), std::process::id().to_string()]).status().unwrap();
+                assert!(sent.success());
+                let start = Instant::now();
+                while !signals::term_requested() {
+                    assert!(start.elapsed() < Duration::from_secs(10), "the signal asked for no stop");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        // as a teardown does
+        hit.join().unwrap();
+        assert!(signals::fault_signal_asked());
+        std::process::exit(gaudium::server::fault_exit::behind_a_fault_signal().unwrap());
+    }
+
+    #[test]
+    fn one_from_outside_stops_in_order_and_one_of_its_own_ends_the_process() {
+        for number in [4, 6] {
+            for what in ["outside", "own", "raise", "not-installed"] {
+                let mut child = Command::new(std::env::current_exe().unwrap())
+                    .env(CHILD, format!("{what} {number}"))
+                    .args(["--exact", "fault_signals::fault_signal_peer"])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let start = Instant::now();
+                let ended = loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        break status;
+                    }
+                    if start.elapsed() > Duration::from_secs(20) {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                        panic!("{what} {number}: the process stays");
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                let wanted = if what == "outside" { (Some(signals::FAULT_EXIT), None) } else { (None, Some(number)) };
+                assert_eq!((ended.code(), ended.signal()), wanted, "{what} {number}: {ended}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_ordinary_stop_is_no_fault() {
+        assert!(!signals::fault_signal_asked());
+        assert_eq!(gaudium::server::fault_exit::behind_a_fault_signal(), None);
+    }
+}

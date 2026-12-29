@@ -126,6 +126,10 @@ Where the worker is still there at the end, the exit code is 0 whatever happened
 manager that restarts a failed server starts no second one beside it. Code 0 is therefore no proof that the card is free: look for
 "may still hold the card" or "still holds the card" in the log.
 
+SIGILL or SIGABRT that somebody sends to the server or to its worker asks for the same stop as SIGTERM, and that
+process then ends with code 70. When a thread itself runs into an illegal instruction or aborts, the process ends by
+that signal at once. (This is for the ordinary build. For the others see the end of this section.)
+
 Whatever starts the server, its own stop limit must be at least 30 s longer than `--stop-limit`. The
 packaged unit sets `TimeoutStopSec=360`. Where the limit cannot be raised, lower `--stop-limit` instead;
 a worker that needs longer is then killed. If the log says that the worker still holds the card at the

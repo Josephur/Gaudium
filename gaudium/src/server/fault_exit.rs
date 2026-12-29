@@ -44,7 +44,20 @@ pub fn end_code(failed: bool) -> i32 {
     if crate::panic_guard::hit().is_some() {
         behind_a_panic(Restarts::across_starts());
     }
-    code_of(direct_left::who_is_here().is_some(), LEFT.load(Ordering::Acquire), failed)
+    let code = code_of(direct_left::who_is_here().is_some(), LEFT.load(Ordering::Acquire), failed);
+    #[cfg(all(not(any(feature = "rattle", feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64"))]
+    if code == 0 {
+        return behind_a_fault_signal().unwrap_or(0);
+    }
+    code
+}
+
+/// The exit code of a process that is about to end without an error, if a fault signal from outside stopped it. None
+/// while a worker is left, as in [`end_code`].
+// TODO(rusty-bends-overhaul): as `end_code`: no exit code asks for a new server beside a living worker.
+#[cfg(all(not(any(feature = "rattle", feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64"))]
+pub fn behind_a_fault_signal() -> Option<i32> {
+    (crate::signals::fault_signal_asked() && direct_left::who_is_here().is_none()).then_some(crate::signals::FAULT_EXIT)
 }
 
 /// A panic in Rattle ends this server. A service manager may start it again as long as that is counted together with

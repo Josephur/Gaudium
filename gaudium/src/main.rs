@@ -44,4 +44,8 @@ fn main() {
     }
 
     cli::run();
+    #[cfg(all(not(any(feature = "rattle", feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64"))]
+    if let Some(code) = gaudium::server::fault_exit::behind_a_fault_signal() {
+        process::exit(code);
+    }
 }

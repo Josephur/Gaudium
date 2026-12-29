@@ -10,7 +10,8 @@
 //! closed browser tab could crash or hang the server. [`reassert`] puts the engine's dispositions
 //! back after each such step: SIGPIPE ignored again in every mode (a write to a closed socket then
 //! returns an error, which the server handles, as Rust programs expect), and, once [`install`]
-//! was called, the engine's stop-request handler for SIGINT / SIGTERM.
+//! was called, the engine's stop-request handler for SIGINT / SIGTERM. It takes SIGILL and SIGABRT back too: the
+//! panic guard does so where it is built in, and [`fault`] in a Cargo build without it.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -77,6 +78,11 @@ extern "C" fn on_term_signal(_sig: i32) {
     TERM_FLAG.store(true, Ordering::Relaxed);
     STOPS.fetch_add(1, Ordering::Relaxed);
 }
+
+#[cfg(all(not(any(feature = "rattle", feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64"))]
+mod fault;
+#[cfg(all(not(any(feature = "rattle", feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64"))]
+pub use fault::{asked as fault_signal_asked, FAULT_EXIT};
 
 /// The stop signals that did not come from this process itself.
 #[cfg(all(feature = "rattle", not(feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
@@ -170,6 +176,8 @@ pub fn install() {
     term_flag().store(false, Ordering::Relaxed);
     WANTED.store(true, Ordering::Relaxed);
     set_handlers();
+    #[cfg(all(not(any(feature = "rattle", feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64"))]
+    fault::start();
 }
 
 /// Puts the engine's dispositions back: SIGPIPE ignored always, and the stop-request handler if
@@ -182,6 +190,8 @@ pub fn reassert() {
     }
     #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
     crate::panic_guard::reassert();
+    #[cfg(all(not(any(feature = "rattle", feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64"))]
+    fault::take_back(WANTED.load(Ordering::Relaxed));
 }
 
 /// Asks this process to stop as SIGTERM from outside does. Takes no lock and no memory.
