@@ -2,6 +2,7 @@
 
 import ast
 import fcntl
+import hashlib
 import importlib.machinery
 import io
 import json
@@ -93,6 +94,7 @@ class DriverCli(unittest.TestCase):
              patch.object(native, "source_snapshot", return_value=(sources, {})), \
              patch.object(native, "compile_program", side_effect=compile_stub), \
              patch.object(sdk, "stage", return_value=Path(folder)):
+            (Path(folder) / sdk.ADAPTER).write_bytes(b"adapter")
             for program, options in self.PROGRAMS.items():
                 with self.subTest(program=program), \
                      patch.object(sys, "argv", ["native", program, *options, "--no-cache"]), \
@@ -110,6 +112,8 @@ class DriverCli(unittest.TestCase):
                     self.assertEqual(manifest["c_toolchain"], C_TOOLS)
                     self.assertEqual(manifest.get("sdk", {}).get("commit"),
                                      sdk.COMMIT if program == "gaudium" else None)
+                    self.assertEqual(manifest.get("sdk", {}).get("adapter_sha256"),
+                                     hashlib.sha256(b"adapter").hexdigest() if program == "gaudium" else None)
 
 
 class ReleaseFeatures(unittest.TestCase):
@@ -208,7 +212,8 @@ class SdkInputs(unittest.TestCase):
         self.release.mkdir()
         for item in sdk.INPUTS:
             (self.release / item).write_bytes(item.name.encode())
-        self.pin = identity.sha256_tree(self.release, list(sdk.INPUTS))
+        self.pin = identity.sha256_tree(self.release, list(sdk.MODULES))
+        self.adapters = {identity.sha256_file(self.release / sdk.ADAPTER): "one compiler"}
         self.tool = dict(RATTLE_SOURCE_COMMIT="fork", RATTLE_COMPILER_SHA256="compiler",
                          RATTLE_STDLIB_SHA256="std")
         self.record = dict(source_sha256=sdk.SOURCE, compiler_sha256="compiler",
@@ -222,7 +227,7 @@ class SdkInputs(unittest.TestCase):
         (self.release / "sdk.json").write_text(json.dumps(self.record))
 
     def stage(self):
-        with patch.object(sdk, "ARTIFACTS", self.pin):
+        with patch.object(sdk, "ARTIFACTS", self.pin), patch.object(sdk, "ADAPTERS", self.adapters):
             return sdk.stage(self.release, self.tool, self.root)
 
     def test_only_the_pinned_inputs_reach_the_compiler(self):
@@ -230,7 +235,24 @@ class SdkInputs(unittest.TestCase):
         build = self.stage()
         self.assertEqual(set(p.name for p in build.iterdir()), {p.name for p in sdk.INPUTS})
         (self.release / sdk.ADAPTER).write_bytes(b"replacement")
-        self.assertEqual(identity.sha256_tree(build, list(sdk.INPUTS)), self.pin)
+        self.assertEqual((build / sdk.ADAPTER).read_bytes(), sdk.ADAPTER.encode())
+        self.assertEqual(identity.sha256_tree(build, list(sdk.MODULES)), self.pin)
+
+    def test_the_adapter_of_another_known_compiler_is_taken_and_no_other(self):
+        adapter = self.release / sdk.ADAPTER
+        adapter.write_bytes(b"of another compiler")
+        self.save()
+        with self.assertRaisesRegex(identity.IdentityError, "host adapter .* add that digest"):
+            self.stage()
+        shutil.rmtree(self.root / "sdk")
+        self.adapters[identity.sha256_file(adapter)] = "another"
+        self.stage()
+        shutil.rmtree(self.root / "sdk")
+        # what OpenRattle compiled has one digest for all of them
+        (self.release / sdk.MODULES[0]).write_bytes(b"other")
+        self.save()
+        with self.assertRaisesRegex(identity.IdentityError, "objects or build options"):
+            self.stage()
 
     def test_missing_or_wrong_provenance_is_refused(self):
         manifest = self.release / "sdk.json"
