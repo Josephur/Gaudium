@@ -2824,7 +2824,8 @@ Generate options:
                         and report every position where greedy K=0 disagrees, with logits,
                         and, greedy, the forced tokens' NLL / perplexity (full-row softmax).
                         It belongs to the first prompt and runs past EOS; the prompts
-                        after it generate freely.
+                        after it generate freely. --max-new counts its tokens: a larger
+                        one generates on freely past its end, a smaller one cuts it short.
                         Given several times: the n-th belongs to the n-th request, which
                         runs for its length; '-' leaves a request free, '@<n>' forces the
                         reply request n (from 0) got earlier in the run. Requests count
@@ -2832,7 +2833,9 @@ Generate options:
   --score-rows <file>   Write the full logits row of every position a --force-tokens-file
                         forces to a new file, one after another as little-endian BF16:
                         tools/quality/rows.py compares two such files (KL divergence,
-                        top token, margins). About 0.5 MB a position at 248,320 tokens
+                        top token, margins). About 0.5 MB a position at 248,320 tokens.
+                        Tokens generated past the reference have no row. A run that ends
+                        inside it, or fails, writes no file
   --dump-logprobs <n>   With --force-tokens-file: print each forced token's log-probability
                         and the <n> likeliest tokens of its row (0 to 20) to stderr, to
                         compare two runs along one stream row by row. Requests that

@@ -448,6 +448,184 @@ fn q4_direct_publishes_only_successful_greedy_score_rows() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Generation may run on past a forced reference. The file holds the rows of the forced positions only.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn score_rows_hold_the_forced_positions_whatever_the_generation_budget() {
+    use gaudium::core::budget::SequenceBudget;
+    use gaudium::engine::{GenEngine, GenParams, GenReport};
+    use gaudium::model_spec::ModelSpec;
+    use gaudium::sampler::SampleParams;
+    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+
+    const FREE: i32 = 3;
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Fault { None, RepeatedRow, SkippedRow, CancelInSuffix, ErrorInSuffix, Teardown }
+
+    /// Reads one row for each emitted token, forced or free, as the Direct engines do.
+    struct Runner {
+        spec: ModelSpec,
+        fault: Fault,
+        replies: Arc<Mutex<Vec<Vec<i32>>>>,
+        teardown: Arc<Mutex<Option<String>>>,
+    }
+    impl Drop for Runner {
+        fn drop(&mut self) {
+            if self.fault == Fault::Teardown {
+                *self.teardown.lock().unwrap() = Some("Direct worker failed to close".into());
+            }
+        }
+    }
+    impl GenEngine for Runner {
+        fn spec(&self) -> &ModelSpec {
+            &self.spec
+        }
+        fn max_ctx(&self) -> u64 {
+            4096
+        }
+        fn hbm_bytes(&self) -> [u64; 5] {
+            [0; 5]
+        }
+        fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+            Some(self.teardown.clone())
+        }
+        fn generate_cancellable(
+            &mut self,
+            prompt: &[i32],
+            params: &GenParams,
+            _cancel: Option<&AtomicBool>,
+            emit: &mut dyn FnMut(i32),
+        ) -> Result<GenReport, String> {
+            let budget = SequenceBudget::admit(prompt.len() as u64, Some(params.max_new), 4096).unwrap();
+            let forced = params.force_tokens.as_deref().unwrap_or_default();
+            let sampler = SampleParams::default().to_dev(8);
+            let mut report = GenReport::default();
+            for at in 0..budget.max_new() as usize {
+                let id = forced.get(at).copied().unwrap_or(FREE);
+                let reads = match self.fault {
+                    Fault::RepeatedRow if at == 0 => 2,
+                    Fault::SkippedRow if at == 0 => 0,
+                    _ => 1,
+                };
+                if let Some(tap) = &params.logprobs {
+                    let mut logits = [0; 8];
+                    logits[id as usize] = 0x3f80;
+                    if let Some(read) = (0..reads).map(|_| tap.read_row(&logits, &sampler, id)).last() {
+                        tap.push(read);
+                    }
+                }
+                emit(id);
+                report.generated_tokens.push(id);
+                if at == forced.len() {
+                    match self.fault {
+                        Fault::CancelInSuffix => {
+                            report.stopped_by_cancel = true;
+                            break;
+                        }
+                        Fault::ErrorInSuffix => return Err("generation failed past the reference".into()),
+                        _ => {}
+                    }
+                }
+            }
+            self.replies.lock().unwrap().push(report.generated_tokens.clone());
+            Ok(report)
+        }
+    }
+
+    let dir = q4_cli_checkpoint("score-suffix");
+    let spec = gaudium::engine::model_spec(&dir).unwrap();
+    let file = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let (two, three) = (file("two.txt", "7 6\n"), file("three.txt", "5,4,1\n"));
+    let also = file("also.ids", "19,17");
+    let scores = dir.join("rows.bin");
+    let run = |more: &[&str], fault| {
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let mut args = [
+            "--generate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels",
+            "--q4-direct", "unused-h6", "--prompt-ids", "17,19", "--precision", "bf16",
+            "--score-rows", scores.to_str().unwrap(),
+        ].map(str::to_owned).to_vec();
+        args.extend(more.iter().map(|&s| s.to_owned()));
+        let done = super::generate::run_generate_with(&args, true, |_, _, _, _, _| {
+            Ok(Box::new(Runner { spec: spec.clone(), fault, replies: replies.clone(), teardown: Arc::default() }))
+        });
+        let replies = replies.lock().unwrap().clone();
+        (done, replies)
+    };
+    let rows = |ids: &[i32]| -> Vec<u8> {
+        ids.iter().flat_map(|&id| (0..8).flat_map(move |t| if t == id { 0x3f80u16 } else { 0 }.to_le_bytes())).collect()
+    };
+    let reply = |forced: &[i32], len: usize| -> Vec<i32> {
+        forced.iter().copied().chain(std::iter::repeat(FREE)).take(len).collect()
+    };
+    let assert_unpublished = || {
+        assert!(!scores.exists());
+        assert!(std::fs::read_dir(&dir).unwrap().all(|e| {
+            !e.unwrap().file_name().to_string_lossy().starts_with(".gaudium-score-")
+        }));
+    };
+
+    // One reference: the budget is the request's own, and what follows the reference is generated freely.
+    let one = ["--force-tokens-file", two.as_str()];
+    for (budget, len) in [(&["--max-new", "2"][..], 2), (&["--max-new", "3"], 3), (&["--max-new", "9"], 9), (&[], 64)] {
+        let (done, replies) = run(&[&one[..], budget].concat(), Fault::None);
+        assert_eq!(done, Ok(()), "{budget:?}");
+        assert_eq!(replies, [reply(&[7, 6], len)], "{budget:?}");
+        assert_eq!(std::fs::read(&scores).unwrap(), rows(&[7, 6]), "{budget:?}");
+        std::fs::remove_file(&scores).unwrap();
+        assert_unpublished();
+    }
+    // A prompt after the only reference runs free and is not scored. Each sampler setting scores the reference again.
+    let (done, replies) = run(&[&one[..], &["--also-prompt-ids-file", &also, "--max-new", "3"]].concat(), Fault::None);
+    assert_eq!((done, replies), (Ok(()), vec![reply(&[7, 6], 3), reply(&[], 3)]));
+    assert_eq!(std::fs::read(&scores).unwrap(), rows(&[7, 6]));
+    std::fs::remove_file(&scores).unwrap();
+    let (done, replies) = run(&[&one[..], &["--sampling", "0", "--sampling", "0", "--max-new", "3"]].concat(), Fault::None);
+    assert_eq!((done, replies), (Ok(()), vec![reply(&[7, 6], 3); 2]));
+    assert_eq!(std::fs::read(&scores).unwrap(), rows(&[7, 6, 7, 6]));
+    std::fs::remove_file(&scores).unwrap();
+
+    // Several references: every request runs for the length of its own, whatever --max-new says.
+    for budget in [&[][..], &["--max-new", "1"], &["--max-new", "9"]] {
+        let several = ["--also-prompt-ids-file", &also, "--force-tokens-file", &two, "--force-tokens-file", &three];
+        let (done, replies) = run(&[&several[..], budget].concat(), Fault::None);
+        assert_eq!((done, replies), (Ok(()), vec![vec![7, 6], vec![5, 4, 1]]), "{budget:?}");
+        assert_eq!(std::fs::read(&scores).unwrap(), rows(&[7, 6, 5, 4, 1]), "{budget:?}");
+        std::fs::remove_file(&scores).unwrap();
+    }
+    // A free request keeps its budget and is not scored. '@0' forces the reply it gave.
+    let replay = ["--also-prompt-ids-file", &also, "--force-tokens-file", "-", "--force-tokens-file", "@0", "--max-new", "4"];
+    let (done, replies) = run(&replay, Fault::None);
+    assert_eq!((done, replies), (Ok(()), vec![reply(&[], 4); 2]));
+    assert_eq!(std::fs::read(&scores).unwrap(), rows(&[FREE; 4]));
+    std::fs::remove_file(&scores).unwrap();
+
+    // Nothing is published for a truncated reference, a row read twice or not at all, or a run that did not end well.
+    for (budget, fault, expected) in [
+        ("1", Fault::None, "emitted 1 of 2 requested reference tokens"),
+        ("2", Fault::RepeatedRow, "read 3 rows for 2 generated tokens"),
+        ("3", Fault::RepeatedRow, "read 4 rows for 3 generated tokens"),
+        ("3", Fault::SkippedRow, "teacher forcing expected 7 at position 0"),
+        ("3", Fault::CancelInSuffix, "generation cancelled"),
+        ("3", Fault::ErrorInSuffix, "generation failed past the reference"),
+        ("3", Fault::Teardown, "Direct worker failed to close"),
+    ] {
+        let error = run(&[&one[..], &["--max-new", budget]].concat(), fault).0.unwrap_err();
+        assert!(error.contains(expected), "{budget} {fault:?}: {error}");
+        assert_unpublished();
+    }
+    // An existing file is kept, also when there is a suffix.
+    std::fs::write(&scores, "keep").unwrap();
+    let error = run(&[&one[..], &["--max-new", "3"]].concat(), Fault::None).0.unwrap_err();
+    assert!(error.contains("file already exists"), "{error}");
+    assert_eq!(std::fs::read(&scores).unwrap(), b"keep");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn q4_direct_dispatch_forwards_kv_and_repeats_the_first_seeded_sampler() {

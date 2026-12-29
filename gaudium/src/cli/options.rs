@@ -398,9 +398,10 @@ pub(super) fn tapped_params(
     // that readout is the model's own distribution: a greedy row with no penalty, bias or grammar
     // (a sampled row's readout is the sampler's tempered, truncated one)
     let mut nll_tap = None;
-    if p.force_tokens.is_some() && can_score_rows(&p) {
+    if let Some(forced) = p.force_tokens.as_ref().map(Vec::len).filter(|_| can_score_rows(&p)) {
         let logprobs = p.logprobs.get_or_insert_with(|| gaudium::logprobs::LogprobTap::new(top));
         if let Some(rows) = rows {
+            rows.begin(forced as u64);
             logprobs.rows = Some(rows.clone());
         }
         nll_tap = Some(logprobs.clone());

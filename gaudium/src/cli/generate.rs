@@ -150,7 +150,6 @@ pub(super) fn run_generate_with(
     let mut generation_flags = Vec::new();
     let mut force_list: Vec<Forced> = Vec::new();
     let mut score_rows_path: Option<PathBuf> = None;
-    let mut expected_score_rows = 0u64;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -1781,11 +1780,8 @@ pub(super) fn run_generate_with(
                 }
                 if let Some(f) = &score_rows {
                     // TODO(rusty-bends-overhaul): the file holds one row per requested reference token, in order.
-                    expected_score_rows += forced.len() as u64;
-                    let rows = f.rows.flush().map_err(|e| format!("write --score-rows: {e}"))?;
-                    if rows != expected_score_rows {
-                        return Err(format!("--score-rows: this engine wrote {rows} rows for {expected_score_rows} requested reference tokens"));
-                    }
+                    let rows = f.rows.finish(report.generated_tokens.len() as u64)
+                        .map_err(|e| format!("--score-rows: {e}"))?;
                     eprintln!("[gaudium] --score-rows: {rows} rows");
                 }
                 if report.teacher_nll_count > 0 {

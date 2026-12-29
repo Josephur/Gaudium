@@ -1505,7 +1505,8 @@ pub(super) fn print_tail() {
          \x20                       and report every position where greedy K=0 disagrees, with logits,\n\
          \x20                       and, greedy, the forced tokens' NLL / perplexity (full-row softmax).\n\
          \x20                       It belongs to the first prompt and runs past EOS; the prompts\n\
-         \x20                       after it generate freely.\n\
+         \x20                       after it generate freely. --max-new counts its tokens: a larger\n\
+         \x20                       one generates on freely past its end, a smaller one cuts it short.\n\
          \x20                       Given several times: the n-th belongs to the n-th request, which\n\
          \x20                       runs for its length; '-' leaves a request free, '@<n>' forces the\n\
          \x20                       reply request n (from 0) got earlier in the run. Requests count\n\
@@ -1513,7 +1514,9 @@ pub(super) fn print_tail() {
          \x20 --score-rows <file>   Write the full logits row of every position a --force-tokens-file\n\
          \x20                       forces to a new file, one after another as little-endian BF16:\n\
          \x20                       tools/quality/rows.py compares two such files (KL divergence,\n\
-         \x20                       top token, margins). About 0.5 MB a position at 248,320 tokens\n\
+         \x20                       top token, margins). About 0.5 MB a position at 248,320 tokens.\n\
+         \x20                       Tokens generated past the reference have no row. A run that ends\n\
+         \x20                       inside it, or fails, writes no file\n\
          \x20 --dump-logprobs <n>   With --force-tokens-file: print each forced token's log-probability\n\
          \x20                       and the <n> likeliest tokens of its row (0 to 20) to stderr, to\n\
          \x20                       compare two runs along one stream row by row. Requests that\n\
