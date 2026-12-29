@@ -612,7 +612,7 @@ mod direct_binding {
     /// assignment before any card open, calibration, or registry restore.
     #[test]
     fn routed_server_rejects_missing_or_conflicting_owners_before_card_or_calibration() {
-        if alone_with(&[("GAUDIUM_TEST_ALONE", "owners-precheck")]).is_some() {
+        if alone_with(&[(ALONE_KEY, "owners-precheck")]).is_some() {
             return;
         }
         let (_root, _reg, q3_dir, mg_dir, q3_h6, _common_h6, mut cfg) = direct_site("owners-precheck");
@@ -951,7 +951,7 @@ mod direct_binding {
     #[test]
     fn management_handler_runs_qwen4_lane_and_profile_preflight_before_writing_pending() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        if alone_with(&[("GAUDIUM_TEST_ALONE", "handler-preflight")]).is_some() {
+        if alone_with(&[(ALONE_KEY, "handler-preflight")]).is_some() {
             return;
         }
 
@@ -1440,6 +1440,9 @@ mod direct_binding {
         assert!(ok_p2.contains(ambiguous), "{ok_p2}");
     }
 
+    /// Non-`GAUDIUM_*` marker for isolated child re-execution in host tests.
+    const ALONE_KEY: &str = "TEST_REGISTRY_ALONE";
+
     /// Runs this test again alone, in a process with `vars`; `None` in that process.
     fn alone_with(vars: &[(&str, &str)]) -> Option<()> {
         if vars.iter().all(|(k, v)| std::env::var(k).is_ok_and(|own| own == *v)) {
@@ -1523,9 +1526,9 @@ mod direct_binding {
     fn a_split_model_never_waits_in_the_queue_of_one_card() {
         use crate::server::{card_queue::tests::test_config, check_model_cards, direct::ONE_QUEUE};
         const TWO: &str = "01:00.0,02:00.0";
-        if std::env::var("GAUDIUM_TEST_ALONE").is_err() {
-            assert!(alone_with(&[("GAUDIUM_TEST_ALONE", "nemo-queue-gaudium"), ("GAUDIUM_CARDS", TWO)]).is_some());
-            assert!(alone_with(&[("GAUDIUM_TEST_ALONE", "nemo-queue-ig"), ("IG_PCI", TWO)]).is_some());
+        if std::env::var_os(ALONE_KEY).is_none() {
+            assert!(alone_with(&[(ALONE_KEY, "nemo-queue-gaudium"), ("GAUDIUM_CARDS", TWO)]).is_some());
+            assert!(alone_with(&[(ALONE_KEY, "nemo-queue-ig"), ("IG_PCI", TWO)]).is_some());
             return;
         }
         let (root, reg, _q3_dir, _mg_dir, _q3_h6, common_h6, mut cfg) = direct_site("nemo-queue");
@@ -1606,7 +1609,7 @@ mod direct_binding {
     fn a_first_fp8_load_is_planned_in_full_and_keeps_its_context() {
         use crate::engine::first_scales::{needed, table_to_make};
         use crate::server::registry::{add_with_capacity, restore_from_with_capacity};
-        if alone_with(&[("GAUDIUM_TEST_ALONE", "fp8-plan")]).is_some() {
+        if alone_with(&[(ALONE_KEY, "fp8-plan")]).is_some() {
             return;
         }
         let (_root, reg, q3_dir, _mg_dir, q3_h6, _common_h6, mut cfg) = direct_site("first-fp8");
@@ -1662,7 +1665,7 @@ mod direct_binding {
     fn a_start_plans_every_route_before_it_measures_scales() {
         use crate::server::direct::measure_first;
         use std::cell::{Cell, RefCell};
-        if alone_with(&[("GAUDIUM_TEST_ALONE", "fp8-start")]).is_some() {
+        if alone_with(&[(ALONE_KEY, "fp8-start")]).is_some() {
             return;
         }
         let (root, _reg, q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("measure-first");
@@ -1731,7 +1734,7 @@ mod direct_binding {
         use crate::server::direct::measure_first;
         use std::cell::{Cell, RefCell};
 
-        if alone_with(&[("GAUDIUM_TEST_ALONE", "fp8-pci-start")]).is_some() {
+        if alone_with(&[(ALONE_KEY, "fp8-pci-start")]).is_some() {
             return;
         }
         let (_root, _reg, q3_dir, _mg_dir, q3_h6, _common_h6, mut cfg) = direct_site("measure-first-pci");
@@ -1846,7 +1849,7 @@ mod direct_binding {
     #[test]
     fn a_new_model_is_kept_with_the_formats_sent_with_it() {
         use crate::server::registry::{register, register_with_capacity};
-        if alone_with(&[("GAUDIUM_TEST_ALONE", "register-formats")]).is_some() {
+        if alone_with(&[(ALONE_KEY, "register-formats")]).is_some() {
             return;
         }
         let (_root, reg, q3_dir, _mg_dir, q3_h6, _common_h6, cfg) = direct_site("register-formats");
@@ -1893,5 +1896,272 @@ mod direct_binding {
         let v = json::parse_json(&add_line("new", &q3_dir, 8192)).unwrap();
         let chosen = json::parse_json(&formats("fp8", "none")).unwrap();
         assert!(register(&mock, &reg, &v, None, Some(&chosen), &[], &|| Ok(())).unwrap_err().contains("Direct model"));
+    }
+
+    /// An unusable default (first-load Qwen3.8 with `Fp8All`, no scale table, and a card queue)
+    /// must not block an explicit supported BF16 registration or discard an accepted alias with
+    /// a saved BF16 choice and saved context on restore.
+    #[test]
+    fn an_unusable_default_never_blocks_a_supported_explicit_or_saved_load() {
+        use crate::engine::first_scales::needed;
+        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::server::registry::register;
+        if alone_with(&[(ALONE_KEY, "unusable-default")]).is_some() {
+            return;
+        }
+        let (root, reg, _q3_dir, _mg_dir, q3_h6, _common_h6, mut cfg) = direct_site("unusable-default");
+        let q38_dir = root.0.join("models/q38");
+        write_checkpoint(&q38_dir, &super::super::holo4_tests::config(false));
+        cfg.card_queue = Some(crate::server::card_queue::tests::test_config(&root.0));
+        first_fp8(&mut cfg, "q38");
+        let mut probe_cfg = crate::engine::EngineConfig::new(q38_dir.clone(), PathBuf::new());
+        probe_cfg.precision = WeightPrecision::Fp8All;
+        assert!(needed(&probe_cfg), "fixture must require a missing scale table for its FP8 default");
+
+        let ids = ["first".to_string()];
+        let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), DirectDefaults::default(), None, None);
+        let base_line = add_line("q38", &q38_dir, 8192);
+        let bf16 = r#"{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"none","draft":null}"#;
+        let fp8 = r#"{"weights":"fp8","keys":"bf16","values":"bf16","drafter":"none","draft":null}"#;
+
+        // Without overriding the unusable default, queued FP8 is still refused.
+        let plain_req = json::parse_json(&base_line).unwrap();
+        assert!(add_with(&mut cfg.clone(), &reg, &plain_req, Some(&mut of()), true).unwrap_err().contains("activation-scale table"));
+        // Explicit FP8 under the queue is also still refused.
+        let fp8_req = json::parse_json(&base_line.replace('}', &format!(",\"formats\":{fp8}}}"))).unwrap();
+        let fp8_err = register(&cfg, &reg, &fp8_req, Some(&mut of()), fp8_req.get("formats"), &[], &|| Ok(())).unwrap_err();
+        assert!(fp8_err.contains("table of scales") || fp8_err.contains("activation-scale table"), "{fp8_err}");
+
+        // Explicit BF16 weights + BF16 K/V overrides the unusable default and persists both lines.
+        let bf16_req = json::parse_json(&base_line.replace('}', &format!(",\"formats\":{bf16}}}"))).unwrap();
+        let lines = register(&cfg, &reg, &bf16_req, Some(&mut of()), bf16_req.get("formats"), &[], &|| Ok(())).unwrap();
+        assert_eq!(lines.lines().count(), 2, "must persist explicit BF16 choice over unusable default: {lines}");
+
+        // Active restore with that BF16 choice and a valid saved context preserves the accepted alias.
+        let active_with_ctx = format!("{lines}\n{{\"context\":16384,\"id\":\"q38\"}}\n");
+        publish(&reg, "active", &active_with_ctx).unwrap();
+        let mut restored = cfg.clone();
+        let mut sel = of();
+        assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut sel)), Ok(false));
+        assert_eq!(ids_of(&restored), ["first", "q38"]);
+        assert_eq!(ctx_of(&restored, "q38"), Some(16384));
+        assert!(sel.owner_for("q38").is_some());
+        let own = &restored.per_model.iter().find(|(k, _)| k == "q38").unwrap().1;
+        assert_eq!(own.precision, Some(WeightPrecision::Bf16));
+        assert_eq!(own.kv_dtype, Some(crate::verified::KvDtype::KvBf16));
+        assert_eq!(own.formats_lost, None);
+
+        // Even with a stale saved context (0), the valid saved BF16 choice still keeps the accepted alias.
+        let stale_ctx_active = format!("{lines}\n{{\"context\":0,\"id\":\"q38\"}}\n");
+        publish(&reg, "active", &stale_ctx_active).unwrap();
+        let mut restored2 = cfg;
+        let mut sel2 = of();
+        assert_eq!(restore_from_with(&mut restored2, &reg, Some(&mut sel2)), Ok(false));
+        assert_eq!(ids_of(&restored2), ["first", "q38"]);
+        assert_eq!(ctx_of(&restored2, "q38"), Some(8192));
+        let own2 = &restored2.per_model.iter().find(|(k, _)| k == "q38").unwrap().1;
+        assert_eq!(own2.precision, Some(WeightPrecision::Bf16));
+        assert_eq!(own2.formats_lost, None);
+    }
+
+    /// First-load FP8 preflight must validate the one-lane BF16 calibration load against card
+    /// capacity in addition to the provisional FP8 serving plan, refusing when capacity sits
+    /// between them without invoking the calibration callback.
+    #[test]
+    fn first_load_preflight_checks_the_bf16_calibration_plan_before_accepting_or_calibrating() {
+        use crate::engine::direct_hbm::{limit_of, SCAL_POOLS, TEST_CARD_BYTES};
+        use crate::engine::first_scales::{needed, table_to_make};
+        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::server::direct::measure_first;
+        use crate::server::registry::{add_with_capacity, restore_from_with_capacity};
+        use std::cell::Cell;
+        if alone_with(&[(ALONE_KEY, "gemma-cal-plan")]).is_some() {
+            return;
+        }
+        let (root, reg, _q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("gemma-cal-plan");
+        let gemma_dir = root.0.join("models/gemma-fp8");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+        cfg.per_model.push((
+            "gemma".into(),
+            ModelRunOptions {
+                precision: Some(WeightPrecision::Fp8),
+                max_ctx: Some(8192),
+                parallel: Some(1),
+                ..Default::default()
+            },
+        ));
+        let mut cal_cfg = crate::engine::EngineConfig::new(gemma_dir.clone(), PathBuf::new());
+        cal_cfg.precision = WeightPrecision::Bf16;
+        cal_cfg.fp8_calibrate = true;
+        cal_cfg.prefix_slots = 0;
+        let bf16_cal_bytes = crate::engine::gemma4::direct::calibration_bytes(&cal_cfg, None).unwrap();
+
+        let ids = ["first".to_string()];
+        let g4_ids = ["gemma".to_string()];
+        let defaults = DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() };
+        let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), defaults.clone(), None, None);
+
+        let mut startup_cfg = cfg.clone();
+        startup_cfg.models.push(ModelSpecEntry { id: "gemma".into(), dir: gemma_dir.clone() });
+        let mut owners = q3_owner(&ids, q3_h6.clone());
+        owners[3] = Some(DirectAliases { ids: &g4_ids, h6: common_h6, profile: None });
+        crate::server::direct::prepare(&mut startup_cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+        let gemma_engine = engine_of(&startup_cfg, "gemma");
+        assert!(needed(&gemma_engine), "Gemma 4 fixture must require first-load FP8 calibration");
+
+        let fp8_bytes = {
+            let sel = Selection::from_owners(&owners, defaults.clone(), None, None);
+            let _scope = crate::server::direct::scope_selection(&sel);
+            crate::server::direct::plan(&mut startup_cfg.clone(), "gemma", None).unwrap().unwrap().bytes
+        };
+        assert!(
+            bf16_cal_bytes > fp8_bytes + (1 << 30),
+            "expected BF16 calibration ({bf16_cal_bytes}) to exceed FP8 serving ({fp8_bytes})"
+        );
+        // Inject a capacity strictly between the provisional FP8 serving plan and the BF16 calibration plan.
+        let mid_usable = fp8_bytes + (bf16_cal_bytes - fp8_bytes) / 2;
+        let mid_card = mid_usable + SCAL_POOLS;
+        assert!(fp8_bytes < limit_of(mid_card) && limit_of(mid_card) < bf16_cal_bytes);
+
+        let measured = Cell::new(0);
+        let run_measure = |room: u64| {
+            measured.set(0);
+            measure_first(
+                &startup_cfg,
+                &owners,
+                [None, None],
+                &|| Ok(()),
+                &|_, _| Ok(Some(room)),
+                &|_, _, _| {
+                    measured.set(measured.get() + 1);
+                    Ok(())
+                },
+            )
+        };
+        // Between FP8 serving and BF16 calibration: refuse before invoking the calibration callback.
+        let err = run_measure(mid_card).unwrap_err();
+        assert_eq!(measured.get(), 0, "calibration callback must not run when BF16 calibration cannot fit");
+        assert!(err.contains("gemma") && err.contains("BF16"), "{err}");
+
+        // Live registration and pending restore at `mid_card` also reject before publishing/accepting.
+        let gemma_line = add_line("gemma", &gemma_dir, 8192);
+        let gemma_req = json::parse_json(&gemma_line).unwrap();
+        let add_err = add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_, _| Ok(Some(mid_card))).unwrap_err();
+        assert!(add_err.contains("BF16") || add_err.contains("HBM"), "{add_err}");
+
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
+        let mut trial_cfg = cfg.clone();
+        let mut trial_sel = of();
+        let restore_err = restore_from_with_capacity(&mut trial_cfg, &reg, Some(&mut trial_sel), &|_, _| Ok(Some(mid_card))).unwrap_err();
+        assert!(restore_err.contains("BF16") || restore_err.contains("HBM"), "{restore_err}");
+        assert_eq!(ids_of(&trial_cfg), ["first"], "failed trial must preserve prior config");
+        assert!(trial_sel.owner_for("gemma").is_none());
+
+        // Above the BF16 calibration plan, `measure_first` proceeds to calibrate and preserves
+        // any passed card selection (`engine.cards`) on the calibration callback.
+        assert!(run_measure(TEST_CARD_BYTES).unwrap().is_empty());
+        assert_eq!(measured.get(), 1);
+        let mut pinned_cfg = startup_cfg.clone();
+        pinned_cfg.per_model.iter_mut().find(|(k, _)| k == "gemma").unwrap().1.cards = Some("01:00.0".into());
+        let seen_cards = std::cell::RefCell::new(None);
+        assert!(measure_first(
+            &pinned_cfg,
+            &owners,
+            [None, None],
+            &|| Ok(()),
+            &|_, _| Ok(Some(TEST_CARD_BYTES)),
+            &|engine, _, _| {
+                *seen_cards.borrow_mut() = engine.cards.clone();
+                Ok(())
+            },
+        ).unwrap().is_empty());
+        assert_eq!(seen_cards.into_inner().as_deref(), Some("01:00.0"));
+
+        // Once the scale table exists on disk, `mid_card` accepts the FP8 serving load directly.
+        let table = table_to_make(&gemma_engine).unwrap();
+        let layers = crate::engine::model_spec(&gemma_dir).unwrap().n_layers;
+        let sites: String = (0..layers).flat_map(|l| ["h", "core", "h2", "m"].map(|s| format!("L{l}_{s} 2 30.0 1.0\n"))).collect();
+        fs::create_dir_all(table.parent().unwrap()).unwrap();
+        fs::write(&table, sites).unwrap();
+        assert!(!needed(&engine_of(&startup_cfg, "gemma")));
+        assert!(add_with_capacity(&mut cfg.clone(), &reg, &gemma_req, Some(&mut of()), true, &|_, _| Ok(Some(mid_card))).is_ok());
+        publish(&reg, "pending", &format!("{gemma_line}\n")).unwrap();
+        assert_eq!(restore_from_with_capacity(&mut cfg, &reg, Some(&mut of()), &|_, _| Ok(Some(mid_card))), Ok(true));
+    }
+
+    /// An explicit drafter format (`formats.draft`) must match the format the engine resolves;
+    /// requesting `fp8` for a BF16 Qwen3 + DSpine alias whose descriptor resolves to BF16 must
+    /// be refused rather than silently rewritten or persisted.
+    #[test]
+    fn an_explicit_drafter_format_must_match_what_the_engine_resolves() {
+        use crate::server::registry::register;
+        if alone_with(&[(ALONE_KEY, "explicit-draft-fmt")]).is_some() {
+            return;
+        }
+        let (root, reg, q3_dir, _mg_dir, q3_h6, _common_h6, cfg) = direct_site("explicit-draft-fmt");
+        let spine = root.0.join("models/q3-dspine");
+        write_checkpoint(&spine, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
+        let ids = ["first".to_string()];
+        let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), DirectDefaults::default(), None, None);
+
+        let base_line = add_line("q3-spine", &q3_dir, 8192);
+        let req_with = |draft_fmt: &str| {
+            let formats = format!(
+                r#"{{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"{}","draft":"{draft_fmt}"}}"#,
+                spine.display()
+            );
+            json::parse_json(&base_line.replace('}', &format!(",\"formats\":{formats}}}"))).unwrap()
+        };
+
+        // Explicit `draft: "fp8"` on BF16 Qwen3 + DSpine resolves to BF16 -> must refuse, never persist
+        // (both when the drafter comes from `formats` and when it is also named in the base `draft` field).
+        let bad_req = req_with("fp8");
+        let err = register(&cfg, &reg, &bad_req, Some(&mut of()), bad_req.get("formats"), &[root.0.join("models")], &|| Ok(())).unwrap_err();
+        assert!(err.contains("DSpine in BF16") || err.contains("The engine would load"), "{err}");
+
+        let with_base_draft = base_line.replace(r#""draft":"""#, &format!(r#""draft":"{}""#, spine.display()));
+        let bad_with_base_draft = json::parse_json(&with_base_draft.replace(
+            '}',
+            &format!(r#","formats":{{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"{}","draft":"fp8"}}}}"#, spine.display()),
+        )).unwrap();
+        let err_base = register(&cfg, &reg, &bad_with_base_draft, Some(&mut of()), bad_with_base_draft.get("formats"), &[root.0.join("models")], &|| Ok(())).unwrap_err();
+        assert!(err_base.contains("DSpine in BF16") || err_base.contains("The engine would load"), "{err_base}");
+
+        let ok_with_base_draft = json::parse_json(&with_base_draft.replace(
+            '}',
+            &format!(r#","formats":{{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"{}","draft":"bf16"}}}}"#, spine.display()),
+        )).unwrap();
+        let ok_base_lines = register(&cfg, &reg, &ok_with_base_draft, Some(&mut of()), ok_with_base_draft.get("formats"), &[root.0.join("models")], &|| Ok(())).unwrap();
+        assert_eq!(ok_base_lines.lines().count(), 1, "matching default drafter format needs no extra line: {ok_base_lines}");
+
+        // Restore of a pending trial containing mismatched `draft: "fp8"` must also reject and roll back.
+        let bad_pending = format!(
+            "{base_line}\n{{\"formats\":{{\"weights\":\"bf16\",\"keys\":\"bf16\",\"values\":\"bf16\",\"drafter\":\"{}\",\"draft\":\"fp8\"}},\"id\":\"q3-spine\"}}\n",
+            spine.display()
+        );
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &bad_pending).unwrap();
+        let mut trial_cfg = cfg.clone();
+        let mut trial_sel = of();
+        let restore_err = restore_from_with(&mut trial_cfg, &reg, Some(&mut trial_sel)).unwrap_err();
+        assert!(restore_err.contains("DSpine in BF16") || restore_err.contains("The engine would load"), "{restore_err}");
+        assert_eq!(ids_of(&trial_cfg), ["first"]);
+        assert!(trial_sel.owner_for("q3-spine").is_none());
+
+        // Matching explicit `draft: "bf16"` is accepted, persisted, and restored cleanly.
+        let ok_req = req_with("bf16");
+        let lines = register(&cfg, &reg, &ok_req, Some(&mut of()), ok_req.get("formats"), &[root.0.join("models")], &|| Ok(())).unwrap();
+        assert_eq!(lines.lines().count(), 2, "{lines}");
+        assert!(lines.contains(r#""draft":"bf16""#), "{lines}");
+        publish(&reg, "pending", &format!("{lines}\n")).unwrap();
+        let mut restored = cfg;
+        let mut sel = of();
+        assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut sel)), Ok(true));
+        let own = &restored.per_model.iter().find(|(k, _)| k == "q3-spine").unwrap().1;
+        assert_eq!(own.draft_model.as_deref(), Some(spine.as_path()));
+        assert_eq!(own.formats_lost, None);
     }
 }

@@ -29,6 +29,15 @@ struct Measure {
     vocab: usize,
 }
 
+/// The HBM bytes [`calibrate`] reserves for `cfg`, checked against `usable` (`direct_hbm::limit_of`).
+// TODO(rusty-bends-overhaul): matches the BF16 load `calibrate` admits, before opening any card.
+pub(crate) fn calibration_bytes(cfg: &EngineConfig, usable: Option<u64>) -> Reply<u64> {
+    let _ = Calibration::of(cfg, false)?.ok_or("a calibration load without --fp8-calibrate")?;
+    let mut cfg = cfg.clone();
+    (cfg.precision, cfg.fp8_calibrate, cfg.prefix_slots) = (WeightPrecision::Bf16, false, 0);
+    Ok(admit(&cfg, usable, false)?.total)
+}
+
 /// Opens the calibration load `cfg` asks for.
 pub fn calibrate(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn MeasuresScales>> {
     let cal = Calibration::of(cfg, false)?.ok_or("a calibration load without --fp8-calibrate")?;

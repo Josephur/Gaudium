@@ -49,7 +49,7 @@ const H6: &str = "/proc/self/fd/1";
 
 fn command(profile: Option<&Path>) -> Command {
     // Executing this inode keeps both ends on the same protocol version.
-    settings(Command::new("/proc/self/exe"), profile)
+    settings_for(Command::new("/proc/self/exe"), profile, false)
 }
 
 // Private captures and timing experiments must be requested in the process running them.
@@ -76,12 +76,6 @@ fn settings_for(command: Command, profile: Option<&Path>, pci_selected: bool) ->
         crate::engine::multi_card::seat::clear_parent_card_env(&mut cmd);
     }
     cmd
-}
-
-/// `command` with the settings of a worker and no others (default card inherited).
-#[cfg(test)]
-fn settings(command: Command, profile: Option<&Path>) -> Command {
-    settings_for(command, profile, false)
 }
 
 fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Command {
@@ -656,15 +650,28 @@ fn a_pci_selected_worker_drops_the_parents_default_card() {
         cfg.cards.is_some(),
     );
 
-    for (label, cmd) in [("batch/glimmer seat::program", &batch_cmd), ("single-lane direct_worker", &single_cmd)] {
+    for (label, cmd, cleared_env) in [
+        ("batch/glimmer seat::program", &batch_cmd, false),
+        ("single-lane direct_worker", &single_cmd, true),
+    ] {
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(args.iter().any(|a| a == &card_b_str), "{label}: expected {card_b_str} in {args:?}");
         for &(key, _) in &vars {
             let entry = cmd.get_envs().find(|(k, _)| *k == key);
-            assert!(
-                matches!(entry, Some((_, None))),
-                "{label}: expected {key} to be explicitly removed, got {entry:?}"
-            );
+            if cleared_env {
+                // After `env_clear()`, `env_remove` omits the variable from `get_envs()`, so the
+                // child inherits neither card A nor `GAUDIUM_CARDS`.
+                assert!(
+                    entry.is_none_or(|(_, v)| v.is_none()),
+                    "{label}: expected {key} absent after env_clear, got {entry:?}"
+                );
+            } else {
+                // Without `env_clear()`, `env_remove` records `(key, None)` to drop parent env.
+                assert!(
+                    matches!(entry, Some((_, None))),
+                    "{label}: expected {key} to be explicitly removed, got {entry:?}"
+                );
+            }
         }
     }
 

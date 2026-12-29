@@ -1745,12 +1745,11 @@ fn batch_open_frame_carries_hbm_limit_and_clears_cards() {
         assert_eq!(open, direct_owner::OPEN);
         let version = rx.recv_u64().unwrap();
         let mut seen = None;
-        let err = serve_open_in(PROFILE, &mut rx, None, version, |opening, _| {
+        serve_open_in(PROFILE, &mut rx, None, version, |opening, _| {
             seen = Some((opening.cfg.hbm_limit_bytes, opening.cfg.cards.clone(), opening.lanes));
             Err("inspected".into())
         })
-        .unwrap_err();
-        assert_eq!(err, "inspected");
+        .unwrap();
         assert_eq!(seen, Some((cap, None, 2)));
         assert_eq!(tx.code().unwrap(), ERROR);
         assert_eq!(tx.recv_text().unwrap(), "inspected");

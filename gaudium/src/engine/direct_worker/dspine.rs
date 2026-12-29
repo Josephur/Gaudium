@@ -391,6 +391,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
         None
     };
     let hbm_cap = w.recv()?;
+    cfg.cards = None;
     cfg.hbm_limit_bytes = (hbm_cap > 0).then_some(hbm_cap);
     Ok(images)
 }
