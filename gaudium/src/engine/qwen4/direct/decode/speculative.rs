@@ -212,6 +212,22 @@ pub(super) fn admit_for(
     Ok((width, budget))
 }
 
+fn finish_readouts(
+    request: &Request,
+    done: Result<GenReport>,
+    teardown: &Teardown,
+    finish_vision: impl FnOnce() -> Result<Option<VisionReport>>,
+    finish_taps: impl FnOnce() -> Result<()>,
+) -> Result<(Result<GenReport>, Option<VisionReport>)> {
+    // A session that lost a step may take no more programs.
+    let vision = if done.as_ref().is_err_and(|e| !ends_alone(&**e)) { Ok(None) } else { finish_vision() };
+    let finished = vision.and_then(|vision| {
+        finish_taps()?;
+        Ok(vision)
+    });
+    request.after_readouts(done, finished, teardown)
+}
+
 pub(super) fn run(
     spec: ModelSpec,
     load: Load,
@@ -362,11 +378,13 @@ pub(super) fn run(
             if let Some(stats) = owner.prefix_stats() {
                 *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
             }
-            // (the model closes behind a failed step, and a session that lost one may take no program)
-            let vision = if done.as_ref().is_err_and(|e| !ends_alone(&**e)) { None } else { owner.finish_vision()? };
-            if let Some(t) = taps.as_mut() {
-                t.finish()?;
-            }
+            let (done, vision) = finish_readouts(
+                &request,
+                done,
+                &load.teardown,
+                || owner.finish_vision(),
+                || taps.as_mut().map_or(Ok(()), Taps::finish),
+            )?;
             live.end_request_with(match &done {
                 Ok(r) if r.stopped_by_cancel => "cancelled",
                 Ok(_) => "done",
@@ -418,6 +436,60 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verifier_request_readouts_preserve_results_and_report_fatal_failures() {
+        use std::cell::RefCell;
+
+        const WORK: &str = "host pick rejected";
+        const VISION: &str = "vision report failed";
+        const TAPS: &str = "observer worker stopped";
+        let success = || Ok(GenReport { generated_tokens: vec![9], ..GenReport::default() });
+        let reject = |why: &str| Err(PickRejected(why.into()).into());
+        for (work, vision, taps, expected_order, expected) in [
+            (success(), None, None, &["vision", "taps"][..], None),
+            (reject(WORK), None, None, &["vision", "taps"], None),
+            (success(), None, Some(TAPS), &["vision", "taps"], Some(TAPS)),
+            (reject(WORK), None, Some(TAPS), &["vision", "taps"], Some("host pick rejected; then observer worker stopped")),
+            (reject(TAPS), None, Some(TAPS), &["vision", "taps"], Some(TAPS)),
+            (success(), Some(VISION), None, &["vision"], Some(VISION)),
+            (reject(WORK), Some(VISION), Some(TAPS), &["vision"], Some("host pick rejected; then vision report failed")),
+            (Err(Failed::from("device failed").into()), None, Some(TAPS), &["taps"], Some("device failed; then observer worker stopped")),
+        ] {
+            let (request, events) = request_for_readout_test();
+            let teardown = Teardown::default();
+            let order = RefCell::new(Vec::new());
+            let work_succeeded = work.is_ok();
+            let outcome = finish_readouts(&request, work, &teardown, || {
+                order.borrow_mut().push("vision");
+                vision.map_or_else(
+                    || Ok(Some(VisionReport { images: 2, ..VisionReport::default() })),
+                    |why| Err(std::io::Error::other(why).into()),
+                )
+            }, || {
+                order.borrow_mut().push("taps");
+                taps.map_or(Ok(()), |why| Err(std::io::Error::other(why).into()))
+            });
+            assert_eq!(order.into_inner(), expected_order);
+            assert_eq!(teardown.lock().unwrap().as_deref(), expected);
+            if let Some(expected) = expected {
+                let error = outcome.unwrap_err();
+                assert_eq!(error.to_string(), expected);
+                assert_eq!(error.is::<std::io::Error>(), work_succeeded);
+                assert!(matches!(events.try_recv(), Ok(Err(why)) if why == expected));
+            } else {
+                let (done, vision) = outcome.unwrap();
+                assert_eq!(vision.unwrap().images, 2);
+                if work_succeeded {
+                    assert_eq!(done.unwrap().generated_tokens, [9]);
+                } else {
+                    assert_eq!(done.unwrap_err().downcast::<PickRejected>().unwrap().0, WORK);
+                }
+                assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            }
+        }
+    }
+
     #[test]
     fn worker_accepts_only_loaded_widths_and_exclusive_fallback() {
         let mut p = GenParams::default();

@@ -116,6 +116,19 @@ impl Request {
         }
         Ok(())
     }
+
+    /// A successful finish leaves the work result for the owner to handle as usual.
+    /// A failed finish is fatal even after a request-local rejection.
+    // TODO(rusty-bends-overhaul): a failed readout finish keeps the card closed before the reply is sent.
+    fn after_readouts<T>(&self, work: Result<GenReport>, finish: Result<T>, teardown: &Teardown) -> Result<(Result<GenReport>, T)> {
+        let error = match finish {
+            Ok(value) => return Ok((work, value)),
+            Err(error) => direct_close::both(work, Err(error)).unwrap_err(),
+        };
+        let why = direct_close::keep_closed(teardown, error.to_string());
+        let _ = self.reply.send(Err(why));
+        Err(error)
+    }
 }
 
 /// The vision tower and where this load places its encoder. Decided the same way where the HBM is
@@ -1229,9 +1242,9 @@ fn run(
                 taps.as_mut(),
             );
             owner.ple.log_direct_request_delta(&ple_before);
-            if let Some(observer) = taps.as_mut().and_then(Taps::observer) {
-                observer.finish()?;
-            }
+            let finished = taps.as_mut().and_then(Taps::observer)
+                .map_or(Ok(()), |observer| observer.finish().map_err(Into::into));
+            let (done, ()) = request.after_readouts(done, finished, &load.teardown)?;
             cache.end(&request.prompt, &done);
             if let Some(stats) = cache.stats() {
                 *load.stats.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats);
@@ -1274,6 +1287,55 @@ fn run(
     // The load can fail before there is an Engine to drop. In either
     // case the server must suppress further card acquisition on failure.
     closed_behind(outcome, "Direct-SCAL", reports::end(session, looked), &load.teardown)
+}
+
+#[cfg(test)]
+fn request_for_readout_test() -> (Request, Receiver<Reply<Event>>) {
+    let (reply, events) = mpsc::sync_channel(1);
+    let request = Request {
+        prompt: vec![1],
+        images: Vec::new(),
+        params: GenParams::default(),
+        cancel: Arc::default(),
+        reply,
+        delivered: None,
+    };
+    (request, events)
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostic_request_readouts_preserve_results_and_report_fatal_failures() {
+    for (work, finish, expected) in [
+        (None, None, None),
+        (Some("host pick rejected"), None, None),
+        (None, Some("observer worker stopped"), Some("observer worker stopped")),
+        (Some("host pick rejected"), Some("observer worker stopped"), Some("host pick rejected; then observer worker stopped")),
+        (Some("observer worker stopped"), Some("observer worker stopped"), Some("observer worker stopped")),
+    ] {
+        let (request, events) = request_for_readout_test();
+        let teardown = Teardown::default();
+        let done = match work {
+            Some(why) => Err(PickRejected(why.into()).into()),
+            None => Ok(GenReport { generated_tokens: vec![7], ..GenReport::default() }),
+        };
+        let finished = finish.map_or(Ok(()), |why| Err(std::io::Error::other(why).into()));
+        let outcome = request.after_readouts(done, finished, &teardown);
+        assert_eq!(teardown.lock().unwrap().as_deref(), expected);
+        if let Some(expected) = expected {
+            let error = outcome.unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(error.is::<std::io::Error>(), work.is_none());
+            assert!(matches!(events.try_recv(), Ok(Err(why)) if why == expected));
+        } else {
+            let (done, ()) = outcome.unwrap();
+            match work {
+                Some(why) => assert_eq!(done.unwrap_err().downcast::<PickRejected>().unwrap().0, why),
+                None => assert_eq!(done.unwrap().generated_tokens, [7]),
+            }
+            assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+    }
 }
 
 /// What an owner comes to behind the step `what` of its close, which ended as `closed`: every error once,
