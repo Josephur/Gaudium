@@ -1620,9 +1620,8 @@ impl Taps {
         let (nkv, elem) = (m.nkv, kv_cache::elem_bytes(m.kv_dtype));
         let row1 = m.dh * elem;
         let positions = valid.min(65_536);
-        const RECORD_KIND_KEYS: u32 = 3;
         let mut record = Vec::new();
-        record.extend_from_slice(&RECORD_KIND_KEYS.to_le_bytes());
+        record.extend_from_slice(&tap_file::RECORD_KIND_END.to_le_bytes());
         record.extend_from_slice(&(units.len() as u32).to_le_bytes());
         for l in units {
             let cache = m.key_cache(l, |n| kv_addr.get(n).copied()).map_err(|e| format!("tap capture: {e}"))?;
