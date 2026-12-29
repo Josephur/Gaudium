@@ -6,8 +6,10 @@ use super::super::{
     prefill_cache::{self, *},
 };
 use super::*;
+use super::super::window_fit::undone;
 use crate::engine::{
     direct_abi::Pinned,
+    direct_prefix::release,
     nemochonk::{
         experts::{
             dense::DenseFfnConfig,
@@ -264,10 +266,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
         match dag {
             Ok(d) => dags.push(d),
             Err(e) => {
-                for dag in dags {
-                    let _ = session.release(dag);
-                }
-                return Err(format!("LBF16 prefill unit {idx}: {e}"));
+                return Err(undone(format!("LBF16 prefill unit {idx}: {e}"), release(session, dags)));
             }
         }
     }
@@ -361,10 +360,7 @@ impl Packed {
             Ok(())
         })();
         if let Err(e) = result {
-            for dag in dags {
-                let _ = session.release(dag);
-            }
-            return Err(e);
+            return Err(undone(e, release(session, dags)));
         }
         Ok(dags)
     }

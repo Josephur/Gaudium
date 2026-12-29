@@ -2661,7 +2661,7 @@ fn report_of(layout: &BatchLayout, fp8: bool, encoder: Option<[u64; 2]>, readers
     if let Some(split) = encoder {
         add_vision(&mut mem_report, split);
     }
-    crate::engine::direct_owner::stock_report(mem_report, layout.total_bytes + encoder.iter().flatten().sum::<u64>() + readers)
+    crate::engine::shared::session_size::stock_report(mem_report, layout.total_bytes + encoder.iter().flatten().sum::<u64>() + readers)
 }
 
 impl BatchEngine {
@@ -3478,7 +3478,7 @@ mod tests {
             let (report_bf16, total_bf16) = plan_report_batch(lanes, ctx).unwrap();
             assert_eq!(total_bf16, serving_bytes_batch(lanes, ctx).unwrap());
             assert!(report_bf16.matches_plan(total_bf16));
-            assert_eq!(total_bf16, req_bf16 + crate::engine::direct_owner::STOCK_RESERVE);
+            assert_eq!(total_bf16, req_bf16 + crate::engine::shared::session_size::STOCK_RESERVE);
             assert!(report_bf16.totals()[3] > 0);
             assert!(
                 req_bf16 < 70 * (1u64 << 30),
@@ -3490,7 +3490,7 @@ mod tests {
             let (report_fp8, total_fp8) = plan_report_batch_mode(lanes, ctx, true, LaneKeep::default()).unwrap();
             assert_eq!(total_fp8, serving_bytes_batch_mode(lanes, ctx, true, LaneKeep::default()).unwrap());
             assert!(report_fp8.matches_plan(total_fp8));
-            assert_eq!(total_fp8, req_fp8 + crate::engine::direct_owner::STOCK_RESERVE);
+            assert_eq!(total_fp8, req_fp8 + crate::engine::shared::session_size::STOCK_RESERVE);
             assert!(report_fp8.totals()[3] > 0);
             // FP8 dense projections halve the 52-layer weights (~23+ GiB saved).
             assert!(

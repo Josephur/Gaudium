@@ -144,6 +144,15 @@ impl DirectLoad {
         self.preflight_inner(cfg, true)
     }
 
+    /// Rejects an invalid prompt count for `--g4-direct-check` before [`Self::prepare`]
+    /// creates an edited weight view or calibrates activation scales.
+    pub fn check_prompt_count(&self, prompt_count: usize) -> Result<(), String> {
+        if self.specializations.gemma4_check && prompt_count != 1 {
+            return Err("--g4-direct-check runs one prompt".into());
+        }
+        Ok(())
+    }
+
     /// Runs preflight, resolves cached automatic mind-reader probes, ensures first-load FP8
     /// activation scales when configured, and materializes any edited-weight view.
     pub fn prepare(&self, cfg: &EngineConfig) -> Result<PreparedDirect, String> {
@@ -228,6 +237,7 @@ impl DirectLoad {
             );
         }
         check_options(cfg, &spec, engine)?;
+        super::option_support::check_direct_nic(engine, self.nic.is_some())?;
         self.check_specializations(cfg, engine)?;
         if let Some(patch) = &cfg.weight_patch {
             if cfg.fp8_calibrate {
@@ -310,7 +320,9 @@ impl DirectLoad {
                     .into(),
             );
         }
-        check_options(cfg, &spec, detected.engine)?;
+        let mut cal_check = cfg.clone();
+        cal_check.fp8_calibrate = true;
+        check_options(&cal_check, &spec, detected.engine)?;
         let mut cal_cfg = self.resolved(cfg, detected.engine)?;
         cal_cfg.precision = WeightPrecision::Bf16;
         cal_cfg.fp8_calibrate = true;
@@ -558,9 +570,8 @@ impl DirectPlan {
         self.serving_bytes_inner(None)
     }
 
-    /// Like [`Self::serving_bytes`], sizing multi-card NemoChonk stages against an explicit
-    /// per-card HBM capacity (`card_dram_bytes`, e.g. `96 << 30` for HL-225) instead of probing
-    /// host sysfs PCI topology.
+    /// Like [`Self::serving_bytes`], sizing Inkling 2 and multi-card NemoChonk stages against
+    /// an explicit per-card DRAM capacity instead of probing the local card.
     pub fn serving_bytes_for_dram(&self, card_dram_bytes: u64) -> Result<u64, String> {
         self.serving_bytes_inner(Some(card_dram_bytes))
     }

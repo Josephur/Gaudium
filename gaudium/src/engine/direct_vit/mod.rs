@@ -168,8 +168,8 @@ impl Ready {
             row[..pairs].copy_from_slice(&p.cos[i * pairs..][..pairs]);
             row[LANES as usize / 2..][..pairs].copy_from_slice(&p.sin[i * pairs..][..pairs]);
             to.as_chunks_mut::<4>().0.iter_mut().zip(row).for_each(|(to, v)| *to = v.to_le_bytes());
-        });
-        Ok(Self { input: rows::to_lanes(&p.rows, width), turn, windows: p.windows.clone() })
+        })?;
+        Ok(Self { input: rows::to_lanes(&p.rows, width)?, turn, windows: p.windows.clone() })
     }
 
     /// Its rows.
@@ -462,8 +462,8 @@ impl DirectVit {
         &self,
         session: &mut DagSession,
         sizes: &[usize],
-        patches: impl Fn(usize) -> Patches + Sync,
-        merge: impl Fn(usize, &[u16]) -> Vec<u16>,
+        patches: impl Fn(usize) -> Result<Patches> + Sync,
+        merge: impl Fn(usize, &[u16]) -> Result<Vec<u16>>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<Vec<Vec<f32>>>> {
         let mut out = self.run_tapped(session, None, sizes, patches, |i, _, rows| merge(i, &rows), stop)?;
@@ -475,13 +475,15 @@ impl DirectVit {
         &self,
         session: &mut DagSession,
         sizes: &[usize],
-        patches: impl Fn(usize) -> Patches + Sync,
-        merge: impl Fn(usize, &[u16]) -> Vec<u16>,
+        patches: impl Fn(usize) -> Result<Patches> + Sync,
+        merge: impl Fn(usize, &[u16]) -> Result<Vec<u16>>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<Vec<Vec<u16>>>> {
         let mut done = Vec::with_capacity(sizes.len());
         let all = self.each_run(session, None, sizes, patches, stop, |_, _, run, rows| {
-            done.extend(run.zip(rows).map(|(i, rows)| merge(i, &rows)));
+            for (i, rows) in run.zip(rows) {
+                done.push(merge(i, &rows)?);
+            }
             Ok(())
         })?;
         Ok(all.then_some(done))
@@ -494,14 +496,14 @@ impl DirectVit {
         session: &mut DagSession,
         loan: Option<&room::Loan<'_>>,
         sizes: &[usize],
-        patches: impl Fn(usize) -> Patches + Sync,
-        merge: impl Fn(usize, usize, Vec<u16>) -> Vec<u16>,
+        patches: impl Fn(usize) -> Result<Patches> + Sync,
+        merge: impl Fn(usize, usize, Vec<u16>) -> Result<Vec<u16>>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<Vec<Vec<Vec<f32>>>>> {
         let mut done = vec![Vec::with_capacity(sizes.len()); 1 + self.tower.taps.len()];
         let all = self.each_run(session, loan, sizes, patches, stop, |session, set, run, rows| {
             let tokens: Vec<usize> = run.clone().map(|i| sizes[i] / self.tower.merge as usize).collect();
-            let merged: Vec<Vec<u16>> = run.zip(rows).map(|(i, rows)| merge(i, set, rows)).collect();
+            let merged: Vec<Vec<u16>> = run.zip(rows).map(|(i, rows)| merge(i, set, rows)).collect::<Result<_>>()?;
             done[set].extend(self.adapt(session, set, &merged, &tokens)?);
             Ok(())
         })?;
@@ -516,7 +518,7 @@ impl DirectVit {
         session: &mut DagSession,
         loan: Option<&room::Loan<'_>>,
         sizes: &[usize],
-        patches: impl Fn(usize) -> Patches + Sync,
+        patches: impl Fn(usize) -> Result<Patches> + Sync,
         stop: &dyn Fn() -> bool,
         mut take: impl FnMut(&mut DagSession, usize, std::ops::Range<usize>, Vec<Vec<u16>>) -> Result<()>,
     ) -> Result<bool> {
@@ -524,7 +526,7 @@ impl DirectVit {
         let runs = self.runs(sizes)?;
         let tower = &self.tower;
         // (an error of a thread crosses to this one as its text)
-        let ready = |run: &std::ops::Range<usize>| run.clone().map(|i| Ready::new(tower, &patches(i)).map_err(|e| e.to_string())).collect::<std::result::Result<Vec<_>, _>>();
+        let ready = |run: &std::ops::Range<usize>| run.clone().map(|i| patches(i).and_then(|p| Ready::new(tower, &p)).map_err(|e| e.to_string())).collect::<std::result::Result<Vec<_>, _>>();
         ahead(&runs, ready, |run, held| {
             // A cancelled front leaves rows unfinished: they must not be used.
             if stop() {
@@ -621,7 +623,7 @@ impl DirectVit {
             return self.read(session, rows_of(layout.h, t.width, 2, 0, used)?, &parts(1), u16::from_le_bytes);
         }
         let all = self.read(session, rows_of(layout.stream, t.width, 4, 0, used)?, &parts(2), u16::from_le_bytes)?;
-        Ok(all.iter().map(|raw| rows::from_lanes(raw, width)).collect())
+        all.iter().map(|raw| Ok(rows::from_lanes(raw, width)?)).collect()
     }
 
     /// Run the adapter with set `set` of its weights on the merged rows `[tokens, inputs]` (BF16) of the
@@ -752,7 +754,7 @@ pub(crate) struct EncodeProfile {
 // TODO(rusty-bends-overhaul): `run` gets each item once, in order, with the product of that item.
 fn ahead<I: Sync, M: Send>(items: &[I], make: impl Fn(&I) -> M + Sync, mut run: impl FnMut(&I, M) -> Result<bool>) -> Result<bool> {
     let make = &make;
-    std::thread::scope(|s| {
+    crate::threads::scope_result(|s| {
         let mut made = items.first().map(make);
         for (i, item) in items.iter().enumerate() {
             let next = items.get(i + 1).map(|next| s.spawn(move || make(next)));
@@ -760,7 +762,7 @@ fn ahead<I: Sync, M: Send>(items: &[I], make: impl Fn(&I) -> M + Sync, mut run: 
             if !run(item, of)? {
                 return Ok(false);
             }
-            made = next.map(|next| next.join().map_err(|_| "preparing the rows of a vision run failed")).transpose()?;
+            made = next.map(|next| crate::threads::wait(next).map_err(|_| "preparing the rows of a vision run failed")).transpose()?;
         }
         Ok(true)
     })

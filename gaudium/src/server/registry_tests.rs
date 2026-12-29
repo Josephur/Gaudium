@@ -116,6 +116,61 @@ fn a_changed_context_returns_after_a_restart_and_is_checked_like_a_new_entry() {
     }
 }
 
+/// What a start checks and what a load takes come from one lookup, for every family that runs whole on a card.
+/// (The variables are those of a process, so each case has one of its own.)
+#[cfg(target_os = "linux")]
+#[test]
+fn admission_counts_the_cards_that_the_load_takes() {
+    use crate::engine::multi_card::seat::several;
+    use crate::model_spec::ModelFamily::{Gemma4, Inkling2, MuseGlimmer, NemoChonk, Qwen35Dense, Qwen35Moe, Qwen4Moe};
+    // (the launcher, which nothing starts here, tells such a process its case)
+    const LAUNCHER: &str = "admission-test {pci} ";
+    const TWO: &str = "01:00.0,02:00.0";
+    let launch = std::env::var("GAUDIUM_CARD_LAUNCH").unwrap_or_default();
+    let Some(case) = launch.strip_prefix(LAUNCHER) else {
+        for (case, env) in [
+            ("two", &[("GAUDIUM_CARDS", TWO)][..]),
+            ("bad", &[("GAUDIUM_CARDS", "bad")]),
+            ("one", &[("GAUDIUM_CARDS", " "), ("IG_PCI", TWO)]),
+        ] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server::http_tests::registry_tests::admission_counts_the_cards_that_the_load_takes"])
+                .env_remove("GAUDIUM_CARDS")
+                .env_remove("IG_PCI")
+                .env("GAUDIUM_CARD_LAUNCH", format!("{LAUNCHER}{case}"))
+                .envs(env.iter().copied())
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{case}: {said}{}", String::from_utf8_lossy(&out.stderr));
+        }
+        return;
+    };
+    let e = build_embed_harness(&[("m", true, Some("last"))], 4096, 64, 1, Vec::new(), None);
+    let mut cfg = e.h.state.cfg.clone();
+    let dir = cfg.models[0].dir.clone();
+    let mut of = |family, own: Option<&str>| {
+        cfg.per_model = vec![("m".into(), ModelRunOptions { direct_family: family, cards: own.map(Into::into), ..Default::default() })];
+        (cards_of(&cfg, "m"), several(&engine_config_of(&cfg, "m", &dir, 4096).0))
+    };
+    for family in [Qwen35Dense, Qwen35Moe, Qwen4Moe, MuseGlimmer, Gemma4, Inkling2] {
+        let (counted, loads) = of(Some(family), None);
+        match case {
+            "two" => assert_eq!((counted, loads), (Ok(2), Ok(true)), "{family:?}"),
+            "one" => assert_eq!((counted, loads), (Ok(1), Ok(false)), "{family:?}"),
+            _ => assert!(counted.unwrap_err().contains("--cards <id>=<pci>") && loads.is_err(), "{family:?}"),
+        }
+        // its own list wins, also over one that is wrong
+        assert_eq!(of(Some(family), Some("03:00.0")), (Ok(1), Ok(false)), "{family:?}");
+        assert_eq!(of(Some(family), Some(TWO)), (Ok(2), Ok(true)), "{family:?}");
+        let (counted, loads) = of(Some(family), Some(""));
+        assert!(counted.is_err() && loads.is_err(), "{family:?}");
+    }
+    // one engine over its cards, and a model that no Direct owner loads
+    assert_eq!(of(Some(NemoChonk), None).0, Ok(1));
+    assert_eq!(of(None, None).0, Ok(1));
+}
+
 #[test]
 fn a_choice_loads_at_the_start_that_tries_its_change_and_a_persons_model_at_the_others() {
     let (base, _model, _) = setup("registry-first");
@@ -2353,6 +2408,41 @@ mod direct_binding {
 
     fn ctx_of(cfg: &ServerConfig, id: &str) -> Option<u64> {
         cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.max_ctx)
+    }
+
+    #[test]
+    fn the_start_log_reports_the_context_admitted_per_slot() {
+        use crate::engine::rope::RopeScaling;
+        use crate::server::{ctx_budget::CtxBudget, served_max_ctx};
+
+        let (root, _, q3, _, _, _, mut cfg) = direct_site("served-context-log");
+        fs::write(q3.join("config.json"), QWEN3_CFG.replace("40960", "131072")).unwrap();
+        let q4 = root.0.join("models/q4");
+        cfg.models = vec![
+            ModelSpecEntry { id: "capped".into(), dir: q3.clone() },
+            ModelSpecEntry { id: "full-budget".into(), dir: q4.clone() },
+        ];
+        cfg.per_model = [
+            ("capped", ModelFamily::Qwen3, RopeScaling::Off),
+            ("full-budget", ModelFamily::Qwen4Moe, RopeScaling::Auto),
+        ].into_iter().map(|(id, family, rope_scaling)| (id.into(), ModelRunOptions {
+            max_ctx: Some(1_048_576),
+            parallel: Some(4),
+            direct_family: Some(family),
+            rope_scaling,
+            ..Default::default()
+        })).collect();
+
+        for (id, dir, expected, total) in [
+            ("capped", q3, 131_072, 524_288),
+            ("full-budget", q4, 262_144, 1_048_576),
+        ] {
+            let max_ctx = served_max_ctx(&cfg, id, &dir);
+            assert_eq!(max_ctx, expected, "{id}");
+            let line = CtxBudget::of(&cfg, id).log_line(id, max_ctx).unwrap();
+            assert!(line.contains(&format!("context {total} tokens in total, 4 parallel slots of {max_ctx} tokens each")), "{line}");
+            assert_eq!(line.contains("1048576 tokens configured"), id == "capped");
+        }
     }
 
     #[test]

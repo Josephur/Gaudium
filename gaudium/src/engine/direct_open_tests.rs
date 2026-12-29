@@ -1070,6 +1070,44 @@ fn offline_memory_planning_works_across_direct_families() {
     assert!(nc_bytes > 0, "nc-nano: expected positive HBM plan");
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn inkling_explicit_dram_respects_the_same_hbm_cap_as_worker_admission() {
+    let root = TempDir::new("inkling-dram-cap");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let dir = root.path().join("inkling-mini");
+    inkling2_checkpoint(&dir);
+
+    let mut cfg = EngineConfig::new(dir, root.path().join("kernels"));
+    cfg.max_ctx = 8192;
+    cfg.precision = WeightPrecision::Bf16;
+    let dram = crate::engine::direct_hbm::TEST_CARD_BYTES;
+    let preflight = |cfg: &EngineConfig| DirectLoad::with_h6(&h6).preflight(cfg).unwrap();
+
+    for lanes in [1, 2] {
+        cfg.lanes = lanes;
+        cfg.prefix_slots = 0;
+        let no_prefix = preflight(&cfg).serving_bytes_for_dram(dram).unwrap();
+        cfg.prefix_slots = 2;
+        let mut plan = preflight(&cfg);
+        let uncapped = plan.serving_bytes_for_dram(dram).unwrap();
+        assert!(uncapped > no_prefix, "{lanes} lanes: {uncapped} <= {no_prefix}");
+
+        plan.cfg.hbm_limit_bytes = Some(dram + (1 << 30));
+        assert_eq!(plan.serving_bytes_for_dram(dram), Ok(uncapped));
+
+        plan.cfg.hbm_limit_bytes = Some(no_prefix);
+        let expected = plan.serving_bytes().unwrap();
+        assert!(expected <= no_prefix);
+        assert_eq!(plan.serving_bytes_for_dram(dram), Ok(expected), "{lanes} lanes");
+
+        // Apply the same too-small cap even if a card size is supplied explicitly.
+        plan.cfg.hbm_limit_bytes = Some(1 << 30);
+        let error = plan.serving_bytes().unwrap_err();
+        assert_eq!(plan.serving_bytes_for_dram(dram), Err(error), "{lanes} lanes");
+    }
+}
+
 /// One change of a load, by name, and the words its refusal must have.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 type Refused = (&'static str, Box<dyn Fn(&mut EngineConfig, &mut DirectLoad)>, &'static str);
@@ -2477,4 +2515,129 @@ fn gemma4_and_muse_glimmer_k0_refuse_unused_draft_fp8_before_calibration() {
             );
         }
     }
+}
+
+#[test]
+fn public_direct_preflight_rejects_ignored_nic_on_g4_check_and_q4_prefill_on_calibrator() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None)]);
+    let root = TempDir::new("preflight-950");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let nic = root.path().join("nic");
+    fs::create_dir_all(&nic).unwrap();
+
+    // 1. Gemma4Check rejects an ignored NIC directory before touching any weight view,
+    // calibrating, or opening a card, while Gemma4Check without NIC and Gemma4 generation with NIC
+    // stay valid.
+    let g4 = root.path().join("g4");
+    fs::create_dir_all(&g4).unwrap();
+    fs::write(g4.join("config.json"), gemma4_e4b_json()).unwrap();
+    let g4_cfg = EngineConfig::new(g4.clone(), root.path().join("kernels"));
+
+    let patch = Arc::new(
+        crate::weight_patch::Patch::parse(
+            r#"{"format":"gaudium-patch-1","name":"scale-norm","weights":[{"tensor":"norm.weight","op":"scale","value":1.05}]}"#,
+        )
+        .unwrap(),
+    );
+    let mut g4_with_patch = g4_cfg.clone();
+    g4_with_patch.weight_patch = Some(Arc::clone(&patch));
+    let err = DirectLoad::with_h6(&h6)
+        .with_gemma4_check(true)
+        .with_nic(Some(nic.clone()))
+        .preflight(&g4_with_patch)
+        .unwrap_err();
+    assert!(err.contains("staged NIC profile"), "{err}");
+
+    let err_prep = DirectLoad::with_h6(&h6)
+        .with_gemma4_check(true)
+        .with_nic(Some(nic.clone()))
+        .prepare(&g4_with_patch)
+        .err()
+        .unwrap();
+    assert!(err_prep.contains("staged NIC profile"), "{err_prep}");
+
+    assert!(DirectLoad::with_h6(&h6)
+        .with_gemma4_check(true)
+        .with_ensure_first_scales(false)
+        .preflight(&g4_cfg)
+        .is_ok());
+    assert!(DirectLoad::with_h6(&h6)
+        .with_nic(Some(nic.clone()))
+        .with_ensure_first_scales(false)
+        .preflight(&g4_cfg)
+        .is_ok());
+
+    // 2. Calibrator preflight rejects q4_save_prefill and q4_resume_prefill across Gemma 4,
+    // Muse Glimmer, Qwen3, and Qwen4 before calibration or device open, while ordinary valid
+    // calibration without them stays valid.
+    for (name, json) in [
+        ("g4-cal", gemma4_e4b_json()),
+        ("mg-cal", muse_glimmer_json()),
+        ("q3-cal", qwen3_dense_json(false)),
+        ("q4-cal", qwen4_moe_json().into()),
+    ] {
+        let dir = root.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.json"), json).unwrap();
+        let base_cfg = EngineConfig::new(dir, root.path().join("kernels"));
+
+        assert!(
+            DirectLoad::with_h6(&h6).preflight_calibrator(&base_cfg).is_ok(),
+            "{name} ordinary calibrator preflight should pass"
+        );
+
+        let mut save = base_cfg.clone();
+        save.q4_save_prefill = Some(root.path().join(format!("{name}-save")));
+        let err = DirectLoad::with_h6(&h6)
+            .preflight_calibrator(&save)
+            .unwrap_err();
+        assert!(err.contains("--q4-save-prefill"), "{name} save: {err}");
+
+        let mut resume = base_cfg;
+        resume.q4_resume_prefill = Some(root.path().join(format!("{name}-resume")));
+        let err = DirectLoad::with_h6(&h6)
+            .preflight_calibrator(&resume)
+            .unwrap_err();
+        assert!(err.contains("--q4-resume-prefill"), "{name} resume: {err}");
+    }
+}
+
+#[test]
+fn gemma4_check_rejects_wrong_prompt_count_before_prepare_on_unprepared_checkpoint() {
+    let root = TempDir::new("preflight-951");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let g4 = root.path().join("g4-unprepared");
+    fs::create_dir_all(&g4).unwrap();
+    fs::write(g4.join("config.json"), gemma4_e4b_json()).unwrap();
+
+    // Unprepared checkpoint (missing H6 and unmaterialized weight patch): wrong prompt counts fail
+    // via `check_prompt_count` before `prepare()` runs.
+    let patch = Arc::new(
+        crate::weight_patch::Patch::parse(
+            r#"{"format":"gaudium-patch-1","name":"scale-norm","weights":[{"tensor":"norm.weight","op":"scale","value":1.05}]}"#,
+        )
+        .unwrap(),
+    );
+    let mut unprepared = EngineConfig::new(g4.clone(), root.path().join("kernels"));
+    unprepared.weight_patch = Some(patch);
+    let unprepared_load = DirectLoad::with_h6(root.path().join("missing.h6")).with_gemma4_check(true);
+    for count in [0usize, 2] {
+        let err = unprepared_load.check_prompt_count(count).unwrap_err();
+        assert!(err.contains("--g4-direct-check runs one prompt"), "count={count}: {err}");
+    }
+    assert!(unprepared_load.check_prompt_count(1).is_ok());
+    assert!(unprepared_load.prepare(&unprepared).is_err());
+
+    // Valid one-prompt Gemma4Check path stays valid through preflight and prepare.
+    let valid_cfg = EngineConfig::new(g4, root.path().join("kernels"));
+    let valid_load = DirectLoad::with_h6(&h6)
+        .with_gemma4_check(true)
+        .with_ensure_first_scales(false);
+    assert!(valid_load.check_prompt_count(1).is_ok());
+    assert!(valid_load.prepare(&valid_cfg).is_ok());
+
+    // Ordinary non-check loads accept any prompt count.
+    let ordinary = DirectLoad::with_h6(&h6);
+    assert!(ordinary.check_prompt_count(2).is_ok());
 }

@@ -44,10 +44,14 @@ pub enum LoadOption {
     MoeCacheHost,
     /// `--ghost-drafts`: the drafts of each speculative step streamed beside the reply.
     GhostDrafts,
+    /// `--q4-save-prefill`: save a private Qwen4 Direct prefill snapshot.
+    Q4SavePrefill,
+    /// `--q4-resume-prefill`: restore a private Qwen4 Direct prefill snapshot.
+    Q4ResumePrefill,
 }
 
 impl LoadOption {
-    pub const ALL: [LoadOption; 15] = [
+    pub const ALL: [LoadOption; 17] = [
         LoadOption::PrefixCache,
         LoadOption::CacheRam,
         LoadOption::PrefixPark,
@@ -63,6 +67,8 @@ impl LoadOption {
         LoadOption::MoeCache,
         LoadOption::MoeCacheHost,
         LoadOption::GhostDrafts,
+        LoadOption::Q4SavePrefill,
+        LoadOption::Q4ResumePrefill,
     ];
 
     /// The flag as the user writes it.
@@ -83,6 +89,8 @@ impl LoadOption {
             LoadOption::MoeCache => "--moe-cache-mb",
             LoadOption::MoeCacheHost => "--moe-cache-host-mb",
             LoadOption::GhostDrafts => "--ghost-drafts",
+            LoadOption::Q4SavePrefill => "--q4-save-prefill",
+            LoadOption::Q4ResumePrefill => "--q4-resume-prefill",
         }
     }
 }
@@ -116,6 +124,9 @@ const NO_GHOSTS: &str = "this engine's speculative steps report no drafts";
 const NO_NEMO_PARK: &str = "Direct NemoChonk does not support --prefix-park-gb";
 const NO_LANE_DRAFTS: &str = "Direct NemoChonk drafts, but does not report its drafts yet";
 const NO_GELU: &str = "this engine's vision tower has no BF16 GELU form";
+const NO_Q4_PREFILL: &str = "prefill snapshots require Qwen4 Direct";
+const NO_CAL_PREFILL: &str = "FP8 calibration runs without prefill snapshots";
+const NO_G4_CHECK_NIC: &str = "Direct Gemma 4 check runs without staged NIC profiles";
 
 /// A Direct-SCAL engine whose load options are validated before opening the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +187,7 @@ pub fn honours(family: ModelFamily, opt: LoadOption) -> Result<(), &'static str>
             match opt {
                 O::MtpGate => Err(NO_GATE),
                 O::PromptStore => Err(NO_STORE),
+                O::Q4SavePrefill | O::Q4ResumePrefill => Err(NO_Q4_PREFILL),
                 O::PrefixCache
                 | O::CacheRam
                 | O::PrefixPark
@@ -204,7 +216,9 @@ pub fn honours(family: ModelFamily, opt: LoadOption) -> Result<(), &'static str>
             | O::VisionGeluBf16
             | O::MtpGate
             | O::MoeCache
-            | O::GhostDrafts => Ok(()),
+            | O::GhostDrafts
+            | O::Q4SavePrefill
+            | O::Q4ResumePrefill => Ok(()),
         },
         ModelFamily::Gemma4 => match opt {
             O::PrefixCache | O::CacheRam | O::PrefixPark => Err(NO_REUSE),
@@ -218,6 +232,7 @@ pub fn honours(family: ModelFamily, opt: LoadOption) -> Result<(), &'static str>
             O::MoeCache => Err(NO_MOE_CACHE),
             O::MoeCacheHost => Err(NO_HOST_EXPERTS),
             O::GhostDrafts => Err(NO_GHOSTS),
+            O::Q4SavePrefill | O::Q4ResumePrefill => Err(NO_Q4_PREFILL),
         },
         ModelFamily::Inkling2 => match opt {
             // `--profile-steps`: prefill windows only (the load refuses decode windows)
@@ -232,6 +247,7 @@ pub fn honours(family: ModelFamily, opt: LoadOption) -> Result<(), &'static str>
             O::MoeCache => Err(NO_MOE_CACHE),
             O::MoeCacheHost => Err(NO_HOST_EXPERTS),
             O::GhostDrafts => Err(NO_GHOSTS),
+            O::Q4SavePrefill | O::Q4ResumePrefill => Err(NO_Q4_PREFILL),
         },
         // a drafter checkpoint and a model served only by its Direct engine have no graph-path
         // engine of their own: `load_engine` refuses them before any option matters
@@ -259,6 +275,7 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
             O::MtpGate => Err(NO_GATE),
             O::MoeCache => Err(NO_MOE_CACHE),
             O::MoeCacheHost => Err(NO_HOST_EXPERTS),
+            O::Q4SavePrefill | O::Q4ResumePrefill => Err(NO_Q4_PREFILL),
         },
         // TODO(rusty-bends-overhaul): an option is honoured here only when the engine reads it.
         D::NemoChonk => match opt {
@@ -273,6 +290,7 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
             O::MtpGate => Err(NO_GATE),
             O::MoeCache => Err(NO_MOE_CACHE),
             O::MoeCacheHost => Err(NO_HOST_EXPERTS),
+            O::Q4SavePrefill | O::Q4ResumePrefill => Err(NO_Q4_PREFILL),
         },
         D::Gemma4 | D::Inkling2 => match opt {
             O::PrefixCache | O::CacheRam | O::PrefixPark | O::PromptStore | O::GhostDrafts => Ok(()),
@@ -284,6 +302,7 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
             O::MtpGate => Err(NO_GATE),
             O::MoeCache => Err(NO_MOE_CACHE),
             O::MoeCacheHost => Err(NO_HOST_EXPERTS),
+            O::Q4SavePrefill | O::Q4ResumePrefill => Err(NO_Q4_PREFILL),
         },
         D::MuseGlimmer => match opt {
             O::PrefixCache | O::CacheRam | O::PrefixPark | O::PromptStore | O::GhostDrafts => Ok(()),
@@ -295,6 +314,7 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
             O::MtpGate => Err(NO_GATE),
             O::MoeCache => Err(NO_MOE_CACHE),
             O::MoeCacheHost => Err(NO_HOST_EXPERTS),
+            O::Q4SavePrefill | O::Q4ResumePrefill => Err(NO_Q4_PREFILL),
         },
         D::Qwen4 => match opt {
             O::PrefixCache
@@ -302,7 +322,9 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
             | O::PrefixPark
             | O::PromptStore
             | O::ProfileSteps
-            | O::GhostDrafts => Ok(()),
+            | O::GhostDrafts
+            | O::Q4SavePrefill
+            | O::Q4ResumePrefill => Ok(()),
             O::PrefillTile | O::PrefillLevers => Err(NO_DIRECT_PREFILL),
             O::KvScales => Err(NO_KV8),
             O::DraftVocab | O::DraftRing => Err(NO_DRAFT_OPTS),
@@ -323,8 +345,39 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
             O::MoeCache => Err(NO_MOE_CACHE),
             O::MoeCacheHost => Err(NO_HOST_EXPERTS),
             O::GhostDrafts => Err(NO_GHOSTS),
+            O::Q4SavePrefill | O::Q4ResumePrefill => Err(NO_Q4_PREFILL),
         },
     }
+}
+
+/// Whether Direct engine `engine` consumes a staged NIC profile directory (`--direct-nic` /
+/// `--q3-direct-nic` / `--q4-direct-nic`). Exhaustive over [`DirectEngine`].
+// TODO(rusty-bends-overhaul): every DirectEngine answers whether it honours a staged NIC profile.
+pub fn direct_honours_nic(engine: DirectEngine) -> Result<(), &'static str> {
+    match engine {
+        DirectEngine::Gemma4Check => Err(NO_G4_CHECK_NIC),
+        DirectEngine::Qwen3
+        | DirectEngine::Qwen3Embed
+        | DirectEngine::Gemma4
+        | DirectEngine::Inkling2
+        | DirectEngine::MuseGlimmer
+        | DirectEngine::Qwen4
+        | DirectEngine::NemoChonk => Ok(()),
+    }
+}
+
+/// Refuses a staged NIC profile directory when `engine` disables NIC sizing and execution.
+// TODO(rusty-bends-overhaul): no Direct preflight accepts a NIC profile that its engine ignores.
+pub fn check_direct_nic(engine: DirectEngine, has_nic: bool) -> Result<(), String> {
+    if !has_nic {
+        return Ok(());
+    }
+    direct_honours_nic(engine).map_err(|why| {
+        format!(
+            "staged NIC profile is not honoured for {}: {why}",
+            engine.label()
+        )
+    })
 }
 
 /// The load options `cfg` asks for (options at their default are not asked).
@@ -358,6 +411,8 @@ pub fn asked(cfg: &EngineConfig) -> Result<Vec<LoadOption>, String> {
             LoadOption::MoeCacheHost,
             cfg.moe_cache_host_mb > 0 || cfg.moe_cache_tier != crate::engine::qwen3::MoeCacheTier::default(),
         ),
+        (LoadOption::Q4SavePrefill, cfg.q4_save_prefill.is_some()),
+        (LoadOption::Q4ResumePrefill, cfg.q4_resume_prefill.is_some()),
     ];
     Ok(on.into_iter().filter(|&(_, a)| a).map(|(o, _)| o).collect())
 }
@@ -420,7 +475,14 @@ fn decide_direct(
     let off: Vec<(LoadOption, &'static str)> = asked
         .iter()
         .filter(|&&o| !(o == LoadOption::KvScales && kv_auto))
-        .filter_map(|&o| direct_honours(engine, o).err().map(|why| (o, why)))
+        .filter_map(|&o| {
+            if cfg.fp8_calibrate
+                && matches!(o, LoadOption::Q4SavePrefill | LoadOption::Q4ResumePrefill)
+            {
+                return Some((o, NO_CAL_PREFILL));
+            }
+            direct_honours(engine, o).err().map(|why| (o, why))
+        })
         .collect();
     if !several {
         if let Some(&(o, why)) = off.first() {
@@ -592,7 +654,9 @@ mod tests {
                 | LoadOption::MtpGate
                 | LoadOption::MoeCache
                 | LoadOption::MoeCacheHost
-                | LoadOption::GhostDrafts => {}
+                | LoadOption::GhostDrafts
+                | LoadOption::Q4SavePrefill
+                | LoadOption::Q4ResumePrefill => {}
             }
         }
         let flags: std::collections::HashSet<&str> = LoadOption::ALL.iter().map(|o| o.flag()).collect();
@@ -893,6 +957,58 @@ mod tests {
             ] {
                 let err = check_direct_load(&c, e).unwrap_err();
                 assert!(err.contains(flag) && err.contains(e.label()), "{e:?} {flag}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn direct_load_refuses_q4_prefill_snapshots_on_non_qwen4_and_calibration() {
+        let mut base = EngineConfig::new("/nonexistent".into(), "/nonexistent".into());
+        base.step.draft_vocab = None;
+        base.step.draft_ring = None;
+        base.step.mtp_gate = false;
+        base.park = None;
+        base.prompt_store = None;
+        base.prefill = None;
+        if std::env::var_os("GAUDIUM_PREFILL").is_some() {
+            return;
+        }
+        for (flag, mutate) in [
+            ("--q4-save-prefill", (|c: &mut EngineConfig| c.q4_save_prefill = Some("/tmp/save".into())) as fn(&mut EngineConfig)),
+            ("--q4-resume-prefill", (|c: &mut EngineConfig| c.q4_resume_prefill = Some("/tmp/resume".into())) as fn(&mut EngineConfig)),
+        ] {
+            let mut c = base.clone();
+            mutate(&mut c);
+            assert!(check_direct_load(&c, DirectEngine::Qwen4).is_ok(), "ordinary Qwen4 {flag}");
+            for e in [
+                DirectEngine::Qwen3,
+                DirectEngine::Qwen3Embed,
+                DirectEngine::Gemma4,
+                DirectEngine::Gemma4Check,
+                DirectEngine::Inkling2,
+                DirectEngine::MuseGlimmer,
+                DirectEngine::NemoChonk,
+            ] {
+                let err = check_direct_load(&c, e).unwrap_err();
+                assert!(err.contains(flag) && err.contains(e.label()), "{e:?} {flag}: {err}");
+            }
+            let mut cal = c.clone();
+            cal.fp8_calibrate = true;
+            let err = check_direct_load(&cal, DirectEngine::Qwen4).unwrap_err();
+            assert!(err.contains(flag), "Qwen4 calibration {flag}: {err}");
+        }
+    }
+
+    #[test]
+    fn direct_nic_support_is_exhaustive_and_rejects_gemma4_check() {
+        for e in DIRECT_ENGINES {
+            assert!(check_direct_nic(e, false).is_ok(), "{e:?} without NIC");
+            let with_nic = check_direct_nic(e, true);
+            if e == DirectEngine::Gemma4Check {
+                let err = with_nic.unwrap_err();
+                assert!(err.contains("staged NIC profile") && err.contains(e.label()), "{err}");
+            } else {
+                assert!(with_nic.is_ok(), "{e:?} with NIC");
             }
         }
     }

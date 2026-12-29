@@ -530,7 +530,7 @@ impl LaneServer for Server {
                 ids.insert(0, m);
             }
             let mut params = a.params;
-            // The family's draw (`gemma4::draw_params`), on every backend.
+            // The family's draw (coupled, with draft truncation), on every backend.
             (params.coupled, params.draft_trunc) = (true, true);
             let kmax = widths.iter().max().map_or(0, |&k| k as usize);
             let (makers, own): (Vec<_>, Vec<_>) = self.widths.iter().map(|(m, ks)| (*m, ks.iter().copied().filter(|k| widths.contains(k)).collect::<Vec<_>>())).filter(|x| !x.1.is_empty()).unzip();
@@ -706,7 +706,7 @@ pub(super) fn open_resident(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) 
         format!("Gemma 4 Direct load: {e}")
     })?;
     // The layout the session built is the one the parent admitted, byte for byte.
-    match report(&resident.layout, &adm.kept, adm.tap_bytes, adm.encoder_bytes).map(|r| direct_owner::with_more_commands(r, adm.more)) {
+    match report(&resident.layout, &adm.kept, adm.tap_bytes, adm.encoder_bytes).map(|r| crate::engine::shared::session_size::with_more_commands(r, adm.more)) {
         Ok((r, total)) if r.matches_plan(adm.total) && total == adm.total && r.totals() == owner.ledger => {
             r.log_plan();
             r.publish_live(&owner.live);

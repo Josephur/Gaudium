@@ -140,8 +140,7 @@ impl DirectStageBackend {
         self.step_profile.run_us += (t2 - t1).as_secs_f64() * 1e6;
         self.step_profile.release_us += (t3 - t2).as_secs_f64() * 1e6;
         self.step_profile.dag_count += 1;
-        run_res?;
-        rel_res
+        both(run_res, rel_res).map_err(|e| e.to_string())
     }
 
     /// Compiles and runs a pure compute-eDMA copy DAG (`Operation::Edma` only) via
@@ -197,8 +196,7 @@ impl DirectStageBackend {
         self.step_profile.run_us += (t2 - t1).as_secs_f64() * 1e6;
         self.step_profile.release_us += (t3 - t2).as_secs_f64() * 1e6;
         self.step_profile.edma_count += 1;
-        run_res?;
-        rel_res
+        both(run_res, rel_res).map(|_| ()).map_err(|e| e.to_string())
     }
 
     // Retrying discovery is safe: a successfully authenticated and installed pin

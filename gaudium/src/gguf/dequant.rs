@@ -47,7 +47,6 @@
 //! `S[i] = i | (parity of i) << 7`: a 7-bit index gives 8 signs with an even number of minus
 //! signs.
 
-use std::thread;
 
 use super::{err, GgmlType, Gguf, GgufError, TensorInfo};
 use crate::fp8::f32_to_bf16_rne;
@@ -722,7 +721,7 @@ pub fn rows_bf16_par(
         return rows_bf16(g, t, r0, r1, scale, out);
     }
     let per = v::gg_elem_offset(chunk, t.row_len()) as usize;
-    thread::scope(|s| {
+    crate::threads::scope(|s| {
         let jobs: Vec<_> = out
             .chunks_mut(per)
             .enumerate()
@@ -734,11 +733,11 @@ pub fn rows_bf16_par(
             .collect();
         jobs.into_iter()
             .map(|j| {
-                j.join()
+                crate::threads::wait(j)
                     .unwrap_or_else(|_| Err(err("", "decode thread panicked")))
             })
             .collect::<Result<(), _>>()
-    })
+    }).map_err(|e| err("", e))?
 }
 
 #[cfg(test)]

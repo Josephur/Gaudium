@@ -84,7 +84,7 @@ decoder=$(tools/rattle/native decoder-check)
 "$decoder" --engine "$engine"
 ```
 
-This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build stops when `gaudium/Cargo.toml` names another SDK commit than `tools/rattle/native_sdk.py`. It rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, the C compiler, assembler and linker, the SDK commit, inputs, Cargo features, build recipe, executable and decoder table budget. The features are those of the ordinary release (`release` in `gaudium/Cargo.toml`). A change to the CLI alone reuses the cached engine library.
+This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build stops when `gaudium/Cargo.toml` names another SDK commit than `tools/rattle/native_sdk.py`. It rejects an SDK with a different source digest, compiler, standard library or library object set, and an SDK host adapter that none of the C compilers listed there made. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, the C compiler, assembler and linker, the SDK commit, inputs, Cargo features, build recipe, executable and decoder table budget. The features are those of the ordinary release (`release` in `gaudium/Cargo.toml`). A change to the CLI alone reuses the cached engine library.
 
 The decoder check runs the engine's own child entry point under its normal limits and compares decoded H.264 and HEVC pixels. These commands need no accelerator. The executable uses an unproved native link. Proofs for selected decisions do not cover assembly, the complete host image, device execution or firmware. Keep the ordinary release for serving until matched device qualification is complete. `packaging/engine.py` holds the choice of the release executable and the way back ([releasing](releasing.md#the-choice-of-the-release-executable)).
 
@@ -728,7 +728,15 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         L<l>_out (the output rows of layer l; on Qwen4-MoE L<l>_R_out,
                         the layer's residual) and L<l>_qb (the query block of attention
                         layer l); on Inkling 2, A<a>_out and A<a>_qb (application a of
-                        the looped trunk)
+                        the looped trunk). Direct serves them on NemoChonk only.
+                        Two names are rows of a prompt, which every Direct family has
+                        without a tap, on any number of lanes (only before --serve):
+                        steer_prompt (needs --steer) writes <dir>/steer-<n>.json for
+                        each prompt that steering mode auto reads: the trigger layer's
+                        BF16 row before the projection, its reading and the threshold.
+                        prompt_logits writes <dir>/logits-<n>.bf16 for each request
+                        with logprobs: the BF16 logits row of its first token.
+                        tools/steer/dimmer.py reads both
   --circuit-breaker     Opt-in watchdog (default: off). Ends a request whose logits hold a
                         NaN or an infinity, or whose reply has fallen into a repetition
                         loop, with an error ("circuit breaker: ..."). Without nudges it
@@ -1582,11 +1590,8 @@ Engine environment variables:
                         every request (0 = the first) where --circuit-breaker reads it
                         (the host-read logits row; with --circuit-breaker-nic the row
                         the NIC core scans, which nothing reads after its step)
-  GAUDIUM_PREFILL_LOGITS_DUMP  A grading tool (Gemma 4): <dir> writes every request's
-                        logits row for the token after the prompt (BF16, one value per
-                        vocabulary entry) to <dir>/logits-<n>.bf16, n counting the
-                        process's requests from 0 (tools/steer/dimmer.py card reads
-                        them for the divergence a steering dose causes)
+  GAUDIUM_PREFILL_LOGITS_DUMP  Retired: a start that has it says so and goes on. Use
+                        --tap-capture <dir> --tap-capture-tensors prompt_logits
   GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a
                         request (default: a summary)
   GAUDIUM_CARD_LAUNCH   The command that starts a program with one card in its sight, for
@@ -1607,11 +1612,10 @@ Engine environment variables:
                         request, and GAUDI_CARD_STAGE_RANK (0 writes the reply) and
                         GAUDI_CARD_WORLD_SIZE. Without pictures, kept prompts,
                         readouts and steering (default: one card)
-  GAUDIUM_STEER_ROWS_DUMP  A calibration tool (Gemma 4 with --steer): <dir> writes the
-                        steered layer's rows of the last 16 tokens of every prompt
-                        whose reading is taken (BF16, before the projection) to
-                        <dir>/rows-<n>.bf16, n counting from 0 (tools/steer/dimmer.py
-                        reading makes a prompt reading from them)
+  GAUDIUM_STEER_PROMPT_DIR  Not a setting: a server with --tap-capture-tensors
+                        steer_prompt gives its Direct workers the directory with it
+  GAUDIUM_STEER_ROWS_DUMP  Retired: a start that has it says so and goes on. Use
+                        --tap-capture <dir> --tap-capture-tensors steer_prompt
   GAUDIUM_STEER_VERIFY  1 = Direct steering diagnostic: read back the unsteered and
                         steered residual rows at the steering layer after each decode
                         step and verify every BF16 element against host arithmetic
@@ -1859,11 +1863,6 @@ Qwen prefill environment variables:
                         of four 512-row tiles with BF16 KV and converted
                         weights using one final row (default 1, 0 disables).
                         Keep narrow tiles for cache stops, images and steering.
-
-Gemma 4 environment variables:
-  GAUDIUM_G4_NORM       Layer RMS-norm node: row | tile | vendor (default: row; FP8 and
-                        --parallel > 1 require row). Changes compiled graphs; streams may
-                        differ between settings at exact BF16 logit ties.
 
 Inkling 2 environment variables (debugging; none changes a served stream unless noted):
   GAUDIUM_IK_AMAX_BF16  1: decode the 4-bit expert matrices with their per-expert scale terms

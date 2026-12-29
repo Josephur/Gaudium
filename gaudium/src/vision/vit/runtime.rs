@@ -265,7 +265,7 @@ impl VisionTower {
         let up = (|| -> Result<(), String> {
             Self::upload(dev, &mut stage, &img.pixels, a_pix, "pixels")?;
             if need_tables {
-                let pos = pos_embed(vs, pos_table, grid.0, grid.1);
+                let pos = pos_embed(vs, pos_table, grid.0, grid.1)?;
                 Self::upload(dev, &mut stage, &pos, a_pos, "position rows")?;
                 let t = vit_rope_tables(vs, grid.0, grid.1);
                 Self::upload(dev, &mut stage, &t.cos_q, a_rot[0], "rotary table")?;

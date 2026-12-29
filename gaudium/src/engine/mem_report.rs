@@ -545,77 +545,6 @@ pub fn trunk_weight_part(name: &str) -> &'static str {
     }
 }
 
-/// The part of a Gemma 4 weight or table tensor, or `None` when unrecognized.
-pub fn gemma4_weight_part(name: &str) -> Option<&'static str> {
-    if crate::engine::gemma4::spec::is_spec_weight(name) {
-        return Some("drafter");
-    }
-    match name {
-        "embed_table" | "embed_scale" => Some("embedding"),
-        "rope_c" | "rope_s" | "rope_sc" | "rope_ss" => Some("rope"),
-        "ple_table" | "ple_scale" | "W_plm" | "plm_scale" | "ple_mix" | "w_plm" => Some("ple"),
-        "w_final" => Some("tables"),
-        // (activation steering's direction, `engine::gemma4::steer_rt::STEER_R`)
-        "steer_r" => Some("steering"),
-        _ => match layer_suffix(name) {
-            Some("W_qg" | "W_k" | "W_v" | "qn_w" | "kn_w") => Some("target-attn"),
-            Some("W_o") => Some("target-out-proj"),
-            Some("W_gate" | "W_up" | "W_down") => Some("target-mlp"),
-            Some("w_in" | "w_pa" | "w_post" | "w_pf" | "ls") => Some("target-norms"),
-            Some("W_pg" | "W_pp" | "w_pl") => Some("target-ple"),
-            Some(s) if crate::engine::fp8_graph::is_fp8_aux_suffix(s) => Some("target-scales"),
-            _ => None,
-        },
-    }
-}
-
-/// The part of a Gemma 4 global KV cache tensor, or `None` when unrecognized.
-pub fn gemma4_kv_part(name: &str) -> Option<&'static str> {
-    if crate::engine::gemma4::spec::is_spec_state(name) {
-        return Some("kv-drafter");
-    }
-    match layer_suffix(name) {
-        Some("kcache" | "vcache") => Some("kv-target"),
-        _ => None,
-    }
-}
-
-/// The part of a Gemma 4 sliding ring tensor, or `None` when unrecognized.
-pub fn gemma4_ring_part(name: &str) -> Option<&'static str> {
-    if crate::engine::gemma4::spec::is_spec_state(name) {
-        return Some("rings-drafter");
-    }
-    match layer_suffix(name) {
-        Some("kring" | "vring") => Some("rings"),
-        _ => None,
-    }
-}
-
-/// The part of a Gemma 4 step activation buffer (`step_acts`).
-pub fn gemma4_step_act_part(name: &str, has_spec: bool) -> &'static str {
-    if let Some(p) = tap_part(name) {
-        return p;
-    }
-    if !has_spec {
-        return "activations";
-    }
-    let drafter = name.starts_with("df_")
-        || name.starts_with("blk_")
-        || name.starts_with("ctx_")
-        || name.starts_with("b0_")
-        || name.starts_with("sp_")
-        || matches!(name, "g4_tok0" | "g4_h0" | "a_out" | "fix_out")
-        || strip_index(name, 2).is_some()
-            && (name.starts_with("gp")
-                || (name.starts_with('D')
-                    && name[1..].starts_with(|c: char| c.is_ascii_digit())));
-    if drafter {
-        "drafter"
-    } else {
-        "verify"
-    }
-}
-
 /// The part of an Inkling 2 weight or table tensor, or `None` when unrecognized.
 pub fn inkling2_weight_part(name: &str) -> Option<&'static str> {
     match name {
@@ -1053,7 +982,7 @@ mod tests {
         specs.insert("embed_table".to_string(), 4096);
         specs.insert("mystery_tensor".to_string(), 1024);
         let mut r = MemReport::new();
-        r.add_classified_map(HbmCat::CatWeights, &specs, gemma4_weight_part);
+        r.add_classified_map(HbmCat::CatWeights, &specs, |name| (name == "embed_table").then_some("embedding"));
         assert_eq!(r.unclassified(), &["mystery_tensor".to_string()]);
         assert_eq!(r.part_bytes("embedding"), 4096);
         assert_eq!(r.part_bytes(UNCLASSIFIED_PART), 1024);

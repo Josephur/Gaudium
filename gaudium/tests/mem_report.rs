@@ -15,7 +15,7 @@ mod engines;
 use std::fs;
 use std::path::Path;
 
-use gaudium::engine::gemma4::{self, G4NormMode};
+use gaudium::engine::gemma4;
 use gaudium::engine::inkling2;
 use gaudium::engine::mem_report::{MemReport, UNCLASSIFIED_PART};
 use gaudium::engine::qwen3;
@@ -572,30 +572,26 @@ fn every_model_family_has_an_itemised_mem_report() {
                 assert_complete_report("Qwen4Moe dense", &report_dense, total_dense);
             }
             ModelFamily::Gemma4 => {
-                for (label, ple, fp8, norm) in [
-                    ("Gemma4 E2B PLE", true, false, G4NormMode::Tile),
-                    ("Gemma4 12B BF16", false, false, G4NormMode::Vendor),
-                    ("Gemma4 12B FP8", false, true, G4NormMode::Row),
+                let mut weights = Vec::new();
+                for (label, ple, fp8) in [
+                    ("Gemma4 E2B PLE", true, false),
+                    ("Gemma4 12B BF16", false, false),
+                    ("Gemma4 12B FP8", false, true),
                 ] {
                     let spec = gemma4_spec(ple, fp8);
                     assert_eq!(spec.family, family);
-                    let (report, total) = gemma4::hbm_plan_report(&spec, 4096, 64, norm).unwrap();
+                    let (report, total) = gemma4::hbm_plan_report(&spec, 4096).unwrap();
                     assert_complete_report(label, &report, total);
-                    assert!(report.part_bytes("target-mlp") > 0);
-                    assert!(report.part_bytes("rings") > 0);
-                    assert!(report.part_bytes("kv-target") > 0);
-                    assert!(report.part_bytes("prefill-scratch") > 0);
-                    if ple {
-                        assert!(report.part_bytes("ple") > 0);
-                        assert!(report.part_bytes("target-ple") > 0);
+                    for part in ["target weights", "RoPE tables", "target KV", "step workspace"] {
+                        assert!(report.part_bytes(part) > 0, "{label}: {part}");
                     }
-                    if fp8 {
-                        assert!(report.part_bytes("target-scales") > 0);
-                    }
+                    weights.push(report.part_bytes("target weights"));
                 }
+                // FP8 codes and their scales take less than BF16, and more than half of it
+                assert!(weights[2] < weights[1] && 2 * weights[2] > weights[1], "{weights:?}");
             }
             ModelFamily::Gemma4Assistant => {
-                // Drafter-only checkpoint (loaded inside `Gemma4Engine` as a drafter, not a
+                // Drafter-only checkpoint (loaded beside a Gemma 4 model as its drafter, not a
                 // standalone engine in `load_engine`). Covered by `gemma4::tests`.
             }
             ModelFamily::Inkling2 => {

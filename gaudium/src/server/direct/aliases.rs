@@ -905,19 +905,31 @@ impl Selection {
         self.families.each_ref().map(|f| f.as_ref().map_or(&[][..], |(ids, ..)| ids.as_slice()))
     }
 
-    // TODO(rusty-bends-overhaul): only a surviving owner of the requested family can consume its NIC or schedule.
-    pub(in crate::server) fn check_restored_targets(&self) -> Result<(), String> {
+    // TODO(rusty-bends-overhaul): a NIC or schedule has a surviving owner of its
+    // family, or a skipped accepted registration accounts for its warning.
+    pub(in crate::server) fn check_restored_targets<'a>(
+        &self,
+        skipped: impl Fn(bool) -> Option<&'a str>,
+    ) -> Result<(), String> {
         let mut selected = self.families.iter().zip(FAMILIES).filter_map(|(owner, target)| {
             let (ids, ..) = owner.as_ref()?;
             (!ids.is_empty()).then_some(target.family)
         });
-        if (self.defaults.q4_nic.is_some() || self.reader.is_some() || self.schedule.is_some())
+        let q4_flags = [
+            self.defaults.q4_nic.is_some().then_some("--q4-direct-nic"),
+            self.reader.is_some().then_some("--q4-direct-g2r1"),
+            self.schedule.is_some().then_some("--q4-direct-plan"),
+        ];
+        if q4_flags.iter().any(Option::is_some)
             && !selected.clone().any(|family| family == ModelFamily::Qwen4Moe)
         {
-            return Err("Direct-SCAL server options require a Qwen4 Direct model".into());
+            let id = skipped(true).ok_or("Direct-SCAL server options require a Qwen4 Direct model")?;
+            let flags = q4_flags.into_iter().flatten().collect::<Vec<_>>().join(", ");
+            eprintln!("[server] WARNING: {flags} unused because the registry entry for model '{id}' was skipped");
         }
         if self.defaults.stock_nic.is_some() && !selected.any(|family| family != ModelFamily::Qwen4Moe) {
-            return Err("--direct-nic requires a stock-firmware Direct model".into());
+            let id = skipped(false).ok_or("--direct-nic requires a stock-firmware Direct model")?;
+            eprintln!("[server] WARNING: --direct-nic unused because the registry entry for model '{id}' was skipped");
         }
         Ok(())
     }
@@ -1788,11 +1800,23 @@ pub(in crate::server) fn leave_out_images_for(
 /// Effective `--parallel` count for alias `id`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn alias_parallel(cfg: &ServerConfig, id: &str) -> u64 {
-    cfg.per_model
-        .iter()
-        .find(|(k, _)| k == id)
-        .and_then(|(_, o)| o.parallel)
-        .unwrap_or(cfg.parallel)
+    parallel_of(&cfg.per_model, cfg.parallel, id)
+}
+
+fn parallel_of(per_model: &[(String, crate::server::ModelRunOptions)], parallel: u64, id: &str) -> u64 {
+    per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.parallel).unwrap_or(parallel)
+}
+
+/// The reader and schedule of Qwen4 alias `id` with `lanes`: none of its own with several.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn q4_choice(
+    id: &str,
+    lanes: u64,
+    reader: Option<&str>,
+    schedule: Option<&str>,
+) -> Result<Option<crate::engine::qwen4::direct::Options>, String> {
+    crate::engine::qwen4::direct::Options::routed(reader, schedule, lanes)
+        .map_err(|e| format!("Direct alias {id}: {e}"))
 }
 
 /// Resolve and validate `--q4-direct-g2r1` and `--q4-direct-plan` for every routed
@@ -1818,10 +1842,7 @@ fn validate_q4_options(
         if !cfg.models.iter().any(|m| m.id == *id) {
             return Err("missing Direct alias".into());
         }
-        let par = alias_parallel(cfg, id);
-        let opts = crate::engine::qwen4::direct::Options::routed(reader, schedule, par)
-            .map_err(|e| format!("Direct alias {id}: {e}"))?;
-        resolved.insert(id.clone(), opts);
+        resolved.insert(id.clone(), q4_choice(id, alias_parallel(cfg, id), reader, schedule)?);
     }
     Ok(resolved)
 }
@@ -2186,6 +2207,68 @@ pub(in crate::server) fn routes_of(
     Ok(routes)
 }
 
+/// The cards a load of an alias of `family` opens with the `--cards` list `asked`, or with none: whole
+/// copies, or the ranks of NemoChonk, one engine. Both resolve the list as the load does.
+#[cfg(target_os = "linux")]
+fn cards_opened(family: ModelFamily, asked: Option<&str>) -> Result<usize, String> {
+    if family != ModelFamily::NemoChonk {
+        return crate::engine::multi_card::seat::copies(asked);
+    }
+    let list = crate::engine::nemochonk::runtime::engine::resolve_cards_list(asked)?;
+    Ok(crate::engine::nemochonk::cards::pci::parse_pci_list(&list)?.len())
+}
+
+/// What a routed server refuses of its card, card queue and profile options without reading a file.
+/// The CLI asks before its global options take effect. `cards`: those of an alias without its own.
+// TODO(rusty-bends-overhaul): every alias names cards its load accepts, and with a queue, which
+// grants one card, opens one.
+pub fn check_routed_options(
+    ids: PerFamily<&[String]>,
+    per_model: &[(String, crate::server::ModelRunOptions)],
+    cards: Option<&str>,
+    queue: Option<&CardQueueConfig>,
+    profile: &[crate::synapse::profiler::ProfileWindow],
+) -> Result<(), String> {
+    if queue.is_some_and(|g| g.owner.is_empty() || !g.dir.is_absolute()) {
+        return Err("Direct routing requires a named card owner and absolute queue directory".into());
+    }
+    if !profile.is_empty() {
+        return Err("Direct routing cannot use profile windows".into());
+    }
+    #[cfg(target_os = "linux")]
+    for (target, ids) in FAMILIES.iter().zip(ids) {
+        for id in ids {
+            let own = per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.cards.as_deref());
+            let opened = cards_opened(target.family, own.or(cards)).map_err(|e| format!("model '{id}': {e}"))?;
+            if opened > 1 && queue.is_some() {
+                return Err(format!("model '{id}': {ONE_QUEUE}"));
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (ids, per_model, cards);
+    Ok(())
+}
+
+/// What a routed server refuses of the reader and the schedule of its Qwen4 aliases `ids`, without reading
+/// a file. The CLI asks before it opens the H6 file. `parallel`: the lanes of an alias without its own.
+/// Without an alias only the values are checked: the registry can still bring one.
+// TODO(rusty-bends-overhaul): no H6 file is read, no global option set and no scales measured for a start
+// whose own aliases do not run the named reader or schedule.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn check_q4_choice(
+    ids: &[String],
+    per_model: &[(String, crate::server::ModelRunOptions)],
+    parallel: u64,
+    reader: Option<&str>,
+    schedule: Option<&str>,
+) -> Result<(), String> {
+    if ids.is_empty() {
+        return crate::engine::qwen4::direct::Options::choose(reader, schedule, false).map(drop);
+    }
+    ids.iter().try_for_each(|id| q4_choice(id, parallel_of(per_model, parallel, id), reader, schedule).map(drop))
+}
+
 pub fn run_routed_server(
     cfg: ServerConfig,
     owners: PerFamily<Option<DirectAliases<'_>>>,
@@ -2289,6 +2372,13 @@ fn run_routed_server_inner(
         cfg.models.iter().map(|m| m.id.as_str()),
         selection.ids(),
     )?;
+    // Registry restore checked ownership. An option warned as unused cannot
+    // enter route validation or calibration, but stays available for a new alias.
+    let [reader, schedule] = if owners[1].as_ref().is_some_and(|a| !a.ids.is_empty()) {
+        [reader, schedule]
+    } else {
+        [None, None]
+    };
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     validate_q4_options(&cfg, owners[1].as_ref(), reader, schedule)?;
     // Scope `selection` on this thread during startup so a refused start never overwrites
@@ -2304,18 +2394,8 @@ fn run_routed_server_inner(
     }
     super::super::fusion::settle(&mut cfg, managed)?;
     prepare(&mut cfg, owners.each_ref().map(Option::as_ref))?;
-    if cfg
-        .card_queue
-        .as_ref()
-        .is_some_and(|g| g.owner.is_empty() || !g.dir.is_absolute())
-    {
-        return Err(
-            "Direct routing requires a named card owner and absolute queue directory".into(),
-        );
-    }
-    if !cfg.profile.is_empty() {
-        return Err("Direct routing cannot use profile windows".into());
-    }
+    let ids = owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids));
+    check_routed_options(ids, &cfg.per_model, None, cfg.card_queue.as_ref(), &cfg.profile)?;
     let options = crate::nic::options::get();
     let captures = owners.iter().zip(FAMILIES).all(|(owner, target)| {
         owner.is_none() || target.family == ModelFamily::NemoChonk
