@@ -149,7 +149,7 @@ fn card_times_of_the_parts_of_a_layer() {
                 }
             }
             drop(parts);
-            vit.release(session);
+            vit.release(session).unwrap();
         });
     }
 }

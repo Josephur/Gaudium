@@ -38,13 +38,22 @@ pub(super) const END: Duration = Duration::from_secs(30);
 // TODO(rusty-bends-overhaul): a thread left alone holds neither the card nor memory that a copy of the
 // card uses.
 pub(super) fn end_of(thread: JoinHandle<()>, most: Duration) -> bool {
-    let began = Instant::now();
+    end_of_with_clock(thread, most, Instant::now, std::thread::sleep)
+}
+
+pub(super) fn end_of_with_clock(
+    thread: JoinHandle<()>,
+    most: Duration,
+    now: impl Fn() -> Instant,
+    wait: impl Fn(Duration),
+) -> bool {
+    let began = now();
     while !thread.is_finished() {
-        if began.elapsed() >= most {
+        if now().duration_since(began) >= most {
             eprintln!("[gaudium] saved prompts: the drive has not answered for {:.0} s; nobody waits for the file it was to take", most.as_secs_f64());
             return false;
         }
-        std::thread::sleep(Duration::from_millis(2));
+        wait(Duration::from_millis(2));
     }
     let _ = thread.join();
     true

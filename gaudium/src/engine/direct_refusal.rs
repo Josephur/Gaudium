@@ -25,9 +25,10 @@ const REFUSED_PROGRAM: &str = "(a program of this load has no room or is built w
 /// In the text of an error behind which something was not released either.
 pub(in crate::engine) const ALSO: &str = "also failed, ";
 
-/// Preserve the cause and its type after a clean rollback. A failed rollback keeps both
-/// diagnostics and marks the error so that it cannot be mistaken for a capacity refusal.
-// TODO(rusty-bends-overhaul): only a successful rollback preserves a preparation error's retryable kind.
+/// The error `cause` of a preparation, behind which what it had made before was given back or not (`undo`).
+/// Only a whole undo keeps the error and its type. Any other is marked by [`ALSO`]: nothing is tried again
+/// behind it, and its load does not count as refused, whatever `cause` says of room.
+// TODO(rusty-bends-overhaul): an undo that failed is never read as a want of room, and both errors are told.
 pub(in crate::engine) fn preparation_failed(cause: impl Into<Boxed>, undo: Result<(), impl Into<Boxed>>) -> Boxed {
     let cause = cause.into();
     match undo {
@@ -203,6 +204,23 @@ mod tests {
         let sdk = [PacketError::CommandSpace, PacketError::CompactTableSpace, PacketError::Length, PacketError::Completion, tiles].map(|e| e.to_string());
         let others = ["shared HBM top pages occupied by active prepared DAGs", "insufficient shared HBM for kernel code window"].map(String::from);
         sdk.into_iter().chain(others).chain([super::super::direct_hbm::no_room("no room for a prompt tile")]).collect()
+    }
+
+    /// A caller tries again, and a load counts as refused, only behind a preparation that was undone whole.
+    #[test]
+    fn cleanup_errors_of_an_undo_are_no_refusal() {
+        for e in refusals() {
+            let whole = preparation_failed(e.as_str(), Ok::<_, Boxed>(()));
+            assert_eq!(whole.to_string(), e);
+            assert!(is_refused(&told(whole.to_string(), Ok(()))), "{e}");
+            let left = preparation_failed(e.as_str(), Err("slot 3; then slot 5")).to_string();
+            assert!(left.starts_with(&e) && left.ends_with("slot 3; then slot 5)"), "{left}");
+            // (whatever wraps it on its way, a session that settles does not make it one)
+            assert!(!is_refused(&told(format!("prepare lane 2: {left}, after 40 programs"), Ok(()))), "{left}");
+        }
+        let typed = preparation_failed(PacketError::CommandSpace, Ok::<_, Boxed>(()));
+        assert_eq!(typed.downcast_ref(), Some(&PacketError::CommandSpace));
+        assert!(!preparation_failed(PacketError::CommandSpace, Err("slot 3")).is::<PacketError>());
     }
 
     /// The one rule of all workers: a refusal gives the card back only where the session settled, and
