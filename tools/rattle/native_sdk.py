@@ -14,8 +14,8 @@ INPUTS += (Path(ADAPTER),)
 
 # Only the engine-independent host libraries and adapter enter the link. Bind
 # their bytes separately from the manifest supplied by the build directory.
-SOURCE = "2da29af41772dfae708f9dd14fba0b499d723b79491e89c49e7b7fe0a2e8b308"
-ARTIFACTS = "08430d9366afc13a266a96f50137b5f462783c16559cf823537e52a200c49957"
+SOURCE = "75160872fa83ccfe2460cdc699529e459fab9d4a69e91d52301bebb83b17ca8f"
+ARTIFACTS = "9fa1be5b86c3434e23454e653b9243ba51fda95a6113aca49503b427abf23f4b"
 
 
 def stage(directory, tool, work):
