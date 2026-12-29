@@ -204,8 +204,6 @@ pub(super) fn print_tail() {
          \x20                       those exist\n\
          \x20 HABANA_SCAL_DEBUG_BIN_PATH\n\
          \x20                       Must be unset for --mme-firmware and Direct-SCAL image checks\n\
-         \x20 HABANA_PROFILE        The SDK profiler's settings. --profile-steps sets its own when\n\
-         \x20                       this is unset\n\
          SDK environment variables the engine sets only with --no-comm-layer (left as they are\n\
          without it):\n\
          \x20 ENABLE_EXPERIMENTAL_FLAGS  Set to true (the runtime takes INIT_HCCL_ON_ACQUIRE only with it)\n\
@@ -1065,16 +1063,13 @@ pub(super) fn print_tail() {
          \x20                       without), and report identity or the first divergence (greedy:\n\
          \x20                       with both tokens' logits at every position of the run's stream\n\
          \x20                       where K=0 would have chosen otherwise, from a teacher-forced replay)\n\
-         \x20 --profile-steps <[p]A-B[@R][:file]>  Device trace of decode launches A..B (0-based; with\n\
-         \x20                       a leading p: of prefill launches A..B, counted over the tile\n\
-         \x20                       loop's embed and layer launches) of\n\
-         \x20                       request R (default 0; with --compare-k0 the K=0 reference of a\n\
-         \x20                       prompt is the request before its speculative run): prints the\n\
-         \x20                       launch split by node family and engine, and the idle time by\n\
-         \x20                       node transition; :file also writes the raw events (tab-separated).\n\
-         \x20                       Repeatable. Recipes compile fresh (recipe cache off); a profiled\n\
-         \x20                       run is not a timing result. Inkling 2 traces its single-lane\n\
-         \x20                       prefill launches only (pA-B; one launch per application)\n\
+         \x20 --profile-steps <[p]A-B[@R][:file]>  Direct Qwen4 with one lane: trace decode rows A..B\n\
+         \x20                       (0-based; with a leading p: the prefill launches A..B) of request R\n\
+         \x20                       (default 0; with --compare-k0 the K=0 reference of a prompt is the\n\
+         \x20                       request before its speculative run). Prints device spans, gaps and\n\
+         \x20                       host times; :file also writes one line per program (tab-separated).\n\
+         \x20                       Repeatable, at most 64 launches each. A traced run is not a timing\n\
+         \x20                       result\n\
          \x20 --prefill-warm <N>    Retired. A Direct engine compiles no prefill recipes\n\
          \x20 --no-eos              Do not stop early on EOS token\n\
          \x20 --image <file>        Image input: JPEG, PNG, GIF (first frame), WebP, BMP or binary\n\

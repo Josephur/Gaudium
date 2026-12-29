@@ -846,11 +846,7 @@ Serve options:
   --cache-max-gb <N>    Retired. Direct serving compiles no Synapse recipe cache.
   --cache-keep-days <D> Retired. Direct serving compiles no Synapse recipe cache.
   --cache-trim-every <M> Retired. Direct serving compiles no Synapse recipe cache.
-  --profile-steps <A-B[:file]>  Device trace of the batched launches A..B (0-based,
-                        counted from the load) of a model served with --parallel
-                        lanes: prints each launch's split by node family (a slot's
-                        nodes fold together as s#_) and engine; :file also writes the
-                        raw events. Repeatable. Exclude profiled runs from timing results.
+  --profile-steps       Not for serving. --generate traces decode steps with Direct Qwen4.
   --lazy                Start without holding Gaudi 2; load on first chat/start
   --mock-engine         Test tool, never for serving: every model is served by a
                         card-free stand-in engine (the card is never opened, nothing
@@ -1719,8 +1715,6 @@ SDK environment variables the engine reads and completes:
                         those exist
   HABANA_SCAL_DEBUG_BIN_PATH
                         Must be unset for --mme-firmware and Direct-SCAL image checks
-  HABANA_PROFILE        The SDK profiler's settings. --profile-steps sets its own when
-                        this is unset
 SDK environment variables the engine sets only with --no-comm-layer (left as they are
 without it):
   ENABLE_EXPERIMENTAL_FLAGS  Set to true (the runtime takes INIT_HCCL_ON_ACQUIRE only with it)
@@ -2580,16 +2574,13 @@ Generate options:
                         without), and report identity or the first divergence (greedy:
                         with both tokens' logits at every position of the run's stream
                         where K=0 would have chosen otherwise, from a teacher-forced replay)
-  --profile-steps <[p]A-B[@R][:file]>  Device trace of decode launches A..B (0-based; with
-                        a leading p: of prefill launches A..B, counted over the tile
-                        loop's embed and layer launches) of
-                        request R (default 0; with --compare-k0 the K=0 reference of a
-                        prompt is the request before its speculative run): prints the
-                        launch split by node family and engine, and the idle time by
-                        node transition; :file also writes the raw events (tab-separated).
-                        Repeatable. Recipes compile fresh (recipe cache off); a profiled
-                        run is not a timing result. Inkling 2 traces its single-lane
-                        prefill launches only (pA-B; one launch per application)
+  --profile-steps <[p]A-B[@R][:file]>  Direct Qwen4 with one lane: trace decode rows A..B
+                        (0-based; with a leading p: the prefill launches A..B) of request R
+                        (default 0; with --compare-k0 the K=0 reference of a prompt is the
+                        request before its speculative run). Prints device spans, gaps and
+                        host times; :file also writes one line per program (tab-separated).
+                        Repeatable, at most 64 launches each. A traced run is not a timing
+                        result
   --prefill-warm <N>    Retired. A Direct engine compiles no prefill recipes
   --no-eos              Do not stop early on EOS token
   --image <file>        Image input: JPEG, PNG, GIF (first frame), WebP, BMP or binary

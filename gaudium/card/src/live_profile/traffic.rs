@@ -250,53 +250,6 @@ impl Traffic {
         tr
     }
 
-    /// [`Traffic::from_graph_kinds`] for one launch of a batched lane step whose slots run
-    /// `slot_rows` rows each, every slot over its own caches and states (`kv_positions` per cache
-    /// tensor, as in a single stream's step): a slot's own tensors (cache and checkpoint writes)
-    /// are charged for one slot's rows (the widest slot's), the shared weights for the rows of
-    /// every slot together (a routed expert stack is read for the experts all those rows are
-    /// expected to select; one shared RoPE table is read for all of them). The weights are
-    /// streamed once per launch whatever the number of slots: that is what a batched step saves.
-    pub fn from_batched_graph(
-        gb: &GraphBuilder,
-        slot_rows: &[u64],
-        kv_positions: u64,
-        experts_per_row: u64,
-        kind_fn: &dyn Fn(&str) -> Kind,
-    ) -> Self {
-        Self::from_batched_graph_positions(gb, slot_rows, kv_positions, experts_per_row, kind_fn, &|_, _| None)
-    }
-
-    /// Batched traffic with per-tensor position counts for mixed sliding and global caches.
-    pub fn from_batched_graph_positions(
-        gb: &GraphBuilder,
-        slot_rows: &[u64],
-        kv_positions: u64,
-        experts_per_row: u64,
-        kind_fn: &dyn Fn(&str) -> Kind,
-        positions_fn: &dyn Fn(&str, &[u64]) -> Option<u64>,
-    ) -> Self {
-        let widest = slot_rows.iter().copied().max().unwrap_or(1).max(1);
-        let all: u64 = slot_rows.iter().sum::<u64>().max(1);
-        let rules = |rows| TrafficRules {
-            rows,
-            kv_positions,
-            experts_per_row,
-        };
-        let mut tr = Self::from_graph_positions(gb, rules(widest), kind_fn, positions_fn);
-        if all != widest {
-            // only the byte rules of weights depend on the rows of every slot
-            let wide = Self::from_graph_positions(gb, rules(all), kind_fn, positions_fn);
-            let w = Kind::Weight as usize;
-            for p in 0..4 {
-                let extra = wide.bytes[p][w] - tr.bytes[p][w];
-                tr.bytes[p][w] = wide.bytes[p][w];
-                tr.read += extra;
-            }
-        }
-        tr
-    }
-
     /// Adds `w` launches of `other`.
     pub fn add(&mut self, other: &Traffic, w: f64) {
         for p in 0..4 {

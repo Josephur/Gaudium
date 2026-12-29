@@ -4121,10 +4121,10 @@ mod tests {
     #[test]
     fn today_s_tuning_values() {
         // pinned here, not in a law: each may change with measurements
-        use crate::synapse::xfer::{COPY_THREADS, RING_BUFS, RING_BUF_BYTES, SAVE_THREADS};
+        use crate::synapse::xfer::{COPY_THREADS, RING_BUFS, RING_BUF_BYTES};
         assert_eq!(IDLE_GRACE, std::time::Duration::from_millis(30));
         assert_eq!((RING_BUFS, RING_BUF_BYTES), (4, 64 << 20));
-        assert_eq!((COPY_THREADS, SAVE_THREADS), (2, 6));
+        assert_eq!(COPY_THREADS, 2);
         assert_eq!(
             (ROUND_TILES, RATE_MIN_BYTES, CALIBRATE_BYTES),
             (64, 32 << 20, 128 << 20)

@@ -622,11 +622,7 @@ pub(super) fn print_operator_reference() {
          \x20 --cache-max-gb <N>    Retired. Direct serving compiles no Synapse recipe cache.\n\
          \x20 --cache-keep-days <D> Retired. Direct serving compiles no Synapse recipe cache.\n\
          \x20 --cache-trim-every <M> Retired. Direct serving compiles no Synapse recipe cache.\n\
-         \x20 --profile-steps <A-B[:file]>  Device trace of the batched launches A..B (0-based,\n\
-         \x20                       counted from the load) of a model served with --parallel\n\
-         \x20                       lanes: prints each launch's split by node family (a slot's\n\
-         \x20                       nodes fold together as s#_) and engine; :file also writes the\n\
-         \x20                       raw events. Repeatable. Exclude profiled runs from timing results.\n\
+         \x20 --profile-steps       Not for serving. --generate traces decode steps with Direct Qwen4.\n\
          \x20 --lazy                Start without holding Gaudi 2; load on first chat/start\n\
          \x20 --mock-engine         Test tool, never for serving: every model is served by a\n\
          \x20                       card-free stand-in engine (the card is never opened, nothing\n\

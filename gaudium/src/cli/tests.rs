@@ -2104,7 +2104,6 @@ fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
                     let err = turn.offer(&["--serve"], |turn| super::run_serve(&args[1..], turn)).unwrap().unwrap_err();
                     assert!(err.contains(reason), "{err}");
                     assert_eq!(packing::configured(), None);
-                    assert_eq!(std::env::var_os("HABANA_PROFILE"), None);
                 }
 
                 let mut calibration = vec_args(&[

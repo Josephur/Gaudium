@@ -1,6 +1,6 @@
 //! Cargo host coverage of startup callers. No SDK library or device is opened.
 use gaudium::engine::direct_load::packing;
-use gaudium::synapse::{comm_layer, placement, profiler};
+use gaudium::synapse::{comm_layer, placement};
 use std::{env, fs, process::Command};
 
 fn main() {
@@ -31,7 +31,6 @@ fn main() {
     assert_eq!(packing::configured(), Some(7));
     assert_eq!(env::var(packing::ENV).unwrap(), "3");
     comm_layer::switch_off().unwrap();
-    profiler::setup_env().unwrap();
     placement::configure(dir.clone()).unwrap();
     let child = Command::new("/usr/bin/env").output().unwrap();
     assert!(child.status.success());
@@ -40,7 +39,6 @@ fn main() {
         // An ordinary child inherits the original value. Only workers get the CLI override.
         (packing::ENV, "3"),
         (placement::DUMP_VAR, dir.to_str().unwrap()),
-        ("HABANA_PROFILE", profiler::TEMPLATE),
         // What the operator set for the SDK stays as it is.
         ("GC_KERNEL_PATH", "/existing"),
         ("HABANA_SCAL_BIN_PATH", "/images"),
