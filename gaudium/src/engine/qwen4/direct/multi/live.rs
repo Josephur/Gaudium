@@ -19,7 +19,7 @@ mod taps;
 use super::super::planner::{Commit, RING, WIDTHS};
 use super::batch::WidePrompt;
 use super::*;
-use crate::engine::{direct_close::Failed, direct_experts::reports, qwen4::direct::device::STOPPED_BETWEEN_PROGRAMS};
+use crate::engine::{direct_close::Failed, direct_experts::reports, shared::lease::STOPPED_BETWEEN_PROGRAMS};
 use crate::engine::{direct_trace, direct_vit::{qwen_vl::{Early, Site}, room::{Room, Running}}};
 use crate::engine::insight::direct::{observer::Reports, DirectPlan};
 use crate::{

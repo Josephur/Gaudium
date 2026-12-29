@@ -4,10 +4,8 @@ use super::{commands::Attention, Error, Result};
 
 /// Every key of a page.
 pub(super) const ALL: u32 = Attention::Full.width();
-use g2cf_exec::{
-    arena::{Span, CACHE_LINE},
-    packets::dag::Operation,
-};
+use crate::engine::direct_dense::{check_operands, operand_batch, operand_bytes};
+use g2cf_exec::{arena::Span, packets::dag::Operation};
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Gemm};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,13 +38,6 @@ pub(super) struct Dense {
     pub(super) k: u32,
     pub(super) n: u32,
     pub(super) batches: u32,
-}
-
-fn size(x: u32, y: u32, b: u32) -> Result<u64> {
-    u64::from(x)
-        .checked_mul(u64::from(y))
-        .and_then(|r| r.checked_mul(u64::from(b)))
-        .ok_or_else(|| Error::from("projection extent overflow"))
 }
 
 fn bf(b: Span, pitch: u32) -> Bf16Matrix {
@@ -135,7 +126,8 @@ impl Dense {
         } else {
             2
         };
-        Ok([size(m, k, input)?, size(k, n, input)?, size(m, n, output)?])
+        operand_bytes(m, k, n, input, output)
+            .ok_or_else(|| Error::from("projection extent overflow"))
     }
 
     // TODO(rusty-bends-overhaul): batch slices partition all views and all
@@ -168,16 +160,8 @@ impl Dense {
             return Err(format!("unqualified SRAM projection {self:?}").into());
         }
         let bytes = self.bytes()?;
-        for (index, b) in buffers.iter().enumerate() {
-            if !b.address().is_multiple_of(CACHE_LINE)
-                || b.bytes() != bytes[index] * u64::from(self.batches)
-                || buffers[..index].iter().any(|v| v.overlaps(*b))
-            {
-                return Err(
-                    format!("invalid input or result {index} of {self:?} at {buffers:?}").into(),
-                );
-            }
-        }
+        check_operands(&buffers, bytes, self.batches)
+            .map_err(|index| format!("invalid input or result {index} of {self:?} at {buffers:?}"))?;
         // TODO(rusty-bends-overhaul): preserve the full K/V batch stride. Only
         // intermediate scores and probabilities are packed by active width.
         if keys != ALL
@@ -192,18 +176,15 @@ impl Dense {
             op.batches = 1;
             let sizes = op.bytes()?;
             let mut out = Vec::new();
-            for i in 0..u64::from(self.batches) {
-                let batch = |j: usize| {
-                    buffers[j].subspan(i * if j == 1 { bytes[1] } else { sizes[j] }, sizes[j])
-                };
-                out.extend(op.products([batch(0)?, batch(1)?, batch(2)?])?);
+            let strides = [sizes[0], bytes[1], sizes[2]];
+            for i in 0..self.batches {
+                out.extend(op.products(operand_batch(&buffers, i, strides, sizes)?)?);
             }
             return Ok(out);
         }
         let mut out = vec![];
         for i in 0..self.batches {
-            let part = |j: usize| buffers[j].subspan(u64::from(i) * bytes[j], bytes[j]);
-            let [a, b, c] = [part(0)?, part(1)?, part(2)?];
+            let [a, b, c] = operand_batch(&buffers, i, bytes, bytes)?;
             let Self { kind, m, k, n, .. } = self;
             match kind {
                 Format::Partial => {
@@ -367,7 +348,7 @@ impl Dense {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use g2cf_exec::arena::Arena;
+    use g2cf_exec::arena::{Arena, CACHE_LINE};
     fn reserve(d: Dense) -> [Span; 3] {
         let mut ar = Arena::hbm(0x1001_6000_8000_0000, 8 << 30).unwrap();
         d.bytes()
@@ -451,6 +432,15 @@ mod tests {
         }
     }
     #[test]
+    fn partial_attention_checks_the_full_buffers_before_slicing() {
+        let d = Dense { kind: Format::Values, m: 6, k: ALL, n: 256, batches: 4 };
+        crate::engine::direct_dense::assert_invalid_operands(d.bytes().unwrap(), d.batches, |spans, i| {
+            let err = d.for_prefix(spans, Attention::Early.width()).err().unwrap();
+            assert_eq!(err.to_string(), format!("invalid input or result {i} of {d:?} at {spans:?}"));
+        });
+    }
+
+    #[test]
     fn attention_keeps_kv_stride_and_packs_only_the_active_view() -> Result<()> {
         use Attention::{Early, Full, K1, K2, K3};
         for t in [1, 8, 16, 64, 128, 256] {
@@ -480,17 +470,13 @@ mod tests {
                             panic!("expected FP32")
                         };
                         let i = i as u64;
-                        assert_eq!(product.dimensions(), [m, k, n]);
-                        assert_eq!(product.b_layout(), layout);
-                        assert_eq!(product.row_strides(), [k, pitch, n]);
-                        assert_eq!(
-                            product.matrix_spans(),
-                            [
-                                (data[0].address() + i * a_bytes, a_bytes),
-                                (data[1].address() + i * (2 << 20), b_bytes),
-                                (data[2].address() + i * c_bytes, c_bytes),
-                            ]
-                        );
+                        let expected = Fp32Gemm::new(
+                            m, k, n, layout,
+                            Bf16Matrix::new(data[0].address() + i * a_bytes, a_bytes, k),
+                            Bf16Matrix::new(data[1].address() + i * (2 << 20), b_bytes, pitch),
+                            Fp32Matrix::new(data[2].address() + i * c_bytes, c_bytes, n),
+                        )?;
+                        assert_eq!(*product, expected.with_tall_rows().unwrap_or(expected));
                     }
                 }
             }

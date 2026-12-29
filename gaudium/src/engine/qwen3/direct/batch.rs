@@ -40,7 +40,7 @@ use crate::engine::{
     EngineConfig, GenParams,
 };
 use crate::model_spec::ModelSpec;
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::GraphBuilder;
 use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 mod drafts;
 mod experts;

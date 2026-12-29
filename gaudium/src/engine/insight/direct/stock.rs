@@ -5,7 +5,7 @@ use super::{
     DirectPlan,
 };
 use crate::{
-    engine::{qwen4::direct::device::Lease, shared::nic_profile::Wide},
+    engine::shared::{lease::Lease, nic_profile::Wide},
     nic::{layout as fw, options, start::check_image},
     synapse::scal_fw::STOCK_DIR,
 };

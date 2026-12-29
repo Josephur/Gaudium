@@ -26,6 +26,9 @@ use crate::vision::packer::{merge_order, pos_embed, VisionPacker};
 use crate::vision::preprocess::PreparedImage;
 use crate::vision::VisionSpec;
 
+mod microkernel;
+use microkernel::{microkernel_6x16_bf16, microkernel_6x16_f32, pack_a_panel, MR, NR};
+
 /// Outcome of one host-CPU vision encode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostEncodeOutcome {
@@ -40,10 +43,6 @@ pub(crate) const LAYER_NORM_EPS: f32 = 1e-6;
 
 /// Safety reserve kept free on the host/cgroup so an image encode never triggers OOM (1 GiB).
 pub const HOST_VISION_RESERVE_BYTES: u64 = 1 << 30;
-
-/// Register tile dimensions for the AVX2+FMA / scalar microkernel.
-const MR: usize = 6;
-const NR: usize = 16;
 
 /// Cache blocking for linear GEMMs.
 const MC_TILE: usize = 48; // multiple of MR (6)
@@ -1295,240 +1294,6 @@ pub(crate) fn apply_gelu_inplace(
 // High-throughput AVX2+FMA 6x16 blocked SGEMM (BF16 packed weights & F32 attention)
 // ============================================================================
 
-/// Packs `mr <= MR` rows of `a[M, K]` starting at `(m0, k0)` for `kc` columns into `MR`-strided
-/// `k`-major panel `dst[kc * MR]`.
-#[inline]
-fn pack_a_panel(a: &[f32], k_stride: usize, m0: usize, mr: usize, k0: usize, kc: usize, dst: &mut [f32]) {
-    if mr == MR {
-        for k in 0..kc {
-            let kk = k0 + k;
-            let o = k * MR;
-            unsafe {
-                let ap = a.as_ptr();
-                *dst.get_unchecked_mut(o) = *ap.add(m0 * k_stride + kk);
-                *dst.get_unchecked_mut(o + 1) = *ap.add((m0 + 1) * k_stride + kk);
-                *dst.get_unchecked_mut(o + 2) = *ap.add((m0 + 2) * k_stride + kk);
-                *dst.get_unchecked_mut(o + 3) = *ap.add((m0 + 3) * k_stride + kk);
-                *dst.get_unchecked_mut(o + 4) = *ap.add((m0 + 4) * k_stride + kk);
-                *dst.get_unchecked_mut(o + 5) = *ap.add((m0 + 5) * k_stride + kk);
-            }
-        }
-    } else {
-        for k in 0..kc {
-            let kk = k0 + k;
-            let o = k * MR;
-            for i in 0..mr {
-                dst[o + i] = a[(m0 + i) * k_stride + kk];
-            }
-            for i in mr..MR {
-                dst[o + i] = 0.0;
-            }
-        }
-    }
-}
-
-/// 6x16 AVX2+FMA microkernel: `c[6, 16] += a_pack[kc, 6] @ bf16_to_f32(b_pack[kc, 16])`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn microkernel_6x16_bf16_avx2(
-    kc: usize,
-    a_pack: *const f32,
-    b_pack_bf16: *const u16,
-    c: &mut [f32; MR * NR],
-) {
-    use std::arch::x86_64::*;
-
-    let cp = c.as_mut_ptr();
-    let mut c00 = _mm256_loadu_ps(cp);
-    let mut c01 = _mm256_loadu_ps(cp.add(8));
-    let mut c10 = _mm256_loadu_ps(cp.add(16));
-    let mut c11 = _mm256_loadu_ps(cp.add(24));
-    let mut c20 = _mm256_loadu_ps(cp.add(32));
-    let mut c21 = _mm256_loadu_ps(cp.add(40));
-    let mut c30 = _mm256_loadu_ps(cp.add(48));
-    let mut c31 = _mm256_loadu_ps(cp.add(56));
-    let mut c40 = _mm256_loadu_ps(cp.add(64));
-    let mut c41 = _mm256_loadu_ps(cp.add(72));
-    let mut c50 = _mm256_loadu_ps(cp.add(80));
-    let mut c51 = _mm256_loadu_ps(cp.add(88));
-
-    let mut ap = a_pack;
-    let mut bp = b_pack_bf16;
-    for _ in 0..kc {
-        let w0 = _mm_loadu_si128(bp as *const __m128i);
-        let w1 = _mm_loadu_si128(bp.add(8) as *const __m128i);
-        let b0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(w0), 16));
-        let b1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(w1), 16));
-
-        let a0 = _mm256_broadcast_ss(&*ap);
-        c00 = _mm256_fmadd_ps(a0, b0, c00);
-        c01 = _mm256_fmadd_ps(a0, b1, c01);
-
-        let a1 = _mm256_broadcast_ss(&*ap.add(1));
-        c10 = _mm256_fmadd_ps(a1, b0, c10);
-        c11 = _mm256_fmadd_ps(a1, b1, c11);
-
-        let a2 = _mm256_broadcast_ss(&*ap.add(2));
-        c20 = _mm256_fmadd_ps(a2, b0, c20);
-        c21 = _mm256_fmadd_ps(a2, b1, c21);
-
-        let a3 = _mm256_broadcast_ss(&*ap.add(3));
-        c30 = _mm256_fmadd_ps(a3, b0, c30);
-        c31 = _mm256_fmadd_ps(a3, b1, c31);
-
-        let a4 = _mm256_broadcast_ss(&*ap.add(4));
-        c40 = _mm256_fmadd_ps(a4, b0, c40);
-        c41 = _mm256_fmadd_ps(a4, b1, c41);
-
-        let a5 = _mm256_broadcast_ss(&*ap.add(5));
-        c50 = _mm256_fmadd_ps(a5, b0, c50);
-        c51 = _mm256_fmadd_ps(a5, b1, c51);
-
-        ap = ap.add(MR);
-        bp = bp.add(NR);
-    }
-
-    _mm256_storeu_ps(cp, c00);
-    _mm256_storeu_ps(cp.add(8), c01);
-    _mm256_storeu_ps(cp.add(16), c10);
-    _mm256_storeu_ps(cp.add(24), c11);
-    _mm256_storeu_ps(cp.add(32), c20);
-    _mm256_storeu_ps(cp.add(40), c21);
-    _mm256_storeu_ps(cp.add(48), c30);
-    _mm256_storeu_ps(cp.add(56), c31);
-    _mm256_storeu_ps(cp.add(64), c40);
-    _mm256_storeu_ps(cp.add(72), c41);
-    _mm256_storeu_ps(cp.add(80), c50);
-    _mm256_storeu_ps(cp.add(88), c51);
-}
-
-/// Portable scalar 6x16 BF16 microkernel fallback.
-fn microkernel_6x16_bf16_scalar(
-    kc: usize,
-    a_pack: &[f32],
-    b_pack_bf16: &[u16],
-    c: &mut [f32; MR * NR],
-) {
-    for k in 0..kc {
-        let ar = &a_pack[k * MR..(k + 1) * MR];
-        let br = &b_pack_bf16[k * NR..(k + 1) * NR];
-        let mut bf = [0.0f32; NR];
-        for j in 0..NR {
-            bf[j] = bf16_to_f32(br[j]);
-        }
-        for i in 0..MR {
-            let ai = ar[i];
-            let cr = &mut c[i * NR..(i + 1) * NR];
-            for j in 0..NR {
-                cr[j] += ai * bf[j];
-            }
-        }
-    }
-}
-
-/// 6x16 AVX2+FMA microkernel for F32 operands: `c[6, 16] += a_pack[kc, 6] @ b_pack[kc, 16]`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn microkernel_6x16_f32_avx2(
-    kc: usize,
-    a_pack: *const f32,
-    b_pack: *const f32,
-    c: &mut [f32; MR * NR],
-) {
-    use std::arch::x86_64::*;
-
-    let cp = c.as_mut_ptr();
-    let mut c00 = _mm256_loadu_ps(cp);
-    let mut c01 = _mm256_loadu_ps(cp.add(8));
-    let mut c10 = _mm256_loadu_ps(cp.add(16));
-    let mut c11 = _mm256_loadu_ps(cp.add(24));
-    let mut c20 = _mm256_loadu_ps(cp.add(32));
-    let mut c21 = _mm256_loadu_ps(cp.add(40));
-    let mut c30 = _mm256_loadu_ps(cp.add(48));
-    let mut c31 = _mm256_loadu_ps(cp.add(56));
-    let mut c40 = _mm256_loadu_ps(cp.add(64));
-    let mut c41 = _mm256_loadu_ps(cp.add(72));
-    let mut c50 = _mm256_loadu_ps(cp.add(80));
-    let mut c51 = _mm256_loadu_ps(cp.add(88));
-
-    let mut ap = a_pack;
-    let mut bp = b_pack;
-    for _ in 0..kc {
-        let b0 = _mm256_loadu_ps(bp);
-        let b1 = _mm256_loadu_ps(bp.add(8));
-
-        let a0 = _mm256_broadcast_ss(&*ap);
-        c00 = _mm256_fmadd_ps(a0, b0, c00);
-        c01 = _mm256_fmadd_ps(a0, b1, c01);
-
-        let a1 = _mm256_broadcast_ss(&*ap.add(1));
-        c10 = _mm256_fmadd_ps(a1, b0, c10);
-        c11 = _mm256_fmadd_ps(a1, b1, c11);
-
-        let a2 = _mm256_broadcast_ss(&*ap.add(2));
-        c20 = _mm256_fmadd_ps(a2, b0, c20);
-        c21 = _mm256_fmadd_ps(a2, b1, c21);
-
-        let a3 = _mm256_broadcast_ss(&*ap.add(3));
-        c30 = _mm256_fmadd_ps(a3, b0, c30);
-        c31 = _mm256_fmadd_ps(a3, b1, c31);
-
-        let a4 = _mm256_broadcast_ss(&*ap.add(4));
-        c40 = _mm256_fmadd_ps(a4, b0, c40);
-        c41 = _mm256_fmadd_ps(a4, b1, c41);
-
-        let a5 = _mm256_broadcast_ss(&*ap.add(5));
-        c50 = _mm256_fmadd_ps(a5, b0, c50);
-        c51 = _mm256_fmadd_ps(a5, b1, c51);
-
-        ap = ap.add(MR);
-        bp = bp.add(NR);
-    }
-
-    _mm256_storeu_ps(cp, c00);
-    _mm256_storeu_ps(cp.add(8), c01);
-    _mm256_storeu_ps(cp.add(16), c10);
-    _mm256_storeu_ps(cp.add(24), c11);
-    _mm256_storeu_ps(cp.add(32), c20);
-    _mm256_storeu_ps(cp.add(40), c21);
-    _mm256_storeu_ps(cp.add(48), c30);
-    _mm256_storeu_ps(cp.add(56), c31);
-    _mm256_storeu_ps(cp.add(64), c40);
-    _mm256_storeu_ps(cp.add(72), c41);
-    _mm256_storeu_ps(cp.add(80), c50);
-    _mm256_storeu_ps(cp.add(88), c51);
-}
-
-fn microkernel_6x16_f32_scalar(
-    kc: usize,
-    a_pack: &[f32],
-    b_pack: &[f32],
-    c: &mut [f32; MR * NR],
-) {
-    for k in 0..kc {
-        let ar = &a_pack[k * MR..(k + 1) * MR];
-        let br = &b_pack[k * NR..(k + 1) * NR];
-        for i in 0..MR {
-            let ai = ar[i];
-            let cr = &mut c[i * NR..(i + 1) * NR];
-            for j in 0..NR {
-                cr[j] += ai * br[j];
-            }
-        }
-    }
-}
-
-fn has_avx2_fma() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
-}
-
 /// Computes `y[m, n] = (add_to_y ? y[m, n] : 0) + a[m, k] @ w^T + bias[n]` across `threads`
 /// workers using dynamic `(m_tile, n_tile)` work stealing.
 pub(crate) fn gemm_bf16_linear(
@@ -1549,7 +1314,7 @@ pub(crate) fn gemm_bf16_linear(
         return;
     }
 
-    let use_avx2 = has_avx2_fma();
+    let use_avx2 = super::cpu::has_avx2_fma();
     let m_tiles = m_rows.div_ceil(MC_TILE);
     let panels_per_ntile = (NC_TILE / NR).max(1);
     let n_tiles = n_panels.div_ceil(panels_per_ntile);
@@ -1632,26 +1397,9 @@ pub(crate) fn gemm_bf16_linear(
                                     c_reg[i * NR..(i + 1) * NR]
                                         .copy_from_slice(&tile_acc[row_off..row_off + NR]);
                                 }
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    if use_avx2 {
-                                        // SAFETY: AVX2+FMA verified; slices have exact kc*MR / kc*NR length.
-                                        unsafe {
-                                            microkernel_6x16_bf16_avx2(
-                                                kc,
-                                                a_slice.as_ptr(),
-                                                b_slice.as_ptr(),
-                                                &mut c_reg,
-                                            );
-                                        }
-                                    } else {
-                                        microkernel_6x16_bf16_scalar(kc, a_slice, b_slice, &mut c_reg);
-                                    }
-                                }
-                                #[cfg(not(target_arch = "x86_64"))]
-                                {
-                                    let _ = use_avx2;
-                                    microkernel_6x16_bf16_scalar(kc, a_slice, b_slice, &mut c_reg);
+                                // SAFETY: `use_avx2` comes from `super::cpu::has_avx2_fma()`.
+                                unsafe {
+                                    microkernel_6x16_bf16(use_avx2, kc, a_slice, b_slice, &mut c_reg);
                                 }
                                 for i in 0..mr {
                                     let row_off = (mb * MR + i) * nc_padded + pi * NR;
@@ -1721,7 +1469,7 @@ pub(crate) fn attention_rows(
         return;
     }
     let h = nh * dh;
-    let use_avx2 = has_avx2_fma();
+    let use_avx2 = super::cpu::has_avx2_fma();
     let q_tiles = n.div_ceil(ATTN_BQ);
     let total_jobs = nh * q_tiles;
     let workers = threads.min(total_jobs).max(1);
@@ -1815,25 +1563,9 @@ pub(crate) fn attention_rows(
                                 let mr = MR.min(bq - mb * MR);
                                 let a_slice = &q_pack[mb * dh * MR..(mb + 1) * dh * MR];
                                 let mut c_reg = [0.0f32; MR * NR];
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    if use_avx2 {
-                                        unsafe {
-                                            microkernel_6x16_f32_avx2(
-                                                dh,
-                                                a_slice.as_ptr(),
-                                                b_slice.as_ptr(),
-                                                &mut c_reg,
-                                            );
-                                        }
-                                    } else {
-                                        microkernel_6x16_f32_scalar(dh, a_slice, b_slice, &mut c_reg);
-                                    }
-                                }
-                                #[cfg(not(target_arch = "x86_64"))]
-                                {
-                                    let _ = use_avx2;
-                                    microkernel_6x16_f32_scalar(dh, a_slice, b_slice, &mut c_reg);
+                                // SAFETY: `use_avx2` comes from `super::cpu::has_avx2_fma()`.
+                                unsafe {
+                                    microkernel_6x16_f32(use_avx2, dh, a_slice, b_slice, &mut c_reg);
                                 }
                                 for i in 0..mr {
                                     let dst = &mut scores[(mb * MR + i) * bk_pad + kp * NR
@@ -1914,25 +1646,9 @@ pub(crate) fn attention_rows(
                                     c_reg[i * NR..(i + 1) * NR]
                                         .copy_from_slice(&acc[off..off + NR]);
                                 }
-                                #[cfg(target_arch = "x86_64")]
-                                {
-                                    if use_avx2 {
-                                        unsafe {
-                                            microkernel_6x16_f32_avx2(
-                                                bk,
-                                                a_slice.as_ptr(),
-                                                b_slice.as_ptr(),
-                                                &mut c_reg,
-                                            );
-                                        }
-                                    } else {
-                                        microkernel_6x16_f32_scalar(bk, a_slice, b_slice, &mut c_reg);
-                                    }
-                                }
-                                #[cfg(not(target_arch = "x86_64"))]
-                                {
-                                    let _ = use_avx2;
-                                    microkernel_6x16_f32_scalar(bk, a_slice, b_slice, &mut c_reg);
+                                // SAFETY: `use_avx2` comes from `super::cpu::has_avx2_fma()`.
+                                unsafe {
+                                    microkernel_6x16_f32(use_avx2, bk, a_slice, b_slice, &mut c_reg);
                                 }
                                 for i in 0..mr {
                                     let off = (mb * MR + i) * dh_pad + dp * NR;
@@ -2468,6 +2184,54 @@ mod tests {
                     plan.mapped_bytes()
                 );
             }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a_pack too short")]
+    fn bf16_microkernel_rejects_short_a_pack() {
+        let a = [0.0f32; MR - 1];
+        let b = [0u16; NR];
+        let mut c = [0.0f32; MR * NR];
+        // SAFETY: `use_avx2 = false` selects the portable path; bounds check fires first.
+        unsafe {
+            microkernel_6x16_bf16(false, 1, &a, &b, &mut c);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "b_pack too short")]
+    fn bf16_microkernel_rejects_short_b_pack() {
+        let a = [0.0f32; MR];
+        let b = [0u16; NR - 1];
+        let mut c = [0.0f32; MR * NR];
+        // SAFETY: `use_avx2 = false` selects the portable path; bounds check fires first.
+        unsafe {
+            microkernel_6x16_bf16(false, 1, &a, &b, &mut c);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a_pack too short")]
+    fn f32_microkernel_rejects_short_a_pack() {
+        let a = [0.0f32; MR - 1];
+        let b = [0.0f32; NR];
+        let mut c = [0.0f32; MR * NR];
+        // SAFETY: `use_avx2 = false` selects the portable path; bounds check fires first.
+        unsafe {
+            microkernel_6x16_f32(false, 1, &a, &b, &mut c);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "b_pack too short")]
+    fn f32_microkernel_rejects_short_b_pack() {
+        let a = [0.0f32; MR];
+        let b = [0.0f32; NR - 1];
+        let mut c = [0.0f32; MR * NR];
+        // SAFETY: `use_avx2 = false` selects the portable path; bounds check fires first.
+        unsafe {
+            microkernel_6x16_f32(false, 1, &a, &b, &mut c);
         }
     }
 }

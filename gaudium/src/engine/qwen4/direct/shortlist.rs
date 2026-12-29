@@ -20,7 +20,6 @@
 
 use super::{
     abi::{grid, Signature},
-    device::Lease,
     experts,
     resident::Result as DirectResult,
     Program,
@@ -31,6 +30,7 @@ use crate::{
         direct_row_list::{key_of, sample_entries, supported, LANES},
         listed_pick::{self, Gate, Part},
         qwen4::sample_settings,
+        shared::lease::Lease,
         GenParams,
     },
     fp8::bf16_to_f32,

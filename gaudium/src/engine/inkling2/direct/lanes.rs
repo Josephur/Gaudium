@@ -859,6 +859,55 @@ mod tests {
         assert!(seen.windows(2).all(|w| w[0].address() + w[0].bytes() <= w[1].address()));
     }
 
+    /// What the lanes keep, as the plan named and sized it before its sizes had one owner (befd9c99a): the
+    /// buffers of every kept position and of every shelf by name, size and place in the order they are laid,
+    /// and the bytes by category. Any other name, order or size fails.
+    #[test]
+    fn the_kept_buffers_of_the_lanes_are_those_of_the_recorded_plans() {
+        use crate::engine::direct_lanes::retention_mark;
+        let keep = |slots, shelves, rows| LaneKeep { slots, shelves, rows };
+        let cases = [
+            ("positions", 2, keep(2, 0, 0)),
+            ("two chunks of four", 2, keep(2, 1, 2 * IK_CHUNK)),
+            ("one row more", 2, keep(5, 2, IK_CHUNK + 1)),
+            ("one row less", 3, keep(1, 3, IK_CHUNK - 1)),
+            ("the whole context", 4, keep(3, 1, 4 * IK_CHUNK)),
+            ("nothing kept", 3, keep(0, 0, 0)),
+        ];
+        let mut found = vec![];
+        for (name, lanes, kept) in cases {
+            let (d, p, at, within) = laid(lanes, kept);
+            let held = |n: &str| n.starts_with("kept") || matches!(plan::of(n).0, Some(Place::Shelf(_)));
+            let order: Vec<&str> = plan::placed(&d, &p.buffers).into_iter().map(|(n, _)| n).filter(|n| held(n)).collect();
+            let names = order.iter().flat_map(|n| n.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+            let places = order.iter().map(|&n| (at[n].address() - within.address(), p.buffers[n]));
+            let shelved = order.iter().filter(|n| !n.starts_with("kept")).count();
+            found.push((name, order.len() - shelved, shelved, p.kept, p.park, p.kv, names, retention_mark(places)));
+        }
+        let recorded: Vec<(&str, usize, usize, u64, u64, u64, u64, u64)> = vec![
+            ("positions", 4, 0, 6_643_777_536, 0, 1_811_939_328, 16_689_452_893_875_109_985, 5_118_624_960_140_663_238),
+            ("two chunks of four", 5, 18, 8_304_721_920, 301_989_888, 1_811_939_328, 3_084_389_220_410_527_406, 8_422_086_655_367_179_183),
+            ("one row more", 12, 36, 19_931_332_608, 603_979_776, 1_811_939_328, 2_516_109_450_552_973_895, 557_721_471_033_043_379),
+            ("one row less", 6, 54, 9_965_666_304, 452_984_832, 2_415_919_104, 5_881_553_737_865_804_493, 17_745_685_898_723_931_122),
+            ("the whole context", 13, 18, 21_592_276_992, 603_979_776, 3_019_898_880, 5_440_160_945_681_462_831, 2_950_655_348_825_643_991),
+            ("nothing kept", 0, 0, 0, 0, 2_415_919_104, 14_695_981_039_346_656_037, 14_695_981_039_346_656_037),
+        ];
+        assert_eq!(found, recorded);
+    }
+
+    /// One lane keeps nothing whatever is asked, and what does not fit is refused in the words of the sizes.
+    #[test]
+    fn one_lane_keeps_nothing_and_the_refusals_are_the_recorded_ones() {
+        let d = drafting(true);
+        let of = |lanes, keep| plan::build_lanes(&d, 4 * IK_CHUNK, MAX_TILE, lanes, keep);
+        let (bare, asked) = (of(1, LaneKeep::default()).unwrap(), of(1, LaneKeep { slots: u64::MAX, shelves: 3, rows: u64::MAX }).unwrap());
+        assert_eq!((asked.buffers, asked.kept, asked.park), (bare.buffers, 0, 0));
+        const SIZES: &str = "Direct lane prefix retention exceeds the addressable size";
+        for keep in [LaneKeep { slots: u64::MAX, shelves: 0, rows: 0 }, LaneKeep { slots: u64::MAX / 2, shelves: 2, rows: IK_CHUNK }, LaneKeep { slots: 1 << 50, shelves: 0, rows: 0 }, LaneKeep { slots: 1, shelves: 1, rows: u64::MAX }] {
+            assert_eq!(of(2, keep).unwrap_err(), SIZES, "{keep:?}");
+        }
+    }
+
     #[test]
     fn invalid_retention_sizes_fail_before_reserving_positions() {
         let d = drafting(true);

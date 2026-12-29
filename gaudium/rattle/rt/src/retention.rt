@@ -1,0 +1,17 @@
+//! Load-time sizes of what the lanes of a Direct load keep of their prompts: a copy of the overwritten state at
+//! every kept position, and on each shelf whole chunks of every cache. The family chooses cache order, alignment
+//! and where the copies go. `gaudium/src/engine/direct_lanes/retention.rs` asks, once for a load, and has the same
+//! in Rust.
+//!
+//! No function takes a `requires`: Rust calls in, and nothing would hold it to one. None panics; a size that does
+//! not fit 64 bits is refused.
+#![dialect(Rust)]
+
+pub(crate) mod sizing;
+
+use sizing::{Plan, Size};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_retention_plan(slots: u64, shelves: u64, rows: u64, lanes: u64, state_bytes: u64, chunk_rows: u64, chunk_bytes: &[u64], caches: &mut [Size], plan_out: &mut Plan) {
+    *plan_out = sizing::plan(slots, shelves, rows, lanes, state_bytes, chunk_rows, chunk_bytes, caches);
+}

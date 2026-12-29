@@ -11,6 +11,8 @@ pub mod circuit_breaker;
 pub mod core;
 pub mod digest;
 pub mod fp8;
+pub mod fp8_names;
+pub mod graph;
 pub mod heap_meter;
 pub mod host_clock;
 pub mod hostmem;
@@ -24,7 +26,7 @@ pub mod tls_cert;
 pub mod wide;
 
 // what lies in the crates below, under the names it always had here
-pub use gaudium_both::before_a_card;
+pub use gaudium_both::{before_a_card, process};
 #[cfg(feature = "rattle")]
 pub use gaudium_both::both;
 #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
