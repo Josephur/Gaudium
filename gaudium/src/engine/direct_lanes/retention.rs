@@ -63,6 +63,13 @@ impl Retention {
     }
 }
 
+/// A mark of ordered places for the fixtures of the families: another order, offset or size gives another mark.
+#[cfg(test)]
+pub(crate) fn mark(places: impl IntoIterator<Item = (u64, u64)>) -> u64 {
+    let bytes = places.into_iter().flat_map(|(at, bytes)| [at, bytes]).flat_map(u64::to_le_bytes);
+    bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
