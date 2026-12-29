@@ -19,7 +19,7 @@ use super::audio::{AudioTower, DirectAudio};
 use crate::engine::direct_spare::{saving_order, sizes, ByWidth, LeftOut};
 use crate::engine::direct_vit::{DirectVit, Tower};
 use crate::engine::direct_lanes::{LaneKeep, LaneStage};
-use crate::engine::direct_prefix::position_at;
+use crate::engine::direct_prefix::{self, position_at};
 use crate::engine::direct_prompt::{Plan as PromptPlan, Submission, Tail};
 use crate::engine::direct_load::{check_stop, load_h6, packing::in_memory, zero_spans, Card, Pool, Source, WeightFiles, ZERO_TILE};
 use crate::engine::gemma4::spec::{G4Drafter, G4SpecCfg};
@@ -446,7 +446,7 @@ impl Prepare for OnCard<'_, '_> {
 
     fn release(&mut self, v: Vec<PreparedDag>) -> Result<()> {
         self.made -= v.len();
-        v.into_iter().try_for_each(|p| self.session.release(p))
+        direct_prefix::release(self.session, v)
     }
 }
 
@@ -1792,16 +1792,8 @@ impl Resident {
         // The readers settle before a program or the session is released.
         let taps = self.taps.take().map_or(Ok(()), |t| t.close(None));
         let lane_taps = self.lane_taps.take().map_or(Ok(()), LaneTaps::close);
-        if let Some(s) = self.stage.take() {
-            s.release(&mut self.session);
-        }
-        if let Some(vit) = self.vit.take() {
-            vit.release(&mut self.session);
-        }
-        if let Some(encoder) = self.hearing.take() {
-            encoder.release(&mut self.session);
-        }
-        let programs = self.progs.take().into_iter().flat_map(Programs::all);
+        let encoders = self.vit.into_iter().flat_map(DirectVit::all).chain(self.hearing.into_iter().flat_map(DirectAudio::all));
+        let programs = self.stage.into_iter().flat_map(LaneStage::all).chain(encoders).chain(self.progs.into_iter().flat_map(Programs::all));
         release_and_close([taps, lane_taps], self.session, programs, DagSession::release, DagSession::close)
     }
 }

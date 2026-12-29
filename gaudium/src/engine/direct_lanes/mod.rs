@@ -19,6 +19,7 @@ use crate::{
         direct_hbm::{is_no_room, no_room},
         direct_host::{Copies, HostSide},
         direct_prefix::{self, position_at, stop_row},
+        direct_refusal::preparation_failed,
         insight::direct::lanes::{LaneEvent, Stepped},
         lane_reuse::{Kept, LaneReuse, Shelves},
         lane_slices::{micros_since, Slice, SliceDriver, SlicedLanes, Turn},

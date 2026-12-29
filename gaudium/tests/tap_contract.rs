@@ -281,7 +281,8 @@ fn every_model_family_describes_its_step_taps_or_is_pending() {
 mod engines;
 #[path = "support/ownership_tokens.rs"]
 mod ownership_tokens;
-use ownership_tokens::{tokens, Tok};
+#[path = "support/production_code.rs"]
+mod production_code;
 
 /// The engine modules a pending family's models load into.
 fn pending_module(family: ModelFamily) -> &'static str {
@@ -339,43 +340,13 @@ fn assert_on_lane_taps(family: &str, binding: &str, owners: &[&str]) {
     }
 }
 
-/// Look for the shared close in code, with test-only items and statements skipped.
+/// Whether code that is not only for tests calls the shared close.
 fn closes_lane_taps(src: &str) -> bool {
-    let code = |text: &str| tokens(text).into_iter().map(|(token, _)| token).collect::<Vec<_>>();
-    let test = code("#[cfg(test)]");
-    let test_fn = code("#[test]");
-    let calls = [
-        code("LaneTaps::close("),
-        code(".map(LaneTaps::close"),
-        code(".map_or(Ok(()), LaneTaps::close"),
-    ];
-    let owners = code(src);
-    let mut rest = owners.as_slice();
-    while !rest.is_empty() {
-        if let Some(test_item) = rest.strip_prefix(test.as_slice()).or_else(|| rest.strip_prefix(test_fn.as_slice())) {
-            let mut depth = 0;
-            let end = test_item.iter().position(|token| match token {
-                Tok::Punct('{' | '(' | '[') => {
-                    depth += 1;
-                    false
-                }
-                Tok::Punct('}' | ')' | ']') if depth == 0 => true,
-                Tok::Punct('}' | ')' | ']') => {
-                    depth -= 1;
-                    depth == 0 && *token == Tok::Punct('}')
-                }
-                Tok::Punct(';' | ',') => depth == 0,
-                _ => false,
-            });
-            rest = end.map_or(&[][..], |i| &test_item[i + 1..]);
-        } else {
-            if calls.iter().any(|call| rest.starts_with(call)) {
-                return true;
-            }
-            rest = &rest[1..];
-        }
-    }
-    false
+    let owner = production_code::production(src);
+    ["LaneTaps::close(", ".map(LaneTaps::close", ".map_or(Ok(()), LaneTaps::close"].iter().any(|call| {
+        let call: Vec<_> = ownership_tokens::tokens(call).into_iter().map(|(token, _)| token).collect();
+        owner.windows(call.len()).any(|at| at == call)
+    })
 }
 
 #[test]
@@ -395,6 +366,35 @@ fn lane_tap_close_guard_requires_a_production_call() {
     assert!(!closes_lane_taps(missing));
     assert!(closes_lane_taps(&format!("{missing}\nfn retire_readers() {{ readers.map(LaneTaps::close); }}")));
     assert!(closes_lane_taps("fn retire_readers() { readers.map_or(Ok(()), LaneTaps::close); }"));
+}
+
+/// Whatever a test-only attribute stands on is skipped whole, whatever commas and braces its signature has, and
+/// nothing behind it is.
+#[test]
+fn lane_tap_close_guard_skips_whole_test_only_items() {
+    const CALL: &str = "readers.map(LaneTaps::close)";
+    let decoys = [
+        format!("#[cfg(test)] fn close(readers: R) -> Result<(), String> {{ {CALL} }}"),
+        format!("#[cfg(test)] fn close<A, B>(readers: R) {{ {CALL}; }}"),
+        format!("#[cfg(test)] pub(crate) const fn close<A, B>() -> Result<(A, B), String> where A: Into<B>, B: Of<A, {{ N }}> {{ {CALL} }}"),
+        format!("#[cfg(test)] #[allow(dead_code, unused)] pub async unsafe fn close() -> Map<A, B> {{ {CALL} }}"),
+        format!("#[test] fn close() -> Result<(), String> {{ {CALL} }}"),
+        format!("#[cfg(all(feature = \"x\", test))] fn close() -> Result<(), String> {{ {CALL} }}"),
+        format!("#[cfg(test)] impl Of<A, B> for Map<A, B> {{ fn close() {{ {CALL}; }} }}"),
+        format!("#[cfg(test)] const CLOSE: Of<A, B> = Of {{ a, b: |readers| {CALL} }};"),
+        format!("#[cfg(test)] use a::{{b, c}}; #[cfg(test)] type Of = fn(A, B) -> Result<(), String>; #[cfg(test)] static X: F = |r: Of<A, B>| {CALL};"),
+        format!("fn f() {{ #[cfg(test)] let closed: Result<(), String> = if x {{ {CALL} }} else {{ {CALL} }}; }}"),
+        format!("fn f() {{ #[cfg(test)] if x {{ a }} else {{ {CALL}; }} }}"),
+        format!("fn f() {{ match x {{ #[cfg(test)] A(b, c) => of::<A, B>({CALL}), _ => () }} }}"),
+        format!("struct S {{ #[cfg(test)] f: Map<A, B> }} #[cfg(test)] macro_rules! close {{ () => {{ {CALL} }}; }}"),
+    ];
+    for decoy in &decoys {
+        assert!(!closes_lane_taps(decoy), "{decoy}");
+        assert!(closes_lane_taps(&format!("{decoy} fn retire() -> Result<(), String> {{ {CALL} }}")), "{decoy}");
+    }
+    for real in ["#[cfg(any(test, x))] fn close() { CALL; }", "#[cfg(not(test))] fn close() { CALL; }", "struct S { #[cfg(test)] a: Map<A, B>, b: u8 } fn f(#[cfg(test)] a: A, b: B) { CALL; }", "fn f() { #[cfg(test)] assert!(a, b); CALL; }"] {
+        assert!(closes_lane_taps(&real.replace("CALL", CALL)), "{real}");
+    }
 }
 
 /// A live engine runs the shared taps, or every family it loads is pending and refuses a feature

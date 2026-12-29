@@ -29,11 +29,11 @@ pub(crate) use load::{AdapterWeights, Bounds, LayerWeights, Norm, Projection, Sa
 pub(crate) use plan::{Form, Hold, Tower};
 
 use crate::engine::direct_abi::TableTexts;
-use crate::engine::direct_close::all;
 use crate::engine::direct_dense;
 use crate::engine::direct_graph::{copies, prepare, rows_of, rows_space, space, Bind, Graph, CORES};
 pub(crate) use crate::engine::direct_graph::{Error, Result};
 use crate::engine::direct_load::{self, check_stop};
+use crate::engine::direct_prefix;
 use crate::engine::direct_trace::{run_drained, run_marked};
 use g2cf_exec::{
     arena::Span,
@@ -537,16 +537,15 @@ impl DirectVit {
         })
     }
 
-    /// Release the programs, before the session closes.
-    pub(crate) fn release(self, session: &mut DagSession) {
-        if let Err(e) = self.release_checked(session) {
-            eprintln!("[gaudium] Direct vision release: {e}");
-        }
+    /// Every program, to be released.
+    pub(crate) fn all(self) -> impl Iterator<Item = PreparedDag> {
+        let sizes = self.sizes.into_iter().flat_map(|s| [s.start].into_iter().chain(s.layer).chain(s.adapter));
+        self.fetch.into_iter().chain(self.fetch_set).chain(sizes)
     }
 
-    pub(crate) fn release_checked(self, session: &mut DagSession) -> Result<()> {
-        let sizes = self.sizes.into_iter().flat_map(|s| [s.start].into_iter().chain(s.layer).chain(s.adapter));
-        all(self.fetch.into_iter().chain(self.fetch_set).chain(sizes).map(|program| session.release(program)))
+    /// Release the programs, before the session closes.
+    pub(crate) fn release(self, session: &mut DagSession) -> Result<()> {
+        direct_prefix::release(session, self.all())
     }
 
     /// Run the layers on up to [`Tower::slots`] patches of one or more images. Returns every

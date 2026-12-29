@@ -56,10 +56,8 @@ impl StageCopies {
         form.and_then(|f| self.state.get(f)).into_iter().chain(&self.chunks[..n]).flatten().chain(&self.spared)
     }
 
-    pub(super) fn release(self, session: &mut DagSession) {
-        for d in self.state.into_iter().chain(self.chunks).flatten().chain(self.spared) {
-            let _ = session.release(d);
-        }
+    fn all(self) -> impl Iterator<Item = PreparedDag> {
+        self.state.into_iter().chain(self.chunks).flatten().chain(self.spared)
     }
 }
 
@@ -157,10 +155,7 @@ impl LaneStage {
             for (list, within) in lists {
                 match direct_prefix::both_ways(session, |s, is_save| stage_programs(s, list, within, is_save)) {
                     Ok(both) => done.push(both),
-                    Err(e) => {
-                        direct_prefix::release(session, done.into_iter().flatten().flatten())?;
-                        return Err(e);
-                    }
+                    Err(e) => return Err(preparation_failed(e, direct_prefix::release(session, done.into_iter().flatten().flatten()))),
                 }
             }
             Ok((done, p.chunks.len()))
@@ -282,13 +277,13 @@ impl LaneStage {
         self.held.dropped(lane);
     }
 
-    pub(in crate::engine) fn release(self, session: &mut DagSession) {
-        for c in self.save.into_iter().chain(self.load) {
-            c.release(session);
-        }
-        for d in self.kept.into_iter().flatten().flatten() {
-            let _ = session.release(d);
-        }
+    /// Every program, to be released.
+    pub(in crate::engine) fn all(self) -> impl Iterator<Item = PreparedDag> {
+        self.save.into_iter().chain(self.load).flat_map(StageCopies::all).chain(self.kept.into_iter().flatten().flatten())
+    }
+
+    pub(in crate::engine) fn release(self, session: &mut DagSession) -> Result<()> {
+        direct_prefix::release(session, self.all())
     }
 }
 

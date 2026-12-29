@@ -263,7 +263,7 @@ impl CardVision {
         let vit = DirectVit::open_in(session, kernels_dir, tower, work)?;
         let loaded = vit.load(session, |i| layer(&src, &dims, i), None, &adapter.map(|projection| AdapterWeights { projection }));
         if let Err(e) = loaded {
-            return crate::engine::direct_close::both(Err(e), vit.release_checked(session));
+            return Err(crate::engine::direct_refusal::preparation_failed(e, vit.release(session)));
         }
         Ok(Self { dims, front, vit })
     }
@@ -299,7 +299,7 @@ impl CardVision {
     }
 
     pub(super) fn release(self, session: &mut DagSession) -> Result<(), Box<dyn std::error::Error>> {
-        self.vit.release_checked(session)
+        self.vit.release(session)
     }
 }
 

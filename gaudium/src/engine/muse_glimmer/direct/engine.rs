@@ -39,7 +39,7 @@ use crate::engine::shared::lease::Lease;
 use crate::engine::shared::spec::SpecMethod;
 use crate::engine::shared::fork_record::ForkRecord;
 use crate::safetensors::SafetensorsStore;
-use g2cf_exec::runtime::dag::DagSession;
+use g2cf_exec::runtime::dag::{DagSession, PreparedDag};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -881,6 +881,15 @@ impl Early {
 }
 
 impl Vision {
+    /// Every program on the card, to be released.
+    fn all(self) -> impl Iterator<Item = PreparedDag> {
+        let card = match self {
+            Vision::Card(card) => Some(card),
+            Vision::Host(_) => None,
+        };
+        card.into_iter().flat_map(CardVision::all)
+    }
+
     /// The encoder, once the card is open.
     pub(super) fn load(
         session: &mut DagSession,
@@ -1393,8 +1402,7 @@ fn owner_loop(
             }
         }
         (None, true) => {
-            let _ = resident.close();
-            return Err("Muse Glimmer DFlash2 load: no assistant checkpoint directory".into());
+            return Err(load_failed("Muse Glimmer DFlash2 load: no assistant checkpoint directory".into(), resident.close()));
         }
         _ => None,
     };
@@ -1432,8 +1440,7 @@ fn owner_loop(
     // Publish the same totals that the proxy admitted before opening.
     let mem_report = layout_report(&resident.layout, load.prefix, load.park.as_ref(), tap_bytes, vit_split);
     if !mem_report.matches_plan(planned_total) || mem_report.totals() != planned.totals() {
-        resident.close().map_err(|e| e.to_string())?;
-        return Err("resident Muse Glimmer memory plan changed during loading".into());
+        return Err(load_failed("resident Muse Glimmer memory plan changed during loading".into(), resident.close()));
     }
     mem_report.log_plan();
     mem_report.publish_live(&live);
@@ -1445,7 +1452,7 @@ fn owner_loop(
     publish(&kept);
     let ledger = mem_report.totals();
     if init.send((ledger, tapped_load)).is_err() {
-        let _ = resident.close();
+        note_close(resident.close_with(vision.into_iter().flat_map(Vision::all)), &load.teardown);
         return Ok(());
     }
 
@@ -1640,10 +1647,7 @@ fn owner_loop(
     }
 
     live.set_phase("closing", "releasing Muse Glimmer Direct");
-    if let Some(Vision::Card(card)) = vision {
-        card.release(&mut resident.session);
-    }
-    note_close(resident.close(), &load.teardown);
+    note_close(resident.close_with(vision.into_iter().flat_map(Vision::all)), &load.teardown);
     Ok(())
 }
 

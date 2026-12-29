@@ -43,6 +43,7 @@ use crate::engine::inkling2::{
 use crate::engine::direct_lanes::LaneKeep;
 use crate::engine::{direct_close::{all, both, Failed, Left}, direct_owner::Owner};
 use crate::engine::direct_prefix::Kept;
+use crate::engine::direct_refusal::{preparation_failed, ALSO};
 use crate::engine::shared::lease::Lease;
 use crate::engine::shared::spec::WidthPolicy;
 use crate::hostmem::Stage;
@@ -749,9 +750,15 @@ impl PrepareError {
     fn after_rollback(why: String, rolled_back: Result<()>) -> Self {
         match rolled_back {
             Ok(()) => Self::Build(why),
-            Err(e) => Self::Rollback(both(Err::<(), _>(why), Err(e)).unwrap_err().to_string()),
+            Err(e) => Self::Rollback(preparation_failed(why, Err(e)).to_string()),
         }
     }
+}
+
+/// Whether programs were `released` for one that found no room (`why`). A release that failed is told behind
+/// that, as a rollback that failed is: the room was not made, and nothing says that a smaller load would do.
+fn room_made(why: &str, released: Result<bool>) -> Result<bool> {
+    released.map_err(|e| PrepareError::after_rollback(why.into(), Err(e)).into())
 }
 
 impl From<String> for PrepareError {
@@ -760,6 +767,8 @@ impl From<String> for PrepareError {
     }
 }
 
+/// The text of a failed rollback carries the mark of [`preparation_failed`], which every reader of it heeds:
+/// [`no_room`] here, and the end of a load ([`crate::engine::direct_refusal::settled`]).
 impl From<PrepareError> for String {
     fn from(e: PrepareError) -> Self {
         match e {
@@ -837,9 +846,9 @@ fn prepare(
 /// Whether a preparation failed for want of command pages. The session offers a fused graph its
 /// largest free run even when that is too short, and the encoder then calls the length invalid.
 /// A graph that is itself refused for its length reads the same, so the caller keeps the text and
-/// reports it once nothing is left to release.
+/// reports it once nothing is left to release. Not where a program was left behind ([`preparation_failed`]).
 fn no_room(e: &str) -> bool {
-    e.contains("insufficient free shared HBM command pages") || e.contains("invalid packet length or count") || e.contains("Compact MME table pages") || e.contains(NO_WORDS)
+    !e.contains(ALSO) && ["insufficient free shared HBM command pages", "invalid packet length or count", "Compact MME table pages", NO_WORDS].iter().any(|t| e.contains(t))
 }
 
 /// A loaded Direct Inkling 2 model on the card.
@@ -1525,7 +1534,8 @@ impl Engine {
                     Err(PrepareError::Build(e)) if no_room(&e) => {
                         #[cfg(feature = "rapid-family")]
                         crate::engine::rapid_family::rollback(mark);
-                        if !self.make_room(uses, need)? {
+                        let released = self.make_room(uses, need);
+                        if !room_made(&e, released)? {
                             return Err(e);
                         }
                         need *= 2;
@@ -1662,7 +1672,8 @@ impl Engine {
         let mut ran = 0;
         for i in 0..keys.len() {
             while let Some(why) = self.ensure_prompt(keys[i])? {
-                if self.evict(keys, ran, i)? {
+                let released = self.evict(keys, ran, i);
+                if room_made(&why, released)? {
                     continue;
                 }
                 if ran == i {
@@ -2414,7 +2425,34 @@ mod tests {
         let released = all([Err("DAG release failed"), Err("route release failed")]).map_err(s);
         let rolled_back = PrepareError::after_rollback(no_pages.into(), released);
         assert!(matches!(rolled_back, PrepareError::Rollback(_)));
-        assert_eq!(String::from(rolled_back), format!("{no_pages}; then DAG release failed; then route release failed"));
+        assert_eq!(String::from(rolled_back), format!("{no_pages} (also failed, release what was prepared: DAG release failed; then route release failed)"));
+    }
+
+    /// The end of a load gives the card back as one without room, on a session that settles, only where the
+    /// preparation that found none was rolled back whole and what was released for it is gone.
+    #[test]
+    fn cleanup_errors_of_a_rollback_never_end_a_load_as_refused() {
+        use crate::engine::direct_refusal::{is_refused, settled, Session};
+        use g2cf_exec::packets::PacketError;
+        struct Settles;
+        impl Session for Settles {
+            fn settle(&mut self) -> Result<()> { Ok(()) }
+            fn close(self) -> Result<()> { Ok(()) }
+        }
+        let ends = |e: PrepareError| settled(format!("Inkling 2 Direct lanes: {}", String::from(e)), &mut Settles);
+        for no_pages in ["insufficient free shared HBM command pages".to_string(), PacketError::CommandSpace.to_string(), PacketError::Length.to_string(), NO_WORDS.to_string()] {
+            assert!(no_room(&no_pages));
+            assert!(is_refused(&ends(PrepareError::after_rollback(no_pages.clone(), Ok(())))), "{no_pages}");
+            let left = ends(PrepareError::after_rollback(no_pages.clone(), Err("a program is lost".into())));
+            assert!(!is_refused(&left) && !no_room(&left) && left.contains(&no_pages) && left.contains("a program is lost"), "{left}");
+            // the release of older programs for this one
+            for made in [true, false] {
+                assert_eq!(room_made(&no_pages, Ok(made)), Ok(made));
+            }
+            let left = room_made(&no_pages, Err("an old step is lost".into())).unwrap_err();
+            assert!(left.starts_with(&no_pages) && left.contains("an old step is lost") && !no_room(&left), "{left}");
+            assert!(!is_refused(&settled(left, &mut Settles)));
+        }
     }
 
     #[test]

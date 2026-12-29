@@ -2639,10 +2639,9 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     live.set_phase("closing", format!("retiring Direct {source} hooks"));
     let retired = retire_readers(hooks.map_or(Ok(()), nic::Hooks::close), readers.map(LaneTaps::close));
     live.set_phase("closing", format!("releasing Direct {source}"));
-    if let Some(encoder) = encoder.filter(|_| !matches!(work, Ok(Left::Refused))) {
-        encoder.release(&mut s);
-    }
-    let close = reports::end(s, looked);
+    let left = *work.as_ref().unwrap_or(&Left::Whole);
+    let released = left.verified(|| encoder.map_or(Ok(()), |e| e.release(&mut s)));
+    let close = both(released, reports::end(s, looked));
     #[cfg(feature = "rapid-family")]
     if rapid_config.is_some() {
         crate::engine::rapid_family::drained(work.is_err(), retired.is_ok() && close.is_ok());
@@ -2666,6 +2665,25 @@ fn cleanup_errors_from_qwen3_nic_and_reader_close() {
         (Err("NIC close failed".into()), Some(Err("reader close failed".into())), "NIC close failed; then reader close failed"),
     ] {
         assert_eq!(retire_readers(hooks, readers).unwrap_err().to_string(), want);
+    }
+}
+
+/// An encoder whose programs were not released is told beside the session, and neither hides the request.
+#[cfg(test)]
+#[test]
+fn cleanup_errors_from_the_qwen3_encoder_and_session() {
+    for (left, tried) in [(Left::Whole, true), (Left::Refused, false)] {
+        let mut asked = false;
+        let released = left.verified(|| {
+            asked = true;
+            Err::<(), Box<dyn std::error::Error>>("encoder release failed".into())
+        });
+        let teardown = crate::engine::direct_close::Teardown::default();
+        let run = ended("Qwen3", Ok(()), both(released, Err::<(), _>("session close failed")), Err("request failed".into()), &teardown);
+        let told = run.unwrap_err().to_string();
+        assert_eq!((asked, told.contains("encoder release failed")), (tried, tried), "{told}");
+        assert!(told.starts_with("request failed") && told.contains("session close failed"), "{told}");
+        assert_eq!(teardown.lock().unwrap().as_ref(), Some(&told));
     }
 }
 
