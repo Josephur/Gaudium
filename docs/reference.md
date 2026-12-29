@@ -352,7 +352,8 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
   --load-threads <n>    Threads that read and convert the weights of a Direct model
                         while they are uploaded, 1 to 256 (default: the cores this
                         process may use less one, at most 32). Each takes up to 16 MiB of
-                        host memory. Sets GAUDIUM_LOAD_THREADS
+                        host memory. Overrides GAUDIUM_LOAD_THREADS for the command
+                        and its Direct load workers
   --busy-wait <us>      Opt-in (default: 0, off). The stream and event waits of a step
                         first poll the runtime's query call, which reads the counter
                         the driver maps into the process and never sleeps, for up to
@@ -1440,7 +1441,7 @@ Engine environment variables:
                         or full (see --request-reset under Generate options)
   GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:
                         weight bytes that are not in the page cache are read directly)
-  GAUDIUM_LOAD_THREADS  The same as --load-threads
+  GAUDIUM_LOAD_THREADS  Direct load thread count when --load-threads is absent
   GAUDIUM_RATTLE        Only in a build with the feature rattle (tools/rattle/cargo): the
                         language of the parts that exist in two. rattle (default), rust,
                         or both = run each call in both, compare the answers, use Rust's
