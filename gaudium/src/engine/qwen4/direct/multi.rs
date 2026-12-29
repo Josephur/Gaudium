@@ -2,7 +2,6 @@
 //! in the command arena and share only the model and activation bindings.
 use super::{
     abi,
-    device::Lease,
     experts, hc,
     planner::{in_parallel, RowsBindings, RowsPlan, Widths},
     point, replay,
@@ -15,6 +14,7 @@ use crate::engine::direct_dense;
 use crate::engine::direct_experts::{self, group, Buffers, Layer, Part, Pass, SlotShape, Step};
 use crate::engine::direct_gdn;
 use crate::engine::qwen4::{split_layer, KV_CHUNK};
+use crate::engine::shared::lease::Lease;
 use crate::graph::{DataType as SynDataType, NodeIoView, TensorView};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
@@ -187,7 +187,7 @@ fn route(t: u64) -> Option<Program> {
     let p = point::contract("gaudium_moe_route")?;
     macro_rules! row {
         ($n:literal) => {{
-            const ABI: abi::Signature = abi::Signature::new(
+            const ABI: abi::Signature = abi::signature!(
                 &[
                     Input(F32),
                     Input(Bf16),
@@ -982,7 +982,7 @@ impl Bound<'_> {
         let mut active = None;
         let mut w12 = 0;
         let mut w3 = 0;
-        let mut expected_split = None;
+        let mut expected_split: Option<String> = None;
         let mut seen_ids_cat = false;
         let mut steered_count = 0usize;
         if let Some(st) = steer {

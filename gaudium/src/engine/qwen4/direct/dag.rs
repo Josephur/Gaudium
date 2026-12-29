@@ -2,10 +2,10 @@
 //! The four-publication control uses the same allocations and graph encoder.
 use super::{
     combine::Reduction,
-    device::Lease,
     experts::{Layout, Reference, ALL, ONE},
     EXPERTS, POISON,
 };
+use crate::engine::shared::lease::Lease;
 use g2cf_exec::{
     arena::{Span, SRAM_BYTES},
     packets::dag::{Node, Operation},

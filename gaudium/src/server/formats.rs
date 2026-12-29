@@ -855,7 +855,7 @@ pub(super) fn each<T: Sync, R: Send>(items: &[T], make: impl Fn(&T) -> R + Sync)
                 })
             })
             .collect();
-        all.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        all.into_iter().map(|t| crate::joined(t.join())).collect()
     })
 }
 

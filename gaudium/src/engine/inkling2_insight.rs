@@ -65,18 +65,16 @@ pub(super) fn tap_model(d: &IkDims) -> TapModel {
     }
 }
 
-/// What the options ask of a load of `d` with `lanes` lanes (a plan without a device plans the
-/// buffers as if the cores answered).
+/// What the options ask of a load of `d` with `lanes` lanes.
 pub(super) fn want(
     d: &IkDims,
     max_ctx: u64,
     lanes: usize,
-    dev: Option<&HpuDevice>,
+    dev: &HpuDevice,
     probes_file: Option<&std::path::Path>,
     steer_file: Option<&crate::steer::Source>,
 ) -> Result<Option<Want>, String> {
-    let cores = dev.map_or(tapl::Cores::all(), tapl::Cores::of);
-    tapl::want(&tap_model(d), max_ctx, lanes as u64, cores, probes_file, steer_file)
+    tapl::want(&tap_model(d), max_ctx, lanes as u64, tapl::Cores::of(dev), probes_file, steer_file)
 }
 
 /// Places the buffers of `lens` in their rooms (`insight::place`) in a map of `(address, bytes)`:

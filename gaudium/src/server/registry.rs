@@ -336,7 +336,12 @@ fn bind(
         super::ctx_budget::CtxBudget::of(cfg, id).per_slot()?;
     }
     if let Some(sel) = selection {
-        sel.bind_added(cfg, id, &dir)?;
+        let family = sel.bind_added(cfg, id, &dir)?;
+        // TODO(rusty-bends-overhaul): registration validates effective patches against the new
+        // checkpoint before the request can write pending and restart the server.
+        if asked && cfg.mock_engine.is_none() {
+            crate::weight_patch::options().validate_alias(id, &dir, family != ModelFamily::NemoChonk)?;
+        }
     } else if cfg.mock_engine.is_none() {
         crate::engine::direct_target::DirectTarget::from_spec(&text, &spec)
             .map_err(|e| format!("model '{id}': {e}"))?;
@@ -453,15 +458,23 @@ pub(super) fn restore_with(
 ) -> Result<(), String> {
     let Some(base) = root() else { return Ok(()) };
     super::first_load::restore(&base);
-    // Per-alias command options can target entries supplied by this registry. A miss must still
-    // fail before calibration or opening a device. Only the command line's names count: the restore
-    // notes a saved record of a model that is no longer registered under a name of its own.
-    // TODO(rusty-bends-overhaul): every alias the command line names is served, no saved record
-    // alone fails a start, and a start refused here arms no trial for `commit`.
+    // Per-alias command options can target entries supplied by this registry. A name that nothing
+    // registers must still fail before calibration or opening a device. Only the command line's
+    // names count: the restore notes a saved record of a model that is no longer registered under
+    // a name of its own. An accepted model that was skipped takes no other model down with it.
+    // TODO(rusty-bends-overhaul): every alias the command line names is served or was skipped as
+    // an accepted registration, no saved record alone fails a start, and a start refused here arms
+    // no trial for `commit`.
     let named: Vec<String> = cfg.per_model.iter().map(|(id, _)| id.clone()).collect();
     let trial = restore_from_with(cfg, &base, selection.as_deref_mut())?;
+    // (a new registration that does not load has ended the restore: what is missing was accepted)
+    let registered = registered(&base, trial)?;
     for id in &named {
-        require_model_alias(&cfg.models, id)?;
+        if !cfg.models.iter().any(|m| m.id == *id) && registered.contains(id) {
+            eprintln!("[server] WARNING: the options of model '{id}' are not used: its registry entry was skipped");
+        } else {
+            require_model_alias(&cfg.models, id)?;
+        }
     }
     // TODO(rusty-bends-overhaul): only aliases that survived restore can receive a patch,
     // and every selected tensor is checked before arming the trial or calibrating a model.
@@ -475,6 +488,14 @@ pub(super) fn restore_with(
     let _ = BASE.set(base);
     RESTORED.store(true, Ordering::Release);
     Ok(())
+}
+
+/// The names of the models that the registry of this start registers, served or skipped. An entry that only
+/// changes a load or names a DFusion file registers none.
+fn registered(base: &Path, trial: bool) -> Result<Vec<String>, String> {
+    let lines = if trial { fs::read_to_string(base.join("trial")).map_err(|e| e.to_string())? } else { active(base)? };
+    let entries = lines.lines().filter_map(|l| json::parse_json(l).ok());
+    Ok(entries.filter(|v| v.get("path").is_some() && v.get("head").is_none()).map(|v| field(&v, "id").to_string()).collect())
 }
 
 /// Applies the registry to `cfg`; `true` when it is a trial that [`commit`] must confirm.

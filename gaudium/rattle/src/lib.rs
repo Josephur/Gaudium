@@ -5,13 +5,16 @@
 #![allow(unsafe_code)]
 
 pub mod bounds;
+pub mod direct_prefix;
 pub mod files;
 pub mod gguf;
 pub mod grammar;
+pub mod hostmem;
 pub mod media;
 pub mod model_spec;
 pub mod model_text;
 pub mod nemochonk_spec;
+pub mod retention;
 pub mod safety;
 pub mod server_text;
 pub mod tokenizer;

@@ -1,0 +1,179 @@
+//! Shared pre-load host memory admission arithmetic (`gaudium_base::hostmem::admission`).
+//!
+//! `share` partitions `free` host bytes between a resident `table`, saved `prompts`, and the
+//! 16 GiB `ROOM` reserve without overflow. `peak` accumulates `keeps` across stages with
+//! saturation, weighs each stage's `kept + scratch` with saturation, and chooses the first
+//! stage achieving the strictly positive maximum (or no stage when the peak is zero).
+//!
+//! The loop invariant of `peak` lives in `proofs/Invariants/Hostmem.antt`.
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+
+/// Host memory that stays free beside a table and saved prompts (16 GiB).
+pub(crate) const ROOM: u64 = 16 << 30;
+
+/// Result of `share`: whether the table goes to memory and the prompt budget beside it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Share {
+    pub(crate) fits: bool,
+    pub(crate) prompts: u64,
+}
+
+/// Numeric bytes of one load stage (without host string labels).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct StageBytes {
+    pub(crate) keeps: u64,
+    pub(crate) scratch: u64,
+}
+
+/// Peak host memory across a stage list: maximum bytes, winning stage index, and whether any
+/// stage exceeded zero bytes. When `found` is false, `bytes` and `stage` are 0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Peak {
+    pub(crate) bytes: u64,
+    pub(crate) stage: usize,
+    pub(crate) found: bool,
+}
+
+/// State after folding one stage in `peak`.
+pub(crate) struct PeakStep {
+    pub(crate) kept: u64,
+    pub(crate) best: Peak,
+}
+
+/// Saturating `u64` addition with exact and saturated postconditions.
+pub(crate) fn sat_add(a: u64, b: u64) -> u64
+    ensures exact { a + b ≤ 18446744073709551615 → result ≡ a + b }
+    ensures saturated { 18446744073709551615 < a + b → result ≡ 18446744073709551615 }
+    ensures monotone { (a ≤ result) × (b ≤ result) × (result ≤ 18446744073709551615) }
+{
+    match a.checked_add(b) {
+        Some(sum) => sum,
+        None => u64::MAX,
+    }
+}
+
+/// How a load shares `free` bytes between `table`, `prompts`, and `ROOM` (17_179_869_184 bytes).
+/// A zero-sized table never goes to memory; a `named` prompt budget stays whole; an unnamed
+/// budget yields to the table down to 0 before the table is refused.
+pub(crate) fn share(free: u64, table: u64, prompts: u64, named: bool) -> Share
+    ensures no_table { table ≡ 0 → (result.fits ≡ false) × (result.prompts ≡ prompts) }
+    ensures fits_budget { result.fits ≡ true → (0 < table) × (17179869184 + table + result.prompts ≤ free) }
+    ensures prompts_capped { result.prompts ≤ prompts }
+    ensures refused_whole { result.fits ≡ false → result.prompts ≡ prompts }
+    ensures named_whole { named ≡ true → result.prompts ≡ prompts }
+    ensures named_decision {
+        named ≡ true → 0 < table →
+        ((result.fits ≡ true → 17179869184 + table + prompts ≤ free) ×
+         (17179869184 + table + prompts ≤ free → result.fits ≡ true))
+    }
+    ensures unnamed_decision {
+        named ≡ false → 0 < table →
+        ((result.fits ≡ true → 17179869184 + table ≤ free) ×
+         (17179869184 + table ≤ free → result.fits ≡ true))
+    }
+    ensures unnamed_maximal {
+        named ≡ false → result.fits ≡ true →
+        ((result.prompts ≡ prompts) ⊎ (17179869184 + table + result.prompts ≡ free))
+    }
+{
+    if table == 0 {
+        return Share { fits: false, prompts };
+    }
+    let Some(after_room) = free.checked_sub(ROOM) else {
+        return Share { fits: false, prompts };
+    };
+    let Some(after_table) = after_room.checked_sub(table) else {
+        return Share { fits: false, prompts };
+    };
+    if named {
+        if prompts <= after_table {
+            Share { fits: true, prompts }
+        } else {
+            Share { fits: false, prompts }
+        }
+    } else {
+        let given = if prompts < after_table { prompts } else { after_table };
+        Share { fits: true, prompts: given }
+    }
+}
+
+/// One step of `peak`: accumulates `stage.keeps` into `kept` (saturating), adds `stage.scratch`
+/// (saturating), and replaces `best` strictly when the new moment exceeds `best.bytes`
+/// (preserving first-on-tie, including ties at `u64::MAX`).
+pub(crate) fn peak_step(kept: u64, best: Peak, idx: usize, stage: StageBytes) -> PeakStep
+    ensures kept_exact { kept + stage.keeps ≤ 18446744073709551615 → result.kept ≡ kept + stage.keeps }
+    ensures kept_saturated { 18446744073709551615 < kept + stage.keeps → result.kept ≡ 18446744073709551615 }
+    ensures monotone {
+        (kept ≤ result.kept) × (stage.keeps ≤ result.kept) ×
+        (best.bytes ≤ result.best.bytes) × (result.kept ≤ result.best.bytes)
+    }
+    ensures covers_stage {
+        (result.kept + stage.scratch ≤ 18446744073709551615 → result.kept + stage.scratch ≤ result.best.bytes) ×
+        (18446744073709551615 < result.kept + stage.scratch → result.best.bytes ≡ 18446744073709551615)
+    }
+    ensures beats_exact {
+        best.bytes < result.kept + stage.scratch → result.kept + stage.scratch ≤ 18446744073709551615 →
+        (result.best.found ≡ true) × (result.best.stage ≡ idx) × (result.best.bytes ≡ result.kept + stage.scratch)
+    }
+    ensures beats_saturated {
+        best.bytes < 18446744073709551615 → 18446744073709551615 < result.kept + stage.scratch →
+        (result.best.found ≡ true) × (result.best.stage ≡ idx) × (result.best.bytes ≡ 18446744073709551615)
+    }
+    ensures tie_keeps_first {
+        result.kept + stage.scratch ≤ best.bytes →
+        (result.best.bytes ≡ best.bytes) × (result.best.stage ≡ best.stage) × (result.best.found ≡ best.found)
+    }
+    ensures saturated_keeps_first {
+        best.bytes ≡ 18446744073709551615 →
+        (result.best.bytes ≡ 18446744073709551615) × (result.best.stage ≡ best.stage) × (result.best.found ≡ best.found)
+    }
+{
+    let next_kept = sat_add(kept, stage.keeps);
+    let now = sat_add(next_kept, stage.scratch);
+    let next_best = if now > best.bytes {
+        Peak { bytes: now, stage: idx, found: true }
+    } else {
+        best
+    };
+    PeakStep { kept: next_kept, best: next_best }
+}
+
+/// Peak host memory across all `stages` in order, returning the first stage that achieves a
+/// strictly positive peak, or `found = false` with zero bytes when empty or all-zero.
+pub(crate) fn peak(stages: &[StageBytes]) -> Peak
+    ensures empty { length stages.now ≡ 0 → (result.found ≡ false) × (result.bytes ≡ 0) × (result.stage ≡ 0) }
+    ensures unfound_zero { result.found ≡ false → (result.bytes ≡ 0) × (result.stage ≡ 0) }
+    ensures found_valid { result.found ≡ true → (0 < result.bytes) × (result.stage < length stages.now) }
+    ensures zero_stages {
+        result.found ≡ false → (at : ℕ) → (s : _) → at < length stages.now →
+        get_elem? stages.now at ≡ Some s → (s.keeps ≡ 0) × (s.scratch ≡ 0)
+    }
+    ensures covers_each {
+        (at : ℕ) → (s : _) → at < length stages.now →
+        get_elem? stages.now at ≡ Some s →
+        (s.keeps ≤ result.bytes) × (s.scratch ≤ result.bytes) ×
+        (s.keeps + s.scratch ≤ 18446744073709551615 → s.keeps + s.scratch ≤ result.bytes) ×
+        (18446744073709551615 < s.keeps + s.scratch → result.bytes ≡ 18446744073709551615)
+    }
+    ensures before_winner {
+        result.found ≡ true → (at : ℕ) → (s : _) →
+        at < result.stage → get_elem? stages.now at ≡ Some s →
+        s.keeps + s.scratch < result.bytes
+    }
+{
+    let mut kept = 0u64;
+    let mut best = Peak { bytes: 0, stage: 0, found: false };
+    let mut i = 0;
+    while i < stages.len() {
+        let step = peak_step(kept, best, i, stages[i]);
+        kept = step.kept;
+        best = step.best;
+        i += 1;
+    }
+    best
+}

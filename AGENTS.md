@@ -118,7 +118,9 @@ Host tests require OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3` and the `openssl` 
 tools/hygiene.sh
 ```
 
-The compiler must print no warning. CI checks every target with `RUSTFLAGS=-Dwarnings`, by default and with the features `q4-direct-single`, `q4-direct-t64-trim`, `rapid-family` and `rapid-stage`. CI does not cover OpenRattle. When changing code in the mixed build, run `tools/rattle/cargo check --locked --all-targets --features rattle-trial` and the affected tests with the same wrapper and feature. For changes to proved code or contracts under `gaudium/rattle/rt/`, also set `RATTLE_PROOFS` to a writable Bazel output directory and run `tools/rattle/prove`. Delete code that nothing uses, and mark a helper only tests use `#[cfg(test)]`.
+The compiler must print no warning. CI checks every target with `RUSTFLAGS=-Dwarnings`, by default and with the features `q4-direct-single`, `q4-direct-t64-trim`, `rapid-family` and `rapid-stage`. When changing code in the mixed build, run `tools/rattle/cargo check --locked --all-targets --features rattle-trial` and the affected tests with the same wrapper and feature. For changes to proved code or contracts under `gaudium/rattle/rt/`, also set `RATTLE_PROOFS` to a writable Bazel output directory and run `tools/rattle/prove`. Delete code that nothing uses, and mark a helper only tests use `#[cfg(test)]`.
+
+Hosted CI runs `tools/check-native --source-only` with the quick checks. When you change code that the native build uses, run the [native host check](docs/rattle.md#native-host-check) with the pinned compiler and SDK before opening a PR. The private CI launcher uses the same command.
 
 Rapid's NemoChonk runner is engine code behind the feature `rapid-stage`. Keep each of its entry points in the engine under that feature and beside the served code, never in place of it, so that a build without the feature stays the same. CI runs Rapid's tests. Run `python3 -B -m unittest tools/tests/test_rapid.py` when you change the tool.
 
@@ -178,10 +180,18 @@ Document CLI flags and `GAUDIUM_*` / `GAUDI_*` variables in help and `docs/refer
 
 Respect licenses. Vendor permissive dependencies under `third_party/` with their license and a `THIRD_PARTY_NOTICES.md` entry. Never incorporate copyleft or AGPL code.
 
+### Build and scratch cleanup
+
+Check free space on the filesystems you will use for local and remote builds and scratch. Reuse managed warm caches and keep large build outputs and scratch off the root filesystem. Follow the site instructions in `AGENTS.local.md`.
+
+Check space again and clean up after each task, including after integration and when aborting or handing off. Remove only stale build outputs and large scratch that you can confirm belong to your task and are idle. Use the scheduler's cleanup for managed targets. Leave other contributors' work and all active or shared files and caches alone.
+
+Before removing a worktree, inspect ignored files and archive all evidence that must be retained in an approved location outside the worktree, even after checks and review are complete. Defer removal if an ignored path’s ownership or retention is unclear. At handoff, say what you kept, who will release it and when.
+
 ## 8. Restore serving
 
 After card tests leave the live server running in the configuration specified by `AGENTS.local.md`. Confirm a live request succeeds and report any intentional configuration change.
 
 ## 9. PR handoff
 
-For performance changes, reviewers must check the §1a profile against the actual target and return unmatched claims for measurement. Include §4 results, applicable §3c coverage, reasons for specializations, §5 measurements and gaps, new or changed verification invariants and any required G2CFirm image or ABI version. For OpenRattle changes, report the compiler revision, proof scope and any unproved links. For assembly, include selection and equivalence evidence. After maintainer approval, squash merge with an explicit subject and body without machine-generated trailers. Then open issues for what is left, remove the worktree and delete the branch.
+For performance changes, reviewers must check the §1a profile against the actual target and return unmatched claims for measurement. Include §4 results, applicable §3c coverage, reasons for specializations, §5 measurements and gaps, new or changed verification invariants and any required G2CFirm image or ABI version. For OpenRattle changes, report the compiler revision, proof scope and any unproved links. For assembly, include selection and equivalence evidence. After maintainer approval, squash merge with an explicit subject and body without machine-generated trailers. Then open issues for what is left. When the §7 cleanup rules permit it, remove the worktree and delete the branch.

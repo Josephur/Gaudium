@@ -862,7 +862,6 @@ impl LayerSkipRt {
         widths: &[u64],
         lmax: u64,
         max_chunks: u64,
-        compile_all: bool,
         sampled_steps: bool,
         elf_hashes: &[(String, String)],
         samp_elf_hashes: &[(String, String)],
@@ -887,7 +886,7 @@ impl LayerSkipRt {
         for &sampled in families {
             let hashes = if sampled { samp_elf_hashes } else { elf_hashes };
             for nch in crate::core::chunks::recipe_chunk_counts(max_chunks) {
-                if !crate::verified::step_chunk_eager(nch, max_chunks, compile_all, true) {
+                if !crate::verified::step_chunk_eager(nch, max_chunks, false, true) {
                     continue;
                 }
                 let r0 = build_d0_graph(spec, &cfg, lmax, nch, blk, blk, hashes, sampled)
@@ -895,18 +894,14 @@ impl LayerSkipRt {
                     .map_err(|e| format!("compile ls d0 C={nch}: {e}"))?;
                 if r0.from_cache { hits += 1; } else { built += 1; }
                 max_ws = max_ws.max(r0.ws_size);
-                if crate::verified::step_chunk_eager(nch, max_chunks, false, true) {
-                    pending_d0.insert((sampled, nch), r0);
-                }
+                pending_d0.insert((sampled, nch), r0);
                 if kmax > 1 {
                     let rs = build_ds_graph(spec, &cfg, lmax, nch, hashes, sampled)
                         .compile(Arc::clone(api), cache, driver_version)
                         .map_err(|e| format!("compile ls ds C={nch}: {e}"))?;
                     if rs.from_cache { hits += 1; } else { built += 1; }
                     max_ws = max_ws.max(rs.ws_size);
-                    if crate::verified::step_chunk_eager(nch, max_chunks, false, true) {
-                        pending_ds.insert((sampled, nch), rs);
-                    }
+                    pending_ds.insert((sampled, nch), rs);
                 }
             }
         }

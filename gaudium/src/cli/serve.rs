@@ -937,7 +937,8 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     if dfusion.is_some() && mock_engine {
         return Err("DFusion needs a live generation engine".into());
     }
-    turn.front().check_mode("--serve");
+    let live = !mock_engine || direct.configured();
+    turn.front().check_mode("--serve", live);
     if models.is_empty() {
         if let Ok(m) = env::var("GAUDIUM_MODEL") {
             if !m.is_empty() {
@@ -1067,12 +1068,14 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let prompt_commit = gaudium::engine::qwen4::direct::prefill_commit_asked()?;
     let registry_may_add_text =
         managed_registry && (models.is_empty() || image_only) && mock_engine.is_none();
-    if mock_engine.is_none() || direct.configured() {
+    if live {
+        let named = direct.ids.iter().any(|ids| !ids.is_empty());
         direct.serve(&models, standalone_q3, diagnostic_q4)?;
         // Apply the standalone front-option guard only to routes that actually open a standalone
         // Direct server (`ids` empty). Routed aliases run `run_routed_server`, where server-wide
-        // weight patches and other routed options are validated per alias, while a single routed
-        // alias with NIC taps still requires its parsed profile before setup.
+        // weight patches are validated per alias, while a single routed alias with NIC taps still
+        // requires its parsed profile before setup. A single alias that no option names takes no
+        // other global option than its explicit family selector does.
         // TODO(rusty-bends-overhaul): every standalone Direct server route checks standalone front
         // controls before global setup, and routed aliases skip the standalone-only exclusion.
         for ((target, file), ids) in gaudium::engine::direct_target::FAMILIES
@@ -1083,14 +1086,21 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             if file.is_some() {
                 if ids.is_empty() {
                     super::direct::check_controls(target.engine, turn.front(), q4_profile, stock_profile);
-                } else if models.len() == 1 {
+                } else if models.len() == 1 && named {
                     super::direct::check_tap_profile(target.engine, turn.front(), q4_profile, stock_profile);
+                } else if models.len() == 1 {
+                    super::direct::check_routed_controls(target.engine, turn.front(), 1, q4_profile, stock_profile);
                 }
             }
         }
     }
-    let common_h6 = direct.default_h6();
-    let shared_stock_nic = stock_nic.clone();
+    // (a text model that only the registry names takes these)
+    let defaults = gaudium::server::DirectDefaults {
+        h6: direct.default_h6(),
+        stock_nic: stock_nic.clone(),
+        cards: server_cards.clone(),
+        nemochonk_transport: Some(server_nc_transport),
+    };
     let [q3_h6, direct_h6, mg_h6, g4_h6, ik2_h6, nc_h6] = direct.h6;
     let [.., nc_models] = &direct.ids;
     // A routed server checks each selected Qwen4 alias itself.
@@ -1126,7 +1136,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let defer_stock_nic = !stock_selected
         && managed_registry
         && mock_engine.is_none()
-        && (registry_may_add_text || common_h6.is_some());
+        && (registry_may_add_text || defaults.h6.is_some());
     let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = if defer_stock_nic {
         if stock_nic.is_some() && q3_nic.is_some() {
             return Err("give the Direct NIC profile once: --direct-nic or --q3-direct-nic".into());
@@ -1185,7 +1195,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     }
     // TODO(rusty-bends-overhaul): both `serve` and `--serve` run `turn.begin()` only after
     // option, H6, route, observatory and NIC profile validation succeed.
-    turn.begin()?;
+    turn.begin_as(live)?;
     if let Some(limit) = stop_limit {
         gaudium::engine::direct_left::set_stop_limit(limit);
     }
@@ -1331,12 +1341,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             h6: file.clone(),
             profile: profiles[i].clone(),
         }));
-        let defaults = gaudium::server::DirectDefaults {
-            h6: common_h6,
-            stock_nic: shared_stock_nic,
-            cards: server_cards,
-            nemochonk_transport: Some(server_nc_transport),
-        };
         return gaudium::server::run_routed_server_with_defaults(
             cfg,
             owners,
@@ -1346,12 +1350,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         );
     }
     if registry_may_add_text {
-        let defaults = gaudium::server::DirectDefaults {
-            h6: common_h6,
-            stock_nic: shared_stock_nic,
-            cards: server_cards,
-            nemochonk_transport: Some(server_nc_transport),
-        };
         return gaudium::server::run_managed_server_with_defaults(
             cfg,
             defaults,
