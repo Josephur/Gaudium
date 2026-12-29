@@ -239,6 +239,9 @@ fn a_load_of_the_start_gives_way_to_what_is_asked_after_it() {
     run(state, last(state), &|| state.slot.lock().unwrap().loads.withdraw_start());
     assert_eq!(begun(state), "null");
     assert_eq!(std::mem::discriminant(&state.slot.lock().unwrap().lifecycle), std::mem::discriminant(&before));
+    // `/models/load` of another model notes no ask of its own: nothing stays shown as loading
+    run(state, last(state), &|| state.slot.lock().unwrap().loads.picked(0));
+    assert_eq!(begun(state), "null");
     // with nobody else there it loads
     run(state, last(state), &|| ());
     assert_eq!(state.slot.lock().unwrap().lifecycle, Lifecycle::Ready(1), "{}", begun(state));
@@ -256,6 +259,23 @@ fn a_load_of_the_start_gives_way_to_what_is_asked_after_it() {
     let After::Load(idx, number) = state.after_failure(1) else { panic!() };
     assert!(state.load_at_start(idx, number, Some(1)));
     assert_eq!(state.slot.lock().unwrap().lifecycle, Lifecycle::Ready(0));
+
+    // an image model that came meanwhile stays, whether the first model is asked for already or not
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let mut e = harness();
+        let mut none = e.h.state.cfg.clone();
+        (none.models, none.per_model) = (Vec::new(), Vec::new());
+        std::sync::Arc::get_mut(&mut e.h.state).unwrap().images = Some(crate::server::images::Service::scripted(none, Default::default()));
+        let state = &e.h.state;
+        broken(state);
+        let After::Load(idx, number) = state.after_failure(1) else { panic!() };
+        let images = state.images.as_ref().unwrap();
+        images.set_resident("image");
+        assert!(!state.load_at_start(idx, number, Some(1)) && images.resident());
+        assert!(!state.slot.lock().unwrap().loads.is_asked());
+        assert_eq!(state.after_failure(1), After::Nothing);
+    }
 }
 
 #[test]

@@ -165,6 +165,10 @@ impl AppState {
         {
             return After::Wait;
         }
+        // (asked after the card operations: an image load is done before it leaves them)
+        if self.image_resident() {
+            return After::Nothing;
+        }
         After::Load(start, s.loads.ask_at_start(start, By::Start, None))
     }
 
@@ -172,11 +176,17 @@ impl AppState {
     /// the first model after `failed` also to any other load.
     // TODO(rusty-bends-overhaul): a load of the start never drops an engine that somebody asked for after it.
     pub(super) fn load_at_start(&self, idx: usize, number: u64, failed: Option<usize>) -> bool {
-        let wanted = |s: &EngineSlot| {
+        // `again`: a request that tries the failed model once more counts as nothing yet
+        let still = |s: &EngineSlot, again: bool| {
             s.loads.stands(number)
-                && failed.is_none_or(|f| s.resident_idx == Some(f) && matches!(s.lifecycle, Lifecycle::Failed(_)))
+                && failed.is_none_or(|f| {
+                    let ended = matches!(s.lifecycle, Lifecycle::Failed(_));
+                    let tried = matches!(s.lifecycle, Lifecycle::Loading(cur) if cur == f);
+                    s.resident_idx == Some(f) && (ended || again && tried) && !self.image_resident()
+                })
         };
-        let gone = || !wanted(&self.slot.lock().unwrap());
+        let wanted = |s: &EngineSlot| still(s, false);
+        let gone = || !still(&self.slot.lock().unwrap(), true);
         let loaded = self.ensure_loaded_while(idx, failed.is_none(), &gone, &|| false, &wanted);
         let mut s = self.slot.lock().unwrap();
         if s.loads.stands(number) {

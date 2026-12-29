@@ -63,8 +63,10 @@ pub(super) struct Loads {
     asked: Option<Load>,
     /// The load that runs, or the last one.
     last: Option<Load>,
-    /// Counts what was asked of the card by hand: engine actions, `/models/load`, the start, unloads and parks. A
-    /// load of the start gives way to everything after its own number.
+    /// The model the start asked for last.
+    start: Option<usize>,
+    /// Counts the asks of the start and everything asked of the card by hand after them that is not a load of the
+    /// same model: engine actions, `/models/load`, unloads and parks. A load of the start gives way to all of that.
     asks: u64,
 }
 
@@ -72,24 +74,34 @@ pub(super) struct Loads {
 // slot is loading.
 impl Loads {
     pub(super) fn ask(&mut self, model: usize, by: By, client: Option<&str>) {
+        self.picked(model);
         let client = client.unwrap_or_default().to_string();
         self.asked = Some(Load { model, by, client, since: Instant::now(), active: true, error: String::new(), start: false });
-        self.asks += 1;
+    }
+
+    /// Somebody asks for `model` by hand.
+    // TODO(rusty-bends-overhaul): an ask of the start is noted only while its load stands.
+    pub(super) fn picked(&mut self, model: usize) {
+        if self.start != Some(model) {
+            self.withdraw_start();
+        }
     }
 
     /// The start asks for `model`. The number is for [`Loads::stands`].
     pub(super) fn ask_at_start(&mut self, model: usize, by: By, client: Option<&str>) -> u64 {
+        self.withdraw_start();
         self.ask(model, by, client);
         self.asked = self.asked.take().map(|a| Load { start: true, ..a });
+        self.start = Some(model);
         self.asks
     }
 
-    /// Whether nobody asked for anything else since ask `number`.
+    /// Whether nobody asked for anything else since ask `number` of the start.
     pub(super) fn stands(&self, number: u64) -> bool {
         self.asks == number
     }
 
-    /// The card is to be released: the start does not load any more.
+    /// The card is for something else, or to be released: the start does not load any more.
     pub(super) fn withdraw_start(&mut self) {
         self.asks += 1;
         self.asked.take_if(|a| a.start);
@@ -103,8 +115,6 @@ impl Loads {
     /// The load of `model` starts. `admin`: an engine action or `/models/load`, not a request.
     pub(super) fn begin(&mut self, model: usize, admin: bool) -> By {
         let asked = self.asked.take_if(|a| a.model == model);
-        // (`/models/load` notes no ask)
-        self.asks += u64::from(admin && asked.is_none());
         let load = asked.unwrap_or_else(|| Load {
             model,
             by: if admin { By::Program } else { By::Request },
@@ -177,6 +187,17 @@ fn a_load_is_credited_to_who_asked_for_it() {
     l.ask(1, By::Program, None);
     l.answered(1, &Err("a request is active".into()));
     assert!(show(&l).contains(r#""model":"m1","by":"program""#) && show(&l).contains("a request is active"));
+    // the start gives way to another model and to a park, not to the button for its own model
+    let number = l.ask_at_start(1, By::Start, None);
+    l.picked(1);
+    assert!(l.stands(number) && l.is_asked());
+    l.picked(2);
+    assert!(!l.stands(number) && !l.is_asked());
+    let number = l.ask_at_start(1, By::Start, None);
+    l.ask(1, By::Screen, Some("tab-1"));
+    assert!(l.stands(number));
+    l.withdraw_start();
+    assert!(!l.stands(number) && l.is_asked(), "the ask of the page stays");
     for bad in ["", "a b", "a\"b", &"x".repeat(65)] {
         assert_eq!(client_tag(Some(bad)), None, "{bad}");
     }

@@ -703,6 +703,7 @@ pub(super) fn handle(
             }
             // (what the next start does with a file kept from other formats is checked and said now)
             fusion::leave_out_misfit(&mut next)?;
+            context::check_draft_k(&next)?;
             notice = context::check(&next, id)?;
             if let Some(why) = fusion::off(&next, id) {
                 notice = Some(notice.take().into_iter().chain([format!("DFusion stays off. {why}.")]).collect::<Vec<_>>().join(" "));

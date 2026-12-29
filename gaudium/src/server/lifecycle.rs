@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// A load of the start ends with this when the card is for something else by then.
+const GAVE_WAY: &str = "the card went to something else meanwhile";
+
 impl AppState {
     /// Ensures `target_idx` is loaded and resident on Gaudi 2, cleanly parking any previous model.
     pub(super) fn ensure_loaded(&self, target_idx: usize, force_unpark: bool) -> Result<(), String> {
@@ -21,7 +24,7 @@ impl AppState {
     }
 
     /// `wanted`: asked under the slot lock once the card is this load's, before anything on it is touched. It must
-    /// not lock.
+    /// not lock the slot.
     pub(super) fn ensure_loaded_while(
         &self,
         target_idx: usize,
@@ -188,6 +191,10 @@ impl AppState {
                         && s.engine.is_some()
                 };
                 if force_unpark {
+                    // (a load that is not wanted any more does not undo the park it gives way to)
+                    if !ready && !wanted(&self.slot.lock().unwrap()) {
+                        return Err(GAVE_WAY.into());
+                    }
                     cq.set_parked(false);
                 }
                 if !ready {
@@ -207,6 +214,9 @@ impl AppState {
         };
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(images) = &self.images {
+            if images.resident() && !wanted(&self.slot.lock().unwrap()) {
+                return Err(GAVE_WAY.into());
+            }
             if images.unload().map_err(|e| self.record_teardown_failure(&e))? && self.card.is_none() {
                 card_queue::wait_device_free(&CardControl::from_env(), Duration::from_secs(15))
                     .map_err(|e| self.record_teardown_failure(&e))?;
@@ -231,7 +241,7 @@ impl AppState {
                 return Ok(());
             }
             if !wanted(&s) {
-                return Err("the card went to something else meanwhile".into());
+                return Err(GAVE_WAY.into());
             }
             if s.active_requests > 0 {
                 s.switching_for = None;
@@ -676,12 +686,18 @@ impl AppState {
         loaded
     }
 
+    /// Whether an image model is on the card.
+    pub(super) fn image_resident(&self) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        return self.images.as_ref().is_some_and(|i| i.resident());
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        false
+    }
+
     /// Gives the card back to its queue if the server holds it with no engine on it.
     pub(super) fn give_back_unused_turn(&self) {
         let _op = self.card_op.lock().unwrap();
-        let empty = self.slot.lock().unwrap().engine.is_none();
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let empty = empty && !self.images.as_ref().is_some_and(|i| i.resident());
+        let empty = self.slot.lock().unwrap().engine.is_none() && !self.image_resident();
         if let Some(cq) = self.card.as_ref().filter(|cq| empty && cq.state() == CsState::CsHeld) {
             cq.released_engine("the model switch did not load");
         }
