@@ -108,18 +108,20 @@ class CargoArchive(Packaging):
 
 @unittest.skipIf(sys.version_info < (3, 11), "a native build needs Python 3.11")
 class NativeArchive(Packaging):
-    """The pinned checkout is replaced by a small repository, whose commit takes the place of the pinned one."""
+    """The pinned checkout is replaced by a small repository, whose commit takes the place of the pinned one.
+    As in OpenRattle's repository, the toolchain is a subfolder."""
 
     def setUp(self):
         super().setUp()
         self.engine = self.binary(f" ({HEAD[:12]}, OpenRattle, unproved link)")
         self.home = self.root / "fork/rattle"
         for name in ("LICENSE", "NOTICE", "library/third_party/one/LICENSE-MIT", "third_party/two/COPYING",
-                     "library/core/src/copying.rt", "docs/LICENSE", "library/core/src/lib.rt"):
+                     "library/core/src/copying.rt", "library/core/proofs/Copying.antt", "docs/LICENSE", "library/core/src/lib.rt"):
             (self.home / name).parent.mkdir(parents=True, exist_ok=True)
             (self.home / name).write_text(f"{name} of the pin\n")
-        self.git("init", "-q")
-        self.git("add", ".")
+        (self.home.parent / "LICENSE").write_text("of the whole repository")
+        self.git("init", "-q", self.home.parent)
+        self.git("add", self.home.parent)
         self.git("commit", "-q", "-m", "pin")
         self.commit = self.git("rev-parse", "HEAD").strip()
 

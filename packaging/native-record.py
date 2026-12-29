@@ -30,7 +30,7 @@ import native_sdk  # noqa: E402
 
 LINK = "openrattle-native-unproved"
 LICENCE = re.compile(r"(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE|CREDITS)([-_.][A-Za-z0-9_.-]*)?", re.I)
-SOURCE = re.compile(r"\.(rt|rs|py|bazel)$")
+SOURCE = re.compile(r"\.(rt|rs|py|bazel|antt)$")  # such as the proofs named Copying.antt
 
 
 def load_driver():
@@ -81,7 +81,9 @@ def pack_licences(home, commit, target):
               if LICENCE.fullmatch(name.rsplit("/", 1)[-1]) and not SOURCE.search(name)]
     if not {"LICENSE", "NOTICE"} <= set(wanted):
         raise identity.IdentityError("the pinned OpenRattle commit has no LICENSE and NOTICE")
-    with tarfile.open(fileobj=io.BytesIO(git(home, "archive", "--format=tar", tree, *wanted))) as archive:
+    # In a subfolder `git archive` looks for the names below that folder, although `tree` starts there.
+    top = git(home, "rev-parse", "--show-toplevel").decode().removesuffix("\n")
+    with tarfile.open(fileobj=io.BytesIO(git(top, "archive", "--format=tar", tree, *wanted))) as archive:
         for name in wanted:
             path = target / name
             path.parent.mkdir(parents=True, exist_ok=True)
