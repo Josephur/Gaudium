@@ -47,7 +47,7 @@ pub(super) fn run_forward(
         }
     }
     let replies: Vec<Result<(f64, Vec<i32>, Vec<f32>, Vec<u16>, BTreeMap<usize, Vec<u16>>), String>> =
-        std::thread::scope(|sc| {
+        crate::threads::scope(|sc| {
             let mut joins = Vec::with_capacity(socks.len());
             for (rank, sock) in socks.iter_mut().enumerate() {
                 joins.push(sc.spawn(move || {
@@ -84,9 +84,9 @@ pub(super) fn run_forward(
             }
             joins
                 .into_iter()
-                .map(|j| j.join().unwrap_or_else(|_| Err("forward wait panicked".into())))
+                .map(|j| crate::threads::wait(j).unwrap_or_else(|_| Err("forward wait panicked".into())))
                 .collect()
-        });
+        })?;
 
     let mut compute_us = Vec::with_capacity(replies.len());
     let mut out_toks = Vec::new();

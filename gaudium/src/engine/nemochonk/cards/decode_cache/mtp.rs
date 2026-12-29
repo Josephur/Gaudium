@@ -4,6 +4,7 @@ use super::mtp_batch::{MtpBatchCtrlLayout, MtpBatchKey};
 use super::mtp_prime::MtpPrimeCtrlLayout;
 use super::stage_plan::JoinedNodeGroup;
 use crate::engine::direct_row_list;
+use crate::engine::direct_prefix::release;
 use crate::engine::direct_abi::{pin, Pinned};
 use crate::engine::draft_shortlist::{groups, DRAFT_SAMP_CTRL_BYTES};
 use crate::engine::nemochonk::cards::direct_stage::ScratchBump;
@@ -474,10 +475,8 @@ pub(crate) struct CachedMtpProgram {
 }
 
 impl CachedMtpProgram {
-    pub(crate) fn release(self, session: &mut DagSession) {
-        for dag in self.dags {
-            let _ = session.release(dag);
-        }
+    pub(crate) fn release(self, session: &mut DagSession) -> Result<(), Box<dyn std::error::Error>> {
+        release(session, self.dags)
     }
 }
 

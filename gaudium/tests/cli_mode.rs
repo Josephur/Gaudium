@@ -936,6 +936,10 @@ fn unsupported_request_combinations_are_refused_before_global_setup() {
                 "--g4-direct-check runs one prompt",
             ),
             (
+                &["--g4-direct", "absent", "--g4-direct-check", "--direct-nic", "/tmp"],
+                "staged NIC profile",
+            ),
+            (
                 &["--after-ids-file", "a", "--after-prompt-file", "b"],
                 "give --after-ids-file or --after-prompt-file, not both",
             ),
@@ -1421,47 +1425,16 @@ fn automatic_serving_admits_routed_weight_patches_and_keeps_standalone_guards() 
         }
     }
 
-    // 2. Routed `weight_patch::validate_server` actually validates automatic single-model aliases.
+    // 2. A missing H6 file ends the start before a patch is read. Past it, automatic single-model
+    //    aliases reach `weight_patch::validate_server` (the mock engine takes any file for H6).
+    //    `routed_weight_patches_are_checked_against_the_served_checkpoints` has what that refuses.
     for mode in ["serve", "--serve"] {
         assert_refused(
-            &[
-                "--weight-patch",
-                bad_tensor.to_str().unwrap(),
-                mode,
-                "--model",
-                &named_q3,
-                "--kernels",
-                "absent",
-                "--h6",
-                "absent",
-            ],
-            "the checkpoint has no tensor 'no_such.weight'",
+            &["--weight-patch", bad_tensor.to_str().unwrap(), mode, "--model", &named_q3, "--kernels", "absent", "--h6", "absent"],
+            "--q3-direct-model needs an H6 file",
         );
         assert_refused(
-            &[
-                "--allow-runtime-patch",
-                &format!("other={edit_s}"),
-                mode,
-                "--model",
-                &named_q3,
-                "--kernels",
-                "absent",
-                "--h6",
-                "absent",
-            ],
-            "weight patches: unknown model 'other'",
-        );
-        assert_refused(
-            &[
-                "--weight-patch",
-                edit_s,
-                mode,
-                "--model",
-                &named_q3,
-                "--mock-engine",
-                "--h6",
-                "absent",
-            ],
+            &["--weight-patch", edit_s, mode, "--model", &named_q3, "--mock-engine", "--h6", "Cargo.toml"],
             "weight patches require a real weight load",
         );
     }
@@ -1570,6 +1543,37 @@ fn automatic_serving_admits_routed_weight_patches_and_keeps_standalone_guards() 
         "Direct needs an H6 file",
     );
     assert!(!placement.exists(), "invalid serve option applied global setup");
+}
+
+/// Asked directly: a server reads its patches behind the H6 file, whose real bytes no test has.
+#[test]
+fn routed_weight_patches_are_checked_against_the_served_checkpoints() {
+    let q3 = Checkpoint::qwen3_bf16("patch-check-q3");
+    let g4 = Checkpoint::gemma4("patch-check-g4");
+    let patch = |name: &str, tensor: &str| {
+        let file = q3.0.join(name);
+        std::fs::write(&file, format!(
+            r#"{{"format":"gaudium-patch-1","name":"{name}","weights":[{{"tensor":"{tensor}","op":"scale","value":1.02}}]}}"#
+        )).unwrap();
+        file.to_str().unwrap().to_owned()
+    };
+    let (good, bad) = (patch("good", "norm.weight"), patch("bad", "no_such.weight"));
+    let mut options = gaudium::weight_patch::Options::default();
+    let mut args = ["gaudium", "--weight-patch", &bad, "--allow-runtime-patch", &format!("other={good}"), "--weight-patch", &format!("fine={good}")]
+        .map(String::from)
+        .to_vec();
+    while options.take_one(&mut args).unwrap() {}
+    options.install(Some("--serve")).unwrap();
+    let check = |served: &[(&str, &Checkpoint)]| {
+        let models: Vec<_> = served.iter().map(|(id, c)| gaudium::server::ModelSpecEntry { id: id.to_string(), dir: c.0.clone() }).collect();
+        let ids: Vec<_> = served.iter().map(|(id, _)| id.to_string()).collect();
+        gaudium::weight_patch::options().validate_server(&models, &ids, false, false)
+    };
+    assert!(check(&[("fine", &q3)]).unwrap_err().contains("weight patches: unknown model 'other'"));
+    for model in [&q3, &g4] {
+        let why = check(&[("fine", &q3), ("other", model)]).unwrap_err();
+        assert!(why.contains("other: ") && why.contains("the checkpoint has no tensor 'no_such.weight'"), "{why}");
+    }
 }
 
 #[test]
@@ -1833,35 +1837,15 @@ fn legacy_routed_selectors_and_legacy_serve_preflight_match_actual_routes() {
             }
         }
     }
-    // Routed validation runs on `serve --g4-direct` and `--serve --g4-direct`.
+    // Routed validation runs on `serve --g4-direct` and `--serve --g4-direct`, behind the H6 file.
     for mode in ["serve", "--serve"] {
         assert_refused(
-            &[
-                "--weight-patch",
-                bad_s,
-                mode,
-                "--g4-direct",
-                "absent",
-                "--model",
-                &named_g4,
-                "--kernels",
-                "absent",
-            ],
-            "the checkpoint has no tensor 'no_such.weight'",
+            &["--weight-patch", bad_s, mode, "--g4-direct", "absent", "--model", &named_g4, "--kernels", "absent"],
+            "--g4-direct-model needs an H6 file",
         );
         assert_refused(
-            &[
-                "--allow-runtime-patch",
-                &format!("other={edit_s}"),
-                mode,
-                "--g4-direct",
-                "absent",
-                "--model",
-                &named_g4,
-                "--kernels",
-                "absent",
-            ],
-            "weight patches: unknown model 'other'",
+            &["--weight-patch", edit_s, mode, "--g4-direct", "Cargo.toml", "--model", &named_g4, "--mock-engine"],
+            "weight patches require a real weight load",
         );
     }
 
@@ -2261,7 +2245,6 @@ fn registry_direct_weight_patches_check_names_and_tensors_before_calibration() {
     model.write("bad.json", br#"{"format":"gaudium-patch-1","name":"bad","weights":[{"tensor":"missing.weight","op":"zero"}]}"#);
     let active = std::fs::read_to_string(model.0.join("registry/active")).unwrap();
     let trial = active.replace("reg-q3", "trial-q3");
-    let cli = format!("cli={}", model.path());
     for (mode, flag) in [("serve", "--weight-patch"), ("--serve", "--allow-runtime-patch")] {
         let run = |value: &str| refused_registry_start(&model, &[
             flag, value, mode, "--precision", "reg-q3=bf16",
@@ -2273,14 +2256,15 @@ fn registry_direct_weight_patches_check_names_and_tensors_before_calibration() {
         }
         let err = run("typo=valid.json");
         assert!(err.contains("weight patches: unknown model 'typo'"), "{err}");
-        // The CLI alias has a valid override. Only the new saved alias gets the bad default.
-        model.write("registry/pending", trial.as_bytes());
+        // The accepted alias has a valid override. Only the new saved alias gets the bad default.
+        let both = format!("{active}\n{trial}\n");
+        model.write("registry/pending", both.as_bytes());
         let err = refused_registry_start(&model, &[
-            flag, "bad.json", flag, "cli=valid.json", mode, "--model", &cli, "--profile-steps", "0-1",
+            flag, "bad.json", flag, "reg-q3=valid.json", mode,
         ]);
         assert!(err.contains("trial-q3: weight patch 'bad': the checkpoint has no tensor 'missing.weight'"), "{err}");
         assert!(!model.0.join("registry/pending").exists());
-        assert_eq!(std::fs::read_to_string(model.0.join("registry/trial")).unwrap(), trial);
+        assert_eq!(std::fs::read_to_string(model.0.join("registry/trial")).unwrap(), both);
         assert_eq!(std::fs::read_to_string(model.0.join("registry/active")).unwrap(), active);
         let err = run("trial-q3=valid.json");
         assert!(err.contains("weight patches: unknown model 'trial-q3'"), "{err}");
@@ -2373,6 +2357,27 @@ fn assert_mock_models(model: &Checkpoint, mut cmd: Command, expected: &[(&str, u
             Some(ctx)
         );
     }
+}
+
+/// Rows of a prompt are those of a server's requests, and their directory is there before a model loads.
+#[test]
+fn a_capture_of_prompt_rows_needs_a_server_and_its_directory() {
+    let file = std::env::temp_dir().join(format!("gaudium-capture-file-{}", std::process::id()));
+    std::fs::write(&file, b"kept").unwrap();
+    let file_path = file.to_str().unwrap();
+    let front = ["--tap-capture", file_path, "--tap-capture-tensors", "prompt_logits"];
+    let model = Checkpoint::qwen3("capture-mode");
+    assert_refused(&[&front[..], &["--serve", "--model", model.path(), "--mock-engine"]].concat(), "FAIL: --tap-capture /");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    assert_refused(&[&front[..], &["--generate", "--prompt", "x", "--model", model.path(), "--h6", file_path]].concat(), "use them before --serve");
+    assert_refused(&["--tap-capture", file_path, "--tap-capture-tensors", "steer_prompt", "--serve", "--model", model.path(), "--mock-engine"], "needs --steer");
+    // what used to write such rows says that it does not
+    let mut old = command(&[&front[..], &["--serve", "--model", model.path(), "--mock-engine"]].concat());
+    let said = old.env("GAUDIUM_STEER_ROWS_DUMP", "/absent").env("GAUDIUM_PREFILL_LOGITS_DUMP", "").output().unwrap();
+    let said = String::from_utf8_lossy(&said.stderr);
+    assert!(said.contains("GAUDIUM_STEER_ROWS_DUMP is retired") && !said.contains("GAUDIUM_PREFILL_LOGITS_DUMP"), "{said}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+    std::fs::remove_file(&file).unwrap();
 }
 
 #[test]

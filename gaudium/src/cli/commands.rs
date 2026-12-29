@@ -303,6 +303,7 @@ pub(super) fn run_fp8_calibrate_with(
     cfg.verbose = verbose;
     cfg.precision = WeightPrecision::Bf16;
     cfg.fp8_calibrate = true;
+    gaudium::engine::option_support::check_direct_load(&cfg, selected.target.engine)?;
 
     gaudium::signals::install();
     let load = gaudium::engine::DirectLoad::with_h6(&selected.h6).with_expected_target(selected.target);

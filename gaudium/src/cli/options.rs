@@ -16,6 +16,8 @@ pub(super) const MAX_PREFIX_SLOTS: u64 = 4096;
 pub(super) struct DirectFront {
     count: usize,
     taps: usize,
+    /// `--tap-capture` of prompt rows alone, which the host has without a tap.
+    capture: usize,
     store: usize,
     steer: usize,
     edit: usize,
@@ -37,6 +39,7 @@ impl DirectFront {
     pub(super) fn standalone(&self) -> bool {
         self.count
             == self.taps
+                + self.capture
                 + self.store
                 + self.steer
                 + self.load
@@ -48,7 +51,7 @@ impl DirectFront {
     // TODO(rusty-bends-overhaul): a routed Direct server refuses every global option its workers
     // neither take nor check for each alias.
     pub(super) fn routed(&self) -> bool {
-        self.count == self.taps + self.store + self.steer + self.load + self.edit + self.live_edit
+        self.count == self.taps + self.capture + self.store + self.steer + self.load + self.edit + self.live_edit
     }
 
     /// Whether every global option is one Direct embeddings and FP8 calibration take
@@ -67,6 +70,11 @@ impl DirectFront {
     /// Whether a readout tap is among them.
     pub(super) fn taps(&self) -> bool {
         self.taps > 0
+    }
+
+    /// Whether a capture of prompt rows is among them.
+    pub(super) fn captures(&self) -> bool {
+        self.capture > 0
     }
 
     /// Whether a prompt-store option is among them.
@@ -126,6 +134,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
     let original_count = args.len();
     let mut direct_tap_args = 0;
+    let mut capture_args = 0;
     let mut direct_store_args = 0;
     let mut direct_steer_args = 0;
     let mut edit_args = 0;
@@ -158,6 +167,9 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             Some("--context-radar" | "--context-radar-layer" | "--mind-reader" | "--observatory" | "--observatory-trace"));
         let is_observatory = matches!(args.get(1).map(String::as_str), Some("--observatory" | "--observatory-trace"));
         let is_observatory_trace = matches!(args.get(1).map(String::as_str), Some("--observatory-trace"));
+        let captures = args.get(1).is_some_and(|a| {
+            [gaudium::nic::options::CAPTURE_FLAG, gaudium::nic::options::CAPTURE_TENSORS_FLAG].contains(&a.as_str())
+        });
         let direct_steer = matches!(args.get(1).map(String::as_str), Some("--steer"));
         let edit = args.get(1).is_some_and(|a| a == gaudium::weight_patch::FLAG);
         let live_edit = args.get(1).is_some_and(|a| a == gaudium::weight_patch::LIVE);
@@ -171,6 +183,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             Ok(true) => {
                 if direct_tap {
                     direct_tap_args += before - args.len();
+                } else if captures {
+                    capture_args += before - args.len();
                 } else if direct_steer {
                     direct_steer_args += before - args.len();
                 } else if edit {
@@ -323,6 +337,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let front = DirectFront {
         count: front_count,
         taps: direct_tap_args,
+        capture: if nic_options.captures_prompts_only() { capture_args } else { 0 },
         store: direct_store_args,
         steer: direct_steer_args,
         edit: edit_args,
@@ -365,6 +380,9 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         {
             eprintln!("FAIL: Qwen4 capture requires gaudium run (or --generate) on Linux x86-64");
             process::exit(2);
+        }
+        if matches!(mode, Some("--serve" | "--generate")) {
+            super::retired_env::tell();
         }
         if let Err(e) = patches.install(mode) {
             eprintln!("FAIL: {e}");
@@ -411,6 +429,20 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                 if o.observatory && !matches!((mode, o.trace.is_some()), (Some("--serve"), false) | (Some("--generate"), true)) {
                     eprintln!("FAIL: use --observatory before --serve or --observatory-trace <file> before --generate");
                     process::exit(2);
+                }
+                if let Some(capture) = &mut o.prompt_capture {
+                    if mode != Some("--serve") {
+                        eprintln!("FAIL: {} {} and {} are rows of a server's requests: use them before --serve (--score-rows writes those of --generate)",
+                            gaudium::nic::options::CAPTURE_TENSORS_FLAG, gaudium::nic::options::STEER_PROMPT, gaudium::nic::options::PROMPT_LOGITS);
+                        process::exit(2);
+                    }
+                    match gaudium::prompt_capture::prepare(&capture.dir) {
+                        Ok(dir) => capture.dir = dir,
+                        Err(e) => {
+                            eprintln!("FAIL: {e}");
+                            process::exit(2);
+                        }
+                    }
                 }
                 if o.recorder && nic_firmware.is_none() {
                     eprintln!(

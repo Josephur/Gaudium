@@ -269,7 +269,7 @@ where
 
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32);
     let per = (ne as usize).div_ceil(threads).max(1);
-    std::thread::scope(|sc| {
+    crate::threads::scope_result(|sc| {
         let mut handles = Vec::new();
         for (chunk_idx, (c_chunk, s_chunk)) in codes
             .chunks_mut(per * exp_code)
@@ -324,7 +324,7 @@ where
             }));
         }
         for h in handles {
-            h.join().map_err(|_| panic_msg.to_string())??;
+            crate::threads::wait(h).map_err(|_| panic_msg.to_string())??;
         }
         Ok::<(), String>(())
     })?;
@@ -715,7 +715,7 @@ impl IkSource for StSource<'_> {
                 let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32);
                 let per = (ne as usize).div_ceil(threads).max(1);
                 let full_ref = &full;
-                std::thread::scope(|sc| {
+                crate::threads::scope_result(|sc| {
                     let mut handles = Vec::new();
                     for (chunk_idx, (c_chunk, s_chunk)) in codes
                         .chunks_mut(per * exp_code)
@@ -765,7 +765,7 @@ impl IkSource for StSource<'_> {
                         }));
                     }
                     for h in handles {
-                        h.join().map_err(|_| "routed W4 packer thread panicked".to_string())??;
+                        crate::threads::wait(h).map_err(|_| "routed W4 packer thread panicked".to_string())??;
                     }
                     Ok::<(), String>(())
                 })?;
@@ -842,7 +842,7 @@ fn par_rows(out: &mut [u8], row_bytes: usize, job: &RowJob<'_>) -> Result<(), St
     let rows = out.len() / row_bytes;
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32);
     let per = rows.div_ceil(threads).max(1);
-    std::thread::scope(|sc| {
+    crate::threads::scope_result(|sc| {
         let handles: Vec<_> = out
             .chunks_mut(per * row_bytes)
             .enumerate()
@@ -850,8 +850,7 @@ fn par_rows(out: &mut [u8], row_bytes: usize, job: &RowJob<'_>) -> Result<(), St
             .collect();
         let mut res = Ok(());
         for h in handles {
-            let r = h
-                .join()
+            let r = crate::threads::wait(h)
                 .unwrap_or_else(|_| Err("a weight decode thread panicked".into()));
             if res.is_ok() {
                 res = r;
