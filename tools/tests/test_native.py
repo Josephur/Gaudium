@@ -1,6 +1,7 @@
 """CPU-only tests of native client inputs, compile options and SDK checks."""
 
 import importlib.machinery
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import types
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[1] / "rattle"
@@ -21,6 +23,70 @@ loader = importlib.machinery.SourceFileLoader("native", str(TOOLS / "native"))
 native = types.ModuleType(loader.name)
 native.__file__ = loader.path
 loader.exec_module(native)
+
+
+class DriverCli(unittest.TestCase):
+    PROGRAMS = {
+        "gaudium": ["--sdk", "sdk"],
+        "checkpoint": [],
+        "host-check": [],
+        "process-check": [],
+        "decoder-check": [],
+    }
+
+    def setUp(self):
+        self.processor = identity.load_pin()["default_processor"]
+
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, "-B", native.__file__, *args],
+                              env={**os.environ, "RATTLE_HOME": ""},
+                              capture_output=True, text=True, timeout=10)
+
+    def test_help_shows_runtime_requirement_without_a_toolchain(self):
+        result = self.run_cli("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        help_text = " ".join(result.stdout.split())
+        self.assertIn(f"Linux {self.processor} with the full CPU feature level", help_text)
+        self.assertIn("OS support for AVX/YMM state", help_text)
+
+    def test_each_target_shows_requirement_before_toolchain_failure(self):
+        self.assertEqual(set(self.PROGRAMS), set(native.PROGRAMS))
+        for program, options in self.PROGRAMS.items():
+            with self.subTest(program=program):
+                result = self.run_cli(program, *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, "")
+                requirement, error = result.stderr.splitlines()
+                self.assertIn(f"Linux {self.processor}", requirement)
+                self.assertIn("RATTLE_HOME is not set", error)
+
+    def test_each_target_records_the_processor_and_prints_only_the_path(self):
+        report = dict(source="s", compiler="c", stdlib="l")
+        tool = dict(RATTLE_DEFAULT_PROCESSOR=self.processor)
+        sources = {Path("gaudium") / path: "digest" for path in native.ASSEMBLY}
+
+        def compile_stub(crates, tool, work, binary, *unused):
+            binary.write_bytes(b"linked")
+
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.dict(os.environ, {"CARGO_TARGET_DIR": folder}), \
+             patch.object(identity, "inspect_toolchain", return_value=(report, tool)), \
+             patch.object(native, "source_snapshot", return_value=(sources, {})), \
+             patch.object(native, "compile_program", side_effect=compile_stub), \
+             patch.object(sdk, "stage", return_value=Path(folder)):
+            for program, options in self.PROGRAMS.items():
+                with self.subTest(program=program), \
+                     patch.object(sys, "argv", ["native", program, *options, "--no-cache"]), \
+                     redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                    native.main()
+                    name = "gaudium" if program == "gaudium" else f"gaudium-{program}"
+                    binary = Path(folder) / "openrattle" / name
+                    self.assertEqual(out.getvalue(), f"{binary}\n")
+                    self.assertIn(f"Linux {self.processor}", err.getvalue())
+                    manifest = json.loads(binary.with_suffix(".json").read_text())
+                    self.assertEqual(manifest["program"], program)
+                    self.assertEqual(manifest["processor"], self.processor)
 
 
 class SdkInputs(unittest.TestCase):
@@ -198,7 +264,9 @@ class ClientBuild(unittest.TestCase):
                  patch.dict(native.PROGRAMS, {"gaudium": [("sample", "src/leaf.S")]}), \
                  patch.object(native, "compile_program", side_effect=compile_stub), \
                  patch.object(sdk, "stage", return_value=root), \
-                 patch.object(identity, "inspect_toolchain", return_value=(report, {})), \
+                 patch.object(identity, "inspect_toolchain", return_value=(report, {
+                     "RATTLE_DEFAULT_PROCESSOR": identity.load_pin()["default_processor"],
+                 })), \
                  patch.object(identity, "sha256_file", side_effect=late_edit), \
                  patch.dict(os.environ, {"CARGO_TARGET_DIR": str(root)}), \
                  patch.object(sys, "argv", ["native", "gaudium", "--sdk", str(root), "--no-cache"]):
@@ -216,7 +284,8 @@ class CheckedCache(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.target = Path(temp.name)
         self.tool = dict(RATTLE_SOURCE_COMMIT="rev", RATTLE_STD_CRATES="one two",
-                         RATTLE_COMPILER_SHA256="compiler", RATTLE_STDLIB_SHA256="lib")
+                         RATTLE_COMPILER_SHA256="compiler", RATTLE_STDLIB_SHA256="lib",
+                         RATTLE_DEFAULT_PROCESSOR=identity.load_pin()["default_processor"])
 
     def build(self, *, tool=None, recipe="recipe", sdk=None, first="a", final="b",
               flags=("native",), publish=True):

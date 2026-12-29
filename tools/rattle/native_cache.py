@@ -51,7 +51,7 @@ class CrateCache:
         self.pending = []
         self.chain = digest(recipe, tool["RATTLE_SOURCE_COMMIT"],
                             tool["RATTLE_COMPILER_SHA256"], tool["RATTLE_STDLIB_SHA256"],
-                            tool["RATTLE_STD_CRATES"], "x86-64-v3", "-O3")
+                            tool["RATTLE_STD_CRATES"], tool["RATTLE_DEFAULT_PROCESSOR"], "-O3")
 
     def restore(self, name, source, flags, sdk):
         # Every preceding crate is passed to this invocation, including its
