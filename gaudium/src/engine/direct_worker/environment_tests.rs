@@ -89,3 +89,35 @@ fn every_direct_setting_is_forwarded_or_explained() {
         assert!(missing.is_empty(), "forward these or explain why they stay local:\n{}", missing.join("\n"));
     }
 }
+
+#[test]
+fn mixed_server_keeps_the_graph_image_directory_out_of_the_stock_worker() {
+    // The graph selection is process-wide. Keep it out of other tests, and
+    // inject the graph settings at the allowlist without mutating libc.
+    const TEST: &str = "engine::direct_worker::environment_tests::mixed_server_keeps_the_graph_image_directory_out_of_the_stock_worker";
+    if std::env::var_os("MIXED_SERVER_CHILD").is_none() {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env_clear()
+            .env("MIXED_SERVER_CHILD", "1")
+            .env("SCAL_CFG_OVERRIDE_PATH", "stock.json")
+            .output().unwrap();
+        assert!(result.status.success(), "{:?}", result);
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        return;
+    }
+
+    let images = gaudium_base::environment::ScalImages::for_graph(".", false);
+    let (name, dir) = images.graph_default().unwrap();
+    images.freeze_for_server().unwrap();
+    let mut child = settings_from(Command::new("/usr/bin/env"), None, |key| {
+        if key == name { Some(dir.into()) } else { std::env::var_os(key) }
+    });
+    assert!(child.get_envs().any(|(k, v)| k == name && v == Some(dir)));
+    crate::engine::direct_owner::stock_environment(&mut child).unwrap();
+    let result = child.output().unwrap();
+    assert!(result.status.success());
+    let vars = String::from_utf8(result.stdout).unwrap();
+    assert!(vars.lines().any(|line| line == "SCAL_CFG_OVERRIDE_PATH=stock.json"));
+    assert!(!vars.lines().any(|line| line.starts_with("HABANA_SCAL_BIN_PATH=")));
+}

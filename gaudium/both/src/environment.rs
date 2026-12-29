@@ -4,11 +4,50 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Mutex;
 
-static FROZEN: Mutex<bool> = Mutex::new(false);
+static FROZEN: Mutex<Option<ScalImages>> = Mutex::new(None);
 
-/// Once the server can start threads, later loads may only confirm settings.
-pub fn freeze() {
-    *FROZEN.lock().unwrap() = true;
+/// An unset SCAL image path selects stock firmware. Graph setup may fill
+/// that gap for Synapse, but a stock Direct opener must still see it unset.
+/// Record the source of the setting, since an explicit path can have the
+/// very same spelling as the default.
+#[derive(Clone, Copy)]
+pub struct ScalImages(Option<&'static str>);
+
+impl ScalImages {
+    const KEY: &'static str = "HABANA_SCAL_BIN_PATH";
+
+    // TODO(rusty-bends-overhaul): never infer a graph image directory in the process of a stock Direct opener.
+    pub fn for_graph(default: &'static str, stock_in_process: bool) -> Self {
+        // Lazy graph loads reuse the decision made before service threads.
+        if let Some(images) = *FROZEN.lock().unwrap() {
+            return images;
+        }
+        let infer = !stock_in_process
+            && std::env::var_os(Self::KEY).is_none()
+            && std::path::Path::new(default).is_dir();
+        Self(infer.then_some(default))
+    }
+
+    pub fn graph_default(self) -> Option<(&'static str, &'static OsStr)> {
+        self.0.map(|path| (Self::KEY, OsStr::new(path)))
+    }
+
+    /// Publish the selection only after the graph settings were installed.
+    pub fn freeze_for_server(self) -> Result<(), String> {
+        let mut frozen = FROZEN.lock().map_err(|_| "environment setup failed")?;
+        if frozen.is_some() {
+            return Err("server image selection already frozen".into());
+        }
+        *frozen = Some(self);
+        Ok(())
+    }
+
+    /// Works for both inherited and explicitly allowlisted environments.
+    pub fn restore_for_stock(child: &mut crate::process::Command) {
+        if matches!(*FROZEN.lock().unwrap(), Some(ScalImages(Some(_)))) {
+            child.env_remove(Self::KEY);
+        }
+    }
 }
 
 /// Install a group of startup settings together. On failure restore the
@@ -41,7 +80,7 @@ pub unsafe fn install(settings: &[(&str, &OsStr)]) -> Result<(), String> {
         if same {
             continue;
         }
-        if *frozen {
+        if frozen.is_some() {
             return Err(format!("{key} would change after server startup"));
         }
         // SAFETY: exclusive startup, with both strings validated above.

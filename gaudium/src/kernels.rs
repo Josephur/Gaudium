@@ -5,6 +5,7 @@
 //! `GAUDIUM_KERNELS`), and computes build-path-independent kernel ELF hashes (via
 //! [`crate::synapse::recipe_cache::hash_tpc_elf_normalized`]) for recipe cache fingerprinting.
 
+use gaudium_base::environment::ScalImages;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -443,12 +444,22 @@ pub struct KernelEnv {
 }
 
 impl KernelEnv {
+    pub(crate) fn configure_for_server(kernels_dir: &Path, stock_in_process: bool) -> Result<(), String> {
+        let images = ScalImages::for_graph(DEFAULT_SCAL_BIN_PATH, stock_in_process);
+        Self::configure(kernels_dir, images)?;
+        images.freeze_for_server()
+    }
+
     /// Configures process environment variables (`GC_KERNEL_PATH`, `HABANA_*`, `GAUDIUM_*_ELF`)
     /// from `kernels_dir`. MUST be called **before** `SynapseApi::load()` / `synInitialize()`
     /// while the process is single-threaded.
     ///
     /// Existing explicitly-set `GAUDIUM_*_ELF` variables are preserved so A/B overrides still work.
     pub fn configure_from_dir(kernels_dir: &Path) -> Result<Self, String> {
+        Self::configure(kernels_dir, ScalImages::for_graph(DEFAULT_SCAL_BIN_PATH, false))
+    }
+
+    fn configure(kernels_dir: &Path, images: ScalImages) -> Result<Self, String> {
         if !kernels_dir.is_dir() {
             return Err(format!(
                 "kernels directory does not exist: {}",
@@ -503,13 +514,11 @@ impl KernelEnv {
         let gc_kernel_path = gc_parts.join(":");
 
         let mut settings = vec![("GC_KERNEL_PATH", std::ffi::OsStr::new(&gc_kernel_path))];
-        for (name, path) in [
-            ("HABANA_SCAL_BIN_PATH", DEFAULT_SCAL_BIN_PATH),
-            ("HABANA_PLUGINS_LIB_PATH", DEFAULT_PLUGINS_LIB_PATH),
-        ] {
-            if std::env::var_os(name).is_none() && Path::new(path).is_dir() {
-                settings.push((name, std::ffi::OsStr::new(path)));
-            }
+        if let Some(setting) = images.graph_default() {
+            settings.push(setting);
+        }
+        if std::env::var_os("HABANA_PLUGINS_LIB_PATH").is_none() && Path::new(DEFAULT_PLUGINS_LIB_PATH).is_dir() {
+            settings.push(("HABANA_PLUGINS_LIB_PATH", std::ffi::OsStr::new(DEFAULT_PLUGINS_LIB_PATH)));
         }
 
         let mut present_elfs = BTreeMap::new();

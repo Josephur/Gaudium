@@ -95,14 +95,67 @@ fn exercise() {
     assert!(status.success());
     check(DEBUG, Some(b""));
     check(IMAGES, Some(images.as_bytes()));
-    environment::freeze();
+    environment::ScalImages::for_graph(".", false)
+        .freeze_for_server()
+        .unwrap();
     install(&[(CONFIG, patch)]).unwrap();
     assert!(install(&[(CONFIG, images)]).is_err());
     check(CONFIG, Some(patch.as_bytes()));
 }
 
+// Use a real directory on every host, even without an installed SDK.
+fn mixed_server(stock_in_process: bool) {
+    let images = environment::ScalImages::for_graph(".", stock_in_process);
+    let mut settings = vec![("GC_KERNEL_PATH", OsStr::new("graph"))];
+    if let Some(setting) = images.graph_default() {
+        settings.push(setting);
+    }
+    install(&settings).unwrap();
+    images.freeze_for_server().unwrap();
+    let lazy = environment::ScalImages::for_graph(".", false);
+    assert_eq!(lazy.graph_default(), images.graph_default());
+    install(&settings).unwrap();
+    let expected = if stock_in_process {
+        None
+    } else {
+        Some(b".".as_slice())
+    };
+    check(IMAGES, expected);
+    check(CONFIG, Some(b"stock.json"));
+    for allowlist in [false, true] {
+        let mut child = Command::new("/proc/self/exe");
+        if allowlist {
+            child.env_clear();
+            for key in [CONFIG, IMAGES] {
+                if let Some(value) = std::env::var_os(key) {
+                    child.env(key, value);
+                }
+            }
+        }
+        environment::ScalImages::restore_for_stock(&mut child);
+        assert!(child.arg("stock").status().unwrap().success());
+        check(IMAGES, expected);
+    }
+}
+
 fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some("explicit") => {
+            let images = environment::ScalImages::for_graph(".", false);
+            assert!(images.graph_default().is_none());
+            images.freeze_for_server().unwrap();
+            let mut child = Command::new("/proc/self/exe");
+            environment::ScalImages::restore_for_stock(&mut child);
+            assert!(child.arg("inherited").status().unwrap().success());
+        }
+        Some("inherited") => check(IMAGES, Some(b".")),
+        Some("mixed") => mixed_server(false),
+        Some("images") => mixed_server(true),
+        Some("stock") => {
+            check(CONFIG, Some(b"stock.json"));
+            check(IMAGES, None);
+            check(DEBUG, None);
+        }
         Some("worker") => {
             check(CONFIG, Some(b"profile/config.json"));
             check(IMAGES, Some(b"child\xff"));
@@ -118,6 +171,22 @@ fn main() {
                 .status()
                 .unwrap();
             assert!(status.success());
+            assert!(Command::new("/proc/self/exe")
+                .arg("explicit")
+                .env_clear()
+                .env(IMAGES, ".")
+                .status()
+                .unwrap()
+                .success());
+            for mode in ["mixed", "images"] {
+                let status = Command::new("/proc/self/exe")
+                    .arg(mode)
+                    .env_clear()
+                    .env(CONFIG, "stock.json")
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
             println!("environment contract passed");
         }
     }

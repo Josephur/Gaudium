@@ -36,7 +36,9 @@ fn main() {
         fs::write(dir.join(file), []).unwrap();
     }
     let kernels = KernelEnv::configure_from_dir(&dir).unwrap();
-    gaudium_base::environment::freeze();
+    gaudium_base::environment::ScalImages::for_graph(".", false)
+        .freeze_for_server()
+        .unwrap();
     assert!(kernels.gc_kernel_path.contains(":/existing:"));
     let child = Command::new("/usr/bin/env").output().unwrap();
     assert!(child.status.success());

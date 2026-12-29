@@ -169,8 +169,12 @@ pub(super) fn run_server_with(cfg: ServerConfig, comparison: Option<direct::Comp
     if cfg.mock_engine.is_none() && cfg.models.iter().any(|entry| {
         !comparison.as_ref().is_some_and(|c| c.direct_alias(&entry.id))
     }) {
-        crate::kernels::KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
-        gaudium_base::environment::freeze();
+        // The image service opens stock SCAL here, without a child environment.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let stock_in_process = images.is_some();
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let stock_in_process = false;
+        crate::kernels::KernelEnv::configure_for_server(&cfg.kernels_dir, stock_in_process)?;
     }
     let media_rt = match crate::media::MediaRuntime::init(&cfg.vdec, Some(0), 32) {
         Ok(rt) => {
