@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
@@ -195,6 +196,7 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
         i += 1;
     }
     turn.command()?;
+    direct.check_single()?;
     if check.is_some() && out.is_some() {
         return Err("--check measures a table and writes none: leave --out away".into());
     }
@@ -739,6 +741,23 @@ pub(super) fn run_make_cert(args: &[String], turn: &mut super::turn::Turn) -> Re
 
 
 pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
+    let mut stdout = std::io::stdout();
+    run_embed_with(
+        args,
+        turn,
+        &mut stdout,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        |cfg, h6| gaudium::engine::qwen3::direct::load(cfg, h6, None, false),
+    )
+}
+
+pub(super) fn run_embed_with(
+    args: &[String],
+    turn: &mut super::turn::Turn,
+    out: &mut impl Write,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    load_direct: impl FnOnce(&Qwen3Config, &Path) -> Result<Box<dyn GenEngine>, String>,
+) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var("GAUDIUM_MODEL")
         .ok()
         .filter(|s| !s.is_empty())
@@ -760,37 +779,30 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
     let mut precision = WeightPrecision::Auto;
     let (mut fp8_act, mut fp8_cache) = (None, None);
 
-    let mut i = 0usize;
-    while i < args.len() {
-        let flag = args[i].as_str();
-        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
-            *idx += 1;
-            args.get(*idx)
-                .cloned()
-                .ok_or_else(|| format!("missing value for {name}"))
-        };
+    let mut options = super::arguments::Arguments::new(args, turn.explicit_task());
+    while let Some((flag, i)) = options.next() {
         if turn.reads(args, i) {
             return Ok(());
         }
-        if direct.parse(flag, false, || next_val(&mut i, flag))? {
-            i += 1;
+        if direct.read(&mut options, flag, false)? {
             continue;
         }
         match flag {
             "--help" | "-h" => {}
             "--embed" => {
-                if let Some(next) = args.get(i + 1) {
-                    if !next.starts_with('-') {
-                        texts.push(next.clone());
-                        i += 1;
-                    }
+                options.repeatable();
+                if let Some(text) = options.optional_text() {
+                    texts.push(text);
                 }
             }
-            "--prompt" => texts.push(next_val(&mut i, "--prompt")?),
-            "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
-            "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
+            "--prompt" => {
+                options.repeatable();
+                texts.push(options.text()?);
+            }
+            "--model" => model_dir = Some(options.path()?),
+            "--kernels" => kernels_dir = Some(options.path()?),
             "--max-ctx" => {
-                let s = next_val(&mut i, "--max-ctx")?;
+                let s = options.value()?;
                 max_ctx = s
                     .parse::<u64>()
                     .ok()
@@ -798,7 +810,7 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
                     .ok_or_else(|| format!("invalid --max-ctx '{s}'"))?;
             }
             "--embed-batch" => {
-                let s = next_val(&mut i, "--embed-batch")?;
+                let s = options.value()?;
                 let raw = s
                     .parse::<u64>()
                     .ok()
@@ -807,28 +819,48 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
                 embed_batch = gaudium::engine::embed::normalize_embed_batch(raw)?;
             }
             "--pooling" => {
-                let s = next_val(&mut i, "--pooling")?;
+                let s = options.value()?;
                 pooling = Some(gaudium::model_spec::PoolingType::parse(&s).ok_or_else(|| {
                     format!("invalid --pooling '{s}' (last, mean, cls)")
                 })?);
             }
             "--precision" => {
-                let s = next_val(&mut i, "--precision")?;
+                let s = options.value()?;
                 precision = WeightPrecision::parse(&s).ok_or_else(|| format!("invalid --precision '{s}' (auto, bf16, fp8)"))?;
             }
-            "--fp8-act" => fp8_act = Some(PathBuf::from(next_val(&mut i, "--fp8-act")?)),
-            "--fp8-cache" => fp8_cache = Some(PathBuf::from(next_val(&mut i, "--fp8-cache")?)),
-            "--cache-dir" => cache_dir = Some(PathBuf::from(next_val(&mut i, "--cache-dir")?)),
+            "--fp8-act" => fp8_act = Some(options.path()?),
+            "--fp8-cache" => fp8_cache = Some(options.path()?),
+            "--cache-dir" => cache_dir = Some(options.path()?),
             "--no-cache" => no_cache = true,
             "--build-cache" => build_cache = true,
             "--mock-engine" => mock_engine = true,
             "--verbose" | "-v" => verbose = true,
             other => return Err(format!("unknown --embed flag '{other}'")),
         }
-        i += 1;
+        options.finish_option()?;
     }
-    turn.begin_as(!build_cache && !mock_engine)?;
+    turn.command()?;
+    direct.check_single()?;
+    if mock_engine && build_cache {
+        return Err("--mock-engine compiles nothing: it cannot be combined with --build-cache".into());
+    }
+    if direct.configured() && (build_cache || mock_engine) {
+        return Err("Direct embeddings have no recipes to build and no mock engine".into());
+    }
+    if (mock_engine || build_cache) && (precision.converts() || fp8_act.is_some() || fp8_cache.is_some()) {
+        return Err("FP8 embedding weights require a Direct load".into());
+    }
+    if precision == WeightPrecision::Lbf16 {
+        return Err("--precision lbf16 is currently only wired for Direct Muse Glimmer (not embeddings)".into());
+    }
+    let (task, live) = (turn.explicit_task(), !build_cache && !mock_engine);
+    if !task {
+        turn.begin_as(live)?;
+    }
 
+    if !build_cache && texts.is_empty() {
+        return Err("provide at least one --prompt <text> or --embed <text> input".into());
+    }
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     let kernels_dir = match kernels_dir {
@@ -850,6 +882,9 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
         Some(selected)
     };
+    if task {
+        turn.begin_as(live)?;
+    }
     let tok = text.tokenizer_for(&spec)?;
     let mut cfg = Qwen3Config::new(model_dir.clone(), kernels_dir);
     cfg.max_ctx = max_ctx;
@@ -859,24 +894,10 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
     cfg.embed_mode = true;
     cfg.embed_batch = embed_batch;
     cfg.embed_pooling = pooling;
-
-    if direct.configured() && (build_cache || mock_engine) {
-        return Err("Direct embeddings have no recipes to build and no mock engine".into());
-    }
-    if (mock_engine || build_cache) && (precision.converts() || fp8_act.is_some() || fp8_cache.is_some()) {
-        return Err("FP8 embedding weights require a Direct load".into());
-    }
-    if precision == WeightPrecision::Lbf16 {
-        return Err("--precision lbf16 is currently only wired for Direct Muse Glimmer (not embeddings)".into());
-    }
     (cfg.precision, cfg.fp8_act, cfg.fp8_cache) = (precision, fp8_act, fp8_cache);
     if build_cache {
         return gaudium::engine::build_cache(&cfg, &[]);
     }
-    if texts.is_empty() {
-        return Err("provide at least one --embed <text> input (or --build-cache)".into());
-    }
-
     let items: Vec<Vec<i32>> = texts
         .iter()
         .map(|t| text.encode_embedding_text(&tok, t))
@@ -891,25 +912,27 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
     }
 
     gaudium::signals::install();
-    let mut engine: Box<dyn GenEngine> = if mock_engine {
+    let engine: Box<dyn GenEngine> = if mock_engine {
         Box::new(gaudium::engine::mock::MockEngine::load(&cfg, 60.0)?)
     } else {
         let selected = selected.ok_or("missing Direct embedding target")?;
         gaudium::engine::option_support::check_direct_load(&cfg, selected.target.load_kind(true, false)?)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        { gaudium::engine::qwen3::direct::load(&cfg, &selected.h6, None, false)? }
+        { load_direct(&cfg, &selected.h6)? }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         { return Err("Direct requires Linux x86-64".into()); }
     };
-    let report = engine.embed_batch(
-        &items,
-        &gaudium::engine::EmbedOpts {
-            pooling,
-            dimensions: None,
-            normalize: true,
-        },
-        None,
-    )?;
+    let report = super::generate::run_loaded_generation(engine, |engine| {
+        engine.embed_batch(
+            &items,
+            &gaudium::engine::EmbedOpts {
+                pooling,
+                dimensions: None,
+                normalize: true,
+            },
+            None,
+        )
+    })?;
     let model_id = model_dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -921,7 +944,8 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
         report.prompt_tokens,
         false,
     );
-    println!("{json}");
+    // TODO(rusty-bends-overhaul): print embedding JSON only after engine drop and clean teardown.
+    writeln!(out, "{json}").map_err(|e| format!("write embeddings: {e}"))?;
     Ok(())
 }
 

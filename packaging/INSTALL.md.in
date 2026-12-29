@@ -63,7 +63,7 @@ Build the kernels again after installing another SDK release.
 
 ```bash
 bin/gaudium --version
-bin/gaudium --help                       # every flag and environment variable
+bin/gaudium --help-all                   # every flag and environment variable
 bin/gaudium                              # verified-core self-check (no card needed)
 bin/gaudium --doctor                     # host readiness preflight (no card opened)
 bin/gaudium --hpu-smoke                  # small live test on the card

@@ -203,10 +203,16 @@ fn a_text_model_of_the_registry_runs_on_the_direct_owner_of_its_checkpoint() {
         site.entry("c", &dir, 2048), site.entry("d", &other, 4096), site.entry("b", &dir, 4096),
     ].concat());
     let args = ["--mock-engine", "--mock-speed", "10000", "--q3-direct", &h6, "--q3-direct-model", "a", "--model", &a, "--max-ctx", "8192", "--parallel", "1"];
-    let mut server = site.serve(free_port(), true, &args);
+    // (nor do the options that the command line gives them)
+    let named = [&args[..], &["--model-ctx", "c=2048", "--parallel", "d=1"]].concat();
+    let mut server = site.serve(free_port(), true, &named);
     assert!(server.up(), "{}", server.log());
     assert_eq!(server.ids(), ["a", "b"], "{}", server.log());
     let log = server.log();
+    for id in ["c", "d"] {
+        assert!(log.contains(&format!("the options of model '{id}' are not used")), "{log}");
+    }
+    assert!(!log.contains("the options of model 'a'") && !log.contains("the options of model 'b'"), "{log}");
     assert!(log.contains("multiple of 4096") && log.contains("Direct needs an H6 file for --q4-direct-model 'd'"), "{log}");
     let reply = server.ask("/v1/completions", Some(r#"{"model":"b","prompt":"hi","max_tokens":4}"#));
     assert_eq!(text(&reply, &["model"]), "b");
