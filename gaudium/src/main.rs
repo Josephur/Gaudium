@@ -19,6 +19,11 @@ fn main() {
     if env::args().nth(1).as_deref() == Some(gaudium::media::soft::process::ARGUMENT) {
         gaudium::media::soft::process::serve();
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Err(error) = gaudium::signals::claim_child_exits() {
+        eprintln!("Cannot collect child exits: {error}");
+        process::exit(2);
+    }
     // ahead of the first thread, so that every thread and worker has it
     gaudium::host_clock::ask();
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -622,7 +622,7 @@ mod cases {
             assert!(get(port, "GET /health").unwrap().contains(before), "before the stop");
             let asked = Instant::now();
             for _ in 0..signals {
-                assert!(crate::signals::stop_child(&peer));
+                assert!(crate::signals::stop_child(&mut peer));
                 // it is there, and says why
                 let waits = loop {
                     let v = get(port, "GET /health").unwrap_or_default();

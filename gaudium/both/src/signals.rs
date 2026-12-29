@@ -59,6 +59,23 @@ unsafe extern "C" {
     fn signal(sig: i32, handler: usize) -> usize;
 }
 
+/// Take ownership of child exits before the executable starts its first
+/// thread. An ignored SIGCHLD survives exec and makes the kernel discard
+/// exit statuses, releasing the child number before its owner can wait.
+/// Library users that spawn workers must likewise retain exclusive waits.
+/// TODO(rusty-bends-overhaul): a child retains its number until its own wait.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+pub fn claim_child_exits() -> std::io::Result<()> {
+    const SIGCHLD: i32 = 17;
+    const SIG_DFL: usize = 0;
+    // SAFETY: use the default disposition, never a Rust function pointer.
+    if unsafe { signal(SIGCHLD, SIG_DFL) } == usize::MAX {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[allow(unsafe_code)]
 fn set_handlers() {
     #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
@@ -165,7 +182,7 @@ impl Drop for LoadStopClaim {
 /// Sends SIGTERM to `child` once it catches the signal, and returns whether it was sent. Before
 /// that the signal would end it without the clean way out its handler leads to.
 // TODO(rusty-bends-overhaul): only an unreaped child of this process is ever signalled.
-pub fn stop_child(child: &crate::process::Child) -> bool {
+pub fn stop_child(child: &mut crate::process::Child) -> bool {
     let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap_or_default();
     catches(&status, SIGTERM) && terminate_child(child)
 }
@@ -175,7 +192,7 @@ pub fn stop_child(child: &crate::process::Child) -> bool {
 /// Use `stop_child` for workers that must advertise a handler first.
 /// TODO(rusty-bends-overhaul): native termination can only reach the original child.
 #[allow(unsafe_code)]
-pub fn terminate_child(child: &crate::process::Child) -> bool {
+pub fn terminate_child(child: &mut crate::process::Child) -> bool {
     #[cfg(feature = "openrattle-native")]
     {
         // The launch handle stays bound to this child even if the kernel
@@ -187,8 +204,14 @@ pub fn terminate_child(child: &crate::process::Child) -> bool {
         unsafe extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
-        // SAFETY: kill takes two integers. Cargo callers must still own an
-        // unreaped child, as required for the numeric signal on this path.
+        // Also check the cached status. A second call after wait must not
+        // use the number again, even if another process has acquired it.
+        if !matches!(child.try_wait(), Ok(None)) {
+            return false;
+        }
+        // SAFETY: kill takes two integers. We own the wait exclusively and
+        // claimed child exits before spawning. Even a simultaneous exit
+        // leaves the number assigned until we wait.
         unsafe { kill(child.id() as i32, SIGTERM) == 0 }
     }
 }

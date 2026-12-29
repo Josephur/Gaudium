@@ -84,10 +84,9 @@ fn process_contract() {
         .success());
     assert!(Command::new("true").env_clear().status().unwrap().success());
     let mut row = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-    assert!(terminate_child(&row));
+    assert!(terminate_child(&mut row));
     assert_eq!(row.wait().unwrap().code(), None);
-    #[cfg(not(test))]
-    assert!(!terminate_child(&row));
+    assert!(!terminate_child(&mut row));
 
     let mut sleeper = Command::new("/bin/sleep").arg("30").spawn().unwrap();
     sleeper.kill().unwrap();
@@ -100,12 +99,12 @@ fn process_contract() {
     // A stop is asked only of a child that handles it. Until then the
     // child keeps running, and afterwards it ends by its own handler.
     let mut plain = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-    assert!(!stop_child(&plain));
+    assert!(!stop_child(&mut plain));
     assert!(plain.try_wait().unwrap().is_none());
     plain.kill().unwrap();
     assert_eq!(plain.wait().unwrap().code(), None);
     let mut ready = handles_a_stop();
-    assert!(stop_child(&ready));
+    assert!(stop_child(&mut ready));
     assert_eq!(ready.wait().unwrap().code(), Some(7));
 }
 
@@ -131,6 +130,46 @@ fn handles_a_stop() -> Child {
     child
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn reclaim_child_exits() {
+    gaudium_both::signals::claim_child_exits().unwrap();
+    let mut child = handles_a_stop();
+    assert!(child.try_wait().unwrap().is_none());
+    assert!(stop_child(&mut child));
+    assert_eq!(child.wait().unwrap().code(), Some(7));
+    assert!(!terminate_child(&mut child));
+    assert_eq!(Command::new("/bin/true").status().unwrap().code(), Some(0));
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn ignored_child_exits_are_reclaimed_at_startup() {
+    use std::os::unix::process::CommandExt;
+    const FIXTURE: &str = "PROCESS_CONTRACT_IGNORED_SIGCHLD";
+    if std::env::var_os(FIXTURE).is_some() {
+        // First prove that this launcher really does discard child statuses.
+        assert_eq!(Command::new("/bin/true").status().unwrap_err().raw_os_error(), Some(10));
+        reclaim_child_exits();
+        return;
+    }
+    let mut launch = Command::new(std::env::current_exe().unwrap());
+    launch.args(["--exact", "ignored_child_exits_are_reclaimed_at_startup"]).env(FIXTURE, "1");
+    // SAFETY: only the isolated test child changes its disposition after
+    // fork, using the async-signal-safe signal function before exec.
+    unsafe {
+        launch.pre_exec(|| {
+            unsafe extern "C" {
+                fn signal(sig: i32, handler: usize) -> usize;
+            }
+            if signal(17, 1) == usize::MAX {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    assert!(launch.status().unwrap().success());
+}
+
 #[cfg(not(test))]
 fn main() {
     gaudium_both::process::run_queue_waiter();
@@ -154,7 +193,7 @@ fn main() {
         assert_eq!(child.try_wait().unwrap_err().raw_os_error(), Some(10));
         // Nothing names the lost child any more, so nobody is signalled.
         assert_eq!(child.terminate().unwrap_err().raw_os_error(), Some(ESRCH));
-        assert!(!stop_child(&child));
+        assert!(!stop_child(&mut child));
         // While it runs, a child that nobody will ever wait for is still
         // reached. Its end shows as the loss it is, never as a wait forever.
         let mut sleeper = Command::new("/bin/sleep").arg("30").spawn().unwrap();
@@ -171,6 +210,7 @@ fn main() {
         assert_eq!(gone.terminate().unwrap_err().raw_os_error(), Some(ESRCH));
         gone.kill().unwrap();
         assert_eq!(gone.try_wait().unwrap_err().raw_os_error(), Some(10));
+        reclaim_child_exits();
         return;
     }
     if arg.as_deref() == Some("fixture-descriptors") {
@@ -348,14 +388,14 @@ fn graceful() {
     plain.terminate().unwrap();
     assert_eq!(plain.wait().unwrap().to_string(), "signal: 15");
     assert_eq!(plain.terminate().unwrap_err().raw_os_error(), Some(ESRCH));
-    assert!(!stop_child(&plain));
+    assert!(!stop_child(&mut plain));
     plain.kill().unwrap();
     assert_eq!(plain.try_wait().unwrap().unwrap().to_string(), "signal: 15");
 
     let mut ready = handles_a_stop();
     ready.terminate().unwrap();
     assert_eq!(ready.wait().unwrap().code(), Some(7));
-    assert!(!stop_child(&ready));
+    assert!(!stop_child(&mut ready));
 
     // Exited and not reaped: the child still owns its number. The signal
     // has nothing left to do, and the wait returns the status at once.

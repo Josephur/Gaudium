@@ -609,8 +609,8 @@ impl CardQueue {
                     changed = true;
                 } else if !wants {
                     if g.member.apply(CsEvent::CsEvCancel).leave_queue {
-                        if let Some(c) = g.waiter.take() {
-                            crate::signals::terminate_child(&c);
+                        if let Some(mut c) = g.waiter.take() {
+                            crate::signals::terminate_child(&mut c);
                             g.leaving = Some(c);
                         }
                     }

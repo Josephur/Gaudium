@@ -196,7 +196,7 @@ fn run_child(exe: &Path, args: &[String], row_dir: &Path) -> Result<Option<i32>,
         }
         if crate::signals::term_requested() && !forwarded {
             // Stop between synced launches and wait for the row to drain.
-            crate::signals::terminate_child(&child);
+            crate::signals::terminate_child(&mut child);
             forwarded = true;
         }
         std::thread::sleep(Duration::from_millis(250));
