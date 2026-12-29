@@ -960,6 +960,7 @@ fn serve_managed_qwen4_nic_waits_for_a_matching_registry_owner() {
         assert_eq!(msg.contains("Direct alias saved requires Qwen4-35B-A3B"), taken, "{extra:?}: {msg}");
         assert_eq!((pending.exists(), trial.exists()), (!taken, taken), "{extra:?}: {msg}");
         assert!(!record.exists(), "owner validation must precede flight recorder setup");
+        assert!(std::fs::read_dir(nic).unwrap().next().is_none(), "a refused owner must leave the NIC profile alone");
     }
 
     // Both the empty CLI and a CLI with only stock owners must carry the

@@ -1767,7 +1767,7 @@ fn batch_worker_process_receives_each_alias_load() {
                 assert_eq!(cfg.prefix_slots, expected.prefix_slots);
                 assert_eq!(cfg.precision, expected.precision);
                 assert_eq!(cfg.kv_dtype, KvDtype::KvBf16);
-                assert_eq!(cfg.kv_fp8_values.unwrap_or(false), expected.kv_fp8_values.unwrap());
+                assert_eq!(cfg.kv_fp8_values, expected.kv_fp8_values);
                 assert_eq!(cfg.fp8_act, expected.fp8_act);
                 assert_eq!(cfg.fp8_cache, expected.fp8_cache);
                 assert_eq!(cfg.cache_dir, expected.cache_dir);

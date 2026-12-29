@@ -192,7 +192,7 @@ fn two_aliases_of_one_checkpoint_keep_their_own_settings_through_a_switch_and_ba
         let info = field(&engine, &["info"]);
         assert_eq!(text(info, &["model"]), id);
         assert_eq!(text(info, &["model_desc", "precision", "kv"]), kv);
-        assert_eq!(text(info, &["model_desc", "precision", "weights"]), kv);
+        assert_eq!(text(info, &["precision"]), if id == "a" { "bf16" } else { "fp8" });
         for budget in [field(info, &["context_budget"]), field(listed, &["meta", "context_budget"])] {
             assert_eq!(field(budget, &["total"]).as_u64(), Some(total), "{id}");
             assert_eq!(field(budget, &["slots"]).as_u64(), Some(slots), "{id}");

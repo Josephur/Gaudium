@@ -492,7 +492,7 @@ mod direct_binding {
         cfg.dfusion = Some(options.clone());
 
         let mut seed = crate::engine::EngineConfig::new(q4_dir.clone(), root.0.clone());
-        (seed.max_ctx, seed.lanes) = (8192, 2);
+        (seed.max_ctx, seed.lanes) = (4096, 2);
         seed.precision = WeightPrecision::Bf16;
         let fit = crate::server::fusion::fit(options, &seed, 1).unwrap();
         fit.save_new(&file);
@@ -512,7 +512,8 @@ mod direct_binding {
 
         let load = engine_of(&cfg, "saved");
         assert_eq!((load.precision, load.kv_dtype, load.lanes), (WeightPrecision::Bf16, KvDtype::KvBf16, 2));
-        assert_eq!(load.max_ctx, 8192);
+        assert_eq!(ctx_of(&cfg, "saved"), Some(8192));
+        assert_eq!(load.max_ctx, 4096);
         assert!(load.spec.is_none());
         let options = cfg.dfusion.as_ref().unwrap();
         assert_eq!(options.model.as_deref(), Some("saved"));
