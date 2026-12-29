@@ -42,7 +42,7 @@ fn words(launch: &str, pci: &str, module: Option<u8>) -> Result<Vec<String>, Str
 pub(crate) fn launcher_command(launch: &str, pci: &str, module: Option<u8>, own: &Path) -> Result<Command, String> {
     let words = words(launch, pci, module)?;
     let (first, rest) = words.split_first().ok_or_else(|| format!("{LAUNCH} is empty"))?;
-    let mut cmd = gaudium_base::environment::child(Command::new(first));
+    let mut cmd = Command::new(first);
     cmd.args(rest).arg(own);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     cmd.envs(crate::engine::direct_load::packing::child_env());
@@ -52,7 +52,7 @@ pub(crate) fn launcher_command(launch: &str, pci: &str, module: Option<u8>, own:
 /// This program as a worker for the load `cfg`, on the card it names.
 pub fn program(cfg: &EngineConfig) -> Result<Command, String> {
     let Some(list) = cfg.cards.as_deref() else {
-        let mut cmd = gaudium_base::environment::child(Command::new("/proc/self/exe"));
+        let mut cmd = Command::new("/proc/self/exe");
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         cmd.envs(crate::engine::direct_load::packing::child_env());
         return Ok(cmd);

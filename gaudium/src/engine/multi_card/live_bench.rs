@@ -429,7 +429,7 @@ pub(crate) fn spawn_with_grant(
     let mut cmd = if let (Some(ig_root), Some(mod_id)) = (std::env::var_os("IG_ROOT"), info.module_id) {
         let igs = Path::new(&ig_root).join("bin").join("igs");
         if igs.is_file() {
-            let mut c = gaudium_base::environment::child(Command::new(igs));
+            let mut c = Command::new(igs);
             c.arg("with")
                 .arg(format!("m{mod_id}"))
                 .arg("--")
@@ -438,12 +438,12 @@ pub(crate) fn spawn_with_grant(
                 .arg(sock_path);
             c
         } else {
-            let mut c = gaudium_base::environment::child(Command::new(exe));
+            let mut c = Command::new(exe);
             c.arg(worker_flag).arg(sock_path);
             c
         }
     } else {
-        let mut c = gaudium_base::environment::child(Command::new(exe));
+        let mut c = Command::new(exe);
         c.arg(worker_flag).arg(sock_path);
         c
     };

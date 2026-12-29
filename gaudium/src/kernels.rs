@@ -5,8 +5,8 @@
 //! `GAUDIUM_KERNELS`), and computes build-path-independent kernel ELF hashes (via
 //! [`crate::synapse::recipe_cache::hash_tpc_elf_normalized`]) for recipe cache fingerprinting.
 
-use gaudium_base::environment::ScalImages;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::synapse::recipe_cache::{elf_text_sha256_hex, hash_tpc_elf_normalized, sha256_hex};
@@ -443,70 +443,13 @@ pub struct KernelEnv {
     pub present_elfs: BTreeMap<String, PathBuf>,
 }
 
-// A Direct-only server freezes startup too. Only successful graph setup
-// lets an isolated workspace probe inherit the parent's graph settings.
-static SERVER_GRAPH_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
 impl KernelEnv {
-    // TODO(rusty-bends-overhaul): only graph settings for the same directory can be inherited by a workspace probe.
-    pub(crate) fn server_configured_for(dir: &Path) -> bool {
-        SERVER_GRAPH_DIR.get().is_some_and(|ready| ready == dir)
-    }
-
-    pub(crate) fn configure_for_server(kernels_dir: &Path, stock_in_process: bool) -> Result<(), String> {
-        let env = Self::configure(kernels_dir, Some(stock_in_process))?;
-        SERVER_GRAPH_DIR.set(env.kernels_dir).map_err(|_| "server graph already configured".into())
-    }
-
     /// Configures process environment variables (`GC_KERNEL_PATH`, `HABANA_*`, `GAUDIUM_*_ELF`)
     /// from `kernels_dir`. MUST be called **before** `SynapseApi::load()` / `synInitialize()`
     /// while the process is single-threaded.
     ///
     /// Existing explicitly-set `GAUDIUM_*_ELF` variables are preserved so A/B overrides still work.
     pub fn configure_from_dir(kernels_dir: &Path) -> Result<Self, String> {
-        Self::configure(kernels_dir, None)
-    }
-
-    fn configure(kernels_dir: &Path, server_stock: Option<bool>) -> Result<Self, String> {
-        let env = Self::resolve_from_dir(kernels_dir)?;
-        let images = ScalImages::for_graph(DEFAULT_SCAL_BIN_PATH, server_stock.unwrap_or(false));
-        let settings = env.settings(images);
-        let before = server_stock.map(|_| images.before_graph(&settings));
-        // SAFETY: exclusive startup before loading Synapse. Server loads
-        // after startup can only confirm the frozen settings.
-        unsafe { gaudium_base::environment::install(&settings)? };
-        if let Some(before) = before {
-            before.freeze_for_server()?;
-        }
-
-        Ok(env)
-    }
-
-    fn settings(&self, images: ScalImages) -> Vec<(&str, &std::ffi::OsStr)> {
-        let mut settings = vec![("GC_KERNEL_PATH", std::ffi::OsStr::new(&self.gc_kernel_path))];
-        if let Some(setting) = images.graph_default() {
-            settings.push(setting);
-        }
-        if std::env::var_os("HABANA_PLUGINS_LIB_PATH").is_none() && Path::new(DEFAULT_PLUGINS_LIB_PATH).is_dir() {
-            settings.push(("HABANA_PLUGINS_LIB_PATH", std::ffi::OsStr::new(DEFAULT_PLUGINS_LIB_PATH)));
-        }
-
-        settings.extend(self.present_elfs.iter().map(|(k, v)| (k.as_str(), v.as_os_str())));
-        settings
-    }
-
-    /// A probe on a Direct-only server also needs the resolved graph settings.
-    /// An existing graph server already has its exact selection, including
-    /// the case where an in-process stock image opener prevented inference.
-    pub(crate) fn configure_probe(&self, cmd: &mut gaudium_base::process::Command) {
-        if !Self::server_configured_for(&self.kernels_dir) {
-            cmd.envs(self.settings(ScalImages::for_probe(DEFAULT_SCAL_BIN_PATH)));
-        }
-    }
-
-    /// Admission can inspect kernels and fingerprint graphs without changing
-    /// the environment that Direct workers and queue commands must inherit.
-    pub(crate) fn resolve_from_dir(kernels_dir: &Path) -> Result<Self, String> {
         if !kernels_dir.is_dir() {
             return Err(format!(
                 "kernels directory does not exist: {}",
@@ -573,6 +516,20 @@ impl KernelEnv {
                 present_elfs.insert(env_var, p);
             }
         }
+
+        let mut settings = vec![("GC_KERNEL_PATH", OsStr::new(&gc_kernel_path))];
+        for (key, dir) in [
+            ("HABANA_SCAL_BIN_PATH", DEFAULT_SCAL_BIN_PATH),
+            ("HABANA_PLUGINS_LIB_PATH", DEFAULT_PLUGINS_LIB_PATH),
+        ] {
+            if std::env::var_os(key).is_none() && Path::new(dir).is_dir() {
+                settings.push((key, OsStr::new(dir)));
+            }
+        }
+        settings.extend(present_elfs.iter().map(|(key, path)| (key.as_str(), path.as_os_str())));
+        // SAFETY: Called during single-threaded CLI/engine initialization before Synapse spawns threads.
+        // (a later check of the same kernels in a running server writes nothing)
+        unsafe { gaudium_base::environment::install(&settings)? };
 
         Ok(Self {
             kernels_dir: kernels_dir.to_path_buf(),
@@ -647,71 +604,9 @@ impl KernelEnv {
     }
 }
 
-/// Exercise the worker and control launchers in fresh server processes.
-/// Freeze the graph selection without mutating libc in a test harness.
-#[cfg(test)]
-pub(crate) fn mixed_server_child(test: &str) -> bool {
-    use std::process::Command;
-    const KEY: &str = "HABANA_SCAL_BIN_PATH";
-    if std::env::var_os("MIXED_SERVER_CHILD").is_none() {
-        for value in [None, Some(""), Some("."), Some("/private/images")] {
-            let mut child = Command::new(std::env::current_exe().unwrap());
-            child.args(["--exact", test, "--nocapture"])
-                .env_clear()
-                .env("MIXED_SERVER_CHILD", "1")
-                .env("SCAL_CFG_OVERRIDE_PATH", "stock.json");
-            if let Some(value) = value {
-                child.env(KEY, value);
-            }
-            let result = child.output().unwrap();
-            assert!(result.status.success(), "{result:?}");
-            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
-        }
-        return false;
-    }
-
-    let images = ScalImages::for_graph(".", false);
-    let settings: Vec<_> = images.graph_default().into_iter().collect();
-    images.before_graph(&settings).freeze_for_server().unwrap();
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn resolving_graph_kernels_for_admission_leaves_the_environment_untouched() {
-        // In the child all settings already match, so installation never
-        // mutates libc under the test harness. Freezing is process-local.
-        if let Some(dir) = std::env::var_os("GRAPH_SETUP_CHILD") {
-            let dir = PathBuf::from(dir);
-            assert!(!KernelEnv::server_configured_for(&dir));
-            KernelEnv::configure_for_server(&dir, true).unwrap();
-            assert!(KernelEnv::server_configured_for(&dir));
-            assert!(!KernelEnv::server_configured_for(&dir.join("other")));
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("gaudium-resolve-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let glue = dir.join("libgaudium_tpc.so");
-        std::fs::write(&glue, []).unwrap();
-        let original = std::env::var_os("GC_KERNEL_PATH");
-        let resolved = KernelEnv::resolve_from_dir(&dir).unwrap();
-        assert!(resolved.gc_kernel_path.starts_with(glue.to_str().unwrap()));
-        assert_eq!(std::env::var_os("GC_KERNEL_PATH"), original);
-        assert!(!KernelEnv::server_configured_for(&dir));
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "kernels::tests::resolving_graph_kernels_for_admission_leaves_the_environment_untouched"])
-            .env_clear()
-            .env("GRAPH_SETUP_CHILD", &dir)
-            .env("GC_KERNEL_PATH", resolved.gc_kernel_path)
-            .env("HABANA_PLUGINS_LIB_PATH", "/original")
-            .output().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
-        assert!(child.status.success(), "{child:?}");
-        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
-    }
 
     #[test]
     fn elf_mappings_include_qwen3_g8q4_and_qwen35_and_gemma4() {

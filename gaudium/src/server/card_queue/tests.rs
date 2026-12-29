@@ -241,28 +241,6 @@ pub(crate) fn test_config(d: &Path) -> CardQueueConfig {
     }
 }
 
-#[test]
-fn queue_commands_start_with_the_pre_graph_environment() {
-    const TEST: &str = "server::card_queue::tests::queue_commands_start_with_the_pre_graph_environment";
-    const KEY: &str = "HABANA_SCAL_BIN_PATH";
-    if !crate::kernels::mixed_server_child(TEST) {
-        return;
-    }
-    let d = dir("queue-environment");
-    let mut cfg = test_config(&d);
-    cfg.tool = "/usr/bin/env".into();
-    let mut command = cfg.command();
-    let original = std::env::var(KEY).ok();
-    // The parent harness never mutates libc. Check the explicit removal
-    // that cancels inheritance in the real server, then execute the tool.
-    assert_eq!(command.get_envs().any(|(k, v)| k == KEY && v.is_none()), original.is_none());
-    let result = command.output().unwrap();
-    assert!(result.status.success());
-    let vars = String::from_utf8(result.stdout).unwrap();
-    assert_eq!(vars.lines().find_map(|s| s.strip_prefix("HABANA_SCAL_BIN_PATH=")), original.as_deref());
-    fs::remove_dir_all(d).unwrap();
-}
-
 pub(crate) fn grant_test_turn(q: &CardQueue) {
     let mut g = q.lock();
     g.member.apply(CsEvent::CsEvWant);

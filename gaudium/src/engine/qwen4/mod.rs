@@ -74,8 +74,6 @@ use crate::engine::qwen4_ple_cache::Batch as PleBatch;
 mod readout;
 pub mod ref_twin;
 mod vision;
-#[doc(hidden)]
-pub mod workspace;
 
 pub(crate) use mtp::Q4_MTP_DEFAULT_WIDTHS;
 
@@ -162,19 +160,6 @@ fn q4_tile_at(pos: u64, left: u64, max_tile: u64) -> u64 {
 /// and the active-chunk bucket its full-attention layers read (`ensure_tile`).
 fn q4_tile_key(pos: u64, t: u64, nch: u64) -> (u64, u64) {
     (t, crate::verified::q4_qsa_active_chunks(pos + t, KV_CHUNK, nch))
-}
-
-/// Every prefill recipe key a prompt of up to `max_prompt` rows asks for, with tiles of up to
-/// `max_tile` rows and `nch` cache chunks: what `--build-cache` compiles.
-fn q4_prefill_keys(max_prompt: u64, max_tile: u64, nch: u64) -> BTreeSet<(u64, u64)> {
-    crate::engine::prefill_shapes::every_prompt(
-        max_prompt,
-        crate::engine::prefill_shapes::Starts::Zero { cap: max_tile },
-        |pos, left| {
-            let t = q4_tile_at(pos, left, max_tile);
-            (t, q4_tile_key(pos, t, nch))
-        },
-    )
 }
 
 /// Cache rows of a context of `max_ctx` prompt rows (whole KV chunks) with `slack` rows of
@@ -2674,8 +2659,6 @@ pub(in crate::engine::qwen4) fn resolve_q4_formats(
 enum Q4Run {
     /// Opens the card and loads the model.
     Load,
-    /// Compiles the recipes and prints the memory plan, without the card.
-    Plan,
     /// The server's check before it starts: no card, nothing compiled.
     Launch { card_hbm_bytes: Option<u64> },
 }
@@ -2683,7 +2666,6 @@ enum Q4Run {
 /// What a pass through the load's steps ends with.
 enum Q4Done {
     Engine(Box<Qwen4Engine>),
-    Planned,
     Launch(crate::engine::LaunchCheck),
 }
 
@@ -2696,6 +2678,38 @@ fn recipe_cache_of(cfg: &EngineConfig) -> RecipeCache {
     } else {
         RecipeCache::from_env()
     }
+}
+
+/// The largest workspace among those of `graphs` whose recipe is in the recipe cache already,
+/// read without the card and without compiling anything. 0 when none is cached, when the load
+/// runs without a cache, or when the SynapseAI library cannot be used here. A load takes these
+/// same recipes from the cache, so its shared workspace is at least this large.
+fn cached_workspace_bytes<'a>(
+    cfg: &EngineConfig,
+    graphs: impl Iterator<Item = &'a GraphBuilder>,
+) -> u64 {
+    let cache = recipe_cache_of(cfg);
+    if !cache.is_enabled() {
+        return 0;
+    }
+    let Ok(api) = SynapseApi::load_default() else {
+        return 0;
+    };
+    let api = Arc::new(api);
+    let driver_version = api.driver_version().unwrap_or_else(|_| "unknown".into());
+    // declared before every recipe: recipes drop before the session
+    let Ok(_session) = CompileSession::open(Arc::clone(&api)) else {
+        return 0;
+    };
+    graphs
+        .filter_map(|g| {
+            g.load_cached(&api, &cache, &driver_version)
+                .ok()
+                .flatten()
+        })
+        .map(|r| r.ws_size)
+        .max()
+        .unwrap_or(0)
 }
 
 /// The start check's memory verdict (`verified::q4_launch_plan_fits`): the smallest plan a load
@@ -2770,7 +2784,7 @@ fn launch_verdict(
             let pos = room / per_pos / KV_CHUNK * KV_CHUNK;
             let ctx = pos.saturating_sub(slack) / KV_CHUNK * KV_CHUNK;
             if ctx >= KV_CHUNK {
-                format!("a context of about {ctx} or less fits {n_lanes} lanes (--build-cache prints the exact plan)")
+                format!("a context of about {ctx} or less fits {n_lanes} lanes")
             } else {
                 format!("no context fits {n_lanes} lanes of this model")
             }
@@ -2849,18 +2863,13 @@ impl Qwen4Engine {
         }
     }
 
-    /// Compiles every recipe a load needs into the recipe cache and prints the memory plan,
-    /// without opening the card (it can run beside a process that holds the card).
-    pub fn build_cache(cfg: &EngineConfig) -> Result<(), String> {
-        Self::load_or_plan(cfg, Q4Run::Plan).map(|_| ())
-    }
-
     /// What a server checks before it starts, without the card and without compiling: the
     /// context is one the block selection can rank, and the smallest device-memory plan a load
     /// of `cfg` can come to fits `card_hbm_bytes`, the card's whole user HBM (`None`: no card
     /// is visible, so only the context is checked). It takes the steps of a load up to its
     /// memory plan, so it plans what the load plans, and counts the shared workspace of the
-    /// load's cached recipes in an isolated host process. `Err` is a configuration
+    /// load's recipes that are in the recipe cache already (after a load of the same
+    /// configuration that is the load's own workspace). `Err` is a configuration
     /// it could not plan; the load reports that.
     pub fn launch_check(
         cfg: &EngineConfig,
@@ -2874,7 +2883,6 @@ impl Qwen4Engine {
 
     fn load_or_plan(cfg: &EngineConfig, run: Q4Run) -> Result<Q4Done, String> {
         let t_start = Instant::now();
-        let plan_only = matches!(run, Q4Run::Plan);
         let launch = match run {
             Q4Run::Launch { card_hbm_bytes } => Some(card_hbm_bytes),
             _ => None,
@@ -2962,13 +2970,7 @@ impl Qwen4Engine {
         let mut ple = HostPle::open(&cfg.model_dir, &store, text_cfg, &ple_layers, spec.n_layers)?;
 
         // kernels and their fingerprints, before SynapseAI is loaded
-        // A launch check must never install graph defaults, even when a
-        // registry candidate requests the recipe cache and later fails.
-        let kenv = if launch.is_some() {
-            KernelEnv::resolve_from_dir(&cfg.kernels_dir)?
-        } else {
-            KernelEnv::configure_from_dir(&cfg.kernels_dir)?
-        };
+        let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
         if let Some(d) = df2.as_mut() {
             d.cfg.nvd = cfg
                 .step
@@ -3115,7 +3117,7 @@ impl Qwen4Engine {
                     spec.fp8_weights, spec.has_fp8_moe(), keep_cal, max_decode_t
                 );
             }
-        } else if mme_wave && (cfg.verbose || plan_only) {
+        } else if mme_wave && cfg.verbose {
             eprintln!(
                 "[gaudium] qwen4: Wave MME {} routed-MoE enabled (--mme-firmware)",
                 if spec.has_fp8_moe() { "FP8" } else { "BF16" }
@@ -3176,7 +3178,7 @@ impl Qwen4Engine {
             Q4LoadMode::Plain
         };
         // step taps: what the NIC-core features and the capture ask of this load, decided first
-        // as if every core answered (a plan without the card plans their buffers so); the
+        // as if every core answered (the start check plans their buffers so); the
         // device's own answer below may turn a feature off, and the graphs are then built again
         // without its tensors
         let tap_model = insight::tap_model(&spec);
@@ -3300,19 +3302,13 @@ impl Qwen4Engine {
                     &elf_hashes,
                 )
             });
-            let ws_cached = match workspace::inspect(
-                &recipe_cache_of(cfg),
-                &kenv,
+            let ws_cached = cached_workspace_bytes(
+                cfg,
                 [head_g, step_g]
                     .into_iter()
                     .chain(tile_g.graphs())
                     .chain(g_qsa_max.as_ref()),
-            ) {
-                Ok(bytes) => bytes,
-                Err(e) => return Ok(Q4Done::Launch(crate::engine::LaunchCheck::Refused(
-                    format!("cannot inspect cached recipe workspace: {e}"),
-                ))),
-            };
+            );
             return launch_verdict(
                 plan,
                 vision.as_ref(),
@@ -3331,47 +3327,28 @@ impl Qwen4Engine {
         let api =
             Arc::new(SynapseApi::load_default().map_err(|e| format!("load libSynapse.so: {e}"))?);
         let driver_version = api.driver_version().unwrap_or_else(|_| "unknown".into());
-        // declared before every recipe: recipes drop before the session
-        let _session = if plan_only {
-            Some(
-                CompileSession::open(Arc::clone(&api))
-                    .map_err(|e| format!("initialize SynapseAI (no device): {e}"))?,
-            )
-        } else {
-            None
-        };
-        if !plan_only {
-            dev_slot = Some(
-                HpuDevice::open_gaudi2_with_teardown(Arc::clone(&api), cfg.teardown_err.clone())
-                    .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
+        let dev = &*dev_slot.insert(
+            HpuDevice::open_gaudi2_with_teardown(Arc::clone(&api), cfg.teardown_err.clone())
+                .map_err(|e| format!("open Gaudi 2 device: {e}"))?,
+        );
+        if mme_wave && !dev.mme_cores().is_some_and(|m| m.supports_wait_virt_tpc_sob()) {
+            return Err(
+                "Qwen4Engine: --mme-firmware image lacks CAP_WAIT_VIRT_TPC_SOB (bit 6) required for Wave MME; update the firmware image or omit --mme-firmware"
+                    .into(),
             );
-            if mme_wave {
-                let ok = dev_slot
-                    .as_ref()
-                    .and_then(|d| d.mme_cores())
-                    .is_some_and(|m| m.supports_wait_virt_tpc_sob());
-                if !ok {
-                    return Err(
-                        "Qwen4Engine: --mme-firmware image lacks CAP_WAIT_VIRT_TPC_SOB (bit 6) required for Wave MME; update the firmware image or omit --mme-firmware"
-                            .into(),
-                    );
-                }
-            }
         }
-        let live = LiveReporter::for_device(dev_slot.as_ref(), &cfg.model_dir);
-        if let Some(dev) = dev_slot.as_ref() {
-            // the cores this device answers with: a feature whose core does not answer is off
-            // for this model beside others (or fails the load, `decide_tapped`)
-            let real = want_with(crate::engine::insight::Cores::of(dev))?;
-            let shape = |w: &Option<crate::engine::insight::Want>| {
-                w.as_ref().map(|w| (w.tensors.clone(), w.radar, w.probes.is_some()))
-            };
-            if shape(&real) != shape(&tap_want) {
-                drop(built);
-                (built, tap_lens) = build_graphs(real.as_ref())?;
-            }
-            tap_want = real;
+        let live = LiveReporter::for_device(Some(dev), &cfg.model_dir);
+        // the cores this device answers with: a feature whose core does not answer is off
+        // for this model beside others (or fails the load, `decide_tapped`)
+        let real = want_with(crate::engine::insight::Cores::of(dev))?;
+        let shape = |w: &Option<crate::engine::insight::Want>| {
+            w.as_ref().map(|w| (w.tensors.clone(), w.radar, w.probes.is_some()))
+        };
+        if shape(&real) != shape(&tap_want) {
+            drop(built);
+            (built, tap_lens) = build_graphs(real.as_ref())?;
         }
+        tap_want = real;
         let Q4LoadGraphs {
             head_g,
             step_g,
@@ -3381,12 +3358,13 @@ impl Qwen4Engine {
             mut bound_head,
             mut plan,
         } = built;
-        let prof_obj = match &dev_slot {
-            Some(d) if !cfg.step.profile.is_empty() => Some(
-                crate::synapse::profiler::Profiler::new(d.device_id(), cfg.step.profile.clone())
+        let prof_obj = if cfg.step.profile.is_empty() {
+            None
+        } else {
+            Some(
+                crate::synapse::profiler::Profiler::new(dev.device_id(), cfg.step.profile.clone())
                     .map_err(|e| format!("profiler: {e}"))?,
-            ),
-            _ => None,
+            )
         };
         let prof_bytes = match &prof_obj {
             Some(p) => {
@@ -3409,7 +3387,7 @@ impl Qwen4Engine {
             let r = gb
                 .compile(Arc::clone(&api), &cache, &driver_version)
                 .map_err(|e| format!("compile qwen4 {what} recipe: {e}"))?;
-            if cfg.verbose || plan_only {
+            if cfg.verbose {
                 eprintln!(
                     "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
                     r.name,
@@ -3422,7 +3400,7 @@ impl Qwen4Engine {
         let mut head_t1 = compile(&head_g, "readout")?;
         let mut decode_step = compile(&step_g, "decode step")?;
         drop((head_g, step_g));
-        let mut full_tile = tile_g.compile(&api, &cache, &driver_version, cfg.verbose || plan_only)?;
+        let mut full_tile = tile_g.compile(&api, &cache, &driver_version, cfg.verbose)?;
         drop(tile_g);
         if !full_tile.qsa.contains_key(&1) {
             let g_c1 = build_q4_prefill_qsa_layer_graph_mode(
@@ -3484,88 +3462,13 @@ impl Qwen4Engine {
                 &api,
                 &cache,
                 &driver_version,
-                cfg.verbose || plan_only,
+                cfg.verbose,
             )?;
             max_ws = max_ws.max(ws);
         }
         if let Some(v) = vision.as_mut() {
             max_ws =
-                max_ws.max(v.precompile(&api, &cache, &driver_version, cfg.verbose || plan_only)?);
-            if plan_only && !cfg.vision_cache_sizes.is_empty() {
-                let t0 = Instant::now();
-                let (hit, compiled, ws) =
-                    v.compile_into_cache(&api, &cache, &driver_version, &cfg.vision_cache_sizes)?;
-                eprintln!(
-                    "[gaudium] vision tower recipes of {} further image sizes: {hit} from the cache, {compiled} compiled ({:.2}s); largest workspace {:.2} MiB",
-                    cfg.vision_cache_sizes.len(),
-                    t0.elapsed().as_secs_f64(),
-                    mib(ws)
-                );
-                if ws > max_ws {
-                    return Err(format!(
-                        "a vision tower recipe of a smaller image needs a workspace of {ws} bytes, more than the {max_ws} bytes planned from the largest image"
-                    ));
-                }
-            }
-        }
-        if plan_only {
-            let compile_qsa = |t, bkt| {
-                // Size sub-tiles from the planned C = nch graph, as in `ensure_qsa_bucket`.
-                let gb = build_q4_prefill_qsa_layer_graph_mode(
-                    &spec,
-                    t,
-                    bkt * KV_CHUNK,
-                    bkt,
-                    q4_active_ctx(nch, lmax),
-                    keep_cal,
-                    mme_wave,
-                    &elf_hashes,
-                );
-                compile(&gb, &format!("full-attention layer T={t} C{bkt}"))
-            };
-            // Every (tile width, active-chunk bucket) a prompt of up to `max_ctx` rows asks for,
-            // walked with the prefill's own tile picker (`q4_tile_at`, `q4_tile_key`).
-            let keys = q4_prefill_keys(max_ctx, prefill_tile, nch);
-            let mut widths: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-            for &(t, bkt) in &keys {
-                widths.entry(t).or_default().push(bkt);
-            }
-            for (&t, buckets) in &widths {
-                let mut have: BTreeSet<u64> = BTreeSet::new();
-                if t == prefill_tile {
-                    have.extend(full_tile.qsa.keys().copied());
-                } else {
-                    // `ensure_tile` builds a width's graphs with the bucket of its first launch;
-                    // only the full-attention layer depends on it, and every bucket is compiled.
-                    let r = TileGraphs::build_mode(
-                        &spec,
-                        t,
-                        lmax,
-                        nch,
-                        buckets[0],
-                        !ple_layers.is_empty(),
-                        df2.is_some(),
-                        mtp_cfg.is_some() || mtp_gate,
-                        vision.is_some(),
-                        keep_cal,
-                        mme_wave,
-                        &elf_hashes,
-                    )
-                    .compile(&api, &cache, &driver_version, cfg.verbose || plan_only)?;
-                    max_ws = max_ws.max(r.max_ws());
-                    have.extend(r.qsa.keys().copied());
-                    if let Some(d) = df2.as_ref() {
-                        let ctx = dflash2::build_ctx_graph(&spec, &d.cfg, t, lmax, &elf_hashes)
-                            .compile(Arc::clone(&api), &cache, &driver_version)
-                            .map_err(|e| format!("compile dflash2 ctx T={t}: {e}"))?;
-                        max_ws = max_ws.max(ctx.ws_size);
-                    }
-                }
-                for &bkt in buckets.iter().filter(|b| !have.contains(b)) {
-                    max_ws = max_ws.max(compile_qsa(t, bkt)?.ws_size);
-                }
-            }
-            crate::engine::prefill_shapes::report("qwen4", max_ctx, keys.len(), &[]);
+                max_ws.max(v.precompile(&api, &cache, &driver_version, cfg.verbose)?);
         }
         let lane_head = std::cell::Cell::new(crate::engine::lm_head::BoundHead::default());
         let lane_plan = if n_lanes > 1 {
@@ -3608,7 +3511,6 @@ impl Qwen4Engine {
                 &cache,
                 &driver_version,
                 cfg.verbose,
-                plan_only,
                 !cfg.step.profile.is_empty(),
                 tap_want.as_ref().map_or(&[][..], |w| &w.tensors[..]),
             )?;
@@ -3620,7 +3522,7 @@ impl Qwen4Engine {
         bound_head.merge(lane_head.get());
         bound_head.check(&spec)?;
         let ws_bytes = planned_bytes(max_ws.max(MIN_SHARED_WORKSPACE_BYTES))?;
-        if cfg.verbose || plan_only {
+        if cfg.verbose {
             eprintln!(
                 "[gaudium] qwen4 recipes ready in {:.2}s (max ws {:.2} MiB)",
                 t_comp.elapsed().as_secs_f64(),
@@ -3751,24 +3653,7 @@ impl Qwen4Engine {
             gib(lane_other_bytes),
             gib(ws_bytes),
         );
-        let Some(dev_ref) = dev_slot.as_ref() else {
-            eprintln!("[gaudium] {plan_line}");
-            if ple.is_some() {
-                eprintln!("[gaudium] PLE requires at least {:.3} GiB HBM; placement resolves against free HBM and host memory at load", gib(required_ple));
-                if required_ple > 0 {
-                    mem_report.add(HbmCat::CatOther, "PLE", "required table and gather inputs", required_ple);
-                }
-            }
-            if mem_report_ok {
-                mem_report.log_plan();
-            }
-            eprintln!(
-                "[gaudium] qwen4 recipe cache built in {:.2}s",
-                t_start.elapsed().as_secs_f64()
-            );
-            return Ok(Q4Done::Planned);
-        };
-        let (free_hbm, _) = dev_ref
+        let (free_hbm, _) = dev
             .memory_info()
             .map_err(|e| format!("query HBM info: {e}"))?;
         let usable_hbm = free_hbm.saturating_sub(HBM_HEADROOM_BYTES);
@@ -4522,41 +4407,6 @@ impl Qwen4Engine {
         } else {
             crate::engine::serve_lanes_serially(self, feed)
         }
-    }
-
-    pub(super) fn decode_recipes(&self) -> Vec<crate::engine::DecodeRecipe> {
-        self.lanes
-            .as_ref()
-            .map_or_else(Vec::new, |rt| rt.deferred_steps(self.nch))
-    }
-
-    pub(super) fn prepare_decode_recipe(
-        &self,
-        job: &crate::engine::DecodeRecipe,
-    ) -> Result<crate::engine::PreparedDecodeRecipe, String> {
-        let rt = self
-            .lanes
-            .as_ref()
-            .ok_or("qwen4: no deferred batched decode recipes")?;
-        let (rows, nch, sampled) = match job {
-            crate::engine::DecodeRecipe::Lane(rows, nch, sampled) => (rows, *nch, *sampled),
-            _ => return Err("qwen4: unexpected decode recipe kind".into()),
-        };
-        crate::engine::recipe_prepare::prepare(
-            || {
-                rt.describe_deferred(
-                    &self.spec,
-                    self.lmax,
-                    rows,
-                    nch,
-                    sampled,
-                    &self.elf_hashes,
-                )
-            },
-            &self.dev,
-            &self.cache,
-            &self.driver_version,
-        )
     }
 
     /// Compiles the recipes of tile width `t` (with initial QSA bucket `qsa_nch`) on first use
@@ -6333,15 +6183,6 @@ impl GenEngine for Qwen4Engine {
         Some(self.dev.device_id())
     }
 
-    fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
-        Qwen4Engine::decode_recipes(self)
-    }
-    fn prepare_decode_recipe(
-        &self,
-        job: &super::DecodeRecipe,
-    ) -> Result<super::PreparedDecodeRecipe, String> {
-        Qwen4Engine::prepare_decode_recipe(self, job)
-    }
     fn lanes(&self) -> usize {
         Qwen4Engine::lanes(self)
     }
@@ -6593,54 +6434,6 @@ pub(in crate::engine) mod tests {
         assert_eq!(decompose_prefill_tiles(7, 64).unwrap(), vec![4, 1, 1, 1]);
     }
 
-    /// The build's key set holds every `(tile width, active-chunk bucket)` the prefill launches,
-    /// for every prompt length up to the context, with no drafter, the MTP head and a DFlash2
-    /// block of position slack, and for each planned tile. Lanes run the same `prefill_begin` /
-    /// `prefill_tile` of the one engine, so a lane count changes nothing here. And it holds
-    /// nothing a prompt does not launch.
-    #[test]
-    fn build_cache_keys_are_every_key_a_prompt_launches() {
-        let mtp = crate::core::qwen4::q4_mtp_slack_rows_checked(3).unwrap();
-        for (max_ctx, tile) in [
-            (KV_CHUNK, 2048u64),
-            (KV_CHUNK, 64),
-            (3 * KV_CHUNK, 512),
-            (5 * KV_CHUNK, 2048),
-            (12 * KV_CHUNK, 2048),
-        ] {
-            for slack in [0, mtp, 16] {
-                let nch = q4_kv_rows(max_ctx, slack) / KV_CHUNK;
-                let keys = q4_prefill_keys(max_ctx, tile, nch);
-                let mut launched = BTreeSet::new();
-                for n in 1..=max_ctx {
-                    let mut pos = 0u64;
-                    for t in decompose_prefill_tiles(n, tile).unwrap() {
-                        let k = q4_tile_key(pos, t, nch);
-                        assert!(keys.contains(&k), "ctx {max_ctx} tile {tile} slack {slack} n {n}: {k:?}");
-                        launched.insert(k);
-                        pos += t;
-                    }
-                }
-                assert_eq!(keys, launched, "ctx {max_ctx} tile {tile} slack {slack}");
-            }
-        }
-    }
-
-    /// What the build used to miss: the full tile and the narrow tiles in the buckets between
-    /// the first and the widest chunked one, and narrow tiles in each gathered bucket.
-    #[test]
-    fn build_cache_keys_reach_every_bucket_a_long_prompt_runs_in() {
-        let max_ctx = 64 * KV_CHUNK;
-        let nch = q4_kv_rows(max_ctx, 16) / KV_CHUNK;
-        assert_eq!(nch, 65);
-        let keys = q4_prefill_keys(max_ctx, 2048, nch);
-        for bkt in [1, 2, 4, 8, nch] {
-            assert!(keys.contains(&(2048, bkt)), "full tile C{bkt}");
-            assert!(keys.contains(&(1, bkt)), "T1 C{bkt}");
-        }
-        assert!(keys.iter().all(|&(t, b)| t <= 2048 && [1, 2, 4, 8, nch].contains(&b)));
-    }
-
     /// What protects the gathered-QSA workspace of a long prompt: every tile past the chunked
     /// limit is at most the planned tile, and its gathered sub-tile in the bucket it runs in is no
     /// wider than the planned graph's (the review of #329, item 5).
@@ -6671,17 +6464,22 @@ pub(in crate::engine) mod tests {
         }
     }
 
-    /// A one-chunk prompt with MTP has two chunks of positions. Its cache
-    /// entries must match the graphs that `ensure_tile` builds on demand.
+    /// A one-chunk prompt with MTP has two chunks of positions. Wherever a narrow tile of it
+    /// lies, `ensure_tile` builds the same graphs.
     #[test]
-    fn offcard_narrow_tiles_match_the_recipe_a_first_chunk_tail_launches() {
+    fn a_narrow_tile_of_a_one_chunk_prompt_has_one_recipe() {
         let spec = spec_35b();
         let (max_ctx, lmax, nch) = (KV_CHUNK, 2 * KV_CHUNK, 2u64);
         let init = nch.min(Q4_QSA_CHUNKED_MAX_CHUNKS);
-        let keys = q4_prefill_keys(max_ctx, Q4_MAX_PREFILL_TILE, nch);
         let first = 1;
         // every narrow tile of a one-chunk prompt runs in bucket 1 only
-        assert!(keys.iter().filter(|k| k.0 < Q4_MAX_PREFILL_TILE).all(|k| k.1 == first));
+        for n in 1..=max_ctx {
+            let mut pos = 0u64;
+            for t in decompose_prefill_tiles(n, Q4_MAX_PREFILL_TILE).unwrap() {
+                assert!(t == Q4_MAX_PREFILL_TILE || q4_tile_key(pos, t, nch) == (t, first), "{n} rows, T={t} at {pos}");
+                pos += t;
+            }
+        }
         let tile = |t: u64, qsa_nch: u64| {
             TileGraphs::build_mode(
                 &spec,
@@ -7137,7 +6935,7 @@ pub(in crate::engine) mod tests {
         assert!(why.contains(&format!("ranks at most {QSA_SELECT_MAX_BLOCKS}")), "{why}");
         assert!(why.contains(&format!("use --max-ctx {top} or less")), "{why}");
         // the load refuses the same plan with the same words
-        assert_eq!(Qwen4Engine::build_cache(&cfg).unwrap_err(), why);
+        assert_eq!(Qwen4Engine::load(&cfg).err(), Some(why));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

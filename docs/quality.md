@@ -252,14 +252,16 @@ and 90 % is asked of the framed texts instead. The reference fails only on a mis
 ## Running it
 
 ```bash
-# compile the recipes first, without the card
-tools/quality/quality.py --models <models dir> --kernels <kernel build dir> --cache-dir <recipe cache> \
-    --gaudium <gaudium binary> --build-cache [--full]
-# the card run (nothing else may hold the card)
-tools/quality/quality.py --models <models dir> --kernels <kernel build dir> --cache-dir <recipe cache> \
+# print the exact Direct commands first, without opening the card
+tools/quality/quality.py --models <models dir> --kernels <kernel build dir> --h6 <H6 file> \
+    --gaudium <gaudium binary> --dry-run [--full]
+# the card run (nothing else may hold the card; GAUDIUM_H6 may replace --h6)
+tools/quality/quality.py --models <models dir> --kernels <kernel build dir> --h6 <H6 file> \
     --gaudium <gaudium binary> [--full] [--variants bf16,fp8] [--out <dir>]
 ```
 
+Direct engines compile no Synapse recipes, so `--build-cache` is retired and refused with an error;
+use `gaudium --fp8-pack` offline when pre-packing FP8 matrices.
 The needle prompts and token files are made first with the model's own tokenizer
 (`gaudium --tokenize`, no card). It prints a Markdown table, writes `score.json` and every
 process's log under `--out` (default `quality-out/<UTC time>/`), and exits 1 when a variant is

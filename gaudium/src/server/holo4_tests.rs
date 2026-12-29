@@ -234,7 +234,7 @@ fn indexed_mtp_requires_the_head_shards_for_both_exports() {
         let check = |present: bool| {
             assert_eq!(qwen3::open_weights(&dir, draft.spec.as_ref(), false).is_ok(), present);
             assert_eq!(formats::has_mtp_head(&dir, family), present, "{family:?}");
-            let refused = launch_checks(&cfg, None, None, || Ok(())).unwrap();
+            let refused = launch_checks(&cfg, None, None).unwrap();
             assert_eq!(refused.contains_key("draft"), !present, "{family:?}: {refused:?}");
             assert!(!refused.contains_key("target"));
         };

@@ -162,7 +162,7 @@ fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str
         // --generate. The opener verifies the SCAL patch and firmware before
         // device acquisition. A Qwen3 stock deployment takes no private images.
         for key in ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"] {
-            if let Some(path) = gaudium_base::environment::child_value(key, get(key)) {
+            if let Some(path) = get(key) {
                 command.env(key, path);
             }
         }
@@ -213,7 +213,7 @@ pub(crate) fn preflight(h6: &Path, profile: &Path) -> Result<(), String> {
 // TODO(rusty-bends-overhaul): lanes without a profile are served only if their worker's own offline
 // check of the firmware passes.
 pub(crate) fn preflight_lanes() -> Result<(), String> {
-    let run = gaudium_base::environment::child(Command::new("/proc/self/exe"))
+    let run = Command::new("/proc/self/exe")
         .args(["--q4-nic-profile", "preflight-lanes"])
         .stdin(Stdio::null())
         .output()
@@ -554,30 +554,30 @@ impl GenEngine for Worker {
     }
 }
 
-/// Exercise the actual allowlist and profile selection in a child, without
-/// changing the test runner's process-wide settings.
+/// A setting that stays behind would compare a switched-off run with itself.
 #[cfg(test)]
 #[test]
-fn report_settings_and_the_selected_card_reach_the_worker() {
-    use crate::engine::{direct_experts::reports, direct_load::packing};
-    use crate::media::probe::{ACCEL_INDEX_ENV, CARD_CONTROL_ENV};
-    let settings = [
-        (reports::ENV, "1"),
-        (packing::ENV, "7"),
-        (ACCEL_INDEX_ENV, "3"),
-        (CARD_CONTROL_ENV, "scan:/tmp/none"),
-    ];
-    let mut child = settings_from(Command::new("/usr/bin/env"), Some(Path::new("/profile")), |key| {
-        settings.iter().find(|(k, _)| *k == key).map(|(_, v)| (*v).into())
-    });
-    let out = child.output().unwrap();
-    assert!(out.status.success());
-    let env = String::from_utf8(out.stdout).unwrap();
-    for (key, value) in settings.into_iter().chain([
-        ("SCAL_CFG_OVERRIDE_PATH", "/profile/config.json"),
-        ("HABANA_SCAL_BIN_PATH", "/profile/images"),
-    ]) {
-        let pair = format!("{key}={value}");
-        assert!(env.lines().any(|line| line == pair), "{key}");
+fn the_switch_of_the_reports_reaches_the_worker() {
+    use crate::engine::direct_experts::reports::ENV;
+    assert_eq!(ENV, "GAUDIUM_DIRECT_MME_REPORTS");
+    // (what a server without the setting does as well)
+    std::env::set_var(ENV, "1");
+    assert!(command(None).get_envs().any(|(key, value)| key == ENV && value.is_some_and(|v| v == "1")));
+}
+
+/// A worker that does not get these would not know which of several cards is its own.
+#[cfg(test)]
+#[test]
+fn the_card_of_the_server_reaches_the_worker() {
+    // (no other test reads the control node's name: it is put back at once)
+    for (key, value) in [(crate::media::probe::ACCEL_INDEX_ENV, "3"), (crate::media::probe::CARD_CONTROL_ENV, "scan:/tmp/none")] {
+        let before = std::env::var_os(key);
+        std::env::set_var(key, value);
+        let passed = command(None).get_envs().any(|(k, v)| k == key && v.is_some_and(|v| v == value));
+        match before {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        }
+        assert!(passed, "{key}");
     }
 }

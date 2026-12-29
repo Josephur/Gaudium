@@ -4,7 +4,6 @@ use gaudium_both::{environment, process::Command};
 use std::ffi::{c_char, CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 
-const THREADS: &str = "GAUDIUM_LOAD_THREADS";
 const CONFIG: &str = "SCAL_CFG_OVERRIDE_PATH";
 const IMAGES: &str = "HABANA_SCAL_BIN_PATH";
 const DEBUG: &str = "HABANA_SCAL_DEBUG_BIN_PATH";
@@ -96,101 +95,13 @@ fn exercise() {
     assert!(status.success());
     check(DEBUG, Some(b""));
     check(IMAGES, Some(images.as_bytes()));
-    environment::ScalImages::for_graph(".", false)
-        .before_graph(&[])
-        .freeze_for_server()
-        .unwrap();
-    install(&[(CONFIG, patch)]).unwrap();
-    assert!(install(&[(CONFIG, images)]).is_err());
+    // settings already in place are accepted again
+    install(&[(CONFIG, patch), (IMAGES, images)]).unwrap();
     check(CONFIG, Some(patch.as_bytes()));
-}
-
-// Use a real directory on every host, even without an installed SDK.
-fn mixed_server(stock_in_process: bool) {
-    let original = std::env::var_os(IMAGES);
-    let images = environment::ScalImages::for_graph(".", stock_in_process);
-    let mut settings = vec![
-        ("GC_KERNEL_PATH", OsStr::new("graph")),
-        ("HABANA_PLUGINS_LIB_PATH", OsStr::new("plugins")),
-    ];
-    if let Some(setting) = images.graph_default() {
-        settings.push(setting);
-    }
-    let before = images.before_graph(&settings);
-    install(&settings).unwrap();
-    before.freeze_for_server().unwrap();
-    environment::finish_server_startup().unwrap();
-    let lazy = environment::ScalImages::for_graph(".", false);
-    assert_eq!(lazy.graph_default(), images.graph_default());
-    install(&settings).unwrap();
-    let mut expected = original.as_deref().map(OsStr::as_bytes);
-    if !stock_in_process && expected.is_none() {
-        expected = Some(b".");
-    }
-    check(IMAGES, expected);
-    check(CONFIG, Some(b"stock.json"));
-    for allowlist in [false, true] {
-        let mut child = environment::child(Command::new("/proc/self/exe"));
-        if allowlist {
-            child.env_clear();
-            for key in [CONFIG, IMAGES, "GC_KERNEL_PATH", "HABANA_PLUGINS_LIB_PATH"] {
-                if let Some(value) = environment::child_value(key, std::env::var_os(key)) {
-                    child.env(key, value);
-                }
-            }
-        }
-        child.arg("inherited");
-        if let Some(value) = original.as_ref() {
-            child.arg(value);
-        }
-        assert!(child.status().unwrap().success());
-        check(IMAGES, expected);
-        check("GC_KERNEL_PATH", Some(b"graph"));
-        check("HABANA_PLUGINS_LIB_PATH", Some(b"plugins"));
-    }
-    // The CLI override belongs to a worker. A subsequent ordinary child
-    // still inherits the original setting, in both runtime environments.
-    let mut worker = environment::child(Command::new("/proc/self/exe"));
-    worker.env(THREADS, "7").arg("threads").arg("7");
-    assert!(worker.status().unwrap().success());
-    check(THREADS, Some(b"3"));
-    let mut ordinary = Command::new("/proc/self/exe");
-    assert!(ordinary.arg("threads").arg("3").status().unwrap().success());
-    let mut staged = environment::child(Command::new("/proc/self/exe"));
-    staged
-        .env(CONFIG, "profile/config.json")
-        .env(IMAGES, OsStr::from_bytes(b"child\xff"));
-    assert!(staged.arg("worker").status().unwrap().success());
-    check(IMAGES, expected);
-    check(CONFIG, Some(b"stock.json"));
 }
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
-        Some("threads") => check(THREADS, Some(std::env::args().nth(2).unwrap().as_bytes())),
-        Some("direct") => {
-            environment::finish_server_startup().unwrap();
-            assert!(install(&[("GC_KERNEL_PATH", OsStr::new("graph"))]).is_err());
-            check("GC_KERNEL_PATH", Some(b"original\xff"));
-            let mut child = environment::child(Command::new("/proc/self/exe"));
-            child.arg("inherited");
-            if let Some(value) = std::env::var_os(IMAGES) {
-                child.arg(value);
-            }
-            assert!(child.status().unwrap().success());
-        }
-        Some("mixed") => mixed_server(false),
-        Some("images") => mixed_server(true),
-        Some("inherited") => {
-            check(CONFIG, Some(b"stock.json"));
-            check(
-                IMAGES,
-                std::env::args().nth(2).as_deref().map(str::as_bytes),
-            );
-            check(DEBUG, None);
-            check("GC_KERNEL_PATH", Some(b"original\xff"));
-            check("HABANA_PLUGINS_LIB_PATH", Some(b""));
-        }
         Some("worker") => {
             check(CONFIG, Some(b"profile/config.json"));
             check(IMAGES, Some(b"child\xff"));
@@ -206,22 +117,6 @@ fn main() {
                 .status()
                 .unwrap();
             assert!(status.success());
-            for mode in ["direct", "mixed", "images"] {
-                for initial in [None, Some(""), Some("."), Some("/private/images")] {
-                    let mut parent = Command::new("/proc/self/exe");
-                    parent
-                        .arg(mode)
-                        .env_clear()
-                        .env(THREADS, "3")
-                        .env(CONFIG, "stock.json")
-                        .env("GC_KERNEL_PATH", OsStr::from_bytes(b"original\xff"))
-                        .env("HABANA_PLUGINS_LIB_PATH", "");
-                    if let Some(value) = initial {
-                        parent.env(IMAGES, value);
-                    }
-                    assert!(parent.status().unwrap().success());
-                }
-            }
             println!("environment contract passed");
         }
     }

@@ -5,7 +5,6 @@ use std::ffi::CString;
 use std::sync::Arc;
 
 use crate::core::lifecycle::RecipeGuard;
-use crate::synapse::device::HpuDevice;
 use crate::synapse::ffi::{
     syn_check, SynGeometryType, SynGraphHandle, SynNodeId, SynRecipeHandle, SynSectionHandle,
     SynTensor, SynTensorGeometry, SynUserExecOrder, SynUserProgrammability, SynapseApi,
@@ -153,26 +152,12 @@ impl GraphBuilder {
         self.refuse_failed_build()?;
         let recipe_name = self.recipe_name();
         let fp = self.fingerprint(driver_version);
-        if let Some(recipe) = self.load_cached_fp(&api, cache, &fp, true)? {
+        if let Some(recipe) = self.load_cached_fp(&api, cache, &fp)? {
             return Ok(recipe);
         }
         let writer = if cache.is_enabled() {
-            let lock = if cache.requires_writes() {
-                cache.compile_lock_until(
-                    &fp,
-                    std::time::Instant::now() + std::time::Duration::from_secs(2),
-                    crate::signals::term_requested,
-                )
-            } else {
-                cache.try_compile_lock(&fp)
-            };
-            match lock {
+            match cache.try_compile_lock(&fp) {
                 Ok(lock) => lock,
-                Err(e) if cache.requires_writes() => {
-                    return Err(SynapseError::InvalidArg(format!(
-                        "recipe cache lock for {recipe_name}: {e}"
-                    )));
-                }
                 Err(e) => {
                     eprintln!("[gaudium] recipe cache lock for {recipe_name}: {e}");
                     None
@@ -184,59 +169,17 @@ impl GraphBuilder {
         // Another writer may have published between the two observations. On contention
         // the foreground compiles immediately and uses its handle without publishing.
         if cache.is_enabled() {
-            if let Some(recipe) = self.load_cached_fp(&api, cache, &fp, true)? {
+            if let Some(recipe) = self.load_cached_fp(&api, cache, &fp)? {
                 return Ok(recipe);
             }
         }
-        if writer.is_none() && cache.requires_writes() {
-            let reason = if crate::signals::term_requested() {
-                "off-card build interrupted while waiting for a recipe writer"
-            } else {
-                "recipe cache writer still busy after two seconds; retry the off-card build"
-            };
-            return Err(SynapseError::InvalidArg(format!("{recipe_name}: {reason}")));
-        }
         let recipe = self.compile_graph(api, fp)?;
         if let Some(writer) = writer {
-            match self.save_recipe(cache, &writer, &recipe) {
-                Ok(()) => cache.mark_in_use(recipe_name, &recipe.fingerprint),
-                Err(e) if cache.requires_writes() => {
-                    return Err(SynapseError::InvalidArg(format!("save recipe {recipe_name}: {e}")));
-                }
-                Err(e) => eprintln!("[gaudium] save recipe {recipe_name}: {e}"),
+            if let Err(e) = self.save_recipe(cache, &writer, &recipe) {
+                eprintln!("[gaudium] save recipe {recipe_name}: {e}");
             }
         }
         Ok(recipe)
-    }
-
-    /// Preparation leaves cache entries evictable. It verifies existing files without
-    /// deserializing them and checks the sealed workspace before publishing a new recipe.
-    pub fn prepare_cache(
-        &self,
-        dev: &HpuDevice,
-        cache: &RecipeCache,
-        driver_version: &str,
-    ) -> Result<PreparedDecodeRecipe, SynapseError> {
-        use PreparedDecodeRecipe::*;
-        let recipe_name = self.recipe_name();
-        let cache_error = |e| SynapseError::InvalidArg(format!("recipe cache for {recipe_name}: {e}"));
-        let fp = self.fingerprint(driver_version);
-        if cache.contains_verified(recipe_name, &fp) {
-            return Ok(Cached);
-        }
-        if !cache.is_enabled() {
-            return Err(SynapseError::InvalidArg("recipe cache is disabled".into()));
-        }
-        let Some(writer) = cache.try_compile_lock(&fp).map_err(cache_error)? else {
-            return Ok(Contended);
-        };
-        if cache.contains_verified(recipe_name, &fp) {
-            return Ok(Cached);
-        }
-        let mut recipe = self.compile_graph(Arc::clone(dev.api()), fp)?;
-        recipe.bind_shared_workspace(dev)?;
-        self.save_recipe(cache, &writer, &recipe).map_err(cache_error)?;
-        Ok(Built)
     }
 
     fn save_recipe(
@@ -387,18 +330,8 @@ impl GraphBuilder {
         cache: &RecipeCache,
         driver_version: &str,
     ) -> Result<Option<CompiledRecipe>, SynapseError> {
-        self.load_cached_with_hold(api, cache, driver_version, true)
-    }
-
-    pub fn load_cached_with_hold(
-        &self,
-        api: &Arc<SynapseApi>,
-        cache: &RecipeCache,
-        driver_version: &str,
-        hold: bool,
-    ) -> Result<Option<CompiledRecipe>, SynapseError> {
         self.refuse_failed_build()?;
-        self.load_cached_fp(api, cache, &self.fingerprint(driver_version), hold)
+        self.load_cached_fp(api, cache, &self.fingerprint(driver_version))
     }
 
     fn load_cached_fp(
@@ -406,44 +339,18 @@ impl GraphBuilder {
         api: &Arc<SynapseApi>,
         cache: &RecipeCache,
         fp: &str,
-        hold: bool,
-    ) -> Result<Option<CompiledRecipe>, SynapseError> {
-        Self::load_named(api, cache, self.recipe_name(), fp, hold)
-    }
-
-    /// Inspect a fingerprint supplied by the graph planner without compiling,
-    /// pinning the recipe or changing its recency.
-    pub fn cached_workspace(
-        api: &Arc<SynapseApi>,
-        cache: &RecipeCache,
-        name: &str,
-        fp: &str,
-    ) -> Result<Option<u64>, SynapseError> {
-        Self::load_named(api, cache, name, fp, false).map(|recipe| recipe.map(|r| r.ws_size))
-    }
-
-    fn load_named(
-        api: &Arc<SynapseApi>,
-        cache: &RecipeCache,
-        recipe_name: &str,
-        fp: &str,
-        hold: bool,
     ) -> Result<Option<CompiledRecipe>, SynapseError> {
         if placement::dir().is_some() {
             return Ok(None);
         }
-        let Some(cached_path) = (if hold {
-            cache.lookup_verified(recipe_name, fp)
-        } else {
-            cache.lookup_verified_readonly(recipe_name, fp)
-        }) else {
+        let recipe_name = self.recipe_name();
+        let Some(cached_path) = cache.lookup_verified(recipe_name, fp) else {
             return Ok(None);
         };
         let cpath = CString::new(cached_path.to_string_lossy().as_bytes())
             .map_err(|e| SynapseError::InvalidArg(e.to_string()))?;
         let mut handle: SynRecipeHandle = std::ptr::null_mut();
-        // A trim in another process may remove the file after `lookup_verified` checked it: the
-        // load then fails and this is a cache miss (the caller compiles), never a partial read.
+        // Treat a deserialization failure as a cache miss, including if the file vanished after lookup.
         let st = unsafe { (api.syn_recipe_deserialize)(&mut handle, cpath.as_ptr()) };
         if st != 0 || handle.is_null() {
             return Ok(None);

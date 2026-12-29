@@ -100,7 +100,7 @@ Notes:
   with any other drafter is served text only.
 - **Sampled requests on Qwen4 MoE.** Direct can verify proposals
   with the seeded host sampler. Other backends use K = 0 for sampled requests.
-- **More detail.** `gaudium --help` ([`docs/reference.md`](docs/reference.md)) has every option
+- **More detail.** `gaudium --help-all` ([`docs/reference.md`](docs/reference.md)) has every option
   per family. `gaudium --inspect-model <dir|file.gguf>` checks a checkpoint without opening the
   card.
 
@@ -168,7 +168,7 @@ For `tools/rattle/native`, see the [native OpenRattle build and host prerequisit
 ## Running
 
 ```bash
-gaudium --help                      # every flag and environment variable
+gaudium --help-all                  # every flag and environment variable
 gaudium --version                   # the version
 gaudium                             # verified-core self-check
 gaudium --hpu-smoke                 # small live test on the card

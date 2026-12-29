@@ -442,7 +442,7 @@ impl CardQueue {
 
     /// The queue's tool, on the state directory this server reads.
     fn tool(&self) -> Command {
-        let mut c = self.cfg.command();
+        let mut c = Command::new(&self.cfg.tool);
         c.env("GAUDI_CARDLOCK_DIR", &self.cfg.dir);
         c
     }

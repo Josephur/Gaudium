@@ -1,4 +1,4 @@
-//! Model admission, lane/context/vision/drafter planning, engine config, and recipe cache build.
+//! Model admission, lane/context/vision/drafter planning and engine configuration.
 
 use super::*;
 
@@ -767,9 +767,7 @@ pub(super) fn draft_step_of(cfg: &ServerConfig, id: &str) -> crate::engine::step
     step
 }
 
-/// The one place that turns the server's options into an engine configuration: a model load and
-/// [`build_cache`] both take it from here, so the recipes one compiles are the recipes the
-/// other looks up.
+/// Resolve the server options for a load of this model.
 pub(super) fn engine_config_of(
     cfg: &ServerConfig,
     id: &str,
@@ -820,16 +818,6 @@ pub(super) fn engine_config_of(
         qcfg.vision_max_tokens = tokens;
         qcfg.vision_device = device;
         qcfg.vision_host_budget_bytes = cfg.vision_host_mb.saturating_mul(1 << 20);
-        if device == crate::verified::VisDevice::VisCard {
-            // The card tower's buffers are planned for the largest image. Its recipes are compiled
-            // at load for that size (so the shared workspace covers them); other image sizes
-            // compile on their first use and stay in the recipe cache.
-            qcfg.vision_precompile = vec![patches];
-            // `--build-cache` also compiles the sizes that usual pictures come to
-            if let Ok(Some(serve)) = vision_serve_of(cfg, id, dir, max_ctx) {
-                qcfg.vision_cache_sizes = serve.common_patch_counts();
-            }
-        }
         // audio input (the encoder's soft tokens land in the image path's feature buffer): the
         // registration's rule, so a load plans what the server advertises
         if let Ok(Some(_)) = audio_in::audio_serve_of(dir, cfg.audio_max_tokens, true) {
@@ -953,13 +941,8 @@ pub(super) fn engine_config_of(
 /// Direct model whose plan is larger than a load may use. The server starts without the refused
 /// models and says why; it does not start when no model is left. A graph model whose configuration
 /// cannot be planned here is left to its load, which reports it.
-// TODO(rusty-bends-overhaul): one refusal cannot exclude another model, and an empty admitted set fails startup.
-pub(super) fn launch_checks(
-    cfg: &ServerConfig,
-    card_hbm: Option<u64>,
-    selection: Option<&direct::Comparison>,
-    prepare_graph: impl FnOnce() -> Result<(), String>,
-) -> Result<Refusals, String> {
+// TODO(rusty-bends-overhaul): the start fails only when every model is refused.
+pub(super) fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection: Option<&direct::Comparison>) -> Result<Refusals, String> {
     use crate::engine::LaunchCheck;
     let mut refused = Refusals::new();
     // (the engine decides the NIC-core features as the server it starts in does)
@@ -992,21 +975,6 @@ pub(super) fn launch_checks(
     if refused.len() == cfg.models.len() {
         return Err(refused.into_values().collect::<Vec<_>>().join("\n"));
     }
-    // Refuse a changed trial before installing any graph settings.
-    registry::check_refusals(&refused)?;
-    // TODO(rusty-bends-overhaul): only a graph alias still eligible for a load requires glue.
-    let graph = |entry: &ModelSpecEntry| !selection.is_some_and(|c| c.direct_alias(&entry.id));
-    if cfg.models.iter().any(|entry| graph(entry) && !refused.contains_key(&entry.id)) {
-        if let Err(error) = prepare_graph() {
-            for entry in cfg.models.iter().filter(|entry| graph(entry)) {
-                refused.entry(entry.id.clone()).or_insert_with(|| format!("model '{}': {error}", entry.id));
-            }
-            registry::check_refusals(&refused)?;
-            if refused.len() == cfg.models.len() {
-                return Err(refused.into_values().collect::<Vec<_>>().join("\n"));
-            }
-        }
-    }
     for (id, why) in &refused {
         eprintln!("[server] WARNING: model '{id}' is not served, the others are: {why}");
     }
@@ -1017,13 +985,12 @@ pub(super) fn launch_checks(
 pub(super) type Refusals = std::collections::BTreeMap<String, String>;
 
 /// Whether this server serves several models: the input of the NIC-core feature decision
-/// (`nic::options::set_several_models`), set the same way by the server and by its off-card build.
+/// (`nic::options::set_several_models`).
 pub(super) fn serves_several_models(cfg: &ServerConfig) -> bool {
     cfg.models.len() > 1
 }
 
-// Validate the entire model set before an off-card build or a lazy server start.
-// A build filtered to a secondary model still uses the serving configuration.
+// Validate the entire model set before a lazy server start.
 pub(super) fn check_bucket_targets(cfg: &ServerConfig) -> Result<(), String> {
     if !crate::mme::start::started().is_some_and(|s| s.buckets_requested) {
         return Ok(());
@@ -1059,69 +1026,4 @@ pub(super) fn bucket_targets(cfg: &ServerConfig) -> Result<Vec<&str>, String> {
         return Err("--mme-buckets-v2 requires a served Qwen4-35B-A3B model".into());
     }
     Ok(ids)
-}
-
-/// `--serve ... --build-cache`: compiles the off-card set of recipes for the served models
-/// into the recipe cache without opening the card or listening. `only`
-/// limits it to those model ids. Each model takes the engine configuration a load of it takes
-/// ([`engine_config_of`]). A model family without an off-card build is skipped with a note.
-pub fn build_cache(cfg: &ServerConfig, only: &[String]) -> Result<(), String> {
-    if cfg.models.is_empty() {
-        return Err("at least one --model <dir> is required for --serve --build-cache".into());
-    }
-    if let Some(id) = only
-        .iter()
-        .find(|o| !cfg.models.iter().any(|m| &m.id == *o))
-    {
-        return Err(format!(
-            "--build-cache-only '{id}': no --model with that id"
-        ));
-    }
-    check_draft_k_target(cfg)?;
-    check_draft_format(cfg)?;
-    check_second_drafter(cfg)?;
-    check_bucket_targets(cfg)?;
-    let cache = server_recipe_cache(cfg);
-    if !cache.is_enabled() && crate::synapse::placement::dir().is_none() {
-        return Err("--serve --build-cache requires a recipe cache (--cache-dir or GAUDIUM_RECIPE_CACHE)".into());
-    }
-    reclaim_recipe_staging(&cache);
-    // the off-card build decides the NIC-core features as the server it prepares does: on a
-    // server of several models a feature a model cannot take is off for it (and its recipes are
-    // those of an engine without it), so it must not fail that model's build. The count is that
-    // of the served models, not of the ones `only` picks.
-    crate::nic::options::set_several_models(serves_several_models(cfg));
-    let mut failed: Vec<String> = Vec::new();
-    for entry in cfg
-        .models
-        .iter()
-        .filter(|m| only.is_empty() || only.contains(&m.id))
-    {
-        let max_ctx = served_max_ctx(cfg, &entry.id, &entry.dir);
-        let (qcfg, _) = engine_config_of(cfg, &entry.id, &entry.dir, max_ctx);
-        eprintln!(
-            "[server] build-cache: model '{}' at context {max_ctx}",
-            entry.id
-        );
-        let family = ModelText::open(&entry.dir)
-            .and_then(|t| t.spec())
-            .map(|s| s.family)
-            .map_err(|e| format!("model description of '{}': {e}", entry.id))?;
-        if !crate::engine::has_offcard_build(family) {
-            eprintln!(
-                "[server] build-cache: model '{}' skipped: no off-card build for family {family:?} (its recipes compile on its first load)",
-                entry.id
-            );
-            continue;
-        }
-        if let Err(e) = crate::engine::build_cache(&qcfg, &[]) {
-            eprintln!("[server] build-cache: model '{}' FAILED: {e}", entry.id);
-            failed.push(entry.id.clone());
-        }
-    }
-    if failed.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("build-cache failed for: {}", failed.join(", ")))
-    }
 }

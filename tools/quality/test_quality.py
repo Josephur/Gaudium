@@ -76,8 +76,6 @@ if "--score-rows" in a:
     (x.view(np.uint32) >> 16).astype("<u2")[: len(ids) - bool(os.environ.get("FAKE_SHORT"))].tofile(val("--score-rows"))
     sys.exit(0)
 if len(several) == 1:
-    if "--build-cache" in a and os.environ.get("FAKE_BC_FAIL"):
-        sys.exit(2)
     n = ids_in(several[0])
     if os.environ.get("FAKE_SHORT"):
         n -= 1   # a run that stopped early (a timeout drained by SIGTERM) reports what it scored
@@ -134,7 +132,7 @@ class FakeEngine(unittest.TestCase):
         os.environ.pop("FAKE_MISS", None)
 
     def tearDown(self):
-        for k in ("FAKE_MISS", "FAKE_CUT", "FAKE_HANG", "FAKE_HANG_HARD", "FAKE_SHORT", "FAKE_BC_FAIL", "FAKE_LOSES"):
+        for k in ("FAKE_MISS", "FAKE_CUT", "FAKE_HANG", "FAKE_HANG_HARD", "FAKE_SHORT", "FAKE_LOSES"):
             os.environ.pop(k, None)
         shutil.rmtree(self.tmp)
 
@@ -402,11 +400,28 @@ class QualityTests(FakeEngine):
         score = load_json(os.path.join(self.tmp, "out", "score.json"))
         self.assertEqual(score["raw"][0]["ppl"], [])
         self.assertNotIn("agree", score["raw"][0])
-        del os.environ["FAKE_SHORT"]
-        # a scoring process that fails to compile its recipes fails --build-cache
-        os.environ["FAKE_BC_FAIL"] = "1"
-        rc, out = self.run_suite("--variants", "bf16", "--build-cache")
-        self.assertEqual(rc, 1, out)
+
+    def test_build_cache_is_retired_and_h6_forwards_without_recipe_cache_env(self):
+        with self.assertRaises(SystemExit) as cm:
+            self.run_suite("--variants", "bf16", "--build-cache")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "out")))
+        prev = os.environ.get("GAUDIUM_RECIPE_CACHE")
+        os.environ["GAUDIUM_RECIPE_CACHE"] = "/legacy/recipe-cache"
+        try:
+            rc, out = self.run_suite("--variants", "bf16", "--dry-run", "--h6", "/h6/coeffs.bin")
+        finally:
+            if prev is None:
+                os.environ.pop("GAUDIUM_RECIPE_CACHE", None)
+            else:
+                os.environ["GAUDIUM_RECIPE_CACHE"] = prev
+        self.assertEqual(rc, 0, out)
+        cmds = [line for line in out.splitlines() if line.startswith("  $ ")]
+        self.assertEqual(len(cmds), 3, out)
+        for line in cmds:
+            self.assertIn("--generate", line)
+            self.assertIn("--h6 /h6/coeffs.bin", line)
+            self.assertNotIn("--cache-dir", line)
 
     def test_needles_are_deterministic_and_hold_one_passkey(self):
         a = quality.needle_text(5000, 0.5, 42424, seed=7)

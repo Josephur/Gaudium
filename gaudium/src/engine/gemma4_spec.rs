@@ -2055,68 +2055,7 @@ pub(super) fn prefill_tile_hook(eng: &mut Gemma4Engine, pos: u64, t: u64) -> Res
     res
 }
 
-/// `--build-cache`: compiles the drafter's recipes a decode launches at each chunk bucket of
-/// `buckets` (the last is the context's top bucket), and a block drafter's context recipes of the
-/// prefill tiles of `rows`. Each recipe goes to `note` and is dropped. The steps, `(t, kd)`:
-/// - a step verifies the drafts it was handed, `t - 1` of them: any count up to the widest width
-///   (a first block is narrowed by the request's budget, a step near the end of the context by
-///   its room);
-/// - it drafts one of the widths, or none (the verify-only step of a sampled decode);
-/// - near the end of the context, which only the top bucket reaches, it drafts as many as the
-///   room holds: any count up to the widest.
-///
-/// The first blocks draft any count up to the widest.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_cache_recipes(
-    rt: &G4SpecRt,
-    d: &G4Dims,
-    max_ctx: u64,
-    buckets: &[u64],
-    rows: &[u64],
-    api: &Arc<SynapseApi>,
-    cache: &RecipeCache,
-    driver_version: &str,
-    note: &mut impl FnMut(&CompiledRecipe),
-) -> Result<(), String> {
-    let compile = |gb: GraphBuilder, what: String| -> Result<CompiledRecipe, String> {
-        gb.compile(Arc::clone(api), cache, driver_version)
-            .map_err(|e| format!("compile {what}: {e}"))
-    };
-    for &nch in buckets {
-        for job in rt.decode_jobs(nch, buckets.last() == Some(&nch)) {
-            let graph = rt.decode_graph(d, max_ctx, &job).expect("Gemma 4 drafter recipe");
-            note(&compile(graph, format!("{job:?}"))?);
-        }
-    }
-    if let G4Drafter::DFlash(c) = &rt.cfg.drafter {
-        for &t in rows {
-            note(&compile(
-                dflash::build_ctx_graph(d, c, t, max_ctx, rt.cfg.df_ring(), &rt.cfg.elf_hashes),
-                format!("drafter context T={t}"),
-            )?);
-        }
-    }
-    Ok(())
-}
-
 impl G4SpecRt {
-    pub(super) fn decode_jobs(&self, nch: u64, top: bool) -> Vec<crate::engine::DecodeRecipe> {
-        use crate::engine::DecodeRecipe::*;
-        let kmax = self.cfg.ks.iter().copied().max().unwrap_or(0);
-        let steps = build_steps(&self.cfg.ks, top)
-            .into_iter()
-            .filter(|&(t, kd)| !self.steps.contains_key(&(t, kd, nch)))
-            .map(|(t, kd)| GemmaVerify(t, kd, nch));
-        let blocks = (1..=kmax).filter_map(|kd| {
-            let key = Self::blk0_key(&self.cfg.drafter, kd, nch);
-            if matches!(self.cfg.drafter, G4Drafter::DFlash(_)) && nch != key.1 {
-                return None;
-            }
-            (!self.blk0.contains_key(&key)).then_some(GemmaDraft(key.0, key.1))
-        });
-        steps.chain(blocks).collect()
-    }
-
     pub(super) fn decode_graph(
         &self,
         d: &G4Dims,
@@ -2130,18 +2069,6 @@ impl G4SpecRt {
             _ => None,
         }
     }
-}
-
-/// The `(rows, drafts)` of the steps `build_cache_recipes` compiles at one chunk bucket (`top`:
-/// the context's top bucket): the verified `g4c_build_step` picks them. Its laws keep every
-/// pick within 1..=widest + 1 rows and 0..=widest drafts, so the candidates below hold all of
-/// them.
-fn build_steps(ks: &[u64], top: bool) -> Vec<(u64, u64)> {
-    let kmax = ks.iter().copied().max().unwrap_or(0);
-    (0..=kmax + 1)
-        .flat_map(|t| (0..=kmax).map(move |kd| (t, kd)))
-        .filter(|&(t, kd)| crate::verified::g4c_build_step(t, kd, kmax, ks.contains(&kd), top))
-        .collect()
 }
 
 /// Compiles (or loads) the step recipe `(t, kd, nch)` on first use.
@@ -2661,24 +2588,6 @@ pub(super) fn decode_sampled(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_build_takes_every_step_a_decode_can_reach() {
-        // one width: every verify count up to the widest, the width or no drafts
-        let s = build_steps(&[4], false);
-        assert_eq!(s.len(), 10);
-        for t in 1..=5 {
-            assert!(s.contains(&(t, 4)) && s.contains(&(t, 0)), "{t}");
-        }
-        // at the top bucket also every narrower draft count (a step near the end of the context)
-        let s = build_steps(&[4], true);
-        assert!(s.contains(&(5, 2)) && s.contains(&(3, 1)));
-        assert_eq!(s.len(), 25);
-        // two widths
-        let s = build_steps(&[7, 3], false);
-        assert!(s.contains(&(8, 3)) && s.contains(&(4, 7)) && s.contains(&(1, 0)) && !s.contains(&(8, 5)));
-        assert!(build_steps(&[7, 3], true).contains(&(8, 5)));
-    }
 
     fn assist_json(
         hid: u64,

@@ -120,10 +120,6 @@ pub struct CardQueueConfig {
 }
 
 impl CardQueueConfig {
-    fn command(&self) -> Command {
-        gaudium_base::environment::child(Command::new(&self.tool))
-    }
-
     pub const DEFAULT_LEASE_MIN: u64 = 10;
     /// What the queue's short lanes take per renewal.
     pub const SHORT_LANE_LEASE_MIN: u64 = 10;
@@ -261,7 +257,7 @@ impl Drop for Want<'_> {
 
 impl CardQueue {
     pub fn new(cfg: CardQueueConfig) -> Arc<Self> {
-        let tool_v2 = cfg.command()
+        let tool_v2 = Command::new(&cfg.tool)
             .arg("version")
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -407,8 +403,8 @@ impl CardQueue {
         self.lock().member.has_turn()
     }
 
-    /// Ownership and external waiters in one queue snapshot for recipe preparation.
-    pub(super) fn recipe_facts(&self) -> (bool, bool) {
+    /// Ownership and external waiters in one queue snapshot for idle DFusion.
+    pub(super) fn fusion_facts(&self) -> (bool, bool) {
         {
             let g = self.lock();
             if !g.member.has_turn() || g.lost {
