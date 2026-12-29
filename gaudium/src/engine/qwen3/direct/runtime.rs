@@ -18,7 +18,7 @@ use super::{Ask, Event, Load, Prepared, Request};
 use crate::engine::direct_batch_pick::NO_PICK;
 use crate::engine::direct_batch_worker::Serve;
 use crate::engine::direct_row_list;
-use crate::engine::direct_close::{keep_closed, Failed, Left};
+use crate::engine::direct_close::{both, keep_closed, Failed, Left};
 use crate::engine::direct_experts::reports::{self, Counters};
 use crate::engine::direct_refusal::settled_or_noted;
 use crate::engine::direct_load::check_stop;
@@ -27,6 +27,7 @@ use crate::engine::direct_lanes::Stride;
 use crate::engine::direct_spare::{fill, ByWidth};
 use crate::engine::direct_trace::tally;
 use crate::engine::insight::direct::{
+    lanes::LaneTaps,
     observer::{Observer, Reports},
     DirectPlan, InPlace, Step, Taps, VerifiedArcs,
 };
@@ -2604,6 +2605,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 }
             };
             let reply = request.reply.clone();
+            let launches = request.forward_launches(&live);
             let together = request.params.together.is_some();
             if let Some(relay) = runner.relay.as_ref().filter(|_| together) {
                 relay.asked();
@@ -2635,6 +2637,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                 }
             }
             let finished = runner.observer.as_deref_mut().map_or(Ok(()), Observer::finish);
+            drop(launches);
             if let Some(end) = answered(
                 result,
                 finished,
@@ -2663,12 +2666,11 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     let work = work.map_err(|e| if serving { e } else { settled_or_noted(e.to_string(), &mut s, &load.teardown).into() });
     // No command or readout may outlive any of its tensor bindings.
     live.set_phase("closing", format!("retiring Direct {source} hooks"));
-    let retired = hooks.map(nic::Hooks::close).transpose().and(readers.map(|r| Ok(r.close()?)).transpose());
+    let retired = retire_readers(hooks.map_or(Ok(()), nic::Hooks::close), readers.map(LaneTaps::close));
     live.set_phase("closing", format!("releasing Direct {source}"));
-    if let Some(encoder) = encoder.filter(|_| !matches!(work, Ok(Left::Refused))) {
-        encoder.release(&mut s);
-    }
-    let close = reports::end(s, looked);
+    let left = *work.as_ref().unwrap_or(&Left::Whole);
+    let released = left.verified(|| encoder.map_or(Ok(()), |e| e.release(&mut s)));
+    let close = both(released, reports::end(s, looked));
     #[cfg(feature = "rapid-family")]
     if rapid_config.is_some() {
         crate::engine::rapid_family::drained(work.is_err(), retired.is_ok() && close.is_ok());
@@ -2788,6 +2790,44 @@ fn a_failed_end_of_the_readouts_keeps_the_error_of_the_request() {
     assert!(left.starts_with(&why) && left.contains("D2H did not drain"), "{left}");
 }
 
+fn retire_readers(hooks: Result<()>, readers: Option<std::result::Result<(), String>>) -> Result<Option<()>> {
+    let had_readers = readers.is_some();
+    both(hooks, readers.unwrap_or(Ok(()))).map(|()| had_readers.then_some(()))
+}
+
+#[cfg(test)]
+#[test]
+fn cleanup_errors_from_qwen3_nic_and_reader_close() {
+    assert!(matches!(retire_readers(Ok(()), None), Ok(None)));
+    assert!(matches!(retire_readers(Ok(()), Some(Ok(()))), Ok(Some(()))));
+    for (hooks, readers, want) in [
+        (Err("NIC close failed".into()), Some(Ok(())), "NIC close failed"),
+        (Ok(()), Some(Err("reader close failed".into())), "reader close failed"),
+        (Err("NIC close failed".into()), Some(Err("reader close failed".into())), "NIC close failed; then reader close failed"),
+    ] {
+        assert_eq!(retire_readers(hooks, readers).unwrap_err().to_string(), want);
+    }
+}
+
+/// An encoder whose programs were not released is told beside the session, and neither hides the request.
+#[cfg(test)]
+#[test]
+fn cleanup_errors_from_the_qwen3_encoder_and_session() {
+    for (left, tried) in [(Left::Whole, true), (Left::Refused, false)] {
+        let mut asked = false;
+        let released = left.verified(|| {
+            asked = true;
+            Err::<(), Box<dyn std::error::Error>>("encoder release failed".into())
+        });
+        let teardown = crate::engine::direct_close::Teardown::default();
+        let run = ended("Qwen3", Ok(()), both(released, Err::<(), _>("session close failed")), Err("request failed".into()), &teardown);
+        let told = run.unwrap_err().to_string();
+        assert_eq!((asked, told.contains("encoder release failed")), (tried, tried), "{told}");
+        assert!(told.starts_with("request failed") && told.contains("session close failed"), "{told}");
+        assert_eq!(teardown.lock().unwrap().as_ref(), Some(&told));
+    }
+}
+
 /// How an owner ends: where its readers or its session did not close, the card stays closed, whatever
 /// its `work` came to.
 // TODO(rusty-bends-overhaul): no session is left unclosed without a note that keeps the card closed.
@@ -2817,6 +2857,19 @@ fn a_missing_first_report_keeps_the_card_closed() {
         let run = ended("Qwen3", Ok(()), reports::end(s, looked), work, &teardown);
         assert_eq!((run.is_err(), teardown.lock().unwrap().is_some()), (missing, note));
     }
+}
+
+/// A request that failed and a session that did not close are both told, the request's error first and as
+/// its client got it.
+#[cfg(test)]
+#[test]
+fn a_failed_close_keeps_the_error_of_the_request() {
+    const READ: &str = "calibration read: \"L0_h\"\ncompletion timeout";
+    let teardown = crate::engine::direct_close::Teardown::default();
+    let run = ended("Qwen3", Ok(()), Err("D2H did not drain".into()), Err(READ.into()), &teardown);
+    let left = teardown.lock().unwrap().clone().unwrap();
+    assert_eq!(run.unwrap_err().to_string(), left);
+    assert!(left.starts_with(READ) && left.matches("completion timeout").count() == 1 && left.contains("D2H did not drain"), "{left}");
 }
 
 // A linear verify step commits a contiguous prefix. Its last row supplies

@@ -8,6 +8,21 @@ use crate::{
 };
 use g2cf_exec::arena::Arena;
 
+#[test]
+fn cleanup_errors_from_observer_radar_and_probe_mailboxes() {
+    let names = ["observer close failed", "radar close failed", "probe close failed"];
+    for failures in 0..1 << names.len() {
+        let error = |i: usize| {
+            if failures & (1 << i) == 0 { Ok(()) } else { Err(names[i].to_string()) }
+        };
+        let errors: Vec<_> = names.iter().enumerate().filter(|(i, _)| error(*i).is_err()).map(|(_, &name)| name).collect();
+        assert_eq!(
+            mailboxes_closed(error(0), error(1), error(2)),
+            if errors.is_empty() { Ok(()) } else { Err(errors.join("; then ")) }
+        );
+    }
+}
+
 fn example(dtype: KvDtype) -> TapModel {
     tap_model(
         &ModelSpec::from_config_json(QWEN38_27B_CONFIG).unwrap(),

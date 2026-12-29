@@ -712,9 +712,9 @@ pub(super) fn open_resident(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) 
             r.publish_live(&owner.live);
         }
         _ => {
-            let _ = resident.close();
+            let why = direct_owner::load_failed("Gemma 4 Direct memory plan changed during loading".into(), resident.close());
             owner.live.set_phase("idle", "Gemma 4 Direct load failed");
-            return Err("Gemma 4 Direct memory plan changed during loading".into());
+            return Err(why);
         }
     }
     Ok((adm, owner, resident))

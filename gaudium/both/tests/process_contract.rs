@@ -195,6 +195,42 @@ fn process_contract() {
 }
 
 /// Waits until a child that was told to end has ended.
+/// An empty entry of the child's PATH is the current directory, and so is an empty PATH.
+/// A missing PATH is not: the search then takes the system's own directories.
+#[cfg_attr(test, test)]
+fn an_empty_path_entry_is_the_current_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    const PROGRAM: &str = "gaudium-path-fixture";
+    if !std::path::Path::new(PROGRAM).exists() {
+        // The current directory belongs to the whole process. Search from one that has it.
+        let dir = std::env::temp_dir().join(format!("gaudium-path-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(PROGRAM), b"#!/bin/sh\nexit 7\n").unwrap();
+        std::fs::set_permissions(dir.join(PROGRAM), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut inside = Command::new("/bin/sh");
+        inside
+            .args(["-c", "cd \"$0\" && exec \"$@\""])
+            .arg(&dir)
+            .arg(std::env::current_exe().unwrap());
+        if cfg!(test) {
+            inside.args(["--exact", "an_empty_path_entry_is_the_current_directory"]);
+        } else {
+            inside.arg("fixture-empty-path");
+        }
+        let output = inside.output().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    for path in ["", ":", ":/no-such-gaudium", "/no-such-gaudium:", "/no-such-a::/no-such-b"] {
+        let status = Command::new(PROGRAM).env_clear().env("PATH", path).status();
+        assert_eq!(status.unwrap().code(), Some(7), "PATH={path:?}");
+    }
+    let none = Command::new(PROGRAM).env_clear().status();
+    assert_eq!(none.err().unwrap().raw_os_error(), Some(2));
+}
+
 fn gone(presence: &Presence) {
     let start = std::time::Instant::now();
     while presence.there() {
@@ -519,6 +555,10 @@ fn main() {
         descriptors();
         return;
     }
+    if arg.as_deref() == Some("fixture-empty-path") {
+        an_empty_path_entry_is_the_current_directory();
+        return;
+    }
     if arg.as_deref() == Some("fixture-path") {
         assert!(Command::new("true")
             .env("PATH", "/bin")
@@ -553,6 +593,7 @@ fn main() {
         std::process::exit(93);
     }
     process_contract();
+    an_empty_path_entry_is_the_current_directory();
     assert!(Command::new("/proc/self/exe")
         .arg("fixture-path")
         .env("PATH", "/dev/null")

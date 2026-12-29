@@ -1,5 +1,5 @@
 // Each row is an indivisible load target. Never synthesize a server alias.
-export function profiles(models, catalog) {
+export function profiles(models, catalog, mock) {
   const byId = new Map(catalog.map(p => [p.id, p]));
   return models.map(m => {
     const p = byId.get(m.id);
@@ -7,7 +7,7 @@ export function profiles(models, catalog) {
     const quant = p?.embedding && /Q8_0\.gguf$/i.test(p.path) ? 'Q8_0' : (m.precision || 'default').toUpperCase();
     const draft = ({ dflash2: 'DFlash2', dspine: 'DSpine', mtp: 'MTP', dfusion: 'DFusion' })[p?.drafter] || 'None';
     return { ...m, ...p, name: p ? name : m.id, quant, draft,
-      backend: !p ? 'Server' : p.embedding ? 'Embedding' : p.direct ? 'Direct' : 'Wave' };
+      backend: p?.embedding ? 'Embedding' : mock ? 'Mock' : p?.direct ? 'Direct' : 'Server' };
   });
 }
 

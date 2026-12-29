@@ -56,7 +56,7 @@ pub fn configure(dir: PathBuf) -> Result<(), String> {
     let prev = std::env::var_os(DUMP_VAR);
     // SAFETY: called first thing in `main`, before any other thread exists and before the
     // runtime library is loaded.
-    unsafe { std::env::set_var(DUMP_VAR, &dir) };
+    unsafe { gaudium_base::environment::install(&[(DUMP_VAR, dir.as_os_str())])? };
     eprintln!(
         "[gaudium] placement check on ({FLAG}): {DUMP_VAR}={}; every recipe is compiled (the recipe cache is not read) and refused when the compiler puts a workspace tensor inside a kept tensor",
         dir.display()
