@@ -416,7 +416,9 @@ impl OwnPlan {
         match made.and_then(|made| <[_; 2]>::try_from(made).map_err(|_| "a lane's own steps lack a program".into())) {
             Ok([context, draft]) => Ok(Self { step, context, draft }),
             Err(e) => {
-                step.release(session);
+                for dag in step.all() {
+                    let _ = session.release(dag);
+                }
                 Err(e)
             }
         }
@@ -461,8 +463,7 @@ impl OwnPlan {
     }
 
     fn release(self, session: &mut DagSession) {
-        self.step.release(session);
-        for dag in [self.context, self.draft] {
+        for dag in self.step.all().chain([self.context, self.draft]) {
             let _ = session.release(dag);
         }
     }
