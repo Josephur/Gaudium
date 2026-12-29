@@ -22,6 +22,7 @@ pub struct OwnFolder {
     root: PathBuf,
     /// The folder is in use while the lock is held, here or by a program of [`Self::spawn`].
     lock: File,
+    keep: bool,
 }
 
 impl OwnFolder {
@@ -43,7 +44,7 @@ impl OwnFolder {
                 // (between the two lines above another process took it for one that was left)
                 Err(TryLockError::WouldBlock) => continue,
                 Ok(()) if !root.join(LOCK).exists() => continue,
-                Ok(()) => return Ok(Self { root, lock }),
+                Ok(()) => return Ok(Self { root, lock, keep: false }),
                 Err(TryLockError::Error(e)) => {
                     let _ = fs::remove_dir_all(&root);
                     return Err(e);
@@ -54,6 +55,11 @@ impl OwnFolder {
 
     pub fn path(&self) -> &Path {
         &self.root
+    }
+
+    /// Leaves the files in place but releases the lock. The caller's cleanup policy must spare them.
+    pub fn keep(mut self) {
+        self.keep = true;
     }
 
     /// Starts `run`, which holds the folder too: if this process is stopped, [`clear_left`] spares the folder
@@ -72,17 +78,24 @@ impl OwnFolder {
 
 impl Drop for OwnFolder {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.root);
+        }
     }
 }
 
 /// Removes the folders in `place` whose name starts with `prefix` and whose process ended without doing so.
 // TODO(rusty-bends-overhaul): a folder goes only while this process holds its lock.
 pub fn clear_left(place: &Path, prefix: &str) {
+    clear_left_if(place, prefix, |_| true);
+}
+
+/// Checks which unused folders may be removed while still holding their lock.
+pub fn clear_left_if(place: &Path, prefix: &str, remove: impl Fn(&Path) -> bool) {
     let Ok(all) = fs::read_dir(place) else { return };
     for root in all.flatten().filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(prefix))).map(|e| e.path()) {
         let lock = File::open(root.join(LOCK)).ok().filter(|f| f.try_lock().is_ok());
-        if lock.is_some() {
+        if lock.is_some() && remove(&root) {
             let _ = fs::remove_dir_all(&root);
         }
     }
