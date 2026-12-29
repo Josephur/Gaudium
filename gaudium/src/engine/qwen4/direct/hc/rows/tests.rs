@@ -1,4 +1,5 @@
 use super::{contract, injection_bytes, inventory, reserve, Operand, INJECTION, INJECTION_PITCH};
+use crate::synapse::graph::GraphBuilder;
 use crate::engine::qwen4::{
     direct::{
         experts::{self, ONE},
@@ -21,16 +22,7 @@ const HBM: u64 = 0x1001_6000_0000_0000;
 fn nodes(rows: Rows) -> Vec<Node> {
     let lanes = u64::from(rows.get());
     let spec = spec_35b();
-    let g = graphs::build_q4_batched_decode_step_graph_mode(
-        &spec,
-        4096,
-        1,
-        lanes,
-        true,
-        false,
-        true,
-        &[],
-    );
+    let g = GraphBuilder::from(graphs::build_q4_direct_batched_decode_step_graph(&spec, 4096, 1, lanes));
     let mut nodes = vec![];
     for n in g.node_io_views() {
         // The one-row constructor never accepts a multi-row operand.
@@ -242,7 +234,7 @@ fn reservations_keep_every_last_row_vector_in_bounds() {
 
 #[test]
 fn one_row_graph_nodes_are_refused() {
-    let g = graphs::build_q4_decode_step_graph_mode(&spec_35b(), 4096, 1, true, true, &[]);
+    let g = GraphBuilder::from(graphs::build_q4_direct_decode_step_graph(&spec_35b(), 4096, 1));
     let mut seen = 0;
     for n in g.node_io_views() {
         if Kind::for_guid(n.guid).is_none() {
