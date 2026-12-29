@@ -3,15 +3,17 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
-from rapid_lib import adapter, captures, orders, plans, results, scope
+from rapid_lib import adapter, captures, orders, placement, plans, results, scope
 
 
 def run(*args, success=True):
@@ -364,6 +366,130 @@ class RapidTest(unittest.TestCase):
         self.assertIn("needs",run("order",cap,bad,"--out",self.temp/"fail",success=False))
         for order in ([0,1,1],[1,0], [1,-1,2], [True,0,2]):
             with self.assertRaises(ValueError):orders.validate(next(iter(orders.graphs(cap).values())),order)
+
+    def test_generated_orders_and_refusal_precedence(self):
+        # Run this same corpus against the actual planner with GAUDIUM_DIRECT_PLANNER.
+        rng = random.Random(873)
+        with orders.validation() as check:
+            for n in (0, 1, 2, 3, 7, 32, 67, 129):
+                for _ in range(32):
+                    nodes = [dict(after=rng.sample(range(i), rng.randrange(min(i, 6)+1)))
+                             for i in range(n)]
+                    seq = rng.sample(range(n), n)
+                    seen = set()
+                    for op in seq:
+                        missing = next((p for p in nodes[op]["after"] if p not in seen), None)
+                        if missing is not None:
+                            with self.assertRaisesRegex(ValueError, f"^operation {op} needs {missing} first$"):
+                                check(nodes, seq)
+                            break
+                        seen.add(op)
+                    else:
+                        check(nodes, seq)
+                    check(nodes, list(range(n)))
+            # Failure at the end of the permutation beats the unmet wait at its start.
+            nodes = [dict(after=[]), dict(after=[]), dict(after=[1, 0])]
+            for seq in ([2,0,0], [2,1], [2,1,0,3], [2,1,True], [2,1,-1], [2,1,1<<100], (2,1,0)):
+                with self.assertRaisesRegex(ValueError, "every original index"):
+                    check(nodes, seq)
+            with self.assertRaisesRegex(ValueError, "^operation 2 needs 1 first$"):
+                check(nodes, [2,0,1])
+
+    def test_placement_protocol_limits_preserve_rapid_inputs(self):
+        nodes = [dict(after=[]) for _ in range(8192)]
+        # Independent operations can tie and move freely. Fill the entire edge budget.
+        for i in range(256, 512):
+            nodes[i]["after"] = list(range(256))
+        seq = list(range(256)) + list(range(8191,255,-1))
+        with orders.validation() as check:
+            check(nodes, seq)
+            with self.assertRaisesRegex(ValueError, "operation 256 needs 0 first"):
+                check(nodes, list(reversed(range(257))) + list(range(257,8192)))
+        # Neither excess may be sent to a program that cannot represent it.
+        with patch.dict(os.environ, GAUDIUM_DIRECT_PLANNER=str(self.temp/"missing")), orders.validation() as check:
+            nodes[512]["after"] = [0]
+            check(nodes, seq)
+            nodes[512]["after"] = []
+            nodes.append(dict(after=[0]))
+            check(nodes, seq + [8192])
+            with self.assertRaisesRegex(ValueError, "operation 8192 needs 0 first"):
+                check(nodes, [8192] + seq)
+
+    def test_order_file_pins_and_first_failure(self):
+        cap = self.temp/"graphs.tsv"
+        for graph in ("V0,0", "V0;V0,-1", "V0;V0,0,0", "V0;V0,2"):
+            cap.write_text(f"{orders.sha(graph.encode())}\t1\t{graph}\n")
+            with self.assertRaisesRegex(ValueError, "bad predecessor"):
+                orders.graphs(cap)
+        graph = "V0;M10;V0,1,0"
+        key = orders.sha(graph.encode())
+        cap.write_text(f"{key}\t1\t{graph}\n")
+        dest = self.temp/"plans"
+        run("order", cap, TOOLS/"rapid_lib/example_order.py", "--out", dest)
+        item = json.loads((dest/"variants.json").read_text())[0]
+        obj = item["orders"]
+        file = dest/obj["file"]
+        file.write_text(f"{key}\t2,0,1\nwrong\t0\n")
+        with self.assertRaisesRegex(ValueError, "empty, oversized or changed"):
+            orders.read(obj, dest)
+        obj["pin"] = orders.sha(file.read_bytes())
+        with self.assertRaisesRegex(ValueError, r"prefill variant 1 .*operation 2 needs 1 first"):
+            plans.compile_batch([item, {}], "prefill", 256, 0, dest, 8192)
+        file.write_text(f"{key}\t0,1,2\n")
+        obj["pin"] = orders.sha(file.read_bytes())
+        with self.assertRaisesRegex(ValueError, "no-op"):
+            orders.read(obj, dest)
+        (dest/obj["source"]).write_text("changed")
+        with self.assertRaisesRegex(ValueError, "planner source changed"):
+            orders.read(obj, dest)
+
+    def test_one_planner_session_for_order_and_one_for_both_phases(self):
+        graphs = ["V0;M1;V0,0,1", "M20;V0;M40,0,1"]
+        cap = self.temp/"graphs.tsv"
+        cap.write_text("".join(f"{orders.sha(g.encode())}\t1\t{g}\n" for g in graphs))
+        log = self.temp/"requests"
+        peer = self.temp/"protocol peer"
+        peer.write_text(f"""#!{sys.executable}
+import sys
+with open({str(log)!r}, "a") as log:
+    print("start", file=log)
+    for line in sys.stdin:
+        print(line.strip(), file=log)
+        print("place order 1,0,2 at 1,0,2", flush=True)
+""")
+        peer.chmod(0o700)
+        dest = self.temp/"plans"
+        with patch.dict(os.environ, GAUDIUM_DIRECT_PLANNER=str(peer)):
+            run("order", cap, TOOLS/"rapid_lib/example_order.py", "--out", dest)
+            manifest = dest/"variants.json"
+            run("plan", "both", "--prefill", manifest, "--decode", manifest, "--repeat", 2)
+            run("plan", "both")
+        request = "place 3 0 0 0 0 0 0 0 0 2 0 1 3 1 0 2"
+        self.assertEqual(log.read_text().splitlines(), ["start"] + [request]*2 + ["start"] + [request]*4)
+
+    def test_failed_planner_never_publishes_or_retries(self):
+        graph = "V0;M128;M1024,0,1"
+        cap = self.temp/"graphs.tsv"
+        cap.write_text(f"{orders.sha(graph.encode())}\t1\t{graph}\n")
+        dest = self.temp/"plans"
+        peer = self.temp/"peer"
+        good = "print('place order 1,0,2 at 1,0,2', flush=True)"
+        with patch.dict(os.environ, GAUDIUM_DIRECT_PLANNER=str(peer)):
+            for action in (None, "pass", "print('bad request')", "print('x'*90000)",
+                           "print('place order 1,0,2 at 0,1,2')", "print('place order 0,1,2 at 1,0,2')",
+                           "print('place order 1,0,2 refused: invalid issue at 0, source 1')",
+                           good+"\nprint('extra')", good+"\nsys.exit(1)"):
+                with self.subTest(action=action):
+                    if action:
+                        peer.write_text(f"#!{sys.executable}\nimport sys\ninput()\n{action}\n")
+                        peer.chmod(0o700)
+                    err = run("order", cap, TOOLS/"rapid_lib/example_order.py", "--out", dest, success=False)
+                    self.assertIn("Direct planner", err)
+                    self.assertFalse(dest.exists())
+            peer.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
+            with patch.object(placement, "TIMEOUT", 0.1), self.assertRaisesRegex(ValueError, "timed out"):
+                with orders.validation() as check:
+                    check([dict(after=[])], [0])
 
     def test_only_warm_exact_non_noisy_improvements_can_lead(self):
         def first(*a,**kw):
