@@ -28,6 +28,13 @@ native.__file__ = loader.path
 loader.exec_module(native)
 
 
+C_TOOLS = {"compiler": {"version": "cc 1", "sha256": "c"}}
+
+
+def crate_of(command):
+    return command[command.index("--crate-name") + 1]
+
+
 class DriverCli(unittest.TestCase):
     PROGRAMS = {
         "gaudium": ["--sdk", "sdk"],
@@ -79,6 +86,7 @@ class DriverCli(unittest.TestCase):
              patch.dict(os.environ, {"CARGO_TARGET_DIR": folder}), \
              patch.object(identity, "inspect_toolchain", return_value=(report, tool)), \
              patch.object(native, "toolchain_stamp"), \
+             patch.object(native, "c_toolchain", return_value=C_TOOLS), \
              patch.object(native, "source_snapshot", return_value=(sources, {})), \
              patch.object(native, "compile_program", side_effect=compile_stub), \
              patch.object(sdk, "stage", return_value=Path(folder)):
@@ -96,6 +104,9 @@ class DriverCli(unittest.TestCase):
                     self.assertEqual(manifest["processor"], self.processor)
                     features = native_features.resolve(native.ENGINE) if program == "gaudium" else None
                     self.assertEqual(manifest.get("features"), features)
+                    self.assertEqual(manifest["c_toolchain"], C_TOOLS)
+                    self.assertEqual(manifest.get("sdk", {}).get("commit"),
+                                     sdk.COMMIT if program == "gaudium" else None)
 
 
 class ReleaseFeatures(unittest.TestCase):
@@ -128,11 +139,12 @@ class ReleaseFeatures(unittest.TestCase):
 
             def record(command, **unused):
                 if command[1] == "bodies":
-                    name = command[3]
+                    name = crate_of(command)
                     seen[name] = {command[i + 1] for i, word in enumerate(command) if word == "--feature"}
 
             _, inputs = native.source_snapshot(crates)
-            tool = {"RATTLE_COMPILER": "frontend", "RATTLE_STD_CRATES": "std", "RATTLE_LIBRARY": "lib"}
+            tool = {"RATTLE_COMPILER": "frontend", "RATTLE_STD_CRATES": "std", "RATTLE_LIBRARY": "lib",
+                    "RATTLE_DEFAULT_PROCESSOR": "cpu-of-the-pin"}
             with patch.object(subprocess, "run", side_effect=record):
                 native.compile_program(crates, tool, work, work / "gaudium", inputs, work / "sdk",
                                        features=features)
@@ -220,6 +232,42 @@ class SdkInputs(unittest.TestCase):
             with self.assertRaises(identity.IdentityError):
                 self.stage()
 
+    def test_a_linked_or_missing_manifest_is_refused(self):
+        manifest = self.release / "sdk.json"
+        manifest.rename(self.root / "elsewhere.json")
+        with self.assertRaisesRegex(identity.IdentityError, "regular G2CFirm sdk.json"):
+            self.stage()
+        manifest.symlink_to(self.root / "elsewhere.json")
+        with self.assertRaisesRegex(identity.IdentityError, "regular G2CFirm sdk.json"):
+            self.stage()
+
+    def test_cargo_takes_the_sdk_commit_that_is_pinned(self):
+        manifest = native_features.read_manifest(native.ENGINE / "Cargo.toml")
+        sdk.check_commit(manifest)
+        for name in ("g2cf-proto", "g2cf-mme-desc", "g2cf-exec"):
+            for change in ({"rev": "0" * 40}, {"git": "https://example.org/fork"}, {"rev": None}):
+                with self.subTest(name=name, change=change):
+                    changed = json.loads(json.dumps(manifest))
+                    changed["workspace"]["dependencies"][name].update(change)
+                    with self.assertRaisesRegex(identity.IdentityError, f"take {name} .*{sdk.COMMIT}"):
+                        sdk.check_commit(changed)
+        with self.assertRaises(identity.IdentityError):
+            sdk.check_commit({})
+
+    @unittest.skipUnless(shutil.which("cargo") or os.environ.get("CI"), "needs cargo")
+    def test_the_source_digest_is_that_of_the_pinned_commit(self):
+        packages = json.loads(subprocess.run(
+            ["cargo", "metadata", "--locked", "--offline", "--format-version", "1"],
+            cwd=native.ENGINE, check=True, capture_output=True, text=True).stdout)["packages"]
+        package, = (p for p in packages if p["name"] == "g2cf-exec")
+        self.assertIn(sdk.COMMIT, package["source"])
+        scripts = Path(package["manifest_path"]).parents[2] / "scripts"
+        digest = subprocess.run(
+            [sys.executable, "-B", "-c", "import openrattle_sdk; print(openrattle_sdk.source_digest())"],
+            env={**os.environ, "PYTHONPATH": str(scripts)},
+            check=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(digest, sdk.SOURCE)
+
     def test_changed_adapter_is_detected_before_link(self):
         (self.release / sdk.ADAPTER).write_bytes(b"changed")
         with self.assertRaisesRegex(identity.IdentityError, "manifest mismatch"):
@@ -248,7 +296,8 @@ class ClientBuild(unittest.TestCase):
             work = Path(folder)
             calls = []
             tool = {"RATTLE_COMPILER": "frontend", "RATTLE_STD_CRATES": "std",
-                    "RATTLE_LIBRARY": str(work / "lib")}
+                    "RATTLE_LIBRARY": str(work / "lib"),
+                    "RATTLE_DEFAULT_PROCESSOR": "cpu-of-the-pin"}
 
             def record(command, **options):
                 calls.append(list(map(str, command)))
@@ -259,9 +308,9 @@ class ClientBuild(unittest.TestCase):
                 native.compile_program(native.PROGRAMS["gaudium"], tool, work,
                                        work / "gaudium", inputs, work / "sdk")
             steps = [cmd for cmd in calls if cmd[1] == "bodies"]
-            self.assertEqual([cmd[3] for cmd in steps][-2:], ["gaudium", "gaudium_cli"])
+            self.assertEqual([crate_of(cmd) for cmd in steps][-2:], ["gaudium", "gaudium_cli"])
             for command in steps:
-                name = command[3]
+                name = crate_of(command)
                 self.assertNotIn(name + "/test-support", command)
                 if name in {"gaudium", "gaudium_cli", "gaudium_both", "gaudium_card", "gaudium_base"}:
                     self.assertIn(name + "/openrattle-native", command)
@@ -272,6 +321,10 @@ class ClientBuild(unittest.TestCase):
             self.assertEqual(sorted(leaves), sorted({
                 "gaudium/" + leaf for group in native.ASSEMBLY.values() for leaf in group}))
             self.assertIn(str(work / "sdk" / sdk.ADAPTER), host)
+            # Every compiler step names the processor instead of relying on a default.
+            for command in calls:
+                if command[0] == "frontend":
+                    self.assertEqual(command[command.index("--processor") + 1], "cpu-of-the-pin")
             link = calls[-1]
             self.assertEqual(link[1], "link")
             self.assertIn("--unproved", link)
@@ -301,6 +354,7 @@ class ClientBuild(unittest.TestCase):
                 with patch.object(subprocess, "run", side_effect=record), \
                      patch.object(identity, "inspect_toolchain", return_value=(report, tool)), \
                      patch.object(native, "toolchain_stamp"), \
+                     patch.object(native, "c_toolchain", return_value=C_TOOLS), \
                      patch.dict(os.environ, {"CARGO_TARGET_DIR": folder}), \
                      patch.object(sys, "argv", ["native", program, "--no-cache"]):
                     native.main()
@@ -399,6 +453,9 @@ class ClientBuild(unittest.TestCase):
 
             with patch.object(native, "ENGINE", engine), \
                  patch.object(native_features, "resolve", return_value={}), \
+                 patch.object(native_features, "read_manifest"), \
+                 patch.object(sdk, "check_commit"), \
+                 patch.object(native, "c_toolchain", return_value=C_TOOLS), \
                  patch.object(native, "ASSEMBLY", {"sample": ["src/leaf.S"]}), \
                  patch.dict(native.PROGRAMS, {"gaudium": [("sample", "src/leaf.S")]}), \
                  patch.object(native, "compile_program", side_effect=compile_stub), \
@@ -416,6 +473,29 @@ class ClientBuild(unittest.TestCase):
             self.assertEqual(manifest["assembly"], {"src/leaf.S": expected})
             self.assertEqual(manifest["source_sha256"], identity.sha256_records([
                 (Path("gaudium/src/leaf.S"), expected)]))
+
+
+class HostCompiler(unittest.TestCase):
+    def test_the_record_names_each_program_without_its_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, line in (("my-as", "assembler 7"), ("my-ld", "linker 8")):
+                (root / name).write_text(f"#!/bin/sh\necho {line}\necho more\n")
+            (root / "my-cc").write_text(
+                "#!/bin/sh\ncase $1 in --version) echo compiler 6 $LC_ALL;; -dumpmachine) echo x86_64-test;;\n"
+                f"-print-prog-name=*) echo {root}/my-${{1#*=}};; esac\n")
+            for path in root.iterdir():
+                path.chmod(0o755)
+            (root / "cc").symlink_to("my-cc")
+            record = native.c_toolchain(str(root / "cc"))
+            digests = {name: identity.sha256_file(root / f"my-{name}") for name in ("cc", "as", "ld")}
+            self.assertEqual(record, {
+                "compiler": {"version": "compiler 6 C", "sha256": digests["cc"]}, "target": "x86_64-test",
+                "assembler": {"version": "assembler 7", "sha256": digests["as"]},
+                "linker": {"version": "linker 8", "sha256": digests["ld"]}})
+            self.assertNotIn(folder, json.dumps(record))
+            with self.assertRaisesRegex(identity.IdentityError, "cannot find the C toolchain program"):
+                native.c_toolchain(str(root / "gone"))
 
 
 class CheckedCache(unittest.TestCase):
@@ -603,7 +683,7 @@ class CheckedCache(unittest.TestCase):
         report = dict(source="s", compiler="c", stdlib="l")
         argv = ["native", "checkpoint"]
         stamps = iter(["same", "same", "same", "same", "before", "after"])
-        def fake_compile(crates, tool, work, binary, inputs, sdk, store, features):
+        def fake_compile(crates, tool, work, binary, inputs, sdk, store, features, cc):
             binary.write_bytes(b"image")
             for name, _ in crates:
                 if store:
@@ -613,6 +693,7 @@ class CheckedCache(unittest.TestCase):
 
         with patch.object(identity, "inspect_toolchain", return_value=(report, self.tool)), \
              patch.object(native, "toolchain_stamp", side_effect=lambda tool: next(stamps)), \
+             patch.object(native, "c_toolchain", return_value=C_TOOLS), \
              patch.object(native, "compile_program", side_effect=fake_compile), \
              patch.dict(os.environ, {"CARGO_TARGET_DIR": str(self.target)}):
             root = self.target / "openrattle"
@@ -629,6 +710,11 @@ class CheckedCache(unittest.TestCase):
                  self.assertRaisesRegex(identity.IdentityError, "inputs changed"):
                 native.main()
             self.assertEqual(list(root.rglob("artifacts.json")), [])
+            with patch.object(sys, "argv", argv), patch.object(native, "toolchain_stamp"), \
+                 patch.object(native, "c_toolchain", side_effect=[C_TOOLS, {}]), \
+                 self.assertRaisesRegex(identity.IdentityError, "C toolchain changed"):
+                native.main()
+            self.assertEqual(list(root.rglob("artifacts.json")), [])
             self.assertEqual(list((root / "work-v1").iterdir()), [])
 
     def test_compiler_sees_only_hashed_inputs_and_no_caller_environment(self):
@@ -638,7 +724,8 @@ class CheckedCache(unittest.TestCase):
             (engine / entry).parent.mkdir(parents=True)
             (engine / entry).write_text("v1")
         (engine / "undeclared.txt").write_text("v1")
-        tool = {"RATTLE_COMPILER": "frontend", "RATTLE_STD_CRATES": "std", "RATTLE_LIBRARY": "lib"}
+        tool = {"RATTLE_COMPILER": "frontend", "RATTLE_STD_CRATES": "std", "RATTLE_LIBRARY": "lib",
+                    "RATTLE_DEFAULT_PROCESSOR": "cpu-of-the-pin"}
         seen = []
 
         def record(command, *, cwd, env, check):
@@ -682,7 +769,7 @@ class CheckedCache(unittest.TestCase):
         report = dict(source="s", compiler="c", stdlib="l")
         hits = []
 
-        def fake_compile(crates, tool, work, binary, inputs, sdk, store, features):
+        def fake_compile(crates, tool, work, binary, inputs, sdk, store, features, cc):
             binary.write_bytes(b"image")
             for name, _ in crates:
                 hits.append(store.restore(name, "source", [], None))
@@ -691,6 +778,7 @@ class CheckedCache(unittest.TestCase):
 
         with patch.object(identity, "inspect_toolchain", return_value=(report, self.tool)), \
              patch.object(native, "toolchain_stamp"), \
+             patch.object(native, "c_toolchain", return_value=C_TOOLS), \
              patch.object(native, "compile_program", side_effect=fake_compile), \
              patch.object(sys, "argv", ["native", "checkpoint", "--cache", str(shared)]):
             for checkout in ("one", "two"):
