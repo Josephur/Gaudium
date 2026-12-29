@@ -5,7 +5,6 @@ use std::ffi::CString;
 use std::sync::Arc;
 
 use crate::core::lifecycle::RecipeGuard;
-use crate::synapse::device::HpuDevice;
 use crate::synapse::ffi::{
     syn_check, SynGeometryType, SynGraphHandle, SynNodeId, SynRecipeHandle, SynSectionHandle,
     SynTensor, SynTensorGeometry, SynUserExecOrder, SynUserProgrammability, SynapseApi,
@@ -207,36 +206,6 @@ impl GraphBuilder {
             }
         }
         Ok(recipe)
-    }
-
-    /// Preparation leaves cache entries evictable. It verifies existing files without
-    /// deserializing them and checks the sealed workspace before publishing a new recipe.
-    pub fn prepare_cache(
-        &self,
-        dev: &HpuDevice,
-        cache: &RecipeCache,
-        driver_version: &str,
-    ) -> Result<PreparedDecodeRecipe, SynapseError> {
-        use PreparedDecodeRecipe::*;
-        let recipe_name = self.recipe_name();
-        let cache_error = |e| SynapseError::InvalidArg(format!("recipe cache for {recipe_name}: {e}"));
-        let fp = self.fingerprint(driver_version);
-        if cache.contains_verified(recipe_name, &fp) {
-            return Ok(Cached);
-        }
-        if !cache.is_enabled() {
-            return Err(SynapseError::InvalidArg("recipe cache is disabled".into()));
-        }
-        let Some(writer) = cache.try_compile_lock(&fp).map_err(cache_error)? else {
-            return Ok(Contended);
-        };
-        if cache.contains_verified(recipe_name, &fp) {
-            return Ok(Cached);
-        }
-        let mut recipe = self.compile_graph(Arc::clone(dev.api()), fp)?;
-        recipe.bind_shared_workspace(dev)?;
-        self.save_recipe(cache, &writer, &recipe).map_err(cache_error)?;
-        Ok(Built)
     }
 
     fn save_recipe(

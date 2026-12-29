@@ -149,9 +149,22 @@ pub(crate) mod teacher_force;
 pub mod option_support;
 pub mod direct_target;
 
-mod recipe_prepare;
-#[doc(hidden)]
-pub use recipe_prepare::{DecodeRecipe, PreparedDecodeRecipe};
+/// Keys shared by on-demand decode and off-card graph construction.
+#[derive(Debug)]
+enum DecodeRecipe {
+    Plain(u64),
+    Sampled(u64),
+    Verify(u64, u64, bool),
+    GemmaVerify(u64, u64, u64),
+    GemmaDraft(u64, u64),
+    GemmaSampledHead,
+    InklingStep {
+        rows: u64,
+        bucket: u64,
+        sampled: bool,
+    },
+    InklingSampledHead,
+}
 
 /// Engine-independent load configuration (model dir, kernels, context capacity, recipe cache).
 pub type EngineConfig = shared::config::Qwen3Config;
@@ -633,14 +646,6 @@ pub trait GenEngine: Send {
     fn steer_patch(&self) -> Option<std::sync::Arc<crate::steer::Steering>> {
         None
     }
-    #[doc(hidden)]
-    fn decode_recipes(&self) -> Vec<DecodeRecipe> {
-        Vec::new()
-    }
-    #[doc(hidden)]
-    fn prepare_decode_recipe(&self, _job: &DecodeRecipe) -> Result<PreparedDecodeRecipe, String> {
-        Err("this engine has no deferred decode recipes".into())
-    }
     /// Work for the time between two requests (the host-RAM tier's save). `waiting`: how many
     /// requests wait for the card now; the work gives way once one does.
     fn idle_work(&mut self, _waiting: &dyn Fn() -> u64) {}
@@ -692,12 +697,6 @@ impl GenEngine for qwen3::Qwen3Engine {
         Some(self.synapse_device_id())
     }
 
-    fn decode_recipes(&self) -> Vec<DecodeRecipe> {
-        qwen3::Qwen3Engine::decode_recipes(self)
-    }
-    fn prepare_decode_recipe(&self, job: &DecodeRecipe) -> Result<PreparedDecodeRecipe, String> {
-        qwen3::Qwen3Engine::prepare_decode_recipe(self, job)
-    }
     fn spec(&self) -> &ModelSpec {
         qwen3::Qwen3Engine::spec(self)
     }
@@ -793,12 +792,6 @@ impl GenEngine for gemma4::Gemma4Engine {
     fn patch_weights(&mut self, selection: &crate::weight_patch::Selection) -> Result<(), crate::weight_patch::LiveError> {
         self.switch_weights(selection)
     }
-    fn decode_recipes(&self) -> Vec<DecodeRecipe> {
-        gemma4::Gemma4Engine::decode_recipes(self)
-    }
-    fn prepare_decode_recipe(&self, job: &DecodeRecipe) -> Result<PreparedDecodeRecipe, String> {
-        gemma4::Gemma4Engine::prepare_decode_recipe(self, job)
-    }
     fn spec(&self) -> &ModelSpec {
         gemma4::Gemma4Engine::spec(self)
     }
@@ -879,12 +872,6 @@ impl GenEngine for inkling2::Inkling2Engine {
         Some(self.synapse_device_id())
     }
 
-    fn decode_recipes(&self) -> Vec<DecodeRecipe> {
-        inkling2::Inkling2Engine::decode_recipes(self)
-    }
-    fn prepare_decode_recipe(&self, job: &DecodeRecipe) -> Result<PreparedDecodeRecipe, String> {
-        inkling2::Inkling2Engine::prepare_decode_recipe(self, job)
-    }
     fn spec(&self) -> &ModelSpec {
         inkling2::Inkling2Engine::spec(self)
     }
@@ -1372,20 +1359,6 @@ pub fn spec_off_per_request(family: ModelFamily, lanes: usize, direct: bool) -> 
     }
 }
 
-/// Whether `family` has an off-card build (`build_cache`).
-pub fn has_offcard_build(family: ModelFamily) -> bool {
-    match family {
-        ModelFamily::Qwen3
-        | ModelFamily::Qwen3Moe
-        | ModelFamily::Qwen35Dense
-        | ModelFamily::Qwen35Moe
-        | ModelFamily::Gemma4
-        | ModelFamily::Qwen4Moe
-        | ModelFamily::Inkling2 => true,
-        ModelFamily::Gemma4Assistant | ModelFamily::MuseGlimmer | ModelFamily::NemoChonk => false,
-    }
-}
-
 /// Fills the recipe cache for `cfg` and prints its device memory plan without opening the card
 /// (`qwen3::Qwen3Engine::build_cache`, `gemma4::Gemma4Engine::build_cache`,
 /// `inkling2::Inkling2Engine::build_cache`). Available for the
@@ -1587,14 +1560,6 @@ mod tests {
         std::fs::write(dir.join("config.json"), "{}").unwrap();
         assert_eq!(clamp(262144), 262144);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn has_offcard_build_includes_qwen4_moe() {
-        assert!(has_offcard_build(ModelFamily::Qwen4Moe));
-        assert!(has_offcard_build(ModelFamily::Qwen3));
-        assert!(has_offcard_build(ModelFamily::Gemma4));
-        assert!(has_offcard_build(ModelFamily::Inkling2));
     }
 
     #[test]

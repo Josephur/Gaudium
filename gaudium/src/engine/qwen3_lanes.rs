@@ -907,28 +907,6 @@ fn recipe_keys(
 }
 
 impl LaneRt {
-    pub(super) fn deferred_steps(&self, max_chunks: u64) -> Vec<crate::engine::DecodeRecipe> {
-        if self.fresh {
-            return Vec::new();
-        }
-        let mut jobs: Vec<_> = recipe_keys(&self.family, self.n, max_chunks, self.sampled, true)
-            .into_iter()
-            .filter(|key| !self.recipes.contains_key(key))
-            .map(|(rows, nch, sampled)| crate::engine::DecodeRecipe::Lane(rows, nch, sampled))
-            .collect();
-        if let Some(k0_fam) = &self.k0_family {
-            jobs.extend(
-                recipe_keys(k0_fam, self.n, max_chunks, self.k0_sampled, true)
-                    .into_iter()
-                    .filter(|key| !self.k0_recipes.contains_key(key))
-                    .map(|(rows, nch, sampled)| {
-                        crate::engine::DecodeRecipe::LaneK0(rows, nch, sampled)
-                    }),
-            );
-        }
-        jobs
-    }
-
     fn step_tables(
         &self,
         use_spec: bool,

@@ -830,9 +830,11 @@ Serve options:
                         of a model's --parallel slots, each of which gets an equal
                         share in whole chunks of 4096 (--max-ctx 1048576 --parallel 4:
                         262144 per slot); an embedding model's input limit is not split
-  --cache-dir <dir>     Staging directory for Direct edited weight views (--weight-patch;
-                        Direct compiles no Synapse recipes; legacy GAUDIUM_RECIPE_CACHE)
-  --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)
+  --cache-dir <dir>     Stage Direct --weight-patch views here (default temporary folder)
+                        and cache DSpine tables for Qwen. Serving ignores the legacy
+                        GAUDIUM_RECIPE_CACHE setting for recipe preparation and trim.
+  --no-cache            Disable Qwen DSpine table caching and Muse LBF16 weight caching.
+                        Edited weight views still use --cache-dir.
   --cache-max-gb <N>    Retired. Direct serving compiles no Synapse recipe cache.
   --cache-keep-days <D> Retired. Direct serving compiles no Synapse recipe cache.
   --cache-trim-every <M> Retired. Direct serving compiles no Synapse recipe cache.
@@ -840,9 +842,7 @@ Serve options:
                         counted from the load) of a model served with --parallel
                         lanes: prints each launch's split by node family (a slot's
                         nodes fold together as s#_) and engine; :file also writes the
-                        raw events. Repeatable. The batched recipes compile fresh
-                        (the others load from the recipe cache); a profiled run is
-                        not a timing result
+                        raw events. Repeatable. Exclude profiled runs from timing results.
   --lazy                Start without holding Gaudi 2; load on first chat/start
   --mock-engine         Test tool, never for serving: every model is served by a
                         card-free stand-in engine (the card is never opened, nothing
@@ -858,8 +858,8 @@ Serve options:
                         100000); the prefill takes 20 ms + 4000 prompt tokens a second
   --build-cache         Retired. Direct serving compiles no Synapse recipes.
   --build-cache-only <id>  Retired. Direct serving compiles no Synapse recipes.
-  --prepare-recipes <on-demand|eager|idle>
-                        Retired. Direct serving compiles no deferred Synapse decode recipes.
+  --prepare-recipes <mode>  Retired. The server rejects all recipe preparation modes.
+                        Idle DFusion runs independently when configured.
   --idle-park <secs>    Auto-release Gaudi 2 after N seconds idle (0=off, default: 300)
   --exit-on-card-fault <dir>
                         When a fault closes the card for good, answer the waiting
@@ -1144,10 +1144,7 @@ Serve options:
                         whose context no load can run is refused at the start, with
                         the numbers: the server serves its other models and answers
                         requests for this one with the reason, and does not start if
-                        no model is left (a Qwen4-MoE model: one past what its block selection
-                        ranks, or whose memory plan for the served lanes, counted with
-                        the workspace of its recipes already in the recipe cache, is
-                        larger than the card's HBM); the exact plan is checked at load
+                        no model is left. The server checks the exact memory plan at load.
   --embeddings          Force embedding mode for checkpoints without auto-detected
                         embedding metadata (POST /v1/embeddings and /embeddings).
                         A model with a vision tower on a Direct engine also takes
@@ -1470,7 +1467,7 @@ Serve options:
                         the same token. off: no reply is watched. A request sets its
                         own with gaudium_loop_guard (false, true, or
                         {"repeats": R, "tokens": T}); docs/server.md 7.9
-  --verbose             Print server, HBM, and recipe diagnostics
+  --verbose             Print server and HBM diagnostics
   --debug-endpoints     Serve the debug endpoints: GET /gaudium/requests lists the
                         last 64 chat requests (job, reply id, endpoint, model,
                         streamed or not, still running or not, and the newest request
@@ -3144,8 +3141,13 @@ For offline preparation and validation on Direct:
 - Use `tools/gate/gate.py --dry-run` and `tools/quality/quality.py --dry-run` to inspect
   qualification commands before acquiring the card, then run them live with `--h6 <file>` or
   `GAUDIUM_H6`.
-- `--cache-dir` and `--no-cache` remain accepted for CLI compatibility (`--cache-dir` also sets
-  the staging directory for Direct `--weight-patch` edited weight views).
+- `--cache-dir` sets the staging directory for Direct `--weight-patch` views and can hold
+  Qwen DSpine tables. `--no-cache` disables table caching and Muse LBF16 weight caching.
+  Edited weights still use the staging directory.
+- The server leaves existing recipe files and staging directories alone. Idle DFusion
+  borrows the resident engine only while the server owns the card and no requests or
+  external queue members are waiting. Shutdown interrupts the worker and joins it before
+  releasing the engine and saving DFusion state.
 
 ## Variables read only by the tests
 

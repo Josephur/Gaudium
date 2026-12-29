@@ -4223,70 +4223,17 @@ impl Qwen3Engine {
         }
     }
 
-    pub(super) fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
-        use super::DecodeRecipe::*;
-        let mut jobs = Vec::new();
-        let counts = crate::core::chunks::recipe_chunk_counts(self.max_chunks);
-        for &nch in &counts {
-            if !self.step_recipes.contains_key(&nch) {
-                jobs.push(Plain(nch));
-            }
-            if self.samp.as_ref().is_some_and(|rt| !rt.has_step(nch)) {
-                jobs.push(Sampled(nch));
-            }
-        }
-        if let Some(rt) = &self.specdec {
-            jobs.extend(rt.deferred_steps(self.max_chunks));
-            jobs.extend(counts.iter().copied().filter(|&nch| rt.needs_draft_graph(nch)).map(QwenDraft));
-        }
-        if let Some(rt) = &self.lanes {
-            jobs.extend(rt.deferred_steps(self.max_chunks));
-        }
-        jobs.sort_by_key(|job| match job {
-            Plain(nch) | Sampled(nch) | Verify(_, nch, _) | Lane(_, nch, _) | LaneK0(_, nch, _) | QwenDraft(nch) => *nch,
-            _ => unreachable!("a Qwen decode recipe"),
-        });
-        jobs
-    }
-
-    pub(super) fn prepare_decode_recipe(
-        &self,
-        job: &super::DecodeRecipe,
-    ) -> Result<super::PreparedDecodeRecipe, String> {
-        super::recipe_prepare::prepare(
-            || self.describe_decode_recipe(job),
-            &self.dev,
-            &self.cache,
-            &self.driver_version,
-        )
-    }
-
     fn describe_decode_recipe(&self, job: &super::DecodeRecipe) -> Result<GraphBuilder, String> {
         use super::DecodeRecipe::*;
         Ok(match *job {
             Plain(nch) => build_decode_step_graph(&self.spec, self.max_ctx, nch, &self.elf_hashes),
             Sampled(nch) => self.samp.as_ref().ok_or("no Qwen sampled decode recipe")?
                 .step_graph(&self.spec, self.max_ctx, nch),
-            QwenDraft(nch) => self.specdec.as_ref().and_then(|rt| rt.draft_graph(&self.spec, nch))
-                .ok_or("no Qwen first-block drafter recipe")?,
             Verify(key, nch, sampled) => self
                 .specdec
                 .as_ref()
                 .ok_or("no Qwen speculative decode recipe")?
                 .lazy_step_graph(&self.spec, nch, key, sampled),
-            Lane(ref rows, nch, sampled) => self
-                .lanes
-                .as_ref()
-                .ok_or("no Qwen batched decode recipe")?
-                .family
-                .graph(&self.spec, self.max_ctx, &(rows.clone(), nch, sampled)),
-            LaneK0(ref rows, nch, sampled) => self
-                .lanes
-                .as_ref()
-                .and_then(|rt| rt.k0_family.as_ref().map(|f| (rt, f)))
-                .ok_or("no Qwen K=0 fallback batched decode recipe")?
-                .1
-                .graph(&self.spec, self.max_ctx, &(rows.clone(), nch, sampled)),
             _ => return Err("invalid Qwen decode recipe key".into()),
         })
     }

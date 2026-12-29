@@ -524,9 +524,6 @@ fn budget_units() {
     assert_eq!(o.keep_secs, 43_200);
     assert!(TrimOptions::from_gib_days(-1.0, 1.0, false).is_err());
     assert!(TrimOptions::from_gib_days(1.0, f64::NAN, false).is_err());
-    // today's defaults (tuning, not laws)
-    assert_eq!(DEFAULT_KEEP_DAYS, 1.0);
-    assert_eq!(DEFAULT_TRIM_EVERY_MIN, 60);
     assert_eq!(size(512), "512 B");
     assert_eq!(size(3 << 29), "1.50 GiB");
 }

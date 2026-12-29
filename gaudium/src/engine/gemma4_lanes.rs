@@ -328,7 +328,6 @@ pub(super) struct G4LanePlan {
     pub specs: G4LaneSpecs,
     pub eager: Vec<(G4StepKey, CompiledRecipe)>,
     pub max_ws: u64,
-    pub fresh: bool,
 }
 
 /// Verified byte breakdown returned by [`plan_multilane_bytes`] / [`check_multilane_fit`] and
@@ -645,7 +644,6 @@ impl G4LanePlan {
             specs,
             eager,
             max_ws,
-            fresh,
         })
     }
 }
@@ -862,7 +860,6 @@ pub(super) struct G4LaneRt {
     pub events: Vec<(DeviceEvent, DeviceEvent)>,
     pub next_event: usize,
     pub launched: u64,
-    pub fresh: bool,
     /// Step taps: the batched steps' tapped tensors, whose buffer a launch picks by its turn.
     pub tap_tensors: Vec<String>,
 }
@@ -959,7 +956,6 @@ impl G4LaneRt {
             events: Vec::new(),
             next_event: 0,
             launched: 0,
-            fresh: plan.fresh,
             tap_tensors: specs.tap_tensors,
         })
     }
@@ -1042,29 +1038,6 @@ impl G4LaneRt {
             note(&r);
         }
         Ok(())
-    }
-
-    pub fn deferred_steps(&self, max_chunks: u64) -> Vec<crate::engine::DecodeRecipe> {
-        if self.fresh {
-            return Vec::new();
-        }
-        lane_recipe_keys(&self.family, self.n, max_chunks, self.sampled, true)
-            .into_iter()
-            .filter(|key| !self.recipes.contains_key(key))
-            .map(|k| {
-                if k.t == 1 && k.kd == 0 {
-                    crate::engine::DecodeRecipe::Lane(vec![1; k.b as usize], k.nch, k.sampled)
-                } else {
-                    crate::engine::DecodeRecipe::GemmaLane {
-                        b: k.b,
-                        t: k.t,
-                        kd: k.kd,
-                        nch: k.nch,
-                        sampled: k.sampled,
-                    }
-                }
-            })
-            .collect()
     }
 }
 
@@ -2973,7 +2946,6 @@ mod tests {
             },
             eager: vec![],
             max_ws: MIN_SHARED_WORKSPACE_BYTES,
-            fresh: false,
         };
         let ws = MIN_SHARED_WORKSPACE_BYTES;
         let ml = plan_multilane_bytes(
