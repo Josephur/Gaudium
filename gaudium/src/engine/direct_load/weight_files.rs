@@ -30,7 +30,7 @@ pub(crate) mod up_to_the_grant {
     use std::process::Command;
 
     const DIR: &str = "GAUDIUM_TEST_UP_TO_THE_GRANT";
-    /// What a [`Lease`](crate::engine::qwen4::direct::device::Lease) says without an owner in the environment.
+    /// What a [`Lease`](crate::engine::shared::lease::Lease) says without an owner in the environment.
     const NO_GRANT: &str = "environment variable not found";
 
     /// `header` and `payload` bytes behind it, as a safetensors file.

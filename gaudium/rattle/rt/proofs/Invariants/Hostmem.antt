@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Hostmem ⦃this_target : ThisTarget⦄ where
+from Rattle.gaudium_rt.crate.given use
+    hostmem-admission-peak-given
+from RattleGenerated.Prelude use Some, false, length, true, ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌
+from native.List use get_elem?
+
+-- Through index `i`: `kept` never exceeds `best.bytes`, `best.stage` is valid when `found`,
+-- every seen stage's own `keeps`, `scratch` and saturated sum fit within `best.bytes`, and
+-- every stage strictly before the winning index has `keeps + scratch < best.bytes`.
+abbrev pub hostmem-admission-peak {𝓁} : hostmem-admission-peak-given {𝓁, _}
+hostmem-admission-peak = record {
+  loop-i = λ now.
+    (now.i ≤ length now.stages.now) ×
+    (now.kept ≤ now.best.bytes) ×
+    (now.best.found ≡ false → (now.best.bytes ≡ 0) × (now.best.stage ≡ 0) × (now.kept ≡ 0)) ×
+    (now.best.found ≡ true → (0 < now.best.bytes) × (now.best.stage < now.i)) ×
+    ((at : ℕ) → (s : _) → at < now.i → get_elem? now.stages.now at ≡ Some s →
+      (s.keeps ≤ now.kept) ×
+      (s.keeps ≤ now.best.bytes) ×
+      (s.scratch ≤ now.best.bytes) ×
+      (s.keeps + s.scratch ≤ 18446744073709551615 → s.keeps + s.scratch ≤ now.best.bytes) ×
+      (18446744073709551615 < s.keeps + s.scratch → now.best.bytes ≡ 18446744073709551615) ×
+      (now.best.found ≡ true → at < now.best.stage → s.keeps + s.scratch < now.best.bytes));
+}

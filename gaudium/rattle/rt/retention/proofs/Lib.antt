@@ -1,0 +1,34 @@
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set
+from Rattle.retention_sizing.crate.needs use
+    main-returns-then-bytes-ne1024-goal,
+    main-returns-then-bytes-ne2048-goal,
+    sizing-fill-loop-i-preserved-goal,
+    sizing-fill-returns-clause-each-goal
+from std.Path use refl
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- The entry that a turn writes is the size of its chunk, and every entry before it stays what it was.
+pub sizing-fill-loop-i-preserved {𝓁} : sizing-fill-loop-i-preserved-goal {𝓁}
+sizing-fill-loop-i-preserved known = λ at chunk size below in_chunks in_caches.
+  elim (at_set known.loop-i.caches known.loop-i.i at known.cache-caches.result in_caches) [
+    | inl written ↦ grind (written.0, written.1)
+    | inr before ↦ known.loop-i.invariant at chunk size (grind (before.0)) in_chunks before.1
+  ]
+
+-- An entry that both lists have is before the place where the loop ends.
+pub sizing-fill-returns-clause-each {𝓁} : sizing-fill-returns-clause-each-goal {𝓁}
+sizing-fill-returns-clause-each known = λ at chunk size in_chunks in_caches.
+  grind (known.loop-i.invariant at chunk size, at_bound known.args.chunk_bytes.now at in_chunks, at_bound known.args.caches.new at in_caches)
+
+-- The two caches of the example are those of its two chunk sizes.
+pub main-returns-then-bytes-ne2048 {𝓁} : main-returns-then-bytes-ne2048-goal {𝓁}
+main-returns-then-bytes-ne2048 known =
+  grind (known.plan-all.ensures.each_cache known.if-code-ne0.is 0 1024 known.element-caches.value refl known.element-caches.is)
+
+pub main-returns-then-bytes-ne1024 {𝓁} : main-returns-then-bytes-ne1024-goal {𝓁}
+main-returns-then-bytes-ne1024 known =
+  grind (known.plan-all.ensures.each_cache known.if-code-ne0.is 1 512 known.element-caches-2.value refl known.element-caches-2.is)
