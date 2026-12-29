@@ -720,6 +720,53 @@ fn numbers(words: &str) -> Vec<usize> {
     words.split(',').filter(|word| !word.is_empty()).map(|word| word.parse().unwrap()).collect()
 }
 
+/// Check edge order without calling the planner's mapping function. A plan
+/// reports its inferred dependencies. For issue and place the request gives
+/// the dependencies, including ones listed in a non-canonical order.
+fn edges_in_order(ask: &[&str], inferred: &[Vec<usize>], at: &[usize]) -> bool {
+    let precedes = |from: usize, to: usize| from < at.len() && at[from] < at[to];
+    if ask[0] == "plan" {
+        return inferred.len() == at.len()
+            && inferred.iter().enumerate().all(|(to, waits)| {
+                waits.iter().all(|&from| precedes(from, to))
+            });
+    }
+
+    let start = match ask[0] {
+        "place" => 1,
+        "issue" if ask[1] == "critical" => 2,
+        "issue" => 7, // six weights
+        _ => unreachable!(),
+    };
+    let mut input = ask[start..].iter();
+    let mut next = || input.next().unwrap().parse::<usize>().unwrap();
+    if next() != at.len() {
+        return false;
+    }
+    for to in 0..at.len() {
+        let (_matrix, _bytes, count) = (next(), next(), next());
+        if !(0..count).all(|_| precedes(next(), to)) {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn an_inverse_permutation_can_still_reverse_a_dependency() {
+    let dependencies = [vec![], vec![0]];
+    for request in [
+        "place 2 0 0 0 0 0 1 0 2 1 0",
+        "issue critical 2 0 0 0 0 0 1 0",
+        "issue 0 0 0 0 0 0 2 0 0 0 0 0 1 0",
+        "plan",
+    ] {
+        let ask: Vec<_> = request.split_whitespace().collect();
+        assert!(edges_in_order(&ask, &dependencies, &[0, 1]));
+        assert!(!edges_in_order(&ask, &dependencies, &[1, 0]));
+    }
+}
+
 /// The proved bounds of the native program (`gaudium/rattle/planner/specs/Lib.antt`), read once more
 /// from the answers of this build: none of them may make that program refuse.
 #[test]
@@ -753,9 +800,11 @@ fn every_answer_keeps_the_bounds_the_native_program_proves() {
             }
             "order" | "plan" | "issue" | "place" => {
                 let mut k = 1;
+                let mut inferred = Vec::new();
                 while said.get(k).is_some_and(|word| word.starts_with('[')) {
                     let list = numbers(said[k].trim_matches(|c| c == '[' || c == ']'));
                     assert!(list.iter().all(|&p| p < k - 1) && list.windows(2).all(|pair| pair[0] < pair[1]), "{request}");
+                    inferred.push(list);
                     lists += 1;
                     k += 1;
                 }
@@ -763,6 +812,7 @@ fn every_answer_keeps_the_bounds_the_native_program_proves() {
                     let (order, at) = (numbers(said[k + 1]), numbers(said[k + 3]));
                     assert_eq!(order.len(), at.len(), "{request}");
                     assert!(order.iter().enumerate().all(|(place, &old)| old < at.len() && at[old] == place), "{request}");
+                    assert!(edges_in_order(&ask, &inferred, &at), "{request}: {answer}");
                     orders += 1;
                 }
             }
