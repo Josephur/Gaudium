@@ -912,6 +912,16 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertNotIn("set -uo pipefail", result.stdout)
             self.assertEqual(report.read_text(encoding="utf-8"), "existing report")
 
+    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
+    def test_prove_help_propagates_output_errors(self) -> None:
+        with Path("/dev/full").open("wb") as sink:
+            result = subprocess.run(
+                [str(RATTLE_TOOLS / "prove"), "--help"],
+                stdout=sink, stderr=subprocess.PIPE, text=True,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(result.stderr)
+
     def _run_prove_with_bep(
         self,
         base: Path,

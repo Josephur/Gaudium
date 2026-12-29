@@ -71,7 +71,7 @@ while [ $# -gt 0 ]; do
       ;;
     -h|--help)
       sed -n '2,/^[^#]/{ /^#/p; }' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
-      exit 0
+      exit $?
       ;;
     --)
       shift
