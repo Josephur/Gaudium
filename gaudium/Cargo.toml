@@ -58,6 +58,13 @@ gaudium-card = { path = "card", features = ["test-support"] }
 name = "files_rust_and_rattle"
 required-features = ["rattle"]
 
+# The shared Direct planner as a program that answers one request a line: the engine's own planner
+# files behind the words of `rattle/planner/src/protocol.rs`. OpenRattle compiles the same files to
+# a native program (`tools/rattle/planner`).
+[[example]]
+name = "direct_planner"
+path = "rattle/planner/src/main.rs"
+
 [[bin]]
 name = "rapid-family"
 path = "src/bin/rapid-family.rs"
@@ -67,3 +74,8 @@ required-features = ["rapid-family"]
 name = "rapid-stage"
 path = "src/bin/rapid-stage.rs"
 required-features = ["rapid-stage"]
+
+# `proved-bounds` is no feature of Cargo: only OpenRattle's build of the Direct planner sets it, for
+# the one file of contracts that Rust cannot read.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("proved-bounds"))'] }

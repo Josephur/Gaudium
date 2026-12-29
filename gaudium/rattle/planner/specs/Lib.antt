@@ -1,0 +1,40 @@
+-- What `src/bounds.rt` promises of an answer of the native Direct planner. A list is a slice of the
+-- answer, and `item` reads it at a place that the same clause bounds.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use get_or, length
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub item : List ℕ → ℕ → ℕ
+item list i = get_or list i 0
+
+-- The tile `start..end` computes the rows from the cursor `at`, which it may start before, up to
+-- `end` in a prompt of `len` rows. It has `width` rows of room, and its padded writes end inside
+-- the `capacity` rows of the load.
+abbrev pub Tile : (start end at len width capacity : ℕ) → Type 0
+Tile start end at len width capacity =
+    (start ≤ at) × (at < end) × (end ≤ len) × (end ≤ start + width) × (start + width ≤ capacity)
+
+-- The row to read of a last tile `start..end` is the last row of the prompt, inside the tile.
+abbrev pub Read : (row start end len width : ℕ) → Type 0
+Read row start end len width = (end ≡ len) × (start + row + 1 ≡ len) × (row < width)
+
+-- The predecessors of the operation `at` stand before it, and ascend with none twice.
+abbrev pub Waits : List ℕ → ℕ → Type 0
+Waits list at =
+    (i : ℕ) → i < length list → (item list i < at) × (0 < i → item list (i - 1) < item list i)
+
+-- `places` undoes `order`: the operation issued at place `k` has the place `k`. With two lists of
+-- one length, each operation is then issued once.
+abbrev pub Places : (order places : List ℕ) → Type 0
+Places order places =
+    (length order ≡ length places) ×
+    ((k : ℕ) → k < length order → (item order k < length places) × (item places (item order k) ≡ k))
+
+-- Each edge `before[e] -> behind[e]` goes from a lower place to a higher one.
+abbrev pub Edges : (before behind places : List ℕ) → Type 0
+Edges before behind places =
+    (length before ≡ length behind) ×
+    ((e : ℕ) → e < length before →
+        (item before e < length places) × (item behind e < length places) ×
+        (item places (item before e) < item places (item behind e)))
