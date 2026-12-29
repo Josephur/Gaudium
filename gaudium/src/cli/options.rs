@@ -23,12 +23,14 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
     let original_count = args.len();
     let mut direct_tap_args = 0;
-    let mut direct_store_args = 0;
+    let mut direct_common_args = 0;
     let mut direct_steer_args = 0;
     let mut edit_args = 0;
     let mut comm_layer_off = false;
     let mut placement_dir = None;
     let mut busy_wait = None;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let mut load_threads = None;
     let mut flight = gaudium::synapse::flight_recorder::FrontOptions::default();
     let mut nic_firmware = None;
     let mut mme_buckets_v2 = false;
@@ -86,8 +88,12 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         match gaudium::engine::direct_load::packing::take_flag(args) {
-            Ok(true) => continue,
-            Ok(false) => {}
+            Ok(Some(n)) => {
+                load_threads = Some(n);
+                direct_common_args += before - args.len();
+                continue;
+            }
+            Ok(None) => {}
             Err(e) => {
                 eprintln!("FAIL: {e}");
                 process::exit(2);
@@ -148,7 +154,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         match prompts.take_one(args) {
             Ok(true) => {
                 // (a standalone Direct owner takes these too)
-                direct_store_args += before - args.len();
+                direct_common_args += before - args.len();
                 continue;
             }
             Ok(false) => break,
@@ -200,7 +206,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         // steering backend reads the selected file and a standalone run owns its weight edits.
         let direct_steer_ok = flags.iter().any(|&flag| matches!(flag, "--g4-direct" | "--mg-direct" | "--q3-direct"));
         let direct_args = direct_tap_args
-            + direct_store_args
+            + direct_common_args
             + if direct_steer_ok { direct_steer_args } else { 0 }
             + if generation_first { edit_args } else { 0 };
         let direct_front = front_count == direct_args;
@@ -212,7 +218,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
             && flags.iter().any(|&flag| matches!(flag, "--q4-direct" | "--q3-direct" | "--mg-direct"))
         {
             if !direct_front {
-                eprintln!("FAIL: Direct-SCAL requires --generate first, or --embed or --serve first, without global runtime options except Direct NIC taps and --prompt-store");
+                eprintln!("FAIL: Direct-SCAL requires --generate first, or --embed or --serve first, without global runtime options except Direct NIC taps, --prompt-store and --load-threads");
                 process::exit(2);
             }
             if direct_tap_args > 0 && !flags.iter().any(|&flag| matches!(flag, "--q4-direct-nic" | "--q3-direct-nic" | "--direct-nic")) {
@@ -238,6 +244,13 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(Option<&
         if let Some(asked) = busy_wait {
             let budget = gaudium::synapse::wait_poll::configure(asked);
             eprintln!("{}", gaudium::synapse::wait_poll::log_line(asked, budget));
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(n) = load_threads {
+            if let Err(e) = gaudium::engine::direct_load::packing::configure(n) {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
         }
         if let Some(dir) = placement_dir {
             // before any mode loads the runtime library, while the process is single-threaded

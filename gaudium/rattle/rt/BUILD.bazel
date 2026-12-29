@@ -1,5 +1,8 @@
 load("@rattle//bazel:rules.bzl", "rattle_library")
 
+# also the source and the specs of //retention:retention_sizing
+exports_files(["specs/Lib.antt", "src/retention/sizing.rt"])
+
 rattle_library(
     name = "gaudium_rt",
     const_eval = True,

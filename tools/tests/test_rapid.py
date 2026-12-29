@@ -1,17 +1,21 @@
 """Host-only tests. No queue helper or model is needed."""
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
-from rapid_lib import adapter, captures, orders, plans, results, scope
+from rapid_lib import adapter, captures, orders, placement, plans, results, scope
 
 
 def run(*args, success=True):
@@ -364,6 +368,253 @@ class RapidTest(unittest.TestCase):
         self.assertIn("needs",run("order",cap,bad,"--out",self.temp/"fail",success=False))
         for order in ([0,1,1],[1,0], [1,-1,2], [True,0,2]):
             with self.assertRaises(ValueError):orders.validate(next(iter(orders.graphs(cap).values())),order)
+
+    def test_generated_orders_and_refusal_precedence(self):
+        # Run this same corpus against the actual planner with GAUDIUM_DIRECT_PLANNER.
+        rng = random.Random(873)
+        with orders.validation() as check:
+            for n in (0, 1, 2, 3, 7, 32, 67, 129):
+                for _ in range(32):
+                    nodes = [dict(after=rng.sample(range(i), rng.randrange(min(i, 6)+1)))
+                             for i in range(n)]
+                    seq = rng.sample(range(n), n)
+                    seen = set()
+                    for op in seq:
+                        missing = next((p for p in nodes[op]["after"] if p not in seen), None)
+                        if missing is not None:
+                            with self.assertRaisesRegex(ValueError, f"^operation {op} needs {missing} first$"):
+                                check(nodes, seq)
+                            break
+                        seen.add(op)
+                    else:
+                        check(nodes, seq)
+                    check(nodes, list(range(n)))
+            # Failure at the end of the permutation beats the unmet wait at its start.
+            nodes = [dict(after=[]), dict(after=[]), dict(after=[1, 0])]
+            for seq in ([2,0,0], [2,1], [2,1,0,3], [2,1,True], [2,1,-1], [2,1,1<<100], (2,1,0)):
+                with self.assertRaisesRegex(ValueError, "every original index"):
+                    check(nodes, seq)
+            with self.assertRaisesRegex(ValueError, "^operation 2 needs 1 first$"):
+                check(nodes, [2,0,1])
+
+    def test_placement_protocol_limits_preserve_rapid_inputs(self):
+        nodes = [dict(after=[]) for _ in range(8192)]
+        # Independent operations can tie and move freely. Fill the entire edge budget.
+        for i in range(256, 512):
+            nodes[i]["after"] = list(range(256))
+        seq = list(range(256)) + list(range(8191,255,-1))
+        with orders.validation() as check:
+            check(nodes, seq)
+            with self.assertRaisesRegex(ValueError, "operation 256 needs 0 first"):
+                check(nodes, list(reversed(range(257))) + list(range(257,8192)))
+        # Neither excess may be sent to a program that cannot represent it.
+        with patch.dict(os.environ, GAUDIUM_DIRECT_PLANNER=str(self.temp/"missing")), orders.validation() as check:
+            nodes[512]["after"] = [0]
+            check(nodes, seq)
+            nodes[512]["after"] = []
+            nodes.append(dict(after=[0]))
+            check(nodes, seq + [8192])
+            with self.assertRaisesRegex(ValueError, "operation 8192 needs 0 first"):
+                check(nodes, [8192] + seq)
+
+    def test_order_file_pins_and_first_failure(self):
+        cap = self.temp/"graphs.tsv"
+        for graph in ("V0,0", "V0;V0,-1", "V0;V0,0,0", "V0;V0,2"):
+            cap.write_text(f"{orders.sha(graph.encode())}\t1\t{graph}\n")
+            with self.assertRaisesRegex(ValueError, "bad predecessor"):
+                orders.graphs(cap)
+        graph = "V0;M10;V0,1,0"
+        key = orders.sha(graph.encode())
+        cap.write_text(f"{key}\t1\t{graph}\n")
+        dest = self.temp/"plans"
+        run("order", cap, TOOLS/"rapid_lib/example_order.py", "--out", dest)
+        item = json.loads((dest/"variants.json").read_text())[0]
+        obj = item["orders"]
+        file = dest/obj["file"]
+        file.write_text(f"{key}\t2,0,1\nwrong\t0\n")
+        with self.assertRaisesRegex(ValueError, "empty, oversized or changed"):
+            orders.read(obj, dest)
+        obj["pin"] = orders.sha(file.read_bytes())
+        with self.assertRaisesRegex(ValueError, r"prefill variant 1 .*operation 2 needs 1 first"):
+            plans.compile_batch([item, {}], "prefill", 256, 0, dest, 8192)
+        file.write_text(f"{key}\t0,1,2\n")
+        obj["pin"] = orders.sha(file.read_bytes())
+        with self.assertRaisesRegex(ValueError, "no-op"):
+            orders.read(obj, dest)
+        (dest/obj["source"]).write_text("changed")
+        with self.assertRaisesRegex(ValueError, "planner source changed"):
+            orders.read(obj, dest)
+
+    def test_one_planner_session_for_order_and_one_for_both_phases(self):
+        graphs = ["V0;M1;V0,0,1", "M20;V0;M40,0,1"]
+        cap = self.temp/"graphs.tsv"
+        cap.write_text("".join(f"{orders.sha(g.encode())}\t1\t{g}\n" for g in graphs))
+        log = self.temp/"requests"
+        peer = self.temp/"protocol peer"
+        peer.write_text(f"""#!{sys.executable}
+import sys
+with open({str(log)!r}, "a") as log:
+    print("start", file=log)
+    for line in sys.stdin:
+        print(line.strip(), file=log)
+        print("place order 1,0,2 at 1,0,2", flush=True)
+""")
+        peer.chmod(0o700)
+        dest = self.temp/"plans"
+        with patch.dict(os.environ, GAUDIUM_DIRECT_PLANNER=str(peer)):
+            run("order", cap, TOOLS/"rapid_lib/example_order.py", "--out", dest)
+            manifest = dest/"variants.json"
+            run("plan", "both", "--prefill", manifest, "--decode", manifest, "--repeat", 2)
+            run("plan", "both")
+        request = "place 3 0 0 0 0 0 0 0 0 2 0 1 3 1 0 2"
+        self.assertEqual(log.read_text().splitlines(), ["start"] + [request]*2 + ["start"] + [request]*4)
+
+    def peer(self, body):
+        """A stand-in for the Direct planner. The first request is read, `good` answers it."""
+        path = self.temp/"peer"
+        path.write_text(f"""#!{sys.executable}
+import fcntl, os, signal, sys, time
+def descendant(own_session=False):
+    # The lock is free again when nobody that inherited it is left, reaped or not.
+    held = os.open({str(self.temp/"held")!r}, os.O_CREAT | os.O_RDWR)
+    fcntl.flock(held, fcntl.LOCK_EX)
+    if os.fork() == 0:
+        if own_session:
+            os.setsid()
+        time.sleep(3 if own_session else 120)
+        os._exit(0)
+def good():
+    print("place order 1,0,2 at 1,0,2", flush=True)
+sys.stdin.readline()
+{body}
+""")
+        path.chmod(0o700)
+        return patch.dict(os.environ, GAUDIUM_DIRECT_PLANNER=str(path))
+
+    def assert_no_descendant(self):
+        with open(self.temp/"held") as held:
+            end = time.monotonic() + 5
+            while True:
+                try:
+                    return fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    self.assertLess(time.monotonic(), end, "a descendant of the planner is left")
+                    time.sleep(0.01)
+
+    def test_failed_planner_never_publishes_or_retries(self):
+        graph = "V0;M128;M1024,0,1"
+        cap = self.temp/"graphs.tsv"
+        cap.write_text(f"{orders.sha(graph.encode())}\t1\t{graph}\n")
+        dest = self.temp/"plans"
+        cases = [
+            (None, "cannot start Direct planner"),
+            ("pass", "incomplete Direct planner reply: b''. It exited with status 0"),
+            ("sys.exit(7)", "incomplete Direct planner reply: b''. It exited with status 7"),
+            ("os.write(1, b'part'); os.kill(os.getpid(), signal.SIGILL)",
+             "incomplete Direct planner reply: b'part'. It exited with status -4"),
+            ("print('bad request')", "unexpected Direct planner reply: b'bad request\\n'"),
+            ("print('x'*90000)", f"oversized Direct planner reply: b'{'x'*200}'... (83968 bytes)"),
+            ("print('place order 1,0,2 at 0,1,2')", "unexpected Direct planner reply"),
+            ("print('place order 0,1,2 at 1,0,2')", "unexpected Direct planner reply"),
+            ("print('place order 1,0,2 refused: invalid issue at 0, source 1')",
+             "The Direct planner disagrees and reports an unmet dependency of operation 1"),
+            # In one piece with the reply or after it.
+            ("good(); print('extra')", "extra\\n'"),
+            ("good(); sys.exit(1)", "Direct planner exited with status 1"),
+            # The command's own pipes would stay open if this descendant outlived it.
+            ("descendant(); print('bad request')", "unexpected Direct planner reply: b'bad request\\n'"),
+        ]
+        for action, error in cases:
+            with self.subTest(action=action), self.peer(action or ""):
+                if action is None:
+                    (self.temp/"peer").unlink()
+                err = run("order", cap, TOOLS/"rapid_lib/example_order.py", "--out", dest, success=False)
+                self.assertIn(error, err)
+                self.assertFalse(dest.exists())
+
+    def test_a_failed_planner_preserves_the_first_unmet_dependency(self):
+        nodes = [dict(after=[]), dict(after=[0]), dict(after=[1, 0])]
+        first = r"^operation 2 needs 1 first\. "
+        with patch.dict(os.environ, GAUDIUM_DIRECT_PLANNER=str(self.temp/"missing")), \
+                self.assertRaisesRegex(ValueError, first + "cannot start Direct planner"):
+            orders.validate(nodes, [2, 1, 0])
+        with self.peer("time.sleep(60)"), patch.object(placement, "TIMEOUT", 0.3), \
+                self.assertRaisesRegex(ValueError, first + "Direct planner timed out"):
+            orders.validate(nodes, [2, 1, 0])
+
+    def test_a_reply_for_another_graph_never_publishes(self):
+        # The same order is right for the first graph and wrong for the second, whose
+        # request differs only in its edges.
+        graphs = ["V0;M1;V0,0,1", "V0;M1,0;V0,0,1"]
+        cap = self.temp/"graphs.tsv"
+        cap.write_text("".join(f"{orders.sha(g.encode())}\t1\t{g}\n" for g in graphs))
+        script = self.temp/"same.py"
+        script.write_text("def order(nodes):\n    return [1, 0, 2]\n")
+        dest = self.temp/"plans"
+        replay = "good()\nfor line in sys.stdin: good()"
+        diagnostic = "operation 1 needs 0 first"
+        with self.peer(replay):
+            err = run("order", cap, script, "--out", dest, success=False)
+            self.assertIn(diagnostic + ". The Direct planner disagrees and reports no unmet dependency", err)
+            self.assertFalse(dest.exists())
+        # The same through a manifest whose pins are all right, as preparation reads it.
+        script.write_text("def order(nodes):\n    return None if nodes[1]['after'] else [1, 0, 2]\n")
+        run("order", cap, script, "--out", dest)
+        item = json.loads((dest/"variants.json").read_text())[0]
+        blob = "".join(f"{orders.sha(g.encode())}\t1,0,2\n" for g in graphs).encode()
+        (dest/item["orders"]["file"]).write_bytes(blob)
+        item["orders"]["pin"] = orders.sha(blob)
+        with self.peer(replay), self.assertRaisesRegex(ValueError, diagnostic):
+            plans.compile_batch([item], "prefill", 256, 0, dest, 8192)
+        with patch.dict(os.environ), self.assertRaisesRegex(ValueError, diagnostic + "$"):
+            os.environ.pop("GAUDIUM_DIRECT_PLANNER", None)
+            plans.compile_batch([item], "prefill", 256, 0, dest, 8192)
+        # A refusal has to name the first unmet operation of this graph too.
+        nodes = [dict(after=[]), dict(after=[0]), dict(after=[0, 1])]
+        with self.peer("print('place order 2,1,0 refused: invalid issue at 1, source 1', flush=True)"), \
+                self.assertRaisesRegex(ValueError, "^operation 2 needs 0 first. .* operation 1$"):
+            orders.validate(nodes, [2, 1, 0])
+
+    def test_no_descendant_of_the_planner_outlives_a_preparation(self):
+        nodes = [dict(after=[]), dict(after=[]), dict(after=[0, 1])]
+        cases = [
+            ("descendant(); good()", 10, "exited with status 0 but another process holds"),
+            ("descendant(); sys.exit(7)", 10, "exited with status 7 but another process holds"),
+            ("descendant(); good(); sys.exit(7)", 10, "exited with status 7 but another process holds"),
+            ("descendant(); print('x'*90000)", 10, "oversized"),
+            ("descendant(); good(); print('extra')", 10, "extra"),
+            ("descendant(); time.sleep(120)", 0.3, "timed out"),
+            # It answers, but neither it nor its descendant ends with its input.
+            ("descendant(); good(); time.sleep(120)", 0.3, "timed out"),
+            ("descendant(); good(); os.close(0); os.close(1); time.sleep(120)", 0.3, "timed out|holds"),
+        ]
+        for action, limit, error in cases:
+            with self.subTest(action=action), self.peer(action), patch.object(placement, "TIMEOUT", limit):
+                start = time.monotonic()
+                with self.assertRaisesRegex(ValueError, error):
+                    orders.validate(nodes, [1, 0, 2])
+                self.assertLess(time.monotonic() - start, 5)
+                self.assert_no_descendant()
+        # One without a hold on the connection is no failure, and is ended all the same.
+        with self.peer("good(); os.dup2(2, 0); os.dup2(2, 1); descendant()"):
+            orders.validate(nodes, [1, 0, 2])
+        self.assert_no_descendant()
+        # One in a session of its own is out of reach. It is refused without waiting for it.
+        with self.peer("descendant(True); good()"):
+            start = time.monotonic()
+            with self.assertRaisesRegex(ValueError, "another process holds"):
+                orders.validate(nodes, [1, 0, 2])
+            self.assertLess(time.monotonic() - start, 2.5)
+
+    def test_a_planner_that_stops_reading_is_bounded(self):
+        # The request is larger than the connection holds, so the write has to give up.
+        nodes = [dict(after=[] if i < 7936 else list(range(7000, 7256))) for i in range(8192)]
+        path = self.temp/"deaf"
+        path.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(120)\n")
+        path.chmod(0o700)
+        with patch.dict(os.environ, GAUDIUM_DIRECT_PLANNER=str(path)), \
+                patch.object(placement, "TIMEOUT", 0.3), self.assertRaisesRegex(ValueError, "timed out"):
+            orders.validate(nodes, list(range(8192)))
 
     def test_only_warm_exact_non_noisy_improvements_can_lead(self):
         def first(*a,**kw):
