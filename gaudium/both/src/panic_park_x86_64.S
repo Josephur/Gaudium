@@ -30,7 +30,6 @@
 .equ .LSYS_waitid,            247
 
 /* Linux x86-64 signal / poll / wait / futex ABI constants */
-.equ .LSIGABRT,               6
 .equ .LPOLLOUT,               4
 .equ .LFUTEX_WAKE_PRIVATE,    129
 .equ .LP_ALL,                 0
@@ -194,22 +193,23 @@ gaudium_panic_park:
     testq %rbx, %rbx
     jz    .Lpark_forever            /* unarmed: never terminate while a card may be open */
 
-    /* Asynchronous signals (kill/tgkill/sigqueue with si_code <= 0, except
-     * in-process SIGABRT from abort()) do not represent a CPU fault inside
-     * the receiving thread. Whether first or repeated, and whether delivered
-     * to a guard thread, card owner, or newly spawned worker, record the
-     * first hit, ring the bell, and return cleanly instead of parking. */
+    /* Only an asynchronous signal sent from OUTSIDE this process (`si_code <= 0`
+     * AND `si_pid != getpid()`) returns cleanly instead of parking. Whether first
+     * or repeated, and whether delivered to a guard thread, card owner, or newly
+     * spawned worker, record the first hit, ring the bell, and return cleanly
+     * (with SA_RESTART so blocked reads/ioctls continue). Any signal with
+     * `si_code > 0`, NULL info, or sent by our own PID (`raise(SIGILL)`,
+     * `raise(SIGTRAP)`, `abort()` / `raise(SIGABRT)`) is treated as a fault and
+     * parks the faulting thread forever. */
     testq %r13, %r13
     jz    .Lsync_fault
     movl  .LOFF_SI_CODE(%r13), %eax
     testl %eax, %eax
     jg    .Lsync_fault              /* si_code > 0: genuine fault in this thread */
-    cmpl  $.LSIGABRT, %r12d
-    jne   .Lasync_signal            /* async SIGILL/SIGTRAP */
     movl  $.LSYS_getpid, %eax
     syscall
     cmpl  .LOFF_SI_PID(%r13), %eax
-    je    .Lsync_fault              /* in-process SIGABRT (abort()) */
+    je    .Lsync_fault              /* in-process raise/abort from our own PID */
 
 .Lasync_signal:
     movl  $1, %eax
@@ -217,14 +217,7 @@ gaudium_panic_park:
     testl %eax, %eax
     jnz   .Lreturn_clean
     movl  %r14d, .LOFF_THREAD(%rbx)
-    xorl  %r15d, %r15d
-    movl  $.LSYS_getpid, %eax
-    syscall
-    cmpl  .LOFF_SI_PID(%r13), %eax
-    jne   .Lasync_store_own
-    movl  $1, %r15d
-.Lasync_store_own:
-    movl  %r15d, .LOFF_OWN(%rbx)
+    movl  $0, .LOFF_OWN(%rbx)       /* strictly from outside this process */
     movl  %r12d, %eax
     xchgl %eax, .LOFF_HIT(%rbx)
     movl  .LOFF_BELL(%rbx), %edi
@@ -246,9 +239,9 @@ gaudium_panic_park:
     ret
 
 .Lsync_fault:
-    /* Genuine synchronous fault (si_code > 0, info == NULL, or in-process
-     * SIGABRT). Check whether this thread is the guard's watcher or exit
-     * thread first. */
+    /* Genuine synchronous fault (si_code > 0, info == NULL, or any of the three
+     * signals raised by our own PID). Check whether this thread is the guard's
+     * watcher or exit thread first. */
     movl  .LOFF_WATCHER_TID(%rbx), %eax
     testl %eax, %eax
     jle   .Lcheck_leaving
