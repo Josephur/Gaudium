@@ -14,7 +14,7 @@ INPUTS += (Path(ADAPTER),)
 
 # Only the engine-independent host libraries and adapter enter the link. Bind
 # their bytes separately from the manifest supplied by the build directory.
-SOURCE = "4cdea28f487a61b8eecb1010735ff40b0ce40e0e6b5e2b6b404343862da6b379"
+SOURCE = "fa07b867fe0ee77db349fffe28c05aef85e649c7a2de04608bd7ee1d1ea4a664"
 ARTIFACTS = "9fa1be5b86c3434e23454e653b9243ba51fda95a6113aca49503b427abf23f4b"
 
 
