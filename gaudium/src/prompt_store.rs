@@ -1135,7 +1135,7 @@ pub(crate) fn free_bytes(dir: &Path) -> Result<u64, String> {
         bavail: u64,
         rest: [u64; 16],
     }
-    extern "C" {
+    unsafe extern "C" {
         fn statvfs(path: *const std::ffi::c_char, buf: *mut Statvfs) -> i32;
     }
     let path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| "a directory name with a zero byte")?;

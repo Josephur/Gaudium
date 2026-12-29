@@ -1,0 +1,13 @@
+//! Mutated negative proof fixture: identical to `//negative/control:neg_control`
+//! except `specs/Lib.antt` loads `0x1357_2469` instead of `0x1357_2468`.
+//! Must fail specifically on `const_tag_u32-asm-by_hand` during `RattleTheorem`.
+
+#![targets("x86_64-linux")]
+
+#[total]
+pub asm fn const_tag_u32() -> u32
+    ensures { result ≡ 0x1357_2468 }
+    for "x86-64-v3" { specs.tag_body }
+{
+    0x1357_2468
+}
