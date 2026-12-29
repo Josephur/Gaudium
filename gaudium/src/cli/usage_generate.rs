@@ -42,7 +42,7 @@ pub(super) fn print_tail() {
          \x20                       or full (see --request-reset under Generate options)\n\
          \x20 GAUDIUM_UPLOAD_DIRECT 0 = never read weight files with direct I/O at load (default:\n\
          \x20                       weight bytes that are not in the page cache are read directly)\n\
-         \x20 GAUDIUM_LOAD_THREADS  The same as --load-threads\n\
+         \x20 GAUDIUM_LOAD_THREADS  Direct load thread count when --load-threads is absent\n\
          \x20 GAUDIUM_RATTLE        Only in a build with the feature rattle (tools/rattle/cargo): the\n\
          \x20                       language of the parts that exist in two. rattle (default), rust,\n\
          \x20                       or both = run each call in both, compare the answers, use Rust's\n\

@@ -31,7 +31,7 @@ use super::direct_host::{SavedRows, HostSide};
 use super::insight::direct::InPlace;
 use super::qwen3::host_tier::Share;
 use super::qwen3::park_tier::{self, HbmCopyStats, ParkPlan, ParkReport, ParkSite, ParkTier, SlotLayout};
-use super::qwen3::prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats, Reuse};
+use super::qwen3::prefix_cache::{ImageId, Plan, PrefixCache, PrefixStats, Reuse, StopPlan};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::{
@@ -1596,10 +1596,16 @@ impl Snapshots {
         Ok(keep)
     }
 
+    /// What [`Self::stopped`] at `rows` will do (retaining an existing authorized slot vs copying
+    /// live state into a new stop slot).
+    pub(super) fn stop_plan(&self, rows: u64) -> StopPlan {
+        self.table.stop_plan(rows)
+    }
+
     /// A cancelled prompt pass, drained after `rows` rows: keep them, and the state behind them,
     /// for the request that asks again. The live state must still be the one at `rows`, unless
-    /// `consistent` is false (then the rows are held and no state behind them is kept). Returns
-    /// the slot the state went into.
+    /// `consistent` is false (then no live state is copied, while an already-held authorized
+    /// boundary keeps its lookahead row). Returns the slot the state went into.
     // TODO(rusty-bends-overhaul): a slot becomes readable only behind its finished copy.
     pub(super) fn stopped(
         &mut self,
@@ -1613,7 +1619,7 @@ impl Snapshots {
         let tiles = rows / self.table.tile().max(1);
         self.table.tiles_done(prompt, images, tiles);
         self.table.prefill_end(prompt, images, rows);
-        let kept = if consistent { self.table.keep_stop(prompt, images) } else { None };
+        let kept = self.table.keep_stop_with(prompt, images, consistent);
         if let Some(index) = kept {
             self.run(session, index, true, guard)?;
             self.table.tiles_done(prompt, images, tiles);
@@ -2271,7 +2277,7 @@ mod tests {
             let tiles = rows as u64 / self.dev.shape.tile;
             self.table.tiles_done(prompt, &[], tiles);
             self.table.prefill_end(prompt, &[], rows as u64);
-            if let Some(slot) = consistent.then(|| self.table.keep_stop(prompt, &[])).flatten() {
+            if let Some(slot) = self.table.keep_stop_with(prompt, &[], consistent) {
                 self.dev.keep(slot);
                 self.table.tiles_done(prompt, &[], tiles);
             }
@@ -2696,5 +2702,53 @@ mod tests {
             assert_eq!(copies[4], if save { (c, d) } else { (d, c) });
         }
         assert!(split_copies(&[[a, c]], true).is_err());
+    }
+
+    #[test]
+    fn bypass_cancel_block_retains_authorized_slots_without_copies_or_draft_work() {
+        let prompt: Vec<i32> = (0..120).map(|i| i * 7 + 1).collect();
+        let mut h = Engine::with(BLOCKS, 3, 0, ROWS);
+
+        // Warm the block-verifier table with a normal pass.
+        assert_eq!(h.request(&prompt, true, 16, None), Some(0));
+        let held = h.table.held_boundaries();
+        assert!(!held.is_empty());
+        let first_slot = held[0] as usize;
+
+        // Warm bypass cancelled right after the target drained `first_slot` rows (consistent=false:
+        // drafter, settle and snapshot copy are all skipped!): the existing authorized slot keeps
+        // its lookahead, and the next normal request resumes at `first_slot` with exact cold state
+        // (verified by `Engine::blocks` against `cold_blocks`).
+        let plan = h.table.plan_from(&prompt, &[], false, false, None);
+        assert!(plan.captures.is_empty());
+        assert_eq!(h.table.stop_plan(first_slot as u64), StopPlan::RetainExisting);
+        let mut pos = 0;
+        while pos < first_slot {
+            let w = next_block(&prompt, pos, BLOCKS.block as usize, None).min(first_slot - pos);
+            target_block(&mut h.dev.rows, &mut h.dev.index, &mut h.dev.live, &prompt, pos, w);
+            // Intentionally leave `h.dev.draft` dirty to prove the existing slot restores it.
+            h.dev.draft = h.noise();
+            pos += w;
+        }
+        let kept_before = (h.dev.kept.clone(), h.dev.kept_draft.clone());
+        h.stop_blocks(&prompt, &plan, first_slot, false);
+        assert_eq!((h.dev.kept.clone(), h.dev.kept_draft.clone()), kept_before, "bypass cancel must not overwrite any slot");
+        assert_eq!(h.request(&prompt, true, 8, None), Some(first_slot as u64));
+
+        // Warm bypass diverging AT `first_slot`: stop_plan is None, consistent=false keeps no
+        // lookahead, and retry reads from row 0.
+        let mut div = prompt[..first_slot].to_vec();
+        div.extend((0..prompt.len() - first_slot).map(|i| 50_000 + i as i32));
+        let plan = h.table.plan_from(&div, &[], false, false, None);
+        assert!(plan.captures.is_empty());
+        assert_eq!(h.table.stop_plan(first_slot as u64), StopPlan::None);
+        let mut pos = 0;
+        while pos < first_slot {
+            let w = next_block(&div, pos, BLOCKS.block as usize, None).min(first_slot - pos);
+            target_block(&mut h.dev.rows, &mut h.dev.index, &mut h.dev.live, &div, pos, w);
+            pos += w;
+        }
+        h.stop_blocks(&div, &plan, first_slot, false);
+        assert_eq!(h.request(&prompt, true, 8, None), Some(0));
     }
 }

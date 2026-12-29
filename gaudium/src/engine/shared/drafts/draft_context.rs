@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::engine::graph_shared::select_exact_bindings;
+use crate::graph::{DataType as SynDataType, GraphBuilder as NeutralGraph, TensorId};
 use crate::synapse::device::{HpuDevice, PinnedBuf};
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{CompiledRecipe, GraphBuilder, TensorId};
+use crate::synapse::graph::{CompiledRecipe, GraphBuilder};
 use crate::synapse::recipe_cache::RecipeCache;
 use super::dspine::CtxSlot;
 
 pub const ROPE_PAD: u64 = 256;
-pub(super) fn rope_tables(gb: &mut GraphBuilder, lmax: u64) -> (TensorId, TensorId) {
+pub(super) fn rope_tables(gb: &mut NeutralGraph, lmax: u64) -> (TensorId, TensorId) {
     let n = lmax + ROPE_PAD;
     (
         gb.get_or_add_persistent_tensor("rope128_c", SynDataType::Float, &[128, n]),
@@ -21,7 +21,7 @@ pub(super) fn rope_tables(gb: &mut GraphBuilder, lmax: u64) -> (TensorId, Tensor
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_slots(
-    gb: &mut GraphBuilder,
+    gb: &mut NeutralGraph,
     slots: &[CtxSlot],
     lp: &str,
     kcs: &[TensorId],
@@ -64,7 +64,7 @@ pub(super) fn write_slots(
     }
 }
 
-pub(super) fn context_inputs(
+pub(super) fn context_inputs_graph(
     name: String,
     hidden: u64,
     taps: usize,
@@ -72,7 +72,7 @@ pub(super) fn context_inputs(
     lmax: u64,
     elf_hashes: &[(String, String)],
     append: impl FnOnce(
-        &mut GraphBuilder,
+        &mut NeutralGraph,
         &[TensorId],
         TensorId,
         TensorId,
@@ -80,8 +80,8 @@ pub(super) fn context_inputs(
         TensorId,
         TensorId,
     ),
-) -> GraphBuilder {
-    let mut gb = GraphBuilder::new(name);
+) -> NeutralGraph {
+    let mut gb = NeutralGraph::new(name);
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
@@ -94,6 +94,26 @@ pub(super) fn context_inputs(
     let (rc, rs) = rope_tables(&mut gb, lmax);
     append(&mut gb, &hs, cursor, depth, nofix, rc, rs);
     gb
+}
+
+pub(super) fn context_inputs(
+    name: String,
+    hidden: u64,
+    taps: usize,
+    t: u64,
+    lmax: u64,
+    elf_hashes: &[(String, String)],
+    append: impl FnOnce(
+        &mut NeutralGraph,
+        &[TensorId],
+        TensorId,
+        TensorId,
+        TensorId,
+        TensorId,
+        TensorId,
+    ),
+) -> GraphBuilder {
+    context_inputs_graph(name, hidden, taps, t, lmax, elf_hashes, append).into()
 }
 
 /// Reuse a full prefill tile when it fits. Only a cache miss builds the

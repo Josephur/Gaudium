@@ -30,10 +30,11 @@ use std::sync::atomic::AtomicBool;
 use crate::engine::{GenEngine, GenParams, GenReport};
 use crate::fp8::{bf16_to_f32, ActScale};
 use crate::model_spec::ModelSpec;
+use crate::graph::{
+    ops::{as_param_bytes, ConvertToFp8Params, Fp8GemmV2Params},
+    DataType as SynDataType, GraphBuilder, TensorId,
+};
 use crate::synapse::device::HpuDevice;
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
-use crate::synapse::ops::{as_param_bytes, ConvertToFp8Params, Fp8GemmV2Params};
 
 /// `CAST_ROUND_HALF_NE` of `ns_ConvertToFp8::Params::round_mode`.
 const CAST_ROUND_HALF_NE: u32 = 0;

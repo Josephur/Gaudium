@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 #[test]
 fn a_stop_during_the_last_look_at_the_programs_ends_a_worker_without_an_error() {
-    let stop = crate::engine::qwen4::direct::device::STOPPED_BETWEEN_PROGRAMS;
+    let stop = crate::engine::shared::lease::STOPPED_BETWEEN_PROGRAMS;
     assert_eq!(after_serving(Ok(()), false), Ok(()));
     assert_eq!(after_serving(Err(stop.into()), true), Ok(()));
     // nobody asked, the close failed too, or something else went wrong

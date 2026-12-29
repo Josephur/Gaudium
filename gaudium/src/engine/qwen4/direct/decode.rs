@@ -8,9 +8,9 @@ mod speculative;
 pub(in crate::engine) mod step;
 mod taps;
 use crate::engine::insight::direct::{DirectPlan, Step as TapStep, Taps, VerifiedArcs};
+use crate::engine::shared::lease::Lease;
 use super::{
     super::{readout, HostPle, KV_CHUNK},
-    device::Lease,
     options::{Reader, Schedule},
     planner::DecodePlan,
     resident::{Graph, Objects, Programs, Result},

@@ -1,0 +1,22 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Retention ⦃this_target : ThisTarget⦄ where
+from Rattle.gaudium_rt.crate.given use
+    retention-sizing-fill-given,
+    retention-sizing-shelf-given
+from Rattle.gaudium_rt.specs use on_shelf
+from RattleGenerated.Prelude use Some, false, true, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≡◌
+from native.List use get_elem?
+
+-- Every entry before this turn's is the size of its chunk. (`caches.old` is what the slice holds now.)
+abbrev pub retention-sizing-fill {𝓁} : retention-sizing-fill-given {𝓁, _}
+retention-sizing-fill = record {
+  loop-i = λ now. (at : ℕ) → (chunk : ℕ) → (size : _) → at < now.i →
+    get_elem? now.chunk_bytes.now at ≡ Some chunk → get_elem? now.caches.old at ≡ Some size →
+    (size.ok ≡ true → size.bytes ≡ now.chunks * chunk) × (size.ok ≡ false → 18446744073709551615 < now.chunks * chunk);
+}
+
+-- The caches so far and those to come are the caches of the shelf.
+abbrev pub retention-sizing-shelf {𝓁} : retention-sizing-shelf-given {𝓁, _}
+retention-sizing-shelf = record {
+  loop-chunk = λ now. now.total + on_shelf now.chunks now.chunk-iterator ≡ on_shelf now.chunks now.chunk_bytes.now;
+}

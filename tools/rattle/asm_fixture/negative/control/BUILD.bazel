@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "neg_control",
+    processor = "x86-64-v3",
+    root = "src/lib.rt",
+    srcs = ["src/lib.rt"],
+    specs = glob(["specs/**/*.antt"]),
+    proofs = glob(["proofs/**/*.antt"]),
+    deps = ["@rattle//library/std"],
+)
