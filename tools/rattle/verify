@@ -37,6 +37,7 @@ REPO_ROOT = TOOLS_DIR.parent.parent
 sys.path.insert(0, str(TOOLS_DIR))
 
 import identity  # noqa: E402
+from theorem import parse_theorem  # noqa: E402
 
 EXPECTED_COMPILER_LABEL = "@rattle//:bootstrapped"
 BIAS_CONST_HEX = "13572468"
@@ -291,46 +292,6 @@ def verify_bep_compiler_and_groups(bep_info: dict[str, Any], target: str) -> Non
         raise RuntimeError(f"refused --output_groups=code for {target} (skips proofs)")
 
 
-def parse_theorem(path: Path, expected_crate: str | None = None) -> dict[str, Any]:
-    data = path.read_bytes()
-    found: dict[tuple[str, str], tuple[str, bool]] = {}
-    for m in re.finditer(
-        rb'\{"axiom":(true|false),"determined":.*?"kernel":\{"(\w+)":"([^"]+)"\},"kind":"(\w+)".{0,200}?"name":"([^"]+)"',
-        data,
-    ):
-        axiom_flag, _, kernel, kind, name = (
-            g.decode("utf-8", errors="replace") for g in m.groups()
-        )
-        module = re.sub(r"-?'?\.piece'.*|\.[^.]*$", "", kernel)
-        found[(module, name)] = (kind, axiom_flag == "true")
-    listed_axioms = sorted(
-        item.decode("utf-8", errors="replace")
-        for item in set(re.findall(rb"--@ axioms \[(.*?)\]", data))
-        if item
-    )
-    if expected_crate is not None:
-        want_mod = f"Rattle.{expected_crate}.crate-link-claims"
-        claims = sorted(n for (m, n), _ in found.items() if m == want_mod)
-        other_crate_claims = sorted(
-            f"{m}:{n}"
-            for (m, n), _ in found.items()
-            if m.endswith(".crate-link-claims") and m != want_mod
-        )
-    else:
-        claims = sorted(n for (m, n), _ in found.items() if m.endswith(".crate-link-claims"))
-        other_crate_claims = []
-    item_axioms = sorted(f"{m}:{n}" for (m, n), (_, is_ax) in found.items() if is_ax)
-    return {
-        "expected_crate": expected_crate,
-        "total_items": len(found),
-        "proved_claims": len(claims),
-        "other_crate_claims": len(other_crate_claims),
-        "item_axioms": item_axioms,
-        "listed_axioms": listed_axioms,
-        "axioms_count": len(item_axioms) + len(listed_axioms),
-    }
-
-
 def parse_objdump_functions(disasm_text: str) -> dict[str, list[str]]:
     """Map ELF symbol name -> list of disassembled instruction lines."""
     funcs: dict[str, list[str]] = {}
@@ -482,7 +443,10 @@ def classify_reachable_implementation(
         if sym not in reachable and any(sub in sym for sub in impl_substrings)
     )
 
-    eval_targets = list(dict.fromkeys(reachable_candidates + entry_syms))
+    # An entry point can use vector instructions for unrelated work such as
+    # formatting output. Inspect it as an inlined body only when no named
+    # implementation is reachable.
+    eval_targets = reachable_candidates or entry_syms
     evaluations = {
         sym: _classify_single_function(funcs[sym], known) for sym in eval_targets
     }
@@ -574,6 +538,11 @@ def diagnose_negative_failure(
             f"unexpected non-theorem action failures observed: {non_theorem_failures}"
         )
 
+    # A failure in an unrelated lemma must not count as rejection of this
+    # mutation, even when the failure is in the right Bazel action.
+    pair = r"(?:324478057|0x1357_?2469)\s+(?:==\s+)?(?:324478056|0x1357_?2468)\b"
+    if not re.search(pair, log_text, re.IGNORECASE):
+        reasons.append("expected the one-bit return-value mismatch")
     infra_hits = [
         pat.pattern for pat in INFRA_OR_SYNTAX_ERROR_PATTERNS if pat.search(log_text)
     ]
@@ -1010,7 +979,7 @@ def _verify_library_target(
         repo_cache=repo_cache,
     )
     if rc != 0 or not bep["target_success"]:
-        raise RuntimeError(f"{target} failed (exit {rc}):\n{log[-2000:]}")
+        raise RuntimeError(f"{target} failed (exit {rc}):\n{log[-8000:]}")
     verify_bep_compiler_and_groups(bep, target)
 
     typing_file = select_exact_target_file(bep["target_files"], target, f"{crate_name}.typing")
@@ -1021,7 +990,7 @@ def _verify_library_target(
         raise RuntimeError(f"{target} theorem file missing or empty")
 
     thm = parse_theorem(theorem_file, expected_crate=crate_name)
-    if thm["proved_claims"] == 0 or thm["axioms_count"] > 0:
+    if not thm["sealed_link_theorem"] or thm["axioms_count"] or thm["hole_lists"]:
         raise RuntimeError(f"{target} theorem check failed: {thm}")
 
     return {
@@ -1035,6 +1004,7 @@ def _verify_library_target(
         "typing_sha256": sha256_file(typing_file),
         "theorem_sha256": sha256_file(theorem_file),
         "open_goals": 0,
+        "sealed_link_theorem": thm["sealed_link_theorem"],
         "proved_claims": thm["proved_claims"],
         "axioms_count": thm["axioms_count"],
     }
@@ -1103,12 +1073,14 @@ def run_fixture_suite(
             f"{proved_target} published binary SHA-256 ({proved_bin_sha}) != "
             f".verdict SHA-256 ({proved_verdict_sha})"
         )
-    proved_thm_info = parse_theorem(proved_theorem)
+    proved_thm_info = parse_theorem(proved_theorem, "asm_probe_proved")
     verdict_axioms_lines = (
         [l for l in proved_axioms_file.read_text(encoding="utf-8").splitlines() if l.strip()]
         if proved_axioms_file.is_file()
         else []
     )
+    if not proved_thm_info["sealed_link_theorem"] or proved_thm_info["hole_lists"]:
+        raise RuntimeError(f"{proved_target} lacks a complete crate link theorem: {proved_thm_info}")
     if proved_thm_info["axioms_count"] > 0 or verdict_axioms_lines:
         raise RuntimeError(
             f"{proved_target} unexpectedly contains axioms: "
@@ -1178,7 +1150,7 @@ def run_fixture_suite(
     unproved_disasm = classify_reachable_implementation(
         unproved_funcs,
         entry_substrings=("asm_probe_unproved::main",),
-        impl_substrings=("sum_bias_u32", "asm_probe_unproved::main"),
+        impl_substrings=("sum_bias_u32",),
     )
     if unproved_disasm["status"] != "reference":
         raise RuntimeError(
@@ -1245,7 +1217,8 @@ def run_fixture_suite(
     )
     if not neg_diagnosis["rejected_as_expected"]:
         raise RuntimeError(
-            f"negative proof mutation diagnosis failed: {neg_diagnosis['diagnosis_failures']}"
+            f"negative proof mutation diagnosis failed: {neg_diagnosis['diagnosis_failures']}\n"
+            f"{neg_log[-4096:]}"
         )
 
     report: dict[str, Any] = {

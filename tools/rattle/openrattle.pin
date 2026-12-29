@@ -2,10 +2,8 @@
 # Gaudium requires the OpenRattle fork and fails closed on upstream/legacy
 # Rattle checkouts or implicit PATH installs.
 #
-# `stdlib_sha256` is `pending` until `bazel build //library/std` is built with
-# this compiler on fleet installation; `tools/rattle/identity.py --mode build`
-# fails closed while `pending` unless `GAUDIUM_OPENRATTLE_STDLIB_SHA256` is
-# explicitly supplied, and prints the observed aggregate digest for pinning.
+# The library pin covers the seven matching interface, body, export and
+# object sets in the canonical order enforced by identity.py.
 #
 # To test a candidate OpenRattle checkout before updating this pin, pass:
 #   GAUDIUM_OPENRATTLE_COMMIT=<40-hex-commit[,...]>
@@ -14,6 +12,6 @@
 fork_repo=https://github.com/openrattleorg/rattle
 source_commit=3d22193931f0e99a0a9a245365735cbd0e3807e6
 compiler_sha256=56431b9348f10d2917dfc0c80005c7b9ef1e30dbfaa1401a9e655662d837ad07
-stdlib_sha256=pending
+stdlib_sha256=fb672be57440f920e3402428d3b071bf1eba957669a773c091933094309678cf
 std_crates=core,os,access,heap,global,alloc,std
 default_processor=x86-64-v3

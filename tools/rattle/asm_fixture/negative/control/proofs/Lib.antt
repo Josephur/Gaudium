@@ -13,5 +13,5 @@ const_tag_u32-asm-by_hand _ _ _ = record {
   is_valid = (omega, tt);
   is_allowed = refl;
   is_only = λ _ _ _ allowed. (allowed, refl);
-  computes = begin omega λ _ _. (refl, refl, tt);
+  computes = begin omega λ entry _. (refl, refl, tt);
 }

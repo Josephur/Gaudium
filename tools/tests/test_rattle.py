@@ -165,14 +165,14 @@ def write_bep(path: Path, events: list[dict]) -> None:
 
 
 class OpenRattleIdentityTests(unittest.TestCase):
-    def test_pin_file_has_refreshed_omen_commit_and_compiler_sha(self) -> None:
+    def test_pin_file_identifies_source_compiler_and_standard_library(self) -> None:
         pin = identity.load_pin()
         self.assertEqual(pin["source_commit"], "3d22193931f0e99a0a9a245365735cbd0e3807e6")
         self.assertEqual(
             pin["compiler_sha256"],
             "56431b9348f10d2917dfc0c80005c7b9ef1e30dbfaa1401a9e655662d837ad07",
         )
-        self.assertEqual(pin["stdlib_sha256"], "pending")
+        self.assertEqual(pin["stdlib_sha256"], "fb672be57440f920e3402428d3b071bf1eba957669a773c091933094309678cf")
 
     def test_rejects_unset_rattle_home_even_with_rattle_on_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -683,14 +683,43 @@ class ProveWrapperTests(unittest.TestCase):
         return proc, report_file
 
     def _make_claim_bytes(self, crate: str, count: int, axiom: bool = False) -> bytes:
-        lines = []
+        prefix = f"Rattle-{crate}-crate-link"
+        lines = [
+            json.dumps({"checked": [prefix, prefix + "-claims"], "read": []},
+                       separators=(",", ":")),
+            json.dumps({"axiom": False, "kernel": {"sealed": prefix + ".theorem"},
+                        "kind": "def", "name": "theorem"}, separators=(",", ":")),
+            "--@ holes []",
+            "--@ axioms []",
+        ]
         for i in range(count):
-            lines.append(
-                f'{{"axiom":{"true" if axiom else "false"},"determined":true,'
-                f'"kernel":{{"mod":"Rattle.{crate}.crate-link-claims.m{i}"}},'
-                f'"kind":"def","name":"fn_{i}"}}\n'.encode("utf-8")
+            lines.append(json.dumps({"axiom": axiom, "kernel": {"def": prefix + f"-claims.m{i}"},
+                                     "kind": "def", "name": f"fn_{i}"}, separators=(",", ":")))
+        return ("\n".join(lines) + "\n").encode()
+
+    def test_sealed_library_without_per_function_claims(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            theorem = Path(tmp) / "probe.theorem"
+            blob = self._make_claim_bytes("probe", 0)
+            theorem.write_bytes(blob)
+            report = verify_mod.parse_theorem(theorem, "probe")
+            self.assertTrue(report["sealed_link_theorem"])
+            self.assertEqual(report["proved_claims"], 0)
+            self.assertFalse(verify_mod.parse_theorem(theorem, "dependency")["sealed_link_theorem"])
+            for incomplete in (blob.split(b"\n", 1)[1], blob.replace(b'"sealed"', b'"def"')):
+                theorem.write_bytes(incomplete)
+                self.assertFalse(verify_mod.parse_theorem(theorem, "probe")["sealed_link_theorem"])
+            # The pinned compiler splits a large library's claims into pieces.
+            split = self._make_claim_bytes("probe", 1).replace(
+                b"-claims.m0", b"-claims-'.piece'0_0_0_1.start-0176744fec745275"
             )
-        return b"".join(lines)
+            theorem.write_bytes(split + self._make_claim_bytes("probe_extra", 1))
+            report = verify_mod.parse_theorem(theorem, "probe")
+            self.assertEqual((report["proved_claims"], report["other_crate_claims"]), (1, 1))
+            theorem.write_bytes(self._make_claim_bytes("probe", 1, True) + b"--@ holes [open]\n")
+            report = verify_mod.parse_theorem(theorem, "probe")
+            self.assertEqual((report["axioms_count"], report["hole_lists"]), (1, 1))
+            self.assertEqual(report["proved_claims"], 0)
 
     def test_dependency_first_bep_validates_exact_target_not_core(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -802,7 +831,7 @@ class ProveWrapperTests(unittest.TestCase):
             ]
             p_wrong_crate, _ = self._run_prove_with_bep(t / "wc", events)
             self.assertNotEqual(p_wrong_crate.returncode, 0)
-            self.assertIn("0 proved Rattle.gaudium_rt.crate-link-claims", p_wrong_crate.stderr)
+            self.assertIn("0 proved Rattle-gaudium_rt-crate-link-claims", p_wrong_crate.stderr)
 
             # 2. Compiler substitution in BEP -> must fail closed!
             theorem_f.write_bytes(self._make_claim_bytes("gaudium_rt", 5))
@@ -852,6 +881,12 @@ class DisassemblyNegativeAndElfTests(unittest.TestCase):
         )
         self.assertEqual(res_asm["status"], "verified_x86_64_v3_asm")
         self.assertTrue(res_asm["asm_selected"])
+        caller = verify_mod.parse_objdump_functions(good_avx2)
+        caller["asm_probe_proved::main"].insert(0, "vzeroupper")
+        self.assertTrue(verify_mod.classify_reachable_implementation(
+            caller, entry_substrings=("asm_probe_proved::main",),
+            impl_substrings=("sum_bias_u32",),
+        )["asm_selected"])
 
         good_ref = textwrap.dedent(
             """\

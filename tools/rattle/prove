@@ -1,6 +1,5 @@
 #!/bin/bash
-# Checks the formal library proofs of gaudium/rattle/rt using OpenRattle:
-# that no function panics and that its unsafe code is sound.
+# Checks the OpenRattle library theorem for gaudium/rattle/rt and reports its scope.
 #
 # Usage:
 #   RATTLE_HOME=/path/to/openrattle/rattle RATTLE_PROOFS=/path/to/bazel-root tools/rattle/prove [LOG]
@@ -220,39 +219,8 @@ def parse_bep(path: Path, want_label: str) -> dict:
         "output_group_flags": output_group_flags,
     }
 
-def inspect_theorem(path: Path, expected_crate: str) -> dict:
-    data = path.read_bytes()
-    found = {}
-    for m in re.finditer(
-        rb'\{"axiom":(true|false),"determined":.*?"kernel":\{"(\w+)":"([^"]+)"\},"kind":"(\w+)".{0,200}?"name":"([^"]+)"',
-        data,
-    ):
-        axiom_flag, _, kernel, kind, name = (g.decode("utf-8", errors="replace") for g in m.groups())
-        module = re.sub(r"-?'?\.piece'.*|\.[^.]*$", "", kernel)
-        found[(module, name)] = (kind, axiom_flag == "true")
-    listed_axioms = sorted(
-        item.decode("utf-8", errors="replace")
-        for item in set(re.findall(rb"--@ axioms \[(.*?)\]", data))
-        if item
-    )
-    expected_prefix = f"Rattle.{expected_crate}.crate-link-claims"
-    own_claims = sorted(n for (m, n), _ in found.items() if m == expected_prefix)
-    other_crate_claims = sorted(
-        f"{m}:{n}"
-        for (m, n), _ in found.items()
-        if m.endswith(".crate-link-claims") and m != expected_prefix
-    )
-    item_axioms = sorted(f"{m}:{n}" for (m, n), (_, is_ax) in found.items() if is_ax)
-    return {
-        "expected_crate": expected_crate,
-        "total_items": len(found),
-        "proved_claims": len(own_claims),
-        "other_crate_claims": len(other_crate_claims),
-        "other_crate_claim_samples": other_crate_claims[:5],
-        "item_axioms": item_axioms,
-        "listed_axioms": listed_axioms,
-        "axioms_count": len(item_axioms) + len(listed_axioms),
-    }
+sys.path.insert(0, str(repo_root / "tools" / "rattle"))
+from theorem import parse_theorem
 
 goals = 0
 errors = []
@@ -343,10 +311,12 @@ if rc == 0 and bep_info is not None:
         else:
             typing_sha = sha256_file(typing_file)
             theorem_sha = sha256_file(theorem_file)
-            theorem_summary = inspect_theorem(theorem_file, crate_name)
+            theorem_summary = parse_theorem(theorem_file, crate_name)
+            if not theorem_summary["sealed_link_theorem"] or theorem_summary["hole_lists"]:
+                failure_reasons.append(f"missing or incomplete checked link theorem for {crate_name}")
             if theorem_summary["proved_claims"] == 0:
                 failure_reasons.append(
-                    f"theorem for {crate_name} contains 0 proved Rattle.{crate_name}.crate-link-claims "
+                    f"theorem for {crate_name} contains 0 proved Rattle-{crate_name}-crate-link-claims "
                     f"(other crate claims observed: {theorem_summary['other_crate_claims']})"
                 )
             if theorem_summary["axioms_count"] > 0:

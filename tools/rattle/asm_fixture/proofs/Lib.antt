@@ -19,5 +19,8 @@ sum_bias_u32-asm-by_hand _ lhs rhs valid _ = record {
   is_only = λ _ _ _ allowed. (allowed, refl);
   computes = begin omega λ _ known.
       let passes = known.passes in
-      (refl, simp (lane-joined, lane-first size32 0 _ omega, mod-mod) omega, tt);
+      (refl,
+       rw (lane-joined size32 0 8 _ omega, lane-joined size32 0 8 _ omega)
+         (simp (lane-first size32 0 _ omega, mod-mod) omega),
+       tt);
 }

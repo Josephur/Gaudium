@@ -18,7 +18,7 @@ Gaudium requires the **OpenRattle** community fork (`https://github.com/openratt
 - the git commit does not match `source_commit` in [`tools/rattle/openrattle.pin`](../tools/rattle/openrattle.pin) (or an explicit `GAUDIUM_OPENRATTLE_COMMIT` override),
 - tracked files in the OpenRattle checkout are modified (unless `GAUDIUM_OPENRATTLE_ALLOW_DIRTY=1`),
 - `$RATTLE_HOME/build/rattle` is missing, fails `--print target-list`, or does not match `compiler_sha256` (or `GAUDIUM_OPENRATTLE_COMPILER_SHA256`), or
-- (for `tools/rattle/cargo` / `--mode build`) any built standard library artifact (`core`, `os`, `access`, `heap`, `global`, `alloc`, `std`; `.rti`, `.rtc`, `.rtg`, `.rtb`, `.rto`) under `$RATTLE_HOME/bazel-bin/library/` is missing, empty, older than `build/rattle`, or its aggregate SHA-256 does not match `stdlib_sha256` (or `GAUDIUM_OPENRATTLE_STDLIB_SHA256`; while `stdlib_sha256=pending`, build mode fails closed and prints the observed aggregate digest for pinning).
+- (for `tools/rattle/cargo` / `--mode build`) any built standard library artifact (`core`, `os`, `access`, `heap`, `global`, `alloc`, `std`; `.rti`, `.rtc`, `.rtg`, `.rtb`, `.rto`) under `$RATTLE_HOME/bazel-bin/library/` is missing, empty, older than `build/rattle`, or its aggregate SHA-256 does not match `stdlib_sha256` (or the explicit candidate digest in `GAUDIUM_OPENRATTLE_STDLIB_SHA256`).
 
 ### Pinned Identity and Portable Overrides
 
@@ -88,7 +88,7 @@ JOBS=3 \
 tools/rattle/prove
 ```
 
-`tools/rattle/prove` verifies the OpenRattle checkout, pins `--@rattle//bazel:rattle=@rattle//:bootstrapped`, records Bazel's `--build_event_json_file` (BEP), selects **only** the exact target's non-external `<crate>.typing` and sibling `<crate>.theorem` (never a dependency such as `core.typing`), validates that proved claims belong to `Rattle.<crate>.crate-link-claims` with zero unexpected axioms, and records source, typing, and theorem SHA-256 digests under `proof_kind=library_theorem_only`.
+`tools/rattle/prove` pins `--@rattle//bazel:rattle=@rattle//:bootstrapped` and uses the Bazel build event file to find the requested target’s `<crate>.typing` and sibling `<crate>.theorem`. It checks the sealed link theorem and counts declarations in `Rattle-<crate>-crate-link-claims`, including numbered pieces. It rejects holes, axioms and missing target evidence. Reports contain SHA-256 digests of the inputs and artifacts. The count describes link declarations, which can include compiler-generated obligations. It does not count manually authored invariants.
 
 ## 4. Isolated Assembly vs. Reference Qualification (`tools/rattle/verify`)
 
@@ -104,7 +104,7 @@ tools/rattle/verify \
 
 `tools/rattle/verify` checks six distinct items using Bazel BEP evidence, reachability-checked disassembly, and mutation diagnosis:
 
-1. **`library_theorem_only` (`//:asm_probe_lib`)**: checks exact `asm_probe_lib.typing` + `asm_probe_lib.theorem`, `Rattle.asm_probe_lib.crate-link-claims`, `0 open goals`, and `0 axioms`.
+1. **`library_theorem_only` (`//:asm_probe_lib`)** checks the exact typing artifact and sealed crate link theorem. The assembly-only fixture has zero separate link-claim declarations. The compiler must still check the assembly proof, with zero open goals and zero axioms.
 2. **`proved_verdict_binary` (`//:asm_probe_proved`)**: verifies `.verdict` SHA-256 matches the published binary, `.theorem` and `.verdict.axioms` have zero axioms, disassembly reachable from `main` executes the exact ordered `x86-64-v3` AVX2 sequence (`mov $0x13572468, %ecx` -> `vmovd` x3 -> `vpaddd %ymm` x2 -> `vmovd` -> `vzeroupper` -> `ret`) inside a single reachable function, and runtime outputs match.
 3. **`skipped_proof_binary` (`//:asm_probe_unproved`)**: verifies `.unproved` matches the published binary (no `.verdict`), reachable disassembly has positive scalar reference evidence (no AVX2 spec instructions), and runtime outputs match.
 4. **`unproved_mixed_host_link` (`mixed/host.c` + `tools/rattle/join-cc`)**: builds in a unique subdirectory under `--work-dir` (never overwriting caller directories), passes objects via whitespace-safe `RATTLE_OBJECTS_FILE`, checks per-executable provenance (`<bin>.rattle-link.json`), confirms reachable disassembly executes the scalar reference body, and confirms matching runtime output.
