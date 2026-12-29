@@ -312,13 +312,24 @@ pub fn read_act_sites(path: &Path, check: impl FnOnce(&str) -> io::Result<()>) -
         else {
             continue;
         };
+        let scale = k.parse::<i32>();
+        if site.starts_with('#') || (k != KEPT && scale.is_err()) {
+            continue;
+        }
         let (Ok(amax), Ok(rms)) = (amax.parse::<f32>(), rms.parse::<f32>()) else {
             continue;
         };
+        // TODO(rusty-bends-overhaul): every loaded site's maximum and RMS are finite and nonnegative.
+        if !amax.is_finite() || !rms.is_finite() || amax < 0.0 || rms < 0.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: FP8 site {site} requires a finite, nonnegative maximum and RMS (got {amax}, {rms})", path.display()),
+            ));
+        }
         if k == KEPT {
             kept.insert(site.to_owned());
             map.insert(site.to_owned(), ActScale { k: ActScale::compute_k(amax, ACT_MARGIN), amax, rms });
-        } else if let Ok(k) = k.parse::<i32>() {
+        } else if let Ok(k) = scale {
             map.insert(site.to_owned(), ActScale { k, amax, rms });
         }
     }
@@ -484,6 +495,34 @@ pub fn cache_map_fp8(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_tables_refuse_invalid_measurements_but_allow_zero() {
+        let path = std::env::temp_dir().join(format!("gaudium-act-values-{}.txt", std::process::id()));
+        let read = |rows| {
+            fs::write(&path, format!("# texts: raw\n{rows}\n")).unwrap();
+            let result = load_act_sites(&path);
+            fs::remove_file(&path).unwrap();
+            result
+        };
+        for k in ["0", "bf16"] {
+            for value in ["NaN", "inf", "-inf", "-0.25"] {
+                for (amax, rms) in [(value, "1"), ("1", value)] {
+                    let error = read(format!("L3_h {k} {amax} {rms}")).unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                    let message = error.to_string();
+                    assert!(message.contains(path.to_str().unwrap()) && message.contains("L3_h"), "{message}");
+                }
+            }
+        }
+        let (scales, kept) = read("L0_h -4 1312 19.5\nL1_h 0 0 0\nL2_h bf16 0 -0".to_string()).unwrap();
+        assert_eq!(scales.len(), 3);
+        assert_eq!(scales["L0_h"], ActScale { k: -4, amax: 1312.0, rms: 19.5 });
+        for site in ["L1_h", "L2_h"] {
+            assert_eq!((scales[site].amax, scales[site].rms), (0.0, 0.0));
+        }
+        assert_eq!(kept, BTreeSet::from(["L2_h".to_string()]));
+    }
 
     #[test]
     fn a_table_can_keep_kinds_and_layers_of_matrices_in_bf16() {
