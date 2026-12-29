@@ -166,7 +166,7 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
         // (a Direct load under --generate reads the edited weights itself)
         + if args.get(1).is_some_and(|a| a == "--generate") { edit_args } else { 0 }
         == original_count;
-    let mode = args.get(1).map(String::as_str);
+    let mode = super::command(args);
     // Only an explicitly routed service owns Wave controls as well. Its
     // Direct workers have an independent environment and fresh loader.
     let routed = mode == Some("--serve")
@@ -178,7 +178,7 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
         })
     {
         if !direct_front {
-            eprintln!("FAIL: Direct-SCAL requires --generate, --embed or --serve without global runtime options except Direct NIC taps and --prompt-store");
+            eprintln!("FAIL: Direct-SCAL requires --generate first, or --embed or --serve first, without global runtime options except Direct NIC taps and --prompt-store");
             process::exit(2);
         }
         if direct_tap_args > 0 && !args.iter().any(|a| matches!(a.as_str(), "--q4-direct-nic" | "--q3-direct-nic" | "--direct-nic")) {
@@ -218,7 +218,10 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
             process::exit(2);
         }
     };
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if matches!(mode, Some("--help" | "-h"))
+        || (matches!(mode, Some("--make-cert" | "--vision-suite"))
+            && args.get(2).is_some_and(|a| matches!(a.as_str(), "--help" | "-h")))
+    {
         super::usage::print_usage();
         return None;
     }
@@ -333,7 +336,7 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
         gaudium::prefix_park::configure(opts);
     }
     if let Some(mut cfg) = prompts {
-        cfg.ends = !args.iter().any(|a| a == "--serve");
+        cfg.ends = mode != Some("--serve");
         gaudium::prompt_store::configure(cfg);
     }
     Some(direct_front)

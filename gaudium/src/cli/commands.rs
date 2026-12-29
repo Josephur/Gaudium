@@ -41,6 +41,7 @@ pub(super) fn run_vision_suite(args: &[String]) -> Result<bool, String> {
                 .ok_or_else(|| format!("missing value for {name}"))
         };
         match args[i].as_str() {
+            "--help" | "-h" => return super::usage::help(true),
             "--vision-suite" => o.suite = PathBuf::from(next(&mut i, "--vision-suite")?),
             "--models" => o.models_dir = Some(PathBuf::from(next(&mut i, "--models")?)),
             "--kernels" => o.kernels = Some(PathBuf::from(next(&mut i, "--kernels")?)),
@@ -155,6 +156,7 @@ pub(super) fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("missing value for {name}"))
         };
         match flag {
+            "--help" | "-h" => return super::usage::help(()),
             "--fp8-calibrate" => {}
             "--mg-direct" | "--q3-direct" | "--g4-direct" | "--q4-direct" => {
                 if direct.replace((flag.to_string(), next_val(&mut i, flag)?.into())).is_some() {
@@ -333,6 +335,7 @@ pub(super) fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("missing value for {name}"))
         };
         match flag {
+            "--help" | "-h" => return super::usage::help(()),
             "--kv-calibrate" => {}
             "--model" => model_dir = Some(PathBuf::from(next_val(&mut i, "--model")?)),
             "--kernels" => kernels_dir = Some(PathBuf::from(next_val(&mut i, "--kernels")?)),
@@ -503,6 +506,7 @@ pub(super) fn run_fp8_pack(args: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("missing value for {}", args[i]))
         };
         match args[i].as_str() {
+            "--help" | "-h" => return super::usage::help(()),
             "--fp8-pack" => {}
             "--model" => {
                 model_dir = Some(PathBuf::from(val(i)?));
@@ -660,6 +664,7 @@ pub(super) fn run_trim_cache(args: &[String]) -> Result<bool, String> {
                 .ok_or_else(|| format!("missing value for {name}"))
         };
         match args[i].as_str() {
+            "--help" | "-h" => return super::usage::help(true),
             "--trim-cache" => {}
             "--cache-dir" => dir = Some(PathBuf::from(next_val(&mut i, "--cache-dir")?)),
             "--cache-max-gb" => {
@@ -706,6 +711,7 @@ pub(super) fn run_make_cert(args: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("missing value for {name}"))
         };
         match args[i].as_str() {
+            "--help" | "-h" => return super::usage::help(()),
             "--make-cert" => dir = Some(PathBuf::from(next_val(&mut i, "--make-cert")?)),
             "--cert-names" => {
                 names.extend(parse_names(&next_val(&mut i, "--cert-names")?)?);
@@ -835,6 +841,7 @@ pub(super) fn run_embed(args: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("missing value for {name}"))
         };
         match flag {
+            "--help" | "-h" => return super::usage::help(()),
             "--embed" => {
                 if let Some(next) = args.get(i + 1) {
                     if !next.starts_with('-') {

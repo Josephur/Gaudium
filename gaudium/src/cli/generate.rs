@@ -158,6 +158,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         }
         generation_flags.push(flag);
         match flag {
+            "--help" | "-h" => return super::usage::help(()),
             "--generate" => {}
             "--q3-direct" | "--q3-direct-nic" | "--direct-nic" => {
                 let slot = match flag {

@@ -169,6 +169,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         }
         serve_flags.push(flag);
         match flag {
+            "--help" | "-h" => return super::usage::help(()),
             "--serve" => {}
             "--q3-direct" | "--q3-direct-nic" | "--direct-nic" => {
                 let slot = match flag {

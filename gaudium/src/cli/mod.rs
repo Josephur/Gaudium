@@ -24,6 +24,27 @@ use generate::run_generate;
 use options::parse_force_tokens;
 use serve::run_serve;
 
+/// Read the command after the global options. Never look through an input
+/// value for a command name. Older launchers put a switch before the mode.
+fn command(args: &[String]) -> Option<&str> {
+    let mut words = args.iter().skip(1).map(String::as_str).peekable();
+    let first = words.peek().copied()?;
+    loop {
+        match words.next() {
+            Some("--model" | "--kernels" | "--cache-dir" | "--max-ctx" | "--prompt" | "--system") => {
+                words.next();
+            }
+            Some("--ghost-drafts" | "--lazy" | "--no-cache" | "--verbose" | "-v") => {}
+            Some("--build-cache") => return Some(match words.peek() {
+                Some(&"--serve") => "--serve",
+                Some(&"--embed") => "--embed",
+                _ => "--build-cache",
+            }),
+            other => return other.or(Some(first)),
+        }
+    }
+}
+
 pub(crate) fn run() {
     let mut args: Vec<String> = env::args().collect();
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -191,35 +212,36 @@ pub(crate) fn run() {
             }
         }
     }
-    if args.iter().any(|a| a == "--fp8-pack") {
+    let mode = command(&args);
+    if mode == Some("--fp8-pack") {
         if let Err(e) = run_fp8_pack(&args[1..]) {
             eprintln!("FP8 PACK FAIL: {e}");
             process::exit(1);
         }
         return;
     }
-    if args.iter().any(|a| a == "--fp8-calibrate") {
+    if mode == Some("--fp8-calibrate") {
         if let Err(e) = run_fp8_calibrate(&args[1..]) {
             eprintln!("FP8 CALIBRATE FAIL: {e}");
             process::exit(1);
         }
         return;
     }
-    if args.iter().any(|a| a == "--kv-calibrate") {
+    if mode == Some("--kv-calibrate") {
         if let Err(e) = run_kv_calibrate(&args[1..]) {
             eprintln!("KV CALIBRATE FAIL: {e}");
             process::exit(1);
         }
         return;
     }
-    if args.iter().any(|a| a == "--make-cert") {
+    if mode == Some("--make-cert") {
         if let Err(e) = run_make_cert(&args[1..]) {
             eprintln!("MAKE CERT FAIL: {e}");
             process::exit(1);
         }
         return;
     }
-    if args.iter().any(|a| a == "--trim-cache") {
+    if mode == Some("--trim-cache") {
         match run_trim_cache(&args[1..]) {
             Ok(true) => return,
             Ok(false) => process::exit(1),
@@ -229,27 +251,21 @@ pub(crate) fn run() {
             }
         }
     }
-    let serving = args.iter().any(|a| a == "--serve");
-    let generating = args.iter().any(|a| a == "--generate");
-    if !serving && !generating && args.iter().any(|a| a == "--embed") {
+    if mode == Some("--embed") {
         if let Err(e) = run_embed(&args[1..]) {
             eprintln!("EMBED FAIL: {e}");
             process::exit(1);
         }
         return;
     }
-    if !serving
-        && args
-            .iter()
-            .any(|a| a == "--generate" || a == "--build-cache")
-    {
+    if matches!(mode, Some("--generate" | "--build-cache")) {
         if let Err(e) = run_generate(&args[1..], direct_front) {
             eprintln!("GENERATE FAIL: {e}");
             process::exit(1);
         }
         return;
     }
-    if args.iter().any(|a| a == "--serve") {
+    if mode == Some("--serve") {
         let served = run_serve(&args[1..], direct_front);
         if let Err(e) = &served {
             gaudium::engine::direct_left::tell(format_args!("SERVE FAIL: {e}"));
@@ -258,6 +274,10 @@ pub(crate) fn run() {
             0 => return,
             code => process::exit(code),
         }
+    }
+    if let Some(command) = mode {
+        eprintln!("FAIL: unknown or incomplete command '{command}'. See --help");
+        process::exit(2);
     }
     run_core_self_check();
 }
