@@ -19,7 +19,7 @@ use super::options::{
     Forced, MAX_PREFIX_SLOTS,
 };
 
-pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), String> {
+pub(super) fn run_generate(args: &[String], configure: impl FnOnce() -> bool) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
     let mut prompt: Option<String> = None;
@@ -139,7 +139,7 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
     let mut df_args = gaudium::dfusion::Arguments::default();
     let mut generation_flags = Vec::new();
     let mut force_list: Vec<Forced> = Vec::new();
-    let mut score_rows: Option<gaudium::logprobs::RowFile> = None;
+    let mut score_path = None;
     let mut scored_rows = 0u64;
 
     let mut i = 0usize;
@@ -720,17 +720,23 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
             }
             "--score-rows" => {
                 let v = next_val(&mut i, "--score-rows")?;
-                score_rows = Some(gaudium::logprobs::RowFile::create(Path::new(&v)).map_err(|e| format!("--score-rows {v}: {e}"))?);
+                if score_path.replace(v).is_some() {
+                    return Err("give --score-rows once".into());
+                }
             }
             "--verbose" | "-v" => verbose = true,
             other => return Err(format!("unknown argument '{other}'")),
         }
         i += 1;
     }
+    let direct_front = configure();
 
-    if score_rows.is_some() && force_list.is_empty() {
+    if score_path.is_some() && force_list.is_empty() {
         return Err("--score-rows needs --force-tokens-file".into());
     }
+    let score_rows = score_path.map(|v| {
+        gaudium::logprobs::RowFile::create(Path::new(&v)).map_err(|e| format!("--score-rows {v}: {e}"))
+    }).transpose()?;
     if let [Forced::Ids(ids)] = &force_list[..] {
         params.force_tokens = Some(ids.clone());
         force_list.clear();

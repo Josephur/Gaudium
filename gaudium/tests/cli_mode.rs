@@ -50,6 +50,13 @@ fn explicit_modes_and_help_still_select_their_command() {
         &["--serve", "--invalid-test-argument"][..],
         &["--ghost-drafts", "--serve", "--invalid-test-argument"],
         &["--build-cache", "--serve", "--invalid-test-argument"],
+        &[
+            "--build-cache",
+            "--model",
+            "m=absent",
+            "--serve",
+            "--invalid-test-argument",
+        ],
     ] {
         let result = output(args);
         assert!(!result.status.success());
@@ -61,6 +68,8 @@ fn explicit_modes_and_help_still_select_their_command() {
     for args in [
         &["--help"][..],
         &["--generate", "-h"],
+        &["--doctor", "--help"],
+        &["--hpu-smoke", "-h"],
         &["--serve", "--help"],
         &["--serve", "--model", "absent", "--help"],
     ] {
@@ -72,9 +81,69 @@ fn explicit_modes_and_help_still_select_their_command() {
 
 #[test]
 fn a_missing_mode_does_not_run_the_self_check() {
-    for args in [vec!["--model", "--serve"], vec!["--nonexistent-command"]] {
+    for args in [
+        vec!["--model", "--serve"],
+        vec!["--nonexistent-command"],
+        vec!["--no-comm-layer"],
+        vec!["--check-placement", "--serve"],
+    ] {
         let result = output(&args);
         assert_eq!(result.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&result.stderr).contains("unknown or incomplete command"));
     }
+}
+
+#[test]
+fn help_does_not_create_files_or_install_global_options() {
+    let dir = std::env::temp_dir().join(format!("gaudium-cli-help-{}", std::process::id()));
+    let path = dir.to_str().unwrap();
+    assert!(!dir.exists());
+    for args in [
+        &["--generate", "--score-rows", path, "--help"][..],
+        &["--check-placement", path, "--serve", "--help"],
+        &[
+            "--check-placement",
+            path,
+            "--serve",
+            "--model",
+            "m=absent",
+            "--help",
+        ],
+        &[
+            "--check-placement",
+            path,
+            "--generate",
+            "--prompt",
+            "--serve",
+            "-h",
+        ],
+        &[
+            "--check-placement",
+            path,
+            "--dry-run",
+            "--trim-cache",
+            "--help",
+        ],
+    ] {
+        let result = output(args);
+        assert!(result.status.success(), "{args:?} {result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains("Usage:"));
+        assert!(!dir.exists(), "help created {path} for {args:?}");
+    }
+}
+
+#[test]
+fn cache_maintenance_accepts_options_before_the_command() {
+    let dir = std::env::temp_dir().join(format!("gaudium-cli-trim-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let result = output(&[
+        "--dry-run",
+        "--trim-cache",
+        "--cache-dir",
+        dir.to_str().unwrap(),
+        "--cache-max-gb",
+        "1",
+    ]);
+    std::fs::remove_dir(&dir).unwrap();
+    assert!(result.status.success(), "{result:?}");
 }

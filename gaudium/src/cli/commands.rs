@@ -28,7 +28,7 @@ use gaudium::verified::{DevEvent, HbmCat, ReqEvent};
 use super::options::parse_amount;
 
 /// `gaudium --vision-suite <suite.json> [options] [-- <generate options>]`.
-pub(super) fn run_vision_suite(args: &[String]) -> Result<bool, String> {
+pub(super) fn run_vision_suite(args: &[String], configure: impl FnOnce() -> bool) -> Result<bool, String> {
     use gaudium::vision::suite::{run, SuiteOptions};
     let mut o = SuiteOptions::default();
     let mut out: Option<PathBuf> = None;
@@ -57,6 +57,7 @@ pub(super) fn run_vision_suite(args: &[String]) -> Result<bool, String> {
         }
         i += 1;
     }
+    configure();
     if o.suite.as_os_str().is_empty() {
         return Err("--vision-suite <suite.json>".into());
     }
@@ -132,7 +133,7 @@ pub(super) fn run_tokenize(dir: &Path, text: &str) -> Result<(), String> {
 
 /// FP8 calibration pass: prefill of every given prompt on the BF16 graphs, recording the amax of
 /// each GEMM input site, then one table of static power-of-two activation scales.
-pub(super) fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
+pub(super) fn run_fp8_calibrate(args: &[String], configure: impl FnOnce() -> bool) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
     let mut id_files: Vec<String> = Vec::new();
@@ -181,6 +182,7 @@ pub(super) fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    configure();
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     // Direct Muse Glimmer has a place of its own to look when no directory is named.
@@ -311,7 +313,7 @@ pub(super) fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
 /// K/V calibration pass: a cold prefill of every given prompt on BF16 caches, after each of which
 /// the trunk's caches are read back for their per-head maxima (`core/kv_cache.rs`); writes the
 /// table an `--kv-cache fp8` load builds its scale tables from.
-pub(super) fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
+pub(super) fn run_kv_calibrate(args: &[String], configure: impl FnOnce() -> bool) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
     let mut id_files: Vec<String> = Vec::new();
@@ -364,6 +366,7 @@ pub(super) fn run_kv_calibrate(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    configure();
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     let kernels_dir = kernels_dir
@@ -495,7 +498,7 @@ fn calibration_prompts(
 }
 
 /// Host-only FP8 pre-pack: quantises a Gemma 4 or Qwen4-MoE checkpoint's matrices into `--fp8-cache <dir>`.
-pub(super) fn run_fp8_pack(args: &[String]) -> Result<(), String> {
+pub(super) fn run_fp8_pack(args: &[String], configure: impl FnOnce() -> bool) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut cache: Option<PathBuf> = env::var_os("GAUDIUM_FP8_CACHE").map(PathBuf::from);
     let mut i = 0usize;
@@ -520,6 +523,7 @@ pub(super) fn run_fp8_pack(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    configure();
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;
     let cache = cache
@@ -650,7 +654,7 @@ pub(super) fn hpu_smoke() -> Result<(), String> {
 
 /// `gaudium --trim-cache --cache-max-gb <N> [--cache-dir <dir>] [--cache-keep-days <D>] [--dry-run]`:
 /// `Ok(false)` when a removal failed.
-pub(super) fn run_trim_cache(args: &[String]) -> Result<bool, String> {
+pub(super) fn run_trim_cache(args: &[String], configure: impl FnOnce() -> bool) -> Result<bool, String> {
     let mut dir: Option<PathBuf> = None;
     let mut max_gb: Option<f64> = None;
     let mut keep_days = recipe_trim::DEFAULT_KEEP_DAYS;
@@ -678,6 +682,7 @@ pub(super) fn run_trim_cache(args: &[String]) -> Result<bool, String> {
         }
         i += 1;
     }
+    configure();
     let dir = dir
         .or_else(|| RecipeCache::from_env().root().map(Path::to_path_buf))
         .ok_or("missing --cache-dir <dir> (or GAUDIUM_RECIPE_CACHE)")?;
@@ -692,7 +697,7 @@ pub(super) fn run_trim_cache(args: &[String]) -> Result<bool, String> {
 }
 
 /// `gaudium --make-cert <dir> [--cert-names <list>] [--cert-days <N>] [--cert-overwrite]`.
-pub(super) fn run_make_cert(args: &[String]) -> Result<(), String> {
+pub(super) fn run_make_cert(args: &[String], configure: impl FnOnce() -> bool) -> Result<(), String> {
     use gaudium::tls_cert::{
         detect_names, make_cert, parse_names, trust_steps, MakeCertOptions, CA_CERT, CA_DAYS,
         CA_KEY, DEFAULT_SERVER_DAYS, MAX_SERVER_DAYS, SERVER_CERT, SERVER_KEY,
@@ -733,6 +738,7 @@ pub(super) fn run_make_cert(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    configure();
     let dir = dir.ok_or("--make-cert <dir>: the directory for the certificate files")?;
     let dir = std::path::absolute(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if !names_given {
@@ -809,7 +815,7 @@ pub(super) fn run_make_cert(args: &[String]) -> Result<(), String> {
 }
 
 
-pub(super) fn run_embed(args: &[String]) -> Result<(), String> {
+pub(super) fn run_embed(args: &[String], configure: impl FnOnce() -> bool) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var("GAUDIUM_MODEL")
         .ok()
         .filter(|s| !s.is_empty())
@@ -896,6 +902,7 @@ pub(super) fn run_embed(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    configure();
 
     let model_dir =
         model_dir.ok_or_else(|| "missing --model <dir> (or GAUDIUM_MODEL env var)".to_string())?;

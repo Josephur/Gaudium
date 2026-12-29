@@ -13,7 +13,7 @@ use gaudium::synapse::recipe_trim;
 
 use super::options::{parse_amount, parse_switch, MAX_PREFIX_SLOTS};
 
-pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), String> {
+pub(super) fn run_serve(args: &[String], configure: impl FnOnce() -> bool) -> Result<(), String> {
     let mut step_prefill = false;
     let mut direct_h6 = None;
     let mut direct_nic = None;
@@ -976,6 +976,7 @@ pub(super) fn run_serve(args: &[String], direct_front: bool) -> Result<(), Strin
         }
         i += 1;
     }
+    let direct_front = configure();
 
     if models.is_empty() {
         if let Ok(m) = env::var("GAUDIUM_MODEL") {

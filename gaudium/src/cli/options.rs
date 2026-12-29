@@ -12,9 +12,10 @@ use gaudium::engine::qwen3::{Qwen3GenParams, KV_CHUNK};
 pub(super) const MAX_PREFIX_SLOTS: u64 = 4096;
 
 
-/// Parses global front options before the mode flag and configures single-threaded runtime
-/// settings. Returns `None` if `--help` or `--version` was already handled, else `Some(direct_front)`.
-pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> {
+/// Parse global options without creating files or staging firmware. The
+/// command invokes the returned setup once it has parsed its own options.
+/// Only the command parser can distinguish help from an option value.
+pub(super) fn parse_front(args: &mut Vec<String>) -> Option<impl FnOnce(&[String]) -> bool> {
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
@@ -166,6 +167,10 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
         // (a Direct load under --generate reads the edited weights itself)
         + if args.get(1).is_some_and(|a| a == "--generate") { edit_args } else { 0 }
         == original_count;
+    if original_count > 1 && args.len() == 1 {
+        eprintln!("FAIL: unknown or incomplete command after global options. See --help");
+        process::exit(2);
+    }
     let mode = super::command(args);
     // Only an explicitly routed service owns Wave controls as well. Its
     // Direct workers have an independent environment and fresh loader.
@@ -219,7 +224,9 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
         }
     };
     if matches!(mode, Some("--help" | "-h"))
-        || (matches!(mode, Some("--make-cert" | "--vision-suite"))
+        || (matches!(mode, Some("--make-cert" | "--vision-suite" | "--doctor" | "--hpu-smoke"
+            | "--probe-copy" | "--probe-park-copy")
+            | Some(gaudium::nic::selftest::FLAG | gaudium::mme::selftest::FLAG))
             && args.get(2).is_some_and(|a| matches!(a.as_str(), "--help" | "-h")))
     {
         super::usage::print_usage();
@@ -229,117 +236,120 @@ pub(super) fn parse_and_configure_front(args: &mut Vec<String>) -> Option<bool> 
         println!("gaudium {}", gaudium::version());
         return None;
     }
-    if let Err(e) = patches.install(args.get(1).map(String::as_str)) {
-        eprintln!("FAIL: {e}");
-        process::exit(2);
-    }
-    if comm_layer_off {
-        // before any mode loads the runtime library, while the process is single-threaded
-        gaudium::synapse::comm_layer::switch_off();
-    }
-    if let Some(cfg) = flight {
-        gaudium::synapse::flight_recorder::configure(cfg);
-    }
-    if let Some(asked) = busy_wait {
-        let budget = gaudium::synapse::wait_poll::configure(asked);
-        eprintln!("{}", gaudium::synapse::wait_poll::log_line(asked, budget));
-    }
-    if let Some(dir) = placement_dir {
-        // before any mode loads the runtime library, while the process is single-threaded
-        if let Err(e) = gaudium::synapse::placement::configure(dir) {
+    Some(move |args: &[String]| {
+        let mode = super::command(args);
+        if let Err(e) = patches.install(args.get(1).map(String::as_str)) {
             eprintln!("FAIL: {e}");
             process::exit(2);
         }
-    }
-    let breaker = match breaker.finish() {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("FAIL: {e}");
-            process::exit(2);
+        if comm_layer_off {
+            // before any mode loads the runtime library, while the process is single-threaded
+            gaudium::synapse::comm_layer::switch_off();
         }
-    };
-    if breaker.as_ref().is_some_and(|c| c.nic) && nic_firmware.is_none() {
-        eprintln!(
-            "FAIL: {} needs {} <image> (and --no-comm-layer)",
-            gaudium::circuit_breaker::NIC_FLAG,
-            gaudium::nic::start::FLAG
-        );
-        process::exit(2);
-    }
-    match nic_options.finish() {
-        Ok(mut o) => {
-            if o.observatory && !matches!((mode, o.trace.is_some()), (Some("--serve"), false) | (Some("--generate"), true)) {
-                eprintln!("FAIL: use --observatory before --serve or --observatory-trace <file> before --generate");
-                process::exit(2);
-            }
-            if o.recorder && nic_firmware.is_none() {
-                eprintln!(
-                    "FAIL: {} needs {} <image> (and --no-comm-layer)",
-                    gaudium::nic::options::RECORDER_FLAG,
-                    gaudium::nic::start::FLAG
-                );
-                process::exit(2);
-            }
-            o.watchdog = breaker.as_ref().is_some_and(|c| c.nic);
-            gaudium::nic::options::configure(o)
+        if let Some(cfg) = flight {
+            gaudium::synapse::flight_recorder::configure(cfg);
         }
-        Err(e) => {
-            eprintln!("FAIL: {e}");
-            process::exit(2);
+        if let Some(asked) = busy_wait {
+            let budget = gaudium::synapse::wait_poll::configure(asked);
+            eprintln!("{}", gaudium::synapse::wait_poll::log_line(asked, budget));
         }
-    }
-    if let Some(cfg) = breaker {
-        gaudium::circuit_breaker::configure(cfg);
-    }
-    {
-        // every probes file is read at the start: a file the firmware cannot take ends the start,
-        // not a model's load, and a server says which probes each model has before it is loaded
-        let o = gaudium::nic::options::get();
-        for file in o.probes_file.iter().chain(o.probes_by_model.iter().map(|(_, f)| f)) {
-            // (probes a model calibrates itself are made and read at its load)
-            if gaudium::nic::options::probes_auto(file) {
-                continue;
-            }
-            if let Err(e) = gaudium::nic::probes::load(file) {
-                eprintln!("FAIL: {}: {e}", gaudium::nic::options::PROBES_FLAG);
+        if let Some(dir) = placement_dir {
+            // before any mode loads the runtime library, while the process is single-threaded
+            if let Err(e) = gaudium::synapse::placement::configure(dir) {
+                eprintln!("FAIL: {e}");
                 process::exit(2);
             }
         }
-        // and every steering patch, for the same reasons
-        for file in o.steer_file.iter().chain(o.steer_by_model.iter().map(|(_, f)| f)) {
-            if let Err(e) = gaudium::steer::load(&gaudium::steer::Source::new(file, None)) {
-                eprintln!("FAIL: {}: {e}", gaudium::nic::options::STEER_FLAG);
+        let breaker = match breaker.finish() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
+        };
+        if breaker.as_ref().is_some_and(|c| c.nic) && nic_firmware.is_none() {
+            eprintln!(
+                "FAIL: {} needs {} <image> (and --no-comm-layer)",
+                gaudium::circuit_breaker::NIC_FLAG,
+                gaudium::nic::start::FLAG
+            );
+            process::exit(2);
+        }
+        match nic_options.finish() {
+            Ok(mut o) => {
+                if o.observatory && !matches!((mode, o.trace.is_some()), (Some("--serve"), false) | (Some("--generate"), true)) {
+                    eprintln!("FAIL: use --observatory before --serve or --observatory-trace <file> before --generate");
+                    process::exit(2);
+                }
+                if o.recorder && nic_firmware.is_none() {
+                    eprintln!(
+                        "FAIL: {} needs {} <image> (and --no-comm-layer)",
+                        gaudium::nic::options::RECORDER_FLAG,
+                        gaudium::nic::start::FLAG
+                    );
+                    process::exit(2);
+                }
+                o.watchdog = breaker.as_ref().is_some_and(|c| c.nic);
+                gaudium::nic::options::configure(o)
+            }
+            Err(e) => {
+                eprintln!("FAIL: {e}");
                 process::exit(2);
             }
         }
-    }
-    if let Some(image) = nic_firmware {
-        // after `--no-comm-layer` took effect, before any mode loads the runtime library
-        if let Err(e) = gaudium::nic::start::prepare(&image) {
-            eprintln!("FAIL: {e}");
+        if let Some(cfg) = breaker {
+            gaudium::circuit_breaker::configure(cfg);
+        }
+        {
+            // every probes file is read at the start: a file the firmware cannot take ends the start,
+            // not a model's load, and a server says which probes each model has before it is loaded
+            let o = gaudium::nic::options::get();
+            for file in o.probes_file.iter().chain(o.probes_by_model.iter().map(|(_, f)| f)) {
+                // (probes a model calibrates itself are made and read at its load)
+                if gaudium::nic::options::probes_auto(file) {
+                    continue;
+                }
+                if let Err(e) = gaudium::nic::probes::load(file) {
+                    eprintln!("FAIL: {}: {e}", gaudium::nic::options::PROBES_FLAG);
+                    process::exit(2);
+                }
+            }
+            // and every steering patch, for the same reasons
+            for file in o.steer_file.iter().chain(o.steer_by_model.iter().map(|(_, f)| f)) {
+                if let Err(e) = gaudium::steer::load(&gaudium::steer::Source::new(file, None)) {
+                    eprintln!("FAIL: {}: {e}", gaudium::nic::options::STEER_FLAG);
+                    process::exit(2);
+                }
+            }
+        }
+        if let Some(image) = nic_firmware {
+            // after `--no-comm-layer` took effect, before any mode loads the runtime library
+            if let Err(e) = gaudium::nic::start::prepare(&image) {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
+        }
+        if mme_buckets_v2 && mme_firmware.is_none() {
+            eprintln!("FAIL: --mme-buckets-v2 requires --mme-firmware <image>");
             process::exit(2);
         }
-    }
-    if mme_buckets_v2 && mme_firmware.is_none() {
-        eprintln!("FAIL: --mme-buckets-v2 requires --mme-firmware <image>");
-        process::exit(2);
-    }
-    if let Some(image) = mme_firmware {
-        // SAFETY: called during single-threaded startup before any worker thread or
-        // `libSynapse.so` loads, and after `nic::start::prepare` so both SCAL patches compose.
-        if let Err(e) = unsafe { gaudium::mme::start::prepare_with_buckets(&image, mme_buckets_v2) } {
-            eprintln!("FAIL: {e}");
-            process::exit(2);
+        if let Some(image) = mme_firmware {
+            // SAFETY: called during single-threaded startup before any worker thread or
+            // `libSynapse.so` loads, and after `nic::start::prepare` so both SCAL patches compose.
+            if let Err(e) = unsafe { gaudium::mme::start::prepare_with_buckets(&image, mme_buckets_v2) } {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
         }
-    }
-    if let Some(opts) = park {
-        gaudium::prefix_park::configure(opts);
-    }
-    if let Some(mut cfg) = prompts {
-        cfg.ends = mode != Some("--serve");
-        gaudium::prompt_store::configure(cfg);
-    }
-    Some(direct_front)
+        if let Some(opts) = park {
+            gaudium::prefix_park::configure(opts);
+        }
+        if let Some(mut cfg) = prompts {
+            cfg.ends = mode != Some("--serve");
+            gaudium::prompt_store::configure(cfg);
+        }
+        direct_front
+    })
 }
 
 /// The families whose `--generate --chat` prompt has a built-in form (the others render the

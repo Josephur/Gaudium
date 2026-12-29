@@ -43,7 +43,7 @@ fn q3_calibration_check_refuses_a_foreign_table_before_prompts() {
         "--model", dir.to_str().unwrap(), "--kernels", "kernels", "--q3-direct", "h6",
         "--check", path.to_str().unwrap(), "--prompt-file", dir.join("missing").to_str().unwrap(),
     ].map(str::to_string);
-    let error = super::run_fp8_calibrate(&args).unwrap_err();
+    let error = super::run_fp8_calibrate(&args, || true).unwrap_err();
     fs::remove_dir_all(dir).unwrap();
     assert!(error.contains("read --check") && error.contains("different checkpoint"), "{error}");
 }

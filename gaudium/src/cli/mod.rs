@@ -27,22 +27,25 @@ use serve::run_serve;
 /// Read the command after the global options. Never look through an input
 /// value for a command name. Older launchers put a switch before the mode.
 fn command(args: &[String]) -> Option<&str> {
-    let mut words = args.iter().skip(1).map(String::as_str).peekable();
-    let first = words.peek().copied()?;
-    loop {
-        match words.next() {
-            Some("--model" | "--kernels" | "--cache-dir" | "--max-ctx" | "--prompt" | "--system") => {
+    let first = args.get(1)?.as_str();
+    let mut words = args.iter().skip(1).map(String::as_str);
+    // --build-cache can be a standalone command or a modifier of an
+    // explicit mode. Only skip prefixes whose arity is known here.
+    let mut build = false;
+    while let Some(word) = words.next() {
+        match word {
+            "--model" | "--kernels" | "--cache-dir" | "--max-ctx" | "--prompt" | "--system"
+            | "--cache-max-gb" | "--cache-keep-days" => {
                 words.next();
             }
-            Some("--ghost-drafts" | "--lazy" | "--no-cache" | "--verbose" | "-v") => {}
-            Some("--build-cache") => return Some(match words.peek() {
-                Some(&"--serve") => "--serve",
-                Some(&"--embed") => "--embed",
-                _ => "--build-cache",
-            }),
-            other => return other.or(Some(first)),
+            "--ghost-drafts" | "--lazy" | "--no-cache" | "--verbose" | "-v" | "--dry-run" => {}
+            "--build-cache" => build = true,
+            "--serve" | "--embed" | "--generate" | "--help" | "-h" => return Some(word),
+            _ if build => break,
+            _ => return Some(word),
         }
     }
+    Some(if build { "--build-cache" } else { first })
 }
 
 pub(crate) fn run() {
@@ -58,9 +61,85 @@ pub(crate) fn run() {
     if workers::try_dispatch(&args) {
         return;
     }
-    let Some(direct_front) = options::parse_and_configure_front(&mut args) else {
+    let Some(setup) = options::parse_front(&mut args) else {
         return;
     };
+    let mode = command(&args);
+    let configure = || setup(&args);
+    if args.len() >= 3 && args[1] == "--vision-suite" {
+        match run_vision_suite(&args[1..], configure) {
+            Ok(true) => return,
+            Ok(false) => process::exit(1),
+            Err(e) => {
+                eprintln!("VISION SUITE FAIL: {e}");
+                process::exit(2);
+            }
+        }
+    }
+    if mode == Some("--fp8-pack") {
+        if let Err(e) = run_fp8_pack(&args[1..], configure) {
+            eprintln!("FP8 PACK FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if mode == Some("--fp8-calibrate") {
+        if let Err(e) = run_fp8_calibrate(&args[1..], configure) {
+            eprintln!("FP8 CALIBRATE FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if mode == Some("--kv-calibrate") {
+        if let Err(e) = run_kv_calibrate(&args[1..], configure) {
+            eprintln!("KV CALIBRATE FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if mode == Some("--make-cert") {
+        if let Err(e) = run_make_cert(&args[1..], configure) {
+            eprintln!("MAKE CERT FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if mode == Some("--trim-cache") {
+        match run_trim_cache(&args[1..], configure) {
+            Ok(true) => return,
+            Ok(false) => process::exit(1),
+            Err(e) => {
+                eprintln!("TRIM CACHE FAIL: {e}");
+                process::exit(2);
+            }
+        }
+    }
+    if mode == Some("--embed") {
+        if let Err(e) = run_embed(&args[1..], configure) {
+            eprintln!("EMBED FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if matches!(mode, Some("--generate" | "--build-cache")) {
+        if let Err(e) = run_generate(&args[1..], configure) {
+            eprintln!("GENERATE FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    if mode == Some("--serve") {
+        let served = run_serve(&args[1..], configure);
+        if let Err(e) = &served {
+            gaudium::engine::direct_left::tell(format_args!("SERVE FAIL: {e}"));
+        }
+        match gaudium::server::fault_exit::end_code(served.is_err()) {
+            0 => return,
+            code => process::exit(code),
+        }
+    }
+    // Positional commands have no free-form flags to parse.
+    configure();
     if args.len() == 3 && args[1] == "--inspect-model" {
         if let Err(e) = inspect_model(Path::new(&args[2])) {
             eprintln!("FAIL: {e}");
@@ -201,79 +280,6 @@ pub(crate) fn run() {
             process::exit(1);
         }
         return;
-    }
-    if args.len() >= 3 && args[1] == "--vision-suite" {
-        match run_vision_suite(&args[1..]) {
-            Ok(true) => return,
-            Ok(false) => process::exit(1),
-            Err(e) => {
-                eprintln!("VISION SUITE FAIL: {e}");
-                process::exit(2);
-            }
-        }
-    }
-    let mode = command(&args);
-    if mode == Some("--fp8-pack") {
-        if let Err(e) = run_fp8_pack(&args[1..]) {
-            eprintln!("FP8 PACK FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if mode == Some("--fp8-calibrate") {
-        if let Err(e) = run_fp8_calibrate(&args[1..]) {
-            eprintln!("FP8 CALIBRATE FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if mode == Some("--kv-calibrate") {
-        if let Err(e) = run_kv_calibrate(&args[1..]) {
-            eprintln!("KV CALIBRATE FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if mode == Some("--make-cert") {
-        if let Err(e) = run_make_cert(&args[1..]) {
-            eprintln!("MAKE CERT FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if mode == Some("--trim-cache") {
-        match run_trim_cache(&args[1..]) {
-            Ok(true) => return,
-            Ok(false) => process::exit(1),
-            Err(e) => {
-                eprintln!("TRIM CACHE FAIL: {e}");
-                process::exit(2);
-            }
-        }
-    }
-    if mode == Some("--embed") {
-        if let Err(e) = run_embed(&args[1..]) {
-            eprintln!("EMBED FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if matches!(mode, Some("--generate" | "--build-cache")) {
-        if let Err(e) = run_generate(&args[1..], direct_front) {
-            eprintln!("GENERATE FAIL: {e}");
-            process::exit(1);
-        }
-        return;
-    }
-    if mode == Some("--serve") {
-        let served = run_serve(&args[1..], direct_front);
-        if let Err(e) = &served {
-            gaudium::engine::direct_left::tell(format_args!("SERVE FAIL: {e}"));
-        }
-        match gaudium::server::fault_exit::end_code(served.is_err()) {
-            0 => return,
-            code => process::exit(code),
-        }
     }
     if let Some(command) = mode {
         eprintln!("FAIL: unknown or incomplete command '{command}'. See --help");
