@@ -12,6 +12,7 @@ import tempfile
 
 sys.dont_write_bytecode = True
 import identity  # noqa: E402
+import native_cache  # noqa: E402
 import native_sdk  # noqa: E402
 
 ENGINE = Path(__file__).resolve().parents[2] / "gaudium"
@@ -76,8 +77,20 @@ def source_hash(crates):
         root = ENGINE / entry
         if name == "gaudium_tokens" or root.parent.name == "tests":
             files.add(root)
+        elif name == CLI:
+            files.add(root)
+            files.update(p for p in (root.parent / "cli").rglob("*") if p.is_file())
+            # A flat cli.rs would also affect module resolution.
+            if (root.parent / "cli.rs").is_file():
+                files.add(root.parent / "cli.rs")
         else:
-            files.update(p for p in root.parent.rglob("*") if p.is_file())
+            for path in root.parent.rglob("*"):
+                if name == ENGINE_LIB and path.relative_to(root.parent).parts[0] in {
+                    "main.rs", "cli", "cli.rs",
+                }:
+                    continue
+                if path.is_file():
+                    files.add(path)
         if name == "gaudium_pictures":
             files.add(ENGINE.parent / "third_party/pdf-core14-metrics/metrics.rs")
         if name == ENGINE_LIB:
@@ -91,7 +104,7 @@ def source_hash(crates):
 def driver_hash():
     here = Path(__file__).resolve()
     return identity.sha256_tree(here.parent, [
-        Path(here.name), Path("native_sdk.py"), Path("identity.py"), Path("openrattle.pin"),
+        Path(here.name), Path("native_cache.py"), Path("native_sdk.py"), Path("identity.py"), Path("openrattle.pin"),
     ])
 
 
@@ -140,7 +153,7 @@ _Static_assert(SIGPIPE == 13 && SIGTERM == 15 && SIGKILL == 9 && O_WRONLY == 1, 
 """)
 
 
-def compile_program(crates, tool, work, binary, sdk=None):
+def compile_program(crates, tool, work, binary, sdk=None, cache=None, inputs=None):
     compiler = tool["RATTLE_COMPILER"]
     cc = os.environ.get("CC", "cc")
     if BOTH in crates:
@@ -167,12 +180,13 @@ def compile_program(crates, tool, work, binary, sdk=None):
 
     for name in tool["RATTLE_STD_CRATES"].split():
         include(Path(tool["RATTLE_LIBRARY"]) / name / name)
+    sdk_identity = None
     for name, entry in crates:
         if sdk is not None and name == BOTH[0]:
+            sdk_identity = (native_sdk.SOURCE, native_sdk.ARTIFACTS)
             for lib in native_sdk.CRATES:
                 include(sdk / lib)
-        print(f"OpenRattle {name}", file=sys.stderr)
-        args = ["--crate-name", name, "--edition", f"{name}/2021", *interfaces]
+        args = ["--crate-name", name, "--edition", f"{name}/2021"]
         # Keep the explicit ./ prefix. The frontend checks it against the
         # source folder as written, and embeds input paths in the object.
         args.extend(["--source-folder", f"{name}/."])
@@ -188,6 +202,12 @@ def compile_program(crates, tool, work, binary, sdk=None):
         if name == CLI and os.environ.get("GAUDIUM_BUILD_COMMIT"):
             args.extend(["--env", f"{name}/GAUDIUM_BUILD_COMMIT={os.environ['GAUDIUM_BUILD_COMMIT']}"])
         base = work / name
+        if cache and cache.restore(name, inputs[name], [*args, entry], sdk_identity):
+            print(f"OpenRattle {name} (cached)", file=sys.stderr)
+            include(base)
+            continue
+        print(f"OpenRattle {name}", file=sys.stderr)
+        args[4:4] = interfaces
         run(compiler, "interface", *args, "--codegen-output", base.with_suffix(".rtc"),
             "--output", base.with_suffix(".rti"), entry)
         run(compiler, "bodies", *args, "--export-output", base.with_suffix(".rtg"),
@@ -213,6 +233,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program", choices=PROGRAMS)
     parser.add_argument("--sdk", type=Path, help="directory produced by the G2CFirm OpenRattle SDK build")
+    parser.add_argument("--no-cache", action="store_true",
+                        help="compile every crate without reading or writing cached intermediates")
     args = parser.parse_args()
     if (args.program == "gaudium") != (args.sdk is not None):
         parser.error("--sdk is required only for gaudium")
@@ -221,18 +243,25 @@ def main():
     target = Path(os.environ.get("CARGO_TARGET_DIR", ENGINE / "target")).resolve() / "openrattle"
     target.mkdir(parents=True, exist_ok=True)
     crates = PROGRAMS[args.program]
-    sources = source_hash(crates)
+    def crate_inputs():
+        return {name: source_hash([(name, entry)]) for name, entry in crates}
+
+    inputs = crate_inputs()
     driver = driver_hash()
     with tempfile.TemporaryDirectory(dir=target) as tmp:
         work = Path(tmp)
         sdk = native_sdk.stage(args.sdk, tool, work) if args.sdk is not None else None
         binary = work / ("gaudium" if sdk else f"gaudium-{args.program}")
-        compile_program(crates, tool, work, binary, sdk)
-        if sources != source_hash(crates) or driver != driver_hash():
+        cache = None if args.no_cache else native_cache.CrateCache(target, work, tool, driver)
+        compile_program(crates, tool, work, binary, sdk, cache, inputs)
+        sources = source_hash(crates)
+        if inputs != crate_inputs() or driver != driver_hash():
             raise SystemExit("source changed during compilation, retry the build")
         current, _ = identity.inspect_toolchain(mode="build")
         if any(current[k] != report[k] for k in ("source", "compiler", "stdlib")):
             raise identity.IdentityError("OpenRattle inputs changed during compilation")
+        if cache:
+            cache.publish()
         info = {
             "program": args.program,
             "processor": "x86-64-v3",

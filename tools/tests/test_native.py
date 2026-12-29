@@ -2,6 +2,7 @@
 
 import importlib.machinery
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[1] / "rattle"
 sys.path.insert(0, str(TOOLS))
 import identity  # noqa: E402
+import native_cache as cache  # noqa: E402
 import native_sdk as sdk  # noqa: E402
 
 loader = importlib.machinery.SourceFileLoader("native", str(TOOLS / "native"))
@@ -143,6 +145,134 @@ class ClientBuild(unittest.TestCase):
                         (root / name).write_bytes(b"changed")
                         self.assertNotEqual(digest, native.source_hash(crates))
                         (root / name).write_bytes(b"original")
+
+
+class CheckedCache(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.target = Path(temp.name)
+        self.tool = dict(RATTLE_SOURCE_COMMIT="rev", RATTLE_STD_CRATES="one two",
+                         RATTLE_COMPILER_SHA256="compiler", RATTLE_STDLIB_SHA256="lib")
+
+    def build(self, *, tool=None, recipe="recipe", sdk=None, first="a", final="b",
+              flags=("native",), publish=True):
+        with tempfile.TemporaryDirectory(dir=self.target) as path:
+            work = Path(path)
+            store = cache.CrateCache(self.target, work, tool or self.tool, recipe)
+            hits = []
+            for name, source, options, libraries in [
+                ("engine", first, ["engine"], sdk), ("cli", final, flags, sdk),
+            ]:
+                hit = store.restore(name, source, options, libraries)
+                hits.append(hit)
+                for output in cache.outputs(name):
+                    path = work / output
+                    if hit:
+                        self.assertEqual(path.read_text(), source)
+                        # A builder must not mutate a cached file by alias.
+                        path.write_text("private")
+                    else:
+                        self.assertFalse(path.exists())
+                        path.write_text(source)
+            if publish:
+                store.publish()
+            return tuple(hits)
+
+    def test_publish_only_after_success_and_reuse_across_source_roots(self):
+        self.assertEqual(self.build(publish=False), (False, False))
+        self.assertEqual(self.build(), (False, False))
+        self.assertEqual(self.build(), (True, True))
+        self.assertEqual(self.build(), (True, True))
+        self.assertEqual(self.build(final="change"), (True, False))
+        self.assertEqual(self.build(flags=["native", "test-support"]), (True, False))
+        self.assertEqual(self.build(first="change"), (False, False))
+
+    def test_different_compiler_library_recipe_and_sdk_keys(self):
+        self.build()
+        for field in self.tool:
+            with self.subTest(field=field):
+                changed = {**self.tool, field: "changed"}
+                self.assertEqual(self.build(tool=changed, publish=False), (False, False))
+        self.assertEqual(self.build(recipe="other"), (False, False))
+        self.assertEqual(self.build(sdk=("src", "artifacts")), (False, False))
+        self.assertEqual(self.build(sdk=("src", "different")), (False, False))
+
+    def test_damaged_incomplete_and_symlinked_entries_rebuild(self):
+        self.build()
+        entry = next((self.target / "crates-v1" / "cli").iterdir())
+        for name in ["artifacts.json", *cache.outputs("cli")]:
+            with self.subTest(name=name):
+                path = entry / name
+                path.write_bytes(b"damaged")
+                self.assertEqual(self.build(), (True, False))
+                path.unlink()
+                self.assertEqual(self.build(), (True, False))
+                path.unlink()
+                path.symlink_to(entry / "cli.rti")
+                self.assertEqual(self.build(), (True, False))
+                self.assertEqual(self.build(), (True, True))
+        moved = entry.rename(self.target / "old")
+        entry.symlink_to(moved, target_is_directory=True)
+        self.assertEqual(self.build(), (True, False))
+        self.assertTrue(moved.is_dir())
+        self.assertFalse(entry.is_symlink())
+
+    def test_storage_is_bounded_and_private(self):
+        for idx in range(7):
+            self.build(final=str(idx))
+        root = self.target / "crates-v1"
+        self.assertEqual(len(list((root / "cli").iterdir())), 4)
+        self.assertEqual(self.build(final="6"), (True, True))
+        self.assertEqual(self.build(final="0"), (True, False))
+        root.chmod(0o755)
+        with self.assertRaises(PermissionError):
+            self.build()
+
+    def test_main_bypasses_cache_and_rejects_changed_inputs(self):
+        report = dict(source="s", compiler="c", stdlib="l")
+        argv = ["native", "checkpoint"]
+        def fake_compile(crates, tool, work, binary, sdk, store, inputs):
+            binary.write_bytes(b"image")
+            for name, _ in crates:
+                if store:
+                    self.assertFalse(store.restore(name, inputs[name], [], None))
+                    for output in cache.outputs(name):
+                        (work / output).write_bytes(b"partial")
+
+        with patch.object(identity, "inspect_toolchain", return_value=(report, self.tool)), \
+             patch.object(native, "compile_program", side_effect=fake_compile), \
+             patch.dict(os.environ, {"CARGO_TARGET_DIR": str(self.target)}):
+            root = self.target / "openrattle"
+            with patch.object(sys, "argv", argv + ["--no-cache"]):
+                native.main()
+                self.assertFalse((root / "crates-v1").exists())
+            with patch.object(sys, "argv", argv), \
+                 patch.object(native, "driver_hash", side_effect=["before", "after"]):
+                with self.assertRaisesRegex(SystemExit, "changed during compilation"):
+                    native.main()
+                self.assertEqual(list(root.rglob("artifacts.json")), [])
+
+    def test_cli_tree_is_separate_from_engine_and_nested_cli_modules(self):
+        engine = self.target / "gaudium"
+        library, cli = native.PROGRAMS["gaudium"][-2:]
+        files = ["gaudium/Cargo.toml", "gaudium/src/lib.rs", "gaudium/src/main.rs",
+                 "gaudium/src/cli/serve.rs", "gaudium/src/vision/cli/mod.rs",
+                 "third_party/gguf-iq-grids/grids.rs", "ui/observatory/replay.json",
+                 *["gaudium/" + leaf for leaf in native.ASSEMBLY]]
+        for name in files:
+            (self.target / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.target / name).write_text("v1")
+        with patch.object(native, "ENGINE", engine):
+            before = native.source_hash([library])
+            previous = native.source_hash([cli])
+            for module in ["src/cli/serve.rs", "src/main.rs"]:
+                (engine / module).write_text("v2")
+                self.assertEqual(native.source_hash([library]), before)
+                self.assertNotEqual(native.source_hash([cli]), previous)
+                previous = native.source_hash([cli])
+            (engine / "src/vision/cli/mod.rs").write_text("v2")
+            self.assertNotEqual(native.source_hash([library]), before)
 
 
 if __name__ == "__main__":
