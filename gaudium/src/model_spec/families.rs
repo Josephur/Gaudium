@@ -371,6 +371,7 @@ impl ModelSpec {
             norm_topk_prob: true,
             has_vision,
             fp8_quantized: false,
+            unread_weights: None,
             fp8_weights: false,
             lbf16_weights: false,
             bf16_sites: Default::default(),

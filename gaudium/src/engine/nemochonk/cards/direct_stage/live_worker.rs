@@ -585,7 +585,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
         ring_fds.push(fds);
     }
 
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::child_program::path()?;
     let sock_dir = std::env::temp_dir().join(format!(
         "nc-cluster-{}-{}",
         std::process::id(),
