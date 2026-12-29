@@ -904,6 +904,8 @@ class ProveWrapperTests(unittest.TestCase):
         stdout_lines: list[str] | None = None,
         bazel_rc: int = 0,
         extra_env: dict[str, str] | None = None,
+        log_args: tuple[str, ...] = (),
+        after_output: str = "",
     ) -> tuple[subprocess.CompletedProcess[str], Path]:
         info = make_fake_checkout(base / "tc", with_stdlib=False)
         bep_src = base / "bep_template.json"
@@ -919,7 +921,8 @@ class ProveWrapperTests(unittest.TestCase):
             "for a in sys.argv[1:]:\n"
             '    if a.startswith("--build_event_json_file="):\n'
             f'        shutil.copyfile({str(bep_src)!r}, a.split("=", 1)[1])\n'
-            f"print({out_text!r})\n"
+            f"print({out_text!r}, flush=True)\n"
+            f"{after_output}\n"
             f"sys.exit({bazel_rc})\n",
             encoding="utf-8",
         )
@@ -939,13 +942,68 @@ class ProveWrapperTests(unittest.TestCase):
             **(extra_env or {}),
         }
         proc = subprocess.run(
-            [str(RATTLE_TOOLS / "prove"), str(proofs_dir / "test.log")],
+            [str(RATTLE_TOOLS / "prove"), *log_args],
             env=env,
             capture_output=True,
             text=True,
             check=False,
         )
         return proc, report_file
+
+    def test_overlapping_proofs_keep_their_own_goals_and_clean_up_events(self) -> None:
+        # Run the clean checkout after the first Bazel has logged its open goal
+        # but before the first verifier reads it. A shared log would pass both.
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                first, second = base / "first", base / "second"
+                first.mkdir()
+                second.mkdir()
+                out = base / "bin"
+                out.mkdir()
+                typing, _ = self._write_bound_pair(out, "gaudium_rt", 1)
+                events = [{
+                    "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
+                    "completed": {"success": True, "importantOutput": [{"uri": typing.as_uri()}]},
+                }]
+                destination = base / "shared logs" / "result.log"
+                args = (str(destination),) if explicit else ()
+                clean_report = base / "clean.json"
+                clean_stdout = base / "clean.stdout"
+                overlap = textwrap.dedent(f"""\
+                    import os, subprocess
+                    if Path.cwd() == Path({str(first)!r}):
+                        print("  goal first only", flush=True)
+                        os.environ["RATTLE_PROVE_DIR"] = {str(second)!r}
+                        os.environ["RATTLE_PROVE_REPORT"] = {str(clean_report)!r}
+                        child = subprocess.run(
+                            {[str(RATTLE_TOOLS / "prove"), *args]!r},
+                            capture_output=True, text=True, check=True, timeout=20,
+                        )
+                        Path({str(clean_stdout)!r}).write_text(child.stdout)
+                    else:
+                        print("clean second checkout")
+                """)
+                proc, report = self._run_prove_with_bep(
+                    base, events, log_args=args, after_output=overlap,
+                    extra_env={"RATTLE_PROVE_DIR": str(first)},
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual(json.loads(report.read_text())["open_goals"], 1)
+                self.assertEqual(json.loads(clean_report.read_text())["status"], "passed")
+                root = base / "proofs"
+                logs = list((root / "logs").glob("*.log"))
+                self.assertEqual(len(logs), 2)
+                for log in logs:
+                    if "goal first only" in log.read_text():
+                        self.assertIn(str(log), proc.stdout)
+                        if explicit:
+                            self.assertEqual(destination.read_bytes(), log.read_bytes())
+                    else:
+                        self.assertIn(str(log), clean_stdout.read_text())
+                        self.assertIn("clean second checkout", log.read_text())
+                self.assertFalse((root / "last.log").exists())
+                self.assertEqual(list((root / "tmp").glob("prove-bep.*")), [])
 
     def test_proof_cache_shared_across_workspaces_still_requires_build_events(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

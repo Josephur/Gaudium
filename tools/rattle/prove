@@ -3,6 +3,7 @@
 #
 # Usage:
 #   RATTLE_HOME=/path/to/openrattle/rattle RATTLE_PROOFS=/path/to/bazel-root tools/rattle/prove [LOG]
+#   Keeps each run's log under RATTLE_PROOFS/logs and optionally copies it to LOG.
 #
 # Optional environment variables:
 #   BAZEL               Path to Bazelisk/Bazel binary
@@ -47,12 +48,12 @@ fi
 
 jobs=${JOBS:-3}
 mem_mb=${BAZEL_MEMORY_MB:-16000}
-log=${1:-$RATTLE_PROOFS/last.log}
-mkdir -p "$RATTLE_PROOFS/tmp" "$(dirname "$log")"
 export TMPDIR=$RATTLE_PROOFS/tmp
-bep_file="$RATTLE_PROOFS/tmp/prove-bep.$$.json"
-rm -f "$bep_file"
-trap 'rm -f "$bep_file"' EXIT
+mkdir -p -- "$TMPDIR" "$RATTLE_PROOFS/logs" || die "cannot create proof directories"
+bep_file=$(mktemp -- "$TMPDIR/prove-bep.XXXXXXXXXX.json") || die "cannot create build event file"
+trap 'rm -f -- "$bep_file"' EXIT
+# The log determines the open-goal count. Never read a caller-shared destination.
+log=$(mktemp -- "$RATTLE_PROOFS/logs/prove.XXXXXXXXXX.log") || die "cannot create proof log"
 
 bazel_args=(
   "--disk_cache=$RATTLE_PROOFS/proof-actions"
@@ -386,3 +387,21 @@ if report_path:
 
 sys.exit(0 if status == "passed" else (rc if rc != 0 else 1))
 PY
+result=$?
+
+# Publish only complete logs, including failed builds. Concurrent copies to one
+# regular file leave the last copy there and preserve both private originals.
+if [[ -n ${1:-} ]]; then
+  dest_dir=$(dirname -- "$1")
+  mkdir -p -- "$dest_dir" || die "cannot create log directory $dest_dir"
+  if [[ -L $1 || ( -e $1 && ! -f $1 ) ]]; then
+    cat -- "$log" > "$1" || die "cannot write log to $1"
+  else
+    copy=$(mktemp -- "$dest_dir/.prove.XXXXXXXXXX") || die "cannot stage log in $dest_dir"
+    if ! cp -- "$log" "$copy" || ! mv -fT -- "$copy" "$1"; then
+      rm -f -- "$copy"
+      die "cannot publish log to $1"
+    fi
+  fi
+fi
+exit "$result"

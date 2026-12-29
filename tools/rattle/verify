@@ -1446,7 +1446,6 @@ def run_fixture_suite(
         rt_root.mkdir(parents=True, exist_ok=True)
         rt_work = Path(tempfile.mkdtemp(prefix="gaudium_rt_prove_", dir=work_dir))
         rt_report_file = rt_work / "gaudium_rt_prove.json"
-        rt_log_file = rt_root / "gaudium_rt.log"
         prove_env = dict(os.environ)
         # Pin explicitly so caller environment cannot redirect --prove-gaudium-rt.
         prove_env["RATTLE_PROVE_DIR"] = str(REPO_ROOT / "gaudium" / "rattle" / "rt")
@@ -1458,7 +1457,7 @@ def run_fixture_suite(
         if repo_cache is not None:
             prove_env["RATTLE_REPO_CACHE"] = str(repo_cache)
         proc = subprocess.run(
-            [str(TOOLS_DIR / "prove"), str(rt_log_file)],
+            [str(TOOLS_DIR / "prove")],
             env=prove_env,
             capture_output=True,
             text=True,
@@ -1469,6 +1468,8 @@ def run_fixture_suite(
                 f"tools/rattle/prove failed for gaudium_rt (exit {proc.returncode}):\n"
                 f"{proc.stdout}\n{proc.stderr}"
             )
+        # Preserve the private log location on stderr without changing the JSON report.
+        print(proc.stdout, file=sys.stderr, end="")
         rt_report = json.loads(rt_report_file.read_text(encoding="utf-8"))
         if not rt_report.get("is_default_gaudium_rt_target"):
             raise RuntimeError(f"prove report did not verify default gaudium_rt target: {rt_report}")
