@@ -373,24 +373,23 @@ pub(crate) fn is_own(info: *const Info) -> bool {
     !info.is_null() && unsafe { (*info).code <= 0 && (*info).pid == getpid() }
 }
 
-// TODO(rusty-bends-overhaul): a genuine synchronous fault parks the faulting thread forever;
-// an asynchronous signal (`si_code <= 0`, excluding in-process SIGABRT) records the first hit,
-// rings the bell, and returns cleanly without parking; a genuine second panic in the guard exits
-// immediately only when `safe_to_exit == 1`, `open_cards == 0`, and `waitid` confirms no child
-// exists, otherwise it parks and holds the process.
+// TODO(rusty-bends-overhaul): a genuine synchronous fault or in-process signal (`si_code > 0`,
+// NULL info, or `si_pid == getpid()`) parks the faulting thread forever; an asynchronous signal
+// from outside this process (`si_code <= 0 && si_pid != getpid()`) records the first hit, rings
+// the bell, and returns cleanly without parking (with SA_RESTART so blocked syscalls restart);
+// a genuine second panic in the guard exits immediately only when `safe_to_exit == 1`,
+// `open_cards == 0`, and `waitid` confirms no child exists, otherwise it parks and holds the process.
 #[cfg(not(feature = "openrattle-native"))]
 #[allow(unsafe_code)]
 extern "C" fn park(signal: i32, info: *const Info, _: *mut c_void) {
     // SAFETY: atomics and async-signal-safe calls only. `info`: as in `is_own`.
     unsafe {
         let tid = gettid();
-        let is_async = !info.is_null()
-            && (*info).code <= 0
-            && (signal != SIGABRT || (*info).pid != getpid());
-        if is_async {
+        let is_outside = !info.is_null() && (*info).code <= 0 && (*info).pid != getpid();
+        if is_outside {
             if STATE.taken.swap(1, SeqCst) == 0 {
                 STATE.thread.store(tid, SeqCst);
-                STATE.own.store(i32::from(is_own(info)), SeqCst);
+                STATE.own.store(0, SeqCst);
                 STATE.hit.store(signal, SeqCst);
                 let bell = STATE.bell.load(SeqCst);
                 if bell >= 0 {
@@ -512,8 +511,9 @@ fn set_handlers() {
     };
     #[cfg(not(feature = "openrattle-native"))]
     let handler = park as Handler as usize;
-    // every signal stays blocked in a parked thread, so a stop request goes to a thread that can act on it
-    set_raw(SIGNALS, handler, Action { handler: 0, mask: [!0; 16], flags: SA_ONSTACK | SA_SIGINFO, restorer: 0 });
+    // every signal stays blocked in a parked thread, so a stop request goes to a thread that can act on it.
+    // SA_RESTART ensures an outside signal whose handler returns cleanly does not fail a blocked read/ioctl with EINTR.
+    set_raw(SIGNALS, handler, Action { handler: 0, mask: [!0; 16], flags: SA_ONSTACK | SA_RESTART | SA_SIGINFO, restorer: 0 });
 }
 
 #[cfg(not(feature = "openrattle-native"))]
@@ -1841,7 +1841,13 @@ fn watch(bell: i32) {
         SIGTRAP => "SIGTRAP: the stack is full",
         _ => "SIGABRT: abort",
     });
-    line.text(") on thread ").number(STATE.thread.load(SeqCst) as usize).text(". That thread stays parked; the process stops in order.\n").say();
+    line.text(") on thread ").number(STATE.thread.load(SeqCst) as usize).text(
+        if STATE.own.load(SeqCst) != 0 {
+            ". That thread stays parked; the process stops in order.\n"
+        } else {
+            " (from outside). The process stops in order.\n"
+        },
+    ).say();
     let why = no_way_out();
     if why.is_none() {
         sleep_full(limit());

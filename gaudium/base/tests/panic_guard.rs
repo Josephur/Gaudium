@@ -57,6 +57,7 @@ fn until(file: &Path) {
 
 /// Not a test of its own: does nothing without a case. The case is what is wrong, the kind of the panic, and a folder.
 #[test]
+#[allow(unsafe_code)]
 fn child() {
     static QUEUED: AtomicU32 = AtomicU32::new(0);
     static PANICS: AtomicU32 = AtomicU32::new(0);
@@ -87,14 +88,52 @@ fn child() {
     let start = Instant::now();
     // the cases where somebody else sends a signal
     let how_waits = how.starts_with("sent");
-    if how_waits {
+    let mut restart_pipe: Option<(i32, i32, std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<(isize, u8)>)> = None;
+    if how == "sent-ill-restart" || how == "sent-trap-restart" {
+        extern "C" {
+            fn pipe2(fds: *mut i32, flags: i32) -> i32;
+            fn read(fd: i32, buf: *mut std::ffi::c_void, n: usize) -> isize;
+        }
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` has room for 2 file descriptors.
+        assert_eq!(unsafe { pipe2(fds.as_mut_ptr(), 0o2_000_000) }, 0);
+        let (rd, wr) = (fds[0], fds[1]);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_r = std::sync::Arc::clone(&done);
+        let ready = dir.join("ready");
+        let handle = std::thread::spawn(move || {
+            std::fs::write(ready, this_thread().to_string()).unwrap();
+            let mut byte = 0u8;
+            // SAFETY: raw `read(2)` on our own pipe; without SA_RESTART an outside signal breaks it with EINTR.
+            let n = unsafe { read(rd, (&mut byte as *mut u8).cast(), 1) };
+            done_r.store(true, SeqCst);
+            (n, byte)
+        });
+        restart_pipe = Some((rd, wr, done, handle));
+    } else if how_waits {
         std::fs::write(dir.join("ready"), "").unwrap();
     }
+    let ran_after_raise = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran_after_raise_w = std::sync::Arc::clone(&ran_after_raise);
+    let raise_sig: Option<i32> = match how {
+        "raise-ill" => Some(4),
+        "raise-trap" => Some(5),
+        _ => None,
+    };
     std::thread::spawn(move || {
         let _held = hangs.then(|| HELD.lock().unwrap());
         PANICS.store(this_thread(), SeqCst);
         while QUEUED.load(SeqCst) == 0 || how_waits {
             std::thread::yield_now();
+        }
+        if let Some(sig) = raise_sig {
+            extern "C" {
+                fn raise(sig: i32) -> i32;
+            }
+            // SAFETY: intentionally exercises in-process `raise(SIGILL|SIGTRAP)`.
+            unsafe { raise(sig) };
+            ran_after_raise_w.store(true, SeqCst);
+            return;
         }
         gaudium_rattle::trial_panic(kind);
         println!("no panic");
@@ -105,6 +144,32 @@ fn child() {
         QUEUED.store(5, SeqCst);
         std::thread::sleep(Duration::from_millis(1));
         assert!(start.elapsed() < Duration::from_secs(20), "no stop was asked");
+    }
+    if let Some((rd, wr, done, handle)) = restart_pipe {
+        extern "C" {
+            fn write(fd: i32, buf: *const std::ffi::c_void, n: usize) -> isize;
+            fn close(fd: i32) -> i32;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!done.load(SeqCst), "{how}: blocked read(2) broke out after outside signal");
+        let b = b'K';
+        // SAFETY: valid pipe write fd and 1-byte buffer.
+        assert_eq!(unsafe { write(wr, (&b as *const u8).cast(), 1) }, 1);
+        assert_eq!(handle.join().unwrap(), (1, b'K'));
+        // SAFETY: closes our own pipe fds.
+        unsafe {
+            close(rd);
+            close(wr);
+        }
+    }
+    if how == "raise-ill" || how == "raise-trap" {
+        let tid = PANICS.load(SeqCst) as i32;
+        while !panic_guard::is_parked(tid) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{how}: thread never parked");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!ran_after_raise.load(SeqCst), "{how}: thread continued past raise");
     }
     let hit = panic_guard::first_hit();
     println!("hit: {}", hit.map_or("none".into(), |h| format!("{} own {} there {}", h.signal, h.own, h.thread == PANICS.load(SeqCst) as i32)));
@@ -274,6 +339,42 @@ fn signals_from_outside_are_not_the_guards() {
         let (ended, err, out, _) = run.end();
         assert_eq!(ended, Some(code), "{how}: {err}{out}");
         assert!(out.contains(hit) && out.contains(stops), "{how}: {err}{out}");
+        if how == "sent-ill" {
+            assert!(err.contains("(from outside)") && !err.contains("That thread stays parked"), "{how}: {err}");
+        }
+    }
+}
+
+/// An outside SIGILL or SIGTRAP restarts a blocked raw read(2) via SA_RESTART while still draining.
+#[test]
+#[allow(unsafe_code)]
+fn outside_panic_signals_restart_blocked_syscalls() {
+    extern "C" {
+        fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
+    }
+    const SYS_TGKILL: std::ffi::c_long = 234;
+    for (how, sig) in [("sent-ill-restart", 4), ("sent-trap-restart", 5)] {
+        let run = Case::new(how, 0);
+        until(&run.dir.join("ready"));
+        let tid: i32 = std::fs::read_to_string(run.dir.join("ready")).unwrap().trim().parse().unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        // SAFETY: sends outside SIGILL/SIGTRAP directly to child's blocked reader thread.
+        assert_eq!(unsafe { syscall(SYS_TGKILL, run.child.id() as i32, tid, sig) }, 0);
+        let (ended, err, out, _) = run.end();
+        assert_eq!(ended, Some(panic_guard::EXIT_CODE), "{how}: {err}{out}");
+        assert!(out.contains(&format!("hit: {sig} own false")) && out.contains("the owner is through"), "{how}: {out}");
+        assert!(err.contains("(from outside)") && !err.contains("That thread stays parked"), "{how}: {err}");
+    }
+}
+
+/// In-process `raise(SIGILL)` and `raise(SIGTRAP)` park the calling thread and drain in order.
+#[test]
+fn in_process_raise_parks_for_all_panic_signals() {
+    for (how, sig) in [("raise-ill", 4), ("raise-trap", 5)] {
+        let (ended, err, out, _) = Case::new(how, 0).end();
+        assert_eq!(ended, Some(panic_guard::EXIT_CODE), "{how}: {err}{out}");
+        assert!(out.contains(&format!("hit: {sig} own true there true")) && out.contains("the owner is through"), "{how}: {out}");
+        assert!(err.contains("That thread stays parked") && err.contains("went well"), "{how}: {err}");
     }
 }
 

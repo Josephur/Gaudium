@@ -15,9 +15,6 @@ rusty-bends = ["gaudium-snapshot/rusty-bends"]
 test-support = ["gaudium-both/test-support"]
 rattle = ["dep:gaudium-rattle", "gaudium-both/rattle", "gaudium-files/rattle", "gaudium-snapshot/rattle"]
 rattle-trial = ["rattle", "gaudium-both/rattle-trial", "gaudium-both/test-support", "gaudium-files/rattle-trial", "gaudium-snapshot/rattle-trial"]
-q4-direct-lookup = []
-q4-direct-single = ["q4-direct-lookup"]
-q4-direct-t64-trim = []
 
 [dependencies]
 gaudium-both = { path = "../both" }

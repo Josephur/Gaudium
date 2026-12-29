@@ -310,6 +310,12 @@ mod direct_binding {
         fs::write(dir.join("model.safetensors"), [2, 0, 0, 0, 0, 0, 0, 0, b'{', b'}']).unwrap();
     }
 
+    /// A DSpine drafter with the headers of its tensors, which the check of a load reads.
+    fn write_dspine(dir: &Path) {
+        write_checkpoint(dir, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
+        crate::engine::shared::drafts::dspine::write_test_headers(dir, None, None);
+    }
+
     const QWEN3_CFG: &str = r#"{
         "architectures": ["Qwen3ForCausalLM"],
         "model_type": "qwen3",
@@ -473,6 +479,65 @@ mod direct_binding {
         assert_eq!(mg_opts.precision, Some(crate::engine::fp8_graph::WeightPrecision::Fp8All));
         assert_eq!(mg_opts.kv_fp8_values, Some(true));
         assert!(mg_opts.started.is_some());
+    }
+
+    #[test]
+    fn restored_direct_alias_keeps_its_formats_and_dfusion_file() {
+        use crate::dfusion::{Arguments, Origin, Saved};
+        use crate::{engine::fp8_graph::WeightPrecision, verified::KvDtype};
+
+        let (root, reg, _, _, q3_h6, common_h6, mut cfg) = direct_site("alias-head");
+        let q4_dir = root.0.join("models/q4");
+        // A native FP8 checkpoint defaults to FP8 experts. Restoring BF16 must change that load.
+        let config_file = q4_dir.join("config.json");
+        let config = fs::read_to_string(&config_file).unwrap();
+        let config = config.replacen('{', r#"{"quantization_config":{"quant_method":"fp8"},"#, 1);
+        fs::write(config_file, config).unwrap();
+        let spec = crate::engine::model_spec(&q4_dir).unwrap();
+        assert_eq!(WeightPrecision::Auto.of_checkpoint(&spec), WeightPrecision::HybridMoeFp8);
+        let heads = root.0.join("heads");
+        let file = heads.join("saved.dfusion");
+        fs::create_dir(&heads).unwrap();
+
+        let mut args = Arguments::default();
+        args.set("--dfusion-file", heads.join("default.dfusion").display().to_string()).unwrap();
+        let options = args.finish().unwrap().unwrap();
+        cfg.dfusion = Some(options.clone());
+
+        let mut seed = crate::engine::EngineConfig::new(q4_dir.clone(), root.0.clone());
+        (seed.max_ctx, seed.lanes) = (4096, 2);
+        seed.precision = WeightPrecision::Bf16;
+        let fit = crate::server::fusion::fit(options, &seed, 1).unwrap();
+        fit.save_new(&file);
+
+        let formats = r#"{"formats":{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"none","draft":null},"id":"saved"}"#;
+        let head = r#"{"head":"saved.dfusion","id":"saved"}"#;
+        let add = format!(r#"{{"id":"saved","path":"{}","draft":"","context":8192,"parallel":2}}"#, q4_dir.display());
+        publish(&reg, "active", &format!("{add}\n{formats}\n{head}\n")).unwrap();
+
+        let ids = ["first".into()];
+        let defaults = DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() };
+        let mut sel = Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), defaults, None, None);
+        assert_eq!(restore_from_with(&mut cfg, &reg, Some(&mut sel)), Ok(false));
+        assert_eq!(ids_of(&cfg), ["first", "saved"]);
+        assert_eq!(sel.owner_for("first"), Some((ModelFamily::Qwen35Dense, q3_h6, None)));
+        assert_eq!(sel.owner_for("saved"), Some((ModelFamily::Qwen4Moe, common_h6, None)));
+
+        let _selection = crate::server::direct::scope_selection(&sel);
+        let (load, cards) = crate::server::direct::load_as_run(&cfg, "saved").unwrap().unwrap();
+        assert_eq!(cards, 1);
+        assert_eq!((load.precision, load.kv_dtype, load.lanes), (WeightPrecision::Bf16, KvDtype::KvBf16, 2));
+        assert_eq!(ctx_of(&cfg, "saved"), Some(8192));
+        assert_eq!(load.max_ctx, 4096);
+        assert!(load.spec.is_none());
+        crate::server::fusion::settle(&mut cfg, true).unwrap();
+        let options = cfg.dfusion.as_ref().unwrap();
+        assert_eq!(options.model.as_deref(), Some("saved"));
+        assert_eq!(options.file, file);
+        assert!(options.origin == Origin::Kept);
+        assert_eq!(options.off, None);
+        let saved = Saved::read(&file, options).unwrap().unwrap();
+        crate::server::fusion::fit(options.clone(), &load, cards).unwrap().check(&saved).unwrap();
     }
 
     /// Without a common H6 override, a registry trial adding another family fails and rolls back
@@ -2985,7 +3050,7 @@ mod direct_binding {
     fn a_kept_drafter_that_is_replaced_may_be_gone() {
         let (root, reg, q3_dir, _mg_dir, q3_h6, common_h6, cfg) = direct_site("replaced-draft");
         let spine = root.0.join("spine");
-        write_checkpoint(&spine, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
+        write_dspine(&spine);
         let gone = root.0.join("models/gone");
         let line = |id: &str, dir: &Path| add_line(id, dir, 8192).replace(r#""draft":"""#, &format!(r#""draft":"{}""#, gone.display()));
         let ids = ["first".to_string()];
@@ -3624,7 +3689,7 @@ mod direct_binding {
         }
         let (root, reg, q3_dir, _mg_dir, q3_h6, _common_h6, cfg) = direct_site("explicit-draft-fmt");
         let spine = root.0.join("models/q3-dspine");
-        write_checkpoint(&spine, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
+        write_dspine(&spine);
         let ids = ["first".to_string()];
         let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), DirectDefaults::default(), None, None);
 
@@ -4560,8 +4625,8 @@ mod direct_binding {
         let models_dir = root.0.join("models");
         let drafter_a = models_dir.join("q3-dspine-a");
         let drafter_b = models_dir.join("q3-dspine-b");
-        write_checkpoint(&drafter_a, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
-        write_checkpoint(&drafter_b, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
+        write_dspine(&drafter_a);
+        write_dspine(&drafter_b);
 
         let ids = ["first".to_string()];
         let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), DirectDefaults::default(), None, None);
@@ -4879,8 +4944,8 @@ mod direct_binding {
         write_nano_checkpoint(&nano_dir);
         let drafter_a = models_dir.join("q3-dspine-a");
         let drafter_b = models_dir.join("q3-dspine-b");
-        write_checkpoint(&drafter_a, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
-        write_checkpoint(&drafter_b, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
+        write_dspine(&drafter_a);
+        write_dspine(&drafter_b);
 
         let ids = ["first".to_string()];
         let defaults = DirectDefaults {

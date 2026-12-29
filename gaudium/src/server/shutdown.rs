@@ -85,10 +85,10 @@ pub fn run_server(cfg: ServerConfig) -> Result<(), String> {
             let mut ids = Default::default();
             complete_direct_selection(&cfg.models, &mut ids)?;
             if ids.iter().any(|group| !group.is_empty()) {
-                let h6 = std::env::var_os("GAUDIUM_H6").filter(|p| !p.is_empty())
+                let h6 = crate::engine::direct_target::default_h6()
                     .ok_or("Direct needs an H6 file. Set GAUDIUM_H6")?;
                 let owners = ids.each_ref().map(|group| (!group.is_empty()).then(|| DirectAliases {
-                    ids: group, h6: PathBuf::from(&h6), profile: None,
+                    ids: group, h6: h6.clone(), profile: None,
                 }));
                 return run_routed_server(cfg, owners, None, None);
             }
@@ -146,6 +146,7 @@ pub(super) fn run_server_with_selection(
     comparison: Option<direct::Comparison>,
     selection: Option<direct::Selection>,
 ) -> Result<(), String> {
+    super::say_build();
     struct WatchCleanup;
     impl Drop for WatchCleanup {
         fn drop(&mut self) {

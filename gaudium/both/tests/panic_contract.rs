@@ -41,11 +41,16 @@ unsafe extern "C" {
     ) -> *mut std::ffi::c_void;
     fn munmap(at: *mut std::ffi::c_void, n: usize) -> i32;
     fn abort() -> !;
+    fn raise(sig: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn getpid() -> i32;
     fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
     fn signal(sig: i32, handler: usize) -> usize;
     fn gettid() -> i32;
+    fn pipe2(fds: *mut i32, flags: i32) -> i32;
+    fn read(fd: i32, buf: *mut std::ffi::c_void, n: usize) -> isize;
+    fn write(fd: i32, buf: *const std::ffi::c_void, n: usize) -> isize;
+    fn close(fd: i32) -> i32;
     fn pthread_create(
         thread: *mut u64,
         attr: *const std::ffi::c_void,
@@ -667,8 +672,12 @@ fn role_resilience(dir: &Path, kind: &str) {
                 }
                 std::thread::sleep(Duration::from_millis(80));
             }
-            send_tgkill(watcher, 4);
-            std::thread::sleep(Duration::from_millis(600));
+            fs::write(dir.join("ready"), format!("{watcher}")).unwrap();
+            until(&dir.join("sent"), Duration::from_secs(10));
+            while !signals::term_requested() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(300));
             card.drain_unmap_close(Duration::from_millis(10));
         }
         "leave-hold" => {
@@ -680,10 +689,7 @@ fn role_resilience(dir: &Path, kind: &str) {
             }
             // SAFETY: `gettid` takes no arguments.
             let me = unsafe { gettid() };
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(250));
-                send_tgkill(me, 4);
-            });
+            fs::write(dir.join("ready"), format!("{me}")).unwrap();
             std::mem::forget(card);
             std::process::exit(1);
         }
@@ -692,22 +698,96 @@ fn role_resilience(dir: &Path, kind: &str) {
             let owner = std::thread::spawn(move || {
                 let mut card = MockCard::open(&d);
                 card.submit();
+                fs::write(d.join("ready"), "0").unwrap();
                 while !signals::term_requested() {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                std::thread::sleep(Duration::from_millis(800));
+                std::thread::sleep(Duration::from_millis(500));
                 card.drain_unmap_close(Duration::from_millis(10));
-            });
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(150));
-                for _ in 0..3 {
-                    // SAFETY: signals our own process.
-                    unsafe { kill(getpid(), 4) };
-                    std::thread::sleep(Duration::from_millis(80));
-                }
             });
             let _ = owner.join();
             std::process::exit(0);
+        }
+        "sa-restart-ill" | "sa-restart-trap" => {
+            let want_sig = if kind == "sa-restart-ill" { 4 } else { 5 };
+            let mut card = MockCard::open(dir);
+            card.submit();
+            let mut fds = [0i32; 2];
+            // SAFETY: `fds` has room for 2 file descriptors.
+            assert_eq!(unsafe { pipe2(fds.as_mut_ptr(), 0o2_000_000) }, 0);
+            let (rd, wr) = (fds[0], fds[1]);
+            let read_done = Arc::new(AtomicBool::new(false));
+            let read_done_r = Arc::clone(&read_done);
+            let ready_path = dir.join("ready");
+            let reader = std::thread::spawn(move || {
+                // SAFETY: `gettid` takes no arguments.
+                let tid = unsafe { gettid() };
+                fs::write(ready_path, format!("{tid}")).unwrap();
+                let mut byte = 0u8;
+                // Raw `read(2)` syscall (no Rust retry loop): without SA_RESTART an outside
+                // signal that returns cleanly interrupts this call with -1 / EINTR.
+                // SAFETY: valid pipe read fd and 1-byte buffer.
+                let n = unsafe { read(rd, (&mut byte as *mut u8).cast(), 1) };
+                read_done_r.store(true, SeqCst);
+                (n, byte)
+            });
+            let start = Instant::now();
+            while !signals::term_requested() {
+                std::thread::sleep(Duration::from_millis(2));
+                assert!(start.elapsed() < Duration::from_secs(15), "{kind}: stop never arrived");
+            }
+            let hit = panic_guard::first_hit().expect("expected outside signal hit");
+            assert_eq!((hit.signal, hit.own), (want_sig, false));
+            // Give the signal handler return plenty of time to surface EINTR if SA_RESTART were missing.
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                !read_done.load(SeqCst),
+                "{kind}: blocked read(2) broke out (likely EINTR; SA_RESTART missing)"
+            );
+            let payload = b'K';
+            // SAFETY: valid pipe write fd and 1-byte buffer.
+            assert_eq!(unsafe { write(wr, (&payload as *const u8).cast(), 1) }, 1);
+            let (n, got) = reader.join().unwrap();
+            assert_eq!((n, got), (1, b'K'), "{kind}: raw read returned ({n}, {got})");
+            // SAFETY: closes our own pipe fds.
+            unsafe {
+                close(rd);
+                close(wr);
+            }
+            card.drain_unmap_close(Duration::from_millis(10));
+        }
+        "raise-ill" | "raise-trap" => {
+            let sig = if kind == "raise-ill" { 4 } else { 5 };
+            let mut card = MockCard::open(dir);
+            card.submit();
+            let ran_after = Arc::new(AtomicBool::new(false));
+            let ran_after_w = Arc::clone(&ran_after);
+            let worker_tid = Arc::new(AtomicU32::new(0));
+            let tid_w = Arc::clone(&worker_tid);
+            std::thread::spawn(move || {
+                // SAFETY: `gettid` takes no arguments.
+                tid_w.store(unsafe { gettid() } as u32, SeqCst);
+                // SAFETY: intentionally exercises in-process `raise(SIGILL|SIGTRAP)`.
+                unsafe {
+                    raise(sig);
+                }
+                ran_after_w.store(true, SeqCst);
+            });
+            let start = Instant::now();
+            while !signals::term_requested() {
+                std::thread::sleep(Duration::from_millis(2));
+                assert!(start.elapsed() < Duration::from_secs(15), "{kind}: stop never arrived");
+            }
+            let tid = worker_tid.load(SeqCst) as i32;
+            while !panic_guard::is_parked(tid) {
+                assert!(start.elapsed() < Duration::from_secs(10), "{kind}: raised thread never parked");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!ran_after.load(SeqCst), "{kind}: thread continued after in-process raise({sig})");
+            let hit = panic_guard::first_hit().expect("expected hit for raise");
+            assert_eq!((hit.signal, hit.thread, hit.own), (sig, tid, true));
+            card.drain_unmap_close(Duration::from_millis(10));
         }
         "many-80" => {
             let n = 80usize;
@@ -871,36 +951,19 @@ fn role_resilience(dir: &Path, kind: &str) {
             );
         }
         "birth-sigill-race" => {
-            // Finding A (async SIGILL at thread birth): hammer newly spawned ParkTracker threads
-            // with SIGILL while spawning; external/async SIGILL must record the hit and return
-            // cleanly rather than parking a newborn thread before tid publication.
+            // Finding A (outside SIGILL at thread birth): parent process hammers newly spawned
+            // ParkTracker threads from outside while spawning; an outside SIGILL must record the
+            // hit and return cleanly rather than parking a newborn thread before tid publication.
             let mut card = MockCard::open(dir);
             card.submit();
             let tracker = panic_guard::ParkTracker::new();
             let done = AtomicU32::new(0);
             let done_ref = &done;
-            let stop_hammer = Arc::new(AtomicBool::new(false));
-            let stop_h = Arc::clone(&stop_hammer);
-            let hammer_started = Arc::new(AtomicBool::new(false));
-            let started_h = Arc::clone(&hammer_started);
-            let hammer = std::thread::spawn(move || {
-                const SYS_TGKILL: std::ffi::c_long = 234;
-                // SAFETY: `getpid` takes no arguments.
-                let pid = unsafe { getpid() };
-                started_h.store(true, SeqCst);
-                while !stop_h.load(SeqCst) {
-                    // SAFETY: sends asynchronous SIGILL to our own process/threads;
-                    // ignore ESRCH as short-lived worker threads exit normally.
-                    unsafe { kill(pid, 4) };
-                    for (tid, _) in process_tids() {
-                        unsafe {
-                            let _ = syscall(SYS_TGKILL, pid, tid, 4);
-                        }
-                    }
-                    std::thread::yield_now();
-                }
-            });
-            while !hammer_started.load(SeqCst) {
+            fs::write(dir.join("ready"), "0").unwrap();
+            let started_path = dir.join("hammer-started");
+            let wait_start = Instant::now();
+            while !started_path.exists() {
+                assert!(wait_start.elapsed() < Duration::from_secs(10), "hammer never started");
                 std::thread::yield_now();
             }
             for _ in 0..32 {
@@ -918,9 +981,12 @@ fn role_resilience(dir: &Path, kind: &str) {
             while panic_guard::hit().is_none() && hstart.elapsed() < Duration::from_secs(5) {
                 std::thread::yield_now();
             }
-            stop_hammer.store(true, SeqCst);
-            let _ = hammer.join();
-            assert!(panic_guard::hit().is_some(), "expected async SIGILL hit");
+            fs::write(dir.join("stop-hammer"), "1").unwrap();
+            let stopped_path = dir.join("hammer-stopped");
+            while !stopped_path.exists() && hstart.elapsed() < Duration::from_secs(10) {
+                std::thread::yield_now();
+            }
+            assert!(panic_guard::hit().is_some(), "expected outside SIGILL hit");
             card.drain_unmap_close(Duration::from_millis(10));
         }
         "pre-tid-sync-fault" => {
@@ -1407,12 +1473,11 @@ fn test_second_panic_in_handler() {
 
 fn test_guard_resilience_and_scale() {
     for (kind, expect_code) in [
-        ("watcher-first", EXIT_CODE),
-        ("watcher-later", EXIT_CODE),
-        ("process-twice", EXIT_CODE),
         ("many-80", EXIT_CODE),
         ("foreign-ill", EXIT_CODE),
         ("foreign-term", 0),
+        ("raise-ill", EXIT_CODE),
+        ("raise-trap", EXIT_CODE),
         ("pre-tid-sync-fault", EXIT_CODE),
         ("wait-all-grew-used-len", EXIT_CODE),
         ("wait-all-reused-slot", EXIT_CODE),
@@ -1420,20 +1485,160 @@ fn test_guard_resilience_and_scale() {
         let dir = CaseDir::new(kind);
         let (code, err, took) = run_case("resilience", kind, dir.path());
         assert_eq!(code, Some(expect_code), "{kind}: code={code:?} took={took:?}\n{err}");
+        if kind.starts_with("raise-") {
+            assert!(
+                err.contains("That thread stays parked"),
+                "{kind}: expected parked diagnostic in:\n{err}"
+            );
+        }
         assert_clean_card_trace(kind, dir.path());
         println!("  ok resilience {kind} (code {expect_code}, {took:?})");
     }
 
-    // Run `birth-sigill-race` across 15 fresh processes so the VERY FIRST async SIGILL races
-    // thread birth repeatedly (previously hung 49/60 when SIGILL parked a pre-tid thread).
+    // Outside-process signal resilience: watcher-first, watcher-later, process-twice,
+    // sa-restart-ill, sa-restart-trap. Signals come from the parent process (different PID).
+    for (kind, sig, mode) in [
+        ("watcher-first", 4, "tgkill-once"),
+        ("watcher-later", 4, "tgkill-once"),
+        ("process-twice", 4, "kill-thrice"),
+        ("sa-restart-ill", 4, "tgkill-reader"),
+        ("sa-restart-trap", 5, "tgkill-reader"),
+    ] {
+        let dir = CaseDir::new(kind);
+        let err_file = File::create(dir.path().join("err")).unwrap();
+        let start = Instant::now();
+        let mut child = Command::new("/proc/self/exe")
+            .env(ROLE_ENV, "resilience")
+            .env(DIR_ENV, dir.path())
+            .env(KIND_ENV, kind)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(err_file))
+            .spawn()
+            .unwrap();
+        until(&dir.path().join("ready"), Duration::from_secs(10));
+        let cpid = child.id() as i32;
+        match mode {
+            "tgkill-once" => {
+                let tid: i32 = fs::read_to_string(dir.path().join("ready"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                // SAFETY: parent sends outside SIGILL to child's panic-guard watcher thread.
+                assert_eq!(unsafe { syscall(SYS_TGKILL, cpid, tid, sig) }, 0);
+                fs::write(dir.path().join("sent"), "1").unwrap();
+            }
+            "tgkill-reader" => {
+                let tid: i32 = fs::read_to_string(dir.path().join("ready"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                // Give the reader thread time to enter the kernel `read(2)` syscall.
+                std::thread::sleep(Duration::from_millis(40));
+                // SAFETY: parent sends outside SIGILL/SIGTRAP directly to blocked reader thread.
+                assert_eq!(unsafe { syscall(SYS_TGKILL, cpid, tid, sig) }, 0);
+            }
+            "kill-thrice" => {
+                for _ in 0..3 {
+                    // SAFETY: parent sends outside `kill -ILL <pid>` repeatedly.
+                    let _ = unsafe { kill(cpid, sig) };
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+            _ => unreachable!(),
+        }
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let err = fs::read_to_string(dir.path().join("err")).unwrap_or_default();
+                panic!("{kind} timed out:\n{err}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let took = start.elapsed();
+        let err = fs::read_to_string(dir.path().join("err")).unwrap_or_default();
+        assert_eq!(status.code(), Some(EXIT_CODE), "{kind}: status={status} took={took:?}\n{err}");
+        if kind != "watcher-later" {
+            assert!(
+                err.contains("(from outside)") && !err.contains("That thread stays parked"),
+                "{kind}: expected outside signal diagnostic without parked claim:\n{err}"
+            );
+        }
+        assert_clean_card_trace(kind, dir.path());
+        println!("  ok resilience {kind} (code {EXIT_CODE}, {took:?})");
+    }
+
+    // Run `birth-sigill-race` across 15 fresh processes with the hammer in the PARENT process
+    // (outside PID!) so outside SIGILL races thread birth repeatedly.
     let birth_start = Instant::now();
     for round in 0..15 {
         let dir = CaseDir::new(&format!("birth-sigill-race-{round}"));
-        let (code, err, took) = run_case("resilience", "birth-sigill-race", dir.path());
+        let err_file = File::create(dir.path().join("err")).unwrap();
+        let start = Instant::now();
+        let mut child = Command::new("/proc/self/exe")
+            .env(ROLE_ENV, "resilience")
+            .env(DIR_ENV, dir.path())
+            .env(KIND_ENV, "birth-sigill-race")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(err_file))
+            .spawn()
+            .unwrap();
+        until(&dir.path().join("ready"), Duration::from_secs(10));
+        let cpid = child.id() as i32;
+        let stop_path = dir.path().join("stop-hammer");
+        let stopped_path = dir.path().join("hammer-stopped");
+        let started_path = dir.path().join("hammer-started");
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_h = Arc::clone(&stop_flag);
+        let hammer = std::thread::spawn(move || {
+            let task_dir = PathBuf::from(format!("/proc/{cpid}/task"));
+            fs::write(started_path, "1").unwrap();
+            while !stop_h.load(SeqCst) && !stop_path.exists() {
+                // SAFETY: parent sends outside SIGILL to child process and its threads; ignore ESRCH.
+                unsafe {
+                    let _ = kill(cpid, 4);
+                }
+                if let Ok(entries) = fs::read_dir(&task_dir) {
+                    for entry in entries.flatten() {
+                        if let Ok(tid) = entry.file_name().to_str().unwrap_or("").parse::<i32>() {
+                            unsafe {
+                                let _ = syscall(SYS_TGKILL, cpid, tid, 4);
+                            }
+                        }
+                    }
+                }
+                std::thread::yield_now();
+            }
+            let _ = fs::write(stopped_path, "1");
+        });
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                stop_flag.store(true, SeqCst);
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = hammer.join();
+                let err = fs::read_to_string(dir.path().join("err")).unwrap_or_default();
+                panic!("birth-sigill-race round {round} timed out:\n{err}");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        stop_flag.store(true, SeqCst);
+        let _ = hammer.join();
+        let err = fs::read_to_string(dir.path().join("err")).unwrap_or_default();
         assert_eq!(
-            code,
+            status.code(),
             Some(EXIT_CODE),
-            "birth-sigill-race round {round}: code={code:?} took={took:?}\n{err}"
+            "birth-sigill-race round {round}: status={status}\n{err}"
         );
         assert_clean_card_trace("birth-sigill-race", dir.path());
     }
@@ -1442,7 +1647,7 @@ fn test_guard_resilience_and_scale() {
         birth_start.elapsed()
     );
 
-    // `leave-hold`: tgkill(leaving, SIGILL) while card is unconfirmed must keep holding.
+    // `leave-hold`: outside tgkill(leaving, SIGILL) while card is unconfirmed must keep holding.
     let dir = CaseDir::new("leave-hold");
     let err_file = File::create(dir.path().join("err")).unwrap();
     let start = Instant::now();
@@ -1455,6 +1660,12 @@ fn test_guard_resilience_and_scale() {
         .stderr(Stdio::from(err_file))
         .spawn()
         .unwrap();
+    until(&dir.path().join("ready"), Duration::from_secs(10));
+    let leaving_tid: i32 = fs::read_to_string(dir.path().join("ready"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
     loop {
         let err = fs::read_to_string(dir.path().join("err")).unwrap_or_default();
         if err.contains("The process stays until that has ended") {
@@ -1466,15 +1677,16 @@ fn test_guard_resilience_and_scale() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    // Wait well past the 250 ms tgkill(leaving, 4) injection; process must stay alive.
-    std::thread::sleep(Duration::from_millis(800));
+    // SAFETY: parent sends outside SIGILL to child's `leaving` thread while card is unconfirmed.
+    assert_eq!(unsafe { syscall(SYS_TGKILL, child.id() as i32, leaving_tid, 4) }, 0);
+    std::thread::sleep(Duration::from_millis(600));
     assert!(
         child.try_wait().unwrap().is_none(),
-        "leave-hold exited when leaving thread received SIGILL"
+        "leave-hold exited when leaving thread received outside SIGILL"
     );
     let _ = child.kill();
     let _ = child.wait();
-    println!("  ok resilience leave-hold stayed alive under tgkill(SIGILL)");
+    println!("  ok resilience leave-hold stayed alive under outside tgkill(SIGILL)");
 
     for kind in ["storm", "tracker-fast-wake"] {
         let dir = CaseDir::new(kind);
@@ -1562,6 +1774,12 @@ fn test_external_signals() {
         };
         let err = fs::read_to_string(dir.path().join("err")).unwrap_or_default();
         assert_eq!(status.code(), Some(expect_code), "{kind}: {status}\n{err}");
+        if kind == "ext-ill" || kind == "ext-ill-pid" {
+            assert!(
+                err.contains("(from outside)") && !err.contains("That thread stays parked"),
+                "{kind}: expected outside signal diagnostic without parked claim:\n{err}"
+            );
+        }
         let got = fs::read_to_string(dir.path().join("status")).unwrap_or_default();
         if kind == "ext-term-during-panic" {
             assert!(got.contains(expect_status), "{kind}: {got}\n{err}");

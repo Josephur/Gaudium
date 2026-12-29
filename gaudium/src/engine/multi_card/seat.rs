@@ -85,27 +85,28 @@ pub(crate) fn launcher_command(launch: &str, pci: &str, module: Option<u8>, own:
 
 /// This program as a worker for the load `cfg`, on the card it names.
 pub fn program(cfg: &EngineConfig) -> Result<Command, String> {
-    let own = || std::env::current_exe().map_err(|e| format!("this program's file: {e}"));
+    if cfg.cards.is_none() {
+        let mut cmd = crate::child_program::command()?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        cmd.envs(crate::engine::direct_load::packing::child_env());
+        return Ok(cmd);
+    }
     program_with(
         cfg,
         std::env::var(LAUNCH).ok().as_deref(),
-        own,
+        crate::child_program::path,
         &pci::resolve_pci_cards,
     )
 }
 
+/// The program `own` started through `launch`, which shows it the card that `cfg` names for its seat.
 pub(crate) fn program_with(
     cfg: &EngineConfig,
     launch: Option<&str>,
-    own_exe: impl FnOnce() -> Result<PathBuf, String>,
+    own: impl FnOnce() -> Result<PathBuf, String>,
     resolve: &dyn Fn(&[pci::PciAddr]) -> Result<Vec<pci::CardDeviceInfo>, String>,
 ) -> Result<Command, String> {
-    let Some(list) = cfg.cards.as_deref() else {
-        let mut cmd = Command::new("/proc/self/exe");
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        cmd.envs(crate::engine::direct_load::packing::child_env());
-        return Ok(cmd);
-    };
+    let list = cfg.cards.as_deref().ok_or("a card launcher needs a load that names its card")?;
     crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     let of = count(Some(list), launch)?;
     let cards = pci::parse_pci_list(list)?;
@@ -114,10 +115,7 @@ pub(crate) fn program_with(
     let known = resolve(std::slice::from_ref(card))?;
     let launch = launch.ok_or_else(|| format!("{LAUNCH} is not set"))?;
     // (the launcher is a program of its own: /proc/self would be it)
-    let own = own_exe()?;
-    if !own.is_file() {
-        return Err(format!("{} was replaced since the start; start the server again to use several cards", own.display()));
-    }
+    let own = own().map_err(|e| format!("{e} (a named card needs the program's file)"))?;
     launcher_command(launch, &card.canonical(), known.first().and_then(|c| c.module_id), &own)
 }
 
@@ -258,6 +256,57 @@ mod tests {
         seen.sort();
         assert_eq!(seen, [0, 1, 2]);
         assert_eq!(on_each(&cfg, None, &|_| Ok(super::super::users::tests::echo())).unwrap().lanes(), 3);
+    }
+
+    #[test]
+    fn explicit_card_program_passes_card_and_named_child_to_launcher() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("gaudium-seat-program-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let launcher = dir.join("launcher.sh");
+        let log = dir.join("launched.txt");
+        let worker = dir.join("gaudium-child");
+        std::fs::write(&worker, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            &launcher,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nexit 0\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let expected_pci = pci::PciAddr::parse("01:00.0").unwrap().canonical();
+        let cfg = EngineConfig {
+            cards: Some("01:00.0".into()),
+            ..EngineConfig::new(Default::default(), Default::default())
+        };
+        let template = format!("{} --pci {{pci}} --mod {{module}} --", launcher.display());
+        let mut cmd = program_with(
+            &cfg,
+            Some(&template),
+            || Ok(worker.clone()),
+            &|cards| {
+                let [card] = cards else { panic!("one card is asked for, not {cards:?}") };
+                assert_eq!(card.canonical(), expected_pci);
+                Ok(vec![pci::CardDeviceInfo {
+                    pci: card.clone(),
+                    accel_index: 0,
+                    module_id: Some(5),
+                    compute_node: PathBuf::from("/dev/accel/accel0"),
+                    control_node: PathBuf::from("/dev/accel/accel_controlD0"),
+                }])
+            },
+        )
+        .unwrap();
+        let status = cmd.arg("--q3-direct-batch-worker").status().unwrap();
+        assert!(status.success());
+        let got = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            got.trim(),
+            format!("--pci {expected_pci} --mod 5 -- {} --q3-direct-batch-worker", worker.display())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

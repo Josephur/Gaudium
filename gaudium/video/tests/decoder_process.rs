@@ -37,6 +37,8 @@ fn a_file_is_decoded_or_refused_with_its_reason() {
 }
 
 fn main() {
+    // (this program is its own decoder)
+    gaudium_base::child_program::serves_children();
     let arguments: Vec<String> = std::env::args().collect();
     match arguments.get(1).map(String::as_str) {
         Some(process::ARGUMENT) => process::serve(),

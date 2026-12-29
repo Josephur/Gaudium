@@ -238,7 +238,10 @@ def c_toolchain(cc):
         found = shutil.which(program)
         if found is None:
             raise identity.IdentityError(f"cannot find the C toolchain program {program}")
-        return {"version": ask(found, "--version").splitlines()[0],
+        answer = ask(found, "--version")
+        if not answer:
+            raise identity.IdentityError(f"the C toolchain program {program} names no version")
+        return {"version": answer.splitlines()[0],
                 "sha256": identity.sha256_file(Path(found).resolve())}
 
     return {"compiler": version(cc), "target": ask(cc, "-dumpmachine"),
@@ -259,7 +262,6 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, fe
     host_objects = [Path("gaudium") / path for path in assembly_inputs(crates)]
     if sdk is not None:
         host_objects.insert(0, sdk / native_sdk.ADAPTER)
-        version = native_features.read_manifest(ENGINE / "Cargo.toml")["package"]["version"]
 
     def include(path):
         interfaces.extend(["--interface", path.with_suffix(".rti"),
@@ -301,9 +303,12 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, fe
         if name == BOTH[0] and crates[-1][0] == PANIC_CHECK:
             # Only the panic contract can inject a second panic inside the guard handler.
             args.extend(["--feature", f"{name}/test-support"])
+        # The base crate names the version in the contract of its child program.
+        if sdk is not None or name == "gaudium_base":
+            version = native_features.read_manifest(ENGINE / "Cargo.toml")["package"]["version"]
+            args.extend(["--env", f"{name}/CARGO_PKG_VERSION={version}"])
         if sdk is not None:
-            args.extend(["--env", f"{name}/CARGO_PKG_VERSION={version}",
-                         "--env", f"{name}/CARGO_MANIFEST_DIR=./gaudium"])
+            args.extend(["--env", f"{name}/CARGO_MANIFEST_DIR=./gaudium"])
         if name == CLI and os.environ.get("GAUDIUM_BUILD_COMMIT"):
             args.extend(["--env", f"{name}/GAUDIUM_BUILD_COMMIT={os.environ['GAUDIUM_BUILD_COMMIT']}"])
         base = work / name
@@ -389,7 +394,7 @@ def main():
         info = {
             "program": args.program,
             "processor": tool["RATTLE_DEFAULT_PROCESSOR"],
-            "link": "openrattle-native-unproved",
+            "link": identity.NATIVE_LINK,
             "source_sha256": identity.sha256_records(sources.items()),
             "binary_sha256": identity.sha256_file(binary),
             "driver_sha256": driver[Path(DRIVER.name)],

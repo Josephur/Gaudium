@@ -37,10 +37,26 @@ pub fn live_engines(engine_dir: &Path) -> BTreeSet<String> {
     out
 }
 
-/// Whether `module` is the engine that hands the requests of an alias to the engines of its cards. It has
-/// no step, memory or taps of its own: the engines behind it come from the ordinary loader, and each has
-/// its own entry here.
+/// Whether `module` is a pure delegating wrapper over `Box<dyn GenEngine>` (multi-card card router
+/// or edited-weight view lifetime guard). It has no step, memory or taps of its own: the engines
+/// behind it come from the ordinary loader, and each has its own entry here.
 pub fn over_cards(engine_dir: &Path, module: &str) -> bool {
+    if module == "direct_open" {
+        let src = fs::read_to_string(engine_dir.join("direct_open.rs")).expect("read direct_open.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            prod.contains("struct EditedEngine")
+                && prod.contains("engine: Box<dyn GenEngine>")
+                && prod.contains("_view: WeightPatchView")
+                && prod.contains("self.engine\n            .generate_cancellable(")
+                && prod.contains("self.engine.serve_lanes(feed)")
+                && prod.contains("attach_view(engine, view)")
+        );
+        for own in ["LaneOut::Token(", "LiveReporter", "direct_owner", "DagSession"] {
+            assert!(!prod.contains(own), "{module} has `{own}` of its own");
+        }
+        return true;
+    }
     if module != "multi_card/users" {
         return false;
     }
