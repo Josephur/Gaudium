@@ -5,10 +5,10 @@
 pub(super) mod head;
 use super::{
     combine::{self, Reduction},
-    device::Lease,
     experts::{self, Outputs, Reference, ALL, ONE},
     read_capture, ACT, BANK_BYTES, DOWN, EXPERTS, K, MATRIX, N, OUT, PAGE, POISON, ROW,
 };
+use crate::engine::shared::lease::Lease;
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     kernel::Kernel,

@@ -9,7 +9,7 @@ mod dag;
 pub(in crate::engine) mod decode;
 #[cfg(feature = "rapid-family")]
 pub(crate) use decode::rapid;
-pub(crate) mod device;
+mod device;
 mod experts;
 mod fp8;
 pub(crate) mod group;

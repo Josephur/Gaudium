@@ -11,7 +11,7 @@
 //! copies ordinary ones to its own transfer buffer.
 use super::{check_stop, UPLOAD_CHUNK};
 use crate::engine::fp8_onescale::Codes;
-use crate::engine::qwen4::direct::device::Lease;
+use crate::engine::shared::lease::Lease;
 use crate::live_report::{LiveReporter, WeightUpload};
 use crate::safetensors::{advise_dontneed, advise_sequential};
 use crate::synapse::upload::{cold_mapping, read_file_parallel};
