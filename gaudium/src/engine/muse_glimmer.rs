@@ -26,6 +26,17 @@ pub mod vision;
 /// Global KV page/chunk granularity for Muse Glimmer Direct-SCAL planning.
 pub const MG_KV_CHUNK: u64 = 4096;
 
+/// Fixed block draft width announced by Direct Muse Glimmer loads.
+pub(crate) const DIRECT_WIDTH: u64 = 15;
+
+/// Family-owned Direct drafting facts shared between loaded workers and pre-load server planning.
+pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
+    crate::engine::shared::spec::DirectDrafting {
+        samples: true,
+        multi_lane_width: None,
+        fixed_widths: &[("dflash2", &[DIRECT_WIDTH]), ("dfusion", &[DIRECT_WIDTH])],
+    };
+
 fn align256(n: u64) -> u64 {
     align_up(n.max(256), 256)
 }

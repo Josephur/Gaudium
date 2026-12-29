@@ -934,7 +934,7 @@ pub(super) fn engine_config_of(
     let drafter_dir = planned_drafter_of(cfg, id).and_then(|(dir, kind, mut draft_k)| {
         use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
         let method = planned_method(kind, dir.clone())?;
-        // Leave Inkling 2's own MTP default empty so `Inkling2Engine::load` resolves
+        // Leave Inkling 2's own MTP default empty so the engine resolves
         // `ikr_mtp_width` identically for both CLI and server.
         if is_inkling2 && matches!(method, SpecMethod::Mtp { .. }) {
             draft_k.clear();

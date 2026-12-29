@@ -25,6 +25,11 @@ mod taps;
 pub mod worker;
 
 #[cfg(test)]
+pub(crate) fn default_spec_info_for_test() -> Option<crate::engine::shared::spec::SpecInfo> {
+    worker::drafter_spec_info(draft::COUNTS.to_vec())
+}
+
+#[cfg(test)]
 mod tests {
     use super::runtime::{self, PromptKey};
     use super::{bind, kernels, lower, plan, program};

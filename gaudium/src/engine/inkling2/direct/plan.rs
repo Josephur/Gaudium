@@ -645,7 +645,7 @@ pub(crate) fn build_lanes_steered(
 
 /// The plan of the load `p` describes: its context, prompt tile and lanes, what they keep, the application
 /// it steers and what its step taps read. The rest of `p` is empty.
-fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
+pub(crate) fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
     let Plan { max_ctx, tile, attend, lanes, keep, steer_app, .. } = p;
     let d = &IkDims { attend, ..d.clone() };
     if max_ctx == 0 || max_ctx % IK_CHUNK != 0 || tile == 0 {

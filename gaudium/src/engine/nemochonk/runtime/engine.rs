@@ -925,6 +925,25 @@ pub struct NemoChonkEngine {
 
 pub use super::scheduler::host::PersistenceStats;
 
+pub(crate) fn build_spec_info(
+    drafter_kind: DrafterKind,
+    builtin_mtp_depth: usize,
+) -> Option<SpecInfo> {
+    let k = drafter_kind.max_draft_k().max(builtin_mtp_depth);
+    let method = if builtin_mtp_depth > 0 {
+        "mtp"
+    } else {
+        drafter_kind.label()
+    };
+    (k > 0).then(|| SpecInfo {
+        method,
+        draft_k: vec![k as u64],
+        samples: super::drafter::DIRECT_DRAFTING.samples,
+        tree: None,
+        drafter_matrix: None,
+    })
+}
+
 impl NemoChonkEngine {
     /// Live counters for this pipeline, including writes completed since the last reply.
     pub fn persistence_stats(&self) -> Option<PersistenceStats> {
@@ -949,22 +968,8 @@ impl NemoChonkEngine {
         }
         let prefix = PrefixTracker::new(scheduler_cfg.max_lanes, scheduler_cfg.tile_rows);
         let pace = LanePace::new(scheduler_cfg.max_lanes);
-        let k = drafter
-            .kind()
-            .max_draft_k()
-            .max(scheduler_cfg.builtin_mtp_depth);
-        let method = if scheduler_cfg.builtin_mtp_depth > 0 {
-            "mtp"
-        } else {
-            drafter.kind().label()
-        };
-        let spec_info = (k > 0).then(|| SpecInfo {
-            method,
-            draft_k: vec![k as u64],
-            samples: true,
-            tree: None,
-            drafter_matrix: None,
-        });
+        let spec_info = build_spec_info(drafter.kind(), scheduler_cfg.builtin_mtp_depth);
+        let speculative_enabled = spec_info.is_some();
         Self {
             spec,
             cluster,
@@ -975,7 +980,7 @@ impl NemoChonkEngine {
             pace,
             ledger,
             spec_info,
-            speculative_enabled: k > 0,
+            speculative_enabled,
             vision_spec: None,
             vision_limits: None,
             pending_images: Vec::new(),

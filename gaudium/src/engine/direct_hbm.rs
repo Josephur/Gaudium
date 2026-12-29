@@ -521,6 +521,32 @@ pub(crate) fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
 
+/// Why a start does not take a model: it needs more of the card than a load may use, or anything else.
+#[derive(Debug, Clone)]
+pub(crate) enum Refusal {
+    Room(String),
+    Other(String),
+}
+
+impl Refusal {
+    pub(crate) fn text(self) -> String {
+        match self {
+            Self::Room(why) | Self::Other(why) => why,
+        }
+    }
+}
+
+/// Refuses `what`, whose finished plan has `bytes`, where a load may plan only `usable` bytes. The kept
+/// prompt positions gave way when the plan was made (`direct_prefix::fit_kept`).
+// TODO(rusty-bends-overhaul): a plan passes here exactly when [`check_free`] lets the load plan it.
+pub(crate) fn check_plan(what: &str, bytes: u64, usable: Option<u64>) -> Result<(), String> {
+    let Some(usable) = usable.filter(|&n| n < bytes) else { return Ok(()) };
+    Err(format!(
+        "{what} needs {:.2} GiB of card memory with these settings, {:.0} MiB more than the {:.2} GiB a load may use. No kept prompt positions are counted in that, so a smaller --prefix-cache does not help. Choose a smaller context, or leave out its images or its drafter.",
+        gib(bytes), ((bytes - usable) as f64 / (1u64 << 20) as f64).ceil(), gib(usable)
+    ))
+}
+
 /// Ends the reason of a plan that is refused because it is larger than the card's memory.
 const NO_ROOM: &str = "(the load does not fit the card's memory)";
 

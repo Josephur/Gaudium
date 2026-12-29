@@ -919,9 +919,9 @@ keep raw answers outside the repository. `compare` checks for matching IDs and p
 text. Its review list includes every case without a finished positive judgment.
 Read those answers and the positive ones before counting any corrected refusals.
 
-`thinking.py` fits a single candidate of the study from a recorded capture: a directory with `taps.bin` (the
-step rows of layers 24, 28, 30, 33 and 36) and `rows-<n>.bf16` (the prompt rows) of the five derivation prompts.
-No present server records such a directory: Direct serves step taps on NemoChonk only.
+`thinking.py` fits a single candidate from a capture of the five derivation prompts. The decode fit reads
+one layer from `taps.bin` or a numbered capture file. Qwen3 and Gemma 4 Direct can record those BF16 rows
+on one lane. The original Gemma 4 `--prompt-back` fit also uses the archived `rows-<n>.bf16` prompt rows.
 
 ```sh
 T=tools/steer/thinking.py

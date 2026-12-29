@@ -109,6 +109,17 @@ pub(crate) fn serving_bytes(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
     Ok(lanes::report(cfg, profile)?.2)
 }
 
+pub(crate) fn drafter_spec_info(spec: &mut crate::engine::shared::spec::SpecConfig) -> SpecInfo {
+    spec.draft_k = lanes::DRAFTS.to_vec();
+    SpecInfo {
+        method: "dflash2",
+        draft_k: spec.draft_k.clone(),
+        samples: crate::engine::qwen4::DIRECT_DRAFTING.samples,
+        tree: None,
+        drafter_matrix: Some(crate::graph::DataType::Bf16),
+    }
+}
+
 pub(crate) fn start_with_grant(
     cfg: &EngineConfig,
     h6: &Path,
@@ -118,10 +129,7 @@ pub(crate) fn start_with_grant(
     crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     let taps = admitted(cfg, profile.is_some())?;
     let mut cfg = cfg.clone();
-    let drafter = cfg.spec.as_mut().map(|spec| {
-        spec.draft_k = lanes::DRAFTS.to_vec();
-        SpecInfo { method: "dflash2", draft_k: spec.draft_k.clone(), samples: true, tree: None, drafter_matrix: Some(crate::graph::DataType::Bf16) }
-    });
+    let drafter = cfg.spec.as_mut().map(drafter_spec_info);
     let taps = taps.as_ref().map(|plan| Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
     // (the worker has the shelves it is told, and the resolved HBM cap when placed by PCI)
     let mut cfg = lanes::told(&cfg, profile.is_some())?;

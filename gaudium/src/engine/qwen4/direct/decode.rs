@@ -515,10 +515,18 @@ pub fn load_with_profile(
     load_with_transport(cfg, h6, resume, options, readout, nic, Client::Local)
 }
 
+/// The load that measures activation scales. `nic`: the staged profile this process was started on. The
+/// load opens through it and has no readers, so it is the block verifier like one without a profile.
+pub(crate) fn load_calibrator(cfg: &EngineConfig, h6: &Path, options: super::Options, nic: Option<PathBuf>) -> Reply<Box<dyn GenEngine>> {
+    load_with_transport(cfg, h6, None, options, None, None, Client::Measuring(nic))
+}
+
 /// A JSONL command is local, but it selects firmware like a load of several
 /// lanes. Its staged profile does not request the diagnostic one-row engine.
 pub(in crate::engine) enum Client {
     Local,
+    /// A calibration, on the staged profile of its process where it has one ([`load_calibrator`]).
+    Measuring(Option<PathBuf>),
     Worker(Arc<crate::engine::shared::worker_remote::Remote>),
     Batch(super::multi::batch::WidePrompt),
 }
@@ -672,10 +680,11 @@ pub(in crate::engine) fn load_with_transport(
     client: Client,
 ) -> Reply<Box<dyn GenEngine>> {
     crate::engine::direct_hbm::check_in_process_placement(cfg)?;
-    let (remote, batch) = match client {
-        Client::Local => (None, None),
-        Client::Worker(remote) => (Some(remote), None),
-        Client::Batch(width) => (None, Some(width)),
+    let (remote, batch, own) = match client {
+        Client::Local => (None, None, None),
+        Client::Measuring(own) => (None, None, own),
+        Client::Worker(remote) => (Some(remote), None, None),
+        Client::Batch(width) => (None, Some(width), None),
     };
     let synchronous = remote.is_some();
     let ask = Ask { resume, options, readout, profile: nic.is_some(), remote: remote.is_some() };
@@ -703,7 +712,7 @@ pub(in crate::engine) fn load_with_transport(
             None
         }
         Some(Firmware::Reports) => None,
-        None => nic.map(Path::to_owned),
+        None => nic.map(Path::to_owned).or(own),
     };
     // TODO(rusty-bends-overhaul): no load opens a card whose size could not be read, also without a drafter.
     let limit = crate::engine::direct_hbm::limit_for(cfg)?;
