@@ -13,6 +13,11 @@
 
 use std::ops::Range;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static PREDECESSOR_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The device bytes one operation reads and writes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Access {
@@ -83,6 +88,9 @@ fn chain_nodes(nodes: &[usize]) -> impl Iterator<Item = (usize, usize)> + '_ {
 // (shares a byte one of them writes) or (i, j) is a control edge, or i reaches some k that reaches
 // j; no listed predecessor is implied by another.
 pub(crate) fn predecessors(ops: &[Access], control: &[(usize, usize)]) -> Result<Vec<Vec<usize>>, String> {
+    #[cfg(test)]
+    PREDECESSOR_SCANS.with(|scans| scans.set(scans.get() + 1));
+
     let n = ops.len();
     let mut extra = vec![Vec::new(); n];
     for &(a, b) in control {
@@ -160,7 +168,16 @@ pub(crate) fn bounded_predecessors(
     ops: &[Access],
     control: &[(usize, usize)],
 ) -> Result<Vec<Vec<usize>>, String> {
-    let mut preds = predecessors(ops, control)?;
+    let preds = predecessors(ops, control)?;
+    repair_predecessors(ops, control, preds)
+}
+
+/// Fit the wait limit starting from the checked `predecessors(ops, control)` lists.
+pub(crate) fn repair_predecessors(
+    ops: &[Access],
+    control: &[(usize, usize)],
+    mut preds: Vec<Vec<usize>>,
+) -> Result<Vec<Vec<usize>>, String> {
     if preds.iter().all(|p| p.len() <= MAX_WAITS) {
         return Ok(preds);
     }

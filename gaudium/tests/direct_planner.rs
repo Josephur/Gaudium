@@ -832,6 +832,17 @@ fn the_lists_are_the_planners_own_past_the_predecessors_a_packet_can_name() {
 }
 
 #[test]
+fn an_in_budget_bound_request_scans_the_graph_once() {
+    let request = fan_in_bound(direct_order::MAX_WAITS as u64);
+    direct_order::PREDECESSOR_SCANS.with(|scans| scans.set(0));
+
+    let answer = protocol::answer(&request);
+
+    assert!(answer.starts_with("bound ["), "{answer}");
+    assert_eq!(direct_order::PREDECESSOR_SCANS.with(|scans| scans.get()), 1);
+}
+
+#[test]
 fn bound_requests_repair_wait_limits_controls_and_interlocking_joins() {
     let parse_lists = |answer: &str| -> Vec<Vec<usize>> {
         answer

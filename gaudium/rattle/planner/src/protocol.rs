@@ -26,7 +26,7 @@
 //! `MAX_WAITS` reduction (`bounded_predecessors`) until every operation's list fits one packet.
 //!
 //! Nothing here plans. It reads the words, calls the engine's planner and writes what that said.
-use super::direct_order::{bounded_predecessors, chains, predecessors, Access, MAX_WAITS};
+use super::direct_order::{bounded_predecessors, chains, predecessors, repair_predecessors, Access, MAX_WAITS};
 use super::direct_prompt::{Plan, Submission, Tail, Tile};
 use super::priority::{issue, mapping, Weights, Work, CRITICAL};
 use std::ops::Range;
@@ -493,7 +493,7 @@ fn bound(w: &mut Words) -> Option<String> {
         }
     }
     match listed(w, &ops, &control)? {
-        Ok(_) => match bounded_predecessors(&ops, &control) {
+        Ok(after) => match repair_predecessors(&ops, &control, after) {
             Ok(after) => {
                 if !bounded_waits(&mut out, &after) {
                     return Some(String::from(REFUSED));
