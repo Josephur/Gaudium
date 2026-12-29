@@ -269,6 +269,64 @@ enum Need {
 }
 /// Rows of one drafter context program of a wider prompt tile.
 const SLICE: u64 = 64;
+/// Validates a Qwen4 Direct DFlash2 drafter checkpoint against `spec` and `lmax` (geometry and
+/// every required Safetensors header without reading payloads) before opening any card or starting
+/// first-load FP8 calibration.
+// TODO(rusty-bends-overhaul): every admitted Qwen4 Direct DFlash2 load opens a valid drafter
+// checkpoint matching the target's exact geometry and required BF16 tensor headers before
+// calibration or device acquisition.
+pub(in crate::engine::qwen4::direct) fn admit_drafter(
+    dir: &Path,
+    spec: &ModelSpec,
+    lmax: u64,
+) -> Result<Checkpoint> {
+    let ckpt = Checkpoint::open(dir, spec, Options { lmax, ..Options::direct() })?;
+    let reference = drafter::config(spec, dir, lmax)?;
+    let dc = ckpt.config();
+    if dc.taps != reference.taps
+        || dc.ring != reference.ring
+        || dc.nvd != reference.nvd
+        || ckpt.lmax() != lmax
+        || dc.block != 8
+        || dc.lookup.rows != 0
+        || dc.ring != 2432
+        || dc.nvd != 98304
+    {
+        return Err("unexpected draft geometry".into());
+    }
+    let sample = ckpt.plan(spec, 8)?;
+    ckpt.check_weights(&sample)?;
+    Ok(ckpt)
+}
+
+/// Writes a sparse `model.safetensors` into `dir` containing valid BF16 headers for every tensor
+/// required by Qwen4 Direct's DFlash2 weight slab (derived from the production `DraftPlan` and
+/// `DFlash2Cfg` schema), optionally omitting `skip` or corrupting `zero_bytes` to
+/// `data_offsets: [0, 0]`.
+#[cfg(test)]
+pub(crate) fn draft_headers_with(dir: &Path, skip: Option<&str>, zero_bytes: Option<&str>) {
+    let spec = crate::engine::qwen4::tests::spec_35b();
+    let dc = drafter::config(&spec, dir, 4096).unwrap();
+    let plan = super::super::super::draft::DraftPlan::build(
+        &spec,
+        &dc,
+        super::super::super::draft::Geometry { rows: 8, lmax: 4096 },
+    )
+    .unwrap();
+    let names: Vec<&str> = plan.weights().map(|(n, ..)| n).collect();
+    let tensors = dc.required_tensors(names).unwrap();
+    crate::engine::shared::drafts::dflash2::write_sparse_bf16_headers(
+        dir, &tensors, skip, zero_bytes,
+    );
+}
+
+/// Writes a sparse `model.safetensors` into `dir` containing valid BF16 headers for every tensor
+/// required by Qwen4 Direct's DFlash2 weight slab, optionally omitting `skip`.
+#[cfg(test)]
+pub(crate) fn draft_headers(dir: &Path, skip: Option<&str>) {
+    draft_headers_with(dir, skip, None);
+}
+
 impl Plans {
     pub(super) fn create(
         dir: &Path,
@@ -277,20 +335,7 @@ impl Plans {
         targets: &[RowsPlan],
     ) -> Result<Self> {
         let lmax = targets.first().ok_or("missing target plan")?.max_ctx;
-        let ckpt = Checkpoint::open(dir, spec, Options { lmax, ..Options::direct() })?;
-        let reference = drafter::config(spec, dir, lmax)?;
-        let dc = ckpt.config();
-        if dc.taps != reference.taps
-            || dc.ring != reference.ring
-            || dc.nvd != reference.nvd
-            || ckpt.lmax() != lmax
-            || dc.block != 8
-            || dc.lookup.rows != 0
-            || dc.ring != 2432
-            || dc.nvd != 98304
-        {
-            return Err("unexpected draft geometry".into());
-        }
+        let ckpt = admit_drafter(dir, spec, lmax)?;
         let mut networks = Vec::new();
         let mut images = Images::default();
         for target in targets.iter().filter(|v| v.rows > 1 && !v.prompt_only) {
@@ -1042,5 +1087,38 @@ mod tests {
                 assert_eq!(a.address() - of[0].address(), i as u64 * 5 * drafter::KEPT * 4096);
             }
         }
+    }
+
+    #[test]
+    fn shared_slab_weight_names_match_draft_plan_weights() {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let dir = std::env::temp_dir().join(format!("gaudium-q4-schema-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"architectures": ["DFlash2DraftModel"], "is_causal": true, "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 5, "intermediate_size": 6144, "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 128, "rms_norm_eps": 1e-06, "rope_theta": 10000000, "sliding_window": 2048, "use_sliding_window": true, "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248077, "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": [19, 23, 27, 31, 35]}}"#,
+        )
+        .unwrap();
+        let dc = drafter::config(&spec, &dir, 4096).unwrap();
+        let plan = crate::engine::qwen4::direct::draft::DraftPlan::build(
+            &spec,
+            &dc,
+            crate::engine::qwen4::direct::draft::Geometry { rows: 8, lmax: 4096 },
+        )
+        .unwrap();
+        let plan_set: std::collections::BTreeSet<_> = dc
+            .required_tensors(plan.weights().map(|(n, ..)| n))
+            .unwrap()
+            .into_iter()
+            .collect();
+        let slab_names = dc.slab_weight_names();
+        let shared_set: std::collections::BTreeSet<_> = dc
+            .required_tensors(slab_names.iter().map(String::as_str))
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(plan_set, shared_set);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

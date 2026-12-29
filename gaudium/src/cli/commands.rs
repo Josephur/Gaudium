@@ -182,20 +182,7 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
         args,
         turn,
         (&mut std::io::stdout(), &mut std::io::stderr()),
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        |cfg, selected| {
-            let h6 = selected.h6.as_path();
-            Ok(match selected.target.engine {
-                DirectEngine::MuseGlimmer => Box::new(gaudium::engine::muse_glimmer::direct::load(cfg, h6, None)?),
-                DirectEngine::Gemma4 => gaudium::engine::gemma4::direct::calibrate(cfg, h6)?,
-                DirectEngine::Qwen4 => {
-                    use gaudium::engine::qwen4::direct::{load_with_options, Options};
-                    Box::new(load_with_options(cfg, h6, None, Options::TOKEN)?)
-                }
-                DirectEngine::Qwen3 => Box::new(gaudium::engine::qwen3::direct::load(cfg, h6, None, false)?),
-                _ => return Err("Direct FP8 calibration supports Qwen3, Qwen4, Gemma 4 and Muse Glimmer".into()),
-            })
-        },
+        |load, cfg| load.open_calibrator(cfg),
     )
 }
 
@@ -203,8 +190,7 @@ pub(super) fn run_fp8_calibrate_with(
     args: &[String],
     turn: &mut super::turn::Turn,
     (stdout, stderr): (&mut impl Write, &mut impl Write),
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    load_direct: impl FnOnce(&Qwen3Config, &super::direct::Selection) -> Result<Box<dyn MeasuresScales>, String>,
+    load_direct: impl FnOnce(&gaudium::engine::DirectLoad, &Qwen3Config) -> Result<Box<dyn MeasuresScales>, String>,
 ) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var_os("GAUDIUM_MODEL").map(PathBuf::from);
     let mut kernels_dir: Option<PathBuf> = env::var_os("GAUDIUM_KERNELS").map(PathBuf::from);
@@ -309,6 +295,8 @@ pub(super) fn run_fp8_calibrate_with(
     let (prompts, framing) = calibration_prompts(&model_dir, &id_files, &text_files, own)?;
 
     let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
+    // `--fp8-calibrate` runs the target in BF16 with no drafter; do not inherit ambient drafter env vars.
+    cfg.step.clear_drafter_env();
     cfg.max_ctx = calibration_ctx(max_ctx, &prompts);
     cfg.cache_dir = cache_dir;
     cfg.no_cache = no_cache;
@@ -317,10 +305,8 @@ pub(super) fn run_fp8_calibrate_with(
     cfg.fp8_calibrate = true;
 
     gaudium::signals::install();
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let engine = load_direct(&cfg, &selected)?;
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let engine: Box<dyn MeasuresScales> = return Err("Direct requires Linux x86-64".into());
+    let load = gaudium::engine::DirectLoad::with_h6(&selected.h6).with_expected_target(selected.target);
+    let engine = load_direct(&load, &cfg)?;
     let (measured, table, rows, fit) = super::generate::run_and_close(engine, |engine| engine.teardown_status(), |engine| {
         let mut rows = 0usize;
         for (name, ids) in &prompts {
@@ -797,8 +783,7 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
         args,
         turn,
         &mut stdout,
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        |cfg, h6| gaudium::engine::qwen3::direct::load(cfg, h6, None, false),
+        |load, cfg| load.open(cfg),
     )
 }
 
@@ -806,8 +791,7 @@ pub(super) fn run_embed_with(
     args: &[String],
     turn: &mut super::turn::Turn,
     out: &mut impl Write,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    load_direct: impl FnOnce(&Qwen3Config, &Path) -> Result<Box<dyn GenEngine>, String>,
+    load_direct: impl FnOnce(&gaudium::engine::DirectLoad, &Qwen3Config) -> Result<Box<dyn GenEngine>, String>,
 ) -> Result<(), String> {
     let mut model_dir: Option<PathBuf> = env::var("GAUDIUM_MODEL")
         .ok()
@@ -967,13 +951,8 @@ pub(super) fn run_embed_with(
         Box::new(gaudium::engine::mock::MockEngine::load(&cfg, 60.0)?)
     } else {
         let selected = selected.ok_or("missing Direct embedding target")?;
-        let engine = selected.target.load_kind(true, false)?;
-        gaudium::engine::option_support::check_direct_load(&cfg, engine)?;
-        gaudium::engine::check_standalone_placement(&cfg, engine)?;
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        { load_direct(&cfg, &selected.h6)? }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        { return Err("Direct requires Linux x86-64".into()); }
+        let load = gaudium::engine::DirectLoad::with_h6(&selected.h6).with_expected_target(selected.target);
+        load_direct(&load, &cfg)?
     };
     let report = super::generate::run_loaded_generation(engine, |engine| {
         engine.embed_batch(
