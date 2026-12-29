@@ -95,6 +95,7 @@ pub(crate) fn run(c: &Config) -> Result<(), String> {
         false,
         Tapping {
             plan: None,
+            capture: None,
             profile: None,
             lease: Some(&lease),
         },

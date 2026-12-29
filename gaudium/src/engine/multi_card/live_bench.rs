@@ -23,7 +23,7 @@ use g2cf_exec::runtime::dag::{DagSession, ResidentBuffer};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use gaudium_base::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -566,16 +566,12 @@ pub fn run_transport_bench_with_flags(
     }
 
     let exe = crate::child_program::path()?;
-    let sock_dir = std::env::temp_dir().join(format!("mc-bench-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&sock_dir);
-    std::fs::create_dir_all(&sock_dir).map_err(|e| format!("mkdir {}: {e}", sock_dir.display()))?;
+    let sockets = crate::engine::multi_card::worker_sockets::WorkerSockets::new()?;
 
     let mut listeners = Vec::with_capacity(n);
     let mut children = Vec::with_capacity(n);
     for (rank, info) in resolved.iter().enumerate() {
-        let spath = sock_dir.join(format!("w{rank}.sock"));
-        let listener =
-            UnixListener::bind(&spath).map_err(|e| format!("bind {}: {e}", spath.display()))?;
+        let (listener, spath) = sockets.bind(rank)?;
         let child = spawn_card_process(&exe, worker_flag, &spath, info, rank, n)?;
         let child = crate::engine::direct_left::started(child, std::os::fd::AsFd::as_fd(&listener));
         listeners.push(listener);
@@ -586,8 +582,8 @@ pub fn run_transport_bench_with_flags(
     let mut socks = Vec::with_capacity(n);
     let mut setup_err: Option<String> = None;
     for (rank, listener) in listeners.into_iter().enumerate() {
-        match listener.accept() {
-            Ok((mut sock, _)) => {
+        match sockets.accept(&listener, rank) {
+            Ok(mut sock) => {
                 crate::engine::direct_left::connected(&mut children[rank], std::os::fd::AsFd::as_fd(&sock));
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(60)));
                 let _ = sock.set_write_timeout(Some(Duration::from_secs(60)));
@@ -621,6 +617,8 @@ pub fn run_transport_bench_with_flags(
             }
         }
     }
+
+    drop(sockets);
 
     // Wait for all workers to open their cards and report Ready.
     if setup_err.is_none() {
@@ -773,7 +771,6 @@ pub fn run_transport_bench_with_flags(
             close_errs.push(format!("stage {rank} [{}]: {e}", resolved[rank].pci));
         }
     }
-    let _ = std::fs::remove_dir_all(&sock_dir);
 
     match (run_res, close_errs.is_empty()) {
         (Ok(()), true) => {

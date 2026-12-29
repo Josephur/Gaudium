@@ -923,7 +923,7 @@ pub(super) fn draft_block(
 /// The resident model as the device side of block-verified decoding. With
 /// `host` the DFlash2 drafter proposes; without it the proposals come from
 /// the request's DFusion seed and the drafter calls are never made.
-pub(super) struct BlockTarget<'a> {
+pub(super) struct BlockTarget<'a, const CAPTURE: bool> {
     pub(super) resident: &'a mut ResidentModel,
     pub(super) host: Option<&'a DraftHost>,
     pub(super) pick: &'a super::sample::Choice,
@@ -932,9 +932,11 @@ pub(super) struct BlockTarget<'a> {
     /// Called before each target verify/step launch, which writes from this row on (applies live steering
     /// dose updates).
     pub(super) before_step: &'a mut dyn FnMut(&mut ResidentModel, u32) -> Result<()>,
+    pub(super) capture: Option<&'a mut crate::engine::insight::direct::decode_capture::Capture>,
 }
 
-impl super::fusion::Target for BlockTarget<'_> {
+impl<const CAPTURE: bool> super::fusion::Target for BlockTarget<'_, CAPTURE> {
+    const CAPTURE: bool = CAPTURE;
     fn draft(&mut self, anchor: u32, pos: u32, sure: &[u32], side: bool) -> Result<Rows> {
         let host = self.host.ok_or("no device drafter is loaded")?;
         draft_block(self.resident, host, (anchor, pos), sure, side && self.pick.hints(), self.pick.guesses())
@@ -992,6 +994,14 @@ impl super::fusion::Target for BlockTarget<'_> {
     fn committed(&mut self, pos: u32, width: u32, rows: usize) -> Result<()> {
         self.resident.tap_step(pos, width, rows)?;
         (self.tapped)(rows);
+        Ok(())
+    }
+
+    fn capture(&mut self, pos: u32, width: u32, input: &[i32], output: &[i32]) -> Result<()> {
+        if let Some(capture) = self.capture.as_deref_mut() {
+            let step = crate::engine::insight::direct::Step { lane: 0, pos: pos as usize, width, committed: input.len(), odd: false };
+            capture.step(&mut self.resident.session, step, input, output, &[])?;
+        }
         Ok(())
     }
 }

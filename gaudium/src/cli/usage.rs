@@ -502,20 +502,22 @@ pub(super) fn print_operator_reference() {
          \x20                       another model) writes taps-2.bin, taps-3.bin, ... and leaves\n\
          \x20                       the earlier files as they are. One lane (--parallel 1). Slows\n\
          \x20                       decode. Give both capture options before --generate or --serve.\n\
-         \x20                       Direct Qwen3 and Gemma 4 capture post-layer output rows\n\
-         \x20                       (L<l>_out) on one BF16 lane. Gemma 4 Direct also records\n\
-         \x20                       unmasked selected-token log-probabilities (greedy T=1 softmax\n\
-         \x20                       or sampled 1/T support softmax before any request bias,\n\
-         \x20                       penalties, or grammar; NaN when a request mask is active,\n\
-         \x20                       whereas API logprobs report the post-mask distribution) by\n\
-         \x20                       reading committed logits rows to host, which slows decode.\n\
-         \x20                       A file error disables capture for that load and is logged.\n\
+         \x20                       Direct Qwen3, Gemma 4 and Muse Glimmer capture L<l>_out.\n\
+         \x20                       Direct Qwen4 captures L<l>_R_out and Inkling 2 captures A<a>_out.\n\
+         \x20                       These captures require one lane with BF16 weights and K/V.\n\
+         \x20                       Gemma 4 Direct also records unmasked selected-token\n\
+         \x20                       log-probabilities (greedy T=1 softmax or sampled 1/T support\n\
+         \x20                       softmax before any request bias, penalties, or grammar; NaN\n\
+         \x20                       when a request mask is active, whereas API logprobs report\n\
+         \x20                       the post-mask distribution) by reading committed logits rows\n\
+         \x20                       to host, which slows decode. A file error disables capture\n\
+         \x20                       for that load and is logged.\n\
          \x20 --tap-capture-tensors <a,b,..>\n\
          \x20                       The step tensors to capture, each by the model's own name:\n\
          \x20                       L<l>_out (the output rows of layer l; on Qwen4-MoE L<l>_R_out,\n\
          \x20                       the layer's residual) and L<l>_qb (the query block of attention\n\
          \x20                       layer l); on Inkling 2, A<a>_out and A<a>_qb (application a of\n\
-         \x20                       the looped trunk). Direct serves them on NemoChonk only.\n\
+         \x20                       the looped trunk). Direct query block capture is available on NemoChonk.\n\
          \x20                       Two names are rows of a prompt, which every Direct family has\n\
          \x20                       without a tap, on any number of lanes (only before --serve):\n\
          \x20                       steer_prompt (needs --steer) writes <dir>/steer-<n>.json for\n\

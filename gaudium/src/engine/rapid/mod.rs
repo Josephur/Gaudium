@@ -738,7 +738,7 @@ fn command(args: &[String]) -> Result<(), String> {
         HANDED.set(Some((root, s.reserve.unwrap_or(u64::MAX))));
         live_worker::spawn_with_readers(&launch, &spec, None, None, None)
     });
-    let (cluster, _, sockdir) = opened.map_err(|e| run.refuse(e))?;
+    let (cluster, _) = opened.map_err(|e| run.refuse(e))?;
     let mut b = replay::Cluster::new(cluster, spec.vocab_size as usize);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run.settings = b.verify(&actual, &expected, clock)?;
@@ -759,7 +759,6 @@ fn command(args: &[String]) -> Result<(), String> {
         b.cards.abort_rings();
     }
     let close = b.cards.close_all();
-    let _ = std::fs::remove_dir_all(sockdir);
     match (result, close) {
         (Ok(_), Ok(())) => {
             println!("RAPID\tclosed");
