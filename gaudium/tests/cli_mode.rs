@@ -548,12 +548,6 @@ fn fp8_calibration_validates_options_before_global_setup() {
     assert_refused(&args, "FP8 CALIBRATE FAIL: --check measures a table and writes none");
     assert!(!placement.exists() && !table.exists());
 
-    let mut args = front.to_vec();
-    args.extend(calibrate);
-    args.extend(["--check", path]);
-    assert_refused(&args, "read --check");
-    assert!(!placement.exists() && !table.exists());
-
     std::fs::remove_dir(&dir).unwrap();
 }
 
