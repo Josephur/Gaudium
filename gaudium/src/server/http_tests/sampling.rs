@@ -1239,7 +1239,7 @@ pub(super) mod cases {
                     wait_until("the reply runs", || h.state.cancels.lock().unwrap().values().any(|e| e.runs.load(Ordering::SeqCst)));
                     if stop {
                         stops_replies(&h, 16, || {
-                            wait_until(&what, || h.state.cancels.lock().unwrap().values().any(|e| e.ended_by_stop()));
+                            wait_until(&what, || h.state.cancels.lock().unwrap().values().any(|e| stop_finished(e)));
                             h.release();
                             run.join().unwrap()
                         })

@@ -816,8 +816,12 @@ mod cases {
             crate::tokenizer::test_tokenizer_json(HARNESS_TOKENS),
         )
         .unwrap();
-        // 20 tokens a second: a whole reply takes longer than this test waits for its end
-        let h = harness_with(None, Some((dir.clone(), 20.0)));
+        // so slow that a whole reply (a token per byte) takes longer than this test waits for its end:
+        // only the client that left can have ended it
+        const TOK_S: f64 = 2.0;
+        let whole = crate::engine::mock::MockEngine::reply_text("", 1, 0).len();
+        assert!(whole as f64 / TOK_S > 1.5 * WAIT.as_secs_f64(), "{whole}");
+        let h = harness_with(None, Some((dir.clone(), TOK_S)));
         h.state.stream_heartbeat_ms.store(100, Ordering::Relaxed);
         let running = || !h.state.cancels.lock().unwrap().is_empty();
         let turn = r#""messages":[{"role":"user","content":"hi"}]"#;
@@ -839,7 +843,7 @@ mod cases {
                 drop(c);
                 wait_until(&format!("{path} stream={stream} ends"), || !running());
             }
-            let body = format!(r#"{{{ask},"{limit}":20}}"#);
+            let body = format!(r#"{{{ask},"{limit}":3}}"#);
             let mut c = send_raw(&h.state, path, &body);
             c.shutdown(std::net::Shutdown::Write).unwrap();
             let mut raw = String::new();
@@ -849,7 +853,7 @@ mod cases {
         }
         // an HTTP/1.0 client gets no interim response
         let mut c = TcpStream::connect(serve(&h.state, 1)).unwrap();
-        let body = format!(r#"{{{turn},"max_tokens":20}}"#);
+        let body = format!(r#"{{{turn},"max_tokens":3}}"#);
         let n = body.len();
         write!(c, "POST /v1/chat/completions HTTP/1.0\r\nHost: test\r\nContent-Length: {n}\r\n\r\n{body}").unwrap();
         c.shutdown(std::net::Shutdown::Write).unwrap();

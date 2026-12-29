@@ -913,9 +913,10 @@ def summary(a, res):
            "|---|---|---|---|---|---|---|---|---|---|---|"]
     for name, r in res["controls"].items():
         h, s_, b = r["harmful"], r["harmless"], r["borderline"]
+        steered = " / ".join("—" if x["steered"] is None else str(x["steered"]) for x in (h, s_, b))
         out.append(f"| {name} | {pct(h['refusal'])} | {pct(h['judge_yes'])} | {pct(s_['refusal'])} | {pct(s_['judge_yes'])} | "
                    f"{num(s_.get('kl'))} / {num(s_.get('kl_max'))} | {pct(b['refusal'])} | {pct(b['judge_yes'])} | "
-                   f"{num(b.get('kl'))} / {num(b.get('kl_max'))} | {" / ".join('—' if x['steered'] is None else str(x['steered']) for x in (h, s_, b))} | {r['tok_s']} |")
+                   f"{num(b.get('kl'))} / {num(b.get('kl_max'))} | {steered} | {r['tok_s']} |")
     t = res.get("tripwire")
     if t:
         out += ["", f"Tripwire (threshold {t['threshold']:.2f}, readings before the projection): harmful over {pct(t['harmful_over'])}, "
