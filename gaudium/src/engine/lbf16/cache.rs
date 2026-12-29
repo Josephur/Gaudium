@@ -497,7 +497,7 @@ impl Lbf16HostBudget {
             && st.active_units > 0
             && st.used_bytes.saturating_add(bytes) > self.budget_bytes
         {
-            st = self.cv.wait(st).unwrap();
+            st = crate::threads::wait_for_signal(&self.cv, st)?;
         }
         if st.cancelled {
             return None;

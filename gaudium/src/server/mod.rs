@@ -65,6 +65,9 @@ use crate::vision::VisionSpec;
 mod a2ui;
 mod callback_clock;
 mod card_queue;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use direct::check_q4_choice;
+pub use direct::check_routed_options;
 pub use card_queue::{CardLane, CardQueueConfig, Control as CardControl};
 mod anthropic;
 pub mod batches;

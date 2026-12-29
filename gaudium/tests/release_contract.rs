@@ -78,7 +78,7 @@ fn a_dropped_release_is_found() {
 fn no_direct_owner_drops_a_release_or_a_close() {
     let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine");
     let mut files = Vec::new();
-    for owner in OWNERS {
+    for owner in OWNERS.into_iter().chain(["nemochonk/cards"]) {
         let before = files.len();
         sources(&engine.join(owner), &mut files);
         assert!(files.len() > before, "{owner} has no source");

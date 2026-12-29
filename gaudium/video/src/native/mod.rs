@@ -107,19 +107,20 @@ impl NativeVdec {
         self.mem.thunk.is_lost()
     }
 
-    fn core(&self) -> Loan<'_> {
+    fn core(&self) -> Result<Loan<'_>, String> {
         let mut idle = self.idle.lock().unwrap();
         loop {
             if let Some(core) = idle.pop() {
-                return Loan { from: self, core: Some(core) };
+                return Ok(Loan { from: self, core: Some(core) });
             }
-            idle = self.returned.wait(idle).unwrap();
+            idle = gaudium_both::threads::wait_for_signal(&self.returned, idle)
+                .ok_or("decoder core wait stopped after a panic")?;
         }
     }
 
     /// What the first free core says it was built with (words 50 to 57 of its registers).
     pub fn features(&self) -> Result<[u32; 8], String> {
-        self.core().core.as_mut().unwrap().features()
+        self.core()?.core.as_mut().unwrap().features()
     }
 
     /// Runs empty command buffers on every core, one core after the other.
@@ -248,7 +249,7 @@ impl Host {
     fn run_into(&mut self, r: &mut Regs, raster: &Raster, pack: Option<&Packer>) -> Result<(), String> {
         let scaler = self.tables(0)?.span(TABLE_ROOM, SCALER_ROOM)?;
         regs::output(r, &raster.output(scaler)?);
-        let mut loan = self.dev.core();
+        let mut loan = self.dev.core()?;
         let status = loan.core.as_mut().unwrap().decode(r, pack)?;
         if !status.ok() {
             return Err(status.describe());

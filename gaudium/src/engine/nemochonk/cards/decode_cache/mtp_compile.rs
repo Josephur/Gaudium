@@ -19,6 +19,7 @@ use super::mtp_step::{emit_one_mtp_step_into, MtpStepOutput};
 use super::stage_compile::ProbeLauncher;
 use super::stage_plan::{JoinedNodeGroup, PinnedLauncher};
 use crate::engine::direct_abi::Pinned;
+use crate::engine::direct_prefix::release;
 use crate::engine::direct_experts::routes::Routes;
 use crate::engine::nemochonk::cards::decode_stage_join::StageOrder;
 use crate::engine::nemochonk::cards::direct_stage::{BankLauncher, KernelBank};
@@ -543,124 +544,109 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_mtp_program(
     let bank_ref: &KernelBank = bank;
     let mut products = BoundProducts::default();
     let mut dags = Vec::with_capacity(compile_units.len());
-    for cu in &compile_units {
-        match cu {
-            MtpCompileUnit::Plain { unit_idx, reuse } => {
-                let ui = *unit_idx;
-                let mut bound = false;
-                let dag = session
-                    .prepare_tiled_windows_reusing(reuse, |b| {
-                        let launcher = BankLauncher { binder: b, bank: bank_ref };
-                        let nodes = products.take(compile_units.len(), ui, reuse, || plan_cached_mtp_program_with_v2(
-                            &launcher,
-                            spec,
-                            arena,
-                            arena_base,
-                            sram_arena,
-                            mtp_scales_normal,
-                            &mtp_v2_weights,
-                            bound_lane,
-                            mtp_geom,
-                            mtp_moe_cfgs,
-                            key,
-                            use_wide_moe,
-                            is_identity_map,
-                            |_| Ok(()),
-                        ).map(|p| p.units))?;
-                        let nodes = b.with_tiled_reuse(nodes, reuse)?;
-                        let nodes = order.for_mtp().issue(nodes)?;
-                        bound = true;
-                        Ok(nodes)
-                    })
-                    .map_err(|e| {
-                        for d in dags.drain(..) {
-                            let _ = session.release(d);
-                        }
-                        admission.refused(bound, e, &format!("prepare cached MTP {:?} plain unit {ui}", key.kind))
-                    })?;
-                dags.push(dag);
-            }
-            &MtpCompileUnit::WideMtp {
-                layer_idx,
-                rows,
-                x_block_in,
-                x_post_attn,
-                x_out,
-                scratch,
-            } => {
-                let (msl, mp) = arena
-                    .mtp
-                    .as_ref()
-                    .ok_or("compile_cached_mtp_program missing MTP weights")?;
-                let mw = mp.bind(msl.bind(arena_base)?).map_err(|e| {
-                    for d in dags.drain(..) {
-                        let _ = session.release(d);
-                    }
-                    e
-                })?;
-                let lw = &mw.layers[layer_idx];
-                let m_cfg = &mtp_moe_cfgs[layer_idx];
-                let scales_normal = mtp_scales_normal
-                    .get(layer_idx)
-                    .copied()
-                    .unwrap_or([false, false]);
-                let r = routes
-                    .as_deref_mut()
-                    .ok_or_else(|| "internal: WideMtp unit without Routes".to_string())?;
-                let sched = WideMtpSchedule::new(
-                    m_cfg,
-                    scratch,
-                    r,
-                    rows,
-                    WideMoeOptions {
-                        storage: BankStorage::HbmDoubleBuffer,
-                        scales_normal,
-                    },
-                )
-                .map_err(|e| {
-                    for d in dags.drain(..) {
-                        let _ = session.release(d);
-                    }
-                    format!("WideMtpSchedule::new layer {layer_idx} T={rows}: {e}")
-                })?;
-                for pi in 0..sched.program_count() {
+    let built = (|| -> Result<(), PrepareError> {
+        for cu in &compile_units {
+            match cu {
+                MtpCompileUnit::Plain { unit_idx, reuse } => {
+                    let ui = *unit_idx;
+                    let mut bound = false;
                     let dag = session
-                        .prepare_tiled_mixed_pipeline(|b| {
+                        .prepare_tiled_windows_reusing(reuse, |b| {
                             let launcher = BankLauncher { binder: b, bank: bank_ref };
-                            sched
-                                .emit_program(
-                                    pi,
-                                    &launcher,
-                                    m_cfg,
-                                    &lw.moe,
-                                    x_block_in,
-                                    x_post_attn,
-                                    x_out,
-                                )
-                                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
+                            let nodes = products.take(compile_units.len(), ui, reuse, || plan_cached_mtp_program_with_v2(
+                                &launcher,
+                                spec,
+                                arena,
+                                arena_base,
+                                sram_arena,
+                                mtp_scales_normal,
+                                &mtp_v2_weights,
+                                bound_lane,
+                                mtp_geom,
+                                mtp_moe_cfgs,
+                                key,
+                                use_wide_moe,
+                                is_identity_map,
+                                |_| Ok(()),
+                            ).map(|p| p.units))?;
+                            let nodes = b.with_tiled_reuse(nodes, reuse)?;
+                            let nodes = order.for_mtp().issue(nodes)?;
+                            bound = true;
+                            Ok(nodes)
                         })
                         .map_err(|e| {
-                            for d in dags.drain(..) {
-                                let _ = session.release(d);
-                            }
-                            PrepareError::released(format!(
-                                "prepare cached WideMtp layer {layer_idx} T={rows} p={pi}/{}: {e}",
-                                sched.program_count()
-                            ))
+                            admission.refused(bound, e, &format!("prepare cached MTP {:?} plain unit {ui}", key.kind))
                         })?;
-                    if let Err(e) = session.verify_program(&dag) {
-                        let _ = session.release(dag);
-                        for d in dags.drain(..) {
-                            let _ = session.release(d);
-                        }
-                        return Err(format!(
-                            "verify cached WideMtp layer {layer_idx} T={rows} p={pi}: {e}"
-                        ).into());
-                    }
                     dags.push(dag);
+                }
+                &MtpCompileUnit::WideMtp {
+                    layer_idx,
+                    rows,
+                    x_block_in,
+                    x_post_attn,
+                    x_out,
+                    scratch,
+                } => {
+                    let (msl, mp) = arena
+                        .mtp
+                        .as_ref()
+                        .ok_or("compile_cached_mtp_program missing MTP weights")?;
+                    let mw = mp.bind(msl.bind(arena_base)?)?;
+                    let lw = &mw.layers[layer_idx];
+                    let m_cfg = &mtp_moe_cfgs[layer_idx];
+                    let scales_normal = mtp_scales_normal
+                        .get(layer_idx)
+                        .copied()
+                        .unwrap_or([false, false]);
+                    let r = routes
+                        .as_deref_mut()
+                        .ok_or_else(|| "internal: WideMtp unit without Routes".to_string())?;
+                    let sched = WideMtpSchedule::new(
+                        m_cfg,
+                        scratch,
+                        r,
+                        rows,
+                        WideMoeOptions {
+                            storage: BankStorage::HbmDoubleBuffer,
+                            scales_normal,
+                        },
+                    )
+                    .map_err(|e| {
+                        format!("WideMtpSchedule::new layer {layer_idx} T={rows}: {e}")
+                    })?;
+                    for pi in 0..sched.program_count() {
+                        let dag = session
+                            .prepare_tiled_mixed_pipeline(|b| {
+                                let launcher = BankLauncher { binder: b, bank: bank_ref };
+                                sched
+                                    .emit_program(
+                                        pi,
+                                        &launcher,
+                                        m_cfg,
+                                        &lw.moe,
+                                        x_block_in,
+                                        x_post_attn,
+                                        x_out,
+                                    )
+                                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
+                            })
+                            .map_err(|e| {
+                                PrepareError::released(format!(
+                                    "prepare cached WideMtp layer {layer_idx} T={rows} p={pi}/{}: {e}",
+                                    sched.program_count()
+                                ))
+                            })?;
+                        dags.push(dag);
+                        session.verify_program(&dags[dags.len() - 1])
+                            .map_err(|e| format!("verify cached WideMtp layer {layer_idx} T={rows} p={pi}: {e}"))?;
+                    }
                 }
             }
         }
+        Ok(())
+    })();
+    if let Err(e) = built {
+        return Err(e.rolled_back(release(session, dags)));
     }
 
     Ok(CachedMtpProgram {

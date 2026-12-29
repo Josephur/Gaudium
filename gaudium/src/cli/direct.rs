@@ -3,7 +3,7 @@
 use gaudium::engine::direct_target::{default_h6, missing_h6_message as missing, DirectTarget, FAMILIES};
 use gaudium::engine::option_support::DirectEngine;
 use gaudium::server::ModelSpecEntry;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::arguments::Arguments;
 use super::options::DirectFront;
@@ -237,6 +237,43 @@ impl DirectArgs {
         }
         Ok(())
     }
+
+    /// Refuses a routed start whose H6 file or kernels no owner could load, once [`Self::serve`]
+    /// has resolved the flags and `GAUDIUM_H6` and before any global option takes effect. The mock
+    /// engine loads neither, so there any H6 file does. A standalone server has no alias here: it
+    /// checks its files behind its own options. Loaders join file names onto `kernels`, so an empty
+    /// path is the working directory. It is not rewritten: to the images of a start it means the host.
+    // TODO(rusty-bends-overhaul): no routed start with an H6 file its owner would refuse, or
+    // without a kernel directory, reaches global setup, registry state or a calibration.
+    pub fn check_files(&self, kernels: &Path, mock: bool) -> Result<(), String> {
+        let mut routed = FAMILIES
+            .iter()
+            .zip(&self.h6)
+            .zip(&self.ids)
+            .filter(|(_, ids)| !ids.is_empty())
+            .filter_map(|((target, file), _)| Some((target.alias, file.as_deref()?)))
+            .peekable();
+        let no_kernels = routed.peek().is_some() && !mock && !kernels.join(".").is_dir();
+        let wrong: Vec<_> = routed
+            .find_map(|(flag, file)| Some(format!("{flag} needs an H6 file: {} is {}", file.display(), wrong_h6(file, mock)?)))
+            .into_iter()
+            .chain(no_kernels.then(|| format!("--kernels {} is not a directory", kernels.display())))
+            .collect();
+        if wrong.is_empty() { Ok(()) } else { Err(wrong.join(". ")) }
+    }
+}
+
+/// What is wrong with an H6 file, if anything.
+fn wrong_h6(file: &Path, mock: bool) -> Option<String> {
+    if !file.is_file() {
+        return Some("not a file".into());
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if !mock {
+        return gaudium::engine::direct_load::check_h6(file).err();
+    }
+    let _ = mock;
+    None
 }
 
 /// Explicit and inferred standalone loads have identical tap requirements. The parsed front
