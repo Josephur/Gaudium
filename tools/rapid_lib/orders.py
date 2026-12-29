@@ -75,20 +75,23 @@ def _validate(nodes, order, client=None):
             raise ValueError(error)
         at[op] = i
 
-    # Python-only clients and graphs outside the wire format keep the original
-    # check. On native refusal inspect just the named operation for its diagnostic.
-    refused = None
+    # The first operation in issue order with an unmet wait, and that wait.
+    unmet = next(((op, prior) for op in order for prior in nodes[op]["after"]
+                  if not 0 <= prior < n or at[prior] >= at[op]), None)
+    if unmet:
+        error = "operation {} needs {} first".format(*unmet)
+
+    # Python-only clients and graphs outside the wire format end here. A reply repeats
+    # the order but not the edges, so the planner has to agree with the edges above.
     if (client is not None and n <= placement.OPERATIONS
             and sum(len(node["after"]) for node in nodes) <= placement.EDGES):
         refused = placement.place(client(), nodes, order, at)
-        if refused is None:
-            return
-    for op in order if refused is None else [refused]:
-        for prior in nodes[op]["after"]:
-            if not 0 <= prior < n or at[prior] >= at[op]:
-                raise ValueError(f"operation {op} needs {prior} first")
-    if refused is not None:
-        raise ValueError("unexpected Direct planner refusal")
+        expected = unmet[0] if unmet else None
+        if refused != expected:
+            said = "no unmet dependency" if refused is None else f"an unmet dependency of operation {refused}"
+            raise ValueError((f"{error}. " if unmet else "") + f"The Direct planner disagrees and reports {said}")
+    if unmet:
+        raise ValueError(error)
 
 
 def read(obj, base, check=None):

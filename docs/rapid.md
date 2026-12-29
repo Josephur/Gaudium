@@ -212,7 +212,11 @@ export GAUDIUM_DIRECT_PLANNER="$work/direct_planner"
 python3 -B -m unittest tools/tests/test_rapid.py
 ```
 
-Rapid sends one `place` request per returned order through one local process per command, including both phases. It checks the list and indices first so a bad permutation still takes precedence over a missing dependency. A failed process, malformed reply or timeout (10 seconds per request) stops preparation before publication. With the variable unset, or for a graph outside the protocol's 8,192 operations or 65,536 dependencies, Rapid checks the dependencies in Python. The planner stays on the client.
+Rapid sends one `place` request per returned order through one local process per command, including both phases. It checks the list, the indices and the dependencies itself first, so an error reads the same with and without the planner. A reply names the order but not the dependencies it was held to, so Rapid also requires the planner to accept or refuse exactly as it does. A failed process, a malformed or disagreeing reply or a timeout (10 seconds per request and for the end) stops preparation before publication, and the error repeats up to 200 bytes of a rejected reply or gives the exit status.
+
+The program runs in its own process group, which Rapid ends with the session. Do not name a wrapper that leaves a process behind: one that still holds the connection stops preparation, and one that moved to a process group of its own is not ended.
+
+With the variable unset, or for a graph outside the protocol's 8,192 operations or 65,536 dependencies, Rapid checks the dependencies alone. The planner is a second opinion and takes longer than the check in Python. It stays on the client.
 
 ## Check a long context quickly
 

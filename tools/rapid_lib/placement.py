@@ -1,6 +1,8 @@
 """One bounded, line-oriented Direct planner session per offline preparation."""
 from contextlib import contextmanager
+import os
 import re
+import signal
 import socket
 import subprocess
 import time
@@ -11,6 +13,10 @@ OPERATIONS = 8192
 EDGES = 65536
 REPLY = 82 << 10
 TIMEOUT = 10
+# How long a silent connection is trusted before asking whether the program still runs.
+SILENCE = 0.05
+# How much of a rejected reply an error repeats.
+SHOWN = 200
 
 
 @contextmanager
@@ -20,52 +26,117 @@ def connect(program):
     client, child = socket.socketpair()
     with client, child:
         try:
-            proc = subprocess.Popen([program], stdin=child, stdout=child)
+            # Its own session, so that whatever it starts can be ended with it.
+            proc = subprocess.Popen([program], stdin=child, stdout=child, start_new_session=True)
         except OSError as exc:
             raise ValueError(f"cannot start Direct planner: {exc}") from exc
-        child.close()
+        peer = Peer(proc, client)
         try:
-            yield client
-            finish(client, proc)
+            child.close()
+            yield peer
+            peer.finish()
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+            peer.close()
 
 
-def finish(client, proc):
-    try:
-        client.settimeout(TIMEOUT)
-        client.shutdown(socket.SHUT_WR)
-        if client.recv(1):
-            raise ValueError("extra Direct planner output")
-        if proc.wait(timeout=TIMEOUT):
-            raise ValueError(f"Direct planner exited with status {proc.returncode}")
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ValueError(f"Direct planner failed: {exc}") from exc
+def shown(data):
+    return f"{bytes(data[:SHOWN])!r}" + (f"... ({len(data)} bytes)" if len(data) > SHOWN else "")
 
 
-def exchange(client, request):
-    deadline = time.monotonic() + TIMEOUT
-    client.settimeout(TIMEOUT)
-    client.sendall(request)
-    reply = bytearray()
-    while len(reply) < REPLY:
-        left = deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError("Direct planner timed out")
-        client.settimeout(left)
-        chunk = client.recv(REPLY - len(reply))
-        if not chunk:
-            raise ValueError("incomplete Direct planner reply")
-        reply.extend(chunk)
-        if b"\n" in chunk:
-            return bytes(reply)
-    raise ValueError("oversized Direct planner reply")
+class Peer:
+    """The program and our end of its connection. Every wait has a deadline."""
+
+    def __init__(self, proc, client):
+        self.proc = proc
+        self.client = client
+
+    def status(self, deadline=0):
+        """The program's exit status, or None if it still runs at the deadline.
+
+        This leaves the program unreaped. Its number, which names its process group,
+        cannot pass to a stranger before close() has signalled the group.
+        """
+        while True:
+            end = os.waitid(os.P_PID, self.proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if end is not None:
+                return end.si_status if end.si_code == os.CLD_EXITED else -end.si_status
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.001)
+
+    def step(self, call, deadline):
+        """One send or receive. A descendant that keeps the connection open cannot hide the program's exit."""
+        ended = None
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise ValueError("Direct planner timed out")
+            self.client.settimeout(min(left, SILENCE))
+            try:
+                return call()
+            except TimeoutError:
+                # Once it has ended, one more turn takes what it wrote before that.
+                if ended is not None:
+                    raise ValueError(f"Direct planner exited with status {ended} "
+                                     "but another process holds its connection") from None
+                ended = self.status()
+
+    def exchange(self, request):
+        deadline = time.monotonic() + TIMEOUT
+        rest = memoryview(request)
+        reply = bytearray()
+        try:
+            while rest:
+                rest = rest[self.step(lambda: self.client.send(rest), deadline):]
+            while len(reply) < REPLY:
+                chunk = self.step(lambda: self.client.recv(REPLY - len(reply)), deadline)
+                if not chunk:
+                    break
+                reply.extend(chunk)
+                if b"\n" in chunk:
+                    return bytes(reply)
+            else:
+                raise ValueError(f"oversized Direct planner reply: {shown(reply)}")
+        except ConnectionError:
+            pass  # It closed the connection with a part of the request unread.
+        ended = self.status(min(deadline, time.monotonic() + 1))
+        cause = "" if ended is None else f". It exited with status {ended}"
+        raise ValueError(f"incomplete Direct planner reply: {shown(reply)}{cause}")
+
+    def finish(self):
+        """Take the end of the output and a clean exit, or refuse the whole session."""
+        deadline = time.monotonic() + TIMEOUT
+        try:
+            self.client.shutdown(socket.SHUT_WR)
+            extra = self.step(lambda: self.client.recv(REPLY), deadline)
+            if extra:
+                raise ValueError(f"extra Direct planner output: {shown(extra)}")
+            ended = self.status(deadline)
+        except OSError as exc:
+            raise ValueError(f"Direct planner failed: {exc}") from exc
+        if ended is None:
+            raise ValueError("Direct planner timed out")
+        if ended:
+            raise ValueError(f"Direct planner exited with status {ended}")
+
+    def close(self):
+        """End the program and everything left in its process group."""
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            self.proc.wait(timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            pass  # finish() saw the exit of every accepted session, so an error is already on its way.
 
 
-def place(client, nodes, order, at):
-    """Return the refused operation, or None for the exact requested order and its inverse."""
+def place(peer, nodes, order, at):
+    """Return the refused operation, or None for the exact requested order and its inverse.
+
+    An answer names the order but not the dependencies, so it may belong to another
+    graph. The caller has to hold it to the edges of this one.
+    """
     # mapping only reads predecessors. Neutral priority fields also keep Python's
     # arbitrary-size byte counts out of the unsigned word protocol.
     words = ["place", str(len(nodes))]
@@ -76,7 +147,7 @@ def place(client, nodes, order, at):
     words.append(str(len(order)))
     words.extend(map(str, order))
     try:
-        answer = exchange(client, (" ".join(words) + "\n").encode())
+        answer = peer.exchange((" ".join(words) + "\n").encode())
     except OSError as exc:
         raise ValueError(f"Direct planner failed: {exc}") from exc
     prefix = ("place order " + ",".join(map(str, order))).encode()
@@ -89,4 +160,4 @@ def place(client, nodes, order, at):
             index, source = map(int, refusal.groups())
             if index < len(order) and order[index] == source:
                 return source
-    raise ValueError("unexpected Direct planner reply")
+    raise ValueError(f"unexpected Direct planner reply: {shown(answer)}")
