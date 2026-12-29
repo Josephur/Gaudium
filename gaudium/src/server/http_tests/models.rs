@@ -616,13 +616,21 @@ mod cases {
         assert!(h.images.lock().unwrap()[4].is_empty());
     }
 
+    /// A pause of turn prefill that is over in a test only by [`end_the_pause`], however slow the machine is.
+    const UNTIL_TOLD: Duration = Duration::from_secs(1 << 30);
+
+    /// The last request is as long ago as the pause of turn prefill.
+    fn end_the_pause(state: &AppState) {
+        let mut s = state.slot.lock().unwrap();
+        s.last_activity = Instant::now().checked_sub(state.turn.pause).unwrap();
+    }
+
     /// The next turn is read ahead once no request has come for the pause, by the thread that waits for it; a
     /// request in the meantime finds nothing read. `/props` counts what was used and what was not.
     #[test]
     fn a_turn_is_read_ahead_after_a_pause_only() {
-        const PAUSE: Duration = Duration::from_millis(400);
         let mut h = model_harness_with("tags", chat::TEST_TEMPLATE, None, None, |c| c.turn_prefill = true);
-        Arc::get_mut(&mut h.state).unwrap().turn.pause = PAUSE;
+        Arc::get_mut(&mut h.state).unwrap().turn.pause = UNTIL_TOLD;
         let ask = |messages: &str, more: &str| {
             let (status, body) = h.post("/v1/chat/completions", &format!(r#"{{"model":"tags","messages":[{messages}],"temperature":0{more}}}"#));
             assert_eq!(status, 200, "{body}");
@@ -645,9 +653,11 @@ mod cases {
         let stopping = Arc::clone(&stop);
         let waker = crate::server::turn_prefill::spawn(Arc::clone(&h.state), move || stopping.load(Ordering::SeqCst)).unwrap();
         h.script("x");
-        let quiet = h.state.slot.lock().unwrap().last_activity;
+        // (the thread is told to look before the pause is over, and again behind it)
+        h.state.turn.wake();
+        end_the_pause(&h.state);
+        h.state.turn.wake();
         wait_until("the next turn is read", || ran() == 4 && !h.state.turn.pending());
-        assert!(quiet.elapsed() >= PAUSE);
         // (the engine is back)
         wait_until("the card is free", || h.state.slot.lock().unwrap().engine.is_some());
         let counts = || {
@@ -668,9 +678,8 @@ mod cases {
     /// A request that arrives while the next turn is read ahead stops that at once, runs, and gets its reply.
     #[test]
     fn a_request_stops_what_is_read_ahead() {
-        const PAUSE: Duration = Duration::from_millis(500);
         let mut h = model_harness_with("tags", chat::TEST_TEMPLATE, None, None, |c| c.turn_prefill = true);
-        Arc::get_mut(&mut h.state).unwrap().turn.pause = PAUSE;
+        Arc::get_mut(&mut h.state).unwrap().turn.pause = UNTIL_TOLD;
         let ask = |messages: &str, more: &str| h.post("/v1/chat/completions", &format!(r#"{{"model":"tags","messages":[{messages}],"temperature":0{more}}}"#));
         // (the engine sees a stop between the tokens of the second one, as a real one does between prompt blocks)
         h.replies.lock().unwrap().extend(["A thought.\n</think>\n\nHello there.", "Hello there, this is the first reply.", "Yes."].map(String::from));
@@ -678,7 +687,9 @@ mod cases {
         assert!(h.state.turn.pending());
         let ran = || h.prompts.lock().unwrap().len();
         h.hold_after(1);
-        thread::sleep(PAUSE);
+        h.state.idle_work();
+        assert_eq!(ran(), 1, "the pause is not over");
+        end_the_pause(&h.state);
         thread::scope(|s| {
             s.spawn(|| h.state.idle_work());
             wait_until("the read is held", || ran() == 2 && h.tier.lock().unwrap().paused);

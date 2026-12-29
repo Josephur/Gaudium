@@ -256,6 +256,11 @@ impl TurnPrefill {
         }
         chats.push(chat);
         drop(chats);
+        self.wake();
+    }
+
+    /// [`spawn`]'s thread looks again now.
+    pub fn wake(&self) {
         *self.woken.0.lock().unwrap() = true;
         self.woken.1.notify_one();
     }
