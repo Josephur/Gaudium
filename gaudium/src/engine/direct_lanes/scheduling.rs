@@ -514,7 +514,7 @@ impl LaneLoop {
                             // It is read up to the next row its state can be kept at, unless it
                             // waits for work beside the card.
                             let at = card.position(lane, p.done);
-                            let stop = card.reuse.as_ref().map_or(at, |r| r.stop(at));
+                            let stop = card.reuse.as_ref().map_or(at, |r| r.stop(lane, at));
                             while card.position(lane, p.done) < stop && stop < p.rows && !card.waits(lane) {
                                 match card.prefill_slice(lane, &mut p) {
                                     Err(_) if p.refused => break,

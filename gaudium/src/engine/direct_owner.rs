@@ -2,7 +2,7 @@
 //! cannot observe which prompt rows have actually finished on the device.
 
 use super::direct_close::{keep_closed, Repeats, Teardown};
-use super::qwen4::direct::device::{Exclusive, Lease};
+use super::shared::lease::{card_untouched, Exclusive, Lease};
 use super::{fp8_graph::WeightPrecision, mem_report::MemReport, EngineConfig, LaneView};
 use crate::{live_report::LiveReporter, signals::LoadStop};
 use g2cf_exec::{
@@ -550,7 +550,7 @@ pub(super) fn end_of_failed_load(why: String, teardown: &std::sync::Mutex<Option
         Some(e) => Err(e),
         None => g2cf_exec::runtime::signal_restore_status().map_err(String::from),
     };
-    let untouched = super::qwen4::direct::device::card_untouched() || super::direct_hbm::refused_before_open();
+    let untouched = card_untouched() || super::direct_hbm::refused_before_open();
     failed_load(crate::signals::term_requested(), untouched, why, closed)
 }
 
@@ -562,7 +562,7 @@ pub(super) fn assert_stop_counts(why: String, clean: bool) {
 }
 
 fn failed_load(asked: bool, untouched: bool, why: String, closed: Result<(), String>) -> Result<(), String> {
-    use super::qwen4::direct::device::{STOPPED_BEFORE_OPEN, STOPPED_BETWEEN_PROGRAMS};
+    use super::shared::lease::{STOPPED_BEFORE_OPEN, STOPPED_BETWEEN_PROGRAMS};
     // A close that failed is written behind the reason, so the reason no longer ends the text.
     let stopped = asked
         && [super::direct_load::STOPPED, STOPPED_BEFORE_OPEN, STOPPED_BETWEEN_PROGRAMS]
