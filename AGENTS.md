@@ -184,7 +184,7 @@ Check free space on the filesystems you will use for local and remote builds and
 
 Check space again and clean up after each task, including after integration and when aborting or handing off. Remove only stale build outputs and large scratch that you can confirm belong to your task and are idle. Use the scheduler's cleanup for managed targets. Leave other contributors' work and all active or shared files and caches alone.
 
-Keep the logs, proofs and artifacts needed for pending checks or review. Before removing a worktree, check for ignored files too. Move any evidence you still need to an approved location outside the worktree, or defer removal until you can release it. At handoff, say what you kept, who will release it and when.
+Before removing a worktree, inspect ignored files and archive all evidence that must be retained in an approved location outside the worktree, even after checks and review are complete. Defer removal if an ignored path’s ownership or retention is unclear. At handoff, say what you kept, who will release it and when.
 
 ## 8. Restore serving
 
@@ -192,4 +192,4 @@ After card tests leave the live server running in the configuration specified by
 
 ## 9. PR handoff
 
-For performance changes, reviewers must check the §1a profile against the actual target and return unmatched claims for measurement. Include §4 results, applicable §3c coverage, reasons for specializations, §5 measurements and gaps, new or changed verification invariants and any required G2CFirm image or ABI version. For OpenRattle changes, report the compiler revision, proof scope and any unproved links. For assembly, include selection and equivalence evidence. After maintainer approval, squash merge with an explicit subject and body without machine-generated trailers. Then open issues for what is left, follow the §7 cleanup rules, remove the worktree and delete the branch.
+For performance changes, reviewers must check the §1a profile against the actual target and return unmatched claims for measurement. Include §4 results, applicable §3c coverage, reasons for specializations, §5 measurements and gaps, new or changed verification invariants and any required G2CFirm image or ABI version. For OpenRattle changes, report the compiler revision, proof scope and any unproved links. For assembly, include selection and equivalence evidence. After maintainer approval, squash merge with an explicit subject and body without machine-generated trailers. Then open issues for what is left and delete the branch. Remove the worktree only when the §7 cleanup rules permit it.
