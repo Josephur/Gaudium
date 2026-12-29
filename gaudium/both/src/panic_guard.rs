@@ -483,7 +483,7 @@ pub fn install() -> Result<(), String> {
                 return Err(format!("panic guard: {}", crate::c_error::last()));
             }
             let bell = ends[0];
-            std::thread::Builder::new().name("panic-guard".into()).spawn(move || watch(bell)).map_err(|e| format!("panic guard: {e}"))?;
+            crate::threads::spawn_os(std::thread::Builder::new().name("panic-guard".into()), move || watch(bell)).map_err(|e| format!("panic guard: {e}"))?;
             while STATE.watcher_tid.load(SeqCst) == 0 {
                 std::thread::yield_now();
             }
@@ -1131,7 +1131,7 @@ impl ParkTracker {
         };
         let tracker = std::sync::Arc::clone(self);
         let handle = EntryHandle(entry);
-        match builder.spawn(move || {
+        match crate::threads::spawn_os(builder, move || {
             let handle = handle;
             let entry_ptr = handle.0;
             // SAFETY: `entry_ptr` is owned by this thread (1 ref) inside a process-lifetime `ActivePage`.

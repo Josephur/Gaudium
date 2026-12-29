@@ -1806,6 +1806,99 @@ fn test_external_signals() {
     }
 }
 
+/// Native OpenRattle thread naming contract (#1092): verifies that the shared thread-start helper
+/// sets `/proc/self/task/<tid>/comm` via `prctl(PR_SET_NAME)` for `panic-guard`, `spawn_os`,
+/// `spawn_scoped_os`, `spawn_on`, and `spawn_scoped_on`, while leaving unnamed threads' inherited
+/// comm intact.
+fn test_native_thread_names_set_proc_comm() {
+    let dir = CaseDir::new("thread-names");
+    let (code, err, _) = run_case("thread-names", "all", dir.path());
+    assert_eq!(code, Some(0), "thread-names failed: code={code:?}\n{err}");
+    println!("  ok native thread names set /proc/self/task/<tid>/comm");
+}
+
+fn role_thread_names() {
+    fn read_comm(tid: i32) -> String {
+        fs::read_to_string(format!("/proc/self/task/{tid}/comm"))
+            .unwrap()
+            .trim_end_matches('\n')
+            .to_string()
+    }
+    fn read_self_comm() -> String {
+        // SAFETY: `gettid` takes no arguments and returns the calling thread's kernel tid.
+        read_comm(unsafe { gettid() })
+    }
+    signals::install();
+    panic_guard::install().unwrap();
+    // 1. `panic-guard` watcher thread itself has its kernel comm set.
+    let mut found_guard = false;
+    for entry in fs::read_dir("/proc/self/task").unwrap() {
+        let tid: i32 = entry.unwrap().file_name().to_str().unwrap().parse().unwrap();
+        if read_comm(tid) == "panic-guard" {
+            found_guard = true;
+            break;
+        }
+    }
+    assert!(found_guard, "panic-guard thread comm was not set in /proc/self/task/*/comm");
+
+    // 2. `threads::spawn_os` truncates names > 15 bytes cleanly.
+    let got = threads::spawn_os(
+        std::thread::Builder::new().name("gaudium-idle-park".into()),
+        read_self_comm,
+    )
+    .unwrap()
+    .join()
+    .unwrap();
+    assert_eq!(got, "gaudium-idle-pa");
+
+    // 3. `threads::spawn_on` (tracked via `ParkTracker::start`) sets comm.
+    let got = threads::wait(
+        threads::spawn_on(
+            std::thread::Builder::new().name("gaudium-live-hb".into()),
+            read_self_comm,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(got, "gaudium-live-hb");
+
+    // 4. `threads::spawn_scoped_on` (tracked scoped) sets comm.
+    let got = threads::scope(|s| {
+        threads::wait(
+            threads::spawn_scoped_on(
+                std::thread::Builder::new().name("direct-readouts".into()),
+                s,
+                read_self_comm,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    })
+    .unwrap();
+    assert_eq!(got, "direct-readouts");
+
+    // 5. `threads::spawn_scoped_os` (`std::thread::Scope`) sets comm.
+    let got = std::thread::scope(|s| {
+        threads::spawn_scoped_os(
+            std::thread::Builder::new().name("image-group".into()),
+            s,
+            read_self_comm,
+        )
+        .unwrap()
+        .join()
+        .unwrap()
+    });
+    assert_eq!(got, "image-group");
+
+    // 6. Unnamed thread keeps inherited comm (non-empty, matches main thread's comm).
+    let main_comm = read_self_comm();
+    let got = threads::spawn_os(std::thread::Builder::new(), read_self_comm)
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(got, main_comm);
+}
+
 fn main() {
     if let Ok(role) = std::env::var(ROLE_ENV) {
         let dir = PathBuf::from(std::env::var(DIR_ENV).unwrap());
@@ -1819,6 +1912,7 @@ fn main() {
             "waiting-owner" => role_waiting_owner(&dir, &kind),
             "external-signal" => role_external_signal(&dir, &kind),
             "resilience" => role_resilience(&dir, &kind),
+            "thread-names" => role_thread_names(),
             other => panic!("unknown role: {other}"),
         }
         return;
@@ -1826,6 +1920,7 @@ fn main() {
 
     println!("Running native OpenRattle panic-guard mock-card contract...");
     test_asm_abi_layout();
+    test_native_thread_names_set_proc_comm();
     test_worker_thread_panics();
     test_main_thread_panic();
     test_child_worker_panic();

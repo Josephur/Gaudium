@@ -1125,10 +1125,11 @@ pub(crate) fn load_with_transport(
     crate::signals::register_direct()?;
     let (tx, rx) = mpsc::sync_channel(0);
     let (init, started) = mpsc::sync_channel(1);
-    let owner = thread::Builder::new()
-        .name("qwen3-direct".into())
-        .spawn(move || runtime::run(load, runtime::Work::Requests { started: init, requests: rx }).map_err(|e| e.to_string()))
-        .map_err(|e| e.to_string())?;
+    let owner = crate::threads::spawn_os(
+        thread::Builder::new().name("qwen3-direct".into()),
+        move || runtime::run(load, runtime::Work::Requests { started: init, requests: rx }).map_err(|e| e.to_string()),
+    )
+    .map_err(|e| e.to_string())?;
     let Ok(ready) = started.recv() else {
         drop(tx);
         return Err(match owner.join() {
