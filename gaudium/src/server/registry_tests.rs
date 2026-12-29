@@ -2922,6 +2922,12 @@ mod direct_binding {
             }
         }
         assert_eq!(copying_cards(&single), 1);
+        // (the ring, the kept buffers and the first copies are all in the plan, on every card)
+        use crate::synapse::xfer::{XferRing, RING_BUFS, RING_BUF_BYTES};
+        let one = XferRing::planned_bytes(RING_BUFS, RING_BUF_BYTES)
+            + crate::engine::direct_host::KEPT_BYTES
+            + crate::engine::qwen3::host_tier::first_copies_bytes();
+        assert_eq!((CopyMemory::of(&single).bytes(), CopyMemory::of(&cfg).bytes()), (one, 2 * one));
         let mut emb_cfg = cfg.clone();
         emb_cfg.embeddings = true;
         let emb_err = check_model_cards(&emb_cfg, "gemma", &spec).unwrap_err();

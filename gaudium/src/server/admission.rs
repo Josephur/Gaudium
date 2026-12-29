@@ -10,20 +10,16 @@ use super::*;
 /// that was asked for and cannot be honoured is an error with the numbers. This is the plan; the
 /// ring, the first copies and the store are asked for again when they are made (`hostmem::Admitted`).
 pub(super) fn host_cache_of(cfg: &ServerConfig) -> Result<Option<Arc<crate::cache_ram::SharedCache>>, String> {
-    use crate::synapse::xfer::{XferRing, RING_BUFS, RING_BUF_BYTES};
     if cfg.prefix_slots == 0 {
         if cfg.cache_ram_bytes.is_some_and(|b| b > 0) {
             eprintln!("[server] cache-ram: off (--prefix-cache 0: no engine keeps a position to resume a prefill from)");
         }
         return Ok(None);
     }
-    let ring = XferRing::planned_bytes(RING_BUFS, RING_BUF_BYTES);
-    let first_copies = crate::engine::qwen3::host_tier::first_copies_bytes();
-    let kept = crate::engine::direct_host::KEPT_BYTES;
-    let cards = copying_cards(cfg);
+    let copies = CopyMemory::of(cfg);
     let mem = crate::hostmem::HostMemory::read();
-    let (budget, how) =
-        crate::cache_ram::resolve_budget(cfg.cache_ram_bytes, (ring + kept + first_copies) * cards, &mem)?;
+    let (budget, how) = crate::cache_ram::resolve_budget(cfg.cache_ram_bytes, copies.bytes(), &mem)?;
+    let CopyMemory { ring, kept, first_copies, cards } = copies;
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     if budget == 0 {
         eprintln!("[server] cache-ram: {how}");
@@ -42,6 +38,31 @@ pub(super) fn host_cache_of(cfg: &ServerConfig) -> Result<Option<Arc<crate::cach
         crate::cache_ram::SharedCache::new(budget, ring, cfg.verbose, true)
             .budget_named(cfg.cache_ram_bytes.is_some()),
     )))
+}
+
+/// Host memory that a loaded engine takes for its copies, beside the budget: bytes on each card, and the cards.
+pub(super) struct CopyMemory {
+    ring: u64,
+    kept: u64,
+    first_copies: u64,
+    cards: u64,
+}
+
+impl CopyMemory {
+    pub(super) fn of(cfg: &ServerConfig) -> Self {
+        use crate::synapse::xfer::{XferRing, RING_BUFS, RING_BUF_BYTES};
+        Self {
+            ring: XferRing::planned_bytes(RING_BUFS, RING_BUF_BYTES),
+            kept: crate::engine::direct_host::KEPT_BYTES,
+            first_copies: crate::engine::qwen3::host_tier::first_copies_bytes(),
+            cards: copying_cards(cfg),
+        }
+    }
+
+    // TODO(rusty-bends-overhaul): covers every buffer of the copies, on every card.
+    pub(super) fn bytes(&self) -> u64 {
+        (self.ring + self.kept + self.first_copies) * self.cards
+    }
 }
 
 /// The most cards that copy prompts at once: each card of a model on several has a worker with buffers of
