@@ -14,7 +14,6 @@ use super::program::{chunk_runs, coarse, groups, units, chunks_of, Emit, Prog, U
 use crate::engine::direct_abi::TableTexts;
 use crate::engine::direct_close::release_and_close;
 use crate::engine::direct_calibrate::{Calibration, Site};
-use crate::engine::direct_close::release_and_close;
 use crate::engine::direct_row_list::Lister;
 use super::audio::{AudioTower, DirectAudio};
 use crate::engine::direct_spare::{saving_order, sizes, ByWidth, LeftOut};
