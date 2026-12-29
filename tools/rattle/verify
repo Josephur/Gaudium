@@ -53,6 +53,7 @@ from verdict import (  # noqa: E402
     check_standalone_theorem,
     normalize_label,
     parse_bep_file,
+    scan_bazel_log_goals_and_errors,
     select_exact_target_file,
     sha256_bytes,
     sha256_file,
@@ -908,7 +909,12 @@ def _verify_library_target(
     )
     if rc != 0 or not bep["target_success"]:
         raise RuntimeError(f"{target} failed (exit {rc}):\n{log[-8000:]}")
-    verify_bep_compiler_and_groups(bep, target)
+    verify_bep_compiler_and_groups(bep, target, expected_rule_kind="_library rule")
+    open_goals, goal_lines, _ = scan_bazel_log_goals_and_errors(log)
+    if open_goals != 0:
+        raise RuntimeError(
+            f"{target} log reported {open_goals} open goal(s): {goal_lines[:5]}"
+        )
 
     typing_file = select_exact_target_file(bep["target_files"], target, f"{crate_name}.typing")
     theorem_file = typing_file.with_suffix(".theorem")
@@ -1123,7 +1129,12 @@ def run_fixture_suite(
     )
     if proved_rc != 0 or not proved_bep["target_success"]:
         raise RuntimeError(f"{proved_target} failed (exit {proved_rc}):\n{proved_log[-2000:]}")
-    verify_bep_compiler_and_groups(proved_bep, proved_target)
+    verify_bep_compiler_and_groups(proved_bep, proved_target, expected_rule_kind="_binary rule")
+    proved_goals, proved_goal_lines, _ = scan_bazel_log_goals_and_errors(proved_log)
+    if proved_goals != 0:
+        raise RuntimeError(
+            f"{proved_target} log reported {proved_goals} open goal(s): {proved_goal_lines[:5]}"
+        )
 
     proved_bin = select_exact_target_file(proved_bep["target_files"], proved_target, "asm_probe_proved")
     proved_verdict_record = check_proved_verdict_binary(
@@ -1163,6 +1174,7 @@ def run_fixture_suite(
     }
     proved_unbound = sorted(k for k, b in proved_bindings.items() if not b["invocation_bound"])
     proved_all_bound = not proved_unbound
+    proved_verdict_record["produces_executable"] = proved_all_bound
     proved_verdict_record["bep_artifact_bindings"] = proved_bindings
     proved_verdict_record["requested_proof_kind"] = "proved_verdict_binary"
     proved_verdict_record["verified_proof_kind"] = (
@@ -1176,6 +1188,12 @@ def run_fixture_suite(
     )
     proved_verdict_record["all_essential_artifacts_invocation_bound"] = proved_all_bound
     proved_verdict_record["unbound_essential_artifacts"] = proved_unbound
+    if not proved_all_bound:
+        print(
+            f"tools/rattle/verify: PARTIAL: {proved_target} essential artifact(s) checked on disk "
+            f"without BEP digest: {', '.join(proved_unbound)}",
+            file=sys.stderr,
+        )
 
     # 3. Skipped-proof standalone binary (`//:asm_probe_unproved`)
     unproved_target = "//:asm_probe_unproved"
@@ -1191,7 +1209,12 @@ def run_fixture_suite(
     )
     if unproved_rc != 0 or not unproved_bep["target_success"]:
         raise RuntimeError(f"{unproved_target} failed (exit {unproved_rc}):\n{unproved_log[-2000:]}")
-    verify_bep_compiler_and_groups(unproved_bep, unproved_target)
+    verify_bep_compiler_and_groups(unproved_bep, unproved_target, expected_rule_kind="_binary rule")
+    unproved_goals, unproved_goal_lines, _ = scan_bazel_log_goals_and_errors(unproved_log)
+    if unproved_goals != 0:
+        raise RuntimeError(
+            f"{unproved_target} log reported {unproved_goals} open goal(s): {unproved_goal_lines[:5]}"
+        )
 
     unproved_bin = select_exact_target_file(
         unproved_bep["target_files"], unproved_target, "asm_probe_unproved"

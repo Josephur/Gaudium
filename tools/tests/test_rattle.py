@@ -2557,6 +2557,16 @@ class ProveWrapperTests(unittest.TestCase):
                     "configured": {"targetKind": "_binary rule"},
                 },
                 {
+                    "id": {"namedSet": {"id": "prog_full"}},
+                    "namedSetOfFiles": {
+                        "files": [
+                            self._bep_file(prog_fx["binary"]),
+                            self._bep_file(prog_fx["theorem"]),
+                            self._bep_file(prog_fx["logic_hashes"]),
+                        ]
+                    },
+                },
+                {
                     "id": {"targetCompleted": {"label": "//:app"}},
                     "completed": {
                         "success": True,
@@ -2564,12 +2574,16 @@ class ProveWrapperTests(unittest.TestCase):
                     },
                 },
             ]
-            p_prog_ok, _ = self._run_prove_with_bep(
+            p_prog_ok, r_prog_ok = self._run_prove_with_bep(
                 t / "bep_prog_ok",
                 prog_events,
                 extra_env={"RATTLE_PROVE_TARGET": "//:app", "RATTLE_PROVE_MODE": "program"},
             )
             self.assertEqual(p_prog_ok.returncode, 0, p_prog_ok.stderr)
+            rep_prog_ok = json.loads(r_prog_ok.read_text(encoding="utf-8"))
+            self.assertEqual(rep_prog_ok["status"], "passed")
+            self.assertEqual(rep_prog_ok["proof_kind"], "proved_verdict_binary")
+            self.assertEqual(rep_prog_ok["verified_proof_kind"], "proved_verdict_binary")
             self.assertEqual(list((t / "bep_prog_ok" / "proofs" / "tmp").glob("prove-bep*")), [])
 
             # Verdict rejection (non-zero exit from verdict.py) also deletes the BEP file.
@@ -3054,6 +3068,8 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertIn("PARTIAL:", p_partial.stderr)
             rep_partial = json.loads(r_partial.read_text(encoding="utf-8"))
             self.assertEqual(rep_partial["status"], "partial")
+            self.assertEqual(rep_partial["proof_kind"], "partial_proved_verdict_binary")
+            self.assertEqual(rep_partial["requested_proof_kind"], "proved_verdict_binary")
             self.assertEqual(rep_partial["verification_level"], "partial_unbound_artifacts")
             self.assertIsNone(rep_partial["verified_proof_kind"])
             self.assertFalse(rep_partial["produces_executable"])
@@ -3092,6 +3108,7 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertIn("BEP did not record required digest and length", p_nodig_prog.stderr)
             rep_nodig_prog = json.loads(r_nodig_prog.read_text(encoding="utf-8"))
             self.assertEqual(rep_nodig_prog["status"], "failed")
+            self.assertIsNone(rep_nodig_prog["proof_kind"])
             self.assertIsNone(rep_nodig_prog["verified_proof_kind"])
 
             # 2. Test mode: BEP binds script, test-list, harness, verdict, theorem, linked-theorem,
@@ -3146,6 +3163,8 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertEqual(p_tpart.returncode, 0, p_tpart.stderr)
             rep_tpart = json.loads(r_tpart.read_text(encoding="utf-8"))
             self.assertEqual(rep_tpart["status"], "partial")
+            self.assertEqual(rep_tpart["proof_kind"], "partial_proved_test_verdict")
+            self.assertEqual(rep_tpart["requested_proof_kind"], "proved_test_verdict")
             self.assertIsNone(rep_tpart["verified_proof_kind"])
             self.assertEqual(
                 rep_tpart["evidence_scope"]["invocation_bound_artifacts"],
@@ -3447,7 +3466,11 @@ class ProveWrapperTests(unittest.TestCase):
                 {"RATTLE_HOME": str(t), "RATTLE_COMPILER_STAMP": PROOF_STAMP},
             )
             for include_thm_dig in (False, True):
+                import contextlib, io
+
+                err_buf = io.StringIO()
                 with (
+                    contextlib.redirect_stderr(err_buf),
                     mock.patch.object(verify_mod.identity, "inspect_toolchain", return_value=fake_tc),
                     mock.patch.object(verify_mod, "resolve_bazel", return_value="/bin/true"),
                     mock.patch.object(
@@ -3482,17 +3505,21 @@ class ProveWrapperTests(unittest.TestCase):
                 if not include_thm_dig:
                     self.assertEqual(pv["proof_kind"], "partial_proved_verdict_binary")
                     self.assertIsNone(pv["verified_proof_kind"])
+                    self.assertFalse(pv["produces_executable"])
                     self.assertEqual(pv["verification_level"], "partial_unbound_artifacts")
                     self.assertFalse(pv["all_essential_artifacts_invocation_bound"])
                     self.assertEqual(pv["unbound_essential_artifacts"], ["theorem"])
+                    self.assertIn("PARTIAL:", err_buf.getvalue())
                     self.assertFalse(suite_rep["summary"]["proved_verdict_fully_verified"])
                     self.assertFalse(suite_rep["summary"]["proved_verdict_all_artifacts_invocation_bound"])
                     self.assertFalse(suite_rep["summary"]["proved_verdict_theorem_invocation_bound"])
                 else:
                     self.assertEqual(pv["proof_kind"], "proved_verdict_binary")
                     self.assertEqual(pv["verified_proof_kind"], "proved_verdict_binary")
+                    self.assertTrue(pv["produces_executable"])
                     self.assertEqual(pv["verification_level"], "verified")
                     self.assertTrue(pv["all_essential_artifacts_invocation_bound"])
+                    self.assertEqual(err_buf.getvalue(), "")
                     self.assertTrue(suite_rep["summary"]["proved_verdict_fully_verified"])
 
             # 3. Mutation between parsing and hashing (TOCTOU): restore BEP-bound 4-claim theorem
@@ -3634,6 +3661,170 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertEqual(p_bt.returncode, 1)
             self.assertIn("workspace sources changed during proof run", p_bt.stderr)
             self.assertFalse(json.loads(r_bt.read_text(encoding="utf-8"))["workspace_sources_stable"])
+
+            # 6. Forbidden sibling recorded in BEP (e.g., `app.unproved` from RattleBuild) MUST fail
+            #    closed even when deleted on disk while `app.verdict` matches `app`.
+            forb_bin = t / "forb_bep" / "bazel-out" / "k8-fastbuild" / "bin"
+            forb_fx = self._write_proved_program_fixture(
+                forb_bin, target_name="app", crate="app", claims=4
+            )
+            forb_unproved = forb_fx["binary"].with_name("app.unproved")
+            forb_events = [
+                self._bep_cmdline_event(),
+                {"id": {"targetConfigured": {"label": "//:app"}}, "configured": {"targetKind": "_binary rule"}},
+                {
+                    "id": {"action": {}},
+                    "action": {
+                        "type": "RattleBuild",
+                        "label": "//:app",
+                        "success": True,
+                        "primaryOutput": {"uri": forb_unproved.as_uri()},
+                    },
+                },
+                {
+                    "id": {"namedSet": {"id": "0"}},
+                    "namedSetOfFiles": {
+                        "files": [
+                            self._bep_file(forb_fx["binary"]),
+                            self._bep_file(forb_fx["theorem"]),
+                            self._bep_file(forb_fx["logic_hashes"]),
+                        ]
+                    },
+                },
+                {
+                    "id": {"targetCompleted": {"label": "//:app"}},
+                    "completed": {"success": True, "importantOutput": [self._bep_file(forb_fx["binary"])]},
+                },
+            ]
+            self.assertFalse(forb_unproved.exists())
+            p_forb, r_forb = self._run_prove_with_bep(
+                t / "run_forb_bep",
+                forb_events,
+                extra_env={"RATTLE_PROVE_DIR": str(ws), "RATTLE_PROVE_TARGET": "//:app", "RATTLE_PROVE_MODE": "program"},
+            )
+            self.assertEqual(p_forb.returncode, 1)
+            self.assertIn("contradicts BEP-recorded sibling app.unproved", p_forb.stderr)
+            rep_forb = json.loads(r_forb.read_text(encoding="utf-8"))
+            self.assertEqual(rep_forb["status"], "failed")
+            self.assertIsNone(rep_forb["proof_kind"])
+            self.assertIsNone(rep_forb["verified_proof_kind"])
+
+            # 7. Digestless `.verdict.axioms` recorded in BEP with empty file on disk MUST fail closed!
+            ax_nodig_bin = t / "ax_nodig" / "bazel-out" / "k8-fastbuild" / "bin"
+            ax_nodig_fx = self._write_proved_program_fixture(
+                ax_nodig_bin, target_name="app", crate="app", claims=4
+            )
+            ax_nodig_file = ax_nodig_fx["binary"].with_name("app.verdict.axioms")
+            ax_nodig_file.write_text("", encoding="utf-8")
+            ax_nodig_events = [
+                self._bep_cmdline_event(),
+                {"id": {"targetConfigured": {"label": "//:app"}}, "configured": {"targetKind": "_binary rule"}},
+                {
+                    "id": {"namedSet": {"id": "0"}},
+                    "namedSetOfFiles": {
+                        "files": [
+                            self._bep_file(ax_nodig_fx["binary"]),
+                            self._bep_file(ax_nodig_fx["theorem"]),
+                            self._bep_file(ax_nodig_fx["logic_hashes"]),
+                            {"name": "app.verdict.axioms", "uri": ax_nodig_file.as_uri()},
+                        ]
+                    },
+                },
+                {
+                    "id": {"targetCompleted": {"label": "//:app"}},
+                    "completed": {"success": True, "importantOutput": [self._bep_file(ax_nodig_fx["binary"])]},
+                },
+            ]
+            p_ax_nodig, r_ax_nodig = self._run_prove_with_bep(
+                t / "run_ax_nodig",
+                ax_nodig_events,
+                extra_env={"RATTLE_PROVE_DIR": str(ws), "RATTLE_PROVE_TARGET": "//:app", "RATTLE_PROVE_MODE": "program"},
+            )
+            self.assertEqual(p_ax_nodig.returncode, 1)
+            self.assertIn("BEP did not record required digest and length for app.verdict.axioms", p_ax_nodig.stderr)
+            self.assertEqual(json.loads(r_ax_nodig.read_text(encoding="utf-8"))["status"], "failed")
+
+            # 8. verify._verify_library_target MUST reject wrong targetKind, failed_actions,
+            #    failed buildFinished, and open goals in Bazel log.
+            for bad_case, extra_ev, bad_log, expect_msg in (
+                (
+                    "wrong_kind",
+                    [{"id": {"targetConfigured": {"label": "//:asm_probe_lib"}}, "configured": {"targetKind": "_binary rule"}}],
+                    "",
+                    "Bazel rule kind '_binary rule'",
+                ),
+                (
+                    "failed_action",
+                    [{"id": {"action": {}}, "action": {"type": "RattleTheorem", "label": "//:asm_probe_lib", "success": False, "exitCode": 1}}],
+                    "",
+                    "failed action",
+                ),
+                (
+                    "build_finished_false",
+                    [{"id": {"buildFinished": {}}, "finished": {"overallSuccess": False, "exitCode": {"code": 1}}}],
+                    "",
+                    "buildFinished reported unsuccessful",
+                ),
+                (
+                    "open_goal_in_log",
+                    [],
+                    "  goal open_goal_here\n",
+                    "open goal",
+                ),
+            ):
+                bad_bep_f = t / f"vlib_{bad_case}.bep.json"
+                write_bep(
+                    bad_bep_f,
+                    [
+                        self._bep_cmdline_event(),
+                        *extra_ev,
+                        {
+                            "id": {"targetCompleted": {"label": "//:asm_probe_lib"}},
+                            "completed": {"success": True, "importantOutput": [self._bep_file(lib_typ)]},
+                        },
+                    ],
+                )
+                parsed_bad_bep = verify_mod.parse_bep_file(bad_bep_f, "//:asm_probe_lib")
+                with mock.patch.object(
+                    verify_mod, "run_bazel_build", return_value=(0, bad_log, parsed_bad_bep)
+                ):
+                    with self.assertRaises(RuntimeError, msg=bad_case) as vlib_ctx:
+                        verify_mod._verify_library_target(
+                            bazel_bin="/bin/true",
+                            fixture_dir=ws,
+                            fixture_bazel_root=t,
+                            rattle_home=t,
+                            target="//:asm_probe_lib",
+                            jobs=1,
+                            mem_mb=16000,
+                            repo_cache=None,
+                            expected_stamp=PROOF_STAMP,
+                        )
+                    self.assertIn(expect_msg, str(vlib_ctx.exception), bad_case)
+
+            # 9. optionsParsed cmdLine compiler override MUST NOT be masked by explicitCmdLine.
+            masked_bep_f = t / "masked_opts.bep.json"
+            write_bep(
+                masked_bep_f,
+                [
+                    {
+                        "id": {"optionsParsed": {}},
+                        "optionsParsed": {
+                            "cmdLine": [
+                                "--@rattle//bazel:rattle=@rattle//:bootstrapped",
+                                "--@rattle//bazel:rattle=//evil:fake",
+                            ],
+                            "explicitCmdLine": [
+                                "--@rattle//bazel:rattle=@rattle//:bootstrapped",
+                            ],
+                        },
+                    }
+                ],
+            )
+            masked_parsed = verify_mod.parse_bep_file(masked_bep_f, "//:app")
+            sub_flag, sub_reasons = verdict_mod.check_bep_compiler_selection(masked_parsed, "//:app")
+            self.assertTrue(sub_flag, masked_parsed["compiler_flags"])
+            self.assertTrue(any("compiler label substituted" in r for r in sub_reasons), sub_reasons)
 
     def test_verify_and_prove_clear_stale_reports_on_bad_argv_and_closed_stdout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

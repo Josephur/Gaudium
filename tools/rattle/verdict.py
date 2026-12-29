@@ -365,15 +365,15 @@ def parse_bep_file(bep_path: Path, want_label: str) -> dict[str, Any]:
                     cmd_line_flags,
                 )
         if "optionsParsed" in ev:
-            opts = ev["optionsParsed"].get("cmdLine", []) + ev["optionsParsed"].get(
-                "explicitCmdLine", []
-            )
-            _extract_command_line_flags(
-                opts,
-                compiler_flags_by_source.setdefault("optionsParsed", []),
-                output_group_flags,
-                cmd_line_flags,
-            )
+            for field in ("cmdLine", "explicitCmdLine"):
+                opts = ev["optionsParsed"].get(field, [])
+                if isinstance(opts, list) and opts:
+                    _extract_command_line_flags(
+                        opts,
+                        compiler_flags_by_source.setdefault(f"optionsParsed:{field}", []),
+                        output_group_flags,
+                        cmd_line_flags,
+                    )
         if "structuredCommandLine" in ev:
             scl = ev["structuredCommandLine"]
             label = scl.get("commandLineLabel") or ev_id.get("structuredCommandLine", {}).get(
@@ -654,10 +654,75 @@ def check_bep_compiler_selection(
     return substituted, reasons
 
 
+def scan_bazel_log_goals_and_errors(log_text: str) -> tuple[int, list[str], list[str]]:
+    """Scan a Bazel build/test log for `error:` lines and OpenRattle open `goal` lines."""
+    goals = 0
+    errors: list[str] = []
+    goal_lines: list[str] = []
+    for line in log_text.splitlines():
+        if m := re.match(r"error: (.*)", line):
+            errors.append(m.group(1)[:200])
+        if re.match(r"\s+goal ", line):
+            goals += 1
+            goal_lines.append("    " + line.strip()[:420])
+    return goals, goal_lines, errors
+
+
+def validate_bep_target_completion(
+    bep_info: dict[str, Any],
+    target: str,
+    *,
+    expected_rule_kind: str | None = None,
+    expected_compiler_label: str = EXPECTED_COMPILER_LABEL,
+) -> tuple[bool, list[str]]:
+    """Validate BEP completion, zero failed actions, buildFinished, compiler selection, and rule kind."""
+    reasons: list[str] = []
+    if not bep_info.get("target_success"):
+        reasons.append(f"BEP did not record successful completion of target {target}")
+    if bep_info.get("failed_actions"):
+        reasons.append(
+            f"BEP recorded {len(bep_info['failed_actions'])} failed action(s) despite exit 0"
+        )
+    finished = bep_info.get("build_finished")
+    if finished is not None and (
+        not finished["overall_success"]
+        or (finished["exit_code"] is not None and finished["exit_code"] != 0)
+    ):
+        reasons.append(f"BEP buildFinished reported unsuccessful build: {finished}")
+    substituted, compiler_reasons = check_bep_compiler_selection(
+        bep_info, target, expected_compiler_label
+    )
+    reasons.extend(compiler_reasons)
+    observed_kinds = bep_info.get("target_kinds", [])
+    if len(observed_kinds) > 1:
+        reasons.append(
+            f"target {target} reported conflicting Bazel rule kinds: {observed_kinds}"
+        )
+    elif (
+        expected_rule_kind is not None
+        and len(observed_kinds) == 1
+        and observed_kinds[0] != expected_rule_kind
+    ):
+        reasons.append(
+            f"target {target} has Bazel rule kind {observed_kinds[0]!r} "
+            f"(expected {expected_rule_kind!r})"
+        )
+    return substituted, reasons
+
+
 def verify_bep_compiler_and_groups(
-    bep_info: dict[str, Any], target: str, expected_compiler_label: str = EXPECTED_COMPILER_LABEL
+    bep_info: dict[str, Any],
+    target: str,
+    expected_compiler_label: str = EXPECTED_COMPILER_LABEL,
+    *,
+    expected_rule_kind: str | None = None,
 ) -> None:
-    _, reasons = check_bep_compiler_selection(bep_info, target, expected_compiler_label)
+    _, reasons = validate_bep_target_completion(
+        bep_info,
+        target,
+        expected_rule_kind=expected_rule_kind,
+        expected_compiler_label=expected_compiler_label,
+    )
     if reasons:
         raise RuntimeError("; ".join(reasons))
 
@@ -701,6 +766,11 @@ def check_proof_siblings(
 
     for suffix in rule["forbidden_siblings"]:
         sib = sibling(suffix)
+        if _bep_records_file(bep_info, sib):
+            raise RuntimeError(
+                f"{binary.name} is claimed as {proof_status}, which contradicts "
+                f"BEP-recorded sibling {sib.name}"
+            )
         if sib.exists() or sib.is_symlink():
             same = sib.is_file() and sha256_file(sib) == binary_sha
             raise RuntimeError(
@@ -744,6 +814,7 @@ def check_proof_siblings(
                     f"{binary.name} axioms",
                     actual_sha256=sha256_bytes(axioms_raw),
                     actual_size=len(axioms_raw),
+                    require_bep_digest=axioms_in_bep,
                 )
             if axioms_raw.decode("utf-8", errors="replace").strip():
                 raise RuntimeError(
@@ -1356,13 +1427,9 @@ def evaluate_prove_run(
     if not log_path.is_file():
         failure_reasons.append(f"missing Bazel log file: {log_path.name}")
     else:
-        with log_path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if m := re.match(r"error: (.*)", line):
-                    errors.append(m.group(1)[:200])
-                if re.match(r"\s+goal ", line):
-                    goals += 1
-                    goal_lines.append("    " + line.strip()[:420])
+        goals, goal_lines, errors = scan_bazel_log_goals_and_errors(
+            log_path.read_text(encoding="utf-8", errors="replace")
+        )
 
     compiler_substituted = False
     theorem_summary: dict[str, Any] | None = None
@@ -1407,42 +1474,29 @@ def evaluate_prove_run(
                 failure_reasons.append(f"failed to parse Bazel build event JSON: {exc}")
 
     if rc == 0 and bep_info is not None and not failure_reasons:
-        if not bep_info["target_success"]:
-            failure_reasons.append(f"BEP did not record successful completion of target {target}")
-        if bep_info["failed_actions"]:
-            failure_reasons.append(
-                f"BEP recorded {len(bep_info['failed_actions'])} failed action(s) despite exit 0"
-            )
-        finished = bep_info.get("build_finished")
-        if finished is not None and (
-            not finished["overall_success"]
-            or (finished["exit_code"] is not None and finished["exit_code"] != 0)
-        ):
-            failure_reasons.append(
-                f"BEP buildFinished reported unsuccessful build: {finished}"
-            )
-        sub_detected, compiler_reasons = check_bep_compiler_selection(
-            bep_info, target, expected_compiler_label
-        )
-        if sub_detected:
-            compiler_substituted = True
-        failure_reasons.extend(compiler_reasons)
-
         expected_rule_kind = {
             "library": "_library rule",
             "program": "_binary rule",
             "test": "_crate_test rule",
         }[mode]
-        observed_kinds = bep_info.get("target_kinds", [])
-        if len(observed_kinds) > 1:
-            failure_reasons.append(
-                f"target {target} reported conflicting Bazel rule kinds: {observed_kinds}"
-            )
-        elif len(observed_kinds) == 1 and observed_kinds[0] != expected_rule_kind:
-            failure_reasons.append(
-                f"target {target} has Bazel rule kind {observed_kinds[0]!r}, "
-                f"incompatible with mode={mode!r} (expected {expected_rule_kind!r})"
-            )
+        sub_detected, bep_reasons = validate_bep_target_completion(
+            bep_info,
+            target,
+            expected_rule_kind=expected_rule_kind,
+            expected_compiler_label=expected_compiler_label,
+        )
+        if sub_detected:
+            compiler_substituted = True
+        for reason in bep_reasons:
+            if "has Bazel rule kind" in reason:
+                failure_reasons.append(
+                    reason.replace(
+                        f" (expected {expected_rule_kind!r})",
+                        f", incompatible with mode={mode!r} (expected {expected_rule_kind!r})",
+                    )
+                )
+            else:
+                failure_reasons.append(reason)
 
         if not failure_reasons:
             if mode == "library":
@@ -1819,12 +1873,17 @@ def evaluate_prove_run(
         checks_ok
         and bep_artifact_bindings.get(primary_binding_key, {}).get("bep_digest_verified", False)
     )
+    reported_proof_kind: str | None = (
+        proof_kind
+        if status == "passed"
+        else (f"partial_{proof_kind}" if status == "partial" else None)
+    )
     report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "mode": mode,
         "requested_mode": mode,
         "bazel_command": bazel_command,
-        "proof_kind": proof_kind,
+        "proof_kind": reported_proof_kind,
         "requested_proof_kind": proof_kind,
         "verified_proof_kind": proof_kind if status == "passed" else None,
         "verification_level": verification_level,
