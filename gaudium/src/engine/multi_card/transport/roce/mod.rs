@@ -18,7 +18,7 @@ pub mod mock;
 mod topology;
 
 /// Pinned immutable `G2CFirm-SDK` revision linked by this live backend.
-pub const LIVE_SDK_REV: &str = "7ecc44df96155f1e75c9be500bae62a44c816e14";
+pub const LIVE_SDK_REV: &str = "2c6db6b2d8b8880f1fc8826a8a01b718d2c18cb9";
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use live::{
