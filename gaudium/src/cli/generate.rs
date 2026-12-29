@@ -1412,63 +1412,38 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         return Err("--build-cache-chunks needs --build-cache".into());
     }
 
-    // `--mind-reader auto`: a one-shot run reads the probes the server made for this checkpoint
-    // and precision; it makes none itself
-    cfg.probes_file = gaudium::engine::insight::calibrate::cached(
-        None,
-        &cfg,
-        "they are calibrated by `gaudium --serve` when it loads the model",
-    )
-    .probes_file;
     if let Some(cards) = nc_cards {
         cfg.cards = Some(cards);
     }
     cfg.nemochonk_transport = nc_transport;
     let selection = selection.ok_or("missing Direct target")?;
-    let h6 = selection.h6.as_path();
-    let engine = selection.target.load_kind(cfg.embed_mode, g4_check)?;
-    gaudium::engine::option_support::check_direct_load(&cfg, engine)?;
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if selection.target.measures_scales() {
-        gaudium::engine::first_scales::ensure(&cfg, h6, false)?;
-    }
-    // (a Direct engine reads edited weights from a folder of their own, which is there until the end)
-    let (cfg, _edited) = if !nemo {
-        gaudium::weight_patch::view::direct(&cfg, &Default::default(), None)?
-    } else {
-        (cfg, None)
+    let nic = match selection.target.engine {
+        DirectEngine::Qwen3 | DirectEngine::Qwen3Embed => q3_nic.clone(),
+        DirectEngine::Qwen4 => direct_nic.clone(),
+        DirectEngine::MuseGlimmer => mg_nic.clone(),
+        DirectEngine::Gemma4 | DirectEngine::Gemma4Check => g4_nic.clone(),
+        DirectEngine::Inkling2 => ik2_nic.clone(),
+        DirectEngine::NemoChonk => nc_nic.clone(),
     };
+    let mut direct_load = gaudium::engine::DirectLoad::with_h6(&selection.h6)
+        .with_expected_target(selection.target)
+        .with_nic(nic)
+        .with_gemma4_check(g4_check)
+        .with_muse_dflash2(mg_dflash2)
+        .with_qwen4_save_readout(save_readout);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if q4 {
+        direct_load = direct_load.with_qwen4_options(Some(direct_options));
+    }
+    let prepared = direct_load.prepare(&cfg)?;
     let dfusion = df_options.map(|opts| {
-        gaudium::dfusion::Runtime::open(opts, &cfg, direct_generation, tok.clone())
+        gaudium::dfusion::Runtime::open(opts, prepared.config(), direct_generation, tok.clone())
     }).transpose()?;
     // Stop requests (SIGINT/SIGTERM) end generation between synced launches, never mid-launch.
     gaudium::signals::install();
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let mut engine: Box<dyn GenEngine> = {
-        let _ = (h6, q3_nic, g4_nic, mg_nic, ik2_nic, nc_nic);
-        return Err("Direct requires Linux x86-64".into());
-    };
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let mut engine: Box<dyn GenEngine> = match engine {
-        DirectEngine::Gemma4Check => {
-            if all_prompts.len() != 1 {
-                return Err("--g4-direct-check runs one prompt".into());
-            }
-            return gaudium::engine::gemma4::direct::check(&cfg, h6, &all_prompts[0], params.max_new);
-        }
-        DirectEngine::Inkling2 => gaudium::engine::inkling2::direct::worker::load(&cfg, h6, ik2_nic.as_deref())?,
-        DirectEngine::Gemma4 => gaudium::engine::gemma4::direct::load(&cfg, h6, g4_nic.as_deref())?,
-        DirectEngine::MuseGlimmer => match mg_dflash2.as_deref() {
-            Some(dir) => gaudium::engine::muse_glimmer::direct::load_spec(&cfg, h6, dir, mg_nic.as_deref())?,
-            None => gaudium::engine::muse_glimmer::direct::load(&cfg, h6, mg_nic.as_deref())?,
-        },
-        DirectEngine::Qwen3 | DirectEngine::Qwen3Embed =>
-            gaudium::engine::qwen3::direct::load(&cfg, h6, q3_nic.as_deref(), cfg.vision_max_patches > 0)?,
-        DirectEngine::NemoChonk =>
-            gaudium::engine::nemochonk::runtime::engine::open_live_with_nic(&cfg, h6, None, nc_nic.as_deref())?,
-        DirectEngine::Qwen4 => gaudium::engine::qwen4::direct::load_with_profile(
-            &cfg, h6, None, direct_options, save_readout.as_deref(), direct_nic.as_deref(),
-        )?,
+    let mut engine: Box<dyn GenEngine> = match prepared.open_or_check(&all_prompts, params.max_new)? {
+        gaudium::engine::DirectOpened::Checked => return Ok(()),
+        gaudium::engine::DirectOpened::Engine(engine) => engine,
     };
     if let Some(v) = vision_in {
         engine.set_request_images(v.images.clone())?;

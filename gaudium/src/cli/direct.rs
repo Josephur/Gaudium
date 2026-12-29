@@ -1,6 +1,6 @@
 //! Parse coefficient overrides in one place. Only parsed option names reach
 //! this module. A prompt, system message or file name cannot select a backend.
-use gaudium::engine::direct_target::{DirectTarget, FAMILIES};
+use gaudium::engine::direct_target::{default_h6, missing_h6_message, DirectTarget, FAMILIES};
 use gaudium::engine::option_support::DirectEngine;
 use gaudium::server::ModelSpecEntry;
 use std::path::PathBuf;
@@ -80,11 +80,7 @@ impl DirectArgs {
     }
 
     fn default_h6(&self) -> Option<PathBuf> {
-        self.common.clone().or_else(|| {
-            std::env::var_os("GAUDIUM_H6")
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-        })
+        self.common.clone().or_else(default_h6)
     }
 
     pub fn single(
@@ -180,8 +176,5 @@ pub fn check_controls(engine: DirectEngine, allowed: bool, q4_profile: bool, sto
 }
 
 fn missing(target: DirectTarget) -> String {
-    format!(
-        "Direct needs an H6 file. Set GAUDIUM_H6 or pass --h6 FILE ({} FILE is also accepted)",
-        target.flag
-    )
+    missing_h6_message(target)
 }

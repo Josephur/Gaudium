@@ -232,22 +232,9 @@ pub(super) fn run_fp8_calibrate(args: &[String]) -> Result<(), String> {
     cfg.fp8_calibrate = true;
 
     gaudium::signals::install();
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let mut engine: Box<dyn MeasuresScales> = {
-        let h6 = selected.h6.as_path();
-        match selected.target.engine {
-            DirectEngine::MuseGlimmer => Box::new(gaudium::engine::muse_glimmer::direct::load(&cfg, h6, None)?),
-            DirectEngine::Gemma4 => gaudium::engine::gemma4::direct::calibrate(&cfg, h6)?,
-            DirectEngine::Qwen4 => {
-                use gaudium::engine::qwen4::direct::{load_with_options, Options};
-                Box::new(load_with_options(&cfg, h6, None, Options::TOKEN)?)
-            }
-            DirectEngine::Qwen3 => Box::new(gaudium::engine::qwen3::direct::load(&cfg, h6, None, false)?),
-            _ => return Err("Direct FP8 calibration supports Qwen3, Qwen4, Gemma 4 and Muse Glimmer".into()),
-        }
-    };
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let mut engine: Box<dyn MeasuresScales> = return Err("Direct requires Linux x86-64".into());
+    let mut engine: Box<dyn MeasuresScales> = gaudium::engine::DirectLoad::with_h6(&selected.h6)
+        .with_expected_target(selected.target)
+        .open_calibrator(&cfg)?;
     let mut rows = 0usize;
     for (name, ids) in &prompts {
         if gaudium::signals::term_requested() {
@@ -833,11 +820,9 @@ pub(super) fn run_embed(args: &[String]) -> Result<(), String> {
         Box::new(gaudium::engine::mock::MockEngine::load(&cfg, 60.0)?)
     } else {
         let selected = selected.ok_or("missing Direct embedding target")?;
-        gaudium::engine::option_support::check_direct_load(&cfg, selected.target.load_kind(true, false)?)?;
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        { gaudium::engine::qwen3::direct::load(&cfg, &selected.h6, None, false)? }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        { return Err("Direct requires Linux x86-64".into()); }
+        gaudium::engine::DirectLoad::with_h6(&selected.h6)
+            .with_expected_target(selected.target)
+            .open(&cfg)?
     };
     let report = engine.embed_batch(
         &items,

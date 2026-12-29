@@ -3,6 +3,22 @@
 use super::option_support::DirectEngine;
 use crate::model_spec::ModelFamily;
 use crate::model_text::ModelText;
+use std::path::PathBuf;
+
+/// Common H6 coefficient path configured in the environment (`GAUDIUM_H6`), when non-empty.
+pub fn default_h6() -> Option<PathBuf> {
+    std::env::var_os("GAUDIUM_H6")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Shared refusal diagnostic when no H6 file was supplied for a Direct load.
+pub fn missing_h6_message(target: DirectTarget) -> String {
+    format!(
+        "Direct needs an H6 file. Set GAUDIUM_H6 or pass --h6 FILE ({} FILE is also accepted)",
+        target.flag
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectTarget {
@@ -51,6 +67,12 @@ impl DirectTarget {
     }
 
     pub fn checkpoint(text: &ModelText) -> Result<Self, String> {
+        if text.gguf().is_some() {
+            return Err(
+                "Direct GGUF loading is pending (#783). Use a supported checkpoint directory"
+                    .into(),
+            );
+        }
         Self::from_spec(text, &text.spec()?)
     }
 
