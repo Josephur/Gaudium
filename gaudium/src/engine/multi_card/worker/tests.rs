@@ -1771,7 +1771,9 @@ fn a_reply_waiting_for_its_send_goes_before_a_preparation() {
         let ended = worker.join().unwrap();
         let log = log.lock().unwrap();
         if fails {
-            assert!(told.unwrap().contains(LEFT) && ended.unwrap_err().contains(LEFT));
+            // (its card closed whole, so the worker itself ends well; the coordinator has the error)
+            assert!(told.unwrap().contains(LEFT));
+            assert_eq!(ended, Ok(()));
             assert_eq!(done, [1]);
             assert_eq!(log[..], ["run 0", "sent 1", "prepare 2", "close"], "{log:?}");
         } else {
