@@ -60,6 +60,7 @@ pub(super) fn serve_open_in(
         let drafter = link.recv_drafter()?;
         let beside = Some(link.recv_text()?).filter(|dir| !dir.is_empty()).map(PathBuf::from);
         let mut cfg = EngineConfig::new(model_dir, kernels_dir);
+        cfg.cards = None;
         // This process runs the features its parent selected and no other.
         cfg.probes_file = ask.probes.clone();
         if ask != taps::Ask::default() {
@@ -94,6 +95,8 @@ pub(super) fn serve_open_in(
         cfg.ple_tier = ple_tier;
         cfg.ple_prefix_reserve = ple_prefix_reserve;
         cfg.steer_file = super::super::direct_steer::read_worker_source(link, |l| l.recv_text())?;
+        let hbm_cap = link.recv_u64()?;
+        cfg.hbm_limit_bytes = (hbm_cap > 0).then_some(hbm_cap);
         Ok(Ok((cfg, PathBuf::from(H6_PATH), lanes)))
     })();
     let (mut cfg, h6, lanes) = match opened {
@@ -113,6 +116,14 @@ pub(super) fn serve_open_in(
     };
     let teardown = Teardown::default();
     cfg.teardown_err = Some(teardown.clone());
+    // Verify a physical card is visible to this worker before device acquisition so an inherited
+    // `hbm_limit_bytes` cap never masks a missing or ambiguous card after `cfg.cards = None`.
+    if let Err(e) = super::super::direct_hbm::verify_worker_card(&mut cfg) {
+        let _ = link.tag(ERROR);
+        let _ = link.send_text(&e);
+        let _ = link.flush();
+        return direct_owner::end_of_failed_load(e, &teardown);
+    }
     // TODO(rusty-bends-overhaul): a failure before the server is handed over is the load's, which
     // the parent is told of; one after it is not told twice.
     let mut loaded = false;

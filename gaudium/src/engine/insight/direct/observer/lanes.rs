@@ -967,8 +967,7 @@ fn work(rx: Receiver<Told>, model: &Model, mut link: DirectLink, mut told: (u64,
             Told::Close => break,
         }
     }
-    link.close()?;
-    output.result
+    output.closed(link.close())
 }
 
 pub(crate) struct LaneObserver<P = PreparedDag> {

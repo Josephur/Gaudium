@@ -5,10 +5,12 @@ use super::direct_target::DirectTarget;
 use super::{direct_left::tell, fp8_graph::WeightPrecision, fp8_pack, EngineConfig, ModelSpec};
 #[cfg(test)]
 use crate::model_spec::ModelFamily;
-use crate::own_files::{clear_left, OwnFolder, LOCK};
-use std::io;
-use std::path::{Path, PathBuf};
+use crate::own_files::{clear_left_if, OwnFolder, LOCK};
 use gaudium_base::process::{Command, Stdio};
+use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 /// The texts, each read as one conversation: prose, code in two languages, a question, and the short
 /// requests of the probe calibration in five languages. They stay as they are: the task scores in
@@ -37,21 +39,39 @@ fn missing(cfg: &EngineConfig, spec: &ModelSpec) -> Option<PathBuf> {
     (dense && collector && !cfg.fp8_calibrate && fp8_pack::configured_act(cfg).is_none() && !path.exists()).then_some(path)
 }
 
+/// The table [`ensure`] has to make for this load first.
+pub fn table_to_make(cfg: &EngineConfig) -> Option<PathBuf> {
+    missing(cfg, &super::model_spec(&cfg.model_dir).ok()?)
+}
+
 /// Whether [`ensure`] has a table to make for this load first.
 pub fn needed(cfg: &EngineConfig) -> bool {
-    super::model_spec(&cfg.model_dir).is_ok_and(|spec| missing(cfg, &spec).is_some())
+    table_to_make(cfg).is_some()
 }
 
 /// How the folder starts that a calibration writes its table into, beside the table's own place.
 const MEASURING: &str = ".measuring-scales-";
 
-/// The folder for the output of one calibration, on the file system of `table`. It goes with everything in it
-/// when the value does, and with a later call when the process was stopped and its calibration has ended.
+/// Removes abandoned scratch. A complete output may be the only copy of a table whose
+/// publication failed, so keep it unless its final name points to the same inode.
+fn clear_calibration_scratch(table: &Path) {
+    let Some(dir) = table.parent() else { return };
+    clear_left_if(dir, MEASURING, |root| {
+        match fs::symlink_metadata(root.join(fp8_pack::ACT_TABLE_FILE)) {
+            Ok(candidate) => fs::symlink_metadata(table).is_ok_and(|published| {
+                (published.dev(), published.ino()) == (candidate.dev(), candidate.ino())
+            }),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
+    });
+}
+
+/// The folder for the output of one calibration, on the file system of `table`.
 // TODO(rusty-bends-overhaul): a load never finds what is in this folder.
 fn beside(table: &Path) -> io::Result<OwnFolder> {
     let dir = table.parent().ok_or(io::ErrorKind::InvalidInput)?;
     std::fs::create_dir_all(dir)?;
-    clear_left(dir, MEASURING);
+    clear_calibration_scratch(table);
     let own = OwnFolder::new(dir, MEASURING)?;
     // (the finished table gets its name as a link, so a place without links is told before any card time)
     crate::own_files::check_hard_links(&own.path().join(LOCK), &own.path().join("link"))?;
@@ -84,11 +104,11 @@ pub(crate) fn calibration_command(mut run: Command, cfg: &EngineConfig, flag: &s
 /// out by a queue this process has no turn of, so nothing is measured and the error says how to do it.
 // TODO(rusty-bends-overhaul): no card is opened while `shared`, and the table is there only after a run that ended well.
 pub fn ensure(cfg: &EngineConfig, h6: &Path, shared: bool) -> Result<(), String> {
-    ensure_by(cfg, h6, shared, || std::env::current_exe().map(Command::new))
+    ensure_by(cfg, h6, shared, || program(cfg))
 }
 
 /// [`ensure`] with the program that measures; the arguments of the calibration are added to it.
-fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce() -> io::Result<Command>) -> Result<(), String> {
+fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce() -> Result<Command, String>) -> Result<(), String> {
     // (a model that cannot be read is refused by the checks of the start, in their order and words)
     let Ok(spec) = super::model_spec(&cfg.model_dir) else { return Ok(()) };
     let Some(table) = missing(cfg, &spec) else { return Ok(()) };
@@ -101,27 +121,87 @@ fn ensure_by(cfg: &EngineConfig, h6: &Path, shared: bool, program: impl FnOnce()
     if table.is_symlink() {
         return Err(format!("FP8 weights need a table of activation scales, and {} is a link to a file that is not there: bring the file back or remove the link", table.display()));
     }
+    // Verify a physical card (selected PCI card(s) or default card) exists and reports HBM, and
+    // validate launcher substitutions (`{module}`) for every selected card before creating a probe
+    // file or spawning a calibration child.
+    match cfg.cards.as_deref() {
+        Some(list) => {
+            let (resolved, _) = super::direct_hbm::pci_placement_for(list)?;
+            #[cfg(target_os = "linux")]
+            super::multi_card::seat::check_launch_for(
+                std::env::var(super::multi_card::seat::LAUNCH).ok().as_deref(),
+                &resolved,
+            )?;
+            #[cfg(not(target_os = "linux"))]
+            let _ = resolved;
+        }
+        None => {
+            super::direct_hbm::limit_for(cfg)?;
+        }
+    }
     let own = beside(&table).map_err(|e| {
         let dir = table.parent().unwrap_or(&table).display();
         format!("FP8 weights need a table of activation scales and {dir} cannot be written ({e}): make it elsewhere with `{by_hand} --out <file>` and name it with --fp8-act")
     })?;
     tell(format_args!("[gaudium] first start of {model} with FP8 weights: measuring its activation scales. This loads the model once in BF16 and happens only once"));
     let start = std::time::Instant::now();
-    let program = program().map_err(|e| format!("this program's path: {e}"))?;
-    let mut run = calibration_command(program, cfg, flag, h6, &output(&own));
+    let mut run = calibration_command(program()?, cfg, flag, h6, &output(&own));
     // (the card's setup of the model's own worker, which a server that also runs others names apart)
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let _copy = super::direct_owner::one_lane_environment(&mut run, &spec)?;
-    run_calibration(run, own, &table, &cfg.model_dir, &spec, &by_hand)?;
-    tell(format_args!("[gaudium] activation scales of {model} measured in {:.0} s, kept in {}", start.elapsed().as_secs_f64(), table.display()));
+    let publication = run_calibration(run, own, &table, &cfg.model_dir, &spec, &by_hand)?;
+    tell(format_args!("{}", publication.message(&cfg.model_dir, &table, start.elapsed())));
     Ok(())
+}
+
+/// The program that measures the scales of `cfg`. When `cfg.cards` names a PCI placement, it is started
+/// through `multi_card::seat::program_with`, so the calibration runs on the alias's own selected card and
+/// does not inherit the parent's default card.
+fn program(cfg: &EngineConfig) -> Result<Command, String> {
+    let own = || std::env::current_exe().map_err(|e| format!("this program's path: {e}"));
+    #[cfg(target_os = "linux")]
+    {
+        program_with(
+            cfg,
+            std::env::var(super::multi_card::seat::LAUNCH).ok().as_deref(),
+            own,
+            &super::multi_card::pci::resolve_pci_cards,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if cfg.cards.is_some() {
+            return Err("--cards needs Linux".into());
+        }
+        own().map(Command::new)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn program_with(
+    cfg: &EngineConfig,
+    launch: Option<&str>,
+    own_exe: impl FnOnce() -> Result<PathBuf, String>,
+    resolve: &dyn Fn(&[super::multi_card::pci::PciAddr]) -> Result<Vec<super::multi_card::pci::CardDeviceInfo>, String>,
+) -> Result<Command, String> {
+    let Some(list) = cfg.cards.as_deref() else { return own_exe().map(Command::new) };
+    // FP8 calibration intentionally runs one BF16 child on the first selected card of a
+    // multi-replica server alias (matching `aliases.rs` BF16 calibration capacity checks).
+    let parsed = super::multi_card::pci::parse_pci_list(list)?;
+    let idx = cfg.card_at.as_ref().map_or(0, |s| s.at);
+    let card = parsed.get(idx).ok_or_else(|| format!("no calibration card {idx} of {}", parsed.len()))?;
+    let mut one = cfg.clone();
+    one.cards = Some(card.canonical());
+    one.card_at = None;
+    super::multi_card::seat::program_with(&one, launch, own_exe, resolve)
 }
 
 /// Runs the calibration `run`, whose `--out` is the [`output`] of `own`, and gives a table that this model's load
 /// takes the name `table`. One that another start put there meanwhile stays, and this load uses that.
 // TODO(rusty-bends-overhaul): `table` appears only after an exit with success and the check of its load, and a
-// file that has the name is never replaced.
-fn run_calibration(mut run: Command, own: OwnFolder, table: &Path, model: &Path, spec: &ModelSpec, by_hand: &str) -> Result<(), String> {
+// file that has the name is never replaced. Success includes a clean teardown: the calibration writes its table
+// and ends with 0 only once its Direct load has closed without an error.
+fn run_calibration(mut run: Command, own: OwnFolder, table: &Path, model: &Path, spec: &ModelSpec, by_hand: &str) -> Result<Publication, String> {
     // Ordinary loaders use eprintln! before measurement. Give them a live reader even if our
     // log goes away, and drain as they run so a full pipe cannot stall calibration.
     run.stderr(Stdio::piped());
@@ -145,19 +225,50 @@ fn run_calibration(mut run: Command, own: OwnFolder, table: &Path, model: &Path,
     }
     let usable = |file: &Path| fp8_pack::check_direct_table(file, model, spec);
     usable(&made).map_err(|e| format!("the FP8 calibration of {name} gave a table that is not kept: {e}. By hand: `{by_hand}`"))?;
-    // (what is left of the folder does not matter to the table, whatever becomes of its other name)
-    match std::fs::hard_link(&made, table) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            usable(table).map_err(|e| format!("a table of activation scales appeared during the FP8 calibration of {name} and stays as it is: {e}"))?;
-            tell(format_args!("[gaudium] another start made {} meanwhile: this one uses it", table.display()));
+    let published = publish(&made, table, usable, |path| fs::File::open(path)?.sync_all());
+    let publication = match published {
+        Ok(publication) => publication,
+        Err(error) => {
+            own.keep();
+            return Err(format!("publish the activation scales of {name} as {}: {error}. The measured table remains at {}", table.display(), made.display()));
         }
-        done => done.map_err(|e| format!("keep the activation scales of {name} as {}: {e}", table.display()))?,
+    };
+    // (a calibration that outlived its start may have ended since this one began)
+    clear_calibration_scratch(table);
+    Ok(publication)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Publication {
+    Measured,
+    Reused,
+}
+
+impl Publication {
+    fn message(&self, model: &Path, table: &Path, elapsed: std::time::Duration) -> String {
+        match self {
+            Self::Measured => format!("[gaudium] activation scales of {} measured in {:.0} s, kept in {}", model.display(), elapsed.as_secs_f64(), table.display()),
+            Self::Reused => format!("[gaudium] another start made {} meanwhile: this one uses it", table.display()),
+        }
     }
-    // (a calibration that outlived its start may have ended since this one began, and no later start looks)
-    if let Some(dir) = table.parent() {
-        clear_left(dir, MEASURING);
+}
+
+// TODO(rusty-bends-overhaul): the candidate's contents are synced before its final name can appear.
+fn publish(
+    made: &Path,
+    table: &Path,
+    usable: impl FnOnce(&Path) -> Result<(), String>,
+    sync: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<Publication, String> {
+    sync(made).map_err(|e| format!("sync the measured table: {e}"))?;
+    match fs::hard_link(made, table) {
+        Ok(()) => Ok(Publication::Measured),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            usable(table).map_err(|e| format!("a table of activation scales appeared during calibration and stays as it is: {e}"))?;
+            Ok(Publication::Reused)
+        }
+        Err(e) => Err(e.to_string()),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -207,7 +318,8 @@ mod tests {
         let text = r#""hidden_size": 2560, "intermediate_size": 10240, "num_attention_heads": 8,
             "num_key_value_heads": 2, "num_global_key_value_heads": null, "sliding_window": 512,
             "attention_k_eq_v": false, "hidden_size_per_layer_input": 256,
-            "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 18"#;
+            "vocab_size_per_layer_input": 262144, "num_kv_shared_layers": 18,
+            "max_position_embeddings": 131072"#;
         std::fs::write(model.join("config.json"), super::super::gemma4::tests::spec_json(text, 42, 6)).unwrap();
         let mut cfg = EngineConfig::new(model, "kernels".into());
         cfg.precision = WeightPrecision::Fp8;
@@ -219,6 +331,34 @@ mod tests {
         let mut all: Vec<_> = std::fs::read_dir(table.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         all.sort();
         all
+    }
+
+    #[test]
+    fn publication_requires_a_successful_sync_before_linking() {
+        let (dir, cfg) = without_a_table("sync");
+        let table = cfg.model_dir.join(fp8_pack::ACT_TABLE_FILE);
+        let folder = beside(&table).unwrap();
+        let made = output(&folder);
+        fs::write(&made, scales(1.0)).unwrap();
+        let unused = |_: &Path| panic!("no table appeared meanwhile");
+        let error = publish(&made, &table, unused, |path| {
+            assert_eq!(path, made);
+            assert!(!table.exists());
+            Err(io::Error::other("sync failed"))
+        }).unwrap_err();
+        assert!(error.contains("sync failed"), "{error}");
+        assert!(!table.exists());
+        assert_eq!(fs::read_to_string(&made).unwrap(), scales(1.0));
+        assert_eq!(
+            publish(&made, &table, unused, |path| {
+                assert!(!table.exists());
+                fs::File::open(path)?.sync_all()
+            }).unwrap(),
+            Publication::Measured,
+        );
+        assert_eq!(fs::read_to_string(&table).unwrap(), scales(1.0));
+        drop(folder);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// A process of this test stands for each calibration: none opens a card.
@@ -284,7 +424,7 @@ mod tests {
                     until("the start is over", || folder.join("go on").exists());
                     // (what the calibration does with its output)
                     std::fs::create_dir_all(folder).unwrap();
-                    std::fs::write(&out, scales(1.0)).unwrap();
+                    std::fs::write(out.with_extension("tmp"), "half").unwrap();
                 }
                 other => panic!("{other}"),
             }
@@ -339,7 +479,7 @@ mod tests {
         assert!(left.join("started").exists() && used.path() != left);
         std::fs::write(left.join("go on"), "").unwrap();
         until("the calibration has ended and its folder is gone", || {
-            clear_left(table.parent().unwrap(), MEASURING);
+            clear_calibration_scratch(&table);
             !left.exists()
         });
         assert!(needed(&cfg) && names_beside(&table).len() == 1, "{:?}", names_beside(&table));
@@ -348,19 +488,46 @@ mod tests {
         let (both, measure) = (["3.0", "4.0"].map(child), &measure);
         std::thread::scope(|s| {
             let both = both.map(|child| s.spawn(move || measure(child)));
-            both.into_iter().for_each(|t| t.join().unwrap().unwrap());
+            for measured in both {
+                measured.join().unwrap().unwrap();
+            }
         });
         assert!([3.0, 4.0].map(scales).contains(&read()));
         assert_eq!(names_beside(&table), [used.path().file_name().unwrap().to_str().unwrap(), TABLE]);
         drop(used);
 
+        // A link error without a racing table also leaves the measured file recoverable.
+        let own = beside(&table).unwrap();
+        let candidate = output(&own);
+        let unavailable = table.with_file_name("missing-dir").join(TABLE);
+        let mut calibrated = child("good");
+        calibrated.arg("--out").arg(&candidate);
+        let error = run_calibration(calibrated, own, &unavailable, &cfg.model_dir, &spec, "by hand").unwrap_err();
+        assert!(error.contains(candidate.to_str().unwrap()), "{error}");
+        clear_calibration_scratch(&table);
+        assert_eq!(fs::read_to_string(&candidate).unwrap(), scales(1.0));
+        fs::remove_dir_all(candidate.parent().unwrap()).unwrap();
+
         // a table that appears meanwhile stays, good or not
-        for (what, kept) in [("late", Ok(scales(2.0))), ("spoiled", Err("of someone else".to_string()))] {
-            std::fs::remove_file(&table).unwrap();
-            assert_eq!(run(what).is_ok(), kept.is_ok(), "{what}");
-            assert_eq!(read(), kept.unwrap_or_else(|text| text), "{what}");
-            assert_eq!(names_beside(&table), [TABLE]);
-        }
+        std::fs::remove_file(&table).unwrap();
+        let publication = run("late").unwrap();
+        assert_eq!(publication, Publication::Reused);
+        let message = publication.message(&cfg.model_dir, &table, std::time::Duration::ZERO);
+        assert!(message.contains("this one uses it") && !message.contains("measured"), "{message}");
+        assert_eq!(read(), scales(2.0));
+        assert_eq!(names_beside(&table), [TABLE]);
+
+        std::fs::remove_file(&table).unwrap();
+        let error = run("spoiled").unwrap_err();
+        assert_eq!(read(), "of someone else");
+        clear_calibration_scratch(&table);
+        let [recovery, final_name] = names_beside(&table).try_into().unwrap();
+        assert_eq!(final_name, TABLE);
+        let recovery = table.with_file_name(recovery);
+        let candidate = recovery.join(TABLE);
+        assert!(error.contains(candidate.to_str().unwrap()), "{error}");
+        assert_eq!(std::fs::read_to_string(&candidate).unwrap(), scales(1.0));
+        std::fs::remove_dir_all(recovery).unwrap();
 
         // a published table is a success, whatever becomes of the folder it was written in
         std::fs::remove_file(&table).unwrap();
@@ -369,7 +536,7 @@ mod tests {
         for name in names_beside(&table).iter().filter(|name| *name != TABLE) {
             std::fs::set_permissions(table.with_file_name(name), std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        clear_left(table.parent().unwrap(), MEASURING);
+        clear_calibration_scratch(&table);
         assert_eq!(names_beside(&table), [TABLE]);
         // no later start measures, so this one also removes what was left while it ran
         std::fs::remove_file(&table).unwrap();
@@ -405,7 +572,7 @@ mod tests {
         const CHILD: &str = "GAUDIUM_FIRST_SCALES_BROKEN_STDERR_TEST";
         let subprocess = |mode: &str| this_test(CHILD, mode);
         match std::env::var(CHILD).as_deref() {
-            Ok(mode @ ("fail" | "missing" | "success" | "malformed" | "legacy")) => {
+            Ok(mode @ ("fail" | "missing" | "success" | "malformed" | "legacy" | "reuse")) => {
                 // Exercise the actual plan diagnostic without opening a card.
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 crate::engine::qwen4::direct::decode::note_engine(None, &Default::default());
@@ -427,6 +594,12 @@ mod tests {
                     let out = out();
                     std::fs::write(&out, scales(1.5)).unwrap();
                     std::fs::write(out.parent().unwrap().with_file_name("scales"), unmarked).unwrap();
+                }
+                if mode == "reuse" {
+                    let out = out();
+                    let table = out.parent().unwrap().with_file_name(out.file_name().unwrap());
+                    fs::write(&out, scales(1.5)).unwrap();
+                    fs::write(table, scales(2.5)).unwrap();
                 }
                 return;
             }
@@ -460,6 +633,10 @@ mod tests {
                 let (dir, cfg) = without_a_table("log");
                 ensure_by(&cfg, Path::new("h6"), false, || Ok(subprocess("success"))).unwrap();
                 assert!(!needed(&cfg));
+                let table = fp8_pack::act_path_of(&cfg);
+                fs::remove_file(&table).unwrap();
+                ensure_by(&cfg, Path::new("h6"), false, || Ok(subprocess("reuse"))).unwrap();
+                assert_eq!(fs::read_to_string(table).unwrap(), scales(2.5));
                 std::fs::remove_dir_all(dir).unwrap();
                 return;
             }
@@ -473,6 +650,8 @@ mod tests {
         assert!(log.contains("Qwen4 Direct engine"));
         assert!(log.contains("[loader] done"));
         assert_eq!(log.matches("does not say how its texts were framed").count(), 2);
+        assert_eq!(log.matches("measured in ").count(), 1);
+        assert_eq!(log.matches("this one uses it").count(), 1);
         let (writer, reader) = UnixStream::pair().unwrap();
         drop(reader);
         let broken = subprocess("broken").stderr(Stdio::from(OwnedFd::from(writer))).output().unwrap();
@@ -552,5 +731,104 @@ mod tests {
             assert!(e.contains("--fp8-calibrate") && e.contains("--g4-direct") && e.contains("queue"), "{e}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ensure_refuses_missing_pci_card_before_probe_or_spawn() {
+        use super::super::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use super::super::multi_card::pci::PciAddr;
+
+        let (dir, mut cfg) = without_a_table("pci");
+        cfg.precision = WeightPrecision::Fp8All;
+        cfg.cards = Some("09:00.0".into());
+        if fp8_pack::configured_act(&cfg).is_none() {
+            let fixture = TestFixture::from_cards(
+                &[("01:00.0", 0, Some(TEST_CARD_BYTES))],
+                Err("ambiguous default control".into()),
+            );
+            let miss = PciAddr::parse("09:00.0").unwrap().canonical();
+            let err = with_test_probes(fixture, || ensure(&cfg, Path::new("h6"), false)).unwrap_err();
+            assert!(err.contains(&miss) && err.contains("not found"), "{err}");
+
+            // Cardless default host (`cards = None`, `default_control = Ok(None)`): live
+            // calibration refuses before probe creation or spawn, while offline Gemma 4
+            // `calibration_bytes(..., None)` still succeeds.
+            let mut default_cfg = cfg.clone();
+            default_cfg.cards = None;
+            let cardless = TestFixture::from_cards(&[], Ok(None));
+            with_test_probes(cardless, || {
+                let err_ensure = ensure(&default_cfg, Path::new("h6"), false).unwrap_err();
+                assert!(
+                    err_ensure.contains("no card is on this machine"),
+                    "ensure must refuse cardless default host: {err_ensure}"
+                );
+                let mut cal = EngineConfig::new(default_cfg.model_dir.clone(), PathBuf::new());
+                cal.precision = WeightPrecision::Bf16;
+                cal.fp8_calibrate = true;
+                cal.prefix_slots = 0;
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                {
+                    assert!(
+                        super::super::gemma4::direct::calibration_bytes(&cal, None).is_ok(),
+                        "offline calibration_bytes must stay cardless-compatible"
+                    );
+                    let err_cal = super::super::gemma4::direct::calibrate(&cal, Path::new("h6"))
+                        .err()
+                        .expect("live calibrate must refuse cardless host");
+                    assert!(err_cal.contains("no card is on this machine"), "{err_cal}");
+                }
+            });
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn calibration_command_uses_selected_pci_card_and_drops_parent_card_env() {
+        use super::super::multi_card::pci::{CardDeviceInfo, PciAddr};
+
+        let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+        cfg.cards = Some("02:00.0".into());
+        let card_b = PciAddr::parse("02:00.0").unwrap().canonical();
+        let own = || std::env::current_exe().map_err(|e| e.to_string());
+        let resolve = |requested: &[PciAddr]| -> Result<Vec<CardDeviceInfo>, String> {
+            Ok(requested
+                .iter()
+                .map(|pci| CardDeviceInfo {
+                    pci: pci.clone(),
+                    accel_index: 1,
+                    module_id: Some(1),
+                    compute_node: PathBuf::from("/dev/accel/accel1"),
+                    control_node: PathBuf::from("/dev/accel/accel_controlD1"),
+                })
+                .collect())
+        };
+        let command = |cfg: &EngineConfig| {
+            let program = program_with(cfg, Some("card-launcher --only {pci} --"), own, &resolve).unwrap();
+            calibration_command(program, cfg, "--g4-direct", Path::new("h6"), Path::new("scales.txt"))
+        };
+        let cmd = command(&cfg);
+        assert_eq!(cmd.get_program(), "card-launcher");
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|a| a == &card_b), "expected {card_b} in {args:?}");
+        assert!(args.iter().any(|a| a == "--fp8-calibrate"), "{args:?}");
+        for key in [
+            "GAUDIUM_CARDS",
+            crate::media::probe::CARD_CONTROL_ENV,
+            crate::media::probe::ACCEL_INDEX_ENV,
+        ] {
+            assert!(
+                cmd.get_envs().any(|(k, v)| k == key && v.is_none()),
+                "expected {key} removed from calibration command"
+            );
+        }
+
+        // Server multi-replica alias: calibration intentionally runs on the first selected card.
+        let card_a = PciAddr::parse("01:00.0").unwrap().canonical();
+        let mut multi = cfg.clone();
+        multi.cards = Some("01:00.0,02:00.0".into());
+        let multi_cmd = command(&multi);
+        let multi_args: Vec<String> = multi_cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(multi_args.iter().any(|a| a == &card_a), "expected first card {card_a} in {multi_args:?}");
     }
 }

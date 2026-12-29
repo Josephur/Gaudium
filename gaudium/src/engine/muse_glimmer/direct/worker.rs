@@ -474,10 +474,15 @@ pub(crate) fn start_with_grant(
     nic: Option<&Path>,
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
+    crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     let spec = super::descriptor(cfg)?;
     if cfg.lanes > 1 {
-        // (the worker keeps the positions it is told)
-        let cfg = &super::engine::kept_config(cfg, nic.is_some())?;
+        // (the worker keeps the positions it is told, and the resolved HBM cap when placed by PCI)
+        let mut cfg = super::engine::kept_config(cfg, nic.is_some())?;
+        if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
+            cfg.hbm_limit_bytes = crate::engine::direct_hbm::limit_opt_for(&cfg)?;
+        }
+        let cfg = &cfg;
         let read = super::batch::LaneLoad::of(cfg, nic.is_some())?.taps(cfg, nic.is_some())?;
         let ask = read.as_ref().map(|plan| taps::Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
         let vision = super::engine::image_spec(cfg, &spec);
@@ -489,7 +494,11 @@ pub(crate) fn start_with_grant(
             Ok((spec, report, total))
         });
     }
-    let cfg = &super::engine::kept_config(cfg, nic.is_some())?;
+    let mut cfg = super::engine::kept_config(cfg, nic.is_some())?;
+    if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
+        cfg.hbm_limit_bytes = crate::engine::direct_hbm::limit_opt_for(&cfg)?;
+    }
+    let cfg = &cfg;
     let (mode, draft_dir) = super::engine::mode_of(cfg)?;
     let drafter = super::engine::drafter_of(cfg, mode, spec.fp8_weights);
     let plan = super::engine::tap_plan(cfg, nic.is_some())?;
@@ -566,37 +575,18 @@ pub(crate) fn start_with_grant(
         together,
     };
     let init = (|| -> io::Result<Reply<()>> {
-        proxy.link.tag(open)?;
-        proxy.link.send_u64(VERSION)?;
-        proxy.link.send_path(&cfg.model_dir)?;
-        proxy.link.send_path(&cfg.kernels_dir)?;
-        proxy.link.send_u64(cfg.max_ctx)?;
-        proxy.link.send_u64(1)?;
-        proxy.link.send_u64(cfg.vision_max_patches)?;
-        proxy.link.send_u64(cfg.vision_max_tokens)?;
-        proxy.link.send_u64(u64::from(cfg.vision_device == VisDevice::VisCard))?;
-        proxy.link.send_u64(cfg.prefix_slots)?;
-        proxy.link.send_u64(park.map_or(0, |p| p.slots))?;
-        proxy.link.send_u64(park.map_or(0, |p| p.slot_rows()))?;
-        let (dir, save, limit, bits) = crate::prompt_store::to_frame(cfg.prompt_store.as_ref());
-        proxy.link.send_path(&dir)?;
-        proxy.link.send_u64(save)?;
-        proxy.link.send_u64(limit)?;
-        proxy.link.send_u64(u64::from(bits))?;
-        proxy.link.tag(mode.code())?;
-        proxy.link.send_u64(u64::from(drafter == Drafter::Fp8))?;
-        match &draft_dir {
-            Some(dir) => proxy.link.send_path(dir)?,
-            None => proxy.link.send_text("")?,
-        }
-        match nic {
-            Some(dir) => proxy.link.send_path(dir)?,
-            None => proxy.link.send_text("")?,
-        }
-        ask.write(&mut proxy.link.write)?;
-        direct_owner::send_weight_files(&mut proxy.link, cfg, crate::engine::fp8_graph::WeightPrecision::resolved(&spec), crate::engine::kv_word(&spec))?;
-        crate::engine::direct_steer::write_worker_source(&mut proxy.link, cfg.steer_file.as_ref(), |l, s| l.send_text(s))?;
-        proxy.link.flush()?;
+        send_one_lane_open(
+            &mut proxy.link,
+            open,
+            cfg,
+            park.map_or((0, 0), |p| (p.slots, p.slot_rows())),
+            mode,
+            drafter,
+            draft_dir.as_deref(),
+            nic,
+            &ask,
+            &spec,
+        )?;
         direct_owner::await_start(&mut proxy.child, proxy.link.read.get_ref(), &cfg.load_stop);
         match proxy.link.code()? {
             READY => {
@@ -1111,6 +1101,130 @@ pub fn serve_worker() -> Reply<()> {
     serve(&mut link)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn send_one_lane_open(
+    link: &mut Link,
+    open: u8,
+    cfg: &EngineConfig,
+    park: (u64, u64),
+    mode: Mode,
+    drafter: Drafter,
+    draft_dir: Option<&Path>,
+    nic: Option<&Path>,
+    ask: &taps::Ask,
+    spec: &ModelSpec,
+) -> io::Result<()> {
+    link.tag(open)?;
+    link.send_u64(VERSION)?;
+    link.send_path(&cfg.model_dir)?;
+    link.send_path(&cfg.kernels_dir)?;
+    link.send_u64(cfg.max_ctx)?;
+    link.send_u64(1)?;
+    link.send_u64(cfg.vision_max_patches)?;
+    link.send_u64(cfg.vision_max_tokens)?;
+    link.send_u64(u64::from(cfg.vision_device == VisDevice::VisCard))?;
+    link.send_u64(cfg.prefix_slots)?;
+    link.send_u64(park.0)?;
+    link.send_u64(park.1)?;
+    let (dir, save, limit, bits) = crate::prompt_store::to_frame(cfg.prompt_store.as_ref());
+    link.send_path(&dir)?;
+    link.send_u64(save)?;
+    link.send_u64(limit)?;
+    link.send_u64(u64::from(bits))?;
+    link.tag(mode.code())?;
+    link.send_u64(u64::from(drafter == Drafter::Fp8))?;
+    match draft_dir {
+        Some(dir) => link.send_path(dir)?,
+        None => link.send_text("")?,
+    }
+    match nic {
+        Some(dir) => link.send_path(dir)?,
+        None => link.send_text("")?,
+    }
+    ask.write(&mut link.write)?;
+    direct_owner::send_weight_files(
+        link,
+        cfg,
+        crate::engine::fp8_graph::WeightPrecision::resolved(spec),
+        crate::engine::kv_word(spec),
+    )?;
+    crate::engine::direct_steer::write_worker_source(link, cfg.steer_file.as_ref(), |l, s| l.send_text(s))?;
+    link.send_u64(cfg.hbm_limit_bytes.unwrap_or(0))?;
+    link.flush()
+}
+
+fn recv_one_lane_open(
+    link: &mut Link,
+    version: u64,
+) -> io::Result<Reply<(EngineConfig, PathBuf, u64, Option<PathBuf>)>> {
+    if version != VERSION {
+        return Err(bad("bad Muse Glimmer Direct worker open frame"));
+    }
+    let model_dir = PathBuf::from(link.recv_text()?);
+    let kernels_dir = PathBuf::from(link.recv_text()?);
+    let max_ctx = link.recv_u64()?;
+    let lanes = link.recv_u64()?;
+    let patches = link.recv_u64()?;
+    let tokens = link.recv_u64()?;
+    let device = match link.recv_u64()? {
+        0 => VisDevice::VisHost,
+        1 => VisDevice::VisCard,
+        _ => return Err(bad("unknown Muse Glimmer Direct vision device")),
+    };
+    let prefix_slots = link.recv_u64()?;
+    let park = (link.recv_u64()?, link.recv_u64()?);
+    let store = (PathBuf::from(link.recv_text()?), link.recv_u64()?, link.recv_u64()?, link.recv_u64()? as u8);
+    let mode = Mode::from_code(link.code()?)
+        .ok_or_else(|| bad("unknown Muse Glimmer Direct block verifier"))?;
+    let draft_fp8 = match link.recv_u64()? {
+        n @ 0..=1 => n == 1,
+        _ => return Err(bad("unknown Muse Glimmer Direct drafter format")),
+    };
+    let draft_dir = link.recv_text()?;
+    let nic = Some(link.recv_text()?)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    let ask = taps::Ask::read(&mut link.read)?;
+    let mut cfg = EngineConfig::new(model_dir, kernels_dir);
+    cfg.cards = None;
+    // This process runs the features its parent selected and no other.
+    cfg.probes_file = ask.probes.clone();
+    ask.configure();
+    direct_owner::recv_weight_files(link, &mut cfg)?;
+    cfg.steer_file = crate::engine::direct_steer::read_worker_source(link, |l| l.recv_text())?;
+    let hbm_cap = link.recv_u64()?;
+    cfg.hbm_limit_bytes = (hbm_cap > 0).then_some(hbm_cap);
+    cfg.max_ctx = max_ctx;
+    cfg.lanes = lanes;
+    cfg.vision_max_patches = patches;
+    cfg.vision_max_tokens = tokens;
+    cfg.vision_device = device;
+    cfg.prefix_slots = prefix_slots;
+    // (what the parent planned and admitted: nothing else is parked here)
+    cfg.park_told = Some(park);
+    cfg.prompt_store = crate::prompt_store::from_frame(store);
+    cfg.step.draft_fp8 = Some(draft_fp8);
+    cfg.spec = match (mode, draft_dir.is_empty()) {
+        (Mode::Plain, true) => None,
+        (Mode::Seed, true) if lanes == 1 => Some(SpecConfig {
+            method: SpecMethod::DFusion,
+            draft_k: vec![fusion::WIDTH],
+        }),
+        (Mode::Assistant, false) if lanes == 1 => Some(SpecConfig {
+            method: SpecMethod::DFlash2 {
+                draft_model: PathBuf::from(draft_dir),
+            },
+            draft_k: vec![fusion::WIDTH],
+        }),
+        _ => {
+            return Ok(Err(
+                "inconsistent Muse Glimmer Direct worker open frame".into(),
+            ))
+        }
+    };
+    Ok(Ok((cfg, PathBuf::from(H6_PATH), lanes, nic)))
+}
+
 fn serve(link: &mut Link) -> Reply<()> {
     let parent =
         direct_owner::parent(link.code().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -1118,71 +1232,7 @@ fn serve(link: &mut Link) -> Reply<()> {
     if version == BATCH.version {
         return direct_batch_worker::serve_open::<BatchLaneServer>(BATCH, link, parent, version);
     }
-    let opened = (|| -> io::Result<Reply<(EngineConfig, PathBuf, u64, Option<PathBuf>)>> {
-        if version != VERSION {
-            return Err(bad("bad Muse Glimmer Direct worker open frame"));
-        }
-        let model_dir = PathBuf::from(link.recv_text()?);
-        let kernels_dir = PathBuf::from(link.recv_text()?);
-        let max_ctx = link.recv_u64()?;
-        let lanes = link.recv_u64()?;
-        let patches = link.recv_u64()?;
-        let tokens = link.recv_u64()?;
-        let device = match link.recv_u64()? {
-            0 => VisDevice::VisHost,
-            1 => VisDevice::VisCard,
-            _ => return Err(bad("unknown Muse Glimmer Direct vision device")),
-        };
-        let prefix_slots = link.recv_u64()?;
-        let park = (link.recv_u64()?, link.recv_u64()?);
-        let store = (PathBuf::from(link.recv_text()?), link.recv_u64()?, link.recv_u64()?, link.recv_u64()? as u8);
-        let mode = Mode::from_code(link.code()?)
-            .ok_or_else(|| bad("unknown Muse Glimmer Direct block verifier"))?;
-        let draft_fp8 = match link.recv_u64()? {
-            n @ 0..=1 => n == 1,
-            _ => return Err(bad("unknown Muse Glimmer Direct drafter format")),
-        };
-        let draft_dir = link.recv_text()?;
-        let nic = Some(link.recv_text()?)
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from);
-        let ask = taps::Ask::read(&mut link.read)?;
-        let mut cfg = EngineConfig::new(model_dir, kernels_dir);
-        // This process runs the features its parent selected and no other.
-        cfg.probes_file = ask.probes.clone();
-        ask.configure();
-        direct_owner::recv_weight_files(link, &mut cfg)?;
-        cfg.steer_file = crate::engine::direct_steer::read_worker_source(link, |l| l.recv_text())?;
-        cfg.max_ctx = max_ctx;
-        cfg.lanes = lanes;
-        cfg.vision_max_patches = patches;
-        cfg.vision_max_tokens = tokens;
-        cfg.vision_device = device;
-        cfg.prefix_slots = prefix_slots;
-        // (what the parent planned and admitted: nothing else is parked here)
-        cfg.park_told = Some(park);
-        cfg.prompt_store = crate::prompt_store::from_frame(store);
-        cfg.step.draft_fp8 = Some(draft_fp8);
-        cfg.spec = match (mode, draft_dir.is_empty()) {
-            (Mode::Plain, true) => None,
-            (Mode::Seed, true) if lanes == 1 => Some(SpecConfig {
-                method: SpecMethod::DFusion,
-                draft_k: vec![fusion::WIDTH],
-            }),
-            (Mode::Assistant, false) if lanes == 1 => Some(SpecConfig {
-                method: SpecMethod::DFlash2 {
-                    draft_model: PathBuf::from(draft_dir),
-                },
-                draft_k: vec![fusion::WIDTH],
-            }),
-            _ => {
-                return Ok(Err(
-                    "inconsistent Muse Glimmer Direct worker open frame".into()
-                ))
-            }
-        };
-        Ok(Ok((cfg, PathBuf::from(H6_PATH), lanes, nic)))
-    })();
+    let opened = recv_one_lane_open(link, version);
     let (mut cfg, h6, lanes, nic) = match opened {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
@@ -1200,6 +1250,14 @@ fn serve(link: &mut Link) -> Reply<()> {
 
     let teardown = Teardown::default();
     cfg.teardown_err = Some(teardown.clone());
+    // Verify a physical card is visible to this worker before device acquisition so an inherited
+    // `hbm_limit_bytes` cap never masks a missing or ambiguous card after `cfg.cards = None`.
+    if let Err(e) = crate::engine::direct_hbm::verify_worker_card(&mut cfg) {
+        let _ = link.tag(ERROR);
+        let _ = link.send_text(&e);
+        let _ = link.flush();
+        return direct_owner::end_of_failed_load(e, &teardown);
+    }
     let mut engine = match super::engine::load_owner(&cfg, &h6, nic.as_deref(), parent) {
         Ok(engine) => engine,
         Err(e) => {
@@ -2412,5 +2470,63 @@ mod tests {
         let mut host = child_host(&mut child);
         thread::sleep(Duration::from_millis(3));
         assert!(host.cancelled() && host.broken.is_some());
+    }
+
+    #[test]
+    fn one_lane_open_frame_carries_hbm_limit_and_clears_cards() {
+        let spec = ModelSpec::from_config_json(&crate::engine::muse_glimmer::tests::glimmer_15_config()).unwrap();
+        for cap in [None, Some(48u64 << 30)] {
+            let (mut parent, mut child) = pair();
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.max_ctx = 65_536;
+            cfg.cards = Some("02:00.0".into());
+            cfg.hbm_limit_bytes = cap;
+            send_one_lane_open(
+                &mut parent,
+                direct_owner::OPEN,
+                &cfg,
+                (0, 0),
+                Mode::Plain,
+                Drafter::Absent,
+                None,
+                None,
+                &taps::Ask::default(),
+                &spec,
+            )
+            .unwrap();
+            assert_eq!(child.code().unwrap(), direct_owner::OPEN);
+            let version = child.recv_u64().unwrap();
+            let (got, _, lanes, _) = recv_one_lane_open(&mut child, version).unwrap().unwrap();
+            assert_eq!(lanes, 1);
+            assert_eq!(got.hbm_limit_bytes, cap);
+            assert_eq!(got.cards, None);
+        }
+
+        // Missing physical card in worker: inherited cap must fail closed before load_owner.
+        let cardless = crate::engine::direct_hbm::TestFixture::from_cards(&[], Ok(None));
+        crate::engine::direct_hbm::with_test_probes(cardless, || {
+            let (mut parent, mut child) = pair();
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.max_ctx = 65_536;
+            cfg.cards = Some("02:00.0".into());
+            cfg.hbm_limit_bytes = Some(40u64 << 30);
+            send_one_lane_open(
+                &mut parent,
+                direct_owner::OPEN,
+                &cfg,
+                (0, 0),
+                Mode::Plain,
+                Drafter::Absent,
+                None,
+                None,
+                &taps::Ask::default(),
+                &spec,
+            )
+            .unwrap();
+            serve(&mut child).unwrap();
+            assert_eq!(parent.code().unwrap(), ERROR);
+            let err = parent.recv_text().unwrap();
+            assert!(err.contains("no card is on this machine"), "{err}");
+        });
     }
 }

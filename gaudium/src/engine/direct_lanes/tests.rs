@@ -1,6 +1,6 @@
 use super::*;
 use crate::engine::direct_host::{LaneRows, Port, PortCopier, SavedRows};
-use crate::{engine::{direct_owner::LaneViews, direct_steer::LaneSteerState}, live_report::LiveReporter};
+use crate::{engine::{direct_owner::{LaneReportEvent, LaneViews}, direct_steer::LaneSteerState}, live_report::LiveReporter};
 use g2cf_exec::arena::Arena;
 
 /// Rows of a tile and of a cache chunk of the host model.
@@ -605,6 +605,7 @@ impl LaneEngine for MockCard {
             }
             // (a lane without a request may have lost its rows by the time all are told to end)
             LaneEvent::Ends { lane } => {
+                self.views.record(LaneReportEvent::ReadersEnded(lane));
                 if std::mem::take(&mut r.reading[lane]) {
                     let held = &r.rows[lane];
                     assert_eq!(caches[lane][..held.len()], held[..], "rows changed under a reader");
@@ -690,9 +691,11 @@ impl LaneEngine for MockCard {
     fn lane_retired(&mut self, lane: usize) {
         self.steer.retire_lane(lane, || Ok(()));
         self.uncut[lane].clear();
+        self.views.record(LaneReportEvent::StateReleased(lane));
     }
     fn release_step(&mut self) {
         self.unread = false;
+        self.views.record(LaneReportEvent::StepReleased);
     }
     fn lanes_cleared(&mut self) {
         self.views.clear(&self.live);
@@ -904,6 +907,7 @@ fn lane_progress_trace_through_reuse_and_failed_verification() {
     lanes.clear(&mut card);
     assert_eq!(card.steer.active_doses(), &[0.0, 0.0]);
     assert_eq!(card.readers.reading, [false, false]);
+    card.live.flush_for_test();
     let record = crate::json::parse_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(record.get("requests_running").and_then(|v| v.as_u64()), Some(0));
     assert_eq!(record.get("outcome").and_then(|v| v.as_str()), Some("error"));
@@ -931,6 +935,41 @@ fn lane_progress_trace_through_reuse_and_failed_verification() {
 }
 
 #[test]
+fn finished_cancelled_and_drafted_lanes_report_in_order() {
+    use LaneReportEvent::*;
+
+    for cancel in [false, true] {
+        let mut card = MockCard::new(1, 4096, false);
+        let mut lanes = LaneLoop::new(&card);
+        let max_new = if cancel { 20 } else { 1 };
+        if cancel {
+            let start = lanes.step(&mut card, vec![admit(0, 1, 1, max_new)], &[], Default::default()).unwrap();
+            assert!(start.dones.is_empty());
+        }
+        card.views.trace = Some(Vec::new());
+        let result = if cancel {
+            lanes.step(&mut card, vec![], &[0], Default::default())
+        } else {
+            lanes.step(&mut card, vec![admit(0, 1, 1, max_new)], &[], Default::default())
+        }.unwrap();
+        assert_eq!(result.dones.len(), 1);
+        assert_eq!(result.dones[0].1.stopped_by_cancel, cancel);
+        assert_eq!(card.views.trace.as_deref().unwrap(), [
+            ReadersEnded(0), ViewRetired(0), StateReleased(0), StepReleased, StepPublished,
+        ]);
+    }
+
+    let mut card = MockCard { drafts: 3, ..MockCard::new(1, 4096, false) };
+    let mut lanes = LaneLoop::new(&card);
+    let start = lanes.step(&mut card, vec![admit(0, 1, 1, 20)], &[], Default::default()).unwrap();
+    assert!(start.drafted.is_empty() && start.dones.is_empty());
+    card.views.trace = Some(Vec::new());
+    let draft = lanes.step(&mut card, vec![], &[], Default::default()).unwrap();
+    assert!(draft.drafted.iter().any(|&(_, n)| n > 0) && draft.dones.is_empty());
+    assert_eq!(card.views.trace.as_deref().unwrap(), [StepReleased, StepPublished]);
+}
+
+#[test]
 fn concurrent_client_cancellation_and_slot_reuse_reach_the_live_record() {
     let root = std::env::temp_dir().join(format!("gaudium_lane_loop_{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
@@ -945,6 +984,7 @@ fn concurrent_client_cancellation_and_slot_reuse_reach_the_live_record() {
         assert!(result.refused.is_empty());
         assert_eq!(result.dones.len(), cancel.len());
         assert!(result.dones.iter().all(|(i, r)| cancel.contains(i) && r.stopped_by_cancel));
+        card.live.flush_for_test();
         let record = crate::json::parse_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(record.get("requests_running").unwrap().as_u64(), Some(expected));
     };

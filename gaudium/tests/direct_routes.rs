@@ -268,12 +268,14 @@ fn a_qwen4_plan_is_refused_before_the_scales_of_any_alias_are_measured() {
             assert!(log.contains(why) && !log.contains("activation scales"), "{owners:?} {choice:?} {log}");
         }
     }
-    // the choice of an ordinary run is taken with several lanes too
+    // several lanes read neither choice, so naming one is refused, also that of an ordinary run (#838)
     let token = ["--q4-direct-g2r1", "reports", "--q4-direct-plan", "token"];
-    assert!(refused(&[&named[..], &token].concat()).contains("need a table of activation scales"));
-    // and one lane runs no other
-    let one = [&named[..], &["--parallel", "b=1", "--q4-direct-plan", "windowed"]].concat();
-    let log = refused(&one);
+    let log = refused(&[&named[..], &token].concat());
+    assert!(log.contains("Direct alias a: Qwen4 Direct batch") && !log.contains("activation scales"), "{log}");
+    // one lane runs that one and no other
+    let one = [&named[..], &["--parallel", "a=1", "--parallel", "b=1"]].concat();
+    assert!(refused(&[&one[..], &token].concat()).contains("need a table of activation scales"));
+    let log = refused(&[&one[..], &["--q4-direct-plan", "windowed"]].concat());
     assert!(log.contains("(1-lane) runs with") && !log.contains("activation scales"), "{log}");
     assert!(!Path::new(&format!("{dir}-gaudium-pc")).exists());
 }

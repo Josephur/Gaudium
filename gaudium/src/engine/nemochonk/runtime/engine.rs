@@ -22,7 +22,7 @@ use crate::engine::mem_report::MemReport;
 use crate::engine::multi_card::lane_spread::{LaneSpread, LANE_SPREAD_ENV};
 use crate::engine::multi_card::telemetry::{reported_job, ReportedFeed};
 use crate::engine::nemochonk::cards::decode_stage_join::packed::{parse_packed_step_env, PACKED_MAX_ROWS, PACKED_STEP_ENV};
-use crate::engine::nemochonk::cards::pci::{parse_pci_list, resolve_pci_cards, PciAddr};
+use crate::engine::nemochonk::cards::pci::{parse_pci_list, PciAddr};
 use crate::engine::nemochonk::cards::placement::{
     BlockWorkspace, CardBudget, PlacementPlan, SpecPlacementOpts,
 };
@@ -836,23 +836,11 @@ pub(crate) fn plan_with_readers(
             b
         }
         None => {
-            let resolved = resolve_pci_cards(&cards)?;
-            let mut out = Vec::with_capacity(resolved.len());
-            for info in resolved {
-                let dram = info
-                    .probe_hw()
-                    .map(|p| p.dram_size_bytes)
-                    .filter(|&b| b > 0)
-                    .ok_or_else(|| {
-                        format!(
-                            "card {} ({}) HBM size unavailable",
-                            info.pci,
-                            info.control_node.display()
-                        )
-                    })?;
-                out.push(CardBudget::from_dram_bytes(info.pci, dram, false));
-            }
-            out
+            let resolved = crate::engine::direct_hbm::resolve_pci_cards_dram(&cards)?;
+            resolved
+                .into_iter()
+                .map(|(info, dram)| CardBudget::from_dram_bytes(info.pci, dram, false))
+                .collect()
         }
     };
 
@@ -1248,6 +1236,10 @@ pub(crate) fn open_live_for_alias(
     let prefill_buckets = prefill_buckets_from_env()?;
     let pci_list = resolve_cards_list(cfg.cards.as_deref())?;
     let cards = parse_pci_list(&pci_list)?;
+    // TODO(rusty-bends-overhaul): a single-card queue lease never reaches a multi-card NemoChonk launch.
+    if cards.len() > 1 && grant.is_some() {
+        return Err("a model on several cards (--cards, GAUDIUM_CARDS or IG_PCI) cannot wait in the card queue, which grants one card".into());
+    }
     // Before any card opens: the cards read the same variable and refuse the same values.
     let lane_spread = LaneSpread::from_env()?;
     let switch = |name: &str| scheduler_switch(name, std::env::var_os(name).as_deref());
