@@ -2543,6 +2543,90 @@ class ProveWrapperTests(unittest.TestCase):
             self.assertNotEqual(p_lib_logic.returncode, 0)
             self.assertIn("does not match @rattle//bazel:logic.hashes", p_lib_logic.stderr)
 
+    def test_prove_asks_for_the_files_behind_a_program_or_test(self) -> None:
+        """Bazel gives a digest only for files that were asked for."""
+        asked = {
+            f"--inject_repository=gaudium_proof_files={RATTLE_TOOLS / 'proof_files'}",
+            "--aspects=@gaudium_proof_files//:proof_files.bzl%proof_files",
+            "--output_groups=+proof_files",
+        }
+        for mode in ("library", "program", "test"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                self._run_prove_with_bep(t, [], extra_args=["--mode", mode], argv_log=t / "argv.json")
+                argv = set(json.loads((t / "argv.json").read_text(encoding="utf-8")))
+                self.assertEqual(asked & argv, set() if mode == "library" else asked)
+        for name in ("MODULE.bazel", "BUILD.bazel", "proof_files.bzl"):
+            self.assertTrue((RATTLE_TOOLS / "proof_files" / name).is_file(), name)
+
+    def test_the_events_of_an_aspect_are_not_the_targets_own(self) -> None:
+        """An aspect over the target reports under the target's label. Its events must neither stand in for
+        the target's nor hide that the target failed."""
+        target = "//:direct_planner_test"
+        aspect = "@@+gaudium_proof_files//:proof_files.bzl%proof_files"
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            _, events, stdout = self._write_proved_test_fixture(t / "fx")
+
+            def of_aspect(event: dict) -> dict:
+                key = next(k for k in ("targetConfigured", "targetCompleted") if k in event["id"])
+                return {**event, "id": {key: {"label": target, "aspect": aspect}}}
+
+            configured = next(e for e in events if "targetConfigured" in e["id"])
+            completed = next(e for e in events if "targetCompleted" in e["id"])
+            others = [e for e in events if e is not completed]
+            failed = {**completed, "completed": {"success": False}}
+            foreign = {**configured, "configured": {"targetKind": "other rule"}}
+            for name, run, want in (
+                # Both the target and its aspect, as Bazel writes them, in either order.
+                ("both", [*events, of_aspect(foreign), of_aspect(completed)], "passed"),
+                ("aspect_first", [of_aspect(foreign), of_aspect(completed), *events], "passed"),
+                ("aspect_alone", [*others, of_aspect(completed)], "failed"),
+                ("target_failed", [*others, failed, of_aspect(completed)], "failed"),
+            ):
+                with self.subTest(run=name):
+                    proc, report = self._run_prove_with_bep(
+                        t / name,
+                        run,
+                        stdout_lines=stdout,
+                        extra_env={"RATTLE_PROVE_TARGET": target, "RATTLE_PROVE_MODE": "test"},
+                    )
+                    self.assertEqual(proc.returncode == 0, want == "passed", proc.stderr)
+                    self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["status"], want)
+
+    def test_a_test_whose_files_have_no_digest_stays_partial(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            paths, events, stdout = self._write_proved_test_fixture(t / "fx")
+            named = next(e for e in events if "namedSet" in e["id"])["namedSetOfFiles"]["files"]
+            # (the harness's verdict needs none: it is byte for byte the harness)
+            essential = {
+                "harness": "harness",
+                "harness_theorem": "harness_theorem",
+                "io_harness": "io_harness",
+                "linked_theorem": "tested_crate_theorem",
+                "test_list": "test_list",
+                "logic_hashes": "logic_hashes",
+            }
+            for file, artifact in essential.items():
+                with self.subTest(without=artifact):
+                    kept = [f for f in named if f["uri"] != paths[file].as_uri()]
+                    self.assertEqual(len(kept), len(named) - 1)
+                    run = [
+                        {**e, "namedSetOfFiles": {"files": kept}} if "namedSet" in e["id"] else e for e in events
+                    ]
+                    proc, report = self._run_prove_with_bep(
+                        t / artifact,
+                        run,
+                        stdout_lines=stdout,
+                        extra_env={"RATTLE_PROVE_TARGET": "//:direct_planner_test", "RATTLE_PROVE_MODE": "test"},
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    rep = json.loads(report.read_text(encoding="utf-8"))
+                    self.assertEqual(rep["status"], "partial")
+                    self.assertIsNone(rep["verified_proof_kind"])
+                    self.assertEqual(rep["evidence_scope"]["unbound_essential_artifacts"], [artifact])
+
     def test_prove_cleans_up_bep_file_and_prevents_stale_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

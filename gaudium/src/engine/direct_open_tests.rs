@@ -1070,6 +1070,44 @@ fn offline_memory_planning_works_across_direct_families() {
     assert!(nc_bytes > 0, "nc-nano: expected positive HBM plan");
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn inkling_explicit_dram_respects_the_same_hbm_cap_as_worker_admission() {
+    let root = TempDir::new("inkling-dram-cap");
+    let h6 = root.write("coeff.h6", b"stub-h6");
+    let dir = root.path().join("inkling-mini");
+    inkling2_checkpoint(&dir);
+
+    let mut cfg = EngineConfig::new(dir, root.path().join("kernels"));
+    cfg.max_ctx = 8192;
+    cfg.precision = WeightPrecision::Bf16;
+    let dram = crate::engine::direct_hbm::TEST_CARD_BYTES;
+    let preflight = |cfg: &EngineConfig| DirectLoad::with_h6(&h6).preflight(cfg).unwrap();
+
+    for lanes in [1, 2] {
+        cfg.lanes = lanes;
+        cfg.prefix_slots = 0;
+        let no_prefix = preflight(&cfg).serving_bytes_for_dram(dram).unwrap();
+        cfg.prefix_slots = 2;
+        let mut plan = preflight(&cfg);
+        let uncapped = plan.serving_bytes_for_dram(dram).unwrap();
+        assert!(uncapped > no_prefix, "{lanes} lanes: {uncapped} <= {no_prefix}");
+
+        plan.cfg.hbm_limit_bytes = Some(dram + (1 << 30));
+        assert_eq!(plan.serving_bytes_for_dram(dram), Ok(uncapped));
+
+        plan.cfg.hbm_limit_bytes = Some(no_prefix);
+        let expected = plan.serving_bytes().unwrap();
+        assert!(expected <= no_prefix);
+        assert_eq!(plan.serving_bytes_for_dram(dram), Ok(expected), "{lanes} lanes");
+
+        // Apply the same too-small cap even if a card size is supplied explicitly.
+        plan.cfg.hbm_limit_bytes = Some(1 << 30);
+        let error = plan.serving_bytes().unwrap_err();
+        assert_eq!(plan.serving_bytes_for_dram(dram), Err(error), "{lanes} lanes");
+    }
+}
+
 /// One change of a load, by name, and the words its refusal must have.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 type Refused = (&'static str, Box<dyn Fn(&mut EngineConfig, &mut DirectLoad)>, &'static str);
