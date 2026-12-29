@@ -1471,11 +1471,18 @@ pub fn offered_ctx(model_dir: &std::path::Path, scaling: rope::RopeScaling) -> O
 /// applies to several models.
 pub fn clamp_ctx_to_model(requested: u64, model_dir: &std::path::Path, scaling: rope::RopeScaling) -> u64 {
     let chunk = qwen3::KV_CHUNK;
-    let want = crate::verified::align_up(requested.max(chunk), chunk);
     match offered_ctx(model_dir, scaling) {
-        Some(max_pos) => want.min((max_pos / chunk).max(1) * chunk),
-        None => want,
+        Some(max_pos) => align_served_ctx(requested.min((max_pos / chunk).max(1) * chunk)),
+        None => align_served_ctx(requested),
     }
+}
+
+/// Rounds up to a whole KV chunk, saturating at the largest representable whole chunk.
+// TODO(rusty-bends-overhaul): the result is a nonzero multiple of KV_CHUNK and the round-up cannot overflow.
+pub(crate) fn align_served_ctx(requested: u64) -> u64 {
+    let chunk = qwen3::KV_CHUNK;
+    let largest = u64::MAX / chunk * chunk;
+    crate::verified::align_up(requested.clamp(chunk, largest), chunk)
 }
 
 /// Runs the worker of a Direct model that `arg` names to its end, in the process that is that worker, and gives its exit
