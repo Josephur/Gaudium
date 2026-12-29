@@ -85,7 +85,12 @@ def _validate(nodes, order, client=None):
     # the order but not the edges, so the planner has to agree with the edges above.
     if (client is not None and n <= placement.OPERATIONS
             and sum(len(node["after"]) for node in nodes) <= placement.EDGES):
-        refused = placement.place(client(), nodes, order, at)
+        try:
+            refused = placement.place(client(), nodes, order, at)
+        except (OSError, ValueError) as exc:
+            if unmet:
+                raise ValueError(f"{error}. {exc}") from exc
+            raise
         expected = unmet[0] if unmet else None
         if refused != expected:
             said = "no unmet dependency" if refused is None else f"an unmet dependency of operation {refused}"

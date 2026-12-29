@@ -532,6 +532,16 @@ sys.stdin.readline()
                 self.assertIn(error, err)
                 self.assertFalse(dest.exists())
 
+    def test_a_failed_planner_preserves_the_first_unmet_dependency(self):
+        nodes = [dict(after=[]), dict(after=[0]), dict(after=[1, 0])]
+        first = r"^operation 2 needs 1 first\. "
+        with patch.dict(os.environ, GAUDIUM_DIRECT_PLANNER=str(self.temp/"missing")), \
+                self.assertRaisesRegex(ValueError, first + "cannot start Direct planner"):
+            orders.validate(nodes, [2, 1, 0])
+        with self.peer("time.sleep(60)"), patch.object(placement, "TIMEOUT", 0.3), \
+                self.assertRaisesRegex(ValueError, first + "Direct planner timed out"):
+            orders.validate(nodes, [2, 1, 0])
+
     def test_a_reply_for_another_graph_never_publishes(self):
         # The same order is right for the first graph and wrong for the second, whose
         # request differs only in its edges.
