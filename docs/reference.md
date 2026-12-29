@@ -33,6 +33,28 @@ When adding a flag or variable, update the help in `gaudium/src/cli/usage.rs` or
 `usage_generate.rs`. From `gaudium/`, run
 `GAUDIUM_UPDATE_REFERENCE=1 cargo test --locked --test reference_docs` to refresh this page.
 
+## Native engine and CLI
+
+Build the three host libraries with the [G2CFirm SDK](https://github.com/Josephur/G2CFirm-SDK) and the same pinned OpenRattle checkout as the engine. Use Linux x86-64-v3, glibc 2.39 or newer, a C compiler and Python 3.11 or newer. The native compiler can emit AVX2 instructions even outside the assembly kernels. The host and operating system must support this instruction set.
+
+From the project root, set `RATTLE_HOME` to the pinned compiler checkout and `SDK_SOURCE` to the matching SDK checkout. The SDK output directory must be new.
+
+```sh
+work=$(mktemp -d)
+python3 -B "$SDK_SOURCE/scripts/openrattle_sdk.py" "$work/sdk"
+engine=$(tools/rattle/native gaudium --sdk "$work/sdk")
+"$engine" --help
+"$engine"
+checkpoint=$(tools/rattle/native checkpoint)
+tools/rattle/check-checkpoint "$checkpoint" "$engine"
+decoder=$(tools/rattle/native decoder-check)
+"$decoder" --engine "$engine"
+```
+
+This command builds the engine library and CLI from the production modules. It links the SDK host adapter and the assembly for process launch, streaming uploads, incremental CRC32C, W4 packing, CPU feature checks, image resizing and vision matrix products. The build rejects an SDK with a different source digest, compiler, standard library or library object set. Its private copy includes only the required objects and interfaces. The JSON record beside the executable identifies the toolchain, inputs, build recipe, executable and decoder table budget.
+
+The decoder check runs the engine's own child entry point under its normal limits and compares decoded H.264 and HEVC pixels. These commands need no accelerator. The executable uses an unproved native link. Proofs for selected decisions do not cover assembly, the complete host image, device execution or firmware. Keep the ordinary release for serving until matched device qualification is complete.
+
 ## Native checkpoint tool
 
 With `RATTLE_HOME` pointing to the pinned OpenRattle source checkout, run `tools/rattle/native checkpoint` at the repository root. The last line names the binary. The driver compiles the shared files, text, token-ID parsing and frozen decision sources directly with OpenRattle. It uses the system C linker for the host image and writes a JSON build record beside the executable. Cargo and a device installation are unnecessary for this tool.
@@ -93,8 +115,11 @@ the exec handoff. The native fixtures exercise a full descriptor table, automati
 closed streams, inherited signals, both launch paths and repeated failed lookups.
 
 A child inherits the launching thread's signal mask and starts with the default action for SIGPIPE.
-The native OpenRattle launcher also unblocks SIGTERM and restores its default action for a queue
-waiter. The Cargo launcher arms the waiter's parent-death signal and leaves its signal mask unchanged.
+For a queue waiter both launchers also unblock SIGTERM and restore its default action, so that its
+owner's stop and the parent-death signal always end it. Both builds check that a child is asked to
+stop only once it handles SIGTERM and then ends by its own handler, and that direct termination stops
+reaching it once reaped. Whether a child is still there is asked of the kernel through its handle,
+which takes no descriptor and no procfs. A child counts as there until its last thread has ended.
 
 Captured helper output is limited to 16 MiB per stream in the native backend. A read failure or overflow stops and reaps the child. Worker sockets and redirected files do not use these capture buffers. The host link and process operations are outside the proof scope.
 

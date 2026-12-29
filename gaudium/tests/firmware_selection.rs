@@ -536,6 +536,34 @@ fn a_worker_never_starts_with_ordinary_standard_input() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("Direct worker:"));
 }
 
+/// The server can stop a load from here on, without a look at the worker's status.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_worker_says_first_that_it_can_be_stopped() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    for worker in ["--q4-direct-worker", "--q3-direct-batch-worker", "--mg-direct-worker"] {
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            .arg(worker)
+            .stdin(std::os::fd::OwnedFd::from(theirs))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut word = [0u8; 5];
+        ours.read_exact(&mut word).unwrap();
+        assert_eq!((word[0], &word[1..]), (0xa5, &std::process::id().to_le_bytes()[..]), "{worker}");
+        let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
+        let caught = status.lines().find_map(|l| l.strip_prefix("SigCgt:")).unwrap();
+        assert_eq!(u64::from_str_radix(caught.trim(), 16).unwrap() >> 14 & 1, 1, "{worker}: it said so without a handler");
+        // (no code of an open frame: the worker leaves before it looks at a card)
+        let _ = ours.write_all(&[0xff]);
+        drop(ours);
+        assert_eq!(child.wait().unwrap().code(), Some(2), "{worker}");
+    }
+}
+
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn observatory_refuses_missing_profiles_and_incompatible_modes_before_open() {
