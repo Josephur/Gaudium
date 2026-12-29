@@ -9,6 +9,7 @@ mod commands;
 mod generate;
 mod options;
 mod serve;
+mod tokens;
 mod usage;
 mod usage_generate;
 mod workers;
