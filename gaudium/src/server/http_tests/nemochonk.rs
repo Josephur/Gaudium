@@ -730,6 +730,7 @@ mod cases {
                 profile: None,
                 bytes: 60 << 30,
                 per_card_bytes: vec![60 << 30, 60 << 30],
+                per_card_usable: vec![96 << 30, 96 << 30],
                 cards: vec![
                     crate::engine::nemochonk::cards::pci::PciAddr::parse("01:00.0").unwrap(),
                     crate::engine::nemochonk::cards::pci::PciAddr::parse("02:00.0").unwrap(),

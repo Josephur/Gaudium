@@ -256,6 +256,7 @@ mod tests {
         let note = |log: &mut CardLog, lane, note, running: u64| {
             let did = log.before(Some(&live), || "test".into(), &WorkerCmd::LaneNote { lane, note });
             log.after(Some(&live), did, &mut WorkerReply::LaneNoted { lane, counts: None });
+            live.flush_for_test();
             let text = std::fs::read_to_string(live.path().unwrap()).unwrap();
             let record = crate::json::parse_json(&text).unwrap();
             assert_eq!(record.get("requests_running").unwrap().as_u64(), Some(running), "{text}");
@@ -290,7 +291,7 @@ mod tests {
         check_worker_phase(&live, "closing");
         let path = live.path().unwrap().to_owned();
         drop(live);
-        assert!(!path.exists());
+        LiveReporter::wait_for_removal_for_test(&path);
         std::fs::remove_dir_all(root).unwrap();
     }
 
