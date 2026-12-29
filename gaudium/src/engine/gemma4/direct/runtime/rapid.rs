@@ -353,10 +353,11 @@ impl rapid_family::Resident for Adapter<'_> {
     fn control_pages(&self) -> Option<usize> {
         Some(self.r.session.free_command_pages() + self.mark.pages())
     }
-    fn rebind(&mut self, _: usize, _: usize) -> Result<(), String> {
-        self.rebuild().map_err(|e| e.to_string())?;
+    fn rebind(&mut self, _: usize, _: usize) -> Result<(), rapid_family::RebindError> {
+        self.rebuild().map_err(rapid_family::RebindError::Refused)?;
         // (out of the pages a load leaves free of spare programs for the copies of kept positions)
-        self.mark.ready(&mut self.r.session, &self.state).map_err(|e| format!("Gemma 4 marked position: {e}"))
+        self.mark.ready(&mut self.r.session, &self.state)
+            .map_err(|e| rapid_family::RebindError::Refused(format!("Gemma 4 marked position: {e}").into()))
     }
     fn reset(&mut self, prefix: &[i32]) -> Result<(), String> {
         self.clear().map_err(|e| e.to_string())?;
