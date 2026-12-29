@@ -2,7 +2,9 @@
 //! logits row on the host: the request check every engine runs before it generates, and the
 //! record of one forced position (fork, exact negative log-likelihood).
 
-use crate::engine::qwen3::{ForkRecord, Qwen3GenParams as GenParams};
+#[cfg(test)]
+use crate::engine::qwen3::ForkRecord;
+use crate::engine::qwen3::Qwen3GenParams as GenParams;
 
 /// Refuses a teacher-forced reference stream an engine cannot run, before anything is generated:
 /// an id the model cannot emit (negative, or at or past `vocab_out`; each forced id is emitted in
@@ -37,8 +39,11 @@ pub fn check_forced_tokens(
 /// differed from the forced one, and the exact negative log-likelihood of the forced stream.
 #[derive(Debug, Default)]
 pub struct Forcing {
+    #[cfg(test)]
     pub forks: Vec<ForkRecord>,
+    #[cfg(test)]
     pub nll_sum: f64,
+    #[cfg(test)]
     pub nll_count: u64,
 }
 
@@ -53,6 +58,7 @@ impl Forcing {
     /// forces `forced`, from that position's logits row `row` (little-endian BF16 bytes).
     /// `softcap`: the soft cap the host applies to the row (0 when the card capped it already or
     /// the model has none). Returns the forced token, which generation continues with.
+    #[cfg(test)]
     pub fn record(&mut self, pos: usize, engine_tok: i32, forced: i32, row: &[u8], softcap: f32) -> i32 {
         let (nll, engine_logit, forced_logit) = softcap_nll_and_logits(row, softcap, engine_tok, forced);
         if let Some(v) = nll {
@@ -74,6 +80,7 @@ impl Forcing {
 
 /// Exact `f64` negative log-likelihood of `forced` and soft-capped logits `(eng, forced)` over one
 /// row stored as little-endian BF16 bytes. `cap` 0: no cap.
+#[cfg(test)]
 pub fn softcap_nll_and_logits(raw_bf16: &[u8], cap: f32, eng: i32, forced: i32) -> (Option<f64>, f32, f32) {
     let cap64 = f64::from(cap);
     let n = raw_bf16.len() / 2;

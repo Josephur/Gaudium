@@ -46,29 +46,30 @@
 //! the bucket, the sequence rows, live keys, feature columns and row selection) come from
 //! `verified/inkling2_vision.bend`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::{select_exact_bindings, IkDims, Inkling2Engine};
+use super::IkDims;
 use crate::core::hbm::HbmLedgerGuard;
-use crate::core::vision::EmbRows;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::json::{parse_json, JsonValue};
 use crate::model_spec::checked_layers;
 use crate::safetensors::SafetensorsStore;
-use crate::synapse::device::{HbmArena, HpuDevice, PinnedBuf};
 use crate::synapse::ffi::{SynDataType, SynapseApi};
-use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch, TensorId};
+use crate::synapse::graph::{CompiledRecipe, GraphBuilder, TensorId};
 use crate::synapse::ops::{as_param_bytes, TransposeParams};
 use crate::synapse::recipe_cache::RecipeCache;
 use crate::verified::{
-    align_up, ik_bf16_bytes, ikv_bucket, ikv_feat_cols, ikv_feat_next, ikv_feat_row, ikv_feat_start,
-    ikv_feat_write_safe, ikv_key_live, ikv_round, ikv_rows_match, ikv_seq_rows, ikv_side,
-    ikv_token_cap, ikv_tokens_fit, HbmCat,
+    align_up, ik_bf16_bytes, ikv_bucket, ikv_feat_cols, ikv_round, ikv_seq_rows, ikv_side,
+    ikv_token_cap, HbmCat,
+};
+#[cfg(test)]
+use crate::verified::{
+    ikv_feat_next, ikv_feat_row, ikv_feat_start, ikv_feat_write_safe, ikv_key_live,
 };
 use crate::vision::preprocess::{PreparedImage, RgbImage};
-use crate::vision::{ImageProcessor, VisionReport, VisionSpec};
+use crate::vision::{ImageProcessor, VisionSpec};
 
 /// The reference configuration's image placeholder when `config.json` names none.
 pub const DEFAULT_IMAGE_TOKEN_ID: i32 = 200_054;
@@ -78,9 +79,7 @@ const CONTENT_IMAGE: &str = "<|content_image|>";
 const CONTENT_TEXT: &str = "<|content_text|>";
 /// Additive bias of a padding key: far below any score, finite so a softmax row never sees
 /// `-inf - -inf`.
-const DEAD_KEY_BIAS: f32 = -1.0e30;
 /// Pinned host stage for the per-image inputs (uploaded in pieces of this size).
-const STAGE_BYTES: usize = 16 * 1024 * 1024;
 
 // ============================================================================
 // Configuration
@@ -1320,82 +1319,17 @@ pub fn host_tables(src: &dyn TowerSource, d: &IkvDims) -> Result<(Vec<u16>, Vec<
 }
 
 // ============================================================================
-// Runtime
+// Build-cache planning runtime (#895)
 // ============================================================================
 
-struct BucketRecipes {
-    embed: CompiledRecipe,
-    block: CompiledRecipe,
-    merge: CompiledRecipe,
-    /// One prepared launch per layer (weights and ping-pong buffers fixed).
-    layers: Vec<PreparedLaunch>,
-}
-
-/// The images of the request being served and where their features are.
-struct ActiveRequest {
-    images: Vec<PreparedImage>,
-    tokens: u64,
-}
-
-/// The file the tower's weights are read from.
-#[derive(Debug, Clone, PartialEq)]
-pub enum TowerFile {
-    /// The checkpoint directory's safetensors.
-    Checkpoint,
-    /// A GGUF model's projector file.
-    Projector(std::path::PathBuf),
-}
-
-/// The tower of one engine: plan, device buffers, recipes per bucket, request state.
+/// The tower of one `--build-cache` plan: geometry, memory plan, and compiled buckets.
 pub struct IkVision {
-    spec: VisionSpec,
-    from: TowerFile,
     plan: IkvPlan,
-    text_hid: u64,
-    image_token_id: i32,
     precompile: Vec<u64>,
-    dump_dir: Option<std::path::PathBuf>,
-
-    // recipes and pinned memory (dropped before the device by the engine's field order)
-    sets: HashMap<u64, BucketRecipes>,
-    text_embed: HashMap<u64, CompiledRecipe>,
-    stage: Option<PinnedBuf>,
-
-    weights_addr: BTreeMap<String, u64>,
-    act_addr: BTreeMap<String, u64>,
-    xbuf: [u64; 2],
-    feat: u64,
-    pos_table: Vec<u16>,
-    cls_row: Vec<u16>,
-
-    pending: Option<Vec<PreparedImage>>,
-    active: Option<ActiveRequest>,
-    last_report: Option<VisionReport>,
-    last_tokens: u64,
+    compiled_buckets: HashSet<u64>,
 }
 
 impl IkVision {
-    /// Intentionally leaks pinned host staging memory when device teardown cannot prove streams
-    /// have drained cleanly.
-    pub fn leak_pinned_for_device_teardown(&mut self) {
-        if let Some(stage) = self.stage.as_mut() {
-            stage.leak_for_device_teardown();
-        }
-    }
-
-    /// Preserves vision recipe handles without calling `synRecipeDestroy` when device teardown
-    /// cannot prove streams have drained cleanly.
-    pub fn leak_recipes_for_device_teardown(&mut self) {
-        for set in self.sets.values_mut() {
-            set.embed.leak_for_device_teardown();
-            set.block.leak_for_device_teardown();
-            set.merge.leak_for_device_teardown();
-        }
-        for r in self.text_embed.values_mut() {
-            r.leak_for_device_teardown();
-        }
-    }
-
     /// Plans the tower when the configuration asks for image input and the model has a tower
     /// (`None`: text only): a checkpoint's `vision_config`, or for a GGUF model (`main`, opened
     /// from `cfg.model_dir`) the projector file beside it. Nothing is compiled or allocated here.
@@ -1409,10 +1343,10 @@ impl IkVision {
         }
         if cfg.vision_device == crate::verified::VisDevice::VisHost {
             return Err(
-                "Inkling2Engine: host-CPU vision (--vision-host / --model-vision <id>=host) is supported on Qwen4-MoE and Qwen3.5/3.8 models only".into(),
+                "Inkling 2: host-CPU vision (--vision-host / --model-vision <id>=host) is supported on Qwen4-MoE and Qwen3.5/3.8 models only".into(),
             );
         }
-        let (spec, d, from) = if let Some(g) = main {
+        let d = if let Some(g) = main {
             let Some(t) = gguf_tower::model_tower(&cfg.model_dir, g)? else {
                 return Ok(None);
             };
@@ -1422,16 +1356,14 @@ impl IkVision {
                     t.projector.display()
                 );
             }
-            (t.spec, t.dims, TowerFile::Projector(t.projector))
+            t.dims
         } else {
             let config = std::fs::read_to_string(cfg.model_dir.join("config.json"))
                 .map_err(|e| format!("read config.json: {e}"))?;
             if !is_inkling2_vision(&config) {
                 return Ok(None);
             }
-            let proc = std::fs::read_to_string(cfg.model_dir.join("processor_config.json")).ok();
-            let spec = vision_spec(&config, proc.as_deref())?;
-            (spec, IkvDims::from_config_json(&config)?, TowerFile::Checkpoint)
+            IkvDims::from_config_json(&config)?
         };
         let plan = IkvPlan::new(
             d,
@@ -1455,31 +1387,10 @@ impl IkVision {
         pre.sort_unstable();
         pre.dedup();
         Ok(Some(Self {
-            image_token_id: spec.image_token_id,
-            spec,
-            from,
             plan,
-            text_hid: text.hid,
             precompile: pre,
-            dump_dir: std::env::var_os("GAUDIUM_IKV_DUMP").map(std::path::PathBuf::from),
-            sets: HashMap::new(),
-            text_embed: HashMap::new(),
-            stage: None,
-            weights_addr: BTreeMap::new(),
-            act_addr: BTreeMap::new(),
-            xbuf: [0; 2],
-            feat: 0,
-            pos_table: Vec::new(),
-            cls_row: Vec::new(),
-            pending: None,
-            active: None,
-            last_report: None,
-            last_tokens: 0,
+            compiled_buckets: HashSet::new(),
         }))
-    }
-
-    pub fn spec(&self) -> &VisionSpec {
-        &self.spec
     }
 
     pub fn plan_bytes(&self) -> (u64, u64) {
@@ -1490,22 +1401,8 @@ impl IkVision {
         &self.plan
     }
 
-    /// The tower's buffers in the load's verified ledger.
-    pub fn record_plan(&self, l: &mut HbmLedgerGuard) {
-        self.plan.record(l);
-    }
-
-    /// The tower's buffers in the load's itemised memory report.
-    pub fn record_mem_report(&self, r: &mut crate::engine::mem_report::MemReport) {
-        self.plan.record_mem_report(r);
-    }
-
     pub(super) fn merge(&self) -> usize {
         self.plan.d.merge as usize
-    }
-
-    pub(super) fn image_token_id(&self) -> i32 {
-        self.image_token_id
     }
 
     /// Compiles the recipes of the planned buckets (the largest image among them), so the shared
@@ -1521,15 +1418,7 @@ impl IkVision {
         for &b in &self.precompile.clone() {
             let (e, k, m) = self.compile_bucket(api, cache, driver, b, verbose)?;
             ws = ws.max(e.ws_size).max(k.ws_size).max(m.ws_size);
-            self.sets.insert(
-                b,
-                BucketRecipes {
-                    embed: e,
-                    block: k,
-                    merge: m,
-                    layers: Vec::new(),
-                },
-            );
+            self.compiled_buckets.insert(b);
         }
         Ok(ws)
     }
@@ -1572,7 +1461,7 @@ impl IkVision {
         buckets.sort_unstable();
         buckets.dedup();
         for b in buckets {
-            if !self.sets.contains_key(&b) {
+            if !self.compiled_buckets.contains(&b) {
                 let (e, k, m) = self.compile_bucket(api, cache, driver, b, verbose)?;
                 ws = ws.max(e.ws_size).max(k.ws_size).max(m.ws_size);
             }
@@ -1625,612 +1514,6 @@ impl IkVision {
         let e = out.pop().expect("three recipes");
         Ok((e, k, m))
     }
-
-    /// Allocates the tower's buffers (before the engine seals its memory).
-    pub fn allocate(&mut self, dev: &mut HpuDevice) -> Result<(), String> {
-        let mut warena = dev
-            .alloc_arena(
-                self.plan.weights_bytes().max(256),
-                HbmCat::CatWeights,
-                "ikv_weights_arena",
-            )
-            .map_err(|e| format!("alloc vision weights arena: {e}"))?;
-        let mut aarena = dev
-            .alloc_arena(
-                self.plan.act_bytes().max(256),
-                HbmCat::CatScratch,
-                "ikv_act_arena",
-            )
-            .map_err(|e| format!("alloc vision act arena: {e}"))?;
-        let sub = |a: &mut HbmArena, bytes: u64| -> Result<u64, String> {
-            a.suballoc(bytes.max(256), 256)
-                .map(|(addr, _)| addr)
-                .map_err(|e| format!("vision arena suballoc: {e}"))
-        };
-        for (name, &bytes) in &self.plan.weights {
-            self.weights_addr
-                .insert(name.clone(), sub(&mut warena, bytes)?);
-        }
-        for (name, &bytes) in &self.plan.acts {
-            self.act_addr.insert(name.clone(), sub(&mut aarena, bytes)?);
-        }
-        self.xbuf = [
-            sub(&mut aarena, self.plan.xbuf_bytes)?,
-            sub(&mut aarena, self.plan.xbuf_bytes)?,
-        ];
-        self.feat = sub(&mut aarena, self.plan.feat_bytes)?;
-        Ok(())
-    }
-
-    /// The file the weights come from.
-    pub fn tower_file(&self) -> &TowerFile {
-        &self.from
-    }
-
-    /// [`Self::upload`] from the planned file: the checkpoint in `model_dir`, or the projector file.
-    pub fn upload_weights(
-        &mut self,
-        dev: &HpuDevice,
-        model_dir: &std::path::Path,
-        stage: &mut PinnedBuf,
-    ) -> Result<u64, String> {
-        match self.from.clone() {
-            TowerFile::Checkpoint => {
-                let store = SafetensorsStore::open(model_dir)
-                    .map_err(|e| format!("open safetensors (vision tower): {e}"))?;
-                self.upload(dev, &StTower(&store), stage)
-            }
-            TowerFile::Projector(p) => {
-                let src = gguf_tower::ProjectorSource::open(&p)?;
-                self.upload(dev, &src, stage)
-            }
-        }
-    }
-
-    /// Binds the recipes to the shared workspace, uploads the weights, zeroes the feature buffer
-    /// (its column 0 is what text rows read) and keeps the host tables.
-    pub fn upload(
-        &mut self,
-        dev: &HpuDevice,
-        src: &dyn TowerSource,
-        stage: &mut PinnedBuf,
-    ) -> Result<u64, String> {
-        for set in self.sets.values_mut() {
-            for r in [&mut set.embed, &mut set.block, &mut set.merge] {
-                r.bind_shared_workspace(dev)
-                    .map_err(|e| format!("bind {} workspace: {e}", r.name))?;
-            }
-        }
-        let mut bytes = 0u64;
-        for (name, &addr) in &self.weights_addr {
-            let data = pack_weight(src, &self.plan.d, name)?;
-            if data.len() as u64 != self.plan.weights[name] {
-                return Err(format!(
-                    "tower weight '{name}' packed size {} != graph tensor size {}",
-                    data.len(),
-                    self.plan.weights[name]
-                ));
-            }
-            dev.upload_h2d_chunked(&data, addr, stage)
-                .map_err(|e| format!("upload tower weight '{name}': {e}"))?;
-            bytes += data.len() as u64;
-        }
-        let (table, cls) = host_tables(src, &self.plan.d)?;
-        self.pos_table = table;
-        self.cls_row = cls;
-        dev.zero_hbm_compute(self.feat, align_up(self.plan.feat_bytes, 4))
-            .map_err(|e| format!("zero the feature buffer: {e}"))?;
-        // SAFETY: the compute stream is owned by `dev` and alive for its lifetime.
-        unsafe { dev.sync_stream(dev.compute_stream()) }
-            .map_err(|e| format!("sync zero fill: {e}"))?;
-        self.stage = Some(
-            dev.alloc_pinned(STAGE_BYTES)
-                .map_err(|e| format!("alloc vision stage: {e}"))?,
-        );
-        Ok(bytes)
-    }
-
-    /// Takes the images of the next request after checking each against the plan.
-    pub fn set_request_images(&mut self, images: Vec<PreparedImage>) -> Result<(), String> {
-        let d = self.plan.d;
-        let mut rows = EmbRows::new(self.plan.max_tokens);
-        for (k, im) in images.iter().enumerate() {
-            let m = d.merge as usize;
-            if im.row_len as u64 != d.row_len()
-                || im.grid_h % m != 0
-                || im.grid_w % m != 0
-                || im.pixels.len() != im.grid_h * im.grid_w * im.row_len
-            {
-                return Err(format!("image {}: not a tower input of this model", k + 1));
-            }
-            let (tr, tc) = ((im.grid_h / m) as u64, (im.grid_w / m) as u64);
-            if !ikv_tokens_fit(tr, tc, self.plan.cap) {
-                return Err(format!(
-                    "image {}: {}x{} pixels make {} image tokens ({tr} x {tc} tiles of {} pixels); this engine's vision tower was planned for images of at most {} tokens (--vision-max-patches {})",
-                    k + 1,
-                    im.src_width,
-                    im.src_height,
-                    tr.saturating_mul(tc),
-                    d.tile(),
-                    self.plan.cap,
-                    self.plan.cap * d.ppt()
-                ));
-            }
-            rows.take(tr * tc).map_err(|(need, cap)| {
-                format!("the request's images need {need} image tokens; this engine takes {cap} per request")
-            })?;
-        }
-        self.pending = Some(images);
-        Ok(())
-    }
-
-    /// Matches the pending images with the prompt's placeholder rows and makes them the current
-    /// request (no pending images: a text request).
-    pub fn begin_request(&mut self, prompt_ids: &[i32], step_prefill: bool) -> Result<(), String> {
-        self.active = None;
-        let Some(images) = self.pending.take() else {
-            self.last_report = None;
-            return Ok(());
-        };
-        if images.is_empty() {
-            self.last_report = None;
-            return Ok(());
-        }
-        if step_prefill {
-            return Err(
-                "GAUDIUM_IK_STEP_PREFILL prefills through the decode step, which takes no image"
-                    .into(),
-            );
-        }
-        let m = self.plan.d.merge as usize;
-        let tokens: u64 = images
-            .iter()
-            .map(|i| ((i.grid_h / m) * (i.grid_w / m)) as u64)
-            .sum();
-        let placeholders = prompt_ids
-            .iter()
-            .filter(|&&t| t == self.image_token_id)
-            .count() as u64;
-        if !ikv_rows_match(placeholders, tokens) {
-            return Err(format!(
-                "the prompt has {placeholders} image placeholder rows (id {}); its {} image(s) have {tokens} tokens",
-                self.image_token_id,
-                images.len()
-            ));
-        }
-        self.active = Some(ActiveRequest { images, tokens });
-        Ok(())
-    }
-
-    /// Image tokens of the last request with images.
-    pub fn last_tokens(&self) -> u64 {
-        self.last_tokens
-    }
-
-    pub fn last_report(&self) -> Option<VisionReport> {
-        self.last_report.clone()
-    }
-
-    /// Feature rows of the last image request (`tokens x out` BF16).
-    pub fn read_features(&self, dev: &HpuDevice) -> Result<Vec<u8>, String> {
-        if self.last_tokens == 0 {
-            return Err("no image request has run on this engine".into());
-        }
-        let row = self.text_hid * 2;
-        let mut out = vec![0u8; (self.last_tokens * row) as usize];
-        dev.copy_d2h_sync(self.feat + row, &mut out)
-            .map_err(|e| format!("read image features: {e}"))?;
-        Ok(out)
-    }
-
-    /// The per-image host inputs of a sequence of `n` rows: patch rows, position rows (class row
-    /// first), rotary tables and the key bias.
-    fn inputs(&self, im: &PreparedImage, n: u64) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
-        let d = &self.plan.d;
-        let (hid, rl, m) = (d.hid as usize, d.row_len() as usize, d.merge as usize);
-        let n = n as usize;
-        let np = im.grid_h * im.grid_w;
-        let tokens = (np / (m * m)) as u64;
-        // patch rows behind a zero class column, zero padding columns
-        let mut pix = vec![0u16; rl * n];
-        pix[rl..rl * (1 + np)].copy_from_slice(&im.pixels);
-        // class row, the resampled table, zero padding
-        let mut pos = vec![0u16; hid * n];
-        pos[..hid].copy_from_slice(&self.cls_row);
-        let taps = interp_taps(im.grid_h, im.grid_w, d.grid as usize, m);
-        let rows = pos_rows(&self.pos_table, hid, &taps);
-        pos[hid..hid * (1 + np)].copy_from_slice(&rows);
-        // rotary tables, the same for every head; padding rows at (0, 0)
-        let inv = inv_freq(d.dh, d.theta);
-        let positions = rope_positions(im.grid_h, im.grid_w, m);
-        let dh = d.dh as usize;
-        let mut cs = vec![0f32; hid * n];
-        let mut sn = vec![0f32; hid * n];
-        for r in 0..n {
-            let p = positions.get(r).copied().unwrap_or((0, 0));
-            let (c, s) = rope_row(p, &inv);
-            for h in 0..d.nh as usize {
-                cs[r * hid + h * dh..r * hid + (h + 1) * dh].copy_from_slice(&c);
-                sn[r * hid + h * dh..r * hid + (h + 1) * dh].copy_from_slice(&s);
-            }
-        }
-        let kb: Vec<f32> = (0..n as u64)
-            .map(|j| {
-                if ikv_key_live(j, tokens, d.ppt()) {
-                    0.0
-                } else {
-                    DEAD_KEY_BIAS
-                }
-            })
-            .collect();
-        (
-            u16_bytes(&pix),
-            u16_bytes(&pos),
-            f32_bytes(&cs),
-            f32_bytes(&sn),
-            f32_bytes(&kb),
-        )
-    }
-}
-
-impl Inkling2Engine {
-    /// The tower's image settings when the engine was loaded with image input.
-    pub fn vision_spec(&self) -> Option<&VisionSpec> {
-        self.vision.as_ref().map(IkVision::spec)
-    }
-
-    /// Hands the images of the next `generate_cancellable` call to the engine, in prompt order.
-    pub fn set_request_images(&mut self, images: Vec<PreparedImage>) -> Result<(), String> {
-        match self.vision.as_mut() {
-            Some(v) => v.set_request_images(images),
-            None => Err("this engine was loaded without its vision tower (text only)".into()),
-        }
-    }
-
-    /// Vision timings of the last request (`None` if it had no images).
-    pub fn last_vision_report(&self) -> Option<VisionReport> {
-        self.vision.as_ref().and_then(IkVision::last_report)
-    }
-
-    /// The image features of the last image request read back from HBM (`tokens x 2304` BF16).
-    pub fn read_vision_embeddings(&self) -> Result<Vec<u8>, String> {
-        match self.vision.as_ref() {
-            Some(v) => v.read_features(&self.dev),
-            None => Err("this engine was loaded without its vision tower (text only)".into()),
-        }
-    }
-
-    /// The placeholder token and, for each image of the current request in prompt order, a
-    /// fingerprint of its tower input and its number of rows (prefix reuse compares image rows
-    /// by these; a text request, or an engine without a tower: no images, and a token no
-    /// prompt holds).
-    pub(super) fn ikv_request_keys(&self) -> (i32, Vec<(u64, u64)>) {
-        use std::hash::{Hash, Hasher};
-        let Some(vis) = self.vision.as_ref() else {
-            return (-1, Vec::new());
-        };
-        let m = vis.plan.d.merge as usize;
-        let images = vis.active.as_ref().map_or_else(Vec::new, |req| {
-            req.images
-                .iter()
-                .map(|im| {
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    (im.grid_h, im.grid_w).hash(&mut h);
-                    im.pixels.hash(&mut h);
-                    (h.finish(), ((im.grid_h / m) * (im.grid_w / m)) as u64)
-                })
-                .collect()
-        });
-        (vis.image_token_id, images)
-    }
-
-    /// Runs the tower over the current request's images, writing their features into the
-    /// feature buffer in prompt order (prefill time: it counts in the time to first token).
-    pub(super) fn ikv_run_tower(&mut self) -> Result<(), String> {
-        let Some(vis) = self.vision.as_mut() else {
-            return Ok(());
-        };
-        let Some(req) = vis.active.take() else {
-            return Ok(());
-        };
-        let _media = crate::live_report::busy("encoding images");
-        let res = self.ikv_encode(&req);
-        if let Some(vis) = self.vision.as_mut() {
-            vis.active = Some(req);
-        }
-        res
-    }
-
-    fn ikv_ensure_bucket(&mut self, b: u64) -> Result<f64, String> {
-        let vis = self.vision.as_mut().expect("vision tower");
-        if !vis.sets.contains_key(&b) {
-            let t0 = Instant::now();
-            let (mut e, mut k, mut m) = vis.compile_bucket(
-                self.dev.api(),
-                &self.cache,
-                &self.driver_version,
-                b,
-                self.verbose,
-            )?;
-            for r in [&mut e, &mut k, &mut m] {
-                r.bind_shared_workspace(&self.dev)
-                    .map_err(|err| format!("bind {} workspace: {err}", r.name))?;
-            }
-            vis.sets.insert(
-                b,
-                BucketRecipes {
-                    embed: e,
-                    block: k,
-                    merge: m,
-                    layers: Vec::new(),
-                },
-            );
-            return Ok(t0.elapsed().as_secs_f64() * 1000.0);
-        }
-        Ok(0.0)
-    }
-
-    fn ikv_encode(&mut self, req: &ActiveRequest) -> Result<(), String> {
-        let mut report = VisionReport::default();
-        report.images = req.images.len();
-        report.image_tokens = req.tokens;
-        // the first image's features start behind the column text rows read
-        let mut off = ikv_feat_start();
-        for (k, im) in req.images.iter().enumerate() {
-            let vis = self.vision.as_ref().expect("vision tower");
-            let d = vis.plan.d;
-            let m = d.merge as usize;
-            let tokens = ((im.grid_h / m) * (im.grid_w / m)) as u64;
-            let rung = ikv_round(tokens).ok_or("vision bucket: no rung holds the image")?;
-            let b = ikv_bucket(tokens, rung, vis.plan.cap);
-            let n =
-                ikv_seq_rows(b, d.ppt()).ok_or("vision bucket: the tower sequence overflows")?;
-            if !ikv_feat_write_safe(off, b, vis.plan.feat_cols) {
-                return Err(format!(
-                    "image {}: its features (columns {off}..{}) do not fit the feature buffer of {} columns",
-                    k + 1,
-                    off.saturating_add(b),
-                    vis.plan.feat_cols
-                ));
-            }
-            report.compile_ms += self.ikv_ensure_bucket(b)?;
-
-            // host inputs and their upload
-            let t_prep = Instant::now();
-            let vis = self.vision.as_mut().expect("vision tower");
-            let (pix, pos, cs, sn, kb) = vis.inputs(im, n);
-            let mut stage = vis.stage.take().ok_or("vision stage is not allocated")?;
-            let ups = [
-                (&pix, "v_pix"),
-                (&pos, "v_pos"),
-                (&cs, "v_cos"),
-                (&sn, "v_sin"),
-                (&kb, "v_kbias"),
-            ];
-            let mut up_res = Ok(());
-            for (data, name) in ups {
-                let addr = vis.act_addr[name];
-                if let Err(e) = self.dev.upload_h2d_chunked(data, addr, &mut stage) {
-                    up_res = Err(format!("upload {name}: {e}"));
-                    break;
-                }
-            }
-            vis.stage = Some(stage);
-            up_res?;
-            report.prep_ms += t_prep.elapsed().as_secs_f64() * 1000.0;
-
-            // embedding, the layers, the merger
-            let t_enc = Instant::now();
-            let vis = self.vision.as_mut().expect("vision tower");
-            let set = vis.sets.get_mut(&b).expect("bucket compiled above");
-            let mut pool = vis.act_addr.clone();
-            for (name, &addr) in &vis.weights_addr {
-                pool.insert(name.clone(), addr);
-            }
-            pool.insert("v_x0".into(), vis.xbuf[0]);
-            let bind = select_exact_bindings(&set.embed, &pool)?;
-            set.embed
-                .launch_checked(&self.dev, &bind)
-                .map_err(|e| format!("launch tower embedding: {e}"))?;
-            if set.layers.is_empty() {
-                for l in 0..d.layers {
-                    let mut p = vis.act_addr.clone();
-                    for kind in LAYER_WEIGHTS {
-                        p.insert(
-                            format!("vb_{kind}"),
-                            vis.weights_addr[&format!("VL{l}_{kind}")],
-                        );
-                    }
-                    p.insert("vb_x_in".into(), vis.xbuf[(l % 2) as usize]);
-                    p.insert("vb_x_out".into(), vis.xbuf[((l + 1) % 2) as usize]);
-                    let exact = select_exact_bindings(&set.block, &p)?;
-                    set.layers.push(
-                        set.block
-                            .prepare_launch(&exact)
-                            .map_err(|e| format!("prepare tower layer {l}: {e}"))?,
-                    );
-                }
-            }
-            let dump = vis.dump_dir.clone();
-            let dumps: &[u64] = &[0, 11, 22];
-            if let Some(dir) = &dump {
-                self.ikv_sync("tower embedding")?;
-                let vis = self.vision.as_ref().expect("vision tower");
-                let live = 1 + tokens * d.ppt();
-                ikv_dump(
-                    &self.dev,
-                    dir,
-                    &format!("img{k}_emb"),
-                    vis.act_addr["v_emb"],
-                    live,
-                    d.hid,
-                )?;
-                ikv_dump(
-                    &self.dev,
-                    dir,
-                    &format!("img{k}_pre"),
-                    vis.xbuf[0],
-                    live,
-                    d.hid,
-                )?;
-            }
-            for l in 0..d.layers {
-                let vis = self.vision.as_ref().expect("vision tower");
-                let set = &vis.sets[&b];
-                set.block
-                    .launch_prepared(&self.dev, &set.layers[l as usize])
-                    .map_err(|e| format!("launch tower layer {l}: {e}"))?;
-                if let (Some(dir), true) = (&dump, dumps.contains(&l)) {
-                    let out = vis.xbuf[((l + 1) % 2) as usize];
-                    self.ikv_sync("tower layer")?;
-                    ikv_dump(
-                        &self.dev,
-                        dir,
-                        &format!("img{k}_l{l:02}"),
-                        out,
-                        1 + tokens * d.ppt(),
-                        d.hid,
-                    )?;
-                }
-            }
-            let vis = self.vision.as_ref().expect("vision tower");
-            let set = &vis.sets[&b];
-            let last = vis.xbuf[(d.layers % 2) as usize];
-            let mut pool = vis.act_addr.clone();
-            pool.insert("VM_in_W".into(), vis.weights_addr["VM_in_W"]);
-            pool.insert("VM_out_W".into(), vis.weights_addr["VM_out_W"]);
-            pool.insert("vm_x_in".into(), last + d.hid * 2);
-            pool.insert("v_feat".into(), vis.feat + off * vis.text_hid * 2);
-            let bind = select_exact_bindings(&set.merge, &pool)?;
-            set.merge
-                .launch_checked(&self.dev, &bind)
-                .map_err(|e| format!("launch tower merger: {e}"))?;
-            self.ikv_sync("vision tower")?;
-            report.encode_ms += t_enc.elapsed().as_secs_f64() * 1000.0;
-            report.patches += tokens * d.ppt();
-            if let Some(dir) = &dump {
-                let vis = self.vision.as_ref().expect("vision tower");
-                ikv_dump(
-                    &self.dev,
-                    dir,
-                    &format!("img{k}_feat"),
-                    vis.feat + off * vis.text_hid * 2,
-                    tokens,
-                    vis.text_hid,
-                )?;
-            }
-            if self.verbose {
-                eprintln!(
-                    "[gaudium] vision image {}: {}x{} px -> {tokens} tokens, bucket {b} ({n} rows)",
-                    k + 1,
-                    im.src_width,
-                    im.src_height
-                );
-            }
-            off = ikv_feat_next(off, tokens);
-        }
-        let vis = self.vision.as_mut().expect("vision tower");
-        vis.last_tokens = req.tokens;
-        vis.last_report = Some(report);
-        // the debug dump covers the first image request of the process only (its syncs would
-        // distort the timings of the ones after it)
-        vis.dump_dir = None;
-        Ok(())
-    }
-
-    fn ikv_sync(&self, what: &str) -> Result<(), String> {
-        // SAFETY: the compute stream is owned by `self.dev` and alive for its lifetime.
-        unsafe { self.dev.sync_stream(self.dev.compute_stream()) }
-            .map_err(|e| format!("sync {what}: {e}"))
-    }
-
-    /// The embedding stage of a prefill tile `[pos, pos + t)` when it holds image rows: the
-    /// hand-over recipe instead of the plain one. `Ok(false)`: the tile has no image row (the
-    /// caller launches the plain recipe).
-    pub(super) fn ikv_embed_tile(
-        &mut self,
-        prompt_ids: &[i32],
-        pos: usize,
-        t: u64,
-    ) -> Result<bool, String> {
-        let Some(vis) = self.vision.as_ref() else {
-            return Ok(false);
-        };
-        if vis.active.is_none() {
-            return Ok(false);
-        }
-        let img = vis.image_token_id;
-        // the tile may run more rows than the prompt has left (padding rows past the cursor,
-        // id 0): those are text rows
-        let tv = (prompt_ids.len() - pos.min(prompt_ids.len())).min(t as usize);
-        let tile = &prompt_ids[pos..pos + tv];
-        if !tile.contains(&img) {
-            return Ok(false);
-        }
-        // the rank of each placeholder row in the whole prompt
-        let mut rank = prompt_ids[..pos].iter().filter(|&&x| x == img).count() as u64;
-        let mut fidx = Vec::with_capacity(t as usize * 4);
-        let mut keep = Vec::with_capacity(t as usize * 2);
-        for &id in tile.iter().chain(std::iter::repeat_n(&0, t as usize - tv)) {
-            let is_img = id == img;
-            let col = ikv_feat_row(is_img, rank);
-            if is_img {
-                rank += 1;
-            }
-            fidx.extend((col as i32).to_le_bytes());
-            keep.extend(f32_to_bf16_rne(if is_img { 0.0 } else { 1.0 }).to_le_bytes());
-        }
-        if !self.vision.as_ref().unwrap().text_embed.contains_key(&t) {
-            let vis = self.vision.as_ref().unwrap();
-            let gb = build_text_embed_graph(&self.dims, vis.plan.feat_cols, t, &self.elf_hashes);
-            let r = self.compile(&gb, &format!("image embed T={t}"))?;
-            self.vision.as_mut().unwrap().text_embed.insert(t, r);
-        }
-        let vis = self.vision.as_mut().unwrap();
-        let mut stage = vis.stage.take().ok_or("vision stage is not allocated")?;
-        let res = self
-            .dev
-            .upload_h2d_chunked(&fidx, vis.act_addr["vis_fidx"], &mut stage)
-            .and_then(|()| {
-                self.dev
-                    .upload_h2d_chunked(&keep, vis.act_addr["vis_keep"], &mut stage)
-            });
-        vis.stage = Some(stage);
-        res.map_err(|e| format!("upload image row selection: {e}"))?;
-        let vis = self.vision.as_ref().unwrap();
-        let mut pool = self.pf_scratch.clone();
-        for (k, &v) in &vis.act_addr {
-            pool.insert(k.clone(), v);
-        }
-        for name in ["embed", "w_embed"] {
-            pool.insert(name.to_string(), self.weights_addr[name]);
-        }
-        pool.insert("ids".into(), self.pf_ids);
-        pool.insert("x0".into(), self.src_buf(0));
-        pool.insert("vis_feat".into(), vis.feat);
-        let r = &vis.text_embed[&t];
-        let bind = select_exact_bindings(r, &pool)?;
-        r.launch_checked(&self.dev, &bind)
-            .map_err(|e| format!("launch image embed T={t}: {e}"))?;
-        Ok(true)
-    }
-}
-
-/// Debug dump of `rows` BF16 rows of width `width` at `addr` to `<dir>/<name>.bf16`.
-fn ikv_dump(
-    dev: &HpuDevice,
-    dir: &std::path::Path,
-    name: &str,
-    addr: u64,
-    rows: u64,
-    width: u64,
-) -> Result<(), String> {
-    let mut buf = vec![0u8; (rows * width * 2) as usize];
-    dev.copy_d2h_sync(addr, &mut buf)
-        .map_err(|e| format!("read {name}: {e}"))?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let path = dir.join(format!("{name}.bf16"));
-    std::fs::write(&path, &buf).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 #[cfg(test)]

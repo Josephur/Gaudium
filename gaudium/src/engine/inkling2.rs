@@ -40,33 +40,28 @@
 //! context is computed from taps of the prefill tiles and of every verify pass, a block costs one
 //! more launch) or from a known stream on the host (tests).
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::core::budget::SequenceBudget;
 use crate::core::hbm::HbmLedgerGuard;
 use crate::core::inkling2::{
     final_states, hist_rows, msg_states, ring_slots, schedule, source_buffers_keep, wiring, IkApp,
     IkWire, IK_MAX_STATES,
 };
 use crate::engine::direct_pages::joint::{Attend, Heads, Numbers, PAGE};
-use crate::engine::shared::spec::{chain_accept, SpecConfig, SpecMethod};
-use crate::engine::{EngineConfig, GenParams, GenReport};
+use crate::engine::shared::spec::SpecMethod;
+use crate::engine::EngineConfig;
 use crate::json::{parse_json, JsonValue};
 use crate::kernels::{KernelEnv, INKLING2_GLUE};
-use crate::live_report::LiveReporter;
 use crate::model_spec::{ModelFamily, ModelSpec};
-use crate::sampler::{sample_row, SampleParams};
-use crate::synapse::device::{HbmArena, HpuDevice, PinnedBuf};
 use crate::synapse::ffi::{SynDataType, SynapseApi};
-use crate::synapse::graph::{CompiledRecipe, GraphBuilder, PreparedLaunch, TensorId};
+use crate::synapse::graph::{CompiledRecipe, GraphBuilder, TensorId};
 use crate::synapse::ops::u32_params;
 use crate::synapse::recipe_cache::RecipeCache;
 
-use crate::engine::graph_shared::{self, mib, select_exact_bindings};
-pub use crate::engine::graph_shared::{greedy_step_ahead_allowed, step_ahead_allowed_for, step_bucket};
+use crate::engine::graph_shared::{self, mib};
+pub use crate::engine::graph_shared::step_bucket;
 use crate::verified::{
     align_up, ik_bias_off, ik_bias_width, ik_gate_off, ik_heads_width, ik_kx_width, ik_qx_width,
     ik_rel_off, ik_tile_last_row, HbmCat,
@@ -82,18 +77,12 @@ pub mod gguf_source;
 #[path = "inkling2_vision.rs"]
 pub mod vision;
 
-// Prefix reuse: taking over the rows the card holds from the request before.
-#[path = "inkling2_reuse.rs"]
-mod reuse;
 // The block drafter of the checkpoint's `mtp.safetensors` (speculative decoding).
 #[path = "inkling2_mtp.rs"]
 pub mod mtp;
 // FP8 weight quantization & activation calibration helpers.
 #[path = "inkling2_fp8.rs"]
 pub mod fp8;
-// readout: the drafter facts and the byte model of the launches for the live profile
-#[path = "inkling2_readout.rs"]
-mod readout;
 // Parallel lanes (`--parallel N`) batched step / MTP runtime and per-lane arenas.
 #[path = "inkling2_lanes.rs"]
 mod lanes;
@@ -213,11 +202,11 @@ fn ik_dense_prefill(routed: bool, t: u64) -> bool {
     routed && t >= IK_DENSE_PREFILL_MIN_ROWS
 }
 /// Smallest prefill tile the memory planner falls back to before refusing a configuration.
+#[cfg(test)]
 const IK_MIN_PREFILL_TILE: u64 = 8;
 /// Shared recipe workspace floor, so lazily compiled recipes never need a device allocation.
 const MIN_SHARED_WORKSPACE_BYTES: u64 = 256 * 1024 * 1024;
 /// Reusable pinned host staging buffer for chunked weight uploads and state zeroing.
-const STAGE_BUF_BYTES: usize = 64 * 1024 * 1024;
 use crate::core::hbm::HBM_HEADROOM_BYTES;
 
 /// Kernel ELFs every Inkling 2 graph may be handed by the graph-compiler glue.
@@ -2322,20 +2311,14 @@ fn gib(b: u64) -> f64 {
     b as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
-/// What a speculative decode did after the first token.
-#[derive(Debug, Default)]
-struct SpecOutcome {
-    launches: u64,
-    drafted: u64,
-    accepted: u64,
-    decode_ms: f64,
-    stopped_by_eos: bool,
-    stopped_by_cancel: bool,
-}
-
 /// Unused state and message slots of a prefill recipe are bound to buffers of their own (a
 /// launch refuses one address under two tensors).
 const PF_DUMMIES: usize = 8;
+
+#[cfg(test)]
+fn ik_prefill_tile_next(tile: u64) -> Option<u64> {
+    (tile > IK_MIN_PREFILL_TILE).then(|| (tile / 2).max(1))
+}
 
 /// Exact device-memory plan of one configuration, computed from the graphs before any allocation.
 #[derive(Debug, Clone, Default)]
@@ -2373,9 +2356,6 @@ fn checked_align256(n: u64) -> Result<u64, String> {
 /// The next prefill tile the fit search tries after `tile` did not fit: half of it, never below
 /// one row; `None` once `tile` is the smallest it tries (#157).
 // TODO(rusty-bends-overhaul): Some(n) => 1 <= n < tile; None iff tile <= IK_MIN_PREFILL_TILE.
-fn ik_prefill_tile_next(tile: u64) -> Option<u64> {
-    (tile > IK_MIN_PREFILL_TILE).then(|| (tile / 2).max(1))
-}
 
 /// Every token the head can emit must have an embedding row: an emitted (or forced) token is fed
 /// back to the gather of `vocab_in` rows, so a model whose output vocabulary is wider is refused
@@ -2558,11 +2538,6 @@ impl IkPlan {
         Self::try_build(d, max_ctx, max_chunks, tile, step_rows).expect("valid Inkling 2 HBM plan")
     }
 
-    fn sum(m: &BTreeMap<String, u64>) -> u64 {
-        let mut l = HbmLedgerGuard::new();
-        record_map(&mut l, HbmCat::CatOther, m);
-        l.total_bytes()
-    }
 
     /// Records every buffer of the plan in the verified ledger: weights and tables
     /// (`CatWeights`), global K / V caches (`CatKv`), the bounded rings (`CatCheckpoints`),
@@ -2682,3886 +2657,631 @@ fn read_model_limits(cfg: &EngineConfig) -> (u64, Vec<i32>) {
     (max_pos, eos)
 }
 
-// ============================================================================
-// Live Gaudi 2 Inkling 2 engine
-// ============================================================================
+/// Compiles every load-time, prefill, decode, drafter, vision, and batched-lane recipe for
+/// `cfg` and `requests` into the recipe cache without opening a Gaudi 2 device.
+pub fn build_cache(
+    cfg: &EngineConfig,
+    requests: &[crate::engine::BuildRequest<'_>],
+) -> Result<(), String> {
+    let t_start = Instant::now();
+    let model_name = cfg
+        .model_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("gaudium-model")
+        .to_string();
 
-/// The prompt tiles of a prefill of the rows `start..len` (the tiles [`ik_tile_at`] picks: full
-/// tiles, then a padded tail, or a tail split into smaller ladder tiles at the context's end).
-// TODO(rusty-bends-overhaul): the count equals the tiles of the `ik_tile_at` walk from `start`
-// to `len`, and is zero exactly when start >= len.
-pub(super) fn ik_prefill_tiles(start: u64, len: u64, tile: u64, max_ctx: u64, max_chunks: u64) -> u64 {
-    if tile == 0 {
-        return 0;
-    }
-    crate::engine::prefill_shapes::walk(start, len, &|pos, left| {
-        (ik_tile_at(pos, left, tile, max_ctx, max_chunks).0, ())
-    })
-    .len() as u64
-}
-
-/// A prompt's prefill between two tiles (lanes run it slice by slice): the rows done, the tiles
-/// left, and what the readout after the last tile needs.
-pub(super) struct IkPrefill {
-    pos: usize,
-    tiles_left: u64,
-    last_tile: u64,
-    last_valid: u64,
-    recipe_ms: f64,
-    /// The last tile ran, and with it the final mix the readout reads.
-    head_due: bool,
-    /// The first tile ran (and the vision tower before it).
-    begun: bool,
-    /// Launches of the tile loop so far (the windows of `--profile-steps pA-B` count them).
-    launches: u64,
-}
-
-impl IkPrefill {
-    /// Tiles not run yet.
-    pub(super) fn tiles_left(&self) -> u64 {
-        self.tiles_left
-    }
-
-    /// First-use recipe compile time inside the tiles and readout run so far, in ms.
-    pub(super) fn recipe_ms(&self) -> f64 {
-        self.recipe_ms
-    }
-}
-
-/// Live Intel Gaudi 2 execution engine for Inkling 2 decoders (BF16 weights, `K = 0`).
-///
-/// Field declaration order ensures all `CompiledRecipe`s and `PinnedBuf`s are dropped
-/// **before** `dev: HpuDevice` (which drains all streams and releases the device).
-pub struct Inkling2Engine {
-    spec: ModelSpec,
-    dims: IkDims,
-    max_ctx: u64,
-    max_chunks: u64,
-    prefill_tile: u64,
-    eos_ids: Vec<i32>,
-    verbose: bool,
-    driver_version: String,
-    cache: RecipeCache,
-    elf_hashes: Vec<(String, String)>,
-    samp_ready: bool,
-    samp_elf_hashes: Vec<(String, String)>,
-    /// Debug: prefill the prompt one row at a time with the decode step.
-    step_prefill: bool,
-    /// Debug: directory the step's tensors are written to after the prompt.
-    dump_dir: Option<std::path::PathBuf>,
-    /// Debug: rows of the passes a greedy request is run again with (0: off).
-    verify_check: u64,
-    /// Speculative decoding: the drafter and the rows of a verify pass (the last token and its
-    /// drafts); `None`: every request is `K = 0`.
-    draft: Option<SpecConfig>,
-    spec_rows: u64,
-    /// Requests served so far (the host oracle drafter's streams are per request).
-    requests: usize,
-    // reuse: the rows the card holds for the next request, and the copy of the rings
-    reuse: reuse::IkReuse,
-
-    // Recipes (must drop before `dev`)
-    head: CompiledRecipe,
-    head_samp: Option<CompiledRecipe>,
-    step_recipes: BTreeMap<(u64, u64), (CompiledRecipe, PreparedLaunch)>, // (rows, bucket)
-    step_samp_recipes: BTreeMap<(u64, u64), (CompiledRecipe, PreparedLaunch)>, // (rows, bucket)
-    /// Enqueue-ahead bindings of the one-row step per bucket: parity 1 reads the token
-    /// parity 0 wrote (and the second cursor), so a step can be queued before its
-    /// predecessor's token is read back.
-    step_fb: BTreeMap<(u64, u64), [PreparedLaunch; 2]>,
-    step_samp_fb: BTreeMap<(u64, u64), [PreparedLaunch; 2]>,
-    /// The engine's enqueue-ahead switch (`--k0-pipeline`), from load.
-    step_k0_pipeline: bool,
-    /// `--sample-check`: on-card sampled rows the host re-sampled this request, and how many
-    /// of those picked another token.
-    samp_check_rows: u64,
-    samp_check_bad: u64,
-    /// Tokens a sampled request produces before a step is queued behind another (`--k0-hold`).
-    step_k0_hold: u64,
-    embed_recipes: HashMap<u64, CompiledRecipe>,                   // T
-    final_recipes: HashMap<u64, CompiledRecipe>,                   // T
-    app_recipes: HashMap<(IkKind, u64, u64), CompiledRecipe>,      // (kind, T, chunks; 0 sliding)
-    /// Per application: the pre-validated prefill launch of its current `(T, chunks)`.
-    pf_prepared: Vec<Option<(u64, u64, PreparedLaunch)>>,
-    /// The block drafter of `mtp.safetensors` (its recipes; must drop before `dev`).
-    mtp: Option<mtp::MtpState>,
-    /// FP8 activation-scale calibrator (`--fp8-calibrate`, BF16 graphs only).
-    cal: Option<crate::engine::fp8_graph::ActCalibrator>,
-    /// Multi-lane batched decode runtime (`None` when `--parallel 1`).
-    lanes: Option<lanes::IkLaneRt>,
-    /// The step taps (`--context-radar`, `--mind-reader`, `--circuit-breaker-nic`,
-    /// `--tap-capture`; `None`: all off). Its readers stop before `dev` drops.
-    insight: Option<insight_rt::IkTaps>,
-    /// `--circuit-breaker`: the watcher of the single stream's request now running.
-    breaker: Option<Arc<crate::circuit_breaker::Breaker>>,
-
-    // Reusable pinned host staging buffer (must drop before `dev`)
-    stage_io: PinnedBuf,
-    // vision: the image tower and its request state (recipes and pinned memory: before `dev`)
-    vision: Option<vision::IkVision>,
-
-    // HBM address maps (sub-allocated from sealed arenas owned by `dev`)
-    weights_addr: BTreeMap<String, u64>,
-    kv_addr: BTreeMap<String, (u64, u64)>,
-    step_act_addr: BTreeMap<String, (u64, u64)>,
-    pf_scratch: BTreeMap<String, u64>,
-    /// Row buffers of a prefill tile: the layer outputs' buffers, then the dummies.
-    pf_buf: Vec<u64>,
-    pf_dummy: Vec<u64>,
-    /// The buffer of each source of the wiring.
-    buf_of_src: Vec<usize>,
-    pf_ids: u64,
-    pf_cursor: u64,
-    pf_hfin: u64,
-    hbm_bytes: [u64; 5],
-    live: Arc<LiveReporter>,
-    /// Device-trace windows of the prefill launches (`--profile-steps pA-B`).
-    prof: Option<crate::engine::prof_rt::ProfRt>,
-
-    // Device handle (dropped LAST)
-    dev: HpuDevice,
-}
-
-impl Drop for Inkling2Engine {
-    fn drop(&mut self) {
-        let sync_ok = self.dev.sync_all().is_ok();
-        if !sync_ok
-            || self.dev.is_undrained()
-            || self.lanes.as_ref().is_some_and(|rt| rt.drain_failed)
-        {
-            if !sync_ok {
-                self.dev.mark_undrained();
-            }
-            eprintln!(
-                "[gaudium] warning: Inkling2Engine dropping with unconfirmed stream drain; preserving recipes, HBM allocations, and pinned host buffers until device teardown"
-            );
-            self.preserve_resources_for_teardown();
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn select_tile_for_ws(
-    spec: &ModelSpec,
-    routed: bool,
-    layer_fmt: &[packer::IkExpertFmt],
-    use_fp8: bool,
-    kv_fp8: bool,
-    apps_cut: Option<usize>,
-    mtp_cfg: &Option<mtp::MtpConfig>,
-    mtp_layers_fp8: bool,
-    mtp_head_fp8: bool,
-    vision: Option<&vision::IkVision>,
-    max_ctx: u64,
-    max_chunks: u64,
-    step_rows: u64,
-    samp_ready: bool,
-    lanes_n: usize,
-    init_tile: u64,
-    mut snap_on: bool,
-    assumed_ws: u64,
-    free_hbm: u64,
-    has_dev: bool,
-    check_single_fit: &dyn Fn(u64) -> Result<(), String>,
-    verbose: bool,
-    insight: Option<&crate::engine::insight::Want>,
-) -> Result<
-    (
-        u64,
-        IkDims,
-        IkPlan,
-        Option<(mtp::MtpGeom, [mtp::MtpTap; 4])>,
-        Option<mtp::MtpPlan>,
-        Option<lanes::IkLanePlan>,
-        bool,
-    ),
-    String,
-> {
-    let mut tile = init_tile;
-    let layer_fmt_vec = layer_fmt.to_vec();
-    loop {
-        // rings hold their window beside the widest pass (a prefill tile or a multi-row step)
-        let mut d = IkDims::from_spec(spec, tile.max(step_rows))?
-            .with_routed(routed, layer_fmt_vec.clone())
-            .with_fp8(use_fp8)
-            .with_kv_fp8(kv_fp8, max_ctx)?;
-        if let Some(n) = apps_cut {
-            d.n_apps = n.clamp(1, d.apps.len());
-        }
-        d.insight = insight.cloned();
-        // the drafter: its taps stay in the prefill tile's buffers, its state is planned here
-        let mtp_geo = match mtp_cfg {
-            Some(c) => {
-                let taps = c.check_target(&d)?;
-                d.keep_srcs = taps
-                    .iter()
-                    .filter_map(|t| match t {
-                        mtp::MtpTap::Source(s) => Some(*s),
-                        mtp::MtpTap::Final => None,
-                    })
-                    .collect();
-                Some((
-                    mtp::MtpGeom::new(c.clone(), &d, max_ctx, tile.max(step_rows))?
-                        .with_fp8(mtp_layers_fp8, mtp_head_fp8),
-                    taps,
-                ))
-            }
-            None => None,
-        };
-        let p = IkPlan::try_build(&d, max_ctx, max_chunks, tile, step_rows)?;
-        let mp = mtp_geo.as_ref().map(|(g, _)| mtp::MtpPlan::build(g));
-        let mtp_bytes = mp.as_ref().map_or(0, mtp::MtpPlan::total);
-        let lp_opt = if lanes_n > 1 {
-            Some(lanes::IkLanePlan::try_build(
-                &d,
-                &p,
-                max_ctx,
-                max_chunks,
-                assumed_ws,
-                vision,
-                mp.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                samp_ready,
-                step_rows,
-                lanes_n,
-                snap_on,
-            )?)
-        } else {
-            None
-        };
-        let total = match &lp_opt {
-            Some(lp) => lp.total_bytes()?,
-            None => try_load_ledger(
-                &p,
-                assumed_ws,
-                vision.map(vision::IkVision::memory_plan),
-                mp.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                snap_on,
-            )?
-            .total_bytes(),
-        };
-        let fit_res = if has_dev {
-            match &lp_opt {
-                Some(lp) => lp
-                    .check_fit(free_hbm.saturating_sub(HBM_HEADROOM_BYTES), max_ctx)
-                    .map(|_| ()),
-                None => check_single_fit(total),
-            }
-        } else {
-            Ok(())
-        };
-        let next_tile = ik_prefill_tile_next(tile);
-        match fit_res {
-            Ok(()) => return Ok((tile, d, p, mtp_geo, mp, lp_opt, snap_on)),
-            Err(e) if next_tile.is_none() => {
-                if lanes_n > 1 && snap_on {
-                    snap_on = false;
-                    tile = init_tile;
-                    if verbose {
-                        eprintln!(
-                            "[gaudium] inkling2: parallel={lanes_n} disables prefix snapshot ring copy to fit HBM (live prefix reuse remains active)"
-                        );
-                    }
-                    continue;
-                }
-                if lp_opt.is_some() {
-                    return Err(e);
-                }
-                return Err(format!(
-                    "HBM plan does not fit at max_ctx={max_ctx} even with a {tile}-row prefill tile: planned {:.2} GiB (weights {:.2}, global KV {:.2}, rings {:.2}, activations {:.2}, drafter {:.2}, workspace {:.2}) of {:.2} GiB free: {e}",
-                    gib(total),
-                    gib(p.weights_bytes()),
-                    gib(p.kv_bytes()),
-                    gib(p.ring_bytes()),
-                    gib(p.act_bytes()),
-                    gib(mtp_bytes),
-                    gib(assumed_ws),
-                    gib(free_hbm),
-                ));
-            }
-            Err(_) => {
-                if verbose {
-                    eprintln!(
-                        "[gaudium] inkling2: plan with a {tile}-row prefill tile needs {:.2} GiB (activations {:.2} GiB); trying {}",
-                        gib(total),
-                        gib(p.act_bytes()),
-                        next_tile.unwrap_or(tile)
-                    );
-                }
-                if let Some(n) = next_tile {
-                    tile = n;
-                }
-            }
-        }
-    }
-}
-
-fn finalize_multilane_plan(
-    dims: &IkDims,
-    plan: &IkPlan,
-    max_ctx: u64,
-    max_chunks: u64,
-    ws_bytes: u64,
-    vision: Option<&vision::IkVision>,
-    mtp: Option<(&mtp::MtpPlan, &mtp::MtpGeom)>,
-    samp_ready: bool,
-    step_rows: u64,
-    lanes_n: usize,
-    init_snap_on: bool,
-    usable_opt: Option<u64>,
-) -> Result<(lanes::IkLanePlan, bool), String> {
-    let lp = lanes::IkLanePlan::try_build(
-        dims,
-        plan,
-        max_ctx,
-        max_chunks,
-        ws_bytes,
-        vision,
-        mtp,
-        samp_ready,
-        step_rows,
-        lanes_n,
-        init_snap_on,
-    )?;
-    let Some(usable) = usable_opt else {
-        return Ok((lp, init_snap_on));
+    let gguf = if crate::gguf::looks_like_gguf(&cfg.model_dir) {
+        Some(Arc::new(
+            crate::gguf::Gguf::open(&cfg.model_dir).map_err(|e| format!("open GGUF: {e}"))?,
+        ))
+    } else {
+        None
     };
-    if let Err(err) = lp.check_fit(usable, max_ctx) {
-        if init_snap_on {
-            let lp_nosnap = lanes::IkLanePlan::try_build(
-                dims, plan, max_ctx, max_chunks, ws_bytes, vision, mtp, samp_ready, step_rows,
-                lanes_n, false,
-            )?;
-            lp_nosnap.check_fit(usable, max_ctx)?;
-            eprintln!(
-                "[gaudium] inkling2 lanes: ws {:.2} MiB leaves no room for per-lane snapshot rings at {max_ctx} ctx ({err}), disabling prefix snapshot",
-                mib(ws_bytes)
-            );
-            return Ok((lp_nosnap, false));
-        }
-        return Err(err);
+    let mut spec = match &gguf {
+        Some(g) => ModelSpec::from_config_json(&gguf_source::config_json(g)?)
+            .map_err(|e| format!("GGUF metadata: {e}"))?,
+        None => ModelSpec::from_config_file(cfg.model_dir.join("config.json"))
+            .map_err(|e| format!("load config.json: {e}"))?,
+    };
+    if spec.family != ModelFamily::Inkling2 {
+        return Err("inkling2::build_cache: the model is not an Inkling 2 model".into());
     }
-    Ok((lp, init_snap_on))
-}
-
-// SAFETY: `Inkling2Engine` exclusively owns its SynapseAI device context, streams, compiled
-// recipes, pinned host buffers and launch descriptors; no handle is accessed concurrently, so
-// moving ownership across threads (behind a `Mutex` in the server) is safe.
-unsafe impl Send for Inkling2Engine {}
-
-impl Inkling2Engine {
-    /// Opens the card, validates the model, plans and seals device memory, uploads the weights.
-    pub fn load(cfg: &EngineConfig) -> Result<Self, String> {
-        Self::load_or_plan(cfg, None).map(|o| o.expect("live Inkling 2 engine"))
-    }
-
-    /// Compiles every load-time, prefill, decode, drafter, vision, and batched-lane recipe for
-    /// `cfg` and `requests` into the recipe cache without opening a Gaudi 2 device.
-    pub fn build_cache(
-        cfg: &EngineConfig,
-        requests: &[crate::engine::BuildRequest<'_>],
-    ) -> Result<(), String> {
-        Self::load_or_plan(cfg, Some(requests)).map(|_| ())
-    }
-
-    fn load_or_plan(
-        cfg: &EngineConfig,
-        build_requests: Option<&[crate::engine::BuildRequest<'_>]>,
-    ) -> Result<Option<Self>, String> {
-        let plan_only = build_requests.is_some();
-        let t_start = Instant::now();
-        let model_name = cfg
-            .model_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("gaudium-model")
-            .to_string();
-
-        // A GGUF file (or a directory of its shards) carries the geometry in its metadata.
-        let gguf = if crate::gguf::looks_like_gguf(&cfg.model_dir) {
-            Some(Arc::new(
-                crate::gguf::Gguf::open(&cfg.model_dir).map_err(|e| format!("open GGUF: {e}"))?,
-            ))
-        } else {
-            None
-        };
-        let mut spec = match &gguf {
-            Some(g) => ModelSpec::from_config_json(&gguf_source::config_json(g)?)
-                .map_err(|e| format!("GGUF metadata: {e}"))?,
-            None => ModelSpec::from_config_file(cfg.model_dir.join("config.json"))
-                .map_err(|e| format!("load config.json: {e}"))?,
-        };
-        if spec.family != ModelFamily::Inkling2 {
-            return Err("Inkling2Engine: the model is not an Inkling 2 model".into());
+    spec.validate()
+        .map_err(|e| format!("verified ModelSpec validation failed: {e}"))?;
+    let routed_ok = inkling2_routed_ok(&spec);
+    let routed = match crate::verified::ikr_decide_moe(true, cfg.moe_form, routed_ok) {
+        crate::verified::IkMoeDecision::IkDecRouted => true,
+        crate::verified::IkMoeDecision::IkDecDense => false,
+        crate::verified::IkMoeDecision::IkDecRefused => {
+            return Err(format!(
+                "Inkling 2 routed MoE requires hidden % 256 == 0, moe_intermediate % 128 == 0,                  experts in 128..={IK_RO_MAX_NE} (multiple of 128), top_k in 1..={IK_RO_MAX_K},                  got hidden={} ef={} ne={} ek={}",
+                spec.hidden, spec.moe_intermediate, spec.n_experts, spec.experts_per_tok
+            ));
         }
-        spec.validate()
-            .map_err(|e| format!("verified ModelSpec validation failed: {e}"))?;
-        let routed_ok = inkling2_routed_ok(&spec);
-        let routed = match crate::verified::ikr_decide_moe(true, cfg.moe_form, routed_ok) {
-            crate::verified::IkMoeDecision::IkDecRouted => true,
-            crate::verified::IkMoeDecision::IkDecDense => false,
-            crate::verified::IkMoeDecision::IkDecRefused => {
-                return Err(format!(
-                    "Inkling 2 routed MoE requires hidden % 256 == 0, moe_intermediate % 128 == 0, \
-                     experts in 128..={IK_RO_MAX_NE} (multiple of 128), top_k in 1..={IK_RO_MAX_K}, \
-                     got hidden={} ef={} ne={} ek={}",
-                    spec.hidden, spec.moe_intermediate, spec.n_experts, spec.experts_per_tok
-                ));
-            }
-        };
-        spec.moe_routed = routed;
-        // (this engine builds no FP8 readout: a request for one is refused here, not ignored)
-        crate::engine::lm_head::resolve(cfg.lm_head, &mut spec, cfg.verbose)?;
-        let store;
-        let st_source;
-        let gg_source;
-        let source: &dyn packer::IkSource = match &gguf {
-            Some(g) => {
-                gg_source = gguf_source::GgufSource::new(Arc::clone(g))?;
-                &gg_source
-            }
-            None => {
-                store = crate::safetensors::SafetensorsStore::open(&cfg.model_dir)
-                    .map_err(|e| format!("open safetensors: {e}"))?;
-                st_source = packer::StSource::new(&store)
-                    .with_amax_bf16(std::env::var("GAUDIUM_IK_AMAX_BF16").is_ok_and(|v| v == "1"));
-                &st_source
-            }
-        };
-        let layer_fmt: Vec<packer::IkExpertFmt> = if routed {
-            (0..spec.n_layers as usize)
-                .map(|l| source.expert_fmt(l))
-                .collect::<Result<_, _>>()?
-        } else {
-            Vec::new()
-        };
-        crate::core::kv_cache::check_engine_setting_taken(true, false, cfg.kv_dtype, "Inkling 2")?;
-        let kv_fp8 = crate::verified::kv_is_fp8(cfg.kv_dtype);
-        if cfg.kv_calibrate {
-            return Err(
-                "Inkling 2 computes FP8 KV multipliers analytically from model metadata and needs no --kv-calibrate pass"
-                    .into(),
-            );
+    };
+    spec.moe_routed = routed;
+    crate::engine::lm_head::resolve(cfg.lm_head, &mut spec, cfg.verbose)?;
+    let store;
+    let st_source;
+    let gg_source;
+    let source: &dyn packer::IkSource = match &gguf {
+        Some(g) => {
+            gg_source = gguf_source::GgufSource::new(Arc::clone(g))?;
+            &gg_source
         }
-        let act_path = crate::engine::fp8_pack::act_path_of(cfg);
-        let has_trunk_table = act_path.is_file();
-        let use_fp8 = match crate::verified::ikf_decide_weights(
-            fp8::trunk_prec_req(cfg.precision)?,
-            cfg.fp8_calibrate,
-            has_trunk_table,
+        None => {
+            store = crate::safetensors::SafetensorsStore::open(&cfg.model_dir)
+                .map_err(|e| format!("open safetensors: {e}"))?;
+            st_source = packer::StSource::new(&store);
+            &st_source
+        }
+    };
+    let layer_fmt: Vec<packer::IkExpertFmt> = if routed {
+        (0..spec.n_layers as usize)
+            .map(|l| source.expert_fmt(l))
+            .collect::<Result<_, _>>()?
+    } else {
+        Vec::new()
+    };
+    crate::core::kv_cache::check_engine_setting_taken(true, false, cfg.kv_dtype, "Inkling 2")?;
+    let kv_fp8 = crate::verified::kv_is_fp8(cfg.kv_dtype);
+    if cfg.kv_calibrate {
+        return Err(
+            "Inkling 2 computes FP8 KV multipliers analytically from model metadata and needs no --kv-calibrate pass"
+                .into(),
+        );
+    }
+    let act_path = crate::engine::fp8_pack::act_path_of(cfg);
+    let has_trunk_table = act_path.is_file();
+    let use_fp8 = match crate::verified::ikf_decide_weights(
+        fp8::trunk_prec_req(cfg.precision)?,
+        cfg.fp8_calibrate,
+        has_trunk_table,
+    ) {
+        crate::verified::IkFp8Decision::IkRunBf16 => false,
+        crate::verified::IkFp8Decision::IkRunFp8 => true,
+        crate::verified::IkFp8Decision::IkRefuseNoTable => {
+            return Err(format!(
+                "Inkling 2 --precision fp8 requires an activation-scale table at {}; calibrate with `gaudium --fp8-calibrate --model {} ...` or pass `--fp8-act <file>`",
+                act_path.display(),
+                cfg.model_dir.display()
+            ));
+        }
+    };
+    let trunk_act = if use_fp8 {
+        crate::fp8::load_act_scales(&act_path)
+            .map_err(|e| format!("Inkling 2 FP8 table {}: {e}", act_path.display()))?
+    } else {
+        BTreeMap::new()
+    };
+    let spec_cfg = cfg.spec.clone();
+    let mtp_cfg = match spec_cfg.as_ref().map(|s| &s.method) {
+        Some(SpecMethod::Mtp { tree: None, .. }) => {
+            if let Some(g) = &gguf {
+                Some(mtp::gguf::model_drafter(&cfg.model_dir, g)?)
+            } else {
+                let txt = std::fs::read_to_string(cfg.model_dir.join("config.json"))
+                    .map_err(|e| format!("read config.json: {e}"))?;
+                Some(mtp::MtpConfig::from_config_json(&txt)?)
+            }
+        }
+        _ => None,
+    };
+    let cal_mtp = cfg.step.draft_fp8_calibrate.is_some();
+    let mtp_table_path = mtp::mtp_act_table_path(&cfg.model_dir, &cfg.step);
+    let has_mtp_table = mtp_table_path.is_file();
+    let mtp_layers_fp8 = if mtp_cfg.is_some() {
+        match crate::verified::ikf_decide_mtp_layers(
+            cfg.step.draft_fp8.is_some(),
+            cfg.step.draft_fp8.unwrap_or(false),
+            cal_mtp,
+            has_mtp_table,
         ) {
             crate::verified::IkFp8Decision::IkRunBf16 => false,
             crate::verified::IkFp8Decision::IkRunFp8 => true,
             crate::verified::IkFp8Decision::IkRefuseNoTable => {
                 return Err(format!(
-                    "Inkling 2 --precision fp8 requires an activation-scale table at {}; calibrate with `gaudium --fp8-calibrate --model {} ...` or pass `--fp8-act <file>`",
-                    act_path.display(),
-                    cfg.model_dir.display()
+                    "Inkling 2 --draft-fp8 requires an activation-scale table at {}; calibrate with `--draft-fp8-calibrate {}` or pass `--draft-fp8-act <file>`",
+                    mtp_table_path.display(),
+                    mtp_table_path.display()
                 ));
             }
-        };
-        let trunk_act = if use_fp8 {
-            crate::fp8::load_act_scales(&act_path)
-                .map_err(|e| format!("Inkling 2 FP8 table {}: {e}", act_path.display()))?
-        } else {
-            BTreeMap::new()
-        };
-        // Speculative decoding: the rows of a verify pass are the last token and its drafts.
-        let spec_cfg = cfg.spec.clone();
-        // the checkpoint's own block drafter (`--spec mtp`, `--draft-model <id>=mtp`)
-        let mtp_cfg = match spec_cfg.as_ref().map(|s| &s.method) {
-            Some(SpecMethod::Mtp { tree: None, .. }) => {
-                // [drafter of a GGUF model] its own drafter file beside the model (`mtp::gguf`)
-                if let Some(g) = &gguf {
-                    Some(mtp::gguf::model_drafter(&cfg.model_dir, g)?)
-                } else {
-                    let txt = std::fs::read_to_string(cfg.model_dir.join("config.json"))
-                        .map_err(|e| format!("read config.json: {e}"))?;
-                    Some(mtp::MtpConfig::from_config_json(&txt)?)
-                }
+        }
+    } else {
+        false
+    };
+    let mtp_head_fp8 = if mtp_cfg.is_some() {
+        match crate::verified::ikf_decide_mtp_head(
+            mtp_layers_fp8,
+            cal_mtp,
+            mtp::mtp_head_prec_req(cfg.step.draft_head_fp8),
+        ) {
+            crate::verified::IkHeadDecision::IkHeadBf16 => false,
+            crate::verified::IkHeadDecision::IkHeadFp8 => true,
+            crate::verified::IkHeadDecision::IkHeadRefuseNoLayers => {
+                return Err(
+                    "Inkling 2 --draft-head fp8 requires FP8 drafter layers (--draft-fp8 or a calibrated drafter table)"
+                        .into(),
+                );
             }
-            _ => None,
-        };
-        let cal_mtp = cfg.step.draft_fp8_calibrate.is_some();
-        let mtp_table_path = mtp::mtp_act_table_path(&cfg.model_dir, &cfg.step);
-        let has_mtp_table = mtp_table_path.is_file();
-        let mtp_layers_fp8 = if mtp_cfg.is_some() {
-            match crate::verified::ikf_decide_mtp_layers(
-                cfg.step.draft_fp8.is_some(),
-                cfg.step.draft_fp8.unwrap_or(false),
-                cal_mtp,
-                has_mtp_table,
-            ) {
-                crate::verified::IkFp8Decision::IkRunBf16 => false,
-                crate::verified::IkFp8Decision::IkRunFp8 => true,
-                crate::verified::IkFp8Decision::IkRefuseNoTable => {
+        }
+    } else {
+        false
+    };
+    let mtp_act = if mtp_layers_fp8 {
+        crate::fp8::load_act_scales(&mtp_table_path)
+            .map_err(|e| format!("Inkling 2 drafter FP8 table {}: {e}", mtp_table_path.display()))?
+    } else {
+        BTreeMap::new()
+    };
+    let spec_rows = match &spec_cfg {
+        Some(sc) => {
+            let k = match (&sc.method, &mtp_cfg) {
+                (SpecMethod::Oracle { .. }, _) => sc.draft_k.iter().copied().max().unwrap_or(7),
+                (_, Some(c)) => inkling2_spec_draft_k(routed, c.block, &sc.draft_k),
+                _ => {
                     return Err(format!(
-                        "Inkling 2 --draft-fp8 requires an activation-scale table at {}; calibrate with `--draft-fp8-calibrate {}` or pass `--draft-fp8-act <file>`",
-                        mtp_table_path.display(),
-                        mtp_table_path.display()
-                    ));
+                        "Inkling 2: the '{}' drafter is not wired up for this family (mtp and the host oracle drafter are)",
+                        sc.method_name()
+                    ))
                 }
+            };
+            if k == 0 || k > 63 {
+                return Err(format!("Inkling 2: --draft-k {k} is outside 1..63"));
             }
-        } else {
-            false
-        };
-        let mtp_head_fp8 = if mtp_cfg.is_some() {
-            match crate::verified::ikf_decide_mtp_head(
-                mtp_layers_fp8,
-                cal_mtp,
-                mtp::mtp_head_prec_req(cfg.step.draft_head_fp8),
-            ) {
-                crate::verified::IkHeadDecision::IkHeadBf16 => false,
-                crate::verified::IkHeadDecision::IkHeadFp8 => true,
-                crate::verified::IkHeadDecision::IkHeadRefuseNoLayers => {
-                    return Err(
-                        "Inkling 2 --draft-head fp8 requires FP8 drafter layers (--draft-fp8 or a calibrated drafter table)"
-                            .into(),
-                    );
-                }
-            }
-        } else {
-            false
-        };
-        let mtp_act = if mtp_layers_fp8 {
-            crate::fp8::load_act_scales(&mtp_table_path)
-                .map_err(|e| format!("Inkling 2 drafter FP8 table {}: {e}", mtp_table_path.display()))?
-        } else {
-            BTreeMap::new()
-        };
-        let spec_rows = match &spec_cfg {
-            Some(sc) => {
-                let k = match (&sc.method, &mtp_cfg) {
-                    (SpecMethod::Oracle { .. }, _) => sc.draft_k.iter().copied().max().unwrap_or(7),
-                    (_, Some(c)) => inkling2_spec_draft_k(routed, c.block, &sc.draft_k),
-                    _ => {
-                        return Err(format!(
-                            "Inkling 2: the '{}' drafter is not wired up for this family (mtp and the host oracle drafter are)",
-                            sc.method_name()
-                        ))
-                    }
-                };
-                if k == 0 || k > 63 {
-                    return Err(format!("Inkling 2: --draft-k {k} is outside 1..63"));
-                }
-                k + 1
-            }
-            None => 1,
-        };
+            k + 1
+        }
+        None => 1,
+    };
 
-        let (max_pos, gen_eos) = match &gguf {
-            Some(g) => (
-                g.arch_kv("context_length").and_then(|v| v.as_u64()).unwrap_or(0),
-                g.get_u64("tokenizer.ggml.eos_token_id")
-                    .map(|e| vec![e as i32])
-                    .unwrap_or_default(),
-            ),
-            None => read_model_limits(cfg),
-        };
-        let max_ctx = align_up(cfg.max_ctx.max(IK_CHUNK), IK_CHUNK);
-        if max_pos > 0 && max_ctx > max_pos {
-            return Err(format!(
-                "--max-ctx {max_ctx} exceeds the model's context limit {max_pos}"
-            ));
-        }
-        let max_chunks = max_ctx / IK_CHUNK;
-        let mut eos_ids = spec.eos_token_ids.clone();
-        for id in gen_eos {
-            if !eos_ids.contains(&id) {
-                eos_ids.push(id);
-            }
-        }
-        if let Some(ik) = &spec.inkling2 {
-            // padding ids are never emitted as text
-            let _ = ik;
-        }
+    let max_pos = match &gguf {
+        Some(g) => g.arch_kv("context_length").and_then(|v| v.as_u64()).unwrap_or(0),
+        None => read_model_limits(cfg).0,
+    };
+    let max_ctx = align_up(cfg.max_ctx.max(IK_CHUNK), IK_CHUNK);
+    if max_pos > 0 && max_ctx > max_pos {
+        return Err(format!(
+            "--max-ctx {max_ctx} exceeds the model's context limit {max_pos}"
+        ));
+    }
+    let max_chunks = max_ctx / IK_CHUNK;
 
-        // Debug knobs (documented in `--help`).
-        let apps_cut = std::env::var("GAUDIUM_IK_APPS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok());
-        let step_prefill = step_prefill_from_env();
-        let dump_dir = dump_dir_from_env();
-        let mtp_dump_dir = mtp_dump_dir_from_env();
-        // Debug: after a greedy request, its tokens are run again in passes of this many rows and
-        // every row's logits are compared with the one-row step's, bit for bit.
-        let verify_check = verify_check_from_env();
-        let step_rows = verify_check.max(1).max(spec_rows);
-        if mtp_cfg.is_some() && step_prefill {
-            return Err("Inkling 2: the drafter needs the tiled prefill (GAUDIUM_IK_STEP_PREFILL leaves its context unwritten)".into());
-        }
+    let apps_cut = std::env::var("GAUDIUM_IK_APPS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+    let step_prefill = step_prefill_from_env();
+    let dump_dir = dump_dir_from_env();
+    let mtp_dump_dir = mtp_dump_dir_from_env();
+    let verify_check = verify_check_from_env();
+    let step_rows = verify_check.max(1).max(spec_rows);
+    if mtp_cfg.is_some() && step_prefill {
+        return Err("Inkling 2: the drafter needs the tiled prefill (GAUDIUM_IK_STEP_PREFILL leaves its context unwritten)".into());
+    }
 
-        // Configure kernel ELFs and the graph-compiler glue BEFORE SynapseAI is loaded.
-        let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
-        if !kenv.gc_kernel_path.contains(INKLING2_GLUE) {
-            return Err(format!(
-                "the Inkling 2 glue library {INKLING2_GLUE} is missing from {}",
-                cfg.kernels_dir.display()
-            ));
-        }
-        let mut elf_hashes = kenv.fingerprint_hashes(INKLING2_ELFS)?;
-        if routed {
-            elf_hashes.extend(kenv.fingerprint_hashes(INKLING2_ROUTED_ELFS)?);
-        }
-        if kv_fp8 {
-            elf_hashes.extend(kenv.fingerprint_hashes(INKLING2_KV8_ELFS)?);
-        }
-        elf_hashes.push(kenv.glue_hash(INKLING2_GLUE)?);
-        let vocab_out = spec.inkling2.as_ref().map_or(0, |ik| ik.unpadded_vocab);
-        let vocab_pad = align_up(vocab_out, 128);
-        let samp_kernels_ok = kenv.present_elfs.contains_key("GAUDIUM_IKSOFTCAP_ELF")
-            && (mtp_cfg.is_none() || kenv.present_elfs.contains_key("GAUDIUM_IKMCAP_ELF"))
-            && crate::engine::sampler::SAMPLER_ELFS
+    let kenv = KernelEnv::configure_from_dir(&cfg.kernels_dir)?;
+    if !kenv.gc_kernel_path.contains(INKLING2_GLUE) {
+        return Err(format!(
+            "the Inkling 2 glue library {INKLING2_GLUE} is missing from {}",
+            cfg.kernels_dir.display()
+        ));
+    }
+    let mut elf_hashes = kenv.fingerprint_hashes(INKLING2_ELFS)?;
+    if routed {
+        elf_hashes.extend(kenv.fingerprint_hashes(INKLING2_ROUTED_ELFS)?);
+    }
+    if kv_fp8 {
+        elf_hashes.extend(kenv.fingerprint_hashes(INKLING2_KV8_ELFS)?);
+    }
+    elf_hashes.push(kenv.glue_hash(INKLING2_GLUE)?);
+    let vocab_out = spec.inkling2.as_ref().map_or(0, |ik| ik.unpadded_vocab);
+    let vocab_pad = align_up(vocab_out, 128);
+    let samp_kernels_ok = kenv.present_elfs.contains_key("GAUDIUM_IKSOFTCAP_ELF")
+        && (mtp_cfg.is_none() || kenv.present_elfs.contains_key("GAUDIUM_IKMCAP_ELF"))
+        && crate::engine::sampler::SAMPLER_ELFS
+            .iter()
+            .all(|e| kenv.present_elfs.contains_key(*e))
+        && kenv.gc_kernel_path.contains("libgaudium_tpc.so");
+    let samp_ready = crate::verified::ikr_sampler_vocab_ok(vocab_out, vocab_pad) && samp_kernels_ok;
+    let samp_elf_hashes = if samp_ready {
+        let mut h = elf_hashes.clone();
+        h.extend(kenv.fingerprint_hashes(&["GAUDIUM_IKSOFTCAP_ELF"])?);
+        h.extend(kenv.fingerprint_hashes(crate::engine::sampler::SAMPLER_ELFS)?);
+        h.push(kenv.glue_hash("libgaudium_tpc.so")?);
+        h
+    } else {
+        Vec::new()
+    };
+    let mtp_elf_hashes = if mtp_cfg.is_some() {
+        let mut h = kenv.fingerprint_hashes(mtp::MTP_ELFS)?;
+        h.push(kenv.glue_hash(INKLING2_GLUE)?);
+        h
+    } else {
+        Vec::new()
+    };
+    let mtp_samp_elf_hashes = if mtp_cfg.is_some() && samp_ready {
+        let mut h = mtp_elf_hashes.clone();
+        h.extend(kenv.fingerprint_hashes(mtp::MTP_SAMP_ELFS)?);
+        h.extend(kenv.fingerprint_hashes(crate::engine::sampler::SAMPLER_ELFS)?);
+        h.push(kenv.glue_hash("libgaudium_tpc.so")?);
+        h
+    } else {
+        Vec::new()
+    };
+
+    let lanes_n = cfg.lanes.max(1).min(crate::engine::MAX_LANES) as usize;
+    let has_kind = spec_cfg.is_some();
+    let draft_kind = spec_cfg
+        .as_ref()
+        .map_or(crate::verified::DraftKind::DkOther, |sc| sc.method.lane_kind());
+    let lane_d = crate::verified::ln_lane_kind(has_kind, draft_kind, mtp_cfg.is_some());
+    if lanes_n > 1
+        && !crate::verified::ikl_lanes_admit(
+            cfg.moe_lanes,
+            cfg.fp8_calibrate,
+            cfg.step.draft_fp8_calibrate.is_some(),
+            step_prefill,
+            verify_check,
+            dump_dir.is_some(),
+            mtp_dump_dir.is_some(),
+            has_kind,
+            draft_kind,
+            lane_d,
+        )
+    {
+        return Err(if !cfg.moe_lanes {
+            "Inkling 2: --parallel > 1 was disabled for this model by --moe-lanes <id>=off".into()
+        } else if crate::verified::ikl_single_stream_only(
+            cfg.fp8_calibrate,
+            cfg.step.draft_fp8_calibrate.is_some(),
+            step_prefill,
+            verify_check,
+            dump_dir.is_some(),
+            mtp_dump_dir.is_some(),
+        ) {
+            "Inkling 2: --parallel > 1 cannot run alongside --fp8-calibrate, --draft-fp8-calibrate, GAUDIUM_IK_STEP_PREFILL, GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_DUMP, or GAUDIUM_IK_MTP_DUMP".into()
+        } else {
+            "Inkling 2: --parallel > 1 only supports K=0 or the MTP block drafter (--spec mtp)".into()
+        });
+    }
+
+    let (api, driver_version) = graph_shared::load_synapse()?;
+    let _compile_session = graph_shared::compile_session(&api, true)?;
+    let cache = graph_shared::recipe_cache(cfg, true);
+
+    let mut vision = vision::IkVision::plan(
+        cfg,
+        &IkDims::from_spec(&spec, IK_MAX_PREFILL_TILE)?,
+        gguf.as_deref(),
+    )?;
+    let snap_on = cfg.prefix_slots > 0 && !step_prefill && verify_check == 0;
+    let prefill_tile = crate::verified::ikr_prefill_tile(
+        cfg.prefill_tile,
+        routed,
+        IK_ROUTED_MAX_PREFILL_TILE,
+        IK_MAX_PREFILL_TILE,
+    );
+
+    let mut dims = IkDims::from_spec(&spec, prefill_tile.max(step_rows))?
+        .with_routed(routed, layer_fmt)
+        .with_fp8(use_fp8)
+        .with_kv_fp8(kv_fp8, max_ctx)?;
+    if let Some(n) = apps_cut {
+        dims.n_apps = n.clamp(1, dims.apps.len());
+    }
+    let tap_want = insight_rt::want(
+        &dims,
+        max_ctx,
+        lanes_n,
+        cfg.probes_file.as_deref(),
+        cfg.steer_file.as_ref(),
+    )?;
+    dims.insight = tap_want;
+
+    let mtp_geo = match &mtp_cfg {
+        Some(c) => {
+            let taps = c.check_target(&dims)?;
+            dims.keep_srcs = taps
                 .iter()
-                .all(|e| kenv.present_elfs.contains_key(*e))
-            && kenv.gc_kernel_path.contains("libgaudium_tpc.so");
-        let samp_ready = crate::verified::ikr_sampler_vocab_ok(vocab_out, vocab_pad) && samp_kernels_ok;
-        let samp_elf_hashes = if samp_ready {
-            let mut h = elf_hashes.clone();
-            h.extend(kenv.fingerprint_hashes(&["GAUDIUM_IKSOFTCAP_ELF"])?);
-            h.extend(kenv.fingerprint_hashes(crate::engine::sampler::SAMPLER_ELFS)?);
-            h.push(kenv.glue_hash("libgaudium_tpc.so")?);
-            h
-        } else {
-            Vec::new()
-        };
-        let mtp_elf_hashes = if mtp_cfg.is_some() {
-            let mut h = kenv.fingerprint_hashes(mtp::MTP_ELFS)?;
-            h.push(kenv.glue_hash(INKLING2_GLUE)?);
-            h
-        } else {
-            Vec::new()
-        };
-        let mtp_samp_elf_hashes = if mtp_cfg.is_some() && samp_ready {
-            let mut h = mtp_elf_hashes.clone();
-            h.extend(kenv.fingerprint_hashes(mtp::MTP_SAMP_ELFS)?);
-            h.extend(kenv.fingerprint_hashes(crate::engine::sampler::SAMPLER_ELFS)?);
-            h.push(kenv.glue_hash("libgaudium_tpc.so")?);
-            h
-        } else {
-            Vec::new()
-        };
-
-        let lanes_n = cfg.lanes.max(1).min(crate::engine::MAX_LANES) as usize;
-        let has_kind = spec_cfg.is_some();
-        let draft_kind = spec_cfg
-            .as_ref()
-            .map_or(crate::verified::DraftKind::DkOther, |sc| sc.method.lane_kind());
-        let lane_d = crate::verified::ln_lane_kind(has_kind, draft_kind, mtp_cfg.is_some());
-        if lanes_n > 1
-            && !crate::verified::ikl_lanes_admit(
-                cfg.moe_lanes,
-                cfg.fp8_calibrate,
-                cfg.step.draft_fp8_calibrate.is_some(),
-                step_prefill,
-                verify_check,
-                dump_dir.is_some(),
-                mtp_dump_dir.is_some(),
-                has_kind,
-                draft_kind,
-                lane_d,
+                .filter_map(|t| match t {
+                    mtp::MtpTap::Source(s) => Some(*s),
+                    mtp::MtpTap::Final => None,
+                })
+                .collect();
+            Some(
+                mtp::MtpGeom::new(c.clone(), &dims, max_ctx, prefill_tile.max(step_rows))?
+                    .with_fp8(mtp_layers_fp8, mtp_head_fp8),
             )
-        {
-            return Err(if !cfg.moe_lanes {
-                "Inkling 2: --parallel > 1 was disabled for this model by --moe-lanes <id>=off"
-                    .into()
-            } else if crate::verified::ikl_single_stream_only(
-                cfg.fp8_calibrate,
-                cfg.step.draft_fp8_calibrate.is_some(),
-                step_prefill,
-                verify_check,
-                dump_dir.is_some(),
-                mtp_dump_dir.is_some(),
-            ) {
-                "Inkling 2: --parallel > 1 cannot run alongside --fp8-calibrate, --draft-fp8-calibrate, GAUDIUM_IK_STEP_PREFILL, GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_DUMP, or GAUDIUM_IK_MTP_DUMP".into()
-            } else {
-                "Inkling 2: --parallel > 1 only supports K=0 or the MTP block drafter (--spec mtp)".into()
-            });
         }
-
-        let (api, driver_version) = graph_shared::load_synapse()?;
-        // `--build-cache`: SynapseAI without a device. Declared before every compiled recipe so
-        // recipes drop before the session closes.
-        let _compile_session = graph_shared::compile_session(&api, plan_only)?;
-        let mut dev_opt = graph_shared::open_device(&api, cfg, plan_only)?;
-        let live = LiveReporter::for_device(dev_opt.as_ref(), &cfg.model_dir);
-        // `--profile-steps`: the trace buffer comes before the plan reads the free HBM
-        let prof = crate::engine::prof_rt::open_prefill_only(
-            dev_opt.as_mut(),
-            &cfg.step.profile,
-            lanes_n,
-            "inkling2",
-        )?;
-        let (free_hbm, total_hbm) = graph_shared::hbm_info(dev_opt.as_ref())?;
-
-        let cache = graph_shared::recipe_cache(cfg, plan_only);
-
-        // vision: the image tower's share of the plan (none without image input; a GGUF
-        // model's tower is the projector file beside it, none there: text only)
-        let mut vision = vision::IkVision::plan(
-            cfg,
-            &IkDims::from_spec(&spec, IK_MAX_PREFILL_TILE)?,
-            gguf.as_deref(),
-        )?;
-
-        // reuse: on with `--prefix-cache` > 0 (the debug modes that write rows out of order
-        // keep it off); on multi-lane, HBM fallback may turn the second ring copy (`snap_on`)
-        // off while keeping live-ring prefix reuse enabled.
-        let reuse_on = cfg.prefix_slots > 0 && !step_prefill && verify_check == 0;
-
-        // ---- Plan & compile core recipes, retrying smaller tiles if compiled workspace demands it ----
-        let init_tile = crate::verified::ikr_prefill_tile(
-            cfg.prefill_tile,
-            routed,
-            IK_ROUTED_MAX_PREFILL_TILE,
-            IK_MAX_PREFILL_TILE,
-        );
-        let t_comp = Instant::now();
-        let note = |r: &CompiledRecipe| {
-            if cfg.verbose {
-                eprintln!(
-                    "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
-                    r.name,
-                    r.from_cache,
-                    mib(r.ws_size)
-                );
-            }
-        };
-        let mut head_dims = IkDims::from_spec(&spec, init_tile.max(step_rows))?
-            .with_routed(routed, layer_fmt.clone())
-            .with_fp8(use_fp8)
-            .with_kv_fp8(kv_fp8, max_ctx)?;
-        if let Some(n) = apps_cut {
-            head_dims.n_apps = n.clamp(1, head_dims.apps.len());
+        None => None,
+    };
+    if use_fp8 {
+        fp8::check_trunk_act_table(&dims, &trunk_act, &act_path)?;
+    }
+    if let Some(ref g) = mtp_geo {
+        if mtp_layers_fp8 {
+            mtp::check_mtp_act_table(g, &mtp_act, &mtp_table_path)?;
         }
-        // step taps: what the NIC-core features and the capture ask of this load (a plan without
-        // a device plans the buffers as if the cores answered)
-        let tap_want = insight_rt::want(
-            &head_dims,
+    }
+    let plan = IkPlan::try_build(&dims, max_ctx, max_chunks, prefill_tile, step_rows)?;
+    let mtp_plan = mtp_geo.as_ref().map(mtp::MtpPlan::build);
+    let lane_plan_ws0 = if lanes_n > 1 {
+        Some(lanes::IkLanePlan::try_build(
+            &dims,
+            &plan,
             max_ctx,
+            max_chunks,
+            MIN_SHARED_WORKSPACE_BYTES,
+            vision.as_ref(),
+            mtp_plan.as_ref().zip(mtp_geo.as_ref()),
+            samp_ready,
+            step_rows,
             lanes_n,
-            dev_opt.as_ref(),
-            cfg.probes_file.as_deref(),
-            cfg.steer_file.as_ref(),
-        )?;
-        let mut head = build_head_graph(&head_dims, &elf_hashes)
-            .compile(Arc::clone(&api), &cache, &driver_version)
-            .map_err(|e| format!("compile head: {e}"))?;
-        note(&head);
-        // vision: the tower's largest planned recipes, so the shared workspace covers them
-        let vis_ws = match vision.as_mut() {
-            Some(v) => v.compile_planned(&api, &cache, &driver_version, cfg.verbose)?,
-            None => 0,
-        };
+            snap_on,
+        )?)
+    } else {
+        None
+    };
 
-        let check_single_fit = |total: u64| -> Result<(), String> {
-            match &dev_opt {
-                Some(dev) => dev
-                    .check_plan_fits(total, HBM_HEADROOM_BYTES)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                None => Ok(()),
-            }
-        };
-        let usable_opt = dev_opt
-            .as_ref()
-            .map(|_| free_hbm.saturating_sub(HBM_HEADROOM_BYTES));
-
-        let mut assumed_ws = MIN_SHARED_WORKSPACE_BYTES;
-        let mut snap_on = reuse_on;
-        let mut ws_retries = 0usize;
-        let (
-            prefill_tile,
-            dims,
-            plan,
-            mtp_geo,
-            mtp_plan,
-            lane_plan,
-            weights_bytes,
-            kv_bytes,
-            ring_bytes,
-            act_bytes,
-            ws_bytes,
-            mut step1,
-            mut mtp_fold_recipe,
-            batched_recipes,
-            ledger,
-            hits,
-            built,
-            max_ws,
-        ) = loop {
-            let (tile, dims, plan, mtp_geo, mtp_plan, lane_plan_ws0, next_snap_after_tile) =
-                select_tile_for_ws(
-                    &spec,
-                    routed,
-                    &layer_fmt,
-                    use_fp8,
-                    kv_fp8,
-                    apps_cut,
-                    &mtp_cfg,
-                    mtp_layers_fp8,
-                    mtp_head_fp8,
-                    vision.as_ref(),
-                    max_ctx,
-                    max_chunks,
-                    step_rows,
-                    samp_ready,
-                    lanes_n,
-                    init_tile,
-                    snap_on,
-                    assumed_ws,
-                    free_hbm,
-                    dev_opt.is_some(),
-                    &check_single_fit,
-                    cfg.verbose,
-                    tap_want.as_ref(),
-                )?;
-            snap_on = next_snap_after_tile;
-            let prefill_tile = tile;
-            if ws_retries == 0 {
-                if use_fp8 {
-                    fp8::check_trunk_act_table(&dims, &trunk_act, &act_path)?;
-                }
-                if let Some((ref g, _)) = mtp_geo {
-                    if mtp_layers_fp8 {
-                        mtp::check_mtp_act_table(g, &mtp_act, &mtp_table_path)?;
-                    }
-                }
-                if cfg.verbose {
-                    let moe_desc = if dims.routed {
-                        let w4 = dims
-                            .layer_fmt
-                            .iter()
-                            .filter(|f| matches!(f, packer::IkExpertFmt::W4))
-                            .count();
-                        let w8 = dims.layer_fmt.len() - w4;
-                        format!("routed(W4x{w4},W8x{w8})")
-                    } else {
-                        "dense".to_string()
-                    };
-                    eprintln!(
-                        "[gaudium] device=Gaudi2 driver={} HBM={:.2}/{:.2} GiB family=Inkling2 moe={} on_card_sampler={} weights={} kv={} layers={} applications={} (global={}, sliding={}) hidden={} heads={}q/{}kv experts={} (top {}) x {} window={} ring={} hist={} max_ctx={} ({} chunks) tile={}",
-                        driver_version,
-                        gib(free_hbm),
-                        gib(total_hbm),
-                        moe_desc,
-                        samp_ready,
-                        if dims.fp8 { "FP8" } else { "BF16" },
-                        if dims.kv_fp8 { "FP8" } else { "BF16" },
-                        dims.n_layers,
-                        dims.n_apps,
-                        dims.run_apps().iter().filter(|a| !a.sliding).count(),
-                        dims.run_apps().iter().filter(|a| a.sliding).count(),
-                        dims.hid,
-                        dims.nh,
-                        dims.nkv,
-                        dims.ne,
-                        dims.ek,
-                        dims.ef,
-                        dims.window,
-                        dims.ring,
-                        dims.hist,
-                        max_ctx,
-                        max_chunks,
-                        prefill_tile,
-                    );
-                }
-            }
-
-            let step1 = try_build_step_graph(&dims, max_ctx, 1, 1, &elf_hashes)?
-                .compile(Arc::clone(&api), &cache, &driver_version)
-                .map_err(|e| format!("compile decode step (1 chunk): {e}"))?;
-            note(&step1);
-            let mut mtp_fold_recipe = match mtp_geo.as_ref() {
-                Some((g, _)) if mtp::weights_fold_on_card(&g.c.weights)? => {
-                    let r = mtp::build_fold_graph(g, &mtp_elf_hashes)
-                        .compile(Arc::clone(&api), &cache, &driver_version)
-                        .map_err(|e| format!("compile drafter fold: {e}"))?;
-                    note(&r);
-                    Some(r)
-                }
-                _ => None,
-            };
-            let buckets = crate::engine::graph_shared::step_buckets(max_chunks);
-            let mut batched_recipes = match &lane_plan_ws0 {
-                Some(lp) => Some(lanes::prepare_batched_recipes(
-                    &api,
-                    &cache,
-                    &driver_version,
-                    &dims,
-                    max_ctx,
-                    &buckets,
-                    &elf_hashes,
-                    &samp_elf_hashes,
-                    mtp_geo.as_ref().map(|(g, _)| g),
-                    &mtp_elf_hashes,
-                    &mtp_samp_elf_hashes,
-                    dims.routed.then_some(lp.routed_plan_cap),
-                    spec_rows,
-                    lanes_n,
-                    samp_ready,
-                    cfg.verbose,
-                )?),
-                None => None,
-            };
-            let mut max_ws = head
-                .ws_size
-                .max(step1.ws_size)
-                .max(vis_ws)
-                .max(mtp_fold_recipe.as_ref().map_or(0, |r| r.ws_size))
-                .max(batched_recipes.as_ref().map_or(0, |b| b.max_ws));
-            let mut hits = u64::from(head.from_cache) + u64::from(step1.from_cache);
-            let mut built = 2u64 - hits;
-            if let Some(r) = &mtp_fold_recipe {
-                if r.from_cache {
-                    hits += 1;
-                } else {
-                    built += 1;
-                }
-            }
-            if let Some(b) = &batched_recipes {
-                hits += b.hits;
-                built += b.built;
-            }
-            if dev_opt.is_none() {
-                batched_recipes = None;
-                mtp_fold_recipe = None;
-                let mut off_ws = max_ws;
-                let mut vis_ws_off = 0u64;
-                let mut compile_only = |gb: GraphBuilder, what: &str| -> Result<(), String> {
-                    let r = gb
-                        .compile(Arc::clone(&api), &cache, &driver_version)
-                        .map_err(|e| format!("compile {what}: {e}"))?;
-                    if r.from_cache {
-                        hits += 1;
-                    } else {
-                        built += 1;
-                    }
-                    off_ws = off_ws.max(r.ws_size);
-                    if cfg.verbose {
-                        eprintln!(
-                            "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
-                            r.name,
-                            r.from_cache,
-                            mib(r.ws_size)
-                        );
-                    }
-                    Ok(())
-                };
-
-                if samp_ready {
-                    compile_only(
-                        build_head_graph_samp(&dims, &samp_elf_hashes),
-                        "sampled head",
-                    )?;
-                }
-                let reqs = build_requests.unwrap_or(&[]);
-                // Every (tile width, bucket) a prompt of up to `max_ctx` rows asks for from any
-                // start, by the prefill's own tile picker (`ik_tile_at`): ladder widths, and the
-                // smaller ladder tiles a tail at the context's end splits into.
-                let mut keys = ik_prefill_keys(max_ctx, prefill_tile, max_chunks);
-                let mut vis_tok_counts = Vec::new();
-                for req in reqs {
-                    let len = req.prompt.len() as u64;
-                    keys.extend(crate::engine::prefill_shapes::walk(0, len, &|pos, left| {
-                        let (tv, t, nch) = ik_tile_at(pos, left, prefill_tile, max_ctx, max_chunks);
-                        (tv, (t, nch))
-                    }));
-                    for im in req.images {
-                        if let Some(v) = vision.as_ref() {
-                            let m = v.merge();
-                            vis_tok_counts.push(((im.grid_h / m) * (im.grid_w / m)) as u64);
-                        }
-                    }
-                }
-                let tiles: std::collections::BTreeSet<u64> = keys.iter().map(|k| k.0).collect();
-                let tiles_vec: Vec<u64> = tiles.iter().copied().collect();
-                let kinds = dims.kinds();
-                for &t in &tiles {
-                    compile_only(
-                        build_embed_graph(&dims, t, &elf_hashes),
-                        &format!("embed T={t}"),
-                    )?;
-                    compile_only(
-                        build_final_graph(&dims, t, &elf_hashes),
-                        &format!("final T={t}"),
-                    )?;
-                    for &kind in kinds.iter().filter(|k| k.sliding) {
-                        compile_only(
-                            try_build_app_graph(&dims, kind, t, max_ctx, 0, &elf_hashes)?,
-                            &format!("prefill {} T={t}", kind.tag()),
-                        )?;
-                    }
-                }
-                for &(t, b) in &keys {
-                    for &kind in kinds.iter().filter(|k| !k.sliding) {
-                        compile_only(
-                            try_build_app_graph(&dims, kind, t, max_ctx, b, &elf_hashes)?,
-                            &format!("prefill {} T={t} C={b}", kind.tag()),
-                        )?;
-                    }
-                }
-                crate::engine::prefill_shapes::report("inkling2", max_ctx, keys.len(), &[]);
-                if let Some(v) = vision.as_ref() {
-                    vis_ws_off = v.compile_offcard(
-                        &api,
-                        &cache,
-                        &driver_version,
-                        &cfg.vision_cache_sizes,
-                        &vis_tok_counts,
-                        &dims,
-                        &tiles_vec,
-                        &elf_hashes,
-                        cfg.verbose,
-                    )?;
-                }
-                let mut widths = vec![1, step_rows.max(1)];
-                widths.dedup();
-                for &b in &buckets {
-                    for &rows in &widths {
-                        compile_only(
-                            try_build_step_graph(&dims, max_ctx, b, rows, &elf_hashes)?,
-                            &format!("step ({rows} rows, {b} chunks)"),
-                        )?;
-                        if samp_ready {
-                            compile_only(
-                                try_build_step_graph_samp(
-                                    &dims,
-                                    max_ctx,
-                                    b,
-                                    rows,
-                                    &samp_elf_hashes,
-                                )?,
-                                &format!("sampled step ({rows} rows, {b} chunks)"),
-                            )?;
-                        }
-                    }
-                }
-                if let Some((ref g, _)) = mtp_geo {
-                    let mut ctx_rows: Vec<u64> = tiles.into_iter().collect();
-                    ctx_rows.push(spec_rows);
-                    ctx_rows.sort_unstable();
-                    ctx_rows.dedup();
-                    for t in ctx_rows {
-                        compile_only(
-                            mtp::build_ctx_graph(g, t, &mtp_elf_hashes),
-                            &format!("drafter ctx T={t}"),
-                        )?;
-                    }
-                    for &b in &buckets {
-                        compile_only(
-                            mtp::build_block_graph(g, b, &mtp_elf_hashes),
-                            &format!("drafter block C={b}"),
-                        )?;
-                        if samp_ready && !mtp_samp_elf_hashes.is_empty() {
-                            compile_only(
-                                mtp::build_block_graph_samp(g, b, &mtp_samp_elf_hashes),
-                                &format!("drafter sampled block C={b}"),
-                            )?;
-                        }
-                    }
-                }
-                drop(compile_only);
-                max_ws = off_ws.max(vis_ws_off);
-            } else if cfg.verbose {
-                eprintln!(
-                    "[gaudium] core recipes ready in {:.2}s (max_ws={:.2} MiB)",
-                    t_comp.elapsed().as_secs_f64(),
-                    mib(max_ws)
-                );
-            }
-
-            // ---- Exact arena sizes, final fit check (shrinking prefill tile if compiled ws requires it) ----
-            let ws_bytes = checked_align256(max_ws.max(assumed_ws))?;
-            let weights_bytes = plan.weights_bytes();
-            let kv_bytes = plan.kv_bytes();
-            let ring_bytes = plan.ring_bytes();
-            let act_bytes = plan.act_bytes();
-
-            if let Some(usable) = usable_opt {
-                let raw_fits = if lane_plan_ws0.is_some() {
-                    let lp_check = lanes::IkLanePlan::try_build(
-                        &dims,
-                        &plan,
-                        max_ctx,
-                        max_chunks,
-                        ws_bytes,
-                        vision.as_ref(),
-                        mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                        samp_ready,
-                        step_rows,
-                        lanes_n,
-                        snap_on,
-                    )?;
-                    lp_check.check_fit(usable, max_ctx).is_ok()
-                } else {
-                    let led = try_load_ledger(
-                        &plan,
-                        ws_bytes,
-                        vision.as_ref().map(vision::IkVision::memory_plan),
-                        mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                        snap_on,
-                    )?;
-                    dev_opt
-                        .as_ref()
-                        .expect("usable_opt guarantees dev")
-                        .check_plan_fits(led.total_bytes(), HBM_HEADROOM_BYTES)
-                        .is_ok()
-                };
-                if !raw_fits
-                    && ws_bytes > assumed_ws
-                    && ws_retries < 8
-                    && (prefill_tile > IK_MIN_PREFILL_TILE || (lanes_n > 1 && snap_on))
-                {
-                    if cfg.verbose {
-                        eprintln!(
-                            "[gaudium] inkling2: compiled ws {:.2} MiB exceeds initial tile estimate at tile={prefill_tile}; retrying tile selection",
-                            mib(ws_bytes)
-                        );
-                    }
-                    assumed_ws = ws_bytes;
-                    ws_retries += 1;
-                    drop(batched_recipes);
-                    drop(mtp_fold_recipe);
-                    drop(step1);
-                    continue;
-                }
-            }
-
-            let lane_plan = if lane_plan_ws0.is_some() {
-                let (lp, next_snap) = finalize_multilane_plan(
-                    &dims,
-                    &plan,
-                    max_ctx,
-                    max_chunks,
-                    ws_bytes,
-                    vision.as_ref(),
-                    mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                    samp_ready,
-                    step_rows,
-                    lanes_n,
-                    snap_on,
-                    usable_opt,
-                )?;
-                snap_on = next_snap;
-                Some(lp)
-            } else {
-                None
-            };
-            let ledger = match &lane_plan {
-                Some(lp) => lp.record_ledger(
-                    &plan,
-                    ws_bytes,
-                    vision.as_ref().map(vision::IkVision::memory_plan),
-                    mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                ),
-                None => try_load_ledger(
-                    &plan,
-                    ws_bytes,
-                    vision.as_ref().map(vision::IkVision::memory_plan),
-                    mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
-                    snap_on,
-                )?,
-            };
-            break (
-                prefill_tile,
-                dims,
-                plan,
-                mtp_geo,
-                mtp_plan,
-                lane_plan,
-                weights_bytes,
-                kv_bytes,
-                ring_bytes,
-                act_bytes,
-                ws_bytes,
-                step1,
-                mtp_fold_recipe,
-                batched_recipes,
-                ledger,
-                hits,
-                built,
-                max_ws,
+    let note = |r: &CompiledRecipe| {
+        if cfg.verbose {
+            eprintln!(
+                "[gaudium] recipe {} cache_hit={} ws={:.2} MiB",
+                r.name,
+                r.from_cache,
+                mib(r.ws_size)
             );
-        };
-        let planned_total = ledger.total_bytes();
-        let (_, _, ring_arena_bytes, _, _) = ledger.breakdown();
+        }
+    };
+    let head = build_head_graph(&dims, &elf_hashes)
+        .compile(Arc::clone(&api), &cache, &driver_version)
+        .map_err(|e| format!("compile head: {e}"))?;
+    note(&head);
+    let vis_ws = match vision.as_mut() {
+        Some(v) => v.compile_planned(&api, &cache, &driver_version, cfg.verbose)?,
+        None => 0,
+    };
+    let step1 = try_build_step_graph(&dims, max_ctx, 1, 1, &elf_hashes)?
+        .compile(Arc::clone(&api), &cache, &driver_version)
+        .map_err(|e| format!("compile decode step (1 chunk): {e}"))?;
+    note(&step1);
+    let mtp_fold_recipe = match mtp_geo.as_ref() {
+        Some(g) if mtp::weights_fold_on_card(&g.c.weights)? => {
+            let r = mtp::build_fold_graph(g, &mtp_elf_hashes)
+                .compile(Arc::clone(&api), &cache, &driver_version)
+                .map_err(|e| format!("compile drafter fold: {e}"))?;
+            note(&r);
+            Some(r)
+        }
+        _ => None,
+    };
+    let buckets = crate::engine::graph_shared::step_buckets(max_chunks);
+    let batched_recipes = match &lane_plan_ws0 {
+        Some(lp) => Some(lanes::prepare_batched_recipes(
+            &api,
+            &cache,
+            &driver_version,
+            &dims,
+            max_ctx,
+            &buckets,
+            &elf_hashes,
+            &samp_elf_hashes,
+            mtp_geo.as_ref(),
+            &mtp_elf_hashes,
+            &mtp_samp_elf_hashes,
+            dims.routed.then_some(lp.routed_plan_cap),
+            spec_rows,
+            lanes_n,
+            samp_ready,
+            cfg.verbose,
+        )?),
+        None => None,
+    };
+    let mut off_ws = head
+        .ws_size
+        .max(step1.ws_size)
+        .max(vis_ws)
+        .max(mtp_fold_recipe.as_ref().map_or(0, |r| r.ws_size))
+        .max(batched_recipes.as_ref().map_or(0, |b| b.max_ws));
+    let mut hits = u64::from(head.from_cache) + u64::from(step1.from_cache);
+    let mut built = 2u64 - hits;
+    if let Some(r) = &mtp_fold_recipe {
+        if r.from_cache {
+            hits += 1;
+        } else {
+            built += 1;
+        }
+    }
+    if let Some(b) = &batched_recipes {
+        hits += b.hits;
+        built += b.built;
+    }
+    drop(head);
+    drop(step1);
+    drop(mtp_fold_recipe);
 
-        let (lw, lkv, lck, lsc, lot) = ledger.breakdown();
-        let hbm_bytes = [lw, lkv, lck, lsc, lot];
-        let mem_report = build_mem_report_with_lanes(
+    let mut vis_ws_off = 0u64;
+    let mut compile_only = |gb: GraphBuilder, what: &str| -> Result<(), String> {
+        let r = gb
+            .compile(Arc::clone(&api), &cache, &driver_version)
+            .map_err(|e| format!("compile {what}: {e}"))?;
+        if r.from_cache {
+            hits += 1;
+        } else {
+            built += 1;
+        }
+        off_ws = off_ws.max(r.ws_size);
+        note(&r);
+        Ok(())
+    };
+    if samp_ready {
+        compile_only(build_head_graph_samp(&dims, &samp_elf_hashes), "sampled head")?;
+    }
+    let mut keys = ik_prefill_keys(max_ctx, prefill_tile, max_chunks);
+    let mut vis_tok_counts = Vec::new();
+    for req in requests {
+        let len = req.prompt.len() as u64;
+        keys.extend(crate::engine::prefill_shapes::walk(0, len, &|pos, left| {
+            let (tv, t, nch) = ik_tile_at(pos, left, prefill_tile, max_ctx, max_chunks);
+            (tv, (t, nch))
+        }));
+        for im in req.images {
+            if let Some(v) = vision.as_ref() {
+                let m = v.merge();
+                vis_tok_counts.push(((im.grid_h / m) * (im.grid_w / m)) as u64);
+            }
+        }
+    }
+    let tiles: std::collections::BTreeSet<u64> = keys.iter().map(|k| k.0).collect();
+    let tiles_vec: Vec<u64> = tiles.iter().copied().collect();
+    let kinds = dims.kinds();
+    for &t in &tiles {
+        compile_only(build_embed_graph(&dims, t, &elf_hashes), &format!("embed T={t}"))?;
+        compile_only(build_final_graph(&dims, t, &elf_hashes), &format!("final T={t}"))?;
+        for &kind in kinds.iter().filter(|k| k.sliding) {
+            compile_only(
+                try_build_app_graph(&dims, kind, t, max_ctx, 0, &elf_hashes)?,
+                &format!("prefill {} T={t}", kind.tag()),
+            )?;
+        }
+    }
+    for &(t, b) in &keys {
+        for &kind in kinds.iter().filter(|k| !k.sliding) {
+            compile_only(
+                try_build_app_graph(&dims, kind, t, max_ctx, b, &elf_hashes)?,
+                &format!("prefill {} T={t} C={b}", kind.tag()),
+            )?;
+        }
+    }
+    crate::engine::prefill_shapes::report("inkling2", max_ctx, keys.len(), &[]);
+    if let Some(v) = vision.as_ref() {
+        vis_ws_off = v.compile_offcard(
+            &api,
+            &cache,
+            &driver_version,
+            &cfg.vision_cache_sizes,
+            &vis_tok_counts,
+            &dims,
+            &tiles_vec,
+            &elf_hashes,
+            cfg.verbose,
+        )?;
+    }
+    let mut widths = vec![1, step_rows.max(1)];
+    widths.dedup();
+    for &b in &buckets {
+        for &rows in &widths {
+            compile_only(
+                try_build_step_graph(&dims, max_ctx, b, rows, &elf_hashes)?,
+                &format!("step ({rows} rows, {b} chunks)"),
+            )?;
+            if samp_ready {
+                compile_only(
+                    try_build_step_graph_samp(&dims, max_ctx, b, rows, &samp_elf_hashes)?,
+                    &format!("sampled step ({rows} rows, {b} chunks)"),
+                )?;
+            }
+        }
+    }
+    if let Some(ref g) = mtp_geo {
+        let mut ctx_rows: Vec<u64> = tiles.into_iter().collect();
+        ctx_rows.push(spec_rows);
+        ctx_rows.sort_unstable();
+        ctx_rows.dedup();
+        for t in ctx_rows {
+            compile_only(
+                mtp::build_ctx_graph(g, t, &mtp_elf_hashes),
+                &format!("drafter ctx T={t}"),
+            )?;
+        }
+        for &b in &buckets {
+            compile_only(
+                mtp::build_block_graph(g, b, &mtp_elf_hashes),
+                &format!("drafter block C={b}"),
+            )?;
+            if samp_ready && !mtp_samp_elf_hashes.is_empty() {
+                compile_only(
+                    mtp::build_block_graph_samp(g, b, &mtp_samp_elf_hashes),
+                    &format!("drafter sampled block C={b}"),
+                )?;
+            }
+        }
+    }
+    drop(compile_only);
+    let max_ws = off_ws.max(vis_ws_off);
+    let ws_bytes = checked_align256(max_ws.max(MIN_SHARED_WORKSPACE_BYTES))?;
+    let lane_plan = if lane_plan_ws0.is_some() {
+        Some(lanes::IkLanePlan::try_build(
+            &dims,
+            &plan,
+            max_ctx,
+            max_chunks,
+            ws_bytes,
+            vision.as_ref(),
+            mtp_plan.as_ref().zip(mtp_geo.as_ref()),
+            samp_ready,
+            step_rows,
+            lanes_n,
+            snap_on,
+        )?)
+    } else {
+        None
+    };
+    let ledger = match &lane_plan {
+        Some(lp) => lp.record_ledger(
             &plan,
             ws_bytes,
             vision.as_ref().map(vision::IkVision::memory_plan),
-            mtp_plan.as_ref().zip(mtp_geo.as_ref().map(|(g, _)| g)),
+            mtp_plan.as_ref().zip(mtp_geo.as_ref()),
+        ),
+        None => try_load_ledger(
+            &plan,
+            ws_bytes,
+            vision.as_ref().map(vision::IkVision::memory_plan),
+            mtp_plan.as_ref().zip(mtp_geo.as_ref()),
             snap_on,
-            &model_name,
-            &dims,
-            max_ctx,
-            prefill_tile,
-            step_rows,
-            lane_plan.as_ref(),
-        );
-        let mem_report_ok = mem_report.matches_plan(planned_total);
-
-        let Some(mut dev) = dev_opt else {
-            drop(head);
-            drop(step1);
-            eprintln!(
-                "[gaudium] build-cache: HBM plan {:.2} GiB (lanes={lanes_n}, tile={prefill_tile}, weights {:.2}, global KV {:.2}, rings {:.2}, acts {:.2}, ws {:.2} MiB); card not opened",
-                gib(planned_total),
-                gib(hbm_bytes[0]),
-                gib(hbm_bytes[1]),
-                gib(hbm_bytes[2]),
-                gib(hbm_bytes[3]),
-                mib(hbm_bytes[4]),
-            );
-            if mem_report_ok {
-                mem_report.log_plan();
-            }
-            eprintln!(
-                "[gaudium] build-cache: {} recipes ({hits} cached, {built} built, max_ws={:.2} MiB) in {:.1}s",
-                hits + built,
-                mib(max_ws),
-                t_start.elapsed().as_secs_f64()
-            );
-            return Ok(None);
-        };
-
-        if let Some(lp) = &lane_plan {
-            let usable = free_hbm.saturating_sub(HBM_HEADROOM_BYTES);
-            lp.check_fit(usable, max_ctx)?;
-        } else {
-            dev.check_plan_fits(planned_total, HBM_HEADROOM_BYTES)
-                .map_err(|e| format!("HBM plan check failed: {e}"))?;
-        }
-        if cfg.verbose {
-            eprintln!(
-                "[gaudium] HBM plan fits: total={:.2} GiB of {:.2} GiB free | weights={:.2} GiB, global_kv={:.2} GiB, rings={:.2} GiB, acts={:.2} GiB (step {:.1} MiB, prefill scratch {:.1} MiB), ws={:.2} MiB",
-                gib(planned_total),
-                gib(free_hbm),
-                gib(weights_bytes),
-                gib(kv_bytes),
-                gib(ring_arena_bytes),
-                gib(act_bytes),
-                mib(IkPlan::sum(&plan.step_acts)),
-                mib(IkPlan::sum(&plan.pf_scratch)),
-                mib(ws_bytes),
-            );
-            if mem_report_ok {
-                for line in mem_report.log_lines() {
-                    eprintln!("[gaudium] {line}");
-                }
-            }
-        }
-
-        // each buffer as the plan counted it (`verified::ikh_buf_bytes`, in the same unit)
-        let unit = crate::verified::ikh_buf_unit();
-        let suballoc = |arena: &mut HbmArena, bytes: u64| -> Result<u64, String> {
-            let planned = crate::verified::ikh_buf_bytes(bytes)
-                .ok_or_else(|| format!("arena suballoc: {bytes} bytes overflow u64 when rounded"))?;
-            let (addr, _off) = arena
-                .suballoc(planned, unit)
-                .map_err(|e| format!("arena suballoc: {e}"))?;
-            Ok(addr)
-        };
-
-        let mut weights_arena = dev
-            .alloc_arena(weights_bytes, HbmCat::CatWeights, "ik_weights_arena")
-            .map_err(|e| format!("alloc weights arena: {e}"))?;
-        let mut weights_addr = BTreeMap::new();
-        for (name, &bytes) in &plan.weights {
-            weights_addr.insert(name.clone(), suballoc(&mut weights_arena, bytes)?);
-        }
-        let mut act_arena = dev
-            .alloc_arena(act_bytes, HbmCat::CatScratch, "ik_act_arena")
-            .map_err(|e| format!("alloc act arena: {e}"))?;
-        let mut step_act_addr = BTreeMap::new();
-        for (name, &bytes) in &plan.step_acts {
-            step_act_addr.insert(name.clone(), (suballoc(&mut act_arena, bytes)?, bytes));
-        }
-        // step taps: each buffer a NIC core reads lies in one of its address windows
-        insight_rt::place_pairs(&plan.tap_lens, &mut step_act_addr)?;
-        let mut pf_scratch = BTreeMap::new();
-        for (name, &bytes) in &plan.pf_scratch {
-            pf_scratch.insert(name.clone(), suballoc(&mut act_arena, bytes)?);
-        }
-        let mut pf_buf = Vec::with_capacity(plan.pf_bufs);
-        for _ in 0..plan.pf_bufs {
-            pf_buf.push(suballoc(&mut act_arena, plan.pf_x_bytes)?);
-        }
-        let mut pf_dummy = Vec::with_capacity(PF_DUMMIES);
-        for _ in 0..PF_DUMMIES {
-            pf_dummy.push(suballoc(&mut act_arena, plan.pf_x_bytes)?);
-        }
-        let pf_hfin = suballoc(&mut act_arena, plan.pf_x_bytes)?;
-        let pf_ids = suballoc(&mut act_arena, plan.pf_ids_bytes)?;
-        let pf_cursor = suballoc(&mut act_arena, CURSOR_BYTES)?;
-        let (buf_of_src, _) =
-            source_buffers_keep(&dims.wires[..dims.n_apps], dims.fin_states(), &dims.keep_srcs);
-
-        let n_apps = dims.n_apps;
-        let (kv_addr, reuse, mut mtp_state, mut lanes_rt) = if let Some(lp) = lane_plan {
-            let mut mtp_base_addr = BTreeMap::new();
-            if let Some((_, _)) = &mtp_geo {
-                let mp = mtp_plan.as_ref().expect("mtp_plan");
-                let mut mwa = dev
-                    .alloc_arena(
-                        mp.weights_bytes().max(256),
-                        HbmCat::CatWeights,
-                        "ikd_weights_arena",
-                    )
-                    .map_err(|e| format!("alloc drafter weights arena: {e}"))?;
-                for (name, &bytes) in &mp.weights {
-                    mtp_base_addr.insert(name.clone(), suballoc(&mut mwa, bytes)?);
-                }
-                let shared_act_sz = lanes::sum_aligned(lp.mtp_shared_acts.values().copied())?;
-                if shared_act_sz > 0 {
-                    let mut msa = dev
-                        .alloc_arena(shared_act_sz, HbmCat::CatScratch, "ikd_shared_act_arena")
-                        .map_err(|e| format!("alloc drafter shared act arena: {e}"))?;
-                    for (name, &bytes) in &lp.mtp_shared_acts {
-                        mtp_base_addr.insert(name.clone(), suballoc(&mut msa, bytes)?);
-                    }
-                }
-            }
-
-            let batched_shared_sz = lanes::sum_aligned(lp.batched_shared_acts.values().copied())?;
-            let mut shared_acts = BTreeMap::new();
-            if batched_shared_sz > 0 {
-                let mut bsa = dev
-                    .alloc_arena(
-                        batched_shared_sz,
-                        HbmCat::CatScratch,
-                        "ik_lanes_shared_arena",
-                    )
-                    .map_err(|e| format!("alloc batched shared arena: {e}"))?;
-                for (name, &bytes) in &lp.batched_shared_acts {
-                    shared_acts.insert(name.clone(), (suballoc(&mut bsa, bytes)?, bytes));
-                }
-            }
-            insight_rt::place_pairs(&lp.tap_lens, &mut shared_acts)
-                .map_err(|e| format!("lanes: {e}"))?;
-
-            let mut bufs = Vec::with_capacity(lanes_n);
-            for lane in 0..lanes_n {
-                let mut lane_kv_addr = BTreeMap::new();
-                let mut lane_mtp_addr = BTreeMap::new();
-                if lp.kv_arena_bytes > 0 {
-                    let mut kva = dev
-                        .alloc_arena(
-                            lp.kv_arena_bytes,
-                            HbmCat::CatKv,
-                            &format!("ik_lane_kv_l{lane}"),
-                        )
-                        .map_err(|e| format!("alloc lane {lane} KV arena: {e}"))?;
-                    for (name, &bytes) in &plan.kv {
-                        lane_kv_addr.insert(name.clone(), (suballoc(&mut kva, bytes)?, bytes));
-                    }
-                    if mtp_geo.is_some() {
-                        let mp = mtp_plan.as_ref().expect("mtp_plan");
-                        for (name, &bytes) in &mp.state {
-                            lane_mtp_addr.insert(name.clone(), suballoc(&mut kva, bytes)?);
-                        }
-                    }
-                    if kva.used() != lp.kv_arena_bytes {
-                        return Err(format!(
-                            "lane {lane} KV arena used {} bytes where the plan has {}",
-                            kva.used(),
-                            lp.kv_arena_bytes
-                        ));
-                    }
-                } else if !plan.kv.is_empty()
-                    || mtp_plan.as_ref().is_some_and(|mp| !mp.state.is_empty())
-                {
-                    return Err(format!(
-                        "lane {lane} KV arena planned 0 bytes with non-empty KV state"
-                    ));
-                }
-
-                let mut lane_reuse = reuse::IkReuse::new_with_snap(
-                    reuse_on,
-                    lp.snap_on,
-                    dims.ring,
-                    dims.window,
-                    dims.hist,
-                    dims.taps,
-                );
-                if lp.ring_arena_bytes > 0 {
-                    let mut ra = dev
-                        .alloc_arena(
-                            lp.ring_arena_bytes,
-                            HbmCat::CatCheckpoints,
-                            &format!("ik_ring_l{lane}"),
-                        )
-                        .map_err(|e| format!("alloc lane {lane} ring arena: {e}"))?;
-                    for (name, &bytes) in &plan.rings {
-                        lane_kv_addr.insert(name.clone(), (suballoc(&mut ra, bytes)?, bytes));
-                    }
-                    if reuse_on {
-                        let (lo, used) = (ra.base(), ra.used());
-                        if used != lp.trunk_rings_bytes {
-                            return Err(format!(
-                                "lane {lane} ring arena holds {used} bytes where the plan has {}",
-                                lp.trunk_rings_bytes
-                            ));
-                        }
-                        let copy = if lp.snap_on {
-                            suballoc(&mut ra, lp.trunk_rings_bytes)?
-                        } else {
-                            0
-                        };
-                        lane_reuse.bind(lo, lp.trunk_rings_bytes, copy);
-                    } else if lp.snap_on {
-                        suballoc(&mut ra, lp.trunk_rings_bytes)?;
-                    }
-
-                    if let Some((ref g, _)) = mtp_geo {
-                        let mp = mtp_plan.as_ref().expect("mtp_plan");
-                        if reuse_on {
-                            lane_reuse.with_drafter(g.ring, g.c.window);
-                            for (name, bytes) in mp.rings(g) {
-                                let copy = if lp.snap_on {
-                                    suballoc(&mut ra, bytes)?
-                                } else {
-                                    0
-                                };
-                                lane_reuse.bind(lane_mtp_addr[&name], bytes, copy);
-                            }
-                        } else if lp.snap_on {
-                            for (_, bytes) in mp.rings(g) {
-                                suballoc(&mut ra, bytes)?;
-                            }
-                        }
-                    }
-                    if ra.used() != lp.ring_arena_bytes {
-                        return Err(format!(
-                            "lane {lane} ring arena used {} bytes where the plan has {}",
-                            ra.used(),
-                            lp.ring_arena_bytes
-                        ));
-                    }
-                } else if !plan.rings.is_empty()
-                    || mtp_geo.as_ref().is_some_and(|(g, _)| {
-                        !mtp_plan.as_ref().expect("mtp_plan").rings(g).is_empty()
-                    })
-                {
-                    return Err(format!(
-                        "lane {lane} ring arena planned 0 bytes with non-empty rings"
-                    ));
-                }
-
-                let mut cursor = 0u64;
-                let mut samp_f = 0u64;
-                let mut samp_i = 0u64;
-                if lp.io_arena_bytes > 0 {
-                    let mut ioa = dev
-                        .alloc_arena(
-                            lp.io_arena_bytes,
-                            HbmCat::CatScratch,
-                            &format!("ik_lane_io_l{lane}"),
-                        )
-                        .map_err(|e| format!("alloc lane {lane} I/O arena: {e}"))?;
-                    if lp.mt_c3_bytes > 0 {
-                        let mp = mtp_plan.as_ref().expect("mtp_plan");
-                        lane_mtp_addr.insert(
-                            "mt_c3".to_string(),
-                            suballoc(&mut ioa, mp.acts["mt_c3"])?,
-                        );
-                    }
-                    for (name, bytes) in &lp.io_items {
-                        let addr = suballoc(&mut ioa, *bytes)?;
-                        match name.as_str() {
-                            "cursor" => cursor = addr,
-                            crate::engine::sampler::SAMP_F => samp_f = addr,
-                            crate::engine::sampler::SAMP_I => samp_i = addr,
-                            _ => {
-                                lane_mtp_addr.insert(name.clone(), addr);
-                            }
-                        }
-                    }
-                    if ioa.used() != lp.io_arena_bytes {
-                        return Err(format!(
-                            "lane {lane} I/O arena used {} bytes where the plan has {}",
-                            ioa.used(),
-                            lp.io_arena_bytes
-                        ));
-                    }
-                } else if lp.mt_c3_bytes > 0 || !lp.io_items.is_empty() {
-                    return Err(format!(
-                        "lane {lane} I/O arena planned 0 bytes with non-empty I/O items"
-                    ));
-                }
-                bufs.push(lanes::IkLaneBufs {
-                    kv_addr: lane_kv_addr,
-                    reuse: lane_reuse,
-                    pf_prepared: (0..n_apps).map(|_| None).collect(),
-                    cursor,
-                    samp_f,
-                    samp_i,
-                    mtp_addr: lane_mtp_addr,
-                    mtp_fidx: 0,
-                });
-            }
-
-            let active_kv = std::mem::take(&mut bufs[0].kv_addr);
-            let active_reuse = std::mem::replace(
-                &mut bufs[0].reuse,
-                reuse::IkReuse::new_with_snap(
-                    false,
-                    false,
-                    dims.ring,
-                    dims.window,
-                    dims.hist,
-                    dims.taps,
-                ),
-            );
-            let mtp_state = match (mtp_geo, mtp_plan) {
-                (Some((g, taps)), Some(mp)) => {
-                    let mut st = mtp::MtpState::new(
-                        g,
-                        taps,
-                        mtp_elf_hashes,
-                        mtp_samp_elf_hashes,
-                        mp,
-                    );
-                    for (name, addr) in mtp_base_addr {
-                        st.set_addr(&name, addr);
-                    }
-                    for (name, lane_addr) in &mut bufs[0].mtp_addr {
-                        let v = *lane_addr;
-                        *lane_addr = 0;
-                        st.set_addr(name, v);
-                    }
-                    Some(st)
-                }
-                _ => None,
-            };
-            let rt = lanes::IkLaneRt {
-                n: lanes_n,
-                active: 0,
-                table: crate::core::lanes::LaneTable::new(lanes_n),
-                plan: lp,
-                bufs,
-                shared_acts,
-                step_recipes: HashMap::new(),
-                mtp_ctx_recipes: HashMap::new(),
-                mtp_blk_recipes: HashMap::new(),
-                drain_failed: false,
-            };
-            (active_kv, active_reuse, mtp_state, Some(rt))
-        } else {
-            let mut kv_arena = dev
-                .alloc_arena(kv_bytes.max(256), HbmCat::CatKv, "ik_global_kv_arena")
-                .map_err(|e| format!("alloc global KV arena: {e}"))?;
-            let mut ring_arena = dev
-                .alloc_arena(
-                    ring_arena_bytes.max(256),
-                    HbmCat::CatCheckpoints,
-                    "ik_ring_arena",
-                )
-                .map_err(|e| format!("alloc ring arena: {e}"))?;
-            let mut kv_addr = BTreeMap::new();
-            for (name, &bytes) in &plan.kv {
-                kv_addr.insert(name.clone(), (suballoc(&mut kv_arena, bytes)?, bytes));
-            }
-            for (name, &bytes) in &plan.rings {
-                kv_addr.insert(name.clone(), (suballoc(&mut ring_arena, bytes)?, bytes));
-            }
-            // reuse: the copy of the rings lies behind them
-            let mut reuse = reuse::IkReuse::new_with_snap(
-                reuse_on,
-                snap_on,
-                dims.ring,
-                dims.window,
-                dims.hist,
-                dims.taps,
-            );
-            if reuse_on {
-                let (lo, used) = (ring_arena.base(), ring_arena.used());
-                if used != ring_bytes {
-                    return Err(format!(
-                        "ring arena holds {used} bytes where the plan has {ring_bytes}"
-                    ));
-                }
-                let copy = if snap_on {
-                    suballoc(&mut ring_arena, ring_bytes)?
-                } else {
-                    0
-                };
-                reuse.bind(lo, ring_bytes, copy);
-            }
-            // the drafter's weights, context state and activations: arenas of their own
-            let mtp_state = match (mtp_geo, mtp_plan) {
-                (Some((g, taps)), Some(mp)) => {
-                    let mut st = mtp::MtpState::new(
-                        g,
-                        taps,
-                        mtp_elf_hashes,
-                        mtp_samp_elf_hashes,
-                        mp.clone(),
-                    );
-                    let mut arenas = [
-                        dev.alloc_arena(
-                            mp.weights_bytes().max(256),
-                            HbmCat::CatWeights,
-                            "ikd_weights_arena",
-                        )
-                        .map_err(|e| format!("alloc drafter weights arena: {e}"))?,
-                        dev.alloc_arena(
-                            mp.state_bytes().max(256),
-                            HbmCat::CatKv,
-                            "ikd_state_arena",
-                        )
-                        .map_err(|e| format!("alloc drafter state arena: {e}"))?,
-                        dev.alloc_arena(
-                            mp.act_bytes().max(256),
-                            HbmCat::CatScratch,
-                            "ikd_act_arena",
-                        )
-                        .map_err(|e| format!("alloc drafter act arena: {e}"))?,
-                    ];
-                    for (arena, map) in arenas.iter_mut().zip([&mp.weights, &mp.state, &mp.acts]) {
-                        for (name, &bytes) in map {
-                            st.set_addr(name, suballoc(arena, bytes)?);
-                        }
-                    }
-                    if cfg.verbose {
-                        eprintln!(
-                            "[gaudium] inkling2 drafter: {} layers, block {}, ring {} slots; HBM weights {:.1} MiB, context state {:.1} MiB, activations {:.1} MiB",
-                            st.g.c.local.len(),
-                            st.g.c.block,
-                            st.g.ring,
-                            mib(mp.weights_bytes()),
-                            mib(mp.state_bytes()),
-                            mib(mp.act_bytes())
-                        );
-                    }
-                    Some(st)
-                }
-                _ => None,
-            };
-            // reuse: a drafter's context rings are bounded state too
-            if let (true, Some(st)) = (reuse_on, mtp_state.as_ref()) {
-                reuse.with_drafter(st.g.ring, st.g.c.window);
-                for (name, bytes) in st.plan.rings(&st.g) {
-                    let copy = if snap_on {
-                        suballoc(&mut ring_arena, bytes)?
-                    } else {
-                        0
-                    };
-                    reuse.bind(st.addr(&name), bytes, copy);
-                }
-            }
-            (kv_addr, reuse, mtp_state, None)
-        };
-        if let Some(v) = vision.as_mut() {
-            v.allocate(&mut dev)?;
-        }
-
-        dev.seal_with_shared_workspace(ws_bytes)
-            .map_err(|e| format!("seal HBM allocations: {e}"))?;
-        // the five ledger categories: weights, global K / V, rings, activations, workspace
-        let (lw, lkv, lck, lsc, lot) = ledger.breakdown();
-        let hbm_bytes = [lw, lkv, lck, lsc, lot];
-        if mem_report_ok {
-            mem_report.publish_live(&live);
-        } else {
-            live.set_hbm_bytes(
-                hbm_bytes[0],
-                hbm_bytes[1],
-                hbm_bytes[2],
-                hbm_bytes[3],
-                hbm_bytes[4],
-            );
-        }
-        live.set_phase("loading", "uploading weights to HBM");
-
-        head.bind_shared_workspace(&dev)
-            .map_err(|e| format!("bind head ws: {e}"))?;
-        step1
-            .bind_shared_workspace(&dev)
-            .map_err(|e| format!("bind step ws: {e}"))?;
-        if let Some(ref mut r) = mtp_fold_recipe {
-            r.bind_shared_workspace(&dev)
-                .map_err(|e| format!("bind drafter fold ws: {e}"))?;
-        }
-        if let (Some(rt), Some(mut prepared)) = (lanes_rt.as_mut(), batched_recipes) {
-            for r in prepared.step.values_mut() {
-                r.bind_shared_workspace(&dev)
-                    .map_err(|e| format!("bind batched step ws: {e}"))?;
-            }
-            for r in prepared.mtp_ctx.values_mut() {
-                r.bind_shared_workspace(&dev)
-                    .map_err(|e| format!("bind batched MTP ctx ws: {e}"))?;
-            }
-            for r in prepared.mtp_blk.values_mut() {
-                r.bind_shared_workspace(&dev)
-                    .map_err(|e| format!("bind batched MTP block ws: {e}"))?;
-            }
-            rt.step_recipes = prepared.step;
-            rt.mtp_ctx_recipes = prepared.mtp_ctx;
-            rt.mtp_blk_recipes = prepared.mtp_blk;
-        }
-
-        // ---- Upload weights and tables from the mmap'd checkpoint ----
-        let t_up = Instant::now();
-        let packer = packer::IkPacker::new(source, &dims, max_ctx);
-        let cache_dir = crate::engine::fp8_pack::cache_dir_of(cfg);
-        let fp8_packer = dims
-            .fp8
-            .then(|| fp8::IkFp8Packer::new(&packer, &dims, trunk_act, cache_dir.clone()));
-        let mut stage_keep = Some(
-            dev.alloc_pinned(STAGE_BUF_BYTES)
-                .map_err(|e| format!("alloc pinned upload stage: {e}"))?,
-        );
-        let upload_res: Result<(), String> = (|| {
-            let stage_upload = stage_keep.as_mut().expect("stage_keep");
-            let mut uploaded_bytes = 0u64;
-            for (name, &addr) in &weights_addr {
-                let expected = plan.weights[name];
-                let data = match &fp8_packer {
-                    Some(fp) => fp.pack(name)?,
-                    None => packer.pack(name)?,
-                };
-                if data.len() as u64 != expected {
-                    return Err(format!(
-                        "weight '{name}' packed size {} != graph tensor size {expected}",
-                        data.len()
-                    ));
-                }
-                dev.upload_h2d_chunked(&data, addr, stage_upload)
-                    .map_err(|e| format!("upload weight '{name}': {e}"))?;
-                uploaded_bytes += expected;
-            }
-            if let Some(fp) = &fp8_packer {
-                if cfg.verbose {
-                    let st = fp.stats();
-                    eprintln!(
-                        "[gaudium] inkling2 FP8 weights: {} matrices ({} from cache), {:.2}M codes in {:.2}s",
-                        st.matrices,
-                        st.from_cache,
-                        st.codes as f64 / 1e6,
-                        st.seconds
-                    );
-                }
-            }
-            // vision: the tower's weights (the checkpoint's safetensors, or the projector file)
-            if let Some(v) = vision.as_mut() {
-                uploaded_bytes += v.upload_weights(&dev, &cfg.model_dir, stage_upload)?;
-            }
-            if cfg.verbose {
-                let dt = t_up.elapsed().as_secs_f64();
-                eprintln!(
-                    "[gaudium] uploaded {:.2} GiB weights in {:.2}s ({:.2} GiB/s)",
-                    gib(uploaded_bytes),
-                    dt,
-                    gib(uploaded_bytes) / dt.max(1e-6),
-                );
-            }
-
-            // ---- Zero the K / V state and the history rings once: a masked key must be a finite number ----
-            stage_upload.as_mut_slice().fill(0);
-            let t_zero = Instant::now();
-            for &(addr, bytes) in kv_addr.values() {
-                dev.zero_hbm_chunked(addr, bytes, stage_upload)
-                    .map_err(|e| format!("zero K/V state: {e}"))?;
-            }
-            if let Some(rt) = &lanes_rt {
-                for b in &rt.bufs[1..] {
-                    for &(addr, bytes) in b.kv_addr.values() {
-                        dev.zero_hbm_chunked(addr, bytes, stage_upload)
-                            .map_err(|e| format!("zero lane K/V state: {e}"))?;
-                    }
-                }
-            }
-            if cfg.verbose {
-                eprintln!(
-                    "[gaudium] zeroed {:.2} GiB of K/V state across {} lane(s) in {:.2}s; total init {:.2}s",
-                    gib((kv_bytes + ring_bytes) * (lanes_n as u64)),
-                    lanes_n,
-                    t_zero.elapsed().as_secs_f64(),
-                    t_start.elapsed().as_secs_f64()
-                );
-            }
-            Ok(())
-        })();
-        if let Err(e) = upload_res {
-            if dev.sync_all().is_err() {
-                if let Some(s) = stage_keep.as_mut() {
-                    s.leak_for_device_teardown();
-                }
-                if let Some(v) = vision.as_mut() {
-                    v.leak_pinned_for_device_teardown();
-                    v.leak_recipes_for_device_teardown();
-                }
-                head.leak_for_device_teardown();
-                step1.leak_for_device_teardown();
-                if let Some(r) = mtp_fold_recipe.as_mut() {
-                    r.leak_for_device_teardown();
-                }
-                if let Some(m) = mtp_state.as_mut() {
-                    m.leak_recipes_for_device_teardown();
-                }
-                if let Some(rt) = lanes_rt.as_mut() {
-                    rt.leak_recipes_for_device_teardown();
-                }
-                dev.mark_undrained();
-            }
-            drop(stage_keep);
-            drop(lanes_rt);
-            drop(mtp_state);
-            drop(vision);
-            drop(mtp_fold_recipe);
-            drop(step1);
-            drop(head);
-            drop(dev);
-            return Err(e);
-        }
-
-        let stage_io_bytes = ((dims.vocab_pad as usize) * 2)
-            .max((prefill_tile as usize) * 4)
-            .max(16 * 1024 * 1024);
-        let stage_io = match dev.alloc_pinned(stage_io_bytes) {
-            Ok(s) => s,
-            Err(e) => {
-                if dev.sync_all().is_err() {
-                    if let Some(s) = stage_keep.as_mut() {
-                        s.leak_for_device_teardown();
-                    }
-                    if let Some(v) = vision.as_mut() {
-                        v.leak_pinned_for_device_teardown();
-                        v.leak_recipes_for_device_teardown();
-                    }
-                    head.leak_for_device_teardown();
-                    step1.leak_for_device_teardown();
-                    if let Some(r) = mtp_fold_recipe.as_mut() {
-                        r.leak_for_device_teardown();
-                    }
-                    if let Some(m) = mtp_state.as_mut() {
-                        m.leak_recipes_for_device_teardown();
-                    }
-                    if let Some(rt) = lanes_rt.as_mut() {
-                        rt.leak_recipes_for_device_teardown();
-                    }
-                    dev.mark_undrained();
-                }
-                drop(stage_keep);
-                drop(lanes_rt);
-                drop(mtp_state);
-                drop(vision);
-                drop(mtp_fold_recipe);
-                drop(step1);
-                drop(head);
-                drop(dev);
-                return Err(format!("alloc pinned io stage: {e}"));
-            }
-        };
-
-        let mut engine = Self {
-            spec,
-            dims,
-            max_ctx,
-            max_chunks,
-            prefill_tile,
-            eos_ids,
-            verbose: cfg.verbose,
-            driver_version,
-            cache,
-            elf_hashes,
-            samp_ready,
-            samp_elf_hashes,
-            step_prefill,
-            dump_dir,
-            verify_check,
-            draft: spec_cfg,
-            spec_rows,
-            requests: 0,
-            reuse,
-            head,
-            head_samp: None,
-            step_recipes: BTreeMap::new(),
-            step_samp_recipes: BTreeMap::new(),
-            step_fb: BTreeMap::new(),
-            step_samp_fb: BTreeMap::new(),
-            step_k0_pipeline: cfg.step.k0_pipeline,
-            samp_check_rows: 0,
-            samp_check_bad: 0,
-            step_k0_hold: cfg.step.k0_hold,
-            embed_recipes: HashMap::new(),
-            final_recipes: HashMap::new(),
-            app_recipes: HashMap::new(),
-            pf_prepared: (0..n_apps).map(|_| None).collect(),
-            mtp: mtp_state,
-            cal: cfg
-                .fp8_calibrate
-                .then(crate::engine::fp8_graph::ActCalibrator::new),
-            lanes: lanes_rt,
-            insight: None,
-            breaker: None,
-            stage_io,
-            vision,
-            weights_addr,
-            kv_addr,
-            step_act_addr,
-            pf_scratch,
-            pf_buf,
-            pf_dummy,
-            buf_of_src,
-            pf_ids,
-            pf_cursor,
-            pf_hfin,
-            hbm_bytes,
-            live,
-            prof,
-            dev,
-        };
-        let post_init: Result<(), String> = (|| {
-            let prepared = engine.prepare_step(&step1)?;
-            engine.step_recipes.insert((1, 1), (step1, prepared));
-            // step taps: the features' threads start once the buffers are sealed
-            if let Some(w) = engine.dims.insight.clone() {
-                engine.insight = Some(insight_rt::build(&engine, &w, cfg.verbose)?);
-            }
-            if engine.samp_ready {
-                engine.write_i32_scalar(
-                    engine.step_act_addr[crate::engine::sampler::SAMP_RSEL].0,
-                    0,
-                )?;
-            }
-            if let (Some(st), Some(cal_path)) = (
-                engine.mtp.as_mut(),
-                cfg.step.draft_fp8_calibrate.as_ref(),
-            ) {
-                st.calib = Some((
-                    cal_path.clone(),
-                    crate::engine::fp8_graph::ActCalibrator::new(),
-                ));
-            }
-            if engine.mtp.is_some() {
-                let stage_ref = stage_keep.as_mut().expect("stage_keep");
-                let t_m = Instant::now();
-                let dims_for_mtp = engine.dims.clone();
-                let trunk_head = packer::IkPacker::new(source, &dims_for_mtp, engine.max_ctx);
-                engine.mtp_init(
-                    &cfg.model_dir,
-                    stage_ref,
-                    mtp_act,
-                    cache_dir.as_deref(),
-                    Some(&trunk_head),
-                    mtp_fold_recipe.as_ref(),
-                )?;
-                if engine.lanes.is_some() {
-                    let mut zero_extents = Vec::new();
-                    {
-                        let rt = engine.lanes.as_ref().expect("lanes");
-                        let st = engine.mtp_ref();
-                        for b in &rt.bufs[1..] {
-                            for (name, &bytes) in &st.plan.state {
-                                zero_extents.push((b.mtp_addr[name], bytes));
-                            }
-                        }
-                    }
-                    stage_ref.as_mut_slice().fill(0);
-                    for (addr, bytes) in zero_extents {
-                        engine
-                            .dev
-                            .zero_hbm_chunked(addr, bytes, stage_ref)
-                            .map_err(|e| format!("zero lane drafter state: {e}"))?;
-                    }
-                }
-                if cfg.verbose {
-                    eprintln!(
-                        "[gaudium] inkling2 drafter weights uploaded and folded in {:.2}s",
-                        t_m.elapsed().as_secs_f64()
-                    );
-                }
-            }
-            Ok(())
-        })();
-        if let Err(e) = post_init {
-            if engine.dev.sync_all().is_err() {
-                if let Some(s) = stage_keep.as_mut() {
-                    s.leak_for_device_teardown();
-                }
-                if let Some(r) = mtp_fold_recipe.as_mut() {
-                    r.leak_for_device_teardown();
-                }
-                engine.preserve_resources_for_teardown();
-            }
-            drop(stage_keep);
-            drop(mtp_fold_recipe);
-            drop(engine);
-            return Err(e);
-        }
-        drop(stage_keep);
-        engine.live.set_phase("idle", "ready");
-        crate::hostmem::trim_allocator_heap();
-        Ok(Some(engine))
+        )?,
+    };
+    let planned_total = ledger.total_bytes();
+    let (lw, lkv, lck, lsc, lot) = ledger.breakdown();
+    let mem_report = build_mem_report_with_lanes(
+        &plan,
+        ws_bytes,
+        vision.as_ref().map(vision::IkVision::memory_plan),
+        mtp_plan.as_ref().zip(mtp_geo.as_ref()),
+        snap_on,
+        &model_name,
+        &dims,
+        max_ctx,
+        prefill_tile,
+        step_rows,
+        lane_plan.as_ref(),
+    );
+    eprintln!(
+        "[gaudium] build-cache: HBM plan {:.2} GiB (lanes={lanes_n}, tile={prefill_tile}, weights {:.2}, global KV {:.2}, rings {:.2}, acts {:.2}, ws {:.2} MiB); card not opened",
+        gib(planned_total),
+        gib(lw),
+        gib(lkv),
+        gib(lck),
+        gib(lsc),
+        mib(lot),
+    );
+    if mem_report.matches_plan(planned_total) {
+        mem_report.log_plan();
     }
-
-    pub fn fp8_calibration(&self) -> Option<crate::engine::fp8_graph::ActCalibrator> {
-        self.cal.clone()
-    }
-
-    pub fn spec(&self) -> &ModelSpec {
-        &self.spec
-    }
-
-    pub fn max_ctx(&self) -> u64 {
-        self.max_ctx
-    }
-
-    /// The prefill tile the memory plan settled on.
-    pub fn prefill_tile(&self) -> u64 {
-        self.prefill_tile
-    }
-
-    pub fn live_profile(&self) -> crate::live_report::ProfileHandle {
-        self.live.profile_handle()
-    }
-
-    pub(super) fn synapse_device_id(&self) -> u32 {
-        self.dev.device_id()
-    }
-
-    /// Exact 5-category HBM ledger bytes `[weights, global KV, rings, activations, workspace]`.
-    pub fn hbm_bytes(&self) -> [u64; 5] {
-        self.hbm_bytes
-    }
-
-    pub fn lanes(&self) -> usize {
-        self.lanes.as_ref().map_or(1, |rt| rt.n)
-    }
-
-    /// Whether a failed stream drain or abandoned staging allocation left device state unsafe to reuse.
-    pub fn is_poisoned(&self) -> bool {
-        self.dev.is_undrained()
-            || self.stage_io.is_empty()
-            || self.lanes.as_ref().is_some_and(|rt| rt.drain_failed)
-    }
-
-    /// Optional shared teardown status populated if [`Drop`] cannot confirm clean device release.
-    pub fn teardown_status(&self) -> Option<Arc<std::sync::Mutex<Option<String>>>> {
-        Some(self.dev.teardown_status_handle())
-    }
-
-    /// Preserves pinned staging buffers and recipe handles without calling `synHostFree` or
-    /// `synRecipeDestroy` when device teardown cannot prove streams drained cleanly.
-    pub(super) fn preserve_resources_for_teardown(&mut self) {
-        self.stage_io.leak_for_device_teardown();
-        if let Some(v) = self.vision.as_mut() {
-            v.leak_pinned_for_device_teardown();
-            v.leak_recipes_for_device_teardown();
-        }
-        self.head.leak_for_device_teardown();
-        if let Some(r) = self.head_samp.as_mut() {
-            r.leak_for_device_teardown();
-        }
-        for (r, _) in self.step_recipes.values_mut() {
-            r.leak_for_device_teardown();
-        }
-        for (r, _) in self.step_samp_recipes.values_mut() {
-            r.leak_for_device_teardown();
-        }
-        for r in self.embed_recipes.values_mut() {
-            r.leak_for_device_teardown();
-        }
-        for r in self.final_recipes.values_mut() {
-            r.leak_for_device_teardown();
-        }
-        for r in self.app_recipes.values_mut() {
-            r.leak_for_device_teardown();
-        }
-        if let Some(m) = self.mtp.as_mut() {
-            m.leak_recipes_for_device_teardown();
-        }
-        if let Some(rt) = self.lanes.as_mut() {
-            rt.leak_recipes_for_device_teardown();
-        }
-        self.dev.mark_undrained();
-    }
-
-    pub fn serve_lanes(&mut self, feed: &mut dyn crate::engine::LaneFeed) -> Result<(), String> {
-        if self.lanes.is_some() {
-            lanes::serve(self, feed)
-        } else {
-            crate::engine::serve_lanes_serially(self, feed)
-        }
-    }
-
-    pub(super) fn decode_recipes(&self) -> Vec<super::DecodeRecipe> {
-        use super::DecodeRecipe::*;
-        let mut jobs = Vec::new();
-        if self.samp_ready && self.head_samp.is_none() {
-            jobs.push(InklingSampledHead);
-        }
-        if self.mtp.is_some() && !self.mtp_has_ctx(self.spec_rows) {
-            jobs.push(InklingDraftContext(self.spec_rows));
-        }
-        let mut widths = vec![1, self.spec_rows.max(1)];
-        widths.dedup();
-        for bucket in crate::engine::graph_shared::step_buckets(self.max_chunks) {
-            for &rows in &widths {
-                if !self.step_recipes.contains_key(&(rows, bucket)) {
-                    jobs.push(InklingStep { rows, bucket, sampled: false });
-                }
-                if self.samp_ready && !self.step_samp_recipes.contains_key(&(rows, bucket)) {
-                    jobs.push(InklingStep { rows, bucket, sampled: true });
-                }
-            }
-            jobs.extend(self.mtp_block_jobs(bucket));
-            if let Some(rt) = &self.lanes {
-                for b in 2..=rt.n {
-                    for &rows in &widths {
-                        let ts = vec![rows; b];
-                        let keep_taps = self.mtp.is_some() && rows > 1;
-                        if !rt.step_recipes.contains_key(&lanes::BatchedStepKey {
-                            ts: ts.clone(),
-                            nch: bucket,
-                            sampled: false,
-                            keep_taps,
-                        }) {
-                            jobs.push(Lane(ts.clone(), bucket, false));
-                        }
-                        if self.samp_ready
-                            && !rt.step_recipes.contains_key(&lanes::BatchedStepKey {
-                                ts: ts.clone(),
-                                nch: bucket,
-                                sampled: true,
-                                keep_taps,
-                            })
-                        {
-                            jobs.push(Lane(ts, bucket, true));
-                        }
-                    }
-                }
-            }
-        }
-        jobs
-    }
-
-    pub(super) fn prepare_decode_recipe(
-        &self,
-        job: &super::DecodeRecipe,
-    ) -> Result<super::PreparedDecodeRecipe, String> {
-        super::recipe_prepare::prepare(
-            || self.describe_decode_recipe(job),
-            &self.dev,
-            &self.cache,
-            &self.driver_version,
-        )
-    }
-
-    fn describe_decode_recipe(&self, job: &super::DecodeRecipe) -> Result<GraphBuilder, String> {
-        use super::DecodeRecipe::*;
-        Ok(match job {
-            InklingStep { rows, bucket, sampled: true } => {
-                try_build_step_graph_samp(&self.dims, self.max_ctx, *bucket, *rows, &self.samp_elf_hashes)?
-            }
-            InklingStep { rows, bucket, sampled: false } => {
-                try_build_step_graph(&self.dims, self.max_ctx, *bucket, *rows, &self.elf_hashes)?
-            }
-            Lane(ts, bucket, sampled) => {
-                let hashes = if *sampled {
-                    &self.samp_elf_hashes
-                } else {
-                    &self.elf_hashes
-                };
-                let keep_taps =
-                    self.mtp.is_some() && ts.first().copied().unwrap_or(1) > 1;
-                let cap = self
-                    .lanes
-                    .as_ref()
-                    .and_then(|rt| self.dims.routed.then_some(rt.plan.routed_plan_cap));
-                lanes::try_build_batched_step_graph_with_cap(
-                    &self.dims,
-                    self.max_ctx,
-                    *bucket,
-                    ts,
-                    hashes,
-                    *sampled,
-                    keep_taps,
-                    cap,
-                )?
-            }
-            InklingDraft(bucket, sampled) => self.mtp_block_graph(*bucket, *sampled),
-            InklingDraftContext(rows) => self.mtp_ctx_graph(*rows),
-            InklingSampledHead => build_head_graph_samp(&self.dims, &self.samp_elf_hashes),
-            _ => return Err("invalid Inkling 2 decode recipe key".into()),
-        })
-    }
-
-    fn compile(&self, gb: &GraphBuilder, what: &str) -> Result<CompiledRecipe, String> {
-        graph_shared::compile_bound(gb, &self.dev, &self.cache, &self.driver_version, self.verbose, what)
-    }
-
-    /// Pre-validates the one binding list of a decode-step recipe.
-    fn prepare_step(&self, r: &CompiledRecipe) -> Result<PreparedLaunch, String> {
-        self.prepare_step_parity(r, 0)
-    }
-
-    /// Parity `p` of a step recipe: parity 1 reads its token from the buffer parity 0 wrote
-    /// its token to (and the second cursor), so it can be enqueued before that token is read.
-    fn prepare_step_parity(
-        &self,
-        r: &CompiledRecipe,
-        parity: usize,
-    ) -> Result<PreparedLaunch, String> {
-        self.prepare_step_slot(r, parity, |_| {})
-    }
-
-    /// [`Self::prepare_step_parity`] with `bind` applied to the pool last (the step taps bind
-    /// their slot's buffers).
-    fn prepare_step_slot(
-        &self,
-        r: &CompiledRecipe,
-        parity: usize,
-        bind: impl FnOnce(&mut BTreeMap<String, u64>),
-    ) -> Result<PreparedLaunch, String> {
-        let mut pool = BTreeMap::new();
-        for (k, &v) in &self.weights_addr {
-            pool.insert(k.clone(), v);
-        }
-        for (k, &(v, _)) in &self.kv_addr {
-            pool.insert(k.clone(), v);
-        }
-        for (k, &(v, _)) in &self.step_act_addr {
-            pool.insert(k.clone(), v);
-        }
-        if parity == 1 {
-            let ids = self.step_act_addr.get("ids").ok_or("missing step 'ids'")?.0;
-            let tokens = self
-                .step_act_addr
-                .get("tokens")
-                .ok_or("missing step 'tokens'")?
-                .0;
-            let cursor_b = self
-                .step_act_addr
-                .get("cursor_b")
-                .ok_or("missing step 'cursor_b'")?
-                .0;
-            pool.insert("ids".into(), tokens);
-            pool.insert("tokens".into(), ids);
-            pool.insert("cursor".into(), cursor_b);
-        }
-        bind(&mut pool);
-        let exact = select_exact_bindings(r, &pool)?;
-        r.prepare_launch(&exact)
-            .map_err(|e| format!("prepare decode step launch: {e}"))
-    }
-
-    fn ensure_step(&mut self, rows: u64, bucket: u64) -> Result<(), String> {
-        self.ensure_step_mode(rows, bucket, false)
-    }
-
-    fn ensure_step_mode(&mut self, rows: u64, bucket: u64, sampled: bool) -> Result<(), String> {
-        if sampled && self.samp_ready {
-            if self.step_samp_recipes.contains_key(&(rows, bucket)) {
-                return Ok(());
-            }
-            let gb = self.describe_decode_recipe(&super::DecodeRecipe::InklingStep { rows, bucket, sampled: true })?;
-            let r = self.compile(
-                &gb,
-                &format!("sampled decode step ({rows} rows, {bucket} chunks)"),
-            )?;
-            let prepared = self.prepare_step(&r)?;
-            if rows == 1 {
-                let ahead = [
-                    self.prepare_step_parity(&r, 0)?,
-                    self.prepare_step_parity(&r, 1)?,
-                ];
-                self.step_samp_fb.insert((rows, bucket), ahead);
-            }
-            self.step_samp_recipes.insert((rows, bucket), (r, prepared));
-            return Ok(());
-        }
-        if self.step_recipes.contains_key(&(rows, bucket)) {
-            return Ok(());
-        }
-        let gb = self.describe_decode_recipe(&super::DecodeRecipe::InklingStep { rows, bucket, sampled: false })?;
-        let r = self.compile(&gb, &format!("decode step ({rows} rows, {bucket} chunks)"))?;
-        let prepared = self.prepare_step(&r)?;
-        if rows == 1 {
-            let ahead = [
-                self.prepare_step_parity(&r, 0)?,
-                self.prepare_step_parity(&r, 1)?,
-            ];
-            self.step_fb.insert((rows, bucket), ahead);
-        }
-        self.step_recipes.insert((rows, bucket), (r, prepared));
-        Ok(())
-    }
-
-    /// Builds the enqueue-ahead bindings of a one-row bucket (greedy or on-card sampled).
-    fn ensure_step_fb_mode(&mut self, bucket: u64, sampled: bool) -> Result<(), String> {
-        if sampled {
-            if self.step_samp_fb.contains_key(&(1, bucket)) {
-                return Ok(());
-            }
-            self.ensure_step_mode(1, bucket, true)?;
-            if !self.step_samp_fb.contains_key(&(1, bucket)) {
-                let ahead = [
-                    self.prepare_step_parity(&self.step_samp_recipes[&(1, bucket)].0, 0)?,
-                    self.prepare_step_parity(&self.step_samp_recipes[&(1, bucket)].0, 1)?,
-                ];
-                self.step_samp_fb.insert((1, bucket), ahead);
-            }
-            return Ok(());
-        }
-        if self.step_fb.contains_key(&(1, bucket)) {
-            return Ok(());
-        }
-        self.ensure_step_mode(1, bucket, false)?;
-        if !self.step_fb.contains_key(&(1, bucket)) {
-            let ahead = [
-                self.prepare_step_parity(&self.step_recipes[&(1, bucket)].0, 0)?,
-                self.prepare_step_parity(&self.step_recipes[&(1, bucket)].0, 1)?,
-            ];
-            self.step_fb.insert((1, bucket), ahead);
-        }
-        Ok(())
-    }
-
-    /// Enqueue-ahead `K = 0` decode (greedy, or sampled with the on-card sampler): the next step
-    /// is queued while the current one runs and reads its token on the card (parity bindings).
-    /// Whether a request may take this loop, and when one more step may be queued, is
-    /// `verified/step_ahead.bend` — the same laws the Qwen and Gemma loops use. Sampled requests
-    /// wait for `step_k0_hold` tokens (`--k0-hold`) before queuing a second step so short answers
-    /// end without draining an extra step. A step queued behind the one that ends the answer runs
-    /// to its end and its token is dropped; its row is still written, so prefix-reuse accounting
-    /// (`reuse.will_write`) happens at launch, not at collection.
-    #[allow(clippy::too_many_arguments)]
-    fn decode_ahead(
-        &mut self,
-        prompt_len: usize,
-        params: &GenParams,
-        budget: &mut SequenceBudget,
-        is_eos: &impl Fn(i32) -> bool,
-        is_cancelled: &impl Fn() -> bool,
-        on_token: &mut impl FnMut(i32),
-        generated: &mut Vec<i32>,
-        first_tok: i32,
-        sampled: bool,
-    ) -> Result<(usize, f64, bool, bool), String> {
-        let ids = self.step_act_addr["ids"].0;
-        let tokens = self.step_act_addr["tokens"].0;
-        let cursor = self.step_act_addr["cursor"].0;
-        let cursor_b = self.step_act_addr["cursor_b"].0;
-        let tok_out = [tokens, ids];
-        let cur = [cursor, cursor_b];
-        let hold = if sampled { self.step_k0_hold } else { 0 };
-        // a bucket compiled on first use is not decode time
-        self.ensure_step_fb_mode(
-            step_bucket(
-                (prompt_len as u64 + 1).div_ceil(IK_CHUNK),
-                self.max_chunks,
-            ),
-            sampled,
-        )?;
-        let mk = |eng: &Self| {
-            eng.dev
-                .create_event(false)
-                .map_err(|e| format!("create step event: {e}"))
-        };
-        let mut events = [mk(self)?, mk(self)?];
-        {
-            let buf = self.stage_io.as_mut_slice();
-            buf[0..4].copy_from_slice(&first_tok.to_le_bytes());
-            buf[64..68].copy_from_slice(&(prompt_len as i32).to_le_bytes());
-            self.dev
-                .copy_h2d_pinned_batch_sync(&self.stage_io, &[(0, 4, ids), (64, 4, cursor)])
-                .map_err(|e| format!("write first step inputs H2D: {e}"))?;
-        }
-        let t0 = Instant::now();
-        let mut compile_ms = 0.0f64;
-        let mut steps = 0usize;
-        let mut launched = 0usize;
-        let mut p = 0usize;
-        let mut eos = false;
-        let mut cancel = false;
-        // (parity, bucket, the taps' launch, cursor) of each queued step, oldest first
-        let mut flights: std::collections::VecDeque<(usize, u64, Option<insight_rt::Launch>, u64)> =
-            std::collections::VecDeque::new();
-        let res = (|| -> Result<(), String> {
-            loop {
-                while crate::verified::step_ahead_may_launch(
-                    flights.len() as u64,
-                    budget.remaining(),
-                    steps as u64,
-                    hold,
-                    2,
-                ) {
-                    if is_cancelled() {
-                        cancel = true;
-                        break;
-                    }
-                    let cursor_val = (prompt_len + launched) as u64;
-                    let bucket = step_bucket((cursor_val + 1).div_ceil(IK_CHUNK), self.max_chunks);
-                    // a bucket compiled on first use is not decode time (as in the plain loop)
-                    let t_rec = Instant::now();
-                    self.ensure_step_fb_mode(bucket, sampled)?;
-                    compile_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
-                    if launched > 0 {
-                        // the last step that read this cursor (two launches back) is collected
-                        self.write_i32_scalar(cur[p], cursor_val as i32)?;
-                    }
-                    // reuse: every launched row is written, collected or not
-                    self.reuse.will_write(cursor_val + 1);
-                    // step taps: the launch is counted before it is submitted
-                    let pick = self.step_pick(1, bucket, sampled, Some(p))?;
-                    let tl = insight_rt::last(self);
-                    let (recipe, prep) = self.step_launch(pick);
-                    let (d, lmax) = (&self.dims, self.max_ctx);
-                    self.live
-                        .launch_begin_with(readout::step_key(1, bucket, None), || {
-                            readout::verify(d, lmax, 1, bucket)
-                        });
-                    recipe
-                        .launch_prepared(&self.dev, prep)
-                        .map_err(|e| {
-                            format!("launch decode step {launched} (cursor={cursor_val}): {e}")
-                        })?;
-                    self.live.launch_submitted();
-                    events[p]
-                        .record_compute(&self.dev)
-                        .map_err(|e| format!("record step event: {e}"))?;
-                    flights.push_back((p, bucket, tl, cursor_val));
-                    p ^= 1;
-                    launched += 1;
-                }
-                let Some((fp, _bucket, tl, cursor_val)) = flights.pop_front() else {
-                    break;
-                };
-                if cancel {
-                    flights.push_front((fp, _bucket, tl, cursor_val));
-                    break;
-                }
-                events[fp]
-                    .synchronize()
-                    .map_err(|e| format!("wait decode step {steps}: {e}"))?;
-                let tok = self.read_i32_scalar(tok_out[fp])?;
-                // the step read the token before it (the first one, or the last step's)
-                let tok_in = generated.last().copied().unwrap_or(first_tok);
-                insight_rt::step(self, insight_rt::Path::K0, tl, 1, cursor_val, &[tok_in], &[tok])?;
-                steps += 1;
-                budget.record_emitted(1);
-                generated.push(tok);
-                self.live.step(1, 0, 0);
-                on_token(tok);
-                if params.stop_on_eos && is_eos(tok) {
-                    eos = true;
-                    break;
-                }
-                if budget.remaining() == 0 {
-                    break;
-                }
-            }
-            Ok(())
-        })();
-        // never return with a launch queued: a queued step runs to its end, token dropped
-        if !flights.is_empty() {
-            let drained = self.sync_compute("drain decode steps");
-            res.and(drained)?;
-        } else {
-            res?;
-        }
-        let _ = &mut events;
-        Ok((
-            steps,
-            (t0.elapsed().as_secs_f64() * 1000.0 - compile_ms).max(0.0),
-            eos,
-            cancel,
-        ))
-    }
-
-    fn ensure_head_samp(&mut self) -> Result<f64, String> {
-        if self.head_samp.is_some() {
-            return Ok(0.0);
-        }
-        let t0 = Instant::now();
-        let gb = self.describe_decode_recipe(&super::DecodeRecipe::InklingSampledHead)?;
-        let r = self.compile(&gb, "sampled head")?;
-        self.head_samp = Some(r);
-        Ok(t0.elapsed().as_secs_f64() * 1000.0)
-    }
-
-    fn ensure_embed(&mut self, t: u64) -> Result<(), String> {
-        if !self.embed_recipes.contains_key(&t) {
-            let gb = build_embed_graph(&self.dims, t, &self.elf_hashes);
-            let r = self.compile(&gb, &format!("embed T={t}"))?;
-            self.embed_recipes.insert(t, r);
-        }
-        Ok(())
-    }
-
-    fn ensure_final(&mut self, t: u64) -> Result<(), String> {
-        if !self.final_recipes.contains_key(&t) {
-            let gb = build_final_graph(&self.dims, t, &self.elf_hashes);
-            let r = self.compile(&gb, &format!("final mix T={t}"))?;
-            self.final_recipes.insert(t, r);
-        }
-        Ok(())
-    }
-
-    fn ensure_app(&mut self, kind: IkKind, t: u64, nch: u64) -> Result<(), String> {
-        let key = (kind, t, if kind.sliding { 0 } else { nch });
-        if !self.app_recipes.contains_key(&key) {
-            let gb = try_build_app_graph(&self.dims, kind, t, self.max_ctx, nch, &self.elf_hashes)?;
-            let r = self.compile(&gb, &format!("prefill application {} T={t} C={nch}", kind.tag()))?;
-            self.app_recipes.insert(key, r);
-        }
-        Ok(())
-    }
-
-    /// The row buffer that holds source `s` of the wiring during a prefill tile.
-    fn src_buf(&self, s: usize) -> u64 {
-        self.pf_buf[self.buf_of_src[s]]
-    }
-
-    /// Launches application `a` of a prefill tile of `t` rows (`nch`: chunks a global layer reads).
-    fn launch_prefill_app(&mut self, a: usize, t: u64, nch: u64) -> Result<(), String> {
-        let app = self.dims.apps[a];
-        let kind = IkKind {
-            sliding: app.sliding,
-            msgs: app.msgs,
-            expert_fmt: self.dims.routed.then(|| self.dims.layer_fmt[app.layer]),
-        };
-        let nkey = if kind.sliding { 0 } else { nch };
-        let fresh = !matches!(&self.pf_prepared[a], Some((pt, pn, _)) if *pt == t && *pn == nkey);
-        if fresh {
-            let recipe = &self.app_recipes[&(kind, t, nkey)];
-            let w = &self.dims.wires[a];
-            let mut pool = self.pf_scratch.clone();
-            pool.insert("x_in".into(), self.src_buf(w.x_in));
-            pool.insert("A_out".into(), self.src_buf(a + 1));
-            pool.insert("cursor".into(), self.pf_cursor);
-            pool.insert("tau".into(), self.weights_addr["tau"]);
-            for i in 0..IK_MAX_STATES as usize {
-                let addr = match w.attn_states.get(i) {
-                    Some(&s) => self.src_buf(s),
-                    None => self.pf_dummy[i],
-                };
-                pool.insert(format!("S{i}"), addr);
-            }
-            if kind.msgs {
-                for i in 0..IK_MAX_STATES as usize {
-                    let addr = match w.msg_states.get(i) {
-                        Some(&s) => self.src_buf(s),
-                        None => self.pf_dummy[IK_MAX_STATES as usize + i],
-                    };
-                    pool.insert(format!("P{i}"), addr);
-                }
-                let prev = w
-                    .msg_prev
-                    .ok_or_else(|| format!("application {a} has messages but no previous pass"))?;
-                pool.insert("ph".into(), self.src_buf(prev));
-                pool.insert("ctl_msg".into(), self.weights_addr["ctl_msg"]);
-            }
-            // the layer's weights and the application's state and control words, under their
-            // generic names
-            let lp = format!("L{}_", app.layer);
-            for (name, &addr) in self
-                .weights_addr
-                .range(lp.clone()..)
-                .take_while(|(name, _)| name.starts_with(&lp))
-            {
-                pool.insert(format!("L_{}", &name[lp.len()..]), addr);
-            }
-            if let Some(&addr) = self.weights_addr.get("ik_nvfp4_lut") {
-                pool.insert("ik_nvfp4_lut".into(), addr);
-            }
-            let ap = format!("A{a}_");
-            for (name, &addr) in self
-                .weights_addr
-                .range(ap.clone()..)
-                .take_while(|(name, _)| name.starts_with(&ap))
-            {
-                pool.insert(format!("A_{}", &name[ap.len()..]), addr);
-            }
-            for (name, &(addr, _)) in self
-                .kv_addr
-                .range(ap.clone()..)
-                .take_while(|(name, _)| name.starts_with(&ap))
-            {
-                pool.insert(format!("A_{}", &name[ap.len()..]), addr);
-            }
-            let exact = select_exact_bindings(recipe, &pool)?;
-            let prepared = recipe
-                .prepare_launch(&exact)
-                .map_err(|e| format!("prepare prefill application {a} T={t}: {e}"))?;
-            self.pf_prepared[a] = Some((t, nkey, prepared));
-        }
-        let recipe = &self.app_recipes[&(kind, t, nkey)];
-        let prepared = &self.pf_prepared[a].as_ref().expect("prepared above").2;
-        recipe
-            .launch_prepared(&self.dev, prepared)
-            .map_err(|e| format!("launch prefill application {a} T={t} C={nch}: {e}"))
-    }
-
-    /// Before launch `st.launches` of the prefill tile loop: the trace windows of
-    /// `--profile-steps pA-B` open and close here.
-    fn prof_before(&mut self, st: &mut IkPrefill) -> Result<(), String> {
-        if let Some(p) = self.prof.as_mut() {
-            p.before_launch(&self.dev, st.launches, true)?;
-        }
-        st.launches += 1;
-        Ok(())
-    }
-
-    fn sync_compute(&self, what: &str) -> Result<(), String> {
-        graph_shared::sync_compute(&self.dev, what)
-    }
-
-    fn write_i32_scalar(&mut self, hbm_addr: u64, val: i32) -> Result<(), String> {
-        graph_shared::write_i32_scalar(&self.dev, &mut self.stage_io, hbm_addr, val)
-    }
-
-    fn read_i32_scalar(&mut self, hbm_addr: u64) -> Result<i32, String> {
-        graph_shared::read_i32_scalar(&self.dev, &mut self.stage_io, hbm_addr)
-    }
-
-    /// Samples from a logits row on the card: the row is read back, the soft cap is applied in
-    /// f32 as the reference does, and the host sampler draws from the rows the model can emit.
-    fn sample_from_logits(
-        &mut self,
-        logits_hbm: u64,
-        params: &GenParams,
-        seq_pos: u32,
-    ) -> Result<i32, String> {
-        self.sample_logits_row(logits_hbm, 0, params, seq_pos)
-    }
-
-    fn dev_sample_params(&self, params: &GenParams) -> crate::sampler::DevSampleParams {
-        SampleParams {
-            temperature: params.temperature,
-            top_k: params.top_k,
-            top_p: params.top_p,
-            min_p: params.min_p,
-            seed: params.seed,
-            coupled: params.coupled,
-            draft_trunc: params.draft_trunc,
-        }
-        .to_dev(self.dims.vocab_out)
-    }
-
-    /// Uploads sampler parameters and starting sequence position (`prompt_len - 1`) once per
-    /// sampled request before prefill starts.
-    fn begin_samp_request(&mut self, params: &GenParams, prompt_len: usize) -> Result<(), String> {
-        let d = self.dev_sample_params(params);
-        let (af, ai, ap) = (
-            self.step_act_addr[crate::engine::sampler::SAMP_F].0,
-            self.step_act_addr[crate::engine::sampler::SAMP_I].0,
-            self.step_act_addr[crate::engine::sampler::SAMP_POS0].0,
-        );
-        graph_shared::upload_sampler_params(&self.dev, &mut self.stage_io, &d, [af, ai, ap], prompt_len)
-    }
-
-    /// [`Self::sample_from_logits`] for row `row` of a logits tensor of several rows (fallback
-    /// when on-card sampling is unavailable).
-    fn sample_logits_row(
-        &mut self,
-        logits_hbm: u64,
-        row: usize,
-        params: &GenParams,
-        seq_pos: u32,
-    ) -> Result<i32, String> {
-        let bf16 = self.read_logits_row(logits_hbm, row, seq_pos)?;
-        let dev_sp = self.dev_sample_params(params);
-        Ok(sample_row(&bf16, &dev_sp, 0, seq_pos, true).token as i32)
-    }
-
-    /// Row `row` of the logits tensor at `logits_hbm` (input position `seq_pos`), read back over
-    /// the tokens the model can emit, with the soft cap applied as the reference does.
-    fn read_logits_row(&mut self, logits_hbm: u64, row: usize, seq_pos: u32) -> Result<Vec<u16>, String> {
-        let vocab = self.dims.vocab_out as usize;
-        let bytes = vocab * 2;
-        let logits_hbm = logits_hbm + (row as u64) * self.dims.vocab_pad * 2;
-        self.dev
-            .copy_d2h_pinned_sync(logits_hbm, &mut self.stage_io, bytes)
-            .map_err(|e| format!("read logits D2H: {e}"))?;
-        let raw = &self.stage_io.as_slice()[..bytes];
-        let cap = self.dims.logit_softcap;
-        let mut bf16: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&ch| u16::from_le_bytes(ch)).collect();
-        // `--circuit-breaker`: a NaN or an infinity in a row the host read ends the request (the
-        // row as the card wrote it: the soft cap below would turn an infinity into the cap)
-        if let Some(crate::circuit_breaker::Verdict::End(msg)) =
-            self.breaker.as_ref().map(|b| b.logits(&bf16, u64::from(seq_pos)))
-        {
-            return Err(msg);
-        }
-        graph_shared::softcap_bf16(&mut bf16, cap);
-        Ok(bf16)
-    }
-
-    /// Writes every tensor of the one-row decode step (as the last launch left it) to `dir`.
-    fn dump_step(&mut self, dir: &std::path::Path) -> Result<(), String> {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-        let cap = self.stage_io.as_slice().len();
-        // the activations, and the head of every K / V state and history ring
-        let list: Vec<(String, u64, u64)> = self
-            .step_act_addr
-            .iter()
-            .map(|(n, &(a, b))| (n.clone(), a, b))
-            .chain(
-                self.kv_addr
-                    .iter()
-                    .map(|(n, &(a, b))| (n.clone(), a, b.min(64 << 20))),
-            )
-            .collect();
-        for (name, addr, bytes) in list {
-            let mut out = Vec::with_capacity(bytes as usize);
-            let mut off = 0u64;
-            while off < bytes {
-                let n = ((bytes - off) as usize).min(cap);
-                self.dev
-                    .copy_d2h_pinned_sync(addr + off, &mut self.stage_io, n)
-                    .map_err(|e| format!("dump '{name}': {e}"))?;
-                out.extend_from_slice(&self.stage_io.as_slice()[..n]);
-                off += n as u64;
-            }
-            std::fs::write(dir.join(format!("{name}.bin")), &out)
-                .map_err(|e| format!("write dump '{name}': {e}"))?;
-        }
-        Ok(())
-    }
-
-    /// Runs one pass of the decode step over `toks` at positions `cursor ..` (the recipe of
-    /// `toks.len()` rows must be compiled) and returns each row's arg-max token. `mark`: the
-    /// pass is the live record's launch (readout: a drafter's step marks its group itself).
-    fn run_rows(
-        &mut self,
-        toks: &[i32],
-        cursor: u64,
-        bucket: u64,
-        mark: bool,
-        sampled: bool,
-    ) -> Result<Vec<i32>, String> {
-        let rows = toks.len();
-        // reuse: every row of the pass is written, accepted or not
-        self.reuse.will_write(cursor + rows as u64);
-        let (ids, cur, tokens) = (
-            self.step_act_addr["ids"].0,
-            self.step_act_addr["cursor"].0,
-            self.step_act_addr["tokens"].0,
-        );
-        let buf = self.stage_io.as_mut_slice();
-        for (k, &t) in toks.iter().enumerate() {
-            buf[k * 4..k * 4 + 4].copy_from_slice(&t.to_le_bytes());
-        }
-        let coff = (rows * 4).next_multiple_of(64);
-        buf[coff..coff + 4].copy_from_slice(&(cursor as i32).to_le_bytes());
-        self.dev
-            .copy_h2d_pinned_batch_sync(&self.stage_io, &[(0, rows * 4, ids), (coff, 4, cur)])
-            .map_err(|e| format!("write step inputs H2D: {e}"))?;
-        // step taps: the launch is counted before it is submitted (the caller reports the step)
-        let pick = self.step_pick(rows as u64, bucket, sampled, None)?;
-        if mark {
-            // readout: the byte model of this pass (built once per recipe shape)
-            let (d, lmax, r) = (&self.dims, self.max_ctx, rows as u64);
-            self.live
-                .launch_begin_with(readout::step_key(r, bucket, None), || {
-                    readout::verify(d, lmax, r, bucket)
-                });
-        }
-        let (recipe, prepared) = self.step_launch(pick);
-        recipe
-            .launch_prepared(&self.dev, prepared)
-            .map_err(|e| format!("launch decode step (cursor={cursor}, {rows} rows): {e}"))?;
-        if mark {
-            self.live.launch_submitted();
-        }
-        self.sync_compute("decode step")?;
-        self.dev
-            .copy_d2h_pinned_sync(tokens, &mut self.stage_io, rows * 4)
-            .map_err(|e| format!("read step tokens D2H: {e}"))?;
-        Ok(self.stage_io.as_slice()[..rows * 4]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| i32::from_le_bytes(*c))
-            .collect())
-    }
-
-    /// Runs one decode step for `tok` at position `cursor` and returns the next token.
-    fn run_step(
-        &mut self,
-        tok: i32,
-        cursor: u64,
-        bucket: u64,
-        params: &GenParams,
-    ) -> Result<i32, String> {
-        // (a host-picked request takes the card's argmax here and picks again on the host)
-        let sampled_card = params.temperature > 0.0 && self.samp_ready && !params.host_picked();
-        let tok = self.run_rows(&[tok], cursor, bucket, true, sampled_card)?[0];
-        // after a circuit breaker's nudge the host samples the row, hotter (not with the card's
-        // sampler, whose parameters are on the card)
-        let nudges = self.breaker.as_ref().map_or(0, |b| b.nudges());
-        if nudges > 0 && !sampled_card {
-            let mut p = params.clone();
-            p.temperature = crate::circuit_breaker::nudged(p.temperature, 1.0, nudges).0;
-            let logits = self.step_act_addr["logits"].0;
-            return self.sample_from_logits(logits, &p, cursor as u32);
-        }
-        if params.temperature > 0.0 && !self.samp_ready && !params.host_picked() {
-            let logits = self.step_act_addr["logits"].0;
-            self.sample_from_logits(logits, params, cursor as u32)
-        } else {
-            if sampled_card && params.sample_check {
-                self.sample_check(self.step_act_addr["logits"].0, params, cursor as u32, tok)?;
-            }
-            Ok(tok)
-        }
-    }
-
-    /// `--sample-check`: samples the raw logits row at `logits_hbm` on the host with the card's
-    /// parameters and counts whether the card's pick `card_tok` differs.
-    fn sample_check(&mut self, logits_hbm: u64, params: &GenParams, seq_pos: u32, card_tok: i32) -> Result<(), String> {
-        let host = self.sample_from_logits(logits_hbm, params, seq_pos)?;
-        self.samp_check_rows += 1;
-        if host != card_tok {
-            self.samp_check_bad += 1;
-        }
-        Ok(())
-    }
-
-    /// Logprobs: `token`'s entry from the row at `logits_hbm` (synchronised), soft-capped as the
-    /// host sampler caps it, to the request's tap (nothing when it does not ask).
-    fn push_logprob(&mut self, logits_hbm: u64, params: &GenParams, token: i32) -> Result<(), String> {
-        let sp = self.dev_sample_params(params);
-        graph_shared::push_synced_logprob(
-            &self.dev,
-            &mut self.stage_io,
-            params.logprobs.as_ref(),
-            logits_hbm,
-            self.dims.vocab_out,
-            self.dims.logit_softcap,
-            &sp,
-            token,
-        )
-    }
-
-    /// Reads back the raw logits of the first `rows` rows of the last step pass.
-    fn read_step_logits(&mut self, rows: usize) -> Result<Vec<u8>, String> {
-        let row_bytes = self.dims.vocab_pad as usize * 2;
-        let addr = self.step_act_addr["logits"].0;
-        let cap = self.stage_io.as_slice().len() / row_bytes * row_bytes;
-        let total = rows * row_bytes;
-        let mut out = Vec::with_capacity(total);
-        while out.len() < total {
-            let n = (total - out.len()).min(cap);
-            self.dev
-                .copy_d2h_pinned_sync(addr + out.len() as u64, &mut self.stage_io, n)
-                .map_err(|e| format!("read logits D2H: {e}"))?;
-            out.extend_from_slice(&self.stage_io.as_slice()[..n]);
-        }
-        Ok(out)
-    }
-
-    /// Debug check behind `GAUDIUM_IK_VERIFY_CHECK`: runs the tokens of a finished greedy request
-    /// again in passes of `rows` rows and compares every row's logits with the one-row step's.
-    fn verify_check_run(
-        &mut self,
-        prompt_len: usize,
-        generated: &[i32],
-        step_logits: &[Vec<u8>],
-    ) -> Result<(), String> {
-        let rows = self.verify_check as usize;
-        let row_bytes = self.dims.vocab_pad as usize * 2;
-        let (mut passes, mut bad_tokens, mut bad_rows, mut bad_values) = (0u64, 0u64, 0u64, 0u64);
-        let mut pass_ms = 0.0f64;
-        let mut b = 0usize;
-        // step i reads generated[i] at position prompt_len + i and gives generated[i + 1]
-        while b + rows < generated.len() && b + rows <= step_logits.len() {
-            let cursor = (prompt_len + b) as u64;
-            let bucket = step_bucket((cursor + rows as u64).div_ceil(IK_CHUNK), self.max_chunks);
-            self.ensure_step(rows as u64, bucket)?;
-            let t0 = Instant::now();
-            let got = self.run_rows(&generated[b..b + rows], cursor, bucket, false, false)?;
-            insight_rt::stray(self);
-            pass_ms += t0.elapsed().as_secs_f64() * 1000.0;
-            let logits = self.read_step_logits(rows)?;
-            for k in 0..rows {
-                if got[k] != generated[b + k + 1] {
-                    bad_tokens += 1;
-                }
-                let a = &logits[k * row_bytes..(k + 1) * row_bytes];
-                let diff = a
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .zip(step_logits[b + k].as_chunks::<2>().0)
-                    .filter(|(x, y)| x != y)
-                    .count() as u64;
-                if diff > 0 {
-                    bad_rows += 1;
-                    bad_values += diff;
-                }
-            }
-            passes += 1;
-            b += rows;
-        }
-        eprintln!(
-            "[gaudium] VERIFY-CHECK rows={rows}: {passes} passes ({:.2} ms per pass), {} rows; tokens differing from the one-row stream: {bad_tokens}; rows with any differing logit: {bad_rows} ({bad_values} values)",
-            pass_ms / (passes.max(1) as f64),
-            passes * rows as u64
-        );
-        Ok(())
-    }
-
-    /// Speculative decode after the first token: each launch verifies the last token and its
-    /// drafts in one pass of `spec_rows` rows and emits the tokens the pass itself gives up to and
-    /// including the first one a draft missed. Every emitted token is the pass's own arg-max (or
-    /// its own sample at that position), and a pass of several rows gives each row the logits a
-    /// one-row step gives it, so the stream is the `K = 0` stream.
-    #[allow(clippy::too_many_arguments)]
-    fn decode_spec(
-        &mut self,
-        prompt_len: usize,
-        params: &GenParams,
-        budget: &mut SequenceBudget,
-        is_eos: &impl Fn(i32) -> bool,
-        is_cancelled: &impl Fn() -> bool,
-        on_token: &mut impl FnMut(i32),
-        generated: &mut Vec<i32>,
-    ) -> Result<SpecOutcome, String> {
-        let rows = self.spec_rows as usize;
-        let k = rows - 1;
-        // [step] this engine verifies one width: a request may pin only that one
-        crate::engine::option_support::pinned_widths(&[k as u64], params)?;
-        let req = self.requests;
-        let use_mtp = self.mtp.is_some();
-        let oracle = match self.draft.as_ref().map(|s| &s.method) {
-            Some(SpecMethod::Oracle { requests }) => requests.get(req).cloned().unwrap_or_default(),
-            _ if use_mtp => Default::default(),
-            _ => return Err("Inkling 2: no drafter for this request".into()),
-        };
-        if use_mtp {
-            self.mtp_begin_request();
-        }
-        let logits = self.step_act_addr["logits"].0;
-        let mut out = SpecOutcome::default();
-        let mut bucket = 0u64;
-        let t0 = Instant::now();
-        let mut compile_ms = 0.0f64;
-        let sampled_card = params.temperature > 0.0 && self.samp_ready;
-        while budget.remaining() > 0 {
-            if is_cancelled() {
-                out.stopped_by_cancel = true;
-                break;
-            }
-            // the last emitted token is generated[gi]; it sits at position prompt_len + gi
-            let gi = generated.len() - 1;
-            let cursor = (prompt_len + gi) as u64;
-            let room = (self.max_ctx - cursor) as usize;
-            if room < rows {
-                // the pass would write past the context: finish with one-row steps
-                // (reuse: a drafter gets no context for their rows)
-                if use_mtp {
-                    self.reuse.hold_before(cursor as usize);
-                }
-                let b1 = step_bucket((cursor + 1).div_ceil(IK_CHUNK), self.max_chunks);
-                self.ensure_step_mode(1, b1, sampled_card)?;
-                let tok = self.run_step(generated[gi], cursor, b1, params)?;
-                let tl = insight_rt::last(self);
-                insight_rt::step(self, insight_rt::Path::K0, tl, 1, cursor, &[generated[gi]], &[tok])?;
-                out.launches += 1;
-                budget.record_emitted(1);
-                generated.push(tok);
-                self.live.step(1, 0, 0);
-                on_token(tok);
-                if params.stop_on_eos && is_eos(tok) {
-                    out.stopped_by_eos = true;
-                    break;
-                }
-                continue;
-            }
-            let mut toks = vec![generated[gi]];
-            let need = step_bucket((cursor + rows as u64).div_ceil(IK_CHUNK), self.max_chunks);
-            if use_mtp {
-                // drafts of the block drafter anchored on the last emitted token (a recipe
-                // compiled on first use is not decode time)
-                compile_ms += self.mtp_prepare_block(cursor, params.temperature > 0.0)?;
-                // readout: every recipe of the step (the verify pass of this bucket, the
-                // drafter's context pass) is ready before its launch group is timed, so a
-                // first-use compile is never counted as device time
-                let tc = Instant::now();
-                if need != bucket {
-                    self.ensure_step_mode(rows as u64, need, sampled_card)?;
-                    bucket = need;
-                }
-                self.mtp_ensure_ctx(rows as u64, true)?;
-                compile_ms += tc.elapsed().as_secs_f64() * 1000.0;
-                // readout: one step is the drafter's block, the verify pass and the drafter's
-                // context pass; the group is marked from the block's launch on
-                // the verify's bucket: `bucket`, made ready above
-                let vb = bucket;
-                let db = self.mtp_bucket(cursor);
-                let (d, lmax, r, g) = (&self.dims, self.max_ctx, rows as u64, &self.mtp_ref().g);
-                self.live
-                    .launch_begin_with(readout::step_key(r, vb, Some(db)), || {
-                        readout::spec_step(d, lmax, r, vb, Some((g, db)))
-                    });
-                let t_d = Instant::now();
-                let d = self.mtp_draft(generated[gi], cursor, params.temperature > 0.0)?;
-                self.mtp_mut().stats.draft_ms += t_d.elapsed().as_secs_f64() * 1000.0;
-                // the drafts a block yields for this verify are the verified count
-                // (`mtp_draft_count`); the block returns one draft for each of its mask rows
-                let n = self.mtp_ref().g.drafts(k as u64) as usize;
-                let drafts = d.get(..n).ok_or_else(|| {
-                    format!("Inkling 2: the drafter block gave {} drafts, {n} expected", d.len())
-                })?;
-                toks.extend_from_slice(drafts);
-            } else {
-                // drafts of the host oracle: the known continuation, with the marked ones made wrong
-                for j in 0..k {
-                    let Some(&t) = oracle.stream.get(gi + 1 + j) else { break };
-                    let wrong = oracle.corrupt.contains(&(gi + 1 + j));
-                    toks.push(if wrong { (t + 1) % self.dims.vocab_out as i32 } else { t });
-                }
-            }
-            let n_drafts = toks.len() - 1;
-            toks.resize(rows, 0);
-            if need != bucket {
-                let tc = Instant::now();
-                self.ensure_step_mode(rows as u64, need, sampled_card)?;
-                compile_ms += tc.elapsed().as_secs_f64() * 1000.0;
-                bucket = need;
-            }
-            let t_v = Instant::now();
-            let mut got = self.run_rows(&toks, cursor, bucket, !use_mtp, sampled_card)?;
-            let tl = insight_rt::last(self);
-            if params.temperature > 0.0 && !sampled_card {
-                // host-sampler fallback when on-card sampler kernels are absent
-                for r in 0..=n_drafts {
-                    got[r] = self.sample_logits_row(logits, r, params, (cursor + r as u64) as u32)?;
-                    if r == n_drafts || got[r] != toks[r + 1] {
-                        break;
-                    }
-                }
-            }
-            let accepted = chain_accept(&toks[..=n_drafts], &got[..=n_drafts]);
-            if use_mtp {
-                // the drafter's context of the verify's rows, queued behind it (the rows past the
-                // accepted ones sit at or beyond the next anchor: never read, written again when
-                // those positions are committed); the next block's recurrent context is the row
-                // of the last accepted token
-                self.mtp_mut().stats.verify_ms += t_v.elapsed().as_secs_f64() * 1000.0;
-                let t_c = Instant::now();
-                compile_ms += self.mtp_ctx(rows as u64, true)?;
-                self.mtp_mut().stats.ctx_ms += t_c.elapsed().as_secs_f64() * 1000.0;
-                self.mtp_set_frnn(accepted as u64, rows as u64);
-                self.mtp_record(n_drafts, accepted);
-            }
-            out.launches += 1;
-            out.drafted += n_drafts as u64;
-            out.accepted += accepted as u64;
-            let mut emitted = 0u64;
-            for &tok in &got[..=accepted] {
-                if budget.remaining() == 0 {
-                    break;
-                }
-                budget.record_emitted(1);
-                generated.push(tok);
-                on_token(tok);
-                emitted += 1;
-                if params.stop_on_eos && is_eos(tok) {
-                    out.stopped_by_eos = true;
-                    break;
-                }
-            }
-            // step taps: the verify step's emitted rows (each read the token before it)
-            let e = emitted as usize;
-            insight_rt::step(self, insight_rt::Path::Verify, tl, rows as u64, cursor, &toks[..e], &got[..e])?;
-            // readout: the drafter's context pass was queued behind the verify; the step's tokens
-            // are out, so it is synchronised before the step closes (its bytes are charged to this
-            // step, and its time with them)
-            if use_mtp {
-                self.sync_compute("drafter context")?;
-                if self.mtp_ref().calib.is_some() {
-                    self.mtp_calibrate_ctx(rows as u64)?;
-                }
-            }
-            self.live.step(emitted, n_drafts as u64, accepted as u64);
-            if out.stopped_by_eos {
-                break;
-            }
-        }
-        out.decode_ms = (t0.elapsed().as_secs_f64() * 1000.0 - compile_ms).max(0.0);
-        if use_mtp {
-            self.mtp_calibrate_store()?;
-        }
-        if use_mtp && self.verbose {
-            eprintln!("[gaudium] inkling2 drafter: {}", self.mtp_summary());
-        }
-        Ok(out)
-    }
-
-    /// Runs prefill + autoregressive decode, calling `on_token` per generated token. `cancel` is
-    /// checked only between synced launches, so no Synapse launch is ever left queued.
-    pub fn generate_cancellable(
-        &mut self,
-        prompt_ids: &[i32],
-        params: &GenParams,
-        cancel: Option<&AtomicBool>,
-        mut on_token: impl FnMut(i32),
-    ) -> Result<GenReport, String> {
-        if self.is_poisoned() {
-            return Err(
-                "Inkling2 engine is poisoned after a failed stream drain; reload the model".into(),
-            );
-        }
-        self.samp_check_rows = 0;
-        self.samp_check_bad = 0;
-        lanes::activate(self, 0);
-        // vision: the request's images (taken even when the request fails) against its
-        // placeholder rows
-        if let Some(v) = self.vision.as_mut() {
-            v.begin_request(prompt_ids, self.step_prefill)?;
-        }
-        if prompt_ids.is_empty() {
-            return Err("prompt must contain at least 1 token".into());
-        }
-        // penalties, logit_bias and a grammar: the host picks each token from the row it reads
-        // back (`engine::host_pick::Picker`, as the Qwen4 paths), at K=0 (`run_generate_inner`)
-        if let Some(&bad) = prompt_ids
-            .iter()
-            .find(|&&id| id < 0 || (id as u64) >= self.dims.vocab_in)
-        {
-            return Err(format!(
-                "prompt token id {bad} is outside the vocabulary (0..{})",
-                self.dims.vocab_in
-            ));
-        }
-        crate::engine::teacher_force::check_forced_tokens(
-            params.force_tokens.as_deref(),
-            self.dims.vocab_out,
-            params.temperature,
-        )?;
-        let mut budget =
-            SequenceBudget::admit(prompt_ids.len() as u64, Some(params.max_new), self.max_ctx)
-                .map_err(|e| format!("SequenceBudget rejected prompt/max_new: {e:?}"))?;
-
-        let mut eos_ids = self.eos_ids.clone();
-        for &id in &params.extra_eos_ids {
-            if !eos_ids.contains(&id) {
-                eos_ids.push(id);
-            }
-        }
-        let is_eos = |tok: i32| eos_ids.contains(&tok);
-        // `--circuit-breaker`: the request's watcher; a request it ends stops as a cancelled one
-        // does (after its last synced launch), and its tokens go through the loop detector
-        self.breaker = crate::circuit_breaker::Breaker::begin();
-        let breaker = self.breaker.clone();
-        let is_cancelled = || {
-            cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-                || breaker.as_ref().is_some_and(|b| b.ended())
-        };
-        let mut watched = |tok: i32| match &breaker {
-            Some(b) if b.ended() => {}
-            Some(b) if matches!(b.token(tok), crate::circuit_breaker::Verdict::End(_)) => {}
-            _ => on_token(tok),
-        };
-        // step taps: the request's prompt, before its prefill writes the caches (also a request
-        // that asks for no readout)
-        if let Err(e) =
-            insight_rt::begin_request_on(self, 0, prompt_ids, params.insight.clone(), params.steer_ask(), breaker.clone())
-        {
-            self.breaker = None;
-            return Err(e);
-        }
-
-        let method_label = self.live_method_label(params);
-        self.live
-            .begin_request(prompt_ids.len() as u64, &method_label, "");
-        self.live.prefill_progress(0);
-        let res = self.run_generate_inner(
-            prompt_ids,
-            params,
-            &mut budget,
-            &is_eos,
-            &is_cancelled,
-            &mut watched,
-            &method_label,
-        );
-        self.live.end_request();
-        let res = match (res, insight_rt::end_request_on(self, 0)) {
-            (Ok(r), Err(e)) => Err(e).map(|()| r),
-            (r, _) => r,
-        };
-        // a request the breaker ended fails with its reason; a failure it did not cause is
-        // recorded as the guard's fault event
-        let res = match (&breaker, res) {
-            (Some(b), Ok(_)) if b.ended() => {
-                Err(b.why().unwrap_or_else(|| "circuit breaker".into()))
-            }
-            (Some(b), Err(e)) if !b.ended() => {
-                b.fault(&e);
-                Err(e)
-            }
-            (_, r) => r,
-        };
-        self.breaker = None;
-        // reuse: a drafter's last context launch may still be queued; its rows count as held
-        // only once it is known to be in
-        let res = res.and_then(|rep| self.sync_compute("end of request").map(|()| rep));
-        if res.is_ok() && !self.dev.is_undrained() && !self.stage_io.is_empty() {
-            let rep = res.as_ref().expect("checked is_ok");
-            // reuse: the rows of the tokens fed during the decode are held too
-            self.reuse_request_done(prompt_ids.len(), &rep.generated_tokens);
-            return res;
-        }
-        // never leave a launch queued behind an error return, and preserve teardown resources on poison
-        let drain_res = self.dev.sync_all();
-        if drain_res.is_err() {
-            self.dev.mark_undrained();
-        }
-        let drain_ok = drain_res.is_ok() && !self.dev.is_undrained() && !self.stage_io.is_empty();
-        if !drain_ok {
-            if let Some(rt) = self.lanes.as_mut() {
-                rt.drain_failed = crate::verified::ikl_poison_next(rt.drain_failed, false);
-            }
-            self.preserve_resources_for_teardown();
-        }
-        match (res, drain_res) {
-            (Err(e), Err(se)) => Err(format!("{e}; stream drain failed ({se})")),
-            (Ok(_), Err(se)) => Err(format!("stream drain failed ({se})")),
-            (Err(e), Ok(())) => Err(e),
-            (Ok(_), Ok(())) => {
-                Err("Inkling2 engine is poisoned after an unconfirmed stream drain".into())
-            }
-        }
-    }
-
-    /// Prefills `prompt_ids` in tiles and returns the first generated token with the time spent
-    /// on first-use recipe compiles.
-    fn prefill_tiles(
-        &mut self,
-        prompt_ids: &[i32],
-        start: usize,
-        params: &GenParams,
-        is_cancelled: &impl Fn() -> bool,
-    ) -> Result<Option<(i32, f64)>, String> {
-        let mut st = self.prefill_begin(prompt_ids.len(), start);
-        while st.tiles_left() > 0 {
-            if is_cancelled() {
-                return Ok(None);
-            }
-            self.prefill_run_tile(&mut st, prompt_ids)?;
-        }
-        if let Some(p) = self.prof.as_mut() {
-            p.end_phase(&self.dev, st.launches, true)?;
-        }
-        let first_tok = self.prefill_readout(&mut st, prompt_ids, params)?;
-        Ok(Some((first_tok, st.recipe_ms)))
-    }
-
-    /// Starts the prefill of a prompt of `prompt_len` rows whose rows before `start` are taken
-    /// over (prefix reuse). Nothing is launched.
-    pub(super) fn prefill_begin(&self, prompt_len: usize, start: usize) -> IkPrefill {
-        IkPrefill {
-            pos: start,
-            tiles_left: ik_prefill_tiles(
-                start as u64,
-                prompt_len as u64,
-                self.prefill_tile,
-                self.max_ctx,
-                self.max_chunks,
-            ),
-            last_tile: 0,
-            last_valid: 0,
-            recipe_ms: 0.0,
-            head_due: false,
-            begun: false,
-            launches: 0,
-        }
-    }
-
-    /// One prompt tile of `st` (the first also runs the vision tower), synchronised: only the
-    /// active lane's caches carry anything to the next tile.
-    pub(super) fn prefill_run_tile(&mut self, st: &mut IkPrefill, prompt_ids: &[i32]) -> Result<(), String> {
-        if st.tiles_left == 0 {
-            return Err("internal: inkling2 prefill tile past the prompt".into());
-        }
-        let n_apps = self.dims.n_apps;
-        if !st.begun {
-            st.begun = true;
-            // vision: the tower runs first, its features land in the feature buffer
-            self.ikv_run_tower()?;
-            // step taps: the rows taken over hold this prompt's keys
-            if st.pos > 0 {
-                insight_rt::prefill_rows(self, st.pos as u64);
-            }
-        }
-        let pos = st.pos;
-        // `tv` prompt rows run as a tile of `t` rows (a ladder of sizes: the rows past the prompt
-        // are computed, written past the cursor and never read; the next pass writes them again)
-        let (tv, t, nch) = ik_tile_at(
-            pos as u64,
-            (prompt_ids.len() - pos) as u64,
-            self.prefill_tile,
-            self.max_ctx,
-            self.max_chunks,
-        );
-        let end_pos = pos as u64 + t;
-        self.reuse.will_write(end_pos);
-        st.last_tile = t;
-        st.last_valid = tv;
-
-        let t_rec = Instant::now();
-        self.ensure_embed(t)?;
-        for kind in self.dims.kinds() {
-            self.ensure_app(kind, t, nch)?;
-        }
-        st.recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
-
-        let tile_bytes = (t as usize) * 4;
-        self.stage_io.as_mut_slice()[..tile_bytes].fill(0);
-        for (k, &id) in prompt_ids[pos..pos + tv as usize].iter().enumerate() {
-            self.stage_io.as_mut_slice()[k * 4..k * 4 + 4].copy_from_slice(&id.to_le_bytes());
-        }
-        self.dev
-            .copy_h2d_pinned_sync(&self.stage_io, tile_bytes, self.pf_ids)
-            .map_err(|e| format!("upload prefill ids: {e}"))?;
-        self.write_i32_scalar(self.pf_cursor, pos as i32)?;
-
-        // embedding of the tile's rows into the buffer of source 0 (vision: image rows take
-        // their features)
-        self.prof_before(st)?;
-        if !self.ikv_embed_tile(prompt_ids, pos, t)? {
-            let mut pool = self.pf_scratch.clone();
-            for name in ["embed", "w_embed"] {
-                pool.insert(name.to_string(), self.weights_addr[name]);
-            }
-            pool.insert("ids".into(), self.pf_ids);
-            pool.insert("x0".into(), self.src_buf(0));
-            let r = &self.embed_recipes[&t];
-            let bind = select_exact_bindings(r, &pool)?;
-            r.launch_checked(&self.dev, &bind)
-                .map_err(|e| format!("launch embed T={t}: {e}"))?;
-        }
-        for a in 0..n_apps {
-            self.prof_before(st)?;
-            self.launch_prefill_app(a, t, nch)?;
-            if self.cal.is_some() {
-                self.sync_compute("fp8 calibrate")?;
-                let app = &self.dims.apps[a];
-                let cal = self.cal.as_mut().expect("checked");
-                fp8::calibrate_ik_app(
-                    cal,
-                    &self.dev,
-                    &self.dims,
-                    &self.pf_scratch,
-                    a,
-                    app.sliding,
-                    app.msgs,
-                    tv,
-                )?;
-            }
-        }
-        // the tile's launches beyond its applications, as the readout plans them
-        // (`readout::ik_tile_runs_*`): the final mix and norm for a drafter's context pass or the
-        // prompt's last row, the drafter's context of the tile's rows while its taps are in the
-        // tile's buffers, and the head after the last tile
-        let drafter = self.mtp.is_some();
-        let last = pos + tv as usize >= prompt_ids.len();
-        if readout::ik_tile_runs_final(drafter, last) {
-            let t_rec = Instant::now();
-            self.ensure_final(t)?;
-            st.recipe_ms += t_rec.elapsed().as_secs_f64() * 1000.0;
-            self.prof_before(st)?;
-            self.launch_final_mix(t)?;
-        }
-        if readout::ik_tile_runs_ctx(drafter) {
-            st.recipe_ms += self.mtp_ctx(t, false)?;
-        }
-        st.head_due = readout::ik_tile_runs_head(last);
-        self.sync_compute("prefill tile")?;
-        if self.mtp.as_ref().is_some_and(|m| m.calib.is_some()) {
-            self.mtp_calibrate_ctx(tv)?;
-        }
-        st.pos += tv as usize;
-        st.tiles_left -= 1;
-        self.reuse.rows_in(st.pos);
-        // step taps: the tile's key rows are in (synchronised above)
-        insight_rt::prefill_rows(self, st.pos as u64);
-        // readout: the tile's launches (the last one also carries the prompt's readout)
-        let (d, lmax, g) = (&self.dims, self.max_ctx, self.mtp.as_ref().map(|m| &m.g));
-        let last = st.tiles_left == 0;
-        self.live.prefill_tile(
-            st.pos as u64,
-            readout::prefill_tile_launches(d, g.is_some(), last),
-            readout::tile_key(t, nch, g.is_some(), last),
-            || readout::prefill_tile(d, lmax, t, nch, g, last),
-        );
-        Ok(())
-    }
-
-    /// After the prompt's last tile, in the same slice (its final mix ran with it and left the
-    /// rows in shared buffers): the readout of its last row. Returns the first generated token.
-    pub(super) fn prefill_readout(
-        &mut self,
-        st: &mut IkPrefill,
-        prompt_ids: &[i32],
-        params: &GenParams,
-    ) -> Result<i32, String> {
-        if st.tiles_left > 0 || !st.head_due {
-            return Err("internal: inkling2 prefill readout before the prompt's last tile".into());
-        }
-        let hid = self.dims.hid;
-        let (last_tile, last_valid) = (st.last_tile, st.last_valid);
-        if self.mtp.is_some() {
-            // the next block's recurrent context is the prompt's last row
-            self.mtp_set_frnn(last_valid - 1, last_tile);
-        }
-        let sampled_card = params.temperature > 0.0 && self.samp_ready && !params.host_picked();
-        if sampled_card {
-            st.recipe_ms += self.ensure_head_samp()?;
-        }
-        {
-            let mut pool = self.pf_scratch.clone();
-            pool.insert("h_in".into(), self.pf_hfin + ik_tile_last_row(last_valid) * hid * 2);
-            pool.insert("W_head".into(), self.weights_addr["W_head"]);
-            if sampled_card {
-                for (name, _) in crate::engine::sampler::sampler_param_specs() {
-                    pool.insert(name.to_string(), self.step_act_addr[name].0);
-                }
-                let r = self.head_samp.as_ref().expect("head_samp prepared");
-                let bind = select_exact_bindings(r, &pool)?;
-                r.launch_checked(&self.dev, &bind)
-                    .map_err(|e| format!("launch sampled head: {e}"))?;
-            } else {
-                let bind = select_exact_bindings(&self.head, &pool)?;
-                self.head
-                    .launch_checked(&self.dev, &bind)
-                    .map_err(|e| format!("launch head: {e}"))?;
-            }
-        }
-        self.sync_compute("prefill readout")?;
-        if params.temperature > 0.0 && !sampled_card && !params.host_picked() {
-            self.sample_from_logits(
-                self.pf_scratch["logits"],
-                params,
-                (prompt_ids.len() - 1) as u32,
-            )
-        } else {
-            let tok = self.read_i32_scalar(self.pf_scratch["tokens"])?;
-            if sampled_card && params.sample_check {
-                self.sample_check(self.pf_scratch["logits"], params, (prompt_ids.len() - 1) as u32, tok)?;
-            }
-            Ok(tok)
-        }
-    }
-
-    /// Launches the final mix and norm over the prefill tile of `t` rows into `pf_hfin` (the
-    /// recipe must be compiled).
-    fn launch_final_mix(&mut self, t: u64) -> Result<(), String> {
-        let n_apps = self.dims.n_apps;
-        let fin: Vec<usize> = self.dims.fin_states().to_vec();
-        let mut pool = self.pf_scratch.clone();
-        pool.insert("x_in".into(), self.src_buf(n_apps));
-        for i in 0..IK_MAX_STATES as usize {
-            let addr = match fin.get(i) {
-                Some(&s) => self.src_buf(s),
-                None => self.pf_dummy[i],
-            };
-            pool.insert(format!("S{i}"), addr);
-        }
-        for name in ["ctl_fin", "q_fin", "w_final"] {
-            pool.insert(name.to_string(), self.weights_addr[name]);
-        }
-        pool.insert("h_final".into(), self.pf_hfin);
-        let r = &self.final_recipes[&t];
-        let bind = select_exact_bindings(r, &pool)?;
-        r.launch_checked(&self.dev, &bind)
-            .map_err(|e| format!("launch final mix T={t}: {e}"))
-    }
-
-    /// Under teacher forcing, records exact soft-capped f64 NLL of `force_tokens[pos]`,
-    /// logs a `ForkRecord` when `engine_tok` differs, and returns the forced token.
-    fn apply_force(
-        &mut self,
-        params: &GenParams,
-        pos: usize,
-        engine_tok: i32,
-        logits_hbm: u64,
-        forcing: &mut crate::engine::teacher_force::Forcing,
-    ) -> Result<i32, String> {
-        let Some(forced) = crate::engine::teacher_force::Forcing::forced_at(params, pos) else {
-            return Ok(engine_tok);
-        };
-        let bytes = self.dims.vocab_out as usize * 2;
-        self.dev
-            .copy_d2h_pinned_sync(logits_hbm, &mut self.stage_io, bytes)
-            .map_err(|e| format!("read logits D2H (teacher force): {e}"))?;
-        Ok(forcing.record(pos, engine_tok, forced, &self.stage_io.as_slice()[..bytes], self.dims.logit_softcap))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_generate_inner(
-        &mut self,
-        prompt_ids: &[i32],
-        params: &GenParams,
-        budget: &mut SequenceBudget,
-        is_eos: &impl Fn(i32) -> bool,
-        is_cancelled: &impl Fn() -> bool,
-        on_token: &mut impl FnMut(i32),
-        method: &str,
-    ) -> Result<GenReport, String> {
-        if let Some(p) = self.prof.as_mut() {
-            p.begin_request();
-        }
-        let t_prefill = Instant::now();
-        let mut generated = Vec::with_capacity(budget.max_new() as usize);
-        let mut forcing = crate::engine::teacher_force::Forcing::default();
-        let mut stopped_by_eos = false;
-        let mut stopped_by_cancel = false;
-        let cancelled_report = |ttft_ms: f64| GenReport {
-            prompt_tokens: prompt_ids.len(),
-            ttft_ms,
-            stopped_by_cancel: true,
-            ..GenReport::default()
-        };
-
-        let sampled_card = params.temperature > 0.0 && self.samp_ready && !params.host_picked();
-        if sampled_card {
-            self.begin_samp_request(params, prompt_ids.len())?;
-        }
-
-        // reuse: where the prefill starts (0: nothing is taken over)
-        let (start, prefix_common) = self.reuse_begin(prompt_ids, params.cache_prompt)?;
-        if start > 0 {
-            self.live.set_cached(start as u64);
-        }
-
-        // ---- PREFILL ----
-        let (mut first_tok, recipe_ms) = if self.step_prefill {
-            // debug: the prompt one row at a time through the decode step
-            let mut tok = 0i32;
-            for (i, &id) in prompt_ids.iter().enumerate() {
-                if is_cancelled() {
-                    return Ok(cancelled_report(t_prefill.elapsed().as_secs_f64() * 1000.0));
-                }
-                let bucket = step_bucket((i as u64 + 1).div_ceil(IK_CHUNK), self.max_chunks);
-                self.ensure_step_mode(1, bucket, sampled_card)?;
-                tok = self.run_step(id, i as u64, bucket, params)?;
-                self.live.prefill_progress(i as u64 + 1);
-            }
-            // step taps: the prompt's rows went through the decode step unreported
-            insight_rt::stray(self);
-            insight_rt::prefill_rows(self, prompt_ids.len() as u64);
-            (tok, 0.0)
-        } else {
-            match self.prefill_tiles(prompt_ids, start, params, is_cancelled)? {
-                Some(v) => v,
-                None => return Ok(cancelled_report(t_prefill.elapsed().as_secs_f64() * 1000.0)),
-            }
-        };
-        if let Some(dir) = self.dump_dir.clone() {
-            self.dump_step(&dir)?;
-        }
-
-        let ttft_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
-        let prefilled = prompt_ids.len() - start;
-        let prefill_tok_s = (prefilled as f64) / ((ttft_ms - recipe_ms).max(1e-6) / 1000.0);
-        if self.verbose {
-            eprintln!(
-                "[gaudium] inkling2 prefill: {} tok ({start} taken over), tiles of <= {} rows, {:.1} ms to first token of which {:.1} ms first-use recipe compile/load (excluded from the prefill rate: {:.1} tok/s)",
-                prefilled,
-                self.prefill_tile,
-                ttft_ms,
-                recipe_ms,
-                prefill_tok_s
-            );
-        }
-
-        // penalties, logit_bias, a grammar: the host picks every token from the row it reads
-        // back, with the request's ledger, at K=0 (no drafter, no enqueue-ahead, no on-card
-        // sampler)
-        let mut reader = params.host_picked().then(|| {
-            crate::engine::host_pick::Picker::begin(params, prompt_ids.len())
-        });
-        let first_logits_hbm = if self.step_prefill {
-            self.step_act_addr["logits"].0
-        } else {
-            self.pf_scratch["logits"]
-        };
-        if let Some(r) = reader.as_mut() {
-            let pos = (prompt_ids.len() - 1) as u32;
-            let mut row = self.read_logits_row(first_logits_hbm, 0, pos)?;
-            first_tok = r.pick(params, &mut row, u64::from(pos))?;
-        }
-        if budget.remaining() > 0 && !is_cancelled() {
-            if params.force_tokens.is_some() {
-                first_tok = self.apply_force(
-                    params,
-                    0,
-                    first_tok,
-                    first_logits_hbm,
-                    &mut forcing,
-                )?;
-            }
-            let first_logits_hbm = if self.step_prefill {
-                self.step_act_addr["logits"].0
-            } else {
-                self.pf_scratch["logits"]
-            };
-            self.push_logprob(first_logits_hbm, params, first_tok)?;
-            budget.record_emitted(1);
-            generated.push(first_tok);
-            self.live.first_token(Some(ttft_ms), 1);
-            on_token(first_tok);
-            if params.stop_on_eos && is_eos(first_tok) {
-                stopped_by_eos = true;
-            }
-        } else if is_cancelled() {
-            stopped_by_cancel = true;
-        }
-        // reuse: the prompt is in (after the first token left, so the copy is not in its time)
-        self.reuse_prompt_in()?;
-
-        // ---- DECODE, speculative: an engine loaded with a drafter, unless the request asks
-        // for the plain loop (the K = 0 reference of `--compare-k0`, or teacher forcing) ----
-        if crate::verified::spec_request_runs_drafter(
-            self.draft.is_some(),
-            params.non_speculative || reader.is_some(),
-        ) && params.force_tokens.is_none()
-            // logprobs: read in the plain loop, which synchronises on every row
-            && params.logprobs.is_none()
-            // a circuit breaker with nudges keeps its requests in the plain loop
-            && crate::circuit_breaker::fast_paths_kept()
-            && !stopped_by_eos
-            && !stopped_by_cancel
-            && !generated.is_empty()
-            && budget.remaining() > 0
-        {
-            let out = self.decode_spec(
-                prompt_ids.len(),
-                params,
-                budget,
-                is_eos,
-                is_cancelled,
-                on_token,
-                &mut generated,
-            )?;
-            self.requests += 1;
-            let decode_tokens = generated.len().saturating_sub(1);
-            let k = self.spec_rows - 1;
-            return Ok(GenReport {
-                prompt_tokens: prompt_ids.len(),
-                reused_tokens: start as u64,
-                prefix_common: prefix_common as u64,
-                generated_tokens: generated,
-                ttft_ms,
-                prefill_tok_s,
-                decode_ms: out.decode_ms,
-                decode_tok_s: decode_tokens as f64 / (out.decode_ms / 1000.0).max(1e-9),
-                ms_per_step: out.decode_ms / (out.launches.max(1) as f64),
-                stopped_by_eos: out.stopped_by_eos,
-                stopped_by_cancel: out.stopped_by_cancel,
-                launches: out.launches,
-                tokens_per_launch: decode_tokens as f64 / (out.launches.max(1) as f64),
-                method: format!(
-                    "{} K={k} {} {}",
-                    self.draft.as_ref().map_or("", |s| s.method_name()),
-                    readout::precision_label(self.dims.fp8, self.dims.kv_fp8),
-                    if params.temperature > 0.0 { "sampled" } else { "greedy" }
-                ),
-                drafted: out.drafted,
-                draft_accepted: out.accepted,
-                ..GenReport::default()
-            });
-        }
-        self.requests += 1;
-        // reuse: a drafter gets no context for the rows the plain loop feeds
-        if self.mtp.is_some() {
-            self.reuse.hold_before(prompt_ids.len());
-        }
-
-        // ---- DECODE, enqueue-ahead: greedy or on-card sampled steps the card picks itself,
-        // with no host turn between steps (`verified/step_ahead.bend`, the Qwen and Gemma loops'
-        // laws) ----
-        let sampled = params.temperature > 0.0;
-        let ahead = self.lanes.is_none()
-            && reader.is_none()
-            && crate::circuit_breaker::fast_paths_kept()
-            && !self.step_prefill
-            && self.cal.is_none()
-            && !stopped_by_eos
-            && !stopped_by_cancel
-            && !generated.is_empty()
-            && budget.remaining() > 0
-            && step_ahead_allowed_for(
-                self.step_k0_pipeline,
-                sampled,
-                self.samp_ready,
-                params.force_tokens.is_some(),
-                params.k0_plain || params.logprobs.is_some(),
-                self.verify_check > 0 || params.sample_check,
-            );
-        if ahead {
-            let (steps, decode_ms, eos_a, cancel_a) = self.decode_ahead(
-                prompt_ids.len(),
-                params,
-                budget,
-                is_eos,
-                is_cancelled,
-                on_token,
-                &mut generated,
-                first_tok,
-                sampled_card,
-            )?;
-            // one token per launch
-            let rates = graph_shared::step_rates(steps as u64, steps as u64, decode_ms);
-            return Ok(GenReport {
-                prompt_tokens: prompt_ids.len(),
-                reused_tokens: start as u64,
-                prefix_common: prefix_common as u64,
-                generated_tokens: generated,
-                ttft_ms,
-                prefill_tok_s,
-                decode_ms,
-                decode_tok_s: rates.decode_tok_s,
-                ms_per_step: rates.ms_per_step,
-                stopped_by_eos: eos_a,
-                stopped_by_cancel: cancel_a,
-                launches: steps as u64,
-                tokens_per_launch: rates.tokens_per_launch,
-                method: method.to_string(),
-                ..GenReport::default()
-            });
-        }
-
-        // ---- DECODE: one monolithic launch per token ----
-        // a bucket compiled on first use is not decode time: build the first one before the clock
-        let mut bucket = step_bucket(
-            (prompt_ids.len() as u64 + 1).div_ceil(IK_CHUNK),
-            self.max_chunks,
-        );
-        if !stopped_by_eos && !stopped_by_cancel && budget.remaining() > 0 {
-            self.ensure_step_mode(1, bucket, sampled_card)?;
-        }
-        let keep_logits = self.verify_check > 0 && params.temperature <= 0.0;
-        let mut step_logits: Vec<Vec<u8>> = Vec::new();
-        let t_decode = Instant::now();
-        let mut compile_ms = 0.0f64;
-        let mut cur_tok = first_tok;
-        let mut decode_steps = 0usize;
-        while !stopped_by_eos && !stopped_by_cancel && budget.remaining() > 0 {
-            if is_cancelled() {
-                stopped_by_cancel = true;
-                break;
-            }
-            let cursor_val = (prompt_ids.len() + decode_steps) as u64;
-            let need = step_bucket((cursor_val + 1).div_ceil(IK_CHUNK), self.max_chunks);
-            if need != bucket {
-                let t0 = Instant::now();
-                self.ensure_step_mode(1, need, sampled_card)?;
-                compile_ms += t0.elapsed().as_secs_f64() * 1000.0;
-                bucket = need;
-            }
-            let mut next_tok = self.run_step(cur_tok, cursor_val, bucket, params)?;
-            let tl = insight_rt::last(self);
-            if keep_logits {
-                step_logits.push(self.read_step_logits(1)?);
-            }
-            if let Some(r) = reader.as_mut() {
-                let logits = self.step_act_addr["logits"].0;
-                let mut row = self.read_logits_row(logits, 0, cursor_val as u32)?;
-                next_tok = r.pick(params, &mut row, cursor_val)?;
-            }
-            let next_tok = if params.force_tokens.is_some() {
-                let logits_hbm = self.step_act_addr["logits"].0;
-                self.apply_force(
-                    params,
-                    decode_steps + 1,
-                    next_tok,
-                    logits_hbm,
-                    &mut forcing,
-                )?
-            } else {
-                next_tok
-            };
-            // step taps: this step's row, with the token the next step reads (a forced one under
-            // teacher forcing)
-            insight_rt::step(self, insight_rt::Path::K0, tl, 1, cursor_val, &[cur_tok], &[next_tok])?;
-            self.push_logprob(self.step_act_addr["logits"].0, params, next_tok)?;
-            decode_steps += 1;
-            budget.record_emitted(1);
-            generated.push(next_tok);
-            self.live.step(1, 0, 0);
-            on_token(next_tok);
-            cur_tok = next_tok;
-            if params.stop_on_eos && is_eos(next_tok) {
-                stopped_by_eos = true;
-            }
-        }
-
-        let decode_ms = (t_decode.elapsed().as_secs_f64() * 1000.0 - compile_ms).max(0.0);
-        if keep_logits && !stopped_by_cancel {
-            self.verify_check_run(prompt_ids.len(), &generated, &step_logits)?;
-        }
-        // one token per launch
-        let rates = graph_shared::step_rates(decode_steps as u64, decode_steps as u64, decode_ms);
-        Ok(GenReport {
-            prompt_tokens: prompt_ids.len(),
-            reused_tokens: start as u64,
-            prefix_common: prefix_common as u64,
-            generated_tokens: generated,
-            forks: forcing.forks,
-            teacher_nll_sum: forcing.nll_sum,
-            teacher_nll_count: forcing.nll_count,
-            ttft_ms,
-            prefill_tok_s,
-            decode_ms,
-            decode_tok_s: rates.decode_tok_s,
-            ms_per_step: rates.ms_per_step,
-            stopped_by_eos,
-            stopped_by_cancel,
-            launches: decode_steps as u64,
-            tokens_per_launch: rates.tokens_per_launch,
-            method: method.to_string(),
-            sample_check_rows: self.samp_check_rows,
-            sample_check_mismatches: self.samp_check_bad,
-            ..GenReport::default()
-        })
-    }
+    eprintln!(
+        "[gaudium] build-cache: {} recipes ({hits} cached, {built} built, max_ws={:.2} MiB) in {:.1}s",
+        hits + built,
+        mib(max_ws),
+        t_start.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The count `prefill_begin` starts from is the number of tiles the prefill runs, so the last
-    /// tile (`tiles_left == 0` after it) is the one that reaches the prompt's end, also when a
-    /// tail at the context's end splits into several tiles.
-    #[test]
-    fn the_prefill_tile_count_is_the_tile_walks_length() {
-        let max_ctx = 2 * IK_CHUNK;
-        let max_chunks = 2;
-        for tile in [1u64, 7, 64, 256] {
-            for start in [0u64, 5, 300, max_ctx - 300, max_ctx - 3] {
-                for len in [start, start + 1, start + 6, start + 63, start + 64, start + 65, start + 300, max_ctx] {
-                    let len = len.min(max_ctx);
-                    let (mut pos, mut n) = (start, 0u64);
-                    while pos < len {
-                        let (tv, ..) = ik_tile_at(pos, len - pos, tile, max_ctx, max_chunks);
-                        pos += tv;
-                        n += 1;
-                    }
-                    assert_eq!(ik_prefill_tiles(start, len, tile, max_ctx, max_chunks), n, "{start}..{len} tile {tile}");
-                    assert_eq!(n == 0, start >= len);
-                }
-            }
-        }
-        assert_eq!(ik_prefill_tiles(0, 10, 0, max_ctx, max_chunks), 0);
-        // a 300-row tail at the context's end: 256, 32, 8 and 4 rows
-        assert_eq!(ik_prefill_tiles(max_ctx - 300, max_ctx, 256, max_ctx, max_chunks), 4);
-    }
-
-    /// The build's key set holds every `(tile width, bucket)` a prefill launches, for every
-    /// prompt length up to the context and every row prefix reuse can start it at, with and
-    /// without the drafter's rows (they do not move the context's end). Lanes run the same
-    /// `prefill_tiles` of the one engine.
     #[test]
     fn build_cache_keys_are_every_key_a_prompt_launches() {
         for (max_ctx, tile) in [(IK_CHUNK, 64u64), (2 * IK_CHUNK, IK_MAX_PREFILL_TILE)] {
@@ -7188,114 +3908,6 @@ mod tests {
         assert!(r.part_bytes("verify") > 0);
         assert!(r.part_bytes("vision") > 0);
         assert!(r.part_bytes("prefill-scratch") > 0);
-    }
-
-    #[test]
-    fn final_workspace_growth_disables_snap_to_preserve_multilane_fit() {
-        let d = IkDims::from_spec(&mini(), 64).unwrap();
-        let p = IkPlan::try_build(&d, 8192, 2, 64, 8).unwrap();
-        let ws_small = MIN_SHARED_WORKSPACE_BYTES;
-        let ws_large = ws_small + 32 * 1024 * 1024;
-        let lp_small_snap = lanes::IkLanePlan::try_build(
-            &d, &p, 8192, 2, ws_small, None, None, true, 8, 2, true,
-        )
-        .unwrap();
-        let lp_large_snap = lanes::IkLanePlan::try_build(
-            &d, &p, 8192, 2, ws_large, None, None, true, 8, 2, true,
-        )
-        .unwrap();
-        let lp_large_nosnap = lanes::IkLanePlan::try_build(
-            &d, &p, 8192, 2, ws_large, None, None, true, 8, 2, false,
-        )
-        .unwrap();
-        // Set usable so `ws_small` + snap fits, `ws_large` + snap overflows, and `ws_large` nosnap fits.
-        let small_total = lp_small_snap.total_bytes().unwrap();
-        let large_snap_total = lp_large_snap.total_bytes().unwrap();
-        let large_nosnap_total = lp_large_nosnap.total_bytes().unwrap();
-        assert!(large_nosnap_total < large_snap_total);
-        let usable = small_total.max(large_nosnap_total);
-        assert!(usable < large_snap_total);
-
-        let (lp_final, snap_on) = finalize_multilane_plan(
-            &d,
-            &p,
-            8192,
-            2,
-            ws_large,
-            None,
-            None,
-            true,
-            8,
-            2,
-            true,
-            Some(usable),
-        )
-        .unwrap();
-        assert!(!snap_on);
-        assert!(!lp_final.snap_on);
-        let ledger = lp_final.record_ledger(&p, ws_large, None, None);
-        let report = build_mem_report_with_lanes(
-            &p,
-            ws_large,
-            None,
-            None,
-            snap_on,
-            "Inkling-2-Mini",
-            &d,
-            8192,
-            64,
-            8,
-            Some(&lp_final),
-        );
-        assert!(report.matches_plan(ledger.total_bytes()));
-    }
-
-    #[test]
-    fn select_tile_for_ws_shrinks_tile_when_compiled_workspace_exceeds_min() {
-        let spec = mini();
-        let d64 = IkDims::from_spec(&spec, 64).unwrap();
-        let p64 = IkPlan::try_build(&d64, 8192, 2, 64, 8).unwrap();
-        let d32 = IkDims::from_spec(&spec, 32).unwrap();
-        let p32 = IkPlan::try_build(&d32, 8192, 2, 32, 8).unwrap();
-        let ws_min = MIN_SHARED_WORKSPACE_BYTES;
-        let ws_compiled = ws_min + 256 * 1024 * 1024;
-        let lp64_min =
-            lanes::IkLanePlan::try_build(&d64, &p64, 8192, 2, ws_min, None, None, true, 8, 2, true)
-                .unwrap();
-        let lp64_ws = lanes::IkLanePlan::try_build(
-            &d64, &p64, 8192, 2, ws_compiled, None, None, true, 8, 2, true,
-        )
-        .unwrap();
-        let lp32_ws = lanes::IkLanePlan::try_build(
-            &d32, &p32, 8192, 2, ws_compiled, None, None, true, 8, 2, true,
-        )
-        .unwrap();
-        let t64_min = lp64_min.total_bytes().unwrap();
-        let t64_ws = lp64_ws.total_bytes().unwrap();
-        let t32_ws = lp32_ws.total_bytes().unwrap();
-        assert!(t32_ws < t64_ws, "smaller tile must reduce multi-lane footprint");
-        let usable = t32_ws.max(t64_min);
-        assert!(usable < t64_ws);
-        let free_hbm = usable + HBM_HEADROOM_BYTES;
-        let check_ok = |_total: u64| Ok(());
-        let layer_fmt = vec![packer::IkExpertFmt::W8; spec.n_layers as usize];
-
-        let (t_init, _, _, _, _, _, snap_init) = select_tile_for_ws(
-            &spec, false, &layer_fmt, false, false, None, &None, false, false, None, 8192, 2, 8,
-            true, 2, 64, true, ws_min, free_hbm, true, &check_ok, false, None,
-        )
-        .unwrap();
-        assert_eq!(t_init, 64);
-        assert!(snap_init);
-
-        let (t_retry, _, _, _, _, lp_retry, snap_retry) = select_tile_for_ws(
-            &spec, false, &layer_fmt, false, false, None, &None, false, false, None, 8192, 2, 8,
-            true, 2, 64, true, ws_compiled, free_hbm, true, &check_ok, false, None,
-        )
-        .unwrap();
-        assert_eq!(t_retry, 32);
-        assert!(snap_retry);
-        assert!(lp_retry.unwrap().total_bytes().unwrap() <= usable);
     }
 
     #[test]

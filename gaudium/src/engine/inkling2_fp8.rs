@@ -17,11 +17,8 @@ use std::time::Instant;
 use super::packer::IkPacker;
 use super::{ik_heads_width, IkDims};
 use crate::core::kv_cache::ik_kv8_fit_mul;
-use crate::engine::fp8_graph::{
-    site_of_cast_scale, split_layer_name, ActCalibrator, WeightPrecision,
-};
+use crate::engine::fp8_graph::{site_of_cast_scale, split_layer_name, WeightPrecision};
 use crate::fp8::{cache_load_fp8, cache_store_fp8, quantize_rows_bf16, ActScale};
-use crate::synapse::device::HpuDevice;
 use crate::verified::IkPrecReq;
 
 /// Layer projections quantized to `fp8_143` under `--precision fp8` for Inkling 2.
@@ -249,37 +246,6 @@ impl<'a, 'p> IkFp8Packer<'a, 'p> {
         }
         self.base.pack(name)
     }
-}
-
-/// Folds the attention input/output sites of prefill application `app_idx` (`tv` valid rows) into `cal`.
-/// The caller has synchronised the compute stream after the application's launch.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn calibrate_ik_app(
-    cal: &mut ActCalibrator,
-    dev: &HpuDevice,
-    d: &IkDims,
-    scratch: &BTreeMap<String, u64>,
-    app_idx: usize,
-    sliding: bool,
-    msgs: bool,
-    rows: u64,
-) -> Result<(), String> {
-    let obs = |cal: &mut ActCalibrator, key: &str, site: &str, feat: u64| -> Result<(), String> {
-        let &addr = scratch
-            .get(key)
-            .ok_or_else(|| format!("calibration: prefill scratch has no buffer '{key}'"))?;
-        cal.observe(dev, site, addr, feat, rows)
-    };
-    obs(cal, "A_xq", &format!("A{app_idx}_xq"), d.hid)?;
-    if !sliding || msgs {
-        obs(cal, "A_xk", &format!("A{app_idx}_xk"), d.hid)?;
-        obs(cal, "A_xv", &format!("A{app_idx}_xv"), d.hid)?;
-    }
-    obs(cal, "A_core", &format!("A{app_idx}_core"), ik_heads_width(d.nh))?;
-    if app_idx == 0 {
-        cal.add_rows(rows);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
