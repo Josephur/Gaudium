@@ -15,6 +15,9 @@ pub(super) mod reset;
 mod rotate;
 pub(super) mod settle;
 mod speculate;
+pub(in crate::engine::qwen4::direct) use speculate::admit_drafter;
+#[cfg(test)]
+pub(crate) use speculate::{draft_headers, draft_headers_with};
 mod taps;
 use super::super::planner::{Commit, RING, WIDTHS};
 use super::batch::WidePrompt;

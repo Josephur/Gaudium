@@ -158,7 +158,9 @@ impl Runner<'_> {
         }
         let kind = job.opts.pooling.unwrap_or(load.model.pooling);
         let hidden = self.layout.geom.hidden as usize;
-        let cap = (load.cfg.embed_batch as usize).clamp(pack::MIN_EMBED_BATCH as usize, PACK_ROWS as usize);
+        // TODO(rusty-bends-overhaul): invalid `embed_batch` is refused, never clamped; valid sizes
+        // above `PACK_ROWS` pack tiles at `PACK_ROWS` and read longer texts alone, as documented.
+        let cap = (pack::normalize_embed_batch(load.cfg.embed_batch)? as usize).min(PACK_ROWS as usize);
         let lengths: Vec<usize> = job.texts.iter().map(Vec::len).collect();
         let mut vectors: Vec<Vec<f32>> = vec![vec![]; lengths.len()];
         let (mut done, mut batches) = (0, 0);

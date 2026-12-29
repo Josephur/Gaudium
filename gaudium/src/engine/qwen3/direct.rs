@@ -213,7 +213,7 @@ mod runtime;
 mod sides;
 pub(crate) use engine::serving_lanes;
 pub use engine::{load, seed_width, serving_bytes};
-pub(crate) use engine::{admitted_formats, qualify as qualify_target, with_values};
+pub(crate) use engine::{admit_load, admitted_formats, qualify as qualify_target, with_values};
 use engine::{Ask, Event, Load, Prepared, Request};
 mod readout;
 pub(crate) use engine::{

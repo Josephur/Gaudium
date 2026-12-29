@@ -548,6 +548,8 @@ fn main() {
     if args.first().is_some_and(|a| a == process::ARGUMENT) {
         process::serve();
     }
+    // (the one child entry this program has work for is the decoder above)
+    gaudium::child_program::serves_children();
     let (backend, file, out) = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["hold"] => return hold(),
         ["features"] => {
