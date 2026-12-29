@@ -41,6 +41,7 @@ pub(super) fn validate_complete_generate_flags(args: &[String]) -> Result<Vec<St
 
 pub(super) fn run_generate(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
     run_generate_with(args, turn, |load, cfg, ready, prompts, max_new| {
+        load.check_prompt_count(prompts.len())?;
         let prepared = load.prepare(cfg)?;
         ready(prepared.config())?;
         prepared.open_or_check(prompts, max_new)
@@ -805,6 +806,10 @@ pub(super) fn run_generate_with(
         if !extra_prompt_ids_raw.is_empty() || !extra_prompt_texts.is_empty() {
             return Err("--g4-direct-check runs one prompt".into());
         }
+        gaudium::engine::option_support::check_direct_nic(
+            DirectEngine::Gemma4Check,
+            stock_nic.is_some() || q3_nic.is_some() || direct_nic.is_some(),
+        )?;
         if !force_files.is_empty()
             || score_rows_path.is_some()
             || dump_logprobs.is_some()

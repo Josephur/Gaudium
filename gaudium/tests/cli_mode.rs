@@ -936,6 +936,10 @@ fn unsupported_request_combinations_are_refused_before_global_setup() {
                 "--g4-direct-check runs one prompt",
             ),
             (
+                &["--g4-direct", "absent", "--g4-direct-check", "--direct-nic", "/tmp"],
+                "staged NIC profile",
+            ),
+            (
                 &["--after-ids-file", "a", "--after-prompt-file", "b"],
                 "give --after-ids-file or --after-prompt-file, not both",
             ),
