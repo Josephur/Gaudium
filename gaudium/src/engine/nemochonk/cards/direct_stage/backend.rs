@@ -332,11 +332,11 @@ impl CardStageBackend for DirectStageBackend {
         Ok((res.argmax_tokens.last().copied(), logits))
     }
 
-    fn prepare_ahead(&mut self, cmd: &WorkerCmd) {
-        if self.prepares_ahead {
-            // The run of `cmd` prepares again whatever failed here, and reports it.
-            let _ = self.prepare_waiting(cmd);
+    fn prepare_ahead(&mut self, cmd: &WorkerCmd) -> Result<(), String> {
+        if !self.prepares_ahead {
+            return Ok(());
         }
+        ahead::told(self.prepare_waiting(cmd))
     }
 
     fn mtp_draft_batch(&mut self, requests: &[super::super::worker::DraftRequest]) -> Result<Vec<Vec<i32>>, String> {

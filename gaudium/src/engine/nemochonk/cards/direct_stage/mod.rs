@@ -809,30 +809,15 @@ fn make_all_caches_room(
     let flight = &live.sram_guard;
     let session = &mut live.session;
     // Finish returning every DAG of a selected entry, but stop selecting victims on an error.
-    let release_error = std::cell::RefCell::new(None);
-    let room = |s: &DagSession, goal| release_error.borrow().is_some() || s.free_command_pages() >= goal;
-    let release = |s: &mut DagSession, dag| {
-        if let Err(e) = s.release(dag) {
-            release_error.borrow_mut().get_or_insert_with(|| format!("release cached DAG: {e}"));
-        }
-    };
-    let release_wide = |s: &mut DagSession, old: Vec<PreparedDag>| {
-        for d in old {
-            release(s, d);
-        }
-    };
-    let release_prompt = |s: &mut DagSession, old: CachedPrefillProgram| {
-        old.release_with(|dag| release(s, dag));
-    };
-    let ok = reclaim::idle(
+    let gone = Released::default();
+    let room = |s: &DagSession, goal| gone.failed() || s.free_command_pages() >= goal;
+    let release_wide = |s: &mut DagSession, old: Vec<PreparedDag>| gone.note(release(s, old));
+    let ok = gone.behind(reclaim::idle(
         mode, flight, session, room, prefill_before_wide,
         wide_moe_cache, prefill_cache, decode_cache, mtp_cache, spare_prefill, spare_mtp,
-        release_wide, release_prompt,
+        release_wide, |s, old| gone.note(old.release(s)),
         |s, old| release_wide(s, old.dags), |s, old| release_wide(s, old.dags),
-    )?;
-    if let Some(e) = release_error.into_inner() {
-        return Err(e);
-    }
+    ))?;
     let after = wide_moe_cache.stats().evictions
         + prefill_cache.stats().evictions
         + decode_cache.stats().evictions
@@ -984,7 +969,7 @@ fn release_all_caches_sparing(
     released += prefill_cache.release_unpinned_if_idle(flight, spare_prefill, |old| gone.note(old.release(session)))?;
     released += mtp_cache.release_unpinned_if_idle(flight, spare_mtp, |old| gone.note(old.release(session)))?;
     released += decode_cache.release_unpinned_if_idle(flight, &[], |old| gone.note(old.release(session)))?;
-    gone.ended().map_err(|e| e.to_string())?;
+    gone.behind(Ok(()))?;
     if profile_enabled && released > 0 {
         write_stage_stderr_line(&format!(
             "[PROFILE evict stage {rank} reason={reason}_full] freed={released} free_pages={} wide={} prefill={} decode={} mtp={}\n",

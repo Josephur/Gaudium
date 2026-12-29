@@ -8,6 +8,23 @@
 use super::*;
 use crate::engine::multi_card::worker::WorkerCmd;
 
+/// What a worker hears of a preparation ahead. The run of the same command prepares again whatever only failed
+/// here, and reports it. A program that stayed on the card it never meets again.
+// TODO(rusty-bends-overhaul): no command runs behind a release that failed in a preparation ahead.
+pub(super) fn told(prepared: Result<(), String>) -> Result<(), String> {
+    prepared.or_else(|e| if left_something(&e) { Err(e) } else { Ok(()) })
+}
+
+#[test]
+fn only_a_failed_release_ends_a_preparation_ahead() {
+    assert_eq!(told(Ok(())), Ok(()));
+    assert_eq!(told(Err("no room".into())), Ok(()));
+    let gone = Released::default();
+    gone.note(Err("program 3 busy".into()));
+    let left = gone.behind(Ok(())).unwrap_err();
+    assert_eq!(told(Err(left.clone())), Err(left));
+}
+
 /// Turns [`CardStageBackend::prepare_ahead`] on.
 const PREPARE_AHEAD_ENV: &str = "GAUDIUM_NEMO_PREPARE_AHEAD";
 

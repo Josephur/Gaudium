@@ -188,8 +188,11 @@ pub trait CardStageBackend {
     /// The worker calls it at most once for each command, with nothing running on the card and every
     /// earlier command of that lane done. It must leave no trace a result depends on: running `cmd`
     /// without it gives the same output. A backend whose preparation fails here drops the error,
-    /// since running `cmd` meets it again and reports it.
-    fn prepare_ahead(&mut self, _cmd: &WorkerCmd) {}
+    /// since running `cmd` meets it again and reports it. An error it returns ends the worker: something
+    /// could not be released, which no later command would meet.
+    fn prepare_ahead(&mut self, _cmd: &WorkerCmd) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Primes newly committed tokens into the built-in MTP block on rank `N - 1` and proposes up
     /// to `depth` draft tokens locally on that card (no-op on earlier stages / mocks).
@@ -1056,7 +1059,7 @@ pub fn serve_card_worker_with<B: CardStageBackend, T: CardTransport>(
         // preparation can take a second, and the coordinator would wait for that reply as long.
         if !async_b.has_pending_tx() {
             if let Some(cmd) = ahead.pick(inbox.steps.front(), inbox.next_tile()) {
-                backend.prepare_ahead(cmd);
+                backend.prepare_ahead(cmd)?;
                 continue;
             }
         }

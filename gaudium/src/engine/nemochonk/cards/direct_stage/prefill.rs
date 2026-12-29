@@ -316,7 +316,7 @@ impl DirectStageBackend {
                     };
                     if !fits || (full_only && !room_for_full_only(free_before, lanes)) {
                         if let Some(donor) = donor {
-                            donor.release_if_unique(&mut live.session).map_err(|e| e.to_string())?;
+                            settled(Ok(()), donor.release_if_unique(&mut live.session), Ok)?;
                         }
                         // (a later lane goes without; the first lane of the next length may still fit)
                         if lane > 0 {
@@ -347,7 +347,7 @@ impl DirectStageBackend {
                         donor.as_ref(),
                     );
                     let returned = donor.map_or(Ok(()), |donor| donor.release_if_unique(&mut live.session));
-                    let built = settled(built, returned);
+                    let built = settled(built, returned, |p| p.map_or(Ok(()), |p| p.release(&mut live.session)));
                     let Some(built) = built.transpose() else { continue };
                     let took = free_before.saturating_sub(live.session.free_command_pages());
                     // Optional programs never reclaim space or displace a mandatory width.
@@ -356,7 +356,7 @@ impl DirectStageBackend {
                         || (masked_pair && !masked_pair_fits(remaining)))
                     {
                         if let Ok(p) = built {
-                            p.release(&mut live.session).map_err(|e| e.to_string())?;
+                            settled(Ok(()), p.release(&mut live.session), Ok)?;
                         }
                         budget_stopped = true;
                         break 'outer;
@@ -984,21 +984,14 @@ impl DirectStageBackend {
         );
         let t_p2 = Instant::now();
         let n_dags = dags.len() as u32;
-        let mut rel_res = Ok(());
-        for dag in dags {
-            if let Err(e) = live.session.release(dag) {
-                if rel_res.is_ok() {
-                    rel_res = Err(format!("release uncached WideMoe: {e}"));
-                }
-            }
-        }
+        let rel_res = release(&mut live.session, dags).map_err(|e| format!("release uncached WideMoe: {e}"));
         let t_p3 = Instant::now();
         self.step_profile.prepare_us += (t_p1 - t_p0).as_secs_f64() * 1e6;
         self.step_profile.run_us += (t_p2 - t_p1).as_secs_f64() * 1e6;
         self.step_profile.release_us += (t_p3 - t_p2).as_secs_f64() * 1e6;
         self.step_profile.dag_count += n_dags;
-        run_res?;
-        rel_res.map(|()| None)
+        both(run_res, rel_res).map_err(|e| e.to_string())?;
+        Ok(None)
     }
 
     /// Physical program width. All positions and transport lengths stay logical.
@@ -1123,7 +1116,7 @@ impl DirectStageBackend {
                     },
                 );
                 let returned = donor.map_or(Ok(()), |donor| donor.release_if_unique(&mut live.session));
-                settled(compiled, returned)?
+                settled(compiled, returned, |p| p.map_or(Ok(()), |p| p.release(&mut live.session)))?
             };
             self.step_profile.prepare_us += t0.elapsed().as_secs_f64() * 1e6;
             let Some(compiled) = compiled else { return Ok(false) };

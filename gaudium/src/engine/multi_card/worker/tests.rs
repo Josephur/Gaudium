@@ -1603,7 +1603,8 @@ fn four_stage_async_roce_bitflip_fails_closed_and_drains_all_four_workers() {
 }
 
 /// A send that needs a few looks before it is done, beside a tile whose input is still on the card
-/// before: the reply of the sent tile goes out before the wait is used to prepare the next one.
+/// before: the reply of the sent tile goes out before the wait is used to prepare the next one. A preparation that left something on the
+/// card ends the worker: the tile never runs, and the card closes once.
 #[test]
 fn a_reply_waiting_for_its_send_goes_before_a_preparation() {
     use super::super::transport::{
@@ -1614,7 +1615,8 @@ fn a_reply_waiting_for_its_send_goes_before_a_preparation() {
     type Log = Arc<Mutex<Vec<String>>>;
     const SENT_AFTER_LOOKS: usize = 3;
 
-    struct Backend(Log);
+    const LEFT: &str = "program 3 busy";
+    struct Backend(Log, bool);
     impl CardStageBackend for Backend {
         fn hbm_used_bytes(&self) -> u64 {
             0
@@ -1637,8 +1639,9 @@ fn a_reply_waiting_for_its_send_goes_before_a_preparation() {
             std::thread::sleep(Duration::from_millis(50));
             Ok(None)
         }
-        fn prepare_ahead(&mut self, cmd: &WorkerCmd) {
+        fn prepare_ahead(&mut self, cmd: &WorkerCmd) -> Result<(), String> {
             self.0.lock().unwrap().push(format!("prepare {}", cmd.step_seq().unwrap()));
+            if self.1 { Err(LEFT.into()) } else { Ok(()) }
         }
         fn reset_lane(&mut self, _: usize) -> Result<(), String> {
             Ok(())
@@ -1647,6 +1650,7 @@ fn a_reply_waiting_for_its_send_goes_before_a_preparation() {
             Ok(())
         }
         fn drain_and_close(&mut self) -> Result<(), String> {
+            self.0.lock().unwrap().push("close".into());
             Ok(())
         }
     }
@@ -1738,29 +1742,44 @@ fn a_reply_waiting_for_its_send_goes_before_a_preparation() {
         model_dir: PathBuf::from("/model"),
         kernels_dir: PathBuf::from("/kernels"),
     };
-    let (mut parent, mut child) = UnixStream::pair().unwrap();
-    parent.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    for seq in [1u64, 2] {
-        let tile = TileArgs { lane: 0, start_pos: (seq - 1) * 4, active_rows: 4, tile_rows: 4 };
-        write_cmd(&mut parent, &WorkerCmd::RunTile { step_seq: seq, input_tokens: Vec::new(), tile, want_logits: false }).unwrap();
-    }
-    write_cmd(&mut parent, &WorkerCmd::Close).unwrap();
-    let log = Log::default();
-    let (backend, hops) = (Backend(Arc::clone(&log)), SlowSend { log: Arc::clone(&log), looks: 0 });
-    let worker = std::thread::spawn(move || serve_card_worker(&mut child, &spec, "pending-send", backend, hops));
-    let mut done = Vec::new();
-    loop {
-        match read_reply(&mut parent).unwrap() {
-            WorkerReply::TileDone { step_seq, .. } => done.push(step_seq),
-            WorkerReply::Closed => break,
-            WorkerReply::Error(e) => panic!("{e}"),
-            _ => {}
+    for fails in [false, true] {
+        let (mut parent, mut child) = UnixStream::pair().unwrap();
+        parent.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        for seq in [1u64, 2] {
+            let tile = TileArgs { lane: 0, start_pos: (seq - 1) * 4, active_rows: 4, tile_rows: 4 };
+            write_cmd(&mut parent, &WorkerCmd::RunTile { step_seq: seq, input_tokens: Vec::new(), tile, want_logits: false }).unwrap();
+        }
+        if !fails {
+            write_cmd(&mut parent, &WorkerCmd::Close).unwrap();
+        }
+        let log = Log::default();
+        let (backend, hops) = (Backend(Arc::clone(&log), fails), SlowSend { log: Arc::clone(&log), looks: 0 });
+        let spec = spec.clone();
+        let worker = std::thread::spawn(move || serve_card_worker(&mut child, &spec, "pending-send", backend, hops));
+        let (mut done, mut told) = (Vec::new(), None);
+        loop {
+            match read_reply(&mut parent).unwrap() {
+                WorkerReply::TileDone { step_seq, .. } => done.push(step_seq),
+                WorkerReply::Closed => break,
+                WorkerReply::Error(e) => {
+                    told = Some(e);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let ended = worker.join().unwrap();
+        let log = log.lock().unwrap();
+        if fails {
+            assert!(told.unwrap().contains(LEFT) && ended.unwrap_err().contains(LEFT));
+            assert_eq!(done, [1]);
+            assert_eq!(log[..], ["run 0", "sent 1", "prepare 2", "close"], "{log:?}");
+        } else {
+            assert_eq!((told, ended), (None, Ok(())));
+            assert_eq!(done, [1, 2]);
+            assert_eq!(log[..4], ["run 0", "sent 1", "prepare 2", "run 4"], "{log:?}");
         }
     }
-    worker.join().unwrap().unwrap();
-    assert_eq!(done, [1, 2]);
-    let log = log.lock().unwrap();
-    assert_eq!(log[..4], ["run 0", "sent 1", "prepare 2", "run 4"], "{log:?}");
 }
 
 #[test]

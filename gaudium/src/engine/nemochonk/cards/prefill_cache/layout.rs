@@ -542,7 +542,7 @@ impl CachedPrefillProgram {
 
     // TODO(rusty-bends-overhaul): every ctx_dag is released unconditionally, and every fixed
     // PreparedDag is released on `session` exactly once when its final Arc owner drops.
-    pub(crate) fn release_with(self, mut release_one: impl FnMut(PreparedDag)) {
+    fn release_with(self, mut release_one: impl FnMut(PreparedDag)) {
         for d in self.ctx_dags {
             release_one(d);
         }

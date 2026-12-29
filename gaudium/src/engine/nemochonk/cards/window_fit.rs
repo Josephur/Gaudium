@@ -114,12 +114,15 @@ pub(super) fn undone(why: String, undo: Result<(), Box<dyn Error>>) -> String {
     preparation_failed(why, undo).to_string()
 }
 
-/// A `built` step behind the return of what it borrowed from.
-// TODO(rusty-bends-overhaul): Ok only if both are, and no refusal permits a retry behind a failed return.
-pub(super) fn settled<T>(built: Result<T, String>, returned: Result<(), Box<dyn Error>>) -> Result<T, String> {
+/// A `built` step behind the return of what it borrowed from. Behind a return that failed it is given back too.
+// TODO(rusty-bends-overhaul): Ok only if both are, a step that is Ok and not returned is given back once, and every
+// error of a release is one that `left_something` knows.
+pub(super) fn settled<T>(
+    built: Result<T, String>, returned: Result<(), Box<dyn Error>>, give_back: impl FnOnce(T) -> Result<(), Box<dyn Error>>,
+) -> Result<T, String> {
     match (built, returned) {
         (Err(e), returned) => Err(undone(e, returned)),
-        (Ok(_), Err(e)) => Err(e.to_string()),
+        (Ok(made), Err(e)) => Err(undone("a program stayed on the card".into(), both(Err::<(), _>(e), give_back(made)))),
         (built, Ok(())) => built,
     }
 }
@@ -136,14 +139,22 @@ impl Released {
         }
     }
 
+    /// The errors as they came. A step tells them by [`Self::behind`], which marks them.
     pub(super) fn ended(&self) -> Result<(), Box<dyn Error>> {
         self.0.take().map_or(Ok(()), Err)
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        let e = self.0.take();
+        let failed = e.is_some();
+        self.0.set(e);
+        failed
     }
 
     /// How a step ended that made room by those releases.
     // TODO(rusty-bends-overhaul): Ok only if the step is and every release that was noted.
     pub(super) fn behind<T>(&self, step: Result<T, String>) -> Result<T, String> {
-        both(step, self.ended()).map_err(|e| e.to_string())
+        settled(step, self.ended(), |_| Ok(()))
     }
 }
 
@@ -153,7 +164,7 @@ pub(super) fn inserted<V>(
     what: &str, kept: Result<(), (V, String)>, gone: &Released, give_back: impl FnOnce(V) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), String> {
     match kept {
-        Ok(()) => gone.ended().map_err(|e| e.to_string()),
+        Ok(()) => gone.behind(Ok(())),
         Err((value, why)) => Err(undone(format!("{what} insert failed: {why}"), both(gone.ended(), give_back(value)))),
     }
 }
@@ -683,7 +694,10 @@ mod tests {
             (ended, returned.get())
         };
         assert_eq!(run(Ok(()), &[None, None], None), (Ok(()), 0));
-        assert_eq!(run(Ok(()), &[Some("a busy"), None, Some("b busy")], None), (Err("a busy; then b busy".into()), 0));
+        // An insert that worked is no less marked: a prewarm that goes on without room must not go on behind it.
+        let (told, returned) = run(Ok(()), &[Some("a busy"), None, Some("b busy")], None);
+        let told = told.unwrap_err();
+        assert!(told.contains("a busy; then b busy") && left_something(&told) && returned == 0, "{told}");
         let full = || Err((7, "all pinned".to_owned()));
         assert_eq!(run(full(), &[], None), (Err("mtp_cache insert failed: all pinned".into()), 7));
         let (told, returned) = run(full(), &[Some("a busy")], Some("c busy"));
@@ -696,12 +710,20 @@ mod tests {
     #[test]
     fn a_build_counts_only_with_the_return_of_its_donor() {
         let busy = || Err::<(), Box<dyn Error>>("donor busy".into());
-        assert_eq!(settled(Ok(3), Ok(())), Ok(3));
-        assert_eq!(settled(Ok(3), busy()), Err("donor busy".into()));
+        let kept = |_: u32| -> Result<(), Box<dyn Error>> { panic!("nothing to give back") };
+        assert_eq!(settled(Ok(3), Ok(()), kept), Ok(3));
         let full = format!("dag[1/2]: {}", PacketError::CommandSpace);
-        assert_eq!(settled::<u32>(Err(full.clone()), Ok(())), Err(full.clone()));
-        let both = settled::<u32>(Err(full), busy()).unwrap_err();
+        assert_eq!(settled(Err(full.clone()), Ok(()), kept), Err(full.clone()));
+        let both = settled(Err(full), busy(), kept).unwrap_err();
         assert!(both.contains("donor busy") && matches!(PrepareError::released(both), PrepareError::Failed(_)));
+        // A program that was built beside it goes back, once, and what fails there is told too.
+        let mut back = Vec::new();
+        let told = settled(Ok(3), busy(), |p| {
+            back.push(p);
+            Err("program 3 busy".into())
+        });
+        let told = told.unwrap_err();
+        assert!(told.contains("donor busy; then program 3 busy") && left_something(&told) && back == [3], "{told}");
     }
 
     #[test]
