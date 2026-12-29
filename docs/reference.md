@@ -45,6 +45,17 @@ host_check=$(tools/rattle/native host-check)
 
 Both programs check heap ownership and reallocation across nested scopes, independent per-thread counts, PDF extraction and memory limits, and shutdown signals on Linux x86-64. Run the signal checks in their own process. The native build uses OpenRattle’s heap for allocation and for the meter’s private table. It compiles the media modules without the accelerator SDK. This is an unproved host test. It does not exercise panic recovery, device shutdown or firmware.
 
+## Host transfer checks
+
+Run `cargo test --locked -p gaudium-card --test stream_contract` in `gaudium/` to check the Rust intrinsics. For the native OpenRattle build on Linux x86-64, run the following at the project root.
+
+```sh
+stream_check=$(tools/rattle/native stream-check)
+"$stream_check"
+```
+
+Both builds exercise the same copy routine on disjoint buffers around the 16 KiB cutoff, on all 4,096 source and destination alignments modulo 64, and on large transfers. The native build uses an assembly loop for whole lines. The guard bytes check for writes outside the destination. These are unproved host checks and do not measure DMA or device throughput.
+
 ## Rapid experiment commands
 
 See [Rapid](rapid.md) for examples, safety checks and results. Use `tools/rapid COMMAND --help` for details. `plan` is offline. Only `run` without `--prepare-only` requests a grant.
