@@ -612,6 +612,9 @@ mod direct_binding {
     /// assignment before any card open, calibration, or registry restore.
     #[test]
     fn routed_server_rejects_missing_or_conflicting_owners_before_card_or_calibration() {
+        if alone_with(&[("GAUDIUM_TEST_ALONE", "owners-precheck")]).is_some() {
+            return;
+        }
         let (_root, _reg, q3_dir, mg_dir, q3_h6, _common_h6, mut cfg) = direct_site("owners-precheck");
         cfg.models.push(ModelSpecEntry { id: "unassigned".into(), dir: mg_dir });
         let ids = ["first".to_string()];
@@ -948,6 +951,9 @@ mod direct_binding {
     #[test]
     fn management_handler_runs_qwen4_lane_and_profile_preflight_before_writing_pending() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        if alone_with(&[("GAUDIUM_TEST_ALONE", "handler-preflight")]).is_some() {
+            return;
+        }
 
         let (root, reg, q3_dir, mg_dir, q3_h6, common_h6, _) = direct_site("handler-preflight");
         let q4_dir = root.0.join("models/q4");
@@ -1030,15 +1036,22 @@ mod direct_binding {
         assert!(!reg.join("pending").exists(), "failed preflight must not publish pending");
         assert!(!reg.join("chosen").exists(), "failed preflight must not publish chosen");
 
-        // Case A2: First-load FP8 two-lane Qwen4 (no activation-scale table, no card queue)
-        // must STILL invoke the lane preflight callback and refuse publishing `pending`.
+        // Case A2: First-load FP8 (`Fp8All`, not expert-only `Fp8`) two-lane Qwen4 without an
+        // activation-scale table and without a card queue must pass `first_scales::needed`, run
+        // the real pre-calibration memory-plan + lane preflight callback, and refuse `pending`.
+        let mut q4_fp8_probe = crate::engine::EngineConfig::new(q4_fp8_dir.clone(), PathBuf::new());
+        q4_fp8_probe.precision = crate::engine::fp8_graph::WeightPrecision::Fp8All;
+        assert!(
+            crate::engine::first_scales::needed(&q4_fp8_probe),
+            "Case A2 fixture must require first-load FP8 scale calibration"
+        );
         {
             let state = Arc::get_mut(&mut e.h.state).unwrap();
             state.cfg.card_queue = None;
             state.cfg.per_model.push((
                 "q4-fp8-lanes".into(),
                 ModelRunOptions {
-                    precision: Some(crate::engine::fp8_graph::WeightPrecision::Fp8),
+                    precision: Some(crate::engine::fp8_graph::WeightPrecision::Fp8All),
                     ..Default::default()
                 },
             ));
@@ -1120,6 +1133,38 @@ mod direct_binding {
             "expected staged profile worker check, got: {reply2}"
         );
         assert!(!reg.join("pending").exists(), "failed profile preflight must not publish pending");
+
+        // Case C: formats sent with a registration are validated and persisted by the handler, never dropped.
+        let with_formats = json::parse_json(&format!(
+            r#"{{"action":"register","id":"q3-new","path":"{}","draft":"","context":8192,"formats":{{"weights":"no such"}}}}"#,
+            q3_dir.display()
+        ))
+        .unwrap();
+        let out3 = Arc::new(Mutex::new(Vec::new()));
+        let mut conn3 = crate::server::conn::Conn::memory(Arc::clone(&out3));
+        crate::server::registry::handle_in(&e.h.state, &req, true, &mut conn3, "register", &with_formats, &reg, &ok_lanes);
+        let reply3 = String::from_utf8(out3.lock().unwrap().clone()).unwrap();
+        assert!(reply3.starts_with("HTTP/1.1 400") && reply3.contains("Unknown format"), "{reply3}");
+        assert!(!reg.join("pending").exists());
+
+        let valid_with_formats = json::parse_json(&format!(
+            r#"{{"action":"register","id":"q3-new","path":"{}","draft":"","context":8192,"formats":{{"weights":"fp8","keys":"bf16","values":"bf16","drafter":"none","draft":null}}}}"#,
+            q3_dir.display()
+        ))
+        .unwrap();
+        let out4 = Arc::new(Mutex::new(Vec::new()));
+        let mut conn4 = crate::server::conn::Conn::memory(Arc::clone(&out4));
+        crate::server::registry::handle_in(&e.h.state, &req, true, &mut conn4, "register", &valid_with_formats, &reg, &ok_lanes);
+        let reply4 = String::from_utf8(out4.lock().unwrap().clone()).unwrap();
+        assert!(reply4.starts_with("HTTP/1.1 200") && reply4.contains(r#""restarting":true"#), "{reply4}");
+        let pending = fs::read_to_string(reg.join("pending")).unwrap();
+        assert_eq!(pending.lines().count(), 2, "pending must persist both model and formats: {pending}");
+        let mut restored = e.h.state.cfg.clone();
+        let mut restore_sel = sel.clone();
+        assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut restore_sel)), Ok(true));
+        let own = &restored.per_model.iter().find(|(k, _)| k == "q3-new").unwrap().1;
+        assert_eq!(own.precision, Some(crate::engine::fp8_graph::WeightPrecision::Fp8All));
+        assert_eq!(own.kv_fp8_values, Some(false));
     }
 
     /// Saved context overrides must not make `--ghost-drafts` admission order-dependent when
@@ -1393,5 +1438,385 @@ mod direct_binding {
         let ok_p2 = crate::server::context::check_with(&phase2_cfg, "reg-q3", Err(ambiguous.into()))
             .unwrap_err();
         assert!(ok_p2.contains(ambiguous), "{ok_p2}");
+    }
+
+    /// Runs this test again alone, in a process with `vars`; `None` in that process.
+    fn alone_with(vars: &[(&str, &str)]) -> Option<()> {
+        if vars.iter().all(|(k, v)| std::env::var(k).is_ok_and(|own| own == *v)) {
+            return None;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_remove("GAUDIUM_FP8_ACT")
+            .env_remove("GAUDIUM_CARDS")
+            .env_remove("IG_PCI")
+            .envs(vars.iter().copied())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .output()
+            .unwrap();
+        assert!(child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"), "{child:?}");
+        Some(())
+    }
+
+    fn ctx_of(cfg: &ServerConfig, id: &str) -> Option<u64> {
+        cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.max_ctx)
+    }
+
+    fn q3_owner(ids: &[String], h6: PathBuf) -> [Option<DirectAliases<'_>>; 6] {
+        [Some(DirectAliases { ids, h6, profile: None }), None, None, None, None, None]
+    }
+
+    /// A newly chosen DFusion file that its model cannot take ends the trial, also where the kept model has a saved
+    /// context, which defers its admission, and another model could be served alone. Nothing of the trial stays.
+    #[test]
+    fn a_new_head_never_drops_a_kept_alias_with_a_saved_context() {
+        let (root, reg, _q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("new-head-ctx");
+        let gemma_dir = root.0.join("models/gemma");
+        let gemma_cfg = crate::engine::gemma4::tests::b31_config()
+            .replacen(r#""vocab_size""#, r#""max_position_embeddings": 262144, "vocab_size""#, 1);
+        write_checkpoint(&gemma_dir, &gemma_cfg);
+        let head_file = root.0.join("heads/keep.dfusion");
+        fs::create_dir_all(head_file.parent().unwrap()).unwrap();
+        fs::write(&head_file, b"head").unwrap();
+        let mut args = crate::dfusion::Arguments::default();
+        args.set("--dfusion-file", head_file.to_str().unwrap().into()).unwrap();
+        let mut options = args.finish().unwrap().unwrap();
+        (options.model, options.origin) = (Some("first".into()), crate::dfusion::Origin::Kept);
+        cfg.dfusion = Some(options);
+
+        let kept = format!("{}\n{{\"context\":8192,\"id\":\"gemma\"}}\n", add_line("gemma", &gemma_dir, 4096));
+        publish(&reg, "active", &kept).unwrap();
+        publish(&reg, "pending", &format!("{kept}{{\"head\":\"keep.dfusion\",\"id\":\"gemma\"}}\n")).unwrap();
+        let ids = ["first".to_string()];
+        let defaults = DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() };
+        let mut sel = Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), defaults, None, None);
+        let mut trial = cfg.clone();
+        let err = restore_from_with(&mut trial, &reg, Some(&mut sel)).unwrap_err();
+        assert!(err.contains("Direct alias gemma"), "{err}");
+        assert_eq!(ids_of(&trial), ["first"], "a refused trial leaves the configuration as it was");
+        assert!(sel.owner_for("gemma").is_none());
+        assert_eq!(trial.dfusion.as_ref().unwrap().model.as_deref(), Some("first"));
+
+        // the next start has the kept model with its context
+        assert_eq!(restore_from_with(&mut trial, &reg, Some(&mut sel)), Ok(false));
+        assert_eq!((ids_of(&trial), ctx_of(&trial, "gemma")), (vec!["first", "gemma"], Some(8192)));
+
+        // Also exercise the deferred fallback path: accepted alias with a stale saved context
+        // (0 tokens, skipped by Phase 2) plus a new incompatible DFusion head must still reject
+        // the trial rather than discarding the accepted alias.
+        let stale_kept = format!("{}\n{{\"context\":0,\"id\":\"gemma\"}}\n", add_line("gemma", &gemma_dir, 4096));
+        publish(&reg, "active", &stale_kept).unwrap();
+        publish(&reg, "pending", &format!("{stale_kept}{{\"head\":\"keep.dfusion\",\"id\":\"gemma\"}}\n")).unwrap();
+        let mut sel2 = Selection::from_owners(&q3_owner(&ids, q3_h6), DirectDefaults { h6: Some(common_h6), ..Default::default() }, None, None);
+        let mut trial2 = cfg.clone();
+        let err2 = restore_from_with(&mut trial2, &reg, Some(&mut sel2)).unwrap_err();
+        assert!(err2.contains("Direct alias gemma"), "{err2}");
+        assert_eq!(ids_of(&trial2), ["first"]);
+        assert!(sel2.owner_for("gemma").is_none());
+        assert_eq!(trial2.dfusion.as_ref().unwrap().model.as_deref(), Some("first"));
+        assert_eq!(restore_from_with(&mut trial2, &reg, Some(&mut sel2)), Ok(false));
+        assert_eq!((ids_of(&trial2), ctx_of(&trial2, "gemma")), (vec!["first", "gemma"], Some(4096)));
+    }
+
+    /// NemoChonk is one engine on all its cards, so the count of engines says nothing about the queue, which grants
+    /// one card: the cards of the option and those of the environment (`GAUDIUM_CARDS`, `IG_PCI`) are counted.
+    #[test]
+    fn a_split_model_never_waits_in_the_queue_of_one_card() {
+        use crate::server::{card_queue::tests::test_config, check_model_cards, direct::ONE_QUEUE};
+        const TWO: &str = "01:00.0,02:00.0";
+        if std::env::var("GAUDIUM_TEST_ALONE").is_err() {
+            assert!(alone_with(&[("GAUDIUM_TEST_ALONE", "nemo-queue-gaudium"), ("GAUDIUM_CARDS", TWO)]).is_some());
+            assert!(alone_with(&[("GAUDIUM_TEST_ALONE", "nemo-queue-ig"), ("IG_PCI", TWO)]).is_some());
+            return;
+        }
+        let (root, reg, _q3_dir, _mg_dir, _q3_h6, common_h6, mut cfg) = direct_site("nemo-queue");
+        let nano = root.0.join("models/nano");
+        write_nano_checkpoint(&nano);
+        let spec = crate::engine::model_spec(&nano).unwrap();
+        let queue = test_config(&root.0);
+        cfg.models = vec![ModelSpecEntry { id: "nano".into(), dir: nano.clone() }];
+        cfg.card_queue = Some(queue.clone());
+        let line = add_line("nano", &nano, 8192);
+        let req = json::parse_json(&line).unwrap();
+        for (cards, one) in [(Some("01:00.0"), true), (Some(TWO), false), (None, false)] {
+            cfg.per_model = vec![("nano".into(), ModelRunOptions {
+                cards: cards.map(str::to_string),
+                direct_family: Some(ModelFamily::NemoChonk),
+                ..Default::default()
+            })];
+            let refused = check_model_cards(&cfg, "nano", &spec).err();
+            assert_eq!(refused.is_none(), one, "{cards:?}: {refused:?}");
+            assert!(refused.is_none_or(|e| e.contains(ONE_QUEUE)));
+            let mut free = cfg.clone();
+            free.card_queue = None;
+            check_model_cards(&free, "nano", &spec).unwrap();
+
+            // live registration preflight and startup restore enforce the same resolved card rule
+            let mut own = cfg.clone();
+            own.models.clear();
+            own.per_model[0].1.direct_family = None;
+            let mut add_sel = Selection::from_owners(&Default::default(), DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() }, None, None);
+            let added = add_with(&mut own.clone(), &reg, &req, Some(&mut add_sel), true);
+            assert_eq!(added.is_ok(), one, "add {cards:?}: {added:?}");
+            assert!(added.err().is_none_or(|e| e.contains(ONE_QUEUE)));
+
+            let mut sel = Selection::from_owners(&Default::default(), DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() }, None, None);
+            publish(&reg, "pending", &format!("{line}\n")).unwrap();
+            let restored = restore_from_with(&mut own, &reg, Some(&mut sel));
+            assert_eq!(restored.is_ok(), one, "restore {cards:?}: {restored:?}");
+            assert!(restored.err().is_none_or(|e| e.contains(ONE_QUEUE)));
+        }
+        // the last places before the ranks are started (`Route::load` and `open_live_for_alias`)
+        let two = crate::engine::nemochonk::cards::pci::parse_pci_list(TWO).unwrap();
+        let route = crate::server::direct::Route::NemoChonk {
+            alias: "nano".into(), h6: common_h6.clone(), profile: None, bytes: 1, per_card_bytes: vec![1, 1],
+            formats: crate::engine::nemochonk::cards::stage_loader::StageFormats::BF16, cards: two,
+            transport: crate::engine::nemochonk::cards::transport::TransportConfig::default().kind, options_off: Vec::new(),
+        };
+        let mut engine = crate::engine::EngineConfig::new(nano, PathBuf::new());
+        assert!(matches!(route.load(&engine, Some(&queue)), Err(e) if e == ONE_QUEUE));
+        engine.cards = None;
+        assert!(matches!(
+            crate::engine::nemochonk::runtime::engine::open_live_for_alias(&engine, &common_h6, Some((queue.owner.as_str(), queue.dir.as_path())), None, "nano"),
+            Err(e) if e == ONE_QUEUE
+        ));
+        engine.cards = Some(TWO.into());
+        assert!(matches!(
+            crate::engine::nemochonk::runtime::engine::open_live_for_alias(&engine, &common_h6, Some((queue.owner.as_str(), queue.dir.as_path())), None, "nano"),
+            Err(e) if e == ONE_QUEUE
+        ));
+    }
+
+    /// Qwen3 with every dense matrix in FP8 and no table of scales, which a start measures first.
+    fn first_fp8(cfg: &mut ServerConfig, id: &str) {
+        cfg.per_model.push((id.into(), ModelRunOptions {
+            precision: Some(crate::engine::fp8_graph::WeightPrecision::Fp8All),
+            ..Default::default()
+        }));
+    }
+
+    fn engine_of(cfg: &ServerConfig, id: &str) -> crate::engine::EngineConfig {
+        let dir = &cfg.models.iter().find(|m| m.id == id).unwrap().dir;
+        crate::server::engine_config_of(cfg, id, dir, crate::server::served_max_ctx(cfg, id, dir)).0
+    }
+
+    /// A model whose scales are still to be measured is planned as it is loaded behind that: its saved context and
+    /// formats stay, and one that is too large for the card is refused.
+    #[test]
+    fn a_first_fp8_load_is_planned_in_full_and_keeps_its_context() {
+        use crate::engine::first_scales::{needed, table_to_make};
+        use crate::server::registry::{add_with_capacity, restore_from_with_capacity};
+        if alone_with(&[("GAUDIUM_TEST_ALONE", "fp8-plan")]).is_some() {
+            return;
+        }
+        let (_root, reg, q3_dir, _mg_dir, q3_h6, _common_h6, mut cfg) = direct_site("first-fp8");
+        first_fp8(&mut cfg, "fp8");
+        let ids = ["first".to_string()];
+        let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), DirectDefaults::default(), None, None);
+        let card = crate::engine::direct_hbm::TEST_CARD_BYTES;
+        let line = add_line("fp8", &q3_dir, 8192);
+        let kept = |cache: &str| format!(
+            "{line}\n{{\"context\":16384,\"id\":\"fp8\"}}\n{{\"formats\":{{\"weights\":\"fp8\",\"keys\":\"{cache}\",\"values\":\"fp8\",\"drafter\":\"none\",\"draft\":null}},\"id\":\"fp8\"}}\n"
+        );
+        publish(&reg, "active", &kept("fp8")).unwrap();
+        let mut sel = of();
+        let mut restored = cfg.clone();
+        assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut sel)), Ok(false));
+        assert!(needed(&engine_of(&restored, "fp8")), "the fixture must be a first load");
+        assert_eq!((ids_of(&restored), ctx_of(&restored, "fp8")), (vec!["first", "fp8"], Some(16384)));
+        let own = &restored.per_model.iter().find(|(k, _)| k == "fp8").unwrap().1;
+        assert_eq!((own.kv_dtype, own.formats_lost.as_deref()), (Some(crate::verified::KvDtype::KvFp8), None));
+
+        // the plan is the one that the measured table gives, and it is weighed against the card
+        let bytes = |cfg: &ServerConfig| {
+            let _scope = crate::server::direct::scope_selection(&sel);
+            crate::server::direct::plan(&mut cfg.clone(), "fp8", None).unwrap().unwrap().bytes
+        };
+        let before = bytes(&restored);
+        let request = json::parse_json(&line).unwrap();
+        let small = before / 2;
+        for (room, fits) in [(card, true), (small, false)] {
+            let got = add_with_capacity(&mut cfg.clone(), &reg, &request, Some(&mut of()), true, &|_| Ok(Some(room)));
+            assert_eq!(got.is_ok(), fits, "{got:?}");
+            assert!(got.err().is_none_or(|e| e.contains("card memory") || e.contains("does not fit")));
+        }
+        publish(&reg, "pending", &kept("bf16")).unwrap();
+        assert!(restore_from_with_capacity(&mut cfg.clone(), &reg, Some(&mut of()), &|_| Ok(Some(small))).is_err());
+
+        // a server that gets its card from a queue measures nothing, so there the table is missing
+        let mut queued = cfg.clone();
+        queued.card_queue = Some(crate::server::card_queue::tests::test_config(&_root.0));
+        let err = add_with(&mut queued, &reg, &request, Some(&mut of()), true).unwrap_err();
+        assert!(err.contains("activation-scale table"), "{err}");
+
+        let table = table_to_make(&engine_of(&restored, "fp8")).unwrap();
+        let sites: String = (0..36).flat_map(|l| ["h", "core", "h2", "m"].map(|s| format!("L{l}_{s} 2 30.0 1.0\n"))).collect();
+        fs::create_dir_all(table.parent().unwrap()).unwrap();
+        fs::write(&table, sites).unwrap();
+        assert!(!needed(&engine_of(&restored, "fp8")));
+        assert_eq!(bytes(&restored), before);
+    }
+
+    /// At a start no scale table is measured before every alias has a route, the card was read and the model fits.
+    #[test]
+    fn a_start_plans_every_route_before_it_measures_scales() {
+        use crate::server::direct::measure_first;
+        use std::cell::{Cell, RefCell};
+        if alone_with(&[("GAUDIUM_TEST_ALONE", "fp8-start")]).is_some() {
+            return;
+        }
+        let (root, _reg, q3_dir, _mg_dir, q3_h6, common_h6, mut cfg) = direct_site("measure-first");
+        first_fp8(&mut cfg, "fp8");
+        cfg.models.push(ModelSpecEntry { id: "fp8".into(), dir: q3_dir });
+        cfg.per_model[1].1.max_ctx = Some(8192);
+        // (lanes of Qwen4 without a profile ask the firmware)
+        cfg.models.push(ModelSpecEntry { id: "lanes".into(), dir: root.0.join("models/q4") });
+        cfg.per_model.push(("lanes".into(), ModelRunOptions { max_ctx: Some(16384), parallel: Some(2), ..Default::default() }));
+        let (q3, q4) = (["first".to_string(), "fp8".to_string()], ["lanes".to_string()]);
+        let mut owners = q3_owner(&q3, q3_h6);
+        owners[1] = Some(DirectAliases { ids: &q4, h6: common_h6, profile: None });
+        crate::server::direct::prepare(&mut cfg, owners.each_ref().map(Option::as_ref)).unwrap();
+        assert!(crate::engine::first_scales::needed(&engine_of(&cfg, "fp8")));
+
+        let card = crate::engine::direct_hbm::TEST_CARD_BYTES;
+        let (steps, measured) = (RefCell::new(Vec::new()), Cell::new(0));
+        let run = |cfg: &ServerConfig, lanes: Result<(), String>, room: Result<Option<u64>, String>| {
+            steps.borrow_mut().clear();
+            measured.set(0);
+            measure_first(cfg, &owners, [None, None], &|| { steps.borrow_mut().push("firmware"); lanes.clone() },
+                &|_, _| {
+                    if steps.borrow().last() != Some(&"card") {
+                        steps.borrow_mut().push("card");
+                    }
+                    room.clone()
+                },
+                &|_, _, shared| {
+                    steps.borrow_mut().push("measure");
+                    measured.set(measured.get() + 1);
+                    if shared { Err("by hand".into()) } else { Ok(()) }
+                })
+        };
+        assert!(run(&cfg, Ok(()), Ok(Some(card))).unwrap().is_empty());
+        assert_eq!(*steps.borrow(), ["card", "firmware", "measure"]);
+        assert!(run(&cfg, Err("bad firmware".into()), Ok(Some(card))).unwrap_err().contains("bad firmware"));
+        assert_eq!(measured.get(), 0);
+        assert!(run(&cfg, Ok(()), Err("8 cards".into())).unwrap_err().contains("8 cards"));
+        assert_eq!(measured.get(), 0);
+        // another alias with an option no start takes
+        let mut wrong = cfg.clone();
+        wrong.per_model[0].1.max_ctx = Some(2048);
+        assert!(run(&wrong, Ok(()), Ok(Some(card))).is_err());
+        assert_eq!(measured.get(), 0);
+        // too large: nothing is measured, and the last plan can still refuse this model alone
+        let left = run(&cfg, Ok(()), Ok(Some(4 << 30))).unwrap();
+        assert_eq!((left.len(), measured.get()), (1, 0));
+        let routes = crate::engine::fp8_pack::with_tables_to_come(left, || {
+            crate::server::direct::planned_routes(&mut cfg.clone(), owners.clone(), [None, None], None, Some(4 << 30))
+        }).unwrap();
+        assert!(routes["fp8"].check_memory("fp8", Some(4 << 30)).is_err());
+        // a queue hands out the card: only the hint how to measure by hand, before any plan
+        let mut queued = cfg.clone();
+        queued.card_queue = Some(crate::server::card_queue::tests::test_config(&root.0));
+        assert!(run(&queued, Ok(()), Ok(Some(card))).unwrap_err().contains("by hand"));
+        assert_eq!(*steps.borrow(), ["measure"]);
+    }
+
+    /// The kept drafter of an entry counts only where the command line names no other and no own MTP head; a
+    /// drafter that is used is checked wherever it was named.
+    #[test]
+    fn a_kept_drafter_that_is_replaced_may_be_gone() {
+        let (root, reg, q3_dir, _mg_dir, q3_h6, common_h6, cfg) = direct_site("replaced-draft");
+        let spine = root.0.join("spine");
+        write_checkpoint(&spine, crate::engine::qwen3::spec::dspine::tests::CFG_8B);
+        let gone = root.0.join("models/gone");
+        let line = |id: &str, dir: &Path| add_line(id, dir, 8192).replace(r#""draft":"""#, &format!(r#""draft":"{}""#, gone.display()));
+        let ids = ["first".to_string()];
+        let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), DirectDefaults { h6: Some(common_h6.clone()), ..Default::default() }, None, None);
+        let restore = |id: &str, dir: &Path, own: Option<ModelRunOptions>| {
+            publish(&reg, "active", &format!("{}\n", line(id, dir))).unwrap();
+            let mut c = cfg.clone();
+            c.per_model.extend(own.map(|o| (id.to_string(), o)));
+            assert_eq!(restore_from_with(&mut c, &reg, Some(&mut of())), Ok(false));
+            c.models.iter().any(|m| m.id == id).then(|| c.per_model.iter().find(|(k, _)| k == id).unwrap().1.clone())
+        };
+        let draft = |d: &Path| Some(ModelRunOptions { draft_model: Some(d.into()), ..Default::default() });
+        assert!(restore("q3-b", &q3_dir, None).is_none(), "the drafter it would use is gone");
+        assert_eq!(restore("q3-b", &q3_dir, draft(&spine)).unwrap().draft_model.as_ref(), Some(&spine));
+        assert!(restore("q3-b", &q3_dir, draft(&gone)).is_none());
+        assert!(restore("q3-b", &q3_dir, draft(&q3_dir)).is_none(), "a model is not its own drafter");
+        let nano = root.0.join("models/nano");
+        write_nano_checkpoint(&nano);
+        for own in [ModelRunOptions { own_mtp: true, ..Default::default() }, ModelRunOptions { draft_model: Some("off".into()), ..Default::default() }] {
+            let own = ModelRunOptions { cards: Some("01:00.0".into()), ..own };
+            assert!(restore("nano", &nano, Some(own.clone())).is_some(), "{:?}", own.draft_model);
+        }
+        // a new request is kept for later starts, so its own drafter must be there, and an invalid
+        // effective CLI drafter override is also refused on live registration
+        let mut c = cfg.clone();
+        c.per_model.push(("q3-b".into(), draft(&spine).unwrap()));
+        let request = json::parse_json(&line("q3-b", &q3_dir)).unwrap();
+        assert!(add_with(&mut c, &reg, &request, Some(&mut of()), true).unwrap_err().contains("does not exist"));
+        let mut c_bad_cli = cfg.clone();
+        c_bad_cli.per_model.push(("q3-b".into(), draft(&gone).unwrap()));
+        let empty_draft_req = json::parse_json(&add_line("q3-b", &q3_dir, 8192)).unwrap();
+        assert!(add_with(&mut c_bad_cli, &reg, &empty_draft_req, Some(&mut of()), true).unwrap_err().contains("names no separate drafter"));
+        // pending trial restore with missing saved draft still succeeds when CLI drafter supersedes
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &format!("{}\n", line("q3-b", &q3_dir))).unwrap();
+        let mut c_trial = cfg;
+        c_trial.per_model.push(("q3-b".into(), draft(&spine).unwrap()));
+        assert_eq!(restore_from_with(&mut c_trial, &reg, Some(&mut of())), Ok(true));
+    }
+
+    /// The formats sent with a new model are kept with it and come back at the start, or refuse it.
+    #[test]
+    fn a_new_model_is_kept_with_the_formats_sent_with_it() {
+        use crate::server::registry::{register, register_with_capacity};
+        if alone_with(&[("GAUDIUM_TEST_ALONE", "register-formats")]).is_some() {
+            return;
+        }
+        let (_root, reg, q3_dir, _mg_dir, q3_h6, _common_h6, cfg) = direct_site("register-formats");
+        let ids = ["first".to_string()];
+        let of = || Selection::from_owners(&q3_owner(&ids, q3_h6.clone()), DirectDefaults::default(), None, None);
+        let formats = |weights: &str, drafter: &str| format!(r#"{{"weights":"{weights}","keys":"bf16","values":"bf16","drafter":"{drafter}","draft":null}}"#);
+        let ask = |formats: &str| {
+            let v = json::parse_json(&add_line("new", &q3_dir, 8192).replace("}", &format!(",\"formats\":{formats}}}"))).unwrap();
+            register(&cfg, &reg, &v, Some(&mut of()), v.get("formats"), &[], &|| Ok(()))
+        };
+        let lines = ask(&formats("fp8", "none")).unwrap();
+        assert_eq!(lines.lines().count(), 2, "{lines}");
+        publish(&reg, "pending", &format!("{lines}\n")).unwrap();
+        let mut restored = cfg.clone();
+        assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut of())), Ok(true));
+        let own = &restored.per_model.iter().find(|(k, _)| k == "new").unwrap().1;
+        assert_eq!(own.precision, Some(crate::engine::fp8_graph::WeightPrecision::Fp8All));
+        assert_eq!(own.kv_fp8_values, Some(false), "the whole choice, not only its weights");
+        // the formats it has anyway need no line
+        assert_eq!(ask(&formats("bf16", "none")).unwrap().lines().count(), 1);
+        for bad in [formats("fp4", "none"), formats("bf16", "/nowhere"), formats("fp8", "own"), "[]".into()] {
+            assert!(ask(&bad).is_err(), "{bad}");
+        }
+        // Ambiguous multi-card capacity reports format and preflight errors first, still fails
+        // closed on valid formats, and never leaks `several_models` policy on speculative registration.
+        let ambiguous = "this machine has 8 cards: name the control node in GAUDIUM_CARD_CONTROL";
+        let err_cap = |_: &ServerConfig, _: &str| -> Result<Option<u64>, String> { Err(ambiguous.into()) };
+        crate::nic::options::planned_apart(|| {
+            crate::nic::options::set_several_models(false);
+            let k8v4 = r#"{"weights":"fp8","keys":"fp8","values":"int4","drafter":"none","draft":null}"#;
+            let bad_v = json::parse_json(&add_line("new", &q3_dir, 8192).replace("}", &format!(",\"formats\":{k8v4}}}"))).unwrap();
+            let err_bad = register_with_capacity(&cfg, &reg, &bad_v, Some(&mut of()), bad_v.get("formats"), &[], &|| Ok(()), &err_cap).unwrap_err();
+            assert!(!err_bad.contains(ambiguous), "format refusal must precede ambiguous capacity: {err_bad}");
+            assert!(!crate::nic::options::several_models());
+
+            let ok_v = json::parse_json(&add_line("new", &q3_dir, 8192).replace("}", &format!(",\"formats\":{}}}", formats("fp8", "none")))).unwrap();
+            let err_cap_res = register_with_capacity(&cfg, &reg, &ok_v, Some(&mut of()), ok_v.get("formats"), &[], &|| Ok(()), &err_cap).unwrap_err();
+            assert!(err_cap_res.contains(ambiguous), "{err_cap_res}");
+            assert!(!crate::nic::options::several_models());
+        });
+        // without a Direct owner there is nothing to choose formats of
+        let mut mock = cfg.clone();
+        mock.mock_engine = Some(0.0);
+        let v = json::parse_json(&add_line("new", &q3_dir, 8192)).unwrap();
+        let chosen = json::parse_json(&formats("fp8", "none")).unwrap();
+        assert!(register(&mock, &reg, &v, None, Some(&chosen), &[], &|| Ok(())).unwrap_err().contains("Direct model"));
     }
 }

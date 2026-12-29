@@ -179,10 +179,31 @@ fn add_with_preflight_cap(
     cfg: &mut ServerConfig,
     base: &Path,
     v: &JsonValue,
-    selection: Option<&mut direct::Selection>,
+    mut selection: Option<&mut direct::Selection>,
     admit_now: bool,
     lanes_ready: Option<&dyn Fn() -> Result<(), String>>,
     cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
+) -> Result<String, String> {
+    let line = bind(cfg, base, v, selection.as_deref_mut(), admit_now)?;
+    if let Some(sel) = selection.filter(|_| cfg.mock_engine.is_none() && admit_now) {
+        let id = label(field(v, "id"))?;
+        let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
+        let cap = cap_of(cfg, id);
+        sel.admit_added_with_preflight(cfg, id, &dir, cap.clone().ok().flatten(), lanes_ready)?;
+        // (a wrong option is told first: it needs no card)
+        cap?;
+    }
+    Ok(line)
+}
+
+/// Adds the model of `v` to `cfg` and to its Direct owner, without a plan of its load, and gives its line of the
+/// registry. `asked`: `v` is a new request, not a line of the registry.
+fn bind(
+    cfg: &mut ServerConfig,
+    base: &Path,
+    v: &JsonValue,
+    selection: Option<&mut direct::Selection>,
+    asked: bool,
 ) -> Result<String, String> {
     let id = label(field(v, "id"))?;
     if cfg.models.iter().any(|m| m.id.eq_ignore_ascii_case(id)) {
@@ -192,12 +213,18 @@ fn add_with_preflight_cap(
     if dir.join("model_index.json").is_file() {
         return Err("Image models cannot be registered as text models.".into());
     }
+    // A drafter of the command line, or its `mtp`, replaces the kept one. The kept one is not read then, and may
+    // be gone; a new request (`asked`) names one that is there, since it is kept for later starts.
+    // TODO(rusty-bends-overhaul): the drafter a load reads is always checked, and a replaced one never refuses a start.
     let draft = field(v, "draft");
-    let draft_model = if draft.is_empty() {
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let replaced = own.is_some_and(|o| o.own_mtp || o.draft_model.is_some());
+    let draft_model = if draft.is_empty() || replaced && !asked {
         None
     } else {
         Some(location(base, draft)?)
     };
+    let own_draft = own.filter(|o| !o.own_mtp).and_then(|o| o.draft_model.clone()).filter(|d| d.as_os_str() != "off");
     let ctx = v
         .get("context")
         .and_then(JsonValue::as_u64)
@@ -240,6 +267,12 @@ fn add_with_preflight_cap(
             return Err("Choose a separate drafter directory with config.json.".into());
         }
     }
+    if let Some(d) = own_draft {
+        let there = d.join("config.json").is_file() || crate::gguf::dflash2::is_dflash_gguf(&d);
+        if !there || d.canonicalize().is_ok_and(|d| d == dir) {
+            return Err(format!("--draft-model {id}={} names no separate drafter.", d.display()));
+        }
+    }
     cfg.models.push(ModelSpecEntry {
         id: id.into(),
         dir: dir.clone(),
@@ -273,18 +306,6 @@ fn add_with_preflight_cap(
     }
     if let Some(sel) = selection {
         sel.bind_added(cfg, id, &dir)?;
-        if cfg.mock_engine.is_none() && admit_now {
-            let cap = cap_of(cfg, id);
-            sel.admit_added_with_preflight(
-                cfg,
-                id,
-                &dir,
-                cap.clone().ok().flatten(),
-                lanes_ready,
-            )?;
-            // (a wrong option is told first: it needs no card)
-            cap?;
-        }
     } else if cfg.mock_engine.is_none() {
         crate::engine::direct_target::DirectTarget::from_spec(&text, &spec)
             .map_err(|e| format!("model '{id}': {e}"))?;
@@ -296,6 +317,56 @@ fn add_with_preflight_cap(
         jq(field(v, "path")),
         jq(draft)
     ))
+}
+
+/// Adds the model of a request to `cfg` as the next start would, with the `formats` chosen for it, and gives
+/// the lines that keep both. The model is admitted once, in those formats: it may fit in no others.
+// TODO(rusty-bends-overhaul): the formats of a request are kept with its model or refuse it, never dropped.
+pub(super) fn register(
+    cfg: &ServerConfig,
+    base: &Path,
+    v: &JsonValue,
+    selection: Option<&mut direct::Selection>,
+    formats: Option<&JsonValue>,
+    roots: &[PathBuf],
+    preflight: &dyn Fn() -> Result<(), String>,
+) -> Result<String, String> {
+    register_with_capacity(cfg, base, v, selection, formats, roots, preflight, &super::context::capacity_for)
+}
+
+pub(super) fn register_with_capacity(
+    cfg: &ServerConfig,
+    base: &Path,
+    v: &JsonValue,
+    mut selection: Option<&mut direct::Selection>,
+    formats: Option<&JsonValue>,
+    roots: &[PathBuf],
+    preflight: &dyn Fn() -> Result<(), String>,
+    cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
+) -> Result<String, String> {
+    let mut next = cfg.clone();
+    let Some(formats) = formats else {
+        return add_with_preflight_cap(&mut next, base, v, selection, true, Some(preflight), cap_of);
+    };
+    let model = bind(&mut next, base, v, selection.as_deref_mut(), true)?;
+    let selection = selection.ok_or("Formats are chosen for a Direct model only.")?;
+    let id = label(field(v, "id"))?;
+    let line = crate::nic::options::planned_apart(|| {
+        crate::nic::options::set_several_models(super::serves_several_models(&next));
+        let _scope = direct::scope_selection(selection);
+        let choice = formats::asked(&next, id, formats, roots)?;
+        let cap = cap_of(&next, id);
+        let hbm = cap.clone().ok().flatten();
+        let (line, chosen) = formats::record_with_capacity(&next, id, &choice, Ok(hbm))?;
+        if chosen.mock_engine.is_none() {
+            let dir = &chosen.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir;
+            selection.admit_added_with_preflight(&chosen, id, dir, hbm, Some(preflight))?;
+        }
+        // (a wrong option or preflight refusal is told first: it needs no card)
+        cap?;
+        Ok::<_, String>(line)
+    })?;
+    Ok(std::iter::once(model).chain(line).collect::<Vec<_>>().join("\n"))
 }
 
 fn active(base: &Path) -> Result<String, String> {
@@ -375,7 +446,25 @@ pub(super) fn restore_from_with(
     restore_from_with_capacity(cfg, base, selection, &context::capacity_for)
 }
 
+// TODO(rusty-bends-overhaul): a refused trial leaves `cfg` and `selection` as they were.
 pub(super) fn restore_from_with_capacity(
+    cfg: &mut ServerConfig,
+    base: &Path,
+    mut selection: Option<&mut direct::Selection>,
+    cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
+) -> Result<bool, String> {
+    let before = (cfg.clone(), selection.as_deref().cloned());
+    let restored = restore_lines(cfg, base, selection.as_deref_mut(), cap_of);
+    if restored.is_err() {
+        *cfg = before.0;
+        if let (Some(selection), Some(was)) = (selection, before.1) {
+            *selection = was;
+        }
+    }
+    restored
+}
+
+fn restore_lines(
     cfg: &mut ServerConfig,
     base: &Path,
     mut selection: Option<&mut direct::Selection>,
@@ -435,7 +524,13 @@ pub(super) fn restore_from_with_capacity(
             sel_mut.remove_alias(&entry.id);
         }
     };
+    // Whether a refusal of `entry` is one of what this trial brings, not of a kept model.
+    let of_trial = |cfg: &ServerConfig, entry: &AddedEntry| {
+        let new_head = cfg.dfusion.as_ref().is_some_and(|o| o.origin == Origin::New) && fusion::selected(cfg, &entry.id);
+        entry.is_new || new_head
+    };
     let has_load = |id: &str| models.iter().any(|(own, ..)| own == id);
+    let mut kept_dfusion = cfg.dfusion.clone();
     let mut added = Vec::<AddedEntry>::new();
     // Stage 1A: bind every candidate registry entry before running model-set-dependent
     // Direct admission so entry order cannot change single- vs multi-model policy.
@@ -450,6 +545,7 @@ pub(super) fn restore_from_with_capacity(
             Ok(added_id) => {
                 if let Some(o) = next.dfusion.as_mut().filter(|_| line.starts_with(HEAD) && old(line)) {
                     o.origin = Origin::Kept;
+                    kept_dfusion = Some(o.clone());
                 }
                 if let Some(id) = added_id {
                     let prior_per_model = cfg
@@ -515,10 +611,7 @@ pub(super) fn restore_from_with_capacity(
                     .expect("checked Some")
                     .admit_added(cfg, &id, &dir, hbm);
                 if let Err(err) = verdict {
-                    let new_head = cfg.dfusion.as_ref().is_some_and(|o| {
-                        o.origin == Origin::New && fusion::selected(cfg, &id)
-                    });
-                    if added[i].is_new || new_head || (include_loaded && added[i].load_is_new) {
+                    if of_trial(cfg, &added[i]) || (include_loaded && added[i].load_is_new) {
                         return Err(format!("model registry: {err}"));
                     }
                     let entry = added.remove(i);
@@ -558,6 +651,15 @@ pub(super) fn restore_from_with_capacity(
             }
             Err(e) => e,
         };
+        // A newly chosen DFusion head in this trial must never discard a healthy accepted
+        // saved context or format choice on its target alias.
+        if cfg.dfusion.as_ref().is_some_and(|o| o.origin == Origin::New) && fusion::selected(cfg, &id) {
+            let mut before_head = cfg.clone();
+            before_head.dfusion = kept_dfusion.clone();
+            if with_load_cap(&before_head, &id, ctx, choice.as_ref(), cap_of).is_ok() {
+                return Err(format!("model registry: {e}"));
+            }
+        }
         // One of the two may go, when it is an accepted one. Beside a new one it goes only when it no longer
         // loads by itself: what the owner has just chosen is loaded as chosen or not at all.
         let alone = |ctx, choice| with_load_cap(cfg, &id, ctx, choice, cap_of).ok();
@@ -595,7 +697,7 @@ pub(super) fn restore_from_with_capacity(
                     if let Err(err) =
                         sel.admit_added(cfg, &id, &dir, cap.clone().ok().flatten())
                     {
-                        if added[pos].is_new {
+                        if of_trial(cfg, &added[pos]) {
                             return Err(format!("model registry: {err}"));
                         }
                         let entry = added.remove(pos);
@@ -957,7 +1059,7 @@ pub(super) fn handle_in(
                 Some(direct::Comparison::Aliases(_)) => direct::selection_snapshot(),
                 _ => None,
             };
-            add_with_preflight(&mut served.clone(), base, v, sel.as_mut(), true, Some(preflight))?
+            register(served, base, v, sel.as_mut(), choice, &roots, preflight)?
         } else if matches!(action, "set_context" | "set_formats") {
             String::new()
         } else {

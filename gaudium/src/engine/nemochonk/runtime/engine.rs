@@ -1236,6 +1236,10 @@ pub(crate) fn open_live_for_alias(
     let prefill_buckets = prefill_buckets_from_env()?;
     let pci_list = resolve_cards_list(cfg.cards.as_deref())?;
     let cards = parse_pci_list(&pci_list)?;
+    // TODO(rusty-bends-overhaul): a single-card queue lease never reaches a multi-card NemoChonk launch.
+    if cards.len() > 1 && grant.is_some() {
+        return Err("a model on several cards (--cards, GAUDIUM_CARDS or IG_PCI) cannot wait in the card queue, which grants one card".into());
+    }
     // Before any card opens: the cards read the same variable and refuse the same values.
     let lane_spread = LaneSpread::from_env()?;
     let switch = |name: &str| scheduler_switch(name, std::env::var_os(name).as_deref());
