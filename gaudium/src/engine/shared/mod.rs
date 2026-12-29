@@ -19,6 +19,7 @@ pub mod ple_tier;
 pub mod prefill_opts;
 pub mod prefix_cache;
 pub mod sampling;
+pub(crate) mod session_size;
 pub mod spec;
 pub mod tier_report;
 pub mod wave_graph;
