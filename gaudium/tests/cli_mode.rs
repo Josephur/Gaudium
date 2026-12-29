@@ -244,6 +244,15 @@ fn help_does_not_wait_for_standard_input() {
         let status = status_without_input(args);
         assert!(status.success(), "{args:?}: {status:?}");
     }
+    // handed-on options their parser refuses end the suite before it reads its file
+    for args in [
+        &["--vision-suite", "/dev/stdin", "--", "--max-new", "oops", "--help"][..],
+        &["--vision-suite", "/dev/stdin", "--", "--max-new", "oops", "-h"],
+        &["--vision-suite", "/dev/stdin", "--", "--invalid-test-argument"],
+        &["--vision-suite", "/dev/stdin", "--", "--max-new"],
+    ] {
+        assert_eq!(status_without_input(args).code(), Some(2), "{args:?}");
+    }
 }
 
 #[test]
@@ -255,9 +264,25 @@ fn help_among_the_options_a_suite_hands_on_is_help_and_their_values_are_not() {
         &["--check-placement", path, "--vision-suite", "absent", "--", "-h"],
         &["--check-placement", path, "--vision-suite", "absent", "--out", path, "--", "--chat", "--max-new", "4", "--help"],
         &["--check-placement", path, "--vision-suite", "absent", "--", "--prompt", "--help", "--help"],
+        // (help that is read before what the parser refuses, as in a line of --generate)
+        &["--check-placement", path, "--vision-suite", "absent", "--", "--help", "--max-new", "oops"],
     ] {
         assert_usage(&output(args), args);
         assert!(!dir.exists(), "help created {path} for {args:?}");
+    }
+    // what their parser refuses is refused before anything is set up, with help behind it or not
+    for (args, by) in [
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--max-new", "oops", "--help"][..], "--max-new"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--max-new", "oops", "-h"], "--max-new"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--max-new", "oops"], "--max-new"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--invalid-test-argument", "--help"], "unknown argument '--invalid-test-argument'"),
+        (&["--check-placement", path, "--vision-suite", "absent", "--", "--prompt"], "missing value for --prompt"),
+    ] {
+        let result = output(args);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("VISION SUITE FAIL: after --: ") && stderr.contains(by), "{args:?}: {stderr}");
+        assert!(result.stdout.is_empty() && !dir.exists(), "{args:?} printed or created {path}");
     }
     // the value of a handed-on option is no request: the suite starts, and its file is missing
     for args in [

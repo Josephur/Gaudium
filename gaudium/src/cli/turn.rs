@@ -23,12 +23,14 @@ pub(super) struct Turn<'a> {
     help: bool,
     /// A parser read the whole line and a request for help in it, and its name nowhere.
     asked: bool,
+    /// The parser of this turn read the line to its end, and its name nowhere.
+    ended: bool,
     setup: Option<Setup<'a>>,
 }
 
 impl<'a> Turn<'a> {
     pub(super) fn new(setup: impl FnOnce(Option<&str>) -> bool + 'a) -> Self {
-        Self { names: &[], named: None, help: false, asked: false, setup: Some(Box::new(setup)) }
+        Self { names: &[], named: None, help: false, asked: false, ended: false, setup: Some(Box::new(setup)) }
     }
 
     /// Lets `parser` read the line as the command of `names`. `None`: it read none of them as
@@ -38,7 +40,7 @@ impl<'a> Turn<'a> {
         names: &'static [&'static str],
         parser: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Option<Result<T, String>> {
-        (self.names, self.named, self.help) = (names, None, false);
+        (self.names, self.named, self.help, self.ended) = (names, None, false, false);
         let result = parser(self);
         self.named.map(|_| result)
     }
@@ -65,22 +67,30 @@ impl<'a> Turn<'a> {
     /// command may read, write and set up. An error when the line is another command's.
     pub(super) fn begin(&mut self) -> Result<bool, String> {
         let Some(name) = self.named else {
+            self.ended = true;
             self.asked |= self.help;
             return Err("the arguments do not name this command".into());
         };
         Ok(self.set_up(Some(name)))
     }
 
-    /// Whether `parser` reads a request for help among options another command hands on to
-    /// its command, which stand without its name. `true`: the usage is printed.
-    pub(super) fn forwarded_help<T>(parser: impl FnOnce(&mut Turn) -> Result<T, String>) -> bool {
-        let mut turn = Turn { names: &[], named: None, help: false, asked: false, setup: None };
+    /// Reads the options another command hands on to `parser`'s command, which stand without
+    /// its name, before that command starts anything. `Ok(true)`: a request for help is among
+    /// them and the usage is printed. An error: the parser refuses them, as it would in every
+    /// run they are handed to.
+    pub(super) fn forwarded<T>(parser: impl FnOnce(&mut Turn) -> Result<T, String>) -> Result<bool, String> {
+        let mut turn = Turn { names: &[], named: None, help: false, asked: false, ended: false, setup: None };
         // (without a name the parser stops at `begin`, at the latest)
-        let _ = parser(&mut turn);
+        let result = parser(&mut turn);
         if turn.help {
+            // (read as an option before anything the parser refused, as in a line of its own)
             print_usage();
+            return Ok(true);
         }
-        turn.help
+        match result {
+            Err(refused) if !turn.ended => Err(refused),
+            _ => Ok(false),
+        }
     }
 
     /// Whether a line no parser took asks for help: in its first word, which is no value, in

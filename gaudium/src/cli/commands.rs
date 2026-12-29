@@ -60,8 +60,10 @@ pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) ->
         }
         i += 1;
     }
-    // (a request for help among the options for `--generate` is one for the suite: no row runs)
-    if super::turn::Turn::forwarded_help(|turn| super::generate::run_generate(&o.extra, turn)) {
+    // The options for `--generate` are read before anything starts. A request for help among
+    // them is one for the suite, and no row could run with what their parser refuses.
+    let handed_on = super::turn::Turn::forwarded(|turn| super::generate::run_generate(&o.extra, turn));
+    if handed_on.map_err(|e| format!("after --: {e}"))? {
         return Ok(true);
     }
     turn.begin()?;

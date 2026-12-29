@@ -392,13 +392,18 @@ fn a_line_no_parser_took_asks_for_help_only_where_help_is_no_value() {
 #[test]
 fn help_among_handed_on_options_is_read_by_their_parser() {
     let asked = |line: &str| {
-        let args: Vec<String> = line.split(' ').map(str::to_string).collect();
-        super::Turn::forwarded_help(|turn| toy(&args, turn))
+        let args: Vec<String> = line.split(' ').filter(|word| !word.is_empty()).map(str::to_string).collect();
+        super::Turn::forwarded(|turn| toy(&args, turn))
     };
-    for line in ["--help", "--flag -h", "--text x --help", "--text --help -h"] {
-        assert!(asked(line), "{line}");
+    // (help that is read before what the parser refuses is help, as in a line of its own)
+    for line in ["--help", "--flag -h", "--text x --help", "--text --help -h", "--help --other"] {
+        assert_eq!(asked(line), Ok(true), "{line}");
     }
-    for line in ["--flag", "--text --help", "--text -h --flag", "--other --help"] {
-        assert!(!asked(line), "{line}");
+    for line in ["", "--flag", "--text --help", "--text -h --flag", "--toy --text x"] {
+        assert_eq!(asked(line), Ok(false), "{line}");
+    }
+    // what the parser refuses is refused before the command they are handed to starts
+    for line in ["--other", "--other --help", "--flag --other -h"] {
+        assert_eq!(asked(line), Err("unknown --other".into()), "{line}");
     }
 }
