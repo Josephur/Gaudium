@@ -35,6 +35,7 @@ mod taps;
 pub(crate) mod worker;
 
 pub use calibrate::calibrate;
+pub(crate) use calibrate::calibration_bytes;
 pub use check::check;
 pub use engine::serving_bytes;
 pub(crate) use engine::{admitted_spec, serving_lanes};

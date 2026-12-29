@@ -952,17 +952,22 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     );
     let q4_profile = direct_nic.is_some();
     let stock_profile = stock_nic.is_some() || q3_nic.is_some();
+    // A managed registry may add text aliases to this start, so one Qwen3 or Qwen4 model takes the
+    // routed server too, and a start without text models leaves their owners to the restore.
+    let managed_registry = gaudium::server::registry_managed();
+    let standalone_q3 = dfusion.is_none() && !managed_registry;
+    let diagnostic_q4 = diagnostic && !managed_registry;
     direct.check_serve_front(
         turn.front(),
         models.len(),
-        dfusion.is_none(),
-        diagnostic,
+        standalone_q3,
+        diagnostic_q4,
         q4_profile,
         stock_profile,
     )?;
     // A managed server validates names once its saved aliases have been restored.
     let task = turn.explicit_task();
-    if task && !gaudium::server::registry_managed() {
+    if task && !managed_registry {
         if models.is_empty() {
             return Err("missing --model <checkpoint> (or GAUDIUM_MODEL env var)".into());
         }
@@ -1061,9 +1066,11 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     // The checkpoints name every Direct owner that no option does.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let prompt_commit = gaudium::engine::qwen4::direct::prefill_commit_asked()?;
+    let registry_may_add_text =
+        managed_registry && (models.is_empty() || image_only) && mock_engine.is_none();
     if live {
         let named = direct.ids.iter().any(|ids| !ids.is_empty());
-        direct.serve(&models, dfusion.is_none(), diagnostic)?;
+        direct.serve(&models, standalone_q3, diagnostic_q4)?;
         // Apply the standalone front-option guard only to routes that actually open a standalone
         // Direct server (`ids` empty). Routed aliases run `run_routed_server`, where server-wide
         // weight patches are validated per alias, while a single routed alias with NIC taps still
@@ -1095,7 +1102,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         nemochonk_transport: Some(server_nc_transport),
     };
     let [q3_h6, direct_h6, mg_h6, g4_h6, ik2_h6, nc_h6] = direct.h6;
-    let [q3_models, direct_models, mg_models, g4_models, ik2_models, nc_models] = &direct.ids;
+    let [.., nc_models] = &direct.ids;
     // A routed server checks each selected Qwen4 alias itself.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if prompt_commit && direct_h6.is_none() {
@@ -1104,9 +1111,38 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     if direct_h6.is_none() && (direct_nic.is_some() || direct_plan.is_some() || direct_reader.is_some()) {
         return Err("Direct-SCAL server options require a Qwen4 Direct model".into());
     }
-    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = gaudium::observatory::stock_profiles(
-        stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some(), ik2_h6.is_some(), nc_h6.is_some()],
-    )?;
+    // TODO(rusty-bends-overhaul): a managed registry start never bypasses restoration into the
+    // standalone diagnostic Qwen4 path or silently drops pending registry additions.
+    if managed_registry && diagnostic {
+        return Err(
+            "diagnostic --q4-direct-plan and --q4-direct-g2r1 modes do not support GAUDIUM_MODEL_REGISTRY; unset GAUDIUM_MODEL_REGISTRY or use --q4-direct-g2r1 reports --q4-direct-plan token"
+                .into(),
+        );
+    }
+    // When a managed registry can still bind a stock-firmware Direct family (via common H6 or
+    // registry-only/image-only startup), defer `--direct-nic` until restored aliases bind.
+    let stock_selected = q3_h6.is_some()
+        || mg_h6.is_some()
+        || g4_h6.is_some()
+        || ik2_h6.is_some()
+        || nc_h6.is_some();
+    let defer_stock_nic = !stock_selected
+        && managed_registry
+        && mock_engine.is_none()
+        && (registry_may_add_text || defaults.h6.is_some());
+    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = if defer_stock_nic {
+        if stock_nic.is_some() && q3_nic.is_some() {
+            return Err("give the Direct NIC profile once: --direct-nic or --q3-direct-nic".into());
+        }
+        if q3_nic.is_some() {
+            return Err("--q3-direct-nic requires --q3-direct".into());
+        }
+        (None, [None, None, None, None])
+    } else {
+        gaudium::observatory::stock_profiles(
+            stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some(), ik2_h6.is_some(), nc_h6.is_some()],
+        )?
+    };
 
     let direct_front = turn.front().standalone();
     if image_service {
@@ -1122,7 +1158,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 return Err("image serving requires a real Direct owner without mock mode".into());
             }
         }
-    } else if turn.front().observatory() {
+    } else if !registry_may_add_text && turn.front().observatory() {
         let targets = [
             (direct_h6.is_some(), direct_nic.is_some()),
             (q3_h6.is_some(), q3_nic.is_some()),
@@ -1243,7 +1279,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         if gaudium::nic::options::get().any() || gaudium::prompt_store::config().is_some() {
             return Err("image aliases do not support decoder taps or a prompt store".into());
         }
-    } else {
+    } else if !registry_may_add_text {
         gaudium::observatory::validate_targets(&[
             (direct_h6.is_some(), direct_nic.is_some()),
             (q3_h6.is_some(), q3_nic.is_some()),
@@ -1264,13 +1300,14 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         if mock_engine.is_some() {
             return Err("image serving requires a real Direct owner without mock mode".into());
         }
-        if image_only {
+        if image_only && !managed_registry {
             return gaudium::server::images::serve(cfg, &serve_flags);
         }
     }
-    // Weight edits apply only to the five owners which consume a patched view.
-    let direct_ids = [q3_models, direct_models, mg_models, g4_models, ik2_models].map(|ids| ids.as_slice()).concat();
-    gaudium::weight_patch::options().validate_server(&cfg.models, &direct_ids, cfg.mock_engine.is_some(), false)?;
+    // Live managed starts check the installed patches once the registry has bound every owner.
+    if !managed_registry || cfg.mock_engine.is_some() {
+        gaudium::weight_patch::options().validate_aliases(&cfg, direct.ids.each_ref().map(Vec::as_slice))?;
+    }
     for id in direct.ids.iter().flatten() {
         let idx = match cfg.per_model.iter().position(|(k, _)| k == id) {
             Some(j) => j,
@@ -1305,6 +1342,13 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             direct_plan.as_deref(),
         );
     }
+    if registry_may_add_text {
+        return gaudium::server::run_managed_server_with_defaults(
+            cfg,
+            defaults,
+            image_only.then_some(serve_flags.as_slice()),
+        );
+    }
     if let Some(h6) = q3_h6 {
         if direct_h6.is_some() || !direct_front || !args.first().is_some_and(|a| a == "--serve") {
             return Err("--q3-direct requires --serve first, with only optional NIC taps and no other backend".into());
@@ -1322,9 +1366,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             cfg, &serve_flags, h6, direct_nic.map(PathBuf::from),
             direct_reader.as_deref(), direct_plan.as_deref(),
         );
-    }
-    if cfg.mock_engine.is_none() && gaudium::server::registry_managed() {
-        return gaudium::server::run_managed_server_with_defaults(cfg, defaults);
     }
     run_server(cfg)
 }

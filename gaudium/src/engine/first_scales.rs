@@ -39,9 +39,14 @@ fn missing(cfg: &EngineConfig, spec: &ModelSpec) -> Option<PathBuf> {
     (dense && collector && !cfg.fp8_calibrate && fp8_pack::configured_act(cfg).is_none() && !path.exists()).then_some(path)
 }
 
+/// The table [`ensure`] has to make for this load first.
+pub fn table_to_make(cfg: &EngineConfig) -> Option<PathBuf> {
+    missing(cfg, &super::model_spec(&cfg.model_dir).ok()?)
+}
+
 /// Whether [`ensure`] has a table to make for this load first.
 pub fn needed(cfg: &EngineConfig) -> bool {
-    super::model_spec(&cfg.model_dir).is_ok_and(|spec| missing(cfg, &spec).is_some())
+    table_to_make(cfg).is_some()
 }
 
 /// How the folder starts that a calibration writes its table into, beside the table's own place.

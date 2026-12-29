@@ -8,14 +8,19 @@ mod aliases;
 #[cfg(test)]
 pub(super) use aliases::Route;
 pub(super) use aliases::ONE_QUEUE;
-pub(super) use aliases::{admit, family_of, lanes_widths, plan, scope_selection, selection_snapshot, settings, Selection, load_as_run, Refusal};
+pub(super) use aliases::{
+    admit, family_of, lanes_widths, load_as_run, plan, run_managed_server, scales_to_come,
+    scope_selection, selection_snapshot, settings, Refusal, Selection,
+};
 #[cfg(test)]
 pub(super) use aliases::select_for_tests;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-pub(super) use aliases::{leave_out_images, planned_routes, prepare, routes_of};
+pub(super) use aliases::{
+    leave_out_images, measure_first, measure_first_unpreflighted, planned_routes, prepare, routes_of,
+};
 pub use aliases::{
-    complete_direct_selection, run_alias_server, run_managed_server_with_defaults, run_routed_server,
-    run_routed_server_with_defaults, DirectAliases, DirectDefaults,
+    complete_direct_selection, run_alias_server, run_managed_server_with_defaults,
+    run_routed_server, run_routed_server_with_defaults, DirectAliases, DirectDefaults,
 };
 
 #[cfg(test)]
@@ -287,6 +292,11 @@ pub fn run_direct_server(
     reader: Option<&str>,
     schedule: Option<&str>,
 ) -> Result<(), String> {
+    if super::registry::managed() {
+        return Err(
+            "--serve --q4-direct diagnostic mode does not support GAUDIUM_MODEL_REGISTRY".into(),
+        );
+    }
     if cfg.max_ctx != KV_CHUNK {
         return Err(format!("a --q4-direct-plan or --q4-direct-g2r1 other than token with reports runs the diagnostic engine that reads one row a step: text at context {KV_CHUNK} only. Leave them out for a longer context"));
     }
@@ -438,6 +448,11 @@ mod tests {
 pub fn run_dspine_server(
     mut cfg: ServerConfig, flags: &[&str], h6: PathBuf, nic: Option<PathBuf>,
 ) -> Result<(), String> {
+    if super::registry::managed() {
+        return Err(
+            "--serve --q3-direct standalone mode does not support GAUDIUM_MODEL_REGISTRY".into(),
+        );
+    }
     if let Some(flag)=flags.iter().find(|flag| !shared(flag) && !matches!(**flag,
         "--q3-direct" | "--q3-direct-nic" | "--prefix-cache" | "--draft-model" | "--draft-k" | "--draft-fp8"
         | "--fp8-act" | "--fp8-cache" | "--cache-dir" | "--vision-host" | "--vision-host-mb"
