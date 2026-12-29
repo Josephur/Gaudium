@@ -1330,13 +1330,16 @@ fn a_blocked_writer_does_not_hold_the_process_open() {
     let mut child = std::process::Command::new(env::current_exe().unwrap())
         .args(["--ignored", "--exact", "live_report::tests::stalled_exit_child"])
         .env("GAUDIUM_TEST_STALLED_EXIT", &root)
+        .stdout(std::process::Stdio::piped())
         .spawn().unwrap();
     if !wait_for(|| child.try_wait().unwrap().is_some()) {
         let _ = child.kill();
         let _ = child.wait();
         panic!("the child waited for the blocked writer");
     }
-    assert!(child.wait().unwrap().success());
+    // A nested libtest result would also be counted by the sharded suite.
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
     // The writer could be killed by process exit before it has a chance to unlink.
     // If a record is left, it names the retired child rather than another opener.
     for record in fs::read_dir(dir).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "json")) {
