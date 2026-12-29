@@ -1,6 +1,6 @@
 //! Rattle bridge for NemoChonk `params.json` parsing & validation (`gaudium_rattle::nemochonk_spec`).
 //!
-//! Keeps Rattle glue isolated from the main 4.7 k-line `spec.rs` geometry & tensor catalog.
+//! Keeps Rattle glue isolated from the main geometry & tensor catalog.
 use super::*;
 use crate::model_spec::MAX_LAYERS;
 use gaudium_base::both::SameBits;
@@ -235,7 +235,7 @@ pub(super) fn parse_params(params_json: &str) -> Result<ParsedParams, SpecError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::nemochonk::spec::tests::{FLASH_PARAMS, MINI_SCALED_PARAMS, NANO_PARAMS};
+    use super::super::tests::{FLASH_PARAMS, MINI_SCALED_PARAMS, NANO_PARAMS};
     use gaudium_base::both::{compare, race, Dice, Part};
 
     fn cmp(json: &str) {

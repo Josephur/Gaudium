@@ -31,6 +31,7 @@ class DriverCli(unittest.TestCase):
         "checkpoint": [],
         "host-check": [],
         "process-check": [],
+        "stream-check": [],
         "decoder-check": [],
     }
 
@@ -53,18 +54,20 @@ class DriverCli(unittest.TestCase):
     def test_each_target_shows_requirement_before_toolchain_failure(self):
         self.assertEqual(set(self.PROGRAMS), set(native.PROGRAMS))
         for program, options in self.PROGRAMS.items():
-            with self.subTest(program=program):
-                result = self.run_cli(program, *options)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertEqual(result.stdout, "")
-                requirement, error = result.stderr.splitlines()
-                self.assertIn(f"Linux {self.processor}", requirement)
-                self.assertIn("RATTLE_HOME is not set", error)
+            for cache_options in ([], ["--no-cache"]):
+                with self.subTest(program=program, cache_options=cache_options):
+                    result = self.run_cli(program, *options, *cache_options)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    requirement, error = result.stderr.splitlines()
+                    self.assertIn(f"Linux {self.processor}", requirement)
+                    self.assertIn("RATTLE_HOME is not set", error)
 
     def test_each_target_records_the_processor_and_prints_only_the_path(self):
         report = dict(source="s", compiler="c", stdlib="l")
         tool = dict(RATTLE_DEFAULT_PROCESSOR=self.processor)
-        sources = {Path("gaudium") / path: "digest" for path in (native.PROCESS_ASM, *native.ASSEMBLY)}
+        sources = {Path("gaudium") / path: "digest"
+                   for leaves in native.ASSEMBLY.values() for path in leaves}
 
         def compile_stub(crates, tool, work, binary, *unused):
             binary.write_bytes(b"linked")
@@ -181,8 +184,10 @@ class ClientBuild(unittest.TestCase):
                     self.assertIn(name + "/openrattle-native", command)
                 self.assertFalse(Path(command[-1]).is_absolute())
             host = next(cmd for cmd in calls if "-pie" in cmd)
-            for leaf in (native.PROCESS_ASM, *native.ASSEMBLY):
-                self.assertEqual(host.count("gaudium/" + leaf), 1)
+            leaves = [arg for arg in host if arg.endswith((".S", ".s"))]
+            self.assertEqual(len(leaves), 7)
+            self.assertEqual(sorted(leaves), sorted({
+                "gaudium/" + leaf for group in native.ASSEMBLY.values() for leaf in group}))
             self.assertIn(str(work / "sdk" / sdk.ADAPTER), host)
             link = calls[-1]
             self.assertEqual(link[1], "link")
@@ -191,12 +196,15 @@ class ClientBuild(unittest.TestCase):
             for crate in sdk.CRATES:
                 self.assertIn(str(work / "sdk" / (crate + ".rto")), link)
 
-    def test_host_contracts_link_and_record_only_the_required_process_leaf(self):
+    def test_host_contracts_link_and_record_only_the_required_leaves(self):
         report = dict(source="s", compiler="c", stdlib="l")
         tool = {"RATTLE_COMPILER": "frontend", "RATTLE_STD_CRATES": "std",
-                "RATTLE_LIBRARY": "lib", "RATTLE_DEFAULT_PROCESSOR": "x86-64-v3"}
-        leaf = native.PROCESS_ASM
-        for program in ("process-check", "host-check", "decoder-check", "checkpoint"):
+                "RATTLE_LIBRARY": "lib",
+                "RATTLE_DEFAULT_PROCESSOR": identity.load_pin()["default_processor"]}
+        leaves = dict.fromkeys(("process-check", "host-check", "decoder-check"), [native.PROCESS_ASM])
+        leaves |= {"stream-check": [native.STREAM_ASM], "checkpoint": []}
+        self.assertEqual(set(leaves), set(native.PROGRAMS) - {"gaudium"})
+        for program, required in leaves.items():
             with self.subTest(program=program), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 hosts = []
@@ -213,8 +221,7 @@ class ClientBuild(unittest.TestCase):
                      patch.object(sys, "argv", ["native", program, "--no-cache"]):
                     native.main()
                 self.assertEqual(len(hosts), 1)
-                expected = {} if program == "checkpoint" else {
-                    leaf: identity.sha256_file(native.ENGINE / leaf)}
+                expected = {leaf: identity.sha256_file(native.ENGINE / leaf) for leaf in required}
                 manifest = root / "openrattle" / f"gaudium-{program}.json"
                 self.assertEqual(json.loads(manifest.read_text()).get("assembly", {}), expected)
                 self.assertEqual([arg for arg in hosts[0] if arg.endswith((".S", ".s"))],
@@ -227,7 +234,7 @@ class ClientBuild(unittest.TestCase):
             files = [
                 "gaudium/Cargo.toml", "gaudium/src/lib.rs", "gaudium/src/server/a2ui_prompt.md",
                 "third_party/gguf-iq-grids/grids.rs", "ui/observatory/replay.json",
-                *["gaudium/" + leaf for leaf in native.ASSEMBLY],
+                *["gaudium/" + leaf for leaf in native.ASSEMBLY[native.ENGINE_LIB]],
             ]
             for name in files:
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -242,6 +249,24 @@ class ClientBuild(unittest.TestCase):
                         (root / name).write_bytes(b"changed")
                         self.assertNotEqual(digest, native.source_snapshot(crates)[0])
                         (root / name).write_bytes(b"original")
+
+    def test_stream_contract_hashes_only_its_module_test_and_leaf(self):
+        files = {path.relative_to(native.ENGINE.parent).as_posix()
+                 for crate in native.PROGRAMS["stream-check"] for path in native.crate_files(*crate)}
+        self.assertEqual(files, {
+            "gaudium/card/src/synapse/xfer/stream.rs", "gaudium/card/tests/stream_contract.rs",
+            "gaudium/" + native.STREAM_ASM})
+
+    def test_every_leaf_beside_an_engine_source_is_linked(self):
+        crates = native.PROGRAMS["gaudium"]
+        found = {path.relative_to(native.ENGINE).as_posix()
+                 for _, entry in crates for path in native.module_files((native.ENGINE / entry).parent)
+                 if path.suffix in {".S", ".s"}}
+        linked = native.assembly_inputs(crates)
+        self.assertIn(native.PROCESS_ASM, found)
+        self.assertIn(native.STREAM_ASM, found)
+        self.assertLessEqual(found, set(linked))
+        self.assertEqual(len(linked), len(set(linked)))
 
     def test_unreadable_or_linked_sources_are_never_silently_omitted(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -289,7 +314,7 @@ class ClientBuild(unittest.TestCase):
                 binary.write_bytes(b"linked")
 
             with patch.object(native, "ENGINE", engine), \
-                 patch.object(native, "ASSEMBLY", ["src/leaf.S"]), \
+                 patch.object(native, "ASSEMBLY", {"sample": ["src/leaf.S"]}), \
                  patch.dict(native.PROGRAMS, {"gaudium": [("sample", "src/leaf.S")]}), \
                  patch.object(native, "compile_program", side_effect=compile_stub), \
                  patch.object(sdk, "stage", return_value=root), \
@@ -420,7 +445,7 @@ class CheckedCache(unittest.TestCase):
         files = ["gaudium/Cargo.toml", "gaudium/src/lib.rs", "gaudium/src/main.rs",
                  "gaudium/src/cli/serve.rs", "gaudium/src/vision/cli/mod.rs",
                  "third_party/gguf-iq-grids/grids.rs", "ui/observatory/replay.json",
-                 *["gaudium/" + leaf for leaf in native.ASSEMBLY]]
+                 *["gaudium/" + leaf for leaf in native.ASSEMBLY[library[0]]]]
         for name in files:
             (self.target / name).parent.mkdir(parents=True, exist_ok=True)
             (self.target / name).write_text("v1")

@@ -3,6 +3,11 @@ resolver = "2"
 members = [".", "both", "snapshot", "files", "text", "base", "pictures", "video", "card", "rattle"]
 default-members = [".", "both", "snapshot", "files", "text", "base", "pictures", "video", "card"]
 
+[workspace.dependencies]
+g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "2c6db6b2d8b8880f1fc8826a8a01b718d2c18cb9" }
+g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "2c6db6b2d8b8880f1fc8826a8a01b718d2c18cb9" }
+g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "2c6db6b2d8b8880f1fc8826a8a01b718d2c18cb9" }
+
 [package]
 name = "gaudium"
 default-run = "gaudium"
@@ -10,6 +15,10 @@ version = "0.0.3"
 edition = "2021"
 description = "Intel Gaudi 2 inference engine built with RustyBends v1 (Verified Core, Rust Shell)"
 license = "MIT"
+
+# Only OpenRattle enables the native prompt store assembly and planner proof contracts.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("openrattle-native", "proved-bounds"))'] }
 
 [features]
 rapid-family = []
@@ -42,9 +51,9 @@ gaudium-video = { path = "video" }
 gaudium-card = { path = "card" }
 gaudium-rattle = { path = "rattle", optional = true }
 # Pure Rust runtime dependencies only — NEVER add Bend 2 or rusty-bends-build here!
-g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
-g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
-g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "07f01384ec98721469a69234958bf10853327bb0" }
+g2cf-proto.workspace = true
+g2cf-mme-desc.workspace = true
+g2cf-exec.workspace = true
 
 [build-dependencies]
 rusty-bends-build = { path = "../rusty-bends-build", optional = true }
@@ -58,6 +67,13 @@ gaudium-card = { path = "card", features = ["test-support"] }
 [[example]]
 name = "files_rust_and_rattle"
 required-features = ["rattle"]
+
+# The shared Direct planner as a program that answers one request a line: the engine's own planner
+# files behind the words of `rattle/planner/src/protocol.rs`. OpenRattle compiles the same files to
+# a native program (`tools/rattle/planner`).
+[[example]]
+name = "direct_planner"
+path = "rattle/planner/src/main.rs"
 
 [[bin]]
 name = "rapid-family"

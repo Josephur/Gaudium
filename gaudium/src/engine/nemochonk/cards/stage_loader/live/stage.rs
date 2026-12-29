@@ -221,7 +221,7 @@ pub fn upload_stage_weights_with_v2(
     if arena.packed_join.is_some() && arena.packed.is_none() {
         return Err("missing LBF16 resident upload".into());
     }
-    if spec.v2_census.is_some() && !use_v2_fp8 {
+    if spec.v2_census().is_some() && !use_v2_fp8 {
         return Err("compact V2 requires the packed uploader".into());
     }
     let t0 = Instant::now();
@@ -386,7 +386,7 @@ pub fn upload_stage_weights_with_v2(
                                 out.uploaded += mp.total_bytes;
                             } else {
                                 let t_scan = Instant::now();
-                                let (scan, v2_plan) = if let Some(cache) = &spec.v2_census {
+                                let (scan, v2_plan) = if let Some(cache) = spec.v2_census() {
                                     cache.for_upload(spec, blk, mp, fsl.bytes)?
                                 } else {
                                     let scan = scan_moe_live_weights_with_pool(mp, blk, &store, pool)?;

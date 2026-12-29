@@ -1,8 +1,9 @@
 //! The chunked Gated DeltaNet recurrence of a prefill tile, as a graph section.
 
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
-use crate::synapse::ops::{as_param_bytes, TransposeParams};
+use crate::graph::{
+    ops::{as_param_bytes, GemmParams, TransposeParams},
+    DataType as SynDataType, GraphBuilder, TensorId,
+};
 
 /// The chunked gated-delta recurrence of one layer from the matrix state `s0` over `nchk` chunks
 /// of `c` rows: coefficients on the TPCs, inverse and products on the MME, then the serial state
@@ -81,7 +82,7 @@ pub(crate) fn append_chunk_core(
                  z: TensorId,
                  out: TensorId,
                  ta: bool| {
-        let p = crate::synapse::ops::GemmParams::new(ta, false);
+        let p = GemmParams::new(ta, false);
         gb.add_node("batch_gemm", n, &[x, y, z], &[out], as_param_bytes(&p));
     };
     let y = a(gb, "Y", &cc);

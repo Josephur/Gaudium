@@ -13,7 +13,7 @@ use g2cf_exec::{
         IndexSpace,
     },
 };
-use crate::synapse::graph::NodeIoView;
+use crate::graph::NodeIoView;
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp8Matrix, Gemm};
 
 type Result<T> = std::result::Result<T, String>;

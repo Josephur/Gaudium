@@ -343,7 +343,7 @@ impl DirectStageBackend {
         let net_weight_bytes = arena.blocks.iter().filter_map(|bp| {
             let packed = moe_v2_plans.get(&bp.block_idx)?;
             let FfnWeightsPlan::ShortcutMoe(base) = &bp.ffn else { return None };
-            let original = if let Some(cache) = &spec.v2_census {
+            let original = if let Some(cache) = spec.v2_census() {
                 cache.original_bytes[&bp.block_idx]
             } else {
                 base.total_bytes
