@@ -95,7 +95,7 @@ tools/rapid doctor
 tools/rapid run both --model flash --prepare-only
 ```
 
-`plan` checks the list offline. `doctor` checks the selected engine's hooks. `doctor --compile` also type-checks that engine with the runner added. It takes some minutes and keeps nothing. `--prepare-only` checks the actual model, kernels, token count and per-card memory on a configured site. It prints the formats the engine resolves for the load. Where the site has run this kind of round before, it also prints the card time the plan needs and the `--minutes` that covers it. None requests a card or measures speed.
+`plan` checks the list offline. `doctor` checks that the selected engine carries the runner this tool belongs to. `--prepare-only` checks the actual model, kernels, token count and per-card memory on a configured site. It prints the formats the engine resolves for the load. Where the site has run this kind of round before, it also prints the card time the plan needs and the `--minutes` that covers it. None requests a card or measures speed.
 
 **Formats.** `--kv` sets the K/V format. The engine chooses the weight formats for the load, and Rapid cannot change them. One-card Nano runs its experts in FP8 beside BF16 dense weights. The single-card models load BF16 weights. The report repeats the resolved formats in its `Engine settings` line. Name them with every number.
 
@@ -279,7 +279,7 @@ All on one card except Flash, one lane, K=0. "Exact" means the control's token a
 
 The multi-card adapter covers **NemoChonk Nano and Flash, Direct V2, one lane, K=0**. It runs token embedding, all blocks and the output head. The coordinator supports 1–8 workers. Every worker must acknowledge a switch before the next replay. One-card Nano and four-card Flash have hardware evidence. Eight-card Flash has passed host preflight only. A site may set a lower limit.
 
-Rapid builds a private runner from a compatible committed engine. It drains work and replaces prepared Direct programs at a safe boundary. It cannot edit an executing graph, replace arbitrary Rust code or resize the arena in flight. A new checkpoint, card count, placement, layout, precision, context, scratch allocation or engine requires a fresh session. Serving, drafting and concurrent requests need their own benchmarks. No firmware change is required.
+Rapid builds its runner from a committed engine, outside the source tree. The NemoChonk runner is engine code behind the Cargo feature `rapid-stage`: `gaudium/src/engine/rapid/` and the entry points in the engine marked with that feature. A build without the feature holds none of it. The tool refuses an engine whose runner is not its own, so use the `tools/rapid` of the commit you select. It drains work and replaces prepared Direct programs at a safe boundary. It cannot edit an executing graph, replace arbitrary Rust code or resize the arena in flight. A new checkpoint, card count, placement, layout, precision, context, scratch allocation or engine requires a fresh session. Serving, drafting and concurrent requests need their own benchmarks. No firmware change is required.
 
 - **Memory** — Leave `--reserve-mib auto` on. After normal allocations on each card, Rapid sets aside a 256 MiB margin and takes one eighth of the remainder, rounded down to MiB and capped at 128 MiB. Little room can mean zero extra. Where the engine does not chain expert work by itself, Rapid takes the 512 MiB to 3 GiB that chained candidates need, if they fit. Without that room a list with `"chain":true` is refused before the model loads. Check the printed reserve. `0` disables it. Request a larger number at startup only if it fits. This is extra HBM scratch, separate from SRAM and context.
 - **Inputs** — Prefill defaults to 1,024 rows after zero tokens. Select 32–1,024 by 32 or 2,048–8,192 by 1,024. Decode defaults to one writing row after 1,024 real tokens. A width of four measures one four-row forward pass. It does not generate four successive replies. `--prefix` is 0–8,192 by 32. The prompt and context must both cover prefix plus rows. Use `--prompt ab` for longer input. `--context 32768` and `--context 131072` increase allocated capacity only. Neither extends the 8,192-token prefix limit or creates more input tokens.
@@ -354,8 +354,9 @@ The site supplies a compatible pinned engine, model files, real prompts and an i
 ```sh
 python3 -B tools/tests/test_rapid.py
 (cd gaudium && cargo test --locked --test rapid)
-(cd gaudium && cargo test --locked --features rapid-family --lib rapid)
+(cd gaudium && cargo test --locked --features rapid-family,rapid-stage --lib rapid)
 (cd gaudium && cargo build --locked --release --features rapid-family --bin rapid-family)
+(cd gaudium && cargo build --locked --release --features rapid-stage --bin rapid-stage)
 ```
 
 Run the full repository checks before handoff.

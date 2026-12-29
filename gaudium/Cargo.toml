@@ -13,6 +13,9 @@ license = "MIT"
 
 [features]
 rapid-family = []
+# The NemoChonk runner of `tools/rapid` and its entry points in the engine. A build with it runs
+# Rapid sessions only: its stage workers start from the Rapid coordinator alone and carry no drafter.
+rapid-stage = []
 # RustyBends (Bend 2 + Lean 4 + law-lock build gate) is temporarily paused by default to
 # accelerate performance R&D. Re-enable anytime with `--features rusty-bends` (or restore
 # `default = ["rusty-bends"]` during the verification overhaul).
@@ -59,3 +62,8 @@ required-features = ["rattle"]
 name = "rapid-family"
 path = "src/bin/rapid-family.rs"
 required-features = ["rapid-family"]
+
+[[bin]]
+name = "rapid-stage"
+path = "src/bin/rapid-stage.rs"
+required-features = ["rapid-stage"]

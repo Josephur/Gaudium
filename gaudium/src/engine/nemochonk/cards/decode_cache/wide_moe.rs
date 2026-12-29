@@ -93,7 +93,14 @@ pub(in crate::engine::nemochonk::cards) fn prepare_wide_moe_program(
                     .emit_program(prog_idx, &launcher, cfg, mw, r_block_in, r_post_mixer, r_out)
                     .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
                 let wired = b.with_tiled_reuse(nodes, reuse)?;
-                if sched.is_v2() { Ok(wired) } else { order.issue(wired).map_err(Into::into) }
+                #[cfg(feature = "rapid-stage")]
+                return Ok(crate::engine::nemochonk::cards::direct_stage::rapid::issue(
+                    if sched.is_v2() { wired } else { order.issue(wired)? },
+                )?);
+                #[cfg(not(feature = "rapid-stage"))]
+                {
+                    if sched.is_v2() { Ok(wired) } else { order.issue(wired).map_err(Into::into) }
+                }
             })
             .map_err(|e| format!("prepare plain WideMoe sub-program {prog_idx}: {e}"))
     } else {

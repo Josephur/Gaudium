@@ -391,3 +391,21 @@ pub(super) const DSA_SOFTMAX_MASKED_FP8: Kernel = Kernel {
     ],
     validate: validate_softmax_masked_fp8,
 };
+
+/// The file and the pin of every kernel of this file, for Rapid. It learns the shapes of each from
+/// the control bind and applies them again at a replacement launch.
+#[cfg(feature = "rapid-stage")]
+pub(crate) fn rapid_pins() -> Vec<(&'static str, [u8; 48])> {
+    [
+        DSA_LAYERNORM, DSA_IDX_PREP_FP8, DSA_IDX_PREP_BF16, DSA_IDX_SCORE_FP8, DSA_IDX_SCORE_RAW16,
+        DSA_IDX_SCORE_BF16, DSA_IDX_SELECT, DSA_IDX_STREAM_SCORE, DSA_IDX_STREAM_SEL,
+        DSA_IDX_STREAM_PACK, DSA_IDX_PACK0, DSA_IDX_PACK1, DSA_IDX_PACK2, DSA_KV_WRITE_FP8,
+        DSA_KV_WRITE_BF16, DSA_GATHER_FP8, DSA_GATHER_BF16, DSA_SOFTMAX, DSA_OUT,
+        DSA_SOFTMAX_LINEAR, DSA_KV_UNPACK_BF16, DSA_KV_ZERO_TAIL_BF16, DSA_Q_QUANT_FP8,
+        DSA_GATHER_FP8_MME, DSA_KV_REPACK_FP8, DSA_SOFTMAX_FP8, DSA_SOFTMAX_MASKED_BF16,
+        DSA_SOFTMAX_MASKED_FP8,
+    ]
+    .into_iter()
+    .map(|k| (k.file, k.pin))
+    .collect()
+}

@@ -9,6 +9,11 @@ use super::*;
 use crate::engine::multi_card::worker::WorkerCmd;
 
 impl CardStageBackend for DirectStageBackend {
+    #[cfg(feature = "rapid-stage")]
+    fn rapid(&mut self, operation: &str) -> Result<(String, Vec<f32>), String> {
+        super::rapid::worker(self, operation)
+    }
+
     fn prewarm_compiled_entries(&self) -> u64 {
         (self.decode_cache.stats().entries + self.mtp_cache.stats().entries
             + self.prefill_cache.stats().entries + self.wide_moe_cache.stats().entries) as u64

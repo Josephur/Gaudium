@@ -1161,7 +1161,7 @@ impl SchedulerConfig {
 
     /// The width of the full tiles of a prompt of `length` tokens, `reused` of them already read.
     // TODO(rusty-bends-overhaul): never wider than the tiles the cards were opened with.
-    fn rows_per_tile(&self, length: usize, reused: usize) -> u32 {
+    pub(crate) fn rows_per_tile(&self, length: usize, reused: usize) -> u32 {
         let left = length.saturating_sub(reused);
         if self.tiles.short_tile.is_some() {
             self.tiles.prompt_width(left, self.tile_rows, self.world_size)

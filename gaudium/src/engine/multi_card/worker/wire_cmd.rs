@@ -53,6 +53,11 @@ fn put_observation_bytes(w: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 }
 
 const TAG_OBSERVE: u8 = 41;
+// TODO(rusty-bends-overhaul): a Rapid frame never shares its number with another frame.
+#[cfg(feature = "rapid-stage")]
+const TAG_RAPID: u8 = 60;
+#[cfg(feature = "rapid-stage")]
+const RTAG_RAPID: u8 = 160;
 const RTAG_OBSERVED: u8 = 141;
 
 // TODO(rusty-bends-overhaul): prompt and verify payloads are bounded before allocation.
@@ -295,6 +300,11 @@ pub fn write_cmd(w: &mut impl Write, cmd: &WorkerCmd) -> io::Result<()> {
                 }
             }
         }
+        #[cfg(feature = "rapid-stage")]
+        WorkerCmd::Rapid(cmd) => {
+            put_u8(w, TAG_RAPID)?;
+            put_str(w, cmd)?;
+        }
         WorkerCmd::Close => {
             put_u8(w, TAG_CLOSE)?;
         }
@@ -512,6 +522,8 @@ pub fn read_cmd(r: &mut impl Read) -> io::Result<WorkerCmd> {
             };
             Ok(WorkerCmd::LaneNote { lane, note })
         }
+        #[cfg(feature = "rapid-stage")]
+        TAG_RAPID => Ok(WorkerCmd::Rapid(get_str(r)?)),
         TAG_CLOSE => Ok(WorkerCmd::Close),
         other => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -628,6 +640,12 @@ pub fn write_reply(w: &mut impl Write, rep: &WorkerReply) -> io::Result<()> {
                 }
             }
             put_f64(w, *compute_us)?;
+        }
+        #[cfg(feature = "rapid-stage")]
+        WorkerReply::Rapid(msg, scores) => {
+            put_u8(w, RTAG_RAPID)?;
+            put_str(w, msg)?;
+            put_f32_slice(w, scores)?;
         }
         WorkerReply::Ack => put_u8(w, RTAG_ACK)?,
         WorkerReply::Closed => put_u8(w, RTAG_CLOSED)?,
@@ -752,6 +770,8 @@ pub fn read_reply(r: &mut impl Read) -> io::Result<WorkerReply> {
                 compute_us: get_f64(r)?,
             })
         }
+        #[cfg(feature = "rapid-stage")]
+        RTAG_RAPID => Ok(WorkerReply::Rapid(get_str(r)?, get_f32_vec(r)?)),
         RTAG_ACK => Ok(WorkerReply::Ack),
         RTAG_CLOSED => Ok(WorkerReply::Closed),
         RTAG_ERROR => Ok(WorkerReply::Error(get_str(r)?)),

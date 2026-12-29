@@ -26,6 +26,12 @@ use std::time::{Duration, Instant};
 /// Implemented by the Direct-SCAL stage runtime on real cards and by deterministic mocks in
 /// host tests. Every exit path calls `drain_and_close()` before the worker exits.
 pub trait CardStageBackend {
+    /// One operation of the Rapid runner: its answer and the scores it asked for.
+    #[cfg(feature = "rapid-stage")]
+    fn rapid(&mut self, _: &str) -> Result<(String, Vec<f32>), String> {
+        Err("not a Rapid worker".into())
+    }
+
     fn observe(&mut self, _lane: usize, _request: u64, _event: super::Observation) -> Result<Vec<u8>, String> {
         Err("stage does not support committed observations".into())
     }
@@ -301,6 +307,9 @@ impl WorkerCmd {
             | Self::Observe { lane: l, .. }
             | Self::LaneNote { lane: l, .. }
             | Self::RestoreLaneCheckpoint { lane: l, .. } => *l == lane,
+            // (a Rapid operation uses the whole card)
+            #[cfg(feature = "rapid-stage")]
+            Self::Rapid(_) => true,
             // (the vision tower's work memory was never checked against a half-read tile)
             Self::EncodeImages { .. } | Self::SetDecodeCache { .. } | Self::Close => true,
         }
@@ -321,6 +330,9 @@ impl WorkerCmd {
             | Self::Observe { lane, .. }
             | Self::LaneNote { lane, .. }
             | Self::RestoreLaneCheckpoint { lane, .. } => other.is_on_lane(*lane),
+            // (a Rapid operation uses the whole card)
+            #[cfg(feature = "rapid-stage")]
+            Self::Rapid(_) => true,
             // (the vision tower's work memory was never checked against a half-read tile)
             Self::EncodeImages { .. } | Self::SetDecodeCache { .. } | Self::Close => true,
         }
@@ -467,6 +479,8 @@ impl Inbox {
                     || matches!((&cmd, t), (WorkerCmd::RunStep { .. }, WorkerCmd::RunStep { .. }))
                     || (cmd.step_seq().is_none() && t.step_seq().is_none())
             });
+        #[cfg(feature = "rapid-stage")]
+        let waits = waits || matches!(cmd, WorkerCmd::Rapid(_));
         if waits {
             self.tiles.push_back(cmd);
         } else {
@@ -602,6 +616,12 @@ fn run_step_cmd<B: CardStageBackend, T: CardTransport>(
         WorkerCmd::RollbackLane { lane, accepted_pos } => {
             async_b.flush_all_tx(transport, sock)?;
             backend.rollback_lane(lane, accepted_pos)?;
+        }
+        #[cfg(feature = "rapid-stage")]
+        WorkerCmd::Rapid(cmd) => {
+            async_b.flush_all_tx(transport, sock)?;
+            let (msg, scores) = backend.rapid(&cmd)?;
+            return Ok((WorkerReply::Rapid(msg, scores), None));
         }
         WorkerCmd::SetDecodeCache { enabled } => {
             async_b.flush_all_tx(transport, sock)?;

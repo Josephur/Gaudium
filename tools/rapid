@@ -113,7 +113,7 @@ Use order, kernel or changes to generate lists for code experiments."""
             a.add_argument("--minutes", type=int, metavar="12..25", default=12, help="maximum queued session length (default 12). "
                            "A replay may take up to 90. Book what run --prepare-only prints, never the maximum as a margin")
     for name, help_text in (
-        ("doctor", "check the engine hooks without compiling or opening a card"),
+        ("doctor", "check that the engine carries this tool's runner, without compiling or opening a card"),
         ("build", "compile the private runner once, outside the source tree"),
         ("kernels", "list eligible kernel object names and original text pins"),
         ("kernel", "build just the selected kernel for a list of edited sources"),
@@ -121,8 +121,6 @@ Use order, kernel or changes to generate lists for code experiments."""
     ):
         a = cmds.add_parser(name, help=help_text)
         a.add_argument("--engine", help="committed revision (site pin if installed, otherwise HEAD)")
-        if name == "doctor":
-            a.add_argument("--compile", action="store_true", help="also type-check that engine with the runner added (cargo check, some minutes, nothing is kept)")
         if name in ("build","kernels"):
             a.add_argument("--cache", help="runner cache directory")
         if name == "kernel":
@@ -208,11 +206,8 @@ def main():
         tree = Path(adapter.git(adapter.ROOT, "rev-parse", "--show-toplevel").decode().strip())
         defaults = site(argparse.Namespace(cmd="defaults"), None) if (local_tools()/"rapid-site").is_file() else {}
         rev = adapter.revision(tree, args.engine or defaults.get("engine","HEAD"))
-        adapter.edits(tree, rev)
+        adapter.compatible(tree, rev)
         if args.cmd == "doctor":
-            if args.compile:
-                adapter.check(tree, rev)
-                print(f"The engine {rev} type-checks with the runner added.")
             print(f"Compatible NemoChonk Direct V2 engine {rev}. The build uses the committed files only.")
             print("Separate queued grant and matched model and kernel checks are still required.")
             return 0

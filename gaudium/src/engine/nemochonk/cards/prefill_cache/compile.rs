@@ -382,6 +382,11 @@ impl Builder<'_> {
                     for (node, launch) in kernels.zip(launches) {
                         node.op = Operation::Tpc(launch.launch(&launcher)?);
                     }
+                    #[cfg(feature = "rapid-stage")]
+                    return Ok(crate::engine::nemochonk::cards::direct_stage::rapid::issue(
+                        order.issue(binder.with_tiled_reuse(nodes, reuse)?, orders)?,
+                    )?);
+                    #[cfg(not(feature = "rapid-stage"))]
                     order.issue(binder.with_tiled_reuse(nodes, reuse)?, orders).map_err(Into::into)
                 })
             }

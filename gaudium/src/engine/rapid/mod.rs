@@ -335,7 +335,11 @@ thread_local! {
 pub(super) fn handed() -> Result<(String, u64), String> {
     HANDED
         .take()
-        .ok_or_else(|| "use the Rapid coordinator to start this binary's workers".into())
+        .ok_or_else(|| {
+            "this build carries the Rapid runner (feature rapid-stage): only its coordinator starts stage workers. \
+             Serve with a build without the feature"
+                .into()
+        })
 }
 
 /// Best effort: a closed log must not keep the cards from draining.
@@ -789,5 +793,53 @@ pub fn run() -> Result<(), String> {
         }
         Some("run") => crate::signals::run_direct_command(|| command(&args)),
         _ => command(&args),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::multi_card::worker::{read_cmd, read_reply, write_cmd, write_reply, WorkerCmd, WorkerReply};
+
+    /// Rapid cannot replace a kernel its file's list leaves out: it would not know the pin.
+    #[test]
+    fn the_pin_lists_name_every_pinned_kernel_of_their_file() {
+        for source in [
+            include_str!("../nemochonk/recurrent/mod.rs"),
+            include_str!("../nemochonk/sparse/kernels.rs"),
+        ] {
+            let mut declared: Vec<&str> = source
+                .match_indices(": Kernel = Kernel {")
+                .map(|(at, _)| source[..at].rsplit(' ').next().unwrap())
+                .collect();
+            let list = source.split_once("fn rapid_pins()").expect("the list").1;
+            let list = list.split_once('{').unwrap().1.split_once(".into_iter()").unwrap().0;
+            let mut listed: Vec<&str> = list
+                .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                .filter(|name| !name.is_empty())
+                .collect();
+            declared.sort_unstable();
+            listed.sort_unstable();
+            assert!(!declared.is_empty());
+            assert_eq!(listed, declared);
+        }
+    }
+
+    #[test]
+    fn a_rapid_operation_and_its_answer_cross_the_worker_socket_unchanged() {
+        let mut wire = Vec::new();
+        write_cmd(&mut wire, &WorkerCmd::Rapid("prefill 3".into())).unwrap();
+        write_cmd(&mut wire, &WorkerCmd::Close).unwrap();
+        let mut read = wire.as_slice();
+        assert!(matches!(read_cmd(&mut read).unwrap(), WorkerCmd::Rapid(op) if op == "prefill 3"));
+        assert!(matches!(read_cmd(&mut read).unwrap(), WorkerCmd::Close));
+        assert!(read.is_empty());
+
+        let mut wire = Vec::new();
+        write_reply(&mut wire, &WorkerReply::Rapid("done".into(), vec![1.5, -2.0])).unwrap();
+        write_reply(&mut wire, &WorkerReply::Ack).unwrap();
+        let mut read = wire.as_slice();
+        assert!(matches!(read_reply(&mut read).unwrap(), WorkerReply::Rapid(msg, scores) if msg == "done" && scores == [1.5, -2.0]));
+        assert!(matches!(read_reply(&mut read).unwrap(), WorkerReply::Ack));
+        assert!(read.is_empty());
     }
 }

@@ -56,6 +56,10 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
     let h6_bytes = r_bytes(&mut sock)?;
     let card_dram_bytes = r_u64(&mut sock)?;
     let all_pcis_csv = r_str(&mut sock)?;
+    #[cfg(feature = "rapid-stage")]
+    let rapid_root = PathBuf::from(r_str(&mut sock)?);
+    #[cfg(feature = "rapid-stage")]
+    let rapid_reserve = r_u64(&mut sock)?;
     let verify_transport = r_u64(&mut sock)? != 0;
     // The settings the parent resolved the load's formats from: this worker resolves the same from
     // them, whatever its own environment holds.
@@ -172,7 +176,11 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
                 KvCacheFormat::Fp8Group128F32Scale | KvCacheFormat::Fp8Group128Ue8m0 => 1,
             },
         });
+        #[cfg(not(feature = "rapid-stage"))]
         let include_mtp = open.has_drafter || (open.world_size > 1 && spec.mtp.is_some());
+        // (the runner's binary runs the K=0 trunk on every rank)
+        #[cfg(feature = "rapid-stage")]
+        let include_mtp = false;
         let formats = StageFormats::resolve(&spec, settings.vars())?;
         let spec = spec.with_scan(&formats, false)?;
         let placement = plan_direct(
@@ -214,6 +222,7 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
                 open.rank, stage.block_start, stage.block_end, open.block_start, open.block_end
             ));
         }
+        #[cfg(not(feature = "rapid-stage"))]
         let arena = StageArenaPlan::plan_with_formats(
             &spec,
             &placement,
@@ -224,6 +233,20 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
             gdp_max_draft_rows,
             &formats,
         )?;
+        #[cfg(feature = "rapid-stage")]
+        let arena = {
+            let _ = (gdp_state_slots, gdp_max_draft_rows);
+            let (arena, _) = super::rapid::stage_arena(
+                &spec,
+                &placement,
+                &arena_budget(stage, vision_weights(&spec, open.has_vision, open.vision_max_patches)?)?,
+                state_opts,
+                (rapid_reserve != u64::MAX).then_some(rapid_reserve),
+                &formats,
+            )?;
+            super::rapid::check_worker(&open, &arena)?;
+            arena
+        };
         let (backend, shared, report) = DirectStageBackend::open_stage(
             spec,
             arena,
@@ -245,6 +268,8 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
                 report.elapsed_secs
             ),
         );
+        #[cfg(feature = "rapid-stage")]
+        super::rapid::install(rapid_root, report.uploaded_bytes, open.world_size);
         Ok((backend, shared))
     })();
 
@@ -379,6 +404,9 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     if spec.checkpoint_dir.as_ref() != Some(&launch.model_dir) {
         return Err("NemoChonk launch checkpoint changed".into());
     }
+    // (no worker of the runner's binary starts without the bundle and the reserve of its coordinator)
+    #[cfg(feature = "rapid-stage")]
+    let (rapid_root, rapid_reserve) = super::rapid::handed()?;
     let _ = prefill_buckets_from_env()?;
     mask_tail_from_env()?;
     let want_dsa_contig_kv = dsa_contig_kv_from_env()?;
@@ -612,6 +640,10 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
                     w_bytes(&mut sock, &launch.h6_bytes)?;
                     w_u64(&mut sock, dram_min)?;
                     w_str(&mut sock, &all_pcis_csv)?;
+                    #[cfg(feature = "rapid-stage")]
+                    w_str(&mut sock, &rapid_root)?;
+                    #[cfg(feature = "rapid-stage")]
+                    w_u64(&mut sock, rapid_reserve)?;
                     w_u64(&mut sock, u64::from(launch.verify_transport))?;
                     for field in launch.settings.fields() {
                         w_str(&mut sock, field)?;

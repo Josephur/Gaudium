@@ -1932,6 +1932,19 @@ impl GdpRefLaneState {
     }
 }
 
+/// The file and the pin of every kernel of this file, for Rapid. It learns the shapes of each from
+/// the control bind and applies them again at a replacement launch.
+#[cfg(feature = "rapid-stage")]
+pub(crate) fn rapid_pins() -> Vec<(&'static str, [u8; 48])> {
+    [
+        GDP_GATE, GDP_PREP, GDP_PREPS, GDP_PREPJ, GDP_PREPJA, GDP_PREPJB, GDP_GRID, GDP_COEF,
+        GDP_ROWS, GDP_NEXT, GDP_LAST, GDP_OUT, GDP_POST,
+    ]
+    .into_iter()
+    .map(|k| (k.file, k.pin))
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

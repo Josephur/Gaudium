@@ -41,7 +41,7 @@ See [Rapid](rapid.md) for examples, safety checks and results. Use `tools/rapid 
 | `order` | `GRAPHS PLANNER.py ... --out DIR` runs trusted local scheduling scripts and saves checked orders. |
 | `report` | `ID\|DIRECTORY\|LOG [--plan DIR] [--json]` verifies the log and adjacent evidence when present. A session that stopped early shows the rounds that ended with an exact control and exits 1. |
 
-The separate `rapid-family` binary uses `--rapid-direct-worker` internally to identify the child process to the queue monitor. Start sessions with `tools/rapid run`.
+The separate `rapid-family` binary uses `--rapid-direct-worker` internally to identify the child process to the queue monitor. The separate `rapid-stage` binary is the NemoChonk runner. Start sessions with `tools/rapid run`.
 
 ## Continuing past end tokens
 

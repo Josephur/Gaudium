@@ -57,6 +57,13 @@ pub(super) fn prepare(
             } else {
                 wired
             };
+            // (a site schedule orders the chain first: Rapid then works on the program serving would issue)
+            #[cfg(feature = "rapid-stage")]
+            return Ok(super::rapid::issue(match priority {
+                Some(policy) => policy.issue(nodes)?,
+                None => nodes,
+            })?);
+            #[cfg(not(feature = "rapid-stage"))]
             match priority {
                 Some(policy) => Ok(policy.issue(nodes)?),
                 None => Ok(nodes),
