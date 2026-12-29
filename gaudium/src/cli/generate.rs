@@ -1998,19 +1998,102 @@ pub(super) fn run_generate(args: &[String], direct_front: bool) -> Result<(), St
         runtime.finish_cli(engine.as_mut())?;
         eprintln!("[DFusion] {}", runtime.status());
     }
-    if direct_h6.is_some() || q3_h6.is_some() || mg_h6.is_some() {
-        let status = engine
-            .teardown_status()
-            .ok_or("missing Direct-SCAL teardown status")?;
-        drop(engine);
+    if direct_generation {
+        close_direct_engine(engine)?;
+    }
+    Ok(())
+}
+
+fn close_direct_engine(engine: Box<dyn GenEngine>) -> Result<(), String> {
+    // TODO(rusty-bends-overhaul): read teardown status only after the engine finishes dropping.
+    let status = engine.teardown_status();
+    drop(engine);
+    if let Some(status) = status {
         if let Some(err) = status
             .lock()
             .map_err(|_| "Direct-SCAL teardown status poisoned")?
             .take()
         {
             return Err(err);
-        };
+        }
     }
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::close_direct_engine;
+    use gaudium::engine::{GenEngine, GenParams, GenReport};
+    use gaudium::model_spec::ModelSpec;
+    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+
+    struct ClosingEngine {
+        status: Option<Arc<Mutex<Option<String>>>>,
+        failure: Option<&'static str>,
+    }
+
+    impl GenEngine for ClosingEngine {
+        fn spec(&self) -> &ModelSpec {
+            unreachable!()
+        }
+
+        fn max_ctx(&self) -> u64 {
+            unreachable!()
+        }
+
+        fn hbm_bytes(&self) -> [u64; 5] {
+            unreachable!()
+        }
+
+        fn generate_cancellable(
+            &mut self,
+            _: &[i32],
+            _: &GenParams,
+            _: Option<&AtomicBool>,
+            _: &mut dyn FnMut(i32),
+        ) -> Result<GenReport, String> {
+            unreachable!()
+        }
+
+        fn teardown_status(&self) -> Option<Arc<Mutex<Option<String>>>> {
+            self.status.clone()
+        }
+    }
+
+    impl Drop for ClosingEngine {
+        fn drop(&mut self) {
+            if let Some(failure) = self.failure {
+                *self.status.as_ref().unwrap().lock().unwrap() = Some(failure.into());
+            }
+        }
+    }
+
+    #[test]
+    fn direct_close_returns_the_error_written_during_drop() {
+        let failure = "Direct worker did not drain D2H";
+        let engine = ClosingEngine { status: Some(Arc::default()), failure: Some(failure) };
+        assert_eq!(close_direct_engine(Box::new(engine)), Err(failure.into()));
+    }
+
+    #[test]
+    fn direct_close_accepts_clean_and_absent_optional_status() {
+        for status in [Some(Arc::default()), None] {
+            let engine = ClosingEngine { status, failure: None };
+            assert_eq!(close_direct_engine(Box::new(engine)), Ok(()));
+        }
+    }
+
+    #[test]
+    fn direct_close_preserves_the_poisoned_status_diagnostic() {
+        let status = Arc::new(Mutex::new(None));
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = status.lock().unwrap();
+            panic!("poison the teardown status");
+        });
+        let engine = ClosingEngine { status: Some(status), failure: None };
+        assert_eq!(
+            close_direct_engine(Box::new(engine)),
+            Err("Direct-SCAL teardown status poisoned".into())
+        );
+    }
+}
