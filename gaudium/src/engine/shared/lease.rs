@@ -104,6 +104,18 @@ struct Reads {
     longest: Duration,
 }
 
+/// The owner and the directory of the grant this process was given, else why there is none.
+// TODO(rusty-bends-overhaul): half a grant is none.
+fn named_grant(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<(String, PathBuf)> {
+    use crate::own_card::{refusal, LOCK_DIR, OWNER};
+    match (get(OWNER), get(LOCK_DIR)) {
+        (Some(owner), Some(dir)) => Ok((owner.into_string().map_err(|_| format!("{OWNER} is not text"))?, dir.into())),
+        (None, None) => Err(refusal(&format!("{OWNER} and {LOCK_DIR} are"))),
+        (None, _) => Err(refusal(&format!("{OWNER} is"))),
+        (_, None) => Err(refusal(&format!("{LOCK_DIR} is"))),
+    }
+}
+
 pub(crate) struct Lease {
     parent: Option<u32>,
     owner: String,
@@ -118,9 +130,7 @@ impl Lease {
     }
 
     pub(crate) fn acquire_for(parent: Option<u32>) -> Result<(Exclusive, Self)> {
-        let owner = std::env::var("GAUDI_CARD_OWNER").map_err(error)?;
-        let dir = PathBuf::from(std::env::var_os("GAUDI_CARDLOCK_DIR")
-            .ok_or("Direct SCAL requires GAUDI_CARDLOCK_DIR")?);
+        let (owner, dir) = named_grant(|name| std::env::var_os(name))?;
         Self::acquire_at(parent, owner, &dir)
     }
 
