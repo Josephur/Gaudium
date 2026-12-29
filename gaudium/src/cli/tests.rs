@@ -152,7 +152,7 @@ fn a_calibration_writes_and_reports_only_after_a_clean_close() {
     const CLOSE: &str = "Direct worker did not drain D2H";
     // (a program that was not given back, behind a clean close and a failed one)
     const RELEASE: &str = "Direct Muse Glimmer close: release of a program: lost";
-    const RELEASE_AND_CLOSE: &str = "Gemma 4 Direct calibration close: release of a program: lost; then D2H did not drain";
+    const RELEASE_AND_CLOSE: &str = "Gemma 4 Direct calibration close: observer 0 timed out; then observer 2 still busy; then D2H did not drain";
     const POISONED: &str = "Direct-SCAL teardown status poisoned";
     const MISFIT: &str = "the table does not fit these texts: calibrate again with texts like them";
     let dir = std::env::temp_dir().join(format!("gaudium-calibrate-close-{}", std::process::id()));

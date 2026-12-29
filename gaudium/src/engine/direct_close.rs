@@ -50,7 +50,8 @@ pub(crate) fn both<T>(first: Result<T, impl Into<Boxed>>, then: Result<(), impl 
     match (first.map_err(Into::into), then.map_err(Into::into)) {
         (first, Ok(())) => first,
         (Ok(_), Err(e)) => Err(e),
-        (Err(first), Err(e)) => Err(joined(first.to_string(), &e.to_string()).into()),
+        // The later step may itself close several programs. Merge its causes in order.
+        (Err(first), Err(e)) => Err(e.to_string().split(THEN).fold(first.to_string(), joined).into()),
     }
 }
 
@@ -311,14 +312,8 @@ pub(crate) fn release_and_close<S, P, R: Into<Boxed>, C: Into<Boxed>>(
     let mut failed: Vec<Boxed> = settled.into_iter().filter_map(|r| Some(r.err()?.into())).collect();
     failed.extend(programs.into_iter().filter_map(|p| Some(release(&mut session, p).err()?.into())));
     failed.extend(close(session).err().map(Into::into));
-    if failed.len() < 2 {
-        return failed.pop().map_or(Ok(()), Err);
-    }
-    let told = Mutex::default();
-    for e in failed {
-        keep_closed(&told, e.to_string());
-    }
-    Err(told.into_inner().unwrap_or_else(|p| p.into_inner()).unwrap_or_default().into())
+    // Finish closing before formatting any errors.
+    failed.into_iter().fold(Ok(()), |result, e| both(result, Err(e)))
 }
 
 /// The server's side of a worker: what ended it, where a request did. A worker that closed cleanly
