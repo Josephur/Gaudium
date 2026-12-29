@@ -4,42 +4,45 @@ Gaudium builds and runs by default with ordinary Cargo and Rust. Optional host c
 
 This document specifies:
 
-1. How Gaudium pins and verifies the **OpenRattle** fork (no fallback to upstream/old Rattle or implicit `PATH` installs).
-2. What each build, link, and proof mode actually establishes — and why they must never be conflated.
-3. What executes for an `asm fn` in the currently shipped mixed-host link path versus a proved standalone verdict binary.
+1. How Gaudium pins and verifies the **OpenRattle** fork (no fallback to legacy/upstream Rattle, previous packages, or implicit `PATH` installs).
+2. What each build, link, and proof mode establishes — and why they must never be conflated.
+3. What executes for an `asm fn` in the mixed-host link path versus a proved standalone verdict binary.
 
 ## 1. Required Fork and Toolchain Identity
 
 Gaudium requires the **OpenRattle** community fork (`https://github.com/openrattleorg/rattle`). Both `tools/rattle/cargo` and `tools/rattle/prove` fail closed if:
 
-- `RATTLE_HOME` is unset or empty (there is no fallback to `rattle` on `PATH` or `/usr/local/lib/rattle`),
-- `RATTLE_HOME` does not point to the `rattle/` directory of an OpenRattle checkout (checked via OpenRattle's fork markers in `../NOTICE`, `../FORK-CHANGES.yaml`, `README.md`, and `MODULE.bazel`),
-- the checkout git commit does not match the pinned commit in [`tools/rattle/openrattle.pin`](../tools/rattle/openrattle.pin) (or an explicit override),
-- tracked files in the OpenRattle checkout are modified (unless explicitly acknowledged with `GAUDIUM_OPENRATTLE_ALLOW_DIRTY=1`),
-- `$RATTLE_HOME/build/rattle` is missing, fails `--print target-list`, or does not match the pinned SHA-256 (or an explicit override), or
-- (for `tools/rattle/cargo`) any built standard library artifact (`core`, `os`, `access`, `heap`, `global`, `alloc`, `std`; `.rti`, `.rtc`, `.rtg`, `.rtb`, `.rto`) under `$RATTLE_HOME/bazel-bin/library/` is missing, empty, or older than `build/rattle`.
+- `RATTLE_HOME` is unset or empty (no fallback to `rattle` on `PATH` or `/usr/local/lib/rattle`),
+- `RATTLE_HOME` does not point to the `rattle/` directory of an OpenRattle checkout (checked via `../NOTICE`, `../FORK-CHANGES.yaml`, `README.md`, and `MODULE.bazel`),
+- the checkout is legacy commit `3237c1496` (rejected even if passed via override),
+- the git commit does not match `source_commit` in [`tools/rattle/openrattle.pin`](../tools/rattle/openrattle.pin) (or an explicit `GAUDIUM_OPENRATTLE_COMMIT` override),
+- tracked files in the OpenRattle checkout are modified (unless `GAUDIUM_OPENRATTLE_ALLOW_DIRTY=1`),
+- `$RATTLE_HOME/build/rattle` is missing, fails `--print target-list`, or does not match `compiler_sha256` (or `GAUDIUM_OPENRATTLE_COMPILER_SHA256`), or
+- (for `tools/rattle/cargo` / `--mode build`) any built standard library artifact (`core`, `os`, `access`, `heap`, `global`, `alloc`, `std`; `.rti`, `.rtc`, `.rtg`, `.rtb`, `.rto`) under `$RATTLE_HOME/bazel-bin/library/` is missing, empty, older than `build/rattle`, or its aggregate SHA-256 does not match `stdlib_sha256` (or `GAUDIUM_OPENRATTLE_STDLIB_SHA256`; while `stdlib_sha256=pending`, build mode fails closed and prints the observed aggregate digest for pinning).
 
 ### Pinned Identity and Portable Overrides
 
-The pinned fork commit and compiler SHA-256 live in [`tools/rattle/openrattle.pin`](../tools/rattle/openrattle.pin).
+[`tools/rattle/openrattle.pin`](../tools/rattle/openrattle.pin) is the single source of truth for `source_commit`, `compiler_sha256`, and `stdlib_sha256`.
 
-To inspect your checkout and emit a reproducible JSON identity manifest (compiler SHA-256, source commit, standard library digests, Gaudium Rattle source digests, wrapper digests, and host CPU feature readiness):
+To inspect a checkout and emit a path-free JSON identity manifest:
 
 ```bash
+RATTLE_HOME=/path/to/openrattle/rattle tools/rattle/identity.py --mode prove
 RATTLE_HOME=/path/to/openrattle/rattle tools/rattle/identity.py --mode build
 ```
 
-When intentionally testing a newer OpenRattle commit or a locally rebuilt compiler binary from the OpenRattle fork, pass explicit overrides rather than disabling verification:
+To intentionally test a candidate OpenRattle build before updating the pin:
 
 ```bash
 export RATTLE_HOME=/path/to/openrattle/rattle
 export GAUDIUM_OPENRATTLE_COMMIT=<40-hex-commit>
 export GAUDIUM_OPENRATTLE_COMPILER_SHA256=<64-hex-sha256>
+export GAUDIUM_OPENRATTLE_STDLIB_SHA256=<64-hex-sha256>
 ```
 
-Both overrides accept a comma-separated allowlist of exact hex digests and still require valid OpenRattle fork markers, clean git state (unless `GAUDIUM_OPENRATTLE_ALLOW_DIRTY=1`), and fresh standard library artifacts.
+Overrides accept comma-separated exact hex digests and still require valid OpenRattle fork markers, clean git state (unless `GAUDIUM_OPENRATTLE_ALLOW_DIRTY=1`), and non-stale standard library artifacts.
 
-## 2. Normal Cargo vs. Mixed-Host OpenRattle Builds
+## 2. Ordinary Cargo vs. Mixed-Host OpenRattle Builds
 
 - **Ordinary Cargo build (default):** Run `cargo check --locked`, `cargo test --locked`, or `cargo build --release --locked` inside `gaudium/` with no OpenRattle installation required.
 - **Mixed-host OpenRattle build:** Run `tools/rattle/cargo` with `RATTLE_HOME` set:
@@ -51,19 +54,19 @@ Both overrides accept a comma-separated allowlist of exact hex digests and still
 
 ### How `tools/rattle/cargo` and `tools/rattle/join-cc` Work
 
-1. `tools/rattle/cargo` verifies the OpenRattle checkout via `tools/rattle/identity.py --mode build` and computes a content-based cache key over `gaudium/rattle/rt/src`, `gaudium/rattle/rt/BUILD.bazel`, `tools/rattle/*`, the OpenRattle commit, compiler SHA-256, all standard library `.rti`/`.rtc`/`.rtg`/`.rtb`/`.rto` digests, and the active Cargo feature (`rattle` vs. `rattle-trial`).
-2. When inputs change or outputs are missing, it compiles `gaudium/rattle/rt` at `-O3` (`rattle bodies` -> `rattle object -O3` -> `rattle imports`), writes `build-identity.json` alongside the artifacts, and re-joins any previously built binaries whose Rust side Cargo considers up to date. The cache marker (`state`) is written only after compilation and re-joining succeed.
-3. For each Cargo link step, `tools/rattle/join-cc` runs `cc`, inspects `-o <output>` (including `@response_file` arguments in any position), checks whether the linked ELF binary contains a `.rattle.imports` section, and if so moves it to `<output>.unjoined` and joins the compiled Rattle objects via:
+1. `tools/rattle/cargo` validates the OpenRattle checkout via `tools/rattle/identity.py --mode build` and builds a content-based cache key covering `gaudium/rattle/rt/{src,proofs,BUILD.bazel,MODULE.bazel}`, `gaudium/rattle/{Cargo.toml,build.rs,src}`, `tools/rattle/*`, the OpenRattle commit, compiler SHA-256, aggregate stdlib SHA-256, Cargo feature (`rattle` vs. `rattle-trial`), and `RATTLE_TABLE_SPACE`.
+2. On a cache hit, `tools/rattle/cargo` verifies that stored digests in `state.json` still match the actual on-disk SHA-256s of `gaudium_rt.rto` and `imports.o`. On a miss or mismatch, it recompiles `gaudium/rattle/rt` at `-O3`, writes a newline-delimited `objects.manifest` (whitespace-safe), re-joins existing binaries that still have `.unjoined` siblings, removes any stale binary whose `.unjoined` sibling is missing (and touches `imports.o` to force Cargo to relink it), and writes `state.json` only after all steps succeed.
+3. For each Cargo link step, `tools/rattle/join-cc` runs `cc`, expands `@response_file` arguments in any position to find `-o <output>`, checks whether `<output>` is an ELF file, captures complete `readelf -W -S` output (failing closed on unreadable ELF files, avoiding `pipefail`/SIGPIPE truncation), and if `.rattle.imports` is present moves `<output>` to `<output>.unjoined`, joins via:
 
    ```text
-   rattle link --unproved --table-space 4194304 --crate-name gaudium_rt --image <output>.unjoined --output <output> <objects...>
+   rattle link --unproved --table-space <bytes> --crate-name <crate> --image <output>.unjoined --output <output> <objects...>
    ```
 
-4. Plain host binaries, build scripts, and proc-macros without `.rattle.imports` pass through untouched. On a join failure, `join-cc` fails closed and never leaves a silently unjoined executable at `<output>`.
+   and writes per-executable provenance beside the final binary at `<output>.rattle-link.json` binding `output_sha256`, `unjoined_sha256`, `compiler_sha256`, `table_space_bytes`, object digests, `link_mode`, and `proof_status`.
 
-## 3. Proof Categories Must Remain Distinct
+## 3. Proof Categories and ELF Provenance Must Remain Distinct
 
-**A skipped proof, a library theorem, an unproved mixed-host binary, and a proved standalone verdict binary are four different artifacts and must never be reported as equivalent.**
+**A skipped proof, a library theorem, an unproved mixed-host binary, and a proved standalone verdict binary are distinct artifacts and must never be reported as equivalent.**
 
 | Category | Produced by | Linker / Proof Command | Produces Executable? | Formal Verdict? | `asm fn` Execution |
 | --- | --- | --- | --- | --- | --- |
@@ -72,6 +75,8 @@ Both overrides accept a comma-separated allowlist of exact hex digests and still
 | Skipped-proof standalone binary | `rattle_binary(proved = False)` | `rattle build --unproved` / `link --unproved` | Yes | **No** (`skipped_proof_binary`) | **Reference body** |
 | Library theorem | `tools/rattle/prove` (`rattle_library`) | `rattle contracts` + `theorem` + `typing` | **No** | Library theorem only (`library_theorem_only`) | Proves `Implements` contract; emits no binary |
 | Proved standalone verdict binary | `rattle_binary(proved = True)` | `rattle verdict --processor x86-64-v3` | Yes | **Yes** (`proved_verdict_binary`, 0 axioms) | **Verified `x86-64-v3` machine code** |
+
+Note that ELF section headers alone cannot establish linker mode: standalone `rattle verdict` binaries use ordinary `.text` (no `.rattle.*` sections), and `rattle verdict --image` produces joined `.rattle.*` sections just like `rattle link --unproved --image`. `tools/rattle/verify --inspect-binary` therefore reports observed ELF sections separately from per-executable provenance and requires a matching `output_sha256` in `--provenance <binary>.rattle-link.json` before reporting a definitive link mode.
 
 ### Running Library Proofs (`tools/rattle/prove`)
 
@@ -83,13 +88,11 @@ JOBS=3 \
 tools/rattle/prove
 ```
 
-`tools/rattle/prove` verifies the OpenRattle checkout first, runs Bazel against `gaudium/rattle/rt` (`//:gaudium_rt`), and fails closed if Bazel exits non-zero, reports open goals, fails to emit non-empty `.typing` and `.theorem` files, has zero proved claims, or introduces unexpected axioms. Its output explicitly labels the result `proof_kind=library_theorem_only`.
+`tools/rattle/prove` verifies the OpenRattle checkout, pins `--@rattle//bazel:rattle=@rattle//:bootstrapped`, records Bazel's `--build_event_json_file` (BEP), selects **only** the exact target's non-external `<crate>.typing` and sibling `<crate>.theorem` (never a dependency such as `core.typing`), validates that proved claims belong to `Rattle.<crate>.crate-link-claims` with zero unexpected axioms, and records source, typing, and theorem SHA-256 digests under `proof_kind=library_theorem_only`.
 
 ## 4. Isolated Assembly vs. Reference Qualification (`tools/rattle/verify`)
 
-Because the currently shipped mixed-host link uses `rattle link --unproved --image`, any `asm fn` in a mixed-host binary executes its **Rattle reference body**, not its verified `for "x86-64-v3"` assembly body. Only a proved `rattle verdict` binary emits and executes the verified `x86-64-v3` assembly code.
-
-[`tools/rattle/asm_fixture/`](../tools/rattle/asm_fixture/) is a tiny, isolated, test-only fixture (`add_delta_u32(dst: &mut [u32], delta: u32)`) that is never built into production Gaudium. Run [`tools/rattle/verify`](../tools/rattle/verify) to check all five distinct cases offline on CPU:
+[`tools/rattle/asm_fixture/`](../tools/rattle/asm_fixture/) is a tiny, independent, test-only fixture (`sum_bias_u32(lhs: u32, rhs: u32) -> u32`) that is never built into production Gaudium. Run [`tools/rattle/verify`](../tools/rattle/verify) offline on CPU:
 
 ```bash
 RATTLE_HOME=/path/to/openrattle/rattle \
@@ -99,22 +102,23 @@ tools/rattle/verify \
   --jobs 3
 ```
 
-`tools/rattle/verify` proves and checks:
+`tools/rattle/verify` checks six distinct items using Bazel BEP evidence, reachability-checked disassembly, and mutation diagnosis:
 
-1. **`library_theorem_only` (`//:asm_probe_lib`)**: checks the AnTT proof of both the reference loop and the AVX2 `Implements` obligation (`0 open goals`, `0 axioms`), producing no executable.
-2. **`proved_verdict_binary` (`//:asm_probe_proved`)**: builds via `rattle verdict` (`processor = "x86-64-v3"`), inspects `objdump -d` to confirm `add_delta_u32` contains the verified AVX2 sequence (`vpbroadcastd`, `vpaddd` on `%ymm`, `vzeroupper`), and runs it on 0-, 3-, 8-, and 19-element wraparound test vectors.
-3. **`skipped_proof_binary` (`//:asm_probe_unproved`)**: builds with `proved = False`, inspects `objdump -d` to confirm the AVX2 sequence is absent (reference body compiled), and confirms identical runtime output.
-4. **`unproved_mixed_host_link` (`mixed/host.c` + `tools/rattle/join-cc`)**: compiles the exact same `asm_probe_lib` through `rattle bodies` -> `object -O3` -> `imports` and joins it to `host.c` via `tools/rattle/join-cc` (`rattle link --unproved --image`), confirms `.unjoined` carries `.rattle.imports`, confirms the joined binary executes the reference body (AVX2 sequence absent), and confirms identical runtime output.
-5. **`negative_proof_fixture` (`//negative:bad_asm_probe`)**: builds an isolated `asm fn` whose assembly intentionally disagrees with its contract and verifies that proof checking fails closed.
+1. **`library_theorem_only` (`//:asm_probe_lib`)**: checks exact `asm_probe_lib.typing` + `asm_probe_lib.theorem`, `Rattle.asm_probe_lib.crate-link-claims`, `0 open goals`, and `0 axioms`.
+2. **`proved_verdict_binary` (`//:asm_probe_proved`)**: verifies `.verdict` SHA-256 matches the published binary, `.theorem` and `.verdict.axioms` have zero axioms, disassembly reachable from `main` executes the exact ordered `x86-64-v3` AVX2 sequence (`mov $0x13572468, %ecx` -> `vmovd` x3 -> `vpaddd %ymm` x2 -> `vmovd` -> `vzeroupper` -> `ret`) inside a single reachable function, and runtime outputs match.
+3. **`skipped_proof_binary` (`//:asm_probe_unproved`)**: verifies `.unproved` matches the published binary (no `.verdict`), reachable disassembly has positive scalar reference evidence (no AVX2 spec instructions), and runtime outputs match.
+4. **`unproved_mixed_host_link` (`mixed/host.c` + `tools/rattle/join-cc`)**: builds in a unique subdirectory under `--work-dir` (never overwriting caller directories), passes objects via whitespace-safe `RATTLE_OBJECTS_FILE`, checks per-executable provenance (`<bin>.rattle-link.json`), confirms reachable disassembly executes the scalar reference body, and confirms matching runtime output.
+5. **`negative_proof_control` (`//negative/control:neg_control`)**: positive control must pass cleanly.
+6. **`negative_proof_mutation` (`//negative/mismatch:neg_mismatch`)**: identical crate with a 1-bit constant mutation (`0x1357_2468` -> `0x1357_2469`); must fail specifically on a `RattleTheorem` action with proof-obligation diagnostics (syntax errors, missing imports, `RattleContracts` errors, and OOM/signals are rejected).
 
-You can also inspect any existing linked Gaudium binary's link mode directly:
+To inspect any existing ELF binary with matching per-executable provenance:
 
 ```bash
-tools/rattle/verify --inspect-binary /path/to/binary --build-identity /path/to/build-identity.json
+tools/rattle/verify --inspect-binary /path/to/binary --provenance /path/to/binary.rattle-link.json
 ```
 
 ## 5. Preserved Boundaries
 
 - **Panic guards and `rattle-trial`**: Unchanged; `gaudium/both/src/panic_guard.rs` and `rattle-trial` remain intact.
 - **RustyBends**: Paused and untouched; OpenRattle host checks do not alter `.bend` files, Lean proofs, or `gaudium/rusty-bends.lock`.
-- **No device or serving semantic changes**: These wrappers and fixtures operate entirely offline on CPU and do not change model math, kernel execution, or default serving builds.
+- **No device or serving semantic changes**: These wrappers and fixtures operate offline on CPU and do not alter model math, kernel execution, or default serving builds.

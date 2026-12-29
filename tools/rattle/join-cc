@@ -1,7 +1,8 @@
 #!/bin/bash
 # The linker behind tools/rattle/cargo: links with cc, then joins the compiled
-# OpenRattle library objects into any ELF binary that contains `.rattle.imports`
-# using `rattle link --unproved --image`.
+# OpenRattle library objects into any ELF binary that contains a `.rattle.imports`
+# section using `rattle link --unproved --image`, and emits per-executable
+# provenance beside the joined output (`<PROGRAM>.rattle-link.json`).
 #
 # Usage:
 #   join-cc [cc args...]            Normal linker invocation from rustc/cc
@@ -14,26 +15,76 @@ die() { echo "tools/rattle/join-cc: $*" >&2; exit 2; }
 # It counts as data of every process, also of a video decoder with its limit of 256 MB and its
 # pictures, which the default uses up alone.
 tables=${RATTLE_TABLE_SPACE:-$((4 << 20))}
+[[ "$tables" =~ ^[1-9][0-9]*$ ]] || die "RATTLE_TABLE_SPACE must be a positive integer (got: $tables)"
+
 crate_name=${RATTLE_CRATE_NAME:-gaudium_rt}
 cc_bin=${RATTLE_CC:-cc}
 
-require_env() {
+load_objects() {
   [ -n "${RATTLE_COMPILER:-}" ] || die "RATTLE_COMPILER is not set (use tools/rattle/cargo)"
   [ -x "$RATTLE_COMPILER" ] || die "RATTLE_COMPILER is not executable: $RATTLE_COMPILER"
-  [ -n "${RATTLE_OBJECTS:-}" ] || die "RATTLE_OBJECTS is not set (use tools/rattle/cargo)"
+  [ -n "${RATTLE_OBJECTS_FILE:-}" ] || die "RATTLE_OBJECTS_FILE is not set (use tools/rattle/cargo)"
+  [ -f "$RATTLE_OBJECTS_FILE" ] || die "missing RATTLE_OBJECTS_FILE: $RATTLE_OBJECTS_FILE"
+  mapfile -t RATTLE_OBJECT_LIST < "$RATTLE_OBJECTS_FILE"
+  [ "${#RATTLE_OBJECT_LIST[@]}" -gt 0 ] || die "RATTLE_OBJECTS_FILE is empty: $RATTLE_OBJECTS_FILE"
+  local obj
+  for obj in "${RATTLE_OBJECT_LIST[@]}"; do
+    [ -n "$obj" ] || die "empty entry in RATTLE_OBJECTS_FILE"
+    [ -f "$obj" ] || die "missing OpenRattle object listed in RATTLE_OBJECTS_FILE: $obj"
+  done
+}
+
+write_link_provenance() {
+  local unjoined=$1 joined=$2
+  python3 - "$unjoined" "$joined" "$RATTLE_COMPILER" "$crate_name" "$tables" \
+    "${RATTLE_SOURCE_COMMIT:-}" "${RATTLE_STDLIB_SHA256:-}" "$RATTLE_OBJECTS_FILE" <<'PY'
+import hashlib, json, os, sys
+from pathlib import Path
+
+unjoined, joined, compiler, crate_name, tables_str, commit, stdlib_sha, manifest = sys.argv[1:9]
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+objs = [Path(line) for line in Path(manifest).read_text(encoding="utf-8").splitlines() if line]
+record = {
+    "schema_version": 1,
+    "link_mode": "rattle link --unproved --image",
+    "proof_status": "unproved_mixed_host_link",
+    "asm_selection": "reference_body_only",
+    "crate_name": crate_name,
+    "table_space_bytes": int(tables_str),
+    "output_name": Path(joined).name,
+    "output_sha256": sha256_file(Path(joined)),
+    "unjoined_sha256": sha256_file(Path(unjoined)),
+    "compiler_sha256": sha256_file(Path(compiler)),
+    "source_commit": commit or None,
+    "stdlib_sha256": stdlib_sha or None,
+    "objects": [{"name": p.name, "sha256": sha256_file(p)} for p in objs],
+}
+tmp = Path(f"{joined}.rattle-link.json.tmp.{os.getpid()}")
+dest = Path(f"{joined}.rattle-link.json")
+tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+os.replace(tmp, dest)
+PY
 }
 
 join() {
   local src=$1 dst=$2
-  require_env
+  load_objects
   [ -f "$src" ] || die "missing unjoined image: $src"
   rm -f "$dst.joined"
-  # shellcheck disable=SC2086
-  if ! "$RATTLE_COMPILER" link --unproved --table-space "$tables" --crate-name "$crate_name" --image "$src" --output "$dst.joined" $RATTLE_OBJECTS; then
+  if ! "$RATTLE_COMPILER" link --unproved --table-space "$tables" --crate-name "$crate_name" \
+      --image "$src" --output "$dst.joined" "${RATTLE_OBJECT_LIST[@]}"; then
     rm -f "$dst.joined"
     die "failed to join OpenRattle objects into $dst (mode: link --unproved --image, crate: $crate_name)"
   fi
   mv -f "$dst.joined" "$dst"
+  write_link_provenance "$src" "$dst"
 }
 
 if [ "${1:-}" = "--again" ]; then
@@ -85,16 +136,37 @@ PY
 
 [ -n "$out" ] && [ -f "$out" ] || exit 0
 
-# Only join binaries that actually carry a `.rattle.imports` ELF section.
-has_rattle_imports=0
-if command -v readelf >/dev/null 2>&1; then
-  if readelf -W -S "$out" 2>/dev/null | grep -Eq '[[:space:]]\.rattle\.imports([[:space:]]|$)'; then
-    has_rattle_imports=1
-  fi
-elif LC_ALL=C grep -aqF .rattle.imports "$out"; then
-  has_rattle_imports=1
+# Inspect ELF outputs strictly via readelf (capture complete output first so pipefail/SIGPIPE
+# cannot mask a match or turn an unreadable ELF into a false "no imports").
+is_elf=$(python3 - "$out" <<'PY'
+import sys
+with open(sys.argv[1], "rb") as fh:
+    magic = fh.read(4)
+sys.stdout.write("1" if magic == b"\x7fELF" else "0")
+PY
+)
+[ "$is_elf" = "1" ] || exit 0
+
+readelf_bin=${RATTLE_READELF:-readelf}
+command -v "$readelf_bin" >/dev/null 2>&1 || die "readelf is required to inspect ELF sections ($readelf_bin not found)"
+
+if ! sections_out=$("$readelf_bin" -W -S "$out" 2>&1); then
+  die "readelf failed while inspecting ELF output $out: $sections_out"
 fi
-[ "$has_rattle_imports" -eq 1 ] || exit 0
+
+has_rattle_imports=$(python3 - "$sections_out" <<'PY'
+import re, sys
+text = sys.argv[1]
+found = False
+for line in text.splitlines():
+    m = re.search(r"\[\s*\d+\]\s+(\S+)", line)
+    if m and m.group(1) == ".rattle.imports":
+        found = True
+        break
+sys.stdout.write("1" if found else "0")
+PY
+)
+[ "$has_rattle_imports" = "1" ] || exit 0
 
 [ -n "${GAUDIUM_RATTLE_OUT:-}" ] || die "GAUDIUM_RATTLE_OUT is not set while linking binary with .rattle.imports ($out)"
 mkdir -p "$GAUDIUM_RATTLE_OUT"

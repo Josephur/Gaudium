@@ -5,12 +5,14 @@ Gaudium requires an explicit OpenRattle checkout (via RATTLE_HOME) and fails
 closed on:
   - unset RATTLE_HOME (no fallback to PATH or /usr/local/lib/rattle),
   - non-OpenRattle checkouts (upstream Anthropic Rattle or unrelated trees),
+  - legacy non-OpenRattle commit 3237c1496 (even via override),
   - missing or non-matching git source commit (unless explicitly matched by
     GAUDIUM_OPENRATTLE_COMMIT),
   - dirty tracked worktrees (unless GAUDIUM_OPENRATTLE_ALLOW_DIRTY=1),
   - missing or non-matching compiler SHA-256 (unless explicitly matched by
     GAUDIUM_OPENRATTLE_COMPILER_SHA256),
-  - missing or stale standard library artifacts in build mode.
+  - missing, stale, or non-matching standard library aggregate SHA-256 in
+    build mode (unless explicitly matched by GAUDIUM_OPENRATTLE_STDLIB_SHA256).
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 FORBIDDEN_LEGACY_COMMIT_PREFIXES = ("3237c1496",)
@@ -69,6 +71,7 @@ def load_pin(pin_path: Path | None = None) -> dict[str, str]:
         "fork_repo",
         "source_commit",
         "compiler_sha256",
+        "stdlib_sha256",
         "std_crates",
         "default_processor",
     )
@@ -79,6 +82,10 @@ def load_pin(pin_path: Path | None = None) -> dict[str, str]:
         raise IdentityError(f"invalid pinned source_commit in {path.name}")
     if not HEX64_RE.match(pin["compiler_sha256"]):
         raise IdentityError(f"invalid pinned compiler_sha256 in {path.name}")
+    if pin["stdlib_sha256"] != "pending" and not HEX64_RE.match(pin["stdlib_sha256"]):
+        raise IdentityError(
+            f"invalid pinned stdlib_sha256 in {path.name} (expected 64-hex SHA-256 or 'pending')"
+        )
     return pin
 
 
@@ -301,6 +308,8 @@ def verify_stdlib(
     rattle_home: Path,
     compiler: Path,
     std_crates: list[str],
+    pinned_stdlib_sha256: str,
+    env: dict[str, str],
     require_built: bool,
 ) -> dict[str, Any]:
     library_dir = rattle_home / "bazel-bin" / "library"
@@ -308,13 +317,32 @@ def verify_stdlib(
     crates_info: dict[str, dict[str, str]] = {}
     aggregate = hashlib.sha256()
 
+    override_raw = env.get("GAUDIUM_OPENRATTLE_STDLIB_SHA256")
+    if override_raw is not None:
+        allowed = parse_hex_allowlist(
+            "GAUDIUM_OPENRATTLE_STDLIB_SHA256", override_raw, HEX64_RE, "64-hex SHA-256"
+        )
+        override_used = True
+    elif pinned_stdlib_sha256 == "pending":
+        allowed = []
+        override_used = False
+    else:
+        allowed = [pinned_stdlib_sha256.lower()]
+        override_used = False
+
     if not library_dir.is_dir():
         if require_built:
             raise IdentityError(
                 "missing built OpenRattle standard library at $RATTLE_HOME/bazel-bin/library "
                 "(build //library/std in your OpenRattle checkout)"
             )
-        return {"present": False, "stdlib_sha256": None, "crates": {}}
+        return {
+            "present": False,
+            "stdlib_sha256": None,
+            "pinned_stdlib_sha256": pinned_stdlib_sha256,
+            "override_used": override_used,
+            "crates": {},
+        }
 
     for crate in std_crates:
         crate_dir = library_dir / crate
@@ -327,7 +355,13 @@ def verify_stdlib(
                         f"missing built OpenRattle standard library artifact: "
                         f"bazel-bin/library/{crate}/{crate}.{ext} (build //library/std)"
                     )
-                return {"present": False, "stdlib_sha256": None, "crates": {}}
+                return {
+                    "present": False,
+                    "stdlib_sha256": None,
+                    "pinned_stdlib_sha256": pinned_stdlib_sha256,
+                    "override_used": override_used,
+                    "crates": {},
+                }
             st = artifact.stat()
             if st.st_size == 0:
                 raise IdentityError(
@@ -343,9 +377,32 @@ def verify_stdlib(
             aggregate.update(f"{digest}  {crate}/{crate}.{ext}\n".encode("utf-8"))
         crates_info[crate] = entry
 
+    actual_stdlib_sha = aggregate.hexdigest()
+    if require_built:
+        if not allowed:
+            raise IdentityError(
+                f"stdlib_sha256 in tools/rattle/openrattle.pin is 'pending' "
+                f"(observed aggregate stdlib SHA-256: {actual_stdlib_sha}); "
+                f"pin stdlib_sha256 in tools/rattle/openrattle.pin or pass "
+                f"GAUDIUM_OPENRATTLE_STDLIB_SHA256={actual_stdlib_sha}"
+            )
+        if actual_stdlib_sha not in allowed:
+            hint = (
+                "rebuild //library/std for the pinned OpenRattle package or explicitly pass "
+                "GAUDIUM_OPENRATTLE_STDLIB_SHA256=<sha256>"
+                if not override_used
+                else "GAUDIUM_OPENRATTLE_STDLIB_SHA256 does not match bazel-bin/library"
+            )
+            raise IdentityError(
+                f"OpenRattle standard library SHA-256 mismatch: found {actual_stdlib_sha}, "
+                f"expected {', '.join(allowed)} ({hint})"
+            )
+
     return {
         "present": True,
-        "stdlib_sha256": aggregate.hexdigest(),
+        "stdlib_sha256": actual_stdlib_sha,
+        "pinned_stdlib_sha256": pinned_stdlib_sha256,
+        "override_used": override_used,
         "crates": crates_info,
     }
 
@@ -360,7 +417,17 @@ def detect_host_cpu_features() -> dict[str, Any]:
                 flags.update(rhs.split())
                 break
     v3_required = ("avx2", "bmi1", "bmi2", "fma")
-    v4_required = ("avx512f", "avx512bw", "avx512cd", "avx512dq", "avx512vl", "avx512vbmi", "avx512_vbmi2", "avx512_vnni", "avx512_vpopcntdq")
+    v4_required = (
+        "avx512f",
+        "avx512bw",
+        "avx512cd",
+        "avx512dq",
+        "avx512vl",
+        "avx512vbmi",
+        "avx512_vbmi2",
+        "avx512_vnni",
+        "avx512_vpopcntdq",
+    )
     return {
         "x86_64_v3_ready": all(flag in flags for flag in v3_required),
         "x86_64_v4_vbmi2_vnni_vpopcntdq_ready": all(flag in flags for flag in v4_required),
@@ -427,13 +494,22 @@ def inspect_toolchain(
         rattle_home, pin["compiler_sha256"], active_env
     )
     std_crates = [c.strip() for c in pin["std_crates"].split(",") if c.strip()]
-    stdlib = verify_stdlib(rattle_home, compiler, std_crates, require_built=(mode == "build"))
+    stdlib = verify_stdlib(
+        rattle_home,
+        compiler,
+        std_crates,
+        pin["stdlib_sha256"],
+        active_env,
+        require_built=(mode == "build"),
+    )
     sources = compute_gaudium_sources(root)
 
     cache_input = hashlib.sha256()
     for key in (
         "gaudium_rt_src_sha256",
+        "gaudium_rt_proofs_sha256",
         "gaudium_rt_bazel_sha256",
+        "gaudium_rattle_bridge_sha256",
         "tools_rattle_wrappers_sha256",
     ):
         cache_input.update(f"{key}={sources[key]}\n".encode("utf-8"))

@@ -1,22 +1,17 @@
 //! Isolated test-only host assembly/reference fixture.
 //!
-//! `add_delta_u32` has an x86-64-v3 AVX2 machine-code body proved equivalent to
-//! its scalar reference loop. OpenRattle's proved `verdict` selects the AVX2
-//! machine code; unproved builds (`proved = False` and `link --unproved --image`)
-//! compile and execute the scalar reference body instead.
+//! `sum_bias_u32` computes `(lhs + rhs + 0x1357_2468) mod 2^32`.
+//! Its `x86-64-v3` machine-code body executes the addition in AVX2 vector
+//! registers (`vmovd` + `vpaddd` on `%ymm` + `vzeroupper`), while its
+//! reference body uses ordinary scalar `wrapping_add`.
 
 #![targets("x86_64-linux")]
 
-/// Adds `delta` (wrapping modulo 2^32) to every element of `dst`.
+/// Adds `lhs`, `rhs`, and `0x1357_2468` modulo 2^32.
 #[total]
-pub asm fn add_delta_u32(dst: &mut [u32], delta: u32)
-    ensures { specs.IsShifted dst.old delta dst.new }
-    for "x86-64-v3" { specs.avx2_add_delta }
+pub asm fn sum_bias_u32(lhs: u32, rhs: u32) -> u32
+    ensures { result ≡ specs.biased_sum lhs rhs }
+    for "x86-64-v3" { specs.avx2_sum_bias }
 {
-    let len = dst.len();
-    let mut index = 0;
-    while index < len {
-        dst[index] = dst[index].wrapping_add(delta);
-        index += 1;
-    }
+    lhs.wrapping_add(rhs).wrapping_add(0x1357_2468)
 }

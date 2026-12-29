@@ -1,4 +1,4 @@
-//! Mixed-host C-ABI bridge crate around `asm_probe_lib::add_delta_u32`.
+//! Mixed-host C-ABI bridge crate around `asm_probe_lib::sum_bias_u32`.
 //!
 //! Compiled and joined via `tools/rattle/join-cc` (`rattle link --unproved --image`)
 //! to mirror the exact mixed host linkage path used by `tools/rattle/cargo`.
@@ -10,6 +10,6 @@ use std::alloc::Heap;
 static HEAP: Heap = Heap;
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gaudium_asm_probe_add_delta(dst: &mut [u32], delta: u32) {
-    asm_probe_lib::add_delta_u32(dst, delta);
+pub extern "C" fn gaudium_asm_probe_sum_bias(lhs: u32, rhs: u32) -> u32 {
+    asm_probe_lib::sum_bias_u32(lhs, rhs)
 }

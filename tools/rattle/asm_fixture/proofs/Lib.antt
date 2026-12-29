@@ -1,24 +1,23 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
-mod AddDelta
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
-from Prim.Native.Nat use ℕ
 use Rattle.asm_probe_lib.crate.assembly as assembly
-use Rattle.asm_probe_lib.crate.needs as needs
-from native.List use get_elem?-eq-get_or, get_or-set-ne, get_or-set_same
+from Rattle.asm_probe_lib.specs use biased_sum
+from RattleAssembly.Proofs.Lanes use lane-first, lane-joined
+from RattleAssembly.Proofs.Running use begin
+from RattleAssembly.State use size32
+from native.Nat use mod-mod
+from std.Path use refl
 
-pub add_delta_u32-asm-by_hand {𝓁} : assembly.add_delta_u32 {𝓁}
-add_delta_u32-asm-by_hand _ dst delta _ _ =
-    AddDelta.implements dst.old delta
-
-pub add_delta_u32-loop-index-preserved {𝓁} : needs.add_delta_u32-loop-index-preserved-goal {𝓁}
-add_delta_u32-loop-index-preserved known =
-    let (same_end, done, left) = known.loop-index.invariant in
-    (same_end,
-      λ i is_done. grind (get_elem?-eq-get_or {A = ℕ} _ 0, get_or-set-ne, get_or-set_same),
-      λ i is_left. grind get_or-set-ne)
-
-pub add_delta_u32-returns {𝓁} : needs.add_delta_u32-returns-goal {𝓁}
-add_delta_u32-returns known i is_in =
-    rw (← known.loop-index.invariant.0, known.end-dst) (known.loop-index.invariant.1 i omega)
+pub sum_bias_u32-asm-by_hand {𝓁} : assembly.sum_bias_u32 {𝓁}
+sum_bias_u32-asm-by_hand _ lhs rhs valid _ = record {
+  result = biased_sum lhs rhs;
+  left = tt;
+  is_valid = (omega, tt);
+  is_allowed = refl;
+  is_only = λ _ _ _ allowed. (allowed, refl);
+  computes = begin omega λ _ known.
+      let passes = known.passes in
+      (refl, simp (lane-joined, lane-first size32 0 _ omega, mod-mod) omega, tt);
+}

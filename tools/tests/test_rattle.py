@@ -1,14 +1,18 @@
-"""Offline unit tests for tools/rattle toolchain guards, wrappers, and proof/link classification.
+"""Offline unit tests for tools/rattle toolchain guards, wrappers, and proof/link verification.
 
 Runs without an OpenRattle installation (including in hosted CI) by constructing
-minimal synthetic OpenRattle and non-OpenRattle checkouts in temporary directories.
+minimal synthetic checkouts, real tiny ELF files via system cc, and structured
+Bazel BEP events in temporary directories.
 """
 
 from __future__ import annotations
 
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -22,8 +26,6 @@ RATTLE_TOOLS = REPO_ROOT / "tools" / "rattle"
 sys.path.insert(0, str(RATTLE_TOOLS))
 
 import identity  # noqa: E402
-import importlib.machinery
-import importlib.util
 
 
 def load_verify_module():
@@ -40,17 +42,24 @@ verify_mod = load_verify_module()
 FAKE_STD_CRATES = ("core", "os", "access", "heap", "global", "alloc", "std")
 
 
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def make_fake_checkout(
     base: Path,
     *,
+    dir_name: str = "checkout",
     is_openrattle: bool = True,
     with_stdlib: bool = True,
     stale_stdlib: bool = False,
     dirty_tracked: bool = False,
     compiler_targets: tuple[str, ...] = ("x86_64-linux", "x86_64-windows"),
+    stdlib_pin_override: str | None = None,
+    extra_compiler_script: str = "",
 ) -> dict[str, object]:
     """Create a minimal git checkout matching (or violating) OpenRattle identity checks."""
-    repo = base / "checkout"
+    repo = base / dir_name
     rattle_dir = repo / "rattle"
     (rattle_dir / "build").mkdir(parents=True)
 
@@ -69,7 +78,6 @@ def make_fake_checkout(
         (repo / "NOTICE").write_text("Upstream Rattle\n", encoding="utf-8")
         (rattle_dir / "README.md").write_text("# Rattle\nUpstream preview.\n", encoding="utf-8")
 
-    # Initialize git repo and commit the tracked markers.
     git_env = {
         **os.environ,
         "GIT_AUTHOR_NAME": "Test User",
@@ -99,16 +107,17 @@ def make_fake_checkout(
         "EOF\n"
         "  exit 0\n"
         "fi\n"
+        f"{extra_compiler_script}\n"
         "exit 0\n",
         encoding="utf-8",
     )
     compiler.chmod(compiler.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     compiler_sha = hashlib.sha256(compiler.read_bytes()).hexdigest()
 
-    # Ensure deterministic mtimes to test stale stdlib detection reliably.
     compiler_mtime = 1_700_000_100
     os.utime(compiler, (compiler_mtime, compiler_mtime))
 
+    agg = hashlib.sha256()
     if with_stdlib:
         lib_dir = rattle_dir / "bazel-bin" / "library"
         lib_mtime = compiler_mtime - 60 if stale_stdlib else compiler_mtime + 60
@@ -117,16 +126,22 @@ def make_fake_checkout(
             cdir.mkdir(parents=True)
             for ext in identity.STD_EXTENSIONS:
                 art = cdir / f"{crate}.{ext}"
-                art.write_bytes(f"{crate}.{ext}:fake-artifact\n".encode("utf-8"))
+                content = f"{crate}.{ext}:fake-artifact\n".encode("utf-8")
+                art.write_bytes(content)
                 os.utime(art, (lib_mtime, lib_mtime))
+                digest = sha256_bytes(content)
+                agg.update(f"{digest}  {crate}/{crate}.{ext}\n".encode("utf-8"))
+    stdlib_sha = agg.hexdigest() if with_stdlib else "0" * 64
 
     pin_file = base / "openrattle.pin"
+    pin_stdlib = stdlib_pin_override if stdlib_pin_override is not None else stdlib_sha
     pin_file.write_text(
         textwrap.dedent(
             f"""\
             fork_repo=https://github.com/openrattleorg/rattle
             source_commit={commit}
             compiler_sha256={compiler_sha}
+            stdlib_sha256={pin_stdlib}
             std_crates={",".join(FAKE_STD_CRATES)}
             default_processor=x86-64-v3
             """
@@ -140,11 +155,25 @@ def make_fake_checkout(
         "compiler": compiler,
         "commit": commit,
         "compiler_sha": compiler_sha,
+        "stdlib_sha": stdlib_sha,
         "pin_file": pin_file,
     }
 
 
+def write_bep(path: Path, events: list[dict]) -> None:
+    path.write_text("\n".join(json.dumps(ev) for ev in events) + "\n", encoding="utf-8")
+
+
 class OpenRattleIdentityTests(unittest.TestCase):
+    def test_pin_file_has_refreshed_omen_commit_and_compiler_sha(self) -> None:
+        pin = identity.load_pin()
+        self.assertEqual(pin["source_commit"], "3d22193931f0e99a0a9a245365735cbd0e3807e6")
+        self.assertEqual(
+            pin["compiler_sha256"],
+            "56431b9348f10d2917dfc0c80005c7b9ef1e30dbfaa1401a9e655662d837ad07",
+        )
+        self.assertEqual(pin["stdlib_sha256"], "pending")
+
     def test_rejects_unset_rattle_home_even_with_rattle_on_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_bin = Path(tmp) / "bin"
@@ -161,26 +190,16 @@ class OpenRattleIdentityTests(unittest.TestCase):
             self.assertIn("RATTLE_HOME is not set", str(ctx.exception))
             self.assertIn("no fallback to PATH", str(ctx.exception))
 
-            # Verify both wrapper scripts fail closed too.
-            cargo_res = subprocess.run(
-                [str(RATTLE_TOOLS / "cargo"), "check"],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(cargo_res.returncode, 0)
-            self.assertIn("RATTLE_HOME is not set", cargo_res.stderr)
-
-            prove_res = subprocess.run(
-                [str(RATTLE_TOOLS / "prove")],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(prove_res.returncode, 0)
-            self.assertIn("RATTLE_HOME is not set", prove_res.stderr)
+            for wrapper in ("cargo", "prove"):
+                res = subprocess.run(
+                    [str(RATTLE_TOOLS / wrapper), "check"] if wrapper == "cargo" else [str(RATTLE_TOOLS / wrapper)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("RATTLE_HOME is not set", res.stderr)
 
     def test_accepts_valid_pinned_openrattle_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -194,11 +213,10 @@ class OpenRattleIdentityTests(unittest.TestCase):
             self.assertTrue(report["fork"]["verified_openrattle_markers"])
             self.assertFalse(report["fork"]["implicit_path_fallback"])
             self.assertEqual(report["source"]["commit"], info["commit"])
-            self.assertFalse(report["source"]["override_used"])
             self.assertEqual(report["compiler"]["sha256"], info["compiler_sha"])
-            self.assertTrue(report["stdlib"]["present"])
+            self.assertEqual(report["stdlib"]["stdlib_sha256"], info["stdlib_sha"])
             self.assertNotIn("local_paths_private", report)
-            self.assertEqual(local_paths["RATTLE_SOURCE_COMMIT"], info["commit"])
+            self.assertEqual(local_paths["RATTLE_STDLIB_SHA256"], info["stdlib_sha"])
 
     def test_rejects_non_openrattle_upstream_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -212,7 +230,7 @@ class OpenRattleIdentityTests(unittest.TestCase):
                 )
             self.assertIn("OpenRattle", str(ctx.exception))
 
-    def test_rejects_wrong_commit_and_accepts_explicit_commit_override(self) -> None:
+    def test_rejects_wrong_commit_legacy_commit_and_accepts_explicit_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             info = make_fake_checkout(Path(tmp))
             bad_pin = Path(tmp) / "other.pin"
@@ -242,7 +260,6 @@ class OpenRattleIdentityTests(unittest.TestCase):
             )
             self.assertTrue(report["source"]["override_used"])
 
-            # Legacy Rattle commit prefix must fail closed even when passed via override.
             with self.assertRaises(identity.IdentityError) as legacy_ctx:
                 identity.inspect_toolchain(
                     mode="prove",
@@ -308,9 +325,10 @@ class OpenRattleIdentityTests(unittest.TestCase):
             )
             self.assertTrue(report["source"]["git_dirty"])
 
-    def test_rejects_stale_and_missing_stdlib_in_build_mode(self) -> None:
+    def test_rejects_stale_missing_pending_and_swapped_fresh_stdlib(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            stale = make_fake_checkout(Path(tmp) / "s", stale_stdlib=True)
+            t = Path(tmp)
+            stale = make_fake_checkout(t / "s", stale_stdlib=True)
             with self.assertRaises(identity.IdentityError) as ctx:
                 identity.inspect_toolchain(
                     mode="build",
@@ -320,7 +338,7 @@ class OpenRattleIdentityTests(unittest.TestCase):
                 )
             self.assertIn("stale OpenRattle standard library", str(ctx.exception))
 
-            missing = make_fake_checkout(Path(tmp) / "m", with_stdlib=False)
+            missing = make_fake_checkout(t / "m", with_stdlib=False)
             with self.assertRaises(identity.IdentityError) as ctx2:
                 identity.inspect_toolchain(
                     mode="build",
@@ -330,196 +348,317 @@ class OpenRattleIdentityTests(unittest.TestCase):
                 )
             self.assertIn("missing built OpenRattle standard library", str(ctx2.exception))
 
-            # Prove mode does not require prebuilt bazel-bin/library artifacts.
-            report, _ = identity.inspect_toolchain(
+            # Swapped stdlib with NEWER timestamps must fail closed on digest mismatch!
+            swapped = make_fake_checkout(t / "swap", with_stdlib=True)
+            std_rto = Path(str(swapped["rattle_home"])) / "bazel-bin" / "library" / "std" / "std.rto"
+            std_rto.write_bytes(b"different-package-std-rto\n")
+            os.utime(std_rto, (1_700_009_999, 1_700_009_999))
+            with self.assertRaises(identity.IdentityError) as swap_ctx:
+                identity.inspect_toolchain(
+                    mode="build",
+                    rattle_home_raw=str(swapped["rattle_home"]),
+                    env={"PATH": os.environ.get("PATH", "")},
+                    pin_path=swapped["pin_file"],  # type: ignore[arg-type]
+                )
+            self.assertIn("standard library SHA-256 mismatch", str(swap_ctx.exception))
+
+            # Pending stdlib fails closed in build mode, passes prove mode, accepts explicit override.
+            pending = make_fake_checkout(t / "pend", with_stdlib=True, stdlib_pin_override="pending")
+            with self.assertRaises(identity.IdentityError) as pend_ctx:
+                identity.inspect_toolchain(
+                    mode="build",
+                    rattle_home_raw=str(pending["rattle_home"]),
+                    env={"PATH": os.environ.get("PATH", "")},
+                    pin_path=pending["pin_file"],  # type: ignore[arg-type]
+                )
+            self.assertIn("is 'pending'", str(pend_ctx.exception))
+            self.assertIn(str(pending["stdlib_sha"]), str(pend_ctx.exception))
+
+            ok_prove, _ = identity.inspect_toolchain(
                 mode="prove",
-                rattle_home_raw=str(missing["rattle_home"]),
+                rattle_home_raw=str(pending["rattle_home"]),
                 env={"PATH": os.environ.get("PATH", "")},
-                pin_path=missing["pin_file"],  # type: ignore[arg-type]
+                pin_path=pending["pin_file"],  # type: ignore[arg-type]
             )
-            self.assertFalse(report["stdlib"]["present"])
+            self.assertEqual(ok_prove["stdlib"]["pinned_stdlib_sha256"], "pending")
+
+            ok_override, _ = identity.inspect_toolchain(
+                mode="build",
+                rattle_home_raw=str(pending["rattle_home"]),
+                env={
+                    "PATH": os.environ.get("PATH", ""),
+                    "GAUDIUM_OPENRATTLE_STDLIB_SHA256": str(pending["stdlib_sha"]),
+                },
+                pin_path=pending["pin_file"],  # type: ignore[arg-type]
+            )
+            self.assertTrue(ok_override["stdlib"]["override_used"])
 
 
-class JoinCcWrapperTests(unittest.TestCase):
-    def test_handles_non_first_response_file_and_fails_closed_on_join_error(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+class JoinCcAndCargoTests(unittest.TestCase):
+    def test_production_readelf_paths_with_spaces_response_file_and_corrupt_elf(self) -> None:
+        if not shutil.which("cc") or not shutil.which("readelf"):
+            self.skipTest("requires cc and readelf")
+
+        with tempfile.TemporaryDirectory(prefix="rattle join test ") as tmp:
             t = Path(tmp)
-            out_dir = t / "rattle_out"
-            out_dir.mkdir()
-            target_bin = t / "demo_prog"
+            # Spaces in ALL three roots: compiler/objects dir, out_dir, and target binary dir.
+            rattle_root = t / "open rattle home"
+            out_dir = t / "cargo out dir"
+            bin_dir = t / "bin target dir"
+            for d in (rattle_root, out_dir, bin_dir):
+                d.mkdir(parents=True)
 
-            # Fake cc that creates an output containing `.rattle.imports` when given `-o`.
-            fake_cc = t / "fake_cc.py"
-            fake_cc.write_text(
-                textwrap.dedent(
-                    """\
-                    #!/usr/bin/env python3
-                    import shlex, sys
-                    from pathlib import Path
-                    tokens = []
-                    for a in sys.argv[1:]:
-                        if a.startswith("@"):
-                            tokens.extend(shlex.split(Path(a[1:]).read_text()))
-                        else:
-                            tokens.append(a)
-                    out = None
-                    for i, tok in enumerate(tokens):
-                        if tok == "-o" and i + 1 < len(tokens):
-                            out = tokens[i + 1]
-                    assert out is not None
-                    Path(out).write_bytes(b"ELF_STUB .rattle.imports STUB")
-                    """
-                ),
-                encoding="utf-8",
-            )
-            fake_cc.chmod(0o755)
+            obj1 = rattle_root / "core lib.rto"
+            obj2 = out_dir / "gaudium rt.rto"
+            obj1.write_bytes(b"core-rto-bytes")
+            obj2.write_bytes(b"gaudium-rto-bytes")
+            manifest = out_dir / "objects.manifest"
+            manifest.write_text(f"{obj1}\n{obj2}\n", encoding="utf-8")
 
-            # Fake rattle compiler that records link args and writes joined binary (or fails).
-            fake_rattle = t / "fake_rattle.py"
+            link_args_log = out_dir / "link_argv.json"
+            fake_rattle = rattle_root / "fake rattle"
             fake_rattle.write_text(
-                textwrap.dedent(
-                    """\
-                    #!/usr/bin/env python3
-                    import os, sys
-                    from pathlib import Path
-                    if os.environ.get("FAIL_JOIN") == "1":
-                        sys.stderr.write("simulated join failure\\n")
-                        sys.exit(9)
-                    out = sys.argv[sys.argv.index("--output") + 1]
-                    Path(out).write_bytes(b"JOINED_BINARY:" + " ".join(sys.argv[1:]).encode())
-                    """
-                ),
+                "#!/usr/bin/env python3\n"
+                "import json, os, shutil, sys\n"
+                "from pathlib import Path\n"
+                f"Path({str(link_args_log)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+                'if os.environ.get("FAIL_JOIN") == "1":\n'
+                '    sys.stderr.write("simulated join error\\n")\n'
+                "    sys.exit(9)\n"
+                'img = sys.argv[sys.argv.index("--image") + 1]\n'
+                'dst = sys.argv[sys.argv.index("--output") + 1]\n'
+                "shutil.copyfile(img, dst)\n"
+                'with open(dst, "ab") as fh: fh.write(b"\\nJOINED_MARKER")\n',
                 encoding="utf-8",
             )
             fake_rattle.chmod(0o755)
 
-            resp = t / "linker.rsp"
-            resp.write_text(f'"-o" "{target_bin}" "foo.o"\n', encoding="utf-8")
-
-            # Use a PATH without readelf so join-cc falls back to grep on our tiny stub.
-            minimal_bin = t / "minbin"
-            minimal_bin.mkdir()
-            for tool in ("python3", "grep", "mv", "rm", "mkdir", "flock", "dirname", "readlink", "cat", "sh"):
-                found = subprocess.run(["which", tool], capture_output=True, text=True, check=False).stdout.strip()
-                if found:
-                    os.symlink(found, minimal_bin / tool)
+            # Real C sources: one defines a real `.rattle.imports` ELF section, one does not.
+            src_with_imports = t / "with_imports.c"
+            src_with_imports.write_text(
+                '__attribute__((section(".rattle.imports"), used)) static const char imp[8] = "rattle";\n'
+                "int main(void) { return imp[0] == 0; }\n",
+                encoding="utf-8",
+            )
+            src_plain = t / "plain.c"
+            src_plain.write_text("int main(void) { return 0; }\n", encoding="utf-8")
 
             env = {
-                "PATH": str(minimal_bin),
-                "RATTLE_CC": str(fake_cc),
+                **os.environ,
                 "RATTLE_COMPILER": str(fake_rattle),
-                "RATTLE_OBJECTS": "core.rto gaudium_rt.rto",
+                "RATTLE_OBJECTS_FILE": str(manifest),
                 "GAUDIUM_RATTLE_OUT": str(out_dir),
+                "RATTLE_TABLE_SPACE": "8388608",
+                "RATTLE_SOURCE_COMMIT": "3d22193931f0e99a0a9a245365735cbd0e3807e6",
+                "RATTLE_STDLIB_SHA256": "c" * 64,
             }
 
-            # Response file is the SECOND argument (after `-m64`).
-            ok = subprocess.run(
-                [str(RATTLE_TOOLS / "join-cc"), "-m64", f"@{resp}"],
+            # 1. Real ELF WITH `.rattle.imports`, linked via non-first @response_file and spaces in path!
+            prog_joined = bin_dir / "my joined app"
+            resp = t / "link args.rsp"
+            resp.write_text(f'"{src_with_imports}" "-o" "{prog_joined}"\n', encoding="utf-8")
+            res = subprocess.run(
+                [str(RATTLE_TOOLS / "join-cc"), "-O0", f"@{resp}"],
                 env=env,
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(ok.returncode, 0, ok.stderr)
-            self.assertTrue(target_bin.is_file())
-            self.assertTrue(Path(f"{target_bin}.unjoined").is_file())
-            content = target_bin.read_text(encoding="utf-8")
-            self.assertIn("link --unproved", content)
-            self.assertIn(str(target_bin), (out_dir / "programs").read_text(encoding="utf-8"))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(prog_joined.is_file())
+            self.assertTrue(Path(f"{prog_joined}.unjoined").is_file())
+            # Verify exact unsplit object arguments were passed to the compiler!
+            argv_seen = json.loads(link_args_log.read_text(encoding="utf-8"))
+            self.assertIn(str(obj1), argv_seen)
+            self.assertIn(str(obj2), argv_seen)
+            self.assertIn("8388608", argv_seen)
+            # Verify per-executable provenance JSON matches the exact joined binary digest!
+            prov_path = Path(f"{prog_joined}.rattle-link.json")
+            self.assertTrue(prov_path.is_file())
+            prov = json.loads(prov_path.read_text(encoding="utf-8"))
+            self.assertEqual(prov["output_sha256"], verify_mod.sha256_file(prog_joined))
+            self.assertEqual(prov["table_space_bytes"], 8388608)
+            self.assertEqual(prov["link_mode"], "rattle link --unproved --image")
 
-            # Now simulate join failure: must fail closed and NOT leave an unjoined target_bin.
-            target_bin2 = t / "demo_fail"
-            resp2 = t / "linker2.rsp"
-            resp2.write_text(f'"-o" "{target_bin2}"\n', encoding="utf-8")
-            fail = subprocess.run(
-                [str(RATTLE_TOOLS / "join-cc"), "-m64", f"@{resp2}"],
+            # 2. Real ELF WITHOUT `.rattle.imports` passes through untouched.
+            prog_plain = bin_dir / "plain app"
+            res_plain = subprocess.run(
+                [str(RATTLE_TOOLS / "join-cc"), str(src_plain), "-o", str(prog_plain)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_plain.returncode, 0, res_plain.stderr)
+            self.assertTrue(prog_plain.is_file())
+            self.assertFalse(Path(f"{prog_plain}.unjoined").exists())
+            self.assertFalse(Path(f"{prog_plain}.rattle-link.json").exists())
+
+            # 3. Corrupt ELF (`\x7fELF` + garbage) -> readelf fails -> join-cc MUST fail closed!
+            fake_corrupt_cc = t / "corrupt_cc.py"
+            fake_corrupt_cc.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                'out = sys.argv[sys.argv.index("-o") + 1]\n'
+                'Path(out).write_bytes(b"\\x7fELFnot-a-valid-elf")\n',
+                encoding="utf-8",
+            )
+            fake_corrupt_cc.chmod(0o755)
+            corrupt_out = bin_dir / "corrupt_elf"
+            res_corrupt = subprocess.run(
+                [str(RATTLE_TOOLS / "join-cc"), "-o", str(corrupt_out)],
+                env={**env, "RATTLE_CC": str(fake_corrupt_cc)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_corrupt.returncode, 0)
+            self.assertIn("readelf failed", res_corrupt.stderr)
+
+            # 4. Simulated link failure leaves NO unjoined executable at target path.
+            prog_fail = bin_dir / "fail app"
+            res_fail = subprocess.run(
+                [str(RATTLE_TOOLS / "join-cc"), str(src_with_imports), "-o", str(prog_fail)],
                 env={**env, "FAIL_JOIN": "1"},
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertNotEqual(fail.returncode, 0)
-            self.assertIn("link --unproved --image", fail.stderr)
-            self.assertFalse(target_bin2.exists())
+            self.assertNotEqual(res_fail.returncode, 0)
+            self.assertFalse(prog_fail.exists())
 
-
-class DisassemblyAndTheoremTests(unittest.TestCase):
-    def test_distinguishes_verified_avx2_asm_from_scalar_reference(self) -> None:
-        proved_disasm = textwrap.dedent(
-            """\
-            0000000000401200 <asm_probe_lib::add_delta_u32>:
-              401200: c5 f9 6e ca          vmovd  %edx,%xmm1
-              401204: c4 e2 7d 58 c9       vpbroadcastd %xmm1,%ymm1
-              401209: c5 f5 fe 04 87       vpaddd (%rdi,%rax,4),%ymm1,%ymm0
-              40120e: c5 f8 77             vzeroupper
-              401211: c3                   ret
-            """
-        )
-        unproved_disasm = textwrap.dedent(
-            """\
-            0000000000401200 <asm_probe_lib::add_delta_u32>:
-              401200: 01 14 87             add    %edx,(%rdi,%rax,4)
-              401203: 48 ff c0             inc    %rax
-              401206: c3                   ret
-            """
-        )
-        proved = verify_mod.classify_disassembly(
-            verify_mod.parse_objdump_functions(proved_disasm), ("add_delta_u32",)
-        )
-        unproved = verify_mod.classify_disassembly(
-            verify_mod.parse_objdump_functions(unproved_disasm), ("add_delta_u32",)
-        )
-        self.assertTrue(proved["asm_selected"])
-        self.assertEqual(proved["executed_body"], "verified_x86_64_v3_asm")
-        self.assertGreater(proved["inspected_instruction_count"], 0)
-        self.assertFalse(unproved["asm_selected"])
-        self.assertEqual(unproved["executed_body"], "reference")
-        self.assertGreater(unproved["inspected_instruction_count"], 0)
-
-        # Missing symbols must never masquerade as a verified reference check.
-        empty = verify_mod.classify_disassembly(
-            verify_mod.parse_objdump_functions(unproved_disasm), ("nonexistent_symbol",)
-        )
-        self.assertEqual(empty["inspected_instruction_count"], 0)
-        self.assertEqual(empty["executed_body"], "uninspected_no_matching_symbols")
-
-    def test_elf_link_mode_classification_keeps_modes_distinct(self) -> None:
-        self.assertEqual(
-            verify_mod.classify_elf_link_mode([".text", ".rattle.imports", ".rattle.text"]),
-            ("rattle link --unproved --image", "unproved_mixed_host_link"),
-        )
-        self.assertEqual(
-            verify_mod.classify_elf_link_mode([".text", ".rattle.imports"]),
-            ("unjoined_rattle_imports_only", "unjoined_invalid"),
-        )
-        self.assertEqual(
-            verify_mod.classify_elf_link_mode([".text", ".rattle.text"]),
-            ("rattle_standalone_binary", "requires_external_verdict_provenance"),
-        )
-        self.assertEqual(
-            verify_mod.classify_elf_link_mode([".text", ".rodata"]),
-            ("plain_host_no_rattle", "not_rattle"),
-        )
-
-    def test_theorem_parser_counts_claims_and_flags_axioms(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            thm = Path(tmp) / "sample.theorem"
-            thm.write_bytes(
-                b'{"axiom":false,"determined":true,"kernel":{"mod":"Rattle.demo.crate-link-claims.foo"},"kind":"def","name":"add_delta_u32"}\n'
-                b'{"axiom":true,"determined":false,"kernel":{"mod":"Rattle.demo.crate-link-claims.bar"},"kind":"axiom","name":"sneaky_axiom"}\n'
-                b"--@ axioms [Prim.Axiom.lem]\n"
+    def test_cargo_wrapper_cache_digest_table_space_and_missing_unjoined_relink(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rattle cargo test ") as tmp:
+            t = Path(tmp)
+            compile_log = t / "compile_calls.log"
+            compiler_body = textwrap.dedent(
+                f"""\
+                step="$1"; shift
+                out=""
+                while [ $# -gt 0 ]; do
+                  if [ "$1" = "--output" ]; then out="$2"; shift 2; continue; fi
+                  shift
+                done
+                if [ "$step" = "bodies" ] || [ "$step" = "object" ] || [ "$step" = "imports" ]; then
+                  echo "$step:$out" >> "{compile_log}"
+                  printf '%s:%s\\n' "$step" "stable-content" > "$out"
+                elif [ "$step" = "link" ]; then
+                  echo "link:$out" >> "{compile_log}"
+                  printf 'rejoined:%s\\n' "${{RATTLE_TABLE_SPACE:-default}}" > "$out"
+                fi
+                """
             )
-            parsed = verify_mod.parse_theorem(thm)
-            self.assertEqual(parsed["proved_claims"], 2)
-            self.assertEqual(len(parsed["item_axioms"]), 1)
-            self.assertEqual(parsed["listed_axioms"], ["Prim.Axiom.lem"])
+            info = make_fake_checkout(
+                t, dir_name="open rattle repo", extra_compiler_script=compiler_body
+            )
+            fake_cargo = t / "fake_cargo.sh"
+            fake_cargo.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_cargo.chmod(0o755)
+
+            target_dir = t / "target with spaces"
+            base_env = {
+                **os.environ,
+                "RATTLE_HOME": str(info["rattle_home"]),
+                "GAUDIUM_OPENRATTLE_COMMIT": str(info["commit"]),
+                "GAUDIUM_OPENRATTLE_COMPILER_SHA256": str(info["compiler_sha"]),
+                "GAUDIUM_OPENRATTLE_STDLIB_SHA256": str(info["stdlib_sha"]),
+                "CARGO_TARGET_DIR": str(target_dir),
+                "RATTLE_CARGO": str(fake_cargo),
+            }
+
+            # Run 1: cold build compiles gaudium_rt.
+            r1 = subprocess.run(
+                [str(RATTLE_TOOLS / "cargo"), "check"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            out_rattle = target_dir / "rattle"
+            self.assertTrue((out_rattle / "state.json").is_file())
+            self.assertEqual(compile_log.read_text().count("object:"), 1)
+
+            # Run 2: warm cache hit does NOT recompile.
+            r2 = subprocess.run(
+                [str(RATTLE_TOOLS / "cargo"), "check"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(compile_log.read_text().count("object:"), 1)
+
+            # Run 3: corrupt cached gaudium_rt.rto -> digest check MUST trigger rebuild!
+            (out_rattle / "gaudium_rt.rto").write_bytes(b"corrupted-object-bytes")
+            r3 = subprocess.run(
+                [str(RATTLE_TOOLS / "cargo"), "check"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertEqual(compile_log.read_text().count("object:"), 2)
+
+            # Run 4: seed two recorded binaries — one WITH `.unjoined`, one MISSING `.unjoined` —
+            # then change RATTLE_TABLE_SPACE -> must invalidate cache, rejoin the first with the
+            # new table space, and REMOVE the stale second binary (never silently skipping it!).
+            bin_ok = t / "bin ok"
+            bin_stale = t / "bin missing unjoined"
+            bin_ok.write_bytes(b"old-joined-ok")
+            Path(f"{bin_ok}.unjoined").write_bytes(b"unjoined-ok")
+            bin_stale.write_bytes(b"stale-joined")
+            (out_rattle / "programs").write_text(f"{bin_ok}\n{bin_stale}\n", encoding="utf-8")
+
+            r4 = subprocess.run(
+                [str(RATTLE_TOOLS / "cargo"), "check"],
+                env={**base_env, "RATTLE_TABLE_SPACE": "16777216"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r4.returncode, 0, r4.stderr)
+            self.assertEqual(compile_log.read_text().count("object:"), 3)
+            self.assertTrue(bin_ok.is_file())
+            self.assertFalse(bin_stale.exists())
+            self.assertIn("removing stale binary missing .unjoined sibling", r4.stderr)
+
+            ident = json.loads((out_rattle / "build-identity.json").read_text(encoding="utf-8"))
+            self.assertEqual(ident["library_build"]["table_space_bytes"], 16777216)
+            ok_prov = json.loads(Path(f"{bin_ok}.rattle-link.json").read_text(encoding="utf-8"))
+            self.assertEqual(ok_prov["table_space_bytes"], 16777216)
+            self.assertEqual(ok_prov["output_sha256"], verify_mod.sha256_file(bin_ok))
 
 
 class ProveWrapperTests(unittest.TestCase):
-    def _run_prove(self, base: Path, bazel_script: str) -> tuple[subprocess.CompletedProcess[str], Path]:
+    def _run_prove_with_bep(
+        self,
+        base: Path,
+        bep_events: list[dict],
+        *,
+        stdout_lines: list[str] | None = None,
+        bazel_rc: int = 0,
+    ) -> tuple[subprocess.CompletedProcess[str], Path]:
         info = make_fake_checkout(base / "tc", with_stdlib=False)
-        fake_bazel = base / "fake_bazel.sh"
-        fake_bazel.write_text(bazel_script, encoding="utf-8")
+        bep_src = base / "bep_template.json"
+        write_bep(bep_src, bep_events)
+
+        fake_bazel = base / "fake_bazel.py"
+        out_text = "\n".join(stdout_lines or [])
+        fake_bazel.write_text(
+            "#!/usr/bin/env python3\n"
+            "import shutil, sys\n"
+            "from pathlib import Path\n"
+            "for a in sys.argv[1:]:\n"
+            '    if a.startswith("--build_event_json_file="):\n'
+            f'        shutil.copyfile({str(bep_src)!r}, a.split("=", 1)[1])\n'
+            f"print({out_text!r})\n"
+            f"sys.exit({bazel_rc})\n",
+            encoding="utf-8",
+        )
         fake_bazel.chmod(0o755)
 
         proofs_dir = base / "proofs"
@@ -543,51 +682,407 @@ class ProveWrapperTests(unittest.TestCase):
         )
         return proc, report_file
 
-    def test_prove_rejects_skipped_build_without_theorem_artifact(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            proc, report_file = self._run_prove(
-                Path(tmp),
-                "#!/bin/sh\necho 'INFO: Build completed successfully, 1 total action'\nexit 0\n",
+    def _make_claim_bytes(self, crate: str, count: int, axiom: bool = False) -> bytes:
+        lines = []
+        for i in range(count):
+            lines.append(
+                f'{{"axiom":{"true" if axiom else "false"},"determined":true,'
+                f'"kernel":{{"mod":"Rattle.{crate}.crate-link-claims.m{i}"}},'
+                f'"kind":"def","name":"fn_{i}"}}\n'.encode("utf-8")
             )
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("no non-empty .theorem artifact", proc.stderr)
-            report = json.loads(report_file.read_text(encoding="utf-8"))
-            self.assertEqual(report["status"], "failed")
-            self.assertEqual(report["proof_kind"], "library_theorem_only")
-            self.assertFalse(report["produces_executable"])
+        return b"".join(lines)
 
-    def test_prove_rejects_theorem_with_axioms_and_accepts_clean_library_theorem(self) -> None:
+    def test_dependency_first_bep_validates_exact_target_not_core(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
-            out_dir = t / "out"
-            out_dir.mkdir()
-            typing_f = out_dir / "gaudium_rt.typing"
-            theorem_f = out_dir / "gaudium_rt.theorem"
-            typing_f.write_text("checked\n", encoding="utf-8")
-            theorem_f.write_bytes(
-                b'{"axiom":false,"determined":true,"kernel":{"mod":"Rattle.gaudium_rt.crate-link-claims.a"},"kind":"def","name":"ok"}\n'
-                b"--@ axioms [Prim.Axiom.lem]\n"
-            )
-            script = f"#!/bin/sh\necho '  {typing_f}'\nexit 0\n"
-            bad_proc, bad_report_path = self._run_prove(t / "bad", script)
-            self.assertNotEqual(bad_proc.returncode, 0)
-            self.assertIn("unexpected axioms", bad_proc.stderr)
-            bad_report = json.loads(bad_report_path.read_text(encoding="utf-8"))
-            self.assertEqual(bad_report["status"], "failed")
+            core_dir = t / "bazel-out" / "k8-fastbuild" / "bin" / "external" / "rattle+" / "library" / "core"
+            bin_dir = t / "bazel-out" / "k8-fastbuild" / "bin"
+            core_dir.mkdir(parents=True)
+            bin_dir.mkdir(parents=True, exist_ok=True)
 
-            theorem_f.write_bytes(
-                b'{"axiom":false,"determined":true,"kernel":{"mod":"Rattle.gaudium_rt.crate-link-claims.a"},"kind":"def","name":"ok"}\n'
+            core_typing = core_dir / "core.typing"
+            core_theorem = core_dir / "core.theorem"
+            gaudium_typing = bin_dir / "gaudium_rt.typing"
+            gaudium_theorem = bin_dir / "gaudium_rt.theorem"
+            core_typing.write_text("checked\n", encoding="utf-8")
+            core_theorem.write_bytes(self._make_claim_bytes("core", 575))
+            gaudium_typing.write_text("checked\n", encoding="utf-8")
+            gaudium_theorem.write_bytes(self._make_claim_bytes("gaudium_rt", 740))
+
+            events = [
+                {
+                    "id": {"optionsParsed": {}},
+                    "optionsParsed": {"cmdLine": ["--@rattle//bazel:rattle=@rattle//:bootstrapped"]},
+                },
+                {
+                    "id": {"namedSet": {"id": "0"}},
+                    "namedSetOfFiles": {
+                        "files": [
+                            {"uri": core_typing.as_uri()},
+                            {"uri": gaudium_typing.as_uri()},
+                        ]
+                    },
+                },
+                {
+                    "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
+                    "completed": {
+                        "success": True,
+                        "outputGroup": [{"name": "default", "fileSets": [{"id": "0"}]}],
+                    },
+                },
+            ]
+            proc, report_path = self._run_prove_with_bep(
+                t, events, stdout_lines=[f"  {core_typing}", f"  {gaudium_typing}"]
             )
-            good_proc, good_report_path = self._run_prove(t / "good", script)
-            self.assertEqual(good_proc.returncode, 0, good_proc.stderr)
-            self.assertIn("0 open goals", good_proc.stdout)
-            self.assertIn("proof_kind=library_theorem_only", good_proc.stdout)
-            good_report = json.loads(good_report_path.read_text(encoding="utf-8"))
-            self.assertEqual(good_report["status"], "passed")
-            self.assertEqual(good_report["proof_kind"], "library_theorem_only")
-            self.assertFalse(good_report["produces_executable"])
-            self.assertFalse(good_report["certifies_unproved_mixed_host_binary"])
-            self.assertEqual(good_report["theorem"]["proved_claims"], 1)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("0 open goals", proc.stdout)
+            self.assertIn("claims=740", proc.stdout)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "passed")
+            self.assertEqual(report["theorem"]["proved_claims"], 740)
+            self.assertTrue(report["is_default_gaudium_rt_target"])
+            self.assertEqual(report["typing_sha256"], verify_mod.sha256_file(gaudium_typing))
+            self.assertEqual(report["theorem_sha256"], verify_mod.sha256_file(gaudium_theorem))
+            self.assertIsNotNone(report["workspace_sources_sha256"])
+
+    def test_rejects_missing_target_typing_when_only_dependency_typing_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            core_dir = t / "bazel-out" / "k8-fastbuild" / "bin" / "external" / "rattle+" / "library" / "core"
+            bin_dir = t / "bazel-out" / "k8-fastbuild" / "bin"
+            core_dir.mkdir(parents=True)
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            core_typing = core_dir / "core.typing"
+            core_typing.write_text("checked\n", encoding="utf-8")
+            (core_dir / "core.theorem").write_bytes(self._make_claim_bytes("core", 10))
+            # Even if gaudium_rt.theorem exists, missing gaudium_rt.typing MUST fail!
+            (bin_dir / "gaudium_rt.theorem").write_bytes(self._make_claim_bytes("gaudium_rt", 10))
+
+            events = [
+                {
+                    "id": {"namedSet": {"id": "0"}},
+                    "namedSetOfFiles": {"files": [{"uri": core_typing.as_uri()}]},
+                },
+                {
+                    "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
+                    "completed": {
+                        "success": True,
+                        "outputGroup": [{"name": "default", "fileSets": [{"id": "0"}]}],
+                    },
+                },
+            ]
+            proc, report_path = self._run_prove_with_bep(t, events)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("no non-external gaudium_rt.typing", proc.stderr)
+            self.assertEqual(json.loads(report_path.read_text())["status"], "failed")
+
+    def test_rejects_wrong_crate_theorem_and_compiler_substitution_and_axioms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            bin_dir = t / "bazel-out" / "k8-fastbuild" / "bin"
+            bin_dir.mkdir(parents=True)
+            typing_f = bin_dir / "gaudium_rt.typing"
+            theorem_f = bin_dir / "gaudium_rt.theorem"
+            typing_f.write_text("checked\n", encoding="utf-8")
+
+            # 1. Wrong crate claims inside gaudium_rt.theorem -> must fail closed!
+            theorem_f.write_bytes(self._make_claim_bytes("core", 50))
+            events = [
+                {
+                    "id": {"optionsParsed": {}},
+                    "optionsParsed": {"cmdLine": ["--@rattle//bazel:rattle=@rattle//:bootstrapped"]},
+                },
+                {
+                    "id": {"targetCompleted": {"label": "//:gaudium_rt"}},
+                    "completed": {
+                        "success": True,
+                        "importantOutput": [{"uri": typing_f.as_uri()}],
+                    },
+                },
+            ]
+            p_wrong_crate, _ = self._run_prove_with_bep(t / "wc", events)
+            self.assertNotEqual(p_wrong_crate.returncode, 0)
+            self.assertIn("0 proved Rattle.gaudium_rt.crate-link-claims", p_wrong_crate.stderr)
+
+            # 2. Compiler substitution in BEP -> must fail closed!
+            theorem_f.write_bytes(self._make_claim_bytes("gaudium_rt", 5))
+            events_sub = [
+                {
+                    "id": {"optionsParsed": {}},
+                    "optionsParsed": {"cmdLine": ["--@rattle//bazel:rattle=//evil:fake"]},
+                },
+                events[1],
+            ]
+            p_sub, _ = self._run_prove_with_bep(t / "sub", events_sub)
+            self.assertNotEqual(p_sub.returncode, 0)
+            self.assertIn("compiler label substituted", p_sub.stderr)
+
+            # 3. Axioms present -> must fail closed!
+            theorem_f.write_bytes(
+                self._make_claim_bytes("gaudium_rt", 3) + b"--@ axioms [Prim.Axiom.lem]\n"
+            )
+            p_ax, _ = self._run_prove_with_bep(t / "ax", events)
+            self.assertNotEqual(p_ax.returncode, 0)
+            self.assertIn("unexpected axioms", p_ax.stderr)
+
+
+class DisassemblyNegativeAndElfTests(unittest.TestCase):
+    def test_reachable_ordered_disassembly_rejects_wrappers_split_and_dead_code(self) -> None:
+        good_avx2 = textwrap.dedent(
+            """\
+            0000000000401000 <asm_probe_proved::main>:
+              401000: e8 fb 00 00 00       call   401100 <asm_probe_lib::sum_bias_u32>
+              401005: c3                   ret
+            0000000000401100 <asm_probe_lib::sum_bias_u32>:
+              401100: b9 68 24 57 13       mov    $0x13572468,%ecx
+              401105: c5 f9 6e c7          vmovd  %edi,%xmm0
+              401109: c5 f9 6e ce          vmovd  %esi,%xmm1
+              40110d: c5 f9 6e d1          vmovd  %ecx,%xmm2
+              401111: c5 fd fe c1          vpaddd %ymm1,%ymm0,%ymm0
+              401115: c5 fd fe c2          vpaddd %ymm2,%ymm0,%ymm0
+              401119: c5 f9 7e c0          vmovd  %xmm0,%eax
+              40111d: c5 f8 77             vzeroupper
+              401120: c3                   ret
+            """
+        )
+        res_asm = verify_mod.classify_reachable_implementation(
+            verify_mod.parse_objdump_functions(good_avx2),
+            entry_substrings=("asm_probe_proved::main",),
+            impl_substrings=("sum_bias_u32",),
+        )
+        self.assertEqual(res_asm["status"], "verified_x86_64_v3_asm")
+        self.assertTrue(res_asm["asm_selected"])
+
+        good_ref = textwrap.dedent(
+            """\
+            0000000000401000 <gaudium_asm_probe_sum_bias>:
+              401000: e9 fb 00 00 00       jmp    401100 <asm_probe_lib::sum_bias_u32>
+            0000000000401100 <asm_probe_lib::sum_bias_u32>:
+              401100: 8d 04 37             lea    (%rdi,%rsi,1),%eax
+              401103: 05 68 24 57 13       add    $0x13572468,%eax
+              401108: c3                   ret
+            """
+        )
+        res_ref = verify_mod.classify_reachable_implementation(
+            verify_mod.parse_objdump_functions(good_ref),
+            entry_substrings=("gaudium_asm_probe_sum_bias",),
+            impl_substrings=("sum_bias_u32", "gaudium_asm_probe_sum_bias"),
+        )
+        self.assertEqual(res_ref["status"], "reference")
+        self.assertFalse(res_ref["asm_selected"])
+
+        # Wrapper-only jump to unresolved target MUST be unknown (not reference!).
+        wrapper_only = textwrap.dedent(
+            """\
+            0000000000401000 <gaudium_asm_probe_sum_bias>:
+              401000: ff e0                jmp    *%rax
+            """
+        )
+        res_wrap = verify_mod.classify_reachable_implementation(
+            verify_mod.parse_objdump_functions(wrapper_only),
+            entry_substrings=("gaudium_asm_probe_sum_bias",),
+            impl_substrings=("sum_bias_u32", "gaudium_asm_probe_sum_bias"),
+        )
+        self.assertEqual(res_wrap["status"], "unknown_unresolved_wrapper")
+
+        # Split signature spread across two functions MUST fail closed!
+        split_sig = textwrap.dedent(
+            """\
+            0000000000401000 <asm_probe_proved::main>:
+              401000: e8 fb 00 00 00       call   401100 <asm_probe_lib::sum_bias_u32_a>
+              401005: e8 06 01 00 00       call   401110 <asm_probe_lib::sum_bias_u32_b>
+              40100a: c3                   ret
+            0000000000401100 <asm_probe_lib::sum_bias_u32_a>:
+              401100: c5 f9 6e c7          vmovd  %edi,%xmm0
+              401104: c5 fd fe c1          vpaddd %ymm1,%ymm0,%ymm0
+              401108: c3                   ret
+            0000000000401110 <asm_probe_lib::sum_bias_u32_b>:
+              401110: c5 f8 77             vzeroupper
+              401113: c3                   ret
+            """
+        )
+        res_split = verify_mod.classify_reachable_implementation(
+            verify_mod.parse_objdump_functions(split_sig),
+            entry_substrings=("asm_probe_proved::main",),
+            impl_substrings=("sum_bias_u32",),
+        )
+        self.assertEqual(res_split["status"], "unknown_partial_asm_signature")
+        self.assertFalse(res_split["asm_selected"])
+
+        # Dead/unreachable AVX2 function not called from main MUST NOT certify asm!
+        dead_code = textwrap.dedent(
+            """\
+            0000000000401000 <asm_probe_proved::main>:
+              401000: 31 c0                xor    %eax,%eax
+              401002: c3                   ret
+            0000000000401100 <asm_probe_lib::sum_bias_u32>:
+              401100: b9 68 24 57 13       mov    $0x13572468,%ecx
+              401105: c5 f9 6e c7          vmovd  %edi,%xmm0
+              401109: c5 f9 6e ce          vmovd  %esi,%xmm1
+              40110d: c5 f9 6e d1          vmovd  %ecx,%xmm2
+              401111: c5 fd fe c1          vpaddd %ymm1,%ymm0,%ymm0
+              401115: c5 fd fe c2          vpaddd %ymm2,%ymm0,%ymm0
+              401119: c5 f9 7e c0          vmovd  %xmm0,%eax
+              40111d: c5 f8 77             vzeroupper
+              401120: c3                   ret
+            """
+        )
+        res_dead = verify_mod.classify_reachable_implementation(
+            verify_mod.parse_objdump_functions(dead_code),
+            entry_substrings=("asm_probe_proved::main",),
+            impl_substrings=("sum_bias_u32",),
+        )
+        self.assertEqual(res_dead["status"], "unknown_unreachable_only")
+        self.assertFalse(res_dead["asm_selected"])
+
+    def test_elf_observation_and_strict_provenance_binding(self) -> None:
+        self.assertEqual(
+            verify_mod.observe_elf_layout([".text", ".rattle.imports", ".rattle.text"]),
+            "joined_rattle_image",
+        )
+        self.assertEqual(
+            verify_mod.observe_elf_layout([".text", ".rattle.imports"]),
+            "unjoined_rattle_imports_only",
+        )
+        self.assertEqual(
+            verify_mod.observe_elf_layout([".text", ".rodata"]),
+            "no_rattle_sections",
+        )
+
+        if not shutil.which("cc") or not shutil.which("readelf"):
+            self.skipTest("requires cc and readelf")
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            src = t / "p.c"
+            src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+            prog = t / "prog"
+            subprocess.run(["cc", str(src), "-o", str(prog)], check=True)
+
+            # Without provenance: reports observed layout without claiming link mode.
+            unverified = verify_mod.inspect_linked_binary(prog)
+            self.assertEqual(unverified["observed_elf"]["observed_layout"], "no_rattle_sections")
+            self.assertEqual(unverified["provenance"]["status"], "unverified_no_provenance_supplied")
+            self.assertIsNone(unverified["provenance"]["verified_link_mode"])
+
+            # Requested missing provenance file MUST fail closed!
+            with self.assertRaises(FileNotFoundError):
+                verify_mod.inspect_linked_binary(prog, provenance_path=t / "does_not_exist.json")
+
+            # Unrelated metadata JSON (lacking output_sha256) MUST fail closed!
+            unrelated = t / "build-identity.json"
+            unrelated.write_text(json.dumps({"schema_version": 2}), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                verify_mod.inspect_linked_binary(prog, provenance_path=unrelated)
+
+            # Mismatched output_sha256 MUST fail closed!
+            wrong_sha = t / "wrong.json"
+            wrong_sha.write_text(
+                json.dumps(
+                    {
+                        "output_sha256": "0" * 64,
+                        "link_mode": "rattle link --unproved --image",
+                        "proof_status": "unproved_mixed_host_link",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError):
+                verify_mod.inspect_linked_binary(prog, provenance_path=wrong_sha)
+
+            # Exact matching provenance succeeds cleanly.
+            good_prov = t / "good.json"
+            good_prov.write_text(
+                json.dumps(
+                    {
+                        "output_sha256": verify_mod.sha256_file(prog),
+                        "link_mode": "rattle link --unproved --image",
+                        "proof_status": "unproved_mixed_host_link",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            verified = verify_mod.inspect_linked_binary(prog, provenance_path=good_prov)
+            self.assertEqual(verified["provenance"]["status"], "verified_matching_provenance")
+            self.assertEqual(
+                verified["provenance"]["verified_link_mode"], "rattle link --unproved --image"
+            )
+
+    def test_negative_failure_diagnosis_rejects_infra_syntax_and_missing_control(self) -> None:
+        target = "//negative/mismatch:neg_mismatch"
+        theorem_bep = {
+            "failed_actions": [
+                {"type": "RattleTheorem", "label": target, "success": False, "exit_code": 1}
+            ]
+        }
+
+        # Valid theorem obligation failure with passing control -> accepted!
+        good = verify_mod.diagnose_negative_failure(
+            bazel_rc=1,
+            bep_info=theorem_bep,
+            log_text="error: const_tag_u32-asm-by_hand\n  goal 0x13572469 == 0x13572468\n",
+            expected_target=target,
+            control_passed=True,
+        )
+        self.assertTrue(good["rejected_as_expected"])
+
+        # Missing import / syntax error MUST NOT qualify as expected proof rejection!
+        bad_import = verify_mod.diagnose_negative_failure(
+            bazel_rc=1,
+            bep_info=theorem_bep,
+            log_text="error: `foo` is not in scope\n",
+            expected_target=target,
+            control_passed=True,
+        )
+        self.assertFalse(bad_import["rejected_as_expected"])
+
+        # RattleContracts failure (wrong stage) MUST NOT qualify!
+        wrong_stage = verify_mod.diagnose_negative_failure(
+            bazel_rc=1,
+            bep_info={
+                "failed_actions": [
+                    {"type": "RattleContracts", "label": target, "success": False, "exit_code": 1}
+                ]
+            },
+            log_text="error: const_tag_u32\n  goal foo\n",
+            expected_target=target,
+            control_passed=True,
+        )
+        self.assertFalse(wrong_stage["rejected_as_expected"])
+
+        # OOM / signal exit 137 MUST NOT qualify!
+        oom = verify_mod.diagnose_negative_failure(
+            bazel_rc=137,
+            bep_info={"failed_actions": []},
+            log_text="Killed\n",
+            expected_target=target,
+            control_passed=True,
+        )
+        self.assertFalse(oom["rejected_as_expected"])
+
+        # Empty diagnostic MUST NOT qualify!
+        empty = verify_mod.diagnose_negative_failure(
+            bazel_rc=1,
+            bep_info=theorem_bep,
+            log_text="",
+            expected_target=target,
+            control_passed=True,
+        )
+        self.assertFalse(empty["rejected_as_expected"])
+
+        # Failed positive control MUST NOT qualify!
+        no_control = verify_mod.diagnose_negative_failure(
+            bazel_rc=1,
+            bep_info=theorem_bep,
+            log_text="  goal const_tag_u32\n",
+            expected_target=target,
+            control_passed=False,
+        )
+        self.assertFalse(no_control["rejected_as_expected"])
+
+    def test_verify_never_deletes_caller_owned_work_dir_contents(self) -> None:
+        source = (RATTLE_TOOLS / "verify").read_text(encoding="utf-8")
+        self.assertNotIn("rmtree", source)
+        self.assertIn("mkdtemp", source)
 
 
 if __name__ == "__main__":

@@ -3,38 +3,22 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
-use asm_probe_lib::add_delta_u32;
-
-#[unconfined]
-fn print_case(label: &str, data: &[u32]) {
-    print!("{label}:");
-    let mut i = 0;
-    while i < data.len() {
-        print!(" {}", data[i]);
-        i += 1;
-    }
-    println!("");
-}
+use asm_probe_lib::sum_bias_u32;
 
 #[unconfined]
 fn main() {
-    let mut empty: [u32; 0] = [];
-    add_delta_u32(&mut empty, 99);
-    print_case("empty", &empty);
+    // Derive a runtime zero from argv count so -O3 cannot constant-fold away `sum_bias_u32`.
+    let argc = std::env::args().count() as u32;
+    let z = argc.wrapping_sub(1);
 
-    let mut tail: [u32; 3] = [10, 20, 4_294_967_290];
-    add_delta_u32(&mut tail, 15);
-    print_case("tail3", &tail);
-
-    let mut exact: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
-    add_delta_u32(&mut exact, 100);
-    print_case("exact8", &exact);
-
-    let mut mixed: [u32; 19] = [
-        0, 1, 2, 3, 4, 5, 6, 7,
-        8, 9, 10, 11, 12, 13, 14, 15,
-        4_294_967_295, 4_294_967_280, 42,
-    ];
-    add_delta_u32(&mut mixed, 17);
-    print_case("mixed19", &mixed);
+    println!("zero: {}", sum_bias_u32(z, z));
+    println!("small: {}", sum_bias_u32(z.wrapping_add(1), z.wrapping_add(2)));
+    println!(
+        "wrap1: {}",
+        sum_bias_u32(z.wrapping_add(0xffff_fff0), z.wrapping_add(0x25))
+    );
+    println!(
+        "wrap2: {}",
+        sum_bias_u32(z.wrapping_add(0xffff_ffff), z.wrapping_add(0xffff_ffff))
+    );
 }

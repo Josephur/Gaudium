@@ -1,7 +1,7 @@
 load("@rattle//bazel:rules.bzl", "rattle_library")
 
 rattle_library(
-    name = "bad_asm_probe",
+    name = "neg_mismatch",
     processor = "x86-64-v3",
     root = "src/lib.rt",
     srcs = ["src/lib.rt"],
