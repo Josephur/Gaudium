@@ -3,26 +3,34 @@
 Both artifacts are files of the pinned compiler's kind `proof`:
 
     rattle <16-hex compiler stamp> proof\\n
-    <u64 length><link versions>
+    <u64 length><link versions><8-byte checksum of the link versions>
     <logic list: one line per library or accepted axiom>\\0
     <payload><8-byte checksum of the payload>
     <interface><u64 length of the interface>
 
-The payload ends with a length byte and the first 16 bytes of the interface,
-which tie the two halves together. The interface carries its own SHA-256 over
-its table and every block of its body. This module checks all three, so a
-truncated, damaged or spliced file fails closed, and then tells the two
-artifacts apart by the checks that their link records name:
+The stamp must be the one of the accepted compiler, which the caller names.
+The link versions end with their own checksum. The payload ends with a length
+byte and the first 16 bytes of the interface, which tie the two halves
+together. The interface carries its own SHA-256 over its table and every block
+of its body. This module checks all of these, so a truncated, damaged or
+spliced file fails closed, and then tells the two artifacts apart by the
+checks that their link records name:
 
   `.theorem`  the untyped link theorem: it records the checked modules
               `Rattle-<crate>-crate-link` and `-link-claims`, and no typing.
   `.typing`   the typing step's output: it repeats those records and adds one
               for `Rattle-<crate>-crate-typing`, which read the link interface.
 
+No checksum covers the logic list. Its lines are read (an `axiom: NAME` line
+counts as an axiom) and its SHA-256 is reported, so that a caller can require
+two artifacts to have been made in one logic.
+
 The formats follow `compiler/encoding/src/{file,checksum}.rt`,
-`compiler/cli/rattle/src/proofs.rt` and `compiler/antt-facade/src/interface.rs`
-of the pinned OpenRattle revision. The payload's encoded layers are not decoded:
-records and declarations are found by their JSON text inside the validated bytes.
+`compiler/cli/rattle/src/proofs.rt`, `compiler/backend/link/versions/src/lib.rt`,
+`compiler/proving/known-logic/src/lib.rt` and
+`compiler/antt-facade/src/interface.rs` of the pinned OpenRattle revision. The
+payload's encoded layers are not decoded: records and declarations are found by
+their JSON text inside the validated bytes.
 """
 
 from __future__ import annotations
@@ -52,6 +60,7 @@ _BLOCK_BYTES = 32
 _RECORD_RE = re.compile(rb'\{"checked":\[')
 _ITEM_RE = re.compile(rb'\{"axiom":')
 _ANY_TYPING_MODULE_RE = re.compile(r"Rattle-.+-crate-typing(?:-.+)?")
+_LOGIC_AXIOM = "axiom: "
 
 
 def _mix(state: int, word: int) -> int:
@@ -105,12 +114,29 @@ def _validate_interface(tail: bytes, label: str) -> str:
     return stored.hex()
 
 
-def validate_proof_envelope(data: bytes, path_label: str = "proof artifact") -> dict[str, Any]:
-    """Validate the header, footer, payload checksum, head-to-tail tie and interface hash."""
+def _logic_axioms(logic: bytes, label: str) -> list[str]:
+    """The axioms that a logic list accepts: its lines `axiom: NAME`."""
+    try:
+        lines = logic.decode("utf-8").split("\n")
+    except UnicodeDecodeError:
+        raise ValueError(f"{label}: logic list is not text (damaged or modified)") from None
+    return sorted({line[len(_LOGIC_AXIOM) :] for line in lines if line.startswith(_LOGIC_AXIOM)})
+
+
+def validate_proof_envelope(
+    data: bytes, path_label: str = "proof artifact", *, expected_stamp: str
+) -> dict[str, Any]:
+    """Validate the header and its stamp, the version checksum, the footer, the payload
+    checksum, the head-to-tail tie and the interface hash."""
     m = HEADER_RE.match(data)
     if not m:
         raise ValueError(f"{path_label}: missing or invalid OpenRattle proof header")
     stamp = m.group(1).decode("ascii")
+    if stamp != expected_stamp:
+        raise ValueError(
+            f"{path_label}: compiler stamp {stamp} is not the accepted compiler's "
+            f"{expected_stamp} (made by another compiler, or a modified header)"
+        )
     if len(data) < m.end() + TAIL_LENGTH_BYTES:
         raise ValueError(f"{path_label}: proof artifact is too short ({len(data)} bytes)")
 
@@ -125,11 +151,21 @@ def validate_proof_envelope(data: bytes, path_label: str = "proof artifact") -> 
     tail = data[head_len:-TAIL_LENGTH_BYTES]
 
     # After the header: the link versions with their length, the logic list, a zero byte, the contents.
-    versions_at = m.end()
-    if head_len < versions_at + 8:
+    versions_at = m.end() + 8
+    if head_len < versions_at:
         raise ValueError(f"{path_label}: head has no version list (truncated or corrupt)")
-    logic_at = versions_at + 8 + struct.unpack_from("<Q", head, versions_at)[0]
-    logic_end = head.find(b"\0", logic_at) if logic_at <= head_len else -1
+    logic_at = versions_at + struct.unpack_from("<Q", head, m.end())[0]
+    if logic_at > head_len or logic_at - versions_at < HEAD_CHECKSUM_BYTES:
+        raise ValueError(
+            f"{path_label}: link versions do not fit the head (truncated or corrupt)"
+        )
+    # The versions are an encoded payload of their own, which ends with its checksum.
+    versions = head[versions_at:logic_at]
+    if head_checksum(versions[:-HEAD_CHECKSUM_BYTES]) != versions[-HEAD_CHECKSUM_BYTES:]:
+        raise ValueError(
+            f"{path_label}: link version checksum mismatch (damaged or modified proof header)"
+        )
+    logic_end = head.find(b"\0", logic_at)
     if logic_end < 0:
         raise ValueError(f"{path_label}: head has no logic list (truncated or corrupt)")
     logic = head[logic_at:logic_end]
@@ -157,6 +193,7 @@ def validate_proof_envelope(data: bytes, path_label: str = "proof artifact") -> 
         "tail_sha256": hashlib.sha256(tail).hexdigest(),
         "interface_hash": _validate_interface(tail, path_label),
         "logic_sha256": hashlib.sha256(logic).hexdigest(),
+        "logic_axioms": _logic_axioms(logic, path_label),
     }
 
 
@@ -182,16 +219,19 @@ def _strings(value: Any) -> list[str]:
     return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
 
 
-def parse_theorem(path: Path, expected_crate: str, kind: str = "theorem") -> dict[str, Any]:
+def parse_theorem(
+    path: Path, expected_crate: str, kind: str = "theorem", *, expected_stamp: str
+) -> dict[str, Any]:
     """Validate one proof artifact of the given kind and report its claims, axioms and holes.
 
     `kind` is `theorem` for the untyped link theorem and `typing` for the typing step's output.
     A file of the other kind is refused, so neither can stand in for the other.
+    `expected_stamp` is the stamp of the accepted compiler; a file with another is refused.
     """
     if kind not in ("theorem", "typing"):
         raise ValueError(f"unknown proof artifact kind {kind!r}")
     data = path.read_bytes()
-    env = validate_proof_envelope(data, path.name)
+    env = validate_proof_envelope(data, path.name, expected_stamp=expected_stamp)
     payload, tail = env["payload"], env["tail"]
 
     prefix = f"Rattle-{expected_crate}-crate-link"
@@ -302,7 +342,8 @@ def parse_theorem(path: Path, expected_crate: str, kind: str = "theorem") -> dic
         "other_crate_claim_samples": sorted(others)[:5],
         "item_axioms": sorted(axioms),
         "listed_axioms": sorted(listed),
-        "axioms_count": len(axioms) + len(listed),
+        "logic_axioms": env["logic_axioms"],
+        "axioms_count": len(axioms) + len(listed) + len(env["logic_axioms"]),
         "hole_lists": holes["payload"] + holes["interface"],
         "payload_hole_lists": holes["payload"],
     }
@@ -312,16 +353,13 @@ def parse_checked_library_proof(
     theorem_path: Path,
     typing_path: Path,
     expected_crate: str,
+    *,
+    expected_stamp: str,
 ) -> dict[str, Any]:
     """Validate a library's `.theorem` and `.typing` as two distinct artifacts of one proof."""
-    thm = parse_theorem(theorem_path, expected_crate, kind="theorem")
-    typ = parse_theorem(typing_path, expected_crate, kind="typing")
+    thm = parse_theorem(theorem_path, expected_crate, kind="theorem", expected_stamp=expected_stamp)
+    typ = parse_theorem(typing_path, expected_crate, kind="typing", expected_stamp=expected_stamp)
 
-    if thm["header_stamp"] != typ["header_stamp"]:
-        raise ValueError(
-            f"compiler header stamp mismatch between {theorem_path.name} ({thm['header_stamp']}) "
-            f"and {typing_path.name} ({typ['header_stamp']})"
-        )
     if thm["logic_sha256"] != typ["logic_sha256"]:
         raise ValueError(
             f"logic list mismatch between {theorem_path.name} and {typing_path.name}; "
@@ -357,7 +395,7 @@ def parse_checked_library_proof(
         **summary,
         "item_axioms": axioms,
         "listed_axioms": listed,
-        "axioms_count": len(axioms) + len(listed),
+        "axioms_count": len(axioms) + len(listed) + len(thm["logic_axioms"]),
         "hole_lists": thm["hole_lists"] + typ["payload_hole_lists"],
         "typing_module_checked": True,
         "typing_bound_to_theorem": True,

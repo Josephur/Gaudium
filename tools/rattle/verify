@@ -1118,6 +1118,7 @@ def _verify_library_target(
     jobs: int,
     mem_mb: int,
     repo_cache: Path | None,
+    expected_stamp: str,
 ) -> dict[str, Any]:
     _, crate_name = target_pkg_and_name(target)
     rc, log, bep = run_bazel_build(
@@ -1141,7 +1142,9 @@ def _verify_library_target(
     if not theorem_file.is_file() or theorem_file.stat().st_size == 0:
         raise RuntimeError(f"{target} theorem file missing or empty")
 
-    thm = parse_checked_library_proof(theorem_file, typing_file, expected_crate=crate_name)
+    thm = parse_checked_library_proof(
+        theorem_file, typing_file, expected_crate=crate_name, expected_stamp=expected_stamp
+    )
     if not thm["sealed_link_theorem"] or thm["axioms_count"] or thm["hole_lists"]:
         raise RuntimeError(f"{target} theorem check failed: {thm}")
 
@@ -1154,6 +1157,7 @@ def _verify_library_target(
         "compiler_label": EXPECTED_COMPILER_LABEL,
         "processor": "x86-64-v3",
         "header_stamp": thm["header_stamp"],
+        "logic_sha256": thm["logic_sha256"],
         "interface_tail_sha256": thm["interface_tail_sha256"],
         "typing_bound_to_theorem": thm["typing_bound_to_theorem"],
         "typing_module_checked": thm["typing_module_checked"],
@@ -1200,29 +1204,73 @@ def check_fixture_binary(
     }
 
 
-def check_proved_verdict_binary(proved_bin: Path, target: str, scratch_dir: Path) -> dict[str, Any]:
+def check_proved_verdict_binary(
+    proved_bin: Path,
+    target: str,
+    scratch_dir: Path,
+    *,
+    expected_stamp: str,
+    checked_library: dict[str, Any],
+) -> dict[str, Any]:
     """A proved executable: its matching `.verdict`, an axiom-free theorem, and the x86-64-v3 body."""
     record = check_fixture_binary(
         proved_bin, target, "rattle verdict", "proved_verdict_binary", "verified_x86_64_v3_asm", scratch_dir
     )
     theorem_file = proved_bin.with_name(f"{proved_bin.name}.theorem")
+    theorem = check_standalone_theorem(
+        theorem_file,
+        proved_bin.name,
+        target,
+        expected_stamp=expected_stamp,
+        checked_library=checked_library,
+    )
+    return {
+        **record,
+        "processor": "x86-64-v3",
+        "axioms_count": 0,
+        "header_stamp": theorem["header_stamp"],
+        "logic_sha256": theorem["logic_sha256"],
+        "logic_bound_to_checked_library": checked_library["target"],
+        "verdict_sha256": record["binary_sha256"],
+        "theorem_sha256": sha256_file(theorem_file),
+    }
+
+
+def check_standalone_theorem(
+    theorem_file: Path,
+    crate_name: str,
+    target: str,
+    *,
+    expected_stamp: str,
+    checked_library: dict[str, Any],
+) -> dict[str, Any]:
+    """The theorem beside a proved executable: complete, axiom-free and in the checked logic.
+
+    It must carry the accepted compiler's stamp and the logic list of `checked_library`, the
+    record of a library whose theorem and typing were both checked: no checksum covers the
+    logic list of a file, so the standalone theorem alone does not say in which logic it holds.
+    """
     if not theorem_file.is_file() or theorem_file.stat().st_size == 0:
         raise RuntimeError(f"{target} missing non-empty .theorem artifact beside executable")
-    theorem = parse_theorem(theorem_file, proved_bin.name)
+    try:
+        theorem = parse_theorem(theorem_file, crate_name, expected_stamp=expected_stamp)
+    except ValueError as exc:
+        raise RuntimeError(f"{target}: {exc}") from None
     if not theorem["sealed_link_theorem"] or theorem["hole_lists"]:
         raise RuntimeError(f"{target} lacks a complete crate link theorem")
     if theorem["axioms_count"] > 0:
         raise RuntimeError(
             f"{target} unexpectedly contains axioms: "
-            f"{theorem['item_axioms'] + theorem['listed_axioms']}"
+            f"{theorem['item_axioms'] + theorem['listed_axioms'] + theorem['logic_axioms']}"
         )
-    return {
-        **record,
-        "processor": "x86-64-v3",
-        "axioms_count": 0,
-        "verdict_sha256": record["binary_sha256"],
-        "theorem_sha256": sha256_file(theorem_file),
-    }
+    if theorem["logic_sha256"] != checked_library["logic_sha256"]:
+        raise RuntimeError(
+            f"{target}: logic list of {theorem_file.name} (sha256 {theorem['logic_sha256']}) is not "
+            f"the one of the checked library {checked_library['target']} "
+            f"(sha256 {checked_library['logic_sha256']}); the theorem was made in another logic "
+            "or its header was modified"
+        )
+    return theorem
 
 
 def check_skipped_proof_binary(unproved_bin: Path, target: str, scratch_dir: Path) -> dict[str, Any]:
@@ -1252,6 +1300,7 @@ def run_fixture_suite(
 
     toolchain_report, local_paths = identity.inspect_toolchain(mode="build")
     rattle_home = Path(local_paths["RATTLE_HOME"])
+    expected_stamp = local_paths["RATTLE_COMPILER_STAMP"]
     bazel_bin = resolve_bazel(rattle_home)
     fixture_dir = TOOLS_DIR / "asm_fixture"
     fixture_sources_sha = sha256_workspace_inputs(fixture_dir)
@@ -1268,6 +1317,7 @@ def run_fixture_suite(
         jobs=jobs,
         mem_mb=mem_mb,
         repo_cache=repo_cache,
+        expected_stamp=expected_stamp,
     )
 
     # 2. Proved standalone verdict binary (`//:asm_probe_proved`)
@@ -1290,6 +1340,8 @@ def run_fixture_suite(
         select_exact_target_file(proved_bep["target_files"], proved_target, "asm_probe_proved"),
         proved_target,
         work_dir,
+        expected_stamp=expected_stamp,
+        checked_library=library_theorem_record,
     )
 
     # 3. Skipped-proof standalone binary (`//:asm_probe_unproved`)
@@ -1333,6 +1385,7 @@ def run_fixture_suite(
         jobs=jobs,
         mem_mb=mem_mb,
         repo_cache=repo_cache,
+        expected_stamp=expected_stamp,
     )
 
     # 6. Negative proof 1-bit mutation (`//negative/mismatch:neg_mismatch`) MUST fail specifically on RattleTheorem

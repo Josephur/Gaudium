@@ -78,7 +78,7 @@ echo "exit $r in ${elapsed_ms} ms, log $log"
 
 python3 - "$log" "$bep_file" "$r" "$prove_target" "$prove_dir_abs" "$repo_root" \
   "$RATTLE_SOURCE_COMMIT" "$RATTLE_COMPILER_SHA256" "$expected_compiler_label" \
-  "${RATTLE_PROVE_REPORT:-}" <<'PY'
+  "${RATTLE_PROVE_REPORT:-}" "$RATTLE_COMPILER_STAMP" <<'PY'
 import hashlib
 import json
 import re
@@ -97,7 +97,8 @@ from urllib.parse import unquote, urlparse
     compiler_sha,
     expected_compiler_label,
     report_path,
-) = sys.argv[1:11]
+    compiler_stamp,
+) = sys.argv[1:12]
 rc = int(rc_str)
 prove_dir = Path(prove_dir_str)
 repo_root = Path(repo_root_str)
@@ -312,7 +313,9 @@ if rc == 0 and bep_info is not None:
             typing_sha = sha256_file(typing_file)
             theorem_sha = sha256_file(theorem_file)
             try:
-                theorem_summary = parse_checked_library_proof(theorem_file, typing_file, crate_name)
+                theorem_summary = parse_checked_library_proof(
+                    theorem_file, typing_file, crate_name, expected_stamp=compiler_stamp
+                )
             except ValueError as exc:
                 failure_reasons.append(f"invalid or unbound proof artifacts for {crate_name}: {exc}")
             else:
@@ -326,7 +329,7 @@ if rc == 0 and bep_info is not None:
                 if theorem_summary["axioms_count"] > 0:
                     failure_reasons.append(
                         f"unexpected axioms in {crate_name} theorem: "
-                        f"{theorem_summary['item_axioms'] + theorem_summary['listed_axioms']}"
+                        f"{theorem_summary['item_axioms'] + theorem_summary['listed_axioms'] + theorem_summary['logic_axioms']}"
                     )
 
 status = "passed" if not failure_reasons else "failed"
@@ -368,6 +371,7 @@ if report_path:
         "failure_reasons": failure_reasons,
         "openrattle_commit": commit,
         "compiler_sha256": compiler_sha,
+        "compiler_stamp": compiler_stamp,
         "workspace_sources_sha256": sha256_workspace_inputs(prove_dir),
         "typing_sha256": typing_sha,
         "theorem_sha256": theorem_sha,
