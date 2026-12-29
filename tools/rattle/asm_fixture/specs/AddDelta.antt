@@ -1,0 +1,50 @@
+-- AVX2 (x86-64-v3) implementation of `add_delta_u32`:
+--   8 lanes per iteration via `vpbroadcastd` + `vpaddd` + `vmovdqu`,
+--   followed by a scalar tail loop and `vzeroupper`.
+
+from Prim.Native.Nat use ℕ
+from RattleAssembly.Body use Body
+from RattleAssembly.Notation use
+    Instruction, above, above_or_equal, add, at, cmp, imm, inc, indexed, jcc, jmp, label, lea,
+    mem, mov, narrow, rax, rcx, rdi, rdx, reg, ret, rsi, size32, store, vaddress, vmovd, vpadd,
+    vpbroadcast, vreg, vstore, vzeroupper
+from std.List use List, [], ◌∷◌
+
+abbrev pub vec_loop : ℕ
+vec_loop = 0
+
+abbrev pub tail_loop : ℕ
+tail_loop = 1
+
+abbrev pub done : ℕ
+done = 2
+
+-- ABI: `dst` pointer in rdi, `dst` length in rsi, `delta` in rdx. rax holds the element index.
+abbrev pub code : List Instruction
+code =
+    vmovd 1 rdx
+    ∷ vpbroadcast size32 1 (vreg 1)
+    ∷ mov rax (imm 0)
+    ∷ label vec_loop
+    ∷ lea rcx (at rax 8)
+    ∷ cmp rcx (reg rsi)
+    ∷ jcc above tail_loop
+    ∷ vpadd size32 0 1 (vaddress (indexed rdi rax size32 0))
+    ∷ vstore (indexed rdi rax size32 0) 0
+    ∷ mov rax (reg rcx)
+    ∷ jmp vec_loop
+    ∷ label tail_loop
+    ∷ cmp rax (reg rsi)
+    ∷ jcc above_or_equal done
+    ∷ narrow (mov rcx (reg rdx))
+    ∷ narrow (add rcx (mem (indexed rdi rax size32 0)))
+    ∷ store size32 (indexed rdi rax size32 0) rcx
+    ∷ inc rax
+    ∷ jmp tail_loop
+    ∷ label done
+    ∷ vzeroupper
+    ∷ ret
+    ∷ []
+
+abbrev pub body : Body
+body = record { code = code; Claims = Unit }

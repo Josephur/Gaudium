@@ -1,0 +1,118 @@
+-- Proves that `AddDelta.body` satisfies `add_delta_u32`'s contract for all `&mut [u32]` and `delta`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Body use Argument, Implements, by_value, passed, unique_slice, unsigned
+from RattleAssembly.Calls use Entry, Passed, registers_at, saved
+from RattleAssembly.Proofs.Filling use
+    IsFilled, fills, get_or-tabulated, is_tabulated, length-tabulated, tabulated, unfilled
+from RattleAssembly.Proofs.Lanes use lane-first, lane-joined
+from RattleAssembly.Proofs.Running use Contents, From, Job, begin, job, run, within
+from RattleAssembly.State use Registers, lane, rax, rdi, rdx, rsi, size32
+from Rattle.asm_probe_lib.specs.AddDelta use body, code, tail_loop, vec_loop
+from native.List use get_or, length
+from native.Nat use mod-mod
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (dst : List ℕ) (delta : ℕ) where
+  abbrev pub expected : ℕ → ℕ
+  expected i = (get_or dst i 0 + delta) % 2 ^ 32
+
+  abbrev pub arguments : List Argument
+  arguments = [ unique_slice (unsigned size32) dst, by_value (unsigned size32) delta ]
+
+  abbrev call : List Passed
+  call = passed arguments (tabulated (length dst) expected, tt)
+
+  record LoopState (entry : Entry) (i : ℕ) (s : Registers) (c : Contents) : Type 0 where
+    kept : saved s ≡ saved (registers_at entry)
+    registers :
+        (s.general rdi ≡ entry.general rdi)
+        × (s.general rsi ≡ length dst)
+        × (s.general rax ≡ i)
+        × i ≤ length dst
+    has_delta : s.general rdx % 2 ^ 32 ≡ delta
+    filled : IsFilled i (λ j. get_or dst j 0) expected (c 0)
+
+  mod _ (entry : Entry)
+      (bounds : entry.general rdi + 4 * length dst < 2 ^ 64) where
+    abbrev this : Job
+    this = job code call none entry
+
+    run_tail : (left i : ℕ) (s : Registers) (c : Contents)
+        → length dst < i + left
+        → LoopState entry i s c
+        → From this tail_loop s c
+    run_tail zero i s c is_enough now = absurd (omega now.registers)
+    run_tail (suc left) i s c is_enough now =
+        let registers = now.registers in
+        run
+          (λ is_done. run (now.kept, tt,
+              (λ j is_in. now.filled.below j grind_qf ∙ sym (get_or-tabulated _ expected j is_in),
+              tt)),
+            λ has_more.
+              let fits : i < length dst = grind_qf in
+              within 0 i omega (
+                within 0 i omega (
+                  run_tail left (i + 1) _ _ omega (record {
+                    kept = now.kept;
+                    registers = omega;
+                    has_delta = now.has_delta;
+                    filled = fills now.filled λ k is_in.
+                        let first : i + k ≡ i = omega in
+                        rw (lane-first size32 k _ is_in, first, mod-mod (s.general rdx) _,
+                            now.has_delta, now.filled.above i omega)
+                          omega;
+                  }))))
+
+    run_vec : (left i : ℕ) (s : Registers) (c : Contents)
+        → length dst < i + left
+        → ((k : ℕ) → k < 8 → lane size32 k (s.vector 1) ≡ delta)
+        → LoopState entry i s c
+        → From this vec_loop s c
+    run_vec zero i s c is_enough _ now = absurd (omega now.registers)
+    run_vec (suc left) i s c is_enough broadcast now =
+        let registers = now.registers in
+        run
+          (λ _. run_tail (suc left) i _ _ is_enough (record {
+            kept = now.kept;
+            registers = now.registers;
+            has_delta = now.has_delta;
+            filled = now.filled;
+          }),
+            λ has_more.
+              let fits : i + 8 ≤ length dst = grind_qf in
+              within 0 i omega (
+                within 0 i omega (
+                  run_vec left (i + 8) _ _ omega broadcast (record {
+                    kept = now.kept;
+                    registers = omega;
+                    has_delta = now.has_delta;
+                    filled = fills now.filled λ k is_in.
+                        simp (lane-joined, broadcast, now.filled.above (i + k) omega)
+                          omega;
+                  }))))
+
+  pub implements :
+      Implements body arguments none
+          λ _ left. (i : ℕ) → i < length dst → get_or left.0 i 0 ≡ expected i
+  implements = record {
+    result = tt;
+    left = (tabulated (length dst) expected, tt);
+    is_valid =
+        (tt, ((length-tabulated _ _, λ i is_in. omega (get_or-tabulated _ expected i is_in)), tt));
+    is_allowed = get_or-tabulated _ expected;
+    is_only = λ _ others valid each.
+        let same = is_tabulated _ expected others.0 valid.1.0.0 each in (refl, λ i. (same i, tt));
+    computes = begin omega λ entry known.
+        let passes = known.passes in
+        run_vec entry omega (suc (length dst)) 0 _ _ omega
+          (λ k is_in. simp (lane-joined, lane-first size32 0 _ omega) omega)
+          (record {
+            kept = refl;
+            registers = omega;
+            has_delta = omega;
+            filled = unfilled;
+          });
+  }

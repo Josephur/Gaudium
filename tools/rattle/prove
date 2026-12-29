@@ -1,20 +1,189 @@
 #!/bin/bash
-# Checks the proofs of gaudium/rattle/rt: that no function of it panics and that its unsafe code is sound.
-# usage: tools/rattle/prove [LOG]   RATTLE_HOME: a built Rattle checkout. RATTLE_PROOFS: a folder for Bazel's files
+# Checks the formal library proofs of gaudium/rattle/rt using OpenRattle:
+# that no function panics and that its unsafe code is sound.
+#
+# Usage:
+#   RATTLE_HOME=/path/to/openrattle/rattle RATTLE_PROOFS=/path/to/bazel-root tools/rattle/prove [LOG]
+#
+# Optional environment variables:
+#   BAZEL               Path to Bazelisk/Bazel binary
+#   RATTLE_REPO_CACHE   Shared Bazel repository cache directory
+#   JOBS                Max Bazel jobs (default: 3)
+#   BAZEL_MEMORY_MB     Bazel local memory resource limit in MB (default: 16000)
+#   RATTLE_PROVE_DIR    Bazel workspace directory (default: gaudium/rattle/rt)
+#   RATTLE_PROVE_TARGET Bazel target to build (default: //:gaudium_rt)
+#   RATTLE_PROVE_REPORT Optional path to write a JSON proof report
+#
+# Note: `gaudium_rt` is a `rattle_library` target. Passing here establishes a
+# library theorem (`proof_kind=library_theorem_only`), NOT an executable verdict
+# and NOT the unproved mixed-host binary linked by tools/rattle/cargo.
 set -uo pipefail
-cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../gaudium/rattle/rt" || exit 2
-: "${RATTLE_HOME:?a built Rattle checkout}" "${RATTLE_PROOFS:?a folder for the files of Bazel}"
-log=${1:-$RATTLE_PROOFS/last.log}; mkdir -p "$RATTLE_PROOFS/tmp"; export TMPDIR=$RATTLE_PROOFS/tmp; s=$(date +%s%N)
-nice -n 10 "${BAZEL:-bazel}" --output_user_root="$RATTLE_PROOFS" --host_jvm_args=-Xmx3g --max_idle_secs=900 build \
-  --override_module=rattle="$RATTLE_HOME" --jobs="${JOBS:-8}" --local_resources=cpu="${JOBS:-8}" --local_resources=memory=20000 \
-  --symlink_prefix=/ --lockfile_mode=off //:gaudium_rt > "$log" 2>&1; r=$?
-echo "exit $r in $((($(date +%s%N) - s) / 1000000)) ms, log $log"
-python3 - "$log" <<'PY'
-import re, sys
+
+here=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+prove_dir=${RATTLE_PROVE_DIR:-$here/../../gaudium/rattle/rt}
+prove_target=${RATTLE_PROVE_TARGET:-//:gaudium_rt}
+
+die() { echo "tools/rattle/prove: $*" >&2; exit 2; }
+
+# Fail closed unless RATTLE_HOME points to a verified OpenRattle checkout.
+identity_env=$("$here/identity.py" --mode prove --format shell) || exit $?
+eval "$identity_env"
+
+[ -n "${RATTLE_PROOFS:-}" ] || die "RATTLE_PROOFS must be set to a Bazel output_user_root directory"
+cd "$prove_dir" || die "cannot cd to $prove_dir"
+
+if [ -n "${BAZEL:-}" ]; then
+  bazel_bin=$BAZEL
+elif [ -x "$RATTLE_HOME/../../bin/bazel" ]; then
+  bazel_bin=$RATTLE_HOME/../../bin/bazel
+else
+  bazel_bin=$(command -v bazel) || die "no bazel found; set BAZEL or add bazel to PATH"
+fi
+
+jobs=${JOBS:-3}
+mem_mb=${BAZEL_MEMORY_MB:-16000}
+log=${1:-$RATTLE_PROOFS/last.log}
+mkdir -p "$RATTLE_PROOFS/tmp" "$(dirname "$log")"
+export TMPDIR=$RATTLE_PROOFS/tmp
+
+bazel_args=(
+  "--override_module=rattle=$RATTLE_HOME"
+  "--jobs=$jobs"
+  "--local_resources=cpu=$jobs"
+  "--local_resources=memory=$mem_mb"
+  "--symlink_prefix=/"
+  "--lockfile_mode=off"
+)
+if [ -n "${RATTLE_REPO_CACHE:-}" ]; then
+  bazel_args+=("--repository_cache=$RATTLE_REPO_CACHE")
+fi
+
+s=$(date +%s%N)
+nice -n 10 "$bazel_bin" \
+  --output_user_root="$RATTLE_PROOFS" \
+  --host_jvm_args=-Xmx3g \
+  --max_idle_secs=900 \
+  build "${bazel_args[@]}" "$prove_target" > "$log" 2>&1
+r=$?
+elapsed_ms=$((($(date +%s%N) - s) / 1000000))
+echo "exit $r in ${elapsed_ms} ms, log $log"
+
+python3 - "$log" "$r" "$prove_target" "$RATTLE_SOURCE_COMMIT" "$RATTLE_COMPILER_SHA256" "${RATTLE_PROVE_REPORT:-}" <<'PY'
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+log_path, rc_str, target, commit, compiler_sha, report_path = sys.argv[1:7]
+rc = int(rc_str)
+
 goals = 0
-for line in open(sys.argv[1]):
-    if m := re.match(r'error: (.*)', line): print(m[1][:200])
-    if re.match(r'\s+goal ', line): goals += 1; print('   ', line.strip()[:420])
-print(goals, 'open goals')
+errors = []
+typing_paths = []
+theorem_paths = []
+
+with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        if m := re.match(r"error: (.*)", line):
+            errors.append(m.group(1)[:200])
+            print(m.group(1)[:200])
+        if re.match(r"\s+goal ", line):
+            goals += 1
+            print("   ", line.strip()[:420])
+        stripped = line.strip()
+        if stripped.endswith(".typing") and stripped.startswith("/"):
+            typing_paths.append(stripped)
+        if stripped.endswith(".theorem") and stripped.startswith("/"):
+            theorem_paths.append(stripped)
+
+print(goals, "open goals")
+
+def inspect_theorem(path: Path):
+    data = path.read_bytes()
+    found = {}
+    for m in re.finditer(
+        rb'\{"axiom":(true|false),"determined":.*?"kernel":\{"(\w+)":"([^"]+)"\},"kind":"(\w+)".{0,200}?"name":"([^"]+)"',
+        data,
+    ):
+        axiom_flag, _, kernel, kind, name = (g.decode("utf-8", errors="replace") for g in m.groups())
+        module = re.sub(r"-?'?\.piece'.*|\.[^.]*$", "", kernel)
+        found[(module, name)] = (kind, axiom_flag == "true")
+    listed_axioms = sorted(
+        item.decode("utf-8", errors="replace")
+        for item in set(re.findall(rb"--@ axioms \[(.*?)\]", data))
+        if item
+    )
+    claims = sorted(n for (m, n), _ in found.items() if m.endswith("crate-link-claims"))
+    item_axioms = sorted(f"{m}:{n}" for (m, n), (_, is_ax) in found.items() if is_ax)
+    return {
+        "total_items": len(found),
+        "proved_claims": len(claims),
+        "item_axioms": item_axioms,
+        "listed_axioms": listed_axioms,
+    }
+
+status = "failed"
+failure_reasons = []
+theorem_summary = None
+proof_kind = "library_theorem_only"
+
+if rc != 0:
+    failure_reasons.append(f"bazel exited with status {rc}")
+if goals != 0:
+    failure_reasons.append(f"{goals} open goals")
+
+resolved_theorem = None
+if typing_paths:
+    t_path = Path(typing_paths[0])
+    cand = t_path.with_suffix(".theorem")
+    if not t_path.is_file() or t_path.stat().st_size == 0:
+        failure_reasons.append("reported .typing file is missing or empty")
+    if cand.is_file() and cand.stat().st_size > 0:
+        resolved_theorem = cand
+elif theorem_paths:
+    cand = Path(theorem_paths[0])
+    if cand.is_file() and cand.stat().st_size > 0:
+        resolved_theorem = cand
+
+if rc == 0 and resolved_theorem is None:
+    failure_reasons.append("build exited 0 but produced no non-empty .theorem artifact (proof may have been skipped)")
+elif resolved_theorem is not None:
+    theorem_summary = inspect_theorem(resolved_theorem)
+    if theorem_summary["proved_claims"] == 0:
+        failure_reasons.append("theorem contains 0 proved crate-link-claims")
+    if theorem_summary["item_axioms"] or theorem_summary["listed_axioms"]:
+        failure_reasons.append(
+            f"unexpected axioms in theorem: {theorem_summary['item_axioms'] + theorem_summary['listed_axioms']}"
+        )
+
+if not failure_reasons:
+    status = "passed"
+    print(
+        f"proof_kind={proof_kind} target={target} claims={theorem_summary['proved_claims']} "
+        f"axioms=0 openrattle={commit[:12]} compiler={compiler_sha[:16]}"
+    )
+else:
+    for reason in failure_reasons:
+        print(f"tools/rattle/prove: FAIL: {reason}", file=sys.stderr)
+
+if report_path:
+    report = {
+        "proof_kind": proof_kind,
+        "produces_executable": False,
+        "certifies_unproved_mixed_host_binary": False,
+        "target": target,
+        "status": status,
+        "bazel_exit_code": rc,
+        "open_goals": goals,
+        "errors": errors,
+        "failure_reasons": failure_reasons,
+        "openrattle_commit": commit,
+        "compiler_sha256": compiler_sha,
+        "theorem": theorem_summary,
+    }
+    Path(report_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(report_path).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+sys.exit(0 if status == "passed" else (rc if rc != 0 else 1))
 PY
-exit $r

@@ -1,0 +1,14 @@
+pub mod AddDelta
+pub from AddDelta use body as avx2_add_delta
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from native.List use get_or, length
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub shifted : List ℕ → (delta index : ℕ) → ℕ
+shifted xs delta i = (get_or xs i 0 + delta) % 2 ^ 32
+
+abbrev pub IsShifted : List ℕ → (delta : ℕ) → List ℕ → Type 0
+IsShifted before delta after =
+    (i : ℕ) → i < length before → get_or after i 0 ≡ shifted before delta i

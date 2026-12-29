@@ -1,0 +1,12 @@
+//! Isolated negative proof fixture: the assembly returns a wrong constant
+//! (99 instead of 42), so OpenRattle proof verification MUST fail closed.
+
+#![targets("x86_64-linux")]
+
+#[total]
+pub asm fn wrong_const_u32() -> u32
+    ensures { result ≡ 42 }
+    for "x86-64-v3" { specs.wrong_body }
+{
+    42
+}

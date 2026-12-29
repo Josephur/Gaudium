@@ -1,0 +1,19 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.asm_probe_lib.crate.given use add_delta_u32-given
+from Rattle.asm_probe_lib.specs use shifted
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub add_delta_u32 {𝓁} : add_delta_u32-given {𝓁, _}
+add_delta_u32 = record {
+  loop-index = λ now.
+      let before = now.args.dst.old in
+      (now.dst.new ≡ now.args.dst.new)
+      × ((i : ℕ)
+          → i < now.index
+          → get_or now.dst.old i 0 ≡ shifted before now.args.delta i)
+      × ((i : ℕ) → now.index ≤ i → get_or now.dst.old i 0 ≡ get_or before i 0);
+  loop-index-measure = λ now. now.len - now.index;
+}

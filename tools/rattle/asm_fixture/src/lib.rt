@@ -1,0 +1,22 @@
+//! Isolated test-only host assembly/reference fixture.
+//!
+//! `add_delta_u32` has an x86-64-v3 AVX2 machine-code body proved equivalent to
+//! its scalar reference loop. OpenRattle's proved `verdict` selects the AVX2
+//! machine code; unproved builds (`proved = False` and `link --unproved --image`)
+//! compile and execute the scalar reference body instead.
+
+#![targets("x86_64-linux")]
+
+/// Adds `delta` (wrapping modulo 2^32) to every element of `dst`.
+#[total]
+pub asm fn add_delta_u32(dst: &mut [u32], delta: u32)
+    ensures { specs.IsShifted dst.old delta dst.new }
+    for "x86-64-v3" { specs.avx2_add_delta }
+{
+    let len = dst.len();
+    let mut index = 0;
+    while index < len {
+        dst[index] = dst[index].wrapping_add(delta);
+        index += 1;
+    }
+}
