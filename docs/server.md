@@ -158,9 +158,11 @@ one, or waits for it. The log then says every minute `NOT IN ORDER`, why, the nu
 
 1. Let nothing else open that card: no second server, no test, no tool that runs work on it.
 2. Wait at least as long as `--stop-limit`. A process that only needs longer closes the card and ends by itself.
-3. If it is still there, stop the server (SIGTERM) and see with the vendor's monitoring tool that the card does no work.
-   Then end the process that the log names with SIGKILL. The card may reset itself now.
-4. Wait until the process is gone and the monitoring tool shows the card as well, without new ECC errors. Only then start the server.
+3. If it is still there, see with the vendor's monitoring tool that the card does no work, ahead of the next step: a service
+   manager kills by itself what is left at its own stop limit (`TimeoutStopSec`, 360 s in the packaged unit).
+4. Stop the server (SIGTERM, `systemctl stop`), then end the process that the log names with SIGKILL if it is still there.
+   The card may reset itself now.
+5. Wait until the process is gone and the monitoring tool shows the card as well, without new ECC errors. Only then start the server.
 
 ## 3. Chat completions
 

@@ -258,6 +258,8 @@ fn child() {
                 std::thread::sleep(Duration::from_secs(60));
             }
         }
+        // a worker's card, say: this process closes its own as it should
+        "close-failed" => panic_guard::close_failed(),
         "+device" | "device" => {
             let f = std::fs::File::open(&device).unwrap();
             std::thread::spawn(move || (until(&freed), drop(f)));
@@ -297,6 +299,8 @@ impl Case {
         std::fs::create_dir_all(dir.join("accel")).unwrap();
         std::fs::write(dir.join("accel/accel0"), [0; 4096]).unwrap();
         let file = |name| Stdio::from(std::fs::File::create(dir.join(name)).unwrap());
+        // (ahead of the start: on a busy machine the child has run for a while when `spawn` returns)
+        let start = Instant::now();
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "child", "--nocapture", "--test-threads=1"])
             .env(CASE, format!("{how} {kind} {}", dir.display()))
@@ -304,7 +308,7 @@ impl Case {
             .stderr(file("err"))
             .spawn()
             .unwrap();
-        Self { child, dir, start: Instant::now() }
+        Self { child, dir, start }
     }
 
     fn read(&self, name: &str) -> String {
@@ -371,7 +375,7 @@ fn the_process_stays_while_it_may_have_a_card() {
 
 #[test]
 fn a_way_out_that_goes_wrong_has_a_code_of_its_own() {
-    let runs = ["hangs", "failed", "error"].map(|how| (how, Case::new(how, 0)));
+    let runs = ["hangs", "failed", "close-failed", "error"].map(|how| (how, Case::new(how, 0)));
     for (how, run) in runs {
         let (code, err, out, took) = run.end();
         assert_eq!(code, Some(panic_guard::EXIT_NOT_IN_ORDER), "{how}: {err}{out}");

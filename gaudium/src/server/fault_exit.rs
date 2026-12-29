@@ -47,18 +47,18 @@ pub fn end_code(failed: bool) -> i32 {
     code_of(direct_left::who_is_here().is_some(), LEFT.load(Ordering::Acquire), failed)
 }
 
-/// A panic in Rattle ends this server. A service manager may start it again as long as that is counted together with
-/// the card faults: the input that caused the panic may come again with the next start.
+/// A fault signal, which is also what a panic in Rattle raises, ends this server. A service manager may start it again
+/// as long as that is counted together with the card faults: the input that caused it may come again with the next start.
 // TODO(rusty-bends-overhaul): behind a panic no code asks for a new server that is not noted on disk, and none past
 // TIMES within WINDOW.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn behind_a_panic(kept: Option<Restarts>) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| match kept.map(|k| k.note()) {
-        Some(Ok(n)) => tell(format_args!("[server] a panic in Rattle ends this server; it may be started again (reload or restart {n} of at most {TIMES} within {} minutes)", WINDOW.as_secs() / 60)),
+        Some(Ok(n)) => tell(format_args!("[server] a fault signal ends this server; it may be started again (reload or restart {n} of at most {TIMES} within {} minutes)", WINDOW.as_secs() / 60)),
         no => {
             let why = no.and_then(Result::err).unwrap_or_else(|| "nothing counts how often (--exit-on-card-fault is not set)".into());
-            tell(format_args!("[server] a panic in Rattle ends this server; it must not be started again by itself: {why}"));
+            tell(format_args!("[server] a fault signal ends this server; it must not be started again by itself: {why}"));
             crate::panic_guard::stay_down();
         }
     });
