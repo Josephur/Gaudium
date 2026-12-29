@@ -105,7 +105,7 @@ fn run(setup: WatchdogSetup, core: Arc<Mutex<CoreLink>>, rx: Receiver<Job>, laun
     let mut counts: std::collections::BTreeMap<usize, Counts> = std::collections::BTreeMap::new();
     // whether the core takes work, as its link said when this thread last held it
     let mut dead = false;
-    while let Ok(job) = gaudium_both::threads::recv(&rx) {
+    while let Ok(job) = threads::recv(&rx) {
         let s = match job {
             Job::Begin(lane) => {
                 counts.insert(lane, Counts::default());

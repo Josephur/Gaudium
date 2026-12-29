@@ -300,7 +300,7 @@ fn run(
         // every queued report; of several steps of a lane only the newest is scored
         let next_of = |lanes: &[LaneState], j: usize, staged| lanes.get(j).and_then(|l| l.next(&geo, staged_of(staged, j)));
         let busy = !dead && (0..lanes.len()).any(|j| lanes[j].step.is_some() || next_of(&lanes, j, staged).is_some());
-        let mut next = if busy { rx.try_recv() } else { gaudium_both::threads::recv(&rx).map_err(|_| TryRecvError::Disconnected) };
+        let mut next = if busy { rx.try_recv() } else { threads::recv(&rx).map_err(|_| TryRecvError::Disconnected) };
         loop {
             match next {
                 Ok(Job::Begin { lane, keep, valid }) => {
