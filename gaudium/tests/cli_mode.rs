@@ -327,6 +327,8 @@ fn a_malformed_sampling_and_a_second_input_are_refused_before_anything_is_read()
         (&["--generate", "--sampling", "oops", "--help"], "GENERATE FAIL: invalid --sampling 'oops'"),
         (&["--generate", "--sampling", "oops", "--prompt-file", "/dev/stdin"], "GENERATE FAIL: invalid --sampling 'oops'"),
         (&["--check-placement", path, "--generate", "--sampling", "0.7:x", "--invalid-test-argument"], "invalid --sampling '0.7:x'"),
+        (&["--check-placement", path, "--vision-suite", ""], "VISION SUITE FAIL: --vision-suite <suite.json>"),
+        (&["--check-placement", path, "--vision-suite", "", "--vision-suite", "absent"], "VISION SUITE FAIL: give --vision-suite once"),
         (&["--check-placement", path, "--vision-suite", "absent", "--vision-suite", "absent"], "VISION SUITE FAIL: give --vision-suite once"),
         (&["--check-placement", path, "--vision-suite", "absent", "--out", path, "--vision-suite", "absent", "--help"], "VISION SUITE FAIL: give --vision-suite once"),
         (&["--check-placement", path, "--make-cert", path, "--make-cert", path], "MAKE CERT FAIL: give --make-cert once"),

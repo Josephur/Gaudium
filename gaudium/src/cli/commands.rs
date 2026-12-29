@@ -31,6 +31,7 @@ use super::options::parse_amount;
 pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) -> Result<bool, String> {
     use gaudium::vision::suite::{run, SuiteOptions};
     let mut o = SuiteOptions::default();
+    let mut suite = None;
     let mut out: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
@@ -46,8 +47,7 @@ pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) ->
         match args[i].as_str() {
             "--help" | "-h" => {}
             "--vision-suite" => {
-                let suite = PathBuf::from(next(&mut i, "--vision-suite")?);
-                if !std::mem::replace(&mut o.suite, suite).as_os_str().is_empty() {
+                if suite.replace(PathBuf::from(next(&mut i, "--vision-suite")?)).is_some() {
                     return Err("give --vision-suite once".into());
                 }
             }
@@ -71,10 +71,10 @@ pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) ->
     if handed_on.map_err(|e| format!("after --: {e}"))? {
         return Ok(true);
     }
+    o.suite = suite
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| "--vision-suite <suite.json>".to_string())?;
     turn.begin()?;
-    if o.suite.as_os_str().is_empty() {
-        return Err("--vision-suite <suite.json>".into());
-    }
     o.out_dir = out.unwrap_or_else(|| {
         std::env::temp_dir().join(format!("gaudium-vision-suite-{}", process::id()))
     });
