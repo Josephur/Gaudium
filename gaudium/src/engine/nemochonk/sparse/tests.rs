@@ -2302,3 +2302,95 @@ fn dsa_contig_kv_exact_mask_binds_validates_reduces_launches_and_fits_scratch() 
         }
     }
 }
+
+#[test]
+fn dsa_dag_predecessors_enforces_wait_limit_controls_rejections_and_interlocking_joins() {
+    use crate::engine::direct_order::{self, Access};
+    use g2cf_exec::arena::Arena;
+    use g2cf_exec::packets::dag::Operation;
+    use g2cf_mme_desc::{Bf16Matrix, Gemm};
+
+    let arena = Arena::hbm(0x1001_6000_8000_0000, 64 * 1024 * 1024).unwrap();
+    let tile_bytes = 64u64 * 2;   // [1, 64] BF16 = 128 B
+    let b_bytes = 64u64 * 64 * 2; // [64, 64] BF16 = 8,192 B
+    let in_a = arena.backing().subspan(0, tile_bytes).unwrap();
+    let in_b = arena.backing().subspan(tile_bytes, b_bytes).unwrap();
+    let out_pool_off = 128 * tile_bytes;
+
+    let make_gemm = |m: u32, a_sp: Span, c_sp: Span| -> DsaStep {
+        let a = Bf16Matrix::new(a_sp.address(), a_sp.bytes(), 64);
+        let b = Bf16Matrix::new(in_b.address(), in_b.bytes(), 64);
+        let c = Bf16Matrix::new(c_sp.address(), c_sp.bytes(), 64);
+        DsaStep::Product(Operation::Gemm(Gemm::bf16(m, 64, 64, a, b, c).unwrap()))
+    };
+    let make_writer = |idx: usize| -> DsaStep {
+        let dst = arena.backing().subspan(out_pool_off + idx as u64 * tile_bytes, tile_bytes).unwrap();
+        make_gemm(1, in_a, dst)
+    };
+
+    // 1) Exact MAX_WAITS (64) stays unchanged; over-limit (65, 130) repairs to <= MAX_WAITS.
+    for writers in [direct_order::MAX_WAITS, direct_order::MAX_WAITS + 1, 130] {
+        let mut steps: Vec<DsaStep> = (0..writers).map(&make_writer).collect();
+        let a_all = arena.backing().subspan(out_pool_off, writers as u64 * tile_bytes).unwrap();
+        let c_all = arena.backing().subspan(out_pool_off + 256 * tile_bytes, writers as u64 * tile_bytes).unwrap();
+        steps.push(make_gemm(writers as u32, a_all, c_all));
+
+        let accesses: Vec<Access> = steps.iter().map(dsa_step_access).collect();
+        let got = dsa_dag_predecessors(&steps, &[]).unwrap();
+        assert_eq!(got, direct_order::bounded_predecessors(&accesses, &[]).unwrap());
+        assert!(got.iter().all(|p| p.len() <= direct_order::MAX_WAITS));
+        if writers == direct_order::MAX_WAITS {
+            assert_eq!(got, direct_order::predecessors(&accesses, &[]).unwrap());
+            assert_eq!(got[writers].len(), direct_order::MAX_WAITS);
+        } else {
+            assert_eq!(got[writers].len(), direct_order::MAX_WAITS);
+        }
+    }
+
+    // 2) Valid control edges are preserved; invalid control edges match direct_order errors.
+    let ctrl_steps: Vec<DsaStep> = (0..4).map(&make_writer).collect();
+    let ctrl_preds = dsa_dag_predecessors(&ctrl_steps, &[(0, 2), (2, 3)]).unwrap();
+    assert_eq!(ctrl_preds, vec![vec![], vec![], vec![0], vec![2]]);
+    let accesses: Vec<Access> = ctrl_steps.iter().map(dsa_step_access).collect();
+    for bad in [&[(2, 1)][..], &[(0, 4)][..], &[(1, 1)][..]] {
+        let err = dsa_dag_predecessors(&ctrl_steps, bad).unwrap_err().to_string();
+        assert_eq!(err, direct_order::bounded_predecessors(&accesses, bad).unwrap_err());
+    }
+
+    // 3) Adversarial 2-stage interlocking cascade built from real DsaSteps:
+    //    steps[0..64]   -> out_pool[0..64]
+    //    steps[64..128] -> out_pool[64..128]
+    //    steps[128]     -> reads out_pool[0..64] (64 waits), writes c_out right after out_pool[127]
+    //    steps[129]     -> reads out_pool[64..128] + c_out[0] (65 waits -> repair pushes 128 to 65!)
+    let mut cascade: Vec<DsaStep> = (0..128).map(&make_writer).collect();
+    let buf_a = arena.backing().subspan(out_pool_off, 64 * tile_bytes).unwrap();
+    let c_out = arena.backing().subspan(out_pool_off + 128 * tile_bytes, 64 * tile_bytes).unwrap();
+    cascade.push(make_gemm(64, buf_a, c_out));
+    let buf_b_and_c = arena.backing().subspan(out_pool_off + 64 * tile_bytes, 65 * tile_bytes).unwrap();
+    let fin65 = arena.backing().subspan(out_pool_off + 256 * tile_bytes, 65 * tile_bytes).unwrap();
+    cascade.push(make_gemm(65, buf_b_and_c, fin65));
+
+    let cas_accesses: Vec<Access> = cascade.iter().map(dsa_step_access).collect();
+    let raw = direct_order::predecessors(&cas_accesses, &[]).unwrap();
+    assert_eq!((raw[128].len(), raw[129].len()), (64, 65));
+    let got = dsa_dag_predecessors(&cascade, &[]).unwrap();
+    assert_eq!(got, direct_order::bounded_predecessors(&cas_accesses, &[]).unwrap());
+    assert!(got.iter().all(|p| p.len() <= direct_order::MAX_WAITS));
+    let mut reach = vec![vec![false; cascade.len()]; cascade.len()];
+    for (j, list) in got.iter().enumerate() {
+        for &p in list {
+            reach[j][p] = true;
+            for i in 0..p {
+                if reach[p][i] {
+                    reach[j][i] = true;
+                }
+            }
+        }
+    }
+    for i in 0..64 {
+        assert!(reach[128][i], "DSA cascade lost dependency {i} -> 128");
+    }
+    for i in 64..=128 {
+        assert!(reach[129][i], "DSA cascade lost dependency {i} -> 129");
+    }
+}

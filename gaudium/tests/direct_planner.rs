@@ -24,7 +24,7 @@ use std::process::{Command, Stdio};
 /// The number of requests, and the digests of their lines and of the lines of their answers. A
 /// change of the planner that changes an answer changes the last one: run
 /// `tools/rattle/planner check` on the new code before you write the new numbers here.
-const PINNED: (usize, u64, u64) = (48126, 0x5904D2092BEAC172, 0x78D3E9BD6CD8BAF6);
+const PINNED: (usize, u64, u64) = (48347, 0x89BF0322FC52A722, 0x5D87A018E5A19B9D);
 
 /// The largest number of the program's words.
 const MOST: u64 = u64::MAX;
@@ -226,6 +226,119 @@ fn fan_in(writers: u64, chained: bool) -> String {
         write!(line, " {} {}", i, i + 64).unwrap();
     }
     line
+}
+
+/// `bound`: a reader of all the bytes of `writers` operations that write 8 bytes each.
+fn fan_in_bound(writers: u64) -> String {
+    let mut line = format!("bound {}", writers + 1);
+    for i in 0..writers {
+        write!(line, " 0 1 {} {}", i * 8, i * 8 + 8).unwrap();
+    }
+    write!(line, " 1 1 0 {} {} {} 0", writers * 8, 1u64 << 20, (1u64 << 20) + 8).unwrap();
+    line
+}
+
+/// `bound`: 2-stage interlocking cascade where node 128 has 64 waits and node 129 has 65 waits.
+fn cascade_bound() -> String {
+    let mut line = String::from("bound 130");
+    for i in 0..128u64 {
+        write!(line, " 0 1 {} {}", i * 8, i * 8 + 8).unwrap();
+    }
+    write!(line, " 1 1 0 {} {} {}", 64 * 8, 1u64 << 20, (1u64 << 20) + 8).unwrap();
+    write!(line, " 2 1 {} {} {} {} {} {} 0", 64 * 8, 128 * 8, 1u64 << 20, (1u64 << 20) + 8, 1u64 << 21, (1u64 << 21) + 8).unwrap();
+    line
+}
+
+/// `bound`: 4-stage deep cascade requiring four repair passes.
+fn deep_cascade_bound() -> String {
+    let mut line = String::from("bound 258");
+    for i in 0..254u64 {
+        write!(line, " 0 1 {} {}", i * 8, i * 8 + 8).unwrap();
+    }
+    let base = 1u64 << 20;
+    write!(line, " 1 1 0 {} {} {}", 64 * 8, base, base + 8).unwrap();
+    write!(line, " 2 1 {} {} {} {} {} {}", 64 * 8, 127 * 8, base, base + 8, base + 8, base + 16).unwrap();
+    write!(line, " 2 1 {} {} {} {} {} {}", 127 * 8, 190 * 8, base + 8, base + 16, base + 16, base + 24).unwrap();
+    write!(line, " 2 1 {} {} {} {} {} {} 0", 190 * 8, 254 * 8, base + 16, base + 24, base + 24, base + 32).unwrap();
+    line
+}
+
+/// `bound`: 65 interlocking joins piling edges onto one shared target node.
+fn shared_target_bound(prefill_target: bool) -> String {
+    let base = if prefill_target { 64u64 } else { 0 };
+    let total = base + 128 + 1 + 65;
+    let mut line = format!("bound {total}");
+    for i in 0..base {
+        write!(line, " 0 1 {} {}", (1u64 << 22) + i * 8, (1u64 << 22) + i * 8 + 8).unwrap();
+    }
+    for i in 0..128u64 {
+        write!(line, " 0 1 {} {}", i * 8, i * 8 + 8).unwrap();
+    }
+    let target_out = 1u64 << 20;
+    if prefill_target {
+        write!(line, " 1 1 {} {} {} {}", 1u64 << 22, (1u64 << 22) + 64 * 8, target_out, target_out + 8).unwrap();
+    } else {
+        write!(line, " 0 1 {} {}", target_out, target_out + 8).unwrap();
+    }
+    for t in 0..65u64 {
+        let out = (1u64 << 21) + t * 8;
+        write!(line, " 2 1 {} {} {} {} {} {}", t * 8, (t + 64) * 8, target_out, target_out + 8, out, out + 8).unwrap();
+    }
+    line.push_str(" 0");
+    line
+}
+
+/// `bound`: 70 even writers interleaved with 70 unrelated odd operations.
+fn noncontiguous_bound() -> String {
+    let writers = 70u64;
+    let mut line = format!("bound {}", writers * 2 + 1);
+    for i in 0..writers {
+        write!(line, " 0 1 {} {}", i * 8, i * 8 + 8).unwrap();
+        let side = (1u64 << 24) + i * 8;
+        write!(line, " 0 1 {} {}", side, side + 8).unwrap();
+    }
+    write!(line, " 1 1 0 {} {} {} 0", writers * 8, 1u64 << 20, (1u64 << 20) + 8).unwrap();
+    line
+}
+
+fn bounds(out: &mut Vec<String>, n: &mut Numbers) {
+    out.push("bound 0 0".to_string());
+    out.push("bound 3 1 1 0 4 8 12 0 1 0 4 1 0 100 101 1 0 2".to_string());
+    out.push("bound 3 1 1 0 4 8 12 0 1 0 4 1 0 100 101 1 2 1".to_string());
+    out.push("bound 2 0 0 0 0 2 1 5 1 0".to_string());
+    for writers in [64u64, 65, 130, 200] {
+        out.push(fan_in_bound(writers));
+    }
+    out.push(noncontiguous_bound());
+    out.push(cascade_bound());
+    out.push(deep_cascade_bound());
+    out.push(shared_target_bound(false));
+    out.push(shared_target_bound(true));
+    // Control edges pushing past MAX_WAITS with duplicates.
+    let mut ctrl_over = format!("bound 69{} 72", " 0 0".repeat(69));
+    for i in 0..68 {
+        write!(ctrl_over, " {i} 68").unwrap();
+    }
+    ctrl_over.push_str(" 0 68 1 68 0 1 0 1");
+    out.push(ctrl_over);
+    // Over-budget graph and wrong control edge priority under `bound`.
+    let [dense_order, _] = dense(256, 257);
+    out.push(dense_order.replacen("order ", "bound ", 1));
+    out.push(KNOWN.0.to_string());
+    for (control, _) in WRONG_EDGES {
+        let [order_req, _] = dense_with(control);
+        out.push(order_req.replacen("order ", "bound ", 1));
+    }
+    for case in 0..200 {
+        let ops = if case < 140 { n.below(40) } else { 65 + n.below(140) };
+        let buffers = 2 + n.below(16);
+        let mut line = format!("bound {ops}");
+        for _ in 0..ops {
+            access(&mut line, n, buffers);
+        }
+        control(&mut line, n, ops, 8);
+        out.push(line);
+    }
 }
 
 /// `plan`: the same reader and writers, with the writers as one group or as none.
@@ -481,7 +594,7 @@ fn plans(out: &mut Vec<String>, n: &mut Numbers) {
 }
 
 /// Lines that are no request.
-const NO_REQUESTS: [&str; 30] = [
+const NO_REQUESTS: [&str; 32] = [
     "",
     " ",
     "plan",
@@ -504,6 +617,8 @@ const NO_REQUESTS: [&str; 30] = [
     "order 1 0 1 5 0",
     "order 18446744073709551615 0",
     "order 1 9 9 0",
+    "bound",
+    "bound 1",
     "issue 0 0 0 0 0 1 0 0 0",
     "issue 0 0 0 0 0 2147483648 1 0 0 0",
     "issue 0 0 0 0 0 -2147483649 1 0 0 0",
@@ -538,6 +653,7 @@ fn requests() -> Vec<String> {
     places(&mut out, &mut n);
     plans(&mut out, &mut n);
     at_the_bounds_of_the_program(&mut out);
+    bounds(&mut out, &mut n);
     out.extend(NO_REQUESTS.map(String::from));
     out
 }
@@ -715,6 +831,70 @@ fn the_lists_are_the_planners_own_past_the_predecessors_a_packet_can_name() {
     assert!(protocol::answer(&fan_in_plan(64, true)).contains(&format!(" [] {} order ", list(0, 64))));
 }
 
+#[test]
+fn an_in_budget_bound_request_scans_the_graph_once() {
+    let request = fan_in_bound(direct_order::MAX_WAITS as u64);
+    direct_order::PREDECESSOR_SCANS.with(|scans| scans.set(0));
+
+    let answer = protocol::answer(&request);
+
+    assert!(answer.starts_with("bound ["), "{answer}");
+    assert_eq!(direct_order::PREDECESSOR_SCANS.with(|scans| scans.get()), 1);
+}
+
+#[test]
+fn bound_requests_repair_wait_limits_controls_and_interlocking_joins() {
+    let parse_lists = |answer: &str| -> Vec<Vec<usize>> {
+        answer
+            .split(' ')
+            .skip(1)
+            .map(|word| numbers(word.trim_matches(|c| c == '[' || c == ']')))
+            .collect()
+    };
+    // Exact MAX_WAITS matches `order` unchanged.
+    assert_eq!(
+        protocol::answer(&fan_in_bound(64)).strip_prefix("bound ").unwrap(),
+        protocol::answer(&fan_in(64, false)).strip_prefix("order ").unwrap()
+    );
+    // Over-limit contiguous fan-ins match chained `order`.
+    for writers in [65u64, 130, 200] {
+        assert_eq!(
+            protocol::answer(&fan_in_bound(writers)).strip_prefix("bound ").unwrap(),
+            protocol::answer(&fan_in(writers, true)).strip_prefix("order ").unwrap()
+        );
+    }
+    // Noncontiguous interleaved writers leave unrelated odd ops completely unchained.
+    let noncontig = parse_lists(&protocol::answer(&noncontiguous_bound()));
+    assert_eq!(noncontig.len(), 141);
+    assert!(noncontig.iter().all(|l| l.len() <= direct_order::MAX_WAITS));
+    for i in 0..70 {
+        assert!(noncontig[2 * i + 1].is_empty());
+    }
+    // Adversarial cascades and 65-join shared-target pile-ups keep every node <= MAX_WAITS.
+    for req in [
+        cascade_bound(),
+        deep_cascade_bound(),
+        shared_target_bound(false),
+        shared_target_bound(true),
+    ] {
+        let ans = protocol::answer(&req);
+        assert!(ans.starts_with("bound "), "{ans}");
+        let lists = parse_lists(&ans);
+        assert!(lists.iter().all(|l| l.len() <= direct_order::MAX_WAITS), "{req}: {ans}");
+    }
+    // Invalid control edges use the same error as `order` and precede answer-size refusal.
+    assert_eq!(
+        protocol::answer("bound 2 0 0 0 0 2 1 5 1 0"),
+        "bound refused: control edge 1 -> 5 does not go forward inside 2 operations"
+    );
+    for (control, why) in WRONG_EDGES {
+        let [order_req, _] = dense_with(control);
+        assert_eq!(protocol::answer(&order_req.replacen("order ", "bound ", 1)), format!("bound refused: {why}"));
+    }
+    let [dense_req, _] = dense(256, 257);
+    assert_eq!(protocol::answer(&dense_req.replacen("order ", "bound ", 1)), LONG);
+}
+
 /// A number of the answer `words`, which may end one of its lists.
 fn numbers(words: &str) -> Vec<usize> {
     words.split(',').filter(|word| !word.is_empty()).map(|word| word.parse().unwrap()).collect()
@@ -798,12 +978,15 @@ fn every_answer_keeps_the_bounds_the_native_program_proves() {
                     }
                 }
             }
-            "order" | "plan" | "issue" | "place" => {
+            "order" | "bound" | "plan" | "issue" | "place" => {
                 let mut k = 1;
                 let mut inferred = Vec::new();
                 while said.get(k).is_some_and(|word| word.starts_with('[')) {
                     let list = numbers(said[k].trim_matches(|c| c == '[' || c == ']'));
                     assert!(list.iter().all(|&p| p < k - 1) && list.windows(2).all(|pair| pair[0] < pair[1]), "{request}");
+                    if said[0] == "bound" {
+                        assert!(list.len() <= direct_order::MAX_WAITS, "{request}: {answer}");
+                    }
                     inferred.push(list);
                     lists += 1;
                     k += 1;
