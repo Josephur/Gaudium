@@ -38,8 +38,11 @@ fn child() {
             let dir = std::env::temp_dir().join(format!("gaudium-close-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             // a header that is wrong is refused in the same words
-            std::fs::write(dir.join("model.safetensors"), [&3u64.to_le_bytes()[..], b"[1,"].concat()).unwrap();
+            let malformed_header = [&3u64.to_le_bytes()[..], b"[1,"].concat();
+            std::fs::write(dir.join("model.safetensors"), &malformed_header).unwrap();
+            std::fs::write(dir.join("encoder.safetensors"), &malformed_header).unwrap();
             println!("header: {}", SafetensorsStore::open(&dir).err().unwrap());
+            println!("component: {}", SafetensorsStore::open_component(&dir, "encoder").err().unwrap());
             std::fs::remove_dir_all(&dir).unwrap();
             count().iter().for_each(|(place, calls)| println!("{calls} x {place}"));
             print!("{}", both::report());
@@ -112,11 +115,13 @@ fn a_process_with_a_card_runs_rust_and_says_so() {
     assert_eq!(code, Some(0), "{out}{err}");
     let here = "tests/rattle_closes_for_a_card.rs:";
     let said: Vec<_> = err.lines().filter(|l| l.contains("runs in Rust and not in Rattle: this process holds a card")).collect();
-    // the language itself, JSON, encode, decode and the header, each from this file and not from where it is written
-    assert!(said.len() == 5 && said.iter().all(|l| l.contains(here)), "{err}");
+    // the language itself, JSON, encode, decode and the two header calls, each from this file
+    assert!(said.len() == 6 && said.iter().all(|l| l.contains(here)), "{err}");
     assert!(out.lines().any(|l| l.starts_with("3 x Json for ") && l.contains(here)), "{out}");
-    assert!(said.iter().any(|l| l.contains("SafetensorsHeader")) && out.contains("header: safetensors json"), "{out}{err}");
-    assert_eq!(out.matches("with a card, in Rust alone:").count(), 5, "{out}");
+    assert_eq!(said.iter().filter(|l| l.contains("SafetensorsHeader")).count(), 2, "{err}");
+    assert!(out.contains("header: safetensors json"), "{out}{err}");
+    assert!(out.contains("component: safetensors json"), "{out}{err}");
+    assert_eq!(out.matches("with a card, in Rust alone:").count(), 6, "{out}");
 }
 
 /// A thread parked with the copy of a worker's card would keep the card open for good, so none is made while a call may

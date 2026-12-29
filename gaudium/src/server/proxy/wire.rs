@@ -3,7 +3,12 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+#[cfg(test)]
+pub(super) use super::tests::ProxyTestInstant as Instant;
+#[cfg(not(test))]
+pub(super) use std::time::Instant;
 
 use super::super::conn::Conn;
 use super::super::jq;
@@ -24,15 +29,24 @@ impl Upstream {
             Upstream::Plain(s) => s.set_read_timeout(t),
             Upstream::Tls(s) => s.set_read_timeout(t),
         };
+        #[cfg(test)]
+        super::tests::record_read_wait(ms.max(1));
     }
 }
 
 impl Read for Upstream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
+        #[cfg(test)]
+        super::tests::wait_for_target();
+        let result = match self {
             Upstream::Plain(s) => s.read(buf),
             Upstream::Tls(s) => s.read(buf),
+        };
+        #[cfg(test)]
+        if result.as_ref().is_err_and(timed_out) {
+            super::tests::advance_proxy_clock();
         }
+        result
     }
 }
 

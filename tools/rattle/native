@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Build a host program from source with OpenRattle, without running Cargo."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+import identity  # noqa: E402
+
+ENGINE = Path(__file__).resolve().parents[2] / "gaudium"
+# Dependency order. The last crate is the entry point. Use the original Rust
+# edition for shared sources and the file's dialect for OpenRattle sources.
+SNAPSHOT = ("gaudium_snapshot", "snapshot/src/openrattle.rs")
+FILES = ("gaudium_files", "files/src/lib.rs")
+PROGRAMS = {
+    "checkpoint": [
+        SNAPSHOT,
+        FILES,
+        ("gaudium_text", "text/src/lib.rs"),
+        ("gaudium_tokens", "src/cli/tokens.rs"),
+        ("gaudium_checkpoint", "checkpoint/src/main.rt"),
+    ],
+    "host-check": [
+        SNAPSHOT,
+        FILES,
+        ("gaudium_both", "both/src/lib.rs"),
+        ("gaudium_base", "base/src/openrattle_media.rs"),
+        ("gaudium_pictures", "pictures/src/lib.rs"),
+        ("gaudium_host_check", "pictures/tests/host_contract.rs"),
+    ],
+}
+
+
+def source_hash(crates):
+    digest = hashlib.sha256()
+    for name, entry in crates:
+        root = ENGINE / entry
+        files = [root] if name == "gaudium_tokens" else sorted(
+            p for p in root.parent.rglob("*") if p.suffix in {".rs", ".rt"} and p.is_file()
+        )
+        if name == "gaudium_pictures":
+            files.append(ENGINE.parent / "third_party/pdf-core14-metrics/metrics.rs")
+        for path in files:
+            digest.update(f"{identity.sha256_file(path)}  {path.relative_to(ENGINE.parent)}\n".encode())
+    return digest.hexdigest()
+
+
+def compile_program(crates, tool, work, binary):
+    compiler = tool["RATTLE_COMPILER"]
+    interfaces, objects, exports = [], [], []
+
+    def include(path):
+        interfaces.extend(["--interface", path.with_suffix(".rti"),
+                           "--codegen-interface", path.with_suffix(".rtc")])
+        objects.append(path.with_suffix(".rto"))
+        exports.append(path.with_suffix(".rtg"))
+
+    def run(*command):
+        subprocess.run(command, cwd=ENGINE, check=True)
+
+    for name in tool["RATTLE_STD_CRATES"].split():
+        include(Path(tool["RATTLE_LIBRARY"]) / name / name)
+    for name, entry in crates:
+        print(f"OpenRattle {name}", file=sys.stderr)
+        args = ["--crate-name", name, "--edition", f"{name}/2021", *interfaces]
+        if name == "gaudium_base":
+            args.extend(["--feature", "gaudium_base/openrattle-native"])
+        if name == "gaudium_pictures":
+            # Core14 metrics are shared data under the repository root.
+            args.extend(["--source-folder", f"{name}/{ENGINE.parent}"])
+            entry = ENGINE / entry
+        base = work / name
+        run(compiler, "interface", *args, "--codegen-output", base.with_suffix(".rtc"),
+            "--output", base.with_suffix(".rti"), entry)
+        run(compiler, "bodies", *args, "--export-output", base.with_suffix(".rtg"),
+            "--output", base.with_suffix(".rtb"), entry)
+        run(compiler, "object", "--crate-name", name, *interfaces, "-O3",
+            "--output", base.with_suffix(".rto"), base.with_suffix(".rtb"), *exports)
+        include(base)
+
+    # MappedShard needs the host's mmap family. Let OpenRattle generate the
+    # import object, link the host image and join only this build's objects.
+    name = crates[-1][0]
+    imports, image = work / "imports.o", work / "host"
+    run(compiler, "imports", "--crate-name", name, "--output", imports, *objects)
+    run(os.environ.get("CC", "cc"), "-fPIE", "-pie", imports, "-lm", "-ldl", "-pthread", "-o", image)
+    run(compiler, "link", "--unproved", "--crate-name", name, "--image", image,
+        "--output", binary, *objects)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("program", choices=PROGRAMS)
+    args = parser.parse_args()
+    report, tool = identity.inspect_toolchain(mode="build")
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ENGINE / "target")).resolve() / "openrattle"
+    target.mkdir(parents=True, exist_ok=True)
+    crates = PROGRAMS[args.program]
+    sources = source_hash(crates)
+    with tempfile.TemporaryDirectory(dir=target) as tmp:
+        work = Path(tmp)
+        binary = work / f"gaudium-{args.program}"
+        compile_program(crates, tool, work, binary)
+        if sources != source_hash(crates):
+            raise SystemExit("source changed during compilation, retry the build")
+        info = {
+            "program": args.program,
+            "link": "openrattle-native-unproved",
+            "source_sha256": sources,
+            "binary_sha256": identity.sha256_file(binary),
+            "driver_sha256": identity.sha256_file(Path(__file__)),
+            "toolchain": {key: report[key] for key in ("source", "compiler", "stdlib")},
+        }
+        manifest = binary.with_suffix(".json")
+        manifest.write_text(json.dumps(info, indent=2, sort_keys=True) + "\n")
+        # Concurrent builders may share a target. Serialize the two renames
+        # so the final manifest always describes the final executable.
+        with (target / f".{binary.name}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            manifest.replace(target / manifest.name)
+            binary.replace(target / binary.name)
+        print(target / binary.name)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (identity.IdentityError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"tools/rattle/native: {error}")

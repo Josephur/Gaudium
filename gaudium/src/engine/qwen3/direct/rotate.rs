@@ -168,7 +168,7 @@ mod tests {
         }
     }
 
-    fn tile(l: &Layout, slab: Span, lib: &mut step::Library, g: &crate::synapse::graph::GraphBuilder, views: impl Fn(&mut layout::Views<'_>), odd: bool) -> Vec<step::Section> {
+    fn tile(l: &Layout, slab: Span, lib: &mut step::Library, g: &crate::graph::GraphBuilder, views: impl Fn(&mut layout::Views<'_>), odd: bool) -> Vec<step::Section> {
         let mut v = l.bind(slab, 512, odd).unwrap();
         v.attention = Attention::Full;
         views(&mut v);

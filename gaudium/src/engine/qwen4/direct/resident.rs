@@ -9,7 +9,7 @@ use super::{
     planner::{Bindings, DecodePlan, Product, Tile},
     point, sequence, Program, EXPERTS,
 };
-use crate::synapse::graph::{GraphBuilder, NodeIoView, TensorView};
+use crate::graph::{GraphBuilder, NodeIoView, TensorView};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::dag::{Node, Operation},
