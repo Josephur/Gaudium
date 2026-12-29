@@ -30,8 +30,9 @@ fn print_run() {
     print!(
         "Usage: gaudium run --model <checkpoint> [options]\n\
          \n\
-         \x20 --model <path>      Checkpoint directory or supported GGUF (GAUDIUM_MODEL)\n\
+         \x20 --model <path>      Checkpoint directory (GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>     Built kernels (GAUDIUM_KERNELS)\n\
+         \x20 --h6 <file>         Direct coefficient file (GAUDIUM_H6)\n\
          \x20 --prompt <text>     Text input (default: \"The capital of France is\")\n\
          \x20 --prompt-file <file>  Read prompt text from a file\n\
          \x20 --chat              Apply the checkpoint's chat format\n\
@@ -41,6 +42,7 @@ fn print_run() {
          \x20 --temperature <F>   Sampling temperature (default: 0, greedy)\n\
          \x20 --precision <p>     Model-specific weight format (default: auto)\n\
          \n\
+         The checkpoint selects its Direct engine.\n\
          Legacy spelling: --generate. See gaudium --help-all for backend and model options.\n"
     );
 }
@@ -51,6 +53,7 @@ fn print_serve() {
          \n\
          \x20 --model <path|id=path>  Checkpoint, optionally named (repeat for more aliases)\n\
          \x20 --kernels <dir>         Built kernels (GAUDIUM_KERNELS)\n\
+         \x20 --h6 <file>             Direct coefficient file for every alias (GAUDIUM_H6)\n\
          \x20 --host <addr>           Bind address (GAUDIUM_SERVE_HOST, default 0.0.0.0)\n\
          \x20 --port <N>              HTTP port (GAUDIUM_SERVE_PORT, default 8090)\n\
          \x20 --max-ctx <N>           Default context capacity (4096 tokens)\n\
@@ -59,6 +62,7 @@ fn print_serve() {
          \x20 --precision <id>=<p>    Weight format for one alias (default: auto)\n\
          \x20 --ui-dir <dir>          Web UI directory (GAUDIUM_UI_DIR, default ./ui if present)\n\
          \n\
+         Each checkpoint selects its Direct engine.\n\
          Legacy spelling: --serve. See gaudium --help-all for backend and operator options.\n"
     );
 }
@@ -69,6 +73,7 @@ fn print_embed() {
          \n\
          \x20 --model <path>      Embedding checkpoint (GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>     Built kernels (GAUDIUM_KERNELS)\n\
+         \x20 --h6 <file>         Direct coefficient file (GAUDIUM_H6)\n\
          \x20 --prompt <text>     Input text (repeat to batch several inputs)\n\
          \x20 --max-ctx <N>       Context capacity (default: 4096 tokens)\n\
          \x20 --embed-batch <N>   Packed token budget (default: 512)\n\

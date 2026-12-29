@@ -345,38 +345,28 @@ pub(super) fn run_fp8_calibrate(args: &[String], turn: &mut super::turn::Turn) -
     Ok(())
 }
 
-/// Keep the command discoverable until Direct can produce and reload these tables.
+/// Keep the command discoverable until Direct can produce and reload these tables. Its options
+/// are still read, so a request for help is told from a value, and nothing is set up.
 pub(super) fn run_kv_calibrate(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
     let mut i = 0usize;
     while i < args.len() {
-        let flag = args[i].as_str();
-        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
-            *idx += 1;
-            args.get(*idx)
-                .cloned()
-                .ok_or_else(|| format!("missing value for {name}"))
-        };
         if turn.reads(args, i) {
             return Ok(());
         }
-        match flag {
+        match args[i].as_str() {
             "--help" | "-h" | "--kv-calibrate" | "--no-cache" | "--verbose" | "-v" => {}
-            "--model"
-            | "--kernels"
-            | "--prompt-ids-file"
-            | "--prompt-file"
-            | "--out"
-            | "--max-ctx"
-            | "--precision"
-            | "--fp8-act"
-            | "--fp8-cache"
-            | "--cache-dir" => {
-                let _ = next_val(&mut i, flag)?;
+            flag @ ("--model" | "--kernels" | "--prompt-ids-file" | "--prompt-file" | "--out" | "--max-ctx"
+            | "--precision" | "--fp8-act" | "--fp8-cache" | "--cache-dir") => {
+                i += 1;
+                if i == args.len() {
+                    return Err(format!("missing value for {flag}"));
+                }
             }
             other => return Err(format!("unknown --kv-calibrate argument '{other}'")),
         }
         i += 1;
     }
+    turn.command()?;
     Err("Direct K/V scale calibration and reload are pending (#785). No scale table was written".into())
 }
 
@@ -613,6 +603,7 @@ pub(super) fn run_trim_cache(args: &[String], turn: &mut super::turn::Turn) -> R
         }
         i += 1;
     }
+    turn.command()?;
     Err(super::direct::RETIRED_TRIM_CACHE.into())
 }
 
@@ -765,19 +756,13 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
     let mut retired: Option<&'static str> = None;
 
     let mut options = super::arguments::Arguments::new(args, turn.explicit_task());
-    let mut embed_flags = Vec::new();
     while let Some((flag, i)) = options.next() {
         if turn.reads(args, i) {
             return Ok(());
         }
-        if direct.parse(flag, false, || options.path().map(|p| p.display().to_string()))? {
-            if flag != "--h6" {
-                embed_flags.push(flag);
-            }
-            options.finish_option()?;
+        if direct.read(&mut options, flag, false)? {
             continue;
         }
-        embed_flags.push(flag);
         match flag {
             "--help" | "-h" => {}
             "--embed" => {
@@ -833,12 +818,13 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
         options.finish_option()?;
     }
+    turn.command()?;
     if let Some(msg) = retired {
         return Err(msg.into());
     }
     let task = turn.explicit_task();
     if !task {
-        turn.begin_with_flags(&embed_flags)?;
+        turn.begin()?;
     }
 
     if texts.is_empty() {
@@ -861,9 +847,6 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
     if precision == WeightPrecision::Lbf16 {
         return Err("--precision lbf16 is currently only wired for Direct Muse Glimmer (not embeddings)".into());
     }
-    if task {
-        turn.begin_with_flags(&embed_flags)?;
-    }
 
     let text = gaudium::model_text::ModelText::open(&model_dir)?;
     let spec = text.spec()?;
@@ -878,6 +861,9 @@ pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
         Some(selected)
     };
+    if task {
+        turn.begin()?;
+    }
     let tok = text.tokenizer_for(&spec)?;
     let mut cfg = Qwen3Config::new(model_dir.clone(), kernels_dir);
     cfg.max_ctx = max_ctx;

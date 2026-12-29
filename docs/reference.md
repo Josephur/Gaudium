@@ -122,8 +122,9 @@ Use --version to print the version. With no arguments, run the core self-check.
 
 Usage: gaudium run --model <checkpoint> [options]
 
-  --model <path>      Checkpoint directory or supported GGUF (GAUDIUM_MODEL)
+  --model <path>      Checkpoint directory (GAUDIUM_MODEL)
   --kernels <dir>     Built kernels (GAUDIUM_KERNELS)
+  --h6 <file>         Direct coefficient file (GAUDIUM_H6)
   --prompt <text>     Text input (default: "The capital of France is")
   --prompt-file <file>  Read prompt text from a file
   --chat              Apply the checkpoint's chat format
@@ -133,12 +134,14 @@ Usage: gaudium run --model <checkpoint> [options]
   --temperature <F>   Sampling temperature (default: 0, greedy)
   --precision <p>     Model-specific weight format (default: auto)
 
+The checkpoint selects its Direct engine.
 Legacy spelling: --generate. See gaudium --help-all for backend and model options.
 
 Usage: gaudium serve --model <id>=<checkpoint> [options]
 
   --model <path|id=path>  Checkpoint, optionally named (repeat for more aliases)
   --kernels <dir>         Built kernels (GAUDIUM_KERNELS)
+  --h6 <file>             Direct coefficient file for every alias (GAUDIUM_H6)
   --host <addr>           Bind address (GAUDIUM_SERVE_HOST, default 0.0.0.0)
   --port <N>              HTTP port (GAUDIUM_SERVE_PORT, default 8090)
   --max-ctx <N>           Default context capacity (4096 tokens)
@@ -147,12 +150,14 @@ Usage: gaudium serve --model <id>=<checkpoint> [options]
   --precision <id>=<p>    Weight format for one alias (default: auto)
   --ui-dir <dir>          Web UI directory (GAUDIUM_UI_DIR, default ./ui if present)
 
+Each checkpoint selects its Direct engine.
 Legacy spelling: --serve. See gaudium --help-all for backend and operator options.
 
 Usage: gaudium embed --model <checkpoint> --prompt <text> [options]
 
   --model <path>      Embedding checkpoint (GAUDIUM_MODEL)
   --kernels <dir>     Built kernels (GAUDIUM_KERNELS)
+  --h6 <file>         Direct coefficient file (GAUDIUM_H6)
   --prompt <text>     Input text (repeat to batch several inputs)
   --max-ctx <N>       Context capacity (default: 4096 tokens)
   --embed-batch <N>   Packed token budget (default: 512)
@@ -2484,7 +2489,9 @@ Generate options:
   --dump-prompt-ids     Print each expanded prompt's IDs to stderr in request order,
                         once per input before repeats and sampler sweeps. The final
                         text-only follow-up has its own AFTER_PROMPT_IDS line.
-  --repeat <N>          Run the same request N times in one process (warm timings)
+  --repeat <N>          Run the first prompt and sampler N times in one process.
+                        Qwen4 accepts repeats for ordinary Direct generation, without
+                        a draft, diagnostics, forced tokens, scores or sample checks.
   --after-ids-file <p>  Then run a text-only request with these prompt token IDs, once
                         per sampler setting (checks that an image request leaves no
                         state behind: its AFTER TOKENS lines must equal the tokens of

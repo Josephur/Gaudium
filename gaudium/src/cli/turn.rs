@@ -43,7 +43,7 @@ fn is_help(word: &str) -> bool {
 }
 
 /// What takes effect once a command is known: the global options, told the command's name.
-type Setup<'a> = Box<dyn FnOnce(Option<&str>, &[&str], bool) + 'a>;
+type Setup<'a> = Box<dyn FnOnce(Option<&str>) + 'a>;
 
 /// Result of parsing options handed on to another command (such as `--vision-suite ... -- ...`).
 pub(super) enum Forwarded {
@@ -73,7 +73,7 @@ impl<'a> Turn<'a> {
     pub(super) fn new(
         task: Option<Task>,
         front: DirectFront,
-        setup: impl FnOnce(Option<&str>, &[&str], bool) + 'a,
+        setup: impl FnOnce(Option<&str>) + 'a,
     ) -> Self {
         Self {
             task,
@@ -126,31 +126,38 @@ impl<'a> Turn<'a> {
         self.task.is_some()
     }
 
-    /// Check whether the parsed global options are suitable for standalone Direct.
-    pub(super) fn allows_direct_front(&self, flags: &[&str]) -> bool {
-        self.front.allows(flags)
+    /// The global options as they were read, before any of them takes effect.
+    pub(super) fn front(&self) -> &DirectFront {
+        &self.front
     }
 
     pub(super) fn part(&self) -> bool {
         self.part
     }
 
-    /// For a parser after its last option: the global options take effect, and from here the
-    /// command may read, write and set up. An error when the line is another command's.
-    pub(super) fn begin(&mut self) -> Result<bool, String> {
-        self.begin_with_flags(&[])
+    /// For a parser after its last option: the command's name, with nothing set up. An error
+    /// when the line is another command's.
+    pub(super) fn command(&mut self) -> Result<&'static str, String> {
+        self.command_with_flags(&[])
     }
 
-    pub(super) fn begin_with_flags(&mut self, flags: &[&str]) -> Result<bool, String> {
-        let Some(name) = self.named else {
+    pub(super) fn command_with_flags(&mut self, flags: &[&str]) -> Result<&'static str, String> {
+        self.named.ok_or_else(|| {
             if self.part {
                 self.forwarded_flags = flags.iter().map(|s| (*s).to_string()).collect();
             }
             self.ended = true;
             self.asked |= self.help;
-            return Err("the arguments do not name this command".into());
-        };
-        Ok(self.set_up(Some(name), flags))
+            "the arguments do not name this command".into()
+        })
+    }
+
+    /// The same, and the global options take effect: from here the command may read, write and
+    /// set up.
+    pub(super) fn begin(&mut self) -> Result<(), String> {
+        let name = self.command()?;
+        self.begin_by_place(Some(name));
+        Ok(())
     }
 
     /// Reads the options another command hands on to `parser`'s command, which stand without
@@ -201,18 +208,13 @@ impl<'a> Turn<'a> {
         args.get(1).is_some_and(|word| is_help(word)) || self.asked || (placed && help_by_place(args))
     }
 
-    /// The same for a command that reads its arguments by place: `word` is the first one.
-    pub(super) fn begin_by_place(&mut self, word: Option<&str>) -> bool {
-        self.set_up(word, &[])
-    }
-
-    fn set_up(&mut self, mode: Option<&str>, flags: &[&str]) -> bool {
+    /// What [`Self::begin`] does for a command that reads its arguments by place: `word` is the
+    /// first one.
+    pub(super) fn begin_by_place(&mut self, word: Option<&str>) {
         // (one command begins in a process; a second one finds the options in effect)
-        self.setup.take().is_some_and(|setup| {
-            let direct_front = self.allows_direct_front(flags);
-            setup(mode, flags, direct_front);
-            direct_front
-        })
+        if let Some(setup) = self.setup.take() {
+            setup(word);
+        }
     }
 }
 

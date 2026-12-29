@@ -23,25 +23,29 @@ pub(super) struct DirectFront {
 }
 
 impl DirectFront {
-    pub(super) fn allows(&self, flags: &[&str]) -> bool {
-        // Steering is accepted on Qwen3, Gemma 4 and Muse Glimmer (and when `--h6` /
-        // `GAUDIUM_H6` resolves the family from checkpoint metadata); explicit flags for
-        // other families reject it before setup too. A standalone run owns its weight edits.
-        let steer_forbidden = flags.iter().any(|&flag| {
-            matches!(flag, "--q4-direct" | "--ik2-direct" | "--nemochonk-direct")
-        });
-        let direct_args = self.taps
-            + self.store
-            + if !steer_forbidden { self.steer } else { 0 }
-            + if self.generation_first { self.edit } else { 0 };
-        self.count == direct_args
+    /// Whether every global option is one a standalone Direct owner takes. Only some engines
+    /// consume steering (`direct::check_controls`), and a standalone run owns its weight edits.
+    // TODO(rusty-bends-overhaul): a standalone Direct owner opens the card only when it takes
+    // every global option of the line.
+    pub(super) fn standalone(&self) -> bool {
+        self.count == self.taps + self.store + self.steer + if self.generation_first { self.edit } else { 0 }
+    }
+
+    /// Whether steering is among them.
+    pub(super) fn steers(&self) -> bool {
+        self.steer > 0
+    }
+
+    /// Whether a readout tap is among them.
+    pub(super) fn taps(&self) -> bool {
+        self.taps > 0
     }
 }
 
 /// Reads the global options without reading a file, creating one or staging firmware. They take
 /// effect in the returned setup, which the command calls with its name once it has read its own
 /// options (`turn.rs`): only its parser tells a request for help from a value.
-pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl FnOnce(Option<&str>, &[&str], bool))> {
+pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl FnOnce(Option<&str>))> {
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
     // `--no-comm-layer` and the `--flight-recorder` options, in any order
@@ -227,7 +231,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         edit: edit_args,
         generation_first,
     };
-    let setup = move |mode: Option<&str>, flags: &[&str], direct_front: bool| {
+    let global_options = front.count > 0;
+    let setup = move |mode: Option<&str>| {
         if mme_buckets_v2 {
             eprintln!("FAIL: {}", super::direct::RETIRED_MME_BUCKETS_V2);
             process::exit(2);
@@ -236,8 +241,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             eprintln!("FAIL: {}", super::direct::RETIRED_CHECK_PLACEMENT);
             process::exit(2);
         }
-        // Direct never stages compute firmware through the graph runtime. This
-        // guard also applies when checkpoint metadata selects every owner.
+        // Direct never stages compute firmware through the graph runtime. This guard also
+        // applies when checkpoint metadata selects every owner.
         if matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite"))
             && (mme_firmware.is_some() || nic_firmware.is_some())
         {
@@ -250,28 +255,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             eprintln!("FAIL: Direct --vision-suite supports only Direct tap/steering front options (--context-radar, --context-radar-layer, --mind-reader, --steer); watchdog, wait, recorder and other global runtime controls are unsupported");
             process::exit(2);
         }
-        if matches!(mode, Some("--embed" | "--fp8-calibrate"))
-            && (!direct_front || direct_steer_args > 0 || direct_tap_args > 0 || direct_store_args > 0)
-        {
+        if matches!(mode, Some("--embed" | "--fp8-calibrate")) && global_options {
             eprintln!("FAIL: Direct embeddings and calibration require a standalone command without global runtime options");
-            process::exit(2);
-        }
-        let routed = mode == Some("--serve")
-            && flags.iter().any(|&flag| {
-                gaudium::engine::direct_target::FAMILIES
-                    .iter()
-                    .any(|t| flag == t.alias)
-            });
-        if !routed
-            && matches!(mode, Some("--serve" | "--generate"))
-            && flags.iter().any(|&flag| {
-                gaudium::engine::direct_target::FAMILIES
-                    .iter()
-                    .any(|t| flag == t.flag)
-            })
-            && !direct_front
-        {
-            eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls");
             process::exit(2);
         }
         if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
@@ -335,9 +320,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         if let Some(cfg) = breaker {
             gaudium::circuit_breaker::configure(cfg);
         }
-        if !matches!(mode, Some("--serve" | "--generate")) {
-            check_tap_files();
-        }
+        check_tap_files();
         if let Some(image) = nic_firmware {
             // after `--no-comm-layer` took effect, before any mode loads the runtime library
             if let Err(e) = gaudium::nic::start::prepare(&image) {
@@ -365,7 +348,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
 }
 
 /// Validate local inputs after command parsing, before starting any workers.
-pub(super) fn check_tap_files() {
+fn check_tap_files() {
     // every probes file is read at the start: a file the firmware cannot take ends the start,
     // not a model's load, and a server says which probes each model has before it is loaded
     let o = gaudium::nic::options::get();
@@ -422,6 +405,10 @@ impl CliRequest {
     }
 }
 
+pub(super) fn can_score_rows(p: &Qwen3GenParams) -> bool {
+    p.temperature <= 0.0 && !p.host_picked()
+}
+
 /// Step taps in generate mode: the request's parameters with a readout tap when a feature on the
 /// NIC cores is on, and with a log-probability tap when a capture wants each token's own
 /// log-probability as a label (greedy requests: the top-1 probability). A greedy teacher-forced
@@ -449,12 +436,12 @@ pub(super) fn tapped_params(
     // that readout is the model's own distribution: a greedy row with no penalty, bias or grammar
     // (a sampled row's readout is the sampler's tempered, truncated one)
     let mut nll_tap = None;
-    if p.force_tokens.is_some() && p.temperature <= 0.0 && !p.host_picked() {
-        nll_tap = Some(
-            p.logprobs
-                .get_or_insert_with(|| gaudium::logprobs::LogprobTap { rows: rows.cloned(), ..gaudium::logprobs::LogprobTap::new(top) })
-                .clone(),
-        );
+    if p.force_tokens.is_some() && can_score_rows(&p) {
+        let logprobs = p.logprobs.get_or_insert_with(|| gaudium::logprobs::LogprobTap::new(top));
+        if let Some(rows) = rows {
+            logprobs.rows = Some(rows.clone());
+        }
+        nll_tap = Some(logprobs.clone());
     }
     (p, tap, nll_tap)
 }
@@ -643,37 +630,32 @@ pub(super) fn check_direct_options(
     temperature: f32,
     precision: WeightPrecision,
     ctx: u64,
+    diagnostic: Option<&str>,
+    sample_check: bool,
 ) -> Result<(), String> {
     let direct = flags.contains(&"--q4-direct");
     let fusion = direct && flags.contains(&"--dfusion-file");
     let verify = direct && (fusion || flags.contains(&"--spec"));
-    // Without a drafter these keep the engine that reads one row a step (`Options::diagnostic`).
-    let diagnostic = flags.iter().find(|f| {
-        direct && !verify && matches!(**f, "--q4-direct-nic" | "--q4-save-prefill" | "--q4-resume-prefill"
-            | "--q4-save-readout" | "--profile-steps")
-    });
+    if verify {
+        if !fusion && !flags.contains(&"--draft-model") {
+            return Err("Direct Qwen4 speculation needs --spec dflash2 --draft-model DIR".into());
+        }
+        if let Some(name) = diagnostic {
+            return Err(format!("{name} needs a run without a drafter or DFusion seed"));
+        }
+        if sample_check {
+            return Err("Standalone Direct block verification does not support sample checks".into());
+        }
+        if flags.contains(&"--prefix-cache") {
+            return Err("Standalone Direct block verification requires generation without captures, taps or a prefix cache".into());
+        }
+    }
     let images = ["--image", "--image-raw", "--vision-max-patches"];
     let fp8 = precision.converts();
     if let Some(name) = diagnostic.filter(|_| fp8 || ctx != KV_CHUNK || flags.iter().any(|f| images.contains(f))) {
         return Err(format!("{name} runs the diagnostic engine that reads one row a step: BF16 text at context {KV_CHUNK} only. Leave it out for FP8, a longer context or images"));
     }
     let blocks = direct && diagnostic.is_none();
-    if verify {
-        if !fusion && !flags.contains(&"--draft-model") {
-            return Err("Direct Qwen4 speculation needs --spec dflash2 --draft-model DIR".into());
-        }
-        let incompatible = flags.iter().any(|f| {
-            matches!(
-                *f,
-                "--q4-direct-nic" | "--prefix-cache" | "--q4-save-prefill"
-                    | "--q4-resume-prefill" | "--q4-save-readout" | "--profile-steps"
-                    | "--sample-check"
-            )
-        });
-        if incompatible {
-            return Err("Standalone Direct block verification requires generation without captures, taps or a prefix cache".into());
-        }
-    }
     let save = flags.contains(&"--q4-save-prefill");
     let resume = flags.contains(&"--q4-resume-prefill");
     let steps = flags.contains(&"--q4-step-prefill");
@@ -694,6 +676,11 @@ pub(super) fn check_direct_options(
             | "--vision-max-patches" if blocks => {}
             "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
             "--fp8-act" | "--fp8-cache" if blocks => {}
+            "--kv-cache" if direct => {}
+            // A repeat replays the first prompt and sampler. The separate
+            // capture, forced-token and verification paths have their own state.
+            "--repeat" if blocks && !verify && !sample_check
+                && !flags.contains(&"--force-tokens-file") && !flags.contains(&"--score-rows") => {}
             "--prefix-cache" if direct && !save && !resume && !flags.contains(&"--q4-save-readout") => {}
             "--seed" if direct || save || resume || steps => {}
             "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume || steps) && !save => {}
@@ -769,10 +756,10 @@ pub(super) enum Text {
 }
 
 impl Text {
-    pub(super) fn read(self) -> Result<String, String> {
+    pub(super) fn read(&self) -> Result<String, String> {
         match self {
-            Self::Given(text) => Ok(text),
-            Self::File(flag, path) => std::fs::read_to_string(&path).map_err(|e| format!("read {flag} {path}: {e}")),
+            Self::Given(text) => Ok(text.clone()),
+            Self::File(flag, path) => std::fs::read_to_string(path).map_err(|e| format!("read {flag} {path}: {e}")),
         }
     }
 }
@@ -786,6 +773,7 @@ pub(super) fn note_stop_limit(held: &mut Option<std::time::Duration>, raw: &str)
     held.get_or_insert(std::time::Duration::from_secs(secs));
     Ok(())
 }
+
 /// What one `--force-tokens-file` names: the tokens a request is forced along. With several, the
 /// n-th belongs to the n-th request.
 #[derive(Clone, Debug, PartialEq)]
@@ -795,6 +783,14 @@ pub(super) enum Forced {
     /// `@<n>`: the reply request `n` got earlier in this run.
     Reply(usize),
     Ids(Vec<i32>),
+}
+
+// TODO(rusty-bends-overhaul): Every static token of an admitted score request is within the model's vocabulary.
+pub(super) fn check_score_ids(kind: &str, ids: &[i32], vocab: u64) -> Result<(), String> {
+    if let Some((pos, &id)) = ids.iter().enumerate().find(|&(_, &id)| id < 0 || id as u64 >= vocab) {
+        return Err(format!("--score-rows: {kind} token ID {id} at position {pos} is outside 0..{vocab}"));
+    }
+    Ok(())
 }
 
 impl Forced {

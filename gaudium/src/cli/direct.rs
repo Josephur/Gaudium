@@ -5,6 +5,9 @@ use gaudium::engine::option_support::DirectEngine;
 use gaudium::server::ModelSpecEntry;
 use std::path::PathBuf;
 
+use super::arguments::Arguments;
+use super::options::DirectFront;
+
 #[derive(Default)]
 pub(super) struct DirectArgs {
     common: Option<PathBuf>,
@@ -49,6 +52,17 @@ impl Selection {
 }
 
 impl DirectArgs {
+    /// Reads the option `options` stands at, if it is one of these. An alias is one occurrence
+    /// per model, as every option that names one.
+    pub fn read(&mut self, options: &mut Arguments, flag: &str, serve: bool) -> Result<bool, String> {
+        let alias = FAMILIES.iter().any(|t| flag == t.alias);
+        let taken = self.parse(flag, serve, || if alias { options.alias() } else { options.value() })?;
+        if taken {
+            options.finish_option()?;
+        }
+        Ok(taken)
+    }
+
     pub fn parse(
         &mut self,
         flag: &str,
@@ -77,11 +91,11 @@ impl DirectArgs {
 
     /// Check explicit deployments before reading any input files. A flag name
     /// in a prompt, an alias, or a file name cannot affect this decision.
-    pub fn check_front(&self, allowed: bool, q4_profile: bool, stock_profile: bool) {
+    pub fn check_front(&self, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
         if self.ids.iter().all(Vec::is_empty) {
             for (target, file) in FAMILIES.into_iter().zip(&self.h6) {
                 if file.is_some() {
-                    check_controls(target.engine, allowed, q4_profile, stock_profile);
+                    check_controls(target.engine, front, q4_profile, stock_profile);
                 }
             }
         }
@@ -93,24 +107,6 @@ impl DirectArgs {
 
     pub fn configured(&self) -> bool {
         self.common.is_some() || self.has_override() || self.ids.iter().any(|ids| !ids.is_empty())
-    }
-
-    /// If the caller passed an explicit family selector, return its engine (or an error when
-    /// conflicting Direct selectors were combined).
-    pub fn explicit_engine(&self) -> Result<Option<DirectEngine>, String> {
-        let mut explicit = FAMILIES
-            .into_iter()
-            .zip(&self.h6)
-            .filter_map(|(target, h6)| h6.as_ref().map(|_| target.engine));
-        let Some(first) = explicit.next() else {
-            return Ok(None);
-        };
-        if explicit.next().is_some() || self.common.is_some() {
-            return Err(
-                "select only one Direct backend and H6 file for this checkpoint".into(),
-            );
-        }
-        Ok(Some(first))
     }
 
     fn default_h6(&self) -> Option<PathBuf> {
@@ -192,15 +188,15 @@ impl DirectArgs {
     }
 }
 
-/// Explicit and inferred standalone loads have identical tap requirements.
-pub fn check_controls(engine: DirectEngine, allowed: bool, q4_profile: bool, stock_profile: bool) {
+/// Explicit and inferred standalone loads have identical tap requirements. The parsed front
+/// decides them, so a refusal comes before any global option takes effect.
+pub fn check_controls(engine: DirectEngine, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
     use DirectEngine::*;
-    let taps = gaudium::nic::options::get();
-    if !allowed || (taps.asks_steer() && !matches!(engine, Qwen3 | Gemma4 | MuseGlimmer)) {
+    if !front.standalone() || (front.steers() && !matches!(engine, Qwen3 | Gemma4 | MuseGlimmer)) {
         eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls");
         std::process::exit(2);
     }
-    if taps.radar || taps.asks_probes() || taps.observatory {
+    if front.taps() {
         let (profile, flag) = if engine == Qwen4 {
             (q4_profile, "--q4-direct-nic")
         } else {

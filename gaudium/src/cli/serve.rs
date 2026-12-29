@@ -144,17 +144,10 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             df_args.set(flag, options.value()?)?;
             continue;
         }
-        if direct.parse(flag, true, || {
-            if gaudium::engine::direct_target::FAMILIES.iter().any(|t| flag == t.alias) {
-                options.alias()
-            } else {
-                options.path().map(|p| p.display().to_string())
-            }
-        })? {
+        if direct.read(&mut options, flag, true)? {
             if flag != "--h6" {
                 serve_flags.push(flag);
             }
-            options.finish_option()?;
             continue;
         }
         serve_flags.push(flag);
@@ -931,6 +924,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
         options.finish_option()?;
     }
+    turn.command()?;
     if let Some(msg) = retired {
         return Err(msg.into());
     }
@@ -943,6 +937,9 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     if dfusion.is_some() && mock_engine {
         return Err("DFusion needs a live generation engine".into());
     }
+    let q4_profile = direct_nic.is_some();
+    let stock_profile = stock_nic.is_some() || q3_nic.is_some();
+    direct.check_front(turn.front(), q4_profile, stock_profile);
     if models.is_empty() {
         if let Ok(m) = env::var("GAUDIUM_MODEL") {
             if !m.is_empty() {
@@ -951,26 +948,17 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
     }
     // A managed server validates names once its saved aliases have been restored.
-    if turn.explicit_task() && !gaudium::server::registry_managed() {
+    let task = turn.explicit_task();
+    if task && !gaudium::server::registry_managed() {
         if models.is_empty() {
             return Err("missing --model <checkpoint> (or GAUDIUM_MODEL env var)".into());
         }
-        let alias_ids = per_model
-            .iter()
-            .map(|(id, _)| id)
-            .chain(direct.ids.iter().flatten());
-        for id in alias_ids {
+        for id in per_model.iter().map(|(id, _)| id).chain(direct.ids.iter().flatten()) {
             gaudium::server::require_model_alias(&models, id)?;
         }
     }
-    let q4_profile = direct_nic.is_some();
-    let stock_profile = stock_nic.is_some() || q3_nic.is_some();
-    let legacy_front = (!turn.explicit_task())
-        .then(|| turn.begin_with_flags(&serve_flags))
-        .transpose()?;
-    if let Some(direct_front) = legacy_front {
-        direct.check_front(direct_front, q4_profile, stock_profile);
-        super::options::check_tap_files();
+    if !task {
+        turn.begin()?;
     }
     // With no kernel directory the image-only listener uses the host flow reference.
     let image_service = cfg!(all(target_os = "linux", target_arch = "x86_64"))
@@ -1060,15 +1048,40 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         (None, None) => None,
     };
 
-    let direct_front = match legacy_front {
-        Some(allowed) => allowed,
-        None => {
-            let allowed = turn.begin_with_flags(&serve_flags)?;
-            direct.check_front(allowed, q4_profile, stock_profile);
-            super::options::check_tap_files();
-            allowed
+    // The checkpoints name every Direct owner that no option does.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let prompt_commit = gaudium::engine::qwen4::direct::prefill_commit_asked()?;
+    let diagnostic = !matches!((direct_reader.as_deref(), direct_plan.as_deref()),
+        (None, None) | (Some("reports"), Some("token")));
+    if mock_engine.is_none() || direct.configured() {
+        let inferred = models.len() == 1 && !direct.has_override();
+        direct.serve(&models, dfusion.is_none(), diagnostic)?;
+        if inferred {
+            for (target, file) in gaudium::engine::direct_target::FAMILIES.into_iter().zip(&direct.h6) {
+                if file.is_some() {
+                    super::direct::check_controls(target.engine, turn.front(), q4_profile, stock_profile);
+                }
+            }
         }
-    };
+    }
+    let [q3_h6, direct_h6, mg_h6, g4_h6, ik2_h6, nc_h6] = direct.h6;
+    let [q3_models, direct_models, mg_models, g4_models, ik2_models, nc_models] = &direct.ids;
+    // A routed server checks each selected Qwen4 alias itself.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if prompt_commit && direct_h6.is_none() {
+        return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires a Qwen4 Direct model".into());
+    }
+    if direct_h6.is_none() && (direct_nic.is_some() || direct_plan.is_some() || direct_reader.is_some()) {
+        return Err("Direct-SCAL server options require a Qwen4 Direct model".into());
+    }
+    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = gaudium::observatory::stock_profiles(
+        stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some(), ik2_h6.is_some(), nc_h6.is_some()],
+    )?;
+
+    let direct_front = turn.front().standalone();
+    if task {
+        turn.begin()?;
+    }
     if let Some(limit) = stop_limit {
         gaudium::engine::direct_left::set_stop_limit(limit);
     }
@@ -1157,34 +1170,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         switch_hold_secs,
         exit_on_card_fault,
     };
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let prompt_commit = gaudium::engine::qwen4::direct::prefill_commit_asked()?;
-    let diagnostic = !matches!((direct_reader.as_deref(), direct_plan.as_deref()),
-        (None, None) | (Some("reports"), Some("token")));
-    if cfg.mock_engine.is_none() || direct.configured() {
-        let inferred = cfg.models.len() == 1 && !direct.has_override();
-        direct.serve(&cfg.models, cfg.dfusion.is_none(), diagnostic)?;
-        if inferred {
-            for (target, file) in gaudium::engine::direct_target::FAMILIES.into_iter().zip(&direct.h6) {
-                if file.is_some() {
-                    super::direct::check_controls(target.engine, direct_front, q4_profile, stock_profile);
-                }
-            }
-        }
-    }
-    let [q3_h6, direct_h6, mg_h6, g4_h6, ik2_h6, nc_h6] = direct.h6;
-    let [q3_models, direct_models, mg_models, g4_models, ik2_models, nc_models] = &direct.ids;
-    // A routed server checks each selected Qwen4 alias itself.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if prompt_commit && direct_h6.is_none() {
-        return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires a Qwen4 Direct model".into());
-    }
-    if direct_h6.is_none() && (direct_nic.is_some() || direct_plan.is_some() || direct_reader.is_some()) {
-        return Err("Direct-SCAL server options require a Qwen4 Direct model".into());
-    }
-    let (q3_nic, [mg_nic, g4_nic, ik2_nic, nc_nic]) = gaudium::observatory::stock_profiles(
-        stock_nic, q3_nic, q3_h6.is_some(), [mg_h6.is_some(), g4_h6.is_some(), ik2_h6.is_some(), nc_h6.is_some()],
-    )?;
     // The image pipeline samples host residuals. It sends no observer commands.
     if image_service {
         if gaudium::nic::options::get().any() || gaudium::prompt_store::config().is_some() {
