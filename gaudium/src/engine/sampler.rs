@@ -26,9 +26,7 @@
 //! setting compiles anything. Greedy-only batches keep the vendor argmax recipes. In a
 //! mixed batch the greedy slots use `F_GREEDY` to get the same picks without noise.
 
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
-use crate::synapse::ops::u32_params;
+use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder, TensorId};
 
 /// Kernel ELFs of the sampler nodes.
 pub const SAMPLER_ELFS: &[&str] = &[

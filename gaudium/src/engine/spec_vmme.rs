@@ -62,7 +62,7 @@ pub(super) struct VmLayer {
 /// the conv-state ring. Pushes the layer's commit operands to `vls`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_linear_layer_vmme(
-    gb: &mut GraphBuilder,
+    gb: &mut crate::graph::GraphBuilder,
     spec: &ModelSpec,
     x: TensorId,
     h_pre: Option<TensorId>,
@@ -184,7 +184,7 @@ pub(super) fn append_linear_layer_vmme(
 /// The step's one state update per DeltaNet layer, after the accept wrote `a_out` (the last
 /// accepted row): `S' = E_a S0 + [k ; q]^T . dlc` -> `L<l>_mS_out`.
 pub(super) fn append_commits(
-    gb: &mut GraphBuilder,
+    gb: &mut crate::graph::GraphBuilder,
     spec: &ModelSpec,
     vls: &[VmLayer],
     a_out: TensorId,

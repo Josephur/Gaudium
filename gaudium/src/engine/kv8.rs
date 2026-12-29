@@ -15,6 +15,7 @@
 //! that lays caches out per lane allocates either kind from the same graph shapes.
 
 use super::*;
+use crate::graph::{DataType as SynDataType, GraphBuilder};
 use crate::core::kv_cache::{
     check_fp8_load, check_k8v4_load, check_table_heads, default_table_path, kv_dtype_name,
     select_scale_mode, uses_fp8_qk, Kv8Layer, Kv8Load, KvCalibration, KvDecode, KvScaleMode,
@@ -552,6 +553,7 @@ impl Qwen3Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+use crate::graph::{DataType as SynDataType, GraphBuilder};
     use crate::engine::qwen3::prefill::{build_attn_tile_graph, PrefillOpts, TileForm, KV8_TILE_MAX};
     use crate::verified::kv_tile_rows;
 
@@ -581,6 +583,56 @@ mod tests {
         let mut s = ModelSpec::from_config_json(cfg).unwrap();
         s.kv_dtype = kv;
         s
+    }
+
+    #[test]
+    fn checkpoint_fixtures_resolve_explicit_default_and_automatic_scales() {
+        use crate::engine::checkpoint_fixtures::LEGACY_TABLE;
+        use crate::engine::test_dir::TestDir;
+
+        let dir = TestDir::new("kv_sources");
+        let mut cfg = Qwen3Config::new(dir.join("synthetic"), PathBuf::new());
+        cfg.kv_dtype = KvDtype::KvFp8;
+        let mut s = spec_27b(KvDtype::KvBf16);
+        s.n_layers = 8;
+        s.layer_types.truncate(8); // full attention only at layers 3 and 7
+        let file = dir.join("chosen.txt");
+        std::fs::write(&file, LEGACY_TABLE).unwrap();
+
+        // An unmarked legacy default has different maxima. Explicit selection
+        // must override it, and "auto" must bypass both files.
+        let default = default_table_path(&cfg.model_dir);
+        std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+        std::fs::write(&default, "layer 3 k 1 1 1 1 v 1 1 1 1\nlayer 7 k 1 1 1 1 v 1 1 1 1\n").unwrap();
+        let fallback = resolve(&cfg, &mut s).unwrap().unwrap();
+        assert!(matches!(&fallback, Kv8Tables::Calibrated { path, .. } if path == &default));
+        cfg.kv_scales = Some("auto".into());
+        assert!(matches!(resolve(&cfg, &mut s), Ok(Some(Kv8Tables::Analytical))));
+        cfg.kv_scales = Some(file.clone());
+        let source = resolve(&cfg, &mut s).unwrap().unwrap();
+        assert_eq!(s.kv_dtype, KvDtype::KvFp8);
+        let Kv8Tables::Calibrated { cal, path } = &source else { panic!("{source:?}") };
+        assert_eq!(path, &file);
+        assert_eq!(cal.layers[&3].v, [1., 8., 4., 2.]);
+        assert_eq!(source.id(), KvCalibration::load(&file).unwrap().id());
+        assert_ne!(source.id(), fallback.id());
+
+        // A bad explicit request must fail even with a usable default.
+        let file = dir.join("explicit.txt");
+        cfg.kv_scales = Some(file.clone());
+        for (text, why) in [
+            (None, "no K/V scale table"),
+            (Some("layer 3 k 1 2 3 4 v 1 2 3 4"), "no layer 7"),
+            (Some("layer 3 k 1 2 v 3 4"), "lists 2 kv heads"),
+            (Some("# calibration\nlayer 3 k 1 v NaN"), "line 2"),
+        ] {
+            if let Some(text) = text {
+                std::fs::write(&file, text).unwrap();
+            }
+            let err = resolve(&cfg, &mut s).unwrap_err();
+            assert!(err.contains("explicit.txt") && err.contains(why), "{err}");
+            assert_eq!(s.kv_dtype, KvDtype::KvBf16);
+        }
     }
 
     fn tensor(gb: &GraphBuilder, name: &str) -> Option<(SynDataType, Vec<u64>, u64)> {

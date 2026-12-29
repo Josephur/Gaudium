@@ -1,0 +1,13 @@
+"""Isolated test-only host assembly/reference fixture for tools/rattle/verify.
+
+Never built into production Gaudium. Verifies the difference between:
+  - a proved library theorem (`//:asm_probe_lib`),
+  - a proved standalone verdict binary (`//:asm_probe_proved`, x86-64-v3 AVX2 asm),
+  - a skipped-proof standalone binary (`//:asm_probe_unproved`, reference body),
+  - the mixed-host `link --unproved --image` path (`mixed/`, reference body),
+  - a positive control for the negative proof fixture (`//negative/control:neg_control`), and
+  - a 1-bit mutated negative proof fixture (`//negative/mismatch:neg_mismatch`, must fail
+    specifically on its theorem obligation).
+"""
+
+bazel_dep(name = "rattle")

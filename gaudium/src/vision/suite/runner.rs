@@ -261,7 +261,7 @@ pub(super) fn row_runtime(
 /// queued on the card).
 #[allow(unsafe_code)]
 fn term_child(pid: u32) {
-    extern "C" {
+    unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
     const SIGTERM: i32 = 15;

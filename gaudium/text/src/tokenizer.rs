@@ -494,6 +494,18 @@ impl Tokenizer {
         Self::from_json_str(&text)
     }
 
+    /// Open a checkpoint's tokenizer, naming its source file on failure.
+    /// Callers handling embedded tokenizers select the source first.
+    pub fn open_checkpoint_dir(dir: &Path) -> Result<Self, String> {
+        Self::from_model_dir(dir).map_err(|e| {
+            let path = match tokenizer_file_of_dir(dir) {
+                Some(TokenizerFile::Json(p) | TokenizerFile::Tiktoken(p) | TokenizerFile::Tekken(p)) => p,
+                None => dir.join("tokenizer.json"),
+            };
+            format!("{}: {e}", path.display())
+        })
+    }
+
     /// Loads a model directory's tokenizer: its `tokenizer.json`; without one its tiktoken rank
     /// table (`tiktoken.model`, the Qwen4 form); without that its Tekken v15 table (`tekken.json`,
     /// NemoChonk); without any the compatibility copy `tokenizer-compat/tokenizer.json`. See

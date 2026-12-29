@@ -27,8 +27,7 @@
 
 use crate::fp8::{ActScale, FP8_MAX};
 use crate::model_spec::{ModelFamily, ModelSpec};
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
+use crate::graph::{DataType as SynDataType, GraphBuilder, TensorId};
 use crate::verified::{lm_head_is_fp8, lm_head_plan, lm_head_refused, lm_head_set_ok, LmHeadPlan};
 
 /// The BF16 readout matrix `{H, V}` of an untied model.
@@ -492,7 +491,7 @@ mod tests {
         let shape = crate::tree::parse_tree_spec("4:1-2@2").unwrap();
 
         // (label, graph, reads the full readout through the target's matrix)
-        let graphs = |s: &ModelSpec| -> Vec<(&'static str, GraphBuilder)> {
+        let graphs = |s: &ModelSpec| -> Vec<(&'static str, crate::synapse::graph::GraphBuilder)> {
             vec![
                 ("head", build_head_t1_graph(s)),
                 ("sampled head", build_sampled_head_t1_graph(s, &[])),
