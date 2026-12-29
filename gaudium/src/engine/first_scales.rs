@@ -49,24 +49,6 @@ pub fn needed(cfg: &EngineConfig) -> bool {
     table_to_make(cfg).is_some()
 }
 
-/// Whether the table of activation scales is there when a load's options are decided. An owner's own
-/// admission takes this, so the check before a calibration is the one its load runs afterwards.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scales {
-    /// The load reads its table: a missing or foreign one is refused.
-    Read,
-    /// [`ensure`] measures the table before the load: everything is decided but what the table says.
-    Pending,
-}
-
-impl Scales {
-    /// `Pending` exactly where [`ensure`] would measure a table for a load of `cfg`.
-    // TODO(rusty-bends-overhaul): a load is admitted without its table only if `ensure` makes that table first.
-    pub fn of(cfg: &EngineConfig, ensures: bool) -> Self {
-        if ensures && needed(cfg) { Self::Pending } else { Self::Read }
-    }
-}
-
 /// How the folder starts that a calibration writes its table into, beside the table's own place.
 const MEASURING: &str = ".measuring-scales-";
 

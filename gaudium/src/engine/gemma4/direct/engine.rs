@@ -15,7 +15,6 @@ use crate::engine::direct_owner::{holds_more_commands, more_commands, note_commo
 use crate::engine::direct_plans::Plans;
 use crate::engine::direct_prefix::MAX_SLOTS;
 use crate::engine::direct_vit::{DirectVit, Tower};
-use crate::engine::first_scales::Scales;
 use crate::engine::fp8_onescale::Fp8Files;
 use crate::engine::gemma4::audio::G4aKind;
 use crate::engine::gemma4::{spec::G4SpecCfg, vision::run::G4vGeo, G4Dims};
@@ -70,22 +69,16 @@ impl Admitted {
     }
 }
 
+/// What [`admit`] refuses, for the check before a load and before the calibration ahead of it.
+pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool) -> Reply<()> {
+    admit(cfg, card_bytes(), profile).map(drop)
+}
+
 // TODO(rusty-bends-overhaul): an admitted load is one or several lanes of BF16 or FP8 K/V and readout and BF16 or FP8 matrices, no
 // block drafter behind several, K/V calibration, steering or patches, at a context the model and the card hold.
 /// Refuses what this backend does not run yet, with the reason, before the card is asked for.
 /// `profile`: whether the load is given a staged NIC profile.
 pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Reply<Admitted> {
-    admit_as(cfg, card, profile, Scales::Read)
-}
-
-/// What [`admit`] refuses, for the check before a load and before the calibration ahead of it
-/// ([`Scales::Pending`]: the table of activation scales is measured first, and the load reads it then).
-// TODO(rusty-bends-overhaul): a load refused with its table is refused without it, for the same reason.
-pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool, scales: Scales) -> Reply<()> {
-    admit_as(cfg, card_bytes(), profile, scales).map(drop)
-}
-
-fn admit_as(cfg: &EngineConfig, card: Option<u64>, profile: bool, scales: Scales) -> Reply<Admitted> {
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     if !matches!(spec.family, ModelFamily::Gemma4) {
         return Err("Gemma 4 Direct needs a Gemma 4 text checkpoint".into());
@@ -105,8 +98,7 @@ fn admit_as(cfg: &EngineConfig, card: Option<u64>, profile: bool, scales: Scales
     crate::core::kv_cache::check_engine_setting_taken(true, false, cfg.kv_dtype, "Gemma 4 Direct")?;
     crate::core::kv_cache::check_values(cfg.kv_fp8_values, "Gemma 4 Direct")?;
     spec.kv_dtype = cfg.kv_dtype;
-    let table = if scales == Scales::Read { Fp8Files::of_kept(cfg, &spec, CALIBRATE)? } else { None };
-    let fp8 = match table {
+    let fp8 = match Fp8Files::of_kept(cfg, &spec, CALIBRATE)? {
         Some((files, kept)) => {
             spec.bf16_sites = kept;
             Some(files)

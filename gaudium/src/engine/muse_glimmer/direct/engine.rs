@@ -24,7 +24,7 @@ use super::{
     HIDDEN, INTER, MAX_CTX, N_LAYERS, VOCAB,
 };
 use crate::{
-    engine::{direct_calibrate::Calibration, direct_image::{image_ids, image_runs, ImageLimits}, direct_files, direct_prefix::Snapshots, direct_steer::{self, SteerPlan}, direct_vit::{DirectVit, Tower}, direct_wait::Wait, first_scales::Scales, fp8_graph::{ActCalibrator, WeightPrecision}, insight::direct::DirectPlan, multi_card::{relay::Group, Together}, lm_head::LmHeadPrecision, EngineConfig, GenEngine, GenParams, GenReport},
+    engine::{direct_calibrate::Calibration, direct_image::{image_ids, image_runs, ImageLimits}, direct_files, direct_prefix::Snapshots, direct_steer::{self, SteerPlan}, direct_vit::{DirectVit, Tower}, direct_wait::Wait, fp8_graph::{ActCalibrator, WeightPrecision}, insight::direct::DirectPlan, multi_card::{relay::Group, Together}, lm_head::LmHeadPrecision, EngineConfig, GenEngine, GenParams, GenReport},
     live_profile::{part, Phase},
     model_spec::{ModelFamily, ModelSpec},
     nic::insight::InsightTap,
@@ -1744,10 +1744,8 @@ fn group_of(cfg: &EngineConfig, tapped: bool) -> Reply<Option<Group>> {
 
 /// What a load of `cfg` is refused for before its memory is planned: what [`descriptor`] refuses, its
 /// image encoder and its readers, decided by the functions the load itself decides them with. `profile`:
-/// whether it is given a staged NIC profile. `scales`: whether the table of an FP8 load is read, or
-/// measured before the load.
-// TODO(rusty-bends-overhaul): a load refused with its table is refused without it, for the same reason.
-pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool, scales: Scales) -> Reply<()> {
+/// whether it is given a staged NIC profile.
+pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool) -> Reply<()> {
     let spec = descriptor(cfg)?;
     vision_tower(cfg)?;
     if cfg.lanes > 1 {
@@ -1758,10 +1756,7 @@ pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool, scales: Scales) -> R
         steer_plan_of(cfg)?;
         group_of(cfg, tap_plan(cfg, profile)?.is_some())?;
     }
-    if scales == Scales::Read {
-        super::runtime::load_fp8_files(cfg, &spec)?;
-    }
-    Ok(())
+    super::runtime::load_fp8_files(cfg, &spec).map(drop)
 }
 
 /// Load the engine `cfg` describes: plain (`cfg.spec` unset), with the block

@@ -2528,18 +2528,6 @@ pub(in crate::engine::qwen4) fn resolve_q4_formats(
     spec: &mut ModelSpec,
     dynamic: bool,
 ) -> Result<BTreeMap<String, crate::fp8::ActScale>, String> {
-    resolve_q4_formats_as(cfg, spec, dynamic, crate::engine::first_scales::Scales::Read)
-}
-
-/// [`resolve_q4_formats`] for a load whose table of all-FP8 scales is measured before it
-/// (`Scales::Pending`): the formats are decided as with the table, whose entries are not read.
-// TODO(rusty-bends-overhaul): the formats decided without the table are those decided with it.
-pub(in crate::engine::qwen4) fn resolve_q4_formats_as(
-    cfg: &EngineConfig,
-    spec: &mut ModelSpec,
-    dynamic: bool,
-    scales: crate::engine::first_scales::Scales,
-) -> Result<BTreeMap<String, crate::fp8::ActScale>, String> {
     use crate::verified::{
         q4_decide_fp8, q4_is_fp8_refuse, q4_is_fp8_run, Q4Fp8Decision, Q4PrecReq,
     };
@@ -2606,10 +2594,7 @@ pub(in crate::engine::qwen4) fn resolve_q4_formats_as(
     let path = act_path_of(cfg);
     let need_probe = matches!(req, Q4PrecReq::Q4PrecFp8)
         || (matches!(req, Q4PrecReq::Q4PrecAuto) && spec.fp8_quantized);
-    let pending = scales == crate::engine::first_scales::Scales::Pending;
-    let table_res = if need_probe && !cfg.fp8_calibrate && pending {
-        Some(Ok(Default::default()))
-    } else if need_probe && !cfg.fp8_calibrate {
+    let table_res = if need_probe && !cfg.fp8_calibrate {
         Some(load_act_table_kept(&path, spec).and_then(|table| {
             if !dynamic && spec.moe_routed {
                 require_expert_sites(&table.0, spec, &path)?;

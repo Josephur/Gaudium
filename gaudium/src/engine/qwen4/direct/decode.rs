@@ -18,7 +18,7 @@ use super::{
     weights,
 };
 use crate::{
-    engine::{direct_calibrate::Calibration, first_scales::Scales, direct_close::{self, Failed, Left, Teardown}, direct_experts::{reports::{self, Counters}, routes::opened}, direct_load::WeightFiles, direct_plans::{made_of, Plans}, fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
+    engine::{direct_calibrate::Calibration, direct_close::{self, Failed, Left, Teardown}, direct_experts::{reports::{self, Counters}, routes::opened}, direct_load::WeightFiles, direct_plans::{made_of, Plans}, fp8_graph::WeightPrecision, EngineConfig, GenEngine, GenParams, GenReport},
     live_report::ProfileHandle,
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
@@ -388,12 +388,6 @@ struct Load {
 // checkpoint, and neither FP8 weights nor an FP8 checkpoint reach the resident step. A format
 // setting this load would not use is refused, never dropped.
 pub(super) fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnostic: Option<&str>) -> Result<super::weights::packed::Fp8Source> {
-    direct_precision_as(cfg, spec, diagnostic, Scales::Read)
-}
-
-/// [`direct_precision`], also ahead of the calibration that measures the table of an all-FP8 load
-/// ([`Scales::Pending`]): every format is refused as with the table, and no scale is read.
-pub(super) fn direct_precision_as(cfg: &EngineConfig, spec: &mut ModelSpec, diagnostic: Option<&str>, scales: Scales) -> Result<super::weights::packed::Fp8Source> {
     let values = cfg.kv_fp8_values == Some(true);
     // (the values have codes of their own, which no weight format decides: `super::values`)
     let cfg = &EngineConfig { precision: cfg.precision.of_checkpoint(spec), kv_fp8_values: cfg.kv_fp8_values.filter(|_| !values), ..cfg.clone() };
@@ -408,8 +402,8 @@ pub(super) fn direct_precision_as(cfg: &EngineConfig, spec: &mut ModelSpec, diag
     if bf16 {
         return Ok(Default::default());
     }
-    let act = super::super::resolve_q4_formats_as(cfg, spec, true, scales)?;
-    if spec.fp8_weights && act.is_empty() && scales == Scales::Read {
+    let act = super::super::resolve_q4_formats(cfg, spec, true)?;
+    if spec.fp8_weights && act.is_empty() {
         return Err("Direct Qwen4 FP8 weights need the activation scale table".into());
     }
     Ok(super::weights::packed::Fp8Source { act, cache: crate::engine::fp8_pack::cache_dir_of(cfg) })
@@ -559,21 +553,16 @@ pub(in crate::engine) struct Admitted {
 }
 
 /// What a load of one lane of `cfg` is refused for before its card is asked for: the check a standalone
-/// start runs ahead of the load, and ahead of the calibration that measures its table (`scales`).
-pub(crate) fn admit_load(cfg: &EngineConfig, options: super::Options, readout: Option<&Path>, profile: bool, scales: Scales) -> Reply<()> {
-    admit(cfg, Ask { resume: None, options, readout, profile, remote: false }, scales, false).map(drop)
-}
-
-/// [`admit_load`] for a load that runs in a worker its parent starts, as a server's does.
-pub(crate) fn admit_worker(cfg: &EngineConfig, profile: bool, scales: Scales) -> Reply<()> {
-    admit(cfg, Ask { resume: None, options: super::Options::TOKEN, readout: None, profile, remote: true }, scales, false).map(drop)
+/// start runs ahead of the load, and ahead of the calibration that measures its table.
+pub(crate) fn admit_load(cfg: &EngineConfig, options: super::Options, readout: Option<&Path>, profile: bool) -> Reply<()> {
+    admit(cfg, Ask { resume: None, options, readout, profile, remote: false }, false).map(drop)
 }
 
 /// The HBM a load of one lane of `cfg` reserves: the plan of the engine [`admit`] chooses for it, the
 /// block verifier with the prompt positions it keeps, or the one that reads one row a step.
 // TODO(rusty-bends-overhaul): the engine whose bytes are told is the one the load runs.
 pub(crate) fn serving_bytes(cfg: &EngineConfig, options: super::Options, readout: Option<&Path>, profile: bool) -> Reply<u64> {
-    let adm = admit(cfg, Ask { resume: None, options, readout, profile, remote: false }, Scales::Read, false)?;
+    let adm = admit(cfg, Ask { resume: None, options, readout, profile, remote: false }, false)?;
     match adm.draft {
         Some(_) => options.verifier_bytes_for(&adm.spec, &adm.cfg, profile, false),
         None => options.serving_bytes(&adm.spec, adm.cfg.prefix_slots, adm.cfg.probes_file.as_deref(), profile),
@@ -581,13 +570,12 @@ pub(crate) fn serving_bytes(cfg: &EngineConfig, options: super::Options, readout
 }
 
 /// Decides a load of one lane, or refuses it with the reason. The load itself runs this
-/// ([`load_with_transport`]), so nothing is refused there that is not refused here. `scales`: whether the
-/// table of an all-FP8 load is read, or measured before the load. `settle`: whether the prompt positions
+/// ([`load_with_transport`]), so nothing is refused there that is not refused here. `settle`: whether the prompt positions
 /// the load keeps are fitted to the card's memory, which plans the load and needs its kernels: a load
 /// does, the check ahead of it leaves that to the load.
 // TODO(rusty-bends-overhaul): every refusal of a load of one lane that needs no card is made here, in
 // one order, for the load and for the check before it.
-pub(in crate::engine) fn admit(cfg: &EngineConfig, ask: Ask<'_>, scales: Scales, settle: bool) -> Reply<Admitted> {
+pub(in crate::engine) fn admit(cfg: &EngineConfig, ask: Ask<'_>, settle: bool) -> Reply<Admitted> {
     let Ask { resume, options, readout, profile, remote } = ask;
     // TODO(rusty-bends-overhaul): a calibration measures an ordinary BF16 load that keeps no prompt.
     let calib = Calibration::of(cfg, !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto))?;
@@ -632,7 +620,7 @@ pub(in crate::engine) fn admit(cfg: &EngineConfig, ask: Ask<'_>, scales: Scales,
     let mut spec = crate::engine::model_spec(&cfg.model_dir)?;
     let taps_here = !remote && profile;
     let diagnostic = options.diagnostic(cfg, readout.is_some(), resume.is_some(), taps_here);
-    let fp8 = direct_precision_as(cfg, &mut spec, diagnostic, scales).map_err(|e| e.to_string())?;
+    let fp8 = direct_precision(cfg, &mut spec, diagnostic).map_err(|e| e.to_string())?;
     // (a worker is told what its parent decided)
     let stored;
     let cfg = if settle && (cfg.prompt_store.is_some() || cfg.prefix_slots > 0) && diagnostic.is_none() && !remote {
@@ -690,7 +678,7 @@ pub(in crate::engine) fn load_with_transport(
     };
     let synchronous = remote.is_some();
     let ask = Ask { resume, options, readout, profile: nic.is_some(), remote: remote.is_some() };
-    let Admitted { cfg, spec, resume, diagnostic, fp8, taps, draft, steer, site, ple_prefix_reserve, calib } = admit(cfg, ask, Scales::Read, true)?;
+    let Admitted { cfg, spec, resume, diagnostic, fp8, taps, draft, steer, site, ple_prefix_reserve, calib } = admit(cfg, ask, true)?;
     let cfg = &cfg;
     if let Some(note) = quality_note(&spec) {
         eprintln!("[gaudium] Qwen4 Direct: {note}");

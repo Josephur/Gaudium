@@ -45,10 +45,10 @@ pub(crate) fn options(cfg: &EngineConfig) -> Reply<()> {
 
 /// What a start of several lanes is refused for before its worker is started: the options its worker is
 /// not told ([`options`]) and what the owner admits ([`engine::admit_load`]). `nic`: whether it is given a
-/// staged NIC profile. `scales`: whether the table of an FP8 load is read, or measured before the load.
-pub(crate) fn admit_load(cfg: &EngineConfig, nic: bool, scales: crate::engine::first_scales::Scales) -> Reply<()> {
+/// staged NIC profile.
+pub(crate) fn admit_load(cfg: &EngineConfig, nic: bool) -> Reply<()> {
     options(cfg)?;
-    engine::admit_load(cfg, nic, scales)
+    engine::admit_load(cfg, nic)
 }
 
 /// Starts the worker of several lanes, on the staged NIC profile `nic` if one is given.
