@@ -23,7 +23,8 @@ def digest(*inputs):
 
 
 def outputs(name):
-    return [Path(f"{name}.{ext}") for ext in identity.STD_EXTENSIONS]
+    # The bodies (.rtb) only feed this crate's own object, so no later crate or link reads them.
+    return [Path(f"{name}.{ext}") for ext in identity.STD_EXTENSIONS if ext != "rtb"]
 
 
 def is_folder(path):
