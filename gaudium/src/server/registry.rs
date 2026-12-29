@@ -187,11 +187,11 @@ fn add_with_preflight_cap(
     cap_of: &dyn Fn(&ServerConfig) -> Result<Option<u64>, String>,
 ) -> Result<String, String> {
     let (line, _) = bind(cfg, base, v, selection.as_deref_mut(), admit_now, &Deferred::default())?;
-    if let Some(sel) = selection.filter(|_| cfg.mock_engine.is_none() && admit_now) {
+    if let Some(sel) = selection.filter(|_| admit_now) {
         let id = label(field(v, "id"))?;
         let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
         let cap = cap_of(cfg);
-        sel.admit_added_with_preflight(cfg, id, &dir, cap.clone().ok().flatten(), lanes_ready)?;
+        sel.admit_added_with_preflight(cfg, id, &dir, cap.clone().ok().flatten(), lanes_ready.filter(|_| cfg.mock_engine.is_none()))?;
         // (a wrong option is told first: it needs no card)
         cap?;
     }
@@ -713,10 +713,8 @@ fn restore_lines(
                          include_loaded: bool|
      -> Result<(), String> {
         let eligible = |e: &AddedEntry| include_loaded || !e.has_load;
-        if cfg.mock_engine.is_some()
-            || selection.is_none()
-            || !added.iter().any(eligible)
-        {
+        // (the mock engine plans as a card would)
+        if selection.is_none() || !added.iter().any(eligible) {
             return Ok(());
         }
         let mut cap = cap_of(cfg);
@@ -841,7 +839,7 @@ fn restore_lines(
                                 }
                             }
                         }
-                        if fallback_err.is_none() && cfg.mock_engine.is_none() {
+                        if fallback_err.is_none() {
                             if let Some(sel) = selection.as_deref() {
                                 let cap = cap_of(cfg);
                                 if let Err(err) =
