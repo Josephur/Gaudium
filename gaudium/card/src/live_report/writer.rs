@@ -94,10 +94,22 @@ pub(super) enum TestEvent {
 }
 
 #[cfg(test)]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TestDropMode {
+    /// Production behavior: wait up to `STOP_GRACE` (25 ms), then detach.
+    #[default]
+    RealGrace,
+    /// Healthy drop controlled by events: wait for the worker to finish without detaching on a clock.
+    WaitForWorker,
+    /// Detached drop controlled by events: detach immediately while the worker is still running.
+    DetachWhileRunning,
+}
+
+#[cfg(test)]
 #[derive(Default, Clone, Copy)]
 pub(super) struct TestWriterConfig {
     pub(super) hold_after_flush: bool,
-    pub(super) stop_grace: Option<Duration>,
+    pub(super) drop_mode: TestDropMode,
 }
 
 #[cfg(test)]
@@ -105,7 +117,7 @@ std::thread_local! {
     static NEXT_TEST_CONFIG: std::cell::Cell<TestWriterConfig> = const {
         std::cell::Cell::new(TestWriterConfig {
             hold_after_flush: false,
-            stop_grace: None,
+            drop_mode: TestDropMode::RealGrace,
         })
     };
 }
@@ -125,12 +137,13 @@ struct TestSyncState {
     retired: bool,
     hold_after_flush: bool,
     held_after_flush: bool,
-    stop_grace: Option<Duration>,
+    drop_mode: TestDropMode,
     events: Vec<TestEvent>,
 }
 
+/// Outer deadlock watchdog for test event waits; never selects a branch or alters event ordering.
 #[cfg(test)]
-const TEST_FAIL_FAST: Duration = Duration::from_secs(10);
+pub(super) const TEST_WATCHDOG: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Wake {
@@ -201,7 +214,7 @@ impl Writer {
             test_sync: (
                 Mutex::new(TestSyncState {
                     hold_after_flush: test_cfg.hold_after_flush,
-                    stop_grace: test_cfg.stop_grace,
+                    drop_mode: test_cfg.drop_mode,
                     ..TestSyncState::default()
                 }),
                 Condvar::new(),
@@ -209,8 +222,14 @@ impl Writer {
         }
     }
 
+    // TODO(rusty-bends-overhaul): a poisoned wake mailbox still lets callers wake or stop the
+    // writer and lets the worker publish any pending forced update before retiring its record.
+    fn lock_wake(&self) -> std::sync::MutexGuard<'_, Wake> {
+        self.wake.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn request(&self) {
-        let mut wake = self.wake.lock().unwrap();
+        let mut wake = self.lock_wake();
         let was_empty = wake.requested == wake.taken;
         wake.requested = wake.requested.saturating_add(1);
         if was_empty {
@@ -219,7 +238,7 @@ impl Writer {
     }
 
     pub(super) fn stop(&self) {
-        self.wake.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
+        self.lock_wake().stop = true;
         self.changed.notify_one();
         #[cfg(test)]
         {
@@ -242,19 +261,36 @@ impl Writer {
     }
 
     #[cfg(test)]
-    pub(super) fn stop_grace_for_test(&self) -> Option<Duration> {
-        self.test_sync.0.lock().unwrap_or_else(|e| e.into_inner()).stop_grace
+    pub(super) fn drop_mode_for_test(&self) -> TestDropMode {
+        self.test_sync.0.lock().unwrap_or_else(|e| e.into_inner()).drop_mode
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_detached_for_test(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn poison_wake_for_test(self: &Arc<Self>) {
+        let w = Arc::clone(self);
+        let res = std::thread::spawn(move || {
+            let _guard = w.lock_wake();
+            panic!("intentional wake mailbox poison");
+        })
+        .join();
+        assert!(res.is_err());
+        assert!(self.wake.lock().is_err(), "wake mailbox must be poisoned");
     }
 
     #[cfg(test)]
     pub(super) fn pending_for_test(&self) -> u64 {
-        let wake = self.wake.lock().unwrap();
-        wake.requested - wake.taken
+        let wake = self.lock_wake();
+        wake.requested.saturating_sub(wake.taken)
     }
 
     #[cfg(test)]
     pub(super) fn requested_for_test(&self) -> u64 {
-        self.wake.lock().unwrap().requested
+        self.lock_wake().requested
     }
 
     #[cfg(test)]
@@ -277,7 +313,7 @@ impl Writer {
         let (lock, cv) = &self.test_sync;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let (guard, _) = cv
-            .wait_timeout_while(guard, TEST_FAIL_FAST, |st| !pred(st))
+            .wait_timeout_while(guard, TEST_WATCHDOG, |st| !pred(st))
             .unwrap_or_else(|e| e.into_inner());
         assert!(pred(&guard), "timed out waiting for live writer: {what}");
     }
@@ -341,8 +377,8 @@ impl Writer {
         if st.hold_after_flush {
             st.held_after_flush = true;
             cv.notify_all();
-            let (mut st, _) = cv
-                .wait_timeout_while(st, TEST_FAIL_FAST, |s| s.hold_after_flush)
+            let mut st = cv
+                .wait_while(st, |s| s.hold_after_flush)
                 .unwrap_or_else(|e| e.into_inner());
             st.held_after_flush = false;
             cv.notify_all();
@@ -368,12 +404,12 @@ impl Writer {
 
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn flush_for_test(&self) {
-        let mut wake = self.wake.lock().unwrap_or_else(|e| e.into_inner());
-        wake.requested += 1;
+        let mut wake = self.lock_wake();
+        wake.requested = wake.requested.saturating_add(1);
         let requested = wake.requested;
         self.changed.notify_one();
         let (wake, _) = self.changed.wait_timeout_while(
-            wake, Duration::from_secs(10), |w| w.completed < requested,
+            wake, Duration::from_secs(60), |w| w.completed < requested,
         ).unwrap_or_else(|e| e.into_inner());
         let completed = wake.completed;
         drop(wake);
@@ -390,16 +426,19 @@ impl Writer {
         let mut last_error = None;
         let mut slow = 0u64;
         let mut longest = Duration::ZERO;
-        let mut wake = self.wake.lock().unwrap();
+        let mut wake = self.lock_wake();
         loop {
             let mut periodic = false;
             if wake.requested == wake.taken && !wake.stop {
-                let (guard, timeout) = self.changed.wait_timeout(wake, Duration::from_secs(1)).unwrap();
+                let (guard, timeout) = self
+                    .changed
+                    .wait_timeout(wake, Duration::from_secs(1))
+                    .unwrap_or_else(|e| e.into_inner());
                 wake = guard;
                 periodic = timeout.timed_out();
             }
 
-            let pending = wake.requested - wake.taken;
+            let pending = wake.requested.saturating_sub(wake.taken);
             if pending == 0 && wake.stop {
                 break;
             }
@@ -425,7 +464,7 @@ impl Writer {
                 self.dirty.store(true, Ordering::Relaxed);
             }
 
-            wake = self.wake.lock().unwrap();
+            wake = self.lock_wake();
             #[cfg(any(test, feature = "test-support"))]
             {
                 wake.completed = wake.taken;

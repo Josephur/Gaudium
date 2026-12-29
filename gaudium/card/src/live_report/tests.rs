@@ -1202,7 +1202,7 @@ fn a_stalled_destination_does_not_block_a_request_and_publishes_the_newest_state
         let _ = retire.recv();
     });
 
-    let started = path_and_writer.recv_timeout(Duration::from_secs(10));
+    let started = path_and_writer.recv_timeout(writer::TEST_WATCHDOG);
     let Ok((path, writer)) = started else {
         drop(begin);
         let _reader = read_metadata_fifo(&root);
@@ -1211,7 +1211,7 @@ fn a_stalled_destination_does_not_block_a_request_and_publishes_the_newest_state
     };
     writer.wait_path_writes_for_test(1);
     begin.send(()).unwrap();
-    let result = answer.recv_timeout(Duration::from_secs(10));
+    let result = answer.recv_timeout(writer::TEST_WATCHDOG);
     let old = fs::read_to_string(&path).unwrap();
     let target = writer.requested_for_test();
     let _reader = read_metadata_fifo(&root);
@@ -1250,13 +1250,13 @@ fn a_stalled_destination_does_not_block_reporter_teardown() {
         }
     });
 
-    let started = path_and_writer.recv_timeout(Duration::from_secs(10));
+    let started = path_and_writer.recv_timeout(writer::TEST_WATCHDOG);
     let result = if let Ok((_, writer)) = &started {
         writer.wait_path_writes_for_test(1);
         stop.send(()).unwrap();
         // The FIFO has no reader yet, so the writer stays blocked until `read_metadata_fifo`
         // below; returning before then proves teardown detached rather than waiting for I/O.
-        done.recv_timeout(Duration::from_secs(10))
+        done.recv_timeout(writer::TEST_WATCHDOG)
     } else {
         drop(stop);
         Err(mpsc::RecvTimeoutError::Timeout)
@@ -1385,7 +1385,7 @@ fn a_blocked_writer_does_not_hold_the_process_open() {
         if child.try_wait().unwrap().is_some() {
             break true;
         }
-        if start.elapsed() >= Duration::from_secs(15) {
+        if start.elapsed() >= writer::TEST_WATCHDOG {
             break false;
         }
         thread::sleep(Duration::from_millis(5));
@@ -1411,19 +1411,20 @@ fn a_blocked_writer_does_not_hold_the_process_open() {
 
 #[test]
 fn a_forced_write_still_waiting_at_drop_is_written_first() {
-    use writer::{configure_next_writer_for_test, TestEvent, TestWriterConfig};
+    use writer::{configure_next_writer_for_test, TestDropMode, TestEvent, TestWriterConfig};
 
     let (root, dir) = lock_root("drop");
 
     // 1. Healthy (non-detached) drop: hold the worker after its initial flush, queue a forced
     //    update, confirm stop is requested while that write is still pending, then release and
     //    verify from events that both the JSON record and the holder note are published strictly
-    //    before cleanup unlinks the record.
+    //    before cleanup unlinks the record. Neither the pause nor Drop uses a clock to choose
+    //    the branch.
     hold(&root, OWNER);
     let model = "Qwen3.8-27B-pending";
     configure_next_writer_for_test(TestWriterConfig {
         hold_after_flush: true,
-        stop_grace: Some(Duration::from_secs(10)),
+        drop_mode: TestDropMode::WaitForWorker,
     });
     let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), true);
     let path = rep.path().unwrap().to_owned();
@@ -1471,14 +1472,14 @@ fn a_forced_write_still_waiting_at_drop_is_written_first() {
     );
     assert!(!path.exists(), "cleanup must unlink the record after publishing");
 
-    // 2. Detached drop (real STOP_GRACE): even when teardown detaches after 25 ms while the
-    //    worker is still held with a pending forced write, the worker still publishes the pending
-    //    JSON record before cleanup and leaves the holder file untouched after detach.
+    // 2. Detached drop (selected by event while the worker is paused): Drop detaches without
+    //    waiting on a clock, and once released the worker still publishes the pending JSON
+    //    record before cleanup while leaving the holder file untouched after detach.
     hold(&root, OWNER);
     let detached_model = "Qwen3.8-27B-detached";
     configure_next_writer_for_test(TestWriterConfig {
         hold_after_flush: true,
-        stop_grace: None,
+        drop_mode: TestDropMode::DetachWhileRunning,
     });
     let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), true);
     let path = rep.path().unwrap().to_owned();
@@ -1490,6 +1491,7 @@ fn a_forced_write_still_waiting_at_drop_is_written_first() {
     assert_eq!(writer.pending_for_test(), 1, "forced write must be pending before detached drop");
 
     drop(rep);
+    assert!(writer.is_detached_for_test(), "drop must have detached while the worker was paused");
     assert_eq!(writer.pending_for_test(), 1, "forced write must still be pending after detach");
 
     writer.release_flush_for_test();
@@ -1518,6 +1520,89 @@ fn a_forced_write_still_waiting_at_drop_is_written_first() {
         "detached worker must not touch the holder record after detach"
     );
     assert!(!path.exists(), "detached worker must still unlink its record");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_writer_recovers_a_poisoned_mailbox_and_publishes_the_pending_write() {
+    use writer::{configure_next_writer_for_test, TestDropMode, TestEvent, TestWriterConfig};
+
+    let (root, dir) = lock_root("poison-mailbox");
+
+    // 1. Poison `wake` while the worker is paused right before reacquiring it after a flush,
+    //    then queue a forced update and drop: stop, request, and run must all recover the
+    //    poisoned mailbox, publish the pending update before cleanup, and unlink the record.
+    hold(&root, OWNER);
+    let model = "Qwen3.8-27B-poison-mailbox";
+    configure_next_writer_for_test(TestWriterConfig {
+        hold_after_flush: true,
+        drop_mode: TestDropMode::WaitForWorker,
+    });
+    let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), true);
+    let path = rep.path().unwrap().to_owned();
+    let writer = writer_of(&rep);
+    let _release = ReleaseFlush(Arc::clone(&writer));
+
+    writer.wait_until_held_after_flush_for_test();
+    writer.poison_wake_for_test();
+
+    rep.set_model(model);
+    assert_eq!(writer.pending_for_test(), 1, "forced write must be queued on poisoned mailbox");
+
+    let dropper = thread::spawn(move || drop(rep));
+    writer.wait_until_stop_requested_for_test();
+    assert_eq!(writer.pending_for_test(), 1, "forced write must stay pending until worker resumes");
+
+    writer.release_flush_for_test();
+    dropper.join().unwrap();
+    writer.wait_retired_for_test();
+
+    let events = writer.events_for_test();
+    let published_at = events.iter().position(|ev| {
+        matches!(
+            ev,
+            TestEvent::Published {
+                record_json: Some(json),
+                holder_text: Some(holder),
+                detached: false,
+            } if json.contains(model) && holder.contains(&format!("note={model} "))
+        )
+    });
+    let cleaned_at = events.iter().position(|ev| {
+        matches!(ev, TestEvent::CleaningUp { record_existed: true })
+    });
+    assert!(
+        matches!((published_at, cleaned_at), (Some(p), Some(c)) if p < c),
+        "expected poisoned mailbox writer to publish pending update before cleanup: {events:?}"
+    );
+    assert!(
+        fs::read_to_string(root.join("holder")).unwrap().contains(&format!("note={model} ")),
+        "holder record missed the update after mailbox poison"
+    );
+    assert!(!path.exists(), "cleanup must unlink the record after mailbox poison");
+
+    // 2. Poison `wake` while the worker is already waiting in `changed.wait_timeout`, then queue
+    //    a forced update and retire cleanly.
+    hold(&root, OWNER);
+    let idle_model = "Qwen3.8-27B-poison-idle";
+    configure_next_writer_for_test(TestWriterConfig {
+        hold_after_flush: false,
+        drop_mode: TestDropMode::WaitForWorker,
+    });
+    let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), true);
+    let path = rep.path().unwrap().to_owned();
+    let writer = writer_of(&rep);
+    rep.flush_for_test();
+    writer.poison_wake_for_test();
+
+    rep.set_model(idle_model);
+    let target = writer.requested_for_test();
+    writer.wait_completed_for_test(target);
+    assert!(fs::read_to_string(&path).unwrap().contains(idle_model));
+    assert!(fs::read_to_string(root.join("holder")).unwrap().contains(&format!("note={idle_model} ")));
+    drop_and_retire(rep);
+    assert!(!path.exists(), "idle poisoned-mailbox writer must unlink its record");
 
     let _ = fs::remove_dir_all(&root);
 }
