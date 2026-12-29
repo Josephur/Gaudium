@@ -408,11 +408,10 @@ Usage:
   gaudium --q4-direct-hc <capture> <model> <kernels> <H6>
                                             Replay BF16 hyper-connections with a private
                                             H6 table under a separate stock SCAL lease.
-  GAUDIUM_Q4_CAPTURE_HOT                   Private BF16 rows, KV and FP32 attention data
-                                            for --q4-direct-hot or --q4-direct-hc.
-  GAUDIUM_Q4_CAPTURE_W12                   New private file for a Qwen4-35B-A3B BF16
-                                            --generate run with Wave MME and no draft.
-                                            Contains weights and prompt-derived data.
+  GAUDIUM_Q4_CAPTURE_HOT, GAUDIUM_Q4_CAPTURE_W12
+                                            Retired: a start that has one says so and goes
+                                            on. No build records a <capture> of the Qwen4
+                                            replays above any more. They read existing files.
   gaudium --probe-copy [GiB]                Measure copies between the card and host memory
                                             (both directions, through the pinned transfer ring
                                             the host-RAM prefix cache uses; opens the card;

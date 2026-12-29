@@ -197,14 +197,6 @@ fn qwen4_direct_producers_preserve_wave_sentinels_planning_and_failures() {
         "d1e70e5cf1a996cd7efd537113e23f1310cd2ce30050892f4ecea48063663f5c",
         "339023e29da3c5ebafcf7651e256d3ffd1e547d63c8ec276c84eda6e391299f0",
     );
-    let mode = qwen4::graphs::build_q4_decode_step_graph_mode(&spec, 4096, 1, true, true, &[]);
-    check_graph(
-        mode.as_graph(),
-        "qwen4 synapse mode step",
-        "a1eb144d17ec37a6b97ac5ae2529ffe6ef8185526905e7d1b8db0419bacd5636",
-        "b06982af7d7b693f535081ebaa4cad14b85760df06034205ea97de7c9f1f9646",
-    );
-
     let mut unrouted = spec.clone();
     unrouted.moe_routed = false;
     assert_eq!(

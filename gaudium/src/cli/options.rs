@@ -1,6 +1,5 @@
 //! Global front-option parsing, runtime configuration, and shared CLI option helpers.
 
-use std::env;
 use std::io::{self, Write};
 use std::process;
 
@@ -378,12 +377,6 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         }
         if live && matches!(mode, Some("--embed" | "--fp8-calibrate")) && !load_only {
             eprintln!("FAIL: Direct embeddings and calibration require a standalone command without global runtime options except --load-threads");
-            process::exit(2);
-        }
-        if (env::var_os("GAUDIUM_Q4_CAPTURE_W12").is_some() || env::var_os("GAUDIUM_Q4_CAPTURE_HOT").is_some())
-            && (!cfg!(all(target_os = "linux", target_arch = "x86_64")) || !generation_first)
-        {
-            eprintln!("FAIL: Qwen4 capture requires gaudium run (or --generate) on Linux x86-64");
             process::exit(2);
         }
         if matches!(mode, Some("--serve" | "--generate")) {
