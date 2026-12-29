@@ -21,6 +21,7 @@ A change of the engine's planner is a change of this program, with no second cop
 tile  WIDTH CAPACITY PAIRED TAIL AT LEN LIMIT CUT TOGETHER     the next submission of a prompt
 walk  WIDTH CAPACITY PAIRED TAIL AT LEN LIMIT CUT TOGETHER     each submission up to its end
 order N {READS WRITES {FROM TO}..}.. EDGES {BEFORE AFTER}..     the predecessors of each operation
+bound N {READS WRITES {FROM TO}..}.. EDGES {BEFORE AFTER}..     predecessors held to MAX_WAITS
 issue WEIGHTS N {MATRIX BYTES WAITS {BEFORE}..}..              the order to issue them in
 place N {MATRIX BYTES WAITS {BEFORE}..}.. M {OPERATION}..      the places of a given order
 plan  WEIGHTS N {MATRIX BYTES READS WRITES {FROM TO}..}.. GROUPS {FROM TO}.. EDGES {BEFORE AFTER}..
@@ -59,7 +60,7 @@ A graph request may have 8,192 operations and 65,536 edges (control edges with t
 
 `tools/rattle/planner` needs `RATTLE_HOME`, and `prove` also `RATTLE_PROOFS`, as the tools of [rattle.md](rattle.md) do. `tools/rattle/prove` reads the theorem of a library, so the last two rows are built with Bazel directly, with the options that tool passes.
 
-The ordinary test suite needs no OpenRattle. `gaudium/tests/direct_planner.rs` sends 48,126 fixed and generated requests through the engine's files and pins a digest of the answers, so a change of what the planner answers fails there first. The requests cover every cursor of every prompt at four widths up to a capacity of 68 rows, loads at the ends of the numbers, each cut and pairing rule, ties under each weight, each kind of refusal and which of several the planner names, empty and reversed byte ranges, 64 and 65 independent predecessors with the planner's chains and without, walks of 4,095, 4,096 and 4,097 submissions, a cut past the largest number, and graphs and answers at and past the budget with a request after each.
+The ordinary test suite needs no OpenRattle. `gaudium/tests/direct_planner.rs` sends 48,347 fixed and generated requests through the engine's files and pins a digest of the answers, so a change of what the planner answers fails there first. The requests cover every cursor of every prompt at four widths up to a capacity of 68 rows, loads at the ends of the numbers, each cut and pairing rule, ties under each weight, each kind of refusal and which of several the planner names, empty and reversed byte ranges, 64 and 65 independent predecessors with the planner's chains and without, `bound` wait-limit repairs (exact 64, over-limit contiguous and noncontiguous fan-ins, duplicate and invalid control edges, multi-stage cascades and interlocking shared-target joins), walks of 4,095, 4,096 and 4,097 submissions, a cut past the largest number, and graphs and answers at and past the budget with a request after each.
 
 ## What is proved
 
@@ -71,6 +72,7 @@ The contracts are in `bounds.rt`. The native program passes each answer through 
 | `pair_holds` | sound and complete | A pair of tiles is within the limit of rows. |
 | `read_holds` | sound and complete | The row to read is the last row of the prompt and lies inside the last tile. |
 | `waits_hold` | sound | Each predecessor of an operation stands before it, and they ascend with none twice. Nothing about how many there are. |
+| `bounded_waits_hold` | sound | Each predecessor of an operation stands before it, they ascend with none twice, and there are at most 64 (`direct_order::MAX_WAITS`). |
 | `places_hold` | sound | The places undo the order: each operation is issued once. |
 | `edges_hold` | sound | Each dependency goes from a lower place to a higher one. |
 
@@ -80,11 +82,13 @@ For the files without contracts, the engine's three and the program's own, OpenR
 
 ## An answer is not yet a program
 
-The lists of `order` and `plan` are the planner's own, of operations as the request names them (unexpanded). The planner keeps every conflict that no other kept one implies. It does not hold a list to the 64 predecessors that one packet can name (`direct_order::MAX_WAITS`): 65 independent writers before one reader give a list of 65, and the checks above pass it, since they are about order and not about length. The planner makes chains only for a group that the request names (`GROUPS` of `plan`, or the same edges as control edges of `order`), and the reader then waits for the last 64.
+The lists of `order` and `plan` are the planner's own, of operations as the request names them (unexpanded). The planner keeps every conflict that no other kept one implies. It does not hold a list to the 64 predecessors that one packet can name (`direct_order::MAX_WAITS`): 65 independent writers before one reader give a list of 65, and `waits_hold` passes it, since it is about order and not about length. The planner makes chains only for a group that the request names (`GROUPS` of `plan`, or the same edges as control edges of `order`), and the reader then waits for the last 64.
+
+`bound` runs the shared limit-aware reduction (`direct_order::bounded_predecessors`) until every operation's list has at most `MAX_WAITS` predecessors, and `bounded_waits_hold` proves that length bound on every printed list.
 
 A family applies its own rule to the lists afterwards, and that rule stays where it is:
 
-- NemoChonk adds chain edges where a list is longer than `MAX_WAITS` and plans again.
+- NemoChonk calls the shared `direct_order::bounded_predecessors` after family-specific access extraction.
 - Inkling turns each predecessor into its device nodes, up to 8 for an operation with many products, and refuses a node that waits for more than 64 of them (`inkling2/direct/program.rs`). So its bound is on the expanded list: a list of 9 wide operations can be refused, and one of 64 single nodes passes.
 
 Anything that takes an answer of this program as a program must do the same.
